@@ -1636,68 +1636,53 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
 }
 
 // Multi-token decode/verify window DSA indexer scorer (2 <= T <= 8, idx_dim=128, idx_heads=4; #11642).
-// Reads each idx_k_cache[j] row ONCE across all T tokens in the window (2x-8x less DRAM traffic at 64K-1M context)
-// and computes the exact same warp reduction + ReLU weighted sum as k_dsa_indexer_scores_vec (CUDA + HIP).
+// Reads each idx_k_cache[j] row ONCE across all T tokens in the window (2x-8x less DRAM traffic at 64K-1M context).
+// A key takes 16 threads x 8 values, as in k_dsa_indexer_scores_vec (T = 1): the same sums in the same order, and half the
+// threads and one shuffle less per dot product than 32 x 4, which cost more than the saved reads at T = 2..4 on sm_86.
 template <int TW>
-__global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_window(
+__global__ void __launch_bounds__(128, 4) k_dsa_indexer_scores_window(
     const __nv_bfloat16* __restrict__ q_idx,
     const __nv_bfloat16* __restrict__ w_idx,
     const __nv_bfloat16* __restrict__ idx_k_cache,
     float* __restrict__ scores,
     int pos_start, int T, int score_stride, float w_scale) {
-    __shared__ __align__(16) uint16_t sQ[TW][4][128];
+    __shared__ uint4 sQ[TW][4][16];  // 8 bf16 a vector, 128 values a head
     __shared__ float sW[TW][4];
 
     const int tid = threadIdx.x;
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
+    const int key = tid >> 4;    // 0..7: the block's 8 keys
+    const int lane = tid & 15;   // 16 lanes x 8 values
 
-    // Cooperative load of Q[0..T-1, 0..3, 0..127] (<= 8 KiB) and W[0..T-1, 0..3] once per CTA
-    const int total_q_u4 = T * 4 * 16;  // 16 uint4 (8 bf16 each) per 128-dim head
-    for (int i = tid; i < total_q_u4; i += 256) {
-        const int th = i >> 4;
-        const int t = th >> 2;
-        const int h = th & 3;
-        const int c8 = (i & 15) << 3;
-        *reinterpret_cast<uint4*>(&sQ[t][h][c8]) =
-            *reinterpret_cast<const uint4*>(q_idx + ((size_t)t * 4 + h) * 128 + c8);
-    }
-    if (tid < T * 4) {
-        const int t = tid >> 2;
-        const int h = tid & 3;
-        sW[t][h] = __bfloat162float(w_idx[(size_t)t * 4 + h]) * w_scale;
-    }
+    for (int i = tid; i < T * 64; i += 128)
+        sQ[i >> 6][(i >> 4) & 3][i & 15] = __ldg(reinterpret_cast<const uint4*>(q_idx) + i);
+    if (tid < T * 4) sW[tid >> 2][tid & 3] = __bfloat162float(w_idx[tid]) * w_scale;
     __syncthreads();
 
-    const int j = static_cast<int>(blockIdx.x) * 8 + wid;
-    const int max_kv = pos_start + T;
-    if (j >= max_kv) return;
-
-    // Load key row j ONCE (4 bf16 per lane -> 128 dims across 32 lanes)
-    const uint2 kv = *reinterpret_cast<const uint2*>(idx_k_cache + (size_t)j * 128 + lane * 4);
+    const int j = static_cast<int>(blockIdx.x) * 8 + key;
+    const bool valid = j < pos_start + T;  // two keys share a warp: a thread past the end still takes part in the shuffles
+    const uint4 kv = valid ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (size_t)j * 128) + lane) : make_uint4(0u, 0u, 0u, 0u);
     const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kv);
-    const float k0 = __bfloat162float(kp[0]);
-    const float k1 = __bfloat162float(kp[1]);
-    const float k2 = __bfloat162float(kp[2]);
-    const float k3 = __bfloat162float(kp[3]);
+    float k[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) k[i] = __bfloat162float(kp[i]);
 
     #pragma unroll
     for (int t = 0; t < TW; ++t) {
         if (t >= T) break;
-        if (j <= pos_start + t) {
-            float acc = 0.0f;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const uint4 qv = sQ[t][h][lane];
+            const __nv_bfloat16* qp = reinterpret_cast<const __nv_bfloat16*>(&qv);
+            float d = __bfloat162float(qp[0]) * k[0] + __bfloat162float(qp[1]) * k[1]
+                    + __bfloat162float(qp[2]) * k[2] + __bfloat162float(qp[3]) * k[3]
+                    + __bfloat162float(qp[4]) * k[4] + __bfloat162float(qp[5]) * k[5]
+                    + __bfloat162float(qp[6]) * k[6] + __bfloat162float(qp[7]) * k[7];
             #pragma unroll
-            for (int h = 0; h < 4; ++h) {
-                const uint2 qv = *reinterpret_cast<const uint2*>(&sQ[t][h][lane * 4]);
-                const __nv_bfloat16* qp = reinterpret_cast<const __nv_bfloat16*>(&qv);
-                float d = k0 * __bfloat162float(qp[0]) + k1 * __bfloat162float(qp[1]) +
-                          k2 * __bfloat162float(qp[2]) + k3 * __bfloat162float(qp[3]);
-                #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-                acc = fmaf(sW[t][h], fmaxf(0.0f, d), acc);
-            }
-            if (lane == 0) scores[(size_t)t * score_stride + j] = acc;
+            for (int o = 8; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+            acc = fmaf(sW[t][h], fmaxf(0.0f, d), acc);
         }
+        if (lane == 0 && j <= pos_start + t) scores[(size_t)t * score_stride + j] = acc;
     }
 }
 
@@ -2974,9 +2959,9 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
         const int max_kv = pos_start + T;
         const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
         const int grid = (max_kv + 7) / 8;
-        if (T <= 2)      k_dsa_indexer_scores_window<2><<<grid, 256, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, w_scale);
-        else if (T <= 4) k_dsa_indexer_scores_window<4><<<grid, 256, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, w_scale);
-        else             k_dsa_indexer_scores_window<8><<<grid, 256, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, w_scale);
+        if (T <= 2)      k_dsa_indexer_scores_window<2><<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, w_scale);
+        else if (T <= 4) k_dsa_indexer_scores_window<4><<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, w_scale);
+        else             k_dsa_indexer_scores_window<8><<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, w_scale);
         return true;
     }
 #if !defined(STRATA_USE_HIP)
