@@ -7678,15 +7678,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
 #if defined(STRATA_Q4_LITE) && defined(STRATA_USE_HIP)
-        // #12358 / #12488: launching a 2-group non-all-resident verify graph synchronously on HIP can deadlock
-        // inside hipGraphLaunch while GPU layer 0/1 waits on host CPU doorbells (~122 s WDDM TDR hang).
-        // Auto-enable helper-thread launch for G_launch >= 2 when !ar_on() unless STRATA_VERIFY_ASYNC_LAUNCH=0
-        // was explicitly set — zero overhead on normal G=1 decode/MTP windows (#10752).
+        // #12358 / #12488 / #12885: launching a wide or 2-group non-all-resident verify graph synchronously on HIP
+        // can deadlock inside hipGraphLaunch while GPU layer 0/1 waits on host CPU doorbells (~122 s WDDM TDR hang).
+        // Auto-enable helper-thread launch whenever G_launch >= 2 OR T > kVerifyNarrowT (e.g. width-12 under
+        // STRATA_MMVQ_WIDE_EXACT=1 where G_launch == 1) and !ar_on(), unless STRATA_VERIFY_ASYNC_LAUNCH=0 was set.
         static const bool async_explicit_off = [] {
             const char* v = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
             return v != nullptr && v[0] == '0';
         }();
-        const bool use_threaded = threaded_launch || (G_launch >= 2 && !ar_on() && !async_explicit_off);
+        const bool use_threaded = threaded_launch || ((G_launch >= 2 || T > kVerifyNarrowT) && !ar_on() && !async_explicit_off);
 #else
         const bool use_threaded = threaded_launch;
 #endif

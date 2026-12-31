@@ -3,6 +3,9 @@
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/host_ranges.hpp"
 #include "strata/core/progress.hpp"
+#if defined(STRATA_Q4_LITE) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+#include "strata/kernels/gfx_arch.hpp"
+#endif
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/home_cpus.hpp"
 
@@ -231,6 +234,32 @@ inline void background_thread_placement() {
 constexpr size_t kHipBounceSlotBytes = 8u << 20;
 constexpr size_t kHipVmmStepBytes = 2u << 20;
 
+/// #12888: On RDNA2 (gfx103x: RX 6600/6700/6800/6900 XT), pipelined 2x8 MiB ping-pong bounce rings using
+/// hipEventDisableTiming + hipEventSynchronize on hipStreamNonBlocking can randomly hang SDMA/AQL queues
+/// during 64K conversation park/restore (~25% rate, #10741). Default RDNA2 to the proven 2 MiB
+/// hipStreamSynchronize bounce path while keeping the 2x8 MiB ring on RDNA3/RDNA4 (STRATA_HIP_BOUNCE_RING=1/0 overrides).
+inline bool hip_bounce_ring_allowed(int dev) {
+    static const int env_override = [] {
+        const char* v = std::getenv("STRATA_HIP_BOUNCE_RING");
+        if (!v || !v[0]) return -1;
+        return v[0] != '0' ? 1 : 0;
+    }();
+    if (env_override >= 0) return env_override != 0;
+    if (dev < 0 || dev >= 64) return false;
+    static std::atomic<int> cached[64]{};
+    int st = cached[dev].load(std::memory_order_acquire);
+    if (st != 0) return st == 1;
+    hipDeviceProp_t prop{};
+    bool allow = true;
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+        if (strata::kernels::gfx_arch_is_gfx103x(prop.gcnArchName)) allow = false;
+    } else {
+        (void) hipGetLastError();
+    }
+    cached[dev].store(allow ? 1 : -1, std::memory_order_release);
+    return allow;
+}
+
 inline cudaError_t hip_bounce_ring(std::array<void*, 2>& out) {
     auto& slots = thread_copy_handles().hip_bounce;
     if (!slots[0] || !slots[1]) {
@@ -433,7 +462,8 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
             if (e != hipSuccess) return e;
             std::array<void*, 2> bounce = {nullptr, nullptr};
             std::array<hipEvent_t, 2> evs = {nullptr, nullptr};
-            if (hip_bounce_ring(bounce) == cudaSuccess && hip_bounce_events_for(dev, evs) == cudaSuccess) {
+            const bool use_ring = hip_bounce_ring_allowed(dev);
+            if (use_ring && hip_bounce_ring(bounce) == cudaSuccess && hip_bounce_events_for(dev, evs) == cudaSuccess) {
                 ThreadCopyHandles& t = thread_copy_handles();
                 const int want_dir = dst_dev ? 1 : 2;
                 if (want_dir == 1 && (t.hip_active_dir == 2 || !t.hip_d2h_pending[0].empty() || !t.hip_d2h_pending[1].empty())) {
@@ -491,6 +521,36 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
                 if (t.hip_batch_depth > 0) return cudaSuccess;
                 if (queued && dst_dev) return hip_bounce_close_active(t);
                 return hip_bounce_flush(true);
+            } else if (!use_ring && hip_bounce_ring(bounce) == cudaSuccess && bounce[0] != nullptr) {
+                // #12888: RDNA2 (gfx103x) safe 2 MiB synchronous-step bounce using slot 0 (zero event-ring stalls).
+                constexpr size_t kStep = kHipVmmStepBytes;
+                auto* dp = static_cast<uint8_t*>(dst);
+                auto* sp = static_cast<const uint8_t*>(src);
+                size_t rem = bytes;
+                while (rem > 0) {
+                    const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(
+                        dst_dev ? static_cast<const void*>(dp) : static_cast<const void*>(sp));
+                    const size_t vmm_room = kStep - static_cast<size_t>(dev_addr & (kStep - 1u));
+                    const size_t n = (std::min)(rem, (std::min)(kStep, vmm_room));
+                    if (dst_dev) {
+                        std::memcpy(bounce[0], sp, n);
+                        e = hipMemcpyAsync(dp, bounce[0], n, hipMemcpyHostToDevice, s);
+                        if (e != hipSuccess) return e;
+                        e = hipStreamSynchronize(s);
+                        if (e != hipSuccess) return e;
+                    } else {
+                        e = hipMemcpyAsync(bounce[0], sp, n, hipMemcpyDeviceToHost, s);
+                        if (e != hipSuccess) return e;
+                        e = hipStreamSynchronize(s);
+                        if (e != hipSuccess) return e;
+                        std::memcpy(dp, bounce[0], n);
+                    }
+                    dp += n;
+                    sp += n;
+                    rem -= n;
+                    core::progress_beat();
+                }
+                return cudaSuccess;
             }
 #else
             void* bounce = nullptr;

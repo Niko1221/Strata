@@ -14086,6 +14086,31 @@ int main(int argc, char** argv) {
                 (void) cudaGetLastError();
             }
         }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_HIP_GFX906)
+        // #12814: on Linux discrete RDNA4 (gfx1200/gfx1201, e.g. Radeon AI PRO R9700 32 GB) driving a desktop/Wayland
+        // compositor, the default 700 MiB reserve leaves too little VRAM headroom for verify graphs + hipBLASLt +
+        // compositor surfaces when a pack spills past VRAM (e.g. UD-Q4_K_XL 36.2 GB), triggering TTM eviction and
+        // MES REMOVE_QUEUE hangs. Keep a 1536 MiB floor unless --vram-reserve-mib or STRATA_LINUX_GFX12_RESERVE_MIB is set.
+        if (!o.vram_reserve_given) {
+            cudaDeviceProp g12p{};
+            int g12d = 0;
+            size_t g12f = 0, g12t = 0;
+            if (cudaGetDevice(&g12d) == cudaSuccess && cudaGetDeviceProperties(&g12p, g12d) == cudaSuccess &&
+                !g12p.integrated && strata::kernels::gfx_arch_is_gfx12(g12p.gcnArchName) &&
+                cudaMemGetInfo(&g12f, &g12t) == cudaSuccess && g12t >= (15ull << 30)) {
+                const char* r_env = ::strata::program::RuntimeConfig::value("STRATA_LINUX_GFX12_RESERVE_MIB");
+                const int floor_mib = (r_env != nullptr && r_env[0] != '\0') ? std::max(0, std::atoi(r_env)) : 1536;
+                if (floor_mib > o.vram_reserve_mib) {
+                    std::fprintf(stderr, "strata generate: Linux discrete %s (%.1f GiB): keeping %d MiB VRAM reserve (was %d MiB) "
+                                         "for compositor & MES headroom (#12814; --vram-reserve-mib N or STRATA_LINUX_GFX12_RESERVE_MIB=0 overrides)\n",
+                                 g12p.gcnArchName, (double) g12t / 1073741824.0, floor_mib, o.vram_reserve_mib);
+                    o.vram_reserve_mib = floor_mib;
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+#endif
 #endif
         // Plan v0.3 P5: the batched prompt path's chunk buffers are allocated later, so they are reserved here -
         // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
@@ -19839,13 +19864,23 @@ int main(int argc, char** argv) {
         // `tail` (>= 0): the lent fused layout's MMQ tail in tokens (loan_rules.hpp); -1: today's floor - 1
         // `kv_stage_cells` (> 0, A24.8 #11074): prompt-sized KV staging cells for streamed KV (0 = startup default)
         auto part_slots = [&](const PfPart& p, int64_t c, int64_t tail = -1, int64_t kv_stage_cells = 0) -> int64_t {
-            const int64_t kvc = kv_stage_cells > 0 ? kv_stage_cells : kv_stage_init_for(*p.ses, c);
-            return cache_slots_for(*p.cache, strata::program::split_part_figure(on_part_device, p.dev, [&] {
+            const int64_t kvc = kv_stage_cells != 0 ? kv_stage_cells : kv_stage_init_for(*p.ses, c);
+            const uint64_t need_b = strata::program::split_part_figure(on_part_device, p.dev, [&] {
                 return strata::prefill::Prefill::bytes_needed(g, *p.ses, c, srcp != nullptr, tail, kvc);
-            }));
+            });
+#if defined(STRATA_Q4_LITE)
+            if (p.cache->banked()) {
+                const int64_t fs = p.cache->banked_borrow_first_slot(need_b);
+                return fs >= 0 ? (p.cache->slots() - fs) : (p.cache->slots() + 1);
+            }
+#endif
+            return cache_slots_for(*p.cache, need_b);
         };
         auto part_bytes = [&](const PfPart& p, int32_t first) -> uint64_t {
             strata::core::ExpertCache& xc = *p.cache;
+#if defined(STRATA_Q4_LITE)
+            if (xc.banked()) return xc.banked_tail_bytes(first);
+#endif
             return xc.slot_offsets() ? (uint64_t) (xc.bytes() - (int64_t) xc.slot_offsets()[first])
                                      : (uint64_t) (xc.slots() - first) *
                                            (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
@@ -19867,7 +19902,10 @@ int main(int argc, char** argv) {
         // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
         // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
 #if defined(STRATA_Q4_LITE)
-        if (pf_borrow && d_res != nullptr && xcache.slots() > 0 && !xcache.banked()) {
+        // #12878 / #12885 / #12814: BankedSlabs (--vram-elastic on HIP) now supports contiguous prefill borrowing
+        // by temporarily swapping tail slabs for a single contiguous buffer during lend()/refill(). Only
+        // --prefill-head-alias (which aliases slot 1 without relayout) stays excluded on banked caches.
+        if (pf_borrow && d_res != nullptr && xcache.slots() > 0 && !(xcache.banked() && o.prefill_head_alias)) {
 #else
         if (pf_borrow && d_res != nullptr && xcache.slots() > 0) {
 #endif
@@ -26401,6 +26439,18 @@ int main(int argc, char** argv) {
                 bool wok = true;
                 for (int t = 1; t <= o.spec && wok; ++t) {
                     if (!lookup_size_mask(o).has(t)) continue;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_USE_HIP) && defined(_WIN32)
+                    // #12885: on Windows HIP, never capture optional wide lookup windows (T > kVerifyNarrowT) when
+                    // free VRAM is already below the WDDM safety floor — avoids triggering a whole-system WDDM hang.
+                    if (t > strata::kernels::kVerifyNarrowT && wddm_discrete && wddm_floor_mib > 0) {
+                        size_t wfb = 0, wtb = 0;
+                        if (cudaMemGetInfo(&wfb, &wtb) == cudaSuccess && (int64_t) (wfb >> 20) < wddm_floor_mib) {
+                            std::fprintf(stderr, "strata serve: skipping optional width-%d warm-up (%lld MiB free < %d MiB WDDM floor, #12885)\n",
+                                         t, (long long) (wfb >> 20), wddm_floor_mib);
+                            continue;
+                        }
+                    }
+#endif
                     bool no_vram = false;
                     if (!ver.prepare(t, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
                     const Clock::time_point t0 = Clock::now();
@@ -35444,6 +35494,10 @@ int main(int argc, char** argv) {
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
                 if (p.sp != nullptr && !p.sp->idle(e)) return false;
+#if defined(STRATA_Q4_LITE)
+                const bool banked_was_borrowed = (p.cache != nullptr && p.cache->banked() && p.cache->banked_borrowed());
+                if (banked_was_borrowed && !p.cache->return_banked_region(e)) return false;
+#endif
                 if (p.cache != nullptr && p.first_now >= 0 && !p.cache->scrub_loan_boundary(p.first_now, e)) return false;
                 const uint8_t* const base_ptr = (p.cache != nullptr && p.first_now >= 0) ? p.cache->device_slot(p.first_now) : nullptr;
                 int64_t n_restored = 0, n_skipped = 0;
@@ -35451,7 +35505,12 @@ int main(int argc, char** argv) {
                 const auto& rlay = strata::kernels::cpu::expert_layout();
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
                     // A24: never skip p.first_now because scrub_loan_boundary() just zeroed its leading 512 bytes.
-                    if (p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot > p.first_now) {
+                    // BankedSlabs: freshly re-allocated slabs have no prior contents, so always refill every lent slot.
+                    if (p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot > p.first_now
+#if defined(STRATA_Q4_LITE)
+                        && !p.cache->banked()
+#endif
+                    ) {
                         const uint8_t* sp_ptr = p.cache->device_slot(slot);
                         const uint64_t rel_lo = (uint64_t) (sp_ptr - base_ptr);
                         const uint64_t rel_hi = rel_lo + (uint64_t) p.cache->slot_capacity(slot);
@@ -35563,12 +35622,49 @@ int main(int argc, char** argv) {
                 if (p.sp != nullptr) p.sp->reset_borrow_tracking();
                 p.lent.clear();
                 p.lent_chunk = 0;
+#if defined(STRATA_Q4_LITE)
+                if (p.cache != nullptr && p.cache->banked()) {
+                    p.first_now = -1;
+                    if (p.cache == &xcache) {
+                        drive.d.cache_slot_off = xcache.device_slot_offsets();
+                        ver.refresh_slot_offsets(xcache.device_slot_offsets(), xcache.full_slots());
+                    } else {
+                        for (size_t si = 0; si < stages.size(); ++si) {
+                            if (p.cache == &stages[si]->cache) {
+                                split_drive.cache_slot_off[si + 1] = stages[si]->cache.device_slot_offsets();
+                                stages[si]->ver.refresh_slot_offsets(stages[si]->cache.device_slot_offsets(), stages[si]->cache.full_slots());
+                                if (pipe) stages[si]->ver_b.refresh_slot_offsets(stages[si]->cache.device_slot_offsets(), stages[si]->cache.full_slots());
+                                break;
+                            }
+                        }
+                    }
+                }
+#endif
                 return true;
             };
             auto refill_one = [&](PfPart& p, std::string& e) -> bool {
                 if (p.lent.empty()) {
                     if (p.lent_chunk > 0 && p.cache != nullptr && p.first_now >= 0) {
                         const strata::core::OnDevice on(p.dev);
+#if defined(STRATA_Q4_LITE)
+                        if (p.cache->banked() && p.cache->banked_borrowed()) {
+                            if (!p.cache->return_banked_region(e)) return false;
+                            p.first_now = -1;
+                            if (p.cache == &xcache) {
+                                drive.d.cache_slot_off = xcache.device_slot_offsets();
+                                ver.refresh_slot_offsets(xcache.device_slot_offsets(), xcache.full_slots());
+                            } else {
+                                for (size_t si = 0; si < stages.size(); ++si) {
+                                    if (p.cache == &stages[si]->cache) {
+                                        split_drive.cache_slot_off[si + 1] = stages[si]->cache.device_slot_offsets();
+                                        stages[si]->ver.refresh_slot_offsets(stages[si]->cache.device_slot_offsets(), stages[si]->cache.full_slots());
+                                        if (pipe) stages[si]->ver_b.refresh_slot_offsets(stages[si]->cache.device_slot_offsets(), stages[si]->cache.full_slots());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+#endif
                         if (!p.cache->scrub_loan_boundary(p.first_now, e) || !p.cache->sync_queued(e)) return false;
                         p.lent_chunk = 0;
                     }
@@ -35842,6 +35938,24 @@ int main(int argc, char** argv) {
                         }
                         first = (int32_t) (p.cache->slots() - need_p);
                     }
+#if defined(STRATA_Q4_LITE)
+                    if (p.cache->banked()) {
+                        const auto t_rl = Clock::now();
+                        uint64_t bbytes = 0;
+                        void* bptr = p.cache->borrow_banked_region(first, part_bytes(p, first), bbytes, e);
+                        if (bptr == nullptr) return false;
+                        if (!p.sp->relayout(want_p, bptr, bbytes, e, tail_p, kv_stage_p)) {
+                            std::string rerr;
+                            (void) p.cache->return_banked_region(rerr);
+                            return false;
+                        }
+                        p.first_now = first;
+                        if (trace)
+                            std::fprintf(stderr, "strata trace: banked relayout for %lld tokens, first slot %d (%lld MiB): %.1f ms\n",
+                                         (long long) want_p, (int) first, (long long) (bbytes >> 20),
+                                         std::chrono::duration<double, std::milli>(Clock::now() - t_rl).count());
+                    } else
+#endif
                     if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail()) ||
                         !kv_stage_ok) {
                         const auto t_rl = Clock::now();
