@@ -22,6 +22,7 @@ import { href, useLocation, type Route } from '../lib/router';
 import { cx, relTime, relTimeShort } from '../lib/format';
 import { useMedia } from '../lib/responsive';
 import { historyEvent, historyMatches, setHistoryJump, type ChatFilter, type HistoryMatch, type HistoryView } from '../lib/chat-history';
+import { bulkTargets, pruneCheckedIds, selectableChatIds, toggleAllChecked, toggleCheckedId } from '../lib/chat-bulk';
 import { useImeKeys } from '../lib/ime-keys';
 import type { Session } from '../lib/types';
 import { runCommand } from '../lib/commands';
@@ -394,6 +395,9 @@ function AllChats({ active, attention, sessions, working, initial, onClose }: {
     const offline = useStore(s => s.historyOffline);
     const failed = useStore(s => s.historyFailures.length > 0);
     const [purge, setPurge] = useState<Session[]>([]);
+    const [bulkTrash, setBulkTrash] = useState<Session[]>([]);
+    const [selectMode, setSelectMode] = useState(false);
+    const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
     const [saving, setSaving] = useState(false);
     const [results, setResults] = useState<{ index: string; term: string; matches?: Awaited<ReturnType<typeof searchLibrary>> }>();
     const [retry, setRetry] = useState(0);
@@ -476,8 +480,55 @@ function AllChats({ active, attention, sessions, working, initial, onClose }: {
     function update(patch: Partial<HistoryView>) {
         ++request.current;
         setCursor(undefined);
+        if (patch.filter !== undefined || patch.workspace !== undefined) setCheckedIds(new Set());
         setView(previous => ({ ...previous, ...patch }));
         if (list.root.current) list.root.current.scrollTop = 0;
+    }
+    const visibleChats = useMemo(() => allMatching.map(r => r.chat), [allMatching]);
+    const activeChecked = useMemo(() => pruneCheckedIds(checkedIds, visibleChats, working), [checkedIds, visibleChats, working]);
+    const eligibleIds = useMemo(() => selectableChatIds(visibleChats, working), [visibleChats, working]);
+    const allEligibleChecked = eligibleIds.length > 0 && eligibleIds.every(id => activeChecked.has(id));
+    const bulk = useMemo(() => bulkTargets(activeChecked, visibleChats, working), [activeChecked, visibleChats, working]);
+    function toggleSelectMode() {
+        setSelectMode(prev => {
+            if (prev) setCheckedIds(new Set());
+            return !prev;
+        });
+    }
+    async function runBulkTrash(targets: Session[]) {
+        if (!targets.length || saving) return;
+        setSaving(true);
+        try {
+            for (const chat of targets) {
+                if (!working.has(chat.id) && !chat.trashedAt) await changeTrash(chat.id);
+            }
+            setCheckedIds(new Set());
+        } finally {
+            setSaving(false);
+            setBulkTrash([]);
+            input.current?.focus();
+        }
+    }
+    async function runBulkRestoreTrash(targets: Session[]) {
+        if (!targets.length || saving) return;
+        setSaving(true);
+        try {
+            for (const chat of targets) {
+                if (chat.trashedAt) await changeTrash(chat.id, true);
+            }
+            setCheckedIds(new Set());
+        } finally {
+            setSaving(false);
+            input.current?.focus();
+        }
+    }
+    function runBulkArchive(targets: Session[]) {
+        if (!targets.length || saving) return;
+        for (const chat of targets) {
+            if (!working.has(chat.id) && !chat.trashedAt) toggleArchive(chat.id);
+        }
+        setCheckedIds(new Set());
+        input.current?.focus();
     }
     async function choose(row: Session) {
         setCursor(row.id);
@@ -527,17 +578,53 @@ function AllChats({ active, attention, sessions, working, initial, onClose }: {
         {workspaces.length > 1 && <Select ariaLabel={tr('Workspace')} translateLabels={false} value={workspace}
             options={[{ value: '', label: tr('All workspaces') }, ...workspaces.map(w => ({ value: w.id, label: w.name, title: w.path }))]}
             onChange={value => update({ workspace: value })}/>}
+        <Btn size="sm" variant={selectMode ? 'primary' : 'ghost'} className="history-select-toggle" aria-pressed={selectMode}
+            disabled={!selectMode && eligibleIds.length === 0}
+            onClick={toggleSelectMode}>{tr(selectMode ? 'Done selecting' : 'Select')}</Btn>
       </div>
+      {selectMode && <div className="history-bulkbar" role="toolbar" aria-label={tr('Select')}>
+        <Btn size="sm" variant="ghost" disabled={saving || eligibleIds.length === 0}
+            onClick={() => setCheckedIds(prev => toggleAllChecked(prev, visibleChats, working))}>
+          {tr(allEligibleChecked ? 'Clear selection' : 'Select all')}
+        </Btn>
+        <span className="small muted" role="status">{tr('{0} selected', [bulk.selected.length])}</span>
+        <span className="spacer"/>
+        {filter === 'Trash' ? <>
+          <Btn size="sm" disabled={saving || !bulk.canRestoreTrash.length}
+              onClick={() => void runBulkRestoreTrash(bulk.canRestoreTrash)}>{tr('Restore')}</Btn>
+          <Btn size="sm" variant="danger" disabled={saving || !bulk.canPurge.length}
+              onClick={() => setPurge(bulk.canPurge)}>{tr('Delete permanently')}</Btn>
+        </> : <>
+          {bulk.canArchive.length > 0 && <Btn size="sm" disabled={saving}
+              onClick={() => runBulkArchive(bulk.canArchive)}>{tr('Archive')}</Btn>}
+          {bulk.canUnarchive.length > 0 && <Btn size="sm" disabled={saving}
+              onClick={() => runBulkArchive(bulk.canUnarchive)}>{tr('Restore')}</Btn>}
+          <Btn size="sm" variant="danger" disabled={saving || !bulk.canTrash.length}
+              onClick={() => setBulkTrash(bulk.canTrash)}>{tr('Move to Trash')}</Btn>
+        </>}
+      </div>}
       {searchFailed && <div className="chat-read-failure" role="status">{tr('Results may be incomplete')}<Btn size="sm" onClick={() => {setResults(undefined); setRetry(n => n + 1);}}>{tr('Retry')}</Btn></div>}
       {(offline || failed) && <HistoryIssue offline={offline} loading={loading} onRetry={() => input.current?.focus()}/>}
       <div className="all-chats__rows" ref={list.root}>
-        <div id={listId} role="listbox" aria-label={tr('Search results')} aria-busy={loading || searching}>
+        <div id={listId} role="listbox" aria-label={tr('Search results')} aria-busy={loading || searching} aria-multiselectable={selectMode || undefined}>
           {allMatching.slice(0, list.end).map(({chat, title, first, state, workspaceName}, i) => {
             const expiry = chat.trashedAt && Date.parse(chat.trashedAt);
             const expiryText = expiry && Number.isFinite(expiry)
                 ? tr("Deletes {0}", [new Date(expiry + TRASH_RETENTION_MS).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })]) : '';
+            const busyRow = working.has(chat.id);
+            const checked = selectMode && activeChecked.has(chat.id);
             return <button data-list-item className="recent-chat history-hit" key={chat.id} id={listId + '-' + i}
-                role="option" aria-selected={i === index} tabIndex={-1} onClick={() => choose(chat)}>
+                role="option" aria-selected={selectMode ? checked : i === index} aria-checked={selectMode ? checked : undefined}
+                data-checked={checked || undefined} disabled={selectMode && busyRow}
+                title={selectMode && busyRow ? tr('Wait for this chat to finish.') : undefined}
+                tabIndex={-1} onClick={() => {
+                  if (selectMode) {
+                    if (!busyRow) setCheckedIds(prev => toggleCheckedId(prev, chat.id));
+                    return;
+                  }
+                  void choose(chat);
+                }}>
+              {selectMode && <span className="history-check" data-checked={checked || undefined} aria-hidden="true">{checked ? <Icon name="check" size={12}/> : null}</span>}
               <Icon name={local ? 'pencil' : chat.pinned ? 'pin' : 'chat'} size={18}/>
               <span className="history-copy"><b><MatchText text={title} term={term}/></b>
                 {local ? <small>{tr('Unsent draft')}</small> : first && <small><MatchText text={first.excerpt} term={term}/></small>}
@@ -569,16 +656,29 @@ function AllChats({ active, attention, sessions, working, initial, onClose }: {
             <Btn size="sm" onClick={() => {toggleArchive(selected.id); input.current?.focus();}}>{tr('Restore selected chat')}</Btn>
             <Btn size="sm" variant="ghost" onClick={() => {void changeTrash(selected.id); input.current?.focus();}}>{tr('Move to Trash')}</Btn>
           </>
-          : selected && <>{!local && <Btn size="sm" variant="ghost" disabled={working.has(selected.id)}
-            onClick={() => {void changeTrash(selected.id); input.current?.focus();}}>{tr('Move to Trash')}</Btn>}<span aria-hidden="true">↑ ↓ &nbsp; {tr('Navigate')}</span><span aria-hidden="true">↵ &nbsp; {tr(local ? 'Open draft' : term ? 'Open match' : 'Open chat')}</span></>}
+          : selected && <>{!local && <>
+            <Btn size="sm" variant="ghost" disabled={working.has(selected.id)}
+              onClick={() => { toggleArchive(selected.id); input.current?.focus(); }}>{tr('Archive')}</Btn>
+            <Btn size="sm" variant="ghost" disabled={working.has(selected.id)}
+              onClick={() => {void changeTrash(selected.id); input.current?.focus();}}>{tr('Move to Trash')}</Btn>
+          </>}<span aria-hidden="true">↑ ↓ &nbsp; {tr('Navigate')}</span><span aria-hidden="true">↵ &nbsp; {tr(local ? 'Open draft' : term ? 'Open match' : 'Open chat')}</span></>}
         <span role="status">{tr(loading || searching ? 'Searching older chats…' : incomplete ? 'Results may be incomplete' : allMatching.length === 1 ? '1 chat' : '{0} chats', [allMatching.length])}</span>
       </div>
     </Dialog>
-    <Dialog open={!!purge.length} compact title={tr(purge.length > 1 ? 'Empty Trash?' : 'Delete permanently?')}
+    <Dialog open={!!bulkTrash.length} compact title={bulkTrash.length === 1 ? tr('Move to Trash?') : tr('Move {0} chats to Trash?', [bulkTrash.length])}
+      onClose={() => setBulkTrash([])} actions={<>
+        <Btn data-initial-focus onClick={() => setBulkTrash([])}>{tr('Cancel')}</Btn>
+        <Btn variant="danger" disabled={saving} onClick={() => void runBulkTrash(bulkTrash)}>{tr('Move to Trash')}</Btn>
+      </>}>
+        <p><strong>{bulkTrash.length === 1 ? sessionTitle(bulkTrash[0]) : tr('{0} chats', [bulkTrash.length])}</strong></p>
+        <p>{tr(bulkTrash.length === 1 ? 'You can restore this chat for seven days. Original files stay on your computer.' : 'You can restore these chats for seven days. Original files stay on your computer.')}</p>
+    </Dialog>
+    <Dialog open={!!purge.length} compact title={purge.length > 1 ? (selectMode ? tr('Delete {0} chats permanently?', [purge.length]) : tr('Empty Trash?')) : tr('Delete permanently?')}
       onClose={() => setPurge([])} actions={<>
         <Btn data-initial-focus onClick={() => setPurge([])}>{tr('Cancel')}</Btn>
         <Btn variant="danger" onClick={() => {
           for (const chat of purge) if (sessions.includes(chat) && chat.trashedAt) deleteSession(chat.id);
+          setCheckedIds(new Set());
           setSaving(true);
           void flushSessions().finally(() => { setSaving(false); input.current?.focus(); });
           setPurge([]);

@@ -337,5 +337,13 @@
   "guic151": "Öffne zuerst einen Chat.",
   "guic152": "Keine Treffer",
   "guic153": "Vorheriger Treffer",
-  "guic154": "Nächster Treffer"
+  "guic154": "Nächster Treffer",
+  "guic155": "Auswählen",
+  "guic156": "Auswahl beenden",
+  "guic157": "Alle auswählen",
+  "guic158": "Auswahl aufheben",
+  "guic159": "{0} ausgewählt",
+  "guic160": "{0} Chats in den Papierkorb verschieben?",
+  "guic161": "{0} Chats endgültig löschen?",
+  "guic162": "Du kannst diese Chats sieben Tage lang wiederherstellen. Originaldateien bleiben auf deinem Computer."
 }

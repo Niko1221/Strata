@@ -337,5 +337,13 @@
   "guic151": "Abra um chat primeiro.",
   "guic152": "Sem correspondências",
   "guic153": "Correspondência anterior",
-  "guic154": "Próxima correspondência"
+  "guic154": "Próxima correspondência",
+  "guic155": "Selecionar",
+  "guic156": "Concluir seleção",
+  "guic157": "Selecionar tudo",
+  "guic158": "Limpar seleção",
+  "guic159": "{0} selecionado(s)",
+  "guic160": "Mover {0} chats para a Lixeira?",
+  "guic161": "Excluir {0} chats permanentemente?",
+  "guic162": "Você pode restaurar estes chats por sete dias. Os arquivos originais continuam no seu computador."
 }

@@ -337,5 +337,13 @@
   "guic151": "Open a chat first.",
   "guic152": "No matches",
   "guic153": "Previous match",
-  "guic154": "Next match"
+  "guic154": "Next match",
+  "guic155": "Select",
+  "guic156": "Done selecting",
+  "guic157": "Select all",
+  "guic158": "Clear selection",
+  "guic159": "{0} selected",
+  "guic160": "Move {0} chats to Trash?",
+  "guic161": "Delete {0} chats permanently?",
+  "guic162": "You can restore these chats for seven days. Original files stay on your computer."
 }

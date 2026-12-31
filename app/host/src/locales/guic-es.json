@@ -337,5 +337,13 @@
   "guic151": "Abre primero un chat.",
   "guic152": "Sin coincidencias",
   "guic153": "Coincidencia anterior",
-  "guic154": "Siguiente coincidencia"
+  "guic154": "Siguiente coincidencia",
+  "guic155": "Seleccionar",
+  "guic156": "Terminar selección",
+  "guic157": "Seleccionar todo",
+  "guic158": "Limpiar selección",
+  "guic159": "{0} seleccionados",
+  "guic160": "¿Mover {0} chats a la papelera?",
+  "guic161": "¿Eliminar {0} chats permanentemente?",
+  "guic162": "Puedes restaurar estos chats durante siete días. Los archivos originales permanecen en tu equipo."
 }

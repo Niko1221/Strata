@@ -337,5 +337,13 @@
   "guic151": "Ouvrez d’abord un chat.",
   "guic152": "Aucun résultat",
   "guic153": "Résultat précédent",
-  "guic154": "Résultat suivant"
+  "guic154": "Résultat suivant",
+  "guic155": "Sélectionner",
+  "guic156": "Terminer la sélection",
+  "guic157": "Tout sélectionner",
+  "guic158": "Effacer la sélection",
+  "guic159": "{0} sélectionné(s)",
+  "guic160": "Déplacer {0} chats vers la corbeille ?",
+  "guic161": "Supprimer définitivement {0} chats ?",
+  "guic162": "Vous pouvez restaurer ces chats pendant sept jours. Les fichiers d’origine restent sur votre ordinateur."
 }
