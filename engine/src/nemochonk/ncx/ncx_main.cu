@@ -6852,8 +6852,19 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         ? std::min((double)arch.vram_bytes / 1073741824.0, vram_cap_gib)
         : (double)arch.vram_bytes / 1073741824.0;
     if (!std::getenv("NCX_PP_CHUNK") && eff_vram_gib < 7.5) return tmax;
-    const bool peer_all_resident = peer && ((size_t)tier.nhot_active + peer_expert_count >= pack.experts.size()) && (pos + n_tokens <= 65536);
-    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer_all_resident || split_on() || tp_on() || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+    const size_t total_exp = pack.experts.size();
+    const double peer_cov = (peer && total_exp > 0)
+        ? (double)((size_t)tier.nhot_active + peer_expert_count) / (double)total_exp
+        : 0.0;
+    const bool peer_all_resident = peer && ((size_t)tier.nhot_active + peer_expert_count >= total_exp) && (pos + n_tokens <= 65536);
+    // #12860: in --peer-pool with high combined VRAM residency (>= 70% of all experts resident across GPU0+GPU1,
+    // e.g. 2x RTX 3090 holding 84.6% of Ultra / ~95% hit mass), pp_begin evicts 800-1150 hot GPU0 slots and
+    // prefill_super_chunks unconditionally streams all off-card experts over PCIe while competing with peer
+    // transfers, halving prefill (6.6k -> 3.5k tok/s). Skip pp_begin borrow unless NCX_PP_CHUNK explicitly asks
+    // (or streamed host KV needs the 1-layer VRAM mirror).
+    const bool need_kv_mirror = kv_stream_on && (std::min(max_ctx, pos + n_tokens) > kv_resident_cells);
+    const bool peer_high_res_skip = peer && !std::getenv("NCX_PP_CHUNK") && !need_kv_mirror && (peer_cov >= 0.70);
+    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer_all_resident || peer_high_res_skip || split_on() || tp_on() || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
     if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
     const bool small_vram = eff_vram_gib < 10.5;
