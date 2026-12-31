@@ -58,6 +58,13 @@ fn labels(language: &str) -> [&'static str; 5] {
             "Téléchargements",
             "Mise à jour disponible",
         ],
+        "it" => [
+            "Ultima chat completata",
+            "Nuova chat",
+            "Monitor",
+            "Download",
+            "Aggiornamento disponibile",
+        ],
         "pt" => [
             "Última conversa concluída",
             "Nova conversa",
@@ -129,6 +136,14 @@ fn engine_labels(language: &str) -> [&'static str; 6] {
             "Échec du chargement",
             "Charger le dernier modèle",
             "Décharger le modèle",
+        ],
+        "it" => [
+            "Motore fermo",
+            "Caricamento",
+            "In esecuzione",
+            "Caricamento non riuscito",
+            "Carica ultimo modello",
+            "Scarica modello",
         ],
         "pt" => [
             "Motor parado",
@@ -586,6 +601,7 @@ fn recovery_labels(language: &str) -> (&'static str, &'static str) {
         "de" => ("Fenster neu laden", "Protokollordner öffnen"),
         "es" => ("Recargar ventana", "Abrir carpeta de registros"),
         "fr" => ("Recharger la fenêtre", "Ouvrir le dossier des journaux"),
+        "it" => ("Ricarica finestra", "Apri cartella dei log"),
         "pt" => ("Recarregar janela", "Abrir pasta de registros"),
         "zh" => ("重新加载窗口", "打开日志文件夹"),
         "ja" => ("ウインドウを再読み込み", "ログフォルダを開く"),
@@ -858,7 +874,7 @@ mod tests {
     fn both_native_recovery_commands_have_localized_labels() {
         let english = ("Reload window", "Open logs folder");
         assert_eq!(recovery_labels("unknown"), english);
-        for language in ["de", "es", "fr", "pt", "zh", "ja", "ko", "ru", "he"] {
+        for language in ["de", "es", "fr", "it", "pt", "zh", "ja", "ko", "ru", "he"] {
             let (reload, logs) = recovery_labels(language);
             assert!(!reload.is_empty() && reload != english.0);
             assert!(!logs.is_empty() && logs != english.1);
@@ -964,7 +980,7 @@ mod tests {
     #[test]
     fn engine_tray_labels_sanitization_and_actions() {
         let en = engine_labels("en");
-        for lang in ["de", "es", "fr", "pt", "zh", "ja", "ko", "ru", "he"] {
+        for lang in ["de", "es", "fr", "it", "pt", "zh", "ja", "ko", "ru", "he"] {
             let loc = engine_labels(lang);
             for i in 0..6 {
                 assert!(!loc[i].is_empty() && loc[i] != en[i], "lang={lang} idx={i}");
