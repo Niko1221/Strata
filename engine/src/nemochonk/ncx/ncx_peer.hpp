@@ -105,11 +105,12 @@ public:
     static constexpr int kDirectMaxT = 8;
 
 private:
+    void cleanup();
     bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
     void dispatch_slice(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0, int buf = 0);
     const __nv_bfloat16* last_lat0_ = nullptr;
     float last_clamp_ = 0.0f;
-    bool direct_ = true, timing_ = false, sm120_ar_ = false;
+    bool direct_ = true, timing_ = false, sm120_ar_ = false, xs1_a_owned_ = false;
     cudaEvent_t tev_[2][64] = {}, tev1_[2][64] = {};
     void* mb_ = nullptr;          // Mailbox in pinned host memory
     uint32_t* d_c0_ = nullptr;    // per-card call counters

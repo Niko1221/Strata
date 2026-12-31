@@ -334,9 +334,117 @@ bool peer_plan_owner(const Pack& pack, const uint64_t cap[2], double s0, PeerPla
 // ---------------------------------------------------------------------------------------------
 // PeerExperts
 // ---------------------------------------------------------------------------------------------
+void PeerExperts::cleanup() {
+    if (sm120_ar_) {
+        if (inited_ && !sm120::peer_ar_ok()) {
+            std::fprintf(stderr, "[ncx-peer] WARN: Task 20 AllReduce channel reported non-OK status before teardown\n");
+        }
+        sm120::peer_ar_destroy();
+        sm120_ar_ = false;
+    }
+    if (dev1_ >= 0 && cudaSetDevice(dev1_) == cudaSuccess) {
+        if (s1_) (void)cudaStreamSynchronize(s1_);
+        for (int t = 0; t <= kDirectMaxT; ++t) {
+            if (gexec1_[t]) { (void)cudaGraphExecDestroy((cudaGraphExec_t)gexec1_[t]); gexec1_[t] = nullptr; }
+        }
+        for (int s = 0; s < 64; ++s) {
+            if (tev1_[0][s]) { (void)cudaEventDestroy(tev1_[0][s]); tev1_[0][s] = nullptr; }
+            if (tev1_[1][s]) { (void)cudaEventDestroy(tev1_[1][s]); tev1_[1][s] = nullptr; }
+        }
+        if (head_on_) {
+            if (cb1_) { cublasDestroy(reinterpret_cast<cublasHandle_t>(cb1_)); cb1_ = nullptr; }
+            cudaFree(d_hq1_); d_hq1_ = nullptr;
+            cudaFree(d_hsc1_); d_hsc1_ = nullptr;
+            cudaFree(d_hraw1_); d_hraw1_ = nullptr;
+            cudaFree(d_hhi1_); d_hhi1_ = nullptr;
+            cudaFree(d_hsd1_); d_hsd1_ = nullptr;
+            cudaFree(d_hsu1_); d_hsu1_ = nullptr;
+            cudaFree(d_hbf1_); d_hbf1_ = nullptr;
+            cudaFree(d_hx1_); d_hx1_ = nullptr;
+            cudaFree(d_hxh1_); d_hxh1_ = nullptr;
+            cudaFree(d_hlog1_); d_hlog1_ = nullptr;
+            cudaFree(d_hamax_id1_); d_hamax_id1_ = nullptr;
+            cudaFree(d_hamax_val1_); d_hamax_val1_ = nullptr;
+            if (ev_hout_) { cudaEventDestroy(ev_hout_); ev_hout_ = nullptr; }
+            if (h_hx_) { cudaFreeHost(h_hx_); h_hx_ = nullptr; }
+            if (h_hlog_) { cudaFreeHost(h_hlog_); h_hlog_ = nullptr; }
+            if (h_hamax_id_) { cudaFreeHost(h_hamax_id_); h_hamax_id_ = nullptr; }
+            if (h_hamax_val_) { cudaFreeHost(h_hamax_val_); h_hamax_val_ = nullptr; }
+            head_on_ = false;
+        }
+        for (int b = 0; b < 2; ++b) if (h_wts_[b]) { cudaFreeHost(h_wts_[b]); h_wts_[b] = nullptr; }
+        if (d_c1_) { cudaFree(d_c1_); d_c1_ = nullptr; }
+        cudaFree(d_sum1_); d_sum1_ = nullptr;
+        cudaFree(d_sec1_); d_sec1_ = nullptr;
+        cudaFree(d_tab1_); d_tab1_ = nullptr;
+        cudaFree(d_e8p1_); d_e8p1_ = nullptr;
+        cudaFree(d_ids1_); d_ids1_ = nullptr;
+        cudaFree(d_wts1_); d_wts1_ = nullptr;
+        cudaFree(d_lat1_); d_lat1_ = nullptr;
+        cudaFree(d_part1_); d_part1_ = nullptr;
+        cudaFree(d_ar_sum1_); d_ar_sum1_ = nullptr;
+        cudaFree(xs1_.zp); xs1_.zp = nullptr;
+        cudaFree(xs1_.zh); xs1_.zh = nullptr;
+        if (xs1_a_owned_) cudaFree(xs1_.a);
+        xs1_.a = nullptr; xs1_a_owned_ = false;
+        cudaFree(xs1_.h); xs1_.h = nullptr;
+        cudaFree(xs1_.y); xs1_.y = nullptr;
+        cudaFree(xs1_.aq); xs1_.aq = nullptr;
+        cudaFree(xs1_.as); xs1_.as = nullptr;
+#if defined(STRATA_USE_HIP)
+        for (int i = 0; i < kPipeSlots; ++i) {
+            if (ev_out_[i]) { cudaEventDestroy(ev_out_[i]); ev_out_[i] = nullptr; }
+            if (ev_rd_[i]) { cudaEventDestroy(ev_rd_[i]); ev_rd_[i] = nullptr; }
+        }
+#else
+        for (int b = 0; b < 2; ++b) {
+            if (ev_out_[b]) { cudaEventDestroy(ev_out_[b]); ev_out_[b] = nullptr; }
+        }
+#endif
+        if (s1_) { cudaStreamDestroy(s1_); s1_ = nullptr; }
+    }
+    if (cudaSetDevice(dev0_) == cudaSuccess) {
+        if (ev_hin_) { cudaEventDestroy(ev_hin_); ev_hin_ = nullptr; }
+        for (int s = 0; s < 64; ++s) {
+            if (tev_[0][s]) { (void)cudaEventDestroy(tev_[0][s]); tev_[0][s] = nullptr; }
+            if (tev_[1][s]) { (void)cudaEventDestroy(tev_[1][s]); tev_[1][s] = nullptr; }
+        }
+        if (d_c0_) { cudaFree(d_c0_); d_c0_ = nullptr; }
+        if (mb_) { cudaFreeHost(mb_); mb_ = nullptr; }
+        cudaFree(d_sec0_); d_sec0_ = nullptr;
+        cudaFree(d_tab0_); d_tab0_ = nullptr;
+        cudaFree(d_own1_); d_own1_ = nullptr;
+        cudaFree(d_part0_); d_part0_ = nullptr;
+        cudaFree(d_ar_sum0_); d_ar_sum0_ = nullptr;
+#if defined(STRATA_USE_HIP)
+        for (int i = 0; i < kPipeSlots; ++i) {
+            if (ev_in_[i]) { cudaEventDestroy(ev_in_[i]); ev_in_[i] = nullptr; }
+            if (ev_yp_[i]) { cudaEventDestroy(ev_yp_[i]); ev_yp_[i] = nullptr; }
+            if (ev_merge_[i]) { cudaEventDestroy(ev_merge_[i]); ev_merge_[i] = nullptr; }
+        }
+        for (int b = 0; b < 2; ++b) {
+            cudaFree(d_yp0_[b]); d_yp0_[b] = nullptr;
+            if (h_disp_[b]) { cudaFreeHost(h_disp_[b]); h_disp_[b] = nullptr; }
+            if (h_ret_[b]) { cudaFreeHost(h_ret_[b]); h_ret_[b] = nullptr; }
+        }
+#else
+        for (int b = 0; b < 2; ++b) {
+            cudaFree(d_yp0_[b]); d_yp0_[b] = nullptr;
+            if (h_disp_[b]) { cudaFreeHost(h_disp_[b]); h_disp_[b] = nullptr; }
+            if (h_ret_[b]) { cudaFreeHost(h_ret_[b]); h_ret_[b] = nullptr; }
+            if (ev_in_[b]) { cudaEventDestroy(ev_in_[b]); ev_in_[b] = nullptr; }
+            if (ev_yp_[b]) { cudaEventDestroy(ev_yp_[b]); ev_yp_[b] = nullptr; }
+            if (ev_merge_[b]) { cudaEventDestroy(ev_merge_[b]); ev_merge_[b] = nullptr; }
+        }
+#endif
+        if (s0c_) { cudaStreamDestroy(s0c_); s0c_ = nullptr; }
+    }
+    (void)cudaGetLastError();
+    inited_ = false;
+}
+
 PeerExperts::~PeerExperts() {
-    if (!inited_) return;
-    if (timing_) {  // NCX_PEER_TIME=1 (needs NCX_NO_GRAPH=1): send -> combine time of each layer of the last step
+    if (inited_ && timing_) {  // NCX_PEER_TIME=1 (needs NCX_NO_GRAPH=1): send -> combine time of each layer of the last step
         cudaSetDevice(dev0_);
         cudaDeviceSynchronize();
         double tot = 0;
@@ -364,69 +472,15 @@ PeerExperts::~PeerExperts() {
             }
         }
     }
-    if (sm120_ar_) {
-        if (!sm120::peer_ar_ok()) {
-            std::fprintf(stderr, "[ncx-peer] WARN: Task 20 AllReduce channel reported non-OK status before teardown\n");
-        }
-        sm120::peer_ar_destroy();
-        sm120_ar_ = false;
-    }
-    cudaSetDevice(dev1_);
-    cudaStreamSynchronize(s1_);
-    if (head_on_) {
-        if (cb1_) cublasDestroy(reinterpret_cast<cublasHandle_t>(cb1_));
-        cudaFree(d_hq1_); cudaFree(d_hsc1_); cudaFree(d_hraw1_); cudaFree(d_hhi1_);
-        cudaFree(d_hsd1_); cudaFree(d_hsu1_); cudaFree(d_hbf1_);
-        cudaFree(d_hx1_); cudaFree(d_hxh1_); cudaFree(d_hlog1_);
-        cudaFree(d_hamax_id1_); cudaFree(d_hamax_val1_);
-        if (ev_hout_) cudaEventDestroy(ev_hout_);
-        if (h_hx_) cudaFreeHost(h_hx_);
-        if (h_hlog_) cudaFreeHost(h_hlog_);
-        if (h_hamax_id_) cudaFreeHost(h_hamax_id_);
-        if (h_hamax_val_) cudaFreeHost(h_hamax_val_);
-        cudaSetDevice(dev0_);
-        if (ev_hin_) cudaEventDestroy(ev_hin_);
-        cudaSetDevice(dev1_);
-    }
-    for (int b = 0; b < 2; ++b) if (h_wts_[b]) cudaFreeHost(h_wts_[b]);
-    cudaFree(d_sum1_);
-    cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_wts1_); cudaFree(d_lat1_);
-    cudaFree(d_part1_); cudaFree(d_ar_sum1_);
-    cudaFree(xs1_.zp); cudaFree(xs1_.zh); cudaFree(xs1_.h); cudaFree(xs1_.a); cudaFree(xs1_.y);
-    cudaFree(xs1_.aq); cudaFree(xs1_.as);
-#if defined(STRATA_USE_HIP)
-    for (int i = 0; i < kPipeSlots; ++i) {
-        if (ev_out_[i]) cudaEventDestroy(ev_out_[i]);
-        if (ev_in_[i]) cudaEventDestroy(ev_in_[i]);
-        if (ev_yp_[i]) cudaEventDestroy(ev_yp_[i]);
-        if (ev_merge_[i]) cudaEventDestroy(ev_merge_[i]);
-        if (ev_rd_[i]) cudaEventDestroy(ev_rd_[i]);
-    }
-#else
-    cudaEventDestroy(ev_out_[0]); cudaEventDestroy(ev_out_[1]);
-#endif
-    cudaStreamDestroy(s1_);
-    cudaSetDevice(dev0_);
-    cudaFree(d_sec0_); cudaFree(d_tab0_); cudaFree(d_own1_);
-    cudaFree(d_part0_); cudaFree(d_ar_sum0_);
-#if defined(STRATA_USE_HIP)
-    for (int b = 0; b < 2; ++b) {
-        cudaFree(d_yp0_[b]);
-        if (h_disp_[b]) cudaFreeHost(h_disp_[b]);
-        if (h_ret_[b]) cudaFreeHost(h_ret_[b]);
-    }
-#else
-    for (int b = 0; b < 2; ++b) {
-        cudaFree(d_yp0_[b]);
-        if (h_disp_[b]) cudaFreeHost(h_disp_[b]);
-        if (h_ret_[b]) cudaFreeHost(h_ret_[b]);
-        cudaEventDestroy(ev_in_[b]); cudaEventDestroy(ev_yp_[b]); cudaEventDestroy(ev_merge_[b]);
-    }
-#endif
-    cudaStreamDestroy(s0c_);
+    cleanup();
 }
 
 bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool force_staged, std::string& err, bool pool) {
+    struct InitGuard {
+        PeerExperts* self;
+        bool ok = false;
+        ~InitGuard() { if (!ok) self->cleanup(); }
+    } init_guard{this};
     dev0_ = dev0;
     dev1_ = dev1;
     tmax_ = tmax;
@@ -559,12 +613,29 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     PCK(cudaMalloc(&xs1_.zp, (size_t)tmax * 768 * 4));
     PCK(cudaMalloc(&xs1_.zh, (size_t)tmax * 768 * 4));
     PCK(cudaMalloc(&xs1_.h, (size_t)tmax * 10 * 4096 * 4));
-    PCK(cudaMalloc(&xs1_.a, (size_t)tmax * 10 * 4096 * 4));
+    // #12859: alias xs1_.a to xs1_.h whenever the peer GPU does not need separate f16tc activation staging
+    // (saves 320 MiB at tmax=2048 on Ampere/Ada/Blackwell/Pascal/HIP, matching alloc_row_scratch()).
+    bool peer_f16tc = false;
+#if !defined(STRATA_USE_HIP)
+    {
+        cudaDeviceProp dp1{};
+        if (cudaGetDeviceProperties(&dp1, dev1) == cudaSuccess) {
+            peer_f16tc = (dp1.major == 7);
+        }
+    }
+#endif
+    if (peer_f16tc) {
+        PCK(cudaMalloc(&xs1_.a, (size_t)tmax * 10 * 4096 * 4));
+        xs1_a_owned_ = true;
+    } else {
+        xs1_.a = xs1_.h;
+        xs1_a_owned_ = false;
+    }
     PCK(cudaMalloc(&xs1_.y, sz_y_));
     (void)pool;
     PCK(cudaMalloc(&xs1_.aq, (size_t)tmax * 10 * 8192));
     PCK(cudaMalloc(&xs1_.as, (size_t)tmax * 10 * 32 * 4));
-    if (!reserve_expert_verify()) { err = "peer device: no memory for the expert verify buffers"; return false; }
+    if (!reserve_expert_verify()) { err = "peer device: no memory for the expert verify buffers"; cleanup(); return false; }
     // ---- primary ----
     PCK(cudaSetDevice(dev0));
     PCK(cudaStreamCreateWithFlags(&s0c_, cudaStreamNonBlocking));
@@ -607,8 +678,18 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     direct_ = !pool;  // pool classification synchronizes the host, so never poll a mailbox
 #if defined(STRATA_USE_HIP)
     direct_ = false;  // direct-mode mailboxes use CUDA PTX; HIP uses the host-staged/P2P transport
+#else
+    // #12887: Pascal (sm_6x, e.g. 2x Quadro P6000 in a Proxmox/VFIO VM) without P2P uses host-staged async
+    // transport by default instead of spin-polling mapped host memory across virtualized PCIe root complexes.
+    if (direct_ && !p2p_) {
+        cudaDeviceProp dp0{}, dp1{};
+        if ((cudaGetDeviceProperties(&dp0, dev0) == cudaSuccess && dp0.major < 7) ||
+            (cudaGetDeviceProperties(&dp1, dev1) == cudaSuccess && dp1.major < 7)) {
+            direct_ = false;
+        }
+    }
 #endif
-    if (const char* v = std::getenv("NCX_PEER_DIRECT")) if (!std::atoi(v)) direct_ = false;
+    if (const char* v = std::getenv("NCX_PEER_DIRECT")) direct_ = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_NO_GRAPH")) if (std::atoi(v)) direct_ = false;
     if (tmax < kDirectMaxT) direct_ = false;
     timing_ = std::getenv("NCX_PEER_TIME") != nullptr;
@@ -637,6 +718,7 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     }
 #endif
     inited_ = true;
+    init_guard.ok = true;
     return true;
 }
 
