@@ -24414,10 +24414,31 @@ int main(int argc, char** argv) {
             });
         }
 #endif
+#if defined(STRATA_GPU_METAL) && defined(STRATA_Q4_LITE)
+        auto next_line = [&](std::string& out, bool allow_idle_spill = true) -> bool {
+#else
         auto next_line = [&](std::string& out) -> bool {
+#endif
             std::unique_lock<std::mutex> lk(in_mu);
             const auto ready = [&] { return !in_lines.empty() || in_eof; };
 #if defined(STRATA_GPU_METAL)
+#if defined(STRATA_Q4_LITE)
+            // #11963: share one idle-spill deadline across the Metal arena wait loops and the
+            // post-loop spill wait so --conversation-spill-idle-s fires while the engine is idle
+            // (disabled on the mid-generation MQ grammar reply wait).
+            bool spill_pending = allow_idle_spill && spill_persist_one && o.conversation_spill_idle_s > 0;
+            auto spill_due = spill_pending
+                ? (std::chrono::steady_clock::now() + std::chrono::seconds(o.conversation_spill_idle_s))
+                : std::chrono::steady_clock::time_point{};
+            auto maybe_spill_due = [&]() {
+                if (!spill_pending || std::chrono::steady_clock::now() < spill_due) return;
+                lk.unlock();
+                const bool more = (spill_live && spill_live("idle", std::nullopt)) || spill_persist_one("idle");
+                lk.lock();
+                if (more) spill_due = std::chrono::steady_clock::now() + std::chrono::seconds(o.conversation_spill_idle_s);
+                else spill_pending = false;
+            };
+#endif
             const long idle_ms = 0;   // no fixed idle timer: the arena follows memory (see window.cpp)
             const bool on_pressure = true;
             if (strata::metal_engine::arena_dynamic()) {
@@ -24454,6 +24475,9 @@ int main(int argc, char** argv) {
                         roomy_since = {};
                     }
                     lk.lock();
+#if defined(STRATA_Q4_LITE)
+                    maybe_spill_due();
+#endif
                 }
             }
             // not elastic: the whole arena (or a resident model's pages) goes back after IDLE_RELEASE_MS, or as soon as
@@ -24469,11 +24493,19 @@ int main(int argc, char** argv) {
                         lk.lock();
                         break;
                     }
+#if defined(STRATA_Q4_LITE)
+                    maybe_spill_due();
+#endif
                 }
             }
 #endif
             // --conversation-spill-idle-s: no request for that long - write the live conversation, then the parked ones the SSD
             // tier lacks, one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write)
+#if defined(STRATA_GPU_METAL) && defined(STRATA_Q4_LITE)
+            while (spill_pending && !in_cv.wait_until(lk, spill_due, ready)) {
+                maybe_spill_due();
+            }
+#else
             while (spill_persist_one && o.conversation_spill_idle_s > 0 &&
                    !in_cv.wait_for(lk, std::chrono::seconds(o.conversation_spill_idle_s), ready)) {
                 lk.unlock();
@@ -24481,6 +24513,7 @@ int main(int argc, char** argv) {
                 lk.lock();
                 if (!more) break;
             }
+#endif
             in_cv.wait(lk, ready);
 #if defined(STRATA_Q4_LITE)
             spill_guard.next_period();   // (what was short of disk space is tried again in the next quiet period)
@@ -39370,7 +39403,11 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     mq_asked = T;
                     std::string gm_line, gm_err;
+#if defined(STRATA_GPU_METAL) && defined(STRATA_Q4_LITE)
+                    if (!next_line(gm_line, false)) { finish = "cancel"; break; }   // the server closed stdin
+#else
                     if (!next_line(gm_line)) { finish = "cancel"; break; }   // the server closed stdin
+#endif
                     if (!strata::core::mask_parse_reply_rows(gm_line, gm_on, gm_rows, gm_words, gm_cut, gm_err)) {
                         std::fprintf(stderr, "strata serve: %s; the request ends\n", gm_err.c_str());
                         finish = "cancel";

@@ -434,6 +434,9 @@ public:
         const bool ok = ::close(fd_) == 0;
         if (!ok) { kind_ = errno_kind(errno); error_ = std::strerror(errno); }
         fd_ = -1;
+#if defined(__APPLE__) && defined(F_NOCACHE) && defined(STRATA_Q4_LITE)
+        direct_ = nocache_ = false;
+#endif
         return ok;
     }
     const std::string& error() const { return error_; }
@@ -445,7 +448,18 @@ private:
     // O_DIRECT is switched on the open descriptor: a filesystem that refuses it (EINVAL, e.g. tmpfs) keeps buffered
     // I/O, and the file is never opened twice
     void try_direct() {
+#if defined(__APPLE__) && defined(F_NOCACHE) && defined(STRATA_Q4_LITE)
+        // #11858: F_NOCACHE keeps macOS session spill writes and reads out of the unified buffer cache
+        // without direct-I/O alignment padding; STRATA_SESSION_BUFFERED=1 disables it.
+        if (buffered_forced()) return;
+        if (::fcntl(fd_, F_NOCACHE, 1) == 0) {
+            nocache_ = true;
+            return;
+        }
+        if (O_DIRECT == 0) return;
+#else
         if (O_DIRECT == 0 || buffered_forced()) return;
+#endif
         const int fl = ::fcntl(fd_, F_GETFL);
         direct_ = fl >= 0 && ::fcntl(fd_, F_SETFL, fl | O_DIRECT) == 0;
     }
@@ -457,6 +471,9 @@ private:
     }
     int fd_ = -1;
     bool direct_ = false, missing_ = false, refused_ = false;
+#if defined(__APPLE__) && defined(F_NOCACHE) && defined(STRATA_Q4_LITE)
+    bool nocache_ = false;
+#endif
     SessionError kind_ = SessionError::io;
     std::string error_;
 };
