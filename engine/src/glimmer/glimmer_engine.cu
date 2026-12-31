@@ -1799,6 +1799,11 @@ struct GlimmerEngine::Impl {
         return matched;
     }
 
+    // Dedicated pre-penalty pinned host logits snapshot so next_token's D2H cannot clobber LP (#11761).
+    PinnedBuf<float> h_raw_logits;
+    std::string last_lp_line;
+    std::vector<int32_t> lp_ord;
+
     // Dual-GPU synchronization & staging
     PinnedBuf<float> h_stage_res;
     bool p2p_ok = false;
@@ -2123,6 +2128,26 @@ struct GlimmerEngine::Impl {
         }
         void disarm() { active = false; }
     };
+
+    void fetch_raw_logits_host(int row_idx) {
+        const int td = tail_device();
+        auto& w = ws[td];
+        const size_t vocab = static_cast<size_t>(model.cfg.vocab_size);
+        if (h_raw_logits.count() < vocab) h_raw_logits.alloc(vocab);
+        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            h_raw_logits.get(),
+            w.logits + static_cast<size_t>(row_idx) * vocab,
+            vocab * sizeof(float),
+            cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+    }
+
+    void format_lp_line_from_host_logits(int32_t token, const SampleOptions& opts) {
+        last_lp_line = format_lp_line(
+            h_raw_logits.get(), model.cfg.vocab_size, token,
+            opts.logprobs_k, opts.allowed_token_ids, lp_ord);
+    }
 
     void invalidate_cache() {
         cached_prompt.clear();
@@ -9169,8 +9194,10 @@ struct GlimmerEngine::Impl {
             // GL-30 (#11629): Grow elastic KV as decoding advances rather than pre-mapping full max_tokens.
             ensure_kv_mapped(std::min(max_ctx, n_prompt + 64));
 
+            const bool want_lp = (opts.logprobs_k >= 0);
             const bool pen_on = opts.penalties_active();
-            const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
+            const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on && !want_lp);
+            last_lp_line.clear();
             for (int off = 0; off < n_prompt; off += kMaxChunk) {
                 const int chunk = std::min(kMaxChunk, n_prompt - off);
                 const bool is_last = (off + chunk == n_prompt);
@@ -9192,8 +9219,10 @@ struct GlimmerEngine::Impl {
             if (greedy_fast) {
                 tok = read_argmax_one();
             } else {
+                if (want_lp) fetch_raw_logits_host(0);
                 if (pen_on) apply_penalties_gpu(0, 1, st.pen_hist, nullptr, opts);
                 tok = next_token(0, opts, st.rng);
+                if (want_lp) format_lp_line_from_host_logits(tok, opts);
             }
             if (pen_on) st.pen_hist.push_back(tok);
 
@@ -9269,8 +9298,10 @@ struct GlimmerEngine::Impl {
             kv_pool.complete_release(batch_fence);
         }
 
+        const bool want_lp = (opts.logprobs_k >= 0);
         const bool pen_on = opts.penalties_active();
-        const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
+        const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on && !want_lp);
+        last_lp_line.clear();
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
         // prefix-reusing Slots 1..N evaluate the final prompt token through the exact same T=1 path.
         // E7: When live slots are actively decoding, invoke on_prefill_chunk between chunks so active streams continue (#11809).
@@ -9332,8 +9363,10 @@ struct GlimmerEngine::Impl {
         if (greedy_fast) {
             tok = read_argmax_one();
         } else {
+            if (want_lp) fetch_raw_logits_host(0);
             if (pen_on) apply_penalties_gpu(0, 1, st.pen_hist, nullptr, opts);
             tok = next_token(0, opts, st.rng);
+            if (want_lp) format_lp_line_from_host_logits(tok, opts);
         }
         if (pen_on) st.pen_hist.push_back(tok);
 
@@ -9760,6 +9793,10 @@ void GlimmerEngine::invalidate_cache() {
         Impl::reset_slot_meta(st);
         st.generated = 0;
     }
+}
+
+const std::string& GlimmerEngine::last_lp_line() const {
+    return impl_->last_lp_line;
 }
 
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
@@ -10205,12 +10242,15 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         throw std::runtime_error("Cannot run solo generate while batch slots are active");
     }
 
-    const bool use_dflash = impl_->model.df_cfg.enabled;
+    const bool want_lp = (opts.logprobs_k >= 0);
+    const bool has_dflash = impl_->model.df_cfg.enabled;
+    const bool use_dflash = has_dflash && !want_lp;
     const bool pen_on = opts.penalties_active();
-    const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
+    const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on && !want_lp);
+    impl_->last_lp_line.clear();
     // GL-30 (#11629): Reserve prompt + first decode block; step loops map their own span as decoding grows.
     impl_->ensure_kv_mapped(std::min(impl_->max_ctx,
-                                     start_pos + n_prompt + (use_dflash ? impl_->model.df_cfg.block_size : 1) + 64));
+                                     start_pos + n_prompt + (has_dflash ? impl_->model.df_cfg.block_size : 1) + 64));
 
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     int cached = 0;
@@ -10279,7 +10319,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 impl_->release_slot_pages_sync(impl_->solo_slot, keep_pages);
             }
         }
-        if (use_dflash && resume_pos > 0) {
+        if (has_dflash && resume_pos > 0) {
             // Never wipe target prefix cache due to draft KV ring eviction; clamp draft attention instead (#11186).
             const int64_t df_resume = compute_draft_resume_floor(
                 resume_pos, impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
@@ -10332,7 +10372,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         const int chunk = std::min(chunk_cap, n_prompt - off);
         const bool is_last = (off + chunk == n_prompt);
         const bool need_taps = use_dflash && (pos + chunk > tap_start_pos);
-        if (use_dflash && !need_taps) {
+        if (has_dflash && !need_taps) {
             impl_->draft_kv_valid_from = std::max(
                 impl_->draft_kv_valid_from, static_cast<int64_t>(pos) + chunk);
         }
@@ -10438,6 +10478,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     if (greedy_fast) {
         tok = prefill_argmax_ready ? prefill_argmax_tok : impl_->read_argmax_one();
     } else {
+        if (want_lp) impl_->fetch_raw_logits_host(0);
         if (pen_on) impl_->apply_penalties_gpu(0, 1, pen_hist, nullptr, opts);
         if (impl_->use_ze_spec && opts.temperature > 0.0f) {
             const int td = impl_->tail_device();
@@ -10452,6 +10493,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         } else {
             tok = impl_->next_token(0, opts, rng);
         }
+        if (want_lp) impl_->format_lp_line_from_host_logits(tok, opts);
     }
     if (pen_on) pen_hist.push_back(tok);
 
@@ -10515,7 +10557,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
 
     // Decoupled Suffix Lookahead: runs cleanly standalone (NO DFlash-2 required) AND chained ahead of DFlash-2!
-    const bool suffix_active = impl_->use_suffix && (opts.temperature <= 0.0f || impl_->use_ze_spec);
+    const bool suffix_active = impl_->use_suffix && !want_lp && (opts.temperature <= 0.0f || impl_->use_ze_spec);
     if (suffix_active) {
         const auto& suf_seed = (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
                                    ? *penalty_prompt_override
@@ -10529,10 +10571,14 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                               greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw,
                               capture_taps);
         if (capture_taps) impl_->ingest_draft_taps(1, pos);
+        else if (has_dflash) {
+            impl_->draft_kv_valid_from = std::max(impl_->draft_kv_valid_from, static_cast<int64_t>(pos) + 1);
+        }
         int32_t next_tok = 0;
         if (greedy_fast) {
             next_tok = impl_->read_argmax_one();
         } else {
+            if (want_lp) impl_->fetch_raw_logits_host(0);
             if (pen_on) impl_->apply_penalties_gpu(0, 1, pen_hist, nullptr, opts);
             if (impl_->use_ze_spec && opts.temperature > 0.0f) {
                 const int td = impl_->tail_device();
@@ -10547,6 +10593,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             } else {
                 next_tok = impl_->next_token(0, opts, rng);
             }
+            if (want_lp) impl_->format_lp_line_from_host_logits(next_tok, opts);
         }
         ++pos;
         tok = next_tok;
