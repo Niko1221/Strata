@@ -6727,7 +6727,7 @@ bool Engine::ensure_kv_for(int tokens, int slot) {
             if (wddm_snapshot(&ws)) {
                 const size_t total = (size_t)(ws.driver_total ? ws.driver_total : ws.adapter_total);
                 if (total > 0) {
-                    const size_t reserve = kv_headroom + (1280ull << 20);
+                    const size_t reserve = ncx::win_wddm_kv_reserve_bytes(total, kv_headroom);
                     size_t cap = total > reserve ? total - reserve : 0;
                     const size_t bmargin = 256ull << 20;
                     if ((size_t)ws.dxgi_budget > bmargin && cap > 0) cap = std::min(cap, (size_t)ws.dxgi_budget - bmargin);

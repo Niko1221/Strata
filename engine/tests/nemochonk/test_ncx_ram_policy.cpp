@@ -95,6 +95,22 @@ int main() {
         expect(t_full == 16 * GiB, "#12868 full reset with headroom restores full pool_reserved");
     }
 
+    // 7. #12873: 128 GB RAM workstation scales pinned RAM cap safely above 28 GiB while 12 GB WDDM KV reserve avoids double-subtraction
+    {
+        const double cap_128_512k = ncx::win_cuda_wddm_pin_cap_gib(128.0, 112.0, 5.0, false);
+        expect(cap_128_512k >= 50.0 && cap_128_512k <= 58.0,
+               "#12873 128 GB RAM + 512K KV headroom pins 57.5 GiB (all IQ3_S experts fit in pinned RAM, < 64 GiB WDDM cliff)");
+        const double cap_64_unchanged = ncx::win_cuda_wddm_pin_cap_gib(64.0, 52.0, 0.0, false);
+        expect(near(cap_64_unchanged, 28.0), "#12873 preserves 28 GiB cap on 64 GB RAM (#12479)");
+
+        constexpr size_t GiB = 1024ull * 1024ull * 1024ull;
+        constexpr size_t MiB = 1024ull * 1024ull;
+        const size_t res_12 = ncx::win_wddm_kv_reserve_bytes(12 * GiB, (size_t)(1.15 * (double)GiB));
+        expect(res_12 == 1280 * MiB, "#12873 12 GB card does not double-subtract kv_headroom + 1280 MiB");
+        const size_t res_24 = ncx::win_wddm_kv_reserve_bytes(24 * GiB, (size_t)(1.15 * (double)GiB));
+        expect(res_24 == (size_t)(1.15 * (double)GiB) + 1280 * MiB, "#12873 >16 GB card keeps full kv_headroom + 1280 MiB (#11895)");
+    }
+
     std::printf("ncx_ram_policy_test: %s (%d failures)\n", fail ? "FAIL" : "PASS", fail);
     return fail ? 1 : 0;
 }

@@ -24,14 +24,28 @@ inline double win_commit_usable_gib(double avail_commit_gib, double total_commit
 }
 
 // Windows discrete CUDA WDDM safe auto-pinning cap (GiB): stays cleanly below WDDM's 50%-of-RAM shared GPU memory cliff
-// so auto pinned allocation never triggers CUDA 13.3+'s CUDA_ERROR_ALREADY_MAPPED (208) context-poisoning bug (#12479).
+// so auto pinned allocation never triggers CUDA 13.3+'s CUDA_ERROR_ALREADY_MAPPED (208) context-poisoning bug (#12479),
+// while scaling above 28 GiB on >64 GB workstations (e.g. 128 GB RAM + 12 GB GPU #12873) so large IQ3_S/IQ4_XS models
+// keep 100% of non-resident experts in fast pinned RAM instead of spilling to pageable RAM.
 inline double win_cuda_wddm_pin_cap_gib(double total_phys_gib, double avail_phys_gib, double kv_headroom_gib, bool vision_cpu) {
-    const double slice_cap = avail_phys_gib >= 32.0 ? 28.0 : 22.0;
-    if (!(total_phys_gib > 0.0) || !std::isfinite(total_phys_gib)) return slice_cap;
+    const double base_cap = avail_phys_gib >= 32.0 ? 28.0 : 22.0;
+    if (!(total_phys_gib > 0.0) || !std::isfinite(total_phys_gib)) return base_cap;
     const double wddm_shared_cap = total_phys_gib * 0.50;
     const double reserve = 1.5 + std::max(0.0, kv_headroom_gib) + (vision_cpu ? 1.5 : 0.0);
     const double safe_wddm = std::max(0.0, wddm_shared_cap - reserve);
+    const double slice_cap = (total_phys_gib > 68.0) ? std::max(base_cap, total_phys_gib * 0.45) : base_cap;
     return std::min(slice_cap, safe_wddm);
+}
+
+// Windows WDDM dedicated-VRAM reserve ceiling during elastic KV growth (#12148, #12873):
+// On >16 GiB GPUs (e.g. 24-32 GB), keep kv_headroom + 1.25 GiB unused to absorb mid-prefill DXGI budget drops (#11895).
+// On <=16 GiB GPUs (e.g. RTX 3060 / 5070 12 GB), kv_headroom already holds the 1.15 GiB WDDM reserve; adding another
+// 1.25 GiB on top (2.40 GiB total) immediately evicts ~35% of the hot expert pool on the first prompt, halving decode.
+// Keeping max(kv_headroom, 1.25 GiB) alongside live (dxgi_budget - 256 MiB) avoids both WDDM paging and premature eviction.
+inline size_t win_wddm_kv_reserve_bytes(size_t total_vram_bytes, size_t kv_headroom_bytes) {
+    constexpr size_t kExtra = 1280ull << 20;
+    if (total_vram_bytes <= (16ull << 30)) return std::max(kv_headroom_bytes, kExtra);
+    return kv_headroom_bytes + kExtra;
 }
 
 // True when a Windows CUDA pinned allocation error indicates WDDM ceiling/poison (2=OOM, 208=CUDA_ERROR_ALREADY_MAPPED,
@@ -57,7 +71,11 @@ inline double compute_pinned_budget_gib(double ram_gib_arg, double avail_phys_gi
                 const double cap = win_cuda_wddm_pin_cap_gib(total_phys_gib, avail_phys_gib, kv_headroom_gib, vision_cpu);
                 if (budget > cap) budget = cap;
             } else {
-                const double cap = avail_phys_gib >= 32.0 ? 28.0 : 22.0;
+                const double base_cap = avail_phys_gib >= 32.0 ? 28.0 : 22.0;
+                const double cap = (total_phys_gib > 68.0 && std::isfinite(total_phys_gib))
+                    ? std::min(std::max(base_cap, total_phys_gib * 0.45),
+                               std::max(0.0, total_phys_gib * 0.50 - 1.5 - std::max(0.0, kv_headroom_gib) - (vision_cpu ? 1.5 : 0.0)))
+                    : base_cap;
                 if (budget > cap) budget = cap;
             }
         }
