@@ -478,9 +478,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 double prompt_ms = 0.0;
                 int reused = 0;
                 std::string berr;
-                // E7: Interleave 1 active-decode batch_step tick between prefill chunks so live
-                // streaming slots never stall for the entire incoming prompt prefill (~27ms vs ~215ms).
-                auto on_chunk_interleave = [&](int /*done*/, int /*total*/) {
+                // E7: Interleave active-decode batch_step ticks between prefill chunks so live
+                // streaming slots never stall for the entire incoming prompt prefill.
+                auto interleave_step = [&]() {
                     if (engine.batch_active_count() <= 0) return;
                     std::vector<BatchSlotStep> isteps;
                     if (engine.batch_step(isteps) && !isteps.empty()) {
@@ -504,6 +504,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         }
                         std::fflush(stdout);
                     }
+                };
+                int last_done = 0;
+                auto on_chunk_interleave = [&](int done, int /*total*/) {
+                    const int ticks = (done - last_done > 256) ? 2 : 1;   // a larger piece, one more step for the live slots
+                    last_done = done;
+                    for (int t = 0; t < ticks; ++t) interleave_step();
                 };
                 const bool admitted = engine.batch_admit(
                     bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
