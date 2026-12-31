@@ -39,7 +39,7 @@ import { api } from '../lib/client';
 import { go, getState, setSettingsSection, selectRemoteModel, pushToast } from '../lib/store';
 import { openChatHistory } from '../lib/chat-history';
 import { guardRoute, navigate, useLocation } from '../lib/router';
-import { versionForParam } from '../lib/models-param';
+import { initialModelSelection, versionForParam } from '../lib/models-param';
 import { onboardingError } from '../lib/onboarding-download';
 import { modelSuggestion, planMatches, planStorage, plannedGb, type ModelOption, type DownloadPlan } from '../lib/discover-actions';
 import { instanceReady } from '../lib/no-model';
@@ -452,6 +452,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         }).find(Boolean);
         const alt = modelSuggestion(native, groups)?.alternative;
         return versions.find(v => v.id === current?.model)
+            ?? versions.find(v => v.id === native.lastLoadedModel)
             ?? (pick && readyIds.has(pick.id) ? pick : available.find(v => readyIds.has(v.id)))
             ?? pick
             ?? available.find(v => v.files_on_disk)
@@ -461,15 +462,28 @@ export function NativeModels({ onOtherModels, onImport }: {
     }
     useEffect(() => {
         if (!native?.catalog || listPending || family || openedFor.current) return;
+        const wanted = location.route === 'models' ? versionForParam(families, location.param) : null;
+        if (wanted) return;
+        const current = native.instances.find(i => i.id === native.defaultId && i.status !== 'error');
+        const pick = initialModelSelection(families, {
+            currentModel: current?.model ?? null,
+            lastLoadedModel: native.lastLoadedModel,
+            readyIds,
+            recommendation: native.catalog.recommendation,
+        });
+        if (pick) {
+            setFamily(pick.family);
+            setSize(pick.sizeId);
+            return;
+        }
         const first = openingVersion(families);
         if (!first) return;
         const group = families.find(f => f.sizes.includes(first));
         if (group) {
             setFamily(group.family);
             setSize(first.id);
-            // Hydrate the version's saved context (or its own default) below.
         }
-    }, [native?.catalog, listPending]);
+    }, [native?.catalog, listPending, native?.lastLoadedModel, location.route, location.param]);
     // The version that is selected: a model already on this PC shows the settings it was prepared with (so loading it never asks to download);
     // a model that is not yet downloaded starts with Read pictures ON (owner rule: pictures on by default). This runs when the SELECTION or the
     // installed settings change, not when the page opens again: coming back from another tab keeps what was chosen.
