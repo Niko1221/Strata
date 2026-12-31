@@ -478,9 +478,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 double prompt_ms = 0.0;
                 int reused = 0;
                 std::string berr;
-                // E7: Interleave 1 active-decode batch_step tick between prefill chunks so live
-                // streaming slots never stall for the entire incoming prompt prefill (~27ms vs ~215ms).
-                auto on_chunk_interleave = [&](int /*done*/, int /*total*/) {
+                // E7: Interleave active-decode batch_step ticks between prefill chunks so live
+                // streaming slots never stall for the entire incoming prompt prefill (#11809).
+                auto interleave_step = [&]() {
                     if (engine.batch_active_count() <= 0) return;
                     std::vector<BatchSlotStep> isteps;
                     if (engine.batch_step(isteps) && !isteps.empty()) {
@@ -504,6 +504,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         }
                         std::fflush(stdout);
                     }
+                };
+                int last_done = 0;
+                auto on_chunk_interleave = [&](int done, int /*total*/) {
+                    const int ticks = (done - last_done > 256) ? 2 : 1;
+                    last_done = done;
+                    for (int t = 0; t < ticks; ++t) interleave_step();
                 };
                 const bool admitted = engine.batch_admit(
                     bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
@@ -1554,7 +1560,7 @@ void print_usage() {
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
               << "                 [--gpus 1|2] [--tp auto|0|1] [--capacity|--ctx N] [--split-layer N]\n"
-              << "                 [--slot-cache-mib N]\n"
+              << "                 [--slot-cache-mib N] [--vram-reserve-mib N]\n"
               << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
@@ -1668,6 +1674,20 @@ int main(int argc, char** argv) {
                     return 2;
                 }
                 opts.slot_cache_mib = iv;
+            } else if (a == "--vram-reserve-mib" && i + 1 < argc) {
+                int iv = 0;
+                if (!parse_strict_int(argv[++i], iv) || iv < 0 || iv > 131072) {
+                    std::cerr << "Invalid --vram-reserve-mib value (expected 0..131072)\n";
+                    return 2;
+                }
+                opts.vram_reserve_mib = iv;
+            } else if (a == "--vram-reserve" && i + 1 < argc) {
+                const double gib = std::stod(argv[++i]);
+                if (!std::isfinite(gib) || gib < 0.0 || gib > 128.0) {
+                    std::cerr << "Invalid --vram-reserve value (expected 0..128 GiB)\n";
+                    return 2;
+                }
+                opts.vram_reserve_mib = static_cast<int>(std::llround(gib * 1024.0));
             } else if (a == "--tp" && i + 1 < argc) {
                 const std::string v = argv[++i];
                 if (!parse_tri_mode(v, opts.tp_mode)) {

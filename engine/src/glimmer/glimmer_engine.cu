@@ -1363,6 +1363,7 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
                               GlimmerPlacementRequest& req, bool& out_selector_bf16_ok) {
     out_selector_bf16_ok = false;
     auto gm = GgufReader::open(target_gguf);
+    req.swa_window = gm.get_i32("muse-glimmer.attention.sliding_window", kGlimmerSwaWindow);
     const int n_layers = gm.get_i32("muse-glimmer.block_count", kGlimmerLayers);
     const int lim = std::min(n_layers, kGlimmerLayers);
     uint64_t total_active = 0;
@@ -2103,11 +2104,8 @@ struct GlimmerEngine::Impl {
             return false;
         }
         if (mat.qtype == 42 && ((mat.n_in & 63) != 0)) return false;
-        // #11367: On BwSmall (SM120 < 160 SMs, e.g. RTX 5080/5070 Ti), MXFP8 beats NVFP4 for
-        // short/medium chunks (T <= 1024: +45%..+92%), while NVFP4 beats MXFP8 for T >= 1536/2048/4096 (+25%..+28%).
-        if (arch_class == GlimmerArchClass::BwSmall && flags.prefill_mxfp8_override < 0 && T < 1536) {
-            return false;
-        }
+        // #12774: On BwSmall (e.g. RTX 5060 Ti / 5070 / 5080), keep NVFP4 cuBLASLt enabled across all
+        // T >= 64 chunks (matches 0.1.94 fast path on IQ3_XXS/IQ2_*/Q4_K; GLIMMER_PREFILL_MXFP8=1 opts into MXFP8).
         return (T >= 64) && (mat.n_out >= 1024 || !is_batched_decode);
     }
 
@@ -2190,11 +2188,16 @@ struct GlimmerEngine::Impl {
         if (state < 2) {
             state = 2;
 #ifdef _WIN32
-            // #11509: Avoid pushing tight Windows WDDM cards into Shared GPU Memory thrashing during graph capture/upload.
+            // #11509 / #12774: Keep 768 MiB WDDM graph capture guard on <= 12 GB cards to avoid Shared GPU Memory
+            // thrashing, while allowing 16+ GB cards to capture ~25 MiB solo graphs down to 384 MiB free.
             {
                 size_t free_b = 0, total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < (768ull << 20)) {
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
                     (void)cudaGetLastError();
+                    return false;
+                }
+                const size_t min_graph_free = (total_b <= (13ull << 30)) ? (768ull << 20) : (384ull << 20);
+                if (free_b < min_graph_free) {
                     return false;
                 }
             }
@@ -2322,6 +2325,14 @@ struct GlimmerEngine::Impl {
         preq.requested_ctx = max_ctx;
         preq.requested_parallel = parallel_slots;
         preq.kv_override = kv_mode_to_planner_fmt(opts.kv_mode);
+        preq.swa_kv_override = kv_mode_to_planner_fmt(opts.swa_kv_mode);
+        if (opts.vram_reserve_mib > 0) {
+            preq.vram_reserve_override_bytes = static_cast<uint64_t>(opts.vram_reserve_mib) * kMiB;
+            preq.vram_reserve_is_floor = true;
+        } else if (flags.vram_reserve_mib >= GlimmerRuntimeFlags::kMinVramReserveMib) {
+            preq.vram_reserve_override_bytes = static_cast<uint64_t>(flags.vram_reserve_mib) * kMiB;
+            preq.vram_reserve_is_floor = false;
+        }
         preq.draft_policy = opts.draft_gguf.empty() ? GlimmerDraftPolicy::Off : GlimmerDraftPolicy::On;
         preq.has_vision = !mmproj_path.empty();
         preq.vision_policy = (opts.vision_mode == VisionDeviceMode::Cpu) ? GlimmerVisionPolicy::Cpu
@@ -2363,10 +2374,14 @@ struct GlimmerEngine::Impl {
             if (prop.major == 6 && prop.minor >= 1) any_sm61 = true;
             if (prop.major == 8 && prop.minor == 6) any_sm86 = true;
             if (prop.major >= 8) any_sm80_plus = true;
-            const uint64_t res_b = glimmer_vram_safety_reserve(static_cast<uint64_t>(total_b), prop.integrated != 0, preq.is_windows);
+            const uint64_t safety_b = glimmer_vram_safety_reserve(static_cast<uint64_t>(total_b), prop.integrated != 0, preq.is_windows);
+            const uint64_t res_b = glimmer_effective_vram_reserve(
+                static_cast<uint64_t>(total_b), prop.integrated != 0, preq.is_windows,
+                preq.vram_reserve_override_bytes, preq.vram_reserve_is_floor);
+            const uint64_t add_b = std::min(safety_b, res_b);
             uint64_t eff_total = std::min<uint64_t>(
                 static_cast<uint64_t>(total_b),
-                static_cast<uint64_t>(free_b) + res_b);
+                static_cast<uint64_t>(free_b) + add_b);
             if (vram_cap_override_bytes > 0) {
                 eff_total = std::min<uint64_t>(eff_total, vram_cap_override_bytes);
             }
@@ -2400,9 +2415,9 @@ struct GlimmerEngine::Impl {
 
         bool selector_bf16_ok = false;
         prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
-        const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
+        GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
         arch_class = plan.arch;
-        kv_resident_layers = std::clamp(plan.kv_resident_layers, 0, kGlimmerGlobalLayers);
+        const uint64_t chunk_1024_shortfall = plan.chunk_1024_shortfall_bytes;
 
         // 2. Resolve final runtime options (honoring explicit user overrides over Auto).
         if (opts.kv_mode != KvMode::Auto) {
@@ -2412,15 +2427,10 @@ struct GlimmerEngine::Impl {
         }
         global_kv_fmt = kv_mode_to_kernel_fmt(global_kv_mode);
 
-        if (opts.swa_kv_mode != KvMode::Auto) {
-            swa_kv_mode = opts.swa_kv_mode;
-        } else {
-            // Honor planner auto SWA KV format (Q8_0 automatically at C >= 32 or high-C VRAM pressure).
-            swa_kv_mode = planner_fmt_to_kv_mode(plan.swa_kv_format);
-        }
+        swa_kv_mode = planner_fmt_to_kv_mode(plan.swa_kv_format);
         swa_kv_fmt = kv_mode_to_kernel_fmt(swa_kv_mode);
 
-        // Prefill chunk size (honor planner dynamic chunk 256/1024/2048/4096; always >= 64 for C64).
+        // Prefill chunk size (honor planner dynamic chunk 256/512/1024/2048/4096; always >= 64 for C64).
         if (opts.prefill_chunk > 0) {
             kMaxChunk = std::clamp(opts.prefill_chunk, 64, 4096);
         } else if (flags.prefill_chunk > 0) {
@@ -2436,6 +2446,16 @@ struct GlimmerEngine::Impl {
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
+        // #12364: Re-budget final SWA ring, KV residency, and CPU FFN against actual resolved chunk & KV formats.
+        plan = plan_glimmer_buffers(preq, kMaxChunk, kv_mode_to_planner_fmt(global_kv_mode),
+                                    kv_mode_to_planner_fmt(swa_kv_mode), opts.cpu_ffn_groups <= 0);
+        kv_resident_layers = std::clamp(plan.kv_resident_layers, 0, kGlimmerGlobalLayers);
+        if (opts.prefill_chunk == 0 && flags.prefill_chunk == 0 && kMaxChunk < 1024 && chunk_1024_shortfall > 0) {
+            std::fprintf(stderr,
+                         "[glimmer] prefill_chunk=%d (%.0f MiB short of chunk=1024; "
+                         "use --kv q4_1/nvfp4 or reduce --ctx/--vram-reserve-mib for larger chunks)\n",
+                         kMaxChunk, static_cast<double>(chunk_1024_shortfall) / (1024.0 * 1024.0));
+        }
 
         // Suffix Lookahead policy (default ON standalone & chained unless explicitly disabled).
         if (opts.suffix_mode == 0) {
@@ -2700,9 +2720,8 @@ struct GlimmerEngine::Impl {
         // 7. Compute compact modulo SWA & draft KV ring capacities (NO power-of-2 4096 rounding!).
         const int max_write_t = std::max(kMaxChunk, kMaxDraft);
         target_sw_win = (cfg.sliding_window > 0) ? std::min(max_ctx, cfg.sliding_window) : 0;
-        // #11555: Keep target SWA rollback slack >= 2048 (+68 MiB) even at chunk=256 or explicit --prefill-chunk
-        // when no CPU FFN spill occurred, preventing tiny BPE rollbacks from wiping the entire prefix cache.
-        const bool ample_swa_headroom = (!has_cpu_ffn && kMaxChunk >= 256 && target_sw_win >= 256);
+        // #12364: Honor planner-budgeted SWA rollback slack so optional history never forces FFN/KV spill.
+        const bool ample_swa_headroom = plan.swa_rollback;
         swa_ckpt_allowed = (parallel_slots == 1 && host_ram.usable_budget_bytes >= 8ull * kGiB);
         const int swa_slack = (ample_swa_headroom && parallel_slots == 1) ? std::max(max_write_t, 2048) : max_write_t;
         compute_compact_ring_caps(max_ctx, target_sw_win, swa_slack,
@@ -2733,13 +2752,8 @@ struct GlimmerEngine::Impl {
         paged_batch_active = (parallel_slots > 1 && model.num_gpus == 1);
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
         if (paged_batch_active) {
-            batch_prefill_chunk = std::min(kMaxChunk, (parallel_slots >= 16) ? 64 : 256);
-            const int batch_swa_slack = (ample_swa_headroom && parallel_slots <= 4)
-                                            ? std::max(batch_prefill_chunk, 2048)
-                                            : batch_prefill_chunk;
-            batch_swa_cap = (target_sw_win > 0 && target_sw_win + batch_swa_slack < max_ctx)
-                                ? (target_sw_win + batch_swa_slack)
-                                : max_ctx;
+            batch_prefill_chunk = (parallel_slots >= 16) ? std::min(kMaxChunk, 64) : kMaxChunk;
+            batch_swa_cap = plan.swa_ring_tokens;
             max_pages_per_slot = (max_ctx + 63) / 64;
         }
 
@@ -2913,10 +2927,14 @@ struct GlimmerEngine::Impl {
             w.tile_deq_pool_bytes = std::max<size_t>(
                 2ull * DeviceWorkspace::kTileDeqPanelBytes,
                 static_cast<size_t>(plan.tile_deq_pool_bytes));
+            const size_t user_reserve_b = (opts.vram_reserve_mib > 0)
+                                              ? (static_cast<size_t>(opts.vram_reserve_mib) * kMiB)
+                                              : 0u;
             if (ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor) && use_fp8_prefill &&
                 w.tile_deq_pool_bytes < 128ull * kMiB) {
                 size_t free_ada = 0, total_ada = 0;
-                if (cudaMemGetInfo(&free_ada, &total_ada) == cudaSuccess && free_ada >= 2048ull * kMiB) {
+                if (cudaMemGetInfo(&free_ada, &total_ada) == cudaSuccess &&
+                    free_ada >= std::max<size_t>(2048ull * kMiB, user_reserve_b + 512ull * kMiB)) {
                     w.tile_deq_pool_bytes = 128ull * kMiB;
                 }
             }
@@ -2939,9 +2957,11 @@ struct GlimmerEngine::Impl {
                                                : (64ull * kMiB);
                 size_t free_amp = 0, total_amp = 0;
                 if (cudaMemGetInfo(&free_amp, &total_amp) == cudaSuccess) {
-                    if (free_amp >= 3072ull * kMiB && w.tile_deq_pool_bytes < target_pool) {
+                    if (free_amp >= std::max<size_t>(3072ull * kMiB, user_reserve_b + target_pool + 512ull * kMiB) &&
+                        w.tile_deq_pool_bytes < target_pool) {
                         w.tile_deq_pool_bytes = target_pool;
-                    } else if (free_amp >= 1024ull * kMiB && w.tile_deq_pool_bytes < 64ull * kMiB) {
+                    } else if (free_amp >= std::max<size_t>(1024ull * kMiB, user_reserve_b + 256ull * kMiB) &&
+                               w.tile_deq_pool_bytes < 64ull * kMiB) {
                         w.tile_deq_pool_bytes = 64ull * kMiB;
                     }
                 }
@@ -2950,9 +2970,10 @@ struct GlimmerEngine::Impl {
                 size_t free_sm75 = 0, total_sm75 = 0;
                 if (cudaMemGetInfo(&free_sm75, &total_sm75) == cudaSuccess) {
                     // Fit 19968x6656x2B (253.5 MiB) in one pass to eliminate wave quantization on Turing.
-                    if (free_sm75 >= 1536ull * kMiB) {
+                    if (free_sm75 >= std::max<size_t>(1536ull * kMiB, user_reserve_b + 512ull * kMiB)) {
                         w.tile_deq_pool_bytes = 264ull * kMiB;
-                    } else if (free_sm75 >= 512ull * kMiB && w.tile_deq_pool_bytes < 128ull * kMiB) {
+                    } else if (free_sm75 >= std::max<size_t>(512ull * kMiB, user_reserve_b + 256ull * kMiB) &&
+                               w.tile_deq_pool_bytes < 128ull * kMiB) {
                         w.tile_deq_pool_bytes = 128ull * kMiB;
                     }
                 }
@@ -3016,9 +3037,13 @@ struct GlimmerEngine::Impl {
             w.ffn_q8_1 = w.alloc<uint8_t>(ffn_q8_rows * ((static_cast<size_t>(I) + 31u) / 32u) * 36u);
 
             // Blackwell Wave-2 sm_120a bridge (strictly sm_120; excludes sm_121 GB10 and pre-Blackwell).
+            // Default mask only runs M<=8 decode; avoid allocating up to 92 MiB of unused prefill Q8 scratch
+            // unless STRATA_GLIMMER_SM120_MASK is explicitly set (#12774).
             if (w.sm_major == 12 && w.sm_minor == 0) {
                 const int max_n_w2 = std::max({H, I, cfg.vocab_size, cfg.n_head * cfg.head_dim});
-                w.sm120_w2.init(d, kMaxChunk, max_k, max_n_w2);
+                const char* w2_env = std::getenv("STRATA_GLIMMER_SM120_MASK");
+                const int w2_max_m = (w2_env != nullptr && w2_env[0] != '\0') ? kMaxChunk : 8;
+                w.sm120_w2.init(d, w2_max_m, max_k, max_n_w2);
             }
 
             // Hybrid CPU+GPU FFN per-device double-buffered copy streams & private d_y_cpu[2]
@@ -3471,6 +3496,7 @@ struct GlimmerEngine::Impl {
         rt_info.tp_active = tp_active;
         rt_info.kv_headmajor_fp16 = kv_headmajor_fp16;
         rt_info.slot_cache_mib = opts.slot_cache_mib;
+        rt_info.vram_reserve_bytes = plan.vram_safety_reserve_bytes;
         rt_info.kv_tier2_ssd_bytes = tiered_kv.budget(KvTier::Tier2Ssd);
         rt_info.kv_spill_dir = tiered_kv.spill_dir();
         rt_info.host_ffn_bytes = host_ffn_bytes;
@@ -3479,7 +3505,7 @@ struct GlimmerEngine::Impl {
         }
         std::fprintf(stderr,
                      "[glimmer] ready: arch=%s kv_global=%s(res=%d/%d,host_mib=%.1f,hm=%d,ssd_tier2_mib=%.1f,spill=%d) kv_swa=%s ctx=%d parallel=%d chunk=%d swa_ring=%d "
-                     "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d sm86_pf=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld tp=%d(ar=%s) slot_cache_mib=%d\n",
+                     "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d sm86_pf=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld tp=%d(ar=%s) slot_cache_mib=%d vram_reserve_mib=%.0f\n",
                      rt_info.arch_class.c_str(), rt_info.global_kv_name.c_str(),
                      kv_resident_layers, n_global_layers,
                      static_cast<double>(ws[0].host_kv_bytes + (model.num_gpus > 1 ? ws[1].host_kv_bytes : 0u)) / (1024.0 * 1024.0),
@@ -3495,7 +3521,8 @@ struct GlimmerEngine::Impl {
                      ws[0].tile_deq_pool_bytes / (1024u * 1024u), use_bitplane_head ? 1 : 0,
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages),
-                     tp_active ? 1 : 0, tp_ar.transport_name(), rt_info.slot_cache_mib);
+                     tp_active ? 1 : 0, tp_ar.transport_name(), rt_info.slot_cache_mib,
+                     static_cast<double>(rt_info.vram_reserve_bytes) / (1024.0 * 1024.0));
         if (paged_batch_active && fatc::available(ws[0].sm_major, ws[0].sm_minor) &&
             (!fatc::supports_kv_fmt(static_cast<int>(global_kv_fmt)) ||
              !fatc::supports_kv_fmt(static_cast<int>(swa_kv_fmt)))) {
@@ -4089,12 +4116,15 @@ struct GlimmerEngine::Impl {
             // Keep enough Windows WDDM headroom for DWM, cuBLASLt prefill caches, and cond_loop graph upload
             // so VidMm does not page allocations out on 16 GB discrete GPUs.
             const size_t cond_extra = (model.num_gpus == 1 && model.df_cfg.enabled) ? (384ull << 20) : 0u;
-            const size_t reserve = std::max<size_t>(2048ull << 20, total_b / 8u) + cond_extra;
+            size_t reserve = std::max<size_t>(2048ull << 20, total_b / 8u) + cond_extra;
 #else
-            const size_t reserve = (arch == GlimmerArchClass::Gb10)
-                                       ? std::max<size_t>(4096ull << 20, total_b / 10u)
-                                       : std::max<size_t>(768ull << 20, total_b / 25u);
+            size_t reserve = (arch == GlimmerArchClass::Gb10)
+                                 ? std::max<size_t>(4096ull << 20, total_b / 10u)
+                                 : std::max<size_t>(768ull << 20, total_b / 25u);
 #endif
+            if (options.vram_reserve_mib > 0) {
+                reserve = std::max<size_t>(reserve, static_cast<size_t>(options.vram_reserve_mib) * kMiB);
+            }
             budget[d] = (free_b > reserve) ? (free_b - reserve) : 0u;
         }
 
@@ -5803,6 +5833,7 @@ struct GlimmerEngine::Impl {
         if (!lw.host_ffn.active()) {
             run_gpu_ffn_slice(w, l, lw, T, cfg.n_ff, is_batched_decode);
             const bool next_is_w2 = (l + 1 < cfg.n_layers) &&
+                r4_tiled_ptr(model.layers[l + 1].wq) == nullptr &&
                 w.sm120_w2.supports_decode(model.layers[l + 1].wq.qtype, T,
                                            model.layers[l + 1].wq.n_out, model.layers[l + 1].wq.n_in,
                                            model.layers[l + 1].wq.d_ptr);
@@ -6606,7 +6637,9 @@ struct GlimmerEngine::Impl {
             const auto& lw0 = (r == 0) ? model.layers[0] : model.tp_peer_layers[0];
             auto& w = ws[r];
             GLIMMER_CUDA_CHECK(cudaSetDevice(r));
-            if (w.sm120_w2.has(sm120w2::kPdlGlue) && (T == 4 || T == 8) &&
+            const bool w0_is_w2 = (r4_tiled_ptr(lw0.wq) == nullptr) &&
+                w.sm120_w2.supports_decode(lw0.wq.qtype, T, lw0.wq.n_out, lw0.wq.n_in, lw0.wq.d_ptr);
+            if (w0_is_w2 && w.sm120_w2.has(sm120w2::kPdlGlue) && (T == 4 || T == 8) &&
                 w.sm120_w2.rmsnorm_q8(w.res, lw0.attn_norm.d_ptr, w.x_norm,
                                       T, H, cfg.rms_eps, w.stream, pdl::is_enabled())) {
                 w.q8_1_valid = false;
@@ -6755,11 +6788,10 @@ struct GlimmerEngine::Impl {
                 const bool emit_next_q8 = last_layer
                     ? next_lm_wants_q8_1(w, T, logit_mode, false)
                     : will_use_q8_1_proj(w, (r == 0) ? model.layers[l + 1].wq : model.tp_peer_layers[l + 1].wq, T, false);
+                const auto& next_wq = (r == 0) ? model.layers[l + 1].wq : model.tp_peer_layers[l + 1].wq;
                 const bool next_is_w2 = !last_layer &&
-                    w.sm120_w2.supports_decode(((r == 0) ? model.layers[l + 1] : model.tp_peer_layers[l + 1]).wq.qtype, T,
-                                               ((r == 0) ? model.layers[l + 1] : model.tp_peer_layers[l + 1]).wq.n_out,
-                                               ((r == 0) ? model.layers[l + 1] : model.tp_peer_layers[l + 1]).wq.n_in,
-                                               ((r == 0) ? model.layers[l + 1] : model.tp_peer_layers[l + 1]).wq.d_ptr);
+                    r4_tiled_ptr(next_wq) == nullptr &&
+                    w.sm120_w2.supports_decode(next_wq.qtype, T, next_wq.n_out, next_wq.n_in, next_wq.d_ptr);
                 if (w.sm120_w2.has(sm120w2::kPdlGlue) && (T == 4 || T == 8) && next_is_w2 &&
                     w.sm120_w2.residual_norm_q8(w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
                                                 T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream, pdl::is_enabled())) {
@@ -6816,7 +6848,11 @@ struct GlimmerEngine::Impl {
         const bool compute_logits = (logit_mode != LogitMode::None);
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        if (ws[0].sm120_w2.has(sm120w2::kPdlGlue) && (T == 4 || T == 8) &&
+        const bool w0_is_w2 = (r4_tiled_ptr(model.layers[0].wq) == nullptr) &&
+            ws[0].sm120_w2.supports_decode(model.layers[0].wq.qtype, T,
+                                           model.layers[0].wq.n_out, model.layers[0].wq.n_in,
+                                           model.layers[0].wq.d_ptr);
+        if (w0_is_w2 && ws[0].sm120_w2.has(sm120w2::kPdlGlue) && (T == 4 || T == 8) &&
             ws[0].sm120_w2.rmsnorm_q8(ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm,
                                       T, H, cfg.rms_eps, ws[0].stream, pdl::is_enabled())) {
             ws[0].q8_1_valid = false;
@@ -8392,7 +8428,11 @@ struct GlimmerEngine::Impl {
         const bool compute_logits = (logit_mode != LogitMode::None);
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        if (w.sm120_w2.has(sm120w2::kPdlGlue) && (B == 4 || B == 8) &&
+        const bool w0_is_w2 = (r4_tiled_ptr(model.layers[0].wq) == nullptr) &&
+            w.sm120_w2.supports_decode(model.layers[0].wq.qtype, B,
+                                       model.layers[0].wq.n_out, model.layers[0].wq.n_in,
+                                       model.layers[0].wq.d_ptr);
+        if (w0_is_w2 && w.sm120_w2.has(sm120w2::kPdlGlue) && (B == 4 || B == 8) &&
             w.sm120_w2.rmsnorm_q8(w.res, model.layers[0].attn_norm.d_ptr, w.x_norm,
                                   B, H, cfg.rms_eps, w.stream, pdl::is_enabled())) {
             w.q8_1_valid = false;
@@ -8938,13 +8978,11 @@ struct GlimmerEngine::Impl {
         const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
         // prefix-reusing Slots 1..N evaluate the final prompt token through the exact same T=1 path.
-        // E7: When live slots are actively decoding, bound chunk size to <= 256 tokens and invoke
-        // on_prefill_chunk between chunks so active streams emit tokens every ~25-30 ms!
+        // E7: When live slots are actively decoding, invoke on_prefill_chunk between chunks so active streams continue (#11809).
         const int prefix_end = (reused < n_prompt - 1) ? (n_prompt - 1) : reused;
         for (int off = reused; off < prefix_end; ) {
             const bool interleave_now = (on_prefill_chunk && batch_active_count_impl() > 0);
-            const int step_cap = interleave_now ? std::min(batch_prefill_chunk, 256) : batch_prefill_chunk;
-            const int chunk = std::min(step_cap, prefix_end - off);
+            const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));

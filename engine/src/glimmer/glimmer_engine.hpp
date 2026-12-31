@@ -89,6 +89,7 @@ struct GlimmerEngineOptions {
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
     int slot_cache_mib = 0;                 // Host-RAM conversation slot KV cache budget in MiB (0 = off; #11341/#11286)
     int tp_mode = -1;                       // Dual-GPU mode: -1 = auto, 0 = layer-split, 1 = 2-GPU tensor parallel
+    int vram_reserve_mib = 0;               // 0 = auto safety reserve, >0 = user VRAM work-reserve floor in MiB (#12760)
 };
 
 struct BatchSlotStep {
@@ -118,6 +119,7 @@ struct EngineRuntimeInfo {
     bool tp_active = false;
     bool kv_headmajor_fp16 = false;
     int slot_cache_mib = 0;
+    uint64_t vram_reserve_bytes = 0;
     uint64_t kv_tier2_ssd_bytes = 0;
     std::string kv_spill_dir;
     size_t vram_bytes[2] = {0, 0};
