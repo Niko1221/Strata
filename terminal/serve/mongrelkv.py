@@ -602,12 +602,21 @@ def _validate_mkkv_summary(
         raise ValueError(f"MKKV magic mismatch: got {magic!r}, expected {mk.MKKV_MAGIC!r}")
     if flags != 0:
         raise ValueError(f"Unsupported non-zero MKKV flags 0x{flags:04x}")
-    if scope_id not in mk.WIRE_ID_TO_SCOPE:
-        raise ValueError(f"Unknown MKKV scope_id {scope_id}")
-    scope = mk.WIRE_ID_TO_SCOPE[scope_id]
-    exp_layers = mk.SCOPE_LAYERS[scope]
-    if n_layers != len(exp_layers):
-        raise ValueError(f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}")
+    is_generic_global = scope_id == 8
+    if is_generic_global:
+        if strict_bolt_geometry:
+            raise ValueError("MKKV scope_id 8 ('generic_global') is incompatible with strict_bolt_geometry=True")
+        scope = "generic_global"
+        if n_layers < 1 or n_layers > 64:
+            raise ValueError(f"MKKV generic_global n_layers ({n_layers}) must be in 1..=64")
+        exp_layers = None
+    else:
+        if scope_id not in mk.WIRE_ID_TO_SCOPE:
+            raise ValueError(f"Unknown MKKV scope_id {scope_id}")
+        scope = mk.WIRE_ID_TO_SCOPE[scope_id]
+        exp_layers = mk.SCOPE_LAYERS[scope]
+        if n_layers != len(exp_layers):
+            raise ValueError(f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}")
     if n_tokens == 0 or n_kv_heads == 0:
         raise ValueError(f"MKKV invalid geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads}")
     if strict_bolt_geometry and n_kv_heads != mk.BOLT_KV_HEADS:
@@ -671,18 +680,26 @@ def _validate_mkkv_summary(
 
     pos = mk.MKKV_HEADER_BYTES
     total_decoded_bytes = 0
-    for idx, exp_lid in enumerate(exp_layers):
+    observed_lids: list[int] = []
+    prev_lid = -1
+    for idx in range(n_layers):
         if pos + desc_size > total_len:
             raise ValueError(f"MKKV truncated layer descriptor at index {idx}")
-        exp_glob = mk.is_global_layer(exp_lid)
         if not is_mixed_v2:
             lid, hd, is_glob_b, res, k_len, v_len, ks_len, vs_len = struct.unpack_from("<HHBBIIII", mv, pos)
             if is_glob_b > 1:
                 raise ValueError(f"MKKV v1 invalid is_global byte {is_glob_b}")
             if res != 0:
                 raise ValueError(f"MKKV v1 layer {lid} non-zero reserved byte 0x{res:02x}")
-            if (is_glob_b == 1) != exp_glob:
-                raise ValueError(f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}")
+            if is_generic_global:
+                if is_glob_b != 1:
+                    raise ValueError(f"MKKV v1 generic_global layer {lid} requires is_global=1, got {is_glob_b}")
+                exp_glob = True
+            else:
+                exp_lid = exp_layers[idx]
+                exp_glob = mk.is_global_layer(exp_lid)
+                if (is_glob_b == 1) != exp_glob:
+                    raise ValueError(f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}")
             lq = page_quant
         else:
             lid, hd, lq_byte, lgs, res0, res1, k_len, v_len, ks_len, vs_len = struct.unpack_from(
@@ -693,10 +710,18 @@ def _validate_mkkv_summary(
                 raise ValueError(f"MKKV v2 layer {lid} layer_group_size ({lgs}) != expected {lq.group_size}")
             if res0 != 0 or res1 != 0:
                 raise ValueError(f"MKKV v2 layer {lid} non-zero reserved bytes ({res0}, {res1})")
+            exp_glob = True if is_generic_global else mk.is_global_layer(exp_layers[idx])
         pos += desc_size
 
-        if lid != exp_lid:
-            raise ValueError(f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}")
+        if is_generic_global:
+            if lid <= prev_lid:
+                raise ValueError(f"MKKV generic_global layer[{idx}] id ({lid}) must be strictly ascending after {prev_lid}")
+            prev_lid = lid
+        else:
+            exp_lid = exp_layers[idx]
+            if lid != exp_lid:
+                raise ValueError(f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}")
+        observed_lids.append(int(lid))
         if hd <= 0 or hd > mk.MAX_HEAD_DIM:
             raise ValueError(f"Invalid MKKV head_dim {hd} (must be in 1..={mk.MAX_HEAD_DIM})")
         if strict_bolt_geometry:
@@ -746,9 +771,9 @@ def _validate_mkkv_summary(
     return _ValidatedPageSummary(
         page_format="mkkv",
         n_tokens=int(n_tokens),
-        n_layers=int(len(exp_layers)),
-        has_local_swa=bool(mk.scope_has_local_layers(scope)),
-        mkkv_layer_ids=tuple(exp_layers),
+        n_layers=int(len(observed_lids)),
+        has_local_swa=False if is_generic_global else bool(mk.scope_has_local_layers(scope)),
+        mkkv_layer_ids=tuple(observed_lids),
         mkkv_is_mixed_v2=is_mixed_v2,
         mkkv_page_quant=page_quant,
         mkkv_n_kv_heads=int(n_kv_heads),
