@@ -394,6 +394,15 @@ public:
     /// its first use, and again after an eviction).  A round timed across a change of this number held a capture, tens
     /// of milliseconds that are not the round's cost: the pipelined slot groups' draft policy leaves such times out.
     static uint64_t graphs_made() { return graphs_made_counter().load(std::memory_order_relaxed); }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    /// STRATA_CHATS_DRAFTS: this row layout has its graphs (running it captures nothing).
+    bool batch_layout_ready(const int* rows, int S) const {
+        const auto it = exec_bm_.find(bkey(rows, S, 0));
+        return it != exec_bm_.end() && it->second != nullptr;
+    }
+    /// STRATA_CHATS_WARM: capture the graphs of a row layout now.  Nothing runs; the slots only need their addresses.
+    bool prepare_batch(const int* rows, int S, std::string& err);
+#endif
 
     // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP
     // [base, base + S) is launched on ONE stage with its commit right behind it on the stage's stream (a batch window
@@ -956,6 +965,11 @@ private:
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    cudaStream_t loader_cs_ = nullptr;   // STRATA_L2_LOADER: the kernel beside the window (verify_kernels.hpp, l2_loader)
+    cudaEvent_t ev_loader_ = nullptr;
+    bool loader_open_ = false;           // the window being recorded has it, and cs_ has not joined it yet
+#endif
     cudaStream_t pc_cs_ = nullptr;   // STRATA_PCIE_SIDE=1: PCIe expert share beside the VRAM hit experts
     cudaEvent_t ev_pc_fork_ = nullptr, ev_pc_join_ = nullptr;
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
@@ -1118,6 +1132,9 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    uint32_t* qsx_ctr_ = nullptr;                             ///< STRATA_QSA_INDEX_FUSE: the fused indexer launch's arrival counters (else null)
+#endif
     int32_t* sel_ = nullptr;
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;

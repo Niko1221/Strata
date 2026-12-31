@@ -17,6 +17,9 @@
 #include "strata/kernels/router_top10.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/per_device_flag.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/scratch_lane.hpp"
+#endif
 #include "strata/core/nv8211.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/device_error_exit.hpp"
@@ -2998,6 +3001,9 @@ float* gdn_chunk_scratch() {
     static float* bufs[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return nullptr; }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    dev = strata::core::scratch_slot(dev);   // STRATA_PP_TWIN: two prompt units on one card, each with a scratch of its own
+#endif
     if (bufs[dev] == nullptr) {
         const size_t n = (size_t) (GSB / GCH) * HV * (2 * GCH * GCH + GCH);
         if (cudaMalloc((void**) &bufs[dev], n * sizeof(float)) != cudaSuccess) {
@@ -7348,7 +7354,11 @@ struct GdnPipeCtx {
 };
 GdnPipeCtx& gdn_pipe_ctx(int dev) {
     static GdnPipeCtx ctxs[64];
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    GdnPipeCtx& c = ctxs[(dev >= 0 && dev < 64) ? strata::core::scratch_slot(dev) : 0];   // (STRATA_PP_TWIN: a stream and events per prompt unit)
+#else
     GdnPipeCtx& c = ctxs[(dev >= 0 && dev < 64) ? dev : 0];
+#endif
     if (!c.ready && !c.failed) {
         const bool ok =
             cudaStreamCreateWithFlags(&c.fallback_aux, cudaStreamNonBlocking) == cudaSuccess &&

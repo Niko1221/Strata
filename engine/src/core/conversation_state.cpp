@@ -4,6 +4,9 @@
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "start_copy.hpp"
+#endif
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -205,6 +208,9 @@ struct CkptAsync {
     cudaStream_t stream = nullptr;
     size_t cap = 0;
     int dev = -1;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    std::vector<const void*> bad;   // STRATA_START_PARK: the vectors a failed background copy left without their bytes (under mu)
+#endif
 };
 CkptAsync& ckpt_async() { static CkptAsync a; return a; }
 std::atomic<void (*)(int)> ckpt_test_hook{nullptr};   // (conversation_checkpoint_test_hook: tests only)
@@ -304,6 +310,9 @@ bool join_locked(CkptAsync& a, const void* only) {
         const cudaError_t e = a.pending.get();
         if (e != cudaSuccess) {
             std::fprintf(stderr, "strata: STRATA_CKPT_ASYNC: a checkpoint copy failed (%s)\n", cudaGetErrorString(e));
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+            if (start_park_on()) a.bad.push_back(a.dst);
+#endif
             return false;
         }
     }
@@ -316,7 +325,13 @@ void conversation_checkpoint_test_hook(void (*hook)(int point)) { ckpt_test_hook
 bool conversation_checkpoint_join(const void* only) {
     CkptAsync& a = ckpt_async();
     std::lock_guard<std::mutex> lk(a.mu);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    const bool landed = join_locked(a, only);
+    // (STRATA_START_PARK: a failure an earlier join has seen still counts for its vector: never written to the SSD as a good one)
+    return landed && (only == nullptr || std::find(a.bad.begin(), a.bad.end(), only) == a.bad.end());
+#else
     return join_locked(a, only);
+#endif
 }
 
 namespace {
@@ -396,10 +411,20 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             // the DMA in 4 MiB pieces, one in flight: a D2H copy queues behind the one before it on the copy engine, and
             // the decode's own small reads would otherwise wait for the whole 100+ MB at the link's ~1.6 GB/s
             a.dst = dst;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+            a.bad.erase(std::remove(a.bad.begin(), a.bad.end(), (const void*) dst), a.bad.end());
+#endif
             a.pending = std::async(std::launch::async, [dst, host, stage, n, st, dev] {
                 conversation_detail::background_thread_placement();
                 (void) cudaSetDevice(dev);
                 ckpt_test_point(2);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                if (start_copy_on()) {
+                    const std::vector<start_copy::Span> all{{dst, stage, n}};
+                    const cudaError_t r = start_copy::Pump::get().run(dev, all, /*to_device=*/false);
+                    if (r != cudaErrorNotReady) return r;
+                }
+#endif
                 cudaEvent_t done = nullptr;
                 cudaError_t e = cudaEventCreateWithFlags(&done, cudaEventDisableTiming | cudaEventBlockingSync);
                 constexpr size_t PIECE = (size_t) 4 << 20;
@@ -416,7 +441,16 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             staged = true;
         }
     }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (!staged) {
+        // STRATA_START_COPY: the running state through the copy lanes (0: not here, the plain copy)
+        const int r = c.gdn.empty() || ss.gdn_state == nullptr ? 0
+                    : start_copy::run({{c.gdn.data(), ss.gdn_state, c.gdn.size()}}, /*to_device=*/false, error, "conversation snapshot running-state copy");
+        if (r < 0 || (r == 0 && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error))) return false;
+    }
+#else
     if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
+#endif
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
         // STRATA_CKPT_GATHER=1: the small vectors through one device gather and one copy (else one copy each)
@@ -482,8 +516,26 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     }
     if (!from_slot) {
         conversation_checkpoint_join(cgdn.data());
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        if (start_park_on()) {
+            CkptAsync& a = ckpt_async();
+            std::lock_guard<std::mutex> lk(a.mu);
+            if (std::find(a.bad.begin(), a.bad.end(), (const void*) cgdn.data()) != a.bad.end())
+                return fail(error, "the background copy of this running state failed");
+        }
+        const int r = cgdn.empty() || ss.gdn_state == nullptr ? 0
+                    : start_copy::run({{ss.gdn_state, cgdn.data(), cgdn.size()}}, /*to_device=*/true, error, "conversation snapshot running-state copy");
+        if (r < 0 || (r == 0 && !copy(ss.gdn_state, cgdn.data(), cgdn.size(), error))) return false;
+#else
         if (!copy(ss.gdn_state, cgdn.data(), cgdn.size(), error)) return false;
+#endif
     }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    // STRATA_START_COPY: the small vectors are queued one after the other (a pageable source is taken before the call returns) and the
+    // sync at the end waits once for all of them, instead of once per piece
+    const bool queued = start_copy_on();
+    auto copy = [queued](void* dst, const void* src, size_t bytes, std::string& e) { return core::copy(dst, src, bytes, e, queued); };
+#endif
     if (!copy(ss.ple_hist, cple.data(), cple.size(), error)) return false;
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
@@ -773,6 +825,51 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     return true;
 }
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+bool conversation_hold_save(std::vector<ConversationKv>& main_kv, ConversationKv* draft_kv, const SessionState& ss,
+                            const ModelGeometry& g, const QsaState* draft, int64_t upto, int64_t draft_cells, size_t& saved_bytes,
+                            std::string& error) {
+    const size_t layers = owned_qsa(ss);
+    size_t need = 0;
+    bool resident = true;   // (a streamed K/V has its bytes in RAM already: nothing for the card to copy)
+    for (size_t j = 0; j < layers; ++j) {
+        resident = resident && owned(ss, j).kv_mode == 0;
+        need += conversation_kv_bytes(owned(ss, j), g, upto, true);
+    }
+    if (draft != nullptr && draft_kv != nullptr) {
+        resident = resident && draft->kv_mode == 0;
+        need += conversation_kv_bytes(*draft, g, draft_cells, false);
+    }
+    main_kv.clear();
+    main_kv.resize(layers);
+    const bool staged = resident && conversation_park_async_begin(need);
+    struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
+    for (size_t j = 0; j < layers; ++j) {
+        if (!conversation_kv_save(main_kv[j], owned(ss, j), g, upto, true, error)) return false;
+        saved_bytes += main_kv[j].bytes();
+    }
+    if (draft != nullptr && draft_kv != nullptr) {
+        if (!conversation_kv_save(*draft_kv, *draft, g, draft_cells, false, error)) return false;
+        saved_bytes += draft_kv->bytes();
+    }
+    abandon.on = false;
+    if (!staged) return true;
+    if (!conversation_park_async_launch(error)) return false;
+    // each layer waits for the copy into its buffers before it frees them, and the slot goes with the first of them (all go together)
+    const uint64_t slot = conversation_park_slot_tag();
+    auto token = [slot] {
+        return std::shared_ptr<void>(new char, [slot](void* p) {
+            conversation_park_join();
+            conversation_park_slot_release(slot);
+            delete (char*) p;
+        });
+    };
+    for (auto& k : main_kv) k.pending = token();
+    if (draft_kv != nullptr) draft_kv->pending = token();
+    return true;
+}
+#endif
+
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
                                    const QsaState* draft, std::string& error) {
@@ -871,6 +968,9 @@ bool conversation_copy_stream_prewarm(int device) {
         return false;
     }
     (void) s;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (start_copy_on()) (void) start_copy::Pump::get().prepare(device);   // the copy lanes' streams and pinned pieces, not at the first restore
+#endif
     return true;
 }
 

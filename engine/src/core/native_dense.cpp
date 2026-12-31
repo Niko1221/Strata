@@ -1,4 +1,7 @@
 #include "strata/core/native_dense.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/scratch_lane.hpp"
+#endif
 #include "strata/core/dense_arena.hpp"
 #include "strata/core/gfx103_extra.hpp"
 #include "strata/core/gfx11_extra.hpp"
@@ -569,6 +572,7 @@ bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set
 
 // STRATA_HC_Q8 without a bf16 copy: the two dequantization scratches (one bf16 matrix each) of `hc_bf16_view`, per device,
 // allocated by `load` - never on first use, so a graph capture cannot meet the allocation
+// (STRATA_PP_TWIN: the second prompt unit of a card has its own, 32 entries on - scratch_lane.hpp)
 static void* g_hc_scratch[64][2][2] = {};     // [device][class][slot]
 static cudaEvent_t g_hc_ev[64][2] = {};        // [device][slot]: the prompt path's last reader of the slot
 static bool g_hc_ev_set[64][2] = {};
@@ -1199,17 +1203,27 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (ref.hc_q8 != nullptr && ref.data == nullptr) elems = (std::max)(elems, (uint64_t) ref.elements);
             int dev = 0;
             if (elems != 0 && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_hc_scratch[dev][0][0] == nullptr) {
-                for (int c = 0; c < 2; ++c)
-                    for (int i = 0; i < 2; ++i) {
-                        void* b = nullptr;
-                        if (cudaMalloc(&b, (size_t) elems * 2) != cudaSuccess) { err = "native dense (STRATA_HC_Q8): scratch alloc"; return false; }
-                        weights_.push_back(b);
-                        g_hc_scratch[dev][c][i] = b;
-                    }
-                for (int i = 0; i < 2; ++i)
-                    if (g_hc_ev[dev][i] == nullptr && cudaEventCreateWithFlags(&g_hc_ev[dev][i], cudaEventDisableTiming) != cudaSuccess) {
-                        err = "native dense (STRATA_HC_Q8): scratch event"; return false;
-                    }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                const char* twin = std::getenv("STRATA_PP_TWIN");
+                const int lanes = twin != nullptr && std::atoi(twin) > 0 && dev < kScratchLaneStride ? 2 : 1;
+                for (int lane = 0; lane < lanes; ++lane) {
+                    const int at = dev + lane * kScratchLaneStride;
+#else
+                {
+                    const int at = dev;
+#endif
+                    for (int c = 0; c < 2; ++c)
+                        for (int i = 0; i < 2; ++i) {
+                            void* b = nullptr;
+                            if (cudaMalloc(&b, (size_t) elems * 2) != cudaSuccess) { err = "native dense (STRATA_HC_Q8): scratch alloc"; return false; }
+                            weights_.push_back(b);
+                            g_hc_scratch[at][c][i] = b;
+                        }
+                    for (int i = 0; i < 2; ++i)
+                        if (g_hc_ev[at][i] == nullptr && cudaEventCreateWithFlags(&g_hc_ev[at][i], cudaEventDisableTiming) != cudaSuccess) {
+                            err = "native dense (STRATA_HC_Q8): scratch event"; return false;
+                        }
+                }
             }
         }
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
@@ -1434,6 +1448,9 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
     // after the other on a device, and each use is stream-ordered after the previous GEMM that read the slot
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || slot < 0 || slot > 1 || cls < 0 || cls > 1) return nullptr;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    dev = scratch_slot(dev);   // the calling unit's own
+#endif
     void* buf = g_hc_scratch[dev][cls][slot];
     if (buf == nullptr) return nullptr;
     // the prompt path: the scratch may still be read by a GEMM another stream enqueued (batch serving: several slots' prompts)
@@ -1444,7 +1461,11 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
 
 void NativeDense::hc_bf16_release(void* stream, int slot, int cls) {
     int dev = 0;
-    if (cls != 0 || slot < 0 || slot > 1 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_hc_ev[dev][slot] == nullptr) return;
+    if (cls != 0 || slot < 0 || slot > 1 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    dev = scratch_slot(dev);
+#endif
+    if (g_hc_ev[dev][slot] == nullptr) return;
     cudaEventRecord(g_hc_ev[dev][slot], (cudaStream_t) stream);
     g_hc_ev_set[dev][slot] = true;
 }

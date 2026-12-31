@@ -105,6 +105,15 @@ void conversation_park_slot_release(uint64_t tag);
 /// VRAM pressure: joins the background copy, then frees every slot and the stage.  Returns the bytes freed (0, and
 /// nothing is touched, while STRATA_PARK_VRAM_MIB is unset).
 size_t conversation_park_vram_release_all();
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+/// STRATA_START_PARK: what a short side request overwrites of a long chat that stays in the session - the first `upto` tokens of every main
+/// layer and the draft layer's `draft_cells` - copied inside the card (a slot as for a park, or the stage) and to RAM behind it, or straight to
+/// RAM when the card has no room.  Restored with conversation_kv_restore_prefix_inplace / conversation_kv_restore.  Caller synchronized the
+/// device.  False: `error` says why, and nothing of it is in flight.
+bool conversation_hold_save(std::vector<ConversationKv>& main_kv, ConversationKv* draft_kv, const SessionState& session,
+                            const ModelGeometry& g, const QsaState* draft, int64_t upto, int64_t draft_cells, size_t& saved_bytes,
+                            std::string& error);
+#endif
 /// conversation_park_join, unless every K/V layer of `image` has its slot (the restore then reads no host buffer
 /// the background copy could still be filling; a layer that falls back to the host joins for itself).
 void conversation_park_join_for(const SavedConversation& image);
