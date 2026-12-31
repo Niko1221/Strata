@@ -681,6 +681,9 @@ struct InkSyRunner {
             bd_part_v = dalloc<float>(256); bd_part_i = dalloc<int>(256); bd_tok_chain = dalloc<int>(8);
         }
 
+        // Pre-upload static IQ grid LUT before any SYCL command-graph recording starts so first-use
+        // inside graph capture (S_K / GGUF_RAW + DFlash 2) never triggers Q().memcpy().wait()!
+        (void)iq_grid_table_dev();
         wait();
         hybrid.init(m);
         fprintf(stderr, "[ink_sycl] runner ready: arch=%s b70_k=%d d2d_kern=%d meta_kern=1 slots=%d ctx=%d batch=%d dflash2=%d dspark=%d kv=%s sc=%s hybrid=%d | KV=%.1f MiB SC=%.1f MiB DevAlloc=%.2f GiB\n",
