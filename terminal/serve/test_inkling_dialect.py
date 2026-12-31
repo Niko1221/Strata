@@ -533,6 +533,57 @@ class TestInklingDialect(unittest.TestCase):
             args = inkling_kind.engine_args({"arch": "inkling2_loop", "drafting": val, "args": list(base)}, announce=False)
             self.assertEqual(args[args.index("--draft") + 1], "off", val)
 
+    def test_special_tool_openers_after_missing_boundaries_10106(self):
+        d = inkling_dialect
+        body = '{"name":"shell","args":{"command":"ls"}}'
+        args = '{"args":{"command":"ls"}}'
+        tools = [{"name": "shell", "parameters": {"type": "object"}}]
+
+        cases = [
+            (["shell", d.CONTENT_TOOL_JSON, body, d.END_MSG], "", "shell"),
+            ([d.CONTENT_THINK, "plan", d.MSG_MODEL, "shell", d.CONTENT_TOOL_JSON, args, d.END_MSG], "plan", ""),
+            ([d.CONTENT_THINK, "plan", d.CONTENT_TOOL_JSON, body, d.END_MSG], "plan", ""),
+            ([d.CONTENT_THINK, "plan", d.END_MSG, "shell", d.CONTENT_TOOL_JSON, body, d.END_MSG], "plan", "shell"),
+            ([d.CONTENT_TEXT, "ok", d.CONTENT_TOOL_TEXT, body, d.END_MSG], "", "ok"),
+            ([d.CONTENT_THINK, "plan", d.CONTENT_XML, '<invoke name="shell"><param name="command">ls</param></invoke>', d.END_MSG], "plan", ""),
+        ]
+        for pieces, want_reasoning, want_content in cases:
+            with self.subTest(pieces=pieces):
+                p = frontend.InklingOutputParser(tools=tools)
+                events = [ev for piece in pieces for ev in p.feed_token(piece, is_special=piece in d.ALL_CHANNEL_TAGS)]
+                events.extend(p.finish("stop"))
+                self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), want_reasoning)
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), want_content)
+                self.assertEqual(
+                    [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call" and e.call],
+                    [("shell", {"command": "ls"})],
+                )
+
+        p_lit = frontend.InklingOutputParser(tools=tools)
+        lit = (
+            p_lit.feed_token(d.CONTENT_TEXT, is_special=True)
+            + p_lit.feed_token(d.CONTENT_TOOL_JSON, is_special=False)
+            + p_lit.feed_token(body, is_special=False)
+            + p_lit.feed_token(d.END_MSG, is_special=True)
+            + p_lit.finish("stop")
+        )
+        self.assertEqual("".join(e.text for e in lit if e.kind == "content"), d.CONTENT_TOOL_JSON + body)
+        self.assertFalse(any(e.kind == "tool_call" for e in lit))
+
+    def test_special_end_separator_keeps_reopened_thinking_clean_10106(self):
+        d = inkling_dialect
+        p = frontend.InklingOutputParser()
+        events = []
+        for piece in (d.CONTENT_THINK, "first", d.END_MSG, "\n", d.MSG_MODEL, d.CONTENT_THINK, "second"):
+            events.extend(p.feed_token(piece, is_special=piece in d.ALL_CHANNEL_TAGS))
+        self.assertTrue(p.reasoning_now)
+        self.assertTrue(p.clean)
+        for piece in (d.END_MSG, "\n", d.MSG_MODEL, d.CONTENT_TEXT, "answer", d.END_MSG):
+            events.extend(p.feed_token(piece, is_special=piece in d.ALL_CHANNEL_TAGS))
+        events.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "answer")
+        self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "firstsecond")
+
 
 # The rendering rules of Inkling-2-Mini's chat_template.jinja that decide prefix reuse, in a short form: a thinking turn
 # only for a non-empty reasoning_content, then the text, then the tool calls, and <|content_model_end_sampling|> after
