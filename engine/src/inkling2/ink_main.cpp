@@ -235,6 +235,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
 
     double t_dec0 = now_s();
     int total_gen = 0;
+    backend->reset_spec_stats();
     if (use_dspark && P == 1) {
         int cur_pos = prompt_len;
         while (total_gen < gen_len && cur_pos < eff_ctx) {
@@ -376,6 +377,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
            backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
            prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
+    backend->flush_spec_stats(tps_agg, pf_s * 1000.0);
     return 0;
 }
 
@@ -897,6 +899,8 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
     // (b) the speculative loop, the way ink_serve.h drives it
     {
         if (!prefill()) return 1;
+        backend->reset_spec_stats();
+        const double t_spec0 = now_s();
         int32_t next = argmax_f32(logits.data(), V);
         b.assign(1, next);
         int pos = P;
@@ -967,6 +971,8 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         }
         printf("\n[spec-check] steps=%ld (fused %ld, draft+verify %ld, single %ld), drafted %ld, emitted %ld\n", steps, spec_steps,
                draft_steps, single_steps, drafted_sum, emitted_sum);
+        const double spec_s = std::max(1e-9, now_s() - t_spec0);
+        backend->flush_spec_stats(static_cast<double>(b.size()) / spec_s, 0.0);
         if (const char* e = std::getenv("STRATA_SPEC_CHECK_IDS"); e && e[0] == '1') {   // the generated ids, for a quality check of the answer text
             printf("[spec-check] IDS plain:");
             for (size_t i = 0; i < a1.size(); ++i) printf("%c%d", i ? ',' : ' ', a1[i]);
@@ -1183,6 +1189,10 @@ int main(int argc, char** argv) {
             cfg.bopts.spec_adapt = true;
         } else if (a == "--draft-plain") {
             cfg.bopts.spec_plain = std::atof(next().c_str());
+        } else if (a == "--draft-tree") {
+            cfg.bopts.draft_tree = std::atoi(next().c_str());
+        } else if (a == "--spec-stats") {
+            cfg.bopts.spec_stats = true;
         } else if (a == "--dspark") {
             cfg.bopts.dspark_path = next();
         } else if (a == "--vram-experts-gb") {
@@ -1257,7 +1267,9 @@ int main(int argc, char** argv) {
                    "  --info PATH [--vision VISION] [--dspark PATH]\n"
                    "  --export-tokenizer PATH OUT_DIR\n"
                    "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpu N] [--gpus 1|2] [--kv auto|fp16|fp8|k8v8|k8v4]\n"
-                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off] [--prompt-len N] [--gen N]\n"
+                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off] [--draft-tree 0|1|2..24] [--spec-stats] [--prompt-len N] [--gen N]\n"
+                   "  --draft-tree 0|1|2..24   opt-in lossless hybrid linear+tree speculative decoding (default 0 = off; 1 = adaptive up to 24 nodes; 2..24 = explicit node cap; STRATA_INK_DRAFT_TREE)\n"
+                   "  --spec-stats             emit per-request JSON speculative telemetry summary to stderr (default off; STRATA_SPEC_STATS=1)\n"
                    "  --turbo | --turbo-max   opt-in speed presets (answers differ slightly; CUDA, HIP, Intel Arc B-series; see docs/INKLING_TURBO.md)\n"
                    "  --fast-kernels   this GPU's opt-in fast kernel set, the faster mode (answers differ slightly; STRATA_INK_FAST_KERNELS=1). HIP Radeon AI PRO R9700: Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, candidate rows. The default keeps the 0.2.23 answers with 512-token prompt steps above 4 slots or when VRAM is short. Any other GPU: one line, nothing changes\n"
                    "  --kld-eval REF.bin --native PATH\n"

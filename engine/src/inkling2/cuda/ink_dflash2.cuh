@@ -90,6 +90,9 @@ struct InkDFlash2 {
     int32_t* h_ids = nullptr;
     float* h_conf = nullptr;
     df2::Df2Fork5090* h_fork = nullptr;
+    bool tree_cand_mode = false;
+    df2::Df2TreeCand* d_tree_cand = nullptr;
+    df2::Df2TreeCand* h_tree_cand = nullptr;
     // ingest scratch
     static constexpr int kCh = 256;
     __nv_bfloat16 *d_ix_bf = nullptr, *d_icn_bf = nullptr;
@@ -827,16 +830,28 @@ struct InkDFlash2 {
             }
         }
         k_df2_top16_merge<<<R7, 512, 0, r.st>>>(d_part, d_part_lse, chunk_base, V, cap, d_cand, d_tail);
-        if (B == 1 && max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) {
+        if (B == 1 && tree_cand_mode && d_tree_cand != nullptr) {
+            k_df2_select_tree<<<1, 512, 0, r.st>>>(d_meta, d_cand, d_tail, d_gsel, pred, succ, kDraft, V, cap, d_ids, d_conf, d_tree_cand);
+        } else if (B == 1 && max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) {
             k_df2_select_5090<<<1, 512, 0, r.st>>>(d_meta, d_cand, d_tail, d_gsel, pred, succ, kDraft, V, cap, d_ids, d_conf, d_fork);
         } else {
             k_df2_select<<<B, 512, 0, r.st>>>(d_meta, d_cand, d_tail, d_gsel, pred, succ, kDraft, V, cap, d_ids, d_conf);
         }
     }
 
+    // Opt-in activation of portable multi-depth top-4 + conditioned 4-fork selector (~360 B device + pinned host)
+    void enable_tree_cand() {
+        if (tree_cand_mode && d_tree_cand && h_tree_cand) return;
+        if (draft_b1_graph) { cudaGraphExecDestroy(draft_b1_graph); draft_b1_graph = nullptr; }
+        draft_b1_graph_tried = false;
+        if (!d_tree_cand) d_tree_cand = sal<df2::Df2TreeCand>(1);
+        if (!h_tree_cand) h_tree_cand = halloc_pinned<df2::Df2TreeCand>(1);
+        tree_cand_mode = true;
+    }
+
     // B slots: slots[b], anchor tokens, block start positions pos0[b] (the anchor's position). out_ids / out_conf [B][7]. Returns false when nothing was drafted.
     bool draft(int B, const int32_t* slots, const int32_t* anchors, const int32_t* pos0, int32_t* out_ids, float* out_conf, const int32_t* ctx_hi = nullptr,
-               df2::Df2Fork5090* out_fork = nullptr) {
+               df2::Df2Fork5090* out_fork = nullptr, df2::Df2TreeCand* out_tree_cand = nullptr) {
         using namespace df2;
         if (!ready || B <= 0 || B > max_slots) return false;
         for (int b = 0; b < B; ++b)
@@ -901,11 +916,15 @@ struct InkDFlash2 {
         if (out_fork && d_fork && h_fork && B == 1 && max_slots == 1) {
             INK_CK(cudaMemcpyAsync(h_fork, d_fork, sizeof(df2::Df2Fork5090), cudaMemcpyDeviceToHost, r.st));
         }
+        if (out_tree_cand && d_tree_cand && h_tree_cand && B == 1 && tree_cand_mode) {
+            INK_CK(cudaMemcpyAsync(h_tree_cand, d_tree_cand, sizeof(df2::Df2TreeCand), cudaMemcpyDeviceToHost, r.st));
+        }
         if (prof) cudaEventRecord(de1, r.st);
         INK_CK(cudaStreamSynchronize(r.st));
         std::memcpy(out_ids, h_ids, (size_t)B * kDraft * 4);
         std::memcpy(out_conf, h_conf, (size_t)B * kDraft * 4);
         if (out_fork && d_fork && h_fork && B == 1 && max_slots == 1) *out_fork = h_fork[0];
+        if (out_tree_cand && d_tree_cand && h_tree_cand && B == 1 && tree_cand_mode) *out_tree_cand = h_tree_cand[0];
         ++n_drafts_run;
         if (prof) {
             float ms = 0;
@@ -936,6 +955,9 @@ struct InkDFlash2 {
         owned.clear();
         if (d_amax) { cudaFree(d_amax); d_amax = nullptr; }
         if (h_fork) { cudaFreeHost(h_fork); h_fork = nullptr; }
+        if (h_tree_cand) { cudaFreeHost(h_tree_cand); h_tree_cand = nullptr; }
+        d_tree_cand = nullptr;
+        tree_cand_mode = false;
         if (pred_raw) { cudaFreeHost(pred_raw); pred_raw = nullptr; }
         if (succ_raw) { cudaFreeHost(succ_raw); succ_raw = nullptr; }
         ready = false;

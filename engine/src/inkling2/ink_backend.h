@@ -52,6 +52,8 @@ struct BackendOpts {
     double spec_cost = -1.0;     // --draft-cost R: the MoE share of a verify step in the window-size model (default 4.2)
     double spec_plain = -1.0;    // --draft-plain X: > 0 lets a step fall back to one plain token when the drafter's expected tokens do not pay for the window (1.0 = break-even)
     bool spec_adapt = false;     // --draft-adapt: per request, drafting goes off for 40 steps when its measured gain falls below 0.93 (all backends, see ink_serve.h)
+    int draft_tree = -1;         // --draft-tree <0|1|2..24>: opt-in lossless hybrid linear+tree spec (-1 = check STRATA_INK_DRAFT_TREE, default 0 = OFF)
+    bool spec_stats = false;     // --spec-stats / STRATA_SPEC_STATS=1 / INK_SPEC_STATS=1: emit standard [SPEC_STATS] JSON (default OFF)
     std::string dspark_path;     // optional external mtp.safetensors or dspark-*.gguf
     std::string vision_path;
     std::string vision_reader = "auto";  // --vision-reader auto|gpu|cpu: which reader pictures use (ink_vision_policy.h); auto = the 24 GB rule on the card's real memory
@@ -318,6 +320,15 @@ public:
     virtual bool bco_prewarm(int slot, const int32_t* ids, int count, std::string& err) {
         (void)slot; (void)ids; (void)count; (void)err;
         return false;
+    }
+
+    // 5. Optional Standard Speculative Telemetry lifecycle hooks (zero overhead / no-op when OFF).
+    virtual void reset_spec_stats() {}
+    virtual void record_external_spec_round(int n_draft, int n_emit, double step_ms) {
+        (void)n_draft; (void)n_emit; (void)step_ms;
+    }
+    virtual void flush_spec_stats(double tok_per_s, double ttft_ms) {
+        (void)tok_per_s; (void)ttft_ms;
     }
 };
 
