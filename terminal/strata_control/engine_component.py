@@ -532,15 +532,18 @@ def _hash_settled(path: Path, digest: str) -> str | None:
 _HASHED_OK: set = set()
 
 
-def verify(component: EngineComponent, *, full: bool = False, structure_only: bool = False) -> None:
+def verify(component: EngineComponent, *, full: bool = False, structure_only: bool = False, on_progress=None) -> None:
     """Raise IntegrityProblem unless the files are what the manifest says. `full` hashes every file; without it only
     the entrypoint is hashed (sizes are always checked), once per file as it is on disk (see _HASHED_OK).
     `structure_only` hashes nothing (every file is there, a regular file inside the folder, of the manifest's size; the entrypoint can run):
-    the first look `resolve(full=True)` takes at the copies before it hashes the one it picks (#7622)."""
+    the first look `resolve(full=True)` takes at the copies before it hashes the one it picks (#7622).
+    Optional `on_progress(done_bytes, total_bytes, rel_path)` reports per-file verification progress (#12397)."""
     # extended-length paths: under a long user name an AMD engine's files pass 259 characters, which Windows (long paths off)
     # reports as "missing" for an ordinary path
     folder = longpath.long_path(component.root)
     root = folder.resolve()
+    total_bytes = sum(max(0, int(sz)) for _r, _d, sz in component.files) if on_progress is not None else 0
+    done_bytes = 0
     for rel, digest, size in component.files:
         target = folder / rel
         try:
@@ -556,6 +559,9 @@ def verify(component: EngineComponent, *, full: bool = False, structure_only: bo
         if (full or rel == component.entrypoint) and not structure_only:
             seen = (str(target), info.st_size, info.st_mtime_ns, digest)
             if not full and seen in _HASHED_OK:
+                done_bytes += max(0, int(size))
+                if on_progress is not None:
+                    on_progress(done_bytes, total_bytes or 1, rel)
                 continue                           # the quick check a listing makes: this very file was read and matched a moment ago (#6278)
             actual = _hash_settled(target, digest)
             if actual != digest:
@@ -564,6 +570,9 @@ def verify(component: EngineComponent, *, full: bool = False, structure_only: bo
             if len(_HASHED_OK) >= 64:
                 _HASHED_OK.clear()
             _HASHED_OK.add(seen)
+        done_bytes += max(0, int(size))
+        if on_progress is not None:
+            on_progress(done_bytes, total_bytes or 1, rel)
     if os.name != "nt" and not os.access(component.exe, os.X_OK):
         raise IntegrityProblem(f"{component.entrypoint} is not executable")
 
