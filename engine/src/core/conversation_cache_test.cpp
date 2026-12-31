@@ -1849,6 +1849,34 @@ int main() {
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
     }
+    {
+        // #12734: a side request's conversation is parked, but never costs a long conversation its place
+        // aside(...): a conversation marked as a side request's.  tokens(s): a long one, kAsideTokens tokens that all are s.
+        // held(c, p): how many tokens of p the cache would reuse.  holds_long(c, s): is the whole long one s still there?
+        auto aside = [](std::initializer_list<int32_t> ids) { SavedConversation c = image(ids); c.aside = true; return c; };
+        auto tokens = [](int32_t salt) { return std::vector<int32_t>(ConversationCache::kAsideTokens, salt); };
+        auto held = [](const ConversationCache& c, std::vector<int64_t> prompt) { prompt.push_back(999); return c.best(prompt, {}, true).tokens; };
+        auto holds_long = [&](const ConversationCache& c, int32_t salt) {
+            return held(c, std::vector<int64_t>(ConversationCache::kAsideTokens, salt)) == int64_t(ConversationCache::kAsideTokens); };
+        ConversationCache c(1 << 20, 3);   // three slots, and bytes enough that only the slots matter
+        check(c.put(image(tokens(1))) && c.put(image({1, 2, 3})) && c.put(aside({50, 51})) && c.size() == 3, "a side conversation takes a free slot");
+        check(c.put(aside({60, 61})) && c.size() == 3 && c.evictions() == 1 && held(c, {1, 2, 3}) == 0 && held(c, {50, 51}) == 2,
+              "with none free it takes the place of the oldest short one");
+        check(c.put(aside({60, 61, 62, 63})) && c.size() == 3 && c.evictions() == 1 && held(c, {60, 61, 62, 63}) == 4,
+              "its next turn replaces it without an eviction");
+        check(c.put(aside({70, 71})) && holds_long(c, 1) && held(c, {50, 51}) == 0, "... and the long one, the oldest of all, stays");
+        check(c.put(image(tokens(2))) && c.put(image(tokens(3))) && holds_long(c, 1) && holds_long(c, 2) && holds_long(c, 3),
+              "an ordinary park evicts side conversations before an older long one");
+        const size_t before = c.evictions();
+        check(!c.make_room_aside(1) && !c.put(aside({80, 81})) && c.size() == 3 && c.evictions() == before,
+              "with every slot taken by long ones it is refused and nothing is evicted");
+        const size_t one = image(tokens(1)).bytes();
+        ConversationCache tight(one + 8, 4);   // four slots, but bytes for the long one only
+        check(tight.put(image(tokens(1))) && !tight.put(aside({80, 81, 82})) && tight.size() == 1 && tight.evictions() == 0,
+              "nor is a long one evicted for its bytes");
+        ConversationCache off(0, 4);
+        check(!off.make_room_aside(1), "a disabled cache has no room");
+    }
     gdsf_eviction_policy();
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
