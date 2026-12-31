@@ -195,20 +195,15 @@ def cloudflared_procs(exclude: tuple[int, ...] = ()) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
     try:
         if WINDOWS:
-            text = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                                   "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
-                                  capture_output=True, text=True, errors="replace", timeout=15, creationflags=subprocess.CREATE_NO_WINDOW).stdout
-            for line in text.splitlines():
-                m = re.match(r"(\d+)\t(.*)$", line)
-                if m:
-                    out.append((int(m.group(1)), m.group(2)))
+            from strata_control import winproc
+            out.extend(winproc.iter_process_cmdlines("cloudflared.exe"))
         else:
             text = subprocess.run(["ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True, errors="replace", timeout=5).stdout
             for line in text.splitlines():
                 m = re.match(r"\s*(\d+)\s+(\S+)\s*(.*)$", line)
                 if m and re.search(r"(^|/)cloudflared$", m.group(2)):
                     out.append((int(m.group(1)), m.group(3)))
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ImportError):
         return []
     return [(pid, cmd) for pid, cmd in out if pid not in exclude]
 

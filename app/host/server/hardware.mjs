@@ -11,8 +11,8 @@ import { readFile } from 'node:fs/promises';
 import { parseCpuTopology, parseWindowsProcessors, parseNvidiaDevices, detectDrmGpus } from './device-probes.mjs';
 import { MODELS_DIR, diskFreeGb, diskTotalGb } from './store.mjs';
 import { probe, round } from './util.mjs';
-import { utf8Script } from './powershell-utf8.mjs';
-import { DX_ADAPTERS_SCRIPT, parseDxAdapters, windowsOtherGpus } from './windows-gpu.mjs';
+import { parseDxAdapters, windowsOtherGpus } from './windows-gpu.mjs';
+import { win32BridgeRequest } from './win32-bridge.mjs';
 
 let cached = null;
 let cachedAt = 0;
@@ -53,7 +53,15 @@ export async function detect({ force = false, patient = false } = {}) {
   // os.freemem() ignores reclaimable pages, which reads as "0 GB free" on macOS.
   const freeGb = forced?.freeGb ?? (await availableMemoryGb(platform)) ?? os.freemem() / 1024 ** 3;
 
-  let [cpu, gpus] = await Promise.all([detectCpu(platform, asker('cpu')), forced?.gpus ?? detectGpus(platform, totalGb, asker('gpus'))]);
+  const winHw = platform === 'win32'
+    ? await win32BridgeRequest('/shell/win32/hardware', {
+        timeoutMs: patient ? 10_000 : 5000,
+        onTimeout: () => { late.cpu = true; late.gpus = true; },
+      })
+    : null;
+  if (winHw?.cpuTimedOut) late.cpu = true;
+  if (winHw?.gpusTimedOut) late.gpus = true;
+  let [cpu, gpus] = await Promise.all([detectCpu(platform, asker('cpu'), winHw), forced?.gpus ?? detectGpus(platform, totalGb, asker('gpus'), winHw)]);
   // No answer in time is not an answer: a card is not gone, and the known processor stays.
   if (late.gpus && cached?.gpus.length >= gpus.length) gpus = cached.gpus;
   if (late.cpu && cached?.cpu.topologyKnown) cpu = cached.cpu;
@@ -105,7 +113,7 @@ export async function availableMemoryGb(platform) {
   return (reclaimable * pageSize) / 1024 ** 3;
 }
 
-async function detectCpu(platform, probe) {
+async function detectCpu(platform, probe, winHw = null) {
   const logical = os.cpus(), threads = logical.length || 1;
   let model = logical[0]?.model?.trim() ?? 'Unknown processor', ghz=round((logical[0]?.speed??0)/1000,2), processors=[];
   if(platform==='darwin') {
@@ -124,14 +132,24 @@ async function detectCpu(platform, probe) {
     }}catch{}
     processors=parseCpuTopology(raw,model,process.arch,ghz,names);
   } else if(platform==='win32') {
-    const raw=await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',utf8Script('Get-CimInstance Win32_Processor | Select-Object DeviceID,SocketDesignation,Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed | ConvertTo-Json -Compress')]);
-    processors=parseWindowsProcessors(raw,process.arch);
+    if (winHw?.ok && Array.isArray(winHw.processors) && winHw.processors.length) {
+      processors = winHw.processors.map(p => ({
+        id: String(p.id ?? 'CPU0'),
+        socket: String(p.socket ?? '0'),
+        model: String(p.model ?? model).trim(),
+        cores: Number(p.cores) || threads,
+        threads: Number(p.threads) || threads,
+        ...(Array.isArray(p.logicalIds) ? { logicalIds: p.logicalIds } : {}),
+        arch: process.arch,
+        ghz: Number(p.ghz) || ghz,
+      }));
+    }
   }
   const names=[...new Set(processors.map(p=>p.model))];
   return {model:names.length===1?names[0]:names.length>1?names.join(' + '):model,cores:processors.length?processors.reduce((n,p)=>n+p.cores,0):threads,threads:processors.length?processors.reduce((n,p)=>n+p.threads,0):threads,arch:process.arch,ghz,processors,topologyKnown:!!processors.length};
 }
 
-async function detectGpus(platform, totalGb, probe) {
+async function detectGpus(platform, totalGb, probe, winHw = null) {
   const gpus = [];
 
   if (platform === 'darwin') {
@@ -183,13 +201,11 @@ async function detectGpus(platform, totalGb, probe) {
     }
   }
   if(platform==='win32') {
-    const raw=await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',utf8Script('Get-CimInstance Win32_VideoController | Select-Object Name,PNPDeviceID | ConvertTo-Json -Compress')]);
-    try {
-      const parsed=JSON.parse(raw);
-      const rows=(Array.isArray(parsed)?parsed:[parsed]).filter(row=>row?.Name&&!(/nvidia/i.test(row.Name)&&gpus.some(g=>g.vendor==='nvidia')));
-      const dx=rows.length?parseDxAdapters(await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',DX_ADAPTERS_SCRIPT],8000)):[];
-      for(const card of windowsOtherGpus(rows,dx))gpus.push({...card,index:gpus.length,unified:false,backend:'vulkan'});
-    }catch{}
+    if (winHw?.ok && Array.isArray(winHw.videoControllers)) {
+      const rows = winHw.videoControllers.filter(row => row?.Name && !(/nvidia/i.test(row.Name) && gpus.some(g => g.vendor === 'nvidia')));
+      const dx = rows.length ? parseDxAdapters(winHw.dxAdapters ?? []) : [];
+      for (const card of windowsOtherGpus(rows, dx)) gpus.push({ ...card, index: gpus.length, unified: false, backend: 'vulkan' });
+    }
   }
   gpus.forEach((g,i)=>{g.index=i; g.unified = sharesMemory(g);});
 

@@ -536,8 +536,9 @@ static void test_m1_m3_policies() {
     CHECK(default_chunk_for_vram(b580) == 2048, "M3: B580 11.60 GiB uses chunk=2048 to preserve VRAM");
     CHECK(!default_vision_cpu_for_vram(b70), "M3: B70 Vision defaults GPU");
     CHECK(!default_vision_cpu_for_vram(b60), "M3: B60 22.80 GiB Vision defaults GPU");
-    CHECK(default_vision_cpu_for_vram(a770), "M3: A770 15.20 GiB Vision defaults CPU");
-    CHECK(default_vision_cpu_for_vram(b580), "M3: B580 11.60 GiB Vision defaults CPU");
+    CHECK(!default_vision_cpu_for_vram(a770), "v0.2.47 ALL-GPU: A770 15.20 GiB Vision defaults GPU (0 MiB idle)");
+    CHECK(!default_vision_cpu_for_vram(b580), "v0.2.47 ALL-GPU: B580 11.60 GiB Vision defaults GPU (0 MiB idle)");
+    CHECK(default_vision_cpu_for_vram(0), "v0.2.47 ALL-GPU: 0 VRAM defaults CPU");
     // A1: < 36 GiB trunk Q8_0 + host embed_tokens covers B70 (32 GB), B60 (24 GB), A770 (16 GB), B580 (12 GB),
     // while leaving >= 48 GiB cards in full BF16.
     const size_t card48 = 48ull << 30;
@@ -2053,7 +2054,7 @@ static void test_w0123_review_remediation() {
         constexpr size_t kB580 = static_cast<size_t>(11.6 * 1073741824.0);
         CHECK(kVram24GbFloorBytes == (21ull << 30), "I12: 21 GiB floor constant");
         CHECK(!default_vision_cpu_for_vram(kB60), "I12: 22.8 GiB B60 defaults vision to GPU");
-        CHECK(default_vision_cpu_for_vram(kB580), "I12: 11.6 GiB B580 defaults vision to CPU");
+        CHECK(!default_vision_cpu_for_vram(kB580), "v0.2.47 ALL-GPU: 11.6 GiB B580 defaults vision to GPU");
         const int b60_q8 = default_kv_host_above_for_vram(kB60, KV_Q8_0, 12);
         const int b580_q8 = default_kv_host_above_for_vram(kB580, KV_Q8_0, 12);
         CHECK(b60_q8 >= 131072, "I12: B60 Q8_0 kv_host_above >= 128K");

@@ -29,7 +29,7 @@ static void gdp_hist_setup(Engine& e) {
     m.n_gdp_commit = (int)cdesc.size();
     m.d_gdp_commit = e.dalloc<ncx::GdpCommitDesc>(cdesc.size());
     CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
-    if (!e.d_amax_id) { e.d_amax_id = e.dalloc<int32_t>(8); e.d_amax_val = e.dalloc<float>(8); }
+    if (!e.d_amax_id) { e.d_amax_id = e.dalloc<int32_t>(64); e.d_amax_val = e.dalloc<float>(64); }
 }
 
 // Milestone 4: Cleanroom dual-table stateful cursor SuffixDrafter.
@@ -200,7 +200,8 @@ struct SuffixDrafter {
 
 struct Spec2Cfg {
     bool use_pred = true, use_look = true, use_mtp = true;
-    int max_t = 8;               // largest verify window (rows)
+    int max_t = 8;               // largest MTP verify window (rows)
+    int wide_max_t = 32;         // E9: wide lossless verify window (rows) for PRED/LOOK suffix-copy up to 32 (NCX_SPEC_WIDE_T)
     int look_min = 3;            // shortest history match worth a draft
     double margin = 0.03;        // a draft must beat a plain step by this much
     double rho0 = 0.29;          // prior: one more window row costs this fraction of a plain step (measured: Compact on a 5090)
@@ -210,6 +211,7 @@ struct Spec2Cfg {
 };
 
 struct Spec2 {
+    static constexpr int MAX_T = 32;
     Engine& e;
     Spec2Cfg cfg;
     // history (prompt + committed tokens, the newest one is y_cur = not yet fed)
@@ -221,10 +223,10 @@ struct Spec2 {
     int pcur = -1, plast = 0, prun = 0;  // cursor, last valid cursor, tokens matched since the cursor was set
     SuffixDrafter look;
     // measured costs (ms): verify window of t rows (forward + argmax + rollback), by t
-    double cw[9] = {0};
-    int cn[9] = {0};
-    char seen[9] = {0};
-    int64_t last[9] = {0}, tick = 0;
+    double cw[MAX_T + 1] = {0};
+    int cn[MAX_T + 1] = {0};
+    char seen[MAX_T + 1] = {0};
+    int64_t last[MAX_T + 1] = {0}, tick = 0;
     double mtp_draft_ms = 0.25;
     double mtp_step_ms = 0.20;
     // acceptance estimates: per source and bin = (accepted + prior*n0) / (drafted + n0)
@@ -239,6 +241,8 @@ struct Spec2 {
         uint64_t cycles = 0, emitted = 0;
         uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
         uint64_t plain = 0, look_try = 0, look_found = 0, look_minlen = 0, look_Lsum = 0;
+        uint64_t wide_cycles = 0;
+        int wide_max_t_used = 0;
         double t_draft = 0, t_verify = 0;
     } st;
 
@@ -246,10 +250,25 @@ struct Spec2 {
         cfg.mtp_gate = e.acfg.spec_gate;  // per-class policy (ncx_arch.hpp); the env overrides below win
         cfg.rho0 = e.acfg.spec_rho0;
         cfg.max_t = e.acfg.spec_max_t;
+        // DGX Spark GB10 (sm_121a): T=16 wide verify diverges from T=1/T=8 parity and is net-slower (T16=118ms vs T8=61ms).
+        // Clamp default wide_max_t to cfg.max_t (8) on GB10 while preserving T=32 on desktop sm_120 (RTX 5090).
+        cfg.wide_max_t = (e.arch.cls == ncx::ArchClass::GB10) ? cfg.max_t : std::min(MAX_T, HIST_SLOTS);
+        if (const char* v = std::getenv("NCX_SPEC_WIDE_T")) {
+            cfg.wide_max_t = std::max(cfg.max_t, std::min(MAX_T, std::atoi(v)));
+        }
         if (const char* v = std::getenv("NCX_SPEC_MTPGATE")) cfg.mtp_gate = std::atof(v);
         if (const char* v = std::getenv("NCX_SPEC_MTPMARGIN")) cfg.mtp_margin = std::atof(v);
         if (const char* v = std::getenv("NCX_SPEC_PROBE")) cfg.mtp_probe_every = std::max(1, std::atoi(v));
         if (const char* v = std::getenv("NCX_SPEC_MARGIN")) cfg.margin = std::atof(v);
+    }
+
+    // Effective E9 wide-verify window cap for PRED/LOOK on this engine state (0-ULP bit-exact).
+    int effective_wide_t() const {
+        int w = std::max(cfg.max_t, cfg.wide_max_t);
+        if ((!e.tier.full && !e.tier.direct_pin) || e.peer != nullptr) w = cfg.max_t;
+        if (e.arch.cls == ncx::ArchClass::GB10 && !std::getenv("NCX_SPEC_WIDE_T")) w = cfg.max_t;
+        w = std::min({w, MAX_T, HIST_SLOTS, e.Tmax, std::max(1, e.max_ctx - e.pos - 1)});
+        return std::max(1, w);
     }
 
     static uint64_t pkey(const int* p) {
@@ -258,7 +277,11 @@ struct Spec2 {
         return h;
     }
     void set_prediction(const std::vector<int>& pred) {
-        P = pred;
+        P.clear();
+        P.reserve(pred.size());
+        for (int tok : pred) {
+            if (tok >= 0 && tok < VOCAB) P.push_back(tok);
+        }
         pidx.clear();
         for (size_t i = 2; i < P.size(); ++i) pidx[pkey(P.data() + i - 2)].push_back((int)i);
     }
@@ -329,14 +352,14 @@ struct Spec2 {
         static const double pr[4] = {0.42, 0.72, 0.88, 0.95};
         return pr[std::max(0, std::min(3, b))];
     }
-    bool fresh(int t) const { return t >= 1 && t <= 8 && cn[t] >= 2 && (tick - last[t]) < 96; }
+    bool fresh(int t) const { return t >= 1 && t <= MAX_T && cn[t] >= 2 && (tick - last[t]) < 96; }
 
     // cost of a verify window of t rows (ms): piecewise linear interpolation/extrapolation from adjacent fresh measurements
     double cost(int t) const {
-        t = std::max(1, std::min(8, t));
+        t = std::max(1, std::min(MAX_T, t));
         if (fresh(t)) return cw[t];
         int lo = 0, hi = 0, below = 0;
-        for (int u = 1; u <= 8; ++u) {
+        for (int u = 1; u <= MAX_T; ++u) {
             if (u == t || !fresh(u)) continue;
             if (u < t) { below = lo; lo = u; }
             else if (hi == 0) hi = u;
@@ -352,12 +375,20 @@ struct Spec2 {
         return c1 * (1.0 + cfg.rho0 * (t - 1));
     }
     void measured(int t, double ms) {
-        t = std::max(1, std::min(8, t));
+        t = std::max(1, std::min(MAX_T, t));
         if (seen[t] < (t == 1 ? 2 : 1)) { ++seen[t]; return; }  // the first window of a size (two for plain steps) runs cold: not a measurement
         const double alpha = (cn[t] == 0) ? 1.0 : ((tick - last[t] >= 96) ? 0.5 : 0.2);
         cw[t] = (1.0 - alpha) * cw[t] + alpha * ms;
         ++cn[t];
         last[t] = tick;
+    }
+    // E9: when acceptance is strong and wide windows are unmeasured, probe T=16 / T=24 / T=32 so best_k uses real silicon cost.
+    int maybe_probe_wide(int k, int avail, int wcap, double q) const {
+        if (wcap <= cfg.max_t || k <= 0 || avail <= k) return k;
+        if (k >= cfg.max_t - 1 && avail >= 15 && wcap >= 16 && !fresh(16) && q >= 0.92) return 15;
+        if (k >= 14 && avail >= 23 && wcap >= 24 && !fresh(24) && q >= 0.94) return 23;
+        if (k >= 22 && avail >= 31 && wcap >= 32 && !fresh(32) && q >= 0.96) return 31;
+        return k;
     }
     // best k for a chain with per-token acceptance q: expected tokens per ms
     static double best_k(const Spec2& s, double q, int avail, double extra_ms, int kmax, int& k_out) {
@@ -379,12 +410,14 @@ struct Spec2 {
         if (!cfg.use_pred || P.empty()) return c;
         if (pcur < 0) realign();
         if (pcur < 0 || pcur >= (int)P.size()) return c;
-        const int avail = std::min(cfg.max_t - 1, (int)P.size() - pcur);
+        const int wcap = effective_wide_t();
+        const int avail = std::min(wcap - 1, (int)P.size() - pcur);
         const int b = pred_bin();
         const double q = bin_q(pb[b], b == 0 ? 0.6 : (b == 1 ? 0.85 : 0.95));
         int k = 0;
-        const double r = best_k(*this, q, avail, 0.0, cfg.max_t - 1, k);
+        const double r = best_k(*this, q, avail, 0.0, wcap - 1, k);
         if (k > 0 && r > plain_rate * (1.0 + cfg.margin)) {
+            k = maybe_probe_wide(k, avail, wcap, q);
             c.src = 0; c.bin = b; c.rate = r;
             c.toks.assign(P.begin() + pcur, P.begin() + pcur + k);
         }
@@ -402,12 +435,14 @@ struct Spec2 {
         if (L < cfg.look_min) return c;
         ++st.look_minlen;
         st.look_Lsum += (uint64_t)L;
-        const int avail = std::min(cfg.max_t - 1, (int)H.size() - 1 - end);
+        const int wcap = effective_wide_t();
+        const int avail = std::min(wcap - 1, (int)H.size() - 1 - end);
         const int b = look_bin(L);
         const double q = bin_q(lb[b], look_prior(b), 4.0);
         int k = 0;
-        const double r = best_k(*this, q, avail, 0.0, cfg.max_t - 1, k);
+        const double r = best_k(*this, q, avail, 0.0, wcap - 1, k);
         if (k > 0 && r > plain_rate * (1.0 + cfg.margin)) {
+            k = maybe_probe_wide(k, avail, wcap, q);
             c.src = 1; c.bin = b; c.match_len = L; c.rate = r;
             c.toks.assign(H.begin() + end + 1, H.begin() + end + 1 + k);
         }
@@ -523,7 +558,8 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         const double ts = now_s();
         const int prev_tok = chain.back();
         const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
-        S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+        const double step_dt = 1e3 * (now_s() - ts);
+        if (step_dt < 10.0) S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * step_dt;  // ignore one-time graph-capture spikes
         chain.push_back(pr.tok);
         probs.push_back(pr.prob);
         const int bd = Spec2::prob_bin(pr.prob);
@@ -579,7 +615,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             const double t0 = now_s();
             mtp_chain(S, y_cur, budget, ch, pr);
             const double dt = 1e3 * (now_s() - t0);
-            S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+            if (dt < 15.0) S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;  // ignore one-time graph-capture spikes
             mtp_cell_done = true;
             const int mtp_len = (int)ch.size();
             // Free suffix tail extension: if the MTP chain is confident and re-enters prompt/history text,
@@ -656,43 +692,54 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     S.st.t_draft += now_s() - td0;
     if ((int)chain.size() > budget - 1) chain.resize((size_t)std::max(0, budget - 1));  // no draft past the last token we may emit
     const int K = (int)chain.size();
+    if (K + 1 > 8) {
+        ++S.st.wide_cycles;
+        if (K + 1 > S.st.wide_max_t_used) S.st.wide_max_t_used = K + 1;
+    }
     // verify window [y_cur, chain...]
     const double tv0 = now_s();
     const int pos0 = e.pos;
     std::vector<int> vt((size_t)K + 1);
     vt[0] = y_cur;
     for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
-    int am[8];
+    int am[Spec2::MAX_T];
     int n_acc = 0;
     if (K == 0) {
         e.forward(vt.data(), 1);
-        e.logits(0, 1);
         if (sampler) {
+            e.logits(0, 1);
             if (prepare_sampler) prepare_sampler(1);
             am[0] = sampler(0);
         } else {
-            am[0] = e.argmax_row0();
+            e.logits_argmax(0, 1, am);
         }
     } else {
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
-        e.logits(0, K + 1);
         if (sampler) {
-            // P20: batch-filter all K+1 verify rows on GPU in ONE pass + ONE sync (zero RNG change), then sample sequentially.
-            if (prepare_sampler) prepare_sampler(K + 1);
+            const int lchunk = std::max(1, std::min(e.logit_rows, 8));
+            bool matched = true;
             // Target Direct Sample Match: evaluate one target sample per verified row in sequence and stop at the
             // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
-            for (int r = 0; r <= K; ++r) {
-                am[r] = sampler(r);
-                if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
-                    ++n_acc;
-                } else {
-                    break;
+            // E9: chunk into <= 8-row slices so wide windows (K+1 > 8) need 0 extra d_logits VRAM and skip unused tail rows on mismatch.
+            for (int r0 = 0; r0 <= K && matched; r0 += lchunk) {
+                const int mrows = std::min(lchunk, (K + 1) - r0);
+                e.logits(r0, mrows);
+                if (prepare_sampler) prepare_sampler(mrows);
+                for (int i = 0; i < mrows; ++i) {
+                    const int r = r0 + i;
+                    am[r] = sampler(i);
+                    if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
+                        ++n_acc;
+                    } else {
+                        matched = false;
+                        break;
+                    }
                 }
             }
         } else {
-            e.argmax_rows(K + 1, am);
+            e.logits_argmax(0, K + 1, am);
             while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
             // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
             // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
@@ -749,7 +796,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (have_mtp) {
         CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)n_acc * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
         if (n_acc > 0 && !stop && (int)emitted.size() < budget) {
-            int kt[8];
+            int kt[Spec2::MAX_T];
             for (int j = 0; j < n_acc; ++j) kt[j] = chain[(size_t)j];
             kt[n_acc] = am[n_acc];
             mtp_kv_only(e, kt, e.d_final_h, n_acc + 1, /*save_last_anchor=*/true);

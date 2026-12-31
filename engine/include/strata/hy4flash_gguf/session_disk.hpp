@@ -772,10 +772,40 @@ public:
             return false;
         }
 
+        // W2-6: Delta-aware supersede cleanup — if an existing parked `.stpark` in `dir_` is a strict
+        // prefix of this newly published conversation (same model/geometry/kv_format/image_spans),
+        // atomically remove the superseded shorter prefix file so multi-turn chats don't duplicate
+        // N full copies on SSD!
+        {
+            std::error_code dec;
+            for (const auto& entry : std::filesystem::directory_iterator(dir_, dec)) {
+                if (dec) break;
+                std::error_code e2;
+                if (!entry.is_regular_file(e2) || entry.path() == final_path ||
+                    entry.path().extension() != ".stpark") continue;
+                SessionDiskMeta old_meta{};
+                std::vector<int32_t> old_ids;
+                std::vector<SessionImageSpan> old_spans;
+                if (!peek_metadata(entry.path(), rec.model_key, rec.geometry_key, rec.kv_format,
+                                   old_meta, old_ids, old_spans)) continue;
+                if (old_ids.empty() || old_ids.size() >= rec.ids.size()) continue;
+                if (old_spans.size() > rec.image_spans.size()) continue;
+                if (!std::equal(old_spans.begin(), old_spans.end(), rec.image_spans.begin())) continue;
+                if (std::equal(old_ids.begin(), old_ids.end(), rec.ids.begin())) {
+                    if (std::filesystem::remove(entry.path(), e2) && !e2) {
+                        ++delta_supersedes_;
+                        if (evicted_out) evicted_out->push_back(entry.path());
+                    }
+                }
+            }
+        }
+
         prune_disk(evicted_out, &final_path);
         if (out_path) *out_path = final_path.string();
         return true;
     }
+
+    uint64_t delta_supersedes() const noexcept { return delta_supersedes_; }
 
     /// Touch access/mtime on restore so active sessions stay MRU on disk.
     static void touch_file(const std::filesystem::path& path) noexcept {
@@ -1136,6 +1166,7 @@ private:
     int max_files_ = kDefaultMaxFiles;
     uint64_t min_free_bytes_ = kDefaultMinFreeBytes;
     FreeSpaceFn free_space_fn_;
+    mutable uint64_t delta_supersedes_ = 0;
 };
 
 } // namespace strata::hy4_flash

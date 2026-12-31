@@ -511,10 +511,18 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 if vocab is not None and vocab.is_file():                           # the shipped subset the config names
                     args += ["--mtp-draft-vocab", str(vocab)]
                 elif str(cfg.get("backend") or "cuda").lower() != "metal":
-                    # D1: give every non-Mac Qwen4 draft layer (Unsloth, GSQ-RCO, and .strata) the locale-appropriate short vocab list.
-                    vocab = drafting.vocab_path(args)
-                    if vocab is not None:
-                        args += ["--mtp-draft-vocab", str(vocab)]
+                    # D1 / F7 (L6): give every non-Mac Qwen4 draft layer (Unsloth, GSQ-RCO, and .strata) the
+                    # locale-appropriate short vocab list via auto_vocab; disable shortlist where no list fits.
+                    saved_choice = cfg.get("draft_vocab")
+                    if saved_choice or not drafting.locale_unsupported_script():
+                        base_vocab = drafting.vocab_path(args)
+                        if base_vocab is not None:
+                            vocab, _vocab_note = drafting.auto_vocab(
+                                cfg, args, base_vocab, drafting.FORM_FILE,
+                                data_dir=drafting.data_dir_of(args),
+                            )
+                            if vocab is not None:
+                                args += ["--mtp-draft-vocab", str(vocab)]
             from serve import kqp_default
             if had_batch_mtp and "--batch-mtp" not in args and kqp_default.batch_mtp_keep(cfg, args):   # 0.2.34 X4: parallel 2 or more with STRATA_KQP_PARALLEL (the person's, any place they set it); a single chat never goes through the batch code (serve/kqp_default.py)
                 args.append("--batch-mtp")
@@ -541,7 +549,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
     from serve import kqp_default
-    args = _with_a2_prefill_default(cfg, args, announce=announce)
+    args = _with_a2_prefill_default(cfg, args, exe=exe, announce=announce)
     from strata_control import user_args as _ua
     mine = _ua.capture(cfg)
     args = drop_multi_chat_kv_resident(cfg, args, mine=mine)
@@ -552,14 +560,40 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     return with_windows_vram_rule(cfg, args, announce=announce)
 
 
-def _with_a2_prefill_default(cfg: dict, args: list, *, engine_version: str | None = None, vram_gib: float | None = None,
+def _resolve_engine_version(cfg: dict, exe: str | None = None) -> str:
+    """F8: resolve the actual engine version from explicit cfg, BUILD.json/COMPONENT.json beside `exe`, or installed component."""
+    ver = str((cfg or {}).get("engine_version") or "").strip()
+    if ver:
+        return ver
+    if exe:
+        try:
+            p = Path(str(exe))
+            for meta_name in ("BUILD.json", "COMPONENT.json"):
+                mp = p.parent / meta_name
+                if mp.is_file():
+                    v = str(json.loads(mp.read_text(encoding="utf-8")).get("version") or "").strip()
+                    if v:
+                        return v
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        from strata_control import qwen4_family
+        v = qwen4_family.installed_engine_version()
+        if v:
+            return str(v).strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _with_a2_prefill_default(cfg: dict, args: list, *, exe: str | None = None, engine_version: str | None = None, vram_gib: float | None = None,
                              platform: str | None = None, archs: list[str] | tuple[str, ...] | None = None,
                              announce: bool = True) -> list:
-    """A2: stop forcing --prefill 4096 on Qwen4 GGUF single-chat launches where engine >= 0.1.94 picks a better chunk.
+    """A2/F8 (L9): stop forcing --prefill 4096 on Qwen4 GGUF single-chat launches where engine >= 0.1.94 picks a better chunk.
 
-    * NVIDIA >= 12 GB, Radeon Linux, Strix Halo, DGX Spark -> ``auto``
+    * NVIDIA >= 12 GB, DGX Spark (unified CUDA), Radeon Linux, Strix Halo -> ``auto``
     * RX 6000 / RX 7000 Windows -> ``7168``
-    * < 12 GB, Arc, Mac, .strata tiers, parallel > 1, older engines, or user-typed ``--prefill`` -> unchanged.
+    * < 12 GB, Arc, Mac, .strata tiers, multi-chat (`--batch`/`--parallel` > 1), older engines (< 0.1.94), or user-typed ``--prefill`` -> unchanged.
     """
     if not is_qwen4(cfg) or is_strata_build(cfg):
         return args
@@ -571,15 +605,11 @@ def _with_a2_prefill_default(cfg: dict, args: list, *, engine_version: str | Non
     idx = args.index("--prefill")
     if idx + 1 >= len(args) or str(args[idx + 1]) != "4096":
         return args
-    if "--parallel" in args:
-        p_idx = args.index("--parallel")
-        if p_idx + 1 < len(args):
-            try:
-                if int(args[p_idx + 1]) > 1:
-                    return args
-            except ValueError:
-                pass
-    ver = engine_version or str(cfg.get("engine_version") or "").strip()
+    # F8: server passes --batch (not only --parallel); check --batch, --parallel, and cfg["parallel"].
+    asked_par = _requested_parallel([str(a) for a in args], cfg)
+    if asked_par and asked_par > 1:
+        return args
+    ver = str(engine_version or "").strip() or _resolve_engine_version(cfg, exe=exe)
     if ver:
         parts = []
         for tok in ver.lstrip("v").split(".")[:3]:
@@ -591,6 +621,15 @@ def _with_a2_prefill_default(cfg: dict, args: list, *, engine_version: str | Non
     plat = (platform or sys.platform).lower()
     is_win = plat.startswith("win")
     is_linux = plat.startswith("linux")
+    if archs is None and be == "hip":
+        try:
+            detected = engine_card_archs(cfg, platform=plat)
+            if not detected:
+                from strata_control import engine_component
+                detected = engine_component.hip_archs_present()
+            archs = detected or ()
+        except Exception:  # noqa: BLE001
+            archs = ()
     a_set = {str(a).strip().lower() for a in (archs or ()) if str(a).strip()}
     if be in ("sycl", "metal"):
         return args
@@ -599,6 +638,16 @@ def _with_a2_prefill_default(cfg: dict, args: list, *, engine_version: str | Non
         gib = vram_gib if vram_gib is not None else windows_card_gib(cfg)
         if gib is not None and gib >= 11.5:
             new_val = "auto"
+        elif gib is None and vram_gib is None:
+            # F8: DGX Spark (GB10 unified CUDA) reports no discrete VRAM size via nvidia-smi; enable auto prefill.
+            try:
+                from strata_control import qwen4_family
+                gpus = (cfg or {}).get("gpu")
+                dev = gpus[0] if isinstance(gpus, list) and gpus else (gpus if isinstance(gpus, int) and not isinstance(gpus, bool) else None)
+                if qwen4_family.card_is_unified(dev):
+                    new_val = "auto"
+            except Exception:  # noqa: BLE001
+                pass
     elif be == "hip":
         if is_linux or any(a.startswith("gfx115") for a in a_set):
             new_val = "auto"
@@ -749,20 +798,48 @@ def with_windows_vram_rule(cfg: dict, args: list, *, windows: bool | None = None
     return out
 
 
+LINUX_TIGHT_RAM_MAX_GIB = 18.0   # F27 (#12172): 16 GB RAM Linux hosts (often with no swap) get OOM-killed if an 11+ GiB anonymous expert arena is allocated.
+LINUX_TIGHT_RAM_KEEP_GIB = 4
+
+
 def ram_keep_for(cfg: dict, args: list, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> int:
     """The GiB of RAM this start asks the engine to keep free: the person's own STRATA_RAM_KEEP_GIB (the run config's env, then the environment: a number above 0, or 0 for none), else the Windows rule
-    (qwen4_family.ram_keep_gib of the PC's RAM); 0 when the person sized the RAM by hand (a RAM mode in the arguments), off the Windows GGUF start, or when the RAM cannot be read."""
-    if not memory_guard_on(cfg, windows=windows, discrete=discrete):
-        return 0
+    (qwen4_family.ram_keep_gib of the PC's RAM), or LINUX_TIGHT_RAM_KEEP_GIB on tight-RAM (<= 18 GiB) Linux discrete GGUF hosts (#12172, F27); 0 when the person sized the RAM by hand (a RAM mode in the arguments),
+    or when the RAM cannot be read."""
     from strata_control import qwen4_family
     if any(f in [str(a) for a in args or []] for f in qwen4_family.RAM_OWN_FLAGS):
         return 0
+    guard = memory_guard_on(cfg, windows=windows, discrete=discrete)
+    win = _is_windows() if windows is None else windows
+    tight_linux = False
+    if not guard:
+        if win or not isinstance(cfg, dict) or _guard_off(cfg) or not _is_gguf_program(cfg):
+            return 0
+        if discrete is False:
+            return 0
+        if ram_gib is None:
+            try:
+                from strata_control import conversation_cache_size
+                ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0
+            except Exception:  # noqa: BLE001
+                return 0
+        if not ram_gib or float(ram_gib) <= 0.0 or float(ram_gib) > LINUX_TIGHT_RAM_MAX_GIB:
+            return 0
+        if discrete is None:
+            if sys.platform.startswith("linux") and str(cfg.get("backend") or "cuda").lower() == "hip":
+                if not _linux_hip_discrete_cards(cfg):
+                    return 0
+            elif not windows_discrete_card(cfg):
+                return 0
+        tight_linux = True
     own = (cfg.get("env") or {}).get(qwen4_family.RAM_KEEP_ENV, os.environ.get(qwen4_family.RAM_KEEP_ENV))
     if own is not None and str(own).strip() != "":
         try:
             return max(0, int(float(own)))
         except ValueError:
             return 0
+    if tight_linux:
+        return LINUX_TIGHT_RAM_KEEP_GIB
     if ram_gib is None:
         from strata_control import conversation_cache_size
         ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0
@@ -1033,6 +1110,46 @@ def ram_floor_args(cfg: dict, args: list, *, takes_flag=None, ram_gib: float | N
     if takes_flag is not None and takes_flag(flag) is False:
         return args
     return [*args, flag, str(keep * 1024)]
+
+
+def conversation_spill_args(cfg: dict, args: list, *, takes_flag=None) -> list:
+    """L4/E1: enable SSD conversation spill (`--conversation-spill-dir`) for Qwen4 `.strata` tiers (whose `--pack`
+    sits under `<folder>/main/<tier>/pack` rather than `<data>/packs/<tag>`, so generate.cpp cannot auto-derive
+    `<data>/conversation-spill`) AND `--conversation-spill-persist` so Qwen4 chats survive restarts cleanly.
+    Strictly gated on `takes_flag(...) is True` so engines without these flags (Metal, SYCL, older builds) never see them."""
+    if not is_qwen4(cfg):
+        return args
+    out = [str(a) for a in (args or ())]
+    if "--conversation-spill-mib" in out:
+        try:
+            idx = out.index("--conversation-spill-mib")
+            if idx + 1 < len(out) and int(out[idx + 1]) <= 0:
+                return out
+        except (ValueError, IndexError):
+            pass
+    if takes_flag is None:
+        return out
+    if "--conversation-spill-dir" not in out and "--pack" in out:
+        p_idx = out.index("--pack")
+        if p_idx + 1 < len(out):
+            pack_p = Path(out[p_idx + 1])
+            # Only needed when --pack is not under <data>/packs/<tag> (e.g. Qwen4 .strata tiers under main/<tier>/pack)
+            if pack_p.parent.name.lower() != "packs" and takes_flag("--conversation-spill-dir") is True:
+                spill_root = None
+                for anc in pack_p.parents:
+                    if anc.name.lower() == "models" and anc.parent != anc:
+                        spill_root = anc.parent / "conversation-spill"
+                        break
+                if spill_root is None:
+                    spill_root = pack_p.parent / "conversation-spill"
+                out = [*out, "--conversation-spill-dir", str(spill_root)]
+    if (
+        "--conversation-spill-persist" not in out
+        and (cfg or {}).get("conversation_spill_persist") is not False
+        and takes_flag("--conversation-spill-persist") is True
+    ):
+        out = [*out, "--conversation-spill-persist"]
+    return out
 
 
 # ---- Windows Radeon RX 9000 (gfx1200 / gfx1201): the first verify window must not be launched from the thread that serves its doorbells (#7915, #7967) ----
