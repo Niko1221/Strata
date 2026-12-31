@@ -632,11 +632,6 @@ struct Engine {
         vis_gpu.reset();
         vis_cpu.reset();
         std::string mode = req_mode;
-        if (mode.empty() || mode == "auto") {
-            if (const char* env_m = getenv("STRATA_NEMOCHONK_VISION_DEVICE")) {
-                if (*env_m) mode = env_m;
-            }
-        }
         for (char& c : mode) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
         if (mode.empty()) mode = "auto";
         if (mode != "auto" && mode != "gpu" && mode != "cpu") {
