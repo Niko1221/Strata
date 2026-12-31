@@ -1383,7 +1383,6 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
 
     if (m.rank == 0) {
         if (tap_rows > 0 && on_taps && !on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
-        if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
     }
 
     stats_.tokens += T;
@@ -1418,6 +1417,12 @@ bool Tp2PrefillQ4::run(const int64_t* tokens, int64_t n, int64_t pos0,
         if (!ok1) {
             err = err1.empty() ? "tp2_prefill: rank 1 failed" : err1;
             return false;
+        }
+        // #12799: invoke on_chunk only after both ranks have synchronized this chunk so
+        // periodic conversation checkpoints capture consistent Rank 0 (ss) + Rank 1 (ss1) state.
+        if (on_chunk) {
+            const core::OnDevice on0(p_->dev);
+            if (!on_chunk(p_->R, T, p0, err)) return false;
         }
     }
     return true;

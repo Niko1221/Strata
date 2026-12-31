@@ -1933,6 +1933,50 @@ int main() {
         ConversationCache off(0, 4);
         check(!off.make_room_aside(1, 1), "a disabled cache has no room");
     }
+    {
+        // #12799: TP=2 checkpoints carry Rank 1 in stage_parts[0] and parked images carry Rank 1 in stage_images[0].
+        // Verify split/merge round-trip and ConversationCache prefix matching & retention across 2-rank images.
+        std::vector<ConversationCheckpoint> checks;
+        for (int len : {16, 32}) {
+            ConversationCheckpoint c;
+            c.ids.assign((size_t) len, 42);
+            c.gdn.assign(64, (uint8_t) (len & 0xff));
+            ConversationCheckpoint r1;
+            r1.ids = c.ids;
+            r1.gdn.assign(64, (uint8_t) ((len ^ 0x5a) & 0xff));
+            c.stage_parts.push_back(std::move(r1));
+            checks.push_back(std::move(c));
+        }
+        auto split = conversation_checkpoints_split(std::move(checks), 1);
+        check(split.stage0.size() == 2 && split.parts.size() == 1 && split.parts[0].size() == 2,
+              "tp2: checkpoint split extracts rank 1 part");
+        check(split.stage0[0].stage_parts.empty() && split.parts[0][1].gdn[0] == (uint8_t) (32 ^ 0x5a),
+              "tp2: split rank 0 has no stage_parts and rank 1 bytes intact");
+        SavedConversation img = image(std::vector<int32_t>(48, 42));
+        img.checkpoints = std::move(split.stage0);
+        SavedConversation img_r1 = image(std::vector<int32_t>(48, 42));
+        img_r1.checkpoints = std::move(split.parts[0]);
+        img.stage_images.push_back(std::move(img_r1));
+        ConversationCache tp2_cache(1 << 20, 4);
+        check(tp2_cache.put(std::move(img)) && tp2_cache.size() == 1, "tp2: parked 2-rank conversation stored");
+        std::vector<int64_t> follow_up(48, 42);
+        follow_up.push_back(99);
+        const auto m = tp2_cache.best(follow_up, {}, true);
+        check(m.tokens == 48 && m.live, "tp2: follow-up prompt matches full live prefix");
+        std::vector<int64_t> branch(32, 42);
+        branch.push_back(77);
+        const auto mb = tp2_cache.best(branch, {}, true);
+        check(mb.tokens == 32 && !mb.live, "tp2: branch prompt matches 32-token checkpoint");
+        SavedConversation taken = tp2_cache.take(m.index);
+        ConversationCheckpointSplit cs2;
+        cs2.stage0 = std::move(taken.checkpoints);
+        for (auto& si : taken.stage_images) cs2.parts.push_back(std::move(si.checkpoints));
+        std::vector<ConversationCheckpoint> merged;
+        check(conversation_checkpoints_merge(std::move(cs2), merged) && merged.size() == 2 &&
+              merged[0].stage_parts.size() == 1 && merged[1].stage_parts.size() == 1 &&
+              merged[1].stage_parts[0].gdn[0] == (uint8_t) (32 ^ 0x5a),
+              "tp2: merged checkpoints restore rank 1 stage_parts intact");
+    }
 #endif
     gdsf_eviction_policy();
     std::printf("conversation_cache_test: %d checks passed\n", checks);
