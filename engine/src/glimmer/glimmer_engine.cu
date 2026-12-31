@@ -10825,14 +10825,16 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             if (suffix_active && max_allowed_width >= 2) {
                 sp = impl_->suffix.peek_with_shadow(tok, std::min(64, max_allowed_width));
             }
+            const bool shadow_high_conf =
+                (sp.source >= SuffixDrafter::kSourceJsonShadow && sp.matched_ctx_len >= 6 && sp.draft_len >= 16);
             const bool allow_w64 = impl_->suffix_strict
-                                       ? (sp.from_cursor && sp.draft_len >= 48)
+                                       ? (sp.can_wide64() && (sp.from_cursor || sp.matched_ctx_len >= 10 || shadow_high_conf))
                                        : sp.can_wide64();
             const bool allow_w32 = impl_->suffix_strict
-                                       ? (sp.from_cursor && sp.draft_len >= 28)
+                                       ? (sp.can_wide32() && (sp.from_cursor || sp.matched_ctx_len >= 8 || shadow_high_conf))
                                        : sp.can_wide32();
             const bool allow_w24 = impl_->suffix_strict
-                                       ? (sp.from_cursor && sp.draft_len >= 20)
+                                       ? (sp.can_wide24() && (sp.from_cursor || sp.matched_ctx_len >= 8 || shadow_high_conf))
                                        : sp.can_wide24();
             if (allow_w64 && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
                 // Wide-64 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
@@ -10874,7 +10876,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 const int w_suf = SuffixDrafter::adaptive_width(
                     1 + sp.draft_len, std::min(rem_ctx, impl_->model.df_cfg.block_size));
                 const bool high_conf = impl_->suffix_strict
-                                           ? (sp.from_cursor && sp.draft_len >= 12)
+                                           ? ((sp.from_cursor && sp.draft_len >= 12) || shadow_high_conf)
                                            : (sp.from_cursor || sp.matched_ctx_len >= 4 || (sp.from_gen && sp.draft_len >= 7));
                 if (w_suf >= 4 && high_conf) {
                     draft_ids.resize(static_cast<size_t>(w_suf));
