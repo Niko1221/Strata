@@ -321,5 +321,7 @@
   "guic135": "Extracting files…",
   "guic136": "Installing engine files…",
   "guic137": "Testing new engine…",
-  "guic138": "Installing…"
+  "guic138": "Installing…",
+  "guic139": "Downloaded only",
+  "guic140": "Show all or downloaded models"
 }

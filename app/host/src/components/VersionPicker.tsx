@@ -342,9 +342,10 @@ function VersionChoices({ versions, familyId, selectedId, selectedPle, native, h
       : v.sourceFamily === 'hy4-flash' ? hy4VersionBadge(v.model) : null;
     const tech = expanded && [...new Set([v.format, groupLabel(versionSource(v)), v.id].filter(Boolean))].join(' · ');
     const cacheNote = expanded && cache ? [tr('Conversation context'), cache.context, cache.kv, cache.drafter].filter(Boolean).join(' · ') : '';
+    const diskPath = local?.folderPath || local?.ownGgufDir || local?.runDataFolder || local?.dataFolder || v.local_files_path || '';
     const rowStatus = isLoaded ? 'loaded' : isLoading ? 'loading' : undefined;
     return <button key={v.id} type="button" className={cx('version-row', selected && 'is-on')}
-      data-id={v.id} data-goal={goal} data-rank={rank} data-status={rowStatus} aria-pressed={selected} disabled={!!reason} aria-disabled={!!reason}
+      data-id={v.id} data-goal={goal} data-rank={rank} data-status={rowStatus} title={diskPath || undefined} aria-pressed={selected} disabled={!!reason} aria-disabled={!!reason}
       aria-describedby={groupedReason} onClick={() => choose(v)}>
       <span className="version-row__lead">{rank ? <RankIcon rank={rank}/> : priority ? <Icon name={goal ? goalIcon[goal] : ready ? 'disk' : 'layers'} size={17}/> : null}</span>
       <span className="version-row__body">
@@ -362,6 +363,7 @@ function VersionChoices({ versions, familyId, selectedId, selectedPle, native, h
         {have && v.update_available && <span className="version-tag">{tr("Update available")}</span>}
         {expanded && <span className="version-row__tech">
           {disk && disk > 0 ? <span>{tr('On disk') + ' · ' + amount(disk)}</span> : null}
+          {diskPath ? <span title={diskPath}><bdi>{diskPath}</bdi></span> : null}
           {goal && <span>{goal === 'speed' ? tr('Catalog speed pick for GSQ-RCO. Speed varies by device.')
             : goal === 'quality' ? tr('Higher precision within this group uses more memory.')
             : tr('Recommended for this computer')}</span>}

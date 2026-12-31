@@ -321,5 +321,7 @@
   "guic135": "Extraction des fichiers…",
   "guic136": "Installation des fichiers du moteur…",
   "guic137": "Test du nouveau moteur…",
-  "guic138": "Installation…"
+  "guic138": "Installation…",
+  "guic139": "Téléchargés uniquement",
+  "guic140": "Afficher tous les modèles ou uniquement ceux téléchargés"
 }

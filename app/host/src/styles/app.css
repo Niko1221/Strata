@@ -5890,6 +5890,7 @@ textarea {
 .native-tp-row { align-items: center; gap: 12px; }
 .native-tp-row__title { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .native-tp-row .st-select { min-width: 170px; flex: none; }
+.library-detail--path { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--st-font-mono); font-size: var(--st-fs-xs); opacity: 0.78; }
 .pc-card { display: flex; flex-direction: column; gap: 18px; }
 .pc-card p { margin: 2px 0 0; }
 .pc-meter { display: flex; flex-direction: column; gap: 7px; }

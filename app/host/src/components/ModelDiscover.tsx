@@ -17,7 +17,7 @@ import { instanceReady } from '../lib/no-model';
 import { navigate } from '../lib/router';
 import { inUse, modelActionText, type LibraryEntry } from '../lib/model-library';
 import { discoverFitStatus, discoverMemoryGb } from '../lib/native-fit';
-import { Btn, Icon, IconBtn, Select } from './ui';
+import { Btn, Icon, IconBtn, Seg, Select } from './ui';
 import '../styles/model-discover.css';
 
 export { discoverFitStatus, discoverMemoryGb };
@@ -167,7 +167,15 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
     const pick = versions.find(v => goals.get(v.id) === 'system');
     const fallback = versions.find(v => v.id === alternative?.id);
     return [{ family, cleanTitle, versions, pick, fallback, goals }];
-  }).sort((a, b) => discoverModelRank(a.family.family) - discoverModelRank(b.family.family));
+  }).sort((a, b) => {
+    const aRun = a.versions.some(v => running.some(i => i.model === v.id)) ? 1 : 0;
+    const bRun = b.versions.some(v => running.some(i => i.model === v.id)) ? 1 : 0;
+    if (aRun !== bRun) return bRun - aRun;
+    const aReady = a.versions.some(v => ready.has(v.id)) ? 1 : 0;
+    const bReady = b.versions.some(v => ready.has(v.id)) ? 1 : 0;
+    if (filter === 'downloaded' && aReady !== bReady) return bReady - aReady;
+    return discoverModelRank(a.family.family) - discoverModelRank(b.family.family);
+  });
   const visible = rows.slice(0, limit);
   const remaining = rows.length - visible.length;
   const noCatalog = !index.some(({ family }) => family.sizes.length || family.available === false);
@@ -214,6 +222,9 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
           {!!query && <IconBtn name="x" title={tr('Clear search')} size={16} onClick={() => clear()}/>}
         </div>
       </div>
+      <Seg<'all' | 'downloaded'> ariaLabel={tr('Show all or downloaded models')} value={filter === 'downloaded' ? 'downloaded' : 'all'}
+        options={[{ value: 'all', label: 'All' }, { value: 'downloaded', label: 'Downloaded only' }]}
+        onChange={value => { setFilter(value); setLimit(PAGE_SIZE); }}/>
       <Select<Filter> ariaLabel={tr('Filter available models')} value={filter} onChange={value => { setFilter(value); setLimit(PAGE_SIZE); }}
         options={[
           { value: 'all', label: tr('All models') },
