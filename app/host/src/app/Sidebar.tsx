@@ -5,7 +5,7 @@ import { focusNavigation } from './ChatNavigation';
 import { searchLibrary } from '../lib/chat-sync';
 import {sessionTitle} from '../lib/session-title';
 import { tr } from '../lib/i18n';
-import { nativeState, useNative } from '../lib/native';
+import { isTp2Active, nativeState, useNative } from '../lib/native';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { chosenRemote, remoteReadiness } from '../lib/composer-model';
 import { chatInstance, noModelNotice } from '../lib/no-model';
@@ -182,10 +182,11 @@ export function Sidebar({ containerRef }: {
         if (!inst) return '';
         const fam = n?.catalog?.families.find(f => f.sizes.some(s => s.id === inst.model));
         const sz = fam?.sizes.find(s => s.id === inst.model);
-        return `1\x1f${fam?.title ?? ''}\x1f${inst.label}\x1f${inst.model}\x1f${sz?.model ?? ''}\x1f${inst.gpus.join(',')}\x1f${inst.status}\x1f${inst.phase}`;
+        return `1\x1f${fam?.title ?? ''}\x1f${inst.label}\x1f${inst.model}\x1f${sz?.model ?? ''}\x1f${inst.gpus.join(',')}\x1f${inst.status}\x1f${inst.phase}\x1f${isTp2Active(inst) ? 'tp2' : ''}`;
     });
     const native = nativeChipKey ? nativeState() : null;
     const nativeCurrent = chatInstance(native);
+    const nativeTp2 = isTp2Active(nativeCurrent);
     const nativeFamily = nativeCurrent ? native?.catalog?.families.find(f => f.sizes.some(s => s.id === nativeCurrent.model)) : undefined;
     const nativeSize = nativeFamily?.sizes.find(s => s.id === nativeCurrent!.model);
     // Chat follows the explicit API choice even with a local model running.
@@ -301,9 +302,9 @@ export function Sidebar({ containerRef }: {
         <SidebarUpdateCard collapsed={collapsed}/>
         {status === 'No model loaded' && !workingLine && !remoteChoice ?
           <NavLink route="models" label={tr("Models")} icon="models" current={location.route === 'tuning' ? 'models' : location.route}/> :
-        <button className="enginechip" data-state={status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading'].includes(status) ? 'busy' : 'off'} data-active={['models', 'tuning'].includes(location.route) || undefined} aria-current={['models', 'tuning'].includes(location.route) ? 'page' : undefined} onClick={() => go('models')} title={tr("{0} \u00B7 {1} \u00B7 {2}", [modelName, workingLine ?? modelQuant, tr(status)])} aria-label={tr("{0} \u00B7 {1}", [modelName, workingLine ?? modelQuant])}><span className="enginechip__family"><Icon name={modelFamilyIcon(current?.family)} size={20}/></span>
+        <button className="enginechip" data-state={status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading'].includes(status) ? 'busy' : 'off'} data-active={['models', 'tuning'].includes(location.route) || undefined} aria-current={['models', 'tuning'].includes(location.route) ? 'page' : undefined} onClick={() => go('models')} title={tr("{0} \u00B7 {1} \u00B7 {2}", [nativeTp2 ? `${modelName} · TP=2` : modelName, workingLine ?? modelQuant, tr(status)])} aria-label={tr("{0} \u00B7 {1}", [nativeTp2 ? `${modelName} · TP=2` : modelName, workingLine ?? modelQuant])}><span className="enginechip__family"><Icon name={modelFamilyIcon(current?.family)} size={20}/></span>
           <span className="enginechip__text">
-            <span className="enginechip__title">{modelName}</span>
+            <span className="enginechip__title">{modelName}{nativeTp2 ? <span className="enginechip__tp">TP=2</span> : null}</span>
             <span className="enginechip__sub">{workingLine ?? modelQuant}</span>
             <span className="enginechip__dot"/>
           </span></button>}

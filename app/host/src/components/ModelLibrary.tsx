@@ -3,7 +3,7 @@ import '../styles/model-library-states.css';
 import { localeTag, tr } from '../lib/i18n';
 import { sizeGb } from '../lib/format';
 import { libraryEntries, libraryAction, modelActionText, libraryUnavailable, inUse, type LibraryEntry, type InstalledModel } from '../lib/model-library';
-import { refreshNative, type ModelExtra, type NativeState } from '../lib/native';
+import { isTp2Active, refreshNative, type ModelExtra, type NativeState } from '../lib/native';
 import { catalogVersionLabel, displayModelTitle, type CatalogModel, type CatalogVersion } from '../lib/native-catalog';
 import { quantEligibility } from '../lib/quant-recommendations';
 import { gpuUnavailable, isModelPick } from '../lib/model-pick';
@@ -191,6 +191,7 @@ export function ModelLibrary({ native, families, pending, multiple, remoteChat, 
                 <div className="library-row__title">
                     <strong>{title}</strong>
                     {name !== title && <span className="library-quant">{name}</span>}
+                    {isTp2Active(instance) && <span className="version-tag version-tag--tp" title={tr('Tensor parallelism (TP=2)')}>TP=2</span>}
                     {pick && <span className="library-pick" title={native.catalog?.recommendation?.why}>
                         <Icon name="check" size={13}/>{tr('Recommended for this computer')}
                     </span>}

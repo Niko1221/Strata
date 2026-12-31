@@ -308,5 +308,10 @@
   "guic14b": "Esta habilidad se cambió en otra ventana. Copia tu texto, cierra esto y abre de nuevo la habilidad para ver la versión más reciente.",
   "tskStopped1": "Seguía en ejecución al terminar la tarea, así que se detuvo: {0}",
   "guic124": "Citas en línea",
-  "guic125": "Cada pulsación de Cita escribe un pasaje en su propia línea dentro del cuadro de mensaje, y respondes justo después de la flecha. Cada pasaje queda sobre su propia respuesta. El mensaje se envía exactamente como lo escribiste. Desactivado se mantiene la tarjeta sobre el cuadro."
+  "guic125": "Cada pulsación de Cita escribe un pasaje en su propia línea dentro del cuadro de mensaje, y respondes justo después de la flecha. Cada pasaje queda sobre su propia respuesta. El mensaje se envía exactamente como lo escribiste. Desactivado se mantiene la tarjeta sobre el cuadro.",
+  "guic126": "Paralelismo de tensores (TP=2)",
+  "guic127": "Paralelismo de tensores",
+  "guic128": "Activado (TP=2)",
+  "guic129": "Divide las capas densas entre dos GPU mediante paralelismo de tensores.",
+  "guic130": "Elige Automático, Activado o Desactivado para el paralelismo de tensores."
 }

@@ -308,5 +308,10 @@
   "guic14b": "Esta habilidade foi alterada em outra janela. Copie seu texto, feche isto e abra a habilidade de novo para ver a versão mais recente.",
   "tskStopped1": "Ainda estava em execução no fim da tarefa e por isso foi parado: {0}",
   "guic124": "Citações em linha",
-  "guic125": "Cada toque em Citar escreve uma passagem em sua própria linha dentro da caixa de mensagem, e você responde logo depois da seta. Cada passagem fica acima da sua própria resposta. A mensagem sai exatamente como você digitou. Desligado mantém o cartão de citação acima da caixa."
+  "guic125": "Cada toque em Citar escreve uma passagem em sua própria linha dentro da caixa de mensagem, e você responde logo depois da seta. Cada passagem fica acima da sua própria resposta. A mensagem sai exatamente como você digitou. Desligado mantém o cartão de citação acima da caixa.",
+  "guic126": "Paralelismo de tensores (TP=2)",
+  "guic127": "Paralelismo de tensores",
+  "guic128": "Ativado (TP=2)",
+  "guic129": "Divide as camadas densas entre duas GPUs usando paralelismo de tensores.",
+  "guic130": "Escolha Automático, Ativado ou Desativado para o paralelismo de tensores."
 }
