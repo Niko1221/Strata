@@ -1,9 +1,12 @@
 // Host-only test of the disk layer of the conversation cache (ink_conv_disk.h): round trip, longest prefix, restart, foreign identity, damage, cap and LRU, pictures.
 #include "ink_conv_disk.h"
 
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
+#include <thread>
 
 namespace {
 int failed = 0;
@@ -117,9 +120,12 @@ int main() {
     {
         std::ofstream(root / "notes.txt") << "mine";
         std::ofstream(root / "conv-0000000000000001.inc.tmp") << "half";
+        std::ofstream(root / "conv-0000000000000002.inc.tmp.7") << "half2";
         ink2::ConvDisk d;
         CHECK(d.open(root.string(), 1u << 20, ID, err));
-        CHECK(fs::exists(root / "notes.txt") && !fs::exists(root / "conv-0000000000000001.inc.tmp"));
+        CHECK(fs::exists(root / "notes.txt") &&
+              !fs::exists(root / "conv-0000000000000001.inc.tmp") &&
+              !fs::exists(root / "conv-0000000000000002.inc.tmp.7"));
     }
     // files near the cap (a 128K conversation is about 2.4 GB against an 8 GB cap): room is made BEFORE the write, the chat's earlier turns go first, the folder never holds more than the cap
     {
@@ -175,7 +181,7 @@ int main() {
         auto plan = d.prepare_save(seq(10, 320), {pic(5, 8, 0x77)}, big.size(), err);
         CHECK(plan.ok);
         CHECK(ink2::ConvDisk::write_planned_unlocked(plan, seq(10, 320), {pic(5, 8, 0x77)}, big.data(), big.size(), err));
-        d.commit_save(plan, seq(10, 320), {pic(5, 8, 0x77)});
+        CHECK(d.commit_save(plan, seq(10, 320), {pic(5, 8, 0x77)}, err));
         CHECK(d.count() == 1);
         auto ids = seq(10, 320); ids.push_back(9999);
         CHECK(d.load_best(ids, {pic(5, 8, 0x77)}, out, n, note) && n == 320 && out == big);
@@ -183,6 +189,147 @@ int main() {
         const fs::path fp = only_file(r4);
         damage(fp, static_cast<size_t>(fs::file_size(fp)) - 1);
         CHECK(!d.load_best(ids, {pic(5, 8, 0x77)}, out, n, note) && d.count() == 0);
+    }
+    // concurrent two-thread publication/commit interleaving: same 320 token IDs with distinct pictures AND same-path overwrite must match before and after reopen
+    {
+        const fs::path r5 = root / "interleave_pics";
+        ink2::ConvDisk d;
+        CHECK(d.open(r5.string(), 8u << 20, ID, err));
+        std::mutex disk_mu;
+        const auto toks = seq(100, 320);
+        auto query = toks; query.push_back(9999);
+        const std::vector<ink2::PicSpan> pic_a = {pic(12, 8, 0xA1)};
+        const std::vector<ink2::PicSpan> pic_b = {pic(12, 8, 0xB2)};
+        const auto pay_a = blob(4095, 0x11);
+        const auto pay_b = blob(4095, 0x99);
+
+        std::mutex sync_mu;
+        std::condition_variable sync_cv;
+        bool t1_written = false;
+        bool t1_proceed = false;
+        bool t1_ok = false;
+
+        std::thread t1([&] {
+            ink2::ConvDisk::SavePlan plan;
+            std::string e1;
+            {
+                std::lock_guard<std::mutex> lk(disk_mu);
+                plan = d.prepare_save(toks, pic_a, pay_a.size(), e1);
+            }
+            const bool wrote = plan.ok && ink2::ConvDisk::write_planned_unlocked(plan, toks, pic_a, pay_a.data(), pay_a.size(), e1);
+            {
+                std::unique_lock<std::mutex> lk(sync_mu);
+                t1_written = wrote;
+                sync_cv.notify_all();
+                sync_cv.wait(lk, [&] { return t1_proceed; });
+            }
+            if (wrote) {
+                std::lock_guard<std::mutex> lk(disk_mu);
+                t1_ok = d.commit_save(plan, toks, pic_a, e1);
+            }
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(sync_mu);
+            sync_cv.wait(lk, [&] { return t1_written; });
+        }
+        {
+            std::lock_guard<std::mutex> lk(disk_mu);
+            std::string e2;
+            CHECK(d.save(toks, pic_b, pay_b.data(), pay_b.size(), e2));
+        }
+        {
+            std::lock_guard<std::mutex> lk(sync_mu);
+            t1_proceed = true;
+        }
+        sync_cv.notify_all();
+        t1.join();
+        CHECK(t1_ok);
+
+        std::vector<uint8_t> pre_a, pre_b, post_a, post_b;
+        int pre_na = 0, pre_nb = 0, post_na = 0, post_nb = 0;
+        std::string n1, n2;
+        const bool hit_pre_a = d.load_best(query, pic_a, pre_a, pre_na, n1);
+        const bool hit_pre_b = d.load_best(query, pic_b, pre_b, pre_nb, n2);
+        CHECK(hit_pre_a && pre_na == 320 && pre_a == pay_a);
+        CHECK(hit_pre_b && pre_nb == 320 && pre_b == pay_b);
+
+        ink2::ConvDisk reopened;
+        CHECK(reopened.open(r5.string(), 8u << 20, ID, err));
+        const bool hit_post_a = reopened.load_best(query, pic_a, post_a, post_na, n1);
+        const bool hit_post_b = reopened.load_best(query, pic_b, post_b, post_nb, n2);
+        CHECK(hit_pre_a == hit_post_a && pre_na == post_na && pre_a == post_a);
+        CHECK(hit_pre_b == hit_post_b && pre_nb == post_nb && pre_b == post_b);
+
+        // Same-path concurrent interleaving (identical tokens + identical picture, two payloads racing on one .inc file):
+        // private temp files + atomic rename inside commit_save guarantee identical payload before and after reopen.
+        const auto pay_a2 = blob(4095, 0x33);
+        const auto pay_a3 = blob(4095, 0x77);
+        t1_written = false; t1_proceed = false; t1_ok = false;
+        std::thread t2([&] {
+            ink2::ConvDisk::SavePlan plan;
+            std::string e1;
+            {
+                std::lock_guard<std::mutex> lk(disk_mu);
+                plan = d.prepare_save(toks, pic_a, pay_a2.size(), e1);
+            }
+            const bool wrote = plan.ok && ink2::ConvDisk::write_planned_unlocked(plan, toks, pic_a, pay_a2.data(), pay_a2.size(), e1);
+            {
+                std::unique_lock<std::mutex> lk(sync_mu);
+                t1_written = wrote;
+                sync_cv.notify_all();
+                sync_cv.wait(lk, [&] { return t1_proceed; });
+            }
+            if (wrote) {
+                std::lock_guard<std::mutex> lk(disk_mu);
+                t1_ok = d.commit_save(plan, toks, pic_a, e1);
+            }
+        });
+        {
+            std::unique_lock<std::mutex> lk(sync_mu);
+            sync_cv.wait(lk, [&] { return t1_written; });
+        }
+        {
+            std::lock_guard<std::mutex> lk(disk_mu);
+            std::string e2;
+            CHECK(d.save(toks, pic_a, pay_a3.data(), pay_a3.size(), e2));
+        }
+        {
+            std::lock_guard<std::mutex> lk(sync_mu);
+            t1_proceed = true;
+        }
+        sync_cv.notify_all();
+        t2.join();
+        CHECK(t1_ok);
+        std::vector<uint8_t> same_pre, same_post;
+        int same_n1 = 0, same_n2 = 0;
+        CHECK(d.load_best(query, pic_a, same_pre, same_n1, n1) && same_n1 == 320 && same_pre == pay_a2);
+        ink2::ConvDisk reopened2;
+        CHECK(reopened2.open(r5.string(), 8u << 20, ID, err));
+        CHECK(reopened2.load_best(query, pic_a, same_post, same_n2, n2) && same_n2 == same_n1 && same_post == same_pre);
+
+        // On-disk picture-metadata mismatch defense-in-depth: replacing the file under an entry with a different picture
+        // yields a safe miss (matching reopen) rather than returning the wrong picture's payload.
+        const fs::path r6 = root / "ondisk_pic_mismatch";
+        const fs::path r6_other = root / "ondisk_pic_mismatch_src";
+        ink2::ConvDisk d_live, d_other;
+        CHECK(d_live.open(r6.string(), 8u << 20, ID, err));
+        CHECK(d_other.open(r6_other.string(), 8u << 20, ID, err));
+        CHECK(d_live.save(toks, pic_a, pay_a.data(), pay_a.size(), err));
+        CHECK(d_other.save(toks, pic_b, pay_b.data(), pay_b.size(), err));
+        const fs::path live_file = only_file(r6);
+        const fs::path other_file = only_file(r6_other);
+        CHECK(!live_file.empty() && !other_file.empty());
+        fs::copy_file(other_file, live_file, fs::copy_options::overwrite_existing);
+        std::vector<uint8_t> mis_pre, mis_post;
+        int mis_n1 = 0, mis_n2 = 0;
+        const bool mis_hit_pre = d_live.load_best(query, pic_a, mis_pre, mis_n1, n1);
+        ink2::ConvDisk d_live_reopen;
+        CHECK(d_live_reopen.open(r6.string(), 8u << 20, ID, err));
+        const bool mis_hit_post = d_live_reopen.load_best(query, pic_a, mis_post, mis_n2, n2);
+        CHECK(!mis_hit_pre && !mis_hit_post);
+        CHECK(d_live.load_best(query, pic_b, mis_pre, mis_n1, n1) && mis_n1 == 320 && mis_pre == pay_b);
+        CHECK(d_live_reopen.load_best(query, pic_b, mis_post, mis_n2, n2) && mis_n2 == 320 && mis_post == pay_b);
     }
     fs::remove_all(root);
     if (failed) { std::fprintf(stderr, "ink_conv_disk_test: %d failed\n", failed); return 1; }

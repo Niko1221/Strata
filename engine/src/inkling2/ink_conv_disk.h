@@ -69,7 +69,10 @@ public:
         for (const auto& de : fs::directory_iterator(dir, ec)) {
             if (!de.is_regular_file(ec)) continue;
             const std::string name = de.path().filename().string();
-            if (name.size() > 4 && name.substr(name.size() - 4) == ".tmp" && name.rfind("conv-", 0) == 0) { fs::remove(de.path(), ec); continue; }
+            const bool is_tmp = name.rfind("conv-", 0) == 0 &&
+                                ((name.size() > 4 && name.substr(name.size() - 4) == ".tmp") ||
+                                 name.find(".inc.tmp.") != std::string::npos);
+            if (is_tmp) { fs::remove(de.path(), ec); continue; }
             if (name.rfind("conv-", 0) != 0 || name.size() < 9 || name.substr(name.size() - 4) != ".inc") continue;   // never touch a file that is not ours
             Entry e;
             if (!read_header(de.path(), e, nullptr)) { fs::remove(de.path(), ec); ++dropped_; continue; }
@@ -98,17 +101,23 @@ public:
         uint64_t need = 0;
     };
 
-    /// Phase 1 (caller-synchronized): check cap, make room for `need`, and return file paths for an unlocked write.
+    /// Phase 1 (caller-synchronized): check cap, make room for `need`, and return a private temp path for an unlocked write.
     SavePlan prepare_save(const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics, size_t payload_bytes, std::string& err) {
         namespace fs = std::filesystem;
         SavePlan plan;
         plan.need = header_bytes(tokens.size(), pics.size()) + payload_bytes;
         if (plan.need > cap_) { err = "the conversation (" + std::to_string(plan.need >> 20) + " MiB) is larger than the cache cap (" + std::to_string(cap_ >> 20) + " MiB)"; return plan; }
-        const uint64_t key = conv_hash64(tokens.data(), tokens.size() * sizeof(int32_t), id_hash_);
+        uint64_t key = conv_hash64(tokens.data(), tokens.size() * sizeof(int32_t), id_hash_);
+        for (const PicSpan& s : pics) {
+            const int32_t pos_rows[2] = {s.start, s.rows};
+            key = conv_hash64(pos_rows, sizeof pos_rows, key);
+            key = conv_hash64(s.digest.data(), s.digest.size(), key);
+        }
         char name[64];
         std::snprintf(name, sizeof name, "conv-%016llx.inc", static_cast<unsigned long long>(key));
+        const uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
         plan.final_path = fs::path(dir_) / name;
-        plan.tmp_path = fs::path(dir_) / (std::string(name) + ".tmp");
+        plan.tmp_path = fs::path(dir_) / (std::string(name) + ".tmp." + std::to_string(seq));
         plan.identity = identity_;
         plan.id_hash = id_hash_;
         make_room(plan.need, plan.final_path, tokens, pics);
@@ -116,7 +125,7 @@ public:
         return plan;
     }
 
-    /// Phase 2 (UNLOCKED): write header + payload via 4 MiB aligned O_DIRECT (falling back cleanly to buffered I/O) and atomically rename.
+    /// Phase 2 (UNLOCKED): write header + payload to the private temp path via 4 MiB aligned O_DIRECT (falling back cleanly to buffered I/O).
     static bool write_planned_unlocked(const SavePlan& plan, const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics,
                                        const void* payload, size_t payload_bytes, std::string& err) {
         namespace fs = std::filesystem;
@@ -129,15 +138,20 @@ public:
             err = "write failed (disk full?)";
             return false;
         }
-        fs::rename(plan.tmp_path, plan.final_path, ec);
-        if (ec) { fs::remove(plan.tmp_path, ec); err = "cannot rename the cache file"; return false; }
         return true;
     }
 
-    /// Phase 3 (caller-synchronized): register published file, supersede shorter turns of the same chat, and enforce cap.
-    void commit_save(const SavePlan& plan, const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics) {
+    /// Phase 3 (caller-synchronized): publish the private temp file via atomic rename together with the in-memory metadata update.
+    bool commit_save(const SavePlan& plan, const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics, std::string& err) {
         namespace fs = std::filesystem;
         std::error_code ec;
+        fs::rename(plan.tmp_path, plan.final_path, ec);
+        if (ec) {
+            std::error_code rm_ec;
+            fs::remove(plan.tmp_path, rm_ec);
+            err = "cannot rename the cache file";
+            return false;
+        }
         for (size_t i = 0; i < entries_.size(); ++i) if (entries_[i].path == plan.final_path) { entries_.erase(entries_.begin() + static_cast<long>(i)); break; }
         Entry e;
         e.path = plan.final_path; e.tokens = tokens; e.pics = pics;
@@ -156,14 +170,14 @@ public:
             ++superseded_;
         }
         evict_to(cap_);
+        return true;
     }
 
     /// Writes one conversation. False (nothing written) when the file alone would not fit the cap. An older file with the same prefix is replaced.
     bool save(const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics, const void* payload, size_t payload_bytes, std::string& err) {
         SavePlan plan = prepare_save(tokens, pics, payload_bytes, err);
         if (!plan.ok || !write_planned_unlocked(plan, tokens, pics, payload, payload_bytes, err)) return false;
-        commit_save(plan, tokens, pics);
-        return true;
+        return commit_save(plan, tokens, pics, err);
     }
 
     /// The longest stored conversation whose tokens are a prefix of `ids` (shorter than ids) and whose pictures match the request's. Returns its payload and prefix length.
@@ -212,6 +226,16 @@ public:
             if (!read_header(e.path, chk, &pl)) {
                 note = "dropped a damaged conversation file " + e.path.filename().string();
                 std::error_code ec; fs::remove(e.path, ec); entries_.erase(entries_.begin() + best); ++dropped_;
+                continue;
+            }
+            const int n_chk = static_cast<int>(chk.tokens.size());
+            if (chk.tokens != e.tokens || chk.pics != e.pics || !pics_match(chk.pics, n_chk, pics)) {
+                note = "refreshed stale conversation metadata for " + e.path.filename().string();
+                e.tokens = std::move(chk.tokens);
+                e.pics = std::move(chk.pics);
+                std::error_code ec;
+                const auto fsz = fs::file_size(e.path, ec);
+                if (!ec) e.bytes = static_cast<uint64_t>(fsz);
                 continue;
             }
             payload = std::move(pl);
@@ -346,7 +370,6 @@ private:
         if (plen >= kDirectMinBytes) {
             const int fd = ::open(p.string().c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
             if (fd >= 0) {
-                const uint64_t end_off = hdr_off + plen;
                 const int n_thr = (plen >= (16u << 20)) ? 4 : 1;
                 std::atomic<bool> all_ok{true};
                 auto worker = [&](int tid) {
@@ -484,6 +507,7 @@ public:
 private:
     std::string dir_, identity_;
     uint64_t cap_ = 0, id_hash_ = 0, clock_ = 0, written_ = 0;
+    std::atomic<uint64_t> tmp_seq_{0};
     size_t superseded_ = 0;
     size_t dropped_ = 0, evicted_ = 0;
     std::vector<Entry> entries_;

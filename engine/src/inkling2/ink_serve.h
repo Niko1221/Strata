@@ -830,11 +830,26 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         plan = disk.prepare_save(job.prefix, job.pics, bytes.size(), derr);
                     }
                     if (plan.ok && ConvDisk::write_planned_unlocked(plan, job.prefix, job.pics, bytes.data(), bytes.size(), derr)) {
-                        std::lock_guard<std::mutex> dlk(disk_mu);
-                        disk.commit_save(plan, job.prefix, job.pics);
-                        std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens written to the conversation cache (%s; %.0f MiB, %.2f s; %zu file(s), %.0f of %.0f MiB)\n",
-                                     who, job.prefix.size(), job.why.c_str(), bytes.size() / 1048576.0, now_s() - t0,
-                                     disk.count(), disk.total_bytes() / 1048576.0, disk.cap() / 1048576.0);
+                        bool committed = false;
+                        size_t cnt = 0;
+                        uint64_t tot = 0, cap_b = 0;
+                        {
+                            std::lock_guard<std::mutex> dlk(disk_mu);
+                            committed = disk.commit_save(plan, job.prefix, job.pics, derr);
+                            if (committed) {
+                                cnt = disk.count();
+                                tot = disk.total_bytes();
+                                cap_b = disk.cap();
+                            }
+                        }
+                        if (committed) {
+                            std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens written to the conversation cache (%s; %.0f MiB, %.2f s; %zu file(s), %.0f of %.0f MiB)\n",
+                                         who, job.prefix.size(), job.why.c_str(), bytes.size() / 1048576.0, now_s() - t0,
+                                         cnt, tot / 1048576.0, cap_b / 1048576.0);
+                        } else {
+                            std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens not written to the conversation cache (%s)%s%s\n",
+                                         who, job.prefix.size(), job.why.c_str(), derr.empty() ? "" : ": ", derr.c_str());
+                        }
                     } else {
                         std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens not written to the conversation cache (%s)%s%s\n",
                                      who, job.prefix.size(), job.why.c_str(), derr.empty() ? "" : ": ", derr.c_str());
