@@ -437,6 +437,9 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                     pass
             gib = nemochonk_family.pinned_ram_gib(need_gib, total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
                                                   extra_gib=vision_ram + embd_ram + (reserve_mib / 1024.0 if apu else 0.0))
+            budget = float(cfg.get("nemochonk_ram_budget_gib") or 0.0)
+            if budget > 0:
+                gib = min(gib, budget)
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
     hip_names = _hip_names_for(cfg, exe) if amd else None

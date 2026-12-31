@@ -466,6 +466,10 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
                 cfg["nemochonk_tier"] = NFIT.tier_flag(s.tier)    # ncx plans the tiers itself: the word is the plan's and serve's, never a flag
             else:
                 cfg.pop("nemochonk_tier", None)
+        if s.ram_budget is not None and s.ram_budget > 0:
+            cfg["nemochonk_ram_budget_gib"] = float(s.ram_budget)
+        elif s.ram_budget == 0:
+            cfg.pop("nemochonk_ram_budget_gib", None)
         if mtp_choice == "off":
             drop(pf["dmtp5"])
             cfg.pop(NF.DMTP5_CONFIG_KEY, None)
