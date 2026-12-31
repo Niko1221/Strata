@@ -629,6 +629,17 @@ void test_slot_ram_later_counts_a_tight_arena() {
     CHECK(bds::slot_ram_later_bytes(need, arena, cache, reserve, need) == arena);
     CHECK(bds::slot_ram_later_bytes(need - 1, arena, cache, reserve, need) == 0);
     CHECK(bds::slot_ram_later_bytes(22ull * kGiB, arena, cache, reserve, UINT64_MAX) == 0);
+
+    const uint64_t mmap_reserve = 2ull * kGiB;
+    const uint64_t without_cache = arena + mmap_reserve;
+    const uint64_t with_cache = without_cache + cache;
+    CHECK(bds::slot_ram_later_bytes(19ull * kGiB, arena, cache, mmap_reserve, UINT64_MAX) == 0);
+    CHECK(bds::slot_ram_later_bytes(19ull * kGiB, arena, 0, mmap_reserve, UINT64_MAX) == 0);
+    CHECK(bds::slot_ram_later_bytes(without_cache - 1, arena, 0, mmap_reserve, UINT64_MAX) == 0);
+    CHECK(bds::slot_ram_later_bytes(without_cache, arena, 0, mmap_reserve, UINT64_MAX) == 0);
+    CHECK(bds::slot_ram_later_bytes(with_cache - 1, arena, cache, mmap_reserve, UINT64_MAX) == 0);
+    CHECK(bds::slot_ram_later_bytes(with_cache, arena, cache, mmap_reserve, UINT64_MAX) == cache);
+    CHECK(bds::slot_ram_later_bytes(19ull * kGiB, arena, 0, mmap_reserve, need) == arena);
 }
 #endif
 
