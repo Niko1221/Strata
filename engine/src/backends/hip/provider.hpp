@@ -145,6 +145,19 @@ constexpr bool rdna23_eligible(const DeviceSnapshot& d) noexcept {
         const bool name_ok = detail::contains(d.name, "6800 XT");
         return name_ok || (generic && d.pci_device_id == 0x73bfu);
     }
+    if (a == "gfx1010" && (d.processors == 20 || d.processors == 40) &&
+        d.memory_bytes >= 7 * kGiB && d.memory_bytes <= 9 * kGiB) {
+        const bool name_ok = (detail::contains(d.name, "5700 XT") || detail::contains(d.name, "5700XT")) &&
+                             !detail::contains(d.name, "5700M") && !detail::contains(d.name, "W5700");
+        return name_ok || (generic && d.pci_device_id == 0x731fu);
+    }
+    if (a == "gfx1010" && (d.processors == 18 || d.processors == 36) &&
+        d.memory_bytes >= 7 * kGiB && d.memory_bytes <= 9 * kGiB) {
+        const bool name_ok = detail::contains(d.name, "RX 5700") &&
+                             !detail::contains(d.name, "5700 XT") && !detail::contains(d.name, "5700XT") &&
+                             !detail::contains(d.name, "5700M") && !detail::contains(d.name, "W5700");
+        return name_ok || (generic && d.pci_device_id == 0x731fu);
+    }
     return false;
 }
 

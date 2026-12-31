@@ -61,6 +61,16 @@ int main() {
     CHECK(r67_r.family == ArchFamily::rdna2);
     CHECK(!r67_r.wmma && r67_r.rdna23_eligible && !r67_r.rdna23_default);
     CHECK(!r67_r.vmm_default_on && r67_r.community_simt2_default);
+
+    // RX 5700 / RX 5700 XT (gfx1010): RDNA1, opt-in rdna23 eligible; laptop 5700M refused.
+    const DeviceSnapshot rx5700{"gfx1010:xnack-", "AMD Radeon RX 5700", 18, 32, 8 * kGiB, false, true, 0x731f, 6, 1010};
+    const auto r57_r = resolve_routing(rx5700);
+    CHECK(r57_r.family == ArchFamily::rdna1);
+    CHECK(!r57_r.wmma && r57_r.rdna23_eligible && !r57_r.rdna23_default);
+    const DeviceSnapshot rx5700xt{"gfx1010", "AMD Radeon RX 5700 XT", 20, 32, 8 * kGiB, false, true, 0x731f, 6, 1010};
+    CHECK(resolve_routing(rx5700xt).rdna23_eligible);
+    const DeviceSnapshot rx5700m{"gfx1010", "AMD Radeon RX 5700M", 18, 32, 8 * kGiB, false, true, 0x731f, 6, 1010};
+    CHECK(!resolve_routing(rx5700m).rdna23_eligible);
     // Windows does not enable HIP VMM by default either.
     DeviceSnapshot xtx_win = xtx;
     xtx_win.linux_host = false;

@@ -60,6 +60,18 @@ static Rdna23Props navi21(const char* name, uint16_t pci, int cus = 40, unsigned
     return p;
 }
 
+static Rdna23Props navi10(const char* name, uint16_t pci, int cus = 18, unsigned long long gib = 8) {
+    Rdna23Props p{};
+    p.integrated = 0;
+    p.warpSize = 32;
+    p.gcnArchName = "gfx1010";
+    p.multiProcessorCount = cus;
+    p.totalGlobalMem = gib << 30;
+    p.name = name;
+    p.pci_device_id = pci;
+    return p;
+}
+
 int main() {
     // Navi 22, PCI 0x73DF: the desktop cards (6700 XT, 6750 XT, 6700), not the laptop ones
     CHECK(rdna23_match_props(navi22("AMD Radeon RX 6700 XT", 0x73df)) == Rdna23Card::Rx6700Xt);
@@ -166,6 +178,29 @@ int main() {
     CHECK(rdna23_match_props(p) == Rdna23Card::None);
     p.gcnArchName = "gfx1100:sramecc-:xnack-";
     CHECK(rdna23_match_props(p) == Rdna23Card::Rx7900Xt);
+    // Navi 10 (gfx1010), PCI 0x731F: desktop RX 5700 (18/36 CUs) and RX 5700 XT (20/40 CUs), 8 GB
+    CHECK(rdna23_match_props(navi10("AMD Radeon RX 5700", 0x731f, 18, 8)) == Rdna23Card::Rx5700);
+    CHECK(rdna23_match_props(navi10("AMD Radeon RX 5700", 0x0000, 36, 8)) == Rdna23Card::Rx5700);
+    CHECK(rdna23_match_props(navi10("AMD Radeon RX 5700 XT", 0x731f, 20, 8)) == Rdna23Card::Rx5700Xt);
+    CHECK(rdna23_match_props(navi10("AMD Radeon RX 5700 XT", 0x0000, 40, 8)) == Rdna23Card::Rx5700Xt);
+    CHECK(rdna23_match_props(navi10("AMD Radeon", 0x731f, 18, 8)) == Rdna23Card::Rx5700);
+    CHECK(rdna23_match_props(navi10("AMD Radeon Graphics", 0x731f, 20, 8)) == Rdna23Card::Rx5700Xt);
+    CHECK(rdna23_match_props(navi10("", 0x731f, 18, 8)) == Rdna23Card::Rx5700);
+    CHECK(rdna23_match_props(navi10("AMD Radeon", 0x0000, 18, 8)) == Rdna23Card::None);
+    CHECK(rdna23_match_props(navi10("AMD Radeon RX 5700 XT", 0x731f, 18, 8)) == Rdna23Card::None);   // XT name, non-XT counts
+    CHECK(rdna23_match_props(navi10("AMD Radeon RX 5700", 0x731f, 20, 8)) == Rdna23Card::None);      // non-XT name, XT counts
+    CHECK(rdna23_match_props(navi10("AMD Radeon RX 5700M", 0x731f, 18, 8)) == Rdna23Card::None);     // laptop refused
+    CHECK(rdna23_match_props(navi10("AMD Radeon Pro W5700", 0x731f, 18, 8)) == Rdna23Card::None);    // workstation refused
+    CHECK(rdna23_match_props(navi10("AMD Radeon RX 5700", 0x731f, 18, 6)) == Rdna23Card::None);      // wrong VRAM
+    Rdna23Props n10 = navi10("AMD Radeon RX 5700", 0x731f, 18, 8);
+    n10.gcnArchName = "gfx1010:xnack-";
+    CHECK(rdna23_match_props(n10) == Rdna23Card::Rx5700);
+    n10.gcnArchName = "gfx1012";
+    CHECK(rdna23_match_props(n10) == Rdna23Card::None);
+    CHECK(strata::core::rdna23_is_navi10(Rdna23Card::Rx5700));
+    CHECK(strata::core::rdna23_is_navi10(Rdna23Card::Rx5700Xt));
+    CHECK(!strata::core::rdna23_is_navi10(Rdna23Card::Rx6700Xt));
+    CHECK(!strata::core::rdna23_is_navi22(Rdna23Card::Rx5700));
     if (fails == 0) std::printf("rdna23_match_test: ok\n");
     return fails == 0 ? 0 : 1;
 }
