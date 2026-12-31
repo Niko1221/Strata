@@ -28,6 +28,7 @@
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_tp2.cuh"
+#include "ncx_pp4_queue.hpp"
 #include "ncx_sm120.hpp"
 #include "ncx_vision.hpp"
 #include "nc_pdl.cuh"
@@ -646,6 +647,7 @@ struct Engine;
 static Engine* g_prof_engine = nullptr;
 struct Engine {
     ~Engine() {
+        pp4_shutdown();
         if (cpool) cpool.reset();
         if (pp_read_pool) pp_read_pool.reset();
         if (stc) (void)cudaStreamSynchronize(stc);
@@ -1379,6 +1381,20 @@ struct Engine {
     bool owns(int i) const { return i >= stage_lb && (stage_le < 0 || i < stage_le); }
     int stage_end() const { return stage_le < 0 ? (int)L.size() : stage_le; }
     bool split_handoff(int T);
+    // Experimental PP4: separate engines own contiguous blocks. Only the
+    // front engine owns the worker queue and the output head. Per-slot GPU
+    // transfer buffers retain ownership until the last stage is finished.
+    ncx::Pp4Queue pp4_queue;
+    Engine* pp4_stage[3] = {};
+    std::unique_ptr<SplitWorker> pp4_worker[3];
+    float* pp4_in[4][ncx::Pp4Queue::ring] = {};
+    bool pp4_more = false, pp4_serial = false;
+    bool pp4_on() const { return pp4_stage[0] != nullptr; }
+    bool pp4_setup(const std::vector<int>& cuts, const std::string& model, int ctx, int tmax,
+                   double cap, double ram, int threads);
+    bool pp4_handoff(int T);
+    void pp4_drain();
+    void pp4_shutdown();
     void split_run_stage(int T, float* h, bool back, uint16_t* fin);
     bool peer_staged = false, peer_pool = false;
     std::vector<uint8_t> peer_own1;
@@ -7755,6 +7771,7 @@ void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_la
     }
     for (int o = 0; o < n_tokens; o += ppc) {
         const int T = std::min(ppc, n_tokens - o);
+        if (pp4_on()) pp4_more = o + T < n_tokens;
         forward(ids + o, T);
         if (want_last_logits && o + T == n_tokens) logits(T - 1, 1);
     }
@@ -8714,6 +8731,12 @@ void Engine::clear_slot(int slot) {
 }
 
 void Engine::reset() {
+    if (pp4_on()) {
+        pp4_drain();
+        pp4_more = false;
+        for (int i = 0; i < 3; ++i)
+            pp4_worker[i]->run([this, i] { pp4_stage[i]->reset(); });
+    }
     if (pp_on) pp_end();
     pos = 0;
     if (stc) CK(cudaStreamSynchronize(stc));
@@ -10097,8 +10120,12 @@ void Engine::forward(const int* ids, int T) {
     if (pf_pending) { CK(cudaStreamWaitEvent(st, ev_pfj, 0)); pf_pending = false; }
     if (split_on()) {
         if (use_wstep) flush_wstep(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);  // the streams must be complete before they leave this GPU
-        if (!nxt) { pos += T; return; }
-        if (split_handoff(T)) return;
+        if (pp4_on()) {
+            if (pp4_handoff(T)) return;  // queued prefill, no logits required
+        } else {
+            if (!nxt) { pos += T; return; }
+            if (split_handoff(T)) return;
+        }
         nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, pack.is_gguf, nullptr);
     } else if (use_wstep) flush_wstep(readout, final_norm, d_final_h, nullptr, nullptr, nullptr);
     else nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, pack.is_gguf, nullptr);
@@ -10146,6 +10173,126 @@ void Engine::forward(const int* ids, int T) {
         gacc += ms;
         if (++n % 64 == 0) std::fprintf(stderr, "[fwd-time] host enqueue %.3f ms, GPU0 forward span %.3f ms per T=1 step (%d steps)\n", 1e3 * acc / n, gacc / n, n);
     }
+}
+
+// PP4 pilot deliberately contains no speculative decode, cache reuse, serving
+// or vision. Validate plain token parity before extending those features.
+bool Engine::pp4_setup(const std::vector<int>& cuts, const std::string& model,
+                       int ctx, int tmax, double cap, double ram, int threads) {
+#if defined(STRATA_USE_HIP)
+    (void)cuts; (void)model; (void)ctx; (void)tmax; (void)cap; (void)ram; (void)threads;
+    return false;
+#else
+    if (cuts.size() != 3 || cuts.back() >= (int)L.size() || pack.is_gguf ||
+        kv_elastic || kv_stream_on || arch.sm != 70 || tmax != Tmax) {
+        std::fprintf(stderr, "[pp4] unsupported root configuration (requires Volta native pack, fixed resident KV)\n");
+        return false;
+    }
+    // Workers are persistent: kernel thread-local scratch stays on its owner.
+    for (int i = 0; i < 3; ++i) {
+        auto* n = new Engine();
+        pp4_stage[i] = n;
+        n->dev = i + 1;
+        n->stage_lb = cuts[(size_t)i];
+        n->stage_le = i == 2 ? -1 : cuts[(size_t)i + 1];
+        n->vram_cap_gib = cap;
+        n->ram_gib = ram;
+        n->cpu_threads = threads;
+        n->want_hist = false;
+        n->kv_type = kv_type;
+        n->kv_pinned = true;
+        n->kv_source = kv_source;
+        n->kv_grow_arg = 0;
+        n->kv_resident_arg = 0;
+        n->tmax_explicit = true;
+        n->use_graph = false;
+        pp4_worker[i] = std::make_unique<SplitWorker>(n->dev);
+        bool ok = false;
+        pp4_worker[i]->run([&] { ok = n->load(model, ctx, tmax); });
+        if (!ok || n->arch.sm != 70 || n->Tmax != tmax || n->kv_elastic || n->kv_stream_on ||
+            n->kv_type != kv_type) {
+            std::fprintf(stderr, "[pp4] GPU %d failed load or fixed-KV/chunk parity\n", i + 1);
+            return false;
+        }
+    }
+    const size_t bytes = (size_t)Tmax * R * H * sizeof(float);
+    // One receive buffer per stage and ring slot, also a return buffer on GPU0.
+    for (int i = 0; i < 4; ++i) {
+        auto allocate = [this, i, bytes] {
+            for (float*& b : pp4_in[i]) CK(cudaMalloc((void**)&b, bytes));
+        };
+        if (i == 0) allocate();
+        else pp4_worker[i - 1]->run(allocate);
+    }
+    for (int i = 0; i < 4; ++i) {
+        const Engine* n = i == 0 ? this : pp4_stage[i - 1];
+        std::fprintf(stderr, "[pp4] stage %d blocks [%d,%d) chunk %d resident experts %zu\n",
+                     i, n->stage_lb, n->stage_end(), n->Tmax, n->vram_experts());
+    }
+    std::fprintf(stderr, "[pp4] READY %s, direct P2P ring %d, %.1f MiB receive buffers per GPU\n",
+                 pp4_serial ? "serial control" : "pipeline", ncx::Pp4Queue::ring,
+                 bytes * ncx::Pp4Queue::ring / 1048576.0);
+    return true;
+#endif
+}
+
+void Engine::pp4_drain() {
+    pp4_queue.drain();
+    if (st) CK(cudaStreamSynchronize(st));
+}
+
+void Engine::pp4_shutdown() {
+    // Also handles partially initialized startup failures.
+    bool any = false;
+    for (const auto& w : pp4_worker) any |= bool(w);
+    if (!any) return;
+    pp4_drain();
+    for (float*& b : pp4_in[0]) { if (b) { (void)cudaFree(b); b = nullptr; } }
+    for (int i = 0; i < 3; ++i) {
+        if (pp4_worker[i]) {
+            pp4_worker[i]->run([this, i] {
+                for (float*& b : pp4_in[i + 1]) { if (b) { (void)cudaFree(b); b = nullptr; } }
+                delete pp4_stage[i];
+                pp4_stage[i] = nullptr;
+            });
+            pp4_worker[i].reset();
+        }
+    }
+}
+
+bool Engine::pp4_handoff(int T) {
+#if defined(STRATA_USE_HIP)
+    (void)T; return false;
+#else
+    const size_t bytes = (size_t)T * R * H * sizeof(float);
+    const int expected_pos = pos;
+    const bool more = pp4_more;
+    const int slot = pp4_queue.enqueue(
+        [this, bytes](int s) {
+            CK(cudaMemcpyPeerAsync(pp4_in[1][s], 1, d_streams, 0, bytes, st));
+            CK(cudaStreamSynchronize(st));
+        },
+        [this, T, bytes, expected_pos](int i, int s, std::shared_future<void> prior) {
+            return pp4_worker[i - 1]->submit([this, T, bytes, expected_pos, i, s, prior] {
+                if (prior.valid()) prior.get(); // producer finished P2P into this stage's slot
+                Engine& n = *pp4_stage[i - 1];
+                if (n.pos != expected_pos) {
+                    std::fprintf(stderr, "[pp4] FATAL stage %d pos %d != %d\n", i, n.pos, expected_pos);
+                    std::exit(5);
+                }
+                CK(cudaMemcpyAsync(n.d_streams, pp4_in[i][s], bytes, cudaMemcpyDeviceToDevice, n.st));
+                n.forward(nullptr, T);
+                const int next = (i + 1) % 4;
+                CK(cudaMemcpyPeerAsync(pp4_in[next][s], next, n.d_streams, i, bytes, n.st));
+                CK(cudaStreamSynchronize(n.st));
+            });
+        },
+        pp4_serial || !more);
+    if (more) { pos += T; return true; }
+    // Final chunk / single token: all stages retired, then root computes head.
+    CK(cudaMemcpyAsync(d_streams, pp4_in[0][slot], bytes, cudaMemcpyDeviceToDevice, st));
+    return false;
+#endif
 }
 
 // Layer split, front stage, after its blocks: the streams go to the next stage through pinned host memory and come back for the final norm. In a pipelined
@@ -10628,6 +10775,8 @@ static int ncx_main_impl(int argc, char** argv) {
     const char* pool_env = std::getenv("NCX_PEER_POOL");
     bool peer_pool_arg = pool_env && std::strcmp(pool_env, "1") == 0;
     int split_k = 0, split_dev = 1;
+    std::vector<int> pp4_cuts;
+    bool pp4_serial_arg = false;
     double split_vram_gib = 0;
     int tp_arg = -1;  // -1 = auto (enabled on matched 2-GPU CUDA), 1 = force 1-GPU / disable TP, 2 = force TP=2
     int tp_dev = 1;
@@ -10708,6 +10857,17 @@ static int ncx_main_impl(int argc, char** argv) {
         else if (a == "--peer-staged") peer_staged_arg = true;
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
+        else if (a == "--pp4") {
+            const std::string value = nx();
+            pp4_cuts = parse_ids(value);
+            if (pp4_cuts.size() != 3 || pp4_cuts[0] <= 0 ||
+                pp4_cuts[0] >= pp4_cuts[1] || pp4_cuts[1] >= pp4_cuts[2] ||
+                value != std::to_string(pp4_cuts[0]) + "," + std::to_string(pp4_cuts[1]) + "," + std::to_string(pp4_cuts[2])) {
+                std::fprintf(stderr, "--pp4 needs three strictly increasing block boundaries, e.g. 10,20,30\n");
+                return 2;
+            }
+        }
+        else if (a == "--pp4-serial") pp4_serial_arg = true;
         else if (a == "--layer-split") { split_k = std::atoi(nx().c_str()); if (split_k < 1) { std::fprintf(stderr, "--layer-split takes the number of blocks on the first GPU\n"); return 2; } }
         else if (a == "--split-device") split_dev = std::atoi(nx().c_str());
         else if (a == "--split-vram-gib") split_vram_gib = std::atof(nx().c_str());
@@ -10721,6 +10881,52 @@ static int ncx_main_impl(int argc, char** argv) {
         }
         else if (a == "--tp-device") tp_dev = std::atoi(nx().c_str());
         else if (a == "--tp-staged") tp_staged_arg = true;
+    }
+    if (pp4_serial_arg && pp4_cuts.empty()) {
+        std::fprintf(stderr, "--pp4-serial requires --pp4\n");
+        return 2;
+    }
+    if (!pp4_cuts.empty()) {
+#if defined(STRATA_USE_HIP)
+        std::fprintf(stderr, "--pp4 pilot requires CUDA\n");
+        return 2;
+#else
+        if ((cmd != "bench" && cmd != "run" && cmd != "gen") ||
+            split_k || slots != 1 || peer_dev_arg != -1 || peer_pool_arg ||
+            (tp_explicit && tp_arg != 1) || !gpu_ids_arg.empty() ||
+            (gpus_arg > 0 && gpus_arg != 4) || !vision_pack.empty() ||
+            !dmtp_path.empty() || spec_arg > 0 || kv_grow_cli > 0 ||
+            kv_resident_cli > 0 || !taps.empty() || std::getenv("NCX_FWD_TIME") ||
+            std::getenv("NCX_PROF") || !tmax_arg_set || tmax < 16 || tmax > 512) {
+            std::fprintf(stderr, "--pp4 pilot: use bench/run/gen, --tmax 16..512, one slot, plain decoding, fixed KV, no peer/TP/vision/taps; select four cards via CUDA_VISIBLE_DEVICES\n");
+            return 2;
+        }
+        int nd = 0;
+        CK(cudaGetDeviceCount(&nd));
+        if (nd != 4) { std::fprintf(stderr, "--pp4 requires exactly four visible GPUs (got %d)\n", nd); return 2; }
+        for (int i = 0; i < 4; ++i) {
+            cudaDeviceProp prop{};
+            CK(cudaGetDeviceProperties(&prop, i));
+            int can = 0;
+            const int next = (i + 1) % 4;
+            CK(cudaDeviceCanAccessPeer(&can, i, next));
+            if (prop.major != 7 || prop.minor != 0 || !can) {
+                std::fprintf(stderr, "--pp4 requires SM70 and peer access %d -> %d\n", i, next);
+                return 2;
+            }
+            CK(cudaSetDevice(i));
+            const cudaError_t ec = cudaDeviceEnablePeerAccess(next, 0);
+            if (ec == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+            else CK(ec);
+        }
+        CK(cudaSetDevice(0));
+        tp_arg = 1;
+        spec_arg = 0;
+        kv_grow_cli = 0;
+        kv_resident_cli = 0;
+        gpus_arg = -1; // PP4 owns device selection; leave official 1-2 gate unchanged
+        if (vram_cap <= 0) vram_cap = 14.5; // room for the four receive buffers + runtime
+#endif
     }
     if (split_k > 0) {
         const char* no = (cmd != "serve" && cmd != "bench" && cmd != "spec2" && cmd != "run") ? "another command than serve/bench/spec2/run" : peer_dev_arg != -1 ? "--peer-device" : !vision_pack.empty() ? "--vision"
@@ -10947,6 +11153,13 @@ static int ncx_main_impl(int argc, char** argv) {
     }
     e.tmax_explicit = tmax_arg_set;
     if (split_k > 0) e.stage_le = split_k;
+    if (!pp4_cuts.empty()) {
+        e.stage_le = pp4_cuts[0];
+        e.pp4_serial = pp4_serial_arg;
+        e.use_graph = false;
+        e.kv_grow_arg = 0;
+        e.kv_resident_arg = 0;
+    }
 #if !defined(STRATA_USE_HIP)
     if (use_tp2) {
         e.tp_size = 2;
@@ -11043,6 +11256,9 @@ static int ncx_main_impl(int argc, char** argv) {
         if (e.mtp.loaded) e.tp_w->run([&] { gdp_hist_setup(*e.tp_peer); });
     }
 #endif
+    if (!pp4_cuts.empty() &&
+        !e.pp4_setup(pp4_cuts, model, ctx, tmax, vram_cap, ram_gib_arg, cpu_experts_arg))
+        return 2;
     if (split_k > 0) {
         int nd = 0;
         cudaGetDeviceCount(&nd);
