@@ -34,6 +34,15 @@ const lib = await loadExportModule();
 test('markdownFilename preserves Unicode letters and strips invalid filename chars', () => {
   assert.equal(lib.markdownFilename('测试对话: A/B*?'), '测试对话-A-B.md');
   assert.equal(lib.markdownFilename('***'), 'chat.md');
+  assert.equal(lib.markdownFilename('école'), 'école.md');
+  assert.equal(lib.markdownFilename('e\u0301cole'), 'école.md');
+  assert.equal(lib.markdownFilename('नमस्ते'), 'नमस्ते.md');
+  const astral = lib.markdownFilename('a' + '𠀀'.repeat(40));
+  assert.equal(astral.isWellFormed(), true);
+  assert.equal(astral, 'a' + '𠀀'.repeat(40) + '.md');
+  const longAstral = lib.markdownFilename('𠀀'.repeat(90));
+  assert.equal(longAstral.isWellFormed(), true);
+  assert.equal(Array.from(longAstral.slice(0, -3)).length, 80);
 });
 
 test('sessionMarkdown preserves reasoning details blocks, role headings, and errors', () => {

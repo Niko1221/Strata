@@ -2,8 +2,24 @@
 import { tidyAnswer } from './answer-text';
 import type { Session } from './types';
 
+function truncateCharacters(value: string, max: number): string {
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    const out: string[] = [];
+    for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(value)) {
+      if (out.length >= max) break;
+      out.push(segment);
+    }
+    return out.join('');
+  }
+  return Array.from(value).slice(0, max).join('');
+}
+
 export function markdownFilename(title: string): string {
-  const safe = title.replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 80);
+  const cleaned = title
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{M}\p{N}._-]+/gu, '-')
+    .replace(/^-+|-+$/g, '');
+  const safe = truncateCharacters(cleaned, 80).replace(/^-+|-+$/g, '');
   return `${safe || 'chat'}.md`;
 }
 
