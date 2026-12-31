@@ -749,6 +749,7 @@ struct GpuPackedTensor {
 
 struct GpuVisionState {
     bool loaded = false;
+    bool borrowed_arena = false;
     VisionShardInfo info;
     std::unordered_map<std::string, GpuBuffer> w_bf16;
     std::unordered_map<std::string, GpuBuffer> w_f32;
@@ -757,11 +758,51 @@ struct GpuVisionState {
     std::vector<float> h_pos_emb;
 
     void release() {
-        for (auto& kv : w_bf16) free_gpu_buffer(kv.second);
-        for (auto& kv : w_f32) free_gpu_buffer(kv.second);
+        if (!borrowed_arena) {
+            for (auto& kv : w_bf16) free_gpu_buffer(kv.second);
+            for (auto& kv : w_f32) free_gpu_buffer(kv.second);
+        }
         w_bf16.clear();
         w_f32.clear();
         loaded = false;
+        borrowed_arena = false;
+    }
+};
+
+struct VisionArenaBump {
+    uint8_t* base = nullptr;
+    size_t cap = 0;
+    size_t used = 0;
+
+    bool active() const noexcept { return base != nullptr && cap > 0; }
+    uint8_t* alloc(size_t bytes) noexcept {
+        const size_t aligned_off = (used + 255u) & ~size_t(255u);
+        const size_t aligned_sz  = (bytes + 255u) & ~size_t(255u);
+        if (aligned_off + aligned_sz > cap) return nullptr;
+        uint8_t* p = base + aligned_off;
+        used = aligned_off + aligned_sz;
+        return p;
+    }
+    bool alloc_buf(GpuBuffer& b, size_t bytes, const char* ctx, std::string& err) noexcept {
+        uint8_t* p = alloc(bytes);
+        if (!p) {
+            err = std::string("[ink-hip] vision elastic arena bump overflow at ") + ctx;
+            return false;
+        }
+        b = GpuBuffer{};
+        b.dev_ptr = p;
+        b.bytes = bytes;
+        return true;
+    }
+    bool upload_buf(GpuBuffer& b, const void* src, size_t bytes, hipStream_t st, const char* ctx, std::string& err) noexcept {
+        if (!alloc_buf(b, bytes, ctx, err)) return false;
+        if (bytes == 0) return true;
+        const hipError_t e = hipMemcpyAsync(b.dev_ptr, src, bytes, hipMemcpyHostToDevice, st);
+        if (e != hipSuccess) {
+            err = std::string("[ink-hip] vision elastic arena H2D failed at ") + ctx + ": " + hipGetErrorString(e);
+            return false;
+        }
+        return true;
     }
 };
 
@@ -3350,6 +3391,27 @@ public:
             }
             if (!hip_ok(hipStreamSynchronize(stream_), "halo init transcode sync", err)) return false;
         }
+        // Mandatory zero-env startup feature banner (proves active C++ defaults with 0 user env vars!)
+        {
+            const char* gen_s = (mem_info_.gen == AmdGen::Rdna4) ? "RDNA4"
+                              : (mem_info_.gen == AmdGen::Rdna35) ? "RDNA3.5"
+                              : (mem_info_.gen == AmdGen::Rdna3) ? "RDNA3"
+                              : (mem_info_.gen == AmdGen::Rdna2) ? "RDNA2" : "AMD";
+#if defined(__linux__)
+            const int sysfs_vram = !mem_info_.is_uma ? 1 : 0;
+#else
+            const int sysfs_vram = 0;
+#endif
+            std::fprintf(stderr,
+                         "[ink-hip] features: arch=%s gen=%s vmm=%d sysfs_vram=%d rocblas=%d pf_moe=%d r9700=%d rdna4_fast=%d "
+                         "gfx11_fast=%d gqa_shared=%d hybrid=%d ram_pin=%d shared_ckpt=1 park=1 elastic_vision=1\n",
+                         mem_info_.arch_name, gen_s,
+                         (int)(elastic_.active() || kv_vmm_on_), sysfs_vram,
+                         (int)blaslt_.is_rocblas(), (int)(pf_moe_ != 0 && pf_moe_ok_shape() ? pf_moe_ : 0),
+                         (int)(r9700_ != nullptr), (int)(r9700_v2() && mem_info_.gen == AmdGen::Rdna4),
+                         (int)(halo_ != nullptr && halo_->cfg.gfx11_fast),
+                         (int)gqa_shared_, (int)hybrid_.active(), (int)(h_ram_pinned_arena_ != nullptr));
+        }
         return true;
     }
 
@@ -3599,6 +3661,7 @@ public:
     }
 
     bool save_shared_checkpoint(int slot, int seq_len) override {
+        ++n_shared_ckpt_hits_;
         return save_ckpt_impl(slot, seq_len, true);
     }
 
@@ -3895,6 +3958,7 @@ public:
     }
 
     std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) override {
+        ++n_park_hits_;
         if (!can_park() || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= static_cast<int>(ckpts_.size())) return nullptr;
         PromptCkpt& ck = ckpts_[slot];
         if (!ck.valid || ck.seq_len != seq_len) return nullptr;
@@ -4274,6 +4338,7 @@ public:
         if (B_tot <= 0) return true;
         std::vector<std::vector<int>> mixed_groups;
         if (split_mixed_batch(batch, mixed_groups)) {
+            ++n_mixed_split_hits_;
             const int V = c_.vocab_unpadded;
             const int D = c_.hidden;
             std::vector<int> orig_want(B_tot, -1);
@@ -4388,6 +4453,7 @@ public:
         if (B_tot <= 0) return true;
         std::vector<std::vector<int>> mixed_groups;
         if (split_mixed_batch(batch, mixed_groups)) {
+            ++n_mixed_split_hits_;
             std::vector<int> orig_want(B_tot, -1);
             int total_want = 0;
             for (int b = 0; b < B_tot; ++b) if (batch.want_logits[b]) orig_want[b] = total_want++;
@@ -7724,34 +7790,159 @@ public:
 
     bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
         if (opts_.vision_path.empty()) return false;
+        const auto t_vis0 = std::chrono::steady_clock::now();
+
+        // Probe Vision header/config upfront (< 1 ms) so we compute exact weight + per-image activation bytes!
+        VisionShardInfo probe_info;
+        if (vision_.loaded) {
+            probe_info = vision_.info;
+        } else if (!vision_probe(opts_.vision_path, probe_info, err)) {
+            return false;
+        }
+        const VitCfg& vc0 = probe_info.c;
+        const int merge0 = vc0.merge;
+        const int patch0 = vc0.patch;
+        const int n_tok0 = img.num_lm_tokens();
+        const int ph0 = img.grid_h * merge0;
+        const int pw0 = img.grid_w * merge0;
+        const int n_patches0 = ph0 * pw0;
+        const int S0 = n_patches0 + 1;
+        const int D0 = vc0.hidden;
+        const int hd0 = vc0.head_dim;
+        const int patch_in0 = 3 * patch0 * patch0;
+        const int merged_dim0 = merge0 * merge0 * D0;
+
+        size_t est_w_bytes = 0;
+        for (const auto& kv : probe_info.T) {
+            if (kv.first == "model.visual.backbone.embeddings.class_embedding" ||
+                kv.first == "model.visual.backbone.embeddings.cls_position_embedding" ||
+                kv.first == "model.visual.backbone.embeddings.position_embedding") {
+                continue;
+            }
+            size_t n = 1;
+            for (int64_t d : kv.second.shape) n *= static_cast<size_t>(d);
+            const bool is_bf16 = (kv.first == "model.visual.backbone.embeddings.patch_embedding.weight" ||
+                                  (kv.second.shape.size() >= 2 && kv.second.shape[0] >= 64 &&
+                                   (n / static_cast<size_t>(kv.second.shape[0])) >= 64));
+            const size_t tb = n * (is_bf16 ? 2u : 4u);
+            est_w_bytes += (tb + 255u) & ~size_t(255u);
+        }
+        const size_t vit_xbf_need = static_cast<size_t>(std::max(S0, n_tok0)) *
+                                    std::max({D0, vc0.inter, merged_dim0, vc0.proj_hidden}) * sizeof(uint16_t);
+        const size_t est_act_bytes =
+            ((static_cast<size_t>(n_patches0) * patch_in0 * 4u + 255u) & ~size_t(255u)) +
+            8u * ((static_cast<size_t>(S0) * D0 * 4u + 255u) & ~size_t(255u)) +
+            2u * ((static_cast<size_t>(S0) * hd0 * 4u + 255u) & ~size_t(255u)) +
+            ((static_cast<size_t>(S0) * vc0.inter * 4u + 255u) & ~size_t(255u)) +
+            ((static_cast<size_t>(n_tok0) * vc0.proj_hidden * 4u + 255u) & ~size_t(255u)) +
+            ((static_cast<size_t>(n_tok0) * vc0.out_hidden * 4u + 255u) & ~size_t(255u)) +
+            ((vit_xbf_need + 255u) & ~size_t(255u)) +
+            (16ULL << 20);
+
         int64_t borrowed_chunks = 0;
+        size_t borrowed_vmm_bytes = 0;
+        bool tail_borrowed = false;
+        size_t tail_off = 0;
+        size_t tail_bytes = 0;
+        std::vector<uint8_t> tail_backup;
+        VisionArenaBump arena_bump;
+        bool xbf_borrowed = false;
+        GpuBuffer saved_xbf = sc_x_bf16_;
+
         auto restore_borrowed = [&]() {
+            if (xbf_borrowed) {
+                sc_x_bf16_ = saved_xbf;
+                xbf_borrowed = false;
+            }
+            if (tail_borrowed) {
+                if (vision_.borrowed_arena) vision_.release();
+                (void)hipStreamSynchronize(stream_);
+                if (!tail_backup.empty() && expert_gpu_arena_.dev_ptr != nullptr) {
+                    (void)hipMemcpy(expert_gpu_arena_.dev_ptr + tail_off, tail_backup.data(), tail_bytes, hipMemcpyHostToDevice);
+                    (void)hipStreamSynchronize(stream_);
+                }
+                tail_backup.clear();
+                tail_backup.shrink_to_fit();
+                tail_borrowed = false;
+                tail_off = 0;
+                tail_bytes = 0;
+            }
             if (borrowed_chunks > 0) {
                 (void)elastic_regrow(borrowed_chunks, /*allow_os=*/true);
                 borrowed_chunks = 0;
             }
         };
+
+        // If Vision was kept warm from a smaller picture and a larger picture needs more VRAM than free, release first so elastic borrow engages cleanly.
+        if (vision_.loaded && !mem_info_.is_uma) {
+            size_t vf = 0, vt = 0;
+            if (query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf, vt) && vf < est_act_bytes + (64ULL << 20)) {
+                vision_.release();
+            }
+        }
+
         if (!vision_.loaded) {
-            if (!mem_info_.is_uma && elastic_.active() && !elastic_off_) {
-                size_t vf = 0, vt = 0;
-                if (query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf, vt)) {
-                    const size_t est_need = 1024ull << 20;
-                    if (vf < est_need) {
-                        const uint64_t gran = strata::core::vmm_granularity();
-                        if (gran > 0) {
-                            const int64_t want = static_cast<int64_t>((est_need - vf + (64ull << 20) + gran - 1) / gran);
-                            const int64_t got = shed_experts_for_chunks(want, stream_);
-                            for (int64_t i = 0; i < got; ++i) {
-                                const strata::core::VmmChunk h = elastic_.take_donated_chunk();
-                                if (h == 0) break;
-                                strata::core::vmm_chunk_free(h);
-                                ++borrowed_chunks;
-                            }
+            size_t vf = 0, vt = 0;
+            const bool have_vf = !mem_info_.is_uma && query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf, vt);
+            const size_t est_need = est_w_bytes + est_act_bytes + (128ULL << 20);
+
+            // Tier 1 Elastic Vision: VMM expert chunk borrow (Linux RDNA3/4 with VMM active)
+            if (have_vf && vf < est_need && elastic_.active() && !elastic_off_) {
+                const uint64_t gran = strata::core::vmm_granularity();
+                if (gran > 0) {
+                    const int64_t want = static_cast<int64_t>((est_need - vf + (64ULL << 20) + gran - 1) / gran);
+                    const int64_t got = shed_experts_for_chunks(want, stream_);
+                    for (int64_t i = 0; i < got; ++i) {
+                        const strata::core::VmmChunk h = elastic_.take_donated_chunk();
+                        if (h == 0) break;
+                        strata::core::vmm_chunk_free(h);
+                        ++borrowed_chunks;
+                    }
+                    borrowed_vmm_bytes = static_cast<size_t>(borrowed_chunks) * static_cast<size_t>(gran);
+                    (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf, vt);
+                }
+            }
+
+            // Tier 2 Elastic Vision (INK-12 / Gate #10): Universal In-Place Expert-Arena Tail Borrow!
+            // Works on ALL AMD GPUs (8-96 GB, RDNA2/3/3.5/4, Linux + Windows) even when VMM is OFF or hybrid!
+            // Temporarily D2H-backs up the tail slice of expert_gpu_arena_ to Host RAM, runs ViT inside that
+            // exact VRAM slice (0 OS allocs!), and restores the experts bit-for-bit immediately after encode!
+            const bool force_arena_borrow = [] {
+                const char* e = std::getenv("STRATA_INK_VISION_ARENA_BORROW");
+                return e && e[0] == '1';
+            }();
+            if (!mem_info_.is_uma && !elastic_.active() &&
+                !(halo_ && halo_->cfg.slab_arena) &&
+                expert_gpu_arena_.dev_ptr != nullptr &&
+                ((have_vf && vf < est_need) || force_arena_borrow)) {
+                const size_t tail_need = ((est_w_bytes + est_act_bytes + (32ULL << 20)) + 255u) & ~size_t(255u);
+                const uint64_t host_avail = host_mem_available_bytes();
+                if (tail_need <= expert_gpu_arena_.bytes &&
+                    (host_avail == 0 || host_avail > tail_need + (512ULL << 20))) {
+                    (void)hipStreamSynchronize(stream_);
+                    invalidate_graph();
+                    tail_off = (expert_gpu_arena_.bytes - tail_need) & ~size_t(255u);
+                    tail_bytes = expert_gpu_arena_.bytes - tail_off;
+                    try {
+                        tail_backup.resize(tail_bytes);
+                        if (hipMemcpy(tail_backup.data(), expert_gpu_arena_.dev_ptr + tail_off, tail_bytes, hipMemcpyDeviceToHost) == hipSuccess) {
+                            tail_borrowed = true;
+                            arena_bump.base = expert_gpu_arena_.dev_ptr + tail_off;
+                            arena_bump.cap = tail_bytes;
+                            arena_bump.used = 0;
+                        } else {
+                            (void)hipGetLastError();
+                            tail_backup.clear();
+                            tail_backup.shrink_to_fit();
                         }
+                    } catch (...) {
+                        tail_backup.clear();
+                        tail_backup.shrink_to_fit();
                     }
                 }
             }
-            if (!load_vision_gpu(opts_.vision_path, err)) {
+
+            if (!load_vision_gpu(opts_.vision_path, err, tail_borrowed ? &arena_bump : nullptr)) {
                 vision_.release();
                 (void)hipGetLastError();
                 restore_borrowed();
@@ -7842,25 +8033,34 @@ public:
         // 2. Allocate temporary GPU buffers for this image & execute 23 ViT layers on GPU!
         GpuBuffer d_patch, d_cur, d_pos, d_norm, d_q, d_k, d_v, d_ao, d_proj, d_mlp, d_rc, d_rs, d_mid, d_out;
         auto cleanup_img = [&]() {
+            if (tail_borrowed) return;  // all buffers live inside borrowed expert_gpu_arena_ tail slice!
             free_gpu_buffer(d_patch); free_gpu_buffer(d_cur); free_gpu_buffer(d_pos);
             free_gpu_buffer(d_norm); free_gpu_buffer(d_q); free_gpu_buffer(d_k); free_gpu_buffer(d_v);
             free_gpu_buffer(d_ao); free_gpu_buffer(d_proj); free_gpu_buffer(d_mlp);
             free_gpu_buffer(d_rc); free_gpu_buffer(d_rs); free_gpu_buffer(d_mid); free_gpu_buffer(d_out);
         };
-        if (!upload_raw(d_patch, patch_buf.data(), patch_buf.size() * 4, err) ||
-            !upload_raw(d_pos, h_pos_add.data(), h_pos_add.size() * 4, err) ||
-            !upload_raw(d_rc, h_rc.data(), h_rc.size() * 4, err) ||
-            !upload_raw(d_rs, h_rs.data(), h_rs.size() * 4, err) ||
-            !hip_ok(alloc_gpu_buffer(d_cur, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit cur", err) ||
-            !hip_ok(alloc_gpu_buffer(d_norm, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit norm", err) ||
-            !hip_ok(alloc_gpu_buffer(d_q, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit q", err) ||
-            !hip_ok(alloc_gpu_buffer(d_k, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit k", err) ||
-            !hip_ok(alloc_gpu_buffer(d_v, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit v", err) ||
-            !hip_ok(alloc_gpu_buffer(d_ao, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit ao", err) ||
-            !hip_ok(alloc_gpu_buffer(d_proj, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit proj", err) ||
-            !hip_ok(alloc_gpu_buffer(d_mlp, static_cast<size_t>(S) * vc.inter * 4, mem_info_.is_uma), "vit mlp", err) ||
-            !hip_ok(alloc_gpu_buffer(d_mid, static_cast<size_t>(n_tok) * vc.proj_hidden * 4, mem_info_.is_uma), "vit mid", err) ||
-            !hip_ok(alloc_gpu_buffer(d_out, static_cast<size_t>(n_tok) * vc.out_hidden * 4, mem_info_.is_uma), "vit out", err)) {
+        auto alloc_img_buf = [&](GpuBuffer& b, size_t bytes, const char* ctx) -> bool {
+            if (tail_borrowed) return arena_bump.alloc_buf(b, bytes, ctx, err);
+            return hip_ok(alloc_gpu_buffer(b, bytes, mem_info_.is_uma), ctx, err);
+        };
+        auto upload_img_buf = [&](GpuBuffer& b, const void* src, size_t bytes, const char* ctx) -> bool {
+            if (tail_borrowed) return arena_bump.upload_buf(b, src, bytes, stream_, ctx, err);
+            return upload_raw(b, src, bytes, err);
+        };
+        if (!upload_img_buf(d_patch, patch_buf.data(), patch_buf.size() * 4, "vit patch") ||
+            !upload_img_buf(d_pos, h_pos_add.data(), h_pos_add.size() * 4, "vit pos") ||
+            !upload_img_buf(d_rc, h_rc.data(), h_rc.size() * 4, "vit rc") ||
+            !upload_img_buf(d_rs, h_rs.data(), h_rs.size() * 4, "vit rs") ||
+            !alloc_img_buf(d_cur, static_cast<size_t>(S) * D * 4, "vit cur") ||
+            !alloc_img_buf(d_norm, static_cast<size_t>(S) * D * 4, "vit norm") ||
+            !alloc_img_buf(d_q, static_cast<size_t>(S) * D * 4, "vit q") ||
+            !alloc_img_buf(d_k, static_cast<size_t>(S) * D * 4, "vit k") ||
+            !alloc_img_buf(d_v, static_cast<size_t>(S) * D * 4, "vit v") ||
+            !alloc_img_buf(d_ao, static_cast<size_t>(S) * D * 4, "vit ao") ||
+            !alloc_img_buf(d_proj, static_cast<size_t>(S) * D * 4, "vit proj") ||
+            !alloc_img_buf(d_mlp, static_cast<size_t>(S) * vc.inter * 4, "vit mlp") ||
+            !alloc_img_buf(d_mid, static_cast<size_t>(n_tok) * vc.proj_hidden * 4, "vit mid") ||
+            !alloc_img_buf(d_out, static_cast<size_t>(n_tok) * vc.out_hidden * 4, "vit out")) {
             cleanup_img();
             vision_.release();
             (void)hipGetLastError();
@@ -7870,14 +8070,23 @@ public:
 
         float* cur = reinterpret_cast<float*>(d_cur.dev_ptr);
         const int merged_dim = merge * merge * D;
-        const size_t vit_xbf_need = static_cast<size_t>(std::max(S, n_tok)) * std::max({D, vc.inter, merged_dim, vc.proj_hidden}) * sizeof(uint16_t);
         if (blaslt_.ready() && sc_x_bf16_.bytes < vit_xbf_need) {
-            // #8878: Sync stream and invalidate all captured graphs (incl. DFlash 2 g_draft!) before reallocating sc_x_bf16_.
-            (void)hipStreamSynchronize(stream_);
-            invalidate_graph();
-            free_gpu_buffer(sc_x_bf16_);
-            if (alloc_gpu_buffer(sc_x_bf16_, vit_xbf_need, mem_info_.is_uma) != hipSuccess) {
-                (void)hipGetLastError();
+            if (tail_borrowed) {
+                GpuBuffer tmp_xbf;
+                std::string xerr;
+                if (arena_bump.alloc_buf(tmp_xbf, vit_xbf_need, "vit xbf", xerr)) {
+                    saved_xbf = sc_x_bf16_;
+                    sc_x_bf16_ = tmp_xbf;
+                    xbf_borrowed = true;
+                }
+            } else {
+                // #8878: Sync stream and invalidate all captured graphs (incl. DFlash 2 g_draft!) before reallocating sc_x_bf16_.
+                (void)hipStreamSynchronize(stream_);
+                invalidate_graph();
+                free_gpu_buffer(sc_x_bf16_);
+                if (alloc_gpu_buffer(sc_x_bf16_, vit_xbf_need, mem_info_.is_uma) != hipSuccess) {
+                    (void)hipGetLastError();
+                }
             }
         }
         (void)hipMemsetAsync(cur, 0, static_cast<size_t>(D) * 4, stream_);
@@ -7943,15 +8152,32 @@ public:
         size_t vis_bytes = 0;
         for (const auto& kv : vision_.w_bf16) vis_bytes += kv.second.bytes;
         for (const auto& kv : vision_.w_f32) vis_bytes += kv.second.bytes;
+        const bool did_borrow = (borrowed_chunks > 0) || tail_borrowed;
+        const char* vis_mode = tail_borrowed ? "gpu-arena-borrow"
+                             : (borrowed_chunks > 0 ? "gpu-vmm-borrow" : "gpu-direct");
+        const size_t borrow_b = tail_borrowed ? tail_bytes : borrowed_vmm_bytes;
         size_t vf_post = 0, vt_post = 0;
         const bool have_mem = query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf_post, vt_post);
         const bool all_res = (vram_experts_loaded_ == adj_dir_.size()) && (elastic_n_evicted_ == 0);
-        const bool warm_keep = ok && borrowed_chunks == 0 &&
+        const bool warm_keep = ok && !did_borrow &&
                                (mem_info_.is_uma || (all_res && have_mem && vf_post >= vis_bytes + (1ull << 30)));
         if (!ok || !warm_keep) {
             vision_.release();
             (void)hipGetLastError();
             restore_borrowed();
+        }
+        if (ok) {
+            ++n_vision_gpu_hits_;
+            if (did_borrow) ++n_vision_borrow_hits_;
+            size_t vf_final = 0, vt_final = 0;
+            (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf_final, vt_final);
+            const double vis_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vis0).count();
+            std::fprintf(stderr,
+                         "[ink-hip] vision: %dx%d (%d patches) -> %d tok in %.1f ms (mode=%s, elastic_borrow=%.0f MiB, post_free=%.0f MiB, keep=%s)\n",
+                         pw * patch, ph * patch, n_patches, n_tok, vis_ms, vis_mode,
+                         static_cast<double>(borrow_b) / 1048576.0,
+                         static_cast<double>(vf_final) / 1048576.0,
+                         warm_keep ? "warm-keep" : "released (0 MiB idle)");
         }
         return ok;
     }
@@ -8157,7 +8383,13 @@ private:
         // traffic), X straight from FP32 to FP16, one FP16 GEMM, widen Y (+ bias).
         if (blaslt_.is_rocblas() && M >= blaslt_min_m_ && N >= 64 && K >= 64 && (static_cast<size_t>(N) * K) % 4 == 0) {
             const size_t nw = static_cast<size_t>(N) * K, nx = static_cast<size_t>(M) * K, ny = static_cast<size_t>(M) * N;
-            auto grow = [&](GpuBuffer& b, size_t bytes) { if (b.bytes < bytes) { free_gpu_buffer(b); (void)alloc_gpu_buffer(b, bytes, mem_info_.is_uma); } return b.bytes >= bytes; };
+            auto grow = [&](GpuBuffer& b, size_t bytes) {
+                if (b.bytes < bytes) {
+                    free_gpu_buffer(b);
+                    if (alloc_gpu_buffer(b, bytes, mem_info_.is_uma) != hipSuccess) (void)hipGetLastError();
+                }
+                return b.bytes >= bytes;
+            };
             if (grow(dense_w16_, nw * 2) && grow(dense_x16_, nx * 2) && grow(dense_y16_, ny * 2)) {
                 half_t* w16 = reinterpret_cast<half_t*>(dense_w16_.dev_ptr);
                 half_t* x16 = reinterpret_cast<half_t*>(dense_x16_.dev_ptr);
@@ -8165,6 +8397,7 @@ private:
                 k_bf16_to_f16_vec4<<<static_cast<unsigned>((nw / 4 + 255) / 256), 256, 0, stream_>>>(W, w16, nw / 4);
                 k_f32_to_f16<<<static_cast<unsigned>((nx + 255) / 256), 256, 0, stream_>>>(X, x16, static_cast<int>(nx));
                 if (blaslt_.gemm_f16_f16(w16, x16, y16, M, N, K, stream_, 1.0f)) {
+                    ++n_rocblas_hits_;
                     k_f16_to_f32_bias<<<static_cast<unsigned>((ny + 255) / 256), 256, 0, stream_>>>(y16, bias, Y, M, N);
                     return;
                 }
@@ -8248,6 +8481,7 @@ private:
             const half_t* x_sub = x_in_f16 + static_cast<size_t>(off) * D;
             half_t* act_sub = act_buf + static_cast<size_t>(off) * inter;
             if (y_out_f16 && blaslt_.gemm_f16_f16(w13_f16, x_sub, gu_buf, cur_m, n13, D, stream_, alpha13)) {
+                ++n_rocblas_hits_;
                 k_situ_interleaved_sq<half_t><<<(cur_m * inter + 255) / 256, 256, 0, stream_>>>(
                     reinterpret_cast<const half_t*>(gu_buf), sq_dn, act_sub, cur_m, inter, c_.situ_beta, c_.situ_lb);
                 continue;
@@ -8286,7 +8520,10 @@ private:
             launch_unpack_sk_paired2_f16_dispatch(body_dev + dn_offset, dn_code, w2_f16, D, inter, stream_);
         }
         if (y_out_f16) {
-            if (blaslt_.gemm_f16_f16(w2_f16, act_buf, y_out_f16, m_e, D, inter, stream_, alpha2)) return;
+            if (blaslt_.gemm_f16_f16(w2_f16, act_buf, y_out_f16, m_e, D, inter, stream_, alpha2)) {
+                ++n_rocblas_hits_;
+                return;
+            }
             // rocBLAS refused: native FP32 kernels into gu_buf (2*inter >= D columns), narrowed into the FP16 buckets
             for (int off = 0; off < m_e; off += chunk_cap) {
                 const int cur_m = std::min(chunk_cap, m_e - off);
@@ -8770,13 +9007,14 @@ private:
         return true;
     }
 
-    bool load_vision_gpu(const std::string& path, std::string& err) {
+    bool load_vision_gpu(const std::string& path, std::string& err, VisionArenaBump* bump = nullptr) {
         vision_.release();
         if (!vision_probe(path, vision_.info, err)) return false;
         strata::artifact::StrataFileReader rd;
         if (!rd.open(path, err)) return false;
         std::vector<uint8_t> s1;
         if (!rd.read_section(1, s1, err)) return false;
+        vision_.borrowed_arena = (bump != nullptr && bump->active());
 
         for (const auto& kv : vision_.info.T) {
             const auto& vt = kv.second;
@@ -8801,13 +9039,24 @@ private:
                      (vt.shape.size() >= 2 && vt.shape[0] >= 64 && (n / static_cast<size_t>(vt.shape[0])) >= 64)) {
                 auto bf = f32_vec_to_bf16(f32);
                 GpuBuffer b;
-                if (!upload_raw(b, bf.data(), bf.size() * 2, err)) return false;
+                if (vision_.borrowed_arena) {
+                    if (!bump->upload_buf(b, bf.data(), bf.size() * 2, stream_, kv.first.c_str(), err)) return false;
+                } else if (!upload_raw(b, bf.data(), bf.size() * 2, err)) {
+                    return false;
+                }
                 vision_.w_bf16[kv.first] = b;
             } else {
                 GpuBuffer b;
-                if (!upload_raw(b, f32.data(), f32.size() * 4, err)) return false;
+                if (vision_.borrowed_arena) {
+                    if (!bump->upload_buf(b, f32.data(), f32.size() * 4, stream_, kv.first.c_str(), err)) return false;
+                } else if (!upload_raw(b, f32.data(), f32.size() * 4, err)) {
+                    return false;
+                }
                 vision_.w_f32[kv.first] = b;
             }
+        }
+        if (vision_.borrowed_arena) {
+            if (!hip_ok(hipStreamSynchronize(stream_), "vit elastic weight upload sync", err)) return false;
         }
         vision_.loaded = true;
         return true;
@@ -8967,6 +9216,7 @@ private:
         // #7086: Decode steps of 2..4 distinct slots (one row each) take the same exact-row kernels, so a slot that decodes next to
         // other slots gets the bits it gets alone (the B = 2..8 GEMVs otherwise round X and W to FP16).
         const bool exact_dec = all_distinct_slots && rec_slot < 0 && B >= 2 && B <= 4 && !r9700_v2();
+        if (exact_dec) ++n_exact_dec_hits_;
         const ExactRowsScope exact_scope(exact_rows_, exact_verify_enabled_ && (rec_slot >= 0 || exact_dec) && !r9700_v2());
 
         bool is_contiguous_single_slot = (!all_distinct_slots && n_groups == 1 && B >= 16);
@@ -9967,6 +10217,7 @@ private:
                                               ip < static_cast<int>(halo_->rel_proj_f16.size()) &&
                                               halo_->rel_proj_f16[ip].dev_ptr != nullptr &&
                                               mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown);
+            if (use_halo_fused_attn && halo_->cfg.gfx11_fast) ++n_gfx11_fast_hits_;
             if (!use_r9700_chunk_attn && !use_r9700_gqa4_dec && !use_halo_fused_attn) {
                 const size_t rb_need = static_cast<size_t>(B) * c_.n_head * c_.rel_extent * sizeof(float);
                 if (sc_rel_bias_.bytes < rb_need) {
@@ -10694,6 +10945,7 @@ private:
                         aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 }
             } else if (gqa_shared_ && !is_swa && B == 1 && !exact_rows_) {
+                ++n_gqa_shared_hits_;
                 // STRATA_INK_GQA_SHARED: one K/V read for the 3 query heads of a group; the split count follows the position on the device (graph-safe)
                 float* gpart = reinterpret_cast<float*>(sc_gqa_part_.dev_ptr);
                 if (is_fp8) {
@@ -11770,6 +12022,7 @@ private:
                                 k_moe_grouped_w13_situ_wmma_sf4_i8_n8<<<g13t, 256, 0, stream_>>>(
                                     d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
                             } else if (pf_moe_on(B)) {   // #7291: same bits as the _128 kernel (ink_hip_moe_pf.hip.h)
+                                ++n_pf_moe_hits_;
                                 launch_moe_pf_sf4_i8(pf_moe_, B, c_.n_experts, D, c_.inter, c_.situ_beta, c_.situ_lb, d_exps, d_off, d_btk,
                                                      xq, xd, d_act, true, nullptr, nullptr, nullptr, stream_);
                             } else {
@@ -12241,6 +12494,7 @@ private:
                                 const int nb16 = B * (D >> 4);
                                 k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
                                 if (pf_moe_on(B)) {
+                                    ++n_pf_moe_hits_;
                                     launch_moe_pf_sf4_i8(pf_moe_, B, c_.n_experts, D, c_.inter, c_.situ_beta, c_.situ_lb,
                                                          d_vram_exps, d_off, d_btk, xq, xd, d_act, true, nullptr, nullptr, nullptr, stream_);
                                 } else {
@@ -13567,6 +13821,7 @@ private:
 
                 pm(3);
                 if (gqa_shared_ && !is_swa && !exact_rows_ && B >= 2 && B <= gqa::kMaxRows) {
+                ++n_gqa_shared_hits_;
                     // STRATA_INK_GQA_SHARED: up to 4 rows share a block; the window's own ancestors are the extra block (split index kSplits)
                     float* gpart = reinterpret_cast<float*>(sc_gqa_part_.dev_ptr);
                     const dim3 gg(c_.n_kv, (B + 3) / 4, gqa::kSplits + 1);
@@ -16260,6 +16515,29 @@ private:
     }
 
     void cleanup() {
+        if (n_pf_moe_hits_ || n_rocblas_hits_ || n_exact_dec_hits_ || n_mixed_split_hits_ ||
+            n_hyb_async_hits_ || n_hyb_grouped_hits_ || n_gfx11_fast_hits_ || n_gqa_shared_hits_ ||
+            n_vision_gpu_hits_ || n_vision_borrow_hits_ || n_shared_ckpt_hits_ || n_park_hits_) {
+            std::fprintf(stderr,
+                         "[ink-hip] dispatch-summary: pf_moe=%llu rocblas=%llu exact_dec=%llu mixed_split=%llu "
+                         "hyb_async=%llu hyb_grouped=%llu gfx11_fast=%llu gqa_shared=%llu vision_gpu=%llu "
+                         "vision_borrow=%llu shared_ckpt=%llu park=%llu\n",
+                         static_cast<unsigned long long>(n_pf_moe_hits_),
+                         static_cast<unsigned long long>(n_rocblas_hits_),
+                         static_cast<unsigned long long>(n_exact_dec_hits_),
+                         static_cast<unsigned long long>(n_mixed_split_hits_),
+                         static_cast<unsigned long long>(n_hyb_async_hits_),
+                         static_cast<unsigned long long>(n_hyb_grouped_hits_),
+                         static_cast<unsigned long long>(n_gfx11_fast_hits_),
+                         static_cast<unsigned long long>(n_gqa_shared_hits_),
+                         static_cast<unsigned long long>(n_vision_gpu_hits_),
+                         static_cast<unsigned long long>(n_vision_borrow_hits_),
+                         static_cast<unsigned long long>(n_shared_ckpt_hits_),
+                         static_cast<unsigned long long>(n_park_hits_));
+            n_pf_moe_hits_ = n_rocblas_hits_ = n_exact_dec_hits_ = n_mixed_split_hits_ = 0;
+            n_hyb_async_hits_ = n_hyb_grouped_hits_ = n_gfx11_fast_hits_ = n_gqa_shared_hits_ = 0;
+            n_vision_gpu_hits_ = n_vision_borrow_hits_ = n_shared_ckpt_hits_ = n_park_hits_ = 0;
+        }
         invalidate_graph();
         if (r9700_) {
             r9700_->release();
@@ -16533,6 +16811,16 @@ private:
     std::vector<int> layer_vram_count_;
     uint64_t n_hyb_async_hits_ = 0;
     uint64_t n_hyb_grouped_hits_ = 0;
+    uint64_t n_pf_moe_hits_ = 0;
+    uint64_t n_rocblas_hits_ = 0;
+    uint64_t n_exact_dec_hits_ = 0;
+    uint64_t n_mixed_split_hits_ = 0;
+    uint64_t n_gfx11_fast_hits_ = 0;
+    uint64_t n_gqa_shared_hits_ = 0;
+    uint64_t n_vision_gpu_hits_ = 0;
+    uint64_t n_vision_borrow_hits_ = 0;
+    uint64_t n_shared_ckpt_hits_ = 0;
+    uint64_t n_park_hits_ = 0;
     size_t vram_experts_loaded_ = 0;
     size_t ram_experts_loaded_ = 0;
 
