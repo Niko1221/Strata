@@ -22,6 +22,8 @@ import { fromLegacy, normalize as normalizeRoles, order as roleOrder, recommend 
 import { Btn, Dialog, ErrorNotice, Icon, Select } from './ui';
 import { DownloadReview } from './ChatDownloadReview';
 import { DownloadGuard, LoadAfterChoice } from './DownloadConfirmation';
+import { enqueueCatalogDownload, isActive as isActiveDownload, useDownloads } from '../lib/files';
+import { postWithFolderFallback } from '../lib/folder-pick';
 import { NativeProgress } from './NativeProgress';
 import { useKept } from '../lib/kept-state';
 import { ModelLogo } from './ModelLogo';
@@ -94,7 +96,9 @@ export function NativeModels({ onOtherModels, onImport }: {
 }) {
     const streaming = useStore(s => s.streaming);
     const remoteChat = useStore(s => !!s.remoteModel);
-    const native = useNative(), imageLibrary = useStore(s => s.imageModels), hardware = useStore(s => s.hardware);
+    const native = useNative(), downloads = useDownloads(), imageLibrary = useStore(s => s.imageModels), hardware = useStore(s => s.hardware);
+    const queuedCatalogIds = useMemo(() => new Set(downloads.items.filter(isActiveDownload).map(i => i.catalogId).filter((id): id is string => typeof id === 'string' && !!id)), [downloads.items]);
+    const [downloadDir, setDownloadDir] = useState<string | undefined>(undefined);
     // The choices are kept while the page is closed (Models -> Monitor -> Models used to start them over and a person lost track of what was downloading).
     const [family, setFamily] = useKept('models.family', ''), [size, setSize] = useKept('models.size', ''), [context, setContext] = useKept('models.context', DEFAULT_CONTEXT), [contextPicked, setContextPicked] = useKept('models.contextPicked', false), [vision, setVision] = useKept('models.vision', 'yes');
     const location = useLocation(), openedFor = useRef('');
@@ -194,7 +198,7 @@ export function NativeModels({ onOtherModels, onImport }: {
             comparisons.current.set(selectedSize.id, currentDraft);
         setTarget({group, version, saved: native?.installed?.models.find(s => s.model === id)});
         setFamily(group.family); setSize(id);
-        setError(''); setLoadedError(''); setOffer(null);
+        setError(''); setLoadedError(''); setOffer(null); setDownloadDir(undefined);
         return true;
     }
     function configure(version: CatalogVersion) {
@@ -202,7 +206,7 @@ export function NativeModels({ onOtherModels, onImport }: {
     }
     function closePanel() {
         comparisons.current.clear();
-        setClosing(false); setPanel(false); setOffer(null); setPlan(null);
+        setClosing(false); setPanel(false); setOffer(null); setPlan(null); setDownloadDir(undefined);
         setTarget(null);
         if (location.query.get('from') === 'chat' && location.param !== 'local-import') {
             go('chat', getState().activeSession ?? undefined);
@@ -438,7 +442,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         ...(splitValue !== 'auto' ? {layerSplit: splitValue} : {}),
         loadAfter: false, multiple: expert && multiple,
     };
-    const downloadValues = { ...values, ...(draftingChoices ? { drafting } : {}), ...((isLingSelected || (isQ4Selected && qwen4MtpReady(selectedSize?.model, undefined, selectedSize?.qwen4?.backend))) && lingMtp !== 'auto' ? (isQ4Selected && q4Dflash2Ready && lingMtp === 'dflash2' ? { drafting: 'dflash2' } : { mtp: lingMtp }) : {}), ...(q4LoopReady && q4Loop === 'on' ? { loop: 'on' } : {}), ...(q4PleOptions.length ? { ple: q4Ple } : {}), ...(isLingSelected && lingSkip === 'medium' ? { ling_skip: lingSkip } : {}), vision: selectedSize?.images && vision !== 'no' ? 'yes' : 'no', loadVision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked ? { contextChosen: true } : {}), ...(nvlinkOffered && nvlink ? { nvlink: true } : {}) };
+    const downloadValues = { ...values, ...(downloadDir ? { data_dir: downloadDir } : {}), ...(draftingChoices ? { drafting } : {}), ...((isLingSelected || (isQ4Selected && qwen4MtpReady(selectedSize?.model, undefined, selectedSize?.qwen4?.backend))) && lingMtp !== 'auto' ? (isQ4Selected && q4Dflash2Ready && lingMtp === 'dflash2' ? { drafting: 'dflash2' } : { mtp: lingMtp }) : {}), ...(q4LoopReady && q4Loop === 'on' ? { loop: 'on' } : {}), ...(q4PleOptions.length ? { ple: q4Ple } : {}), ...(isLingSelected && lingSkip === 'medium' ? { ling_skip: lingSkip } : {}), vision: selectedSize?.images && vision !== 'no' ? 'yes' : 'no', loadVision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked ? { contextChosen: true } : {}), ...(nvlinkOffered && nvlink ? { nvlink: true } : {}) };
     function openingVersion(groups: typeof families) {
         if (!native) return;
         const versions = groups.flatMap(group => group.sizes);
@@ -607,18 +611,34 @@ export function NativeModels({ onOtherModels, onImport }: {
     } }
     function downloadVersion(version: CatalogVersion) {
         const family = families.find(f => f.sizes.some(v => v.id === version.id));
-        if (family && !pending && !active && !listPending) setConfirmation({version, id: version.id, family});
+        if (family && !pending && !listPending && !queuedCatalogIds.has(version.id)) setConfirmation({version, id: version.id, family});
     }
     function trackInstall(operation: NativeJob, version: CatalogVersion) {
         const label = profileLabel(version, undefined) || versionName(version);
         setDownloadJob({ id: operation.id, version: version.id, label });
         setJobId(operation.id);
     }
-    async function downloadReviewed(version: CatalogVersion, args: object) {
+    async function downloadReviewed(version: CatalogVersion, args: Record<string, unknown>, folder?: string) {
         setConfirmation(null);
         setPendingId(version.id);
         await perform(async () => {
-            await nativeAction<NativeJob>('operations', {kind: 'install', args}, job => trackInstall(job, version));
+            const { estimatedBytes, ...installArgs } = args;
+            if (installArgs.loadAfter !== true) {
+                const familyTitle = families.find(f => f.sizes.some(v => v.id === version.id))?.title;
+                const label = [familyTitle, profileLabel(version, undefined) || versionName(version)].filter(Boolean).join(' · ');
+                await enqueueCatalogDownload({
+                    title: label,
+                    catalogId: version.id,
+                    family: version.sourceFamily,
+                    model: version.model,
+                    folder,
+                    totalBytes: typeof estimatedBytes === 'number' ? estimatedBytes : Math.round((version.download_gb || 0) * 1e9),
+                    args: installArgs,
+                });
+                pushToast('info', tr('Queued for download'), label);
+            } else {
+                await nativeAction<NativeJob>('operations', {kind: 'install', args: installArgs}, job => trackInstall(job, version));
+            }
         });
         setPendingId('');
     }
@@ -901,7 +921,27 @@ export function NativeModels({ onOtherModels, onImport }: {
             draftInventory.retry();
         });
     }
-    async function load() { if (draftBlocked || !selectedSize || !native?.available || native.error || inventoryFailed || deviceError || unavailable || listPending || pending || active || loadBusy)
+    const selectedQueued = !!selectedSize && queuedCatalogIds.has(selectedSize.id);
+    const canQueueDownload = !localApply && !convert && !getDraft && !selectedQueued;
+    async function pickDownloadFolder(nextFolder?: string) {
+        if (pending || !selectedSize) return;
+        setError('');
+        try {
+            let picked = nextFolder;
+            if (picked === undefined) {
+                const res = await postWithFolderFallback<{ path: string }>('/api/workspaces/pick');
+                if ('cancelled' in res) return;
+                if (!res.path?.trim()) throw new Error(tr('Choose a model folder.'));
+                picked = res.path.trim();
+            }
+            const def = native?.downloadDirectory || native?.installed?.data_folder;
+            setDownloadDir(picked === def ? undefined : picked);
+            setOffer(null);
+        } catch (e) {
+            setError(e instanceof Error ? e.message : String(e));
+        }
+    }
+    async function load() { if (draftBlocked || selectedQueued || !selectedSize || !native?.available || native.error || inventoryFailed || deviceError || unavailable || listPending || pending || (active && !canQueueDownload) || loadBusy)
         return;
         if (getDraft && installed) {
             setConfirmDraft({model:installed.model, revision:readiness?.revision, option:getDraft, cards:cardsGpus.join()});
@@ -939,7 +979,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         const planned = await api.post<DownloadPlan>('/api/native/plan', { ...prepareValues, reviewDownload: true });
         const latest = nativeState();
         if (currentSetup.current !== setupKey || !latest || latest.error || latest.checking || quantUnavailable(selectedSize, latest) ||
-            latest.jobs.some(j => j.state === 'running') ||
+            (reviewed?.loadAfter && latest.jobs.some(j => j.state === 'running')) ||
             (installed && !latest.installed?.models.some(m => m.model === installed.model && m.config === installed.config && m.readiness?.revision === readiness?.revision)))
             throw new Error(tr('This version changed. Refresh the model list and try again.'));
         if (!planned?.plan) throw new Error(tr('Could not check the download. Try again.'));
@@ -948,12 +988,12 @@ export function NativeModels({ onOtherModels, onImport }: {
             setPlan(planned);
             return;
         }
-        const latestFolder = latest.downloadDirectory || latest.installed?.data_folder;
-        if (latestFolder !== (native.downloadDirectory || native.installed?.data_folder))
+        const latestFolder = downloadDir || latest.downloadDirectory || latest.installed?.data_folder;
+        if (!downloadDir && latestFolder !== (native.downloadDirectory || native.installed?.data_folder))
             throw new Error(tr('The download folder changed. Review it before continuing.'));
         const amount = plannedGb(planned, null);
         if (amount === null) throw new Error(tr('Download size unavailable'));
-        const { folder, free, required, key, issue, redirected } = planStorage(planned, amount, latestFolder, latest.downloadFreeBytes);
+        const { folder, free, required, key, issue, redirected } = planStorage(planned, amount, latestFolder, downloadDir ? null : latest.downloadFreeBytes);
         if (issue) throw new Error(tr(issue));
         if (!reviewed || reviewed.planKey !== key) {
             setOffer({ key: setupKey, gb: amount, planKey: key, folder, free, required, revised: !!reviewed || redirected,
@@ -962,8 +1002,23 @@ export function NativeModels({ onOtherModels, onImport }: {
         }
         setOffer(null);
         setDrafterGb(planned.drafting?.needed ? planned.drafting.gb ?? null : null);
-        const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: { ...prepareValues, ...preflight,
-            reviewDownload: true, reviewKey: planned.review?.key, loadAfter: reviewed.loadAfter } });
+        const installArgs = { ...prepareValues, ...preflight,
+            reviewDownload: true, reviewKey: planned.review?.key, loadAfter: reviewed.loadAfter };
+        if (reviewed.loadAfter !== true) {
+            const label = [selectedFamily?.title, profileLabel(selectedSize, q4Ple) || versionName(selectedSize)].filter(Boolean).join(' · ');
+            await enqueueCatalogDownload({
+                title: label,
+                catalogId: selectedSize.id,
+                family: selectedSize.sourceFamily,
+                model: selectedSize.model,
+                folder: folder || downloadDir || latestFolder,
+                totalBytes: Math.round(amount * 1e9),
+                args: installArgs,
+            });
+            pushToast('info', tr('Queued for download'), label);
+            return;
+        }
+        const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: installArgs });
         trackInstall(result, selectedSize);
     } }); }
     /* Unload / Use in chat: a refusal (a chat is still using the model) is said here, beside the button, not far below the page. */
@@ -1037,12 +1092,27 @@ export function NativeModels({ onOtherModels, onImport }: {
        <strong>{reviewed.gb ? tr('{0} left to download', [gb(reviewed.gb, 2)]) : tr('Already on this computer')}</strong>
        {reviewed.required !== undefined && <> · {tr('Storage needed')} {gb(reviewed.required, 2)}</>}
        {reviewed.free !== undefined && <> · {tr('{0} free', [gb(reviewed.free)])}</>}
-       {reviewed.folder && <p>{tr('Download to')} <bdi>{reviewed.folder}</bdi></p>}
+       <div className="model-confirm-folder__bar">
+         {reviewed.folder && <span>{tr('Download to')} <bdi>{reviewed.folder}</bdi></span>}
+         <Btn size="sm" variant="ghost" disabled={pending} onClick={() => void pickDownloadFolder()}>{tr('Change folder')}</Btn>
+       </div>
+       {(native?.knownFolders?.length ?? 0) > 1 && <div className="chat-download-folder__presets" role="group" aria-label={tr('Known folders')}>
+         {(native?.knownFolders ?? []).map(entry => {
+           const currentTarget = downloadDir ?? (native?.downloadDirectory || native?.installed?.data_folder);
+           return <button key={entry.path} type="button" className="chat-download-folder__chip" aria-pressed={currentTarget === entry.path}
+             disabled={pending} onClick={() => void pickDownloadFolder(entry.path)}>
+             <span title={entry.path}>{entry.path}</span>
+             {entry.freeBytes !== null && <small>{tr('{0} free', [gb(entry.freeBytes / 1e9)])}</small>}
+           </button>;
+         })}
+       </div>}
        {!!reviewed.names?.length && <details><summary>{tr('File details')}</summary>
            {reviewed.names.map(name => <p key={name}><bdi>{name}</bdi></p>)}</details>}
        <LoadAfterChoice value={reviewed.loadAfter} disabled={pending || !!active}
            onChange={loadAfter => setOffer({...reviewed, loadAfter})}/>
+       {!reviewed.loadAfter && running.length > 0 && <p className="muted">{tr('Downloads in the background while your current model keeps running.')}</p>}
      </div>}
+     {selectedQueued && <p className="small muted" role="status">{tr('Already queued for download')}</p>}
      {loadedSelected && !localApply && !getDraft && <p className="small muted" role="status">{tr('Unload this model before replacing its files. Other chats can keep running.')}</p>}
      {readiness?.reason && !bypassDraft && <p className="small muted" role="status">{tr(readiness.reason)}</p>}
      {extraGb === undefined && picturesNeeded && <p className="small muted">{tr('Review the missing picture files before downloading.')}</p>}
@@ -1071,7 +1141,7 @@ export function NativeModels({ onOtherModels, onImport }: {
            {readiness?.action === 'engine' ? <Btn onClick={() => navigate('models', undefined, {view:'engines'})}>{tr('Review engine')}</Btn> :
             readiness?.action === 'locate' ? <Btn icon="folder" onClick={installed?.canRelink ? () => navigate('models','local-import',{relink:installed.model}) : onImport ?? onOtherModels}>{tr('Locate files')}</Btn> :
             runtimeConfigOnly && !getDraft ? <Btn variant="primary" icon="play" disabled={pending || listPending || savingRun || draftBlocked || loadBusy || inventoryFailed || !!native?.error || !native?.available || !!active || !selectedSize || !!selectedSize.needsNewerEngine || !!deviceError || !!unavailable || !!notOffered || lingNoEngine || q4NoEngine} onClick={() => void load()}>{actionLabel}</Btn> :
-           <DownloadGuard><Btn variant="primary" icon={directLoad ? 'play' : 'download'} disabled={pending || listPending || savingRun || draftBlocked || loadBusy || inventoryFailed || !!native?.error || !native?.available || !!active || !selectedSize || !!selectedSize.needsNewerEngine || !!deviceError || !!unavailable || !!notOffered || lingNoEngine || q4NoEngine} onClick={() => void load()}>{getDraft ? (getDraft.gb === 0 ? tr('Prepare locally') : tr('Download {0}', [getDraft.label])) : actionLabel}</Btn></DownloadGuard>}
+           <DownloadGuard><Btn variant="primary" icon={directLoad ? 'play' : 'download'} disabled={pending || listPending || savingRun || draftBlocked || loadBusy || selectedQueued || inventoryFailed || !!native?.error || !native?.available || (!!active && !canQueueDownload) || !selectedSize || !!selectedSize.needsNewerEngine || !!deviceError || !!unavailable || !!notOffered || lingNoEngine || q4NoEngine} onClick={() => void load()}>{selectedQueued ? tr('Queued') : getDraft ? (getDraft.gb === 0 ? tr('Prepare locally') : tr('Download {0}', [getDraft.label])) : actionLabel}</Btn></DownloadGuard>}
          </>}
      </div>
     </div>;
@@ -1230,7 +1300,7 @@ export function NativeModels({ onOtherModels, onImport }: {
             </section> : view === 'library' && readyIds.size > 0 ? <EngineWarning native={native} family={libraryWarningFamily ?? selectedFamily?.family} onReview={() => setView('engines')}/> : null}
             {!panel && engineUpdate}
             {view === 'discover' ? <Suspense fallback={<ModelsLoading label={tr('Loading…')}/>}><ModelDiscover native={native} families={families}
-                  pending={pendingRow} multiple={expert && multiple}
+                  pending={pendingRow} multiple={expert && multiple} queuedIds={queuedCatalogIds}
                   onLoad={row => void loadSaved(row)} onUnload={id => void loadedAction('instances/' + id + '/unload')}
                   onDownload={version => void downloadVersion(version)} onConfigure={configure} onImport={onImport ?? onOtherModels}/></Suspense> :
               <ModelLibrary native={native} families={families} activeChats={!panel && activeChats} remoteChat={remoteChat} streaming={streaming} pending={pendingRow} multiple={expert && multiple}
@@ -1295,7 +1365,7 @@ export function NativeModels({ onOtherModels, onImport }: {
             {extra.entry.saved?.runDataFolder && <p className="model-confirm-folder"><bdi>{extra.entry.saved.runDataFolder}</bdi></p>}
         </Dialog>}
         {confirmation && <DownloadReview discover offer={confirmation} onClose={() => setConfirmation(null)}
-            onInstall={args => void downloadReviewed(confirmation.version, args)}/>}
+            onInstall={(args, folder) => void downloadReviewed(confirmation.version, args as Record<string, unknown>, folder)}/>}
       </>}
   <EngineUpdateDialog open={false} onClose={() => {}}/>
   {deleting && <NativeDeleteDialog id={deleting} onClose={() => setDeleting(null)}/>}

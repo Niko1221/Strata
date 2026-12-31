@@ -30,6 +30,7 @@ type DiscoverProps = {
   families: CatalogModel[];
   pending: string;
   multiple: boolean;
+  queuedIds?: ReadonlySet<string>;
   onLoad: (entry: LibraryEntry) => void;
   onUnload: (id: string) => void;
   onDownload: (version: CatalogVersion) => void;
@@ -37,7 +38,7 @@ type DiscoverProps = {
   onImport?: () => void;
 };
 
-export function ModelDiscover({ native, families, pending, multiple, onLoad, onUnload, onDownload, onConfigure, onImport }: DiscoverProps) {
+export function ModelDiscover({ native, families, pending, multiple, queuedIds, onLoad, onUnload, onDownload, onConfigure, onImport }: DiscoverProps) {
   const search = useRef<HTMLInputElement>(null);
   const resultsId = useId();
   const root = useModelScroll<HTMLElement>('discover');
@@ -92,9 +93,11 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
     const amount = size ? formatGb(size).replace(' GB', '\u00a0GB') : null;
     const matches = active && (active.model === version.id ||
       (!version.custom && active.family === version.sourceFamily && active.model === version.model));
+    const isQueued = !!queuedIds?.has(version.id);
     const progress = instance && (pending === 'unload:' + instance.id || instance.status === 'unloading') ? tr('Unloading…') :
       instance && pending === 'default:' + instance.id ? tr('Updating…') :
       matches && active.kind === 'install' ? tr('Downloading…') :
+      isQueued ? tr('Queued') :
       (matches && active.kind === 'load') || instance?.status === 'loading' ? tr('Loading…') :
       pending === version.id ? (transfer ? tr('Checking…') : tr('Loading…')) : null;
     const label = action === 'unload' ? tr('Unload') : action === 'load' ? tr('Load') :
@@ -102,6 +105,7 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
       action === 'download' ? (amount ? tr('Download · {0}', [amount]) : tr('Review download')) :
       action === 'unsupported' ? tr('Review GPU settings') : tr(modelActionText(action));
     const blocked = instance ? inUse(instance) : action === 'load' && !multiple && working;
+    const transferBlocked = isQueued || !native.available || !!pending || (matches && active?.kind === 'install');
     const status = instance?.status === 'ready' ? tr(instanceReady(instance) ? 'Running' : 'Status unavailable') : action === 'load' ? tr(version.custom ? 'Local files' : 'Downloaded') :
       instance ? null :
       saved ? tr('Needs attention') : version.files_on_disk ? tr('On disk') : null;
@@ -112,7 +116,7 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
       <div className="model-discover__buttons">
         <Btn className="model-discover__action" size="sm" variant={recommended && action === 'load' ? 'primary' : 'secondary'}
           icon={progress ? 'clock' : action === 'load' ? 'play' : transfer ? 'download' : undefined}
-          aria-busy={!!progress} disabled={busy || blocked}
+          aria-busy={!!progress} disabled={transfer ? transferBlocked : (busy || blocked)}
           aria-description={blocked ? tr('Finish or cancel this model’s requests first.') : undefined}
           aria-label={[progress ?? label, name].join(' · ')}
           onClick={() => {

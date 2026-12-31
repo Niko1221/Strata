@@ -102,6 +102,7 @@ import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
 import { createUpdateReview, updateBusy } from './update-review.mjs';
 import { createDownloads } from './downloads.mjs';
+import { createCatalogDownloadQueue } from './catalog-download-queue.mjs';
 import { nativeUnloadPlan, sameInstances, instancesChanged } from './storage-check.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
 import { systemLocale } from './region.mjs';
@@ -293,7 +294,9 @@ if (control) {
   };
 }
 const fileDownloads=createDownloads({control});
-const native=createNativeControl({control,apiKey:()=>store.get().serving?.apiKey??null,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>hub.send('native',value)});
+let catalogDownloads=null;
+const native=createNativeControl({control,apiKey:()=>store.get().serving?.apiKey??null,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>{catalogDownloads?.syncFromNative();hub.send('native',value);}});
+catalogDownloads=createCatalogDownloadQueue({directory:store.DATA_DIR,native,log:msg=>{try{console.log(msg);}catch{}}});
 const engineLibrary = createEngineLibrary({ control, native, otherWork: () =>
   agent.runningTurns().length > 0 || serving.state().requests.some(r => ['queued', 'generating'].includes(r.state)) });
 /* The Harness is a component of its own (STRATA_HARNESS_DIR). When it is missing the chat goes the direct way and says so, never to another model. */
@@ -1795,6 +1798,9 @@ async function api(req, res, path, method, url) {
     // path is not a public shortcut around the download confirmation.
     if (body.kind === 'prepare-load' || (body.kind === 'update-engine' && body.args?.stageEngine))
       return error(res,409,'Review this action in Models first.');
+    if (body.kind === 'install' && body.args?.backgroundQueue !== true &&
+        catalogDownloads?.hasActiveFor(body.args?.catalogId, body.args?.family, body.args?.model))
+      return error(res,409,'This model is already in the download queue.');
     if (body.kind === 'install' && body.args?.loadAfter && !body.args?.moveOnly &&
         !body.args?.chatDownload && !body.args?.reviewDownload)
       return error(res,409,'Review the download before choosing Load when finished.');
@@ -1832,13 +1838,19 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/files/verify'&&method==='POST')return json(res,202,fileDownloads.startVerify((await readBody(req)).path));
   if(path.startsWith('/api/native/files/verify/')&&method==='GET')return json(res,200,fileDownloads.verifyStatus(decodeURIComponent(path.slice('/api/native/files/verify/'.length))));
   if(path.startsWith('/api/native/files/verify/')&&method==='DELETE')return json(res,200,fileDownloads.cancelVerify(decodeURIComponent(path.slice('/api/native/files/verify/'.length))));
-  if(path==='/api/native/downloads'&&method==='GET')return json(res,200,await fileDownloads.list());
+  if(path==='/api/native/downloads'&&method==='GET'){
+   let base={items:[],active:0,worker:false};
+   try{base=await fileDownloads.list();}catch(err){if(!catalogDownloads?.list().length)throw err;}
+   const cat=catalogDownloads?.list()??[];
+   const activeCat=cat.filter(i=>['queued','running','verifying'].includes(i.state)).length;
+   return json(res,200,{items:[...cat,...(Array.isArray(base.items)?base.items:[])],active:(Number(base.active)||0)+activeCat,worker:Boolean(base.worker||activeCat>0)});}
+  if(path==='/api/native/downloads/catalog'&&method==='POST')return json(res,202,{item:catalogDownloads.enqueue(await readBody(req))});
   if(path==='/api/native/downloads'&&method==='POST')return json(res,202,{item:await fileDownloads.add(await readBody(req))});
-  if(path==='/api/native/downloads/clear'&&method==='POST')return json(res,200,await fileDownloads.clear());
+  if(path==='/api/native/downloads/clear'&&method==='POST'){catalogDownloads?.clear();try{return json(res,200,await fileDownloads.clear());}catch{return json(res,200,{ok:true});}}
   {const match=/^\/api\/native\/downloads\/([\w.-]+)\/locate$/.exec(path);
    if(match&&method==='POST')return json(res,200,await fileDownloads.locate(match[1],await readBody(req)));}
   {const m=/^\/api\/native\/downloads\/([\w.-]+)\/(pause|resume|cancel|source)$/.exec(path);
-   if(m&&method==='POST'){const body=await readBody(req).catch(()=>({}));return json(res,200,{item:await fileDownloads[m[2]](m[1],m[2]==='source'?body?.source:body?.discard===true)});}}
+   if(m&&method==='POST'){const body=await readBody(req).catch(()=>({}));if(m[1].startsWith('catdl-')){if(m[2]==='source')return error(res,400,'Change source in Settings → Local models.');return json(res,200,{item:await catalogDownloads[m[2]](m[1])});}return json(res,200,{item:await fileDownloads[m[2]](m[1],m[2]==='source'?body?.source:body?.discard===true)});}}
   if(path==='/api/native/benchmark'&&method==='GET')return json(res,200,native.benchmarkReport());
   if(path==='/api/native/benchmark/status'&&method==='GET')return json(res,200,{rendererAvailable:!!findCardsBinary()});
   if(path==='/api/native/benchmark/render'&&method==='POST'){
@@ -3503,6 +3515,7 @@ const shutdown = async () => {
   await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
   server.closeAllConnections?.();
   await engineLibrary.close();
+  catalogDownloads?.close();
   await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.closeRuntime(true),visualBrowser.close()]);
   await lifecycle.close();
   await agent.close();
