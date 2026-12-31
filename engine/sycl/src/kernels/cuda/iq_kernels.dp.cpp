@@ -61,6 +61,9 @@
 #include <cmath>
 
 namespace strata::kernels {
+bool esimd_iq_grouped(int ty, bool is_down, unsigned groups, void* stream, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                      const int32_t* n_groups, const int32_t* ent, const void* xq, int64_t n_embd, int64_t n_ff, int64_t gu_row, int64_t d_row,
+                      int64_t up_off, int64_t down_off, float* out0, float* out1);
 bool b70_esimd_moe_dispatch(int ty, int ln, bool is_down, unsigned groups, void* stream,
                             const unsigned long long* grp_ptr, const int32_t* grp_start,
                             const int32_t* n_groups, const int32_t* ent_idx, const void* xq,
@@ -6569,6 +6572,20 @@ __dpct_inline__ void native_down_kernel_fast(
     }
 }
 
+// STRATA_IQ_ESIMD: the ESIMD / DPAS kernels for IQ2_XXS, IQ2_XS, IQ3_XXS and IQ2_S experts (b70_xmx_esimd.dp.cpp), bitwise equal
+// to the kernels here.  Unset, they are on for the Xe2 GPU in Lunar Lake (Arc 140V / 130V) with a 2048-wide model, where they were measured.
+int g_iq_esimd_force = -1;   // native_grouped_parity --iq-esimd
+bool iq_esimd_on(const sycl::device& dev) {
+    static const int env = [] { const char* e = std::getenv("STRATA_IQ_ESIMD"); return e != nullptr && e[0] != '\0' ? (int) env_on("STRATA_IQ_ESIMD") : -1; }();
+    static const bool lunar = [&] {
+        return strata::core::kCompiledGeometry.n_embd != 2560 && dev.has(sycl::aspect::ext_oneapi_is_integrated_gpu) &&
+               strata::intel_gpu_gen(dev) == strata::IntelGpuGen::Battlemage && !strata::intel_gpu_xe3(dev);
+    }();
+    static const bool xmx = dev.has(sycl::aspect::ext_intel_matrix);
+    const int want = g_iq_esimd_force >= 0 ? g_iq_esimd_force : env;
+    return xmx && (want >= 0 ? want != 0 : lunar);
+}
+
 // STRATA_IQ_DECODE_FAST=1 takes the IqFast kernels for the formats in STRATA_IQ_DECODE_FAST_FMTS (ggml type ids,
 // comma separated; default all of them: 16, 17, 18, 21, 22 gate/up and 20, 42 down).  Read once, at the first
 // expert call, as the other switches; the parity test overrides it with native_expert_set_iq_decode_fast.
@@ -7350,6 +7367,10 @@ void launch_gu(dpct::dim3 grid, dpct::queue_ptr s,
                const int32_t *n_groups, const int32_t *ent_tok,
                const block_q8_1 *X, const NativeExpertLayout &L, float *gate,
                float *up, bool bounded = false) {
+    if (!g_old_kernels && !g_split_multi && gu_lanes() == 8 && iq_esimd_on(s->get_device()) &&
+        esimd_iq_grouped(TG, false, grid.y, static_cast<void*>(s), grp_ptr, grp_start, n_groups, ent_tok, X, L.n_embd, L.n_ff, L.gu_row, L.d_row,
+                         L.up_off, L.down_off, gate, up))
+        return;   // STRATA_IQ_ESIMD
     if (!g_old_kernels && !g_split_multi && gu_lanes() == 8 &&
         launch_gu_fast<TG, 8>(grid.y, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up))
         return;   // STRATA_IQ_DECODE_FAST=1
@@ -7429,6 +7450,10 @@ void launch_down(dpct::dim3 grid, dpct::queue_ptr s,
                  const int32_t *n_groups, const int32_t *ent_dst,
                  const block_q8_1 *hq, const NativeExpertLayout &L,
                  float *out) {
+    if (!g_old_kernels && !g_split_multi && L.tail_off == 0 && L.n_ff == 512 && iq_esimd_on(s->get_device()) &&
+        esimd_iq_grouped(TD, true, grid.y, static_cast<void*>(s), grp_ptr, grp_start, n_groups, ent_dst, hq, L.n_embd, L.n_ff, L.gu_row, L.d_row,
+                         L.up_off, L.down_off, out, nullptr))
+        return;   // STRATA_IQ_ESIMD: at 512 inputs (2 blocks) 8 and 16 lanes add in the same order
     if (!g_old_kernels && !g_split_multi && down_lanes() == 8 &&
         launch_down_fast<TD, 8>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out))
         return;   // STRATA_IQ_DECODE_FAST=1
@@ -7463,6 +7488,7 @@ void native_expert_set_kqp_b70(int mode) { g_kqp_b70_force = mode; }
 void b70_set_xmx_moe_override(int mode) { b70_moe_xmx::g_xmx_moe_override = mode; }
 // native_grouped_parity --iq: the STRATA_IQ_DECODE_FAST kernels on (1) or off (0) whatever the environment says, -1 the environment's
 void native_expert_set_iq_decode_fast(int on) { g_iq_fast_force = on; }
+void native_expert_set_iq_esimd(int on) { g_iq_esimd_force = on; }   // the same for STRATA_IQ_ESIMD
 bool iq_old_kernels() { return g_old_kernels; }
 
 // APR (prism.hadamard): see iq_kernels.hpp.  A block that is not a power of two in [2, 1024] dividing the row width exits with a

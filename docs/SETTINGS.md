@@ -507,6 +507,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_IQ512_FUSED_MAX` | number | CPU | - |
 | `STRATA_IQ_DECODE_FAST` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_IQ_DECODE_FAST_FMTS` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_IQ_ESIMD` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_IQ_NVFP4_FAST_UNPACK` | text | NVIDIA and AMD | - |
 | `STRATA_IQ_NVFP4_FUSED_GUD` | text | NVIDIA and AMD | - |
 | `STRATA_IQ_STAGE_GRID` | on / off | NVIDIA and AMD, Intel Arc | [GYRO.md](GYRO.md), [release-notes-0.2.2.md](release-notes-0.2.2.md), [README.md](bench-results/2026-10-04-community-rx-6800-windows/README.md) |

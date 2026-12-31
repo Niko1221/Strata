@@ -713,6 +713,7 @@ Every optimization switch below is **off by default** so existing single-card an
 | `STRATA_SYCL_IQ2_XXS_I8=1` | off | Experimental fused ESIMD INT8 DPAS prompt expert gate/up path for `IQ2_XXS` |
 | `STRATA_MMVQ_KREG=1` | off | Register-cached activation tiles in dense `native_mmvq` projections |
 | `STRATA_IQ_DECODE_FAST=1` | off | Bitwise-equal packed lookup/sign IQ table decode in grouped expert decode (`STRATA_IQ_DECODE_FAST_FMTS` filters GGUF types) |
+| `STRATA_IQ_ESIMD=0` | on for the Xe2 GPU in Lunar Lake (Arc 140V / 130V) with a 2048-wide model; off elsewhere, `=1` turns it on | Bitwise-equal ESIMD / DPAS kernels for grouped experts in IQ2_XXS, IQ2_XS, IQ3_XXS and IQ2_S |
 | `STRATA_BATCH_QSA_ATTN=1` | off | Batched multi-query QSA decode attention across verify-window rows |
 | `STRATA_QSA_TOPK_SCAN=1` | off | Parallel sub-group scan QSA top-k cell selection in decode verify windows |
 | `STRATA_QSA_SCORES_TRANSPOSED=1` | off | Transposed indexer block-score layout in QSA decode verify windows (`STRATA_ATTN_MERGE_ACTIVE=1` merges only active chunks) |
