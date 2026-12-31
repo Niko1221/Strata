@@ -368,7 +368,9 @@ void qwen4_xe2_w4_stream_get_counts(uint64_t& layer_hits, uint64_t& vram_hits,
 }
 
 bool qwen4_xe2_w4_stream_enabled(void* stream) noexcept {
-    return is_bmg_stream(stream) && env_flag("STRATA_B70_W4_STREAM", true);
+    // Scoped opt-in (STRATA_B70_W4_STREAM=1): requires uniform supported quant layers (no Q2_K/Q3_K)
+    // and --stream-experts host-USM mirror. Keep default-OFF until Q2_K/Q3_K support & B580 ABBA win.
+    return is_bmg_stream(stream) && env_flag("STRATA_B70_W4_STREAM", false);
 }
 
 bool qwen4_xe2_w4_prewarm_stream(int n_layers, int n_expert, int top_k, int n_embd, int n_ff, int max_t,

@@ -179,7 +179,11 @@ struct DeviceW4Moep {
     size_t d_state_bytes = 0;
     uint32_t* d_route_state = nullptr;
     size_t d_route_state_bytes = 0;
+    static constexpr int kExpRing = 64;
     Moe3Expert* d_experts = nullptr;
+    Moe3Expert* h_experts_ring = nullptr;
+    uint32_t* h_gave_up = nullptr;
+    int exp_ring_idx = 0;
     int d_experts_cap = 0;
     MoepLayer* d_layer = nullptr;
     int32_t* d_count = nullptr;
@@ -192,6 +196,8 @@ struct DeviceW4Moep {
                 if (d_state) sycl::free(d_state, *own_q);
                 if (d_route_state) sycl::free(d_route_state, *own_q);
                 if (d_experts) sycl::free(d_experts, *own_q);
+                if (h_experts_ring) sycl::free(h_experts_ring, *own_q);
+                if (h_gave_up) sycl::free(h_gave_up, *own_q);
                 if (d_layer) sycl::free(d_layer, *own_q);
                 if (d_count) sycl::free(d_count, *own_q);
             } catch (...) {}
@@ -202,20 +208,13 @@ struct DeviceW4Moep {
         d_work = nullptr; d_work_bytes = 0;
         d_state = nullptr; d_state_bytes = 0;
         d_route_state = nullptr; d_route_state_bytes = 0;
-        d_experts = nullptr; d_experts_cap = 0;
+        d_experts = nullptr; h_experts_ring = nullptr; h_gave_up = nullptr; exp_ring_idx = 0; d_experts_cap = 0;
         d_layer = nullptr; d_count = nullptr;
         cap_m = cap_e = cap_top = cap_d = cap_h = 0;
     }
 
     uint32_t read_gave_up() noexcept {
-        if (!own_q || !d_state) return 0u;
-        try {
-            uint32_t val = 0u;
-            own_q->memcpy(&val, d_state + kMoepGaveUp, sizeof(uint32_t)).wait();
-            return val;
-        } catch (...) {
-            return 0u;
-        }
+        return h_gave_up ? h_gave_up[0] : 0u;
     }
 };
 
@@ -247,11 +246,16 @@ Act act_of_qt(int qt) noexcept {
 }
 
 void add_shared_gated_f32(sycl::queue& q, float* out_bo, const float* shared_out, const float* shared_gate,
-                          int T, int D) {
-    if (!shared_out) return;
-    const size_t total = static_cast<size_t>(T) * static_cast<size_t>(D);
+                          const uint32_t* d_state, uint32_t* h_gave_up, int T, int D) {
+    if (!shared_out && !h_gave_up) return;
+    const size_t total = shared_out ? static_cast<size_t>(T) * static_cast<size_t>(D) : size_t{1};
     q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
         const size_t i = idx[0];
+        if (i == 0 && d_state != nullptr && h_gave_up != nullptr) {
+            const uint32_t gu = d_state[kMoepGaveUp];
+            if (gu != 0u) h_gave_up[0] += gu;
+        }
+        if (shared_out == nullptr) return;
         const int t = static_cast<int>(i / static_cast<size_t>(D));
         float s = shared_out[i];
         if (shared_gate != nullptr) {
@@ -267,8 +271,10 @@ bool dispatch_moep_pair(sycl::queue& q, const MoepShape& z, const DeviceW4Moep& 
                         const float* mixed_x, float* out_bo, const uint8_t* tbl_gu, const uint8_t* tbl_d) {
     const MoepLayer host_layer = moep_layer<F, FD>(
         z, st.d_experts, mixed_x, st.d_plan, st.d_work, st.d_state, out_bo, tbl_gu, tbl_d, 0.0f);
-    q.memcpy(st.d_layer, &host_layer, sizeof(MoepLayer));
-    prompt_moe<F, FD>(q, st.d_layer);
+    MoepLayer* d_layer = st.d_layer;
+    // Capture MoepLayer (256 B) by value so async submission never reads a destroyed host stack variable.
+    q.single_task([=]() { *d_layer = host_layer; });
+    prompt_moe<F, FD>(q, d_layer);
     return true;
 }
 
@@ -292,7 +298,9 @@ void qwen4_xe2_w4_moep_get_counts(uint64_t& hits, uint64_t& gave_up) noexcept {
 }
 
 bool qwen4_xe2_w4_moep_enabled(void* stream) noexcept {
-    return is_bmg_stream(stream) && env_flag("STRATA_B70_W4_MOEP", true);
+    // Arc Pro B70 ABBA (Q4_K_S 2K PP): #11972 packed BMG INT8 XMX prompt path beats W4_MOEP by +4.9%
+    // (5607.9 vs 5345.3 tok/s, -4.68% regression with W4_MOEP=1). Keep opt-in only via STRATA_B70_W4_MOEP=1.
+    return is_bmg_stream(stream) && env_flag("STRATA_B70_W4_MOEP", false);
 }
 
 bool qwen4_xe2_w4_moep_pair_supported(int gu_type, int d_type) noexcept {
@@ -347,7 +355,8 @@ bool qwen4_xe2_w4_try_prompt_moe(int gu_type, int d_type, const uint8_t* const* 
         const size_t need_rstate = moep_route_state_bytes(alloc_m);
 
         const bool need_grow = !st.d_plan || !st.d_work || !st.d_state || !st.d_route_state ||
-                               !st.d_layer || !st.d_count || st.d_experts_cap < n_expert ||
+                               !st.d_layer || !st.d_count || !st.h_experts_ring || !st.h_gave_up ||
+                               st.d_experts_cap < n_expert ||
                                st.d_plan_bytes < need_plan || st.d_work_bytes < need_work ||
                                st.d_state_bytes < need_state || st.d_route_state_bytes < need_rstate;
         if (need_grow) {
@@ -365,12 +374,14 @@ bool qwen4_xe2_w4_try_prompt_moe(int gu_type, int d_type, const uint8_t* const* 
             q->wait();
             if (st.d_plan) { sycl::free(st.d_plan, *st.own_q); st.d_plan = nullptr; }
             if (st.d_work) { sycl::free(st.d_work, *st.own_q); st.d_work = nullptr; }
-            if (st.d_state) {
-                g_w4_moep_gave_up.fetch_add(st.read_gave_up(), std::memory_order_relaxed);
-                sycl::free(st.d_state, *st.own_q); st.d_state = nullptr;
-            }
+            if (st.d_state) { sycl::free(st.d_state, *st.own_q); st.d_state = nullptr; }
             if (st.d_route_state) { sycl::free(st.d_route_state, *st.own_q); st.d_route_state = nullptr; }
             if (st.d_experts) { sycl::free(st.d_experts, *st.own_q); st.d_experts = nullptr; }
+            if (st.h_experts_ring) { sycl::free(st.h_experts_ring, *st.own_q); st.h_experts_ring = nullptr; }
+            if (st.h_gave_up) {
+                g_w4_moep_gave_up.fetch_add(st.h_gave_up[0], std::memory_order_relaxed);
+                sycl::free(st.h_gave_up, *st.own_q); st.h_gave_up = nullptr;
+            }
             if (st.d_layer) { sycl::free(st.d_layer, *st.own_q); st.d_layer = nullptr; }
             if (st.d_count) { sycl::free(st.d_count, *st.own_q); st.d_count = nullptr; }
 
@@ -379,18 +390,23 @@ bool qwen4_xe2_w4_try_prompt_moe(int gu_type, int d_type, const uint8_t* const* 
             st.d_state = sycl::aligned_alloc_device<uint32_t>(64, need_state / 4, *st.own_q);
             st.d_route_state = sycl::aligned_alloc_device<uint32_t>(64, need_rstate / 4, *st.own_q);
             st.d_experts = sycl::aligned_alloc_device<Moe3Expert>(64, static_cast<size_t>(n_expert), *st.own_q);
+            st.h_experts_ring = sycl::malloc_host<Moe3Expert>(
+                static_cast<size_t>(DeviceW4Moep::kExpRing) * static_cast<size_t>(n_expert), *st.own_q);
+            st.h_gave_up = sycl::malloc_host<uint32_t>(1, *st.own_q);
             st.d_layer = sycl::aligned_alloc_device<MoepLayer>(64, 1, *st.own_q);
             st.d_count = sycl::aligned_alloc_device<int32_t>(64, 1, *st.own_q);
             if (!st.d_plan || !st.d_work || !st.d_state || !st.d_route_state ||
-                !st.d_experts || !st.d_layer || !st.d_count) {
+                !st.d_experts || !st.h_experts_ring || !st.h_gave_up || !st.d_layer || !st.d_count) {
                 st.release();
                 return false;
             }
+            st.h_gave_up[0] = 0u;
             st.d_plan_bytes = need_plan;
             st.d_work_bytes = need_work;
             st.d_state_bytes = need_state;
             st.d_route_state_bytes = need_rstate;
             st.d_experts_cap = n_expert;
+            st.exp_ring_idx = 0;
             st.cap_m = alloc_m;
             st.cap_e = n_expert;
             st.cap_top = top_k;
@@ -406,7 +422,14 @@ bool qwen4_xe2_w4_try_prompt_moe(int gu_type, int d_type, const uint8_t* const* 
         if ((gu_type == kQtIQ2XS || gu_type == kQtIQ3XXS || gu_type == kQtIQ3S) && !tbl_gu) return false;
         if ((d_type == kQtIQ2XS || d_type == kQtIQ3XXS || d_type == kQtIQ3S) && !tbl_d) return false;
 
-        q->memcpy(st.d_experts, hexp.data(), static_cast<size_t>(n_expert) * sizeof(Moe3Expert));
+        // Copy expert pointers via persistent host-USM ring (safe for async multi-layer enqueue, zero stack UAF).
+        Moe3Expert* h_slot = st.h_experts_ring +
+                             static_cast<size_t>(st.exp_ring_idx) * static_cast<size_t>(st.d_experts_cap);
+        st.exp_ring_idx = (st.exp_ring_idx + 1) % DeviceW4Moep::kExpRing;
+        std::memcpy(h_slot, hexp.data(), static_cast<size_t>(n_expert) * sizeof(Moe3Expert));
+        q->memcpy(st.d_experts, h_slot, static_cast<size_t>(n_expert) * sizeof(Moe3Expert));
+        q->memset(st.d_route_state, 0, moep_route_state_bytes(T));
+        q->memset(st.d_state, 0, moep_state_bytes(z));
 
         MoepRoute rt{};
         rt.logits = const_cast<float*>(router_logits);
@@ -450,7 +473,7 @@ bool qwen4_xe2_w4_try_prompt_moe(int gu_type, int d_type, const uint8_t* const* 
             launched = dispatch_moep_pair<RawIQ3_S, RawIQ4_NL_Q4>(*q, z, st, mixed_x, out_bo, tbl_gu, tbl_d);
 
         if (!launched) return false;
-        add_shared_gated_f32(*q, out_bo, shared_out, shared_gate, T, n_embd);
+        add_shared_gated_f32(*q, out_bo, shared_out, shared_gate, st.d_state, st.h_gave_up, T, n_embd);
 
         const uint64_t n_hits = g_w4_moep_hits.fetch_add(1, std::memory_order_relaxed);
         if (n_hits == 0) {

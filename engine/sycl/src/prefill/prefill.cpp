@@ -6427,7 +6427,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 for (int e : nonres_exps) {
                                     if (retained(e) || ahead.packed[e]) continue;
                                     const size_t size = lay.blob_bytes(l, e);
-                                    auto* target = ahead.small || ahead.wide ? m.q4s_stage.reserve(size) : nullptr;
+                                    auto* target = ahead.short_chunk || ahead.wide ? m.q4s_stage.reserve(size) : nullptr;
                                     jobs.push_back({nullptr, size, m.src, int(l), e, nullptr, target, m.q4s_stage.enabled});
                                 }
                                 if (!jobs.empty()) {
@@ -6582,10 +6582,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             }
 
 #ifdef STRATA_Q4_LITE
-                            if (local && (ahead.small || ahead.wide)) {
+                            if (local && (ahead.short_chunk || ahead.wide)) {
                                 if (scratch_free) m.copy->ext_oneapi_submit_barrier({*scratch_free});
                                 batches.upload(m, lay, int(l), ahead, nonres_exps, batch_cap);
-                                if (ahead.small && batches.complete && l + 1 < LE) {
+                                if (ahead.short_chunk && batches.complete && l + 1 < LE) {
                                     // All current inputs are queued. Only the next layer can
                                     // touch the host stager from here until next_layer.get().
                                     if (early.st) { early.st->finish(); early.st = nullptr; }

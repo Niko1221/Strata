@@ -870,11 +870,9 @@ void Verifier::prepare_q4s_hc(size_t spare_bytes) {
 
 #ifdef STRATA_Q4_LITE
 void Verifier::pack_qwen4_greedy_head(size_t reserve_bytes) {
-    // Honor explicit bitplane, Wave-4 head force, or opt-out env flags.
-    const char* w4_env = std::getenv("STRATA_B70_W4_HEAD");
-    const bool w4_explicit_on = w4_env && w4_env[0] != '\0' && w4_env[0] != '0';
+    // Honor explicit bitplane, Wave-4 head (faster on >=20 GiB B70/B60 by +3-4% ABBA), or opt-out env flags.
     const char* gh_env = std::getenv("STRATA_QWEN4_BMG_GREEDY_HEAD");
-    if (w4_explicit_on || (gh_env && gh_env[0] == '0')) return;
+    if (gh_env && gh_env[0] == '0') return;
     if (std::getenv("STRATA_B70_VHEAD") || std::getenv("STRATA_B70_VHEAD_Q6") || vhead_bp_ ||
         std::getenv("STRATA_LOGITS_DUMP") || std::getenv("STRATA_DBG_NAN")) return;
     if (greedy_head_ || !cs_ || !cs_->is_in_order() || !all_resident_ ||
@@ -882,6 +880,9 @@ void Verifier::pack_qwen4_greedy_head(size_t reserve_bytes) {
         !strata::kqp_b70::enabled(cs_->get_device()) || !qwen4_bmg::verify(cs_->get_device()) || !head_ || !head_->loaded() || head_->type() != 14 || !g_ ||
         g_->n_embd != 2048 || n_vocab_ != kernels::qwen4_greedy::vocab ||
         !kernels::native_q6_k_is_planar(head_->weights()))
+        return;
+    // Skip duplicate 242.6 MiB allocation when Wave-4 fused LM head is already active on this queue.
+    if (kernels::qwen4_xe2_w4_head_ready(head_->type(), head_->weights(), (int) n_vocab_, (int) g_->n_embd, 1, cs_))
         return;
     constexpr size_t bytes = kernels::qwen4_greedy::bytes;
     const size_t free_b = device_free_bytes();
@@ -3580,6 +3581,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
         };
         bool w3_moe_done = false;
+#ifdef STRATA_Q4_LITE
+        const bool w4_stream_on = !ar_on() && w4_stream_active_ && !batch_rec_ && !ep_on() && !remote_opt_ &&
+                                  !step_hook_ && !always_publish_ && !expert_usage_counts_d_ && g_route_prior() <= 0.0f &&
+                                  qwen4_xe2_w4_stream_ready(cs);
+#endif
         const bool wait_sh_join = sh_stream_on() && !merge_down_env && !prof_on_ && !g_stepped &&
                                   sh_cs_ != &dpct::get_in_order_queue() && ev_fork_ != nullptr &&
                                   ev_join_ != nullptr;

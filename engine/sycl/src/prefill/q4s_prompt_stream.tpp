@@ -22,7 +22,7 @@ struct Q4sPrefetch {
     std::array<bool, max_experts> initial{};
     std::unique_ptr<StagerDone> pending;
     std::vector<std::pair<int, int>> speculative;
-    bool small = false, wide = false;
+    bool short_chunk = false, wide = false;
     int layer = -1;
     int staged = 0;
 
@@ -30,15 +30,15 @@ struct Q4sPrefetch {
     void start(M& m, const Layout& lay, int l, int64_t tokens, bool stream_all) {
         layer = l;
         auto& state = m.q4s_stage;
-        small = state.enabled && state.slots.active() && tokens >= 512 && tokens <= 2048;
+        short_chunk = state.enabled && state.slots.active() && tokens >= 512 && tokens <= 2048;
         wide = state.enabled && tokens >= 3072 && tokens <= 4096 && m.T == 4096;
         const bool legacy = !state.enabled && m.q4s_tail && tokens >= 512 && tokens <= 2048;
-        if ((!small && !wide && !legacy) || l < 0 || l >= m.g->n_layers || stream_all || !lay.sk || !is_q4s_layer(lay, l) ||
+        if ((!short_chunk && !wide && !legacy) || l < 0 || l >= m.g->n_layers || stream_all || !lay.sk || !is_q4s_layer(lay, l) ||
             m.pp || m.f16_io || !m.cache || !m.host_res || !m.src || !m.stager ||
             !m.cs->is_in_order() || !m.copy || !m.copy->is_in_order() ||
             !strata::is_copy_engine_queue(m.copy) || strata::direct_l0_copy_active() ||
             !qwen4_bmg::partial_q4s()) {
-            small = wide = false;
+            short_chunk = wide = false;
             return;
         }
         if (m.q4s_recent.size() != size_t(m.g->n_layers)) m.q4s_recent.resize(m.g->n_layers);
@@ -49,18 +49,18 @@ struct Q4sPrefetch {
             m.copy->ext_oneapi_submit_barrier({*state.stage_read});
             state.stage_read.reset();
         }
-        if (wide || small) state.next(l, *m.copy);
+        if (wide || short_chunk) state.next(l, *m.copy);
         const size_t base = size_t(l) * max_experts;
         const size_t pitch = wide ? size_t(MAXBLOB()) : m.q4s_pitch;
         std::array<int, max_experts> ids;
         int count = 0;
         for (int e = 0; e < max_experts; ++e) {
             if (m.host_res[base + e] >= 0 || (!m.q4s_saved.empty() && m.q4s_saved[base + e] >= 0)) {
-                if (small) state.slots.release(l, e);
+                if (short_chunk) state.slots.release(l, e);
                 continue;
             }
             if (!(*recent)[e] || size_t(lay.blob_bytes(l, e)) > pitch) continue;
-            if (small) {
+            if (short_chunk) {
                 if (auto* slot = state.slots.find(l, e)) {
                     weight[e] = slot;
                     initial[e] = true;
@@ -70,23 +70,23 @@ struct Q4sPrefetch {
             ids[count++] = e;
         }
         const int limit = wide ? std::min(stage_slots(), wide_limit) :
-                          tokens <= 768 ? 24 : small ? ahead_limit : int(q4s_lookahead);
+                          tokens <= 768 ? 24 : short_chunk ? ahead_limit : int(q4s_lookahead);
         int n = std::min({count, limit, m.stager->kRing});
         if (!n) return;
-        const int extra = small ? pack_only : 0;
+        const int extra = short_chunk ? pack_only : 0;
         std::partial_sort(ids.begin(), ids.begin() + std::min(count, n + extra), ids.begin() + count, [&](int a, int b) {
             return (*recent)[a] != (*recent)[b] ? (*recent)[a] > (*recent)[b] : a < b;
         });
         std::array<uint8_t*, max_experts> targets{};
         q4s_prompt::Region bank;
-        if (small) bank = state.slots.bank(l);
+        if (short_chunk) bank = state.slots.bank(l);
         for (int j = 0; j < n; ++j) {
             const int e = ids[j];
             if (wide) {
                 targets[j] = m.stage_dev[j];
                 m.pp_tracker.note_stg_slot(j);
                 ++staged;
-            } else if (small) {
+            } else if (short_chunk) {
                 const size_t size = lay.blob_bytes(l, e);
                 // The most popular experts frequently move into the decode
                 // cache. Keep the secondary cache for the next ranks.
@@ -117,7 +117,7 @@ struct Q4sPrefetch {
             const auto* src = m.stager->wait(j);
             size_t bytes = m.stager->jobs[j].bytes;
             int end = j + 1;
-            while (small && end < n && end < j + max_merge && m.stager->jobs[j].target) {
+            while (short_chunk && end < n && end < j + max_merge && m.stager->jobs[j].target) {
                 const auto& next = m.stager->jobs[end];
                 if (next.target != src + bytes || targets[end] != targets[j] + bytes) break;
                 m.stager->wait(end++);
@@ -125,10 +125,10 @@ struct Q4sPrefetch {
             }
             last = m.copy->memcpy(targets[j], src, bytes);
             sent += bytes;
-            if (small && sent <= join_budget) prefix = last;
+            if (short_chunk && sent <= join_budget) prefix = last;
             for (; j < end; ++j) {
                 weight[ids[j]] = targets[j];
-                initial[ids[j]] = small && sent <= join_budget;
+                initial[ids[j]] = short_chunk && sent <= join_budget;
                 m.stager->issued_one(j, m.copy);
             }
         }
@@ -157,10 +157,10 @@ struct Q4sPrefetch {
         for (auto& score : *recent) score >>= 1;
         for (int e : experts) {
             (*recent)[e] += 16 + std::min(32, counts[e]);
-            if (small && (m.q4s_saved.empty() || m.q4s_saved[size_t(l) * max_experts + e] < 0))
+            if (short_chunk && (m.q4s_saved.empty() || m.q4s_saved[size_t(l) * max_experts + e] < 0))
                 need += size_t(lay.blob_bytes(l, e));
         }
-        if (small) m.q4s_stage.slots.observe(l, need);
+        if (short_chunk) m.q4s_stage.slots.observe(l, need);
     }
 };
 
@@ -178,7 +178,7 @@ struct Q4sBatches {
     template<class M, class Layout, class Retained>
     bool plan(M& m, const Layout& lay, Q4sPrefetch& ahead, Retained retained, int l, int64_t tokens,
               const Experts& resident, Experts& streamed, size_t& batch) {
-        if ((!ahead.small && !ahead.wide) || !m.gemm.scratch() || m.gemm.scratch_elems() <= 0 ||
+        if ((!ahead.short_chunk && !ahead.wide) || !m.gemm.scratch() || m.gemm.scratch_elems() <= 0 ||
             !m.GU || !m.q4s_act || m.fused_bufs) return false;
         size_t largest = 0;
         auto valid = [&](const Experts& exps, size_t step) {
