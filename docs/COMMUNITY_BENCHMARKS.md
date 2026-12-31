@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-31: NVIDIA RTX 3060 12 GB, Intel Core i7-7700, 15.1 GiB RAM, Ubuntu Linux](bench-results/2026-12-31-community-rtx-3060-strata-vs-betelgeuse/README.md):
+  quick non-standard comparison, `Qwen4-35B-A3B` GSQ-RCO IQ3_XXS on `strata launch` (engine `0.1.99`, 131K context, MTP on) vs Betelgeuse `0.10.1` `serve` auto profile with UD-IQ4_XS + Sagittarius-A (16K context): Strata answered the 13.7K-token prompt (599 prefill tok/s, 112 decode tok/s); Betelgeuse's default profile aborted on that prompt (logits/KV error, 16K context) and only ran the short/medium prompts.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
