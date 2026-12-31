@@ -278,6 +278,10 @@ bool is_qwen4_direct_split_bf16(const std::string& name) {
             name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_attn_inject.weight") ||
             name.ends_with(".hc_ffn_down.weight") || name.ends_with(".hc_ffn_inject.weight"));
 }
+bool is_qwen4_direct_split_hc_down(const std::string& name) {
+    return name.rfind("blk.", 0) == 0 &&
+           (name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_ffn_down.weight"));
+}
 inline uint16_t f32_to_bf16_rne(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, 4);
@@ -692,8 +696,19 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     if (is_qwen4_direct_split_bf16(tensor.name) && !outside(tensor.name) && in_range(tensor.name) &&
                         is_2d_shape(tensor.shape) && table.table_.find(tensor.name) == table.table_.end() &&
                         p_seen.insert(tensor.name).second) {
-                        const uint64_t sb = tensor.shape[0] * tensor.shape[1] * sizeof(uint16_t);
-                        if (!arena.plan_add(sb)) { err = "native dense arena overflow"; return false; }
+                        // #12633: when STRATA_HC_Q8=1 serves this Q8_0 hc_*_down tensor directly in ref.hc_q8,
+                        // skip planning a redundant BF16 copy in the arena (matches upload loop below).
+                        const bool skip_bf16_for_hc_q8 =
+                            hc_q8_env() && tensor.type == 8 && is_qwen4_direct_split_hc_down(tensor.name) &&
+                            (tensor.shape[0] % 32 == 0)
+#if defined(STRATA_USE_HIP)
+                            && (!hip_dual_guard_plan || dual_q8_hc_plan.count(tensor.name) > 0)
+#endif
+                            ;
+                        if (!skip_bf16_for_hc_q8) {
+                            const uint64_t sb = tensor.shape[0] * tensor.shape[1] * sizeof(uint16_t);
+                            if (!arena.plan_add(sb)) { err = "native dense arena overflow"; return false; }
+                        }
                     }
 #endif
                     if (hc_q8_env() && hc_q8_name(tensor.name) && is_2d_shape(tensor.shape)) {
@@ -845,6 +860,28 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     is_2d_shape(tensor.shape) && table.table_.find(tensor.name) == table.table_.end()) {
                     if (!seen.insert(tensor.name).second) {
                         err = "native dense: duplicate tensor " + tensor.name; return false;
+                    }
+                    // #12633: when STRATA_HC_Q8=1 will populate ref.hc_q8 from this Q8_0 hc_*_down tensor below,
+                    // register the shape-only BF16 entry without uploading a redundant BF16 duplicate (~160 MiB saved).
+                    const bool skip_bf16_for_hc_q8 =
+                        hc_q8_env() && tensor.type == 8 && is_qwen4_direct_split_hc_down(tensor.name) &&
+                        (tensor.shape[0] % 32 == 0)
+#if defined(STRATA_USE_HIP)
+                        && (!hip_dual_guard_plan || dual_q8_hc_plan.count(tensor.name) > 0)
+#endif
+                        ;
+                    if (skip_bf16_for_hc_q8) {
+                        WeightRef wr;
+                        wr.data = nullptr;
+                        wr.resident = false;
+                        wr.bytes = 0;
+                        wr.ne0 = (int64_t) tensor.shape[0];
+                        wr.ne1 = (int64_t) tensor.shape[1];
+                        wr.elements = wr.ne0 * wr.ne1;
+                        wr.kind = WeightKind::Bf16InF32;
+                        wr.code_bits = 0;
+                        table.table_[tensor.name] = wr;
+                        continue;
                     }
                     std::vector<uint16_t> bf16;
                     if (!qwen4_split_tensor_to_bf16(gguf, tensor, bf16, err)) return false;

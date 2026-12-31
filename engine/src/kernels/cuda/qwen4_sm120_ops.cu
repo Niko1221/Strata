@@ -114,7 +114,7 @@ void print_telem_summary() {
 
 struct DevStateV3 {
     static constexpr int kScratchSlots = 8;
-    static constexpr size_t kScratchBlocks = 16384;  // covers up to M=64, K=8192 or M=32, K=16384 (5 MiB total for 8 streams)
+    static constexpr size_t kScratchBlocks = 2048;  // covers up to M=32, K=2048 or M=8, K=8192 (0.625 MiB total for 8 streams)
 
     std::once_flag once;
     bool ok = false;
@@ -163,7 +163,7 @@ struct DevStateV3 {
             }
             const chain::State st = chain::state(card, chain::Model::kQwen4, 1);
             std::fprintf(stderr,
-                         "strata sm120_v3: Wave-3 Qwen4 active (card=%s, sm=%d, vram=%dGB, laptop=%d, "
+                         "strata sm120_v3: Wave-3 Qwen4 wide-head active (N>=100000 M>=2, card=%s, sm=%d, vram=%dGB, laptop=%d, "
                          "table=%s, ver=%s; STRATA_SM120_QWEN4_OPS=0 disables)\n",
                          p.name, card.sm_count, card.vram_gb, card.is_laptop ? 1 : 0,
                          chain::text(st), chain::kPresent[0]);
@@ -223,7 +223,7 @@ cudaError_t launch_q8_0_v3(const Card& card, const GroupedGemv<ActQ81>& g, cudaS
     if (g.M == 2 || g.M == 3 || g.M == 4 || g.M == 8) {
         used_dm = true;
         dense_m::Config c = dense_m::default_config<ActQ81>(card, dense::Fmt::Q8_0, g.M, g.N, g.K);
-        chain::settle(card, {chain::Model::kQwen4, g.M, "matrix/dense", 8u, g.N, g.K}, &c);
+        chain::settle(card, {chain::Model::kQwen4, g.M, "matrix/dense_m", 8u, g.N, g.K}, &c);
         if (g.M == 2) return dense_m::launch_as<dense::Fmt::Q8_0, 2>(g, c, s, pdl);
         if (g.M == 3) return dense_m::launch_as<dense::Fmt::Q8_0, 3>(g, c, s, pdl);
         if (g.M == 4) return dense_m::launch_as<dense::Fmt::Q8_0, 4>(g, c, s, pdl);
@@ -339,21 +339,22 @@ bool unpack_and_prepare(DevStateV3& st, const void* x_q8_1, int n_in, int ncols,
 
 bool try_quant_v3(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                   int n_in, int n_out, int ncols, void* stream) noexcept {
-    if (n_out < 2048 || n_in < 2048 || !aligned16(weights) || !aligned16(y) || (n_in & 255) != 0)
+    // Silicon-verified E2E dispatch table (#12614, RTX 5090 BW_BIG + RTX 5080 / 5060 Ti BW_SMALL):
+    // Scope ActQ81 unpack + sm120_v3 strictly to wide-batch LM-head projections (n_out >= 100000, ncols >= 2):
+    // - Small-N dense projections (n_out < 100000) and M=1 stay on Strata's zero-unpack, 0-ULP
+    //   native_mmvq / native_mmvq_il / q6_packed / q8_soa_sm120 paths. Launching unpack_gguf_q81_v3_kernel
+    //   60-111x/step on small-N Q8_0/Q5_K/Q4_K/Q6_K/IQ4_XS regressed end-to-end decode (-1.4% plain / -3.9%..-21%
+    //   speculative on RTX 5080 UD-Q2_K_XL / UD3.5 #12614; -5.5% on RTX 5090 Compact), added +106 ms cold TTFT,
+    //   and broke T=1 vs T=2..8 0-ULP parity on dmin-bearing K-quants (triggering 1.8x-4x suffix draft windows
+    //   under STRATA_SPEC_COST=1).
+    // - Wide-batch LM head (n_out >= 100000, ncols >= 2) amortizes the single unpack over 248,320 output rows
+    //   for verified Blackwell speedups: Q8_0 M in {2,3,4,8} (1.05x-1.54x), Q6_K M in {4,8} (1.65x-2.46x when
+    //   unpacked), Q5_K/IQ4_XS M in {4,8}, Q4_K M == 8.
+    if (n_out < 100000 || n_in < 2048 || !aligned16(weights) || !aligned16(y) || (n_in & 255) != 0)
         return false;
-    // Silicon-verified E2E dispatch table (RTX 5090 BW_BIG + RTX 5060 Ti 16GB BW_SMALL):
-    // - Q8_0: lm_head only (n_out >= 100000, M in {1,2,3,4,8}: +5.5% at M=1, +20% at M=4, +46% at M=8).
-    //         Small-N Q8_0 (N < 100000) stays on Strata's zero-unpack native_mmvq/q8_soa_sm120 because
-    //         launching unpack_gguf_q81 111x/step cost -5.5% Plain / -2.9% MTP / -1.6% DFlash-2 on 5090
-    //         and -4.0% on 5060 Ti when measured end-to-end on Compact.gguf.
-    // - Q4_K: M in {1,8} (+10..+20%); M=4 left to native_mmvq (mma16 pads M=4 to 16).
-    // - Q5_K: M in {1,4,8} (+13..+60%).
-    // - Q6_K: M in {1,4,8} (+5..+124% / 2.24x on lm_head M=8).
-    // - IQ4_XS: M in {4,8} (+20..+43%); M=1 left to native_mmvq (unpack overhead made 2048x4096 0.80x).
-    const bool m_ok = (ggml_type == 8)  ? (n_out >= 100000 && (ncols == 1 || ncols == 2 || ncols == 3 || ncols == 4 || ncols == 8))
-                    : (ggml_type == 12) ? (ncols == 1 || ncols == 8)
-                    : (ggml_type == 23) ? (ncols == 4 || ncols == 8)
-                                        : (ncols == 1 || ncols == 4 || ncols == 8);
+    const bool m_ok = (ggml_type == 8)  ? (ncols == 2 || ncols == 3 || ncols == 4 || ncols == 8)
+                    : (ggml_type == 12) ? (ncols == 8)
+                                        : (ncols == 4 || ncols == 8);
     if (!m_ok) return false;
     const int d = cur_device();
     if (d < 0) return false;

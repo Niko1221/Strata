@@ -161,7 +161,19 @@ struct SessionWriteOptions {
     SessionPhase phase;
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
+#if defined(STRATA_Q4_LITE)
+    // tests: replaces the free-space query of the preflight (false: the query failed)
+    std::function<bool(const std::string& path, uint64_t& available)> free_space;
+#endif
 };
+
+#if defined(STRATA_Q4_LITE)
+// The preflight of `options.min_free_bytes` (0: no check, true): the disk holding `path` has `need` bytes plus the
+// reserve free.  False (with `error`, and the reason in `*kind`) when it has not or cannot be read.  `*available`: what was read.
+// `freed`: bytes the caller deletes before it writes, counted as free.
+bool session_space_ok(const std::string& path, uint64_t need, const SessionWriteOptions& options, std::string& error,
+                      SessionError* kind = nullptr, uint64_t* available = nullptr, uint64_t freed = 0);
+#endif
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
 // mode 0600 on POSIX), flushes it, renames it over `path` and, on POSIX, flushes the folder (Windows has no folder

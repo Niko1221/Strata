@@ -755,7 +755,12 @@ struct In {
         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
         b = {};
+#if defined(STRATA_Q4_LITE)
+        // raw fills each segment before hashing it. A failed read discards the private image.
+        b.resize_for_overwrite((size_t) n);
+#else
         b.resize((size_t) n);
+#endif
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
     }
 };
@@ -1115,6 +1120,10 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         return false;
     }
     const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
+#if defined(STRATA_Q4_LITE)
+    if (!session_space_ok(path, total, opt, error, &st.error)) return false;
+    st.error = SessionError::io;
+#else
     st.error = SessionError::io;
     if (opt.min_free_bytes) {
         uint64_t avail = 0;
@@ -1127,6 +1136,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
             return false;
         }
     }
+#endif
     Publisher pub;
     if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
     RawFile raw;
@@ -1192,6 +1202,27 @@ bool write_guarded(const std::string& path, const SavedConversation& image, cons
     return ok;
 }
 } // namespace
+
+#if defined(STRATA_Q4_LITE)
+bool session_space_ok(const std::string& path, uint64_t need, const SessionWriteOptions& opt, std::string& error,
+                      SessionError* kind, uint64_t* available, uint64_t freed) {
+    if (!opt.min_free_bytes) return true;
+    uint64_t avail = 0;
+    if (!(opt.free_space ? opt.free_space(path, avail) : free_space(path, avail))) {
+        if (kind) *kind = SessionError::io;
+        error = "session file: cannot read the free disk space for " + path;
+        return false;
+    }
+    if (available) *available = avail;
+    if (avail + freed < need || avail + freed - need < opt.min_free_bytes) {
+        if (kind) *kind = SessionError::storage;
+        error = "session file: not enough disk space (" + std::to_string(need >> 20) + " MiB plus a reserve of " +
+                std::to_string(opt.min_free_bytes >> 20) + " MiB needed, " + std::to_string(avail >> 20) + " MiB free)";
+        return false;
+    }
+    return true;
+}
+#endif
 
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain) {
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
