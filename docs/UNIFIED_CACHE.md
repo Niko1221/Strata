@@ -121,7 +121,8 @@ the KV payload exceeds the RAM budget. The older `--conversation-cache-dir` and
 `--conversation-cache-disk-mib` pair still selects the temporary pilot
 path when used alone.
 
-SnapshotStore keeps files under `format-21/fp-<fingerprint>`. It can clean
+USCE snapshots use `format-22/fp-<fingerprint>`. The checksum changed, so
+sessions saved in format 21 need a fresh prefill. SnapshotStore can clean
 unused folders for other models. Model identity samples the size and first
 and last MiB of each input in role order. The configuration includes the
 engine version reported by `--version`. Changing that version prevents
