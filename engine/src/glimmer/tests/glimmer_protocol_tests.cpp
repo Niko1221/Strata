@@ -3,12 +3,20 @@
 // planning/clamping, and SWA/DFlash rollback prefix reuse (#11186, #10996).
 
 #include "glimmer_kv_pool.hpp"
+#include "glimmer_lanes.hpp"
 #include "glimmer_planner.hpp"
 #include "glimmer_protocol.hpp"
 #include "glimmer_slot_cache.hpp"
 #include "glimmer_suffix.hpp"
 
 #include <cmath>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#include <thread>
+#include <chrono>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -493,6 +501,93 @@ void test_staggered_prefill_gate() {
     std::printf("[PASS] test_staggered_prefill_gate\n");
 }
 
+#ifndef _WIN32
+// ---- Request lanes: same-slot reuse right after a lane frees its slot (host stub engine) ----
+struct LaneStubStats { int cached_tokens = 0; double pp_s = 0.0; int drafts_accepted = 0; int drafts_offered = 0; };
+struct LaneStubFatal : std::runtime_error { using std::runtime_error::runtime_error; };
+struct LaneStubOpts { WireSampleOptions operator()(const WireSampleOptions& w) const { return w; } };
+struct LaneStubEngine {
+    std::function<void()> after_first;
+    template <class Opt, class OnDelta, class OnPrefill, class X>
+    void generate(const std::vector<int32_t>&, int max_new, const Opt&, bool, LaneStubStats&, OnDelta&& on_delta, int,
+                  OnPrefill&&, X) {
+        for (int i = 0; i < max_new; ++i) {
+            if (!on_delta(std::vector<int32_t>{100 + i})) break;
+            if (i == 0 && after_first) after_first();
+        }
+    }
+    void invalidate_cache() {}
+};
+using StubPool = LanePoolT<LaneStubEngine, LaneStubStats, LaneStubFatal, LaneStubOpts>;
+
+BgenCommand lane_job(int n_ids, int max_new) {
+    BgenCommand b;
+    b.slot = 0;
+    b.req.max_new = max_new;
+    b.req.ignore_eos = true;
+    b.req.ids.assign(static_cast<size_t>(n_ids), 7);
+    return b;
+}
+
+// Runs fn with stdout sent to a temp file and returns what was written.
+template <class Fn> std::string capture_stdout(Fn&& fn) {
+    std::fflush(stdout);
+    char path[] = "/tmp/glimmer_lanes_XXXXXX";
+    const int fd = mkstemp(path);
+    const int saved = fd >= 0 ? dup(1) : -1;
+    if (fd < 0 || saved < 0 || dup2(fd, 1) < 0) {
+        if (fd >= 0) { close(fd); unlink(path); }
+        if (saved >= 0) close(saved);
+        return "SKIP";
+    }
+    fn();
+    std::fflush(stdout);
+    dup2(saved, 1);
+    close(saved);
+    std::string out;
+    lseek(fd, 0, SEEK_SET);
+    char buf[4096];
+    for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) out.append(buf, static_cast<size_t>(n));
+    close(fd);
+    unlink(path);
+    return out;
+}
+
+void test_lane_same_slot_reuse() {
+    // 1. One-token path: the slot is reused the moment it is freed; each DONE must report its own prompt (7, then 41).
+    {
+        LaneStubEngine eng;
+        std::vector<LaneStubEngine*> engines{&eng};
+        std::string out = capture_stdout([&] {
+            StubPool pool(engines, -1, -1);
+            std::atomic<int> released{0};
+            pool.on_release = [&](int) { if (released++ == 0) pool.submit(lane_job(41, 1)); };
+            pool.submit(lane_job(7, 1));
+            for (int i = 0; i < 400 && (released < 2 || pool.busy(0)); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        });
+        if (out == "SKIP") { std::printf("[SKIP] test_lane_same_slot_reuse (no temp file)\n"); return; }
+        const size_t a = out.find("DONE 1 7 "), b = out.find("DONE 1 41 ");
+        CHECK(a != std::string::npos && b != std::string::npos && a < b, "lanes: same-slot reuse keeps each request's prompt");
+    }
+    // 2. A cancelled lane ends with BDONE ... cancel even if the slot is reused (and its cancel flag reset) at once.
+    {
+        LaneStubEngine eng;
+        std::vector<LaneStubEngine*> engines{&eng};
+        std::string out = capture_stdout([&] {
+            StubPool pool(engines, -1, -1);
+            std::atomic<int> released{0};
+            eng.after_first = [&] { pool.stop(0); };
+            pool.on_release = [&](int) { if (released++ == 0) { eng.after_first = nullptr; pool.submit(lane_job(41, 1)); } };
+            pool.submit(lane_job(7, 8));
+            for (int i = 0; i < 400 && (released < 2 || pool.busy(0)); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        });
+        CHECK(out.find("BDONE 0 1 cancel") != std::string::npos, "lanes: BDONE says cancel after a same-slot submit");
+        CHECK(out.find("DONE 1 41 ") != std::string::npos, "lanes: the next request on the slot still runs");
+    }
+    std::printf("[PASS] test_lane_same_slot_reuse\n");
+}
+
+#endif  // !_WIN32
 } // namespace
 
 int main() {
@@ -505,6 +600,9 @@ int main() {
     test_e9_wide24_wide32_suffix_burst();
     test_ncard_layer_split_and_placement();
     test_staggered_prefill_gate();
+#ifndef _WIN32
+    test_lane_same_slot_reuse();
+#endif
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;
