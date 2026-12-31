@@ -30632,8 +30632,9 @@ int main(int argc, char** argv) {
                     std::string why;
                     try {
                         strata::core::SessionReadLimits limits;
-                        // S1 + Q4-73: reading back from SSD tier (temporary or persistent) uses a 512 MiB RAM floor (matching write floor).
-                        const int64_t read_floor_mib = std::min<int64_t>(o.conversation_cache_min_free_mib, 512);
+                        // Match the write gate. Only single-stage direct spill uses the reduced floor (Q4-73).
+                        const int64_t read_floor_mib = split_spill ? o.conversation_cache_min_free_mib
+                                                                 : std::min<int64_t>(o.conversation_cache_min_free_mib, 512);
                         const uint64_t floor = (uint64_t) read_floor_mib << 20;
                         // #10939: trim only the measured shortfall from idle park pools instead of draining everything upfront.
                         auto read_fits = [floor, &pools_budget](uint64_t need, std::optional<strata::core::HostMemoryReading>& mem) {
