@@ -870,6 +870,7 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
     int i8_layers = 0;
     int i8_few_layers = 0;
     int gguf_fp16_layers = 0;
+    int gguf_empty_layers = 0;
 
     // Reusable host buckets for routed experts
     std::vector<std::vector<std::pair<int32_t, int32_t>>> buckets((size_t) NE);
@@ -1482,7 +1483,14 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
                     }
                 }
             } else {
-            ++gguf_fp16_layers;
+            if (m.i8_enabled) {
+                bool any_owned = false;
+                for (int64_t e = 0; e < NE; ++e) {
+                    if (!buckets[(size_t) e].empty()) { any_owned = true; break; }
+                }
+                if (any_owned) ++gguf_fp16_layers;
+                else ++gguf_empty_layers;
+            }
             const uint16_t* xin_h = m.mixed_h;
             const uint16_t* xin_bf = m.mixed_bf;
             if (fmt.had_gu) {
@@ -1620,8 +1628,8 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
     if (m.rank == 0) {
         if (m.i8_enabled && stats_.chunks == 0) {
             std::fprintf(stderr,
-                         "[strata-tp2] STRATA_TP2_PREFILL_I8 first chunk (T=%lld): i8=%d (few=%d), fp16_fallback=%d\n",
-                         (long long) T, i8_layers, i8_few_layers, gguf_fp16_layers);
+                         "[strata-tp2] STRATA_TP2_PREFILL_I8 first chunk (T=%lld): i8=%d (few=%d), fp16_fallback=%d, empty=%d\n",
+                         (long long) T, i8_layers, i8_few_layers, gguf_fp16_layers, gguf_empty_layers);
         }
         if (tap_rows > 0 && on_taps && !on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
         if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;

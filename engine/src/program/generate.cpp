@@ -14582,6 +14582,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_Q4_TP2
     strata::core::ExpertCache xcache1;
     std::vector<std::pair<int32_t, int32_t>> tp2_profile1;
+    size_t tp2_profile1_base_n = 0;
     std::vector<int32_t> tp2_host_res1;
     std::vector<int32_t> tp2_combined_host_res;
     int32_t* tp2_d_res1 = nullptr;
@@ -14598,14 +14599,41 @@ int main(int argc, char** argv) {
                 for (int64_t e = 0; e < g.n_expert; ++e)
                     all_pairs.emplace_back((int32_t) l, (int32_t) e);
         }
-        // Alternating even/odd partition gives BOTH GPUs equally hot 50% disjoint EP-2 shares
-        std::vector<std::pair<int32_t, int32_t>> p0;
-        p0.reserve((all_pairs.size() + 1) / 2);
-        tp2_profile1.reserve(all_pairs.size() / 2);
-        for (size_t i = 0; i < all_pairs.size(); ++i) {
-            if ((i & 1u) == 0u) p0.push_back(all_pairs[i]);
-            else tp2_profile1.push_back(all_pairs[i]);
+        // Deduplicate and bounds-validate (layer, expert) pairs before partitioning so GPU0 and
+        // GPU1 are strictly disjoint even if an external profile file repeats entries.
+        std::vector<uint8_t> seen_pair((size_t) (g.n_layers * g.n_expert), 0u);
+        std::vector<std::pair<int32_t, int32_t>> uniq_pairs;
+        uniq_pairs.reserve(all_pairs.size());
+        for (const auto& pr : all_pairs) {
+            if (pr.first < 0 || pr.first >= g.n_layers || pr.second < 0 || pr.second >= g.n_expert) continue;
+            const size_t idx = (size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second;
+            if (seen_pair[idx]) continue;
+            seen_pair[idx] = 1u;
+            uniq_pairs.push_back(pr);
         }
+        // Alternating even/odd partition gives BOTH GPUs equally hot 50% disjoint EP-2 shares.
+        // STRATA_TP2_PER_LAYER_SPLIT=1 alternates per layer so layer-interleaved profiles with
+        // even n_layers (e.g. 40-layer Qwen4) do not alias all even layers onto GPU0 and all odd
+        // layers onto GPU1.
+        const char* pls_env = ::strata::program::RuntimeConfig::value("STRATA_TP2_PER_LAYER_SPLIT");
+        const bool per_layer_split = pls_env != nullptr && pls_env[0] != '\0' && pls_env[0] != '0';
+        std::vector<std::pair<int32_t, int32_t>> p0;
+        p0.reserve((uniq_pairs.size() + 1) / 2);
+        tp2_profile1.reserve(uniq_pairs.size() / 2);
+        if (per_layer_split && g.n_layers > 0) {
+            std::vector<uint32_t> layer_seen((size_t) g.n_layers, 0u);
+            for (const auto& pr : uniq_pairs) {
+                const uint32_t ord = layer_seen[(size_t) pr.first]++;
+                if ((ord & 1u) == 0u) p0.push_back(pr);
+                else tp2_profile1.push_back(pr);
+            }
+        } else {
+            for (size_t i = 0; i < uniq_pairs.size(); ++i) {
+                if ((i & 1u) == 0u) p0.push_back(uniq_pairs[i]);
+                else tp2_profile1.push_back(uniq_pairs[i]);
+            }
+        }
+        tp2_profile1_base_n = tp2_profile1.size();
         profile = std::move(p0);
         if (auto_cache && post_cache_extra_b < (512ll << 20)) post_cache_extra_b = (512ll << 20);
         if (o.expert_cache <= 0 && auto_cache) o.expert_cache = (int) profile.size();
@@ -15582,38 +15610,58 @@ int main(int argc, char** argv) {
                          prefilled > 0 ? "; slot 0 verified" : "");
         }
 #ifdef STRATA_Q4_TP2
-        if (tp2_active && !tp2_profile1.empty() && srcp != nullptr) {
+        if (tp2_active && srcp != nullptr) {
+            // STRATA_TP2_PEER_OVERFLOW=1: append GPU0's uncached tail experts to GPU1's fill list
+            // so spare VRAM on rank 1 (which carries no MTP/LM-head weights) absorbs spills cleanly.
+            const char* po_env = ::strata::program::RuntimeConfig::value("STRATA_TP2_PEER_OVERFLOW");
+            if (po_env != nullptr && po_env[0] != '\0' && po_env[0] != '0') {
+                size_t overflow_added = 0;
+                for (const auto& pr : profile) {
+                    if (xcache.slot_of(pr.first, pr.second) == strata::core::kNotResident) {
+                        tp2_profile1.push_back(pr);
+                        ++overflow_added;
+                    }
+                }
+                if (overflow_added > 0) {
+                    std::fprintf(stderr,
+                                 "[strata-tp2] STRATA_TP2_PEER_OVERFLOW=1: queued %zu uncached GPU0 tail experts for GPU1\n",
+                                 overflow_added);
+                }
+            }
             const strata::core::OnDevice on1(tp2_dev1);
             const auto tp_fill_t0 = std::chrono::steady_clock::now();
             const auto& lay1 = strata::kernels::cpu::expert_layout();
-            const size_t free1 = strata::core::device_free_bytes();
-            const size_t keep1 = ((size_t) std::max(o.vram_reserve_mib, 0) << 20) + (512ull << 20);
-            const uint64_t room1 = free1 > keep1 ? (uint64_t) (free1 - keep1) : 0;
-            std::vector<int64_t> slots1;
-            uint64_t used1 = 0;
-            const size_t max_slots1 = (!auto_cache && o.expert_cache > 0) ? (size_t) o.expert_cache : tp2_profile1.size();
-            for (const auto& pr : tp2_profile1) {
-                if (slots1.size() >= max_slots1) break;
-#if defined(STRATA_HAVE_Q4S)
-                const int64_t sb = lay1.sk ? (int64_t) lay1.blob_bytes(pr.first, pr.second)
-                                           : (int64_t) lay1.blob_bytes(pr.first);
-#else
-                const int64_t sb = (int64_t) lay1.blob_bytes(pr.first);
-#endif
-                const uint64_t stride = (uint64_t) strata::core::ExpertCache::slot_stride(sb, 0);
-                if (used1 + stride > room1) break;
-                used1 += stride;
-                slots1.push_back(sb);
-            }
-            // Step down cleanly if CUDA allocation declines
-            while (!slots1.empty()) {
-                std::string e1;
-                if (xcache1.open_sized(slots1, g.n_layers, g.n_expert, e1)) break;
-                slots1.resize(slots1.size() * 15 / 16);
-                if (slots1.size() < 64) { slots1.clear(); break; }
-            }
             int64_t filled1 = 0;
             uint64_t bytes1 = 0;
+            if (!tp2_profile1.empty()) {
+                const size_t free1 = strata::core::device_free_bytes();
+                const size_t keep1 = ((size_t) std::max(o.vram_reserve_mib, 0) << 20) + (512ull << 20);
+                const uint64_t room1 = free1 > keep1 ? (uint64_t) (free1 - keep1) : 0;
+                std::vector<int64_t> slots1;
+                uint64_t used1 = 0;
+                const size_t max_slots1 =
+                    (!auto_cache && o.expert_cache > 0) ? (size_t) o.expert_cache : tp2_profile1.size();
+                for (const auto& pr : tp2_profile1) {
+                    if (slots1.size() >= max_slots1) break;
+#if defined(STRATA_HAVE_Q4S)
+                    const int64_t sb = lay1.sk ? (int64_t) lay1.blob_bytes(pr.first, pr.second)
+                                               : (int64_t) lay1.blob_bytes(pr.first);
+#else
+                    const int64_t sb = (int64_t) lay1.blob_bytes(pr.first);
+#endif
+                    const uint64_t stride = (uint64_t) strata::core::ExpertCache::slot_stride(sb, 0);
+                    if (used1 + stride > room1) break;
+                    used1 += stride;
+                    slots1.push_back(sb);
+                }
+                // Step down cleanly if CUDA allocation declines
+                while (!slots1.empty()) {
+                    std::string e1;
+                    if (xcache1.open_sized(slots1, g.n_layers, g.n_expert, e1)) break;
+                    slots1.resize(slots1.size() * 15 / 16);
+                    if (slots1.size() < 64) { slots1.clear(); break; }
+                }
+            }
             if (xcache1.valid() && xcache1.slots() > 0) {
                 const int64_t want1 = std::min<int64_t>((int64_t) tp2_profile1.size(), xcache1.slots());
                 for (int64_t i = 0; i < want1; ++i) {
@@ -15673,7 +15721,13 @@ int main(int argc, char** argv) {
             for (int64_t l = 0; l < g.n_layers; ++l) {
                 for (int64_t e = 0; e < g.n_expert; ++e) {
                     const int32_t r0 = xcache.slot_of(l, e);
-                    const int32_t r1 = xcache1.slot_of(l, e);
+                    const int32_t r1 = xcache1.valid() ? xcache1.slot_of(l, e) : strata::core::kNotResident;
+                    if (r0 != strata::core::kNotResident && r1 != strata::core::kNotResident) {
+                        std::fprintf(stderr,
+                                     "strata generate: [strata-tp2] disjoint residency violated at (%lld,%lld)\n",
+                                     (long long) l, (long long) e);
+                        return 1;
+                    }
                     tp2_host_res1[(size_t) (l * g.n_expert + e)] = r1;
                     const int32_t rc = (r0 != strata::core::kNotResident) ? r0 : r1;
                     tp2_combined_host_res[(size_t) (l * g.n_expert + e)] = rc;
@@ -15804,15 +15858,30 @@ int main(int argc, char** argv) {
                 if (per_layer) {
                     rest.reserve(profile.size() > (size_t) resident_count ? profile.size() - (size_t) resident_count : 0);
                     for (const auto& pr : profile) {
-                        if (xcache.slot_of(pr.first, pr.second) < 0) rest.push_back(pr);
+                        if (xcache.slot_of(pr.first, pr.second) >= 0) continue;
+#ifdef STRATA_Q4_TP2
+                        if (tp2_active && xcache1.valid() && xcache1.slot_of(pr.first, pr.second) >= 0) continue;
+#endif
+                        rest.push_back(pr);
                     }
                     missed_count = rest.size();
                 } else {
-                    rest.assign(profile.begin() + (ptrdiff_t) want, profile.end());
+                    for (size_t pi = (size_t) want; pi < profile.size(); ++pi) {
+#ifdef STRATA_Q4_TP2
+                        if (tp2_active && xcache1.valid() &&
+                            xcache1.slot_of(profile[pi].first, profile[pi].second) >= 0)
+                            continue;
+#endif
+                        rest.push_back(profile[pi]);
+                    }
 #ifdef STRATA_Q4_TP2
                     if (tp2_active && !tp2_profile1.empty()) {
-                        for (const auto& pr : tp2_profile1) {
-                            if (xcache1.slot_of(pr.first, pr.second) < 0) rest.push_back(pr);
+                        const size_t base_n = std::min(tp2_profile1_base_n, tp2_profile1.size());
+                        for (size_t pi = 0; pi < base_n; ++pi) {
+                            const auto& pr = tp2_profile1[pi];
+                            if ((!xcache1.valid() || xcache1.slot_of(pr.first, pr.second) < 0) &&
+                                xcache.slot_of(pr.first, pr.second) < 0)
+                                rest.push_back(pr);
                         }
                     }
 #endif
@@ -17842,6 +17911,10 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < total_exp; ++i) {
             const int32_t r0 = i < host_res.size() ? host_res[i] : strata::core::kNotResident;
             const int32_t r1 = i < tp2_host_res1.size() ? tp2_host_res1[i] : strata::core::kNotResident;
+            if (r0 != strata::core::kNotResident && r1 != strata::core::kNotResident) {
+                std::fprintf(stderr, "strata: [strata-tp2] duplicate residency detected at expert index %zu\n", i);
+                return false;
+            }
             const int32_t rc = (r0 != strata::core::kNotResident) ? r0 : r1;
             tp2_combined_host_res[i] = rc;
             if (rc != strata::core::kNotResident) ++n_comb;
@@ -18532,6 +18605,9 @@ int main(int argc, char** argv) {
                 for (; pi < profile.size(); ++pi) {
                     const int32_t l = profile[pi].first, e = profile[pi].second;
                     const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
+#ifdef STRATA_Q4_TP2
+                    if (tp2_active && i < tp2_host_res1.size() && tp2_host_res1[i] >= 0) continue;
+#endif
 #if defined(STRATA_HAVE_Q4S)
                     const uint64_t eb = lay.blob_bytes(l, e);
                     if (host_res[i] >= 0) continue;
@@ -18605,6 +18681,9 @@ int main(int argc, char** argv) {
             for (; pi < profile.size(); ++pi) {
                 const int32_t l = profile[pi].first, e = profile[pi].second;
                 const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
+#ifdef STRATA_Q4_TP2
+                if (tp2_active && i < tp2_host_res1.size() && tp2_host_res1[i] >= 0) continue;
+#endif
 #if defined(STRATA_HAVE_Q4S)
                 const uint64_t eb = lay.blob_bytes(l, e);
                 if (host_res[i] >= 0 || eb > room) continue;
@@ -18684,6 +18763,7 @@ int main(int argc, char** argv) {
                         for (; pi1 < tp2_profile1.size(); ++pi1) {
                             const int32_t l = tp2_profile1[pi1].first, e = tp2_profile1[pi1].second;
                             const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                            if (i < host_res.size() && host_res[i] >= 0) continue;
 #if defined(STRATA_HAVE_Q4S)
                             const uint64_t eb = lay1.blob_bytes(l, e);
                             if (tp2_host_res1[i] >= 0) continue;
@@ -20380,15 +20460,26 @@ int main(int argc, char** argv) {
             room_path = nullptr;
 #ifdef STRATA_Q4_TP2
             if (tp2_active) {
-                const int64_t tp2_chunk = std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk : 512, 512);
+                const int64_t tp2_chunk_cap = [] {
+                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_TP2_PREFILL_CHUNK");
+                    const int64_t n = (v != nullptr && v[0] != '\0') ? std::atoll(v) : 512;
+                    return (n >= 128 && n <= 2048) ? n : 512;
+                }();
+                const int64_t tp2_chunk =
+                    std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk : tp2_chunk_cap, tp2_chunk_cap);
                 o.prefill_chunk = tp2_chunk;
                 if (!tp2_pf0.init(0, primary_device, &tp2_comm, wt, g_tp, ss, prefill_src, &tp2_src_mu, &xcache,
-                                  host_res.data(), tp2_host_res1.data(), tp2_chunk, main_cs, err)) {
-                    return 1;
-                }
-                if (!tp2_pf1.init(1, tp2_dev1, &tp2_comm, wt1, g_tp, ss1, prefill_src, &tp2_src_mu, &xcache1,
+                                  host_res.data(), tp2_host_res1.data(), tp2_chunk, main_cs, err) ||
+                    !tp2_pf1.init(1, tp2_dev1, &tp2_comm, wt1, g_tp, ss1, prefill_src, &tp2_src_mu, &xcache1,
                                   tp2_host_res1.data(), host_res.data(), tp2_chunk, tp2_cs1, err)) {
-                    return 1;
+                    tp2_pf0.release();
+                    tp2_pf1.release();
+                    {
+                        const strata::core::OnDevice on1(tp2_dev1);
+                        (void) cudaGetLastError();
+                    }
+                    (void) cudaGetLastError();
+                    return tp2_chunk > 512 ? 2 : 1;
                 }
                 std::fprintf(stderr, "[strata-tp2] serve prefill ready (chunk=%lld, rank0=CUDA%d, rank1=CUDA%d)\n",
                              (long long) tp2_chunk, primary_device, tp2_dev1);
@@ -42536,15 +42627,42 @@ int main(int argc, char** argv) {
     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
 #ifdef STRATA_Q4_TP2
     if (tp2_active && o.prefill_chunk > 0 && n_prompt > 1) {
-        const int64_t tp2_chunk = std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk : 512, 512);
+        const int64_t tp2_chunk_cap = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_TP2_PREFILL_CHUNK");
+            const int64_t n = (v != nullptr && v[0] != '\0') ? std::atoll(v) : 512;
+            return (n >= 128 && n <= 2048) ? n : 512;
+        }();
+        int64_t tp2_chunk =
+            std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk : tp2_chunk_cap, tp2_chunk_cap);
         std::mutex tp2_cli_src_mu;
         strata::prefill::Tp2PrefillQ4 tp2_pf0, tp2_pf1;
-        if (!tp2_pf0.init(0, primary_device, &tp2_comm, wt, g_tp, ss, srcp, &tp2_cli_src_mu, &xcache,
-                          host_res.data(), tp2_host_res1.data(), tp2_chunk, main_cs, err) ||
-            !tp2_pf1.init(1, tp2_dev1, &tp2_comm, wt1, g_tp, ss1, srcp, &tp2_cli_src_mu, &xcache1,
-                          tp2_host_res1.data(), host_res.data(), tp2_chunk, tp2_cs1, err)) {
-            std::fprintf(stderr, "strata generate: [strata-tp2] prefill init: %s\n", err.c_str());
-            return 1;
+        static constexpr int64_t kTp2CliSteps[] = {1536, 1024, 512};
+        for (;;) {
+            if (tp2_pf0.init(0, primary_device, &tp2_comm, wt, g_tp, ss, srcp, &tp2_cli_src_mu, &xcache,
+                             host_res.data(), tp2_host_res1.data(), tp2_chunk, main_cs, err) &&
+                tp2_pf1.init(1, tp2_dev1, &tp2_comm, wt1, g_tp, ss1, srcp, &tp2_cli_src_mu, &xcache1,
+                             tp2_host_res1.data(), host_res.data(), tp2_chunk, tp2_cs1, err)) {
+                break;
+            }
+            tp2_pf0.release();
+            tp2_pf1.release();
+            {
+                const strata::core::OnDevice on1(tp2_dev1);
+                (void) cudaGetLastError();
+            }
+            (void) cudaGetLastError();
+            int64_t next = 0;
+            for (const int64_t c : kTp2CliSteps) {
+                if (c < tp2_chunk) { next = c; break; }
+            }
+            if (next <= 0) {
+                std::fprintf(stderr, "strata generate: [strata-tp2] prefill init: %s\n", err.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "strata generate: [strata-tp2] prefill init (%s): retrying %lld-token chunk\n",
+                         err.c_str(), (long long) next);
+            err.clear();
+            tp2_chunk = next;
         }
         if (!o.mtp.empty()) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
