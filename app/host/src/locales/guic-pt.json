@@ -331,5 +331,11 @@
   "guic145": "4 horas",
   "guic146": "8 horas",
   "guic147": "Padrão ({0})",
-  "guic148": "Quanto tempo uma execução pode durar antes de parar. Altere o padrão em Configurações."
+  "guic148": "Quanto tempo uma execução pode durar antes de parar. Altere o padrão em Configurações.",
+  "guic149": "Localizar no chat",
+  "guic150": "Pesquisar texto na conversa aberta",
+  "guic151": "Abra um chat primeiro.",
+  "guic152": "Sem correspondências",
+  "guic153": "Correspondência anterior",
+  "guic154": "Próxima correspondência"
 }

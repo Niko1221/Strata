@@ -331,5 +331,11 @@
   "guic145": "4 hours",
   "guic146": "8 hours",
   "guic147": "Default ({0})",
-  "guic148": "How long one run may work before it stops. Change the default in Settings."
+  "guic148": "How long one run may work before it stops. Change the default in Settings.",
+  "guic149": "Find in chat",
+  "guic150": "Search text inside the open conversation",
+  "guic151": "Open a chat first.",
+  "guic152": "No matches",
+  "guic153": "Previous match",
+  "guic154": "Next match"
 }

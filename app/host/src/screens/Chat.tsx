@@ -12,6 +12,8 @@ import { lastChatReply } from '../lib/chat-metrics';
 import { StrataCharacter } from '../components/StrataCharacter';
 import { ContextDisclosure, WorkspaceRules } from '../components/WorkspaceRules';
 import { ChatToolbar } from '../components/ChatToolbar';
+import { FindBar } from '../components/FindBar';
+import { applyFindHighlights, clearFindHighlights, FIND_EVENT, findChatMatches, wrapIndex } from '../lib/find-in-chat';
 import { ArtifactTabs } from '../components/ArtifactTabs';
 import { ChatArtifacts, SentAttachments } from '../components/ChatArtifacts';
 import { FILES_ID, useChatFiles } from '../lib/chat-files';
@@ -148,6 +150,13 @@ export function ChatScreen() {
         return () => { document.removeEventListener('selectionchange', onSelectionChange); if (frame) cancelAnimationFrame(frame); };
     }, [session?.id]);
     const composerRef = useRef<ComposerHandle | null>(null);
+    const chatInnerRef = useRef<HTMLDivElement | null>(null);
+    const findInputRef = useRef<HTMLInputElement | null>(null);
+    const findRangesRef = useRef<Range[]>([]);
+    const [findOpen, setFindOpen] = useState(false);
+    const [findQuery, setFindQuery] = useState('');
+    const [findTotal, setFindTotal] = useState(0);
+    const [findIndex, setFindIndex] = useState(0);
     const chooseFolder = useCallback(() => {
         const owner = composerRef.current;
         return chooseChatFolder(session?.id ?? (() => {
@@ -899,6 +908,88 @@ export function ChatScreen() {
               <Btn icon="new-chat" onClick={() => go('chat', newSession().id)}>{tr('New chat')}</Btn></div>
         </section></>;
     }
+    const scrollToFindMatch = useCallback((range: Range | undefined) => {
+        if (!range) return;
+        pinned.current = false;
+        const container = scroller.current;
+        const rect = range.getBoundingClientRect();
+        if (container && (rect.width || rect.height)) {
+            const box = container.getBoundingClientRect();
+            const targetTop = container.scrollTop + (rect.top - box.top) - Math.max(48, (box.height - rect.height) / 2);
+            container.scrollTo({ top: Math.max(0, targetTop), behavior: scrollBehavior() });
+            return;
+        }
+        const host = range.startContainer instanceof Element ? range.startContainer : range.startContainer.parentElement;
+        host?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+    }, []);
+    const closeFind = useCallback(() => {
+        setFindOpen(false);
+        setFindTotal(0);
+        setFindIndex(0);
+        findRangesRef.current = [];
+        clearFindHighlights();
+    }, []);
+    const navigateFind = useCallback((delta: number) => {
+        const ranges = findRangesRef.current;
+        if (!ranges.length) return;
+        setFindIndex(prev => {
+            const next = wrapIndex(prev, delta, ranges.length);
+            applyFindHighlights(ranges, next);
+            scrollToFindMatch(ranges[next]);
+            return next;
+        });
+    }, [scrollToFindMatch]);
+    useEffect(() => {
+        const openFind = () => {
+            if (page.older || page.newer) page.shift('all', false);
+            setFindOpen(true);
+            requestAnimationFrame(() => {
+                findInputRef.current?.focus();
+                findInputRef.current?.select();
+            });
+        };
+        window.addEventListener(FIND_EVENT, openFind);
+        return () => window.removeEventListener(FIND_EVENT, openFind);
+    }, [page.older, page.newer, page.shift]);
+    useEffect(() => {
+        if (!findOpen) {
+            clearFindHighlights();
+            findRangesRef.current = [];
+            return;
+        }
+        const root = chatInnerRef.current;
+        if (!root) return;
+        const trimmed = findQuery.trim();
+        let raf = 0;
+        const recompute = (jumpFirst: boolean) => {
+            const ranges = trimmed ? findChatMatches(root, trimmed) : [];
+            findRangesRef.current = ranges;
+            setFindTotal(ranges.length);
+            setFindIndex(prev => {
+                const next = !ranges.length ? 0 : jumpFirst ? 0 : Math.min(prev, ranges.length - 1);
+                applyFindHighlights(ranges, ranges.length ? next : -1);
+                if (jumpFirst && ranges[next]) scrollToFindMatch(ranges[next]);
+                return next;
+            });
+        };
+        recompute(true);
+        const schedule = () => {
+            if (raf) return;
+            raf = requestAnimationFrame(() => {
+                raf = 0;
+                recompute(false);
+            });
+        };
+        const observer = new MutationObserver(schedule);
+        observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['open', 'hidden'] });
+        root.addEventListener('toggle', schedule, true);
+        return () => {
+            if (raf) cancelAnimationFrame(raf);
+            observer.disconnect();
+            root.removeEventListener('toggle', schedule, true);
+        };
+    }, [findOpen, findQuery, session?.id, session?.messages.length, scrollToFindMatch]);
+    useEffect(() => () => clearFindHighlights(), []);
     const toolbar = <ChatToolbar key="toolbar" languageChoice={blank && welcome} performance={performance} chooseChatFolder={chooseFolder} fileCount={files.length} fileSummary={fileSummary} onPauseForUpdate={pauseForUpdate} onResumeAfterUpdate={resumeAfterUpdate}
         previewWidth={paneWidth} extraTabs={extraTabs} session={session} items={previewTabs} onCloseTab={closeTab} selected={modelSheet ? null : resolvedPreview} onSelect={selectPreview} onClose={closePanel} inline={inlinePreview} expanded={expanded} onExpand={() => setExpanded(v => !v)}/>;
     const composer = <Composer key="composer" blank={blank} welcome={welcome} chooseFolder={chooseFolder} composerRef={composerRef} loaded={!!loaded} streaming={streaming} onSubmit={submit} session={session} onPreview={openPreview} textareaRef={textarea}/>;
@@ -913,7 +1004,7 @@ export function ChatScreen() {
          <DropZone className="chatcol">
           <div className="main__body chat" ref={scroller}>
             {toLatest}
-            <div className="chat__inner">
+            <div className="chat__inner" ref={chatInnerRef}>
             </div>
           </div>
           {composer}
@@ -931,6 +1022,17 @@ export function ChatScreen() {
       {/* The composer belongs to the column of the conversation: over the whole window it would sit underneath an open panel. */}
       <div key="split" {...split}>
         <DropZone className="chatcol">
+          <FindBar
+            open={findOpen}
+            query={findQuery}
+            total={findTotal}
+            current={findIndex}
+            inputRef={findInputRef}
+            onQuery={setFindQuery}
+            onNext={() => navigateFind(1)}
+            onPrev={() => navigateFind(-1)}
+            onClose={closeFind}
+          />
           <div className="main__body chat" ref={scroller} onScroll={(e) => {
             const el = e.currentTarget;
             // With some slack: the estimated height moves while turns are drawn, and the pill would flicker.
@@ -949,7 +1051,7 @@ export function ChatScreen() {
             if (KEYS_UP.has(e.key) && e.target === e.currentTarget && e.currentTarget.scrollTop > 0) pinned.current = false;
         }}>
 
-            <div className="chat__inner">
+            <div className="chat__inner" ref={chatInnerRef}>
               {page.older && <div className="chat-page">
                 <button type="button" onClick={e => page.shift(-page.olderRows, e.detail === 0)}><Icon name="arrow-up" size={14}/>{tr('Show earlier messages')}</button>
                 <button type="button" onClick={e => page.shift('all', e.detail === 0)}>{tr('Show all {0} messages', [messageCount])}</button>

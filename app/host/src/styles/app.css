@@ -6592,4 +6592,14 @@ button.sent-quote__label { text-decoration: underline; text-underline-offset: 2p
 .chat-folder-pill > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 18ch; }
 .chat-folder-pill:hover:not(:disabled) { background: var(--st-surface); border-color: var(--st-hairline-strong); color: var(--st-ink); }
 .chat-folder-pill:disabled { opacity: .6; cursor: default; }
+.findbar { position: sticky; top: 8px; z-index: 18; align-self: flex-end; display: flex; align-items: center; gap: 4px; margin: 8px 16px -44px; padding: 5px 8px; border-radius: var(--st-r-md); border: 1px solid var(--st-line); background: var(--st-surface); box-shadow: var(--st-shadow-md, 0 6px 20px rgba(0,0,0,.16)); max-width: min(380px, calc(100% - 32px)); }
+.findbar__icon { flex: none; color: var(--st-icon); }
+.findbar__input { flex: 1 1 160px; min-width: 110px; height: 28px; padding: 0 8px; font-size: var(--st-fs-sm); border: 0; background: transparent; box-shadow: none; }
+.findbar__input:focus { outline: none; box-shadow: none; }
+.findbar__count { flex: none; font-size: var(--st-fs-xs); font-variant-numeric: tabular-nums; color: var(--st-ink-muted); padding: 0 4px; white-space: nowrap; }
+.findbar__count[data-empty='true'] { color: var(--st-warn-text, var(--st-ink-muted)); }
+.findbar__btn { width: 26px; height: 26px; padding: 0; }
+.findbar__btn--next > svg { transform: rotate(90deg); }
+::highlight(strata-find) { background-color: rgba(245, 196, 81, 0.36); color: inherit; }
+::highlight(strata-find-active) { background-color: rgba(245, 158, 11, 0.78); color: #111; }
 @media (prefers-reduced-motion: reduce) { .stage-card__pulse, .stage-card__dot, .chat-folder-pill { animation: none; transition: none; } }

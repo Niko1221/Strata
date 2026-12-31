@@ -331,5 +331,11 @@
   "guic145": "4 Stunden",
   "guic146": "8 Stunden",
   "guic147": "Standard ({0})",
-  "guic148": "Wie lange ein Lauf arbeiten darf, bevor er stoppt. Standard in den Einstellungen ändern."
+  "guic148": "Wie lange ein Lauf arbeiten darf, bevor er stoppt. Standard in den Einstellungen ändern.",
+  "guic149": "Im Chat suchen",
+  "guic150": "Text im geöffneten Gespräch suchen",
+  "guic151": "Öffne zuerst einen Chat.",
+  "guic152": "Keine Treffer",
+  "guic153": "Vorheriger Treffer",
+  "guic154": "Nächster Treffer"
 }

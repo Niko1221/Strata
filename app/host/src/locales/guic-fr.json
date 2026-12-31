@@ -331,5 +331,11 @@
   "guic145": "4 heures",
   "guic146": "8 heures",
   "guic147": "Par défaut ({0})",
-  "guic148": "Durée maximale d’une exécution avant l’arrêt. Modifiez la valeur par défaut dans les Paramètres."
+  "guic148": "Durée maximale d’une exécution avant l’arrêt. Modifiez la valeur par défaut dans les Paramètres.",
+  "guic149": "Rechercher dans le chat",
+  "guic150": "Rechercher du texte dans la conversation ouverte",
+  "guic151": "Ouvrez d’abord un chat.",
+  "guic152": "Aucun résultat",
+  "guic153": "Résultat précédent",
+  "guic154": "Résultat suivant"
 }

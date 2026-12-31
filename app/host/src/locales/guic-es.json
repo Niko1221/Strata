@@ -331,5 +331,11 @@
   "guic145": "4 horas",
   "guic146": "8 horas",
   "guic147": "Predeterminado ({0})",
-  "guic148": "Cuánto tiempo puede ejecutarse una tarea antes de detenerse. Cambia el valor predeterminado en Ajustes."
+  "guic148": "Cuánto tiempo puede ejecutarse una tarea antes de detenerse. Cambia el valor predeterminado en Ajustes.",
+  "guic149": "Buscar en el chat",
+  "guic150": "Buscar texto en la conversación abierta",
+  "guic151": "Abre primero un chat.",
+  "guic152": "Sin coincidencias",
+  "guic153": "Coincidencia anterior",
+  "guic154": "Siguiente coincidencia"
 }
