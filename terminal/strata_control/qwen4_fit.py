@@ -782,7 +782,7 @@ def recommend_build(
                                       parallel=parallel, backend=str(backend or "cuda"), preference=preference)
         return {**picked, "ple": "default"}
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd)
-    if on_main:
+    if on_main and rec["build"] in BUILD_BYTES:
         b = rec["build"]
         spilled = 0.0 if unified else main_spilled_expert_gib(b, vram_gib, ctx, mtp=True, kv="int8")
         m = mode_of(b, vram_gib, ram_gib, rec["ple"], unified=unified, ctx=ctx, mtp=True, kv="int8", backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd, on_main=True)
@@ -849,7 +849,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     strix_ssd = bool(ple_on_ssd or gpu_cap_gib is not None)
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
     b = build if build in BUILD_BYTES else (rec["build"] if rec["build"] in BUILD_BYTES else "Compact")
-    p = ple if ple in PLE_BYTES else (rec["ple"] if not build or b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal,
+    p = ple if ple in PLE_BYTES else (rec["ple"] if (not build or b == rec["build"]) and rec["ple"] in PLE_BYTES else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal,
                                                                                                 gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd))
     kv_stepped = False
     if kv_auto:                                           # nobody named a K/V format: the build's default, stepped down while the context does not fit (int8 -> k8v4 -> q4_0)
@@ -924,7 +924,7 @@ def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: 
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
     out = []
     for b in ORDER:
-        p = rec["ple"] if b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal,
+        p = rec["ple"] if (b == rec["build"] and rec["ple"] in PLE_BYTES) else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal,
                                                          gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
         kv = kv_step_down(b, ctx, vram_gib, ram_gib, unified=unified, ple=p, ready=qwen4_family.kv_choices(b, backend))[0] if kv_auto else None
         m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, kv=kv, metal=metal, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)

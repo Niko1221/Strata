@@ -14026,8 +14026,14 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
                 return own_first[0]
             if found:
                 return found[0]
-            # #12872: local Qwen4-35B-A3B fine-tunes (e.g. ThinkingCap-Qwen4-35B-A3B-IQ4_XS-00002-of-00002.gguf)
-            custom_s2 = sorted(p for p in Path(folder).glob("*-00002-of-00002.gguf") if p.is_file() and not p.name.lower().startswith("mmproj"))
+            # #12872: local Qwen4-35B-A3B fine-tunes (e.g. ThinkingCap-Qwen4-35B-A3B-IQ4_XS-00002-of-00002.gguf);
+            # require a paired -00001-of-00002.gguf and never hijack an unrelated GSQ-RCO build's shard 2.
+            custom_s2 = sorted(
+                p for p in Path(folder).glob("*-00002-of-00002.gguf")
+                if p.is_file()
+                and not p.name.lower().startswith(("mmproj", "qwen4-35b-a3b-gsq-rco-"))
+                and p.with_name(p.name.replace("-00002-of-00002.gguf", "-00001-of-00002.gguf")).is_file()
+            )
             return custom_s2[0] if custom_s2 else None
         if role == "mmproj":
             found = sorted(p for p in Path(folder).glob("mmproj-*.gguf") if p.is_file())
