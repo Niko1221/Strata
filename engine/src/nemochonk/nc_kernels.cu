@@ -2268,7 +2268,7 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
 #if !defined(STRATA_USE_HIP)
         static const int gdp_exp_env = std::getenv("NCX_GDP_EXP") ? std::atoi(std::getenv("NCX_GDP_EXP")) : -1;
         const bool gdp_exp = (gdp_exp_env >= 0) ? (gdp_exp_env != 0) : (current_device_sm() == 75);
-        if (gdp_exp && n_hh == 3) {
+        if (gdp_exp && n_hh == 3 && T > 1) {
             ncpdl::launch(k_gdp_recurrence_warp128x8_exp, grid, dim3(128), 0, stream,
                 q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv,
                 decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
