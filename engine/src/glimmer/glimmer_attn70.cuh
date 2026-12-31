@@ -151,7 +151,7 @@ __global__ void __launch_bounds__(kWarps * 32) k_split_attention70(
             float tmax = -1e30f;
             for (int j = 0; j < kKT / 2; ++j) {
                 const int c = sc0 + j, t = kt0 + c;
-                const float x = (c < kt_len && t >= my_beg && t < my_end && (t < len || !kCausal || (my_mask >> (t - len) & 1u))) ? s_s[sr * kLdS + c] * scale : -1e30f;
+                const float x = (c < kt_len && t >= my_beg && t < my_end && (t < len || !kCausal || !row_mask || ((my_mask >> (t - len)) & 1u))) ? s_s[sr * kLdS + c] * scale : -1e30f;
                 s_s[sr * kLdS + c] = x;
                 tmax = fmaxf(tmax, x);
             }
