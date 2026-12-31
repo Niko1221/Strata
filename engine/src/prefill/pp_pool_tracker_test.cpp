@@ -98,6 +98,43 @@ int main() {
         CHECK(!tr.slot_touched(4 * MB, 6 * MB));
     }
 
+    // A loan can span several calls, including a shorter retry after cancellation.
+    {
+        PpPoolTracker tr;
+        tr.configure(32768, 0, 256, 2048, 24576, 256, 256, 7);
+        tr.configure_kv_planes(4096, 12288, 8192);
+        CHECK(tr.tracks_kv_planes());
+        tr.note_workspace_active(0);
+        CHECK(tr.slot_touched(0, 128));
+        CHECK(!tr.slot_touched(4096, 12288));
+        tr.note_workspace_active(4096);
+        tr.note_workspace_active(2048);
+        for (uint64_t base : {4096u, 12288u}) {
+            CHECK(tr.slot_touched(base + 4095, base + 4097));
+            CHECK(!tr.slot_touched(base + 4096, base + 8192));
+            CHECK(tr.slot_touched(base + 8191, base + 8193));
+        }
+        tr.note_extra_range(9000, 9010);
+        CHECK(tr.slot_touched(8999, 9001));
+        CHECK(tr.slot_touched(20480, 20500));   // scales
+        tr.note_workspace_active();
+        tr.note_workspace_active(1);
+        CHECK(tr.slot_touched(20479, 20480));
+        tr.reset_dirty();
+        tr.note_workspace_active(2048);
+        CHECK(!tr.slot_touched(6144, 8192));
+        tr.mark_all_dirty();
+        CHECK(tr.slot_touched(6144, 8192));
+
+        // A relayout invalidates the old range. Overlapping planes cannot be excluded.
+        tr.configure(32768, 0, 256, 2048, 24576, 256, 256, 7);
+        CHECK(!tr.tracks_kv_planes());
+        tr.configure_kv_planes(4096, 8192, 8192);
+        CHECK(!tr.tracks_kv_planes());
+        tr.note_workspace_active(1);
+        CHECK(tr.slot_touched(6144, 8192));
+    }
+
     std::printf("pp_pool_tracker_test: PASS\n");
     return 0;
 }
