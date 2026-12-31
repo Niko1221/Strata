@@ -39,9 +39,17 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
                                     int64_t captured, int64_t upto, bool include_index, std::string& error);
 // Diagnostic read-back after a synchronized restore. Uses 64 KiB of stack
 // workspace, compares authoritative bytes and resident draft-ring pages, and
-// fingerprints the authoritative payload only. Never changes model state.
+// fingerprints the authoritative payload only. Never changes model state. After a checkpoint
+// restore the moving spare index row has been rebuilt from that checkpoint's dead key;
+// pass it here to verify the reconstructed row as well as all immutable pooled rows.
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                            int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error);
+                            int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error,
+                            const uint8_t* restored_dead = nullptr);
+// Test-only synchronized readback of one restored carve, including its recurrent state.
+bool conversation_checkpoint_verify(const ConversationCheckpoint& saved, const SessionState& session,
+                                    const ModelGeometry& g, uint64_t& fingerprint, std::string& error);
+bool conversation_stage_verify(const SavedConversation& image, const SessionState& session, const ModelGeometry& g,
+                               const QsaState* draft, uint64_t& fingerprint, std::string& error);
 // Disk save without a host copy: the layer's authoritative K/V as a streamed source (same bytes and metadata as
 // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,

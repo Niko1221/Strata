@@ -1828,7 +1828,7 @@ int main() {
         std::vector<int32_t> live = chain(12).ids;
         live.push_back(112);                     // the prompt goes on past the deepest checkpoint
 
-        std::vector<ConversationCheckpoint> kept = conversation_checkpoints_prefixing(checks, live, false);
+        std::vector<ConversationCheckpoint> kept = conversation_checkpoints_prefixing(checks, live, {});
         check(kept.size() == 3, "#2518: every checkpoint that prefixes the prompt is carried, not only the longest");
         check(kept[0].ids.size() == 4 && kept[1].ids.size() == 8 && kept[2].ids.size() == 12,
               "#2518: the carried checkpoints keep the order and the lengths they had");
@@ -1836,18 +1836,28 @@ int main() {
               "#2518: a carried checkpoint is a copy of the state, not a reference to it");
 
         std::vector<int32_t> ends_at_eight = chain(8).ids;
-        std::vector<ConversationCheckpoint> shorter = conversation_checkpoints_prefixing(checks, ends_at_eight, false);
+        std::vector<ConversationCheckpoint> shorter = conversation_checkpoints_prefixing(checks, ends_at_eight, {});
         check(shorter.size() == 1 && shorter[0].ids.size() == 4,
               "#2518: a checkpoint as long as the prompt is not a prefix of it");
 
         ConversationCheckpoint diverging = chain(8);
         diverging.ids[6] = -7;
         std::vector<ConversationCheckpoint> mixed{chain(4), diverging};
-        check(conversation_checkpoints_prefixing(mixed, live, false).size() == 1,
+        check(conversation_checkpoints_prefixing(mixed, live, {}).size() == 1,
               "#2518: a checkpoint that diverges from the prompt is not carried");
 
-        check(conversation_checkpoints_prefixing(checks, live, true).empty(),
-              "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
+        check(conversation_checkpoints_prefixing(checks, live, {{0, 42}}).empty(),
+              "picture tokens alone do not establish identity");
+        checks[1].imgs = {{4, 11}};
+        checks[2].imgs = {{4, 11}, {8, 22}};
+        const auto& pictures = checks[2].imgs;
+        check(conversation_checkpoints_prefixing(checks, live, pictures).size() == 3, "same pictures");
+        check(conversation_checkpoints_prefixing(checks, live, {{4, 11}, {8, 33}}).size() == 2, "change second");
+        check(conversation_checkpoints_prefixing(checks, live, {{4, 22}, {8, 11}}).size() == 1, "reverse order");
+        check(conversation_checkpoints_prefixing(checks, live, {{5, 11}, {8, 22}}).size() == 1, "change offsets");
+        check(snapshot_boundary(pictures, {8, 12}, 4) && snapshot_boundary(pictures, {8, 12}, 8) &&
+              !snapshot_boundary(pictures, {8, 12}, 5) && !snapshot_boundary(pictures, {8, 12}, 11) &&
+              !snapshot_boundary(pictures, {8}, 12), "boundaries cannot bisect a picture");
     }
     gdsf_eviction_policy();
     std::printf("conversation_cache_test: %d checks passed\n", checks);
