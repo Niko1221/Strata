@@ -64544,7 +64544,7 @@
    ],
    "status": "opt-in",
    "owner": "spec",
-   "note": "Match length in tokens (0 or unset: off): when the prompt-lookup match is at least this long and the draft policy takes the lookup window, the MTP chain for that window ends after its first draft, which must still agree with the lookup. The windows can differ from a run without it (chosen before the last round is counted, and costs learned from round times): compare with STRATA_SPEC_FIXED=1 on both sides. Serial serve loop, deterministic proposals; not on Metal. Verified as always. Not measured yet.",
+   "note": "Match length in tokens (0 or unset: off): when the prompt-lookup match is at least this long and the draft policy takes the lookup window, the MTP chain for that window ends after its first draft, which must still agree with the lookup. The windows can differ from a run without it (chosen before the last round is counted, and costs learned from round times): compare with STRATA_SPEC_FIXED=1 on both sides. Serial serve loop, deterministic proposals; not on Metal. Verified as always. File edit +2.6 % decode with 8 (RX 7900 XT, Qwen4-35B-A3B).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -64574,7 +64574,7 @@
    ],
    "status": "opt-in",
    "owner": "spec",
-   "note": "As STRATA_MTP_LOOKUP_SKIP, but no MTP draft at all: the accepted rows only update the draft layer's K/V, and nothing checks the lookup before the window runs. Match length in tokens, best longer than STRATA_MTP_LOOKUP_SKIP; 0 or unset: off. Verified as always. Not measured yet.",
+   "note": "As STRATA_MTP_LOOKUP_SKIP, but no MTP draft at all: the accepted rows only update the draft layer's K/V, and nothing checks the lookup before the window runs. Match length in tokens, best longer than STRATA_MTP_LOOKUP_SKIP; 0 or unset: off. Verified as always. File edit +4.0 % decode with 24 and STRATA_MTP_LOOKUP_SKIP=8 (RX 7900 XT, Qwen4-35B-A3B).",
    "retire_after": "",
    "retired_in": ""
   },
