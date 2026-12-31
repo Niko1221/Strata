@@ -942,7 +942,15 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     std::vector<int32_t> vocab;
     // STRATA_DF2_HEAD=native: the drafter runs its head on the target's own resident head (every vocabulary row, no 213 MiB pruned copy, no vocabulary file read)
     // (a head on another card, a layer split's last stage, is not read in place: the pruned copy is gathered there and copied over, as before)
+#ifdef STRATA_Q4_LITE
+    // (a head on another card, or peer-split across cards with STRATA_PEER_HEAD_SPLIT=1, cannot be read in place)
+    const bool head_native = Dflash2Drafter::head_native() && (head_device < 0 || head_device == device_) && !head->is_split();
+    if (Dflash2Drafter::head_native() && head->is_split()) {
+        std::fprintf(stderr, "strata dflash2: STRATA_DF2_HEAD=native is incompatible with STRATA_PEER_HEAD_SPLIT=1\n");
+    }
+#else
     const bool head_native = Dflash2Drafter::head_native() && (head_device < 0 || head_device == device_);
+#endif
     if (!vocab_file.empty() && !head_native) {
         if (std::FILE* vf = std::fopen(vocab_file.c_str(), "rb")) {
             std::fseek(vf, 0, SEEK_END);
@@ -971,6 +979,16 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             }
         }
     }
+#ifdef STRATA_Q4_LITE
+    if (vocab.empty() && head->is_split()) {
+        if (Dflash2Drafter::head_native()) {
+            err = "dflash2: STRATA_DF2_HEAD=native is incompatible with STRATA_PEER_HEAD_SPLIT=1 (unset STRATA_DF2_HEAD or disable STRATA_PEER_HEAD_SPLIT)";
+        } else {
+            err = "dflash2: draft vocabulary file is empty or invalid (a valid --mtp-draft-vocab file is required with STRATA_PEER_HEAD_SPLIT=1)";
+        }
+        return false;
+    }
+#endif
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
     int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;

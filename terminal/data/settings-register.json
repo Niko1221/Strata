@@ -11283,6 +11283,38 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_SM89_GEMM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 3404,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [
+    "Ada (sm_89) q4_lite"
+   ],
+   "engine_defaults": [
+    "Ada (sm_89) q4_lite: 1"
+   ],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "cuda",
+   "note": "Default-ON (=1) on Ada (sm_89) for q4_lite (PR #12127): bitwise-identical sm_89 Q4/Q8 DFlash2 GEMM schedule (+0.49% TG, +0.63% PF on RTX 4090); set =0 to revert.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_STAGE",
    "backends": [
     "cuda-hip"
@@ -17229,6 +17261,38 @@
    "status": "opt-in",
    "owner": "cuda",
    "note": "Opt-in GB10 sm_121 single-warp fused GR down projection (PR #9620).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GDN_AB_KBURST",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 2406,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [
+    "Ada (sm_89) q4_lite"
+   ],
+   "engine_defaults": [
+    "Ada (sm_89) q4_lite: 1"
+   ],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "cuda",
+   "note": "Default-ON (=1) on Ada (sm_89) for q4_lite (PR #11831): uses gdn_ab_wide_kburst_kernel for aligned 4..8 token GDN verify windows; set =0 to revert.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48550,6 +48614,38 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_IQ4NL_GATHER_VECTOR",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 6967,
+     "backend": "cuda",
+     "fn": "env_int_or"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": 0,
+   "engine_sets": [
+    "Ada (sm_89) q4_lite"
+   ],
+   "engine_defaults": [
+    "Ada (sm_89) q4_lite: 1"
+   ],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "cuda",
+   "note": "Default-ON (=1) on Ada (sm_89) for q4_lite (PR #12459): vectorized aligned float4 IQ4_NL token embedding gathers (+0.63% p4096 PF on RTX 4090); set =0 to revert.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IQ4XS512_MIN",
    "backends": [
     "cpu"
@@ -76412,6 +76508,38 @@
    "status": "research",
    "owner": "prefill",
    "note": "Opt-in integer override (unset = auto): caps PLE prefill batch token count.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_BATCH_FUSED",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_ple_postops.cu",
+     "line": 442,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [
+    "Ada (sm_89) q4_lite"
+   ],
+   "engine_defaults": [
+    "Ada (sm_89) q4_lite: 1"
+   ],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "cuda",
+   "note": "Default-ON (=1) on Ada (sm_89) for q4_lite (PR #12455): fuses batched CUDA PLE normalizations at 2048 columns (5->3 launches, +1.00% p4096 PF on RTX 4090); set =0 to revert.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -234,6 +234,13 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 #ifdef STRATA_Q4_LITE
         // #12062 (B4): calibrated DFlash2 Tree-16 (+17.3% on RTX 4090 sm_89, lossless parity).
         if (main_vram_bytes >= (20ull << 30)) t.push_back({"STRATA_DF2_TREE16_CAL", "1"});
+        // v0.2.48 Ada (sm_89) 0-ULP speed wave (RTX 4090 ABBA, 100% bit-exact):
+        t.push_back({"STRATA_DF2_SM89_GEMM", "1"});
+        if (main_sm_count >= 114) t.push_back({"STRATA_AD102_B6_EXTRA", "1"});
+        t.push_back({"STRATA_PF_FUSED_TILE", "32"});
+        t.push_back({"STRATA_PLE_BATCH_FUSED", "1"});
+        t.push_back({"STRATA_IQ4NL_GATHER_VECTOR", "1"});
+        t.push_back({"STRATA_GDN_AB_KBURST", "1"});
 #endif
 #if defined(_WIN32)
         // R3: bring Windows CUDA >=64-SM Ada cards (RTX 4080/4090/L40S; excludes <64-SM 4060/4070) to Linux GDN_TC parity.
