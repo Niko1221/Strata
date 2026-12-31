@@ -1042,9 +1042,7 @@ struct Layer {
         std::mutex m;
         CopyableMutex() = default;
         CopyableMutex(const CopyableMutex&) {}
-        [[maybe_unused]] CopyableMutex& operator=(const CopyableMutex&) { return *this; }
         CopyableMutex(CopyableMutex&&) noexcept {}
-        [[maybe_unused]] CopyableMutex& operator=(CopyableMutex&&) noexcept { return *this; }
     };
     mutable CopyableMutex cpu_hits_mu;
     std::vector<int> cpu_hits;                  // CPU-lane experts used since the cache last looked
@@ -1786,6 +1784,7 @@ struct Model::Impl {
     std::function<bool(int, int)> vmm_evict_cb;
 
     bool vmm_init_pools(std::string& err) {
+        (void)err;
         const char* ev = std::getenv("DS4_VMM_KV");
         if (ev == nullptr || std::atoi(ev) == 0) return true;
         vmm_api.load();
