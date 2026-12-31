@@ -184,9 +184,19 @@ export function runCuaSelfTest(binaryPath, { spawnImpl = spawnSync, timeoutMs = 
     if (raw) {
       try {
         const parsed = JSON.parse(raw);
+        const steps = Array.isArray(parsed?.steps)
+          ? parsed.steps
+          : Array.isArray(parsed?.probes)
+            ? parsed.probes.map((p, i) => ({
+                id: String(p?.label ?? `probe-${i}`),
+                message: String(p?.message ?? p?.label ?? `Probe ${i + 1}`),
+                status: p?.status === 'ok' || p?.status === 'pass' ? 'pass' : 'fail',
+                fix: typeof p?.fix === 'string' ? p.fix : null,
+              }))
+            : [];
         return {
           ok: Boolean(parsed?.ok),
-          steps: Array.isArray(parsed?.steps) ? parsed.steps : [],
+          steps,
           fixes: Array.isArray(parsed?.fixes) ? parsed.fixes : [],
           note: typeof parsed?.note === 'string' ? parsed.note : null,
           examplePrompt: typeof parsed?.example_prompt === 'string' ? parsed.example_prompt : null,

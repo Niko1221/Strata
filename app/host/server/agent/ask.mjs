@@ -159,6 +159,7 @@ function computerUseAsk(action, args = {}) {
     case 'double_click':
     case 'right_click':
     case 'drag':
+    case 'hover':
     case 'scroll':
     case 'move_cursor': {
       const verbs = {
@@ -166,6 +167,7 @@ function computerUseAsk(action, args = {}) {
         double_click: 'Double-click',
         right_click: 'Right-click',
         drag: 'Drag',
+        hover: 'Hover',
         scroll: 'Scroll',
         move_cursor: 'Move the cursor',
       };

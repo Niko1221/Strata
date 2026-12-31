@@ -168,6 +168,28 @@ test('runCuaSelfTest and revokeCuaSessions handle pass, failure, and thrown erro
   assert.equal(pass.steps.length, 1);
   assert.equal(pass.examplePrompt, 'Open Calculator');
 
+  const probesPass = runCuaSelfTest('/bin/cua-driver', {
+    spawnImpl: () => ({
+      status: 0,
+      stdout: JSON.stringify({
+        ok: true,
+        build: { version: '0.91.0' },
+        probes: [
+          { label: 'binary', message: 'cua-driver 0.91.0', status: 'ok' },
+          { label: 'UI Automation', message: 'CoCreateInstance succeeded', status: 'ok' },
+          { label: 'optional', message: 'Needs setup', status: 'warn', fix: 'Check setting' },
+        ],
+      }),
+      stderr: '',
+    }),
+  });
+  assert.equal(probesPass.ok, true);
+  assert.deepEqual(probesPass.steps, [
+    { id: 'binary', message: 'cua-driver 0.91.0', status: 'pass', fix: null },
+    { id: 'UI Automation', message: 'CoCreateInstance succeeded', status: 'pass', fix: null },
+    { id: 'optional', message: 'Needs setup', status: 'fail', fix: 'Check setting' },
+  ]);
+
   const fail = runCuaSelfTest('/bin/cua-driver', {
     spawnImpl: () => ({
       status: 1,
@@ -319,7 +341,7 @@ test('profile wires mcp-strata-computer-use, --text-only mode logic, prompt guid
 // ---------------------------------------------------------------- computer-use-guard.mjs & strata-gate.mjs
 
 test('gate allows read-only Cua tools in Manual/Plan, asks for mutations in Manual, and denies clipboard_read & mutations in Plan/Unattended', () => {
-  const readTools = ['list_windows', 'get_window_state', 'get_desktop_state', 'verify_state', 'health_report', 'check_permissions'];
+  const readTools = ['list_windows', 'get_window_state', 'get_desktop_state', 'verify_state', 'health_report', 'check_permissions', 'active_context', 'browser_window_tabs', 'screen_lock'];
   for (const action of readTools) {
     assert.ok(COMPUTER_USE_LOOKING.has(action));
     const tool = `${COMPUTER_USE_SERVER}${action}`;
@@ -340,6 +362,7 @@ test('gate allows read-only Cua tools in Manual/Plan, asks for mutations in Manu
     ['click', { element_token: 'btn_save' }, /Click on element btn_save/],
     ['click', { pid: 4242, x: 100.4, y: 200.6 }, /Click on PID 4242 at \(100, 201\)/],
     ['double_click', { x: 10, y: 20 }, /Double-click on \(10, 20\)/],
+    ['hover', { x: 50, y: 60 }, /Hover over \(50, 60\)/],
     ['right_click', { pid: 77 }, /Right-click on PID 77/],
     ['type_text', { text: 'hello world' }, /Type text into an app: “hello world”/],
     ['hotkey', { keys: ['ctrl', 's'] }, /Press the keyboard shortcut ctrl\+s/],
@@ -424,6 +447,10 @@ test('askFor returns plain-English desktop approval card descriptors for Cua Dri
   assert.deepEqual(
     askFor(`${COMPUTER_USE_SERVER}click`, { element_token: 's1:4' }),
     { id: 'desktop-click', params: ['Click'], why: 'desktop-action-why', detail: 'element s1:4' },
+  );
+  assert.deepEqual(
+    askFor(`${COMPUTER_USE_SERVER}hover`, { x: 50, y: 60 }),
+    { id: 'desktop-click', params: ['Hover'], why: 'desktop-action-why', detail: '(50, 60)' },
   );
   assert.deepEqual(
     askFor(`${COMPUTER_USE_SERVER}type_text`, { text: 'hello world' }),

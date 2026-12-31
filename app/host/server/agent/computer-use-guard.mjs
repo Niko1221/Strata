@@ -43,6 +43,9 @@ export const COMPUTER_USE_LOOKING = new Set([
   'parse_visual_regions',
   'zoom',
   'page',
+  'active_context',
+  'browser_window_tabs',
+  'screen_lock',
 ]);
 
 const PID_FIELDS = ['pid', 'target_pid', 'process_id'];
@@ -107,6 +110,8 @@ export function computerUseManualDecision(action, args = {}) {
     }
     case 'drag':
       return ask(target ? `Drag on the screen (${target})` : 'Drag on the screen');
+    case 'hover':
+      return ask(target ? `Hover over ${target}` : 'Hover on the screen');
     case 'type_text':
     case 'set_value': {
       const preview = clip(args?.text ?? args?.value ?? '', 80);
@@ -159,6 +164,7 @@ export function computerUseManualDecision(action, args = {}) {
     case 'set_config':
     case 'install_extension':
       return ask('Change Cua Driver settings');
+    case 'set_agent_cursor':
     case 'set_agent_cursor_enabled':
     case 'set_agent_cursor_motion':
     case 'set_agent_cursor_theme':
