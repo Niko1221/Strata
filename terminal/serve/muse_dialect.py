@@ -437,16 +437,24 @@ def _lookup_tool_types(types: dict | None, name: str) -> dict | None:
     return matched[0] if len(matched) == 1 else None
 
 
-def calls_in(block: str, types_or_is_string=None, *, allow_unclosed: bool = False, string_ok: bool = False) -> list[str]:
+def calls_in(block: str, types_or_is_string=None, *, allow_unclosed: bool | None = None, string_ok: bool = False) -> list[str]:
     """Every call the block spells, in order, as the XML call texts OutputParser reads. Each opener (`<atem:invoke`,
     `<function=F`, `<function name=F`) takes the text up to the next opener, so whichever spelling of parameters follows is
     read by `_params` (JSON in `<arguments>`, or `<parameter=K`, or `<atem:parameter name=K`).  An invocation without its
-    matching closing tag is rejected unless `allow_unclosed=True` on a natural model stop."""
-    return _scan_calls(block, types_or_is_string, allow_unclosed=allow_unclosed, string_ok=string_ok)[0]
+    matching closing tag is rejected unless `allow_unclosed=True` on a natural model stop (or a direct schema-less
+    `calls_in(block)` call ending right after a complete JSON value, `#11397`)."""
+    return _scan_calls(
+        block,
+        types_or_is_string,
+        allow_unclosed=bool(allow_unclosed),
+        string_ok=string_ok,
+        allow_unclosed_direct=(allow_unclosed is None and types_or_is_string is None),
+    )[0]
 
 
 def _scan_calls(block: str, types_or_is_string=None, target_pos: int | None = None, *,
-                allow_unclosed: bool = False, string_ok: bool = False) -> tuple[list[str], bool]:
+                allow_unclosed: bool = False, string_ok: bool = False,
+                allow_unclosed_direct: bool = False) -> tuple[list[str], bool]:
     is_string = types_or_is_string if callable(types_or_is_string) else None
     types = None if is_string is not None else types_or_is_string
     out: list[str] = []
@@ -505,6 +513,23 @@ def _scan_calls(block: str, types_or_is_string=None, target_pos: int | None = No
                             if param_is_str:
                                 close_pos = len(inner)
                                 recovered_unclosed = True
+        elif close_pos < 0 and allow_unclosed_direct:
+            # #11397: direct schema-less calls_in(block) recovers a single unclosed ATEM parameter whose value is
+            # complete finite JSON (still rejecting truncated JSON).
+            tail_inner = inner.strip()
+            if m.group(1) is not None and inner_scanned and tail_inner.endswith(("}", "]")):
+                last_s, _last_e, last_k, last_v, last_closed = inner_scanned[-1]
+                if not last_closed:
+                    cand_val = last_v.strip()
+                    if last_k is not None and cand_val.startswith(("{", "[")):
+                        try:
+                            strict_json(cand_val)
+                            close_pos = len(inner)
+                            recovered_unclosed = True
+                        except (ValueError, RecursionError):
+                            pass
+                else:
+                    close_pos = len(inner)
         if close_pos < 0:
             continue                                          # incomplete invocation: text, never a call
         body_inner = inner[:close_pos]
@@ -1053,7 +1078,7 @@ class MuseDialect:
         tap, self._tap = self._tap, None
         self._prev_char, self._at_line_start = ">", False
         if tap is None or not tap.announced:
-            calls = calls_in(block, self._call_type_arg())
+            calls = calls_in(block, self._call_type_arg(), allow_unclosed=False)
             if calls:
                 if self.state == "tool":
                     self._tool_channel_emitted_call = True
@@ -1281,7 +1306,7 @@ class MuseDialect:
         if self.stream_args:
             self._finish_block(out, body)
             return True
-        calls = calls_in(body, self._call_type_arg())
+        calls = calls_in(body, self._call_type_arg(), allow_unclosed=False)
         for c in calls:
             self._tool_channel_emitted_call = True
             self._emit_content(out, c)
@@ -1308,7 +1333,7 @@ class MuseDialect:
         if not blocks or text[pos:].strip() or not _BARE_P.match(text):
             return []
         block = f'{CALLS_OPEN}\n<atem:invoke name="{name}">\n{text}\n{_CLOSES_ATEM[0]}\n{CALLS_CLOSE}'
-        return calls_in(block, self._call_type_arg())
+        return calls_in(block, self._call_type_arg(), allow_unclosed=False)
 
     def _bare_start(self, buf: str) -> bool:
         """#11818: `buf` opens a parameter block with no call opener before it in a declared tool's channel."""
@@ -1373,7 +1398,7 @@ class MuseDialect:
         if self.stream_args:
             self._finish_block(out, block)
             return True
-        calls = calls_in(block, self._call_type_arg())
+        calls = calls_in(block, self._call_type_arg(), allow_unclosed=False)
         for c in calls:
             if self.state == "tool":
                 self._tool_channel_emitted_call = True
@@ -1638,7 +1663,7 @@ class MuseDialect:
         if self.stream_args:
             self._finish_block(out, block)
             return True
-        calls = calls_in(block, self._call_type_arg())
+        calls = calls_in(block, self._call_type_arg(), allow_unclosed=False)
         for c in calls:
             self._emit_content(out, c)
         if not calls:

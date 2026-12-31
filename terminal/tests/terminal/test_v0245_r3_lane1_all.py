@@ -415,9 +415,9 @@ class TestA24AllTwelveFixes(unittest.TestCase):
         self.assertIsNone(parsed["vals"][1])
         self.assertIsNone(parsed["vals"][2])
         self.assertIsNone(parsed["vals"][3]["nested"])
-        # coerce_value sanitizes JSON text containing NaN/Infinity into valid Python None
+        # #11177: coerce_value rejects non-finite JSON numbers via strict_json and keeps the raw text intact
         coerced = frontend.coerce_value('{"a": [NaN, Infinity, -Infinity, 2]}', "object")
-        self.assertEqual(coerced, {"a": [None, None, None, 2]})
+        self.assertEqual(coerced, '{"a": [NaN, Infinity, -Infinity, 2]}')
 
     def test_9271_deleted_vision_file_evicted_from_cache(self):
         import hashlib

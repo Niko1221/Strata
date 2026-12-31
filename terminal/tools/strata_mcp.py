@@ -2113,7 +2113,7 @@ class Strata:
         elif cached and not fresh and stale_ok:
             self._refresh_hardware_later()
             hw = dict(cached[1])
-        elif not fresh and (on_disk := self._load_hw_cache_file()) is not None:
+        elif not cached and not fresh and (on_disk := self._load_hw_cache_file()) is not None:
             self._hw_cache = on_disk
             self._refresh_hardware_later()
             hw = dict(on_disk[1])

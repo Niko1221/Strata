@@ -663,6 +663,7 @@ def _backend_disk_write(key, result, environ) -> None:
 def detect_backend(environ=None) -> tuple[str | None, str]:
     """(backend, how) for this machine: the engine family its GPU needs. Bounded, read-only probes of tools that are
     already installed; ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
+    use_cache = (environ is None or any(k in environ for k in (ENV_DIR, "LOCALAPPDATA", "XDG_DATA_HOME", "HOME", "USERPROFILE")))
     environ = os.environ if environ is None else environ
     forced = split_backend(environ.get(ENV_BACKEND, ""))[0]      # "hip-rdna2" starts the hip family (the package choice reads the variant)
     if forced:
@@ -674,6 +675,8 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
         return chosen, "saved choice"
     if host_platform().startswith("macos"):
         return "metal", "platform"
+    if not use_cache:
+        return _detect_backend_probes()
     disk_key = (environ.get(ENV_BACKEND, ""), chosen, host_platform(), os.name)
     mem_key = (*disk_key, str(_backend_disk_file(environ)))
     if mem_key in _BACKEND_CACHE:
