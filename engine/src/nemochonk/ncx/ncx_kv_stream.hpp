@@ -615,8 +615,21 @@ struct KvStreamLayer {
 #if defined(_WIN32)
         (void)VirtualFree(p, len, MEM_DECOMMIT);
 #else
+        // Replace the pages with a fresh inaccessible mapping, as kv_lazy_drop() does (strata/core/kv_lazy.hpp). On ROCm,
+        // mprotect(PROT_NONE) on the old mapping after hipHostUnregister breaks the next commit + hipHostRegister of the same
+        // addresses: the first GPU write to them faults "Page not present" (#12264, #12387).
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+#if defined(MAP_NORESERVE)
+        flags |= MAP_NORESERVE;
+#endif
+        if (mmap(p, len, PROT_NONE, flags, -1, 0) != MAP_FAILED) {
+#if defined(MADV_NOHUGEPAGE)
+            (void)madvise(p, len, MADV_NOHUGEPAGE);  // the new mapping does not inherit va_reserve()'s advice
+#endif
+            return;
+        }
+        // The old mapping is still in place: free its pages, but leave it accessible (PROT_NONE is what breaks re-pinning).
         (void)madvise(p, len, MADV_DONTNEED);
-        (void)mprotect(p, len, PROT_NONE);
 #endif
     }
 
