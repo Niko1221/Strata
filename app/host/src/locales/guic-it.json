@@ -353,5 +353,6 @@
   "guic167": "Mostra nel Finder",
   "guic168": "Copia selezione",
   "guic169": "Impossibile aprire la cartella",
-  "guic170": "Trascina per spostare · Doppio clic per ripristinare la posizione"
+  "guic170": "Trascina per spostare · Doppio clic per ripristinare la posizione",
+  "guic171": "Il modello locale si è arrestato o è stato ricaricato durante questo turno. Invia di nuovo il messaggio per continuare."
 }

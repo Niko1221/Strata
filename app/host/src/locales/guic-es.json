@@ -353,5 +353,6 @@
   "guic167": "Mostrar en el Finder",
   "guic168": "Copiar selección",
   "guic169": "No se pudo abrir la carpeta",
-  "guic170": "Arrastra para mover · Doble clic para restablecer la posición"
+  "guic170": "Arrastra para mover · Doble clic para restablecer la posición",
+  "guic171": "El modelo local se detuvo o se volvió a cargar durante este turno. Envía tu mensaje de nuevo para continuar."
 }

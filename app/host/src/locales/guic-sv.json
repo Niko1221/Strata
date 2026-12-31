@@ -353,5 +353,6 @@
   "guic167": "Visa i Finder",
   "guic168": "Kopiera markering",
   "guic169": "Kunde inte öppna mappen",
-  "guic170": "Dra för att flytta · Dubbelklicka för att återställa positionen"
+  "guic170": "Dra för att flytta · Dubbelklicka för att återställa positionen",
+  "guic171": "Den lokala modellen stoppades eller laddades om under den här rundan. Skicka ditt meddelande igen för att fortsätta."
 }

@@ -1693,10 +1693,17 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
     const check = legacyChecks.get(instance);
     if (check?.generation === generation && check.expires > Date.now()) return;
     let status;
-    try { status = await control.status(instance.profile); } catch { /* unverified */ }
+    let statusFailed = false;
+    try { status = await control.status(instance.profile); } catch { statusFailed = true; }
     if (generation !== resumeGeneration) return;
     if (!reportedIdentities.has(instance) && status?.ok !== false && status?.state === 'ready' && status.instance_id === known) {
       legacyChecks.set(instance, {generation, expires: Date.now() + 30_000});
+      return;
+    }
+    // Transient Control CLI timeout/error while the already-verified server still authenticated /metrics:
+    // drop the 30s cache so the next poll retries, without falsely evicting an active local route (#12866).
+    if (statusFailed && !unverified.has(instance)) {
+      legacyChecks.delete(instance);
       return;
     }
   }

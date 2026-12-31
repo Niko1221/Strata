@@ -3949,11 +3949,12 @@ export function withEarlierConversation(history, message, window = 0) {
 
 /** Local routes precede network providers in the profile and its key table. */
 export function activeLocalTarget(profile, key, instances) {
-  const index = profile.routes.findIndex(r => r.kind === 'local' &&
-    (r.route === key || Object.values(r.shaped ?? {}).includes(key)));
+  const localRoutes = profile.routes.filter(r => r.kind === 'local');
+  const index = localRoutes.findIndex(r =>
+    r.route === key || Object.values(r.shaped ?? {}).includes(key));
   if (index < 0) return null;
-  const route = profile.routes[index];
-  const base = profile.shapeTargets[route.shaped?.[0]];
+  const route = localRoutes[index];
+  const base = profile.shapeTargets[key] ?? profile.shapeTargets[route.shaped?.[0]];
   if (!base) return null;
   const live = instances.find(i => i.id === route.instanceId);
   return live && live.modelId === route.modelId && live.baseUrl === base &&

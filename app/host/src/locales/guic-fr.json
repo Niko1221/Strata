@@ -353,5 +353,6 @@
   "guic167": "Afficher dans le Finder",
   "guic168": "Copier la sélection",
   "guic169": "Impossible d’ouvrir le dossier",
-  "guic170": "Faire glisser pour déplacer · Double-cliquer pour réinitialiser"
+  "guic170": "Faire glisser pour déplacer · Double-cliquer pour réinitialiser",
+  "guic171": "Le modèle local s’est arrêté ou a été rechargé pendant ce tour. Envoyez de nouveau votre message pour continuer."
 }

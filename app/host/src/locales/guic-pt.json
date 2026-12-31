@@ -353,5 +353,6 @@
   "guic167": "Mostrar no Finder",
   "guic168": "Copiar seleção",
   "guic169": "Não foi possível abrir a pasta",
-  "guic170": "Arraste para mover · Clique duas vezes para redefinir a posição"
+  "guic170": "Arraste para mover · Clique duas vezes para redefinir a posição",
+  "guic171": "O modelo local foi interrompido ou recarregado durante este turno. Envie sua mensagem novamente para continuar."
 }

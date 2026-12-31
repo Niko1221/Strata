@@ -353,5 +353,6 @@
   "guic167": "Im Finder anzeigen",
   "guic168": "Auswahl kopieren",
   "guic169": "Ordner konnte nicht geöffnet werden",
-  "guic170": "Zum Verschieben ziehen · Doppelklick zum Zurücksetzen"
+  "guic170": "Zum Verschieben ziehen · Doppelklick zum Zurücksetzen",
+  "guic171": "Das lokale Modell wurde während dieses Schritts gestoppt oder neu geladen. Senden Sie Ihre Nachricht erneut, um fortzufahren."
 }
