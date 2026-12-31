@@ -4759,8 +4759,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free, const char* reason) {
 void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
     if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
     const size_t goal = target_bytes > 0 ? std::min(target_bytes, pool_arena.reserved_bytes()) : pool_arena.reserved_bytes();
-    if (goal <= pool_arena.mapped_bytes()) return;
-    const size_t mapped = pool_arena.grow_to(goal);
+    const size_t mapped = goal > pool_arena.mapped_bytes() ? pool_arena.grow_to(goal) : pool_arena.mapped_bytes();
     int nh = tier.nhot_active;
     while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;
     if (nh > tier.nhot_active) {
@@ -5009,6 +5008,7 @@ size_t Engine::trim_kv_for(int keep_tokens) {
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
     const size_t ret_before = kv_arena.returned_chunks();
     if (pool_elastic && tier.nhot_active < tier.nhot &&
+        kv_arena.granule() == pool_arena.granule() &&
         pool_arena.chunk_size() == pool_arena.granule()) {
         kv_arena.shrink_with(safe_keep, [&](auto h) { return pool_arena.give_chunk(h); });
     } else {
