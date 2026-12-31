@@ -1972,6 +1972,139 @@ void test_mhsp_pack_and_transpose_parity_and_negatives(const fs::path& conf) {
     ++g_passed;
 }
 
+std::vector<uint8_t> build_generic_global_mkkv(uint16_t version,
+                                               uint16_t n_kv_heads,
+                                               uint32_t n_tokens,
+                                               const std::vector<uint16_t>& layer_ids,
+                                               uint16_t head_dim,
+                                               uint8_t v1_is_global = 1u) {
+    auto push_u16 = [](std::vector<uint8_t>& b, uint16_t v) {
+        b.push_back(static_cast<uint8_t>(v & 0xFFu));
+        b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    };
+    auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        b.push_back(static_cast<uint8_t>(v & 0xFFu));
+        b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        b.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        b.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    };
+    std::vector<uint8_t> out;
+    out.insert(out.end(), {'M', 'K', 'K', 'V'});
+    push_u16(out, version);
+    out.push_back(8u);  // scope_id = 8 (generic_global)
+    out.push_back(version == 1u ? 0u : 0xFFu);  // BF16 or mixed_v2
+    push_u16(out, 0u);  // group_size = 0
+    push_u16(out, n_kv_heads);
+    push_u32(out, n_tokens);
+    push_u16(out, static_cast<uint16_t>(layer_ids.size()));
+    push_u16(out, 0u);  // flags = 0
+    const uint32_t dlen = n_tokens * static_cast<uint32_t>(n_kv_heads) * static_cast<uint32_t>(head_dim) * 2u;
+    for (uint16_t lid : layer_ids) {
+        push_u16(out, lid);
+        push_u16(out, head_dim);
+        if (version == 1u) {
+            out.push_back(v1_is_global);
+            out.push_back(0u);
+        } else {
+            out.push_back(1u);  // v2 BF16
+            out.push_back(0u);
+            out.push_back(0u);
+            out.push_back(0u);
+        }
+        push_u32(out, dlen);
+        push_u32(out, dlen);
+        push_u32(out, 0u);
+        push_u32(out, 0u);
+        // BF16 1.0 = 0x3F80
+        for (uint32_t i = 0; i < dlen; i += 2u) {
+            out.push_back(0x80u);
+            out.push_back(0x3Fu);
+        }
+        for (uint32_t i = 0; i < dlen; i += 2u) {
+            out.push_back(0x80u);
+            out.push_back(0x3Fu);
+        }
+    }
+    return out;
+}
+
+void test_gemma4_30l_60l_e2b_generic_global_and_fail_closed(const fs::path& conf) {
+    const auto legacy_fa4 = read_raw_file(conf / "positive/mkkv_v2_mixed_l23q8_restq4.mkkv");
+    T_CHECK(!legacy_fa4.empty());
+
+    SparseRopeConfig rope{};
+    rope.style = SparseRopeStyle::Gemma4Proportional;
+    rope.head_dim = 512;
+    rope.rot_dim = 128;
+    rope.freq_base = 1000000.0;
+    rope.freq_scale = 1.0;
+
+    // 1. Gemma 4 30L (26B-A4B): global [5,11,17,23,29] (2 global KV heads / 8 SWA KV heads)
+    std::vector<SparseLayerConfig> cfgs30;
+    for (uint16_t l = 0; l < 30; ++l) {
+        const bool is_gl = ((l % 6u) == 5u);
+        cfgs30.push_back({l, is_gl, static_cast<uint16_t>(is_gl ? 2u : 8u),
+                          static_cast<uint16_t>(is_gl ? 512u : 256u), is_gl ? 0u : 512u});
+    }
+    SparseGlobalKvCache cache30(cfgs30, 64);
+    std::string err;
+
+    // CRITICAL: 24L fa_5_11_17_23 page MUST fail closed on 30L (layer 29 omitted)!
+    T_CHECK(cache30.hydrate_mkkv(legacy_fa4.data(), legacy_fa4.size(), 0, 0, rope,
+                                 "mongrelkv:salt30_legacy", false, err) ==
+            MongrelKvStatus::UnsupportedArchitecture);
+    T_CHECK(cache30.seq_len() == 0u);
+
+    // Valid scope_id=8 generic_global v2 page for 30L succeeds (including non-zero pos_offset RoPE rebase!)
+    const auto p30 = build_generic_global_mkkv(2u, 2u, 2u, {5, 11, 17, 23, 29}, 512u);
+    T_CHECK(cache30.hydrate_mkkv(p30.data(), p30.size(), 8, 0, rope,
+                                 "mongrelkv:salt30_ok", false, err) == MongrelKvStatus::Ok);
+    T_CHECK(cache30.seq_len() == 10u);
+    // strict_bolt_geometry=true MUST reject scope_id=8!
+    T_CHECK(cache30.hydrate_mkkv(p30.data(), p30.size(), 0, 0, rope,
+                                 "mongrelkv:salt30_strict", true, err) != MongrelKvStatus::Ok);
+
+    // 2. Gemma 4 60L (31B): global [5,11,17,23,29,35,41,47,53,59] (4 global KV heads / 16 SWA KV heads)
+    std::vector<SparseLayerConfig> cfgs60;
+    for (uint16_t l = 0; l < 60; ++l) {
+        const bool is_gl = ((l % 6u) == 5u);
+        cfgs60.push_back({l, is_gl, static_cast<uint16_t>(is_gl ? 4u : 16u),
+                          static_cast<uint16_t>(is_gl ? 512u : 256u), is_gl ? 0u : 512u});
+    }
+    SparseGlobalKvCache cache60(cfgs60, 64);
+    // 24L page & 30L page MUST fail closed on 60L!
+    T_CHECK(cache60.hydrate_mkkv(legacy_fa4.data(), legacy_fa4.size(), 0, 0, rope,
+                                 "mongrelkv:salt60_24l", false, err) ==
+            MongrelKvStatus::UnsupportedArchitecture);
+    T_CHECK(cache60.hydrate_mkkv(p30.data(), p30.size(), 0, 0, rope,
+                                 "mongrelkv:salt60_30l", false, err) ==
+            MongrelKvStatus::UnsupportedArchitecture);
+    const auto p60 = build_generic_global_mkkv(1u, 4u, 2u, {5, 11, 17, 23, 29, 35, 41, 47, 53, 59}, 512u);
+    T_CHECK(cache60.hydrate_mkkv(p60.data(), p60.size(), 4, 0, rope,
+                                 "mongrelkv:salt60_ok", false, err) == MongrelKvStatus::Ok);
+    T_CHECK(cache60.seq_len() == 6u);
+
+    // 3. Gemma 4 E2B: global [4, 9, 14] (1 global KV head) + negative wire checks
+    std::vector<SparseLayerConfig> cfgs_e2b;
+    for (uint16_t l = 0; l < 15; ++l) {
+        const bool is_gl = ((l % 5u) == 4u);
+        cfgs_e2b.push_back({l, is_gl, 1u, static_cast<uint16_t>(is_gl ? 512u : 256u), is_gl ? 0u : 512u});
+    }
+    SparseGlobalKvCache cache_e2b(cfgs_e2b, 32);
+    const auto pe2b = build_generic_global_mkkv(2u, 1u, 2u, {4, 9, 14}, 512u);
+    T_CHECK(cache_e2b.hydrate_mkkv(pe2b.data(), pe2b.size(), 0, 0, rope,
+                                   "mongrelkv:salte2b_ok", false, err) == MongrelKvStatus::Ok);
+    // Non-ascending layer_ids rejected
+    const auto bad_order = build_generic_global_mkkv(2u, 1u, 1u, {9, 4, 14}, 512u);
+    T_CHECK(cache_e2b.hydrate_mkkv(bad_order.data(), bad_order.size(), 0, 0, rope,
+                                   "mongrelkv:salte2b_ord", false, err) != MongrelKvStatus::Ok);
+    // v1 is_global==0 rejected
+    const auto bad_v1 = build_generic_global_mkkv(1u, 1u, 1u, {4, 9, 14}, 512u, /*v1_is_global=*/0u);
+    T_CHECK(cache_e2b.hydrate_mkkv(bad_v1.data(), bad_v1.size(), 0, 0, rope,
+                                   "mongrelkv:salte2b_v1", false, err) != MongrelKvStatus::Ok);
+    ++g_passed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1992,6 +2125,7 @@ int main(int argc, char** argv) {
     test_pr_review_security_regressions(conf);
     test_fast_crc32_and_sha256_parity();
     test_mhsp_pack_and_transpose_parity_and_negatives(conf);
+    test_gemma4_30l_60l_e2b_generic_global_and_fail_closed(conf);
 
     std::printf("Strata MongrelKV tests: %s (%d groups passed, %d failed)\n",
                 g_failed == 0 ? "PASS" : "FAIL", g_passed, g_failed);

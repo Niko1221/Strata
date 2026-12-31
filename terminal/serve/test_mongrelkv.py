@@ -1098,6 +1098,50 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                 policy=pol_mhsp, store=store, model_arch="qwen4exp", family="qwen4", is_mock=False,
             )
 
+    def test_scope_8_generic_global_validation(self) -> None:
+        import struct
+
+        mk = mk_srv._import_mongrelkv()
+
+        def _make_scope8(version: int, n_kv_heads: int, n_tokens: int, lids: list[int], hd: int, v1_is_glob: int = 1) -> bytes:
+            out = bytearray()
+            out.extend(struct.pack("<4sHBBHHIHH", b"MKKV", version, 8, 0 if version == 1 else 0xFF, 0, n_kv_heads, n_tokens, len(lids), 0))
+            dlen = n_tokens * n_kv_heads * hd * 2
+            payload = b"\x80\x3f" * (dlen // 2)
+            for lid in lids:
+                if version == 1:
+                    out.extend(struct.pack("<HHBBIIII", lid, hd, v1_is_glob, 0, dlen, dlen, 0, 0))
+                else:
+                    out.extend(struct.pack("<HHBBBBIIII", lid, hd, 1, 0, 0, 0, dlen, dlen, 0, 0))
+                out.extend(payload)
+                out.extend(payload)
+            return bytes(out)
+
+        # Gemma 4 30L, 60L, E2B valid scope_id=8 pages
+        for ver, nkv, lids in (
+            (2, 2, [5, 11, 17, 23, 29]),
+            (1, 4, [5, 11, 17, 23, 29, 35, 41, 47, 53, 59]),
+            (2, 1, [4, 9, 14]),
+        ):
+            blob = _make_scope8(ver, nkv, 2, lids, 512)
+            summ = mk_srv._validate_mkkv_summary(mk, blob, strict_bolt_geometry=False)
+            self.assertEqual(summ.page_format, "mkkv")
+            self.assertEqual(summ.mkkv_layer_ids, tuple(lids))
+            self.assertFalse(summ.has_local_swa)
+            self.assertEqual(summ.mkkv_n_kv_heads, nkv)
+            with self.assertRaises(ValueError):
+                mk_srv._validate_mkkv_summary(mk, blob, strict_bolt_geometry=True)
+
+        # Negative cases: non-ascending, v1 is_global=0, n_layers=0, n_layers=65
+        with self.assertRaises(ValueError):
+            mk_srv._validate_mkkv_summary(mk, _make_scope8(2, 2, 1, [11, 5], 64))
+        with self.assertRaises(ValueError):
+            mk_srv._validate_mkkv_summary(mk, _make_scope8(1, 2, 1, [5, 11], 64, v1_is_glob=0))
+        with self.assertRaises(ValueError):
+            mk_srv._validate_mkkv_summary(mk, _make_scope8(2, 2, 1, [], 64))
+        with self.assertRaises(ValueError):
+            mk_srv._validate_mkkv_summary(mk, _make_scope8(2, 2, 1, list(range(65)), 64))
+
 
 if __name__ == "__main__":
     unittest.main()
