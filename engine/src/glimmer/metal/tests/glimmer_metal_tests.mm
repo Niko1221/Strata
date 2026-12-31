@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -856,7 +857,7 @@ bool test_repacked_quants(MetalCtx& ctx) {
         std::vector<float> full_wu; std::vector<double> wu_norm;
         dequant_and_norms(c.src_qt, h_wu.data(), src_rb, kNIn, kNOutRp, full_wu, wu_norm);
         float max_deq_err = 0.0f;
-        for (int check_r = 0; check_r < kNOutRp; ++check_r) {
+        for (int check_r = 0; check_r < kNOutRp && std::isfinite(max_deq_err); ++check_r) {
             uint32_t ne = kNIn; float sc = 1.0f;
             ctx.begin_cmd();
             id<MTLComputeCommandEncoder> enc = ctx.encoder();
@@ -869,7 +870,11 @@ bool test_repacked_quants(MetalCtx& ctx) {
             [enc dispatchThreads:MTLSizeMake(kNIn / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             ctx.commit_and_wait();
             const float* gpu_r = static_cast<const float*>(d_deq.cpu_ptr);
-            for (int i = 0; i < kNIn; ++i) max_deq_err = std::max(max_deq_err, std::fabs(gpu_r[i] - full_w[check_r * kNIn + i]));
+            for (int i = 0; i < kNIn; ++i) {
+                const float v = gpu_r[i];
+                if (!std::isfinite(v)) { max_deq_err = std::numeric_limits<float>::infinity(); break; }
+                max_deq_err = std::max(max_deq_err, std::fabs(v - full_w[check_r * kNIn + i]));
+            }
         }
 
         auto eval = [&](int T) { return eval_mm_rel_err(full_w.data(), w_norm.data(), h_x.data(), x_norm.data(), static_cast<const float*>(d_y.cpu_ptr), T, kNIn, kNOutRp); };
@@ -917,7 +922,9 @@ bool test_repacked_quants(MetalCtx& ctx) {
                 dot_u += static_cast<double>(full_wu[r * kNIn + k]) * h_x[k];
             }
             const float ref = static_cast<float>((dot_g / (1.0 + std::exp(-dot_g))) * dot_u);
-            e_sw = std::max(e_sw, std::fabs(gy[r] - ref) / std::max(1.0f, std::fabs(ref)));
+            const float v = gy[r];
+            if (!std::isfinite(v)) { e_sw = std::numeric_limits<float>::infinity(); break; }
+            e_sw = std::max(e_sw, std::fabs(v - ref) / std::max(1.0f, std::fabs(ref)));
         }
 
         const float e_g1 = check_gemv(false, 1), e_g4 = check_gemv(false, 4), e_nr1 = check_gemv(true, 1), e_nr1_4 = check_gemv(true, 4);
@@ -959,7 +966,11 @@ bool test_repacked_quants(MetalCtx& ctx) {
 
         float max_deq16_err = 0.0f;
         const __fp16* gw16 = static_cast<const __fp16*>(d_w16.cpu_ptr);
-        for (int i = 0; i < kNOutTile * kNIn; ++i) max_deq16_err = std::max(max_deq16_err, std::fabs(static_cast<float>(gw16[i]) - static_cast<float>(static_cast<__fp16>(full_w[i]))));
+        for (int i = 0; i < kNOutTile * kNIn; ++i) {
+            const float v = static_cast<float>(gw16[i]);
+            if (!std::isfinite(v)) { max_deq16_err = std::numeric_limits<float>::infinity(); break; }
+            max_deq16_err = std::max(max_deq16_err, std::fabs(v - static_cast<float>(static_cast<__fp16>(full_w[i]))));
+        }
         auto eval = [&](int T) { return eval_mm_rel_err(full_w.data(), w_norm.data(), h_x.data(), x_norm.data(), static_cast<const float*>(d_y.cpu_ptr), T, kNIn, kNOutTile); };
         const float e_mps = eval(32);
         auto check_gemv = [&](int T) { std::memset(d_y.cpu_ptr, 0, T * kNOutTile * 4); ctx.begin_cmd(); enc_tile_gemv(ctx, kTileRb, d_tile, d_x, d_y, kNIn, kNOutTile, T); ctx.commit_and_wait(); return eval(T); };
