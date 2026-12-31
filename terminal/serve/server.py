@@ -8375,12 +8375,14 @@ class Service:
         threading.Thread(target=loop, daemon=True).start()
 
     # ---- Z1: idle 2s speculative warmup of last client's system prompt + formatted history (fresh engine start ONLY, F2) ----
+    IDLE_WARMUP_MAX_PROMPT = 4096
+
     def record_warmup_prompt(self, prompt_ids: list[int] | tuple[int, ...] | None) -> None:
-        """Z1/F2: remember the last client's prompt tokens for fresh-engine warmup after a restart/reload,
-        and mark the current engine generation as having served a real turn so idle warmup NEVER replays the
-        prompt without the assistant's reply and wipes the live KV state."""
+        """Z1/F2/#12869: remember a bounded prefix (<= 4096 tokens) of the last client's prompt for fresh-engine
+        warmup after a restart/reload, and mark the current engine generation as having served a real turn so idle
+        warmup NEVER replays the prompt without the assistant's reply and wipes the live KV state."""
         if prompt_ids and len(prompt_ids) >= 16:
-            self._last_warmup_prompt = list(prompt_ids)
+            self._last_warmup_prompt = list(prompt_ids[:self.IDLE_WARMUP_MAX_PROMPT])
         eng = getattr(self, "engine", None)
         if eng is not None:
             self._last_real_turn_gen = getattr(eng, "gen", 0)
@@ -8421,12 +8423,13 @@ class Service:
                 return "cancelled"
             if getattr(self, "_last_real_turn_gen", None) == cur_gen:
                 return "already_warm"
-            gen = self.engine.generate(list(prompt), 4, {"temperature": 0.0}, cancel)
+            warm_ids = list(prompt[:self.IDLE_WARMUP_MAX_PROMPT])
+            gen = self.engine.generate(warm_ids, 4, {"temperature": 0.0}, cancel)
             for _ in gen:
                 if cancel.is_set():
                     return "cancelled"
             self._last_warmup_gen = cur_gen
-            self._last_warmed_len = len(prompt)
+            self._last_warmed_len = len(warm_ids)
             return "warmed"
         except Exception:  # noqa: BLE001 - warmup never crashes the server
             return "error"
