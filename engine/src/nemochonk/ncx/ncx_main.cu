@@ -25,6 +25,7 @@
 #include "ncx_kvarena.hpp"
 #include "ncx_kv_stream.hpp"
 #include "ncx_pack.hpp"
+#include "ncx_park_arena.hpp"
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_tp2.cuh"
@@ -10581,6 +10582,7 @@ static int ncx_main_impl(int argc, char** argv) {
         cudaSetDeviceFlags(fl);
     }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
+    bool conv_cache_reserve_arg = false;
     int conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
     std::string predict_arg;
 #if !defined(STRATA_USE_HIP)
@@ -10667,6 +10669,7 @@ static int ncx_main_impl(int argc, char** argv) {
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-mib") conv_cache_mib_arg = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-reserve") conv_cache_reserve_arg = true;  // take the parked K/V's RAM once at start, pinned
         else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
         else if (a == "--vision") vision_pack = nx();
@@ -11149,7 +11152,7 @@ static int ncx_main_impl(int argc, char** argv) {
         }
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%, expected hit mass %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered, 100.0 * covered_hit);
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
-                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
+                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, conv_cache_reserve_arg);
     }
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
