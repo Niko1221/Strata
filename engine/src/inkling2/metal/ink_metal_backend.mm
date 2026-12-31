@@ -254,7 +254,7 @@ public:
         }
         if (!runner_.init(cx_, mod_, par, std::max(256, opts.max_ctx), batch_cap,
                           enable_draft, opts.vision_path, "",
-                          opts.kv_dtype == KvDtype::FP8_E4M3, err, opts.kv_dtype_auto)) {
+                          opts.kv_dtype == KvDtype::FP8_E4M3, err, opts.kv_dtype_auto, opts.dspark_path)) {
             return false;
         }
         {

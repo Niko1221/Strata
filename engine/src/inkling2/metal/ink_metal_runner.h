@@ -154,9 +154,10 @@ struct InkMetalRunner {
     bool layer_all_rco_gu[24]{}, layer_all_rco_dn[24]{};
     // STRATA_INK_GGUF_TYPED: per-type GGUF expert kernels (bit-identical to the generic ones). layer_gguf_* index
     // kGgufTypes when every expert of the layer has that one type, else -1.
+    static constexpr int kNumGgufTypes = 17;
     bool use_gguf_typed = false;
     int8_t layer_gguf_gu[24]{}, layer_gguf_dn[24]{};
-    mtl::Pipeline p_moe_gu_gguf[8], p_moe_dn_gguf[8], p_moe_gu_mm_gguf[8], p_moe_dn_mm_gguf[8];
+    mtl::Pipeline p_moe_gu_gguf[kNumGgufTypes], p_moe_dn_gguf[kNumGgufTypes], p_moe_gu_mm_gguf[kNumGgufTypes], p_moe_dn_mm_gguf[kNumGgufTypes];
     mtl::Pipeline p_kv_store_fp8, p_kv_store_pf_swa, p_kv_commit_pf_swa, p_kv_tree_commit_fp8;
     mtl::Pipeline p_top128_part, p_top128_red;
 
@@ -293,7 +294,7 @@ struct InkMetalRunner {
     bool init(mtl::Context& ctx, InkMetalModel& m, int slots, int ctx_len, int batch_cap,
               bool enable_dspark, const std::string& vision_path,
               const std::string& kernel_dir, bool kv_fp8_asked, std::string& err,
-              bool kv_dtype_auto = false) {
+              bool kv_dtype_auto = false, const std::string& explicit_df2_path = "") {
         cx = &ctx;
         mod = &m;
         m5 = M5MaxCfg::detect(*cx);
@@ -389,9 +390,14 @@ struct InkMetalRunner {
                 default: return -1;
             }
         };
-        static const uint32_t kGgufTypes[8] = {16u, 17u, 18u, 19u, 20u, 21u, 22u, 42u};  // IQ2_XXS IQ2_XS IQ3_XXS IQ1_S IQ4_NL IQ3_S IQ2_S Q2_0
+        // All GGUF quant types supported by gguf_decode_8 (only types present in the loaded model are compiled!)
+        static const uint32_t kGgufTypes[kNumGgufTypes] = {
+            2u, 8u, 10u, 11u, 12u, 13u, 14u,          // Q4_0 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K
+            16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u,   // IQ2_XXS IQ2_XS IQ3_XXS IQ1_S IQ4_NL IQ3_S IQ2_S IQ4_XS
+            39u, 42u                                   // MXFP4 Q2_0
+        };
         auto gguf_idx_for = [](uint32_t gt) -> int {
-            for (int i = 0; i < 8; ++i) if (kGgufTypes[i] == gt) return i;
+            for (int i = 0; i < kNumGgufTypes; ++i) if (kGgufTypes[i] == gt) return i;
             return -1;
         };
         const auto* ed_host = mod->expert_dev_buf.as<InkExpertDev>();
@@ -439,12 +445,12 @@ struct InkMetalRunner {
         // Default ON for homogeneous GGUF layers (100% bit-exact per selfcheck_gguf_typed, ~1.8x faster decode on GSQ-RCO);
         // STRATA_INK_GGUF_TYPED=0 opts out to generic decoder.
         if (const char* ev = std::getenv("STRATA_INK_GGUF_TYPED"); !(ev && ev[0] == '0' && ev[1] == '\0')) {
-            bool used_gu[8] = {}, used_dn[8] = {};
+            bool used_gu[kNumGgufTypes] = {}, used_dn[kNumGgufTypes] = {};
             for (int il = 0; il < mod->man.c.n_phys; ++il) {
                 if (layer_gguf_gu[il] >= 0) used_gu[layer_gguf_gu[il]] = true;
                 if (layer_gguf_dn[il] >= 0) used_dn[layer_gguf_dn[il]] = true;
             }
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < kNumGgufTypes; ++i) {
                 const mtl::Constants c = mtl::Constants().u(40, kGgufTypes[i]);
                 if (used_gu[i]) {
                     p_moe_gu_gguf[i]    = cx->pipeline(lib_codecs, "ink_moe_gu_gguf", c);
@@ -1082,9 +1088,18 @@ struct InkMetalRunner {
             }
         }
 
-        // Native Metal DFlash 2 drafter (loads dflash2.safetensors beside model when --draft is active)
+        // Native Metal DFlash 2 drafter (loads explicit --dspark *.safetensors or dflash2.safetensors beside model)
         if (want_df2 && lib_dflash2 >= 0) {
             std::string df2_path = strata::ink::df2_resolve_path(mod->path);
+            if (df2_path.empty() && !explicit_df2_path.empty()) {
+                const std::string& ep = explicit_df2_path;
+                if (ep.size() >= 12 && ep.compare(ep.size() - 12, 12, ".safetensors") == 0) {
+                    if (FILE* fp = std::fopen(ep.c_str(), "rb")) {
+                        std::fclose(fp);
+                        df2_path = ep;
+                    }
+                }
+            }
             if (!df2_path.empty()) {
                 // Unlock DFlash 2 across Apple Silicon Macs wherever UMA fits (ink_draft_load_rule enforces 4 GiB OS headroom);
                 // bit-exact verify windows (verify_m1_match default-ON) allow drafting in exact mode too!
