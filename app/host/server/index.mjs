@@ -16,6 +16,10 @@ import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.m
 import { createLocalShare } from './local-share.mjs';
 import { workspaceBases } from './model-directory-default.mjs';
 import { createTaskService, nextRun, validateTask } from './tasks.mjs';
+import { listSnapshots, restoreSnapshot } from './agent/snapshot-undo.mjs';
+import { DEFAULT_ADAPTER_PREFS, discoverAdapters, inspectSm120AbbaStatus, validateAdapterPrefs } from './adapter-prefs.mjs';
+import { createChatVault } from './chat-vault.mjs';
+import { DEFAULT_PERSONALIZE_CONFIG, EMPIRICAL_NOTE, createAcceptanceTracker, shouldRunIdleCycle, validatePersonalizeConfig } from './drafter-personalize.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { askModel, createGoalRunner } from './agent/goal-turn.mjs';
 import { sameGoal } from './agent/goal-view.mjs';
@@ -328,6 +332,8 @@ const visualBrowser = createVisualBrowserManager({
 const validTurnId = id => typeof id === 'string' && /^[A-Za-z0-9._:-]{1,160}$/.test(id);
 const cognitiveMemoryToken = randomBytes(32).toString('hex');
 const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
+const chatVault = createChatVault({ dataDir: store.DATA_DIR });
+const acceptanceTracker = createAcceptanceTracker();
 const workspaceIndexManager = projectSearch(store.DATA_DIR);
 
 /**
@@ -1262,7 +1268,14 @@ const timeskip = createTimeSkip({
 const runAgentTask = createAgentTaskRunner({
   agent, workspace: WORKSPACE,
   // STRATA_TASK_REMOTE_MODEL="<connection id>:<model id>" names a saved API model for a setup without a local one.
-  choice: () => {
+  choice: (task) => {
+    if (task?.modelProfileId) {
+      const target = String(task.modelProfileId);
+      const match = (native.state().instances ?? []).find(
+        i => i.status === 'ready' && (i.id === target || i.model === target || i.apiModelId === target),
+      );
+      if (match) return { instanceId: match.id };
+    }
     try { return { instanceId: localModel().id }; } catch { /* no local model is ready */ }
     const [connectionId, ...rest] = String(process.env.STRATA_TASK_REMOTE_MODEL ?? '').split(':');
     return connectionId && rest.length ? { connectionId, modelId: rest.join(':') } : null;
@@ -1272,6 +1285,17 @@ const tasks = createTaskService({
   read: () => store.get().tasks ?? [],
   write: records => store.update({ tasks: records }),
   notify: notice => hub.send('task', notice),
+  onRecordMemory: (task) => {
+    const content = `[Task: ${task.title}] ${task.lastLine || task.output?.slice(0, 300) || 'Completed.'}`;
+    cognitiveMemoryStore.remember({
+      title: `Task summary: ${task.title}`.slice(0, 120),
+      content: content.slice(0, 800),
+      kind: 'convention',
+      tags: ['task-cycle'],
+      workspacePath: WORKSPACE,
+      source: 'approved-tool',
+    });
+  },
   run: async (task, signal) => {
     if (agent.status().state !== 'unavailable') { const agentResult = await runAgentTask(task, signal); if (agentResult) return agentResult; }
     let text = '', failure = null, demo = !models.REAL, modelLabel = null;
@@ -2051,10 +2075,101 @@ async function api(req, res, path, method, url) {
     }
     return send({ apply: result.apply });
   }
+  if (is('GET', '/api/snapshots')) {
+    const filePath = param('path') || null;
+    const limit = Number(param('limit') || 50);
+    return send({ snapshots: listSnapshots({ filePath, limit }) });
+  }
+  if (is('POST', '/api/snapshots/restore')) {
+    const body = await readBody(req);
+    if (!body || typeof body.id !== 'string' || !body.id.trim()) {
+      return error(res, 400, 'Missing snapshot id.');
+    }
+    return answer(() => restoreSnapshot(String(body.id).trim()));
+  }
+  if (is('GET', '/api/adapters')) {
+    const hw = await hardware.detect().catch(() => null);
+    const prefs = { ...DEFAULT_ADAPTER_PREFS, ...(store.get().reasoningAdapter ?? {}) };
+    const adapterDirs = [join(store.DATA_DIR, 'adapters'), join(store.HOME, 'adapters')];
+    const installDir = process.platform === 'win32' && process.env.LOCALAPPDATA
+      ? join(process.env.LOCALAPPDATA, 'Strata', 'install')
+      : join(store.HOME, 'install');
+    return send({ prefs, discovered: discoverAdapters(adapterDirs), sm120Status: inspectSm120AbbaStatus(installDir, hw) });
+  }
+  if (is('POST', '/api/adapters')) {
+    const body = await readBody(req);
+    return answer(async () => {
+      const prefs = validateAdapterPrefs(body ?? {});
+      store.update({ reasoningAdapter: prefs });
+      const hw = await hardware.detect().catch(() => null);
+      const adapterDirs = [join(store.DATA_DIR, 'adapters'), join(store.HOME, 'adapters')];
+      const installDir = process.platform === 'win32' && process.env.LOCALAPPDATA
+        ? join(process.env.LOCALAPPDATA, 'Strata', 'install')
+        : join(store.HOME, 'install');
+      return { prefs, discovered: discoverAdapters(adapterDirs), sm120Status: inspectSm120AbbaStatus(installDir, hw) };
+    }, 400);
+  }
+  if (is('GET', '/api/vault/status')) return send(chatVault.status());
+  if (is('POST', '/api/vault/enable')) {
+    const body = await readBody(req);
+    return answer(() => chatVault.enable(body?.pin, { autoLockMin: body?.autoLockMin ?? 15, maxFailedAttempts: body?.maxFailedAttempts ?? 0 }));
+  }
+  if (is('POST', '/api/vault/unlock')) {
+    const body = await readBody(req);
+    return answer(() => chatVault.unlock(body?.pin));
+  }
+  if (is('POST', '/api/vault/lock')) return send(chatVault.lock());
+  if (is('POST', '/api/vault/rekey')) {
+    const body = await readBody(req);
+    return answer(() => chatVault.changePin(body?.oldPin, body?.newPin));
+  }
+  if (is('POST', '/api/vault/disable')) {
+    const body = await readBody(req);
+    return answer(() => chatVault.disable(body?.pin));
+  }
+  if (is('GET', '/api/vault/chats')) {
+    return answer(() => ({ chats: chatVault.listPrivateChats() }));
+  }
+  const vaultChatMatch = path.match(/^\/api\/vault\/chats\/([^/]+)$/);
+  if (vaultChatMatch) {
+    let chatId;
+    try { chatId = decodeURIComponent(vaultChatMatch[1]); } catch { return error(res, 400, 'Invalid private chat id.'); }
+    if (method === 'GET') {
+      return answer(() => ({ chatId, payload: chatVault.loadPrivateChat(chatId) }));
+    }
+    if (method === 'PUT') {
+      const body = await readBody(req);
+      return answer(() => chatVault.savePrivateChat(chatId, body?.payload ?? body));
+    }
+  }
+  if (is('GET', '/api/drafter-personalize')) {
+    const config = { ...DEFAULT_PERSONALIZE_CONFIG, ...(store.get().drafterPersonalize ?? {}) };
+    return send({
+      config,
+      telemetry: acceptanceTracker.summary(),
+      schedulePreview: shouldRunIdleCycle(config, { activeInference: false, onBattery: false, idleMs: 0 }),
+      empiricalNote: EMPIRICAL_NOTE,
+    });
+  }
+  if (is('POST', '/api/drafter-personalize')) {
+    const body = await readBody(req);
+    return answer(() => {
+      const config = validatePersonalizeConfig(body ?? {});
+      store.update({ drafterPersonalize: config });
+      return {
+        config,
+        telemetry: acceptanceTracker.summary(),
+        schedulePreview: shouldRunIdleCycle(config, { activeInference: false, onBattery: false, idleMs: 0 }),
+        empiricalNote: EMPIRICAL_NOTE,
+      };
+    }, 400);
+  }
   if (is('GET', '/api/tasks')) return send({ tasks: tasks.list() });
   // With the time zone rules of a saved schedule.
   if (is('GET', '/api/tasks/next')) {
-    return answer(() => ({ nextRunAt: nextRun(validateTask({ title: 'Preview', prompt: 'Preview', ...Object.fromEntries(['frequency', 'at', 'weekday', 'timeZone'].map(k => [k, param(k)])) })) }), 400);
+    const rawMonthDay = param('monthDay');
+    const monthDayExtra = rawMonthDay ? { monthDay: Number(rawMonthDay) } : {};
+    return answer(() => ({ nextRunAt: nextRun(validateTask({ title: 'Preview', prompt: 'Preview', ...Object.fromEntries(['frequency', 'at', 'weekday', 'timeZone'].map(k => [k, param(k)])), ...monthDayExtra })) }), 400);
   }
   if (is('POST', '/api/tasks/draft')) {
     const body = await readBody(req);
@@ -3439,6 +3554,7 @@ const shutdown = async () => {
   await agent.close();
   try { rulesBack(store.DATA_DIR); } catch (e) { console.error(`[strata] the rules have no copy for 0.2.1: ${e.message}`); }
   cognitiveMemoryStore.close();
+chatVault.lock();
   await workspaceIndexManager.close();
   await chatRecovery.drain();
   await drainChatStore(chatStore, { timeoutMs: 1000 });

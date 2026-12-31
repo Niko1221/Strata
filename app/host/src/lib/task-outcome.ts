@@ -79,12 +79,16 @@ export function when(iso?: string | null, timeZone?: string): string {
   }
 }
 
-const frequency: Record<string, string> = { daily: 'Every day', weekdays: 'Weekdays', weekly: 'Every week' };
+const frequency: Record<string, string> = { daily: 'Every day', weekdays: 'Weekdays', weekly: 'Every week', monthly: 'Every month', once: 'Once' };
 const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 export function scheduleText(task: Task): string {
   if (task.frequency === 'hourly') return tr('On the hour');
-  const day = task.frequency === 'weekly' ? tr(weekdays[task.weekday] ?? '') : '';
+  const day = task.frequency === 'weekly'
+    ? tr(weekdays[task.weekday] ?? '')
+    : task.frequency === 'monthly'
+      ? tr('Day {0}', [task.monthDay ?? 1])
+      : '';
   return [tr(frequency[task.frequency] ?? task.frequency), day, task.at].filter(Boolean).join(' · ');
 }
 

@@ -17,6 +17,7 @@ import { approvalVersion } from '../approval-version.mjs';
 import { REACHES, TOO_FAR, argumentsOf, blockedDecision, closedPlace, farPath, hiddenIn, idOf, pathForm, reachRefusal, understood } from '../closed-places.mjs';
 import { linkFor } from '../goal-link.mjs';
 import { EDITS, SHELLS, boxed, mayEdit } from '../goal-rights.mjs';
+import { isSelfTerminationCommand } from '../self-guard.mjs';
 import { askedByPerson } from '../goal-guards.mjs';
 import { BOX_NOTE, FAILED, argsOf, foundNoTest, hidesEnd, isCheck, jobEnd, jobNoticed, jobSettled, jobStarted, textOf } from '../goal-proof.mjs';
 import { GIT, SPECS, words } from '../shell-options.mjs';
@@ -311,8 +312,15 @@ const MODE_CHANGED = 'The mode of this chat was changed just now, so this call d
 const GONE = 'This did not run, and no tool can run here now: the chat that this work belongs to is closed, or its mode is not known. End with a short answer that says what is done and what is not.';
 const FILES_FIRST = 'Nothing was run. Each command waits here until the person allows it, and nobody may be there. Look with read, glob and grep, change files with edit and write. If this command is really needed, send it again: then the person is asked.';
 
+/** Refuse shell commands that would kill Strata or its active model engine in every mode. */
+export function selfTerminationDecision(exec, options = {}) {
+  if (!SHELLS.has(String(exec?.name ?? ''))) return null;
+  const hit = isSelfTerminationCommand(argumentsOf(exec).command, options);
+  return hit.blocked ? deny(hit.reason) : null;
+}
+
 /** `web`: { provider: the name of the search service, skipAsk: the person wants no question }. `blocked`: the closed places at the start; `settings`: the file that names those of now (tools-settings.mjs, writeToolFile). */
-export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCopies } = {}) {
+export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCopies, enginePids } = {}) {
   /** A folder blocked in Settings is closed from the next call on, also in the middle of a reply. One that was unblocked opens with the next start. */
   let added = [], webAsks = false;      // webAsks: the person took "without asking" back since the start
   const blockedNow = () => {
@@ -496,6 +504,12 @@ export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCop
       const { length } = resolve(here, String(argumentsOf(exec).workdir ?? ''));
       if (length > 258) return deny(`Nothing ran. Windows starts no program in a folder whose path has more than 258 characters, and this one has ${length}. Files there can still be read and written. Tell the person that commands need a project folder with a shorter path.`);
     }
+    const selfHit = selfTerminationDecision(exec, {
+      hostPid: process.pid,
+      parentPid: process.ppid,
+      enginePids: typeof enginePids === 'function' ? enginePids() : (enginePids ?? []),
+    });
+    if (selfHit) return selfHit;
     // Strata writes these copies again before the next message: an edit there reports success and is then lost.
     if (skillCopies && EDITS.has(exec.name) && isSkillCopy(exec.arguments?.file_path, skillCopies))
       return deny('This file is a copy that Strata overwrites. Keep a lesson for this project in .agents/skills/<name>/SKILL.md inside the project (frontmatter: name, description).');

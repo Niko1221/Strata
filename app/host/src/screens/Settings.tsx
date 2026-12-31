@@ -27,6 +27,9 @@ import { ContextOptimizerSetting } from '../components/ContextOptimizerSetting';
 import { RamReserveSetting } from '../components/RamReserveSetting';
 import { HelperLimitSetting } from '../components/HelperLimitSetting';
 import { ChatDefaultsSetting } from '../components/ChatDefaultsSetting';
+import { ReasoningAdapterSetting } from '../components/ReasoningAdapterSetting';
+import { ChatVaultSetting } from '../components/ChatVaultSetting';
+import { DrafterPersonalizeSetting } from '../components/DrafterPersonalizeSetting';
 import { LANGUAGES } from '../lib/i18n';
 import { setLanguage, setWhileBusy } from '../lib/store';
 import { UserRulesSetting } from '../components/UserRules';
@@ -131,6 +134,9 @@ function SettingsView() {
         ...(shell?.desktop ? [{ section: 'General', label: 'App port', hint: 'The port Strata’s window and local address use. Leave it empty to let Strata choose (47831 when it is free). Applies the next time Strata starts.', aliases: 'network address 47831 localhost api', advanced: true, control: <PortSetting shell={shell} save={saveShell} /> }] : []),
         ...(shell?.desktop && shell.platform !== 'darwin' ? [{ section: 'General', label: 'Window drawing', hint: 'How the app window is drawn. Automatic chooses the safest option for this computer. Applies the next time Strata starts.', aliases: 'renderer gpu cpu webkit dmabuf software hardware graphics card processor drawing slow flicker', control: <WindowDrawingSetting shell={shell} save={saveShell} /> }] : []),
         { section: 'Local models', label: 'Download source', hint: 'Automatic checks available sources for model downloads and Strata updates.', aliases: 'modelscope hugging face huggingface mirror hf-mirror update feed download china russia eu speed slow source', control: <DownloadSourceSetting /> },
+        { section: 'Local models', label: 'Reasoning adapter & SM120 status', hint: 'Opt-in rank-1 adapter (--rank1-adapter) for Muse-Glimmer high/xhigh reasoning, plus read-only RTX 50-series ABBA status.', aliases: 'adapter thinkingless rank1 glimmer sm120 abba qwen4', advanced: true, control: <ReasoningAdapterSetting /> },
+        { section: 'Local models', label: 'Idle drafter personalization (experimental)', hint: 'Tracks speculative draft acceptance and schedules low-duty idle cycles (<= 60%). Live weight updates await logit-KL trainer.', aliases: 'drafter dflash personalize idle trainer acceptance', advanced: true, control: <DrafterPersonalizeSetting /> },
+        { section: 'Privacy', label: 'Private chat vault (AES-256-GCM)', hint: 'Opt-in PIN-encrypted storage for private chats with auto-lock and optional panic wipe. Existing chats stay untouched.', aliases: 'vault encrypt encryption pin lock privacy aes gcm panic wipe', control: <ChatVaultSetting /> },
         { section: 'Local models', label: 'Model server port', hint: 'The starting port local model servers use (default 18500). Leave empty for automatic; Strata avoids probing port 8080 so it does not conflict with other local apps such as Spring Boot. Applies the next time a model loads.', aliases: '8080 18500 spring boot port conflict engine model server localhost api', advanced: true, control: <ModelPortSetting /> },
         { section: 'All chats', label: 'Number quotes', hint: 'When one message quotes several passages, each gets a number and says who wrote it, so the assistant can tell them apart. Start a line with [1] or [2] to answer one of them.', aliases: 'quote quoting numbered reference passages', advanced: true, control: <NumberQuotesSetting /> },
         { section: 'All chats', label: 'Hide failed steps', hint: 'A step the assistant tried that did not work, such as a page that would not open, is left out of the conversation. The assistant still sees the error and can try again. A step that was refused, or that needs your answer, is always shown.', aliases: 'tool call failed error row cross red hide steps noise', advanced: true, control: <HideFailedToolsSetting /> },
@@ -210,7 +216,7 @@ function SettingsView() {
             const heading = section === 'General' ? 'Preferences' : section === 'Appearance' ? 'Interface' : section;
             return <section className="settings-section" key={section}>
               {heading !== panel.name && section !== 'Update' && <h3 className="h4">{tr(heading)}</h3>}
-              {section === 'Privacy' ? <div data-settings-target="privacy"><PrivacyNotes /></div> : <div className="st-card st-card--flush">
+              {section === 'Privacy' ? <div className="stack stack--md" data-settings-target="privacy"><PrivacyNotes /><div className="st-card st-card--flush">{fields.filter(f => f.section === 'Privacy' && !f.advanced).map(field)}</div></div> : <div className="st-card st-card--flush">
                 {section === 'About' && <div className="settings-about-brand"><Brand variant="lockup" height={28}/><AboutVersions/></div>}
                 {section === 'Update' && <SettingsUpdates />}
                 {fields.filter(f => f.section === section && !f.advanced).map(field)}

@@ -5,8 +5,15 @@
  */
 import { randomUUID } from 'node:crypto';
 import { lastLine } from './task-report.mjs';
+import {
+  DEFAULT_MAX_HOPS,
+  buildHandoffPrompt,
+  shouldCatchUpMissed,
+  validateChainEdge,
+  validateTaskCycleFields,
+} from './task-cycles.mjs';
 import { awakeTimeout } from './util.mjs';
-const frequencies = ['hourly', 'daily', 'weekdays', 'weekly'];
+const frequencies = ['hourly', 'daily', 'weekdays', 'weekly', 'monthly', 'once'];
 export const TASK_MODES = ['plan', 'manual', 'bypass'];
 /** The time one run has in all. strata-hold.mjs offers a task no longer wait than fits into it. */
 export const TASK_LIMIT_MS = 15 * 60_000;
@@ -24,7 +31,8 @@ export function validateTask(input) {
   new Intl.DateTimeFormat('en', { timeZone }).format();
   const mode = input.mode ?? 'plan';
   if (!TASK_MODES.includes(mode)) throw new Error('Choose what this task may do.');
-  return { title, prompt, frequency: input.frequency, at: input.at, weekday, timeZone, mode, enabled: input.enabled === true };
+  const cycleFields = validateTaskCycleFields(input);
+  return { title, prompt, frequency: input.frequency, at: input.at, weekday, timeZone, mode, enabled: input.enabled === true, ...cycleFields };
 }
 export function nextRun(task, after = Date.now()) {
   const format = new Intl.DateTimeFormat('en-GB', { timeZone: task.timeZone, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -37,16 +45,31 @@ export function nextRun(task, after = Date.now()) {
   const last = Date.parse(task.lastRunAt);
   const earlier = last <= after ? parts(last) : null;
   const pastToday = clock(previous) >= task.at || (earlier && date(earlier) === date(previous) && clock(earlier) >= task.at);
+  if (task.frequency === 'once') {
+    if (task.lastRunAt && Number.isFinite(Date.parse(task.lastRunAt))) return null;
+    const start = Math.floor(after / 60000) * 60000 + 60000;
+    const minute = task.at.slice(3);
+    for (let time = start; time < start + 3 * 86400000; time += 60000) {
+      const p = parts(time);
+      if (p.minute !== minute) continue;
+      if (clock(p) === task.at) return new Date(time).toISOString();
+      if (parts(time + 3600000).minute === minute) time += 59 * 60000;
+    }
+    throw new Error('Could not calculate the next run.');
+  }
   const days = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
   // Search real minutes, so DST gaps are skipped and offsets remain correct.
   // A weekly time in a spring-forward gap may be nearly two weeks away.
   const start = Math.floor(after / 60000) * 60000 + 60000;
   const minute = task.frequency === 'hourly' ? '00' : task.at.slice(3);
-  for (let time = start; time < start + 15 * 86400000; time += 60000) {
+  const horizonDays = task.frequency === 'monthly' ? 35 : 15;
+  const targetDay = task.frequency === 'monthly' ? (task.monthDay ?? 1) : null;
+  for (let time = start; time < start + horizonDays * 86400000; time += 60000) {
     const p = parts(time);
     if (p.minute !== minute) continue;
     const past = pastToday && date(p) === date(previous);
     const day = task.frequency === 'weekly' ? p.weekday === days[task.weekday]
+      : task.frequency === 'monthly' ? Number(p.day) === targetDay
       : task.frequency !== 'weekdays' || !['Sat','Sun'].includes(p.weekday);
     if (task.frequency === 'hourly' || (!past && day && clock(p) === task.at)) return new Date(time).toISOString();
     // Skip the intervening minutes unless a fractional-hour transition
@@ -74,16 +97,30 @@ function recordEvidence(task, result) {
 }
 
 /** What the pages are told when a run has ended. */
-const notice = ({ id, title, status, attention, error, stoppedCommands }) => ({ id, title, status, attention, error, stoppedCommands });
+const notice = (t, chainHop = 0) => ({
+  id: t.id, title: t.title, status: t.status, attention: t.attention, error: t.error, stoppedCommands: t.stoppedCommands,
+  ...(t.alertMode ? { alertMode: t.alertMode } : {}),
+  ...(chainHop > 0 ? { chainHop } : {}),
+});
 
-export function createTaskService({ read, write, run, notify = () => {}, now = Date.now, timeoutMs = TASK_LIMIT_MS }) {
-  let records = read().map(t => ({
-    ...t,
-    // A restart gives us no finish time. A legacy running record may still
-    // contain the preceding attempt's answer.
-    ...(t.status === 'running' ? { ...emptyResult(), status: 'interrupted', lastMode: t.lastMode ?? null } : {}),
-    nextRunAt: t.enabled && !t.archived ? nextRun(t, now()) : null,
-  }));
+const fieldEqual = (a, b) => (Array.isArray(a) || Array.isArray(b))
+  ? JSON.stringify(a) === JSON.stringify(b)
+  : a === b;
+
+export function createTaskService({ read, write, run, notify = () => {}, now = Date.now, timeoutMs = TASK_LIMIT_MS, onSelectModel = null, onRecordMemory = null }) {
+  const bootNow = now();
+  let records = read().map(t => {
+    const base = {
+      ...t,
+      // A restart gives us no finish time. A legacy running record may still
+      // contain the preceding attempt's answer.
+      ...(t.status === 'running' ? { ...emptyResult(), status: 'interrupted', lastMode: t.lastMode ?? null } : {}),
+    };
+    if (shouldCatchUpMissed(base, t.nextRunAt, bootNow)) {
+      return { ...base, missedRunAt: t.nextRunAt, nextRunAt: new Date(bootNow).toISOString() };
+    }
+    return { ...base, nextRunAt: base.enabled && !base.archived ? nextRun(base, bootNow) : null };
+  });
   const controllers = new Map();
   const save = () => write(records);
   if (records.length) save();
@@ -93,6 +130,7 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
     const old = id ? find(id) : null;
     if (old?.status === 'running') throw new Error('Stop the current run before editing.');
     const fields = validateTask({ ...old, ...input });
+    if (fields.nextTaskId) validateChainEdge(records, id ?? null, fields.nextTaskId);
     // Keep the creation receipt on the task itself so a lost response can be
     // retried after a host restart. A replay must never edit a newer schedule.
     const requestId = old ? undefined : input.createRequestId;
@@ -100,13 +138,15 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
       if (typeof requestId !== 'string' || !/^[0-9a-f]{32}$/.test(requestId)) throw new Error('Invalid task request ID.');
       const saved = records.find(t => t.createRequestId === requestId);
       if (saved) {
-        if (saved.archived !== (input.archived ?? false) || Object.keys(fields).some(key => saved[key] !== fields[key])) {
+        if (saved.archived !== (input.archived ?? false) || Object.keys(fields).some(key => !fieldEqual(saved[key], fields[key]))) {
           throw Object.assign(new Error('This task changed. Check the latest details and try again.'), { code: 'task-changed' });
         }
         return saved;
       }
     }
     const task = { ...old, ...fields, id: old?.id ?? randomUUID(), createdAt: old?.createdAt ?? new Date(now()).toISOString(), status: old?.status ?? 'idle', archived: input.archived ?? old?.archived ?? false };
+    if (input.modelProfileId === null || input.modelProfileId === '') delete task.modelProfileId;
+    if (input.nextTaskId === null || input.nextTaskId === '') delete task.nextTaskId;
     if (requestId) task.createRequestId = requestId;
     // A user may still be reviewing an older prompt and permission in another window.
     task.version = (old?.version ?? 0) + 1;
@@ -118,20 +158,33 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
     records = next;
     return task;
   }
-  async function execute(id) {
+  async function execute(id, chainCtx = null) {
     const t = find(id); if (t.status === 'running') return;
     if (t.archived) throw new Error('Restore this task first.');
+    const hop = chainCtx?.hop ?? 0;
+    const visited = new Set(chainCtx?.visited ?? []);
+    const rootTaskId = chainCtx?.rootTaskId ?? id;
+    const awaitChain = Boolean(chainCtx?.awaitChain);
     const started = now();
     Object.assign(t, emptyResult(), {
       status: 'running', lastRunAt: new Date(started).toISOString(), lastMode: t.mode ?? 'plan',
       nextRunAt: t.enabled ? nextRun(t, started) : null,
     });
+    delete t.missedRunAt;
     const controller = new AbortController();
     controllers.set(id, controller);
     save();
     const endTimeout = awakeTimeout(() => controller.abort('timeout'), timeoutMs);
+    let chainNext = null;
     try {
-      const result = await run(t, controller.signal);
+      if (t.modelProfileId && typeof onSelectModel === 'function') {
+        await onSelectModel(t.modelProfileId, t, controller.signal);
+        controller.signal.throwIfAborted();
+      }
+      const taskForRun = chainCtx?.handoff
+        ? { ...t, prompt: buildHandoffPrompt(t.prompt, chainCtx.handoff, t.handoffKeys ?? ['lastLine', 'files']), handoff: chainCtx.handoff }
+        : t;
+      const result = await run(taskForRun, controller.signal);
       recordEvidence(t, result);
       controller.signal.throwIfAborted();
       t.output = result.text.slice(0, 100000);
@@ -161,8 +214,35 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
       endTimeout();
       controllers.delete(id);
       save();
-      try { notify(notice(t)); } catch { /* a notification is a courtesy */ }
+      try { notify(notice(t, hop)); } catch { /* a notification is a courtesy */ }
+      if (t.status === 'done') {
+        if (typeof onRecordMemory === 'function' && Array.isArray(t.handoffKeys) && t.handoffKeys.includes('memory')) {
+          Promise.resolve(onRecordMemory(t)).catch(() => {});
+        }
+        if (t.nextTaskId) {
+          const nextTask = records.find(r => r.id === t.nextTaskId && !r.archived);
+          const maxHops = t.maxHops ?? DEFAULT_MAX_HOPS;
+          if (nextTask && nextTask.status !== 'running' && hop + 1 < maxHops && !visited.has(nextTask.id)) {
+            visited.add(t.id);
+            chainNext = execute(nextTask.id, {
+              hop: hop + 1,
+              visited,
+              rootTaskId,
+              awaitChain,
+              handoff: {
+                fromTaskId: t.id,
+                fromTitle: t.title,
+                lastLine: t.lastLine,
+                output: t.output,
+                files: t.files,
+              },
+            });
+            if (!awaitChain) void chainNext.catch(() => {});
+          }
+        }
+      }
     }
+    if (awaitChain && chainNext) await chainNext;
   }
   function remove(id) {
     const old = find(id);

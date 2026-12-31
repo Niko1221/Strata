@@ -5,15 +5,27 @@ import { boardSource, refreshTasks } from '../lib/board-source';
 import { tr } from '../lib/i18n';
 import { useImeKeys } from '../lib/ime-keys';
 import { useSettingsDraft } from '../lib/settings-drafts';
+import { useNative } from '../lib/native';
 import { useTaskSnapshot } from '../lib/use-board';
 import { permissionLabel, scheduleText, when } from '../lib/task-outcome';
 import {
-  confirmedCreation, matchesTaskFields, needsTaskAccessReview, newTaskRequestId, taskFields, taskFrequencies, taskPath, taskPromptLimit, taskSuggestion, taskTitleLimit, validTaskTime,
+  confirmedCreation, matchesTaskFields, needsTaskAccessReview, newTaskRequestId, taskExtendedFrequencies, taskFields, taskPath, taskPromptLimit, taskSuggestion, taskTitleLimit, validTaskTime,
   type Task, type TaskFields, type TaskSuggestion,
 } from '../lib/tasks';
 import { Btn, Dialog, ErrorNotice, Icon, Select } from './ui';
 
-const frequencies = { hourly: 'Every hour', daily: 'Every day', weekdays: 'Weekdays', weekly: 'Every week' };
+const frequencies: Record<string, string> = { hourly: 'Every hour', daily: 'Every day', weekdays: 'Weekdays', weekly: 'Every week', monthly: 'Every month', once: 'Once' };
+const handoffOptions: { key: 'lastLine' | 'files' | 'memory'; label: string }[] = [
+  { key: 'lastLine', label: 'Summary line' },
+  { key: 'files', label: 'Created files' },
+  { key: 'memory', label: 'Save to memory' },
+];
+const alertOptions: { value: 'toast' | 'os' | 'banner' | 'none'; label: string }[] = [
+  { value: 'toast', label: 'Toast' },
+  { value: 'os', label: 'OS notification' },
+  { value: 'banner', label: 'Banner' },
+  { value: 'none', label: 'Silent' },
+];
 const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const permissionHints = {
   plan: 'Summarize or inspect. No changes allowed.',
@@ -129,16 +141,34 @@ function NextRun({ query, timeZone }: { query: string; timeZone: string }) {
   </p>;
 }
 
-function Schedule({ editor, change, disabled, showErrors }: {
+function Schedule({ editor, change, disabled, showErrors, allTasks, currentTaskId, modelOptions }: {
   editor: TaskFields;
   change: (fields: Partial<TaskFields>) => void;
   disabled: boolean;
   showErrors: boolean;
+  allTasks: Task[];
+  currentTaskId?: string;
+  modelOptions: { value: string; label: string }[];
 }) {
   const id = useId();
   const { frequency, weekday, at, timeZone, enabled } = editor;
-  const query = new URLSearchParams({ frequency, weekday: String(weekday), at, timeZone }).toString();
+  const query = new URLSearchParams({
+    frequency,
+    weekday: String(weekday),
+    at,
+    timeZone,
+    ...(frequency === 'monthly' ? { monthDay: String(editor.monthDay ?? 1) } : {}),
+  }).toString();
   const invalidTime = !validTaskTime(at);
+  const chainOptions = [
+    { value: '', label: 'None (stop after this task)' },
+    ...allTasks.filter(t => t.id && !t.archived && t.id !== currentTaskId).map(t => ({ value: t.id!, label: t.title })),
+  ];
+  const activeHandoff = editor.handoffKeys ?? ['lastLine', 'files'];
+  function toggleHandoff(key: 'lastLine' | 'files' | 'memory', checked: boolean) {
+    const next = checked ? [...new Set([...activeHandoff, key])] : activeHandoff.filter(k => k !== key);
+    change({ handoffKeys: next });
+  }
   return <>
     <strong className="task-editor__name" dir="auto">{editor.title}</strong>
     <div className="task-editor__repeat">
@@ -147,7 +177,7 @@ function Schedule({ editor, change, disabled, showErrors }: {
         <strong>{tr('Run on schedule')}</strong>
       </label>
       <p className="muted" id={id + '-schedule-hint'}>{enabled
-        ? tr('Missed runs are skipped while Strata is closed.')
+        ? tr('Missed runs are skipped unless catch-up is enabled below.')
         : tr('Save paused. Choose {0} when you’re ready.', [tr('Run once')])}</p>
     </div>
     {enabled && <>
@@ -155,7 +185,7 @@ function Schedule({ editor, change, disabled, showErrors }: {
         <div className="input-field">
           <span>{tr('Repeat')}</span>
           <Select ariaLabel={tr('Repeat task')} value={frequency} disabled={disabled}
-            options={taskFrequencies.map(value => ({ value, label: frequencies[value] }))}
+            options={taskExtendedFrequencies.map(value => ({ value, label: frequencies[value] }))}
             onChange={frequency => change({ frequency, at: frequency === 'hourly' && invalidTime ? '09:00' : at })}/>
         </div>
         {frequency === 'weekly' && <div className="input-field">
@@ -163,6 +193,11 @@ function Schedule({ editor, change, disabled, showErrors }: {
           <Select ariaLabel={tr('Day of week')} value={String(weekday)} disabled={disabled}
             options={days.map((label, i) => ({ value: String(i), label }))} onChange={value => change({ weekday: Number(value) })}/>
         </div>}
+        {frequency === 'monthly' && <label className="input-field">
+          <span>{tr('Day of month')}</span>
+          <input name="monthDay" className="st-input" type="number" min={1} max={28} disabled={disabled}
+            value={editor.monthDay ?? 1} onChange={e => change({ monthDay: Math.max(1, Math.min(28, Number(e.target.value) || 1)) })}/>
+        </label>}
         {frequency === 'hourly'
           ? <p className="task-editor__hourly muted">{tr('On the hour')}</p>
           : <label className="input-field">
@@ -191,6 +226,48 @@ function Schedule({ editor, change, disabled, showErrors }: {
         </label>)}
       </div>
     </div>
+    <details className="disclosure">
+      <summary>{tr('Cycle, model & alerts (optional)')}</summary>
+      <div className="stack stack--sm">
+        <div className="input-field">
+          <span>{tr('Model profile')}</span>
+          <Select ariaLabel={tr('Model profile')} value={editor.modelProfileId ?? ''} disabled={disabled}
+            options={modelOptions} onChange={value => change({ modelProfileId: value || null })}/>
+        </div>
+        <div className="input-field">
+          <span>{tr('Chain next task')}</span>
+          <Select ariaLabel={tr('Chain next task')} value={editor.nextTaskId ?? ''} disabled={disabled}
+            options={chainOptions} onChange={value => change({ nextTaskId: value || null })}/>
+        </div>
+        {editor.nextTaskId && <>
+          <div className="stack stack--xs">
+            <span className="small muted">{tr('Handoff context')}</span>
+            <div className="row" style={{ flexWrap: 'wrap', gap: '12px' }}>
+              {handoffOptions.map(opt => <label key={opt.key} className="task-editor__line">
+                <input type="checkbox" disabled={disabled} checked={activeHandoff.includes(opt.key)}
+                  onChange={e => toggleHandoff(opt.key, e.target.checked)}/>
+                <span>{tr(opt.label)}</span>
+              </label>)}
+            </div>
+          </div>
+          <label className="input-field">
+            <span>{tr('Max chain hops')}</span>
+            <input name="maxHops" className="st-input" type="number" min={1} max={12} disabled={disabled}
+              value={editor.maxHops ?? 6} onChange={e => change({ maxHops: Math.max(1, Math.min(12, Number(e.target.value) || 6)) })}/>
+          </label>
+        </>}
+        <label className="task-editor__line">
+          <input type="checkbox" name="catchUpMissed" disabled={disabled} checked={Boolean(editor.catchUpMissed)}
+            onChange={e => change({ catchUpMissed: e.target.checked })}/>
+          <span>{tr('Run once on startup if missed while Strata was closed')}</span>
+        </label>
+        <div className="input-field">
+          <span>{tr('Alert mode')}</span>
+          <Select ariaLabel={tr('Alert mode')} value={editor.alertMode ?? 'toast'} disabled={disabled}
+            options={alertOptions} onChange={value => change({ alertMode: value as TaskFields['alertMode'] })}/>
+        </div>
+      </div>
+    </details>
   </>;
 }
 
@@ -216,6 +293,26 @@ export function TaskEditor({ task, onClose, onSaved, canRun }: {
   const [error, setError] = useState('');
   const body = useRef<HTMLDivElement>(null);
   const { tasks, error: loadError } = useTaskSnapshot();
+  const native = useNative();
+  const modelOptions = (() => {
+    const opts: { value: string; label: string }[] = [{ value: '', label: 'Current loaded model' }];
+    const seen = new Set<string>(['']);
+    for (const inst of native?.instances ?? []) {
+      const val = inst.apiModelId || inst.model || inst.id;
+      if (val && !seen.has(val)) {
+        seen.add(val);
+        opts.push({ value: val, label: `${inst.label || val} (running)` });
+      }
+    }
+    for (const m of native?.installed?.models ?? []) {
+      const val = m.model;
+      if (val && !seen.has(val)) {
+        seen.add(val);
+        opts.push({ value: val, label: m.display_name || m.model_name || val });
+      }
+    }
+    return opts;
+  })();
   const running = !!task.id && !loadError && tasks.find(t => t.id === task.id)?.status === 'running';
   const invalidTitle = !editor.title.trim() || editor.title.length > taskTitleLimit;
   const invalidPrompt = !editor.prompt.trim() || editor.prompt.length > taskPromptLimit;
@@ -227,7 +324,13 @@ export function TaskEditor({ task, onClose, onSaved, canRun }: {
     setError('');
   }
 
-  const dirty = !!description.trim() || (Object.keys(original) as (keyof TaskFields)[]).some(key => editor[key] !== original[key]);
+  const fieldEqual = (k: keyof TaskFields) => {
+    const a = editor[k];
+    const b = original[k];
+    if (Array.isArray(a) || Array.isArray(b)) return JSON.stringify(a) === JSON.stringify(b);
+    return (a ?? null) === (b ?? null);
+  };
+  const dirty = !!description.trim() || ([...new Set([...Object.keys(original), ...Object.keys(editor)])] as (keyof TaskFields)[]).some(key => !fieldEqual(key));
   const leave = useSettingsDraft(dirty, saving, !!error);
   const cancel = () => leave(onClose);
 
@@ -259,12 +362,18 @@ export function TaskEditor({ task, onClose, onSaved, canRun }: {
       setShowErrors(true);
       return go(1, '[name="at"]');
     }
-    if (!confirmed && needsTaskAccessReview(original, editor)) return setModal('access');
+    const nextTarget = editor.nextTaskId ? tasks.find(t => t.id === editor.nextTaskId && !t.archived) : undefined;
+    const chainHasBypass = nextTarget?.mode === 'bypass' && editor.nextTaskId !== original.nextTaskId;
+    if (!confirmed && (needsTaskAccessReview(original, editor) || chainHasBypass)) return setModal('access');
     setModal(null);
     setError('');
     setSaving(true);
-    const fields = { ...editor, title: editor.title.trim(), prompt: editor.prompt.trim(),
+    const fields: TaskFields = { ...editor, title: editor.title.trim(), prompt: editor.prompt.trim(),
       at: validTaskTime(editor.at) ? editor.at : lastTime.current };
+    if (!task.id) {
+      if (fields.modelProfileId === null) delete fields.modelProfileId;
+      if (fields.nextTaskId === null) delete fields.nextTaskId;
+    }
     let saved: Task;
     try {
       saved = task.id ? await api.patch<Task>(taskPath(task, 'edit'), fields)
@@ -358,7 +467,7 @@ export function TaskEditor({ task, onClose, onSaved, canRun }: {
         </div>
 
         <div className="task-editor-panel" role="tabpanel" hidden={step !== 1} id={id + '-panel-1'} aria-labelledby={id + '-tab-1'}>
-          {step === 1 && <Schedule editor={editor} change={change} disabled={saving} showErrors={showErrors}/>}
+          {step === 1 && <Schedule editor={editor} change={change} disabled={saving} showErrors={showErrors} allTasks={tasks} currentTaskId={task.id} modelOptions={modelOptions}/>}
         </div>
         {running && <p className="task-editor__running" role="status">{tr(runningMessage)}</p>}
         {error && !running && <div tabIndex={-1} className="task-editor__error">

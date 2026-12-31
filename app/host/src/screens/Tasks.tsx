@@ -549,6 +549,12 @@ export function TasksScreen() {
                       <span>
                         <strong>{task.title}</strong>
                         <small className="task-cadence-badge">{scheduleText(task)}</small>
+                        {task.nextTaskId && (() => {
+                          const targetTask = tasks.find(t => t.id === task.nextTaskId && !t.archived);
+                          return targetTask ? <small className="task-cadence-badge"> · → {targetTask.title}</small> : null;
+                        })()}
+                        {task.modelProfileId && <small className="task-cadence-badge"> · {tr('Model')}: {task.modelProfileId}</small>}
+                        {task.catchUpMissed && <small className="task-cadence-badge"> · {tr('Catch-up')}</small>}
                       </span>
                     </button>
                     <div className="task-next" aria-live="polite">
