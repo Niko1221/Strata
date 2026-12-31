@@ -311,7 +311,11 @@ bool parse_gguf_shard2_header(const std::string& path, uint64_t& data_start_out,
         for (uint32_t d = 0; d < ndim; ++d) if (!rd(&dims[d], 8)) { std::fclose(f); return false; }
         if (!rd(&gtype, 4) || !rd(&roff, 8)) { std::fclose(f); return false; }
         if (name == "per_layer_token_embd.weight") {
-            if (ndim != 2 || dims[0] != ENGRAM_ROW_DIM) {
+            bool shape_ok = (ndim >= 2 && dims[0] == ENGRAM_ROW_DIM);
+            for (uint32_t d = 2; d < ndim; ++d) {
+                if (dims[d] != 1) shape_ok = false;
+            }
+            if (!shape_ok) {
                 std::fclose(f);
                 err = "Engram per_layer_token_embd.weight must have shape [96, rows], got ndim=" + std::to_string(ndim) + " dims[0]=" + std::to_string(dims[0]);
                 return false;

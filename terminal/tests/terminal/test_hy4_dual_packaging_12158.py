@@ -67,3 +67,42 @@ def test_dual_cuda_packaging_script_dry_run():
     assert "-DSTRATA_BUILD_HY4_FLASH=ON" in plan["configure"]
     assert any(b.startswith("strata-hy4-gguf") for b in plan["binaries"])
     assert any(b in ("strata-hy4", "strata-hy4.exe") for b in plan["binaries"])
+
+
+def test_hy4_gguf_version_banner_matches_target_and_check_program(tmp_path):
+    """#12608 / #12599: dual-target `strata-hy4-gguf` must announce `strata-hy4-gguf <ver>`
+    so Control's shape_engine.check_program() accepts it and still rejects mismatched banners."""
+    repo = Path(__file__).resolve().parents[3]
+    cmake_text = (repo / "engine" / "cmake" / "hy4_flash_gguf.cmake").read_text(encoding="utf-8")
+    main_text = (repo / "engine" / "src" / "hy4flash_gguf" / "main.cpp").read_text(encoding="utf-8")
+    assert 'STRATA_HY4_PROGRAM_NAME="${_strata_hy4_standalone_target}"' in cmake_text
+    assert 'std::printf("%s %s\\n", STRATA_HY4_PROGRAM_NAME, STRATA_ENGINE_VERSION);' in main_text
+
+    def _run_stub(banner: str):
+        stub = tmp_path / "stub.py"
+        stub.write_text(f'print("{banner}")\n', encoding="utf-8")
+        real_run = subprocess.run
+
+        def _fake_run(cmd, **kwargs):
+            return real_run([sys.executable, str(stub)], **kwargs)
+
+        prog = tmp_path / ("strata-hy4-gguf.exe" if os.name == "nt" else "strata-hy4-gguf")
+        prog.write_bytes(b"stub")
+        with mock.patch("subprocess.run", side_effect=_fake_run):
+            return shape_engine.check_program(prog, "strata-hy4-gguf")
+
+    assert _run_stub("strata-hy4-gguf 0.1.99") == (True, "")
+    assert _run_stub("strata-hy4 0.1.99") == (False, shape_engine.NO_SHAPE_ANSWER)
+
+
+def test_hy4_cli_compat_kv_aliases_and_peer_device_flags():
+    """#12599 / #12583: strata-hy4-gguf accepts legacy `--kv int8/i8/q8/fp16` aliases and
+    strata-hy4 accepts `--hy4-peer-device` / `--hy4-device` / `--no-resident-experts`."""
+    repo = Path(__file__).resolve().parents[3]
+    kv_src = (repo / "engine" / "src" / "hy4flash_gguf" / "kv_cache.cu").read_text(encoding="utf-8")
+    for alias in ('"int8"', '"INT8"', '"i8"', '"I8"', '"q8"', '"q8_0"', '"fp16"', '"FP16"', '"f16"'):
+        assert alias in kv_src, f"missing KV alias {alias} in kv_cache.cu"
+    sq_src = (repo / "engine" / "src" / "hy4flash" / "run" / "hy4_main.hip.cpp").read_text(encoding="utf-8")
+    assert '"--hy4-peer-device"' in sq_src
+    assert '"--hy4-device"' in sq_src
+    assert '"--no-resident-experts"' in sq_src
