@@ -1382,6 +1382,252 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
             CHECK_TRUE(pgen_rb == pgen_f, "Parallel solo rollback reuse must match fresh prefill bit-for-bit");
         }
 
+        {
+            GlimmerEngineOptions bopt{};
+            bopt.target_gguf = (tmp.path / "target_evict.gguf").string();
+            bopt.max_context = 1024; bopt.kv_mode = KvMode::Fp16; bopt.parallel_slots = 2; bopt.prefill_chunk = 256;
+            GlimmerEngine beng(bopt);
+            CHECK_EQ(beng.impl_->batch_swa_cap, 272, "Expected compact batch_swa_cap=272 for wraparound test");
+
+            auto run_bgen = [&](int slot, const std::vector<int32_t>& prompt, int max_toks,
+                                int& out_reused, bool reuse = true) -> std::vector<int32_t> {
+                int32_t first = 0; bool done = false; double pms = 0.0; std::string err;
+                CHECK_TRUE(beng.batch_admit(slot, prompt, max_toks, greedy, first, done, pms, out_reused, err, nullptr, reuse), err);
+                std::vector<int32_t> out{first}; std::vector<BatchSlotStep> steps;
+                while (!done && beng.batch_active_count() > 0) {
+                    CHECK_TRUE(beng.batch_step(steps), "batch_step failed");
+                    for (const auto& st : steps) if (st.slot == slot) { out.push_back(st.token_id); if (st.finished) done = true; }
+                }
+                return out;
+            };
+            auto run_pair = [&](GlimmerEngine& e, int s1, const std::vector<int32_t>& p1, int n1,
+                                int s2, const std::vector<int32_t>& p2, int n2,
+                                std::vector<int32_t>& o1, std::vector<int32_t>& o2, int& r1, int& r2) {
+                int32_t f1 = 0, f2 = 0; bool d1 = false, d2 = false; double ms1 = 0, ms2 = 0; std::string err;
+                CHECK_TRUE(e.batch_admit(s1, p1, n1, greedy, f1, d1, ms1, r1, err), err);
+                CHECK_TRUE(e.batch_admit(s2, p2, n2, greedy, f2, d2, ms2, r2, err), err);
+                o1 = {f1}; o2 = {f2}; std::vector<BatchSlotStep> steps;
+                while (e.batch_active_count() > 0) {
+                    CHECK_TRUE(e.batch_step(steps), "pair batch_step failed");
+                    for (const auto& st : steps) (st.slot == s1 ? o1 : o2).push_back(st.token_id);
+                }
+            };
+            auto cold_greedy = [&](const std::vector<int32_t>& prompt, int max_toks) -> std::vector<int32_t> {
+                GlimmerEngine cref(bopt.target_gguf, "", 1, bopt.max_context, KvMode::Fp16);
+                RunStats cst{}; return cref.generate(prompt, max_toks, greedy, false, cst);
+            };
+            auto make_seq = [](int n, int mul, int add, int mod = 200) {
+                std::vector<int32_t> v(static_cast<size_t>(n));
+                for (int i = 0; i < n; ++i) v[static_cast<size_t>(i)] = (i * mul + add) % mod;
+                return v;
+            };
+            auto append_turn = [](std::vector<int32_t> base, const std::vector<int32_t>& gen, int32_t tag) {
+                base.insert(base.end(), gen.begin(), gen.end()); base.push_back(tag); return base;
+            };
+
+            const auto short1 = make_seq(80, 5, 1);
+            int r_s1 = -1, r_s2 = -1, r_no = -1, r_s3 = -1;
+            const auto out_s1 = run_bgen(1, short1, 1, r_s1);
+            CHECK_EQ(r_s1, 0, "Cold slot-1 max_tokens=1 must reuse 0");
+            CHECK_EQ(static_cast<int>(out_s1.size()), 1, "max_tokens=1 must emit 1 token");
+            const auto out_no = run_bgen(1, short1, 1, r_no, false);
+            CHECK_EQ(r_no, 0, "cache_prompt=0 must skip retained prefix reuse");
+            CHECK_EQ(out_no[0], out_s1[0], "cache_prompt=0 replay must match greedy token");
+            std::vector<int32_t> short2 = short1; short2.push_back(out_s1[0]);
+            const auto out_s2 = run_bgen(1, short2, 4, r_s2);
+            CHECK_EQ(r_s2, static_cast<int>(short1.size()), "Slot-1 max_tokens=1 continuation must reuse full prompt (#12155)");
+            CHECK_TRUE(out_s2 == cold_greedy(short2, 4), "Slot-1 max_tokens=1 continuation must match cold greedy");
+
+            const auto short3 = append_turn(short2, out_s2, 17);
+            const auto out_s3 = run_bgen(1, short3, 4, r_s3);
+            CHECK_EQ(r_s3, static_cast<int>(short2.size() + out_s2.size()) - 1, "Slot-1 multi-turn reuse cap (#12155)");
+            CHECK_TRUE(out_s3 == cold_greedy(short3, 4), "Slot-1 multi-turn continuation must match cold greedy");
+
+            const auto long1 = make_seq(350, 11, 3);
+            int r_l1 = -1, r_l2 = -1, r_lrb = -1, r_lev = -1;
+            const auto out_l1 = run_bgen(1, long1, 4, r_l1);
+            CHECK_EQ(r_l1, 0, "Cold long slot-1 must reuse 0");
+            const auto long2 = append_turn(long1, out_l1, 29);
+            const auto out_l2 = run_bgen(1, long2, 4, r_l2);
+            CHECK_EQ(r_l2, static_cast<int>(long1.size() + out_l1.size()) - 1, "Wrapped SWA slot-1 turn 2 reuse (#12155)");
+            CHECK_TRUE(out_l2 == cold_greedy(long2, 4), "Wrapped SWA slot-1 turn 2 must match cold greedy");
+            std::vector<int32_t> long_rb(long2.begin(), long2.begin() + 320); long_rb.push_back(199); long_rb.push_back(198);
+            const auto out_lrb = run_bgen(1, long_rb, 4, r_lrb);
+            CHECK_EQ(r_lrb, 320, "Wrapped SWA self-rollback inside live window must reuse 320");
+            CHECK_TRUE(out_lrb == cold_greedy(long_rb, 4), "Wrapped SWA self-rollback must match cold greedy");
+            std::vector<int32_t> long_ev(long_rb.begin(), long_rb.begin() + 80); long_ev.push_back(197); long_ev.push_back(196);
+            const auto out_lev = run_bgen(1, long_ev, 4, r_lev);
+            CHECK_EQ(r_lev, 0, "Prefix diverging before inherited wrapped SWA oldest must reuse 0");
+            CHECK_TRUE(out_lev == cold_greedy(long_ev, 4), "Evicted wrapped SWA fallback must match cold greedy");
+            const auto chat1 = make_seq(350, 13, 7), side_req = make_seq(80, 3, 150);
+            RunStats c3a{}, c3d{}, c0b{};
+            const auto out_3a = beng.generate(chat1, 8, greedy, true, c3a, [](const std::vector<int32_t>&) { return false; });
+            CHECK_EQ(static_cast<int>(out_3a.size()), 1, "3a solo stop must emit 1 token");
+            std::vector<int32_t> chat1_cont = chat1; chat1_cont.push_back(out_3a[0]);
+            std::vector<int32_t> chat_gen, side_gen; int r_3b = -1, r_3c = -1, r_0a = -1;
+            run_pair(beng, 1, chat1_cont, 4, 0, side_req, 3, chat_gen, side_gen, r_3b, r_3c);
+            CHECK_EQ(r_3b, static_cast<int>(chat1.size()), "3b BGEN 1 must reuse stopped solo prefix (#12155)");
+            CHECK_EQ(r_3c, 0, "3c unrelated side request must reuse 0");
+            const auto chat2 = append_turn(chat1_cont, chat_gen, 31);
+            const auto out_3d = beng.generate(chat2, 4, greedy, true, c3d);
+            CHECK_EQ(c3d.cached_tokens, static_cast<int>(chat1_cont.size() + chat_gen.size()) - 1, "3d solo adopt (#12155)");
+            CHECK_TRUE(out_3d == cold_greedy(chat2, 4), "3d solo GEN continuation must match cold greedy");
+            const auto chat3 = append_turn(chat2, out_3d, 37);
+            const auto out_0a = run_bgen(0, chat3, 3, r_0a);
+            CHECK_EQ(r_0a, static_cast<int>(chat2.size() + out_3d.size()) - 1, "BGEN 0 must reuse solo slot cache");
+            CHECK_TRUE(out_0a == cold_greedy(chat3, 3), "BGEN 0 from solo slot must match cold greedy");
+            const auto chat4 = append_turn(chat3, out_0a, 41);
+            const auto out_0b = beng.generate(chat4, 3, greedy, true, c0b);
+            CHECK_EQ(c0b.cached_tokens, static_cast<int>(chat3.size() + out_0a.size()) - 1, "Solo reuse BGEN 0");
+            CHECK_TRUE(out_0b == cold_greedy(chat4, 3), "Solo GEN from BGEN 0 must match cold greedy");
+            {
+                auto& fl = beng.impl_->kv_pool.free_list;
+                std::vector<int32_t> stashed;
+                while (fl.size() > 1) { stashed.push_back(fl.back()); fl.pop_back(); }
+                const auto big_new = make_seq(600, 17, 19); int r_evict = -1;
+                const auto out_ev = run_bgen(0, big_new, 2, r_evict);
+                CHECK_EQ(r_evict, 0, "Unrelated tight-pool admit must reuse 0");
+                CHECK_EQ(beng.impl_->kv_pool.active_pages[1], 0, "Tight-pool admit must evict idle retained slot 1");
+                CHECK_TRUE(beng.impl_->batch_slots_state[1].all_tokens.empty(), "Evicted slot 1 must clear history");
+                CHECK_TRUE(out_ev == cold_greedy(big_new, 2), "Tight-pool admit must match cold greedy");
+                fl.insert(fl.end(), stashed.begin(), stashed.end());
+            }
+
+            {
+                const auto p64 = make_seq(64, 9, 5);
+                int r_p1 = -1, r_p2 = -1, r_act = -1;
+                const auto out_p1 = run_bgen(0, p64, 1, r_p1);
+                int32_t a_tok = 0; bool a_done = false; double a_ms = 0.0; std::string a_err;
+                CHECK_TRUE(beng.batch_admit(1, side_req, 4, greedy, a_tok, a_done, a_ms, r_act, a_err, nullptr, false), a_err);
+                CHECK_TRUE(!a_done, "slot 1 must remain active for full-pool replay check");
+                auto& fl = beng.impl_->kv_pool.free_list;
+                beng.impl_->kv_pool.evict_idle_cached(beng.impl_->kv_pool.total_pages + 1, 0);
+                std::vector<int32_t> stashed(fl.begin(), fl.end());
+                fl.clear();
+                const uint64_t ev_before = beng.impl_->kv_pool.evicted_pages;
+                const auto out_p2 = run_bgen(0, p64, 1, r_p2);
+                CHECK_EQ(beng.impl_->kv_pool.evicted_pages, ev_before, "Replay must unpin sole radix page, not evict idle");
+                CHECK_EQ(r_p2, 63, "Full-pool 64-tok replay must reuse 63 tokens");
+                CHECK_EQ(out_p2[0], out_p1[0], "Full-pool 64-tok replay must match greedy token");
+                beng.invalidate_cache();
+                CHECK_TRUE(beng.impl_->batch_slots_state[0].all_tokens.empty() && beng.impl_->batch_slots_state[0].pos == 0, "invalidate_cache idle slot 0");
+                CHECK_TRUE(beng.impl_->batch_slots_state[1].active, "invalidate_cache active slot 1");
+                beng.batch_cancel(1);
+                fl.insert(fl.end(), stashed.begin(), stashed.end());
+                int r_i0 = -1, r_i1 = -1, r_i2 = -1;
+                (void)run_bgen(0, p64, 1, r_i0); (void)run_bgen(1, short1, 1, r_i1);
+                beng.invalidate_cache();
+                std::vector<int32_t> p64_ext = p64; p64_ext.push_back(7);
+                RunStats inv_st{};
+                (void)beng.generate(p64_ext, 1, greedy, true, inv_st);
+                CHECK_EQ(inv_st.cached_tokens, 0, "solo generate must not reuse invalidated slot 0");
+                (void)run_bgen(1, short2, 1, r_i2);
+                CHECK_EQ(r_i2, 0, "batch_admit must not reuse invalidated slot 1");
+            }
+
+            {
+                auto make_shared = [&](int n, int hdr, int mul, int add) {
+                    auto v = make_seq(n, mul, add);
+                    for (int i = 0; i < hdr; ++i) v[static_cast<size_t>(i)] = (i * 3 + 1) % 50;
+                    return v;
+                };
+                auto check_side_solo = [&](int main_slot, int sub_slot, int mm, int ma, int sm, int sa) {
+                    const auto main1 = make_shared(350, 40, mm, ma), sub1 = make_shared(110, 40, sm, sa);
+                    RunStats rs1{}, rs_sub{}, rs_main{};
+                    const auto part = beng.generate(main1, 6, greedy, true, rs1, [](const std::vector<int32_t>&) { return false; });
+                    CHECK_EQ(static_cast<int>(part.size()), 1, "Moved main stop must emit 1 token");
+                    std::vector<int32_t> moved = main1; moved.push_back(part[0]);
+                    std::vector<int32_t> mgen, sgen; int mr = -1, sr = -1;
+                    run_pair(beng, main_slot, moved, 4, sub_slot, sub1, 4, mgen, sgen, mr, sr);
+                    CHECK_EQ(mr, static_cast<int>(main1.size()), "Moved main chat must reuse solo prefix");
+                    const auto sub2 = append_turn(sub1, sgen, 45);
+                    const auto sout = beng.generate(sub2, 4, greedy, true, rs_sub);
+                    CHECK_EQ(beng.impl_->solo_slot, sub_slot, "Solo side chat t2 must switch to its slot");
+                    CHECK_EQ(rs_sub.cached_tokens, static_cast<int>(sub1.size() + sgen.size()) - 1, "Solo side chat t2 reuse");
+                    CHECK_TRUE(sout == cold_greedy(sub2, 4), "Solo side chat t2 must match cold greedy");
+                    const auto main2 = append_turn(moved, mgen, 46);
+                    const auto mout = beng.generate(main2, 4, greedy, true, rs_main);
+                    CHECK_EQ(beng.impl_->solo_slot, main_slot, "Solo main t3 must switch to main_slot");
+                    CHECK_EQ(rs_main.cached_tokens, static_cast<int>(moved.size() + mgen.size()) - 1, "Solo main t3 survival (#12181)");
+                    CHECK_TRUE(mout == cold_greedy(main2, 4), "Solo main t3 must match cold greedy");
+                    CHECK_EQ(beng.prepare_cached_prefix(append_turn(main2, mout, 47), true),
+                             static_cast<int>(main2.size() + mout.size()) - 1, "prepare_cached_prefix must check solo_slot pages");
+                };
+                check_side_solo(0, 1, 17, 19, 23, 29);
+                check_side_solo(1, 0, 31, 37, 41, 43);
+
+                GlimmerEngine feng(bopt);
+                const auto fm1 = make_shared(125, 64, 47, 53), fs1 = make_shared(120, 64, 59, 61);
+                RunStats fr1{}, frs{}, fr2{};
+                const auto fmo1 = feng.generate(fm1, 4, greedy, true, fr1);
+                const auto fso1 = feng.generate(fs1, 4, greedy, true, frs);
+                CHECK_EQ(feng.impl_->solo_slot, 1, "64-of-128 divergent solo must fork into empty slot 1");
+                CHECK_EQ(frs.cached_tokens, 64, "Sequential shared-header solo must CoW-fork 64 tokens");
+                CHECK_TRUE(fso1 == cold_greedy(fs1, 4), "Sequential CoW-forked solo must match cold greedy");
+                const auto fm2 = append_turn(fm1, fmo1, 48);
+                const auto fmo2 = feng.generate(fm2, 4, greedy, true, fr2);
+                CHECK_EQ(feng.impl_->solo_slot, 0, "Main chat turn 2 must switch back to demoted slot 0");
+                CHECK_EQ(fr2.cached_tokens, static_cast<int>(fm1.size() + fmo1.size()) - 1, "Demoted main chat survival");
+                CHECK_TRUE(fmo2 == cold_greedy(fm2, 4), "Demoted main chat continuation must match cold greedy");
+
+                feng.batch_cancel(0); feng.batch_cancel(1);
+                const auto e0 = make_seq(64, 5, 11), e1 = make_seq(520, 7, 17);
+                int32_t ef0 = 0, ef1 = 0; bool ed0 = false, ed1 = false; double ems = 0.0; int er = 0; std::string eerr;
+                CHECK_TRUE(feng.batch_admit(0, e0, 4, greedy, ef0, ed0, ems, er, eerr), eerr);
+                int64_t admit_pages_seen = -1; bool e0_oom_len = false;
+                CHECK_TRUE(feng.batch_admit(1, e1, 3, greedy, ef1, ed1, ems, er, eerr, [&](int, int) {
+                    if (admit_pages_seen >= 0) return;
+                    feng.impl_->kv_pool.evict_idle_cached(feng.impl_->kv_pool.total_pages + 1, 0);
+                    auto saved = std::move(feng.impl_->kv_pool.free_list);
+                    std::vector<BatchSlotStep> st; (void)feng.batch_step(st);
+                    e0_oom_len = (st.size() == 1 && st[0].slot == 0 && st[0].finished && st[0].finish_reason == "length" && st[0].generated == 1);
+                    feng.batch_cancel(1); admit_pages_seen = feng.impl_->kv_pool.active_pages[1];
+                    feng.impl_->kv_pool.free_list.insert(feng.impl_->kv_pool.free_list.end(), saved.begin(), saved.end());
+                }, false), eerr);
+                std::vector<int32_t> e1_out{ef1}; std::vector<BatchSlotStep> est;
+                while (feng.batch_active_count() > 0 && feng.batch_step(est)) for (const auto& s : est) if (s.slot == 1) e1_out.push_back(s.token_id);
+                CHECK_TRUE(e0_oom_len && admit_pages_seen == 4, "E7 interleaved OOM step must finish slot 0 and keep admitting slot pages");
+                CHECK_TRUE(e1_out == cold_greedy(e1, 3), "E7 protected admitting slot must match cold greedy");
+            }
+
+            {
+                GlimmerEngineOptions bdopt = bopt;
+                bdopt.target_gguf = tgt_path.string();
+                bdopt.draft_gguf = dft_path.string();
+                GlimmerEngine bdeng(bdopt);
+                const auto dchat = make_seq(350, 3, 2, 50), dsub = make_seq(80, 7, 11, 50);
+                RunStats ds1{}, ds2{}, ds3{};
+                const auto d_stop = bdeng.generate(dchat, 6, greedy, true, ds1, [](const std::vector<int32_t>&) { return false; });
+                CHECK_EQ(static_cast<int>(d_stop.size()), 1, "DFlash 3a stop must emit 1 token");
+                std::vector<int32_t> dchat_b = dchat; dchat_b.push_back(d_stop[0]);
+                std::vector<int32_t> dgen1, dsub_gen; int dr1 = -1, dr0 = -1;
+                run_pair(bdeng, 1, dchat_b, 3, 0, dsub, 2, dgen1, dsub_gen, dr1, dr0);
+                CHECK_EQ(dr1, static_cast<int>(dchat.size()), "DFlash 3b must reuse solo slot 0");
+                CHECK_EQ(static_cast<int>(dgen1.size()), 3, "DFlash 3b tokens"); CHECK_EQ(static_cast<int>(dsub_gen.size()), 2, "DFlash 3c tokens");
+                const auto dchat2 = append_turn(dchat_b, dgen1, 13);
+                const auto d_out2 = bdeng.generate(dchat2, 6, greedy, true, ds2);
+                const int expected_d_cached = static_cast<int>(dchat_b.size() + dgen1.size()) - 1;
+                CHECK_EQ(expected_d_cached, 353, "Unexpected DFlash 3d cached boundary");
+                CHECK_EQ(ds2.cached_tokens, expected_d_cached, "DFlash 3d solo GEN must adopt retained slot-1 cache");
+                CHECK_EQ(bdeng.impl_->draft_kv_valid_from, static_cast<int64_t>(expected_d_cached), "DFlash 3d draft floor");
+                const auto dsub2 = append_turn(dsub, dsub_gen, 14);
+                const auto dsub_out2 = bdeng.generate(dsub2, 3, greedy, true, ds3);
+                CHECK_EQ(ds3.cached_tokens, static_cast<int>(dsub.size() + dsub_gen.size()) - 1, "DFlash solo switch to slot 0");
+                CHECK_EQ(bdeng.impl_->draft_kv_valid_from, static_cast<int64_t>(ds3.cached_tokens), "DFlash slot-0 draft floor");
+                GlimmerEngine bmatch(bdopt);
+                bmatch.prefill_tokens(dchat2.data(), 350, 0);
+                for (int p = 350; p <= 352; ++p) bmatch.prefill_tokens(dchat2.data() + p, 1, p);
+                RunStats dstep_st{};
+                const auto d_match = bmatch.generate({dchat2[353], dchat2[354]}, 6, greedy, false, dstep_st, nullptr, 353);
+                CHECK_TRUE(d_out2 == d_match, "DFlash 3d solo GEN continuation must match exact-boundary fresh greedy");
+                bmatch.invalidate_cache();
+                bmatch.prefill_tokens(dsub2.data(), 79, 0);
+                for (int p = 79; p <= 80; ++p) bmatch.prefill_tokens(dsub2.data() + p, 1, p);
+                const auto dsub_match = bmatch.generate({dsub2[81], dsub2[82]}, 3, greedy, false, dstep_st, nullptr, 81);
+                CHECK_TRUE(dsub_out2 == dsub_match, "DFlash solo switch to slot 0 must match exact-boundary fresh greedy");
+            }
+        }
+
         // Also exercise non-zero temperature (live Leviathan path with DFlash-2 draft).
         SampleOptions sampled;
         sampled.temperature = 0.8f;

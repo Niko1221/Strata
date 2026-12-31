@@ -511,9 +511,15 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     last_done = done;
                     for (int t = 0; t < ticks; ++t) interleave_step();
                 };
+#if !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_SYCL) && !defined(__APPLE__)
+                const bool admitted = engine.batch_admit(
+                    bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
+                    first_tok, done, prompt_ms, reused, berr, on_chunk_interleave, r.cache_prompt);
+#else
                 const bool admitted = engine.batch_admit(
                     bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
                     first_tok, done, prompt_ms, reused, berr, on_chunk_interleave);
+#endif
                 if (!admitted) {
                     const std::string msg = berr.empty() ? "slot rejected" : berr;
                     std::fprintf(stderr, "[glimmer] BGEN slot %d rejected: %s\n", bg.slot, msg.c_str());
