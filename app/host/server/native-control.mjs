@@ -41,7 +41,7 @@ import { inspectLocalFiles, reviewLocalFiles, verifyLocalFiles, relinkLocalFiles
 import { installReview, checkInstallConsent } from './install-review.mjs';
 import { dataFolderFromPick, isDriveRoot, makeFolder, rememberDataFolder, syncDataFolder, terminalSettingsFile } from './model-folder.mjs';
 import { createAutoTune, withTuneConfig } from './native-autotune.mjs';
-import { plainError, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY, APP_CHECK_FAILED, CONTROL_UPDATED, CONTROL_UPDATED_DOWNLOADING_ENGINE, CONTROL_UPDATED_ENGINE_PENDING, CONTROL_AND_ENGINE_UPDATED, partialEngineUpdateError } from './update-messages.mjs';
+import { plainError, formatUpdatePhase, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY, APP_CHECK_FAILED, CONTROL_UPDATED, CONTROL_UPDATED_DOWNLOADING_ENGINE, CONTROL_UPDATED_ENGINE_PENDING, CONTROL_AND_ENGINE_UPDATED, partialEngineUpdateError } from './update-messages.mjs';
 import { runFourStageBenchmark, normalizeBenchmarkReport } from './benchmark.mjs';
 import { cachedHardware, detect as detectHostHardware } from './hardware.mjs';
 import { checkAndParseRunConfig, checkRunConfig, describeIssues } from './run-config-check.mjs';
@@ -504,19 +504,21 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   if(touched&&!silent)emit();
   return touched;
  }
- /* Reconcile at startup against Control's components/.updates/state.json last_check (covers CLI `strata update` #12748). */
- {
+ /* Reconcile against Control's components/.updates/state.json last_check (covers CLI `strata update` both at startup and on refresh #12695/#12748). */
+ function reconcileFromUpdateState(silent=false){
   const statePath=updateStateFile??(packaged?join(componentsDirectory(),'.updates','state.json'):null);
-  if(statePath&&existsSync(statePath)){
-   const lc=readJson(statePath,null)?.last_check;
-   const hasPendingShapes=lc?.shapes&&typeof lc.shapes==='object'&&Object.keys(lc.shapes).length>0;
-   if(lc&&typeof lc.at==='string'&&Number.isFinite(Date.parse(lc.at))&&lc.engine===null&&!hasPendingShapes){
-    if(reconcileEngineJobs({checkedAt:lc.at,engineCurrent:true,silent:true})){
-     jobStore.save([...jobs.values()].slice(-12).map(({process,abort,engineAbort,rawResult,...j})=>j));
-    }
+  if(!statePath||!existsSync(statePath))return false;
+  const lc=readJson(statePath,null)?.last_check;
+  const hasPendingShapes=lc?.shapes&&typeof lc.shapes==='object'&&Object.keys(lc.shapes).length>0;
+  if(lc&&typeof lc.at==='string'&&Number.isFinite(Date.parse(lc.at))&&lc.engine===null&&!hasPendingShapes){
+   if(reconcileEngineJobs({checkedAt:lc.at,engineCurrent:true,silent})){
+    if(silent)jobStore.save([...jobs.values()].slice(-12).map(({process,abort,engineAbort,rawResult,...j})=>j));
+    return true;
    }
   }
+  return false;
  }
+ reconcileFromUpdateState(true);
  const append=(instanceId,line)=>{logs.push({at:new Date().toISOString(),instanceId,line:String(line).slice(0,2000)});if(logs.length>400)logs.shift();};
  const diskSpaceCache=new Map();
  const DISK_SPACE_TTL_MS=30000;
@@ -674,7 +676,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
      is refreshed in the background. Only the first read, and a forced one after an operation, waits. */
   if(refreshing)return !force&&snapshot.available?state():force?refreshing.then(()=>refresh(true)):refreshing;      /* a forced read that meets one already running (started before an engine update finished) waits for it and reads again, so it never settles on the old answer */if(!force&&Date.now()-lastRead<45000)return state();
   probeDrafting();
-  refreshing=(async()=>{try{const [catalog,status]=packaged?await (async()=>{const s=await tool('strata_status',{hardware:true,passive:!force});const c=await tool('strata_models').catch(error=>({families:[],contexts:[],recommendation:{family:null,model:null},context_note:'',error:error.message}));return [c,s];})():await Promise.all([tool('strata_models'),tool('strata_status',{hardware:true})]);const visionReader=packaged?(typeof status.visionReader==='boolean'?status.visionReader:snapshot.visionReader===true):true;const markImages=c=>markPictures(c,visionReader);const enrichedCatalog=markLocalFilesOnDisk(markEngine(packaged?markImages(catalog):catalog,status.engine),currentModelsFolder());snapshot={available:true,repo:packaged?status.installDir:repo(),version:packaged?(control.version??null):await execute('git',['describe','--tags','--always'],repo()).then(s=>s.trim()).catch(()=>null),summary:status.summary,catalog:enrichedCatalog,engineInfo:{version:status.engine?.version??null,source:status.engine?.source??null},visionReader:packaged?visionReader:true,installed:withReadiness(status.installed,enrichedCatalog,status.engine),hardware:status.hardware,error:null,install:status.install,external:status.running??null,...(packaged?{packaged:true,installDir:status.installDir,engine:status.engine,installerError:status.installerError}:{})};lastRead=Date.now();everRead=true;failedReads=0;if(status.install?.running&&![...jobs.values()].some(j=>j.state==='running'))begin('install',j=>watchInstall(j,status.install));maybeAutoLoadLastModel();}catch(error){failedReads++;snapshot={...snapshot,available:false,error:error.message};lastRead=!everRead&&failedReads<READ_TRIES?Date.now()-45000+RETRY_MS:Date.now();}emit();return state();})().finally(()=>{refreshing=null;});const run=refreshing;if(!force&&snapshot.available){run.catch(()=>{});return state();}return run;
+  refreshing=(async()=>{try{const [catalog,status]=packaged?await (async()=>{const s=await tool('strata_status',{hardware:true,passive:!force});const c=await tool('strata_models').catch(error=>({families:[],contexts:[],recommendation:{family:null,model:null},context_note:'',error:error.message}));return [c,s];})():await Promise.all([tool('strata_models'),tool('strata_status',{hardware:true})]);const visionReader=packaged?(typeof status.visionReader==='boolean'?status.visionReader:snapshot.visionReader===true):true;const markImages=c=>markPictures(c,visionReader);const enrichedCatalog=markLocalFilesOnDisk(markEngine(packaged?markImages(catalog):catalog,status.engine),currentModelsFolder());snapshot={available:true,repo:packaged?status.installDir:repo(),version:packaged?(control.version??null):await execute('git',['describe','--tags','--always'],repo()).then(s=>s.trim()).catch(()=>null),summary:status.summary,catalog:enrichedCatalog,engineInfo:{version:status.engine?.version??null,source:status.engine?.source??null},visionReader:packaged?visionReader:true,installed:withReadiness(status.installed,enrichedCatalog,status.engine),hardware:status.hardware,error:null,install:status.install,external:status.running??null,...(packaged?{packaged:true,installDir:status.installDir,engine:status.engine,installerError:status.installerError}:{})};lastRead=Date.now();everRead=true;failedReads=0;reconcileFromUpdateState(true);if(status.install?.running&&![...jobs.values()].some(j=>j.state==='running'))begin('install',j=>watchInstall(j,status.install));maybeAutoLoadLastModel();}catch(error){failedReads++;snapshot={...snapshot,available:false,error:error.message};lastRead=!everRead&&failedReads<READ_TRIES?Date.now()-45000+RETRY_MS:Date.now();}emit();return state();})().finally(()=>{refreshing=null;});const run=refreshing;if(!force&&snapshot.available){run.catch(()=>{});return state();}return run;
  }
  function configure({repository}){if(packaged){if(instances.size||[...jobs.values()].some(j=>j.state==='running'))throw new Error('Unload models and finish operations before changing the installation.');const next=realpathSync(String(repository));if(!statSync(next).isDirectory())throw new Error('Choose the folder that holds your Strata model configurations.');preferences={...preferences,installDir:next};packagedInstall=null;invalidateDiskSpace();disconnect();writeFileSync(settingsPath,JSON.stringify(preferences,null,2),{mode:0o600});lastRead=0;return refresh(true);}if(instances.size||[...jobs.values()].some(j=>j.state==='running'))throw new Error('Unload models and finish operations before changing the installation.');const next=realpathSync(String(repository));const old=preferences;preferences={...preferences,repo:next};try{repo();}catch(e){preferences=old;throw e;}invalidateDiskSpace();disconnect();writeFileSync(settingsPath,JSON.stringify(preferences,null,2),{mode:0o600});lastRead=0;return refresh(true);}
  function setDownloadDirectory(input,{insideJob=false}={}){if(!insideJob&&[...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish the current operation before changing the folder.');if(typeof input!=='string'||!input.trim()||/[\r\n\0]/.test(input))throw new Error('Choose a model folder.');let path;try{path=realpathSync(input.trim());}catch{throw new Error('That folder does not exist. Check the path, or that the drive is connected.');}if(!statSync(path).isDirectory())throw new Error('Choose a folder, not a file.');/* A whole drive (D:\) is not filled with models: D:\Strata is made and used. */if(isDriveRoot(path)){const own=dataFolderFromPick(path).path;makeFolder(own);path=realpathSync(own);}try{accessSync(path,constants.R_OK|constants.W_OK);}catch{throw new Error('Strata cannot write in that folder. Choose a folder you can save files in.');}preferences={...preferences,downloadDirectory:path};/* the same choice for the installer and the Terminal: the Control settings file */if(packaged)rememberDataFolder(controlSettingsFile(),path,Date.now()/1000,true);writeFileSync(settingsPath,JSON.stringify(preferences,null,2),{mode:0o600});shareDataFolder();invalidateDiskSpace();disconnect();lastRead=0;emit();void refresh(true);return state();}
@@ -2468,9 +2470,27 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  async function componentSteps(job,subject,args={}){
   let outsideModel=false;
   const onEvent=event=>{
-   if(event.event==='progress'){job.summary=`Downloading: ${event.percent}%`;job.progress={done:event.done,total:event.total,percent:event.percent};job.result={install:{step:job.summary,download:{file:event.label,percent:event.percent}}};}
-   else if(event.event==='phase'&&PHASE_TEXT[event.phase])job.summary=PHASE_TEXT[event.phase];
-   else if(event.event==='waiting')job.summary='Waiting for the running model to stop…';
+   if(event.event==='progress'){
+    const phase=typeof event.phase==='string'&&event.phase?event.phase:'download';
+    const pct=Number.isFinite(Number(event.percent))?Math.max(0,Math.min(100,Math.round(Number(event.percent)))):null;
+    if(phase==='download'){
+     job.summary=pct!==null?`Downloading: ${pct}%`:'Downloading…';
+     job.progress={phase:'download',done:event.done,total:event.total,percent:pct};
+     job.result={install:{step:job.summary,phase:'download',download:{file:event.label,percent:pct}}};
+    }else{
+     job.summary=formatUpdatePhase(phase,event)||job.summary;
+     job.progress={phase,...(pct!==null?{percent:pct}:{}),...(event.model?{model:String(event.model)}:{})};
+     job.result={install:{step:job.summary,phase,...(pct!==null?{download:{file:event.label||phase,percent:pct}}:{})}};
+    }
+   }
+   else if(event.event==='phase'){
+    const text=formatUpdatePhase(event.phase,event);
+    if(text)job.summary=text;
+    const pct=Number.isFinite(Number(event.percent))?Math.max(0,Math.min(100,Math.round(Number(event.percent)))):null;
+    job.progress={phase:event.phase,...(pct!==null?{percent:pct}:{}),...(event.model?{model:String(event.model)}:{})};
+    job.result={install:{step:job.summary,phase:event.phase,...(pct!==null?{download:{file:event.model||event.phase,percent:pct}}:{})}};
+   }
+   else if(event.event==='waiting'){job.summary='Waiting for the running model to stop…';job.progress={phase:'waiting'};job.result={install:{step:job.summary,phase:'waiting'}};}
    else if(event.event==='models'&&event.phase==='consent'&&event.models?.length&&!instances.size)outsideModel=true;
    emit();
   };
@@ -2482,6 +2502,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
    if(args.stageEngine){
     if(!/^[a-f0-9]{64}$/.test(args.stageEngine)||args.stopModel||args.withControl)throw new Error('Review the engine offer again.');
     const done=await control.update({engine:true,control:false,stageEngine:args.stageEngine,wantEngine:!requestedShape,wantShape:requestedShape,onEvent,signal:job.abort.signal});
+    reconcileEngineJobs({checkedAt:new Date().toISOString(),engineCurrent:true,silent:true});
     return {summary:done.results?.[0]?.note??updateSummary(done),result:done};
    }
    const explicitInstall=args.wantEngine===true||args.firstRun===true||!!requestedShape;
@@ -2491,7 +2512,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
       Whatever the result, the models it stopped are kept so the app offers to start them again, on the new engine or, after a failed update, on the old one. */
    const gate=args.stopModel===true&&instances.size?updateGate(job,args.onStopping):null;
    const wantEngine=requestedShape?false:(explicitInstall||!snapshot.engine?.usable);
-   try{/* force: the person pressed Update, so a version that failed its test start here earlier (held back for a day) is tried again (QAGUI-LIN 0213) */const done=await control.update({engine:true,control:false,force:true,wantEngine,wantShape:requestedShape,stopModel:!!gate,onEvent:gate?e=>{onEvent(e);gate.event(e);}:onEvent,signal:job.abort.signal});gate?.finish(true);const rows=Array.isArray(done?.results)?done.results:[];const engRow=requestedShape?rows.find(r=>r.shape===requestedShape||r.component===`strata-${requestedShape}`||r.component===`strata-${requestedShape.replace(/_/g,'-')}`):rows.find(r=>r.component==='engine'||(typeof r.component==='string'&&r.component.startsWith('strata-')&&r.component!=='strata-control'));if(requestedShape&&(!engRow||['not-used','none-for-this-pc','none-installed','wrong-make','not-in-feed','skipped','failed-before'].includes(engRow.status))){throw new Error(engRow?.note||engRow?.error||'No compatible engine package could be downloaded for this model.');}if(explicitInstall&&!requestedShape&&engRow&&['not-used','none-for-this-pc','wrong-make','not-in-feed','skipped','failed-before'].includes(engRow.status)){throw new Error(engRow.note||engRow.error||'No compatible engine package could be downloaded for this computer.');}return {summary:updateSummary(done),result:done};}
+   try{/* force: the person pressed Update, so a version that failed its test start here earlier (held back for a day) is tried again (QAGUI-LIN 0213) */const done=await control.update({engine:true,control:false,force:true,wantEngine,wantShape:requestedShape,stopModel:!!gate,onEvent:gate?e=>{onEvent(e);gate.event(e);}:onEvent,signal:job.abort.signal});gate?.finish(true);const rows=Array.isArray(done?.results)?done.results:[];const engRow=requestedShape?rows.find(r=>r.shape===requestedShape||r.component===`strata-${requestedShape}`||r.component===`strata-${requestedShape.replace(/_/g,'-')}`):rows.find(r=>r.component==='engine'||(typeof r.component==='string'&&r.component.startsWith('strata-')&&r.component!=='strata-control'));if(requestedShape&&(!engRow||['not-used','none-for-this-pc','none-installed','wrong-make','not-in-feed','skipped','failed-before'].includes(engRow.status))){throw new Error(engRow?.note||engRow?.error||'No compatible engine package could be downloaded for this model.');}if(explicitInstall&&!requestedShape&&engRow&&['not-used','none-for-this-pc','wrong-make','not-in-feed','skipped','failed-before'].includes(engRow.status)){throw new Error(engRow.note||engRow.error||'No compatible engine package could be downloaded for this computer.');}reconcileEngineJobs({checkedAt:new Date().toISOString(),engineCurrent:true,silent:true});return {summary:updateSummary(done),result:done};}
    catch(error){
     gate?.finish(false);
     if(gate?.refusal)throw Object.assign(new Error(gate.refusal),{details:`Running outside this app: ${gate.outside.join(', ')}`});

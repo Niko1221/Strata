@@ -71,13 +71,15 @@ export function pendingEngineNotice(jobs: readonly NativeJob[], check?: UpdateCh
 }
 
 /**
- * The latest unresolved engine-tab error banner for Models → Engines (#12748): suppresses reconciled/dismissed
- * errors and historical failures superseded by a later successful engine job while keeping Diagnostics history intact.
+ * The latest unresolved engine-tab error banner for Models → Engines (#12695, #12748): suppresses reconciled/dismissed
+ * errors, historical failures superseded by a later successful engine job, and update-engine errors cleared by a newer
+ * check confirming all engines are current, while keeping Diagnostics history intact.
  */
-export function currentEngineTabError(jobs: readonly NativeJob[]): NativeJob | undefined {
+export function currentEngineTabError(jobs: readonly NativeJob[], check?: UpdateCheckResult | null): NativeJob | undefined {
   const latest = jobs.slice().reverse().find(job => {
     if (!engineTabKinds.has(job.kind)) return false;
     if (job.state === 'error' && (job.resolvedAt || job.dismissed)) return false;
+    if (job.state === 'error' && job.kind === 'update-engine' && checkConfirmsEngineCurrent(check, job)) return false;
     return job.state === 'error' || job.state === 'done';
   });
   return latest?.state === 'error' ? latest : undefined;

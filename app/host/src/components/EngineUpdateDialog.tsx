@@ -121,12 +121,16 @@ export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: 
   // 2: the update is running.
   if (updating && job) {
     const step = job.step, label = listOf(job.models ?? loaded.map(i => i.label));
+    const jobPhase = typeof job.progress?.phase === 'string' ? job.progress.phase : '';
+    const postDownload = !!jobPhase && jobPhase !== 'download';
+    const showBarPct = !postDownload ? (step === 'getting-ready' && Number.isFinite(percent)) : Number.isFinite(percent);
     return <Dialog open compact className="settings-editor" title={tr("Updating the engine")} onClose={onClose}>
-      <p role="status" aria-live="polite">{step === 'stopping' ? tr("Stopping {0}. Answers in progress finish first.", [label])
+      <p role="status" aria-live="polite">{postDownload && job.summary ? tr(job.summary)
+        : step === 'stopping' ? tr("Stopping {0}. Answers in progress finish first.", [label])
         : step === 'stopped' ? tr("{0} is stopped. Updating the engine…", [label])
         : step === 'getting-ready' ? tr("Getting the new engine ready. {0} keeps working until it is ready.", [label])
         : tr(job.summary || 'Starting…')}</p>
-      <div className="engine-update-progress">{step === 'getting-ready' && Number.isFinite(percent) ? <Bar value={percent} label={tr("Downloading…")}/> : <Bar value={0} indeterminate label={tr("Updating the engine")}/>}</div>
+      <div className="engine-update-progress">{showBarPct ? <Bar value={percent} label={tr(postDownload ? (job.summary || 'Updating the engine') : 'Downloading…')}/> : <Bar value={0} indeterminate label={tr(job.summary || 'Updating the engine')}/>}</div>
     </Dialog>;
   }
   // The update ended without stopping anything (declined, refused, or failed before the model was touched).

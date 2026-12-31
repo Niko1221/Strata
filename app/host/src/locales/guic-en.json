@@ -313,5 +313,13 @@
   "guic127": "Tensor parallelism",
   "guic128": "On (TP=2)",
   "guic129": "Split dense layers across two GPUs with tensor parallelism.",
-  "guic130": "Choose Auto, On, or Off for tensor parallelism."
+  "guic130": "Choose Auto, On, or Off for tensor parallelism.",
+  "guic131": "Unload & update",
+  "guic132": "Unload the loaded model first, then install this engine update.",
+  "guic133": "Finish or stop the active reply before updating the engine.",
+  "guic134": "Verifying download…",
+  "guic135": "Extracting files…",
+  "guic136": "Installing engine files…",
+  "guic137": "Testing new engine…",
+  "guic138": "Installing…"
 }

@@ -1,5 +1,5 @@
 /** First engine only. Model jobs never replace an installed engine, even when it follows recommendations. */
-import { plainUpdateError, PHASE_TEXT } from './update-messages.mjs';
+import { plainUpdateError, formatUpdatePhase, PHASE_TEXT } from './update-messages.mjs';
 
 const GB = 1e9;
 const round = (value, digits = 2) => Math.round(value * 10 ** digits) / 10 ** digits;
@@ -38,10 +38,16 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
         engine: true, control: false, wantEngine: true, signal,
         onEvent: event => {
           if (event.event === 'progress') {
-            set({ state: 'downloading', percent: event.percent ?? 0, done_gb: round((event.done ?? 0) / GB), total_gb: round((event.total ?? 0) / GB), message: `Downloading the engine for this PC: ${event.percent ?? 0}%` });
+            const phase = typeof event.phase === 'string' && event.phase ? event.phase : 'download';
+            if (phase === 'download') {
+              set({ state: 'downloading', percent: event.percent ?? 0, done_gb: round((event.done ?? 0) / GB), total_gb: round((event.total ?? 0) / GB), message: `Downloading the engine for this PC: ${event.percent ?? 0}%` });
+            } else {
+              const mapped = { verify: 'verifying', extract: 'verifying', unpack: 'verifying', install: 'switching', place: 'switching', move: 'switching', test: 'testing', 'test-start': 'testing', probe: 'testing', switch: 'switching' }[phase] ?? part.state;
+              set({ state: mapped, ...(Number.isFinite(event.percent) ? { percent: event.percent } : {}), message: formatUpdatePhase(phase, event) || part.message });
+            }
           } else if (event.event === 'phase') {
-            const state = { verify: 'verifying', test: 'testing', switch: 'switching' }[event.phase];
-            if (state) set({ state, message: PHASE_TEXT[event.phase] ?? part.message });
+            const state = { verify: 'verifying', extract: 'verifying', unpack: 'verifying', install: 'switching', place: 'switching', move: 'switching', test: 'testing', 'test-start': 'testing', probe: 'testing', switch: 'switching' }[event.phase];
+            if (state) set({ state, ...(Number.isFinite(event.percent) ? { percent: event.percent } : {}), message: formatUpdatePhase(event.phase, event) || PHASE_TEXT[event.phase] || part.message });
           } else if (event.event === 'waiting') {
             set({ message: 'Waiting for the model to stop before finishing the engine…' });
           }

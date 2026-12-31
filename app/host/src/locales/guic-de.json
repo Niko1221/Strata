@@ -313,5 +313,13 @@
   "guic127": "Tensor-Parallelismus",
   "guic128": "Ein (TP=2)",
   "guic129": "Dichte Schichten per Tensor-Parallelismus auf zwei GPUs aufteilen.",
-  "guic130": "Wählen Sie Automatisch, Ein oder Aus für Tensor-Parallelismus."
+  "guic130": "Wählen Sie Automatisch, Ein oder Aus für Tensor-Parallelismus.",
+  "guic131": "Entladen & aktualisieren",
+  "guic132": "Das geladene Modell zuerst entladen und dann dieses Engine-Update installieren.",
+  "guic133": "Beende oder stoppe die aktive Antwort, bevor du die Engine aktualisierst.",
+  "guic134": "Download wird überprüft…",
+  "guic135": "Dateien werden entpackt…",
+  "guic136": "Engine-Dateien werden installiert…",
+  "guic137": "Neue Engine wird getestet…",
+  "guic138": "Wird installiert…"
 }

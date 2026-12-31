@@ -313,5 +313,13 @@
   "guic127": "Paralelismo de tensores",
   "guic128": "Activado (TP=2)",
   "guic129": "Divide las capas densas entre dos GPU mediante paralelismo de tensores.",
-  "guic130": "Elige Automático, Activado o Desactivado para el paralelismo de tensores."
+  "guic130": "Elige Automático, Activado o Desactivado para el paralelismo de tensores.",
+  "guic131": "Descargar modelo y actualizar",
+  "guic132": "Descarga primero el modelo cargado y luego instala esta actualización del motor.",
+  "guic133": "Termina o detén la respuesta activa antes de actualizar el motor.",
+  "guic134": "Verificando descarga…",
+  "guic135": "Extrayendo archivos…",
+  "guic136": "Instalando archivos del motor…",
+  "guic137": "Probando el nuevo motor…",
+  "guic138": "Instalando…"
 }

@@ -313,5 +313,13 @@
   "guic127": "Parallélisme de tenseurs",
   "guic128": "Activé (TP=2)",
   "guic129": "Répartit les couches denses sur deux GPU grâce au parallélisme de tenseurs.",
-  "guic130": "Choisissez Automatique, Activé ou Désactivé pour le parallélisme de tenseurs."
+  "guic130": "Choisissez Automatique, Activé ou Désactivé pour le parallélisme de tenseurs.",
+  "guic131": "Décharger et mettre à jour",
+  "guic132": "Déchargez d’abord le modèle actif, puis installez cette mise à jour du moteur.",
+  "guic133": "Terminez ou arrêtez la réponse en cours avant de mettre à jour le moteur.",
+  "guic134": "Vérification du téléchargement…",
+  "guic135": "Extraction des fichiers…",
+  "guic136": "Installation des fichiers du moteur…",
+  "guic137": "Test du nouveau moteur…",
+  "guic138": "Installation…"
 }

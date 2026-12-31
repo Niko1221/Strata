@@ -7,11 +7,37 @@
 export const PHASE_TEXT = {
   feed: 'Looking for updates…',
   download: 'Downloading…',
-  verify: 'Checking the download…',
-  test: 'Making sure it works…',
+  verify: 'Verifying download…',
+  extract: 'Extracting files…',
+  unpack: 'Extracting files…',
+  install: 'Installing engine files…',
+  place: 'Installing engine files…',
+  move: 'Installing engine files…',
+  test: 'Testing new engine…',
+  'test-start': 'Testing new engine…',
+  probe: 'Testing new engine…',
   switch: 'Finishing up…',
   done: 'Done.',
 };
+
+/** Format a live post-download or update phase label, keeping stage progress moving instead of freezing at 99-100% (#12397). */
+export function formatUpdatePhase(phase, event = null) {
+  const key = typeof phase === 'string' ? phase.trim().toLowerCase() : '';
+  const base = PHASE_TEXT[key];
+  if (!base) return typeof event?.message === 'string' && event.message.trim() ? event.message.trim() : '';
+  const model = typeof event?.model === 'string' ? event.model.trim() : '';
+  const pctRaw = event?.percent;
+  const pct = typeof pctRaw === 'number' && Number.isFinite(pctRaw) ? Math.max(0, Math.min(100, Math.round(pctRaw))) : null;
+  if ((key === 'test' || key === 'test-start' || key === 'probe') && model) {
+    return pct !== null && pct > 0 && pct < 100
+      ? `Testing new engine with ${model} (${pct}%)…`
+      : `Testing new engine with ${model}…`;
+  }
+  if (key !== 'download' && key !== 'done' && pct !== null) {
+    return `${base.replace(/…$/, '')} (${pct}%)…`;
+  }
+  return base;
+}
 
 /** The job line while an update waits for Control's update lock (another update or the app's own check holds it). Wording awaits the owner (lane APP-LIN item 4). */
 export const UPDATE_WAITING_FOR_LOCK = 'Waiting for the update check to finish…';
