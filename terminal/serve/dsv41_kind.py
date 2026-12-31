@@ -87,16 +87,19 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     """Build the clean CLI argument list for `strata-dsv41` from a run config + user overrides."""
     from strata_control import user_args
 
-    args = [str(x) for x in (cfg.get("args") or [])]
-    mine = user_args.capture(cfg)
+    # A bare --vision (a single-token group, no following value) swallows the next token in
+    # strata-dsv41 (--vision on|off). It reaches here via Advanced extra --vision on, which
+    # as_argv_changes turns into a valueless True and which then persists in user_args. Drop bare
+    # --vision groups from BOTH sides before merging: a bare group in user_args would otherwise
+    # replace an explicit --vision on|off pair in args, and the pair would be lost with it.
+    # Vision is wired below from --mmproj/--vision-mode.
+    def _no_bare_vision(seq):
+        return user_args.flat([g for g in user_args.groups(seq) if not (len(g) == 1 and g[0] == "--vision")])
+
+    args = _no_bare_vision([str(x) for x in (cfg.get("args") or [])])
+    mine = _no_bare_vision(user_args.capture(cfg))
     if mine:
         args = user_args.merge(args, mine)
-    # A bare --vision (no following value) swallows the next token in strata-dsv41 (--vision on|off).
-    # It reaches here via Advanced extra --vision on, which as_argv_changes turns into a valueless
-    # True and which then persists in user_args. Vision is wired below from --mmproj/--vision-mode,
-    # so drop only the bare form and keep an explicit --vision on|off pair.
-    args = [a for i, a in enumerate(args)
-            if not (a == "--vision" and (i + 1 >= len(args) or str(args[i + 1]).startswith("--")))]
 
     mpath = model_path(cfg)
 

@@ -293,6 +293,31 @@ class Dsv41KindBareVision(unittest.TestCase):
         args = dsv41_kind.engine_args({"args": ["--model", "x.gguf", "--vision", "off"], fam.VISION_CONFIG_KEY: None}, announce=False)
         self.assertEqual(args[args.index("--vision") + 1], "off")
 
+    def test_stale_bare_vision_in_user_args_does_not_replace_explicit_pair(self):
+        # A stale bare --vision persisted in user_args must not replace an explicit --vision off
+        # pair in args during user_args.merge (the pair was lost when filtering only after merge).
+        from serve import dsv41_kind
+
+        cfg = {
+            "args": ["--model", "x.gguf", "--vision", "off", "--parallel", "4"],
+            "user_args": ["--vision", "--vision-mode", "gpu"],
+            fam.VISION_CONFIG_KEY: "/mm.gguf", fam.VISION_DEVICE_KEY: "gpu",
+        }
+        args = dsv41_kind.engine_args(cfg, announce=False)
+        self.assertEqual(args[args.index("--vision") + 1], "off")
+        self.assertEqual(args[args.index("--vision-mode") + 1], "gpu")
+
+    def test_explicit_pair_in_user_args_survives_bare_args(self):
+        from serve import dsv41_kind
+
+        cfg = {
+            "args": ["--model", "x.gguf", "--vision", "--parallel", "4"],
+            "user_args": ["--vision", "on"],
+            fam.VISION_CONFIG_KEY: None,
+        }
+        args = dsv41_kind.engine_args(cfg, announce=False)
+        self.assertEqual(args[args.index("--vision") + 1], "on")
+
 
 if __name__ == "__main__":
     unittest.main()
