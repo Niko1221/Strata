@@ -353,6 +353,12 @@ $("api-key").onkeydown = e => {
 
 const unknownModel = {model:"strata", family:null, images:false, image_generation:false, max_context:0};
 let health = unknownModel;
+// A successful Qwen health response has family:null. Keep the last open drawer's family across reconnects.
+let drawerFamily, drawerThinking;
+function lockThinking(locked) {
+  $("s-thinking").inert = locked;
+  $("s-reset").disabled = $("s-apply").disabled = locked;
+}
 function resetModelInfo() {
   // A queued follow-up was meant for the previous model and credentials.
   if (pending) { if (busy) busy.cutAfterTool = false; pending.mode = "manual"; renderPending(); }
@@ -361,6 +367,8 @@ function resetModelInfo() {
   clearTimeout(healthRetry);
   clearTimeout(mcpRetry);
   health = unknownModel;
+  lockThinking(true);
+  if (!$("scrim").hidden) outputs();
   mcpInfo = {};
   renderMcp();
   renderEmptyChat();
@@ -384,6 +392,10 @@ function hy4EffortsFromHealth(family = typeof health !== "undefined" && health ?
   const raw = typeof health !== "undefined" && health && Array.isArray(health.reasoning_efforts) ? health.reasoning_efforts : null;
   if (!raw || !raw.length) return null;
   return raw.map(e => e === "no_think" ? "none" : e);
+}
+function savedThinking(value) {
+  const v = typeof value === "string" ? value.trim() : "";
+  return ["none", "off", "no_think", "low", "medium", "high", "max", "xhigh"].includes(v) ? v : undefined;
 }
 function thinkingForFamily(v, family = typeof health !== "undefined" && health ? health.family : null) {
   const off = v === "none" || v === "no_think" || v === "off";
@@ -414,6 +426,17 @@ function thinkingForFamily(v, family = typeof health !== "undefined" && health ?
 function thinkingRadioValue(v, family = typeof health !== "undefined" && health ? health.family : null) {
   const eff = thinkingForFamily(v, family);
   return eff === "xhigh" ? "max" : eff;
+}
+function effortForFamily(s, shared = false) {
+  const family = typeof health !== "undefined" && health ? health.family : null;
+  const raw = family === "muse" ? s.museThinking : s.thinking;
+  return thinkingForFamily(raw, family);
+}
+function loadThinking(s) {
+  drawerFamily = health === unknownModel ? undefined : health.family ?? null;
+  drawerThinking = drawerFamily === "muse" ? s.museThinking : s.thinking;
+  const current = thinkingRadioValue(drawerThinking);
+  for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === current));
 }
 function syncThinkingUI() {
   const fam = typeof health !== "undefined" && health ? health.family : null;
@@ -446,16 +469,14 @@ async function loadHealth() {
     if (!r.ok) throw new Error("Health unavailable");
     const result = await r.json();
     if (request !== healthEpoch || authBlocked) return;
-    if (!result || typeof result !== "object" || result.error) throw new Error("No model information");
+    if (!result || typeof result !== "object" || Array.isArray(result) || result.error) throw new Error("No model information");
     health = {...result, model:result.model || "strata"};
-    // Inkling-2-Mini: a page that never saved a thinking level starts at the server's own default level (low), not at the Qwen default (high)
-    if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
     renderEmptyChat();
     syncThinkingUI();
+    lockThinking(false);
     if (!$("scrim").hidden) {
-      // A late family change can hide the previously checked radio. Keep a visible tab stop.
-      const current = thinkingRadioValue(segValue("s-thinking") || settings.thinking);
-      for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === current));
+      // Preserve an unsaved edit on reconnect, but never carry a clamped radio into another family.
+      if (drawerFamily !== (health.family ?? null)) loadThinking(settings);
       $("esp-row").hidden = !projectionLoaded();
       outputs();
     }
@@ -1922,7 +1943,15 @@ function samplingUntouched(s) {
   const t = +s.temperature;
   return t === DEFAULTS.temperature && +s.top_p === DEFAULTS.top_p && +s.top_k === DEFAULTS.top_k;
 }
-let settings = {...DEFAULTS, ...store.get("sampling", {})};
+const rawSampling = store.get("sampling", {});
+const savedSampling = rawSampling && typeof rawSampling === "object" && !Array.isArray(rawSampling) ? rawSampling : {};
+const legacyThinking = savedThinking(savedSampling.thinking);
+let settings = {
+  ...DEFAULTS, ...savedSampling,
+  // An absent value stays absent on Muse Apply. Inkling defaults to low and Qwen to high, even in the same tab.
+  thinking: legacyThinking,
+  museThinking: thinkingRadioValue(savedThinking(savedSampling.museThinking) || legacyThinking, "muse"),
+};
 // Only unversioned settings can contain the old automatic 0.6 default.
 if (!settings.samplingVersion && +settings.temperature === OLD_DEFAULT_TEMPERATURE &&
     samplingUntouched({...settings, temperature:DEFAULTS.temperature})) settings.temperature = DEFAULTS.temperature;
@@ -2291,7 +2320,7 @@ function qwen4CacheKey(family, model, effort) {
 }
 function canReplayQwen4Reply(m) {
   const prev = qwen4CacheReplies.get(m);
-  const key = qwen4CacheKey(health && health.family, health && health.model, thinkingForFamily(settings.thinking));
+  const key = qwen4CacheKey(health && health.family, health && health.model, effortForFamily(settings));
   return !!prev && !!key && prev.key === key && prev.text === m.text && prev.reasoning === m.reasoning &&
          !m.stopped && !m.interrupted && !m.error && !m.fromThinking && !(m.tools || []).length;
 }
@@ -2478,11 +2507,15 @@ function syncSend() {
   if (pending) updatePendingAction();
   $("composer").setAttribute("aria-busy", String(reading));
   $("image-mode").disabled = chatsLoading || hasFileIssue() || !!panel || !!pending || !!busy || !!attachments.length;
-  $("send-btn").disabled = chatsLoading || !!busy?.settling || hasFileIssue() || (imageMode && !health.image_generation) || reading || !!panel || (!!busy && (busy.image || !!pending || !parksWhileBusy())) ||
+  $("send-btn").disabled = health === unknownModel || chatsLoading || !!busy?.settling || hasFileIssue() || (imageMode && !health.image_generation) || reading || !!panel || (!!busy && (busy.image || !!pending || !parksWhileBusy())) ||
     (!$("input").value.trim() && !attachments.length);
   syncFileAction();
 }
 async function send(payload) {
+  if (health === unknownModel) {
+    if (payload) returnToComposer(payload);
+    return;
+  }
   if (chatsLoading || busy?.image || (!payload && (readingFiles() || hasFileIssue())) || busy?.settling) return;
   if (!payload && imageMode) return generateImage();
   const own = !payload;
@@ -2513,7 +2546,7 @@ async function send(payload) {
 const canFinishFromThinking = (m) => StrataHistory.canFinishFromThinking(messages, m, !!busy);
 const finishMessages = (m) => [...apiMessages(), StrataHistory.finishTurn(m.reasoning)];
 function finishFromThinking(m) {
-  if (panel || pending || chatsLoading || !canFinishFromThinking(m)) return;
+  if (health === unknownModel || panel || pending || chatsLoading || !canFinishFromThinking(m)) return;
   clearUndo();
   return generateReply({into: m});
 }
@@ -2586,9 +2619,8 @@ async function generateReply(opts = {}) {
   if (staged) saveDraft();
 
   const body = {model: health.model, messages: finishing ? finishMessages(m) : apiMessages(), stream: true,
-                reasoning_effort: finishing ? "none" : settings.thinking};
+                reasoning_effort: finishing ? "none" : effortForFamily(settings)};
   body.strata_conversation_id = reasoningScope(messages);
-  if (!finishing) body.reasoning_effort = thinkingForFamily(settings.thinking);
   if (!(settings.temperature > 0)) {
     body.temperature = 0;
   } else if (!samplingUntouched(settings)) {
@@ -3341,8 +3373,8 @@ const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
 function loadDrawer(s = settings) {
   syncThinkingUI();
-  const curThink = thinkingRadioValue(s.thinking);
-  for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === curThink));
+  lockThinking(health === unknownModel);
+  loadThinking(s);
   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
   $("s-max").value = s.max; $("s-seed").value = s.seed;
   $("s-math").setAttribute("aria-checked", String(!!s.math));
@@ -3373,14 +3405,9 @@ async function loadShared() {
 }
 function sharedDefaults(s) {
   const fam = typeof health !== "undefined" && health ? health.family : null;
-  const v = s.thinking, off = v === "none" || v === "no_think" || v === "off", max = v === "max" || v === "xhigh";
-  const eff = typeof thinkingForFamily === "function" ? thinkingForFamily(v, fam)
-    : fam === "hy4" ? (off ? "none" : max ? "max" : "high")
-    : (fam === "hy4-flash" || fam === "nemochonk") ? (off ? "none" : v === "low" ? "low" : max ? "max" : "high")
-    : fam === "deepseek41" ? (off ? "none" : max ? "max" : (v === "low" || v === "medium" ? v : "high"))
-    : fam === "qwen4" ? (off ? "none" : v === "low" ? "low" : max ? "xhigh" : "high")
-    : fam === "muse" ? (off || v === "low" ? "low" : v === "medium" ? "medium" : max ? "xhigh" : "high")
-    : (max ? "high" : (v || "high"));
+  const eff = typeof effortForFamily === "function" ? effortForFamily(s, true)
+    : typeof thinkingForFamily === "function" ? thinkingForFamily(fam === "muse" ? s.museThinking ?? s.thinking : s.thinking, fam)
+    : (s.thinking === "max" ? "high" : (s.thinking || "high"));
   const d = {reasoning_effort: eff};
   if (!(+s.temperature > 0)) d.temperature = 0;
   else if (!samplingUntouched(s)) Object.assign(d, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
@@ -3413,8 +3440,9 @@ function outputs() {
   $("o-topp").textContent = (+$("s-topp").value).toFixed(2);
   $("o-topk").textContent = $("s-topk").value;
   const sel = segValue("s-thinking");
-  $("o-thinking").textContent = sel ? {none: tr("drawer.thinkNone", "answers right away"), low: tr("drawer.thinkLow", "short"),
-    medium: tr("drawer.thinkMedium", "medium"), high: tr("drawer.thinkHigh", "thorough (default)"),
+  $("o-thinking").textContent = health === unknownModel ? tr("model.waiting", "Waiting for the server") : sel ? {none: tr("drawer.thinkNone", "answers right away"), low: tr("drawer.thinkLow", "short"),
+    medium: tr("drawer.thinkMedium", "medium"),
+    high: health.family === "inkling2" ? tr("drawer.high", "High") : tr("drawer.thinkHigh", "thorough (default)"),
     max: tr("drawer.thinkMax", "maximum")}[sel] : "";
   const busyMode = segValue("s-busy");
   $("o-busy").textContent = {wait: tr("drawer.busyWaitNote", "Send is off until the answer is done, as before."),
@@ -3428,6 +3456,7 @@ function outputs() {
 for (const group of [$("s-thinking"), $("s-busy")]) {
   group.onclick = e => {
     if (e.target.getAttribute("role") !== "radio") return;
+    if (group === $("s-thinking")) drawerThinking = e.target.dataset.v;
     for (const x of group.children) x.setAttribute("aria-checked", String(x === e.target));
     outputs();
   };
@@ -3450,13 +3479,20 @@ for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
 for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit"]) {
   $(id).onclick = () => $(id).setAttribute("aria-checked", String($(id).getAttribute("aria-checked") !== "true"));
 }
-$("s-reset").onclick = () => loadDrawer(DEFAULTS);
+$("s-reset").onclick = () => {
+  // Clearing the shared override restores each family's own default on subsequent switches.
+  if (health !== unknownModel) loadDrawer({...DEFAULTS, thinking: undefined, museThinking: DEFAULTS.thinking});
+};
 $("s-apply").onclick = async () => {
-  if (chatsLoading || !$("s-max").reportValidity() || !$("s-seed").reportValidity()) return;
+  if (health === unknownModel || chatsLoading || !$("s-max").reportValidity() || !$("s-seed").reportValidity()) return;
   const prev = settings;
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
-  settings = {thinking: segValue("s-thinking") || "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
+  const generation = healthEpoch;
+  const muse = health.family === "muse";
+  // Keep an unedited legacy effort even if this family's radio group can only display a lower level.
+  settings = {thinking: muse ? prev.thinking : drawerThinking, museThinking: muse ? drawerThinking : prev.museThinking,
+              temperature: +$("s-temp").value, top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
@@ -3487,9 +3523,8 @@ $("s-apply").onclick = async () => {
   }
   const share = checked("s-share");
   openDrawer(false);
-  if (!$("s-share").disabled && (share || sharedOn)) {
+  if (generation === healthEpoch && !$("s-share").disabled && (share || sharedOn)) {
     savingShared = true;
-    const generation = healthEpoch;
     try {
       const current = await saveShared(share, settings);
       if (authBlocked || generation !== healthEpoch) return;
