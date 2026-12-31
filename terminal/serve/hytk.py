@@ -72,7 +72,7 @@ class Markers:
 class HyTranslator:
     """hy4-flash text -> the Qwen tool-call text, a delta at a time. Text outside a call passes through unchanged."""
 
-    def __init__(self, markers: Markers | None = None, *, parse_tools: bool = True):
+    def __init__(self, markers: Markers | None = None, *, parse_tools: bool = True, thinking: bool = False):
         self.m = markers or Markers()
         self.parse_tools = parse_tools
         self._active_tags = self.m.all if parse_tools else (self.m.think_open, self.m.think_close) + self.m.turn
@@ -81,6 +81,7 @@ class HyTranslator:
         self.state = "text"
         self.name = ""
         self.key = ""
+        self.thinking = thinking                # the reasoning is open
 
     @property
     def held(self) -> str:
@@ -180,13 +181,24 @@ class HyTranslator:
             return True
         if head == m.think_open:
             eat()
+            self.thinking = self.thinking or self.state == "text"
             out("<think>")
             return True
         if head == m.think_close:
-            # Inside a call the reasoning cannot be ending; a stray close tag there is text.
             if self.state != "text":
-                return None
+                # In the answer a stray close tag inside a call is text, and in a value it always is. A call that the
+                # model began in its reasoning and gave up ends with the reasoning: read as text, the close tag left the
+                # reasoning open and the whole answer after it was hidden.
+                if not self.thinking or self.state == "value":
+                    return None
+                if self.state == "name":
+                    out(self.name)              # it never became a call
+                    self.name = ""
+                elif self.state != "calls":
+                    self._close_call(outl)
+                self.state, self.key = "text", ""
             eat()
+            self.thinking = False
             out("</think>")
             return True
         if head == m.calls_open:
@@ -263,7 +275,7 @@ class HyOutputParser(OutputParser):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.hy = HyTranslator(type(self).markers, parse_tools=self.parse_tools)
+        self.hy = HyTranslator(type(self).markers, parse_tools=self.parse_tools, thinking=self.state == "reasoning")
 
     @classmethod
     def tool_call_openers(cls) -> tuple[str, ...]:               # this pack's configured opener markers

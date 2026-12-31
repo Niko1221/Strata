@@ -229,6 +229,45 @@ def test_the_parser_splits_thinking_from_the_answer():
     assert content.strip() == "The capital of France is Paris."
 
 
+def _parsed(text: str, chunk: int, thinking: bool = True):
+    """(calls, reasoning, content) of `text` fed in `chunk`-character pieces."""
+    hytk.configure(TK)
+    p = hytk.HyOutputParser(thinking=thinking, tools=[{"name": "bash"}, {"name": "list_dir"}])
+    events = [e for i in range(0, len(text), chunk) for e in p.feed(text[i:i + chunk])] + list(p.finish("stop"))
+    return ([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+            "".join(e.text for e in events if e.kind == "reasoning"),
+            "".join(e.text for e in events if e.kind == "content"))
+
+
+@pytest.mark.parametrize("chunk", (1, 7, 10_000))
+@pytest.mark.parametrize("begun", (
+    f"<tool_calls{TK}>",
+    f"<tool_calls{TK}><tool_call{TK}>bash (there is no such tool)",
+    f"<tool_call{TK}>bash (there is no such tool)",
+    f"<tool_calls{TK}><tool_call{TK}>bash<arg_key{TK}>command",
+    f"<tool_calls{TK}><tool_call{TK}>bash<arg_key{TK}>command</arg_key{TK}>",
+    f"<tool_calls{TK}><tool_call{TK}>bash<arg_key{TK}>command</arg_key{TK}><arg_value{TK}>ls</arg_value{TK}>",
+    f"<tool_calls{TK}><tool_call{TK}>bash<arg_key{TK}>command</arg_key{TK}><arg_value{TK}>ls</arg_value{TK}></tool_call{TK}>",
+))
+def test_the_end_of_the_thinking_ends_a_call_begun_in_it(begun, chunk):
+    calls, reasoning, content = _parsed(f"Let me look.{begun}</think{TK}>The answer is 42.", chunk)
+    assert (calls, content.strip()) == ([], "The answer is 42."), (begun, content)
+    assert reasoning.startswith("Let me look.") and TK not in reasoning, reasoning
+    real = (f"<tool_calls{TK}>\n<tool_call{TK}>list_dir\n<arg_key{TK}>path</arg_key{TK}>\n"
+            f"<arg_value{TK}>/work</arg_value{TK}>\n</tool_call{TK}>\n</tool_calls{TK}>")
+    calls, reasoning, content = _parsed(f"Let me look.{begun}</think{TK}>{real}", chunk)
+    assert calls == [("list_dir", {"path": "/work"})] and not content.strip(), (begun, calls, content)
+    assert TK not in reasoning, reasoning
+
+
+@pytest.mark.parametrize("thinking", (True, False))
+def test_a_close_tag_inside_a_value_is_still_text(thinking):
+    text = (f"<tool_calls{TK}><tool_call{TK}>bash<arg_key{TK}>command</arg_key{TK}>"
+            f"<arg_value{TK}>echo '</think{TK}>'</arg_value{TK}></tool_call{TK}></tool_calls{TK}>")
+    calls, _, _ = _parsed((f"Now.</think{TK}>" if thinking else "") + text, 3, thinking)
+    assert calls == [("bash", {"command": f"echo '</think{TK}>'"})]
+
+
 def test_clean_is_false_while_a_marker_is_held():
     hytk.configure(TK)
     p = hytk.HyOutputParser(thinking=False)
