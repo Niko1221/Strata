@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace ncx {
@@ -62,6 +63,33 @@ public:
     }
 
     static bool supported(int dev) {
+#if defined(__linux__)
+        // #7884: Linux ROCm hipMemUnmap -> hipMemMap on RDNA2 (gfx103x, e.g., RX 6700 XT gfx1031) triggers fatal
+        // AMDKFD GPU Memory Faults + hangs on reset/remap cycles even when the 2-chunk selftest passes.
+        // Route Linux RDNA2 --kv-grow to #11860 elastic dynamic hipMalloc (in-place pool-tail borrow, 0 VMM churn)
+        // unless explicitly forced with NCX_ELASTIC_KV=2.
+        {
+            const char* ek = std::getenv("NCX_ELASTIC_KV");
+            const bool force_vmm = (ek != nullptr && std::atoi(ek) >= 2);
+            if (!force_vmm) {
+                hipDeviceProp_t prop{};
+                if (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+                    std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) {
+                    static unsigned logged_mask = 0u;
+                    if (dev >= 0 && dev < 31 && (logged_mask & (1u << dev)) == 0u) {
+                        logged_mask |= (1u << dev);
+                        std::fprintf(stderr,
+                                     "[ncx] HIP VMM disabled by default on Linux %s "
+                                     "(ROCm hipMemUnmap->hipMemMap UTCL2 fault, #7884); "
+                                     "routing --kv-grow to elastic dynamic hipMalloc (#11860)\n",
+                                     prop.gcnArchName);
+                    }
+                    return false;
+                }
+                (void)hipGetLastError();
+            }
+        }
+#endif
         int v = 0;
         const hipError_t e = hipDeviceGetAttribute(&v, hipDeviceAttributeVirtualMemoryManagementSupported, dev);
         if (e != hipSuccess) {
@@ -69,9 +97,13 @@ public:
             return false;
         }
         if (!v) return false;
-        static int ok = -1;
-        if (ok < 0) ok = selftest(dev) ? 1 : 0;
-        return ok == 1;
+        // Cache selftest per device so dual-GPU machines (e.g., gfx1100 dev=0 + gfx1031 dev=1) never alias state.
+        static int ok_dev[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        if (dev >= 0 && dev < 16) {
+            if (ok_dev[dev] < 0) ok_dev[dev] = selftest(dev) ? 1 : 0;
+            return ok_dev[dev] == 1;
+        }
+        return selftest(dev);
     }
 
     // Exercise independent mappings and unmap->remap cycles (WDDM aliasing and Linux remap coherence, #9409).

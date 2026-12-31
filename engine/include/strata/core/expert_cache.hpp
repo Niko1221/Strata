@@ -153,6 +153,29 @@ public:
     bool vmm_chunk_shrunk(int64_t chunk) const {
         return chunk >= 0 && (size_t) chunk < vmm_shrunk_.size() && vmm_shrunk_[(size_t) chunk] != 0;
     }
+#if defined(STRATA_Q4_LITE)
+    /// True when every physical page backing `slot` is currently mapped (guards against writing into
+    /// VMM chunks unmapped for elastic K/V growth `[kvg.lo, kvg.top)` or shrunk slabs).
+    bool slot_mapped(int32_t slot) const {
+        if (slot < 0 || slot >= live_slots_) return false;
+        if (arena_mode_ == ArenaMode::BankedSlabs) {
+            const int32_t k = slot_slab_[(size_t) slot];
+            return k >= 0 && k < live_slabs_ && slabs_[(size_t) k] != nullptr;
+        }
+        if (vmm_) {
+            const uint64_t G = vmm_granularity();
+            if (G == 0) return false;
+            const uint64_t lo = slot_offset(slot), hi = slot_offset(slot + 1);
+            if (hi <= lo) return false;
+            const int64_t c0 = (int64_t) (lo / G);
+            const int64_t c1 = (int64_t) ((hi + G - 1) / G);
+            for (int64_t c = c0; c < c1; ++c) {
+                if (!vmm_->mapped(c) || vmm_chunk_shrunk(c)) return false;
+            }
+        }
+        return base_ != nullptr;
+    }
+#endif
     /// Per-slot byte offsets relative to `device_slot(0)` for GPU kernel addressing (handles non-contiguous BankedSlabs).
     const uint64_t* device_slot_offsets() const {
         if (arena_mode_ == ArenaMode::BankedSlabs) return dev_off_.empty() ? nullptr : dev_off_.data();

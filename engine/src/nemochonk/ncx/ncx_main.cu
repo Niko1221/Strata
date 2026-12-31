@@ -744,6 +744,7 @@ struct Engine {
     ncx::KvArena kv_arena;      // elastic KV (--kv-grow; auto on <=24.5 GiB or ctx > 131072 or NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
+    bool kv_grow_checked = false;
     bool pool_elastic = false;
     bool force_pool_for_elastic_kv = false;  // FULL + elastic KV would overflow budget at full max_ctx -> use shrinkable VMM POOL
     size_t kv_headroom = 128ull << 20;  // VRAM ensure_kv_for() keeps free when the KV grows (Windows: the load-time reserve, see setup_experts)
@@ -2875,7 +2876,7 @@ struct Engine {
         const size_t kv_scale_extra = (kv_type == NcKvType::FP8) ? (2u * sizeof(float)) : 0u;
         const size_t idx_f16_extra = sm120_idx_on ? ((size_t)IDX_HD * 2u) : 0u;
         const double kv_full_bytes = batch_slots * ndsa * (double)max_ctx * (double)(2 * kv_rb + kv_scale_extra + (size_t)IDX_HD * 2 + idx_f16_extra);
-        const bool elastic_plan = batch_slots > 1 || kv_elastic || (kv_grow_arg > 0) ||
+        const bool elastic_plan = batch_slots > 1 || kv_elastic || (!kv_grow_checked && kv_grow_arg > 0) ||
                                   (kv_grow_arg != 0 && !kv_stream_on && want_elastic_kv_budget(budget, max_ctx, arch_ready && arch.integrated));
         p.elastic_kv = elastic_plan;
         p.kv_max = kv_full_bytes / GIB;
@@ -3129,16 +3130,28 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 std::fprintf(stderr, "[ncx] streamed DSA KV: indexer keys of all %d cells in VRAM (%.1f MiB)\n", ctx, 8.0 * ctx * 256.0 / 1048576.0);
         } else if (!split_on() && !tp_on() && (kv_grow_arg > 0 || (kv_grow_arg != 0 && want_elastic_kv_budget(eff_budget_gib, ctx, is_uma != 0)))) {
             kv_elastic = kv_arena.init(dev, (size_t)ctx);
+            kv_grow_checked = true;
             for (int i = 1; i < batch_slots; ++i) {
                 if (!kv_elastic || !slot_kv(i).init(dev, (size_t)ctx)) {
                     std::fprintf(stderr, "ncx: parallel requests require CUDA virtual memory support\n");
                     return false;
                 }
             }
+#if defined(STRATA_USE_HIP)
+            const bool hip_dyn_fallback = !kv_elastic && ctx > 8192 &&
+                                          (!std::getenv("NCX_HIP_DYN_KV") || std::atoi(std::getenv("NCX_HIP_DYN_KV")) != 0);
+            std::fprintf(stderr, "[ncx] elastic KV (--kv-grow) %s (granule %.1f MiB, ctx=%d, kv=%s%s%s)\n",
+                         kv_elastic ? "ON"
+                                    : (hip_dyn_fallback ? "using #11860 elastic dynamic hipMalloc (VMM off on this GPU)"
+                                                        : "unavailable: VMM not supported here, using a fixed allocation"),
+                         kv_arena.granule() / 1048576.0, ctx, nc_kv_type_name(kv_type),
+                         kv_pinned ? " " : "", kv_pinned ? kv_source : "");
+#else
             std::fprintf(stderr, "[ncx] elastic KV (--kv-grow) %s (granule %.1f MiB, ctx=%d, kv=%s%s%s)\n",
                          kv_elastic ? "ON" : "unavailable: VMM not supported here, using a fixed allocation",
                          kv_arena.granule() / 1048576.0, ctx, nc_kv_type_name(kv_type),
                          kv_pinned ? " " : "", kv_pinned ? kv_source : "");
+#endif
         } else if (kv_type != NcKvType::BF16 || kv_pinned) {
             std::fprintf(stderr, "[ncx] KV cache type: %s (%s)\n", nc_kv_type_name(kv_type), kv_source);
         }

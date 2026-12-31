@@ -1311,6 +1311,12 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = "ExpertCache::fill_slot_blocking: slot outside the arena";
         return false;
     }
+#if defined(STRATA_Q4_LITE)
+    if (!slot_mapped(slot)) {
+        err = "ExpertCache::fill_slot_blocking: slot is unmapped";
+        return false;
+    }
+#endif
     if (host_blob == nullptr) {
         err = "ExpertCache::fill_slot_blocking: the host blob is null";
         return false;
@@ -1348,6 +1354,12 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
+#if defined(STRATA_Q4_LITE)
+    if (!slot_mapped(slot)) {
+        err = "ExpertCache::fill_slot_queued: slot is unmapped";
+        return false;
+    }
+#endif
     cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
     if (e == cudaSuccess && n < cap) {
         e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), (cudaStream_t) 0);
@@ -1368,6 +1380,12 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         err = "ExpertCache::fill_slot_queued_parts: slot outside the arena or no pieces";
         return false;
     }
+#if defined(STRATA_Q4_LITE)
+    if (!slot_mapped(slot)) {
+        err = "ExpertCache::fill_slot_queued_parts: slot is unmapped";
+        return false;
+    }
+#endif
     uint64_t total = 0, max_end = 0;
     for (int i = 0; i < n; ++i) {
         total += parts[i].n;
