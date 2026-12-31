@@ -9954,6 +9954,7 @@ void Engine::forward(const int* ids, int T) {
             if (l.down_q.is_iq()) qlin(l.down_q, d_shortcut, T, d_latent);
             else bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (tier.full) {
+                { const ncx::Expert& tc = pack.experts[(size_t)l.moe_slot * NEXP]; ncx::set_iq_host_codes(tc.c1, tc.c2); }
                 if (record_hist && T > 8) {
                     for (int t0 = 0; t0 < T; t0 += 8) {
                         const int tb = std::min(8, T - t0);
