@@ -34282,8 +34282,9 @@ int main(int argc, char** argv) {
                 if (!multi_gpu && xcache.slots() > 0 && !drive.d.usage.empty() &&
 #endif
                     host_res.size() == (size_t) (g.n_layers * g.n_expert)) {
-                    const char* tre = ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_RESET");
-                    const bool tier_reset_on = tre == nullptr || tre[0] == '\0' || std::atoi(tre) != 0;
+                    const bool tier_reset_on = strata::core::tier_reset_wanted(
+                        ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_RESET"),
+                        ::strata::program::RuntimeConfig::value("STRATA_SPEC_FIXED"));
                     if (tier_reset_on) {
                         // Quiesce any overlapping adaptive swap copies on adapt_stream before diffing or refilling
                         // slots so the final swap batch lands in host_res and never races with reset copies.
