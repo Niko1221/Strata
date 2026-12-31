@@ -4055,12 +4055,34 @@ void Engine::setup_experts_tp2_pool(const std::vector<uint8_t>& own) {
 // ---------------------------------------------------------------------------------------------
 void Engine::setup_experts() {
     CK(ncx::reserve_expert_verify() ? cudaSuccess : cudaErrorMemoryAllocation);
+    const size_t total_experts = pack.experts.size();
+    // Populate h_tab_meta BEFORE setup_experts_peer() so full EP-2 (which returns early when !peer_pool)
+    // still has valid per-layer IQ codec metadata for HIP peer dispatch (#12785/#12685).
+    auto fix_flags = [&](const ncx::Expert& x) {
+        // The real pack sets flags=3 on EVERY slab, MXFP4 included, but the MXFP4 slabs are the untouched native
+        // checkpoint experts (stage3_qat_summary.mxfp4_slabs_bit_exact_untouched) and the pack's Python reference
+        // never applies FWHT to them: only the S*_K / S2_E8P sides are rotated.
+        uint16_t fl = x.flags;
+        if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
+        if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
+        return fl;
+    };
+    if (h_tab_meta.size() != total_experts) {
+        h_tab_meta.resize(total_experts);
+        for (size_t i = 0; i < total_experts; ++i) {
+            const ncx::Expert& x = pack.experts[i];
+            h_tab_meta[i].base = nullptr;
+            h_tab_meta[i].w2off = x.w2off;
+            h_tab_meta[i].c1 = x.c1;
+            h_tab_meta[i].c2 = x.c2;
+            h_tab_meta[i].flags = fix_flags(x);
+        }
+    }
     if (peer_dev >= 0) {
         setup_experts_peer();
         if (!peer_pool) return;
     }
     const double t0 = now_s();
-    const size_t total_experts = pack.experts.size();
     // Layer split: this stage holds only its own blocks' experts. They are one contiguous range of Section 4 (the directory is ordered by MoE layer).
     std::vector<char> own(total_experts, split_on() ? 0 : 1);
     uint64_t own_off = 0, n4 = pack.sec_len[4];
@@ -4141,26 +4163,8 @@ void Engine::setup_experts() {
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
     tier.slot_bytes = max_slab;
     tier.full = !peer && !tp_on() && !force_pool_for_elastic_kv && (n4 + (64ull << 20) <= avail);
-    // the table of every slab
-    std::vector<ncx::ExpDesc> tab(total_experts);
-    auto fix_flags = [&](const ncx::Expert& x) {
-        // The real pack sets flags=3 on EVERY slab, MXFP4 included, but the MXFP4 slabs are the untouched native
-        // checkpoint experts (stage3_qat_summary.mxfp4_slabs_bit_exact_untouched) and the pack's Python reference
-        // never applies FWHT to them: only the S*_K / S2_E8P sides are rotated.
-        uint16_t fl = x.flags;
-        if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
-        if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
-        return fl;
-    };
-    for (size_t i = 0; i < total_experts; ++i) {
-        const ncx::Expert& x = pack.experts[i];
-        tab[i].base = nullptr;
-        tab[i].w2off = x.w2off;
-        tab[i].c1 = x.c1;
-        tab[i].c2 = x.c2;
-        tab[i].flags = fix_flags(x);
-    }
-    h_tab_meta = tab;
+    // the table of every slab (copied from pre-populated h_tab_meta)
+    std::vector<ncx::ExpDesc> tab = h_tab_meta;
     if (tier.full) {
 #if defined(STRATA_USE_HIP)
         if (pack.is_gguf) {
@@ -7607,6 +7611,13 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             --peer_inflight;
             peer_fill(M_tot);
         };
+#if defined(STRATA_USE_HIP)
+        // Set this layer's IQ codec BEFORE B1 dispatches peer_fill() onto GPU1 (#12785/#12685).
+        if (pack.iq_experts()) {
+            const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+            ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, nullptr);
+        }
+#endif
         for (int c = 0; c < S; ++c) {
             const int off = chunks[(size_t)c].off;
             const int Tc = chunks[(size_t)c].len;
