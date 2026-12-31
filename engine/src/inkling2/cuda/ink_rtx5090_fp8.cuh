@@ -1327,6 +1327,7 @@ struct Rtx5090Fp8Engine {
     bool lt_ok = false;
     bool cache_ready = false;
     bool ctrl_router_ready = false;
+    bool router_only_ready = false;
 
     void*   d_ws = nullptr;
     size_t  ws_bytes = 32ull << 20;
@@ -1487,6 +1488,38 @@ struct Rtx5090Fp8Engine {
         ctrl_router_ready = true;
         std::fprintf(stderr, "[InkCUDA] FP8 ctrl + FP16 router fast cache ready (%.1f MiB, sm_%d)\n",
                      (double)(total_w + router_b) / (1024.0 * 1024.0), cur_cc);
+    }
+
+    // Lightweight FP16 router gate cache (13.5 MiB) for Volta (sm_70), Turing (sm_75), and Ampere (sm_80/sm_86):
+    // Halves router weight bandwidth for M=1..16 while preserving exact FP32 accumulation (strictly skipped on sm_61!).
+    template <typename ModelT>
+    void init_router_h2_only(const ModelT& m, cudaStream_t st, size_t later_bytes = 0) {
+        if (cache_ready || ctrl_router_ready || router_only_ready || m.ls_active) return;
+        static const bool en = [] {
+            const char* e = std::getenv("STRATA_INK_ROUTER_FP16");
+            return !(e && e[0] == '0');
+        }();
+        if (!en) return;
+        const int cur_cc = m.sm_cc;
+        if (cur_cc < 70 || cur_cc >= 89) return;
+        constexpr size_t kRPairs = (size_t)kInkExperts * (kInkHidden / 2);
+        const size_t router_b = (size_t)m.man.c.n_phys * kRPairs * sizeof(__half2);
+        size_t vf = 0, vt = 0;
+        INK_CK(ink_cuda_mem_info(&vf, &vt, m.primary_gpu));
+        if (vf < router_b + (256ull << 20) + later_bytes) return;
+        for (int ip = 0; ip < m.man.c.n_phys; ++ip) {
+            if (m.tinfo("model.llm.layers." + std::to_string(ip) + ".mlp.gate.weight").fmt != FMT_F32) return;
+        }
+        d_router_h2_pool = dalloc<__half2>((size_t)m.man.c.n_phys * kRPairs);
+        for (int ip = 0; ip < m.man.c.n_phys; ++ip) {
+            w_router_h2[ip] = d_router_h2_pool + (size_t)ip * kRPairs;
+            const float* gw = (const float*)m.trunk_ptr("model.llm.layers." + std::to_string(ip) + ".mlp.gate.weight");
+            k_ink_f32_to_h2<<<(kRPairs + 255) / 256, 256, 0, st>>>(gw, w_router_h2[ip], kRPairs);
+        }
+        INK_CK(cudaStreamSynchronize(st));
+        router_only_ready = true;
+        std::fprintf(stderr, "[InkCUDA] FP16 router fast cache ready (%.1f MiB, sm_%d)\n",
+                     (double)router_b / (1024.0 * 1024.0), cur_cc);
     }
 
     template <typename ModelT>
@@ -1939,6 +1972,7 @@ struct Rtx5090Fp8Engine {
         lt_ok = false;
         cache_ready = false;
         ctrl_router_ready = false;
+        router_only_ready = false;
         for (int ci = 0; ci < 12; ++ci) for (int k = 0; k < 4; ++k) { w_ctrl_dn[ci][k] = nullptr; sc_ctrl_dn[ci][k] = nullptr; w_ctrl_gf[ci][k] = nullptr; sc_ctrl_gf[ci][k] = nullptr; }
         for (int ip = 0; ip < 24; ++ip) w_router_h2[ip] = nullptr;
     }

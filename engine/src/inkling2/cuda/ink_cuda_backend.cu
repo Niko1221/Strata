@@ -1088,14 +1088,15 @@ public:
             const bool pdl_on = strata::ink::pdl::wanted() && runner_->use_cuda_graph;
             const bool fp8_trunk_on = runner_->fp8_eng.cache_ready;
             const bool fp8_ctrl_on = runner_->fp8_eng.ctrl_router_ready;
+            const bool router_fp16_on = runner_->fp8_eng.cache_ready || runner_->fp8_eng.ctrl_router_ready || runner_->fp8_eng.router_only_ready;
             const bool sk_gemv_on = !(std::getenv("STRATA_INK_SK_GEMV") && std::getenv("STRATA_INK_SK_GEMV")[0] == '0');
             const bool samp_spec_on = supports_sampled_spec();
             const bool elastic_exp_on = model_.elastic_tier || model_.elastic_sec4.active();
             std::fprintf(stderr,
-                "[InkCUDA-Features] sm_%d%d pdl=%d fp8_trunk=%d fp8_ctrl_router=%d sk_gemv=%d sampled_spec=%d "
+                "[InkCUDA-Features] sm_%d%d pdl=%d fp8_trunk=%d fp8_ctrl_router=%d router_fp16=%d sk_gemv=%d sampled_spec=%d "
                 "prefill_reuse_kv=%d elastic_experts=%d elastic_vision=%d dflash2=%d gguf_async_layers=%llu\n",
                 prop.major, prop.minor,
-                (int)pdl_on, (int)fp8_trunk_on, (int)fp8_ctrl_on, (int)sk_gemv_on, (int)samp_spec_on,
+                (int)pdl_on, (int)fp8_trunk_on, (int)fp8_ctrl_on, (int)router_fp16_on, (int)sk_gemv_on, (int)samp_spec_on,
                 (int)runner_->reuse_prefill_kv, (int)elastic_exp_on, (int)vit_planned_,
                 (int)(dspark_ && dspark_->ready && dspark_->df2),
                 (unsigned long long)strata::ink::InkCudaModel::gguf_async_upload_layers().load(std::memory_order_relaxed));
@@ -3326,7 +3327,10 @@ private:
             std::fprintf(stderr,
                 "[InkCUDA-Telemetry] sk_gemv_hits=%llu sampled_spec_hits=%llu fused_bin_m1_hits=%llu "
                 "gguf_gu_pair_m1_hits=%llu gguf_dn_pair_m1_hits=%llu gguf_skip_tc_hits=%llu "
-                "iq_tc_smem_hits=%llu gguf_async_upload_layers=%llu prefill_reuse_kv_hits=%llu vision_gpu_hits=%llu\n",
+                "iq_tc_smem_hits=%llu q80_tiled_tc_hits=%llu kq_tc_hits=%llu turing_int8_tc_hits=%llu "
+                "volta_i8h_tc_hits=%llu pascal_dp4a_hits=%llu "
+                "pascal_pf_attn_f32_hits=%llu router_fp16_legacy_hits=%llu "
+                "gguf_async_upload_layers=%llu prefill_reuse_kv_hits=%llu vision_gpu_hits=%llu\n",
                 (unsigned long long)strata::ink::InkCudaRunner::sk_gemv_hits().load(std::memory_order_relaxed),
                 (unsigned long long)sampled_spec_hits().load(std::memory_order_relaxed),
                 (unsigned long long)strata::ink::ink_diag_fused_bin_m1_hits().load(std::memory_order_relaxed),
@@ -3334,6 +3338,13 @@ private:
                 (unsigned long long)strata::ink::ink_diag_gguf_dn_pair_m1_hits().load(std::memory_order_relaxed),
                 (unsigned long long)strata::ink::ink_diag_gguf_skip_tc_hits().load(std::memory_order_relaxed),
                 (unsigned long long)strata::ink::ink_diag_iq_tc_smem_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_q80_tiled_tc_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_kq_tc_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_turing_int8_tc_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_volta_i8h_tc_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_pascal_dp4a_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_pascal_pf_attn_f32_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_router_fp16_legacy_hits().load(std::memory_order_relaxed),
                 (unsigned long long)strata::ink::InkCudaModel::gguf_async_upload_layers().load(std::memory_order_relaxed),
                 (unsigned long long)strata::ink::InkCudaRunner::prefill_reuse_kv_hits().load(std::memory_order_relaxed),
                 (unsigned long long)vision_gpu_hits_.load(std::memory_order_relaxed));

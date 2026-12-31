@@ -3848,6 +3848,7 @@ struct InkCudaRunner {
                         cr_later = (df2_total_mib(df2_variant(vt_l < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vt_l, m.all_sf4_vram)) + 256ull) << 20;
                 }
                 fp8_eng.init_ctrl_router_only(m, st, cr_later);
+                fp8_eng.init_router_h2_only(m, st, cr_later);
             }
             size_t vfree = 0, vtot = 0;
             INK_CK(ink_cuda_mem_info(&vfree, &vtot, m.primary_gpu));
@@ -5324,7 +5325,7 @@ struct InkCudaRunner {
                 }
                 return;
             }
-            if ((K % 64) == 0 && K <= kInkQDim && (cur_cc == 61 || cur_cc >= 75)) {
+            if ((K % 64) == 0 && K <= kInkQDim && (cur_cc >= 61)) {
                 if (M == 1) {
                     k_ink_gemv_multi_q8row_m1<<<grid, 128, 0, st>>>(mp, X, K);
                     return;
@@ -5478,7 +5479,7 @@ struct InkCudaRunner {
             if (M <= 16) {
                 InkMultiProj mp{};
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
-                if ((K % 64) == 0 && K <= (m.all_sf4_vram ? kInkDsparkInter : kInkQDim) && (cur_cc == 61 || cur_cc >= 75)) {
+                if ((K % 64) == 0 && K <= (m.all_sf4_vram ? kInkDsparkInter : kInkQDim) && (cur_cc >= 61)) {
                     const int grid = (N + 7) / 8;
                     if (M == 1 && K <= kInkQDim) {
                         k_ink_gemv_multi_q8row_m1<<<grid, 128, 0, st>>>(mp, X, K);
@@ -5540,10 +5541,17 @@ struct InkCudaRunner {
                 const dim3 g((N + 3) / 4);
                 auto launch = [&](auto fmt_tag) {
                     constexpr int F = decltype(fmt_tag)::value;
-                    if (M == 1)      k_ink_gemv_sk<F, 1><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
-                    else if (M <= 4) k_ink_gemv_sk<F, 4><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
-                    else if (M <= 8) k_ink_gemv_sk<F, 8><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
-                    else             k_ink_gemv_sk<F, 16><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                    if (cur_cc < 70) {
+                        if (M == 1)      k_ink_gemv_sk_pascal_smem<F, 1><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                        else if (M <= 4) k_ink_gemv_sk_pascal_smem<F, 4><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                        else if (M <= 8) k_ink_gemv_sk_pascal_smem<F, 8><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                        else             k_ink_gemv_sk_pascal_smem<F, 16><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                    } else {
+                        if (M == 1)      k_ink_gemv_sk<F, 1><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                        else if (M <= 4) k_ink_gemv_sk<F, 4><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                        else if (M <= 8) k_ink_gemv_sk<F, 8><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                        else             k_ink_gemv_sk<F, 16><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                    }
                 };
                 if (ti.fmt == FMT_S5_K)      launch(std::integral_constant<int, FMT_S5_K>{});
                 else if (ti.fmt == FMT_S6_K) launch(std::integral_constant<int, FMT_S6_K>{});
@@ -5566,19 +5574,23 @@ struct InkCudaRunner {
     }
 
     // Strictly O(1)-VRAM prefill attention scratch (fixed KV_TILE = 2048 -> ~114 MiB forever, fixes #6609 & #6605!).
+    // On Pascal sm_61 (1/64-rate HFMA2, 11.8 TFLOPS FP32), allocates FP32 Q/K/V/P with KV_TILE=1024, Q_CH=128 (~75 MiB)!
     // Non-fatal: returns false if VRAM is tight so caller seamlessly falls back to zero-VRAM k_ink_flash_gqa_gqa3!
     bool ensure_pf_attn(int /*K_len*/) {
-        constexpr int Q_CH = 256;
-        if (d_pf_q && pf_kv_cap >= kInkPfKvTile) return true;
+        const bool sm61_f32 = (m.sm_cc == 61 && !m.ls_active);
+        const int Q_CH = sm61_f32 ? 128 : 256;
+        const int kv_tile_eff = sm61_f32 ? 1024 : kInkPfKvTile;
+        const size_t elem_b = sm61_f32 ? sizeof(float) : sizeof(__nv_bfloat16);
+        if (d_pf_q && pf_kv_cap >= kv_tile_eff) return true;
         INK_CK(cudaStreamSynchronize(st));
         auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         fr(d_pf_q); fr(d_pf_k); fr(d_pf_v); fr(d_pf_p);
         fr(d_pf_s); fr(d_pf_o); fr(d_pf_ot); fr(d_pf_m); fr(d_pf_l);
         pf_kv_cap = 0;
-        const size_t q_b  = (size_t)kInkHeads * max_batch * kInkHeadDim * sizeof(__nv_bfloat16);
-        const size_t kv_b = (size_t)kInkHeads * kInkPfKvTile * kInkHeadDim * sizeof(__nv_bfloat16);
-        const size_t s_b  = (size_t)kInkHeads * Q_CH * kInkPfKvTile * sizeof(float);
-        const size_t p_b  = (size_t)kInkHeads * Q_CH * kInkPfKvTile * sizeof(__nv_bfloat16);
+        const size_t q_b  = (size_t)kInkHeads * max_batch * kInkHeadDim * elem_b;
+        const size_t kv_b = (size_t)kInkHeads * kv_tile_eff * kInkHeadDim * elem_b;
+        const size_t s_b  = (size_t)kInkHeads * Q_CH * kv_tile_eff * sizeof(float);
+        const size_t p_b  = (size_t)kInkHeads * Q_CH * kv_tile_eff * elem_b;
         const size_t o_b  = (size_t)kInkHeads * Q_CH * kInkHeadDim * sizeof(float);
         const size_t ml_b = (size_t)kInkHeads * Q_CH * sizeof(float);
         auto al256 = [](size_t b) { return (b + 255ull) & ~255ull; };
@@ -6495,6 +6507,77 @@ struct InkCudaRunner {
                 k_ink_flash_pf_mma<<<dim3((M + 63) / 64, kInkHeads), 128, 0, st>>>(
                     d_q, kv_desc[visit], d_rel_table, d_sinks, d_gate_attn,
                     slot0, p0_val, M, is_swa, d_attn_out);
+            } else if (mode == 0 && M >= 128 && cur_cc == 61 && !m.ls_active && !t2_attn && ensure_pf_attn(1024)) {
+                // Pascal sm_61 FP32 O(1)-VRAM KV-Tiled cuBLAS SGEMM Prefill Attention (11.8 TFLOPS FP32 vs scalar GQA!)
+                ink_diag_pascal_pf_attn_f32_hits().fetch_add(1, std::memory_order_relaxed);
+                constexpr int kPfKvF32 = 1024;
+                constexpr int Q_CH_F32 = 128;
+                float* pf_q32 = reinterpret_cast<float*>(d_pf_q);
+                float* pf_k32 = reinterpret_cast<float*>(d_pf_k);
+                float* pf_v32 = reinterpret_cast<float*>(d_pf_v);
+                float* pf_p32 = reinterpret_cast<float*>(d_pf_p);
+                const int k_start = is_swa ? std::max(0, p0_val - kInkSwaWin + 1) : 0;
+                const int K_len = (p0_val + M) - k_start;
+                k_ink_pf_pack_q_f32<<<dim3(kInkHeads, M), 128, 0, st>>>(d_q, pf_q32, M);
+                const float sc_qk = 0.08838834764831845f;
+                const float one = 1.0f, zero = 0.0f;
+                if (K_len <= kPfKvF32) {
+                    k_ink_pf_pack_kv_f32<<<dim3(kInkKVHeads, K_len), 128, 0, st>>>(kv_desc[visit], slot0, k_start, K_len, pf_k32, pf_v32);
+                    for (int q0 = 0; q0 < M; q0 += Q_CH_F32) {
+                        const int C = std::min(Q_CH_F32, M - q0);
+                        const int k_sub_beg = is_swa ? std::max(k_start, p0_val + q0 - kInkSwaWin + 1) : k_start;
+                        const int k_sub_end = p0_val + q0 + C;
+                        const int k_off = k_sub_beg - k_start;
+                        const int K_sub = std::max(1, k_sub_end - k_sub_beg);
+                        INK_CUBLAS_CK(cublasGemmStridedBatchedEx(
+                            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            K_sub, C, kInkHeadDim, &sc_qk,
+                            pf_k32 + (size_t)k_off * kInkHeadDim, CUDA_R_32F, kInkHeadDim, (long long)K_len * kInkHeadDim,
+                            pf_q32 + (size_t)q0 * kInkHeadDim, CUDA_R_32F, kInkHeadDim, (long long)M * kInkHeadDim,
+                            &zero, d_pf_s, CUDA_R_32F, K_sub, (long long)C * K_sub,
+                            kInkHeads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                        k_ink_pf_softmax_rel_sink_f32<<<dim3(C, kInkHeads), 256, 0, st>>>(
+                            d_pf_s, d_rel_table, d_sinks, pf_p32, q0, C, k_sub_beg, K_sub, p0_val, is_swa);
+                        INK_CUBLAS_CK(cublasGemmStridedBatchedEx(
+                            cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                            kInkHeadDim, C, K_sub, &one,
+                            pf_v32 + (size_t)k_off * kInkHeadDim, CUDA_R_32F, kInkHeadDim, (long long)K_len * kInkHeadDim,
+                            pf_p32, CUDA_R_32F, K_sub, (long long)C * K_sub,
+                            &zero, d_pf_o, CUDA_R_32F, kInkHeadDim, (long long)C * kInkHeadDim,
+                            kInkHeads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                        k_ink_pf_unpack_o_gate<<<dim3(kInkHeads, C), 128, 0, st>>>(d_pf_o, d_gate_attn, d_attn_out, q0, C);
+                    }
+                } else {
+                    float* d_alpha_tmp = d_ctrl_gain;
+                    for (int q0 = 0; q0 < M; q0 += Q_CH_F32) {
+                        const int C = std::min(Q_CH_F32, M - q0);
+                        k_ink_pf_online_init<<<dim3(kInkHeads, C), 128, 0, st>>>(d_sinks, d_pf_m, d_pf_l, d_pf_o, q0, C);
+                        const int first = is_swa ? std::max(k_start, p0_val + q0 - kInkSwaWin + 1) : 0;
+                        const int end = p0_val + q0 + C;
+                        for (int kt = first; kt < end; kt += kPfKvF32) {
+                            const int K_t = std::min(kPfKvF32, end - kt);
+                            k_ink_pf_pack_kv_f32<<<dim3(kInkKVHeads, K_t), 128, 0, st>>>(kv_desc[visit], slot0, kt, K_t, pf_k32, pf_v32);
+                            INK_CUBLAS_CK(cublasGemmStridedBatchedEx(
+                                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                K_t, C, kInkHeadDim, &sc_qk,
+                                pf_k32, CUDA_R_32F, kInkHeadDim, (long long)K_t * kInkHeadDim,
+                                pf_q32 + (size_t)q0 * kInkHeadDim, CUDA_R_32F, kInkHeadDim, (long long)M * kInkHeadDim,
+                                &zero, d_pf_s, CUDA_R_32F, K_t, (long long)C * K_t,
+                                kInkHeads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                            k_ink_pf_softmax_tile_online_f32<<<dim3(C, kInkHeads), 256, 0, st>>>(
+                                d_pf_s, d_rel_table, pf_p32, d_pf_m, d_pf_l, d_alpha_tmp, q0, C, kt, K_t, p0_val, is_swa);
+                            INK_CUBLAS_CK(cublasGemmStridedBatchedEx(
+                                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                kInkHeadDim, C, K_t, &one,
+                                pf_v32, CUDA_R_32F, kInkHeadDim, (long long)K_t * kInkHeadDim,
+                                pf_p32, CUDA_R_32F, K_t, (long long)C * K_t,
+                                &zero, d_pf_ot, CUDA_R_32F, kInkHeadDim, (long long)C * kInkHeadDim,
+                                kInkHeads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                            k_ink_pf_accum_tile<<<dim3(kInkHeads, C), 128, 0, st>>>(
+                                d_pf_ot, d_alpha_tmp, d_pf_l, d_pf_o, d_gate_attn, d_attn_out, q0, C, (kt + K_t >= end));
+                        }
+                    }
+                }
             } else if (mode == 0 && (M >= 128 || t2_attn) && (cur_cc >= 70 || cur_cc == 60) && ensure_pf_attn(kInkPfKvTile)) {
                 // O(1)-VRAM KV-Tiled Online-Softmax Tensor Core Prefill Attention (fixed <= ~114 MiB even at 256K+ ctx!)
                 const bool use_fp16_pf = (cur_cc < 80);
@@ -6885,11 +6968,14 @@ struct InkCudaRunner {
             prof_mark_end(5); prof_mark_start();
             run_sconv_uniform(d_moe_raw, m.d_sconv_mlp[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim + kInkHidden, 0, true);
         } else if (m.layer_has_host[ip] && m.hybrid.active && cur_stage == 0) {
+            const __half2* rtr_h2 = (!rtx5090::exact_mode_on() &&
+                (fp8_eng.cache_ready || fp8_eng.ctrl_router_ready || fp8_eng.router_only_ready))
+                ? fp8_eng.w_router_h2[ip] : nullptr;
             launch_ink_moe_hybrid(
                 st, cublas, m.d_sec4, m.d_experts[ip], m.moe_info[ip], ip, m.hybrid,
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                d_moe_in, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2));
+                d_moe_in, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), rtr_h2);
             prof_mark_end(5); prof_mark_start();
             run_sconv_uniform(d_moe_raw, m.d_sconv_mlp[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim + kInkHidden, 0, true);
         } else {
@@ -6932,11 +7018,14 @@ struct InkCudaRunner {
                     m.man.c.route_scale, (mode == 2), !fuse_moe_sconv && !atomic_pf_moe, atomic_pf_moe,
                     (fp8_eng.cache_ready || fp8_eng.ctrl_router_ready) ? fp8_eng.w_router_h2[ip] : nullptr, (max_slots == 1));
             } else {
+                const __half2* rtr_h2 = (!rtx5090::exact_mode_on() &&
+                    (fp8_eng.cache_ready || fp8_eng.ctrl_router_ready || fp8_eng.router_only_ready))
+                    ? fp8_eng.w_router_h2[ip] : nullptr;
                 launch_ink_moe(
                     st, cublas, m.sec4_stage(cur_stage), m.d_experts[ip], m.moe_info[ip],
                     (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                     (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                    moe_in_ptr, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), !fuse_moe_sconv);
+                    moe_in_ptr, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), !fuse_moe_sconv, rtr_h2);
             }
             prof_mark_end(5); prof_mark_start();
             if (visit == dbg_tap_visit) { dbg_hash(204, cur_moe_ws->y_pair, M, kInkTopK * kInkHidden); dbg_hash(205, cur_moe_ws->topk_w, M, kInkTopK); dbg_hash(206, reinterpret_cast<const float*>(cur_moe_ws->topk_idx), M, kInkTopK); }

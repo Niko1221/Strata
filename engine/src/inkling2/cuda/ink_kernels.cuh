@@ -1513,7 +1513,7 @@ __global__ void __launch_bounds__(256) k_ink_quant_x_q8f(const float* __restrict
 template <int MTW>
 __global__ void __launch_bounds__(64) k_ink_gemm_q8f(InkMultiProj mp, const int8_t* __restrict__ xq, const float* __restrict__ xs,
                                                       int M, int K, int nMT) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
     const int grow0 = (blockIdx.x * 2 + warp) * 16;
