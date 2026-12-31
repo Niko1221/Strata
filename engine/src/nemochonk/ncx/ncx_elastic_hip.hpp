@@ -11,6 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 namespace ncx {
 
@@ -43,6 +46,19 @@ public:
             return x > 0 ? (size_t)x : 0u;
         }();
         return v;
+    }
+
+    // On Linux every chunk from hipMemCreate keeps a file descriptor open. The usual soft limit of 1024 is reached with the expert pool
+    // plus about 1.2 GiB of K/V in 2 MiB chunks, and hipMemCreate then reports "out of memory" with free VRAM. Raise the soft limit
+    // (never above the hard limit, which needs no privileges).
+    static void raise_fd_limit() {
+#if defined(__linux__)
+        constexpr rlim_t want = 65536;
+        rlimit rl{};
+        if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur >= want) return;
+        rl.rlim_cur = rl.rlim_max < want ? rl.rlim_max : want;
+        (void)setrlimit(RLIMIT_NOFILE, &rl);
+#endif
     }
 
     // Linux amdgpu < 7.3.8 with ReBAR (#9409 / ROCm/TheRock#8744): CPU-updated compute-VM PTEs after hipMemUnmap

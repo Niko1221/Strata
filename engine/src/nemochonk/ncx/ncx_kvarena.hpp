@@ -38,6 +38,7 @@ public:
     bool init(int dev, size_t max_tokens) {
         release_all();
         if (!ElasticBuf::supported(dev)) return false;
+        ElasticBuf::raise_fd_limit();
         dev_ = dev;
         max_tokens_ = max_tokens;
         prop_ = {};
