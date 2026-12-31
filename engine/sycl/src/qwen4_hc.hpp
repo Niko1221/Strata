@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::qwen4_bmg {
 inline constexpr size_t hc_up_rows = 8192;
@@ -83,6 +84,51 @@ inline bool pack_hc_weight(const uint16_t* bf16, size_t elements, uint8_t* packe
     }
     return true;
 }
+#ifdef STRATA_Q4_LITE
+// A Q4_K up matrix (one 144-byte block a row of 256) kept in 4 bits, 192 bytes a row, arranged for a SIMD16
+// subgroup: 32 words of codes (lane l: values 8l.. and 8(l + 16)..), then one word a lane with the 6-bit scale and
+// minimum of its two groups of 32 and one byte of the row's two FP16 factors.  False when a value does not rebuild the
+// BF16 the other reads use.
+inline constexpr size_t hc_up_q4k_row_bytes = 192;
+inline constexpr size_t hc_up_q4k_bytes = hc_up_rows * hc_up_q4k_row_bytes;
+inline float hc_half(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 1023u;
+    if (e == 0) { const float v = float(m) * 5.9604644775390625e-08f; return sign ? -v : v; }
+    const uint32_t bits = sign | ((e + 112u) << 23) | (m << 13);
+    float v; std::memcpy(&v, &bits, 4); return v;
+}
+inline uint16_t hc_bf16(float v) {
+    uint32_t b; std::memcpy(&b, &v, 4); return uint16_t((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);
+}
+inline bool pack_hc_up_q4k(const uint8_t* q4k, const uint16_t* bf16, uint8_t* packed) {
+    for (size_t r = 0; r < hc_up_rows; ++r) {
+        const uint8_t* b = q4k + r * 144;
+        uint32_t factors; std::memcpy(&factors, b, 4);
+        const uint8_t* s = b + 4;
+        const float d = hc_half(uint16_t(factors)), m = hc_half(uint16_t(factors >> 16));
+        uint32_t ls[8], lm[8];
+        for (int k = 0; k < 4; ++k) {
+            ls[k] = s[k] & 63u; lm[k] = s[k + 4] & 63u;
+            ls[k + 4] = (s[k + 8] & 15u) | ((s[k] >> 6) << 4); lm[k + 4] = (s[k + 8] >> 4) | ((s[k + 4] >> 6) << 4);
+        }
+        uint32_t words[48] = {};
+        for (int c = 0; c < 256; ++c) {
+            const int k = c / 32;
+            const uint32_t q = (b[16 + 32 * (k / 2) + c % 32] >> (4 * (k & 1))) & 15u;
+            const volatile float scale = d * float(ls[k]), low = m * float(lm[k]), scaled = float(q) * scale;   // no contraction
+            if (hc_bf16(scaled - low) != bf16[r * 256 + c]) return false;
+            words[c / 8] |= q << (4 * (c % 8));   // words 0..15 the first half's lanes, 16..31 the second's
+        }
+        for (int lane = 0; lane < 16; ++lane) {
+            const int k = lane / 4;
+            words[32 + lane] = ls[k] | (lm[k] << 6) | (ls[k + 4] << 12) | (lm[k + 4] << 18) |
+                               (((factors >> (8 * (lane % 4))) & 255u) << 24);
+        }
+        std::memcpy(packed + r * hc_up_q4k_row_bytes, words, sizeof words);
+    }
+    return true;
+}
+#endif
 inline bool pack_hc_up(const uint16_t* bf16, uint8_t* packed) {
     return pack_hc_weight<false>(bf16, hc_up_elements, packed);
 }
@@ -107,7 +153,7 @@ struct HcGdnOutput {
     bool prepared = false;
 };
 // The two Q6 encodings store identical coefficients and scales.
-enum class HcUpLayout { Default, Q6Rows, Q6Columns };
+enum class HcUpLayout { Default, Q6Rows, Q6Columns, Q4KRows };
 // next_weights, when supplied by the resident B70 verifier, starts an
 // aligned region of at least 512 KiB in the following projection.
 #endif

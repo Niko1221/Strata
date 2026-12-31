@@ -568,6 +568,10 @@ if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND
   set(_qwen4_bmg_aot ON)
   set_property(SOURCE src/kernels/cuda/fused_gr.dp.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAS_QWEN4_HC_NATIVE_BF16=1)
 endif()
+# Lunar Lake (Arc 140V, 130V) is Xe2 too: these HC reads need only its native bfloat16 conversion and 2D block loads.
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_SYCL_AOT STREQUAL "lnl")
+  set_property(SOURCE src/kernels/cuda/fused_gr.dp.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAS_QWEN4_HC_NATIVE_BF16=1)
+endif()
 set(STRATA_SYCL_TLA_DIR "" CACHE PATH "sycl-tla checkout containing include/cute/tensor.hpp")
 set(_tla_attn_dir "${STRATA_SYCL_TLA_DIR}")
 if(NOT _tla_attn_dir)

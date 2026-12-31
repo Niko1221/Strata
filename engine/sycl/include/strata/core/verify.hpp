@@ -584,6 +584,7 @@ private:
     bool qwen4_shared_packed_ = false;
     uint8_t* qwen4_hc_up_ = nullptr;           ///< device slab indexed by layer and half
     bool qwen4_hc_up_q6_ = false;
+    bool qwen4_hc_up_q4k_ = false;
 #ifdef STRATA_Q4_LITE
     bool qwen4_hc_columns_ = false;
 #endif

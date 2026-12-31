@@ -503,6 +503,8 @@ The engine can keep the entire expert cache resident and use owned prompt buffer
 | `STRATA_SYCL_QWEN4_EXPERTS=0` | Disable the resident Qwen4 expert dequantization path. |
 | `STRATA_SYCL_QWEN4_IQ4=0` | Disable the resident IQ4_XS expert specialization. |
 | `STRATA_SYCL_QWEN4_MOE_DOWN=0` | Disable fused router planning, resident Q8_0 shared projection and ordered fused combine. |
+| `STRATA_SYCL_QWEN4_HC_Q4K=0` | Expand Q4_K hyper-connection up matrices instead of reading them in their original 4 bits (used when the 6-bit packing does not fit them). |
+| `STRATA_SYCL_QWEN4_HC_Q4K_TILE=0` | Keep those 4-bit matrices, without the tiled down read. |
 
 Qwen4 resident MoE defaults to quantize once and use compact resident plans. `STRATA_VERIFY_QDEDUP` overrides activation deduplication. Setting `STRATA_RESIDENT_PLAN_COMPACT=1` selects the compact planner without fused routing. Setting it to `0` selects the full-size planner without fused routing.
 
