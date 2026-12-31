@@ -710,10 +710,10 @@ __global__ void __launch_bounds__(256, 2) k_gemm_fdot2_64_r2(
 }
 
 // Persistent workspace for HIP trunk prefill GEMM
-static int8_t* g_ah = nullptr;
-static float* g_asc = nullptr;
-static _Float16* g_xh = nullptr;
-static size_t g_ah_cap = 0, g_asc_cap = 0, g_xh_cap = 0;
+static thread_local int8_t* g_ah = nullptr;
+static thread_local float* g_asc = nullptr;
+static thread_local _Float16* g_xh = nullptr;
+static thread_local size_t g_ah_cap = 0, g_asc_cap = 0, g_xh_cap = 0;
 static int g_gemm_wmma_on = 0;  // controlled by arch table / NCX_WMMA_GEMM
 static int g_hip_arch_gen = 0;  // 12 = RDNA4, 11 = RDNA3/3.5, 10 = RDNA2
 

@@ -674,7 +674,7 @@ static void pp_qsub_launch_ns(const uint8_t* raw, const uint8_t* hi, const uint1
     constexpr int B_BYTES = (CODE == DC_MX) ? 4096 : pptrunk::PP_TILE;
     constexpr int SC_BYTES = (CODE == DC_MX) ? (512 + 1024) : (512 + 512);
     constexpr int SMEM = NS * (NA * pptrunk::PP_TILE + B_BYTES + SC_BYTES);
-    static bool attr = false;
+    static thread_local bool attr = false;
     if (!attr) {
         cudaFuncSetAttribute(k_pp_gemm_qsub<CODE, X16, NS, OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
         attr = true;

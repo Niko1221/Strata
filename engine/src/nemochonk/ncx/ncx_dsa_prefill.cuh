@@ -1984,7 +1984,7 @@ struct HipFilterBuf {
         return true;
     }
 };
-static HipFilterBuf g_hip_flt;
+static thread_local HipFilterBuf g_hip_flt;
 #endif  // STRATA_USE_HIP
 
 static bool launch_dsa_indexer_topk_filtered_impl(

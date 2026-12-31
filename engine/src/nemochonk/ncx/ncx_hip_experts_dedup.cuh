@@ -19,7 +19,7 @@ struct VerifyScratch {
     int* n_it = nullptr;    // [1]
     bool ready = false;
 };
-static VerifyScratch g_vs[16];
+static thread_local VerifyScratch g_vs[16];
 
 inline VerifyScratch* ensure_scratch() {
     int dev = 0;
