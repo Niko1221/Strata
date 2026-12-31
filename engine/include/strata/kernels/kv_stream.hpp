@@ -83,6 +83,15 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
 
+/// Maximum query rows that can safely share one `kv_stream_resolve` + attention pass without overflowing `n_slots`.
+/// Each query can touch at most `ceil(cap / page_size) + 2` distinct blocks (selected cells plus boundary blocks).
+inline int kv_stream_max_rows_per_chunk(int64_t n_slots, int64_t cap, int64_t page_size) {
+    if (n_slots <= 0 || cap <= 0 || page_size <= 0) return 1;
+    const int64_t blocks_per_q = (cap + page_size - 1) / page_size + 2;
+    const int64_t rows = n_slots / blocks_per_q;
+    return rows > 1 ? (int) rows : 1;
+}
+
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).

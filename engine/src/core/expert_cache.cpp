@@ -486,6 +486,14 @@ void ExpertCache::release_segmented() {
 }
 
 int64_t ExpertCache::mapped_bytes() const {
+#if defined(STRATA_Q4_LITE)
+    if (arena_mode_ == ArenaMode::VmmUnified && vmm_) return (int64_t) vmm_->mapped_bytes();
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        int64_t b = 0;
+        for (int64_t i = 0; i < live_slabs_; ++i) b += slab_bytes_[(size_t) i];
+        return b;
+    }
+#endif
     if (segs_.empty()) return base_ != nullptr ? full_bytes() : 0;
     int64_t b = 0;
     for (int64_t i = 0; i < mapped_segs_; ++i) b += seg_size_[(size_t) i];
@@ -501,6 +509,22 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
 }
 
 int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
+#if defined(STRATA_Q4_LITE)
+    if (arena_mode_ == ArenaMode::VmmUnified && vmm_) {
+        const uint64_t G = vmm_granularity();
+        if (G == 0) return live_slots_;
+        const int64_t keep_c = std::min<int64_t>(vmm_->chunks(), (int64_t) (((uint64_t) std::max<int64_t>(0, keep_bytes) + G - 1) / G));
+        const int64_t cand = slots_within(keep_c * (int64_t) G);
+        return cand < live_slots_ ? cand : live_slots_;
+    }
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        if (slabs_.empty()) return live_slots_;
+        int64_t keep = 0, at = 0;
+        while (keep < (int64_t) slabs_.size() && (keep == 0 || at < keep_bytes)) at += slab_bytes_[(size_t) keep++];
+        if (keep >= live_slabs_) return live_slots_;
+        return slab_end_slot_[(size_t) (keep - 1)];
+    }
+#endif
     if (segs_.empty()) return live_slots_;
     int64_t keep = 0, at = 0;
     while (keep < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) keep++];
@@ -508,7 +532,251 @@ int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
     return slots_within(at);
 }
 
+#if defined(STRATA_Q4_LITE)
+bool ExpertCache::should_use_banked_slabs() const {
+    if (const char* e = std::getenv("STRATA_EXPERT_CACHE_BANKED")) {
+        if (std::atoi(e) != 0) return true;
+    }
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    // On HIP (Windows WDDM & Linux ROCm 7.x RDNA2/3/4), BankedSlabs avoids hipMemUnmap UTCL2 page faults (#7884/#10938)
+    // and WDDM VMM corruption while still supporting instant tail shrink/regrow for Elastic Vision.
+    return true;
+#elif defined(STRATA_GPU_METAL)
+    return false;
+#else
+    return !vmm_available();
+#endif
+}
+
+bool ExpertCache::open_vmm_unified(uint64_t want, std::string& err) {
+    auto r = std::make_unique<VmmRange>();
+    if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: mapping %.2f GiB of unified VMM VRAM failed: out of memory",
+                      (double) want / 1073741824.0);
+        err = buf;
+        return false;
+    }
+    const uint64_t G = vmm_granularity();
+    base_ = r->base();
+    vmm_ = std::move(r);
+    vmm_shrunk_.assign((size_t) vmm_->chunks(), 0);
+    seg_ = (int64_t) (((uint64_t) std::max<int64_t>(seg_req_, (int64_t) G) + G - 1) / G * G);
+    arena_mode_ = ArenaMode::VmmUnified;
+    return true;
+}
+
+void ExpertCache::refresh_banked_dev_offsets(int64_t slab_idx) {
+    if (slab_idx < 0 || slab_idx >= (int64_t) slabs_.size() || slabs_[(size_t) slab_idx] == nullptr || base_ == nullptr) return;
+    const uintptr_t base_addr = (uintptr_t) base_;
+    const uintptr_t slab_addr = (uintptr_t) slabs_[(size_t) slab_idx];
+    const int64_t s0 = slab_start_slot_[(size_t) slab_idx];
+    const int64_t s1 = slab_end_slot_[(size_t) slab_idx];
+    for (int64_t s = s0; s < s1; ++s) {
+        dev_off_[(size_t) s] = (uint64_t) ((slab_addr + (uintptr_t) slot_in_slab_[(size_t) s]) - base_addr);
+    }
+}
+
+void ExpertCache::release_banked() {
+    if (!slabs_.empty()) (void) cudaDeviceSynchronize();
+    for (uint8_t* p : slabs_) {
+        if (p != nullptr) (void) cudaFree(p);
+    }
+    slabs_.clear();
+    slab_bytes_.clear();
+    slab_start_slot_.clear();
+    slab_end_slot_.clear();
+    slot_slab_.clear();
+    slot_in_slab_.clear();
+    dev_off_.clear();
+    live_slabs_ = 0;
+    base_ = nullptr;
+    arena_mode_ = ArenaMode::Contiguous;
+}
+
+bool ExpertCache::open_banked(const std::vector<int64_t>& slot_strides, int64_t uniform_count, int64_t uniform_blob,
+                              int64_t n_layers, int64_t n_expert, std::string& err) {
+    const int64_t n_slots = slot_strides.empty() ? uniform_count : (int64_t) slot_strides.size();
+    if (n_slots <= 0 || n_layers <= 0 || n_expert <= 0) {
+        err = "ExpertCache: invalid banked cache dimensions";
+        return false;
+    }
+    std::vector<uint64_t> off((size_t) n_slots + 1, 0);
+    int64_t max_blob = uniform_blob;
+    for (int64_t s = 0; s < n_slots; ++s) {
+        const int64_t stride = slot_strides.empty() ? uniform_blob : slot_strides[(size_t) s];
+        off[(size_t) s + 1] = off[(size_t) s] + (uint64_t) stride;
+        if (stride > max_blob) max_blob = stride;
+    }
+    const uint64_t want = off.back();
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        free_b = device_free_bytes();
+        if ((uint64_t) free_b < want) {
+            char buf[320];
+            std::snprintf(buf, sizeof buf,
+                          "ExpertCache: %lld slots (%.2f GiB), but only %.2f GiB of VRAM is free "
+                          "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
+                          (long long) n_slots, (double) want / 1073741824.0,
+                          (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
+                          (double) total_b / 1073741824.0);
+            err = buf;
+            return false;
+        }
+    }
+#ifdef STRATA_Q4_LITE
+    int64_t eff_seg = seg_req_;
+    if (total_b > 0 && total_b <= ((12ull << 30) + (512ull << 20))) {
+        eff_seg = std::min<int64_t>(eff_seg, 256ll << 20);
+    }
+    const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(eff_seg, 64ll << 20), max_blob);
+#else
+    const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(seg_req_, 64ll << 20), max_blob);
+#endif
+    slot_slab_.assign((size_t) n_slots, 0);
+    slot_in_slab_.assign((size_t) n_slots, 0);
+    slab_bytes_.clear();
+    slab_start_slot_.clear();
+    slab_end_slot_.clear();
+    int64_t cur_bytes = 0, cur_start = 0;
+    for (int64_t s = 0; s < n_slots; ++s) {
+        const int64_t stride = (int64_t) (off[(size_t) s + 1] - off[(size_t) s]);
+        if (cur_bytes > 0 && cur_bytes + stride > slab_cap) {
+            slab_bytes_.push_back(cur_bytes);
+            slab_start_slot_.push_back(cur_start);
+            slab_end_slot_.push_back(s);
+            cur_bytes = 0;
+            cur_start = s;
+        }
+        slot_slab_[(size_t) s] = (int32_t) slab_bytes_.size();
+        slot_in_slab_[(size_t) s] = (uint64_t) cur_bytes;
+        cur_bytes += stride;
+    }
+    if (cur_bytes > 0) {
+        slab_bytes_.push_back(cur_bytes);
+        slab_start_slot_.push_back(cur_start);
+        slab_end_slot_.push_back(n_slots);
+    }
+    slabs_.assign(slab_bytes_.size(), nullptr);
+    for (size_t k = 0; k < slabs_.size(); ++k) {
+        if (cudaMalloc((void**) &slabs_[k], (size_t) slab_bytes_[k]) != cudaSuccess ||
+            cudaMemset(slabs_[k], 0, (size_t) slab_bytes_[k]) != cudaSuccess) {
+            char buf[220];
+            std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: banked slab %zu of %zu (%.1f MiB): %s",
+                          k + 1, slabs_.size(), (double) slab_bytes_[k] / 1048576.0,
+                          cudaGetErrorString(cudaGetLastError()));
+            err = buf;
+            release_banked();
+            return false;
+        }
+    }
+    base_ = slabs_[0];
+    live_slabs_ = (int64_t) slabs_.size();
+    seg_ = slab_cap;
+    arena_mode_ = ArenaMode::BankedSlabs;
+    dev_off_.assign((size_t) n_slots, 0);
+    for (int64_t k = 0; k < live_slabs_; ++k) refresh_banked_dev_offsets(k);
+    ++layout_epoch_;
+    residency_.assign((size_t) (n_layers * n_expert), kNotResident);
+    slots_ = n_slots;
+    live_slots_ = n_slots;
+    n_layers_ = n_layers;
+    n_expert_ = n_expert;
+    blob_ = max_blob;
+    off_ = std::move(off);
+#if defined(STRATA_USE_HIP)
+    if (!ensure_blocking_staging((std::size_t) blob_, err)) {
+        close();
+        return false;
+    }
+#endif
+    next_free_ = 0;
+    fills_ = 0;
+    admitted_ = 0;
+    layer_next_.assign((size_t) n_layers, 0);
+    for (int64_t l = 0; l < n_layers; ++l) {
+        int64_t lo = 0, hi = 0;
+        layer_slot_range(l, lo, hi);
+        layer_next_[(size_t) l] = (int32_t) lo;
+    }
+    return true;
+}
+
+bool ExpertCache::zero_all() {
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        for (int64_t k = 0; k < live_slabs_; ++k) {
+            if (slabs_[(size_t) k] != nullptr &&
+                cudaMemset(slabs_[(size_t) k], 0, (size_t) slab_bytes_[(size_t) k]) != cudaSuccess)
+                return false;
+        }
+        return true;
+    }
+    if (vmm_) {
+        const uint64_t G = vmm_granularity();
+        for (int64_t c = 0; c < vmm_->chunks(); ++c) {
+            if (vmm_->mapped(c) && cudaMemset(base_ + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess)
+                return false;
+        }
+        return true;
+    }
+    if (base_ == nullptr || bytes() <= 0) return true;
+    return cudaMemset(base_, 0, (size_t) bytes()) == cudaSuccess;
+}
+
+uint64_t ExpertCache::contiguous_tail_bytes(int64_t first_slot) const {
+    if (first_slot < 0 || first_slot >= live_slots_) return 0;
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        const int32_t k0 = slot_slab_[(size_t) first_slot];
+        const int32_t k1 = slot_slab_[(size_t) (live_slots_ - 1)];
+        if (k0 != k1 || k0 < 0 || k0 >= live_slabs_) return 0;
+        return (uint64_t) slab_bytes_[(size_t) k0] - slot_in_slab_[(size_t) first_slot];
+    }
+    return (uint64_t) bytes() - slot_offset(first_slot);
+}
+#endif
+
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
+#if defined(STRATA_Q4_LITE)
+    if (arena_mode_ == ArenaMode::VmmUnified && vmm_) {
+        const uint64_t G = vmm_granularity();
+        if (G == 0) { err = "VmmUnified: granularity unavailable"; return false; }
+        const int64_t keep_c = std::min<int64_t>(vmm_->chunks(), (int64_t) (((uint64_t) std::max<int64_t>(0, keep_bytes) + G - 1) / G));
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        for (int64_t c = vmm_->chunks() - 1; c >= keep_c; --c) {
+            if (vmm_->mapped(c)) {
+                const VmmChunk h = vmm_->unmap(c);
+                if (h != 0) vmm_chunk_free(h);
+                vmm_shrunk_[(size_t) c] = 1;
+            }
+        }
+        int64_t top_c = 0;
+        while (top_c < vmm_->chunks() && vmm_shrunk_[(size_t) top_c] == 0) ++top_c;
+        live_slots_ = slots_within(top_c * (int64_t) G);
+        return true;
+    }
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        int64_t keep = 0, at = 0;
+        while (keep < (int64_t) slabs_.size() && (keep == 0 || at < keep_bytes)) at += slab_bytes_[(size_t) keep++];
+        if (keep >= live_slabs_) return true;
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        for (int64_t k = live_slabs_ - 1; k >= keep; --k) {
+            if (slabs_[(size_t) k] != nullptr) {
+                (void) cudaFree(slabs_[(size_t) k]);
+                slabs_[(size_t) k] = nullptr;
+            }
+        }
+        live_slabs_ = keep;
+        live_slots_ = slab_end_slot_[(size_t) (live_slabs_ - 1)];
+        ++layout_epoch_;
+        return true;
+    }
+#endif
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -550,6 +818,52 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
 }
 
 bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
+#if defined(STRATA_Q4_LITE)
+    if (arena_mode_ == ArenaMode::VmmUnified && vmm_) {
+        const uint64_t G = vmm_granularity();
+        if (G == 0) { err = "VmmUnified: granularity unavailable"; return false; }
+        int64_t cur_mapped = (int64_t) vmm_->mapped_bytes();
+        bool ok = true;
+        for (int64_t c = 0; c < vmm_->chunks(); ++c) {
+            if (vmm_shrunk_[(size_t) c] == 0) continue;
+            if (cur_mapped + (int64_t) G > want_bytes && (uint64_t) want_bytes < (uint64_t) full_bytes()) break;
+            if (!vmm_->map_range(c, c + 1, [] { return (VmmChunk) 0; })) {
+                (void) cudaGetLastError();
+                err = "the driver has no VRAM for another expert-cache chunk";
+                ok = false;
+                break;
+            }
+            vmm_shrunk_[(size_t) c] = 0;
+            cur_mapped += (int64_t) G;
+        }
+        int64_t top_c = 0;
+        while (top_c < vmm_->chunks() && vmm_shrunk_[(size_t) top_c] == 0) ++top_c;
+        live_slots_ = slots_within(top_c * (int64_t) G);
+        return ok;
+    }
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        int64_t at = mapped_bytes();
+        bool ok = true;
+        while (live_slabs_ < (int64_t) slabs_.size() &&
+               (at + slab_bytes_[(size_t) live_slabs_] <= want_bytes || want_bytes >= full_bytes())) {
+            const int64_t k = live_slabs_;
+            if (cudaMalloc((void**) &slabs_[(size_t) k], (size_t) slab_bytes_[(size_t) k]) != cudaSuccess ||
+                cudaMemset(slabs_[(size_t) k], 0, (size_t) slab_bytes_[(size_t) k]) != cudaSuccess) {
+                if (slabs_[(size_t) k] != nullptr) { (void) cudaFree(slabs_[(size_t) k]); slabs_[(size_t) k] = nullptr; }
+                (void) cudaGetLastError();
+                err = "the driver has no VRAM for another expert-cache slab";
+                ok = false;
+                break;
+            }
+            refresh_banked_dev_offsets(k);
+            at += slab_bytes_[(size_t) k];
+            ++live_slabs_;
+            ++layout_epoch_;
+        }
+        live_slots_ = live_slabs_ > 0 ? slab_end_slot_[(size_t) (live_slabs_ - 1)] : 0;
+        return ok;
+    }
+#endif
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -646,6 +960,14 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     }
 
+#if defined(STRATA_Q4_LITE)
+    if (seg_req_ > 0 && should_use_banked_slabs()) {
+        return open_banked({}, n_slots, blob_bytes, n_layers, n_expert, err);
+    }
+    if (seg_req_ > 0) {
+        if (!open_vmm_unified(want, err)) return false;
+    } else if (g_cache_vmm && vmm_available()) {
+#else
 #if !defined(STRATA_EC_NO_VMM)
     if (seg_req_ > 0 && !segmented_supported()) {   // a driver without them: one block, the engine starts all the same
         std::fprintf(stderr, "ExpertCache: --vram-elastic is off: the driver or this GPU offers no virtual memory management; "
@@ -656,6 +978,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
     } else if (g_cache_vmm && vmm_available()) {
+#endif
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
         if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
@@ -724,6 +1047,21 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
                              std::string& err) {
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
+#if defined(STRATA_Q4_LITE)
+    if (seg_req_ > 0 && should_use_banked_slabs()) {
+        close();
+        std::vector<int64_t> strides(slot_bytes.size(), 0);
+        int64_t mx = 0;
+        for (size_t i = 0; i < slot_bytes.size(); ++i) {
+            strides[i] = slot_stride(slot_bytes[i], guard_req_);
+            if (slot_bytes[i] > mx) mx = slot_bytes[i];
+        }
+        if (!open_banked(strides, 0, mx, n_layers, n_expert, err)) return false;
+        guard_ = guard_req_;
+        blob_ = mx;
+        return true;
+    }
+#endif
     int64_t mx = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
     for (size_t i = 0; i < slot_bytes.size(); ++i) {
@@ -764,6 +1102,12 @@ void ExpertCache::close() {
 #endif
     off_.clear();
     guard_ = 0;
+#if defined(STRATA_Q4_LITE)
+    vmm_shrunk_.clear();
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        release_banked();
+    } else
+#endif
     if (!segs_.empty()) {
         release_segmented();
     } else if (vmm_) {
@@ -773,6 +1117,9 @@ void ExpertCache::close() {
         cudaFree(base_);
         base_ = nullptr;
     }
+#if defined(STRATA_Q4_LITE)
+    arena_mode_ = ArenaMode::Contiguous;
+#endif
     residency_.clear();
     slots_ = 0;
     live_slots_ = 0;
@@ -825,12 +1172,26 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
     if (slot < 0 || slot >= slots_) return nullptr;
+#if defined(STRATA_Q4_LITE)
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        const int32_t k = slot_slab_[(size_t) slot];
+        if (k < 0 || k >= live_slabs_ || slabs_[(size_t) k] == nullptr) return nullptr;
+        return slabs_[(size_t) k] + slot_in_slab_[(size_t) slot];
+    }
+#endif
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 const uint8_t* ExpertCache::device_slot(int32_t slot) const {
     if (slot < 0 || slot >= slots_) return nullptr;
+#if defined(STRATA_Q4_LITE)
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        const int32_t k = slot_slab_[(size_t) slot];
+        if (k < 0 || k >= live_slabs_ || slabs_[(size_t) k] == nullptr) return nullptr;
+        return slabs_[(size_t) k] + slot_in_slab_[(size_t) slot];
+    }
+#endif
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }

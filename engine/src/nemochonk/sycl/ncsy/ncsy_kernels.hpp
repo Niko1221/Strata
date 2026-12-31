@@ -2114,7 +2114,28 @@ inline void gdp_post(sycl::queue& q, const float* out, const float* proj, int pr
 // One work-group of 256 threads (16 sub-groups = 16 heads) per token reads K and V ONCE into SLM (16x less KV bandwidth)
 // and computes exact online-softmax FlashAttention across BK=16 tiles.
 // ---------------------------------------------------------------------------------------------
-inline void dsa_attn(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int T, int past) {
+struct KvFlatView {
+    const uint16_t* base;
+    inline const uint16_t* row(int pos, int dim) const {
+        return base + static_cast<size_t>(pos) * static_cast<size_t>(dim);
+    }
+};
+
+struct KvStreamView {
+    const uint16_t* host;
+    const uint16_t* vram;
+    int sink;
+    int recent_mask;
+    int recent_lo;
+    inline const uint16_t* row(int pos, int dim) const {
+        if (pos < sink) return vram + static_cast<size_t>(pos) * static_cast<size_t>(dim);
+        if (pos >= recent_lo) return vram + static_cast<size_t>(sink + ((pos - sink) & recent_mask)) * static_cast<size_t>(dim);
+        return host + static_cast<size_t>(pos) * static_cast<size_t>(dim);
+    }
+};
+
+template <class View>
+inline void dsa_attn_impl(sycl::queue& q, const float* qv, View K, View V, const int32_t* sel, int topk, float* out, int T, int past) {
     constexpr int BK = 16;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sm_k(sycl::range<1>(BK * 256), h);
@@ -2142,8 +2163,8 @@ inline void dsa_attn(sycl::queue& q, const float* qv, const uint16_t* K, const u
                 // 16 sub-groups cooperatively load up to 16 BF16 K/V rows (each sub-group loads 1 row of 256 bf16)
                 if (hh < cnt) {
                     const int key = use_sel ? sel[static_cast<size_t>(t) * topk + j0 + hh] : (j0 + hh);
-                    const uint16_t* kr = K + static_cast<size_t>(key) * 256;
-                    const uint16_t* vr = V + static_cast<size_t>(key) * 256;
+                    const uint16_t* kr = K.row(key, 256);
+                    const uint16_t* vr = V.row(key, 256);
 #pragma unroll
                     for (int e = 0; e < 16; ++e) {
                         const int d = l + 16 * e;
@@ -2176,9 +2197,17 @@ inline void dsa_attn(sycl::queue& q, const float* qv, const uint16_t* K, const u
     });
 }
 
+inline void dsa_attn(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int T, int past) {
+    dsa_attn_impl(q, qv, KvFlatView{K}, KvFlatView{V}, sel, topk, out, T, past);
+}
+inline void dsa_attn_streamed(sycl::queue& q, const float* qv, KvStreamView K, KvStreamView V, const int32_t* sel, int topk, float* out, int T, int past) {
+    dsa_attn_impl(q, qv, K, V, sel, topk, out, T, past);
+}
+
 // decode (one token): the keys are split over chunks of 64, one work-group per (head, chunk), then a small combine kernel.
 // part: [16][32][258] floats of scratch (m, l, o[256])
-inline void dsa_attn_decode(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int past, float* part) {
+template <class View>
+inline void dsa_attn_decode_impl(sycl::queue& q, const float* qv, View K, View V, const int32_t* sel, int topk, float* out, int past, float* part) {
     const int n = past + 1;
     const bool use_sel = n > topk;
     const int S = use_sel ? topk : n;
@@ -2201,7 +2230,7 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const uint16_t* K, 
             float mx = -3.0e38f;
             for (int j = j0 + sgid; j < j1; j += 16) {
                 const int key = use_sel ? sel[j] : j;
-                const uint16_t* kr = K + static_cast<size_t>(key) * 256;
+                const uint16_t* kr = K.row(key, 256);
                 float d = 0.f;
                 for (int e = 0; e < 16; ++e) d += qr[e] * bf16f(kr[l + 16 * e]);
                 d = sycl::reduce_over_group(sg, d, sycl::plus<float>()) * 0.0625f;
@@ -2227,7 +2256,7 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const uint16_t* K, 
             float acc = 0.f;
             for (int j = j0; j < j1; ++j) {
                 const int key = use_sel ? sel[j] : j;
-                acc += sc[j - j0] * bf16f(V[static_cast<size_t>(key) * 256 + tid]);
+                acc += sc[j - j0] * bf16f(V.row(key, 256)[tid]);
             }
             float* po = part + (static_cast<size_t>(hh) * MAXC + c) * 258;
             po[2 + tid] = acc;
@@ -2251,9 +2280,17 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const uint16_t* K, 
     });
 }
 
+inline void dsa_attn_decode(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int past, float* part) {
+    dsa_attn_decode_impl(q, qv, KvFlatView{K}, KvFlatView{V}, sel, topk, out, past, part);
+}
+inline void dsa_attn_decode_streamed(sycl::queue& q, const float* qv, KvStreamView K, KvStreamView V, const int32_t* sel, int topk, float* out, int past, float* part) {
+    dsa_attn_decode_impl(q, qv, K, V, sel, topk, out, past, part);
+}
+
 // Decode attention (T = 1), second version: every BF16 K row and every BF16 V row is read ONCE for all 16 heads (MQA).
 // sc: [16][2048] floats, part: [32][16][256] floats.
-inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {
+template <class View>
+inline void dsa_attn_decode2_impl(sycl::queue& q, const float* qv, View K, View V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {
     const int n = past + 1;
     const bool use_sel = n > topk;
     const int S = use_sel ? topk : n;
@@ -2272,7 +2309,7 @@ inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const uint16_t* K,
             const int j0 = grp * KC1, j1 = sycl::min(S, j0 + KC1);
             for (int j = j0 + sgid; j < j1; j += 16) {
                 const int key = use_sel ? sel[j] : j;
-                const uint16_t* kr = K + static_cast<size_t>(key) * 256;
+                const uint16_t* kr = K.row(key, 256);
                 float kv[16];
 #pragma unroll
                 for (int e = 0; e < 16; ++e) kv[e] = bf16f(kr[l + 16 * e]);
@@ -2331,7 +2368,7 @@ inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const uint16_t* K,
             for (int hh = 0; hh < 16; ++hh) acc[hh] = 0.f;
             for (int jj = 0; jj < j1 - j0; ++jj) {
                 const int key = use_sel ? sel[j0 + jj] : j0 + jj;
-                const float v = bf16f(V[static_cast<size_t>(key) * 256 + tid]);
+                const float v = bf16f(V.row(key, 256)[tid]);
 #pragma unroll
                 for (int hh = 0; hh < 16; ++hh) acc[hh] += ps[hh * KC3 + jj] * v;
             }
@@ -2347,11 +2384,19 @@ inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const uint16_t* K,
     });
 }
 
+inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {
+    dsa_attn_decode2_impl(q, qv, KvFlatView{K}, KvFlatView{V}, sel, topk, out, past, sc, part);
+}
+inline void dsa_attn_decode2_streamed(sycl::queue& q, const float* qv, KvStreamView K, KvStreamView V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {
+    dsa_attn_decode2_impl(q, qv, K, V, sel, topk, out, past, sc, part);
+}
+
 // Multi-row Verify attention (T = 2..8): launches ALL T rows in ONE 4-kernel sequence instead of 4*T launches!
 // Every row t computes the EXACT same per-row arithmetic & reduction order as dsa_attn_decode2(..., past + t, ...).
 // sc: [T][16][2048] floats, part: [T][32][16][256] floats.
-inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V,
-                             const int32_t* sel, int topk, float* out, int past, int Tn, float* sc, float* part) {
+template <class View>
+inline void dsa_attn_verify2_impl(sycl::queue& q, const float* qv, View K, View V,
+                                  const int32_t* sel, int topk, float* out, int past, int Tn, float* sc, float* part) {
     const int S_max = sycl::min(topk, past + Tn);
     constexpr int KC1 = 128, KC3 = 64, SCS = 2048;
     const int ng1 = (S_max + KC1 - 1) / KC1;
@@ -2383,7 +2428,7 @@ inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K,
             sycl::group_barrier(it.get_group());
             for (int j = j0 + sgid; j < j1; j += 16) {
                 const int key = use_sel ? selt[j] : j;
-                const uint16_t* kr = K + static_cast<size_t>(key) * 256;
+                const uint16_t* kr = K.row(key, 256);
                 float kv[16];
 #pragma unroll
                 for (int e = 0; e < 16; ++e) kv[e] = bf16f(kr[l + 16 * e]);
@@ -2461,7 +2506,7 @@ inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K,
             for (int hh = 0; hh < 16; ++hh) acc[hh] = 0.f;
             for (int jj = 0; jj < j1 - j0; ++jj) {
                 const int key = use_sel ? selt[j0 + jj] : j0 + jj;
-                const float v = bf16f(V[static_cast<size_t>(key) * 256 + tid]);
+                const float v = bf16f(V.row(key, 256)[tid]);
 #pragma unroll
                 for (int hh = 0; hh < 16; ++hh) acc[hh] += ps[hh * KC3 + jj] * v;
             }
@@ -2485,6 +2530,15 @@ inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K,
     });
 }
 
+inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V,
+                             const int32_t* sel, int topk, float* out, int past, int Tn, float* sc, float* part) {
+    dsa_attn_verify2_impl(q, qv, KvFlatView{K}, KvFlatView{V}, sel, topk, out, past, Tn, sc, part);
+}
+inline void dsa_attn_verify2_streamed(sycl::queue& q, const float* qv, KvStreamView K, KvStreamView V,
+                                      const int32_t* sel, int topk, float* out, int past, int Tn, float* sc, float* part) {
+    dsa_attn_verify2_impl(q, qv, K, V, sel, topk, out, past, Tn, sc, part);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Lightning indexer: scores[t][j] = sum_h relu(qi[t][h] . IK[j]) * wi[t][h]   for j < n_t = past+t+1 (rows are padded to `stride`)
 // qi [T][4][128], wi [T][4], IK [ctx][128] BF16
@@ -2492,7 +2546,8 @@ inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K,
 //   - Decode/Verify (1 <= T < 16): NK=4 key-unrolled across all T rows in one launch (PR #10831 pattern + multi-row IK reuse)!
 // Both preserve the EXACT floating-point accumulation order of the original kernel (100% bit-identical).
 // ---------------------------------------------------------------------------------------------
-inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const uint16_t* IK, float* scores, size_t stride, int T, int past) {
+template <class View>
+inline void dsa_scores_impl(sycl::queue& q, const float* qi, const float* wi, View IK, float* scores, size_t stride, int T, int past) {
     const int nmax = past + T;
     if (T >= 16) {
         constexpr int BT = 16, BK = 32;
@@ -2518,7 +2573,7 @@ inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const u
                         const int kk = idx >> 7;
                         const int d = idx & 127;
                         const int gj = j_base + kk;
-                        sk[idx] = (gj < nmax) ? bf16f(IK[static_cast<size_t>(gj) * 128 + d]) : 0.f;
+                        sk[idx] = (gj < nmax) ? bf16f(IK.row(gj, 128)[d]) : 0.f;
                     }
                     sycl::group_barrier(it.get_group());
 
@@ -2591,7 +2646,7 @@ inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const u
             float keys[NK][8];
 #pragma unroll
             for (int a = 0; a < NK; ++a) {
-                const uint16_t* kr = IK + static_cast<size_t>(sycl::min(j + a, nmax - 1)) * 128;
+                const uint16_t* kr = IK.row(sycl::min(j + a, nmax - 1), 128);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) keys[a][e] = bf16f(kr[l + 16 * e]);
             }
@@ -2631,6 +2686,13 @@ inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const u
             }
         });
     });
+}
+
+inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const uint16_t* IK, float* scores, size_t stride, int T, int past) {
+    dsa_scores_impl(q, qi, wi, KvFlatView{IK}, scores, stride, T, past);
+}
+inline void dsa_scores_streamed(sycl::queue& q, const float* qi, const float* wi, KvStreamView IK, float* scores, size_t stride, int T, int past) {
+    dsa_scores_impl(q, qi, wi, IK, scores, stride, T, past);
 }
 
 struct TopkScratch {

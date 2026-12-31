@@ -79,7 +79,9 @@ test('a chat that is stopped or fails still lets go of the folder, and another f
     assert.deepEqual(B.sweep().map(d => d.path), ['b.js']);
     claims.end(one, 'chat-A'); claims.end(one, 'chat-A');   // ending twice (stop, then error) is harmless
     claims.end(two, 'chat-B');
-    assert.equal(claims.ownerOf(one, 'a.js'), null);
+    claims.begin(one, 'chat-C');
+    assert.equal(claims.overlapped(one, 'chat-C', 'a.js'), false, 'a new turn inherits no claims');
+    claims.end(one, 'chat-C');
     assert.equal(claims.overlapped(one, 'chat-A'), false);
   } finally { rmSync(one, { recursive: true, force: true }); rmSync(two, { recursive: true, force: true }); }
 });
@@ -161,14 +163,24 @@ test('two live chats in one workspace keep their messages, tool cards and saved 
   // interleave: A, B, A, B
   sa.onFrame({ type: 'start', model: 'm', contextMax: 8192, requestId: 'rA', agent: true });
   sb.onFrame({ type: 'start', model: 'm', contextMax: 8192, requestId: 'rB', agent: true });
+  const file = { type: 'deliverable', path: 'report.md', abs: '/w/report.md', added: 5 };
+  sa.onFrame(file);
+  sb.onFrame(file);
+  sa.onFrame({type: 'resync', content:'', requestId:'rA', deliverables:[file, { ...file, path:'other.md', abs:'/w/other.md' }]});
+  sa.onFrame({type:'deliverable-removed',abs:'/w/other.md'});
+  sb.onFrame({type:'deliverable-removed',abs:'/w/report.md'});
   sa.onFrame(tool('call-1', 'A-unique-1'));
   sb.onFrame(tool('call-1', 'B-unique-1'));   // the same call id in both chats: ids are only unique inside a chat
   sa.onFrame({ type: 'delta', text: 'answer A ' });
   sb.onFrame({ type: 'delta', text: 'answer B ' });
+  sa.onFrame({ type: 'stats', requestId: 'rA', elapsedMs: 480, tps: 33, source: 'stream' });
+  sb.onFrame({ type: 'stats', requestId: 'rB', elapsedMs: 590, tps: 12, source: 'stream' });
+  sa.onFrame({ type: 'stats', requestId: 'rB', elapsedMs: 710, tps: 800 }); // unrelated request
+  sa.onFrame({ type: 'done', requestId: 'rB', tokensIn: 1234, tokensOut: 5678 });
   sa.onFrame({ type: 'delta', text: 'ends A' });
   sb.onFrame({ type: 'delta', text: 'ends B' });
-  sa.onFrame({ type: 'done', tokensIn: 5, tokensOut: 5, durationMs: 10, usageSource: 'reported' });
-  sb.onFrame({ type: 'done', tokensIn: 5, tokensOut: 5, durationMs: 10, usageSource: 'reported' });
+  sa.onFrame({ type: 'done', tokensIn: 5, tokensOut: 5, durationMs: 910, tps: 27, promptTps: 290, ttftMs: 87, cachedTokens: 2, contextTokens: 8, usageSource: 'reported', finishReason: 'stop' });
+  sb.onFrame({ type: 'done', tokensIn: 5, tokensOut: 5, durationMs: 980, usageSource: 'reported', finishReason: 'aborted', cancelled: true });
   sa.release(); sb.release();
   await Promise.all([turnA, turnB]);
   await store.flushSessions();
@@ -177,6 +189,16 @@ test('two live chats in one workspace keep their messages, tool cards and saved 
   for (const e of chatStore.list().chats) saved.push(JSON.parse(await chatStore.read(e.id)).session);
   assert.equal(saved.length, 2, JSON.stringify(fakeHost.calls.map((c) => `${c.method} ${c.path}`)));
   const bodyOf = (id) => JSON.stringify(saved.find((s) => s.id === id));
+  const [aReply, bReply] = [a, b].map(chat => saved.find(s => s.id === chat.id).messages.at(-1));
+  assert.equal(saved.find(s => s.id === a.id).tokensOut, 5);
+  assert.deepEqual(aReply.deliverables.map(f => [f.path, f.added]), [['report.md', 5]]);
+  assert.deepEqual(bReply.deliverables, []);
+  assert.equal(aReply.stopped, undefined);
+  assert.equal(bReply.stopped, true);
+  assert.deepEqual(aReply.performanceSamples, [{ ms: 480, tps: 33, estimated: true }]);
+  assert.deepEqual(bReply.performanceSamples, [{ ms: 590, tps: 12, estimated: true }]);
+  assert.deepEqual([aReply.tps, aReply.tpsEstimated, aReply.promptTps, aReply.ttftMs, aReply.cachedTokens, aReply.contextUsed], [27, false, 290, 87, 2, 8]);
+  assert.deepEqual([bReply.tps, bReply.tpsEstimated, bReply.cachedTokens], [12, true, undefined]);
   assert.ok(bodyOf(a.id).includes('MARK-A') && bodyOf(a.id).includes('A-unique-1') && bodyOf(a.id).includes('ends A'));
   assert.ok(!/MARK-B|B-unique|ends B/.test(bodyOf(a.id)), 'chat A holds nothing of chat B');
   assert.ok(bodyOf(b.id).includes('MARK-B') && bodyOf(b.id).includes('B-unique-1') && bodyOf(b.id).includes('ends B'));

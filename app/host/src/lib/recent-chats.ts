@@ -4,18 +4,30 @@ import type { Session } from './types';
 const activityOf = (session: Session) => (typeof session?.updatedAt === 'string' ? session.updatedAt : '');
 
 export function recentChats(sessions: Session[], activeId?: string | null) {
-  const ordered = sessions.filter(session => session && !session.archived)
-    .sort((a, b) => activityOf(b).localeCompare(activityOf(a)));
-  const current = ordered.find(session => session.id === activeId);
-  const latest = ordered.filter(session => session.id !== current?.id).slice(0, 5);
-  const ids = new Set([...latest, ...(current ? [current] : [])].map(session => session.id));
-  // Activity order keeps number shortcuts stable when simply switching chats.
-  return ordered.filter(session => ids.has(session.id));
+  // Keep the five newest non-active chats plus the current one in activity order.
+  // Insert after equal timestamps to preserve the same stable shortcut positions.
+  const ordered: Session[] = [];
+  let hasCurrent = false;
+  for (const session of sessions) {
+    if (!session || session.archived || session.trashedAt) continue;
+    const current = session.id === activeId;
+    const date = activityOf(session);
+    let at = ordered.length;
+    while (at && activityOf(ordered[at - 1]).localeCompare(date) < 0) at--;
+    if (!current && at === ordered.length && ordered.length >= (hasCurrent ? 6 : 5)) continue;
+    ordered.splice(at, 0, session);
+    hasCurrent ||= current;
+    if (ordered.length > (hasCurrent ? 6 : 5)) {
+      ordered.splice(ordered.at(-1)?.id === activeId ? -2 : -1, 1);
+    }
+  }
+  return ordered;
 }
 
 export function recentChatDescription(session: Session) {
   const messages = Array.isArray(session?.messages) ? session.messages.filter(message => !!message && typeof message === 'object') : [];
   const message = messages.filter(message => message.role === 'user').at(-1) ?? messages.at(-1);
+  if (!message && session?.unloaded) return (session.title || '').trim();
   const text = (typeof message?.content === 'string' ? message.content : '').replace(/\s+/g, ' ').trim() || 'No messages yet';
   return text.length > 160 ? `${text.slice(0, 157).trimEnd()}…` : text;
 }

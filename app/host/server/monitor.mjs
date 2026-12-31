@@ -1,5 +1,4 @@
 /** Live monitor: one state machine for phase, throughput, memory and thermals. */
-import { variant as catalogVariant, footprint } from './catalog.mjs';
 import { detect, cachedHardware } from './hardware.mjs';
 import { readGpuTelemetry, gpuMemoryTotals } from './device-probes.mjs';
 import { createSystemSampler, stopSystemTelemetry } from './system-telemetry.mjs';
@@ -8,7 +7,6 @@ import { sensorPace, WATCH_MS } from './sensor-pace.mjs';
 import { readTemperatures, stopTemperatures } from './temperature-telemetry.mjs';
 import { addEnergy, energyWh, meteredPowerW, reportedPowerW } from './energy-meter.mjs';
 import { state as servingState } from './serving.mjs';
-import { originalDashboard } from './monitor-dashboard.mjs';
 import { get as getStore } from './store.mjs';
 import * as supervisor from './supervisor.mjs';
 import { clamp, round } from './util.mjs';
@@ -109,7 +107,6 @@ function hardwareSnapshot() {
 export function init(hub, hardware) {
   hubRef = hub;
   hwCache = hardware;
-  supervisor.init(hub);
   const total = hardware.memory.totalGb;
   state.hardware.ramTotalGb = Math.round(total);
   state.hardware.ramUsedGb = Math.round(hardware.memory.usedGb);
@@ -130,7 +127,7 @@ function approach(current, target, factor = 0.22) {
 
 function tick() {
   const now=Date.now();
-  const isLive=supervisor.status().running||!!liveProbe();
+  const isLive=!!liveProbe();
   const isWatched=now<watchedUntil;
   const hasClients=!hubRef||hubRef.size>0;
   const allowWindowsPoll=isWatched||(isLive&&hasClients);
@@ -153,33 +150,12 @@ function tick() {
   const hw = state.hardware;
   const busy = state.phase === 'generating' || state.phase === 'reading' || state.phase === 'thinking';
 
-  // Real numbers whenever a real engine is running.
-  const engine = supervisor.status();
-  const engineMetrics = engine.metrics;
   if(state.hardware.ramUsedGb > state.hardware.ramTotalGb && !memoryWarningShown){
     console.warn('Memory reading exceeded physical capacity; clamping the monitor snapshot.');
     memoryWarningShown = true;
   }
   if(state.hardware.ramUsedGb <= state.hardware.ramTotalGb) memoryWarningShown = false;
-  if (engine.running && engineMetrics.source === 'engine') {
-    state.telemetry.throughput = 'engine';
-    state.telemetry.memory = 'estimated';
-    if (state.phase === 'generating' && engineMetrics.outputTps > 0) state.target.outputTps = engineMetrics.outputTps;
-    if (engineMetrics.promptTps > 0) state.target.promptTps = engineMetrics.promptTps;
-    if (engineMetrics.kvUsage > 0) {
-      state.context.usedTokens = Math.round(engineMetrics.kvUsage * state.context.maxTokens);
-    }
-    const v = engine.modelId ? catalogVariant(engine.modelId) : null;
-    if (v) {
-      const kvUsed = (state.context.usedTokens / 1024) * (v.kvKbPerToken / 1024);
-      const estimate = footprint(v, state.context.usedTokens || 1024).weightsGb + kvUsed;
-      state.hardware.vramUsedGb = clamp(estimate, 0.2, state.hardware.vramTotalGb);
-    }
-    state.queue.running = engineMetrics.requestsProcessing || (busy ? 1 : 0);
-    state.queue.waiting = engineMetrics.requestsDeferred || 0;
-  } else {
-    state.telemetry.throughput = process.env.STRATA_REAL_ENGINE !== '1' ? 'demo' : 'none';
-  }
+  state.telemetry.throughput = process.env.STRATA_REAL_ENGINE !== '1' ? 'demo' : 'none';
 
   state.target.gpuLoad = busy ? (state.phase === 'reading' ? 88 : 82) : state.phase === 'loading' ? 64 : 3;
   hw.gpuLoad = clamp(approach(hw.gpuLoad, state.target.gpuLoad) + (Math.random() - 0.5) * 3, 1, 100);
@@ -215,7 +191,7 @@ function tick() {
     },
   ];
 
-  if (!engine.running) state.queue.running = busy ? 1 : 0;
+  state.queue.running = busy ? 1 : 0;
   state.context.pct = clamp((state.context.usedTokens / Math.max(state.context.maxTokens, 1)) * 100, 0, 100);
   if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
 }
@@ -229,7 +205,7 @@ export function snapshot() {
     memoryWarningShown = true;
   }
   if(state.hardware.ramUsedGb <= state.hardware.ramTotalGb) memoryWarningShown = false;
-  const result = {
+  return {
     phase: state.phase,
     phaseLabel: state.phaseLabel,
     variantId: state.variantId ?? getStore().loaded,
@@ -259,7 +235,6 @@ export function snapshot() {
       logCount: engine.logCount,
     },
   };
-  return engine.running&&engineMetrics.source==='engine'&&engineMetrics.dashboard?originalDashboard(engineMetrics.dashboard,cachedHardware()??hwCache,result):result;
 }
 
 export function setContextMax(max) {
@@ -272,39 +247,6 @@ export function setRecordedContext({ tokensIn, tokensOut, usageSource, requestId
   state.context.pct = available ? clamp(state.context.usedTokens / Math.max(1, state.context.maxTokens) * 100, 0, 100) : 0;
   state.contextParts = {};
   state.telemetry.context = available ? usageSource : 'unavailable';
-}
-
-/**
- * Records how full the context window is *now*.
- *
- * This used to **accumulate** — `usedTokens += tokensIn + tokensOut` — while the
- * per-part split beside it was computed as an absolute size. The two disagreed,
- * and the accumulating one is simply the wrong quantity: a context window is a
- * sliding space, so what matters is what has to fit in it at this moment, not
- * the sum of everything ever sent through it.
- *
- * The visible result was a meter that climbed past its own maximum within one
- * conversation — "40k / 32K tokens, 100%", clamped, with no way back down — on
- * the one indicator that tells a reader why a local model's answers are getting
- * worse.
- */
-export function setContext(parts) {
-  state.contextParts = {
-    system: parts.system ?? 0,
-    tools: parts.tools ?? 0,
-    messages: parts.messages ?? 0,
-  };
-  state.context.usedTokens =
-    state.contextParts.system + state.contextParts.tools + state.contextParts.messages;
-}
-
-export function resetContext() {
-  state.context.usedTokens = 0;
-  state.contextParts = { system: 0, tools: 0, messages: 0 };
-}
-
-export function setExpertCache(used, total = 64) {
-  state.expertCache = { used, total };
 }
 
 export async function setModel(id) {
@@ -323,15 +265,6 @@ export async function setModel(id) {
   state.expertCache = { used, total, source:demo?'demo':'none' };
   state.hardware.vramTotalGb = Math.round(hw.accelerator.usableVramGb);
   state.hardware.ramTotalGb = Math.round(hw.memory.totalGb);
-}
-
-export async function beginLoading(id) {
-  state.variantId = id;
-  state.phase = 'loading';
-  state.phaseLabel = 'Loading model into memory';
-  state.prompt = { done: 0, total: 0, pct: 0 };
-  state.queue.waiting = 0;
-  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
 }
 
 export function beginReading(tokens, id) {
@@ -409,8 +342,4 @@ export function record({ tokensIn, tokensOut, durationMs = 0, ttftMs = null, cac
 
 export function queueWaiting(n) {
   state.queue.waiting = n;
-}
-
-export function currentOutputTps() {
-  return state.target.outputTps;
 }

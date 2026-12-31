@@ -44,6 +44,9 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#ifndef STRATA_DS4_SYCL
+#define STRATA_DS4_SYCL 1
+#endif
 
 // CUDA qualifier macros for parsing ds4_model.cu's pred_proj_k and ds4_pcie.cuh's stream_fetch_kernel
 #define __shared__ static
@@ -89,6 +92,17 @@ inline void ds4_metal_flush() noexcept {}
 namespace strata::gpu {
 inline void* host_view(const void* p) noexcept { return const_cast<void*>(p); }
 }
+
+namespace strata::ds4::sycl_w4 {
+bool w4_prompt_moe_set_esimd(cudaStream_t s,
+                             const uint8_t* wbase, size_t stride, const size_t tr[3],
+                             int tg, int td,
+                             const int* d_bounds, int row0, int nrows, int n_exp,
+                             int T, int top_k, int D, int H, float limit,
+                             const float* x, const int* pos, const float* rw, float* acc);
+void w4_prepack_q5k_device(cudaStream_t s, const uint8_t* w, int N, int K);
+void w4_release_pack_scratch(int dev) noexcept;
+}  // namespace strata::ds4::sycl_w4
 
 // SYCL dispatch targets for the two kernels launched via strata_ds4_launch inside ds4_model.cu / ds4_pcie.cuh
 namespace strata::ds4::sycl_rt {

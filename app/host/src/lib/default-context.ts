@@ -1,3 +1,4 @@
+import type { CatalogVersion } from './native-catalog';
 import { BASE_CONTEXT, cacheGb, DENSE_GB, MTP_VRAM_GB, ownPathFits, type ContextFit } from './native-fit';
 
 /**
@@ -6,23 +7,27 @@ import { BASE_CONTEXT, cacheGb, DENSE_GB, MTP_VRAM_GB, ownPathFits, type Context
  * Terminal still uses) is not what the app opens with.
  */
 export const DEFAULT_CONTEXT = 131072;
-/** What the Models page used to open with: a saved model that holds exactly this has never had a context chosen for it. */
-export const OLD_DEFAULT_CONTEXT = 32768;
-
-/** The default among the sizes a model offers: 128K, or the largest size under it. */
 export function defaultContext(choices: readonly number[] | null | undefined): number {
   const sizes = (choices ?? []).filter(n => Number.isFinite(n) && n > 0);
   const under = sizes.filter(n => n <= DEFAULT_CONTEXT);
   return under.length ? Math.max(...under) : sizes.length ? Math.min(...sizes) : DEFAULT_CONTEXT;
 }
 
-/**
- * What a model that is already on this computer opens with: the context it was prepared with when someone chose it, else the default. A choice made
- * from this update on is saved with a marker (`chosen`), whatever its size, 32K included; only an old saved 32K without a marker (the old default) moves
- * to the new default.
- */
-export function openingContext(saved: number | null | undefined, choices: readonly number[] | null | undefined, chosen = false, oldDefaults: readonly number[] = [OLD_DEFAULT_CONTEXT]): number {
-  return saved && saved > 0 && (chosen || !oldDefaults.includes(saved)) ? saved : defaultContext(choices);
+/** New downloads use the same starting window from Chat, Discover and the
+ * guide. A family-specific placement hint can cap the default, but a general
+ * recommendation or performance warning must not silently change the window. */
+export function versionContext(version: CatalogVersion | undefined, choices?: readonly number[]) {
+  const suggested = version?.inkling?.context ?? version?.hy4?.context ?? version?.ling32?.context ?? version?.nemochonk?.context ?? version?.glimmer?.context ?? version?.dsv41?.context;
+  const normal = defaultContext(choices);
+  if (!suggested || !Number.isSafeInteger(suggested) || suggested <= 0 || suggested >= normal) return normal;
+  if (!choices?.length) return suggested;
+  const allowed = choices.filter(n => n <= suggested && n > 0);
+  return allowed.length ? Math.max(...allowed) : normal;
+}
+
+/** A prepared window stays exactly as installed. Only a new setup needs a default. */
+export function openingContext(saved: number | null | undefined, choices: readonly number[] | null | undefined): number {
+  return typeof saved === 'number' && Number.isSafeInteger(saved) && saved > 0 ? saved : defaultContext(choices);
 }
 
 /**

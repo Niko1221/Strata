@@ -1,9 +1,10 @@
 ﻿# Which model? Sizes, versions and what fits
 
 This page helps you choose a model and check that your computer can run it. It covers
-Qwen3.8-Flash-Next (and its variants), Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Tencent Hy4-Flash, and Inkling-2-Mini. For installing, see [INSTALL.md](INSTALL.md).
+Qwen4-35B-A3B, Qwen3.8-Flash-Next (and its variants), Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Tencent Hy4-Flash / Hy4.1-Flash, and Inkling-2-Mini. For installing, see [INSTALL.md](INSTALL.md).
 
 > **On this page:** [Quick start](#quick-start) · [Pick by memory](#pick-by-memory) ·
+> [Qwen4-35B-A3B](#qwen4-35b-a3b) ·
 > [Qwen3.8-Flash-Next](#qwen38-flash-next) ·
 > [Qwen3.6-35B-A3B](#qwen36-35b-a3b) · [Ornith-1.5-35B-A3B](#ornith-15-35b-a3b) ·
 > [Tencent Hy4-Flash](#tencent-hy4-flash) ·
@@ -51,6 +52,24 @@ They are estimates; a given context may still not fit.
 - **Large native MoE:** [Tencent Hy4-Flash](#tencent-hy4-flash) (64 to 128 GB of RAM or unified memory, plus Engram shard on SSD).
 
 If RAM is short, setup can read experts from the SSD instead ([below](#will-it-fit)). That works and is much slower.
+
+<a id="qwen4-35b-a3b"></a>
+
+## Qwen4-35B-A3B
+
+[Qwen4-35B-A3B](QWEN4_35B.md) runs on the unified `strata` engine (`q4_lite` package shape) on NVIDIA (CUDA), AMD (HIP),
+Intel Arc (SYCL), and Apple Silicon (Metal). It reads pictures (1,024 tokens default) and drafts with its built-in MTP block or DFlash2.
+
+**ISTA-DASLab GSQ-RCO K builds (recommended GGUF)**
+
+| Build | Shard 1 size | Fits whole in VRAM | Notes |
+| --- | ---: | --- | --- |
+| **GSQ-RCO-Q3_K_XXS** | 16.43 GB | 16–20 GB+ | smallest K build |
+| **GSQ-RCO-Q3_K** | 18.39 GB | 24 GB+ | ISTA recommended balance |
+| **GSQ-RCO-Q3_K_XL** | 20.11 GB | 24 GB+ | higher precision K build |
+| **GSQ-RCO-Q4_K_S** | 22.02 GB | 24–32 GB+ | ISTA closest to original |
+
+Strata also supports ISTA-DASLab's `GSQ-RCO-IQ2_S`, `Q2_K_XL`, `IQ3_XXS`, `IQ3_S`, the full Unsloth `UD-*` / `Q8_0` GGUF catalog, and the Strata `.strata` builds (`Compact`, `Balanced`, `Ultra`). Full guide: [QWEN4_35B.md](QWEN4_35B.md).
 
 <a id="the-versions"></a><a id="the-sizes"></a>
 
@@ -290,6 +309,8 @@ directly from the SSD.
 | **SQ-64** | 62.0 GB | 67.6 GB | 64 GB RAM + 8+ GB GPU | flagship size; also supports 4-tier SSD cold-expert streaming on smaller RAM |
 | **SQ-96** | 89.6 GB | 67.6 GB | 96 GB RAM or 128 GB unified | higher precision, closer to the full model |
 | **SQ-128** | 113.7 GB | 67.6 GB | 128 GB RAM or 128 GB unified | highest precision native build |
+
+**Hy4.1-Flash direct GGUF builds:** Strata also runs Tencent Hy4.1-Flash GGUF quantizations (`IQ2_CH`, `IQ2_AH`, `Q4_K_M`, plus Xylolabs `IQ2_M`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`) with built-in DFly2.1 drafting, automatic RAM×VRAM quant recommendations, and optional `--kv-resident` streaming on tight VRAM at 128K+.
 
 ```sh
 strata launch --family hy4-flash --model SQ-64

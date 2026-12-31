@@ -3672,16 +3672,15 @@ void q6_planar_launch(const Q6Planar& w, const Q81Block* x, float* y, dpct::queu
     const uint8_t *ql = w.ql, *qh = w.qh, *sc = w.sc;
     const sycl::half* d = w.d;
     const int n_in = w.n_in, n_out = w.n_out;
-    if constexpr (NCOLS > 1) {   // same rule as the GGUF-layout wide kernel (#2207): the multi-column kernel spills at 128 GRF on Alchemist
-        if (mmvq_large_grf(s) || (NCOLS >= 4 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage)) {
-            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_grf256, dpct_kernel_scalar<NCOLS>>>(
-                sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
-                sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
-                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
-                    native_mmvq_q6k_planar_kernel<NCOLS>(ql, qh, sc, d, x, y, n_in, n_out);
-                });
-            return;
-        }
+    // #11331: Alchemist spills at 128 GRF on Q6_K planar at 1 column too (2235 us -> 986 us at 256 GRF, bit-identical).
+    if (mmvq_large_grf(s) || (NCOLS >= 4 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage)) {
+        strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_grf256, dpct_kernel_scalar<NCOLS>>>(
+            sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
+            sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                native_mmvq_q6k_planar_kernel<NCOLS>(ql, qh, sc, d, x, y, n_in, n_out);
+            });
+        return;
     }
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar, dpct_kernel_scalar<NCOLS>>>(
         sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
@@ -3789,10 +3788,17 @@ bool q6_planar_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         launch_check();
         return true;
     }
+    const bool alchemist_wide_q6 = strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Alchemist;
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = std::min(8, ncols - c0);
         const auto* x = static_cast<const Q81Block*>(x_q8_1) + std::size_t(c0) * x_col;
         float* yy = y + std::size_t(c0) * n_out;
+        // #11331: on Alchemist, 6..8 columns spill registers in native_mmvq_q6k_planar_kernel (10-14 ms vs 1.6-2.0 ms
+        // in native_mmvq_q6k_planar_wide_kernel, bit-identical output).
+        if (alchemist_wide_q6 && nc >= 6) {
+            q6_planar_wide_launch<8>(found->second, x, yy, nc, s);
+            continue;
+        }
         switch (nc) {
             case 1: q6_planar_launch<1>(found->second, x, yy, s); break;
             case 2: q6_planar_launch<2>(found->second, x, yy, s); break;
@@ -4198,7 +4204,14 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
+#ifdef STRATA_Q4_LITE
+    // A resident Qwen4 head uses the subgroup quantizer for one
+    // 2,048-wide row. Use it for the same rows in a verify window and
+    // to match the fused QSA gate. GDN selects its quantizer separately.
+    if (!qwen4_bmg::resident() && n_total >= 4096 && strata::kqp_b70::enabled(strata::q_of(stream)->get_device()) &&
+#else
     if (n_total >= 4096 && strata::kqp_b70::enabled(strata::q_of(stream)->get_device()) &&
+#endif
         b70_esimd_quantize_q8_1(x, x_q8_1, n_total, stream)) {
         launch_check();
         return;

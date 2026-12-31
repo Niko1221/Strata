@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import codecs
+import json
 import os
 import re
 from serve.frontend import CALL_END, CALL_START, FUNC_END, FUNC_START, Event
@@ -229,7 +230,9 @@ def closest_declared(name: str, declared: list[str]) -> str | None:
 TOOL_RETRY_MIN_ROOM = 64     # (a): the retry runs only with this many output tokens left after its note
 
 
-_MARKUP_OPENER = re.compile(r"<tool_call>|<function=")
+_MARKUP_OPENER = re.compile(r"<tool_call>|<function=|\[TOOL_CALLS\]")
+_NEMO_CALL_OPEN = "[TOOL_CALLS]"
+_NEMO_ARGS_MARK = "[ARGS]"
 
 
 def _line_start(s: str, i: int) -> bool:
@@ -237,17 +240,44 @@ def _line_start(s: str, i: int) -> bool:
     return not head or head.endswith("\n")
 
 
+def _in_inline_code(s: str, i: int) -> bool:
+    """True when index `i` sits inside an inline backtick span on its line (e.g. ``Write `<tool_call>` to ...``)."""
+    line_start = s.rfind("\n", 0, i) + 1
+    return s[line_start:i].count("`") % 2 != 0
+
+
 def dead_markup_tail(text: str) -> tuple[int, str] | None:
     """The tool-call markup a reply's text ends in: (where the run of blocks at the end starts, "cut_off" | "unreadable"),
-    or None when the text does not end in one.  A block opens with `<tool_call>` (or a bare `<function=`) at a line
-    start, outside a ``` fence; "cut_off": the last block has no closer (`</tool_call>`, or `</function>` for a bare one),
-    "unreadable": it closed (the parser read it as no call).  Text after a block's closer means the reply went on: None."""
+    or None when the text does not end in one.  A block opens with `<tool_call>` (line-start or mid-line outside ``` fences
+    and inline backticks, #11596), a bare `<function=` at a line start, or NemoChonk's `[TOOL_CALLS]` (#11587), outside code;
+    "cut_off": the last block has no closer, "unreadable": it closed (the parser read it as no call).
+    Text after a block's closer means the reply went on: None."""
     s = text.rstrip()
     start, reason, end = None, None, len(s)
     while True:
         part = s[:end]
-        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _line_start(part, m.start())), default=-1)
+        iw = part.rfind(CALL_START)
+        while iw >= 0 and (s[:iw].count("```") % 2 or _in_inline_code(s, iw)):
+            iw = part.rfind(CALL_START, 0, iw)
         ib = max((m.start() for m in re.finditer(re.escape(FUNC_START), part) if _line_start(part, m.start())), default=-1)
+        inemo = part.rfind(_NEMO_CALL_OPEN)
+        while inemo >= 0 and (s[:inemo].count("```") % 2 or _in_inline_code(s, inemo)):
+            inemo = part.rfind(_NEMO_CALL_OPEN, 0, inemo)
+        if inemo > max(iw, ib):
+            body = part[inemo:]
+            if _NEMO_ARGS_MARK in body:
+                after_args = body.split(_NEMO_ARGS_MARK, 1)[1].strip()
+                # Malformed/unreadable JSON object or truncated args at tail.
+                if after_args.startswith("{"):
+                    try:
+                        _, pos = json.JSONDecoder().raw_decode(after_args)
+                        if after_args[pos:].strip():
+                            return inemo, "unreadable"
+                    except ValueError:
+                        return inemo, "unreadable" if after_args.endswith("}") else "cut_off"
+                else:
+                    return inemo, "cut_off"
+            return inemo, "cut_off"
         bare = ib > iw and (iw < 0 or CALL_END in part[iw:ib])
         i = ib if bare else iw
         if i < 0:
@@ -269,16 +299,21 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
 
 
 def markup_names(text: str) -> list[str]:
-    """The names written in `<function=NAME>` or JSON `<tool_call>` openers of a piece of text."""
+    """The names written in `<function=NAME>`, JSON `<tool_call>`, or `[TOOL_CALLS]NAME[ARGS]` openers of a piece of text."""
     out = [m.group(1).strip() for m in re.finditer(r"<function=([^<>\n]+?)>", text)]
     for m in re.finditer(r"<tool_call>\s*\{[^{}]*?\"name\"\s*:\s*\"([^\"\\\n]+)\"", text, re.S):
+        name = m.group(1).strip()
+        if name and name not in out:
+            out.append(name)
+    for m in re.finditer(r"\[TOOL_CALLS\]\s*([^\[\s]+)\s*\[ARGS\]", text):
         name = m.group(1).strip()
         if name and name not in out:
             out.append(name)
     return out
 
 
-def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None, *, form: str = "xml") -> str:
+def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None, *, form: str = "xml",
+                    hytk_suffix: str = ":opensource") -> str:
     """(a): the user-turn note the one retry reads: why the call was not run, the declared tools, the hint."""
     what = {"rejected": "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call",
             "cut_off": "it was cut off before its end",
@@ -287,10 +322,13 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
     hint = f" Did you mean `{near}`?" if near else ""
     if form == "json":
         example = f'{CALL_START}\n{{"name": "TOOL_NAME", "arguments": {{"PARAMETER_NAME": "value"}}}}\n{CALL_END}\n'
+    elif form == "nemochonk":
+        example = '[TOOL_CALLS]TOOL_NAME[ARGS]{"PARAMETER_NAME": "value"}\n'
     elif form == "inkling":
         example = 'TOOL_NAME<|content_invoke_tool_json|>{"name": "TOOL_NAME", "args": {"PARAMETER_NAME": "value"}}<|end_message|>\n'
     elif form == "hy4":
-        example = '<tool_calls:opensource><tool_call:opensource>TOOL_NAME<arg_key:opensource>PARAMETER_NAME</arg_key:opensource><arg_value:opensource>value</arg_value:opensource></tool_call:opensource></tool_calls:opensource>\n'
+        s = hytk_suffix
+        example = f'<tool_calls{s}><tool_call{s}>TOOL_NAME<arg_key{s}>PARAMETER_NAME</arg_key{s}><arg_value{s}>value</arg_value{s}></tool_call{s}></tool_calls{s}>\n'
     else:
         example = f"{CALL_START}\n{FUNC_START}TOOL_NAME>\n<parameter=PARAMETER_NAME>\nvalue\n</parameter>\n{FUNC_END}\n{CALL_END}\n"
     return (f"[Strata server] Your last reply ended with a tool call that was not run: {what}.{hint} The tools you can "
@@ -329,7 +367,13 @@ class ToolMarkupHold:
     def _opener(self, text: str) -> int:
         for m in _MARKUP_OPENER.finditer(text):
             seen = self.prev + text[:m.start()]
-            if _line_start(seen, len(seen)) and (self.fences + text[:m.start()].count("```")) % 2 == 0:
+            tok = m.group(0)
+            in_fence = (self.fences + text[:m.start()].count("```")) % 2 != 0
+            if in_fence:
+                continue
+            # #11596 / #11587: `<tool_call>` and `[TOOL_CALLS]` trigger mid-line too (outside code fences and inline backticks);
+            # bare `<function=` still requires line start to avoid matching HTML/prose.
+            if (tok in (CALL_START, _NEMO_CALL_OPEN) and not _in_inline_code(seen, len(seen))) or _line_start(seen, len(seen)):
                 return m.start()
         return -1
 
@@ -436,6 +480,27 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
         cache_n = max(cache_n, max(0, prompt_tokens - int(last["prompt_read"])))
     prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), float(last["prompt_ms"]), last.get("decode_ms")
     decoded = last.get("generated")          # explicit zero and missing native work are not the API's output count
+    extra: dict = {}
+    if last.get("drafts_offered") is not None:
+        extra["draft_n"] = int(last["drafts_offered"])
+        extra["draft_n_accepted"] = int(last["drafts_accepted"])
+    # N7: engine DONE/BDONE per-request telemetry keys (only emitted when reported by the engine)
+    if last.get("drafter") is not None:
+        extra["drafter"] = str(last["drafter"])
+    if last.get("list") is not None:
+        extra["list"] = str(last["list"])
+    if last.get("rounds") is not None:
+        extra["rounds"] = int(last["rounds"])
+    if last.get("draft_ms") is not None:
+        extra["draft_ms"] = round(float(last["draft_ms"]), 1)
+    if last.get("kv_in_vram") is not None:
+        extra["kv_in_vram"] = int(last["kv_in_vram"])
+    if last.get("copies_declined") is not None:
+        extra["copies_declined"] = int(last["copies_declined"])
+    if last.get("hit_rate") is not None:
+        extra["hit_rate"] = round(float(last["hit_rate"]), 4)
+    if last.get("cpu_experts") is not None:
+        extra["cpu_experts"] = int(last["cpu_experts"])
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
             "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
@@ -443,9 +508,7 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1) if decode_ms is not None else None,
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded and decode_ms is not None else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms and decode_ms > 0 else None,
-            # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
-            **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
-               if last.get("drafts_offered") is not None else {})}
+            **extra}
 
 
 def request_stats(segments: list[dict]) -> dict:
@@ -479,11 +542,22 @@ def request_stats(segments: list[dict]) -> dict:
     else:
         result.pop("wrapup_ms", None)
     for key in ("decode_ms", "generated", "drafts_offered", "drafts_accepted",
-                "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed"):
+                "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed",
+                "rounds", "draft_ms", "copies_declined", "cpu_experts"):
         if key in ("decode_ms", "generated") and any(segment.get(key) is None for segment in segments):
             result[key] = None
         elif any(segment.get(key) is not None for segment in segments):
             result[key] = sum(segment.get(key) or 0 for segment in segments)
+    for key in ("drafter", "list", "kv_in_vram", "hit_rate"):
+        vals = [segment[key] for segment in segments if segment.get(key) is not None]
+        if vals:
+            result[key] = vals[-1]
+    if result.get("hit_rate") is not None and result.get("lookups"):
+        try:
+            if result.get("hits") is not None and int(result["lookups"]) > 0:
+                result["hit_rate"] = round(float(result["hits"]) / float(result["lookups"]), 4)
+        except (TypeError, ValueError, ZeroDivisionError):
+            pass
     result.pop("pass_n", None)         # #7430: an internal mark, not part of the accounting other callers serialise
     return result
 

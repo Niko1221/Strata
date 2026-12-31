@@ -88,6 +88,7 @@ struct Context::Impl {
     // STRATA_METAL_KEEPALIVE_WINDOW_S (default 120) set it.
     std::atomic<double> last_commit{0.0};
     std::atomic<bool> ka_stop{false};
+    std::atomic<bool> ka_paused{false};
     std::thread ka;
     std::mutex ka_mu;    // held across in-flight keepalive command buffer (acquired before all_mu)
     std::mutex all_mu;
@@ -96,7 +97,10 @@ struct Context::Impl {
     id residency_set = nil;   // id<MTLResidencySet> when enable_residency_set() is opted in (macOS 15+)
     bool residency_dirty = false;
     static double up_s() { return (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
-    void touch() { last_commit.store(up_s(), std::memory_order_relaxed); }
+    void touch() {
+        ka_paused.store(false, std::memory_order_release);
+        last_commit.store(up_s(), std::memory_order_relaxed);
+    }
     void track(id<MTLBuffer> b) {
         if (b == nil) return;
         std::lock_guard<std::mutex> lk(all_mu);
@@ -156,11 +160,13 @@ struct Context::Impl {
             while (!ka_stop.load()) {
                 std::this_thread::sleep_for(std::chrono::microseconds((long long) (ms * 1000)));
                 if (ka_stop.load()) break;
+                if (ka_paused.load(std::memory_order_acquire)) continue;
                 const double idle = up_s() - last_commit.load(std::memory_order_relaxed);
                 if (idle * 1000.0 < ms || idle > win || under_pressure()) continue;
                 @autoreleasepool {
                     std::lock_guard<std::mutex> lk_ka(ka_mu);
                     if (ka_stop.load()) break;
+                    if (ka_paused.load(std::memory_order_acquire)) continue;
                     // a retained command buffer: a buffer freed while it is in flight stays alive until it completes
                     id<MTLCommandBuffer> cb = [qq commandBuffer];
                     id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
@@ -508,23 +514,32 @@ void Context::enable_residency_set() {
     }
 }
 Buffer Context::alloc_untracked(size_t bytes) {
+    Buffer r = try_alloc(bytes, false);
+    if (r.handle == nullptr) {
+        std::fprintf(stderr, "mtl: alloc_untracked %zu failed\n", bytes);
+        std::exit(4);
+    }
+    return r;
+}
+
+Buffer Context::try_alloc(size_t bytes, bool tracked) {
     Buffer r;
+    const size_t req = bytes == 0 ? 1 : bytes;
     @autoreleasepool {
-        const MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
-        id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:opts];
-        if (!b) {
-            std::fprintf(stderr, "mtl: alloc_untracked %zu failed\n", bytes);
-            std::exit(4);
-        }
-        std::memset([b contents], 0, bytes);
+        const MTLResourceOptions opts =
+            tracked ? MTLResourceStorageModeShared
+                    : (MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
+        id<MTLBuffer> b = [impl_->dev newBufferWithLength:req options:opts];
+        if (!b) return r;
+        std::memset([b contents], 0, req);
 #if !defined(STRATA_DS4_RUNTIME)
         impl_->track(b);
 #endif
         r.handle = (__bridge_retained void*)b;
         r.ptr = [b contents];
     }
-    allocated_ += bytes;
-    r.bytes = bytes;
+    allocated_ += req;
+    r.bytes = req;
     return r;
 }
 uint64_t Context::recommended_working_set() const { return [impl_->dev recommendedMaxWorkingSetSize]; }
@@ -658,6 +673,15 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
     }
     impl_->archs.push_back(std::move(la));
     return (int)impl_->libs.size() - 1;
+}
+
+void Context::set_keepalive_paused(bool paused) {
+    if (!impl_) return;
+    impl_->ka_paused.store(paused, std::memory_order_release);
+    if (paused) {
+        // Wait for any in-flight keep-alive command buffer to finish before the caller releases/madvises buffers.
+        std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);
+    }
 }
 
 #if defined(STRATA_DS4_RUNTIME)
@@ -1071,6 +1095,7 @@ void Context::free(Buffer& b) {
     if (b.chunks) {
         for (void* h : *b.chunks) { id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)h; impl_->untrack(x); x = nil; }
         std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);   // wait out any in-flight keepalive CB before caller munmaps backing
+        if (allocated_ >= b.bytes) allocated_ -= b.bytes;
         b = Buffer{};
         return;
     }
@@ -1079,7 +1104,10 @@ void Context::free(Buffer& b) {
         id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
         if (tracked) impl_->untrack(x);   // (a view onto part of an allocation is not the allocation's own entry)
         x = nil;
-        if (tracked) std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);
+        if (tracked) {
+            std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);
+            if (allocated_ >= b.bytes) allocated_ -= b.bytes;
+        }
     }
     b = Buffer{};
 }

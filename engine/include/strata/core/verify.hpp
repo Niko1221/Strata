@@ -55,6 +55,7 @@
 
 namespace strata::cuda_provider { struct WindowPlan; class DeviceProviders; class Provider; }
 
+namespace strata::execution { struct CompiledEngine; }
 namespace strata::core {
 
 class PeerExperts;
@@ -116,6 +117,8 @@ public:
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     void bind_providers(const cuda_provider::DeviceProviders& providers) { providers_ = &providers; }
 #endif
+    void bind_compiled_engine(const execution::CompiledEngine* engine) noexcept { compiled_engine_ = engine; }
+    const execution::CompiledEngine* compiled_engine() const noexcept { return compiled_engine_; }
     Verifier() = default;
     explicit Verifier(const execution::RuntimePolicy& policy):selector_op_(policy.selector){}
     ~Verifier();
@@ -189,7 +192,7 @@ public:
     /// Row t of the last window (a batch window: each slot's own rows) held a non-finite logit.
     bool nonfinite_in(int t) const {
         if (next_ != nullptr && !last_stage()) return next_->nonfinite_in(t);
-        return t >= 0 && t < 32 && ((nf_mask_ >> t) & 1u) != 0;
+        return t >= 0 && t < strata::kernels::kVerifyMaxT && nf_rows_[t] != 0;
     }
     static bool nan_guard_on();
     /// The most tokens one window holds (`init`'s `max_t`; 0 before it).
@@ -636,6 +639,10 @@ public:
     std::string profile_by_t_report();
     /// STRATA_ROUTE_STATS=1: per window size, the routed experts per layer: distinct, and new per row (not in the rows before it). Resets.
     std::string route_stats_report();
+#if defined(STRATA_Q4_LITE)
+    /// Re-upload device slot offsets and invalidate captured graphs after BankedSlabs shrink/grow changes slab pointers.
+    void refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots);
+#endif
 
 private:
     const GreenPartition* green_ = nullptr;
@@ -912,6 +919,7 @@ private:
 #else
     bool record_window(int T, cudaStream_t cs, std::string& err);
 #endif
+    const execution::CompiledEngine* compiled_engine_ = nullptr;
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -1030,11 +1038,16 @@ private:
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
+#ifdef STRATA_Q4_LITE
+    // F3: shared per-device zero-copy mapped null-expert counter (O(1) post-sync check, 0 CUDA calls)
+    volatile uint32_t* h_null_hits_ = nullptr;
+    bool check_null_expert_hits(int T, int64_t pos0, std::string& err);
+#endif
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
-    int nf_row_ = -1;                     ///< nonfinite_row()
-    int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
-    uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
-    void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
+    int nf_row_ = -1;                                          ///< nonfinite_row()
+    int64_t nf_pos_ = -1;                                      ///< nonfinite_pos()
+    uint8_t nf_rows_[strata::kernels::kVerifyMaxT] = {};       ///< nonfinite_in(): 1 per row (A20, supports >32 rows)
+    void note_nonfinite(int T, const int64_t* pos_b);          ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k

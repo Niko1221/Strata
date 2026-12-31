@@ -40,7 +40,7 @@ struct VitCfg {
     int hidden = 1152, heads = 16, ffn = 4304, layers = 27, patch = 16, merge = 2, out_hidden = 3072, pos_edge = 128;
     float eps = 1e-5f;
     int image_token = 120120, start_token = 120118, end_token = 120119, newline_token = 120121;
-    int64_t min_pixels = 4096, max_pixels = 4194304;  // processor_config.json of tencent/Hy4-flash (an engine-side cap may lower max_pixels)
+    int64_t min_pixels = 4096, max_pixels = 1048576;   // A12: sensible 1 MP default cap (user --image-max-pixels overrides up to 4194304+)
     bool gelu_tanh_ffn = true;                         // bias_activation_fusion: the encoder FFN uses the tanh GELU; the projector's GELU is the exact (erf) one
 };
 
@@ -72,6 +72,10 @@ struct VisionShardInfo {
     bool is_gguf = false;
     bool pos_has_cls = true;  // true for legacy .strata (16385 rows), false for mmproj GGUF (16384 rows, CLS dropped)
     std::string path;
+    const VitTensor* find(const std::string& n) const {
+        auto it = T.find(n);
+        return (it == T.end()) ? nullptr : &it->second;
+    }
     const VitTensor& get(const std::string& n) const {
         auto it = T.find(n);
         if (it == T.end()) {
@@ -152,7 +156,7 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
         for (const auto& t : doc.tensors) {
             const std::string nm = map_mmproj_gguf_name(t.name);
             if (nm.empty()) continue;
-            if (t.gtype != 0 && t.gtype != 1 && t.gtype != 30) {
+            if (t.gtype != 0 && t.gtype != 1 && t.gtype != 8 && t.gtype != 30) {
                 err = "unsupported mmproj tensor dtype " + std::to_string(t.gtype) + " for " + t.name;
                 return false;
             }
@@ -165,6 +169,10 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
             for (int d = (int)t.ndim - 1; d >= 0; --d) {
                 vt.shape.push_back((int64_t)t.dims[d]);
                 ne *= t.dims[d];
+            }
+            if (t.gtype == 8 && (is_1d || (ne % 32ull) != 0ull)) {
+                err = "unsupported Q8_0 mmproj tensor shape for " + t.name;
+                return false;
             }
             if (nm == "vit.embeddings.position_embedding.weight" && !vt.shape.empty()) {
                 vi.pos_has_cls = (vt.shape[0] == (int64_t)c.pos_edge * c.pos_edge + 1);
@@ -180,13 +188,36 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
         vi.sec1_off = doc.data_start;
         vi.sec1_len = packed_off;
         vi.path = path;
-        const char* need[] = {"vit.embeddings.patch_embedding.weight", "vit.embeddings.position_embedding.weight", "vit.perceive.norm.weight", "vit.perceive.proj.0.weight",
-                              "vit.perceive.proj.2.weight", "vit.perceive.image_newline", "vit.layers.26.mlp.dense_4h_to_h.weight"};
-        for (const char* n : need)
-            if (!vi.T.count(n)) {
-                err = std::string("mmproj GGUF lacks ") + n;
+        auto chk_tensor = [&](const std::string& n) -> bool {
+            auto it = vi.T.find(n);
+            if (it == vi.T.end()) { err = "mmproj GGUF lacks " + n; return false; }
+            if (it->second.off + it->second.bytes > vi.sec1_len) {
+                err = "mmproj GGUF tensor out of bounds: " + n;
                 return false;
             }
+            return true;
+        };
+        const char* base_need[] = {
+            "vit.embeddings.patch_embedding.weight", "vit.embeddings.patch_embedding.bias",
+            "vit.embeddings.position_embedding.weight", "vit.perceive.norm.weight",
+            "vit.perceive.proj.0.weight", "vit.perceive.proj.0.bias",
+            "vit.perceive.proj.2.weight", "vit.perceive.proj.2.bias", "vit.perceive.image_newline"
+        };
+        for (const char* n : base_need) if (!chk_tensor(n)) return false;
+        const char* l_sfx[] = {
+            "input_layernorm.weight", "input_layernorm.bias",
+            "post_attention_layernorm.weight", "post_attention_layernorm.bias",
+            "self_attn.q_proj.weight", "self_attn.q_proj.bias",
+            "self_attn.k_proj.weight", "self_attn.k_proj.bias",
+            "self_attn.v_proj.weight", "self_attn.v_proj.bias",
+            "self_attn.o_proj.weight", "self_attn.o_proj.bias",
+            "mlp.dense_h_to_4h.weight", "mlp.dense_h_to_4h.bias",
+            "mlp.dense_4h_to_h.weight", "mlp.dense_4h_to_h.bias"
+        };
+        for (int il = 0; il < c.layers; ++il) {
+            const std::string p = "vit.layers." + std::to_string(il) + ".";
+            for (const char* sfx : l_sfx) if (!chk_tensor(p + sfx)) return false;
+        }
         return true;
     }
     strata::artifact::StrataFileReader rd;
@@ -238,14 +269,60 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
     vi.is_gguf = false;
     vi.pos_has_cls = true;
     vi.path = path;
-    // sanity: the tensors every layer needs
-    const char* need[] = {"vit.embeddings.patch_embedding.weight", "vit.embeddings.position_embedding.weight", "vit.perceive.norm.weight", "vit.perceive.proj.0.weight",
-                          "vit.perceive.proj.2.weight", "vit.perceive.image_newline", "vit.layers.26.mlp.dense_4h_to_h.weight"};
-    for (const char* n : need)
-        if (!vi.T.count(n)) {
-            err = std::string("vision shard lacks ") + n;
+    // HY-04: validate file bounds and ALL required Vision tensors upfront so old/truncated .strata shards fail cleanly instead of exit(2)!
+    uint64_t fsize = 0;
+    {
+        FILE* ff = fopen(path.c_str(), "rb");
+        if (!ff) { err = "cannot open vision shard: " + path; return false; }
+#ifdef _WIN32
+        _fseeki64(ff, 0, SEEK_END);
+        const __int64 endp = _ftelli64(ff);
+#else
+        fseeko(ff, 0, SEEK_END);
+        const off_t endp = ftello(ff);
+#endif
+        fclose(ff);
+        if (endp <= 0) { err = "empty or unreadable vision shard: " + path; return false; }
+        fsize = (uint64_t)endp;
+    }
+    if (vi.sec1_len == 0 || vi.sec1_off > fsize || vi.sec1_len > fsize - vi.sec1_off) {
+        err = "vision shard section 1 exceeds file size (truncated or incompatible .strata file)";
+        return false;
+    }
+    if (vi.c.layers <= 0 || vi.c.layers > 128 || vi.c.hidden <= 0 || vi.c.heads <= 0 || vi.c.pos_edge <= 0) {
+        err = "invalid vision shard dimensions";
+        return false;
+    }
+    auto chk_strata_tensor = [&](const std::string& n) -> bool {
+        auto it = vi.T.find(n);
+        if (it == vi.T.end()) { err = "vision shard lacks " + n + " (old or incompatible .strata Vision file)"; return false; }
+        if (it->second.off > vi.sec1_len || it->second.bytes > vi.sec1_len - it->second.off) {
+            err = "vision shard tensor out of bounds: " + n;
             return false;
         }
+        return true;
+    };
+    const char* base_need[] = {
+        "vit.embeddings.patch_embedding.weight", "vit.embeddings.patch_embedding.bias",
+        "vit.embeddings.position_embedding.weight", "vit.perceive.norm.weight",
+        "vit.perceive.proj.0.weight", "vit.perceive.proj.0.bias",
+        "vit.perceive.proj.2.weight", "vit.perceive.proj.2.bias", "vit.perceive.image_newline"
+    };
+    for (const char* n : base_need) if (!chk_strata_tensor(n)) return false;
+    const char* l_sfx[] = {
+        "input_layernorm.weight", "input_layernorm.bias",
+        "post_attention_layernorm.weight", "post_attention_layernorm.bias",
+        "self_attn.q_proj.weight", "self_attn.q_proj.bias",
+        "self_attn.k_proj.weight", "self_attn.k_proj.bias",
+        "self_attn.v_proj.weight", "self_attn.v_proj.bias",
+        "self_attn.o_proj.weight", "self_attn.o_proj.bias",
+        "mlp.dense_h_to_4h.weight", "mlp.dense_h_to_4h.bias",
+        "mlp.dense_4h_to_h.weight", "mlp.dense_4h_to_h.bias"
+    };
+    for (int il = 0; il < vi.c.layers; ++il) {
+        const std::string p = "vit.layers." + std::to_string(il) + ".";
+        for (const char* sfx : l_sfx) if (!chk_strata_tensor(p + sfx)) return false;
+    }
     return true;
 }
 

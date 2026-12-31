@@ -13,9 +13,11 @@ import { componentsDirectory } from './control-runtime.mjs';
 
 export const DEFAULT_PORT = 47831;
 export const LANGUAGES = ['en', 'zh', 'ja', 'de', 'fr', 'es', 'ru', 'pt', 'ko', 'he'];
-export const DEFAULTS = Object.freeze({ port: 0, tray: false, language: 'en' });
+export const WINDOW_DRAWING_MODES = ['auto', 'gpu', 'cpu'];
+export const DEFAULTS = Object.freeze({ port: 0, tray: false, language: 'en', windowDrawing: 'auto' });
 
 export const validPort = value => Number.isInteger(value) && value >= 1024 && value <= 65535;
+export const validWindowDrawing = value => typeof value === 'string' && WINDOW_DRAWING_MODES.includes(value);
 
 export function shellPrefsFile({ env = process.env } = {}) {
   return join(dirname(componentsDirectory({ env })), 'shell-prefs.json');
@@ -27,8 +29,12 @@ export function cleanPrefs(raw) {
   return {
     port: validPort(value.port) ? value.port : 0,
     tray: value.tray === true,
+    ...(typeof value.minimize === 'boolean' ? { minimize: value.minimize } : {}),
     language: LANGUAGES.includes(value.language) ? value.language : 'en',
+    windowDrawing: validWindowDrawing(value.windowDrawing) ? value.windowDrawing : 'auto',
+    ...(value.windowDrawingFallback === true ? { windowDrawingFallback: true } : {}),
     ...(typeof value.autoStart === 'boolean' ? { autoStart: value.autoStart } : {}),
+    ...(typeof value.startMinimized === 'boolean' ? { startMinimized: value.startMinimized } : {}),
   };
 }
 
@@ -36,12 +42,16 @@ export function readShellPrefs(file = shellPrefsFile()) {
   try { return cleanPrefs(JSON.parse(readFileSync(file, 'utf8').replace(/^﻿/, ''))); } catch { return { ...DEFAULTS }; }
 }
 
-/** Merge a change into the file. Throws a plain sentence for a port that cannot be used. */
+/** Merge a change into the file. Throws a plain sentence for a port or windowDrawing value that cannot be used. */
 export function writeShellPrefs(patch, file = shellPrefsFile()) {
   let hasAutoStart = false;
+  let hasStartMinimized = false;
+  let hasWindowDrawing = false;
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
     hasAutoStart = !!(parsed && typeof parsed === 'object' && 'autoStart' in parsed);
+    hasStartMinimized = !!(parsed && typeof parsed === 'object' && 'startMinimized' in parsed);
+    hasWindowDrawing = !!(parsed && typeof parsed === 'object' && 'windowDrawing' in parsed);
   } catch { /* first write */ }
   const next = readShellPrefs(file);
   if (patch && 'port' in patch) {
@@ -49,16 +59,39 @@ export function writeShellPrefs(patch, file = shellPrefsFile()) {
     if (wanted !== 0 && !validPort(wanted)) throw new Error('Choose a port between 1024 and 65535, or leave it empty to let Strata choose.');
     next.port = wanted;
   }
+  if (patch && 'minimize' in patch) next.minimize = patch.minimize === true;
   if (patch && 'tray' in patch) next.tray = patch.tray === true;
   if (patch && 'language' in patch && LANGUAGES.includes(patch.language)) next.language = patch.language;
+  if (patch && 'windowDrawing' in patch) {
+    const mode = String(patch.windowDrawing ?? '').trim().toLowerCase();
+    if (!validWindowDrawing(mode)) throw new Error('Choose Automatic, Graphics card, or Processor for Window drawing.');
+    next.windowDrawing = mode;
+    if (patch.windowDrawingFallback !== true) delete next.windowDrawingFallback;
+  }
+  if (patch && 'windowDrawingFallback' in patch) {
+    if (patch.windowDrawingFallback === true) next.windowDrawingFallback = true;
+    else delete next.windowDrawingFallback;
+  }
   if (patch && 'autoStart' in patch) next.autoStart = patch.autoStart === true;
+  if (patch && 'startMinimized' in patch) next.startMinimized = patch.startMinimized === true;
   const keepAutoStart = next.autoStart || ('autoStart' in (patch ?? {})) || hasAutoStart;
-  const disk = { port: next.port, tray: next.tray, language: next.language, ...(keepAutoStart ? { autoStart: next.autoStart === true } : {}) };
+  const keepStartMinimized = next.startMinimized || ('startMinimized' in (patch ?? {})) || hasStartMinimized;
+  const keepWindowDrawing = next.windowDrawing !== 'auto' || ('windowDrawing' in (patch ?? {})) || hasWindowDrawing;
+  const disk = {
+    port: next.port,
+    tray: next.tray,
+    ...(typeof next.minimize === 'boolean' ? { minimize: next.minimize } : {}),
+    language: next.language,
+    ...(keepWindowDrawing ? { windowDrawing: next.windowDrawing } : {}),
+    ...(next.windowDrawingFallback === true ? { windowDrawingFallback: true } : {}),
+    ...(keepAutoStart ? { autoStart: next.autoStart === true } : {}),
+    ...(keepStartMinimized ? { startMinimized: next.startMinimized === true } : {}),
+  };
   mkdirSync(dirname(file), { recursive: true });
   const temporary = `${file}.${process.pid}.tmp`;
   writeFileSync(temporary, JSON.stringify(disk, null, 2) + '\n');
   renameSync(temporary, file);
-  return disk;
+  return { ...disk, windowDrawing: next.windowDrawing };
 }
 
 /**

@@ -5,11 +5,13 @@ import { build } from 'esbuild';
 import { createRequire } from 'node:module';
 const { outputFiles } = await build({ entryPoints: [fileURLToPath(new URL('../src/lib/commands.ts',import.meta.url))], bundle: true, write: false, platform: 'node', format: 'cjs', plugins: [{ name: 'test-store', setup(build) { build.onResolve({ filter: /^\.\/store$/ }, () => ({ path: 'store', namespace: 'test-store' })); build.onLoad({ filter: /.*/, namespace: 'test-store' }, () => ({ contents: `
 export const getState = () => testStore.state;
+export const resumeNewDraft = source => source === "command" && testStore.state.hasDraft;
+export const openModelHelp = open => testStore.calls.push(['help',open]);
 export const selectSession = id => { testStore.state.activeSession = id; testStore.calls.push(['select',id]); };
 export const go = (...args) => testStore.calls.push(['go',...args]);
-export const exportConversation=()=>{},newSession=()=>({id:'new'}),pushToast=()=>{},restartEngine=()=>{},setFocus=()=>{},setNavOpen=()=>{},setPalette=()=>{},setShortcuts=()=>{},setTheme=()=>{},toggleFocus=()=>{},toggleRail=()=>{},unloadModel=()=>{};`, loader: 'js' })); } }] });
+export const exportConversation=()=>{},newSession=()=>({id:'new'}),pushToast=()=>{},setFocus=()=>{},setNavOpen=()=>{},setPalette=()=>{},setShortcuts=()=>{},setSettingsSection=()=>{},toggleFocus=()=>{},toggleRail=()=>{},unloadChatModel=()=>{};`, loader: 'js' })); } }] });
 function harness(overrides={}) {
-  const testStore={state:{theme:'light',sessions:Array.from({length:8},(_,i)=>({id:String(i),title:'Chat '+i,updatedAt:`2026-10-${String(10-i).padStart(2,'0')}`})),activeSession:'7'},calls:[]};
+  const testStore={state:{theme:'light',sessions:Array.from({length:8},(_,i)=>({id:String(i),messages:[],title:'Chat '+i,updatedAt:`2026-10-${String(10-i).padStart(2,'0')}`})),activeSession:'7'},calls:[]};
   const module={exports:{}};
   new Function('require','module','exports','testStore','localStorage','navigator','window',outputFiles[0].text)(createRequire(import.meta.url),module,module.exports,testStore,{getItem:()=>JSON.stringify(overrides)},{platform:'MacIntel'},{location:{hash:'#/chat/7'}});
   const press=(key, extra={})=> {const event={key,code:'',metaKey:true,ctrlKey:false,altKey:false,shiftKey:false,target:{matches:()=>false},preventDefault(){this.prevented=true;},...extra};module.exports.handleAppShortcut(event);return event;};
@@ -31,4 +33,22 @@ test('saved custom shortcuts dispatch after reload and recording suppresses app 
   const h=harness({'go:chat':{key:'c',mod:true,alt:false,shift:true}});
   h.press('C',{shiftKey:true});assert.deepEqual(h.testStore.calls,[['go','chat']]);
   h.testStore.state.shortcutsOpen=true;h.testStore.calls=[];h.press('1');assert.deepEqual(h.testStore.calls,[]);
+});
+
+test('model help and its legacy shortcut open the same sheet without changing the active chat',()=>{
+  const h=harness();
+  for(const name of ['/model-help','/setup']) h.getSlashCommands().find(c=>c.label===name).run();
+  assert.deepEqual(h.testStore.calls,[['help',true],['help',true]]);
+  assert.equal(h.testStore.state.activeSession,'7');
+});
+
+test('New chat first returns to the workspace draft when one is available',()=>{
+  const h=harness();
+  h.testStore.state.hasDraft=true;
+  assert.equal(h.press('n').prevented,true);
+  assert.deepEqual(h.testStore.calls,[['go','chat',undefined]]);
+  h.testStore.calls=[];
+  h.testStore.state.hasDraft=false;
+  h.press('n',{metaKey:false,ctrlKey:true});
+  assert.deepEqual(h.testStore.calls,[['go','chat','new']]);
 });

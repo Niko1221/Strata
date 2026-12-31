@@ -2,10 +2,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { transform } from 'esbuild';
+import { loadGpuLib } from './helpers/load-gpu-lib.mjs';
 
-const { code } = await transform(await readFile(new URL('../src/lib/native-fit.ts', import.meta.url), 'utf8'), { loader: 'ts', format: 'esm' });
-const { versionGroups, versionFit, recommendedVersions, PICK_NOTE } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+const { versionGroups, versionFit, recommendedVersions, PICK_NOTE } = await loadGpuLib('native-fit');
 const source = await readFile(new URL('../src/components/VersionPicker.tsx', import.meta.url), 'utf8');
 
 const v = (sourceFamily, model, download_gb, extra = {}) => ({ id: sourceFamily === 'qwen' ? model.toLowerCase() : `${sourceFamily}-${model.toLowerCase()}`, sourceFamily, model, download_gb, memory_gb: download_gb * 0.62, ...extra });
@@ -22,7 +21,7 @@ test('top: the recommendation and the downloaded versions; below: all the others
   assert.deepEqual(more.map(x => x.download_gb), [...more.map(x => x.download_gb)].sort((a, b) => a - b), 'the others by size');
 });
 
-test('IQ3_S downloaded and recommended: it is at the top once, with the Downloaded tag only, and nowhere else', () => {
+test('IQ3_S downloaded and recommended: it is at the top once, with its readiness and goal shown together', async () => {
   const pick = { family: 'qwen', model: 'IQ3_S', why: '64 GB tier' };
   const recommended = recommendedVersions(qwen38, pick);
   assert.equal(recommended[0].v.id, 'iq3_s', 'the pick for this PC comes first');
@@ -30,10 +29,11 @@ test('IQ3_S downloaded and recommended: it is at the top once, with the Download
   const { top, more } = versionGroups(qwen38, new Set(), new Set(['iq3_s']), recommended.map(r => r.v.id));
   assert.equal(top[0].id, 'iq3_s');
   assert.equal([...top, ...more].filter(x => x.id === 'iq3_s').length, 1);
-  // GUI-FB3 item 1: the dropdown carries no "Recommended" tag or badge (the owner, 11-02); the order and the "Downloaded" tag stay
-  assert.doesNotMatch(source, /tr\("Recommended"\)/);
-  assert.doesNotMatch(source, /version-tag--pick/);
-  assert.match(source, /tr\(have \? <span className="version-tag version-tag--have">\{tr\("Downloaded"\)\}<\/span> : null\)/);        // the Downloaded tag is for a downloaded version only (0.2.23: a quant that is no longer offered gets its own tag beside it)
+  const { quantShortlist } = await loadGpuLib('quant-picker');
+  const rows = qwen38.map(v => ({ v, ready: v.id === 'iq3_s', goal: v.id === 'iq3_s' ? 'system' : undefined }));
+  const shortlist = quantShortlist(rows, 'iq3_s');
+  assert.deepEqual(shortlist.map(r => [r.v.id, r.ready]), [['iq3_s', true]]);
+  assert.match(source, /version-rank-badge/);
 });
 
 test('the recommended versions from us come first, in order, then the downloaded ones, then the rest', () => {
@@ -58,17 +58,16 @@ test('no downloads and no pick: everything is in the one list below, and the fir
   assert.ok(!more.some(x => x.id === 'iq3_s' || x.id === 'gyro-gyro-s'));
 });
 
-test("the list writes Fits nowhere; only 'may run slower' is a word", () => {
+test("the list uses single-line Discover fit bands (Fits / Likely to fit / May run slower)", () => {
   const big = { id: 'x', download_gb: 111, memory_gb: 78 }, small = { id: 'y', download_gb: 66, memory_gb: 35 };
   assert.equal(versionFit(small, { ram_gb: 128, vram_gb: 24 }), 'fits');
   assert.equal(versionFit(big, { ram_gb: 64, vram_gb: 12 }), 'ssd', 'part of the experts read from the SSD');
   assert.equal(versionFit(small, null), 'unknown', 'no hardware figures: no claim');
-  assert.ok(!/'Fits'|"Fits"|Fits with SSD streaming/.test(source), 'no Fits word in the picker');
-  assert.match(source, /state === 'ssd' \? <span className="version-row__fit"/, 'a version that fits has no fit line at all');
-  assert.ok(!/Doesn't fit|Uses SSD/.test(source), "no Doesn't fit and no SSD figure any more");
-  assert.match(source, /'may run slower'/);
-  assert.ok(!/SSD streaming/.test(source), 'the old words are gone');
-  assert.ok(!/nativeVersionLabel|plainLabel/.test(source), 'no Fastest, Compact, High quality words');
+  assert.match(source, /'Fits'/);
+  assert.match(source, /'Likely to fit'/);
+  assert.match(source, /'May run slower'/);
+  assert.doesNotMatch(source, /Fits with SSD streaming/);
+  assert.doesNotMatch(source, /Compact · fastest|High accuracy|Maximum detail/);
 });
 
 test("one rule (owner 2026-11-08): the weight files without the lookup table against RAM + VRAM, nothing taken off", () => {
@@ -102,12 +101,35 @@ test('the size is the files without the lookup table (fit_gb): UD-IQ4_XS-v31 is 
 
 test("the list is for one base model: the page passes only the chosen model's versions", async () => {
   const screen = await readFile(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /<VersionPicker [^>]*versions=\{selectedFamily\?\.sizes \?\? \[\]\}/);
+  assert.match(screen, /const allFamilyVersions = selectedFamily\?\.sizes \?\? \[\];/);
+  assert.match(screen, /<VersionPicker [^>]*versions=\{pickerVersions\} fullVersions=\{allFamilyVersions\}/);
   assert.ok(!/models=\{families\}/.test(screen));
 });
 
-test('the picker has no maker groups, and the technical lines sit behind Show details', () => {
-  assert.ok(!/VERSION_GROUPS|groupOpen|version-group/.test(source), 'no Swift / GSQ-RCO / Unsloth group headings');
-  assert.ok(!/\(GSQ-RCO\)/.test(source), 'the maker is not part of the main name');
-  assert.match(source, /details \? <span className="version-row__tech">/, 'maker, RAM + VRAM and the SSD figure are shown only with details on');
+test('family groups conserve IDs, keep each goal unique and lead with the ready selection', async () => {
+  const { groupedVersions, quantShortlist } = await loadGpuLib('quant-picker');
+  const rows = qwen38.map(v => ({v, ready: v.id === 'q2_0', goal: {iq3_s:'system',q2_0:'speed','unsloth-ud-q4_k_xl':'quality'}[v.id]}));
+  const groups = groupedVersions(rows, []);
+  assert.deepEqual(groups.map(([name]) => name), ['GSQ-RCO','Unsloth','Swift 1.5','Gyro','Coder']);
+  assert.deepEqual(groups.flatMap(([,rs]) => rs.map(r => r.v.id)).sort(), ids(qwen38).sort());
+  assert.deepEqual(quantShortlist(rows, 'q2_0').map(r => r.v.id), ['q2_0','iq3_s','unsloth-ud-q4_k_xl']);
+  rows[0].reason = 'Blocked';
+  assert.deepEqual(quantShortlist(rows, 'q2_0').map(r => r.v.id), ['iq3_s','unsloth-ud-q4_k_xl']);
+  assert.match(source, /expanded && <span className="version-row__tech">/);
+});
+
+test('matching preserves publisher, exact revisions, build IDs and literal query text', async () => {
+  const { groupedVersions, quantCode, versionName, quantAttribution, matchRanges } = await loadGpuLib('quant-picker');
+  const { modelTerms, versionKey, matchesModel } = await loadGpuLib('model-search');
+  const versions = ['UD-IQ4_XS','UD-IQ4_XS-v31','UD-Q4_K_XL'].map(model => v('unsloth', model, 90));
+  const words = modelTerms('unsloth Ｑ４');
+  assert.equal(groupedVersions(versions.map(v => ({v})),words)[0][1][0].v.model,'UD-Q4_K_XL');
+  assert.deepEqual(versions.filter(x => matchesModel(versionKey(x, versionName(x)),modelTerms('ud iq4 xs v31'))), [versions[1]]);
+  assert.equal(versionName(versions[1]),'Unsloth · UD-IQ4_XS-v31');
+  assert.deepEqual(matchRanges('UD-IQ4_XS-v31', ['iq4xs','v31']), [[3,9],[10,13]]);
+  const variant = v('qwen4-35b-a3b', 'UkisAI-GSQ-RCO-IQ3_S', 20);
+  assert.equal(quantCode(variant), 'IQ3_S');
+  assert.equal(quantAttribution(variant), 'UkisAI · Swift');
+  assert.equal(matchesModel(versionKey(variant, ''), modelTerms('ukisai gsq iq3s')), true);
+  assert.equal(matchesModel(versionKey(variant, ''), modelTerms('[<script>]')), false);
 });

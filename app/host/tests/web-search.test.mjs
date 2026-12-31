@@ -3,8 +3,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createDuckDuckGoSearch, BLOCKED_MESSAGE, LIMITED_SENTENCE, UNREACHABLE_MESSAGE } from '../server/web-search-ddg.mjs';
+import { createDuckDuckGoSearch, blockedMessage, UNREACHABLE_MESSAGE } from '../server/web-search-ddg.mjs';
 import { bingTarget, parseBingResults, bingLooksBlocked } from '../server/web-search-bing.mjs';
+import { apply as applySearch } from '../server/agent/plugins/strata-search.mjs';
 
 const BING = readFileSync(new URL('./fixtures/bing-results.html', import.meta.url), 'utf8');
 const DDG = `<div class="result"><h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fddg.example%2Fa">DDG one</a></h2>
@@ -29,6 +30,54 @@ function world(script, { random = () => 0.5 } = {}) {
 }
 const page = (body, status = 200, headers = {}) => new Response(body, { status, headers });
 const duck = url => /duckduckgo\.com/.test(url);
+
+/** The person's own service answers with `own`, the pages of the free search with `free`. A minute lasts a second here. */
+const real = globalThis.fetch, clock = AbortSignal.timeout;
+async function keyed(t, own, free, signal) {
+  t.after(() => { globalThis.fetch = real; AbortSignal.timeout = clock; delete process.env.STRATA_TEST_KEY; });
+  AbortSignal.timeout = ms => clock.call(AbortSignal, ms / 60); globalThis.fetch = async (url, init) => (/exa\.ai/.test(url) ? own(init) : free());
+  let provider; process.env.STRATA_TEST_KEY = 'k'; applySearch({ web: { registerSearchProvider: p => { provider = p; } } }, { provider: 'exa', keyEnv: 'STRATA_TEST_KEY' });
+  return Promise.race([provider.search({ query: 'heat' }, signal ?? new AbortController().signal).catch(e => e), new Promise(r => setTimeout(r, 4000, 'still open'))]);
+}
+const silent = () => new Response(new ReadableStream({ start: c => c.enqueue(new TextEncoder().encode('{"results":[')) }));
+
+test('an own search service that says nothing, or stops after its headers, gives way to the free search; Stop ends it at once', async t => {
+  for (const own of [init => new Promise((_, no) => init.signal?.addEventListener('abort', () => no(init.signal.reason))), silent]) {
+    const found = await keyed(t, own, () => page(DDG));
+    assert.equal(found.sources?.length, 2, String(found)); assert.match(found.content, /Exa could not be used: Exa did not answer within 30 seconds\. These results come from the free search/);
+  }
+  const stop = new AbortController(); setTimeout(() => stop.abort(), 50); assert.equal((await keyed(t, silent, () => page(DDG), stop.signal)).code, 'WEB_ABORTED');
+  const later = new AbortController(), e = await keyed(t, () => page('{}', 402), () => { later.abort(); throw later.signal.reason; }, later.signal);
+  assert.deepEqual([e.code, e.message], ['WEB_ABORTED', 'The search was cancelled.'], 'Stop during the free search is a stop, not a refusal of both');
+});
+
+test('the service of the person\'s own key refuses: the free search answers and says so, and the service is left alone for a while', async t => {
+  const before = globalThis.fetch; t.after(() => { globalThis.fetch = before; delete process.env.STRATA_TEST_SEARCH_KEY; });
+  process.env.STRATA_TEST_SEARCH_KEY = 'k';
+  for (const [service, name, status] of [['exa', 'Exa', 402], ['exa', 'Exa', 401], ['perplexity', 'Perplexity', 429]]) {
+    const asked = []; let provider;
+    globalThis.fetch = async url => { asked.push(new URL(String(url)).host); return duck(String(url)) ? page(DDG) : page('{"error":"no credit"}', status); };
+    applySearch({ web: { registerSearchProvider: p => { provider = p; } } }, { provider: service, keyEnv: 'STRATA_TEST_SEARCH_KEY' });
+    const found = await provider.search({ query: 'strata' });
+    assert.deepEqual(found.sources.map(s => s.url), ['https://ddg.example/a', 'https://ddg.example/b'], `${service} ${status}`);
+    assert.match(found.content, new RegExp(`^\\(${name} could not be used: .*These results come from the free search\\.\\)$`));
+    await provider.search({ query: 'strata' });
+    assert.equal(asked.filter(h => !duck(h)).length, 1, `${name} is not asked again at once: ${asked}`);
+  }
+});
+
+for (const refusal of [400, 413, 422]) test(`the service refuses one question (${refusal}) and the free search is limited: the model reads both reasons, and the next question goes to the service again`, async t => {
+  const before = globalThis.fetch; t.after(() => { globalThis.fetch = before; delete process.env.STRATA_TEST_SEARCH_KEY; });
+  process.env.STRATA_TEST_SEARCH_KEY = 'k';
+  let provider, status = refusal; const asked = [];
+  globalThis.fetch = async url => { asked.push(new URL(String(url)).host); return String(url).includes('exa.ai') ? page(status === 200 ? '{"results":[{"url":"https://e.example"}]}' : '{"error":"the query is too long"}', status) : page(ANOMALY, 202); };
+  applySearch({ web: { registerSearchProvider: p => { provider = p; } } }, { provider: 'exa', keyEnv: 'STRATA_TEST_SEARCH_KEY' });
+  const e = await provider.search({ query: 'one' }).then(() => assert.fail('no refusal'), x => x);
+  assert.equal(e.code, 'WEB_RATE_LIMITED'); assert.match(e.message, /^Exa could not be used: .*the query is too long.* Web search is limited right now, for about \d+ min\./);
+  assert.match(e.message, /tell the person, .* that web search was limited and why Exa could not be used\.$/); assert.doesNotMatch(e.message, /a search key/, 'there is one');
+  status = 200; asked.length = 0;
+  assert.deepEqual([(await provider.search({ query: 'two' })).sources, asked], [[{ url: 'https://e.example' }], ['api.exa.ai']]);
+});
 
 test('requests to one source are spaced 2.5 s or more apart, never in a burst', async () => {
   const w = world(() => page(DDG));
@@ -86,21 +135,24 @@ test('DuckDuckGo refuses (HTTP 202): Bing answers, DuckDuckGo is left alone for 
   assert.equal(w.hostCalls('html.duckduckgo.com').length, 2);
 });
 
-test('every source refuses: one plain sentence with the place to add a key; later searches make no request at all', async () => {
+test('every source refuses: one plain sentence with the place to add a key; later searches make no request while the block lasts', async () => {
   const w = world(call => page(duck(call.url) ? ANOMALY : '<html>captcha</html>', duck(call.url) ? 202 : 429));
   const error = await w.search.search({ query: 'hello world' }).catch(e => e);
   assert.equal(error.code, 'WEB_RATE_LIMITED');
-  assert.equal(error.message, BLOCKED_MESSAGE);
-  assert.ok(error.message.startsWith(LIMITED_SENTENCE));
-  assert.match(LIMITED_SENTENCE, /^Web search is limited right now\. Try again in a minute, or add a search key \(Exa, Perplexity or DeepSeek\) in Settings → Tools → Web search\.$/);
-  assert.match(error.message, /Do not retry this search/, 'the model is told to stop');
+  assert.equal(error.message, blockedMessage(Number(/about (\d+) min/.exec(error.message)[1])));
+  assert.match(error.message, /^Web search is limited right now, for about \d+ min\. Nothing was searched\. Do other work first and search again after that time\./, 'one order, with a time');
+  assert.match(error.message, /a search key \(Settings → Tools → Web search\)/);
+  assert.doesNotMatch(error.message, /Try again in a minute|Do not retry/);
   const used = w.calls.length;
   assert.equal(used, 2, 'one request per source, nothing more');
   for (const q of ['again', 'and again', 'once more']) {
     const e = await w.search.search({ query: q }).catch(x => x);
     assert.equal(e.code, 'WEB_RATE_LIMITED', q);
   }
-  assert.equal(w.calls.length, used, 'a model that keeps asking does not extend the block');
+  for (const host of ['duckduckgo', 'bing']) {
+    const at = w.hostCalls(host).map(c => c.at);
+    assert.ok(at.slice(1).every((x, i) => x - at[i] >= 60_000 * 2 ** i), 'a model that keeps asking does not extend the block: ' + at.map(x => x - at[0]).join(' '));
+  }
 });
 
 test('the cooldown doubles each time a source refuses again, and a Retry-After header is honoured', async () => {
@@ -131,7 +183,17 @@ test('a recovered source resets the cooldown', async () => {
   assert.equal(w.search.status().duckduckgo.blockedForMs, 0);
 });
 
-test('a timeout or a server error gets one retry; two in a row moves on to the next source; nothing reachable says so', async () => {
+test('slow search pages end inside the time of the tool: a timeout is not asked again', async () => {
+  const slow = () => new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  const one = world(call => (duck(call.url) ? slow() : page(BING)));
+  assert.equal((await one.search.search({ query: 'q' })).sources.length, 5);
+  assert.equal(one.hostCalls('duckduckgo.com').length, 1);
+  const both = world(slow);
+  assert.equal((await both.search.search({ query: 'q' }).catch(x => x)).message, UNREACHABLE_MESSAGE);
+  assert.equal(both.calls.length, 2, 'two waits of 15 s, not four');
+});
+
+test('a network or server error gets one retry; two in a row moves on to the next source; nothing reachable says so', async () => {
   let n = 0;
   const flaky = world(call => (duck(call.url) ? (++n === 1 ? page('oops', 503) : page(DDG)) : page(BING)));
   assert.equal((await flaky.search.search({ query: 'q' })).sources[0].url, 'https://ddg.example/a');
@@ -145,12 +207,61 @@ test('a timeout or a server error gets one retry; two in a row moves on to the n
   assert.notEqual(e.code, 'WEB_RATE_LIMITED');
 });
 
+test('DuckDuckGo is out of reach and Bing answers: the next searches do not wait for DuckDuckGo, after a while it is tried again', async () => {
+  for (const [name, failure, tries] of [['no connection', () => new TypeError('fetch failed'), 2], ['no answer in time', () => new DOMException('The operation was aborted due to timeout', 'TimeoutError'), 1]]) {
+    let down = true; const w = world(call => (duck(call.url) ? (down ? failure() : page(DDG)) : page(BING)));
+    for (const query of ['one', 'two', 'three']) assert.equal((await w.search.search({ query })).sources.length, 5, name);
+    assert.equal(w.hostCalls('duckduckgo.com').length, tries, `${name}: only the first search asked it`);
+    down = false; w.advance(16 * 60_000);
+    assert.equal((await w.search.search({ query: 'four' })).sources[0].url, 'https://ddg.example/a', name);
+  }
+  // Without a connection nothing is remembered: the search works as soon as the connection is back.
+  let off = true; const w = world(() => (off ? new TypeError('fetch failed') : page(DDG)));
+  await assert.rejects(w.search.search({ query: 'q' })); off = false;
+  assert.equal((await w.search.search({ query: 'q' })).sources[0].url, 'https://ddg.example/a');
+});
+
 test('a search with no hits is an answer; a cancelled search is cancelled', async () => {
   const w = world(() => page('<html><body>No results found.</body></html>'));
   assert.deepEqual(await w.search.search({ query: 'zzzz qqqq' }), { sources: [], truncated: false });
   const ctrl = new AbortController(); ctrl.abort();
   const e = await w.search.search({ query: 'later' }, ctrl.signal).catch(x => x);
   assert.equal(e.code, 'WEB_ABORTED');
+});
+
+test('Stop ends every wait of a search at once: for its turn, before a second try, and while both services rest', async () => {
+  const waits = {
+    'for its turn': { fetch: () => page(DDG), before: 'the first search' },
+    'before a second try': { fetch: () => { throw new TypeError('fetch failed'); } },
+    'while both rest': { fetch: url => (duck(url) ? page(ANOMALY, 202) : page('', 429)), before: 'both refuse' },
+  };
+  for (const [name, { fetch, before }] of Object.entries(waits)) {
+    let t = 5_000_000, waiting = 0, real = false; const ctrl = new AbortController();
+    const search = createDuckDuckGoSearch({ fetch: async url => fetch(String(url)), now: () => t, random: () => 0.5, sleep: async ms => { if (real) { waiting++; await new Promise(() => {}); } t += ms; } });
+    if (before) await search.search({ query: before }).catch(() => {});
+    real = true; const answer = search.search({ query: 'next' }, ctrl.signal).then(() => 'found', e => e.code); await new Promise(r => setTimeout(r, 20)); assert.equal(waiting, 1, name);
+    ctrl.abort(); assert.equal(await Promise.race([answer, new Promise(r => setTimeout(r, 500, 'still waits'))]), 'WEB_ABORTED', name);
+  }
+});
+
+test('a page that cannot be read is not "no results": the second source is asked, and when that one is not read either it is an error', async () => {
+  const odd = [['a new layout', 200, '<html><article class="r2"><a href="https://real.example/x">Real</a></article></html>'], ['HTTP 400', 400, 'Bad request'], ['HTTP 404', 404, 'gone']];
+  for (const [name, status, body] of odd) {
+    const w = world(c => (duck(c.url) ? page(body, status) : page(BING)));
+    assert.ok((await w.search.search({ query: 'does option --foo exist' })).sources.length > 0, name);
+  }
+  const none = world(() => page(odd[0][2]));
+  const e = await none.search.search({ query: 'q' }).then(r => r, x => x);
+  assert.match(String(e.message), /could not be read\. This does not mean that there are no results/);
+  const empty = world(c => page(duck(c.url) ? '<div class="no-results">No results.</div>' : BING));
+  assert.deepEqual((await empty.search.search({ query: 'zzqx' })).sources, [], 'a page that says so is an answer');
+  assert.equal(empty.hostCalls('bing').length, 0);
+});
+
+test('while both sources refuse, a search waits inside the tool, at most 45 s', async () => {
+  const w = world(call => page(duck(call.url) ? ANOMALY : '<html>captcha</html>', duck(call.url) ? 202 : 429));
+  const asks = async query => { const at = w.clock(), e = await w.search.search({ query }).catch(x => x); assert.equal(e.code, 'WEB_RATE_LIMITED'); return w.clock() - at; };
+  await asks('one'); assert.equal(await asks('two'), 45_000, 'a model that asks again at once is held'); assert.equal(w.calls.length, 2, 'and nobody is asked');
 });
 
 test('too many searches in a minute are held back by the app, not sent to the sources', async () => {

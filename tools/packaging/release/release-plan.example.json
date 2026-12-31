@@ -36,5 +36,5 @@
  "extra_build_ids": ["release-0.1.73-ling32-metal"],
  "glibc_floor": {"linux-x86_64": "2.35", "linux-aarch64": "2.38"},
  "expected_main": ["03bb4f48bad58361bd44a3a5b360fa20ab0de6a8"],
- "docker_flavors": [["cuda13"], ["cuda12", "rocm-gfx120x", "rocm-gfx110x", "rocm-gfx1151", "sycl"]]
+ "docker_flavors": [["cuda13"], ["cuda12", "rocm-gfx120x", "rocm-gfx110x", "rocm-gfx103x", "rocm-gfx1151", "sycl"]]
 }

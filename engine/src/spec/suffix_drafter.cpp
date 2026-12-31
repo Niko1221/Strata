@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 namespace strata::spec {
@@ -1700,11 +1701,164 @@ struct SuffixDrafter::SamEngine {
     }
 };
 
+struct SuffixDrafter::RawGuardState {
+    static constexpr int kMaxOcc4 = 16;
+    static constexpr int kMaxOcc3 = 12;
+    static constexpr size_t kMaxPromptIndex = 65536;
+
+    struct PosList16 {
+        uint32_t pos[16]{};
+        uint8_t n = 0;
+        void push(uint32_t p, int cap) {
+            const int lim = std::min(cap, 16);
+            for (int i = std::min<int>(n, lim - 1); i > 0; --i) pos[i] = pos[i - 1];
+            pos[0] = p;
+            if (n < lim) ++n;
+        }
+    };
+
+    std::unordered_map<uint64_t, PosList16> prompt_idx4; // Table A: prompt 4-grams
+    std::unordered_map<uint64_t, PosList16> gen_idx4;    // Table B: generated 4-grams
+    std::unordered_map<uint64_t, PosList16> gen_idx3;    // Table B: generated 3-grams
+    size_t prompt_len = 0;
+    size_t indexed_prompt = 0;
+    size_t indexed_gen = 0;
+    int miss_cooldown = 0;
+
+    static uint64_t gram3_key(int32_t a, int32_t b, int32_t c) noexcept {
+        uint64_t h = ((uint64_t) (uint32_t) a * 0x9e3779b97f4a7c15ull) ^
+                     ((uint64_t) (uint32_t) b * 0xbf58476d1ce4e5b9ull);
+        h = (h * 0x94d049bb133111ebull) ^ (uint64_t) (uint32_t) c;
+        return h ^ (h >> 32);
+    }
+
+    static uint64_t gram4_key(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
+        uint64_t h = ((uint64_t) (uint32_t) a * 0x9e3779b97f4a7c15ull) ^
+                     ((uint64_t) (uint32_t) b * 0xbf58476d1ce4e5b9ull);
+        h = (h * 0x94d049bb133111ebull) ^ (uint64_t) (uint32_t) c;
+        h = (h * 0x9e3779b97f4a7c15ull) ^ (uint64_t) (uint32_t) d;
+        return h ^ (h >> 32);
+    }
+
+    void reset(size_t new_prompt_len = 0) {
+        prompt_idx4.clear();
+        gen_idx4.clear();
+        gen_idx3.clear();
+        prompt_len = new_prompt_len;
+        indexed_prompt = 0;
+        indexed_gen = new_prompt_len;
+        miss_cooldown = 0;
+    }
+
+    void sync(const std::vector<int32_t>& hist, size_t committed_len, size_t cur_prompt_len) {
+        const size_t clen = std::min(committed_len, hist.size());
+        if (cur_prompt_len != prompt_len || clen < indexed_prompt ||
+            (clen >= prompt_len && clen < indexed_gen)) {
+            reset(cur_prompt_len);
+        }
+        const size_t p_hi = std::min(prompt_len, clen);
+        if (indexed_prompt < p_hi) {
+            const size_t p_lo = (p_hi > kMaxPromptIndex) ? (p_hi - kMaxPromptIndex) : 0;
+            const size_t start = std::max(indexed_prompt, std::max<size_t>(3, p_lo));
+            if (prompt_idx4.empty() && p_hi > start) {
+                prompt_idx4.reserve(std::min<size_t>(p_hi - start, kMaxPromptIndex));
+            }
+            for (size_t pos = start; pos < p_hi; ++pos) {
+                const uint64_t k4 = gram4_key(hist[pos - 3], hist[pos - 2], hist[pos - 1], hist[pos]);
+                prompt_idx4[k4].push((uint32_t) pos, kMaxOcc4);
+            }
+            indexed_prompt = p_hi;
+        }
+        if (clen > prompt_len && indexed_gen < clen) {
+            const size_t start = std::max(indexed_gen, prompt_len);
+            for (size_t pos = start; pos < clen; ++pos) {
+                if (pos >= 3) {
+                    const uint64_t k4 = gram4_key(hist[pos - 3], hist[pos - 2], hist[pos - 1], hist[pos]);
+                    gen_idx4[k4].push((uint32_t) pos, kMaxOcc4);
+                }
+                if (pos >= 2 && pos >= prompt_len + 2) {
+                    const uint64_t k3 = gram3_key(hist[pos - 2], hist[pos - 1], hist[pos]);
+                    gen_idx3[k3].push((uint32_t) pos, kMaxOcc3);
+                }
+            }
+            indexed_gen = clen;
+        }
+    }
+};
+
+struct SuffixDrafter::Long8State {
+    static constexpr int kOrder = 8;
+    static constexpr int kMaxOcc = 4;
+    static constexpr size_t kMaxPromptIndex = 65536;
+
+    struct PosList4 {
+        uint32_t pos[kMaxOcc]{};
+        uint8_t n = 0;
+        void push(uint32_t p) {
+            for (int i = std::min<int>(n, kMaxOcc - 1); i > 0; --i) pos[i] = pos[i - 1];
+            pos[0] = p;
+            if (n < kMaxOcc) ++n;
+        }
+    };
+
+    std::unordered_map<uint64_t, PosList4> prompt_idx8;
+    std::unordered_map<uint64_t, PosList4> gen_idx8;
+    size_t prompt_len = 0;
+    size_t indexed_prompt = 0;
+    size_t indexed_gen = 0;
+
+    static uint64_t key8_at(const std::vector<int32_t>& hist, size_t end) noexcept {
+        uint64_t h = 0x9E3779B97F4A7C15ull;
+        for (int i = kOrder - 1; i >= 0; --i) {
+            h = mix(h ^ (uint32_t) hist[end - (size_t) i]) + (uint64_t) (kOrder - 1 - i);
+        }
+        return h;
+    }
+
+    void reset(size_t new_prompt_len = 0) {
+        prompt_idx8.clear();
+        gen_idx8.clear();
+        prompt_len = new_prompt_len;
+        indexed_prompt = 0;
+        indexed_gen = new_prompt_len;
+    }
+
+    void sync(const std::vector<int32_t>& hist, size_t committed_len, size_t cur_prompt_len) {
+        const size_t clen = std::min(committed_len, hist.size());
+        if (cur_prompt_len != prompt_len || clen < indexed_prompt ||
+            (clen >= prompt_len && clen < indexed_gen)) {
+            reset(cur_prompt_len);
+        }
+        const size_t p_hi = std::min(prompt_len, clen);
+        if (indexed_prompt < p_hi) {
+            const size_t p_lo = (p_hi > kMaxPromptIndex) ? (p_hi - kMaxPromptIndex) : 0;
+            const size_t start = std::max(indexed_prompt, std::max<size_t>(kOrder - 1, p_lo));
+            if (prompt_idx8.empty() && p_hi > start) {
+                prompt_idx8.reserve(std::min<size_t>(p_hi - start, kMaxPromptIndex));
+            }
+            for (size_t pos = start; pos < p_hi; ++pos) {
+                prompt_idx8[key8_at(hist, pos)].push((uint32_t) pos);
+            }
+            indexed_prompt = p_hi;
+        }
+        if (clen > prompt_len && indexed_gen < clen) {
+            const size_t start = std::max(indexed_gen, std::max<size_t>(kOrder - 1, prompt_len));
+            for (size_t pos = start; pos < clen; ++pos) {
+                gen_idx8[key8_at(hist, pos)].push((uint32_t) pos);
+            }
+            indexed_gen = clen;
+        }
+    }
+};
+
 namespace {
 int g_sfx_v2_default = 1;   // set_v2_default (the engines, at start)
 int g_sfx_v3_default = 0;   // opt-in Stage 3A default (STRATA_SUFFIX_V3=1 or nv8211 via set_v3_default)
 int g_sfx_sam_default = 0;  // set_sam_default (off by default; enabled under STRATA_R9700_Q4=1 on R9700)
 int g_sfx_draft_copy_default = 0;   // opt-in STRATA_DRAFT_COPY=1 (always default-off)
+int g_sfx_series_counter_default = 0; // opt-in STRATA_SPEC_SERIES_COUNTER=1 (always default-off)
+int g_sfx_raw_guard_default = 0;    // opt-in STRATA_SFX_RAW_GUARD=1 (always default-off)
+int g_sfx_long8_default = 0;        // opt-in STRATA_SPEC_MID_SPLICE=1 8-gram index (always default-off)
 }
 
 void SuffixDrafter::set_v2_default(bool on) { g_sfx_v2_default = on ? 1 : 0; }
@@ -1783,11 +1937,99 @@ bool SuffixDrafter::draft_copy_default() {
     return parse_draft_copy_override(std::getenv("STRATA_DRAFT_COPY"),fallback);
 }
 
+void SuffixDrafter::set_draft_copy_json_v2(bool on) {
+    draft_copy_json_v2_ = on;
+    if (shadow_ && shadow_->draft_copy) shadow_->draft_copy->set_json_v2(on);
+}
+
+void SuffixDrafter::set_series_counter_default(bool on) { g_sfx_series_counter_default = on ? 1 : 0; }
+
+bool SuffixDrafter::series_counter_default() {
+    return parse_series_counter_override(std::getenv("STRATA_SPEC_SERIES_COUNTER"),
+                                         g_sfx_series_counter_default != 0);
+}
+
+void SuffixDrafter::set_series_counter(bool on) {
+    if (series_counter_ == on) return;
+    series_counter_ = on;
+    if (series_counter_) {
+        if (!series_counter_engine_) series_counter_engine_ = std::make_unique<SeriesCounterEngine>();
+        series_counter_engine_->reset_session();
+        if (digit0_ >= 0) series_counter_engine_->set_explicit_digit0(digit0_);
+    } else if (series_counter_engine_) {
+        series_counter_engine_->reset_session();
+    }
+}
+
+void SuffixDrafter::set_series_digit_tokens(const int32_t ids[10]) {
+    if (!series_counter_engine_) series_counter_engine_ = std::make_unique<SeriesCounterEngine>();
+    series_counter_engine_->set_digit_tokens(ids);
+}
+
+int SuffixDrafter::series_counter_cooldown() const {
+    return (series_counter_ && series_counter_engine_) ? series_counter_engine_->cooldown() : 0;
+}
+
+void SuffixDrafter::set_numeric(int digit0) {
+    digit0_ = digit0;
+    if (series_counter_engine_) series_counter_engine_->set_explicit_digit0(digit0);
+}
+
+void SuffixDrafter::set_raw_guard_default(bool on) { g_sfx_raw_guard_default = on ? 1 : 0; }
+
+bool SuffixDrafter::raw_guard_default() {
+    if (const char* e = std::getenv("STRATA_SFX_RAW_GUARD"); e != nullptr && e[0] != '\0') return e[0] != '0';
+    return g_sfx_raw_guard_default != 0;
+}
+
+void SuffixDrafter::set_raw_guard(bool on) {
+    if (raw_guard_ == on) return;
+    raw_guard_ = on;
+    if (raw_guard_) {
+        if (!raw_guard_state_) raw_guard_state_ = std::make_unique<RawGuardState>();
+        raw_guard_state_->reset(prompt_len_);
+    } else if (raw_guard_state_) {
+        raw_guard_state_->reset(0);
+    }
+}
+
+void SuffixDrafter::tick_raw_guard_round() {
+    if (raw_guard_ && raw_guard_state_ && raw_guard_state_->miss_cooldown > 0) {
+        --raw_guard_state_->miss_cooldown;
+    }
+}
+
+int SuffixDrafter::raw_guard_cooldown() const {
+    return (raw_guard_ && raw_guard_state_) ? raw_guard_state_->miss_cooldown : 0;
+}
+
+void SuffixDrafter::set_long8_default(bool on) { g_sfx_long8_default = on ? 1 : 0; }
+
+bool SuffixDrafter::long8_default() {
+    if (const char* e = std::getenv("STRATA_SPEC_MID_SPLICE"); e != nullptr && e[0] != '\0') return e[0] != '0';
+    return g_sfx_long8_default != 0;
+}
+
+void SuffixDrafter::set_long8_index(bool on) {
+    if (long8_ == on) return;
+    long8_ = on;
+    if (long8_) {
+        if (!long8_state_) long8_state_ = std::make_unique<Long8State>();
+        long8_state_->reset(prompt_len_);
+    } else if (long8_state_) {
+        long8_state_->reset(0);
+    }
+}
+
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)), capacity_tokens_(capacity_tokens) {
     v2_ = v2_default();
     v3_ = v3_default();
     draft_copy_ = draft_copy_default();
+    draft_copy_json_v2_ = draft_copy_json_v2_env(false);
+    series_counter_ = series_counter_default();
+    raw_guard_ = raw_guard_default();
+    long8_ = long8_default();
     ways_ = v2_ ? WAYS : 4;
     sam_mode_ = sam_default();
     if (sam_mode_) {
@@ -1804,9 +2046,13 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 
 void SuffixDrafter::configure_from_env() {
     if (const char* c = std::getenv("STRATA_SUFFIX_CONS"); c != nullptr && c[0] != '\0') cons_single_ = std::max(0, std::atoi(c));
-    if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') digit0_ = std::atoi(d);
+    if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') set_numeric(std::atoi(d));
     v3_ = v3_default();
     draft_copy_ = draft_copy_default();
+    set_draft_copy_json_v2(draft_copy_json_v2_env(false));
+    set_series_counter(series_counter_default());
+    set_raw_guard(raw_guard_default());
+    set_long8_index(long8_default());
 }
 
 SuffixDrafter::~SuffixDrafter() = default;
@@ -1818,21 +2064,50 @@ void SuffixDrafter::set_shadow_codec(ShadowCodec codec) {
     shadow_->auto_digit0 = -1;
     shadow_->auto_digit0_checked = false;
     shadow_->codec = codec;
+    if (series_counter_engine_) series_counter_engine_->on_codec_changed();
 }
 
 void SuffixDrafter::set_prompt_len(size_t prompt_len) {
+    prompt_len_ = prompt_len;
     if (!shadow_) shadow_ = std::make_unique<ShadowState>();
     shadow_->reset_session();
     shadow_->prompt_len = prompt_len;
     shadow_->cue_scanned = prompt_len;
+    if (raw_guard_state_) raw_guard_state_->reset(prompt_len);
+    if (long8_state_) long8_state_->reset(prompt_len);
+    if (series_counter_engine_) series_counter_engine_->reset_session();
 }
 
 void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
     if (proposed <= 0) return;
     const int src = source_override >= 0 ? source_override : last_source_;
-    // Stage 3A partial-accept cursor retention (cooldown = 0): advance confirmed cursor on accept,
-    // revert to last confirmed anchor on 0-accept miss so a spurious hit inside an edit hunk never loses lock.
-    if (v3_ && src == 1 && has_cursor_) {
+    // Opt-in STRATA_SFX_RAW_GUARD=1: Glimmer miss-cooldown hysteresis + cursor unlock on 0-accept miss.
+    if (raw_guard_) {
+        if (!raw_guard_state_) {
+            raw_guard_state_ = std::make_unique<RawGuardState>();
+            raw_guard_state_->reset(prompt_len_);
+        }
+        if (src == 1) {
+            if (accepted >= 1) {
+                raw_guard_state_->miss_cooldown = 0;
+                if (has_cursor_) {
+                    last_hit_end_ += (size_t) accepted;
+                    last_hit_cur_ += (size_t) accepted;
+                    confirmed_end_ = last_hit_end_;
+                    confirmed_cur_ = last_hit_cur_;
+                    cursor_confirmed_ = true;
+                }
+            } else {
+                raw_guard_state_->miss_cooldown = 2;
+                has_cursor_ = false;
+                cursor_confirmed_ = false;
+            }
+        } else {
+            if (raw_guard_state_->miss_cooldown > 0) --raw_guard_state_->miss_cooldown;
+        }
+    } else if (v3_ && src == 1 && has_cursor_) {
+        // Stage 3A partial-accept cursor retention (cooldown = 0): advance confirmed cursor on accept,
+        // revert to last confirmed anchor on 0-accept miss so a spurious hit inside an edit hunk never loses lock.
         if (accepted > 0) {
             last_hit_end_ += (size_t) accepted;
             last_hit_cur_ += (size_t) accepted;
@@ -1843,6 +2118,10 @@ void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
             last_hit_end_ = confirmed_end_;
             last_hit_cur_ = confirmed_cur_;
         }
+    }
+    if (src == kSourceSeriesCounter && series_counter_ && series_counter_engine_) {
+        series_counter_engine_->observe(proposed, accepted);
+        return;
     }
     if (!shadow_) return;
     if (src == 3) shadow_->json_silence.observe(proposed, accepted, v3_);
@@ -1855,6 +2134,7 @@ void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
 
 void SuffixDrafter::reset() {
     hist_.clear();
+    prompt_len_ = 0;
     if (!table_.empty()) {
         if (!dense3_ && touched3_.size() < table_.size() / 8) {
             for (uint32_t idx : touched3_) table_[idx] = Slot{};
@@ -1883,6 +2163,9 @@ void SuffixDrafter::reset() {
     has_cursor_ = false;
     cursor_confirmed_ = false;
     if (shadow_) shadow_->reset_session();
+    if (raw_guard_state_) raw_guard_state_->reset(0);
+    if (long8_state_) long8_state_->reset(0);
+    if (series_counter_engine_) series_counter_engine_->reset_session();
 }
 
 uint64_t SuffixDrafter::key3_at(size_t end) const {
@@ -1951,7 +2234,137 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     }
 }
 
-int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
+int SuffixDrafter::propose_raw_guarded(size_t committed_len, int max_k, int32_t* out, bool allow_cursor) {
+    last_match_ = 0;
+    const size_t n = hist_.size();
+    if (n < 4 || max_k <= 0) return 0;
+    if (!raw_guard_state_) {
+        raw_guard_state_ = std::make_unique<RawGuardState>();
+        raw_guard_state_->reset(prompt_len_);
+    }
+    raw_guard_state_->sync(hist_, committed_len, prompt_len_);
+    if (long8_) {
+        if (!long8_state_) {
+            long8_state_ = std::make_unique<Long8State>();
+            long8_state_->reset(prompt_len_);
+        }
+        long8_state_->sync(hist_, committed_len, prompt_len_);
+    }
+
+    const size_t cur = n - 1;
+    const size_t gen_start = raw_guard_state_->prompt_len;
+
+    // 1) Locked O(1) cursor for uninterrupted multi-block copies (always bypasses miss_cooldown).
+    if (allow_cursor && has_cursor_ && cursor_confirmed_ && cur > last_hit_cur_) {
+        const size_t adv = cur - last_hit_cur_;
+        const size_t max_adv = v3_ ? 512 : 256;
+        if (adv <= max_adv && last_hit_end_ + adv < cur) {
+            const size_t cand_end = last_hit_end_ + adv;
+            if (hist_[cand_end] == hist_[cur]) {
+                int mlen = 0;
+                while (mlen < max_match_ && mlen <= (int) cand_end &&
+                       hist_[cand_end - (size_t) mlen] == hist_[cur - (size_t) mlen]) {
+                    ++mlen;
+                }
+                if (mlen >= min_match_) {
+                    last_match_ = mlen;
+                    last_hit_end_ = cand_end;
+                    last_hit_cur_ = cur;
+                    has_cursor_ = true;
+                    int k = 0;
+                    for (size_t q = cand_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
+                    return k;
+                }
+            }
+        }
+    }
+
+    size_t best_end = 0;
+    int best_len = 0;
+    int best_score = -1;
+    auto eval_cand = [&](size_t end_p, int min_m, int min_cont, bool is_gen_table) {
+        if (end_p >= cur) return;
+        const size_t avail_cont = cur - end_p;
+        if ((int) avail_cont < min_cont) return;
+        int mlen = 0;
+        while (mlen < max_match_ && mlen <= (int) end_p &&
+               hist_[end_p - (size_t) mlen] == hist_[cur - (size_t) mlen]) {
+            ++mlen;
+        }
+        if (mlen < min_m) return;
+        const int eff_d = std::min<int>((int) avail_cont, max_k);
+        // Glimmer Table A/B priority: longer backward match first; ties favor Table B (generated) & longer continuation.
+        const int score = mlen * 256 + (is_gen_table ? 128 : 0) + eff_d;
+        if (score > best_score) {
+            best_score = score;
+            best_len = mlen;
+            best_end = end_p;
+        }
+    };
+
+    const int min_m4 = std::max(4, min_match_);
+
+    // 2) Optional 8-gram long-order index (STRATA_SPEC_MID_SPLICE=1): O(1) immunity to 4/6-gram collisions.
+    if (long8_ && long8_state_ && cur >= 7) {
+        const uint64_t k8 = Long8State::key8_at(hist_, cur);
+        if (auto it = long8_state_->gen_idx8.find(k8); it != long8_state_->gen_idx8.end()) {
+            for (int w = 0; w < it->second.n; ++w) eval_cand(it->second.pos[w], std::max(8, min_match_), 4, true);
+        }
+        if (auto it = long8_state_->prompt_idx8.find(k8); it != long8_state_->prompt_idx8.end()) {
+            for (int w = 0; w < it->second.n; ++w) eval_cand(it->second.pos[w], std::max(8, min_match_), 4, false);
+        }
+    }
+
+    // 3) Dual-table 4-gram search: Table B (generated, higher priority) + Table A (prompt).
+    if (cur >= 4) {
+        const uint64_t k4 = RawGuardState::gram4_key(hist_[cur - 3], hist_[cur - 2], hist_[cur - 1], hist_[cur]);
+        if (auto it = raw_guard_state_->gen_idx4.find(k4); it != raw_guard_state_->gen_idx4.end()) {
+            for (int w = 0; w < it->second.n; ++w) eval_cand(it->second.pos[w], min_m4, 4, true);
+        }
+        if (auto it = raw_guard_state_->prompt_idx4.find(k4); it != raw_guard_state_->prompt_idx4.end()) {
+            for (int w = 0; w < it->second.n; ++w) eval_cand(it->second.pos[w], min_m4, 4, false);
+        }
+    }
+
+    // 4) 6-gram index supplement for >64K prompts or flooded 4-gram buckets.
+    if (v2_ && cur >= 5 && best_len < max_match_) {
+        if (const Slot* s6 = find_slot(table6_, key6_at(cur), false)) {
+            for (int w = 0; w < s6->n; ++w) {
+                const size_t p = s6->pos[w];
+                eval_cand(p, std::max(6, min_match_), 4, p >= gen_start);
+            }
+        }
+    }
+
+    // 5) Table B (generated output) 3-gram fast-lock when no 4-gram hit and not in miss cooldown.
+    //    Never searches prompt 3-grams, blocking noisy prompt trigram false positives.
+    if (best_score < 0 && raw_guard_state_->miss_cooldown == 0 && min_match_ <= 3 &&
+        cur >= 3 && cur + 1 > gen_start && (cur + 1 - gen_start) >= 8) {
+        const uint64_t k3 = RawGuardState::gram3_key(hist_[cur - 2], hist_[cur - 1], hist_[cur]);
+        if (auto it = raw_guard_state_->gen_idx3.find(k3); it != raw_guard_state_->gen_idx3.end()) {
+            for (int w = 0; w < it->second.n; ++w) eval_cand(it->second.pos[w], 3, 7, true);
+        }
+    }
+
+    if (best_score < 0 || best_len < min_match_) return 0;
+    // During miss cooldown, only accept strong >=5-gram matches.
+    if (raw_guard_state_->miss_cooldown > 0 && best_len < 5) return 0;
+
+    last_match_ = best_len;
+    last_hit_end_ = best_end;
+    last_hit_cur_ = cur;
+    has_cursor_ = true;
+    if (best_len >= 6) {
+        confirmed_end_ = best_end;
+        confirmed_cur_ = cur;
+        cursor_confirmed_ = true;
+    }
+    int k = 0;
+    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
+    return k;
+}
+
+int SuffixDrafter::propose_plain(int max_k, int32_t* out, size_t committed_len) {
     last_match_ = 0;
     const size_t n = hist_.size();
     if (n < 4 || max_k <= 0) return 0;
@@ -1994,6 +2407,22 @@ int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
     const auto saturated = [&]() {
         return v3_ ? (best_len >= max_match_ && (!prox_active || best_in_prox)) : (best_len >= max_match_);
     };
+
+    // 1b) Optional 8-gram long-order index (STRATA_SPEC_MID_SPLICE=1): survives 3/6-gram collisions in long files.
+    if (long8_ && cur >= 7 && !saturated()) {
+        if (!long8_state_) {
+            long8_state_ = std::make_unique<Long8State>();
+            long8_state_->reset(prompt_len_);
+        }
+        long8_state_->sync(hist_, committed_len, prompt_len_);
+        const uint64_t k8 = Long8State::key8_at(hist_, cur);
+        if (auto it = long8_state_->gen_idx8.find(k8); it != long8_state_->gen_idx8.end()) {
+            for (int w = 0; w < it->second.n; ++w) eval_cand(it->second.pos[w]);
+        }
+        if (auto it = long8_state_->prompt_idx8.find(k8); it != long8_state_->prompt_idx8.end()) {
+            for (int w = 0; w < it->second.n; ++w) eval_cand(it->second.pos[w]);
+        }
+    }
 
     // 2) 6-gram index: immune to common 3-token code trigram collisions (indentation, braces, semicolons)!
     if (v2_ && cur >= 5 && !saturated()) {
@@ -2124,15 +2553,21 @@ int SuffixDrafter::propose_consensus(int max_k, int32_t* out) {
 int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, bool tick_silence) {
     last_source_ = 0;
     int eff_digit0 = digit0_;
-    const bool dc_eligible = draft_copy_ && tick_silence && hist_.size() == committed_len &&
-                             shadow_ && shadow_->codec.encode != nullptr && shadow_->prompt_len > 0 &&
-                             committed_len > shadow_->prompt_len;
-    if (dc_eligible) {
-        if (!shadow_->draft_copy) shadow_->draft_copy = std::make_unique<DraftCopyEngine>();
+    const bool has_dc_ctx = draft_copy_ && shadow_ && shadow_->codec.encode != nullptr &&
+                            shadow_->prompt_len > 0 && committed_len > shadow_->prompt_len;
+    const bool dc_committed = has_dc_ctx && tick_silence && hist_.size() == committed_len;
+    const bool dc_tail = has_dc_ctx && !tick_silence && hist_.size() > committed_len;
+    if (dc_committed || dc_tail) {
+        if (!shadow_->draft_copy) {
+            shadow_->draft_copy = std::make_unique<DraftCopyEngine>();
+            shadow_->draft_copy->set_json_v2(draft_copy_json_v2_);
+        } else if (shadow_->draft_copy->json_v2_enabled() != draft_copy_json_v2_) {
+            shadow_->draft_copy->set_json_v2(draft_copy_json_v2_);
+        }
         const bool digit_cue = shadow_->draft_copy->scan_reply_tokens(
             hist_, shadow_->prompt_len, committed_len, shadow_->codec);
         if (eff_digit0 < 0) {
-            if (!shadow_->auto_digit0_checked && digit_cue) {
+            if (dc_committed && !shadow_->auto_digit0_checked && digit_cue) {
                 shadow_->auto_digit0_checked = true;
                 shadow_->auto_digit0 = DraftCopyEngine::detect_digit0(shadow_->codec);
             }
@@ -2150,19 +2585,71 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
         }
         nn = numeric_progression_draft(hist_, eff_digit0, max_k, nb);
     }
-    const int nl = cons_single_ > 0 ? propose_consensus(max_k, out) : propose_plain(max_k, out);
+    const int nl = cons_single_ > 0
+        ? propose_consensus(max_k, out)
+        : (raw_guard_ ? propose_raw_guarded(committed_len, max_k, out, /*allow_cursor=*/tick_silence)
+                      : propose_plain(max_k, out, committed_len));
+    int cur_k = nl;
     if (nn > 0 && nn >= nl) {
         std::copy(nb, nb + nn, out);
         last_match_ = max_match_;
         last_source_ = 2;
-        return nn;
+        cur_k = nn;
+    } else if (nl > 0) {
+        last_source_ = 1;
     }
-    if (nl > 0) last_source_ = 1;
+
+    // Opt-in STRATA_SPEC_SERIES_COUNTER=1: self-generated repeating-series / advancing-counter proposer.
+    // Works with pure token sequences or optional ShadowCodec (zero prompt rows required).
+    int sc_k = 0, sc_src = 0, sc_match = 0;
+    int32_t sc_stack[64];
+    std::vector<int32_t> sc_dyn;
+    int32_t* sc_buf = sc_stack;
+    if (series_counter_ && max_k > 0) {
+        if (!series_counter_engine_) {
+            series_counter_engine_ = std::make_unique<SeriesCounterEngine>();
+            if (digit0_ >= 0) series_counter_engine_->set_explicit_digit0(digit0_);
+        }
+        if (max_k > 64) {
+            sc_dyn.resize((size_t) max_k);
+            sc_buf = sc_dyn.data();
+        }
+        const ShadowCodec* sc_codec = (shadow_ && (shadow_->codec.piece != nullptr ||
+                                                   shadow_->codec.decode != nullptr ||
+                                                   shadow_->codec.encode != nullptr))
+            ? &shadow_->codec : nullptr;
+        const bool prompt_verbatim_raw = (last_source_ == 1 && prompt_len_ > 0 &&
+                                          last_hit_end_ < prompt_len_ && last_match_ >= 12 && nl >= max_k);
+        if (!prompt_verbatim_raw) {
+            const bool sc_tail = (!tick_silence && hist_.size() > committed_len);
+            sc_k = sc_tail
+                ? series_counter_engine_->propose_on_tail(
+                      hist_, prompt_len_, committed_len, sc_codec, max_k, sc_buf, sc_src, sc_match)
+                : series_counter_engine_->propose(
+                      hist_, prompt_len_, committed_len, sc_codec, max_k, sc_buf, sc_src, sc_match);
+            if (sc_k > 0 && sc_src == kSourceSeriesCounter) {
+                const bool beat_cur = (cur_k == 0) ||
+                    (last_source_ == 2 && sc_k >= cur_k) ||
+                    (last_source_ == 1 && (prompt_len_ == 0 || last_hit_end_ >= prompt_len_ ||
+                                           last_match_ < 12 || sc_k > cur_k));
+                if (beat_cur) {
+                    std::copy(sc_buf, sc_buf + sc_k, out);
+                    last_match_ = sc_match;
+                    last_source_ = sc_src;
+                    cur_k = sc_k;
+                }
+            }
+        }
+    }
+    if (last_source_ == 2) return cur_k;
 
     // Fast path: confident full-length raw hit or no shadow codec bound / still inside prompt.
-    if (max_k <= 0 || (nl >= max_k && last_match_ >= 12)) return nl;
+    // Under opt-in JSON-v2, do not let a long reply-boilerplate match skip DraftCopy (which knows the current record's values).
+    const bool reply_raw_hit = draft_copy_ && draft_copy_json_v2_ && shadow_ &&
+                               shadow_->prompt_len > 0 && last_hit_end_ >= shadow_->prompt_len;
+    if (max_k <= 0 || (last_source_ == 1 && nl >= max_k && last_match_ >= 12 && !reply_raw_hit)) return cur_k;
     if (!shadow_ || shadow_->codec.encode == nullptr || shadow_->prompt_len == 0 || hist_.size() <= shadow_->prompt_len) {
-        return nl;
+        return cur_k;
     }
 
     // Peek at most the last 16 prompt tokens once for JSON completion framing (e.g. prompt ending with '"content": "').
@@ -2201,10 +2688,10 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
         want_diff = d_probe.triggered;
     }
     const bool want_line = v3_;
-    const bool want_dc = dc_eligible && shadow_->draft_copy && shadow_->draft_copy->json_armed();
-    if (!want_json && !want_diff && !want_line && !want_dc) return nl;
+    const bool want_dc = (dc_committed || dc_tail) && shadow_->draft_copy &&
+                         shadow_->draft_copy->json_armed();
+    if (!want_json && !want_diff && !want_line && !want_dc) return cur_k;
 
-    int cur_k = nl;
     if (want_json || want_diff || want_line) {
         const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
         const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
@@ -2267,7 +2754,8 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
         }
 
         // Shadow beats raw ONLY when raw missed or shadow strictly exceeds raw_match (raw wins ties!).
-        if (best_src != 0 && best_sam != nullptr && (nl == 0 || best_m.len > last_match_)) {
+        if (best_src != 0 && best_sam != nullptr && last_source_ != kSourceSeriesCounter &&
+            (nl == 0 || best_m.len > last_match_)) {
             const int sk = best_sam->emit(best_m.cont_pos, max_k, out);
             if (sk > 0) {
                 last_match_ = best_m.len;
@@ -2286,11 +2774,18 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
             dc_buf = dc_dyn.data();
         }
         int dc_src = 0, dc_match = 0;
-        const int dc_k = shadow_->draft_copy->propose(
-            hist_, shadow_->prompt_len, committed_len, shadow_->codec, max_k, dc_buf, dc_src, dc_match);
+        const int dc_k = dc_tail
+            ? shadow_->draft_copy->propose_on_tail(
+                  hist_, shadow_->prompt_len, committed_len, shadow_->codec, max_k, dc_buf, dc_src, dc_match)
+            : shadow_->draft_copy->propose(
+                  hist_, shadow_->prompt_len, committed_len, shadow_->codec, max_k, dc_buf, dc_src, dc_match);
         const bool take_dc = dc_k > 0 && (cur_k == 0 ||
-            (last_source_ == 1 && dc_k >= 2 && (last_match_ < 12 || dc_k > cur_k)) ||
-            (last_source_ >= 3 && last_source_ <= 5 && dc_k > cur_k));
+            (last_source_ == 1 && dc_k >= 2 &&
+             (last_match_ < 12 || dc_k > cur_k ||
+              (draft_copy_json_v2_ && dc_src == kSourceDraftCopySource &&
+               last_hit_end_ >= shadow_->prompt_len))) ||
+            (last_source_ >= 3 && last_source_ <= 5 && dc_k > cur_k) ||
+            (last_source_ == kSourceSeriesCounter && dc_src == kSourceDraftCopySource && dc_k >= cur_k));
         if (take_dc) {
             std::copy(dc_buf, dc_buf + dc_k, out);
             last_match_ = dc_match;
@@ -2376,6 +2871,46 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
             }
             last_match_ = max_match_;
             last_source_ = 2;
+            return true;
+        }
+    }
+
+    // 2b) Opt-in STRATA_SPEC_SERIES_COUNTER=1 in SAM mode (greedy token-exact repeating series / advancing counter).
+    if (series_counter_) {
+        if (!series_counter_engine_) {
+            series_counter_engine_ = std::make_unique<SeriesCounterEngine>();
+            if (digit0_ >= 0) series_counter_engine_->set_explicit_digit0(digit0_);
+        }
+        const ShadowCodec* sc_codec = (shadow_ && (shadow_->codec.piece != nullptr ||
+                                                   shadow_->codec.decode != nullptr ||
+                                                   shadow_->codec.encode != nullptr))
+            ? &shadow_->codec : nullptr;
+        const size_t n0 = hist_.size();
+        if (n_extra > 0 && extra != nullptr) hist_.insert(hist_.end(), extra, extra + n_extra);
+        int32_t sc_buf[SamBranch::kMaxCont];
+        int sc_src = 0, sc_match = 0;
+        const int sc_k = (n_extra > 0 && extra != nullptr)
+            ? series_counter_engine_->propose_on_tail(hist_, prompt_len_, n0, sc_codec, k_cap, sc_buf, sc_src, sc_match)
+            : series_counter_engine_->propose(hist_, prompt_len_, n0, sc_codec, k_cap, sc_buf, sc_src, sc_match);
+        if (n_extra > 0 && extra != nullptr) hist_.resize(n0);
+        if (sc_k > 0 && sc_src == kSourceSeriesCounter) {
+            out = {};
+            out.match_len = sc_match;
+            out.occ_count = 1;
+            out.most_recent_end_pos = hist_.empty() ? 0u : (uint32_t) (hist_.size() - 1);
+            out.hist_len = (uint32_t) (hist_.size() + (size_t) std::max(0, n_extra));
+            out.source = sc_src;
+            out.n_branches = 1;
+            SamBranch& b0 = out.branches[0];
+            b0.next_tok = sc_buf[0];
+            b0.count = 1;
+            b0.cont_len = sc_k;
+            for (int i = 0; i < sc_k; ++i) {
+                b0.cont_toks[i] = sc_buf[i];
+                b0.step_prob[i] = (i == 0) ? 0.92f : 0.94f;
+            }
+            last_match_ = sc_match;
+            last_source_ = sc_src;
             return true;
         }
     }

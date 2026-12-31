@@ -447,17 +447,21 @@ inline void fix_q(const float* q_b, half* qa, int M, int NH, int p0, float theta
         qa[((size_t)t * NH + h) * 576 + 512 + 2 * i + 1] = (half)o1;
     });
 }
-// MLA key: cache[slot][512 + 2i ..] = rope(kv_a[t][512 + 2i ..], mrope position of token p0 + t); slot = (p0 + t) % ring, or p0 + t without a ring
-inline void fix_k(const float* kv_a, half* cache, int M, int p0, int ring, float theta, RopeDev rd) {
+// MLA key: cache[slot][rope_off + 2i ..] = rope(kv_a[t][512 + 2i ..], mrope position of token p0 + t); supports FP16, Q8_0, and Q4_0 KV caches!
+inline void fix_k_bytes(const float* kv_a, uint8_t* cache, int M, int p0, int ring, size_t slot_bytes, size_t rope_off, float theta, RopeDev rd) {
     Q().parallel_for(NR(M, 32), [=](sycl::nd_item<1> it) {
         const int t = (int)it.get_group(0), i = (int)it.get_local_id(0);
         const int pos = p0 + t;
         const int slot = ring > 0 ? pos % ring : pos;
         float o0, o1;
         rope_pair_v(kv_a[(size_t)t * 576 + 512 + 2 * i], kv_a[(size_t)t * 576 + 512 + 2 * i + 1], rope_pos(rd, pos, hy4::mrope_axis(i)), i, theta, o0, o1);
-        cache[(size_t)slot * 576 + 512 + 2 * i] = (half)o0;
-        cache[(size_t)slot * 576 + 512 + 2 * i + 1] = (half)o1;
+        half* rope_dst = reinterpret_cast<half*>(cache + (size_t)slot * slot_bytes + rope_off);
+        rope_dst[2 * i] = (half)o0;
+        rope_dst[2 * i + 1] = (half)o1;
     });
+}
+inline void fix_k(const float* kv_a, half* cache, int M, int p0, int ring, float theta, RopeDev rd) {
+    fix_k_bytes(kv_a, reinterpret_cast<uint8_t*>(cache), M, p0, ring, 576 * sizeof(half), 512 * sizeof(half), theta, rd);
 }
 // indexer query: out[t][h][d] = iq[t][h][d], dims 64..127 roped at the mrope position of token p0 + t
 inline void fix_iq(const float* iq, half* out, int T, int p0, float theta, RopeDev rd) {
@@ -498,6 +502,7 @@ struct VisionEncoder {
     uint8_t* h_w = nullptr;  // Section 1 of the shard (or converted GGUF mmproj FP16/F32 tensors) in pinned host memory
     uint8_t* arena = nullptr;
     size_t arena_cap = 0, arena_pos = 0;
+    std::string loaded_path;
     bool loaded = false;
     bool is_gguf = false;
     bool use_cpu = false;
@@ -528,16 +533,20 @@ struct VisionEncoder {
         fclose(f);
     }
 
-    // Decide CPU (0 VRAM) vs GPU Vision according to explicit --vision-mode or auto VRAM threshold (< 22 GiB discrete -> CPU; >= 24 GiB / UMA -> GPU).
-    static bool choose_cpu_mode(VisionMode m) {
+    // Decide CPU (0 VRAM) vs GPU Vision according to explicit --vision-mode or auto VRAM threshold
+    // (M3: < 21 GiB discrete -> CPU so 24 GB Arc Pro B60 reporting ~22.8-23.5 GiB stays on GPU; 12 GB B580 / 16 GB A770 default CPU).
+    static bool choose_cpu_mode_for_vram(VisionMode m, size_t vram) {
         if (m == VisionMode::Cpu) return true;
         if (m == VisionMode::Gpu) return false;
-        const size_t vram = dev_caps().global_mem;
-        return vram < (22ull << 30);
+        return default_vision_cpu_for_vram(vram);
+    }
+    static bool choose_cpu_mode(VisionMode m) {
+        return choose_cpu_mode_for_vram(m, dev_caps().global_mem);
     }
 
     bool load(const std::string& path, std::string& err, VisionMode m = VisionMode::Auto) {
         if (loaded) return true;
+        loaded_path = path;
         mode = m;
         if (!vision_probe_any(path, vi, is_gguf, err)) return false;
         use_cpu = is_gguf && choose_cpu_mode(mode);
@@ -554,15 +563,28 @@ struct VisionEncoder {
         if (const char* g = std::getenv("HY4_VIT_GELU")) gelu_tanh_ffn = std::string(g) != "erf";
         const double t0 = vit::tnow();
         if (is_gguf) {
-            // Load mmproj-Hy4.1-flash-bf16.gguf into pinned host memory, converting BF16 2D/4D matrices -> FP16 for fast XMX/SYCL GEMM!
+            // Load mmproj-Hy4.1-flash-{Q8_0,bf16}.gguf into pinned host memory:
+            // 1D vectors + v.position_embd.weight stay F32; 2D/4D matrices (F32/F16/Q8_0/BF16) convert to FP16 for fast XMX/SYCL GEMM.
             try {
                 strata::GgufFile gf(path);
                 vi.T.clear();
                 size_t total_b = 0;
+                auto is_f32_vec = [](const auto& t) -> bool {
+                    return t.shape.size() <= 1 || t.name == "v.position_embd.weight";
+                };
                 for (const auto& t : gf.tensors()) {
                     size_t elems = 1;
                     for (auto d : t.shape) elems *= (size_t)d;
-                    const size_t nb = (t.type == 0u) ? (elems * 4) : (elems * 2);
+                    const bool vec = is_f32_vec(t);
+                    if (!vec && t.type != 0u && t.type != 1u && t.type != 8u && t.type != 30u) {
+                        err = "unsupported mmproj matrix dtype " + std::to_string(t.type) + " for " + t.name;
+                        return false;
+                    }
+                    if (t.type == 8u && (vec || (elems % 32u) != 0u)) {
+                        err = "unsupported Q8_0 mmproj tensor shape for " + t.name;
+                        return false;
+                    }
+                    const size_t nb = vec ? (elems * 4u) : (elems * 2u);
                     hy4::VitTensor vt;
                     vt.off = (total_b + 255u) & ~(size_t)255u;
                     vt.bytes = nb;
@@ -574,13 +596,47 @@ struct VisionEncoder {
                 for (const auto& t : gf.tensors()) {
                     const uint8_t* src = gf.tensor_data(t);
                     const hy4::VitTensor& vt = vi.T[t.name];
-                    if (t.type == 0u || t.type == 1u) {
-                        std::memcpy(h_w + vt.off, src, vt.bytes);
-                    } else if (t.type == 30u) {
-                        const size_t elems = vt.bytes / 2;
-                        const uint16_t* sb = reinterpret_cast<const uint16_t*>(src);
+                    const bool vec = is_f32_vec(t);
+                    if (vec) {
+                        const size_t elems = vt.bytes / 4u;
+                        float* df = reinterpret_cast<float*>(h_w + vt.off);
+                        if (t.type == 0u) {
+                            std::memcpy(df, src, vt.bytes);
+                        } else if (t.type == 30u) {
+                            const uint16_t* sb = reinterpret_cast<const uint16_t*>(src);
+                            for (size_t i = 0; i < elems; ++i) df[i] = vit_cpu::bf16_to_f32(sb[i]);
+                        } else {
+                            const uint16_t* sh = reinterpret_cast<const uint16_t*>(src);
+                            for (size_t i = 0; i < elems; ++i) df[i] = vit_cpu::fp16_to_f32(sh[i]);
+                        }
+                    } else {
+                        const size_t elems = vt.bytes / 2u;
                         half* dh = reinterpret_cast<half*>(h_w + vt.off);
-                        for (size_t i = 0; i < elems; ++i) dh[i] = static_cast<half>(vit_cpu::bf16_to_f32(sb[i]));
+                        if (t.type == 1u) {
+                            std::memcpy(dh, src, vt.bytes);
+                        } else if (t.type == 0u) {
+                            const float* sf = reinterpret_cast<const float*>(src);
+                            for (size_t i = 0; i < elems; ++i) {
+                                float v = sf[i];
+                                if (v > 65504.0f) v = 65504.0f;
+                                if (v < -65504.0f) v = -65504.0f;
+                                dh[i] = static_cast<half>(v);
+                            }
+                        } else if (t.type == 30u) {
+                            const uint16_t* sb = reinterpret_cast<const uint16_t*>(src);
+                            for (size_t i = 0; i < elems; ++i) dh[i] = static_cast<half>(vit_cpu::bf16_to_f32(sb[i]));
+                        } else if (t.type == 8u) {
+                            const size_t nblocks = elems / 32u;
+                            for (size_t b = 0; b < nblocks; ++b) {
+                                const uint8_t* blk = src + b * 34u;
+                                const uint16_t scale_h = static_cast<uint16_t>(blk[0] | (static_cast<uint16_t>(blk[1]) << 8));
+                                const float d = vit_cpu::fp16_to_f32(scale_h);
+                                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                                for (size_t j = 0; j < 32u; ++j) {
+                                    dh[b * 32u + j] = static_cast<half>(d * static_cast<float>(qs[j]));
+                                }
+                            }
+                        }
                     }
                 }
             } catch (const std::exception& e) {
@@ -594,11 +650,11 @@ struct VisionEncoder {
             if (af.read_at(vi.sec1_off, h_w, vi.sec1_len) < vi.sec1_len) { err = "short read of the vision shard"; af.close(); return false; }
             af.close();
         }
-        arena_cap = 128ull << 20;  // 128 MiB device staging arena (handles F32 16384*1152 = 75.5 MiB pos table cleanly!)
-        arena = dalloc<uint8_t>(arena_cap);
+        arena_cap = 128ull << 20;  // 128 MiB transient device staging arena (allocated per encode, 0 MiB idle!)
+        arena = nullptr;
         loaded = true;
         t_load = vit::tnow() - t0;
-        fprintf(stderr, "[vision] mode=gpu (%s) in pinned host memory: %.2f GB in %.2f s (device arena %.0f MiB)\n",
+        fprintf(stderr, "[vision] mode=gpu (%s) in pinned host memory: %.2f GB in %.2f s (0 MiB idle VRAM; %.0f MiB transient arena per image)\n",
                 is_gguf ? "mmproj-gguf" : "strata", vi.sec1_len / 1e9, t_load, arena_cap / 1048576.0);
         return true;
     }
@@ -661,8 +717,14 @@ struct VisionEncoder {
             wait();
             for (void* q : {(void*)d_rgb, (void*)d_pix, (void*)d_x, (void*)d_pe, (void*)d_h, (void*)d_q, (void*)d_k, (void*)d_v, (void*)d_ff, (void*)d_A, (void*)d_mid})
                 if (q) dfree(q);
+            if (arena) {
+                dfree(arena);
+                arena = nullptr;
+                arena_pos = 0;
+            }
         };
         try {
+            if (!arena) arena = dalloc<uint8_t>(arena_cap);
             d_rgb = dalloc<uint8_t>((size_t)h * w * 3);
             d_pix = dalloc<half>((size_t)Np * 768);
             d_x = dalloc<float>(bN);
@@ -676,6 +738,20 @@ struct VisionEncoder {
             d_mid = dalloc<half>((size_t)M2p * D * 4);
         } catch (...) {
             free_ws();
+            if (mode == VisionMode::Auto && is_gguf && !loaded_path.empty()) {
+                fprintf(stderr, "[vision] GPU workspace OOM -> falling back to CPU vision (0 VRAM)\n");
+                std::string cerr;
+                if (cpu_enc.loaded || cpu_enc.load_gguf(loaded_path, cerr)) {
+                    std::vector<float> h_rows;
+                    if (cpu_enc.encode_host(rgb, h, w, h_rows, cancel, cerr)) {
+                        h2d(rows_out, h_rows.data(), h_rows.size() * sizeof(float));
+                        wait();
+                        return true;
+                    }
+                    err = cerr;
+                    return false;
+                }
+            }
             err = "out of device memory for the vision workspace";
             return false;
         }
@@ -757,20 +833,47 @@ struct VisionCtx {
     }
     bool active() const { return !spans.empty(); }
 
-    // ids = the whole (expanded) prompt, recs = its pictures in order. Encodes every picture (enc must be loaded) into d_rows.
-    bool setup(VisionEncoder& enc, const std::vector<int32_t>& ids, const std::vector<hy4::ImageRec>& recs, int max_chunk, std::string& err) {
+    // ids = the whole (expanded) prompt, recs = its pictures in order.
+    // G4: encodes ONLY pictures ending strictly after `resume_start` (0 ms ViT when all pictures are already in KV!),
+    // while ALWAYS building & uploading full 3D mRoPE `d_tab` & `pos.delta` so post-image text/decode positions stay exact!
+    bool setup_for_resume(VisionEncoder* enc, const std::vector<int32_t>& ids, const std::vector<hy4::ImageRec>& recs,
+                          int resume_start, int max_chunk, int img_tok_id, std::string& err, int* out_encoded_pics = nullptr) {
         release();
-        image_token = enc.vi.c.image_token;
+        if (out_encoded_pics) *out_encoded_pics = 0;
+        image_token = (enc && enc->loaded) ? enc->vi.c.image_token : img_tok_id;
         if (!hy4::build_image_spans(ids, image_token, recs, spans, pos, err)) return false;
-        int total = 0;
-        for (const hy4::ImageSpan& s : spans) total += s.n;
-        n_rows = total;
-        d_rows = dalloc<float>((size_t)total * HID);
-        const double t0 = vit::tnow();
-        for (size_t k = 0; k < recs.size(); ++k) {
-            if (!enc.encode(recs[k].rgb.data(), recs[k].h, recs[k].w, d_rows + (size_t)spans[k].row0 * HID, err)) return false;
+        int total_enc = 0;
+        int n_enc_pics = 0;
+        for (size_t k = 0; k < spans.size(); ++k) {
+            if (spans[k].start + spans[k].n > resume_start) {
+                spans[k].row0 = total_enc;
+                total_enc += spans[k].n;
+                ++n_enc_pics;
+            } else {
+                spans[k].row0 = -1;  // already cached in KV prefix [0, resume_start)
+            }
         }
-        t_encode = vit::tnow() - t0;
+        n_rows = total_enc;
+        if (total_enc > 0) {
+            if (!enc || !enc->loaded) {
+                err = "vision encoder not loaded for uncached image";
+                release();
+                return false;
+            }
+            d_rows = dalloc<float>((size_t)total_enc * HID);
+            const double t0 = vit::tnow();
+            for (size_t k = 0; k < recs.size(); ++k) {
+                if (spans[k].row0 < 0) continue;
+                if (!enc->encode(recs[k].rgb.data(), recs[k].h, recs[k].w, d_rows + (size_t)spans[k].row0 * HID, err)) {
+                    release();
+                    return false;
+                }
+            }
+            t_encode = vit::tnow() - t0;
+        } else {
+            t_encode = 0.0;
+        }
+        if (out_encoded_pics) *out_encoded_pics = n_enc_pics;
         mask.assign(ids.size(), 0);
         for (const hy4::ImageSpan& s : spans)
             for (int j = 0; j < s.n; ++j) mask[s.start + j] = 1;
@@ -783,14 +886,20 @@ struct VisionCtx {
         return true;
     }
 
+    // ids = the whole (expanded) prompt, recs = its pictures in order. Encodes every picture (enc must be loaded) into d_rows.
+    bool setup(VisionEncoder& enc, const std::vector<int32_t>& ids, const std::vector<hy4::ImageRec>& recs, int max_chunk, std::string& err) {
+        return setup_for_resume(&enc, ids, recs, 0, max_chunk, enc.vi.c.image_token, err, nullptr);
+    }
+
     vit::RopeDev rd() const { return vit::RopeDev{d_tab, tab_n, tab_n, pos.delta}; }
 
     // hook 1: after the text embedding of chunk [p0, p0 + T): overwrite the image positions with the image rows
     void embed(float* x, int p0, int T) {
-        if (!active()) return;
+        if (!active() || !d_rows) return;
         std::vector<int32_t> map(T, -1);
         bool any = false;
         for (const hy4::ImageSpan& s : spans) {
+            if (s.row0 < 0) continue;
             const int a = std::max(p0, s.start), b = std::min(p0 + T, s.start + s.n);
             for (int i = a; i < b; ++i) {
                 map[i - p0] = s.row0 + (i - s.start);
@@ -798,12 +907,16 @@ struct VisionCtx {
             }
         }
         if (!any) return;
-        h2d(d_map, map.data(), (size_t)T * 4);
+        // Synchronous H2D copy so stack `map` stays alive until Level Zero DMA completes (prevents heap UAF on G4 resume!)
+        Q().memcpy(d_map, map.data(), (size_t)T * 4).wait();
         vit::scatter_rows(x, d_rows, d_map, T);
     }
     // hook 2: positions of the chunk are not index + 0 any more (a picture is in the context): redo the rope of q (qa rope part) and of the new keys with the 3D positions
     void fixq(const float* q_b, half* qa, int M, int NH, int p0, float theta) { vit::fix_q(q_b, qa, M, NH, p0, theta, rd()); }
     void fixk(const float* kv_a, half* cache, int M, int p0, int ring, float theta) { vit::fix_k(kv_a, cache, M, p0, ring, theta, rd()); }
+    void fixk_bytes(const float* kv_a, uint8_t* cache, int M, int p0, int ring, size_t slot_bytes, size_t rope_off, float theta) {
+        vit::fix_k_bytes(kv_a, cache, M, p0, ring, slot_bytes, rope_off, theta, rd());
+    }
     void iq_rope(const float* iq, half* out, int T, int p0, float theta) { vit::fix_iq(iq, out, T, p0, theta, rd()); }
     void pool_fix(half* pooled, int g_lo, int n, float theta) { vit::fix_pool(pooled, g_lo, n, theta, rd()); }
     // Engram: the contribution is masked at image positions

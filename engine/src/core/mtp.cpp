@@ -110,7 +110,9 @@ void mtp_quant_q4_0(const float* x, void* dst, int64_t n) { ggml_quantize_chunk(
 namespace strata::metal_engine {
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
 void mtp_bind_state(strata::core::QsaState& st);
-bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, std::string& err);
+int64_t mtp_attn_cells();   // the cells the draft layer's attention reads back from its own (geo::BUD)
+int64_t prompt_chunk_max();   // the most rows one prompt chunk (prompt_run's on_chunk) can have
 bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
                int* n_drafts, std::string& err);
 }  // namespace strata::metal_engine
@@ -426,10 +428,18 @@ bool MtpDrafter::make_q4_head(std::string& err) {
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared, bool skip_kv) {
 #if defined(STRATA_GPU_METAL)
-    (void) window; (void) shared; (void) skip_kv;
+    (void) shared; (void) skip_kv;
     g_ = &g;
     ss_ = &ss;
     max_t_ = max_t;
+    // The Metal draft attention reads only the trailing mtp_attn_cells() cells, so prefill() skips the rows before them
+    // (first_needed_for(), #6415). Default ON out-of-the-box; STRATA_METAL_MTP_SKIP=0 computes every row.
+    static const bool skip_on = [] {
+        const char* e = std::getenv("STRATA_METAL_MTP_SKIP");
+        return !(e && std::string(e) == "0");
+    }();
+    // (--mtp-window is the CUDA drafter's attention window: a narrower one here would skip cells the Metal attention reads)
+    window_ = mtp_rows::metal_window(skip_on, window, strata::metal_engine::mtp_attn_cells());
     if (!strata::metal_engine::mtp_load(rt_dir, max_t, err)) return false;
     strata::metal_engine::mtp_bind_state(st_);   // the parked conversation's draft K/V is the window's own buffers
     return true;
@@ -1264,6 +1274,11 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             if (size >= 4 && size % 4 == 0) {
                 dvocab_n = (int64_t) (size / 4);
                 dhead_bytes = (uint64_t) dvocab_n * head_row_bytes + (uint64_t) size;
+                // STRATA_Q6_PACKED=1 (#11214): bind() keeps a packed copy beside the Q6_K rows. Not added where r9700_q4_draft_active():
+                // bind() then cuts the subset to about 50000 rows, so the default file's 106299 priced above cover both copies.
+                if (head_row_bytes == (uint64_t) (g_->n_embd / 256 * 210) && !q4_head_ &&
+                    strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())
+                    dhead_bytes += strata::kernels::native_q6_k_packed_bytes((int) g_->n_embd, (int) dvocab_n);
             }
         }
     }
@@ -1577,8 +1592,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             if (q4_head_ && !make_q4_head(err)) return false;
             if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
                 dhead_plain_ = false;
-                strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
-                                                  "MTP draft head");
+                const int n_in = (int) (row_bytes / 210) * 256;
+                if (strata::kernels::native_q6_k_pack(dhead_, n_in, (int) n_dvocab_, "MTP draft head"))
+                    vram_ += strata::kernels::native_q6_k_packed_bytes(n_in, (int) n_dvocab_);
             }
             // STRATA_MTP_Q8_SM60=1: the subset on the Pascal GEMV like the main head, but packed in place - nothing but
             // record_rest's native_mmvq reads it (the prompt path never does), and a copy would cost its size again
@@ -2345,15 +2361,18 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
 }
 
 namespace {
-bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
+bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err,
+                    cudaError_t* out_ie = nullptr) {
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
     if (!ok) {
         if (graph) cudaGraphDestroy(graph);
+        if (out_ie) *out_ie = ce;
         return false;
     }
     cudaGraphExec_t got = nullptr;   // (a failed instantiate leaves nothing in the member)
     const cudaError_t ie = ce != cudaSuccess ? ce : cudaGraphInstantiate(&got, graph, 0);
+    if (out_ie) *out_ie = ie;
     if (ie != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ie);   // the status that failed
@@ -2369,26 +2388,92 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 }
 }  // namespace
 
+#ifdef STRATA_Q4_LITE
+int MtpDrafter::evict_unused_graphs(int keep_T) {
+#if defined(STRATA_GPU_METAL)
+    (void) keep_T;
+    return 0;
+#else
+    const OnDevice on_device(device_);
+    (void) cudaStreamSynchronize(cs_);
+    int evicted = 0;
+    for (int t = 0; t < kMtpGraphT; ++t) {
+        if (t != keep_T && prefill_exec_[t]) { cudaGraphExecDestroy(prefill_exec_[t]); prefill_exec_[t] = nullptr; ++evicted; }
+        if (t != keep_T && prefill_dev_exec_[t]) { cudaGraphExecDestroy(prefill_dev_exec_[t]); prefill_dev_exec_[t] = nullptr; ++evicted; }
+    }
+    for (int tr = 0; tr < 2; ++tr) {
+        for (int t = 0; t < kMtpGraphT; ++t) {
+            if (t != keep_T && round_exec_[tr][t]) { cudaGraphExecDestroy(round_exec_[tr][t]); round_exec_[tr][t] = nullptr; ++evicted; }
+            if (t != keep_T && step_exec_[tr][t]) { cudaGraphExecDestroy(step_exec_[tr][t]); step_exec_[tr][t] = nullptr; ++evicted; }
+            if (t != keep_T && round_exec_c_[tr][t]) { cudaGraphExecDestroy(round_exec_c_[tr][t]); round_exec_c_[tr][t] = nullptr; ++evicted; }
+            if (t != keep_T && step_exec_c_[tr][t]) { cudaGraphExecDestroy(step_exec_c_[tr][t]); step_exec_c_[tr][t] = nullptr; ++evicted; }
+        }
+    }
+    for (auto& kv : cond_exec_) {
+        if (kv.second) { cudaGraphExecDestroy(kv.second); ++evicted; }
+    }
+    cond_exec_.clear();
+    for (auto& kv : bm_graphs_) {
+        if (kv.second) { cudaGraphExecDestroy(kv.second); ++evicted; }
+    }
+    bm_graphs_.clear();
+    bm_used_.clear();
+    (void) cudaGetLastError();
+    return evicted;
+#endif
+}
+#endif
+
 static_assert(strata::kernels::kQsaAttnMaxSlots < strata::core::kMtpGraphT, "the drafter graph arrays must cover every window width the KQP switches allow");
 
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (T < 1 || T >= kMtpGraphT) { err = "mtp: prefill window out of range"; return false; }
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    copy_i32_from_mapped(tok_, m_tok_, T, cs_);
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
-    return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+        copy_i32_from_mapped(tok_, m_tok_, T, cs_);
+        copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
+        copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
+        const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
+        cudaError_t ie = cudaSuccess;
+        if (finish_capture(cs_, ok, prefill_exec_[T], "prefill", err, &ie)) return true;
+#ifdef STRATA_Q4_LITE
+        if (attempt == 0 && ok && ie == cudaErrorMemoryAllocation) {
+            const int ev = evict_unused_graphs(T);
+            if (ev > 0) {
+                std::fprintf(stderr, "strata mtp: prefill graph OOM (T=%d); evicted %d cached draft graphs and retrying\n", T, ev);
+                err.clear();
+                continue;
+            }
+        }
+#endif
+        return false;
+    }
+    return false;
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (T < 1 || T >= kMtpGraphT) { err = "mtp: prefill window out of range"; return false; }
     if (prefill_dev_exec_[T]) return true;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
-    return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+        const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
+        cudaError_t ie = cudaSuccess;
+        if (finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err, &ie)) return true;
+#ifdef STRATA_Q4_LITE
+        if (attempt == 0 && ok && ie == cudaErrorMemoryAllocation) {
+            const int ev = evict_unused_graphs(T);
+            if (ev > 0) {
+                std::fprintf(stderr, "strata mtp: prefill-dev graph OOM (T=%d); evicted %d cached draft graphs and retrying\n", T, ev);
+                err.clear();
+                continue;
+            }
+        }
+#endif
+        return false;
+    }
+    return false;
 }
 
 bool MtpDrafter::record_round_body(int T, bool coupled, cudaStream_t cs, std::string& err) {
@@ -2513,19 +2598,34 @@ bool MtpDrafter::capture_round(int T, bool coupled, int tier, std::string& err) 
     cudaGraphExec_t& exec = coupled ? round_exec_c_[tier][T] : round_exec_[tier][T];
     if (exec) return true;
     g_mp.init();   // (its allocation before the capture)
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    tier_rec_ = tier;
-    have_pre_rec_ = false;
-    pre_next_rec_ = dual_stream_active() && !top2_env();
-    cond_all_rows_ = false;
-    cond_copy_records_ = true;
-    cond_tail_ = {};
-    cond_gate_fused_ = false;
-    const bool ok = record_round_body(T, coupled, cs_, err);
-    pre_next_rec_ = false;
-    have_pre_rec_ = false;
-    tier_rec_ = 0;
-    return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+        tier_rec_ = tier;
+        have_pre_rec_ = false;
+        pre_next_rec_ = dual_stream_active() && !top2_env();
+        cond_all_rows_ = false;
+        cond_copy_records_ = true;
+        cond_tail_ = {};
+        cond_gate_fused_ = false;
+        const bool ok = record_round_body(T, coupled, cs_, err);
+        pre_next_rec_ = false;
+        have_pre_rec_ = false;
+        tier_rec_ = 0;
+        cudaError_t ie = cudaSuccess;
+        if (finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err, &ie)) return true;
+#ifdef STRATA_Q4_LITE
+        if (attempt == 0 && ok && ie == cudaErrorMemoryAllocation) {
+            const int ev = evict_unused_graphs(T);
+            if (ev > 0) {
+                std::fprintf(stderr, "strata mtp: round graph OOM (T=%d); evicted %d cached draft graphs and retrying\n", T, ev);
+                err.clear();
+                continue;
+            }
+        }
+#endif
+        return false;
+    }
+    return false;
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
@@ -2535,19 +2635,34 @@ bool MtpDrafter::capture_step(int j, bool coupled, int tier, std::string& err) {
     cudaGraphExec_t& exec = coupled ? step_exec_c_[tier][j] : step_exec_[tier][j];
     if (exec) return true;
     g_mp.init();
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    tier_rec_ = tier;
-    have_pre_rec_ = dual_stream_active() && !top2_env();
-    pre_next_rec_ = dual_stream_active() && !top2_env();
-    cond_all_rows_ = false;
-    cond_copy_records_ = true;
-    cond_tail_ = {};
-    cond_gate_fused_ = false;
-    const bool ok = record_step_body(j, coupled, cs_, err);
-    pre_next_rec_ = false;
-    have_pre_rec_ = false;
-    tier_rec_ = 0;
-    return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+        tier_rec_ = tier;
+        have_pre_rec_ = dual_stream_active() && !top2_env();
+        pre_next_rec_ = dual_stream_active() && !top2_env();
+        cond_all_rows_ = false;
+        cond_copy_records_ = true;
+        cond_tail_ = {};
+        cond_gate_fused_ = false;
+        const bool ok = record_step_body(j, coupled, cs_, err);
+        pre_next_rec_ = false;
+        have_pre_rec_ = false;
+        tier_rec_ = 0;
+        cudaError_t ie = cudaSuccess;
+        if (finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err, &ie)) return true;
+#ifdef STRATA_Q4_LITE
+        if (attempt == 0 && ok && ie == cudaErrorMemoryAllocation) {
+            const int ev = evict_unused_graphs(j);
+            if (ev > 0) {
+                std::fprintf(stderr, "strata mtp: step graph OOM (j=%d); evicted %d cached draft graphs and retrying\n", j, ev);
+                err.clear();
+                continue;
+            }
+        }
+#endif
+        return false;
+    }
+    return false;
 }
 
 bool MtpDrafter::capture_cond_chain(int T, int max_steps, bool coupled, int tier, cudaGraphExec_t& out_exec, std::string& err) {
@@ -2762,12 +2877,20 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     return true;
 }
 
+int64_t MtpDrafter::prompt_chunk_max() const {
+#if defined(STRATA_GPU_METAL)
+    return strata::metal_engine::prompt_chunk_max();
+#else
+    return 0;   // (the CUDA drafter keeps the prompt's last window only: first_needed())
+#endif
+}
+
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
 #if defined(STRATA_GPU_METAL)
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
-    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
+    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, this->first_needed_for(cell0, n), err);
 #endif
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.

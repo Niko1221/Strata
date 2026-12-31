@@ -175,7 +175,8 @@ struct SpillCost {
     void saw_read(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(read_bytes_per_ms, (double) bytes / ms); }
     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
     double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
-    bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
+    double threshold_ms(uint64_t bytes) const { return kMargin * round_trip_ms(bytes); }
+    bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > threshold_ms(bytes); }
 };
 
 /// This process's spill folder.  open() makes `<root>`, cleans the dead folders and takes its own; the destructor gives the
@@ -474,30 +475,26 @@ public:
         return m;
     }
 
-    /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
-    /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
-    /// A persistent tier keeps an entry that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation
-    /// failed): the file is intact and reads back once RAM allows.
+    /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry on success
+    /// (unless persistent or peer). False: `out` is unchanged. Both persistent and default temporary tiers keep an entry
+    /// that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation failed): the file stays intact
+    /// and reads back once RAM allows (Q4-73 / #8357).
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error, bool* ram_short = nullptr) {
         if (ram_short) *ram_short = false;
         std::filesystem::path f;
-        bool peer = false, keep = false;
+        bool peer = false, keep_after_ok = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             f = entries_[i].file;
             peer = entries_[i].peer;
-            keep = peer || ns_.persistent();
+            keep_after_ok = peer || ns_.persistent();
             entries_[i].used = ++tick_;
-            if (!peer) {   // kept: a restart finds it again; the next spill that extends it replaces it
+            if (!peer && ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 std::error_code ec;
                 std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
-            }
-            if (!keep) {
-                budget_.drop(entries_[i].bytes);
-                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             }
         }
         SavedConversation image;
@@ -512,10 +509,14 @@ public:
         }
         const bool short_of_ram = !ok && st.error == SessionError::memory;
         if (ram_short) *ram_short = short_of_ram;
-        if (!keep) {
-            std::error_code ec;
-            std::filesystem::remove(f, ec);
-        } else if (!ok && !short_of_ram) {
+        if (ok) {
+            if (!keep_after_ok) {
+                std::lock_guard<std::mutex> lk(mu_);
+                const size_t i = index_locked(serial);
+                if (i != SIZE_MAX) drop_locked(i);
+            }
+            out = std::move(image);
+        } else if (!short_of_ram) {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i != SIZE_MAX) {
@@ -523,7 +524,6 @@ public:
                 else drop_locked(i);   // (a file that does not read back is not tried again; one refused for RAM is)
             }
         }
-        if (ok) out = std::move(image);
         return ok;
     }
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {
@@ -550,15 +550,18 @@ public:
     /// token counts of the deleted entries.
 #ifdef STRATA_WITH_LOOP
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
-                                        bool cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {}) {
+                                        bool cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {},
+                                        uint64_t keep_serial = 0) {
 #else
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
-                                        const std::vector<ConversationCheckpoint>& checks = {}) {
+                                        const std::vector<ConversationCheckpoint>& checks = {}, uint64_t keep_serial = 0) {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
         if (entries_.empty()) return {};
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
+            if (keep_serial != 0 && entries_[i].serial == keep_serial) continue;
+            else
 #ifdef STRATA_WITH_LOOP
             if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
                 superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
@@ -945,10 +948,10 @@ std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, c
 }
 
 /// P2 step 2c: writes parked conversations to the SSD tier on its own thread, so a request's park does not wait for the disk.
-/// At most one image is written at a time and one waits behind it (push() blocks past that): what the writer holds in RAM is at
-/// most two images over the RAM tier's budget, and the physical-RAM gate sees it (it is still allocated).  A written image is not
-/// freed on the writer thread: it is handed back (take_done) to be freed - or reused, it is still in RAM - on the caller's
-/// thread, the one that owns the cache's allocators.  `write` runs on the writer thread and returns the SSD serial (0: failed).
+/// At most one image is being written and one is queued.  push() waits for queue space.  Completed images (including
+/// failed writes) also stay in RAM until the caller collects them with take_done(), even after wait_idle().  Count all
+/// three groups with for_each_held() when sizing memory.  The caller owns the cache's allocators and frees or reuses the
+/// returned images.  `write` runs on the writer thread and returns the SSD serial (0: failed).
 template <class Item>
 class BackgroundWriter {
 public:

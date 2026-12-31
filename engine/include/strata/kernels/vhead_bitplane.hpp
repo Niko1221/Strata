@@ -30,7 +30,10 @@ bool vhead_bitplane_enabled();
 
 /// Build a lossless bit-plane view from a device Q8_0 (ggml_type == 8) or Q6_K (ggml_type == 14) output.weight
 /// matrix of shape [n_out, n_in] (n_in must be a multiple of 256). Returns nullptr if unsupported or OOM.
-BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out);
+/// `runtime_max_rows` (0 = compile-time cap) sizes scratch buffers via WindowWidthContract so a single wide
+/// binary pays zero extra scratch overhead on narrow runs.
+BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out,
+                                          int runtime_max_rows = 0);
 
 /// Free all device buffers owned by `h`. Safe on nullptr.
 void vhead_bitplane_destroy(BitplaneHeadHandle* h);

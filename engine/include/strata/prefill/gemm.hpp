@@ -49,6 +49,26 @@ public:
     /// shape (so the caller falls back to bf16(), with the same ldx).
     bool bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
+    /// HIP (X4): log once after the first prompt how many unique GEMM shapes hit the loaded hipBLASLt / rocBLAS
+    /// tuning table vs fell back ("N of M shapes tuned"). No-op off HIP or when no tuning table is loaded.
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    void log_tuning_summary_once();
+#else
+    void log_tuning_summary_once() {}
+#endif
+
+    /// STRATA_GFX906_HC_F32: the BF16 product Y[T, N] = X[T, K] . W[N, K]^T as an FP32 SGEMM on widened copies
+    /// (the RDNA2 route of gemm.cu, taken regardless of STRATA_RDNA2_SGEMM).
+    bool bf16_sgemm_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                        int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+
+    /// Frees the widened copies bf16_sgemm_f32 / bf16_f16o_f32 keep (tc_w_ / tc_x_); they grow back on the next call.
+    void release_sgemm_scratch();
+
+    /// STRATA_GFX906_HC_F16: the BF16 product Y[T, N] = X[T, K] . W[N, K]^T through Gemm::f16_inplace on FP16 copies.
+    bool bf16_f16o_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                       int64_t ldy = 0, int64_t ldx = 0);
+
 #if defined(STRATA_HALO_Q4_BUILD)
     // Opt-in gfx1151 HC inject. Only the four-column BF16 projection calls this.
     enum class Inject { skip, ready, error };
@@ -114,11 +134,13 @@ public:
     void* stream() const { return stream_; }
     /// Redirect compute and optional dequant side stream when switching into a Green Context (#8962).
     void set_stream(void* stream, void* side_override = nullptr);
-#ifdef STRATA_RTX30_CUDA
-    /// Invalidate cached quantized activation buffer (e.g., Ampere sm_86 shared X_i8 / Q8_1 reuse).
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    /// Invalidate cached quantized activation buffer (MXFP8, W8A8, and Ampere sm_86 X_i8 / Q8_1 reuse).
     /// Must be called at every hyper-connection step boundary so activations are never reused across HC steps.
     void invalidate_x_cache();
-#endif  // STRATA_RTX30_CUDA
+#else
+    void invalidate_x_cache() {}
+#endif
 
 private:
 #if defined(STRATA_HALO_Q4_BUILD)
@@ -150,7 +172,7 @@ private:
     std::vector<W16Entry> w16_;
     struct WCatEntry { const void *p1, *p2; int t1, t2; int64_t n1, n2, k; uint16_t* d; const void *p3 = nullptr; const void *p4 = nullptr; int64_t n3 = 0, n4 = 0; };
     std::vector<WCatEntry> wcat_;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // Persistent row-scaled W8A8 weight cache (STRATA_PF_GEMM_W8A8=1): caches (int8_t* wi8, float* wsc) once per
     // dense weight matrix while keeping safe VRAM headroom, plus shared X_i8 activation reuse within each HC step.
     struct W8A8Entry { const void* p; int type; int64_t n, k; int8_t* wi8; float* wsc; size_t bytes; };
@@ -175,14 +197,20 @@ public:
     /// The engine's own default for the FP16 weight cache when STRATA_PF_W16_CACHE_MIB is not set: true -> sized by the card (weights are cached while
     /// kW16AutoReserve stays free).  generate.cpp sets it on Linux CUDA when the engine runs batch slots (round0212 item 7).  =0 in the environment wins.
     static void set_w16_auto_default(bool on) { w16_auto_default_().store(on); }
+    /// Caller's effective VRAM reserve (`--vram-reserve-mib`, in bytes) so prefill weight caches (W8A8, MXFP8, W16) never eat below it (#10833).
+    static void set_vram_reserve_bytes(uint64_t bytes) { vram_reserve_bytes_().store(bytes, std::memory_order_relaxed); }
+    static uint64_t vram_reserve_bytes() { return vram_reserve_bytes_().load(std::memory_order_relaxed); }
 private:
     static std::atomic<bool>& w16_auto_default_() { static std::atomic<bool> v{false}; return v; }
+    static std::atomic<uint64_t>& vram_reserve_bytes_() { static std::atomic<uint64_t> v{0}; return v; }
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    uint64_t x_epoch_ = 1;            // Bumped at every HC step boundary, rebind, and set_stream
+#endif
 #ifdef STRATA_RTX30_CUDA
     void* ampere_i8_state_ = nullptr; // CUDA 12.8+ sm_86 (STRATA_RTX30_Q4=1 fast): cuBLASLt INT8 / 16F dense prefill state
-    uint64_t x_epoch_ = 1;            // Bumped at every HC step boundary, rebind, and set_stream
     // Shared packed Q8_1 activation cache for dense_i8_tc_prefill_from_q8 (reused only within same HC step)
     void* q81_buf_ = nullptr;
     size_t q81_cap_ = 0;
@@ -203,7 +231,9 @@ private:
     int f16_algo_n_ = 0;
     // RDNA2 (gfx103x, HIP): the product as an SGEMM on FP32 copies (tc_w_, tc_x_); false: the native call runs (gemm.cu)
     bool rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                     float beta, bool bf16);
+                     float beta, bool bf16, bool force = false);
+    bool hip_sgemm_copy(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                        float beta, bool bf16, bool force = false);
     // below sm_80: FP16 (Pascal: fp32) copies of a BF16 product's weight and activation slice (Gemm::bf16);
     // RDNA2: FP32 copies of the weight and an activation slice (Gemm::rdna2_sgemm)
     uint16_t* tc_w_ = nullptr;

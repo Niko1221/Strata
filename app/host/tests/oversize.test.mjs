@@ -55,7 +55,7 @@ test('a short text is returned as it is', async () => {
 
 test('the host serves it at /api/chat/oversize, from the chat\'s own folder and the loaded model', () => {
   const index = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-  const at = index.indexOf("path === '/api/chat/oversize'");
+  const at = index.indexOf("is('POST', '/api/chat/oversize')");
   assert.ok(at > 0);
   const route = index.slice(at, at + 900);
   assert.match(route, /prepareOversized\(/);

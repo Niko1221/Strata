@@ -18,11 +18,13 @@
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/qwen4_xe2_w3.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/core/gguf_expert_source.hpp"
 #include "../../../src/prefill/mmq_resident_sort.hpp"
 #include "../../../src/prefill/wmma_gemm.h"
 #include "strata/core/mtp.hpp"
+#include "strata/core/native_dense.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
 #if defined(STRATA_HAVE_Q4S)
@@ -206,7 +208,7 @@ void experts(const Batch&, int, int64_t, const void*, const void*, const int32_t
 bool native_supported(int, int) { return false; }
 void quantize_act_native(const float*, int64_t, int64_t, void*, void*) {}
 void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
-                    float*, void*) {}
+                    float*, void*, bool, bool*) {}
 }  // namespace strata::prefill::fused
 #endif
 
@@ -1742,7 +1744,7 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
                    core::SessionState &ss, core::ExpertSource *src,
                    const core::ExpertCache *cache, const int32_t *host_res,
                    int64_t chunk, void *stream, std::string &err, void *borrow,
-                   uint64_t borrow_bytes, bool borrow_spill) try {
+                   uint64_t borrow_bytes, bool borrow_spill, int64_t /*kv_stage_cells*/) try {
     if (borrow_spill) {
         err = "prefill: a hybrid borrowed/owned layout (--prefill-head-alias) is not in the SYCL port";
         return false;
@@ -2243,7 +2245,7 @@ int Prefill::pp_stg_used_hi() const {
 }
 
 bool Prefill::relayout(int64_t chunk, void *borrow, uint64_t borrow_bytes,
-                       std::string &err, int64_t /*tail*/) try {
+                       std::string &err, int64_t /*tail*/, int64_t /*kv_stage_cells*/) try {
     Impl& m = *impl_;
     if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
@@ -2938,9 +2940,10 @@ void Prefill::set_ring_budget(int slots, int64_t small_max) {
 double Prefill::pinned_share() { return g_pinned_share; }
 int64_t Prefill::stream_all_min_tokens() { return stream_all_min(); }
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t /*tail*/) {
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t /*tail*/, int64_t /*kv_stage_cells*/) {
     return bytes_needed_impl(g, ss, chunk, false, src);
 }
+int64_t Prefill::kv_stage_cells() const { return 0; }
 // The shared header (include/strata/prefill/prefill.hpp) carries the lent layout's MMQ tail (loan_rules.hpp) and the card's expert share for the
 // switch-point rule. The SYCL engine has no tail buffers (no MMQ), so these members answer "no tail" (-1, room for any chunk) and the parameters
 // are accepted and ignored; the interface is kept in step with the header, the layouts behave as before the tail existed.
@@ -2957,7 +2960,8 @@ uint64_t Prefill::bytes_needed_owned(const core::ModelGeometry& g, const core::S
 }
 
 uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                    bool owned_pages, bool src, int64_t /*tail*/, bool /*compact*/) {
+                                    bool owned_pages, bool src, int64_t /*tail*/, bool /*compact*/,
+                                    int64_t /*kv_stage_cells*/) {
     // the same allocation sequence as `init`, counted
     const size_t T = (size_t) chunk;
     bool ok = true;
@@ -4100,11 +4104,30 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
           std::exit(1);
         }
         };
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+        // F24 / #12321: Linux xe CCS driver resets long uninterrupted command batches (preempt_timeout_us /
+        // job_timeout_ms -> UR_RESULT_ERROR_DEVICE_LOST) during sustained Qwen4 prefill on Battlemage (e.g.
+        // Arc Pro B70). Drain the in-order queue every N layers (default 4 for T >= 1024; 0 disables) so each
+        // CCS submission completes well inside the kernel watchdog budget.
+        static const int xe_sync_layers_env = [] {
+            const char* v = std::getenv("STRATA_SYCL_XE_PREFILL_SYNC_LAYERS");
+            return (v != nullptr && v[0] != '\0') ? std::atoi(v) : -1;
+        }();
+        const int xe_sync_layers =
+            (xe_sync_layers_env >= 0)
+                ? xe_sync_layers_env
+                : ((T >= 1024 && strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage) ? 4 : 0);
+#endif
         for (int64_t l = LB; l < LE; ++l) {
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             workload_trace::ContextGuard layer_context(p0, T, l);
             workload_trace::Scope layer_trace("prefill.layer", cs, T);
             if (l > LB) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", l - 1);
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+            if (xe_sync_layers > 0 && l > LB && ((l - LB) % xe_sync_layers) == 0) {
+                m.cs->wait();
+            }
+#endif
             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
             const core::LayerView v(*m.wt, l);
             if (l == std::max<int64_t>(LB, 1) && !ple_land()) return false;   // the PLE rows, read from layer 1 on
@@ -4203,6 +4226,21 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
+                core::WeightRef wd_q8_view, wu_q8_view;
+                if (wd->data == nullptr && wd->hc_q8 != nullptr) {
+                    const uint16_t* p = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
+                    if (!p) { err = "prefill: STRATA_HC_Q8 view unavailable for " + sd; return false; }
+                    wd_q8_view = *wd;
+                    wd_q8_view.data = const_cast<uint16_t*>(p);
+                    wd = &wd_q8_view;
+                }
+                if (wu->data == nullptr && wu->hc_q8 != nullptr) {
+                    const uint16_t* p = core::NativeDense::hc_bf16_view(*wu, m.cs, 1, 0);
+                    if (!p) { err = "prefill: STRATA_HC_Q8 view unavailable for " + su; return false; }
+                    wu_q8_view = *wu;
+                    wu_q8_view.data = const_cast<uint16_t*>(p);
+                    wu = &wu_q8_view;
+                }
                 pt.mark(kPfHc, cs);
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
                 const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
@@ -4410,8 +4448,25 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     pfh("ab", m.ab, T, 2 * HV * 4);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool mixer = false;
+                    if (gdn_index == ss.gdn_ord0)
+                        strata::kernels::qwen4_xe2_w3_gdn_invalidate();
+                    if (m.co_segs.empty() && !pfh_on && m.y != m.qkv &&
+                        strata::kernels::qwen4_xe2_w3_gdn_prefill_enabled(m.cs)) {
+                        if (strata::kernels::qwen4_xe2_w3_try_gdn_prefill(
+                                (int) gdn_index, (int) g.ssm_k_heads, (int) HV, (int) g.ssm_state_size, (int) T,
+                                state, conv, m.qkv, m.ab, m.z, (const float*) wc->data, (const float*) wdt->data,
+                                (const float*) wsa->data, (const float*) wnm->data, m.y_h, (int) (ld_y ? ld_y : ZV),
+                                EPS, m.cs)) {
+                            static std::once_flag w3_gdn_pf_log;
+                            std::call_once(w3_gdn_pf_log, [] {
+                                std::fprintf(stderr, "strata prefill: Wave-3 Xe2 GDN compact-WY active\n");
+                            });
+                            pt.mark(kPfGdnRec, cs);
+                            mixer = true;
+                        }
+                    }
 #ifdef STRATA_HAS_QWEN4_GDN_C16
-                    if (m.co_segs.empty()) {
+                    if (!mixer && m.co_segs.empty()) {
                         static const bool c16_requested = [] {
                             const char* value = std::getenv("STRATA_SYCL_QWEN4_GDN_C16");
                             return !value || value[0] != '0';
@@ -5118,6 +5173,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         if constexpr (N != 2048 || kFF != 512 || K != 8 || NE != 256) return false;
                         if (!gpu_routes || !m.q4s_active_groups || T < min_routes || T > 262144 ||
                             m.shared == m.mixed || !m.GU || !lay.sk || m.g->n_expert != NE ||
+#if defined(STRATA_Q4_LITE)
+                            m.cache->banked() ||
+#endif
                             m.cache->slots() < m.g->n_layers * NE) return false;
                         kernels::Q4sResidentLayer layer{m.cache->device_slot(0), {}};
                         const auto* slots = m.host_res + l * NE;
@@ -5156,6 +5214,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             return !v || v[0] != '0';
                         }();
                         if (!gguf_dev_i8 || !all_cached || m.borrowed || m.pp || m.pair_live || !m.host_res ||
+#if defined(STRATA_Q4_LITE)
+                            m.cache->banked() ||
+#endif
                             !m.q4s_active_groups || !m.q4s_ptr_dev || !m.q4s_start_dev || !m.q4s_tok_dev || !m.GU ||
                             !m.cs->is_in_order() || std::getenv("STRATA_DBG_NAN") || !lay.native || lay.sk ||
                             use_mmq || fused_l || had_gu || had_d || m.g->n_expert != NE ||
@@ -5163,13 +5224,16 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             !strata::prefill::i8::battlemage(m.cs) || !strata::prefill::i8::available(m.cs))
                             return false;
                         const auto& f = lay.fmt[size_t(l)];
-                        auto ok_gu_t = [](int t) {
+                        const bool kq_i8 = strata::prefill::i8::kq_i8_enabled();
+                        auto ok_gu_t = [kq_i8](int t) {
                             return t == 12 || t == 13 || t == 14 || t == 23 || t == 8 || t == 7 ||
-                                   t == 21 || t == 18 || t == 22;
+                                   t == 21 || t == 18 || t == 22 ||
+                                   (kq_i8 && (t == 10 || t == 11 || t == 42));
                         };
-                        auto ok_dn_t = [](int t) {
+                        auto ok_dn_t = [kq_i8](int t) {
                             return t == 12 || t == 13 || t == 14 || t == 23 || t == 8 || t == 7 ||
-                                   t == 20 || t == 42;
+                                   t == 20 || t == 42 ||
+                                   (kq_i8 && (t == 10 || t == 11));
                         };
                         if (f.tail_off || (f.up_off & 3) || (f.down_off & 3) ||
                             !ok_gu_t(f.gu_type) || !ok_dn_t(f.d_type)) return false;
@@ -5216,6 +5280,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         const auto device_experts_tla = [&] {
                             if constexpr (N != 2048 || kFF != 512 || K != 8) return false;
                             if (!qwen4_bmg::grouped_prefill() || !all_cached || m.borrowed || m.pp || m.pair_live || !m.host_res ||
+#if defined(STRATA_Q4_LITE)
+                                m.cache->banked() ||
+#endif
                                 !m.cs->is_in_order() || std::getenv("STRATA_DBG_NAN") || !qwen4_bmg::supported(m.cs->get_device()) ||
                                 !strata::bmg::experts_enabled() || strata::prefill::xmx::mode() != 0 ||
                                 strata::bmg::env_tri("STRATA_SYCL_QWEN4_EXPERTS") == strata::bmg::Mode::Disabled ||
@@ -6453,6 +6520,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         // held group of staged experts as above
                         const int i8m = i8_mode(m.cs);
                         const auto& f_i8 = lay.fmt[(size_t) l];
+                        const bool kq_i8 = strata::prefill::i8::kq_i8_enabled();
                         const bool ok_i8_fmt = strata::core::kCompiledGeometry.n_embd == 2560
                             ? ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22 ||
                                 (f_i8.gu_type == 16 && strata::prefill::i8::iq2_xxs_enabled())) &&
@@ -6460,8 +6528,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                f_i8.n_ff == 640 && f_i8.n_embd == 2560)
                             : ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22 || f_i8.gu_type == 23 ||
                                 (f_i8.gu_type == 16 && strata::prefill::i8::iq2_xxs_enabled()) ||
+                                (kq_i8 && (f_i8.gu_type == 10 || f_i8.gu_type == 11 || f_i8.gu_type == 42)) ||
                                 f_i8.gu_type == 12 || f_i8.gu_type == 13 || f_i8.gu_type == 14 || f_i8.gu_type == 8 || f_i8.gu_type == 7) &&
                                (f_i8.d_type == 20 || f_i8.d_type == 42 || f_i8.d_type == 23 ||
+                                (kq_i8 && (f_i8.d_type == 10 || f_i8.d_type == 11)) ||
                                 f_i8.d_type == 12 || f_i8.d_type == 13 || f_i8.d_type == 14 || f_i8.d_type == 8 || f_i8.d_type == 7) &&
                                f_i8.n_ff >= 256 && f_i8.n_ff % 256 == 0 &&
                                f_i8.n_embd >= 256 && f_i8.n_embd % 256 == 0);
@@ -6571,7 +6641,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
 #else
                         constexpr bool direct_kq = false;
 #endif
-                        const bool qwen4_direct = direct_kq || (bmg_pipeline && format && !m.pp &&
+                        const bool qwen4_direct = direct_kq || (bmg_pipeline && all_cached && !m.borrowed && format && !m.pp &&
                             (!stream_all || seq_start[(size_t)l] == seq_start[(size_t)l + 1]) && !use_mmq &&
                             !xmx2 && !f16_pairs && !compact_input && !local_hidden && !had_gu && !had_d &&
                             N == 2048 && kFF == 512 && format->gu_type == 23 && format->d_type == 12 && !format->tail_off &&
@@ -7600,6 +7670,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);
         }
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+        else if (xe_sync_layers > 0) {
+            // Drain chunk end when on_chunk/on_stage_chunk are unset so multi-chunk prompts never stack
+            // unbounded CCS ring work across chunks on Linux xe.
+            m.cs->wait();
+        }
+#endif
     }
     // Do not drain the successor here. This is the overlap: an intermediate
     // stage can return while later GPUs are still processing the previous chunk.

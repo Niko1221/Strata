@@ -310,11 +310,12 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_PROMPT_CHUNK=N` | Prompt chunk size (default 2048 resident; see streaming above) |
 | `STRATA_METAL_MTP_Q8=0` | The draft layer's matrices in BF16 instead of Q8_0 |
 | `STRATA_METAL_MTP_CHAIN=0` | One GPU submission per draft step instead of one per round |
+| `STRATA_METAL_MTP_SKIP=0` | Compute every draft prompt row instead of skipping rows outside the draft attention window (default on: skips unreachable rows while preserving every mid-prompt checkpoint's window, `#6415`) |
 | `Q4M_DECODE_PAIR=1` | Experimental Qwen4 `.strata` routed experts: share weight unpacking between two tokens that select the same expert in a multi-token decode window |
 | `STRATA_METAL_FUSE=0`, `STRATA_METAL_LAZY_FOLD=0` | Turn off two decode fusions (same tokens, slower) |
 | `STRATA_METAL_GDN_REUSE=1` | Experimental single-sequence decode: retain the final GDN state from verification so a fully accepted window needs no recurrence replay. Uses one extra GDN state buffer per layer |
 | `STRATA_METAL_PROMPT_EXPERTS=v3` | The M5 layout for the prompt's expert GEMMs. Fails on an M1 Max, so it is off there (default v2) |
-| `STRATA_METAL_STREAM=1` / `=0` | Stream the experts from the SSD even when the pack fits / never (the default decides by size) |
+| `STRATA_METAL_STREAM=1` / `=0` | Stream the experts from the SSD even when the pack fits / never (the default decides by size). A Qwen4 `.strata` pack maps its experts either way and reads its prompt as it does when resident, in chunks of 1024 on a streaming Mac below 96 GB |
 | `STRATA_METAL_CONTIG=0` | Streaming: read the model file even when the experts' copy is there |
 | `STRATA_METAL_ARENA_GB=N`, `STRATA_METAL_KEEP_FREE_GB=N` | Streaming: the arena's size, or the memory left to macOS |
 | `STRATA_METAL_LEAVE_SHARE=0.4` | Streaming, 64 GB or more: the share of the RAM left to macOS when the footprint cap is set |

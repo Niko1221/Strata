@@ -45,12 +45,16 @@ def is_glimmer_exe(exe) -> bool:
 def is_glimmer_model_path(path) -> bool:
     if _mk.is_muse_model_path(path):
         return True
-    p = Path(str(path or ""))
+    p = Path(str(path or "").replace("\\", "/"))
     name = p.name.lower()
     if name in ("2.5.gguf", "2.75.gguf", "3.0.gguf", "3.25.gguf"):
         parent = p.parent.name.lower()
         return any(tok in parent for tok in ("glimmer", "muse", "gsq"))
     return False
+
+
+def slot_cache_args(args: list[str], cfg: dict, exe: str | None, *, announce: bool = True) -> list[str]:
+    return _mk.slot_cache_args(args, cfg, exe, announce=announce)
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
@@ -73,5 +77,5 @@ def end_ids(tokenizer) -> set[int]:
     return _mk.end_ids(tokenizer)
 
 
-def extra_prompt_tokens(paths) -> int:
-    return _mk.extra_prompt_tokens(paths)
+def extra_prompt_tokens(paths, *, patch_count: int, info: dict | None = None) -> int:
+    return _mk.extra_prompt_tokens(paths, patch_count=patch_count, info=info)

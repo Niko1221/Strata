@@ -132,7 +132,9 @@ test('items 3, 7, 10: what the agent sends the model is small, plain, and carrie
   const req = worker.requests.find(r => r.toolNames.length);
   assert.ok(req, 'a request with tools');
   assert.equal(req.params.chat_template_kwargs.enable_thinking, false, 'Thinking Off reaches the model request');
-  for (const kept of ['pwsh', 'read', 'write', 'edit', 'glob', 'grep', 'workflow', 'create_goal', 'update_goal', 'get_goal', 'skill', 'subagent_fork']) assert.ok(req.toolNames.includes(kept), `${kept} is offered (owner decision: the goal, skill, workflow and fork tools stay)`);
+  const shell = process.platform === 'win32' ? 'pwsh' : 'bash';
+  assert.deepEqual(req.toolNames.filter(name => name === 'pwsh' || name === 'bash'), [shell], 'the preset offers exactly the platform shell');
+  for (const kept of ['read', 'write', 'edit', 'glob', 'grep', 'workflow', 'create_goal', 'update_goal', 'get_goal', 'skill', 'subagent_fork']) assert.ok(req.toolNames.includes(kept), `${kept} is offered (owner decision: the goal, skill, workflow and fork tools stay)`);
 });
 
 // The Reasoning menu in the agent: every level reaches the model server as chat_template_kwargs, and an unset menu is Medium (owner decision).

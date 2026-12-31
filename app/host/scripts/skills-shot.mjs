@@ -9,7 +9,6 @@ const browser = await chromium.launch({ executablePath: chrome, headless: true }
 try {
   const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
   await page.goto(`${BASE}/`);
-  const skip = page.getByText('Go straight to the app'); await skip.waitFor({ timeout: 8000 }).then(() => skip.click()).catch(() => {});
   await page.getByText('Skills', { exact: true }).first().click();
   await page.waitForSelector('.skills-page', { timeout: 15000 });
   await page.waitForTimeout(600);

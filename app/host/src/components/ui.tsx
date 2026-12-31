@@ -10,6 +10,7 @@ import { tr } from '../lib/i18n';
 import { createContext, useContext, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type AriaAttributes, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { cx, userError } from '../lib/format';
+import { useCopy } from '../lib/use-copy';
 import { plainFailure } from '../lib/plain-errors';
 import { dismissActionError, dismissToast, holdToast, releaseToast, useStore } from '../lib/store';
 import { isTopSurface, useSurfaceFocus } from '../lib/focus';
@@ -17,7 +18,7 @@ import { measureFrame, placeAnchored } from '../lib/overlay-place';
 /* -------------------------------------------------------------------- icon */
 export type IconName = 'pause' | 'play' | 'activity' | 'arrow-up' | 'plus' | 'shield' | 'computer'
 // Authored for the shell: see docs/design-system-notes.md.
- | 'panel' | 'search' | 'sliders' | 'folder' | 'folder-plus' | 'file' | 'ellipsis' | 'pencil' | 'pin' | 'quote' | 'x' | 'attach' | 'bolt' | 'branch' | 'chat' | 'check' | 'chevron' | 'clock' | 'copy' | 'cpu' | 'disk' | 'download' | 'error' | 'experts' | 'gauge' | 'gpu' | 'image' | 'info' | 'expand' | 'contract' | 'layers' | 'models' | 'skills' | 'engine' | 'family-qwen' | 'model-file' | 'link' | 'memory' | 'mic' | 'moon' | 'new-chat' | 'refresh' | 'send' | 'settings' | 'stop' | 'sun' | 'thermometer' | 'thinking' | 'tool' | 'trash' | 'warning';
+ | 'panel' | 'panel-right' | 'search' | 'sliders' | 'folder' | 'folder-plus' | 'file' | 'ellipsis' | 'pencil' | 'pin' | 'quote' | 'x' | 'attach' | 'bench' | 'bolt' | 'branch' | 'chat' | 'check' | 'chevron' | 'clock' | 'copy' | 'cpu' | 'disk' | 'download' | 'error' | 'experts' | 'gauge' | 'gpu' | 'image' | 'info' | 'expand' | 'contract' | 'layers' | 'models' | 'reddit' | 'skills' | 'social-x' | 'engine' | 'family-qwen' | 'model-file' | 'link' | 'memory' | 'mic' | 'moon' | 'new-chat' | 'refresh' | 'send' | 'settings' | 'stop' | 'sun' | 'thermometer' | 'thinking' | 'tool' | 'trash' | 'warning';
 export function Icon({ name, size, className, style, }: {
     name: IconName;
     size?: number;
@@ -25,7 +26,7 @@ export function Icon({ name, size, className, style, }: {
     style?: CSSProperties;
 }) {
     return (<svg className={cx('st-icon', className)} style={{ width: size, height: size, ...style }} aria-hidden="true" focusable="false">
-      <use href={`/icons/sprite.svg?v=2#i-${name}`}/>
+      <use href={`/icons/sprite.svg?v=4#i-${name}`}/>
     </svg>);
 }
 /* ------------------------------------------------------------------ button */
@@ -72,44 +73,6 @@ export function Panel({ children, className, pad, }: {
 }) {
     return <section className={cx('st-card', !pad && 'st-card--flush', className)}>{tr(children)}</section>;
 }
-export function PanelHead({ title, sub, right, icon, }: {
-    title: ReactNode;
-    sub?: ReactNode;
-    right?: ReactNode;
-    icon?: IconName;
-}) {
-    return (<header className="st-card__head">
-      {tr(icon ? <Icon name={icon} size={18} className="st-card__headicon"/> : null)}
-      <div className="col" style={{ minWidth: 0, flex: 1 }}>
-        {/* A real h3 so the document has an outline below the h2 section heads;
-            styled exactly as before. */}
-        <h3 className="h4">{tr(title)}</h3>
-        {tr(sub ? <div className="small muted">{tr(sub)}</div> : null)}
-      </div>
-      {tr(right)}
-    </header>);
-}
-/* -------------------------------------------------------------------- pill */
-export function Pill({ children, tone = 'plain', dot, badge, className, }: {
-    children: ReactNode;
-    tone?: 'plain' | 'accent' | 'info' | 'warn' | 'danger';
-    dot?: boolean;
-    /** `badge` renders the 24px badge treatment instead of the 30px status pill. */
-    badge?: boolean;
-    className?: string;
-}) {
-    const toneClass = {
-        plain: undefined,
-        accent: badge ? 'st-badge--generating' : 'st-pill--accent',
-        info: badge ? 'st-badge--reading' : 'st-pill--info',
-        warn: badge ? 'st-badge--queued' : 'st-pill--warn',
-        danger: badge ? 'st-badge--error' : 'st-pill--danger',
-    }[tone];
-    return (<span className={cx(badge ? 'st-badge' : 'st-pill', toneClass, className)}>
-      {tr(dot && !badge ? <span className="st-pill__dot"/> : null)}
-      {tr(children)}
-    </span>);
-}
 /* --------------------------------------------------------------------- bar */
 export function Bar({ value, tone = 'accent', size, indeterminate, label = 'Progress', }: {
     value: number;
@@ -118,8 +81,10 @@ export function Bar({ value, tone = 'accent', size, indeterminate, label = 'Prog
     indeterminate?: boolean;
     label?: string;
 }) {
-    return (<div className={cx('st-progress', size === 'sm' && 'st-progress--sm', size === 'lg' && 'st-progress--lg', indeterminate && 'st-progress--indeterminate')} data-tone={tone === 'accent' ? undefined : tone} role="progressbar" aria-label={tr(label)} aria-valuenow={indeterminate ? undefined : Math.round(value)} aria-valuemin={0} aria-valuemax={100}>
-      <div className="st-progress__bar" style={{ width: `${Math.max(0, Math.min(100, value))}%` }}/>
+    indeterminate ||= !Number.isFinite(value);
+    const percent = indeterminate ? 0 : Math.max(0, Math.min(100, value));
+    return (<div className={cx('st-progress', size === 'sm' && 'st-progress--sm', size === 'lg' && 'st-progress--lg', indeterminate && 'st-progress--indeterminate')} data-tone={tone === 'accent' ? undefined : tone} role="progressbar" aria-label={tr(label)} aria-valuenow={indeterminate ? undefined : Math.round(percent)} aria-valuemin={0} aria-valuemax={100}>
+      <div className="st-progress__bar" style={{ width: indeterminate ? undefined : `${percent}%` }}/>
     </div>);
 }
 /* ---------------------------------------------------------------- segments */
@@ -138,14 +103,17 @@ export function Seg<T extends string>({ value, options, onChange, ariaLabel, pan
     /** Supply the associated panel ID for actual tabs; omit for segmented values. */
     panelId?: string;
 }) {
+    const tabStop = options.find(o => o.value === value && !o.disabled) ?? options.find(o => !o.disabled);
     return (<div className="st-tabs" role={panelId ? 'tablist' : 'radiogroup'} aria-label={tr(ariaLabel)}>
-      {tr(options.map((o) => (<button key={o.value} type="button" role={panelId ? 'tab' : 'radio'} id={panelId ? `${panelId}-tab-${o.value}` : undefined} className="st-tab" aria-checked={panelId ? undefined : value === o.value} aria-selected={panelId ? value === o.value : undefined} aria-controls={panelId} disabled={o.disabled} tabIndex={value === o.value ? 0 : -1} onKeyDown={e => {
+      {tr(options.map((o) => (<button key={o.value} type="button" role={panelId ? 'tab' : 'radio'} id={panelId ? `${panelId}-tab-${o.value}` : undefined} className="st-tab" aria-checked={panelId ? undefined : value === o.value} aria-selected={panelId ? value === o.value : undefined} aria-controls={panelId} disabled={o.disabled} tabIndex={tabStop === o ? 0 : -1} onKeyDown={e => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
                 if (!['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key))
                     return;
                 e.preventDefault();
                 const available = options.map((item, index) => ({ item, index })).filter(({ item }) => !item.disabled);
                 const at = available.findIndex(({ item }) => item === o);
-                const nextAt = e.key === 'Home' ? 0 : e.key === 'End' ? available.length - 1 : (at + (e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1) + available.length) % available.length;
+                const right = getComputedStyle(e.currentTarget).direction === 'rtl' ? 'ArrowLeft' : 'ArrowRight';
+                const nextAt = e.key === 'Home' ? 0 : e.key === 'End' ? available.length - 1 : (at + (e.key === right || e.key === 'ArrowDown' ? 1 : -1) + available.length) % available.length;
                 const next = available[nextAt]?.index;
                 if (next === undefined)
                     return;
@@ -156,35 +124,13 @@ export function Seg<T extends string>({ value, options, onChange, ariaLabel, pan
         </button>)))}
     </div>);
 }
-/* ------------------------------------------------------------------- steps */
-export interface StepDef {
-    n: number;
-    label: string;
-}
-export function Steps({ steps, current }: {
-    steps: StepDef[];
-    current: number;
-}) {
-    return (<div className="setup-progress"><p className="steps-current small">{tr("Step ")}{tr(current)}{tr(" of ")}{tr(steps.length)} · {tr(steps.find(s => s.n === current)?.label)}</p><div className="steps" role="list" aria-label={tr("Setup progress")}>
-      {tr(steps.map((s) => {
-            const state = s.n < current ? 'done' : s.n === current ? 'active' : 'todo';
-            return (<div key={s.n} className="step" data-state={state} role="listitem" 
-            /* Omitted rather than "false" when not current: the attribute is
-               supposed to mark one thing, and a query for it should find one. */
-            aria-current={state === 'active' ? 'step' : undefined}>
-            <span className="step__n">{tr(s.n)}</span>
-            <span>·</span>
-            <span>{tr(s.label)}</span>
-          </div>);
-        }))}
-    </div></div>);
-}
 /* ------------------------------------------------------------------ fields */
 const FieldContext = createContext<{
     label: string;
     description?: string;
 } | null>(null);
-export function Field({ label, hint, impact, children, wide, }: {
+export function Field({ label, hint, impact, children, wide, settingsTarget }: {
+    settingsTarget?: string;
     label: ReactNode;
     hint?: ReactNode;
     /** What the current value actually costs. Shown where the choice is made
@@ -195,7 +141,7 @@ export function Field({ label, hint, impact, children, wide, }: {
 }) {
     const id = useId();
     return (<FieldContext.Provider value={{ label: `${id}-label`, description: hint || impact ? `${id}-description` : undefined }}>
-    <div className="field" role="group" aria-labelledby={`${id}-label`}>
+    <div className="field" data-settings-target={settingsTarget} role="group" aria-labelledby={`${id}-label`}>
       <div className="field__main">
         <div className="field__label" id={`${id}-label`}>{tr(label)}</div>
         <div id={`${id}-description`}>
@@ -217,7 +163,7 @@ export function Field({ label, hint, impact, children, wide, }: {
  * `aria-activedescendant` tracking the highlighted option, and the popup renders
  * through a portal so it can never end up nested inside another glass surface.
  */
-export function Select<T extends string>({ value, valueSuffix, options, onChange, ariaLabel, disabled = false, menuSize = 'standard', menuMinWidth, menuWidth, menuClassName, optionIcon, singleLine = false, translateLabels = true, }: {
+export function Select<T extends string>({ value, valueSuffix, options, onChange, ariaLabel, initialFocus, disabled = false, menuSize = 'standard', menuMinWidth, menuWidth, menuClassName, optionIcon, singleLine = false, translateLabels = true, }: {
     value: T;
     valueSuffix?: ReactNode;
     /** Keep custom names and font families verbatim. */
@@ -227,11 +173,13 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
         value: T;
         label: string;
         title?: string;
+        detail?: string;
         disabled?: boolean;
     }[];
     onChange: (v: T) => void;
     ariaLabel?: string;
     disabled?: boolean;
+    initialFocus?: boolean;
     menuSize?: 'standard' | 'comfortable';
     menuMinWidth?: number;
     /** Override popup width while keeping the trigger unchanged. */
@@ -251,13 +199,16 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
         width: number;
         maxHeight: number;
     } | null>(null);
-    const [cursor, setCursor] = useState(0);
-    const [typed, setTyped] = useState('');
+    // A native snapshot can reorder or remove options while the menu is open.
+    // Enter must never accept whatever happened to replace the highlighted row.
+    const [highlight, setHighlight] = useState<T>();
+    const cursor = open ? options.findIndex(o => !o.disabled && o.value === highlight) : -1;
+    const search = useRef({ text: '', at: 0 });
     const current = options.find((o) => o.value === value);
     const optionLabel = (label: string) => translateLabels ? tr(label) : label;
     const close = useCallback((refocus = true) => {
         setOpen(false);
-        setTyped('');
+        search.current.text = '';
         if (refocus)
             triggerRef.current?.focus();
     }, []);
@@ -283,7 +234,7 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
         if (!next)
             return;
         setPlaced(next);
-        setCursor(Math.max(0, options.findIndex((o) => o.value === value)));
+        setHighlight(options.find(o => o.value === value && !o.disabled)?.value ?? options.find(o => !o.disabled)?.value);
         setOpen(true);
     }, [options, value, placeList]);
     // Once the list is on the screen its real height is known: place it again with that.
@@ -316,11 +267,26 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
             document.removeEventListener('pointerdown', onDocDown, true);
         };
     }, [open, close, placeList]);
+    useLayoutEffect(() => {
+        if (!open) return;
+        if (disabled || !options.length) close(false);
+        else if (cursor < 0) setHighlight(undefined);
+    }, [open, cursor, options.length, disabled, close]);
     useEffect(() => {
-        if (open)
+        if (open && cursor >= 0)
             document.getElementById(`${listId}-${cursor}`)?.scrollIntoView({ block: 'nearest' });
     }, [open, cursor, listId]);
+    function move(from: number, step: 1 | -1) {
+        for (let count = 0; count < options.length; count++) {
+            from = (from + step + options.length) % options.length;
+            if (!options[from].disabled) {
+                setHighlight(options[from].value);
+                return;
+            }
+        }
+    }
     function onKeyDown(e: React.KeyboardEvent) {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if (!open) {
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
@@ -336,25 +302,25 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
                 break;
             case 'ArrowDown':
                 e.preventDefault();
-                setCursor((c) => (c + 1) % options.length);
+                move(cursor, 1);
                 break;
             case 'ArrowUp':
                 e.preventDefault();
-                setCursor((c) => (c - 1 + options.length) % options.length);
+                move(cursor < 0 ? 0 : cursor, -1);
                 break;
             case 'Home':
                 e.preventDefault();
-                setCursor(0);
+                move(-1, 1);
                 break;
             case 'End':
                 e.preventDefault();
-                setCursor(options.length - 1);
+                move(0, -1);
                 break;
             case 'Enter':
             case ' ':
                 e.preventDefault();
-                if (!options[cursor].disabled)
-                    onChange(options[cursor].value);
+                if (cursor < 0) return;
+                onChange(options[cursor].value);
                 close();
                 break;
             case 'Tab':
@@ -364,33 +330,37 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
                 // Typeahead: consecutive letters narrow the match, as a native select does.
                 if (e.key.length !== 1 || !/\S/.test(e.key))
                     return;
-                const next = typed + e.key.toLowerCase();
-                const from = next.length === 1 ? cursor + 1 : cursor;
+                if (e.altKey || e.ctrlKey || e.metaKey) return;
+                e.preventDefault();
+                const now = performance.now();
+                const next = (now - search.current.at < 750 ? search.current.text : '') + e.key.toLowerCase();
+                const from = next.length === 1 ? cursor + 1 : Math.max(0, cursor);
                 const ordered = [...options.slice(from), ...options.slice(0, from)];
-                const hit = ordered.find((o) => optionLabel(o.label).toLowerCase().startsWith(next));
-                const restart = !hit && next.length > 1 ? options.find((o) => optionLabel(o.label).toLowerCase().startsWith(e.key.toLowerCase())) : null;
+                const hit = ordered.find((o) => !o.disabled && optionLabel(o.label).toLowerCase().startsWith(next));
+                const restart = !hit && next.length > 1 ? options.find((o) => !o.disabled && optionLabel(o.label).toLowerCase().startsWith(e.key.toLowerCase())) : null;
                 const target = hit ?? restart;
-                setTyped(restart ? e.key.toLowerCase() : next);
+                search.current = { text: restart ? e.key.toLowerCase() : hit ? next : '', at: now };
                 if (target)
-                    setCursor(options.indexOf(target));
+                    setHighlight(target.value);
             }
         }
     }
     return (<>
-      <button ref={triggerRef} type="button" className="st-input select select__trigger" role="combobox" disabled={disabled} aria-expanded={open} aria-haspopup="listbox" aria-controls={open ? listId : undefined} aria-label={tr(ariaLabel)} aria-labelledby={ariaLabel ? undefined : field?.label} aria-describedby={field?.description} aria-activedescendant={open ? `${listId}-${cursor}` : undefined} onClick={() => (open ? close() : openMenu())} onKeyDown={onKeyDown}>
+      <button ref={triggerRef} data-initial-focus={initialFocus || undefined} type="button" className="st-input select select__trigger" role="combobox" disabled={disabled} aria-expanded={open} aria-haspopup="listbox" aria-controls={open ? listId : undefined} aria-label={tr(ariaLabel)} aria-labelledby={ariaLabel ? undefined : field?.label} aria-describedby={field?.description} aria-activedescendant={open && cursor >= 0 ? `${listId}-${cursor}` : undefined} onClick={() => (open ? close() : openMenu())} onKeyDown={onKeyDown}>
         <span className="select__value">{valueSuffix ? <><span>{optionLabel(current?.label ?? '')}</span>{valueSuffix}</> : optionLabel(current?.label ?? '')}</span>
         <Icon name="chevron" size={16}/>
       </button>
+      {open && cursor < 0 && <span className="sr-only" role="status">{tr(options.some(o => !o.disabled) ? 'Choices changed. Select an option.' : 'No options available.')}</span>}
       {tr(open && placed
             ? createPortal(<div ref={popupRef} id={listId} className={cx('select__pop', menuSize === 'comfortable' && 'select__pop--comfortable', singleLine && 'select__pop--single-line', menuClassName)} role="listbox" aria-label={tr(ariaLabel)} style={{ left: placed.left, top: placed.top, width: placed.width, maxHeight: placed.maxHeight, zIndex: triggerRef.current?.closest('[role="dialog"]') ? 'var(--layer-dialog-popover)' : 'var(--layer-popover)' }}>
-              {tr(options.map((o, i) => (<div key={o.value} id={`${listId}-${i}`} role="option" aria-selected={o.value === value} aria-disabled={o.disabled || undefined} tabIndex={-1} className="select__opt" data-active={i === cursor || undefined} onMouseEnter={() => setCursor(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => {
+              {tr(options.map((o, i) => (<div key={o.value} id={`${listId}-${i}`} role="option" aria-selected={o.value === value} aria-disabled={o.disabled || undefined} tabIndex={-1} className="select__opt" data-active={i === cursor || undefined} onMouseMove={() => { if (!o.disabled && cursor !== i) setHighlight(o.value); }} onMouseDown={(e) => e.preventDefault()} onClick={() => {
                         if (o.disabled)
                             return;
                         onChange(o.value);
                         close();
                     }}>
                   {tr(optionIcon ? <span className="select__option-icon"><Icon name={optionIcon(o.value)} size={20}/></span> : <span className="select__tick">{tr(o.value === value ? <Icon name="check" size={14}/> : null)}</span>)}
-                  <span className="select__option-label" title={o.title ? tr(o.title) : singleLine ? optionLabel(o.label) : undefined}>{optionLabel(o.label)}</span>
+                  <span className="select__option-label" title={o.title ? tr(o.title) : singleLine ? optionLabel(o.label) : undefined}>{optionLabel(o.label)}{o.detail && <small className="select__detail">{o.detail}</small>}</span>
                   {tr(optionIcon && o.value === value ? <Icon name="check" size={15} className="select__option-check"/> : null)}
                 </div>)))}
             </div>, document.body)
@@ -398,7 +368,7 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
     </>);
 }
 /** One modal surface for confirmations and narrow-screen inspectors. */
-export function Dialog({ open, title, onClose, children, actions, headerActions, compact = false, sheet = false, wide = false, hideTitle = false, className, noClose = false }: {
+export function Dialog({ open, title, onClose, closing, onClosed, children, actions, headerActions, compact = false, sheet = false, wide = false, hideTitle = false, className, noClose = false }: {
     open: boolean;
     title: ReactNode;
     onClose: () => void;
@@ -410,17 +380,32 @@ export function Dialog({ open, title, onClose, children, actions, headerActions,
     wide?: boolean;
     hideTitle?: boolean;
     className?: string;
+    /** Opt in to a CSS exit while the content and focus boundary are still mounted. */
+    closing?: boolean;
+    onClosed?: () => void;
     /** No close button: the person must use the dialog's own buttons (a move that is running). */
     noClose?: boolean;
 }) {
     const ref = useRef<HTMLElement>(null);
     const id = useId();
+    const finish = useRef(onClosed);
+    finish.current = onClosed;
+    useLayoutEffect(() => {
+        if (!open || !closing || !ref.current) return;
+        let cancelled = false;
+        // Wait for this surface only. A spinner in its children must never keep it open.
+        const motion = ref.current.getAnimations?.() ?? [];
+        void Promise.allSettled(motion.map(a => a.finished)).then(() => {
+            if (!cancelled) finish.current?.();
+        });
+        return () => { cancelled = true; };
+    }, [closing, open]);
     useSurfaceFocus(open, ref);
     useEffect(() => {
         if (!open)
             return;
         const close = (e: KeyboardEvent) => {
-            if (e.key === 'Escape' && !e.defaultPrevented && isTopSurface(ref.current)) {
+            if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && !e.defaultPrevented && isTopSurface(ref.current)) {
                 e.preventDefault();
                 e.stopImmediatePropagation();
                 onClose();
@@ -431,9 +416,9 @@ export function Dialog({ open, title, onClose, children, actions, headerActions,
     }, [open, onClose]);
     if (!open)
         return null;
-    return createPortal(<div className="dialog-layer">
+    return createPortal(<div className="dialog-layer" data-closing={closing || undefined}>
     <div className="dialog-scrim" onClick={onClose} aria-hidden="true"/>
-    <section ref={ref} className={cx(`${sheet ? 'dialog-surface dialog-surface--sheet' : 'dialog-surface'}${wide ? ' dialog-surface--wide' : ''}${compact ? ' dialog-surface--compact' : ''}`, className)} role="dialog" aria-modal="true" aria-labelledby={id} tabIndex={-1}>
+    <section ref={ref} inert={closing || undefined} className={cx(`${sheet ? 'dialog-surface dialog-surface--sheet' : 'dialog-surface'}${wide ? ' dialog-surface--wide' : ''}${compact ? ' dialog-surface--compact' : ''}`, className)} role="dialog" aria-modal="true" aria-labelledby={id} tabIndex={-1}>
       <header className="dialog-head"><h2 className={hideTitle ? 'sr-only' : 'h3'} id={id}>{tr(title)}</h2><div className="dialog-head__actions">{tr(headerActions)}{noClose ? null : <IconBtn name="x" title={typeof title === 'string' ? tr("Close {0}", [title]) : tr("Close")} onClick={onClose}/>}</div></header>
       <div className="dialog-body">{tr(children)}</div>
       {tr(actions ? <footer className="dialog-actions">{tr(actions)}</footer> : null)}
@@ -441,21 +426,25 @@ export function Dialog({ open, title, onClose, children, actions, headerActions,
   </div>, document.body);
 }
 /* ------------------------------------------------------------------- empty */
-export function Empty({ icon = 'info', title, body, action, }: {
+export function StateMark({ icons }: { icons: [IconName, IconName, IconName] }) {
+    return <div className="state-mark" aria-hidden="true">
+        <Icon name={icons[0]} size={24}/><Icon name={icons[1]} size={36}/><Icon name={icons[2]} size={24}/>
+    </div>;
+}
+export function Empty({ icon = 'info', mark, title, body, action, }: {
+    mark?: [IconName, IconName, IconName];
     icon?: IconName;
     title: string;
     body?: ReactNode;
     action?: ReactNode;
 }) {
     return (<div className="empty">
-      <span className="empty__icon">
-        <Icon name={icon} size={22}/>
-      </span>
-      <div className="empty__title">{tr(title)}</div>
+      {mark ? <StateMark icons={mark}/> : <span className="empty__icon"><Icon name={icon} size={22}/></span>}
+      <div className="empty__title" role="status">{tr(title)}</div>
       {tr(body ? (<div className="small muted" style={{ maxWidth: 460 }}>
           {tr(body)}
         </div>) : null)}
-      {tr(action ? <div style={{ marginTop: 6 }}>{tr(action)}</div> : null)}
+      {tr(action ? <div className="empty__actions">{tr(action)}</div> : null)}
     </div>);
 }
 /* ------------------------------------------------------- failed actions ---
@@ -472,11 +461,12 @@ export function ActionError() {
 /* ------------------------------------------------------------------ toasts */
 export function Toasts() {
     const toasts = useStore((s) => s.toasts);
+    const localRecovery = useStore(s => s.sessionSave?.failedIds.length === 1 && s.sessionSave.failedIds[0] === s.activeSession);
     if (!toasts.length)
         return null;
     const iconFor = { success: 'check', info: 'info', warn: 'warning', error: 'error' } as const;
     return (<div className="st-toasts" aria-live="polite">
-      {tr(toasts.map((t) => (<div key={t.id} className="st-toast st-toast--toned" data-tone={t.tone} data-leaving={t.leaving || undefined} onMouseEnter={() => holdToast(t.id)} onMouseLeave={() => releaseToast(t.id)} onFocusCapture={() => holdToast(t.id)} onBlurCapture={() => releaseToast(t.id)}>
+      {tr(toasts.map((t) => (<div key={t.id} className="st-toast st-toast--toned" data-tone={t.tone} data-local-recovery={localRecovery && t.title === 'Some chats could not be saved' || undefined} data-leaving={t.leaving || undefined} onMouseEnter={() => holdToast(t.id)} onMouseLeave={() => releaseToast(t.id)} onFocusCapture={() => holdToast(t.id)} onBlurCapture={() => releaseToast(t.id)}>
           <span className="st-toast__icon">
             <Icon name={iconFor[t.tone]} size={15}/>
           </span>
@@ -492,46 +482,6 @@ export function Toasts() {
     </div>);
 }
 /* ------------------------------------------------------------------ metric */
-/**
- * A metric tile: the kit's `.st-metric` inside a card, which is how the design
- * reference lays out every number in the app.
- */
-export function Metric({ label, value, unit, sub, icon, spark, compact, children, }: {
-    label: string;
-    value: ReactNode;
-    unit?: string;
-    sub?: ReactNode;
-    icon?: IconName;
-    spark?: ReactNode;
-    /** Text values read better a step down from the kit's 32px stat size. */
-    compact?: boolean;
-    children?: ReactNode;
-}) {
-    return (<section className="st-card">
-      <div className="st-metric">
-        <div className="st-metric__label">
-          {tr(icon ? <Icon name={icon} size={18}/> : null)}
-          {tr(label)}
-        </div>
-        <div className={cx('st-metric__value', compact && 'st-metric__value--text')}>
-          {tr(value)}
-          {tr(unit ? <span className="st-metric__unit">{tr(unit)}</span> : null)}
-        </div>
-        {tr(sub ? <div className="spec__sub">{tr(sub)}</div> : null)}
-        {tr(children)}
-        {tr(spark ? <div className="st-metric__spark">{tr(spark)}</div> : null)}
-      </div>
-    </section>);
-}
-/** A row of metric tiles. */
-export function MetricGrid({ children, min = 200 }: {
-    children: ReactNode;
-    min?: number;
-}) {
-    return (<div className="metricgrid" style={{ gridTemplateColumns: `repeat(auto-fit, minmax(${min}px, 1fr))` }}>
-      {tr(children)}
-    </div>);
-}
 /** Shared, announced error with a cause and a concrete recovery action. */
 export function ErrorNotice({ message, next, action, onRetry, detail, secondary, onDismiss }: {
     message: string;
@@ -543,7 +493,7 @@ export function ErrorNotice({ message, next, action, onRetry, detail, secondary,
     secondary?: { label: string; onClick: () => void };
     onDismiss?: () => void;
 }) {
-    const [copied, setCopied] = useState(false);
+    const { copied, copy } = useCopy();
     // A known failure is shown as a sentence and a next step; the original text stays under Details for experts.
     const plain = plainFailure(message);
     const known = plain.kind !== 'plain';
@@ -554,6 +504,6 @@ export function ErrorNotice({ message, next, action, onRetry, detail, secondary,
     // An unrecognised failure still goes through plainFailure: it peels an
     // `{"error":"…"}` body down to the sentence, where userError only capitalised
     // the JSON and showed an object to the person.
-    return <div className="error-notice" role="alert"><Icon name="error" size={15}/><div><strong>{tr(plain.message)}</strong>{tr(nextStep ? <p>{tr(nextStep)}</p> : null)}{tr(raw ? <details className="error-detail"><summary className="small">{tr("Details")}</summary><div className="error-detail__head"><button type="button" className="error-detail__copy" onClick={() => { void navigator.clipboard?.writeText(raw).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600); }, () => {}); }}>{copied ? tr("Copied") : copyLabel}</button></div><pre className="small muted">{raw}</pre></details> : null)}</div>{tr(onRetry ? (secondary ? <div className="row"><Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn><Btn size="sm" variant="ghost" onClick={secondary.onClick}>{tr(secondary.label)}</Btn></div> : <Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn>) : null)}{onDismiss ? <span className="error-notice__dismiss"><IconBtn name="x" size={13} title={tr("Dismiss")} onClick={onDismiss}/></span> : null}</div>;
+    return <div className="error-notice" role="alert"><Icon name="error" size={15}/><div><strong>{tr(plain.message)}</strong>{tr(nextStep ? <p>{tr(nextStep)}</p> : null)}{tr(raw ? <details className="error-detail"><summary className="small">{tr("Details")}</summary><div className="error-detail__head"><button type="button" className="error-detail__copy" onClick={() => { void copy(raw, tr("Details")); }}><Icon name={copied ? "check" : "copy"} size={14}/><span role="status">{copied ? tr("Copied") : copyLabel}</span></button></div><pre className="small muted">{raw}</pre></details> : null)}</div>{tr(onRetry ? (secondary ? <div className="row"><Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn><Btn size="sm" variant="ghost" onClick={secondary.onClick}>{tr(secondary.label)}</Btn></div> : <Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn>) : null)}{onDismiss ? <span className="error-notice__dismiss"><IconBtn name="x" size={13} title={tr("Dismiss")} onClick={onDismiss}/></span> : null}</div>;
 }
 export function PreviewBadge() { const demo = useStore(s => s.library?.mode === 'simulated'); return demo ? <span className="preview-badge">{tr("Preview build")}</span> : null; }

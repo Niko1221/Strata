@@ -6,12 +6,56 @@ function database(){return new Promise<IDBDatabase>((resolve,reject)=>{const req
 export function useChatPhotos(id?:string|null){return useSyncExternalStore(fn=>{listeners.add(fn);return()=>listeners.delete(fn);},()=>queues.get(key(id))??empty);}
 /** A big picture (a screenshot of a large screen) is made smaller so it can be sent: at most 2048 pixels on the long side, as a JPEG, under 2 MB. */
 export async function shrinkPicture(file:File,limit=2*1024*1024):Promise<File>{if(file.size<=limit)return file;if(typeof createImageBitmap!=='function'||typeof document==='undefined')throw new Error('Choose a picture smaller than 2 MB.');const bitmap=await createImageBitmap(file);let side=Math.min(1,2048/Math.max(bitmap.width,bitmap.height));for(let round=0;round<5;round++){const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(bitmap.width*side));canvas.height=Math.max(1,Math.round(bitmap.height*side));const context=canvas.getContext('2d');if(!context)break;context.fillStyle='#fff';context.fillRect(0,0,canvas.width,canvas.height);context.drawImage(bitmap,0,0,canvas.width,canvas.height);const blob=await new Promise<Blob|null>(resolve=>canvas.toBlob(resolve,'image/jpeg',round<2?0.9:0.75));if(blob&&blob.size<=limit){bitmap.close?.();return new File([blob],file.name.replace(/[.][a-z0-9]+$/i,'')+'.jpg',{type:'image/jpeg'});}side*=0.75;}bitmap.close?.();throw new Error('Choose a picture smaller than 2 MB.');}
-export async function attachChatPhoto(file:File,id?:string|null){if(!['image/png','image/jpeg','image/webp'].includes(file.type))throw new Error('Attach a PNG, JPEG or WebP picture. Other images can be opened in preview.');file=await shrinkPicture(file);const current=queues.get(key(id))??[];if(current.length>=3)throw new Error('Attach up to three pictures per message.');const photo={id:crypto.randomUUID(),name:file.name};const db=await database();await new Promise<void>((resolve,reject)=>{const tx=db.transaction('photos','readwrite');tx.objectStore('photos').put(file,photo.id);tx.oncomplete=()=>resolve();tx.onerror=()=>reject(new Error('This picture could not be saved.'));});db.close();queues.set(key(id),[...current,photo]);listeners.forEach(fn=>fn());return photo;}
+export async function attachChatPhoto(file: File, id?: string | null, signal?: AbortSignal) {
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type))
+    throw new Error('Attach a PNG, JPEG or WebP picture. Other images can be opened in preview.');
+  if (pendingChatPhotos(id).length >= 3) throw new Error('Attach up to three pictures per message.');
+  file = await shrinkPicture(file);
+  if (signal?.aborted) return;
+  const photo = { id: crypto.randomUUID(), name: file.name };
+  const db = await database();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('photos', 'readwrite');
+      tx.objectStore('photos').put(file, photo.id);
+      tx.oncomplete = () => resolve();
+      tx.onabort = tx.onerror = () => reject(new Error('This picture could not be saved.'));
+    });
+  } finally { db.close(); }
+  // An earlier chip may have been removed while IndexedDB was writing.
+  const current = pendingChatPhotos(id);
+  if (signal?.aborted || current.length >= 3) {
+    await deleteStoredChatPhotos([photo.id]);
+    if (signal?.aborted) return;
+    throw new Error('Attach up to three pictures per message.');
+  }
+  queues.set(key(id), [...current, photo]);
+  listeners.forEach(fn => fn());
+  return photo;
+}
 export async function deleteStoredChatPhotos(ids:Iterable<string>):Promise<void>{if(typeof indexedDB==='undefined')return;const list=[...ids].filter(Boolean);if(!list.length)return;try{const db=await database();await new Promise<void>(resolve=>{const tx=db.transaction('photos','readwrite');const store=tx.objectStore('photos');for(const photoId of list)store.delete(photoId);tx.oncomplete=()=>resolve();tx.onerror=()=>resolve();});db.close();}catch{/* best effort cleanup */}}
-export function removeChatPhoto(photo:string,id?:string|null){queues.set(key(id),(queues.get(key(id))??[]).filter(i=>i.id!==photo));listeners.forEach(fn=>fn());void deleteStoredChatPhotos([photo]);}
-export function dropChatPhotoQueue(id:string){const dropped=queues.get(key(id))??[];if(dropped.length){queues.delete(key(id));listeners.forEach(fn=>fn());void deleteStoredChatPhotos(dropped.map(p=>p.id));}}
+// A pending send already references the original in its transcript. Removing
+// the draft chip must not invalidate that message, even if saving fails.
+const retained = new WeakSet<ChatPhoto>();
+export function retainChatPhotos(photos: ChatPhoto[]) { for (const photo of photos) retained.add(photo); }
+export function removeChatPhoto(photo:string,id?:string|null){
+  const current = pendingChatPhotos(id);
+  const item = current.find(p => p.id === photo);
+  if (!item) return;
+  queues.set(key(id), current.filter(i => i.id !== photo));
+  listeners.forEach(fn=>fn());
+  if (!retained.has(item)) void deleteStoredChatPhotos([photo]);
+}
+export function dropChatPhotoQueue(id:string){const dropped=queues.get(key(id))??[];if(dropped.length){queues.delete(key(id));listeners.forEach(fn=>fn());void deleteStoredChatPhotos(dropped.filter(p=>!retained.has(p)).map(p=>p.id));}}
 export function pendingChatPhotos(id?:string|null){return queues.get(key(id))??empty;}
-export function takeChatPhotos(id?:string|null){const value=queues.get(key(id))??[];queues.delete(key(id));listeners.forEach(fn=>fn());return value;}
+export function takeChatPhotos(id?:string|null, accepted?: readonly ChatPhoto[]){
+  const value = pendingChatPhotos(id);
+  if (!value.length) return value;
+  const keep = accepted ? value.filter(p => !accepted.some(a => a.id === p.id)) : [];
+  if (keep.length) queues.set(key(id),keep); else queues.delete(key(id));
+  listeners.forEach(fn=>fn());
+  return value;
+}
 /** The stored picture itself, for uploading it to the host. */
 export async function photoBlob(photo:ChatPhoto):Promise<Blob>{const db=await database();const file=await new Promise<Blob|undefined>((resolve,reject)=>{const request=db.transaction('photos','readonly').objectStore('photos').get(photo.id);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(new Error('Could not read the attached picture.'));});db.close();if(!file)throw new Error(`${photo.name} is no longer in browser storage. Attach it again.`);return file;}
 /** Upload the pictures of a message to the chat (POST /api/chat/upload); the host answers an id for each, which the send names as imageIds. */

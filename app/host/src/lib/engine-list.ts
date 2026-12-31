@@ -25,12 +25,24 @@ export interface InstalledEngine {
   why_args?: string[];
   can_use: boolean;
   can_delete: boolean;
-  blocked_code?: 'active' | 'running' | null;
+  blocked_code?: 'active' | 'running' | 'protected' | null;
+  identity?: string;
+  pinned?: boolean;
+  fallback?: boolean;
+  previous?: boolean;
+  protected?: boolean;
+  signed?: boolean;
+  other_card?: boolean;
+  test?: { mode: string; at: string; model?: string };
   build_id?: string;
   path?: string;
   root?: string;
+  released_at?: string | null;
 }
-export interface EngineGroup { family: EngineFamily; /** a model shape's engine: its shape (q4_lite) */ shape?: string; /** null for a shape: the page names it (engineGroupTitle) */ title: string | null; engines: InstalledEngine[] }
+export interface EngineGroup {
+  revision?: string;
+  models?: {id: string; name: string; ready: boolean}[];
+  family: EngineFamily; /** a model shape's engine: its shape (q4_lite) */ shape?: string; /** null for a shape: the page names it (engineGroupTitle) */ title: string | null; engines: InstalledEngine[]; recent_versions?: EngineOffer[]; }
 
 /** The plain name of a model shape's engine when the catalog has no title for it (mirrors strata_control/shape_engine.py PROGRAM_TITLES). */
 const SHAPE_NAMES: Record<string, string> = { q4_lite: 'Qwen4-35B-A3B' };
@@ -49,10 +61,69 @@ export function engineGroupTitle(group: EngineGroup, catalogFamilies: readonly {
   const own = SHAPE_NAMES[shape];
   return own && !(group.engines.length > 0 && group.engines.every(e => e.backend === 'hip')) ? own : shape;
 }
-export interface EngineList { available: boolean; families: EngineGroup[]; total_bytes: number }
+export interface EngineOffer {
+  family: EngineFamily;
+  version: string;
+  bytes: number;
+  identity: string;
+  retry: boolean;
+  backend?: string;
+  variant?: string;
+  platform?: string;
+  released_at?: string | null;
+  installable?: boolean;
+}
+export interface EngineList {
+  available: boolean; policy_version?: number; comparison?: boolean; families: EngineGroup[]; total_bytes: number;
+  busy?: boolean; queued?: { id: string; version: string }; notice?: string; offers?: EngineOffer[];
+}
 
 /** The make of graphics card an engine is built for, in the words a person knows. */
 export const engineMake = (backend: string): string => ({ cuda: 'NVIDIA', hip: 'AMD', sycl: 'Intel', metal: 'Apple', cpu: 'CPU' } as Record<string, string>)[backend] ?? backend;
+
+/** Logo family key for ModelLogo brand SVG marks (NVIDIA, AMD, Intel, Apple). */
+export const engineVendorKey = (backend?: string | null): string => ({
+  cuda: 'nvidia', nvidia: 'nvidia',
+  hip: 'amd', rocm: 'amd', amd: 'amd',
+  sycl: 'intel', intel: 'intel',
+  metal: 'apple', apple: 'apple',
+} as Record<string, string>)[String(backend ?? '').toLowerCase()] ?? '';
+
+/** Uppercase backend/variant tag for clean engine metadata (e.g. CUDA13, ROCM, SYCL, METAL). */
+export function engineBackendTag(backend?: string | null, variant?: string | null): string {
+  const v = String(variant ?? '').trim();
+  if (v) return v.toUpperCase();
+  const b = String(backend ?? '').trim().toLowerCase();
+  if (b === 'hip') return 'ROCM';
+  if (b === 'cuda') return 'CUDA';
+  if (b === 'sycl') return 'SYCL';
+  if (b === 'metal') return 'METAL';
+  return b ? b.toUpperCase() : '';
+}
+
+/** Format an ISO engine release timestamp as MM/DD/YYYY (empty when unavailable). */
+export function formatEngineDate(iso?: string | null): string {
+  if (!iso || typeof iso !== 'string') return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const d = new Date(ts);
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const yyyy = String(d.getUTCFullYear());
+  return `${mm}/${dd}/${yyyy}`;
+}
+
+/** Clean single-line engine metadata: "NVIDIA · CUDA13 · 861 MB · MM/DD/YYYY" (date omitted if offline/absent). */
+export function formatEngineMeta(
+  info: { backend?: string | null; variant?: string | null; bytes?: number | null; released_at?: string | null },
+  locale?: string,
+): string {
+  const make = info.backend ? engineMake(info.backend) : '';
+  const tag = engineBackendTag(info.backend, info.variant);
+  const size = typeof info.bytes === 'number' && info.bytes > 0 ? engineSize(info.bytes, locale) : '';
+  const date = formatEngineDate(info.released_at);
+  return [make, tag && tag !== make.toUpperCase() ? tag : '', size, date].filter(Boolean).join(' · ');
+}
 
 /** "1.0 GB", or "640 MB" below a gigabyte: decimal units, like the Terminal and the release page. */
 export function engineSize(bytes: number, locale?: string): string {

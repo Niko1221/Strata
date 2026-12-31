@@ -4,6 +4,7 @@
  * while it is installed, last, marked "no longer offered"; DFlash 2 is the one drafting word.
  */
 import test from 'node:test';
+import { loadGpuLib } from './helpers/load-gpu-lib.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -59,15 +60,20 @@ test('labels: GSQ-RCO is its own edition, UD-Q4_K_XL omits redundant Unsloth pre
   assert.equal(catalog.nativeVersionLabel('SQ-20'), 'Lossless');
 });
 
-test('the version list builds its Inkling rows in that order, shows the credit and the no-longer-offered tag, and names GSQ-RCO', () => {
+test('Inkling keeps catalog order within each quant group and preserves credit, offer and update notices', async () => {
   const src = read('../src/components/VersionPicker.tsx');
-  assert.match(src, /orderInklingSizes/);
-  assert.match(src, /GSQ-RCO \$\{v\.model\.replace/);
-  assert.match(src, /v\.credit \? tr\(v\.credit\)/);
+  const { groupedVersions, quantCode } = await loadGpuLib('quant-picker');
+  const { versionSource } = await loadGpuLib('model-search');
+  const rows = OFFERED.map(model => ({ v: { sourceFamily: 'inkling-2-mini', model } }));
+  const groups = groupedVersions(rows, []);
+  assert.deepEqual(groups.map(([group, entries]) => [group, entries.map(({ v }) => quantCode(v))]), [
+    ['Strata', ['SQ-20', 'SQ-15', 'SQ-10']], ['GSQ-RCO', ['IQ3_S']], ['Unsloth', ['UD-Q4_K_XL']]
+  ]);
+  assert.equal(versionSource(rows[1].v), 'GSQ-RCO GGUF');
+  assert.match(src, /tr\(v\.credit\)/);
   assert.match(src, /tr\("No longer offered"\)/);
   assert.match(src, /have && v\.update_available/);
   assert.match(src, /tr\("Update available"\)/);
-  assert.match(src, /'GSQ-RCO GGUF'/);
   const native = read('../src/lib/native.ts');
   assert.match(native, /offered\?:boolean/);
   assert.match(native, /credit\?:string/);
