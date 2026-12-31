@@ -16,6 +16,7 @@
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/emulate.hpp"
@@ -4930,6 +4931,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q8_smem_bm32_kernel(
 }
 
 #include "dense_q6k_cpasync.cuh"
+#include "dense_ada_prefill.cuh"
 
 // ---- Double-Buffered cp.async.cg Q8_0 INT8 Tensor Core Kernel (BM=16, K_CHUNK=256, T=1..64) ----
 // Double-buffers Q8_0 weights and Q8_1 activations via L2-coherent cp.async.cg (LDGSTS.E.BYPASS.128, zero L1 stale
@@ -7708,6 +7710,19 @@ DenseI8PrefillStatus dense_i8_tc_prefill_from_q8(const void* xq_in, int ggml_typ
     const dim3 grid(gx, gy);
     const auto* w = reinterpret_cast<const uint8_t*>(W_blocks);
 
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (dense_i8_ada_prefill(ggml_type, w, T, N, K)) {
+        switch (ggml_type) {
+            case kTypeQ4_K: launch_ada_prefill<kTypeQ4_K>(w, xq, Y, T, N, ldy, beta, s); break;
+            case kTypeQ5_K: launch_ada_prefill<kTypeQ5_K>(w, xq, Y, T, N, ldy, beta, s); break;
+            case kTypeIQ3_XXS: launch_ada_prefill<kTypeIQ3_XXS>(w, xq, Y, T, N, ldy, beta, s); break;
+            case kTypeIQ4_NL: launch_ada_prefill<kTypeIQ4_NL>(w, xq, Y, T, N, ldy, beta, s); break;
+            case kTypeIQ4_XS: launch_ada_prefill<kTypeIQ4_XS>(w, xq, Y, T, N, ldy, beta, s); break;
+            default: return DenseI8PrefillStatus::Unsupported;
+        }
+        return cudaGetLastError() == cudaSuccess ? DenseI8PrefillStatus::Submitted : DenseI8PrefillStatus::CudaError;
+    }
+#endif
     switch (ggml_type) {
         case kTypeQ8_0: {
             if ((K & 63) == 0 && ((uintptr_t) w & 1u) == 0 && current_cc() >= 80) {

@@ -80725,7 +80725,7 @@
    "last_date": "2026-11-21",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "code_default=0 in engine/src/kernels/cuda/dense_i8_tc.cu:1256; opt-in INT8 tensor-core dense prefill GEMM",
+   "note": "Mode 2 opts in to Q8_1 activation quantization and staged INT8 prompt GEMM on 66-SM Ada for aligned Q4_K, Q5_K, IQ3_XXS, IQ4_NL and IQ4_XS weights with K=2048, 32 to 512 tokens and 512 to 12288 rows in multiples of 64. This can change prompt numerics.",
    "retire_after": "",
    "retired_in": ""
   },

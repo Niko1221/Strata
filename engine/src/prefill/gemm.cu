@@ -33,6 +33,7 @@
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #endif  // STRATA_RTX30_CUDA
 #include "strata/prefill/dense_fp4_tc.hpp"
 #endif
@@ -2514,6 +2515,26 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
     }
 #ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    // The 66-SM path has its own explicit mode and uses the existing activation scratch.
+    // Keep the sm_86 fast-mode checks and its Q8_1 cache independent.
+    if ((ldx == 0 || ldx == K) && scratch_ && scratch_elems_ > 0 &&
+        strata::kernels::dense_i8_ada_prefill(ggml_type, W_blocks, T, N, K)) {
+        if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+        const auto status = strata::kernels::dense_i8_tc_prefill_ex(
+            X, ggml_type, W_blocks, Y, T, N, K, ldy, beta,
+            scratch_, size_t(scratch_elems_) * sizeof(uint16_t), stream_);
+        if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+        if (status == strata::kernels::DenseI8PrefillStatus::Submitted) {
+            strata::dispatch::Stats::get().note("ada_int8_prefill");
+            return;
+        }
+        if (status == strata::kernels::DenseI8PrefillStatus::CudaError) {
+            std::fprintf(stderr, "prefill gemm: Ada INT8 launch error\n");
+            std::exit(1);
+        }
+    }
+#endif
     if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
         int a86_dev = 0;
         if (cudaGetDevice(&a86_dev) == cudaSuccess && strata::core::rtx30_q4_fast(a86_dev)) {
