@@ -98,6 +98,13 @@ It is a read-only check of the installed engine parts (it changes nothing): whic
 needs, and whether they are there. `strata doctor --live` also asks the computer which graphics cards it sees and compares
 them with the cards the model is set to use; `--output json` prints the same as data. Put its output into a bug report.
 
+**Local Sharing returns HTTP 409 (model ID not loaded), even with Load on first request enabled.**
+In the desktop app, Load on first request controls when a running model server loads its weights; it does not start a
+server for a model that is only installed on disk. Start the model once in the app and leave its server running. Check
+`GET /v1/models` at the sharing address (with the API key if one is configured) and use the listed model ID in your client.
+To free memory between requests, set a positive **Unload after idle seconds** instead of pressing **Unload** in the app. The idle setting lets the running
+server load the model again on a request; the app's Unload action stops that instance and removes its API model ID.
+
 ## While installing or starting
 
 **My PC froze, or got very slow, the first time Strata started.**
