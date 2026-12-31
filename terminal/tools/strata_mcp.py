@@ -1948,12 +1948,15 @@ class Strata:
 
     # ---- the PC
     HW_TTL_S = 600
+    # The on-disk answer outlives HW_TTL_S by far: the cards do not change between launches, and a launch hours
+    # after the last one must not re-pay the cold-GPU probe either. The background refresh corrects it meanwhile.
+    HW_DISK_TTL_S = 86400
 
     def _hw_cache_file(self) -> Path:
         """The on-disk hardware answer, so a new process does not pay the first probe again. The probe is a row of
         `nvidia-smi` calls; the first one after the GPU has gone cold (no process has used the card since the last
         unload) blocks in the kernel driver while the firmware starts, and every launch paid it before this file
-        existed. The cards do not change between launches, so an answer younger than HW_TTL_S is served at once and
+        existed. The cards do not change between launches, so an answer younger than HW_DISK_TTL_S is served at once and
         re-read in the background."""
         return self.state_dir / "hardware-cache.json"
 
@@ -1963,7 +1966,7 @@ class Strata:
             ts, hw = float(data["ts"]), data["hw"]
         except (OSError, ValueError, KeyError, TypeError):
             return None
-        if not isinstance(hw, dict) or time.time() - ts >= self.HW_TTL_S:
+        if not isinstance(hw, dict) or time.time() - ts >= self.HW_DISK_TTL_S:
             return None
         return ts, hw
 

@@ -43,13 +43,27 @@ class HardwareCacheFile(unittest.TestCase):
                 self.assertEqual(second.hardware()["os"], "Linux")
             refresh.assert_called_once()
 
+    def test_hours_old_on_disk_answer_is_still_served(self):
+        # The disk answer outlives the in-memory TTL: a launch hours after the last one must not re-pay the
+        # cold-GPU probe either; the background refresh corrects it meanwhile.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s = self.make_strata(root)
+            path = s._hw_cache_file()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"ts": time.time() - 12 * 3600, "hw": {"os": "Old"}}), encoding="utf-8")
+            s._hardware = lambda: (_ for _ in ()).throw(AssertionError("cold probe must not run"))
+            with mock.patch.object(s, "_refresh_hardware_later", return_value=None) as refresh:
+                self.assertEqual(s.hardware()["os"], "Old")
+            refresh.assert_called_once()
+
     def test_stale_on_disk_answer_is_not_served(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             s = self.make_strata(root)
             path = s._hw_cache_file()
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"ts": time.time() - M.Strata.HW_TTL_S - 1, "hw": {"os": "Old"}}), encoding="utf-8")
+            path.write_text(json.dumps({"ts": time.time() - M.Strata.HW_DISK_TTL_S - 1, "hw": {"os": "Old"}}), encoding="utf-8")
             s._hardware = lambda: {"os": "Fresh"}
             with mock.patch.object(s, "_refresh_hardware_later", return_value=None):
                 self.assertEqual(s.hardware()["os"], "Fresh")

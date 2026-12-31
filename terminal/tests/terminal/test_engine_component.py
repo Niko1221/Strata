@@ -266,6 +266,7 @@ class Where(unittest.TestCase):
                 mock.patch.object(ec.subprocess, "run", fake_run), \
                 mock.patch.object(ec, "host_platform", return_value="linux-x86_64"):
             self.assertEqual(ec.detect_backend({}), ("cuda", "nvidia-smi"))
+            self.assertEqual(ec.detect_backend({}), ("cuda", "nvidia-smi"))   # the probe is not re-run in the same command
         self.assertEqual(calls, ["nvidia-smi"])
 
 

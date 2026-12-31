@@ -625,6 +625,12 @@ def save_backend(value, environ=None) -> Path | None:
     return path
 
 
+_BACKEND_CACHE: dict = {}            # (env override, saved choice, platform) -> (backend, how): the probes run
+                                     # tools that cost ~17 ms each when warm and up to 8 s each when cold, and a launch
+                                     # asks for the backend hundreds of times (once per model row). The cards do not
+                                     # change inside one command, so the answer is kept for the process.
+
+
 def detect_backend(environ=None) -> tuple[str | None, str]:
     """(backend, how) for this machine: the engine family its GPU needs. Bounded, read-only probes of tools that are
     already installed; ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
@@ -639,6 +645,15 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
         return chosen, "saved choice"
     if host_platform().startswith("macos"):
         return "metal", "platform"
+    key = (environ.get(ENV_BACKEND, ""), chosen, host_platform())
+    if key in _BACKEND_CACHE:
+        return _BACKEND_CACHE[key]
+    result = _detect_backend_probes()
+    _BACKEND_CACHE[key] = result
+    return result
+
+
+def _detect_backend_probes() -> tuple[str | None, str]:
     # Windows: the display adapters are the machine's own statement about which cards it has, so they decide first. A leftover
     # nvidia-smi from a card that was taken out, or a toolkit installed for another card, must never outvote them: that is how an
     # AMD PC was given a CUDA engine (#3688). A tool is only asked about a make that has an adapter here.
