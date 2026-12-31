@@ -80,7 +80,7 @@ Tok/s, median and range. Three starts for each row; follow-ups are nine answers.
 | the same, tuned (2026-12-27) | 90.8 | 94.8 | 103.0 | not noted |
 | the same setting again (2026-12-31) | 91.1 | 92.7 | 96.3 | 2,228 |
 | Qwen4-35B-A3B, 0.2.37, one chip, 3 slots, 131,072 tokens, 3,000 of 10,240 experts in VRAM (2026-12-27) | 55.0 | 54.8 | 61.2 | about 890 |
-| Qwen4-35B-A3B, 0.2.48, two chips, 1 slot, 131,072 tokens, switches on (2027-01-01) | 63.2 | 63.1 | one slot | 1,625 |
+| Qwen4-35B-A3B, 0.2.48, two chips, 1 slot, 131,072 tokens, switches on, not tuned (2027-01-01) | 63.2 | 63.1 | one slot | 1,625 |
 | Muse-Glimmer 1.5 30B, 0.2.47, three chips, 1 slot, three tests (2026-12-31) | 49.1 to 51.8 | 57.5 to 62.9 | one slot | 482, or 588 with 8-bit reading |
 | Muse-Glimmer 1.5 30B, 0.2.48, three chips, 1 slot (2027-01-01) | 50.3 | not measured | one slot | not measured |
 | the same with 2 slots (2027-01-01) | 49.7 | not measured | 76.1 | 280, while the other request wrote at 11.7 tok/s |
@@ -93,7 +93,7 @@ What did not: `--spec 4` without `STRATA_SPEC_COST`, `STRATA_SPEC_COUPLED`, `STR
 `STRATA_GDN_PIPE_T8`. On one chip `--expert-cache auto` with a draft vocabulary ran out of memory while answering, in 4 of 4 tests (0.2.37, not
 tried again since); a fixed number of experts held. Muse-Glimmer on three chips did not start with `--kv q8_0` (one try, 0.2.47): the start check
 of the patches found scores that are not numbers. `fp16`, used in all rows above, passes it. Strata's two-GPU tensor split (`STRATA_TP=2`,
-0.2.48) did not start on two chips (one try). I did not look for the cause; the build has patches, so it may be ours.
+0.2.48) did not start on two chips (one try). The cause is not known; the build has patches, so it may be ours.
 
 ## Correctness and limitations
 
