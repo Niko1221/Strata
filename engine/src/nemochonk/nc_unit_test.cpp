@@ -3366,6 +3366,98 @@ static bool test_kv_ssd_spill_e12() {
     }
     stg.release();
     lay.release();
+
+    // 5) Multi-worker span cap, duplicates, scattered gathers, short-read failure, same-object retry, and worker join/re-init:
+    //    520 rows (3 RAM + 517 SSD), odd 257-byte rows, reverse+duplicate requests crossing the 256-row cap in 6 K+V reads,
+    //    100 scattered gathers, real backing-file truncation at end of K -> gather failure -> rewrite -> same-stage retry -> release().
+    {
+        const int s_ctx = 520, s_res = 4, s_ram = 3;
+        const size_t s_rb = 257;
+        ncx::KvStreamLayer s_lay;
+        ncx::KvSsdStage s_stg;
+        size_t sv_b = 0, sh_b = 0;
+        bool s_ok = s_lay.init(s_ctx, s_res, s_rb, &sv_b, &sh_b, s_ram) &&
+                    s_stg.init(1024, s_rb, &sv_b, &sh_b);
+        if (s_ok) {
+            std::vector<uint8_t> sk((size_t)s_ctx * s_rb), sv((size_t)s_ctx * s_rb);
+            for (int r = 0; r < s_ctx; ++r) {
+                for (size_t b = 0; b < s_rb; ++b) {
+                    sk[(size_t)r * s_rb + b] = (uint8_t)((r * 73u + b * 19u + 11u) & 0xFFu);
+                    sv[(size_t)r * s_rb + b] = (uint8_t)((r * 151u + b * 31u + 53u) & 0xFFu);
+                }
+            }
+            std::memcpy(s_lay.h_kc, sk.data(), (size_t)s_ram * s_rb);
+            std::memcpy(s_lay.h_vc, sv.data(), (size_t)s_ram * s_rb);
+            s_ok &= s_lay.ssd_file.write_rows(0, s_ctx - s_ram,
+                                              sk.data() + (size_t)s_ram * s_rb,
+                                              sv.data() + (size_t)s_ram * s_rb);
+
+            auto verify_stage = [&](const std::vector<int32_t>& req) -> bool {
+                for (size_t i = 0; i < req.size(); ++i) {
+                    const int tok = req[i];
+                    if (std::memcmp(s_stg.h_k + i * s_rb, sk.data() + (size_t)tok * s_rb, s_rb) != 0) return false;
+                    if (std::memcmp(s_stg.h_v + i * s_rb, sv.data() + (size_t)tok * s_rb, s_rb) != 0) return false;
+                }
+                return true;
+            };
+
+            // Reverse-order request covering all 517 SSD rows + duplicates + RAM hits: crosses 256-row cap in 3 spans (6 reads K+V).
+            std::vector<int32_t> rev_req;
+            rev_req.reserve(600);
+            rev_req.push_back(519);
+            for (int r = s_ctx - 1; r >= 0; --r) {
+                rev_req.push_back(r);
+                if (r == 260 || r == 3 || r == 1) rev_req.push_back(r);
+            }
+            s_lay.ssd_read_calls_cnt = 0;
+            s_ok &= s_lay.gather_misses_into_stage(rev_req.data(), (int)rev_req.size(), s_stg);
+            s_ok &= (s_lay.ssd_read_calls_cnt == 6);
+            s_ok &= verify_stage(rev_req);
+
+            // 100 scattered gathers with duplicates and RAM hits.
+            std::mt19937 srng(20261231u);
+            for (int it = 0; it < 100 && s_ok; ++it) {
+                const int cnt = 64 + (int)(srng() % 192u);
+                std::vector<int32_t> q((size_t)cnt);
+                for (int i = 0; i < cnt; ++i) q[(size_t)i] = (int32_t)(srng() % (uint32_t)s_ctx);
+                if (cnt >= 4) { q[0] = 0; q[1] = 2; q[2] = q[cnt - 1]; }
+                s_ok &= s_lay.gather_misses_into_stage(q.data(), cnt, s_stg);
+                s_ok &= verify_stage(q);
+            }
+
+            // Truncate backing file at end of K -> V reads short-read across worker pool -> gather returns false cleanly.
+            bool trunc_ok = false;
+#if defined(_WIN32)
+            LARGE_INTEGER li{};
+            li.QuadPart = static_cast<LONGLONG>(s_lay.ssd_file.cold_k_bytes);
+            trunc_ok = (SetFilePointerEx(s_lay.ssd_file.fh, li, nullptr, FILE_BEGIN) != 0 &&
+                        SetEndOfFile(s_lay.ssd_file.fh) != 0);
+#else
+            trunc_ok = (::ftruncate(s_lay.ssd_file.fd, static_cast<off_t>(s_lay.ssd_file.cold_k_bytes)) == 0);
+#endif
+            s_ok &= trunc_ok;
+            s_ok &= !s_lay.gather_misses_into_stage(rev_req.data(), (int)rev_req.size(), s_stg);
+
+            // Rewrite cold K/V rows and retry with the exact same staging object -> succeeds with byte-exact output.
+            s_ok &= s_lay.ssd_file.write_rows(0, s_ctx - s_ram,
+                                              sk.data() + (size_t)s_ram * s_rb,
+                                              sv.data() + (size_t)s_ram * s_rb);
+            s_ok &= s_lay.gather_misses_into_stage(rev_req.data(), (int)rev_req.size(), s_stg);
+            s_ok &= verify_stage(rev_req);
+
+            // Release joins all read workers cleanly, and re-init + gather succeeds with zero epoch race.
+            s_stg.release();
+            s_ok &= s_stg.r_threads.empty();
+            s_ok &= s_stg.init(1024, s_rb, &sv_b, &sh_b);
+            s_ok &= s_lay.gather_misses_into_stage(rev_req.data(), (int)rev_req.size(), s_stg);
+            s_ok &= verify_stage(rev_req);
+        }
+        s_stg.release();
+        s_lay.release();
+        ok &= s_ok;
+        std::printf("[%s] E12 SSD short-read failure, same-stage retry & worker join/re-init (520x257B)\n",
+                    s_ok ? "PASS/CHECK" : "FAIL");
+    }
     return ok;
 }
 

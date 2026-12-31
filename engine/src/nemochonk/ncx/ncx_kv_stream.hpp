@@ -431,8 +431,8 @@ struct KvSsdStage {
         return true;
     }
 
-    void read_worker_loop(int wid) {
-        uint64_t seen = 0;
+    void read_worker_loop(int wid, uint64_t start_epoch) {
+        uint64_t seen = start_epoch;
         for (;;) {
             {
                 std::unique_lock<std::mutex> lk(r_mu);
@@ -443,7 +443,7 @@ struct KvSsdStage {
             const size_t nr = ssd_runs.size();
             for (size_t idx; (idx = r_next_run.fetch_add(1, std::memory_order_relaxed)) < nr;) {
                 if (!execute_ssd_run(wid, *r_cur_file, r_cur_ram_cells, ssd_runs[idx]))
-                    r_ok.store(false, std::memory_order_relaxed);
+                    r_ok.store(false, std::memory_order_release);
             }
             std::lock_guard<std::mutex> lk(r_mu);
             if (--r_active == 0) r_done_cv.notify_one();
@@ -455,14 +455,15 @@ struct KvSsdStage {
         if (nr == 0) return true;
         if (nr == 1) return execute_ssd_run(0, file, ram_cells, ssd_runs[0]);
         if (r_threads.empty()) {
+            const uint64_t start_epoch = r_epoch;
             r_threads.reserve(kMaxReadWorkers - 1);
             for (int w = 1; w < kMaxReadWorkers; ++w)
-                r_threads.emplace_back([this, w] { read_worker_loop(w); });
+                r_threads.emplace_back([this, w, start_epoch] { read_worker_loop(w, start_epoch); });
         }
         r_cur_file = &file;
         r_cur_ram_cells = ram_cells;
         r_next_run.store(0, std::memory_order_relaxed);
-        r_ok.store(true, std::memory_order_relaxed);
+        r_ok.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(r_mu);
             r_active = (int)r_threads.size();
@@ -471,11 +472,11 @@ struct KvSsdStage {
         r_cv.notify_all();
         for (size_t idx; (idx = r_next_run.fetch_add(1, std::memory_order_relaxed)) < nr;) {
             if (!execute_ssd_run(0, file, ram_cells, ssd_runs[idx]))
-                r_ok.store(false, std::memory_order_relaxed);
+                r_ok.store(false, std::memory_order_release);
         }
         std::unique_lock<std::mutex> lk(r_mu);
         r_done_cv.wait(lk, [this] { return r_active == 0; });
-        return r_ok.load(std::memory_order_relaxed);
+        return r_ok.load(std::memory_order_acquire);
     }
 
     void release() {
@@ -488,6 +489,9 @@ struct KvSsdStage {
             for (auto& t : r_threads) if (t.joinable()) t.join();
             r_threads.clear();
             r_stop = false;
+            r_epoch = 0;
+            r_active = 0;
+            r_cur_file = nullptr;
         }
         for (int i = 0; i < 2; ++i) {
             if (dma_ev[i]) { (void)cudaEventDestroy(dma_ev[i]); dma_ev[i] = nullptr; }
