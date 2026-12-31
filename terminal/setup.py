@@ -14020,8 +14020,15 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
                 names = list(dict.fromkeys([f"Qwen4-35B-A3B-GSQ-RCO-{core}-00002-of-00002.gguf", f"Qwen4-35B-A3B-{build}-00002-of-00002.gguf", beside,
                                             "Qwen4-35B-A3B-ngram-Q8_0.gguf"] + [n for n, _b, _s in qwen4_family.gguf_ple_files_of(build)]))
                 gsq = [p for n in names for d in (Path(folder), Path(folder) / "ngram") for p in [d / n] if p.is_file()]
-                return (gsq or found or [None])[0]
-            return (own_first or found or [None])[0]
+                if gsq:
+                    return gsq[0]
+            if own_first:
+                return own_first[0]
+            if found:
+                return found[0]
+            # #12872: local Qwen4-35B-A3B fine-tunes (e.g. ThinkingCap-Qwen4-35B-A3B-IQ4_XS-00002-of-00002.gguf)
+            custom_s2 = sorted(p for p in Path(folder).glob("*-00002-of-00002.gguf") if p.is_file() and not p.name.lower().startswith("mmproj"))
+            return custom_s2[0] if custom_s2 else None
         if role == "mmproj":
             found = sorted(p for p in Path(folder).glob("mmproj-*.gguf") if p.is_file())
             alt = [p for p in found if p.name == qwen4_family.KQ_MMPROJ_ALT[0]]          # the kquants' own copy (tensor-identical to the pinned one) before any other picture file
@@ -14045,6 +14052,12 @@ def own_file_map(a) -> dict:
             and Path(own_dir).resolve() == _OWN_FIRST.parent.resolve()):
         out["shard1"] = _OWN_FIRST
         own_files_in(_OWN_FIRST)
+    s1 = out.get("shard1")
+    if s1 is not None and "shard2" not in out and s1.name.endswith("-00001-of-00002.gguf"):
+        sib = s1.with_name(s1.name.replace("-00001-of-00002.gguf", "-00002-of-00002.gguf"))
+        if sib.is_file():
+            out["shard2"] = sib
+            own_files_in(sib)
     return out
 
 
@@ -18778,7 +18791,17 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     local = glimmer_family.local_model_in(a.gguf_dir, a.model) if own else None
     if own and local is None:
         fail(f"no Muse-Glimmer GGUF file was found in {a.gguf_dir}", "name the target .gguf file or folder")
-    resolved_model = (glimmer_family.build_of_file(local) if local is not None else None) or glimmer_family.resolve_build(a.model)
+    local_bytes = None
+    if local is not None:
+        try:
+            local_bytes = local.stat().st_size
+        except OSError:
+            local_bytes = None
+    resolved_model = (
+        (glimmer_family.build_of_file(local) if local is not None else None)
+        or glimmer_family.resolve_build(a.model)
+        or (glimmer_family.local_layout_build(local, local_bytes) if local is not None else None)
+    )
     if a.model and resolved_model is None:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(glimmer_family.BUILDS))
     rec_model = glimmer_fit.recommend(vram_gb, ram_gib, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus)
@@ -18827,7 +18850,7 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     else:
         draft_choice = True if mtp_arg == "on" else False if mtp_arg == "off" else None
     pl = glimmer_fit.plan(vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
-                          draft=draft_choice, vision_mode=vis_choice, kv=kv_word)
+                          draft=draft_choice, vision_mode=vis_choice, kv=kv_word, model_bytes=local_bytes)
     say(f"  memory plan: {pl.note}")
 
     step(3, "Python packages")
@@ -18868,7 +18891,7 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     args = glimmer_fit.launch_plan(
         path, vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
         draft_path=draft_path, mmproj_path=vis_path, draft=bool(draft_path), vision_mode=vis_choice or pl.vision_mode, kv=kv_word, data_dir=data,
-        vision=vision,
+        vision=vision, model_bytes=local_bytes,
     )
     glimmer_drafting = ("dflash2" if drafting_arg in ("dflash2", "mtp", "on") else "auto") if (draft_path is not None and "--draft" in args) else "off"
     cfg = {
@@ -19259,7 +19282,15 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
             own_strata_check(local)
     resolved_req = req_build
     rec_fn = nemochonk_fit.recommend_gsqrco if nemochonk_family.gsqrco_released() else nemochonk_fit.recommend
-    model = (nemochonk_family.build_of_file(local) if local is not None else None) or (resolved_req if resolved_req in nemochonk_family.ALL_BUILDS else None) or (
+    local_nc_bytes = None
+    if local is not None:
+        try:
+            local_nc_bytes = local.stat().st_size if local.is_file() else None
+        except OSError:
+            local_nc_bytes = None
+    model = (nemochonk_family.build_of_file(local) if local is not None else None) or (
+        nemochonk_family.local_gsqrco_build(local, local_nc_bytes) if local is not None and nemochonk_family.is_gsqrco_path(local) else None
+    ) or (resolved_req if resolved_req in nemochonk_family.ALL_BUILDS else None) or (
         nemochonk_family.community_size(local) if local is not None else None) or rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail)
     if a.model and resolved_req not in nemochonk_family.ALL_BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(nemochonk_family.ALL_BUILDS))

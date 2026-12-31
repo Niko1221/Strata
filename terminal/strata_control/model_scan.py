@@ -33,7 +33,7 @@ SCHEMA = 1
 EXTENSIONS = (".gguf", ".strata", ".safetensors")
 MAX_FILES = 5000
 SHARD = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$", re.I)
-KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3", "muse-glimmer"}
+KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3", "muse-glimmer", "nemochonk"}
 PLE_TENSOR = re.compile(r"per_layer_token_embd|ple_embd|ngram", re.I)
 MTP_TENSOR = re.compile(r"(^|\.)mtp\.|nextn|eh_proj", re.I)
 
@@ -271,7 +271,7 @@ def build_sets(setup=None) -> list[dict]:
                 builds = [mod.BUILD]
                 names_of = lambda b: mod.files_of(b)
             elif modname == "nemochonk_family":
-                builds = list(mod.BUILDS)
+                builds = list(mod.ALL_BUILDS)
                 names_of = lambda b: mod.files_of(b, True, True)
             elif modname == "glimmer_family":
                 builds = list(mod.ALL_BUILDS)
@@ -810,19 +810,28 @@ def _unpinned_models(rows: list[dict], problems: list[str] | None = None,
         plan = models.plan_import(models_here[0]["path"])
         sel = plan.get("candidate_selection")
         if sel and not plan.get("issues"):
+            files_list = [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": "not_pinned"} for r in models_here]
+            if sel["family"] == "glimmer":
+                for r in rows:
+                    if r["role"] in ("mtp", "mmproj", "vision"):
+                        files_list.append({"role": r["role"], "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]})
             out.append({"family": sel["family"], "model": sel["model"], "title": f"{sel.get('family_title') or sel['family']} {sel['model']}", "state": "complete",
                         "can_start": True, "custom": True,
-                        "files": [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": "not_pinned"} for r in models_here],
+                        "files": files_list,
                         "missing": [], "optional_missing": [], "download_gb": 0.0, "prepared": []})
     except Exception:                                     # noqa: BLE001
         pass
     if not out:
-        # C3 (#9416/#9232/#9817/#11171): recognize custom Qwen4 fine-tunes and single-file 912-tensor bundles
-        # (and 911/882-tensor variants) by header validation before copying.
+        # C3 (#9416/#9232/#9817/#11171): recognize custom Qwen4-35B-A3B fine-tunes and single-file 912-tensor bundles
+        # (and 911/882-tensor variants) by header validation before copying. Never route qwen35moe (#11492) or
+        # 512-expert Flash-Next (#11873) here.
         try:
-            from strata_control import qwen4_family as q4
+            from strata_control import gguf_preflight as _gp, qwen4_family as q4
             for r in models_here:
-                if (r.get("arch") or "").lower() not in ("qwen4exp", "qwen35moe"):
+                if (r.get("arch") or "").lower() != "qwen4exp":
+                    continue
+                geom = _gp.arch_geometry(Path(r["path"]))
+                if geom.get("expert_count") == 512 or (geom.get("block_count") is not None and geom["block_count"] >= 48):
                     continue
                 hdr = q4.validate_gguf_header_before_copy(Path(r["path"]))
                 if not hdr.get("ok"):

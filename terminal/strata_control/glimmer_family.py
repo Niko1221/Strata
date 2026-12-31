@@ -462,6 +462,60 @@ def build_of_file(path: Path | str | None) -> str | None:
     return LEGACY_GSQ_FILENAMES.get(low)
 
 
+def is_glimmer_model_path(path: Path | str | None) -> bool:
+    """True when `path` names a Muse-Glimmer GGUF model file (excluding dflash-/mmproj- companions)."""
+    if not path:
+        return False
+    low = str(path).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if not low.endswith(".gguf") or is_companion_path(low):
+        return False
+    return "glimmer" in low
+
+
+def local_layout_build(path: Path | str | None, size_bytes: int | None = None) -> str:
+    """Layout-only sizing profile for a user-supplied local Muse-Glimmer GGUF (GG-01 Ora Computing 3.1bpw/2.5bpw,
+    GG-02 uep1up JA-EN Abliterated, and general community abliterated/uncensored Glimmer GGUFs).
+
+    Maps local files to the closest existing catalog sizing profile without adding any download catalog rows.
+    """
+    exact = build_of_file(path)
+    if exact:
+        return exact
+    low = str(path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    # Compact <=11.2 GiB local quants (Ora 2.5bpw 8.88 GB / 3.1bpw 10.74 GB, JA-EN IQ2_M 10.20 GB / IQ2_XS 10.99 GB)
+    if any(tok in low for tok in ("2.5bpw", "3.1bpw", "iq2_xs", "iq2_m", "iq2_xxs")):
+        return "GSQ-RCO-IQ2_XS"
+    if "iq2_s" in low:
+        return "GSQ-RCO-IQ2_S"
+    if "iq3_xxs" in low:
+        return "GSQ-RCO-IQ3_XXS"
+    if "iq3_s" in low or "q3_k" in low:
+        return "GSQ-RCO-IQ3_S"
+    if "nvfp4" in low:
+        return "NVFP4"
+    if "iq4_xs" in low:
+        return "UD-IQ4_XS"
+    if "int4-q4_k" in low or "qat-q4_k" in low:
+        return "INT4-Q4_K"
+    if "q4_k" in low:
+        return "UD-Q4_K_XL"
+    if "q5_k" in low:
+        return "UD-Q5_K_XL"
+    if "q6_k" in low:
+        return "UD-Q6_K_XL"
+    if "q8_0" in low:
+        return "Q8_0"
+    if "bf16" in low:
+        return "BF16"
+    if size_bytes is not None and int(size_bytes) > 0:
+        sz = int(size_bytes)
+        if sz <= 11_300_000_000:
+            return "GSQ-RCO-IQ2_XS"
+        base_builds = GSQ_BUILDS + UNSLOTH_BUILDS + META_BUILDS
+        return min(base_builds, key=lambda b: abs(FILE_BYTES.get(MODEL_FILES[b], 0) - sz))
+    return DEFAULT_BUILD
+
+
 def size_of(name: str) -> int | None:
     return FILE_BYTES.get(name)
 

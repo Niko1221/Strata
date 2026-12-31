@@ -80,6 +80,7 @@ def plan(
     draft: bool | None = None,
     vision_mode: str | None = None,
     kv: str | None = None,
+    model_bytes: int | None = None,
 ) -> GlimmerPlan:
     """Compute a deterministic launch plan matching `glimmer_planner.hpp` defaults."""
     total_vram = max(0.0, float(vram_gb)) * max(1, int(gpus))
@@ -87,7 +88,8 @@ def plan(
     if not chosen_build:
         chosen_build = fam.DEFAULT_BUILD
 
-    # 12 GB planner gate: on ~12 GB cards, auto-draft ONLY on IQ2_XS GSQ-RCO (IQ3_S + draft spills 11 FFN layers to CPU).
+    # 12 GB planner gate: on ~12 GB cards, auto-draft ONLY on compact <=11.3 GiB models (e.g. GSQ-RCO-IQ2_XS, Ora 2.5bpw/3.1bpw, JA-EN IQ2_XS/IQ2_M).
+    compact_local = model_bytes is not None and 0 < int(model_bytes) <= int(11.3 * (1024 ** 3))
     if draft is not None:
         use_dflash = bool(draft)
     elif is_uma:
@@ -95,7 +97,7 @@ def plan(
     elif total_vram >= 15.0:
         use_dflash = True
     elif total_vram >= 11.5:
-        use_dflash = chosen_build in ("GSQ-RCO-IQ2_XS", "GSQ-RCO-CHiPS-IQ2_XS")
+        use_dflash = chosen_build in ("GSQ-RCO-IQ2_XS", "GSQ-RCO-CHiPS-IQ2_XS") or compact_local
     else:
         use_dflash = False
 
@@ -163,6 +165,7 @@ def launch_plan(
     data_dir: str | Path | None = None,
     vision: bool = True,
     slot_cache_mib: int | None = None,
+    model_bytes: int | None = None,
 ) -> list[str]:
     """Build the clean CLI argv for `strata-glimmer --serve` (zero user env vars). vision=False: no picture reader, even when its file is beside the model."""
     p = plan(
@@ -177,6 +180,7 @@ def launch_plan(
         draft=draft,
         vision_mode=vision_mode,
         kv=kv,
+        model_bytes=model_bytes,
     )
     args = [
         "--model", str(model_path),
