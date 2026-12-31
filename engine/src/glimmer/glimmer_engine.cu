@@ -3485,6 +3485,14 @@ struct GlimmerEngine::Impl {
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages),
                      tp_active ? 1 : 0, tp_ar.transport_name(), rt_info.slot_cache_mib);
+        if (paged_batch_active && fatc::available(ws[0].sm_major, ws[0].sm_minor) &&
+            (!fatc::supports_kv_fmt(static_cast<int>(global_kv_fmt)) ||
+             !fatc::supports_kv_fmt(static_cast<int>(swa_kv_fmt)))) {
+            std::fprintf(stderr,
+                         "[glimmer] note: paged batching with kv_global=%s kv_swa=%s uses scalar decode attention "
+                         "(use fp16/q8_0/q4_1/nvfp4 for split-K TC paged decode)\n",
+                         rt_info.global_kv_name.c_str(), rt_info.swa_kv_name.c_str());
+        }
         // 12. Pre-build CUDA Conditional Graph Speculative Loop once at load() so the first request
         //     gets zero capture/instantiation overhead inside decode_s.
         if (condloop::available() && model.df_cfg.enabled && !has_cpu_ffn &&
@@ -8590,7 +8598,7 @@ struct GlimmerEngine::Impl {
                 const size_t part_ml_cap = static_cast<size_t>(kMaxDraft) * static_cast<size_t>(cfg.n_head) *
                                            static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
                 paged_tc_ok =
-                    (cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128 && B >= 2 &&
+                    (cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128 &&
                      w.kv_part_o != nullptr && fatc::available(w.sm_major, w.sm_minor) &&
                      fatc::supports_kv_fmt(static_cast<int>(lfmt))) &&
                     fatc::launch_gqa16_paged_splitk_tc(
