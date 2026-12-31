@@ -1227,6 +1227,8 @@ void Engine::load(const Opts& op) {
         }
         exp_host_soa = true;
     }
+    static_assert(!is_any_iq(C_E8P4) && !is_any_iq(C_S3K4), "Compact device tags must not overlap GGUF codecs");
+    static_assert(!is_xe2_iq(C_E8P4) && !is_xe2_iq(C_S3K4), "Compact device tags must not overlap Xe2 codes");
     // Only immutable device slots can change layout. In particular,
     // CPU workers, the promotion clock and the borrowed arena all read
     // the ordinary pack layout. Do not change any of their inputs.
@@ -1577,11 +1579,13 @@ bool Engine::trim_one_expert_chunk() {
                     const int owner = vs.owner;
                     c.saved_slots.push_back(SavedVramSlot{cls_key, static_cast<int>(si), static_cast<size_t>(vs.ptr - lo), owner});
                     if (owner >= 0) {
-                        ExpertEntry& oe = ents[static_cast<size_t>(owner)];
-                        if (oe.w1_code == C_E8P4) oe.w1_code = C_E8P;
-                        if (oe.w1_code == C_S3K4) oe.w1_code = C_S3K;
-                        if (oe.w2_code == C_E8P4) oe.w2_code = C_E8P;
-                        if (oe.w2_code == C_S3K4) oe.w2_code = C_S3K;
+                        if (!is_gguf) {
+                            ExpertEntry& oe = ents[static_cast<size_t>(owner)];
+                            if (oe.w1_code == C_E8P4) oe.w1_code = C_E8P;
+                            if (oe.w1_code == C_S3K4) oe.w1_code = C_S3K;
+                            if (oe.w2_code == C_E8P4) oe.w2_code = C_E8P;
+                            if (oe.w2_code == C_S3K4) oe.w2_code = C_S3K;
+                        }
                         exp_dev[static_cast<size_t>(owner)] = nullptr;
                         exp_slot_idx[static_cast<size_t>(owner)] = -1;
                         exp_miss_cnt[static_cast<size_t>(owner)] = 0;
@@ -2645,7 +2649,8 @@ void Engine::pick_swaps(std::vector<int>& cands, size_t max_n, bool idle, std::v
             const int o = vec[s].owner;
             if (!vec[s].ptr || o < 0 || (is_gguf && !backed(o))) continue;
             const ExpertEntry& oe = ents[static_cast<size_t>(o)];
-            if (oe.w1_code == C_E8P4 || oe.w1_code == C_S3K4 || oe.w2_code == C_E8P4 || oe.w2_code == C_S3K4) continue;
+            if (!is_gguf && (oe.w1_code == C_E8P4 || oe.w1_code == C_S3K4 ||
+                             oe.w2_code == C_E8P4 || oe.w2_code == C_S3K4)) continue;
             if (!idle && vec[s].last_use + 1 >= cache_tick) continue;
             vic.push_back({exp_heat[o], static_cast<int>(s)});
         }

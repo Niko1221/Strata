@@ -922,7 +922,7 @@ inline void gemv(sycl::queue& q, int code, const uint8_t* W, int N, int K, const
 //   Y row = ymap ? ymap[row] : row ; Y[(row)*N + n] = W[n] . X[row]
 // ---------------------------------------------------------------------------------------------
 // Private device tags. Neither value is a wire format.
-constexpr int C_E8P4 = 32, C_S3K4 = 33;
+constexpr int C_E8P4 = 80, C_S3K4 = 81;
 // Native routed projections are [4096,768] and [768,4096]. In the
 // BMG working copy of E8P and S3K, one group holds the same 256 K
 // positions for four consecutive output channels. Keep the low words,
