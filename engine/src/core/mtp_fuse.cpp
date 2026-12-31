@@ -224,7 +224,7 @@ MtpDrafter::DraftLoader::~DraftLoader() {   // CUDA refuses a capture with a bra
 }
 
 bool MtpDrafter::draft_fuse_takes(int T, bool coupled) const {
-    return df_.state == 1 && !coupled && T >= 1 && T <= strata::kernels::kDraftFuseMaxT && !dual_stream_active() && !top2_env() && window_R_ != nullptr;
+    return df_.state == 1 && !coupled && T >= 1 && T <= strata::kernels::kDraftFuseMaxT && !dual_stream_active() && !top2_env() && !top4_on_ && window_R_ != nullptr;
 }
 
 bool MtpDrafter::record_round_fused(int T, cudaStream_t cs, std::string& err) { return record_layer_fused(T, 0, 2 * max_t_ - 1, 0, cs, err); }

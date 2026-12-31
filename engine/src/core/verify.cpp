@@ -1158,6 +1158,7 @@ Verifier::~Verifier() {
     if (h_commitd_) cudaFreeHost(h_commitd_);
     if (qcnt_) cudaFree(qcnt_);
     if (d_spec_) cudaFree(d_spec_);
+    if (d_tree_stoch_) cudaFree(d_tree_stoch_);
     if (tap_file_) std::fclose(tap_file_);
 #if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
     if (tap_dev_) cudaFree(tap_dev_);
@@ -4284,18 +4285,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
 #if !defined(STRATA_GPU_METAL)
 #if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
-                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::rtx30_q4_tree_exact() || strata::core::kqp_draft_exact() || strata::spec::df2_tree16_cal_enabled())) {
+                    if (tree_rec_ && (core_tree_on_ || strata::core::r9700_q4_tree_exact() || strata::core::rtx30_q4_tree_exact() || strata::core::kqp_draft_exact() || strata::spec::df2_tree16_cal_enabled())) {
 #elif defined(STRATA_RTX30_CUDA)
-                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::rtx30_q4_tree_exact() || strata::core::kqp_draft_exact())) {
+                    if (tree_rec_ && (core_tree_on_ || strata::core::r9700_q4_tree_exact() || strata::core::rtx30_q4_tree_exact() || strata::core::kqp_draft_exact())) {
 #else  // not STRATA_RTX30_CUDA: the base text
-                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::kqp_draft_exact())) {
+                    if (tree_rec_ && (core_tree_on_ || strata::core::r9700_q4_tree_exact() || strata::core::kqp_draft_exact())) {
 #endif  // STRATA_RTX30_CUDA
                         // Exact per-node intra-window QSA block scoring & remapping along each node's ancestor path:
                         // fixes pos0 > 2048 divergence where newly completed 4-token blocks inside the tree window
                         // were previously unscored. Leaves st.idx_tail and st.idx_pooled untouched.
                         int32_t* const st_sel = step_tree_attn_ + tb * kStepCount;
                         qsa_tree_fill_sel_steps(step_ + tb * kStepCount, st_sel, d_tree_anc_, n, s, ns);
-                        if (sel_long_) {
+                        if (st.idx_pooled_shared) {
+                            qsa_block_scores_paged(selector_op_, st.idx_pooled, st.idx_dead, st.page_table,
+                                                   qidx_ + tb * IQ * ID, st_sel, n, max_blocks_, s,
+                                                   scores_ + (size_t) tb * max_blocks_, ns);
+                        } else if (sel_long_) {
                             qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, st_sel, n,
                                                   max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
                         } else {
@@ -7448,6 +7453,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     const LoopVisit* cvis = hop >= 0 ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
 #endif
+    struct PerRunMetaGuard {
+        const strata::spec::CoreTreeStochMeta*& tmeta;
+        const int32_t*& sq;
+        int& snq;
+        ~PerRunMetaGuard() { tmeta = nullptr; sq = nullptr; snq = 0; }
+    } per_run_meta_guard{tree_stoch_meta_, spec_q_, spec_nq_};
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     // a layer split's hand-off buffers hold kVerifyMaxT rows
     if (T > kVerifyMaxT && (next_ != nullptr || lb_ > 0)) { err = "verify: windows past 8 tokens need one stage"; return false; }
@@ -7595,10 +7606,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ? (ar_off_ ? launched_tree_nr_[sel_long_][T] : launched_tree_[sel_long_][T])
         : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T]);
 #ifdef STRATA_WITH_LOOP
-    const bool dev_pcie_run = device_pcie_fill_active(/*batch_rec=*/false, active_tree_ != nullptr,
+    const bool dev_pcie_run = device_pcie_fill_active(/*batch_rec=*/false, has_active_tree(),
                                                       loop_adapter().loaded() && !bypass_loaded_);
 #else
-    const bool dev_pcie_run = device_pcie_fill_active(/*batch_rec=*/false, active_tree_ != nullptr, /*loop_on=*/false);
+    const bool dev_pcie_run = device_pcie_fill_active(/*batch_rec=*/false, has_active_tree(), /*loop_on=*/false);
 #endif
     const bool layer_ar_ple = strata::core::layer_ar_pre_gather_ple(layer_ar_, ar_on(), do_ple);
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
@@ -7728,7 +7739,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         (void) cudaStreamQuery(cs_);
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-        if (taps_launch_cb_ && taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && active_tree_ == nullptr && T <= kVerifyMaxT
+        if (taps_launch_cb_ && taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && !has_active_tree() && T <= kVerifyMaxT
 #if defined(STRATA_VERIFY_HGL)
             && !threaded_launch
 #endif
@@ -8124,8 +8135,54 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ensure_head_logits(T, false);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
-        // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
+        // STRATA_SPEC_PROB / core tree stochastic sampling (`sample_tokens_tree`)
         bool judged = false;
+#if !defined(STRATA_GPU_METAL)
+        const strata::spec::CoreTreeStochMeta* const tmeta = tree_stoch_meta_;
+        tree_stoch_meta_ = nullptr;
+        if (sampled && has_active_tree() && T <= kTreeCap) {
+            if (d_tree_stoch_ == nullptr &&
+                cudaMalloc((void**) &d_tree_stoch_, (size_t) (3 * kTreeCap) * sizeof(int32_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                d_tree_stoch_ = nullptr;
+            }
+            if (d_tree_stoch_ != nullptr) {
+                int32_t h_st[3 * kTreeCap] = {};
+                for (int u = 0; u < T; ++u) {
+                    h_st[u] = tmeta ? tmeta->depth[u]
+                                    : (active_tree16_ ? active_tree16_->depth[u] : active_tree_->depth[u]);
+                    h_st[kTreeCap + u] = tmeta ? tmeta->drawn_tok[u] : -1;
+                    h_st[2 * kTreeCap + u] = tmeta ? tmeta->q_row_idx[u] : -1;
+                }
+                int nq = 0;
+                int32_t* d_q = nullptr;
+                bool q_ok = true;
+                if (spec_q_ != nullptr && spec_nq_ > 0 && tmeta != nullptr) {
+                    if (d_spec_ == nullptr &&
+                        cudaMalloc((void**) &d_spec_, (size_t) kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
+                            cudaSuccess) {
+                        (void) cudaGetLastError();
+                        d_spec_ = nullptr;
+                    }
+                    if (d_spec_ != nullptr) {
+                        nq = std::min(spec_nq_, (int) kVerifyMaxT);
+                        d_q = d_spec_ + kVerifyMaxT;
+                        q_ok = cudaMemcpyAsync(d_q, spec_q_, (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice, cs_) == cudaSuccess;
+                    }
+                }
+                if (q_ok &&
+                    cudaMemcpyAsync(d_tree_stoch_, h_st, (size_t) (3 * kTreeCap) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, cs_) == cudaSuccess) {
+                    judged = sample_tokens_tree(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp,
+                                                d_tree_stoch_, d_tree_stoch_ + kTreeCap, d_tree_stoch_ + 2 * kTreeCap,
+                                                d_q, nq, m_out_, cs_);
+                }
+            }
+        } else
+#else
+        tree_stoch_meta_ = nullptr;
+#endif
         if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
             if (d_spec_ == nullptr &&
                 cudaMalloc((void**) &d_spec_, (size_t) kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
@@ -8320,7 +8377,7 @@ void Verifier::megakernel_off() {
     {
         bool any_tree = false;
         for (int s = 0; s < 2 && !any_tree; ++s)
-            for (int t = 0; t <= strata::spec::TreePlan::kMaxT; ++t)
+            for (int t = 0; t <= kTreeCap; ++t)
                 if (exec_tree_[s][t] != nullptr || exec_tree_nr_[s][t] != nullptr) { any_tree = true; break; }
         if (!any_tree) {
             solo_layer_ar_captured_ = false;
@@ -8673,7 +8730,7 @@ bool Verifier::capture_commit_tree(std::string& err) {
         if (ok && tap_dev_ != nullptr && !tap_layers_.empty()) {
             tap_tree_compact(tap_dev_, (int64_t) tap_layers_.size() * N, d_tree_commit_, cs_);
         }
-        if (ok && R_ != nullptr && strata::core::r9700_q4_draft_active()) {
+        if (ok && R_ != nullptr && (core_tree_on_ || strata::core::r9700_q4_draft_active())) {
             tap_tree_compact(R_, (int64_t) g.hc * N, d_tree_commit_, cs_);
         }
     } catch (const std::exception& e) {
@@ -8705,18 +8762,18 @@ bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t p
     return false;
 #else
 #if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !strata::spec::df2_tree16_cal_enabled()) {
-        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, STRATA_RTX30_Q4=1 on sm_86, or STRATA_DF2_TREE16_CAL=1 on CUDA";
+    if (!core_tree_on_ && !strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !strata::spec::df2_tree16_cal_enabled()) {
+        err = "verify: run_tree16 requires --spec-tree / STRATA_SPEC_TREE, STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, STRATA_RTX30_Q4=1 on sm_86, or STRATA_DF2_TREE16_CAL=1 on CUDA";
 #elif defined(STRATA_RTX30_CUDA)
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
-        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
+    if (!core_tree_on_ && !strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
+        err = "verify: run_tree16 requires --spec-tree / STRATA_SPEC_TREE, STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
 #else  // not STRATA_RTX30_CUDA: the base text
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
-        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
+    if (!core_tree_on_ && !strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
+        err = "verify: run_tree16 requires --spec-tree / STRATA_SPEC_TREE, STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
 #endif  // STRATA_RTX30_CUDA
         return false;
     }
-    if (T < 2 || T > strata::spec::TreePlan16::kMaxT || T > max_t_ || T > tree.T) {
+    if (T < 2 || T > strata::spec::TreePlan16::kMaxT || T > strata::kernels::kVerifyMaxT || T > max_t_ || T > tree.T) {
         err = "verify: tree16 width out of range";
         return false;
     }
@@ -8811,14 +8868,14 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
 #endif
     const OnDevice on_device(device_);
 #if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !strata::spec::df2_tree16_cal_enabled()) {
-        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, STRATA_RTX30_Q4=1 on sm_86, or STRATA_DF2_TREE16_CAL=1 on CUDA";
+    if (!core_tree_on_ && !strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !strata::spec::df2_tree16_cal_enabled()) {
+        err = "verify: commit_tree16 requires --spec-tree / STRATA_SPEC_TREE, STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, STRATA_RTX30_Q4=1 on sm_86, or STRATA_DF2_TREE16_CAL=1 on CUDA";
 #elif defined(STRATA_RTX30_CUDA)
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
-        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
+    if (!core_tree_on_ && !strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
+        err = "verify: commit_tree16 requires --spec-tree / STRATA_SPEC_TREE, STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
 #else  // not STRATA_RTX30_CUDA: the base text
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
-        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
+    if (!core_tree_on_ && !strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
+        err = "verify: commit_tree16 requires --spec-tree / STRATA_SPEC_TREE, STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
 #endif  // STRATA_RTX30_CUDA
         return false;
     }
@@ -8845,7 +8902,8 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
 #if defined(STRATA_Q4_LITE)
     if (!rewind_qsa_prefix(*ss_, *g_, last_pos0_, last_t_, n_keep, cs_, err)) return false;
 #endif
-    const bool non_linear_taps = (tap_dev_ != nullptr && !tap_layers_.empty() && path[n_keep - 1] != n_keep - 1);
+    const bool non_linear_taps = (((tap_dev_ != nullptr && !tap_layers_.empty()) || (R_ != nullptr && core_tree_on_)) &&
+                                  path[n_keep - 1] != n_keep - 1);
     if (!g_commit_async || next_ != nullptr || non_linear_taps) {
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) {
@@ -8935,7 +8993,8 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
 #if defined(STRATA_Q4_LITE)
     if (!rewind_qsa_prefix(*ss_, *g_, last_pos0_, last_t_, n_keep, cs_, err)) return false;
 #endif
-    const bool non_linear_taps = (tap_dev_ != nullptr && !tap_layers_.empty() && path[n_keep - 1] != n_keep - 1);
+    const bool non_linear_taps = (((tap_dev_ != nullptr && !tap_layers_.empty()) || (R_ != nullptr && core_tree_on_)) &&
+                                  path[n_keep - 1] != n_keep - 1);
     if (!g_commit_async || next_ != nullptr || non_linear_taps) {
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) {
@@ -10128,7 +10187,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
     {
         bool any_tree = false;
         for (int s = 0; s < 2 && !any_tree; ++s)
-            for (int t = 0; t <= strata::spec::TreePlan::kMaxT; ++t)
+            for (int t = 0; t <= kTreeCap; ++t)
                 if (exec_tree_[s][t] != nullptr || exec_tree_nr_[s][t] != nullptr) { any_tree = true; break; }
         if (!any_tree) {
             solo_layer_ar_captured_ = false;
