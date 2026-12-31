@@ -6832,6 +6832,7 @@ class Service:
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
         self.caller_detail = False                      # opt-in workspace dir & short topic hint in /metrics caller entries
+        self.caller_proc = False                        # opt-in local OS process lookup in /metrics caller entries (G-33, #12820; off by default)
         self.queued_reqs: dict[str, dict] = {}          # arrival-order waiting requests for GET /metrics live.queue
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
@@ -12221,7 +12222,8 @@ def make_handler(svc: Service):
                         srv_port = getattr(getattr(self, "server", None), "server_port", 0) or 0
                         if rt is not None:
                             rt.caller = identify_caller(
-                                self.headers, self.client_address, srv_port, path, req, detail=svc.caller_detail,
+                                self.headers, self.client_address, srv_port, path, req,
+                                detail=svc.caller_detail, proc_lookup=getattr(svc, "caller_proc", False),
                             )
                     except Exception:
                         if rt is not None:
@@ -14378,6 +14380,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--caller-detail", action="store_true",
                     help="include workspace directory and a short in-memory topic hint in /metrics caller entries "
                          "(also \"caller_detail\": true or STRATA_CALLER_DETAIL=1; off by default)")
+    ap.add_argument("--caller-proc", action="store_true",
+                    help="look up local client processes by loopback TCP port for /metrics caller entries "
+                         "(also \"caller_proc\": true or STRATA_CALLER_PROC=1; off by default)")
     ap.add_argument("--strict-model", action="store_true",
                     help="reject requests whose 'model' is not the loaded model or an alias "
                          "(also \"strict_model\": true in the config or $STRATA_STRICT_MODEL=1)")
@@ -15017,6 +15022,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     _cd_env = os.environ.get("STRATA_CALLER_DETAIL", "").strip().lower()
     svc.caller_detail = (a.caller_detail or cfg.get("caller_detail") is True
                          or (cfg.get("caller_detail") is not False and _cd_env in ("1", "true", "yes", "on")))
+    _cp_env = os.environ.get("STRATA_CALLER_PROC", "").strip().lower()
+    svc.caller_proc = (a.caller_proc or cfg.get("caller_proc") is True
+                       or (cfg.get("caller_proc") is not False and _cp_env in ("1", "true", "yes", "on")))
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),

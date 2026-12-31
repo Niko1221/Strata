@@ -42,6 +42,8 @@ EDITABLE = [
     ("api_monitor", "bool", "Keep the last 100 requests' prompts and answers in memory for /api-monitor"),
     ("caller_detail", "bool",
      "Include workspace directory and a short in-memory topic hint in /metrics caller entries"),
+    ("caller_proc", "bool",
+     "Look up local client processes by loopback port for /metrics caller entries (opt-in; off by default)"),
     ("open_browser", "bool", "Open the chat page in the browser when the model is ready"),
     ("vram_reserve_mib", ("arg", "--vram-reserve-mib"),
      "VRAM in MiB the engine leaves free for other programs (engine default 700)"),
