@@ -1763,6 +1763,7 @@ void print_usage() {
               << "                 [--df2-beta0 B] [--df2-beta-deep B] [--df2-gamma G]\n"
               << "                 [--df2-logz P] [--df2-tau-ramp R]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
+              << "                 [--rank1-adapter PATH] [--rank1-scale FLOAT]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
               << "                 [--control-vector FILE] [--control-vector-scaled FILE:SCALE[,...]]\n"
               << "                 [--control-vector-layer-range A B] [--cvec-mode add|project]\n"
@@ -1940,6 +1941,15 @@ int main(int argc, char** argv) {
                     std::cerr << "Unknown --tp value: " << v << " (expected auto, 0, or 1)\n";
                     return 2;
                 }
+            } else if (a == "--rank1-adapter" && i + 1 < argc) {
+                opts.rank1_adapter_path = argv[++i];
+            } else if (a == "--rank1-scale" && i + 1 < argc) {
+                float fv = 1.0f;
+                if (!parse_strict_float(argv[++i], fv)) {
+                    std::cerr << "Invalid --rank1-scale value (expected float)\n";
+                    return 2;
+                }
+                opts.rank1_scale = fv;
             } else if (a == "--gpus" && i + 1 < argc) {
                 opts.gpus = std::stoi(argv[++i]);
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {

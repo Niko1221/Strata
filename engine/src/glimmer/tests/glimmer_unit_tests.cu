@@ -7292,6 +7292,123 @@ static void test_phase_c_tiled_ext_and_prefill(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_phase_c_tiled_ext_and_prefill (Q5_K, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, Q6_K + NVFP4 FP8 scale: GEMV/TC/Multi/FFN/FP16/BF16/FP8/MXFP8/NVFP4)\n");
 }
 
+static void test_rank1_adapter_parity(const TempDir& tmp) {
+    SplitMix64 rng(0xBADC0FFE12629ULL);
+    // 1. Direct k_rank1_add exactness (both plain and inline sigmoid(attn_gate))
+    constexpr int T = 7, K = 384, N = 256;
+    constexpr float scale = 1.75f;
+    std::vector<float> hx(T * K), hg(T * K), hv(K), hu(N), hy0(T * N);
+    for (float& v : hx) v = rng.uniform(-1.0f, 1.0f);
+    for (float& v : hg) v = rng.uniform(-2.0f, 2.0f);
+    for (float& v : hv) v = rng.uniform(-0.5f, 0.5f);
+    for (float& v : hu) v = rng.uniform(-0.5f, 0.5f);
+    for (float& v : hy0) v = rng.uniform(-1.0f, 1.0f);
+
+    DeviceBuf<float> dx(hx.size()), dg(hg.size()), dv(hv.size()), du(hu.size()), dy(hy0.size());
+    dx.upload(hx); dg.upload(hg); dv.upload(hv); du.upload(hu);
+    rank1::Rank1Op op{};
+    op.d_v = dv.ptr; op.d_u = du.ptr; op.K = K; op.N = N; op.dev = 0; op.scale = scale;
+
+    for (bool use_gate : {false, true}) {
+        dy.upload(hy0);
+        rank1::launch_rank1_add(dx.ptr, use_gate ? dg.ptr : nullptr, dy.ptr, op, T, nullptr);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto got = dy.download();
+        double max_err = 0.0;
+        for (int t = 0; t < T; ++t) {
+            double dot = 0.0;
+            for (int k = 0; k < K; ++k) {
+                double xk = hx[t * K + k];
+                if (use_gate) xk *= 1.0 / (1.0 + std::exp(-static_cast<double>(hg[t * K + k])));
+                dot += xk * static_cast<double>(hv[k]);
+            }
+            const double c = dot * static_cast<double>(scale);
+            for (int n = 0; n < N; ++n) {
+                const double ref = static_cast<double>(hy0[t * N + n]) + c * static_cast<double>(hu[n]);
+                max_err = std::max(max_err, std::fabs(static_cast<double>(got[t * N + n]) - ref));
+            }
+        }
+        CHECK_TRUE(max_err < 2e-5, std::string("k_rank1_add mismatch gate=") + (use_gate ? "1" : "0") +
+                   " err=" + std::to_string(max_err));
+    }
+
+    // 2. Safetensors + adapter_config.json E2E loader + bit-exact scale=0.0 parity vs base engine
+    const auto tgt_path = tmp.path / "target_rank1.gguf";
+    SynthTargetSpec ts;
+    ts.n_layers = 4; ts.n_embd = 256; ts.n_ff = 512; ts.n_head = 2; ts.n_kv = 2; ts.head_dim = 128; ts.vocab = 64;
+    write_synthetic_target_gguf(tgt_path, ts);
+
+    const auto adir = tmp.path / "rank1_adapter";
+    std::filesystem::create_directories(adir);
+    {
+        std::ofstream cf(adir / "adapter_config.json");
+        cf << "{\"r\": 1, \"lora_alpha\": 2.0}\n";
+    }
+    const int q_dim = ts.n_head * ts.head_dim; // 256
+    std::vector<float> a_g(ts.n_embd), b_g(q_dim), a_o(q_dim), b_o(ts.n_embd);
+    for (float& v : a_g) v = rng.uniform(-0.8f, 0.8f);
+    for (float& v : b_g) v = rng.uniform(-0.8f, 0.8f);
+    for (float& v : a_o) v = rng.uniform(-0.8f, 0.8f);
+    for (float& v : b_o) v = rng.uniform(-0.8f, 0.8f);
+    auto to_bf16_bytes = [](const std::vector<float>& src) {
+        std::vector<uint8_t> out(src.size() * 2u);
+        for (size_t i = 0; i < src.size(); ++i) {
+            uint32_t bits = 0; std::memcpy(&bits, &src[i], 4);
+            uint16_t b16 = static_cast<uint16_t>(bits >> 16);
+            std::memcpy(out.data() + i * 2u, &b16, 2);
+        }
+        return out;
+    };
+    const auto bg_a = to_bf16_bytes(a_g), bg_b = to_bf16_bytes(b_g);
+    const auto bo_a = to_bf16_bytes(a_o), bo_b = to_bf16_bytes(b_o);
+    const uint64_t o0 = 0;
+    const uint64_t o1 = o0 + bg_a.size();
+    const uint64_t o2 = o1 + bg_b.size();
+    const uint64_t o3 = o2 + bo_a.size();
+    const uint64_t o4 = o3 + bo_b.size();
+    std::ostringstream hdr;
+    hdr << "{\"base_model.model.model.layers.1.self_attn.gate_proj.lora_A.weight\":{\"dtype\":\"BF16\",\"shape\":[1,"
+        << ts.n_embd << "],\"data_offsets\":[" << o0 << "," << o1 << "]},"
+        << "\"base_model.model.model.layers.1.self_attn.gate_proj.lora_B.weight\":{\"dtype\":\"BF16\",\"shape\":["
+        << q_dim << ",1],\"data_offsets\":[" << o1 << "," << o2 << "]},"
+        << "\"base_model.model.model.layers.2.self_attn.o_proj.lora_A.weight\":{\"dtype\":\"BF16\",\"shape\":[1,"
+        << q_dim << "],\"data_offsets\":[" << o2 << "," << o3 << "]},"
+        << "\"base_model.model.model.layers.2.self_attn.o_proj.lora_B.weight\":{\"dtype\":\"BF16\",\"shape\":["
+        << ts.n_embd << ",1],\"data_offsets\":[" << o3 << "," << o4 << "]}}";
+    const std::string hs = hdr.str();
+    const uint64_t hlen = hs.size();
+    {
+        std::ofstream sf(adir / "adapter_model.safetensors", std::ios::binary);
+        sf.write(reinterpret_cast<const char*>(&hlen), 8);
+        sf.write(hs.data(), static_cast<std::streamsize>(hs.size()));
+        sf.write(reinterpret_cast<const char*>(bg_a.data()), static_cast<std::streamsize>(bg_a.size()));
+        sf.write(reinterpret_cast<const char*>(bg_b.data()), static_cast<std::streamsize>(bg_b.size()));
+        sf.write(reinterpret_cast<const char*>(bo_a.data()), static_cast<std::streamsize>(bo_a.size()));
+        sf.write(reinterpret_cast<const char*>(bo_b.data()), static_cast<std::streamsize>(bo_b.size()));
+    }
+
+    std::vector<int32_t> prompt = {1, 5, 9, 13, 17, 21, 25, 29};
+    SampleOptions smp{};
+    GlimmerEngineOptions bopt{}; bopt.target_gguf = tgt_path.string(); bopt.max_context = 128; bopt.kv_mode = KvMode::Fp16;
+    GlimmerEngine eng_base(bopt);
+    RunStats st0{};
+    const auto tok_base = eng_base.generate(prompt, 16, smp, false, st0);
+
+    GlimmerEngineOptions zopt = bopt; zopt.rank1_adapter_path = adir.string(); zopt.rank1_scale = 0.0f;
+    GlimmerEngine eng_zero(zopt);
+    RunStats st1{};
+    const auto tok_zero = eng_zero.generate(prompt, 16, smp, false, st1);
+    CHECK_TRUE(tok_zero == tok_base, "rank1_scale=0.0 must match base bit-for-bit");
+
+    GlimmerEngineOptions aopt = bopt; aopt.rank1_adapter_path = adir.string(); aopt.rank1_scale = 5.0f;
+    GlimmerEngine eng_act(aopt);
+    RunStats st2{};
+    const auto tok_act = eng_act.generate(prompt, 16, smp, false, st2);
+    CHECK_TRUE(!tok_act.empty(), "rank1 active generation produced empty output");
+    for (int32_t t : tok_act) CHECK_TRUE(t >= 0 && t < ts.vocab, "rank1 active token out of vocab");
+    std::printf("[PASS] test_rank1_adapter_parity (k_rank1_add plain+gated <2e-5, BF16 safetensors, scale=0 bit-exact)\n");
+}
+
 int main(int argc, char** argv) {
     std::string filter;
     for (int i = 1; i < argc; ++i) {
@@ -7367,6 +7484,7 @@ int main(int argc, char** argv) {
         run_if("test_tree_ze_exp_race_exactness", [&]() { test_tree_ze_exp_race_exactness(); });
         run_if("test_tree_nongreedy_e2e_parity", [&]() { test_tree_nongreedy_e2e_parity(tmp); });
         run_if("test_tree_verify_kv_fallback_fail_closed", [&]() { test_tree_verify_kv_fallback_fail_closed(); });
+        run_if("test_rank1_adapter_parity", [&]() { test_rank1_adapter_parity(tmp); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());
