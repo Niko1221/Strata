@@ -273,6 +273,8 @@ struct GlimmerRuntimeFlags {
     int tap_pinned_override = -1;             // GLIMMER_TAP_PINNED (-1=auto, 0=off, 1=on)
     bool disable_iq_repack = false;           // GLIMMER_DISABLE_IQ_REPACK
     bool disable_sm86_tiled = false;          // GLIMMER_DISABLE_SM86_TILED
+    bool tiles_sm75 = false;                  // GLIMMER_TILES_SM75
+    int tiles_sm75_override = -1;             // GLIMMER_TILES_SM75 (-1=auto [ON on sm_75], 0=off, 1=on)
     bool fuse_q8_epi = true;                  // GLIMMER_FUSE_Q8_EPI
     bool pf_q8tile = true;                    // GLIMMER_PF_Q8TILE
     int nc_deq_mib = -1;                      // GLIMMER_NC_DEQ_MIB (-1=auto, 0=full, >0 MiB)
@@ -408,6 +410,8 @@ struct GlimmerRuntimeFlags {
         f.tap_pinned_override = parse_env_tristate(lookup("GLIMMER_TAP_PINNED"));
         f.disable_iq_repack = parse_env_bool(lookup("GLIMMER_DISABLE_IQ_REPACK"), false);
         f.disable_sm86_tiled = parse_env_bool(lookup("GLIMMER_DISABLE_SM86_TILED"), false);
+        f.tiles_sm75_override = parse_env_tristate(lookup("GLIMMER_TILES_SM75"));
+        f.tiles_sm75 = (f.tiles_sm75_override == 1);
         f.fuse_q8_epi = parse_env_bool(lookup("GLIMMER_FUSE_Q8_EPI"), true);
         f.pf_q8tile = parse_env_bool(lookup("GLIMMER_PF_Q8TILE"), true);
         f.nc_deq_mib = parse_env_int(lookup("GLIMMER_NC_DEQ_MIB"), 0, kMaxNcDeqMib, -1);
