@@ -219,10 +219,12 @@ for example `--conversation-cache-mib 4096`. The slot count and minimum
 token count apply to RAM parking. A checkpoint wins when it matches
 more tokens than the live checkpoint and its pictures match.
 
-NCX writes DSA KV rows into a shared buffer or a mapped file.
-Persistent snapshots also include GDP checkpoints, image signatures,
-previous hidden state and the MTP ring. These count against the RAM
-budget when indexed. The selected buffer stays pinned through the GPU copy.
+NCX stores DSA KV rows followed by the GDP data for each checkpoint in
+one buffer. When NCX parks a session on SSD, that data can leave RAM.
+The index keeps token IDs, image signatures, previous hidden states and
+the MTP ring in RAM. On restore, NCX loads GDP data for checkpoints up to
+and including the selected one. For mapped files, NCX lets the OS reclaim
+each DSA layer after its GPU transfers finish.
 
 Before changing defaults, compare text and image outputs, partial checkpoint
 hits and MTP wraparound against the original RAM path on hardware.
