@@ -23,7 +23,7 @@ import { setArchived } from './strata-runtime.mjs';
 import { GatewayClient } from './gateway-client.mjs';
 import { keysIn } from './check-runner.mjs';
 import { serveGoals } from './goal-link.mjs';
-import { HarnessProcess, resolveHarness, redact, stopStaleAgent, settleStaleAgent, confirmedOffline } from './harness-runtime.mjs';
+import { HarnessProcess, resolveHarness, redact, removeRecordFile, stopStaleAgent, settleStaleAgent, confirmedOffline } from './harness-runtime.mjs';
 import { StatusReporter } from './status.mjs';
 import { shippedCatalog } from './shipped-models.mjs';
 import { checkRuleFiles } from './rule-files.mjs';
@@ -3689,7 +3689,7 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
     try { await preparation; } catch { /* a stop that was never confirmed ends here too */ }
     updatePaused = false;
     preparation = undefined;
-    try { rmSync(pauseMarker, { force: true }); } catch (e) { log(`agent · the update pause marker could not be removed: ${e?.message ?? e}`); }
+    try { removeRecordFile(pauseMarker); } catch (e) { log(`agent · the update pause marker could not be removed: ${e?.message ?? e}`); }
     // A turn that ended in the pause settles now (armSettle did nothing then).
     for (const c of chats.values()) if (c.turn && !c.turn.finished && !c.turn.parentOpen) c.turn.rearm?.();
     log('agent · work resumed: the update did not restart Strata');
