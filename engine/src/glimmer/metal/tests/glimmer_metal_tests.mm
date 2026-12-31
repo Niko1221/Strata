@@ -60,7 +60,8 @@ struct DeqF16Args {
 };
 
 struct TileRepackArgs {
-    uint32_t n_in, n_out, src_row_bytes, pad;
+    uint32_t n_in, n_out, src_row_bytes;
+    float scale;
 };
 
 struct SplitKReduceArgs {
@@ -478,12 +479,14 @@ bool test_mixed_swiglu(MetalCtx& ctx) {
 
 // Weight types of the T=1 field-denormal kernels: native ones (src == dst) and each source of a repacked one.
 struct FdType { int src, dst; uint32_t sb_bytes; };
-constexpr FdType kFdTypes[] = {{10, 10, 84}, {12, 12, 144}, {23, 23, 136}, {16, 51, 108}, {17, 51, 108},
+constexpr FdType kFdTypes[] = {{8, 8, 272}, {10, 10, 84}, {12, 12, 144}, {13, 13, 176}, {14, 14, 210},
+                               {23, 23, 136}, {40, 40, 144}, {16, 51, 108}, {17, 51, 108},
                                {22, 51, 108}, {21, 52, 136}, {18, 53, 136}, {11, 55, 112}};
 
 struct FdMat {
     MetalBuf buf;
     uint32_t row_bytes = 0;
+    float scale = 1.0f;
     std::vector<float> w; // host decode of the native rows
 };
 
@@ -492,14 +495,19 @@ FdMat make_fd_mat(MetalCtx& ctx, const FdType& t, int n_in, int n_out, std::mt19
     const size_t rb = qtype_row_bytes(t.src, n_in), ne = static_cast<size_t>(n_in) * n_out;
     std::vector<uint8_t> raw(rb * n_out);
     fill_valid_quant_bytes(t.src, raw.data(), n_out, n_in, rng);
-    // The scale of a superblock can be negative: flip its sign in every second one.
-    const size_t sb = rb / static_cast<size_t>(n_in / 256), sign = t.src == 10 ? 81 : t.src == 11 ? 109 : 1;
-    for (size_t o = sign; o < raw.size(); o += 2 * sb) raw[o] ^= 0x80;
+    // The scale of a superblock can be negative: flip its sign in every second one (skip unsigned UE4M3 NVFP4).
+    if (t.src != 40) {
+        const size_t sb = rb / static_cast<size_t>(n_in / 256);
+        const size_t sign = (t.src == 10) ? 81 : (t.src == 11 ? 109 : (t.src == 14 ? 209 : 1));
+        for (size_t o = sign; o < raw.size(); o += 2 * sb) raw[o] ^= 0x80;
+    }
     FdMat m;
+    m.scale = (t.src == 40) ? 0.73f : 1.0f;
     m.w.resize(ne);
     for (int r = 0; r < n_out; ++r) dequant_row(t.src, raw.data() + r * rb, m.w.data() + static_cast<size_t>(r) * n_in, n_in);
+    if (m.scale != 1.0f) for (float& v : m.w) v *= m.scale;
     const uint32_t nsb = static_cast<uint32_t>(ne / 256), n_elems = static_cast<uint32_t>(ne);
-    const float scale = 1.0f;
+    const float scale = m.scale;
     MetalBuf native = ctx.upload_shared(raw.data(), raw.size()), deq = ctx.alloc_shared(ne * sizeof(float), true);
     m.buf = t.src == t.dst ? native : ctx.alloc_shared(static_cast<size_t>(nsb) * t.sb_bytes, true);
     m.row_bytes = static_cast<uint32_t>(n_in / 256) * t.sb_bytes;
@@ -577,7 +585,7 @@ bool test_fd_kernels(MetalCtx& ctx) {
         }
         double worst = 0.0;
         for (int rows : {2, 4, 8}) {
-            const MatArgs a{kNIn, kNOut, 1, m.row_bytes, kNIn, kNOut, 1.0f, 0};
+            const MatArgs a{kNIn, kNOut, 1, m.row_bytes, kNIn, kNOut, m.scale, 0};
             if (!run_fd(ctx, "k_gemv_fd", t.dst, 0, rows, {&m.buf, &d_x}, d_y, a)) worst = 1e9;
             for (int r = 0; r < kNOut; ++r) worst = std::max(worst, std::isfinite(y[r]) ? std::fabs(y[r] - ref.back()[r]) / norm[r] : 1e9);
         }
@@ -588,7 +596,7 @@ bool test_fd_kernels(MetalCtx& ctx) {
     double worst = 0.0;
     for (size_t g = 0; g < mats.size(); ++g) {
         for (size_t u = 0; u < mats.size(); ++u) {
-            const SwigluMatArgs a{kNIn, kPairOut, 1, mats[g].row_bytes, mats[u].row_bytes, kNIn, kPairOut, 1.0f, 1.0f, 0};
+            const SwigluMatArgs a{kNIn, kPairOut, 1, mats[g].row_bytes, mats[u].row_bytes, kNIn, kPairOut, mats[g].scale, mats[u].scale, 0};
             if (!run_fd(ctx, "k_gemv_swiglu_fd", kFdTypes[g].dst, kFdTypes[u].dst, kPairRows, {&mats[g].buf, &mats[u].buf, &d_x}, d_y, a)) worst = 1e9;
             double err = 0.0, mag = 0.0;
             for (int r = 0; r < kPairOut; ++r) {
@@ -763,8 +771,9 @@ void enc_repack_rp(MetalCtx& ctx, int src_qt, const MetalBuf& d_src, const Metal
     [enc dispatchThreads:MTLSizeMake(nsb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-void enc_repack_tile(MetalCtx& ctx, int src_qt, uint32_t src_rb, const MetalBuf& d_src, const MetalBuf& d_tile, int n_in, int n_out) {
-    TileRepackArgs ta{static_cast<uint32_t>(n_in), static_cast<uint32_t>(n_out), src_rb, 0u};
+void enc_repack_tile(MetalCtx& ctx, int src_qt, uint32_t src_rb, const MetalBuf& d_src, const MetalBuf& d_tile,
+                     int n_in, int n_out, float scale = 1.0f) {
+    TileRepackArgs ta{static_cast<uint32_t>(n_in), static_cast<uint32_t>(n_out), src_rb, scale};
     id<MTLComputeCommandEncoder> enc = ctx.encoder();
     [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc1("k_repack_to_tile_q816", src_qt))];
     [enc setBuffer:MetalCtx::as_buf(d_src) offset:0 atIndex:0];
@@ -1234,6 +1243,310 @@ bool test_sampler_scans() {
     return ok;
 }
 
+// Verifies v0.2.49 Metal additions:
+//  1) TILE_Q4K_16 (56) & TILE_Q5K_16 (57): repack, dequant_to_f16+MPS, GEMV T=1/4, Split-K MM T=8/16, fused SwiGLU T=1/4
+//  2) NVFP4 (40) -> TILE_Q8_16 (54) with non-unit alpha=0.73f + fused k_gemv_swiglu_tile_q816
+//  3) Raw Split-K k_mm_16xN_sb256 & k_mm_8xN_bs (n_splits=4) on Q4_K, Q6_K, NVFP4
+bool test_v0249_metal_kernels(MetalCtx& ctx) {
+    constexpr int kNIn = 512, kNOut = 80;
+    std::mt19937 rng(70249);
+    std::vector<float> h_x; std::vector<double> x_norm;
+    init_rand_x(rng, 32, kNIn, h_x, x_norm);
+    MetalBuf d_x = ctx.upload_shared(h_x.data(), h_x.size() * sizeof(float));
+    MetalBuf d_x16 = ctx.alloc_shared(64 * kNIn * sizeof(uint16_t), true);
+    MetalBuf d_w16 = ctx.alloc_shared(kNOut * kNIn * sizeof(uint16_t), true);
+    MetalBuf d_y = ctx.alloc_shared(32 * kNOut * sizeof(float), true);
+    MetalBuf d_splitk = ctx.alloc_shared(4 * 32 * kNOut * sizeof(float), true);
+    bool all_ok = true;
+
+    // 1. TILE_Q4K_16 (56) & TILE_Q5K_16 (57)
+    for (int src_qt : {12, 13}) {
+        const int dst_qt = (src_qt == 13) ? 57 : 56;
+        const uint32_t tile_rb = static_cast<uint32_t>(kNIn >> 6) * (dst_qt == 57 ? 48u : 40u);
+        const size_t src_rb = qtype_row_bytes(src_qt, kNIn);
+        std::vector<uint8_t> h_w(kNOut * src_rb), h_wu(kNOut * src_rb);
+        fill_valid_quant_bytes(src_qt, h_w.data(), kNOut, kNIn, rng);
+        inject_boundary_scales(src_qt, h_w.data(), kNOut, kNIn);
+        fill_valid_quant_bytes(src_qt, h_wu.data(), kNOut, kNIn, rng);
+        inject_boundary_scales(src_qt, h_wu.data(), kNOut, kNIn);
+        MetalBuf d_src = ctx.upload_shared(h_w.data(), h_w.size());
+        MetalBuf d_src_u = ctx.upload_shared(h_wu.data(), h_wu.size());
+        MetalBuf d_tile = ctx.alloc_shared(static_cast<size_t>(kNOut) * tile_rb, true);
+        MetalBuf d_tile_u = ctx.alloc_shared(static_cast<size_t>(kNOut) * tile_rb, true);
+        TileRepackArgs ta{kNIn, kNOut, static_cast<uint32_t>(src_rb), 1.0f};
+        ctx.begin_cmd();
+        {
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc1("k_repack_to_tile_q4k16", src_qt))];
+            [enc setBuffer:MetalCtx::as_buf(d_src) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_tile) offset:0 atIndex:1];
+            [enc setBytes:&ta length:sizeof(ta) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(kNOut >> 4, kNIn >> 6, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc setBuffer:MetalCtx::as_buf(d_src_u) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_tile_u) offset:0 atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(kNOut >> 4, kNIn >> 6, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        ctx.commit_and_wait();
+
+        std::vector<float> full_w, full_wu; std::vector<double> w_norm, wu_norm;
+        dequant_and_norms(src_qt, h_w.data(), src_rb, kNIn, kNOut, full_w, w_norm);
+        dequant_and_norms(src_qt, h_wu.data(), src_rb, kNIn, kNOut, full_wu, wu_norm);
+
+        // dequant_to_f16 + MPS
+        DeqF16Args da{kNIn, kNOut, 0u, tile_rb, 1.0f, 0u};
+        ctx.begin_cmd();
+        {
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc1("k_dequant_tile_q4k16_to_f16", dst_qt))];
+            [enc setBuffer:MetalCtx::as_buf(d_tile) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_w16) offset:0 atIndex:1];
+            [enc setBytes:&da length:sizeof(da) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(kNOut >> 4, kNIn >> 6, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        enc_x_f16(ctx, d_x, d_x16, kNIn, 32); enc_mps_from_f16(ctx, d_x16, d_w16, d_y, 32, kNIn, kNOut);
+        ctx.commit_and_wait();
+        const float e_mps = eval_mm_rel_err(full_w.data(), w_norm.data(), h_x.data(), x_norm.data(),
+                                            static_cast<const float*>(d_y.cpu_ptr), 32, kNIn, kNOut);
+
+        auto run_g = [&](int T) {
+            MatArgs a{kNIn, kNOut, static_cast<uint32_t>(T), tile_rb, kNIn, kNOut, 1.0f, 0u};
+            ctx.begin_cmd();
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc3("k_gemv_tile_q4k16", dst_qt, 0, T))];
+            [enc setBuffer:MetalCtx::as_buf(d_tile) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_x) offset:0 atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:2];
+            [enc setBytes:&a length:sizeof(a) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(kNOut >> 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            ctx.commit_and_wait();
+            return eval_mm_rel_err(full_w.data(), w_norm.data(), h_x.data(), x_norm.data(),
+                                   static_cast<const float*>(d_y.cpu_ptr), T, kNIn, kNOut);
+        };
+        auto run_mm = [&](int T, int bn, uint32_t sp) {
+            MatArgs a{kNIn, kNOut, static_cast<uint32_t>(T), tile_rb, kNIn, kNOut, 1.0f, sp};
+            ctx.begin_cmd();
+            enc_x_f16(ctx, d_x, d_x16, kNIn, T);
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc2("k_mm_tile_q4k16", dst_qt, bn))];
+            [enc setBuffer:MetalCtx::as_buf(d_tile) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_x16) offset:0 atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(sp > 1u ? d_splitk : d_y) offset:0 atIndex:2];
+            [enc setBytes:&a length:sizeof(a) atIndex:3];
+            [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(16 + bn) * 72u * 2u atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(kNOut >> 4, (T + bn - 1) / bn, sp) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (sp > 1u) {
+                const uint32_t tot = static_cast<uint32_t>(T * kNOut);
+                SplitKReduceArgs ra{tot, sp, kNOut, kNOut};
+                [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_splitk_reduce"))];
+                [enc setBuffer:MetalCtx::as_buf(d_splitk) offset:0 atIndex:0];
+                [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:1];
+                [enc setBytes:&ra length:sizeof(ra) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            ctx.commit_and_wait();
+            return eval_mm_rel_err(full_w.data(), w_norm.data(), h_x.data(), x_norm.data(),
+                                   static_cast<const float*>(d_y.cpu_ptr), T, kNIn, kNOut);
+        };
+        // Fused SwiGLU T=4
+        SwigluMatArgs sa{kNIn, kNOut, 4u, tile_rb, tile_rb, kNIn, kNOut, 1.0f, 1.0f, 0u};
+        ctx.begin_cmd();
+        {
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc3("k_gemv_swiglu_tile_q4k16", dst_qt, dst_qt, 4))];
+            [enc setBuffer:MetalCtx::as_buf(d_tile) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_tile_u) offset:0 atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(d_x) offset:0 atIndex:2];
+            [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:3];
+            [enc setBytes:&sa length:sizeof(sa) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(kNOut >> 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        ctx.commit_and_wait();
+        float e_sw = 0.0f, mag_sw = 1.0f;
+        const float* gy = static_cast<const float*>(d_y.cpu_ptr);
+        for (int t = 0; t < 4; ++t) {
+            for (int r = 0; r < kNOut; ++r) {
+                double dg = 0.0, du = 0.0;
+                for (int k = 0; k < kNIn; ++k) {
+                    dg += static_cast<double>(full_w[r * kNIn + k]) * h_x[t * kNIn + k];
+                    du += static_cast<double>(full_wu[r * kNIn + k]) * h_x[t * kNIn + k];
+                }
+                const float ref = static_cast<float>((dg / (1.0 + std::exp(-dg))) * du);
+                e_sw = std::max(e_sw, std::isfinite(gy[t * kNOut + r]) ? std::fabs(gy[t * kNOut + r] - ref) : 1e9f);
+                mag_sw = std::max(mag_sw, std::fabs(ref));
+            }
+        }
+        e_sw /= mag_sw;
+        const float e_g1 = run_g(1), e_g4 = run_g(4), e_m8 = run_mm(8, 8, 1u), e_m16sk = run_mm(16, 16, 4u);
+        const bool ok = (e_g1 < 1e-5f && e_g4 < 1e-5f && e_m8 < 1e-3f && e_m16sk < 1e-3f && e_mps < 1e-3f && e_sw < 1e-4f);
+        std::printf("[v0249-tile-q45k] %2d %-4s -> %2d g1=%.2e g4=%.2e m8=%.2e m16sk=%.2e mps=%.2e sw4=%.2e -> %s\n",
+                    src_qt, qtype_name(src_qt), dst_qt, e_g1, e_g4, e_m8, e_m16sk, e_mps, e_sw, ok ? "PASS" : "FAIL");
+        all_ok &= ok;
+        ctx.free_buf(d_src); ctx.free_buf(d_src_u); ctx.free_buf(d_tile); ctx.free_buf(d_tile_u);
+    }
+
+    // 2. NVFP4 (40) with alpha=0.73f -> TILE_Q8_16 (54) + k_gemv_swiglu_tile_q816
+    {
+        constexpr float kAlpha = 0.73f;
+        const size_t src_rb = qtype_row_bytes(40, kNIn);
+        const uint32_t tile_rb = static_cast<uint32_t>(kNIn >> 6) * 80u;
+        std::vector<uint8_t> h_w(kNOut * src_rb), h_wu(kNOut * src_rb);
+        fill_valid_quant_bytes(40, h_w.data(), kNOut, kNIn, rng);
+        fill_valid_quant_bytes(40, h_wu.data(), kNOut, kNIn, rng);
+        MetalBuf d_src = ctx.upload_shared(h_w.data(), h_w.size());
+        MetalBuf d_src_u = ctx.upload_shared(h_wu.data(), h_wu.size());
+        MetalBuf d_tile = ctx.alloc_shared(static_cast<size_t>(kNOut) * tile_rb, true);
+        MetalBuf d_tile_u = ctx.alloc_shared(static_cast<size_t>(kNOut) * tile_rb, true);
+        ctx.begin_cmd();
+        enc_repack_tile(ctx, 40, static_cast<uint32_t>(src_rb), d_src, d_tile, kNIn, kNOut, kAlpha);
+        enc_repack_tile(ctx, 40, static_cast<uint32_t>(src_rb), d_src_u, d_tile_u, kNIn, kNOut, kAlpha);
+        ctx.commit_and_wait();
+
+        std::vector<float> full_w, full_wu; std::vector<double> w_norm, wu_norm;
+        dequant_and_norms(40, h_w.data(), src_rb, kNIn, kNOut, full_w, w_norm);
+        dequant_and_norms(40, h_wu.data(), src_rb, kNIn, kNOut, full_wu, wu_norm);
+        for (float& v : full_w) v *= kAlpha;
+        for (float& v : full_wu) v *= kAlpha;
+        for (double& v : w_norm) v *= kAlpha;
+
+        ctx.begin_cmd();
+        enc_tile_mm16(ctx, tile_rb, d_tile, d_x, d_x16, d_splitk, d_y, kNIn, kNOut, 16, 16, 4u);
+        ctx.commit_and_wait();
+        const float e_nv_mm = eval_mm_rel_err(full_w.data(), w_norm.data(), h_x.data(), x_norm.data(),
+                                              static_cast<const float*>(d_y.cpu_ptr), 16, kNIn, kNOut);
+        SwigluMatArgs sa{kNIn, kNOut, 4u, tile_rb, tile_rb, kNIn, kNOut, 1.0f, 1.0f, 0u};
+        ctx.begin_cmd();
+        {
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc3("k_gemv_swiglu_tile_q816", 54, 54, 4))];
+            [enc setBuffer:MetalCtx::as_buf(d_tile) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_tile_u) offset:0 atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(d_x) offset:0 atIndex:2];
+            [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:3];
+            [enc setBytes:&sa length:sizeof(sa) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(kNOut >> 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        ctx.commit_and_wait();
+        float e_nv_sw = 0.0f;
+        const float* gy = static_cast<const float*>(d_y.cpu_ptr);
+        for (int t = 0; t < 4; ++t) {
+            for (int r = 0; r < kNOut; ++r) {
+                double dg = 0.0, du = 0.0;
+                for (int k = 0; k < kNIn; ++k) {
+                    dg += static_cast<double>(full_w[r * kNIn + k]) * h_x[t * kNIn + k];
+                    du += static_cast<double>(full_wu[r * kNIn + k]) * h_x[t * kNIn + k];
+                }
+                const float ref = static_cast<float>((dg / (1.0 + std::exp(-dg))) * du);
+                e_nv_sw = std::max(e_nv_sw, std::fabs(gy[t * kNOut + r] - ref) / std::max(1.0f, std::fabs(ref)));
+            }
+        }
+        // Raw Split-K on k_mm_16xN_sb256 & k_mm_8xN_bs for NVFP4 (alpha=0.73f)
+        ctx.begin_cmd();
+        enc_x_f16(ctx, d_x, d_x16, kNIn, 16);
+        {
+            MatArgs a{kNIn, kNOut, 16u, static_cast<uint32_t>(src_rb), kNIn, kNOut, kAlpha, 4u};
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc2("k_mm_16xN_sb256", 40, 16))];
+            [enc setBuffer:MetalCtx::as_buf(d_src) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_x16) offset:0 atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(d_splitk) offset:0 atIndex:2];
+            [enc setBytes:&a length:sizeof(a) atIndex:3];
+            [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:4];
+            [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(16 + 16) * 40u * 2u atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((kNOut + 15) / 16, 1, 4u) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            const uint32_t tot = 16u * kNOut;
+            SplitKReduceArgs ra{tot, 4u, kNOut, kNOut};
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_splitk_reduce"))];
+            [enc setBuffer:MetalCtx::as_buf(d_splitk) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:1];
+            [enc setBytes:&ra length:sizeof(ra) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        ctx.commit_and_wait();
+        const float e_raw16 = eval_mm_rel_err(full_w.data(), w_norm.data(), h_x.data(), x_norm.data(),
+                                              static_cast<const float*>(d_y.cpu_ptr), 16, kNIn, kNOut);
+        ctx.begin_cmd();
+        {
+            MatArgs a{kNIn, kNOut, 16u, static_cast<uint32_t>(src_rb), kNIn, kNOut, kAlpha, 4u};
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc2("k_mm_8xN_bs", 40, 16))];
+            [enc setBuffer:MetalCtx::as_buf(d_src) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_x16) offset:0 atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(d_splitk) offset:0 atIndex:2];
+            [enc setBytes:&a length:sizeof(a) atIndex:3];
+            [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:4];
+            [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(8 + 16) * 72u * 2u atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((kNOut + 7) / 8, 1, 4u) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            const uint32_t tot = 16u * kNOut;
+            SplitKReduceArgs ra{tot, 4u, kNOut, kNOut};
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_splitk_reduce"))];
+            [enc setBuffer:MetalCtx::as_buf(d_splitk) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:1];
+            [enc setBytes:&ra length:sizeof(ra) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        ctx.commit_and_wait();
+        const float e_raw8 = eval_mm_rel_err(full_w.data(), w_norm.data(), h_x.data(), x_norm.data(),
+                                             static_cast<const float*>(d_y.cpu_ptr), 16, kNIn, kNOut);
+        const bool ok = (e_nv_mm < 1e-3f && e_nv_sw < 1e-4f && e_raw16 < 1e-3f && e_raw8 < 1e-3f);
+        std::printf("[v0249-nvfp4-sk] alpha=0.73 tile_mm=%.2e tile_sw4=%.2e raw16_sk4=%.2e raw8_sk4=%.2e -> %s\n",
+                    e_nv_mm, e_nv_sw, e_raw16, e_raw8, ok ? "PASS" : "FAIL");
+        all_ok &= ok;
+        ctx.free_buf(d_src); ctx.free_buf(d_src_u); ctx.free_buf(d_tile); ctx.free_buf(d_tile_u);
+    }
+
+    // 3. Fast FP16-magic Split-K k_mm_16xN_sb256 for Q6_K (14) and RP_Q3K (55)
+    for (int src_qt : {14, 11}) {
+        const bool is_rp = (src_qt == 11);
+        const int eval_qt = is_rp ? 55 : 14;
+        const size_t src_rb = qtype_row_bytes(src_qt, kNIn);
+        const uint32_t eval_rb = is_rp ? static_cast<uint32_t>((kNIn >> 8) * 112u) : static_cast<uint32_t>(src_rb);
+        std::vector<uint8_t> h_w(kNOut * src_rb);
+        fill_valid_quant_bytes(src_qt, h_w.data(), kNOut, kNIn, rng);
+        inject_boundary_scales(src_qt, h_w.data(), kNOut, kNIn);
+        MetalBuf d_src = ctx.upload_shared(h_w.data(), h_w.size());
+        MetalBuf d_w = is_rp ? ctx.alloc_shared(static_cast<size_t>(kNOut) * eval_rb, true) : d_src;
+        if (is_rp) {
+            ctx.begin_cmd();
+            enc_repack_rp(ctx, 11, d_src, d_w, kNIn, kNOut);
+            ctx.commit_and_wait();
+        }
+        std::vector<float> full_w; std::vector<double> w_norm;
+        dequant_and_norms(src_qt, h_w.data(), src_rb, kNIn, kNOut, full_w, w_norm);
+        ctx.begin_cmd();
+        enc_x_f16(ctx, d_x, d_x16, kNIn, 16);
+        {
+            MatArgs a{kNIn, kNOut, 16u, eval_rb, kNIn, kNOut, 1.0f, 4u};
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc2("k_mm_16xN_sb256", eval_qt, 16))];
+            [enc setBuffer:MetalCtx::as_buf(d_w) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_x16) offset:0 atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(d_splitk) offset:0 atIndex:2];
+            [enc setBytes:&a length:sizeof(a) atIndex:3];
+            [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:4];
+            [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(16 + 16) * 40u * 2u atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((kNOut + 15) / 16, 1, 4u) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            const uint32_t tot = 16u * kNOut;
+            SplitKReduceArgs ra{tot, 4u, kNOut, kNOut};
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_splitk_reduce"))];
+            [enc setBuffer:MetalCtx::as_buf(d_splitk) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:1];
+            [enc setBytes:&ra length:sizeof(ra) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        ctx.commit_and_wait();
+        const float e_sk = eval_mm_rel_err(full_w.data(), w_norm.data(), h_x.data(), x_norm.data(),
+                                           static_cast<const float*>(d_y.cpu_ptr), 16, kNIn, kNOut);
+        const bool ok = (e_sk < 1e-3f);
+        std::printf("[v0249-magic-sk] src=%2d -> eval=%2d raw16_sk4=%.2e -> %s\n", src_qt, eval_qt, e_sk, ok ? "PASS" : "FAIL");
+        all_ok &= ok;
+        if (is_rp) ctx.free_buf(d_w);
+        ctx.free_buf(d_src);
+    }
+
+    ctx.free_buf(d_x); ctx.free_buf(d_x16); ctx.free_buf(d_w16); ctx.free_buf(d_y); ctx.free_buf(d_splitk);
+    return all_ok;
+}
+
 } // namespace
 
 int main() {
@@ -1241,6 +1554,7 @@ int main() {
     bool ok = true;
     ok &= test_all_25_quants(ctx);
     ok &= test_repacked_quants(ctx);
+    ok &= test_v0249_metal_kernels(ctx);
     ok &= test_mixed_swiglu(ctx);
     ok &= test_fd_kernels(ctx);
     ok &= test_dflash_selector(ctx);

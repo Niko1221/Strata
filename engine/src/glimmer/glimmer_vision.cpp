@@ -11,6 +11,8 @@
 #include "glimmer_vision_kernels.hpp"
 #if defined(STRATA_VISION_CUDA)
 #include "glimmer_vision_cuda.hpp"
+#elif defined(STRATA_GLIMMER_METAL)
+#include "metal/glimmer_vision_metal.h"
 #endif
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -1953,6 +1955,40 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         if (vision_cuda::encode_tower(tower, x.data(), out.emb.data(),
                                       [&](const vision_cuda::TowerMatrix& m) { return host_bf16_rows(ctx, *tensors.at(m.key)); },
                                       [&] { return ctx.check_cancel(); })) {
+            ctx.gpu_ops = ctx.total_ops = 7 * impl_->n_layers + 3;
+            log_done();
+            return true;
+        }
+        if (ctx.check_cancel()) { err = "cancelled"; return false; }
+    }
+#elif defined(STRATA_GLIMMER_METAL)
+    // Universal ALL-GPU Dynamic Elastic Metal Vision (MPS FP16 GEMM + Metal shaders + GL-05 32x32 windows).
+    // Layer-streamed (~64 MiB transient UMA peak) and immediately released via ARC @autoreleasepool (0 idle UMA).
+    if (use_gpu_ && !trace) {
+        const auto mat = [&](const RawTensor& w, const float* bias) {
+            return vision_metal::TowerMatrix{w.data, w.qtype, w.n_in, w.n_out, w.row_bytes, bias};
+        };
+        std::vector<vision_metal::TowerLayer> layers;
+        layers.reserve(impl_->layers.size());
+        for (const auto& lw : impl_->layers) {
+            layers.push_back({Impl::as_f32(lw.ln1_w, "ln1_w"), Impl::as_f32(lw.ln1_b, "ln1_b"),
+                              Impl::as_f32(lw.ln2_w, "ln2_w"), Impl::as_f32(lw.ln2_b, "ln2_b"),
+                              mat(lw.q_w, Impl::as_f32(lw.q_b, "q_b")), mat(lw.k_w, Impl::as_f32(lw.k_b, "k_b")),
+                              mat(lw.v_w, Impl::as_f32(lw.v_b, "v_b")), mat(lw.out_w, Impl::as_f32(lw.out_b, "out_b")),
+                              mat(lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b")),
+                              mat(lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"))});
+        }
+        const vision_metal::TowerView tower{
+            grid_w, grid_h, H, I, n_head, impl_->n_layers, M, impl_->eps, rope_cos.data(), rope_sin.data(),
+            Impl::as_f32(impl_->post_ln_w, "post_ln_w"), Impl::as_f32(impl_->post_ln_b, "post_ln_b"), layers.data(),
+            {mat(impl_->mm0, nullptr), mat(impl_->mm1, nullptr), mat(impl_->mm2, nullptr)}};
+        out.nx = grid_w / M;
+        out.ny = grid_h / M;
+        out.n_tokens = out.nx * out.ny;
+        out.proj_dim = impl_->mm2.n_out;
+        out.emb.resize(static_cast<size_t>(out.n_tokens) * static_cast<size_t>(out.proj_dim));
+        if (vision_metal::encode_tower(tower, x.data(), out.emb.data(),
+                                       [&] { return ctx.check_cancel(); })) {
             ctx.gpu_ops = ctx.total_ops = 7 * impl_->n_layers + 3;
             log_done();
             return true;

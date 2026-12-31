@@ -173,6 +173,7 @@ if(APPLE)
     glimmer_vision.cpp
     metal/glimmer_metal_ctx.mm
     metal/glimmer_metal_engine.mm
+    metal/glimmer_vision_metal.mm
     "${_glimmer_metallib_hdr}"
   )
   target_include_directories(strata-glimmer PRIVATE ${_glimmer_metal_includes})

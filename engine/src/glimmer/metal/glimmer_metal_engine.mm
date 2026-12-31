@@ -93,7 +93,7 @@ struct TileRepackArgs {
     uint32_t n_in;
     uint32_t n_out;
     uint32_t src_row_bytes;
-    uint32_t pad;
+    float scale;
 };
 
 struct SplitKReduceArgs {
@@ -269,12 +269,12 @@ inline uint32_t metal_repack_row_bytes(int qt, int n_in) noexcept {
 constexpr int kFdSimdgroups = 2;
 constexpr int kFdPairRows = 2; // rows per simdgroup of k_gemv_swiglu_fd
 
-// Rows per simdgroup of k_gemv_fd, chosen by timing 2, 4 and 8 on M1 Pro and M2 Max. 0: matrix not covered.
+// Rows per simdgroup of k_gemv_fd, chosen by timing 2, 4 and 8 on M1 Pro, M2 Max, and M5 Max. 0: matrix not covered.
 inline int metal_fd_rows(int qt, int n_in, int n_out) noexcept {
     int rows = 0;
     switch (qt) {
         case 10: case 12: case 52: case 55: rows = 8; break;
-        case 51: case 53: rows = 4; break;
+        case 8: case 13: case 14: case 40: case 51: case 53: rows = 4; break;
         case 23: rows = 2; break;
         default: return 0;
     }
@@ -282,12 +282,22 @@ inline int metal_fd_rows(int qt, int n_in, int n_out) noexcept {
     return (n_in > 0 && (n_in & 255) == 0 && n_out % rows == 0) ? rows : 0;
 }
 
+inline bool metal_supports_tile_q4k16(int src_qt) noexcept {
+    return src_qt == 12 || src_qt == 13; // Q4_K -> 56 (640 B/16x64), Q5_K -> 57 (768 B/16x64)
+}
+
+inline uint32_t metal_tile_q4k16_row_bytes(int dst_qt, int n_in) noexcept {
+    if (n_in <= 0 || (n_in & 63) != 0) return 0u;
+    // 16 rows x 64 cols = 640 B (40 B/row) for TILE_Q4K_16, 768 B (48 B/row) for TILE_Q5K_16
+    return static_cast<uint32_t>(n_in >> 6) * ((dst_qt == 57) ? 48u : 40u);
+}
+
 inline bool metal_supports_tile_q816(int src_qt) noexcept {
     switch (src_qt) {
         case 2: case 8: case 11: case 14:
         case 16: case 17: case 18: case 19:
         case 20: case 21: case 22: case 23:
-        case 29: case 42:
+        case 29: case 40: case 42:
             return true;
         default:
             return false;
@@ -311,6 +321,7 @@ inline int metal_iq_repack_prio(int qt) noexcept {
         case 21: return 20; // IQ3_S
         case 42: return 15; // Q2_0
         case 11: return 14; // Q3_K
+        case 40: return 13; // NVFP4 (alpha-folded lossless TILE_Q8_16!)
         case 14: return 12; // Q6_K
         case 23: return 11; // IQ4_XS
         case 20: return 10; // IQ4_NL
@@ -586,18 +597,48 @@ struct GlimmerEngine::Impl {
     std::unordered_map<std::string, ProfStat> prof_cat;
     std::unordered_map<int, ProfStat> prof_qt;
 
-    // Priority-ordered lossless UMA-headroom IQ* -> zero-LUT repacking registry (with dynamic KV-growth eviction)
+    // Zero-env dispatch telemetry counters (printed on engine teardown)
+    uint64_t tel_tile_q4k16 = 0;
+    uint64_t tel_tile_q5k16 = 0;
+    uint64_t tel_tile_q816 = 0;
+    uint64_t tel_tile_q816_nvfp4 = 0;
+    uint64_t tel_raw_splitk = 0;
+    uint64_t tel_fd_gemv = 0;
+    uint64_t tel_swiglu_tile = 0;
+    uint64_t tel_mps_prefill = 0;
+    uint64_t tel_fast_sample = 0;
+
+    // Priority-ordered lossless UMA-headroom IQ*/K-quant/NVFP4 -> tiled/zero-LUT repacking registry (with dynamic KV-growth eviction)
     std::string target_gguf_path;
     struct MetalRepackEntry {
         MetalMat* mat = nullptr;
         std::string tensor_name;
         int orig_qtype = 0;
         uint32_t orig_row_bytes = 0;
+        float orig_nvfp4_scale = 1.0f;
         size_t orig_bytes = 0;
         size_t repacked_bytes = 0;
         int priority = 0;
     };
     std::vector<MetalRepackEntry> repacked_entries;
+
+    ~Impl() {
+        if (tel_tile_q4k16 || tel_tile_q5k16 || tel_tile_q816 || tel_raw_splitk ||
+            tel_fd_gemv || tel_swiglu_tile || tel_mps_prefill || tel_fast_sample) {
+            std::fprintf(stderr,
+                         "[glimmer-metal] telemetry: tile_q4k16=%llu tile_q5k16=%llu tile_q816=%llu "
+                         "nvfp4_tiled=%llu raw_splitk=%llu fd_gemv=%llu swiglu_tile=%llu mps_prefill=%llu fast_sample=%llu\n",
+                         static_cast<unsigned long long>(tel_tile_q4k16),
+                         static_cast<unsigned long long>(tel_tile_q5k16),
+                         static_cast<unsigned long long>(tel_tile_q816),
+                         static_cast<unsigned long long>(tel_tile_q816_nvfp4),
+                         static_cast<unsigned long long>(tel_raw_splitk),
+                         static_cast<unsigned long long>(tel_fd_gemv),
+                         static_cast<unsigned long long>(tel_swiglu_tile),
+                         static_cast<unsigned long long>(tel_mps_prefill),
+                         static_cast<unsigned long long>(tel_fast_sample));
+        }
+    }
 
     explicit Impl(const GlimmerEngineOptions& opt) {
         max_ctx = std::max(512, opt.max_context);
@@ -720,7 +761,7 @@ struct GlimmerEngine::Impl {
 
         slots.resize(static_cast<size_t>(n_batch_slots));
 
-        // 4. Optional Vision mmproj (CPU ViT-G/14: 0 GPU VRAM, fast multi-threaded ARM64!)
+        // 4. Optional Vision mmproj (Universal ALL-GPU Dynamic Elastic Metal Vision by default; --vision-mode cpu fallback)
         if (!opt.mmproj_path.empty()) {
             mmproj_path = opt.mmproj_path;
             vision = std::make_unique<GlimmerVision>();
@@ -728,6 +769,7 @@ struct GlimmerEngine::Impl {
             if (!vision->load(mmproj_path, verr)) {
                 throw std::runtime_error("Failed to load --mmproj " + mmproj_path + ": " + verr);
             }
+            vision->set_use_gpu(opt.vision_mode != VisionDeviceMode::Cpu);
         }
 
         // Populate runtime info
@@ -958,11 +1000,12 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    // GLIMMER_METAL_FD=1 turns the T=1 field-denormal kernels on, provided the GPU keeps half denormals and rounds as
-    // they need. Off by default.
+    // T=1 field-denormal kernels (#12084 + Q5_K/Q6_K/Q8_0/NVFP4): default-ON on ALL Apple Silicon (M1..M5)
+    // verified by load-time hardware probe k_fd_probe (+26%..+44% on M5 Max, +58%..+67% on M1/M2, 0 env vars!).
+    // GLIMMER_METAL_FD=0 disables.
     bool probe_fd_gemv() {
         const char* env = std::getenv("GLIMMER_METAL_FD");
-        if (!env || env[0] != '1') return false;
+        if (env && env[0] == '0') return false;
         constexpr int kN = 1040;
         MetalBuf bits = ctx.alloc_shared(kN * sizeof(uint16_t));
         MetalBuf out = ctx.alloc_shared(kN * sizeof(float), true);
@@ -979,7 +1022,8 @@ struct GlimmerEngine::Impl {
         for (int i = 0; i < kN; ++i) ok &= v[i] == static_cast<float>(i < 1024 ? i : nemochonk::iq::kvalues_iq4nl[i & 15]);
         ctx.free_buf(bits);
         ctx.free_buf(out);
-        std::fprintf(stderr, "[glimmer-metal] T=1 field-denormal kernels: %s\n", ok ? "on" : "off (GPU probe failed)");
+        std::fprintf(stderr, "[glimmer-metal] T=1 field-denormal kernels (apple_family=%d): %s\n",
+                     ctx.caps().apple_family, ok ? "on" : "off (GPU probe failed)");
         return ok;
     }
 
@@ -988,10 +1032,19 @@ struct GlimmerEngine::Impl {
         if (env_off && env_off[0] == '0') return;
         if (ctx.caps().phys_mem_bytes < (24ULL << 30)) return;
 
-        // Use TILE_Q8_16 (16x64 coalesced int8 tiles + Split-K) when DFlash-2 or multi-slot batching is active
-        // on >=48 GiB UMA Macs; keep compact RP_* (+2.58 GiB) for solo T=1 plain decode so T=1 bandwidth stays maximal!
-        const bool prefer_tile_q816 = (ctx.caps().phys_mem_bytes >= (48ULL << 30)) &&
-                                      (df_cfg.enabled || n_batch_slots > 1);
+        // Compact Split-K (RP_* + TILE_Q4K_16/TILE_Q5K_16 + Split-K k_mm_16xN_sb256) beats 2x-bloated TILE_Q8_16
+        // on 2/3/4-bit quants while saving 9..19 GiB UMA! For wide 6/8-bit quants (Q6_K/Q8_0, where 2B-aligned
+        // superblocks gain more from coalesced 16x64 tiles than the modest +18..52% size delta) on >=64 GiB Macs,
+        // and for high-concurrency C>=8 batching on >=48 GiB Macs, use TILE_Q8_16; STRATA_METAL_FQ8=0 disables it (Gate #2).
+        const char* fq8_env = std::getenv("STRATA_METAL_FQ8");
+        const bool allow_tile_q816 = !(fq8_env && fq8_env[0] == '0');
+        const bool prefer_tile_q816_all = allow_tile_q816 &&
+                                          (ctx.caps().phys_mem_bytes >= (48ULL << 30)) &&
+                                          ((fq8_env && fq8_env[0] == '1') || n_batch_slots >= 8);
+        const bool prefer_tile_q816_wide = allow_tile_q816 &&
+                                           (ctx.caps().phys_mem_bytes >= (64ULL << 30)) &&
+                                           (df_cfg.enabled || n_batch_slots > 1);
+        const bool prefer_tile_q4k16 = (df_cfg.enabled || n_batch_slots > 1);
 
         struct Cand {
             MetalMat* mat = nullptr;
@@ -1001,18 +1054,30 @@ struct GlimmerEngine::Impl {
             size_t new_bytes = 0;
             size_t delta_bytes = 0;
             int priority = 0;
-            bool is_tile = false;
+            int kind = 0; // 0 = RP_*, 1 = TILE_Q8_16 (54), 2 = TILE_Q4K_16/TILE_Q5K_16 (56/57)
+            bool is_draft = false;
         };
         std::vector<Cand> cands;
-        auto consider = [&](MetalMat& m, const std::string& name, int cat_prio) {
+        auto consider = [&](MetalMat& m, const std::string& name, int cat_prio, bool is_draft = false) {
             if (!m.buf.valid() || m.n_in <= 0 || m.n_out <= 0) return;
             const size_t orig_b = static_cast<size_t>(m.row_bytes) * static_cast<size_t>(m.n_out);
-            if (prefer_tile_q816 && metal_supports_tile_q816(m.qtype) &&
+            if (prefer_tile_q4k16 && metal_supports_tile_q4k16(m.qtype) &&
+                (m.n_in & 63) == 0 && (m.n_out & 15) == 0) {
+                const int dst_qt = (m.qtype == 13) ? 57 : 56;
+                const uint32_t rb = metal_tile_q4k16_row_bytes(dst_qt, m.n_in);
+                const size_t nb = static_cast<size_t>(rb) * static_cast<size_t>(m.n_out);
+                const size_t delta = (nb > orig_b) ? (nb - orig_b) : 0u;
+                cands.push_back(Cand{&m, name, dst_qt, rb, nb, delta, cat_prio + 16, 2, is_draft});
+                return;
+            }
+            const bool want_tile_q8 = prefer_tile_q816_all ||
+                                      (prefer_tile_q816_wide && (m.qtype == 8 || m.qtype == 14));
+            if (want_tile_q8 && metal_supports_tile_q816(m.qtype) &&
                 (m.n_in & 63) == 0 && (m.n_out & 15) == 0) {
                 const uint32_t rb = metal_tile_q816_row_bytes(m.n_in);
                 const size_t nb = static_cast<size_t>(rb) * static_cast<size_t>(m.n_out);
                 const size_t delta = (nb > orig_b) ? (nb - orig_b) : 0u;
-                cands.push_back(Cand{&m, name, 54, rb, nb, delta, cat_prio + metal_iq_repack_prio(m.qtype), true});
+                cands.push_back(Cand{&m, name, 54, rb, nb, delta, cat_prio + metal_iq_repack_prio(m.qtype), 1, is_draft});
                 return;
             }
             if ((m.n_in & 255) != 0) return;
@@ -1022,7 +1087,7 @@ struct GlimmerEngine::Impl {
             if (rb == 0) return;
             const size_t nb = static_cast<size_t>(rb) * static_cast<size_t>(m.n_out);
             const size_t delta = (nb > orig_b) ? (nb - orig_b) : 0u;
-            cands.push_back(Cand{&m, name, dst_qt, rb, nb, delta, cat_prio + metal_iq_repack_prio(m.qtype), false});
+            cands.push_back(Cand{&m, name, dst_qt, rb, nb, delta, cat_prio + metal_iq_repack_prio(m.qtype), 0, is_draft});
         };
 
         for (int l = 0; l < cfg.n_layers; ++l) {
@@ -1038,6 +1103,23 @@ struct GlimmerEngine::Impl {
             consider(lw.wv,        p + "attn_v.weight",   220);
         }
         consider(output_weight, "output.weight", 100);
+        if (df_cfg.enabled) {
+            consider(df_fc, "df.fc.weight", 900, true);
+            consider(df_sel_hidden, "df.sel_hidden.weight", 300, true);
+            for (int l = 0; l < df_cfg.n_layers; ++l) {
+                auto& dl = df_layers[static_cast<size_t>(l)];
+                const std::string dp = "df.blk." + std::to_string(l) + ".";
+                consider(dl.wffn_down,      dp + "ffn_down.weight",      950, true);
+                consider(dl.wffn_gate,      dp + "ffn_gate.weight",      920, true);
+                consider(dl.wffn_up,        dp + "ffn_up.weight",        920, true);
+                consider(dl.wq,             dp + "attn_q.weight",        400, true);
+                consider(dl.wo,             dp + "attn_output.weight",   400, true);
+                consider(dl.wk,             dp + "attn_k.weight",        350, true);
+                consider(dl.wv,             dp + "attn_v.weight",        350, true);
+                consider(dl.attn_conv_proj, dp + "attn_conv_proj.weight", 350, true);
+                consider(dl.ffn_conv_proj,  dp + "ffn_conv_proj.weight",  350, true);
+            }
+        }
         if (cands.empty()) return;
 
         std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
@@ -1053,12 +1135,15 @@ struct GlimmerEngine::Impl {
             MetalBuf dst;
             int old_qt;
             uint32_t old_rb;
+            float old_nvfp4_scale;
             size_t old_bytes;
         };
         std::vector<PendingSwap> batch;
         batch.reserve(16);
         int total_repacked = 0;
-        int total_tiled = 0;
+        int total_tiled_q8 = 0;
+        int total_tiled_q4k = 0;
+        int total_nvfp4_tiled = 0;
         size_t total_delta = 0;
 
         auto flush_batch = [&]() {
@@ -1069,12 +1154,19 @@ struct GlimmerEngine::Impl {
                 ps.c->mat->buf = ps.dst;
                 ps.c->mat->qtype = ps.c->dst_qt;
                 ps.c->mat->row_bytes = ps.c->new_rb;
-                if (ps.c->dst_qt != 55) { // evicting RP_Q3K would free next to nothing
+                if (ps.old_qt == 40 && ps.c->kind == 1) {
+                    ps.c->mat->nvfp4_scale = 1.0f; // already folded into TILE_Q8_16 float2 scales
+                    ++total_nvfp4_tiled;
+                    ++tel_tile_q816_nvfp4;
+                }
+                if (!ps.c->is_draft && ps.c->dst_qt != 55) { // evicting RP_Q3K frees next to nothing; draft mats not in target GGUF
                     repacked_entries.push_back(MetalRepackEntry{
-                        ps.c->mat, ps.c->name, ps.old_qt, ps.old_rb, ps.old_bytes, ps.c->new_bytes, ps.c->priority});
+                        ps.c->mat, ps.c->name, ps.old_qt, ps.old_rb, ps.old_nvfp4_scale,
+                        ps.old_bytes, ps.c->new_bytes, ps.c->priority});
                 }
                 ++total_repacked;
-                if (ps.c->is_tile) ++total_tiled;
+                if (ps.c->kind == 1) ++total_tiled_q8;
+                else if (ps.c->kind == 2) ++total_tiled_q4k;
                 total_delta += ps.c->delta_bytes;
             }
             batch.clear();
@@ -1082,7 +1174,7 @@ struct GlimmerEngine::Impl {
 
         for (auto& c : cands) {
             // If TILE_Q8_16 exceeds budget on a medium-RAM Mac, try falling back to compact RP_* for IQ*
-            if (c.delta_bytes > budget && c.is_tile && (c.mat->n_in & 255) == 0) {
+            if (c.delta_bytes > budget && c.kind == 1 && (c.mat->n_in & 255) == 0) {
                 const int rp_qt = metal_repack_target_qtype(c.mat->qtype, use_fd_gemv);
                 if (rp_qt != 0) {
                     const uint32_t rb = metal_repack_row_bytes(rp_qt, c.mat->n_in);
@@ -1094,7 +1186,7 @@ struct GlimmerEngine::Impl {
                         c.new_rb = rb;
                         c.new_bytes = nb;
                         c.delta_bytes = delta;
-                        c.is_tile = false;
+                        c.kind = 0;
                     }
                 }
             }
@@ -1106,9 +1198,20 @@ struct GlimmerEngine::Impl {
                 break;
             }
             id<MTLComputeCommandEncoder> enc = ctx.encoder();
-            if (c.is_tile) {
+            if (c.kind == 2) {
                 TileRepackArgs ta{static_cast<uint32_t>(c.mat->n_in), static_cast<uint32_t>(c.mat->n_out),
-                                  c.mat->row_bytes, 0u};
+                                  c.mat->row_bytes, 1.0f};
+                id<MTLComputePipelineState> pso = MetalCtx::as_pso(ctx.get_pso_fc1("k_repack_to_tile_q4k16", c.mat->qtype));
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:MetalCtx::as_buf(c.mat->buf) offset:0 atIndex:0];
+                [enc setBuffer:MetalCtx::as_buf(dst) offset:0 atIndex:1];
+                [enc setBytes:&ta length:sizeof(ta) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.mat->n_out >> 4),
+                                                      static_cast<NSUInteger>(c.mat->n_in >> 6), 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else if (c.kind == 1) {
+                TileRepackArgs ta{static_cast<uint32_t>(c.mat->n_in), static_cast<uint32_t>(c.mat->n_out),
+                                  c.mat->row_bytes, c.mat->nvfp4_scale};
                 id<MTLComputePipelineState> pso = MetalCtx::as_pso(ctx.get_pso_fc1("k_repack_to_tile_q816", c.mat->qtype));
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:MetalCtx::as_buf(c.mat->buf) offset:0 atIndex:0];
@@ -1130,7 +1233,7 @@ struct GlimmerEngine::Impl {
             }
 
             const size_t old_bytes = static_cast<size_t>(c.mat->row_bytes) * static_cast<size_t>(c.mat->n_out);
-            batch.push_back(PendingSwap{&c, dst, c.mat->qtype, c.mat->row_bytes, old_bytes});
+            batch.push_back(PendingSwap{&c, dst, c.mat->qtype, c.mat->row_bytes, c.mat->nvfp4_scale, old_bytes});
             budget = (budget >= c.delta_bytes) ? (budget - c.delta_bytes) : 0u;
             if (batch.size() >= 16u) flush_batch();
         }
@@ -1138,8 +1241,9 @@ struct GlimmerEngine::Impl {
 
         const double dt = now_sec() - t0;
         std::fprintf(stderr,
-                     "[glimmer-metal] iq_repack: repacked=%d/%zu mats (tile_q816=%d, +%.2fGiB, %.3fs, mem=%.2fGiB)\n",
-                     total_repacked, cands.size(), total_tiled,
+                     "[glimmer-metal] iq_repack: repacked=%d/%zu mats (tile_q816=%d tile_q4k16=%d nvfp4=%d fq8=%d, +%.2fGiB, %.3fs, mem=%.2fGiB)\n",
+                     total_repacked, cands.size(), total_tiled_q8, total_tiled_q4k, total_nvfp4_tiled,
+                     allow_tile_q816 ? 1 : 0,
                      static_cast<double>(total_delta) / (1024.0 * 1024.0 * 1024.0),
                      dt,
                      static_cast<double>(ctx.total_allocated_bytes()) / (1024.0 * 1024.0 * 1024.0));
@@ -1163,6 +1267,7 @@ struct GlimmerEngine::Impl {
                 it->mat->buf = compact;
                 it->mat->qtype = it->orig_qtype;
                 it->mat->row_bytes = it->orig_row_bytes;
+                it->mat->nvfp4_scale = it->orig_nvfp4_scale;
                 if (it->repacked_bytes > it->orig_bytes) freed += (it->repacked_bytes - it->orig_bytes);
                 ++evicted;
                 it = repacked_entries.erase(it);
@@ -1195,7 +1300,14 @@ struct GlimmerEngine::Impl {
             add_qt(lw.wq.qtype); add_qt(lw.wk.qtype); add_qt(lw.wv.qtype);
             add_qt(lw.wgate.qtype); add_qt(lw.wo.qtype);
             add_qt(lw.wffn_gate.qtype); add_qt(lw.wffn_up.qtype); add_qt(lw.wffn_down.qtype);
-            ctx.get_pso_fc3("k_gemv_swiglu_pair", lw.wffn_gate.qtype, lw.wffn_up.qtype, 1);
+            if (lw.wffn_gate.qtype == 54 && lw.wffn_up.qtype == 54) {
+                ctx.get_pso_fc3("k_gemv_swiglu_tile_q816", 54, 54, 1);
+            } else if ((lw.wffn_gate.qtype == 56 || lw.wffn_gate.qtype == 57) &&
+                       (lw.wffn_up.qtype == 56 || lw.wffn_up.qtype == 57)) {
+                ctx.get_pso_fc3("k_gemv_swiglu_tile_q4k16", lw.wffn_gate.qtype, lw.wffn_up.qtype, 1);
+            } else if (lw.wffn_gate.qtype < 54 && lw.wffn_up.qtype < 54) {
+                ctx.get_pso_fc3("k_gemv_swiglu_pair", lw.wffn_gate.qtype, lw.wffn_up.qtype, 1);
+            }
             if (!use_fd_gemv) continue;
             for (const MetalMat* m : std::initializer_list<const MetalMat*>{
                      &lw.wq, &lw.wk, &lw.wv, &lw.wgate, &lw.wo, &lw.wffn_down, &output_weight}) {
@@ -1204,6 +1316,7 @@ struct GlimmerEngine::Impl {
             }
             if (fd_pair(lw.wffn_gate, lw.wffn_up)) ctx.get_pso_fc3("k_gemv_swiglu_fd", lw.wffn_gate.qtype, lw.wffn_up.qtype, kFdPairRows);
         }
+        if (splitk_buf.valid()) ctx.get_pso("k_splitk_reduce");
         if (df_cfg.enabled) {
             for (const char* name : {
                      "k_copy_tap", "k_fill_mask_rows", "k_dflash_conv",
@@ -1226,6 +1339,14 @@ struct GlimmerEngine::Impl {
                 ctx.get_pso_fc2("k_mm_tile_q816", 54, 16);
                 ctx.get_pso("k_splitk_reduce");
                 if (use_mps_prefill) ctx.get_pso("k_dequant_tile_q816_to_f16");
+                continue;
+            }
+            if (qt == 56 || qt == 57) {
+                ctx.get_pso_fc3("k_gemv_tile_q4k16", qt, 0, 1);
+                ctx.get_pso_fc2("k_mm_tile_q4k16", qt, 8);
+                ctx.get_pso_fc2("k_mm_tile_q4k16", qt, 16);
+                ctx.get_pso("k_splitk_reduce");
+                if (use_mps_prefill) ctx.get_pso_fc1("k_dequant_tile_q4k16_to_f16", qt);
                 continue;
             }
             ctx.get_pso_fc3("k_gemv_quant", qt, 0, 1);
@@ -1304,6 +1425,7 @@ struct GlimmerEngine::Impl {
         a.pad = 0;
 
         if (W.qtype == 54) {
+            ++tel_tile_q816;
             if (!force_mm && T >= 1 && T <= 4) {
                 id<MTLComputeCommandEncoder> enc = ctx.encoder();
                 id<MTLComputePipelineState> pso = MetalCtx::as_pso(ctx.get_pso_fc3("k_gemv_tile_q816", 54, 0, T));
@@ -1322,6 +1444,7 @@ struct GlimmerEngine::Impl {
                 enc_x_to_f16(X, x_byte_off, W.n_in, T, T_pad);
             }
             if (use_mps_prefill && T >= 48 && W.n_out >= 1024) {
+                ++tel_mps_prefill;
                 const int max_chunk_rows = std::max<int>(64, static_cast<int>((max_w_f16_elems / static_cast<size_t>(W.n_in)) & ~size_t(63u)));
                 id<MTLComputePipelineState> deq_pso = MetalCtx::as_pso(ctx.get_pso("k_dequant_tile_q816_to_f16"));
                 MPSMatrixDescriptor* dX = [MPSMatrixDescriptor matrixDescriptorWithRows:static_cast<NSUInteger>(T)
@@ -1409,8 +1532,117 @@ struct GlimmerEngine::Impl {
             return;
         }
 
+        if (W.qtype == 56 || W.qtype == 57) {
+            if (W.qtype == 56) ++tel_tile_q4k16; else ++tel_tile_q5k16;
+            if (!force_mm && T >= 1 && T <= 4) {
+                id<MTLComputeCommandEncoder> enc = ctx.encoder();
+                id<MTLComputePipelineState> pso = MetalCtx::as_pso(ctx.get_pso_fc3("k_gemv_tile_q4k16", W.qtype, 0, T));
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:MetalCtx::as_buf(W.buf) offset:0 atIndex:0];
+                [enc setBuffer:MetalCtx::as_buf(X) offset:x_byte_off atIndex:1];
+                [enc setBuffer:MetalCtx::as_buf(Y) offset:y_byte_off atIndex:2];
+                [enc setBytes:&a length:sizeof(a) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(W.n_out >> 4), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                prof_finish();
+                return;
+            }
+            const int T_pad = (T + 31) & ~31;
+            if (!reuse_x_f16) {
+                enc_x_to_f16(X, x_byte_off, W.n_in, T, T_pad);
+            }
+            if (use_mps_prefill && T >= 48 && W.n_out >= 1024) {
+                ++tel_mps_prefill;
+                const int max_chunk_rows = std::max<int>(64, static_cast<int>((max_w_f16_elems / static_cast<size_t>(W.n_in)) & ~size_t(63u)));
+                id<MTLComputePipelineState> deq_pso = MetalCtx::as_pso(ctx.get_pso_fc1("k_dequant_tile_q4k16_to_f16", W.qtype));
+                MPSMatrixDescriptor* dX = [MPSMatrixDescriptor matrixDescriptorWithRows:static_cast<NSUInteger>(T)
+                                                                                columns:static_cast<NSUInteger>(W.n_in)
+                                                                               rowBytes:static_cast<NSUInteger>(W.n_in) * 2u
+                                                                               dataType:MPSDataTypeFloat16];
+                MPSMatrix* mX = [[MPSMatrix alloc] initWithBuffer:MetalCtx::as_buf(x_f16_buf) offset:0 descriptor:dX];
+                for (int r0 = 0; r0 < W.n_out; r0 += max_chunk_rows) {
+                    const int cn = std::min(max_chunk_rows, W.n_out - r0);
+                    id<MTLComputeCommandEncoder> enc = ctx.encoder();
+                    DeqF16Args da{static_cast<uint32_t>(W.n_in), static_cast<uint32_t>(cn),
+                                  static_cast<uint32_t>(r0), W.row_bytes, 1.0f, 0u};
+                    [enc setComputePipelineState:deq_pso];
+                    [enc setBuffer:MetalCtx::as_buf(W.buf) offset:0 atIndex:0];
+                    [enc setBuffer:MetalCtx::as_buf(w_f16_buf) offset:0 atIndex:1];
+                    [enc setBytes:&da length:sizeof(da) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(cn >> 4),
+                                                          static_cast<NSUInteger>(W.n_in >> 6), 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    ctx.end_encoder();
+                    MPSMatrixDescriptor* dW = [MPSMatrixDescriptor matrixDescriptorWithRows:static_cast<NSUInteger>(cn)
+                                                                                    columns:static_cast<NSUInteger>(W.n_in)
+                                                                                   rowBytes:static_cast<NSUInteger>(W.n_in) * 2u
+                                                                                   dataType:MPSDataTypeFloat16];
+                    MPSMatrix* mW = [[MPSMatrix alloc] initWithBuffer:MetalCtx::as_buf(w_f16_buf) offset:0 descriptor:dW];
+                    MPSMatrixDescriptor* dY = [MPSMatrixDescriptor matrixDescriptorWithRows:static_cast<NSUInteger>(T)
+                                                                                    columns:static_cast<NSUInteger>(cn)
+                                                                                   rowBytes:static_cast<NSUInteger>(W.n_out) * 4u
+                                                                                   dataType:MPSDataTypeFloat32];
+                    MPSMatrix* mY = [[MPSMatrix alloc] initWithBuffer:MetalCtx::as_buf(Y)
+                                                               offset:y_byte_off + static_cast<size_t>(r0) * sizeof(float)
+                                                           descriptor:dY];
+                    MPSMatrixMultiplication* mm = get_mps_mm(T, cn, W.n_in);
+                    [mm encodeToCommandBuffer:ctx.command_buffer() leftMatrix:mX rightMatrix:mW resultMatrix:mY];
+                }
+                prof_finish();
+                return;
+            }
+            const int bn = (T <= 8) ? 8 : 16;
+            uint32_t n_splits = 1u;
+            const uint32_t n_kt = static_cast<uint32_t>(W.n_in >> 6);
+            if (splitk_buf.valid() && splitk_floats > 0u) {
+                if (T <= 16) {
+                    if (W.n_out <= 512) n_splits = 8u;
+                    else if (W.n_out <= 8192) n_splits = 4u;
+                    else if (W.n_out <= 24576) n_splits = 2u;
+                } else if (T <= 32) {
+                    if (W.n_out <= 512) n_splits = 4u;
+                    else if (W.n_out <= 8192) n_splits = 2u;
+                } else {
+                    if (W.n_out <= 512) n_splits = 2u;
+                }
+                const size_t total_out = static_cast<size_t>(T) * static_cast<size_t>(W.n_out);
+                while (n_splits > 1u &&
+                       (n_kt < n_splits * 4u || static_cast<size_t>(n_splits) * total_out > splitk_floats)) {
+                    n_splits >>= 1;
+                }
+            }
+            a.pad = n_splits;
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            id<MTLComputePipelineState> pso = MetalCtx::as_pso(ctx.get_pso_fc2("k_mm_tile_q4k16", W.qtype, bn));
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:MetalCtx::as_buf(W.buf) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(x_f16_buf) offset:0 atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(n_splits > 1u ? splitk_buf : Y)
+                    offset:(n_splits > 1u ? 0u : y_byte_off) atIndex:2];
+            [enc setBytes:&a length:sizeof(a) atIndex:3];
+            const NSUInteger tg_bytes = static_cast<NSUInteger>(16 + bn) * 72u * sizeof(uint16_t);
+            [enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
+            const NSUInteger gx = static_cast<NSUInteger>(W.n_out >> 4);
+            const NSUInteger gy = static_cast<NSUInteger>((T + bn - 1) / bn);
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, n_splits) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (n_splits > 1u) {
+                const uint32_t total_out = static_cast<uint32_t>(T) * static_cast<uint32_t>(W.n_out);
+                SplitKReduceArgs ra{total_out, n_splits, static_cast<uint32_t>(W.n_out), static_cast<uint32_t>(W.n_out)};
+                id<MTLComputePipelineState> rpso = MetalCtx::as_pso(ctx.get_pso("k_splitk_reduce"));
+                [enc setComputePipelineState:rpso];
+                [enc setBuffer:MetalCtx::as_buf(splitk_buf) offset:0 atIndex:0];
+                [enc setBuffer:MetalCtx::as_buf(Y) offset:y_byte_off atIndex:1];
+                [enc setBytes:&ra length:sizeof(ra) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((total_out + 255u) / 256u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            prof_finish();
+            return;
+        }
+
         const int fd_rows = (use_fd_gemv && !force_mm && T == 1) ? metal_fd_rows(W.qtype, W.n_in, W.n_out) : 0;
         if (fd_rows > 0) {
+            ++tel_fd_gemv;
             id<MTLComputeCommandEncoder> enc = ctx.encoder();
             [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc3("k_gemv_fd", W.qtype, 0, fd_rows))];
             [enc setBuffer:MetalCtx::as_buf(W.buf) offset:0 atIndex:0];
@@ -1458,6 +1690,7 @@ struct GlimmerEngine::Impl {
 
         // High-T Prefill & Wide-64 / C64 (T >= 48): 455+ GB/s dequant_to_f16 + 58 TFLOPS MPSMatrixMultiplication!
         if (use_mps_prefill && T >= 48 && W.n_out >= 1024) {
+            ++tel_mps_prefill;
             const int max_chunk_rows = std::max<int>(64, static_cast<int>((max_w_f16_elems / static_cast<size_t>(W.n_in)) & ~size_t(63u)));
             id<MTLComputePipelineState> deq_pso = MetalCtx::as_pso(ctx.get_pso_fc1("k_dequant_to_f16", W.qtype));
             const size_t tgiq = tg_iq_bytes(W.qtype);
@@ -1501,9 +1734,30 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        // 1-SG Zero-TG-Barrier FP16-Magic MMA (k_mm_16xN_sb256) for T=1..64 (or <= 47 before MPS)!
+        // 1-SG Zero-TG-Barrier Split-K FP16-Magic MMA (k_mm_16xN_sb256 / k_mm_8xN_bs) for T=1..47!
         const int bn = (T <= 8) ? 8 : ((T <= 16) ? 16 : 32);
         const bool narrow = (W.n_out <= 512);
+        uint32_t n_splits = 1u;
+        const uint32_t n_kb = static_cast<uint32_t>(narrow ? (W.n_in >> 6) : (W.n_in >> 5));
+        const uint32_t min_kb_per_split = narrow ? 2u : 4u;
+        if (splitk_buf.valid() && splitk_floats > 0u) {
+            if (T <= 16) {
+                if (W.n_out <= 512) n_splits = 8u;
+                else if (W.n_out <= 8192) n_splits = 4u;
+                else if (W.n_out <= 24576) n_splits = 2u;
+            } else if (T <= 32) {
+                if (W.n_out <= 512) n_splits = 4u;
+                else if (W.n_out <= 8192) n_splits = 2u;
+            } else {
+                if (W.n_out <= 512) n_splits = 2u;
+            }
+            const size_t total_out = static_cast<size_t>(T) * static_cast<size_t>(W.n_out);
+            while (n_splits > 1u &&
+                   (n_kb < n_splits * min_kb_per_split || static_cast<size_t>(n_splits) * total_out > splitk_floats)) {
+                n_splits >>= 1;
+            }
+        }
+        a.pad = n_splits;
         id<MTLComputeCommandEncoder> enc = ctx.encoder();
         if (narrow) {
             const int bm = 8;
@@ -1511,27 +1765,41 @@ struct GlimmerEngine::Impl {
             [enc setComputePipelineState:pso];
             [enc setBuffer:MetalCtx::as_buf(W.buf) offset:0 atIndex:0];
             [enc setBuffer:MetalCtx::as_buf(x_f16_buf) offset:0 atIndex:1];
-            [enc setBuffer:MetalCtx::as_buf(Y) offset:y_byte_off atIndex:2];
+            [enc setBuffer:MetalCtx::as_buf(n_splits > 1u ? splitk_buf : Y)
+                    offset:(n_splits > 1u ? 0u : y_byte_off) atIndex:2];
             [enc setBytes:&a length:sizeof(a) atIndex:3];
             [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:4];
             [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(bm + bn) * 72u * sizeof(uint16_t) atIndex:0];
             const NSUInteger gx = static_cast<NSUInteger>((W.n_out + bm - 1) / bm);
             const NSUInteger gy = static_cast<NSUInteger>((T + bn - 1) / bn);
-            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, n_splits) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         } else {
             const int bm = 16;
             id<MTLComputePipelineState> pso = MetalCtx::as_pso(ctx.get_pso_fc2("k_mm_16xN_sb256", W.qtype, bn));
             [enc setComputePipelineState:pso];
             [enc setBuffer:MetalCtx::as_buf(W.buf) offset:0 atIndex:0];
             [enc setBuffer:MetalCtx::as_buf(x_f16_buf) offset:0 atIndex:1];
-            [enc setBuffer:MetalCtx::as_buf(Y) offset:y_byte_off atIndex:2];
+            [enc setBuffer:MetalCtx::as_buf(n_splits > 1u ? splitk_buf : Y)
+                    offset:(n_splits > 1u ? 0u : y_byte_off) atIndex:2];
             [enc setBytes:&a length:sizeof(a) atIndex:3];
             [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:4];
             const NSUInteger tg_bytes = static_cast<NSUInteger>(bm + bn) * 40u * sizeof(uint16_t);
             [enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
             const NSUInteger gx = static_cast<NSUInteger>((W.n_out + bm - 1) / bm);
             const NSUInteger gy = static_cast<NSUInteger>((T + bn - 1) / bn);
-            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, n_splits) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        if (n_splits > 1u) {
+            ++tel_raw_splitk;
+            const uint32_t total_out = static_cast<uint32_t>(T) * static_cast<uint32_t>(W.n_out);
+            SplitKReduceArgs ra{total_out, n_splits, static_cast<uint32_t>(W.n_out), static_cast<uint32_t>(W.n_out)};
+            id<MTLComputePipelineState> rpso = MetalCtx::as_pso(ctx.get_pso("k_splitk_reduce"));
+            [enc setComputePipelineState:rpso];
+            [enc setBuffer:MetalCtx::as_buf(splitk_buf) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(Y) offset:y_byte_off atIndex:1];
+            [enc setBytes:&ra length:sizeof(ra) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((total_out + 255u) / 256u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
         prof_finish();
     }
@@ -1546,10 +1814,38 @@ struct GlimmerEngine::Impl {
         return use_fd_gemv && metal_fd_rows(Wg.qtype, Wg.n_in, Wg.n_out) > 0 && metal_fd_rows(Wu.qtype, Wu.n_in, Wu.n_out) > 0;
     }
 
+    void enc_swiglu_tile_gemv(const MetalMat& Wg, const MetalMat& Wu,
+                              const MetalBuf& X, const MetalBuf& Y, int T) {
+        ++tel_swiglu_tile;
+        const bool is_q8 = (Wg.qtype == 54 && Wu.qtype == 54);
+        id<MTLComputeCommandEncoder> enc = ctx.encoder();
+        id<MTLComputePipelineState> pso = MetalCtx::as_pso(
+            ctx.get_pso_fc3(is_q8 ? "k_gemv_swiglu_tile_q816" : "k_gemv_swiglu_tile_q4k16", Wg.qtype, Wu.qtype, T));
+        SwigluMatArgs a{};
+        a.n_in = static_cast<uint32_t>(Wg.n_in);
+        a.n_out = static_cast<uint32_t>(Wg.n_out);
+        a.n_tok = static_cast<uint32_t>(T);
+        a.rb_gate = Wg.row_bytes;
+        a.rb_up = Wu.row_bytes;
+        a.x_stride = static_cast<uint32_t>(Wg.n_in);
+        a.y_stride = static_cast<uint32_t>(Wg.n_out);
+        a.scale_gate = Wg.nvfp4_scale;
+        a.scale_up = Wu.nvfp4_scale;
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:MetalCtx::as_buf(Wg.buf) offset:0 atIndex:0];
+        [enc setBuffer:MetalCtx::as_buf(Wu.buf) offset:0 atIndex:1];
+        [enc setBuffer:MetalCtx::as_buf(X) offset:0 atIndex:2];
+        [enc setBuffer:MetalCtx::as_buf(Y) offset:0 atIndex:3];
+        [enc setBytes:&a length:sizeof(a) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(Wg.n_out >> 4), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+
     void enc_swiglu_pair_gemv(const MetalMat& Wg, const MetalMat& Wu,
                               const MetalBuf& X, const MetalBuf& Y, int T) {
         id<MTLComputeCommandEncoder> enc = ctx.encoder();
         const bool fd = T == 1 && fd_pair(Wg, Wu);
+        if (fd) ++tel_fd_gemv;
         id<MTLComputePipelineState> pso = MetalCtx::as_pso(
             fd ? ctx.get_pso_fc3("k_gemv_swiglu_fd", Wg.qtype, Wu.qtype, kFdPairRows)
                : ctx.get_pso_fc3("k_gemv_swiglu_pair", Wg.qtype, Wu.qtype, T));
@@ -1903,8 +2199,15 @@ struct GlimmerEngine::Impl {
             enc_residual_rmsnorm(res_buf, branch_buf, lw.post_attn_norm, lw.ffn_norm, x_norm_buf,
                                  T, H, cfg.post_norm_eps, cfg.rms_eps, true);
 
-            // FFN (Fused mixed-type SwiGLU GEMV for T <= 4, or simdgroup_float8x8 MM + SwiGLU for T >= 5)
-            if (!force_mm && T >= 1 && T <= 4 && lw.wffn_gate.qtype != 54 && lw.wffn_up.qtype != 54) {
+            // FFN (Fused tiled/mixed-type SwiGLU GEMV for T <= 4, or Split-K/MPS MM + SwiGLU for T >= 5)
+            const bool ffn_both_q8 = (lw.wffn_gate.qtype == 54 && lw.wffn_up.qtype == 54);
+            const bool ffn_both_q4k = ((lw.wffn_gate.qtype == 56 || lw.wffn_gate.qtype == 57) &&
+                                       (lw.wffn_up.qtype == 56 || lw.wffn_up.qtype == 57));
+            const bool ffn_either_tiled = (lw.wffn_gate.qtype == 54 || lw.wffn_gate.qtype == 56 || lw.wffn_gate.qtype == 57 ||
+                                           lw.wffn_up.qtype == 54 || lw.wffn_up.qtype == 56 || lw.wffn_up.qtype == 57);
+            if (!force_mm && T >= 1 && T <= 4 && (ffn_both_q8 || ffn_both_q4k)) {
+                enc_swiglu_tile_gemv(lw.wffn_gate, lw.wffn_up, x_norm_buf, ffn_g_buf, T);
+            } else if (!force_mm && T >= 1 && T <= 4 && !ffn_either_tiled) {
                 enc_swiglu_pair_gemv(lw.wffn_gate, lw.wffn_up, x_norm_buf, ffn_g_buf, T);
             } else {
                 enc_project(lw.wffn_gate, x_norm_buf, 0, ffn_g_buf, 0, T, force_mm, false, "ffn_gate");
@@ -2229,6 +2532,7 @@ struct GlimmerEngine::Impl {
     int32_t sample_row_cpu(int row, const SampleOptions& opts, std::mt19937_64& rng,
                            const std::vector<int32_t>* pen_hist = nullptr,
                            bool use_exp_race = false, uint64_t ze_seed = 42ULL, uint64_t abs_pos = 0) {
+        ++tel_fast_sample;
         float* lg = static_cast<float*>(logits_buf.cpu_ptr) + static_cast<size_t>(row) * static_cast<size_t>(cfg.vocab_size);
         const int V = cfg.vocab_size;
         if (pen_hist && opts.penalties_active()) {
@@ -2439,7 +2743,14 @@ struct GlimmerEngine::Impl {
             enc_residual_rmsnorm(res_buf, branch_buf, lw.post_attn_norm, lw.ffn_norm, x_norm_buf,
                                  B, H, cfg.post_norm_eps, cfg.rms_eps, true);
 
-            if (!force_mm && B >= 1 && B <= 4 && lw.wffn_gate.qtype != 54 && lw.wffn_up.qtype != 54) {
+            const bool b_both_q8 = (lw.wffn_gate.qtype == 54 && lw.wffn_up.qtype == 54);
+            const bool b_both_q4k = ((lw.wffn_gate.qtype == 56 || lw.wffn_gate.qtype == 57) &&
+                                     (lw.wffn_up.qtype == 56 || lw.wffn_up.qtype == 57));
+            const bool b_either_tiled = (lw.wffn_gate.qtype == 54 || lw.wffn_gate.qtype == 56 || lw.wffn_gate.qtype == 57 ||
+                                         lw.wffn_up.qtype == 54 || lw.wffn_up.qtype == 56 || lw.wffn_up.qtype == 57);
+            if (!force_mm && B >= 1 && B <= 4 && (b_both_q8 || b_both_q4k)) {
+                enc_swiglu_tile_gemv(lw.wffn_gate, lw.wffn_up, x_norm_buf, ffn_g_buf, B);
+            } else if (!force_mm && B >= 1 && B <= 4 && !b_either_tiled) {
                 enc_swiglu_pair_gemv(lw.wffn_gate, lw.wffn_up, x_norm_buf, ffn_g_buf, B);
             } else {
                 enc_project(lw.wffn_gate, x_norm_buf, 0, ffn_g_buf, 0, B, force_mm, false);
