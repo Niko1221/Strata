@@ -6,8 +6,8 @@
 // the oracle's, found by probing it (tests/clean_p2/neon_probe_*.cpp, neon_model_*.cpp):
 //
 //   Q8_0 x Q8_0   blocks are taken in pairs, the even block into accumulator A0 and the odd block into A1, each a float32x4 over the four int32
-//                 lanes of the block (lane l: elements 4l..4l+3 and 16+4l..16+4l+3): A_k[l] = fma(d, float(I_l), A_k[l]) with d = dw * da;
-//                 result = (A0[0]+A0[1])+(A0[2]+A0[3]) + the same for A1; a last odd block is one scalar step s = fma(d, float(whole block sum), s).
+//                 lanes of the block (lane l: elements 4l..4l+3 and 16+4l..16+4l+3): A_k[l] += d * float(I_l) with d = dw * da;
+//                 result = (A0[0]+A0[1])+(A0[2]+A0[3]) + the same for A1; the last odd block uses the scalar tail below.
 //   Q4_K x Q8_K   one scalar chain over the blocks: s = fma(-dmin_b, float(summin), s); then s = fma(d_b, float(sumi), s), with d_b = yd * dx,
 //                 dmin_b = yd * dxmin, sumi = sum sc_j I_j and summin = sum m_j (bsums[2j] + bsums[2j+1]) in exact int32.
 //   Q5_K x Q8_K   per block q = fma(d_b, float(sumi), -(dmin_b * float(summin))), then s = s + q along one chain.
@@ -103,7 +103,8 @@ inline float32x2_t dn_sums2f(int32x4_t a, int32x4_t b) {
 }  // namespace
 
 // one pair of blocks (even block at index ib, odd block at ib + 1): the four half scales are loaded as lanes of one vector and converted together,
-// d = (dw0 * da0, dw1 * da1), then each block's four int32 lane sums are fused into its accumulator
+// d = (dw0 * da0, dw1 * da1), then use the same multiply-add intrinsic as the reference. GCC can round the product before
+// adding it, so forcing a fused operation here can change the last bits.
 #define DN_Q80_PAIR(IB)                                                                                  \
     {                                                                                                    \
         const uint8_t* w0 = w + 34 * (IB);                                                               \
@@ -118,8 +119,8 @@ inline float32x2_t dn_sums2f(int32x4_t a, int32x4_t b) {
         const float32x2_t d = vmul_f32(vget_low_f32(f), vget_high_f32(f));                               \
         const int32x4_t p0 = dn_dot32((const int8_t*) (w0 + 2), (const int8_t*) (a0 + 2));               \
         const int32x4_t p1 = dn_dot32((const int8_t*) (w1 + 2), (const int8_t*) (a1 + 2));               \
-        acc0 = vfmaq_lane_f32(acc0, vcvtq_f32_s32(p0), d, 0);                                            \
-        acc1 = vfmaq_lane_f32(acc1, vcvtq_f32_s32(p1), d, 1);                                            \
+        acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(p0), vget_lane_f32(d, 0));                                \
+        acc1 = vmlaq_n_f32(acc1, vcvtq_f32_s32(p1), vget_lane_f32(d, 1));                                \
     }
 
 void dot_q8_0_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
