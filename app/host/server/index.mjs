@@ -307,7 +307,7 @@ const llmProxy = createLlmProxy({ targetOf: key => agent.llmTarget(key), samplin
 const agentTools = createAgentTools({ read: () => store.get().agentTools, write: value => store.update({ agentTools: value }), dataDir: store.DATA_DIR, browser: () => ({ ...findBrowser(), cli: findPlaywrightMcp(agent.harnessDir()) }), serverFaults: () => agent.toolServerFaults() });
 agentTools.ensureFile();
 const chatMcpToggles = createChatMcpTogglesStore({ filePath: join(store.DATA_DIR, 'agent', 'chat-mcp-toggles.json') });
-chatMcpToggles.setFeatureEnabled(agentTools.view().perChatMcpToggles === true);
+chatMcpToggles.setFeatureEnabled(store.get().agentTools?.perChatMcpToggles === true);
 
 function collectChatMcpServers() {
   const out = [];
