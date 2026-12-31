@@ -1142,6 +1142,407 @@ class TestStrataMongrelKVServer(unittest.TestCase):
         with self.assertRaises(ValueError):
             mk_srv._validate_mkkv_summary(mk, _make_scope8(2, 2, 1, list(range(65)), 64))
 
+    def test_zero_dequant_metadata_routing_mhsp_and_chsp(self) -> None:
+        from unittest import mock
+
+        conf = self._require_conf()
+        mk = mk_srv._import_mongrelkv()
+
+        with tempfile.TemporaryDirectory(prefix="strata_mk_zerodeq_") as td:
+            allow_dir = Path(td)
+            shutil.copy2(conf / "positive/mhsp_v1.mhsp", allow_dir / "q4_v1.mhsp")
+            shutil.copy2(conf / "positive/mhsp_v2_int8_g32.mhsp", allow_dir / "q4_v2.mhsp")
+            shutil.copy2(conf / "positive/chsp_v1.chsp", allow_dir / "c_v1.chsp")
+            shutil.copy2(conf / "positive/chsp_v2_int8_g32.chsp", allow_dir / "c_v2.chsp")
+
+            # Reference full metadata from canonical parsers for exact parity assertions.
+            ref_mhsp_v2 = mk.parse_mhsp((allow_dir / "q4_v2.mhsp").read_bytes(), decode_tensors=False)
+            ref_chsp_v2 = mk.parse_chsp((allow_dir / "c_v2.chsp").read_bytes(), decode_tensors=False)
+
+            real_parse_meta = getattr(mk, "parse_mongrelkv_page_metadata", None)
+            meta_calls: list[tuple[bytes, bool]] = []
+
+            def _checked_parse_meta(blob, **kwargs):
+                meta_calls.append((bytes(blob[:4]), bool(kwargs.get("validate_numeric", True))))
+                return real_parse_meta(blob, **kwargs)
+
+            real_parse_mhsp = mk.parse_mhsp
+            real_parse_chsp = mk.parse_chsp
+            decode_flags: list[tuple[str, bool]] = []
+
+            def _checked_parse_mhsp(blob, **kwargs):
+                decode_flags.append(("mhsp", bool(kwargs.get("decode_tensors", True))))
+                if kwargs.get("decode_tensors", True):
+                    raise AssertionError("MHSP routing must pass decode_tensors=False")
+                return real_parse_mhsp(blob, **kwargs)
+
+            def _checked_parse_chsp(blob, **kwargs):
+                decode_flags.append(("chsp", bool(kwargs.get("decode_tensors", True))))
+                if kwargs.get("decode_tensors", True):
+                    raise AssertionError("CHSP routing must pass decode_tensors=False")
+                return real_parse_chsp(blob, **kwargs)
+
+            patches = [
+                mock.patch.object(mk, "parse_mhsp", side_effect=_checked_parse_mhsp),
+                mock.patch.object(mk, "parse_chsp", side_effect=_checked_parse_chsp),
+            ]
+            if real_parse_meta is not None:
+                patches.append(mock.patch.object(mk, "parse_mongrelkv_page_metadata", side_effect=_checked_parse_meta))
+            for mod in (mk, getattr(mk, "mhsp", None), getattr(mk, "chsp", None), getattr(mk, "hybrid", None)):
+                if mod is None:
+                    continue
+                if hasattr(mod, "dequantize_recurrent_state"):
+                    patches.append(
+                        mock.patch.object(
+                            mod,
+                            "dequantize_recurrent_state",
+                            side_effect=AssertionError("routing must not dequantize recurrent states to FP32"),
+                        )
+                    )
+                if hasattr(mod, "decode_hybrid_kv_tensor"):
+                    patches.append(
+                        mock.patch.object(
+                            mod,
+                            "decode_hybrid_kv_tensor",
+                            side_effect=AssertionError("routing must not decode hybrid KV tensors to FP32"),
+                        )
+                    )
+
+            with patches[0], patches[1]:
+                extra_cm = patches[2:]
+                for p in extra_cm:
+                    p.start()
+                try:
+                    pol = mk_srv.MongrelKVPolicy(
+                        allowed_dirs=(str(allow_dir),),
+                        allow_inline_pages=True,
+                        max_inline_bytes=16 << 20,
+                    )
+                    route_cache = mk_srv.MongrelKVRouteCache.from_policy(pol)
+
+                    # Disk MHSP v1 & v2 routing: zero FP32 decode, exact metadata parity.
+                    for fname in ("q4_v1.mhsp", "q4_v2.mhsp"):
+                        meta = mk_srv.validate_and_prepare_request(
+                            {"mongrel_kv_page_path": fname, "mongrel_kv_tenant": "alice"},
+                            policy=pol, store=None, route_cache=route_cache,
+                            model_arch="qwen4exp", family="qwen4", is_mock=False,
+                        )
+                        self.assertIsNotNone(meta)
+                        self.assertEqual(meta["format"], "mhsp")
+                        if fname == "q4_v2.mhsp":
+                            self.assertEqual(meta["n_tokens"], int(ref_mhsp_v2.envelope.n_pos))
+                            self.assertEqual(
+                                meta["n_layers"],
+                                int(ref_mhsp_v2.header.n_layers) + int(ref_mhsp_v2.header.has_mtp),
+                            )
+
+                    # Inline MHSP v2 routing + PUT page store ingestion: zero FP32 decode.
+                    mhsp_v2_blob = (allow_dir / "q4_v2.mhsp").read_bytes()
+                    meta_inline = mk_srv.validate_and_prepare_request(
+                        {
+                            "mongrel_kv_v2_b64": base64.b64encode(mhsp_v2_blob).decode("ascii"),
+                            "mongrel_kv_tenant": "alice",
+                        },
+                        policy=pol, store=None, route_cache=route_cache,
+                        model_arch="qwen4exp", family="qwen4", is_mock=False,
+                    )
+                    self.assertEqual(meta_inline["format"], "mhsp")
+                    self.assertEqual(meta_inline["n_tokens"], int(ref_mhsp_v2.envelope.n_pos))
+
+                    store = mk_srv.MongrelKVPageStore(max_bytes=16 << 20)
+                    st_code, stored = store.put(tenant_id="alice", handle="v2_zero_deq", blob=mhsp_v2_blob)
+                    self.assertEqual(st_code, 200)
+                    self.assertEqual(stored.page_format, "mhsp")
+                    self.assertEqual(stored.n_tokens, int(ref_mhsp_v2.envelope.n_pos))
+                    self.assertEqual(
+                        stored.n_layers,
+                        int(ref_mhsp_v2.header.n_layers) + int(ref_mhsp_v2.header.has_mtp),
+                    )
+
+                    # CHSP v1 & v2 metadata summary: zero FP32 decode, exact n_layers = n_mamba + n_attn.
+                    chsp_v2_blob = (allow_dir / "c_v2.chsp").read_bytes()
+                    chsp_sum = mk_srv._validate_page_summary(mk, chsp_v2_blob, validate_numeric=True)
+                    self.assertEqual(chsp_sum.page_format, "chsp")
+                    self.assertEqual(chsp_sum.n_tokens, int(ref_chsp_v2.envelope.n_pos))
+                    self.assertEqual(
+                        chsp_sum.n_layers,
+                        int(ref_chsp_v2.header.n_mamba) + int(ref_chsp_v2.header.n_attn),
+                    )
+                    # Corrupt NaN MHSP is still rejected fail-closed at PUT (validate_numeric=True, decode_tensors=False).
+                    nan_mhsp = (conf / "negative/mhsp_nan_f16_kv.mhsp").read_bytes()
+                    with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                        store.put(tenant_id="alice", handle="nan_bad", blob=nan_mhsp)
+                    self.assertEqual(cm.exception.code, "invalid_request")
+                finally:
+                    for p in extra_cm:
+                        p.stop()
+
+            if real_parse_meta is not None:
+                self.assertTrue(any(m == b"MHSP" and not vn for m, vn in meta_calls))
+                self.assertTrue(any(m == b"MHSP" and vn for m, vn in meta_calls))
+                self.assertTrue(any(m == b"CHSP" and vn for m, vn in meta_calls))
+            else:
+                self.assertTrue(any(k == "mhsp" and not dec for k, dec in decode_flags))
+                self.assertTrue(any(k == "chsp" and not dec for k, dec in decode_flags))
+
+    def test_toctou_digest_cache_and_opt_in_immutable_page_cache(self) -> None:
+        import hashlib
+        from unittest import mock
+
+        conf = self._require_conf()
+        mk = mk_srv._import_mongrelkv()
+
+        # Default policy MUST keep immutable_page_cache=False (fail-safe TOCTOU default).
+        default_pol = mk_srv.MongrelKVPolicy()
+        self.assertFalse(default_pol.immutable_page_cache)
+        self.assertNotIn("--mongrel-kv-immutable-page-cache", default_pol.to_engine_args())
+        opt_in_pol = mk_srv.MongrelKVPolicy(allowed_dirs=("/tmp",), immutable_page_cache=True)
+        self.assertIn("--mongrel-kv-immutable-page-cache", opt_in_pol.to_engine_args())
+
+        with tempfile.TemporaryDirectory(prefix="strata_mk_toctou_") as td:
+            allow_dir = Path(td)
+            hmac_key = b"mongrelkv-conformance-bundle-key"
+            bound_sys_prompt = "You are a concise, faithful assistant answering from memory."
+            base_msgs = [{"role": "system", "content": bound_sys_prompt}, {"role": "user", "content": "hi"}]
+            page_dst = allow_dir / "bound_page.mkkv"
+            raw_dst = allow_dir / "bound_page.raw"
+            mf_dst = allow_dir / "bound_page.manifest.json"
+            shutil.copy2(conf / "security/bound_page.mkkv", page_dst)
+            shutil.copy2(conf / "security/bound_page.raw", raw_dst)
+            shutil.copy2(conf / "security/bound_page.manifest.json", mf_dst)
+
+            orig_page = page_dst.read_bytes()
+            orig_raw = raw_dst.read_bytes()
+            orig_crc = mk_srv.zlib.crc32(orig_page) & 0xFFFFFFFF
+            orig_sha = hashlib.sha256(orig_page).hexdigest()
+
+            # 1. Default TOCTOU-safe digest cache (immutable_page_cache=False).
+            pol_safe = mk_srv.MongrelKVPolicy(
+                allowed_dirs=(str(allow_dir),),
+                hmac_key=hmac_key,
+                require_hmac=True,
+                immutable_page_cache=False,
+            )
+            rc_safe = mk_srv.MongrelKVRouteCache.from_policy(pol_safe)
+            first_meta = mk_srv.validate_and_prepare_request(
+                {
+                    "messages": base_msgs,
+                    "mongrel_kv_page_path": "bound_page.mkkv",
+                    "mongrel_kv_tenant": "alice",
+                    "mongrel_kv_crc32": f"{orig_crc:08x}",
+                    "mongrel_kv_sha256": orig_sha,
+                },
+                policy=pol_safe, store=None, route_cache=rc_safe,
+                model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+            )
+            self.assertEqual(rc_safe.stats()["digest_misses"], 1)
+            self.assertEqual(rc_safe.stats()["digest_hits"], 0)
+
+            # Warm hit reuses verified digest summary without re-parsing wire/manifest/HMAC.
+            with mock.patch.object(mk_srv, "_validate_page_summary", side_effect=AssertionError("digest cache must skip re-parse")), \
+                 mock.patch.object(mk_srv, "_parse_strict_json_object", side_effect=AssertionError("digest cache must skip JSON parse")), \
+                 mock.patch.object(mk, "verify_manifest_hmac", side_effect=AssertionError("digest cache must skip HMAC")):
+                second_meta = mk_srv.validate_and_prepare_request(
+                    {
+                        "messages": base_msgs,
+                        "mongrel_kv_page_path": "bound_page.mkkv",
+                        "mongrel_kv_tenant": "alice",
+                        "mongrel_kv_crc32": f"{orig_crc:08x}",
+                        "mongrel_kv_sha256": orig_sha,
+                    },
+                    policy=pol_safe, store=None, route_cache=rc_safe,
+                    model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                )
+                self.assertEqual(second_meta, first_meta)
+                self.assertEqual(rc_safe.stats()["digest_hits"], 1)
+
+                # Per-request CRC32 / SHA-256 / system_prompt mismatch MUST still fail closed on digest cache hit!
+                with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                    mk_srv.validate_and_prepare_request(
+                        {
+                            "messages": base_msgs,
+                            "mongrel_kv_page_path": "bound_page.mkkv",
+                            "mongrel_kv_tenant": "alice",
+                            "mongrel_kv_crc32": orig_crc ^ 1,
+                        },
+                        policy=pol_safe, store=None, route_cache=rc_safe,
+                        model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                    )
+                self.assertEqual(cm.exception.code, "security_violation")
+
+                with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                    mk_srv.validate_and_prepare_request(
+                        {
+                            "messages": [{"role": "system", "content": "EVIL SYSTEM PROMPT"}, {"role": "user", "content": "hi"}],
+                            "mongrel_kv_page_path": "bound_page.mkkv",
+                            "mongrel_kv_tenant": "alice",
+                        },
+                        policy=pol_safe, store=None, route_cache=rc_safe,
+                        model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                    )
+                self.assertEqual(cm.exception.code, "security_violation")
+
+            # In-place same-size + backdated-mtime overwrite MUST immediately miss digest cache & fail closed!
+            st_before = page_dst.stat()
+            tampered = bytearray(orig_page)
+            tampered[-1] ^= 0x01
+            page_dst.write_bytes(bytes(tampered))
+            os.utime(page_dst, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"messages": base_msgs, "mongrel_kv_page_path": "bound_page.mkkv", "mongrel_kv_tenant": "alice"},
+                    policy=pol_safe, store=None, route_cache=rc_safe,
+                    model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+            page_dst.write_bytes(orig_page)
+
+            # Same-size + backdated-mtime overwrite of .raw MUST also miss digest cache & fail closed!
+            st_raw = raw_dst.stat()
+            tampered_raw = bytearray(orig_raw)
+            tampered_raw[0] ^= 0x01
+            raw_dst.write_bytes(bytes(tampered_raw))
+            os.utime(raw_dst, ns=(st_raw.st_atime_ns, st_raw.st_mtime_ns))
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"messages": base_msgs, "mongrel_kv_page_path": "bound_page.mkkv", "mongrel_kv_tenant": "alice"},
+                    policy=pol_safe, store=None, route_cache=rc_safe,
+                    model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+            raw_dst.write_bytes(orig_raw)
+
+            # 2. Opt-in immutable_page_cache=True + tenant isolation + explicit invalidation.
+            pol_imm = mk_srv.MongrelKVPolicy(
+                allowed_dirs=(str(allow_dir),),
+                hmac_key=hmac_key,
+                require_hmac=True,
+                immutable_page_cache=True,
+            )
+            svc, _ = self._make_service(policy=pol_imm, model_arch="muse", family="muse")
+            svc.mongrelkv_route_cache = mk_srv.MongrelKVRouteCache.from_policy(pol_imm)
+            rc_imm = svc.mongrelkv_route_cache
+
+            m_imm1 = mk_srv.validate_and_prepare_request(
+                {"messages": base_msgs, "mongrel_kv_page_path": "bound_page.mkkv", "mongrel_kv_tenant": "alice"},
+                policy=pol_imm, store=None, route_cache=rc_imm,
+                model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+            )
+            self.assertEqual(rc_imm.stats()["immutable_misses"], 1)
+
+            # Warm immutable hit skips confined disk read completely.
+            with mock.patch.object(mk_srv, "_read_confined_single_dir", side_effect=AssertionError("immutable hit must skip disk read")), \
+                 mock.patch.object(mk_srv, "_validate_page_summary", side_effect=AssertionError("immutable hit must skip re-parse")):
+                m_imm2 = mk_srv.validate_and_prepare_request(
+                    {
+                        "messages": base_msgs,
+                        "mongrel_kv_page_path": "bound_page.mkkv",
+                        "mongrel_kv_tenant": "alice",
+                        "mongrel_kv_crc32": f"{orig_crc:08x}",
+                        "mongrel_kv_sha256": orig_sha,
+                    },
+                    policy=pol_imm, store=None, route_cache=rc_imm,
+                    model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                )
+                self.assertEqual(m_imm2, m_imm1)
+                self.assertEqual(rc_imm.stats()["immutable_hits"], 1)
+
+                # Wrong CRC32/SHA-256 MUST still fail closed on immutable hit!
+                with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                    mk_srv.validate_and_prepare_request(
+                        {
+                            "messages": base_msgs,
+                            "mongrel_kv_page_path": "bound_page.mkkv",
+                            "mongrel_kv_tenant": "alice",
+                            "mongrel_kv_sha256": "00" * 32,
+                        },
+                        policy=pol_imm, store=None, route_cache=rc_imm,
+                        model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                    )
+                self.assertEqual(cm.exception.code, "security_violation")
+
+            # Tenant isolation: a different tenant MUST miss alice's immutable entry and get a distinct salt!
+            m_bob = mk_srv.validate_and_prepare_request(
+                {"messages": base_msgs, "mongrel_kv_page_path": "bound_page.mkkv", "mongrel_kv_tenant": "bob"},
+                policy=pol_imm, store=None, route_cache=rc_imm,
+                model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+            )
+            self.assertNotEqual(m_bob["isolation_salt"], m_imm1["isolation_salt"])
+            self.assertEqual(rc_imm.stats()["immutable_misses"], 2)
+
+            # Tamper file on disk, invalidate via Service helper -> next request re-reads disk and fails closed!
+            self.assertEqual(rc_imm.stats()["immutable_entries"], 2)
+            page_dst.write_bytes(bytes(tampered))
+            new_gen = svc.invalidate_mongrelkv_immutable_cache()
+            self.assertGreaterEqual(new_gen, 1)
+            self.assertEqual(rc_imm.stats()["immutable_entries"], 0)
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"messages": base_msgs, "mongrel_kv_page_path": "bound_page.mkkv", "mongrel_kv_tenant": "alice"},
+                    policy=pol_imm, store=None, route_cache=rc_imm,
+                    model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+
+    def test_page_store_b64_cache_memory_accounting_and_eviction(self) -> None:
+        conf = self._require_conf()
+        mkkv_blob = (conf / "positive/mkkv_v2_mixed_l23q8_restq4.mkkv").read_bytes()
+        raw_len = len(mkkv_blob)
+        b64_len = len(base64.b64encode(mkkv_blob))
+
+        # Budget fits 2 raw pages + 1 cached base64 string (NOT 2 raw + 2 b64, and NOT 3 raw + 1 b64).
+        budget = 2 * raw_len + b64_len + 16
+        store = mk_srv.MongrelKVPageStore(max_bytes=budget)
+
+        _, s1 = store.put(tenant_id="alice", handle="h1", blob=mkkv_blob)
+        _, s2 = store.put(tenant_id="alice", handle="h2", blob=mkkv_blob)
+        self.assertEqual(store.raw_bytes, 2 * raw_len)
+        self.assertEqual(store.b64_cache_bytes, 0)
+        self.assertEqual(store.cur_bytes, 2 * raw_len)
+
+        # Caching b64 for h1 accounts b64 bytes inside cur_bytes.
+        b1 = store.get_b64("alice", s1)
+        self.assertEqual(len(b1), b64_len)
+        self.assertEqual(store.b64_cache_bytes, b64_len)
+        self.assertEqual(store.cur_bytes, 2 * raw_len + b64_len)
+        self.assertLessEqual(store.cur_bytes, store.max_bytes)
+
+        # Requesting b64 for h2 evicts h1 from _b64_cache (keeping BOTH StoredPages!) and stays within max_bytes.
+        b2 = store.get_b64("alice", s2)
+        self.assertEqual(b2, b1)
+        self.assertNotIn(("alice", "h1"), store._b64_cache)
+        self.assertIn(("alice", "h2"), store._b64_cache)
+        self.assertEqual(store.b64_cache_bytes, b64_len)
+        self.assertEqual(store.cur_bytes, 2 * raw_len + b64_len)
+        self.assertLessEqual(store.cur_bytes, store.max_bytes)
+        self.assertIsNotNone(store.get("alice", "h1"))
+        self.assertIsNotNone(store.get("alice", "h2"))
+
+        # put() for h3 reclaims _b64_cache space instead of falsely returning 507 when raw_bytes fits!
+        _, s3 = store.put(tenant_id="alice", handle="h3", blob=mkkv_blob)
+        self.assertEqual(store.raw_bytes, 3 * raw_len)
+        self.assertEqual(store.b64_cache_bytes, 0)
+        self.assertEqual(store.cur_bytes, 3 * raw_len)
+        self.assertLessEqual(store.cur_bytes, store.max_bytes)
+
+        # Now remaining budget < b64_len: get_b64 still succeeds uncached without breaching max_bytes!
+        b3 = store.get_b64("alice", s3)
+        self.assertEqual(b3, b1)
+        self.assertEqual(store.b64_cache_bytes, 0)
+        self.assertEqual(store.cur_bytes, 3 * raw_len)
+        self.assertLessEqual(store.cur_bytes, store.max_bytes)
+
+        # Re-free room via erase(), cache b64 on h2, then erase() h2 and verify BOTH raw and b64 bytes go to 0.
+        self.assertTrue(store.erase("alice", "h1"))
+        self.assertTrue(store.erase("alice", "h3"))
+        _ = store.get_b64("alice", s2)
+        self.assertEqual(store.b64_cache_bytes, b64_len)
+        self.assertEqual(store.cur_bytes, raw_len + b64_len)
+        self.assertTrue(store.erase("alice", "h2"))
+        self.assertEqual(store.raw_bytes, 0)
+        self.assertEqual(store.b64_cache_bytes, 0)
+        self.assertEqual(store.cur_bytes, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

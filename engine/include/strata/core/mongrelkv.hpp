@@ -11,7 +11,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::glimmer {
@@ -63,6 +68,13 @@ struct MongrelKvPolicy {
     std::string expected_model_fingerprint;      // 64-hex
     std::string expected_tokenizer_fingerprint;  // 64-hex
     std::string expected_adapter_fingerprint;    // 64-hex
+
+    // Wave 2 caching knobs (immutable_page_cache defaults false for TOCTOU safety on mutable dirs).
+    bool immutable_page_cache = false;
+    size_t hydrated_cache_max_bytes = 256u * 1024u * 1024u;
+    size_t hydrated_cache_max_entries = 16u;
+    size_t gpu_cache_max_bytes = 256u * 1024u * 1024u;
+    size_t gpu_cache_max_entries = 8u;
 
     bool enabled() const noexcept {
         return !allowed_dirs.empty() || allow_inline_pages;
@@ -116,6 +128,17 @@ MongrelKvStatus mongrelkv_read_hmac_key_file(const std::string& path,
 // Base64 decoder for `--serve` GEN `mongrel_kv_b64=...` payloads (bounded before allocation).
 bool mongrelkv_base64_decode(const std::string& b64, size_t max_bytes,
                              std::vector<uint8_t>& out, std::string& err);
+
+// Strict ASCII hex parser for IEEE CRC32 (1..8 hex digits with optional 0x/0X prefix).
+// Rejects empty strings, whitespace, signs (+/-), octal prefixes, >8 hex digits, trailing garbage, and non-hex chars.
+bool mongrelkv_parse_crc32_hex(std::string_view text, uint32_t& out) noexcept;
+
+// Eagerly warm up MongrelKV CPU ISA dispatch (CRC32/SHA-256 fast paths) at engine startup.
+// Strata has no NVRTC/HIPRTC runtime-compiled MongrelKV kernels; CUDA/HIP kernels are AOT-compiled.
+void mongrelkv_warmup() noexcept;
+
+// Deterministic SHA-256 of security-relevant policy fields (never leaks raw HMAC key).
+std::string mongrelkv_policy_digest(const MongrelKvPolicy& policy);
 
 // Fast hardware-accelerated IEEE 802.3 CRC32 (reflected polynomial 0xEDB88320;
 // runtime-dispatched x86_64 PCLMULQDQ / ARM64 HW CRC32 / slicing-by-8 fallback).
@@ -329,5 +352,206 @@ MongrelKvStatus mongrelkv_saved_conversation_to_mhsp(const SavedConversation& co
                                                      const std::vector<float>& last_h_nextn,
                                                      std::vector<uint8_t>& out_mhsp,
                                                      std::string& err);
+
+// ---- Bounded C++ Disk-Verified + Hydrated SavedConversation LRU Cache (I6/I7) ----
+
+struct MongrelKvVerifiedMeta {
+    MongrelKvFormat format = MongrelKvFormat::Unknown;
+    std::string sha256_hex;
+    uint32_t crc32 = 0;
+    std::string observed_system_prompt_sha256;
+    std::string observed_vo_basis_sha256;
+    bool has_observed_oscar_rv_folded = false;
+    bool observed_oscar_rv_folded = false;
+    bool has_captured_token_origin = false;
+    uint32_t captured_token_origin = 0;
+    std::string isolation_salt;
+    uint64_t isolation_tag = 0;
+};
+
+struct MongrelKvCacheStats {
+    uint64_t disk_digest_hits = 0;
+    uint64_t disk_digest_misses = 0;
+    uint64_t immutable_path_hits = 0;
+    uint64_t immutable_path_misses = 0;
+    uint64_t hydrated_hits = 0;
+    uint64_t hydrated_misses = 0;
+    uint64_t evictions = 0;
+    size_t hydrated_entries = 0;
+    size_t hydrated_bytes = 0;
+    size_t disk_digest_entries = 0;
+    size_t immutable_path_entries = 0;
+    uint64_t immutable_generation = 0;
+};
+
+// Thread-safe bounded LRU cache for verified disk metadata (TOCTOU-safe digest-keyed by default,
+// plus opt-in immutable path caching when `policy.immutable_page_cache == true`) and hydrated
+// immutable `SavedConversation` snapshots.
+class MongrelKvHydratedCache {
+public:
+    explicit MongrelKvHydratedCache(size_t max_hydrated_bytes = 256u * 1024u * 1024u,
+                                    size_t max_hydrated_entries = 16u,
+                                    size_t max_meta_entries = 512u);
+
+    // Load, verify, and hydrate an MHSP page (or fail closed for MKKV/CHSP/security violations)
+    // using bounded TOCTOU-safe digest caching, opt-in immutable path caching, and hydrated
+    // `SavedConversation` reuse. Returns an immutable shared_ptr (zero cross-request aliasing).
+    MongrelKvStatus hydrate_mhsp_cached(const MongrelKvPolicy& policy,
+                                        const MongrelKvLoadRequest& req,
+                                        const strata::bridge::HybridGeometry& geom,
+                                        const Qwen4MhspOptions& opts,
+                                        std::shared_ptr<const SavedConversation>& out_conv,
+                                        MongrelKvVerifiedMeta& out_verified,
+                                        Qwen4MhspHydrationMeta& out_meta,
+                                        std::string& err);
+
+    // Atomically bump generation and purge opt-in immutable path entries.
+    uint64_t invalidate_immutable_path_cache();
+
+    // Atomically bump generation and purge all metadata and hydrated entries.
+    uint64_t invalidate();
+
+    MongrelKvCacheStats stats() const;
+    size_t hydrated_bytes() const;
+    size_t hydrated_entries() const;
+
+private:
+    struct HydratedEntry {
+        std::string key;
+        std::shared_ptr<const SavedConversation> conv;
+        Qwen4MhspHydrationMeta meta;
+        size_t bytes = 0;
+    };
+    struct MetaEntry {
+        std::string key;
+        MongrelKvVerifiedMeta meta;
+    };
+
+    bool lookup_hydrated_locked(const std::string& key,
+                                std::shared_ptr<const SavedConversation>& out_conv,
+                                Qwen4MhspHydrationMeta& out_meta);
+    void insert_hydrated_locked(const std::string& key,
+                                std::shared_ptr<const SavedConversation> conv,
+                                const Qwen4MhspHydrationMeta& meta);
+    bool lookup_meta_locked(std::list<MetaEntry>& lru,
+                            std::unordered_map<std::string, std::list<MetaEntry>::iterator>& idx,
+                            const std::string& key,
+                            MongrelKvVerifiedMeta& out_meta);
+    void insert_meta_locked(std::list<MetaEntry>& lru,
+                            std::unordered_map<std::string, std::list<MetaEntry>::iterator>& idx,
+                            const std::string& key,
+                            const MongrelKvVerifiedMeta& meta);
+
+    size_t max_hydrated_bytes_ = 0;
+    size_t max_hydrated_entries_ = 0;
+    size_t max_meta_entries_ = 512u;
+
+    mutable std::mutex mu_;
+    std::list<HydratedEntry> hydrated_lru_;
+    std::unordered_map<std::string, std::list<HydratedEntry>::iterator> hydrated_idx_;
+    size_t hydrated_bytes_ = 0;
+
+    std::list<MetaEntry> disk_digest_lru_;
+    std::unordered_map<std::string, std::list<MetaEntry>::iterator> disk_digest_idx_;
+
+    std::list<MetaEntry> immutable_path_lru_;
+    std::unordered_map<std::string, std::list<MetaEntry>::iterator> immutable_path_idx_;
+
+    uint64_t immutable_generation_ = 0;
+    uint64_t disk_digest_hits_ = 0;
+    uint64_t disk_digest_misses_ = 0;
+    uint64_t immutable_path_hits_ = 0;
+    uint64_t immutable_path_misses_ = 0;
+    uint64_t hydrated_hits_ = 0;
+    uint64_t hydrated_misses_ = 0;
+    uint64_t evictions_ = 0;
+};
+
+// ---- Bounded GPU Hydrated Buffer Cache (device-ops abstracted; zero CUDA header dependency) ----
+
+struct MongrelKvDeviceOps {
+    void* (*alloc_fn)(size_t bytes, void* user) = nullptr;
+    void (*free_fn)(void* ptr, size_t bytes, void* user) noexcept = nullptr;
+    bool (*copy_d2d_fn)(void* dst, const void* src, size_t bytes, void* user) = nullptr;
+    size_t (*free_mem_fn)(void* user) = nullptr;  // Optional headroom query (0 = unknown)
+    void* user = nullptr;
+};
+
+struct MongrelKvGpuBufferSpan {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+};
+
+struct MongrelKvGpuCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t captures = 0;
+    uint64_t evictions = 0;
+    uint64_t skipped_budget = 0;
+    size_t entries = 0;
+    size_t bytes = 0;
+};
+
+// Bounded LRU cache packing each hydrated MHSP snapshot's GPU buffers into a single contiguous
+// read-only device slab for fast D2D restore on repeated requests.
+class MongrelKvGpuHydratedCache {
+public:
+    explicit MongrelKvGpuHydratedCache(MongrelKvDeviceOps ops = {},
+                                       size_t max_bytes = 256u * 1024u * 1024u,
+                                       size_t max_entries = 8u,
+                                       size_t min_free_headroom_bytes = 512u * 1024u * 1024u);
+    ~MongrelKvGpuHydratedCache();
+
+    MongrelKvGpuHydratedCache(const MongrelKvGpuHydratedCache&) = delete;
+    MongrelKvGpuHydratedCache& operator=(const MongrelKvGpuHydratedCache&) = delete;
+
+    bool enabled() const noexcept {
+        return ops_.alloc_fn != nullptr && ops_.free_fn != nullptr && ops_.copy_d2d_fn != nullptr &&
+               max_bytes_ > 0u && max_entries_ > 0u;
+    }
+
+    // Two-phase lookup & D2D restore: validates all target span sizes BEFORE issuing any copy.
+    bool lookup_and_restore(const std::string& key,
+                            const std::vector<MongrelKvGpuBufferSpan>& target_spans,
+                            std::vector<int32_t>& out_ids,
+                            std::string& err);
+
+    // Pack source GPU spans into one contiguous device slab under VRAM budget & headroom guards.
+    bool capture(const std::string& key,
+                 const std::vector<MongrelKvGpuBufferSpan>& source_spans,
+                 const std::vector<int32_t>& ids,
+                 std::string& err);
+
+    void clear();
+    void invalidate() { clear(); }
+    MongrelKvGpuCacheStats stats() const;
+
+private:
+    struct GpuEntry {
+        std::string key;
+        void* device_slab = nullptr;
+        size_t slab_bytes = 0;
+        std::vector<size_t> span_offsets;
+        std::vector<size_t> span_sizes;
+        std::vector<int32_t> ids;
+    };
+
+    void evict_oldest_locked();
+
+    MongrelKvDeviceOps ops_{};
+    size_t max_bytes_ = 0;
+    size_t max_entries_ = 0;
+    size_t min_free_headroom_bytes_ = 0;
+
+    mutable std::mutex mu_;
+    std::list<GpuEntry> lru_;
+    std::unordered_map<std::string, std::list<GpuEntry>::iterator> idx_;
+    size_t cur_bytes_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    uint64_t captures_ = 0;
+    uint64_t evictions_ = 0;
+    uint64_t skipped_budget_ = 0;
+};
 
 }  // namespace strata::core

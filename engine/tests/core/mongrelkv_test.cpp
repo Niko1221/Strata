@@ -2105,6 +2105,401 @@ void test_gemma4_30l_60l_e2b_generic_global_and_fail_closed(const fs::path& conf
     ++g_passed;
 }
 
+// ---- Group 11: Wave 2 regressions (strict CRC32 hex, warmup, C++ hydrated & GPU D2D caches) ----
+
+void test_wave2_crc32_hex_warmup_and_hydrated_gpu_caches(const fs::path& conf) {
+    // 1. Strict CRC32 hex parser (I3): accepts exact 1..8 hex digits (optional 0x/0X), rejects trailing garbage/signs/spaces/overflow.
+    {
+        uint32_t v = 0x12345678u;
+        T_CHECK(mongrelkv_parse_crc32_hex("0", v) && v == 0u);
+        T_CHECK(mongrelkv_parse_crc32_hex("deadbeef", v) && v == 0xDEADBEEFu);
+        T_CHECK(mongrelkv_parse_crc32_hex("DEADBEEF", v) && v == 0xDEADBEEFu);
+        T_CHECK(mongrelkv_parse_crc32_hex("0xdeadbeef", v) && v == 0xDEADBEEFu);
+        T_CHECK(mongrelkv_parse_crc32_hex("0X00000001", v) && v == 1u);
+        T_CHECK(mongrelkv_parse_crc32_hex("1a2b", v) && v == 0x1A2Bu);
+
+        const std::string_view bad_cases[] = {
+            "",
+            "0x",
+            "0X",
+            " 1234",
+            "1234 ",
+            "+1234",
+            "-1",
+            "deadbeef!",
+            "deadbeef0",
+            "0x123456789",
+            "1234g",
+            "0x1234z",
+            "1234\n",
+            std::string_view("1234\0", 5),
+        };
+        for (const std::string_view bad : bad_cases) {
+            uint32_t out = 0xA5A5A5A5u;
+            T_CHECK_MSG(!mongrelkv_parse_crc32_hex(bad, out),
+                        "expected strict hex rejection for: " + std::string(bad));
+        }
+    }
+
+    // 2. Warmup idempotency & post-warmup digest parity (Issue 11).
+    {
+        mongrelkv_warmup();
+        mongrelkv_warmup();
+        const uint8_t check[9] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+        T_CHECK(mongrelkv_crc32(check, 9) == 0xCBF43926u);
+        uint8_t d[32]{};
+        mongrelkv_sha256(check, 9, d);
+        uint8_t ref[32]{};
+        mk_sha256(check, 9, ref);
+        T_CHECK(std::memcmp(d, ref, 32) == 0);
+    }
+
+    // 3. C++ MongrelKvHydratedCache: TOCTOU-safe digest cache, hydrated SavedConversation LRU,
+    //    opt-in immutable_page_cache + invalidation, and bounded eviction (I6/I7).
+    {
+        const auto mhsp = read_raw_file(conf / "positive/mhsp_v2_int8_g32.mhsp");
+        T_CHECK(!mhsp.empty());
+
+        mk_mhsp_page_t mp{};
+        T_CHECK(mk_mhsp_decode(mhsp.data(), mhsp.size(), &mp) == MK_OK);
+        strata::bridge::HybridGeometry geom{};
+        geom.n_layers = mp.header.n_layers;
+        geom.n_gdn = mp.header.n_gdn;
+        geom.n_qsa = mp.header.n_qsa;
+        geom.qsa_interval = mp.header.n_qsa > 0 ? (mp.header.n_layers / mp.header.n_qsa) : 4u;
+        geom.gdn_hk = mp.header.gdn_nk;
+        geom.gdn_hv = mp.header.gdn_nv;
+        geom.gdn_dk = mp.header.gdn_dk;
+        geom.gdn_dv = mp.header.gdn_dv;
+        geom.conv_channels = 2u * mp.header.gdn_nk * mp.header.gdn_dk + mp.header.gdn_nv * mp.header.gdn_dv;
+        geom.conv_hist = mp.header.gdn_dconv - 1u;
+        geom.qsa_kv_heads = mp.header.n_kv_heads;
+        geom.qsa_head_dim = mp.header.head_dim;
+        geom.idx_dim = mp.header.idx_hd;
+        geom.idx_block = mp.header.idx_kpool;
+        geom.d_embed = mp.header.hidden;
+        geom.ple_hist = mp.header.ple_index > 0u ? (mp.ple_conv_len / (mp.header.hc * mp.header.hidden)) : 0u;
+        geom.vocab = mp.header.vocab;
+
+        Qwen4MhspOptions opts;
+        opts.ple_hc_dim = mp.header.hc * mp.header.hidden;
+        opts.ple_conv_k = mp.header.ple_conv_k;
+        opts.ple_ngram = mp.header.ple_ngram;
+        opts.expect_ple_state = mp.header.ple_index > 0u;
+        opts.has_mtp = mp.header.has_mtp != 0u;
+        opts.verify_prefix_token_sha256 = true;
+        opts.kv_page_size = 4;
+        opts.target_kv_format = 0;
+
+        char m_hex[65], t_hex[65], a_hex[65], p_hex[65];
+        mk_hex_encode(mp.envelope.model_fingerprint, MK_SHA256_BYTES, m_hex);
+        mk_hex_encode(mp.envelope.tokenizer_fingerprint, MK_SHA256_BYTES, t_hex);
+        mk_hex_encode(mp.envelope.adapter_fingerprint, MK_SHA256_BYTES, a_hex);
+        mk_hex_encode(mp.envelope.prefix_token_sha256, MK_SHA256_BYTES, p_hex);
+        const uint32_t n_pos = mp.envelope.n_pos;
+        const uint32_t tmax = mp.envelope.tmax;
+        mk_mhsp_page_free(&mp);
+
+        DirGuard dg{make_temp_dir("mk_hyd_cache")};
+        T_CHECK(!dg.dir.empty());
+        const fs::path page_p = dg.dir / "cached.mhsp";
+        const fs::path raw_p = dg.dir / "cached.raw";
+        const fs::path mf_p = dg.dir / "cached.manifest.json";
+
+        const std::string raw_txt = "mhsp hydrated cache provenance bytes";
+        uint8_t raw_sha[32]{}, comb_sha[32]{};
+        mongrelkv_sha256(reinterpret_cast<const uint8_t*>(raw_txt.data()), raw_txt.size(), raw_sha);
+        mk_combined_page_checksum(reinterpret_cast<const uint8_t*>(raw_txt.data()), raw_txt.size(),
+                                  mhsp.data(), mhsp.size(), comb_sha);
+        char raw_hex[65], comb_hex[65];
+        mk_hex_encode(raw_sha, 32, raw_hex);
+        mk_hex_encode(comb_sha, 32, comb_hex);
+
+        const std::string mf =
+            std::string("{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,") +
+            "\"principal_scope\":[1,1],\"policy_generation\":1,\"transaction_generation\":1," +
+            "\"valid_from_ts\":0,\"valid_to_ts\":0," +
+            "\"content_hash\":\"" + raw_hex + "\"," +
+            "\"source_byte_ranges\":[],\"tokenizer_fingerprint\":\"" + t_hex + "\"," +
+            "\"token_ids\":[],\"byte_token_map\":[],\"embedder_fingerprint\":\"\"," +
+            "\"representation_kind\":\"qwen4_hybrid_state\"," +
+            "\"model_fingerprint\":\"" + m_hex + "\"," +
+            "\"adapter_fingerprint\":\"" + a_hex + "\"," +
+            "\"layer_set\":[],\"shape\":[],\"dtype\":\"fp32\",\"quantization\":\"none\"," +
+            "\"position_contract\":\"prefix_only\",\"payload_reference\":\"cached.mhsp\"," +
+            "\"checksum\":\"" + comb_hex + "\"," +
+            "\"manifest_schema\":1,\"prefix_token_sha256\":\"" + p_hex + "\"," +
+            "\"n_pos\":" + std::to_string(n_pos) +
+            ",\"tmax\":" + std::to_string(tmax) +
+            ",\"enable_thinking\":false,\"family\":\"qwen4\"}";
+
+        T_CHECK(write_raw_file(page_p, mhsp.data(), mhsp.size()));
+        T_CHECK(write_raw_file(raw_p, raw_txt.data(), raw_txt.size()));
+        T_CHECK(write_raw_file(mf_p, mf.data(), mf.size()));
+
+        const uint32_t expected_crc = mongrelkv_crc32(mhsp.data(), mhsp.size());
+        uint8_t page_sha[32]{};
+        mongrelkv_sha256(mhsp.data(), mhsp.size(), page_sha);
+        char page_sha_hex[65];
+        mk_hex_encode(page_sha, 32, page_sha_hex);
+
+        MongrelKvPolicy pol;
+        T_CHECK(!pol.immutable_page_cache);  // fail-safe default MUST be false!
+        pol.allowed_dirs = {dg.dir.string()};
+
+        MongrelKvHydratedCache hcache(64u << 20, 8u);
+        MongrelKvLoadRequest req;
+        req.page_path = "cached.mhsp";
+        req.tenant_id = "alice";
+        req.check_crc32 = true;
+        req.expected_crc32 = expected_crc;
+        req.expected_sha256 = page_sha_hex;
+
+        std::shared_ptr<const SavedConversation> c1, c2, c_bob;
+        MongrelKvVerifiedMeta v1, v2, v_bob;
+        Qwen4MhspHydrationMeta m1, m2, m_bob;
+        std::string err;
+
+        T_CHECK_MSG(hcache.hydrate_mhsp_cached(pol, req, geom, opts, c1, v1, m1, err) == MongrelKvStatus::Ok, err);
+        T_CHECK(c1 != nullptr && c1->mongrel_kv_isolated);
+        T_CHECK(c1->cache_salt.rfind("mongrelkv:", 0) == 0);
+        {
+            const auto st = hcache.stats();
+            T_CHECK(st.disk_digest_misses == 1u && st.disk_digest_hits == 0u);
+            T_CHECK(st.hydrated_misses == 1u && st.hydrated_hits == 0u);
+            T_CHECK(st.hydrated_entries == 1u && st.hydrated_bytes > 0u);
+        }
+
+        // Second call: hits BOTH TOCTOU disk-digest cache AND hydrated SavedConversation cache (exact same shared_ptr!).
+        T_CHECK_MSG(hcache.hydrate_mhsp_cached(pol, req, geom, opts, c2, v2, m2, err) == MongrelKvStatus::Ok, err);
+        T_CHECK(c2.get() == c1.get());
+        {
+            const auto st = hcache.stats();
+            T_CHECK(st.disk_digest_hits == 1u && st.hydrated_hits == 1u);
+            T_CHECK(st.immutable_path_hits == 0u);
+        }
+
+        // Per-request CRC32 / SHA-256 mismatch MUST still fail closed on warm cache!
+        {
+            MongrelKvLoadRequest bad_crc = req;
+            bad_crc.expected_crc32 = expected_crc ^ 1u;
+            std::shared_ptr<const SavedConversation> ignored;
+            T_CHECK(hcache.hydrate_mhsp_cached(pol, bad_crc, geom, opts, ignored, v2, m2, err) ==
+                    MongrelKvStatus::SecurityViolation);
+
+            MongrelKvLoadRequest bad_sha = req;
+            bad_sha.expected_sha256 = std::string(64, '0');
+            T_CHECK(hcache.hydrate_mhsp_cached(pol, bad_sha, geom, opts, ignored, v2, m2, err) ==
+                    MongrelKvStatus::SecurityViolation);
+        }
+
+        // Tenant isolation: different tenant gets distinct hydrated entry and distinct cache_salt!
+        {
+            MongrelKvLoadRequest req_bob = req;
+            req_bob.tenant_id = "bob";
+            T_CHECK_MSG(hcache.hydrate_mhsp_cached(pol, req_bob, geom, opts, c_bob, v_bob, m_bob, err) ==
+                            MongrelKvStatus::Ok,
+                        err);
+            T_CHECK(c_bob != nullptr && c_bob.get() != c1.get());
+            T_CHECK(c_bob->cache_salt != c1->cache_salt);
+            T_CHECK(hcache.stats().disk_digest_hits == 2u);
+            T_CHECK(hcache.stats().hydrated_misses == 2u);
+        }
+
+        // TOCTOU in-place same-size + backdated-mtime overwrite of .mhsp MUST miss digest cache & fail closed!
+        {
+            const auto mtime_before = fs::last_write_time(page_p);
+            std::vector<uint8_t> tampered = mhsp;
+            tampered.back() ^= 0xFFu;
+            T_CHECK(write_raw_file(page_p, tampered.data(), tampered.size()));
+            fs::last_write_time(page_p, mtime_before);
+
+            MongrelKvLoadRequest req_no_pin;
+            req_no_pin.page_path = "cached.mhsp";
+            req_no_pin.tenant_id = "alice";
+            std::shared_ptr<const SavedConversation> ignored;
+            T_CHECK(hcache.hydrate_mhsp_cached(pol, req_no_pin, geom, opts, ignored, v2, m2, err) ==
+                    MongrelKvStatus::SecurityViolation);
+
+            T_CHECK(write_raw_file(page_p, mhsp.data(), mhsp.size()));
+        }
+
+        // Opt-in immutable_page_cache=true: hits without touching disk, enforces pins, and respects invalidation!
+        {
+            MongrelKvPolicy pol_imm = pol;
+            pol_imm.immutable_page_cache = true;
+            std::shared_ptr<const SavedConversation> ci1, ci2;
+            T_CHECK_MSG(hcache.hydrate_mhsp_cached(pol_imm, req, geom, opts, ci1, v1, m1, err) == MongrelKvStatus::Ok,
+                        err);
+            const uint64_t imm_misses_before = hcache.stats().immutable_path_misses;
+            T_CHECK(imm_misses_before >= 1u);
+
+            // Tamper on disk WITHOUT invalidation -> immutable cache hit still serves verified snapshot.
+            std::vector<uint8_t> tampered = mhsp;
+            tampered.back() ^= 0xFFu;
+            T_CHECK(write_raw_file(page_p, tampered.data(), tampered.size()));
+
+            T_CHECK_MSG(hcache.hydrate_mhsp_cached(pol_imm, req, geom, opts, ci2, v2, m2, err) == MongrelKvStatus::Ok,
+                        err);
+            T_CHECK(ci2.get() == ci1.get());
+            T_CHECK(hcache.stats().immutable_path_hits >= 1u);
+
+            // Wrong CRC32 pin STILL fails closed even on immutable cache hit!
+            MongrelKvLoadRequest bad_crc = req;
+            bad_crc.expected_crc32 = expected_crc ^ 1u;
+            std::shared_ptr<const SavedConversation> ignored;
+            T_CHECK(hcache.hydrate_mhsp_cached(pol_imm, bad_crc, geom, opts, ignored, v2, m2, err) ==
+                    MongrelKvStatus::SecurityViolation);
+
+            // Explicit invalidation forces disk re-read and immediately catches the tampered file!
+            const size_t dropped = hcache.invalidate_immutable_path_cache();
+            T_CHECK(dropped >= 1u);
+            MongrelKvLoadRequest req_no_pin;
+            req_no_pin.page_path = "cached.mhsp";
+            req_no_pin.tenant_id = "alice";
+            T_CHECK(hcache.hydrate_mhsp_cached(pol_imm, req_no_pin, geom, opts, ignored, v2, m2, err) ==
+                    MongrelKvStatus::SecurityViolation);
+
+            T_CHECK(write_raw_file(page_p, mhsp.data(), mhsp.size()));
+        }
+
+        // Bounded LRU eviction: cap max_hydrated_entries = 1 -> second tenant evicts first cleanly!
+        {
+            MongrelKvHydratedCache tiny_cache(64u << 20, /*max_hydrated_entries=*/1u);
+            std::shared_ptr<const SavedConversation> t1, t2;
+            MongrelKvLoadRequest ra = req, rb = req;
+            ra.tenant_id = "t1";
+            rb.tenant_id = "t2";
+            T_CHECK_MSG(tiny_cache.hydrate_mhsp_cached(pol, ra, geom, opts, t1, v1, m1, err) == MongrelKvStatus::Ok, err);
+            T_CHECK_MSG(tiny_cache.hydrate_mhsp_cached(pol, rb, geom, opts, t2, v2, m2, err) == MongrelKvStatus::Ok, err);
+            const auto st = tiny_cache.stats();
+            T_CHECK(st.hydrated_entries == 1u);
+            T_CHECK(st.evictions >= 1u);
+        }
+    }
+
+    // 4. C++ MongrelKvGpuHydratedCache (I7): slab packing, bit-exact multi-span restore, two-phase fail-closed
+    //    validation, headroom guard, copy-failure zero-leak rollback, and true LRU eviction!
+    {
+        struct MockGpuState {
+            size_t live_allocs = 0;
+            size_t total_allocs = 0;
+            size_t total_frees = 0;
+            size_t copy_calls = 0;
+            size_t fail_on_copy = 0;  // 1-indexed copy call to fail (0 = never fail)
+            size_t simulated_free_mem = 1024u << 20;
+        } mock_state;
+
+        MongrelKvDeviceOps ops{};
+        ops.user = &mock_state;
+        ops.alloc_fn = [](size_t bytes, void* user) -> void* {
+            auto* st = static_cast<MockGpuState*>(user);
+            void* p = std::malloc(bytes);
+            if (p != nullptr) {
+                ++st->live_allocs;
+                ++st->total_allocs;
+            }
+            return p;
+        };
+        ops.free_fn = [](void* ptr, size_t, void* user) noexcept {
+            auto* st = static_cast<MockGpuState*>(user);
+            if (ptr != nullptr) {
+                std::free(ptr);
+                --st->live_allocs;
+                ++st->total_frees;
+            }
+        };
+        ops.copy_d2d_fn = [](void* dst, const void* src, size_t bytes, void* user) -> bool {
+            auto* st = static_cast<MockGpuState*>(user);
+            ++st->copy_calls;
+            if (st->fail_on_copy != 0u && st->copy_calls == st->fail_on_copy) return false;
+            std::memcpy(dst, src, bytes);
+            return true;
+        };
+        ops.free_mem_fn = [](void* user) -> size_t {
+            return static_cast<MockGpuState*>(user)->simulated_free_mem;
+        };
+
+        {
+            MongrelKvGpuHydratedCache gcache(ops, /*max_bytes=*/64u << 20, /*max_entries=*/2u, /*min_headroom=*/1u << 20);
+            T_CHECK(gcache.enabled());
+
+            // Capture multi-span snapshot with awkward non-256-aligned sizes (17 B, 1025 B, 4096 B).
+            std::vector<uint8_t> s1(17u), s2(1025u), s3(4096u);
+            for (size_t i = 0; i < s1.size(); ++i) s1[i] = static_cast<uint8_t>(i * 7u + 3u);
+            for (size_t i = 0; i < s2.size(); ++i) s2[i] = static_cast<uint8_t>(i * 13u + 11u);
+            for (size_t i = 0; i < s3.size(); ++i) s3[i] = static_cast<uint8_t>(i * 29u + 5u);
+            const std::vector<int32_t> ids1 = {10, 20, 30, 40};
+            std::vector<MongrelKvGpuBufferSpan> src1 = {
+                {s1.data(), s1.size()},
+                {s2.data(), s2.size()},
+                {s3.data(), s3.size()},
+            };
+            std::string err;
+            T_CHECK_MSG(gcache.capture("k1", src1, ids1, err), err);
+            T_CHECK(mock_state.live_allocs == 1u);
+
+            // Restore into fresh buffers -> bit-exact parity + ids match!
+            std::vector<uint8_t> d1(17u, 0xCCu), d2(1025u, 0xCCu), d3(4096u, 0xCCu);
+            std::vector<MongrelKvGpuBufferSpan> dst1 = {
+                {d1.data(), d1.size()},
+                {d2.data(), d2.size()},
+                {d3.data(), d3.size()},
+            };
+            std::vector<int32_t> got_ids;
+            T_CHECK_MSG(gcache.lookup_and_restore("k1", dst1, got_ids, err), err);
+            T_CHECK(d1 == s1 && d2 == s2 && d3 == s3);
+            T_CHECK(got_ids == ids1);
+            T_CHECK(gcache.stats().hits == 1u && gcache.stats().entries == 1u);
+
+            // Two-phase validation: mismatched span size rejects BEFORE copying a single byte!
+            std::vector<uint8_t> guard1(17u, 0xAAu), guard2(1024u, 0xAAu), guard3(4096u, 0xAAu);
+            std::vector<MongrelKvGpuBufferSpan> bad_dst = {
+                {guard1.data(), guard1.size()},
+                {guard2.data(), guard2.size()},  // 1024 != 1025
+                {guard3.data(), guard3.size()},
+            };
+            const size_t copies_before = mock_state.copy_calls;
+            T_CHECK(!gcache.lookup_and_restore("k1", bad_dst, got_ids, err));
+            T_CHECK(mock_state.copy_calls == copies_before);
+            T_CHECK(guard1 == std::vector<uint8_t>(17u, 0xAAu));
+
+            // Copy failure mid-capture frees slab cleanly (zero leak!).
+            mock_state.fail_on_copy = mock_state.copy_calls + 2u;  // fail on 2nd span copy
+            T_CHECK(!gcache.capture("k_fail", src1, ids1, err));
+            T_CHECK(mock_state.live_allocs == 1u);
+            mock_state.fail_on_copy = 0u;
+
+            // VRAM headroom guard rejects capture cleanly and increments skipped_budget.
+            mock_state.simulated_free_mem = 512u << 10;  // < 1 MiB min_headroom
+            T_CHECK(!gcache.capture("k_headroom", src1, ids1, err));
+            T_CHECK(gcache.stats().skipped_budget >= 1u);
+            T_CHECK(mock_state.live_allocs == 1u);
+            mock_state.simulated_free_mem = 1024u << 20;
+
+            // True LRU eviction with max_entries = 2:
+            // Capture k2 -> [k2(MRU), k1(LRU)]; lookup k1 -> [k1(MRU), k2(LRU)]; capture k3 -> evicts k2!
+            std::vector<uint8_t> s2_a(32u, 0x22u), s3_a(32u, 0x33u);
+            T_CHECK(gcache.capture("k2", {{s2_a.data(), s2_a.size()}}, {2}, err));
+            T_CHECK(gcache.lookup_and_restore("k1", dst1, got_ids, err));
+            T_CHECK(gcache.capture("k3", {{s3_a.data(), s3_a.size()}}, {3}, err));
+            T_CHECK(gcache.stats().entries == 2u);
+            T_CHECK(gcache.stats().evictions == 1u);
+
+            std::vector<uint8_t> probe(32u, 0u);
+            T_CHECK(!gcache.lookup_and_restore("k2", {{probe.data(), probe.size()}}, got_ids, err));  // evicted!
+            T_CHECK(gcache.lookup_and_restore("k1", dst1, got_ids, err));                             // kept!
+            T_CHECK(gcache.lookup_and_restore("k3", {{probe.data(), probe.size()}}, got_ids, err));   // kept!
+            T_CHECK(probe == s3_a);
+        }
+        // Destructor MUST free 100% of device slabs!
+        T_CHECK(mock_state.live_allocs == 0u);
+        T_CHECK(mock_state.total_allocs == mock_state.total_frees && mock_state.total_allocs > 0u);
+    }
+
+    ++g_passed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2126,6 +2521,7 @@ int main(int argc, char** argv) {
     test_fast_crc32_and_sha256_parity();
     test_mhsp_pack_and_transpose_parity_and_negatives(conf);
     test_gemma4_30l_60l_e2b_generic_global_and_fail_closed(conf);
+    test_wave2_crc32_hex_warmup_and_hydrated_gpu_caches(conf);
 
     std::printf("Strata MongrelKV tests: %s (%d groups passed, %d failed)\n",
                 g_failed == 0 ? "PASS" : "FAIL", g_passed, g_failed);

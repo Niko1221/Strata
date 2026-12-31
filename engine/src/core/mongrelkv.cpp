@@ -1838,6 +1838,82 @@ void mongrelkv_sha256(const uint8_t* data, size_t len, uint8_t out_digest[32]) n
     ctx.final(out_digest);
 }
 
+bool mongrelkv_parse_crc32_hex(std::string_view text, uint32_t& out) noexcept {
+    if (text.empty()) return false;
+    if (text.size() >= 2u && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        text.remove_prefix(2u);
+    }
+    if (text.empty() || text.size() > 8u) return false;
+    uint32_t acc = 0u;
+    for (const char c : text) {
+        uint32_t nib = 0u;
+        if (c >= '0' && c <= '9') nib = static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') nib = static_cast<uint32_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') nib = static_cast<uint32_t>(c - 'A' + 10);
+        else return false;
+        acc = (acc << 4u) | nib;
+    }
+    out = acc;
+    return true;
+}
+
+void mongrelkv_warmup() noexcept {
+    static const bool warmed = []() noexcept {
+        alignas(16) uint8_t probe[64]{};
+        for (size_t i = 0; i < sizeof(probe); ++i) probe[i] = static_cast<uint8_t>(i * 31u + 7u);
+        volatile uint32_t crc_sink = mongrelkv_crc32(probe, sizeof(probe));
+        uint8_t dig[32]{};
+        mongrelkv_sha256(probe, sizeof(probe), dig);
+        volatile uint8_t sha_sink = dig[0];
+        (void) crc_sink;
+        (void) sha_sink;
+        return true;
+    }();
+    (void) warmed;
+}
+
+std::string mongrelkv_policy_digest(const MongrelKvPolicy& policy) {
+    MongrelKvSha256 ctx;
+    static const char kDomain[] = "strata:mk_policy_v1:";
+    static const uint8_t kSep = 0u;
+    ctx.update(reinterpret_cast<const uint8_t*>(kDomain), sizeof(kDomain) - 1u);
+    auto feed = [&](std::string_view s) {
+        if (!s.empty()) ctx.update(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+        ctx.update(&kSep, 1u);
+    };
+    for (const auto& d : policy.allowed_dirs) feed(d);
+    feed("|");
+    feed(policy.allow_inline_pages ? "1" : "0");
+    feed(std::to_string(policy.max_inline_bytes));
+    feed(std::to_string(policy.max_page_bytes));
+    if (!policy.hmac_key.empty()) {
+        uint8_t hk[MK_SHA256_BYTES];
+        mongrelkv_sha256(reinterpret_cast<const uint8_t*>(policy.hmac_key.data()), policy.hmac_key.size(), hk);
+        char hk_hex[65];
+        mk_hex_encode(hk, MK_SHA256_BYTES, hk_hex);
+        feed(hk_hex);
+        secure_zero(hk, sizeof(hk));
+        secure_zero(hk_hex, sizeof(hk_hex));
+    } else {
+        feed("");
+    }
+    feed(policy.require_hmac ? "1" : "0");
+    feed(trim_lower_ascii(policy.expected_system_prompt_sha256));
+    feed(policy.require_system_prompt_sha256 ? "1" : "0");
+    feed(trim_lower_ascii(policy.expected_base_fingerprint));
+    feed(policy.require_base_fingerprint ? "1" : "0");
+    feed(policy.check_is_oscar_rv_folded ? (policy.expected_is_oscar_rv_folded ? "T" : "F") : "");
+    feed(trim_lower_ascii(policy.expected_model_fingerprint));
+    feed(trim_lower_ascii(policy.expected_tokenizer_fingerprint));
+    feed(trim_lower_ascii(policy.expected_adapter_fingerprint));
+
+    uint8_t digest[MK_SHA256_BYTES];
+    ctx.final(digest);
+    char hex[65];
+    mk_hex_encode(digest, MK_SHA256_BYTES, hex);
+    return std::string(hex);
+}
+
 // ---- Base64 + Salt helpers ----
 
 bool mongrelkv_base64_decode(const std::string& b64, size_t max_bytes,
@@ -3578,6 +3654,7 @@ MongrelKvStatus mongrelkv_mhsp_to_saved_conversation(const uint8_t* wire,
     }
     staged.mongrel_kv_isolated = true;
     staged.cache_isolation_tag = mongrelkv_isolation_tag(isolation_salt);
+    staged.cache_salt = isolation_salt;
 
     staged.live.ids.assign(mp.tok_hist, mp.tok_hist + n_pos);
 
@@ -4466,6 +4543,769 @@ MongrelKvStatus mongrelkv_saved_conversation_to_mhsp(const SavedConversation& co
     }
     out_mhsp.assign(encoded.ptr, encoded.ptr + encoded_len);
     return MongrelKvStatus::Ok;
+}
+
+// ---- Bounded C++ Disk-Verified + Hydrated SavedConversation LRU Cache (I6/I7) ----
+
+namespace {
+
+std::string make_geom_opts_sig(const strata::bridge::HybridGeometry& geom,
+                               const Qwen4MhspOptions& opts) {
+    MongrelKvSha256 ctx;
+    auto feed_u64 = [&](uint64_t v) {
+        uint8_t b[8];
+        for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFFu);
+        ctx.update(b, 8u);
+    };
+    feed_u64(geom.n_layers);
+    feed_u64(geom.n_gdn);
+    feed_u64(geom.n_qsa);
+    feed_u64(geom.gdn_hk);
+    feed_u64(geom.gdn_hv);
+    feed_u64(geom.gdn_dk);
+    feed_u64(geom.gdn_dv);
+    feed_u64(geom.conv_channels);
+    feed_u64(geom.conv_hist);
+    feed_u64(geom.qsa_kv_heads);
+    feed_u64(geom.qsa_head_dim);
+    feed_u64(geom.rope_dims);
+    feed_u64(geom.idx_dim);
+    feed_u64(geom.idx_block);
+    feed_u64(geom.d_embed);
+    feed_u64(geom.vocab);
+    feed_u64(geom.ple_hist);
+    feed_u64(geom.qsa_interval);
+    feed_u64(opts.gdn_state_row_head_col ? 1u : 0u);
+    feed_u64(opts.gdn_pairing_tiled ? 1u : 0u);
+    feed_u64(opts.ple_hc_dim);
+    feed_u64(opts.ple_conv_k);
+    feed_u64(opts.ple_ngram);
+    feed_u64(opts.expect_ple_state ? 1u : 0u);
+    feed_u64(opts.has_mtp ? 1u : 0u);
+    feed_u64(opts.verify_prefix_token_sha256 ? 1u : 0u);
+    feed_u64(static_cast<uint64_t>(opts.kv_page_size));
+    feed_u64(static_cast<uint64_t>(opts.target_kv_format));
+    feed_u64(opts.has_model_geometry_key ? 1u : 0u);
+    if (opts.has_model_geometry_key) {
+        for (int64_t v : opts.model_geometry_key) feed_u64(static_cast<uint64_t>(v));
+    }
+    uint8_t dig[MK_SHA256_BYTES];
+    ctx.final(dig);
+    char hex[65];
+    mk_hex_encode(dig, MK_SHA256_BYTES, hex);
+    return std::string(hex);
+}
+
+std::string sha256_hex_bytes(const uint8_t* data, size_t len) {
+    uint8_t d[MK_SHA256_BYTES];
+    mongrelkv_sha256(data, len, d);
+    char hex[65];
+    mk_hex_encode(d, MK_SHA256_BYTES, hex);
+    return std::string(hex);
+}
+
+MongrelKvStatus verify_request_pins(const MongrelKvLoadRequest& req,
+                                    const std::string& actual_sha,
+                                    uint32_t actual_crc,
+                                    std::string& err) {
+    if (req.check_crc32 && actual_crc != req.expected_crc32) {
+        err = "MongrelKV CRC32 mismatch";
+        return MongrelKvStatus::SecurityViolation;
+    }
+    if (!req.expected_sha256.empty()) {
+        std::string want_sha;
+        if (!check_hex64_str(req.expected_sha256, want_sha)) {
+            err = "invalid expected_sha256 format";
+            return MongrelKvStatus::InvalidRequest;
+        }
+        if (actual_sha.size() != 64u || !mk_ct_eq(actual_sha.c_str(), want_sha.c_str(), 64u)) {
+            err = "MongrelKV SHA-256 mismatch";
+            return MongrelKvStatus::SecurityViolation;
+        }
+    }
+    return MongrelKvStatus::Ok;
+}
+
+size_t align_up_256(size_t n) noexcept {
+    constexpr size_t kAlign = 256u;
+    if (n == 0u) return 0u;
+    const size_t rem = n % kAlign;
+    if (rem == 0u) return n;
+    if (n > SIZE_MAX - (kAlign - rem)) return SIZE_MAX;
+    return n + (kAlign - rem);
+}
+
+}  // namespace
+
+MongrelKvHydratedCache::MongrelKvHydratedCache(size_t max_hydrated_bytes,
+                                               size_t max_hydrated_entries,
+                                               size_t max_meta_entries)
+    : max_hydrated_bytes_(max_hydrated_bytes),
+      max_hydrated_entries_(max_hydrated_entries),
+      max_meta_entries_(max_meta_entries) {}
+
+bool MongrelKvHydratedCache::lookup_hydrated_locked(const std::string& key,
+                                                    std::shared_ptr<const SavedConversation>& out_conv,
+                                                    Qwen4MhspHydrationMeta& out_meta) {
+    if (max_hydrated_bytes_ == 0u || max_hydrated_entries_ == 0u) return false;
+    auto it = hydrated_idx_.find(key);
+    if (it == hydrated_idx_.end()) {
+        ++hydrated_misses_;
+        return false;
+    }
+    hydrated_lru_.splice(hydrated_lru_.begin(), hydrated_lru_, it->second);
+    out_conv = it->second->conv;
+    out_meta = it->second->meta;
+    ++hydrated_hits_;
+    return true;
+}
+
+void MongrelKvHydratedCache::insert_hydrated_locked(const std::string& key,
+                                                    std::shared_ptr<const SavedConversation> conv,
+                                                    const Qwen4MhspHydrationMeta& meta) {
+    if (!conv || max_hydrated_bytes_ == 0u || max_hydrated_entries_ == 0u) return;
+    const size_t entry_bytes = conv->bytes();
+    if (entry_bytes > max_hydrated_bytes_) return;
+
+    auto existing = hydrated_idx_.find(key);
+    if (existing != hydrated_idx_.end()) {
+        hydrated_bytes_ -= existing->second->bytes;
+        hydrated_lru_.erase(existing->second);
+        hydrated_idx_.erase(existing);
+    }
+    while (!hydrated_lru_.empty() &&
+           (hydrated_lru_.size() >= max_hydrated_entries_ || hydrated_bytes_ + entry_bytes > max_hydrated_bytes_)) {
+        const auto& victim = hydrated_lru_.back();
+        hydrated_bytes_ -= victim.bytes;
+        hydrated_idx_.erase(victim.key);
+        hydrated_lru_.pop_back();
+        ++evictions_;
+    }
+    hydrated_lru_.push_front(HydratedEntry{key, std::move(conv), meta, entry_bytes});
+    hydrated_idx_[key] = hydrated_lru_.begin();
+    hydrated_bytes_ += entry_bytes;
+}
+
+bool MongrelKvHydratedCache::lookup_meta_locked(
+    std::list<MetaEntry>& lru,
+    std::unordered_map<std::string, std::list<MetaEntry>::iterator>& idx,
+    const std::string& key,
+    MongrelKvVerifiedMeta& out_meta) {
+    if (max_meta_entries_ == 0u) return false;
+    auto it = idx.find(key);
+    if (it == idx.end()) return false;
+    lru.splice(lru.begin(), lru, it->second);
+    out_meta = it->second->meta;
+    return true;
+}
+
+void MongrelKvHydratedCache::insert_meta_locked(
+    std::list<MetaEntry>& lru,
+    std::unordered_map<std::string, std::list<MetaEntry>::iterator>& idx,
+    const std::string& key,
+    const MongrelKvVerifiedMeta& meta) {
+    if (max_meta_entries_ == 0u) return;
+    auto it = idx.find(key);
+    if (it != idx.end()) {
+        lru.erase(it->second);
+        idx.erase(it);
+    }
+    while (lru.size() >= max_meta_entries_) {
+        idx.erase(lru.back().key);
+        lru.pop_back();
+    }
+    lru.push_front(MetaEntry{key, meta});
+    idx[key] = lru.begin();
+}
+
+uint64_t MongrelKvHydratedCache::invalidate_immutable_path_cache() {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++immutable_generation_;
+    immutable_path_lru_.clear();
+    immutable_path_idx_.clear();
+    return immutable_generation_;
+}
+
+uint64_t MongrelKvHydratedCache::invalidate() {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++immutable_generation_;
+    immutable_path_lru_.clear();
+    immutable_path_idx_.clear();
+    disk_digest_lru_.clear();
+    disk_digest_idx_.clear();
+    hydrated_lru_.clear();
+    hydrated_idx_.clear();
+    hydrated_bytes_ = 0u;
+    return immutable_generation_;
+}
+
+MongrelKvCacheStats MongrelKvHydratedCache::stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    MongrelKvCacheStats st{};
+    st.disk_digest_hits = disk_digest_hits_;
+    st.disk_digest_misses = disk_digest_misses_;
+    st.immutable_path_hits = immutable_path_hits_;
+    st.immutable_path_misses = immutable_path_misses_;
+    st.hydrated_hits = hydrated_hits_;
+    st.hydrated_misses = hydrated_misses_;
+    st.evictions = evictions_;
+    st.hydrated_entries = hydrated_lru_.size();
+    st.hydrated_bytes = hydrated_bytes_;
+    st.disk_digest_entries = disk_digest_lru_.size();
+    st.immutable_path_entries = immutable_path_lru_.size();
+    st.immutable_generation = immutable_generation_;
+    return st;
+}
+
+size_t MongrelKvHydratedCache::hydrated_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return hydrated_bytes_;
+}
+
+size_t MongrelKvHydratedCache::hydrated_entries() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return hydrated_lru_.size();
+}
+
+MongrelKvStatus MongrelKvHydratedCache::hydrate_mhsp_cached(const MongrelKvPolicy& policy,
+                                                            const MongrelKvLoadRequest& req,
+                                                            const strata::bridge::HybridGeometry& geom,
+                                                            const Qwen4MhspOptions& opts,
+                                                            std::shared_ptr<const SavedConversation>& out_conv,
+                                                            MongrelKvVerifiedMeta& out_verified,
+                                                            Qwen4MhspHydrationMeta& out_meta,
+                                                            std::string& err) {
+    out_conv.reset();
+    out_verified = MongrelKvVerifiedMeta{};
+    out_meta = Qwen4MhspHydrationMeta{};
+    err.clear();
+
+    if (!policy.enabled()) {
+        err = "MongrelKV is disabled; start Strata with --enable-mongrel-kv-dir";
+        return MongrelKvStatus::Disabled;
+    }
+    if (!is_valid_id(req.tenant_id)) {
+        err = "invalid mongrel_kv_tenant identifier";
+        return MongrelKvStatus::InvalidRequest;
+    }
+    if (req.pos_offset < 0 || req.pos_offset > 0xFFFFFFFFll) {
+        err = "mongrel_kv_pos_offset must be in [0, 2^32 - 1]";
+        return MongrelKvStatus::InvalidRequest;
+    }
+
+    const std::string policy_dig = mongrelkv_policy_digest(policy);
+    const std::string geom_sig = make_geom_opts_sig(geom, opts);
+    auto make_hydrated_key = [&](const std::string& sha, uint32_t crc) {
+        char crc_hex[16];
+        std::snprintf(crc_hex, sizeof(crc_hex), "%08x", crc);
+        return req.tenant_id + "|" + sha + "|" + crc_hex + "|" + policy_dig + "|" + geom_sig;
+    };
+
+    // Inline path: compute HW CRC32 + SHA-256 and check hydrated cache before full decode.
+    if (req.is_inline) {
+        if (!policy.allow_inline_pages) {
+            err = "inline MongrelKV payloads are disabled (pass --mongrel-kv-allow-inline)";
+            return MongrelKvStatus::SecurityViolation;
+        }
+        if (policy.manifest_required()) {
+            err = "inline MongrelKV payloads lack verified sidecar manifest provenance required by policy";
+            return MongrelKvStatus::SecurityViolation;
+        }
+        const size_t max_inline = std::min<size_t>(policy.max_inline_bytes,
+                                                   std::min<size_t>(policy.max_page_bytes, MK_MAX_PAGE_BYTES));
+        if (req.inline_bytes.empty() || req.inline_bytes.size() > max_inline) {
+            err = "inline MongrelKV payload empty or exceeds max_inline_bytes";
+            return MongrelKvStatus::CapacityExceeded;
+        }
+        const uint32_t crc = mongrelkv_crc32(req.inline_bytes.data(), req.inline_bytes.size());
+        const std::string sha = sha256_hex_bytes(req.inline_bytes.data(), req.inline_bytes.size());
+        const auto pin_st = verify_request_pins(req, sha, crc, err);
+        if (pin_st != MongrelKvStatus::Ok) return pin_st;
+
+        if (detect_format_magic(req.inline_bytes.data(), req.inline_bytes.size()) == MongrelKvFormat::Mhsp &&
+            req.pos_offset == 0) {
+            const std::string hkey = make_hydrated_key(sha, crc);
+            std::shared_ptr<const SavedConversation> hit_conv;
+            Qwen4MhspHydrationMeta hit_meta;
+            bool hit = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                hit = lookup_hydrated_locked(hkey, hit_conv, hit_meta);
+            }
+            if (hit && hit_conv) {
+                const std::string iso_salt = mongrelkv_compute_cache_salt(req.tenant_id, 0, "", "", {sha});
+                out_verified.format = MongrelKvFormat::Mhsp;
+                out_verified.sha256_hex = sha;
+                out_verified.crc32 = crc;
+                out_verified.isolation_salt = iso_salt;
+                out_verified.isolation_tag = mongrelkv_isolation_tag(iso_salt);
+                out_conv = std::move(hit_conv);
+                out_meta = std::move(hit_meta);
+                return MongrelKvStatus::Ok;
+            }
+        }
+
+        MongrelKvLoadedPage loaded;
+        const auto lst = mongrelkv_load_and_verify(policy, req, loaded, err);
+        if (lst != MongrelKvStatus::Ok) return lst;
+        if (loaded.format == MongrelKvFormat::Mkkv) {
+            return mongrelkv_validate_mkkv_fail_closed(loaded.wire_bytes.data(), loaded.wire_bytes.size(), err);
+        }
+        if (loaded.format == MongrelKvFormat::Chsp) {
+            return mongrelkv_validate_chsp_fail_closed(loaded.wire_bytes.data(), loaded.wire_bytes.size(), policy, err);
+        }
+        SavedConversation conv;
+        Qwen4MhspHydrationMeta meta;
+        const auto hst = mongrelkv_mhsp_to_saved_conversation(
+            loaded.wire_bytes.data(), loaded.wire_bytes.size(),
+            geom, opts, req.pos_offset, policy, loaded.isolation_salt, conv, meta, err);
+        if (hst != MongrelKvStatus::Ok) return hst;
+        auto shared_conv = std::make_shared<SavedConversation>(std::move(conv));
+        const std::string hkey = make_hydrated_key(loaded.sha256_hex, loaded.crc32);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            insert_hydrated_locked(hkey, shared_conv, meta);
+        }
+        out_verified.format = loaded.format;
+        out_verified.sha256_hex = loaded.sha256_hex;
+        out_verified.crc32 = loaded.crc32;
+        out_verified.observed_system_prompt_sha256 = loaded.observed_system_prompt_sha256;
+        out_verified.observed_vo_basis_sha256 = loaded.observed_vo_basis_sha256;
+        out_verified.has_observed_oscar_rv_folded = loaded.has_observed_oscar_rv_folded;
+        out_verified.observed_oscar_rv_folded = loaded.observed_oscar_rv_folded;
+        out_verified.has_captured_token_origin = loaded.has_captured_token_origin;
+        out_verified.captured_token_origin = loaded.captured_token_origin;
+        out_verified.isolation_salt = loaded.isolation_salt;
+        out_verified.isolation_tag = loaded.isolation_tag;
+        out_conv = std::move(shared_conv);
+        out_meta = std::move(meta);
+        return MongrelKvStatus::Ok;
+    }
+
+    // Disk path: validate relative path before consulting any cache.
+    if (policy.allowed_dirs.empty()) {
+        err = "MongrelKV disk loading is disabled (no --enable-mongrel-kv-dir allowlist configured)";
+        return MongrelKvStatus::SecurityViolation;
+    }
+    if (!validate_safe_relative_page_path(req.page_path, err)) {
+        return MongrelKvStatus::SecurityViolation;
+    }
+
+    uint64_t imm_gen = 0u;
+    std::string imm_key;
+    if (policy.immutable_page_cache) {
+        MongrelKvVerifiedMeta imm_meta;
+        bool imm_hit = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            imm_gen = immutable_generation_;
+            imm_key = req.tenant_id + "|" + req.page_path + "|" + policy_dig + "|" + std::to_string(imm_gen);
+            imm_hit = lookup_meta_locked(immutable_path_lru_, immutable_path_idx_, imm_key, imm_meta);
+            if (imm_hit) ++immutable_path_hits_;
+            else ++immutable_path_misses_;
+        }
+        if (imm_hit) {
+            const auto pin_st = verify_request_pins(req, imm_meta.sha256_hex, imm_meta.crc32, err);
+            if (pin_st != MongrelKvStatus::Ok) return pin_st;
+            if (imm_meta.format == MongrelKvFormat::Mhsp) {
+                if (req.pos_offset != 0) {
+                    err = "hybrid pages require pos_offset == 0";
+                    return MongrelKvStatus::InvalidRequest;
+                }
+                const std::string hkey = make_hydrated_key(imm_meta.sha256_hex, imm_meta.crc32);
+                std::shared_ptr<const SavedConversation> hit_conv;
+                Qwen4MhspHydrationMeta hit_meta;
+                bool h_hit = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    h_hit = lookup_hydrated_locked(hkey, hit_conv, hit_meta);
+                }
+                if (h_hit && hit_conv) {
+                    imm_meta.isolation_salt = mongrelkv_compute_cache_salt(
+                        req.tenant_id, req.pos_offset,
+                        imm_meta.observed_system_prompt_sha256,
+                        imm_meta.observed_vo_basis_sha256,
+                        {imm_meta.sha256_hex});
+                    imm_meta.isolation_tag = mongrelkv_isolation_tag(imm_meta.isolation_salt);
+                    out_verified = std::move(imm_meta);
+                    out_conv = std::move(hit_conv);
+                    out_meta = std::move(hit_meta);
+                    return MongrelKvStatus::Ok;
+                }
+            }
+        }
+    }
+
+    // TOCTOU-safe confined disk read (always executed when immutable_page_cache == false, or on immutable/hydrated miss).
+    const size_t max_page = std::min<size_t>(policy.max_page_bytes, MK_MAX_PAGE_BYTES);
+    std::vector<uint8_t> page_bytes;
+    std::string matched_dir;
+    mk_status_t last_st = MK_ERR_IO;
+    bool loaded_file = false;
+    for (const std::string& dir : policy.allowed_dirs) {
+        MkBufGuard buf;
+        size_t len = 0;
+        const mk_status_t st = mk_read_file_confined(dir.c_str(), req.page_path.c_str(), max_page, &buf.ptr, &len);
+        if (st == MK_OK) {
+            page_bytes.assign(buf.ptr, buf.ptr + len);
+            matched_dir = dir;
+            loaded_file = true;
+            break;
+        }
+        last_st = st;
+        if (st == MK_ERR_SECURITY || st == MK_ERR_SIZE_LIMIT || st == MK_ERR_INVALID_ARG) {
+            err = std::string("MongrelKV path rejected: ") + mk_status_str(st);
+            return map_mk_status(st);
+        }
+    }
+    if (!loaded_file) {
+        err = std::string("MongrelKV page could not be read from allowed directories: ") + mk_status_str(last_st);
+        return map_mk_status(last_st);
+    }
+
+    std::vector<uint8_t> manifest_bytes;
+    bool has_manifest = false;
+    const std::string m_cands[2] = {strip_ext(req.page_path) + ".manifest.json", req.page_path + ".manifest.json"};
+    for (const auto& mc : m_cands) {
+        MkBufGuard mbuf;
+        size_t mlen = 0;
+        const mk_status_t mst = mk_read_file_confined(matched_dir.c_str(), mc.c_str(), kMaxManifestBytes, &mbuf.ptr, &mlen);
+        if (mst == MK_OK) {
+            manifest_bytes.assign(mbuf.ptr, mbuf.ptr + mlen);
+            has_manifest = true;
+            break;
+        }
+        if (mst == MK_ERR_SECURITY || mst == MK_ERR_SIZE_LIMIT) {
+            err = std::string("sidecar manifest rejected by confinement: ") + mk_status_str(mst);
+            return MongrelKvStatus::SecurityViolation;
+        }
+    }
+    if (policy.manifest_required() && !has_manifest) {
+        err = "sidecar manifest provenance required by security policy (manifest-less page rejected fail closed)";
+        return MongrelKvStatus::SecurityViolation;
+    }
+
+    std::vector<uint8_t> raw_sidecar_bytes;
+    bool has_raw_sidecar = false;
+    if (has_manifest) {
+        const std::string raw_path = strip_ext(req.page_path) + ".raw";
+        MkBufGuard rbuf;
+        size_t rlen = 0;
+        const mk_status_t rst = mk_read_file_confined(matched_dir.c_str(), raw_path.c_str(), max_page, &rbuf.ptr, &rlen);
+        if (rst == MK_OK) {
+            raw_sidecar_bytes.assign(rbuf.ptr, rbuf.ptr + rlen);
+            has_raw_sidecar = true;
+        } else if (rst == MK_ERR_SECURITY || rst == MK_ERR_SIZE_LIMIT) {
+            err = std::string("sidecar .raw rejected by confinement: ") + mk_status_str(rst);
+            return MongrelKvStatus::SecurityViolation;
+        }
+    }
+
+    const uint32_t page_crc = mongrelkv_crc32(page_bytes.data(), page_bytes.size());
+    const std::string page_sha = sha256_hex_bytes(page_bytes.data(), page_bytes.size());
+    const auto pin_st = verify_request_pins(req, page_sha, page_crc, err);
+    if (pin_st != MongrelKvStatus::Ok) return pin_st;
+
+    const std::string manifest_sha = has_manifest ? sha256_hex_bytes(manifest_bytes.data(), manifest_bytes.size()) : "";
+    const std::string raw_sha = has_raw_sidecar ? sha256_hex_bytes(raw_sidecar_bytes.data(), raw_sidecar_bytes.size()) : "";
+    char crc_hex[16];
+    std::snprintf(crc_hex, sizeof(crc_hex), "%08x", page_crc);
+    const std::string dkey = page_sha + "|" + crc_hex + "|" + manifest_sha + "|" + raw_sha + "|" + policy_dig;
+
+    MongrelKvVerifiedMeta verified{};
+    bool digest_hit = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        digest_hit = lookup_meta_locked(disk_digest_lru_, disk_digest_idx_, dkey, verified);
+        if (digest_hit) ++disk_digest_hits_;
+        else ++disk_digest_misses_;
+    }
+
+    if (!digest_hit) {
+        MongrelKvLoadedPage loaded;
+        const auto lst = mongrelkv_load_and_verify(policy, req, loaded, err);
+        if (lst != MongrelKvStatus::Ok) return lst;
+        // Re-verify bytes did not race between our initial read and mongrelkv_load_and_verify.
+        if (loaded.sha256_hex != page_sha || loaded.crc32 != page_crc) {
+            err = "MongrelKV file changed concurrently during verification";
+            return MongrelKvStatus::SecurityViolation;
+        }
+        verified.format = loaded.format;
+        verified.sha256_hex = loaded.sha256_hex;
+        verified.crc32 = loaded.crc32;
+        verified.observed_system_prompt_sha256 = loaded.observed_system_prompt_sha256;
+        verified.observed_vo_basis_sha256 = loaded.observed_vo_basis_sha256;
+        verified.has_observed_oscar_rv_folded = loaded.has_observed_oscar_rv_folded;
+        verified.observed_oscar_rv_folded = loaded.observed_oscar_rv_folded;
+        verified.has_captured_token_origin = loaded.has_captured_token_origin;
+        verified.captured_token_origin = loaded.captured_token_origin;
+        verified.isolation_salt = loaded.isolation_salt;
+        verified.isolation_tag = loaded.isolation_tag;
+        page_bytes = std::move(loaded.wire_bytes);
+
+        std::lock_guard<std::mutex> lk(mu_);
+        insert_meta_locked(disk_digest_lru_, disk_digest_idx_, dkey, verified);
+    } else {
+        verified.isolation_salt = mongrelkv_compute_cache_salt(
+            req.tenant_id, req.pos_offset,
+            verified.observed_system_prompt_sha256,
+            verified.observed_vo_basis_sha256,
+            {verified.sha256_hex});
+        if (verified.isolation_salt.empty()) {
+            err = "failed to compute canonical MongrelKV prefix-cache isolation salt";
+            return MongrelKvStatus::SecurityViolation;
+        }
+        verified.isolation_tag = mongrelkv_isolation_tag(verified.isolation_salt);
+    }
+
+    if (verified.format == MongrelKvFormat::Mkkv) {
+        return mongrelkv_validate_mkkv_fail_closed(page_bytes.data(), page_bytes.size(), err);
+    }
+    if (verified.format == MongrelKvFormat::Chsp) {
+        return mongrelkv_validate_chsp_fail_closed(page_bytes.data(), page_bytes.size(), policy, err);
+    }
+    if (verified.format != MongrelKvFormat::Mhsp) {
+        err = "unrecognized MongrelKV wire magic (expected MKKV, MHSP, or CHSP)";
+        return MongrelKvStatus::InvalidRequest;
+    }
+    if (req.pos_offset != 0) {
+        err = "hybrid pages require pos_offset == 0";
+        return MongrelKvStatus::InvalidRequest;
+    }
+
+    const std::string hkey = make_hydrated_key(verified.sha256_hex, verified.crc32);
+    {
+        std::shared_ptr<const SavedConversation> hit_conv;
+        Qwen4MhspHydrationMeta hit_meta;
+        bool h_hit = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            h_hit = lookup_hydrated_locked(hkey, hit_conv, hit_meta);
+            if (policy.immutable_page_cache && immutable_generation_ == imm_gen) {
+                insert_meta_locked(immutable_path_lru_, immutable_path_idx_, imm_key, verified);
+            }
+        }
+        if (h_hit && hit_conv) {
+            out_verified = std::move(verified);
+            out_conv = std::move(hit_conv);
+            out_meta = std::move(hit_meta);
+            return MongrelKvStatus::Ok;
+        }
+    }
+
+    SavedConversation conv;
+    Qwen4MhspHydrationMeta meta;
+    const auto hst = mongrelkv_mhsp_to_saved_conversation(
+        page_bytes.data(), page_bytes.size(),
+        geom, opts, req.pos_offset, policy, verified.isolation_salt, conv, meta, err);
+    if (hst != MongrelKvStatus::Ok) return hst;
+    auto shared_conv = std::make_shared<SavedConversation>(std::move(conv));
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        insert_hydrated_locked(hkey, shared_conv, meta);
+        if (policy.immutable_page_cache && immutable_generation_ == imm_gen) {
+            insert_meta_locked(immutable_path_lru_, immutable_path_idx_, imm_key, verified);
+        }
+    }
+    out_verified = std::move(verified);
+    out_conv = std::move(shared_conv);
+    out_meta = std::move(meta);
+    return MongrelKvStatus::Ok;
+}
+
+// ---- Bounded GPU Hydrated Buffer Cache ----
+
+MongrelKvGpuHydratedCache::MongrelKvGpuHydratedCache(MongrelKvDeviceOps ops,
+                                                     size_t max_bytes,
+                                                     size_t max_entries,
+                                                     size_t min_free_headroom_bytes)
+    : ops_(ops),
+      max_bytes_(max_bytes),
+      max_entries_(max_entries),
+      min_free_headroom_bytes_(min_free_headroom_bytes) {}
+
+MongrelKvGpuHydratedCache::~MongrelKvGpuHydratedCache() {
+    clear();
+}
+
+void MongrelKvGpuHydratedCache::evict_oldest_locked() {
+    if (lru_.empty()) return;
+    GpuEntry& victim = lru_.back();
+    if (victim.device_slab != nullptr && ops_.free_fn != nullptr) {
+        ops_.free_fn(victim.device_slab, victim.slab_bytes, ops_.user);
+    }
+    cur_bytes_ -= victim.slab_bytes;
+    idx_.erase(victim.key);
+    lru_.pop_back();
+    ++evictions_;
+}
+
+void MongrelKvGpuHydratedCache::clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& e : lru_) {
+        if (e.device_slab != nullptr && ops_.free_fn != nullptr) {
+            ops_.free_fn(e.device_slab, e.slab_bytes, ops_.user);
+            e.device_slab = nullptr;
+        }
+    }
+    lru_.clear();
+    idx_.clear();
+    cur_bytes_ = 0u;
+}
+
+bool MongrelKvGpuHydratedCache::lookup_and_restore(const std::string& key,
+                                                   const std::vector<MongrelKvGpuBufferSpan>& target_spans,
+                                                   std::vector<int32_t>& out_ids,
+                                                   std::string& err) {
+    err.clear();
+    if (!enabled()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = idx_.find(key);
+    if (it == idx_.end()) {
+        ++misses_;
+        return false;
+    }
+    const GpuEntry& entry = *it->second;
+    // Phase 1: validate every target span size and pointer before copying a single byte.
+    if (target_spans.size() != entry.span_sizes.size()) {
+        err = "GPU hydrated cache span count mismatch";
+        ++misses_;
+        return false;
+    }
+    for (size_t i = 0; i < target_spans.size(); ++i) {
+        if (target_spans[i].bytes != entry.span_sizes[i]) {
+            err = "GPU hydrated cache span byte size mismatch";
+            ++misses_;
+            return false;
+        }
+        if (target_spans[i].bytes > 0u && target_spans[i].ptr == nullptr) {
+            err = "GPU hydrated cache null target pointer";
+            return false;
+        }
+    }
+    // Phase 2: D2D restore from contiguous read-only device slab.
+    const auto* base = static_cast<const uint8_t*>(entry.device_slab);
+    for (size_t i = 0; i < target_spans.size(); ++i) {
+        if (target_spans[i].bytes == 0u) continue;
+        if (!ops_.copy_d2d_fn(target_spans[i].ptr, base + entry.span_offsets[i], target_spans[i].bytes, ops_.user)) {
+            err = "GPU hydrated cache D2D restore copy failed";
+            return false;
+        }
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    out_ids = entry.ids;
+    ++hits_;
+    return true;
+}
+
+bool MongrelKvGpuHydratedCache::capture(const std::string& key,
+                                        const std::vector<MongrelKvGpuBufferSpan>& source_spans,
+                                        const std::vector<int32_t>& ids,
+                                        std::string& err) {
+    err.clear();
+    if (!enabled()) return false;
+
+    std::vector<size_t> offsets;
+    std::vector<size_t> sizes;
+    offsets.reserve(source_spans.size());
+    sizes.reserve(source_spans.size());
+    size_t total = 0u;
+    for (const auto& sp : source_spans) {
+        if (sp.bytes > 0u && sp.ptr == nullptr) {
+            err = "GPU hydrated cache null source pointer";
+            return false;
+        }
+        const size_t aligned = align_up_256(sp.bytes);
+        if (aligned == SIZE_MAX || aligned > SIZE_MAX - total) {
+            err = "GPU hydrated cache size overflow";
+            return false;
+        }
+        offsets.push_back(total);
+        sizes.push_back(sp.bytes);
+        total += aligned;
+    }
+    if (total == 0u || total > max_bytes_) {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++skipped_budget_;
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    // Replace any existing entry for the same key first.
+    if (auto it = idx_.find(key); it != idx_.end()) {
+        if (it->second->device_slab != nullptr) {
+            ops_.free_fn(it->second->device_slab, it->second->slab_bytes, ops_.user);
+        }
+        cur_bytes_ -= it->second->slab_bytes;
+        lru_.erase(it->second);
+        idx_.erase(it);
+    }
+
+    while (!lru_.empty() && (lru_.size() >= max_entries_ || cur_bytes_ + total > max_bytes_)) {
+        evict_oldest_locked();
+    }
+
+    if (ops_.free_mem_fn != nullptr) {
+        size_t free_b = ops_.free_mem_fn(ops_.user);
+        const size_t need_b =
+            (total > SIZE_MAX - min_free_headroom_bytes_) ? SIZE_MAX : (total + min_free_headroom_bytes_);
+        if (free_b > 0u && free_b < need_b) {
+            const size_t max_reclaimable = (free_b > SIZE_MAX - cur_bytes_) ? SIZE_MAX : (free_b + cur_bytes_);
+            if (max_reclaimable < need_b) {
+                ++skipped_budget_;
+                return false;
+            }
+            while (!lru_.empty() && free_b > 0u && free_b < need_b) {
+                evict_oldest_locked();
+                free_b = ops_.free_mem_fn(ops_.user);
+            }
+            if (free_b > 0u && free_b < need_b) {
+                ++skipped_budget_;
+                return false;
+            }
+        }
+    }
+
+    void* slab = ops_.alloc_fn(total, ops_.user);
+    if (slab == nullptr) {
+        ++skipped_budget_;
+        return false;
+    }
+    auto* dst_base = static_cast<uint8_t*>(slab);
+    for (size_t i = 0; i < source_spans.size(); ++i) {
+        if (source_spans[i].bytes == 0u) continue;
+        if (!ops_.copy_d2d_fn(dst_base + offsets[i], source_spans[i].ptr, source_spans[i].bytes, ops_.user)) {
+            ops_.free_fn(slab, total, ops_.user);
+            err = "GPU hydrated cache D2D capture copy failed";
+            return false;
+        }
+    }
+
+    GpuEntry entry;
+    entry.key = key;
+    entry.device_slab = slab;
+    entry.slab_bytes = total;
+    entry.span_offsets = std::move(offsets);
+    entry.span_sizes = std::move(sizes);
+    entry.ids = ids;
+    lru_.push_front(std::move(entry));
+    idx_[key] = lru_.begin();
+    cur_bytes_ += total;
+    ++captures_;
+    return true;
+}
+
+MongrelKvGpuCacheStats MongrelKvGpuHydratedCache::stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    MongrelKvGpuCacheStats st{};
+    st.hits = hits_;
+    st.misses = misses_;
+    st.captures = captures_;
+    st.evictions = evictions_;
+    st.skipped_budget = skipped_budget_;
+    st.entries = lru_.size();
+    st.bytes = cur_bytes_;
+    return st;
 }
 
 }  // namespace strata::core

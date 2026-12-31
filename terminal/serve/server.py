@@ -6415,6 +6415,7 @@ class Service:
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.mongrelkv_policy = mongrelkv_srv.MongrelKVPolicy()
         self.mongrelkv_store = mongrelkv_srv.MongrelKVPageStore()
+        self.mongrelkv_route_cache = mongrelkv_srv.MongrelKVRouteCache()
         self._last_request_mongrelkv = False
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -9229,6 +9230,9 @@ class Service:
             if ka is not None:
                 ka.release()
 
+    def invalidate_mongrelkv_immutable_cache(self) -> int:
+        return self.mongrelkv_route_cache.invalidate_immutable_page_cache()
+
     def validate_mongrelkv_request(self, req: dict, *, endpoint: str | None = None) -> dict | None:
         """Fail-closed validation for MongrelKV request options (zero overhead when absent)."""
         if not isinstance(req, dict):
@@ -9237,6 +9241,7 @@ class Service:
             req,
             policy=self.mongrelkv_policy,
             store=self.mongrelkv_store,
+            route_cache=self.mongrelkv_route_cache,
             model_arch=self.model_arch,
             family=getattr(self, "family", None),
             is_mock=isinstance(self.engine, MockEngine),
@@ -13998,6 +14003,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="require hybrid envelope tokenizer_fingerprint to match HEX64")
     ap.add_argument("--mongrel-kv-adapter-fingerprint", default=None, metavar="HEX64",
                     help="require hybrid envelope adapter_fingerprint to match HEX64")
+    ap.add_argument("--mongrel-kv-immutable-page-cache", action="store_true",
+                    help="opt-in immutable snapshot mode skipping disk re-read on warm page paths (disabled by default)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -14204,6 +14211,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         expected_model_fingerprint=a.mongrel_kv_model_fingerprint or cfg.get("mongrel_kv_model_fingerprint"),
         expected_tokenizer_fingerprint=a.mongrel_kv_tokenizer_fingerprint or cfg.get("mongrel_kv_tokenizer_fingerprint"),
         expected_adapter_fingerprint=a.mongrel_kv_adapter_fingerprint or cfg.get("mongrel_kv_adapter_fingerprint"),
+        immutable_page_cache=bool(a.mongrel_kv_immutable_page_cache or cfg.get("mongrel_kv_immutable_page_cache") is True),
     )
     if mk_policy.enabled:
         model_dir_cand = None
@@ -14408,6 +14416,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
     svc.offline = a.offline
     svc.mongrelkv_policy = mk_policy
+    svc.mongrelkv_route_cache = mongrelkv_srv.MongrelKVRouteCache.from_policy(mk_policy)
     # Opt-in OpenCC Simplified<->Traditional output & tool-display filter: --opencc / config "opencc" / $STRATA_OPENCC / opencc.txt.
     cfg_opencc = cfg.get("opencc")
     opencc_spec = (
