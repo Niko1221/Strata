@@ -19473,6 +19473,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_L2_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 824,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Request a 1 to 32 MiB CUDA L2 window budget for GDN state in captured Q4 Lite windows on a single 66-SM Ada card. Preserves larger existing reservations.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_NORM_WARP",
    "backends": [
     "cuda-hip"

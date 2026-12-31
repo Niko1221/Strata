@@ -1000,6 +1000,8 @@ private:
     int32_t last_tokens_[strata::kernels::kVerifyLongT] = {};
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
+    size_t gdn_l2_bytes_ = 0, gdn_l2_window_ = 0;
+    size_t gdn_l2_previous_ = 0, gdn_l2_active_ = 0;
     cudaStream_t sh_cs_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
