@@ -1163,6 +1163,64 @@ inline std::string check_architecture_muse_glimmer(const GgufFile& g) {
     return {};
 }
 
+/// NVIDIA Nemotron 3.5 Lightning 30B-A3B (nemotron_h_moe): Mamba-2 hybrid MoE GGUF (mradermacher i1 / ThinkingCap).
+/// The metadata guard: the scalar geometry, the two per-layer arrays (attention.head_count_kv, feed_forward_length:
+/// 0 = a mamba-2 layer, 0 kv heads = a mamba-2 layer too), and the MoE / SSM hyper-parameters.
+inline std::string check_architecture_nemotron_h_moe(const GgufFile& g) {
+    static const char* const nums[] = {
+        "nemotron_h_moe.block_count", "nemotron_h_moe.embedding_length", "nemotron_h_moe.vocab_size",
+        "nemotron_h_moe.attention.head_count", "nemotron_h_moe.attention.key_length",
+        "nemotron_h_moe.attention.value_length", "nemotron_h_moe.rope.dimension_count",
+        "nemotron_h_moe.rope.freq_base", "nemotron_h_moe.expert_count", "nemotron_h_moe.expert_used_count",
+        "nemotron_h_moe.expert_shared_count", "nemotron_h_moe.expert_feed_forward_length",
+        "nemotron_h_moe.expert_shared_feed_forward_length", "nemotron_h_moe.expert_group_count",
+        "nemotron_h_moe.expert_weights_norm", "nemotron_h_moe.expert_weights_scale",
+        "nemotron_h_moe.ssm.state_size", "nemotron_h_moe.ssm.group_count", "nemotron_h_moe.ssm.time_step_rank",
+        "nemotron_h_moe.ssm.inner_size", "nemotron_h_moe.ssm.conv_kernel", "nemotron_h_moe.nextn_predict_layers",
+    };
+    for (const char* k : nums) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    static const char* const arrays[] = {"nemotron_h_moe.attention.head_count_kv",
+                                         "nemotron_h_moe.feed_forward_length"};
+    const uint64_t blocks = g.get("nemotron_h_moe.block_count")->u;
+    for (const char* k : arrays) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (v->type != MetaType::ARRAY) return std::string(k) + " is not an array";
+        if (v->count != blocks)
+            return std::string(k) + " has " + std::to_string(v->count) + " entries, block_count is " +
+                   std::to_string(blocks);
+        if (v->count > v->items.size())
+            return std::string(k) + " has " + std::to_string(v->count) + " entries but this reader keeps " +
+                   std::to_string(v->items.size());
+    }
+    if (blocks < 2) return "nemotron_h_moe.block_count is too small";
+    const uint64_t mtp = g.get("nemotron_h_moe.nextn_predict_layers")->u;
+    if (mtp >= blocks) return "nemotron_h_moe.nextn_predict_layers is not smaller than nemotron_h_moe.block_count";
+    const uint64_t heads = g.get("nemotron_h_moe.attention.head_count")->u;
+    const uint64_t experts = g.get("nemotron_h_moe.expert_count")->u;
+    const uint64_t used = g.get("nemotron_h_moe.expert_used_count")->u;
+    if (heads == 0) return "nemotron_h_moe.attention.head_count is 0";
+    if (experts == 0 || used == 0 || used > experts) return "nemotron_h_moe.expert_used_count is not in 1..expert_count";
+    if (g.get("nemotron_h_moe.ssm.state_size")->u == 0 || g.get("nemotron_h_moe.ssm.inner_size")->u == 0 ||
+        g.get("nemotron_h_moe.ssm.conv_kernel")->u == 0)
+        return "nemotron_h_moe.ssm.* has a zero (state_size / inner_size / conv_kernel)";
+    const MetaValue* kv = g.get("nemotron_h_moe.attention.head_count_kv");
+    uint64_t n_attn = 0, n_mamba = 0;
+    for (uint64_t i = 0; i < blocks; ++i) {
+        const uint64_t h = kv->items[(size_t) i].u;
+        if (h == 0) ++n_mamba;
+        else if (h <= heads) ++n_attn;
+        else return "nemotron_h_moe.attention.head_count_kv at layer " + std::to_string(i) + " exceeds head_count";
+    }
+    if (n_attn == 0) return "nemotron_h_moe.attention.head_count_kv has no attention layer";
+    if (n_mamba == 0) return "nemotron_h_moe.attention.head_count_kv has no mamba-2 layer";
+    return {};
+}
+
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
 /// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) and
 /// hy4-flash (hy_v4_flash) must carry every key their own geometry is read from.
@@ -1173,6 +1231,7 @@ inline std::string check_architecture(const GgufFile& f) {
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
     if (family == ModelFamily::MuseGlimmer) return check_architecture_muse_glimmer(f);
+    if (family == ModelFamily::NemotronHmoe) return check_architecture_nemotron_h_moe(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

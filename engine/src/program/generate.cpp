@@ -450,6 +450,9 @@ struct MidSpliceResult {
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
+#if defined(STRATA_HAVE_NEMOTRON)
+#include "nemotron_engine.hpp"
+#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -4575,15 +4578,17 @@ int main(int argc, char** argv) {
             // hy_v4_flash only where STRATA_HY4_FLASH_RUNS is defined (not STRATA_HAVE_HY4_FLASH): the NVIDIA (CUDA) builds with
             // -DSTRATA_BUILD_HY4_FLASH=ON define it (cmake/hy4_flash_gguf.cmake); the Metal option defines only HAVE.  This list is what
             // setup and `strata launch` take as "a model of this family can be downloaded and served".
-#if defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe hy_v4_flash\n");
-#elif defined(STRATA_HY4_FLASH_RUNS)
-            std::printf("qwen4exp hy_v4_flash\n");
-#elif defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe\n");
-#else
-            std::printf("qwen4exp\n");
+            std::printf("qwen4exp");
+#if defined(STRATA_HAVE_QWEN35)
+            std::printf(" qwen35moe");
 #endif
+#if defined(STRATA_HY4_FLASH_RUNS)
+            std::printf(" hy_v4_flash");
+#endif
+#if defined(STRATA_HAVE_NEMOTRON)
+            std::printf(" nemotron_h_moe");
+#endif
+            std::printf("\n");
             return 0;
         }
         // `strata --geometry`: the name of the model shape the kernels are compiled for (the geometry header's kGeometryName: flash_next for the default build);
@@ -4779,6 +4784,15 @@ int main(int argc, char** argv) {
         }
 #if defined(STRATA_HAVE_QWEN35)
         if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
+#endif
+#if defined(STRATA_HAVE_NEMOTRON)
+        if (family == strata::ModelFamily::NemotronHmoe) return strata::nemotron::run(argc, argv);
+#else
+        if (family == strata::ModelFamily::NemotronHmoe) {
+            std::fprintf(stderr, "strata: this engine build has no Nemotron 3.5 Lightning (nemotron_h_moe) GGUF support. "
+                                 "Build with -DSTRATA_BUILD_NEMOTRON=ON (CUDA), or use a model this engine runs.\n");
+            return 2;
+        }
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
         if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);
