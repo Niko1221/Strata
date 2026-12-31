@@ -1852,7 +1852,7 @@ GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
 GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face, never re-hosted
 GGUF_REVISION = "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda"   # 2026-12-29 Unsloth Dynamic v3.5 update (PLE shard 2 and mmproj byte-identical to 252c8a4e / 85a51187; earlier 252c8a4e and 85a51187 shard 1 files remain accepted locally via GGUF_SHARD1_ALT / GGUF_FILES_EARLIER); setup.py builds the file addresses from the repo, this revision and the path
-#: THE per-quant table (Unsloth rows at Dynamic v3.5 GGUF_REVISION e1bd2361, except UD-Q8_K_XL which pins revision 252c8a4e because v3.5 uses BF16 output.weight (#12236); earlier 252c8a4e and 2026-12-04 85a51187 shard 1 files remain accepted in GGUF_SHARD1_ALT / GGUF_FILES_EARLIER without re-downloading).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
+#: THE per-quant table (all Unsloth rows, including UD-Q8_K_XL, use Dynamic v3.5 GGUF_REVISION e1bd2361; earlier 2026-12-07 252c8a4e and 2026-12-04 85a51187 shard 1 files remain accepted in GGUF_SHARD1_ALT / GGUF_FILES_EARLIER without re-downloading).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
 #: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
 GGUF_QUANTS = {
@@ -2209,8 +2209,8 @@ GGUF_FILES_EARLIER = {
     "mtp-Qwen4-35B-A3B-Q8_0.gguf": ("397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89",),
 }
 #: #12233: alternate published Unsloth shard-1 pins (bytes, sha256) accepted for already-downloaded local files without re-downloading.
-#: Includes pre-v3.5 (2026-12-07 rev 252c8a4e and 2026-12-04 rev 85a51187) pins for builds updated in Dynamic v3.5 (e1bd2361),
-#: plus the v3.5 pin for UD-Q8_K_XL (which keeps 252c8a4e as its download revision until CUDA supports BF16 output.weight, #12236).
+#: Includes pre-v3.5 (2026-12-07 rev 252c8a4e and 2026-12-04 rev 85a51187) pins for all builds updated to Dynamic v3.5 (e1bd2361),
+#: including UD-Q8_K_XL (primary download at v3.5 e1bd2361; prior 252c8a4e / 85a51187 local files accepted without re-downloading).
 GGUF_SHARD1_ALT: dict[str, tuple[tuple[int, str], ...]] = {
     "UD-Q4_K_XL": (
         (24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"),
