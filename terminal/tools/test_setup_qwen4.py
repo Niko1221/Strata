@@ -913,8 +913,10 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(cfg["args"][cfg["args"].index("--spec") + 1], "2")
                 tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
                 self.assertEqual(tools, ([] if direct else [qwen4_family.GGUF_SPLIT_TOOL.rsplit("/", 1)[-1]]) + ["iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
-                self.assertEqual(ran[0][ran[0].index("--gguf") + 1], str(shard1))
-                self.assertEqual("--direct-native" in ran[0], direct)
+                self.assertEqual(ran[0][ran[0].index("--gguf") + 1], str(shard1))                              # the first tool (the splitter, or the packer itself) reads shard 1
+                iq = ran[tools.index("iq_pack.py")]
+                self.assertEqual(iq[iq.index("--gguf") + 1], str(shard1 if direct else trunk))                  # the packer reads what the splitter wrote
+                self.assertEqual("--direct-native" in iq, direct)
                 self.assertEqual(len(downloaded), 3)                                                          # shard 1 of this quant, the shared shard 2, the picture reader
                 self.assertTrue(any(u.endswith(f"/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf") for u in downloaded), downloaded)
                 self.assertTrue(any(u.endswith("/" + qwen4_family.gguf_remote(quant)["shard2"]) for u in downloaded), downloaded)      # shard 2: one file, fetched once
