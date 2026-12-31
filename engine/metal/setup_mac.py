@@ -574,8 +574,8 @@ def main(argv=None) -> int:
     elif stream:
         S.ok(f"the experts will stream from the SSD; the MTP draft layer stays on, with --spec {STREAM_SPEC} "
              "(a longer window pays when every window has a fixed cost per layer)")
-    if stream and info["ram_gb"] < STREAM_MTP_FROM_GB:
-        experts_file(shards[0])           # a small Mac: its misses are many; a big Mac's arena holds most experts
+    if stream:
+        experts_file(shards[0])           # L14: monolithic expert copy (1 SSD read/expert instead of 3 when disk space fits)
     if use_mtp and not (mtp / "mtp-q2_0.gguf").exists():
         S.say("  The MTP draft layer (speculative decoding) comes from the original Qwen checkpoint: only its ~5 GB of")
         S.say("  MTP tensors are downloaded.")

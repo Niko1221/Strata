@@ -457,6 +457,30 @@ struct VitGpuImpl {
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
+bool VitGpu::device_loaded() const { return !impl_->layers.empty(); }
+void VitGpu::unload_device() {
+    VitGpuImpl& m = *impl_;
+    if (m.allocs.empty() && m.layers.empty()) return;
+    try { m.q.wait(); } catch (...) {}
+    for (void* p : m.allocs) {
+        try { sycl::free(p, m.q); } catch (...) {}
+    }
+    m.allocs.clear();
+    m.layers.clear();
+    m.patch_w = m.patch_b = m.pos = m.post_w = m.post_b = m.mm0_b = m.mm2_b = nullptr;
+    m.mm0 = DevW{};
+    m.mm2 = DevW{};
+    m.d_x = m.d_y = m.d_ctx = m.d_out = nullptr;
+    m.d_a = m.d_f16 = m.d_q16 = m.d_k16 = m.d_v16 = m.d_S = nullptr;
+    m.bytes = m.work_bytes = 0;
+    m.n_weight_allocs = 0;
+    m.cap_patches = 0;
+    m.sp_elems = 0;
+}
+bool VitGpu::reload_device(const Gguf& gg, const VitGeometry& g, int max_patches, std::string& err) {
+    if (device_loaded()) return true;
+    return load(gg, g, 0, max_patches, err);
+}
 
 bool VitGpu::available(std::string& why) {
     sycl::device d;
@@ -466,6 +490,7 @@ bool VitGpu::available(std::string& why) {
 std::string VitGpu::arch_name() { return ""; }      // (only the HIP reader checks its build's architectures)
 
 bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err) {
+    unload_device();
     VitGpuImpl& m = *impl_;
     (void) device;          // one GPU: the one pick_gpu chooses
     std::string why;

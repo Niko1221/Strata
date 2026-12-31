@@ -93,7 +93,6 @@ bool p2p_copies_data(int a, int b, std::string& why) {
                 ok = false;
                 break;
             }
-        }
         // synchronous copy: no host-side timeout and no outstanding stream work to reorder it
         if (cudaMemcpyPeer(d[to], dev[to], d[from], dev[from], kN * 4) != cudaSuccess) {
             cudaGetLastError();

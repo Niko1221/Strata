@@ -324,6 +324,14 @@ int64_t qsa_kv_elastic_need(int64_t cells);
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
 /// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
+#ifdef STRATA_Q4_LITE
+/// Per-device elastic K/V helpers (TP=2 multi-GPU CUDA): query needed chunks for one device, map/zero/sync
+/// each pool on its owning device with per-device chunk borrowing, and unmap chunks returning each handle to
+/// its owning device.
+int64_t qsa_kv_elastic_need_device(int64_t cells, int device);
+bool qsa_kv_elastic_grow_device(int64_t cells, const std::function<VmmChunk(int device)>& take_for_device);
+int64_t qsa_kv_elastic_shrink_device(int64_t cells, const std::function<void(int device, VmmChunk)>& give_for_device);
+#endif
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
@@ -366,6 +374,14 @@ uint64_t qsa_kv_host_lazy_pinned_bytes();
 bool qsa_kv_host_ensure(int64_t cells);
 /// Enable/disable lazy host KV pinning programmatically on Linux (honors explicit STRATA_KV_HOST_LAZY=0/1 first).
 void qsa_set_kv_host_lazy(bool enabled);
+#ifdef STRATA_Q4_LITE
+/// E12: configure directory for active cold-KV SSD spill (empty string disables).
+void qsa_set_kv_host_ssd_dir(const std::string& dir);
+/// E12: true when at least one streamed QSA state is backed by an active cold-KV SSD spill file.
+bool qsa_kv_host_ssd_active();
+/// E12: total virtual bytes backed by cold-KV SSD spill files.
+uint64_t qsa_kv_host_ssd_bytes();
+#endif
 /// True when at least one streamed state's host copy is pinned lazily.
 bool qsa_kv_host_lazy();
 /// Minimum cells currently pinned across all lazy host copies (INT64_MAX when none are lazy): O(1) decode hot-loop guard.

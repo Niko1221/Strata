@@ -98,6 +98,9 @@ void mtp_quant_q4_0(const float* x, void* dst, int64_t n) { ggml_quantize_chunk(
 #endif
 
 namespace strata::core {
+#ifdef STRATA_Q4_LITE
+bool native_embed_ensure_context(void* stream);
+#endif
 namespace {
 
 constexpr float EPS = 1e-6f;
@@ -268,6 +271,9 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
 }
 
 void MtpDrafter::release() {
+#ifdef STRATA_Q4_LITE
+    const OnDevice on_device(device_);
+#endif
     // Everything this object put on the device, given back in the order it was taken: the captures that read the
     // buffers first, then the buffers.  Each pointer goes null as it is freed, so release() can run and the
     // destructor can run afterwards without either one touching a buffer the other has already given back.
@@ -312,6 +318,9 @@ void MtpDrafter::release() {
 }
 
 MtpDrafter::~MtpDrafter() {
+#ifdef STRATA_Q4_LITE
+    const OnDevice on_device(device_);
+#endif
     release();
     if (cs_) dpct::get_current_device().destroy_queue(cs_);
     if (side_) dpct::get_current_device().destroy_queue(side_);
@@ -1203,6 +1212,13 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
         }
     }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
+#ifdef STRATA_Q4_LITE
+    // #12566: pre-mirror NativeEmbed into the drafter's SYCL context before any command_graph capture.
+    if (native_embed() != nullptr && cs_ != nullptr && !native_embed_ensure_context(cs_)) {
+        err = "mtp: mirroring token_embd.weight into drafter SYCL context failed";
+        return false;
+    }
+#endif
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -1379,7 +1395,11 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
             (T == 1) && qwen4_xe2_w3_kvpack_enabled(cs) &&
             rope_scaling().type == RopeScalingType::None &&
             qwen4_xe2_w3_prewarm_kvpack((int) s.n_rot, rope_scaling().freq_base,
+#ifdef STRATA_Q4_LITE
+                                         (int) std::max<int64_t>(262144LL, std::max<int64_t>((int64_t) rope_scaling().orig_ctx, st_.max_cells)), cs) &&
+#else
                                          (int) std::max<double>(262144.0, rope_scaling().orig_ctx), cs) &&
+#endif
             qwen4_xe2_w3_try_kvpack_q(qfull_, (int) (NH * 2 * HD), (int) (2 * HD),
                                       f32("self_attn.q_norm.weight"), qcur_, T, (int) NH, (int) HD,
                                       (int) s.n_rot, EPS, pos, cs);
@@ -1666,6 +1686,9 @@ catch (sycl::exception const &exc) {
 }  // namespace
 
 bool MtpDrafter::capture_prefill(int T, std::string &err) try {
+#ifdef STRATA_Q4_LITE
+    const OnDevice on_device(device_);
+#endif
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
     if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
@@ -1684,6 +1707,9 @@ catch (sycl::exception const &exc) {
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string &err) try {
+#ifdef STRATA_Q4_LITE
+    const OnDevice on_device(device_);
+#endif
     if (prefill_dev_exec_[T]) return true;
     if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
         err = "mtp: begin capture"; return false;
@@ -1698,6 +1724,9 @@ catch (sycl::exception const &exc) {
 }
 
 bool MtpDrafter::capture_round(int T, bool coupled, std::string &err) try {
+#ifdef STRATA_Q4_LITE
+    const OnDevice on_device(device_);
+#endif
     dpct::experimental::command_graph_exec_ptr& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
     using namespace strata::kernels;
@@ -1751,6 +1780,9 @@ catch (sycl::exception const &exc) {
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
 bool MtpDrafter::capture_step(int j, bool coupled, std::string &err) try {
+#ifdef STRATA_Q4_LITE
+    const OnDevice on_device(device_);
+#endif
     dpct::experimental::command_graph_exec_ptr& exec = coupled ? step_exec_c_[j] : step_exec_[j];
     if (exec) return true;
     using namespace strata::kernels;
@@ -1881,6 +1913,16 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             const int T = (int) std::min<int64_t>(max_t_, n - c);
             if (cell0 + c + T <= first_needed) continue;
             if (!capture_prefill_dev(T, err)) return false;
+#ifdef STRATA_Q4_LITE
+            try {
+                cs_->memcpy(tok_, d_tk + c, (size_t) T * 4);
+                cs_->memcpy(step_, d_stp + c * 4, (size_t) T * 16);
+                cs_->memcpy(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4);
+                cs_->memcpy(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float));
+                cs_->ext_oneapi_graph(*prefill_dev_exec_[T]);
+            } catch (const sycl::exception& ex) {
+                err = std::string("mtp prefill: ") + ex.what();
+#else
             /*
             DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
             API. While the origin API might be synchronous, it depends on the
@@ -1929,6 +1971,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 */
                 err = std::string("mtp prefill: ") +
                       dpct::get_error_string_dummy(0);
+#endif
                 return false;
             }
         }
@@ -1937,6 +1980,12 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             ms_prefill += ms_since(t0);
             return true;
         }
+#ifdef STRATA_Q4_LITE
+        try {
+            cs_->wait_and_throw();
+        } catch (const sycl::exception& ex) {
+            err = std::string("mtp prefill: ") + ex.what();
+#else
         if (DPCT_CHECK_ERROR(cs_->wait()) != 0) {
             /*
             DPCT1009: SYCL reports errors using exceptions and does not use
@@ -1950,6 +1999,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             */
             err =
                 std::string("mtp prefill: ") + dpct::get_error_string_dummy(0);
+#endif
             return false;
         }
         ms_prefill += ms_since(t0);
@@ -1968,6 +2018,14 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             h_step_[t * 4 + 3] = (int32_t) (cell + 1);
             for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
         }
+#ifdef STRATA_Q4_LITE
+        try {
+            cs_->memcpy(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float));
+            cs_->ext_oneapi_graph(*prefill_exec_[T]);
+            cs_->wait_and_throw();
+        } catch (const sycl::exception& ex) {
+            err = std::string("mtp prefill: ") + ex.what();
+#else
         /*
         DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
         While the origin API might be synchronous, it depends on the type of
@@ -1991,6 +2049,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             */
             err =
                 std::string("mtp prefill: ") + dpct::get_error_string_dummy(0);
+#endif
             return false;
         }
     }
