@@ -258,8 +258,8 @@ struct GroupedScratch {
     int* ng = nullptr;
     int cap = 0, cap2 = 0;
 };
-static GroupedScratch g_gs[16];
-static bool g_grouped_attr[16] = {};
+static thread_local GroupedScratch g_gs[16];
+static thread_local bool g_grouped_attr[16] = {};
 #include "ncx_expert_grouped_dp4a.inc"
 
 void set_grouped_prefill_override(int active_experts, const int8_t* pre_zq, const float* pre_zs) {

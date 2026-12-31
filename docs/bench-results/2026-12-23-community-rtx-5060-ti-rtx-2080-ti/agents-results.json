@@ -1,0 +1,21 @@
+{
+ "units": {"total_tok_s": "generated tokens of all agents / time of the last finished answer, prompt processing included", "decode_tok_s": "mean of the server's predicted_per_second; null = not reported for concurrent requests", "util": "percent, mean", "power": "W, mean of nvidia-smi samples every 0.5 s", "power_max": "W, highest sample", "temp_max": "degrees C"},
+ "runs": {
+  "default-1-agent": [
+   {"total_tok_s": 56.6, "decode_tok_s": 97.0, "gpus": {"rtx_5060_ti": {"util": 39.2, "power": 66.5, "power_max": 94.7, "temp_max": 50.1}, "rtx_2080_ti": {"util": 59.4, "power": 154.8, "power_max": 195.8, "temp_max": 46.0}}, "finished_local": "2026-12-23T22:25:21"},
+   {"total_tok_s": 56.5, "decode_tok_s": 95.7, "gpus": {"rtx_5060_ti": {"util": 41.3, "power": 66.2, "power_max": 104.3, "temp_max": 51.8}, "rtx_2080_ti": {"util": 60.9, "power": 156.3, "power_max": 185.9, "temp_max": 50.9}}, "finished_local": "2026-12-23T22:28:29"},
+   {"total_tok_s": 56.5, "decode_tok_s": 96.5, "gpus": {"rtx_5060_ti": {"util": 42.4, "power": 67.6, "power_max": 103.9, "temp_max": 54.5}, "rtx_2080_ti": {"util": 59.3, "power": 159.1, "power_max": 192.1, "temp_max": 54.5}}, "finished_local": "2026-12-23T22:31:19"}
+  ],
+  "tuned-1-agent": [
+   {"total_tok_s": 56.6, "decode_tok_s": 101.6, "gpus": {"rtx_5060_ti": {"util": 48.8, "power": 72.6, "power_max": 142.5, "temp_max": 57.5}, "rtx_2080_ti": {"util": 44.3, "power": 149.0, "power_max": 179.4, "temp_max": 55.3}}, "finished_local": "2026-12-23T22:48:16"},
+   {"total_tok_s": 56.9, "decode_tok_s": 103.7, "gpus": {"rtx_5060_ti": {"util": 46.7, "power": 73.6, "power_max": 148.4, "temp_max": 57.5}, "rtx_2080_ti": {"util": 47.6, "power": 147.6, "power_max": 199.1, "temp_max": 55.5}}, "finished_local": "2026-12-23T22:50:48"},
+   {"total_tok_s": 49.8, "decode_tok_s": 88.0, "gpus": {"rtx_5060_ti": {"util": 53.1, "power": 70.1, "power_max": 143.2, "temp_max": 56.6}, "rtx_2080_ti": {"util": 45.3, "power": 140.1, "power_max": 204.3, "temp_max": 55.2}}, "finished_local": "2026-12-23T22:53:27"}
+  ],
+  "tuned-3-agents": [
+   {"total_tok_s": 61.1, "decode_tok_s": null, "gpus": {"rtx_5060_ti": {"util": 43.6, "power": 63.4, "power_max": 141.7, "temp_max": 56.9}, "rtx_2080_ti": {"util": 47.8, "power": 144.6, "power_max": 190.0, "temp_max": 55.8}}, "finished_local": "2026-12-23T22:49:40"},
+   {"total_tok_s": 59.9, "decode_tok_s": null, "gpus": {"rtx_5060_ti": {"util": 43.4, "power": 63.0, "power_max": 142.9, "temp_max": 57.8}, "rtx_2080_ti": {"util": 49.3, "power": 144.3, "power_max": 184.5, "temp_max": 55.9}}, "finished_local": "2026-12-23T22:52:13"},
+   {"total_tok_s": 62.2, "decode_tok_s": null, "gpus": {"rtx_5060_ti": {"util": 41.8, "power": 65.1, "power_max": 148.5, "temp_max": 56.0}, "rtx_2080_ti": {"util": 49.0, "power": 145.0, "power_max": 200.8, "temp_max": 55.5}}, "finished_local": "2026-12-23T22:54:50"}
+  ]
+ },
+ "tuning_single_runs_30s_3_slots": {"default": {"3_agents_total_tok_s": 51.8, "1_agent_total_tok_s": 59.6}, "prefill8192": {"3_agents_total_tok_s": 56.8, "1_agent_total_tok_s": 59.0}, "split24": {"3_agents_total_tok_s": 47.2, "1_agent_total_tok_s": 51.4}, "split18": {"3_agents_total_tok_s": 56.0, "1_agent_total_tok_s": 65.6}, "spec4": {"3_agents_total_tok_s": 53.2, "1_agent_total_tok_s": 58.4}, "reserve400": {"3_agents_total_tok_s": 55.1, "1_agent_total_tok_s": 60.4}, "cpushare0": {"3_agents_total_tok_s": 52.2, "1_agent_total_tok_s": 58.9}}
+}

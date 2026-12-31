@@ -53,7 +53,9 @@ struct NcxVision {
     void unload_gpu();  // immediately releases 100% of GPU Vision weights + scratch + cuBLAS + borrowed arena
     // Optional borrowed in-place device arena (e.g. expert-pool tail) so tight GPUs (6-20 GB, CUDA & HIP)
     // run GPU Vision with 0 VMM churn and 0 cudaMalloc OOM; cleared automatically by unload_gpu().
-    void set_borrow_arena(void* dev_ptr, size_t bytes);
+    // When strict=true, allocations never spill to cudaMalloc outside the borrowed arena (#12592).
+    void set_borrow_arena(void* dev_ptr, size_t bytes, bool strict = false);
+    size_t arena_act_capacity() const;  // remaining activation bytes available inside the active borrow arena (0 if none)
     bool encode_cpu_fallback(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h,
                              int& grid_w, std::string& err, const std::function<bool()>& cancel_fn = {});
     bool is_ondemand_gpu() const;
@@ -80,6 +82,9 @@ struct NcxVision {
 // Universal ALL-GPU Dynamic Elastic Vision policy (v0.2.47): "auto" and "gpu" pick GPU on all CUDA/HIP devices
 // (with elastic expert-tail borrow/shed + immediate unload and automatic 70%-capped CPU fallback on OOM); "cpu" forces CPU.
 bool ncx_vision_pick_gpu(const std::string& mode, int cuda_device, std::string* why = nullptr);
+
+// (tests) The one-kernel WMMA attention of RDNA3/RDNA4 against a plain loop on the CPU: false when it cannot run here (why), else the largest difference.
+bool ncx_vision_attention_check(int cuda_device, double* worst, std::string* why);
 
 // Load an image file (PNG/JPEG/BMP/... via stb_image), composite alpha on white, resize (bicubic, PIL-style
 // antialiased support when shrinking) to target_h x target_w and normalise with the Pixtral/CLIP mean/std.

@@ -68,21 +68,21 @@ __global__ void k_group_pairs_bucket_hip(
 }
 
 static int hip_grouped_arch_gen() {
-    static int gen = 0;
-    if (gen != 0) return gen;
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) return -1;
+    const int idx = dev & 15;
+    static int gens[16] = {};
+    if (gens[idx] != 0) return gens[idx];
     cudaDeviceProp p{};
+    int gval = -1;
     if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
         const char* g = p.gcnArchName;
-        if (std::strncmp(g, "gfx120", 6) == 0) gen = 12;
-        else if (std::strncmp(g, "gfx11", 5) == 0) gen = 11;
-        else if (std::strncmp(g, "gfx103", 6) == 0) gen = 10;
-        else gen = -1;
-    } else {
-        gen = -1;
+        if (std::strncmp(g, "gfx120", 6) == 0) gval = 12;
+        else if (std::strncmp(g, "gfx11", 5) == 0) gval = 11;
+        else if (std::strncmp(g, "gfx103", 6) == 0) gval = 10;
     }
-    return gen;
+    gens[idx] = gval;
+    return gval;
 }
 
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX12__) || defined(__GFX11__))
