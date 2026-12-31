@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -156,8 +157,8 @@ inline MoeWavePlan plan_moe_waves(
 
     for (size_t off = 0; off < M.size(); off += static_cast<size_t>(wave_sz)) {
         const size_t end = std::min(M.size(), off + static_cast<size_t>(wave_sz));
-        plan.cold_waves.emplace_back(M.begin() + static_cast<ptrdiff_t>(off),
-                                     M.begin() + static_cast<ptrdiff_t>(end));
+        plan.cold_waves.emplace_back(M.begin() + static_cast<std::ptrdiff_t>(off),
+                                     M.begin() + static_cast<std::ptrdiff_t>(end));
     }
     return plan;
 }
