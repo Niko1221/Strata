@@ -664,8 +664,13 @@ __global__ void df_shared_down_kernel(const uint8_t* __restrict__ w, const Q81Bl
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
         float p[2];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #pragma unroll
         for (int k = 0; k < 2; ++k) p[k] = fmaf(d[r][k] * dx[k], (float) __dp4a((int) q[r][k][1], u[k][1], __dp4a((int) q[r][k][0], u[k][0], 0)), 0.0f);
+#else
+        (void) d; (void) dx; (void) q; (void) u;
+        p[0] = p[1] = 0.0f;
+#endif
         sum[r] = p[0] + p[1];
     }
     const float v = s26ts::tsum<4>(sum, lane);
