@@ -20844,7 +20844,7 @@ int main(int argc, char** argv) {
         auto spill_held_key = [&](uint64_t key) -> bool {
             const auto it = spill_done.find(key);
             if (it == spill_done.end()) return false;
-            if (spill.find(it->second).has_value()) return true;
+            if (spill.contains_serial(it->second)) return true;
             spill_done.erase(it);   // gone from SSD: allow re-persistence at idle/stop
             return false;
         };

@@ -406,6 +406,7 @@ void test(const fs::path& root) {
           "refuse write when only pinned entry occupies the cap");
     pinned.cancel();
     check(store.put(b, id, error, &next) && next && store.find(next) && !store.find(first), "retry after unpin");
+    check(store.contains_serial(next) && !store.contains_serial(first), "serial lookup follows eviction");
     store.close();
     check(store.open(root, used, error, nullptr, &id) && store.find(next), "retry survives restart");
     const auto before_compare = store.find(next)->used;
