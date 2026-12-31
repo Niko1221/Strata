@@ -473,6 +473,7 @@ kernel void ink_linear_q8row_mv1(
     constant int& N       [[buffer(3)]],
     constant int& K       [[buffer(4)]],
     constant int& M       [[buffer(5)]],
+    constant int& Ns      [[buffer(6)]],   // rows the tensor stores (its scale plane); N <= Ns rows are computed
     uint tg   [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     (void)M;
@@ -483,7 +484,7 @@ kernel void ink_linear_q8row_mv1(
     device const float* scales = (device const float*)W;
     const float sc0 = scales[row0], sc1 = h1 ? scales[row0 + 1] : 0.0f;
     const float sc2 = h2 ? scales[row0 + 2] : 0.0f, sc3 = h3 ? scales[row0 + 3] : 0.0f;
-    device const uchar* qbase = W + (size_t)N * 4;
+    device const uchar* qbase = W + (size_t)Ns * 4;
     device const char4* q0p = (device const char4*)(qbase + (size_t)row0 * K);
     device const char4* q1p = (device const char4*)(qbase + (size_t)(row0 + (h1 ? 1 : 0)) * K);
     device const char4* q2p = (device const char4*)(qbase + (size_t)(row0 + (h2 ? 2 : 0)) * K);
@@ -513,6 +514,7 @@ kernel void ink_linear_q8row_mm8(
     constant int& N       [[buffer(3)]],
     constant int& K       [[buffer(4)]],
     constant int& M       [[buffer(5)]],
+    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
     uint tg   [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
@@ -522,7 +524,7 @@ kernel void ink_linear_q8row_mm8(
     const int n0 = int(tg) * 64;
     if (n0 >= N) return;
     device const float* scales = (device const float*)W;
-    device const char* qw = (device const char*)(W + (size_t)N * 4);
+    device const char* qw = (device const char*)(W + (size_t)Ns * 4);
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (int k0 = 0; k0 < K; k0 += 32) {
         const int ar = int(tid >> 5), ac = int(tid & 31u);
@@ -560,6 +562,7 @@ kernel void ink_unembed_argmax_q8row(
     device int* part_i    [[buffer(3)]],
     constant int& N       [[buffer(4)]],
     constant int& K       [[buffer(5)]],
+    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
     uint tg   [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     threadgroup float sh_v[8];
@@ -570,7 +573,7 @@ kernel void ink_unembed_argmax_q8row(
     if (row0 < N) {
         const bool h1 = (row0 + 1) < N, h2 = (row0 + 2) < N, h3 = (row0 + 3) < N;
         device const float* scales = (device const float*)W;
-        device const uchar* qbase = W + (size_t)N * 4;
+        device const uchar* qbase = W + (size_t)Ns * 4;
         device const char4* q0p = (device const char4*)(qbase + (size_t)row0 * K);
         device const char4* q1p = (device const char4*)(qbase + (size_t)(row0 + (h1 ? 1 : 0)) * K);
         device const char4* q2p = (device const char4*)(qbase + (size_t)(row0 + (h2 ? 2 : 0)) * K);
@@ -798,6 +801,7 @@ kernel void ink_unembed_argmax_m_q8row(
     constant int& K       [[buffer(5)]],
     constant int& M       [[buffer(6)]],
     constant int& nparts  [[buffer(7)]],
+    constant int& Ns      [[buffer(8)]],   // stored rows (see ink_linear_q8row_mv1)
     uint tg   [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     threadgroup float sh_v[8 * 8];
@@ -808,7 +812,7 @@ kernel void ink_unembed_argmax_m_q8row(
     device const float* scales = (device const float*)W;
     const float sc0 = h0 ? scales[row0] : 0.0f;
     const float sc1 = h1 ? scales[row0 + 1] : 0.0f;
-    device const uchar* qbase = W + (size_t)N * 4;
+    device const uchar* qbase = W + (size_t)Ns * 4;
     device const char4* q0p = (device const char4*)(qbase + (size_t)(h0 ? row0 : 0) * K);
     device const char4* q1p = (device const char4*)(qbase + (size_t)(h1 ? (row0 + 1) : 0) * K);
     const int K4 = K >> 2;
@@ -959,6 +963,7 @@ kernel void ink_linear_q8row_mv(
     constant int& N       [[buffer(3)]],
     constant int& K       [[buffer(4)]],
     constant int& M       [[buffer(5)]],
+    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
     uint tg   [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     const uint sg = tid >> 5, lane = tid & 31;
@@ -968,8 +973,8 @@ kernel void ink_linear_q8row_mv(
     device const float* scales = (device const float*)W;
     const float sc0 = scales[row0];
     const float sc1 = has1 ? scales[row0 + 1] : 0.0f;
-    device const char4* q0p = (device const char4*)(W + (size_t)N * 4 + (size_t)row0 * K);
-    device const char4* q1p = (device const char4*)(W + (size_t)N * 4 + (size_t)(row0 + (has1 ? 1 : 0)) * K);
+    device const char4* q0p = (device const char4*)(W + (size_t)Ns * 4 + (size_t)row0 * K);
+    device const char4* q1p = (device const char4*)(W + (size_t)Ns * 4 + (size_t)(row0 + (has1 ? 1 : 0)) * K);
     const int K4 = K >> 2;
 
     if (M == 1) {
@@ -1042,6 +1047,7 @@ kernel void ink_linear_q8row_mm(
     constant int& N       [[buffer(3)]],
     constant int& K       [[buffer(4)]],
     constant int& M       [[buffer(5)]],
+    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
@@ -1051,7 +1057,7 @@ kernel void ink_linear_q8row_mm(
     const int m0 = int(tgp.y) * 32, n0 = int(tgp.x) * 64;
     if (m0 >= M || n0 >= N) return;
     device const float* scales = (device const float*)W;
-    device const char* qw = (device const char*)(W + (size_t)N * 4);
+    device const char* qw = (device const char*)(W + (size_t)Ns * 4);
     const int sgm = int(sg >> 2), sgn = int(sg & 3u);
     simdgroup_float8x8 acc[2][2];
     for (int i = 0; i < 2; ++i)
