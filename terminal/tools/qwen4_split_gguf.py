@@ -232,7 +232,10 @@ def main() -> int:
         and int(declared) == len(r.tensors) + 1
         and (
             trunk < 4
-            or {"token_embd.weight", "output.weight", "output_norm.weight"} <= first_names
+            or (
+                {"token_embd.weight", "output.weight"} <= first_names
+                and bool({"output_norm.weight", "output_hc_norm.weight"} & first_names)
+            )
         )
     )
     need_siblings = split_count > 1 and not ple_only_in_shard2 and bool(

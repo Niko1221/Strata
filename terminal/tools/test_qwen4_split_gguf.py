@@ -263,7 +263,7 @@ class TrunkView(unittest.TestCase):
             w.add_key_value("split.tensors.count", 9, gguf.GGUFValueType.UINT32)
             w.add_tensor("token_embd.weight", np.zeros((2, N), dtype=np.float32))
             w.add_tensor("output.weight", np.zeros((2, N), dtype=np.float32))
-            w.add_tensor("output_norm.weight", np.zeros((N,), dtype=np.float32))
+            w.add_tensor("output_hc_norm.weight", np.zeros((N,), dtype=np.float32))
             for layer in range(4):
                 w.add_tensor(f"blk.{layer}.plain.weight", np.full((3, N), layer + 1, dtype=np.float32))
             w.add_tensor("blk.4.mtp.weight", np.full((2, N), 9, dtype=np.float32))
@@ -305,7 +305,7 @@ class TrunkView(unittest.TestCase):
             w.add_uint16("split.count", 2)
             w.add_key_value("split.tensors.count", 8, gguf.GGUFValueType.UINT32)
             w.add_tensor("token_embd.weight", np.zeros((2, N), dtype=np.float32))
-            w.add_tensor("output_norm.weight", np.zeros((N,), dtype=np.float32))
+            w.add_tensor("output_hc_norm.weight", np.zeros((N,), dtype=np.float32))
             for layer in range(4):
                 w.add_tensor(f"blk.{layer}.plain.weight", np.zeros((3, N), dtype=np.float32))
             w.add_tensor("blk.4.mtp.weight", np.zeros((2, N), dtype=np.float32))
