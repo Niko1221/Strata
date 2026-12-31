@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 204 folders and 3 loose files, 2767 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 205 folders and 3 loose files, 2769 files in all.
 
 
 ## 2026-09
@@ -222,6 +222,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-26-community-2x-rtx-5060-ti-qwen4-ud-iq4-xs](2026-12-26-community-2x-rtx-5060-ti-qwen4-ud-iq4-xs/) | Community benchmark on 2x RTX 5060 Ti 16 GB — Qwen4-35B-A3B UD-IQ4_XS (Strata 0.2.44 / q4_lite 0.1.94 CUDA) | 27 |
 | [2026-12-26-community-4x-rtx-3060-qwen4-35b-a3b-ud-q6-k](2026-12-26-community-4x-rtx-3060-qwen4-35b-a3b-ud-q6-k/) | Community benchmark on NVIDIA GeForce RTX 3060 + NVIDIA GeForce RTX 3060 + NVIDIA GeForce RTX 3060 + NVIDIA GeForce RTX 3060 | 2 |
 | [2026-12-27-community-2x-rx-6900-xt-nemochonk-nano](2026-12-27-community-2x-rx-6900-xt-nemochonk-nano/) | Community benchmark: NemoChonk Nano 95B-A7B GSQ-RCO IQ3_S on 2x RX 6900 XT 16 GB (gfx1030), stock main and an opt-in branch | 31 |
+| [2026-12-27-community-780m-qwen4-35b-a3b-ud-iq3-xxs](2026-12-27-community-780m-qwen4-35b-a3b-ud-iq3-xxs/) | Community benchmark on AMD Radeon 780M (gfx1103), 32 GB RAM | 2 |
 | [2026-12-27-community-rx7700xt-qwen4-compact](2026-12-27-community-rx7700xt-qwen4-compact/) | Deployment performance: AMD Radeon RX 7700 XT 12 GB (gfx1101, Windows 10) — Qwen4-35B-A3B Compact and Qwen3.8-Flash-Next IQ3_XXS | 1 |
 | [2026-12-27-standard-quadro-rtx-5000-20261227T064857Z-f7e75c98](2026-12-27-standard-quadro-rtx-5000-20261227T064857Z-f7e75c98/) | Strata Community Contribution — Qwen4-35B-A3B on NVIDIA Turing (Quadro RTX 5000, sm_75) | 15 |
 | [2026-12-28-community-rtx-3060-rtx-3080-qwen4-35b-a3b-ud-iq4-xs](2026-12-28-community-rtx-3060-rtx-3080-qwen4-35b-a3b-ud-iq4-xs/) | Community benchmark on RTX 3060 12 GB + RTX 3080 10 GB (3080 on a PCIe x1 link) | 4 |
