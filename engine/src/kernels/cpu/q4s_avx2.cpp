@@ -72,6 +72,12 @@ void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, 
     alignas(32) int32_t qt[8][32];
     __m256 acc[16][4];
 
+    // SIMD unpack for the three codes the Qwen4 native pack actually uses (4, 5, 6 - see native_experts.txt:
+    // gu codes {4,5,6}, dn codes {4,5,6,8}).  Produces the SAME integers as q4s_unpack_sb_transposed, so the
+    // cvt + FMA chain below is untouched and 0-ULP parity with the scalar reference holds; only the
+    // byte->nibble extraction moves from ~20 scalar ops per lane to ~2 vector ops per 8 lanes.
+    const __m256i m15 = _mm256_set1_epi32(15);
+
     for (int r = r0; r < r1; ++r) {
         const uint8_t* row = wbase + static_cast<size_t>(r) * row_bytes;
         for (int t = 0; t < nt; ++t) {
@@ -90,7 +96,51 @@ void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, 
                 _mm256_set1_ps(D * tab.div255[blk[4]]),
                 _mm256_set1_ps(D * tab.div255[blk[5]]),
             };
-            q4s_unpack_sb_transposed(code, blk + 6, tab, e8p, qt);
+            const uint8_t* pl = blk + 6;
+            if (code == 4 || code == 5 || code == 6) {
+                // 4 chunks of 8 lanes; lane w of chunk c is superblock lane l = 8c + w.
+                // u holds the 8 little-endian u32 words of the low payload: word w = p[0..3] of lane w,
+                // so nibble j of p is (u >> 4j) & 15 - exactly the scalar extraction, vectorised.
+                for (int c = 0; c < 4; ++c) {
+                    const int l0 = 8 * c;
+                    const __m256i u = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pl + 4 * l0));
+                    if (code == 4) {
+                        for (int j = 0; j < 8; ++j)
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(&qt[j][l0]),
+                                               _mm256_and_si256(_mm256_srli_epi32(u, 4 * j), m15));
+                    } else if (code == 5) {
+                        // one high byte per lane: bit j of it is the 5th bit of lane value j
+                        const __m256i hi = _mm256_cvtepu8_epi32(
+                            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(pl + 128 + l0)));
+                        const __m256i m1 = _mm256_set1_epi32(1);
+                        for (int j = 0; j < 8; ++j) {
+                            const __m256i v = _mm256_and_si256(_mm256_srli_epi32(u, 4 * j), m15);
+                            const __m256i hb = _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(hi, j), m1), 4);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(&qt[j][l0]), _mm256_or_si256(v, hb));
+                        }
+                    } else {
+                        // two high bytes per lane (h0 for j<4, h1 for j>=4), two bits each
+                        const __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pl + 128 + 2 * l0));
+                        const __m256i h0 = _mm256_cvtepu8_epi32(_mm_shuffle_epi8(
+                            w, _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1)));
+                        const __m256i h1 = _mm256_cvtepu8_epi32(_mm_shuffle_epi8(
+                            w, _mm_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, -1, -1, -1, -1, -1, -1, -1, -1)));
+                        const __m256i m3 = _mm256_set1_epi32(3);
+                        for (int j = 0; j < 4; ++j) {
+                            const __m256i v = _mm256_and_si256(_mm256_srli_epi32(u, 4 * j), m15);
+                            const __m256i hb = _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h0, 2 * j), m3), 4);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(&qt[j][l0]), _mm256_or_si256(v, hb));
+                        }
+                        for (int k = 0; k < 4; ++k) {
+                            const __m256i v = _mm256_and_si256(_mm256_srli_epi32(u, 16 + 4 * k), m15);
+                            const __m256i hb = _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h1, 2 * k), m3), 4);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(&qt[4 + k][l0]), _mm256_or_si256(v, hb));
+                        }
+                    }
+                }
+            } else {
+                q4s_unpack_sb_transposed(code, pl, tab, e8p, qt);
+            }
 
             __m256 qf[4][8];
             for (int g = 0; g < 4; ++g) {

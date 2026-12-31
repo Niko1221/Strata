@@ -11,6 +11,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <set>
 #include <string>
 
 static int fails = 0;
@@ -69,15 +72,25 @@ int main() {
 
     const bool q4 = strata::core::q4_opt_enabled();
     const size_t q4n = q4 ? 2 : 0;
+#ifdef STRATA_Q4_LITE
+    const size_t q4n_nodpdl = q4 ? 1 : 0;
+#ifdef STRATA_Q4_OPT
+    const size_t kSm120Base = 24 + (q4 ? 6 : 0);
+#else
+    const size_t kSm120Base = 24;
+#endif
+#else
+    const size_t q4n_nodpdl = q4n;
 #ifdef STRATA_Q4_OPT
     const size_t kSm120Base = 24 + (q4 ? 7 : 0);
 #else
     const size_t kSm120Base = 24;
 #endif
+#endif
     // GB10 (12.1): unified 0.2.45 U5/R5 defaults (strictly separate from BW_BIG/BW_SMALL)
     {
         const auto t = nv_default_env(12, 1, false);
-        CHECK(t.size() == 19 + q4n);
+        CHECK(t.size() == 19 + q4n_nodpdl);
         CHECK(find(t, "STRATA_PF_FUSED") && *find(t, "STRATA_PF_FUSED") == "1");
         CHECK(find(t, "STRATA_PF_FUSED_KQ") && *find(t, "STRATA_PF_FUSED_KQ") == "1");
         CHECK(find(t, "STRATA_PF_FUSED_KQD") && *find(t, "STRATA_PF_FUSED_KQD") == "1");
@@ -109,7 +122,7 @@ int main() {
     put("STRATA_SM121_PERF", "0");
     CHECK(nv_default_env(12, 1, false).empty());
     put("STRATA_SM121_PERF", "1");
-    CHECK(nv_default_env(12, 1, false).size() == 19 + q4n);
+    CHECK(nv_default_env(12, 1, false).size() == 19 + q4n_nodpdl);
     unset("STRATA_SM121_PERF");
     // STRATA_PREFILL_NVFP4 resolution in builds without MMQ: w4a4 routes to fp4_tc where available and degrades to w4a8 (never FP16 cuBLAS) elsewhere
     {
@@ -188,10 +201,17 @@ int main() {
         CHECK(!find(t_small48, "STRATA_GDN_TC") && !find(t_small48, "STRATA_GDN_CONVL2"));
 #endif
         CHECK(find(t32, "STRATA_HC_BF16TC_PDL") && *find(t32, "STRATA_HC_BF16TC_PDL") == "1");
+#ifdef STRATA_Q4_LITE
+        CHECK(find(t32, "STRATA_HC_BF16TC_NG4") && *find(t32, "STRATA_HC_BF16TC_NG4") == "1");
+        CHECK(find(t32, "STRATA_HC_BF16TC_SM120") && *find(t32, "STRATA_HC_BF16TC_SM120") == "1");
+        CHECK(!find(t32, "STRATA_PF_GDN_PIPE") && !find(t32, "STRATA_Q4_D_PDL"));
+        CHECK(find(t32, "STRATA_PF_PRUNE_L39") && *find(t32, "STRATA_PF_PRUNE_L39") == "1");
+#else
         CHECK(find(t32, "STRATA_HC_BF16TC_NG") && *find(t32, "STRATA_HC_BF16TC_NG") == "4");
         CHECK(find(t32, "STRATA_HC_BF16TC_SM120") && *find(t32, "STRATA_HC_BF16TC_SM120") == "1");
         CHECK(find(t32, "STRATA_PF_GDN_PIPE") && *find(t32, "STRATA_PF_GDN_PIPE") == "1");
         CHECK(find(t32, "STRATA_PF_PRUNE_39") && *find(t32, "STRATA_PF_PRUNE_39") == "1");
+#endif
         CHECK(!find(t_small, "STRATA_PF_OWN_CHUNK") && !find(t_small, "STRATA_PF_GDN_DOUBLE_STAGE"));
         const auto t_big_12 = nv_default_env(12, 0, false, 32ull << 30, 12080, true, 170);
         CHECK(find(t_big_12, "STRATA_PF_OWN_CHUNK") && *find(t_big_12, "STRATA_PF_OWN_CHUNK") == "8192");
@@ -224,7 +244,13 @@ int main() {
         CHECK(t12.size() == 30 + q4n && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
         CHECK(!find(t12, "STRATA_VERIFY_DEVICE_HITS") && !find(t12, "STRATA_VHEAD_BITPLANE"));
         const auto t24 = nv_default_env(8, 9, false, 24ull << 30);
+#ifdef STRATA_Q4_LITE
+        CHECK(t24.size() == 32 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE") &&
+              find(t24, "STRATA_DF2_TREE16_CAL") && *find(t24, "STRATA_DF2_TREE16_CAL") == "1");
+        CHECK(!find(t12, "STRATA_DF2_TREE16_CAL"));
+#else
         CHECK(t24.size() == 31 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE"));
+#endif
         CHECK(!find(t24, "STRATA_ADAPT_FETCH"));
         CHECK(nv_default_env(8, 9, true).empty());
         put("STRATA_SM89_PERF", "0");
@@ -306,15 +332,19 @@ int main() {
         CHECK(t80.size() == 22 + q4n && find(t80, "STRATA_HC_UPMIX") && find(t80, "STRATA_PF_FUSED_KQ") &&
               find(t80, "STRATA_PF_FUSED_KQD") && *find(t80, "STRATA_PF_FUSED_KQD") == "1" &&
               !find(t80, "STRATA_EXPERT_I8_KQUANTS"));
-        CHECK(t90.size() == 17 + q4n && find(t90, "STRATA_HC_UPMIX") && find(t90, "STRATA_QFUSE") &&
+        CHECK(t90.size() == 17 + q4n_nodpdl && find(t90, "STRATA_HC_UPMIX") && find(t90, "STRATA_QFUSE") &&
               find(t90, "STRATA_PF_FUSED_KQ") && *find(t90, "STRATA_PF_FUSED_KQ") == "1" &&
               find(t90, "STRATA_PF_FUSED_KQD") && *find(t90, "STRATA_PF_FUSED_KQD") == "1" &&
               !find(t90, "STRATA_EXPERT_I8_KQUANTS"));
-        CHECK(t100.size() == 16 + q4n && find(t100, "STRATA_HC_UPMIX") && !find(t100, "STRATA_PREFILL_NVFP4"));
+        CHECK(t100.size() == 16 + q4n_nodpdl && find(t100, "STRATA_HC_UPMIX") && !find(t100, "STRATA_PREFILL_NVFP4"));
         CHECK(t61.size() == 11 && find(t61, "STRATA_PASCAL_DP4A") && *find(t61, "STRATA_PASCAL_DP4A") == "1" &&
               find(t61, "STRATA_EXPERT_I8_KQUANTS") && *find(t61, "STRATA_EXPERT_I8_KQUANTS") == "2");
         CHECK(!find(nv_default_env(6, 0, false), "STRATA_EXPERT_I8_KQUANTS"));   // P100 lacks dp4a: stays off
+#ifdef STRATA_Q4_LITE
+        CHECK(!find(t90, "STRATA_Q4_D_PDL") && !find(t100, "STRATA_Q4_D_PDL"));
+#else
         CHECK((find(t90, "STRATA_Q4_D_PDL") != nullptr) == q4 && (find(t100, "STRATA_Q4_D_PDL") != nullptr) == q4);
+#endif
         CHECK(nv_default_env(8, 0, true).empty() && nv_default_env(9, 0, true).empty() && nv_default_env(10, 0, true).empty() && nv_default_env(6, 1, true).empty());
         put("STRATA_SM80_PERF", "0"); put("STRATA_SM90_PERF", "0"); put("STRATA_SM100_PERF", "0"); put("STRATA_SM61_PERF", "0");
         CHECK(nv_default_env(8, 0, false).empty() && nv_default_env(9, 0, false).empty() && nv_default_env(10, 0, false).empty() && nv_default_env(6, 1, false).empty());
@@ -406,6 +436,11 @@ int main() {
         CHECK(!find(a16, "STRATA_VERIFY_DEVICE_HITS") && !find(a16, "STRATA_ADAPT_FETCH"));
         CHECK(find(a24, "STRATA_VERIFY_DEVICE_HITS") && *find(a24, "STRATA_VERIFY_DEVICE_HITS") == "1");
         CHECK(find(a24, "STRATA_VHEAD_BITPLANE") && *find(a24, "STRATA_VHEAD_BITPLANE") == "1");
+#ifdef STRATA_Q4_LITE
+        CHECK(find(a24, "STRATA_DF2_TREE16_CAL") && *find(a24, "STRATA_DF2_TREE16_CAL") == "1");
+        CHECK(!find(a16, "STRATA_DF2_TREE16_CAL"));
+        CHECK(!find(nv_default_env(12, 0, false, 32ull << 30), "STRATA_DF2_TREE16_CAL"));
+#endif
     }
     // round 0212: STRATA_MMQ_KQ=1 is a default for compute capability 8.0+ (owner yes 11-03), with its own off switches
     unset("STRATA_NV_KQ_DEFAULT");
@@ -536,7 +571,11 @@ int main() {
     unset("STRATA_DEFAULTS");
     // sm_120: STRATA_DF_PLE=1 is gated cleanly on CUDA 13.0+ (cudart_version >= 13000)
     {
+#ifdef STRATA_Q4_LITE
+        const size_t kSm120PleBase = kSm120Base + 14;  // F15: dead STRATA_PF_GDN_PIPE removed
+#else
         const size_t kSm120PleBase = kSm120Base + 15;  // +9 BW_BIG MXFP8/PDL + STRATA_PF_OWN_CHUNK + 4 #11014 0-ULP winners + STRATA_HC_BF16TC_SM120 on > 16 GiB (32 GiB)
+#endif
         unset("STRATA_DF_PLE");
         const auto t0 = nv_default_env(12, 0, false, 32ull << 30, 0);
         CHECK(t0.size() == kSm120PleBase + 1 && !find(t0, "STRATA_DF_PLE") && !find(t0, "STRATA_PF_GDN_DOUBLE_STAGE") && !find(t0, "STRATA_VHEAD_BITPLANE"));
@@ -552,6 +591,50 @@ int main() {
         unset("STRATA_SM120_PERF");
         CHECK(nv_default_env(12, 0, true, 32ull << 30, 13000).empty());
     }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_ENGINE_SRC_DIR)
+    // F15 CI gate: every env var emitted by nv_default_env() across all architectures MUST have a live reader
+    // in engine/src or engine/include (zero dead or misspelled env var names allowed).
+    {
+        namespace fs = std::filesystem;
+        std::set<std::string> emitted;
+        const int ccs[][2] = {{6, 0}, {6, 1}, {7, 0}, {7, 5}, {8, 0}, {8, 6}, {8, 9}, {9, 0}, {10, 0}, {12, 0}, {12, 1}};
+        const uint64_t vrams[] = {0, 12ull << 30, 24ull << 30, 32ull << 30, 128ull << 30};
+        const int sms[] = {0, 48, 84, 170};
+        for (const auto& cc : ccs)
+            for (const uint64_t vram : vrams)
+                for (const int cu : {0, 13000})
+                    for (const int sm : sms)
+                        for (const auto& kv : nv_default_env(cc[0], cc[1], false, vram, cu, true, sm))
+                            emitted.insert(kv.first);
+        CHECK(!emitted.empty());
+        std::set<std::string> missing = emitted;
+        const fs::path root(STRATA_ENGINE_SRC_DIR);
+        if (fs::exists(root / "src") && fs::exists(root / "include")) {
+            for (const char* sub : {"src", "include"}) {
+                for (const auto& ent : fs::recursive_directory_iterator(root / sub)) {
+                    if (!ent.is_regular_file()) continue;
+                    const std::string ext = ent.path().extension().string();
+                    if (ext != ".cpp" && ext != ".cu" && ext != ".cuh" && ext != ".hpp" && ext != ".h") continue;
+                    const std::string fname = ent.path().filename().string();
+                    if (fname == "nv_defaults.cpp" || fname == "nv_defaults_test.cpp" ||
+                        fname == "adapt_fetch_default_test.cpp") continue;
+                    std::ifstream ifs(ent.path(), std::ios::binary);
+                    if (!ifs) continue;
+                    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    for (auto it = missing.begin(); it != missing.end();) {
+                        const std::string needle = "\"" + *it + "\"";
+                        if (body.find(needle) != std::string::npos) it = missing.erase(it);
+                        else ++it;
+                    }
+                    if (missing.empty()) break;
+                }
+            }
+            for (const std::string& dead : missing)
+                std::printf("FAIL F15: nv_defaults.cpp emits env var with 0 live readers: %s\n", dead.c_str());
+            CHECK(missing.empty());
+        }
+    }
+#endif
     if (fails == 0) std::printf("nv_defaults_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

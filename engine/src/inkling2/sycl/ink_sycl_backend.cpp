@@ -152,7 +152,10 @@ public:
         fit.hidden = mc.hidden;
         fit.dflash2 = !df2_path.empty();
         fit.dspark = !fit.dflash2 && opts.enable_dspark && ink2::dormant_dspark_allowed() && model.m.dspark.present;
-        fit.vision = !opts.vision_path.empty();
+        // Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): 0 MiB upfront Vision reserve;
+        // loads lazily on demand in encode_image() and releases immediately unless all experts fit with >= 1 GiB free.
+        fit.vision = false;
+        vision_path_ = opts.vision_path;
         fit.kv_elem_bytes = want_fp8_kv ? 1 : 2;
         fit.sc_elem_bytes = (acfg.fast && acfg.use_bf16_sconv) ? 2 : 4;
         fit.intelarc_active = acfg.active;
@@ -184,9 +187,6 @@ public:
         if (!runner_.init(mod_, par, ctx, batch_cap, !fit.dflash2 && opts.enable_dspark && ink2::dormant_dspark_allowed(),
                           err, want_fp8_kv, df2_path)) {
             return false;
-        }
-        if (!opts.vision_path.empty()) {
-            if (!runner_.vis.load(opts.vision_path, err)) return false;
         }
         slot_used_.assign((size_t)par, 0);
         const size_t ckpt_cap = (size_t)std::min(par, kMaxCkptSlots);
@@ -530,9 +530,23 @@ public:
     }
 
     bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
-        if (!runner_.vis.loaded || img.file.empty()) return false;
+        if (vision_path_.empty() || img.file.empty()) return false;
+        if (!runner_.vis.loaded) {
+            if (!runner_.vis.load(vision_path_, err)) {
+                runner_.vis.release();
+                return false;
+            }
+        }
         int ntok = 0;
-        return runner_.vis.encode_image_file(img.file, out_embeds, ntok, err);
+        const bool ok = runner_.vis.encode_image_file(img.file, out_embeds, ntok, err);
+        const size_t gpu_mem = ink_sycl::dev_caps().global_mem;
+        const size_t used = ink_sycl::dev_bytes_allocated();
+        const size_t free_b = gpu_mem > used ? (gpu_mem - used) : 0;
+        const bool warm_keep = ok && mod_.n_host_experts == 0 && free_b >= runner_.vis.weight_bytes + (1ull << 30);
+        if (!ok || !warm_keep) {
+            runner_.vis.release();
+        }
+        return ok;
     }
 
     bool selfcheck(std::string& err) override {
@@ -625,6 +639,7 @@ private:
     KvDtype kv_dtype_ = KvDtype::FP16;
     int pending_gpu_index_ = 0;
     int pending_gpus_ = 1;
+    std::string vision_path_;
 };
 
 std::unique_ptr<InkBackend> make_sycl_backend(const BackendOpts* opts) {

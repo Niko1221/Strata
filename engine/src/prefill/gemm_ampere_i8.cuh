@@ -365,6 +365,34 @@ struct ShapeKeyHash {
 struct CachedAlgo {
     bool ok = false;
     cublasLtMatmulAlgo_t algo{};
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t lA = nullptr;
+    cublasLtMatrixLayout_t lB = nullptr;
+    cublasLtMatrixLayout_t lC = nullptr;
+};
+
+struct WCacheKey {
+    const void* ptr;
+    int ggml_type;
+    int64_t N;
+    int64_t K;
+    bool operator==(const WCacheKey& o) const {
+        return ptr == o.ptr && ggml_type == o.ggml_type && N == o.N && K == o.K;
+    }
+};
+struct WCacheKeyHash {
+    size_t operator()(const WCacheKey& k) const {
+        size_t h = std::hash<const void*>{}(k.ptr);
+        h ^= std::hash<int>{}(k.ggml_type) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= std::hash<int64_t>{}(k.N) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= std::hash<int64_t>{}(k.K) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+struct WCacheEntry {
+    int8_t* w_i8 = nullptr;
+    float* w_sc = nullptr;
+    size_t bytes = 0;
 };
 
 struct State {
@@ -375,7 +403,7 @@ struct State {
     bool failed = false;
     bool logged = false;
 
-    // Reusable activation buffers (bounded <= 64 MiB for x_i8 -> supports full-chunk shared reuse up to T=32K, K=2048!)
+    // Reusable activation buffers (bounded <= 96 MiB for x_i8 -> supports full-chunk shared reuse up to T=32K, K=2048!)
     int8_t* x_i8 = nullptr;
     size_t x_i8_cap = 0;
     float* x_sc = nullptr;
@@ -408,8 +436,85 @@ struct State {
     cudaStream_t cached_x_stream = nullptr;
 
     std::unordered_map<ShapeKey, CachedAlgo, ShapeKeyHash> algos;
+    std::unordered_map<WCacheKey, WCacheEntry, WCacheKeyHash> wcache;
+    size_t wcache_used = 0;
+    int64_t wcache_budget = -1;
+    bool wcache_logged = false;
+    bool wcache_full = false;
+
+    size_t get_wcache_budget() {
+        if (wcache_budget < 0) {
+            const char* v = std::getenv("STRATA_AMPERE_I8_WCACHE_MIB");
+            if (v && v[0]) {
+                wcache_budget = std::max<int64_t>(0, std::atoll(v)) << 20;
+            } else {
+                wcache_budget = 512ll << 20;  // 512 MiB default, guarded by 256 MiB free VRAM floor
+            }
+        }
+        return (size_t) wcache_budget;
+    }
+
+    bool lookup_wcache(const void* ptr, int ggml_type, int64_t N, int64_t K,
+                       const int8_t*& out_i8, const float*& out_sc) const {
+        if (!ptr || wcache.empty()) return false;
+        auto it = wcache.find(WCacheKey{ptr, ggml_type, N, K});
+        if (it == wcache.end()) return false;
+        out_i8 = it->second.w_i8;
+        out_sc = it->second.w_sc;
+        return true;
+    }
+
+    bool try_store_wcache(const void* ptr, int ggml_type, int64_t N, int64_t K,
+                          const int8_t* src_i8, const float* src_sc, cudaStream_t s) {
+        if (!ptr || wcache_full || ggml_type == 8) return false;
+        const size_t budget = get_wcache_budget();
+        if (budget == 0) { wcache_full = true; return false; }
+        const size_t wi8_bytes = (((size_t) N * (size_t) K + 255u) & ~size_t(255u));
+        const size_t wsc_bytes = (((size_t) N * sizeof(float) + 255u) & ~size_t(255u));
+        const size_t entry_bytes = wi8_bytes + wsc_bytes;
+        if (wcache_used + entry_bytes > budget) { wcache_full = true; return false; }
+        size_t free_vram = 0, total_vram = 0;
+        constexpr size_t kReserveFloor = 256ull << 20;
+        if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess || free_vram <= entry_bytes + kReserveFloor) {
+            wcache_full = true;
+            std::fprintf(stderr, "prefill ampere_i8: W_i8 cache sealed at %zu MiB (%zu matrices, free %zu MiB)\n",
+                         wcache_used >> 20, wcache.size(), free_vram >> 20);
+            return false;
+        }
+        uint8_t* buf = nullptr;
+        if (cudaMalloc(reinterpret_cast<void**>(&buf), entry_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            wcache_full = true;
+            return false;
+        }
+        int8_t* dst_i8 = reinterpret_cast<int8_t*>(buf);
+        float* dst_sc = reinterpret_cast<float*>(buf + wi8_bytes);
+        if (cudaMemcpyAsync(dst_i8, src_i8, (size_t) N * (size_t) K, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+            cudaMemcpyAsync(dst_sc, src_sc, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cudaFree(buf);
+            return false;
+        }
+        wcache.emplace(WCacheKey{ptr, ggml_type, N, K}, WCacheEntry{dst_i8, dst_sc, entry_bytes});
+        wcache_used += entry_bytes;
+        if (!wcache_logged) {
+            wcache_logged = true;
+            std::fprintf(stderr, "prefill ampere_i8: persistent W_i8 cache active (budget %zu MiB, reserve 256 MiB)\n",
+                         budget >> 20);
+        }
+        return true;
+    }
 
     ~State() {
+        for (auto& kv : wcache) {
+            if (kv.second.w_i8) cudaFree(kv.second.w_i8);
+        }
+        for (auto& kv : algos) {
+            if (kv.second.lC) cublasLtMatrixLayoutDestroy(kv.second.lC);
+            if (kv.second.lB) cublasLtMatrixLayoutDestroy(kv.second.lB);
+            if (kv.second.lA) cublasLtMatrixLayoutDestroy(kv.second.lA);
+            if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+        }
         if (x_i8) cudaFree(x_i8);
         if (x_sc) cudaFree(x_sc);
         if (w_i8) cudaFree(w_i8);
@@ -477,32 +582,27 @@ struct State {
 
     bool matmul_i8(const int8_t* dW, const int8_t* dX, int32_t* dY, int M, int N_tok, int K, int ldc, cudaStream_t s) {
         if (failed || lt == nullptr) return false;
-        cublasLtMatmulDesc_t desc = nullptr;
-        cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
-        cublasStatus_t st = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32I, CUDA_R_32I);
-        if (st != CUBLAS_STATUS_SUCCESS) return false;
-
-        const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-        if (st == CUBLAS_STATUS_SUCCESS)
-            st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lA, CUDA_R_8I, K, M, K);
-        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lB, CUDA_R_8I, K, N_tok, K);
-        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lC, CUDA_R_32I, M, N_tok, ldc);
-
-        bool ok = false;
-        if (st == CUBLAS_STATUS_SUCCESS) {
-            const ShapeKey key{M, N_tok, K, ldc};
-            auto it = algos.find(key);
-            if (it == algos.end()) {
-                CachedAlgo ca{};
+        const ShapeKey key{M, N_tok, K, ldc};
+        auto it = algos.find(key);
+        if (it == algos.end()) {
+            CachedAlgo ca{};
+            cublasStatus_t st = cublasLtMatmulDescCreate(&ca.desc, CUBLAS_COMPUTE_32I, CUDA_R_32I);
+            const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+            if (st == CUBLAS_STATUS_SUCCESS)
+                st = cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+            if (st == CUBLAS_STATUS_SUCCESS)
+                st = cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&ca.lA, CUDA_R_8I, K, M, K);
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&ca.lB, CUDA_R_8I, K, N_tok, K);
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&ca.lC, CUDA_R_32I, M, N_tok, ldc);
+            if (st == CUBLAS_STATUS_SUCCESS) {
                 cublasLtMatmulPreference_t pref = nullptr;
                 if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                     cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
                                                          sizeof(ws_bytes));
                     cublasLtMatmulHeuristicResult_t hr{};
                     int nres = 0;
-                    if (cublasLtMatmulAlgoGetHeuristic(lt, desc, lA, lB, lC, lC, pref, 1, &hr, &nres) ==
+                    if (cublasLtMatmulAlgoGetHeuristic(lt, ca.desc, ca.lA, ca.lB, ca.lC, ca.lC, pref, 1, &hr, &nres) ==
                             CUBLAS_STATUS_SUCCESS &&
                         nres > 0) {
                         ca.ok = true;
@@ -510,20 +610,21 @@ struct State {
                     }
                     cublasLtMatmulPreferenceDestroy(pref);
                 }
-                it = algos.emplace(key, ca).first;
             }
-            if (it->second.ok) {
-                const int32_t alpha = 1, beta = 0;
-                const cublasStatus_t ms = cublasLtMatmul(lt, desc, &alpha, dW, lA, dX, lB, &beta, dY, lC, dY, lC,
-                                                         &it->second.algo, ws, ws_bytes, s);
-                ok = (ms == CUBLAS_STATUS_SUCCESS);
+            if (!ca.ok) {
+                if (ca.lC) { cublasLtMatrixLayoutDestroy(ca.lC); ca.lC = nullptr; }
+                if (ca.lB) { cublasLtMatrixLayoutDestroy(ca.lB); ca.lB = nullptr; }
+                if (ca.lA) { cublasLtMatrixLayoutDestroy(ca.lA); ca.lA = nullptr; }
+                if (ca.desc) { cublasLtMatmulDescDestroy(ca.desc); ca.desc = nullptr; }
             }
+            it = algos.emplace(key, ca).first;
         }
-        if (lC) cublasLtMatrixLayoutDestroy(lC);
-        if (lB) cublasLtMatrixLayoutDestroy(lB);
-        if (lA) cublasLtMatrixLayoutDestroy(lA);
-        if (desc) cublasLtMatmulDescDestroy(desc);
-        return ok;
+        if (!it->second.ok) return false;
+        const int32_t alpha = 1, beta = 0;
+        const cublasStatus_t ms = cublasLtMatmul(lt, it->second.desc, &alpha, dW, it->second.lA, dX, it->second.lB,
+                                                 &beta, dY, it->second.lC, dY, it->second.lC,
+                                                 &it->second.algo, ws, ws_bytes, s);
+        return (ms == CUBLAS_STATUS_SUCCESS);
     }
 
     // Run one K-slice [k_off, k_off + k_len) via INT8 cublasLtMatmul.
@@ -531,30 +632,45 @@ struct State {
     bool run_i8_slice(const uint16_t* X, bool x_is_bf16, uint64_t x_epoch,
                       const void* w_q8_0, const uint16_t* w_16, bool w_is_bf16,
                       float* Y, int64_t T, int64_t N, int64_t K_tot, int64_t k_off, int64_t k_len,
-                      int64_t ldy, float beta, cudaStream_t s) {
+                      int64_t ldy, float beta, cudaStream_t s,
+                      const int8_t* w_cached_i8 = nullptr, const float* w_cached_sc = nullptr,
+                      const void* w_cache_key_ptr = nullptr, int w_cache_ggml_type = -1) {
         if ((k_len & 15) != 0 || (N & 15) != 0) return false;
         if ((((uintptr_t) X & 15u) != 0)) return false;
         if (w_16 != nullptr && (((uintptr_t) w_16 & 15u) != 0)) return false;
 
-        // Quantize weight slice W[N, k_len] -> w_i8, w_sc
-        if (!grow_buf(w_i8, w_i8_cap, (size_t) N * (size_t) k_len, s) ||
-            !grow_buf(w_sc, w_sc_cap, (size_t) N * sizeof(float), s)) {
-            return false;
+        const int8_t* use_wi8 = w_cached_i8;
+        const float* use_wsc = w_cached_sc;
+        if (use_wi8 == nullptr || use_wsc == nullptr) {
+            // Quantize weight slice W[N, k_len] -> w_i8, w_sc
+            if (!grow_buf(w_i8, w_i8_cap, (size_t) N * (size_t) k_len, s) ||
+                !grow_buf(w_sc, w_sc_cap, (size_t) N * sizeof(float), s)) {
+                return false;
+            }
+            if (w_q8_0 != nullptr) {
+                dequant_q8_0_rows_to_i8_kernel<<<(unsigned) N, 256, 0, s>>>(
+                    static_cast<const uint8_t*>(w_q8_0), (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
+            } else if (w_is_bf16) {
+                quant_rows_16_to_i8_kernel<true><<<(unsigned) N, 256, 0, s>>>(
+                    w_16, (int) N, (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
+            } else {
+                quant_rows_16_to_i8_kernel<false><<<(unsigned) N, 256, 0, s>>>(
+                    w_16, (int) N, (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
+            }
+            if (cudaGetLastError() != cudaSuccess) return false;
+            use_wi8 = w_i8;
+            use_wsc = w_sc;
+            if (w_cache_key_ptr != nullptr && k_off == 0 && k_len == K_tot) {
+                try_store_wcache(w_cache_key_ptr, w_cache_ggml_type, N, K_tot, w_i8, w_sc, s);
+            }
         }
-        if (w_q8_0 != nullptr) {
-            dequant_q8_0_rows_to_i8_kernel<<<(unsigned) N, 256, 0, s>>>(
-                static_cast<const uint8_t*>(w_q8_0), (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
-        } else if (w_is_bf16) {
-            quant_rows_16_to_i8_kernel<true><<<(unsigned) N, 256, 0, s>>>(
-                w_16, (int) N, (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
-        } else {
-            quant_rows_16_to_i8_kernel<false><<<(unsigned) N, 256, 0, s>>>(
-                w_16, (int) N, (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
-        }
-        if (cudaGetLastError() != cudaSuccess) return false;
 
-        // Determine whether full X_i8 fits in <= 64 MiB (enabling shared X_i8 reuse across sibling projections!)
+#ifdef STRATA_Q4_LITE
+        // Determine whether full X_i8 fits in <= 96 MiB (enabling shared X_i8 reuse even for T=16384, K=6144!)
+        constexpr size_t kMaxXBytes = 96ull << 20;
+#else
         constexpr size_t kMaxXBytes = 64ull << 20;
+#endif
         const int64_t T_pad_all = (T + 15) & ~15LL;
         const bool can_cache_x = ((size_t) T_pad_all * (size_t) k_len <= kMaxXBytes);
 
@@ -584,10 +700,10 @@ struct State {
                 cached_x_epoch = x_epoch;
                 cached_x_stream = s;
             }
-            return launch_gemm_and_epilogue(x_i8, x_sc, Y, T, N, k_len, ldy, beta, s);
+            return launch_gemm_and_epilogue(use_wi8, use_wsc, x_i8, x_sc, Y, T, N, k_len, ldy, beta, s);
         }
 
-        // Giant T*K (> 64 MiB): slice along T cleanly without caching X_i8
+        // Giant T*K (> 96 MiB): slice along T cleanly without caching X_i8
         invalidate_x();
         int64_t t_slice = (int64_t) (kMaxXBytes / (size_t) k_len) & ~15LL;
         if (t_slice < 16) t_slice = 16;
@@ -607,13 +723,13 @@ struct State {
                     X + t0 * K_tot, (int) rows, (int) rows_pad, (int) k_len, (int) k_off, (int) K_tot, x_i8, x_sc);
             }
             if (cudaGetLastError() != cudaSuccess) return false;
-            if (!launch_gemm_and_epilogue(x_i8, x_sc, Y + t0 * ldy, rows, N, k_len, ldy, beta, s)) return false;
+            if (!launch_gemm_and_epilogue(use_wi8, use_wsc, x_i8, x_sc, Y + t0 * ldy, rows, N, k_len, ldy, beta, s)) return false;
         }
         return true;
     }
 
-    bool launch_gemm_and_epilogue(const int8_t* x_q, const float* x_s, float* Y,
-                                  int64_t rows, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s) {
+    bool launch_gemm_and_epilogue(const int8_t* use_wi8, const float* use_wsc, const int8_t* x_q, const float* x_s,
+                                  float* Y, int64_t rows, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s) {
         const dim3 ep_blk(256);
         const unsigned ep_gx = (unsigned) (((N + 3) / 4 + 255) / 256);
 
@@ -623,18 +739,18 @@ struct State {
             const int64_t rows_rem = rows - rows_main;
             if (rows_main > 0) {
                 int32_t* y_i32 = reinterpret_cast<int32_t*>(Y);
-                if (!matmul_i8(w_i8, x_q, y_i32, (int) N, (int) rows_main, (int) K, (int) N, s)) return false;
+                if (!matmul_i8(use_wi8, x_q, y_i32, (int) N, (int) rows_main, (int) K, (int) N, s)) return false;
                 epilogue_i32_to_f32_kernel<<<dim3(ep_gx, (unsigned) rows_main), ep_blk, 0, s>>>(
-                    y_i32, (int) N, x_s, w_sc, Y, (int) ldy, (int) rows_main, (int) N, 0.0f);
+                    y_i32, (int) N, x_s, use_wsc, Y, (int) ldy, (int) rows_main, (int) N, 0.0f);
                 if (cudaGetLastError() != cudaSuccess) return false;
             }
             if (rows_rem > 0) {
                 const size_t tail_bytes = (size_t) 16 * (size_t) N * sizeof(int32_t);
                 if (!grow_buf(y_tmp, y_tmp_cap, tail_bytes, s)) return false;
                 int32_t* ty = static_cast<int32_t*>(y_tmp);
-                if (!matmul_i8(w_i8, x_q + rows_main * K, ty, (int) N, 16, (int) K, (int) N, s)) return false;
+                if (!matmul_i8(use_wi8, x_q + rows_main * K, ty, (int) N, 16, (int) K, (int) N, s)) return false;
                 epilogue_i32_to_f32_kernel<<<dim3(ep_gx, (unsigned) rows_rem), ep_blk, 0, s>>>(
-                    ty, (int) N, x_s + rows_main, w_sc, Y + rows_main * ldy, (int) ldy, (int) rows_rem, (int) N, 0.0f);
+                    ty, (int) N, x_s + rows_main, use_wsc, Y + rows_main * ldy, (int) ldy, (int) rows_rem, (int) N, 0.0f);
                 if (cudaGetLastError() != cudaSuccess) return false;
             }
             return true;
@@ -649,9 +765,9 @@ struct State {
         for (int64_t r0 = 0; r0 < rows; r0 += y_slice) {
             const int64_t n = std::min<int64_t>(y_slice, rows - r0);
             const int64_t n_pad = (n + 15) & ~15LL;
-            if (!matmul_i8(w_i8, x_q + r0 * K, ty, (int) N, (int) n_pad, (int) K, (int) N, s)) return false;
+            if (!matmul_i8(use_wi8, x_q + r0 * K, ty, (int) N, (int) n_pad, (int) K, (int) N, s)) return false;
             epilogue_i32_to_f32_kernel<<<dim3(ep_gx, (unsigned) n), ep_blk, 0, s>>>(
-                ty, (int) N, x_s + r0, w_sc, Y + r0 * ldy, (int) ldy, (int) n, (int) N, beta);
+                ty, (int) N, x_s + r0, use_wsc, Y + r0 * ldy, (int) ldy, (int) n, (int) N, beta);
             if (cudaGetLastError() != cudaSuccess) return false;
         }
         return true;
@@ -660,13 +776,19 @@ struct State {
     // Run full GEMM via INT8 cublasLtMatmul (optionally K-grouped for high-dynamic-range shapes).
     bool run_i8(const uint16_t* X, bool x_is_bf16, uint64_t x_epoch,
                 const void* w_q8_0, const uint16_t* w_16, bool w_is_bf16,
-                float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s) {
+                float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s,
+                const void* w_cache_key_ptr = nullptr, int w_cache_ggml_type = -1) {
         if (T < min_t_threshold() || N < 64 || K < 128 || (N & 15) != 0 || (K & 15) != 0) return false;
         if (ldy <= 0) ldy = N;
         const int kg = k_group_size();
         if (kg <= 0 || K <= kg) {
+            const int8_t* cw_i8 = nullptr;
+            const float* cw_sc = nullptr;
+            if (w_cache_key_ptr != nullptr) {
+                lookup_wcache(w_cache_key_ptr, w_cache_ggml_type, N, K, cw_i8, cw_sc);
+            }
             return run_i8_slice(X, x_is_bf16, x_epoch, w_q8_0, w_16, w_is_bf16,
-                                Y, T, N, K, 0, K, ldy, beta, s);
+                                Y, T, N, K, 0, K, ldy, beta, s, cw_i8, cw_sc, w_cache_key_ptr, w_cache_ggml_type);
         }
         for (int64_t k0 = 0; k0 < K; k0 += kg) {
             const int64_t kl = std::min<int64_t>(kg, K - k0);

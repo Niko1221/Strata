@@ -78,10 +78,18 @@ void check(const char* what) {
 // if null, it records the hit and zeros this CTA's slice of the output buffer so
 // downstream SwiGLU / routed-combine sees exact 0.0f without an illegal address fault.
 __device__ unsigned int g_decode_null_expert_hits = 0u;
+#ifdef STRATA_Q4_LITE
+__device__ unsigned int* g_decode_null_expert_mapped = nullptr;
+#endif
 
 __device__ __forceinline__ void iq_record_null_expert() {
     if (blockIdx.x == 0u && threadIdx.x == 0u) {
         atomicAdd(&g_decode_null_expert_hits, 1u);
+#ifdef STRATA_Q4_LITE
+        if (g_decode_null_expert_mapped != nullptr) {
+            atomicAdd(g_decode_null_expert_mapped, 1u);
+        }
+#endif
     }
 }
 
@@ -10385,6 +10393,42 @@ uint32_t native_expert_null_hits_take() noexcept {
     }
     return static_cast<uint32_t>(prev);
 }
+#ifdef STRATA_Q4_LITE
+volatile uint32_t* native_expert_null_hits_mapped(int device) noexcept {
+    if (device < 0 || device >= 16) return nullptr;
+    static std::mutex mu;
+    static uint32_t* host_ptrs[16] = {};
+    static bool tried[16] = {};
+    std::lock_guard<std::mutex> lk(mu);
+    if (!tried[device]) {
+        tried[device] = true;
+        int prev_dev = -1;
+        (void) cudaGetDevice(&prev_dev);
+        if (cudaSetDevice(device) == cudaSuccess) {
+            uint32_t* h = nullptr;
+            void* m = nullptr;
+            if (cudaHostAlloc(reinterpret_cast<void**>(&h), sizeof(uint32_t) * 4u, cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostGetDevicePointer(&m, h, 0) == cudaSuccess) {
+                h[0] = 0u;
+                unsigned int* dev_p = reinterpret_cast<unsigned int*>(m);
+                if (cudaMemcpyToSymbol(g_decode_null_expert_mapped, &dev_p, sizeof(dev_p)) == cudaSuccess) {
+                    host_ptrs[device] = h;
+                } else {
+                    cudaGetLastError();
+                    cudaFreeHost(h);
+                }
+            } else {
+                cudaGetLastError();
+                if (h != nullptr) cudaFreeHost(h);
+            }
+            if (prev_dev >= 0 && prev_dev != device) (void) cudaSetDevice(prev_dev);
+        } else {
+            cudaGetLastError();
+        }
+    }
+    return host_ptrs[device];
+}
+#endif
 
 namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");

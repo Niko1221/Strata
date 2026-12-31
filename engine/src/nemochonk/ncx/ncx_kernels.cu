@@ -798,6 +798,23 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
     }
 }
 
+#if defined(STRATA_USE_HIP)
+__global__ void k_expert_combine_hip_3x(const float* __restrict__ y, const float* __restrict__ wts, int K10,
+                                        __nv_bfloat16* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int j = blockIdx.x * 256 + threadIdx.x;
+    if (j >= 768) return;
+    float acc = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        if (k >= K10) break;
+        const float w = wts[t * K10 + k];
+        if (w != 0.f) acc = fmaf(y[((size_t)t * K10 + k) * 768 + j], w, acc);
+    }
+    out[(size_t)t * 768 + j] = __float2bfloat16_rn(acc);
+}
+#endif
+
 __global__ void k_expert_combine_f64(const float* __restrict__ y, const float* __restrict__ wts, int K10,
                                      __nv_bfloat16* __restrict__ out) {
     const int t = blockIdx.x;
@@ -876,6 +893,7 @@ void set_grouped_f16(bool) {}
 static bool launch_expert_pairs_grouped_h(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, cudaStream_t) { return false; }
 #else
 #include "ncx_oldtc_experts.cuh"  // sp-pp-old: FP16 wmma variant for sm_70 / sm_75
+#include "ncx_s60_decode.cuh"     // FP16 HFMA2 experts for sm_60 decode
 void set_grouped_f16(bool on) { g_grouped_h_on = on ? 1 : 0; }
 #endif
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
@@ -948,6 +966,13 @@ bool launch_colw2_hip(int code, const ExpDesc* tab, const uint8_t* const* colw2_
 void set_iq_dedup(bool on) { iqexp::g_iq_dedup_default = on ? 1 : 0; }
 void prealloc_verify_scratch() { (void)iqexp::ensure_vbuf(); }
 #endif
+bool reserve_expert_verify() {
+#if defined(STRATA_USE_HIP)
+    return true;
+#else
+    return iqexp::ensure_vbuf() != nullptr;
+#endif
+}
 
 // Dedicated cleanroom GSQ-RCO IQ* / Q4_K / Q8_0 FP32 fallback (used only when sc.aq == nullptr or NCX_IQ_FP32=1)
 __global__ void k_expert_iq_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
@@ -1071,6 +1096,9 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
         if (g_probe) g_probe("x_w2");
         return;
     }
+#if !defined(STRATA_USE_HIP)
+    if (launch_expert_pairs_f16(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
+#endif
     if (g_expert_mode != 2) {
         for (int p0 = 0; p0 < np; p0 += 65535) {
             const int chunk = std::min(65535, np - p0);
@@ -1115,7 +1143,7 @@ void launch_expert_combine(const float* y, const float* wts, int T, int K10, __n
     if (T > 8) k_expert_combine_f64<<<T, 256, 0, st>>>(y, wts, K10, z_out);
     else       k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
 #else
-    k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
+    k_expert_combine_hip_3x<<<dim3(3, T), 256, 0, st>>>(y, wts, K10, z_out);
 #endif
     if (g_probe) g_probe("x_combine");
 }
@@ -1126,6 +1154,15 @@ void launch_expert_combine_accum(const ExpDesc* tab, const int32_t* ids, const f
 void launch_expert_combine_accum_f64(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
                                      double* z_acc, bool first_group, cudaStream_t st) {
     k_expert_combine_accum_f64<<<T, 256, 0, st>>>(tab, ids, y, wts, K10, z_acc, first_group ? 1 : 0);
+}
+bool launch_gemv_iq_argmax_hip(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
+                               float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return hipiq::launch_gemv_iq_argmax_hip(code, raw, x, M, N, K, scratch_f32, out_id, out_val, st);
+#else
+    (void)code; (void)raw; (void)x; (void)M; (void)N; (void)K; (void)scratch_f32; (void)out_id; (void)out_val; (void)st;
+    return false;
+#endif
 }
 void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st) {
     const unsigned blocks = (unsigned)std::min<size_t>((n + 255) / 256, 65535);
@@ -2343,6 +2380,10 @@ void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, in
     dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st);
 }
 
+bool launch_topk_det_fast_mb(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
+    return dsapp::launch_topk_det_fast_mb_impl(scores, stride, topk_out, pos_start, T, topk, st);
+}
+
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
@@ -2572,7 +2613,7 @@ void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, i
     }
 #else
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
-    if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
+    if (!iq_fp32 && M >= 1 && M <= 16 && K <= 12288 && (K & 255) == 0) {
         iqtrunk::launch_gemv_iq_q8_impl<__nv_bfloat16>(code, raw, x, M, N, K, act, cs, y, st);
         return;
     }
@@ -2587,7 +2628,7 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
     if (hip_iq_on && hipiq::launch_gemv_iq_hip<false, float>(code, raw, x, M, N, K, 0.0f, y, st)) return;
 #else
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
-    if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
+    if (!iq_fp32 && M >= 1 && M <= 16 && K <= 12288 && (K & 255) == 0) {
         iqtrunk::launch_gemv_iq_q8_impl<float>(code, raw, x, M, N, K, false, 0.0f, y, st);
         return;
     }
@@ -2665,6 +2706,16 @@ __global__ void k_kv_hot_init_prefix(int32_t* __restrict__ tok_to_slot, int32_t*
         tok_to_slot[i] = i;
         slot_tok[i] = i;
     }
+}
+
+// Rows [p0, p0 + n) are being rewritten (a decode window writes over the drafts the last one rejected): forget their VRAM copies.
+__global__ void k_kv_hot_forget(int32_t* __restrict__ tok_to_slot, int32_t* __restrict__ slot_tok, int p0, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t s = tok_to_slot[p0 + i];
+    if (s < 0) return;
+    slot_tok[s] = -1;
+    tok_to_slot[p0 + i] = -1;
 }
 
 __global__ void k_kv_hot_plan(const int32_t* __restrict__ topk_in,
@@ -2792,6 +2843,11 @@ void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int 
     k_kv_hot_init_prefix<<<(n_prefix + 255) / 256, 256, 0, st>>>(d_tok_to_slot, d_slot_tok, n_prefix);
 }
 
+void launch_kv_hot_forget(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int p0, int n, cudaStream_t st) {
+    if (n <= 0) return;
+    k_kv_hot_forget<<<(n + 255) / 256, 256, 0, st>>>(d_tok_to_slot, d_slot_tok, p0, n);
+}
+
 void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
                          const void* d_kc_host, const void* d_vc_host,
                          void* d_res_kc, void* d_res_vc, size_t kv_rb,
@@ -2805,5 +2861,48 @@ void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_in
                                      res_cells, sink_slots);
     k_kv_hot_copy<<<128, 128, 0, st>>>(d_kc_host, d_vc_host, d_res_kc, d_res_vc,
                                        d_miss_tok, d_miss_slot, d_meta, kv_rb);
+}
+
+__global__ void k_kv_hot_scatter_staged(const void* __restrict__ d_stg_k,
+                                        const void* __restrict__ d_stg_v,
+                                        void* __restrict__ d_res_kc,
+                                        void* __restrict__ d_res_vc,
+                                        const int32_t* __restrict__ miss_slot,
+                                        int n_rows, size_t kv_rb) {
+    const int row_u4 = (int)(kv_rb >> 4);
+    const int tid = threadIdx.x;
+    const uint8_t* ks = static_cast<const uint8_t*>(d_stg_k);
+    const uint8_t* vs = static_cast<const uint8_t*>(d_stg_v);
+    uint8_t* kr = static_cast<uint8_t*>(d_res_kc);
+    uint8_t* vr = static_cast<uint8_t*>(d_res_vc);
+    for (int idx = blockIdx.x; idx < n_rows; idx += gridDim.x) {
+        const size_t s_off = (size_t)idx * kv_rb;
+        const size_t r_off = (size_t)miss_slot[idx] * kv_rb;
+        if (tid < row_u4) {
+            reinterpret_cast<uint4*>(kr + r_off)[tid] = reinterpret_cast<const uint4*>(ks + s_off)[tid];
+        } else if (tid >= 64 && (tid - 64) < row_u4) {
+            const int j = tid - 64;
+            reinterpret_cast<uint4*>(vr + r_off)[j] = reinterpret_cast<const uint4*>(vs + s_off)[j];
+        }
+    }
+}
+
+void launch_kv_hot_plan_only(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
+                             int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
+                             int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
+                             int res_cells, int sink_slots, cudaStream_t st) {
+    if (n_indices <= 0) return;
+    k_kv_hot_plan<<<1, 256, 0, st>>>(d_topk_in, d_topk_out, n_indices,
+                                     d_tok_to_slot, d_slot_tok, d_slot_epoch,
+                                     d_miss_tok, d_miss_slot, d_meta,
+                                     res_cells, sink_slots);
+}
+
+void launch_kv_hot_scatter_staged(const void* d_stg_k, const void* d_stg_v,
+                                  void* d_res_kc, void* d_res_vc,
+                                  const int32_t* d_miss_slot, int n_rows, size_t kv_rb, cudaStream_t st) {
+    if (n_rows <= 0) return;
+    const int blocks = (n_rows < 128) ? n_rows : 128;
+    k_kv_hot_scatter_staged<<<blocks, 128, 0, st>>>(d_stg_k, d_stg_v, d_res_kc, d_res_vc, d_miss_slot, n_rows, kv_rb);
 }
 }  // namespace ncx

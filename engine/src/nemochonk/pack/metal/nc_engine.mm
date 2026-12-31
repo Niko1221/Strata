@@ -649,8 +649,9 @@ struct Engine {
         memcpy([IMG_ROWS contents], rows.data(), size_t(img_patch_n) * sizeof(uint32_t));
     }
 
-    void init_e8f_and_iq_tables(const uint8_t* e8p_src_2048) {
+    bool init_e8f_and_iq_tables(const uint8_t* e8p_src_2048) {
         if (!E8F) E8F = nb(2048u + sizeof(HostDeviceIqTables));
+        if (!E8F) return false;
         uint8_t* base = (uint8_t*)[E8F contents];
         if (e8p_src_2048) memcpy(base, e8p_src_2048, 2048);
         else memset(base, 0, 2048);
@@ -665,14 +666,17 @@ struct Engine {
         memcpy(htab.kvalues_iq4nl, iqtab::kvalues_iq4nl, sizeof(htab.kvalues_iq4nl));
         memcpy(htab.kmask_iq2xs,   iqtab::kmask_iq2xs,   sizeof(htab.kmask_iq2xs));
         memcpy(base + 2048u, &htab, sizeof(htab));
+        return true;
     }
 
-    void init_ones768() {
+    bool init_ones768() {
         if (!ONES768) {
             ONES768 = nb(768u * 4u);
+            if (!ONES768) return false;
             float* p = (float*)[ONES768 contents];
             for (int i = 0; i < 768; ++i) p[i] = 1.0f;
         }
+        return true;
     }
 
     bool load_gguf(std::string& err) {
@@ -781,8 +785,10 @@ struct Engine {
                 resset = [dev newResidencySetWithDescriptor:rd error:&e2];
             }
         }
-        init_e8f_and_iq_tables(nullptr);
-        init_ones768();
+        if (!init_e8f_and_iq_tables(nullptr) || !init_ones768()) {
+            err = "failed to allocate GGUF lookup tables";
+            return false;
+        }
 
         // NC_REPACK: 0 = raw all, 1 (default) = repack trunk only (+0.2 GiB, faster decode/prefill, zero expert RAM bloat), 2 = repack trunk + experts within UMA budget
         const int repack_env = getenv("NC_REPACK") ? atoi(getenv("NC_REPACK")) : 1;
@@ -1277,7 +1283,7 @@ struct Engine {
 
         if (is_gguf && !getenv("NC_FR1")) fr1 = 4u;
         if (!alloc_scratch(err)) return false;
-        alloc_fast();
+        if (!alloc_fast(err)) return false;
         if (resset) {
             [resset commit];
             [resset requestResidency];
@@ -1359,7 +1365,7 @@ struct Engine {
         }
         if (!tens.count("sq.e8p_tables")) { err = "pack has no sq.e8p_tables"; return false; }
         e8p_off = tens["sq.e8p_tables"].off;
-        init_ones768();
+        if (!init_ones768()) { err = "failed to allocate normalization buffer"; return false; }
         const auto& m = reader.manifest_json();
         (void)m;
         // block lids from manifest
@@ -1369,7 +1375,7 @@ struct Engine {
         for (int i = 0; i < 28; ++i) moe_slot[ml[i]] = i;
         if (is_gguf && !getenv("NC_FR1")) fr1 = 4u;
         if (!alloc_scratch(err)) return false;
-        alloc_fast();
+        if (!alloc_fast(err)) return false;
         if (resset) {
             [resset commit];
             [resset requestResidency];
@@ -1386,7 +1392,7 @@ struct Engine {
     bool build_chunked_sec4(uint8_t* fbase, const StrataFileHeaderV12& h,
                             const std::vector<StrataExpertEntryV11>& exps,
                             id<MTLBuffer> __strong& out_dir, std::vector<id<MTLBuffer>>& out_chunks,
-                            const char* tag, std::string& err) {
+                            const char* tag, std::string& err, bool defer_registration = false) {
         const auto& s4 = h.sections[4];
         out_chunks.clear();
         if (exps.empty() || s4.byte_length == 0) { out_dir = nil; return true; }
@@ -1445,11 +1451,11 @@ struct Engine {
                 return false;
             }
             out_chunks.push_back(buf);
-            track_buf(buf);
-            if (@available(macOS 15.0, *)) { if (resset) [resset addAllocation:buf]; }
+            if (!defer_registration) register_buffer(buf);
         }
 
-        out_dir = nb(exps.size() * sizeof(ExpertGpuDesc));
+        const size_t dir_bytes = exps.size() * sizeof(ExpertGpuDesc);
+        out_dir = defer_registration ? new_shared_buffer(dir_bytes) : nb(dir_bytes);
         if (!out_dir) { err = "failed to allocate GPU expert directory"; return false; }
         ExpertGpuDesc* dst = (ExpertGpuDesc*)[out_dir contents];
         for (size_t i = 0; i < exps.size(); ++i) {
@@ -1474,21 +1480,38 @@ struct Engine {
     }
 
     std::vector<id<MTLBuffer>> on_boundary;  // see nb()
-    id<MTLBuffer> nb(size_t bytes) {
+    id<MTLBuffer> new_shared_buffer(size_t bytes) {
         if (bytes == 0 || uint64_t(bytes) > uint64_t([dev maxBufferLength])) return nil;
         id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         // On M1, MPSMatrixMultiplication writes wrong rows where its result buffer crosses a 2 GiB boundary of the GPU address space.
         // Take another buffer then, and keep the rejected (never touched) one, so that nothing else is placed on the boundary.
         const bool m1 = [dev supportsFamily:MTLGPUFamilyApple7] && ![dev supportsFamily:MTLGPUFamilyApple8];
-        for (int i = 0; m1 && b && i < 8 && bytes <= (size_t(1) << 30) && ([b gpuAddress] >> 31) != (([b gpuAddress] + bytes - 1) >> 31); ++i) {
+        const auto crosses_2g = [&](id<MTLBuffer> buf) {
+            return m1 && buf && bytes <= (size_t(1) << 30) && ([buf gpuAddress] >> 31) != (([buf gpuAddress] + bytes - 1) >> 31);
+        };
+        for (int i = 0; i < 16 && crosses_2g(b); ++i) {
             on_boundary.push_back(b);
             b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        }
+        if (crosses_2g(b)) {
+            on_boundary.push_back(b);
+            fprintf(stderr, "M1 2 GiB GPU-address boundary could not be avoided for %zu-byte buffer\n", bytes);
+            return nil;
         }
         // Metal shared buffers are kernel demand-zeroed on first page fault; skip eager memset on large
         // buffers (> 4 MiB, e.g. 128K-1M KV caches) so unused context pages do not force-fault physical RAM.
         if (b && bytes <= (4u << 20)) memset([b contents], 0, bytes);
-        if (@available(macOS 15.0, *)) { if (resset && b) [resset addAllocation:b]; }
-        if (b) track_buf(b);
+        return b;
+    }
+
+    void register_buffer(id<MTLBuffer> b) {
+        if (@available(macOS 15.0, *)) { if (resset) [resset addAllocation:b]; }
+        track_buf(b);
+    }
+
+    id<MTLBuffer> nb(size_t bytes) {
+        id<MTLBuffer> b = new_shared_buffer(bytes);
+        if (b) register_buffer(b);
         return b;
     }
 
@@ -1722,7 +1745,17 @@ struct Engine {
         kv_peak_cap = kv_cap;
         CONVALL = nb(std::max<size_t>(1, gdp_idx.size()) * 16896 * 3 * 4);
         RECALL = nb(std::max<size_t>(1, gdp_idx.size()) * 196608 * 4);
-        if (!Sa || !LOGITS || !SCORES || !CONVALL || !RECALL) { err = "scratch allocation failed"; return false; }
+        if (!Sa || !Sb || !X || !XH || !XS || !PROJ || !CO ||
+            !QN || !KN || !BETA || !DECAY || !OG || !U || !UH || !UPD ||
+            !QB || !KB || !VB || !IKR || !QIN || !QI || !WI ||
+            !SEL || !SCORES || !ATT || !ATTH || !RL || !IDX || !WGT ||
+            !ZIN || !ZINH || !HQ || !AQ || !AHQ || !YQ || !AQH || !AHQH ||
+            !ZN || !XSH || !ZNH || !UPD2 || !HD || !HDH || !SH || !SHH ||
+            !MCNT || !MCUR || !MOFF || !MMETA || !MTILES || !MORD ||
+            !IDS || !LOGITS || !PV || !PI || !OUTTOK || !CONVALL || !RECALL) {
+            err = "scratch allocation failed";
+            return false;
+        }
         return true;
     }
 
@@ -1753,12 +1786,18 @@ struct Engine {
         // These kernels are dispatched with 1024 threads per threadgroup, but on M1 (Apple7) they compile to a lower limit (512 to 896),
         // and dispatching above it gives undefined results. Ask the compiler for a 1024-thread build when the default one is smaller.
         static const std::set<std::string> tg1024 = {"nc_gdp_step", "nc_expert_s1", "nc_gemv_act_rot_1", "nc_gemv_act_rot_2",
-                                                     "nc_gemv_act_rot_3", "nc_gemv_act_rot_4", "nc_gemv_act_rot_8"};
+                                                     "nc_gemv_act_rot_3", "nc_gemv_act_rot_4", "nc_gemv_act_rot_8",
+                                                     "nc_dsa_topk", "nc_dsa_topk_p4", "nc_argmax1", "nc_argmax2"};
         if (p && [p maxTotalThreadsPerThreadgroup] < 1024 && tg1024.count(name)) {
             MTLComputePipelineDescriptor* pd = [[MTLComputePipelineDescriptor alloc] init];
             pd.computeFunction = f;
             pd.maxTotalThreadsPerThreadgroup = 1024;
             p = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone reflection:nil error:&ne];
+            if (p && [p maxTotalThreadsPerThreadgroup] < 1024) {
+                fprintf(stderr, "PSO %s maxTotalThreadsPerThreadgroup=%lu < 1024\n", name,
+                        (unsigned long)[p maxTotalThreadsPerThreadgroup]);
+                exit(2);
+            }
         }
         if (!p) { fprintf(stderr, "PSO %s failed: %s\n", name, [[ne localizedDescription] UTF8String]); exit(2); }
         pso[name] = p;
@@ -1875,12 +1914,20 @@ struct Engine {
     bool use_dense_mpp = getenv("NC_DENSE_MPP") != nullptr;
     uint32_t mps_min_m = 128;
     id<MTLBuffer> XHH = nil, WHH = nil;
+    bool mps_half_failed = false, mps_float_failed = false;
     std::map<uint64_t, MPSMatrixMultiplication*> mps_cache;
 
-    void mps_gemm(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, size_t yoff, uint32_t ldy, uint32_t M, bool acc) {
+    bool mps_gemm(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, size_t yoff, uint32_t ldy, uint32_t M, bool acc) {
+        if (mps_half_failed) return false;
         if (!XHH) {
-            XHH = nb(size_t(TMAX) * 12288 * 2);
-            WHH = nb(size_t(58) * 1000 * 1000 * 2);
+            // Only retain the pair in the residency set and keepalive list once both exist.
+            id<MTLBuffer> xh = new_shared_buffer(size_t(TMAX) * 12288 * 2);
+            id<MTLBuffer> wh = xh ? new_shared_buffer(size_t(58) * 1000 * 1000 * 2) : nil;
+            if (!wh) { mps_half_failed = true; return false; }
+            XHH = xh;
+            WHH = wh;
+            register_buffer(XHH);
+            register_buffer(WHH);
         }
         GemvP p{w.rows, w.cols, ldx, ldy, M, 0u, w.code, 0};
         PSO_SET("nc_f2h");
@@ -1913,11 +1960,14 @@ struct Engine {
         MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:y offset:yoff descriptor:dc];
         [mm encodeToCommandBuffer:cur_cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
         E = new_encoder();
+        return true;
     }
 
     id<MTLBuffer> WHF = nil;
-    void mps_gemm_f32(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t M) {
+    bool mps_gemm_f32(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t M) {
+        if (mps_float_failed) return false;
         if (!WHF) WHF = nb(size_t(2) * 1000 * 1000 * 4);
+        if (!WHF) { mps_float_failed = true; return false; }
         GemvP p{w.rows, w.cols, ldx, w.rows, M, 0u, w.code, 0};
         PSO_SET("nc_dequant_f");
         [E setBuffer:sec1 offset:w.off atIndex:0];
@@ -1941,14 +1991,14 @@ struct Engine {
         MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:y descriptor:dc];
         [mm encodeToCommandBuffer:cur_cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
         E = new_encoder();
+        return true;
     }
 
     void gemv(const Tensor& w, id<MTLBuffer> x, size_t xoff, uint32_t ldx, id<MTLBuffer> y, size_t yoff, uint32_t ldy,
               uint32_t M, bool acc, bool exact = false) {
         if (use_mps && exact && !acc && cur_cb && M >= mps_min_m && xoff == 0 && yoff == 0 && w.code != 0 && ldy == w.rows &&
             (w.cols % 256u) == 0u && size_t(w.rows) * w.cols <= 2000000ull) {
-            mps_gemm_f32(w, x, ldx, y, M);
-            return;
+            if (mps_gemm_f32(w, x, ldx, y, M)) return;
         }
         if (use_dense_mpp && use_mpp && !is_gguf && !exact && M >= gemm_min_m && w.code != 0 && (w.cols % 64u) == 0u) {
             const uint32_t bm = (M >= 64) ? 64u : 32u;
@@ -1965,8 +2015,7 @@ struct Engine {
         }
         if (use_mps && !exact && cur_cb && M >= mps_min_m && xoff == 0 && (yoff & 255u) == 0u && w.code != 0 &&
             w.rows >= 64u && (w.cols % 256u) == 0u && size_t(w.rows) * w.cols <= 58000000ull) {
-            mps_gemm(w, x, ldx, y, yoff, ldy, M, acc);
-            return;
+            if (mps_gemm(w, x, ldx, y, yoff, ldy, M, acc)) return;
         }
         if (!exact && M >= gemm_min_m && w.code != 0) {
             const bool big = force_bm ? (force_bm == 64) : (M >= 64);
@@ -2485,10 +2534,6 @@ struct Engine {
 
     // E8P + DeviceIqTables buffer (2048 B E8P at +0, 33952 B DeviceIqTables at +2048)
     id<MTLBuffer> E8F = nil;
-    void build_e8f() {
-        if (!is_gguf) init_e8f_and_iq_tables((const uint8_t*)[sec1 contents] + e8p_off);
-    }
-
     struct FastLayer {
         int lid = 0, gdp_i = -1, mslot = -1;
         bool has_mix = false, is_gdp = false, gdp_split = false, has_ffn = false, is_dense_ffn = false;
@@ -2614,8 +2659,11 @@ struct Engine {
         }
     }
 
-    void alloc_fast() {
-        build_e8f();
+    bool alloc_fast(std::string& err) {
+        if (!is_gguf && !init_e8f_and_iq_tables((const uint8_t*)[sec1 contents] + e8p_off)) {
+            err = "failed to allocate expert lookup tables";
+            return false;
+        }
         const size_t T = TMAX;
         QKV = nb(T * (4096 + 256 + 256 + 128) * 4);
         MOEF = nb(T * (512 + 768) * 4);
@@ -2629,7 +2677,13 @@ struct Engine {
         TOPK_GT   = nb(16u * 2048u * 4u);
         TOPK_EQ_K = nb(16u * 8192u * 4u);
         TOPK_EQ_I = nb(16u * 8192u * 4u);
+        if (!QKV || !MOEF || !QIW || !PACC || !PML || !SMGRP || !SMMETA || !TOPK_HIST ||
+            !TOPK_META || !TOPK_GT || !TOPK_EQ_K || !TOPK_EQ_I) {
+            err = "failed to allocate fast layer buffers";
+            return false;
+        }
         build_fast_layers();
+        return true;
     }
 
     void read2_off(id<MTLBuffer> st, uint64_t rl_off, uint64_t nw_off, uint32_t T, bool want_h, id<MTLBuffer> out, id<MTLBuffer> outh) {
@@ -3070,7 +3124,7 @@ struct Engine {
             }
         } else {
         if (!(skm & 2) && s1gen) {
-            PSO_SET(is_gguf ? "nc_expert_gemv_iq" : (er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv"));
+            PSO_SET(is_gguf ? "nc_expert_gemv_iq" : "nc_expert_gemv");
             [E setBuffer:sec3 offset:0 atIndex:1];
             [E setBuffer:IDX offset:0 atIndex:2];
             [E setBuffer:MOEF offset:size_t(T) * 512 * 4 atIndex:3];
@@ -3079,7 +3133,7 @@ struct Engine {
             ExpertP pg{1, uint32_t(slot), T * 10, 0};
             [E setBytes:&pg length:sizeof(pg) atIndex:6];
             [E setBuffer:E8F offset:0 atIndex:7];
-            [E dispatchThreadgroups:MTLSizeMake(1024 / (is_gguf ? 1 : (er > 1 ? er : 1)), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [E dispatchThreadgroups:MTLSizeMake(1024, T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             PSO_SET("nc_expert_act");
             [E setBuffer:HQ offset:0 atIndex:0];
             [E setBuffer:AQ offset:0 atIndex:1];
@@ -3108,7 +3162,7 @@ struct Engine {
             }
         }
         if (!(skm & 4)) {
-        PSO_SET(is_gguf ? "nc_expert_gemv_iq" : (er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv"));
+        PSO_SET(is_gguf ? "nc_expert_gemv_iq" : "nc_expert_gemv");
         [E setBuffer:sec3 offset:0 atIndex:1];
         [E setBuffer:IDX offset:0 atIndex:2];
         [E setBuffer:AQ offset:0 atIndex:3];
@@ -3117,7 +3171,7 @@ struct Engine {
         ExpertP p2{2, uint32_t(slot), T * 10, 0};
         [E setBytes:&p2 length:sizeof(p2) atIndex:6];
         [E setBuffer:E8F offset:0 atIndex:7];
-        [E dispatchThreadgroups:MTLSizeMake(192 / (is_gguf ? 1 : (er > 1 ? er : 1)), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [E dispatchThreadgroups:MTLSizeMake(192, T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         nobar = true;
         }
         if (!(skm & 32)) gemv(sw2, sw2.fwht ? SHH : SH, 0, 4096, UPD2, 0, 3072, T, false, true);
@@ -3327,6 +3381,26 @@ struct Engine {
     }
 
     bool load_mtp(const std::string& path, std::string& err) {
+        const size_t boundary = on_boundary.size();
+        @autoreleasepool {
+            if (load_mtp_buffers(path, err)) return true;
+            // The base model stays live on failure. Drop the no-copy views
+            // and partial scratch before releasing the file mapping.
+            mtp_ok = false;
+            mtp = {};
+            PAIR = PAIRH = U0 = U1 = HM = HROWS = HFINP = DLG = IDSM = MBUF = DTOKS = nil;
+            RHIST = CHIST = MTP_RES_MASK = MTP_KC = MTP_VC = MTP_KS = MTP_VS = nil;
+            PROXY_DVOCAB = PROXY_CODES = PROXY_SCALES = PROXY_XROT = PROXY_XH = PROXY_XSUM = nil;
+            PROXY_TM = PROXY_TZ = PROXY_CVAL = PROXY_CROW = PROXY_OUT = PROXY_CTX_ROWS = PROXY_CTX_TOKS = nil;
+            on_boundary.resize(boundary);
+        }
+        if (mtp_map) munmap(mtp_map, mtp_len);
+        mtp_map = nullptr;
+        mtp_len = 0;
+        return false;
+    }
+
+    bool load_mtp_buffers(const std::string& path, std::string& err) {
         const double t0 = now_s();
         if (!mtp_reader.open(path, err, true)) return false;
         const auto& h = mtp_reader.header();
@@ -3361,8 +3435,6 @@ struct Engine {
             out = [dev newBufferWithBytesNoCopy:mtp_map + s.file_offset length:s.byte_length
                                         options:MTLResourceStorageModeShared deallocator:nil];
             if (!out) { err = "newBufferWithBytesNoCopy failed (drafter)"; return false; }
-            track_buf(out);
-            if (resset) [resset addAllocation:out];
             return true;
         };
         if (!wrap(1, mtp.sec1)) return false;
@@ -3390,8 +3462,24 @@ struct Engine {
         // Zero-copy mmap of MTP Section 4 (chunked); for Hot-64 mode, mask router to Hot-64 MXFP4 experts so cold experts never page-fault
         const auto& mexps = mtp_reader.experts();
         if (mexps.size() != 512u) { err = "drafter pack expected 512 experts"; return false; }
-        if (!build_chunked_sec4(mtp_map, h, mexps, mtp.sec3, mtp.sec4_chunks, "mtp", err)) return false;
-        MTP_RES_MASK = nb(512);
+        if (!build_chunked_sec4(mtp_map, h, mexps, mtp.sec3, mtp.sec4_chunks, "mtp", err, true)) return false;
+        // Keep the optional drafter out of the keep-alive and residency sets
+        // until all fallible allocations have succeeded.
+        std::vector<id<MTLBuffer>> scratch;
+        auto allocate = [&](size_t bytes) {
+            id<MTLBuffer> buf = new_shared_buffer(bytes);
+            if (buf) scratch.push_back(buf);
+            return buf;
+        };
+        auto publish = [&]() {
+            if (mtp.sec1) register_buffer(mtp.sec1);
+            if (mtp.sec3) register_buffer(mtp.sec3);
+            for (auto buf : mtp.sec4_chunks) register_buffer(buf);
+            for (auto buf : scratch) register_buffer(buf);
+            if (resset) { [resset commit]; [resset requestResidency]; }
+        };
+        MTP_RES_MASK = allocate(512);
+        if (!MTP_RES_MASK) { err = "failed to allocate drafter mask"; return false; }
         uint8_t* rmask = (uint8_t*)[MTP_RES_MASK contents];
         mtp_need_rot = false;
         size_t mtp_exp_bytes = 0;
@@ -3431,19 +3519,28 @@ struct Engine {
             memcpy([E8F contents], (const uint8_t*)[mtp.sec1 contents] + mtp.e8p_off, 2048);
         }
         const size_t T = TMAX;
-        PAIR = nb(T * 6144 * 4); PAIRH = nb(T * 6144 * 4); U0 = nb(T * 3072 * 4); U1 = nb(T * 3072 * 4); HM = nb(T * 3072 * 4);
-        HROWS = nb(16 * 3072 * 4); HFINP = nb(T * 3072 * 4); DLG = nb(32768 * 4); IDSM = nb(T * 4); MBUF = nb(16); DTOKS = nb(16 * 4);
-        RHIST = nb(size_t(8) * 32 * 196608 * 4);
-        CHIST = nb(size_t(8) * 32 * 16896 * 3 * 4);
+        PAIR = allocate(T * 6144 * 4); PAIRH = allocate(T * 6144 * 4); U0 = allocate(T * 3072 * 4); U1 = allocate(T * 3072 * 4); HM = allocate(T * 3072 * 4);
+        HROWS = allocate(16 * 3072 * 4); HFINP = allocate(T * 3072 * 4); DLG = allocate(32768 * 4); IDSM = allocate(T * 4); MBUF = allocate(16); DTOKS = allocate(16 * 4);
+        RHIST = allocate(size_t(8) * 32 * 196608 * 4);
+        CHIST = allocate(size_t(8) * 32 * 16896 * 3 * 4);
         // Bounded symmetric-INT8 NoPE KV ring (~8.1 MiB @ 16K, replaces ~160 MiB @ 128K full FP16+indexer cache)
-        MTP_KC = nb(size_t(mtp_W) * 256u);
-        MTP_VC = nb(size_t(mtp_W) * 256u);
-        MTP_KS = nb(size_t(mtp_W) * 4u);
-        MTP_VS = nb(size_t(mtp_W) * 4u);
+        MTP_KC = allocate(size_t(mtp_W) * 256u);
+        MTP_VC = allocate(size_t(mtp_W) * 256u);
+        MTP_KS = allocate(size_t(mtp_W) * 4u);
+        MTP_VS = allocate(size_t(mtp_W) * 4u);
+        if (!PAIR || !PAIRH || !U0 || !U1 || !HM || !HROWS || !HFINP || !DLG || !IDSM || !MBUF || !DTOKS ||
+            !RHIST || !CHIST || !MTP_KC || !MTP_VC || !MTP_KS || !MTP_VS) {
+            err = "failed to allocate drafter scratch";
+            return false;
+        }
 
         // Cleanroom 2-bit unshrunk least-squares proxy draft head (16,384 base + 512 dynamic context = 16,896 rows)
         const bool have_ids32k = (sec2 != nil && dh_ids_off != 0) || is_gguf;
-        if (mtp_use_proxy && have_ids32k) {
+        if (mtp_use_proxy ? !have_ids32k : (!sec2 || !dh_ids_off || !dh_slab_off)) {
+            err = "draft head unavailable";
+            return false;
+        }
+        if (mtp_use_proxy) {
             std::vector<int32_t> gguf_ids32k;
             const int32_t* ids32k = nullptr;
             if (sec2 != nil && dh_ids_off != 0) {
@@ -3475,25 +3572,31 @@ struct Engine {
             }
             while (base_toks.size() < PROXY_BASE) base_toks.push_back(-1);
 
-            PROXY_DVOCAB = nb(size_t(PROXY_ROWS) * 4u);
-            PROXY_CODES = nb(size_t(PROXY_TILES) * 48u * 32u * 16u);
-            PROXY_SCALES = nb(size_t(PROXY_TILES) * 48u * 32u * 4u);
-            PROXY_XROT = nb(3072u * 4u);
-            PROXY_XH = nb(3072u * 2u);
-            PROXY_XSUM = nb(96u * 4u);
-            PROXY_TM = nb(size_t(PROXY_TILES) * 4u);
-            PROXY_TZ = nb(size_t(PROXY_TILES) * 4u);
-            PROXY_CVAL = nb(size_t(PROXY_TILES) * 4u * 4u);
-            PROXY_CROW = nb(size_t(PROXY_TILES) * 4u * 4u);
-            PROXY_OUT = nb(sizeof(MtpProxyResultH));
-            PROXY_CTX_ROWS = nb(size_t(PROXY_CTX) * 4u);
-            PROXY_CTX_TOKS = nb(size_t(PROXY_CTX) * 4u);
+            PROXY_DVOCAB = allocate(size_t(PROXY_ROWS) * 4u);
+            PROXY_CODES = allocate(size_t(PROXY_TILES) * 48u * 32u * 16u);
+            PROXY_SCALES = allocate(size_t(PROXY_TILES) * 48u * 32u * 4u);
+            PROXY_XROT = allocate(3072u * 4u);
+            PROXY_XH = allocate(3072u * 2u);
+            PROXY_XSUM = allocate(96u * 4u);
+            PROXY_TM = allocate(size_t(PROXY_TILES) * 4u);
+            PROXY_TZ = allocate(size_t(PROXY_TILES) * 4u);
+            PROXY_CVAL = allocate(size_t(PROXY_TILES) * 4u * 4u);
+            PROXY_CROW = allocate(size_t(PROXY_TILES) * 4u * 4u);
+            PROXY_OUT = allocate(sizeof(MtpProxyResultH));
+            PROXY_CTX_ROWS = allocate(size_t(PROXY_CTX) * 4u);
+            PROXY_CTX_TOKS = allocate(size_t(PROXY_CTX) * 4u);
+            if (!PROXY_DVOCAB || !PROXY_CODES || !PROXY_SCALES || !PROXY_XROT || !PROXY_XH || !PROXY_XSUM ||
+                !PROXY_TM || !PROXY_TZ || !PROXY_CVAL || !PROXY_CROW || !PROXY_OUT || !PROXY_CTX_ROWS || !PROXY_CTX_TOKS) {
+                err = "failed to allocate drafter proxy buffers";
+                return false;
+            }
 
             int32_t* dv = (int32_t*)[PROXY_DVOCAB contents];
             for (uint32_t i = PROXY_BASE; i < PROXY_ROWS; ++i) dv[i] = -1;
-            id<MTLBuffer> base_buf = nb(size_t(PROXY_BASE) * 4u);
+            id<MTLBuffer> base_buf = allocate(size_t(PROXY_BASE) * 4u);
+            if (!base_buf) { err = "failed to allocate drafter proxy tokens"; return false; }
             memcpy([base_buf contents], base_toks.data(), size_t(PROXY_BASE) * 4u);
-            if (resset) { [resset commit]; [resset requestResidency]; }
+            publish();
 
             const Tensor& lm = T_("output.weight");
             struct PackP { uint32_t lm_rows, lm_code, has_rows, pad; };
@@ -3515,13 +3618,13 @@ struct Engine {
                     double(size_t(PROXY_TILES) * 48u * 32u * 20u) / 1048576.0, lm.code,
                     mtp_W, double(size_t(mtp_W) * (512u + 8u)) / 1048576.0, mtp_dcut, now_s() - t0);
         } else {
-            if (resset) { [resset commit]; [resset requestResidency]; }
+            publish();
             fprintf(stderr, "[metal] Fast Partial-MTP loaded (legacy 32K head): %u/512 experts (%.1f MiB, top_k=%u), INT8 KV ring W=%u (%.1f MiB) in %.2fs\n",
                     n_loaded_exp, double(mtp_exp_bytes) / 1048576.0, mtp_topk,
                     mtp_W, double(size_t(mtp_W) * (512u + 8u)) / 1048576.0, now_s() - t0);
         }
-        mtp_ok = (mtp_use_proxy && have_ids32k) || (!mtp_use_proxy && sec2 != nil && dh_ids_off != 0 && dh_slab_off != 0);
-        return mtp_ok;
+        mtp_ok = true;
+        return true;
     }
 
     void mtp_reset_ring(uint32_t pos_lo = 0u) { mtp_mpos_lo = pos_lo; }
@@ -5857,12 +5960,6 @@ int main(int argc, char** argv) {
     if (!spec_pack.empty() && !eng.load_mtp(spec_pack, err)) {
         fprintf(stderr, "[nc] WARNING: drafter failed to load (%s: %s); continuing without speculative drafting\n",
                 spec_pack.c_str(), err.c_str());
-        eng.mtp_ok = false;
-        eng.mtp.sec1 = nil;
-        eng.mtp.sec3 = nil;
-        eng.mtp.sec4_chunks.clear();
-        eng.mtp.tens.clear();
-        if (eng.mtp_map) { munmap(eng.mtp_map, eng.mtp_len); eng.mtp_map = nullptr; eng.mtp_len = 0; }
     }
     if (!vision_pack.empty() && !no_vision) {
         std::string verr;

@@ -2475,6 +2475,11 @@ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids,
         impl_->cfg.sliding_window, impl_->swa_ring_cap, impl_->target_swa_oldest);
 }
 
+int GlimmerEngine::prepare_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                                         const std::function<int(int)>& clamp_fn) {
+    return match_cached_prefix(expanded_ids, reuse_prefix, clamp_fn);
+}
+
 bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
                                   std::vector<uint16_t>* out_bf16, std::string& err,
                                   const std::function<bool()>& should_cancel) {
@@ -3147,7 +3152,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
 bool GlimmerEngine::batch_admit(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
                                 const SampleOptions& opts, int32_t& out_first_token,
                                 bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
-                                std::string& out_err) {
+                                std::string& out_err,
+                                const std::function<void(int done, int total)>& on_prefill_chunk) {
+    (void)on_prefill_chunk;
     out_reused_tokens = 0;
     if (slot < 0 || slot >= impl_->n_batch_slots) {
         out_err = "slot out of range";

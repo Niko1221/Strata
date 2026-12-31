@@ -33,8 +33,7 @@ export function oldEncoding(file) {
 export function wayToOldFile(text, own = true) {
   const file = REFUSED.exec(text)?.[1], found = file && oldEncoding(file);
   if (!found) return '';
-  // Our Set-Content for 5.1 keeps the code page by itself, and takes UTF-8 for a new letter that it lacks. With -Encoding Default the letter becomes a ?.
-  const at = `-LiteralPath ${quoted(file)}`, as = ` -Encoding ${found === 'Default' && !own ? 'ansi' : found}`, set = found === 'Default' && own ? '' : as;
+  const at = `-LiteralPath ${quoted(file)}`, as = ` -Encoding ${found === 'Default' && !own ? 'ansi' : found}`, set = as;
   const what = { Default: 'text in the old Windows code page', UTF8: 'UTF-8 with broken letters in it (a change writes each of them as \ufffd)' }[found] ?? 'text in UTF-16';
   return `This file is ${what}. The file tools take only ${found === 'UTF8' ? 'whole ' : ''}UTF-8, so use pwsh for it.\nRead: Get-Content ${at}${as}\nChange: $t = Get-Content ${at} -Raw${as}; Set-Content ${at} $t.Replace('old', 'new')${set} -NoNewline`;
 }

@@ -256,14 +256,59 @@ if [ -n "${VISION:-}" ]; then
   set -- "$@" --vision "$v"; have=1
 fi
 [ -n "${VISION_TOKENS:-}" ] && { set -- "$@" --vision-tokens "$VISION_TOKENS"; have=1; }
+# Helper: return 0 when /data/install/strata-*.json belongs to the requested FAMILY/MODEL (or when neither is set).
+# #12331: GPU / GPU_ROLES staleness checks must NEVER wipe saved configs belonging to unrelated models on a shared volume.
+cfg_matches_target() {
+  "$PYBIN" -c '
+import json, os, re, sys
+path, fam_raw, mod_raw = sys.argv[1], sys.argv[2].strip(), sys.argv[3].strip()
+if not fam_raw and not mod_raw:
+    sys.exit(0)
+def norm(s):
+    return re.sub(r"[^a-z0-9]+", "", str(s or "").lower())
+base = os.path.basename(path).lower()
+stem = base[len("strata-"):-len(".json")] if base.startswith("strata-") and base.endswith(".json") else base
+try:
+    cfg = json.load(open(path, encoding="utf-8-sig"))
+except (OSError, ValueError):
+    cfg = {}
+if not isinstance(cfg, dict):
+    cfg = {}
+cfg_fam = str(cfg.get("family") or "").strip().lower()
+cfg_mod = str(cfg.get("model") or cfg.get("model_id") or "").strip().lower()
+if fam_raw:
+    fn = norm(fam_raw)
+    if cfg_fam:
+        if norm(cfg_fam) != fn and not (fn in ("qwen", "qwen35", "qwen38") and norm(cfg_fam) in ("qwen", "qwen35", "qwen38")):
+            sys.exit(1)
+    elif fn not in ("qwen", "qwen35", "qwen38"):
+        if fn not in norm(stem):
+            sys.exit(1)
+if mod_raw:
+    mn = norm(mod_raw)
+    m_low = mod_raw.lower()
+    mod_ok = (
+        (cfg_mod and norm(cfg_mod) == mn)
+        or stem == m_low
+        or stem.endswith("-" + m_low)
+        or stem.endswith("_" + m_low)
+        or norm(stem) == mn
+        or (fam_raw and norm(stem) == norm(fam_raw) + mn)
+    )
+    if not mod_ok:
+        sys.exit(1)
+sys.exit(0)
+' "$1" "${FAMILY:-}" "${MODEL:-}" 2>/dev/null
+}
 gpus="${GPUS:-${GPU:-}}"
 case "$gpus" in ""|all|ALL) ;; *)
   set -- "$@" --gpu "$gpus"; have=1
   # `launch --gpu` is applied when a model is first set up; a model that is already set up keeps its card. So that GPU / GPUS take effect on
-  # a volume that already has the model, run settings that name another card are dropped: setup writes them again from the files that are there.
+  # a volume that already has the model, run settings for THIS model that name another card are dropped: setup writes them again from the files that are there.
   want=$(printf '%s' "$gpus" | tr -d ' ')
   for c in /data/install/strata-*.json; do
     [ -f "$c" ] || continue
+    cfg_matches_target "$c" || continue
     cur=$("$PYBIN" -c 'import json, sys; g = json.load(open(sys.argv[1])).get("gpu"); print(",".join(map(str, g)) if isinstance(g, list) else ("" if g is None else g))' "$c" 2>/dev/null)
     if [ "$cur" != "$want" ]; then
       say "The saved run settings use graphics card '${cur:-default}', GPU/GPUS asks for '$want': making them again (model files are kept)."
@@ -272,14 +317,16 @@ case "$gpus" in ""|all|ALL) ;; *)
   done ;;
 esac
 # GPU_ROLES=1=main,0=helper: a role for each card (main, helper or off; cards you do not name are off).
-# #8540: also drop stale saved run settings whose saved gpu_roles differ from the requested roles so a prior
-# helper/card ordering never sticks across restarts.
+# #8540 / #12331: drop stale saved run settings ONLY for the target model whose saved gpu_roles conflict with the
+# requested roles, never wiping other models on a shared /data volume and never false-wiping when setup omits an
+# unused helper card from saved gpu_roles (0:None->helper).
 roles=$(printf '%s' "${GPU_ROLES:-}" | tr -d ' ')
 if [ -n "$roles" ]; then
   case "$gpus" in ""|all|ALL) ;; *) die "Set GPU_ROLES or GPU / GPUS, not both." 2 ;; esac
   set -- "$@" --gpu-roles "$roles"; have=1
   for c in /data/install/strata-*.json; do
     [ -f "$c" ] || continue
+    cfg_matches_target "$c" || continue
     mismatch=$("$PYBIN" -c '
 import json, sys
 want_raw = sys.argv[2]
@@ -303,8 +350,23 @@ if not isinstance(cur, dict):
     sys.exit(0)
 cur_norm = {str(k): str(v).strip().lower() for k, v in cur.items()}
 for k, v in want.items():
-    if cur_norm.get(k) != v:
-        print(f"{k}:{cur_norm.get(k)}->{v}")
+    got = cur_norm.get(k)
+    if v == "off":
+        if got not in (None, "off"):
+            print(f"{k}:{got}->off")
+            sys.exit(0)
+    elif v == "helper":
+        # #12331: if setup omitted a helper key (e.g. single-card fit or filtered card) leave the config intact
+        # instead of wiping it on every restart; only regenerate on an explicit conflict (main or off).
+        if got is not None and got != "helper":
+            print(f"{k}:{got}->helper")
+            sys.exit(0)
+    elif got != v:
+        print(f"{k}:{got}->{v}")
+        sys.exit(0)
+for k, got in cur_norm.items():
+    if got in ("main", "helper") and want.get(k, "off") == "off":
+        print(f"{k}:{got}->off")
         sys.exit(0)
 ' "$c" "$roles" 2>/dev/null)
     if [ -n "$mismatch" ]; then

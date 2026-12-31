@@ -65,3 +65,22 @@ def test_qwen4_saved_gguf_path_is_not_proof_of_a_runtime(tmp_path):
         assert cmd._inputs(a)['mtp_here'] is True
         (layer / 'dense.bin').unlink()
         assert cmd._inputs(a)['mtp_here'] is False
+
+
+def test_qwen4_mac_gguf_draft_layer_is_the_runtime_plus_the_converted_gguf(tmp_path):
+    """A Mac GGUF build's draft layer folder holds its vocabulary, and the Metal engine reads the draft layer from
+    the converted GGUF beside it (serve/qwen4_kind.py): the saved runtime is whole there WITHOUT the CUDA route's
+    `rt/dense.bin`. The picker must not call it "not downloaded" (0.2.45: it did, and MTP showed as Unavailable)."""
+    a, _ = config(tmp_path)
+    layer = tmp_path / 'mtp' / 'rt'
+    layer.mkdir(parents=True)
+    (layer / 'draft_vocab.bin').write_bytes(b'vocab')
+    a.config.write_text(json.dumps(dict(model_name='qwen4-35b-a3b-ud-iq4_xs',
+                                       qwen4_mtp=str(layer), backend='metal', args=[])))
+    with patch.object(cmd, '_hardware', return_value=('metal', None)), \
+         patch.object(drafting, 'installed_qwen4_engine_exe', return_value=None):
+        assert cmd._inputs(a)['mtp_here'] is False         # no draft GGUF beside the runtime folder yet: really missing
+        (layer.parent / 'mtp-q2_0.gguf').write_bytes(b'layer')
+        assert cmd._inputs(a)['mtp_here'] is True
+        (layer.parent / 'mtp-q2_0.gguf').unlink()
+        assert cmd._inputs(a)['mtp_here'] is False

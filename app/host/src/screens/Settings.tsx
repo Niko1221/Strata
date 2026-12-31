@@ -18,7 +18,7 @@ import { AboutVersions, SettingsUpdates } from '../components/SettingsUpdates';
 import { NativeOperations } from '../components/NativeOperations';
 import { FontChoice } from '../components/FontChoice';
 import { ElectricityPrice } from '../components/ElectricityPrice';
-import { ApprovalNotifySetting, AutoChatTitleSetting, AutoLoadModelSetting, AutoStartSetting, AutoUpdateCheckSetting, DoneSoundSetting, GoalEngineSetting, GoalNightSetting, HideFailedToolsSetting, NumberQuotesSetting, PortSetting, MinimizeSetting, TraySetting, WindowDrawingSetting, useGoalEngine, useGoalNight, useShellState } from '../components/ShellSettings';
+import { ApprovalNotifySetting, AutoChatTitleSetting, AutoLoadModelSetting, AutoStartSetting, AutoUpdateCheckSetting, DoneSoundSetting, GoalEngineSetting, GoalNightSetting, HideFailedToolsSetting, NumberQuotesSetting, PortSetting, MinimizeSetting, StartMinimizedSetting, TraySetting, WindowDrawingSetting, useGoalEngine, useGoalNight, useShellState } from '../components/ShellSettings';
 import { ModelPortSetting } from '../components/ModelPortSetting';
 import { DownloadSourceSetting } from '../components/DownloadSourceSetting';
 import { PromptCacheSpreadSetting } from '../components/PromptCacheSpreadSetting';
@@ -121,6 +121,7 @@ function SettingsView() {
             { section: 'General', label: 'Keep running when closed', hint: 'Closing the window hides it. Choose Quit Strata to stop the app.', aliases: 'tray background close notification area', control: <TraySetting shell={shell} save={saveShell} /> },
         ] : []),
         { section: 'General', label: 'Auto-run Strata at startup', hint: '', aliases: 'startup login boot launch automatically', control: shellError ?? <AutoStartSetting shell={shell} save={saveShell} /> },
+        ...(shell?.desktop ? [{ section: 'General', label: 'Start minimized', hint: 'Launch Strata minimized to the taskbar or tray instead of opening the window.', aliases: 'startup tray taskbar minimized hidden launch boot', control: <StartMinimizedSetting shell={shell} save={saveShell} /> }] : []),
         ...(goalEngine ? [{ section: 'General', label: 'Continuous goals', hint: 'With /goal, Strata works through a list of goals, checks each one and keeps versions you can go back to. Applies the next time Strata starts.', aliases: 'goal engine list loop autonomous versions improve', control: <GoalEngineSetting engine={goalEngine} set={setGoalEngine} /> }] : []),
         ...(night.goOn !== undefined ? [{ section: 'General', label: 'Go on with goals after a restart', hint: 'Goals that were at work go on one minute after Strata starts. Off: they wait for you.', aliases: 'goal resume continue night start', control: <GoalNightSetting label="Go on with goals after a restart" name="goOn" night={night} set={setNight} /> }] : []),
         ...(night.awake !== undefined ? [{ section: 'General', label: 'Keep the computer awake for goals', hint: 'While a goal works, or waits for up to 12 hours. The screen may go dark. Not on battery, and not with the lid closed.', aliases: 'goal sleep standby power night', control: <GoalNightSetting label="Keep the computer awake for goals" name="awake" night={night} set={setNight} /> }] : []),
