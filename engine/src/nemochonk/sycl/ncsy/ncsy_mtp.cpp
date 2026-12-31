@@ -1077,14 +1077,32 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     const double tv0 = now_s();
     m.t_draft += tv0 - td0;
 
-    // Batched lossless trunk verification: [y_cur, chain[0..K-1]]
+    // Target inputs: [y_cur, chain[0..K-1]].
     int32_t vt[MtpState::HIST_SLOTS];
     vt[0] = y_cur;
     for (int i = 0; i < K; ++i) vt[i + 1] = chain[i];
     const int T = K + 1;
     const int pos0 = E.past;
 
-    if (peer0 && h_stage) {
+    int32_t am[MtpState::HIST_SLOTS];
+    int n_acc = 0;
+    const bool ordered = E.is_gguf && !peer0 && !sampled;
+    if (ordered) {
+        // GGUF misses use different arithmetic on the CPU and GPU. Even a
+        // fully accepted batch delays expert promotions between its rows.
+        // Use the greedy entry for every row, including K == 0: forward()
+        // grows KV before the post-prompt expert exchange.
+        for (int r = 0; r < T; ++r) {
+            // Consume the preceding hidden state before forward overwrites
+            // it. The draft step has already appended y_cur when it ran.
+            if (r > 0 || !mtp_cell_done)
+                mtp_forward_batch(E, vt + r, r == 0 ? m.h_prev : E.hfin_raw, 1, true);
+            E.forward(vt + r, 1, nullptr, 1);
+            am[r] = E.next_token_greedy();
+            if (r == K || am[r] != chain[r] || chain[r] == EOS) break;
+            ++n_acc;
+        }
+    } else if (peer0 && h_stage) {
         peer0->record_hist = (K > 0);
         peer0->forward_stage0(vt, T, h_stage);
         peer0->record_hist = false;
@@ -1097,8 +1115,6 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
         E.record_hist = false;
     }
 
-    int32_t am[MtpState::HIST_SLOTS];
-    int n_acc = 0;
     if (sampled) {
         if (prep_sampler) prep_sampler(T);
         for (int r = 0; r <= K; ++r) {
@@ -1109,7 +1125,7 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
                 break;
             }
         }
-    } else {
+    } else if (!ordered) {
         argmax_rows(E.q, E.logits, E.V, E.am_d, T);
         E.q.memcpy(E.am_h, E.am_d, static_cast<size_t>(T) * sizeof(int32_t)).wait();
         for (int r = 0; r < T; ++r) am[r] = E.am_h[r];
@@ -1125,7 +1141,7 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     cost_measured(m, T, dt_ver * 1e3);
 
     // 1-launch GPU rollback of owned GDP layers to post-token slot n_acc (skipped on 100% accept!) + rewind DSA KV position!
-    if (K > 0 && n_acc < K) {
+    if (!ordered && K > 0 && n_acc < K) {
         if (m.rb_ready && m.n_rb > 0) {
             gdp_rollback_all(E.q, m.rb_for_slot(E.bound_slot), m.n_rb, n_acc, m.rb_max);
         }
@@ -1178,12 +1194,12 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     // Update LOOK history + dynamic context arena + sync MTP 8K KV ring + save h_prev
     if (n_acc > 0) mtp_note_tokens(E, chain, n_acc);
     mtp_note_tokens(E, &bonus, 1);
-    if (!mtp_cell_done) {
-        // When LOOK, calibrating, or paused OFF skipped mtp_draft_step(y_cur), append (y_cur, h_prev) to keep m.mpos 100% synced!
-        mtp_forward_batch(E, &y_cur, m.h_prev, 1, true);
+    if (!ordered) {
+        if (!mtp_cell_done) mtp_forward_batch(E, &y_cur, m.h_prev, 1, true);
+        if (n_acc > 0) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);
     }
-    if (n_acc > 0) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);
-    E.q.memcpy(m.h_prev, E.hfin_raw + static_cast<size_t>(n_acc) * E.D, static_cast<size_t>(E.D) * 4);
+    const int last_row = ordered ? 0 : n_acc;
+    E.q.memcpy(m.h_prev, E.hfin_raw + static_cast<size_t>(last_row) * E.D, static_cast<size_t>(E.D) * 4);
     m.t_post += now_s() - tp0;
     return static_cast<int>(emitted.size());
 }
