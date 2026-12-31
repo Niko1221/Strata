@@ -22,6 +22,7 @@
 #include "../glimmer_host_dequant.hpp"
 #include "../glimmer_cpu_selector.hpp"
 #include "../glimmer_suffix.hpp"
+#include "../glimmer_bpe_codec.hpp"
 #include "../glimmer_cpu_ffn.hpp"
 #include "../glimmer_kv_pool.hpp"
 #include "../glimmer_protocol.hpp"
@@ -3233,6 +3234,78 @@ static void test_suffix_peek_commit() {
     CHECK_TRUE(!csd.peek(16).has_draft(), "Non-matching 4-gram must return no draft");
 
     std::printf("[PASS] test_suffix_peek_commit\n");
+}
+
+static void test_suffix_shadow_codec_inkling2() {
+    std::vector<std::string> toks(256);
+    std::vector<int32_t> types(256, 1);
+    int ex = 0;
+    for (int b = 0; b < 256; ++b) {
+        const bool kept = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+        const uint32_t cp = kept ? static_cast<uint32_t>(b) : static_cast<uint32_t>(256 + ex++);
+        if (cp < 0x80u) toks[static_cast<size_t>(b)] = std::string(1, static_cast<char>(cp));
+        else toks[static_cast<size_t>(b)] = {static_cast<char>(0xC0u | (cp >> 6)), static_cast<char>(0x80u | (cp & 0x3Fu))};
+    }
+    const int32_t id_ctrl = static_cast<int32_t>(toks.size());
+    toks.push_back("<|endoftext|>"); types.push_back(3);
+    const int32_t id_html = static_cast<int32_t>(toks.size());
+    toks.push_back("HTMLParser"); types.push_back(1);
+    const int32_t id_123 = static_cast<int32_t>(toks.size());
+    toks.push_back("123"); types.push_back(1);
+    const int32_t id_456 = static_cast<int32_t>(toks.size());
+    toks.push_back("456"); types.push_back(1);
+
+    GlimmerBpeCodec codec;
+    std::string err;
+    CHECK_TRUE(codec.load_from_memory(toks, {}, "inkling2", /*ignore_merges=*/true, &types, &err),
+               "GlimmerBpeCodec::load_from_memory(inkling2) failed");
+    {
+        std::vector<int32_t> ids;
+        CHECK_TRUE(codec.encode("HTMLParser", 10, ids) && ids.size() == 1 && ids[0] == id_html,
+                   "inkling2 HTMLParser stays single piece");
+        CHECK_TRUE(codec.encode("1234567", 7, ids) && ids.size() == 3 && ids[0] == id_123 && ids[1] == id_456 && ids[2] == '7',
+                   "inkling2 digits split 123|456|7");
+        CHECK_TRUE(codec.encode("<|endoftext|>", 13, ids) && ids.size() > 1 && ids[0] != id_ctrl,
+                   "token_type != 1 excluded from normal encode()");
+    }
+    ShadowCodec sc;
+    sc.ctx = &codec;
+    sc.piece = [](void* c, int32_t id, const char** d, size_t* l) { return static_cast<const GlimmerBpeCodec*>(c)->piece(id, d, l); };
+    sc.decode = [](void* c, const int32_t* ids, size_t n, std::string& o) { return static_cast<const GlimmerBpeCodec*>(c)->decode(ids, n, o); };
+    sc.encode = [](void* c, const char* d, size_t l, std::vector<int32_t>& o) { return static_cast<const GlimmerBpeCodec*>(c)->encode(d, l, o); };
+
+    const std::string body = "def compute_total(items):\n    total = 0\n    for item in items:\n        total += item\n    return total\n";
+    auto enc = [&](const std::string& s) { std::vector<int32_t> o; CHECK_TRUE(codec.encode(s.data(), s.size(), o), "encode failed"); return o; };
+    auto check_shadow = [&](const std::string& prompt_txt, const std::string& reply_txt, int expected_src, const char* label) {
+        SuffixDrafter sd;
+        sd.set_shadow_codec(sc);
+        const auto p = enc(prompt_txt), r = enc(reply_txt);
+        sd.reset(p);
+        bool hit = false, locked_hit = false;
+        for (size_t i = 0; i < r.size(); ++i) {
+            const SuffixPeekResult pr = sd.peek_with_shadow(r[i], 16);
+            if (pr.has_draft() && pr.source == expected_src) {
+                hit = true;
+                if (i + 1 < r.size() && pr.draft_tokens[0] == r[i + 1]) {
+                    sd.commit(1, &r[i + 1], pr.tentative_cursor + 1, pr.source);
+                    const SuffixPeekResult p2 = sd.peek_with_shadow(r[i + 1], 16);
+                    locked_hit = p2.has_draft() && p2.from_cursor && p2.source == expected_src;
+                    break;
+                }
+            }
+            if (i + 1 < r.size()) sd.commit(1, &r[i + 1], -1);
+        }
+        CHECK_TRUE(hit, label);
+        CHECK_TRUE(locked_hit, "shadow locked cursor follow-up failed");
+    };
+    check_shadow(body, "{\"content\":\"def compute_total(items):\\n    total = 0\\n    for item in items:\\n",
+                 SuffixDrafter::kSourceJsonShadow, "JSON shadow view did not fire");
+    check_shadow(body, "```diff\n--- a/x.py\n+++ b/x.py\n@@ -1,5 +1,5 @@\n+def compute_total(items):\n+    total = 0\n+    for item in items:\n",
+                 SuffixDrafter::kSourceDiffShadow, "Diff shadow view did not fire");
+    check_shadow("  1: def compute_total(items):\n  2:     total = 0\n  3:     for item in items:\n  4:         total += item\n  5:     return total\n",
+                 "def compute_total(items):\n    total = 0\n    for item in items:\n",
+                 SuffixDrafter::kSourceLineShadow, "Line-number shadow view did not fire");
+    std::printf("[PASS] test_suffix_shadow_codec_inkling2\n");
 }
 
 // ============================================================================
@@ -6648,6 +6721,7 @@ int main(int argc, char** argv) {
         run_if("test_qad_kv_q4_1_and_nvfp4", [&]() { test_qad_kv_q4_1_and_nvfp4(prop); });
         run_if("test_host_selector_vs_gpu", [&]() { test_host_selector_vs_gpu(); });
         run_if("test_suffix_peek_commit", [&]() { test_suffix_peek_commit(); });
+        run_if("test_suffix_shadow_codec_inkling2", [&]() { test_suffix_shadow_codec_inkling2(); });
         run_if("test_cpu_ffn_and_shared_kv_pool", [&]() { test_cpu_ffn_and_shared_kv_pool(tmp); });
         run_if("test_ada_sm89_kernels", [&]() { test_ada_sm89_kernels(prop); });
         run_if("test_iq_repack_r4", [&]() { test_iq_repack_r4(prop); });
