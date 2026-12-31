@@ -182,8 +182,10 @@ static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size
 }
 
 // Uninitialized host buffer for parked DSA KV snapshots (#12645): avoids single-threaded zero-fill
-// page faults in std::vector<uint8_t>::resize() (up to ~130-200 ms on 16K prompts) and requests
-// 2 MiB Transparent Huge Pages on Linux for large snapshots.
+// page faults in std::vector<uint8_t>::resize() (up to ~130-200 ms on 16K prompts). Large snapshots
+// are 2 MiB aligned so Linux can back them with huge pages when some are free, but they are not
+// madvise(MADV_HUGEPAGE)d: with the default defrag=madvise that makes every fault compact memory
+// first, and parking 60K tokens took up to 14 s once the page cache had filled the RAM.
 struct NcxRawBuf {
     uint8_t* ptr = nullptr;
     size_t len = 0;
@@ -204,13 +206,12 @@ struct NcxRawBuf {
         if (n == len) return;
         clear();
         if (n == 0) return;
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
+#if defined(__linux__)
         if (n >= (4u << 20)) {
             void* p = nullptr;
             const size_t n_al = (n + 4095u) & ~size_t{4095u};
             if (posix_memalign(&p, 2u << 20, n_al) == 0 && p != nullptr) {
                 ptr = static_cast<uint8_t*>(p);
-                (void)madvise(ptr, n_al, MADV_HUGEPAGE);
                 len = n;
                 return;
             }
