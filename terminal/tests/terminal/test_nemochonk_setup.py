@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import setup as strata_setup
+from serve import nemochonk_kind, server
 from strata_control import nemochonk_family as F
 from strata_control import shape_engine
 
@@ -111,7 +112,7 @@ class ChoicesFromConfig(unittest.TestCase):
 class Install(unittest.TestCase):
     """install_nemochonk with the engine and the network stubbed: what it writes."""
 
-    def run_install(self, a, gpu, ram, home_dir, cuda=13, multi=None):
+    def run_install(self, a, gpu, ram, home_dir, cuda=13, multi=None, hip=False, amd=None):
         engine_dir = home_dir / "engine-nemochonk"
         engine_dir.mkdir(exist_ok=True)
         exe = engine_dir / shape_engine.exe_name(shape_engine.NEMOCHONK_SHAPE)
@@ -124,7 +125,51 @@ class Install(unittest.TestCase):
                 mock.patch.object(strata_setup, "free_gb", return_value=900.0), \
                 mock.patch.object(strata_setup, "hy4_pc", return_value=(gpu.get("vram_gb"), ram, False)), \
                 mock.patch("builtins.input", side_effect=AssertionError("input() must not be called with --yes")):
-            return strata_setup.install_nemochonk(a, F.FAMILY, gpu, False, [], cuda, multi if multi is not None else [], 8080, ram, None)
+            return strata_setup.install_nemochonk(a, F.FAMILY, gpu, hip, amd or [], cuda, multi if multi is not None else [], 8080, ram, None)
+
+    def run_hip_install(self, a, gpu, amd, multi, home_dir, roles=None, roles_cards=None):
+        """One stubbed HIP install with a complete local pack; return the config it writes."""
+        folder = home_dir / "models" / F.FAMILY
+        (folder / "tokenizer").mkdir(parents=True)
+        for n in (F.MODEL_FILES["Ultra"], F.VISION_FILE, F.DMTP5_FILE):
+            with open(folder / n, "wb") as f:
+                sparse_sized(f, F.FILES[n][0])
+        for n in F.TOKENIZER_NEEDED:
+            (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+        gpu = {**gpu, "count": len(amd)}
+        a.models_dir = str(home_dir / "models")
+        a.model = "Ultra"
+        a.context = 65536
+        a.gpu = gpu["index"]
+        a._roles = roles
+        if roles_cards is not None:
+            a._roles_cards = roles_cards
+        with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True):
+            self.assertEqual(self.run_install(a, gpu, 64.0, home_dir, hip=True, amd=amd, multi=multi), 0)
+        return json.loads((home_dir / "strata-nemochonk-ultra.json").read_text(encoding="utf-8"))
+
+    def assert_hip_start(self, cfg, visible, peer):
+        """The installer and serve agree on the flags and on the physical devices exposed to HIP."""
+        args = cfg["args"]
+        self.assertEqual("--peer-device" in args, peer)
+        self.assertEqual("--peer-pool" in args, peer)
+        if peer:
+            self.assertEqual(args[args.index("--peer-device") + 1], "1")
+        # Exercise the serve-time fallback too: an older/saved config has no peer flags in args.
+        saved_args = list(args)
+        if "--peer-device" in saved_args:
+            i = saved_args.index("--peer-device")
+            del saved_args[i:i + 2]
+        saved_args = [x for x in saved_args if x != "--peer-pool"]
+        with mock.patch.object(nemochonk_kind, "memory_args", side_effect=lambda x, *a, **kw: x):
+            served = nemochonk_kind.engine_args({**cfg, "args": saved_args}, "strata-nemochonk", announce=False)
+        self.assertEqual("--peer-device" in served, peer)
+        self.assertEqual("--peer-pool" in served, peer)
+        if peer:
+            self.assertEqual(served[served.index("--peer-device") + 1], "1")
+        with mock.patch.dict(server.os.environ, {}, clear=True):
+            env = server.child_env(cfg)
+        self.assertEqual(env.get("HIP_VISIBLE_DEVICES"), visible)
 
     def test_a_community_gguf_is_refused_early(self):
         nv = {"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86"}
@@ -165,7 +210,8 @@ class Install(unittest.TestCase):
                 for n in F.TOKENIZER_NEEDED:
                     (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
                 a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536)
-                with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True):
+                with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
+                        mock.patch.object(strata_setup, "nemochonk_ram_available_gib", return_value=None):
                     self.assertEqual(self.run_install(a, nv, ram, home_dir), 0, (vram, ram))
                 cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
                 args = cfg["args"]
@@ -177,10 +223,10 @@ class Install(unittest.TestCase):
                 self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want_dmtp5, vram)
                 self.assertNotIn("--mtp", args)
                 self.assertEqual(args[args.index("--vision") + 1], str(folder / F.VISION_FILE))        # ncx's flags: --vision PACK --vision-mode cpu|gpu
-                self.assertEqual(args[args.index("--vision-mode") + 1], "gpu" if vram >= 23.0 else "cpu", vram)
+                self.assertEqual(args[args.index("--vision-mode") + 1], "gpu", vram)
                 self.assertNotIn("--mmproj", args)
-                self.assertEqual(cfg[F.VISION_DEVICE_KEY], "gpu" if vram >= 23.0 else "cpu", vram)          # unified 24 GB policy: discrete cards <23 GiB default Vision to CPU, >=24 GB to GPU
-                self.assertEqual(cfg[F.VISION_RAM_KEY], 0.0 if vram >= 23.0 else 1.62, vram)
+                self.assertEqual(cfg[F.VISION_DEVICE_KEY], "gpu", vram)                                # v0.2.47 ALL-GPU dynamic elastic Vision (0.00 GiB idle VRAM)
+                self.assertEqual(cfg[F.VISION_RAM_KEY], 0.0, vram)
                 self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(folder / F.VISION_FILE))
                 self.assertTrue(cfg["tokenizer"].endswith(F.SERVE_TOKENIZER_DIR))          # serve converts into its own folder, not into the download folder tokenizer/
                 for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--tokenizer", "--max-context", "--promote", "--elastic", "--gpus", "--kv"):
@@ -240,6 +286,53 @@ class Install(unittest.TestCase):
                     self.assertNotIn("mtp", cfg)                                   # `--mtp on` clears the Off
                     self.assertIn(F.DMTP5_CONFIG_KEY, cfg)
 
+    def test_a_setup_run_without_the_switch_keeps_the_drafter_off(self):
+        # the Off was kept as "mtp": false, but the drafter was written beside it (the key and --dmtp5 FILE), so the engine loaded it again
+        card = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
+            home_dir = Path(td)
+            folder = home_dir / "models" / F.FAMILY
+            (folder / "tokenizer").mkdir(parents=True)
+            for n in (F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE):
+                with open(folder / n, "wb") as f:
+                    sparse_sized(f, F.FILES[n][0])
+            for n in F.TOKENIZER_NEEDED:
+                (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+            written = home_dir / "strata-nemochonk-compact.json"
+
+            def setup_run(mtp):
+                a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, mtp=mtp)
+                with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True):
+                    self.assertEqual(self.run_install(a, card, 64.0, home_dir), 0, mtp)
+                return json.loads(written.read_text(encoding="utf-8"))
+
+            self.assertIn("--dmtp5", setup_run(None)["args"])                      # a fresh install drafts on this card
+            off = setup_run("off")
+            again = setup_run(None)
+            self.assertNotIn("--dmtp5", again["args"])
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, again)
+            self.assertIs(again.get("mtp"), False)
+            self.assertEqual(again["args"], off["args"], "the memory plan is the one without the drafter")
+            on = setup_run("on")
+            self.assertIn("--dmtp5", on["args"])
+            self.assertNotIn("mtp", on)
+            self.assertIn("--dmtp5", setup_run(None)["args"])                      # and On stays on
+
+    def test_which_run_config_the_saved_off_is_read_from(self):
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-off-") as td:
+            mine, earlier = Path(td) / "strata-nemochonk-compact.json", Path(td) / "earlier" / "strata-nemochonk-compact.json"
+            earlier.parent.mkdir()
+            other = earlier.with_name("strata-nemochonk-ultra.json")
+            for path in (earlier, other):
+                path.write_text('{"mtp": false}', encoding="utf-8-sig")            # as a Windows editor saves it
+            saved_off = strata_setup.nemochonk_saved_off
+            self.assertFalse(saved_off(mine, None))
+            self.assertTrue(saved_off(mine, earlier))
+            self.assertFalse(saved_off(mine, other), "another build's config says nothing about this one")
+            for text, want in (("{}", False), ('{"mtp": true}', False), ('{"mtp": null}', False), ('{"mtp": 0}', False), ("not json", False), ('{"mtp": false}', True)):
+                mine.write_text(text, encoding="utf-8")
+                self.assertIs(saved_off(mine, earlier), want, f"this folder's config comes first: {text}")
+
     def test_the_default_downloads_the_shard_on_a_big_card(self):
         nv = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}
         with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
@@ -292,6 +385,41 @@ class Install(unittest.TestCase):
                 self.assertEqual(cfg.get("gpu"), want_gpu, (vram, idx1))
                 if want_peer:
                     self.assertEqual(cfg["args"][cfg["args"].index("--peer-device") + 1], "1", (vram, idx1))
+
+    def test_hip_gpu_order_roles_and_visible_devices(self):
+        cards = [
+            {"index": 0, "name": "RX 6600", "vram_gb": 8.0, "arch": "gfx1032"},
+            {"index": 1, "name": "RX 7900 XT", "vram_gb": 20.0, "arch": "gfx1100"},
+            {"index": 2, "name": "RX 6600 XT", "vram_gb": 8.0, "arch": "gfx1032"},
+            {"index": 3, "name": "RX 7900 XT", "vram_gb": 20.0, "arch": "gfx1100"},
+        ]
+        by_index = {c["index"]: c for c in cards}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-hip-one-") as td:
+            cfg = self.run_hip_install(ns(), by_index[1], [by_index[1]], [], Path(td))
+            self.assertEqual(cfg.get("gpu"), 1)
+            self.assert_hip_start(cfg, "1", False)
+
+        for order in ([1, 3], [3, 1]):
+            with self.subTest(order=order), tempfile.TemporaryDirectory(prefix="strata-nemo-hip-two-") as td:
+                chosen = [by_index[i] for i in order]
+                cfg = self.run_hip_install(ns(), chosen[0], cards, order, Path(td))
+                self.assertEqual(cfg.get("gpu"), order)
+                self.assert_hip_start(cfg, ",".join(str(i) for i in order), True)
+
+        role_cases = [
+            ({0: "off", 1: "helper", 2: "off", 3: "main"}, [1, 3], 3, "3,1"),
+            ({0: "off", 1: "main", 2: "off", 3: "helper"}, [3, 1], 1, "1,3"),
+        ]
+        for roles, order, main, want_vis in role_cases:
+            for cached_cards in (False, True):
+                with self.subTest(roles=roles, cached_cards=cached_cards), tempfile.TemporaryDirectory(prefix="strata-nemo-hip-roles-") as td:
+                    chosen = [by_index[i] for i in order]
+                    cfg = self.run_hip_install(ns(), by_index[main], cards, order, Path(td), roles=roles,
+                                               roles_cards=cards if cached_cards else None)
+                    self.assertEqual(cfg.get("gpu"), order)
+                    self.assertEqual(cfg.get("gpu_roles"), {str(i): roles[i] for i in sorted(roles)})
+                    self.assertEqual(cfg.get("gpu_order"), "as_given")
+                    self.assert_hip_start(cfg, want_vis, True)
 
     def test_live_available_ram_selects_compact_on_48gb_desktop(self):
         nv = {"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86"}

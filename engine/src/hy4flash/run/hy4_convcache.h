@@ -67,7 +67,9 @@ public:
     std::string dir;
     uint64_t budget = 0;
     int min_tokens = 1024;
-    int ck_pos = -1;  // prompt-end ring copy of the resident sequence
+    int ck_pos = -1;       // prompt-end ring copy of the resident sequence
+    int live_ring_min = 0; // #12174: monotonic surviving physical SWA ring floor across consecutive rewinds
+    int ck_ring_min = 0;   // physical SWA ring floor captured alongside checkpoint()
 
     static constexpr size_t IVG_B = (size_t)256 * 2, POOL_B = (size_t)128 * 2;
 
@@ -148,10 +150,23 @@ public:
 
     int rewind_limit() const { return ring_ - window_ - 32; }
 
-    int start_for(int n, int P, int T0) const {
+    void note_written(int end_pos) {
+        if (ring_ > 0 && end_pos > ring_) live_ring_min = std::max(live_ring_min, end_pos - ring_);
+    }
+
+    void reset_live(int ring_min = 0) {
+        live_ring_min = std::max(0, ring_min);
+        ck_pos = -1;
+        ck_ring_min = 0;
+    }
+
+    int start_for(int n, int P, int T0, int ring_min = 0) const {
         if (P <= 0) return -1;
         int s = std::min(std::min(n, P), T0 - 1);
         if (s <= 0 || P - s > rewind_limit()) return -1;
+        // #12174: Never rewind to a position whose SWA predecessors [max(0, s - window_), s)
+        // were already overwritten in the physical ring by an earlier longer turn.
+        if (ring_min > 0 && s < ring_min + window_) return -1;
         return s;
     }
 
@@ -166,6 +181,7 @@ public:
                 off += ring_b();
             }
         ck_pos = pos;
+        ck_ring_min = std::max(live_ring_min, (ring_ > 0 && pos > ring_) ? (pos - ring_) : 0);
     }
 
     void restore_checkpoint(Runner& r) {
@@ -178,6 +194,7 @@ public:
                 HCK(hipMemcpy(r.kcache[l], src + off, ring_b(), hipMemcpyDefault));
                 off += ring_b();
             }
+        live_ring_min = ck_ring_min;
     }
 
     struct Pick {

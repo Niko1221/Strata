@@ -307,6 +307,46 @@ int main(int argc, char** argv) {
         fails += !ok;
         std::printf("attention + gate: rel L2 %.2e  %s\n", eo.l2(), ok ? "PASS" : "FAIL");
     }
+#if defined(STRATA_Q4_LITE)
+    // ---- top-k NaN ordering guard (qsa_topk): +qNaN/+sNaN/-qNaN must sort below -Inf and +Inf (#11956)
+    {
+        mtl::Pipeline ptopk_v1 = cx.pipeline(lib, "qsa_topk");
+        const int n_kv = std::max(P, BUDGET + 256);
+        const int n_blocks = n_kv / 4 + 1;
+        const int nan_max_cells = ((n_kv + 64) / 4) * 4;
+        const int nan_stride = nan_max_cells / 4 + 2;
+        mtl::Buffer sc_nan = cx.alloc(4 * (size_t)nan_stride);
+        mtl::Buffer id_nan = cx.alloc(4 * (size_t)BUDGET);
+        std::memset(sc_nan.ptr, 0, sc_nan.bytes);
+        std::memset(id_nan.ptr, 0, id_nan.bytes);
+        for (int b = 0; b < n_blocks; ++b) sc_nan.as<float>()[b] = float(b) * 0.01f;
+        auto put_bits = [&](int b, uint32_t bits) {
+            std::memcpy(sc_nan.as<float>() + b, &bits, sizeof(bits));
+        };
+        put_bits(1, 0x7fc00000u);   // +qNaN
+        put_bits(2, 0x7f800001u);   // +sNaN
+        put_bits(3, 0xffc00000u);   // -qNaN
+        put_bits(4, 0xff800000u);   // -Inf
+        put_bits(5, 0x7f800000u);   // +Inf
+        QsaArgs a{(uint32_t)(n_kv - 1), 0u, (uint32_t)nan_max_cells, 1u, 1e-6f};
+        mtl::Dispatch dk;
+        dk.p = &ptopk_v1;
+        dk.args = {mtl::Arg::B(sc_nan), mtl::Arg::B(id_nan), mtl::Arg::V(a)};
+        dk.grid[0] = 1;
+        dk.tg[0] = 1024;
+        cx.run({dk});
+        int nan_cells = 0, posinf_cells = 0;
+        for (int i = 0; i < BUDGET; ++i) {
+            const int b = id_nan.as<int>()[i] / 4;
+            if (b == 1 || b == 2 || b == 3) ++nan_cells;
+            if (b == 5) ++posinf_cells;
+        }
+        const bool ok = (nan_cells == 0 && posinf_cells == 4);
+        fails += !ok;
+        std::printf("top-k NaN guard (n_kv=%d, bud=%d): nan_cells=%d posinf_cells=%d  %s\n",
+                    n_kv, BUDGET, nan_cells, posinf_cells, ok ? "PASS" : "FAIL");
+    }
+#endif
     std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
     return fails ? 1 : 0;
 }

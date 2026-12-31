@@ -123,6 +123,7 @@ struct DflyTurboV3Stats {
     uint64_t shortlist_tier0_hits = 0;
     uint64_t shortlist_tier1_fallbacks = 0;
     uint64_t rope_delta_rounds = 0;
+    uint64_t lm2bit_rounds = 0;
 };
 DflyTurboV3Stats dfly_turbo_v3_stats() noexcept;
 void dfly_turbo_v3_stats_reset() noexcept;

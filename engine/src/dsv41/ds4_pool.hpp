@@ -99,17 +99,30 @@ private:
     void loop() {
         uint64_t seen = 0;   // (gen_ at construction: a batch start()ed before this thread first ran is still new)
         for (;;) {
-            const auto t0 = std::chrono::steady_clock::now();
-            uint64_t g;
-            for (;;) {
-                g = gen_.load(std::memory_order_acquire);
-                if (g != seen || quit_.load(std::memory_order_relaxed)) break;
-                cpu_relax();
-                if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
-                    std::unique_lock<std::mutex> lk(mu_);
-                    sleeping_.fetch_add(1);
-                    cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });
-                    sleeping_.fetch_sub(1);
+            uint64_t g = gen_.load(std::memory_order_acquire);
+            if (g == seen && !quit_.load(std::memory_order_relaxed)) {
+                std::chrono::steady_clock::time_point t0{};
+                bool has_t0 = false;
+                for (unsigned sp = 0;; ++sp) {
+                    cpu_relax();
+                    g = gen_.load(std::memory_order_acquire);
+                    if (g != seen || quit_.load(std::memory_order_relaxed)) break;
+                    if (spin_us_ <= 0 || (sp & 255u) == 255u) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (!has_t0) {
+                            t0 = now;
+                            has_t0 = true;
+                        }
+                        if (spin_us_ <= 0 || now - t0 > std::chrono::microseconds(spin_us_)) {
+                            std::unique_lock<std::mutex> lk(mu_);
+                            sleeping_.fetch_add(1);
+                            cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });
+                            sleeping_.fetch_sub(1);
+                            g = gen_.load(std::memory_order_acquire);
+                            if (g != seen || quit_.load(std::memory_order_relaxed)) break;
+                            has_t0 = false;
+                        }
+                    }
                 }
             }
             if (quit_.load()) return;

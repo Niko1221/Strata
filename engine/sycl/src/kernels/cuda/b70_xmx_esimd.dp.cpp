@@ -1401,6 +1401,10 @@ bool b70_esimd_iq4xs_mmvq(const void* weights, const void* x_q8_1, float* y, int
     return w2::dispatch_w2_verify<23>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+#ifdef STRATA_Q4_LITE
+bool b70_wave2_enabled() { return w2::enabled(); }
+#endif
+
 bool b70_esimd_quantize_q8_1(const float* x, void* x_q8_1, int n_total, void* stream) {
     if (!w2::enabled() || !x || !x_q8_1 || n_total < 4096 || (n_total & 31) != 0) return false;
     auto* q = strata::q_of(stream);
