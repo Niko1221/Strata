@@ -62,6 +62,18 @@ int main() {
     CHECK(automatic == "strata: the automatic RAM copy of 47.07 GiB does not fit the available RAM (49.49 GiB minus 4 GiB "
                        "headroom and a 0.25 GiB margin); using 45.24 GiB\n");
 
+    // A mirror may use neither the complement and loan allocation nor the
+    // caller's free-memory reserve. Reject partial or unbounded requests.
+    constexpr uint64_t mb = 1ull << 20;
+    for (const char* s : {static_cast<const char*>(nullptr), "", "0", "-1", "1x", "4097", "18446744073709551616"})
+        CHECK(resident_mirror_room(s, 6000 * mb, 800 * mb, 8000 * mb, 100 * mb) == 0);
+    CHECK(resident_mirror_room("4096", 6000 * mb, 800 * mb, 8000 * mb, 100 * mb) == 4096 * mb);
+    CHECK(resident_mirror_room("512", 1000 * mb, 800 * mb, 8000 * mb, 100 * mb) == 200 * mb);
+    CHECK(resident_mirror_room("512", 2000 * mb, 800 * mb, 1000 * mb, 100 * mb) == 100 * mb);
+    CHECK(resident_mirror_room("512", 800 * mb, 800 * mb, 8000 * mb, 100 * mb) == 0);
+    CHECK(resident_mirror_room("512", 2000 * mb, 800 * mb, 900 * mb, 100 * mb) == 0);
+    CHECK(resident_mirror_room("512", 2000 * mb, 800 * mb, 100 * mb, 100 * mb) == 0);
+
     if (failed) { std::fprintf(stderr, "resident_ram_copy_test: %d FAILED\n", failed); return 1; }
     std::printf("resident_ram_copy_test: ok\n");
     return 0;

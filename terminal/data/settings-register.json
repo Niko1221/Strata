@@ -104668,6 +104668,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SLOT_MIRROR_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 4720,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "On single-GPU Windows Q4 builds with 66-SM Ada, spend up to 1–4096 MiB of spare explicit resident budget on cold GPU slot copies after all non-GPU and loaned experts fit. Invalid or unset values keep the ordinary layout.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SLOT_RAM_RESERVE_GIB",
    "backends": [
     "cuda-hip"

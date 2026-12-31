@@ -1,6 +1,8 @@
 #pragma once
 // The resident RAM copy of the experts: how STRATA_RESIDENT_PIN is read, the mode the automatic RAM copy takes when the
 // expert arena does not fit, and the line printed when a RAM budget is cut to the available memory.  Header-only, no GPU.
+#include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +22,20 @@ inline bool resident_pin_from_env(const char* value) {
 struct AutoRamCopyMode { bool resident_cpu_experts; bool pin; bool soft; };
 inline AutoRamCopyMode auto_ram_copy_mode(const char* pin_env) {
     return AutoRamCopyMode{true, resident_pin_from_env(pin_env), true};
+}
+
+// Extra slot copies come last. The engine may have counted future Windows
+// commit growth in its budget. Only spend headroom that is available now.
+inline uint64_t resident_mirror_room(const char* setting, uint64_t budget, uint64_t planned,
+                                     uint64_t available, uint64_t headroom) {
+    if (!setting || !*setting || planned >= budget || available <= headroom) return 0;
+    const char* end = setting + std::strlen(setting);
+    uint64_t mib = 0;
+    const auto result = std::from_chars(setting, end, mib);
+    if (result.ec != std::errc{} || result.ptr != end || mib > 4096) return 0;
+    const uint64_t room = available - headroom;
+    if (room <= planned) return 0;
+    return std::min({mib << 20, budget - planned, room - planned});
 }
 
 /// Where a RAM budget came from, for the line printed when it is cut to the available memory.

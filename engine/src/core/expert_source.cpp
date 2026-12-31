@@ -4524,6 +4524,9 @@ bool FileExpertSource::pin_cache_complement(
     int64_t budget_lent = 0, budget_lendable = 0;   // the lend region's slots kept by a budget (below), and its size
 #ifdef STRATA_Q4_LITE
     bool wddm_pin_cap_set = false;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    bool mirror_device = false;
+#endif
     uint64_t wddm_pin_cap = 0;
 #endif
     uint64_t budget_physical = 0;   // #403: reuse the memory snapshot a budget was sized from
@@ -4570,8 +4573,12 @@ bool FileExpertSource::pin_cache_complement(
                 uint64_t seg_budget = 0, seg_usage = 0;
                 std::string seg_why;
                 if (cudaGetDeviceProperties(&prop, d) == cudaSuccess &&
-                    strata::platform::gpu_shared_memory_budget(prop.luid, seg_budget, seg_usage, seg_why))
+                    strata::platform::gpu_shared_memory_budget(prop.luid, seg_budget, seg_usage, seg_why)) {
                     left = std::min(left, seg_budget > seg_usage ? seg_budget - seg_usage : 0);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP)
+                    mirror_device = devices == 1 && prop.major == 8 && prop.minor == 9 && prop.multiProcessorCount == 66;
+#endif
+                }
             }
             (void) cudaGetLastError();
             if (left != std::numeric_limits<uint64_t>::max()) {
@@ -4702,6 +4709,44 @@ bool FileExpertSource::pin_cache_complement(
                          (long long) budget_lent, (long long) budget_lendable, (double) (at - at0) / 1073741824.0,
                          (double) (budget_bytes - at0) / 1073741824.0);
         }
+#if defined(_WIN32) && defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP)
+        // With the full complement and all loan copies in place, spare RAM
+        // can avoid a device-to-host copy when a cold cache slot is evicted.
+        // These copies never expand the set of slots prefill may borrow.
+        if (mirror_device && pin && !budget_automatic_ && !what_fits && !wddm_pin_cap_set &&
+            gguf_mode() && stage_lend_regions_.empty() && additional_gpu_pairs.empty() &&
+            lend_from_slot > 0 && budget_lent > 0 && budget_lent == budget_lendable &&
+            int64_t(primary_gpu_pairs.size()) == n_slots && held + n_slots == int64_t(ranked.size())) {
+            const char* setting = std::getenv("STRATA_SLOT_MIRROR_MIB");
+            MEMORYSTATUSEX m{};
+            m.dwLength = sizeof(m);
+            if (setting && *setting && GlobalMemoryStatusEx(&m)) {
+                const uint64_t available_now = std::min(m.ullAvailPhys, m.ullAvailPageFile);
+                uint64_t left = resident_mirror_room(setting, budget_bytes, at, available_now, headroom_bytes);
+                if (left) {
+                    std::vector<size_t> order;
+                    for (size_t i = 0; i < pair_slot.size(); ++i)
+                        if (pair_slot[i] >= 0 && pair_slot[i] < lend_from_slot) order.push_back(i);
+                    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pair_slot[a] > pair_slot[b]; });
+                    const uint64_t start = at;
+                    size_t copies = 0;
+                    for (size_t i : order) {
+                        const auto& pr = primary_gpu_pairs[i];
+                        const size_t idx = (size_t) pr.first * n_expert_ + pr.second;
+                        const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
+                        if (b > left) break;
+                        if (ranked[idx] != kNoComplement) continue;
+                        ranked[idx] = at;
+                        at += b;
+                        left -= b;
+                        ++copies;
+                    }
+                    std::fprintf(stderr, "FileExpertSource: %zu extra RAM slot copies, %llu bytes within budget\n",
+                                 copies, (unsigned long long) (at - start));
+                }
+            }
+        }
+#endif
         offsets.swap(ranked);
         bytes = at;
         lend_from_slot = -1;
