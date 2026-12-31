@@ -288,6 +288,14 @@ public:
         return va_ != nullptr && !chunks_.empty() && chunks_.back().size == gran_ && chunks_.back().off >= round_up(floor_bytes);
     }
 
+    // what trim_to(keep_bytes) would free: only whole chunks past keep_bytes
+    size_t trimmable(size_t keep_bytes) const {
+        const size_t keep = round_up(keep_bytes);
+        size_t n = 0;
+        for (const Chunk& c : chunks_) if (c.off >= keep) n += c.size;
+        return n;
+    }
+
     size_t trim_to(size_t keep_bytes) {
         if (!va_) return 0;
         const size_t keep = round_up(keep_bytes);
@@ -581,6 +589,14 @@ public:
     size_t chunk_size() const { return chunk_; }
     bool can_take_chunk(size_t floor_bytes) const {
         return va_ != 0 && !chunks_.empty() && chunks_.back().size == gran_ && chunks_.back().off >= round_up(floor_bytes);
+    }
+
+    // what trim_to(keep_bytes) would free: only whole chunks past keep_bytes
+    size_t trimmable(size_t keep_bytes) const {
+        const size_t keep = round_up(keep_bytes);
+        size_t n = 0;
+        for (const Chunk& c : chunks_) if (c.off >= keep) n += c.size;
+        return n;
     }
 
     size_t trim_to(size_t keep_bytes) {

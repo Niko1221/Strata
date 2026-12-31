@@ -2749,7 +2749,11 @@ __global__ void k_kv_hot_plan(const int32_t* __restrict__ topk_in,
         } else {
             const int32_t s = tok_to_slot[tok];
             if (s >= 0) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+                atomicExch(&slot_epoch[s], ep);
+#else
                 slot_epoch[s] = ep;
+#endif
                 topk_out[i] = s;
                 ++local_hits;
             } else {
