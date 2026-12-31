@@ -3,6 +3,7 @@
 // planning/clamping, and SWA/DFlash rollback prefix reuse (#11186, #10996).
 
 #include "glimmer_kv_pool.hpp"
+#include "glimmer_lines.hpp"
 #include "glimmer_protocol.hpp"
 #include "glimmer_slot_cache.hpp"
 #include "glimmer_suffix.hpp"
@@ -474,10 +475,75 @@ void test_e9_wide24_wide32_suffix_burst() {
     std::printf("[PASS] test_e9_wide24_wide32_suffix_burst\n");
 }
 
+static void test_stop_targets() {
+    const auto send = [](Lines& in, const std::string& line) {
+        in.take(line);
+        std::string got;
+        uint64_t seq = 0;
+        bool eof = false;
+        CHECK(in.try_next(got, seq, eof) && got == line, "a request is queued");
+        return seq;
+    };
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3");
+        in.over(send(in, "BGEN 0 64 4,5,6"));
+        in.take("BSTOP 0");
+        CHECK(in.ended(first), "BSTOP reaches the running request after a refusal");
+    }
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3");
+        const auto second = send(in, "BGEN 0 64 4,5,6"), third = send(in, "BGEN 0 64 7,8,9");
+        in.over(second);
+        in.over(third);
+        in.take("BSTOP 0");
+        CHECK(in.ended(first), "BSTOP reaches the running request after two refusals");
+        CHECK(!in.ended(second) && !in.ended(third), "a refused request is not told to stop");
+    }
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3"), second = send(in, "BGEN 0 64 4,5,6");
+        in.take("BSTOP 0");
+        CHECK(in.ended(second) && !in.ended(first), "a stop acts on the latest request of the slot");
+        in.over(second);
+        CHECK(!in.ended(first), "and not on the one before it when that is refused");
+    }
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3"), second = send(in, "BGEN 0 64 4,5,6");
+        in.over(first);
+        in.over(second);
+        in.take("BSTOP 0");
+        const auto next = send(in, "BGEN 0 64 7,8,9");
+        CHECK(!in.ended(first) && !in.ended(second) && !in.ended(next), "a late stop does not reach the next request");
+    }
+    for (const char* ids : {"both", "first", "second"}) {
+        const bool a = std::string(ids) != "second", b = std::string(ids) != "first";
+        Lines in;
+        const auto first = send(in, a ? "BGEN 0 64 rid=1 1,2,3" : "BGEN 0 64 1,2,3");
+        in.over(send(in, b ? "BGEN 0 64 rid=2 4,5,6" : "BGEN 0 64 4,5,6"));
+        in.take("BSTOP 0");
+        CHECK(!in.ended(first), "a stop for an ended or refused request does nothing to the running one with ids");
+    }
+    {
+        Lines in;
+        const auto zero = send(in, "BGEN 0 64 1,2,3"), one = send(in, "BGEN 1 64 1,2,3");
+        in.over(send(in, "BGEN 0 64 4,5,6"));
+        in.take("BSTOP 1");
+        CHECK(in.ended(one) && !in.ended(zero), "BSTOP of another slot");
+        in.take("BSTOP 0");
+        CHECK(in.ended(zero), "and then of the first");
+        in.take("BSTOP 2");
+    }
+    std::printf("[PASS] test_stop_targets\n");
+}
+
 } // namespace
 
 int main() {
     test_byield_command();
+    test_stop_targets();
     test_image_hash_and_bf16();
     test_multimodal_plan_and_prefix_reuse();
     test_dflash_rollback_and_swa_ring_policy();
