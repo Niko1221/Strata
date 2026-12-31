@@ -2475,7 +2475,7 @@ class StrataEngine:
         """The request line's head with a new id, for an engine that repeats it (`RID <id> <slot>`) before anything it writes for that
         request (INFO rid=1).  Whoever reads the control lines next skips all before it (_control, generate): the lines of a request that
         failed here while the engine went on with it.  Unchanged for an engine without it."""
-        if not self.info.get("rid"):
+        if not (getattr(self, "info", None) or {}).get("rid"):
             self._rid_want = None
             return head
         self._rid_last = getattr(self, "_rid_last", 0) + 1
