@@ -134,6 +134,7 @@ MtpProbe mtp_probe_from_env();
 /// `fw.last_token()` is the next token; the MTP has caught up to row seq.size() - 1 with hidden() set to match.
 /// Emits `gen` tokens (fewer at `context`) through `emit`, appending them to `seq`.  k = 0 is plain decoding.
 std::string speculative_greedy(Forward& fw, Mtp& mtp, std::vector<int32_t>& seq, int gen, int k, int context,
-                               MtpProbe probe, const std::function<void(int32_t)>& emit);
+                               MtpProbe probe, const std::function<void(int32_t)>& emit,
+                               const std::function<bool()>& should_stop = {});
 
 }  // namespace strata::hy4_flash

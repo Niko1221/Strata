@@ -342,7 +342,8 @@ writes a different config for an `i915` card, and a 300 MiB VRAM reserve and `--
   kernels that use double were not exercised without them on long contexts or with vision. On the A750 a sampled decode ran at
   12.0 tok/s without the emulation keys against 9.8 with them (median of 4 interleaved pairs).
 - **Prompt GDN recurrence** runs a sub-group kernel on Alchemist (variant 6, `STRATA_GDN_XE`): on by default there, `=0` off, `=1`
-  on any Intel GPU with 16-lane sub-groups. On Battlemage it stays off (-3.5%).
+  on any Intel GPU with 16-lane sub-groups. On Battlemage it stays off (-3.5%). `STRATA_A770_GDN16=1` opts Alchemist q4_lite into the
+  register-QK pair recurrence (variant 8) and the read-only GDN norm decode path; both stay off by default.
 - **Grouped XMX expert launch** (`STRATA_PF_XMX=2`) is the default on Alchemist: the prompt path decodes and multiplies a group of
   experts in one fused launch on the XMX units. `=0` turns it off; `=1` dequantizes first and runs one grouped GEMM per product.
   Battlemage keeps the older path (the same kernels are 7-11% slower there).

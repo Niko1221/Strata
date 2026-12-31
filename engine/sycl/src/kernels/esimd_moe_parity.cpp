@@ -5,7 +5,8 @@
 //       activation quantization: only the float accumulation order differs),
 // for every gate/up x down type pair the kernels handle, and times both paths per expert.
 //   esimd_moe_parity [mean_rows=80] [experts=16] [reps=10] [seed=1] [gate_up_type down_type]
-//   types: gate/up 21 IQ3_S, 18 IQ3_XXS, 22 IQ2_S; down 20 IQ4_NL, 42 Q2_0.
+//   types: gate/up 21 IQ3_S, 18 IQ3_XXS, 22 IQ2_S, 16 IQ2_XXS; down 20 IQ4_NL, 42 Q2_0.
+//   The Qwen4 shape also accepts 8 Q8_0 for both projections.
 // Exit status 1 when (c) is off by more than 2e-5 of the largest value or (b) exceeds the int8 activation error budget.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iq_dequant_expert.hpp"
@@ -14,7 +15,9 @@
 #include "strata/sycl_queue.hpp"
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#ifndef STRATA_SYCL_NO_ONEMKL
 #include <dpct/blas_utils.hpp>
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -33,8 +36,13 @@ namespace i8 = strata::prefill::i8;
 static uint16_t f2h(float f) { return sycl::bit_cast<uint16_t>(sycl::half(f)); }
 static float h2f(uint16_t h) { return (float) sycl::bit_cast<sycl::half>(h); }
 
-static int block_bytes(int t) { return t == 16 ? 66 : t == 21 ? 110 : t == 18 ? 98 : t == 22 ? 82 : 18; }
-static int block_vals(int t) { return (t == 16 || t == 21 || t == 18 || t == 22) ? 256 : t == 42 ? 64 : 32; }
+static int block_bytes(int t) {
+    return t == 8 ? 34 : t == 10 ? 84 : t == 11 ? 110 : t == 12 ? 144 :
+           t == 16 ? 66 : t == 21 ? 110 : t == 18 ? 98 : t == 22 ? 82 : t == 23 ? 136 : 18;
+}
+static int block_vals(int t) {
+    return (t == 10 || t == 11 || t == 12 || t == 16 || t == 21 || t == 18 || t == 22 || t == 23) ? 256 : t == 42 ? 64 : 32;
+}
 
 // host decode of one row (K values) -> double
 static void dec_row(int t, const uint8_t* row, int K, double* out) {
@@ -44,7 +52,69 @@ static void dec_row(int t, const uint8_t* row, int K, double* out) {
         uint16_t dh; std::memcpy(&dh, blk, 2);
         const double d = h2f(dh);
         double* o = out + (size_t) b * bv;
-        if (t == 16) {
+        if (t == 8) {
+            for (int j = 0; j < 32; ++j) o[j] = d * (int8_t) blk[2 + j];
+        } else if (t == 10) {
+            // Q2_K: scales[16], qs[64], half d (80..81), half dmin (82..83)
+            uint16_t d16, dm16;
+            std::memcpy(&d16, blk + 80, 2);
+            std::memcpy(&dm16, blk + 82, 2);
+            const double dq = h2f(d16), dmin = h2f(dm16);
+            const uint8_t* sc = blk;
+            const uint8_t* qs = blk + 16;
+            for (int ib = 0; ib < 8; ++ib) {
+                const int n = ib >> 2, j = ib & 3, sh = 2 * j;
+                const uint8_t* q = qs + 32 * n;
+                const uint8_t s0 = sc[2 * ib + 0], s1 = sc[2 * ib + 1];
+                const double dl0 = dq * (s0 & 0xF), ml0 = dmin * (s0 >> 4);
+                const double dl1 = dq * (s1 & 0xF), ml1 = dmin * (s1 >> 4);
+                for (int l = 0; l < 16; ++l) {
+                    o[ib * 32 + l] = dl0 * ((q[l] >> sh) & 3) - ml0;
+                    o[ib * 32 + 16 + l] = dl1 * ((q[16 + l] >> sh) & 3) - ml1;
+                }
+            }
+        } else if (t == 11) {
+            // Q3_K: hmask[32], qs[64], scales[12], half d (108..109)
+            uint16_t d16;
+            std::memcpy(&d16, blk + 108, 2);
+            const double dq = h2f(d16);
+            const uint8_t* hm = blk;
+            const uint8_t* qs = blk + 32;
+            const uint8_t* sc = blk + 96;
+            auto sc_at = [&](int is) {
+                const int lo = (sc[is & 7] >> (4 * (is >> 3))) & 0xF;
+                const int hi = (sc[8 + (is & 3)] >> (2 * (is >> 2))) & 3;
+                return (lo | (hi << 4)) - 32;
+            };
+            for (int ib = 0; ib < 8; ++ib) {
+                const int n = ib >> 2, j = ib & 3, sh = 2 * j;
+                const uint8_t* q = qs + 32 * n;
+                const double dl0 = dq * sc_at(2 * ib + 0);
+                const double dl1 = dq * sc_at(2 * ib + 1);
+                for (int l = 0; l < 16; ++l) {
+                    const int v0 = ((q[l] >> sh) & 3) - (((hm[l] >> ib) & 1) ? 0 : 4);
+                    const int v1 = ((q[16 + l] >> sh) & 3) - (((hm[16 + l] >> ib) & 1) ? 0 : 4);
+                    o[ib * 32 + l] = dl0 * v0;
+                    o[ib * 32 + 16 + l] = dl1 * v1;
+                }
+            }
+        } else if (t == 12) {
+            // Q4_K: half d, half dmin, scales[12], qs[128]
+            uint16_t dm16;
+            std::memcpy(&dm16, blk + 2, 2);
+            const double dmin = h2f(dm16);
+            const uint8_t* sc = blk + 4;
+            const uint8_t* qs = blk + 16;
+            for (int ib = 0; ib < 8; ++ib) {
+                int s, m;
+                if (ib < 4) { s = sc[ib] & 63; m = sc[ib + 4] & 63; }
+                else { s = (sc[ib + 4] & 0xF) | ((sc[ib - 4] >> 6) << 4); m = (sc[ib + 4] >> 4) | ((sc[ib] >> 6) << 4); }
+                const double dl = d * s, ml = dmin * m;
+                const uint8_t* q = qs + 32 * (ib >> 1);
+                const int sh = 4 * (ib & 1);
+                for (int l = 0; l < 32; ++l) o[ib * 32 + l] = dl * ((q[l] >> sh) & 0xF) - ml;
+            }
+        } else if (t == 16) {
             // Scalar GGUF IQ2_XXS reference, independent of the ESIMD decoder.
             for (int ib = 0; ib < 8; ++ib) {
                 const uint8_t* q = blk + 2 + 8 * ib;
@@ -104,9 +174,15 @@ static void dec_row(int t, const uint8_t* row, int K, double* out) {
 }
 
 struct Result { bool ok; double t_ref, t_fused; };
+#ifdef STRATA_SYCL_NO_ONEMKL
+using BlasHandle = void*;
+#else
+using BlasHandle = dpct::blas::descriptor_ptr;
+#endif
 
-static Result run_case(sycl::queue* q, dpct::blas::descriptor_ptr hd, int gt, int dt, int mean, int n, int reps, int seed) {
-    const int K = 2560, NFF = 640, NE = 2560;
+static Result run_case(sycl::queue* q, BlasHandle hd, int gt, int dt, int mean, int n, int reps, int seed) {
+    const bool qwen4 = (gt == 8 && dt == 8) || gt == 10 || gt == 11 || gt == 12 || gt == 42 || dt == 10 || dt == 11 || dt == 12;
+    const int K = qwen4 ? 2048 : 2560, NFF = qwen4 ? 512 : 640, NE = K;
     std::mt19937 rng(seed);
     std::vector<int32_t> cnt(n);
     std::gamma_distribution<double> gd(1.5, mean / 1.5);
@@ -123,7 +199,13 @@ static Result run_case(sycl::queue* q, dpct::blas::descriptor_ptr hd, int gt, in
     for (int i = 0; i < n; ++i) {
         hb[i].resize(blob_b);
         for (auto& x : hb[i]) x = (uint8_t) rng();
-        for (size_t o = 0; o < 2 * gate_b; o += block_bytes(gt)) { const uint16_t d = f2h(0.0004f + 0.00002f * (rng() % 50)); std::memcpy(&hb[i][o], &d, 2); }
+        for (size_t o = 0; o < 2 * gate_b; o += block_bytes(gt)) {
+            const uint16_t d = f2h(0.0004f + 0.00002f * (rng() % 50));
+            if (gt == 10) { std::memcpy(&hb[i][o + 80], &d, 2); std::memcpy(&hb[i][o + 82], &d, 2); }
+            else if (gt == 11) { std::memcpy(&hb[i][o + 108], &d, 2); }
+            else if (gt == 12) { std::memcpy(&hb[i][o], &d, 2); std::memcpy(&hb[i][o + 2], &d, 2); }
+            else { std::memcpy(&hb[i][o], &d, 2); }
+        }
         if (gt == 16) {
             for (size_t o = 0; o < 2 * gate_b; o += block_bytes(gt)) {
                 const size_t block = o / block_bytes(gt);
@@ -134,7 +216,13 @@ static Result run_case(sycl::queue* q, dpct::blas::descriptor_ptr hd, int gt, in
                 std::memcpy(&hb[i][o], &scale, 2);
             }
         }
-        for (size_t o = 2 * gate_b; o < blob_b; o += block_bytes(dt)) { const uint16_t d = f2h(0.0004f + 0.00002f * (rng() % 50)); std::memcpy(&hb[i][o], &d, 2); }
+        for (size_t o = 2 * gate_b; o < blob_b; o += block_bytes(dt)) {
+            const uint16_t d = f2h(0.0004f + 0.00002f * (rng() % 50));
+            if (dt == 10) { std::memcpy(&hb[i][o + 80], &d, 2); std::memcpy(&hb[i][o + 82], &d, 2); }
+            else if (dt == 11) { std::memcpy(&hb[i][o + 108], &d, 2); }
+            else if (dt == 12) { std::memcpy(&hb[i][o], &d, 2); std::memcpy(&hb[i][o + 2], &d, 2); }
+            else { std::memcpy(&hb[i][o], &d, 2); }
+        }
         db[i] = sycl::malloc_device<uint8_t>(blob_b + 256, *q);
         q->memcpy(db[i], hb[i].data(), blob_b);
     }
@@ -162,6 +250,7 @@ static Result run_case(sycl::queue* q, dpct::blas::descriptor_ptr hd, int gt, in
         i8::swiglu_quantize(GU, lo, NFF, Hq, dH, q);
         if (!i8::down(dt, pb.data(), 2 * gate_b, NE, lo, NFF, Hq, dH, Dm, q)) { std::printf("down refused (type %d)\n", dt); std::exit(2); }
     };
+#ifndef STRATA_SYCL_NO_ONEMKL
     auto ref = [&]() {
         int64_t o = 0;
         for (int i = 0; i < n; ++i) {
@@ -177,6 +266,9 @@ static Result run_case(sycl::queue* q, dpct::blas::descriptor_ptr hd, int gt, in
             o += cnt[i];
         }
     };
+#else
+    (void) hd;
+#endif
     auto tm = [&](auto f) {
         f(); q->wait();
         const auto t0 = std::chrono::steady_clock::now();
@@ -265,6 +357,7 @@ static Result run_case(sycl::queue* q, dpct::blas::descriptor_ptr hd, int gt, in
         std::printf("  down type %2d   : exact-int8 ref max err %.2e of %.2e (%.1e)  vs FP64 true rms rel err %.2e, swiglu scale mismatches %.0f (%d samples)  %s\n",
                     dt, ec, mc, ec / mc, std::sqrt(eb / rb), hq_bad, smp, ok2 ? "OK" : "FAIL");
     }
+#ifndef STRATA_SYCL_NO_ONEMKL
     ref(); q->wait();
     {
         std::vector<float> a((size_t) tot * NE), b((size_t) tot * NE);
@@ -275,12 +368,15 @@ static Result run_case(sycl::queue* q, dpct::blas::descriptor_ptr hd, int gt, in
         std::printf("  chain vs dequantize + oneMKL (FP16 path): rms rel diff %.2e (rows %d)\n", std::sqrt(e2 / r2), tot);
     }
     Result res{ok, tm(ref) / n, tm(fused) / n};
+#else
+    Result res{ok, 0.0, tm(fused) / n};
+#endif
     const double t_q = tm([&] { i8::quantize_rows(dxh, lo, K, Xq, dX, q); }) / n;
     const double t_gu = tm([&] { i8::gate_up(gt, pb.data(), gate_b, NFF, lo, K, Xq, dX, GU, q); }) / n;
     const double t_sw = tm([&] { i8::swiglu_quantize(GU, lo, NFF, Hq, dH, q); }) / n;
     const double t_dn = tm([&] { i8::down(dt, pb.data(), 2 * gate_b, NE, lo, NFF, Hq, dH, Dm, q); }) / n;
     std::printf("  rows %d (%d experts, mean %.0f): dequant+oneMKL %.1f us/expert | fused int8 %.1f us/expert (%.2fx)  [quantize %.1f, gate/up %.1f, swiglu+q %.1f, down %.1f]\n",
-                tot, n, (double) tot / n, res.t_ref, res.t_fused, res.t_ref / res.t_fused, t_q, t_gu, t_sw, t_dn);
+                tot, n, (double) tot / n, res.t_ref, res.t_fused, res.t_fused > 0 ? res.t_ref / res.t_fused : 0.0, t_q, t_gu, t_sw, t_dn);
     for (int i = 0; i < n; ++i) sycl::free(db[i], *q);
     sycl::free(dxh, *q); sycl::free(Xq, *q); sycl::free(dX, *q); sycl::free(Hq, *q); sycl::free(dH, *q); sycl::free(GU, *q);
     sycl::free(Dm, *q); sycl::free(GUr, *q); sycl::free(Dmr, *q); sycl::free(Hh, *q); sycl::free(dwgu, *q); sycl::free(dwd, *q);
@@ -294,8 +390,12 @@ int main(int argc, char** argv) {
     const int seed = argc > 4 ? std::atoi(argv[4]) : 1;
     sycl::queue* q = &dpct::get_in_order_queue();
     if (!i8::available(q)) { std::printf("esimd_moe_parity: SKIP (no ESIMD device with the s8 8x16x32 DPAS)\n"); return 0; }
+#ifndef STRATA_SYCL_NO_ONEMKL
     dpct::blas::descriptor_ptr hd = new dpct::blas::descriptor();
     hd->set_queue(q);
+#else
+    BlasHandle hd = nullptr;
+#endif
     std::vector<std::pair<int, int>> cases = {{21, 20}, {18, 20}, {22, 20}, {21, 42}, {18, 42}, {22, 42}};
     if (argc > 6) cases = {{std::atoi(argv[5]), std::atoi(argv[6])}};
     int fails = 0;

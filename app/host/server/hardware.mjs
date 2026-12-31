@@ -2,24 +2,24 @@
  * Hardware detection.
  *
  * Real probes, cross-platform, never fatal: if a command is missing we fall back
- * to Node's os module and a CPU-only verdict. The onboarding wizard shows exactly
+ * to Node's os module and a missing GPU verdict. The onboarding wizard shows exactly
  * what was found.
  */
+import { sharesMemory } from './model-devices.mjs';
 import os from 'node:os';
 import { readFile } from 'node:fs/promises';
 import { parseCpuTopology, parseWindowsProcessors, parseNvidiaDevices, detectDrmGpus } from './device-probes.mjs';
-import { CONTEXT_TOKENS, VARIANTS, footprint } from './catalog.mjs';
 import { MODELS_DIR, diskFreeGb, diskTotalGb } from './store.mjs';
 import { probe, round } from './util.mjs';
-import { utf8Script } from './powershell-utf8.mjs';
-import { DX_ADAPTERS_SCRIPT, parseDxAdapters, windowsOtherGpus } from './windows-gpu.mjs';
+import { parseDxAdapters, windowsOtherGpus } from './windows-gpu.mjs';
+import { win32BridgeRequest } from './win32-bridge.mjs';
 
 let cached = null;
 let cachedAt = 0;
-
-export function invalidate() {
-  cached = null;
-}
+/** The second look, with more time, that follows one in which a probe ran out of time. */
+let second = null;
+/** What is known once a second look that is under way has ended. */
+export const settled = async () => (await second) ?? cached;
 
 /**
  * The last detected hardware, synchronously.
@@ -39,9 +39,11 @@ function testHardware() {
   try { const value = JSON.parse(raw); return value && typeof value === 'object' ? value : null; } catch { return null; }
 }
 
-export async function detect({ force = false } = {}) {
+export async function detect({ force = false, patient = false } = {}) {
   if (!force && cached && Date.now() - cachedAt < 30_000) return cached;
 
+  const late = {};   // the parts with a question that ran out of time
+  const asker = part => (cmd, args, timeout = 4000) => probe(cmd, args, patient ? Math.max(timeout, 10_000) : timeout, () => { late[part] = true; });
   const platform = process.platform;
   const arch = process.arch;
   // Tests only: STRATA_TEST_HARDWARE='{"totalGb":128,"freeGb":100,"gpus":[...]}' stands in for the probes, so a
@@ -51,12 +53,21 @@ export async function detect({ force = false } = {}) {
   // os.freemem() ignores reclaimable pages, which reads as "0 GB free" on macOS.
   const freeGb = forced?.freeGb ?? (await availableMemoryGb(platform)) ?? os.freemem() / 1024 ** 3;
 
-  const cpu = await detectCpu(platform);
-  const gpus = forced?.gpus ?? await detectGpus(platform, totalGb);
+  const winHw = platform === 'win32'
+    ? await win32BridgeRequest('/shell/win32/hardware', {
+        timeoutMs: patient ? 10_000 : 5000,
+        onTimeout: () => { late.cpu = true; late.gpus = true; },
+      })
+    : null;
+  if (winHw?.cpuTimedOut) late.cpu = true;
+  if (winHw?.gpusTimedOut) late.gpus = true;
+  let [cpu, gpus] = await Promise.all([detectCpu(platform, asker('cpu'), winHw), forced?.gpus ?? detectGpus(platform, totalGb, asker('gpus'), winHw)]);
+  // No answer in time is not an answer: a card is not gone, and the known processor stays.
+  if (late.gpus && cached?.gpus.length >= gpus.length) gpus = cached.gpus;
+  if (late.cpu && cached?.cpu.topologyKnown) cpu = cached.cpu;
   const accelerator = pickAccelerator(gpus, cpu, totalGb);
 
   const hw = {
-    probedAt: new Date().toISOString(),
     host: {
       name: os.hostname().replace(/\.local$/, ''),
       platform: platformLabel(platform),
@@ -80,18 +91,11 @@ export async function detect({ force = false } = {}) {
     },
     gpus,
     accelerator,
-    checks: [],
-    verdict: { ok: true, headline: '', detail: '' },
-    recommendedVariantId: '',
   };
 
-  hw.checks = buildChecks(hw);
-  hw.verdict = buildVerdict(hw);
-  hw.recommendedVariantId = recommend(hw);
-
-  cached = hw;
+  if ((late.cpu || late.gpus) && !patient) second ??= detect({ force: true, patient: true }).finally(() => { second = null; });
   cachedAt = Date.now();
-  return hw;
+  return cached = hw;
 }
 
 /** Reclaimable memory, not just the free list. */
@@ -109,7 +113,7 @@ export async function availableMemoryGb(platform) {
   return (reclaimable * pageSize) / 1024 ** 3;
 }
 
-async function detectCpu(platform) {
+async function detectCpu(platform, probe, winHw = null) {
   const logical = os.cpus(), threads = logical.length || 1;
   let model = logical[0]?.model?.trim() ?? 'Unknown processor', ghz=round((logical[0]?.speed??0)/1000,2), processors=[];
   if(platform==='darwin') {
@@ -128,14 +132,24 @@ async function detectCpu(platform) {
     }}catch{}
     processors=parseCpuTopology(raw,model,process.arch,ghz,names);
   } else if(platform==='win32') {
-    const raw=await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',utf8Script('Get-CimInstance Win32_Processor | Select-Object DeviceID,SocketDesignation,Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed | ConvertTo-Json -Compress')]);
-    processors=parseWindowsProcessors(raw,process.arch);
+    if (winHw?.ok && Array.isArray(winHw.processors) && winHw.processors.length) {
+      processors = winHw.processors.map(p => ({
+        id: String(p.id ?? 'CPU0'),
+        socket: String(p.socket ?? '0'),
+        model: String(p.model ?? model).trim(),
+        cores: Number(p.cores) || threads,
+        threads: Number(p.threads) || threads,
+        ...(Array.isArray(p.logicalIds) ? { logicalIds: p.logicalIds } : {}),
+        arch: process.arch,
+        ghz: Number(p.ghz) || ghz,
+      }));
+    }
   }
   const names=[...new Set(processors.map(p=>p.model))];
   return {model:names.length===1?names[0]:names.length>1?names.join(' + '):model,cores:processors.length?processors.reduce((n,p)=>n+p.cores,0):threads,threads:processors.length?processors.reduce((n,p)=>n+p.threads,0):threads,arch:process.arch,ghz,processors,topologyKnown:!!processors.length};
 }
 
-async function detectGpus(platform, totalGb) {
+async function detectGpus(platform, totalGb, probe, winHw = null) {
   const gpus = [];
 
   if (platform === 'darwin') {
@@ -187,15 +201,13 @@ async function detectGpus(platform, totalGb) {
     }
   }
   if(platform==='win32') {
-    const raw=await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',utf8Script('Get-CimInstance Win32_VideoController | Select-Object Name,PNPDeviceID | ConvertTo-Json -Compress')]);
-    try {
-      const parsed=JSON.parse(raw);
-      const rows=(Array.isArray(parsed)?parsed:[parsed]).filter(row=>row?.Name&&!(/nvidia/i.test(row.Name)&&gpus.some(g=>g.vendor==='nvidia')));
-      const dx=rows.length?parseDxAdapters(await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',DX_ADAPTERS_SCRIPT],8000)):[];
-      for(const card of windowsOtherGpus(rows,dx))gpus.push({...card,index:gpus.length,unified:false,backend:'vulkan'});
-    }catch{}
+    if (winHw?.ok && Array.isArray(winHw.videoControllers)) {
+      const rows = winHw.videoControllers.filter(row => row?.Name && !(/nvidia/i.test(row.Name) && gpus.some(g => g.vendor === 'nvidia')));
+      const dx = rows.length ? parseDxAdapters(winHw.dxAdapters ?? []) : [];
+      for (const card of windowsOtherGpus(rows, dx)) gpus.push({ ...card, index: gpus.length, unified: false, backend: 'vulkan' });
+    }
   }
-  gpus.forEach((g,i)=>{g.index=i;});
+  gpus.forEach((g,i)=>{g.index=i; g.unified = sharesMemory(g);});
 
   return gpus;
 }
@@ -214,107 +226,10 @@ function pickAccelerator(gpus, cpu, totalGb) {
   }
   return {
     backend: 'cpu',
-    label: `${cpu.model.split('@')[0].trim()} (CPU only)`,
-    usableVramGb: round(totalGb * 0.5, 1),
-    unified: true,
+    label: 'No compatible GPU detected',
+    usableVramGb: 0,
+    unified: false,
   };
-}
-
-function buildChecks(hw) {
-  const checks = [];
-  const accel = hw.accelerator;
-
-  checks.push(
-    accel.backend === 'cpu'
-      ? {
-          id: 'gpu',
-          label: 'GPU and driver',
-          state: 'warn',
-          detail: 'No GPU accelerator found — Strata will run on the CPU',
-          value: accel.label,
-        }
-      : {
-          id: 'gpu',
-          label: 'GPU and driver',
-          state: 'pass',
-          detail: 'Compatible GPU found',
-          value: `${accel.label} · ${accel.backend}`,
-        },
-  );
-
-  const total = hw.memory.totalGb;
-  checks.push(
-    total >= 32
-      ? { id: 'memory', label: 'System memory', state: 'pass', detail: 'Enough for recommended model', value: `${Math.round(total)} GB` }
-      : total >= 16
-        ? { id: 'memory', label: 'System memory', state: 'pass', detail: 'Enough for the smallest model', value: `${Math.round(total)} GB` }
-        : { id: 'memory', label: 'System memory', state: 'fail', detail: 'Below the 16 GB minimum', value: `${Math.round(total)} GB` },
-  );
-
-  const cores = hw.cpu.cores;
-  checks.push(
-    cores >= 8
-      ? { id: 'cpu', label: 'CPU', state: 'pass', detail: 'Supported', value: `${cores} cores` }
-      : cores >= 4
-        ? { id: 'cpu', label: 'CPU', state: 'pass', detail: 'Supported, slower prompt reading', value: `${cores} cores` }
-        : { id: 'cpu', label: 'CPU', state: 'warn', detail: 'Few cores — expect slow prompt reading', value: `${cores} cores` },
-  );
-
-  const free = hw.disk.freeGb;
-  checks.push(
-    free >= 60
-      ? { id: 'storage', label: 'Free storage', state: 'pass', detail: 'Space available', value: `${Math.round(free)} GB free` }
-      : free >= 25
-        ? { id: 'storage', label: 'Free storage', state: 'pass', detail: 'Enough for one model', value: `${Math.round(free)} GB free` }
-        : { id: 'storage', label: 'Free storage', state: 'warn', detail: 'Tight — pick the smallest variant', value: `${Math.round(free)} GB free` },
-  );
-
-  return checks;
-}
-
-function buildVerdict(hw) {
-  const failed = hw.checks.filter((c) => c.state === 'fail');
-  const warned = hw.checks.filter((c) => c.state === 'warn');
-  if (failed.length) {
-    return {
-      ok: false,
-      headline: 'This computer is below the minimum.',
-      detail: `${failed.map((f) => f.label).join(' and ')} need attention before a model will fit.`,
-    };
-  }
-  if (warned.length) {
-    return {
-      ok: true,
-      headline: 'This computer can run Strata.',
-      detail: `${warned.map((w) => w.label).join(' and ')} ${warned.length > 1 ? 'are' : 'is'} a limit — Strata will pick a lighter model.`,
-    };
-  }
-  return {
-    ok: true,
-    headline: 'This computer can run Strata comfortably.',
-    detail: 'Everything needed for the recommended model is present.',
-  };
-}
-
-/**
- * Recommend the heaviest variant that still fits fast memory at the default
- * context, using the same footprint maths the tuning screen shows. When nothing
- * fits, fall back to the smallest tier rather than the biggest.
- */
-function recommend(hw) {
-  const usable = hw.accelerator.unified
-    ? hw.memory.totalGb * 0.72
-    : hw.accelerator.usableVramGb + hw.memory.totalGb * 0.35;
-  const ctx = CONTEXT_TOKENS.recommended;
-
-  const viable = VARIANTS.map((v) => ({ v, fp: footprint(v, ctx) }))
-    .filter(({ fp }) => fp.totalGb <= usable)
-    .sort((a, b) => b.fp.totalGb - a.fp.totalGb);
-
-  if (viable.length) return viable[0].v.id;
-
-  const smallest = [...VARIANTS].sort((a, b) => footprint(a, ctx).totalGb - footprint(b, ctx).totalGb)[0];
-  return smallest?.id ?? VARIANTS[0].id;
 }
 
 function platformLabel(platform) {

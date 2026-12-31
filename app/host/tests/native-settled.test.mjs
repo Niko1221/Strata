@@ -19,3 +19,14 @@ test('the Models page waits for the first native answer before it picks a model 
   assert.ok(heard >= 1, 'the page is told');
   off();
 });
+
+test('a host that does not answer makes a held model unavailable again: nothing can be sent', async () => {
+  const { instanceReady } = await import('../src/lib/no-model.ts');
+  const instances = [{ id: 'a', status: 'ready', phase: 'unavailable', held: true, error: 'x' }];
+  globalThis.fetch = async () => ({ ok: true, status: 200, statusText: 'OK', text: async () => JSON.stringify({ available: true, jobs: [], instances }) });
+  await lib.refreshNative();
+  assert.equal(instanceReady(lib.nativeState().instances[0]), true);
+  globalThis.fetch = async () => { throw new TypeError('fetch failed'); };
+  await lib.refreshNative();
+  assert.equal(instanceReady(lib.nativeState().instances[0]), false);
+});

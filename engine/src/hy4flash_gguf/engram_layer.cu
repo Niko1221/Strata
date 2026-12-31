@@ -7,6 +7,7 @@
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/kernels/pdl.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -30,6 +31,8 @@ constexpr int kBlock = 256;
 constexpr int kEngramGateThreads = 512;
 /// FLT_EPSILON, which is what build_engram uses for every norm here - NOT the model's rms_norm_eps (1e-5).
 constexpr float kEngramEps = 1.1920929e-07f;
+
+std::atomic<uint64_t> g_engram_norm_skips{0};
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -82,7 +85,8 @@ __global__ __launch_bounds__(threads) void engram_gate_k(const float* x_,
                                                         const float* __restrict__ gate, int n_embd, int hc,
                                                         int n_tok, float* out_gate_,
                                                         const float* norm_x_,
-                                                        const float* norm_key_) {
+                                                        const float* norm_key_,
+                                                        bool kv_is_normed) {
     const float* STRATA_PDL_RESTRICT x = x_;   // `gate` is the weight; the rest are activations (pdl.hpp)
     const float* STRATA_PDL_RESTRICT kv = kv_;
     float* STRATA_PDL_RESTRICT out_gate = out_gate_;
@@ -93,39 +97,45 @@ __global__ __launch_bounds__(threads) void engram_gate_k(const float* x_,
     const int ht = (int) blockIdx.x;
     const int h = ht % hc;
     const long long t = ht / hc;
-    // Both already rms-normalised by the shared primitive, so `ix` and `ik` below are 1: the norms moved
-    // out because their reduction has to be ggml's. `x` and `kv` stay as parameters for the layout.
+    // When norm_x != nullptr and (kv_is_normed || norm_key != nullptr), both inputs are already
+    // rms-normalized by own::rms_norm_block -> skip the dead RMS reduction + 2x global reads completely!
     const float* xr = (norm_x != nullptr ? norm_x : x) + ((long long) t * hc + h) * n_embd;
-    // key is slices 0..hc-1 of kv, which is [n_embd, hc+1, n_tok].
     const float* kr = norm_key != nullptr ? norm_key + ((long long) t * hc + h) * n_embd
                                           : kv + ((long long) t * (hc + 1) + h) * n_embd;
     const float* gr = gate + (long long) h * n_embd;
 
-    float sx = 0.f, sk = 0.f;
-    for (int d = (int) threadIdx.x; d < n_embd; d += threads) {
-        sx += xr[d] * xr[d];
-        sk += kr[d] * kr[d];
-    }
-    sx = warp_sum(sx);
-    sk = warp_sum(sk);
-    __shared__ float px[threads / 32], pk[threads / 32];
-    if ((threadIdx.x & 31) == 0) {
-        px[threadIdx.x / 32] = sx;
-        pk[threadIdx.x / 32] = sk;
-    }
-    __syncthreads();
-    __shared__ float ix, ik;
-    if (threadIdx.x < 32) {
-        float a = threadIdx.x < threads / 32 ? px[threadIdx.x] : 0.f;
-        float b = threadIdx.x < threads / 32 ? pk[threadIdx.x] : 0.f;
-        a = warp_sum(a);
-        b = warp_sum(b);
-        if (threadIdx.x == 0) {
-            ix = norm_x != nullptr ? 1.f : rsqrtf(a / (float) n_embd + kEngramEps);
-            ik = norm_key != nullptr ? 1.f : rsqrtf(b / (float) n_embd + kEngramEps);
+    const bool need_x_norm = (norm_x == nullptr);
+    const bool need_k_norm = (!kv_is_normed && norm_key == nullptr);
+    float ix = 1.f, ik = 1.f;
+    if (need_x_norm || need_k_norm) {
+        float sx = 0.f, sk = 0.f;
+        for (int d = (int) threadIdx.x; d < n_embd; d += threads) {
+            if (need_x_norm) sx += xr[d] * xr[d];
+            if (need_k_norm) sk += kr[d] * kr[d];
         }
+        if (need_x_norm) sx = warp_sum(sx);
+        if (need_k_norm) sk = warp_sum(sk);
+        __shared__ float px[threads / 32], pk[threads / 32];
+        if ((threadIdx.x & 31) == 0) {
+            px[threadIdx.x / 32] = sx;
+            pk[threadIdx.x / 32] = sk;
+        }
+        __syncthreads();
+        __shared__ float s_ix, s_ik;
+        if (threadIdx.x < 32) {
+            float a = (need_x_norm && threadIdx.x < threads / 32) ? px[threadIdx.x] : 0.f;
+            float b = (need_k_norm && threadIdx.x < threads / 32) ? pk[threadIdx.x] : 0.f;
+            if (need_x_norm) a = warp_sum(a);
+            if (need_k_norm) b = warp_sum(b);
+            if (threadIdx.x == 0) {
+                s_ix = need_x_norm ? rsqrtf(a / (float) n_embd + kEngramEps) : 1.f;
+                s_ik = need_k_norm ? rsqrtf(b / (float) n_embd + kEngramEps) : 1.f;
+            }
+        }
+        __syncthreads();
+        ix = s_ix;
+        ik = s_ik;
     }
-    __syncthreads();
 
     float acc = 0.f;
     // Each product rounded on its own and then added, rather than contracted into an FMA.
@@ -172,7 +182,8 @@ __global__ __launch_bounds__(kBlock) void engram_delta_k(const float* x_,
                                                          const float* gate_,
                                                          const float* valid_, int n_embd, int hc,
                                                          int columns, int n_tok, float* out_,
-                                                         const float* norm_value_) {
+                                                         const float* norm_value_,
+                                                         bool kv_is_normed) {
     const float* STRATA_PDL_RESTRICT x = x_;   // pre_gamma and hc_scale are weights
     const float* STRATA_PDL_RESTRICT kv = kv_;
     const float* STRATA_PDL_RESTRICT gate = gate_;
@@ -187,17 +198,20 @@ __global__ __launch_bounds__(kBlock) void engram_delta_k(const float* x_,
     const float* vr = norm_value != nullptr ? norm_value + t * (long long) n_embd
                                             : kv + ((long long) t * (hc + 1) + hc) * n_embd;
 
-    float sv = 0.f;
-    for (int d = (int) threadIdx.x; d < n_embd; d += kBlock) sv += vr[d] * vr[d];
-    sv = warp_sum(sv);
-    __shared__ float pv[kBlock / 32];
-    if ((threadIdx.x & 31) == 0) pv[threadIdx.x / 32] = sv;
-    __syncthreads();
-    __shared__ float iv, any;
-    if (threadIdx.x < 32) {
-        float a = threadIdx.x < kBlock / 32 ? pv[threadIdx.x] : 0.f;
-        a = warp_sum(a);
-        if (threadIdx.x == 0) iv = norm_value != nullptr ? 1.f : rsqrtf(a / (float) n_embd + kEngramEps);
+    const bool need_v_norm = (!kv_is_normed && norm_value == nullptr);
+    __shared__ float s_iv, any;
+    if (need_v_norm) {
+        float sv = 0.f;
+        for (int d = (int) threadIdx.x; d < n_embd; d += kBlock) sv += vr[d] * vr[d];
+        sv = warp_sum(sv);
+        __shared__ float pv[kBlock / 32];
+        if ((threadIdx.x & 31) == 0) pv[threadIdx.x / 32] = sv;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            float a = threadIdx.x < kBlock / 32 ? pv[threadIdx.x] : 0.f;
+            a = warp_sum(a);
+            if (threadIdx.x == 0) s_iv = rsqrtf(a / (float) n_embd + kEngramEps);
+        }
     }
     if (threadIdx.x == 0) {
         // A token with NO valid column contributes nothing at all. Zeroing the columns is not enough: kv_b
@@ -207,6 +221,7 @@ __global__ __launch_bounds__(kBlock) void engram_delta_k(const float* x_,
         any = s > 0.f ? 1.f : 0.f;
     }
     __syncthreads();
+    const float iv = need_v_norm ? s_iv : 1.f;
 
     for (int h = 0; h < hc; ++h) {
         const float g = gate[t * hc + h];
@@ -232,13 +247,15 @@ std::size_t engram_layer_scratch_bytes(int n_embd, int hc, int head_dim, int col
     const std::size_t f = sizeof(float);
     std::size_t b = 0;
     b += (std::size_t) head_dim * columns * n_tok * f;       // the normed rows
-    b += (std::size_t) n_embd * (hc + 1) * n_tok * f;        // the fused key/value projection
+    b += (std::size_t) n_embd * (hc + 1) * n_tok * f;        // fused key/value projection (normalized in-place!)
     b += (std::size_t) hc * n_tok * f;                        // the gate
     b += (std::size_t) n_embd * hc * n_tok * f;               // the normed x
-    b += (std::size_t) n_embd * hc * n_tok * f;               // the normed key
-    b += (std::size_t) n_embd * n_tok * f;                    // the normed value
     b += own::act_size(head_dim * columns, n_tok);
     return b + 256;
+}
+
+uint64_t engram_norm_skip_count() noexcept {
+    return g_engram_norm_skips.load(std::memory_order_relaxed);
 }
 
 void engram_layer(const float* x, const float* rows, const float* valid, const EngramLayerWeights& w,
@@ -263,32 +280,26 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
     float* gate = (float*) take((std::size_t) hc * n_tok * f);
     void* q8 = take(own::act_size(head_dim * columns, n_tok));
     float* nx = (float*) take((std::size_t) n_embd * hc * n_tok * f);
-    float* nk = (float*) take((std::size_t) n_embd * hc * n_tok * f);
-    float* nv = (float*) take((std::size_t) n_embd * n_tok * f);
 
-    // Use the same CUDA RMS reduction order for all four streams.
-    // The cost is four extra launches an Engram layer, against four layers a token.
+    // Use the same CUDA RMS reduction order for all streams.
     own::rms_norm_block(rows, nullptr, r, (long long) columns * n_tok, head_dim, kEngramEps, stream);
     launch_pdl(rows_normed_k, (unsigned) (columns * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
                r, w.lookup_norm, valid, head_dim, columns, r);
 
     // One fused key/value projection of the flattened lookup, then its bias.
-    const MatIn look = mat_stage(mc, r, q8, head_dim * columns, n_tok, stream, kSiteEngramKV);
+    const MatIn look = (own::fused_norm_quant_enabled() && (w.kv_type == 0 || w.kv_type == 30))
+                           ? mat_staged(mc, r, nullptr, head_dim * columns, n_tok, stream, kSiteEngramKV)
+                           : mat_stage(mc, r, q8, head_dim * columns, n_tok, stream, kSiteEngramKV);
     mat_apply(look, w.kv_type, w.kv, kv, head_dim * columns, n_embd * (hc + 1), n_tok, stream,
               kSiteEngramKV);
     launch_pdl(add_kv_bias_k, grid_for((long long) n_embd * (hc + 1) * n_tok), kBlock, 0,
                static_cast<cudaStream_t>(stream), kv, w.kv_b, n_embd, hc + 1, n_tok);
 
-    // x is [n_embd, hc, n_tok] and its rows are contiguous, so one call covers them. The key and the
-    // value are slices of kv, which is [n_embd, hc + 1, n_tok]: a token's hc key rows ARE contiguous but
-    // the next token's are a slice away, so that one is a call a token (n_tok is 1 decoding and at most 8).
+    // Stage W3 (16A): normalize x into nx, and normalize ALL (hc + 1) * n_tok rows of kv IN-PLACE in a
+    // single batched call (0-ULP bit-exact, reclaims 240 MiB @ 4K nk/nv scratch and kills split_engram_kv_k).
     own::rms_norm_block(x, nullptr, nx, (long long) hc * n_tok, n_embd, kEngramEps, stream);
-    for (int t = 0; t < n_tok; ++t) {
-        own::rms_norm_block(kv + (std::size_t) t * (hc + 1) * n_embd, nullptr,
-                                nk + (std::size_t) t * hc * n_embd, hc, n_embd, kEngramEps, stream);
-        own::rms_norm_block(kv + ((std::size_t) t * (hc + 1) + hc) * n_embd, nullptr,
-                                nv + (std::size_t) t * n_embd, 1, n_embd, kEngramEps, stream);
-    }
+    own::rms_norm_block(kv, nullptr, kv, (long long) (hc + 1) * n_tok, n_embd, kEngramEps, stream);
+    g_engram_norm_skips.fetch_add(1, std::memory_order_relaxed);
     static const bool reference_sum = [] {
         const char* value = std::getenv("STRATA_HY4_FLASH_REFERENCE_ENGRAM");
         return value && std::strcmp(value, "1") == 0;
@@ -316,9 +327,9 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
         }
     }
     launch_pdl(kernel, (unsigned) (hc * n_tok), threads, 0,
-               static_cast<cudaStream_t>(stream), x, kv, w.gate, n_embd, hc, n_tok, gate, nx, nk);
+               static_cast<cudaStream_t>(stream), x, kv, w.gate, n_embd, hc, n_tok, gate, nx, nullptr, true);
     launch_pdl(engram_delta_k, (unsigned) n_tok, kBlock, 0, static_cast<cudaStream_t>(stream),
-               x, kv, w.pre_gamma, w.hc_scale, gate, valid, n_embd, hc, columns, n_tok, out, nv);
+               x, kv, w.pre_gamma, w.hc_scale, gate, valid, n_embd, hc, columns, n_tok, out, nullptr, true);
 
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("engram_layer: ") + cudaGetErrorString(e));

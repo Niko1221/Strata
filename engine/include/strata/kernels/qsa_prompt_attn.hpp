@@ -63,4 +63,12 @@ bool qsa_prompt_attn_matrix_cores_requested();
 /// has the matrix-core attention on by default on Windows) keeps the 96-slot ring of 0.2.10.
 bool qsa_prompt_attn_matrix_cores_gfx12();
 
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+/// #11425 (X7, INT8 prompt attention ONLY): opt-in RDNA2 (gfx1030/1031/1032) sdot2/fdot2 INT8-KV prompt attention
+/// controlled by STRATA_RDNA2_PA_I8=1. Cleanroom: zero int8 dense GEMM code.
+bool qsa_prompt_attn_rdna2_enabled();
+bool qsa_prompt_attn_rdna2(const float* q, uint16_t* q16, int16_t* q_lo, const QsaAttnPools& pools, const int32_t* ids,
+                           const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+#endif
+
 }  // namespace strata::kernels

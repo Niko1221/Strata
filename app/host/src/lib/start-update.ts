@@ -1,15 +1,19 @@
 import { nativeAction, type NativeJob } from './native';
-import { flushSessions, getState } from './store';
+import { flushSessions, getState, liveChatIds, setNavOpen } from './store';
 import { saveUiResumeSnapshot } from './ui-resume';
 
-/**
- * Start the one-click Strata update: the same job from the sidebar button and from Settings > Updates.
- *
- * The host downloads the app update while the loaded model keeps serving, then pauses agents, stops the model, updates Control, installs the app
- * and restarts; the open chat and the model's settings are written first so the new start can restore them. Settings used to start a different,
- * plain `update-strata` job that refused to run with a model loaded and gave its refusal to a part of the page behind the dialog.
- */
-export async function startSeamlessUpdate(): Promise<NativeJob | undefined> {
+export function openUpdateReview() {
+  setNavOpen(false);
+  window.dispatchEvent(new Event('strata:review-update'));
+}
+
+/** Only after the shell has verified the reviewed package and the host has
+ * checked for active work. A refusal here never stops a model or a chat. */
+export async function startSeamlessUpdate(reviewId: string): Promise<NativeJob | undefined> {
+  window.dispatchEvent(new Event('strata:flush-draft'));
+  const saved = await flushSessions();
+  if (saved && !saved.ok) throw new Error('Some chats could not be saved');
+  if (liveChatIds().length) throw new Error('Wait for chats to finish.');
   const snap = getState();
   const active = snap.sessions.find(s => s.id === snap.activeSession);
   saveUiResumeSnapshot({
@@ -18,6 +22,5 @@ export async function startSeamlessUpdate(): Promise<NativeJob | undefined> {
     previewOpen: active?.previewOpen ?? null,
     fromUpdate: true,
   });
-  await flushSessions().catch(() => undefined);
-  return nativeAction<NativeJob>('operations', { kind: 'update-strata', args: { seamless: true } });
+  return nativeAction<NativeJob>('operations', { kind: 'update-strata', args: { seamless: true, reviewId } });
 }

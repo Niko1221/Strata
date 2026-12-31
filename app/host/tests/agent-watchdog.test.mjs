@@ -1,7 +1,7 @@
 // A turn always ends: when the model goes silent the watchdog stops it with a plain message.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startScriptedWorker } from './helpers/scripted-worker.mjs';
@@ -25,6 +25,21 @@ test('a silent model ends the turn with a plain message, and the chat works agai
   const again = [];
   await bridge.runTurn({ chatId: 'w1', message: 'SCRIPT:echo fine', workspacePath: ws, mode: 'bypass', onFrame: f => again.push(f) });
   assert.match(again.filter(f => f.type === 'delta').map(f => f.text).join(''), /fine/);
+});
+
+test('a card that waits longer than every limit ends nothing: the late yes writes the file in the same turn', { skip }, async (t) => {
+  const worker = await startScriptedWorker({});
+  const dir = mkdtempSync(join(tmpdir(), 'strata-wd-')); const ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
+  const bridge = createAgentBridge({ dataDir: dir, localInstances: () => [{ id: 'i', label: 'S', baseUrl: worker.url, modelId: 'scripted-model', context: 32768, slots: 2 }], connections: () => [], env: process.env, startTimeoutMs: 90_000, stallMs: 800, stallToolMs: 1000 });
+  t.after(async () => { await bridge.close(); await worker.close(); try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } });
+  const out = [], file = join(ws, 'late.txt');
+  const run = bridge.runTurn({ chatId: 'w3', message: `SCRIPT:call write ${JSON.stringify({ file_path: file, content: 'yes' })}`, workspacePath: ws, mode: 'manual', onFrame: f => out.push(f) });
+  const card = () => out.filter(f => f.type === 'agent-tool').at(-1)?.tool, ended = () => out.find(f => f.type === 'error' || f.type === 'done');
+  for (let i = 0; i < 1200 && !bridge.pendingFor('w3').length && !ended(); i++) await new Promise(r => setTimeout(r, 50));
+  await new Promise(r => setTimeout(r, 1800));
+  assert.equal(ended(), undefined, 'a waiting card is no silent model'); assert.equal(bridge.pendingFor('w3').length, 1);
+  await bridge.approve({ chatId: 'w3', callId: card().id, decision: 'approve', approvalKey: card().approvalKey }); await run;
+  assert.equal(out.at(-1).type, 'done'); assert.equal(readFileSync(file, 'utf8'), 'yes');
 });
 
 test('engine progress keeps a long prompt read alive past the stall limit, then the normal limit applies (#3623)', { skip }, async (t) => {

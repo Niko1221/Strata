@@ -40,14 +40,21 @@ struct VisionGeometry {
 struct VisionShard {
     VisionGeometry geo;
     gguf::File tensors;
-    mtl::Buffer weights;         ///< one no-copy wrap of the mapped file; every tensor is an offset into it
+    mtl::Buffer weights;         ///< one no-copy wrap of the mapped file (null when opened in CPU-only mode)
+    bool cpu_only = false;       ///< true when opened with map_gpu=false (--vision-mode cpu: 0 GPU buffers)
     std::string path;
 
     /// The descriptor of `name`, or nullptr. Offsets are absolute in the mapped file.
     const gguf::Tensor* find(const std::string& name) const { return tensors.find(name); }
+    /// Direct host pointer to `name`'s mapped bytes (for CPU vision encoding).
+    const void* cpu_ptr(const std::string& name) const {
+        const gguf::Tensor* t = find(name);
+        return (t == nullptr || tensors.map == nullptr) ? nullptr
+                                                        : (const uint8_t*) tensors.map + t->offset;
+    }
     /// An argument bound to `name`'s bytes.
     mtl::Arg arg(const std::string& name) const;
-    bool loaded() const { return weights.handle != nullptr; }
+    bool loaded() const { return weights.handle != nullptr || (cpu_only && tensors.map != nullptr); }
 };
 
 /// Positions one picture of `h` x `w` pixels takes in the prompt: (h / cell) * (w / cell + 1), where the
@@ -101,7 +108,7 @@ std::string check_picture_size(const VisionGeometry& g, int32_t h, int32_t w, in
 ///
 /// Returns "" or the first problem, named.
 std::string open_vision(VisionShard& out, mtl::Context& cx, const std::string& mmproj_path,
-                        const std::string& trunk_shard1, int32_t trunk_hidden);
+                        const std::string& trunk_shard1, int32_t trunk_hidden, bool map_gpu = true);
 
 /// Unmaps and releases the wrap. Safe on an unopened shard.
 void close_vision(VisionShard& s, mtl::Context& cx);

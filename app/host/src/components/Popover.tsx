@@ -1,8 +1,8 @@
 import { tr } from '../lib/i18n';
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { IconBtn } from './ui';
-import { useSurfaceFocus } from '../lib/focus';
+import { isTopSurface, useSurfaceFocus } from '../lib/focus';
 import { measureFrame, placeAnchored } from '../lib/overlay-place';
 /** True when a pointer event outside the popover and its anchor should dismiss it.
  *  Clicks inside a portaled modal dialog (.dialog-layer / aria-modal) never dismiss an underlying popover (#6516). */
@@ -29,9 +29,15 @@ export function Popover({ anchor, title, detail, onClose, children, above = fals
     const ref = useRef<HTMLDivElement>(null);
     const [placed, setPlaced] = useState<{ left: number; top: number; maxWidth?: number; maxHeight?: number }>({ left: 12, top: 12 });
     useSurfaceFocus(!!anchor, ref);
+    // The trigger is inert until useSurfaceFocus releases the background on
+    // unmount. An outside click should keep focus at its own destination.
+    const returnTo = useRef<HTMLElement | null>(null);
+    useEffect(() => () => {
+        returnTo.current?.focus({ preventScroll: true });
+    }, []);
     const close = useCallback(() => {
+        returnTo.current = anchor;
         onClose();
-        anchor?.focus({ preventScroll: true });
     }, [onClose, anchor]);
     useLayoutEffect(() => {
         const place = () => {
@@ -52,11 +58,11 @@ export function Popover({ anchor, title, detail, onClose, children, above = fals
         };
         place();
         const outside = (e: PointerEvent) => {
-            if (shouldClosePopover(e.target, ref.current, anchor))
+            if (isTopSurface(ref.current) && shouldClosePopover(e.target, ref.current, anchor))
                 onClose();
         };
         const onKey = (e: KeyboardEvent) => {
-            if (e.key === 'Escape') {
+            if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.repeat && isTopSurface(ref.current)) {
                 e.preventDefault();
                 e.stopPropagation();
                 close();

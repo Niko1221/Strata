@@ -17,7 +17,7 @@ export function listenProblem(error, port, host = '127.0.0.1', platform = proces
 /**
  * #8819: does an App Host of this app already answer on this port? A host that could not bind its port because an earlier host (one the desktop shell lost track of) still holds it
  * asks this before it gives up: the answer is the App Host's own `/api/health` (it says `ok: true` and `uptimeSec`; the Terminal's model server and any other program do not).
- * Never throws; false for anything else, and when nothing answers within `timeoutMs`.
+ * Never throws; false for anything else, and when nothing answers within `timeoutMs`. 'own-window': its window has a secret of its own (request-guard.mjs).
  */
 export async function appHostAnswers(port, host = '127.0.0.1', { timeoutMs = 2000, fetchImpl = globalThis.fetch } = {}) {
   const address = host === '0.0.0.0' || host === '::' || !host ? '127.0.0.1' : host;
@@ -25,7 +25,7 @@ export async function appHostAnswers(port, host = '127.0.0.1', { timeoutMs = 200
     const res = await fetchImpl(`http://${address.includes(':') ? `[${address}]` : address}:${port}/api/health`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return false;
     const body = await res.json();
-    return body?.ok === true && typeof body.uptimeSec === 'number' && body.service !== 'strata';
+    return body?.ok === true && typeof body.uptimeSec === 'number' && body.service !== 'strata' && (body.ownWindow === true ? 'own-window' : true);
   } catch {
     return false;
   }

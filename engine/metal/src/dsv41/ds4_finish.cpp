@@ -6,6 +6,7 @@
 //
 // The mrope (rd > 0) and rounding (quant != 0) branches are not written yet, and neither is the KV pack (pdst): this function
 // returns false for those, so the engine reports the launch line instead of a step being skipped.
+#include "ds4_msl.h"
 #include "mtl_rt.h"
 
 #include <strata/gpu/runtime.hpp>
@@ -79,9 +80,9 @@ bool ensure() {
     if (g_cx) return g_lib >= 0;
     g_cx = new mtl::Context();
     g_cx->start_keepalive();
-    g_lib = g_cx->compile({"../src/engine/msl/ds4_init.metal"}, "", false);
+    g_lib = g_cx->compile({engine_msl("ds4_init.metal")}, "", false);
     if (g_lib < 0) std::fprintf(stderr, "dsv41 metal: compiling ds4_init.metal failed\n");
-    g_lib_iq = g_cx->compile({"../src/engine/msl/ds4_iq.metal"}, "", false);
+    g_lib_iq = g_cx->compile({engine_msl("ds4_iq.metal")}, "", false);
     if (g_lib_iq < 0) std::fprintf(stderr, "dsv41 metal: compiling ds4_iq.metal failed\n");
     if (g_lib >= 0 && std::getenv("DS4_DBG_BIND")) {   // write a constant by each route, copy it back
         void* p = nullptr;
@@ -2557,7 +2558,7 @@ struct DsMmArgsH {
 bool mm_prepare() {
     if (!ensure()) return false;
     if (g_lib_moe == -2) {
-        g_lib_moe = g_cx->compile({"quant.metal", "units.metal", "mma.metal", "moe_mm.metal", "../src/engine/msl/ds4_mm.metal"});
+        g_lib_moe = g_cx->compile({"quant.metal", "units.metal", "mma.metal", "moe_mm.metal", engine_msl("ds4_mm.metal")});
         if (g_lib_moe < 0) std::fprintf(stderr, "dsv41 metal: compiling ds4_mm.metal failed\n");
     }
     return g_lib_moe >= 0;

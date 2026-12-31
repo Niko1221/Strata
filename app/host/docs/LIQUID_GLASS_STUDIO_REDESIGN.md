@@ -101,7 +101,7 @@ To execute cleanly in parallel with zero merge conflicts, files are strictly par
 | **Neon Worker 4** | Enterprise Screen Fluency (Models, Serving, Skills) & Regression Test Suite | `app/host/src/components/NativeModels.tsx`, `app/host/src/screens/Serving.tsx`, `app/host/src/screens/Skills.tsx`, `app/host/tests/liquid-studio-overhaul.test.mjs` |
 
 ### Hard Invariants Every Worker Must Preserve
-1. **No new untranslated `tr("...")` string literals** unless already present in `src/locales/*.json` (all 10 locales must pass `python scripts/fr_sync.py check` and `tests/locale-gaps.test.mjs`!). Reuse existing translated keys (`"Copy"`, `"Copied"`, `"Dismiss"`, `"Models"`, etc.) or structural/CSS improvements.
+1. **No new untranslated `tr("...")` string literals** unless already present in `src/locales/*.json` (all 10 locales must pass `tests/words.test.mjs` and `tests/locale-gaps.test.mjs`!). Reuse existing translated keys (`"Copy"`, `"Copied"`, `"Dismiss"`, `"Models"`, etc.) or structural/CSS improvements.
 2. **Audit compliance (`npm run audit`):**
    - No raw hex/rgb colors in `liquid.css` (use `var(--st-*)` and `color-mix(...)` only).
    - No gradients on anything except `body` (`mask-image` is allowed for scroll fades).

@@ -7,7 +7,7 @@ function control({ usable = false, check, update, checkError = null } = {}) {
   const calls = [];
   return {
     calls,
-    async engine() { calls.push('engine'); return { usable }; },
+    async engine() { calls.push('engine'); return { usable, engine: usable ? check?.engine?.installed : null }; },
     async updateCheck() { calls.push('updateCheck'); if (checkError) throw new Error(checkError); return check; },
     async update(options) { calls.push(['update', options.engine, options.control]); return update(options); },
   };
@@ -67,22 +67,19 @@ test('a failed engine download keeps the model and says how to retry', async () 
   assert.equal(merged.download.remaining_gb, 0, 'a failed engine does not leave the progress bar short');
 });
 
-test('a feed that cannot be reached is reported as a failed check, with or without an engine on disk', async () => {
+test('a usable engine bypasses the remote check even when offline', async () => {
   const none = await createEngineStep({ control: control({ usable: false, checkError: 'could not be read' }) }).run();
   assert.equal(none.state, 'failed');
-  const step = createEngineStep({ control: control({ usable: true, checkError: 'could not be read' }) });
-  const have = await step.run();
-  assert.equal(have.state, 'failed', 'a failed update check is never reported as "installed"');
-  assert.match(have.message, /^Your model is ready\. Strata could not check for a newer engine, so the engine you have stays in use\./);
-  assert.equal(have.retry, 'Update engine');
-  assert.equal(step.summaryNote(), have.message);
+  const local = control({ usable: true, checkError: 'could not be read' });
+  assert.equal((await createEngineStep({ control: local }).run()).state, 'current');
+  assert.deepEqual(local.calls, ['engine']);
 });
 
 test('an engine that is already current downloads nothing; one with no package for this PC is a failure', async () => {
   const c = control({ usable: true, check: { engine: { status: 'current', installed: { version: '0.1.46' } } } });
   const part = await createEngineStep({ control: c }).run();
   assert.equal(part.state, 'current');
-  assert.deepEqual(c.calls, ['engine', 'updateCheck']);
+  assert.deepEqual(c.calls, ['engine']);
   const none = await createEngineStep({ control: control({ usable: false, check: { engine: { status: 'none-for-this-pc', reasons: ['0.1.46 is for linux-x86_64, this PC is windows-x86_64'] } } }) }).run();
   assert.equal(none.state, 'failed');
   assert.doesNotMatch(none.message, /windows-x86_64/);
@@ -95,53 +92,22 @@ test('without a component updater the step is skipped and never throws', async (
   assert.equal(createEngineStep({ control: {} }).merge(null), null);
 });
 
-test('#4823: an engine that already works is not replaced without saying from which version to which, and that the old one is kept', async () => {
-  const messages = [];
-  const c = control({
-    usable: true,
-    check: offer('available', { installed: { version: '0.1.54' }, offered: { version: '0.1.55' } }),
-    update: async ({ onEvent }) => { onEvent({ event: 'progress', percent: 30, done: 0.15 * GB, total: 0.5 * GB }); return { ok: true, results: [{ component: 'engine', status: 'updated', installed_after: { version: '0.1.55' } }] }; },
-  });
-  const step = createEngineStep({ control: c, onChange: p => messages.push(p.message) });
-  const part = await step.run();
-  assert.match(messages.find(m => /Updating/.test(m)), /^Updating the engine from 0\.1\.54 to 0\.1\.55\. The engine you have now is kept, and Settings can go back to it\.$/);
-  assert.ok(messages.includes('Updating the engine from 0.1.54 to 0.1.55: 30%'));
-  assert.equal(part.message, 'The engine was updated from 0.1.54 to 0.1.55. Settings can go back to the one you had.');
+test('a model operation never upgrades or unpins an installed engine, including a newer local offer', async () => {
+  for (const extra of [{}, {person_chose: true}, {pinned: '0.1.64'}, {installed_locally: '0.1.66'}]) {
+    const c = control({ usable: true, check: offer('available', {installed: {version:'0.1.64'}, ...extra}) });
+    const part = await createEngineStep({ control: c }).run();
+    assert.equal(part.state, 'current');
+    assert.equal(part.version, '0.1.64');
+    assert.deepEqual(c.calls, ['engine']);
+  }
 });
 
-test('#6830: a pinned engine (rolled back to, or chosen in Settings) is never replaced by a model install or a settings change', async () => {
-  const c = control({
-    usable: true,
-    check: offer('available', { installed: { version: '0.1.64' }, offered: { version: '0.1.66' }, pinned: '0.1.64-windows-x86_64-cuda-cuda13' }),
-    update: async () => { throw new Error('the updater must not run'); },
-  });
-  const messages = [];
-  const part = await createEngineStep({ control: c, onChange: p => messages.push(p.message) }).run();
-  assert.deepEqual(c.calls, ['engine', 'updateCheck'], 'no update call');
-  assert.equal(part.state, 'current');
-  assert.equal(part.version, '0.1.64');
-  assert.equal(part.message, 'The engine you chose (0.1.64) stays in use. A newer one (0.1.66) is offered: Settings > Engine switches to it.');
-  // not pinned: the behaviour of #4823 is unchanged
-  const free = control({ usable: true, check: offer('available', { installed: { version: '0.1.54' }, offered: { version: '0.1.55' }, pinned: null }), update: async () => ({ ok: true, results: [{ component: 'engine', status: 'updated', installed_after: { version: '0.1.55' } }] }) });
-  assert.equal((await createEngineStep({ control: free }).run()).state, 'done');
-  // pinned but no engine usable at all: it is still fetched
-  const none = control({ usable: false, check: offer('install', { pinned: '0.1.64-x' }), update: async () => updated });
-  assert.equal((await createEngineStep({ control: none }).run()).state, 'done');
-});
-
-test('#6830 (the word of the Control side): person_chose after a rollback keeps the engine in use and its pin; a settings save never calls the updater', async () => {
-  const c = control({
-    usable: true,
-    check: offer('available', { installed: { version: '0.1.64' }, offered: { version: '0.1.66' }, person_chose: true, installed_locally: '0.1.66', note: 'you went back to 0.1.64' }),
-    update: async () => { throw new Error('the updater must not run: it would drop the pin and the skip'); },
-  });
-  const part = await createEngineStep({ control: c }).run();
-  assert.deepEqual(c.calls, ['engine', 'updateCheck']);
-  assert.equal(part.state, 'current');
-  assert.equal(part.version, '0.1.64');
-  // the same check without it (nobody went back): the update with the model goes on as before
-  const free = control({ usable: true, check: offer('available', { installed: { version: '0.1.64' }, offered: { version: '0.1.66' } }), update: async () => ({ ok: true, results: [{ component: 'engine', status: 'updated', installed_after: { version: '0.1.66' } }] }) });
-  assert.equal((await createEngineStep({ control: free }).run()).state, 'done');
+test('a missing or unusable pinned engine requires review before any acquisition', async () => {
+  const c = control({usable: false, check: offer('install', { pinned: '0.1.64-x' })});
+  const result = await createEngineStep({control:c}).run();
+  assert.equal(result.state, 'failed');
+  assert.match(result.details, /Review your installed engine/);
+  assert.deepEqual(c.calls, ['engine','updateCheck']);
 });
 
 test('a first engine keeps the plain download words', async () => {

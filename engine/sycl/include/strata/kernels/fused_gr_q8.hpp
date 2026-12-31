@@ -13,4 +13,8 @@ namespace strata::kernels {
 /// K must be a multiple of 32.
 void fused_gr_q8_0_split_host(const uint8_t* blocks, uint8_t* out, int64_t rows, int64_t K);
 
+/// Dequantize a split Q8_0 hyper-connection projection (`elements` int8 quants followed by `elements / 32` fp16 scales)
+/// into a BF16 scratch matrix (`elements` uint16_t values, round-to-nearest-even) on `stream`.
+void fused_gr_dequant_q8_0_split(const uint8_t* split_q8, uint16_t* bf16_out, int64_t elements, void* stream);
+
 }  // namespace strata::kernels

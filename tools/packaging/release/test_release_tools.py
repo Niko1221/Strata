@@ -753,6 +753,111 @@ class WindowsSyclArchGate(unittest.TestCase):
             ok, _ = vpm.check_folder(str(good_pkg))
             self.assertEqual(ok, [])
 
+    def test_q4_lite_verify_max_t_gate_covers_linux_aarch64_cuda(self):
+        import tarfile
+        import types
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def make_tar(name: str, bjson: dict) -> Path:
+                p = root / name
+                bj = root / (name + ".BUILD.json")
+                bj.write_text(json.dumps(bjson), encoding="utf-8")
+                with tarfile.open(p, "w:gz") as tf:
+                    tf.add(bj, arcname="BUILD.json")
+                return p
+
+            entry = types.SimpleNamespace(shape="q4_lite", platform="linux-aarch64", backend="cuda", url="strata-q4-lite-spark.tar.gz")
+            low_tar = make_tar("low.tar.gz", {"verify_max_t": 8, "kv_stream_chunk_guard": True})
+            bad_low = cr.q4_lite_build_info_problems("strata-feed-linux-aarch64.json", entry, low_tar)
+            self.assertTrue(any("verify_max_t=8 < 128" in m for m in bad_low), bad_low)
+
+            no_guard_tar = make_tar("noguard.tar.gz", {"verify_max_t": 128})
+            bad_guard = cr.q4_lite_build_info_problems("strata-feed-linux-aarch64.json", entry, no_guard_tar)
+            self.assertTrue(any("kv_stream_chunk_guard" in m for m in bad_guard), bad_guard)
+
+            good_tar = make_tar("good.tar.gz", {"verify_max_t": 128, "kv_stream_chunk_guard": True})
+            self.assertEqual(cr.q4_lite_build_info_problems("strata-feed-linux-aarch64.json", entry, good_tar), [])
+
+
+class LinuxHipRuntimeGate(unittest.TestCase):
+    """#12253/#12266/#12273/#12278: reject broken ROCm 7.14.0 nightly libhsa-runtime64.so.1 across packaging and release gates."""
+
+    def _make_hip_pkg(self, root: Path, name: str, hsa_bytes: bytes) -> Path:
+        folder = root / name
+        folder.mkdir(parents=True)
+        exe = b"\x7fELF-not-real"
+        (folder / "strata").write_bytes(exe)
+        (folder / "libhsa-runtime64.so.1").write_bytes(hsa_bytes)
+        man = {
+            "schema_version": 2, "id": "strata-engine", "version": "9.9.8",
+            "platform": "linux-x86_64", "backend": "hip", "archs": ["gfx1100"],
+            "entrypoint": "strata",
+            "files": [
+                {"path": "strata", "sha256": hashlib.sha256(exe).hexdigest(), "bytes": len(exe)},
+                {"path": "libhsa-runtime64.so.1", "sha256": hashlib.sha256(hsa_bytes).hexdigest(), "bytes": len(hsa_bytes)},
+            ],
+        }
+        (folder / "engine-component.json").write_text(json.dumps(man), encoding="utf-8")
+        return folder
+
+    def test_denylist_rejects_broken_rocr_commit_and_sha256_and_allows_7141(self):
+        import hip_runtime_check as hrc
+        broken_rocr = b"\x7fELF\x00" + b'ROCR BUILD ID: "1.21.0-local-build-1b2a555677"\x00'
+        clean_7141 = b"\x7fELF\x00" + b'ROCR BUILD ID: "1.21.0-local-build-ca887ee8"\x00'
+        self.assertTrue(any("1b2a5556" in m for m in hrc.check_hsa_bytes(broken_rocr)))
+        self.assertEqual(hrc.check_hsa_bytes(clean_7141), [])
+        # Exact known-broken 0.1.97 SHA-256 must be present in the static denylist
+        self.assertIn(
+            "d2ae6b8efdee8d7d7c118008d2eb706ce803906dedfb1ce2faac3c8da0be4a67",
+            hrc.DENYLIST_HSA_SHA256,
+        )
+        # SHA-256 match alone (even without the ROCR BUILD ID string) must also be rejected
+        orig = dict(hrc.DENYLIST_HSA_SHA256)
+        sample = b"\x7fELF-synthetic-bad-hsa"
+        try:
+            hrc.DENYLIST_HSA_SHA256[hashlib.sha256(sample).hexdigest()] = "synthetic test"
+            self.assertTrue(any("REFUSED known-broken libhsa-runtime64 sha256=" in m for m in hrc.check_hsa_bytes(sample)))
+        finally:
+            hrc.DENYLIST_HSA_SHA256.clear()
+            hrc.DENYLIST_HSA_SHA256.update(orig)
+
+    def test_verify_pkg_manifest_and_archive_reject_broken_libhsa(self):
+        import hip_runtime_check as hrc
+        import verify_pkg_manifest as vpm
+        broken_rocr = b"\x7fELF\x00" + b'ROCR BUILD ID: "1.21.0-local-build-1b2a555677"\x00'
+        clean_7141 = b"\x7fELF\x00" + b'ROCR BUILD ID: "1.21.0-local-build-ca887ee8"\x00'
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bad_pkg = self._make_hip_pkg(root, "9.9.8-linux-x86_64-hip-bad", broken_rocr)
+            bad, _ = vpm.check_folder(str(bad_pkg), no_glibc=True)
+            self.assertTrue(any("1b2a5556" in m for m in bad), bad)
+
+            good_pkg = self._make_hip_pkg(root, "9.9.8-linux-x86_64-hip-good", clean_7141)
+            ok, _ = vpm.check_folder(str(good_pkg), no_glibc=True)
+            self.assertEqual(ok, [])
+
+            # Archive streaming check
+            bad_tar = root / "bad.tar.gz"
+            with tarfile.open(bad_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo("libhsa-runtime64.so.1")
+                ti.size = len(broken_rocr)
+                tf.addfile(ti, io.BytesIO(broken_rocr))
+            self.assertTrue(any("1b2a5556" in m for m in hrc.check_archive(bad_tar)))
+
+            good_tar = root / "good.tar.gz"
+            with tarfile.open(good_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo("libhsa-runtime64.so.1")
+                ti.size = len(clean_7141)
+                tf.addfile(ti, io.BytesIO(clean_7141))
+            self.assertEqual(hrc.check_archive(good_tar), [])
+
+    def test_hip_runtime_check_cli_help(self):
+        r = subprocess.run([PY, "-I", str(REPO / "tools" / "packaging" / "hip_runtime_check.py"), "--help"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--hip-probe", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

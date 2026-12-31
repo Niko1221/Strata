@@ -1,0 +1,37 @@
+.goalpage { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; font-size: var(--st-fs-sm); }
+.goalpage p, .goalpage h3, .goalpage ul { margin: 0; }
+.goalpage h3 { font-size: var(--st-fs-md); }
+.goalpage ul { padding: 0; list-style: none; }
+.goalpage ol { margin: 0; padding-inline-start: 24px; }
+.goalpage [role='alert'] { color: var(--st-warn-text); }
+.goalpage__row { display: grid; gap: 4px; padding: 12px 0; border-top: 1px solid var(--st-line); }
+.goalpage__line { display: flex; align-items: baseline; gap: 10px; }
+.goalpage__line > strong { flex: none; }
+.goalpage__goal { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.goalpage__line > time { flex: none; color: var(--st-ink-muted); }
+.goalpage p { overflow-wrap: anywhere; }
+.goalpage__row[data-word='reached'] .goalpage__word { color: var(--st-accent-text); }
+.goalpage__row:is([data-word='not reached'], [data-word='needs you']) .goalpage__word { color: var(--st-warn-text); }
+.goalpage__row[data-word='gone'] .goalpage__goal { color: var(--st-ink-muted); text-decoration: line-through; }
+.goalpage__acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.goalpage__acts:empty { display: none; }
+.goalpage__undo { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: var(--st-r-md); background: var(--st-surface-2); }
+.goalpage__undo > .st-btn { flex: none; }
+.goalpage .askcard { display: grid; gap: 10px; padding: 12px; }
+.goalpage .askcard > * { margin: 0; padding: 0; }
+.goalpage .askcard > .askq__own { width: 100%; padding: 0 12px; }
+.goalpage__text { direction: ltr; text-align: left; max-height: 420px; margin: 6px 0 0; padding: 8px; overflow: auto; border: 1px solid var(--st-line); border-radius: var(--st-r-md); font: 12px/1.5 var(--st-font-mono); }
+.goalpage__text > span { display: block; direction: ltr; white-space: pre-wrap; overflow-wrap: anywhere; }
+.goalpage__text > [data-kind='add'] { background: var(--st-accent-tint); }
+.goalpage__text > [data-kind='del'] { background: var(--st-danger-tint); }
+.goalpage__text > [data-kind='file'] { font-weight: 700; }
+.goalpage__text > [data-kind='place'] { color: var(--st-ink-muted); }
+.goalpage textarea { min-height: 0; font-family: inherit; field-sizing: content; }
+.goalpage .askcard { padding: 12px; }
+.goalpage .askcard > .askq__own { width: calc(100% - 26px); }
+.goalpage .askcard__acts { margin-top: 8px; }
+.goalpage__may { display: flex; align-items: baseline; gap: 8px; }
+.goalpage__then { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; }
+.goalpage__then > legend { padding: 0 0 8px; font-weight: 600; }
+.goalpage__check { display: flex; gap: 8px; }
+.goalpage__check > .st-input { flex: 1; min-width: 0; }

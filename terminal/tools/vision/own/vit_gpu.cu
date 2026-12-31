@@ -37,6 +37,7 @@
 #define cudaMemset hipMemset
 #define cudaGetLastError hipGetLastError
 #define cudaDeviceSynchronize hipDeviceSynchronize
+#define cudaDeviceReset hipDeviceReset
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaDataType_t hipDataType
 #define cublasHandle_t hipblasHandle_t
@@ -58,6 +59,7 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "vit_attn_cuda.cuh"
 #define VIT_COMPUTE_32F CUBLAS_COMPUTE_32F
 #define VIT_GEMM_DEFAULT CUBLAS_GEMM_DEFAULT
 #define VIT_SHFL_XOR(v, m) __shfl_xor_sync(0xffffffffu, (v), (m))
@@ -645,16 +647,17 @@ struct VitGpuImpl {
     // phaseA-tests\par\RESULTS-COVER.md); mtmd's reader asks for the 16-bit result there.  STRATA_VIT_HPA16_ATT=1: the same for the attention's P*V product
     // (F16 -> F16, float32 accumulation; the score product S is F16 -> F16 already).  The result is the float32 sum rounded once to 16 bits.
     bool hpa16 = false, hpa16_att = false;
-    // [DRAFT, status: research] STRATA_VIT_FA (on by default on gfx1151 only, see VitGpu::load; =1 asks for it on another gfx11 card, =0 turns it off): the fused attention
-    // k_attn_fa_gfx11 on gfx11 cards (wave32).  A launch takes at most fa_units query x key x head
+    uint16_t *d_y16 = nullptr, *d_pv16 = nullptr;     // the 16-bit results (sized with the work buffers when the switch is on)
+    size_t y16_elems = 0, pv16_elems = 0;
+#endif
+    // [DRAFT, status: research] STRATA_VIT_FA (on by default on gfx1151 only, see VitGpu::load; =1 asks for it on another gfx11 card or sm75+ CUDA, =0 turns it off): the fused attention
+    // k_attn_fa_gfx11 on gfx11 cards (wave32) and cuda_attn on sm75+ CUDA.  A gfx11 launch takes at most fa_units query x key x head
     // triples (STRATA_VIT_FA_UNITS overrides): 2^29, measured on the 780M with the first version at about 1.4 TFLOP/s as about 110 ms, so far
     // from the Windows GPU timeout of 2 s on any gfx11 card, also at the 16,384-token limit (65,232 patches: about 130 launches a layer).  With STRATA_VIT_PROF the longest launch of an encode is printed.
     bool fa = false;
     long long fa_units = 1LL << 29;
     double fa_longest_ms = 0.0;
-    uint16_t *d_y16 = nullptr, *d_pv16 = nullptr;     // the 16-bit results (sized with the work buffers when the switch is on)
-    size_t y16_elems = 0, pv16_elems = 0;
-#endif
+    int fa_wave = 0;      // CUDA: the blocks the card runs at once.  A launch takes whole waves, the larger of the fa_units cap and four waves: the cap alone left most SMs idle on large pictures
 
     // C = alpha * op(A) * op(B), batched, column-major as the BLAS wants it
     bool bgemm(bool ta, bool tb, int m, int n, int k, const void* A, cudaDataType_t at, int lda, long long sa, const void* B, cudaDataType_t bt, int ldb,
@@ -682,13 +685,42 @@ struct VitGpuImpl {
         return true;
     }
 
-    ~VitGpuImpl() {
-        (void) cudaSetDevice(device);
+    void release_device_buffers() {
+        const bool had_ctx = !allocs.empty() || blas != nullptr || !layers.empty()
 #if defined(STRATA_VIT_HIPBLASLT)
-        lt_close();
+            || lt != nullptr || lt_ws != nullptr
 #endif
-        for (void* p : allocs) (void) cudaFree(p);
-        if (blas) cublasDestroy(blas);
+            ;
+        if (had_ctx) {
+            (void) cudaSetDevice(device);
+            (void) cudaDeviceSynchronize();
+#if defined(STRATA_VIT_HIPBLASLT)
+            lt_close();
+#endif
+            for (void* p : allocs) (void) cudaFree(p);
+            allocs.clear();
+            if (blas) { cublasDestroy(blas); blas = nullptr; }
+        }
+        layers.clear();
+        f16_notes.clear();
+        patch_w = patch_b = pos = post_w = post_b = mm0_b = mm2_b = nullptr;
+        mm0 = DevW{};
+        mm2 = DevW{};
+        d_x = d_y = d_ctx = d_out = nullptr;
+        d_a = d_f16 = d_q16 = d_k16 = d_v16 = d_S = d_q8_f16 = nullptr;
+#if defined(STRATA_VIT_HIP)
+        d_y16 = d_pv16 = nullptr;
+        y16_elems = pv16_elems = 0;
+#endif
+        bytes = work_bytes = 0;
+        n_weight_allocs = 0;
+        q8_scratch_elems = 0;
+        cap_patches = 0;
+        sp_elems = 0;
+    }
+
+    ~VitGpuImpl() {
+        release_device_buffers();
     }
     template <class T> bool alloc(T*& p, size_t n, std::string& err, bool weight) {
         void* q = nullptr;
@@ -848,8 +880,10 @@ struct VitGpuImpl {
         y16_elems = pv16_elems = 0;
         if (ok && hpa16) { y16_elems = R * std::max<size_t>(3 * D, F); ok = alloc(d_y16, y16_elems, err, false); }
         if (ok && hpa16_att) { pv16_elems = N * D; ok = alloc(d_pv16, pv16_elems, err, false); }
+#else
+        if (fa) sp_elems = 0;
 #endif
-        if (ok && !alloc(d_S, sp_elems, err, false)) {
+        if (ok && sp_elems && !alloc(d_S, sp_elems, err, false)) {
             // no room for the large chunk (a small card, or the engine beside the reader): the 16 MB chunk instead, slower, never an error
             ok = false;
             if (budget != kScoreElems) {
@@ -894,6 +928,19 @@ static cudaError_t set_device_retrying(int device) {
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
+bool VitGpu::device_loaded() const { return !impl_->layers.empty(); }
+void VitGpu::unload_device() {
+    const bool had_ctx = device_loaded() || !impl_->allocs.empty() || impl_->blas != nullptr;
+    impl_->release_device_buffers();
+    if (had_ctx) {
+        (void) cudaSetDevice(impl_->device);
+        (void) cudaDeviceReset();
+    }
+}
+bool VitGpu::reload_device(const Gguf& gg, const VitGeometry& g, int max_patches, std::string& err) {
+    if (device_loaded()) return true;
+    return load(gg, g, impl_->device, max_patches, err);
+}
 
 bool VitGpu::available(std::string& why) {
     int n = 0;
@@ -916,6 +963,7 @@ std::string VitGpu::arch_name() {
 
 bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err) {
     VitGpuImpl& m = *impl_;
+    m.release_device_buffers();
     std::string why;
     if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
     m.g = g;
@@ -974,6 +1022,21 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             m.fa = true;
         (void) hipGetLastError();
         std::fprintf(stderr, "vit-fa: fused attention %s\n", m.fa ? "on (gfx11 WMMA)" : "asked for but not available on this card (gfx11, wave32, head size <= 96 and a multiple of 8 only)");
+    }
+    if (const char* e = std::getenv("STRATA_VIT_FA_UNITS")) { const long long u = std::atoll(e); if (u >= (1LL << 20)) m.fa_units = u; }
+#else
+    bool want_fa = false;
+    if (const char* e = std::getenv("STRATA_VIT_FA")) want_fa = std::atoi(e) != 0;
+    if (want_fa) {
+        m.fa = cuda_attn::available(g.head_dim);
+        std::fprintf(stderr, "vit-fa: fused attention %s\n", m.fa ? "on (CUDA MMA)" : "asked for but not available (sm75+ card and code, head size <= 96 and a multiple of 8 only)");
+    }
+    if (m.fa) {
+        int sms = 0, per_sm = 0;
+        (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+        (void) cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, cuda_attn::kernel_for(g.head_dim), cuda_attn::kThreads, 0);
+        (void) cudaGetLastError();
+        m.fa_wave = std::max(1, sms * per_sm);
     }
     if (const char* e = std::getenv("STRATA_VIT_FA_UNITS")) { const long long u = std::atoll(e); if (u >= (1LL << 20)) m.fa_units = u; }
 #endif
@@ -1124,6 +1187,14 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
                     m.fa_longest_ms = std::max(m.fa_longest_ms, pclock() - t0);
                 }
             }
+            if (!sync_err("the fused attention")) return false;
+        } else
+#else
+        if (m.fa) {
+            const long long blocks = (long long) cuda_attn::tiles(N) * H;
+            const long long per = std::max<long long>(m.fa_units / ((long long) cuda_attn::kQueries * N), 4LL * m.fa_wave) / m.fa_wave * m.fa_wave;
+            for (long long b0 = 0; b0 < blocks; b0 += per)
+                cuda_attn::launch(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, (int) b0, (int) std::min(per, blocks - b0), D, HD);
             if (!sync_err("the fused attention")) return false;
         } else
 #endif

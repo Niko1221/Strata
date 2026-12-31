@@ -100,6 +100,14 @@ class Dsv41CatalogAndSources(unittest.TestCase):
                 fam.companion_url(fam.DSPARK_FILE),
                 f"https://mirror.example.test/ds41/{fam.DSPARK_FILE}",
             )
+            self.assertEqual(
+                fam.urls_for(fam.ENGRAM_Q8_FILE),
+                [f"https://mirror.example.test/ds41/{fam.ENGRAM_Q8_FILE}"],
+            )
+        # Q8_0 Engram is not hosted on public GSQ-RCO HF repo: must not emit a dead HTTP 404 URL.
+        with mock.patch.dict(os.environ, {fam.SOURCE_ENV: ""}, clear=False):
+            self.assertEqual(fam.urls_for(fam.ENGRAM_Q8_FILE), [])
+            self.assertEqual(fam.companion_url(fam.ENGRAM_Q8_FILE), "")
 
     def test_no_private_staging_urls_or_third_party_fork_names(self):
         files = [
@@ -208,7 +216,7 @@ class EngramDsparkVisionAndFit(unittest.TestCase):
 
             argv32 = fit.launch_plan(m, 32.0, 128.0)
             self.assertEqual(argv32[argv32.index("--vision-mode") + 1], "gpu")
-            self.assertIn("--vision-resident", argv32)
+            self.assertNotIn("--vision-resident", argv32)
 
     def test_fit_row_schema_keys(self):
         row = fit.fit_row("GSQ-RCO-IQ1_S", 12.0, 96.0)

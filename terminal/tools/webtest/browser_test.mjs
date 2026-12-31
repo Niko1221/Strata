@@ -110,17 +110,49 @@ test("preview: the page's CSP header is what keeps a link inside the preview fro
   const link = (m) => ({ chat: [turn("user", "x"), turn("assistant", fence("html", `<a id="l" href="${m.url}/exfil-link">go</a>`))] });
   for (const csp of [false, true]) {
     const m = await startMock({ csp });
-    const page = await openPage(browser, m, { seed: link(m) });
-    await page.click("[data-preview-toggle]");
-    await sleep(300);
-    await (await (await page.$("iframe")).contentFrame()).click("#l");
-    await sleep(700);
-    const went = exfil(m).length;
-    assert.equal(went, csp ? 0 : 1, csp ? "with the header the link goes nowhere" : "without it the sandbox alone does let a link load a page (why the header exists)");
-    await page.close();
-    await m.stop();
+    try {
+      const page = await openPage(browser, m, { seed: link(m) });
+      assert.equal(page.mainHeaders["content-security-policy"], csp ? "frame-src 'none'" : undefined);
+      await page.click("[data-preview-toggle]");
+      const frame = await (await page.$("iframe")).contentFrame();
+      await frame.waitForSelector("#l");
+      // Isolate the page policy from the inert link handling in preview.js.
+      assert.equal(await frame.$eval("#l", el => el.hasAttribute("href")), false);
+      await frame.$eval("#l", (el, href) => { el.href = href; }, m.url + "/exfil-link");
+      await frame.click("#l");
+      await sleep(700);
+      assert.equal(exfil(m).length, csp ? 0 : 1, csp ? "the policy stops navigation" : "the sandbox alone permits frame navigation");
+      await page.close();
+    } finally { await m.stop(); }
   }
 });
+
+// The Python browser suite provides the ephemeral port of a real Strata
+// HTTP server backed by MockEngine. Check its route as well as the fixture.
+if (process.argv[3] && process.argv[2] === "preview") {
+  const port = Number(process.argv[3]);
+  assert.ok(Number.isInteger(port) && port > 0 && port < 65536);
+  test("preview: the served Chat page enforces isolation in the browser", async ({ browser, mock }) => {
+    const server = { url: `http://127.0.0.1:${port}` };
+    const page = await openPage(browser, server, { seed: await hostileChat(mock) });
+    assert.equal(page.mainHeaders["content-security-policy"], "frame-src 'none'");
+    await page.click("[data-preview-toggle]");
+    for (const scripts of [false, true]) {
+      if (scripts) await page.click("[data-preview-scripts]");
+      const iframe = await page.$("iframe");
+      assert.equal(await iframe.evaluate(el => el.getAttribute("sandbox")), scripts ? "allow-scripts" : "");
+      const frame = await iframe.contentFrame();
+      await frame.waitForSelector("#l");
+      assert.equal(await frame.$eval("#l", el => el.hasAttribute("href")), false);
+      if (scripts) await frame.waitForFunction(() => document.getElementById("out").textContent.includes("ran: yes"));
+      await frame.click("#l");
+      await sleep(500);
+      assert.equal(frame.url(), "about:srcdoc");
+      assert.ok(await page.$eval(".st-code pre", pre => pre.textContent.includes("/exfil-link")), "source stays intact");
+      assert.deepEqual(exfil(mock), []);
+    }
+  });
+}
 
 test("preview: declining the warning runs nothing", async ({ browser, mock }) => {
   const page = await openPage(browser, mock, { seed: await hostileChat(mock), dialogs: "dismiss" });
@@ -144,7 +176,9 @@ test("preview: follows the theme and shows the code again", async ({ browser, mo
   await page.click("[data-preview-toggle]");
   const doc = () => page.$eval("iframe", (f) => f.srcdoc);
   assert.match(await doc(), /color-scheme:light/);
-  await page.click("#theme-btn");
+  await page.click("#tab-btn-about");
+  await page.select("#appearance", "dark");
+  await page.click("#tab-btn-chat");
   assert.match(await doc(), /color-scheme:dark/, "the frame is built again when the theme changes");
   assert.equal(await page.$eval("pre", (p) => getComputedStyle(p).display), "none");
   await page.click("[data-preview-toggle]");
@@ -185,12 +219,13 @@ const btnText = (page) => page.$eval("#unload-btn", (b) => b.textContent);
 const waitBtn = (page, text) => page.waitForFunction((t) => document.getElementById("unload-btn").textContent === t, { timeout: 8000 }, text);
 const posts = (mock, what) => mock.state.calls.filter((c) => c === "POST " + what).length;
 
-test("load/unload: the header button unloads after a confirmation and loads again", async ({ browser, mock }) => {
+test("load/unload: About unloads after a confirmation and loads again", async ({ browser, mock }) => {
   mock.state.loaded = true; mock.state.calls.length = 0;
   const page = await openPage(browser, mock);
+  await page.click("#tab-btn-about");
   await waitBtn(page, "Unload");
   await page.click("#unload-btn");
-  assert.match(page.lastDialog, /Unload the model and free the GPU/);
+  assert.match(page.lastDialog, /Unload the model to free GPU memory/);
   await waitBtn(page, "Load");
   assert.equal(posts(mock, "/unload"), 1);
   assert.equal(await page.$eval("#pill-text", (e) => e.textContent), "Unloaded");
@@ -206,8 +241,10 @@ test("load/unload: the header button unloads after a confirmation and loads agai
 test("load/unload: declining the question changes nothing", async ({ browser, mock }) => {
   mock.state.loaded = true; mock.state.calls.length = 0;
   const page = await openPage(browser, mock, { dialogs: "dismiss" });
+  await page.click("#tab-btn-about");
   await waitBtn(page, "Unload");
   await page.click("#unload-btn");
+  assert.match(page.lastDialog, /Unload the model to free GPU memory/);
   await sleep(500);
   assert.equal(posts(mock, "/unload"), 0);
   assert.equal(await btnText(page), "Unload");
@@ -220,8 +257,13 @@ test("load/unload: not while an answer is being written", async ({ browser, mock
   await waitBtn(page, "Unload");
   await say(page, "#hold please");
   await page.waitForFunction(() => busy !== null);
+  await page.click("#tab-btn-about");
   assert.equal(await page.$eval("#unload-btn", (b) => b.disabled), true);
-  assert.match(await page.$eval("#unload-btn", (b) => b.title), /Stop the reply/);
+  assert.match(await page.$eval("#unload-btn", b => document.getElementById(b.getAttribute("aria-describedby")).textContent), /Stop the reply/);
+  await page.click("#unload-btn");
+  assert.equal(posts(mock, "/unload"), 0);
+  assert.equal(page.lastDialog, undefined);
+  await page.click("#tab-btn-chat");
   await page.click("#stop-btn");
   await idle(page);
   await page.waitForFunction(() => !document.getElementById("unload-btn").disabled, { timeout: 8000 });
@@ -238,17 +280,27 @@ test("load/unload: an unloaded model is loaded by a message and the button follo
   await page.close();
 });
 
-test("load/unload: the header fits a phone", async ({ browser, mock }) => {
-  mock.state.loaded = true;
+test("load/unload: phone header fits and model controls stay inside About", async ({ browser, mock }) => {
   for (const width of [320, 360, 390, 640]) {
     const page = await openPage(browser, mock, { width, height: 700 });
     await waitBtn(page, "Unload");
-    const r = await page.evaluate(() => {
-      const box = (id) => { const b = document.getElementById(id).getBoundingClientRect(); return [b.left, b.right]; };
-      return { unload: box("unload-btn"), theme: box("theme-btn"), scroll: document.documentElement.scrollWidth, width: innerWidth };
-    });
-    for (const [l, rt] of [r.unload, r.theme]) assert.ok(l >= 0 && rt <= r.width, `${width}px: ${JSON.stringify(r)}`);
-    assert.ok(r.scroll <= r.width, `${width}px: the page scrolls sideways: ${JSON.stringify(r)}`);
+    const check = async ids => {
+      const layout = await page.evaluate(ids => ({
+        bounds: ids.map(id => {
+          const { left, right, width } = document.getElementById(id).getBoundingClientRect();
+          return [left, right, width];
+        }),
+        scroll: document.documentElement.scrollWidth,
+        width: innerWidth,
+      }), ids);
+      assert.ok(layout.scroll <= layout.width, `${width}px: horizontal overflow`);
+      for (const [left, right, size] of layout.bounds)
+        assert.ok(size > 0 && left >= 0 && right <= layout.width, `${width}px: ${JSON.stringify(layout)}`);
+    };
+    await check(["tab-btn-chat", "tab-btn-monitor", "tab-btn-about"]);
+    assert.equal(await page.$eval("#unload-btn", b => b.getClientRects().length), 0);
+    await page.click("#tab-btn-about");
+    await check(["unload-btn", "appearance"]);
     await page.close();
   }
 });
@@ -258,6 +310,12 @@ const on = (extra = {}) => ({ sampling: { chatList: true, chatEdit: true, ...ext
 const texts = (page) => page.evaluate(() => messages.map((m) => m.role[0] + ":" + (m.text || "")));
 const sidebarTitles = (page) => page.$$eval(".chat-item__title", (e) => e.map((x) => x.textContent));
 const ask = async (page, text) => { await say(page, text); await idle(page); await sleep(80); };
+// Headless Chrome does not consistently map keyboard shortcuts to Select All across platforms.
+const replaceText = async (page, selector, text) => {
+  await page.click(selector);
+  await page.$eval(selector, (el) => el.select());
+  await page.keyboard.type(text);
+};
 const requestTexts = (mock, n = -1) => mock.state.requests.at(n).messages.map((m) => m.role[0] + ":" + (typeof m.content === "string" ? m.content : m.content[0].text));
 const clickAction = async (page, i, label) => {
   const handle = await page.evaluateHandle((n, text) => [...document.querySelector(`[data-i="${n}"] .history-actions`).querySelectorAll("button")].find((b) => b.textContent === text), i, label);
@@ -267,6 +325,345 @@ const reset = (mock) => { mock.state.requests.length = 0; mock.state.aborted = 0
 const htest = (name, fn) => test(name, async (ctx) => { reset(ctx.mock); await fn(ctx); });
 // (a toast sits over the drawer's Apply button for a few seconds: clear it, as a person would wait for it)
 const openSettings = async (page) => { await page.click("#sampling-btn"); await page.waitForSelector('#drawer[data-open="true"]'); await sleep(320); await page.evaluate(() => document.querySelectorAll(".st-toast").forEach((t) => t.remove())); };
+
+// Reload before a pending keystroke timer fires. Inspect the network as well as the visible composer.
+const draftState = page => page.evaluate(() => ({
+  text:$("input").value, files:attachments.map(a => a.name), waiting:pending?.text, mode:pending?.mode,
+}));
+const readyDraft = page => page.waitForFunction(() => typeof draftReady !== "undefined" && draftReady &&
+  !chatsLoading && !readingFiles() && health.images, {timeout:6000});
+async function reopenDraft(page) {
+  await page.reload({waitUntil:"domcontentloaded"});
+  await readyDraft(page);
+}
+async function freshTab(context, mock, suffix = "") {
+  const page = await context.newPage();
+  await page.goto(mock.url + "/" + suffix, {waitUntil:"domcontentloaded"});
+  await readyDraft(page);
+  return page;
+}
+const fileDraft = async (page, name, text) => {
+  await page.evaluate((n,t) => addFiles([new File([t], n, {type:"text/plain"})]),name,text);
+  await page.waitForFunction(() => !readingFiles());
+};
+
+htest("drafts: closing and reopening a tab restores unsent text, full PNG and file contents only until sent", async ({browser,mock}) => {
+  let page = await openPage(browser,mock,{width:390,height:844,dark:true});
+  const context = page.browserContext();
+  await page.type("#input","First line");
+  await fileDraft(page,"private.txt","only in this draft");
+  const url = await page.evaluate(async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 2;
+    const blob = await new Promise(resolve => canvas.toBlob(resolve));
+    addFiles([new File([blob],"pic.png",{type:"image/png"})]);
+    return canvas.toDataURL();
+  });
+  await page.waitForFunction(() => !readingFiles());
+  await page.type("#input"," + café");
+  await reopenDraft(page);
+  assert.equal((await draftState(page)).text,"First line + café");
+  await page.type("#input"," again");
+  await page.close();
+  page = await freshTab(context,mock,"?q=untrusted#images");
+  assert.deepEqual(await page.evaluate(() => [$("input").value,attachments[0]?.text,attachments[1]?.url,imageMode]),
+    ["First line + café again","only in this draft",url,false]);
+  assert.equal(mock.state.requests.length,0);
+  await page.click("#send-btn");
+  await idle(page);
+  assert.equal(mock.state.requests.length,1);
+  const body = mock.state.requests[0].messages.at(-1).content;
+  assert.ok(body[0].text.includes("only in this draft"));
+  assert.equal(body[1].image_url.url,url);
+  await reopenDraft(page);
+  assert.deepEqual(await draftState(page), {text:"",files:[]});
+  assert.equal(await page.evaluate(() => localStorage.getItem("strata.chat").includes("only in this draft")), false);
+});
+
+htest("drafts: first empty chat, identical titles, rapid switching, delete and Undo keep the right owner", async ({browser,mock}) => {
+  const page = await openPage(browser,mock,{seed:on()});
+  const id = await page.evaluate(() => chatId);
+  await page.type("#input","one");
+  await reopenDraft(page);
+  assert.equal(await page.evaluate(() => chatId), id);
+  assert.equal((await draftState(page)).text, "one");
+  await fileDraft(page,"same.txt","A only");
+  await page.click("#sidebar-new");
+  const other = await page.evaluate(() => chatId);
+  await page.type("#input","two");
+  await fileDraft(page,"same.txt","B only");
+  await reopenDraft(page);
+  for (const [key,text,data] of [[id,"one","A only"],[other,"two","B only"],[id,"one","A only"]]) {
+    await page.evaluate(k => openChat(k),key);
+    await readyDraft(page);
+    assert.deepEqual(await page.evaluate(() => [chatId,$("input").value,attachments[0]?.text]),[key,text,data]);
+  }
+  await page.evaluate(() => { for(let i=0;i<20;i++) openChat(chats.find(c=>c!==chat).id); });
+  await reopenDraft(page);
+  assert.deepEqual(await page.evaluate(() => [chatId,$("input").value,attachments[0]?.text]),[id,"one","A only"]);
+  await page.evaluate(k => deleteChat(chats.find(c=>c.id===k)),other);
+  await page.evaluate(() => [...document.querySelectorAll(".st-toast button")].find(b=>b.textContent==="Undo").click());
+  await page.waitForFunction(() => chats.length===2);
+  await reopenDraft(page);
+  await page.evaluate(k => openChat(k),other);
+  await readyDraft(page);
+  assert.deepEqual(await page.evaluate(() => [$("input").value,attachments[0]?.text]),["two","B only"]);
+  assert.equal(mock.state.requests.length,0);
+});
+
+htest("drafts: reload during streaming restores a manual queue separately from the next message and never auto-sends", async ({browser,mock}) => {
+  const page = await openPage(browser,mock,{seed:on({whileBusy:"queue"})});
+  await say(page,"#hold working");
+  await page.waitForFunction(() => busy?.msg.text);
+  await fileDraft(page,"secret.txt","queue body");
+  await say(page,"waiting");
+  await page.type("#input","independent");
+  await reopenDraft(page);
+  assert.deepEqual(await draftState(page),{text:"independent",files:[],waiting:"waiting",mode:"manual"});
+  assert.equal(mock.state.requests.length,1);
+  await page.click("#send-btn");
+  await idle(page);
+  assert.equal(mock.state.requests.length,2);
+  assert.equal(requestTexts(mock).at(-1),"u:independent");
+  assert.doesNotMatch(JSON.stringify(mock.state.requests[1]),/queue body|secret.txt|waiting/);
+  await reopenDraft(page);
+  assert.equal((await draftState(page)).mode,"manual");
+  await page.click("[data-pending-now]");
+  await idle(page);
+  assert.equal(mock.state.requests.length,3);
+  assert.match(requestTexts(mock).at(-1),/^u:waiting.*queue body/s);
+  await reopenDraft(page);
+  assert.deepEqual(await draftState(page),{text:"",files:[]});
+});
+
+htest("drafts: two live tabs can edit the same saved chat and reload without borrowing or overwriting", async ({browser,mock}) => {
+  const a = await openPage(browser,mock,{seed:on()});
+  await ask(a,"common");
+  await a.type("#input","A private");
+  await fileDraft(a,"same.txt","for A");
+  const b = await freshTab(a.browserContext(),mock);
+  assert.equal(await b.evaluate(() => chatId),await a.evaluate(() => chatId));
+  assert.deepEqual(await draftState(b),{text:"",files:[]});
+  await b.type("#input","B private");
+  await fileDraft(b,"same.txt","for B");
+  // Reload concurrently. Health polling intentionally sleeps on hidden
+  // pages, so reveal each tab before waiting for its capabilities.
+  await Promise.all([a,b].map(p=>p.reload({waitUntil:"domcontentloaded"})));
+  for (const [page,letter] of [[a,"A"],[b,"B"]]) {
+    await page.bringToFront();
+    await readyDraft(page);
+    assert.deepEqual(await page.evaluate(() => [$("input").value,attachments[0]?.text]),[letter+" private","for "+letter]);
+  }
+  await b.close();
+  const c = await freshTab(a.browserContext(),mock);
+  assert.equal((await draftState(c)).text,"B private");
+  assert.equal(mock.state.requests.length,1);
+});
+
+htest("drafts: a pending file read can be resumed, and a removed file stays gone", async ({browser,mock}) => {
+  const page = await openPage(browser,mock);
+  await page.evaluate(() => {
+    FileReader.prototype.readAsArrayBuffer = () => {};
+    addFiles([new File(["before close"],"slow.txt",{type:"text/plain"})]);
+  });
+  await reopenDraft(page);
+  assert.equal(await page.evaluate(() => attachments[0]?.text),"before close");
+  await page.click("#attachments .st-btn");
+  await reopenDraft(page);
+  assert.deepEqual(await draftState(page),{text:"",files:[]});
+});
+
+htest("drafts: a new single chat stays empty, Undo restores input, and edited image settings survive", async ({browser,mock}) => {
+  const page = await openPage(browser,mock);
+  await page.type("#input","private");
+  await page.click("#new-btn");
+  await page.evaluate(() => [...document.querySelectorAll(".st-toast button")].find(b=>b.textContent==="Undo").click());
+  await reopenDraft(page);
+  assert.equal((await draftState(page)).text,"private");
+  await page.click("#new-btn");
+  await reopenDraft(page);
+  assert.equal((await draftState(page)).text,"");
+  await page.evaluate(() => { health.image_generation=true; setImageMode(true); $("img-size").selectedIndex=1; $("img-seed").value="0"; });
+  await page.type("#input","A flower");
+  const expected = await page.evaluate(() => imageDraft());
+  await reopenDraft(page);
+  assert.deepEqual(await page.evaluate(() => imageDraft()),expected);
+  assert.equal((await draftState(page)).text,"A flower");
+  assert.equal(mock.state.requests.length,0);
+});
+
+htest("drafts: swapping two unsent messages preserves their separate files across reload and Send", async ({browser,mock}) => {
+  const page = await openPage(browser,mock,{seed:on({whileBusy:"queue"}),width:390,height:844});
+  await say(page,"#hold now");
+  await page.waitForFunction(() => busy?.msg.text);
+  await fileDraft(page,"same.txt","payload A");
+  await say(page,"first");
+  await fileDraft(page,"same.txt","payload B");
+  await page.type("#input","second");
+  await reopenDraft(page);
+  assert.equal(await page.$eval("[data-pending-back]",el=>el.textContent),"Swap");
+  await page.click("[data-pending-back]");
+  await reopenDraft(page);
+  assert.deepEqual(await page.evaluate(()=>[$("input").value,attachments[0].text,pending.text,pending.files[0].text]),
+    ["first","payload A","second","payload B"]);
+  await page.click("#send-btn");
+  await idle(page);
+  assert.match(requestTexts(mock).at(-1),/^u:first.*payload A/s);
+  assert.doesNotMatch(JSON.stringify(mock.state.requests.at(-1)),/payload B|second/);
+  await page.click("[data-pending-back]");
+  assert.deepEqual(await page.evaluate(()=>[$("input").value,attachments[0].text,pending]),["second","payload B",null]);
+  assert.equal(mock.state.requests.length,2);
+});
+
+htest("drafts: changing Saved chats transfers the current payload without dropping other owners", async ({browser,mock}) => {
+  const page = await openPage(browser,mock);
+  await fileDraft(page,"a.txt","for chat A");
+  await page.type("#input","original");
+  const toggle = async () => {
+    await openSettings(page);
+    await page.click("#s-list");
+    await page.click("#s-apply");
+    await page.waitForFunction(() => !chatsLoading && $("drawer").dataset.open!=="true");
+    await reopenDraft(page);
+  };
+  await toggle();
+  const a = await page.evaluate(()=>chatId);
+  assert.deepEqual(await page.evaluate(()=>[listOn,$("input").value,attachments[0]?.text]),[true,"original","for chat A"]);
+  await page.click("#sidebar-new");
+  await page.type("#input","second");
+  await toggle();
+  assert.deepEqual(await page.evaluate(()=>[listOn,$("input").value,attachments.length]),[false,"second",0]);
+  await toggle();
+  assert.equal((await draftState(page)).text,"second");
+  await page.evaluate(k=>openChat(k),a);
+  await readyDraft(page);
+  assert.deepEqual(await page.evaluate(()=>[$("input").value,attachments[0]?.text]),["original","for chat A"]);
+  assert.equal(mock.state.requests.length,0);
+});
+
+htest("drafts: typing never rewrites a committed attachment and clearing the draft clears both stores", async ({browser,mock}) => {
+  const page = await openPage(browser,mock);
+  await fileDraft(page,"secret.txt","data");
+  const counts = () => page.evaluate(async () => {
+    const db = await new Promise(resolve=>{ const r=indexedDB.open("strata-drafts"); r.onsuccess=()=>resolve(r.result); });
+    const tx=db.transaction(["drafts","files"]);
+    const results=await Promise.all(["drafts","files"].map(name=>new Promise(resolve=>{
+      const r=tx.objectStore(name).count();r.onsuccess=()=>resolve(r.result);
+    })));
+    db.close(); return results;
+  });
+  assert.deepEqual(await counts(),[1,1]);
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    window.fileWrites=0;
+    IDBObjectStore.prototype.put=function(...args) {
+      if (this.name==="files") window.fileWrites++;
+      return put.apply(this,args);
+    };
+  });
+  await page.type("#input","The next few sentences are still being composed.");
+  await page.evaluate(()=>flushDraft());
+  assert.equal(await page.evaluate(()=>window.fileWrites),0);
+  await page.click("#attachments .st-btn");
+  await page.$eval("#input", el=>{el.value="";el.dispatchEvent(new Event("input"));});
+  assert.deepEqual(await counts(),[0,0]);
+  await reopenDraft(page);
+  assert.deepEqual(await draftState(page),{text:"",files:[]});
+});
+
+htest("drafts: failed storage shows a warning, retries on edit and never sends input", async ({browser,mock}) => {
+  const page = await openPage(browser,mock);
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    window.repair=()=>{IDBObjectStore.prototype.put=put;};
+    IDBObjectStore.prototype.put=function(...args) {
+      if (this.name==="drafts") throw new DOMException("Test full storage","QuotaExceededError");
+      return put.apply(this,args);
+    };
+  });
+  await page.type("#input","draft");
+  await page.waitForSelector("#draft-warning");
+  assert.equal((await draftState(page)).text,"draft");
+  await page.evaluate(()=>window.repair());
+  await page.type("#input"," repaired");
+  await page.waitForSelector("#draft-warning",{hidden:true});
+  await reopenDraft(page);
+  assert.equal((await draftState(page)).text,"draft repaired");
+  assert.equal(mock.state.requests.length,0);
+});
+
+htest("drafts: LAN without Web Locks and duplicated session IDs remain independent", async ({browser,mock}) => {
+  const context = await browser.createBrowserContext();
+  const open = async id => {
+    const page = await context.newPage();
+    await page.evaluateOnNewDocument(tab => {
+      Object.defineProperty(navigator,"locks",{value:undefined});
+      if (tab && !sessionStorage.getItem("strata.draftTab")) sessionStorage.setItem("strata.draftTab", tab);
+    }, id);
+    await page.goto(mock.url,{waitUntil:"domcontentloaded"});
+    await readyDraft(page);
+    return page;
+  };
+  const page=await open(null);
+  await page.type("#input","owned");
+  const second=await open(await page.evaluate(()=>sessionStorage.getItem("strata.draftTab")));
+  assert.equal((await draftState(second)).text,"");
+  await second.type("#input","copy");
+  await reopenDraft(second);
+  assert.equal((await draftState(second)).text,"copy");
+  await page.bringToFront();
+  await reopenDraft(page);
+  assert.equal((await draftState(page)).text,"owned");
+  assert.equal(mock.state.requests.length,0);
+});
+
+htest("drafts: a rejected upload, a waiting question and a newer draft survive closing together", async ({browser,mock}) => {
+  let page=await openPage(browser,mock,{seed:on({whileBusy:"queue"})});
+  const context=page.browserContext();
+  await page.setRequestInterception(true);
+  const isPost=r=>r.method()==="POST";
+  page.on("request",r=>{if (!isPost(r)) r.continue();});
+  const held=page.waitForRequest(isPost);
+  await fileDraft(page,"private.txt","rejected content");
+  await say(page,"retry later");
+  const request=await held;
+  await say(page,"waiting second");
+  await page.type("#input","my third");
+  await request.respond({status:413,body:"Too large"});
+  await idle(page);
+  await page.close();
+  page=await freshTab(context,mock);
+  assert.deepEqual(await page.evaluate(()=>[$("input").value,pending?.text,pending?.files[0]?.text,pending?.next?.text]),
+    ["my third","retry later","rejected content","waiting second"]);
+  await page.click("#send-btn");
+  await idle(page);
+  assert.deepEqual(requestTexts(mock),["u:my third"]);
+  await page.click("[data-pending-back]");
+  assert.deepEqual(await page.evaluate(()=>[attachments[0]?.text,pending?.text,pending?.mode]),
+    ["rejected content","waiting second","manual"]);
+});
+
+htest("drafts: unavailable browser storage leaves a usable composer and an honest warning", async ({browser,mock}) => {
+  const page=await openPage(browser,mock);
+  await page.evaluateOnNewDocument(()=>Object.defineProperty(window,"indexedDB",{get(){throw Error("blocked");}}));
+  await reopenDraft(page);
+  await page.type("#input","stay here");
+  await page.waitForSelector("#draft-warning");
+  assert.equal((await draftState(page)).text,"stay here");
+  assert.equal(mock.state.requests.length,0);
+  assert.equal(await page.$eval("#send-btn",b=>b.disabled),false);
+});
+htest("history: a corrupt picture is rejected locally without losing the draft", async ({ browser, mock }) => {
+  const page = await openPage(browser, mock);
+  await page.type("#input", "keep this draft");
+  await page.evaluate(() => addFiles([new File(["unreadable"], "broken.png", {type: "image/png"})]));
+  await page.waitForFunction(() => document.querySelector(".st-toast--warn")?.textContent.includes("broken.png"));
+  assert.equal(await page.$("#attachments .chip"), null);
+  assert.equal(await page.$eval("#input", (e) => e.value), "keep this draft");
+  assert.deepEqual(await texts(page), []);
+  assert.equal(mock.state.requests.length, 0);
+  await page.close();
+});
 
 htest("history: an unreadable picture goes back to the composer and can be removed", async ({ browser, mock }) => {
   const page = await openPage(browser, mock);
@@ -282,13 +679,22 @@ htest("history: an unreadable picture goes back to the composer and can be remov
     return request.respond({status: 400, contentType: "application/json",
       body: JSON.stringify({error: {type: "invalid_request_error", message: "the image could not be read (invalid picture)"}})});
   });
-  await page.evaluate(() => addFiles([new File(["unreadable"], "broken.png", {type: "image/png"})]));
-  await page.waitForSelector("#attachments .chip");
+  // Use a real PNG so browser validation succeeds and the server gets to reject the picture.
+  await page.evaluate(async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const png = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    addFiles([new File([png], "picture.png", {type: "image/png"})]);
+  });
+  await page.waitForSelector("#attachments .chip:not(.is-reading)");
   await ask(page, "keep this question");
   assert.equal(rejected, 1);
   assert.deepEqual(await texts(page), before, "the rejected turn is outside the chat history");
   assert.equal(await page.$eval("#input", (e) => e.value), "keep this question");
-  await page.click("#attachments .chip button");
+  assert.equal(await page.$eval("#attachments .chip-name", (e) => e.textContent), "picture.png");
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("strata.chat")).map(m => m.role[0] + ":" + m.text)), before);
+  await page.click("#attachments .chip button[aria-label='Remove · picture.png']");
+  assert.equal(await page.$("#attachments .chip"), null);
   await page.focus("#input");
   await page.keyboard.press("Enter");
   await idle(page);
@@ -305,7 +711,8 @@ htest("history: everything is off by default - the page is the page it was", asy
   await ask(page, "hello");
   assert.equal(await page.$$eval(".history-actions", (e) => e.length), 0, "no edit buttons");
   assert.deepEqual(mock.state.requests[0].messages, [{ role: "user", content: "hello" }]);
-  assert.equal(Object.keys(mock.state.requests[0]).sort().join(), "messages,model,reasoning_effort,stream", "the request has no new field");
+  assert.equal(Object.keys(mock.state.requests[0]).sort().join(), "messages,model,reasoning_effort,strata_conversation_id,stream", "the request carries only the expected fields");
+  assert.match(mock.state.requests[0].strata_conversation_id, /^[a-f0-9]{32}$/, "tab-scoped conversation id is 32 hex chars");
   assert.equal(await page.evaluate(() => settings.whileBusy), "wait");
   const dbs = await page.evaluate(async () => (indexedDB.databases ? (await indexedDB.databases()).map((d) => d.name) : []));
   assert.ok(!dbs.includes("strata"), "the browser store is never opened while the list is off");
@@ -347,24 +754,55 @@ htest("list: chats are kept, found, renamed, deleted with an Undo, and survive a
   await (await (await row("alpha question")).$("[data-rename]")).click();
   await page.click(".chat-item__input");                 // a click in the field
   assert.ok(await page.$(".chat-item__input"), "the rename is still open");
-  await page.keyboard.down("Control"); await page.keyboard.press("a"); await page.keyboard.up("Control");
-  await page.keyboard.type("Garden plan");
+  await replaceText(page, ".chat-item__input", "Garden plan");
   await page.keyboard.press("Enter");
   assert.ok((await sidebarTitles(page)).includes("Garden plan"));
+  await (await (await row("Garden plan")).$("[data-rename]")).click();
+  await replaceText(page, ".chat-item__input", "discard this edit");
+  await page.keyboard.press("Escape");
+  assert.deepEqual((await sidebarTitles(page)).sort(), ["Garden plan", "beta question"]);
   // delete (not the open one), then Undo
   await (await row("Garden plan")).hover();
   await (await (await row("Garden plan")).$("[data-delete]")).click();
   assert.deepEqual(await sidebarTitles(page), ["beta question"]);
-  await page.evaluate(() => { const b = document.querySelectorAll(".st-toast .st-btn"); b[b.length - 1].click(); });
-  await sleep(100);
+  const undo = ".st-toast:last-child .st-btn--secondary";
+  assert.equal(await page.$eval(undo, (e) => e.textContent), "Undo");
+  await page.click(undo);
+  await page.waitForSelector('[data-open-chat][title="Garden plan"]');
   assert.deepEqual((await sidebarTitles(page)).sort(), ["Garden plan", "beta question"], "the chat is back");
-  // a reload: both chats, the open one is the same, the answers are there
+  // Reload immediately after Undo. Both chats, the open one and the answers must survive.
   await page.reload({ waitUntil: "networkidle0" });
   assert.deepEqual((await sidebarTitles(page)).sort(), ["Garden plan", "beta question"]);
   assert.deepEqual(await texts(page), ["u:beta question", "a:Mock answer 2."]);
   await (await row("Garden plan")).click();
   assert.deepEqual(await texts(page), ["u:alpha question", "a:Mock answer 1."]);
   assert.deepEqual(page.errors, []);
+  await page.close();
+});
+
+htest("list: Undo cannot overwrite a record restored by another tab", async ({ browser, mock }) => {
+  const page = await openPage(browser, mock, {seed: on()});
+  await ask(page, "original question");
+  const id = await page.evaluate(() => chatId);
+  await page.hover(".chat-item");
+  await page.click(".chat-item [data-delete]");
+  const other = await page.browserContext().newPage();
+  await other.goto(mock.url, {waitUntil: "domcontentloaded"});
+  await other.waitForFunction(() => listOn && !chatsLoading);
+  // Restore a distinct copy under the same key before this tab's Undo.
+  assert.equal(await other.evaluate((id) => chatStore.put({
+    id, title: "other copy", time: Date.now(), messages: [{role: "user", text: "newer question"}],
+  }), id), true);
+  await page.bringToFront();
+  await page.click(".st-toast:last-child .st-btn--secondary");
+  await page.waitForSelector("#storage-warning");
+  assert.match(await page.$eval("#storage-warning", e => e.textContent), /changed in another tab/);
+  assert.equal(await page.$eval(".st-msg--user .st-bubble", e => e.textContent), "original question");
+  await other.reload({waitUntil: "domcontentloaded"});
+  await other.bringToFront();
+  await other.waitForFunction(() => listOn && !chatsLoading);
+  assert.deepEqual(await texts(other), ["u:newer question"]);
+  await other.close();
   await page.close();
 });
 
@@ -391,9 +829,9 @@ htest("rewind: edit and send again here, with an Undo that brings everything bac
   await ask(page, "q1"); await ask(page, "q2");
   await page.type("#input", "a draft");
   await clickAction(page, 2, "Rewind to here");
-  assert.equal(await page.$$eval(".history-panel .st-btn", (e) => e.map((x) => x.textContent).join("|")), "Edit and send again here|Branch from here|Cancel");
+  assert.equal(await page.$$eval(".history-panel .st-btn", (e) => e.map((x) => x.textContent).join("|")), "Branch from here|Edit and send again here|Cancel");
   assert.equal(await page.$eval("#send-btn", (b) => b.disabled), true, "nothing can be sent while the panel is open");
-  await page.$eval(".history-panel .st-btn--primary", (b) => b.click());
+  await page.$eval(".history-panel .history-choice .st-btn--secondary", (b) => b.click());
   assert.deepEqual(await texts(page), ["u:q1", "a:Mock answer 1."]);
   assert.equal(await page.$eval("#input", (e) => e.value), "q2", "the question is in the box");
   assert.equal(await page.$eval("#history-undo span", (e) => e.textContent), "2 messages hidden");
@@ -403,10 +841,8 @@ htest("rewind: edit and send again here, with an Undo that brings everything bac
   assert.equal(await page.$("#history-undo"), null);
   // go back again, change the question, send: the request has only what is left, and the Undo is gone
   await clickAction(page, 2, "Rewind to here");
-  await page.$eval(".history-panel .st-btn--primary", (b) => b.click());
-  await page.click("#input");
-  await page.keyboard.down("Control"); await page.keyboard.press("a"); await page.keyboard.up("Control");
-  await page.keyboard.type("q2 better");
+  await page.$eval(".history-panel .history-choice .st-btn--secondary", (b) => b.click());
+  await replaceText(page, "#input", "q2 better");
   await page.keyboard.press("Enter");
   await idle(page);
   assert.deepEqual(requestTexts(mock), ["u:q1", "a:Mock answer 1.", "u:q2 better"]);
@@ -419,8 +855,8 @@ htest("rewind: an answer - continue from here; the box is untouched", async ({ b
   await ask(page, "q1"); await ask(page, "q2");
   await page.type("#input", "keep me");
   await clickAction(page, 1, "Rewind to here");
-  assert.equal(await page.$eval(".history-panel .st-btn--primary", (b) => b.textContent), "Continue from here");
-  await page.$eval(".history-panel .st-btn--primary", (b) => b.click());
+  assert.equal(await page.$eval(".history-panel .history-choice .st-btn--secondary", (b) => b.textContent), "Continue from here");
+  await page.$eval(".history-panel .history-choice .st-btn--secondary", (b) => b.click());
   assert.deepEqual(await texts(page), ["u:q1", "a:Mock answer 1."]);
   assert.equal(await page.$eval("#input", (e) => e.value), "keep me");
   await page.click("#history-undo button");
@@ -442,24 +878,33 @@ htest("rewind: with the list off there is no branch, only a hint", async ({ brow
 htest("branch: a new chat from here; the original stays; the title stays; a link back", async ({ browser, mock }) => {
   const page = await openPage(browser, mock, { seed: on() });
   await ask(page, "q1"); await ask(page, "q2");
+  await page.type("#input", "original draft");
   await clickAction(page, 2, "Rewind to here");
   await page.evaluate(() => [...document.querySelectorAll(".history-panel .st-btn")].find((b) => b.textContent === "Branch from here").click());
   assert.deepEqual(await texts(page), ["u:q1", "a:Mock answer 1."]);
   assert.equal(await page.$eval("#input", (e) => e.value), "q2");
   assert.equal(await page.$eval("#chat-parent", (e) => e.textContent), "Branched from “q1”Open the original");
   assert.deepEqual((await sidebarTitles(page)).sort(), ["Branch of q1", "q1"]);
-  await ask(page, "a new second question");
+  await replaceText(page, "#input", "a new second question");
+  await page.keyboard.press("Enter");
+  await idle(page);
+  assert.deepEqual(requestTexts(mock), ["u:q1", "a:Mock answer 1.", "u:a new second question"]);
   assert.deepEqual((await sidebarTitles(page)).sort(), ["Branch of q1", "q1"], "sending does not rename the branch");
   await page.click("#chat-parent .st-btn");
   assert.deepEqual(await texts(page), ["u:q1", "a:Mock answer 1.", "u:q2", "a:Mock answer 2."], "the original is untouched");
+  assert.equal(await page.$eval("#input", (e) => e.value), "original draft");
   assert.equal(await page.$("#chat-parent:not([hidden])"), null);
   // a branch at the very first message: an empty chat that keeps its name after the first send
   await clickAction(page, 0, "Rewind to here");
   await page.evaluate(() => [...document.querySelectorAll(".history-panel .st-btn")].find((b) => b.textContent === "Branch from here").click());
   assert.deepEqual(await texts(page), []);
   assert.equal(await page.$eval("#input", (e) => e.value), "q1");
-  await ask(page, "something else entirely");
-  assert.ok((await sidebarTitles(page)).filter((t) => t === "Branch of q1").length === 2, "both branches keep their names: " + (await sidebarTitles(page)));
+  await replaceText(page, "#input", "something else entirely");
+  await page.keyboard.press("Enter");
+  await idle(page);
+  assert.deepEqual(requestTexts(mock), ["u:something else entirely"]);
+  assert.deepEqual((await sidebarTitles(page)).filter(t => t.startsWith("Branch of q1")).sort(),
+    ["Branch of q1 · 1","Branch of q1 · 2"], "identical titles need distinct labels");
   await page.close();
 });
 
@@ -527,20 +972,61 @@ htest("history: an attachment that was only kept by name is not sent as if it we
 });
 
 // ---- sending while an answer is written (#4004)
+htest("while answering - a follow-up during a slow save waits for the committed question", async ({ browser, mock }) => {
+  reset(mock);
+  const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
+  await page.evaluate(() => {
+    const put = chatStore.put;
+    chatStore.put = async (item, strict) => {
+      if (strict) {
+        chatStore.put = put;
+        await new Promise(resolve => { window.releaseFirstWrite = resolve; });
+      }
+      return put(item, strict);
+    };
+  });
+  await say(page, "First question");
+  await page.waitForFunction(() => typeof window.releaseFirstWrite === "function");
+  await say(page, "Queued second");
+  await page.waitForFunction(() => pending?.text === "Queued second");
+  assert.equal(mock.state.requests.length, 0, "no network request before the question commits");
+  await page.type("#input", "Separate draft");
+  await page.evaluate(() => window.releaseFirstWrite());
+  await page.waitForFunction(() => messages.length === 4 && busy === null);
+  const answer = await page.evaluate(() => messages[1].text);
+  assert.ok(answer.length);
+  assert.deepEqual(requestTexts(mock, 0), ["u:First question"]);
+  assert.deepEqual(requestTexts(mock), ["u:First question", "a:" + answer, "u:Queued second"]);
+  await reopenDraft(page);
+  assert.equal(await page.$eval("#input", e => e.value), "Separate draft");
+  assert.equal(await page.$("#pending"), null);
+  assert.equal(mock.state.requests.length, 2, "one request per turn, no duplicate on reload");
+  await page.close();
+});
+
 htest("while answering - send after: the message waits and goes when the answer is done", async ({ browser, mock }) => {
   reset(mock);
   const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
   await say(page, "#long first");
-  await page.waitForFunction(() => busy !== null);
-  assert.equal(await page.$eval("#send-btn", (b) => b.disabled), false);
+  // The composer becomes busy before the durable write allows a POST.
+  await page.waitForFunction(() => busy?.msg.text.length > 0);
+  assert.equal(await page.$eval("#send-btn", (b) => b.disabled), true, "an empty message cannot be queued");
   assert.match(await page.$eval("#composer-hint", (e) => e.textContent), /sends when the answer is done/);
-  await say(page, "second");
+  await page.type("#input", "second");
+  assert.equal(await page.$eval("#send-btn", (b) => b.disabled), false, "Send can queue a follow-up");
+  await page.click("#send-btn");
   assert.match(await page.$eval("#pending .pending__text", (e) => e.textContent), /Sends when this answer is done: “second”/);
   assert.equal(await page.$eval("#input", (e) => e.value), "", "the box is empty: the message is parked");
+  assert.equal(mock.state.requests.length, 1, "the first reply is still streaming");
+  await page.type("#input", "another draft");
+  assert.equal(await page.$eval("#send-btn", (b) => b.disabled), true, "the queue only holds one message");
   await page.waitForFunction(() => messages.length === 4 && busy === null, { timeout: 20000 });
   assert.equal(await page.$("#pending"), null);
+  assert.equal(await page.$eval("#input", (e) => e.value), "another draft");
+  assert.equal(await page.$eval("#send-btn", (b) => b.disabled), false);
   assert.equal(mock.state.requests.length, 2);
-  assert.deepEqual(requestTexts(mock).map((t) => t.slice(0, 10)), ["u:#long fi", "a:This is ", "u:second"], "the first answer is whole, then the second question");
+  assert.deepEqual(requestTexts(mock), ["u:#long first", "a:" + await page.evaluate(() => messages[1].text), "u:second"]);
+  assert.equal(mock.state.completed, 2, "both streams finished");
   assert.equal(mock.state.aborted, 0, "nothing was cut");
   await page.close();
 });
@@ -556,8 +1042,7 @@ htest("while answering - interrupt: the answer stops where it is and the message
   const got = await page.evaluate(() => messages.map((m) => ({ r: m.role, t: m.text, i: !!m.interrupted, meta: m.meta })));
   assert.equal(got[1].i, true); assert.ok(got[1].t.length > 12 && got[1].t.length < 200, "what was written stays: " + got[1].t.length);
   assert.match(got[1].meta, /nterrupted/);
-  assert.deepEqual(requestTexts(mock).map((t) => t.slice(0, 10)), ["u:#long fi", "a:This is ", "u:actually"], "the partial answer and the new message go to the model, in that order");
-  assert.equal(requestTexts(mock)[1], "a:" + got[1].t.trim() || true);
+  assert.deepEqual(requestTexts(mock), ["u:#long first", "a:" + got[1].t, "u:actually, second"], "the partial answer and the new message go to the model, in that order");
   assert.equal(await page.$("#pending"), null);
   assert.equal(await page.$eval(".st-msg--assistant .meta-text", (e) => /nterrupted/.test(e.textContent)), true);
   await page.close();
@@ -616,17 +1101,211 @@ htest("while answering - Stop keeps a waiting message for you to decide", async 
   await page.close();
 });
 
+htest("while answering - a rejected direct upload never joins the next draft, even with a third message waiting", async ({browser, mock}) => {
+  for (const waiting of [false, true]) {
+    const page = await openPage(browser, mock, {width:390, height:844, seed:on({whileBusy:"queue"})});
+    await page.setRequestInterception(true);
+    const rejected = r => r.method() === "POST" && r.postData()?.includes("private contents");
+    page.on("request", r => { if (!rejected(r)) return r.continue(); });
+    const first = page.waitForRequest(rejected);
+    await page.evaluate(() => addFiles([new File(["private contents"], "private.txt", {type:"text/plain"})]));
+    await page.waitForFunction(() => !readingFiles());
+    await say(page, "my upload");
+    const request = await first;
+    if (waiting) await say(page, "second message");
+    await page.type("#input", "separate draft");
+    await request.respond({status:413, body:"Too large"});
+    await idle(page);
+    assert.equal(await page.$eval("#input", el => el.value), "separate draft");
+    assert.equal(await page.evaluate(() => attachments.length), 0);
+    assert.match(await page.$eval("#pending", el => el.textContent), /my upload/);
+    const count = mock.state.requests.length;
+    await page.keyboard.press("Enter");
+    await idle(page);
+    assert.equal(mock.state.requests.length, count + 1);
+    assert.deepEqual(requestTexts(mock), ["u:separate draft"]);
+    await page.click("[data-pending-back]");
+    assert.equal(await page.$eval("#input", el => el.value), "my upload");
+    assert.equal(await page.evaluate(() => attachments[0].text), "private contents");
+    if (waiting) {
+      assert.match(await page.$eval("#pending", el => el.textContent), /second message/);
+      assert.equal(await page.evaluate(() => pending.mode), "manual");
+    } else assert.equal(await page.$("#pending"), null);
+    await page.close();
+  }
+});
+
+htest("while answering - a rejected queued file stays out of the next draft", async ({ browser, mock }) => {
+  const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
+  await page.setRequestInterception(true);
+  let rejected = 0;
+  page.on("request", r => {
+    if (r.method() !== "POST" || !r.postData()?.includes("private notes")) return r.continue();
+    rejected++;
+    return r.respond({status: 413, body: "Too large"});
+  });
+  await say(page, "#hold first");
+  await page.waitForFunction(() => busy?.msg.text);
+  await page.evaluate(() => addFiles([new File(["private notes"], "draft.txt", {type:"text/plain"})]));
+  await page.waitForFunction(() => !readingFiles());
+  await say(page, "send file");
+  await page.type("#input", "separate draft");
+  await page.click("[data-pending-now]");
+  await idle(page);
+  assert.equal(rejected, 1);
+  assert.equal(await page.$eval("#input", e => e.value), "separate draft");
+  assert.equal(await page.$("#attachments .chip"), null);
+  assert.match(await page.$eval("#pending .pending__text", e => e.textContent), /Not sent yet: “send file”/);
+  await page.click("#send-btn");
+  await idle(page);
+  assert.equal(rejected, 1, "the newer draft did not carry the rejected file");
+  assert.equal(requestTexts(mock).at(-1), "u:separate draft");
+  await page.click("[data-pending-back]");
+  assert.equal(await page.$eval("#input", e => e.value), "send file");
+  assert.equal(await page.evaluate(() => attachments[0].text), "private notes");
+  await page.close();
+});
+
 htest("history: another chat or New chat does not lose a waiting message", async ({ browser, mock }) => {
   const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
   await ask(page, "first chat");
   await say(page, "#hold running");
-  await page.waitForFunction(() => busy !== null);
+  await page.waitForFunction(() => busy?.msg.text);
+  await page.evaluate(() => addFiles([new File(["private notes"], "draft.txt", {type:"text/plain"})]));
+  await page.waitForFunction(() => !readingFiles());
   await say(page, "parked");
+  await page.click("#sidebar-new");
+  assert.equal(await page.$$eval(".chat-item", rows => rows.length), 1, "switching is locked while streaming");
+  assert.match(await page.$eval("#pending .pending__text", (e) => e.textContent), /parked/);
   await page.click("#stop-btn");
   await idle(page);
   await page.click("#sidebar-new");
-  assert.equal(await page.$eval("#input", (e) => e.value), "parked", "back in the box");
+  assert.equal(await page.$eval("#input", (e) => e.value), "", "the new chat starts empty");
   assert.equal(await page.$("#pending"), null);
+  assert.equal(await page.$("#attachments .chip"), null);
+  await ask(page, "second chat");
+  assert.deepEqual(requestTexts(mock), ["u:second chat"], "no text or file from the original chat was sent");
+  await page.click('[data-open-chat][title="first chat"]');
+  assert.equal(await page.$eval("#input", (e) => e.value), "parked", "back in the original chat");
+  assert.equal(await page.$("#pending"), null);
+  assert.equal(await page.evaluate(() => attachments[0].text), "private notes");
+  await page.click("#send-btn");
+  await idle(page);
+  assert.equal(mock.state.requests.length, 4);
+  assert.deepEqual(requestTexts(mock).filter(m => m.startsWith("u:")), ["u:first chat", "u:#hold running", "u:parked\n\nFile: draft.txt\n```\nprivate notes\n```"]);
+  await page.close();
+});
+
+htest("while answering - thinking can return after output without hiding code or mixing the next turn", async ({ browser, mock }) => {
+  const page = await openPage(browser, mock);
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (url, opts) => {
+      if (url !== "v1/chat/completions") return original(url, opts);
+      window.fetch = original;
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({ start(c) {
+        window.nextPart = (delta, final) => {
+          c.enqueue(enc.encode("data: " + JSON.stringify({choices:[{delta, finish_reason:final ? "stop" : null}]}) + "\n\n"));
+          if (final) { c.enqueue(enc.encode("data: [DONE]\n\n")); c.close(); }
+        };
+      }});
+      return Promise.resolve(new Response(stream, {headers:{"Content-Type":"text/event-stream"}}));
+    };
+  });
+  const part = (delta, final = false) => page.evaluate((d, f) => nextPart(d, f), delta, final);
+  const thinking = active => page.waitForFunction(a => {
+    const el = document.querySelector(".think-title");
+    return el && (el.textContent === "Thinking…") === a;
+  }, {}, active);
+  await say(page, "write code");
+  await page.waitForFunction(() => typeof window.nextPart === "function");
+  await part({reasoning_content:"First"});
+  await thinking(true);
+  await part({content:fence("js", "const value = 42;")});
+  await thinking(false);
+  await part({reasoning_content:"Check"});
+  await thinking(true);
+  assert.match(await page.$eval(".st-code pre", el => el.textContent), /value = 42/);
+  await part({content:"Finished"}, true);
+  await idle(page);
+  await thinking(false);
+  await ask(page, "next turn");
+  assert.equal(mock.state.requests.length, 1);
+  assert.ok(requestTexts(mock).includes("u:next turn"));
+  assert.equal((await texts(page)).at(-1), "a:Mock answer 1.");
+  await page.close();
+});
+
+htest("while answering - an incomplete result never releases the queue, even with a stream terminator", async ({ browser, mock }) => {
+  const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
+  await page.setRequestInterception(true);
+  let hold = true;
+  const isReply = r => r.method() === "POST" && r.url().endsWith("/v1/chat/completions");
+  page.on("request", r => { if (!isReply(r) || !hold) return r.continue(); });
+  const partial = { choices: [{delta:{content:"Part of a reply"}}] };
+  for (const [label, event, reason] of [
+    ["token limit", partial, "length"],
+    ["unconfirmed end", partial, null],
+    ["thinking alone", {choices:[{delta:{reasoning_content:"Still thinking"}}]}, "stop"],
+    ["tool still running", {strata_mcp:{event:"call", id:"work", name:"read"}}, "stop"],
+    ["malformed delta", {choices:[{delta:{content:42}}]}, "stop"],
+  ]) {
+    hold = true;
+    const intercept = page.waitForRequest(isReply);
+    await say(page, label);
+    const request = await intercept;
+    await say(page, "do not send");
+    hold = false;
+    const chunks = [event, {choices:[{delta:{}, finish_reason:reason}]}];
+    await request.respond({status:200, contentType:"text/event-stream",
+      body:chunks.map(c => "data: " + JSON.stringify(c) + "\n\n").join("") + "data: [DONE]\n\n"});
+    await idle(page);
+    assert.equal(mock.state.requests.length, 0, label);
+    assert.equal(await page.evaluate(() => pending?.mode), "manual", label);
+    assert.ok(await page.evaluate(() => messages.at(-1).error || messages.at(-1).interrupted), label);
+    assert.equal(await page.evaluate(() => messages.some(m => m.text === "[object Object]")), false);
+    if (reason === "length") assert.equal(await page.evaluate(() => messages.at(-1).text), "Part of a reply");
+    await page.click("[data-pending-back]");
+    assert.equal(await page.$eval("#input", el => el.value), "do not send");
+    await page.$eval("#input", el => { el.value = ""; el.dispatchEvent(new Event("input")); });
+  }
+});
+
+htest("while answering - an incomplete stream keeps the waiting message separate from a newer draft", async ({ browser, mock }) => {
+  const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
+  await ask(page, "other chat");
+  await page.click("#sidebar-new");
+  await page.setRequestInterception(true);
+  const isReply = r => r.method() === "POST" && r.url().endsWith("/v1/chat/completions");
+  const intercept = r => { if (!isReply(r)) return r.continue(); };
+  page.on("request", intercept);
+  const first = page.waitForRequest(isReply);
+  await say(page, "interrupted chat");
+  const request = await first;
+  await say(page, "waiting");
+  await page.type("#input", "independent draft");
+  await request.respond({status: 200, contentType: "text/event-stream",
+    body: 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'});
+  page.off("request", intercept);
+  await page.setRequestInterception(false);
+  await idle(page);
+  const notice = () => page.$eval("#pending .pending__text", e => e.textContent);
+  assert.match(await notice(), /Not sent yet: “waiting”/);
+  await page.click('[data-open-chat][title="other chat"]');
+  assert.equal(await page.$eval("#input", e => e.value), "");
+  assert.equal(await page.$("#pending"), null);
+  await page.click('[data-open-chat][title="interrupted chat"]');
+  assert.equal(await page.$eval("#input", e => e.value), "independent draft");
+  assert.match(await notice(), /Not sent yet: “waiting”/);
+  await page.click("#send-btn");
+  await idle(page);
+  assert.equal(mock.state.requests.length, 2, "a later success does not release the older queue");
+  assert.equal(requestTexts(mock).at(-1), "u:independent draft");
+  assert.match(await notice(), /Not sent yet: “waiting”/);
+  await page.click("[data-pending-now]");
+  await idle(page);
+  assert.equal(requestTexts(mock).at(-1), "u:waiting");
   await page.close();
 });
 
@@ -720,6 +1399,298 @@ htest("ime: the key that commits or cancels a conversion does not send, end a re
   await page.close();
 });
 
-const mock = await startMock();
+test("files: strict decoding, replacement and mixed attachments survive reload", async ({browser,mock}) => {
+  const page = await openPage(browser,mock);
+  await page.type("#input","Translate");
+  await page.evaluate(() => {
+    const file = (name,bytes) => new File([new Uint8Array(bytes)],name,{type:"text/plain"});
+    addFiles([file("budget.csv",[77,252,110,99,104,101,110,44,57,48,128]),
+      file("le.txt",[255,254,252,0]), file("be.txt",[254,255,32,172]),
+      file("bom.txt",[239,187,191,239,191,189])]);
+  });
+  await page.waitForFunction(() => !readingFiles() && $("file-notice"));
+  await page.keyboard.press("Enter");
+  await sleep(250);
+  await reopenDraft(page);
+  assert.equal(mock.state.requests.length,0);
+  assert.equal(await page.$eval("#send-btn",b=>b.disabled),true);
+  assert.match(await page.$eval("#file-notice",e=>e.textContent),/budget.csv.*UTF-8/);
+  assert.deepEqual(await page.evaluate(()=>[$("input").value,...attachments.map(a=>a.text)]),["Translate","ü","€","�"]);
+  await fileDraft(page,"budget.csv","München,90€");
+  assert.equal(await page.$("#file-notice"),null);
+  await page.click("#send-btn");
+  await page.waitForFunction(()=>messages.length >= 2 && !busy);
+  assert.equal(mock.state.requests.length,1);
+  const body=requestTexts(mock)[0];
+  assert.equal(body.split("München,90€").length,2);
+  assert.match(body,/bom.txt\n```\n�\n/);
+  await reopenDraft(page);
+  assert.equal(await page.$$eval(".name-only",nodes=>nodes.length),4);
+  assert.match(await page.$eval("#file-notice",e=>e.textContent),/Earlier files/);
+  await ask(page,"A separate question");
+  assert.equal(mock.state.requests.length,2);
+  assert.doesNotMatch(JSON.stringify(mock.state.requests[1].messages),/budget.csv|München/);
+  await page.close();
+});
+
+test("files: phone rejection keeps the prompt until explicit Send without file", async ({browser,mock}) => {
+  const page = await openPage(browser,mock,{width:360,height:640});
+  await page.type("#input","Plan");
+  await page.evaluate(()=>addFiles([new File(["%PDF"],"route.pdf",{type:"application/pdf"})]));
+  await page.keyboard.press("Enter");
+  await page.setViewport({width:640,height:360});
+  assert.equal(await page.$eval("#input",e=>e.value),"Plan");
+  assert.equal(await page.$eval("#send-btn",b=>b.disabled),true);
+  assert.match(await page.$eval("#file-notice",e=>e.textContent),/route.pdf.*screenshot/);
+  assert.equal(mock.state.requests.length,0);
+  await page.focus("#send-without-file");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(()=>messages.length >= 2 && !busy);
+  assert.deepEqual(requestTexts(mock),["u:Plan"]);
+  assert.equal(await page.$("#file-notice"),null);
+  await page.close();
+});
+
+test("files: chat notices leave New chat and import reachable in both directions", async ({browser,mock}) => {
+  for (const lang of ["en","he"]) {
+    const page=await openPage(browser,mock,{width:1150,height:740,query:"?lang="+lang,seed:on()});
+    await ask(page,"A first chat");
+    await page.evaluate(()=>toast("success","Import complete","New chat",8000));
+    await page.click("#sidebar-new");
+    await page.waitForFunction(()=>messages.length===0,{timeout:2000});
+    assert.ok(await page.$("#toasts .st-toast"));
+    await page.focus("#sidebar-import");
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"sidebar-import");
+    await page.close();
+  }
+});
+
+test("answer rendering: nested fences keep indentation, copy state and a live preview", async ({ browser, mock }) => {
+  const start = "1. ~~~html\n   <h1>Hi</h1>\n   ~~~\n2. ```python\n   if x:\n       print(1)\n";
+  const page = await openPage(browser, mock, { width: 320, seed: { chat: [turn("user", "examples"), turn("assistant", start)] } });
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {value: {writeText: async text => { window.copied = text; }}});
+    window.repaint = streaming => updateAssistant(document.querySelector(".st-msg--assistant"), messages[1], streaming);
+    window.repaint(true);
+  });
+  assert.deepEqual(await page.$$eval("li [data-code-copy]", items => items.map(b => b.ariaLabel)), ["Copy code", "Copy code so far"]);
+  await page.click("[data-preview-toggle]");
+  await page.evaluate(() => { window.preview = document.querySelector("iframe"); });
+  await page.focus("li + li [data-code-copy]");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => window.copied), "if x:\n    print(1)\n");
+  await page.evaluate(() => { window.repaint(false); });
+  assert.equal(await page.evaluate(() => document.activeElement.ariaLabel), "Copy partial code");
+  await page.evaluate(() => { messages[1].text += "   ```\n3. ~~~~html\n   <p>still open\n   ~~~"; window.repaint(false); });
+  assert.equal(await page.evaluate(() => document.activeElement.ariaLabel), "Copy code");
+  assert.equal(await page.evaluate(() => window.preview === document.querySelector("iframe") && !!window.preview.dataset.opened), true);
+  assert.equal(await page.$$eval("[data-preview-toggle]", nodes => nodes.length), 1);
+  assert.deepEqual(await page.$$eval("li .st-code__status", nodes => nodes.map(e => e.textContent)), ["Partial"]);
+  assert.deepEqual(page.errors, []);
+  await page.close();
+});
+
+test("answer rendering: scoped definitions, late links, keyboard footnotes and raw copy", async ({ browser, mock }) => {
+  const prose = "[map][m] [2] [3] [unsafe] [unknown] [^a] and again [^a].\n\n";
+  const defs = "[m]: https://example.invalid/map?a=b&c=d\n[2]: http://example.invalid/gate\n[^a]: A **note**.\n" +
+    "[unsafe]: javascript:alert(1)\n```txt\n[3]: https://example.invalid/fenced\n```";
+  const chat = [turn("user", "first"), turn("assistant", "[2] [^a]\n\n[2]: https://first.invalid/\n[^a]: Earlier."),
+    turn("user", "second"), turn("assistant", prose, { tools: [{ name: "check", at: prose.length, state: "done" }] })];
+  const page = await openPage(browser, mock, { seed: { chat } });
+  const last = '.st-msg[data-i="3"]';
+  await page.focus("#input");
+  assert.equal(await page.$(last + " .st-bubble a"), null);
+  await page.evaluate((defs) => {
+    Object.defineProperty(navigator, "clipboard", {value: {writeText: async text => { window.copied = text; }}});
+    const el = document.querySelector('.st-msg[data-i="3"]');
+    messages[3].text += defs;
+    updateAssistant(el, messages[3], true);
+    updateAssistant(el, messages[3], false);
+  }, defs);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "input");
+  assert.deepEqual(await page.$$eval(".st-bubble a[target]", nodes => nodes.map(a => [a.href, a.rel])), [
+    ["https://first.invalid/", "noopener noreferrer"], ["https://example.invalid/map?a=b&c=d", "noopener noreferrer"],
+    ["http://example.invalid/gate", "noopener noreferrer"]]);
+  await page.focus(last + " sup:last-of-type a");
+  const id = await page.evaluate(() => document.activeElement.id);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "a. A note. ↩");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement.id), id);
+  await page.click(last + " [data-msg-copy]");
+  assert.equal(await page.evaluate(() => window.copied), prose + defs);
+  assert.deepEqual(page.errors, []);
+  await page.close();
+});
+
+
+test("answer rendering: math skips nested code and reference destinations", async ({ browser, mock }) => {
+  const source = "1. ~~~~python\n   print('$literal$')\n   ~~~\n   print('$$more$$')\n   ~~~~\n\n" +
+    "After $x$ [docs][ref]\n\n[ref]: https://example.invalid/$segment$/";
+  const page = await openPage(browser, mock, { seed: { chat: [turn("user", "math"), turn("assistant", source)] } });
+  await page.evaluate(() => { settings.math = true; renderChat(); });
+  assert.equal(await page.$eval("li pre", pre => pre.textContent), "print('$literal$')\n~~~\nprint('$$more$$')");
+  assert.deepEqual(await page.$$eval("#chat [data-math]", slots => slots.map(el => el.dataset.math)), ["x"]);
+  assert.equal(await page.$eval(".st-bubble a", link => link.href), "https://example.invalid/$segment$/");
+  assert.deepEqual(page.errors, []);
+  await page.close();
+});
+
+
+// R4. These use separate documents in one profile, a real origin and the
+// request log. A warning after a stale request has left is a test failure.
+for (const list of [false,true]) {
+  htest("ownership: same revision accepts one writer and keeps the losing file " + (list ? "list" : "single"), async ({browser,mock}) => {
+    const a=await openPage(browser,mock,{seed:list ? on() : {}});
+    await ask(a,"Shared");
+    const b=await freshTab(a.browserContext(),mock);
+    for(const [p,mark] of [[a,"A"],[b,"B"]]) {
+      await fileDraft(p,"same.txt","bytes-"+mark);
+      await p.type("#input","draft-"+mark);
+    }
+    await Promise.all([a,b].map(p=>p.evaluate(()=>send())));
+    assert.equal(mock.state.requests.length,2);
+    const winner=requestTexts(mock).at(-1).includes("bytes-A") ? "A" : "B";
+    const p=winner==="A"? b : a, losing=winner==="A"?"B":"A";
+    await p.bringToFront();
+    assert.ok(await p.$("#storage-warning"));
+    await reopenDraft(p);
+    assert.deepEqual(await p.evaluate(()=>[$("input").value,attachments[0]?.text,messages[2]?.text]),
+      ["draft-"+losing,"bytes-"+losing,"draft-"+winner]);
+    assert.equal(mock.state.requests.length,2);
+  });
+  htest("ownership: a reloaded tab cannot take over an active answer " + (list ? "list" : "single"), async ({browser,mock})=>{
+    const a=await openPage(browser,mock,{seed:{sampling:{chatList:list,whileBusy:"queue"}}});
+    await say(a,"#hold paused");
+    await a.waitForFunction(()=>busy?.msg.text==="Working on it");
+    await sleep(350);
+    const b=await freshTab(a.browserContext(),mock);
+    assert.ok(await b.evaluate(()=>messages.at(-1)?.interrupted));
+    await ask(b,"Too early");
+    assert.equal(mock.state.requests.length,1);
+    assert.equal((await draftState(b)).text,"Too early");
+    await a.bringToFront();
+    await a.click("#stop-btn");await idle(a);
+    await reopenDraft(a);
+    assert.equal(await a.evaluate(()=>messages.at(-1).text),"Working on it");
+    assert.equal(mock.state.requests.length,1);
+  });
+}
+htest("ownership: stale parent commit cannot release a queued file", async ({browser,mock})=>{
+  const p=await openPage(browser,mock,{seed:on({whileBusy:"queue"})});
+  await say(p,"#long parent");
+  await p.waitForFunction(()=>busy?.msg.text.length>0);
+  await fileDraft(p,"waiting.txt","protected");
+  await say(p,"Later");
+  await p.type("#input","Another thought");
+  // Simulate a competing edit from an older client without a turn lock.
+  await p.evaluate(()=>new Promise((resolve,reject)=>{
+    const req=indexedDB.open("strata");
+    req.onsuccess=()=>{
+      const db=req.result,tx=db.transaction("chats","readwrite"),store=tx.objectStore("chats");
+      const read=store.get(chatId);
+      read.onsuccess=()=>store.put({...read.result,_rev:"external-revision",title:"Other writer"});
+      tx.oncomplete=()=>{db.close();resolve()};tx.onabort=reject;
+    };
+  }));
+  await idle(p);
+  assert.equal(mock.state.requests.length,1);
+  await reopenDraft(p);
+  assert.deepEqual(await p.evaluate(()=>[pending?.mode,pending?.text,pending?.files[0]?.text,$("input").value]),
+    ["manual","Later","protected","Another thought"]);
+  assert.equal(mock.state.requests.length,1);
+});
+htest("ownership: a failed draft write blocks transmission and keeps the file",async ({browser,mock})=>{
+  const p=await openPage(browser,mock,{seed:on()});
+  await fileDraft(p,"memo.txt","still here");
+  await p.type("#input","Preserve");
+  await p.evaluate(()=>{StrataDrafts.write=async()=>false});
+  await p.keyboard.press("Enter");await idle(p);
+  assert.equal(mock.state.requests.length,0);
+  assert.deepEqual(await p.evaluate(()=>[messages.length,$("input").value,attachments[0].text]),[0,"Preserve","still here"]);
+  assert.ok(await p.$("#draft-warning"));
+});
+htest("ownership: explicit fresh start survives toggling the saved list",async ({browser,mock})=>{
+  const p=await openPage(browser,mock,{seed:on()});
+  await ask(p,"Private");
+  await p.evaluate(()=>setChatList(false,true));
+  await p.click("#new-btn");
+  await p.evaluate(()=>setChatList(true,true));
+  await reopenDraft(p);
+  assert.deepEqual(await texts(p),[]);
+  await ask(p,"Fresh");
+  assert.deepEqual(requestTexts(mock),["u:Fresh"]);
+});
+htest("ownership: reversing a settings change keeps both same-name documents",async ({browser,mock})=>{
+  const a=await openPage(browser,mock,{seed:on()});
+  await ask(a,"Shared lesson");
+  const b=await freshTab(a.browserContext(),mock);
+  await fileDraft(b,"notes.txt","Original");await b.type("#input","Original tab");
+  await sleep(220);
+  await a.evaluate(()=>setChatList(false,true));
+  await reopenDraft(b);
+  await fileDraft(b,"notes.txt","Separate");await b.type("#input","Separate tab");
+  await b.waitForSelector("#other-drafts");
+  await b.click("#other-drafts");await b.waitForSelector("dialog .snapshot-primary");
+  await b.click("dialog .snapshot-primary");
+  await b.waitForFunction(()=>!chatsLoading && $("input").value==="Original tab",{timeout:5500});
+  assert.equal(await b.evaluate(()=>attachments[0].text),"Original");
+  const other=await b.evaluate(()=>chats.find(c=>c.id!==chatId && StrataDrafts.has("chat:"+c.id)).id);
+  await b.evaluate(id=>openChat(id),other);await readyDraft(b);
+  assert.deepEqual(await b.evaluate(()=>[$("input").value,attachments[0].text]),["Separate tab","Separate"]);
+  assert.equal(mock.state.requests.length,1);
+});
+htest("ownership: delete and Undo in a different tab preserve an edited draft",async ({browser,mock})=>{
+  const a=await openPage(browser,mock,{seed:on()});
+  await ask(a,"Original");
+  const b=await freshTab(a.browserContext(),mock);
+  await fileDraft(b,"same.txt","B only");await b.type("#input","One");await sleep(250);
+  await a.evaluate(()=>deleteChat(chat));
+  await a.evaluate(()=>[...document.querySelectorAll(".st-toast button")].find(b=>b.textContent==="Undo").click());
+  await a.waitForFunction(()=>messages[0]?.text==="Original");
+  await b.type("#input"," two");await sleep(250);
+  await reopenDraft(b);
+  assert.deepEqual(await b.evaluate(()=>[$("input").value,attachments[0]?.text]),["One two","B only"]);
+});
+htest("ownership: cold switching honors the last selected row", async ({browser,mock})=>{
+  const p=await openPage(browser,mock,{seed:on()});
+  for(let i=0;i<4;i++) {
+    if(i)await p.click("#sidebar-new");
+    await ask(p,"Chat "+i);
+    await p.type("#input","Draft "+i);
+  }
+  await reopenDraft(p);
+  await p.evaluate(()=>{
+    const read=StrataDrafts.read;
+    StrataDrafts.read=async key=>{await new Promise(r=>setTimeout(r,200));return read(key)};
+    for(const i of [1,0,2])openChat(chats.find(c=>c.messages[0]?.text==="Chat "+i).id);
+  });
+  await readyDraft(p);
+  assert.deepEqual(await p.evaluate(()=>[messages[0].text,$("input").value]),["Chat 2","Draft 2"]);
+});
+htest("ownership: an unrelated file never clears a rejected document",async ({browser,mock})=>{
+  const p=await openPage(browser,mock);
+  await p.type("#input","Review budget");
+  await p.evaluate(()=>addFiles([new File([new Uint8Array([0xfc])],"budget.csv",{type:"text/csv"})]));
+  await p.waitForSelector("#file-notice");
+  await fileDraft(p,"payroll.csv","Separate");
+  await reopenDraft(p);
+  await p.focus("#input");await p.keyboard.press("Enter");await sleep(150);
+  assert.ok(await p.$eval("#file-notice",e=>e.textContent.includes("budget.csv")));
+  assert.equal(mock.state.requests.length,0);
+});
+
+// One browser, separate state and request history for each case. Always
+// release contexts and listeners, including when a check throws.
 const browser = await launch();
-await run(async () => ({ browser, mock, close: async () => { await browser.close(); await mock.stop(); } }));
+try {
+  await run(async () => {
+    const mock = await startMock();
+    return { browser, mock, async close() {
+      try {
+        await Promise.all(browser.browserContexts().filter(c => c !== browser.defaultBrowserContext()).map(c => c.close()));
+      } finally { await mock.stop(); }
+    } };
+  });
+} finally { await browser.close(); }

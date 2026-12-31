@@ -23,8 +23,11 @@ What it does NOT do (each is a bug of the community engine's dialect, PR #10138,
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 
+LOGGER = logging.getLogger(__name__)
 _ARRAY_OPEN = re.compile(r"\[\s*\{")
 _ARRAY_WAIT = re.compile(r"\[\s+")
 THINK, THINK_END = "[THINK]", "[/THINK]"
@@ -37,6 +40,7 @@ WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.[/T
 WRAP_UP_SHORT = THINK_END
 
 _NAME_STOPS = (ARGS, CALLS, THINK, THINK_END)
+_BLOCK_TAGS = (CALLS, THINK, THINK_END)      # outside a string, each of them ends an open call
 
 
 def _partial_at(buf: str, tags) -> int:
@@ -60,8 +64,9 @@ def _earliest(buf: str, tags):
     return best, which
 
 
-def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
-    """`s` starts (after whitespace) with `open_ch`: the index just past its matching `close_ch` (strings and escapes respected), -1 while it is not closed yet, -2 when `s` does not start with it."""
+def _scan_balanced(s: str, open_ch: str) -> int:
+    """`s` starts (after whitespace) with `open_ch`: the index where the call ends, -1 while it is still open, -2 when `s` does not start with it.  It ends just past the closer that leaves
+    no bracket open (strings and escapes respected), or where the next call or thinking block starts."""
     i = 0
     while i < len(s) and s[i].isspace():
         i += 1
@@ -82,12 +87,46 @@ def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
         elif c == '"':
             in_str = True
         elif c in "{[":
+            if s.startswith(_BLOCK_TAGS, k):
+                return k
             depth += 1
         elif c in "}]":
             depth -= 1
             if depth == 0:
-                return k + 1 if c == close_ch else -2
+                return k + 1
     return -1
+
+
+def _read_args(raw: str, cut: bool, extra_brace: int | None = None) -> str | None:
+    """The arguments of a call that has ended, `raw` as the model wrote them (from the `{` on), as valid JSON; None when they are not.
+    Remove a stray brace identified by the scanner only when the resulting object parses.
+    A list left open at the end of its object can also be repaired, as in `{"items": ["a", "b"}`. The `]` can only belong before that `}`,
+    except when the list ends with a list (`[[1, 2]}` is [[1, 2]] or [[1], 2]).  A reply that was `cut` off is not repaired: `{"list": ["a"}` may have been going on as `{"list": ["a"}, "op": 1}`."""
+    if extra_brace is not None:
+        if cut:
+            return None
+        fixed = raw[:extra_brace] + raw[extra_brace + 1:]
+        try:
+            json.loads(fixed)
+        except (ValueError, RecursionError):
+            # A missing ] between nested objects can look like a stray }. Try the original input below.
+            pass
+        else:
+            LOGGER.warning("NemoChonk: removed an extra brace between array objects in the arguments of a tool call")
+            return fixed
+    raw = fixed = raw.strip()
+    while True:
+        try:
+            json.loads(fixed)
+        except (ValueError, RecursionError) as e:                    # RecursionError: a model in a loop, `[[[[[...`
+            at = getattr(e, "pos", -1)                               # json stops at the `}` when a list is still open there
+            if cut or fixed[at:at + 1] != "}" or fixed[:at].rstrip().endswith("]"):
+                return None
+            fixed = fixed[:at] + "]" + fixed[at:]
+        else:
+            if fixed != raw:
+                LOGGER.warning("NemoChonk: a list was still open at the end of its object in the arguments of a tool call; closed it")
+            return fixed
 
 
 def call_text(name: str, args_json: str) -> str:
@@ -122,19 +161,29 @@ def _incomplete_escape_tail(s: str) -> int:
 class NemochonkDialect:
     """Stateful: one per reply."""
 
-    def __init__(self, *, max_args_chars: int = MAX_ARGS_CHARS, stream_args: bool = False):
-        self.state = "text"          # text | think | name | args | args_stream | array
+    def __init__(self, *, max_args_chars: int = MAX_ARGS_CHARS, stream_args: bool = False, parse_tools: bool = True):
+        self.state = "text"          # text | think | name | args | args_object | array
         self.buf = ""
         self.name = ""
         self.calls = 0
+        self._cut = False            # the reply was cut off (max_tokens, cancel): the model did not end it
         self.max_args_chars = max_args_chars
         self.stream_args = stream_args
+        self.parse_tools = parse_tools
         self._call_text = ""         # what the open call has consumed so far, as written (returned as text when it turns out to be no call)
-        self._s_raw = ""             # streamed JSON object buffer (when stream_args=True)
-        self._s_depth = 0
+        self._s_raw = ""             # JSON object buffer
+        self._s_open: list[str] = []  # the brackets still open
+        self._s_mismatch = False     # a closer of the other kind came: nothing more is sent until the call has ended and _read_args has read it
         self._s_in_str = False
         self._s_esc = False
         self._s_sent = 0
+        self._s_extra_brace: int | None = None
+        self._opened_by_prefill = False
+
+    def open_thinking(self) -> None:
+        """Start inside `[THINK]` (prompt prefill) and absorb one redundant leading `[THINK]` token if emitted."""
+        self.state = "think"
+        self._opened_by_prefill = True
 
     # ------------------------------------------------------------------ the stream
     @property
@@ -143,6 +192,7 @@ class NemochonkDialect:
 
     def feed_channels(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
         self.buf += text
+        self._cut = final and reason not in (None, "stop")
         out: list[tuple[str, str]] = []
         while True:
             if not self._step(out, final):
@@ -178,7 +228,8 @@ class NemochonkDialect:
     def _step(self, out: list, final: bool) -> bool:
         s = self.state
         if s == "text":
-            i, tag = _earliest(self.buf, (THINK, CALLS))
+            search_tags = (THINK, CALLS) if self.parse_tools else (THINK,)
+            i, tag = _earliest(self.buf, search_tags)
             if tag is None:
                 stray = self.buf.find(THINK_END)
                 if stray >= 0:                                       # a stray [/THINK] outside a thinking block: dropped
@@ -186,7 +237,8 @@ class NemochonkDialect:
                         out.append(("content", self.buf[:stray]))
                     self.buf = self.buf[stray + len(THINK_END):]
                     return True
-                return self._hold_or_pass((THINK, CALLS, THINK_END), "content", out, final)
+                hold_tags = (THINK, CALLS, THINK_END) if self.parse_tools else (THINK, THINK_END)
+                return self._hold_or_pass(hold_tags, "content", out, final)
             stray = self.buf.find(THINK_END)
             if 0 <= stray < i:
                 out.append(("content", self.buf[:stray]))
@@ -201,6 +253,15 @@ class NemochonkDialect:
                 self.state, self.name, self._call_text = "name", "", CALLS
             return True
         if s == "think":
+            if self._opened_by_prefill:
+                if self.buf.startswith(THINK):
+                    self.buf = self.buf[len(THINK):]
+                    self._opened_by_prefill = False
+                    return True
+                if not final and self.buf and THINK.startswith(self.buf):
+                    return False
+                if self.buf:
+                    self._opened_by_prefill = False
             i = self.buf.find(THINK_END)
             if i < 0:
                 return self._hold_or_pass((THINK_END,), "reasoning", out, final)
@@ -213,8 +274,8 @@ class NemochonkDialect:
             return self._step_name(out, final)
         if s == "args":
             return self._step_args(out, final)
-        if s == "args_stream":
-            return self._step_args_stream(out, final)
+        if s == "args_object":
+            return self._step_args_object(out, final)
         if s == "array":
             return self._step_array(out, final)
         return False
@@ -270,29 +331,25 @@ class NemochonkDialect:
         return True
 
     def _reset_stream(self) -> None:
-        self._s_raw, self._s_depth, self._s_in_str, self._s_esc, self._s_sent = "", 0, False, False, 0
+        self._s_raw, self._s_open, self._s_mismatch, self._s_in_str, self._s_esc, self._s_sent = "", [], False, False, False, 0
+        self._s_extra_brace = None
 
     def _step_args(self, out: list, final: bool) -> bool:
-        if self.stream_args:
-            ws = 0
-            while ws < len(self.buf) and self.buf[ws].isspace():
-                ws += 1
-            if ws < len(self.buf) and self.buf[ws] == "{":
-                j = ws + 1
-                while j < len(self.buf) and self.buf[j].isspace():
-                    j += 1
-                if j >= len(self.buf):
-                    if not final:
-                        return False
-                elif self.buf[j] == '"':
-                    # #10532: `[ARGS]{"...` begins a non-empty JSON object: announce the call and stream its JSON arguments incrementally.
-                    self._call_text += self.buf[:ws]
-                    self.buf = self.buf[ws:]
-                    self._reset_stream()
-                    self.state = "args_stream"
+        stripped = self.buf.lstrip()
+        if stripped.startswith("{"):
+            first_member = stripped[1:].lstrip()
+            if not first_member and not final and len(self.buf) <= self.max_args_chars:
+                return False
+            if first_member.startswith('"'):
+                self._call_text += self.buf[:len(self.buf) - len(stripped)]
+                self.buf = stripped
+                self._reset_stream()
+                self.state = "args_object"
+                if self.stream_args:
+                    # #10532: announce a non-empty object and send its arguments incrementally.
                     out.append(("call_open", self.name.strip()))
-                    return True
-        end = _scan_balanced(self.buf, "{", "}")
+                return True
+        end = _scan_balanced(self.buf, "{")
         if end == -2:                                                # not a JSON object
             stripped = self.buf.lstrip()
             nxt, tag = _earliest(stripped, (CALLS, THINK, THINK_END))
@@ -320,26 +377,23 @@ class NemochonkDialect:
                 self.buf = ""
                 self._abort(out)
                 return False
-            if final:                                                # the reply ended inside the arguments: text, never run
-                self._call_text += self.buf
-                self.buf = ""
-                self._abort(out)
-            return False
-        raw, self.buf = self.buf[:end].strip(), self.buf[end:]
-        try:
-            ok = isinstance(json.loads(raw), dict)
-        except ValueError:
-            ok = False
-        if not ok:
+            if not final:
+                return False
+            end = len(self.buf)                                      # the reply ended inside the arguments
+        raw, self.buf = self.buf[:end], self.buf[end:]
+        args = _read_args(raw, self._cut)
+        if args is None:
             self._call_text += raw
             self._abort(out)
             return True
-        self._emit(out, raw)
+        self._emit(out, args)
         return True
 
-    def _step_args_stream(self, out: list, final: bool) -> bool:
-        buf = self.buf
-        for k, c in enumerate(buf):
+    def _step_args_object(self, out: list, final: bool) -> bool:
+        buf, ended = self.buf, final
+        hold = -1 if final else _partial_at(buf, _BLOCK_TAGS)
+        end = len(buf) if hold < 0 else hold
+        for k, c in enumerate(buf[:end]):
             if self._s_in_str:
                 if self._s_esc:
                     self._s_esc = False
@@ -350,37 +404,52 @@ class NemochonkDialect:
             elif c == '"':
                 self._s_in_str = True
             elif c in "{[":
-                self._s_depth += 1
+                if buf.startswith(_BLOCK_TAGS, k):                   # the next call or thinking block: this call never closed
+                    end, ended = k, True
+                    break
+                self._s_open.append(c)
             elif c in "}]":
-                self._s_depth -= 1
-                if self._s_depth == 0:
-                    self._s_raw += buf[:k + 1]
-                    self.buf = buf[k + 1:]
-                    raw = self._s_raw
-                    ok = False
-                    if c == "}":
-                        try:
-                            ok = isinstance(json.loads(raw), dict)
-                        except ValueError:
-                            ok = False
-                    name = self.name.strip()
-                    if ok:
-                        tail = raw[self._s_sent:]
-                        if tail:
-                            out.append(("call_args", tail))
-                        out.append(("call_done", (name, raw)))
-                        self.calls += 1
-                    else:
-                        out.append(("call_abort", self._call_text + raw))
-                    self._reset_stream()
-                    self.state, self.name, self._call_text = "text", "", ""
-                    return True
-        self._s_raw += buf
-        self.buf = ""
-        if len(self._s_raw) > self.max_args_chars or final:
-            out.append(("call_abort", self._call_text + self._s_raw))
+                if (c == "}" and self._s_open[-1] == "[" and not self._s_mismatch
+                        and (buf[:k].rstrip() or self._s_raw.rstrip()).endswith("}")):
+                    # A second brace after an array object can also mean a missing ']'.
+                    # Wait for a comma and the start of another object before removing it.
+                    # Bound the lookahead across chunks of whitespace.
+                    lookahead = buf[k + 1:k + 2 + MAX_GAP_CHARS]
+                    tail = lookahead.lstrip()
+                    if tail.startswith(","):
+                        tail = tail[1:].lstrip()
+                        if tail.startswith("{"):
+                            self._s_extra_brace = len(self._s_raw) + k
+                            self._s_mismatch = True
+                            continue
+                    if not tail and not final and len(lookahead) <= MAX_GAP_CHARS:
+                        end, ended = k, False
+                        break
+                if self._s_open.pop() + c not in ("{}", "[]"):
+                    self._s_mismatch = True
+                if not self._s_open:
+                    end, ended = k + 1, True
+                    break
+        self._s_raw += buf[:end]
+        self.buf = buf[end:]
+        if ended or len(self._s_raw) > self.max_args_chars:
+            args = _read_args(self._s_raw, self._cut, self._s_extra_brace) if ended else None
+            if args is None:
+                if self.stream_args:
+                    out.append(("call_abort", self._call_text + self._s_raw))
+                else:
+                    self._call_text += self._s_raw
+                    self._abort(out)
+            elif not self.stream_args:
+                self._emit(out, args)
+            else:
+                out.append(("call_args", args[self._s_sent:]))
+                out.append(("call_done", (self.name.strip(), args)))
+                self.calls += 1
             self._reset_stream()
             self.state, self.name, self._call_text = "text", "", ""
+            return True
+        if not self.stream_args or self._s_mismatch:
             return False
         hold = _incomplete_escape_tail(self._s_raw) if self._s_in_str else 0
         safe_end = len(self._s_raw) - hold
@@ -395,7 +464,7 @@ class NemochonkDialect:
         self.state, self.name, self._call_text = "text", "", ""
 
     def _step_array(self, out: list, final: bool) -> bool:
-        end = _scan_balanced(self.buf, "[", "]")
+        end = _scan_balanced(self.buf, "[")
         if end == -2 or (end == -1 and final):
             self._call_text += self.buf
             self.buf = ""
@@ -514,6 +583,9 @@ def effort_of(kwargs: dict | None) -> str | None:
 #: the answer or the call (the integration pack's guide, 04 section 2.2).  NOT yet checked against the real model: the first real chat decides (set False for the template alone).
 NONE_PREFILL = True
 
+#: STRATA_NEMOCHONK_THINK_FIRST=1 ends the prompt with [THINK]: on a long one the model often answers without thinking, and is wrong more often.  Off by default.
+THINK_FIRST = os.environ.get("STRATA_NEMOCHONK_THINK_FIRST", "").strip().lower() in ("1", "true", "yes", "on")
+
 
 def finish_prompt(text: str, messages, kwargs: dict, add_generation_prompt: bool = True) -> str:
     """The rendered prompt, plus the empty thinking block when the reasoning is none and the reply is next (the last message is not an assistant's).  A LAST assistant message that makes no
@@ -524,6 +596,10 @@ def finish_prompt(text: str, messages, kwargs: dict, add_generation_prompt: bool
     if (NONE_PREFILL and add_generation_prompt and kwargs.get("reasoning_effort") is None
             and messages and isinstance(messages[-1], dict) and messages[-1].get("role") != "assistant"):
         return text + THINK + THINK_END
+    if (THINK_FIRST and add_generation_prompt and last is not None
+            and last.get("role") != "assistant" and kwargs.get("reasoning_effort") is not None
+            and not text.endswith(THINK)):
+        return text + THINK
     return text
 
 
@@ -577,13 +653,35 @@ _TOOL_NEW = ("    {%- elif msg[\"role\"] == \"tool\" -%}\n"
              "            {{- msg[\"content\"] | tojson -}}\n"
              "        {%- endif -%}\n"
              "        {{- \"[/TOOL_RESULTS]\" -}}")
+_SYSTEM_BODY_OLD = ('    {%- if msg["role"] == "system" -%}\n'
+                    '    {%- elif msg["role"] == "user" -%}')
+_SYSTEM_BODY_NEW = ('    {%- if msg["role"] == "system" -%}\n'
+                    '        {%- if msg.get("added_tools") -%}\n'
+                    '            {{- "[AVAILABLE_TOOLS]" + (msg["added_tools"] | tojson) + "[/AVAILABLE_TOOLS]" -}}\n'
+                    '        {%- endif -%}\n'
+                    '    {%- elif msg["role"] == "user" -%}')
+_USER_START_OLD = ('    {%- elif msg["role"] == "user" -%}\n'
+                   '        {{- "[INST]" -}}')
+_USER_START_NEW = ('    {%- elif msg["role"] == "user" -%}\n'
+                   '        {%- if msg.get("added_tools") -%}\n'
+                   '            {{- "[AVAILABLE_TOOLS]" + (msg["added_tools"] | tojson) + "[/AVAILABLE_TOOLS]" -}}\n'
+                   '        {%- endif -%}\n'
+                   '        {{- "[INST]" -}}')
+_TOOL_START_OLD = ('    {%- elif msg["role"] == "tool" -%}\n'
+                   '        {{- "[TOOL_RESULTS]" -}}')
+_TOOL_START_NEW = ('    {%- elif msg["role"] == "tool" -%}\n'
+                   '        {%- if msg.get("added_tools") -%}\n'
+                   '            {{- "[AVAILABLE_TOOLS]" + (msg["added_tools"] | tojson) + "[/AVAILABLE_TOOLS]" -}}\n'
+                   '        {%- endif -%}\n'
+                   '        {{- "[TOOL_RESULTS]" -}}')
 #: what `response_format: {"type": "json_object"}` puts in the settings (mistral_common's own constant)
 JSON_OBJECT_SCHEMA = {"anyOf": [{"type": "object"}, {"type": "array"}]}
 
 
 def pinned_template(source: str) -> str | None:
-    """The pack's template extended to accept `model_settings` and render `[IMG]` placeholders for images inside tool
-    results (#10650), or None when `source` is not the pinned template. Text-only tool results render unchanged."""
+    """The pack's template extended to accept `model_settings`, render `[IMG]` placeholders for images inside tool
+    results (#10650), and emit inline `[AVAILABLE_TOOLS]` for mid-conversation `added_tools` (Option B lazy tool loading:
+    zero prefix cache break), or None when `source` is not the pinned template."""
     import hashlib
     text = str(source or "").replace("\r\n", "\n")
     if hashlib.sha256(text.encode("utf-8")).hexdigest() != PINNED_TEMPLATE_SHA256 or text.count(_SETTINGS_OLD) != 1:
@@ -591,6 +689,8 @@ def pinned_template(source: str) -> str | None:
     out = text.replace(_SETTINGS_OLD, _SETTINGS_NEW)
     if out.count(_TOOL_OLD) == 1:
         out = out.replace(_TOOL_OLD, _TOOL_NEW)
+    if out.count(_SYSTEM_BODY_OLD) == 1 and out.count(_USER_START_OLD) == 1 and out.count(_TOOL_START_OLD) == 1:
+        out = out.replace(_SYSTEM_BODY_OLD, _SYSTEM_BODY_NEW).replace(_USER_START_OLD, _USER_START_NEW).replace(_TOOL_START_OLD, _TOOL_START_NEW)
     return out
 
 
@@ -628,8 +728,10 @@ def _parts_of(content) -> list[dict]:
 def _merge_users(run: list[dict]) -> dict:
     """Consecutive user messages are ONE `[INST]..[/INST]` turn in mistral_common's Tekken v15: their texts are joined with a blank line, a message with no text adds nothing, and a picture ends the
     text run (A [IMG] then B is A[IMG]B, not A[IMG]\\n\\nB).  The text blocks of one message follow each other as they are."""
-    parts, had_text = [], False
+    parts, had_text, added = [], False, []
     for m in run:
+        if m.get("added_tools"):
+            added.extend(m["added_tools"])
         first_text = True
         for p in _parts_of(m.get("content")):
             if p.get("type") in _TEXT_TYPES:
@@ -643,7 +745,10 @@ def _merge_users(run: list[dict]) -> dict:
             else:
                 parts.append(p)
                 had_text = False
-    return {**run[0], "content": parts}
+    out = {**run[0], "content": parts}
+    if added:
+        out["added_tools"] = added
+    return out
 
 
 def _merge_assistants(run: list[dict]) -> dict:
@@ -739,9 +844,51 @@ def canonicalize_calls(messages):
     return out if changed else messages
 
 
+def _rewrite_added_tools(messages):
+    """For NemoChonk lazy tool loading (Option B): replace Qwen's `<tools>...</tools>` wrappers in messages carrying `added_tools`
+    with clean confirmation text (or empty for system `tool_addition` so the hoisted `[SYSTEM_PROMPT]` never changes), and canonicalize
+    `added_tools` into mistral_common's wrapped form so the template emits real `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]` tokens in place."""
+    if not isinstance(messages, list):
+        return messages
+    out, changed = [], False
+    for m in messages:
+        added = m.get("added_tools") if isinstance(m, dict) else None
+        if not added:
+            out.append(m)
+            continue
+        changed = True
+        repls = []
+        for t in added:
+            if not isinstance(t, dict):
+                continue
+            name = (t.get("function") or t).get("name", "")
+            raw = "<tools>\n" + json.dumps(t, ensure_ascii=False) + "\n</tools>"
+            rep = "" if m.get("role") == "system" else (f"Loaded tool: {name}." if name else "")
+            repls.append((raw, rep))
+        content = m.get("content")
+        if isinstance(content, str):
+            for raw, rep in repls:
+                content = content.replace(raw, rep)
+        elif isinstance(content, list):
+            new_parts = []
+            for p in content:
+                if isinstance(p, dict) and p.get("type") in _TEXT_TYPES and isinstance(p.get("text"), str):
+                    txt = p["text"]
+                    for raw, rep in repls:
+                        txt = txt.replace(raw, rep)
+                    if txt or m.get("role") != "system":
+                        new_parts.append({**p, "text": txt})
+                else:
+                    new_parts.append(p)
+            content = new_parts
+        out.append({**m, "content": content, "added_tools": canonical_tools(added)})
+    return out if changed else messages
+
+
 def prepare_messages(messages):
-    """What the pinned template is given: consecutive turns merged (merge_turns), call arguments in mistral_common's form (canonicalize_calls)."""
-    return canonicalize_calls(merge_turns(messages))
+    """What the pinned template is given: consecutive turns merged (merge_turns), call arguments in mistral_common's form (canonicalize_calls),
+    and mid-conversation lazy tools converted from Qwen `<tools>` text to wrapped `added_tools`."""
+    return _rewrite_added_tools(canonicalize_calls(merge_turns(messages)))
 
 
 def settings_json(effort: str | None, json_schema) -> str | None:

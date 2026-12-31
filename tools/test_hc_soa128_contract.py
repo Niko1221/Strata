@@ -103,11 +103,12 @@ class TestHcSoa128Contract(unittest.TestCase):
         self.assertEqual(audit_hc_soa128_sources(fused_src, parity_src), [])
 
     def test_fast_kernel_locks_only_on_cuda_13_2_and_newer(self) -> None:
-        # int-0232: the lock moved the default greedy output on CUDA 13.0 (the release toolkit); 13.2+ keeps the drift fix, 13.0 / 12.9 / HIP
-        # keep the released order
+        # int-0232 / A6 (#11591): Qwen4 (STRATA_Q4_OPT) locks across all CUDA toolkits for 100% draft parity;
+        # non-Qwen4 models keep the lock on CUDA 13.2+ only, and HIP keeps the released order.
         src = FUSED_GR.read_text(encoding="utf-8")
         gate = src.split("#define STRATA_GR_FAST_SSP_LOCKED 1", 1)[0].rsplit("#if", 1)[1]
         self.assertIn("__CUDACC_VER_MINOR__ >= 2", gate)
+        self.assertIn("defined(STRATA_Q4_OPT)", gate)
         self.assertIn("!defined(__HIPCC__)", gate)
         body = extract_function_body(src, "gr_down_q8_fast_kernel")
         self.assertEqual(body.count("#if STRATA_GR_FAST_SSP_LOCKED"), 2)

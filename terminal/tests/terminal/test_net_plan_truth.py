@@ -78,6 +78,31 @@ class PlanUsesTheGivenDataDir(Base):
         self.assertTrue(plan["text"].startswith(f"About {plan['gb']:.1f} GB to download into {new}: the model ("), plan["text"])
         self.assertIn(f"The copy in {other} is not used with this --data-dir.", plan["text"])
 
+    def test_loose_qwen4_weights_do_not_satisfy_an_explicit_data_dir(self):
+        from strata_control import discovery, qwen4_family
+
+        source = self.base / "weights-on-another-drive"
+        source.mkdir()
+        model = source / qwen4_family.build_file("Compact")
+        ple = source / qwen4_family.ple_file("Q8")
+        for weight in (model, ple):
+            weight.write_bytes(b"fixture")
+        cfg = {"arch": "qwen4exp_q4_lite", "args": ["--model", str(model), "--ple-gguf", str(ple)]}
+        path = self.base / "strata-qwen4-35b-a3b-compact.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        data = self.base / "new"
+        self.assertIsNone(discovery.footprint(cfg, path).data_dir)
+        runner = Runner(S.LaunchSettings(family=qwen4_family.FAMILY, model="Compact", vision="off",
+                                         mtp="off", drafting="off", context=32768, data_dir=str(data)),
+                        catalog=catalog(HW_12, root=self.base))
+
+        self.assertEqual(runner.installed_state()[0], path)
+        self.assertFalse(runner.installed_serves_request(path))
+        plan = runner.download_plan()
+        self.assertGreater(plan["gb"], 0)
+        self.assertIn(f"to download into {data}", plan["text"])
+        self.assertIn(f"The copy in {source} is not used with this --data-dir.", plan["text"])
+
     def test_a_copy_in_the_remembered_folder_is_what_setup_reuses(self):
         remembered, new = self.base / "remembered", self.base / "new"
         cfg = self.installed_in(remembered)

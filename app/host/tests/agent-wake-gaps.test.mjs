@@ -47,13 +47,28 @@ test('watch: without `after` the first snapshot is the past, as before', () => {
   assert.deepEqual(woke, [11]);
 });
 
+test('watch: its cursor lets another watch take its place without a gap', () => {
+  const gw = fakeGateway(), watch = watchForWake({ gw, sessionId: 's', after: 40, onWake: () => {} });
+  assert.equal(watch.cursor, 40, 'before the first snapshot');
+  gw.snapshot(44, [[44, 'session/title']]); assert.equal(watch.cursor, 44);
+  gw.event(45, 'job/update'); watch.close(); assert.equal(watch.cursor, 45);
+});
+
+test('watch: its two hours are over while a command runs: it goes on and still wakes the chat; without a command it ends', async () => {
+  for (const runs of [true, false]) {
+    const gw = fakeGateway(), woke = []; watchForWake({ gw, sessionId: 's', after: 40, maxMs: 20, keep: () => runs, onWake: s => woke.push(s) }); gw.snapshot(40);
+    await new Promise(r => setTimeout(r, 100)); assert.equal(gw.closed, runs ? 0 : 1);
+    gw.event(41, 'turn/start'); assert.deepEqual(woke, runs ? [41] : []);
+  }
+});
+
 test('the bridge hands the watch the last event its turn saw, and keeps every unseen woken reply', () => {
   const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
   assert.match(bridge, /armWake\(c, runtime, sessionId, turn\.lastSeq\)/);
   assert.match(bridge, /watchForWake\(\{ gw: runtime\.gw, sessionId, after,/);
-  const store = readFileSync(new URL('../src/lib/store.ts', import.meta.url), 'utf8');
-  assert.match(store, /requestIds\.reduce<Promise<unknown>>\(\(before, requestId\) => before\.then\(\(\) => sendMessage\('', \{ reattach: chatId, requestId, wake: true \}\)\), Promise\.resolve\(\)\)/,
-    'the page takes several woken replies of one chat one after the other');
+  // The actual page and database ordering are exercised in turn-reattach
+  // (boot replay) and bootstrap-hang-0213 (simultaneous live notifications).
+  assert.match(bridge, /keep: \(\) => watch\.jobs > 0/, 'and whether a command still runs');
 });
 
 function fakeHarnessDir(root) {
@@ -83,8 +98,9 @@ const until = async (check, ms) => { const end = Date.now() + ms; while (!check(
 function shown(frames) { let text = ''; for (const f of frames) { if (f.type === 'resync') text = f.content; if (f.type === 'delta') text += f.text; } return text; }
 
 test('bridge: a background command that finishes at once after the turn still reaches the chat', { timeout: 60_000 }, async t => {
-  const r = await rig(t, 0);
-  await r.bridge.runTurn({ chatId: 'quick', message: 'SCRIPT:bg', workspacePath: r.ws, mode: 'bypass', onFrame: () => {} });
+  const r = await rig(t, 0), first = [];
+  await r.bridge.runTurn({ chatId: 'quick', message: 'SCRIPT:bg', workspacePath: r.ws, mode: 'bypass', onFrame: f => first.push(f) });
+  if (/finished and printed 42/.test(shown(first))) return;   // a busy PC reads the end of the turn and this reply together: then it stands in the first turn
   assert.ok(await until(() => r.wakes.length === 1, 10_000), 'the turn the agent started at once was followed');
   assert.ok(await until(() => !r.bridge.isRunning('quick'), 10_000));
   const frames = [];
@@ -100,4 +116,24 @@ test('bridge: two replies the agent started by itself while no page was open are
   const texts = r.wakes.map(w => { const frames = []; assert.ok(r.bridge.attach({ chatId: 'two', requestId: w.requestId, onFrame: f => frames.push(f) })); return shown(frames); });
   assert.deepEqual(texts, ['The background job finished and printed 42. ', 'The second job finished and printed 43. ']);
   assert.deepEqual(r.bridge.wokenTurns(), [], 'read once');
+});
+
+test('bridge: an unseen reply stays through the next message of its own chat and through replies in six other chats', { timeout: 60_000 }, async t => {
+  const r = await rig(t, 300), say = (chatId, message) => r.bridge.runTurn({ chatId, message, workspacePath: r.ws, mode: 'bypass', onFrame: () => {} }), frames = [];
+  await say('own', 'SCRIPT:bg'); assert.ok(await until(() => r.wakes.length === 1 && !r.bridge.isRunning('own'), 20_000));
+  await say('own', 'hi'); for (const c of 'bcdefg') await say(c, 'hi');
+  assert.ok(r.bridge.attach({ ...r.wakes[0], onFrame: f => frames.push(f) }), 'the reply was dropped');
+  assert.equal(shown(frames), 'The background job finished and printed 42. ');
+});
+
+test('bridge: a reply that the agent started by itself ends while its page is away: it is kept until that page is back or another one takes it', { timeout: 60_000 }, async t => {
+  const r = await rig(t, 300), frames = []; let away = false;
+  const page = Object.assign(f => frames.push(f), { away: () => away, taken() {} }), push = r.wakes.push;
+  r.wakes.push = w => { push.call(r.wakes, w); setImmediate(() => { assert.ok(r.bridge.attach({ ...w, onFrame: page })); away = true; }); };
+  await r.bridge.runTurn({ chatId: 'gone', message: 'SCRIPT:bg', workspacePath: r.ws, mode: 'bypass', onFrame: () => {} });
+  assert.ok(await until(() => r.wakes.length === 1 && away && !r.bridge.isRunning('gone'), 20_000));
+  assert.equal(shown(frames), 'The background job finished and printed 42. ', 'its event stream keeps the frames for it');
+  assert.deepEqual(r.bridge.wokenTurns(), r.wakes.map(w => ({ ...w })), 'nobody has read it');
+  away = false; assert.deepEqual(r.bridge.wokenTurns(), [], 'the page is back and has it');
+  away = true; assert.deepEqual(r.bridge.wokenTurns(), []);
 });

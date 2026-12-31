@@ -22,10 +22,18 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
     50-byte IQ1_S block maps to one 56-byte IQ1_M block that repeats its scale and sign (iq1s_to_iq1m).  Without the
     flag every tensor is copied as before, and the tool prints a one-line note when it copied routed IQ1_S experts.
 
-    python tools/qwen4_split_gguf.py --gguf model-00001-of-00002.gguf --out model-trunk40.gguf
+  * trailing singleton dims are trimmed on write: some community converters (the Agentic387 fine-tune) store
+    every copied tensor as n_dims 4 with trailing 1s; the engine's loaders ask for the official shapes
+    (token_embd.weight is checked to be exactly 2-D), and a trailing 1 adds no bytes, so the output is the
+    same data with the shapes trimmed.
 
-The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
-`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.
+    python tools/qwen4_split_gguf.py --gguf model-00001-of-00003.gguf --out model-trunk40.gguf
+
+When the input is a numbered first shard, the tool reads every sibling shard needed to complete the model.  The output is a normal
+single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted); `--ple-gguf` continues to point at the
+file holding the PLE table (shard 2 for the published split files, shard 1 for a single-file bundle).  It is written as
+`<out>.part` and renamed to `<out>` once whole, so a run stopped part way never leaves a short file under the name
+setup reuses.
 """
 from __future__ import annotations
 import sys
@@ -35,6 +43,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
@@ -126,6 +135,61 @@ def iq1s_tensor_to_iq1m(data: np.ndarray, chunk_blocks: int = 1 << 16) -> np.nda
     return out.reshape(*data.shape[:-1], data.shape[-1] // IQ1_S_BYTES * IQ1_M_BYTES)
 
 
+def trimmed(data: np.ndarray, dims, tensor_type) -> np.ndarray:
+    """`data` reshaped without the file's trailing singleton dims - the same bytes.
+
+    A community converter (the Agentic387 fine-tune) wrote n_dims 4 with trailing 1s on every copied tensor.
+    The engine's loaders ask for the official shapes - native_head.cpp's token_embd check is exactly two dims -
+    so the writer is handed the trimmed shape.  Quantized and BF16 tensors reach the writer as byte-shape views
+    (strata_gguf's reader), so the trimmed dims map through quant_shape_to_byte_shape first; a trailing 1 adds
+    no bytes, and the byte-count check below proves the reshape cannot move one.
+    """
+    dims = [int(d) for d in dims]
+    keep = len(dims)
+    while keep > 1 and dims[keep - 1] == 1:
+        keep -= 1
+    if keep == len(dims):
+        return data
+    shape = tuple(reversed(dims[:keep]))
+    if data.dtype == np.uint8:
+        shape = tuple(gguf.quant_shape_to_byte_shape(shape, tensor_type))
+    if data.nbytes != int(np.prod(shape)) * data.dtype.itemsize:
+        raise ValueError("trimming changed the byte count - is this really a trailing-singleton file?")
+    return data.reshape(shape)
+
+
+def _split_paths(src: Path) -> list[Path]:
+    """The sibling paths of a numbered first shard, or just `src` for an ordinary file."""
+    m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", src.name)
+    if not m:
+        return [src]
+    total = int(m.group(2))
+    if total < 2:
+        return [src]
+    prefix = src.name[:m.start()]
+    return [src.with_name(f"{prefix}-{i:05d}-of-{total:05d}.gguf") for i in range(1, total + 1)]
+
+
+def _field(reader, key: str, default=None):
+    field = reader.fields.get(key)
+    return field.contents() if field is not None else default
+
+
+def _check_split(readers) -> str | None:
+    """Check the split keys before combining tensors from sibling files."""
+    if len(readers) < 2:
+        return None
+    count = len(readers)
+    total = _field(readers[0], "split.tensors.count")
+    for index, reader in enumerate(readers):
+        if (_field(reader, "split.count") != count or _field(reader, "split.no") != index
+                or (total is not None and _field(reader, "split.tensors.count") != total)):
+            return f"split shard {index + 1} does not declare split.count={count}, split.no={index} and a consistent tensor count"
+    if total is not None and sum(len(reader.tensors) for reader in readers) != total:
+        return f"the {count} shards do not contain split.tensors.count={total} tensors"
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
@@ -134,6 +198,10 @@ def main() -> int:
                     help="write IQ1_S routed-expert tensors as IQ1_M with the same values (for engine builds without IQ1_S expert kernels)")
     a = ap.parse_args()
     src = Path(a.gguf)
+    paths = _split_paths(src)
+    if len(paths) > 1 and paths[0] != src:
+        print("choose shard 1 of the model; its name finds the other shards")
+        return 1
     r = gguf.GGUFReader(str(src))
     meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
     arch = meta.get("general.architecture")
@@ -146,10 +214,75 @@ def main() -> int:
     trunk = block_count - n_mtp
     if n_mtp <= 0:
         print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
+
+    split_count = int(meta.get("split.count") or 0)
+    declared = meta.get("split.tensors.count")
+    first_names = {t.name for t in r.tensors}
+    first_layers = {int(m.group(1)) for name in first_names if (m := re.match(r"^blk\.(\d+)\.", name))}
+    first_missing = [i for i in range(trunk) if i not in first_layers] if trunk >= 4 else []
+    # Deduplicated 2-shard Qwen4 GGUF catalog builds hold all trunk+MTP+core tensors in shard 1 and
+    # ONLY the shared per_layer_token_embd.weight in shard 2 (stored under a canonical shard-2 name
+    # and skipped by this tool anyway). Only require sibling shards when trunk/core tensors are missing
+    # or shard 2+ holds more than that single skipped PLE tensor (#12639 follow-up).
+    ple_only_in_shard2 = (
+        split_count == 2
+        and not first_missing
+        and "per_layer_token_embd.weight" not in first_names
+        and declared is not None
+        and int(declared) == len(r.tensors) + 1
+        and (
+            trunk < 4
+            or (
+                {"token_embd.weight", "output.weight"} <= first_names
+                and bool({"output_norm.weight", "output_hc_norm.weight"} & first_names)
+            )
+        )
+    )
+    need_siblings = split_count > 1 and not ple_only_in_shard2 and bool(
+        first_missing or (declared is not None and int(declared) > len(r.tensors)))
+    readers = [r]
+    if need_siblings:
+        missing = [path for path in paths[1:] if not path.is_file()]
+        if len(paths) == 1 or missing:
+            print("this file has %d parts, join them first (missing %s)"
+                  % (split_count or len(paths), ", ".join(path.name for path in (missing or paths[1:])) or "siblings"))
+            return 1
+        try:
+            readers.extend(gguf.GGUFReader(str(path)) for path in paths[1:])
+        except (OSError, ValueError) as exc:
+            print("could not read model shards: %s" % exc)
+            return 1
+        tensors = [t for reader in readers for t in reader.tensors]
+        problem = _check_split(readers)
+        if problem:
+            print(problem)
+            return 1
+        seen = set()
+        for tensor in tensors:
+            if tensor.name in seen:
+                print("%s: duplicate tensor %s" % (src.name, tensor.name))
+                return 1
+            seen.add(tensor.name)
+    else:
+        tensors = r.tensors
+
+    # #8110: refuse a partial multi-part split shard whose trunk layers were cut across multiple files
+    if trunk >= 4:
+        seen_layers = {int(m.group(1)) for t in tensors if (m := re.match(r"^blk\.(\d+)\.", t.name))}
+        missing_layers = [i for i in range(trunk) if i not in seen_layers]
+        if missing_layers:
+            if split_count > 1:
+                print("this file has %d parts, join them first (missing trunk layers %s)"
+                      % (split_count, ", ".join(str(x) for x in missing_layers[:6])))
+            else:
+                print("incomplete model file: missing trunk layers %s"
+                      % (", ".join(str(x) for x in missing_layers[:6]),))
+            return 1
     splits = merged_splits(meta)
     drop_prefix = "blk.%d." % trunk
 
-    w = gguf.GGUFWriter(a.out, arch="qwen4exp")
+    staged = a.out + ".part"
+    w = gguf.GGUFWriter(staged, arch="qwen4exp")
     w.data_alignment = r.alignment
     written = transcoded = kept_iq1s = 0
     for key, f in r.fields.items():
@@ -168,7 +301,7 @@ def main() -> int:
             val = list(val)[:trunk]
         w.add_key_value(key, val, vtype, subtype)
 
-    for t in r.tensors:
+    for t in tensors:
         if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
             continue
         data = t.data
@@ -195,15 +328,19 @@ def main() -> int:
                 kept_iq1s += 1
             elif t.tensor_type == gguf.GGMLQuantizationType.IQ1_S and a.iq1s_as_iq1m:
                 print("%s: IQ1_S, copied unchanged (not a routed-expert tensor)" % t.name)
-            w.add_tensor(t.name, data, raw_dtype=t.tensor_type)
+            w.add_tensor(t.name, trimmed(data, t.shape, t.tensor_type), raw_dtype=t.tensor_type)
             written += 1
         if written % 64 == 0:
             print("%d tensors" % written, flush=True)
 
     w.write_header_to_file()
     w.write_kv_data_to_file()
-    w.write_tensors_to_file()
+    try:
+        w.write_tensors_to_file(progress=True)
+    except TypeError:
+        w.write_tensors_to_file()
     w.close()
+    os.replace(staged, a.out)
     print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits%s"
           % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values()),
              ", %d IQ1_S -> IQ1_M" % transcoded if a.iq1s_as_iq1m else ""))

@@ -123,7 +123,8 @@ inline int read_cgroup_cpu_quota() {
     return 0;
 }
 
-inline int detect_physical_cores() {
+inline std::vector<int> detect_physical_core_cpus() {
+    std::vector<int> out;
 #if defined(_WIN32)
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
@@ -133,21 +134,35 @@ inline int detect_physical_cores() {
                 RelationProcessorCore,
                 reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
                 &len)) {
-            int phys = 0;
             DWORD off = 0;
             while (off < len) {
                 auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-                if (info->Relationship == RelationProcessorCore) ++phys;
+                if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount > 0) {
+                    const GROUP_AFFINITY& ga = info->Processor.GroupMask[0];
+                    if (ga.Group == 0 && ga.Mask != 0) {
+                        int bit = 0;
+                        KAFFINITY m = ga.Mask;
+                        while ((m & KAFFINITY{1}) == 0 && bit < 64) {
+                            m >>= 1;
+                            ++bit;
+                        }
+                        if (bit < 64) out.push_back(bit);
+                    }
+                }
                 if (info->Size == 0) break;
                 off += info->Size;
             }
-            if (phys > 0) return phys;
         }
     }
 #elif defined(__linux__)
-    // Count unique (physical_package_id, core_id) pairs under /sys/devices/system/cpu/cpu*/topology.
-    std::vector<std::pair<int, int>> cores;
+    // Pick the first online logical CPU for each distinct (physical_package_id, core_id) pair
+    // so SMT/Hyper-Threading siblings never collide on the same physical core (#11340).
+    std::vector<std::pair<int, int>> seen;
     for (int cpu = 0; cpu < 1024; ++cpu) {
+        std::string online_path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/online";
+        std::ifstream fon(online_path);
+        int is_on = 1;
+        if (fon && (fon >> is_on) && is_on == 0) continue;
         std::string pkg_path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
                                "/topology/physical_package_id";
         std::string core_path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
@@ -158,13 +173,19 @@ inline int detect_physical_cores() {
         int pkg = 0, cid = 0;
         if ((fpkg >> pkg) && (fcore >> cid)) {
             auto key = std::make_pair(pkg, cid);
-            if (std::find(cores.begin(), cores.end(), key) == cores.end()) {
-                cores.push_back(key);
+            if (std::find(seen.begin(), seen.end(), key) == seen.end()) {
+                seen.push_back(key);
+                out.push_back(cpu);
             }
         }
     }
-    if (!cores.empty()) return static_cast<int>(cores.size());
 #endif
+    return out;
+}
+
+inline int detect_physical_cores() {
+    auto cpus = detect_physical_core_cpus();
+    if (!cpus.empty()) return static_cast<int>(cpus.size());
     unsigned hw = std::thread::hardware_concurrency();
     return hw > 0 ? static_cast<int>(hw) : 1;
 }
@@ -293,10 +314,11 @@ class HostFfnPool {
 public:
     using TaskFn = std::function<void(int worker_id, int n_workers)>;
 
-    explicit HostFfnPool(int n_workers = 0, bool pin_threads = true, int spin_iters = 4096)
+    explicit HostFfnPool(int n_workers = 0, bool pin_threads = true, int spin_iters = 16384)
         : n_workers_(n_workers > 0 ? n_workers : recommended_host_worker_count()),
           pin_threads_(pin_threads),
-          spin_iters_(spin_iters) {
+          spin_iters_(spin_iters),
+          core_cpus_(host_pool_detail::detect_physical_core_cpus()) {
         if (n_workers_ <= 1) {
             n_workers_ = 1;
             return;
@@ -422,8 +444,12 @@ public:
 private:
     void worker_loop(int worker_id) {
         if (pin_threads_) {
-            // Offset by 1 so core 0 remains available for GPU submission thread.
-            host_pool_detail::pin_current_thread(worker_id);
+            // Pin each worker to a distinct physical core's primary logical CPU,
+            // reserving core_cpus_[0] for the GPU submission / main thread (#11340).
+            const int target_cpu = (!core_cpus_.empty())
+                                       ? core_cpus_[static_cast<size_t>(worker_id) % core_cpus_.size()]
+                                       : worker_id;
+            host_pool_detail::pin_current_thread(target_cpu);
         }
         uint64_t seen_seq = 0;
         while (true) {
@@ -455,7 +481,8 @@ private:
 
     int n_workers_ = 1;
     bool pin_threads_ = true;
-    int spin_iters_ = 4096;
+    int spin_iters_ = 16384;
+    std::vector<int> core_cpus_;
 
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> job_seq_{0};

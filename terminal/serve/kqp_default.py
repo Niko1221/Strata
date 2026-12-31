@@ -24,9 +24,8 @@ NVIDIA CARD CLASSES (NV_KQP_DEFAULT_ON / NV_KQP_MIN_MIB): one line per class (sm
   the W=8 SYCL packages and the switch stays off there, whatever the package says; a later Linux W=128 package needs a deliberate change here.  Same W=128 package rule.
   STRATA_KQP_B70_BURST_ADMIT is never set here (the engine
   has it off unless a person sets it).
-* Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more) - ON from 0.2.34 X5 with a kqp_fix package (R9700_DEFAULT_ON; X4: dormant, the 3090 C16 crash is a
-  stale MtpDrafter prefill graph-exec handle in host code under the slim batch-MTP drafter that kqp_parallel_or_amd_batch() enables (generate.cpp), and STRATA_KQP_R9700 reaches the
-  same path; the kqp_fix packages carry the fix).  When on: STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
+* Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more) - OFF by default (`R9700_DEFAULT_ON = False`, opt-in via `STRATA_KQP_R9700=1`), because release checks for the default did not pass.
+  When opted in or flipped on with a kqp_fix package: STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
   (GGUF_TIERS_ON) and only with "parallel" 2 or more; the .strata tiers are listed in STRATA_TIERS_ON["r9700"], empty until KQP-AMD
   measures them (Ultra C1 was 12-27% slower).  The release rx9070 package is W=64 already: "verify_max_t" 64 or more when the key is there, else the engine version
   (ENGINE_FEATURE_MIN["kqp_r9700"]).
@@ -152,6 +151,8 @@ B70_SLOT_CAP = 16
 
 DEFAULT_NOTE = ("{what} runs the wide-window kernels for parallel chats by default ({names}; the exact mode); set {first}=0 in the run config's env "
                 "(or the environment) to turn it off")
+DEFAULT_NOTE_NVIDIA = ("{what} runs the wide-window kernels for parallel chats by default ({names}); set {first}=0 in the run config's env "
+                       "(or the environment) to turn it off")
 CAP_NOTE = ('"parallel": {n} - this {gb:.0f} GB card runs at most {cap} requests together with the wide windows (more ran it out of VRAM for window graphs); '
             "it will use {cap}. Set STRATA_KQP_PARALLEL=1 in the environment to ask for more, or =0 to turn the wide windows off")
 
@@ -415,7 +416,8 @@ def with_kqp_default_env(cfg: dict, args, env: dict, *, announce: bool = True, *
     env.update(dec.env)
     if announce:
         what = {"nvidia": "this NVIDIA card", "b70": "this Intel Arc Pro B70", "r9700": "this Radeon AI PRO R9700"}[dec.family]
-        print(f"[strata] Qwen4-35B-A3B: {DEFAULT_NOTE.format(what=what, names=' '.join(f'{k}={v}' for k, v in dec.env.items()), first=next(iter(dec.env)))}", flush=True)
+        note_tmpl = DEFAULT_NOTE_NVIDIA if dec.family == "nvidia" else DEFAULT_NOTE
+        print(f"[strata] Qwen4-35B-A3B: {note_tmpl.format(what=what, names=' '.join(f'{k}={v}' for k, v in dec.env.items()), first=next(iter(dec.env)))}", flush=True)
     return env
 
 
@@ -431,6 +433,10 @@ def with_kqp_default_env(cfg: dict, args, env: dict, *, announce: bool = True, *
 LOOKUP_FLAG = "--lookup-max-t"
 LOOKUP_VALUE = "12"
 LOOKUP_ENV = "STRATA_LOOKUP_MAX_T"
+#: Engines from this version on widen the lookup window themselves: 32 tokens on a wide build, back to 12 when more than a quarter of the experts do not fit on the card
+#: (lookup_default.hpp and the "E9 wide-lookup" lines of generate.cpp), but only while nobody passes --lookup-max-t.  A passed 12 switched that off for every single chat, so a
+#: K-quant GGUF tier on such a package gets no flag.  An older package, one whose BUILD.json names no version, and the .strata tiers (KQP off, not measured at 32) keep the 12.
+LOOKUP_ENGINE_DECIDES_FROM = (0, 1, 99)
 #: True: the 12 goes with the Control's KQP default (above).  False: the earlier arrangement - the 12 only where no KQP switch is in force (the KQP-off W=128 arm).
 LOOKUP12_WITH_KQP = True
 LOOKUP_NOTE = ("this single-chat start runs lookup windows of up to 12 tokens ({flag} {value}, the 8-row build's default) on the wide-window engine package, with the KQP switches "
@@ -480,6 +486,13 @@ def kqp_in_force(cfg: dict | None, args=None, env: dict | None = None) -> bool:
     return parallel_on(cfg, args, have)
 
 
+def engine_decides_lookup(cfg: dict) -> bool:
+    """The engine package of this start is new enough to choose the lookup window itself (LOOKUP_ENGINE_DECIDES_FROM).  False when its version cannot be read."""
+    try:
+        return tuple(int(x) for x in str(package_field(cfg.get("exe"), cfg, "version")).split(".")[:3]) >= LOOKUP_ENGINE_DECIDES_FROM
+    except ValueError:
+        return False
+
 def lookup_args(cfg: dict | None, args, env: dict | None = None, *, window=_READ, announce: bool = True, **given) -> list:
     """["--lookup-max-t", "12"] for this Qwen4 start's FINAL argument list, or [].  With LOOKUP12_WITH_KQP (True): the lookup conditions hold and decide() gives the start the NVIDIA KQP default
     (a person's KQP name or STRATA_LOOKUP_MAX_T=0 keeps both out); a .strata tier (no KQP) gets it whenever the lookup conditions hold.  With it False: backend cuda, the lookup conditions hold and no KQP switch is in force.  Never raises."""
@@ -498,6 +511,8 @@ def lookup_args(cfg: dict | None, args, env: dict | None = None, *, window=_READ
         elif kind and LOOKUP12_WITH_KQP:
             dec = decide(cfg, have, args=a, window=window, **given)
             ok = dec is not None and dec.family == "nvidia"
+            if ok and engine_decides_lookup(cfg):
+                return []                                    # the engine's own default: 32, or 12 when the experts spill
             if not ok and NV_OFF_CLASS_LOOKUP12:
                 # the card class is switched off (NV_KQP_DEFAULT_ON / NV_KQP_MIN_MIB) and everything else says yes: no KQP, but the 12-token window
                 off = decide(cfg, have, args=a, window=window, classes=False, **given)
@@ -516,6 +531,95 @@ def lookup_args(cfg: dict | None, args, env: dict | None = None, *, window=_READ
         return [LOOKUP_FLAG, LOOKUP_VALUE]
     except Exception:                                    # noqa: BLE001 - nothing can be read: nothing changes
         return []
+
+
+# ---- the engine's own draft rule (STRATA_SPEC_COST) for a single chat, when every expert is on the card ----
+#: From 0.1.99 on the engine can weigh every further draft against what a longer window costs; its table (engine/src/core/nv_defaults.cpp) has that rule on for RTX 50 cards, but it leaves
+#: it out as soon as --spec-min-p is on the command line, and the Control always passes 0.5 (qwen4_family.gguf_spec_args).  With every expert on the card the rule is better, with experts
+#: in RAM it is not: a step takes now this long, now that, and the rule gives up drafts that pay (RTX 5070: 1.9 instead of 2.6 tokens a step).  Only the engine knows which case it is,
+#: after it has sized its expert cache.  So the 0.5 stays on the command line, and STRATA_SPEC_FIT says that nobody chose it: an engine that knows the name lets the rule decide if every
+#: expert fits, with windows of up to 6 tokens (5 drafts), and any other engine ignores it.  Measured on an RTX 5090: code +3 %, prose +5 %, same texts.
+SPEC_RULE_FROM = (0, 1, 99)
+SPEC_RULE_ENV = "STRATA_SPEC_COST"
+#: card class -> the switch that turns the engine's whole table for it off (=0).  One line per class that was measured.
+SPEC_RULE_ARCHS = {"sm_120": "STRATA_SM120_PERF"}
+SPEC_MIN_P_FLAG = "--spec-min-p"
+SPEC_FIT_ENV = "STRATA_SPEC_FIT"
+SPEC_FIT_VALUE = "6"
+
+
+def _chosen(cfg: dict, flag: str) -> bool:
+    """The person set `flag` themselves (user_args, or a value of "args" changed by hand), whatever the value is."""
+    from strata_control import user_args
+    return any(user_args.flag_of(g) == flag for g in user_args.groups(user_args.capture(cfg)))
+
+
+def _calibrated(cfg: dict, flag: str) -> bool:
+    """A calibration of this computer wrote a value for `flag` into the config."""
+    cal = cfg.get("calibrated")
+    settings = cal.get("settings") if isinstance(cal, dict) else None
+    if isinstance(settings, dict):
+        return settings.get(flag) is not None
+    return isinstance(settings, (list, tuple)) and flag in [str(x) for x in settings]
+
+
+def _off(value) -> bool:
+    return str(value or "").strip().startswith("0")
+
+
+def engine_has_spec_rule(cfg: dict) -> bool:
+    """The engine package of this start is new enough to run its cost rule by default (SPEC_RULE_FROM).  False when its version cannot be read."""
+    try:
+        return tuple(int(x) for x in str(package_field(cfg.get("exe"), cfg, "version")).split(".")[:3]) >= SPEC_RULE_FROM
+    except ValueError:
+        return False
+
+
+def spec_rule(cfg: dict | None, args=None, env: dict | None = None, *, cards=_READ) -> dict | None:
+    """The one NVIDIA card ({"arch", "mib", "name"}) of a single-chat GGUF start on which the engine's own table turns the cost rule on and for which nobody chose a threshold
+    (user args, a calibration, the config's qwen4_mtp_min_p); None: the start stays as it was.  Not for several chats (their drafts still need the threshold), several cards, a
+    layer split, DFlash2, a .strata tier, an engine before 0.1.99 or without a readable version, STRATA_DEFAULTS=026, the card's table switched off, or a STRATA_SPEC_COST that is
+    set already (the person's, any value, or the 1 setup writes for GSQ-RCO-IQ2_S / -IQ3_S, measured together with the 0.5): there nothing changes.  Never raises."""
+    try:
+        cfg = cfg or {}
+        a = [str(x) for x in (args if args is not None else cfg.get("args") or [])]
+        from serve import qwen4_kind
+        from strata_control import qwen4_family
+        if not qwen4_kind.is_qwen4(cfg) or str(cfg.get("backend") or "cuda").strip().lower() != "cuda" or tier_kind(cfg, a) != "gguf":
+            return None
+        if requested_parallel(cfg, a) > 1 or len(_named_cards(cfg)) > 1 or cfg.get("layer_split") or "--layer-split" in a or "--peer-device" in a:
+            return None
+        if _flag_value(a, "--draft") == "dflash2" or str(cfg.get("drafting") or "").strip().lower() == "dflash2":
+            return None
+        if cfg.get(qwen4_family.MTP_MIN_P_CONFIG_KEY) is not None or _calibrated(cfg, SPEC_MIN_P_FLAG) or _chosen(cfg, SPEC_MIN_P_FLAG):
+            return None
+        have = effective_env(cfg, env)
+        if SPEC_RULE_ENV in have or str(have.get("STRATA_DEFAULTS") or "").strip() in ("026", "0.2.6", "v0.2.6"):
+            return None
+        if not engine_has_spec_rule(cfg):
+            return None
+        card = _cuda_card(cfg, None if cards is _READ else cards)
+        table = SPEC_RULE_ARCHS.get(str((card or {}).get("arch") or ""))
+        return card if table and not _off(have.get(table)) else None
+    except Exception:                                    # noqa: BLE001 - nothing can be read: nothing changes
+        return None
+
+
+def with_spec_fit_env(cfg: dict | None, args, env: dict, **given) -> dict:
+    """env with STRATA_SPEC_FIT=6 (the engine's cost rule and up to 5 drafts when every expert is on the card: the engine checks that) for a start for which nobody chose a threshold
+    (spec_rule), unless somebody chose the depth: --spec in the user args or a calibration, a qwen4_mtp_spec that is not setup's own number for this card, or a STRATA_SPEC_FIT of the person's."""
+    card = spec_rule(cfg, args, env, **given)
+    if card is None or SPEC_FIT_ENV in env:
+        return env
+    try:
+        from strata_control import qwen4_family, qwen4_fit
+        own = (cfg or {}).get(qwen4_family.MTP_SPEC_CONFIG_KEY)
+        if _chosen(cfg, "--spec") or _calibrated(cfg, "--spec") or (own is not None and own != qwen4_fit.mtp_spec_k(card.get("name"))):
+            return env
+    except Exception:                                    # noqa: BLE001 - cannot say: nothing changes
+        return env
+    env[SPEC_FIT_ENV] = SPEC_FIT_VALUE
+    return env
 
 
 def capped_batch(cfg: dict, args, n: int, *, env: dict | None = None, **given) -> tuple[int, int, str]:

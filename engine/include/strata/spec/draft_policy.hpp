@@ -241,6 +241,9 @@ public:
     /// STRATA_SPEC_COST: a round time far above what is known for that width (the first use of a width captures its graph; a stalled
     /// round) counts as a tenth of a sample, so one capture cannot price a width out of use.  Off: the cost EMA as it always was.
     void set_robust(bool on) { robust_ = on; }
+    /// On (the default): a lookup size whose price keeps it out is tried again after a few rounds, then at doubling intervals while the
+    /// rounds confirm the price, and a retry that is cheaper replaces it.  Off: again after 300 rounds, averaged in at a tenth.
+    void set_lookup_retry(bool on) { lookup_retry_ = on; }
 
     /// Fixed costs for `bucket` (round ms of the windows of 1..n rows): they replace whatever was measured, and from now on no round time
     /// changes any cost, no size is probed for its cost and no size goes stale (see the file comment).  Call once per bucket that has a table;
@@ -269,6 +272,8 @@ public:
     int explore_lookup(int cap) const;
     /// Start the learning stretch again: the learner's samples and the forced-round counts.
     void reset_learning();
+    /// Clear per-request lookup and chained-lookup acceptance EMAs while keeping all timing/calibration tables intact.
+    void reset_lookup_ema();
     /// The largest allowed window size (the table is written up to it).
     int top_size() const { return fit(max_t_); }
     /// How long the engine has been busy (seconds since its last pause of CostLearner::kIdleS), as the caller measures it, for the round
@@ -358,6 +363,7 @@ private:
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> cok_{}, cbad_{};          // chained lookup drafts, the same (reached rounds only)
+    mutable std::array<int, kBuckets> declined_{};         // D3 (#8501): consecutive declined lookup offers per match bucket
     double rounds_ = 0;                                    // rounds observed so far
     bool robust_ = false;
     bool fixed_ = false;                                   // set_fixed_costs: no round time changes a cost
@@ -388,6 +394,12 @@ private:
     static constexpr int kPBuckets = 8;
     std::array<double, kPBuckets> pa_ok_{}, pa_n_{};       // MTP drafts reached / accepted by probability bucket (decayed)
     detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> last_{};   // the round at which each size was last measured
+    bool lookup_retry_ = true;
+    bool unsettled(int t) const;                           // the early retry applies to this size's price
+    double retry_rounds(int t) const;                      // rounds without a measurement after which a lookup tries the size again
+    bool lookup_stale(int t) const;
+    bool reprice(int t, double ms);                        // a retried lookup size's round: its next interval; true = the price is now `ms`
+    detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> retry_{};      // by size: that interval (0: the first)
     // Untimed lookups and gated proposals (observe_committed / defer_cost / apply_costs).
     detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> tried_{};      // lookup windows of that size run with no time yet
     detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> delayed_n_{};  // of cost_n_: times applied by apply_costs (not new probes)

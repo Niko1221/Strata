@@ -20,6 +20,7 @@
 #pragma once
 
 #include "model.h"
+#include "resident_uma_v2.h"
 #include "strata/hy4flash_gguf/engram.hpp"
 #include "strata/hy4flash_gguf/engram_io.hpp"
 
@@ -48,7 +49,23 @@ public:
     /// Hashes the window's row ids and starts the four reads.  `tokens[i]` is the token at `pos[i]`; `prev` holds
     /// `geo.engram_predecessors()` predecessors per token, oldest first (engram.hpp's indexing).  Any previous
     /// window's reads are joined first, so a caller cannot overlap two windows by accident.
-    std::string issue(const int32_t* tokens, const int32_t* pos, const int32_t* prev, int n_tok);
+    /// If `prefetch_next()` already started reading the exact same `(p0_tag, n_tok)` chunk, `issue()` adopts it
+    /// in O(1) with zero re-hashing and zero redundant I/O (X5)!
+    std::string issue(const int32_t* tokens, const int32_t* pos, const int32_t* prev, int n_tok, int p0_tag = -1);
+
+    /// X5: Asynchronously prefetch Engram rows for the NEXT prefill chunk `[p0_tag, p0_tag + n_tok)` into a
+    /// double-buffered background slot on `pool_` while the GPU computes the current chunk's blocks 1..41.
+    /// Must be called ONLY after the current chunk's tables have been joined!
+    std::string prefetch_next(const int32_t* tokens, const int32_t* pos, const int32_t* prev, int n_tok, int p0_tag);
+
+    /// Cancels and drains any in-flight next-chunk prefetch (called on reset / Stop / mismatch so stale rows
+    /// can never leak across requests).
+    void cancel_prefetch();
+
+    /// X5 telemetry: count of chunks served directly from overlapped next-chunk prefetch.
+    uint64_t next_chunk_prefetch_hits() const { return next_prefetch_hits_; }
+    /// X12 telemetry: count of transient Engram read errors cleanly recovered via reader reopen.
+    uint64_t recovered_read_errors() const { return recovered_errors_; }
 
     /// Waits for the table at `block_id`, then returns its rows: `n_tok * columns` rows of `row_bytes`, token
     /// major.  nullptr when that block has no table or the read failed (`err` says which).
@@ -61,6 +78,9 @@ public:
     /// How long `join` waited for that block, in microseconds.
     double wait_us(int block_id) const;
     void join_all();
+    /// Persistent EngramThreadPool metrics (for Rule-2 HY4_FLASH_V2_ACTIVE_FEATURES / DISPATCH_STATS).
+    int pool_workers() const;
+    uint64_t pool_jobs_completed() const;
 
     /// WHERE A WINDOW'S ENGRAM TIME GOES.  The engine's `engram_wait_ms` covers everything from before
     /// `prepare_window` to the last join; this splits it into three pieces, because they have three different
@@ -103,13 +123,21 @@ public:
 private:
     struct Table;
     Table* find(int block_id) const;
+    bool reopen_table_reader(Table* t, std::string& err);
     // Raw pointers, not unique_ptr: `Table` is only complete inside engram.cpp, and a unique_ptr member
     // makes every translation unit that merely holds an EngramSupply instantiate its deleter.
     std::vector<Table*> tables_;
+    v2::EngramThreadPool* pool_ = nullptr;
     std::vector<int32_t> token_map_;
     Timing tm_;
+    std::string engram_path_;
+    uint64_t engram_offset_ = 0;
+    uint64_t engram_rows_ = 0;
     int columns_ = 0, n_tok_ = 0;
     uint32_t row_bytes_ = 0;
+    uint64_t next_prefetch_hits_ = 0;
+    uint64_t recovered_errors_ = 0;
+    bool fault_once_armed_ = false;
 };
 
 }  // namespace strata::hy4_flash

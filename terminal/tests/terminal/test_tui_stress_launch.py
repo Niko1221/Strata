@@ -42,6 +42,42 @@ class SecondLaunchTests(unittest.TestCase):
         self.assertTrue(res.urls)
         self.assertTrue(any("nothing was restarted" in x for x in r.said))
 
+    def test_the_same_launch_while_the_first_still_loads_says_so(self):
+        """Not "different choices" (a first start: nothing was saved yet) and not "Already serving" (an earlier start had saved the same choices)."""
+        for saved_before in (False, True):
+            with self.subTest(saved_before=saved_before):
+                first, second, errors = self.runner(), self.runner(), []
+                if saved_before:
+                    first.save_choices()
+
+                def load(name, wait=0):                      # the second window, in the middle of the first one's load
+                    try:
+                        second.run()
+                    except LaunchError as e:
+                        errors.append(e)
+                    return {"ok": True, "state": "ready"}
+                with mock.patch("strata_control.profiles.list_profiles", return_value=[{"id": first.profile}]), \
+                     mock.patch("strata_control.profiles.load", return_value=({"overrides": {"port": 8080}}, "rev")), \
+                     mock.patch("strata_control.runtime.status", return_value={"state": "starting"}), \
+                     mock.patch("strata_control.runtime.stop"), \
+                     mock.patch("strata_control.runtime.start", side_effect=load), \
+                     mock.patch.object(Runner, "engine_alive", return_value=True), \
+                     mock.patch.object(Runner, "check_port_free"), mock.patch.object(Runner, "report_drafting"):
+                    first.start()
+                self.assertEqual([e.code for e in errors], [6])
+                self.assertIn("still loading", errors[0].text)
+                self.assertNotIn("different", errors[0].text)
+
+    def test_a_loaded_model_is_reused_before_its_first_check(self):
+        """The first window was closed during the load: the first status anybody asks for still says "starting"."""
+        r = self.runner()
+        r.save_choices()
+        with mock.patch("strata_control.profiles.list_profiles", return_value=[{"id": r.profile}]), \
+             mock.patch("strata_control.profiles.load", return_value=({"overrides": {"port": 8080}}, "rev")), \
+             mock.patch("strata_control.runtime.status", return_value={"state": "starting", "phase": "verifying_generation"}), \
+             mock.patch.object(Runner, "engine_alive", return_value=True):
+            self.assertTrue(r.check_serving().reused)
+
     def test_other_choices_without_screens_refuse_in_one_line(self):
         r = self.runner()
         rows = self.row(r, choices={**r.choices(), "vision": "cpu", "context": 65536})

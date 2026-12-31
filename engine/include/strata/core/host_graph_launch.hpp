@@ -56,6 +56,16 @@ inline bool launch_persist_on() {
     return on;
 }
 
+// Windows HIP keeps a launched graph back until something queries the stream. The caller's query() right after the
+// launch does nothing while the helper is still launching, so the helper queries here (#9144).
+inline cudaError_t launch_and_submit(cudaGraphExec_t graph, cudaStream_t stream) {
+    const cudaError_t e = cudaGraphLaunch(graph, stream);
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    if (e == cudaSuccess) (void) cudaStreamQuery(stream);
+#endif
+    return e;
+}
+
 class LaunchWorker {
 public:
     struct Job {
@@ -113,7 +123,7 @@ private:
                 e = cudaSetDevice(j.device);
                 if (e == cudaSuccess) cur_dev = j.device;
             }
-            if (e == cudaSuccess) e = cudaGraphLaunch(j.graph, j.stream);
+            if (e == cudaSuccess) e = launch_and_submit(j.graph, j.stream);
             *j.error = e;
             j.pending->store(false, std::memory_order_release);
             last = std::chrono::steady_clock::now();
@@ -139,7 +149,7 @@ public:
             worker_ = std::thread([this, graph, device] {
                 host_graph_launch_pin();
                 auto error = cudaSetDevice(device);
-                if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
+                if (error == cudaSuccess) error = launch_and_submit(graph, stream_);
                 error_ = error;
                 pending_.store(false, std::memory_order_release);
             });

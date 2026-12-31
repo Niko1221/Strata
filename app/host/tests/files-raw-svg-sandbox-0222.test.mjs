@@ -35,7 +35,7 @@ test('only the types a browser can run script from get the sandbox policy', () =
 
 test('both routes that hand a person\'s file to the browser use it', async () => {
   const index = await readFile(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  const raw = index.slice(index.indexOf("path === '/api/files/raw'"), index.indexOf("path === '/api/files/raw'") + 500);
+  const raw = index.slice(index.indexOf("is('GET', '/api/files/raw')"), index.indexOf("is('GET', '/api/files/raw')") + 500);
   assert.match(raw, /res\.writeHead\(200, fileResponseHeaders\(f\.mime, f\.bytes\.length\)\)/);
   const drop = index.slice(index.indexOf('const dropGet ='), index.indexOf('const dropGet =') + 700);
   assert.match(drop, /res\.writeHead\(200, fileResponseHeaders\(file\.type, file\.bytes\.length\)\)/);

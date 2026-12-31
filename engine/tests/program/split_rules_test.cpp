@@ -282,6 +282,50 @@ int main() {
         CHECK(stage_gpu_index(2, false, 1) == -1);   // an index past the list
         CHECK(stage_gpu_index(1, false, 0) == -1);
     }
+    // G2 (#8107, #9166): pick_by_experts_held ranks by (1) max experts held, (2) >=512 MiB headroom on the
+    // fullest card, (3) smallest bottleneck stage (stage_max_ms), (4) lowest window_ms.
+    {
+        const int64_t MiB = 1 << 20;
+        // #8107 / #9166: 2x RTX 3090 holding all 10,240 experts: lopsided 3+37 leaves little spare & slow bottleneck
+        // vs balanced 20+20 with >= 512 MiB spare and half the bottleneck time.
+        const std::vector<ExpertsHeldCandidate> equal_pair = {
+            {{3}, 10240, 200 * MiB, 37.0, 20.0},
+            {{16}, 10240, 1200 * MiB, 24.0, 20.0},
+            {{20}, 10240, 2400 * MiB, 20.0, 20.0},
+            {{24}, 10240, 1200 * MiB, 24.0, 20.0},
+        };
+        CHECK(pick_by_experts_held(equal_pair) == 2);   // K=20 wins on bottleneck among >=512 MiB headroom
+        // #9166 mixed pair: K=16 holds 9,365 experts vs legacy K=3 holding 7,726 -> K=16 wins on experts held.
+        const std::vector<ExpertsHeldCandidate> mixed_pair = {
+            {{3}, 7726, 2000 * MiB, 18.0, 22.0},
+            {{16}, 9365, 900 * MiB, 21.0, 23.0},
+            {{20}, 9365, 250 * MiB, 19.0, 21.5},   // same max held, but < 512 MiB spare -> loses to K=16
+        };
+        CHECK(pick_by_experts_held(mixed_pair) == 1);   // K=16 wins over K=20 (headroom) and K=3 (more experts)
+        // Tight rig where no max-held candidate hits 512 MiB spare -> pick largest min_spare among max-held.
+        const std::vector<ExpertsHeldCandidate> tight_pair = {
+            {{18}, 8500, 128 * MiB, 22.0, 25.0},
+            {{20}, 8500, 384 * MiB, 20.0, 25.0},
+            {{22}, 8500, 256 * MiB, 19.0, 24.0},
+        };
+        CHECK(pick_by_experts_held(tight_pair) == 1);
+        CHECK(pick_by_experts_held({}) == 0);
+#ifdef STRATA_Q4_LITE
+        // #12247: 2x RX 9070 XT partial residency: K=30 holds 3% more cold experts (13,079) but lower routed mass
+        // (97.7%) and slower window (48.5 ms) vs balanced K=19 (12,704 held, 98.1% routed mass, 47.2 ms).
+        const std::vector<ExpertsHeldCandidate> rx9070_pair = {
+            {{19}, 12704, -15000 * MiB, 21.0, 47.2, 0.981},
+            {{30}, 13079, -17005 * MiB, 28.3, 48.5, 0.977},
+        };
+        CHECK(pick_by_experts_held(rx9070_pair) == 0);   // K=19 beats K=30 on routed mass + window_ms
+        // #12247 uniform profile on equal cards: K=19 still beats lopsided K=31 when window_ms is lower.
+        const std::vector<ExpertsHeldCandidate> rx9070_uniform = {
+            {{19}, 12147, -15000 * MiB, 21.0, 47.2, 0.780},
+            {{31}, 12262, -17005 * MiB, 29.0, 49.0, 0.783},
+        };
+        CHECK(pick_by_experts_held(rx9070_uniform) == 0);
+#endif
+    }
     if (failed == 0) std::printf("split_rules_test: ok\n");
     return failed ? 1 : 0;
 }

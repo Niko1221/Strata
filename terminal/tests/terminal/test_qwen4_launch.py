@@ -246,6 +246,18 @@ class InstalledGguf(unittest.TestCase):
                 self.assertNotIn("--gguf-file", args)
 
 class Config(unittest.TestCase):
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)
+    def test_renamed_native_model_uses_its_custom_tier_for_vision(self):
+        args = ["--model", "C:/m/My-Balanced.strata", "--vision", "C:/m/Qwen4-35B-A3B-Vision.strata"]
+        base = {**BASE, "model_name": "qwen4-35b-a3b-custom-my-balanced", "args": args, "backend": "cuda",
+                "custom": True, "base_family": FAM, "base_model": "Balanced"}
+        self.assertEqual(value(derive(base, vision="cpu")["args"], "--vision"), args[-1])
+        self.assertNotIn("--vision", derive(base, vision="off")["args"])
+        for metadata in ({"custom": False}, {"base_model": "unknown"}, {"base_family": "ling-3.2-air"}, {"backend": "sycl"}):
+            with self.subTest(metadata=metadata), mock.patch.dict(F.STRATA_SYCL_READY, {"vision": False}), \
+                    mock.patch.object(F, "main_route_reads_pictures", return_value=False):
+                self.assertNotIn("--vision", derive({**base, **metadata}, vision="cpu")["args"])
+
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_derive_config_keeps_the_engine_and_its_arguments(self):
         cfg = derive()
@@ -327,6 +339,22 @@ class Config(unittest.TestCase):
             self.assertNotIn(key, cfg)
         self.assertEqual(cfg["args"], ["--native", "a.strata"])
 
+    def test_written_config_keeps_custom_gguf_vision_unless_disabled(self):
+        from tests.terminal.launch_support import Home, catalog
+
+        base = {**BASE, "backend": "hip", "model_name": "qwen4-35b-a3b-custom-local", "custom": True,
+                "base_model": "UD-Q4_K_XL", "args": ["--native", "/models/trunk40.gguf", "--vision", "/models/mmproj.gguf"]}
+        with Home() as home:
+            installed = home.base / "installed.json"
+            installed.write_text(json.dumps(base), encoding="utf-8")
+            for choice, expected in ((None, "/models/mmproj.gguf"), ("off", None)):
+                with self.subTest(vision=choice):
+                    settings = S.LaunchSettings(family=FAM, name="custom", vision=choice)
+                    runner = R.Runner(settings, catalog=catalog())
+                    cfg = json.loads(runner.build_config(installed).read_text(encoding="utf-8"))
+                    for key in ("args", "args_written", "args_derived"):
+                        self.assertEqual(value(cfg[key], "--vision"), expected, key)
+
 
 class LoopAdapterSetup(unittest.TestCase):
     """#10126: a launch naming --loop on while the installed run config has no Loop adapter runs setup again (setup is the only place that fetches
@@ -359,6 +387,75 @@ class LoopAdapterSetup(unittest.TestCase):
             with mock.patch.object(F, "find_file", return_value=None):
                 self.assertTrue(R.qwen4_loop_adapter_missing(pack, ask))       # adapter missing: setup fetches it
 
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)
+    def test_installed_plan_counts_the_missing_loop_adapter(self):
+        # The report on #10047: a saved config without Loop, requesting --loop on. The plan (download_plan) must count the
+        # missing Loop file, and reuse a properly-sized adapter already beside the model (the cache check counts here too).
+        with tempfile.TemporaryDirectory() as td:
+            model = Path(td) / "Qwen4-35B-A3B-Compact.strata"
+            model.write_bytes(b"x")
+            cfg = {"model_name": "qwen4-35b-a3b-compact", "args": ["--native", str(model)], "backend": "cuda"}
+            cfg_path = Path(td) / "run.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            cat = mock.Mock()
+            cat.data_dir.return_value = td
+            cat.model_folder.return_value = Path(td) / "models" / FAM
+            cat.rows.return_value = []
+            cat.installed_config.return_value = cfg_path
+            cat.tag_of.return_value = "qwen4-35b-a3b/Compact"
+            missing = modelstate.assess(cat, FAM, "Compact", vision="off", data_dir=td, rows=[], mtp="off", loop="on", backend="cuda")
+            self.assertIn("loop", [p.kind for p in missing.parts])            # adapter absent: the plan counts it
+            (Path(td) / F.LOOP_FILE).write_bytes(b"x" * F.size_of(F.LOOP_FILE))  # a properly-sized adapter beside the model
+            cached = modelstate.assess(cat, FAM, "Compact", vision="off", data_dir=td, rows=[], mtp="off", loop="on", backend="cuda")
+            self.assertNotIn("loop", [p.kind for p in cached.parts])           # adapter present: reused, not counted
+
+
+class PictureReader(unittest.TestCase):
+    """#11143: `--vision gpu|cpu` was sent to setup as "yes", and an installed CPU reader counted as "already installed with these choices" for `--vision gpu`."""
+
+    def test_setup_is_told_the_reader_that_was_asked_for(self):
+        for vision, want in (("gpu", "gpu"), ("cpu", "cpu"), ("on", "yes"), ("off", "no")):
+            self.assertEqual(runner_for(FAM, vision=vision).vision_word(), want, vision)
+        for family in ("hy4-flash", "inkling-2-mini"):                                 # their setup is still told "yes"
+            self.assertEqual(runner_for(family, vision="gpu").vision_word(), "yes", family)
+
+    def setup_runs(self, asked, *, gpu, backend=None, build="Balanced"):
+        """Does a launch with `--vision asked` run setup over an installed `build` whose reader is on the GPU (`gpu`) or the CPU?  The word setup gets, or None."""
+        from strata_cli.launch.catalog import Catalog
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            model, ple, mmproj = root / "model.gguf", root / "ple.gguf", root / "mmproj.gguf"
+            for f in (model, ple, mmproj):
+                f.touch()
+            tag = F.model_key(build)
+            cfg = {**BASE, "exe": "component:strata-q4-lite", "model_name": tag, "args": ["--native", str(model), "--ple-gguf", str(ple), "--max-context", "32768", "--kv", "int8", "--vision"],
+                   "vision": {"exe": "strata-vision", "mmproj": str(mmproj), "gpu": gpu}, **({"backend": backend} if backend else {})}
+            path = root / f"strata-{tag}.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            cat = Catalog(src=Path(__file__).resolve().parents[2], root=root, hardware={"gpus": []})
+            cat.rows = lambda: []
+            r = R.Runner(S.LaunchSettings(family=FAM, model=build, context=32768, vision=asked, mtp="off"), catalog=cat)
+            r.intel_chosen = lambda: False
+            with mock.patch.object(r, "_spawn", side_effect=InterruptedError) as spawn:
+                try:
+                    self.assertEqual(r.ensure_model(), path)
+                except InterruptedError:
+                    return value(spawn.call_args.args[0], "--vision")
+            return None
+
+    def test_asking_for_the_gpu_reader_over_an_installed_cpu_one_runs_setup_once(self):
+        for build in ("Balanced", "UD-Q4_K_XL"):                                       # a .strata tier and a GGUF build
+            with self.subTest(build=build):
+                self.assertEqual(self.setup_runs("gpu", gpu=False, build=build), "gpu")
+                self.assertIsNone(self.setup_runs("gpu", gpu=True, build=build))       # what setup wrote: the next launch starts right away
+                self.assertIsNone(self.setup_runs("on", gpu=False, build=build))
+                self.assertIsNone(self.setup_runs("cpu", gpu=True, build=build))       # derive_config reads on the CPU for this launch
+
+    def test_a_card_whose_setup_may_keep_the_cpu_reader_does_not_run_setup_at_every_launch(self):
+        for backend in ("hip", "sycl"):
+            for build in ("Balanced", "UD-Q4_K_XL"):
+                self.assertIsNone(self.setup_runs("gpu", gpu=False, backend=backend, build=build), (backend, build))
+
 
 class Sidecars(unittest.TestCase):
     """The MTP sidecar and the Loop file are run config keys (serve makes the engine flags at the start), never kept in the arguments; Loop is off unless asked."""
@@ -390,7 +487,7 @@ class Sidecars(unittest.TestCase):
         saved = {**self.base, F.MTP_CONFIG_KEY: str(self.td / F.MTP_FILE), F.MTP_MODE_KEY: "auto"}
         off = R.derive_config(saved, S.LaunchSettings(family=FAM, mtp="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
         self.assertNotIn(F.MTP_CONFIG_KEY, off)
-        self.assertNotIn(F.MTP_MODE_KEY, off)
+        self.assertEqual(off[F.MTP_MODE_KEY], "off")
         self.assertNotIn(F.MTP_CONFIG_KEY, self.d())                                  # nothing said: no sidecar is looked for
 
     def test_custom_gguf_keeps_its_saved_mtp_sidecar(self):
@@ -402,7 +499,23 @@ class Sidecars(unittest.TestCase):
         self.assertEqual(on[F.MTP_MODE_KEY], "on")
         off = R.derive_config(custom, S.LaunchSettings(family=FAM, mtp="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
         self.assertNotIn(F.MTP_CONFIG_KEY, off)
-        self.assertNotIn(F.MTP_MODE_KEY, off)
+        self.assertEqual(off[F.MTP_MODE_KEY], "off")
+
+    def test_cli_effort_medium_refused_for_qwen4_and_set_typo_warns(self):
+        ap = argparse.ArgumentParser()
+        C.add_parsers(ap.add_subparsers(dest="cmd"))
+        # #11387: --effort medium is refused for Qwen4 (exit code 2), accepted for Muse-Glimmer
+        ns = ap.parse_args(["launch", "--family", FAM, "--effort", "medium"])
+        with self.assertRaises(ValueError) as cm:
+            C.settings_from_args(ns)
+        self.assertIn("off, low, high, xhigh", str(cm.exception))
+        ns_glimmer = ap.parse_args(["launch", "--family", "glimmer", "--effort", "medium"])
+        s_glimmer, _ = C.settings_from_args(ns_glimmer)
+        self.assertEqual(s_glimmer.effort, "medium")
+        # #8069: CLI --set typo warns with suggestion via params.check_name
+        ns_typo = ap.parse_args(["launch", "--family", FAM, "--set", "prefil=8192"])
+        _, notices = C.settings_from_args(ns_typo)
+        self.assertTrue(any("--prefill" in str(n.text) for n in notices), notices)
 
     @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_is_off_unless_asked(self):
@@ -456,6 +569,19 @@ class Adopt(unittest.TestCase):
         self.assertNotIn("--mtp", cfg["args"])
         self.assertEqual(value(cfg["args"], "--model"), str(self.folder / "Qwen4-35B-A3B-Balanced.strata"))
         self.assertNotIn("--vision", cfg["args"])
+
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)
+    def test_adopted_renamed_pack_keeps_vision_when_the_launch_config_is_written(self):
+        renamed = self.folder / "Custom-Balanced.strata"
+        (self.folder / "Qwen4-35B-A3B-Balanced.strata").rename(renamed)
+        cfg, problems = adopt.plan(family=FAM, model="Balanced", model_dir=renamed, data_dir=self.td, src=self.td,
+                                   context=65536, kv=None, model_name="qwen4-35b-a3b-custom-balanced",
+                                   family_def={}, log=self.td / "x.log", backend="cuda")
+        self.assertEqual(problems, [])
+        cfg.update(custom=True, base_family=FAM, base_model="Balanced")
+        launch = derive(cfg, vision="cpu")
+        self.assertEqual(value(launch["args"], "--model"), str(renamed))
+        self.assertEqual(value(launch["args"], "--vision"), str(self.folder / F.VISION_FILE))
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_config_names_the_files_the_engine_and_the_defaults(self):
@@ -531,10 +657,14 @@ class Flags(unittest.TestCase):
                 os.chdir(previous)
 
     def test_bad_values_are_refused_in_plain_words(self):
-        for argv in (("--effort", "medium"), ("--effort", "lots"), ("--loop", "maybe"), ("--ple", "q5")):
+        for argv in (("--effort", "lots"), ("--loop", "maybe"), ("--ple", "q5")):
             with self.assertRaises(SystemExit):
                 with mock.patch("sys.stderr"):
                     self.parse(*argv)
+        # #11387: --effort medium is parsed for Muse-Glimmer, and refused once Qwen4 family is known
+        with self.assertRaises(ValueError) as cm:
+            C.settings_from_args(self.parse("--family", FAM, "--effort", "medium"))
+        self.assertIn("off, low, high, xhigh", str(cm.exception))
 
     def test_flags_text_is_copyable_and_the_preset_round_trips(self):
         s = S.LaunchSettings(family=FAM, model="Ultra", effort="high", loop="on", ple="q8")

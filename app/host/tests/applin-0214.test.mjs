@@ -193,16 +193,16 @@ test('the first-run card names a newer Control in the feed, and nothing when the
   assert.equal(current.control, null);
 });
 
-test('the first-run Download with the Control: engine first, then Control, then the app switches to it while nothing runs', async () => {
+test('a legacy first-run request cannot add a Control update to an engine download', async () => {
   const f = fixture({ reload: self => { self.control = { dir: '/new/control' }; self.version = '0.1.60.1'; return true; } });
   try {
     const job = await finish(f.native, f.native.operation('update-engine', { firstRun: true, withControl: true }).id);
     assert.equal(job.state, 'done', job.error);
-    assert.deepEqual(f.calls.map(c => c.slice(0, 3)), [['update', true, false], ['update', false, true], ['reload']]);
+    assert.deepEqual(f.calls.map(c => c.slice(0, 3)), [['update', true, false]]);
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('a Control update that fails on first run keeps the engine and the job; no switch', async () => {
+test('first run completes without a working Control update service', async () => {
   const f = fixture({ update: async options => { if (options.control) throw new Error('the package failed its check'); }, reload: () => true });
   try {
     const job = await finish(f.native, f.native.operation('update-engine', { firstRun: true, withControl: true }).id);

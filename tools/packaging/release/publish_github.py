@@ -34,16 +34,69 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import release_plan as rp  # noqa: E402
 
-WRITING = ("git", "draft", "upload", "flip", "docker")
-STAGES = ("check", "git", "draft", "upload", "flip", "verify", "docker")
+WRITING = ("gate", "git", "draft", "upload", "flip", "docker")
+STAGES = ("check", "gate", "git", "draft", "upload", "flip", "verify", "docker")
+GATE_WORKFLOWS = ("check.yml", "snapshot.yml", "backends.yml")
 TAIL_STRICT = {
     "install.sh", "install.ps1", "install-manifest.txt", "latest.json", "SHA256SUMS.txt",
     "strata-feed.json.sig", "strata-feed-linux-aarch64.json.sig", "strata-feed-linux-aarch64.json", "strata-feed.json",
 }
 
 
+def parse_gate_exceptions(items) -> list[tuple[str, str]]:
+    """N1: parse `--gate-exception TEST:REASON` pairs; both test name and reason must be non-empty."""
+    out: list[tuple[str, str]] = []
+    for raw in items or ():
+        text = str(raw or "").strip()
+        test_name, sep, reason = text.partition(":")
+        if not sep or not test_name.strip() or not reason.strip():
+            raise SystemExit(
+                f"invalid --gate-exception {raw!r}: expected 'TEST:REASON' with a named test and non-empty reason"
+            )
+        out.append((test_name.strip(), reason.strip()))
+    return out
+
+
+def format_gate_exceptions_md(exceptions: list[tuple[str, str]]) -> str:
+    """Render documented CI gate exceptions for inclusion in release notes."""
+    if not exceptions:
+        return ""
+    lines = ["## CI gate exceptions", ""]
+    for test_name, reason in exceptions:
+        lines.append(f"- `{test_name}`: {reason}")
+    return "\n".join(lines) + "\n"
+
+
+def check_gate_runs(runs_by_workflow: dict[str, dict | None], *, commit: str,
+                    exceptions: list[tuple[str, str]] = ()) -> list[str]:
+    """N1: evaluate workflow runs for `gate/<tag>` against `commit`.
+    Returns a list of blocking problems (empty when all GATE_WORKFLOWS are completed/success or explicitly excepted)."""
+    excepted = {t.lower(): r for t, r in exceptions}
+    problems: list[str] = []
+    for wf in GATE_WORKFLOWS:
+        run = runs_by_workflow.get(wf)
+        if not isinstance(run, dict):
+            problems.append(f"{wf}: missing run for commit {commit[:12]}")
+            continue
+        sha = str(run.get("headSha") or run.get("head_sha") or "")
+        if sha and sha != commit:
+            problems.append(f"{wf}: run headSha {sha[:12]} != release commit {commit[:12]}")
+            continue
+        status = str(run.get("status") or "").lower()
+        conclusion = str(run.get("conclusion") or "").lower()
+        if status != "completed":
+            problems.append(f"{wf}: still {status or 'unknown'} (not completed)")
+            continue
+        if conclusion != "success":
+            if wf.lower() in excepted or any(k.startswith(wf.lower() + ":") for k in excepted):
+                continue
+            problems.append(f"{wf}: conclusion is {conclusion or 'unknown'} (expected success)")
+    return problems
+
+
 class Publisher:
-    def __init__(self, plan, root: Path, src: Path, gh, notes=None, pub=None, remote_url=None, latest_url=None, retry_wait=15, log=print):
+    def __init__(self, plan, root: Path, src: Path, gh, notes=None, pub=None, remote_url=None, latest_url=None,
+                 retry_wait=15, log=print, gate_exceptions=(), gate_timeout=3600, gate_poll=15, require_gate=False):
         self.plan, self.root, self.src, self.gh = plan, Path(root), Path(src), list(gh)
         self.up = self.root / "UPLOAD"
         self.repo, self.tag, self.commit = plan["repo"], plan["tag"], plan["commit"]
@@ -51,6 +104,14 @@ class Publisher:
         self.remote = remote_url or "https://github.com/%s" % self.repo
         self.latest = (latest_url or "https://github.com/%s/releases/latest/download/" % self.repo).rstrip("/") + "/"
         self.retry_wait, self.log = retry_wait, log
+        self.gate_exceptions = parse_gate_exceptions(gate_exceptions)
+        self.gate_timeout = int(gate_timeout)
+        self.gate_poll = max(1, int(gate_poll))
+        self.require_gate = bool(require_gate)
+
+    @property
+    def gate_branch(self) -> str:
+        return "gate/%s" % self.tag
 
     # -- helpers
     def sh(self, cmd, label, ok=(0,)):
@@ -108,7 +169,67 @@ class Publisher:
         if rem != self.commit:
             self.sh(["git", "-C", str(self.src), "merge-base", "--is-ancestor", rem, self.commit], "origin/main is an ancestor of the release commit (fast-forward)")
 
+    def _latest_gate_runs(self) -> dict[str, dict | None]:
+        out: dict[str, dict | None] = {}
+        for wf in GATE_WORKFLOWS:
+            r = subprocess.run(
+                self.ghc("run", "list", "--repo", self.repo, "--workflow", wf, "--branch", self.gate_branch,
+                         "--limit", "5", "--json", "databaseId,headSha,status,conclusion,url"),
+                capture_output=True, text=True,
+            )
+            if r.returncode != 0:
+                out[wf] = None
+                continue
+            try:
+                rows = json.loads(r.stdout or "[]")
+            except ValueError:
+                out[wf] = None
+                continue
+            match = next((row for row in rows if isinstance(row, dict) and row.get("headSha") == self.commit), None)
+            out[wf] = match or (rows[0] if rows else None)
+        return out
+
+    def verify_gate_green(self) -> None:
+        """N1: refuse release unless check.yml, snapshot.yml, and backends.yml are green on `gate/<tag>` for `self.commit`."""
+        runs = self._latest_gate_runs()
+        problems = check_gate_runs(runs, commit=self.commit, exceptions=self.gate_exceptions)
+        if problems:
+            raise SystemExit("CI GATE FAILED on %s (%s):\n  - %s" % (
+                self.gate_branch, self.commit[:12], "\n  - ".join(problems)))
+        self.log("CI GATE GREEN on %s for %s (%s)" % (self.gate_branch, self.commit[:12], ", ".join(GATE_WORKFLOWS)))
+
+    def stage_gate(self):
+        """N1: push the release commit to `gate/<tag>`, dispatch check.yml / snapshot.yml / backends.yml via `gh workflow run`,
+        wait until all three finish, and abort if any workflow is red, running, or missing."""
+        self.sh(["git", "-C", str(self.src), "push", self.remote, "%s:refs/heads/%s" % (self.commit, self.gate_branch)],
+                "git push " + self.gate_branch)
+        for wf in GATE_WORKFLOWS:
+            self.sh(self.ghc("workflow", "run", wf, "--repo", self.repo, "--ref", self.gate_branch),
+                    "gh workflow run %s on %s" % (wf, self.gate_branch))
+        deadline = time.monotonic() + self.gate_timeout
+        while True:
+            runs = self._latest_gate_runs()
+            pending = [
+                wf for wf in GATE_WORKFLOWS
+                if not isinstance(runs.get(wf), dict)
+                or str(runs[wf].get("headSha") or "") != self.commit
+                or str(runs[wf].get("status") or "").lower() != "completed"
+            ]
+            if not pending:
+                break
+            if time.monotonic() >= deadline:
+                raise SystemExit("CI GATE TIMEOUT waiting on %s: %s" % (self.gate_branch, ", ".join(pending)))
+            self.log("waiting for %s on %s ..." % (", ".join(pending), self.gate_branch))
+            time.sleep(self.gate_poll)
+        problems = check_gate_runs(runs, commit=self.commit, exceptions=self.gate_exceptions)
+        if problems:
+            raise SystemExit("CI GATE FAILED on %s (%s):\n  - %s" % (
+                self.gate_branch, self.commit[:12], "\n  - ".join(problems)))
+        self.log("CI GATE GREEN on %s (%s)" % (self.gate_branch, ", ".join(GATE_WORKFLOWS)))
+
     def stage_git(self):
+        if self.require_gate:
+            self.verify_gate_green()
         rem = self.remote_ref("refs/heads/main")
         if rem not in (self.commit, *self.plan["expected_main"]):
             raise SystemExit("STOP: origin/main is %s, the plan expects %s" % (rem, " or ".join(self.plan["expected_main"]) or "(nothing)"))
@@ -136,6 +257,12 @@ class Publisher:
         for word in self.plan["body_forbidden_words"]:
             if word.lower() in text.lower():
                 raise SystemExit("the release body must not mention %s" % word)
+        if self.gate_exceptions:
+            for test_name, reason in self.gate_exceptions:
+                if test_name not in text or reason not in text:
+                    raise SystemExit(
+                        "gate exception %r:%r must be documented in the release notes (--notes)" % (test_name, reason)
+                    )
         chk = subprocess.run(self.ghc("release", "view", self.tag, "--repo", self.repo), capture_output=True, text=True)
         if chk.returncode != 0:
             self.sh(self.ghc("release", "create", self.tag, "--repo", self.repo, "--title", title, "--notes-file", str(self.notes), "--draft", "--verify-tag"), "gh release create (draft)")
@@ -182,6 +309,8 @@ class Publisher:
         self.log("All %d assets verified by size." % len(order))
 
     def stage_flip(self):
+        if self.require_gate:
+            self.verify_gate_green()
         info = json.loads(self.sh(self.ghc("release", "view", self.tag, "--repo", self.repo, "--json", "assets,isDraft"), "pre-flip check"))
         if not info["isDraft"]:
             raise SystemExit("already public")
@@ -251,6 +380,10 @@ def main(argv=None) -> int:
     ap.add_argument("--gh", default="gh", help="the GitHub CLI program (or a JSON list for another command)")
     ap.add_argument("--remote-url", default=None)
     ap.add_argument("--latest-url", default=None)
+    ap.add_argument("--gate-exception", action="append", default=[], help="N1: allow a specific failing gate check as TEST:REASON (must appear in --notes)")
+    ap.add_argument("--gate-timeout", type=int, default=3600, help="seconds to wait for gate/<tag> workflows (default 3600)")
+    ap.add_argument("--gate-poll", type=int, default=15, help="seconds between gate/<tag> poll checks (default 15)")
+    ap.add_argument("--require-gate", action="store_true", help="require green gate/<tag> checks before git/flip stages")
     a = ap.parse_args(argv)
     try:
         plan = rp.load_plan(a.plan, a.manifest)
@@ -258,7 +391,9 @@ def main(argv=None) -> int:
         sys.exit("PLAN REFUSED: %s" % e)
     if a.stage in WRITING and a.confirm_stage != a.stage:
         sys.exit("the stage %r writes to GitHub: repeat it as --confirm-stage %s to run it" % (a.stage, a.stage))
-    Publisher(plan, a.root, a.src, parse_gh(a.gh), a.notes, a.pub, a.remote_url, a.latest_url).run(a.stage)
+    Publisher(plan, a.root, a.src, parse_gh(a.gh), a.notes, a.pub, a.remote_url, a.latest_url,
+              gate_exceptions=a.gate_exception, gate_timeout=a.gate_timeout, gate_poll=a.gate_poll,
+              require_gate=a.require_gate).run(a.stage)
     print("\nSTAGE %s: done" % a.stage, flush=True)
     return 0
 

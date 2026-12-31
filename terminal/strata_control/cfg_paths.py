@@ -30,7 +30,7 @@ _COMPONENT = re.compile(rf"^(?P<head>.*?{_SEP}components{_SEP})(?P<kind>control|
 # an engine package of a model shape: <components>/shapes/<shape>/engine/<version>-<platform>-<backend>[-<variant>] (QA0234 GHV-N-10033: a removed one in `cwd` stopped every start)
 _SHAPE_COMPONENT = re.compile(rf"^(?P<head>.*?{_SEP}components{_SEP}shapes{_SEP}(?P<shape>[^\\/]+){_SEP})engine{_SEP}(?P<ver>[^\\/]+)(?P<rest>(?:{_SEP}.*)?)$", re.S)
 _VERSION = re.compile(r"^\d+(?:\.\d+)+")
-SKIP_KEYS = ("log",)                      # paths the engine writes, not reads
+SKIP_KEYS = ("log", "api_key", "api_keys", "telemetry_read_key")  # paths the engine writes and auth keys (never rewritten, #12528)
 SKIP_FLAGS = ("--expert-profile-save",)
 
 
@@ -79,6 +79,15 @@ def resolve_path(value: str) -> tuple[str, bool] | None:
     else:
         m = _SHAPE_COMPONENT.match(value)
         if not m:
+            from strata_control import control_paths
+            if control_paths.is_ephemeral_mount(value):
+                if os.path.exists(value):
+                    return None
+                target = _active_control(_components() / "control") or control_paths.this_control()
+                repointed = control_paths.repoint_value(value, target)
+                if repointed != value:
+                    return (repointed, True)
+                return (value, False)
             return None
         shape = m["shape"]
         old = Path(m["head"] + "engine" + os.sep + m["ver"])

@@ -5,6 +5,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -43,20 +44,20 @@ bool json_parse(const char* s, size_t n, Json& out, std::string& err);
 enum Code : int {
     C_S2_K = 2, C_S3_K = 3, C_S4_K = 4, C_S5_K = 5, C_S6_K = 6, C_S2_E8P = 7, C_S8_K = 8, C_MXFP4 = 9,
     C_BF16 = 16, C_F32 = 17, C_I32 = 18, C_I16 = 19, C_U16 = 20, C_U8 = 21,
-    C_IQ1_M = 32, C_IQ2_XXS = 33, C_IQ2_XS = 34, C_IQ2_S = 35,
+    C_IQ1_S = 31, C_IQ1_M = 32, C_IQ2_XXS = 33, C_IQ2_XS = 34, C_IQ2_S = 35,
     C_IQ3_XXS = 36, C_IQ3_S = 37, C_IQ4_XS = 38, C_Q4_K = 39, C_Q8_0 = 40,
 #if defined(STRATA_USE_HIP)
-    C_R4_IQ3S = 41, C_R4_IQ3XXS = 42, C_R4_IQ2_32 = 43, C_R4_IQ2_16 = 44, C_R4_IQ1_16 = 45
+    C_R4_IQ3S = 41, C_R4_IQ3XXS = 42, C_R4_IQ2_32 = 43, C_R4_IQ2_16 = 44, C_R4_IQ1_16 = 45, C_R4_IQ1_32 = 46
 #else
     C_R4_IQ3S_32 = 41, C_R4_IQ3XXS_32 = 42, C_R4_IQ2_32 = 43,
     C_R4_IQ1_32 = 44, C_R4_IQ2_16 = 45, C_R4_IQ1_16 = 46
 #endif
 };
 #if defined(STRATA_USE_HIP)
-inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_M && code <= C_R4_IQ1_16; }
+inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_32; }
 #else
 inline bool code_is_r4(int code) { return code >= C_R4_IQ3S_32 && code <= C_R4_IQ1_16; }
-inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_M && code <= C_R4_IQ1_16; }
+inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_16; }
 inline int r4_code_for(int code) {
     switch (code) {
         case C_IQ3_S:   return C_R4_IQ3S_32;
@@ -64,6 +65,7 @@ inline int r4_code_for(int code) {
         case C_IQ2_XXS: return C_R4_IQ2_32;
         case C_IQ2_XS:  return C_R4_IQ2_16;
         case C_IQ2_S:   return C_R4_IQ2_16;
+        case C_IQ1_S:   return C_R4_IQ1_32;
         case C_IQ1_M:   return C_R4_IQ1_16;
         default:        return 0;
     }
@@ -109,8 +111,10 @@ struct Pack {
     const uint8_t* map = nullptr;
     uint64_t size = 0;
     int fd = -1;
-    void* win_file = nullptr;  // Windows: file HANDLE and mapping HANDLE (unused on POSIX)
+    void* win_file = nullptr;  // Windows: primary file HANDLE and mapping HANDLE (unused on POSIX)
     void* win_map = nullptr;
+    mutable std::mutex win_pool_mu;         // P27: per-thread exclusive Windows read HANDLE pool
+    mutable std::vector<void*> win_pool;    // eliminates NT synchronous file-object lock contention across reader threads
     uint16_t profile = 0;
     uint64_t sec_off[6] = {}, sec_len[6] = {};
     std::string manifest_text;
@@ -136,11 +140,24 @@ struct Pack {
     // Section 1 is read once, sequentially, into RAM (read_sec1) instead of being faulted in page by page
     uint8_t* sec1buf = nullptr;
     bool is_gguf = false;
+    // What a .gguf file holds: the model itself, or one of its two companion files (standard companion layout: mtp-*.gguf, mmproj-*.gguf).
+    // A companion is presented under the tensor names of the DMTP5 / Vision .strata packs, so both loaders read either file.
+    enum GgufKind : uint8_t { GGUF_MODEL = 0, GGUF_MTP = 1, GGUF_VISION = 2 };
+    GgufKind gguf_kind = GGUF_MODEL;
+    bool mx_blocks = false;  // .gguf whose experts are all MXFP4 (Unsloth UD-Q4_K_XL): stored as 17-byte blocks, pread_expert gives the pack's plane layout
+    bool iq_experts() const { return is_gguf && !mx_blocks; }  // experts for the IQ kernels; MXFP4 experts run on the .strata kernels
+    // Files 2..N of a split .gguf.  Offsets are global: file k starts at `base`, the sum of the sizes before it (file 1: 0).
+    struct Part { const uint8_t* map = nullptr; uint64_t base = 0, size = 0; int fd = -1; void* win_file = nullptr; void* win_map = nullptr; };
+    std::vector<Part> parts;
+    const uint8_t* at(uint64_t off) const {
+        for (size_t i = parts.size(); i-- > 0;) if (off >= parts[i].base) return parts[i].map + (off - parts[i].base);
+        return map + off;
+    }
     std::vector<std::vector<uint8_t>> synth_bufs;
     const uint8_t* ptr(const Tensor& t) const {
         if (t.synth_idx >= 0) return synth_bufs[(size_t)t.synth_idx].data();
         if (sec1buf && t.off >= sec_off[1] && t.off + t.bytes <= sec_off[1] + sec_len[1]) return sec1buf + (t.off - sec_off[1]);
-        return map + t.off;
+        return at(t.off);
     }
     bool read_sec1(std::string& err, int threads = 4);
     void release_sec1();
@@ -148,8 +165,12 @@ struct Pack {
     bool pread_all(void* dst, uint64_t off, uint64_t n) const;
     // read one expert slab (contiguous for .strata; separate w1 + w2 slices packed into [0, w2off) + [w2off, bytes) for .gguf)
     bool pread_expert(const Expert& x, void* dst) const;
+    // batch-read many experts into base + offsets[g] using file-offset sorted spans + O_DIRECT on Linux (zero page-cache thrash)
+    bool pread_experts_batch(const std::vector<int>& ids, uint8_t* base, const std::vector<int64_t>& offsets) const;
     const Expert& expert(int moe_slot, int e) const { return experts[(size_t)moe_slot * (size_t)n_experts + (size_t)e]; }
     bool open_gguf(std::string& err);
+    void release_synth() { std::vector<std::vector<uint8_t>>().swap(synth_bufs); }  // after the last ptr() of a companion file
+    bool open_part(const std::string& p, uint64_t base, std::string& err);
 };
 
 }  // namespace ncx

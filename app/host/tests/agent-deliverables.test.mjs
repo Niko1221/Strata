@@ -43,6 +43,15 @@ test('a created file, a changed file and a script-made file are reported once ea
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('the texts kept for comparing take at most 24 MB in all; the files behind that are still known', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-dl2-'));
+  try {
+    const text = 'x'.repeat(199_999) + NL; for (let i = 100; i < 230; i++) writeFileSync(join(dir, i + '.txt'), text);
+    const t = new DeliverableTracker(dir, { now: () => 0 }); t.snapshot();
+    assert.equal(t.bytes, 24_000_000); assert.equal(t.before.size, 130); assert.equal([...t.before.values()].filter(f => f.data).length, 120);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('a snapshot cut short by its time budget never turns the rest of the folder into "new files" (QA report: Edited 308 files)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'strata-dl3-'));
   try {
