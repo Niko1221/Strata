@@ -16,6 +16,7 @@ The older community GGUF engine and its test double use the following protocol.
              per request:  [RESUME n]  PP <done> <total> <ms> <tok/s>  (T <id>)...  DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <mtp_accepted> <mtp_drafted> <reused>      ERR <code or text>
              finish = stop | length | stopped (a STOP; the other engines say cancel: serve reads both)
     stdin    GEN <max_new> [temperature=T | temp=T] [top_p=P] [min_p=M] [top_k=K] [seed=S] [prefill=1] <id>,<id>,...      STOP      QUIT | EXIT
+             VRAM [reserve_mib [device]]    (#533, ncx --vram-elastic): answers `VRAM reserve_mib=... expert_slots=...` or `ERR ...`
              Defaults of the engine: greedy (temperature 0), top_p 1.0, min_p 0.005, top_k 0, seed 42.  An unknown key=value is IGNORED (no error): `image=<path>` does nothing here yet.
              Serve applies the model card's sampling (temperature 1.0, top_p 1.0, min_p 0.005) to a request that names none.
              Predicted outputs (nc/fastmtp, ncx_serve.inc): the GEN key `predict=<id,id,...>` (the client's `prediction` as ids; GREEDY requests only, a sampled request decodes plain) and, in DONE,
@@ -688,6 +689,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     out = memory_args(args, cfg, overrides, exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
+    # #533 (opt-in): "vram_elastic": true - the ncx expert pool stays VMM-backed so POST /v1/vram can resize it.
+    if cfg.get("vram_elastic") is True and "--vram-elastic" not in out:
+        out.append("--vram-elastic")
     if announce and (sycl or slots == 1):
         note = drafting_default_note(cfg, out, exe=exe)
         if note:

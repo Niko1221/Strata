@@ -988,11 +988,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
 #endif
     const int expert_cache_mib = (int)((e.bytes_experts + (e.peer ? e.peer->shard_bytes(1) : 0ull) + 524288ull) / 1048576ull);
     const std::string batch_info = batching ? " byield=1 batch_slots=" + std::to_string(e.batch_slots) : "";
+    const int total_experts_info = (int)e.pack.experts.size();
+    // Without --vram-elastic the INFO fields keep their pre-#533 values; with it, report the live hot slots and mapped pool.
+    const int vram_experts_info = e.vram_elastic ? (e.tier.full ? total_experts_info : std::min(total_experts_info, e.tier.nhot_active))
+                                                 : (e.tier.full ? total_experts_info : e.tier.nslots);
+    const int cache_mib_info = e.vram_elastic ? (int)(e.pool_arena.mapped_bytes() >> 20) : expert_cache_mib;
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=%s gpus=%d blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d%s\n",
-                backend, e.peer ? 2 : 1, VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), expert_cache_mib, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, slot_cache ? 1 : 0,
-                conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0, batch_info.c_str());
+                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d vram_elastic=%d%s\n",
+                backend, e.peer ? 2 : 1, VOCAB, tmax, vram_experts_info, total_experts_info, e.vram_elastic ? vram_experts_info : (e.tier.full ? total_experts_info : e.tier.nslots),
+                total_experts_info, cache_mib_info, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, slot_cache ? 1 : 0,
+                conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0, e.vram_elastic ? 1 : 0, batch_info.c_str());
     std::printf("READY %d stop hold%s", e.max_ctx, batching ? " holdb" : "");
 #if !defined(STRATA_USE_HIP)
     std::printf(" head_loras=%zu", e.head_loras.size());
@@ -1210,6 +1215,44 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             q.cmds.pop_front();
         }
         if (line == "QUIT" || line == "EXIT") break;
+        if (line.rfind("VRAM", 0) == 0 && (line.size() == 4 || line[4] == ' ')) {
+            // #533: VRAM [reserve_mib [device]] - keep reserve_mib MiB free on the card (no number: grow the full pool back).
+            long long reserve = -1;
+            int dev = -1;
+            bool bad = false;
+            std::istringstream viss(line.substr(4));
+            std::string tok_s;
+            int ntok = 0;
+            while (viss >> tok_s) {
+                ++ntok;
+                if (tok_s.empty() || tok_s[0] == '-') { bad = true; break; }
+                if (ntok == 1) {
+                    char* endp = nullptr;
+                    reserve = std::strtoll(tok_s.c_str(), &endp, 10);
+                    if (!endp || *endp != '\0') { bad = true; break; }
+                } else if (ntok == 2) {
+                    char* endp = nullptr;
+                    dev = (int)std::strtol(tok_s.c_str(), &endp, 10);
+                    if (!endp || *endp != '\0') { bad = true; break; }
+                } else { bad = true; break; }
+            }
+            if (bad) { std::printf("ERR invalid VRAM command\n"); std::fflush(stdout); continue; }
+            if (ntok == 0) { reserve = -1; dev = 0; }
+            if (ntok == 1) dev = 0;
+            long long out_r = 0, out_free = 0, out_mapped = 0;
+            std::string verr;
+            if (!e.vram_resize(reserve, dev, &out_r, &out_free, &out_mapped, verr)) {
+                std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            std::printf("VRAM reserve_mib=%lld expert_slots=%d expert_slots_full=%d expert_cache_mib=%lld expert_cache_full_mib=%lld "
+                        "vram_free_mib=%lld prompt_chunk=%d cards=0:%lld:%lld device=0 vram_free_on_device_mib=%lld\n",
+                        out_r, (int)e.tier.nhot_active, (int)e.tier.nhot, out_mapped,
+                        (long long)(e.pool_arena.reserved_bytes() >> 20), out_free, (int)e.Tmax, out_mapped, out_free, out_free);
+            std::fflush(stdout);
+            continue;
+        }
         if (line.rfind("BSTOP ", 0) == 0) {
             int i = -1;
             if (std::istringstream(line.substr(6)) >> i && i >= 0 && i < e.batch_slots && batch.slots[i].parked)

@@ -395,6 +395,22 @@ public:
         return freed;
     }
 
+    // Unmap whole tail chunks until at least `want` bytes are freed, never unmapping a chunk below `floor_bytes`.
+    size_t trim_bytes(size_t want, size_t floor_bytes) {
+        if (!va_ || want == 0) return 0;
+        const size_t floor = round_up(floor_bytes);
+        size_t freed = 0;
+        while (freed < want && !chunks_.empty() && chunks_.back().off >= floor) {
+            const Chunk c = chunks_.back();
+            chunks_.pop_back();
+            hipMemUnmap(va_ + c.off, c.size);
+            hipMemRelease(c.h);
+            mapped_ = c.off;
+            freed += c.size;
+        }
+        return freed;
+    }
+
     size_t grow_to(size_t target_bytes) {
         if (!va_) return 0;
         const size_t prev_mapped = mapped_;
@@ -736,6 +752,23 @@ public:
         const size_t keep = round_up(keep_bytes);
         size_t freed = 0;
         while (!chunks_.empty() && chunks_.back().off >= keep) {
+            const Chunk c = chunks_.back();
+            chunks_.pop_back();
+            a.unmap(va_ + c.off, c.size);
+            a.release(c.h);
+            mapped_ = c.off;
+            freed += c.size;
+        }
+        return freed;
+    }
+
+    // Unmap whole tail chunks until at least `want` bytes are freed, never unmapping a chunk below `floor_bytes`.
+    size_t trim_bytes(size_t want, size_t floor_bytes) {
+        if (!va_ || want == 0) return 0;
+        const auto& a = strata::nemochonk::NcVmmApi::get();
+        const size_t floor = round_up(floor_bytes);
+        size_t freed = 0;
+        while (freed < want && !chunks_.empty() && chunks_.back().off >= floor) {
             const Chunk c = chunks_.back();
             chunks_.pop_back();
             a.unmap(va_ + c.off, c.size);

@@ -49,6 +49,13 @@ class KindTest(unittest.TestCase):
         self.assertIn("--elastic", got)
         for banned in ("--draft", "--spec", "--batch", "--vram-reserve-mib", "--resident-budget-gib"):
             self.assertNotIn(banned, K.engine_args({"args": ["--model", "M"]}))
+        # #533: the config key turns on the ncx VMM expert pool (POST /v1/vram), once; a hand-written user arg passes through too.
+        base = ["--model", "M.strata", "--ctx", "8192"]
+        self.assertNotIn("--vram-elastic", K.engine_args({"args": list(base)}))
+        self.assertEqual(K.engine_args({"args": list(base), "vram_elastic": True}), base + ["--vram-elastic"])
+        self.assertEqual(K.engine_args({"args": list(base), "vram_elastic": "yes"}), base)
+        once = K.engine_args({"args": list(base) + ["--vram-elastic"], "vram_elastic": True})
+        self.assertEqual(once.count("--vram-elastic"), 1)
 
     def test_a_packs_drafter_and_pictures_follow_the_run_configs_keys(self):
         from unittest import mock

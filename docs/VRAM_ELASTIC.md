@@ -96,6 +96,29 @@ expert outside the cache), but I have not run a fault-injection test of these tw
    where the adaptive tier already brought an expert back, the layer's most-routed missing expert takes the slot **(code)**.
    Check `expert_cache_mib` against `expert_cache_full_mib` to know it is whole again.
 
+## NemoChonk packs (`ncx` runtime)
+
+The Mistral 5 NemoChonk packs (`strata-nemochonk`, the `ncx` runtime for `.strata` packs) accept the same opt-in switch
+(`"vram_elastic": true` in the config, engine flag `--vram-elastic`) and answer the same serve `VRAM <reserve_mib> [dev]`
+command, and so the same `POST /v1/vram`:
+
+- With `--vram-elastic` the routed-expert store is always a VMM-backed pool (`PoolArena`, 2 MiB granule, 16 MiB hot chunks),
+  even when every expert would fit in one block: so `POST /v1/vram` can unmap the coldest hot slots and map them again later.
+  `VRAM` with no number (`{"reserve_mib": null}`) only grows the full pool back and never shrinks; `0` grows it as far as the
+  driver allows. The scratch region used by prefill batches and the last two hot slots stay mapped: the call answers 200
+  with the free VRAM it could reach.
+- Shrinking evicts the tail (coldest, per the pack prior and LRU) hot experts; a request whose experts are no longer resident
+  still answers, from pinned/pageable host RAM or the pack (slower). Growing puts the same experts back into the same slots
+  and reports the full slot count again.
+- Not with `--peer-device`, not on HIP, and only with `--serve`; the engine prints `--vram-elastic is off: ...` and starts
+  as before. The `INFO` line carries `vram_elastic=0|1`; `GET /v1/status` shows `vram.elastic`.
+- Measured on an A100-SXM4-80GB (GPU 1, `--ctx 8192`, NemoChonk-Nano-95B-A7B Ultra, CUDA 12.4, 2026-12-30, on
+  v0.2.47 base): `--vram-gib 20` gives 4,291 hot slots / 14,080 MiB pool / 60,524 MiB start reserve; `{"reserve_mib": 70000}`
+  shrank on the fly to 1,277 slots / 4,480 MiB / 70,012 MiB free (GPU use 20,638 -> 11,038 MiB) and `{"reserve_mib": null}`
+  grew back to 4,291 slots / 14,080 MiB / 20,638 MiB used; greedy answers stayed token-identical before, while shrunk and
+  after the grow. On the same card with `--vram-gib 40` (v0.2.46 base): 10,918 slots / 40,016 MiB start reserve, shrink to
+  7,617 slots / 50,004 MiB free, grow back to 10,918 slots, token-identical too.
+
 ## Unload, restart and crash
 
 - The server remembers the last `reserve_mib` **in memory** and sends it again after the engine has started again
