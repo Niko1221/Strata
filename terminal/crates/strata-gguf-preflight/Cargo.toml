@@ -1,9 +1,10 @@
 [package]
 name = "strata-gguf-preflight"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.77"
-license = "MIT"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Bounded, constant-memory GGUF v3 metadata and tensor-directory preflight for Strata."
 
-[dependencies]
+[lints]
+workspace = true
