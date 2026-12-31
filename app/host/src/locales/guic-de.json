@@ -345,5 +345,6 @@
   "guic159": "{0} ausgewählt",
   "guic160": "{0} Chats in den Papierkorb verschieben?",
   "guic161": "{0} Chats endgültig löschen?",
-  "guic162": "Du kannst diese Chats sieben Tage lang wiederherstellen. Originaldateien bleiben auf deinem Computer."
+  "guic162": "Du kannst diese Chats sieben Tage lang wiederherstellen. Originaldateien bleiben auf deinem Computer.",
+  "guic163": "Modell konnte nicht geladen werden"
 }

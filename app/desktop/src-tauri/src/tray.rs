@@ -8,7 +8,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager,
 };
@@ -18,12 +18,19 @@ const ID: &str = "strata-tray";
 struct State {
     latest: String,
     extra: &'static str,
+    engine_state: String,
+    engine_model: String,
+    can_load_last: bool,
+    can_unload: bool,
     pending: Option<(&'static str, String)>,
     quit: Option<String>,
 }
 struct Tray {
     state: Mutex<State>,
     reachable: AtomicBool,
+    engine_status: MenuItem<tauri::Wry>,
+    engine_load: MenuItem<tauri::Wry>,
+    engine_unload: MenuItem<tauri::Wry>,
     latest: MenuItem<tauri::Wry>,
     extra: MenuItem<tauri::Wry>,
     wake: SyncSender<()>,
@@ -97,10 +104,148 @@ fn labels(language: &str) -> [&'static str; 5] {
     }
 }
 
+fn engine_labels(language: &str) -> [&'static str; 6] {
+    match language {
+        "de" => [
+            "Engine gestoppt",
+            "Wird geladen",
+            "Aktiv",
+            "Laden fehlgeschlagen",
+            "Letztes Modell laden",
+            "Modell entladen",
+        ],
+        "es" => [
+            "Motor detenido",
+            "Cargando",
+            "En ejecución",
+            "Error al cargar",
+            "Cargar último modelo",
+            "Descargar modelo",
+        ],
+        "fr" => [
+            "Moteur arrêté",
+            "Chargement",
+            "En cours",
+            "Échec du chargement",
+            "Charger le dernier modèle",
+            "Décharger le modèle",
+        ],
+        "pt" => [
+            "Motor parado",
+            "Carregando",
+            "Em execução",
+            "Falha ao carregar",
+            "Carregar último modelo",
+            "Descarregar modelo",
+        ],
+        "zh" => [
+            "引擎已停止",
+            "正在加载",
+            "运行中",
+            "加载失败",
+            "加载上次使用的模型",
+            "卸载模型",
+        ],
+        "ja" => [
+            "エンジン停止中",
+            "読み込み中",
+            "実行中",
+            "読み込み失敗",
+            "前回のモデルを読み込む",
+            "モデルをアンロード",
+        ],
+        "ko" => [
+            "엔진 중지됨",
+            "불러오는 중",
+            "실행 중",
+            "불러오기 실패",
+            "마지막 모델 불러오기",
+            "모델 언로드",
+        ],
+        "ru" => [
+            "Движок остановлен",
+            "Загрузка",
+            "Работает",
+            "Ошибка загрузки",
+            "Загрузить последнюю модель",
+            "Выгрузить модель",
+        ],
+        "he" => [
+            "המנוע נעצר",
+            "טוען",
+            "פועל",
+            "הטעינה נכשלה",
+            "טען את המודל האחרון",
+            "פרוק מודל",
+        ],
+        _ => [
+            "Engine stopped",
+            "Loading",
+            "Running",
+            "Load failed",
+            "Load last model",
+            "Unload model",
+        ],
+    }
+}
+
+/// Sanitize a short model display label for the tray menu (never paths, URLs, or control chars).
+fn sanitize_model_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains("://")
+    {
+        return String::new();
+    }
+    trimmed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn normalize_engine_state(raw: &str) -> &'static str {
+    match raw {
+        "loading" => "loading",
+        "running" => "running",
+        "error" => "error",
+        _ => "stopped",
+    }
+}
+
+fn engine_status_text(language: &str, state: &str, model: &str) -> String {
+    let words = engine_labels(language);
+    let prefix = match state {
+        "loading" => words[1],
+        "running" => words[2],
+        "error" => words[3],
+        _ => return words[0].to_string(),
+    };
+    if model.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}: {model}")
+    }
+}
+
+fn should_show_window(id: &str) -> bool {
+    !matches!(id, "engine-load" | "engine-unload")
+}
+
 impl State {
     fn queue(&mut self, id: &str) -> bool {
         self.quit = None;
         self.pending = match id {
+            "engine-status" if self.engine_state == "error" => {
+                Some(("engine_error", String::new()))
+            }
+            "engine-load" if self.can_load_last => Some(("load_last", String::new())),
+            "engine-unload" if self.can_unload => Some(("unload", String::new())),
             "latest" if !self.latest.is_empty() => Some(("latest", self.latest.clone())),
             "new" => Some(("new", String::new())),
             "monitor" => Some(("monitor", String::new())),
@@ -407,11 +552,24 @@ fn menu_event(app: &AppHandle, id: &str, port: u16) {
         }
         None => {}
     }
-    if !matches!(id, "open" | "latest" | "new" | "monitor" | "extra" | "quit") {
+    if !matches!(
+        id,
+        "open"
+            | "engine-status"
+            | "engine-load"
+            | "engine-unload"
+            | "latest"
+            | "new"
+            | "monitor"
+            | "extra"
+            | "quit"
+    ) {
         return;
     }
     log(&format!("tray menu action: {id}"));
-    show_main(app);
+    if should_show_window(id) {
+        show_main(app);
+    }
     let Some(t) = app.try_state::<Tray>() else {
         return;
     };
@@ -497,7 +655,13 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let prefs = read_prefs();
     let (open, quit, tip) = tray_labels(&prefs.language);
     let words = labels(&prefs.language);
+    let eng_words = engine_labels(&prefs.language);
     let item = |id, label, enabled| MenuItem::with_id(app, id, label, enabled, None::<&str>);
+    let engine_status = item("engine-status", eng_words[0], false)?;
+    let engine_load = item("engine-load", eng_words[4], false)?;
+    let engine_unload = item("engine-unload", eng_words[5], false)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
     let latest = item("latest", words[0], false)?;
     let extra = item("extra", words[3], true)?;
     let (reload, logs) = recovery_labels(&prefs.language);
@@ -505,6 +669,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         app,
         &[
             &item("open", open, true)?,
+            &sep1,
+            &engine_status,
+            &engine_load,
+            &engine_unload,
+            &sep2,
             &latest,
             &item("new", words[1], true)?,
             &item("monitor", words[2], true)?,
@@ -548,8 +717,12 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         wake,
         state: Mutex::new(State {
             extra: "downloads",
+            engine_state: "stopped".into(),
             ..Default::default()
         }),
+        engine_status,
+        engine_load,
+        engine_unload,
         latest,
         extra,
         reachable: AtomicBool::new(!cfg!(target_os = "linux")),
@@ -601,15 +774,33 @@ pub fn sync(app: &AppHandle, path: &str) -> serde_json::Value {
     } else {
         "downloads"
     };
-    let (pending, enable, change) = {
+    let engine_state = normalize_engine_state(&param("engine_state")).to_string();
+    let engine_model = sanitize_model_name(&param("engine_model"));
+    let can_load_last = param("can_load_last") == "1";
+    let can_unload = param("can_unload") == "1";
+    let (pending, enable, change, eng_changed, load_changed, unload_changed) = {
         let Ok(mut s) = t.state.lock() else {
             return serde_json::json!({"available":false});
         };
         let enable = s.latest.is_empty() == has_latest;
         let change = s.extra != extra;
+        let eng_changed = s.engine_state != engine_state || s.engine_model != engine_model;
+        let load_changed = s.can_load_last != can_load_last;
+        let unload_changed = s.can_unload != can_unload;
         s.latest = latest;
         s.extra = extra;
-        (s.pending.take(), enable, change)
+        s.engine_state = engine_state.clone();
+        s.engine_model = engine_model.clone();
+        s.can_load_last = can_load_last;
+        s.can_unload = can_unload;
+        (
+            s.pending.take(),
+            enable,
+            change,
+            eng_changed,
+            load_changed,
+            unload_changed,
+        )
     };
     // Update existing items. Linux does not support replacing the menu.
     if enable {
@@ -619,6 +810,19 @@ pub fn sync(app: &AppHandle, path: &str) -> serde_json::Value {
         let _ = t
             .extra
             .set_text(labels(&read_prefs().language)[if extra == "updates" { 4 } else { 3 }]);
+    }
+    if eng_changed {
+        let lang = read_prefs().language;
+        let _ = t
+            .engine_status
+            .set_text(engine_status_text(&lang, &engine_state, &engine_model));
+        let _ = t.engine_status.set_enabled(engine_state == "error");
+    }
+    if load_changed {
+        let _ = t.engine_load.set_enabled(can_load_last);
+    }
+    if unload_changed {
+        let _ = t.engine_unload.set_enabled(can_unload);
     }
     serde_json::json!({"available": available(app), "action":pending})
 }
@@ -755,5 +959,46 @@ mod tests {
         );
         assert_eq!(envs.get("PATH").map(String::as_str), Some("/usr/bin"));
         assert!(!envs.contains_key("LD_LIBRARY_PATH"));
+    }
+
+    #[test]
+    fn engine_tray_labels_sanitization_and_actions() {
+        let en = engine_labels("en");
+        for lang in ["de", "es", "fr", "pt", "zh", "ja", "ko", "ru", "he"] {
+            let loc = engine_labels(lang);
+            for i in 0..6 {
+                assert!(!loc[i].is_empty() && loc[i] != en[i], "lang={lang} idx={i}");
+            }
+        }
+        assert_eq!(sanitize_model_name("Qwen4-35B-A3B"), "Qwen4-35B-A3B");
+        assert_eq!(sanitize_model_name("C:\\models\\secret.gguf"), "");
+        assert_eq!(sanitize_model_name("/home/user/model"), "");
+        assert_eq!(sanitize_model_name("http://127.0.0.1/x"), "");
+        assert_eq!(sanitize_model_name(&"a".repeat(80)).len(), 48);
+
+        assert_eq!(engine_status_text("en", "stopped", "Qwen4"), "Engine stopped");
+        assert_eq!(engine_status_text("en", "running", "Qwen4"), "Running: Qwen4");
+        assert_eq!(engine_status_text("en", "loading", "Qwen4"), "Loading: Qwen4");
+        assert_eq!(engine_status_text("en", "error", "Qwen4"), "Load failed: Qwen4");
+
+        // Load/unload from tray keep a hidden window hidden; clicking an error opens the window.
+        assert!(!should_show_window("engine-load"));
+        assert!(!should_show_window("engine-unload"));
+        assert!(should_show_window("engine-status"));
+        assert!(should_show_window("open"));
+
+        let mut s = State::default();
+        assert!(!s.queue("engine-status"));
+        assert!(!s.queue("engine-load"));
+        assert!(!s.queue("engine-unload"));
+        s.engine_state = "error".into();
+        assert!(s.queue("engine-status"));
+        assert_eq!(s.pending.take(), Some(("engine_error", String::new())));
+        s.can_load_last = true;
+        assert!(s.queue("engine-load"));
+        assert_eq!(s.pending.take(), Some(("load_last", String::new())));
+        s.can_unload = true;
+        assert!(s.queue("engine-unload"));
+        assert_eq!(s.pending.take(), Some(("unload", String::new())));
     }
 }

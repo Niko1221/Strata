@@ -2880,9 +2880,16 @@ async function api(req, res, path, method, url) {
   if (is('POST', '/api/file-notices')) return send({ notices: takeFileNotices() });
   if (path === '/api/shell/tray' && method === 'POST') {
     const b = await readBody(req);
+    const engineState = ['stopped', 'loading', 'running', 'error'].includes(b.engineState) ? b.engineState : 'stopped';
+    const rawModel = typeof b.engineModel === 'string' ? b.engineModel.trim() : '';
+    const engineModel = rawModel && !/[\\/]|\.\.|:\/\//.test(rawModel) ? rawModel.replace(/[\r\n\t\x00-\x1f]/g, '').slice(0, 48).trim() : '';
     const flags = typeof b.quit === 'string' ? { quit: b.quit.slice(0, 128) } : {
       latest: typeof b.latest === 'string' ? b.latest.slice(0, 200) : '',
       update: b.update === true ? '1' : '0', downloads: b.downloads === true ? '1' : '0',
+      engine_state: engineState,
+      engine_model: engineModel,
+      can_load_last: b.canLoadLast === true ? '1' : '0',
+      can_unload: b.canUnload === true ? '1' : '0',
     };
     const result = await appUi.tray(flags);
     if (result.action?.[0] === 'latest') {

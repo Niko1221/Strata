@@ -345,5 +345,6 @@
   "guic159": "{0} sélectionné(s)",
   "guic160": "Déplacer {0} chats vers la corbeille ?",
   "guic161": "Supprimer définitivement {0} chats ?",
-  "guic162": "Vous pouvez restaurer ces chats pendant sept jours. Les fichiers d’origine restent sur votre ordinateur."
+  "guic162": "Vous pouvez restaurer ces chats pendant sept jours. Les fichiers d’origine restent sur votre ordinateur.",
+  "guic163": "Échec du chargement du modèle"
 }

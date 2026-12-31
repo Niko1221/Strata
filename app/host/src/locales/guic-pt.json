@@ -345,5 +345,6 @@
   "guic159": "{0} selecionado(s)",
   "guic160": "Mover {0} chats para a Lixeira?",
   "guic161": "Excluir {0} chats permanentemente?",
-  "guic162": "Você pode restaurar estes chats por sete dias. Os arquivos originais continuam no seu computador."
+  "guic162": "Você pode restaurar estes chats por sete dias. Os arquivos originais continuam no seu computador.",
+  "guic163": "Falha ao carregar o modelo"
 }

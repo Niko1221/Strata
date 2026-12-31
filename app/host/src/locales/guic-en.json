@@ -345,5 +345,6 @@
   "guic159": "{0} selected",
   "guic160": "Move {0} chats to Trash?",
   "guic161": "Delete {0} chats permanently?",
-  "guic162": "You can restore these chats for seven days. Original files stay on your computer."
+  "guic162": "You can restore these chats for seven days. Original files stay on your computer.",
+  "guic163": "Model load failed"
 }
