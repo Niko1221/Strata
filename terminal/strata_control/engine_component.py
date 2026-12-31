@@ -645,12 +645,40 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
         return chosen, "saved choice"
     if host_platform().startswith("macos"):
         return "metal", "platform"
-    key = (environ.get(ENV_BACKEND, ""), chosen, host_platform())
+    key = (environ.get(ENV_BACKEND, ""), chosen, host_platform(), os.name)
     if key in _BACKEND_CACHE:
         return _BACKEND_CACHE[key]
-    result = _detect_backend_probes()
+    result = _backend_disk_read(key, environ) or _detect_backend_probes()
     _BACKEND_CACHE[key] = result
+    _backend_disk_write(key, result, environ)
     return result
+
+
+_BACKEND_DISK_TTL_S = 86400        # the cards do not change between commands; a cold driver costs up to 8 s per probe
+
+
+def _backend_disk_file(environ) -> Path:
+    return components_dir(environ) / ".backend-cache.json"
+
+
+def _backend_disk_read(key, environ):
+    try:
+        data = json.loads(_backend_disk_file(environ).read_text(encoding="utf-8"))
+        if tuple(data.get("key") or ()) == key and time.time() - float(data.get("ts") or 0) < _BACKEND_DISK_TTL_S:
+            backend, how = data["result"]
+            return (backend, how) if isinstance(backend, (str, type(None))) and isinstance(how, str) else None
+    except Exception:                                    # noqa: BLE001 - no cache, no answer: probe as before
+        pass
+    return None
+
+
+def _backend_disk_write(key, result, environ) -> None:
+    try:
+        path = _backend_disk_file(environ)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"key": list(key), "result": list(result), "ts": time.time()}), encoding="utf-8")
+    except Exception:                                    # noqa: BLE001 - the cache is an optimisation, never a failure
+        pass
 
 
 def _detect_backend_probes() -> tuple[str | None, str]:
