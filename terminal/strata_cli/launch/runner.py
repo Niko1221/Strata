@@ -670,9 +670,23 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         if getattr(s, "engram_path", None):
             put("--engram", str(s.engram_path))
             cfg["hy4_engram"] = str(s.engram_path)
-        if s.vision == "off" and "--vision-shard" in args:
-            i = args.index("--vision-shard")
-            del args[i:i + 2]
+        if s.vision == "off":
+            for flag in ("--vision-shard", "--vision-mode"):
+                if flag in args:
+                    i = args.index(flag)
+                    del args[i:i + 2]
+        elif s.vision in ("on", "gpu", "cpu"):
+            if "--vision-shard" not in args:
+                from strata_control import hy4_flash as _HF
+                if not getattr(s, "model_path", None):
+                    base_model, base_vis = _hy4_base_paths(cfg)
+                    if base_model:
+                        s.model_path = base_model
+                    if base_vis and not getattr(s, "_base_vision_shard", None):
+                        s._base_vision_shard = base_vis
+                put("--vision-shard", str(_HF.vision_shard(s)))
+            if s.vision in ("gpu", "cpu"):
+                put("--vision-mode", s.vision)
         hy_word = getattr(s, "effort", None) or getattr(s, "thinking", None)
         if hy_word:
             from strata_control import hy4_flash as _HF
@@ -686,6 +700,31 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         args.append("--vision")
     cfg["args"] = args
     return cfg
+
+
+def _hy4_base_paths(base: dict) -> tuple[str | None, str | None]:
+    """#12610: extract (model_path, vision_shard) from a saved hy4-flash run config's args/vision/env."""
+    raw_args = base.get("args")
+    args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+
+    def _flag(*names: str) -> str | None:
+        for i, tok in enumerate(args):
+            if tok in names and i + 1 < len(args) and not args[i + 1].startswith("--"):
+                return args[i + 1]
+            for name in names:
+                if tok.startswith(name + "="):
+                    val = tok.split("=", 1)[1]
+                    if val:
+                        return val
+        return None
+
+    model_path = _flag("--native", "--model") or (str(base["model_path"]) if base.get("model_path") else None)
+    vision_path = _flag("--vision-shard", "--mmproj")
+    if not vision_path and isinstance(base.get("vision"), dict) and base["vision"].get("mmproj"):
+        vision_path = str(base["vision"]["mmproj"])
+    if not vision_path and isinstance(base.get("env"), dict) and base["env"].get("STRATA_HY4_FLASH_VISION_SHARD"):
+        vision_path = str(base["env"]["STRATA_HY4_FLASH_VISION_SHARD"])
+    return model_path, vision_path
 
 
 def as_started(cfg: dict) -> dict:
@@ -1119,8 +1158,6 @@ def apply_user_defaults(cfg: dict, base: dict, defaults: dict) -> dict:
             merged = dict(cfg["sampling"]) if isinstance(cfg.get("sampling"), dict) else {}
             merged[key.split(".", 1)[1]] = value
             cfg["sampling"] = merged
-        elif key == "lazy_load" and value and cfg.get("vision"):
-            continue                                         # lazy loading is text-only
         else:
             cfg[key] = value
         applied[key] = value
@@ -1160,8 +1197,6 @@ def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False, bas
     for key in WEB_SETTINGS_KEYS:
         if key not in prev or untouched_default(key):
             continue
-        if key == "lazy_load" and prev[key] and cfg.get("vision"):
-            continue                                         # lazy loading is text-only; the page itself refuses it for a picture model
         cfg[key] = prev[key]
     # #11947: a hand-edited server setting with no Settings-view control.
     if isinstance(prev.get("think_eos_ban"), bool):
@@ -1226,12 +1261,42 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     cfg = json.loads(json.dumps(base))
     cfg["host"] = acc.host_for(s.access, s.listen)
     cfg["port"] = int(s.port)
-    if s.api_key:
+    env_key_var = getattr(s, "api_key_env", None)
+    if not env_key_var and s.api_key:
+        env_strata = os.environ.get("STRATA_API_KEY")
+        if env_strata and s.api_key == env_strata:
+            env_key_var = "STRATA_API_KEY"
+    if env_key_var:
+        # #12675: never persist an env-sourced API key in plaintext inside launch/*.json.
+        cfg["api_key_env"] = env_key_var
+        cfg.pop("api_key", None)
+    elif s.api_key:
         cfg["api_key"] = s.api_key
+        cfg.pop("api_key_env", None)
     elif s.no_key and s.access != "local":
         cfg["api_key"] = "none"                              # served without a key on purpose (the server warns once at start)
-    else:
+        cfg.pop("api_key_env", None)
+    elif s.no_key:
         cfg.pop("api_key", None)
+        cfg.pop("api_key_env", None)
+    else:
+        # #12528 / #12675: preserve a non-empty manual api_key or api_key_env from the source run config.
+        existing_env = base.get("api_key_env")
+        existing_key = base.get("api_key")
+        has_existing_env = isinstance(existing_env, str) and bool(existing_env.strip())
+        has_existing = (
+            (isinstance(existing_key, str) and bool(existing_key.strip()) and existing_key.strip().lower() != "none")
+            or (isinstance(existing_key, list) and any(isinstance(x, str) and bool(x.strip()) for x in existing_key))
+        )
+        if has_existing_env:
+            cfg["api_key_env"] = existing_env.strip()
+            cfg.pop("api_key", None)
+        elif has_existing:
+            cfg["api_key"] = existing_key
+            cfg.pop("api_key_env", None)
+        else:
+            cfg.pop("api_key", None)
+            cfg.pop("api_key_env", None)
     chosen = s.drafting
     if chosen:                                               # strata_control/drafting.py: serve/server.py applies it at every start
         cfg["drafting"] = chosen
@@ -1518,6 +1583,29 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             vision["max_tokens"] = s.vision_tokens
     if s.family == "glimmer" or str(cfg.get("arch") or "").lower() == "muse-glimmer":
         cfg = apply_choices(cfg, s)
+    if str(cfg.get("arch") or "").lower() == "hy4-flash" and s.vision in ("on", "gpu", "cpu", "off"):
+        cargs_h = [str(a) for a in cfg.get("args") or []]
+        if s.vision == "off":
+            for flag in ("--vision-shard", "--vision-mode"):
+                if flag in cargs_h:
+                    at = cargs_h.index(flag)
+                    del cargs_h[at:at + 2]
+        else:
+            if "--vision-shard" not in cargs_h:
+                from strata_control import hy4_flash as _HF
+                base_model, base_vis = _hy4_base_paths(cfg)
+                if not getattr(s, "model_path", None) and base_model:
+                    s.model_path = base_model
+                if base_vis and not getattr(s, "_base_vision_shard", None):
+                    s._base_vision_shard = base_vis
+                cargs_h += ["--vision-shard", str(_HF.vision_shard(s))]
+            if s.vision in ("gpu", "cpu"):
+                if "--vision-mode" in cargs_h:
+                    at = cargs_h.index("--vision-mode")
+                    cargs_h[at + 1] = s.vision
+                else:
+                    cargs_h += ["--vision-mode", s.vision]
+        cfg["args"] = cargs_h
     stamp = _effort_of(base)
     if stamp:
         cfg[EFFORT_BASE_KEY] = stamp                            # what the installed config said when this copy was made (effort_moved)
@@ -2006,6 +2094,43 @@ class Runner:
         except Exception:                                    # noqa: BLE001
             return None
 
+    def shape_engine_hardware(self) -> dict | None:
+        """When GPUs were selected, use them to choose the shape engine package."""
+        if not self.s.gpus:
+            return None
+        from strata_control import updater
+        try:
+            visible = ",".join(str(int(g)) for g in self.s.gpus)
+            return updater.detect_hardware({**os.environ, "HIP_VISIBLE_DEVICES": visible})
+        except Exception:  # noqa: BLE001 - fall back to probing the whole PC
+            return None
+
+    def missing_hip_shape_note(self, shape: str) -> str:
+        """Report a known missing HIP package during an explicit launch plan."""
+        from strata_control import acquisition
+        if not self.look_up_feed or acquisition.is_forbidden():
+            return ""
+        import argparse
+        from strata_cli import update_cmd
+        from strata_control import engine_component as ec, feed, shape_engine, signing, updater
+
+        try:
+            hardware = self.shape_engine_hardware() or updater.detect_hardware()
+            if hardware.get("backend") != "hip" or not hardware.get("gfx"):
+                return ""
+            root = Path(self.components_dir) if self.components_dir else ec.components_dir()
+            source = update_cmd._feed_source(argparse.Namespace(feed=self.feed), root)
+            last = (updater.State(root).data.get("feed") or {}).get("sequence")
+            verified = feed.fetch(source, signing.load_trusted_keys(), timeout=3.0, channel="stable", last_sequence=last)
+            title = shape_engine.shown(shape, self.model_title())
+            package, _ = shape_engine.choose(verified, shape, hardware, title=title)
+        except Exception:  # noqa: BLE001 - an unavailable feed leaves the package choice unknown
+            return ""
+        if package is not None:
+            return ""
+        gfx = hardware.get("gfx_main") or ", ".join(hardware["gfx"])
+        return f"The update feed has no HIP engine for {title} on this computer ({gfx})."
+
     def ensure_shape_engine(self, shape: str) -> None:
         """Step 1 for a model of its own shape: the engine of that shape is installed (and the feed's newer one fetched), next to the Strata engine, which is not touched."""
         import argparse
@@ -2017,14 +2142,7 @@ class Runner:
         self.emit("engine", shape_engine.WORDS["checking"].format(model=name))
         source = update_cmd._feed_source(argparse.Namespace(feed=self.feed or os.environ.get("STRATA_UPDATE_FEED")), root or ec.components_dir())
         said: list[str] = []
-        hardware = None
-        if self.s.gpus:
-            # the cards this launch runs on pick the engine package on a PC with AMD cards of different families (the package choice follows HIP_VISIBLE_DEVICES, QA0234 QA34-AMD-d: `--gpu 1` got the other card's package)
-            try:
-                from strata_control import updater
-                hardware = updater.detect_hardware({**os.environ, "HIP_VISIBLE_DEVICES": ",".join(str(int(g)) for g in self.s.gpus)})
-            except Exception:                                # noqa: BLE001 - no better answer than the whole PC's
-                hardware = None
+        hardware = self.shape_engine_hardware()
         exe = shape_engine.ensure(shape, source, components=root, emit=lambda m: (said.append(m), self.emit("engine", m, 0)), title=title, hardware=hardware,
                                   progress=lambda pct: self.emit("engine", f"Downloading the engine for {name}… {pct}%", float(pct)),     # the bar moves with the download (it stayed at 0%)
                                   automatic=True)     # with an engine installed, a check nobody asked for (netpolicy rule 4b)
@@ -3493,6 +3611,13 @@ class Runner:
         self.repair_hip_card(base_path, base)                # an AMD config that lost its card: the engine package says which one runs it, before anything is saved (f-gpukey's rule, for the launch too)
         if base.get("arch") == "hy4-flash":
             from strata_control import hy4_flash
+            # #12610: hydrate model_path and vision shard from the saved base run config before
+            # hy4_flash.defaults() runs vision_shard() / engram / dfly companion discovery.
+            base_model, base_vision = _hy4_base_paths(base)
+            if not self.s.model_path and base_model:
+                self.s.model_path = base_model
+            if base_vision and not getattr(self.s, "_base_vision_shard", None):
+                self.s._base_vision_shard = base_vision
             hy4_flash.defaults(self.s, self.catalog.computer(), self.catalog.src)
         try:
             previous = read_config(launch_dir() / f"{self.name}.json")
@@ -4448,7 +4573,7 @@ class Runner:
         if intel:                                            # the Intel route builds the pack from the files and fetches no draft layer or picture reader; its tuned drafter (0.52 GB) IS fetched (S5: p1006 did, the plan said nothing)
             parts = [p for p in parts if p["kind"] not in ("mtp", "mmproj")]
         gb = round(sum(p["gb"] for p in parts), 1)
-        engine, here = True, []
+        engine, here, shape = True, [], None
         try:
             shape = self.model_shape()
             if shape:
@@ -4505,7 +4630,8 @@ class Runner:
             text += (f" An engine ({', '.join(here[:3])}) is installed, but it did not pass Strata's check on this computer, so Strata looks for a working one "
                      "first. `strata components engine` says why.")
         elif not engine:
-            text += " The engine for your graphics card is downloaded first (from the update source; its size is shown when it starts)."
+            note = self.missing_hip_shape_note(shape) if shape else ""
+            text += " " + (note or "The engine for your graphics card is downloaded first (from the update source; its size is shown when it starts).")
         if intel:
             text += " For the Intel card Strata builds the model's pack from your files itself, once; it takes a few minutes and downloads nothing."
         if st.notes:

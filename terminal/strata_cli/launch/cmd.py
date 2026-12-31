@@ -494,17 +494,19 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.port = a.port
     if a.api_key:
         s.api_key = a.api_key
+        s.api_key_env = None
     if a.api_key_env:
         val = os.environ.get(a.api_key_env)
         if not val:
             raise ValueError(f"The environment variable {a.api_key_env} is empty or not set.")
         s.api_key = val
+        s.api_key_env = a.api_key_env
     if a.no_api_key:
         if a.api_key or a.api_key_env:
             notices.append(S.Notice("warn", "An API key was given as well as --no-api-key, so the key is kept.", ""))
         else:
-            s.api_key, s.no_key = None, True             # also drops a key a saved preset had
-    elif s.api_key:
+            s.api_key, s.api_key_env, s.no_key = None, None, True  # also drops a key a saved preset had
+    elif s.api_key or s.api_key_env:
         s.no_key = False
     if a.set:
         from strata_cli.launch import params as P

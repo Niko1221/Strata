@@ -215,6 +215,29 @@ class NemochonkServeE2E(unittest.TestCase):
                 self.assertEqual(prompt, "<s>[INST]go[/INST][THINK][/THINK]")
                 self.assertEqual(ids[-2:], [34, 35])
 
+    def test_think_first_opens_the_block_and_the_reply_starts_inside_it(self):
+        scripts = ["Plan: no tools.[/THINK]The answer is 4." + EOS, "Let me think.[/THINK]Done." + EOS,
+                   'I need the weather.[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}' + EOS, "Direct answer." + EOS, " 4." + EOS]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts, env={"STRATA_NEMOCHONK_THINK_FIRST": "1"}) as h:
+            ask = {"messages": [{"role": "user", "content": "go"}]}
+            msg = post_json(f"{h.base}/v1/chat/completions", ask)["choices"][0]["message"]
+            self.assertEqual((msg["reasoning_content"].strip(), msg["content"].strip()), ("Plan: no tools.", "The answer is 4."))
+            deltas = [e["choices"][0]["delta"] for e in post_sse(f"{h.base}/v1/chat/completions", ask) if e.get("choices")]
+            self.assertEqual("".join(d.get("reasoning_content") or "" for d in deltas).strip(), "Let me think.")
+            self.assertEqual("".join(d.get("content") or "" for d in deltas).strip(), "Done.")
+            msg = post_json(f"{h.base}/v1/chat/completions", {**ask, "tools": TOOLS})["choices"][0]["message"]
+            self.assertEqual(msg["reasoning_content"].strip(), "I need the weather.")
+            self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]), {"city": "Paris"})
+            for _head, prompt, _ids in h.gens():
+                self.assertTrue(prompt.endswith("[INST]go[/INST][THINK]"), prompt[-40:])
+            # Thinking off, and a reply that goes on from the assistant's own text, stay as they are.
+            msg = post_json(f"{h.base}/v1/chat/completions", {**ask, "reasoning_effort": "none"})["choices"][0]["message"]
+            self.assertEqual(msg["content"], "Direct answer.")
+            self.assertTrue(h.gens()[3][1].endswith("[INST]go[/INST][THINK][/THINK]"))
+            msg = post_json(f"{h.base}/v1/chat/completions", {"messages": [*ask["messages"], {"role": "assistant", "content": "The answer is"}]})["choices"][0]["message"]
+            self.assertEqual(msg["content"].strip(), "4.")
+            self.assertTrue(h.gens()[4][1].endswith("[INST]go[/INST]The answer is"))
+
     def test_stream_reasoning_deltas(self):
         script = "[THINK]Let me think.[/THINK]Done." + EOS
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [script]) as h:

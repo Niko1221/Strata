@@ -77,6 +77,44 @@ def write_fixture(path: Path) -> dict[str, np.ndarray]:
     return vals
 
 
+def write_three_shard_fixture(folder: Path) -> dict[str, np.ndarray]:
+    """A small complete bundle: shard 1 has the PLE table, and later shards carry distinct trunk layers."""
+    meta = dict(META, **{"qwen4exp.block_count": 5, "qwen4exp.nextn_predict_layers": 1})
+    vals = {
+        "blk.0.attn_qkv_gate.weight": np.arange(N * (QKV + GATE), dtype=np.float32).reshape(QKV + GATE, N),
+        "blk.0.plain.weight": np.full((3, N), 1, dtype=np.float32),
+        "blk.1.plain.weight": np.full((3, N), 2, dtype=np.float32),
+        "blk.2.plain.weight": np.full((3, N), 3, dtype=np.float32),
+        "blk.3.plain.weight": np.full((3, N), 4, dtype=np.float32),
+        "blk.4.mtp.weight": np.full((2, N), 5, dtype=np.float32),
+        "per_layer_token_embd.weight": np.full((2, 4), 6, dtype=np.float32),
+    }
+    groups = [
+        ["blk.0.attn_qkv_gate.weight", "blk.0.plain.weight", "per_layer_token_embd.weight"],
+        ["blk.1.plain.weight", "blk.2.plain.weight"],
+        ["blk.3.plain.weight", "blk.4.mtp.weight"],
+    ]
+    for index, names in enumerate(groups, 1):
+        path = folder / f"model-{index:05d}-of-00003.gguf"
+        w = gguf.GGUFWriter(str(path), arch="qwen4exp")
+        for key, val in meta.items():
+            w.add_key_value(key, val, gguf.GGUFValueType.UINT32)
+        w.add_key_value("qwen4exp.attention.compress_ratios", [0] * 5, gguf.GGUFValueType.ARRAY,
+                        gguf.GGUFValueType.UINT32)
+        w.add_key_value("qwen4exp.attention.recurrent_layers", [1] * 5, gguf.GGUFValueType.ARRAY,
+                        gguf.GGUFValueType.UINT32)
+        w.add_uint16("split.no", index - 1)
+        w.add_uint16("split.count", 3)
+        w.add_key_value("split.tensors.count", len(vals), gguf.GGUFValueType.UINT32)
+        for name in names:
+            w.add_tensor(name, vals[name])
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+    return vals
+
+
 class TrunkView(unittest.TestCase):
     def test_trunk_metadata_and_splits(self):
         # ignore_cleanup_errors: Windows cannot delete a file while a memory map of it is open (WinError 32); the maps are dropped below, this is the safety net
@@ -124,6 +162,30 @@ class TrunkView(unittest.TestCase):
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_inject.weight"].data), hc[LR:])
             # drop every reader and view of the files before the temp folder is removed (Windows keeps a mapped file open)
             del t, r
+            gc.collect()
+
+    def test_all_three_shards_are_read(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            folder = Path(td)
+            first = folder / "model-00001-of-00003.gguf"
+            out = folder / "trunk.gguf"
+            vals = write_three_shard_fixture(folder)
+            argv = sys.argv
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(first), "--out", str(out)]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(SPLIT.main(), 0)
+            finally:
+                sys.argv = argv
+            r = gguf.GGUFReader(str(out))
+            tensors = {t.name: t for t in r.tensors}
+            for name in ("blk.0.plain.weight", "blk.1.plain.weight", "blk.2.plain.weight", "blk.3.plain.weight"):
+                self.assertIn(name, tensors)
+                np.testing.assert_array_equal(np.asarray(tensors[name].data), vals[name])
+            self.assertIn("blk.0.attn_qkv.weight", tensors)
+            self.assertNotIn("blk.4.mtp.weight", tensors)
+            self.assertNotIn("per_layer_token_embd.weight", tensors)
+            del tensors, r
             gc.collect()
 
     def test_a_stopped_run_leaves_nothing_under_the_out_name(self):

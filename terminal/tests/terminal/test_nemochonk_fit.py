@@ -511,9 +511,12 @@ class LaunchPlan(unittest.TestCase):
         self.assertIsNone(N.auto_kv_resident_cells(16.0, 131072))
         self.assertIsNone(N.auto_kv_resident_cells(16.0, 262144))
         self.assertEqual(N.auto_kv_resident_cells(16.0, 524288), 16384)
-        # 12 GB @ 128K: OFF; @ 256K: 8192; 8 GB @ 128K: 8192; 32 GB @ 512K: OFF, @ 1M: 16384
+        # #12530: 10-12 GB @ 128K & 256K: OFF (no -36% decode drop on RTX 3080 10 GB / 12 GB); @ 512K: 8192
+        self.assertIsNone(N.auto_kv_resident_cells(10.0, 262144))
+        self.assertEqual(N.auto_kv_resident_cells(10.0, 524288), 8192)
         self.assertIsNone(N.auto_kv_resident_cells(12.0, 131072))
-        self.assertEqual(N.auto_kv_resident_cells(12.0, 262144), 8192)
+        self.assertIsNone(N.auto_kv_resident_cells(12.0, 262144))
+        self.assertEqual(N.auto_kv_resident_cells(12.0, 524288), 8192)
         self.assertEqual(N.auto_kv_resident_cells(8.0, 131072), 8192)
         self.assertIsNone(N.auto_kv_resident_cells(32.0, 524288))
         self.assertEqual(N.auto_kv_resident_cells(32.0, 1048576), 16384)

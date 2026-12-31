@@ -57,8 +57,8 @@ downloads the matching package for the card. You can also press **Update engine*
 | `rx9070` | Windows | gfx1200, gfx1201 | 10.2.0a20260930 (TheRock) |
 | `rdna3` | Windows | gfx1100, gfx1101, gfx1102, gfx1151 | 10.2.0a20260930 |
 | `rdna2` | Windows | gfx1030, gfx1031 | 10.2.0a20260930 |
-| `rx9070` | Linux | gfx1200, gfx1201 | 7.10.0a20251120 (`gfx120X-all` wheels) |
-| `rx7900` | Linux | gfx1100, gfx1101, gfx1102 | 7.10.0a20251120 (`gfx110X-dgpu` wheels) |
+| `rx9070` | Linux | gfx1200, gfx1201 | 7.14.1 (`gfx120X-all` wheels) |
+| `rx7900` | Linux | gfx1100, gfx1101, gfx1102 | 7.14.1 (`gfx110X-dgpu` wheels) |
 | `halo` | Linux | gfx1151 | 7.14.1 (TheRock) |
 | `rx6000` | Linux | gfx1030, gfx1031 | 7.13.0a20260515 (`gfx103X-all` wheels) |
 
@@ -110,7 +110,7 @@ prompt-speed run with `on` and `off` from an RX 7000 or Strix Halo card.
 | Pictures | On by default. CPU reader under 24 GB of VRAM, GPU reader from 24 GB; `--vision gpu` / `--vision cpu` switch it. If the GPU reader cannot start, the CPU reader is used. |
 
 TheRock wheel index per family: `gfx110X-dgpu` (gfx1100, gfx1101), `gfx120X-all` (gfx1200, gfx1201), `gfx103X-all`
-(gfx1030), `gfx1151` (Strix Halo). Default versions: 7.10.0a20251120, 7.13.0a20260515 for `gfx103X-all`, 7.14.0a20260608 for
+(gfx1030), `gfx1151` (Strix Halo). Default versions: 7.14.1, 7.13.0a20260515 for `gfx103X-all`, 7.14.0a20260608 for
 `gfx1151`. When the index no longer offers the version, setup warns and takes the newest of the same line.
 `STRATA_ROCM_VERSION` and `STRATA_ROCM_INDEX` override them. The gfx1030 wheels are unvalidated; a system ROCm 7 is the
 tested path there.
