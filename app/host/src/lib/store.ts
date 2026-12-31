@@ -48,7 +48,7 @@ import { observeRemote, resetRemoteHealth } from './remote-health';
 import { taskHandoverMessage, taskHandoverTitle, chatHandoverMessage, chatHandoverTitle } from './task-handover';
 import type { Task } from './tasks';
 import { stoppedLine } from './task-outcome';
-import { postWithFolderFallback } from './folder-pick';
+import { pickWorkspaceFolder } from './folder-pick';
 import { copyChatFolder, folderCopied, effectiveFolder } from './chat-folder';
 import { endPreviewDeferral } from './recovery';
 import { hydrateInitialUiResume, readUiResume, saveUiResumeSnapshot, syncDraftToResume } from './ui-resume';
@@ -1002,11 +1002,7 @@ export const CONTENT_FONT_RANGE = { min: CONTENT_FS_MIN, max: CONTENT_FS_MAX };
 
 /* -------------------------------------------------------------- workspaces */
 
-/** null: the person closed the folder chooser. */
-export async function pickWorkspace(): Promise<string | null> {
-  const res = await postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick') as { path?: string };
-  return res.path ?? null;
-}
+export const pickWorkspace = pickWorkspaceFolder;
 
 /** A window whose folder is gone goes on in the first one. */
 function applyWorkspaces(workspaces: Workspace[]) {
