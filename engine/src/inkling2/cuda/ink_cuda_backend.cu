@@ -2776,9 +2776,7 @@ public:
         // 1. Draft linear chain using existing DFlash 2 / DSpark chain predictor
         strata::ink::InkTreeSpec tr{};
         if (dspark_->df2) {
-            const float ad_cost = dspark_->adapt.on ? dspark_->adapt.cost() : spec_cfg_.cost;
-            const float pl_margin = dspark_->adapt.on ? dspark_->adapt.plain(spec_cfg_.plain) : spec_cfg_.plain;
-            dspark_->draft_chain_tree_df2(anchor_tok, anchor_pos, max_nodes, tr, ad_cost, pl_margin);
+            dspark_->draft_chain_tree_df2(anchor_tok, anchor_pos, max_nodes, tr, spec_cfg_.cost, spec_cfg_.plain);
         } else {
             int32_t ids[8] = {};
             float conf[8] = {};

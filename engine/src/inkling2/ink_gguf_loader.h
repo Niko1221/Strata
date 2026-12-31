@@ -530,7 +530,7 @@ struct GgufAdapter {
             if (const auto* ftv = meta.get("general.file_type")) {
                 if (ftv->type == strata::MetaType::U32 || ftv->type == strata::MetaType::U64 ||
                     ftv->type == strata::MetaType::I32 || ftv->type == strata::MetaType::I64) {
-                    const int64_t fti = (ftv->type == strata::MetaType::I32 || ftv->type == strata::MetaType::I64) ? ftv->i : static_cast<int64_t>(ftv->u);
+                    const int64_t fti = static_cast<int64_t>(ftv->u);
                     if (fti >= 0) ft_lbl = file_type_label(static_cast<uint64_t>(fti));
                 }
             }
