@@ -12,6 +12,7 @@ import json
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
@@ -65,6 +66,14 @@ class CloseCutsARequestOff(tp.FakeEngineCase):
 
     def test_in_a_batch_slot(self):
         self.start(2)
+        self.assert_failed(*self.close_while_reading(stream=False), stream=False)
+
+    def test_ncx_stopped_during_admission(self):
+        # ncx names interrupted prefill "stopped", including on STOP + QUIT.
+        fake = tp.FAKE_BATCH.replace('"cancel" if stop.is_set()', '"stopped" if stop.is_set()')
+        with mock.patch.object(tp, "FAKE_BATCH", fake):
+            self.start(2)
+        self.engine.nemochonk_engine = True
         self.assert_failed(*self.close_while_reading(stream=False), stream=False)
 
     def test_a_reply_that_finished_before_the_stop_is_a_reply(self):

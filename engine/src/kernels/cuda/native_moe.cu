@@ -47,9 +47,16 @@ std::atomic<bool> enabled{false};
 template<bool ZADD = false, bool GATED = false>
 __global__ void combine(const float* parts_, const float* weights_,
                         const float* shared_, float* output_,
-                        int64_t n_embd, int k, const float* sg_ = nullptr) {
+                        int64_t n_embd, int k, const float* sg_ = nullptr
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                        , int* mark = nullptr
+#endif
+                        ) {
     pdl_trigger();
     pdl_wait();
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (mark != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) atomicAdd(mark, 1);
+#endif
     const float* STRATA_PDL_RESTRICT parts = parts_;
     const float* STRATA_PDL_RESTRICT weights = weights_;
     const float* STRATA_PDL_RESTRICT shared = shared_;
@@ -89,9 +96,16 @@ __global__ void combine(const float* parts_, const float* weights_,
 template<bool ZADD = false, bool GATED = false>
 __global__ void combine_k_vec4(const float4* parts4_, const float* weights_,
                                const float4* shared4_, float4* output4_,
-                               int64_t n4, const float* sg_ = nullptr) {
+                               int64_t n4, const float* sg_ = nullptr
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                               , int* mark = nullptr
+#endif
+                               ) {
     pdl_trigger();
     pdl_wait();
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (mark != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) atomicAdd(mark, 1);   // the layer's experts are done (STRATA_L2_LOADER)
+#endif
     const float4* STRATA_PDL_RESTRICT parts4 = parts4_;
     const float* STRATA_PDL_RESTRICT weights = weights_;
     const float4* STRATA_PDL_RESTRICT shared4 = shared4_;
@@ -231,6 +245,16 @@ bool vec4_combine_supported(const float* parts, const float* shared, const float
     return k == KU && n_embd > 0 && (n_embd & 3) == 0 &&
            (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0;
 }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+thread_local int* t_mark = nullptr;   // native_moe_mark: for the next combine this thread launches
+thread_local int t_marks = 0;
+int* take_mark() {
+    int* m = t_mark;
+    t_mark = nullptr;
+    if (m != nullptr) ++t_marks;
+    return m;
+}
+#endif
 template<bool ZADD, bool GATED>
 bool launch_selected(bool vector, const float* parts, const float* weights, const float* shared, float* output,
                     int64_t n_embd, int64_t k, int n_tok, cudaStream_t s, const float* sg) {
@@ -238,11 +262,19 @@ bool launch_selected(bool vector, const float* parts, const float* weights, cons
         const int64_t n4 = n_embd >> 2;
         launch_pdl(combine_k_vec4<ZADD, GATED>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0, s,
                    reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
-                   reinterpret_cast<float4*>(output), n4, sg);
+                   reinterpret_cast<float4*>(output), n4, sg
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                   , take_mark()
+#endif
+                   );
         return true;
     } else {
         launch_pdl(combine<ZADD, GATED>, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0, s,
-                   parts, weights, shared, output, n_embd, int(k), sg);
+                   parts, weights, shared, output, n_embd, int(k), sg
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                   , take_mark()
+#endif
+                   );
     }
     return false;
 }
@@ -258,6 +290,10 @@ bool launch_combine(const float* parts, const float* weights, const float* share
     return launch_selected<ZADD, GATED>(vector, parts, weights, shared, output, n_embd, k, n_tok, s, sg);
 }
 }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+void native_moe_mark(int* counter) { t_mark = counter; }
+int native_moe_marks() { return t_marks; }
+#endif
 void native_moe_combine_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_moe_combine_enabled() { return enabled.load(std::memory_order_relaxed); }
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
@@ -276,7 +312,11 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
         launch_combine<false, false>(parts, weights, shared, output, n_embd, k, 1, static_cast<cudaStream_t>(stream));
     } else {
         launch_pdl(combine<false, false>, dim3(unsigned((n_embd + 255) / 256)), dim3(256), 0,
-                   static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k), nullptr);
+                   static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k), nullptr
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                   , take_mark()
+#endif
+                   );
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
@@ -306,7 +346,11 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
         launch_combine<false, false>(parts, weights, shared, output, n_embd, k, n_tok, static_cast<cudaStream_t>(stream));
     } else {
         launch_pdl(combine<false, false>, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0,
-                   static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k), nullptr);
+                   static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k), nullptr
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                   , take_mark()
+#endif
+                   );
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

@@ -39,6 +39,20 @@ int main() {
     CHECK(py::tokens_setting(-1, nullptr, "1") == 512);   // STRATA_Q4_ARCH=1 defaults to 512
     CHECK(py::tokens_setting(-1, "0", "1") == 0);         // explicit STRATA_PREFILL_YIELD_TOKENS=0 overrides STRATA_Q4_ARCH=1
     CHECK(py::tokens_setting(0, nullptr, "1") == 0);      // explicit CLI 0 overrides STRATA_Q4_ARCH=1
+#ifdef STRATA_Q4_LITE
+    CHECK(py::default_on_for(true, false));                           // #12598: all-resident & no lent slots -> E7 auto-ON
+    CHECK(!py::default_on_for(false, false));                         // #12598: spilling experts -> auto-OFF (avoid ~20x PCIe re-stream)
+    CHECK(!py::default_on_for(true, true));                           // #12598: lent expert slots -> auto-OFF (avoid CPU decode stall)
+    CHECK(!py::default_on_for(false, true));                          // #12598: spilling + lent -> auto-OFF
+    CHECK(py::tokens_setting(-1, nullptr, nullptr, py::default_on_for(true, false)) == 512);
+    CHECK(py::tokens_setting(-1, nullptr, nullptr, py::default_on_for(false, true)) == 0);
+    CHECK(py::tokens_setting(512, nullptr, nullptr, py::default_on_for(false, true)) == 512);   // explicit CLI still overrides
+    CHECK(py::tokens_setting(-1, "512", nullptr, py::default_on_for(false, true)) == 512);      // explicit env still overrides
+    CHECK(py::tokens_setting(-1, nullptr, nullptr, true) == 512);   // E7 default-ON mixed prefill+decode slice
+    CHECK(py::tokens_setting(-1, "0", nullptr, true) == 0);         // explicit env=0 opts out
+    CHECK(py::tokens_setting(0, nullptr, nullptr, true) == 0);      // explicit CLI=0 opts out
+    CHECK(py::tokens_setting(256, nullptr, nullptr, true) == 256);  // explicit CLI overrides
+#endif
     CHECK(!py::exact_setting(nullptr));
     CHECK(!py::exact_setting("0"));
     CHECK(py::exact_setting("1"));

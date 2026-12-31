@@ -493,14 +493,31 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
         need_bytes_ = 0;
         return true;
     }
+    if (lazy_reserve_mib >= 0) {
+        const int L = cells_, hd = D / g.heads;
+        const int rb_e = 2048;
+        const int qb_e = std::max(16, static_cast<int>((48u << 20) / (static_cast<size_t>(max_n_) * 4)) / 16 * 16);
+        const size_t slot_e = std::max(block_n_, static_cast<size_t>(1) << 22);
+        const size_t y_n = static_cast<size_t>(rb_e) * std::max({3 * D, 2 * I, D});
+        const size_t qkv_n = std::max({static_cast<size_t>(max_n_) * 3 * D,
+                                       static_cast<size_t>(max_n_) * 3 * P * P + ((static_cast<size_t>(max_n_) * 3 * P * P + 1) / 2),
+                                       static_cast<size_t>(L) * D * M * M + static_cast<size_t>(2) * L * g.out});
+        auto a256 = [](size_t b) { return (b + 255u) & ~static_cast<size_t>(255u); };
+        size_t tot = a256(small_host_.size() * 2) + a256(static_cast<size_t>(hd / 4) * 4);
+        tot += a256(static_cast<size_t>(max_n_) * D * sizeof(float)) + a256(static_cast<size_t>(max_n_) * D * sizeof(uint16_t));
+        tot += a256(qkv_n * sizeof(uint16_t)) + a256(y_n * sizeof(float)) + a256(static_cast<size_t>(max_n_) * D * sizeof(uint16_t));
+        tot += a256(static_cast<size_t>(rb_e) * I * sizeof(uint16_t)) + a256(static_cast<size_t>(qb_e) * max_n_ * sizeof(float));
+        tot += a256(static_cast<size_t>(qb_e) * max_n_ * sizeof(uint16_t)) + 2 * a256(slot_e * sizeof(uint16_t)) + a256(kWs);
+        dev_ = device;
+        lazy_ = true;
+        need_bytes_ = tot + (4ull << 20);
+        dev_bytes_ = need_bytes_;
+        return true;
+    }
     if (!acquire(err)) return false;
     dev_ = device;
     lazy_ = false;
     need_bytes_ = dev_bytes_;
-    if (lazy_reserve_mib >= 0 && lazy_reserve_mib >= static_cast<int64_t>(dev_bytes_ >> 20) + kLazyMargin) {
-        free_device();
-        lazy_ = true;
-    }
     return true;
 }
 
@@ -765,8 +782,25 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
                 if (lent_) { arena_ = nullptr; lent_ = false; if (give_back_) give_back_(); }
             }
         }
-        if (tries >= 3) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        if (tries >= 2) {
+            if (host_ != nullptr) {
+                std::fprintf(stderr, "ds4(sycl): GPU vision could not acquire %.0f MiB (%s); falling back to CPU vision\n",
+                             static_cast<double>(need_bytes_) / 1048576.0, err.c_str());
+                const size_t host_n = al2_off_ + static_cast<size_t>(g_.out) * static_cast<size_t>(g_.out);
+                if (host_cpu_.empty()) {
+                    host_cpu_.resize(host_n);
+                    std::memcpy(host_cpu_.data(), host_, host_n * sizeof(uint16_t));
+                }
+                std::string cerr;
+                if (encode_cpu(rgb, width, height, rows, n_h, n_w, cerr)) {
+                    err.clear();
+                    return true;
+                }
+                err = cerr;
+            }
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
     const VisionGeo& g = g_;
     const int D = g.dim, I = g.inter, P = g.patch, M = g.merge, hd = D / g.heads, H3 = 3 * D;

@@ -188,6 +188,7 @@ class LaunchSettings:
     engine_path: str | None = None           # hy4-flash source build, kept in saved launch presets
     pack_path: str | None = None
     engram_path: str | None = None            # hy4-flash separate Engram GGUF (e.g. GSQ-RCO ngram.gguf)
+    engram_quant: str | None = None           # hy4-flash GSQ-RCO Engram choice: "bf16" (126.7 GB) or "iq4_nl" (35.6 GB / 33.2 GiB)
     expert_vram: float | None = None           # hy4-flash resident expert budget, GiB
     resident_experts: bool = False             # split hy4-flash trunk experts across GPU and RAM
     kv_resident: int | None = None             # --kv-resident N: resident KV cells in VRAM (0=off, >0=cells; Qwen4, NemoChonk, Hy4.1)
@@ -221,8 +222,10 @@ class LaunchSettings:
     listen: str | None = None                  # access "address" (#5917): the one address of this computer the server listens on
     port: int = DEFAULT_PORT
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
+    api_key_env: str | None = None             # #12675: env var name supplying api_key so plaintext secret is never persisted on disk
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
     extra: dict[str, str] = field(default_factory=dict)    # Advanced: --set key=value (flags and STRATA_* variables)
+    set_keys: tuple[str, ...] = ()    # the keys --set and the Advanced screen supplied: the launch checks them against the engine's own flag list, so a name it does not have is warned and dropped instead of becoming an engine flag
     # filled in by the run, kept in the preset
     tuned_preset: str | None = None            # id of the tuning preset the tuner saved
     tuned_at: str | None = None
@@ -239,8 +242,12 @@ class LaunchSettings:
         d = {"schema": SCHEMA, **asdict(self)}
         if self.vision_tokens is None:
             d.pop("vision_tokens")
+        if self.api_key_env is None:
+            d.pop("api_key_env")
+        elif with_key:
+            d["api_key"] = None                # #12675: env-backed keys store only the env var name, never plaintext
         if not with_key:
-            d["api_key"] = "set" if self.api_key else None
+            d["api_key"] = "set" if (self.api_key or self.api_key_env) else None
         return d
 
     @classmethod
@@ -251,6 +258,10 @@ class LaunchSettings:
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
         else:
             clean.pop("extra", None)
+        if isinstance(clean.get("set_keys"), (list, tuple)):               # a preset saved through JSON carries a list; the field is a tuple
+            clean["set_keys"] = tuple(str(k) for k in clean["set_keys"])
+        else:
+            clean.pop("set_keys", None)
         if clean.get("family") == "hy4next":
             clean["family"] = "hy4-flash"
             overrides = clean.get("extra", {})
@@ -419,7 +430,10 @@ def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
     if family in ("inkling-2-mini", "glimmer"):
         return INKLING_MAX_PARALLEL
-    if family in ("hy4-flash", "ling-3.2-air", "nemochonk"):
+    if family == "nemochonk":
+        from strata_control import nemochonk_family
+        return nemochonk_family.PARALLEL_MAX if str(vendor or "").lower() in ("nvidia", "cuda") else 1
+    if family in ("hy4-flash", "ling-3.2-air"):
         return 1
     return QWEN_WINDOW.get(str(vendor or "").lower(), QWEN_WINDOW_OTHER)
 
@@ -518,7 +532,8 @@ def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: 
     return out
 
 
-def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | None = None, ram_gb: float | None = None, vendor: str | None = None) -> list[Notice]:
+def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | None = None, ram_gb: float | None = None, vendor: str | None = None,
+                   cards: list[dict] | None = None) -> list[Notice]:
     out: list[Notice] = []
     if s.parallel is None:
         return out
@@ -540,9 +555,26 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
     if s.family == "nemochonk":
-        if int(s.parallel) > 1:
-            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B answers one request at a time with this engine, so --parallel {s.parallel} is not used.",
-                              "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
+        cap = max_parallel(s.family, vendor)
+        if cards is None:
+            count = len(s.gpus) if s.gpus else int(bool(vram_gb))
+        else:
+            selected = [c for i, c in enumerate(cards) if c.get("usable", True)
+                        and (not s.gpus or c.get("index", i) in s.gpus)]
+            count = len(selected)
+            if _cards_unified(selected, vendor):
+                count = 0
+        if count != 1 or (s.gpus and len(s.gpus) != 1):
+            cap = 1
+        if int(s.parallel) > cap:
+            out.append(Notice("error", f"This NemoChonk setup supports up to {cap} concurrent requests.",
+                              "Use 2 to 4 only with an ncx pack on one NVIDIA GPU."))
+        elif int(s.parallel) > 1 and (s.kv_grow is False or (s.kv_resident or 0) > 0):
+            out.append(Notice("error", "Concurrent NemoChonk requests need growing GPU KV.",
+                              "Remove --no-kv-grow and --kv-resident or use one request."))
+        elif int(s.parallel) > 1:
+            out.append(Notice("warn", "Concurrent NemoChonk requests turn off drafting and conversation parking.",
+                              "Each request has its own context. Image requests run alone."))
         return out
     if s.family == "glimmer":
         if int(s.parallel) > INKLING_MAX_PARALLEL:
@@ -627,16 +659,13 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         gcards = [float(c.get("vram_gb") or 0.0) for c in (cards or []) if str(c.get("vendor") or "").lower() in ("", str(vendor or "").lower()) and c.get("vram_gb")] or ([float(vram_gb)] if vram_gb else [])
         mac = str(vendor or "").lower() == "apple"
         is_unified = bool(unified or mac or _cards_unified(cards, vendor))
-        plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
-        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
+        plan_backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")          # #12070: Mac NemoChonk must plan as metal (not cuda)
+        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), slots=int(s.parallel or 1), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
                                vision=s.vision not in ("off", "no"), vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,
-                               dmtp5=nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
+                               dmtp5=nemochonk_mtp_choice(s), kv=(s.kv or nemochonk_family.DEFAULT_KV).lower(), tier=s.tier or "auto", backend=plan_backend)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
-    if backend == "metal":                                    # the Mac engine: no pictures (asked for: said, never an error); drafting is on by default there (DEFAULT_DMTP5_METAL)
-        if s.vision in ("on", "gpu", "cpu", "yes"):
-            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.METAL_NO_PICTURES_WORDS[0].upper() + nemochonk_family.METAL_NO_PICTURES_WORDS[1:]}.", "It answers text only on a Mac."))
     if not nemochonk_family.backend_shipped(backend):         # THE switch (nemochonk_family.SHIPPED_BACKENDS)
         out.append(Notice("warn", nemochonk_family.not_shipped_words(backend), "It will not start on this computer in this release."))
     if not p["fits"]:
@@ -946,6 +975,35 @@ def settings_from_pairs(pairs: list[str]) -> dict[str, str]:
     return out
 
 
+def unknown_set_flag_note(key: str, engine_flags: list[str]) -> str:
+    """The sentence for a `--set` name the engine's own list does not have: what happened to the setting and, when the list has one,
+    the closest name it does (the same suggestion params.check_name makes for the Advanced screen)."""
+    near = closest(key, list(engine_flags))
+    return (f"This engine does not list {key}, so --set {key[2:]} was dropped and the launch continues without it."
+            + (f" Did you mean {near}?" if near else ""))
+
+
+def split_set_flags(extra: dict[str, str], set_keys: tuple[str, ...], engine_flags: list[str] | None,
+                    server_options: frozenset[str] = frozenset()) -> tuple[dict[str, str], list[str]]:
+    """The Advanced entries this launch applies, checked against the engine's own flag list (the read `strata tune` uses,
+    params.flag_list): a name the engine does not list is never fabricated into an engine flag — it is dropped here and named in
+    the warning the caller says, the documented "unknown names get a warning, not a refusal" (`strata launch --set`). Only the
+    names --set and the Advanced screen supplied are checked (set_keys): Strata's own flags for the family are not the person's
+    to mistype, and server options and STRATA_* environment names are not engine flags. `engine_flags` None (the engine's list
+    cannot be read here): nothing is checked and everything passes — the engine's own "unknown argument" error stays the backstop."""
+    if not set_keys or not engine_flags:
+        return dict(extra), []
+    surface = set(engine_flags)
+    kept: dict[str, str] = {}
+    notes: list[str] = []
+    for key, value in extra.items():
+        if key in set_keys and key.startswith("--") and key not in surface and key not in server_options:
+            notes.append(unknown_set_flag_note(key, engine_flags))
+        else:
+            kept[key] = value
+    return kept, notes
+
+
 #: Options whose value is a WORD the engine reads (on, off, auto, none): the word goes through as typed (none since DeepSeek's --dspark left, #3959).
 #: --draft (Inkling-2-Mini): `on` asks for DFlash 2 by name, so the engine never leaves it out to keep the model on the card; without this the word "on" read as "the flag is present"
 #: and the engine got a bare `--draft` (`strata launch --set draft=on`, the Advanced screen).
@@ -1004,6 +1062,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
                 parts.append(f'--{key.replace("_", "-")} "{value}"')
         if s.engram_path:
             parts.append(f'--engram "{s.engram_path}"')
+        if s.engram_quant:
+            parts.append(f"--engram-quant {s.engram_quant}")
         if s.resident_experts:
             parts.append("--resident-experts")
         if s.kv_resident is not None:

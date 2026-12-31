@@ -419,10 +419,9 @@ WideWindowDecision choose_wide_verify_window(int sam_match_len, float sam_confid
 
     // Engage W=16..32 wide verify when SuffixSamV2 hits a high-confidence exact continuation!
     // On tight partial-VRAM GPUs (< 35% VRAM resident), cap at W=16 to bound unique miss fan-out;
-    // on high-residency GPUs (>= 35% resident, e.g. RTX 5090 / PRO 6000), open all the way to W=32!
+    // on high-residency GPUs (>= 35% resident, e.g. RTX 5090 / PRO 6000), open smoothly up to W=32!
     const int max_w = (vram_resident_frac >= 0.35f) ? kWideMaxTokens : 16;
-    int target_w = std::min(std::min(sam_match_len + 1, max_w), avail);
-    if (target_w > 16 && target_w < 24) target_w = 16;
+    const int target_w = std::min(std::min(sam_match_len + 1, max_w), avail);
     if (target_w > 8) {
         d.window_w      = target_w;
         d.use_wide_path = true;

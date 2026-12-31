@@ -103,6 +103,16 @@ GSQ_RCO_ENGRAM_SHA256 = "2062be9cf44f8295d9866d018d7be5da56154895097ddb2ff9807d0
 GSQ_RCO_ENGRAM_GB = 126.72
 GSQ_RCO_ENGRAM_GIB = 118.02
 GSQ_RCO_ENGRAM_TYPE = "BF16"
+# Optional compact 33.19 GiB (35.64 GB) IQ4_NL Engram for GSQ-RCO (reuses verified public Xylolabs IQ4_NL Engram,
+# saving ~91 GB download & ~85 GiB RAM/SSD footprint vs 118.02 GiB BF16).
+GSQ_RCO_ENGRAM_IQ4_FILE = "Hy4.1-flash-Engram-IQ4_NL.gguf"
+GSQ_RCO_ENGRAM_IQ4_BYTES = XYLOLABS_SHARD2_BYTES
+GSQ_RCO_ENGRAM_IQ4_SHA256 = XYLOLABS_SHARD2_SHA256
+GSQ_RCO_ENGRAM_IQ4_GB = 35.64
+GSQ_RCO_ENGRAM_IQ4_GIB = 33.19
+GSQ_RCO_ENGRAM_IQ4_TYPE = "IQ4_NL"
+GSQ_RCO_ENGRAM_IQ4_URL = f"{XYLOLABS_BASE}/Hy4.1-flash-IQ2_M-00002-of-00002.gguf"
+ENGRAM_QUANT_CHOICES = ("bf16", "iq4_nl")
 GSQ_RCO_ORDER = ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-Q3_K_S")
 GSQ_RCO_LEGACY_ALIASES = (
     "GSQ-RCO-2.25", "GSQ-RCO-2.75", "GSQ-RCO-3.0", "GSQ-RCO-3.5",
@@ -116,6 +126,7 @@ GSQ_RCO_FILES: dict[str, tuple[int, str]] = {
     "Hy4.1-flash-GSQ-RCO-Q2_K_XL.gguf": (58_929_880_000, "0ea47dfef878162704df95767803e2f8e0bcfcd368a6f648477e6c75e42fa3fe"),
     "Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf": (68_667_235_264, "a9174ebda6b92deacafd8a234a30793e71ce4594efac8f935b4b16d0234e01e5"),
     GSQ_RCO_ENGRAM_FILE: (GSQ_RCO_ENGRAM_BYTES, GSQ_RCO_ENGRAM_SHA256),
+    GSQ_RCO_ENGRAM_IQ4_FILE: (GSQ_RCO_ENGRAM_IQ4_BYTES, GSQ_RCO_ENGRAM_IQ4_SHA256),
     GSQ_RCO_DFLY_FILE: (GSQ_RCO_DFLY_BYTES, GSQ_RCO_DFLY_SHA256),
     VISION_FILE: (VISION_BYTES, VISION_SHA256),
 }
@@ -593,23 +604,45 @@ def dfly_file_of(build: object = None) -> str:
     return GSQ_RCO_DFLY_FILE if (build is not None and is_gsq_rco_build(build)) else DFLY_FILE
 
 
-def engram_pin_of(build: object) -> tuple[int, str]:
+def normalize_engram_quant(value: object) -> str:
+    """Normalize optional GSQ-RCO Engram precision choice: `'bf16'` (126.7 GB default) or `'iq4_nl'` (35.6 GB / 33.2 GiB)."""
+    if value is None:
+        return "bf16"
+    low = str(value).strip().lower().replace("-", "_")
+    if low in ("", "bf16", "full", "default"):
+        return "bf16"
+    if low in ("iq4_nl", "iq4", "iq4nl", "compact", "33gb", "33.2gb"):
+        return "iq4_nl"
+    raise ValueError(f"Unsupported Hy4.1-Flash Engram quant {value!r}; choose 'bf16' or 'iq4_nl'.")
+
+
+def gsq_engram_spec(engram_quant: object = "bf16") -> tuple[str, int, str, float, float, str]:
+    """Return `(filename, bytes, sha256, gb, gib, type_name)` for the selected GSQ-RCO Engram choice."""
+    if normalize_engram_quant(engram_quant) == "iq4_nl":
+        return (GSQ_RCO_ENGRAM_IQ4_FILE, GSQ_RCO_ENGRAM_IQ4_BYTES, GSQ_RCO_ENGRAM_IQ4_SHA256,
+                GSQ_RCO_ENGRAM_IQ4_GB, GSQ_RCO_ENGRAM_IQ4_GIB, GSQ_RCO_ENGRAM_IQ4_TYPE)
+    return (GSQ_RCO_ENGRAM_FILE, GSQ_RCO_ENGRAM_BYTES, GSQ_RCO_ENGRAM_SHA256,
+            GSQ_RCO_ENGRAM_GB, GSQ_RCO_ENGRAM_GIB, GSQ_RCO_ENGRAM_TYPE)
+
+
+def engram_pin_of(build: object, *, engram_quant: object = "bf16") -> tuple[int, str]:
     canon = canonical(build)
     if canon is not None and canon in GSQ_RCO_BUILDS:
-        return (GSQ_RCO_ENGRAM_BYTES, GSQ_RCO_ENGRAM_SHA256)
+        _fn, eb, es, _gb, _gib, _tp = gsq_engram_spec(engram_quant)
+        return (eb, es)
     if canon is not None and canon in XYLOLABS_BUILDS:
         return (XYLOLABS_SHARD2_BYTES, XYLOLABS_SHARD2_SHA256)
     return (SHARD2_BYTES, SHARD2_SHA256)
 
 
-def engram_gb_of(build: object) -> float:
-    return round(engram_pin_of(build)[0] / 1e9, 1)
+def engram_gb_of(build: object, *, engram_quant: object = "bf16") -> float:
+    return round(engram_pin_of(build, engram_quant=engram_quant)[0] / 1e9, 1)
 
 
-def engram_type_of(build: object) -> str:
+def engram_type_of(build: object, *, engram_quant: object = "bf16") -> str:
     canon = canonical(build)
     if canon is not None and canon in GSQ_RCO_BUILDS:
-        return GSQ_RCO_ENGRAM_TYPE
+        return gsq_engram_spec(engram_quant)[5]
     if canon is not None and canon in XYLOLABS_BUILDS:
         return "IQ4_NL"
     return "F8_E4M3"
@@ -651,9 +684,9 @@ def gsq_rco_build_of_path(path: str | os.PathLike | None) -> str | None:
 
 
 def gsq_rco_urls(build: str, *, include_engram: bool = True, dfly: bool = True, vision: bool = True,
-                 env: dict | None = None, shipped: Path | None = None) -> dict[str, str]:
-    """Download URL map for an official ISTA-DASLab GSQ-RCO build: single-file trunk + shared BF16 Engram +
-    Q8 DFly2.1 (`dfly-Hy4.1-flash-Q8_0.gguf`, NEVER BF16) + Q8 Vision (`mmproj-Hy4.1-flash-Q8_0.gguf`)."""
+                 engram_quant: object = "bf16", env: dict | None = None, shipped: Path | None = None) -> dict[str, str]:
+    """Download URL map for an official ISTA-DASLab GSQ-RCO build: single-file trunk + shared BF16 (or optional
+    33.2 GiB IQ4_NL) Engram + Q8 DFly2.1 (`dfly-Hy4.1-flash-Q8_0.gguf`, NEVER BF16) + Q8 Vision."""
     canon = canonical_gsq_rco(build)
     if canon is None or not gsq_rco_released():
         return {}
@@ -661,7 +694,8 @@ def gsq_rco_urls(build: str, *, include_engram: bool = True, dfly: bool = True, 
     base = f"https://huggingface.co/{GSQ_RCO_REPO}/resolve/{GSQ_RCO_REVISION}"
     out: dict[str, str] = {meta["file"]: f"{base}/{meta['file']}"}
     if include_engram:
-        out[meta["engram_file"]] = f"{base}/{meta['engram_file']}"
+        efn = gsq_engram_spec(engram_quant)[0]
+        out[efn] = GSQ_RCO_ENGRAM_IQ4_URL if efn == GSQ_RCO_ENGRAM_IQ4_FILE else f"{base}/{efn}"
     if dfly:
         out[GSQ_RCO_DFLY_FILE] = f"{base}/{GSQ_RCO_DFLY_FILE}"
     if vision:
@@ -688,10 +722,10 @@ def canonical(name: object) -> str | None:
     return None
 
 
-def shard_names(build: str) -> list[str]:
+def shard_names(build: str, *, engram_quant: object = "bf16") -> list[str]:
     canon = canonical(build) or build
     if canon in GSQ_RCO_BUILDS:
-        return [GSQ_RCO_BUILDS[canon]["file"], GSQ_RCO_ENGRAM_FILE]
+        return [GSQ_RCO_BUILDS[canon]["file"], gsq_engram_spec(engram_quant)[0]]
     return [f"Hy4.1-flash-{canon}-00001-of-00002.gguf", f"Hy4.1-flash-{canon}-00002-of-00002.gguf"]
 
 
@@ -699,8 +733,8 @@ def first_shard_name(build: str) -> str:
     return shard_names(build)[0]
 
 
-def second_shard_name(build: str) -> str:
-    return shard_names(build)[1]
+def second_shard_name(build: str, *, engram_quant: object = "bf16") -> str:
+    return shard_names(build, engram_quant=engram_quant)[1]
 
 
 def is_shard2_name(name: str) -> bool:
@@ -710,7 +744,7 @@ def is_shard2_name(name: str) -> bool:
 
 def is_gsq_engram_name(name: str) -> bool:
     base = Path(str(name)).name.lower()
-    return base in (GSQ_RCO_ENGRAM_FILE.lower(), GSQ_RCO_ENGRAM_ALIAS.lower())
+    return base in (GSQ_RCO_ENGRAM_FILE.lower(), GSQ_RCO_ENGRAM_IQ4_FILE.lower(), GSQ_RCO_ENGRAM_ALIAS.lower())
 
 
 def is_engram_gguf_name(name: str) -> bool:
@@ -960,11 +994,11 @@ def companion_url_of(name: str, env: dict | None = None, shipped: Path | None = 
 
 
 def files_of(build: str, vision: bool = True, *, dfly: bool = True, shard2_present: bool = False,
-             env: dict | None = None, shipped: Path | None = None) -> list[str]:
+             engram_quant: object = "bf16", env: dict | None = None, shipped: Path | None = None) -> list[str]:
     """The files one choice needs, in download order: trunk/shard 1, Engram/shard 2 (omitted when deduplicated /
     already verified on disk), plus Q8 DFly2.1 drafter (on by default; NEVER BF16) and Q8 Vision mmproj (on by default)."""
     canon = canonical(build) or build
-    shards = shard_names(canon)
+    shards = shard_names(canon, engram_quant=engram_quant)
     out = [shards[0]] if shard2_present else list(shards)
     has_comp_src = bool(companion_sources(env=env, shipped=shipped))
     if canon in GSQ_RCO_BUILDS:
@@ -991,6 +1025,8 @@ def sha256_of(name: str) -> str | None:
 
 
 def url_of(name: str, env: dict | None = None, shipped: Path | None = None) -> str:
+    if name == GSQ_RCO_ENGRAM_IQ4_FILE:
+        return GSQ_RCO_ENGRAM_IQ4_URL
     if name in COMPANION_FILES:
         c_url = companion_url_of(name, env=env, shipped=shipped)
         if c_url:
@@ -1007,8 +1043,10 @@ def pins() -> dict[str, tuple[int, str]]:
     return {**GSQ_RCO_FILES, **FILES, **XYLOLABS_FILES, **COMPANION_FILES}
 
 
-def download_gb(build: str, vision: bool = True, *, dfly: bool = True, shard2_present: bool = False) -> float:
-    return round(sum(size_of(n) or 0 for n in files_of(build, vision, dfly=dfly, shard2_present=shard2_present)) / 1e9, 1)
+def download_gb(build: str, vision: bool = True, *, dfly: bool = True, shard2_present: bool = False,
+                engram_quant: object = "bf16") -> float:
+    return round(sum(size_of(n) or 0 for n in files_of(build, vision, dfly=dfly, shard2_present=shard2_present,
+                                                       engram_quant=engram_quant)) / 1e9, 1)
 
 
 def model_gb(build: str) -> float:
@@ -1155,23 +1193,41 @@ def deduplicate_shard2(folder: str | os.PathLike, build: str, *, verify: bool = 
 
 
 def find_existing_gsq_engram(folder: str | os.PathLike, *, verify: bool = True,
-                             expected_bytes: int = GSQ_RCO_ENGRAM_BYTES,
-                             expected_sha256: str = GSQ_RCO_ENGRAM_SHA256) -> Path | None:
-    """Locate an already-downloaded, verified BF16 GSQ-RCO Engram (`Hy4.1-flash-Engram-BF16.gguf` or local alias
-    `ngram.gguf`) in `folder` so all 4 GSQ-RCO builds share it once (saving 126.7 GB per extra build)."""
+                             expected_bytes: int | None = None,
+                             expected_sha256: str | None = None,
+                             engram_quant: object = "bf16") -> Path | None:
+    """Locate an already-downloaded, verified GSQ-RCO Engram (`Hy4.1-flash-Engram-BF16.gguf` / `ngram.gguf` for BF16,
+    or `Hy4.1-flash-Engram-IQ4_NL.gguf` / verified Xylolabs IQ4_NL Shard 2 for `iq4_nl`) in `folder`."""
     base = Path(folder)
     if not base.is_dir():
         return None
-    for name in (GSQ_RCO_ENGRAM_FILE, GSQ_RCO_ENGRAM_ALIAS):
-        cand = base / name
-        if not cand.is_file() or cand.with_name(cand.name + ".part").exists():
+    eq = normalize_engram_quant(engram_quant)
+    efn, def_bytes, def_sha, _gb, _gib, _tp = gsq_engram_spec(eq)
+    exp_b = def_bytes if expected_bytes is None else expected_bytes
+    exp_s = def_sha if expected_sha256 is None else expected_sha256
+    candidates: list[Path] = []
+    if eq == "iq4_nl":
+        for nm in (GSQ_RCO_ENGRAM_IQ4_FILE, *(second_shard_name(b) for b in XYLOLABS_ORDER)):
+            p = base / nm
+            if p.is_file() and p not in candidates:
+                candidates.append(p)
+        for p in sorted(base.glob("Hy4.1-flash-*-00002-of-00002.gguf")):
+            if p.is_file() and p not in candidates:
+                candidates.append(p)
+    else:
+        for nm in (GSQ_RCO_ENGRAM_FILE, GSQ_RCO_ENGRAM_ALIAS):
+            p = base / nm
+            if p.is_file() and p not in candidates:
+                candidates.append(p)
+    for cand in candidates:
+        if cand.with_name(cand.name + ".part").exists():
             continue
         try:
-            if expected_bytes > 0 and cand.stat().st_size != expected_bytes:
+            if exp_b > 0 and cand.stat().st_size != exp_b:
                 continue
             if verify:
-                cached = _done_mark_sha(cand, expected_sha256)
-                verify_engram_gguf(cand, expected_bytes=expected_bytes, expected_sha256=expected_sha256,
+                cached = _done_mark_sha(cand, exp_s)
+                verify_engram_gguf(cand, expected_bytes=exp_b, expected_sha256=exp_s,
                                    actual_sha256=cached, full_hash=(cached is None))
             return cand
         except (OSError, ValueError):
@@ -1180,20 +1236,25 @@ def find_existing_gsq_engram(folder: str | os.PathLike, *, verify: bool = True,
 
 
 def deduplicate_gsq_engram(folder: str | os.PathLike, *, verify: bool = True,
-                           expected_bytes: int = GSQ_RCO_ENGRAM_BYTES,
-                           expected_sha256: str = GSQ_RCO_ENGRAM_SHA256) -> Path | None:
-    """Ensure `<folder>/Hy4.1-flash-Engram-BF16.gguf` reuses an existing verified BF16 Engram (itself or local alias
-    `ngram.gguf`) via hardlink/symlink without re-downloading 126.7 GB."""
+                           expected_bytes: int | None = None,
+                           expected_sha256: str | None = None,
+                           engram_quant: object = "bf16") -> Path | None:
+    """Ensure `<folder>/<engram_file>` reuses an existing verified GSQ-RCO Engram (BF16 or optional 33.2 GiB IQ4_NL)
+    via hardlink/symlink without re-downloading."""
     base = Path(folder)
-    target = base / GSQ_RCO_ENGRAM_FILE
+    eq = normalize_engram_quant(engram_quant)
+    efn, def_bytes, def_sha, _gb, _gib, _tp = gsq_engram_spec(eq)
+    exp_b = def_bytes if expected_bytes is None else expected_bytes
+    exp_s = def_sha if expected_sha256 is None else expected_sha256
+    target = base / efn
     if target.is_file() and not target.with_name(target.name + ".part").exists():
-        if expected_bytes <= 0 or target.stat().st_size == expected_bytes:
+        if exp_b <= 0 or target.stat().st_size == exp_b:
             if verify:
-                cached = _done_mark_sha(target, expected_sha256)
-                verify_engram_gguf(target, expected_bytes=expected_bytes, expected_sha256=expected_sha256,
+                cached = _done_mark_sha(target, exp_s)
+                verify_engram_gguf(target, expected_bytes=exp_b, expected_sha256=exp_s,
                                    actual_sha256=cached, full_hash=(cached is None))
             return target
-    existing = find_existing_gsq_engram(base, verify=verify, expected_bytes=expected_bytes, expected_sha256=expected_sha256)
+    existing = find_existing_gsq_engram(base, verify=verify, expected_bytes=exp_b, expected_sha256=exp_s, engram_quant=eq)
     if existing is None:
         return None
     if target.exists() and existing.resolve() == target.resolve():
@@ -1281,8 +1342,8 @@ def find_local_engram(folder: str | os.PathLike, *, model_path: str | os.PathLik
         return None
     excl = os.path.normcase(str(Path(model_path).absolute())) if model_path else None
     candidates: list[Path] = []
-    # Priority 1: GSQ-RCO `Hy4.1-flash-Engram-BF16.gguf` and local alias `ngram.gguf`
-    for exact in (GSQ_RCO_ENGRAM_FILE, GSQ_RCO_ENGRAM_ALIAS, SHARD2_SHARED_NAME):
+    # Priority 1: GSQ-RCO BF16 / optional IQ4_NL Engram and local alias `ngram.gguf`
+    for exact in (GSQ_RCO_ENGRAM_FILE, GSQ_RCO_ENGRAM_IQ4_FILE, GSQ_RCO_ENGRAM_ALIAS, SHARD2_SHARED_NAME):
         p = base / exact
         if p.is_file() and p not in candidates:
             candidates.append(p)
@@ -1327,16 +1388,15 @@ def find_local_engram(folder: str | os.PathLike, *, model_path: str | os.PathLik
 
 def gsq_rco_fit(build: str, ram_gb: float | None, vram_gb: float | None = None, *, unified: bool = False,
                 platform: str | None = None, context: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
-                vision: bool = True, vision_mode: str = "auto") -> dict:
-    """RAM/VRAM/SSD placement estimate for Hy4.1 GSQ-RCO single-file trunks (44/54/59/69 GB) + 126.72 GB BF16
-    `ngram.gguf` Engram table across Linux, Windows, macOS (Apple Silicon UMA), and DGX Spark (128 GB UMA).
-
-    Models both the trunk (VRAM hot pool + RAM overflow + SSD spill) and the 118.02 GiB BF16 Engram table
-    (NVMe async streaming with 0.9 GiB RAM cache by default, or full RAM residency on >= 256 GB rigs)."""
+                vision: bool = True, vision_mode: str = "auto", engram_quant: object = "bf16") -> dict:
+    """RAM/VRAM/SSD placement estimate for Hy4.1 GSQ-RCO single-file trunks (44/54/59/69 GB) + shared BF16 (118.02 GiB)
+    or optional compact IQ4_NL (33.19 GiB) Engram table across Linux, Windows, macOS, and DGX Spark."""
     canon = canonical_gsq_rco(build)
     if canon is None:
         raise ValueError(f"Unknown Hy4.1 GSQ-RCO build: {build!r}")
     meta = GSQ_RCO_BUILDS[canon]
+    eq = normalize_engram_quant(engram_quant)
+    efn, _eb, _es, _egb, egib, etype = gsq_engram_spec(eq)
     plat = str(platform or sys.platform).lower()
     is_win = plat.startswith("win")
     is_mac = plat == "darwin"
@@ -1345,7 +1405,7 @@ def gsq_rco_fit(build: str, ram_gb: float | None, vram_gb: float | None = None, 
     eff_vmode = default_vision_mode(vram_gb, unified=unified) if vision_mode == "auto" else vision_mode
     vis_vram = 0.95 if (vision and eff_vmode == "gpu") else 0.0
     vis_ram = 0.95 if (vision and eff_vmode == "cpu") else 0.0
-    engram_gib = float(meta["engram_gib"])
+    engram_gib = float(egib)
     trunk_gib = float(meta["trunk_gib"])
     dense_gib = float(meta["dense_gib"])
     routed_gib = float(meta["routed_gib"])
@@ -1355,7 +1415,9 @@ def gsq_rco_fit(build: str, ram_gb: float | None, vram_gb: float | None = None, 
         return {
             "build": canon,
             "file": meta["file"],
-            "engram_file": meta["engram_file"],
+            "engram_file": efn,
+            "engram_quant": eq,
+            "engram_type": etype,
             "level": "unknown",
             "trunk_mode": "unknown",
             "engram_tier": "ssd_async",
@@ -1393,7 +1455,9 @@ def gsq_rco_fit(build: str, ram_gb: float | None, vram_gb: float | None = None, 
         return {
             "build": canon,
             "file": meta["file"],
-            "engram_file": meta["engram_file"],
+            "engram_file": efn,
+            "engram_quant": eq,
+            "engram_type": etype,
             "level": level,
             "trunk_mode": trunk_mode,
             "engram_tier": engram_tier,
@@ -1428,7 +1492,9 @@ def gsq_rco_fit(build: str, ram_gb: float | None, vram_gb: float | None = None, 
     return {
         "build": canon,
         "file": meta["file"],
-        "engram_file": meta["engram_file"],
+        "engram_file": efn,
+        "engram_quant": eq,
+        "engram_type": etype,
         "level": level,
         "trunk_mode": trunk_mode,
         "engram_tier": engram_tier,

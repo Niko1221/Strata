@@ -19,6 +19,7 @@ import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
+from serve.fifo_lock import FifoLock
 from serve.frontend import ChatTemplate
 from serve.server import (ByteTokenizer, LogprobEntries, LPLines, MockEngine, Service, StrataEngine, batch_slots_on,
                           logprob_span, serve, top_logprobs, allowed_ids)
@@ -102,7 +103,7 @@ class HandOver:
     next request is generating before the first one goes on."""
 
     def __init__(self, engine):
-        self.lock, self.engine, self.waited = threading.Lock(), engine, False
+        self.lock, self.engine, self.waited = FifoLock(), engine, False
 
     def acquire(self, *a, **k):
         return self.lock.acquire(*a, **k)

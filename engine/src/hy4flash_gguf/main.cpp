@@ -14,14 +14,23 @@
 #endif
 #endif
 
+#ifndef STRATA_HY4_PROGRAM_NAME
+#define STRATA_HY4_PROGRAM_NAME "strata-hy4"
+#endif
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("strata-hy4 %s\n", STRATA_ENGINE_VERSION);
+            std::printf("%s %s\n", STRATA_HY4_PROGRAM_NAME, STRATA_ENGINE_VERSION);
+            return 0;
+        }
+        if (std::strcmp(argv[i], "--geometry") == 0) {
+            std::printf("hy4\n");
+            std::fflush(stdout);
             return 0;
         }
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::printf("usage: strata-hy4 --native MODEL.gguf --pack PACK_DIR [--engram NGRAM.gguf | --no-engram] [--context N] [--expert-vram GIB] [--vision-shard MMPROJ.gguf] [--vision-mode cpu|gpu] [--draft dfly2.1 --draft-model DFLY.gguf] [--serve]\n");
+            std::printf("usage: %s --native MODEL.gguf --pack PACK_DIR [--engram NGRAM.gguf | --no-engram] [--context N] [--expert-vram GIB] [--vision-shard MMPROJ.gguf] [--vision-mode cpu|gpu] [--draft dfly2.1 --draft-model DFLY.gguf] [--serve]\n", STRATA_HY4_PROGRAM_NAME);
             return 0;
         }
     }
