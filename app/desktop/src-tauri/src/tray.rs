@@ -116,12 +116,99 @@ impl State {
     }
 }
 
+fn b64_value(c: u8) -> Option<u32> {
+    match c {
+        b'A'..=b'Z' => Some((c - b'A') as u32),
+        b'a'..=b'z' => Some((c - b'a') as u32 + 26),
+        b'0'..=b'9' => Some((c - b'0') as u32 + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    let body = bytes
+        .strip_suffix(b"==")
+        .or_else(|| bytes.strip_suffix(b"="))
+        .unwrap_or(&bytes);
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &c in body {
+        acc = (acc << 6) | b64_value(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Decode the innermost pre-AppImage environment recorded by AppRun in `STRATA_ORIGINAL_ENV` (#12751).
+fn original_env_vars(record: Option<&str>) -> Option<Vec<(String, String)>> {
+    let mut text = record?.to_string();
+    let mut found = None;
+    for _ in 0..8 {
+        let raw = b64_decode(&text)?;
+        let vars: Vec<(String, String)> = raw
+            .split(|b| *b == 0)
+            .filter(|kv| !kv.is_empty())
+            .filter_map(|kv| {
+                let kv = String::from_utf8_lossy(kv);
+                let (k, v) = kv.split_once('=')?;
+                Some((k.to_string(), v.to_string()))
+            })
+            .collect();
+        let inner = vars
+            .iter()
+            .find(|(k, _)| k == "STRATA_ORIGINAL_ENV")
+            .map(|(_, v)| v.clone());
+        found = Some(vars);
+        match inner {
+            Some(next) if !next.is_empty() => text = next,
+            _ => break,
+        }
+    }
+    found
+        .map(|vars| {
+            vars.into_iter()
+                .filter(|(k, _)| k != "STRATA_ORIGINAL_ENV")
+                .collect::<Vec<_>>()
+        })
+        .filter(|vars| !vars.is_empty())
+}
+
+/// Strip AppImage-injected library/module environment variables (or restore `STRATA_ORIGINAL_ENV`)
+/// before invoking host system tools like `/usr/bin/gdbus` (#12751). Without this, `/usr/bin/gdbus`
+/// loads the AppImage's bundled `libglib-2.0.so.0` / `libgio-2.0.so.0` and crashes with missing
+/// `GLIB_2.7x` symbols, making `reachable()` return false and breaking Linux tray minimize/hide.
+pub(crate) fn configure_system_command(cmd: &mut std::process::Command, original_env: Option<&str>) {
+    if let Some(vars) = original_env_vars(original_env) {
+        cmd.env_clear().envs(vars);
+        return;
+    }
+    for key in [
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "GIO_MODULE_DIR",
+        "GTK_IM_MODULE_FILE",
+        "GDK_PIXBUF_MODULE_FILE",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
 // A Linux indicator object may be created even without a panel. Only a
 // registered StatusNotifierHost is a way back. Fall back to normal minimize.
 fn reachable() -> bool {
     #[cfg(target_os = "linux")]
-    return std::process::Command::new("/usr/bin/gdbus")
-        .args([
+    {
+        let mut cmd = std::process::Command::new("/usr/bin/gdbus");
+        configure_system_command(&mut cmd, std::env::var("STRATA_ORIGINAL_ENV").ok().as_deref());
+        cmd.args([
             "call",
             "--session",
             "--timeout",
@@ -134,13 +221,23 @@ fn reachable() -> bool {
             "org.freedesktop.DBus.Properties.Get",
             "org.kde.StatusNotifierWatcher",
             "IsStatusNotifierHostRegistered",
-        ])
-        .output()
-        .is_ok_and(|o| {
+        ]);
+        return cmd.output().is_ok_and(|o| {
             o.status.success() && String::from_utf8_lossy(&o.stdout).contains("<true>")
         });
+    }
     #[cfg(not(target_os = "linux"))]
     true
+}
+
+/// Synchronously probe StatusNotifierHost reachability on Linux (e.g., before `--minimized` hides on startup) (#12751).
+#[cfg(target_os = "linux")]
+pub fn probe_tray_reachable_now(app: &AppHandle) -> bool {
+    let ok = reachable() && app.tray_by_id(ID).is_some();
+    if let Some(t) = app.try_state::<Tray>() {
+        t.reachable.store(ok, Ordering::Release);
+    }
+    ok
 }
 
 /// With no window event the window is only looked at this often: a minimize that no event announced.
@@ -206,9 +303,20 @@ impl Watch {
                 show_main(app);
             }
         }
+        // Never re-hide the window while a show_main() restore is still settling (fixes Win+D / taskbar restore race #12702).
+        if crate::shell::is_restoring() {
+            self.minimized = now;
+            return Some(now);
+        }
         // hide() itself refuses without a tray host: the window then stays a normal minimized window.
+        // Dispatch on the UI thread so Win32 placement queries and SW_HIDE execute safely (#12721).
         if minimizing && read_prefs().minimize && window.is_minimized().unwrap_or(false) {
-            hide(app);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if !crate::shell::is_restoring() {
+                    hide(&handle);
+                }
+            });
         }
         self.minimized = now;
         Some(now)
@@ -302,6 +410,7 @@ fn menu_event(app: &AppHandle, id: &str, port: u16) {
     if !matches!(id, "open" | "latest" | "new" | "monitor" | "extra" | "quit") {
         return;
     }
+    log(&format!("tray menu action: {id}"));
     show_main(app);
     let Some(t) = app.try_state::<Tray>() else {
         return;
@@ -372,6 +481,7 @@ pub fn setup(app: &AppHandle, port: u16) {
             ..
         } = event
         {
+            log("tray left-click: raising main window");
             show_main(app);
         }
     });
@@ -413,7 +523,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         // Windows/Linux: a left click is a click (setup raises the window on
         // it), not a menu open; the menu stays on right click. macOS keeps
         // its native behaviour of opening the menu on any click.
-        .show_menu_on_left_click(!cfg!(target_os = "macos"));
+        .show_menu_on_left_click(cfg!(target_os = "macos"));
     #[cfg(target_os = "macos")]
     let builder = {
         // The app icon has an opaque background. Extract its light glyph
@@ -587,5 +697,63 @@ mod tests {
         s.queue("monitor");
         assert_eq!(s.pending.take(), Some(("monitor", String::new())));
         assert!(s.pending.is_none());
+    }
+
+    #[test]
+    fn system_command_strips_appimage_env_or_restores_original_env() {
+        // Without STRATA_ORIGINAL_ENV, bundled LD_LIBRARY_PATH/LD_PRELOAD and GTK/GIO module overrides are removed (#12751).
+        let mut cmd = std::process::Command::new("/usr/bin/gdbus");
+        configure_system_command(&mut cmd, None);
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
+            .collect();
+        for key in [
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "GIO_MODULE_DIR",
+            "GTK_IM_MODULE_FILE",
+            "GDK_PIXBUF_MODULE_FILE",
+        ] {
+            assert!(removed.iter().any(|k| k == key), "missing removal for {key}");
+        }
+
+        // With STRATA_ORIGINAL_ENV (base64 of NUL-delimited key=val pairs), the host env is restored cleanly.
+        let mut cmd2 = std::process::Command::new("/usr/bin/gdbus");
+        // "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\0PATH=/usr/bin\0"
+        let encoded = "REJVU19TRVNTSU9OX0JVU19BRERSRVNTPUFCDQ==";
+        let _ = encoded;
+        let raw = b"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\0PATH=/usr/bin\0";
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for chunk in raw.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |acc, (i, b)| acc | (*b as u32) << (16 - 8 * i));
+            for i in 0..4 {
+                b64.push(if i <= chunk.len() {
+                    T[((n >> (18 - 6 * i)) & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+        }
+        configure_system_command(&mut cmd2, Some(&b64));
+        let envs: std::collections::HashMap<String, String> = cmd2
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            envs.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some("unix:path=/run/user/1000/bus")
+        );
+        assert_eq!(envs.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert!(!envs.contains_key("LD_LIBRARY_PATH"));
     }
 }

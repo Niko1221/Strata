@@ -140,6 +140,15 @@ class Stages(unittest.TestCase):
         self.assertIn("-fuse-ld=bfd", t)
         self.assertIn("check_harness_bundle.py --platform linux", t)
 
+    def test_fcitx5_immodule_bundled_and_cache_regenerated(self):
+        # #12787: AppImage bundles fcitx5-frontend-gtk3 (im-fcitx5.so) and regenerates GTK3 immodules.cache.
+        pkgs = stage_body("chroot-pkgs")
+        self.assertIn("fcitx5-frontend-gtk3", pkgs)
+        b2 = stage_body("build2")
+        self.assertIn("im-fcitx5.so", b2)
+        self.assertIn("gtk-query-immodules-3.0", b2)
+        self.assertIn("immodules.cache", b2)
+
     def test_list_option_runs(self):
         if not BASH or os.name == "nt":
             self.skipTest("needs a POSIX bash")
