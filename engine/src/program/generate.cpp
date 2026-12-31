@@ -196,6 +196,7 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #if defined(STRATA_Q4_LITE)
 #include "strata/program/warmup_thread.hpp"
 #include "strata/program/side_hold_cap.hpp"
+#include "strata/program/resident_arena_release.hpp"
 #endif
 #include "strata/core/reference_placement.hpp"
 #include "strata/program/batch_read.hpp"
@@ -17183,6 +17184,9 @@ int main(int argc, char** argv) {
     strata::core::TokenHits thits;
     const bool zero_slot_res = (o.expert_cache == 0) && native_pack && !profile.empty() && !o.no_pool;
     const bool graph_hits = (hit_fn != nullptr || zero_slot_res) && !profile.empty() && !o.no_pool;
+#if defined(STRATA_Q4_LITE)
+    int64_t b12_resident = 0;
+#endif
     if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
         host_res.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
         int64_t resident = 0;
@@ -17232,38 +17236,7 @@ int main(int argc, char** argv) {
             rss_probe("after the prefetch hints");
         }
 #if defined(STRATA_Q4_LITE)
-        // B12: once 100% of experts are GPU-resident, release the redundant 11-20 GiB host RAM expert arena
-        // (and its pinned pages) and bind a zero-RSS lazy mapped FileExpertSource fallback for any later elastic
-        // vision / --vram-elastic / --kv-grow / prefill-borrow refill (STRATA_KEEP_RESIDENT_ARENA=1 opts out).
-        {
-            const char* keep_res_env = ::strata::program::RuntimeConfig::value("STRATA_KEEP_RESIDENT_ARENA");
-            const bool keep_res_arena = keep_res_env != nullptr && keep_res_env[0] != '\0' && keep_res_env[0] != '0';
-            if (!keep_res_arena && srcp == &arena_src && resident == g.n_layers * g.n_expert &&
-                o.shared_expert_arena.empty() && !peer.valid() && drive.d.remote_count == 0 &&
-                !fs_ahead && !la_stats) {
-                src.set_gguf(o.native_preset);
-                std::string fb_err;
-                if (src.open(o.pack, g.n_layers, g.n_expert, fb_err)) {
-                    const uint64_t freed_arena = (uint64_t) strata::kernels::cpu::expert_layout().total;
-                    const uint64_t freed_pinned = arena_src.pinned_arena_bytes();
-                    srcp = &src;
-                    drive.d.src = srcp;
-                    if (drive.l3_arena != nullptr) {
-                        drive.l3_arena = nullptr;
-                        drive.l3_src = &src;
-                    }
-                    arena_src.close();
-                    strata::core::pin_note_arena(0);
-                    strata::core::release_free_heap();
-                    std::fprintf(stderr, "strata generate: B12: 100%% of experts (%lld/%lld) are GPU-resident; "
-                                         "released %.2f GiB redundant host RAM arena (%.2f GiB pinned) with lazy file fallback "
-                                         "(STRATA_KEEP_RESIDENT_ARENA=1 keeps it)\n",
-                                 (long long) resident, (long long) (g.n_layers * g.n_expert),
-                                 (double) freed_arena / 1073741824.0, (double) freed_pinned / 1073741824.0);
-                    rss_probe("after B12 arena release");
-                }
-            }
-        }
+        b12_resident = resident;
 #endif
         for (auto& st : stages) {   // layer split across GPUs: the same table on every device
             const strata::core::OnDevice on(st->dev);
@@ -19561,6 +19534,52 @@ int main(int argc, char** argv) {
                          ev, v.why.c_str());
         return false;
     };
+#if defined(STRATA_Q4_LITE)
+    // B12: once 100% of experts are GPU-resident and the prompt path does not borrow expert-cache slots
+    // (`!any_loan`), release the redundant 11-20 GiB pinned host RAM arena and bind a zero-RSS lazy mapped
+    // FileExpertSource fallback for rare later elastic vision / --vram-elastic / --kv-grow refills
+    // (STRATA_KEEP_RESIDENT_ARENA=1 opts out). Deferred until after prompt borrow sizing so borrowing runs
+    // keep zero-copy pinned DMA streaming and parallel dual-GPU refill.
+    auto try_b12_release_resident_arena = [&](bool any_loan, strata::core::ExpertSource** prefill_src_ptr) {
+        strata::program::resident_arena::ReleaseInput in;
+        in.keep_env = ::strata::program::RuntimeConfig::value("STRATA_KEEP_RESIDENT_ARENA");
+        in.src_is_arena = (srcp == &arena_src);
+        in.resident = b12_resident;
+        in.total_experts = g.n_layers * g.n_expert;
+        in.shared_arena = !o.shared_expert_arena.empty();
+        in.peer_active = peer.valid();
+        in.remote_count = drive.d.remote_count;
+        in.fs_ahead = fs_ahead;
+        in.la_stats = la_stats;
+        in.any_loan = any_loan;
+        if (!strata::program::resident_arena::should_release(in)) return;
+        src.set_gguf(o.native_preset);
+        std::string fb_err;
+        if (src.open(o.pack, g.n_layers, g.n_expert, fb_err)) {
+            const uint64_t freed_arena = (uint64_t) strata::kernels::cpu::expert_layout().total;
+            const uint64_t freed_pinned = arena_src.pinned_arena_bytes();
+            const bool pf_was_arena = prefill_src_ptr != nullptr && *prefill_src_ptr == &arena_src;
+            srcp = &src;
+            if (pf_was_arena) *prefill_src_ptr = srcp;
+            drive.d.src = srcp;
+            if (drive.l3_arena != nullptr) {
+                drive.l3_arena = nullptr;
+                drive.l3_src = &src;
+            }
+            arena_src.close();
+            strata::core::pin_note_arena(0);
+            strata::core::release_free_heap();
+            if (o.adapt_async && !src.complement_ready()) adapt_async_off("the resident RAM mode is not running");
+            o.adapt_async_self = false;
+            std::fprintf(stderr, "strata generate: B12: 100%% of experts (%lld/%lld) are GPU-resident; "
+                                 "released %.2f GiB redundant host RAM arena (%.2f GiB pinned) with lazy file fallback "
+                                 "(STRATA_KEEP_RESIDENT_ARENA=1 keeps it)\n",
+                         (long long) b12_resident, (long long) (g.n_layers * g.n_expert),
+                         (double) freed_arena / 1073741824.0, (double) freed_pinned / 1073741824.0);
+            rss_probe("after B12 arena release");
+        }
+    };
+#endif
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
@@ -20310,6 +20329,9 @@ int main(int argc, char** argv) {
         } else if (!resident_slab) {
             std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
         }
+#if defined(STRATA_Q4_LITE)
+        try_b12_release_resident_arena(any_loan, &prefill_src);
+#endif
         // A GPU that shares the system RAM (cudaDevAttrIntegrated: the DGX Spark's GB10) with every expert in its cache: the
         // pages the start read from the GGUF are a second copy of the cache's bytes, and CUDA there counts only the RAM the
         // kernel has free (cudaMemGetInfo equals MemFree, not MemAvailable), so the picture reader's CUDA start found
@@ -42751,6 +42773,9 @@ int main(int argc, char** argv) {
         }
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
+#if defined(STRATA_Q4_LITE)
+        try_b12_release_resident_arena(borrow != nullptr, nullptr);
+#endif
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
@@ -42891,6 +42916,9 @@ int main(int argc, char** argv) {
         // CLI mode never runs prefill again after the prompt: release owned prompt buffers before verify capture & decode.
         if (borrow == nullptr) prefill.reset();
     }
+#if defined(STRATA_Q4_LITE)
+    try_b12_release_resident_arena(false, nullptr);
+#endif
 
     if (!kvg_started) {   // the elastic K/V of a prompt that was not read in batches
         kvg_started = true;
