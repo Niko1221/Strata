@@ -80,6 +80,27 @@ inline double now_sec() {
     return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
 }
 
+// IEEE-754 exact vectorized elementwise dst[i] += src[i] for async TP=2 AllReduce (#12392).
+__global__ void k_tp_add_inplace_f32(float* __restrict__ dst, const float* __restrict__ src, size_t n) {
+    const size_t n4 = n >> 2;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    auto* d4 = reinterpret_cast<float4*>(dst);
+    const auto* s4 = reinterpret_cast<const float4*>(src);
+    for (size_t i = idx; i < n4; i += stride) {
+        float4 a = d4[i];
+        const float4 b = s4[i];
+        a.x += b.x;
+        a.y += b.y;
+        a.z += b.z;
+        a.w += b.w;
+        d4[i] = a;
+    }
+    if (idx == 0) {
+        for (size_t i = n4 << 2; i < n; ++i) dst[i] += src[i];
+    }
+}
+
 // ---- Dynamic CUDA Driver VMM loader (zero static CUDA::cuda_driver link dependency) ----
 
 struct VmmApi {
@@ -1810,6 +1831,10 @@ struct GlimmerEngine::Impl {
     bool tp_active = false;
     sm120w2::TpAllReduceChannel tp_ar;
     PinnedBuf<float> h_tp_ar[2];
+    CudaEventGuard ev_tp_d2h[2];
+    CudaEventGuard ev_tp_h2d[2];
+    bool tp_ar_events_primed = false;
+    bool tp_force_sync_host = false;
 
     // Task 18c opt-in head-major FP16 global KV (`STRATA_GLIMMER_KV_HEADMAJOR=1`) -> `launch_gqa128_fp16`
     bool kv_headmajor_fp16 = false;
@@ -3527,12 +3552,19 @@ struct GlimmerEngine::Impl {
         // 10a. Load-time zero-overhead NVFP4 (qtype=40) pre-repack to cuBLASLt layout on Blackwell (SM120/SM121).
         repack_model_nvfp4_weights_blackwell();
 
-        // 10-tp. Task 20 Dual-Blackwell Fused AllReduce channel + fallback bounce buffers.
+        // 10-tp. Task 20 Dual-Blackwell Fused AllReduce channel + async P2P / pinned-host fallback (#12392).
         if (tp_active) {
             (void)tp_ar.init(0, 1, 128);
+            const char* sync_env = std::getenv("STRATA_GLIMMER_TP_SYNC_HOST");
+            tp_force_sync_host = (sync_env != nullptr && std::atoi(sync_env) != 0);
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             h_tp_ar[0].alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
             h_tp_ar[1].alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
+            for (int r = 0; r < 2; ++r) {
+                ev_tp_d2h[r].create(r, cudaEventDisableTiming);
+                ev_tp_h2d[r].create(r, cudaEventDisableTiming);
+            }
+            tp_ar_events_primed = false;
         }
 
         // 10-hm. Task 18c Opt-in Head-Major FP16 Global KV (`STRATA_GLIMMER_KV_HEADMAJOR=1`) -> `launch_gqa128_fp16`.
@@ -3600,6 +3632,11 @@ struct GlimmerEngine::Impl {
         for (int d = 0; d < model.num_gpus; ++d) {
             rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
         }
+        const char* tp_ar_name = !tp_active ? "none"
+                               : tp_ar.available() ? tp_ar.transport_name()
+                               : tp_force_sync_host ? "host_sync"
+                               : p2p_ok ? "p2p_async"
+                               : "host_async";
         std::fprintf(stderr,
                      "[glimmer] ready: arch=%s kv_global=%s(res=%d/%d,host_mib=%.1f,hm=%d,ssd_tier2_mib=%.1f,spill=%d) kv_swa=%s ctx=%d parallel=%d chunk=%d swa_ring=%d "
                      "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d sm86_pf=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld tp=%d(ar=%s) slot_cache_mib=%d vram_reserve_mib=%.0f\n",
@@ -3618,7 +3655,7 @@ struct GlimmerEngine::Impl {
                      ws[0].tile_deq_pool_bytes / (1024u * 1024u), use_bitplane_head ? 1 : 0,
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages),
-                     tp_active ? 1 : 0, tp_ar.transport_name(), rt_info.slot_cache_mib,
+                     tp_active ? 1 : 0, tp_ar_name, rt_info.slot_cache_mib,
                      static_cast<double>(rt_info.vram_reserve_bytes) / (1024.0 * 1024.0));
         if (paged_batch_active && fatc::available(ws[0].sm_major, ws[0].sm_minor) &&
             (!fatc::supports_kv_fmt(static_cast<int>(global_kv_fmt)) ||
@@ -3787,7 +3824,13 @@ struct GlimmerEngine::Impl {
         h_batch_logits_cap = 0;
         h_out_ids.reset();
         h_out_acc.reset();
+        h_raw_logits.reset();
         h_stage_res.reset();
+        ev_tp_d2h[0].reset();
+        ev_tp_d2h[1].reset();
+        ev_tp_h2d[0].reset();
+        ev_tp_h2d[1].reset();
+        tp_ar_events_primed = false;
         tp_ar.release();
         h_tp_ar[0].reset();
         h_tp_ar[1].reset();
@@ -6699,9 +6742,75 @@ struct GlimmerEngine::Impl {
             tp_ar.allreduce_f32_pair(x0, x1, T, H, ws[0].stream, ws[1].stream, pdl::is_enabled())) {
             return;
         }
-        // Portable pinned-host fallback (also used when STRATA_GLIMMER_TP_ALLREDUCE=0 for A/B benchmarking).
         const size_t n = static_cast<size_t>(T) * static_cast<size_t>(H);
         const size_t bytes = n * sizeof(float);
+        auto launch_add = [](int dev, float* dst, const float* src, size_t elems, cudaStream_t st) {
+            const size_t n4 = elems >> 2;
+            const unsigned blocks = static_cast<unsigned>(
+                std::min<size_t>(1024u, std::max<size_t>(1u, (n4 + 255u) / 256u)));
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+            k_tp_add_inplace_f32<<<blocks, 256, 0, st>>>(dst, src, elems);
+        };
+        // #12392: Zero-host-sync GPU-async AllReduce on Ampere/Ada/Hopper/non-sm120 2-GPU TP=2.
+        // Reuses dead ws[r].x_norm (kMaxChunk * H floats) as peer receive buffer; IEEE-754 exact (a+b == b+a).
+        if (!tp_force_sync_host && ws[0].x_norm != nullptr && ws[1].x_norm != nullptr &&
+            ev_tp_d2h[0].get() != nullptr && ev_tp_h2d[0].get() != nullptr) {
+            if (p2p_ok) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tp_d2h[0].get(), ws[0].stream));
+                GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tp_d2h[1].get(), ws[1].stream));
+
+                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_tp_d2h[1].get(), 0));
+                GLIMMER_CUDA_CHECK(cudaMemcpyPeerAsync(ws[0].x_norm, 0, x1, 1, bytes, ws[0].stream));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tp_h2d[0].get(), ws[0].stream));
+
+                GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[1].stream, ev_tp_d2h[0].get(), 0));
+                GLIMMER_CUDA_CHECK(cudaMemcpyPeerAsync(ws[1].x_norm, 1, x0, 0, bytes, ws[1].stream));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tp_h2d[1].get(), ws[1].stream));
+
+                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_tp_h2d[1].get(), 0));
+                launch_add(0, x0, ws[0].x_norm, n, ws[0].stream);
+
+                GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[1].stream, ev_tp_h2d[0].get(), 0));
+                launch_add(1, x1, ws[1].x_norm, n, ws[1].stream);
+                return;
+            }
+            // Non-P2P cross-DMA via pinned host staging + GPU vectorized add (zero host stream sync / CPU loop!).
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            if (tp_ar_events_primed) {
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_tp_h2d[1].get(), 0));
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tp_ar[0].get(), x0, bytes, cudaMemcpyDeviceToHost, ws[0].stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tp_d2h[0].get(), ws[0].stream));
+
+            GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+            if (tp_ar_events_primed) {
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[1].stream, ev_tp_h2d[0].get(), 0));
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tp_ar[1].get(), x1, bytes, cudaMemcpyDeviceToHost, ws[1].stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tp_d2h[1].get(), ws[1].stream));
+
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_tp_d2h[1].get(), 0));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].x_norm, h_tp_ar[1].get(), bytes, cudaMemcpyHostToDevice, ws[0].stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tp_h2d[0].get(), ws[0].stream));
+            launch_add(0, x0, ws[0].x_norm, n, ws[0].stream);
+
+            GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[1].stream, ev_tp_d2h[0].get(), 0));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].x_norm, h_tp_ar[0].get(), bytes, cudaMemcpyHostToDevice, ws[1].stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tp_h2d[1].get(), ws[1].stream));
+            launch_add(1, x1, ws[1].x_norm, n, ws[1].stream);
+
+            tp_ar_events_primed = true;
+            return;
+        }
+        // Portable synchronous pinned-host fallback (A/B opt-in via STRATA_GLIMMER_TP_SYNC_HOST=1).
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tp_ar[0].get(), x0, bytes, cudaMemcpyDeviceToHost, ws[0].stream));
         GLIMMER_CUDA_CHECK(cudaSetDevice(1));

@@ -2,6 +2,7 @@
 // Pure host unit tests for Muse-Glimmer wire protocol, BYIELD handling, multimodal prefix cache
 // planning/clamping, and SWA/DFlash rollback prefix reuse (#11186, #10996).
 
+#include "glimmer_execution.hpp"
 #include "glimmer_kv_pool.hpp"
 #include "glimmer_lines.hpp"
 #include "glimmer_protocol.hpp"
@@ -583,6 +584,20 @@ static void test_format_lp_line() {
     std::printf("[PASS] test_format_lp_line\n");
 }
 
+static void test_serve_schedule_validation() {
+    for (auto b : {GlimmerBackend::cuda, GlimmerBackend::hip, GlimmerBackend::sycl, GlimmerBackend::metal}) {
+        CHECK(serve_schedule(b, 1, 1, 2, false, false, false).decode_rows == 1, "solo split");
+        CHECK(!serve_schedule(b, 2, 2, 1, false, false, false), "requires paged slots");
+        CHECK(!serve_schedule(b, 2, 2, 2, true, false, false), "no multi-GPU batching");
+        CHECK(!serve_schedule(b, 8, 4, 1, true, false, false), "actual capacity");
+        CHECK(!serve_schedule(b, 65, 65, 1, true, false, false), "protocol limit");
+        CHECK(!serve_schedule(b, 1, 1, 1, false, false, true), "requested vision unavailable");
+        const auto wide = serve_schedule(b, 64, 64, 1, true, true, true);
+        CHECK(wide && !wide.split() && wide.decode_rows == 64, "full width");
+    }
+    std::printf("[PASS] test_serve_schedule_validation\n");
+}
+
 } // namespace
 
 int main() {
@@ -595,6 +610,7 @@ int main() {
     test_e12_tier2_ssd_kv_spill();
     test_e9_wide24_wide32_suffix_burst();
     test_format_lp_line();
+    test_serve_schedule_validation();
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;
