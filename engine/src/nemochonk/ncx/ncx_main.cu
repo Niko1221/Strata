@@ -5971,14 +5971,29 @@ static constexpr size_t KV_HEADROOM = 128ull << 20;
 
 void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
     if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
-    size_t target = target_bytes > 0 ? std::min(target_bytes, pool_arena.reserved_bytes()) : pool_arena.reserved_bytes();
-    if (batch_slots > 1) {
-        size_t fb = 0, tb = 0;
-        ncx_mem_info(&fb, &tb);
-        if (fb <= KV_HEADROOM) return;
-        const size_t gran = pool_arena.granule();
-        target = std::min(target, pool_arena.mapped_bytes() + (fb - KV_HEADROOM) / gran * gran);
+    size_t total_kv_mapped = 0;
+    if (kv_elastic) {
+        for (int s = 0; s < batch_slots; ++s) total_kv_mapped += slot_kv(s).mapped_bytes();
     }
+    const size_t gran = pool_arena.granule();
+    const size_t eff_fb = budget_free_vram();
+    // Respect --vram-gib / --vram-reserve-mib (budget_free_vram) and subtract live mapped KV for BOTH
+    // batch_slots == 1 and > 1 so partial trims never overshoot the reserve (#12868).
+    size_t eff_free = eff_fb;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    if (!arch.integrated) {
+        strata::platform::VramSnapshot ws;
+        if (wddm_snapshot(&ws) && ws.dxgi_budget > (256ull << 20)) {
+            const size_t dxgi_cap = (size_t)ws.dxgi_budget - (256ull << 20);
+            const size_t dxgi_rem = (dxgi_cap > (size_t)ws.dxgi_usage) ? (dxgi_cap - (size_t)ws.dxgi_usage) : 0;
+            eff_free = std::min(eff_free, dxgi_rem);
+        }
+    }
+#endif
+    const size_t headroom = (batch_slots > 1 || vram_cap_gib > 0.0) ? (64ull << 20) : 0ull;
+    const size_t target = ncx::compute_elastic_pool_restore_target(
+        target_bytes, pool_arena.reserved_bytes(), pool_arena.mapped_bytes(),
+        total_kv_mapped, eff_free, headroom, gran);
     const size_t mapped = (target > pool_arena.mapped_bytes()) ? pool_arena.grow_to(target) : pool_arena.mapped_bytes();
     int nh = tier.nhot_active;
     while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;

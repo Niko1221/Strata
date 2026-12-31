@@ -91,4 +91,37 @@ inline double compute_pageable_budget_gib(double ram_gib_arg, double pinned_gib,
     return std::max(0.0, pg);
 }
 
+// Compute safe target mapped bytes when restoring an elastic hot-expert pool after partial KV trim or reset (#12868):
+// - When requested_target == 0 (default), subtracts all currently mapped KV bytes across active slots from pool_reserved
+//   so partial trims (e.g. checkpoint rewind leaving 1.25 GiB KV mapped) never overshoot --vram-reserve-mib.
+// - Always respects budget-free VRAM (`eff_free_vram - headroom`, aligned down to `granule`) for BOTH single-slot and
+//   multi-slot (`batch_slots > 1`) modes so pool growth never breaches `--vram-gib` / `--vram-reserve-mib`.
+inline size_t compute_elastic_pool_restore_target(size_t requested_target,
+                                                  size_t pool_reserved,
+                                                  size_t pool_mapped,
+                                                  size_t total_kv_mapped,
+                                                  size_t eff_free_vram,
+                                                  size_t headroom,
+                                                  size_t granule) {
+    if (pool_reserved <= pool_mapped) return pool_mapped;
+    size_t target = 0;
+    if (requested_target > 0) {
+        target = std::min(requested_target, pool_reserved);
+    } else {
+        target = (pool_reserved > total_kv_mapped) ? (pool_reserved - total_kv_mapped) : pool_mapped;
+    }
+    if (target <= pool_mapped) return pool_mapped;
+    if (eff_free_vram <= headroom) return pool_mapped;
+    size_t max_grow = eff_free_vram - headroom;
+    if (granule > 0) {
+        max_grow = (max_grow / granule) * granule;
+        if (requested_target == 0) {
+            const size_t delta = target - pool_mapped;
+            target = pool_mapped + (delta / granule) * granule;
+        }
+    }
+    const size_t vram_cap_target = pool_mapped + max_grow;
+    return std::max(pool_mapped, std::min(target, vram_cap_target));
+}
+
 }  // namespace ncx
