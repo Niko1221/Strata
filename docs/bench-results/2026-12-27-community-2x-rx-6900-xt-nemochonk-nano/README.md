@@ -131,7 +131,7 @@ The branch at `5a30ac5ac`, 2026-12-27, same suite and settings without the 2D ke
 The branch at `979eb1d14`, 2026-12-28, without `NCX_PP_AUTO`, `NCX_TRUNK_I8`, `NCX_PF_CPU` and the elastic K/V fixes: one card 1,518.9 / 1,590.9 tok/s prompt
 and 78.4 / 70.2 / 68.3 decode; two cards 2,063.0 / 2,069.3 at 4K, 2,896.0 / 2,897.1 at 16K and 105.9 / 98.0 / 95.6 decode.
 
-The branch at `4721ee8c2`, 2026-12-30 morning, the same settings as now and the default build options: one card 1,962.8 / 1,816.8 tok/s prompt and
+The branch at `4721ee8c2`, 2026-12-30 morning, the default build options and `STRATA_DENSE_I8_SKIP_K=1536,4096,12288` (three shapes kept on FP16), otherwise the settings of this run: one card 1,962.8 / 1,816.8 tok/s prompt and
 73.8 / 71.2 / 67.2 decode; two cards 2,727.1 / 2,721.7 at 4K, 3,288.1 / 3,282.3 at 16K and 104.4 / 96.7 / 92.0 decode.
 
 The branch at `ee8ae2138`, 2026-12-30 evening, the same build as now with `STRATA_DENSE_I8_SKIP_K=1536,4096,12288`: one card 2,010.6 / 1,852.7 tok/s prompt and
