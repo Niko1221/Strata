@@ -289,6 +289,9 @@ kernel void qsa_score_t(device const float* qidx [[buffer(0)]], device const hal
 // threshold key T and how many cells with key == T to take (the lowest cells first).
 static inline uint okey(float f) {
     const uint u = as_type<uint>(f);
+#if defined(STRATA_Q4_LITE)
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0u;
+#endif
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 kernel void qsa_topk(device const float* scores [[buffer(0)]], device int* ids [[buffer(1)]],

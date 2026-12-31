@@ -864,7 +864,8 @@ static bool mtp_draft_tail_graph(Engine& E, int tail_steps, MtpProxyResult* out_
 // and bit-exact sampled drafting (prep_sampler + sample_row).
 int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& emitted, bool& stop,
                    const std::function<void(int)>& prep_sampler,
-                   const std::function<int(int)>& sample_row) {
+                   const std::function<int(int)>& sample_row,
+                   Engine* peer0, float* h_stage) {
     MtpState& m = E.mtp;
     constexpr int32_t EOS = 2;
     const bool sampled = static_cast<bool>(sample_row);
@@ -1041,9 +1042,18 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     const int T = K + 1;
     const int pos0 = E.past;
 
-    E.record_hist = (K > 0);
-    E.prefill_chunk(vt, T, true, T);
-    E.record_hist = false;
+    if (peer0 && h_stage) {
+        peer0->record_hist = (K > 0);
+        peer0->forward_stage0(vt, T, h_stage);
+        peer0->record_hist = false;
+        E.record_hist = (K > 0);
+        E.forward_stage1(h_stage, T, nullptr, T, true);
+        E.record_hist = false;
+    } else {
+        E.record_hist = (K > 0);
+        E.prefill_chunk(vt, T, true, T);
+        E.record_hist = false;
+    }
 
     int32_t am[MtpState::HIST_SLOTS];
     int n_acc = 0;
@@ -1073,8 +1083,14 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     cost_measured(m, T, dt_ver * 1e3);
 
     // 1-launch GPU rollback of all 32 GDP layers to post-token slot n_acc (skipped on 100% accept!) + rewind DSA KV position!
-    if (K > 0 && n_acc < K) gdp_rollback_all(E.q, m.d_rb, m.n_rb, n_acc, m.rb_max);
+    if (K > 0 && n_acc < K) {
+        gdp_rollback_all(E.q, m.d_rb, m.n_rb, n_acc, m.rb_max);
+        if (peer0 && peer0->mtp.loaded && peer0->mtp.n_rb > 0) {
+            gdp_rollback_all(peer0->q, peer0->mtp.d_rb, peer0->mtp.n_rb, n_acc, peer0->mtp.rb_max);
+        }
+    }
     E.past = pos0 + n_acc + 1;
+    if (peer0) peer0->past = pos0 + n_acc + 1;
 
     // Emit accepted drafts + bonus target token
     for (int j = 0; j < n_acc && !stop; ++j) {

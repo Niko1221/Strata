@@ -112,5 +112,8 @@
  "uiRev2_36": "Conecta una URL de servidor OpenAI/Anthropic personalizada o local.",
  "uiRev3_01": "Mejor opción",
  "uiRev3_02": "No se pudo descargar ningún paquete de motor compatible para este equipo.",
- "uiRev3_03": "Los motores se pueden gestionar en la aplicación Strata instalada."
+ "uiRev3_03": "Los motores se pueden gestionar en la aplicación Strata instalada.",
+ "uiRev3_04": "Iniciar minimizado",
+ "uiRev3_05": "Inicia Strata minimizado en la barra de tareas o en la bandeja en lugar de abrir la ventana.",
+ "uiRev3_06": "Ventana flotante"
 }

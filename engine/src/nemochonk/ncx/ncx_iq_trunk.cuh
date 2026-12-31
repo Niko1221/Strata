@@ -13,8 +13,8 @@
 namespace iqtrunk {
 
 struct TrunkSlot {
-    int8_t* xq = nullptr;   // [8][12288] quantized int8 activations
-    float2* xd = nullptr;   // [8][384]   per-32 (d, d * sum_q)
+    int8_t* xq = nullptr;   // [16][12288] quantized int8 activations (supports E9 wide verify M <= 16)
+    float2* xd = nullptr;   // [16][384]   per-32 (d, d * sum_q)
 };
 static TrunkSlot g_slot[2];
 static cudaStream_t g_stream1 = nullptr;
@@ -23,8 +23,8 @@ inline void ensure_slots(cudaStream_t second_st) {
     if (second_st) g_stream1 = second_st;
     for (int i = 0; i < 2; ++i) {
         if (!g_slot[i].xq) {
-            cudaMalloc(&g_slot[i].xq, (size_t)8 * 12288);
-            cudaMalloc(&g_slot[i].xd, (size_t)8 * 384 * sizeof(float2));
+            cudaMalloc(&g_slot[i].xq, (size_t)16 * 12288);
+            cudaMalloc(&g_slot[i].xd, (size_t)16 * 384 * sizeof(float2));
         }
     }
 }
@@ -144,7 +144,8 @@ inline void dispatch_mt(const uint8_t* raw, const int8_t* xq, const float2* xd,
     else if (M == 2) ncpdl::launch(k_gemv_iq_q8<CODE, 2, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
     else if (M == 3) ncpdl::launch(k_gemv_iq_q8<CODE, 3, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
     else if (M == 4) ncpdl::launch(k_gemv_iq_q8<CODE, 4, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
-    else             ncpdl::launch(k_gemv_iq_q8<CODE, 8, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+    else if (M <= 8) ncpdl::launch(k_gemv_iq_q8<CODE, 8, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+    else             ncpdl::launch(k_gemv_iq_q8<CODE, 16, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
 }
 
 template <typename OutT>
@@ -207,7 +208,7 @@ __device__ __forceinline__ void gdp_iq_tile(const uint8_t* __restrict__ base, in
     for (int u = 0; u < 4; ++u) {
         IqLaneW w;
         iq_decode_lane<CODE>(rowp + (size_t)(sb0 + u) * (size_t)SBB, lane, w);
-        #pragma unroll
+        #pragma unroll 4
         for (int m = 0; m < MT; ++m) {
             if (m < M) acc[m] += iq_lane_dot_q8<CODE>(w, s_xq[m] + u * 256, s_xd[m] + u * 8, lane);
         }
@@ -409,7 +410,8 @@ inline void launch_gdp_in_iq6_impl(
         else if (M == 2) ncpdl::launch(k_gdp_in_iq6_fused<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
         else if (M == 3) ncpdl::launch(k_gdp_in_iq6_fused<3>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
         else if (M == 4) ncpdl::launch(k_gdp_in_iq6_fused<4>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
-        else             ncpdl::launch(k_gdp_in_iq6_fused<8>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+        else if (M <= 8) ncpdl::launch(k_gdp_in_iq6_fused<8>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+        else             ncpdl::launch(k_gdp_in_iq6_fused<16>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
         return;
     }
     int off = 0;
@@ -422,7 +424,8 @@ inline void launch_gdp_in_iq6_impl(
     else if (M == 2) ncpdl::launch(k_gemv_bf16_pair_strided<2>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, x, M, K, ld_y, dst);
     else if (M == 3) ncpdl::launch(k_gemv_bf16_pair_strided<3>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, x, M, K, ld_y, dst);
     else if (M == 4) ncpdl::launch(k_gemv_bf16_pair_strided<4>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, x, M, K, ld_y, dst);
-    else             ncpdl::launch(k_gemv_bf16_pair_strided<8>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, x, M, K, ld_y, dst);
+    else if (M <= 8) ncpdl::launch(k_gemv_bf16_pair_strided<8>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, x, M, K, ld_y, dst);
+    else             ncpdl::launch(k_gemv_bf16_pair_strided<16>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, x, M, K, ld_y, dst);
 }
 
 // Fast R4 -> OutT (bf16 / fp16 / f32) superblock-parallel decoder (for prefill cuBLAS / FP16 TC trunk)

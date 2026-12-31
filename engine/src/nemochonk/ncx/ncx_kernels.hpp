@@ -38,9 +38,11 @@ void set_expert_shapes(int w1r, int w2p, int int8);
 void set_grouped_prefill(bool on);
 void set_grouped_dp4a(int mode);
 void set_grouped_i8(int mode);  // sp-pp: 0 TF32 grouped experts, 1 / 2 INT8 mma grouped experts (ncx_expert_grouped_i8.inc)
+void set_expert_f16(bool on);  // sm_60 FP16 HFMA2 decode experts (ncx_s60_decode.cuh)
 void set_grouped_f16(bool on);  // sp-pp-old: FP16 wmma grouped experts (sm_70 / sm_75)
 void set_bw_experts(bool on);  // sp-pp-bw: sm_120 block-scaled MXFP4 MMA experts for the grouped prefill path (no-op elsewhere)
 void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
+bool reserve_expert_verify();  // current device: allocate the T = 2..8 GGUF verify buffers now; cudaMalloc inside a graph capture invalidates it
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);
@@ -49,6 +51,8 @@ void launch_expert_combine_accum(const ExpDesc* tab, const int32_t* ids, const f
                                  float* z_acc, bool first_group, cudaStream_t st);
 void launch_expert_combine_accum_f64(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
                                      double* z_acc, bool first_group, cudaStream_t st);
+bool launch_gemv_iq_argmax_hip(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
+                               float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st);
 void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
 void launch_f64_to_bf16(const double* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
 void launch_relayout_s8(const uint8_t* raw, size_t nsb, int8_t* q, float* sc, cudaStream_t st);
@@ -149,6 +153,7 @@ bool launch_dsa_indexer_topk_filtered(const __nv_bfloat16* q_idx, const __nv_bfl
 bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
                      uint32_t* scratch, size_t scratch_words, cudaStream_t st);
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
+bool launch_topk_det_fast_mb(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);
@@ -279,10 +284,19 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
 // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
 struct KvHotCacheMeta;
 void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int n_prefix, cudaStream_t st);
+void launch_kv_hot_forget(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int p0, int n, cudaStream_t st);
 void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
                          const void* d_kc_host, const void* d_vc_host,
                          void* d_res_kc, void* d_res_vc, size_t kv_rb,
                          int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
                          int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
                          int res_cells, int sink_slots, cudaStream_t st);
+// E12 cold-KV SSD spill helpers: plan misses on GPU, then scatter selectively fetched staged rows into VRAM hot cache
+void launch_kv_hot_plan_only(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
+                             int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
+                             int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
+                             int res_cells, int sink_slots, cudaStream_t st);
+void launch_kv_hot_scatter_staged(const void* d_stg_k, const void* d_stg_v,
+                                  void* d_res_kc, void* d_res_vc,
+                                  const int32_t* d_miss_slot, int n_rows, size_t kv_rb, cudaStream_t st);
 }  // namespace ncx

@@ -66,6 +66,47 @@ if WINDOWS:
     _k32.GetTickCount64.argtypes = []
     _k32.GetTickCount64.restype = ctypes.c_ulonglong
 
+    _TH32CS_SNAPPROCESS = 0x00000002
+    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    _PROCESS_COMMAND_LINE_INFORMATION = 60
+    _STATUS_BUFFER_TOO_SMALL = 0xC0000023
+    _STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+    _STATUS_BUFFER_OVERFLOW = 0x80000005
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class _UnicodeString(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", ctypes.c_void_p),
+        ]
+
+    _k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    _k32.Process32FirstW.restype = wintypes.BOOL
+    _k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    _k32.Process32NextW.restype = wintypes.BOOL
+
+    _ntdll = ctypes.WinDLL("ntdll")
+    _ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+    ]
+    _ntdll.NtQueryInformationProcess.restype = ctypes.c_ulong
+
     _LOCKFILE_FAIL_IMMEDIATELY = 0x1
     _LOCKFILE_EXCLUSIVE_LOCK = 0x2
     _ERROR_LOCK_VIOLATION = 33
@@ -159,6 +200,55 @@ if WINDOWS:
             # a restart), so it is gone. Without a recorded time, or with one after the boot, keep treating it as present.
             return not created_before_boot(started, boot_time())
         return started is None or now == started
+
+    def process_cmdline(pid: int) -> str | None:
+        """Read a running Windows process's command line via NtQueryInformationProcess(ProcessCommandLineInformation)."""
+        if type(pid) is not int or pid <= 0:
+            return None
+        handle = _k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            size = ctypes.c_ulong(0)
+            status = _ntdll.NtQueryInformationProcess(handle, _PROCESS_COMMAND_LINE_INFORMATION, None, 0, ctypes.byref(size))
+            if status not in (_STATUS_BUFFER_TOO_SMALL, _STATUS_INFO_LENGTH_MISMATCH, _STATUS_BUFFER_OVERFLOW) or size.value < ctypes.sizeof(_UnicodeString):
+                return None
+            buf = ctypes.create_string_buffer(size.value)
+            out_len = ctypes.c_ulong(0)
+            status = _ntdll.NtQueryInformationProcess(handle, _PROCESS_COMMAND_LINE_INFORMATION, buf, size.value, ctypes.byref(out_len))
+            if status != 0:
+                return None
+            us = _UnicodeString.from_buffer(buf)
+            if not us.Buffer or us.Length == 0:
+                return ""
+            return ctypes.wstring_at(us.Buffer, us.Length // 2)
+        except (OSError, ValueError):
+            return None
+        finally:
+            _k32.CloseHandle(handle)
+
+    def iter_process_cmdlines(name: str | None = None) -> list[tuple[int, str]]:
+        """List running Windows processes as (pid, command_line) via CreateToolhelp32Snapshot + NtQueryInformationProcess.
+        When `name` is given (e.g. 'cloudflared.exe'), filters case-insensitively on the executable basename."""
+        want = name.lower() if name else None
+        snap = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == _INVALID_HANDLE_VALUE:
+            return []
+        out: list[tuple[int, str]] = []
+        try:
+            entry = _ProcessEntry32W()
+            entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+            ok = _k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                exe = (entry.szExeFile or "").lower()
+                if want is None or exe == want:
+                    pid = int(entry.th32ProcessID)
+                    cmd = process_cmdline(pid)
+                    out.append((pid, cmd or ""))
+                ok = _k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            _k32.CloseHandle(snap)
+        return out
 else:
     def try_lock(fd: int, *, exclusive: bool) -> bool:
         raise OSError("Windows only")
@@ -177,3 +267,9 @@ else:
 
     def pid_alive(pid: int, started: int | None = None) -> bool:
         raise OSError("Windows only")
+
+    def process_cmdline(pid: int) -> str | None:
+        return None
+
+    def iter_process_cmdlines(name: str | None = None) -> list[tuple[int, str]]:
+        return []

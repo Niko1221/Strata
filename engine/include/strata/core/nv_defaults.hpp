@@ -76,6 +76,11 @@ inline bool adapt_fetch_is_default() { return adapt_fetch_default_flag(); }
 /// Whether apply_nv_defaults put STRATA_GDN_SPLIT in the environment (the sm_70 table), as opposed to the user's own setting.
 inline bool& gdn_split_default_flag() { static bool v = false; return v; }
 inline bool gdn_split_is_default() { return gdn_split_default_flag(); }
+#ifdef STRATA_Q4_LITE
+/// F17: whether apply_nv_defaults put STRATA_SPEC_COST in the environment (default, vs explicit user env).
+inline bool& spec_cost_default_flag() { static bool v = false; return v; }
+inline bool spec_cost_is_default() { return spec_cost_default_flag(); }
+#endif
 
 /// #6747: STRATA_GDN_SPLIT=1 keeps kVerifyMaxT token rows per thread and has no batched commit, so a window past kVerifyMaxT tokens
 /// (the 12-token --lookup-max-t default of the 8-row build) cannot use it: the first such window ended the engine with

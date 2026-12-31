@@ -265,6 +265,30 @@ target_compile_features(ncx_cpuexp PUBLIC cxx_std_20)
 target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
 if(_nc_is_x86)
   target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
+  include(CheckCXXSourceCompiles)
+  set(_ncx_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+  if(MSVC)
+    set(CMAKE_REQUIRED_FLAGS "/arch:AVX2")
+  else()
+    set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mf16c")
+  endif()
+  check_cxx_source_compiles([=[
+#include <immintrin.h>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avxvnni")))
+#endif
+static __m256i ncx_dot(__m256i a, __m256i b) {
+    return _mm256_dpwssd_avx_epi32(_mm256_dpbusd_avx_epi32(a, a, b), a, b);
+}
+int main() {
+    volatile int x = 1;
+    return _mm256_extract_epi32(ncx_dot(_mm256_set1_epi32(x), _mm256_set1_epi32(x)), 0) == 0;
+}
+]=] NCX_CPUX_AVXVNNI_INTRINSICS)
+  set(CMAKE_REQUIRED_FLAGS "${_ncx_saved_req_flags}")
+  if(NCX_CPUX_AVXVNNI_INTRINSICS)
+    target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_AVXVNNI=1)
+  endif()
   if(MSVC)
     set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_avx512vnni.cpp ncx/ncx_cpu_expert_iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
@@ -289,7 +313,7 @@ if(NOT NEMOCHONK_HIP AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8
   endif()
 endif()
 if(_ncx_has_sm120)
-  add_library(ncx_sm120 STATIC ncx/ncx_sm120.cu)
+  add_library(ncx_sm120 STATIC ncx/ncx_sm120.cu ncx/ncx_sm120_v3.cu)
   target_include_directories(ncx_sm120 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/include)
   target_link_libraries(ncx_sm120 PUBLIC CUDA::cudart)
   target_compile_options(ncx_sm120 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
@@ -297,7 +321,7 @@ if(_ncx_has_sm120)
   if(MSVC)
     set_target_properties(ncx_sm120 PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   endif()
-  message(STATUS "strata-nemochonk: ncx_sm120 Blackwell Wave-2 + Task 19 zero-skip ENABLED (sm_120a)")
+  message(STATUS "strata-nemochonk: ncx_sm120 Blackwell Wave-2 + Wave-3 Decode (sm120_v3) ENABLED (sm_120a)")
 else()
   add_library(ncx_sm120 STATIC ncx/ncx_sm120_stub.cpp)
   target_include_directories(ncx_sm120 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/include)
