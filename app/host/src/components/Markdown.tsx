@@ -230,9 +230,9 @@ const CodeFenceBlock = memo(function CodeFenceBlock({ language, code, lineCount,
     const [expanded, setExpanded] = useState(false);
     const displayLang = codeLanguageLabel(language) || tr('code');
     const multiLine = lineCount >= 6;
-    const wrapButton = <button type="button" className="st-btn st-code__wrap" aria-pressed={wrap}
+    const wrapButton = code.trim() ? <button type="button" className="st-btn st-code__wrap" aria-pressed={wrap}
         aria-label={tr(wrap ? 'Unwrap lines' : 'Wrap lines')} title={tr(wrap ? 'Unwrap lines' : 'Wrap lines')}
-        onClick={() => setWrap(v => !v)}>{tr('Wrap')}</button>;
+        onClick={() => setWrap(v => !v)}>{tr('Wrap')}</button> : null;
     const copy = <CopyBtn text={code} label="Code" title="Copy code" size={15} showLabel/>;
     const source = <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap} highlight={!incomplete}/>;
     return (<div className="st-code" data-wrapped={wrap || undefined}>
