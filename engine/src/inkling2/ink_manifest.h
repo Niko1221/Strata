@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -467,6 +469,20 @@ struct InkModelFile {
             st_adapter = std::make_unique<SafetensorsAdapter>();
             return st_adapter->open_into<InkManifest, TInfo>(
                 file_path, m, dir_index_of, vram_load_order, err, keep_tokenizer, explicit_dspark);
+        }
+        {
+            // #7373: check that the model file can be opened and report the path + OS errno before guessing .strata
+            std::error_code dir_ec;
+            if (!std::filesystem::is_directory(file_path, dir_ec)) {
+                errno = 0;
+                std::FILE* probe = std::fopen(file_path.c_str(), "rb");
+                if (!probe) {
+                    const int e = errno;
+                    err = "cannot open model file '" + file_path + "': " + (e ? std::strerror(e) : "open failed");
+                    return false;
+                }
+                std::fclose(probe);
+            }
         }
         if (GgufAdapter::is_gguf_path(file_path)) {
             kind = ModelSourceKind::Gguf;

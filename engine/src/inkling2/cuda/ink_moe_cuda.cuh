@@ -20,6 +20,7 @@
 #include "ink_sm120_cfg.cuh"
 #include "ink_iq_grids.cuh"
 #include "ink_tail_skip.cuh"
+#include "ink_sm52_gaps.cuh"   // #12033: __hfma2 / atomicAdd(double) shims for sm_52; no-op on sm_60+
 
 #if defined(__CUDACC__)
 #include <mma.h>

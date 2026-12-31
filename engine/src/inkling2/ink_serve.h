@@ -28,6 +28,7 @@
 #include "ink_batch.h"
 #include "ink_conv_disk.h"
 #include "ink_gov.h"
+#include "ink_serve_plan.h"
 #include "ink_manifest.h"
 #include "ink_pic_reuse.h"
 #include "ink_vision.h"
@@ -258,12 +259,14 @@ inline int32_t verify_draft_logits(
     return last_valid;
 }
 
-// Anti-loop repetition detector: detects pathological n-gram stalling while avoiding false positives on structured YAML/JSON (#6620)
+// Anti-loop repetition detector (#8178 / INK-05): raised thresholds (256 repeats for 1..4-token periods,
+// 64 repeats for 5..32-token periods) so legitimate long runs of repeated characters, tables, or zero grids
+// are never falsely truncated while genuine infinite repetition loops still terminate cleanly.
 inline bool detect_repetition_loop(const std::vector<int32_t>& gen_ids) noexcept {
     const size_t n = gen_ids.size();
-    if (n < 96) return false;
+    if (n < 256) return false;
     for (size_t period = 1; period <= 32; ++period) {
-        const size_t need_reps = (period <= 4) ? 24 : 10;
+        const size_t need_reps = (period <= 4) ? 256 : 64;
         if (n < period * need_reps) continue;
         bool match = true;
         for (size_t k = 0; k < period * (need_reps - 1); ++k) {
@@ -513,6 +516,7 @@ struct ActiveReq {
 };
 
 struct ServeConfig {
+    bool engine_builder = false;
     std::string model_path;
     std::string vision_path;
     BackendOpts bopts;
@@ -550,7 +554,6 @@ inline int prompt_ckpt_position(const std::vector<int32_t>& ids, int64_t tail_ro
 inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& backend) {
     const InkCfg& c = mf.m.c;
     const int V = c.vocab_unpadded;
-    const int P = std::max(1, std::min(kMaxParallelSlots, cfg.bopts.parallel));
     const int chunk_sz = std::max(1, backend.effective_chunk() > 0 ? backend.effective_chunk() : cfg.bopts.chunk);
     // STRATA_INK_PREFILL_CAP=N: tokens of prompt read per step while another slot decodes (default 0 = no cap, as before).
     // It only moves time between the request that reads and the ones that decode (measured on an RTX 5090, 4096-token prompt read
@@ -627,6 +630,21 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     }
     bool vision_gpu_failed_noted = false;
 
+    int P = std::max(1, std::min(kMaxParallelSlots, cfg.bopts.parallel));
+    if (cfg.engine_builder) {
+        const auto plan = resolve_serve_plan(
+            {backend.backend_name(), backend.stats().max_slots, backend.batched_dspark_prefill_first(),
+             backend.supports_shared_checkpoint(), use_dspark,
+             spec_tree && backend.supports_batched_dspark(), backend.supports_sampled_spec()},
+            cfg.bopts.parallel, cfg.bopts.draft_forced || cfg.draft_mode == "dspark" || cfg.draft_mode == "dflash2");
+        if (!plan) {
+            proto("ERR EngineBuilder: %s", plan.error);
+            return 2;
+        }
+        P = plan.sequences;
+        fprintf(stderr, "[inkling] EngineBuilder: %d slots, %d decode rows\n", P, plan.decode_rows);
+    }
+
     // Allocate all P slots (lazy paged KV uses near-zero memory until populated!)
     for (int s = 0; s < P; ++s) {
         std::string aerr;
@@ -655,12 +673,19 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (kd == KvDtype::K8V4)     return "k8v4";
         return "fp16";
     }();
-    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d",
+    const BackendStats bstats0 = backend.stats();
+    const char* drafter_nm = backend.drafter_name();
+    const char* info_drafter = (drafter_nm && std::strcmp(drafter_nm, "none") != 0) ? drafter_nm
+                             : (mf.m.dspark.present ? "dflash2" : "none");
+    const char* info_drafting = use_dspark ? info_drafter : "off";
+    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d vram_experts=%zu ram_experts=%zu total_experts=%zu hold_clear=1",
           cfg.version.c_str(), backend.backend_name(), base.c_str(), c.n_phys, c.n_visits, V, chunk_sz,
           P, backend.supports_shared_checkpoint() ? 1 : 0, kv_str,
-          (mf.m.dspark.present || backend.dspark_ready()) ? "dspark" : "none",
-          use_dspark ? "dspark" : "off",
-          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576));
+          info_drafter,
+          info_drafting,
+          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off",
+          static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576),
+          bstats0.vram_experts_loaded, bstats0.ram_experts_loaded, bstats0.total_experts);
     proto("READY %d stop hold holdb", eff_max_ctx);
 
     std::vector<ActiveReq> reqs(P);
@@ -1201,9 +1226,26 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             continue;
         }
 
+        // The thinking budget's hold (GEN hold=N:ID) ends a pass the way the plain step below does (#10691 / #12294 / #7225):
+        // at the first token past N that is not ID. A drafting step emits at most up to N, so the pass ends with the session
+        // at the exact tokens emitted and the wrap-up continues seamlessly. Once ID is written, hold_budget clears to 0.
+        auto holds = [](const ActiveReq& r) { return r.s.hold_budget > 0 && !r.is_ext_gen; };
+        auto spec_cap = [&](const ActiveReq& r) { return std::min(r.max_new, holds(r) ? r.s.hold_budget : r.max_new) - r.generated; };
+        auto hit_hold_tok = [&](ActiveReq& r, int32_t t) {
+            if (!holds(r)) return false;
+            if (t == r.s.hold_token_id) { r.s.hold_budget = 0; return false; }
+            return r.generated >= r.s.hold_budget;
+        };
+        auto check_repeat = [&](const ActiveReq& r) -> bool {
+            if (!cfg.anti_loop || !detect_repetition_loop(r.gen_ids)) return false;
+            fprintf(stderr, "[ink-serve] slot %d: repetition loop guard triggered at %d generated tokens (use --no-anti-loop to disable)\n",
+                    r.slot, r.generated);
+            return true;
+        };
+
         // 2. Fast-path: Single-stream DSpark Adaptive Beam Tree (greedy) / Block-8 Rejection Sampling (temperature >= 0) (#6633)!
         if (use_dspark && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
-            reqs[sole_slot].generated + 2 <= reqs[sole_slot].max_new &&
+            spec_cap(reqs[sole_slot]) >= 2 &&
             reqs[sole_slot].cur_pos + 8 < eff_max_ctx &&
             !backend.draft_plain_now(reqs[sole_slot].cur_pos) &&   // the one drafter rule: a plain step skips the whole block (the tree step AND the dspark_draft path below)
             !(spec_adapt && (reqs[sole_slot].gov_plain_left > 0 || reqs[sole_slot].gov_calib_left > 0))) {
@@ -1213,7 +1255,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 int32_t emitted[32]{};
                 int drafted = 0;
                 std::string serr;
-                const int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 2));
+                const int max_emit = std::min(spec_cap(rq), std::max(1, eff_max_ctx - rq.cur_pos - 2));
                 const double gov_t0 = now_s();
                 const int n_emit = backend.dspark_spec_step_greedy(
                     rq.slot, rq.next_tok, rq.cur_pos, max_emit, emitted, &drafted, serr);
@@ -1241,7 +1283,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                         if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                         if (rq.generated >= rq.max_new) { fin = "length"; done = true; break; }
-                        if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                        if (hit_hold_tok(rq, tok)) { fin = "hold"; done = true; break; }
+                        if (check_repeat(rq)) { fin = "repeat"; done = true; break; }
                     }
                     if (!done) {
                         rq.next_tok = emitted[n_emit - 1];
@@ -1261,7 +1304,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 int32_t emitted[16]{};
                 int drafted = 0;
                 std::string serr;
-                const int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 1));
+                const int max_emit = std::min(spec_cap(rq), std::max(1, eff_max_ctx - rq.cur_pos - 1));
                 const double gov_t0 = now_s();
                 const uint64_t rng_seed = rq.s.seed ? rq.s.seed : rq.rng();
                 const uint64_t rng_off = static_cast<uint64_t>(rq.cur_pos) * 65537ULL + static_cast<uint64_t>(rq.generated) * 131ULL;
@@ -1293,7 +1336,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                         if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                         if (rq.generated >= rq.max_new) { fin = "length"; done = true; break; }
-                        if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                        if (hit_hold_tok(rq, tok)) { fin = "hold"; done = true; break; }
+                        if (check_repeat(rq)) { fin = "repeat"; done = true; break; }
                     }
                     if (!done) {
                         rq.next_tok = emitted[n_emit - 1];
@@ -1310,7 +1354,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
             int32_t draft_ids[8]{};
             std::string derr;
-            const int max_d = std::min(7, rq.max_new - rq.generated - 1);
+            const int max_d = std::min(7, spec_cap(rq) - 1);
             const double gov_b0 = now_s();
             int nd = backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
             if (nd > 0) {
@@ -1357,7 +1401,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                     if (is_stop_tok(tok)) { fin = "stop"; done = true; ++accepted; break; }
                     if (rq.generated >= rq.max_new) { fin = "length"; done = true; ++accepted; break; }
-                    if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; ++accepted; break; }
+                    if (hit_hold_tok(rq, tok)) { fin = "hold"; done = true; ++accepted; break; }
+                    if (check_repeat(rq)) { fin = "repeat"; done = true; ++accepted; break; }
                     if (i < nd && draft_ok) {
                         ++accepted;
                         ++rq.drafts_accepted;
@@ -1375,6 +1420,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.cur_pos += accepted;
                     if (spec_adapt) gov_step(rq, accepted, (now_s() - gov_b0) * 1000.0);
                 } else if (fin) {
+                    // #12294: take the slot back to the rows it kept when ending inside the window
+                    if (accepted <= nd) backend.rollback_slot(rq.slot, rq.cur_pos + accepted);
+                    rq.cur_pos += accepted;
                     finish_req(rq, fin);
                 }
                 continue;
@@ -1435,7 +1483,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                             if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                             if (rq.generated >= rq.max_new || rq.cur_pos + kept + 1 >= eff_max_ctx) { fin = "length"; done = true; break; }
-                            if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                            if (check_repeat(rq)) { fin = "repeat"; done = true; break; }
                         }
                         if (!done) {
                             rq.next_tok = bs_emit[static_cast<size_t>(b) * 8 + (ne - 1)];
@@ -1683,8 +1731,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
             const bool stop = is_stop_tok(tok);
             const bool hit_len = (rq.generated >= rq.max_new) || (rq.cur_pos + 1 >= eff_max_ctx);
+            // #10691: the hold covers reasoning only; once the model writes its end token (ID), clear hold_budget.
+            if (rq.s.hold_budget > 0 && tok == rq.s.hold_token_id) rq.s.hold_budget = 0;
             const bool hit_hold = (rq.s.hold_budget > 0 && rq.generated >= rq.s.hold_budget && tok != rq.s.hold_token_id);
-            const bool hit_loop = cfg.anti_loop && detect_repetition_loop(rq.gen_ids);
+            const bool hit_loop = check_repeat(rq);
 
             if (rq.is_solo) {
                 if (just_finished_prefill) rq.decode_t0 = now_s();
@@ -1692,11 +1742,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (stop) finish_req(rq, "stop");
                 else if (hit_hold) finish_req(rq, "hold");
                 else if (hit_len) finish_req(rq, "length");
-                else if (hit_loop) finish_req(rq, "stop");
+                else if (hit_loop) finish_req(rq, "repeat");
             } else if (rq.is_ext_gen) {
                 if (just_finished_prefill) rq.decode_t0 = now_s();
                 proto("T %s %d", rq.req_id.c_str(), tok);
-                if (stop || hit_loop) finish_req(rq, "stop");
+                if (stop) finish_req(rq, "stop");
+                else if (hit_loop) finish_req(rq, "repeat");
                 else if (hit_len) finish_req(rq, "length");
             } else {
                 // Native Strata BGEN slot protocol: first token goes on control lines (T + DONE + BADM <slot> <cont>),
@@ -1705,7 +1756,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.decode_t0 = now_s();
                     const bool cont = !(stop || hit_len || hit_hold || hit_loop);
                     if (!rq.slot_read) proto("T %d", tok);
-                    const char* fin = stop ? "stop" : hit_hold ? "hold" : hit_len ? "length" : hit_loop ? "stop" : "admit";
+                    const char* fin = stop ? "stop" : hit_hold ? "hold" : hit_len ? "length" : hit_loop ? "repeat" : "admit";
                     proto("DONE %d %d %.1f 0.0 %s 0 0 %d", rq.slot_read ? 0 : 1, rq.prompt_len, rq.prompt_ms, fin, rq.reused_tokens);
                     proto("BADM %d %d", rq.slot, cont ? 1 : 0);
                     if (rq.slot_read) proto("BT %d %d", rq.slot, tok);
@@ -1720,7 +1771,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (stop) finish_req(rq, "stop");
                     else if (hit_hold) finish_req(rq, "hold");
                     else if (hit_len) finish_req(rq, "length");
-                    else if (hit_loop) finish_req(rq, "stop");
+                    else if (hit_loop) finish_req(rq, "repeat");
                 }
             }
         }

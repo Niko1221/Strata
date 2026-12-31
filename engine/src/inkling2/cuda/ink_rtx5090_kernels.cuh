@@ -12,6 +12,7 @@
 #include "ink_kernels.cuh"
 #include "ink_moe_cuda.cuh"
 #include "ink_rtx5090_cfg.cuh"
+#include "ink_sm52_gaps.cuh"   // #12033: __hfma2 shim below sm_53; no-op on sm_53+
 
 namespace strata::ink::rtx5090 {
 

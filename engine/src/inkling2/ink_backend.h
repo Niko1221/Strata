@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -266,6 +267,18 @@ public:
         return false;
     }
 
+    // Optional cancellable GPU Vision encoder (INK-12): aborts cleanly between ViT layers when cancelled() returns true.
+    virtual bool encode_image_cancellable(const ImageRec& img, std::vector<float>& out_embeds,
+                                          const std::function<bool()>& cancelled, std::string& err) {
+        (void)cancelled;
+        return encode_image(img, out_embeds, err);
+    }
+
+    // Human-readable active drafter name ("dflash2", "dspark", or "none") for INFO / telemetry (#7329 / INK-33).
+    virtual const char* drafter_name() const noexcept {
+        return dspark_ready() ? "dflash2" : "none";
+    }
+
     // The memory of the main card as the backend sees it (bytes; 0 = unknown), for the picture-reader rule (ink_vision_policy.h).
     virtual size_t primary_device_bytes() const { return stats().vram_total_bytes; }
 
@@ -325,7 +338,7 @@ public:
 std::unique_ptr<InkBackend> make_cpu_backend();
 
 #ifdef INKLING_ENABLE_CUDA
-std::unique_ptr<InkBackend> make_cuda_backend();
+std::unique_ptr<InkBackend> make_cuda_backend(const BackendOpts* opts = nullptr);
 // true when the GPU can run the Q8_0 dense path (int8 tensor-core GEMM: compute capability 8.0 or newer)
 bool ink_cuda_q8f_supported(int gpu_index);
 // true when the GPU can run a compact GGUF trunk (Q8_ROW attention and unembed, host embedding): compute capability 6.1 or newer
@@ -352,7 +365,7 @@ inline std::unique_ptr<InkBackend> make_default_backend(bool force_cpu = false, 
 #ifdef INKLING_ENABLE_CUDA
         // Primary InkCudaBackend natively supports .strata, .gguf, safetensors, FP16/FP8/K8V8/K8V4 KV,
         // hybrid offload + GPU+SSD streaming, Dual-GPU EP, AND multi-GPU --layer-split!
-        return make_cuda_backend();
+        return make_cuda_backend(opts);
 #elif defined(INKLING_ENABLE_EP_CUDA)
         return make_ep_cuda_backend();
 #elif defined(INKLING_ENABLE_HIP)

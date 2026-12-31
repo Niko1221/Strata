@@ -305,6 +305,9 @@ static int plan_prefill_chunk(const VramPlanIn& in, const VramPlan& p, bool all_
 
 class InkCudaBackend final : public InkBackend {
 public:
+    explicit InkCudaBackend(const BackendOpts* opts = nullptr) {
+        if (opts && opts->gpu_index >= 0) gpu_id_ = opts->gpu_index;
+    }
     ~InkCudaBackend() override { cleanup(); }
 
     const char* backend_name() const noexcept override {
@@ -330,6 +333,10 @@ public:
     int kv_capacity_tokens() const override { return (initialized_ && runner_) ? runner_->kv_alloc_ctx : 0; }
 
     bool dspark_ready() const override { return initialized_ && dspark_ && dspark_->ready; }
+    const char* drafter_name() const noexcept override {
+        if (!initialized_ || !dspark_ || !dspark_->ready) return "none";
+        return dspark_->df2 ? "dflash2" : "dspark";
+    }
 
     bool set_tail_skip(const std::string& spec, std::string& err) override {
         if (!initialized_) { err = "CUDA backend not initialized"; return false; }
@@ -864,7 +871,11 @@ public:
                 runner_->use_cuda_graph = false;
                 strata::ink::g_ink_moe_hook_ctx = runner_.get();
                 strata::ink::g_ink_moe_hook = [](int tag, void* ctx) {
-                    static_cast<strata::ink::InkCudaRunner*>(ctx)->prof_mark_end(8 + tag);
+                    auto* r = static_cast<strata::ink::InkCudaRunner*>(ctx);
+                    // #7608: events in prof_pool belong to primary_gpu; ignore hooks fired on peer GPUs (EP2 / layer split).
+                    int cur_dev = -1;
+                    if (r->cur_stage != 0 || (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev != r->m.primary_gpu)) return;
+                    r->prof_mark_end(8 + tag);
                 };
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_PROF=1: eager launches, per-phase timing (runner phases every 50 batched steps, host phases every 32)\n");
             }
@@ -1826,6 +1837,12 @@ public:
 
                 // If snapshot_slot(slot) is active for DSpark verify (M <= 16, no images):
                 // run forward_tree_verify (stages ShortConv + KV) & commit all M tokens so rollback_slot can replay exact n_keep!
+                // #11422 (INK-23): if snap_M_[slot] > 0, the snapshot was already consumed by a prior fully-accepted
+                // verify window (no rollback was needed) — clear it so subsequent plain single-slot steps stay on forward_seq.
+                if (snap_active_[slot] && snap_M_[slot] > 0) {
+                    snap_active_[slot] = false;
+                    snap_M_[slot] = 0;
+                }
                 if (snap_active_[slot] && !any_img && M <= 16 && total_m <= 16) {
                     strata::ink::InkTreeSpec tr{};
                     tr.M = M;
@@ -1905,7 +1922,10 @@ public:
         for (int s : slot_order) {
             const auto& idxs = by_slot[s];
             const bool is_img = (batch.img_embeds && idxs[0] < (int)batch.img_embed_idx.size() && batch.img_embed_idx[idxs[0]] >= 0);
-            if (idxs.size() == 1 && !is_img && !snap_active_[s]) {
+            // #11422 (INK-23): a verify window is always single-slot; any snapshot flag left set when multiple
+            // slots run together came from a fully accepted window and must not isolate this slot from forward_batched.
+            snap_active_[s] = false;
+            if (idxs.size() == 1 && !is_img) {
                 dec_orig.push_back(idxs[0]);
                 dec_toks.push_back(batch.token_ids[idxs[0]]);
                 dec_slots.push_back(s);
@@ -2931,11 +2951,33 @@ public:
     }
 
     bool selfcheck(std::string& err) override {
+        // #6797: --selfcheck --gpu N without --native must select device N before querying or launching kernels.
+        int n_dev = 0;
+        cudaError_t ce = cudaGetDeviceCount(&n_dev);
+        if (ce != cudaSuccess || n_dev <= 0) {
+            err = std::string("cudaGetDeviceCount failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (gpu_id_ < 0 || gpu_id_ >= n_dev) {
+            err = "CUDA device index " + std::to_string(gpu_id_) + " out of range (0.." + std::to_string(n_dev - 1) + ")";
+            return false;
+        }
+        ce = cudaSetDevice(gpu_id_);
+        if (ce != cudaSuccess) {
+            err = std::string("cudaSetDevice(") + std::to_string(gpu_id_) + ") failed: " + cudaGetErrorString(ce);
+            return false;
+        }
         cudaDeviceProp prop{};
-        cudaError_t ce = cudaGetDeviceProperties(&prop, gpu_id_);
+        ce = cudaGetDeviceProperties(&prop, gpu_id_);
         if (ce != cudaSuccess) {
             err = std::string("CUDA device query failed: ") + cudaGetErrorString(ce);
             return false;
+        }
+        if (dev_info_.empty()) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "GPU%d: %.180s (sm_%d%d, %.1f GiB)",
+                          gpu_id_, prop.name, prop.major, prop.minor, (double)prop.totalGlobalMem / 1073741824.0);
+            dev_info_ = buf;
         }
         // Verify SITU + softcap + basic device execution
         float* d_tmp = strata::ink::dalloc<float>(64);
@@ -3105,8 +3147,8 @@ private:
     bool   c64_gov_disabled_ = false;
 };
 
-std::unique_ptr<InkBackend> make_cuda_backend() {
-    return std::make_unique<InkCudaBackend>();
+std::unique_ptr<InkBackend> make_cuda_backend(const BackendOpts* opts) {
+    return std::make_unique<InkCudaBackend>(opts);
 }
 
 bool ink_cuda_q8f_supported(int gpu_index) {

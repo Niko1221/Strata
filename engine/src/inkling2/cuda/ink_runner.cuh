@@ -3231,13 +3231,13 @@ struct InkCudaRunner {
         return prof_pool[prof_used++];
     }
     void prof_mark_start() {
-        if (!prof_enabled) return;
+        if (!prof_enabled || cur_stage != 0) return;
         cudaEvent_t e = prof_next_ev();
         INK_CK(cudaEventRecord(e, st));
         prof_prev = e;
     }
     void prof_mark_end(int idx) {
-        if (!prof_enabled) return;
+        if (!prof_enabled || cur_stage != 0) return;
         cudaEvent_t e = prof_next_ev();
         INK_CK(cudaEventRecord(e, st));
         if (prof_prev) prof_pairs.push_back({prof_prev, e, idx});
