@@ -95,6 +95,7 @@ struct GlimmerEngineOptions {
     int suffix_mode = -1;                   // -1 = auto (ON standalone & chained), 0 = off, 1 = force on
     int suffix_strict = -1;                 // -1 = env/default (1), 0 = legacy suffix gating, 1 = strict (wide/cursor only)
     int draft_offer_k = 15;                 // 4, 7, 8, or 15 proposals verified per DFlash-2 round
+    bool draft_offer_k_explicit = false;    // true when user explicitly passed --draft-k
     int df2_selector = -1;                  // -1 = env/default (tree), 0=greedy, 1=bellman, 2=viterbi, 3=tree
     float df2_tau = -1.0f;                  // <= 0 = env/default (1.5f), else softmax calibration tau in [0.1, 10.0]
     float df2_beta0 = -1.0f;                // < 0 = env/default (0.5f), else row-0 bilinear weight in [0.0, 2.0]
