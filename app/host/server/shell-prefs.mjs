@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { componentsDirectory } from './control-runtime.mjs';
 
 export const DEFAULT_PORT = 47831;
-export const LANGUAGES = ['en', 'zh', 'ja', 'de', 'fr', 'es', 'it', 'sv', 'ru', 'pt', 'ko', 'he'];
+export const LANGUAGES = ['en', 'zh', 'ja', 'de', 'fr', 'es', 'it', 'sv', 'ru', 'pt', 'ko', 'he', 'ar'];
 export const WINDOW_DRAWING_MODES = ['auto', 'gpu', 'cpu'];
 export const DEFAULTS = Object.freeze({ port: 0, tray: false, language: 'en', windowDrawing: 'auto' });
 

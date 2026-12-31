@@ -601,7 +601,7 @@ function applyPrefs() {
   const root = document.documentElement;
   void setTranslationLanguage(state.language);
   root.lang = state.language === 'zh' ? 'zh-CN' : state.language;
-  root.dir = state.language === 'he' ? 'rtl' : 'ltr';
+  root.dir = ['he', 'ar'].includes(state.language) ? 'rtl' : 'ltr';
   const style = (name: string, value: string) => { if (value) root.style.setProperty(name, value); else root.style.removeProperty(name); };
   const mark = (name: string, value: string | false) => { if (value) root.dataset[name] = value; else delete root.dataset[name]; };
   style('--st-font', state.fontFamily && `${JSON.stringify(state.fontFamily)},system-ui,-apple-system,"Segoe UI",sans-serif`);
