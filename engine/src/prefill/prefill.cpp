@@ -7768,11 +7768,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         }
+                        // For a cold chunk, write identity slots alongside the host and staging copies.
+                        // A partial last page must fit too, but stays unmapped until the next resolve.
+                        const int64_t pages = T / s.page_size;
+                        const int64_t written = pages + (T % s.page_size != 0);
+                        const bool prime = staged && p0 == 0 && s.page_size == 4 && pages > 0 &&
+                            st.kv_int8 && !st.kv_q4 && !st.kv_rot && !st.shared_kv && st.storage == memory::KvFormat::Int8 && m.ident_table &&
+                            written <= m.kv_stage_pages && written <= st.n_slots && written <= st.n_pages &&
+                            st.n_slots == st.map.n_slots && st.n_pages == st.map.n_blocks &&
+                            st.page_table && st.map.page_table == st.page_table && st.map.slot_block &&
+                            st.map.slot_stamp && st.map.slot_ref && st.map.ctl && st.k_q && st.v_q &&
+                            st.k_scale && st.v_scale && st.host.present() && m.stage.present() &&
+                            strata::kernels::kv_stream_prime_enabled();
                         if (st.kv_q4)
                             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                                           host_w, staged ? &m.stage : nullptr);
                         else
-                            kv_append(m.Kc, kv_cat_done ? (m.Kc + kKvW) : m.Vc, T, p0, st.page_table, s.page_size,
+                            kv_append(m.Kc, kv_cat_done ? (m.Kc + kKvW) : m.Vc, T, p0,
+                                      prime ? m.ident_table : st.page_table, s.page_size,
                                       st.kv_int8 ? nullptr : st.k_pool, st.kv_int8 ? nullptr : st.v_pool,
                                       st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                                       host_w, staged ? &m.stage : nullptr, kv_cat_done ? 2 * kKvW : 0, st.storage);
@@ -7780,6 +7793,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
+                        if (prime) {
+                            strata::kernels::kv_stream_publish_prefix(st.map, pages, m.cs);
+                            strata::dispatch::Stats::get().note("kv_primed_pages", uint64_t(pages));
+                        }
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
                     if (!(prune_all && l == prune_layer)) {

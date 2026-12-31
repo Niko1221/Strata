@@ -83,6 +83,11 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
 
+/// Mode 2 lets a cold INT8 prompt seed the streamed pool. Publish only the complete
+/// identity-mapped pages that the append has already written on this stream.
+bool kv_stream_prime_enabled();
+void kv_stream_publish_prefix(const KvStreamMap& m, int64_t pages, void* stream);
+
 /// Maximum query rows that can safely share one `kv_stream_resolve` + attention pass without overflowing `n_slots`.
 /// Each query can touch at most `ceil(cap / page_size) + 2` distinct blocks (selected cells plus boundary blocks).
 inline int kv_stream_max_rows_per_chunk(int64_t n_slots, int64_t cap, int64_t page_size) {

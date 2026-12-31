@@ -228,7 +228,9 @@ bool run(int fmt) {
         ck(cudaMemcpy(vc, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "v");
         ck(cudaMemcpy(step, st, sizeof(st), cudaMemcpyHostToDevice), "step");
         append(ref, ident, step, kc, vc, s, fmt, nullptr);
-        append(slots, m.page_table, step, kc, vc, s, fmt, &host.p);
+        const bool seed = fmt == k::kKvInt8 && pos < 131 && k::kv_stream_prime_enabled();
+        append(slots, seed ? ident : m.page_table, step, kc, vc, s, fmt, &host.p);
+        if (seed && pos == 130) k::kv_stream_publish_prefix(m, 131 / s.page_size, nullptr);
         if (pos % 131 != 130 && pos != N - 1) continue;
         // a batch: n_q queries at the last n_q positions (as a verify window), each with its own selection
         const int n_q = 1 + (int) (rng() % NQ);
@@ -252,6 +254,10 @@ bool run(int fmt) {
         k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
         k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, nullptr);
         ck(cudaDeviceSynchronize(), "batch");
+        if (seed && k::kv_stream_counters(m).misses != 1) {
+            std::fprintf(stderr, "  expected just one miss for the partial page\n");
+            ++bad;
+        }
         ck(cudaMemcpy(a.data(), out_ref, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "a");
         ck(cudaMemcpy(b2.data(), out_str, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "b");
         if (std::memcmp(a.data(), b2.data(), (size_t) n_q * NH * D * 4) != 0) {

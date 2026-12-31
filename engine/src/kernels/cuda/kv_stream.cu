@@ -242,15 +242,21 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
     }
 }
 
-__global__ void reset_kernel(KvStreamMap m) {
+__global__ void reset_kernel(KvStreamMap m, int prefix) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
-    for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
+    for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = i < prefix ? int(i) : -1;
     for (long long i = i0; i < m.n_slots; i += st) {
-        m.slot_block[i] = -1;
+        m.slot_block[i] = i < prefix ? int(i) : -1;
         m.slot_stamp[i] = -1;
-        m.slot_ref[i] = 0;
+        m.slot_ref[i] = i < prefix ? 1 : 0;
     }
-    if (i0 < kKvCtlInts) m.ctl[i0] = 0;
+    if (!prefix) {
+        if (i0 < kKvCtlInts) m.ctl[i0] = 0;
+    } else if (i0 == 0) {
+        // Preserve the epoch, overflow flag and cumulative lookup counters.
+        m.ctl[1] = prefix == m.n_slots ? 0 : prefix;
+        m.ctl[2] = 0;
+    }
 }
 
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
@@ -267,12 +273,12 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
 //      (via 128-bit int4 vectorized page lookup + pow2 bitshifts + redundant slot_stamp write skip).
 //   4. Undersized grid launches on wide GPUs (scales copy_x from cached SM count, e.g. 170 on RTX 5090).
 
-bool kv_stream_fast_enabled() {
-    static const bool on = [] {
+int kv_stream_fast_mode() {
+    static const int mode = [] {
         const char* e = std::getenv("STRATA_KV_STREAM_FAST");
-        return e != nullptr && std::atoi(e) != 0;
+        return e ? std::atoi(e) : 0;
     }();
-    return on;
+    return mode;
 }
 
 int kv_stream_sm_count() {
@@ -695,8 +701,16 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 }
 
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
-    reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
+    reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m, 0);
     check("reset");
+}
+
+bool kv_stream_prime_enabled() { return kv_stream_fast_mode() == 2; }
+
+void kv_stream_publish_prefix(const KvStreamMap& m, int64_t pages, void* stream) {
+    if (pages <= 0 || pages > m.n_slots || pages > m.n_blocks || pages > INT32_MAX) return;
+    reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m, int(pages));
+    check("publish prefix");
 }
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
@@ -717,7 +731,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     const cudaStream_t cs = (cudaStream_t) stream;
     const Runs r = runs_of(slots, host, fmt, s);
-    if (kv_stream_fast_enabled()) {
+    if (kv_stream_fast_mode() != 0) {
         const int ps = (int) s.page_size;
         resolve_fast_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, pow2_shift(ps), ps);
         check("resolve fast");
@@ -761,7 +775,7 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         }
     }
     const cudaStream_t cs = (cudaStream_t) stream;
-    const bool fast_on = kv_stream_fast_enabled();
+    const bool fast_on = kv_stream_fast_mode() != 0;
     const int sms = fast_on ? kv_stream_sm_count() : 96;
     for (int off = 0; off < g.ng; off += kKvResolveMaxGroups) {
         const int n = std::min(kKvResolveMaxGroups, g.ng - off);
