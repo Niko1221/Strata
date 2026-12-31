@@ -1462,15 +1462,26 @@ def out(cmd):
         return ""
 
 
-def _kept_mark(path: Path) -> Path | None:
-    """Where the finish mark of a file in a folder Strata cannot write to is kept instead: marks/<hash>.done under Strata's own folder.  The hash is of
-    the file's full path, size and modification time, so a file that changed (or a different file at the same place) has no mark."""
+def _marks_root() -> Path:
+    """Persistent marks folder outside versioned `components/control/<version>/` so Control upgrades do not force re-hashing (#12792)."""
+    try:
+        from strata_control import paths
+        return paths.state_base() / "marks"
+    except Exception:                                        # noqa: BLE001
+        return ROOT / "marks"
+
+
+def _kept_mark(path: Path, *, legacy: bool = False) -> Path | None:
+    """Where the finish mark of a file in a folder Strata cannot write to is kept instead: marks/<hash>.done in Strata's state folder
+    (with legacy fallback to ROOT/marks). The hash is of the file's full path, size and modification time, so a file that changed (or a
+    different file at the same place) has no mark."""
     try:
         st = path.stat()
         key = f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}"
     except OSError:
         return None
-    return ROOT / "marks" / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done")
+    base = (ROOT / "marks") if legacy else _marks_root()
+    return base / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done")
 
 
 def _change_time_ns(path: Path, st: os.stat_result) -> int:
@@ -1518,7 +1529,12 @@ def _alt_reader_mark(path: Path) -> Path | None:
         key = f"alt-reader|{real}|{st.st_size}|{st.st_mtime_ns}|{_change_time_ns(real, st)}"
     except OSError:
         return None
-    return ROOT / "marks" / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done")
+    name = hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done"
+    primary = _marks_root() / name
+    if primary.exists():
+        return primary
+    legacy = ROOT / "marks" / name
+    return legacy if legacy.exists() else primary
 
 
 _OWN_DIRS: list = []                                   # --gguf-dir: folders of the person's own model files (a Hugging Face cache, a share)
@@ -1545,8 +1561,8 @@ def _is_own_file(path: Path) -> bool:
 
 
 def mark_text(path: Path) -> str | None:
-    """The text of the finish mark of `path` (beside it, else the kept one), or None when it has none."""
-    for m in (path.with_name(path.name + ".done"), _kept_mark(path)):
+    """The text of the finish mark of `path` (beside it, else the kept one in state_base/marks or legacy ROOT/marks), or None when it has none."""
+    for m in (path.with_name(path.name + ".done"), _kept_mark(path), _kept_mark(path, legacy=True)):
         try:
             if m is not None and m.exists():
                 return m.read_text(encoding="utf-8", errors="replace")
@@ -1561,8 +1577,8 @@ def done(path: Path) -> bool:
 
 
 def unmark(path: Path) -> None:
-    """Take the finish mark of `path` away (beside it and the kept one), so the step is done again."""
-    for m in (path.with_name(path.name + ".done"), _kept_mark(path)):
+    """Take the finish mark of `path` away (beside it and the kept ones), so the step is done again."""
+    for m in (path.with_name(path.name + ".done"), _kept_mark(path), _kept_mark(path, legacy=True)):
         try:
             if m is not None:
                 m.unlink(missing_ok=True)

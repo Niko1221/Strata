@@ -1555,8 +1555,12 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cargs_n += [_fl["mmproj"], str(vshard)]
                 cfg[_NF.VISION_CONFIG_KEY] = str(vshard)
         apply_nemochonk_choices(cfg, cargs_n, s)
-    if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
-        extra = {k: v for k, v in extra.items() if k != "--draft"}
+    is_glimmer = s.family == "glimmer" or str(cfg.get("arch") or "").lower() == "muse-glimmer"
+    if "--draft" in extra and not is_inkling:
+        # Inkling-2-Mini uses `--draft on|off|dflash2|dspark`; Muse-Glimmer (and other engines) pass a drafter file path via `--draft <file>` (#12789).
+        draft_val = str(extra.get("--draft") or "").strip().lower()
+        if not is_glimmer and draft_val in ("", "on", "off", "auto", "dflash2", "dspark"):
+            extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
     server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
     if is_qwen4 and s.vision in ("off", "no"):
@@ -1582,8 +1586,22 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         vision = cfg.get("vision")
         if isinstance(vision, dict) and vision:
             vision["max_tokens"] = s.vision_tokens
-    if s.family == "glimmer" or str(cfg.get("arch") or "").lower() == "muse-glimmer":
+    if is_glimmer:
         cfg = apply_choices(cfg, s)
+        if "--draft" in a_changes:
+            # #12789: explicit `--set draft=<file>` (or Advanced extra `--draft`) wins over `--drafting off`.
+            from strata_control import glimmer_family as _GF
+            raw_d = a_changes["--draft"]
+            gargs = [str(a) for a in (cfg.get("args") or [])]
+            while "--draft" in gargs:
+                di = gargs.index("--draft")
+                del gargs[di:di + (2 if di + 1 < len(gargs) and not gargs[di + 1].startswith("--") else 1)]
+            if raw_d and str(raw_d).strip().lower() not in ("off", "false", "no", "none"):
+                gargs.extend(["--draft", str(raw_d)])
+                cfg[_GF.DRAFT_CONFIG_KEY] = str(raw_d)
+            else:
+                cfg.pop(_GF.DRAFT_CONFIG_KEY, None)
+            cfg["args"] = gargs
     if str(cfg.get("arch") or "").lower() == "hy4-flash" and s.vision in ("on", "gpu", "cpu", "off"):
         cargs_h = [str(a) for a in cfg.get("args") or []]
         if s.vision == "off":

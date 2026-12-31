@@ -1007,7 +1007,8 @@ def split_set_flags(extra: dict[str, str], set_keys: tuple[str, ...], engine_fla
 #: Options whose value is a WORD the engine reads (on, off, auto, none): the word goes through as typed (none since DeepSeek's --dspark left, #3959).
 #: --draft (Inkling-2-Mini): `on` asks for DFlash 2 by name, so the engine never leaves it out to keep the model on the card; without this the word "on" read as "the flag is present"
 #: and the engine got a bare `--draft` (`strata launch --set draft=on`, the Advanced screen).
-WORD_VALUE_FLAGS: frozenset[str] = frozenset({"--draft", "--prefetch"})        # --prefetch on|off is Ling-3.2-Air's engine option (the lookahead prefetch): a bare --prefetch would swallow the next flag
+WORD_VALUE_FLAGS: frozenset[str] = frozenset({"--draft", "--prefetch", "--kv-offload"})        # --prefetch/--kv-offload on|off and --draft on|off|<file>: a bare flag would swallow the next token
+_WORD_KEYWORDS: frozenset[str] = frozenset({"on", "off", "true", "false", "yes", "no", "none", "auto", "dflash2", "dspark"})
 
 
 def as_argv_changes(extra: dict[str, str], bool_flags: frozenset[str],
@@ -1015,7 +1016,7 @@ def as_argv_changes(extra: dict[str, str], bool_flags: frozenset[str],
     """Turn the Advanced table's values into `tune_knobs.apply_to_argv` changes and environment changes.
 
     A flag without a value (or on/true/yes) is "present"; off/false/no/none removes it; anything else is a value.
-    A word-valued option (WORD_VALUE_FLAGS) keeps its word."""
+    A word-valued option (WORD_VALUE_FLAGS) keeps its word (preserving case for file paths like `--draft /path/DFlash.gguf`, #12789)."""
     args: dict[str, Any] = {}
     env: dict[str, str | None] = {}
     for key, value in extra.items():
@@ -1023,7 +1024,7 @@ def as_argv_changes(extra: dict[str, str], bool_flags: frozenset[str],
             low = value.lower()
             if key in word_flags and key not in bool_flags:
                 if low:
-                    args[key] = low
+                    args[key] = low if low in _WORD_KEYWORDS else value
                 continue                          # an empty value is no change, as for every option that takes one (#3504)
             if low == "" and key not in bool_flags:
                 continue                          # an empty value for an option that takes one is no change, never a bare flag (#3504)
