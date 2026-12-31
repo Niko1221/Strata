@@ -663,7 +663,7 @@ struct GlimmerEngine::Impl {
           kv_init_tokens(std::max(256, std::min(max_ctx, opts.kv_init_tokens))),
           mmproj_path(opts.mmproj_path),
           mmproj_keep_ram(opts.mmproj_keep_ram),
-          draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
+          draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 7 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
                             ? opts.draft_offer_k
                             : 15),
           prof_ops(opts.profile_ops ||
