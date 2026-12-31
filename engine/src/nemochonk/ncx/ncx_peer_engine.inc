@@ -88,6 +88,7 @@ void Engine::setup_experts_peer() {
     // never steal hot expert slots in --peer-pool and never run host-staged (!p2p) 1 MiB/step logit bounces
     // unless explicitly requested via NCX_PEER_HEAD_SPLIT=1.
     const char* hs_env = std::getenv("NCX_PEER_HEAD_SPLIT");
+    const bool explicit_head_split = (hs_env && std::atoi(hs_env) != 0);
     const bool want_head_split = hs_env ? (std::atoi(hs_env) != 0) : (!peer_pool && peer && peer->p2p());
     const auto* out_t = tensor("output.weight");
     const bool r4_head = (out_t && lm_head.code != 0 && lm_head.code != out_t->code && ncx::code_is_gguf_iq(lm_head.code));
@@ -117,6 +118,7 @@ void Engine::setup_experts_peer() {
     };
 #else
     auto try_init_peer_head = [&]() {};
+    const bool explicit_head_split = false;
     const size_t head_est = 0;
 #endif
     if (peer_pool) {
@@ -148,7 +150,7 @@ void Engine::setup_experts_peer() {
         if (!no_auto_pool && cap[1] >= (256ull << 20)) {
             peer.reset();
             peer.reset(new ncx::PeerExperts());
-            const size_t pool_head_est = (hs_env && std::atoi(hs_env) != 0) ? head_est : 0;
+            const size_t pool_head_est = explicit_head_split ? head_est : 0;
             uint64_t cap1_pool = (pool_head_est > 0 && cap[1] > pool_head_est + (2ull << 30)) ? (cap[1] - pool_head_est) : cap[1];
             if (peer->init(pack, 0, peer_dev, Tmax, peer_staged, err, /*pool=*/true) &&
                 ncx::peer_plan_pool(pack, cap1_pool, pp, err) &&
