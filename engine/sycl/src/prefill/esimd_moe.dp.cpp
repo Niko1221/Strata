@@ -1102,6 +1102,32 @@ void launch_gu_wg(sycl::queue& q, const GArgs args, int nrowblocks, uint32_t* pa
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
                                 simd<uint32_t, 16> qd = q4.template select<16, 1>(16 * j);
+#ifdef STRATA_Q4_LITE
+                                if constexpr (Fused) {
+                                    // Each lookup gives the low and high nibble in two
+                                    // successive bytes. Scatter into the two DPAS vectors.
+#pragma unroll
+                                    for (int h = 0; h < 2; ++h) {
+                                        // Pairs are adjacent in the IQ4 codebook. Gather bytes in
+                                        // VNNI order instead of interleaving four strided vectors.
+                                        simd<uint8_t, 32> qbytes = qd.template bit_cast_view<uint8_t>().template select<32, 1>(h * 32);
+                                        const auto idx = convert<uint32_t>(qbytes) << 2;
+                                        simd<uint32_t, 32> pair = slm_gather<uint32_t, 32>(idx);
+                                        auto bytes = pair.template bit_cast_view<uint8_t>();
+                                        auto out = fr0.template bit_cast_view<uint8_t>();
+                                        out.template select<32, 1>(j * 64 + h * 32) = bytes.template select<32, 4>(0);
+                                        out.template select<32, 1>((j + 4) * 64 + h * 32) = bytes.template select<32, 4>(1);
+                                    }
+                                } else {
+                                    simd<uint32_t, 16> t0 = slm_gather<uint32_t, 16>((qd & 0xffu) << 2);
+                                    simd<uint32_t, 16> t1 = slm_gather<uint32_t, 16>(((qd >> 8) & 0xffu) << 2);
+                                    simd<uint32_t, 16> t2 = slm_gather<uint32_t, 16>(((qd >> 16) & 0xffu) << 2);
+                                    simd<uint32_t, 16> t3 = slm_gather<uint32_t, 16>((qd >> 24) << 2);
+                                    fr0.template select<16, 1>(16 * j) = (t0 & 0xffu) | ((t1 & 0xffu) << 8) | ((t2 & 0xffu) << 16) | (t3 << 24);
+                                    fr0.template select<16, 1>(16 * (j + 4)) =
+                                        ((t0 >> 8) & 0xffu) | (t1 & 0xff00u) | ((t2 & 0xff00u) << 8) | ((t3 & 0xff00u) << 16);
+                                }
+#else
                                 simd<uint32_t, 16> t0 = slm_gather<uint32_t, 16>((qd & 0xffu) << 2);
                                 simd<uint32_t, 16> t1 = slm_gather<uint32_t, 16>(((qd >> 8) & 0xffu) << 2);
                                 simd<uint32_t, 16> t2 = slm_gather<uint32_t, 16>(((qd >> 16) & 0xffu) << 2);
@@ -1109,6 +1135,7 @@ void launch_gu_wg(sycl::queue& q, const GArgs args, int nrowblocks, uint32_t* pa
                                 fr0.template select<16, 1>(16 * j) = (t0 & 0xffu) | ((t1 & 0xffu) << 8) | ((t2 & 0xffu) << 16) | (t3 << 24);
                                 fr0.template select<16, 1>(16 * (j + 4)) =
                                     ((t0 >> 8) & 0xffu) | (t1 & 0xff00u) | ((t2 & 0xff00u) << 8) | ((t3 & 0xff00u) << 16);
+#endif
                             }
                         } else if constexpr (F == T_IQ3S) {
                             simd<uint32_t, 16> q0 = ld32(We, ro + (P + 2 + 8 * ib));
@@ -1178,7 +1205,16 @@ void launch_gu_wg(sycl::queue& q, const GArgs args, int nrowblocks, uint32_t* pa
                                 av = slm_block_load<int, 64>(stage_off + i * 1024 + ib4 * 256, kAl16);
                                 dxv = slm_block_load<float, 8>(stage_off + L::ASZ + i * 128 + ib4 * 32, kAl16);
                             }
+#ifdef STRATA_Q4_LITE
+                            // A signed 32-element dot fits exactly in FP32. The resident
+                            // Qwen4 IQ4_XS tile can use a direct conversion without the
+                            // floating-point bias in the DPAS accumulator.
+                            simd<float, 128> tf;
+                            if constexpr (Fused && F == T_IQ4XS) tf = dpas_s8(fr0, av);
+                            else tf = dpas_s8_f32(fr0, av);
+#else
                             simd<float, 128> tf = dpas_s8_f32(fr0, av);
+#endif
                             if constexpr (HAS_MIN) {
                                 simd<float, 8> sqv = 32.f;
                                 if (!(a.dbg & 2))
@@ -1849,6 +1885,10 @@ bool down(int d_type, const uint8_t* const* blob, size_t down_off, int n_embd, c
 struct DevLayoutTag;
 struct DevQuantTokTag;
 struct DevPackTileTag;
+#ifdef STRATA_Q4_LITE
+struct Qwen4PackTile4;
+struct Qwen4QuantTok4;
+#endif
 struct DevSwigluTag;
 
 struct DevProjWs {
@@ -1929,7 +1969,11 @@ static void q4k_down(sycl::queue& q, const DevProjWs& ws, const uint8_t* const* 
                         const int p = base + DownStage::ASZ + i * 128 + j * 32;
                         const auto dx = slm_block_load<float, 8>(p, kAl16);
                         const auto sums = slm_block_load<float, 8>(p + DownStage::DSZ, kAl16);
+#ifdef STRATA_Q4_LITE
+                        simd<float, 128> dots = dpas_s8(fr, x);
+#else
                         simd<float, 128> dots = dpas_s8_f32(fr, x);
+#endif
 #pragma unroll
                         for (int r = 0; r < 8; ++r)
                             acc.select<16, 1>(i * 128 + r * 16) +=
@@ -2085,6 +2129,32 @@ bool device_project_all(int gu_type, int d_type,
     {
         uint32_t* xq_u32 = reinterpret_cast<uint32_t*>(ws.xq_tok);
         float* dx_tok = ws.dx_tok;
+#ifdef STRATA_Q4_LITE
+        if (fused && gu_type == T_IQ4XS && d_type == T_Q4K) {
+            strata::kprof::kp(&q, __FILE__, "qwen4_quant_tok4", __LINE__)->submit([&](sycl::handler& h) {
+                h.parallel_for<Qwen4QuantTok4>(sycl::range<2>{size_t(n_tokens), 16},
+                    [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
+                        const size_t start = id[0] * 64 + id[1] * 4;
+                        simd<float, 4> scales;
+                        simd<uint32_t, 32> packed;
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            auto x = block_load<float, 32>(mixed_f32 + (start + k) * 32);
+                            const float amax = hmax<float>(abs(x));
+                            scales[k] = amax / 127.f;
+                            const float inv = amax > 0.f ? 127.f / amax : 0.f;
+                            simd<float, 32> y = x * inv;
+                            simd<float, 32> adj = 0.5f;
+                            adj.merge(simd<float, 32>(-0.5f), y < 0.f);
+                            simd<int8_t, 32> codes = convert<int8_t>(convert<int>(y + adj));
+                            packed.template select<8, 1>(8 * k) = codes.template bit_cast_view<uint32_t>();
+                        }
+                        block_store<uint32_t, 32>(xq_u32 + start * 8, packed);
+                        block_store<float, 4>(dx_tok + start, scales);
+                    });
+            });
+        } else
+#endif
         strata::kprof::kp(&q, __FILE__, "esimd_dev_quant_tok", __LINE__)->submit([&](sycl::handler& h) {
             h.parallel_for<DevQuantTokTag>(
                 sycl::range<2>(static_cast<size_t>(n_tokens), static_cast<size_t>(nkb_in)),
@@ -2116,6 +2186,41 @@ bool device_project_all(int gu_type, int d_type,
         const int32_t* tile0 = ws.tile0;
         const int32_t* tile_exp = ws.tile_exp;
         const int32_t* nrb = ws.nrb;
+#ifdef STRATA_Q4_LITE
+        if (fused && gu_type == T_IQ4XS && d_type == T_Q4K) {
+            // Four consecutive K blocks share the same eight source row IDs.
+            // Transpose in registers so the DPAS input layout and padding stay identical.
+            strata::kprof::kp(&q, __FILE__, "qwen4_pack_tiles4", __LINE__)->submit([&](sycl::handler& h) {
+                h.parallel_for<Qwen4PackTile4>(sycl::range<2>{size_t(max_tiles), 16},
+                    [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
+                        const int tile = int(id[0]);
+                        if (tile >= nrb[1]) return;
+                        const int e = tile_exp[tile], first = offsets_dev[e] + (tile - tile0[e]) * 8;
+                        const int stop = offsets_dev[e + 1], kb = int(id[1]) * 4;
+                        simd<uint32_t, 4 * 64> codes = 0u;
+                        simd<float, 4 * 8> scales = 0.f;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            if (first + j < stop) {
+                                const size_t start = size_t(tokens_dev[first + j]) * 64 + kb;
+                                auto line = block_load<uint32_t, 32>(xq_tok + start * 8);
+                                auto factors = block_load<float, 4>(dx_tok + start);
+#pragma unroll
+                                for (int k = 0; k < 4; ++k) {
+                                    codes.template select<8, 1>(64 * k + 8 * j) = line.template select<8, 1>(k * 8);
+                                    scales[8 * k + j] = factors[k];
+                                }
+                            }
+                        }
+                        const size_t dst = size_t(tile) * 64 + kb;
+#pragma unroll
+                        for (int k = 0; k < 4; ++k)
+                            block_store<uint32_t, 64>(xq_dst + (dst + k) * 64, codes.template select<64, 1>(k * 64));
+                        block_store<float, 32>(dx_dst + dst * 8, scales);
+                    });
+            });
+        } else
+#endif
         strata::kprof::kp(&q, __FILE__, "esimd_dev_pack_tiles", __LINE__)->submit([&](sycl::handler& h) {
             h.parallel_for<DevPackTileTag>(
                 sycl::range<2>(static_cast<size_t>(max_tiles), static_cast<size_t>(nkb_in)),

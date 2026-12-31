@@ -126,8 +126,16 @@ public:
     const void* dev_table() const { return dev_; }   ///< the table as kernels read it (mapped host memory or VRAM)
     size_t row_bytes() const { return row_; }
 #endif
+#ifdef STRATA_Q4_LITE
+    // SYCL, called once on a single device before any serving graph is captured.
+    bool map_for_prefill();
+    void* prefill_buffer() const { return prefill_buffer_; }
+#endif
 
 private:
+#ifdef STRATA_Q4_LITE
+    void* prefill_buffer_ = nullptr;
+#endif
     void* host_ = nullptr;
     const void* dev_ = nullptr;
     uint64_t bytes_ = 0;
