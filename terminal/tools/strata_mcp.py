@@ -1182,7 +1182,7 @@ class Strata:
         kv_eff, kv_stepped = qwen4_fit.kv_step_down(build, ctx, vram_gib, ram_gib, kv=kv_eff, chosen=bool(kv), ready=qwen4_family.kv_choices(build, backend), unified=unified, mtp=True,
                                                     loop=loop and qwen4_family.loop_ready(build, backend))      # nobody named one: stepped down int8 -> k8v4 -> q4_0 while the context does not fit
         if qwen4_family.is_gguf_build(build):
-            adv = self.setup_module().qwen4_gguf_advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), kv=kv_eff, build=build)
+            adv = self.setup_module().qwen4_gguf_advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), kv=kv_eff, build=build, backend=backend)
         else:
             adv = qwen4_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, build=build, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), backend=backend, kv=kv_eff)
         pick = qwen4_fit.engine_pick(backend, arch)

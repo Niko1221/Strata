@@ -798,9 +798,38 @@ def recommend_build(
     return rec
 
 
+def nvidia_default_gguf(vram_gib: float | None, ram_gib: float | None = None, *, unified: bool = False) -> str:
+    """B1 / GG-08: Default NVIDIA Qwen4 build recommendation — memory-matched Unsloth Dynamic v3.5 GGUF.
+
+    - 32 GB+ VRAM (with >= 24 GB RAM for Q5_1 PLE) or >= 50 GiB unified pool -> UD-Q5_K_XL
+    - 24 GB VRAM (22..30 GiB) or >= 38 GiB unified pool -> UD-Q4_K_S
+    - <= 20 GB VRAM (or unknown VRAM) -> UD-IQ3_XXS
+    """
+    if unified:
+        pool = float(vram_gib or ram_gib or 0.0)
+        if pool >= 50.0:
+            return "UD-Q5_K_XL"
+        if pool >= 38.0:
+            return "UD-Q4_K_S"
+        return "UD-IQ3_XXS"
+    v = float(vram_gib or 0.0)
+    r = float(ram_gib or 0.0)
+    if v >= 30.0 and (r <= 0.0 or r >= 24.0):
+        return "UD-Q5_K_XL"
+    if v >= 22.0:
+        return "UD-Q4_K_S"
+    return "UD-IQ3_XXS"
+
+
 def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None,
               gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> dict:
-    """{"build", "ple"}: what this PC gets by default (the rule above).  `backend` "metal": the Mac's .strata tiers (metal_pool_gib)."""
+    """{"build", "ple"}: what this PC gets by default.
+
+    - `backend == "cuda"` (B1 / GG-08): memory-matched Unsloth Dynamic v3.5 GGUF (`UD-IQ3_XXS` / `UD-Q4_K_S` / `UD-Q5_K_XL`), keeping `.strata` tiers available in the menu.
+    - `backend == "hip"` / `"metal"` / `None`: `.strata` tier rule (`Compact` / `Balanced` / `Ultra`).
+    """
+    if str(backend or "").strip().lower() == "cuda":
+        return {"build": nvidia_default_gguf(vram_gib, ram_gib, unified=unified), "ple": "default"}
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
         metal = backend == "metal"
