@@ -1237,15 +1237,24 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         RunStats st_long{}, st_evicted{}, st_unckpt{};
         (void)eng.generate(long_prompt, 1, greedy, true, st_long);
 
-        // Rollback to an uncheckpointed evicted prefix (pos 500: evicted from ring and not covered by base ckpt @ 24)
-        // must reset cached_tokens to 0.
+        // Rollback to pos 500 (evicted from live ring, shares base checkpoint @ 24):
+        // #11759 SwaCheckpointRange::best_match clamps cleanly to the 24-token checkpoint (never 500!)
+        // and produces bit-exact output vs fresh prefill.
         std::vector<int32_t> mid_turn(long_prompt.begin(), long_prompt.begin() + 500);
         mid_turn.push_back(99);
         RunStats st_mid_fresh{};
         const auto out_mid_fresh = eng_ref.generate(mid_turn, 4, greedy, false, st_mid_fresh);
         const auto out_mid_evict = eng.generate(mid_turn, 4, greedy, true, st_unckpt);
-        CHECK_EQ(st_unckpt.cached_tokens, 0, "Uncheckpointed evicted SWA prefix must reset cached_tokens to 0");
-        CHECK_TRUE(out_mid_evict == out_mid_fresh, "Uncheckpointed post-eviction output must match fresh prefill");
+        CHECK_EQ(st_unckpt.cached_tokens, 24, "Evicted mid-turn sharing base checkpoint must clamp to checkpoint anchor (24)");
+        CHECK_TRUE(out_mid_evict == out_mid_fresh, "Checkpoint-clamped post-eviction output must match fresh prefill");
+
+        // Re-evict and test a completely uncheckpointed diverged prompt -> must reset cached_tokens to 0.
+        (void)eng.generate(long_prompt, 1, greedy, true, st_long);
+        std::vector<int32_t> diverged_turn = mid_turn;
+        diverged_turn[0] = (diverged_turn[0] + 1) % 200;
+        RunStats st_div{};
+        (void)eng.generate(diverged_turn, 2, greedy, true, st_div);
+        CHECK_EQ(st_div.cached_tokens, 0, "Completely uncheckpointed prompt must reset cached_tokens to 0");
 
         // Re-evict and roll back to the checkpointed base prefix (24 tokens): #11615 2-slot host-RAM SWA checkpoint
         // preserves base prefix across ring eviction with bit-exact output!
@@ -1330,15 +1339,16 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         long_p.resize(1100);
         for (int i = 24; i < 1100; ++i) long_p[i] = (i * 7 + 1) % 50;
         (void)eng.generate(long_p, 2, greedy, true, st_long);
-        // Uncheckpointed evicted rollback (pos 500 was never a turn boundary -> never checkpointed) must reset cached_tokens to 0.
+        // Rollback to pos 500 sharing base checkpoint @ 24: #11759 best_match clamps cleanly to 24 (never 500)
+        // and matches fresh prefill bit-for-bit!
         {
             std::vector<int32_t> mid_p(long_p.begin(), long_p.begin() + 500);
             mid_p.push_back(13);
             RunStats st_mf{}, st_me{};
             const auto gen_me = eng.generate(mid_p, 4, greedy, true, st_me);
-            CHECK_EQ(st_me.cached_tokens, 0, "Uncheckpointed target SWA ring eviction must reset cached_tokens to 0");
+            CHECK_EQ(st_me.cached_tokens, 24, "Evicted target SWA rollback sharing base checkpoint must clamp to 24");
             const auto gen_mf = eng.generate(mid_p, 4, greedy, false, st_mf);
-            CHECK_TRUE(gen_me == gen_mf, "Uncheckpointed post target-eviction output must match fresh prefill");
+            CHECK_TRUE(gen_me == gen_mf, "Checkpoint-clamped post target-eviction output must match fresh prefill");
         }
         // Re-evict and roll back to checkpointed base prefix (24 tokens): #11615 restores 24 tokens bit-exact!
         (void)eng.generate(short_p, 2, greedy, true, st1);
@@ -1380,6 +1390,252 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
             CHECK_EQ(psf.cached_tokens, 0, "Parallel solo cache_prompt=false must have cached_tokens == 0");
             CHECK_TRUE(pgen2 == pgen_f, "Parallel solo prefix reuse must match fresh prefill bit-for-bit");
             CHECK_TRUE(pgen_rb == pgen_f, "Parallel solo rollback reuse must match fresh prefill bit-for-bit");
+        }
+
+        {
+            GlimmerEngineOptions bopt{};
+            bopt.target_gguf = (tmp.path / "target_evict.gguf").string();
+            bopt.max_context = 1024; bopt.kv_mode = KvMode::Fp16; bopt.parallel_slots = 2; bopt.prefill_chunk = 256;
+            GlimmerEngine beng(bopt);
+            CHECK_EQ(beng.impl_->batch_swa_cap, 272, "Expected compact batch_swa_cap=272 for wraparound test");
+
+            auto run_bgen = [&](int slot, const std::vector<int32_t>& prompt, int max_toks,
+                                int& out_reused, bool reuse = true) -> std::vector<int32_t> {
+                int32_t first = 0; bool done = false; double pms = 0.0; std::string err;
+                CHECK_TRUE(beng.batch_admit(slot, prompt, max_toks, greedy, first, done, pms, out_reused, err, nullptr, reuse), err);
+                std::vector<int32_t> out{first}; std::vector<BatchSlotStep> steps;
+                while (!done && beng.batch_active_count() > 0) {
+                    CHECK_TRUE(beng.batch_step(steps), "batch_step failed");
+                    for (const auto& st : steps) if (st.slot == slot) { out.push_back(st.token_id); if (st.finished) done = true; }
+                }
+                return out;
+            };
+            auto run_pair = [&](GlimmerEngine& e, int s1, const std::vector<int32_t>& p1, int n1,
+                                int s2, const std::vector<int32_t>& p2, int n2,
+                                std::vector<int32_t>& o1, std::vector<int32_t>& o2, int& r1, int& r2) {
+                int32_t f1 = 0, f2 = 0; bool d1 = false, d2 = false; double ms1 = 0, ms2 = 0; std::string err;
+                CHECK_TRUE(e.batch_admit(s1, p1, n1, greedy, f1, d1, ms1, r1, err), err);
+                CHECK_TRUE(e.batch_admit(s2, p2, n2, greedy, f2, d2, ms2, r2, err), err);
+                o1 = {f1}; o2 = {f2}; std::vector<BatchSlotStep> steps;
+                while (e.batch_active_count() > 0) {
+                    CHECK_TRUE(e.batch_step(steps), "pair batch_step failed");
+                    for (const auto& st : steps) (st.slot == s1 ? o1 : o2).push_back(st.token_id);
+                }
+            };
+            auto cold_greedy = [&](const std::vector<int32_t>& prompt, int max_toks) -> std::vector<int32_t> {
+                GlimmerEngine cref(bopt.target_gguf, "", 1, bopt.max_context, KvMode::Fp16);
+                RunStats cst{}; return cref.generate(prompt, max_toks, greedy, false, cst);
+            };
+            auto make_seq = [](int n, int mul, int add, int mod = 200) {
+                std::vector<int32_t> v(static_cast<size_t>(n));
+                for (int i = 0; i < n; ++i) v[static_cast<size_t>(i)] = (i * mul + add) % mod;
+                return v;
+            };
+            auto append_turn = [](std::vector<int32_t> base, const std::vector<int32_t>& gen, int32_t tag) {
+                base.insert(base.end(), gen.begin(), gen.end()); base.push_back(tag); return base;
+            };
+
+            const auto short1 = make_seq(80, 5, 1);
+            int r_s1 = -1, r_s2 = -1, r_no = -1, r_s3 = -1;
+            const auto out_s1 = run_bgen(1, short1, 1, r_s1);
+            CHECK_EQ(r_s1, 0, "Cold slot-1 max_tokens=1 must reuse 0");
+            CHECK_EQ(static_cast<int>(out_s1.size()), 1, "max_tokens=1 must emit 1 token");
+            const auto out_no = run_bgen(1, short1, 1, r_no, false);
+            CHECK_EQ(r_no, 0, "cache_prompt=0 must skip retained prefix reuse");
+            CHECK_EQ(out_no[0], out_s1[0], "cache_prompt=0 replay must match greedy token");
+            std::vector<int32_t> short2 = short1; short2.push_back(out_s1[0]);
+            const auto out_s2 = run_bgen(1, short2, 4, r_s2);
+            CHECK_EQ(r_s2, static_cast<int>(short1.size()), "Slot-1 max_tokens=1 continuation must reuse full prompt (#12155)");
+            CHECK_TRUE(out_s2 == cold_greedy(short2, 4), "Slot-1 max_tokens=1 continuation must match cold greedy");
+
+            const auto short3 = append_turn(short2, out_s2, 17);
+            const auto out_s3 = run_bgen(1, short3, 4, r_s3);
+            CHECK_EQ(r_s3, static_cast<int>(short2.size() + out_s2.size()) - 1, "Slot-1 multi-turn reuse cap (#12155)");
+            CHECK_TRUE(out_s3 == cold_greedy(short3, 4), "Slot-1 multi-turn continuation must match cold greedy");
+
+            const auto long1 = make_seq(350, 11, 3);
+            int r_l1 = -1, r_l2 = -1, r_lrb = -1, r_lev = -1;
+            const auto out_l1 = run_bgen(1, long1, 4, r_l1);
+            CHECK_EQ(r_l1, 0, "Cold long slot-1 must reuse 0");
+            const auto long2 = append_turn(long1, out_l1, 29);
+            const auto out_l2 = run_bgen(1, long2, 4, r_l2);
+            CHECK_EQ(r_l2, static_cast<int>(long1.size() + out_l1.size()) - 1, "Wrapped SWA slot-1 turn 2 reuse (#12155)");
+            CHECK_TRUE(out_l2 == cold_greedy(long2, 4), "Wrapped SWA slot-1 turn 2 must match cold greedy");
+            std::vector<int32_t> long_rb(long2.begin(), long2.begin() + 320); long_rb.push_back(199); long_rb.push_back(198);
+            const auto out_lrb = run_bgen(1, long_rb, 4, r_lrb);
+            CHECK_EQ(r_lrb, 320, "Wrapped SWA self-rollback inside live window must reuse 320");
+            CHECK_TRUE(out_lrb == cold_greedy(long_rb, 4), "Wrapped SWA self-rollback must match cold greedy");
+            std::vector<int32_t> long_ev(long_rb.begin(), long_rb.begin() + 80); long_ev.push_back(197); long_ev.push_back(196);
+            const auto out_lev = run_bgen(1, long_ev, 4, r_lev);
+            CHECK_EQ(r_lev, 0, "Prefix diverging before inherited wrapped SWA oldest must reuse 0");
+            CHECK_TRUE(out_lev == cold_greedy(long_ev, 4), "Evicted wrapped SWA fallback must match cold greedy");
+            const auto chat1 = make_seq(350, 13, 7), side_req = make_seq(80, 3, 150);
+            RunStats c3a{}, c3d{}, c0b{};
+            const auto out_3a = beng.generate(chat1, 8, greedy, true, c3a, [](const std::vector<int32_t>&) { return false; });
+            CHECK_EQ(static_cast<int>(out_3a.size()), 1, "3a solo stop must emit 1 token");
+            std::vector<int32_t> chat1_cont = chat1; chat1_cont.push_back(out_3a[0]);
+            std::vector<int32_t> chat_gen, side_gen; int r_3b = -1, r_3c = -1, r_0a = -1;
+            run_pair(beng, 1, chat1_cont, 4, 0, side_req, 3, chat_gen, side_gen, r_3b, r_3c);
+            CHECK_EQ(r_3b, static_cast<int>(chat1.size()), "3b BGEN 1 must reuse stopped solo prefix (#12155)");
+            CHECK_EQ(r_3c, 0, "3c unrelated side request must reuse 0");
+            const auto chat2 = append_turn(chat1_cont, chat_gen, 31);
+            const auto out_3d = beng.generate(chat2, 4, greedy, true, c3d);
+            CHECK_EQ(c3d.cached_tokens, static_cast<int>(chat1_cont.size() + chat_gen.size()) - 1, "3d solo adopt (#12155)");
+            CHECK_TRUE(out_3d == cold_greedy(chat2, 4), "3d solo GEN continuation must match cold greedy");
+            const auto chat3 = append_turn(chat2, out_3d, 37);
+            const auto out_0a = run_bgen(0, chat3, 3, r_0a);
+            CHECK_EQ(r_0a, static_cast<int>(chat2.size() + out_3d.size()) - 1, "BGEN 0 must reuse solo slot cache");
+            CHECK_TRUE(out_0a == cold_greedy(chat3, 3), "BGEN 0 from solo slot must match cold greedy");
+            const auto chat4 = append_turn(chat3, out_0a, 41);
+            const auto out_0b = beng.generate(chat4, 3, greedy, true, c0b);
+            CHECK_EQ(c0b.cached_tokens, static_cast<int>(chat3.size() + out_0a.size()) - 1, "Solo reuse BGEN 0");
+            CHECK_TRUE(out_0b == cold_greedy(chat4, 3), "Solo GEN from BGEN 0 must match cold greedy");
+            {
+                auto& fl = beng.impl_->kv_pool.free_list;
+                std::vector<int32_t> stashed;
+                while (fl.size() > 1) { stashed.push_back(fl.back()); fl.pop_back(); }
+                const auto big_new = make_seq(600, 17, 19); int r_evict = -1;
+                const auto out_ev = run_bgen(0, big_new, 2, r_evict);
+                CHECK_EQ(r_evict, 0, "Unrelated tight-pool admit must reuse 0");
+                CHECK_EQ(beng.impl_->kv_pool.active_pages[1], 0, "Tight-pool admit must evict idle retained slot 1");
+                CHECK_TRUE(beng.impl_->batch_slots_state[1].all_tokens.empty(), "Evicted slot 1 must clear history");
+                CHECK_TRUE(out_ev == cold_greedy(big_new, 2), "Tight-pool admit must match cold greedy");
+                fl.insert(fl.end(), stashed.begin(), stashed.end());
+            }
+
+            {
+                const auto p64 = make_seq(64, 9, 5);
+                int r_p1 = -1, r_p2 = -1, r_act = -1;
+                const auto out_p1 = run_bgen(0, p64, 1, r_p1);
+                int32_t a_tok = 0; bool a_done = false; double a_ms = 0.0; std::string a_err;
+                CHECK_TRUE(beng.batch_admit(1, side_req, 4, greedy, a_tok, a_done, a_ms, r_act, a_err, nullptr, false), a_err);
+                CHECK_TRUE(!a_done, "slot 1 must remain active for full-pool replay check");
+                auto& fl = beng.impl_->kv_pool.free_list;
+                beng.impl_->kv_pool.evict_idle_cached(beng.impl_->kv_pool.total_pages + 1, 0);
+                std::vector<int32_t> stashed(fl.begin(), fl.end());
+                fl.clear();
+                const uint64_t ev_before = beng.impl_->kv_pool.evicted_pages;
+                const auto out_p2 = run_bgen(0, p64, 1, r_p2);
+                CHECK_EQ(beng.impl_->kv_pool.evicted_pages, ev_before, "Replay must unpin sole radix page, not evict idle");
+                CHECK_EQ(r_p2, 63, "Full-pool 64-tok replay must reuse 63 tokens");
+                CHECK_EQ(out_p2[0], out_p1[0], "Full-pool 64-tok replay must match greedy token");
+                beng.invalidate_cache();
+                CHECK_TRUE(beng.impl_->batch_slots_state[0].all_tokens.empty() && beng.impl_->batch_slots_state[0].pos == 0, "invalidate_cache idle slot 0");
+                CHECK_TRUE(beng.impl_->batch_slots_state[1].active, "invalidate_cache active slot 1");
+                beng.batch_cancel(1);
+                fl.insert(fl.end(), stashed.begin(), stashed.end());
+                int r_i0 = -1, r_i1 = -1, r_i2 = -1;
+                (void)run_bgen(0, p64, 1, r_i0); (void)run_bgen(1, short1, 1, r_i1);
+                beng.invalidate_cache();
+                std::vector<int32_t> p64_ext = p64; p64_ext.push_back(7);
+                RunStats inv_st{};
+                (void)beng.generate(p64_ext, 1, greedy, true, inv_st);
+                CHECK_EQ(inv_st.cached_tokens, 0, "solo generate must not reuse invalidated slot 0");
+                (void)run_bgen(1, short2, 1, r_i2);
+                CHECK_EQ(r_i2, 0, "batch_admit must not reuse invalidated slot 1");
+            }
+
+            {
+                auto make_shared = [&](int n, int hdr, int mul, int add) {
+                    auto v = make_seq(n, mul, add);
+                    for (int i = 0; i < hdr; ++i) v[static_cast<size_t>(i)] = (i * 3 + 1) % 50;
+                    return v;
+                };
+                auto check_side_solo = [&](int main_slot, int sub_slot, int mm, int ma, int sm, int sa) {
+                    const auto main1 = make_shared(350, 40, mm, ma), sub1 = make_shared(110, 40, sm, sa);
+                    RunStats rs1{}, rs_sub{}, rs_main{};
+                    const auto part = beng.generate(main1, 6, greedy, true, rs1, [](const std::vector<int32_t>&) { return false; });
+                    CHECK_EQ(static_cast<int>(part.size()), 1, "Moved main stop must emit 1 token");
+                    std::vector<int32_t> moved = main1; moved.push_back(part[0]);
+                    std::vector<int32_t> mgen, sgen; int mr = -1, sr = -1;
+                    run_pair(beng, main_slot, moved, 4, sub_slot, sub1, 4, mgen, sgen, mr, sr);
+                    CHECK_EQ(mr, static_cast<int>(main1.size()), "Moved main chat must reuse solo prefix");
+                    const auto sub2 = append_turn(sub1, sgen, 45);
+                    const auto sout = beng.generate(sub2, 4, greedy, true, rs_sub);
+                    CHECK_EQ(beng.impl_->solo_slot, sub_slot, "Solo side chat t2 must switch to its slot");
+                    CHECK_EQ(rs_sub.cached_tokens, static_cast<int>(sub1.size() + sgen.size()) - 1, "Solo side chat t2 reuse");
+                    CHECK_TRUE(sout == cold_greedy(sub2, 4), "Solo side chat t2 must match cold greedy");
+                    const auto main2 = append_turn(moved, mgen, 46);
+                    const auto mout = beng.generate(main2, 4, greedy, true, rs_main);
+                    CHECK_EQ(beng.impl_->solo_slot, main_slot, "Solo main t3 must switch to main_slot");
+                    CHECK_EQ(rs_main.cached_tokens, static_cast<int>(moved.size() + mgen.size()) - 1, "Solo main t3 survival (#12181)");
+                    CHECK_TRUE(mout == cold_greedy(main2, 4), "Solo main t3 must match cold greedy");
+                    CHECK_EQ(beng.prepare_cached_prefix(append_turn(main2, mout, 47), true),
+                             static_cast<int>(main2.size() + mout.size()) - 1, "prepare_cached_prefix must check solo_slot pages");
+                };
+                check_side_solo(0, 1, 17, 19, 23, 29);
+                check_side_solo(1, 0, 31, 37, 41, 43);
+
+                GlimmerEngine feng(bopt);
+                const auto fm1 = make_shared(125, 64, 47, 53), fs1 = make_shared(120, 64, 59, 61);
+                RunStats fr1{}, frs{}, fr2{};
+                const auto fmo1 = feng.generate(fm1, 4, greedy, true, fr1);
+                const auto fso1 = feng.generate(fs1, 4, greedy, true, frs);
+                CHECK_EQ(feng.impl_->solo_slot, 1, "64-of-128 divergent solo must fork into empty slot 1");
+                CHECK_EQ(frs.cached_tokens, 64, "Sequential shared-header solo must CoW-fork 64 tokens");
+                CHECK_TRUE(fso1 == cold_greedy(fs1, 4), "Sequential CoW-forked solo must match cold greedy");
+                const auto fm2 = append_turn(fm1, fmo1, 48);
+                const auto fmo2 = feng.generate(fm2, 4, greedy, true, fr2);
+                CHECK_EQ(feng.impl_->solo_slot, 0, "Main chat turn 2 must switch back to demoted slot 0");
+                CHECK_EQ(fr2.cached_tokens, static_cast<int>(fm1.size() + fmo1.size()) - 1, "Demoted main chat survival");
+                CHECK_TRUE(fmo2 == cold_greedy(fm2, 4), "Demoted main chat continuation must match cold greedy");
+
+                feng.batch_cancel(0); feng.batch_cancel(1);
+                const auto e0 = make_seq(64, 5, 11), e1 = make_seq(520, 7, 17);
+                int32_t ef0 = 0, ef1 = 0; bool ed0 = false, ed1 = false; double ems = 0.0; int er = 0; std::string eerr;
+                CHECK_TRUE(feng.batch_admit(0, e0, 4, greedy, ef0, ed0, ems, er, eerr), eerr);
+                int64_t admit_pages_seen = -1; bool e0_oom_len = false;
+                CHECK_TRUE(feng.batch_admit(1, e1, 3, greedy, ef1, ed1, ems, er, eerr, [&](int, int) {
+                    if (admit_pages_seen >= 0) return;
+                    feng.impl_->kv_pool.evict_idle_cached(feng.impl_->kv_pool.total_pages + 1, 0);
+                    auto saved = std::move(feng.impl_->kv_pool.free_list);
+                    std::vector<BatchSlotStep> st; (void)feng.batch_step(st);
+                    e0_oom_len = (st.size() == 1 && st[0].slot == 0 && st[0].finished && st[0].finish_reason == "length" && st[0].generated == 1);
+                    feng.batch_cancel(1); admit_pages_seen = feng.impl_->kv_pool.active_pages[1];
+                    feng.impl_->kv_pool.free_list.insert(feng.impl_->kv_pool.free_list.end(), saved.begin(), saved.end());
+                }, false), eerr);
+                std::vector<int32_t> e1_out{ef1}; std::vector<BatchSlotStep> est;
+                while (feng.batch_active_count() > 0 && feng.batch_step(est)) for (const auto& s : est) if (s.slot == 1) e1_out.push_back(s.token_id);
+                CHECK_TRUE(e0_oom_len && admit_pages_seen == 4, "E7 interleaved OOM step must finish slot 0 and keep admitting slot pages");
+                CHECK_TRUE(e1_out == cold_greedy(e1, 3), "E7 protected admitting slot must match cold greedy");
+            }
+
+            {
+                GlimmerEngineOptions bdopt = bopt;
+                bdopt.target_gguf = tgt_path.string();
+                bdopt.draft_gguf = dft_path.string();
+                GlimmerEngine bdeng(bdopt);
+                const auto dchat = make_seq(350, 3, 2, 50), dsub = make_seq(80, 7, 11, 50);
+                RunStats ds1{}, ds2{}, ds3{};
+                const auto d_stop = bdeng.generate(dchat, 6, greedy, true, ds1, [](const std::vector<int32_t>&) { return false; });
+                CHECK_EQ(static_cast<int>(d_stop.size()), 1, "DFlash 3a stop must emit 1 token");
+                std::vector<int32_t> dchat_b = dchat; dchat_b.push_back(d_stop[0]);
+                std::vector<int32_t> dgen1, dsub_gen; int dr1 = -1, dr0 = -1;
+                run_pair(bdeng, 1, dchat_b, 3, 0, dsub, 2, dgen1, dsub_gen, dr1, dr0);
+                CHECK_EQ(dr1, static_cast<int>(dchat.size()), "DFlash 3b must reuse solo slot 0");
+                CHECK_EQ(static_cast<int>(dgen1.size()), 3, "DFlash 3b tokens"); CHECK_EQ(static_cast<int>(dsub_gen.size()), 2, "DFlash 3c tokens");
+                const auto dchat2 = append_turn(dchat_b, dgen1, 13);
+                const auto d_out2 = bdeng.generate(dchat2, 6, greedy, true, ds2);
+                const int expected_d_cached = static_cast<int>(dchat_b.size() + dgen1.size()) - 1;
+                CHECK_EQ(expected_d_cached, 353, "Unexpected DFlash 3d cached boundary");
+                CHECK_EQ(ds2.cached_tokens, expected_d_cached, "DFlash 3d solo GEN must adopt retained slot-1 cache");
+                CHECK_EQ(bdeng.impl_->draft_kv_valid_from, static_cast<int64_t>(expected_d_cached), "DFlash 3d draft floor");
+                const auto dsub2 = append_turn(dsub, dsub_gen, 14);
+                const auto dsub_out2 = bdeng.generate(dsub2, 3, greedy, true, ds3);
+                CHECK_EQ(ds3.cached_tokens, static_cast<int>(dsub.size() + dsub_gen.size()) - 1, "DFlash solo switch to slot 0");
+                CHECK_EQ(bdeng.impl_->draft_kv_valid_from, static_cast<int64_t>(ds3.cached_tokens), "DFlash slot-0 draft floor");
+                GlimmerEngine bmatch(bdopt);
+                bmatch.prefill_tokens(dchat2.data(), 350, 0);
+                for (int p = 350; p <= 352; ++p) bmatch.prefill_tokens(dchat2.data() + p, 1, p);
+                RunStats dstep_st{};
+                const auto d_match = bmatch.generate({dchat2[353], dchat2[354]}, 6, greedy, false, dstep_st, nullptr, 353);
+                CHECK_TRUE(d_out2 == d_match, "DFlash 3d solo GEN continuation must match exact-boundary fresh greedy");
+                bmatch.invalidate_cache();
+                bmatch.prefill_tokens(dsub2.data(), 79, 0);
+                for (int p = 79; p <= 80; ++p) bmatch.prefill_tokens(dsub2.data() + p, 1, p);
+                const auto dsub_match = bmatch.generate({dsub2[81], dsub2[82]}, 3, greedy, false, dstep_st, nullptr, 81);
+                CHECK_TRUE(dsub_out2 == dsub_match, "DFlash solo switch to slot 0 must match exact-boundary fresh greedy");
+            }
         }
 
         // Also exercise non-zero temperature (live Leviathan path with DFlash-2 draft).
@@ -2034,7 +2290,7 @@ static void check_matmul_parity(const std::vector<float>& w_f32, const std::vect
 
 static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDeviceProp& prop) {
     SplitMix64 rng(0xFEEDFACE1234ULL);
-    const bool has_tc16 = (prop.major >= 8);
+    const bool has_tc16 = (prop.major > 7) || (prop.major == 7 && prop.minor >= 5);
 
     // 6a. k_rmsnorm_vec (T<=32 and T>32) + k_residual_rmsnorm_vec vs FP64 CPU reference.
     for (int T : {4, 40}) {
@@ -2137,9 +2393,9 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
         }
     }
 
-    // 6c-6e. TC16 kernels require sm_80+; skip explicitly on sm_75 while running supported suites.
+    // 6c-6e. TC16 kernels require sm_75+; skip explicitly on pre-Turing GPUs while running supported suites.
     if (!has_tc16) {
-        std::printf("[SKIP] tc16 kernel subtests require sm_80+ (got sm_%d%d)\n", prop.major, prop.minor);
+        std::printf("[SKIP] tc16 kernel subtests require sm_75+ (got sm_%d%d)\n", prop.major, prop.minor);
     } else {
         // 6c. k_tc16_q4k_multi_cpasync (T=8 and T=16) vs CPU FP64 dequantized reference.
         {
@@ -2298,7 +2554,7 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
             if (has_tc16) {
                 CHECK_TRUE(!eng.impl_->disable_tc16, "disable_tc16 must be false when GLIMMER_NO_TC16 unset");
                 CHECK_TRUE(eng.impl_->allow_tc16(eng.impl_->ws[0]),
-                           "allow_tc16() must be true on sm_80+ when GLIMMER_NO_TC16 unset");
+                           "allow_tc16() must be true on sm_75+ when GLIMMER_NO_TC16 unset");
             }
             out_tc16_on = eng.generate(prompt, 4, greedy, false, st0);
         }
@@ -2374,11 +2630,16 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
 
             impl.project_inner(w, m_q4k, d_x.ptr, d_y.ptr, 32, false);
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::MxFp8 || w.x_f16_fmt == ActBufFormat::NvFp4Lt ||
-                           w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16 ||
-                           w.x_f16_fmt == ActBufFormat::Fp16 || w.x_f16_fmt == ActBufFormat::Fp16Scaled ||
-                           w.x_f16_fmt == ActBufFormat::Int8Row,
-                       "Expected ActBufFormat::MxFp8, NvFp4Lt, Fp8, Bf16, Fp16, Fp16Scaled, or Int8Row after Q4_K T=32");
+            if (impl.allow_sm61_dp4a(w) && w.x_f16_fmt == ActBufFormat::Invalid) {
+                // The Q8_1 DP4A kernel reads w.q8_1, not w.x_f16: the float-buffer label is Invalid and Q8_1 is valid.
+                CHECK_TRUE(w.q8_1_valid, "Expected a valid Q8_1 buffer after Q4_K T=32 on the DP4A path");
+            } else {
+                CHECK_TRUE(w.x_f16_fmt == ActBufFormat::MxFp8 || w.x_f16_fmt == ActBufFormat::NvFp4Lt ||
+                               w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16 ||
+                               w.x_f16_fmt == ActBufFormat::Fp16 || w.x_f16_fmt == ActBufFormat::Fp16Scaled ||
+                               w.x_f16_fmt == ActBufFormat::Int8Row,
+                           "Expected ActBufFormat::MxFp8, NvFp4Lt, Fp8, Bf16, Fp16, Fp16Scaled, or Int8Row after Q4_K T=32");
+            }
             check_matmul_parity(f_q4k, h_x32, d_y.download(), 32, N, K, 0.6, 0.12, "ActBufFormat Q4_K T=32");
 
             impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
@@ -5070,7 +5331,7 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
 // Segmented global KV prefill (stage + attend per key segment) must reproduce the single-shot path bit for bit.
 static void test_segmented_kv_prefill(const cudaDeviceProp& prop) {
     if (!fatc::available(prop.major, prop.minor)) {
-        std::printf("[SKIP] test_segmented_kv_prefill requires sm_80+\n");
+        std::printf("[SKIP] test_segmented_kv_prefill requires sm_75+\n");
         return;
     }
     constexpr int NH = 32, NKV = 2, D = 128;
@@ -5107,7 +5368,7 @@ static void test_segmented_kv_prefill(const cudaDeviceProp& prop) {
             const float scale = 1.0f / std::sqrt(static_cast<float>(D));
             CHECK_TRUE(fatc::launch_stage_kv_to_fp16(fmt, dk.ptr, dv.ptr, sk.ptr, sv.ptr, dpos.ptr, total, T, NKV, nullptr) &&
                        fatc::launch_flash_prefill_gqa16_tc(fatc::kKvFp16, dq.ptr, sk.ptr, sv.ptr, ref.ptr, dpos.ptr, T,
-                                                           NH, NKV, D, 0, total, scale, prop.major, nullptr),
+                                                           NH, NKV, D, 0, total, scale, prop.major, nullptr, 0, prop.minor),
                        "single-shot staged prefill failed");
             GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
             const auto want = ref.download();
@@ -5328,6 +5589,230 @@ static void test_sm120_wave2_tasks(const cudaDeviceProp& prop) {
     }
 }
 
+// #12072: NVFP4 (qtype=40) with large raw E4M3 block scales (e.g. 0x78 -> raw weight 1536) and small
+// tensor_scale (1/16384) must NEVER overflow FP16-16F on sm_86 or saturate E4M3 FP8 on sm_89 during prefill.
+static void test_nvfp4_prefill_range_parity(const TempDir& tmp, const cudaDeviceProp& prop) {
+    constexpr int K = 256;
+    constexpr int N = 64;
+    constexpr float kTensorScale = 1.0f / 16384.0f;
+    // Build a minimal real engine workspace so project_inner exercises the exact live arch prefill dispatch.
+    const auto target_path = tmp.path / "target_nvfp4_range.gguf";
+    write_synthetic_target_gguf(target_path, SynthTargetSpec{});
+    GlimmerEngine eng(target_path.string(), "", 1, 256, KvMode::Fp16);
+    auto& impl = *eng.impl_;
+    auto& w = impl.ws[0];
+    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+
+    // Construct raw NVFP4 blocks (36 B per 64 elements): 4x UE4M3 scale bytes = 0x78 (256.0f),
+    // alternating nibbles 0x7 (+6.0 -> raw +1536) and 0xF (-6.0 -> raw -1536) so any FP16-16F or E4M3 path overflows!
+    const int nb_per_row = K / 64;
+    std::vector<uint8_t> raw(static_cast<size_t>(N) * nb_per_row * 36u, 0u);
+    std::vector<float> w_ref(static_cast<size_t>(N) * K, 0.0f);
+    // Exact E2M1 nibble values for 0..15 (matching nvfp4_ue4m3_half_dev * c_kvalues_mxfp4x2):
+    // scale byte 0x78 = exp 15, mant 0 -> 2^(15-7) = 256.0; nibble 7 = +6.0 -> +1536.0; nibble 15 = -6.0 -> -1536.0.
+    // Use biased positive majority so dot product across K=256 easily exceeds FP16_MAX (65504) before tensor_scale!
+    for (int r = 0; r < N; ++r) {
+        for (int b = 0; b < nb_per_row; ++b) {
+            uint8_t* blk = raw.data() + (static_cast<size_t>(r) * nb_per_row + b) * 36u;
+            for (int s = 0; s < 4; ++s) blk[s] = 0x78u; // scale = 256.0
+            for (int s = 0; s < 4; ++s) {
+                for (int j = 0; j < 8; ++j) {
+                    const bool neg0 = ((r + s + j) % 7 == 0);
+                    const bool neg1 = ((r + s + j) % 5 == 0);
+                    const uint8_t n0 = neg0 ? 0xFu : 0x7u;
+                    const uint8_t n1 = neg1 ? 0xFu : 0x7u;
+                    blk[4 + s * 8 + j] = static_cast<uint8_t>(n0 | (n1 << 4));
+                    const int col0 = b * 64 + s * 16 + j;
+                    const int col1 = col0 + 8;
+                    w_ref[static_cast<size_t>(r) * K + col0] = (neg0 ? -1536.0f : 1536.0f) * kTensorScale;
+                    w_ref[static_cast<size_t>(r) * K + col1] = (neg1 ? -1536.0f : 1536.0f) * kTensorScale;
+                }
+            }
+        }
+    }
+    DeviceBuf<uint8_t> d_w(raw.size());
+    d_w.upload(raw);
+    GpuMatrix m_nvfp4{};
+    m_nvfp4.d_ptr = d_w.ptr;
+    m_nvfp4.bytes = raw.size();
+    m_nvfp4.n_in = K;
+    m_nvfp4.n_out = N;
+    m_nvfp4.qtype = 40;
+    m_nvfp4.nvfp4_scale = kTensorScale;
+    m_nvfp4.owns_mem = false;
+
+    SplitMix64 rng(0x12072CAFEULL);
+    for (int T : {1, 16, 32, 128}) {
+        std::vector<float> h_x(static_cast<size_t>(T) * K);
+        for (float& v : h_x) v = rng.uniform(0.5f, 1.5f); // strictly positive so dot product sums to ~250k before scale!
+        DeviceBuf<float> d_x(h_x.size());
+        DeviceBuf<float> d_y(static_cast<size_t>(T) * N);
+        d_x.upload(h_x);
+        d_y.poison_nan();
+        w.q8_1_valid = false;
+        w.x_f16_fmt = ActBufFormat::Invalid;
+        impl.project_inner(w, m_nvfp4, d_x.ptr, d_y.ptr, T, false);
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        const auto got = d_y.download();
+        const std::string lbl = "NVFP4 range parity T=" + std::to_string(T);
+        check_all_finite(got, lbl.c_str());
+        // True dot products are ~18.0; allow E2M1 activation quant (~1-2% rel_rms on sm_120 cuBLASLt)
+        // while strictly catching sm_86 FP16-16F overflow (Inf/NaN or ~75% drop) and sm_89 E4M3 clamp (~80% drop).
+        check_matmul_parity(w_ref, h_x, got, T, N, K, 1.5, 0.05, lbl.c_str());
+    }
+    std::printf("[PASS] test_nvfp4_prefill_range_parity (#12072, sm_%d%d, T=1/16/32/128)\n",
+                prop.major, prop.minor);
+}
+
+static void test_vmm_buffer_rounding() {
+    VmmBuffer vb;
+    // gran == 0 guard
+    CHECK_EQ(vb.rounded_bytes(1234), static_cast<size_t>(0), "gran=0 rounded_bytes");
+    CHECK_EQ(vb.growth_bytes(1234), static_cast<size_t>(0), "gran=0 growth_bytes");
+
+    const size_t g = 2ull << 20;
+    vb.gran = g;
+    vb.mapped_bytes = 0;
+    CHECK_EQ(vb.rounded_bytes(0), static_cast<size_t>(0), "0 bytes");
+    CHECK_EQ(vb.rounded_bytes(1), g, "1 byte rounds to gran");
+    CHECK_EQ(vb.rounded_bytes(g - 1), g, "gran-1 rounds to gran");
+    CHECK_EQ(vb.rounded_bytes(g), g, "gran stays gran");
+    CHECK_EQ(vb.rounded_bytes(g + 1), 2 * g, "gran+1 rounds to 2*gran");
+    CHECK_EQ(vb.growth_bytes(g + 1), 2 * g, "unmapped gran+1 needs 2*gran");
+
+    // Overflow guard
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t max_aligned = (max_sz / g) * g;
+    CHECK_EQ(vb.rounded_bytes(max_aligned), max_aligned, "max aligned exact");
+    CHECK_EQ(vb.rounded_bytes(max_aligned + 1), static_cast<size_t>(0), "max_aligned+1 overflow returns 0");
+    CHECK_EQ(vb.rounded_bytes(max_sz), static_cast<size_t>(0), "SIZE_MAX overflow returns 0");
+
+    vb.mapped_bytes = g;
+    CHECK_EQ(vb.growth_bytes(0), static_cast<size_t>(0), "mapped 0 needs 0");
+    CHECK_EQ(vb.growth_bytes(g - 1), static_cast<size_t>(0), "already mapped gran-1");
+    CHECK_EQ(vb.growth_bytes(g), static_cast<size_t>(0), "already mapped gran");
+    CHECK_EQ(vb.growth_bytes(g + 1), g, "crossing gran boundary needs full gran");
+    CHECK_EQ(vb.growth_bytes(2 * g), g, "exact 2*gran needs 1 gran");
+
+    // Live GPU VMM allocation roundtrip
+    VmmBuffer live;
+    if (live.init(0, 4 * g, g)) {
+        CHECK_TRUE(live.gran > 0, "live VMM gran > 0");
+        const size_t lg = live.gran;
+        CHECK_EQ(live.mapped_bytes, live.rounded_bytes(g), "initial mapped matches rounded");
+        CHECK_TRUE(live.ensure_mapped(0), "live ensure_mapped(0) succeeds");
+        CHECK_TRUE(!live.ensure_mapped(max_sz), "live ensure_mapped(SIZE_MAX) fails closed");
+        CHECK_EQ(live.growth_bytes(live.mapped_bytes), static_cast<size_t>(0), "live already mapped");
+        CHECK_EQ(live.growth_bytes(live.mapped_bytes + 1), lg, "live gran+1 predicts 1 granule");
+        const size_t prev_mapped = live.mapped_bytes;
+        CHECK_TRUE(live.ensure_mapped(prev_mapped + 1), "live ensure_mapped gran+1");
+        CHECK_EQ(live.mapped_bytes - prev_mapped, lg, "actual physical growth matches growth_bytes");
+        live.release();
+    }
+    std::printf("[PASS] test_vmm_buffer_rounding\n");
+}
+
+static void test_host_pool_physical_pinning() {
+#if defined(__linux__)
+    const auto phys = strata::glimmer::host_pool_detail::detect_physical_cpu_ids();
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    const bool have_affinity = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    const int allowed_count = have_affinity ? CPU_COUNT(&allowed) : 0;
+
+    if (!phys.empty()) {
+        CHECK_EQ(strata::glimmer::host_pool_detail::detect_physical_cores(),
+                 static_cast<int>(phys.size()),
+                 "detect_physical_cores matches detect_physical_cpu_ids size");
+        std::vector<std::tuple<int, int, int>> seen_cores;
+        for (int cpu : phys) {
+            CHECK_TRUE(cpu >= 0 && cpu < CPU_SETSIZE, "detected CPU in CPU_SETSIZE range");
+            if (have_affinity) {
+                CHECK_TRUE(CPU_ISSET(cpu, &allowed), "detected CPU is in sched_getaffinity mask");
+            }
+            const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+            std::ifstream fpkg(base + "/topology/physical_package_id");
+            std::ifstream fcore(base + "/topology/core_id");
+            int pkg = 0, cid = 0, die = 0;
+            CHECK_TRUE(static_cast<bool>(fpkg >> pkg) && static_cast<bool>(fcore >> cid),
+                       "sysfs topology readable for detected CPU");
+            std::ifstream fdie(base + "/topology/die_id");
+            if (fdie) {
+                int parsed_die = 0;
+                if (fdie >> parsed_die) die = parsed_die;
+            }
+            const auto key = std::make_tuple(pkg, die, cid);
+            CHECK_TRUE(std::find(seen_cores.begin(), seen_cores.end(), key) == seen_cores.end(),
+                       "detected physical CPU IDs must map to distinct physical cores");
+            seen_cores.push_back(key);
+        }
+
+        if (phys.size() >= 2) {
+            const int n = static_cast<int>(phys.size());
+            std::vector<int> pinned_cpu(static_cast<size_t>(n), -1);
+            std::vector<int> mask_count(static_cast<size_t>(n), -1);
+            strata::glimmer::HostFfnPool pool(n, /*pin_threads=*/true);
+            strata::glimmer::HostJobTag tag{};
+            CHECK_TRUE(pool.dispatch(tag, [&](int wid, int /*nw*/) {
+                if (wid == 0) return;
+                cpu_set_t cur;
+                CPU_ZERO(&cur);
+                if (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0) {
+                    mask_count[static_cast<size_t>(wid)] = CPU_COUNT(&cur);
+                    for (int c = 0; c < CPU_SETSIZE; ++c) {
+                        if (CPU_ISSET(c, &cur)) {
+                            pinned_cpu[static_cast<size_t>(wid)] = c;
+                            break;
+                        }
+                    }
+                }
+            }), "HostFfnPool dispatch succeeds");
+            for (int wid = 1; wid < n; ++wid) {
+                CHECK_EQ(mask_count[static_cast<size_t>(wid)], 1, "worker pinned to single CPU");
+                CHECK_EQ(pinned_cpu[static_cast<size_t>(wid)], phys[static_cast<size_t>(wid)],
+                         "worker pinned to distinct physical core");
+            }
+
+            // Oversubscribed worker (worker_id >= phys.size()) must not wrap back onto phys[0].
+            if (allowed_count > 1) {
+                const int n_over = n + 1;
+                int extra_mask_count = -1;
+                int extra_first_cpu = -1;
+                strata::glimmer::HostFfnPool over_pool(n_over, /*pin_threads=*/true);
+                CHECK_TRUE(over_pool.dispatch(tag, [&](int wid, int /*nw*/) {
+                    if (wid != n) return;
+                    cpu_set_t cur;
+                    CPU_ZERO(&cur);
+                    if (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0) {
+                        extra_mask_count = CPU_COUNT(&cur);
+                        for (int c = 0; c < CPU_SETSIZE; ++c) {
+                            if (CPU_ISSET(c, &cur)) {
+                                extra_first_cpu = c;
+                                break;
+                            }
+                        }
+                    }
+                }), "oversubscribed HostFfnPool dispatch succeeds");
+                CHECK_TRUE(!(extra_mask_count == 1 && extra_first_cpu == phys[0]),
+                           "oversubscribed worker must not wrap onto phys_cpu_ids_[0]");
+                CHECK_EQ(extra_mask_count, allowed_count,
+                         "oversubscribed worker retains inherited affinity mask");
+            }
+        }
+    }
+    std::printf("[PASS] test_host_pool_physical_pinning (phys_cores=%zu)\n", phys.size());
+#else
+    strata::glimmer::HostFfnPool pool(2, /*pin_threads=*/true);
+    int seen = 0;
+    strata::glimmer::HostJobTag tag{};
+    CHECK_TRUE(pool.dispatch(tag, [&](int wid, int /*nw*/) {
+        if (wid == 0) seen = 1;
+    }), "HostFfnPool dispatch succeeds");
+    CHECK_EQ(seen, 1, "HostFfnPool caller ran");
+    std::printf("[PASS] test_host_pool_physical_pinning (non-linux)\n");
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5362,9 +5847,12 @@ int main(int argc, char** argv) {
             ++ran;
             fn();
         };
+        run_if("test_vmm_buffer_rounding", [&]() { test_vmm_buffer_rounding(); });
+        run_if("test_host_pool_physical_pinning", [&]() { test_host_pool_physical_pinning(); });
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
         run_if("test_vision_tower_parity", [&]() { test_vision_tower_parity(); });
+        run_if("test_nvfp4_prefill_range_parity", [&]() { test_nvfp4_prefill_range_parity(tmp, prop); });
         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
         run_if("test_gather_embed_superblock", [&]() { test_gather_embed_superblock(); });
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });

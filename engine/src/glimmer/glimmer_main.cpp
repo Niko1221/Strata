@@ -1,7 +1,9 @@
 // engine/src/glimmer/glimmer_main.cpp - CLI, --info, --jobs, --bench-batch, --serve (C1-C64), and --serve-stdio runner for Muse-Glimmer 1.5 GGUF
 
 #include "glimmer_engine.hpp"
+#include "glimmer_execution.hpp"
 #include "glimmer_gguf.hpp"
+#include "glimmer_lines.hpp"
 #include "glimmer_protocol.hpp"
 
 #include <algorithm>
@@ -22,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -36,7 +39,7 @@ using namespace strata::glimmer;
 #endif
 static constexpr const char* kStrataGlimmerVersion = GLIMMER_VERSION;
 
-static SampleOptions to_sample_options(const WireSampleOptions& w) noexcept {
+static SampleOptions to_sample_options(const WireSampleOptions& w) {
     SampleOptions out;
     out.temperature = w.temperature;
     out.top_k = w.top_k;
@@ -47,80 +50,10 @@ static SampleOptions to_sample_options(const WireSampleOptions& w) noexcept {
     out.penalty_freq = w.penalty_freq;
     out.penalty_present = w.penalty_present;
     out.penalty_last_n = w.penalty_last_n;
+    out.logprobs_k = w.logprobs_k;
+    out.allowed_token_ids = w.allowed_token_ids;
     return out;
 }
-
-// ---- Non-blocking / blocking line reader for --serve ----
-
-class Lines {
-public:
-    static std::shared_ptr<Lines> start() {
-        auto lines = std::make_shared<Lines>();
-        std::thread([lines] { lines->read(); }).detach();
-        return lines;
-    }
-    bool next(std::string& out) {
-        std::unique_lock<std::mutex> lk(m_);
-        cv_.wait(lk, [this] { return !q_.empty() || eof_ || quit_seen_; });
-        if (q_.empty()) return false;
-        out = std::move(q_.front());
-        q_.pop_front();
-        return true;
-    }
-    bool try_next(std::string& out, bool& out_eof) {
-        std::lock_guard<std::mutex> lk(m_);
-        if (!q_.empty()) {
-            out = std::move(q_.front());
-            q_.pop_front();
-            out_eof = false;
-            return true;
-        }
-        out_eof = eof_ || quit_seen_;
-        return false;
-    }
-    bool eof() {
-        std::lock_guard<std::mutex> lk(m_);
-        return eof_;
-    }
-    bool poll_control(std::string& out) {
-        std::lock_guard<std::mutex> lk(m_);
-        while (!q_.empty() && is_byield_command(q_.front())) {
-            // Silently consume BYIELD so it never blocks a subsequent STOP or emits ERR (#11186).
-            q_.pop_front();
-        }
-        if (q_.empty()) return false;
-        if (q_.front() != "STOP") return false;
-        out = std::move(q_.front());
-        q_.pop_front();
-        return true;
-    }
-
-private:
-    void read() {
-        std::string line;
-        while (std::getline(std::cin, line)) {
-            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-            const bool is_quit = (line == "QUIT");
-            {
-                std::lock_guard<std::mutex> lk(m_);
-                q_.push_back(std::move(line));
-                if (is_quit) quit_seen_ = true;
-            }
-            cv_.notify_all();
-            if (is_quit) return;
-        }
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            eof_ = true;
-        }
-        cv_.notify_all();
-    }
-    std::mutex m_;
-    std::condition_variable cv_;
-    std::deque<std::string> q_;
-    bool eof_ = false;
-    bool quit_seen_ = false;
-};
 
 std::string json_str(const std::string& s) {
     std::string o = "\"";
@@ -334,18 +267,24 @@ struct ServeBatchSlot {
     bool ignore_eos = false;
     int max_new = 0;
     int generated = 0;
+    uint64_t seq = 0;
     std::chrono::steady_clock::time_point start_tp{};
 };
 
-int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
+int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, int n_slots,
+                         GlimmerBackend backend) {
     const auto& cfg = engine.config();
     const auto& ri = engine.runtime_info();
-    const int n_slots = std::max(1, engine.batch_slots());
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
-    std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 slot_cache_mib=%d tp=%d\n",
+    std::printf("INFO engine=%s arch=muse-glimmer backend=%s gpus=%d vocab=%d batch_slots=%d "
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 slot_cache_mib=%d tp=%d"
+#if !defined(STRATA_GLIMMER_SYCL) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL)
+                " rid=1 logprobs=1"
+#endif
+                "\n",
                 kStrataGlimmerVersion,
+                glimmer_backend_name(backend),
                 gpus,
                 cfg.vocab_size,
                 n_slots,
@@ -361,6 +300,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     auto in = Lines::start();
     std::string line;
     bool eof_seen = false;
+    uint64_t seq = 0;
 
     auto elapsed_ms_since = [](std::chrono::steady_clock::time_point tp) -> double {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
@@ -371,38 +311,55 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         auto& st = slots[static_cast<size_t>(slot)];
         if (!st.active) return;
         engine.batch_cancel(slot);
+        in->over(st.seq);
         std::printf("BDONE %d %d %s %.1f\n", slot, st.generated, reason, elapsed_ms_since(st.start_tp));
         std::fflush(stdout);
         st = ServeBatchSlot{};
     };
 
+    auto end_told_slots = [&]() {
+        for (int s = 0; s < n_slots; ++s) {
+            if (slots[static_cast<size_t>(s)].active && in->ended(slots[static_cast<size_t>(s)].seq)) {
+                cancel_slot(s, "cancel");
+            }
+        }
+    };
+
+    // One decode step of the running slots.
+    auto window = [&]() -> bool {
+        std::vector<BatchSlotStep> steps;
+        const bool stepped = engine.batch_step(steps);
+        for (const auto& step : steps) {
+            if (step.slot < 0 || step.slot >= n_slots) continue;
+            auto& st = slots[static_cast<size_t>(step.slot)];
+            std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
+            st.generated = (step.generated > 0) ? step.generated : (st.generated + 1);
+            const bool is_eos = !st.ignore_eos &&
+                                (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
+            if (step.finished || is_eos) {
+                const char* reason = is_eos ? "stop"
+                                   : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
+                if (!step.finished && is_eos) {
+                    engine.batch_cancel(step.slot);
+                }
+                const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(st.start_tp);
+                std::printf("BDONE %d %d %s %.1f\n", step.slot, st.generated, reason, dms);
+                in->over(st.seq);
+                st = ServeBatchSlot{};
+            }
+        }
+        if (!steps.empty()) std::fflush(stdout);
+        return stepped;
+    };
+
     while (true) {
+        end_told_slots();
         const bool batch_busy = (engine.batch_active_count() > 0);
         bool have_line = false;
         if (batch_busy) {
-            have_line = in->try_next(line, eof_seen);
+            have_line = in->try_next(line, seq, eof_seen);
             if (!have_line) {
-                std::vector<BatchSlotStep> steps;
-                const bool stepped = engine.batch_step(steps);
-                for (const auto& step : steps) {
-                    if (step.slot < 0 || step.slot >= n_slots) continue;
-                    auto& st = slots[static_cast<size_t>(step.slot)];
-                    std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
-                    st.generated = (step.generated > 0) ? step.generated : (st.generated + 1);
-                    const bool is_eos = !st.ignore_eos &&
-                                        (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
-                    if (step.finished || is_eos) {
-                        const char* reason = is_eos ? "stop"
-                                           : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
-                        if (!step.finished && is_eos) {
-                            engine.batch_cancel(step.slot);
-                        }
-                        const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(st.start_tp);
-                        std::printf("BDONE %d %d %s %.1f\n", step.slot, st.generated, reason, dms);
-                        st = ServeBatchSlot{};
-                    }
-                }
-                if (!steps.empty()) std::fflush(stdout);
+                const bool stepped = window();
                 if (!stepped && engine.batch_active_count() == 0 && eof_seen) return 0;
                 if (!stepped) {
                     // Safety exit if engine cannot advance while EOF was already received.
@@ -414,7 +371,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 continue;
             }
         } else {
-            if (!in->next(line)) return 0;
+            if (!in->next(line, seq)) return 0;
         }
 
         if (line.empty()) continue;
@@ -424,26 +381,22 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             }
             return 0;
         }
-        if (line == "STOP") {
-            for (int s = 0; s < n_slots; ++s) {
-                if (slots[static_cast<size_t>(s)].active) cancel_slot(s, "cancel");
+        // The id goes out before anything else of the request, refusals too (#11028).
+        const long long rid = Lines::request_id(line);
+        const bool is_request = line.rfind("GEN ", 0) == 0 || line.rfind("BGEN ", 0) == 0;
+        struct Over {
+            Lines* in;
+            uint64_t seq;
+            ~Over() { if (in) in->over(seq); }
+        } over{is_request ? in.get() : nullptr, seq};
+        if (rid >= 0 && is_request) {
+            int s = -1;
+            if (std::sscanf(line.c_str(), "BGEN %d", &s) == 1 && s >= 0 && s < n_slots &&
+                slots[static_cast<size_t>(s)].active) {
+                cancel_slot(s, "cancel");
             }
-            continue;
-        }
-        if (is_byield_command(line)) {
-            // Silently consume BYIELD without emitting ERR (matching strata-engine / inkling2 when not yielding, #11186).
-            continue;
-        }
-        if (line.rfind("BSTOP ", 0) == 0) {
-            int slot = -1;
-            std::string berr;
-            if (!parse_bstop_command(line, slot, berr) || slot >= n_slots) {
-                std::printf("ERR BSTOP requires valid <slot>\n");
-                std::fflush(stdout);
-                continue;
-            }
-            cancel_slot(slot, "cancel");
-            continue;
+            std::printf("RID %lld %d\n", rid, s);
+            std::fflush(stdout);
         }
         if (line.rfind("BGEN ", 0) == 0) {
             BgenCommand bg;
@@ -478,36 +431,39 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 double prompt_ms = 0.0;
                 int reused = 0;
                 std::string berr;
-                // E7: Interleave 1 active-decode batch_step tick between prefill chunks so live
-                // streaming slots never stall for the entire incoming prompt prefill (~27ms vs ~215ms).
-                auto on_chunk_interleave = [&](int /*done*/, int /*total*/) {
-                    if (engine.batch_active_count() <= 0) return;
-                    std::vector<BatchSlotStep> isteps;
-                    if (engine.batch_step(isteps) && !isteps.empty()) {
-                        for (const auto& step : isteps) {
-                            if (step.slot < 0 || step.slot >= n_slots) continue;
-                            auto& ast = slots[static_cast<size_t>(step.slot)];
-                            std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
-                            ast.generated = (step.generated > 0) ? step.generated : (ast.generated + 1);
-                            const bool is_eos_i = !ast.ignore_eos &&
-                                                  (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
-                            if (step.finished || is_eos_i) {
-                                const char* reason = is_eos_i ? "stop"
-                                                   : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
-                                if (!step.finished && is_eos_i) {
-                                    engine.batch_cancel(step.slot);
-                                }
-                                const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(ast.start_tp);
-                                std::printf("BDONE %d %d %s %.1f\n", step.slot, ast.generated, reason, dms);
-                                ast = ServeBatchSlot{};
-                            }
-                        }
-                        std::fflush(stdout);
-                    }
+                const auto t_read = std::chrono::steady_clock::now();
+                engine.read_hook = ReadHook{};
+                int last_done = 0;
+                // Between two chunks of the read: active-decode steps of running slots (E7/#11809), then control lines (#11028).
+                auto on_chunk = [&](int read, int total) {
+                    const double ms = elapsed_ms_since(t_read);
+                    emit_pp(read, total, ms, ms > 0.0 ? read * 1000.0 / ms : 0.0);
+                    std::fflush(stdout);
+                    end_told_slots();
+                    const int ticks = (read - last_done > 256) ? 2 : 1;
+                    last_done = read;
+                    for (int t = 0; t < ticks && engine.batch_active_count() > 0; ++t) window();
+                    if (in->ended(seq) || in->superseded(seq)) engine.read_hook.want = 's';
+                    else if (n_slots > 1 && in->yield_slot(seq) == bg.slot) engine.read_hook.want = 'y';
                 };
+#if !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_SYCL) && !defined(__APPLE__)
                 const bool admitted = engine.batch_admit(
                     bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
-                    first_tok, done, prompt_ms, reused, berr, on_chunk_interleave);
+                    first_tok, done, prompt_ms, reused, berr, on_chunk, r.cache_prompt);
+#else
+                const bool admitted = engine.batch_admit(
+                    bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
+                    first_tok, done, prompt_ms, reused, berr, on_chunk);
+#endif
+                const ReadHook read = engine.read_hook;
+                engine.read_hook = ReadHook{};
+                if (!admitted && read.ended) {
+                    if (read.ended == 'y') std::printf("YIELDED %d %d\n", bg.slot, read.read);
+                    emit_done8(0, r.ids.size(), elapsed_ms_since(t_read), 0.0, "cancel", 0, 0, reused);
+                    std::printf("BADM %d 0\n", bg.slot);
+                    std::fflush(stdout);
+                    continue;
+                }
                 if (!admitted) {
                     const std::string msg = berr.empty() ? "slot rejected" : berr;
                     std::fprintf(stderr, "[glimmer] BGEN slot %d rejected: %s\n", bg.slot, msg.c_str());
@@ -525,6 +481,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     std::printf("RESUME %d\n", reused);
                 }
                 std::printf("T %d\n", static_cast<int>(first_tok));
+#if !defined(STRATA_GLIMMER_SYCL) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL)
+                if (r.smp.logprobs_k >= 0) {
+                    const std::string& lp = engine.last_lp_line();
+                    if (!lp.empty()) std::printf("%s\n", lp.c_str());
+                }
+#endif
                 emit_done8(1, r.ids.size(), prompt_ms, 0.0, finish_str, 0, 0, reused);
                 if (finished_now) {
                     std::printf("BADM %d 0\n", bg.slot);
@@ -535,6 +497,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     st.ignore_eos = r.ignore_eos;
                     st.max_new = r.max_new;
                     st.generated = 1;
+                    st.seq = seq;
+                    over.in = nullptr;
                     st.start_tp = std::chrono::steady_clock::now();
                     std::printf("BADM %d 1\n", bg.slot);
                 }
@@ -691,13 +655,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         long long produced = 0;
         bool hit_eos = false;
         auto control = [&]() -> bool {
-            std::string ctl;
-            bool stop = false;
-            while (in->poll_control(ctl)) {
-                stop = true;
-            }
-            if (stop) cancelled = true;
-            return stop;
+            if (in->ended(seq) || in->superseded(seq)) cancelled = true;
+            return cancelled;
         };
 
         const auto t_req_start = std::chrono::steady_clock::now();
@@ -996,6 +955,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 }
                 for (int32_t id : delta) {
                     std::printf("T %d\n", static_cast<int>(id));
+#if !defined(STRATA_GLIMMER_SYCL) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL)
+                    if (r.smp.logprobs_k >= 0 && delta.size() == 1u) {
+                        const std::string& lp = engine.last_lp_line();
+                        if (!lp.empty()) std::printf("%s\n", lp.c_str());
+                    }
+#endif
                     ++produced;
                     if (!r.ignore_eos && (id == cfg.eos_id || id == cfg.eot_id)) {
                         hit_eos = true;
@@ -1015,8 +980,13 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                          ? static_cast<int>(reported_prompt_tokens)
                                          : (prior_pp_done + total);
                 emit_pp_line(prior_pp_done + done, pp_total, eff_cached);
-                return !control();
+                if (control()) return false;
+                const int to = in->yield_slot(seq);
+                if (to < 0 || to >= n_slots || n_slots < 2 || done >= total || !r.images.empty()) return true;
+                engine.read_hook.park_slot = to;
+                return false;
             };
+            engine.read_hook = ReadHook{};
 #if !defined(STRATA_GLIMMER_SYCL)
             if (cache_prefix_ptr != nullptr) {
                 engine.generate_with_prefix_cache(
@@ -1035,6 +1005,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 r.images.empty() && r.cache_prompt, stats, on_delta_cb, gen_pos0,
                 on_prefill_cb, pen_prompt_ptr);
 #endif
+            const ReadHook read = engine.read_hook;
+            engine.read_hook = ReadHook{};
+            if (read.park_slot >= 0 && !cancelled) {
+                std::printf("YIELDED %d %d\n", read.park_slot, read.read);
+                cancelled = true;
+            }
 
             if (!cancelled) img_inv_guard.disarm();
 
@@ -1554,10 +1530,10 @@ void print_usage() {
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
               << "                 [--gpus 1|2] [--tp auto|0|1] [--capacity|--ctx N] [--split-layer N]\n"
-              << "                 [--slot-cache-mib N]\n"
+              << "                 [--slot-cache-mib N] [--vram-reserve-mib N]\n"
               << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
-              << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
+              << "                 [--parallel|--batch N] [--prefill-chunk N] [--engine-builder]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
@@ -1575,6 +1551,7 @@ int main(int argc, char** argv) {
     try {
         bool serve_line_proto = false;
         bool serve_stdio = false;
+        bool engine_builder = false;
         bool info_mode = false;
         bool info_kv = false;
         std::string info_path;
@@ -1668,6 +1645,20 @@ int main(int argc, char** argv) {
                     return 2;
                 }
                 opts.slot_cache_mib = iv;
+            } else if (a == "--vram-reserve-mib" && i + 1 < argc) {
+                int iv = 0;
+                if (!parse_strict_int(argv[++i], iv) || iv < 0 || iv > 131072) {
+                    std::cerr << "Invalid --vram-reserve-mib value (expected 0..131072)\n";
+                    return 2;
+                }
+                opts.vram_reserve_mib = iv;
+            } else if (a == "--vram-reserve" && i + 1 < argc) {
+                const double gib = std::stod(argv[++i]);
+                if (!std::isfinite(gib) || gib < 0.0 || gib > 128.0) {
+                    std::cerr << "Invalid --vram-reserve value (expected 0..128 GiB)\n";
+                    return 2;
+                }
+                opts.vram_reserve_mib = static_cast<int>(std::llround(gib * 1024.0));
             } else if (a == "--tp" && i + 1 < argc) {
                 const std::string v = argv[++i];
                 if (!parse_tri_mode(v, opts.tp_mode)) {
@@ -1784,6 +1775,8 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--serve") {
                 serve_line_proto = true;
+            } else if (a == "--engine-builder") {
+                engine_builder = true;
             } else if (a == "--serve-stdio") {
                 serve_stdio = true;
             } else if (a == "--help" || a == "-h") {
@@ -1812,6 +1805,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[glimmer] ignoring unknown argument in --serve mode: %s\n", ua.c_str());
         }
 
+        if (engine_builder && (!serve_line_proto || !jobs_path.empty() || bench_batch > 0)) {
+            std::cerr << "--engine-builder requires --serve\n";
+            return 2;
+        }
         if (opts.target_gguf.empty()) {
             print_usage();
             return 2;
@@ -1852,7 +1849,28 @@ int main(int argc, char** argv) {
         }
 
         if (serve_line_proto) {
-            return run_serve_line_proto(engine, opts.max_context, opts.gpus);
+#if defined(STRATA_GLIMMER_METAL)
+            constexpr auto backend = GlimmerBackend::metal;
+#elif defined(STRATA_GLIMMER_SYCL)
+            constexpr auto backend = GlimmerBackend::sycl;
+#elif defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+            constexpr auto backend = GlimmerBackend::hip;
+#else
+            constexpr auto backend = GlimmerBackend::cuda;
+#endif
+            int slots = std::max(1, engine.batch_slots());
+            if (engine_builder) {
+                const auto plan = serve_schedule(backend, opts.parallel_slots, engine.batch_slots(), opts.gpus,
+                                                 engine.runtime_info().paged_batch_active,
+                                                 engine.has_mmproj(), !opts.mmproj_path.empty());
+                if (!plan) {
+                    std::cerr << "glimmer: EngineBuilder: " << plan.error << "\n";
+                    return 2;
+                }
+                slots = plan.sequences;
+                std::fprintf(stderr, "[glimmer] EngineBuilder: %d slots, %d decode rows\n", slots, plan.decode_rows);
+            }
+            return run_serve_line_proto(engine, opts.max_context, opts.gpus, slots, backend);
         }
 
         if (serve_stdio) {

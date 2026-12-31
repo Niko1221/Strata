@@ -245,6 +245,8 @@ struct GlimmerRuntimeFlags {
     static constexpr int kMaxV70Blocks = 4096;
     static constexpr int kDefaultTiles70Warps = 8;
     static constexpr int kMaxNcDeqMib = 16384;
+    static constexpr int kMinVramReserveMib = 64;
+    static constexpr int kMaxVramReserveMib = 131072;
     static constexpr double kMinVramGibCap = 4.0;
 
     // ---- v0.2.38 glimmer_engine.cu flags ----
@@ -263,6 +265,7 @@ struct GlimmerRuntimeFlags {
     int tc16_bm_mode = 0;                     // GLIMMER_TC16_BM (0=auto, 16/32/64)
     int kv_resident_override = -1;            // GLIMMER_KV_RESIDENT (-1=auto, 0..13)
     double vram_gib_cap = 0.0;                // GLIMMER_VRAM_GIB (0=disabled, else >= 4.0)
+    int vram_reserve_mib = 0;                 // GLIMMER_VRAM_RESERVE_MIB (0=auto, else 64..131072 MiB; #11621)
     int kv_flash_fp32_override = -1;          // GLIMMER_KV_FLASH_FP32 (-1=auto, 0=off, 1=on)
     int sm61_dp4a_override = -1;              // GLIMMER_SM61_DP4A (-1=auto, 0=off, 1=on)
     int prefill_chunk = 0;                    // GLIMMER_PREFILL_CHUNK (0=auto, else 64..8192)
@@ -331,6 +334,11 @@ struct GlimmerRuntimeFlags {
         if (!(vram_gib_cap >= kMinVramGibCap)) {
             vram_gib_cap = 0.0;
         }
+        if (vram_reserve_mib < kMinVramReserveMib) {
+            vram_reserve_mib = 0;
+        } else if (vram_reserve_mib > kMaxVramReserveMib) {
+            vram_reserve_mib = kMaxVramReserveMib;
+        }
         if (kv_flash_fp32_override < -1 || kv_flash_fp32_override > 1) {
             kv_flash_fp32_override = -1;
         }
@@ -394,6 +402,8 @@ struct GlimmerRuntimeFlags {
         }
 
         f.vram_gib_cap = parse_env_double(lookup("GLIMMER_VRAM_GIB"), kMinVramGibCap, 0.0);
+        f.vram_reserve_mib = parse_env_int(lookup("GLIMMER_VRAM_RESERVE_MIB"),
+                                           kMinVramReserveMib, kMaxVramReserveMib, 0);
         f.kv_flash_fp32_override = parse_env_tristate(lookup("GLIMMER_KV_FLASH_FP32"));
         f.sm61_dp4a_override = parse_env_tristate(lookup("GLIMMER_SM61_DP4A"));
         f.prefill_chunk = parse_env_int_clamped(lookup("GLIMMER_PREFILL_CHUNK"),

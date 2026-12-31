@@ -20,6 +20,8 @@ struct SampleOptions {
     float penalty_freq = 0.0f;
     float penalty_present = 0.0f;
     int penalty_last_n = 0;
+    int logprobs_k = -1;
+    std::vector<int32_t> allowed_token_ids;
     bool penalties_active() const {
         return penalty_last_n != 0 &&
                (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
@@ -89,6 +91,7 @@ struct GlimmerEngineOptions {
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
     int slot_cache_mib = 0;                 // Host-RAM conversation slot KV cache budget in MiB (0 = off; #11341/#11286)
     int tp_mode = -1;                       // Dual-GPU mode: -1 = auto, 0 = layer-split, 1 = 2-GPU tensor parallel
+    int vram_reserve_mib = 0;               // 0 = auto safety reserve, >0 = user VRAM work-reserve floor in MiB (#12760)
 };
 
 struct BatchSlotStep {
@@ -118,14 +121,27 @@ struct EngineRuntimeInfo {
     bool tp_active = false;
     bool kv_headmajor_fp16 = false;
     int slot_cache_mib = 0;
+    uint64_t vram_reserve_bytes = 0;
     uint64_t kv_tier2_ssd_bytes = 0;
     std::string kv_spill_dir;
     size_t vram_bytes[2] = {0, 0};
     size_t host_ffn_bytes = 0;
 };
 
+// How a prompt read can end before its prompt does (#11028). `on_prefill_chunk` of batch_admit may set `want`:
+// 's' ends the read, 'y' parks what is read in the slot for a later admission to go on from. For a solo read,
+// returning false from on_prefill with `park_slot` set parks it in that slot. `ended` / `read` say what happened.
+struct ReadHook {
+    char want = 0;
+    int park_slot = -1;
+    char ended = 0;
+    int read = 0;
+};
+
 class GlimmerEngine {
 public:
+    ReadHook read_hook;
+
     explicit GlimmerEngine(const GlimmerEngineOptions& options);
 
     // Backward-compatible constructor forwarding to GlimmerEngineOptions
@@ -163,6 +179,10 @@ public:
 
     // Invalidate cached prompt prefix.
     void invalidate_cache();
+
+#if !defined(STRATA_GLIMMER_SYCL) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL)
+    const std::string& last_lp_line() const;
+#endif
 
 #if !defined(STRATA_GLIMMER_SYCL)
     // Match longest cached prefix against expanded text/multimodal token IDs (read-only query).
@@ -213,12 +233,19 @@ public:
     // ---- Multi-request C1..C64 continuous batching API (Shared Paged CoW KV + Bucketed CUDA Graphs) ----
     // Admit and prefill a request into `slot` (0 <= slot < batch_slots()). Emits first token in out_first_token.
     // Returns true if admitted (slot becomes active if max_tokens > 1 and first token != stop).
-    // Optional `on_prefill_chunk` runs between prefill chunks when other slots are actively decoding (E7).
+    // Optional `on_prefill_chunk` runs between prefill chunks (E7: the other slots' decode step); it may end the read through `read_hook`.
     bool batch_admit(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
                      const SampleOptions& opts, int32_t& out_first_token,
                      bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
                      std::string& out_err,
                      const std::function<void(int done, int total)>& on_prefill_chunk = nullptr);
+
+#if !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_SYCL) && !defined(__APPLE__)
+    bool batch_admit(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
+                     const SampleOptions& opts, int32_t& out_first_token, bool& out_done, double& out_prompt_ms,
+                     int& out_reused_tokens, std::string& out_err,
+                     const std::function<void(int done, int total)>& on_prefill_chunk, bool reuse_prefix);
+#endif
 
     // Run ONE single-stream batched decode step across all currently active slots (1..64) using bucketed CUDA Graphs.
     // Appends emitted token / finish status per active slot into out_steps.
