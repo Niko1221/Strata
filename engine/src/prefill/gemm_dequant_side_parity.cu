@@ -44,7 +44,9 @@ uint16_t sane_half(std::mt19937& rng) {
 struct Weight { int type, bytes_per_block; int at[2]; int64_t N, K; void* dev = nullptr; };
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool q8 = argc == 2 && std::strcmp(argv[1], "--q8") == 0;
+    if (argc != 1 && !q8) return 2;
     setvbuf(stdout, nullptr, _IONBF, 0);
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) { std::printf("no CUDA device (skipped)\n"); return 77; }
@@ -63,9 +65,15 @@ int main() {
         {14, 210, {208, -1}, 3072, 2560}, {12, 144, {0, 2}, 2560, 4096}, {13, 176, {0, 2}, 2560, 2560},
         {12, 144, {0, 2}, 512, 2560},    {14, 210, {208, -1}, 12288, 2560},
     };
+    if (q8) {
+        // Alternate short calls, a larger Q8_0 call and a different format on both scratches.
+        ws = {{8, 34, {0, -1}, 2048, 512},  {8, 34, {0, -1}, 512, 2048},
+              {12, 144, {0, 2}, 512, 2048}, {8, 34, {0, -1}, 4096, 2048},
+              {8, 34, {0, -1}, 2048, 4096}};
+    }
     std::mt19937 rng(20261026u);
     for (Weight& w : ws) {
-        const size_t blocks = (size_t) (w.N * w.K / 256), bytes = blocks * (size_t) w.bytes_per_block;
+        const size_t blocks = (size_t) (w.N * w.K / (w.type == 8 ? 32 : 256)), bytes = blocks * (size_t) w.bytes_per_block;
         std::vector<uint8_t> h(bytes);
         for (auto& b : h) b = (uint8_t) (rng() & 0xff);
         for (size_t k = 0; k < blocks; ++k)
@@ -86,6 +94,10 @@ int main() {
     cudaMemset(busy, 0, (size_t) busy_n * 4);
     if (!ok(cudaStreamSynchronize(st), "fill")) return 1;
 
+    auto rows = [&](size_t i) -> int64_t {
+        static const int sizes[] = {1, 257, 128, 256, 32};
+        return q8 ? sizes[i] : T;
+    };
     int bad = 0;
     for (int busy_iters : {0, 20000}) {
         for (int side = 0; side < 2; ++side) {
@@ -95,7 +107,7 @@ int main() {
             for (int round = 0; round < 3; ++round)   // the scratch parity of the second round differs from the first
                 for (size_t i = 0; i < ws.size(); ++i) {
                     if (busy_iters) spin<<<(unsigned) ((busy_n + 255) / 256), 256, 0, st>>>(busy, busy_n, busy_iters);
-                    gemm.native(X, ws[i].type, ws[i].dev, Y[side] + (size_t) i * T * max_n, T, ws[i].N, ws[i].K, max_n, 0.0f);
+                    gemm.native(X, ws[i].type, ws[i].dev, Y[side] + (size_t) i * T * max_n, rows(i), ws[i].N, ws[i].K, max_n, 0.0f);
                 }
             if (!ok(cudaStreamSynchronize(st), "run") || !ok(cudaDeviceSynchronize(), "device")) return 1;
         }
@@ -103,9 +115,9 @@ int main() {
         cudaMemcpy(a.data(), Y[0], a.size(), cudaMemcpyDeviceToHost);
         cudaMemcpy(b.data(), Y[1], b.size(), cudaMemcpyDeviceToHost);
         for (size_t i = 0; i < ws.size(); ++i) {
-            // the written part of the output: T rows of N floats at stride max_n
+            // The written rows of N floats at stride max_n.
             long long diff = 0;
-            for (int64_t r = 0; r < T; ++r)
+            for (int64_t r = 0; r < rows(i); ++r)
                 if (std::memcmp(&a[((size_t) i * T * max_n + (size_t) r * max_n) * 4], &b[((size_t) i * T * max_n + (size_t) r * max_n) * 4],
                                 (size_t) ws[i].N * 4) != 0)
                     ++diff;

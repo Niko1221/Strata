@@ -10095,7 +10095,7 @@
    "last_date": "2026-12-21",
    "status": "opt-in",
    "owner": "prefill",
-   "note": "[reviewed] Side-stream dequant option from PR 3779; falls back safely; no retire verdict. [phaseA-tests/gh027/gates/3779-sm80-checklist.md:12]",
+   "note": "Mode 1 overlaps dequantization with compute (#3779). Mode 2 keeps the two buffers and queues selected Q8_0 projections of up to 256 rows on the compute stream on 66-SM Ada with Q4 Lite on Windows. Other projections keep the side stream.",
    "retire_after": "",
    "retired_in": ""
   },

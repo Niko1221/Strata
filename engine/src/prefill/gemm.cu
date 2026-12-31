@@ -6,6 +6,10 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
+#if defined(_WIN32) && defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#include "strata/core/dispatch_stats.hpp"
+#include "strata/core/per_device_flag.hpp"
+#endif
 #include "strata/core/r9700_q4_pf.hpp"
 #if defined(STRATA_HALO_Q4_BUILD)
 #include "strata/core/halo_q4.hpp"
@@ -1105,14 +1109,38 @@ const uint16_t* Gemm::unpad_x(const uint16_t* X, int64_t T, int64_t K, int64_t l
     return unpadded_x_;
 }
 
-bool gemm_dequant_side() {
+static int dequant_side_mode() {
 #if defined(__HIPCC__)
-    return false;
+    return 0;
 #else
-    static const bool on = [] { const char* v = std::getenv("STRATA_DEQUANT_SIDE"); return v && v[0] == '1'; }();
-    return on;
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_DEQUANT_SIDE");
+#if defined(_WIN32) && defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP)
+        if (v && v[0] == '2' && v[1] == 0) return 2;
+#endif
+        return v && v[0] == '1' ? 1 : 0;
+    }();
+    return mode;
 #endif
 }
+
+bool gemm_dequant_side() { return dequant_side_mode() != 0; }
+
+#if defined(_WIN32) && defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+static bool q8_on_compute_stream(int64_t T, int64_t N, int64_t K) {
+    if (dequant_side_mode() != 2 || T < 1 || T > 256) return false;
+    if (!((K == 2048 && (N == 512 || N == 4096 || N == 8192)) ||
+          (N == 2048 && (K == 512 || K == 4096)))) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static strata::core::PerDeviceFlag<> supported;
+    return supported.get(dev, [](int d) {
+        cudaDeviceProp p{};
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess && p.major == 8 && p.minor == 9 &&
+               p.multiProcessorCount == 66;
+    });
+}
+#endif
 
 Gemm::~Gemm() {
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
@@ -2976,11 +3004,21 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         // the serial form had it - the same kernels, the same bits - and the dequant runs while the kernels queued
         // ahead of this GEMM do.
         uint16_t* const s = side_cur_ == 0 ? scratch_ : side_scratch_;
-        void* const ss = side_stream_override_ != nullptr ? side_stream_override_ : side_stream_;
+        bool on_compute = false;
+#if defined(_WIN32) && defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        on_compute = !side_stream_override_ && ggml_type == 8 && q8_on_compute_stream(T, N, K);
+        if (on_compute) strata::dispatch::Stats::get().note("q8_compute_dequant");
+#endif
+        // Keep the free event across stream changes. A dequant queued on the GEMM's own
+        // stream already precedes its consumer, so the ready event pair can be omitted.
+        void* const side = side_stream_override_ != nullptr ? side_stream_override_ : side_stream_;
+        void* const ss = on_compute ? stream_ : side;
         (void) cudaStreamWaitEvent((cudaStream_t) ss, (cudaEvent_t) side_free_[side_cur_], 0);
         strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, s, ss);
-        (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) ss);
-        (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[side_cur_], 0);
+        if (!on_compute) {
+            (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) ss);
+            (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[side_cur_], 0);
+        }
         f16_impl(X, s, Y, T, N, K, ldy, beta, true);
         (void) cudaEventRecord((cudaEvent_t) side_free_[side_cur_], (cudaStream_t) stream_);
         side_cur_ ^= 1;
