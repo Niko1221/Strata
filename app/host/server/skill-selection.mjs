@@ -53,14 +53,23 @@ function matchesSkillSemantically(skill, msgInfo) {
   return overlap >= 3 || (hasIntentMatch && overlap >= 2);
 }
 
+/** The phrase as words of its own: "commit" is not in "committee". Only a letter or digit at an edge of the phrase needs a border (scripts without spaces have none). */
+function hasPhrase(text, phrase) {
+  const edge = c => /[a-z0-9]/.test(c ?? '');
+  for (let at = text.indexOf(phrase); at >= 0; at = text.indexOf(phrase, at + 1)) {
+    if (!(edge(phrase[0]) && edge(text[at - 1])) && !(edge(phrase.at(-1)) && edge(text[at + phrase.length]) && !/^e?s(?![a-z0-9])/.test(text.slice(at + phrase.length)))) return true;
+  }
+  return false;
+}
+
 /** Match enabled instructions within their saved workspace scope (exact trigger substring first, then deterministic semantic+lexical overlap). */
 export function selectSkills(skills, message, workspaceId) {
   const text = String(message ?? '').toLowerCase();
   const msgInfo = contentFeatures(text);
   return skills.filter(skill => {
-    if (!skill.enabled || (skill.onlyIn && skill.onlyIn !== workspaceId)) return false;
+    if (!skill.enabled || skill.manualOnly || (skill.onlyIn && skill.onlyIn !== workspaceId)) return false;
     if (typeof skill.body !== 'string' || !skill.body.trim()) return false;
-    const exactTrigger = skill.triggers?.some(trigger => trigger && text.includes(String(trigger).toLowerCase()));
+    const exactTrigger = skill.triggers?.some(trigger => trigger && hasPhrase(text, String(trigger).toLowerCase()));
     if (exactTrigger) return true;
     return matchesSkillSemantically(skill, msgInfo);
   });

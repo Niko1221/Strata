@@ -1,6 +1,7 @@
 import './helpers/isolate-profile.mjs';   // a test run never writes the owner's real Strata profile
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { readFileSync as read, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -8,6 +9,21 @@ import { createControl } from '../server/control-runtime.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
 
 const src = name => read(new URL(`../${name}`, import.meta.url), 'utf8');
+
+// A packaged load obtains its GPU report from Control's status tool.
+function spawnStatusClient(_command, [script]) {
+  assert.ok(script.endsWith('strata_mcp.py'));
+  const client = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill() {} });
+  const hardware = { ram_gb: 128, engine_vendor: 'nvidia', gpus: [{ index: 0, vendor: 'nvidia', name: 'RTX 4090', vram_gb: 24, usable: true }] };
+  client.stdin = { write(line) {
+    const { id, method } = JSON.parse(line);
+    if (id == null) return;
+    const result = method === 'initialize' ? { protocolVersion: '2024-11-05' }
+      : method === 'tools/list' ? { tools: [{ name: 'strata_status' }] } : { structuredContent: { hardware } };
+    queueMicrotask(() => client.stdout.emit('data', JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n'));
+  } };
+  return client;
+}
 
 /** A packaged host with one installed model and a fake Control whose `update` plays the events of `strata update --stop-model --output jsonl`. */
 function fixture({ updateScript } = {}) {
@@ -39,7 +55,7 @@ function fixture({ updateScript } = {}) {
     },
     async rollbackEngine() { return { ok: true }; },
   };
-  const native = createNativeControl({ control, directory: data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+  const native = createNativeControl({ control, directory: data, spawnProcess: spawnStatusClient, fetcher: async () => Response.json({}), requests: () => [] });
   return { native, calls, control, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 const finish = async (native, id) => { for (let i = 0; i < 400; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
@@ -174,7 +190,7 @@ test('with no model loaded the update behaves as before: no stop flag, no offer'
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('the dialog: warns naming the model, progress in plain words, the offer, the old-engine offer, and only Settings > About and the Models screen mount it', () => {
+test('the dialog: warns naming the model, progress in plain words, the offer, the old-engine offer, and only Models mounts it for recovery', () => {
   const dialog = src('src/components/EngineUpdateDialog.tsx');
   assert.match(dialog, /args: \{ stopModel: true \}/);
   assert.match(dialog, /kind: 'restart-models'/);
@@ -185,8 +201,7 @@ test('the dialog: warns naming the model, progress in plain words, the offer, th
   assert.doesNotMatch(dialog, /fetch\(|api\.get|XMLHttpRequest/, 'no network from the dialog');
   const code = dialog.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
   assert.doesNotMatch(code, /exit code|--stop-model|jsonl/i, 'no flags or codes in the words');
-  assert.match(src('src/components/SettingsUpdates.tsx'), /<EngineUpdateDialog open=\{confirm === 'update-engine' && withModel\}/);
-  assert.match(src('src/components/SettingsUpdates.tsx'), /<Dialog open=\{!!confirm && !\(confirm === 'update-engine' && withModel\)\}/, 'with no model loaded the older dialog is the one shown');
+  assert.doesNotMatch(src('src/components/SettingsUpdates.tsx'), /<EngineUpdateDialog/);
   assert.equal((src('src/components/NativeModels.tsx').match(/<EngineUpdateDialog /g) ?? []).length, 1);
   assert.match(src('server/index.mjs'), /\/api\/native\/engine-restart\/dismiss/);
 });
@@ -199,14 +214,15 @@ test('the notice for a newer engine stays an ordinary quiet card: no toast, no b
 
 test('offline, the update says nothing by itself: the dialog opens only from a button and shows only what the host reports', () => {
   const settings = src('src/components/SettingsUpdates.tsx');
-  assert.match(settings, /onClick=\{\(\) => \{ setConfirmError\(''\); setConfirm\(name === 'Strata' \? 'update-strata' : 'update-engine'\); \}\}/,'the button opens the confirmation; nothing opens it on a timer or on a failed check');
+  assert.match(settings, /onClick=\{\(\) => name === 'Strata' \? openUpdateReview\(\) : navigate\('models', undefined, \{view: *'engines'/);
 });
 
 test('all supported languages carry the dialog\'s words with the same slots', () => {
   const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
   const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(src(`src/locales/upd-${l}.json`))]));
   const keys = Object.keys(catalogs.en);
-  assert.equal(keys.length, 22);          // upd20-upd22: the move to the faster engine
+  // upd01–22 cover engine updates, upd23–63 cover Storage and About.
+  for (let n = 1; n <= 63; n++) assert.ok(keys.includes(`upd${String(n).padStart(2, '0')}`));
   for (const l of langs) {
     assert.deepEqual(Object.keys(catalogs[l]), keys, l);
     for (const k of keys) {
@@ -215,8 +231,7 @@ test('all supported languages carry the dialog\'s words with the same slots', ()
       if (l !== 'en') assert.notEqual(catalogs[l][k], catalogs.en[k], `${l} ${k} is translated`);
     }
   }
-  // English is in the main catalog (src/lib/i18n.ts); each other language is one file (src/lib/catalog-<lang>.ts) that the app fetches when the language is used.
-  const i18n = src('src/lib/i18n.ts');
-  assert.match(i18n, /\.\.\.upd_en\b/);
-  for (const l of langs.filter(x => x !== 'en')) assert.match(src(`src/lib/catalog-${l}.ts`), new RegExp(`from '\\.\\./locales/upd-${l}\\.json'`));
+  // The English reverse index and each translation are lazy language chunks.
+  assert.match(src('src/lib/i18n.ts'), /import\('\.\/catalog-en'\)/);
+  for (const l of langs) assert.match(src(`src/lib/catalog-${l}.ts`), new RegExp(`from '\\.\\./locales/upd-${l}\\.json'`));
 });

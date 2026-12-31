@@ -112,7 +112,7 @@ test('a refused write (permission) is reported as such and changes nothing', asy
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('two windows: each saves its own chats and neither removes the other\'s; the same chat saved from an older copy keeps the displaced version', async () => {
+test('a stale window cannot displace the current transcript and its rejected changes remain recoverable after restart', async () => {
   const dir = scratch();
   try {
     const store = createChatStore({ dir });
@@ -124,13 +124,66 @@ test('two windows: each saves its own chats and neither removes the other\'s; th
     const fromA = chat('s_a', 6, 10), fromB = chat('s_a', 4, 10, { title: 'edited in B' });
     const savedA = await store.save('s_a', text(fromA), { baseRev: a1.rev });
     assert.equal(savedA.conflict, false);
-    const savedB = await store.save('s_a', text(fromB), { baseRev: a1.rev });   // B still thinks rev 1
-    assert.equal(savedB.conflict, true);
-    assert.equal(JSON.stringify((await readChat(store, 's_a')).session), text(fromB), 'the later save is the chat');
-    const kept = readdirSync(join(dir, 'chats', 'conflicts'));
-    assert.equal(kept.length, 1);
-    assert.equal(JSON.parse(readFileSync(join(dir, 'chats', 'conflicts', kept[0]), 'utf8')).session.messages.length, 6, 'window A\'s version is kept');
+    await assert.rejects(store.save('s_a', text(fromB), { baseRev: a1.rev }), { status: 409, code: 'chat-conflict' });
+    assert.deepEqual((await readChat(store, 's_a')).session, fromA);
+    const restarted = createChatStore({ dir });
+    assert.deepEqual(restarted.list().conflicts, ['s_a']);
+    const versions = await restarted.listVersions('s_a');
+    assert.equal(versions.length, 1);
+    assert.equal(versions[0].kind, 'rejected');
+    assert.equal(versions[0].rev, 1);
+    assert.equal(versions[0].messages, 4);
+    assert.deepEqual((await restarted.readVersion('s_a', versions[0].token)).session, fromB);
+    assert.equal(await restarted.readVersion('s_b', versions[0].token), null);
+    assert.equal(await restarted.readVersion('s_a', '../s_b'), null);
     assert.ok(b1.rev === 1 && (await readChat(store, 's_b')).rev === 1, 'the other chat is untouched');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('stale deletes fail, retries of confirmed saves are idempotent and a deleted ID cannot return after restart', async () => {
+  const dir = scratch();
+  try {
+    const store = createChatStore({ dir });
+    const id = 's_delete', first = text(chat(id, 2, 10)), second = text(chat(id, 4, 12));
+    await store.save(id, first, { baseRev: 0 });
+    const saved = await store.save(id, second, { baseRev: 1 });
+    assert.deepEqual(await store.save(id, second, { baseRev: 1 }), saved);
+    await assert.rejects(store.remove(id, { baseRev: 1 }), { status: 409, code: 'chat-conflict' });
+    assert.equal((await readChat(store, id)).rev, 2);
+    await store.remove(id, { baseRev: 2 });
+    const restarted = createChatStore({ dir });
+    for (const baseRev of [0, 1, 2, null]) {
+      await assert.rejects(restarted.save(id, first, { baseRev }), { status: 409, code: 'chat-deleted' });
+    }
+    assert.deepEqual((await restarted.importMany([JSON.parse(second)])).skipped, [id]);
+    assert.equal(await restarted.read(id), null);
+    assert.equal(readFileSync(join(dir, 'chats', '.deleted', id), 'utf8'), '');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('older displaced versions are read-only and kept independently of rejected drafts', async () => {
+  const dir = scratch();
+  try {
+    const store = createChatStore({ dir });
+    const id = 's_current';
+    await store.save(id, text(chat(id, 4, 10)));
+    const folder = join(dir, 'chats', 'conflicts');
+    mkdirSync(folder);
+    const prior = { v: 1, rev: 2, savedAt: '2026-02-01', session: chat(id, 6, 12) };
+    writeFileSync(join(folder, id + '.rev2.json'), JSON.stringify(prior));
+    writeFileSync(join(folder, id + '.rev3.json'), JSON.stringify({ ...prior, session: chat('s_wrong', 2, 3) }));
+    const reopened = createChatStore({ dir });
+    for (let i = 0; i < 7; i++) {
+      await assert.rejects(reopened.save(id, text(chat(id, 1, i + 1)), { baseRev: 0 }), { code: 'chat-conflict' });
+    }
+    const versions = await reopened.listVersions(id);
+    assert.equal(versions.filter(v => v.kind === 'rejected').length, 5);
+    assert.deepEqual(versions.filter(v => v.kind === 'previous').map(v => v.token), ['rev2']);
+    assert.deepEqual((await reopened.readVersion(id, 'rev2')).session, prior.session);
+    assert.equal(await reopened.readVersion(id, 'rev3'), null);
+    assert.equal(reopened.rev(id), 1);
+    await reopened.remove(id, { baseRev: 1 });
+    assert.deepEqual(readdirSync(folder), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -189,11 +242,11 @@ test('a failed index write after a chat save cannot roll its revision back at re
     assert.equal(listed.updatedAt, newer.updatedAt);
     assert.equal(listed.bytes, statSync(join(dir, 'chats', `${first.id}.json`)).size);
     assert.deepEqual((await readChat(restarted, first.id)).session, newer);
-    const saved = await restarted.save(first.id, text(first), { baseRev: 1 });
+    await assert.rejects(restarted.save(first.id, text(first), { baseRev: 1 }), { code: 'chat-conflict' });
+    assert.equal(restarted.rev(first.id), 2);
+    assert.deepEqual((await readChat(restarted, first.id)).session, newer);
+    const saved = await restarted.save(first.id, text({ ...newer, pinned: true }), { baseRev: 2 });
     assert.equal(saved.rev, 3, 'the revision is never reused after restart');
-    assert.equal(saved.conflict, true, 'the older window still displaces a newer chat');
-    const displaced = JSON.parse(readFileSync(join(dir, 'chats', 'conflicts', `${first.id}.rev2.json`), 'utf8'));
-    assert.deepEqual(displaced.session, newer, 'the newer chat is kept before the older window saves');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -281,7 +334,7 @@ test('a chat older than the index with the size it records is taken from the ind
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('#7435: durable:false checkpoints skip fsync and index.json rewrites until flush or drainChatStore', async () => {
+test('#7435: checkpoints flush the transcript but defer index.json rewrites until flush or drainChatStore', async () => {
   const dir = scratch();
   try {
     const writes = [];
@@ -297,14 +350,14 @@ test('#7435: durable:false checkpoints skip fsync and index.json rewrites until 
     await store.save('s_cp', text(chat('s_cp', 2, 20)));
     writes.length = 0;
 
-    // 10 streaming checkpoints skip sync and skip rewriting index.json.
+    // Each replacement protects the only transcript. The derived list stays deferred.
     for (let i = 3; i <= 12; i++) {
       await store.save('s_cp', text(chat('s_cp', i, 20)), { durable: false });
     }
     const indexWritesDuringCheckpoints = writes.filter(w => /index\.json\.tmp-/.test(w.path));
     const syncedCheckpoints = writes.filter(w => w.sync);
     assert.equal(indexWritesDuringCheckpoints.length, 0, 'checkpoints do not rewrite index.json');
-    assert.equal(syncedCheckpoints.length, 0, 'checkpoints do not call fsync');
+    assert.equal(syncedCheckpoints.length, 10, 'every transcript is flushed before replacing the previous one');
 
     // Draining at shutdown flushes deferred index.json durably.
     await drainChatStore(store);
@@ -313,5 +366,90 @@ test('#7435: durable:false checkpoints skip fsync and index.json rewrites until 
     assert.equal(indexWritesAfterDrain[0].sync, true);
     const idx = JSON.parse(readFileSync(join(dir, 'chats', 'index.json'), 'utf8'));
     assert.equal(idx.chats.find(c => c.id === 's_cp')?.rev, 11);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('ALL-07: rich index fields, one-time legacy index upgrade, unloaded stub guard, streaming delta side-file, and host search', async () => {
+  const dir = scratch();
+  try {
+    const resolveWorkspaceId = ws => (ws === 'C:/wsA' ? 'ws_a' : ws === 'C:/wsB' ? 'ws_b' : null);
+    const store = createChatStore({ dir, resolveWorkspaceId });
+    await store.save('s_alpha', text(chat('s_alpha', 2, 10, {
+      title: 'Alpha shader work', defaultTitle: false, archived: false, pinned: true, workspace: 'C:/wsA', lastReadAt: '2026-11-04T10:00:05.000Z',
+    })));
+    await store.save('s_beta', text(chat('s_beta', 3, 10, {
+      title: 'Beta archived notes', archived: true, archivedAt: '2026-11-05T10:00:00.000Z', pinned: false, workspace: 'C:/wsB',
+      messages: [
+        { id: 'b0', role: 'user', content: 'How do we tune kv_cache_budget?' },
+        { id: 'b1', role: 'assistant', content: 'Set the unique needle ZEBRA_QUANT_99 in config.' },
+      ],
+    })));
+
+    // 1. Rich index entries carry archived, pinned, workspace, workspaceId, defaultTitle, lastReadAt, messageCount
+    const listed = store.list().chats;
+    const alpha = listed.find(c => c.id === 's_alpha');
+    const beta = listed.find(c => c.id === 's_beta');
+    assert.deepEqual([alpha.pinned, alpha.archived, alpha.workspace, alpha.workspaceId, alpha.messageCount], [true, false, 'C:/wsA', 'ws_a', 2]);
+    assert.deepEqual([beta.pinned, beta.archived, beta.archivedAt, beta.workspaceId, beta.messageCount], [false, true, '2026-11-05T10:00:00.000Z', 'ws_b', 2]);
+
+    // 2. Unloaded / partial stub save is refused with 400 unloaded-stub and leaves existing file intact
+    await assert.rejects(
+      store.save('s_alpha', text({ id: 's_alpha', title: 'Alpha', unloaded: true, messages: [] })),
+      e => e.status === 400 && e.code === 'unloaded-stub',
+    );
+    await assert.rejects(
+      store.save('s_alpha', text({ id: 's_alpha', title: 'Alpha', partial: true, messages: [] })),
+      e => e.status === 400 && e.code === 'unloaded-stub',
+    );
+    assert.equal((await readChat(store, 's_alpha')).session.messages.length, 2, 'existing full chat preserved');
+
+    // 3. Streaming side-file checkpoint (saveMessageDelta) merges on read() and cleans up on full save() / remove()
+    const deltaRes = await store.saveMessageDelta('s_alpha', {
+      baseRev: 1,
+      message: { id: 's_alpha-m2', role: 'assistant', content: 'Partial streamed answer chunk.' },
+      updatedAt: '2026-11-04T11:00:00.000Z',
+      tokensOut: 42,
+    });
+    assert.equal(deltaRes.delta, true);
+    assert.equal(existsSync(join(dir, 'chats', 's_alpha.delta.json')), true);
+    const merged = await readChat(store, 's_alpha');
+    assert.equal(merged.session.messages.length, 3);
+    assert.equal(merged.session.messages[2].content, 'Partial streamed answer chunk.');
+    assert.equal(merged.session.tokensOut, 42);
+    // Full save cleans up the delta side-file
+    await store.save('s_alpha', text(merged.session), { baseRev: 1 });
+    assert.equal(existsSync(join(dir, 'chats', 's_alpha.delta.json')), false);
+
+    // 4. Host-side search: title matches first, content search streams files, respects includeArchived & workspaceId
+    const s1 = await store.search({ query: 'ZEBRA_QUANT_99', includeArchived: false });
+    assert.deepEqual(s1.ids, [], 'archived chat excluded by default');
+    const s2 = await store.search({ query: 'ZEBRA_QUANT_99', includeArchived: true });
+    assert.deepEqual(s2.ids, ['s_beta']);
+    assert.equal(s2.matches[0].matchedIn, 'content');
+    const s3 = await store.search({ query: 'shader', workspaceId: 'ws_a' });
+    assert.deepEqual(s3.ids, ['s_alpha']);
+    assert.equal(s3.matches[0].matchedIn, 'title');
+    const s4 = await store.search({ query: 'shader', workspaceId: 'ws_b' });
+    assert.deepEqual(s4.ids, []);
+
+    // 5. Legacy index.json missing archived/pinned/workspaceId rebuilds once from files on startup
+    const legacyIndex = {
+      v: 1,
+      chats: [
+        { id: 's_alpha', rev: 2, createdAt: alpha.createdAt, updatedAt: alpha.updatedAt, bytes: statSync(join(dir, 'chats', 's_alpha.json')).size, title: alpha.title },
+        { id: 's_beta', rev: 1, createdAt: beta.createdAt, updatedAt: beta.updatedAt, bytes: statSync(join(dir, 'chats', 's_beta.json')).size, title: beta.title },
+      ],
+    };
+    const idxPath = join(dir, 'chats', 'index.json');
+    writeFileSync(idxPath, JSON.stringify(legacyIndex));
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(idxPath, future, future);
+    const upgraded = createChatStore({ dir, resolveWorkspaceId });
+    const upBeta = upgraded.list().chats.find(c => c.id === 's_beta');
+    assert.equal(upBeta.archived, true, 'legacy index rebuilt once to populate archived');
+    assert.equal(upBeta.workspaceId, 'ws_b', 'legacy index rebuilt once to populate workspaceId');
+    await drainChatStore(upgraded);
+    const persistedIdx = JSON.parse(readFileSync(idxPath, 'utf8'));
+    assert.equal(persistedIdx.chats.find(c => c.id === 's_beta').archived, true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

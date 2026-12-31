@@ -184,6 +184,25 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 
 
+LOOP_CHAIN_WORDS = 300           # #10001: consecutive words with no sentence punctuation and no line break
+
+
+_CHAIN_BREAK = re.compile(r"[\n.!?;:()\[\]{}]")
+
+
+def reasoning_word_chain(text: str, min_words: int = LOOP_CHAIN_WORDS) -> bool:
+    """#10001: True when the trailing reasoning has at least `min_words` words with no sentence punctuation or line break."""
+    if not text:
+        return False
+    tail = text[-16384:]
+    segments = _CHAIN_BREAK.split(tail)
+    for seg in reversed(segments):
+        words = re.findall(r"[A-Za-z0-9_']+", seg)
+        if len(words) >= min_words:
+            return True
+    return False
+
+
 def reasoning_repeat_coverage(text):
     """Coverage of recent words by 12-word passages seen at least three times.
 

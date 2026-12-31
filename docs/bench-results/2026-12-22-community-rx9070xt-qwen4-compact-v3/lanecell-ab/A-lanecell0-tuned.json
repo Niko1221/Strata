@@ -1,0 +1,109 @@
+{
+ "meta": {
+  "model": "qwen4-35b-a3b-compact",
+  "url": "http://127.0.0.1:8080/v1/chat/completions",
+  "reps": 2,
+  "max_tokens": 400,
+  "chars_per_token": 4.8,
+  "started_utc": "2026-12-23T20:01:25.743803+00:00",
+  "finished_utc": "2026-12-23T20:04:21.889009+00:00",
+  "storage": "C: SATA SSD",
+  "rig": "Ryzen 7 9700X, 31.6 GB RAM, Radeon RX 9070 XT 16 GB (gfx1201), Windows 11 25H2 26200.9974",
+  "engine": "Strata q4_lite 0.1.89 (HIP, gfx1201) via llama-swap :8080",
+  "note": "A: reserve 768, share 0, LANECELL 0, hipBLASLt off, warm 0",
+  "cache_proofing": "unique 12-hex nonce prefix per request; temperature 0",
+  "timing_boundaries": "prompt_ms and predicted_ms are server-reported; wall_s is client-side request duration"
+ },
+ "summary": [
+  {
+   "target_tokens": 64010,
+   "runs_ok": 2,
+   "runs_failed": 0,
+   "actual_prompt_tokens": {
+    "median": 61976.0,
+    "min": 61802,
+    "max": 62150,
+    "n": 2
+   },
+   "reused_tokens": {
+    "median": 0.0,
+    "min": 0,
+    "max": 0,
+    "n": 2
+   },
+   "generated_tokens": {
+    "median": 32.5,
+    "min": 16,
+    "max": 49,
+    "n": 2
+   },
+   "prompt_tps": {
+    "median": 3941.0,
+    "min": 3651.6,
+    "max": 4230.4,
+    "n": 2
+   },
+   "decode_tps": {
+    "median": 123.2,
+    "min": 117.2,
+    "max": 129.3,
+    "n": 2
+   },
+   "ttft_s": {
+    "median": 15814.5,
+    "min": 14609.1,
+    "max": 17019.9,
+    "n": 2
+   },
+   "wall_s": {
+    "median": 87.1,
+    "min": 14.8,
+    "max": 159.4,
+    "n": 2
+   },
+   "failures": []
+  }
+ ],
+ "records": [
+  {
+   "http": 200,
+   "wall_s": 159.354,
+   "prompt_tokens": 62150,
+   "completion_tokens": 49,
+   "reused_tokens": 0,
+   "prompt_ms": 17019.9,
+   "prompt_tps": 3651.6,
+   "predicted_ms": 418.2,
+   "predicted_tps": 117.2,
+   "draft_n": 53,
+   "draft_accepted": 30,
+   "finish_reason": "stop",
+   "error": null,
+   "target_tokens": 64010,
+   "rep": 1,
+   "nonce": "a30aacbd8230",
+   "prompt_chars": 307344,
+   "ts": "2026-12-23T20:04:05.103630+00:00"
+  },
+  {
+   "http": 200,
+   "wall_s": 14.778,
+   "prompt_tokens": 61802,
+   "completion_tokens": 16,
+   "reused_tokens": 0,
+   "prompt_ms": 14609.1,
+   "prompt_tps": 4230.4,
+   "predicted_ms": 123.7,
+   "predicted_tps": 129.3,
+   "draft_n": 15,
+   "draft_accepted": 10,
+   "finish_reason": "stop",
+   "error": null,
+   "target_tokens": 64010,
+   "rep": 2,
+   "nonce": "ec2730b620c2",
+   "prompt_chars": 307327,
+   "ts": "2026-12-23T20:04:20.888602+00:00"
+  }
+ ]
+}

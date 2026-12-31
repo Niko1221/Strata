@@ -60,11 +60,12 @@ int main() {
     // the value-changing / native Wave32 WMMA prompt & MoE defaults (zero MMQ): gfx12 only, off switches, user overrides win
     unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_GFX12_WMMA_DEFAULTS"); unset("STRATA_DEFAULTS");
     const auto wm12 = gfx12_value_changing_env("gfx1201", false);
-    CHECK(wm12.size() == 11);
+    CHECK(wm12.size() == 12);
     for (const auto& kv : wm12) unset(kv.first.c_str());
     CHECK(has(wm12, "STRATA_HIP_WMMA", "1"));
     CHECK(has(wm12, "STRATA_PA_FAST", "1"));
     CHECK(has(wm12, "STRATA_SELECT_WMMA", "1"));
+    CHECK(has(wm12, "STRATA_SELECT_ALT_MIN_TOKENS", "28672"));
     CHECK(has(wm12, "STRATA_PF_GEMM", "1"));
     CHECK(has(wm12, "STRATA_HC_UPMIX", "1"));
     CHECK(has(wm12, "STRATA_PF_FUSED", "1"));

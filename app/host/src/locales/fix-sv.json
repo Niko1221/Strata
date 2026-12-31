@@ -36,7 +36,7 @@
   "fx35": "Starta en ny konversation; behåll den här",
   "fx36": "Låt assistenten skriva en plan först; ingenting körs förrän du godkänner det",
   "fx37": "Sök på nätet, läs sidorna och svara med källor",
-  "fx38": "kopierad",
+  "fx38": "Kopierad",
   "fx39": "Svar",
   "fx40": "Meddelande",
   "fx41": "PDF tillagd",
@@ -72,5 +72,10 @@
   "fx85": "Öppna Detaljer för att se varför.",
   "fxec1": "En nyare motor finns tillgänglig för den här datorn. Dina modeller och inställningar förblir som de är.",
   "fxec2": "Ladda ur dina löpande modeller först.",
-  "fx86": "Sammanfatta de äldre meddelandena så att chatten går snabbare och får plats igen"
+  "fx86": "Sammanfatta de äldre meddelandena så att chatten går snabbare och får plats igen",
+  "fx87": "Läget Endast chatt sammanfattar inte äldre meddelanden. Starta en ny chatt eller byt till ett assistentläge.",
+  "fx88": "Fönsterritning",
+  "fx89": "Grafikkort",
+  "fx90": "Processorn",
+  "fx91": "Hur appfönstret ritas. Automatiskt väljer det säkraste alternativet för datorn. Gäller nästa gång Strata startar."
 }

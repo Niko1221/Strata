@@ -12,7 +12,7 @@ async function bundle(file) {
   return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 }
 globalThis.window ??= globalThis; globalThis.localStorage ??= { getItem: () => null, setItem: () => {} };
-const { COMPACT_FILES_FROM, deliveryFolder, dirOf, rootOf } = await bundle('deliverables.ts');
+const { COMPACT_FILES_FROM, deliveryFolder, fileParts, dirOf, rootOf } = await bundle('deliverables.ts');
 const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
 
 test('1: Read pictures is a plain checkmark: no explanation, no download button; Load does the rest', () => {
@@ -27,15 +27,16 @@ test('1: Read pictures is a plain checkmark: no explanation, no download button;
   assert.match(models, /picturesByLoad/);
 });
 
-test('2: the tick of a checkbox is white in light mode and keeps the dark ink in dark mode', () => {
+test('2: checkboxes share the contrasting neutral switch colors in both themes', () => {
   const css = src('src/styles/liquid.css');
-  assert.match(css, /:root \{ --st-check-ink: #ffffff; \}/);
-  assert.match(css, /\[data-theme='dark'\] \{ --st-check-ink: var\(--st-accent-ink\); \}/);
-  assert.match(css, /input\[type='checkbox'\]:checked::after,\s*\.native-image-reading input\[type='checkbox'\]::after,\s*\.native-gpu-options input\[type='checkbox'\]::after \{\s*border-color: var\(--st-check-ink\);/);
+  assert.match(css, /:root\s*\{[^}]*--st-toggle-knob-on:\s*var\(--st-surface\)/);
+  assert.match(css, /\[data-theme='dark'\]\s*\{[^}]*--st-toggle-knob-on:\s*var\(--st-bg\)/);
+  assert.match(css, /input\[type='checkbox'\]:not\(\[role='switch'\]\):checked,[^{]*\{\s*background: var\(--st-toggle-on-bg\)/);
+  assert.match(css, /input\[type='checkbox'\]:checked::after,\s*\.native-image-reading input\[type='checkbox'\]::after,\s*\.native-gpu-options input\[type='checkbox'\]::after \{\s*border-color: var\(--st-toggle-knob-on\);/);
 });
 
 test('3: the progress card names the step and nothing else', () => {
-  const models = src('src/components/NativeModels.tsx'), css = src('src/styles/app.css');
+  const models = src('src/components/NativeProgress.tsx'), css = src('src/styles/app.css');
   const card = models.slice(models.indexOf('export function NativeProgress'));
   for (const gone of ['The buttons below wait until this finishes.', 'Still working for {0}', 'native-wait-note', 'section-toolbar']) assert.ok(!models.includes(gone) || !card.includes(gone), gone);
   assert.ok(!models.includes('The buttons below wait until this finishes.'));
@@ -70,12 +71,12 @@ test('4: what the box shows is the person\'s choice; the host\'s reports only op
   // the page uses all three
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /noReaderSeen\.current = steadyNoReader\(/);
-  assert.match(models, /const known = visionPicks\.current\.get\(selectedSize\.id\), value = shownVision\(known, installed\);/);
+  assert.match(models, /const known = visionPicks\.current\.get\(selectedSize\.id\);\s*const value = known === undefined && installed\.visionPrepared === false && installed\.readiness\?\.missing !== 'vision' \? 'no' : shownVision\(known, installed\);/);
   assert.match(models, /if \(known === undefined\)\s*visionPicks\.current\.set\(selectedSize\.id, value\);/, 'the first value is remembered: later reports of the host never change it');
   assert.doesNotMatch(models, /installed\.images, installed\.visionEnabled, installed\.visionDevice/, 'the host\'s picture fields no longer re-run the sync');
   assert.doesNotMatch(models, /installed\?\.visionEnabled, installed\?\.visionDevice/);
   // the host keeps the last known reader answer when its probe fails
-  assert.match(src('server/native-control.mjs'), /catch\{visionReader=snapshot\.visionReader===true;\}/);
+  assert.match(src('server/native-control.mjs'), /typeof status\.visionReader==='boolean'\?status\.visionReader:snapshot\.visionReader===true/);
   // a locked box stays clearly on
   assert.match(src('src/styles/liquid.css'), /\.native-image-reading input\[type='checkbox'\]:disabled:checked \{\s*opacity: 0\.8;/);
 });
@@ -131,8 +132,9 @@ test('8: where a run delivered to, from its files', () => {
 test('8: a few files keep their cards; many are one compact block with an accessible, keyboard-usable count', () => {
   assert.equal(COMPACT_FILES_FROM, 6);
   const chat = src('src/screens/Chat.tsx'), parts = src('src/components/Deliverables.tsx'), css = src('src/styles/liquid.css');
-  assert.match(chat, /m\.deliverables\.length >= COMPACT_FILES_FROM \? <FilesSummary files=\{m\.deliverables\}/);
-  assert.match(chat, /<FileCard key=\{f\.path\}/, 'a short list is unchanged');
+  assert.match(chat, /<ResultFiles files=\{m\.deliverables\}/);
+  assert.deepEqual([5, 6].map(n => fileParts(Array.from({ length: n }, (_, i) => f(`a${i}.js`)))[0].compact), [false, true]);
+  assert.match(parts, /part\.compact\s+\? <FilesSummary [^]*?: part\.files\.map\(f => <FileCard key=\{f\.path\}/, 'a short list is unchanged');
   const block = parts.slice(parts.indexOf('export function FilesSummary'), parts.indexOf('The saved skills an answer used'));
   assert.match(block, /<button type="button" className="fsum__toggle" aria-expanded=\{open\} aria-controls=\{id\}/, 'a real button: Enter and Space work, the state is announced');
   assert.match(block, /className="fsum__open" aria-label=\{tr\("Open \{0\}", \[p\.name\]\)\}/, 'each folder button says which folder');
@@ -144,13 +146,13 @@ test('8: a few files keep their cards; many are one compact block with an access
 });
 
 test('"Leave room for my work" everywhere the old name was, and the new words in all supported languages', () => {
-  for (const file of ['src/components/NativeModels.tsx', 'src/components/GuidedSetup.tsx', 'src/lib/plain-errors.ts']) assert.ok(!src(file).includes('Leave 20%'), file);
+  for (const file of ['src/components/NativeModels.tsx', 'src/lib/plain-errors.ts']) assert.ok(!src(file).includes('Leave 20%'), file);
   assert.match(src('src/components/NativeModels.tsx'), /Leave room for my work/);
-  assert.match(src('src/components/GuidedSetup.tsx'), /title: 'Leave room for my work', hint: 'Keeps 5-8 GB of memory free for other programs\.'/);
   assert.match(src('src/lib/plain-errors.ts'), /choose “Leave room for my work”/);
   const cat = Object.fromEntries(LANGS.map(l => [l, JSON.parse(src(`src/locales/gui-${l}.json`))]));
   const keys = Object.keys(cat.en);
-  assert.equal(keys.length, 6);
+  // Other GUI sections share the catalog. Keep the original six messages and check every translation below.
+  assert.deepEqual(keys.filter(k => /^gf\d+$/.test(k)), ['gf01', 'gf02', 'gf03', 'gf04', 'gf05', 'gf06']);
   for (const l of LANGS) {
     assert.deepEqual(Object.keys(cat[l]), keys, l);
     for (const k of keys) {

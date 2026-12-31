@@ -95,11 +95,10 @@ test('a row that is not offered: greyed with the note on the Models page, left o
 
 test('the Models page, the version list and the setup screen are wired to it', () => {
   const models = src('src/components/NativeModels.tsx');
-  assert.match(models, /nemoNotOffered = isNemoSelected \? nemochonkNotOfferedNote\(selectedSize\) : null/);
-  assert.match(models, /\|\| !!nemoNotOffered \|\| lingNoEngine \|\| q4NoEngine\} onClick=\{\(\) => void load\(\)\}/, 'the Load button is off');
-  assert.match(models, /nemoNotOffered \? <p className="small muted native-vision-note" role="status">/, 'the note is on the page');
+  assert.match(models, /notOffered = isNemoSelected \? nemochonkNotOfferedNote\(selectedSize\) : isGlimmerSelected \? glimmerNotOfferedNote\(selectedSize\)\s*: isDsv41Selected \? dsv41NotOfferedNote\(selectedSize\) : null/);
+  assert.match(models, /\|\| !!notOffered \|\| lingNoEngine \|\| q4NoEngine\} onClick=\{\(\) => void load\(\)\}/, 'the Load button is off');
+  assert.match(models, /notOffered \? <p className="small muted native-vision-note" role="status">/, 'the note is on the page');
   assert.match(src('src/components/VersionPicker.tsx'), /v\.sourceFamily === 'nemochonk' \? <span className="version-tag" title=\{v\.offered_note \? tr\(v\.offered_note\) : undefined\}>\{tr\("Not available here yet"\)\}/);
-  assert.match(src('src/components/GuidedSetup.tsx'), /withoutUnofferedNemochonk\(nativeCatalogModels\(native\?\.catalog\?\.families \?\? \[\]\)\)/);
   assert.match(src('server/engine-version.mjs'), /size\?\.nemochonk && \(size\.offered === false \|\| size\.nemochonk\.shipped === false\)/);
   const dir = join(root, 'src', 'locales');
   for (const l of ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he']) {
@@ -109,29 +108,33 @@ test('the Models page, the version list and the setup screen are wired to it', (
   }
 });
 
-test('drafting is off by default: Auto is off, the fit counts the 1 GiB shard only when drafting is on, and nothing downloads it unasked', async () => {
+test('drafting is on by default (0.2.36 Fast Partial-MTP): Auto is on, the fit counts 0.35 GiB when drafting is on', async () => {
   const lib = await bundle('./src/lib/nemochonk-catalog');
   const host = await import('../server/nemochonk.mjs');
   assert.equal(lib.NEMOCHONK_DEFAULT_DMTP5, host.NEMOCHONK_DEFAULT_DMTP5, 'one default, in the host and in the app');
-  assert.equal(lib.NEMOCHONK_DEFAULT_DMTP5, false);
+  assert.equal(lib.NEMOCHONK_DEFAULT_DMTP5, true);
   assert.equal(lib.NEMOCHONK_DMTP5_GIB, host.NEMOCHONK_DMTP5_GIB);
+  assert.equal(lib.NEMOCHONK_DMTP5_GIB, 0.35);
   assert.equal(lib.nemochonkDraftingWanted('auto'), false);
   assert.equal(lib.nemochonkDraftingWanted(undefined), false);
-  assert.equal(lib.nemochonkDraftingWanted('off'), false);
-  assert.equal(lib.nemochonkDraftingWanted('on'), true);
+  assert.equal(lib.nemochonkDraftingWanted('auto', false), false);
+  assert.equal(lib.nemochonkDraftingWanted('auto', true), true);
+  assert.equal(lib.nemochonkDraftingWanted('off', true), false);
+  assert.equal(lib.nemochonkDraftingWanted('on', false), true);
   const hw = { ram_gb: 32, vram_gb: 12 };
   assert.equal(lib.nemochonkDraftFitHardware(hw, false), hw, 'drafting off: the figures are untouched');
-  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('auto')), hw, 'Auto is off');
-  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('on')), { ram_gb: 32, vram_gb: 11 }, 'On: the shard sits on the card');
-  assert.deepEqual(lib.nemochonkDraftFitHardware({ ram_gb: 32, vram_gb: 0 }, true), { ram_gb: 31, vram_gb: 0 }, 'no card: in RAM');
-  assert.deepEqual(lib.nemochonkDraftFitHardware({ ram_gb: 32, vram_gb: 0.5 }, true), { ram_gb: 32, vram_gb: 0 }, 'never below zero');
+  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('auto', true)), { ram_gb: 32, vram_gb: 11.65 }, 'Auto on verified hardware counts 0.35 GiB');
+  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('auto', false)), hw, 'Auto on unsupported hardware counts 0 GiB');
+  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('on')), { ram_gb: 32, vram_gb: 11.65 }, 'On: the drafter sits on the card');
+  assert.deepEqual(lib.nemochonkDraftFitHardware({ ram_gb: 32, vram_gb: 0 }, true), { ram_gb: 31.65, vram_gb: 0 }, 'no card: in RAM');
+  assert.deepEqual(lib.nemochonkDraftFitHardware({ ram_gb: 32, vram_gb: 0.2 }, true), { ram_gb: 32, vram_gb: 0 }, 'never below zero');
   // the Models page counts it by the menu word; a Load asks setup for the shard only when the person chose On (Auto sends nothing: the family default)
   const models = src('src/components/NativeModels.tsx');
-  assert.match(models, /nemochonkDraftFitHardware\(nemoPictures \? nemochonkFitHardware\(labelHardwareKept, nemoPictures\) : labelHardwareKept, nemochonkDraftingWanted\(lingMtp\)\)/);
+  assert.match(models, /nemochonkDraftFitHardware\(nemoPictures \? nemochonkFitHardware\(labelHardwareKept, nemoPictures\) : labelHardwareKept, nemochonkDraftingWanted\(lingMtp, selectedSize\?\.nemochonk\?\.dmtp5\)\)/);
   assert.match(models, /lingMtp !== 'auto' \? \(isQ4Selected && q4Dflash2Ready && lingMtp === 'dflash2' \? \{ drafting: 'dflash2' \} : \{ mtp: lingMtp \}\) : \{\}/, 'Auto sends no mtp word to setup');
   const control = src('server/native-control.mjs');
   assert.match(control, /mtp:word==='off'\?'off':word\?'on':undefined/, 'setup is told --mtp on only when the person said on');
-  assert.match(src('server/nemochonk.mjs'), /^export const NEMOCHONK_DEFAULT_DMTP5 = false;/m);
+  assert.match(src('server/nemochonk.mjs'), /^export const NEMOCHONK_DEFAULT_DMTP5 = true;/m);
 });
 
 test('sycl: the row alone (shipped false, backend_words) and the size (offered false, offered_note) give no Load and the note', async () => {
@@ -155,13 +158,26 @@ test('sycl: the row alone (shipped false, backend_words) and the size (offered f
     assert.deepEqual(lib.withoutUnofferedNemochonk(nativeCatalogModels([fam])).map(g => g.family).filter(f => f === 'nemochonk'), []);
   }
   // the Load button of the page is off by the note, whatever the fit says
-  assert.match(src('src/components/NativeModels.tsx'), /\|\| !!nemoNotOffered \|\| lingNoEngine/);
+  assert.match(src('src/components/NativeModels.tsx'), /\|\| !!notOffered \|\| lingNoEngine/);
 });
 
-test('the Models page says where pictures are read and why drafting is missing with the sentences of the row', () => {
+test('Models keeps the catalog’s automatic reader and drafting notes, with a fallback for explicit choices', async () => {
+  const { nativeCatalogModels } = await bundle('./src/lib/native-catalog');
+  const { nemochonkPicturesDevice, nemochonkPicturesNote } = await bundle('./src/lib/nemochonk-pictures');
+  const notes = { vision_device: 'cpu', vision_words: nemochonkPicturesNote('cpu'), drafting_words: 'Drafting unavailable' };
+  const catalog = nativeCatalogModels([family([size('Ultra', {}, notes)])]);
+  const version = catalog.find(g => g.family === 'nemochonk').sizes[0];
+  const info = version.nemochonk;
+  assert.equal(info.drafting_words, notes.drafting_words);
+  assert.equal(info.vision_words, notes.vision_words);
+  const automatic = nemochonkPicturesDevice({ vram_gb: 48 }, 'yes', false, info.vision_device);
+  assert.equal(nemochonkPicturesNote(automatic), info.vision_words);
+  const explicit = nemochonkPicturesDevice({ vram_gb: 48 }, 'gpu', false, info.vision_device);
+  assert.equal(nemochonkPicturesNote(explicit), nemochonkPicturesNote('gpu'));
   const models = src('src/components/NativeModels.tsx');
-  assert.match(models, /vision === 'yes' && selectedSize\?\.nemochonk\?\.vision_words \? selectedSize\.nemochonk\.vision_words : nemochonkPicturesNote\(nemoPictures\)/, 'Automatic: the row\'s sentence; a chosen device: the line of the choice');
-  assert.match(models, /isNemoSelected && selectedSize\?\.nemochonk\?\.drafting_words \? <p className="small muted native-vision-note" role="status">\{tr\(selectedSize\.nemochonk\.drafting_words\)\}/);
+  assert.match(models, /vision === 'yes' && !selectionExplicit && selectedSize\?\.nemochonk\?\.vision_words/);
+  assert.match(models, /selectedSize\.nemochonk\.vision_words : nemochonkPicturesNote\(nemoPictures\)/);
+  assert.match(models, /tr\(selectedSize\.nemochonk\.drafting_words\)/);
   const type = src('src/lib/native.ts');
   for (const key of ['vision_words?:string', "vision_device?:'cpu'|'gpu'|null", 'vision_ram_gib?:number', 'drafting_words?:string|null']) assert.ok(type.includes(key), key);
 });

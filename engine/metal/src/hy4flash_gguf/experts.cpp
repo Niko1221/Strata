@@ -57,7 +57,7 @@ void advise_reusable(void* ptr, size_t bytes) {
 #endif
 }
 
-ArenaPlan plan_arena(const Model& m, const mtl::Context& cx, double vram_reserve_mib) {
+ArenaPlan plan_arena(const Model& m, const mtl::Context& cx, double vram_reserve_mib, int min_slots) {
     ArenaPlan p;
     p.phys = metal_engine::sys_phys();
     p.working_set = (double) cx.recommended_working_set();
@@ -87,9 +87,27 @@ ArenaPlan plan_arena(const Model& m, const mtl::Context& cx, double vram_reserve
     p.gpu_room = metal_engine::working_set_cap(am) - p.base - kGpuMargin;
     p.avail = am.available;
     p.ram_room = am.available - metal_engine::arena_keep(am) - metal_engine::arena_ple_reserve(am);
+    // Size `p.expert_total` using ExpertStream's exact 16 KiB-aligned size classes + per-class `min_slots` floor
+    // (stream.cpp:173-195, 580-597) instead of raw unrounded expert_bytes, so high-RAM Macs (e.g. 96/128 GB UMA)
+    // allocate all 20,992/20,992 slots (`full_=true`, `complete()=true`, 0 SSD expert misses) instead of silently
+    // truncating at ~92-95% of the expert bank.
     p.expert_total = 0;
-    for (int o = 0; o < m.stream.n_layers(); ++o)
-        p.expert_total += (double) m.stream.expert_bytes(o) * (double) m.stream.n_experts();
+    const int n_cls = m.stream.n_classes();
+    if (n_cls > 0) {
+        std::vector<uint64_t> cls_experts((size_t) n_cls, 0);
+        for (int o = 0; o < m.stream.n_layers(); ++o) {
+            const int c = m.stream.size_class(o);
+            if (c >= 0 && c < n_cls)
+                cls_experts[(size_t) c] += (uint64_t) m.stream.n_experts();
+        }
+        for (int c = 0; c < n_cls; ++c) {
+            const uint64_t slots = std::max<uint64_t>(cls_experts[(size_t) c], (uint64_t) std::max(0, min_slots));
+            p.expert_total += (double) (slots * m.stream.class_bytes(c));
+        }
+    } else {
+        for (int o = 0; o < m.stream.n_layers(); ++o)
+            p.expert_total += (double) m.stream.expert_bytes(o) * (double) m.stream.n_experts();
+    }
 
     const double hard = std::min({p.gpu_room, p.ram_room, p.expert_total});
     // On > 72 GB Macs (96/128/192+ GB M-series), let footprint_cap govern so full IQ2_CH/IQ2_AH expert banks stay

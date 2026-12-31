@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><title>Task and skill recovery</title>
+<main class="main" id="root"></main>
+<script type="module">
+  import React from 'react';
+  import { createRoot } from 'react-dom/client';
+  import '../../src/styles/kit/tokens.css';
+  import '../../src/styles/kit/components.css';
+  import '../../src/styles/app.css';
+  import { TasksScreen } from '../../src/screens/Tasks';
+  import { SkillsScreen } from '../../src/screens/Skills';
+  import { useLocation } from '../../src/lib/router';
+  import { loadSkills } from '../../src/lib/store';
+  function Page() {
+    return React.createElement(useLocation().route === 'skills' ? SkillsScreen : TasksScreen);
+  }
+  await loadSkills();
+  createRoot(document.getElementById('root')).render(React.createElement(Page));
+</script>

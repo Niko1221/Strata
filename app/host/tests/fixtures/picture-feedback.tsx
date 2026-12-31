@@ -1,9 +1,16 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { ComposerControls } from '../../src/components/ComposerControls';
+import { useDraftFiles } from '../../src/lib/draft-files';
+
 function Probe() {
-  const [error, setError] = useState('');
-  const [attached, setAttached] = useState('');
-  return <><div id="notice">{error}</div><div id="attached">{attached}</div><ComposerControls session={{id:'test'} as any} draft="" onDraft={()=>{}} onPreview={()=>{}} onAttach={(_name, text)=>setAttached(text)} onError={setError} onSlash={()=>{}} streaming={false}/></>;
+  const { files, issues } = useDraftFiles('test');
+  const reading = files.some(file => file.state !== 'ready');
+  return <>
+    <div id="notice">{reading ? '' : issues.map(i => i.reason).join(' ')}</div>
+    <div id="attached">{files.map(f => f.content).join(' ')}</div>
+    <ComposerControls session={{ id: 'test' } as any} draft="" onDraft={() => {}} onPreview={() => {}} ensureChat={() => 'test'}
+      onError={() => {}} onSlash={() => {}} streaming={false} reading={reading}/>
+  </>;
 }
 createRoot(document.getElementById('root')!).render(<Probe/>);

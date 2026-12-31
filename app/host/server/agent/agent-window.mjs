@@ -1,18 +1,17 @@
 /**
  * Does a model's window leave the agent room to work? (0.2.25, reproc proposal 2.)
  *
- * An app chat starts with about 10.5K tokens of system prompt and tool list (context-fit.mjs BASE_TOKENS: measured 10,510 by the Harness's price). The
- * Harness keeps the reply's room (30 percent of the window, profile.mjs localOutputBudget) and a headroom free, and starts compaction at
- * `compactionThreshold`. On a 16K window that is 10,036 tokens, below the fixed part: nothing can be kept, a compaction cannot get under it, and every
- * step is a long re-read (reproc, RTX 3060: cached 0 on every step, 31 to 36 s a step). The window has to leave room for at least a couple of tool
- * results after the fixed part before the agent is worth starting.
+ * An app chat starts with about 5K tokens of system prompt and tool list. The Harness keeps the reply's room (a quarter of a small window, profile.mjs
+ * localOutputBudget) and a headroom free, and starts compaction at `compactionThreshold`: 11,776 tokens on a 16K window. When the fixed part does not
+ * fit under it, nothing can be kept and every step is a long re-read. The window has to leave room for at least a couple of tool results after the
+ * fixed part before the agent is worth starting.
  *
  * `STRATA_AGENT_MIN_WINDOW` (tokens; 0 or `off` turns the check off) moves the floor for a person who wants to run a small window anyway.
  */
 import { compactionThreshold, localOutputBudget } from './profile.mjs';
 
-/** System prompt + tool list of an app chat, in tokens (measured, context-fit.mjs). */
-export const AGENT_FIXED_TOKENS = 10510;
+/** System prompt + tool list of an app chat, in tokens. */
+export const AGENT_FIXED_TOKENS = 5500;
 /** The room the conversation needs after it: two or three tool results and the answers between them. */
 export const AGENT_MIN_WORK_TOKENS = 4096;
 
@@ -42,6 +41,6 @@ export function agentWindowVerdict(window, env = process.env) {
 /** The sentence for the chat when the agent is not started on this window. */
 export function agentWindowNote(verdict) {
   const fmt = n => Math.round(n).toLocaleString('en-US');
-  return `This model is loaded with a context of ${fmt(verdict.window)} tokens. The agent starts every chat with about ${fmt(AGENT_FIXED_TOKENS)} tokens of instructions and tools and `
+  return `This model is loaded with a context of ${fmt(verdict.window)} tokens. Strata budgets for up to ${fmt(AGENT_FIXED_TOKENS)} tokens of instructions and tools and `
     + `needs room beyond that, at least ${fmt(verdict.minWindow)} tokens in all. This chat runs without the agent; load the model again with a context of ${fmt(Math.ceil(verdict.minWindow / 8192) * 8192)} tokens or more to use it.`;
 }

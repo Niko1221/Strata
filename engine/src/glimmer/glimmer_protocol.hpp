@@ -867,6 +867,34 @@ inline int clamp_multimodal_prefix_reuse(const MultimodalPlan& plan, int matched
     return std::max(0, c);
 }
 
+// Raw longest prefix match ignoring SWA ring eviction (used with host-RAM SWA tail checkpoints, #11615).
+inline int match_target_prefix_raw(const std::vector<int32_t>& cached_prompt,
+                                   const std::vector<int32_t>& next_ids,
+                                   bool allow_reuse,
+                                   const std::function<int(int)>& clamp_fn) noexcept {
+    if (!allow_reuse || cached_prompt.empty() || next_ids.size() <= 1u) return 0;
+    const int lim = static_cast<int>(std::min(next_ids.size() - 1u, cached_prompt.size()));
+    int matched = 0;
+    while (matched < lim && cached_prompt[static_cast<std::size_t>(matched)] == next_ids[static_cast<std::size_t>(matched)]) {
+        ++matched;
+    }
+    if (clamp_fn) matched = std::clamp(clamp_fn(matched), 0, lim);
+    return matched;
+}
+
+// Host-RAM SWA tail checkpoint coverage metadata (#11615).
+struct SwaCheckpointRange {
+    int anchor_pos = 0;
+    int oldest_pos = 0;
+    bool valid() const noexcept { return anchor_pos > oldest_pos; }
+    bool covers(int matched, int target_sw_win) const noexcept {
+        if (!valid() || matched <= 0 || matched > anchor_pos) return false;
+        const int64_t earliest = std::max<int64_t>(
+            0, static_cast<int64_t>(matched) + 1 - static_cast<int64_t>(target_sw_win));
+        return earliest >= static_cast<int64_t>(oldest_pos);
+    }
+};
+
 // Match longest cached prefix valid for the target SWA ring (DFlash draft ring never wipes target cache!).
 inline int match_target_prefix_ids(const std::vector<int32_t>& cached_prompt,
                                    const std::vector<int32_t>& next_ids,
@@ -875,13 +903,7 @@ inline int match_target_prefix_ids(const std::vector<int32_t>& cached_prompt,
                                    int target_sw_win,
                                    int target_swa_ring_cap,
                                    int64_t target_swa_oldest) noexcept {
-    if (!allow_reuse || cached_prompt.empty() || next_ids.size() <= 1u) return 0;
-    const int lim = static_cast<int>(std::min(next_ids.size() - 1u, cached_prompt.size()));
-    int matched = 0;
-    while (matched < lim && cached_prompt[static_cast<std::size_t>(matched)] == next_ids[static_cast<std::size_t>(matched)]) {
-        ++matched;
-    }
-    if (clamp_fn) matched = std::clamp(clamp_fn(matched), 0, lim);
+    const int matched = match_target_prefix_raw(cached_prompt, next_ids, allow_reuse, clamp_fn);
     if (matched > 0 && target_swa_ring_cap > 0 && target_swa_oldest > 0) {
         const int64_t earliest_target = std::max<int64_t>(
             0, static_cast<int64_t>(matched) + 1 - static_cast<int64_t>(target_sw_win));

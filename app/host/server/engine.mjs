@@ -5,39 +5,10 @@ import { get as getStore, update } from './store.mjs';
 import * as supervisor from './supervisor.mjs';
 import { nowIso } from './util.mjs';
 
-const engineState = {
-  running: false,
-  startedAt: null,
-  uptimeSec: 0,
-  version: 'strata-engine 0.1.0',
-  backend: 'metal',
-  timer: null,
-};
-
 let hubRef = null;
 
 export function init(hub) {
   hubRef = hub;
-  supervisor.init(hub);
-  if (engineState.timer) clearInterval(engineState.timer);
-  engineState.timer = setInterval(() => {
-    if (!engineState.running || !engineState.startedAt) return;
-    engineState.uptimeSec = Math.round((Date.now() - new Date(engineState.startedAt).getTime()) / 1000);
-  }, 1000);
-  engineState.timer.unref?.();
-}
-
-export function markRunning(backend) {
-  engineState.running = true;
-  engineState.startedAt = nowIso();
-  engineState.uptimeSec = 0;
-  if (backend) engineState.backend = backend;
-}
-
-export function markStopped() {
-  engineState.running = false;
-  engineState.startedAt = null;
-  engineState.uptimeSec = 0;
 }
 
 /** Merge stored overrides on top of the catalog defaults. */
@@ -97,7 +68,7 @@ export async function config() {
       status: sup.status,
       pid: sup.pid ?? undefined,
       uptimeSec: sup.startedAt ? Math.round((Date.now() - new Date(sup.startedAt).getTime()) / 1000) : 0,
-      version: sup.binary ? `llama.cpp · ${sup.binary.source}` : engineState.version,
+      version: sup.binary ? sup.binary.source : 'strata-engine 0.1.0',
       backend: hw.accelerator.backend,
       startedAt: sup.startedAt ?? undefined,
       port: sup.port,
@@ -183,16 +154,6 @@ export async function patch(body) {
   return cfg;
 }
 
-export async function reset() {
-  update({
-    beginner: { priority: 'balanced', contextLength: 'recommended', readImages: false, gpuIdle: 'never' },
-    expert: {},
-  });
-  const cfg = await config();
-  hubRef?.send('engine', cfg);
-  return cfg;
-}
-
 export async function restart() {
   if (process.env.STRATA_REAL_ENGINE !== '1') throw new Error('Restart is unavailable with the example engine. Save settings for the next load.');
   const s = getStore();
@@ -217,10 +178,8 @@ export async function restart() {
       config: { beginner: s.beginner, expert: params(), serving: s.serving, layerCount: v.layerCount },
       hardware: hw,
     });
-    markRunning(hw.accelerator.backend);
   } catch (err) {
     hubRef?.send('log', { level: 'error', message: `Restart failed: ${err.message}`, at: nowIso() });
-    markStopped();
   }
 
   const cfg = await config();
@@ -298,20 +257,4 @@ export async function validate(draft = {}) {
     issues,
     predicted: predict(beginner, hw, v, values),
   };
-}
-
-export async function exportConfig() {
-  const s = getStore();
-  return {
-    ...(s.configExtra ?? {}),
-    schema: 'strata.engine/1',
-    exportedAt: nowIso(),
-    model: s.loaded ?? s.current,
-    beginner: s.beginner,
-    expert: Object.fromEntries(params().map((p) => [p.id, p.value])),
-  };
-}
-
-export function engineInfo() {
-  return { ...engineState, timer: undefined };
 }

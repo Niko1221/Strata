@@ -42,6 +42,12 @@ struct ServeState {
     DflyWindow dfly_window = DflyWindow::fixed;   ///< `--draft-window`: how much of the window a round uses
     int conversation_cache_mib = 0;
     int conversation_cache_slots = 4;
+    /// Plan 2 G5 + ARCH-15: 3-tier session cache SSD spill settings (KV + SWA rings + indexer + 42 KB heat + vision spans).
+    std::string session_cache_dir;
+    double session_cache_max_gib = 32.0;   ///< --session-cache-max-gib (default 32 GiB, auto-capped by 4 GiB disk floor)
+    int session_cache_slots = 64;          ///< --session-cache-slots (default 64 parked SSD sessions)
+    /// Plan 2 E2-E4: enable zero-VRAM suffix lookup drafter (standalone or chained after DFly2.1).
+    bool enable_suffix = false;
 };
 
 /// Read requests until QUIT or end of input. Returns the process's exit code.

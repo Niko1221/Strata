@@ -23,11 +23,42 @@ export function pickerGroups(library: ModelLibrary) {
   return Array.from(groups, ([family, versions]) => ({ family, versions }));
 }
 
-/** Optimized models that are on this PC but not loaded yet: the chat picker must list them, or it says "none downloaded" while Storage shows them (#3814). */
-export function pickerNativeModels<M extends { model: string; model_name?: string; ready?: boolean; custom?: boolean; display_name?: string }>(installed: M[] | undefined | null, instances: { label: string }[] | undefined | null): M[] {
-  const loaded = new Set((instances ?? []).map(i => i.label));
-  return (installed ?? []).filter(m => m.ready !== false && !loaded.has(pickerNativeName(m)));
+const normId = (value?: string | null) => String(value ?? '').trim().toLowerCase();
+
+/** Optimized models that are on this PC but not loaded yet: deduplicated by model ID, API ID, and label so a loaded model never appears twice (#3814). */
+export function pickerNativeModels<M extends { model: string; config?: string; model_name?: string; ready?: boolean; custom?: boolean; display_name?: string }>(
+  installed: M[] | undefined | null,
+  instances: { label: string; model?: string; apiModelId?: string; status?: string }[] | undefined | null,
+): M[] {
+  const loadedLabels = new Set<string>();
+  const loadedModels = new Set<string>();
+  for (const i of instances ?? []) {
+    if (i.status === 'error') continue;
+    if (i.label) loadedLabels.add(normId(i.label));
+    if (i.model) loadedModels.add(normId(i.model));
+    if (i.apiModelId) loadedModels.add(normId(i.apiModelId));
+  }
+  const seen = new Set<string>();
+  const out: M[] = [];
+  for (const m of installed ?? []) {
+    if (m.ready === false) continue;
+    const key = normId(m.model || m.config);
+    if (key && seen.has(key)) continue;
+    const nameKey = normId(pickerNativeName(m));
+    const modelNameKey = normId(m.model_name);
+    if (
+      (key && loadedModels.has(key)) ||
+      (nameKey && (loadedLabels.has(nameKey) || loadedModels.has(nameKey))) ||
+      (modelNameKey && (loadedLabels.has(modelNameKey) || loadedModels.has(modelNameKey)))
+    ) {
+      continue;
+    }
+    if (key) seen.add(key);
+    out.push(m);
+  }
+  return out;
 }
+
 /** The name the chat picker shows for an installed model: a custom build goes by the name its owner gave it. */
 export function pickerNativeName(m: { model: string; model_name?: string; custom?: boolean; display_name?: string }): string {
   return (m.custom === true && m.display_name) || m.model_name || m.model;

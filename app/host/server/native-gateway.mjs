@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { request } from 'node:http';
 import { Readable } from 'node:stream';
 import { cancelOnAbort } from './stream-abort.mjs';
-import { looksLikeStrataModelId, sameModelName, notLoadedMessage } from './model-ids.mjs';
+import { looksLikeStrataModelId, matchesLoadedInstance, notLoadedMessage } from './model-ids.mjs';
 /** FIX-APP A4: more than one model is loaded and the request named none of them: say which names work (the same IDs /v1/models lists). The engine's own sentence stays when there is nothing to list. */
 export function unknownModelMessage(error,asked,control){
  let ids=[];try{ids=(control.state?.().instances??[]).filter(i=>i.status==='ready').map(i=>i.apiModelId).filter(Boolean);}catch{ids=[];}
@@ -28,8 +28,9 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=e
   const notFound=e.message==='Choose a loaded model ID.'||e.message.startsWith('This alias matches');
   if(body.model&&notFound&&looksLikeStrataModelId(body.model)){
    let ready=[];try{ready=(control.readyInstances?.()??control.state?.().instances?.filter(i=>i.status==='ready')??[]);}catch{ready=[];}
-   const same=ready.find(i=>[i.apiModelId,...(i.aliases??[])].some(n=>sameModelName(body.model,n)));
-   if(same){try{instance=control.resolveInstance(same.id);}catch{}}
+   const matches=ready.filter(i=>matchesLoadedInstance(body.model,i));
+   if(matches.length===1){try{instance=control.resolveInstance(matches[0].id);}catch{}}
+   if(matches.length>1){res.writeHead(400,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:`The model "${String(body.model).slice(0,80)}" matches more than one loaded model: ${matches.map(i=>i.apiModelId).filter(Boolean).join(', ')}. Use one of these names as "model".`,type:'invalid_request_error',param:'model',code:null}}));return;}
    if(!instance){res.writeHead(404,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:notLoadedMessage(body.model,ready.map(i=>i.apiModelId)),type:'invalid_request_error',param:'model',code:'model_not_found'}}));return;}
   }
   if(!instance&&body.model){try{instance=control.resolveInstance(undefined);}catch{}}
@@ -40,7 +41,7 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=e
  const observe=value=>{/* Anthropic's stream carries the prompt count in message_start (message.usage) and only the output count in message_delta (usage): both are read (#4678). */for(const usage of [value.message?.usage,value.usage??value.response?.usage])if(usage){tokensIn=usage.prompt_tokens??usage.input_tokens??tokensIn;tokensOut=usage.completion_tokens??usage.output_tokens??tokensOut;}if(value.timings){tps=value.timings.predicted_per_second??tps;promptTps=value.timings.prompt_per_second??promptTps;}};
  try{
   const response=await fetcher(`http://127.0.0.1:${instance.port}${path}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${instance.key}`},signal:abort.signal,body:JSON.stringify({...body,model:instance.apiModelId,strata_mcp:body.strata_mcp===true&&mcpAllowed(instance.apiModelId)===true})});
-  if(!response.ok){const content=await response.text();serving.finish(entry.id,{durationMs:Date.now()-started,error:`Engine returned ${response.status}`});res.writeHead(response.status,{'content-type':response.headers.get('content-type')??'application/json'});res.end(content);return;}
+  if(!response.ok){const content=await response.text();control.noteRefusal?.(instance.id,content);serving.finish(entry.id,{durationMs:Date.now()-started,error:`Engine returned ${response.status}`});res.writeHead(response.status,{'content-type':response.headers.get('content-type')??'application/json'});res.end(content);return;}
   serving.mark(entry.id,{state:'generating'});
   res.writeHead(response.status,{'content-type':response.headers.get('content-type')??'application/json','cache-control':'no-cache','x-strata-request-id':entry.id,'x-accel-buffering':'no'});
   if(body.stream===true){let buffer='';const decoder=new TextDecoder();const reader=response.body.getReader();const stopListening=cancelOnAbort(reader,abort.signal);/* the engine's request ends when the client leaves, even if fetch's own abort is not heard (stream-abort.mjs) */try{for(;;){const{done,value:chunk}=await reader.read();if(done)break;buffer+=decoder.decode(chunk,{stream:true});let end;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);if(line.startsWith('data:')){if(line.slice(5).trim()==='[DONE]')sawDone=true;else try{observe(JSON.parse(line.slice(5)));}catch{}}}if(!res.destroyed&&!res.write(chunk))await once(res,'drain',{signal:abort.signal});}}finally{stopListening();}abort.signal.throwIfAborted();}

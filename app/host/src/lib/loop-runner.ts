@@ -1,6 +1,9 @@
 import { tr } from './i18n';
-import type { LoopRecord } from './types';
+import type { ChatMessage, LoopRecord } from './types';
 import { LOOP_MAX_FAILURES, LOOP_MAX_RUNS, judgeAnswer, loopEndNote, loopEvery, loopLimitNote, withStopRule, type LoopLimits, type LoopStop } from './loop';
+
+/** The files that were attached to the /loop line: each run sends them again. `front` is their text as the chat keeps it, in front of the words. */
+export interface LoopFiles { front: string; attachments?: ChatMessage['attachments'] }
 
 /**
  * The /loop scheduler. It owns the timer, the count, the time limit and the "the answer says it is done" rule, so a stop condition
@@ -11,13 +14,15 @@ import { LOOP_MAX_FAILURES, LOOP_MAX_RUNS, judgeAnswer, loopEndNote, loopEvery, 
  */
 export interface LoopHost {
   /** Send the message as an ordinary chat turn and resolve when the answer is complete. `answered` is false when nothing was sent (the chat was busy). */
-  send(sessionId: string, message: { text: string; shown: string }): Promise<{ answered: boolean; text: string; failed: boolean }>;
+  send(sessionId: string, message: { text: string; shown: string; beside?: LoopFiles }): Promise<{ answered: boolean; text: string; failed: boolean; stopped?: boolean }>;
   /** A line from the app itself in the chat (never sent to the model). */
   note(sessionId: string, text: string): void;
   /** False when the chat was deleted: the loop ends quietly. */
   exists(sessionId: string): boolean;
-  /** True when this chat is open and nothing is being answered. */
-  ready(sessionId: string): boolean;
+  /** True when nothing is being answered in this chat and agent work is not paused. */
+  ready(sessionId: string): boolean | Promise<boolean>;
+  /** The loop ended by itself: a word for a person who is not looking. */
+  ended?(text: string): void;
   now(): number;
   setTimer(fn: () => void, ms: number): unknown;
   clearTimer(handle: unknown): void;
@@ -25,7 +30,7 @@ export interface LoopHost {
   track?(sessionId: string, record: LoopRecord): void;
 }
 
-export interface LoopStart extends LoopLimits { everyMs: number; prompt: string }
+export interface LoopStart extends LoopLimits { everyMs: number; prompt: string; beside?: LoopFiles }
 
 interface LoopState extends LoopStart {
   answers: number;
@@ -45,6 +50,9 @@ export class LoopScheduler {
   constructor(private readonly host: LoopHost) {}
 
   isRunning(sessionId: string | null): boolean { return !!sessionId && this.loops.has(sessionId); }
+
+  /** True while a run of this chat's loop is being answered (not while it waits for the next one). */
+  answering(sessionId: string): boolean { return this.loops.get(sessionId)?.running === true; }
 
   /** The chats that have a loop going. */
   ids(): string[] { return [...this.loops.keys()]; }
@@ -94,14 +102,15 @@ export class LoopScheduler {
     loop.running = true;
     let why: LoopStop | null = null;
     try {
-      const result = await this.host.send(sessionId, { text: withStopRule(loop.prompt, loop.stopWhen), shown: loop.prompt });
+      const result = await this.host.send(sessionId, { text: withStopRule(loop.prompt, loop.stopWhen), shown: loop.prompt, beside: loop.beside });
       // The person may have typed /loop stop while the answer was coming: nothing more happens then.
       if (this.loops.get(sessionId) !== loop) return;
+      if (result.stopped) { this.end(sessionId, 'stopped'); this.host.note(sessionId, tr('The loop is stopped.')); return; }
       if (result.answered) {
         loop.lastText = String(result.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
         if (result.failed) loop.failures += 1; else { loop.failures = 0; loop.answers += 1; }
         why = judgeAnswer(loop, loop, result, this.host.now());
-      }
+      } else if ((loop.failures += 1) >= LOOP_MAX_FAILURES) why = 'failures';
     } catch {
       if (this.loops.get(sessionId) !== loop) return;
       loop.failures += 1;
@@ -116,13 +125,13 @@ export class LoopScheduler {
   private finish(sessionId: string, loop: LoopState, why: LoopStop) {
     this.end(sessionId, why);
     this.host.note(sessionId, loopEndNote(why, loop.answers));
+    this.host.ended?.(loopEndNote(why, loop.answers));
   }
 
-  private schedule(sessionId: string, ms: number) {
+  private schedule(sessionId: string, ms: number, waiting = false) {
     const loop = this.loops.get(sessionId);
     if (!loop) return;
-    loop.nextAt = this.host.now() + ms;
-    this.record(sessionId, loop);
+    if (!waiting) { loop.nextAt = this.host.now() + ms; this.record(sessionId, loop); }
     loop.timer = this.host.setTimer(() => void this.tick(sessionId), ms);
   }
 
@@ -135,8 +144,7 @@ export class LoopScheduler {
     if (loop.maxMs !== undefined && this.host.now() - loop.startedAt >= loop.maxMs) { this.finish(sessionId, loop, 'time'); return; }
     if (loop.maxRuns !== undefined && loop.answers >= loop.maxRuns) { this.finish(sessionId, loop, 'count'); return; }
     if (loop.answers >= LOOP_MAX_RUNS) { this.finish(sessionId, loop, 'cap'); return; }
-    // Wait for a quiet moment: this chat is open and nothing is being answered.
-    if (!this.host.ready(sessionId)) { this.schedule(sessionId, this.busyRetryMs); return; }
+    if (!await this.host.ready(sessionId)) { this.schedule(sessionId, this.busyRetryMs, true); return; }
     await this.run(sessionId);
   }
 }

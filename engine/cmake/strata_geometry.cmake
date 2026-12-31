@@ -33,6 +33,13 @@ elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
   set(_strata_geo_label "${STRATA_GEOMETRY}")
 endif()
 
+# Qwen4-35B-A3B geometry fence (STRATA_Q4_LITE=1): defined ONLY when STRATA_GEOMETRY=q4_lite (and not
+# STRATA_GEOMETRY_FILE), so mature STRATA_GEOMETRY=flash_next (Qwen3.8-Flash-Next) compiles identically to v0.2.46
+# with zero functional changes when shared core/program/prefill/CUDA files carry Qwen4 v0.2.47+ paths.
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  add_compile_definitions(STRATA_Q4_LITE=1)
+endif()
+
 # The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape only:
 # every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
 set(STRATA_WITH_LOOP_BUILD OFF)
@@ -80,6 +87,17 @@ if(STRATA_Q4S AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite
   set(STRATA_HAVE_Q4S_BUILD ON)
   add_compile_definitions(STRATA_HAVE_Q4S=1)
   message(STATUS "strata: Qwen4 .strata (Q4S) expert route compiled in (STRATA_HAVE_Q4S)")
+endif()
+
+# Blackwell sm_120 Qwen4-35B-A3B wide-step / fill-the-card kernel pack (STRATA_Q4_SM120_FILL=1):
+# compiled ONLY into CUDA q4_lite builds (NOT flash_next, NOT HIP/gfx906, NOT Metal/SYCL, NOT CPU-only)
+# so mature Qwen3.8-Flash-Next (strata-engine) and all non-CUDA backends stay 100% untouched.
+set(STRATA_Q4_SM120_FILL_BUILD OFF)
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND
+   STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+  set(STRATA_Q4_SM120_FILL_BUILD ON)
+  add_compile_definitions(STRATA_Q4_SM120_FILL=1)
+  message(STATUS "strata: Qwen4 sm_120 wide-step kernel pack compiled in (STRATA_Q4_SM120_FILL)")
 endif()
 
 if(_strata_geo_header)

@@ -4,6 +4,7 @@
 // Phase 1: one sub-group (32 lanes) per output row, MT tokens per pass; correctness reference for later optimised kernels.
 #pragma once
 #include "sy_common.h"
+#include "sy_xe2_esimd.hpp"
 
 namespace hy4s {
 
@@ -142,9 +143,10 @@ inline void k_gemm_q8row(const uint8_t* W, int N, int K, const half* X, float* Y
     });
 }
 
-// Tiled exact-FP32 GEMM for prefill router (W [N,K] f32, X [M,K] f32 -> Y [M,N] f32, M >= 16).
+// Tiled exact-FP32 GEMM for prefill router & small-N F32 projections (W [N,K] f32, X [M,K] ActT -> Y [M,N] f32, M >= 16).
 // BM=32, BN=64, BK=16, 128 threads (8x16 -> each thread computes 4x4 = 16 outputs). Zero FP16 rounding!
-inline void k_gemm_f32(const float* W, int N, int K, const float* X, float* Y, int M) {
+template <class ActT = float>
+inline void k_gemm_f32(const float* W, int N, int K, const ActT* X, float* Y, int M) {
     const int nbm = (M + 31) / 32, nbn = (N + 63) / 64;
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sA(32 * 17, h);
@@ -161,7 +163,7 @@ inline void k_gemm_f32(const float* W, int N, int K, const float* X, float* Y, i
                 for (int idx = tid; idx < 32 * 16; idx += 128) {
                     const int r = idx >> 4, k = idx & 15;
                     const int gm = bm * 32 + r;
-                    sA[r * 17 + k] = (gm < M && k0 + k < K) ? X[(size_t)gm * K + k0 + k] : 0.f;
+                    sA[r * 17 + k] = (gm < M && k0 + k < K) ? (float)X[(size_t)gm * K + k0 + k] : 0.f;
                 }
                 for (int idx = tid; idx < 64 * 16; idx += 128) {
                     const int r = idx >> 4, k = idx & 15;
@@ -220,8 +222,12 @@ inline void linear_h(int fmt, const void* Wv, int N, int K, const half* X, float
 }
 
 inline void linear_f32(const float* W, int N, int K, const float* X, float* Y, int M) {
-    if (M >= 16) k_gemm_f32(W, N, K, X, Y, M);
-    else k_linear_f32<8>(W, N, K, X, Y, M);
+    if (M >= 16) {
+        if (xe2::esimd_enabled() && xe2::gemm_f32_xe2(Q(), W, nullptr, X, Y, M, N, K)) return;
+        k_gemm_f32<float>(W, N, K, X, Y, M);
+    } else {
+        k_linear_f32<8>(W, N, K, X, Y, M);
+    }
 }
 
 // kv_b_proj [NH*448][512] (any S_K fmt) -> wk_b [NH][192][512] and wv_b [NH][256][512] fp16 (absorbed MLA weights)

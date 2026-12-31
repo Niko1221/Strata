@@ -2,8 +2,10 @@
 // FILE_FLAG_OVERLAPPED + IOCP, Linux pread), 4 KiB page coalescing, bounded clock row cache,
 // layer-priority scheduling (1 -> 11 -> 21 -> 31), and strict Hy4.1 Shard-2 SHA-256 lock.
 #include "strata/hy4flash_gguf/engram_io.hpp"
+#include "strata/hy4flash_gguf/engram_prefetch_v2.hpp"
 
 #include "strata/hy4flash_gguf/host_memory.hpp"
+#include "strata/hy4flash_gguf/ssd_store.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/ngram/ple_reader.hpp"
 
@@ -118,70 +120,15 @@ struct Sha256 {
     }
 };
 
-// Bounded clock-eviction cache for hot Engram rows (262,144 rows x 96 B = 24 MiB RAM).
-class RowClockCache {
-public:
-    void init(std::size_t cap, uint32_t row_bytes) {
-        cap_ = cap;
-        row_bytes_ = row_bytes;
-        hand_ = 0;
-        map_.clear();
-        keys_.clear();
-        ref_.clear();
-        blocks_.clear();
-        map_.reserve(std::min<std::size_t>(cap, 1u << 18));
-    }
-
-    const uint8_t* find(uint64_t row_id) {
-        const auto it = map_.find(row_id);
-        if (it == map_.end()) return nullptr;
-        ref_[it->second] = 1;
-        return slot_ptr(it->second);
-    }
-
-    uint8_t* put(uint64_t row_id) {
-        if (cap_ == 0 || row_bytes_ == 0) return nullptr;
-        const auto it = map_.find(row_id);
-        if (it != map_.end()) {
-            ref_[it->second] = 1;
-            return slot_ptr(it->second);
-        }
-        uint32_t s = 0;
-        if (keys_.size() < cap_) {
-            s = (uint32_t) keys_.size();
-            if (s % kBlock == 0) blocks_.emplace_back(new uint8_t[(std::size_t) kBlock * row_bytes_]);
-            keys_.push_back(row_id);
-            ref_.push_back(1);
-        } else {
-            while (ref_[hand_]) {
-                ref_[hand_] = 0;
-                hand_ = (hand_ + 1) % (uint32_t) cap_;
-            }
-            s = hand_;
-            hand_ = (hand_ + 1) % (uint32_t) cap_;
-            map_.erase(keys_[s]);
-            keys_[s] = row_id;
-            ref_[s] = 1;
-        }
-        map_.emplace(row_id, s);
-        return slot_ptr(s);
-    }
-
-private:
-    static constexpr uint32_t kBlock = 4096;
-    uint8_t* slot_ptr(uint32_t s) { return blocks_[s / kBlock].get() + (std::size_t) (s % kBlock) * row_bytes_; }
-
-    std::size_t cap_ = 0;
-    uint32_t row_bytes_ = 0;
-    uint32_t hand_ = 0;
-    std::unordered_map<uint64_t, uint32_t> map_;
-    std::vector<uint64_t> keys_;
-    std::vector<uint8_t> ref_;
-    std::vector<std::unique_ptr<uint8_t[]>> blocks_;
-};
+// ARCH-2: Global telemetry accumulators for the sharded RAM-aware RowClockCacheV2.
+std::atomic<std::size_t> g_engram_v2_cap_rows{0};
+std::atomic<uint64_t> g_engram_v2_hits{0};
+std::atomic<uint64_t> g_engram_v2_misses{0};
+std::atomic<uint64_t> g_engram_v2_evictions{0};
 
 constexpr uint64_t kPageBytes = 4096ULL;
-constexpr int kMaxOverlappedInflight = 64;
+// P3 / D3: Raise Windows overlapped I/O queue depth 64 -> 256 for high-IOPS NVMe Engram prefetch.
+constexpr int kMaxOverlappedInflight = 256;
 
 struct PageRun {
     uint64_t page_off = 0;
@@ -284,28 +231,146 @@ bool read_runs_win_overlapped(HANDLE hFile, HANDLE hIocp, const std::vector<Page
     return true;
 }
 #else
-bool read_runs_posix_pread(int fd, const std::vector<PageRun>& runs,
-                           std::vector<std::vector<uint8_t>>& bufs, std::string& err) {
-    bufs.resize(runs.size());
-    for (std::size_t i = 0; i < runs.size(); ++i) {
-        bufs[i].resize(runs[i].byte_len);
+// P3 / D3: Persistent multi-thread POSIX pread pool (16-32 concurrent NVMe reads instead of QD=1 loop!).
+struct PosixPreadPool {
+    int n_threads = 0;
+    std::mutex mu;
+    std::condition_variable cv_go, cv_done;
+    std::vector<std::thread> workers;
+    bool stop = false;
+    uint64_t epoch = 0;
+    int active_fd = -1;
+    const std::vector<PageRun>* active_runs = nullptr;
+    std::vector<std::vector<uint8_t>>* active_bufs = nullptr;
+    std::atomic<std::size_t> next_run{0};
+    std::atomic<int> first_errno{0};
+    int remaining = 0;
+
+    PosixPreadPool() {
+        const char* env = std::getenv("STRATA_HY4_FLASH_ENGRAM_IO_THREADS");
+        int want = env ? std::atoi(env) : 16;
+        if (want < 1) want = 1;
+        if (want > 32) want = 32;
+        n_threads = want;
+        if (n_threads > 1) {
+            workers.reserve((std::size_t) n_threads);
+            for (int t = 0; t < n_threads; ++t) {
+                workers.emplace_back([this] { loop(); });
+            }
+        }
+    }
+
+    ~PosixPreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++epoch;
+        }
+        cv_go.notify_all();
+        for (auto& w : workers) if (w.joinable()) w.join();
+    }
+
+    static bool read_one(int fd, const PageRun& run, std::vector<uint8_t>& buf, int& err_out) {
+        buf.resize(run.byte_len);
         std::size_t done = 0;
-        while (done < runs[i].byte_len) {
-            const ssize_t n = ::pread(fd, bufs[i].data() + done, runs[i].byte_len - done,
-                                      (off_t) (runs[i].page_off + done));
+        while (done < run.byte_len) {
+            const ssize_t n = ::pread(fd, buf.data() + done, run.byte_len - done,
+                                      (off_t) (run.page_off + done));
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) {
-                err = "EngramRows(POSIX pread): read failed (errno=" + std::to_string(errno) + ")";
+                err_out = errno;
                 return false;
             }
             if (n == 0) {
-                std::memset(bufs[i].data() + done, 0, runs[i].byte_len - done);
+                std::memset(buf.data() + done, 0, run.byte_len - done);
                 break;
             }
             done += (std::size_t) n;
         }
+        return true;
     }
-    return true;
+
+    void loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            int fd = -1;
+            const std::vector<PageRun>* runs = nullptr;
+            std::vector<std::vector<uint8_t>>* bufs = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_go.wait(lk, [&] { return stop || epoch != seen; });
+                if (stop) return;
+                seen = epoch;
+                fd = active_fd;
+                runs = active_runs;
+                bufs = active_bufs;
+            }
+            if (runs != nullptr && bufs != nullptr) {
+                const std::size_t total = runs->size();
+                for (;;) {
+                    const std::size_t idx = next_run.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= total) break;
+                    if (first_errno.load(std::memory_order_relaxed) != 0) break;
+                    int eno = 0;
+                    if (!read_one(fd, (*runs)[idx], (*bufs)[idx], eno)) {
+                        int zero = 0;
+                        first_errno.compare_exchange_strong(zero, eno, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (--remaining == 0) cv_done.notify_one();
+            }
+        }
+    }
+
+    bool read_all(int fd, const std::vector<PageRun>& runs,
+                  std::vector<std::vector<uint8_t>>& bufs, std::string& err) {
+        bufs.resize(runs.size());
+        if (runs.empty()) return true;
+        if (workers.empty() || runs.size() <= 2) {
+            for (std::size_t i = 0; i < runs.size(); ++i) {
+                int eno = 0;
+                if (!read_one(fd, runs[i], bufs[i], eno)) {
+                    err = "EngramRows(POSIX pread): read failed (errno=" + std::to_string(eno) + ")";
+                    return false;
+                }
+            }
+            return true;
+        }
+        // Pre-allocate buffers on calling thread so worker threads only issue concurrent pread() syscalls.
+        for (std::size_t i = 0; i < runs.size(); ++i) bufs[i].resize(runs[i].byte_len);
+        std::unique_lock<std::mutex> lk(mu);
+        active_fd = fd;
+        active_runs = &runs;
+        active_bufs = &bufs;
+        next_run.store(0, std::memory_order_relaxed);
+        first_errno.store(0, std::memory_order_relaxed);
+        remaining = static_cast<int>(workers.size());
+        ++epoch;
+        cv_go.notify_all();
+        cv_done.wait(lk, [&] { return remaining == 0; });
+        active_runs = nullptr;
+        active_bufs = nullptr;
+        const int eno = first_errno.load(std::memory_order_relaxed);
+        if (eno != 0) {
+            err = "EngramRows(POSIX parallel pread): read failed (errno=" + std::to_string(eno) + ")";
+            return false;
+        }
+        return true;
+    }
+};
+
+PosixPreadPool& posix_pread_pool() {
+    static PosixPreadPool pool;
+    return pool;
+}
+
+bool read_runs_posix_pread(int fd, const std::vector<PageRun>& runs,
+                           std::vector<std::vector<uint8_t>>& bufs, std::string& err) {
+    return posix_pread_pool().read_all(fd, runs, bufs, err);
 }
 #endif
 
@@ -318,7 +383,20 @@ EngramIo engram_io_mode() {
             if (std::strcmp(v, "mmap") == 0) return EngramIo::Mmap;
             if (std::strcmp(v, "async") == 0 || std::strcmp(v, "ssd") == 0) return EngramIo::AsyncSsd;
         }
-        // Always prefer overlapped AsyncSsd by default: uses OS page cache when RAM is plentiful
+        // When the host has ample RAM (>= 80 GiB), mmap hits the OS page cache directly
+        // (~2.3 ms/tok vs ~9.5 ms/tok for synchronous IOCP AsyncSsd in async decode).
+        uint64_t total_ram = 0;
+#ifdef _WIN32
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) total_ram = (uint64_t) ms.ullTotalPhys;
+#else
+        const long pages = sysconf(_SC_PHYS_PAGES);
+        const long page_sz = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && page_sz > 0) total_ram = (uint64_t) pages * (uint64_t) page_sz;
+#endif
+        if (total_ram >= (uint64_t(80) << 30)) return EngramIo::Mmap;
+        // Otherwise prefer overlapped AsyncSsd: avoids page-cache thrash on smaller-RAM hosts
         // and overlaps cold SSD preads across layers 1->11->21->31 without stalling decode.
         return EngramIo::AsyncSsd;
     }();
@@ -423,8 +501,12 @@ struct EngramRows::Impl {
     uint32_t row_bytes = 0;
     std::vector<uint32_t> ids32;
 
-    std::mutex cache_mu;
-    RowClockCache row_cache;
+    RowClockCacheV2 row_cache;
+
+    // Plan 3 S7: optional shared DirectIoQueue from SsdExpertStore (avoids 2 readers fighting on 1 NVMe).
+    std::atomic<DirectIoQueue*> shared_io{nullptr};
+    DirectIoFile shared_file;
+    std::mutex shared_file_mu;
 
 #ifdef _WIN32
     HANDLE hFile = INVALID_HANDLE_VALUE;
@@ -477,7 +559,6 @@ struct EngramRows::Impl {
         std::vector<RowDest> misses;
         misses.reserve(n);
         {
-            std::lock_guard<std::mutex> lk(cache_mu);
             for (std::size_t i = 0; i < n; ++i) {
                 const int64_t id = ids[i];
                 uint8_t* dst = out + i * row_bytes;
@@ -485,9 +566,10 @@ struct EngramRows::Impl {
                     std::memset(dst, 0, row_bytes);
                     continue;
                 }
-                if (const uint8_t* hit = row_cache.find((uint64_t) id)) {
-                    std::memcpy(dst, hit, row_bytes);
+                if (row_cache.lookup_copy((uint64_t) id, dst)) {
+                    g_engram_v2_hits.fetch_add(1, std::memory_order_relaxed);
                 } else {
+                    g_engram_v2_misses.fetch_add(1, std::memory_order_relaxed);
                     misses.push_back({(uint64_t) id, table_offset + (uint64_t) id * row_bytes, i});
                 }
             }
@@ -498,15 +580,46 @@ struct EngramRows::Impl {
         std::vector<PageRun> runs;
         build_coalesced_pages(misses, row_bytes, runs);
         std::vector<std::vector<uint8_t>> bufs;
+        DirectIoQueue* sq = shared_io.load(std::memory_order_acquire);
+        bool read_via_shared = false;
+        if (sq != nullptr && !runs.empty()) {
+            bool sf_ok = false;
+            {
+                std::lock_guard<std::mutex> lk(shared_file_mu);
+                if (!shared_file.is_open() && !path.empty()) shared_file.open(path, true);
+                sf_ok = shared_file.is_open();
+            }
+            if (sf_ok) {
+                bufs.resize(runs.size());
+                std::atomic<int> left{static_cast<int>(runs.size())};
+                std::atomic<bool> bad{false};
+                std::vector<DirectIoQueue::Job> jobs(runs.size());
+                for (std::size_t i = 0; i < runs.size(); ++i) {
+                    bufs[i].resize(runs[i].byte_len);
+                    jobs[i].file = &shared_file;
+                    jobs[i].off = runs[i].page_off;
+                    jobs[i].len = runs[i].byte_len;
+                    jobs[i].dst = bufs[i].data();
+                    jobs[i].exact = true;
+                    jobs[i].left = &left;
+                    jobs[i].bad = &bad;
+                }
+                sq->push(jobs.data(), static_cast<int>(jobs.size()), false);
+                while (left.load(std::memory_order_acquire) > 0) sq->wait_any(500);
+                if (!bad.load(std::memory_order_acquire)) read_via_shared = true;
+            }
+        }
+        if (!read_via_shared) {
 #ifdef _WIN32
-        if (!read_runs_win_overlapped(hFile, hIocp, runs, bufs, err)) return false;
+            if (!read_runs_win_overlapped(hFile, hIocp, runs, bufs, err)) return false;
 #else
-        if (!read_runs_posix_pread(fd, runs, bufs, err)) return false;
+            if (!read_runs_posix_pread(fd, runs, bufs, err)) return false;
 #endif
+        }
         if (expected_gen != 0 && generation.load(std::memory_order_acquire) != expected_gen) return true;
 
-        // Scatter coalesced page bytes into destination rows and populate the clock cache.
-        std::lock_guard<std::mutex> lk(cache_mu);
+        // Scatter coalesced page bytes into destination rows and populate the sharded clock cache.
+        const uint64_t ev_before = row_cache.evictions();
         for (const RowDest& m : misses) {
             uint8_t* dst = out + m.dst_index * row_bytes;
             std::size_t copied = 0;
@@ -529,8 +642,10 @@ struct EngramRows::Impl {
                 copied += take;
                 cur_off += take;
             }
-            if (uint8_t* slot = row_cache.put(m.row_id)) std::memcpy(slot, dst, row_bytes);
+            row_cache.insert(m.row_id, dst);
         }
+        const uint64_t ev_after = row_cache.evictions();
+        if (ev_after > ev_before) g_engram_v2_evictions.fetch_add(ev_after - ev_before, std::memory_order_relaxed);
         return true;
     }
 
@@ -628,13 +743,19 @@ bool EngramRows::open(const std::string& path, uint64_t table_offset, uint64_t n
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
     impl_->row_bytes = row_bytes;
-    impl_->row_cache.init(262144, row_bytes);  // ~24 MiB hot n-gram row cache
+    HostMemory hm{};
+    const uint64_t avail_ram = (host_available_memory(hm) && hm.available > 0) ? hm.available : (32ull << 30);
+    const EngramRowCachePlan cplan = plan_engram_row_cache(avail_ram, 0ull, row_bytes);
+    impl_->row_cache.init(cplan.rows, row_bytes);
+    g_engram_v2_cap_rows.store(cplan.rows, std::memory_order_relaxed);
     impl_->quit = false;
     impl_->use_ple = false;
     impl_->async_open = true;
     impl_->worker = std::thread([this] { impl_->worker_loop(); });
-    std::fprintf(stderr, "HY4_FLASH_ENGRAM_ASYNC_SSD opened (%s, rows=%llu, row_bytes=%u, cache=262144 rows)\n",
-                 path.c_str(), (unsigned long long) n_rows, row_bytes);
+    std::fprintf(stderr,
+                 "HY4_FLASH_ENGRAM_ASYNC_SSD opened (%s, rows=%llu, row_bytes=%u, cache_v2=%zu rows [%s, %.1f MiB])\n",
+                 path.c_str(), (unsigned long long) n_rows, row_bytes, cplan.rows, cplan.tier_label,
+                 static_cast<double>(cplan.total_bytes) / (1024.0 * 1024.0));
     return true;
 }
 
@@ -729,8 +850,22 @@ void EngramRows::cancel_all() {
     impl_->cv_done.notify_all();
 }
 
+void EngramRows::attach_shared_queue(DirectIoQueue* q) {
+    if (!impl_) return;
+    impl_->shared_io.store(q, std::memory_order_release);
+}
+
 const ngram::ReaderStats* EngramRows::stats() const {
     return (impl_->use_ple && impl_->reader.is_open()) ? &impl_->reader.stats() : nullptr;
+}
+
+EngramRows::CacheV2Stats EngramRows::global_cache_v2_stats() noexcept {
+    return CacheV2Stats{
+        g_engram_v2_cap_rows.load(std::memory_order_relaxed),
+        g_engram_v2_hits.load(std::memory_order_relaxed),
+        g_engram_v2_misses.load(std::memory_order_relaxed),
+        g_engram_v2_evictions.load(std::memory_order_relaxed),
+    };
 }
 
 }  // namespace strata::hy4_flash

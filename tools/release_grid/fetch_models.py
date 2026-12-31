@@ -38,7 +38,7 @@ LOCK = HERE / "models.lock.json"
 def make_pins(repo_root: Path) -> dict:
     sys.path.insert(0, str(repo_root / "terminal"))
     import setup  # noqa: E402 (terminal/setup.py: the pins the product trusts)
-    from strata_control import hy4_family as hy4, inkling_family as ink  # noqa: E402
+    from strata_control import hy4_family as hy4, inkling_family as ink, qwen4_family as q4  # noqa: E402
 
     out = {}
     rev = setup.HF_REVISIONS
@@ -80,12 +80,29 @@ def make_pins(repo_root: Path) -> dict:
     out["ink/mmproj-BF16"] = {"folder": "Inkling-2-Mini-mmproj-BF16", "files": [
         {"name": ink.MMPROJ_BF16_FILE, "bytes": ink.LEGACY_FILES[ink.MMPROJ_BF16_FILE][0], "sha256": ink.LEGACY_FILES[ink.MMPROJ_BF16_FILE][1],
          "url": "%s/%s" % (ink.hf_base(ink.UNSLOTH_REPO, ink.UNSLOTH_OLD_COMMIT), ink.MMPROJ_BF16_FILE)}]}
-    hsrc = json.loads((repo_root / "terminal" / "data" / "hy4-sources.json").read_text(encoding="utf-8"))["sources"][0]["base"]
+    hy4_sources = json.loads((repo_root / "terminal" / "data" / "hy4-sources.json").read_text(encoding="utf-8")).get("sources") or []
+    hsrc = hy4_sources[0]["base"] if hy4_sources else "https://huggingface.co/strata-engine/Hy4-Flash-Strata/resolve/main"
     for name in ("SQ-64",):
         fn = hy4.build_file(name)
         files = [fn, hy4.ENGRAM_FILE]
         out["hy4/" + name] = {"folder": "Hy4-Flash-" + name, "files": [
             {"name": f, "bytes": hy4.FILES[f][0], "sha256": hy4.FILES[f][1], "url": "%s/%s" % (hsrc, f)} for f in files]}
+    # Qwen4-35B-A3B release grid cells (N4): shard 1 + its PLE shard 2 from qwen4_family's pinned product tables.
+    for key_suffix, build in (("Q3_K", "GSQ-RCO-Q3_K"), ("Q4_K_S", "GSQ-RCO-Q4_K_S"), ("UD-Q4_K_XL", "UD-Q4_K_XL"), ("IQ3_XXS", "GSQ-RCO-IQ3_XXS")):
+        row = q4.GGUF_QUANTS[build]
+        s1_name, s1_bytes, s1_sha = row["shard1"]
+        s1_repo = row.get("repo") or q4.GGUF_REPO
+        s1_rev = row.get("revision") or q4.GGUF_REVISION
+        s1_remote = row.get("remote") or ("%s/%s" % (build, s1_name))
+        s1_entry = {"name": s1_name, "bytes": s1_bytes, "sha256": s1_sha,
+                    "url": "https://huggingface.co/%s/resolve/%s/%s" % (s1_repo, s1_rev, s1_remote)}
+        earlier = q4.GGUF_FILES_EARLIER.get(s1_name) or ()
+        if earlier:
+            s1_entry["accepts"] = [{"bytes": s1_bytes, "sha256": s} for s in earlier if s != s1_sha]
+        ple_name, ple_bytes, ple_sha, ple_remote = q4.GGUF_PLE_SHARDS[q4.gguf_ple_kind(build)]
+        ple_entry = {"name": ple_name, "bytes": ple_bytes, "sha256": ple_sha,
+                     "url": "https://huggingface.co/%s/resolve/%s/%s" % (q4.GGUF_REPO, q4.GGUF_REVISION, ple_remote)}
+        out["qwen4/" + key_suffix] = {"folder": "Qwen4-35B-A3B-" + key_suffix, "files": [s1_entry, ple_entry]}
     # Other (bytes, sha256) pairs the product accepts for the same file name (Unsloth's 2026-11-23 re-upload: ALT_GGUF_FILES, +1,280 bytes each; the older
     # SQ-20 / Vision files; the pre-quantized drafter): a copy another lane already holds in either form passes `verify`. `fetch` always downloads the first pin.
     for spec in out.values():

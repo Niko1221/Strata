@@ -29,7 +29,8 @@ test('the chat is started in the active workspace (the rule the button relies on
   const store = src('lib/store.ts');
   assert.match(store, /workspace: state\.workspaces\.find\(w => w\.id === state\.activeWorkspace\)\?\.path \?\? state\.workspacePath/);
   assert.match(store, /export function setActiveWorkspace\(id: string\) \{\n  set\(\{ activeWorkspace: id \}\);/);
-  assert.match(src('lib/commands.ts'), /id: 'new', label: 'New chat'[^\n]*run: \(\) => \{ const s = newSession\(\); go\('chat', s\.id\); \}/);
+  assert.match(store, /if \(!hasNewDraft\(state\.activeWorkspace, source\)\) return false;/);
+  assert.match(src('lib/commands.ts'), /id: 'new', label: 'New chat'[^\n]*run: \(\) => go\('chat', resumeNewDraft\('command'\) \? undefined : newSession\(\)\.id\)/);
 });
 
 test('the button text is in the catalog in all supported languages, with the workspace name in it, German with the usual form', () => {

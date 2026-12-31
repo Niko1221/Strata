@@ -344,7 +344,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 slot_cache_mib=%d tp=%d\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -352,7 +352,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
-                engine.has_mmproj() ? 1 : 0);
+                engine.has_mmproj() ? 1 : 0,
+                ri.slot_cache_mib,
+                ri.tp_active ? 1 : 0);
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 
@@ -476,9 +478,36 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 double prompt_ms = 0.0;
                 int reused = 0;
                 std::string berr;
+                // E7: Interleave 1 active-decode batch_step tick between prefill chunks so live
+                // streaming slots never stall for the entire incoming prompt prefill (~27ms vs ~215ms).
+                auto on_chunk_interleave = [&](int /*done*/, int /*total*/) {
+                    if (engine.batch_active_count() <= 0) return;
+                    std::vector<BatchSlotStep> isteps;
+                    if (engine.batch_step(isteps) && !isteps.empty()) {
+                        for (const auto& step : isteps) {
+                            if (step.slot < 0 || step.slot >= n_slots) continue;
+                            auto& ast = slots[static_cast<size_t>(step.slot)];
+                            std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
+                            ast.generated = (step.generated > 0) ? step.generated : (ast.generated + 1);
+                            const bool is_eos_i = !ast.ignore_eos &&
+                                                  (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
+                            if (step.finished || is_eos_i) {
+                                const char* reason = is_eos_i ? "stop"
+                                                   : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
+                                if (!step.finished && is_eos_i) {
+                                    engine.batch_cancel(step.slot);
+                                }
+                                const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(ast.start_tp);
+                                std::printf("BDONE %d %d %s %.1f\n", step.slot, ast.generated, reason, dms);
+                                ast = ServeBatchSlot{};
+                            }
+                        }
+                        std::fflush(stdout);
+                    }
+                };
                 const bool admitted = engine.batch_admit(
                     bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
-                    first_tok, done, prompt_ms, reused, berr);
+                    first_tok, done, prompt_ms, reused, berr, on_chunk_interleave);
                 if (!admitted) {
                     const std::string msg = berr.empty() ? "slot rejected" : berr;
                     std::fprintf(stderr, "[glimmer] BGEN slot %d rejected: %s\n", bg.slot, msg.c_str());
@@ -783,7 +812,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 reported_prompt_tokens = static_cast<size_t>(mm_total_tokens);
                 const bool can_mm_cache = (r.pos0_override < 0 && r.cache_prompt && mm_plan.tail_is_text);
                 if (can_mm_cache) {
-                    mm_cached = engine.match_cached_prefix(
+                    mm_cached = engine.prepare_cached_prefix(
                         mm_plan.expanded_ids, true,
                         [&](int m) { return clamp_multimodal_prefix_reuse(mm_plan, m); });
                 }
@@ -1524,7 +1553,8 @@ void print_usage() {
               << "  strata-glimmer --info MODEL.gguf [--kv]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
-              << "                 [--gpus 1|2] [--capacity|--ctx N] [--split-layer N]\n"
+              << "                 [--gpus 1|2] [--tp auto|0|1] [--capacity|--ctx N] [--split-layer N]\n"
+              << "                 [--slot-cache-mib N]\n"
               << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
@@ -1560,6 +1590,13 @@ int main(int argc, char** argv) {
         }
 
         GlimmerEngineOptions opts;
+        if (const char* sc_env = std::getenv("STRATA_GLIMMER_SLOT_CACHE_MIB"); sc_env && sc_env[0] != '\0') {
+            int iv = 0;
+            if (parse_strict_int(sc_env, iv) && iv >= 0) opts.slot_cache_mib = iv;
+        }
+        if (const char* tp_env = std::getenv("STRATA_GLIMMER_TP"); tp_env && tp_env[0] != '\0') {
+            (void)parse_tri_mode(tp_env, opts.tp_mode);
+        }
         int max_tokens = 128;
         std::string ids_arg;
         SampleOptions cli_opts;
@@ -1578,9 +1615,32 @@ int main(int argc, char** argv) {
             } else if (a == "--model" && i + 1 < argc) {
                 opts.target_gguf = argv[++i];
             } else if (a == "--draft" && i + 1 < argc) {
-                opts.draft_gguf = argv[++i];
+                const std::string v = argv[++i];
+                if (v == "off" || v == "OFF" || v == "none" || v == "NONE" || v == "0") {
+                    opts.draft_gguf.clear();
+                } else {
+                    opts.draft_gguf = v;
+                }
+            } else if (a == "--drafting" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                if (v == "off" || v == "OFF" || v == "none" || v == "NONE" || v == "0") {
+                    opts.draft_gguf.clear();
+                }
             } else if (a == "--mmproj" && i + 1 < argc) {
-                opts.mmproj_path = argv[++i];
+                const std::string v = argv[++i];
+                if (v == "off" || v == "OFF" || v == "none" || v == "NONE" || v == "0") {
+                    opts.mmproj_path.clear();
+                } else {
+                    opts.mmproj_path = v;
+                }
+            } else if (a == "--vision" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                if (v == "off" || v == "OFF" || v == "none" || v == "NONE" || v == "0") {
+                    opts.mmproj_path.clear();
+                } else if (!parse_vision_mode(v, opts.vision_mode)) {
+                    std::cerr << "Unknown --vision value (expected auto, cpu, gpu, or off)\n";
+                    return 2;
+                }
             } else if (a == "--mmproj-ram" && i + 1 < argc) {
                 opts.mmproj_keep_ram = (std::stoi(argv[++i]) != 0);
             } else if (a == "--image-cache-mib" && i + 1 < argc) {
@@ -1592,12 +1652,28 @@ int main(int argc, char** argv) {
             } else if (a == "--image-cache-disk-days" && i + 1 < argc) {
                 opts.image_cache_disk_days = std::max(0, std::stoi(argv[++i]));
             } else if (a == "--vision-mode" && i + 1 < argc) {
-                if (!parse_vision_mode(argv[++i], opts.vision_mode)) {
-                    std::cerr << "Unknown --vision-mode value (expected auto, cpu, or gpu)\n";
+                const std::string v = argv[++i];
+                if (v == "off" || v == "OFF" || v == "none" || v == "NONE") {
+                    opts.mmproj_path.clear();
+                } else if (!parse_vision_mode(v, opts.vision_mode)) {
+                    std::cerr << "Unknown --vision-mode value (expected auto, cpu, gpu, or off)\n";
                     return 2;
                 }
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
                 opts.kv_spill_dir = argv[++i];
+            } else if (a == "--slot-cache-mib" && i + 1 < argc) {
+                int iv = 0;
+                if (!parse_strict_int(argv[++i], iv) || iv < 0) {
+                    std::cerr << "Invalid --slot-cache-mib value (expected >= 0)\n";
+                    return 2;
+                }
+                opts.slot_cache_mib = iv;
+            } else if (a == "--tp" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                if (!parse_tri_mode(v, opts.tp_mode)) {
+                    std::cerr << "Unknown --tp value: " << v << " (expected auto, 0, or 1)\n";
+                    return 2;
+                }
             } else if (a == "--gpus" && i + 1 < argc) {
                 opts.gpus = std::stoi(argv[++i]);
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {
@@ -1743,6 +1819,14 @@ int main(int argc, char** argv) {
         if (bench_batch > 0 && opts.parallel_slots < bench_batch) {
             opts.parallel_slots = bench_batch;
         }
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP) || defined(STRATA_GLIMMER_SYCL) || defined(STRATA_GLIMMER_METAL)
+        if (opts.slot_cache_mib > 0) {
+            std::fprintf(stderr,
+                         "[glimmer] note: --slot-cache-mib %d requested, but host RAM slot cache is currently "
+                         "supported on NVIDIA CUDA builds only; running with slot_cache_mib=0\n",
+                         opts.slot_cache_mib);
+        }
+#endif
 
         std::vector<std::vector<int32_t>> seed_prompts;
         if (!ids_arg.empty()) {

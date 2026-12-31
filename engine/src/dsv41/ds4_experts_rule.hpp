@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace strata::ds4 {
 
@@ -325,6 +327,141 @@ inline TightVramProfile tight_vram_profile(int sm_major, int sm_minor, uint64_t 
         p.recent_slots = is_12g ? 4 : 8;
     }
     return p;
+}
+
+// Order-independent CLI state for --dspark and --dspark-gguf (#11479):
+// Supplying a sidecar path via --dspark-gguf requests loading when no explicit --dspark policy
+// (auto / on / off / none) was given, but NEVER clobbers an explicit policy passed earlier or later.
+struct DsparkCliState {
+    std::string dspark_gguf;
+    bool dspark = true;
+    bool dspark_auto = false;
+    bool spec = true;
+    bool explicit_policy = false;
+
+    void apply_dspark_gguf(const std::string& path) {
+        dspark_gguf = path;
+        if (!explicit_policy) {
+            dspark = true;
+            dspark_auto = false;
+            spec = true;
+        }
+    }
+
+    void apply_dspark_flag(const std::string& v) {
+        if (v == "on" || v == "off" || v == "none" || v == "auto") {
+            explicit_policy = true;
+            spec = (v != "off");
+            dspark = (v != "none");
+            dspark_auto = (v == "auto");
+        } else {
+            // Legacy file shorthand (--dspark <path>) explicitly loads that sidecar file.
+            dspark_gguf = v;
+            dspark = true;
+            dspark_auto = false;
+            spec = true;
+            explicit_policy = false;
+        }
+    }
+};
+
+// Host + cgroup memory budget snapshot used for automatic RAM-store sizing and #11375 diagnostics.
+struct RamBudgetInfo {
+    uint64_t host_avail = ~uint64_t{0};
+    uint64_t effective_avail = ~uint64_t{0};
+    bool cgroup_limited = false;
+    uint64_t cgroup_limit = ~uint64_t{0};
+    const char* cgroup_source = "";
+};
+
+inline void apply_cgroup_limit(RamBudgetInfo& info, uint64_t lim, uint64_t cur, uint64_t reclaimable,
+                               const char* source) {
+    const uint64_t used = cur > reclaimable ? cur - reclaimable : 0ull;
+    const uint64_t rem = lim > used ? lim - used : 0ull;
+    if (rem < info.effective_avail) {
+        info.effective_avail = rem;
+        info.cgroup_limited = true;
+        info.cgroup_limit = lim;
+        info.cgroup_source = source != nullptr ? source : "cgroup memory limit";
+    }
+}
+
+// Combined auto RAM-store sizing accounting for physical RAM, Linux cgroup ceilings (#11375),
+// and Windows commit headroom (#11373). `commit_room_bytes` is >= 1e299 on non-commit-limited OSes.
+struct AutoStoreSizing {
+    double gb = 0.0;
+    double ram_room_gb = 0.0;
+    double host_room_gb = 0.0;
+    double commit_room_gb = 1e300;
+    bool cgroup_disabled = false;
+    bool cgroup_shrank = false;
+    bool commit_clamped = false;
+};
+
+inline AutoStoreSizing compute_auto_store_gb(const RamBudgetInfo& ram, double cap_gb, double ctx_gb,
+                                             double commit_room_bytes) {
+    AutoStoreSizing s;
+    s.ram_room_gb = ram.effective_avail == ~uint64_t{0} ? 0.0 : (double) ram.effective_avail / 1e9 - 12.0 - ctx_gb;
+    s.host_room_gb = ram.host_avail == ~uint64_t{0} ? s.ram_room_gb : (double) ram.host_avail / 1e9 - 12.0 - ctx_gb;
+    const bool has_commit_cap = commit_room_bytes < 1e299;
+    s.commit_room_gb = has_commit_cap ? std::max(0.0, commit_room_bytes / 1e9) : 1e300;
+
+    const double room = std::min(s.ram_room_gb, s.commit_room_gb);
+    s.gb = room >= 4.0 ? std::min(cap_gb, room) : 0.0;
+
+    const double host_room = std::min(s.host_room_gb, s.commit_room_gb);
+    const double host_gb = host_room >= 4.0 ? std::min(cap_gb, host_room) : 0.0;
+    s.cgroup_disabled = ram.cgroup_limited && s.gb <= 0.0 && host_gb >= 4.0;
+    s.cgroup_shrank = ram.cgroup_limited && s.gb > 0.0 && host_gb > s.gb + 1.0;
+
+    const double ram_only_gb = s.ram_room_gb >= 4.0 ? std::min(cap_gb, s.ram_room_gb) : 0.0;
+    s.commit_clamped = has_commit_cap && s.commit_room_gb < s.ram_room_gb && (s.gb + 0.5 < ram_only_gb);
+    return s;
+}
+
+// Auto CPU-lane probe selection (#11284):
+// - Non-half alternatives (pcores / node / smt) replace `cores` when faster by > 5% (kLaneGain).
+// - Discarding half of the machine's physical cores (`half`) requires a clear > 12% win (kHalfLaneGain)
+//   so single-socket high-core EPYC hosts do not drop from 48 to 24 threads on minor 1-token barrier
+//   jitter (which costs 9-14% real decode throughput under multi-token DSpark verify windows).
+constexpr double kLaneGainDefault = 0.05;
+constexpr double kHalfLaneGain = 0.12;
+
+inline size_t pick_lane_cfg_index(size_t cur, const std::vector<std::string>& names,
+                                  const std::vector<double>& scores) {
+    if (names.empty() || names.size() != scores.size() || cur >= names.size()) return cur;
+    size_t best_i = cur;
+    for (size_t i = 0; i < scores.size(); ++i) {
+        if (i == cur) continue;
+        const double gain = (names[i] == "half") ? kHalfLaneGain : kLaneGainDefault;
+        if (scores[i] < scores[cur] * (1.0 - gain) && scores[i] < scores[best_i]) {
+            best_i = i;
+        }
+    }
+    return best_i;
+}
+
+// Number of tokens per expert probed in tune_lane(): 1 without DSpark; multi-token verify window
+// (up to 4, clamped to ent_cap) when DSpark is enabled so the probe reflects real speculative decode.
+inline int tune_lane_probe_tokens(bool dspark_active, int max_drafts, int ent_cap) {
+    if (!dspark_active || ent_cap <= 1) return 1;
+    const int target = std::max(2, std::min(4, max_drafts));
+    return std::min(target, ent_cap);
+}
+
+// High-VRAM Ampere sm_86 cards (>= 20 GiB: RTX 3090 / 3090 Ti / A5000 / A40 / A6000) benefit from
+// fat_rows=64 (+9-13% 16K-64K prefill, 0 decode regression, +74 MiB VRAM; #11284); keep <20 GiB at 0.
+inline int sm86_fat_rows_default(uint64_t total_vram_bytes) {
+    return total_vram_bytes >= (20ull << 30) ? 64 : 0;
+}
+
+// #11365: Lightweight CPU-vs-PCIe pre-probe decision before allocating streaming staging VRAM or
+// shrinking hot VRAM expert slots for recent landing slots when DS4_STREAM=1 is opted in.
+// Returns true when even a single PCIe H2D blob transfer takes longer than reading all `k_exp`
+// picks from host RAM (with 1.15x safety margin so borderline hosts proceed to full lane_setup()).
+inline bool stream_preprobe_loses(double pcie_h2d_ms, double cpu_ram_read_ms, int k_exp) noexcept {
+    if (pcie_h2d_ms <= 0.0 || cpu_ram_read_ms <= 0.0 || k_exp <= 0) return false;
+    return pcie_h2d_ms > (double) k_exp * cpu_ram_read_ms * 1.15;
 }
 
 }  // namespace strata::ds4

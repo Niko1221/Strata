@@ -215,11 +215,72 @@ class FetchInOwnFolder(unittest.TestCase):
         with self.assertRaises(pictures.PicturesError) as caught:
             lay.fetch()
         self.assertEqual(caught.exception.code, "unsupported")
-        cfg.update({"model_name": "x", "arch": "deepseek41"})
+        cfg.update({"model_name": "x", "arch": "deepseek"})
         lay.config.write_text(json.dumps(cfg))
         with self.assertRaises(pictures.PicturesError) as caught:
             lay.fetch()
         self.assertEqual(caught.exception.code, "unsupported")
+
+    def test_deepseek41_and_hy41_gguf_fetch_vision_mmproj(self):
+        from strata_control import dsv41_family, hy4_gguf
+        # 1. DeepSeek-V4.1-Flash-1214 downloads mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf
+        ds_dir = self.base / "ds_models" / "deepseek41"
+        ds_dir.mkdir(parents=True)
+        ds_model = ds_dir / dsv41_family.build_file("GSQ-RCO-IQ1_S")
+        ds_model.write_bytes(b"GGUF")
+        ds_cfg = self.base / "strata-dsv41.json"
+        ds_cfg.write_text(json.dumps({"arch": "deepseek41", "exe": "component:strata-dsv41", "args": ["--model", str(ds_model)]}))
+        ds_mirror = self.base / "ds_mirror"
+        ds_mirror.mkdir()
+        (ds_mirror / dsv41_family.MMPROJ_FILE).write_bytes(BODY)
+        with mock.patch.dict(dsv41_family.FILE_BYTES, {dsv41_family.MMPROJ_FILE: len(BODY)}), \
+             mock.patch.object(dsv41_family, "VISION_SHA256", hashlib.sha256(BODY).hexdigest()), \
+             mock.patch.dict(os.environ, {"STRATA_NO_ACQUIRE": ""}):
+            got = pictures.fetch(ds_cfg, engine_dir=self.base, family="deepseek41", endpoint=ds_mirror.as_uri(), online=lambda u: True)
+        self.assertTrue(got["fetched"])
+        self.assertEqual(got["family"], "deepseek41")
+        self.assertEqual(Path(got["mmproj"]), ds_dir / dsv41_family.MMPROJ_FILE)
+        self.assertEqual(Path(got["mmproj"]).read_bytes(), BODY)
+
+        # 2. Hy4.1-Flash GGUF fetches mmproj-Hy4.1-flash-bf16.gguf instead of empty Hy4.0 .strata sources
+        hy_dir = self.base / "hy_models" / "hy4-flash"
+        hy_dir.mkdir(parents=True)
+        hy_model = hy_dir / "Hy4.1-flash-IQ2_CH-00001-of-00002.gguf"
+        hy_model.write_bytes(b"GGUF")
+        hy_cfg = self.base / "strata-hy41.json"
+        hy_cfg.write_text(json.dumps({"arch": "hy4-flash", "exe": "component:strata-hy4", "args": ["--model", str(hy_model)]}))
+        hy_mirror = self.base / "hy_mirror"
+        hy_mirror.mkdir()
+        (hy_mirror / hy4_gguf.VISION_FILE).write_bytes(BODY)
+        with mock.patch.object(hy4_gguf, "VISION_BYTES", len(BODY)), \
+             mock.patch.object(hy4_gguf, "VISION_SHA256", hashlib.sha256(BODY).hexdigest()), \
+             mock.patch.dict(os.environ, {"STRATA_NO_ACQUIRE": ""}):
+            got_hy = pictures.fetch(hy_cfg, engine_dir=self.base, endpoint=hy_mirror.as_uri(), online=lambda u: True)
+        self.assertTrue(got_hy["fetched"])
+        self.assertEqual(got_hy["family"], "hy4-flash")
+        self.assertEqual(Path(got_hy["mmproj"]), hy_dir / hy4_gguf.VISION_FILE)
+        self.assertEqual(Path(got_hy["mmproj"]).read_bytes(), BODY)
+
+        # 3. Hy4.1-Flash GGUF honors explicit --vision-shard path outside model_path.parent
+        ext_dir = self.base / "ext_vision"
+        ext_dir.mkdir()
+        ext_mm = ext_dir / hy4_gguf.VISION_FILE
+        ext_mm.write_bytes(BODY)
+        hy_cfg_vs = self.base / "strata-hy41-vs.json"
+        hy_cfg_vs.write_text(json.dumps({
+            "arch": "hy4-flash",
+            "exe": "component:strata-hy4",
+            "args": ["--model", str(hy_model), "--vision-shard", str(ext_mm)],
+        }))
+        with mock.patch.object(hy4_gguf, "VISION_BYTES", len(BODY)), \
+             mock.patch.object(hy4_gguf, "VISION_SHA256", hashlib.sha256(BODY).hexdigest()):
+            got_vs = pictures.fetch(
+                hy_cfg_vs, engine_dir=self.base,
+                online=lambda u: self.fail("should reuse existing --vision-shard without network"),
+            )
+        self.assertFalse(got_vs["fetched"])
+        self.assertEqual(got_vs["family"], "hy4-flash")
+        self.assertEqual(Path(got_vs["mmproj"]), ext_mm)
 
     def test_an_engine_without_a_picture_reader_is_a_clear_answer(self):
         lay = Layout(self.base)
@@ -239,7 +300,9 @@ class Families(unittest.TestCase):
         self.assertEqual(pictures.family_of({"model_name": "swift-1.5-iq3_s"}, g), "swift")
         self.assertEqual(pictures.family_of({}, Path("Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf")), "swift")
         self.assertIsNone(pictures.family_of({"model_name": "qwen3.6-35b-a3b-q8_0"}, Path("Qwen3.6-35B-A3B-Q8_0.gguf")))
-        self.assertIsNone(pictures.family_of({"arch": "deepseek41"}, None))
+        self.assertEqual(pictures.family_of({"arch": "deepseek41"}, None), "deepseek41")
+        self.assertEqual(pictures.family_of({}, None, "deepseek41"), "deepseek41")
+        self.assertIsNone(pictures.family_of({"arch": "deepseek"}, None))
 
     def test_the_pins_are_the_ones_setup_downloads(self):
         for name, projector, repo in (("qwen", pictures.QWEN, "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"), ("swift", pictures.SWIFT, "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF")):

@@ -31,19 +31,22 @@ test('Linux hwmon folders are read through the injected file functions', async (
   assert.deepEqual(await readLinuxTemperatures({ base: '/missing', read, list }), { cpuTempC: null, ssdTempC: null });
 });
 
-test('the Windows SSD loop gives a value only for a plausible line and goes stale', () => {
+test('the Windows SSD reader gives a value only for a plausible temperature and goes stale', async () => {
   assert.equal(parseSsdLine('ssd 53'), 53);
   assert.equal(parseSsdLine('ssd -'), null);
   assert.equal(parseSsdLine('ssd 400'), null);
   assert.equal(parseSsdLine('something else'), undefined);
   let clock = 1000;
-  const child = Object.assign(new EventEmitter(), { stdout: Object.assign(new EventEmitter(), { unref() {} }), unref() {}, kill() {} });
-  const reader = createWindowsSsdReader({ spawnFn: () => child, now: () => clock });
-  assert.equal(reader.read(), null, 'no line yet');
-  child.stdout.emit('data', 'ssd 47\r\n');
-  assert.equal(reader.read(), 47);
-  clock += 10 * 60 * 1000;
-  assert.equal(reader.read(), null, 'an old value is not shown');
+  let resolveTemp;
+  const reader = createWindowsSsdReader({ fetchTemp: () => new Promise(r => { resolveTemp = r; }), now: () => clock });
+  try {
+    assert.equal(reader.read(), null, 'no reading yet');
+    resolveTemp({ ok: true, ssdTempC: 47 });
+    await new Promise(r => setImmediate(r));
+    assert.equal(reader.read(), 47);
+    clock += 10 * 60 * 1000;
+    assert.equal(reader.read(), null, 'an old value is not shown');
+  } finally { reader.stop(); }
 });
 
 test('GPU energy adds up the held power over the time between ticks, at most 5 s of a gap', () => {
@@ -82,8 +85,8 @@ test('shell prefs: defaults, a valid port, automatic, a refused port, the tray, 
   try {
     const file = join(dir, 'sub', 'shell-prefs.json');
     assert.deepEqual(readShellPrefs(file), DEFAULTS);
-    assert.deepEqual(writeShellPrefs({ port: 47900 }, file), { port: 47900, tray: false, language: 'en' });
-    assert.deepEqual(writeShellPrefs({ tray: true, language: 'de' }, file), { port: 47900, tray: true, language: 'de' });
+    assert.deepEqual(writeShellPrefs({ port: 47900 }, file), { port: 47900, tray: false, language: 'en', windowDrawing: 'auto' });
+    assert.deepEqual(writeShellPrefs({ tray: true, language: 'de' }, file), { port: 47900, tray: true, language: 'de', windowDrawing: 'auto' });
     assert.throws(() => writeShellPrefs({ port: 80 }, file), /between 1024 and 65535/);
     assert.throws(() => writeShellPrefs({ port: 70000 }, file), /between 1024 and 65535/);
     assert.equal(readShellPrefs(file).port, 47900, 'a refused port changes nothing');
@@ -91,7 +94,7 @@ test('shell prefs: defaults, a valid port, automatic, a refused port, the tray, 
     assert.equal(writeShellPrefs({ language: 'xx' }, file).language, 'de', 'an unknown language is ignored');
     writeFileSync(file, '{ not json');
     assert.deepEqual(readShellPrefs(file), DEFAULTS);
-    assert.deepEqual(cleanPrefs({ port: '47831', tray: 'yes', language: 'ko' }), { port: 0, tray: false, language: 'ko' });
+    assert.deepEqual(cleanPrefs({ port: '47831', tray: 'yes', language: 'ko' }), { port: 0, tray: false, language: 'ko', windowDrawing: 'auto' });
     assert.ok(validPort(1024) && validPort(65535) && !validPort(1023) && !validPort(65536) && !validPort(47.5));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -185,7 +188,8 @@ test('the port, tray, sound and notification rows are in Settings, and only the 
   const settings = readFileSync(new URL('../src/screens/Settings.tsx', import.meta.url), 'utf8');
   assert.match(settings, /label: 'Sound when work finishes'/);
   assert.match(settings, /label: 'Notify me when Strata needs an answer'/);
-  assert.match(settings, /\.\.\.\(shell\?\.tray \? \[\{ section: 'General', label: 'Minimise to tray'/);
+  assert.match(settings, /shell\?\.tray \? \[[\s\S]*'Minimize to menu bar' : 'Minimize to tray'/);
+  assert.match(settings, /'Keep running when closed'/);
   assert.match(settings, /\.\.\.\(shell\?\.desktop \? \[\{ section: 'General', label: 'App port'/);
   const store = readFileSync(new URL('../src/lib/store.ts', import.meta.url), 'utf8');
   assert.match(store, /frame\.code === 'waiting-approval'/);

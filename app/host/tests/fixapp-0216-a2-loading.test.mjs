@@ -23,12 +23,11 @@ test('loading is not "no installation": the version list is awaited with a statu
   assert.equal(catalogLoading({ available: false, catalog: null, error: 'Connect a local Strata installation.', checking: false }), false, 'a real no-installation answer keeps Connect engine');
 });
 
-test('the page draws the status line before the Connect block, with a live region', () => {
-  const w = src('components/GuidedSetup.tsx');
-  assert.match(w, /<\/> : catalogLoading\(native\) \? <div className="onboard-engine-connect" role="status"/);
-  assert.ok(w.indexOf('catalogLoading(native)') < w.indexOf('tr("Connect your Strata installation")'), 'the loading line comes before the Connect block');
-  assert.match(w, /\{tr\("Checking what your computer can run…"\)\}/);
-  assert.match(w, /: tr\("This takes a few seconds\."\)\}/);   // after 12 s the same slot says it is still working (FIX2-APP A9)
+test('Chat shows the pending hardware status before deciding which model to offer', () => {
+  const chat = src('components/ChatWelcome.tsx');
+  assert.match(chat, /Checking your computer…/);
+  assert.match(chat, /role="status"/);
+  assert.match(chat, /installedListPending\(native\)/);
 });
 
 test('the words of this lane (A1, A2, A3) are in the catalog in all supported languages', () => {

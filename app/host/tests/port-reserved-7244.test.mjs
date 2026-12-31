@@ -20,8 +20,8 @@ test('the host reads the reserved notice and keeps the older ones as they were',
 test('the page says the port is reserved, in every language, with both port numbers and the way out', async () => {
   const store = await readFile(new URL('../src/lib/store.ts', import.meta.url), 'utf8');
   const en = JSON.parse(await readFile(new URL('../src/locales/en.json', import.meta.url), 'utf8'));
-  assert.match(store, /shell\.portNotice\?\.reserved\)pushToast\('warn',tr\('Port \{0\} is reserved by the system',\[shell\.portNotice\.wanted\]\),tr\('/);
-  assert.ok(store.includes(`tr('${en.portReservedBody}',[shell.portNotice.wanted,shell.portNotice.used])`), 'the toast uses the catalog sentence word for word');
+  assert.match(store, /const ports=\[portNotice\.wanted,portNotice\.used\];[\s\S]*portNotice\.reserved\)pushToast\('warn',tr\('Port \{0\} is reserved by the system',ports\),tr\('/);
+  assert.ok(store.includes(`tr('${en.portReservedBody}',ports)`), 'the toast uses the catalog sentence word for word');
   assert.match(en.portReservedBody, /WSL/);
   assert.match(en.portReservedBody, /Settings and set App port/);
   for (const lang of ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv']) {

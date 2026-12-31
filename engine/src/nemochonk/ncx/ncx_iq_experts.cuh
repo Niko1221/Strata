@@ -19,12 +19,18 @@ struct VerifyBuf {
 };
 static VerifyBuf g_vb[16];
 
-inline VerifyBuf* ensure_vbuf() {
+inline VerifyBuf* ensure_vbuf(cudaStream_t st = nullptr) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
     dev &= 15;
     VerifyBuf& v = g_vb[dev];
     if (v.ready) return &v;
+    if (st != nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+    }
     if (cudaMalloc(&v.it_exp, MAX_VP * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&v.it_cnt, MAX_VP * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&v.it_p,   MAX_VP * 4 * sizeof(int)) != cudaSuccess ||
@@ -144,6 +150,24 @@ __global__ void __launch_bounds__(256) k_iq_w1_single(
     }
 }
 
+template <int CODE>
+__device__ __forceinline__ bool iq_lane_x_nonzero(const int8_t* __restrict__ xq_sb,
+                                                  const float2* __restrict__ xd_sb, int lane) {
+    const int ib = lane >> 2;
+    if (xd_sb[ib].x == 0.0f) return false;
+    if constexpr (CODE == DC_Q4_K) {
+        return true;  // Q4_K subtracts w.s1 * xd.y (32-elem sub-block sum)
+    } else if constexpr (CODE >= DC_R4_IQ3S_32 && CODE <= DC_R4_IQ1_16) {
+        const int sub = lane & 3;
+        const int x0 = *reinterpret_cast<const int*>(xq_sb + ib * 32 + sub * 4);
+        const int x1 = *reinterpret_cast<const int*>(xq_sb + ib * 32 + 16 + sub * 4);
+        return (x0 | x1) != 0;
+    } else {
+        const int2 x01 = *reinterpret_cast<const int2*>(xq_sb + lane * 8);
+        return (x01.x | x01.y) != 0;
+    }
+}
+
 template <int CODE, int RW>
 __device__ __forceinline__ void w2_rows_1(const uint8_t* __restrict__ base, int r0, int lane,
                                           const int8_t* __restrict__ xq, const float2* __restrict__ xd,
@@ -151,12 +175,11 @@ __device__ __forceinline__ void w2_rows_1(const uint8_t* __restrict__ base, int 
     constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
-    const int ib = lane >> 2;
     #pragma unroll 1
     for (int sbi = 0; sbi < 16; ++sbi) {
-        const float dx = xd[sbi * 8 + ib].x;
-        if (!__any_sync(0xffffffffu, dx != 0.0f)) continue;
-        if (dx != 0.0f) {
+        const bool nz = iq_lane_x_nonzero<CODE>(xq + sbi * 256, xd + sbi * 8, lane);
+        if (!__any_sync(0xffffffffu, nz)) continue;
+        if (nz) {
             #pragma unroll
             for (int j = 0; j < RW; ++j) {
                 const uint8_t* sb = base + ((size_t)(r0 + j) * 16 + (size_t)sbi) * (size_t)SBB;
@@ -389,16 +412,15 @@ __device__ __forceinline__ void w2_stage_dedup(
     constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
-    const int ib = lane >> 2;
     #pragma unroll
     for (int u = 0; u < 4; ++u) {
-        bool any_lane = false;
+        unsigned qmask = 0u;
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            if (q < cnt && xd[q][u * 8 + ib].x != 0.0f) any_lane = true;
+            if (q < cnt && iq_lane_x_nonzero<CODE>(xq[q] + u * 256, xd[q] + u * 8, lane)) qmask |= (1u << q);
         }
-        if (!__any_sync(0xffffffffu, any_lane)) continue;
-        if (any_lane) {
+        if (!__any_sync(0xffffffffu, qmask != 0u)) continue;
+        if (qmask != 0u) {
             #pragma unroll
             for (int j = 0; j < RW; ++j) {
                 const uint8_t* sb = base + ((size_t)(r0 + j) * 16 + (size_t)(sb0 + u)) * (size_t)SBB;
@@ -406,7 +428,7 @@ __device__ __forceinline__ void w2_stage_dedup(
                 iq_decode_lane<CODE>(sb, lane, w);
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    if (q < cnt && xd[q][u * 8 + ib].x != 0.0f) {
+                    if (qmask & (1u << q)) {
                         acc[j][q] += iq_lane_dot_q8<CODE>(w, xq[q] + u * 256, xd[q] + u * 8, lane);
                     }
                 }
@@ -780,7 +802,8 @@ __global__ void __launch_bounds__(256) k_iq_tc_w1(
 
     float* sh = reinterpret_cast<float*>(sm1);  // [8][128] = 4096 B
     const int rA = warp * 16 + g, rB = rA + 8;
-    #pragma unroll 1
+    // Unrolled: a run-time n would index acc[n] dynamically, which keeps all of acc in local memory (STACK) for the MMA loop above as well.
+    #pragma unroll
     for (int n = 0; n < NT; ++n) {
         if (n * 8 >= cnt) break;
         __syncthreads();
@@ -1208,7 +1231,7 @@ inline void launch_iq_experts(
     static const int dedup_env = std::getenv("NCX_IQ_DEDUP") ? std::atoi(std::getenv("NCX_IQ_DEDUP")) : -1;
     const bool dedup_on = (dedup_env >= 0) ? (dedup_env != 0) : (g_iq_dedup_default != 0);
     if (dedup_on && g_cur_T >= 2 && g_cur_T <= 8 && np >= 2 && np <= MAX_VP) {
-        if (VerifyBuf* vb = ensure_vbuf()) {
+        if (VerifyBuf* vb = ensure_vbuf(st)) {
             k_group_verify_iq<<<1, 128, 0, st>>>(tab, d_ids, d_pairs, np, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it);
             if (g_expert_mode != 2) {
                 k_iq_w1_dedup<<<dim3(4096 / 64, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.z, K10, clamp_scale, sc.aq);

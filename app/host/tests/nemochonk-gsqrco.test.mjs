@@ -42,9 +42,10 @@ test('GSQ-RCO builds, filenames, sizes and release switch mirror Python and nemo
   assert.equal(NEMOCHONK_GSQRCO_RELEASED, true);
   assert.equal(cat.NEMOCHONK_GSQRCO_RELEASED, true);
   assert.equal(sourcesJson.gsqrco_released, true);
-  assert.equal(sourcesJson.gsqrco_sources.length, 2);
+  assert.equal(sourcesJson.gsqrco_sources.length, 3);
   assert.match(sourcesJson.gsqrco_sources[0].base, /ISTA-DASLab\/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF\/resolve\/e91443894077fb5c48c426c242fe05e277bf9137/);
   assert.match(sourcesJson.gsqrco_sources[1].base, /ISTA-DASLab\/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF\/resolve\/main$/);
+  assert.match(sourcesJson.gsqrco_sources[2].base, /modelscope\.cn\/models\/ISTA-DASLab\/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF\/resolve\/master$/);
   assert.match(python, /^GSQRCO_RELEASED = True/m);
   assert.match(python, /^GSQRCO_SOURCE_BASE = ""/m);
 

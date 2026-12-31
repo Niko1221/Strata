@@ -14,12 +14,27 @@
     const parts = []; let start = 0, i = 0;
     const push = (end, math) => { if (start < i) parts.push({raw: text.slice(start, i)}); parts.push(math); start = i = end; };
     while (i < text.length) {
-      // Code takes precedence, including incomplete fences while streaming.
-      const fence = (i === 0 || text[i - 1] === "\n") && text.slice(i).match(/^ {0,3}(`{3,}|~{3,})[^\n]*\n/);
-      if (fence) {
-        const marker = fence[1][0], count = fence[1].length;
-        const end = new RegExp("^ {0,3}" + marker + "{" + count + ",}[ \\t]*(?:\\n|$)", "m").exec(text.slice(i + fence[0].length));
-        i = end ? i + fence[0].length + end.index + end[0].length : text.length; continue;
+      if (i === 0 || text[i - 1] === "\n") {
+        // List markers and quote prefixes belong to the container. Skip the
+        // entire fence, including an unfinished snippet, before scanning for $.
+        const line = text.slice(i);
+        const fence = line.match(/^([ \t>]*)(?:([-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})[^\n]*\n/);
+        if (fence) {
+          const marker = fence[3], quotes = fence[1].split(">").length - 1;
+          const closing = /^([ \t>]*)(`{3,}|~{3,})[ \t]*\r?$/gm;
+          closing.lastIndex = i + fence[0].length;
+          i = text.length;
+          for (let end; (end = closing.exec(text)); ) {
+            if (end[2][0] !== marker[0] || end[2].length < marker.length || end[1].split(">").length - 1 !== quotes) continue;
+            if (!quotes && !fence[2] && fence[1].length <= 3 && end[1].length > 3) continue;
+            i = closing.lastIndex;
+            break;
+          }
+          continue;
+        }
+        // A dollar sign may be part of a reference destination.
+        const target = line.match(/^ {0,3}\[[^\[\]\n]+\]:[ \t]+https?:\/\/\S+[ \t]*(?:\r?\n|$)/i);
+        if (target) { i += target[0].length; continue; }
       }
       if (text[i] === "`" && !escaped(text, i)) {
         const ticks = text.slice(i).match(/^`+/)[0]; let end = text.indexOf(ticks, i + ticks.length);

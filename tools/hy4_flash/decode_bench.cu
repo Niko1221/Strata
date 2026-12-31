@@ -296,7 +296,13 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&S));
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, 0);
-    g_peak = 2.0 * prop.memoryClockRate * 1e3 * (prop.memoryBusWidth / 8) / 1e9;
+    int mem_clock_khz = 0;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    ck(cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, 0));
+#else
+    mem_clock_khz = prop.memoryClockRate;
+#endif
+    g_peak = 2.0 * mem_clock_khz * 1e3 * (prop.memoryBusWidth / 8) / 1e9;
     std::printf("device %s, theoretical peak %.0f GB/s\n", prop.name, g_peak);
     if (sec == "all" || sec == "single") section_single();
     if (sec == "all" || sec == "heads") section_heads();

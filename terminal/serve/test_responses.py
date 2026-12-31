@@ -12,6 +12,7 @@ import io
 import json
 import socket
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -19,7 +20,7 @@ from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import responses  # noqa: E402
+from serve import frontend, responses  # noqa: E402
 from serve.frontend import ChatTemplate, Event, ToolCall  # noqa: E402
 from serve.responses import (Assembler, ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
                              prompt_tools, request_tools, client_found_tools, template_kwargs, text_format,
@@ -135,7 +136,11 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["mcp_fs.read"], ("mcp_fs", "read", "function"))
         self.assertEqual(names["apply_patch"], (None, "apply_patch", "custom"))
         self.assertEqual(skipped, ["web_search"])
-        self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": "none"})[0])
+        # #8649 / #7546: tool_choice "none" keeps its tools (the prompt stays the conversation's cached prefix;
+        # the route reads no call and the engine bans the dialect's opener)
+        self.assertEqual([t["name"] for t in request_tools({"tools": TOOLS, "tool_choice": "none"})[0]],
+                         ["exec_command"])
+        self.assertIsNone(request_tools({"tools": [], "tool_choice": "none"})[0])
 
     def test_additional_tools_input_items_are_accepted(self):
         """#782: Codex sends an `additional_tools` input item; it used to be refused with a 400."""
@@ -1167,6 +1172,32 @@ class ForcedToolChoice(Server):
                 self.assertEqual([o["type"] for o in r["output"]], ["message"])
                 self.assertEqual(log.getvalue().count("[strata] tool_choice"), 1, log.getvalue())
 
+    def test_none_keeps_the_tools_in_the_prompt_and_reads_no_call(self):
+        """#8649 / #7546: "none" renders the same prompt as absent / "auto" (the cached prefix) and no function_call
+        comes back even when the model writes a valid call for a declared tool."""
+        call = "</think>\n\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\ncat a.txt\n</parameter>\n" \
+               "</function>\n</tool_call>"
+
+        def says_call(ids, max_new, sampling, cancel, embeddings=None):
+            self.engine.prompts.append(list(ids))
+            for t in (self.tok.encode(call, parse_special=True) + self.tok.encode("<|im_end|>", parse_special=True))[:max_new]:
+                if cancel.is_set():
+                    return
+                yield t
+        first_prompt = None
+        for extra in ({}, {"tool_choice": "auto"}, {"tool_choice": "none"}):
+            with self.subTest(extra=extra):
+                self.engine.prompts, self.engine.generate = [], says_call
+                code, r = self.post(self.request(**extra))
+                self.assertEqual(code, 200, r)
+                self.assertEqual([o["type"] for o in r["output"]],
+                                 ["message"] if extra.get("tool_choice") == "none" else ["function_call"], r)
+                self.assertIn("Runs a command.", self.tok.decode(self.engine.prompts[0]))   # tools: also under "none"
+                if first_prompt is not None:
+                    self.assertEqual(self.engine.prompts[0], first_prompt)      # identical prefix
+                else:
+                    first_prompt = self.engine.prompts[0]
+
     def test_a_too_long_compaction_prompt_keeps_the_force_on_its_second_try(self):
         """The fallback of #924 renders the request again: the opening must be in that prompt too."""
         self.svc.codex_compaction_cache = True
@@ -1236,9 +1267,9 @@ class CodexCompactionOverHttp(Server):
         self.parser_tools = []
         run = self.svc.run
 
-        def recorded(ids, thinking, tools, *rest):
+        def recorded(ids, thinking, tools, *rest, **kw):
             self.parser_tools.append(tools)
-            return run(ids, thinking, tools, *rest)
+            return run(ids, thinking, tools, *rest, **kw)
         self.svc.run = recorded
 
     def compaction(self, meta, output="before", between=None, **extra):
@@ -1292,6 +1323,24 @@ class CodexCompactionOverHttp(Server):
         self.assertEqual(again, plain)
         self.assertEqual(self.parser_tools[-1], None)
 
+
+    def test_a_compaction_with_tool_choice_none_keeps_the_kept_tools_and_parses_no_call(self):
+        """#8649 / #7546 on the cached route: the compaction request sends tools: [] with tool_choice "none" - the kept
+        conversation tools stay in the prompt (the cache's whole point), the parser gets none and parse_tools=False,
+        and the model's tool-call markup comes back as plain text (zero function_call)."""
+        seen, run = [], self.svc.run
+
+        def recorded(ids, thinking, tools, *rest, **kw):
+            seen.append((tools, kw.get("parse_tools")))
+            return run(ids, thinking, tools, *rest, **kw)
+        self.svc.run = recorded
+        self.addCleanup(setattr, self.svc, "run", run)
+        prompt, code, r = self.compaction(codex_meta("compaction"), tool_choice="none")
+        self.assertEqual(code, 200, r)
+        self.assertTrue(prompt.startswith(self.first_prompt + CALL + "<|im_end|>"))   # the cached conversation ...
+        self.assertIn("Runs a command.", prompt[:prompt.index("<|im_end|>")])          # ... with its tools shown
+        self.assertEqual(seen[-1], (None, False))               # parser: the request's tools (none), no call parsing
+        self.assertNotIn("function_call", [o["type"] for o in r["output"]], r)
 
     def test_a_request_that_fails_leaves_the_kept_tools_as_they_were(self):
         before, code, r = self.compaction(codex_meta("compaction"))
@@ -1563,6 +1612,172 @@ class AssemblerSnapshots(unittest.TestCase):
         self.assertEqual(asm.response["output"][4]["arguments"]["paths"], ["a/b.py"])
         self.assertEqual(asm.response["usage"]["input_tokens_details"]["cached_tokens"], 80)
         self.assertEqual(done_items[1]["item"]["content"][0]["text"], "Hello world")
+
+
+# Minimal Muse-Glimmer-shaped Jinja template enforcing Muse's tool-name requirement
+# (`tool message has no name and no matching tool_call_id`, #11839).
+MUSE_TOOL_NAME_TEMPLATE = (
+    "{{ bos_token }}"
+    "{%- for m in messages -%}"
+    "{%- if m.role == 'user' -%}<|start|>user<|message|>{{ m.content }}<|eot|>"
+    "{%- elif m.role == 'assistant' -%}<|start|>assistant"
+    "{%- if m.content %} to=commentary<|message|>{{ m.content }}<|eom|>{% endif %}"
+    "{%- for c in m.tool_calls or [] %} to={{ c.function.name }}<|message|>"
+    "<atem:function_calls><atem:invoke name=\"{{ c.function.name }}\"></atem:invoke></atem:function_calls>"
+    "{%- if not loop.last %}<|eom|>{% else %}<|eot|>{% endif %}{% endfor %}"
+    "{%- if not (m.tool_calls or []) %}<|eot|>{% endif %}"
+    "{%- elif m.role == 'tool' -%}"
+    "{%- if not m.name %}{{ raise_exception('tool message has no name and no matching tool_call_id') }}{% endif -%}"
+    "<|start|>{{ m.name }} to=assistant<|message|>{{ m.content }}<|eot|>"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt %}<|start|>assistant{% endif -%}"
+)
+
+
+class AssistantTextBetweenCallAndOutput(unittest.TestCase):
+    """#11839: assistant text between a function_call and its function_call_output stays on the same turn."""
+
+    def test_text_after_call_matches_text_before_call_on_muse(self):
+        frontend.use_family("muse")
+        self.addCleanup(frontend.use_family, None)
+        user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "list files"}]}
+        call = {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": '{"command":"ls"}'}
+        text = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Listing."}]}
+        out = {"type": "function_call_output", "call_id": "c1", "output": "a.py"}
+
+        after = input_messages({"model": "muse-glimmer-1.5-30b", "input": [user, call, text, out]})
+        before = input_messages({"model": "muse-glimmer-1.5-30b", "input": [user, text, call, out]})
+        self.assertEqual(after, before)
+        self.assertEqual(after, [
+            {"role": "user", "content": "list files"},
+            {"role": "assistant", "content": "Listing.", "tool_calls": [
+                {"function": {"name": "Bash", "arguments": {"command": "ls"}}}]},
+            {"role": "tool", "content": "a.py", "name": "Bash"},
+        ])
+
+    def test_two_calls_then_text_then_reversed_outputs_and_text_after_result(self):
+        frontend.use_family("muse")
+        self.addCleanup(frontend.use_family, None)
+        msgs = input_messages({"input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "check both"}]},
+            {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": '{"command":"ls"}'},
+            {"type": "function_call", "call_id": "c2", "name": "Read", "arguments": '{"path":"a.py"}'},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]},
+            {"type": "function_call_output", "call_id": "c2", "output": "print(1)"},
+            {"type": "function_call_output", "call_id": "c1", "output": "a.py"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+        ]})
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "tool", "tool", "assistant"])
+        self.assertEqual(msgs[1]["content"], "Checking.")
+        self.assertEqual([c["function"]["name"] for c in msgs[1]["tool_calls"]], ["Bash", "Read"])
+        self.assertEqual([(m["name"], m["content"]) for m in msgs[2:4]], [("Bash", "a.py"), ("Read", "print(1)")])
+        self.assertEqual(msgs[4], {"role": "assistant", "content": "Done."})
+
+    def test_interleaved_and_multi_text_cases_and_preserved_turn_boundaries(self):
+        frontend.use_family("muse")
+        self.addCleanup(frontend.use_family, None)
+        # Text before and after a call stays in one assistant turn so the output keeps its name.
+        both = input_messages({"input": [
+            {"type": "message", "role": "user", "content": "go"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "First."}]},
+            {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": "{}"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Second."}]},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ]})
+        self.assertEqual([m["role"] for m in both], ["user", "assistant", "tool"])
+        self.assertEqual(both[1]["content"], "First.\nSecond.")
+        self.assertEqual(both[2]["name"], "Bash")
+
+        # Text between two calls of the same turn keeps both calls and reorders/names their outputs.
+        between = input_messages({"input": [
+            {"type": "message", "role": "user", "content": "go"},
+            {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": "{}"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Mid."}]},
+            {"type": "function_call", "call_id": "c2", "name": "Read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c2", "output": "r2"},
+            {"type": "function_call_output", "call_id": "c1", "output": "r1"},
+        ]})
+        self.assertEqual([m["role"] for m in between], ["user", "assistant", "tool", "tool"])
+        self.assertEqual(between[1]["content"], "Mid.")
+        self.assertEqual([(m["name"], m["content"]) for m in between[2:]], [("Bash", "r1"), ("Read", "r2")])
+
+        # Reasoning before call + text after call matches reasoning + text + call byte-for-byte.
+        rs = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "plan"}]}
+        fc = {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": "{}"}
+        tx = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Listing."}]}
+        out = {"type": "function_call_output", "call_id": "c1", "output": "a.py"}
+        self.assertEqual(
+            input_messages({"input": [{"role": "user", "content": "go"}, rs, fc, tx, out]}),
+            input_messages({"input": [{"role": "user", "content": "go"}, rs, tx, fc, out]}),
+        )
+
+        # Empty assistant text between call and output does not split the turn.
+        empty = input_messages({"input": [
+            {"role": "user", "content": "go"}, fc,
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]}, out,
+        ]})
+        self.assertEqual([m["role"] for m in empty], ["user", "assistant", "tool"])
+        self.assertEqual(empty[2]["name"], "Bash")
+
+        # An agent_message arriving after the call+text still waits until after the call's output.
+        agent_msg = {"type": "agent_message", "author": "/root", "recipient": "/root/w", "content": "ping"}
+        held = input_messages({"input": [{"role": "user", "content": "go"}, fc, tx, agent_msg, out]})
+        self.assertEqual([m["role"] for m in held], ["user", "assistant", "tool", "user"])
+        self.assertEqual(held[2]["name"], "Bash")
+
+        # Consecutive assistant messages without tool calls remain separate turns.
+        plain = input_messages({"input": [
+            {"role": "user", "content": "go"},
+            {"type": "message", "role": "assistant", "content": "One."},
+            {"type": "message", "role": "assistant", "content": "Two."},
+        ]})
+        self.assertEqual(plain, [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "One."},
+            {"role": "assistant", "content": "Two."},
+        ])
+
+    def test_http_muse_streaming_and_non_streaming_render_identically(self):
+        frontend.use_family("muse")
+        self.addCleanup(frontend.use_family, None)
+        user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "list files"}]}
+        call = {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": '{"command":"ls"}'}
+        text = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Listing."}]}
+        out = {"type": "function_call_output", "call_id": "c1", "output": "a.py"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl_path = Path(tmp) / "chat_template.jinja"
+            tpl_path.write_text(MUSE_TOOL_NAME_TEMPLATE, encoding="utf-8")
+            tpl = ChatTemplate(tpl_path)
+            tok = ByteTokenizer()
+            eng = MockEngine(tok, " to=user<|message|>Found a.py.<|eot|>", max_context=4096)
+            svc = Service(eng, tok, tpl, model_name="muse-glimmer-1.5-30b")
+            httpd = serve(svc, port=0)
+            try:
+                port = httpd.server_address[1]
+                for stream in (False, True):
+                    prompts = {}
+                    for label, items in (("after", [user, call, text, out]), ("before", [user, text, call, out])):
+                        eng.last_prompt = None
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                        try:
+                            with contextlib.redirect_stdout(io.StringIO()):
+                                c.request("POST", "/v1/responses", json.dumps({
+                                    "model": "muse-glimmer-1.5-30b", "stream": stream, "input": items,
+                                }).encode(), {"Content-Type": "application/json"})
+                                r = c.getresponse()
+                                raw = r.read().decode()
+                        finally:
+                            c.close()
+                        self.assertEqual(r.status, 200, (stream, label, raw))
+                        prompts[label] = tok.decode(eng.last_prompt)
+                        self.assertIn("to=commentary<|message|>Listing.<|eom|>", prompts[label])
+                        self.assertIn("<|start|>Bash to=assistant<|message|>a.py<|eot|>", prompts[label])
+                    self.assertEqual(prompts["after"], prompts["before"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

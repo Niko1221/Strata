@@ -96,3 +96,56 @@ test('a demo install never becomes a real file or a real applied image model', a
   assert.equal(real.library().variants[0].state, 'available');
   assert.equal(real.library().applied, 'off');
 });
+test('real downloads honour STRATA_SOURCE=modelscope and download-source.json with HF fallback', async t => {
+  const savedEnv = {
+    STRATA_SOURCE: process.env.STRATA_SOURCE,
+    MODELSCOPE_ENDPOINT: process.env.MODELSCOPE_ENDPOINT,
+    HF_ENDPOINT: process.env.HF_ENDPOINT,
+    STRATA_SETTINGS_FILE: process.env.STRATA_SETTINGS_FILE,
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  delete process.env.HF_ENDPOINT;
+  delete process.env.STRATA_SETTINGS_FILE;
+  process.env.STRATA_SOURCE = 'modelscope';
+  process.env.MODELSCOPE_ENDPOINT = 'https://ms.example/';
+  const attempts = [];
+  const { service } = fixture(t, {
+    real: true,
+    catalog: smallCatalog,
+    fetcher: async url => {
+      attempts.push(url);
+      if (url.startsWith('https://ms.example/')) return new Response('Unavailable', { status: 503 });
+      return new Response(data);
+    },
+  });
+  assert.equal(
+    service.library().variants[0].downloadUrl,
+    `https://ms.example/models/${smallCatalog.repo}/resolve/master/${smallCatalog.variants[0].file}`,
+  );
+  service.install('q4'); await service.whenIdle();
+  assert.equal(service.library().variants[0].state, 'installed');
+  assert.deepEqual(attempts, [
+    `https://ms.example/models/${smallCatalog.repo}/resolve/master/${smallCatalog.variants[0].file}`,
+    `https://huggingface.co/${smallCatalog.repo}/resolve/${smallCatalog.revision}/${smallCatalog.variants[0].file}`,
+  ]);
+
+  // Saved download-source.json beside STRATA_SETTINGS_FILE is also honoured when STRATA_SOURCE is unset
+  delete process.env.STRATA_SOURCE;
+  const { writeFileSync } = await import('node:fs');
+  const seen = [];
+  const second = fixture(t, {
+    real: true,
+    catalog: smallCatalog,
+    fetcher: async url => { seen.push(url); return new Response(data); },
+  });
+  process.env.STRATA_SETTINGS_FILE = join(second.dataDir, 'app-settings.json');
+  writeFileSync(join(second.dataDir, 'download-source.json'), JSON.stringify({ download_source: 'modelscope' }));
+  second.service.install('q4'); await second.service.whenIdle();
+  assert.equal(second.service.library().variants[0].state, 'installed');
+  assert.equal(seen[0], `https://ms.example/models/${smallCatalog.repo}/resolve/master/${smallCatalog.variants[0].file}`);
+});

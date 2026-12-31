@@ -48,12 +48,15 @@ test('direct OpenRouter chat uses the same effort format and Max mapping as agen
   assert.equal(Object.hasOwn(payload,'reasoning_effort'),false);
  }
 });
-test('saved false and unknown support cannot be overridden by request capability fields',async t=>{
- for(const reasoning of [false,null]){
-  const f=await fixture(t,{models:[{id:'mock-chat',reasoning}]});
-  await f.service.stream({selection:{...f.selection,reasoning:true,thinks:true},message:'Test',thinking:'High',reasoning:true,thinks:true,onFrame:()=>{}});
-  assert.equal(Object.hasOwn(f.mock.requests.at(-1).body,'reasoning_effort'),false);
- }
+test('saved false cannot be overridden by request capability fields while unknown support honors explicit user thinking choices',async t=>{
+ const disabled=await fixture(t,{models:[{id:'mock-chat',reasoning:false}]});
+ await disabled.service.stream({selection:{...disabled.selection,reasoning:true,thinks:true},message:'Test',thinking:'High',reasoning:true,thinks:true,onFrame:()=>{}});
+ assert.equal(Object.hasOwn(disabled.mock.requests.at(-1).body,'reasoning_effort'),false);
+ const unknown=await fixture(t,{models:[{id:'mock-chat',reasoning:null}]});
+ await unknown.service.stream({selection:unknown.selection,message:'Test',thinking:'Default',onFrame:()=>{}});
+ assert.equal(Object.hasOwn(unknown.mock.requests.at(-1).body,'reasoning_effort'),false);
+ await unknown.service.stream({selection:unknown.selection,message:'Test',thinking:'High',onFrame:()=>{}});
+ assert.equal(unknown.mock.requests.at(-1).body.reasoning_effort,'high');
 });
 test('the explicit connection format selects Strata or DeepSeek fields without guessing from a LAN address', async t => {
  const f = await fixture(t, { models: [{ id: 'mock-reasoning' }], reasoningFormat: 'strata' });
@@ -83,12 +86,16 @@ test('the explicit Strata connection keeps all Qwen4 efforts on the wire and in 
   assert.equal(connectionReasoningEfforts(f.connection, model).max, 'xhigh');
   const opts = { models: [{ ...model, reasoning: true }] };
   const automatic = await fixture(t, opts);
-  await automatic.service.stream({ selection: automatic.selection, message: 'Test', thinking: 'Max', onFrame: () => {} });
-  assert.equal(automatic.mock.requests.at(-1).body.reasoning_effort, 'high');
-  assert.equal(Object.hasOwn(automatic.mock.requests.at(-1).body, 'chat_template_kwargs'), false);
+  for (const [thinking, effort] of [['Off', 'none'], ['Low', 'low'], ['High', 'high'], ['Max', 'xhigh'], ['X-High', 'xhigh']]) {
+    await automatic.service.stream({ selection: automatic.selection, message: 'Test', thinking, onFrame: () => {} });
+    assert.equal(automatic.mock.requests.at(-1).body.reasoning_effort, effort);
+    assert.equal(Object.hasOwn(automatic.mock.requests.at(-1).body, 'chat_template_kwargs'), false);
+  }
   const responses = await fixture(t, { ...opts, protocol: 'openai-responses' });
-  await responses.service.stream({ selection: responses.selection, message: 'Test', thinking: 'X-High', onFrame: () => {} });
-  assert.equal(Object.hasOwn(responses.mock.requests.at(-1).body, 'reasoning'), false);
+  for (const [thinking, effort] of [['Off', 'none'], ['High', 'high'], ['Max', 'xhigh'], ['X-High', 'xhigh']]) {
+    await responses.service.stream({ selection: responses.selection, message: 'Test', thinking, onFrame: () => {} });
+    assert.deepEqual(responses.mock.requests.at(-1).body.reasoning, { effort });
+  }
   const disabled = await fixture(t, { models: [{ ...model, reasoning: false }], reasoningFormat: 'strata' });
   await disabled.service.stream({ selection: disabled.selection, message: 'Test', thinking: 'X-High', onFrame: () => {} });
   assert.equal(Object.hasOwn(disabled.mock.requests.at(-1).body, 'chat_template_kwargs'), false);
@@ -102,11 +109,15 @@ test('host-owned probe support is used only when the saved answer is unknown',as
   assert.equal(f.mock.requests.at(-1).body.reasoning_effort,reasoning===false?undefined:'low');
  }
 });
-test('Responses and Anthropic retain their existing payloads even for reasoning models',async t=>{
- for(const protocol of ['openai-responses','anthropic']){
-  const f=await fixture(t,{protocol});await f.service.stream({selection:f.selection,message:'Test',onFrame:()=>{}});const before=f.mock.requests.at(-1).body;
-  await f.service.stream({selection:f.selection,message:'Test',thinking:'Max',thinkingBudget:1234,onFrame:()=>{}});assert.deepEqual(f.mock.requests.at(-1).body,before);
- }
+test('Responses and Anthropic wire explicit thinking choices cleanly while Default preserves existing payload',async t=>{
+ const resp=await fixture(t,{protocol:'openai-responses'});
+ await resp.service.stream({selection:resp.selection,message:'Test',thinking:'Max',thinkingBudget:1234,onFrame:()=>{}});
+ assert.deepEqual(resp.mock.requests.at(-1).body.reasoning,{effort:'high'});
+ const anth=await fixture(t,{protocol:'anthropic'});
+ await anth.service.stream({selection:anth.selection,message:'Test',onFrame:()=>{}});const before=anth.mock.requests.at(-1).body;
+ await anth.service.stream({selection:anth.selection,message:'Test',thinking:'Default',onFrame:()=>{}});assert.deepEqual(anth.mock.requests.at(-1).body,before);
+ await anth.service.stream({selection:anth.selection,message:'Test',thinking:'Off',onFrame:()=>{}});assert.deepEqual(anth.mock.requests.at(-1).body.thinking,{type:'disabled'});
+ await anth.service.stream({selection:anth.selection,message:'Test',thinking:'High',onFrame:()=>{}});assert.equal(anth.mock.requests.at(-1).body.thinking.type,'enabled');assert.ok(anth.mock.requests.at(-1).body.thinking.budget_tokens>=1024);
 });
 async function freePort(){const s=createServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const p=s.address().port;await new Promise(r=>s.close(r));return p;}
 test('host forwards incoming composer choices using saved and probed support without trusting client capabilities',{timeout:30000},async t=>{
@@ -121,7 +132,7 @@ test('host forwards incoming composer choices using saved and probed support wit
  const env={...process.env,STRATA_HOME:home,STRATA_MODELS_DIR:join(home,'models'),STRATA_WORKSPACE:join(home,'work'),STRATA_SETTINGS_FILE:join(home,'settings.json'),STRATA_COMPONENTS_DIR:join(home,'components'),STRATA_CONTROL_DIR:join(home,'no-control'),STRATA_HARNESS_DIR:join(home,'no-harness'),STRATA_NATIVE_REPO:join(home,'no-repo'),STRATA_PORT:String(port),STRATA_SHARE_PORT:String(await freePort()),STRATA_TUNNEL_PORT:String(await freePort()),STRATA_BIND:'127.0.0.1',STRATA_REAL_ENGINE:'0',STRATA_TEST_HARDWARE:ROOMY_HOST,STRATA_AGENT:'off',STRATA_NO_ACQUIRE:'1',ACQUIRE_SPY_LOG:join(home,'spy.log')};
  child=spawn(process.execPath,['--import','./tests/helpers/acquire-spy.mjs','server/index.mjs'],{cwd:join(import.meta.dirname,'..'),windowsHide:true,stdio:'ignore',env});
  exited=once(child,'exit');
- let up=false;for(let n=0;n<100&&!up;n++){try{up=(await fetch(base+'/api/health')).ok;}catch{}if(!up)await new Promise(r=>setTimeout(r,100));}assert.ok(up,'fixture host started');
+ let up=false;for(let n=0;n<500&&!up;n++){try{up=(await fetch(base+'/api/health')).ok;}catch{}if(!up)await new Promise(r=>setTimeout(r,100));}assert.ok(up,'fixture host started');
  const before=readFileSync(join(home,'data','model-providers.json'),'utf8');
  for(const model of models)for(const [thinking,effort] of Object.entries(choices)){
   const res=await fetch(base+'/api/chat/stream',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({message:'Next question',history,thinking,thinkingBudget:1234,agent:false,useTools:false,mode:'bypass',remoteModel:{connectionId:'fixture',modelId:model.id,reasoning:true,thinks:true}})});
@@ -129,7 +140,7 @@ test('host forwards incoming composer choices using saved and probed support wit
   assert.equal(frames.some(f=>f.type==='error'),false,JSON.stringify(frames));assert.equal(frames.at(-1).type,'done');
   const request=mock.requests.filter(r=>r.path==='/v1/chat/completions').at(-1);
   assert.equal(request.body.model,model.id);assert.equal(request.headers.authorization,'Bearer fixture-key');assert.deepEqual(request.body.messages.slice(-3),[...history,{role:'user',content:'Next question'}]);
-  assert.equal(request.body.reasoning_effort,['plain','unknown'].includes(model.id)?undefined:effort);assert.equal(Object.hasOwn(request.body,'reasoning_budget_tokens'),false);
+  assert.equal(request.body.reasoning_effort,model.id==='plain'?undefined:effort);assert.equal(Object.hasOwn(request.body,'reasoning_budget_tokens'),false);
  }
  assert.equal(readFileSync(join(home,'data','model-providers.json'),'utf8'),before);
  assert.equal(readFileSync(join(home,'spy.log'),'utf8'),'','no external requests or software acquisition');

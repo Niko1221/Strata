@@ -21,6 +21,7 @@ test('a call that got no answer is unreachable; an answer that refused is not', 
 test('applyMode words the two cases apart and logs the unreachable one', () => {
   const src = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
   const apply = src.slice(src.indexOf('async function applyMode('), src.indexOf("if (mode === 'manual' && !runtime.gateChecked)"));
-  assert.match(apply, /if \(agentUnreachable\(e\)\) \{[\s\S]*log\(`agent · session \$\{sessionId\}: the agent did not answer while the chat's mode was set[\s\S]*throw new AgentUnavailable\('The assistant could not start\. Try again in a moment\.', 'agent-unreachable', why\);/);
+  assert.match(apply, /if \(agentUnreachable\(e\)\) throw noAnswer\(e, `session \$\{sessionId\}: the agent did not answer while the chat's mode was set`, signal\);/);
+  assert.match(src.slice(src.indexOf('function noAnswer('), src.indexOf('async function applyMode(')), /log\(`agent · [\s\S]*new AgentUnavailable\([\s\S]*'The assistant could not start\. Try again in a moment\.', 'agent-unreachable', why\);/);
   assert.match(apply, /Strata could not set this chat to \$\{MODE_PRESETS\[mode\]\.name\} mode, so nothing ran\. Try again\./, 'a refused mode keeps its own sentence');
 });

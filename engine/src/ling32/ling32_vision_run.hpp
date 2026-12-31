@@ -30,6 +30,16 @@ public:
     VisionGpu* gpu() { return gpu_.get(); }
     const VisionGpuStats& gpu_stats() const { return gpu_stats_; }   // of the last GPU encode
 
+    // Elastic VRAM lend hooks (ALL-GPU 0 MiB idle VRAM + 0% decode regression): release_fn shrinks expert pool
+    // before GPU ViT upload, grow_fn restores experts immediately after GPU ViT unloads; all_res_fn enables Warm-Keep
+    // ONLY when 100% of experts fit with >= ViT + 1 GiB free VRAM.
+    void set_lender(std::function<size_t(size_t)> release_fn, std::function<size_t()> grow_fn,
+                    std::function<bool()> all_res_fn = nullptr) {
+        release_fn_ = std::move(release_fn);
+        grow_fn_ = std::move(grow_fn);
+        all_res_fn_ = std::move(all_res_fn);
+    }
+
     bool init(std::string& err) {
         if (o_.file.empty()) { err = "pictures need --vision FILE (Ling-3.2-Air-Vision.strata)"; return false; }
         backend_ = o_.backend;
@@ -55,8 +65,37 @@ public:
         if (cpu_) {
             ok = vision_encode_cpu(*cpu_, im, out, err, o_.threads);
         } else {
+            size_t released = 0;
+            constexpr size_t kVitNeedBytes = 1280ull << 20;   // ~830 MiB weights + activations + margin
+            if (!gpu_->loaded() && release_fn_) {
+                size_t fb = 0, tb = 0;
+#if !defined(STRATA_USE_SYCL)
+                if (cudaSetDevice(o_.device) == cudaSuccess && cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                    if (fb < kVitNeedBytes) released = release_fn_(kVitNeedBytes - fb);
+                }
+#else
+                released = release_fn_(kVitNeedBytes);
+#endif
+            }
             std::string gerr;
             ok = gpu_->encode(im, out, gerr, nullptr, &gpu_stats_);
+            // Immediate post-encode VRAM reclaim + expert refill whenever experts had to shrink OR partial-VRAM card
+            // (0 MiB idle VRAM, 0% decode regression). Warm-Keep ONLY when all experts fit with >= ViT + 1 GiB free.
+            bool warm_keep = false;
+            if (ok && released == 0 && all_res_fn_ && all_res_fn_()) {
+#if !defined(STRATA_USE_SYCL)
+                size_t fb = 0, tb = 0;
+                if (cudaSetDevice(o_.device) == cudaSuccess && cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                    warm_keep = fb >= gpu_->device_bytes() + (1ull << 30);
+                }
+#else
+                warm_keep = false;
+#endif
+            }
+            if (!ok || !warm_keep) {
+                if (gpu_->loaded()) gpu_->unload();
+                if (released > 0 && grow_fn_) (void) grow_fn_();
+            }
             if (!ok) {   // the GPU encoder refuses a picture that does not fit in the free device memory (or fails): this picture goes to the CPU encoder, the next one tries the GPU again
                 std::fprintf(stderr, "[vision] GPU encoder: %s; using the CPU encoder for this picture\n", gerr.c_str());
                 if (!cpu_fb_) {
@@ -78,6 +117,9 @@ private:
     std::unique_ptr<VisionWeights> cpu_fb_;   // host weights of the CPU fallback of a GPU encoder (loaded on the first picture that needs it)
     std::unique_ptr<VisionGpu> gpu_;
     VisionGpuStats gpu_stats_;
+    std::function<size_t(size_t)> release_fn_;
+    std::function<size_t()> grow_fn_;
+    std::function<bool()> all_res_fn_;
 };
 
 struct MmPrompt {

@@ -629,7 +629,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
                                   __half* __restrict__ cache_k, __half* __restrict__ cache_v,
                                   const int* __restrict__ d_pos, int max_seq, int n_head, int n_kv, int head_dim,
                                   float eps, float rope_base, bool use_rope, int sw_win,
-                                  bool interleaved_rope = true) {
+                                  bool interleaved_rope = true, int hm_cap = 0) {
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
     const int row = blockIdx.y;
@@ -683,7 +683,9 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
     } else {
         const int abs_pos = pos0 + row;
         const int slot = sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
-        const size_t dst_off = (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim;
+        const size_t dst_off = (hm_cap > 0)
+            ? (static_cast<size_t>(kv_h) * static_cast<size_t>(hm_cap) + static_cast<size_t>(slot)) * head_dim
+            : (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim;
         cache_k[dst_off + i0] = __float2half_rn(x0);
         cache_k[dst_off + i1] = __float2half_rn(x1);
         const float* vr = v + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
@@ -6986,7 +6988,7 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     int page_size,
     int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool is_local, int ring_cap,
-    bool interleaved_rope = true) {
+    bool interleaved_rope = true, int hm_cap = 0) {
     const int h = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -7074,7 +7076,9 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     if constexpr (FMT == KvCacheFmt::Fp16) {
         __half* ck = static_cast<__half*>(cache_k);
         __half* cv = static_cast<__half*>(cache_v);
-        const size_t dst_off = (phys_slot * static_cast<size_t>(n_kv) + static_cast<size_t>(kv_h)) * head_dim;
+        const size_t dst_off = (!PAGED && hm_cap > 0)
+            ? (static_cast<size_t>(kv_h) * static_cast<size_t>(hm_cap) + phys_slot) * head_dim
+            : (phys_slot * static_cast<size_t>(n_kv) + static_cast<size_t>(kv_h)) * head_dim;
         ck[dst_off + i0] = __float2half_rn(x0);
         ck[dst_off + i1] = __float2half_rn(x1);
         cv[dst_off + i0] = __float2half_rn(vr[i0]);
@@ -7239,14 +7243,14 @@ inline void launch_qk_norm_rope_kv_stacked(
     void* cache_k, void* cache_v,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool is_local, int ring_cap,
-    cudaStream_t stream, bool interleaved_rope = true) {
+    cudaStream_t stream, bool interleaved_rope = true, int hm_cap = 0) {
     const dim3 grid(static_cast<unsigned>((q ? n_head : 0) + n_kv), static_cast<unsigned>(T));
     const unsigned blk = static_cast<unsigned>(head_dim >> 1);
     switch (fmt) {
         case KvCacheFmt::Fp16:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Fp16, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, hm_cap);
             break;
         case KvCacheFmt::Q8_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q8_0, false><<<grid, blk, 0, stream>>>(

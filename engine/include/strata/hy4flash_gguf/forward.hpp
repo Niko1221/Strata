@@ -10,6 +10,7 @@ namespace strata::hy4_flash {
 
 struct Geometry;
 struct DenseResidency;
+class PeerExpertTier;
 
 /// Wall-clock time per phase, including host work and waits.
 struct PhaseTime {
@@ -77,6 +78,11 @@ struct ForwardOptions {
     void (*on_attn)(int block, const float* kqv, void* user) = nullptr;
     /// Called with the block's routed expert ids on the device, [top_k, n_tok], for the blocks that route.
     void (*on_routing)(int block, const int32_t* ids, void* user) = nullptr;
+    /// Plan 3 Y1: optional top-32 router dump callback (device ids[32], ranking scores[32] for token 0).
+    void (*on_routing_top32)(int block, const int32_t* ids32, const float* scores32, void* user) = nullptr;
+    /// Plan 3 Y1: optional early next-layer router hook called right after block `block`'s attention half
+    /// with the predicted top-16 expert IDs for `next_block` (host int32_t[16]).
+    void (*on_early_routing)(int block, int next_block, const int32_t* pred_ids16, void* user) = nullptr;
     void* user = nullptr;
     /// Replace the state after each block with this (the model's own `l_out`), so no drift accumulates. A
     /// diagnostic: it attributes error per block instead of measuring the accumulation. nullptr = off.
@@ -125,12 +131,22 @@ struct ForwardOptions {
     DflyCapture* dfly = nullptr;
     /// Exact 1–4-row verification requires a cache and one indexer plan for the entire window.
     bool exact_columns = false;
+    /// C11: Dynamic wide-batch verification (`W = 9..32`) for `SuffixSamV2` verbatim bursts (0-ULP vs W=1 AR).
+    bool wide_verify = false;
     /// Enable CUDA decode graphs (--decode-graphs; default ON on single GPU, guarded OFF with multi-GPU peer).
     bool decode_graphs = true;
     /// Multi-GPU mode: 0 = single, 1 = peer VRAM expert pooling (--gpu-mode peer), 2 = layer-split (--gpu-mode layer-split).
     int gpu_mode = 0;
     /// Optional layer-split specification (e.g. "auto" or "21,21").
     std::string layer_split_spec;
+    /// Optional out-of-process IPC (X2) or remote-PC TCP (X3) peer worker endpoint (ipc://... or tcp://host:port).
+    std::string remote_peer_spec;
+    /// Plan 3 S9: optional mirror/secondary-drive shard path (or comma-separated paths) for NVMe read striping.
+    std::string ssd_mirror_spec;
+    /// Optional external un-numbered Engram GGUF path (--engram <path>); empty enables automatic sibling ngram.gguf discovery.
+    std::string engram_path;
+    /// Suppress Engram loading & execution (--no-engram), ignoring any sibling ngram.gguf or Shard 2.
+    bool no_engram = false;
     /// Load-time BF16 -> Q8_0 dense trunk compression (-1 = auto on tight VRAM < 20 GiB or --expert-vram <= 16 GiB, 0 = off, 1 = force on).
     int dense_q8 = -1;
     /// Extra VRAM headroom reserved before open_expert_tier when a companion drafter (e.g. DFly2.1)
@@ -141,7 +157,62 @@ struct ForwardOptions {
     std::function<bool()> cancel;
     /// Optional output flag set to true when forward_prefill returns false due to `cancel()`.
     bool* cancelled_out = nullptr;
+    /// Strictly opt-in residency-aware routing prior (`--route-prior <lambda>` / `STRATA_ROUTE_PRIOR`, default 0.0 = OFF).
+    /// When > 0 on partial-VRAM tiers, adds +lambda to finite selection rank for VRAM-resident experts while keeping
+    /// output weights strictly unbiased.
+    float route_prior_lambda = 0.0f;
+    /// 18A: scalar RoPE position offset for post-image follow-up text turns reusing an image prefix (0 = standard).
+    int32_t rope_delta = 0;
+    /// Bucket B (ARCH-5/9): optional offline Zipf STRP profile path (`--expert-profile`) for warm-heat/hot-pool seeding.
+    std::string expert_profile_path;
+    /// Bucket B (17I): strictly opt-in non-destructive expert mask path (`--expert-mask`, empty = 0-ULP stock).
+    std::string expert_mask_path;
+    /// Bucket B (17I): strictly opt-in router profiler output path (`--expert-stats-out`, empty = 0-ULP stock).
+    std::string expert_stats_out_path;
+    /// C2: keep `output.weight` in native BF16 even on <= 16.5 GiB cards (`--lm-head-bf16`).
+    bool lm_head_bf16 = false;
+    /// D11/F11: explicit CPU expert worker count (`--pool-workers <N>`, 0 = auto via plan_pool_workers).
+    int cpu_workers = 0;
+    /// Phase B (46-5): Optional exact-greedy bitplane LM head output (`>= 22 GiB`, `T = 1..16`).
+    /// When set on a greedy pass without full-logits request, if `vhead_bitplane` is active it skips
+    /// the full vocab GEMV + logits D2H and fills `*greedy_argmax_out` (and optional `*greedy_scores_out`).
+    /// If `vhead_bitplane` is inactive, leaves `*greedy_argmax_out` empty so caller falls back seamlessly.
+    std::vector<int32_t>* greedy_argmax_out = nullptr;
+    std::vector<float>* greedy_scores_out = nullptr;
 };
+
+struct ForwardV3Stats {
+    uint64_t t1_submitted = 0;
+    uint64_t t1_published = 0;
+    uint64_t t1_skipped = 0;
+    uint64_t dev_hits_skip = 0;
+    uint64_t engram_norm_skips = 0;
+    uint64_t super_moe_16k_calls = 0;
+    uint64_t super_moe_mixed_calls = 0;
+    uint64_t super_moe_cpu_tail_experts = 0;
+    uint64_t c4_l3_prefetches = 0;
+    uint64_t pcie_probe_gbps_x10 = 0;
+    uint64_t l2_persist_mib_active = 0;
+    uint64_t host_pinned_embd_active = 0;
+    uint64_t output_q8_active = 0;
+    uint64_t dense_q8_packed_tensors = 0;
+    uint64_t bf16_lm_state_saved_mib = 0;
+    uint64_t resident_pdl_passes = 0;
+    uint64_t dfly_async_rewinds = 0;
+    uint64_t entropy_quota_layers = 0;
+    uint64_t zipf_warm_experts = 0;
+};
+ForwardV3Stats forward_v3_telemetry() noexcept;
+
+/// 17I: Opt-in router profiler controls (`STATS_RESET` / `STATS_DUMP` in --serve and CLI).
+void forward_expert_stats_reset(DenseResidency& dense);
+bool forward_expert_stats_dump(DenseResidency& dense, const std::string& path, std::string& err);
+
+/// M1: Runtime prefill chunk cap override & temporary scratch release for pre-READY OOM retry ladder.
+void forward_set_prefill_chunk_cap(int chunk) noexcept;
+void forward_release_temp_scratch(DenseResidency& dense);
+/// D4: Pre-warm hot/initial expert pool slots before READY (profile-guided or balanced round-robin).
+void forward_prewarm_expert_pool(DenseResidency& dense, const Geometry& g, const ForwardOptions& opt);
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.
 bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOptions& opt,
@@ -162,6 +233,7 @@ struct DflyTargetWeights {
     const void* output = nullptr;
     int output_type = 0;
     std::vector<int64_t> output_shape;
+    const PeerExpertTier* peer_lm = nullptr;
 };
 bool dfly_target_weights(const DenseResidency& res, DflyTargetWeights& out, std::string& err);
 
@@ -180,16 +252,26 @@ enum class DflyResetResult { clean, restart_worker };
 /// zero the host mirror and `cache.len`. `restart_worker` when the CUDA context cannot be trusted.
 DflyResetResult dfly_abort_reset(DenseResidency& res, struct KvCache& cache, std::string& err);
 
+/// Per-layer compute chunk width selected for this GPU/arch.
+int prefill_compute_chunk();
 /// Maximum tokens accepted by one forward_prefill call.
 int prefill_chunk_max();
 
 // Borrow a device weight already owned by the target residency (embedding/head).
 const void* forward_weight(DenseResidency& dense, const std::string& name, int& type);
 struct IndexerCache* forward_indexer(DenseResidency& dense);
+struct IndexerCache* forward_ensure_indexer(DenseResidency& dense, const Geometry& g, int n_blocks, int max_tokens);
 void forward_commit_device(DenseResidency& dense,const struct RoundVerdict* verdict,void* stream);
 void forward_commit_mirror(DenseResidency& dense,KvCache& cache,const struct RoundVerdict& verdict);
 /// Record expert cache heat only for the `accepted_rows` accepted after speculative window verification.
 void forward_observe_window_heat(DenseResidency& dense, int accepted_rows);
+/// Plan 3 S10 / X1: export/import compact uint16_t expert heat scores (~42 KB) for session parking & warm restart.
+void forward_export_heat(const DenseResidency& dense, std::vector<uint16_t>& out);
+void forward_import_heat(DenseResidency& dense, const std::vector<uint16_t>& in);
+/// Plan 3 S11: true when the Direct-IO SSD expert store is actively backing misses from disk.
+bool forward_ssd_active(const DenseResidency& dense);
+/// Plan 3 Y2: notify expert heat tables whether speculative drafting is active (3*fast vs 6*fast).
+void forward_set_drafting(DenseResidency& dense, bool drafting);
 // Experimental bounded GPU loop. False without error means not warmed/supported;
 // it has queued no work and the caller may use the normal serving path.
 bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
@@ -242,5 +324,9 @@ struct DenseResidency {
 
 /// Collect per-step Engram row-read timing and reuse counts.
 void engram_read_cost(double& secs, long& steps, long& requests, long& recur, long& distinct);
+
+/// Bytes of host RAM saved by Stage W2 cache_complement planner (0 B pinned on 96 GB full-resident GPUs,
+/// plus OS safety-floor capping on partial-VRAM hosts).
+std::uint64_t forward_cache_complement_saved_bytes() noexcept;
 
 }  // namespace strata::hy4_flash

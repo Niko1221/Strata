@@ -18,7 +18,7 @@ from unittest import mock
 
 from strata_cli.launch import access, harness, modelstate, runner as R, screens, settings as S, store
 from strata_cli.launch.app import LaunchApp
-from strata_control import hy4_family
+from strata_control import hy4_family, hy4_gguf
 from tests.terminal.launch_support import HW_12, HW_24, HW_2X16, Home, catalog, run_cli, text_of
 from tests.terminal.test_launch_tui import FakeRunner, flat, make_ctx
 
@@ -136,7 +136,7 @@ class Hy4TuiWalkTests(unittest.TestCase):
                         self.assertNotIn("not available on Intel Arc", pic_text)
                         self.assertEqual(app.screen.menu().current.key, "on")
                         if size[1] >= 30:
-                            self.assertIn("mmproj-Hy4.1-flash-bf16.gguf", pic_text)
+                            self.assertIn(hy4_gguf.VISION_FILE, pic_text)
 
                         # Step 5 -> Step 6 (Access) - skips Drafting, Parallel, Tuning, Advanced!
                         await pilot.press("enter")

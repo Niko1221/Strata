@@ -201,7 +201,7 @@ function checkPull({ title, body, mode = 'intake', diffStats = null }) {
 
   const qualityAns = quality ? sectionAnswer(quality.value, { allowNaWithReason: true, minChars: 10 }) : { ok: false };
   if (!qualityAns.ok) {
-    missing.push('Fill in "## Quality and parity": Golden-36 KLD/top-1 and parity results, or write "n/a — <reason>" (bare "n/a" is not accepted).');
+    missing.push('Fill in "## Quality and parity": public quality results (quant_quality.py, force_check.py gate on neutral text, or the 454-question paired suite) or Golden-36 KLD/top-1 + parity, or write "n/a — <reason>" (bare "n/a" is not accepted).');
   }
 
   const limitsAns = limits ? sectionAnswer(limits.value, { allowNaWithReason: true, minChars: 10 }) : { ok: false };

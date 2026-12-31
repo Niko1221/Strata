@@ -1,17 +1,34 @@
-// The saved Monitor screenshot starts with the Strata logo alone (no "Monitor" headline); the live Monitor page keeps its title.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { captureSnapshot, fixture, snapshotCard, renderSnapshot } from './helpers/monitor-snapshot.mjs';
 
-const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));
-
-test('the exported Monitor picture has the logo and no "Monitor" headline; the page itself keeps its title', async () => {
-  const source = await read('../src/screens/Monitor.tsx');
-  const header = /\{tr\(frozen \? <header className="section-toolbar">(.*?)<\/header> : null\)\}/s.exec(source)?.[1];
-  assert.ok(header, 'the picture has its own header (it only exists while the picture is taken)');
-  assert.match(header, /<Brand variant="lockup"/);
-  assert.doesNotMatch(header, /<h1/);
-  assert.doesNotMatch(header, /tr\("Monitor"\)/);
-  assert.match(header, /frozen\.modelLabel/, 'the model and time line stays');
-  assert.match(source, /<Screen width="wide" plainHeader title=\{tr\("Monitor"\)\}/, 'the live page still says Monitor');
+test('the 1600 × 900 export has its own logo and model title, independent of the live Monitor panel', async t => {
+  const calls = [];
+  const gradient = () => ({ addColorStop() {} });
+  const canvas = {
+    getContext: () => ({
+      drawImage: logo => calls.push(logo.src),
+      fillText: (text, x, y) => calls.push({ text, x, y }),
+      measureText: () => ({ width: 100 }),
+      fillRect() {}, createLinearGradient: gradient, createRadialGradient: gradient,
+      arc() {}, beginPath() {}, lineTo() {}, moveTo() {}, stroke() {}, fill() {},
+    }),
+    toBlob: (done, type) => done(new Blob(['test'], { type })),
+  };
+  globalThis.document = { createElement: tag => { assert.equal(tag, 'canvas'); return canvas; }, fonts: { ready: Promise.resolve() } };
+  globalThis.getComputedStyle = () => ({ getPropertyValue: () => 'system-ui' });
+  globalThis.Image = class { naturalWidth = 160; decode() { return Promise.resolve(); } };
+  t.after(() => { delete globalThis.document; delete globalThis.getComputedStyle; delete globalThis.Image; });
+  const card = snapshotCard(captureSnapshot(fixture()), { model: true });
+  const png = await renderSnapshot(card, new AbortController().signal);
+  assert.equal(png.type, 'image/png');
+  assert.deepEqual([canvas.width, canvas.height], [1600, 900]);
+  assert.match(calls[0], /strata-lockup/);
+  assert.equal(calls.find(c => c.y === 252).text, 'Qwen3.8-Flash-Next');
+  assert.doesNotMatch(JSON.stringify(calls), /secret|4090/);
+  const controller = new AbortController(); controller.abort();
+  await assert.rejects(renderSnapshot(card, controller.signal), { name: 'AbortError' });
+  const screen = await readFile(new URL('../src/screens/Monitor.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /title=\{tr\(['"]Monitor['"]\)\}/);
 });

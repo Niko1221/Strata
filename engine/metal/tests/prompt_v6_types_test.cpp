@@ -51,10 +51,10 @@ int main() {
     for (auto e : layers(8, ref::Q4_K, ref::Q6_K)) ud.push_back(e);
     check(v6(ud), true, "no Q2_0: UD-Q4_K_XL (Q4_K / Q5_K gate/up, Q5_K / Q6_K down)");
     check(v6(layers(48, ref::IQ3_XXS, ref::Q5_0)), true, "no Q2_0: Flash-Next IQ3_XXS / Q5_0");
-    // a type without a v6 kernel anywhere: v3
+    // IQ1_M gate/up now has v6/v7 kernels (U7 part 2: unlocks IQ3_XXS / IQ3_S / UD-IQ1_M on M5)
     std::vector<ExpertTypes> iq1 = layers(40, ref::IQ3_XXS, ref::IQ4_NL);
     iq1[5] = {ref::IQ1_M, ref::IQ1_M, ref::IQ4_NL};
-    check(v6(iq1), false, "a non-v6 gate/up type (one IQ1_M layer)");
+    check(v6(iq1), true, "IQ1_M gate/up layer takes v6/v7 (IQ3_XXS / IQ3_S / UD-IQ1_M)");
     std::vector<ExpertTypes> q4dn = layers(40, ref::Q4_K, ref::Q4_K);
     q4dn[12].down = ref::Q4_0;
     check(v6(q4dn), false, "a non-v6 down type (one Q4_0 down)");
@@ -65,7 +65,8 @@ int main() {
     // the per-type lists
     check(v6_gu_type(ref::Q2_0), true, "v6_gu_type(Q2_0)");
     check(v6_dn_type(ref::Q2_0), true, "v6_dn_type(Q2_0)");
-    check(v6_gu_type(ref::IQ1_M), false, "v6_gu_type(IQ1_M)");
+    check(v6_gu_type(ref::IQ1_M), true, "v6_gu_type(IQ1_M)");
+    check(v6_gu_type(ref::IQ1_S), false, "v6_gu_type(IQ1_S)");
     check(v6_dn_type(ref::Q5_1), true, "v6_dn_type(Q5_1)");
     check(v6_gu_type(ref::Q5_1), false, "v6_gu_type(Q5_1)");
     check(v6(std::vector<ExpertTypes>{}), false, "no layers");

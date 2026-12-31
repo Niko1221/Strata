@@ -51,38 +51,10 @@ constant uint HY4_FLASH_MM_SLOT [[function_constant(45)]];
 #define HY4_FLASH_MM_BM 32   // the engine's, and the default below
 #define HY4_FLASH_MM_BK 32
 
-// One row's 16 weights starting at k0 (a multiple of 16), as fp32, exactly as ref_quant dequantizes them.
-template <int F> struct MmDec;
-template <> struct MmDec<T_Q8_0> {
+// One row's 16 weights starting at k0 (a multiple of 16), as fp32, via hy4_flash_quant.metal's exact Hy4Deq16<F>.
+template <int F> struct MmDec {
     static inline void run(device const uchar* row, int k0, thread float* w) {
-        device const uchar* b = row + (k0 / 32) * 34;
-        const float d = rdh(b);
-        device const ushort* p = (device const ushort*)(b + 2) + 8 * ((k0 / 16) & 1);
-        for (int j = 0; j < 8; ++j) {
-            const ushort v = p[j];
-            w[2 * j] = float(as_type<char>(uchar(v & 255))) * d;
-            w[2 * j + 1] = float(as_type<char>(uchar(v >> 8))) * d;
-        }
-    }
-};
-template <> struct MmDec<T_BF16> {
-    static inline void run(device const uchar* row, int k0, thread float* w) {
-        device const uint4* p = (device const uint4*)(row + 2 * k0);
-        const uint4 a = p[0], c = p[1];
-        const uint v[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
-        for (int j = 0; j < 8; ++j) {
-            w[2 * j] = as_type<float>(v[j] << 16);
-            w[2 * j + 1] = as_type<float>(v[j] & 0xFFFF0000u);
-        }
-    }
-};
-template <> struct MmDec<T_F32> {
-    static inline void run(device const uchar* row, int k0, thread float* w) {
-        device const float4* p = (device const float4*)(row + 4 * k0);
-        for (int j = 0; j < 4; ++j) {
-            const float4 v = p[j];
-            w[4 * j] = v.x; w[4 * j + 1] = v.y; w[4 * j + 2] = v.z; w[4 * j + 3] = v.w;
-        }
+        Hy4Deq16<F>::run(row, k0, w);
     }
 };
 
@@ -188,6 +160,20 @@ kernel void hy4_flash_mm(device const uchar* W [[buffer(0)]], device const float
 #define HY4_FLASH_MM_INST(T, N) \
     template [[host_name("hy4_flash_mm_" #N)]] kernel decltype(hy4_flash_mm<T, float>) hy4_flash_mm<T, float>; \
     template [[host_name("hy4_flash_mmh_" #N)]] kernel decltype(hy4_flash_mm<T, half>) hy4_flash_mm<T, half>;
-HY4_FLASH_MM_INST(T_Q8_0, 8)
-HY4_FLASH_MM_INST(T_BF16, 30)
 HY4_FLASH_MM_INST(T_F32, 0)
+HY4_FLASH_MM_INST(T_F16, 1)
+HY4_FLASH_MM_INST(T_Q8_0, 8)
+HY4_FLASH_MM_INST(T_Q2_K, 10)
+HY4_FLASH_MM_INST(T_Q3_K, 11)
+HY4_FLASH_MM_INST(T_Q4_K, 12)
+HY4_FLASH_MM_INST(T_Q5_K, 13)
+HY4_FLASH_MM_INST(T_Q6_K, 14)
+HY4_FLASH_MM_INST(T_IQ2_XXS, 16)
+HY4_FLASH_MM_INST(T_IQ2_XS, 17)
+HY4_FLASH_MM_INST(T_IQ3_XXS, 18)
+HY4_FLASH_MM_INST(T_IQ4_NL, 20)
+HY4_FLASH_MM_INST(T_IQ3_S, 21)
+HY4_FLASH_MM_INST(T_IQ2_S, 22)
+HY4_FLASH_MM_INST(T_IQ4_XS, 23)
+HY4_FLASH_MM_INST(T_BF16, 30)
+HY4_FLASH_MM_INST(T_Q1_0, 41)

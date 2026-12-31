@@ -6,24 +6,29 @@
 import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const read = p => readFileSync(new URL(p, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
 
 test('the packaged host starts its first read of the PC when it listens, not when the first page asks', () => {
   const index = read('../server/index.mjs');
-  const listen = index.slice(index.indexOf('server.listen(PORT, HOST, () => {'));
+  const startup = read('../server/chat-startup.mjs');
+  assert.match(startup, /server\.listen\(port,host,ready\)/);
+  assert.match(startup, /else if \(server\.listening\) ready\(\)/);
+  const listen = index.slice(index.indexOf('startup.finish(serveRequest, () => {'));
   const body = listen.slice(0, listen.indexOf('\n});') + 4);
   assert.match(body, /if \(control && process\.env\.STRATA_PACKAGED === '1'\) Promise\.resolve\(native\.refresh\(false\)\)\.catch\(/, 'a not-forced read, packaged app only, errors left to the page');
   assert.ok(!/native\.refresh\(true\)/.test(body), 'not forced: a read already running is joined, not repeated');
 });
 
-test('the line says it is still working after 12 seconds, and goes back when the list is here', () => {
-  const page = read('../src/components/GuidedSetup.tsx');
-  assert.match(page, /const readingPc = catalogLoading\(native\), \[readingSlow, setReadingSlow\] = useState\(false\);/);
-  assert.match(page, /if \(!readingPc\) \{ setReadingSlow\(false\); return; \}\s+const timer = setTimeout\(\(\) => setReadingSlow\(true\), 12000\);\s+return \(\) => clearTimeout\(timer\);/);
-  assert.match(page, /\{readingSlow \? tr\("Still checking\. On the first start this can take up to a minute\."\) : tr\("This takes a few seconds\."\)\}/);
+test('a slow first check offers recovery after 12 seconds and clears once answered', () => {
+  const page = read('../src/components/ChatWelcome.tsx');
+  assert.match(page, /if \(!waiting\) \{ setSlow\(false\); return; \}/);
+  assert.match(page, /setTimeout\(\(\) => setSlow\(true\), 12000\)/);
+  assert.match(page, /waiting && slow[\s\S]+onRetry=\{retry\}/);
 });
 
 test('the new line is in the catalog in all supported languages', () => {
@@ -43,10 +48,11 @@ test('a read that has started is joined by the page, not repeated (the host answ
     async installedModels() { calls++; await new Promise(r => setTimeout(r, 80)); return { install_dir: '/none', models: [] }; },
     async engine() { return { usable: false }; },
   };
-  const native = createNativeControl({ control, directory: process.env.TEMP + '/strata-a9-' + process.pid, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+  const directory = mkdtempSync(join(tmpdir(), 'strata-a9-'));
+  const native = createNativeControl({ control, directory, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
   try {
     const first = native.refresh(false), second = native.refresh(false);
     await Promise.allSettled([first, second]);
     assert.ok(calls <= 1, `the PC was read ${calls} times for two asks`);
-  } finally { await native.close(); }
+  } finally { await native.close(); rmSync(directory, { recursive:true, force:true }); }
 });

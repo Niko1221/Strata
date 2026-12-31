@@ -4,5 +4,6 @@
   "r3_03": "Så mycket sammanhang tar ungefär {0} GB grafikminne och lämnar lite utrymme för modellen på detta kort. Strata kommer att prova det; om den inte startar, välj ett kortare sammanhang.",
   "r3_04": "Fungerar · {0}",
   "r3_05": "{0} chattar fungerar",
-  "r3_06": "{0} linjer"
+  "r3_06": "{0} linjer",
+  "r3_pic": "Modellservern avvisade en eller flera bilder i chatten, så svaret skrevs utan dem."
 }

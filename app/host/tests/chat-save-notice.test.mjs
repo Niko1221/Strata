@@ -19,17 +19,28 @@ async function bundle(entry, plugins = []) {
 }
 
 const TITLE = 'Some chats could not be saved';
-const BODY = "Strata's chat storage is full, so the newest changes to {0} chat(s) are only in this window. Delete old chats to make room; they then save by themselves.";
+const BODY = "Chat storage is full. Changes to {0} chat(s) are only in this window. Free up disk space and keep Strata open while it retries.";
 const BUTTON = 'Copy unsaved chats';
 
-test('the notice exists in all supported languages, with the placeholder kept', () => {
+test('the save notice and recovery controls exist in all nine languages, with all placeholders kept', () => {
+  const english = JSON.parse(readFileSync(here('../src/locales/sav-en.json'), 'utf8'));
+  const placeholders = text => (text.match(/\{\d+\}/g) ?? []).sort();
+  assert.deepEqual([english.sav01, english.sav02, english.sav03], [TITLE, BODY, BUTTON], 'the owner\'s exact wording');
+  for (const label of ['Compare versions', 'Recover as new chat', 'Conversation unavailable', '{0} of {1} chats loaded',
+    'Unsent', 'Restore draft', 'Could not save reply progress', 'Keep this window open until the reply is saved.']) {
+    assert.ok(Object.values(english).includes(label), label);
+  }
   for (const lang of ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv']) {
     const file = JSON.parse(readFileSync(here(`../src/locales/sav-${lang}.json`), 'utf8'));
-    assert.deepEqual(Object.keys(file), ['sav01', 'sav02', 'sav03'], lang);
-    assert.ok(/\{0\}/.test(file.sav02), `${lang} keeps {0}`);
-    assert.ok(Object.values(file).every((t) => t.trim().length > 3), lang);
-    if (lang === 'en') assert.deepEqual(Object.values(file), [TITLE, BODY, BUTTON], 'the owner\'s exact wording');
-    else assert.notEqual(file.sav01, TITLE, `${lang} is translated`);
+    assert.deepEqual(Object.keys(file), Object.keys(english), lang);
+    for (const [key, value] of Object.entries(file)) {
+      assert.ok(value.trim(), lang + ' ' + key);
+      assert.deepEqual(placeholders(value), placeholders(english[key]), lang + ' ' + key);
+    }
+    if (lang !== 'en') {
+      assert.notEqual(file.sav01, TITLE, `${lang} is translated`);
+      assert.ok(!Object.values(file).includes('Compare versions'), lang);
+    }
   }
 });
 
@@ -40,7 +51,7 @@ test('the catalog finds the notice: the German page shows it in German, with the
   assert.equal(i18n.tr(BUTTON), 'Nicht gespeicherte Chats kopieren');
   assert.match(i18n.tr(BODY, [3]), /^Der Chat-Speicher von Strata ist voll, daher gibt es die neuesten Änderungen an 3 Chat\(s\) nur in diesem Fenster/);
   i18n.setTranslationLanguage('en');
-  assert.equal(i18n.tr(BODY, [3]), "Strata's chat storage is full, so the newest changes to 3 chat(s) are only in this window. Delete old chats to make room; they then save by themselves.");
+  assert.equal(i18n.tr(BODY, [3]), "Chat storage is full. Changes to 3 chat(s) are only in this window. Free up disk space and keep Strata open while it retries.");
 });
 
 test('a full disk raises the notice once with a working copy button; offline raises nothing; saving by itself takes the notice away', async () => {
@@ -85,8 +96,18 @@ test('a full disk raises the notice once with a working copy button; offline rai
     const shown = toasts().filter((t) => t.title === TITLE);
     assert.equal(shown.length, 1, 'shown once');
     assert.equal(shown[0].tone, 'error');
-    assert.equal(shown[0].body, "Strata's chat storage is full, so the newest changes to 1 chat(s) are only in this window. Delete old chats to make room; they then save by themselves.");
+    assert.equal(shown[0].body, "Chat storage is full. Changes to 1 chat(s) are only in this window. Free up disk space and keep Strata open while it retries.");
     assert.equal(shown[0].action.label, BUTTON);
+    const originalTimeout = globalThis.setTimeout;
+    try {
+      globalThis.setTimeout = () => { throw new Error('an action toast must never start a dismissal timer'); };
+      store.holdToast(shown[0].id);
+      store.releaseToast(shown[0].id);
+    } finally { globalThis.setTimeout = originalTimeout; }
+    for (let i = 0; i < 4; i++) store.pushToast('info', 'Background notice ' + i);
+    assert.equal(toasts().length, 3);
+    assert.ok(toasts().includes(shown[0]), 'the recovery action survives unrelated notifications');
+    for (const toast of toasts()) if (!toast.action) store.dismissToast(toast.id);
     await store.flushSessions();
     assert.equal(toasts().filter((t) => t.title === TITLE).length, 1, 'a second failed save does not show it again');
 
