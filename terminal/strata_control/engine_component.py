@@ -666,9 +666,11 @@ def _backend_disk_file(environ) -> Path:
 def _backend_disk_read(key, environ):
     try:
         data = json.loads(_backend_disk_file(environ).read_text(encoding="utf-8"))
-        if tuple(data.get("key") or ()) == key and time.time() - float(data.get("ts") or 0) < _BACKEND_DISK_TTL_S:
-            backend, how = data["result"]
-            return (backend, how) if isinstance(backend, (str, type(None))) and isinstance(how, str) else None
+        age = time.time() - float(data.get("ts") or 0)
+        result = data.get("result")
+        if tuple(data.get("key") or ()) == key and 0 <= age < _BACKEND_DISK_TTL_S and isinstance(result, list) and len(result) == 2:
+            backend, how = result
+            return (backend, how) if (backend is None or backend in BACKEND_MATRIX) and isinstance(how, str) else None
     except Exception:                                    # noqa: BLE001 - no cache, no answer: probe as before
         pass
     return None

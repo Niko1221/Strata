@@ -299,6 +299,39 @@ class Where(unittest.TestCase):
                 self.assertEqual(ec.detect_backend(env), ("cuda", "nvidia-smi"))
                 self.assertEqual(len(calls), 2)                             # expired: probed again
 
+    def test_disk_read_rejects_malformed_and_future_entries(self):
+        # A hand-edited or corrupted entry must never be trusted: "result": "xy" unpacked to ("x", "y"), an
+        # unknown backend was accepted, and a timestamp in the future (negative age) bypassed the TTL.
+        import json, time
+        calls = []
+
+        def fake_run(command, **kw):
+            calls.append(command[0])
+            return subprocess.CompletedProcess(command, 0, stdout="NVIDIA GeForce RTX 3060\n", stderr="")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"STRATA_COMPONENTS_DIR": tmp}
+            cache_file = Path(tmp) / ".backend-cache.json"
+            with mock.patch.object(ec.shutil, "which", lambda name: name), \
+                    mock.patch.object(ec.subprocess, "run", fake_run), \
+                    mock.patch.object(ec, "host_platform", return_value="linux-x86_64"):
+                ec._BACKEND_CACHE.clear()
+                ec.detect_backend(env)
+                self.assertEqual(len(calls), 1)
+                calls.clear()
+                for poison in ({"result": "xy"}, {"result": ["bogus", "nvidia-smi"]}, {"result": ["cuda", 42]}):
+                    data = json.loads(cache_file.read_text()); data.update(poison)
+                    cache_file.write_text(json.dumps(data))
+                    ec._BACKEND_CACHE.clear()
+                    self.assertEqual(ec.detect_backend(env), ("cuda", "nvidia-smi"))
+                    self.assertEqual(len(calls), 1)                             # rejected: probed again
+                    calls.clear()
+                data = json.loads(cache_file.read_text())                        # future timestamp: negative age
+                data["ts"] = time.time() + ec._BACKEND_DISK_TTL_S + 1
+                cache_file.write_text(json.dumps(data))
+                ec._BACKEND_CACHE.clear()
+                self.assertEqual(ec.detect_backend(env), ("cuda", "nvidia-smi"))
+                self.assertEqual(len(calls), 1)                                  # rejected: probed again
+
 
 class WindowsAmd(unittest.TestCase):
     """Windows PCs with an AMD card and no HIP SDK / nvidia-smi: the display adapters decide the engine."""
