@@ -21,6 +21,14 @@ int main() {
     CHECK(work_arena_bytes(act, 8192, 1048576, moe) == 8590196736ull);
     CHECK(work_arena_bytes(act, 8192, 1048576, moe) > moe + 7000000000ull);
     CHECK(work_arena_bytes(act, 8192, 262144, moe) == 2147745792ull);
+    // the swap guard: swap is no reason to spill experts to the SSD while the rest of the arena fits in free RAM and no limit can be hidden
+    const uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
+    CHECK(!hy4_swap_guard_caps(128 * MiB, 20 * GiB, 0, false));
+    CHECK(!hy4_swap_guard_caps(490 * MiB, 15 * GiB, 25 * GiB, true));           // 62 GiB PC, 24 of 39 GiB loaded
+    CHECK(!hy4_swap_guard_caps(9 * GiB, 10 * GiB, 19 * GiB, true));             // the same PC, most swap seen
+    CHECK(hy4_swap_guard_caps(129 * MiB, 20 * GiB, 20 * GiB, true));            // the rest does not fit with 3.25 GiB to spare
+    CHECK(hy4_swap_guard_caps(129 * MiB, 20 * GiB, 0, true));                   // free RAM unknown: as before
+    CHECK(hy4_swap_guard_caps(129 * MiB, 15 * GiB, 100 * GiB, false));          // in a container: as before
     if (failed) return 1;
     std::printf("hy4_plan_math_test: ok\n");
     return 0;

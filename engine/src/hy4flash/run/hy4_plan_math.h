@@ -17,4 +17,17 @@ inline uint64_t work_arena_bytes(uint64_t activation_bytes, uint64_t chunk, uint
     return std::max({activation_bytes, score_buffer_bytes(chunk, max_ctx), moe_ws_bytes});
 }
 
+// Linux swap guard of the expert load: true = stop loading and leave the rest of the experts on the SSD.
+//   grown_bytes      engine memory swapped out since the load began
+//   left_bytes       arena bytes still to be filled
+//   room_bytes       free RAM: MemAvailable and any visible cgroup limit; 0 = unknown
+//   limits_visible   no memory limit can be hidden from this process (not in a container)
+// The amount swapped does not show a lack of RAM: with 25 GiB free, Linux moved 0.2 to 9.3 GiB of the arena to swap during a load
+// and brought it back by itself, while a cap costs an SSD read for every miss of a spilled expert. So swap counts only when
+// the free RAM is too small for the rest of the arena, or when a container limit may be the cause.
+inline bool hy4_swap_guard_caps(uint64_t grown_bytes, uint64_t left_bytes, uint64_t room_bytes, bool limits_visible) {
+    if (grown_bytes <= (128ull << 20)) return false;
+    return !limits_visible || room_bytes <= left_bytes + (3328ull << 20);
+}
+
 }  // namespace hy4
