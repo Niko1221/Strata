@@ -7713,6 +7713,8 @@ DenseI8PrefillStatus dense_i8_tc_prefill_from_q8(const void* xq_in, int ggml_typ
 #if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     if (dense_i8_ada_prefill(ggml_type, w, T, N, K)) {
         switch (ggml_type) {
+            case kTypeQ2_K: launch_ada_prefill<kTypeQ2_K>(w, xq, Y, T, N, ldy, beta, s); break;
+            case kTypeIQ3_S: launch_ada_prefill<kTypeIQ3_S>(w, xq, Y, T, N, ldy, beta, s); break;
             case kTypeQ4_K: launch_ada_prefill<kTypeQ4_K>(w, xq, Y, T, N, ldy, beta, s); break;
             case kTypeQ5_K: launch_ada_prefill<kTypeQ5_K>(w, xq, Y, T, N, ldy, beta, s); break;
             case kTypeIQ3_XXS: launch_ada_prefill<kTypeIQ3_XXS>(w, xq, Y, T, N, ldy, beta, s); break;

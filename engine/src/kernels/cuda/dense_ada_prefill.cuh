@@ -1,5 +1,5 @@
 // Shared staging for a 64-row Q4 Lite projection. Each 2048-column row has eight
-// chunks. The row starts on a 16-byte boundary even for 98-byte IQ3_XXS chunks.
+// chunks. Every complete row occupies a multiple of 16 bytes.
 #if defined(STRATA_RTX30_CUDA) && defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
 namespace {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
@@ -12,8 +12,24 @@ struct PrefillGroup {
 // One lane supplies four codes from each half of a 32-value group.
 template<int Type>
 __device__ __forceinline__ PrefillGroup prefill_group(const uint8_t* block, int group, int lane,
-                                                       const uint32_t* grid) {
-    if constexpr (Type == kTypeQ4_K || Type == kTypeQ5_K) {
+                                                       const uint32_t* grid, int part) {
+    if constexpr (Type == kTypeQ2_K) {
+        // Each 16-code half has its own scale and minimum.
+        const int sm = block[2 * group + part];
+        const auto* codes = block + 16 + 32 * (group / 4) + 16 * part;
+        const uint32_t q = (smem_ld32_b2(codes + 4 * lane) >> (2 * (group % 4))) & 0x03030303u;
+        return {make_uint2(q, 0), smem_ld_fp16_b2(block + 80) * float(sm & 15),
+                smem_ld_fp16_b2(block + 82) * float(sm >> 4)};
+    } else if constexpr (Type == kTypeIQ3_S) {
+        const auto* ids = block + 2 + 8 * group + lane;
+        const int high = block[66 + group] >> lane;
+        const auto* signs = block + 74 + 4 * group + lane / 2;
+        const int shift = 4 * (lane % 2);
+        const uint32_t lo = apply_sign_nib4(grid[ids[0] | ((high & 1) << 8)], signs[0] >> shift);
+        const uint32_t hi = apply_sign_nib4(grid[ids[4] | ((high & 16) << 4)], signs[2] >> shift);
+        const int scale = (block[106 + group / 2] >> (4 * (group % 2))) & 15;
+        return {make_uint2(lo, hi), smem_ld_fp16_b2(block) * float(2 * scale + 1), 0.0f};
+    } else if constexpr (Type == kTypeQ4_K || Type == kTypeQ5_K) {
         float scale, minimum;
         decode_k4_scale_min(block + 4, group, scale, minimum);
         constexpr int offset = Type == kTypeQ5_K ? 48 : 16;
@@ -56,14 +72,15 @@ __global__ void __launch_bounds__(256, Tokens == 64 ? 2 : 1) ada_prefill_kernel(
         const uint8_t* weights, const Q81Block* xq, float* y, int tokens, int64_t ldy, float beta) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int bytes = int(chunk_bytes_of<Type>());
-    constexpr int segments = (bytes + 15) / 16;
+    constexpr int segments = Type == kTypeIQ3_S ? 8 : (bytes + 15) / 16;
+    constexpr int parts = Type == kTypeQ2_K ? 2 : 1;
     constexpr int tiles = Tokens / 16;
-    constexpr bool affine = Type == kTypeQ4_K || Type == kTypeQ5_K;
+    constexpr bool affine = Type == kTypeQ4_K || Type == kTypeQ5_K || Type == kTypeQ2_K;
     static_assert(bytes * 8 % 16 == 0 && segments <= 16);
     __shared__ alignas(16) uint8_t staged[64][segments * 16];
     __shared__ alignas(16) uint4 inputs[Tokens][16];
     __shared__ alignas(16) __half scales[8][Tokens];
-    __shared__ alignas(16) int16_t sums[affine ? 8 : 1][Tokens];
+    __shared__ alignas(16) int16_t sums[affine ? 8 * parts : 1][Tokens];
     __shared__ uint32_t grid[grid_u32_of<Type>()];
     const int tid = int(threadIdx.x);
     const int group = (tid % 32) / 4, lane = tid % 4;
@@ -77,14 +94,15 @@ __global__ void __launch_bounds__(256, Tokens == 64 ? 2 : 1) ada_prefill_kernel(
 #pragma unroll 1
     for (int chunk = 0; chunk < 8; ++chunk) {
         // Each half warp copies the aligned span containing one packed chunk.
-        // The only non-aligned lengths are 98 and 136, with maximum offsets
-        // 14 and 8. Both spans stay inside the row, including the last chunk.
+        // A 110-byte IQ3_S chunk can start 14 bytes into a segment. Slide
+        // the last 128-byte load back to finish at the end of the row.
         const int offset = chunk * bytes;
+        const int start = min(offset & ~15, 8 * bytes - segments * 16);
         const int segment = tid % 16;
         if (segment < segments) {
 #pragma unroll
             for (int r = tid / 16; r < 64; r += 16) {
-                const auto* src = weights + (row_base + r) * (8 * bytes) + (offset & ~15) + segment * 16;
+                const auto* src = weights + (row_base + r) * (8 * bytes) + start + segment * 16;
                 const unsigned dst = unsigned(__cvta_generic_to_shared(&staged[r][segment * 16]));
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
             }
@@ -97,7 +115,7 @@ __global__ void __launch_bounds__(256, Tokens == 64 ? 2 : 1) ada_prefill_kernel(
             if (token_base + token >= tokens) {
                 scales[b][token] = __ushort_as_half(0);
                 inputs[token][col] = inputs[token][8 + col] = make_uint4(0, 0, 0, 0);
-                if constexpr (affine) sums[b][token] = 0;
+                if constexpr (affine) for (int p = 0; p < parts; ++p) sums[b * parts + p][token] = 0;
                 continue;
             }
             const Q81Block& x = xq[(token_base + token) * 64 + chunk * 8 + b];
@@ -107,31 +125,39 @@ __global__ void __launch_bounds__(256, Tokens == 64 ? 2 : 1) ada_prefill_kernel(
             inputs[token][8 + col] = make_uint4(words[4], words[5], words[6], words[7]);
             if constexpr (affine) {
                 // A signed sum of 32 bytes fits in 16 bits. Keep the FP32 correction order.
-                int sum = 0;
 #pragma unroll
-                for (int j = 0; j < 8; ++j) sum = __dp4a(0x01010101, int(words[j]), sum);
-                sums[b][token] = int16_t(sum);
+                for (int p = 0; p < parts; ++p) {
+                    int sum = 0;
+#pragma unroll
+                    for (int j = 0; j < 8 / parts; ++j)
+                        sum = __dp4a(0x01010101, int(words[p * (8 / parts) + j]), sum);
+                    sums[b * parts + p][token] = int16_t(sum);
+                }
             }
         }
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        const int lead = offset & 15;
+        const int lead = offset - start;
 #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            const PrefillGroup a = prefill_group<Type>(&staged[row][lead], b, lane, grid);
-            const PrefillGroup c = prefill_group<Type>(&staged[row + 8][lead], b, lane, grid);
-            const int col = b ^ group;
+        for (int j = 0; j < 8 * parts; ++j) {
+            const int b = j / parts, p = j % parts;
+            const PrefillGroup a = prefill_group<Type>(&staged[row][lead], b, lane, grid, p);
+            const PrefillGroup c = prefill_group<Type>(&staged[row + 8][lead], b, lane, grid, p);
+            const int col = 8 * p + (b ^ group);
 #pragma unroll
             for (int i = 0; i < tiles; ++i) {
                 const int token = half_tile + i * 8;
                 const uint32_t* data = reinterpret_cast<const uint32_t*>(inputs[token + group]);
                 int32_t dot[4] = {};
-                mma_s8_m16n8k32(dot, a.codes.x, c.codes.x, a.codes.y, c.codes.y,
-                                data[4 * col + lane], data[4 * (8 + col) + lane]);
+                if constexpr (Type == kTypeQ2_K)
+                    mma_s8_m16n8k16(dot, a.codes.x, c.codes.x, data[4 * col + lane]);
+                else
+                    mma_s8_m16n8k32(dot, a.codes.x, c.codes.x, a.codes.y, c.codes.y,
+                                    data[4 * col + lane], data[4 * (8 + col) + lane]);
                 const int t = token + 2 * lane;
                 const float2 dx = __half22float2(*reinterpret_cast<const __half2*>(&scales[b][t]));
                 if constexpr (affine) {
-                    const short2 q = *reinterpret_cast<const short2*>(&sums[b][t]);
+                    const short2 q = *reinterpret_cast<const short2*>(&sums[j][t]);
                     const float x0 = dx.x * float(q.x), x1 = dx.y * float(q.y);
                     acc[i][0] = fmaf(-a.minimum, x0, acc[i][0]);
                     acc[i][1] = fmaf(-a.minimum, x1, acc[i][1]);
@@ -180,7 +206,8 @@ bool dense_i8_ada_prefill(int type, const void* weights, int64_t t, int64_t n, i
     if (!enabled || k != 2048 || t < 32 || t > 512 || n < 512 || n > 12288 || n % 64 ||
         !weights || (reinterpret_cast<uintptr_t>(weights) & 15)) return false;
     if (type != kTypeQ4_K && type != kTypeQ5_K && type != kTypeIQ4_NL &&
-        type != kTypeIQ4_XS && type != kTypeIQ3_XXS) return false;
+        type != kTypeIQ4_XS && type != kTypeIQ3_XXS &&
+        !(n >= 4096 && t >= 128 && (type == kTypeQ2_K || type == kTypeIQ3_S))) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     static strata::core::PerDeviceFlag<> supported;
