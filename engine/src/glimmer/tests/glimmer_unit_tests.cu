@@ -5643,6 +5643,28 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
             CHECK_TRUE(max_rel <= 0.015, "q4k tiled i8 rowscale mismatch max_rel=" + std::to_string(max_rel));
         }
 
+        // 1b'. Direct INT8 row-scale dequant for Q6_K: bit-identical to the BF16 panel + k_bf16_to_i8_rowscale route
+        // (each weight rounded to BF16 before the row maximum and the INT8 rounding).
+        if (kind == tiled86::kQ6K) {
+            CHECK_TRUE(tiled86::launch_dequant_q6k_tiled_i8_rowscale(d_tiled.ptr, d_i8.ptr, d_sw.ptr, 0, N, K, nullptr),
+                       "launch_dequant_q6k_tiled_i8_rowscale failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto h_i8 = d_i8.download();
+            const auto h_sw = d_sw.download();
+            int bad = 0;
+            for (int r = 0; r < N; ++r) {
+                float m = 0.0f;
+                for (int k = 0; k < K; ++k) m = std::max(m, std::fabs(__bfloat162float(h_bf16[static_cast<size_t>(r) * K + k])));
+                const float inv = (m > 1e-12f) ? (127.0f / m) : 0.0f;
+                if (h_sw[r] != ((m > 1e-12f) ? (m * (1.0f / 127.0f)) : 1.0f)) ++bad;
+                for (int k = 0; k < K; ++k) {
+                    const int q = std::max(-127, std::min(127, static_cast<int>(std::nearbyint(__bfloat162float(h_bf16[static_cast<size_t>(r) * K + k]) * inv))));
+                    if (h_i8[static_cast<size_t>(r) * K + k] != q) ++bad;
+                }
+            }
+            CHECK_TRUE(bad == 0, "q6k tiled i8 rowscale differs from the BF16 route in " + std::to_string(bad) + " values");
+        }
+
         // 1c. DP4A GEMV (T = 1, 3)
         for (int T : {1, 3}) {
             d_y.poison_nan();
@@ -5886,6 +5908,50 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
         }
     }
 
+    {
+        // Q6_K INT8 rounding case: d = 1/1024, first sub-block scale 13, codes +31 and +16, all other weights zero.
+        // The BF16 panel rounds 13*31/1024 = 403/1024 to 404/1024, so the row gives [127, 65] (66 without that rounding).
+        const int K = 6656, N = 32;
+        const size_t blk = 210, row_bytes = static_cast<size_t>(K / 256) * blk;
+        std::vector<uint8_t> raw(static_cast<size_t>(N) * row_bytes, 0);
+        for (int r = 0; r < N; ++r) {
+            for (int b = 0; b < K / 256; ++b) {
+                uint8_t* q = raw.data() + static_cast<size_t>(r) * row_bytes + static_cast<size_t>(b) * blk;
+                std::memset(q + 128, 0xAA, 64);              // qh: high bits 2 -> code 32 -> weight 0
+                for (int i = 0; i < 16; ++i) q[192 + i] = 1;  // scales
+                const __half hd = __float2half(1.0f / 1024.0f);
+                std::memcpy(q + 208, &hd, 2);
+                if (b == 0) {
+                    q[0] = 0x0F; q[128] = 0xAB; q[129] = 0xAB;  // weight 0: code 63 (+31), weight 1: code 48 (+16)
+                    q[192] = 13;
+                }
+            }
+        }
+        DeviceBuf<uint8_t> d_raw(raw.size()), d_t(raw.size());
+        DeviceBuf<__nv_bfloat16> d_b(static_cast<size_t>(N) * K);
+        DeviceBuf<int8_t> d_q(static_cast<size_t>(N) * K);
+        DeviceBuf<float> d_s(static_cast<size_t>(N));
+        d_raw.upload(raw);
+        CHECK_TRUE(tiled86::launch_repack_to_tiled(tiled86::kQ6K, d_raw.ptr, d_t.ptr, K, N, nullptr), "q6k case repack failed");
+        for (int row0 : {0, 16}) {
+            const int tn = row0 ? 12 : 16;   // a full tile, then a 12-row tail
+            GLIMMER_CUDA_CHECK(cudaMemset(d_q.ptr, 0x55, static_cast<size_t>(N) * K));   // poison: a launch that writes nothing fails
+            GLIMMER_CUDA_CHECK(cudaMemset(d_s.ptr, 0x55, static_cast<size_t>(N) * sizeof(float)));
+            CHECK_TRUE(tiled86::launch_dequant_q6k_tiled_i8_rowscale(d_t.ptr, d_q.ptr, d_s.ptr, row0, tn, K, nullptr),
+                       "q6k case i8 failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto h_q = d_q.download();
+            const auto h_s = d_s.download();
+            const float want_s = (404.0f / 1024.0f) * (1.0f / 127.0f);
+            bool ok = true;
+            for (int r = 0; r < tn; ++r) {
+                const int8_t* row = h_q.data() + static_cast<size_t>(r) * K;
+                ok = ok && row[0] == 127 && row[1] == 65 && h_s[r] == want_s;
+                for (int k = 2; k < K && ok; ++k) ok = row[k] == 0;
+            }
+            CHECK_TRUE(ok, "q6k i8 rounding case (row0=" + std::to_string(row0) + ") expected [127, 65]");
+        }
+    }
     std::printf("[PASS] test_sm86_tiled_kernels (Q4_K/Q6_K/Q3_K/Q2_K/IQ4_XS + all 7 IQ*->R4Tiled + Hetero Pair/FFN + FP16/BF16/INT8)\n");
 }
 
