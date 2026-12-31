@@ -545,7 +545,24 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   return {...installed,models:installed.models.map(entry=>entry.visionEnabled==null&&reading.has(entry.model)
    ?{...entry,visionEnabled:reading.get(entry.model)}:entry)};
  }
- function state(){const checking=!everRead&&failedReads<READ_TRIES;const folder=preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder),space=folder?diskSpace(folder):null;const meta=sourceMeta();return {...snapshot,installed:installedState(),checking,downloadDirectory:folder,downloadFreeBytes:space?.free??null,downloadTotalBytes:space?.total??null,fields:meta.fields.map(f=>({...f})),instances:[...instances.values()].map(({key,configPath,fingerprint,mcpServers,loadArgs,lastFullRequestsTotal,lastMcp,pollTicks,_prefillTrack,...i})=>structuredClone(i)),defaultId,lastLoadedModel:preferences.lastLoaded?.model??null,stoppedForUpdate:stoppedForUpdate?{updated:stoppedForUpdate.updated,at:stoppedForUpdate.at,models:stoppedForUpdate.instances.map(i=>({id:i.id,label:i.label}))}:null,jobs:[...jobs.values()].slice(-12).map(({process,abort,engineAbort,rawResult,...j})=>j),capabilities:{responses:meta.responses,updates:!!snapshot.available,rollback:previousEngine(),componentUpdates:packaged&&typeof control.update==='function',calibration:packaged?false:snapshot.hardware?.gpus?.some(g=>/nvidia/i.test(g.name??''))??false,dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split}};}
+ function knownFolders(){
+  const current=preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder)??null;
+  const currentKey=current?(process.platform==='win32'?resolve(current).toLowerCase():resolve(current)):null;
+  const raw=[current,snapshot.installed?.data_folder,...(snapshot.installed?.models??[]).flatMap(m=>[m.dataFolder,m.runDataFolder])].filter(p=>typeof p==='string'&&p.trim());
+  const seen=new Set(),out=[];
+  for(const candidate of raw){
+   let norm;try{norm=resolve(candidate.trim());}catch{continue;}
+   const key=process.platform==='win32'?norm.toLowerCase():norm;
+   if(seen.has(key))continue;
+   const isCurrent=!!currentKey&&currentKey===key;
+   if(!isCurrent&&!existsSync(norm))continue;
+   seen.add(key);
+   const sp=diskSpace(norm);
+   out.push({path:norm,freeBytes:sp?.free??null,totalBytes:sp?.total??null,current:isCurrent});
+  }
+  return out;
+ }
+ function state(){const checking=!everRead&&failedReads<READ_TRIES;const folder=preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder),space=folder?diskSpace(folder):null;const meta=sourceMeta();return {...snapshot,installed:installedState(),checking,downloadDirectory:folder,downloadFreeBytes:space?.free??null,downloadTotalBytes:space?.total??null,knownFolders:knownFolders(),fields:meta.fields.map(f=>({...f})),instances:[...instances.values()].map(({key,configPath,fingerprint,mcpServers,loadArgs,lastFullRequestsTotal,lastMcp,pollTicks,_prefillTrack,...i})=>structuredClone(i)),defaultId,lastLoadedModel:preferences.lastLoaded?.model??null,stoppedForUpdate:stoppedForUpdate?{updated:stoppedForUpdate.updated,at:stoppedForUpdate.at,models:stoppedForUpdate.instances.map(i=>({id:i.id,label:i.label}))}:null,jobs:[...jobs.values()].slice(-12).map(({process,abort,engineAbort,rawResult,...j})=>j),capabilities:{responses:meta.responses,updates:!!snapshot.available,rollback:previousEngine(),componentUpdates:packaged&&typeof control.update==='function',calibration:packaged?false:snapshot.hardware?.gpus?.some(g=>/nvidia/i.test(g.name??''))??false,dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split}};}
  /* Control's word on pictures for a model: the catalog row's `images` (setup/strata_mcp: the installed engine has the reader; the page's own Read pictures box reads the same row). undefined = the catalog has no such row (the frozen table stands). A .strata tier on the standalone host reads pictures with the engine that has the reader (qwen4.mjs QWEN4_STRATA_VISION_BACKENDS says where that is measured). */
  const controlPictures=id=>{const row=(snapshot.catalog?.families??[]).flatMap(f=>f.sizes??[]).find(x=>x.id===id);return row===undefined?undefined:row.images===true;};
  const modelArena=id=>({arenaGb:(snapshot.catalog?.families??[]).flatMap(f=>f.sizes??[]).find(s=>s.id===id)?.experts_gb,engineVersion:snapshot.engine?.version??snapshot.installed?.engine?.version??null});
@@ -849,11 +866,11 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
     gguf_files:files&&typeof files==='object'&&!Array.isArray(files)?files:undefined,
     data_dir:entry.runDataFolder??args.data_dir};
  }
- /* A folder chosen for a Chat download is local to this install. Avoid changing
-    the app or Terminal default just to let Control examine a different drive.
+ /* A folder chosen for a download (Chat review OR Models page review, #10905 / F-19) is local to this install.
+    Avoid changing the app or Terminal default just to let Control examine a different drive.
     Control accepts a private Strata subfolder inside an arbitrary picked folder. */
  function chatDownloadArgs(args) {
-  if (args.chatDownload !== true || args.data_dir === undefined) return args;
+  if ((args.chatDownload !== true && args.reviewDownload !== true && args.backgroundQueue !== true) || args.data_dir === undefined) return args;
   if (typeof args.data_dir !== 'string' || !isAbsolute(args.data_dir) || /[\r\n\0]/.test(args.data_dir))
    throw new Error('Choose a model folder.');
   let folder;
@@ -861,7 +878,9 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
    folder = realpathSync(args.data_dir);
    if (!statSync(folder).isDirectory()) throw new Error();
   } catch { throw new Error('That folder does not exist. Check the path, or that the drive is connected.'); }
-  if (folder !== currentModelsFolder() && !/^strata/i.test(basename(folder))) folder = join(folder, 'Strata');
+  const knownDirs = knownFolders().map(f => f.path);
+  const isKnown = knownDirs.some(k => (process.platform === 'win32' ? k.toLowerCase() === folder.toLowerCase() : k === folder));
+  if (!isKnown && folder !== currentModelsFolder() && !/^strata/i.test(basename(folder))) folder = join(folder, 'Strata');
   const existing = existsSync(folder) ? folder : dirname(folder);
   try {
    if (!statSync(existing).isDirectory()) throw new Error();
@@ -930,7 +949,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
    }
   }
   const setup=needsReview(args) ? installReview(request, result, {
-   pickedFolder: args.chatDownload === true && args.data_dir !== undefined, freeOn,
+   pickedFolder: args.data_dir !== undefined, freeOn,
   }) : result;
   return args.ownFiles==='link' ? reviewLocalFiles(local??await localInspection(args),setup) : setup;
  }
@@ -1006,7 +1025,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   const reviewed = args.moveOnly !== true && needsReview(args);
   // A transfer never authorizes an unload. Avoid replacing a config used by
   // a live instance. Acquisition of a different build can run during chat.
-  const background = !args.moveOnly && (reviewed || args.loadAfter !== true || args.drafterOnly);
+  const background = !args.moveOnly && (args.backgroundQueue === true || reviewed || args.loadAfter !== true || args.drafterOnly);
   const stopApproved = async () => {
    if(background){
     const target=args.customModelId??(args.custom_label?undefined:args.catalogId??build?.id);

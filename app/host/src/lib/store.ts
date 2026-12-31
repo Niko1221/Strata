@@ -1522,6 +1522,10 @@ export async function pauseServing(paused: boolean) {
   receiveServing(await api.patch<ServingState>('/api/serving', { pauseServing: paused }));
 }
 
+export async function setHotSwitchModels(on: boolean) {
+  receiveServing(await api.patch<ServingState>('/api/serving', { hotSwitchModels: on }));
+}
+
 export async function cancelRequest(id: string) {
   receiveServing(await api.post<ServingState>(`/api/serving/requests/${encodeURIComponent(id)}/cancel`));
 }
@@ -3912,7 +3916,7 @@ const noticed = new Set<string>();
 
 /** The host hands the answer to exactly this call; the card then follows what the Harness reports. It shows the choice at once and goes back if the host refuses. */
 const pendingAnswers = new Set<string>();
-async function answerAgentTool(sessionId: string, messageId: string, tool: ToolCall, approved: boolean, board = false, requestedAt?: number, expectedFolder?: string, forGoals = false) {
+async function answerAgentTool(sessionId: string, messageId: string, tool: ToolCall, approved: boolean, board = false, requestedAt?: number, expectedFolder?: string, forGoals = false, allowInChat = false) {
   const key = JSON.stringify([sessionId, messageId, tool.id, tool.approvalKey]);
   if (pendingAnswers.has(key)) return false;
   pendingAnswers.add(key);
@@ -3930,7 +3934,7 @@ async function answerAgentTool(sessionId: string, messageId: string, tool: ToolC
     const requestId = rowOf(sessionId, messageId)?.requestId;
     await api.post('/api/chat/approval', { sessionId, ...(requestId ? { requestId } : {}), toolId: tool.id,
       ...(tool.approvalKey ? { approvalKey: tool.approvalKey } : {}), ...(expectedFolder ? { expectedFolder } : {}),
-      decision: approved ? 'approve' : 'deny', ...(forGoals ? { forGoals } : {}), ...(requestedAt === undefined ? {} : { requestedAt }) });
+      decision: approved ? 'approve' : 'deny', ...(forGoals ? { forGoals } : {}), ...(allowInChat ? { allowInChat } : {}), ...(requestedAt === undefined ? {} : { requestedAt }) });
     if (board) transition('proposed', answered);
     return true;
   } catch (error) {
@@ -3944,7 +3948,7 @@ async function answerAgentTool(sessionId: string, messageId: string, tool: ToolC
 }
 
 /** In the example engine there is no tool behind a card: only the choice is recorded. */
-export function resolveTool(messageId: string, toolId: string, approved: boolean, sessionId = state.activeSession, shown?: ToolCall, expectedFolder?: string, forGoals = false) {
+export function resolveTool(messageId: string, toolId: string, approved: boolean, sessionId = state.activeSession, shown?: ToolCall, expectedFolder?: string, forGoals = false, allowInChat = false) {
   if (!sessionId || state.activeSession !== sessionId || state.openingChat) return;
   const session = chatOf(sessionId);
   if (!session || session.trashedAt || session.summary) return;
@@ -3953,10 +3957,15 @@ export function resolveTool(messageId: string, toolId: string, approved: boolean
     pushToast('info', tr('This request changed. Review the latest question.'));
     return;
   }
-  if (tool?.live) { if (tool.state === 'proposed') answerAgentTool(sessionId, messageId, tool, approved, false, undefined, expectedFolder, forGoals); return; }   // an ended card is not answered again
+  if (tool?.live) { if (tool.state === 'proposed') answerAgentTool(sessionId, messageId, tool, approved, false, undefined, expectedFolder, forGoals, allowInChat); return; }   // an ended card is not answered again
   patchMessages(sessionId, m => m.id !== messageId ? m : { ...m, tools: (m.tools ?? []).map(t => t.id !== toolId ? t : {
     ...t, state: approved ? 'done' : 'denied', durationMs: undefined, result: approved ? 'Approval recorded. Nothing was executed.' : 'Denied. Nothing ran.',
   }) });
+}
+
+/** G-39 (#12470): Cancel an active MCP 2.0 Task (`tasks/cancel`). */
+export async function cancelMcpTask(sessionId: string, toolId: string, taskId: string) {
+  await api.post('/api/chat/mcp-task/cancel', { sessionId, toolId, taskId });
 }
 
 /* ------------------------------------------------------------------- routes */

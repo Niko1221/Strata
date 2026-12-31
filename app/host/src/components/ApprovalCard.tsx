@@ -68,6 +68,7 @@ export function ApprovalCard({ messageId, tool: t, sessionId, workspace: chatFol
       <div className="askcard__acts">
         <Btn size="sm" onClick={() => { void resolveTool(messageId, t.id, false, sessionId, t, workspace); onDecision?.(); }}>{tr("Deny")}</Btn>
         {t.right && <Btn size="sm" disabled={blocked} title={tr(RIGHT[t.right])} onClick={() => { void resolveTool(messageId, t.id, true, sessionId, t, workspace, true); onDecision?.(); }}>{tr('Allow for these goals')}</Btn>}
+        {t.scope === 'write' && !t.right && <Btn size="sm" disabled={blocked} title={tr('Allow file writes and edits in this chat folder without asking again. Shell commands still ask.')} onClick={() => { void resolveTool(messageId, t.id, true, sessionId, t, workspace, false, true); onDecision?.(); }}>{tr('Allow edits in this chat')}</Btn>}
         <Btn variant="primary" size="sm" disabled={blocked} onClick={() => { void resolveTool(messageId, t.id, true, sessionId, t, workspace); onDecision?.(); }}>{change?.single ? tr('Allow this edit') : t.scope === 'shell' ? tr('Allow command') : tr("Approve")}</Btn>
       </div>
     </section>;

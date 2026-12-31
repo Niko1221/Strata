@@ -29,7 +29,8 @@ import { HelperLimitSetting } from '../components/HelperLimitSetting';
 import { TaskLimitSetting } from '../components/TaskLimitSetting';
 import { ChatDefaultsSetting } from '../components/ChatDefaultsSetting';
 import { LANGUAGES } from '../lib/i18n';
-import { setLanguage, setWhileBusy } from '../lib/store';
+import { setLanguage, setWhileBusy, setHotSwitchModels } from '../lib/store';
+import { savePerChatMcpEnabled, usePerChatMcpEnabled } from '../lib/mcp-chat-toggles';
 import { UserRulesSetting } from '../components/UserRules';
 import { CONTENT_FONT_RANGE, setContentFontSize, setDensity, setReplyWidth, setFocus, setMotion, setShortcuts, setTheme, setTransparency, setUiScale, UI_SCALES, useStore, setSettingsSection } from '../lib/store';
 
@@ -46,6 +47,23 @@ const PANELS = [
 ] as const satisfies readonly {name: string; icon: IconName; sections: readonly string[]}[];
 type Panel = typeof PANELS[number]['name'];
 const panelId = (name: Panel) => name.replaceAll(' ', '-');
+
+function PerChatMcpTogglesSetting() {
+    const on = usePerChatMcpEnabled();
+    const [busy, setBusy] = useState(false);
+    return <button type="button" className="st-toggle" role="switch" aria-checked={on}
+      aria-label={tr('Per-chat MCP tool toggles')} disabled={busy}
+      onClick={() => { setBusy(true); void savePerChatMcpEnabled(!on).finally(() => setBusy(false)); }} />;
+}
+
+function HotSwitchModelsSetting() {
+    const serving = useStore(s => s.serving);
+    const [busy, setBusy] = useState(false);
+    const on = serving?.hotSwitchModels === true;
+    return <button type="button" className="st-toggle" role="switch" aria-checked={on}
+      aria-label={tr('Switch local models on API request')} disabled={busy || !serving}
+      onClick={() => { setBusy(true); void setHotSwitchModels(!on).finally(() => setBusy(false)); }} />;
+}
 
 export function SettingsScreen() {
     return <SettingsDraftBoundary guardHistory><SettingsView /></SettingsDraftBoundary>;
@@ -127,6 +145,7 @@ function SettingsView() {
         ...(night.goOn !== undefined ? [{ section: 'General', label: 'Go on with goals after a restart', hint: 'Goals that were at work go on one minute after Strata starts. Off: they wait for you.', aliases: 'goal resume continue night start', control: <GoalNightSetting label="Go on with goals after a restart" name="goOn" night={night} set={setNight} /> }] : []),
         ...(night.awake !== undefined ? [{ section: 'General', label: 'Keep the computer awake for goals', hint: 'While a goal works, or waits for up to 12 hours. The screen may go dark. Not on battery, and not with the lid closed.', aliases: 'goal sleep standby power night', control: <GoalNightSetting label="Keep the computer awake for goals" name="awake" night={night} set={setNight} /> }] : []),
         { section: 'Local models', label: 'Auto-load last used model', hint: 'Only when the model is ready on disk.', aliases: 'setup startup model load automatic last used', control: <AutoLoadModelSetting /> },
+        { section: 'Local models', label: 'Switch local models on API request', hint: 'When an OpenAI or Anthropic API request names another installed local model, wait for active replies, unload the current model, and load the requested one automatically. Off by default.', aliases: 'hot switch swap api endpoint multi model load on demand v1 models', control: <HotSwitchModelsSetting /> },
         { section: 'All chats', label: 'Auto-generate short chat titles', hint: 'Uses the active model to name a new conversation with a short title after the first reply.', aliases: 'title chat name summary automatic generate', control: <AutoChatTitleSetting /> },
         { section: 'Update', label: 'Check for updates automatically', hint: 'Quietly checks once per day on startup whether a newer Strata release is available, without downloading anything.', aliases: 'auto update check release background version', control: <AutoUpdateCheckSetting /> },
         ...(shell?.desktop ? [{ section: 'General', label: 'App port', hint: 'The port Strata’s window and local address use. Leave it empty to let Strata choose (47831 when it is free). Applies the next time Strata starts.', aliases: 'network address 47831 localhost api', advanced: true, control: <PortSetting shell={shell} save={saveShell} /> }] : []),
@@ -137,6 +156,7 @@ function SettingsView() {
         { section: 'All chats', label: 'Inline quotes', hint: 'Each press of Quote writes one passage into the message box itself, on a line of its own, and you answer right after the arrow. Every passage sits above its own answer. The message goes out exactly as you typed it. Off keeps the quote card above the box.', aliases: 'quote quoting inline passage arrow answer reply box lines continuous', advanced: true, control: <InlineQuotesSetting /> },
         { section: 'All chats', label: 'Hide failed steps', hint: 'A step the assistant tried that did not work, such as a page that would not open, is left out of the conversation. The assistant still sees the error and can try again. A step that was refused, or that needs your answer, is always shown.', aliases: 'tool call failed error row cross red hide steps noise', advanced: true, control: <HideFailedToolsSetting /> },
         { section: 'All chats', label: 'Your rules', hint: 'Rules the assistant follows in every chat, for example "Answer in German" or "Keep answers short". New answers use them right away.', aliases: 'instructions system prompt agents.md custom global always reply language', control: <UserRulesSetting /> },
+        { section: 'All chats', label: 'Per-chat MCP tool toggles', hint: 'Show connected MCP servers, their context token cost, and per-chat ON/OFF switches at the bottom of the Performance sidebar. Off by default.', aliases: 'mcp tool servers per chat toggle token cost context budget performance sidebar', control: <PerChatMcpTogglesSetting /> },
         { section: 'General', label: 'Electricity price', hint: 'Price of one kilowatt-hour. The Monitor then shows what your graphics card has cost since Strata started. Leave it empty to hide the cost.', aliases: 'cost power energy kwh currency money', advanced: true, control: <ElectricityPrice /> },
         { section: 'Chat context', label: 'Summarize older messages', hint: 'How full a chat has to get before the assistant condenses its beginning to make room. Later keeps more of the conversation and leaves less room for one answer; the assistant picks the new number up on its next message.', aliases: 'compact compaction context window threshold summarize tokens history memory', control: <CompactionSetting /> },
         { section: 'Chat context', label: 'Spread prompt cache checkpoints', hint: 'Passes --prompt-cache-spread to local models so saved checkpoints thin out back through long conversations instead of clustering at the end. Uses the same RAM and cuts compaction re-read time on hybrid models. Applies the next time a model loads.', aliases: 'prompt cache spread compaction hybrid gyro prefill checkpoints memory', advanced: true, control: <PromptCacheSpreadSetting /> },

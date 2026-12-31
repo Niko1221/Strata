@@ -16,7 +16,7 @@ import { nativeRouting, refreshNative, useNative } from '../lib/native';
 import { deviceLabel, instanceLabel } from '../lib/runtime-models';
 import { servingReach } from '../lib/serving-reach';
 import {
-  go, pauseServing, refreshServing, setCloudflare, setLocalSharing, setMcpTools, setServingAccess, useStore,
+  go, pauseServing, refreshServing, setCloudflare, setHotSwitchModels, setLocalSharing, setMcpTools, setServingAccess, useStore,
 } from '../lib/store';
 import type { RuntimeModel } from '../lib/types';
 
@@ -229,6 +229,11 @@ export function ServingScreen() {
             {access.apiKeySet && <Btn size="sm" variant="ghost" disabled={pending} onClick={() => open('remove')}>{tr('Remove key')}</Btn>}
           </div>
           <div>
+            <Btn size="sm" variant={serving.hotSwitchModels ? 'primary' : 'ghost'} aria-pressed={!!serving.hotSwitchModels} disabled={pending}
+              title={tr('Automatically unload the current model and load another installed local model when an API request names it.')}
+              onClick={() => void operation(() => setHotSwitchModels(!serving.hotSwitchModels), 'hotswitch')}>
+              {tr('Auto-switch models')} · {serving.hotSwitchModels ? tr('On') : tr('Off')}
+            </Btn>
             {loaded && <Btn size="sm" icon="tool" variant="ghost" disabled={pending} onClick={() => open('tools')}>
               {tr('Local tools')} · {toolsOn ? tr('On') : tr('Off')}{multipleModels && !!toolsOn && ' (' + toolsOn + '/' + available.length + ')'}
             </Btn>}

@@ -6,7 +6,7 @@ import { ModelLogo } from '../components/ModelLogo';
 import { Gauge, MonitorHistory, MonitorSpark } from '../components/charts';
 import { Bar, Btn, Icon, Seg, Select, type IconName } from '../components/ui';
 import { Popover } from '../components/Popover';
-import { MonitorCaches, MonitorRequests } from '../components/MonitorDetails';
+import { MonitorCaches, MonitorRequests, MonitorQueue, MonitorApiKeys } from '../components/MonitorDetails';
 import { localeTag, tr } from '../lib/i18n';
 import { duration, relTime } from '../lib/format';
 import { go, pushToast, refreshMonitor, useStore } from '../lib/store';
@@ -297,6 +297,12 @@ function Performance({
               </>
             )}
           </div>
+          {!stale && active && data.activeCaller?.label && (
+            <div className="mon-client-pill small" title={data.activeCaller.label}>
+              <Icon name="activity" size={13} />
+              <span>{tr('Active client')}: <strong>{data.activeCaller.label}</strong></span>
+            </div>
+          )}
           {!stale && hasReading(progress) && <Bar value={progress} label={tr('Reading your message')} tone="info" />}
           {detailed && writing && hasReading(done) && hasReading(limit) && limit > 0 && (
             <div className="mon-output small">
@@ -501,6 +507,7 @@ export function MonitorScreen({ popout = false }: { popout?: boolean } = {}) {
   const [gpuSelection, setGpuSelection] = useKept<string | null>('monitor.gpu', null);
   const [cpuSelection, setCpuSelection] = useState('all');
   const [view, setView] = useKept<'overview' | 'detailed'>('monitor.view', 'overview');
+  const [wide, setWide] = useKept<boolean>('monitor.wide', false);
   const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null);
   const [benchmarkTarget, setBenchmarkTarget] = useState<BenchmarkTarget | null>(null);
   const [timeout, setTimedOut] = useState(false);
@@ -548,7 +555,61 @@ export function MonitorScreen({ popout = false }: { popout?: boolean } = {}) {
   );
   const stale = native ? (multipleScope ? staleIds.size > 0 : staleIds.has(selection)) : offline || isStale(sourceTime, now);
   const historyStale = stale || isStale(range?.last, now);
-  const data = projected && native ? withHostSensors(projected, storedLive, stale) : projected;
+  const baseData = projected && native ? withHostSensors(projected, storedLive, stale) : projected;
+  const gatewayActive = (serving?.requests ?? [])
+    .filter((r) => (r.state === 'generating' || r.state === 'queued') && (selection === 'all' || !r.instanceId || r.instanceId === selection))
+    .reverse();
+  const mergedQueue = (() => {
+    const engineRows = baseData?.queueEntries ?? [];
+    if (engineRows.length) return engineRows;
+    return gatewayActive.map((r) => ({
+      id: r.id,
+      client: r.client || 'API client',
+      model: r.model,
+      endpoint: r.endpoint,
+      waitMs: Date.parse(r.at) ? Math.max(0, Date.now() - Date.parse(r.at)) : null,
+      state: r.state === 'generating' ? 'generating' as const : 'queued' as const,
+      threadId: null,
+    }));
+  })();
+  const mergedActiveCaller = baseData?.activeCaller
+    ?? (gatewayActive.find((r) => r.state === 'generating')?.client
+      ? { label: gatewayActive.find((r) => r.state === 'generating')!.client }
+      : null);
+  const mergedApiKeys = (() => {
+    const engineKeys = baseData?.apiKeys;
+    const hostUsage = serving?.apiKeyUsage ?? [];
+    if (!engineKeys && !hostUsage.length) return null;
+    const byName = new Map<string, NonNullable<MonitorState['apiKeys']>['entries'][number]>();
+    for (const e of engineKeys?.entries ?? []) byName.set(e.name, { ...e });
+    for (const u of hostUsage) {
+      const prev = byName.get(u.name);
+      if (prev) {
+        prev.requests = prev.requests ?? u.requests;
+        prev.tokensIn = prev.tokensIn ?? u.tokensIn;
+        prev.tokensOut = prev.tokensOut ?? u.tokensOut;
+        prev.lastUsedAt = prev.lastUsedAt ?? u.lastUsedAt;
+      } else {
+        byName.set(u.name, {
+          name: u.name,
+          active: u.active,
+          requests: u.requests,
+          tokensIn: u.tokensIn,
+          tokensOut: u.tokensOut,
+          lastUsedAt: u.lastUsedAt,
+        });
+      }
+    }
+    const entries = [...byName.values()];
+    if (!entries.length && !engineKeys?.unlisted) return null;
+    return {
+      slots: engineKeys?.slots ?? null,
+      reservedTotal: engineKeys?.reservedTotal ?? null,
+      entries,
+      unlisted: engineKeys?.unlisted ?? null,
+    };
+  })();
+  const data = baseData ? { ...baseData, activeCaller: mergedActiveCaller, queueEntries: mergedQueue, apiKeys: mergedApiKeys } : baseData;
   const waitingForHost = !data || (!!current?.checking && !models.length);
   useEffect(() => {
     if (!waitingForHost) {
@@ -821,7 +882,7 @@ export function MonitorScreen({ popout = false }: { popout?: boolean } = {}) {
   };
   return (
     <Screen
-      width="wide"
+      width={wide ? 'full' : 'wide'}
       plainHeader
       title={tr('Monitor')}
       titleDetail={titleDetail}
@@ -836,6 +897,16 @@ export function MonitorScreen({ popout = false }: { popout?: boolean } = {}) {
             ]}
             onChange={setView}
           />
+          {!popout && (
+            <Btn
+              variant={wide ? 'primary' : undefined}
+              aria-pressed={wide}
+              title={tr('Expand Monitor across wide displays')}
+              onClick={() => setWide(!wide)}
+            >
+              {tr('Wide layout')}
+            </Btn>
+          )}
           {!popout && (
             <Btn
               icon="expand"
@@ -863,7 +934,7 @@ export function MonitorScreen({ popout = false }: { popout?: boolean } = {}) {
         </div>
       }
     >
-      <div className="monitor-dashboard" data-view={view}>
+      <div className="monitor-dashboard" data-view={view} data-wide={wide ? 'true' : undefined}>
         {multipleScope ? (
           <Comparison models={models} data={data} hardware={hardware} choose={chooseInstance} staleIds={staleIds} automatic={!!native} />
         ) : showEmpty ? (
@@ -1046,9 +1117,13 @@ export function MonitorScreen({ popout = false }: { popout?: boolean } = {}) {
               {hasReading(energyWh) && <p className="xs muted">{tr('Energy and estimated cost cover all metered GPUs since Strata started.')}</p>}
             </section> : null}
         </section>
+        {((data.queueEntries?.length ?? 0) > 0 || (data.queueOmitted ?? 0) > 0) && (
+          <MonitorQueue entries={data.queueEntries ?? []} omitted={data.queueOmitted ?? 0} multiple={multipleScope} />
+        )}
         {detailed && (
           <>
             {!empty && <MonitorCaches data={data} />}
+            {data.apiKeys && <MonitorApiKeys apiKeys={data.apiKeys} />}
             {!empty && <MonitorRequests key={selection} data={data} multiple={multipleScope} sectionRef={requestsRef} />}
             {selectedInstance && (
               <div className="mon-tools">
