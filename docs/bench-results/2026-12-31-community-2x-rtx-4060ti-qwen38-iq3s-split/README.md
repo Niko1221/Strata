@@ -85,9 +85,11 @@ Engine's own plan lines for the same profile (`raw/engine-plan-lines.txt`):
   engine logged `layer split across 2 GPUs: CUDA0, then CUDA1 (split 23)` and the
   layer ranges above
 
-So the rule traded +430 held pairs (+4.0 % over A's 10,714, ~+0.1 % of the routed
-mass) and 0.2 ms of predicted window for +19.9 % measured decode, +25.9 % at the
-85K prompt and −18 % 4K prefill.
+G held 430 more pairs than A (11,144 against 10,714, +4.0 % of A's count). On
+the same engine build, switching from G to H raised decode by 19.9 % and 85K
+prefill by 25.9 %, while lowering 4K prefill by 17.9 %. H has no printed
+held-pair count (a fixed split prints no auto plan lines), so its held pairs are
+not compared here.
 
 ## Correctness and limitations
 
