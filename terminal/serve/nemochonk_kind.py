@@ -548,14 +548,31 @@ ENGINE_FLAGS_GGUF_RESERVE = "--vram-reserve-gb"
 PARALLEL_MAX = 8
 
 
+def _cuda_auto_peer_pool(cfg: dict, cards: list[int]) -> bool:
+    """L16B / #12887: on CUDA with >= 2 discrete GPUs and >= 36 GiB combined VRAM on a non-`vram` tier,
+    enable `--peer-pool` automatically even on migrated run-configs that do not yet carry `peer_pool: True`."""
+    if cfg.get("peer_pool") is False:
+        return False
+    if cfg.get("peer_pool") is True:
+        return True
+    if str(cfg.get("nemochonk_tier") or "").strip().lower() == "vram":
+        return False
+    try:
+        vrams = [v for idx in cards[:2] if (v := _card_gib(idx, False)) is not None]
+    except Exception:  # noqa: BLE001
+        return False
+    return len(vrams) >= 2 and sum(vrams) >= 36.0
+
+
 def _peer_pool_args(args: list[str], cfg: dict, overrides: list[str] | tuple[str, ...] = (), *, slots: int = 1) -> list[str]:
     """Multi-GPU NemoChonk ncx peer flag reconciliation (#12841, #12880, #12887):
     - Device number is ALWAYS a logical visible ordinal (serve sets CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES
       from ordered_gpus with Main first), so 1 is the peer card regardless of physical nvidia-smi indices.
     - On 1 GPU: drop stale non-override --peer-device / --peer-pool left from an earlier multi-GPU config.
     - On 2+ discrete CUDA/HIP GPUs (single-slot): normalize any stale non-override physical --peer-device N -> 1,
-      or emit --peer-device 1 (plus --peer-pool on HIP or explicit peer_pool=True) when absent and neither
-      --peer-auto, --layer-split, nor --tp 2/auto is active (ncx auto-falls back from EP-2 to PEER-POOL)."""
+      or emit --peer-device 1 when absent and neither --peer-auto, --layer-split, nor --tp 2/auto is active.
+    - On 2+ CUDA GPUs with >= 36 GiB combined VRAM (non-`vram` tier, or explicit peer_pool=True) and on HIP:
+      also emit --peer-pool so migrated configs never leave GPU1 empty."""
     model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
     if not _is_ncx_model(model):
         return args
@@ -571,23 +588,26 @@ def _peer_pool_args(args: list[str], cfg: dict, overrides: list[str] | tuple[str
         if "--peer-pool" not in override_flags and "--peer-pool" in out:
             out = [a for a in out if a != "--peer-pool"]
         return out
-    if "--peer-device" in args:
+    tp_val = (_flag_value(args, "--tp") or "").strip().lower()
+    out = list(args)
+    if "--peer-device" in out:
         if "--peer-device" not in override_flags:
-            out = list(args)
             pi = out.index("--peer-device") + 1
             if pi < len(out) and not out[pi].startswith("--") and out[pi] != "1":
                 out[pi] = "1"
-            return out
-        return args
-    tp_val = (_flag_value(args, "--tp") or "").strip().lower()
-    if (slots > 1 or "--peer-auto" in args or "--peer-pool" in args or "--layer-split" in args
+        if (slots == 1 and "--peer-pool" not in out and "--layer-split" not in out
+                and tp_val not in ("2", "auto", "on")
+                and (backend_l in ("hip", "rocm") or (backend_l == "cuda" and _cuda_auto_peer_pool(cfg, cards)))):
+            out.append("--peer-pool")
+        return out
+    if (slots > 1 or "--peer-auto" in out or "--peer-pool" in out or "--layer-split" in out
             or tp_val in ("2", "auto", "on")):
-        return args
-    if backend_l in ("hip", "rocm") or (backend_l == "cuda" and cfg.get("peer_pool") is True):
-        return [*args, "--peer-device", "1", "--peer-pool"]
+        return out
+    if backend_l in ("hip", "rocm") or (backend_l == "cuda" and _cuda_auto_peer_pool(cfg, cards)):
+        return [*out, "--peer-device", "1", "--peer-pool"]
     if backend_l == "cuda":
-        return [*args, "--peer-device", "1"]
-    return args
+        return [*out, "--peer-device", "1"]
+    return out
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:

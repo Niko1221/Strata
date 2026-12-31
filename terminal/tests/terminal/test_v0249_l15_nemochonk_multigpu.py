@@ -150,6 +150,42 @@ class TestNemoChonkMultiGpuP0(unittest.TestCase):
         self.assertIn("--ram-gib", margs)
         self.assertLessEqual(float(margs[margs.index("--ram-gib") + 1]), 32.0)
 
+    def test_12887_migrated_dual_gpu_cuda_emits_peer_pool_above_36_gib(self):
+        # L16B / #12887: migrated 2-GPU CUDA config without peer_pool=True and >= 36 GiB combined VRAM
+        # emits BOTH --peer-device 1 AND --peer-pool on non-vram tiers so GPU1 is never left empty.
+        migrated = {
+            "exe": "component:strata-nemochonk",
+            "arch": "nemochonk",
+            "backend": "cuda",
+            "gpu": [2, 0],  # non-sequential physical nvidia-smi indices (#12841)
+            "args": ["--model", "NemoChonk-Nano-95B-A7B-Compact.strata", "--ctx", "65536"],
+        }
+        vrams = {2: 24.0, 0: 16.0}  # 40 GiB combined >= 36 GiB
+        with mock.patch.object(nemochonk_kind, "_card_gib", side_effect=lambda idx, amd=False, **kw: vrams.get(idx)), \
+             mock.patch.object(nemochonk_kind, "memory_args", side_effect=lambda x, *a, **kw: x):
+            served = nemochonk_kind.engine_args(migrated, "strata-nemochonk", announce=False)
+        self.assertIn("--peer-device", served)
+        self.assertEqual(served[served.index("--peer-device") + 1], "1")
+        self.assertIn("--peer-pool", served)
+
+        # Already-VRAM-tier config keeps --peer-device 1 without forcing --peer-pool
+        vram_tier = {**migrated, "nemochonk_tier": "vram"}
+        with mock.patch.object(nemochonk_kind, "_card_gib", side_effect=lambda idx, amd=False, **kw: vrams.get(idx)), \
+             mock.patch.object(nemochonk_kind, "memory_args", side_effect=lambda x, *a, **kw: x):
+            served_v = nemochonk_kind.engine_args(vram_tier, "strata-nemochonk", announce=False)
+        self.assertIn("--peer-device", served_v)
+        self.assertEqual(served_v[served_v.index("--peer-device") + 1], "1")
+        self.assertNotIn("--peer-pool", served_v)
+
+        # Combined VRAM < 36 GiB without peer_pool=True emits --peer-device 1 only (no auto --peer-pool)
+        small = {2: 16.0, 0: 12.0}  # 28 GiB < 36 GiB
+        with mock.patch.object(nemochonk_kind, "_card_gib", side_effect=lambda idx, amd=False, **kw: small.get(idx)), \
+             mock.patch.object(nemochonk_kind, "memory_args", side_effect=lambda x, *a, **kw: x):
+            served_s = nemochonk_kind.engine_args(migrated, "strata-nemochonk", announce=False)
+        self.assertIn("--peer-device", served_s)
+        self.assertEqual(served_s[served_s.index("--peer-device") + 1], "1")
+        self.assertNotIn("--peer-pool", served_s)
+
 
 if __name__ == "__main__":
     unittest.main()
