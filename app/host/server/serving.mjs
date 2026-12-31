@@ -182,6 +182,14 @@ export function open({ client, endpoint, tokensIn = null, model, instanceId, gpu
   return entry;
 }
 
+/** Work of the agent on a local model (a turn, a summary, a helper), open until the function it gives is called. */
+export function openTurn({ client, instance, cancel }) {
+  const started = Date.now();
+  const { id } = open({ client, endpoint: '/agent', model: instance.apiModelId, instanceId: instance.id, gpuIds: instance.gpus.map(String), cancel });
+  mark(id, { state: 'generating' });
+  return (tokensOut, error) => finish(id, { tokensOut, durationMs: Date.now() - started, error });
+}
+
 export function mark(id, patchObj) {
   const entry = requests.find((r) => r.id === id);
   if (!entry) return;

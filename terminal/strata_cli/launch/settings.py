@@ -149,7 +149,8 @@ def is_hy4_gguf(s) -> bool:
     if s.family != "hy4-flash":
         return False
     from strata_control import hy4_gguf
-    gguf_model = bool(s.model and (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model) or hy4_gguf.is_legacy_build(s.model)))
+    gguf_model = bool(s.model and (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model)
+                                   or hy4_gguf.is_legacy_build(s.model) or hy4_gguf.is_gsq_rco_build(s.model)))
     if s.model_path:
         path = Path(s.model_path).expanduser()
         if path.is_dir():
@@ -166,6 +167,14 @@ def is_hy4_gguf_local(s) -> bool:
     return is_hy4_gguf(s) and bool(s.model_path or s.engine_path or s.pack_path)
 
 
+def tuning_applies(family: str | None, model: str | None) -> bool:
+    """Whether launch can run the tuner for this model choice (matches Runner.is_native_strata_family)."""
+    if family == "qwen4-35b-a3b":
+        from strata_control import qwen4_family
+        return qwen4_family.is_gguf_build(model)
+    return family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "glimmer", "muse-glimmer", "deepseek41", "deepseek-v4.1-flash")
+
+
 @dataclass
 class LaunchSettings:
     """Every choice of `strata launch`. `None` means "the recommendation for this computer"."""
@@ -178,8 +187,12 @@ class LaunchSettings:
     custom_label: str | None = None            # the display name the person gave that build (--custom-label); setup writes it into the run config
     engine_path: str | None = None           # hy4-flash source build, kept in saved launch presets
     pack_path: str | None = None
+    engram_path: str | None = None            # hy4-flash separate Engram GGUF (e.g. GSQ-RCO ngram.gguf)
+    engram_quant: str | None = None           # hy4-flash GSQ-RCO Engram choice: "bf16" (126.7 GB) or "iq4_nl" (35.6 GB / 33.2 GiB)
     expert_vram: float | None = None           # hy4-flash resident expert budget, GiB
     resident_experts: bool = False             # split hy4-flash trunk experts across GPU and RAM
+    kv_resident: int | None = None             # --kv-resident N: resident KV cells in VRAM (0=off, >0=cells; Qwen4, NemoChonk, Hy4.1)
+    kv_grow: bool | None = None                # --kv-grow / --no-kv-grow: elastic VMM KV cache growth (Qwen4, NemoChonk)
     dfly_model: str | None = None             # external hy4-flash draft GGUF
     draft_tokens: int | None = None            # hy4-flash speculative tokens per verify window (1..7)
     data_dir: str | None = None                # where model files are stored (None: the Strata default)
@@ -188,6 +201,7 @@ class LaunchSettings:
     context: int | None = None
     kv: str | None = None                      # None = int8 above 8K, as setup
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
+    vision_tokens: int | None = None           # explicit budget for a separate picture reader
     parallel: int | None = None                # None = fit to the card
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
     draft_vocab: str | None = None              # setup's token subset for the MTP/DFlash2 draft head
@@ -210,6 +224,7 @@ class LaunchSettings:
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
     extra: dict[str, str] = field(default_factory=dict)    # Advanced: --set key=value (flags and STRATA_* variables)
+    set_keys: tuple[str, ...] = ()    # the keys --set and the Advanced screen supplied: the launch checks them against the engine's own flag list, so a name it does not have is warned and dropped instead of becoming an engine flag
     # filled in by the run, kept in the preset
     tuned_preset: str | None = None            # id of the tuning preset the tuner saved
     tuned_at: str | None = None
@@ -224,6 +239,8 @@ class LaunchSettings:
 
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
+        if self.vision_tokens is None:
+            d.pop("vision_tokens")
         if not with_key:
             d["api_key"] = "set" if self.api_key else None
         return d
@@ -236,6 +253,10 @@ class LaunchSettings:
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
         else:
             clean.pop("extra", None)
+        if isinstance(clean.get("set_keys"), (list, tuple)):               # a preset saved through JSON carries a list; the field is a tuple
+            clean["set_keys"] = tuple(str(k) for k in clean["set_keys"])
+        else:
+            clean.pop("set_keys", None)
         if clean.get("family") == "hy4next":
             clean["family"] = "hy4-flash"
             overrides = clean.get("extra", {})
@@ -619,9 +640,6 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
-    if backend == "metal":                                    # the Mac engine: no pictures (asked for: said, never an error); drafting is on by default there (DEFAULT_DMTP5_METAL)
-        if s.vision in ("on", "gpu", "cpu", "yes"):
-            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.METAL_NO_PICTURES_WORDS[0].upper() + nemochonk_family.METAL_NO_PICTURES_WORDS[1:]}.", "It answers text only on a Mac."))
     if not nemochonk_family.backend_shipped(backend):         # THE switch (nemochonk_family.SHIPPED_BACKENDS)
         out.append(Notice("warn", nemochonk_family.not_shipped_words(backend), "It will not start on this computer in this release."))
     if not p["fits"]:
@@ -931,6 +949,35 @@ def settings_from_pairs(pairs: list[str]) -> dict[str, str]:
     return out
 
 
+def unknown_set_flag_note(key: str, engine_flags: list[str]) -> str:
+    """The sentence for a `--set` name the engine's own list does not have: what happened to the setting and, when the list has one,
+    the closest name it does (the same suggestion params.check_name makes for the Advanced screen)."""
+    near = closest(key, list(engine_flags))
+    return (f"This engine does not list {key}, so --set {key[2:]} was dropped and the launch continues without it."
+            + (f" Did you mean {near}?" if near else ""))
+
+
+def split_set_flags(extra: dict[str, str], set_keys: tuple[str, ...], engine_flags: list[str] | None,
+                    server_options: frozenset[str] = frozenset()) -> tuple[dict[str, str], list[str]]:
+    """The Advanced entries this launch applies, checked against the engine's own flag list (the read `strata tune` uses,
+    params.flag_list): a name the engine does not list is never fabricated into an engine flag — it is dropped here and named in
+    the warning the caller says, the documented "unknown names get a warning, not a refusal" (`strata launch --set`). Only the
+    names --set and the Advanced screen supplied are checked (set_keys): Strata's own flags for the family are not the person's
+    to mistype, and server options and STRATA_* environment names are not engine flags. `engine_flags` None (the engine's list
+    cannot be read here): nothing is checked and everything passes — the engine's own "unknown argument" error stays the backstop."""
+    if not set_keys or not engine_flags:
+        return dict(extra), []
+    surface = set(engine_flags)
+    kept: dict[str, str] = {}
+    notes: list[str] = []
+    for key, value in extra.items():
+        if key in set_keys and key.startswith("--") and key not in surface and key not in server_options:
+            notes.append(unknown_set_flag_note(key, engine_flags))
+        else:
+            kept[key] = value
+    return kept, notes
+
+
 #: Options whose value is a WORD the engine reads (on, off, auto, none): the word goes through as typed (none since DeepSeek's --dspark left, #3959).
 #: --draft (Inkling-2-Mini): `on` asks for DFlash 2 by name, so the engine never leaves it out to keep the model on the card; without this the word "on" read as "the flag is present"
 #: and the engine got a bare `--draft` (`strata launch --set draft=on`, the Advanced screen).
@@ -987,14 +1034,26 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             value = getattr(s, key)
             if value is not None:
                 parts.append(f'--{key.replace("_", "-")} "{value}"')
+        if s.engram_path:
+            parts.append(f'--engram "{s.engram_path}"')
+        if s.engram_quant:
+            parts.append(f"--engram-quant {s.engram_quant}")
         if s.resident_experts:
             parts.append("--resident-experts")
+        if s.kv_resident is not None:
+            parts.append(f"--kv-resident {s.kv_resident}")
+        if s.kv_grow is True:
+            parts.append("--kv-grow")
+        elif s.kv_grow is False:
+            parts.append("--no-kv-grow")
         if s.context:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:
             parts.append(f"--kv {s.kv}")
         if s.vision:
             parts.append(f"--vision {s.vision}")
+        if s.vision_tokens is not None:
+            parts.append(f"--vision-tokens {s.vision_tokens}")
         if s.parallel:
             parts.append(f"--parallel {s.parallel}")
         if s.mtp:

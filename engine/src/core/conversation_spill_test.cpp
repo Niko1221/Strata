@@ -485,6 +485,10 @@ int main() {
     {   // the cost rule, with l620's measured speeds (a 236 MB image written in 120 ms, read back in 220 ms; 5 prompt tokens per ms)
         SpillCost c;
         check(c.reread_tokens_per_ms == 2.0 && c.round_trip_ms(2000000) == 4.0, "the defaults: 2 tokens per ms, 1 GB/s each way");
+        constexpr uint64_t bytes = 250000000;
+        check(c.round_trip_ms(bytes) == 500.0 && c.threshold_ms(bytes) == 625.0, "the spill threshold includes the margin");
+        check(!c.worth(1100, bytes) && !c.worth(1250, bytes) && c.worth(1252, bytes),
+              "a 550 ms reread exceeds the raw round trip but only a reread above 625 ms warrants a spill");
         for (int i = 0; i < 40; ++i) {
             c.saw_prompt(8000, 1600.0);
             c.saw_write(236000000, 120.0);
@@ -539,7 +543,13 @@ int main() {
             t.join();
             check(w.wait_idle_until(std::chrono::steady_clock::now() + 5s), "wait_idle_until returns true once drained");
             check(third_in.load() && w.idle(), "the queue drains");
+            held = 0;
+            w.for_each_held([&](const int&) { ++held; });
+            check(held == 3, "the idle writer still holds all three completions, including the failed write");
             auto done = w.take_done();
+            held = 0;
+            w.for_each_held([&](const int&) { ++held; });
+            check(held == 0, "take_done transfers the held images to the caller");
             check(done.size() == 3 && done[0].item == 1 && done[0].serial == 10 && done[1].item == 2 && done[1].serial == 20 &&
                   done[2].item == 3 && done[2].serial == 0, "written in order, each handed back with its serial (0: failed)");
             check(order == std::vector<int>({1, 2, 3}) && w.take_done().empty(), "handed back once");
@@ -617,6 +627,16 @@ int main() {
             const auto e = sp.find(m.serial);
             check(e && e->live.ids == std::vector<int32_t>({2, 3, 4}), "found by its serial");
             SavedConversation back;
+            // Q4-73 (#8357): default temporary tier also keeps entry + file intact when RAM refuses the read
+            {
+                SessionReadLimits tight;
+                tight.admit = [](uint64_t, std::string& w) { w = "short"; return false; };
+                bool ram_short = false;
+                std::string te;
+                check(!sp.take_serial(m.serial, id, tight, back, te, &ram_short) && ram_short && back.live.ids.empty(),
+                      "temporary tier RAM refusal: no read, reported as short of RAM");
+                check(sp.find(m.serial).has_value() && sp.size() == 6, "temporary tier RAM refusal: entry stays");
+            }
             check(sp.take_serial(m.serial, id, {}, back, err) && back.live.gdn == std::vector<uint8_t>(1 << 18, 2) &&
                   !sp.find(m.serial) && sp.size() == 5, "taken by its serial, byte for byte; it leaves the list");
             check(!sp.take_serial(m.serial, id, {}, back, err) && !sp.drop_serial(m.serial), "a gone serial: nothing");

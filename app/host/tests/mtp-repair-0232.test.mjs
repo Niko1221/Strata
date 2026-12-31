@@ -15,7 +15,7 @@ import { capture as captureUserArgs, flagValue, merge as mergeUserArgs } from '.
 
 const src = readFileSync(fileURLToPath(new URL('../server/native-control.mjs', import.meta.url)), 'utf8');
 const loadBlock = src.slice(src.indexOf('let drafts=await draftPlan(args,configFile),noSplit=false;'), src.indexOf('const drafterOffer=drafterOfferOf(drafts,config,args)'));
-const repairFn = src.slice(src.indexOf('async function repairMtpLayer('), src.indexOf('/* Qwen replaced the draft layer of Qwen4-35B-A3B on 2026-12-07.'));
+const repairFn = src.slice(src.indexOf('async function repairMtpLayer('), src.indexOf('const DRAFT_REFRESH_SUMMARY='));
 
 const loadSaysAutoSrc = src.slice(src.indexOf('const loadSaysAuto='), src.indexOf(';', src.indexOf('const loadSaysAuto=')) + 1);
 const loadSaysAuto = new Function(`${loadSaysAutoSrc} return loadSaysAuto;`)();
@@ -29,7 +29,7 @@ test('the Load repairs a missing draft layer when Control says mtp_repair, whate
   assert.doesNotMatch(loadBlock.split('q4RepairAsked=')[1].split('{')[0], /downloadDrafter/, 'the repair is not limited to the Models screen\'s own Load');
   const repairAt = loadBlock.indexOf('await repairMtpLayer(job,args,config,q4Repair?.mtp_gb===0)'), mtpAt = loadBlock.indexOf('if(args.downloadDrafter===true&&drafts?.mtp_needed===true');
   assert.ok(repairAt > 0 && mtpAt > repairAt, 'the repair runs before the existing drafter steps, which then see the repaired plan');
-  assert.match(loadBlock, /await repairMtpLayer\(job,args,config,q4Repair\?\.mtp_gb===0\);if\(job\.state!=='running'\)return;await refresh\(true\);config=checkedSettingsConfig\(readFileSync\(recordFile\(args\.model\)\.path,'utf8'\)\);drafts=await draftPlan\(args,configFile\);/);
+  assert.match(loadBlock, /await repairMtpLayer\(job,args,config,q4Repair\?\.mtp_gb===0\);if\(job\.state!=='running'\)return;await refresh\(true\);config=checkedSettingsConfig\(savedText\(configFile\)\);drafts=await draftPlan\(args,configFile\);/);
 });
 
 test('0.2.32 QA (Vast RTX 5080, a 0.2.31 install updated): the repair asks Control its own plan, because draftPlan asks nothing for a Qwen4 model that is not on DFlash2', () => {
@@ -64,7 +64,7 @@ test('the installer keeps Drafting Auto and fetches only the layer', () => {
 
 test('repair and explicit MTP installs carry the existing Qwen4 context to Setup', async () => {
   const contextFn = src.match(/function qwen4DrafterContext\(args,config\)\{[\s\S]*?^\}/m)?.[0] ?? '';
-  const installFn = src.slice(src.indexOf('async function installMtpLayer('), src.indexOf('/* 0.2.32, the owner\'s "Auto-repair on Load"'));
+  const installFn = src.slice(src.indexOf('async function installMtpLayer('), src.indexOf('const MTP_REPAIR_SUMMARY='));
   const install = [];
   const snapshot = { catalog: { families: [{ family: 'qwen4-35b-a3b', sizes: [{ id: 'compact', model: 'Compact' }] }] } };
   const sourceDirFn = (src.match(/export function mtpSourceDir\(config,native\)\{[\s\S]*?^\}/m)?.[0] ?? '').replace(/^export /, '');

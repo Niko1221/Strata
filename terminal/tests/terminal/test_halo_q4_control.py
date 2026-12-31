@@ -221,7 +221,10 @@ class HaloQ4CardGuardMatchesTheEngineTests(unittest.TestCase):
                 self.assertEqual(run_args, F.HALO_GGUF_RUN_ARGS if want else F.GGUF_RUN_ARGS)
 
     def test_the_engines_truthiness_rule(self):
-        for v, want in (("1", True), ("true", True), ("TRUE", True), ("on", True), ("2", True), ("0", False), ("false", False), ("Off", False), ("no", False), ("", False), (None, False)):
+        # X3: unset / empty defaults to ON (matching engine/include/strata/core/halo_q4.hpp::halo_q4_requested);
+        # explicit 0 / false / off / no disables it.
+        for v, want in (("1", True), ("true", True), ("TRUE", True), ("on", True), ("2", True), ("", True), (None, True),
+                        ("0", False), ("false", False), ("Off", False), ("no", False)):
             with self.subTest(value=v):
                 self.assertEqual(F.halo_q4_env_on({} if v is None else {F.HALO_Q4_ENV: v}), want)
 
@@ -327,12 +330,21 @@ class ExactDefaultEnvTests(unittest.TestCase):
         self.assertEqual(env["STRATA_RDNA23"], "0")
         self.assertNotIn("STRATA_RDNA23_EXACT", env)
 
-    def test_the_gguf_build_gets_nothing(self):
+    def test_the_gguf_build_gets_exact_defaults_per_x5(self):
+        """X5: GGUF builds on HIP Strix Halo and RDNA2/3 receive exact writing defaults (now safely decoupled from R4)."""
         gguf = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "backend": "hip",
                 "args": ["--model", "/m/trunk40-UD-Q4_K_XL.gguf", "--ple-gguf", "/m/shard2.gguf"]}
-        for archs in (["gfx1151"], ["gfx1100"]):
-            env = self._child_env(dict(gguf), archs)
-            self.assertFalse([k for k in env if k.startswith(("STRATA_HALO_Q4", "STRATA_RDNA23"))], archs)
+        # F4: Strix Halo GGUF runs in the engine's fast default mode (never forced into HALO_Q4_EXACT).
+        env_halo = self._child_env(dict(gguf), ["gfx1151"])
+        self.assertEqual((env_halo.get("STRATA_HALO_Q4"), env_halo.get("STRATA_HALO_Q4_EXACT")), (None, None))
+        with mock.patch.object(F, "_is_rx7900_xtx_card", return_value=False):
+            env_xt = self._child_env(dict(gguf), ["gfx1100"])
+            self.assertEqual((env_xt.get("STRATA_RDNA23"), env_xt.get("STRATA_RDNA23_EXACT")), ("1", "1"))
+        with mock.patch.object(F, "_is_rx7900_xtx_card", return_value=True):
+            env_xtx = self._child_env(dict(gguf), ["gfx1100"])
+            self.assertEqual(env_xtx.get("STRATA_XTX_Q4"), "1")
+        env_rdna2 = self._child_env(dict(gguf), ["gfx1030"])
+        self.assertEqual((env_rdna2.get("STRATA_RDNA23"), env_rdna2.get("STRATA_RDNA23_EXACT")), ("1", "1"))
 
 
 if __name__ == "__main__":

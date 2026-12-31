@@ -67,6 +67,21 @@ inline void prefetch_row_lines(const uint8_t* p, size_t rb) {
     (void) rb;
 #endif
 }
+
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+// Ask the kernel to read the pages of a mapped table's rows ahead, all at once. For a table that was touched at open but
+// is NOT locked (RLIMIT_MEMLOCK too small): its pages are reclaimable, and a cache-line prefetch of an evicted page does
+// nothing, so each row of the window was a blocking major fault, one after another (5 tokens = 80 rows, 68% evicted, NVMe:
+// 14 ms; with these hints 0.5 ms, 0.04 ms when all pages are present). A hint cannot change a value.
+inline void hint_row_pages(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i] >= n_rows) continue;
+        const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
+        const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+        (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+    }
+}
+#endif
 }  // namespace
 
 void ple_prefetch_enable(bool on) { g_ple_prefetch = on; }
@@ -698,7 +713,11 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                                      "but may be reclaimed\n", std::strerror(why));
         }
 #endif
-        impl_->faulted = true;
+        // A24.3 (#11078): only treat the mapped table as permanently resident (`faulted = true`) when the OS
+        // lock succeeded. If locking failed (RLIMIT_MEMLOCK / working-set cap), keep `faulted = false` so
+        // `prefetch_rows` / `issue` / `gather` / `gather_raw_*` issue parallel OS read-ahead (`PrefetchVirtualMemory`
+        // / `madvise(MADV_WILLNEED)`) instead of suffering 16 serial demand page faults per token (155 -> 196 tok/s).
+        impl_->faulted = impl_->locked;
     }
     impl_->mode = io.mode;
     return true;
@@ -724,14 +743,20 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         return;
     }
     if (impl_->data != nullptr && (impl_->locked || impl_->faulted)) {
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+        if (g_ple_prefetch && !impl_->locked) {
+            hint_row_pages(impl_->data, impl_->n_rows, impl_->rb, rows16, (size_t) PLE_N_HEADS);
+            return;
+        }
+#endif
         for (int h = 0; h < PLE_N_HEADS; ++h) {
             if (rows16[h] < impl_->n_rows)
                 prefetch_row_lines(impl_->data + (size_t) rows16[h] * impl_->rb, impl_->rb);
         }
         return;
     }
-#if defined(_WIN32)
     if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+#if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -741,8 +766,15 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+#else
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            if (rows16[h] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+        }
 #endif
+    }
 }
 
 void PleTable::close() {
@@ -829,8 +861,8 @@ bool PleTable::issue(const uint32_t* rows16) {
         impl_->pending = true;
         return true;
     }
-#if defined(_WIN32)
     if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+#if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -840,8 +872,15 @@ bool PleTable::issue(const uint32_t* rows16) {
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+#else
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            if (rows16[h] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+        }
 #endif
+    }
     impl_->pending = true;
     return true;
 }
@@ -1111,6 +1150,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
         uint64_t valid_rows = 0;
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+        if (g_ple_prefetch && !impl_->locked) hint_row_pages(data, n_rows, rb, rows, n);
+#endif
         const size_t pf = n >= 64 ? 16 : 4;
         for (size_t i = 0; i < n; ++i) {
             if (i + pf < n && rows[i + pf] < n_rows)
@@ -1140,6 +1182,27 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+#if defined(_WIN32)
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+        ranges.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (rows[i] >= impl_->n_rows) continue;
+            WIN32_MEMORY_RANGE_ENTRY e;
+            e.VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * PLE_ROW_BYTES);
+            e.NumberOfBytes = PLE_ROW_BYTES;
+            ranges.push_back(e);
+        }
+        if (!ranges.empty()) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
+#else
+        for (size_t i = 0; i < n; ++i) {
+            if (rows[i] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * PLE_ROW_BYTES);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + PLE_ROW_BYTES - p0), MADV_WILLNEED);
+        }
+#endif
+    }
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * PLE_ROW_BYTES;
         if (rows[i] >= impl_->n_rows) {
@@ -1363,8 +1426,8 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // `PrefetchVirtualMemory` issues all sixteen in ONE call and lets them complete in parallel.  It is a hint
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
-#if defined(_WIN32)
     if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+#if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -1375,8 +1438,15 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+#else
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            if (rows16[h] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+        }
 #endif
+    }
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.

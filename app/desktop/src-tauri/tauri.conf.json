@@ -37,7 +37,8 @@
       "resources/node": "node",
       "resources/control": "control",
       "resources/harness": "harness",
-      "resources/engine-bundle": "engine-bundle"
+      "resources/engine-bundle": "engine-bundle",
+      "resources/cards": "cards"
     },
     "linux": {
       "appimage": {

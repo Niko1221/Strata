@@ -7,9 +7,9 @@
  * sorts them into thinking and answer), so a model that thinks for a long time without showing a word keeps changing the
  * mark (#6794).
  */
-export function engineProgressMark(instance) {
+export function engineProgressMark(instance, { loadingCounts = false } = {}) {
   const live = instance?.metrics?.live;
-  if (!live || live.state === 'idle' || live.state === 'unloaded') return null;
+  if (!live || live.state === 'idle' || (live.state === 'unloaded' && !loadingCounts)) return null;
   const slots = Array.isArray(live.slots) ? live.slots.map(s => `${s?.state}:${s?.prompt_read ?? ''}:${s?.generated ?? ''}`).join(',') : '';
   return `${live.state}|${live.prompt_read ?? ''}|${live.generated ?? ''}|${slots}`;
 }
@@ -26,8 +26,10 @@ export const ENGINE_QUIET_MS = 20 * 60_000;
  * `quietMs` more; an idle or silent one (mark null) counts for nothing, so the turn's normal limit applies. Nothing counts once the Harness
  * has been silent for `graceMs`: progress for another chat must not keep a lost turn alive for ever.
  */
-export function engineKeepsTurnAlive(turn, mark, { now = Date.now(), graceMs, quietMs = ENGINE_QUIET_MS } = {}) {
-  if (now - turn.heard >= graceMs || mark == null) return false;
+export function engineKeepsTurnAlive(turn, mark, { now = Date.now(), graceMs, quietMs = ENGINE_QUIET_MS, gapMs = 0 } = {}) {
+  if (now - turn.heard >= graceMs) return false;
+  if (mark == null) { if (!(gapMs > 0) || turn.engineMark == null || now - (turn.engineSeenAt ?? 0) >= gapMs) return false; mark = turn.engineMark; }
+  else turn.engineSeenAt = now;
   if (mark !== turn.engineMark) {
     turn.engineMark = mark; turn.engineMarkAt = now; turn.lastActivity = now;
     return true;

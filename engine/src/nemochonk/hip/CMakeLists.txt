@@ -102,11 +102,11 @@ add_library(ncx_zstd STATIC
   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-set(_ncx_cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu)
+set(_ncx_cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu ${_nc_dir}/ncx/ncx_peer.cu)
 set_source_files_properties(${_ncx_cu} PROPERTIES LANGUAGE HIP)
 set(_ncx_vis ${_nc_dir}/ncx/ncx_vision.cu)
 set_source_files_properties(${_ncx_vis} PROPERTIES LANGUAGE HIP)
-add_executable(ncx ${_ncx_cu} ${_ncx_vis} ${_nc_dir}/ncx/ncx_pack.cpp ${_nc_dir}/ncx/ncx_peer_hip_stub.cpp ${_nc_dir}/ncx/ncx_vision_cpu.cpp ${_nc_dir}/ncx/ncx_vision_img.cpp)
+add_executable(ncx ${_ncx_cu} ${_ncx_vis} ${_nc_dir}/ncx/ncx_pack.cpp ${_nc_dir}/ncx/ncx_sm120_stub.cpp ${_nc_dir}/ncx/ncx_vision_cpu.cpp ${_nc_dir}/ncx/ncx_vision_img.cpp)
 target_include_directories(ncx PRIVATE ${_engine_root}/third_party/stb)
 target_include_directories(ncx PRIVATE ${_nc_dir}/ncx)
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
@@ -147,6 +147,13 @@ target_link_libraries(ncx PRIVATE ncx_cpuexp)
 # naming: the ncx runtime ships as strata-nemochonk (--serve / --version / --info entry points); the PR #10138 engine exe is built as strata-nemochonk-pr
 set_target_properties(ncx PROPERTIES OUTPUT_NAME strata-nemochonk)
 set_target_properties(strata-nemochonk PROPERTIES OUTPUT_NAME strata-nemochonk-pr)
+# The HIP runtime libraries ship beside the program (tools/packaging/nemochonk/build.py stages them in the package
+# folder): resolve them from the program's own directory, never from a folder of the build machine. BUILD_WITH_INSTALL_RPATH
+# puts the same $ORIGIN RUNPATH in the build-tree binary, so a local build runs without patchelf or LD_LIBRARY_PATH.
+if(NOT WIN32 AND NOT APPLE)
+  set_target_properties(ncx strata-nemochonk PROPERTIES BUILD_WITH_INSTALL_RPATH ON
+    BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH OFF)
+endif()
 target_compile_definitions(ncx PRIVATE NCX_VERSION="${NEMOCHONK_VERSION}")
 
 # ---- ncx_cpu_expert_test: accuracy + speed test for CPU routed experts + optional GPU parity (PR #10429) ----

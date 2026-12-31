@@ -63,6 +63,9 @@ public:
         float decay = 0.97f;               // lfu: heat x decay every `decay_every` accesses of its layer
         int decay_every = 240;
         std::function<uint64_t()> ram_avail;   // the RAM this process can still get (~0: unknown)
+        // Windows commit headroom: remaining commit bytes (~0: no commit limit, e.g. Linux) and floor left free.
+        std::function<uint64_t()> commit_avail;
+        size_t commit_floor_bytes = 0;
         // a new chunk of the arena for the GPU to read in place: returns the device address of `host` (null: not visible)
         std::function<void*(void* host, size_t bytes)> map_chunk;
         std::function<void(void* host)> unmap_chunk;
@@ -530,6 +533,8 @@ private:
         const size_t bytes = n * slot_bytes_;
         const uint64_t avail = cfg_.ram_avail ? cfg_.ram_avail() : ~uint64_t{0};
         if (avail != ~uint64_t{0} && avail < bytes + cfg_.floor_bytes) return false;
+        const uint64_t cavail = cfg_.commit_avail ? cfg_.commit_avail() : ~uint64_t{0};
+        if (cavail != ~uint64_t{0} && cavail < bytes + cfg_.commit_floor_bytes) return false;
         void* p = arena_ + nalloc_ * slot_bytes_;
         if (!os::range_commit(p, bytes)) return false;
         chunks_.push_back({p, bytes});

@@ -154,6 +154,11 @@
 <path d="M6 4H18C19.66 4 21 5.34 21 7V17C21 18.66 19.66 20 18 20H6C4.34 20 3 18.66 3 17V7C3 5.34 4.34 4 6 4Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
 <path d="M9 4V20" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path>
   </symbol>
+  <symbol id="i-panel-right" viewBox="0 0 24 24" fill="none">
+    <path opacity="0.12" d="M17 4H18C19.66 4 21 5.34 21 7V17C21 18.66 19.66 20 18 20H17V4Z" fill="currentColor"></path>
+<path d="M6 4H18C19.66 4 21 5.34 21 7V17C21 18.66 19.66 20 18 20H6C4.34 20 3 18.66 3 17V7C3 5.34 4.34 4 6 4Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
+<path d="M15 4V20" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path>
+  </symbol>
   <symbol id="i-pencil" viewBox="0 0 24 24" fill="none">
     <path opacity="0.12" d="M4 20.5L4.9 16.4C5 16.1 5.1 15.9 5.3 15.7L15.6 5.4C16.4 4.6 17.7 4.6 18.5 5.4L18.6 5.5C19.4 6.3 19.4 7.6 18.6 8.4L8.3 18.7C8.1 18.9 7.9 19 7.6 19.1L4 20.5Z" fill="currentColor"></path>
 <path d="M4 20.5L4.9 16.4C5 16.1 5.1 15.9 5.3 15.7L15.6 5.4C16.4 4.6 17.7 4.6 18.5 5.4L18.6 5.5C19.4 6.3 19.4 7.6 18.6 8.4L8.3 18.7C8.1 18.9 7.9 19 7.6 19.1L4 20.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
@@ -286,5 +291,18 @@
   <symbol id="i-quote" viewBox="0 0 24 24" fill="none">
     <path opacity="0.12" d="M4.75 7.75C4.75 6.51 5.76 5.5 7 5.5H9.25C10.49 5.5 11.5 6.51 11.5 7.75V10C11.5 11.24 10.49 12.25 9.25 12.25H7C5.76 12.25 4.75 11.24 4.75 10V7.75ZM13.25 7.75C13.25 6.51 14.26 5.5 15.5 5.5H17.75C18.99 5.5 20 6.51 20 7.75V10C20 11.24 18.99 12.25 17.75 12.25H15.5C14.26 12.25 13.25 11.24 13.25 10V7.75Z" fill="currentColor"></path>
     <path d="M9.25 12.25H7C5.76 12.25 4.75 11.24 4.75 10V7.75C4.75 6.51 5.76 5.5 7 5.5H9.25C10.49 5.5 11.5 6.51 11.5 7.75V11.25C11.5 14.4 9.85 16.85 7 18.25M17.75 12.25H15.5C14.26 12.25 13.25 11.24 13.25 10V7.75C13.25 6.51 14.26 5.5 15.5 5.5H17.75C18.99 5.5 20 6.51 20 7.75V11.25C20 14.4 18.35 16.85 15.5 18.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
+  </symbol>
+  <symbol id="i-bench" viewBox="0 0 24 24" fill="none">
+    <path d="M5 20V13M10 20V8M15 20V15M20 20V5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+  </symbol>
+  <symbol id="i-social-x" viewBox="0 0 24 24" fill="none">
+    <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231 5.45-6.231Zm-1.161 17.52h1.833L7.084 4.126H5.117L17.083 19.77Z" fill="currentColor"></path>
+  </symbol>
+  <symbol id="i-reddit" viewBox="0 0 24 24" fill="none">
+    <path d="M12 22c5.523 0 10-4.477 10-10S17.523 2 12 2 2 6.477 2 12s4.477 10 10 10Z" opacity="0.12" fill="currentColor"></path>
+    <path d="M19.5 12.1a1.7 1.7 0 0 0-2.85-1.25 8.15 8.15 0 0 0-4.2-1.3l.72-3.4 2.36.5a1.25 1.25 0 1 0 .14-.92l-2.78-.59a.47.47 0 0 0-.56.36l-.83 3.92a8.18 8.18 0 0 0-4.25 1.3A1.7 1.7 0 1 0 5.3 13.5a3.4 3.4 0 0 0-.05.55c0 2.83 3.02 5.12 6.75 5.12s6.75-2.29 6.75-5.12c0-.19-.02-.37-.05-.55.49-.3.8-.83.8-1.4Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path>
+    <circle cx="9.2" cy="13.3" r="1.05" fill="currentColor"></circle>
+    <circle cx="14.8" cy="13.3" r="1.05" fill="currentColor"></circle>
+    <path d="M9.4 16.2c.72.62 1.6.9 2.6.9s1.88-.28 2.6-.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path>
   </symbol>
 </svg>

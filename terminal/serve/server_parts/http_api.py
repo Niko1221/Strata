@@ -346,7 +346,9 @@ def shared_preserve(shared: dict) -> bool | None:
     return None
 
 
-def load_shared_settings(path, warn=print, *, hy4: bool = False, muse: bool = False) -> dict:
+def load_shared_settings(path, warn=print, *, hy4: bool = False, qwen4: bool = False,
+                         ling32: bool = False, nemochonk: bool = False, muse: bool = False,
+                         dsv41: bool = False) -> dict:
     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -371,14 +373,15 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False, muse: bool = Fa
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4, muse=muse))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, qwen4=qwen4, ling32=ling32,
+                                             nemochonk=nemochonk, muse=muse, dsv41=dsv41))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
 def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nemochonk: bool = False,
-                          muse: bool = False) -> dict:
+                          muse: bool = False, dsv41: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -390,16 +393,19 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
+            if dsv41 and isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 100:
+                out[key] = value
+                continue
             if value is False or (isinstance(value, str) and value.strip().lower() in ("off", "false", "disabled")):
                 value = "none"                                  # Off in the words a config or a client writes (the run-config check of the app accepts off): the one word the server keeps is none
-            elif (hy4 or nemochonk) and value == "xhigh":
+            elif (hy4 or nemochonk or dsv41) and value == "xhigh":
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"
             elif (qwen4 or muse) and value == "max":
                 value = "xhigh"                                 # (the app's check accepts max for Qwen4/Muse; the request side maps it the same way)
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk else ()) + (("xhigh",) if qwen4 or muse else ()):    # Hy4's template also has max (so does Ling's config check); Qwen4 and Muse have xhigh
-                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32 or nemochonk
+            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk or dsv41 else ()) + (("xhigh",) if qwen4 or muse else ()):    # Hy4/DSV4.1 templates also have max (so does Ling/NemoChonk); Qwen4 and Muse have xhigh
+                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32 or nemochonk or dsv41
                                  else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4 or muse
                                  else "reasoning_effort: none, off, low, medium or high")
         elif key == "temperature":
@@ -773,25 +779,69 @@ def default_model_name(cfg: dict) -> str:
     return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
 
 
+def _reader_in_component_engine_dir(path_str: str) -> bool:
+    """True when `path_str` points inside any Strata component engine package folder
+    (`.../components/engine/<ver>/...`, `.../components/shapes/<shape>/engine/<ver>/...`, or a
+    component folder holding `engine-component.json`)."""
+    try:
+        p = Path(path_str)
+        if (p.parent / engine_component.MANIFEST).is_file():
+            return True
+        if p.parent.parent.name.lower() != "engine":
+            return False
+        return any(anc.name.lower() == "components" for anc in p.parents)
+    except (OSError, ValueError):
+        return False
+
+
 def with_current_reader(cfg: dict, package: Path) -> dict:
-    """The picture reader (vision "exe", "cpu_exe") is written into the run config as an absolute path inside the engine package's folder,
-    and that folder is named after the engine version: after an engine update, or in a container made for another card, the path is gone
-    and the server would stop with "server_exited". Use the same file of the package that is installed now (the reader ships in the package)."""
+    """The picture reader (vision "exe", "cpu_exe") may be a component reference (`component:<id>/<reader>`) or an
+    absolute path inside an engine package folder whose name carries an engine version: after an engine update or
+    rollback (#4658, #12278), resolve it dynamically to the active `package` folder instead of launching a stale or
+    broken version's reader."""
     vision = cfg.get("vision")
     if not isinstance(vision, dict):
         return cfg
+    package = Path(package)
+    pkg_norm = os.path.normcase(os.path.normpath(str(package)))
+    pkg_parent_norm = os.path.normcase(os.path.normpath(str(package.parent)))
     fixed = dict(vision)
     for key in ("exe", "cpu_exe"):
         old = fixed.get(key)
-        if isinstance(old, str) and old and not engine_component.is_reference(old) and os.path.isabs(old):
-            new = package / old.replace("\\", "/").rsplit("/", 1)[-1]
+        if not isinstance(old, str) or not old:
+            continue
+        if engine_component.is_reference(old):
+            program = engine_component.reference_program(old)
+            if program:
+                suffix = ".exe" if os.name == "nt" else ""
+                for cand_name in dict.fromkeys((program + suffix, program + ".exe", program)):
+                    cand = package / cand_name
+                    if cand.is_file():
+                        fixed[key] = str(cand)
+                        break
+            continue
+        if os.path.isabs(old):
+            base = old.replace("\\", "/").rsplit("/", 1)[-1]
+            new = package / base
             gone = not os.path.exists(old)
-            # #4658: the old engine folder is kept after `strata update`, so the old reader still exists; one in a SIBLING engine folder
-            # (components/engine/<version>-...) is the engine's reader from before the update, and the engine in use has its own
-            older = (not gone and Path(old).parent != package and Path(old).parent.parent == package.parent
-                     and package.parent.name.lower() == "engine")
-            if (gone or older) and new.is_file():
-                print(f"[strata] the picture reader {old} " + ("is not there any more" if gone else "belongs to an older engine")
+            old_parent = Path(old).parent
+            old_parent_norm = os.path.normcase(os.path.normpath(str(old_parent)))
+            old_gp_norm = os.path.normcase(os.path.normpath(str(old_parent.parent)))
+            # #4658 / #12278: the old (or rolled-back-from) engine folder is kept beside the active package, so the
+            # stale reader still exists on disk; remap any reader belonging to a sibling or other component engine
+            # folder to the active package's reader, while leaving a user's own custom reader folder untouched.
+            sibling_component = old_gp_norm == pkg_parent_norm and (
+                package.parent.name.lower() == "engine"
+                or (old_parent / engine_component.MANIFEST).is_file()
+                or (package / engine_component.MANIFEST).is_file()
+            )
+            other_engine = (
+                not gone
+                and old_parent_norm != pkg_norm
+                and (sibling_component or _reader_in_component_engine_dir(old))
+            )
+            if (gone or other_engine) and new.is_file():
+                print(f"[strata] the picture reader {old} " + ("is not there any more" if gone else "belongs to another engine version")
                       + f"; using {new} from the engine package in use", flush=True)
                 fixed[key] = str(new)
     if fixed == vision:
@@ -883,8 +933,10 @@ def with_component_engine(cfg: dict) -> dict:
         if isinstance(exe, str) and exe and os.path.isabs(exe) and isinstance(cfg.get("vision"), dict):          # an absolute engine path: its own package's reader, never an older engine's (#5266)
             return with_current_reader(cfg, Path(exe).parent)
         return cfg
+    orig_ref = cfg["exe"]
     cfg = dict(cfg)
-    cfg["exe"] = _component_exe(cfg["exe"], cfg)
+    cfg["_component_exe_ref"] = orig_ref
+    cfg["exe"] = _component_exe(orig_ref, cfg)
     cfg["lib_dirs"] = [*engine_component.package_lib_dirs(Path(cfg["exe"]).parent), *(cfg.get("lib_dirs") or [])]
     cfg = with_current_reader(cfg, Path(cfg["exe"]).parent)
     if cfg.get("backend") == "hip":     # AMD: the package's own hipBLASLt tuning table for this card, when its hipBLASLt version matches
@@ -978,10 +1030,22 @@ def _component_exe(reference: str, cfg: dict) -> str:
     """The engine a run config names as "component:strata-engine". No engine for this PC is a clear notice and exit 5;
     the server never goes looking on the internet for one (strata_control/engine_component.py)."""
     try:
-        return engine_component.expand(reference, cfg)
+        exe = engine_component.expand(reference, cfg)
     except engine_component.EngineMissing as e:
         print(f"[strata] {e}", file=sys.stderr, flush=True)
         raise SystemExit(e.exit_code) from None
+    # #12158: In dual-binary CUDA `strata-hy4` shape packages (`strata-hy4` for legacy SQ `.strata` packs +
+    # `strata-hy4-gguf` for Hy4.1-Flash GGUF), route `arch="hy4-flash"` GGUF configs transparently to the
+    # `strata-hy4-gguf` sibling while legacy `.strata` configs keep `strata-hy4`.
+    if isinstance(cfg, dict) and cfg.get("arch") == "hy4-flash":
+        try:
+            from strata_control import hy4_flash
+            sib = hy4_flash.gguf_sibling_of(exe)
+            if sib is not None:
+                return str(sib)
+        except Exception:  # noqa: BLE001
+            pass
+    return exe
 
 
 def undeclared_tool_calls_setting(cfg: dict) -> str:

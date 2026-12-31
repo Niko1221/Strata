@@ -1,0 +1,170 @@
+# Claim-based fast offline validators for Qwen4 + NVFP4 on Strata.
+# Every entry runs on CPU in seconds with zero GPU required.
+
+[defaults]
+electricity_usd_per_kwh = 0.15
+default_watts = 45.0
+default_track_id = "qwen4-nvfp4"
+
+[[validators]]
+id = "qwen4-nvfp4-contract-gate"
+track_id = "qwen4-nvfp4"
+claim = "Live Qwen4 + NVFP4 sources preserve all 14 EngineBuilder, scale-tail, Windows-macro, sm_100, Metal-manifest, precision, and clean-prose invariants."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Audit Qwen4 + NVFP4 contract invariants across engine headers and sources"
+command = "python3 tools/validators/qwen4_nvfp4_contract_gate.py --repo ."
+timeout_secs = 20
+watts = 45.0
+est_duration_s = 0.2
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/qwen4_nvfp4_contract_gate.py",
+  "engine/include/strata/execution/engine_builder.hpp",
+  "engine/include/strata/execution/qwen4_engine.hpp",
+  "engine/include/strata/execution/window_width_contract.hpp",
+  "engine/include/strata/scheduler/admission.hpp",
+  "engine/include/strata/spec/speculative_controller.hpp",
+  "engine/include/strata/quant/nvfp4_math.hpp",
+  "engine/include/strata/quant/nvfp4_recipe.hpp",
+  "engine/include/strata/prefill/dense_fp4_tc.hpp",
+  "engine/include/strata/prefill/workspace_plan.hpp",
+  "engine/include/strata/prefill/dispatch_plan.hpp",
+  "engine/include/strata/prefill/moe_runner.hpp",
+  "engine/include/strata/models/qwen4/descriptor.hpp",
+  "engine/src/backends/cuda/provider.hpp",
+  "engine/src/backends/cuda/routed_launch.cuh",
+  "engine/src/backends/metal/provider.hpp",
+  "engine/src/core/nv_defaults.cpp",
+  "engine/src/prefill/prefill.cpp",
+  "engine/src/prefill/moe_fused_iq.cu",
+  "engine/src/program/generate.cpp",
+  "engine/third_party/strata-gguf-py/converter/conversion/__init__.py",
+  "terminal/tools/nvfp4_verify_gguf.py",
+  "terminal/tools/test_nvfp4_verify_gguf_ple.py",
+]
+
+[[validators]]
+id = "cleanroom-no-ggml-vendored"
+track_id = "qwen4-nvfp4"
+claim = "All repository sources pass cleanroom provenance checks and vendored manifests match."
+method = "static_analysis"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Run tools/check_no_ggml.py --sources and tools/check_vendored.py"
+command = "python3 tools/check_no_ggml.py --sources && python3 tools/check_vendored.py"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 0.5
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/check_no_ggml.py",
+  "tools/check_vendored.py",
+  "engine/include/strata/quant/nvfp4_math.hpp",
+  "engine/include/strata/execution/qwen4_engine.hpp",
+  "engine/include/strata/execution/cpu_nvfp4_adapter.hpp",
+  "engine/include/strata/prefill/workspace_plan.hpp",
+  "engine/include/strata/prefill/dispatch_plan.hpp",
+  "engine/include/strata/prefill/moe_runner.hpp",
+  "engine/include/strata/execution/window_width_contract.hpp",
+  "engine/include/strata/spec/speculative_controller.hpp",
+]
+
+[[validators]]
+id = "qwen4-cpp17-header-portability"
+track_id = "qwen4-nvfp4"
+claim = "Portable Qwen4 + NVFP4 headers and all 4 backend provider headers parse cleanly under strict C++17, C++20, and simulated Windows macros."
+method = "static_analysis"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Syntax-check portable headers with clang++ -std=c++17 and -std=c++20 -Wall -Wextra -Werror and Windows macro defines"
+command = "sh -c 'set -e; HDRS=\"engine/include/strata/quant/nvfp4_math.hpp engine/include/strata/quant/nvfp4_recipe.hpp engine/include/strata/scheduler/admission.hpp engine/include/strata/execution/engine_builder.hpp engine/include/strata/execution/qwen4_engine.hpp engine/include/strata/execution/cpu_nvfp4_adapter.hpp engine/include/strata/execution/window_width_contract.hpp engine/include/strata/prefill/workspace_plan.hpp engine/include/strata/prefill/dispatch_plan.hpp engine/include/strata/prefill/moe_runner.hpp engine/include/strata/spec/speculative_controller.hpp engine/include/strata/models/model_family.hpp engine/src/backends/cuda/provider.hpp engine/src/backends/hip/provider.hpp engine/src/backends/metal/provider.hpp engine/src/backends/sycl/provider.hpp\"; for STD in c++17 c++20; do clang++ -std=$STD -Wall -Wextra -Werror -fsyntax-only -DDeviceCapabilities=DeviceCapabilitiesA -D\"min(a,b)=((a)<(b)?(a):(b))\" -D\"max(a,b)=((a)>(b)?(a):(b))\" -x c++-header -Iengine/include -Iengine/src $HDRS; done'"
+timeout_secs = 60
+watts = 45.0
+est_duration_s = 1.5
+resource_lock = "cpu:local"
+cache_paths = [
+  "engine/include/strata/quant/nvfp4_math.hpp",
+  "engine/include/strata/quant/nvfp4_recipe.hpp",
+  "engine/include/strata/scheduler/admission.hpp",
+  "engine/include/strata/execution/engine_builder.hpp",
+  "engine/include/strata/execution/qwen4_engine.hpp",
+  "engine/include/strata/execution/cpu_nvfp4_adapter.hpp",
+  "engine/include/strata/execution/window_width_contract.hpp",
+  "engine/include/strata/prefill/workspace_plan.hpp",
+  "engine/include/strata/prefill/dispatch_plan.hpp",
+  "engine/include/strata/prefill/moe_runner.hpp",
+  "engine/include/strata/spec/speculative_controller.hpp",
+  "engine/include/strata/models/model_family.hpp",
+  "engine/src/backends/cuda/provider.hpp",
+  "engine/src/backends/hip/provider.hpp",
+  "engine/src/backends/metal/provider.hpp",
+  "engine/src/backends/sycl/provider.hpp",
+]
+
+[[validators]]
+id = "qwen4-nvfp4-e2e-cpu"
+track_id = "qwen4-nvfp4"
+claim = "Qwen4 + NVFP4 3-entry-point seam passes backend matrix, fault rejection, exact UE4M3 decode, WindowInvariant W4A8, and segmented W4A4 math checks on CPU in <1s."
+method = "contract"
+requires = ["cpu"]
+depends_on = ["qwen4-nvfp4-contract-gate", "qwen4-cpp17-header-portability"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Build in TMPDIR and run qwen4_nvfp4_e2e_cpu_test against strata_quant"
+command = "sh -c 'set -e; TMPB=$(mktemp -d); trap \"rm -rf $TMPB\" EXIT; cmake -S engine -B \"$TMPB\" -G \"Unix Makefiles\" -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_TESTS=ON -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_GEOMETRY=q4_lite >/dev/null; cmake --build \"$TMPB\" -j4 --target qwen4_nvfp4_e2e_cpu_test >/dev/null; \"$TMPB/qwen4_nvfp4_e2e_cpu_test\"'"
+timeout_secs = 60
+watts = 45.0
+est_duration_s = 1.5
+resource_lock = "cpu:local"
+cache_paths = [
+  "engine/include/strata/quant/nvfp4_math.hpp",
+  "engine/include/strata/execution/qwen4_engine.hpp",
+  "engine/include/strata/execution/cpu_nvfp4_adapter.hpp",
+  "engine/include/strata/execution/engine_builder.hpp",
+  "engine/tests/core/qwen4_nvfp4_e2e_cpu_test.cpp",
+  "engine/CMakeLists.txt",
+]
+
+[[validators]]
+id = "qwen4-stage1a-seams-cpu"
+track_id = "qwen4-nvfp4"
+claim = "All 6 Stage 1A deep-module seam tests plus provider, builder, registry, nv_defaults, adapt_fetch, and nvfp4_recipe tests pass via Release CTest."
+method = "contract"
+requires = ["cpu"]
+depends_on = ["qwen4-nvfp4-contract-gate", "qwen4-cpp17-header-portability"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Build in TMPDIR and run 15 CPU CTest suites covering Stage 1A deep modules and L0 fixes"
+command = "sh -c 'set -e; TMPB=$(mktemp -d); trap \"rm -rf $TMPB\" EXIT; cmake -S engine -B \"$TMPB\" -G \"Unix Makefiles\" -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_TESTS=ON -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_GEOMETRY=q4_lite >/dev/null; cmake --build \"$TMPB\" -j4 --target nv_defaults_test adapt_fetch_default_test nvfp4_recipe_test backend_provider_test hip_provider_test metal_provider_test sycl_provider_test engine_builder_test model_family_registry_test qwen4_nvfp4_e2e_cpu_test prefill_workspace_plan_test prefill_dispatch_plan_test prefill_moe_runner_test speculative_controller_test window_width_graph_bank_test >/dev/null; ctest --test-dir \"$TMPB\" --output-on-failure -R \"^(nv_defaults_test|adapt_fetch_default_test|nvfp4_recipe_test|backend_provider_test|hip_provider_test|metal_provider_test|sycl_provider_test|engine_builder_test|model_family_registry_test|qwen4_nvfp4_e2e_cpu_test|prefill_workspace_plan_test|prefill_dispatch_plan_test|prefill_moe_runner_test|speculative_controller_test|window_width_graph_bank_test)$\"'"
+timeout_secs = 120
+watts = 45.0
+est_duration_s = 3.0
+resource_lock = "cpu:local"
+cache_paths = [
+  "engine/CMakeLists.txt",
+  "engine/include/strata/prefill/workspace_plan.hpp",
+  "engine/include/strata/prefill/dispatch_plan.hpp",
+  "engine/include/strata/prefill/moe_runner.hpp",
+  "engine/include/strata/execution/window_width_contract.hpp",
+  "engine/include/strata/spec/speculative_controller.hpp",
+  "engine/include/strata/execution/engine_builder.hpp",
+  "engine/include/strata/scheduler/admission.hpp",
+  "engine/include/strata/quant/nvfp4_recipe.hpp",
+  "engine/src/backends/metal/provider.hpp",
+  "engine/src/core/nv_defaults.cpp",
+  "engine/tests/core/prefill_workspace_plan_test.cpp",
+  "engine/tests/core/prefill_dispatch_plan_test.cpp",
+  "engine/tests/core/prefill_moe_runner_test.cpp",
+  "engine/tests/core/speculative_controller_test.cpp",
+  "engine/tests/core/window_width_graph_bank_test.cpp",
+  "engine/tests/core/nvfp4_recipe_test.cpp",
+  "engine/src/core/metal_provider_test.cpp",
+  "engine/src/core/nv_defaults_test.cpp",
+  "engine/src/core/engine_builder_test.cpp",
+  "engine/src/core/model_family_registry_test.cpp",
+]

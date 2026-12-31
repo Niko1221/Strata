@@ -103,6 +103,14 @@ constexpr bool default_share_has_work(int64_t resident_slots, int64_t total_pair
     return total_pairs <= 0 || resident_slots < total_pairs;
 }
 
+/// Clamp one stage's live cache slots to the number of expert pairs in the layers that stage owns (#10842).
+/// Prevents spare slots on one GPU stage from masking misses on another stage in a multi-GPU layer split.
+constexpr int64_t clamped_stage_slots(int64_t stage_slots, int64_t stage_layers, int64_t n_expert) {
+    if (stage_slots <= 0 || stage_layers <= 0 || n_expert <= 0) return 0;
+    const int64_t stage_pairs = stage_layers * n_expert;
+    return stage_slots < stage_pairs ? stage_slots : stage_pairs;
+}
+
 // ---- which card layouts arm the default share (BW-F, two 16 GB cards) ----
 // Until 0.2.16 the default share was armed on one card only: a layer split left every prompt chunk below the staged-chunk limit to stream its experts over PCIe on each stage in turn, although
 // the stages already take the pool one at a time (prefill.cpp g_cpu_pool_busy).  Two RTX 5060 Ti 16 GB (PCIe 4.0 x8, 14.3 GB/s each, EPYC 7K62 with 48 cores, UD-Q4_K_XL, DFlash2, layer split auto K = 24),
@@ -122,7 +130,7 @@ constexpr int split_share_env_of(const char* v) { return v == nullptr || v[0] ==
 // The default share reads experts with the CPU and keeps two pinned buffers on the host.  When the host has little
 // memory left, or the experts it would read are file pages the RAM cannot keep (each is a page-in on a worker thread),
 // the default is not armed.  An explicit STRATA_PREFILL_CPU_SHARE is the user's: it is armed and the engine only warns.
-constexpr uint64_t kShareRamMargin = 3ull << 30;     // RAM kept free beside the share's own buffers and the file pages
+constexpr uint64_t kShareRamMargin = 1536ull << 20;  // 1.5 GiB RAM kept free beside the share's buffers and file pages (Q4-41 / #8393)
 constexpr uint64_t kShareCommitFloor = 4ull << 30;   // Windows commit kept free (the #1607 floor)
 constexpr uint64_t kUnknown = ~uint64_t{0};
 

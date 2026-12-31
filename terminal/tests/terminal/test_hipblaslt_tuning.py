@@ -141,31 +141,45 @@ class Decision(TempDir):
             self.assertIsNotNone(ht.resolve(pkg, ["gfx1201"], environ={ht.SWITCH: word}).path, word)
 
     def test_auto_follows_the_one_constant_and_says_what_is_available(self):
-        pkg = fake_package(self.root)
+        pkg = fake_package(self.root, tables=(("gfx1102", 100500),))
         with mock.patch.object(ht, "AUTO_USES_TABLE", False):
-            d = ht.resolve(pkg, ["gfx1201"], environ=AUTO)
+            d = ht.resolve(pkg, ["gfx1102"], environ=AUTO)
             self.assertIsNone(d.path)
-            self.assertIn("gfx1201-hipblaslt-100500.txt", d.message)
+            self.assertIn("gfx1102-hipblaslt-100500.txt", d.message)
             self.assertIn(f"{ht.SWITCH}=on", d.message)
             self.assertEqual(ht.mode(AUTO), "auto")
         with mock.patch.object(ht, "AUTO_USES_TABLE", True):
-            d = ht.resolve(pkg, ["gfx1201"], environ=AUTO)
-            self.assertEqual(d.path, pkg / "tuning" / "gfx1201-hipblaslt-100500.txt")
-            self.assertIsNone(ht.resolve(pkg, ["gfx1201"], environ={ht.SWITCH: "off"}).path)
+            d = ht.resolve(pkg, ["gfx1102"], environ=AUTO)
+            self.assertEqual(d.path, pkg / "tuning" / "gfx1102-hipblaslt-100500.txt")
+            self.assertIsNone(ht.resolve(pkg, ["gfx1102"], environ={ht.SWITCH: "off"}).path)
 
     def test_the_default_is_the_owners_decision(self):
-        """A table changes the bits of the prompt's dense GEMMs (notes-021-hip.md); the owner chose: on by default for Strix Halo only."""
+        """X4: packaged hipBLASLt tables are auto-enabled for measured RDNA3 / Strix Halo / RDNA4 (gfx1200/gfx1201) archs."""
         self.assertFalse(ht.AUTO_USES_TABLE)
-        self.assertEqual(ht.AUTO_ARCHS, ("gfx1151", "gfx1150", "gfx1103"))
+        self.assertEqual(ht.AUTO_ARCHS, ("gfx1151", "gfx1150", "gfx1103", "gfx1100", "gfx1101", "gfx1200", "gfx1201"))
 
-    def test_auto_uses_the_table_on_strix_halo_only(self):
-        for arch, used in (("gfx1151", True), ("gfx1201", False), ("gfx1100", False)):
+    def test_auto_uses_the_table_on_measured_archs(self):
+        for arch, used in (("gfx1151", True), ("gfx1201", True), ("gfx1200", True), ("gfx1100", True), ("gfx1101", True), ("gfx1102", False)):
             root = self.root / arch
             root.mkdir()
             pkg = fake_package(root, tables=((arch, 100500),))
             d = ht.resolve(pkg, [arch], environ=AUTO)
             self.assertEqual(d.path is not None, used, (arch, d.message))
             self.assertIsNone(ht.resolve(pkg, [arch], environ={ht.SWITCH: "off"}).path)
+
+    def test_count_tuning_rows_and_zero_row_stage_gate(self):
+        tdir = self.root / "tbl"
+        tdir.mkdir()
+        empty_tbl = tdir / "gfx1201-hipblaslt-100500.txt"
+        empty_tbl.write_text("# comment\nSTRATA_HIPBLASLT_TUNING_V1 gfx1201 100500\n", encoding="utf-8")
+        self.assertEqual(ht.count_tuning_rows(empty_tbl), (0, 0))
+        with self.assertRaises(SystemExit):
+            ht.stage_tables(self.root / "out_empty", ["gfx1201"], 100500, tdir)
+        q4_tbl = tdir / "gfx1200-hipblaslt-100500.txt"
+        q4_tbl.write_text("STRATA_HIPBLASLT_TUNING_V1 gfx1200 100500\nbf16 2048 4096 2048 4096 66130\nf16 10240 2560 10240 4096 135625\n", encoding="utf-8")
+        self.assertEqual(ht.count_tuning_rows(q4_tbl), (2, 1))
+        staged = ht.stage_tables(self.root / "out_ok", ["gfx1200"], 100500, tdir)
+        self.assertEqual(staged, ["gfx1200-hipblaslt-100500.txt"])
 
     def test_gfx1103_auto_requires_cwsr_disabled_on_linux(self):
         pkg = fake_package(self.root, version=100401, tables=(("gfx1103", 100401),))

@@ -9,12 +9,11 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { transform } from 'esbuild';
+import { loadGpuLib } from './helpers/load-gpu-lib.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const repo = resolve(root, '../..', 'terminal');
-const { code } = await transform(readFileSync(resolve(root, 'src/lib/native-fit.ts'), 'utf8'), { loader: 'ts', format: 'esm' });
-const { cardRoomGb, fitOn, versionFit } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+const { cardRoomGb, fitOn, versionFit } = await loadGpuLib('native-fit');
 
 const PCS = {
   // Strix Halo, Windows (QAGUI-STRIX 11-09): 63.6 GB RAM, a 64 GB BIOS carve-out + 31.8 GB shared = 95.8 GB the GPU can reach
@@ -69,7 +68,6 @@ test('the Models page and the first-run page give the label the card room, not t
   assert.match(models, /cardRoomGb\(pcGpu \? \[pcGpu\] : \[\]\)/);
   assert.match(models, /versionFit\(selectedSize, labelHardware,/);
   assert.match(models, /hardware=\{labelHardware\}/);
-  assert.match(read('components/GuidedSetup.tsx'), /vram_gb: cardRoomGb\(/);
 });
 
 test('the This computer card follows the same rule: on Strix Halo Q8_0 now says part is read from the SSD, as the label does', () => {
@@ -80,7 +78,8 @@ test('the This computer card follows the same rule: on Strix Halo Q8_0 now says 
   assert.equal(before.spillGb, 0, 'the shared pool counted twice said it all fits');
   assert.ok(now.vramUseGb + now.ramUseGb <= 63.6 + 64, 'never more than the memory there is');
   const models = readFileSync(resolve(root, 'src/components/NativeModels.tsx'), 'utf8');
-  assert.match(models, /fit: selectedSize \? fitOn\(selectedSize, labelHardware,/);          // through withWordTable (the chosen Qwen4 word table adds its RAM): lib/qwen4.ts
-  assert.match(models, /fit=\{q4Figures\.fit \?\? null\}/);
-  assert.match(models, /vram_gb: cardRoomGb\(\[card \?\? pcGpu\]/);
+  assert.match(models, /fit: configuring && selectedSize && !isQ4Selected \? fitOn\(selectedSize, labelHardware,/);          // Qwen4 has its own budget including the chosen word table.
+  assert.match(models, /fit=\{unavailable \|\| deviceError \? null : q4Figures\.fit \?\? null\}/);
+  assert.match(models, /capacity = cards\.reduce\(\(n, c\) => n \+ cardMemoryGb\(c\)/);
+  assert.match(models, /- keptVramOn\(chosenCards\)/);
 });

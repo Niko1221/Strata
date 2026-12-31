@@ -64,8 +64,19 @@ inline void ensure_sycl_env_init() {
         setenv(k, v, 0);
 #endif
     };
-    set_default("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
-    set_default("UR_LOADER_USE_LEVEL_ZERO_V2", "1");
+    // #11614: keep SYCL_UR_USE_LEVEL_ZERO_V2 and UR_LOADER_USE_LEVEL_ZERO_V2 synchronized when either
+    // is overridden by the user/profile; forcing "1" on only the unset half mixes v1 and v2 adapters
+    // and triggers UR_RESULT_ERROR_UNSUPPORTED_FEATURE (error 44) on oneAPI 2026.2+.
+    const char* sycl_v2 = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
+    const char* ur_v2 = std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2");
+    if (sycl_v2 != nullptr && ur_v2 == nullptr) {
+        set_default("UR_LOADER_USE_LEVEL_ZERO_V2", sycl_v2);
+    } else if (ur_v2 != nullptr && sycl_v2 == nullptr) {
+        set_default("SYCL_UR_USE_LEVEL_ZERO_V2", ur_v2);
+    } else {
+        set_default("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
+        set_default("UR_LOADER_USE_LEVEL_ZERO_V2", "1");
+    }
     set_default("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
     set_default("ZE_FLAT_DEVICE_HIERARCHY", "FLAT");
     set_default("SYCL_CACHE_PERSISTENT", "0");

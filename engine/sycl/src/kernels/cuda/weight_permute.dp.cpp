@@ -265,9 +265,6 @@ void b60_register_dense_q8_candidate(const void* raw,int rows,int cols,int devic
 }
 void b60_build_dense_q8_caches(){
  if(!b60_mtp_q8_cache_requested()||strata::core::kCompiledGeometry.n_embd==2560)return;
- auto& q=dpct::get_in_order_queue();
- if(strata::intel_gpu_gen(q.get_device())!=strata::IntelGpuGen::Battlemage)return;
- if(q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu))return;  // #8914: discrete B60-class cards only
  std::vector<B60DenseQ8Cand> cands;
  {
   std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
@@ -275,49 +272,77 @@ void b60_build_dense_q8_caches(){
   for(const auto& c:b60_dense_q8_cands)
    if(!native_q8_0_packed_registered(c.raw))cands.push_back(c);
  }
- size_t max_bytes=0,total_bytes=0;
+ if(cands.empty())return;
+ // A17 (#9437 / #8098): group candidates by device so multi-GPU Arc setups repack each card's
+ // weights strictly on that card's own queue, never cross-device on GPU 0's queue.
+ std::vector<int> devs;
  for(const auto& c:cands){
-  const size_t b=size_t(c.rows)*(c.cols/32)*34;
-  if(b>max_bytes)max_bytes=b;
-  total_bytes+=b;
- }
- if(max_bytes==0)return;
- // Repack each trunk Q8_0 matrix IN-PLACE via a single reusable scratch buffer (<= 17 MiB for 8192 x 2048),
- // saving 2.11 GiB of duplicate VRAM on 32 GB Battlemage B70 (UD-Q8_K_XL).
- uint8_t* tmp=nullptr;
- try{tmp=static_cast<uint8_t*>(sycl::malloc_device(max_bytes,q));}catch(...){tmp=nullptr;}
- if(!tmp){
-  std::fprintf(stderr,"strata: skipping trunk Q8_0 in-place SoA repack (need %.1f MiB temp scratch)\n",
-               max_bytes/1048576.0);
-  return;
+  if(std::find(devs.begin(),devs.end(),c.device)==devs.end())devs.push_back(c.device);
  }
  std::vector<std::pair<uintptr_t,B60MtpQ8Cache>> built;
  built.reserve(cands.size());
- try{
+ size_t total_bytes=0;
+ const int orig_dev=dpct::get_current_device_id();
+ for(int dev:devs){
+  if(dev<0)continue;
+  dpct::select_device(dev);
+  auto& q=dpct::get_in_order_queue();
+  if(strata::intel_gpu_gen(q.get_device())!=strata::IntelGpuGen::Battlemage)continue;
+  if(q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu))continue;  // #8914: discrete B60-class cards only
+  size_t max_bytes=0;
   for(const auto& c:cands){
-   const size_t bytes=size_t(c.rows)*(c.cols/32)*34;
-   auto* dst=static_cast<uint8_t*>(const_cast<void*>(c.raw));
-   const int blocks=c.cols/32;
-   q.memcpy(tmp,dst,bytes);
-   const uint8_t* src=tmp;
-   q.parallel_for<B60DenseQ8SlabByteCache>(sycl::nd_range<1>(((bytes+255)/256)*256,256),[=](sycl::nd_item<1> it){
-    const size_t i=it.get_global_id(0);
-    if(i<bytes){
-     const size_t row=i/(size_t(blocks)*34),kb=(i/34)%blocks,x=i%34,r=row%16;
-     const size_t base=(row/16)*size_t(blocks)*544+kb*544;
-     const size_t out_idx=x<2?base+r*2+x:base+32+((x-2)/4)*64+r*4+(x-2)%4;
-     dst[out_idx]=src[i];
-    }
-   });
-   built.emplace_back(reinterpret_cast<uintptr_t>(c.raw),B60MtpQ8Cache{nullptr,dst,c.rows,c.cols,c.device,0x1FEu});
+   if(c.device!=dev)continue;
+   const size_t b=size_t(c.rows)*(c.cols/32)*34;
+   if(b>max_bytes)max_bytes=b;
   }
-  q.wait_and_throw();
- }catch(...){
-  try{q.wait();}catch(...){}
+  if(max_bytes==0)continue;
+  // Repack each trunk Q8_0 matrix IN-PLACE via a single reusable scratch buffer (<= 17 MiB for 8192 x 2048),
+  // saving 2.11 GiB of duplicate VRAM on 32 GB Battlemage B70 (UD-Q8_K_XL).
+  uint8_t* tmp=nullptr;
+  try{tmp=static_cast<uint8_t*>(sycl::malloc_device(max_bytes,q));}catch(...){tmp=nullptr;}
+  if(!tmp){
+   std::fprintf(stderr,"strata: GPU%d skipping trunk Q8_0 in-place SoA repack (need %.1f MiB temp scratch)\n",
+                dev,max_bytes/1048576.0);
+   continue;
+  }
+  try{
+   for(const auto& c:cands){
+    if(c.device!=dev)continue;
+    const size_t bytes=size_t(c.rows)*(c.cols/32)*34;
+    auto* dst=static_cast<uint8_t*>(const_cast<void*>(c.raw));
+    const int blocks=c.cols/32;
+    q.memcpy(tmp,dst,bytes);
+    const uint8_t* src=tmp;
+    q.parallel_for<B60DenseQ8SlabByteCache>(sycl::nd_range<1>(((bytes+255)/256)*256,256),[=](sycl::nd_item<1> it){
+     const size_t i=it.get_global_id(0);
+     if(i<bytes){
+      const size_t row=i/(size_t(blocks)*34),kb=(i/34)%blocks,x=i%34,r=row%16;
+      const size_t base=(row/16)*size_t(blocks)*544+kb*544;
+      const size_t out_idx=x<2?base+r*2+x:base+32+((x-2)/4)*64+r*4+(x-2)%4;
+      dst[out_idx]=src[i];
+     }
+    });
+    built.emplace_back(reinterpret_cast<uintptr_t>(c.raw),B60MtpQ8Cache{nullptr,dst,c.rows,c.cols,c.device,0x1FEu});
+    total_bytes+=bytes;
+   }
+   q.wait_and_throw();
+  }catch(const std::exception& ex){
+   try{q.wait();}catch(...){}
+   sycl::free(tmp,q);
+   dpct::select_device(orig_dev);
+   std::fprintf(stderr,"strata: FATAL GPU%d trunk Q8_0 in-place repack failed: %s\n",dev,ex.what());
+   throw;
+  }catch(...){
+   try{q.wait();}catch(...){}
+   sycl::free(tmp,q);
+   dpct::select_device(orig_dev);
+   std::fprintf(stderr,"strata: FATAL GPU%d trunk Q8_0 in-place repack failed\n",dev);
+   throw;
+  }
   sycl::free(tmp,q);
-  return;
  }
- sycl::free(tmp,q);
+ dpct::select_device(orig_dev);
+ if(built.empty())return;
  {
   std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
   for(const auto& kv:built){

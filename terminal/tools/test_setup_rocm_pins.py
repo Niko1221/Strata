@@ -187,7 +187,8 @@ class RocmCompiler(unittest.TestCase):
 
     def test_no_compiler_names_the_old_place(self):
         root = self.layout()
-        self.assertEqual(setup.rocm_clang(root), root / "llvm" / "bin" / "clang++")
+        want = root / "llvm" / "bin" / ("clang++.exe" if setup.WIN else "clang++")
+        self.assertEqual(setup.rocm_clang(root), want)
         self.assertFalse(setup.rocm_clang(root).exists())
 
     def test_no_build_line_hard_codes_llvm_bin(self):

@@ -232,6 +232,15 @@ def sycl_drafter_cfg(cfg: dict, announce: bool = True, exe: str | None = None) -
         if vram and qwen4_fit.sycl_drafter_unfit(build, vram / 1024.0, drafter):
             note = drafting.QWEN4_SYCL_NOFIT
     elif drafting.qwen4_auto_plain("sycl", name or qwen4_family.model_key(build), vram):
+        # U1: Auto on Battlemage keeps DFlash2 active (even under spill) when already applied or available on disk.
+        args_list = [str(a) for a in (cfg.get("args") or ())]
+        df2_in_args = any(args_list[i] == "--draft" and i + 1 < len(args_list) and args_list[i + 1] == "dflash2" for i in range(len(args_list)))
+        if df2_in_args:
+            return cfg
+        exe_path = _resolve_exe_path(exe, cfg)
+        data = drafting.data_dir_of(args_list) or drafting.default_data_dir()
+        if drafting.qwen4_sycl_auto_dflash2("sycl", [], engine=exe_path) and data is not None and drafting.qwen4_pack_ready(data, exe_path):
+            return cfg
         return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}      # Auto means plain here: no note (it is what Auto means), as drafting.intel_plain
     if not note and named == "dflash2" and is_strata_build(cfg) and drafting.sycl_tier_df2_unflagged("sycl", _resolve_exe_path(exe, cfg), True):
         if drafting.qwen4_auto_plain("sycl", name or qwen4_family.model_key(build), vram):
@@ -348,9 +357,11 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         args = args[:i] + ["--kv-grow"] + args[i:]
     elif not main_conv and qwen4_family.is_gguf_build(build) and "--kv-grow" not in args and qwen4_family.gguf_kv_grow(be):
         # R9700-DEC: a GGUF config written before the GGUF builds grew their K/V (qwen4_family.gguf_kv_grow): the K/V grows on the card instead of streaming to RAM
-        # Never strip --kv-resident when multi-slot (--batch / parallel >= 2) is requested, because the engine disables --kv-grow under --batch!
+        # Never strip --kv-resident when multi-slot (--batch / parallel >= 2) or explicit --kv-resident 0 is requested!
         is_multi_slot = ("--batch" in args) or (int(cfg.get("parallel") or 1) >= 2)
-        if not is_multi_slot:
+        explicit_off = _explicit_kv_resident_off(cfg, args)
+        kr_explicit = isinstance(cfg.get("kv_resident"), int) and not isinstance(cfg.get("kv_resident"), bool) and cfg["kv_resident"] >= 0
+        if not is_multi_slot and not explicit_off and not kr_explicit:
             args = qwen4_family._with_kv_grow(_without(args, ("--kv-resident",)))
     on_strata = main_conv or not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be, **_route(renv))        # the program `strata` (the GGUF builds, Mac tiers, and CUDA/HIP/SYCL main-route tiers): `--vision` is a bare switch there and the reader is the config's "vision" section
     if on_strata and "--vision" in args:
@@ -429,19 +440,48 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
             gguf = qwen4_family.is_gguf_build(build)
-            if gguf or main_conv:                                       # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec
+            if gguf or main_conv or "--spec" in args:                   # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec
                 args = _without(args, ("--spec", "--spec-long-ctx", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
             if main_conv and spec_k == 2:
                 spec_k = None                                                       # setup writes 2 into every main-route config (the old default): the main route's own depth rule decides (MAIN_SPEC_DEEP)
-            if gguf:
-                from strata_control import user_args
-                # Only an explicit depth overrides the sidecar. The generated plain --spec 2 is not a choice.
-                for group in user_args.groups(user_args.capture(cfg)):
-                    if group[0] == "--spec" and len(group) == 2 and group[1].isdecimal():
-                        spec_k = int(group[1])
             min_p = cfg.get(qwen4_family.MTP_MIN_P_CONFIG_KEY)                      # the config's --spec-min-p (gguf_spec_args falls back to 0.5 unless it is a number in [0, 1])
+            # #7970: calibrated --spec-min-p sits between config key and user_args (order: user > calibrated > config key > 0.5)
+            cal_settings = (cfg.get("calibrated") or {}).get("settings") if isinstance(cfg.get("calibrated"), dict) else None
+            cal_min_p_raw = None
+            if isinstance(cal_settings, dict):
+                cal_min_p_raw = cal_settings.get("--spec-min-p")
+            elif isinstance(cal_settings, (list, tuple)):
+                for ci, tok in enumerate(cal_settings):
+                    if str(tok) == "--spec-min-p" and ci + 1 < len(cal_settings):
+                        cal_min_p_raw = cal_settings[ci + 1]
+            if cal_min_p_raw is not None:
+                try:
+                    parsed_cal = float(cal_min_p_raw)
+                except (TypeError, ValueError):
+                    parsed_cal = None
+                if parsed_cal is not None and 0.0 <= parsed_cal <= 1.0:
+                    min_p = parsed_cal
             mtp_q4 = cfg.get(qwen4_family.MTP_Q4_CONFIG_KEY)                        # the config's --mtp-q4 word (head | proj | all), if any
+            own_hnorm: list[str] = []
+            from strata_control import user_args
+            captured_groups = user_args.groups(user_args.capture(cfg))
+            # #8238 / #7970: preserve explicit user --spec (on both GGUF and main-route .strata tiers, including typed --spec 2),
+            # --spec-min-p, --mtp-q4, and --mtp-hnorm instead of overwriting with defaults.
+            for group in captured_groups:
+                if group[0] == "--spec" and len(group) == 2 and group[1].isdecimal():
+                    spec_k = int(group[1])
+                elif group[0] == "--spec-min-p" and len(group) == 2:
+                    try:
+                        parsed_min_p = float(group[1])
+                    except ValueError:
+                        parsed_min_p = None
+                    if parsed_min_p is not None and 0.0 <= parsed_min_p <= 1.0:
+                        min_p = parsed_min_p
+                elif group[0] == "--mtp-q4" and len(group) == 2 and group[1] in ("head", "proj", "all"):
+                    mtp_q4 = group[1]
+                elif group[0] == "--mtp-hnorm":
+                    own_hnorm = list(group)
             resolved_exe = _resolve_exe_path(exe, cfg) if main_conv else None
             main_deep = (qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None, exe=resolved_exe)
                          if resolved_exe else qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None)) if main_conv else None
@@ -449,25 +489,40 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                                                  mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv,
                                                  min_p=min_p if isinstance(min_p, (int, float)) and not isinstance(min_p, bool) else None, mtp_q4=mtp_q4 if isinstance(mtp_q4, str) else None,
                                                  main_deep=main_deep)
+            if own_hnorm and "--mtp-hnorm" not in args:
+                args += own_hnorm
             # Generic drafting can be off while the Qwen4 GGUF sidecar is on (#8700).
             if gguf and "--batch-mtp" not in args:
-                from strata_control import user_args
                 if "--batch-mtp" in user_args.capture(cfg):
                     args.append("--batch-mtp")
             for flag in ("--mtp-q4", "--mtp-hnorm"):                                    # a person's own value of either (user_args, an earlier config) stays: no second copy of the Intel pair
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
+            # #10931 / #8752: preserve user's own --mtp-draft-vocab (taken out with MTP flags by "drafting": "off"); wins over config subset name and default below (Metal has no such option).
+            if be != "metal" and "--mtp-draft-vocab" not in args:
+                own_vocab = [g for g in captured_groups if g[0] == "--mtp-draft-vocab" and len(g) == 2]
+                if own_vocab:
+                    args += own_vocab[-1]
             if "--mtp-draft-vocab" not in args:
                 from strata_control import drafting                                 # the drafter's token subset, named by the config (qwen4_draft_vocab) or resolved as a DFlash2 start resolves it
                 choice = cfg.get(qwen4_family.MTP_DRAFT_VOCAB_CONFIG_KEY)          # the config's subset name (en | latin | cjk | ...), if any
                 vocab = drafting.shipped_vocab(choice) if isinstance(choice, str) and choice in drafting.VOCAB_FILES else None
                 if vocab is not None and vocab.is_file():                           # the shipped subset the config names
                     args += ["--mtp-draft-vocab", str(vocab)]
-                elif "--mtp-q4" in args and args[args.index("--mtp-q4") + 1] in ("head", "all"):
-                    vocab = drafting.vocab_path(args)                               # the subset the Q4_0 head reads: the same resolution a DFlash2 start uses
-                    if vocab is not None:
-                        args += ["--mtp-draft-vocab", str(vocab)]
+                elif str(cfg.get("backend") or "cuda").lower() != "metal":
+                    # D1 / F7 (L6): give every non-Mac Qwen4 draft layer (Unsloth, GSQ-RCO, and .strata) the
+                    # locale-appropriate short vocab list via auto_vocab; disable shortlist where no list fits.
+                    saved_choice = cfg.get("draft_vocab")
+                    if saved_choice or not drafting.locale_unsupported_script():
+                        base_vocab = drafting.vocab_path(args)
+                        if base_vocab is not None:
+                            vocab, _vocab_note = drafting.auto_vocab(
+                                cfg, args, base_vocab, drafting.FORM_FILE,
+                                data_dir=drafting.data_dir_of(args),
+                            )
+                            if vocab is not None:
+                                args += ["--mtp-draft-vocab", str(vocab)]
             from serve import kqp_default
             if had_batch_mtp and "--batch-mtp" not in args and kqp_default.batch_mtp_keep(cfg, args):   # 0.2.34 X4: parallel 2 or more with STRATA_KQP_PARALLEL (the person's, any place they set it); a single chat never goes through the batch code (serve/kqp_default.py)
                 args.append("--batch-mtp")
@@ -494,8 +549,117 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
     from serve import kqp_default
+    args = _with_a2_prefill_default(cfg, args, exe=exe, announce=announce)
+    from strata_control import user_args as _ua
+    mine = _ua.capture(cfg)
+    args = drop_multi_chat_kv_resident(cfg, args, mine=mine)
+    kr_cfg = cfg.get("kv_resident")
+    if "--kv-resident" not in mine and isinstance(kr_cfg, int) and not isinstance(kr_cfg, bool) and kr_cfg >= 0:
+        args = _without(args, ("--kv-resident",)) + ["--kv-resident", str(kr_cfg)]
     args = args + kqp_default.lookup_args(cfg, args, announce=announce)       # a single chat on a wide-window (W>8) CUDA package gets the 8-row build's --lookup-max-t 12 (serve/kqp_default.py)
     return with_windows_vram_rule(cfg, args, announce=announce)
+
+
+def _resolve_engine_version(cfg: dict, exe: str | None = None) -> str:
+    """F8: resolve the actual engine version from explicit cfg, BUILD.json/COMPONENT.json beside `exe`, or installed component."""
+    ver = str((cfg or {}).get("engine_version") or "").strip()
+    if ver:
+        return ver
+    if exe:
+        try:
+            p = Path(str(exe))
+            for meta_name in ("BUILD.json", "COMPONENT.json"):
+                mp = p.parent / meta_name
+                if mp.is_file():
+                    v = str(json.loads(mp.read_text(encoding="utf-8")).get("version") or "").strip()
+                    if v:
+                        return v
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        from strata_control import qwen4_family
+        v = qwen4_family.installed_engine_version()
+        if v:
+            return str(v).strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _with_a2_prefill_default(cfg: dict, args: list, *, exe: str | None = None, engine_version: str | None = None, vram_gib: float | None = None,
+                             platform: str | None = None, archs: list[str] | tuple[str, ...] | None = None,
+                             announce: bool = True) -> list:
+    """A2/F8 (L9): stop forcing --prefill 4096 on Qwen4 GGUF single-chat launches where engine >= 0.1.94 picks a better chunk.
+
+    * NVIDIA >= 12 GB, DGX Spark (unified CUDA), Radeon Linux, Strix Halo -> ``auto``
+    * RX 6000 / RX 7000 Windows -> ``7168``
+    * < 12 GB, Arc, Mac, .strata tiers, multi-chat (`--batch`/`--parallel` > 1), older engines (< 0.1.94), or user-typed ``--prefill`` -> unchanged.
+    """
+    if not is_qwen4(cfg) or is_strata_build(cfg):
+        return args
+    from strata_control import user_args
+    if "--prefill" in user_args.capture(cfg):
+        return args
+    if "--prefill" not in args:
+        return args
+    idx = args.index("--prefill")
+    if idx + 1 >= len(args) or str(args[idx + 1]) != "4096":
+        return args
+    # F8: server passes --batch (not only --parallel); check --batch, --parallel, and cfg["parallel"].
+    asked_par = _requested_parallel([str(a) for a in args], cfg)
+    if asked_par and asked_par > 1:
+        return args
+    ver = str(engine_version or "").strip() or _resolve_engine_version(cfg, exe=exe)
+    if ver:
+        parts = []
+        for tok in ver.lstrip("v").split(".")[:3]:
+            if tok.isdigit():
+                parts.append(int(tok))
+        if len(parts) >= 3 and tuple(parts[:3]) < (0, 1, 94):
+            return args
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    plat = (platform or sys.platform).lower()
+    is_win = plat.startswith("win")
+    is_linux = plat.startswith("linux")
+    if archs is None and be == "hip":
+        try:
+            detected = engine_card_archs(cfg, platform=plat)
+            if not detected:
+                from strata_control import engine_component
+                detected = engine_component.hip_archs_present()
+            archs = detected or ()
+        except Exception:  # noqa: BLE001
+            archs = ()
+    a_set = {str(a).strip().lower() for a in (archs or ()) if str(a).strip()}
+    if be in ("sycl", "metal"):
+        return args
+    new_val = None
+    if be == "cuda":
+        gib = vram_gib if vram_gib is not None else windows_card_gib(cfg)
+        if gib is not None and gib >= 11.5:
+            new_val = "auto"
+        elif gib is None and vram_gib is None:
+            # F8: DGX Spark (GB10 unified CUDA) reports no discrete VRAM size via nvidia-smi; enable auto prefill.
+            try:
+                from strata_control import qwen4_family
+                gpus = (cfg or {}).get("gpu")
+                dev = gpus[0] if isinstance(gpus, list) and gpus else (gpus if isinstance(gpus, int) and not isinstance(gpus, bool) else None)
+                if qwen4_family.card_is_unified(dev):
+                    new_val = "auto"
+            except Exception:  # noqa: BLE001
+                pass
+    elif be == "hip":
+        if is_linux or any(a.startswith("gfx115") for a in a_set):
+            new_val = "auto"
+        elif is_win and any(a.startswith(("gfx103", "gfx110")) for a in a_set):
+            new_val = "7168"
+    if new_val is None:
+        return args
+    out = list(args)
+    out[idx + 1] = new_val
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: using --prefill {new_val} (A2 default; set --prefill 4096 to keep the old chunk)", flush=True)
+    return out
 
 
 # ---- a Windows PC and the GGUF build: video memory and RAM the system keeps (#8413) ----
@@ -634,50 +798,117 @@ def with_windows_vram_rule(cfg: dict, args: list, *, windows: bool | None = None
     return out
 
 
+LINUX_TIGHT_RAM_MAX_GIB = 18.0   # F27 (#12172): 16 GB RAM Linux hosts (often with no swap) get OOM-killed if an 11+ GiB anonymous expert arena is allocated.
+LINUX_TIGHT_RAM_KEEP_GIB = 4
+
+
 def ram_keep_for(cfg: dict, args: list, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> int:
     """The GiB of RAM this start asks the engine to keep free: the person's own STRATA_RAM_KEEP_GIB (the run config's env, then the environment: a number above 0, or 0 for none), else the Windows rule
-    (qwen4_family.ram_keep_gib of the PC's RAM); 0 when the person sized the RAM by hand (a RAM mode in the arguments), off the Windows GGUF start, or when the RAM cannot be read."""
-    if not memory_guard_on(cfg, windows=windows, discrete=discrete):
-        return 0
+    (qwen4_family.ram_keep_gib of the PC's RAM), or LINUX_TIGHT_RAM_KEEP_GIB on tight-RAM (<= 18 GiB) Linux discrete GGUF hosts (#12172, F27); 0 when the person sized the RAM by hand (a RAM mode in the arguments),
+    or when the RAM cannot be read."""
     from strata_control import qwen4_family
     if any(f in [str(a) for a in args or []] for f in qwen4_family.RAM_OWN_FLAGS):
         return 0
+    guard = memory_guard_on(cfg, windows=windows, discrete=discrete)
+    win = _is_windows() if windows is None else windows
+    tight_linux = False
+    if not guard:
+        if win or not isinstance(cfg, dict) or _guard_off(cfg) or not _is_gguf_program(cfg):
+            return 0
+        if discrete is False:
+            return 0
+        if ram_gib is None:
+            try:
+                from strata_control import conversation_cache_size
+                ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0
+            except Exception:  # noqa: BLE001
+                return 0
+        if not ram_gib or float(ram_gib) <= 0.0 or float(ram_gib) > LINUX_TIGHT_RAM_MAX_GIB:
+            return 0
+        if discrete is None:
+            if sys.platform.startswith("linux") and str(cfg.get("backend") or "cuda").lower() == "hip":
+                if not _linux_hip_discrete_cards(cfg):
+                    return 0
+            elif not windows_discrete_card(cfg):
+                return 0
+        tight_linux = True
     own = (cfg.get("env") or {}).get(qwen4_family.RAM_KEEP_ENV, os.environ.get(qwen4_family.RAM_KEEP_ENV))
     if own is not None and str(own).strip() != "":
         try:
             return max(0, int(float(own)))
         except ValueError:
             return 0
+    if tight_linux:
+        return LINUX_TIGHT_RAM_KEEP_GIB
     if ram_gib is None:
         from strata_control import conversation_cache_size
         ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0
     return qwen4_family.ram_keep_gib(ram_gib)
 
 
+RESIDENT_HEADROOM_ENV = "STRATA_RESIDENT_HEADROOM_GIB"
+PREFILL_CPU_SHARE_ENV = "STRATA_PREFILL_CPU_SHARE"
+LINUX_PREFILL_CPU_SHARE_FLOOR_GIB = 1.5
+LINUX_PREFILL_CPU_SHARE_ENGINE_MARGIN_GIB = 3.5
+
+
 def with_ram_keep_env(cfg: dict, args: list, env: dict, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None, announce: bool = True) -> dict:
     """`env` with STRATA_RAM_KEEP_GIB for a Windows start of the GGUF build that has none (the engine loads its pinned expert arena only if that much RAM stays free after it, else it keeps the hottest
-    experts in RAM and reads the rest from the drive: slower, never a failed start).  A value already in `env` (the person's, or the app's) is left as it is."""
+    experts in RAM and reads the rest from the drive: slower, never a failed start).  A value already in `env` (the person's, or the app's) is left as it is.
+    A9 (#8820): when setting 7 GiB on a 32 GB Windows PC for a K/Unsloth GGUF build, also pass STRATA_RESIDENT_HEADROOM_GIB=6 so the fallback RAM copy keeps ~2 GiB more experts out of SSD."""
     from strata_control import qwen4_family
-    if qwen4_family.RAM_KEEP_ENV in env:
-        return env
+    win = _is_windows() if windows is None else windows
     keep = ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
-    if keep <= 0:
+    if qwen4_family.RAM_KEEP_ENV not in env and keep > 0:
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {RAM_KEPT_NOTE.format(gib=keep)}", flush=True)
+        env[qwen4_family.RAM_KEEP_ENV] = str(keep)
+    if win and keep == 7 and _is_gguf_program(cfg) and RESIDENT_HEADROOM_ENV not in env:
+        env[RESIDENT_HEADROOM_ENV] = "6"
+    return env
+
+
+def with_linux_prefill_cpu_share_env(cfg: dict, args: list, env: dict, *, avail_ram_gib: float | None = None, linux: bool | None = None, announce: bool = False) -> dict:
+    """A9 (#8393): Linux prefill CPU-share floor lowered from the engine's 3.3 GiB margin to 1.5 GiB.
+
+    When a Linux Qwen4 GGUF start has between 1.5 GiB and 3.5 GiB of available RAM and neither the user nor
+    config set STRATA_PREFILL_CPU_SHARE, pass STRATA_PREFILL_CPU_SHARE=auto so short follow-up prompts
+    continue to benefit from CPU expert assistance instead of stalling on PCIe.
+    """
+    is_lin = sys.platform.startswith("linux") if linux is None else bool(linux)
+    if not is_lin or not _is_gguf_program(cfg) or PREFILL_CPU_SHARE_ENV in env:
         return env
-    if announce:
-        print(f"[strata] Qwen4-35B-A3B: {RAM_KEPT_NOTE.format(gib=keep)}", flush=True)
-    env[qwen4_family.RAM_KEEP_ENV] = str(keep)
+    if any(str(a) == "--prefill-cpu-share" for a in (args or ())):
+        return env
+    if avail_ram_gib is None:
+        try:
+            from strata_control import conversation_cache_size
+            avail_ram_gib = conversation_cache_size.host_ram_mib()[1] / 1024.0
+        except Exception:  # noqa: BLE001
+            return env
+    try:
+        avail = float(avail_ram_gib)
+    except (TypeError, ValueError):
+        return env
+    if LINUX_PREFILL_CPU_SHARE_FLOOR_GIB <= avail < LINUX_PREFILL_CPU_SHARE_ENGINE_MARGIN_GIB:
+        env[PREFILL_CPU_SHARE_ENV] = "auto"
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: Linux RAM headroom {avail:.1f} GiB >= {LINUX_PREFILL_CPU_SHARE_FLOOR_GIB:g} GiB floor; keeping prefill CPU share on ({PREFILL_CPU_SHARE_ENV}=auto)", flush=True)
     return env
 
 
 
 def with_exact_default_env(cfg: dict, env: dict, *, archs=None, announce: bool = True) -> dict:
-    """env with the EXACT switches of the card for a .strata build (Compact / Balanced / Ultra on the main engine, HIP, engine >= 0.1.76): STRATA_HALO_Q4=1 + STRATA_HALO_Q4_EXACT=1 on a matched Strix Halo,
-    STRATA_RDNA23=1 + STRATA_RDNA23_EXACT=1 on a gfx1100 (qwen4_family.exact_default_env).  Called after the config's own env entries went into env: a name of either pair in env, from the person's shell or the
-    config (STRATA_HALO_Q4=0 included), leaves the pair alone.  Nothing for the GGUF build, another backend or another card."""
-    if not is_strata_build(cfg):
+    """env with the EXACT switches of the card for Qwen4 builds (both `.strata` and GGUF, HIP, engine >= 0.1.76; X5):
+    - Strix Halo (`gfx1151`): `STRATA_HALO_Q4=1` + `STRATA_HALO_Q4_EXACT=1`
+    - RX 7900 XTX (`gfx1100`, GGUF): `STRATA_XTX_Q4=1`
+    - RX 7900 XT (`gfx1100`, non-GRE) & GGUF RDNA2 (`gfx1030`/`gfx1031`, RX 6700-6950 XT): `STRATA_RDNA23=1` + `STRATA_RDNA23_EXACT=1`
+    Called after the config's own env entries went into env: any name already present in env (from the person's shell or
+    the config, `=0` included) leaves the pair alone."""
+    if not is_qwen4(cfg):
         return env
     from strata_control import qwen4_family
-    add = qwen4_family.exact_default_env(cfg.get("backend"), env=env, archs=archs)
+    add = qwen4_family.exact_default_env(cfg.get("backend"), env=env, archs=archs, is_gguf=not is_strata_build(cfg))
     if add:
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {EXACT_DEFAULT_NOTE.format(names=' '.join(sorted(add)))}", flush=True)
@@ -744,15 +975,36 @@ SLOT_KV_ENV = "STRATA_SLOT_KV_ELASTIC"
 SLOT_KV_ENV_NAMES = (SLOT_KV_ENV, "STRATA_SHARED_KV_POOL")
 
 
-def with_batch_slot_env(cfg: dict, args: list, env: dict, *, announce: bool = True) -> dict:
-    """env for a main-route Qwen4 start (a `.strata` tier converted for the main `strata` engine, NVIDIA) with several requests at once: STRATA_SLOT_KV_ELASTIC=1, so each batch slot maps K/V only for the cells its
-    chat reaches (the engine otherwise reserves the whole --max-context for every slot: 1.55 GiB a slot at 128K, which at 3 or 4 slots takes the experts' room on a 24 GB card and decode falls 4x; ONE-ENG/PAR 2026-12-14,
-    docs/QWEN4_35B.md).  Called with the config's own env already in `env`: a name of the engine's slot-K/V switches there (from the person's shell or the config, =0 too) leaves it alone.  Nothing for one request,
-    for strata-q4-lite (its slots grow on demand already), the GGUF build, a Mac or another backend."""
+def _explicit_kv_resident_off(cfg: dict, args: list) -> bool:
+    """True when the config or args explicitly disabled KV streaming via kv_resident=0 / --kv-resident 0."""
+    kr = cfg.get("kv_resident") if isinstance(cfg, dict) else None
+    if isinstance(kr, int) and not isinstance(kr, bool) and kr == 0:
+        return True
+    toks = [str(a) for a in (args or ())]
+    for i in range(len(toks) - 1):
+        if toks[i] == "--kv-resident" and toks[i + 1].strip() == "0":
+            return True
+    return False
+
+
+def with_batch_slot_env(cfg: dict, args: list, env: dict, *, announce: bool = True, vram_gib: float | None = None) -> dict:
+    """env for a main-route Qwen4 start with several requests at once:
+    - converted `.strata` tier on NVIDIA: STRATA_SLOT_KV_ELASTIC=1 (slots grow K/V on demand).
+    - S4-serve: >= 2 chats on >= 24 GB VRAM (any Qwen4 build): STRATA_KV_AUTO_RESIDENT=0 so the shared K/V pool stays on GPU.
+    - Explicit `--kv-resident 0` / `kv_resident: 0`: STRATA_KV_AUTO_RESIDENT=0 so auto KV-spill never overrides it."""
     from strata_control import qwen4_family
-    if not is_qwen4(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda" or not qwen4_family.is_main_converted_config(cfg, args):
+    if not is_qwen4(cfg):
         return env
+    if _explicit_kv_resident_off(cfg, args) and "STRATA_KV_AUTO_RESIDENT" not in env:
+        env["STRATA_KV_AUTO_RESIDENT"] = "0"
     asked = _requested_parallel([str(a) for a in args], cfg)
+    if asked and asked >= 2:
+        if vram_gib is None:
+            vram_gib = windows_card_gib(cfg)
+        if vram_gib is not None and float(vram_gib) >= 24.0 and "STRATA_KV_AUTO_RESIDENT" not in env:
+            env["STRATA_KV_AUTO_RESIDENT"] = "0"
+    if str(cfg.get("backend") or "cuda").lower() != "cuda" or not qwen4_family.is_main_converted_config(cfg, args):
+        return env
     if not asked or asked < 2 or any(name in env for name in SLOT_KV_ENV_NAMES):
         return env
     env[SLOT_KV_ENV] = "1"
@@ -761,17 +1013,62 @@ def with_batch_slot_env(cfg: dict, args: list, env: dict, *, announce: bool = Tr
     return env
 
 
+def drop_multi_chat_kv_resident(cfg: dict, args: list, *, vram_gib: float | None = None, mine=None) -> list:
+    """S4-serve: drop `--kv-resident N` on >= 2 chats and >= 24 GB VRAM unless explicitly set by the user in user_args."""
+    if not is_qwen4(cfg):
+        return args
+    out = [str(a) for a in (args or ())]
+    asked = _requested_parallel(out, cfg)
+    if not asked or asked < 2 or "--kv-resident" not in out:
+        return out
+    if _explicit_kv_resident_off(cfg, out):
+        return out
+    if mine and "--kv-resident" in [str(a) for a in mine]:
+        return out
+    if vram_gib is None:
+        vram_gib = windows_card_gib(cfg)
+    if vram_gib is None or float(vram_gib) < 24.0:
+        return out
+    res: list[str] = []
+    i = 0
+    while i < len(out):
+        if out[i] == "--kv-resident":
+            i += 2 if i + 1 < len(out) and not out[i + 1].startswith("--") else 1
+            continue
+        res.append(out[i])
+        i += 1
+    return res
+
+
 DENSE_ARENA_ENV = "STRATA_NATIVE_DENSE_ARENA"
 
 
+def _is_single_gpu_cfg(cfg: dict, args: list) -> bool:
+    if any(str(a) in ("--layer-split", "--peer-device") for a in (args or ())):
+        return False
+    if (cfg or {}).get("layer_split"):
+        return False
+    for key in ("gpu", "gpus"):
+        v = (cfg or {}).get(key)
+        if isinstance(v, (list, tuple)) and len(v) > 1:
+            return False
+    roles = (cfg or {}).get("gpu_roles")
+    if isinstance(roles, dict) and sum(1 for r in roles.values() if str(r).strip().lower() != "off") > 1:
+        return False
+    return True
+
+
 def with_dense_arena_env(cfg: dict, args: list, env: dict) -> dict:
-    """env for a main-route Qwen4 start on NVIDIA: STRATA_NATIVE_DENSE_ARENA=1, so the converted dense projections sit in one VRAM slab instead of one
-    allocation each (492 matrices; the driver's 2 MiB granule cost 574 MiB on the 12 GB RTX 3060: 1771 MiB of weights took 2364).  The slab gives the expert
-    cache that room: 5763 -> 6274 slots (6.67 -> 7.23 GiB) on v3 Compact, decode even (67.9 / 71.1 / 69.3 vs 65.8 / 72.4 / 68.5 tok/s at d0 / 4K / 16K),
-    the same weights byte for byte (ONE-ENG 2026-12-14).  A name of the person's (the shell or the config, =0 too) is kept.  Nothing for strata-q4-lite,
-    the GGUF build, a Mac or another backend."""
+    """env for a main-route Qwen4 start on NVIDIA (converted `.strata` tier OR single-GPU GGUF build, A8 part 1):
+    STRATA_NATIVE_DENSE_ARENA=1 packs dense projections into one VRAM slab instead of one 2 MiB-aligned allocation
+    each (+~405-590 expert slots on 8-16 GB cards).  A name of the person's (the shell or the config, =0 too) is kept.
+    Nothing for strata-q4-lite, multi-GPU splits, a Mac or another backend."""
     from strata_control import qwen4_family
-    if not is_qwen4(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda" or not qwen4_family.is_main_converted_config(cfg, args):
+    if not is_qwen4(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda":
+        return env
+    is_main_tier = qwen4_family.is_main_converted_config(cfg, args)
+    is_single_gguf = _is_gguf_program(cfg) and _is_single_gpu_cfg(cfg, args)
+    if not (is_main_tier or is_single_gguf):
         return env
     if DENSE_ARENA_ENV not in env:
         env[DENSE_ARENA_ENV] = "1"
@@ -782,18 +1079,77 @@ EXACT_DEFAULT_NOTE ="this card runs the engine's EXACT form by default ({names})
 
 
 def ram_floor_args(cfg: dict, args: list, *, takes_flag=None, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> list:
-    """`--conversation-cache-min-free-mib N` (N = the RAM kept free, in MiB) for the same start, so the parked conversations never eat into the RAM the system keeps: the engine's own floor is 2560 MiB.
-    Only when the start sets none, and `takes_flag(flag)` (the engine program has the option) does not say no."""
+    """`--conversation-cache-min-free-mib N` for parked conversations so they never eat into system RAM without
+    disabling parking on 32-64 GB Windows PCs (#8357/#8393/#8879):
+    - Windows (with memory guard on): 4096 MiB on >= 48 GB RAM (>= 46.0 GiB reported), 1024 MiB on 32 GB RAM (< 46.0 GiB),
+      leaving `STRATA_RAM_KEEP_GIB` (expert-copy floor) untouched.
+    - Linux opt-in `memory_guard=True`: keeps the `ram_keep_for` GiB floor (> 2560 MiB).
+    Only passed when the start sets none, no `RAM_OWN_FLAGS` are set, and `takes_flag(flag)` does not say no."""
     from strata_control import qwen4_family
     flag = qwen4_family.RAM_KEEP_FLOOR_FLAG
     if flag in [str(a) for a in args or []]:
         return args
+    if not memory_guard_on(cfg, windows=windows, discrete=discrete):
+        return args
+    if any(f in [str(a) for a in args or []] for f in qwen4_family.RAM_OWN_FLAGS):
+        return args
+    win = _is_windows() if windows is None else bool(windows)
+    if win:
+        if ram_gib is None:
+            from strata_control import conversation_cache_size
+            ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0
+        if not ram_gib or float(ram_gib) <= 0:
+            return args
+        if takes_flag is not None and takes_flag(flag) is False:
+            return args
+        floor_mib = 4096 if float(ram_gib) >= 46.0 else 1024
+        return [*args, flag, str(floor_mib)]
     keep = ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
     if keep <= 0 or keep * 1024 <= 2560:
         return args
     if takes_flag is not None and takes_flag(flag) is False:
         return args
     return [*args, flag, str(keep * 1024)]
+
+
+def conversation_spill_args(cfg: dict, args: list, *, takes_flag=None) -> list:
+    """L4/E1: enable SSD conversation spill (`--conversation-spill-dir`) for Qwen4 `.strata` tiers (whose `--pack`
+    sits under `<folder>/main/<tier>/pack` rather than `<data>/packs/<tag>`, so generate.cpp cannot auto-derive
+    `<data>/conversation-spill`) AND `--conversation-spill-persist` so Qwen4 chats survive restarts cleanly.
+    Strictly gated on `takes_flag(...) is True` so engines without these flags (Metal, SYCL, older builds) never see them."""
+    if not is_qwen4(cfg):
+        return args
+    out = [str(a) for a in (args or ())]
+    if "--conversation-spill-mib" in out:
+        try:
+            idx = out.index("--conversation-spill-mib")
+            if idx + 1 < len(out) and int(out[idx + 1]) <= 0:
+                return out
+        except (ValueError, IndexError):
+            pass
+    if takes_flag is None:
+        return out
+    if "--conversation-spill-dir" not in out and "--pack" in out:
+        p_idx = out.index("--pack")
+        if p_idx + 1 < len(out):
+            pack_p = Path(out[p_idx + 1])
+            # Only needed when --pack is not under <data>/packs/<tag> (e.g. Qwen4 .strata tiers under main/<tier>/pack)
+            if pack_p.parent.name.lower() != "packs" and takes_flag("--conversation-spill-dir") is True:
+                spill_root = None
+                for anc in pack_p.parents:
+                    if anc.name.lower() == "models" and anc.parent != anc:
+                        spill_root = anc.parent / "conversation-spill"
+                        break
+                if spill_root is None:
+                    spill_root = pack_p.parent / "conversation-spill"
+                out = [*out, "--conversation-spill-dir", str(spill_root)]
+    if (
+        "--conversation-spill-persist" not in out
+        and (cfg or {}).get("conversation_spill_persist") is not False
+        and takes_flag("--conversation-spill-persist") is True
+    ):
+        out = [*out, "--conversation-spill-persist"]
+    return out
 
 
 # ---- Windows Radeon RX 9000 (gfx1200 / gfx1201): the first verify window must not be launched from the thread that serves its doorbells (#7915, #7967) ----

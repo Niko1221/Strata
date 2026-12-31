@@ -14,6 +14,8 @@ every AMD card in HIP's order) is a gfx103x.  Nothing for CUDA, Metal, SYCL, RDN
 """
 from __future__ import annotations
 
+import sys
+
 GRAPH_SEGMENT_ENV = "DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING"
 GRAPH_SEGMENT_VALUE = "0"
 GFX103_PREFIX = "gfx103"
@@ -23,6 +25,28 @@ NOTE = ("this RX 6000 card runs the engine with the HIP runtime's graph segment 
 
 def _base(arch) -> str:
     return str(arch or "").strip().lower().split(":", 1)[0]
+
+
+def _effective_slots(cfg: dict) -> int:
+    """Resolve concurrent chat slot count from `cfg` (parallel key, `--parallel N`, or `--batch N`)."""
+    best = 1
+    raw_p = cfg.get("parallel")
+    if isinstance(raw_p, int) and not isinstance(raw_p, bool) and raw_p > best:
+        best = raw_p
+    for list_key in ("args", "user_args"):
+        seq = cfg.get(list_key)
+        if not isinstance(seq, (list, tuple)):
+            continue
+        items = [str(x) for x in seq]
+        for i, tok in enumerate(items):
+            if tok in ("--parallel", "--batch") and i + 1 < len(items):
+                try:
+                    n = int(items[i + 1])
+                    if n > best:
+                        best = n
+                except ValueError:
+                    pass
+    return best
 
 
 def _visible(cards: dict | None, env: dict) -> list[str]:
@@ -40,9 +64,27 @@ def _visible(cards: dict | None, env: dict) -> list[str]:
     return out
 
 
-def wants_env(cfg: dict | None, env: dict, *, cards: dict | None = None, built: list | None = None) -> bool:
-    """True when this start should get DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=0 (see the module text).  cards / built: tests (None: read them)."""
+def wants_env(
+    cfg: dict | None,
+    env: dict,
+    *,
+    cards: dict | None = None,
+    built: list | None = None,
+    slots: int | None = None,
+    platform: str | None = None,
+) -> bool:
+    """True when this start should get DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=0 (A11, #10357).
+
+    Strictly gated to Linux AND multi-chat (`slots > 1`) on gfx103x cards so single-chat and
+    Windows RX 6000 starts never suffer the 8-9% decode regression.
+    """
     cfg = cfg or {}
+    plat = (platform or sys.platform).lower()
+    if not plat.startswith("linux"):
+        return False
+    n_slots = _effective_slots(cfg) if slots is None else int(slots)
+    if n_slots <= 1:
+        return False
     if str(cfg.get("backend") or "").strip().lower() != "hip" or GRAPH_SEGMENT_ENV in env:
         return False
     try:
@@ -59,9 +101,18 @@ def wants_env(cfg: dict | None, env: dict, *, cards: dict | None = None, built: 
         return False
 
 
-def with_gfx103_graph_env(cfg: dict | None, env: dict, *, cards: dict | None = None, built: list | None = None, announce: bool = True) -> dict:
+def with_gfx103_graph_env(
+    cfg: dict | None,
+    env: dict,
+    *,
+    cards: dict | None = None,
+    built: list | None = None,
+    slots: int | None = None,
+    platform: str | None = None,
+    announce: bool = True,
+) -> dict:
     """env with DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=0 when wants_env says so (called after the config's own env went into env)."""
-    if wants_env(cfg, env, cards=cards, built=built):
+    if wants_env(cfg, env, cards=cards, built=built, slots=slots, platform=platform):
         env[GRAPH_SEGMENT_ENV] = GRAPH_SEGMENT_VALUE
         if announce:
             print(f"[strata] {NOTE}", flush=True)

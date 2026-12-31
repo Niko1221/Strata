@@ -188,24 +188,46 @@ def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
     if not _is_ncx_model(model):
         return args
     drafter = cfg.get("nemochonk_dmtp5")
-    if str(cfg.get("backend") or "").lower() == "metal":          # the Mac engine: the drafter is `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); no pictures
+    if str(cfg.get("backend") or "").lower() == "metal":          # the Mac engine: `--spec-pack FILE` for DMTP-5 and `--vision FILE` for CPU Pixtral vision (#11505, #12287)
         if "--spec-pack" not in mine and "--dmtp5" not in mine:
             args = _drop(_drop(args, "--dmtp5"), "--spec-pack")
             if isinstance(drafter, str) and drafter:
                 args = [*args, "--spec-pack", drafter]
-        return _drop(_drop(args, "--vision"), "--vision-mode")
-    if "--dmtp5" not in mine:
-        args = _drop(args, "--dmtp5")
-        if isinstance(drafter, str) and drafter:
-            args = [*args, "--dmtp5", drafter]
-    shard = cfg.get("nemochonk_vision")
-    if "--vision" not in mine:
-        args = _drop(args, "--vision")
-        if "--vision-mode" not in mine:
-            args = _drop(args, "--vision-mode")
-        if isinstance(shard, str) and shard:
-            device = _vision_device_cfg(cfg)
-            args = [*args, "--vision", shard, *(["--vision-mode", device] if ("--vision-mode" not in mine and device in ("cpu", "gpu")) else [])]
+        shard = cfg.get("nemochonk_vision")
+        if "--vision" not in mine:
+            args = _drop(args, "--vision")
+            if "--vision-mode" not in mine:
+                args = _drop(args, "--vision-mode")
+            if isinstance(shard, str) and shard:
+                args = [a for a in args if a != "--no-vision"]
+                args = [*args, "--vision", shard]
+    else:
+        if "--dmtp5" not in mine:
+            args = _drop(args, "--dmtp5")
+            if isinstance(drafter, str) and drafter:
+                args = [*args, "--dmtp5", drafter]
+        shard = cfg.get("nemochonk_vision")
+        if "--vision" not in mine:
+            args = _drop(args, "--vision")
+            if "--vision-mode" not in mine:
+                args = _drop(args, "--vision-mode")
+            if isinstance(shard, str) and shard:
+                device = _vision_device_cfg(cfg)
+                args = [*args, "--vision", shard, *(["--vision-mode", device] if ("--vision-mode" not in mine and device in ("cpu", "gpu")) else [])]
+    if "--kv-resident" not in mine and cfg.get("kv_resident") is not None:
+        args = _drop(args, "--kv-resident")
+        try:
+            kr = int(cfg["kv_resident"])
+            if kr >= 0:
+                args = [*args, "--kv-resident", str(kr)]
+        except (TypeError, ValueError):
+            pass
+    if "--kv-grow" not in mine and "--no-kv-grow" not in mine and cfg.get("kv_grow") is not None:
+        args = [a for a in args if a not in ("--kv-grow", "--no-kv-grow")]
+        if cfg.get("kv_grow") is True:
+            args = [*args, "--kv-grow"]
+        elif cfg.get("kv_grow") is False:
+            args = [*args, "--no-kv-grow"]
     return args
 
 
@@ -272,8 +294,10 @@ def _flag_value(args: list[str], flag: str) -> str | None:
 
 
 def _plain_vision_hold(cfg: dict, args: list[str], model: str, amd: bool = False, *, hip_names: list[str] | None = None) -> float:
-    """The GPU picture reader's room for a start WITHOUT the drafter (nemochonk_fit.plan vision_hold): when the plan keeps 40 % of the experts in VRAM the engine turns its speculative decoding on
-    and allocates its state history after READY, and with the pool filling the card the picture reader then failed to allocate (live 0.2.35 engine, RTX 5090, 12-19).  0 when the card cannot be read."""
+    """Dynamic elastic Vision (v0.2.47) uses 0.00 GiB idle VRAM by borrowing expert-tail VRAM on demand and restoring
+    immediately; no permanent static Vision VRAM holdback is subtracted from --vram-gib."""
+    if nemochonk_family.DRAFT_HOLD_VISION_GIB <= 0.0:
+        return 0.0
     try:
         from strata_control import nemochonk_fit
         gib = _card_gib(_gpu_indices(cfg)[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(_gpu_indices(cfg)[0], amd)
@@ -402,13 +426,22 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             from strata_control import nemochonk_fit
             vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if _vision_device_cfg(cfg) == "cpu" else 0.0
             embd_ram = nemochonk_fit.embd_ram_gib(build)
-            gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
+            need_gib = nemochonk_fit.experts_gib(build)
+            if "--peer-pool" in args:                            # the peer card holds a resident expert shard, so only the residual experts need pinned RAM
+                try:
+                    # each card keeps ~6 GiB for trunk/KV/state/scratch (nemochonk_fit.fixed_gib), the rest of its VRAM holds experts
+                    held = sum(max(0.0, v - 6.0) for idx in _gpu_indices(cfg)[:2] if (v := _card_gib(idx, str(cfg.get("backend") or "").lower() in ("hip", "rocm"))) is not None)
+                    if held > 0:
+                        need_gib = max(0.0, need_gib - held)
+                except Exception:                                # noqa: BLE001 - card sizes unreadable: pin for the full expert pack, as before
+                    pass
+            gib = nemochonk_family.pinned_ram_gib(need_gib, total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
                                                   extra_gib=vision_ram + embd_ram + (reserve_mib / 1024.0 if apu else 0.0))
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
     hip_names = _hip_names_for(cfg, exe) if amd else None
     drafting = "--dmtp5" in args and not _amd_apu(cfg) and not cfg.get("unified")
-    if drafting and "--dmtp5" not in mine:
+    if drafting and "--dmtp5" not in mine and str(cfg.get("backend") or "").lower() != "sycl":
         card = _lead_card(cfg, amd)
         if _card_identifiable(card) and nemochonk_family.draft_arch(card, cfg.get("backend") or "cuda") is None:
             args = _drop(args, "--dmtp5")             # a card whose engine does not draft with DMTP-5 (a 0.2.35 opt-in on a 3090 OOMed): the shard is not loaded, the start says so
@@ -417,7 +450,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
     vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and (_vision_device_cfg(cfg) or "gpu") != "cpu"
     hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else ((_plain_vision_hold(cfg, args, model, amd, hip_names=hip_names) if hip_names is not None else _plain_vision_hold(cfg, args, model, amd)) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
     work_vram = profile == "work" and reserve_mib is None and not apu and not _amd_apu(cfg) and not cfg.get("unified")
-    if (reserve_mib or work_vram or hold) and "--vram-gib" not in args and not apu:
+    if (reserve_mib or work_vram or hold) and "--vram-gib" not in args and not apu and str(cfg.get("backend") or "").lower() != "sycl":
         cards = _gpu_indices(cfg)
         lead_gib = _card_gib(cards[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[0], amd)
         eff_reserve = reserve_mib if reserve_mib is not None else (
@@ -436,10 +469,43 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                 second = nemochonk_family.vram_cap_gib(sec_gib, sec_reserve)
                 if second:
                     args = [*args, "--vram-gib1", f"{second:g}"]
+    if ("--kv-resident" not in args and "--kv-grow" not in args
+            and cfg.get("kv_resident") != 0 and not _amd_apu(cfg) and not cfg.get("unified")):
+        try:
+            ctx_val = int(_flag_value(args, "--ctx") or nemochonk_family.DEFAULT_CONTEXT)
+        except ValueError:
+            ctx_val = nemochonk_family.DEFAULT_CONTEXT
+        if ctx_val >= 131072:
+            cards = _gpu_indices(cfg)
+            lead_gib = _card_gib(cards[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[0], amd)
+            if lead_gib:
+                from strata_control import nemochonk_fit
+                auto_kr = nemochonk_fit.auto_kv_resident_cells(lead_gib, ctx_val, unified=False,
+                                                               kv_grow=True if "--kv-grow" in args else None,
+                                                               backend=str(cfg.get("backend") or "cuda").lower(),
+                                                               kv=_flag_value(args, "--kv"))
+                if auto_kr is not None and auto_kr > 0:
+                    args = [*args, "--kv-resident", str(auto_kr)]
     return args
 
 
 ENGINE_FLAGS_GGUF_RESERVE = "--vram-reserve-gb"
+PARALLEL_MAX = 8
+
+
+def _peer_pool_args(args: list[str], cfg: dict) -> list[str]:
+    """Two AMD (HIP/ROCm) cards on a pack start: `--peer-device 1 --peer-pool`. The launcher's launch_plan writes the same
+    pair for CLI starts; this covers starts whose args came from the app or a saved config. The device number is a logical
+    index into the visible devices (serve sets HIP_VISIBLE_DEVICES from the config's gpu order, Main first for ncx), so 1 is the
+    second card whatever its system index. A person's own --peer-device / --peer-pool stays as it is."""
+    model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    if not _is_ncx_model(model) or "--peer-device" in args or "--peer-pool" in args:
+        return args
+    if str(cfg.get("backend") or "").lower() not in ("hip", "rocm") or cfg.get("unified"):
+        return args
+    if len(_gpu_indices(cfg)) < 2:
+        return args
+    return [*args, "--peer-device", "1", "--peer-pool"]
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
@@ -467,9 +533,16 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
+    args = _pack_keys(args, cfg, [str(a) for a in mine])
+    args = _peer_pool_args(args, cfg)                # two AMD cards: the peer-pool start, made here so every start path (app, CLI, plain serve) gets it
+    out = memory_args(args, cfg, [str(a) for a in mine], exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
+    # --parallel <n>: concurrent multi-slot serving on SYCL (READY ... multi=<n>, GEN rid=<id>, 1..8 slots)
+    par = cfg.get("parallel")
+    if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in out:
+        if str(cfg.get("backend") or "").lower() == "sycl":
+            out = [*out, "--parallel", str(min(par, PARALLEL_MAX))]
     if announce:
         note = drafting_default_note(cfg, out, exe=exe)
         if note:

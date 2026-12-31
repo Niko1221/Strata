@@ -10,10 +10,11 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { startScriptedWorker } from './helpers/scripted-worker.mjs';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
-import { buildProfile, GATE_PLUGIN } from '../server/agent/profile.mjs';
+import { buildProfile, HY4_LOCAL_EFFORTS, INKLING_LOCAL_EFFORTS, LING32_LOCAL_EFFORTS, LOCAL_EFFORTS, NEMOCHONK_LOCAL_EFFORTS, QWEN4_LOCAL_EFFORTS } from '../server/agent/profile.mjs';
 import { STANDARD_PLUGIN_IDS, REMOVED_PLUGIN_IDS, standardPreset } from '../server/agent/preset.mjs';
 import { isReadOnlyShell, manualDecision, maskQuotes, READ_ONLY_TOOLS } from '../server/agent/plugins/strata-gate.mjs';
 import { plainToolError, withPlain } from '../server/agent/events.mjs';
@@ -92,14 +93,39 @@ test('the preset: our list is the Harness standard list minus exactly what the a
 
 test('the profile loads the gate by path, sizes helper agents to the engine slots and keeps no secret', () => {
   const p = buildProfile({ local: [{ id: 'a', baseUrl: 'http://127.0.0.1:1/v1', modelId: 'm', context: 32768, slots: 2, key: 'sekret-key-123' }] });
-  const entries = JSON.parse(p.patch.split('\n').slice(1).join('\n'));
-  assert.deepEqual(entries.find(e => e.insert)?.insert, [{ id: 'strata-gate', name: GATE_PLUGIN, config: { web: { provider: 'DuckDuckGo, or Bing when DuckDuckGo is busy', skipAsk: false }, blocked: [] } }]);
-  assert.ok(existsSync(GATE_PLUGIN));
+  const entries = JSON.parse(p.patch.split('\n').slice(1).join('\n')), gate = fileURLToPath(new URL('../server/agent/plugins/strata-gate.mjs', import.meta.url));
+  assert.deepEqual(entries.find(e => e.insert)?.insert, [{ id: 'strata-gate', name: gate, config: { web: { provider: 'DuckDuckGo, or Bing when DuckDuckGo is busy', skipAsk: false }, blocked: [] } }]);
+  assert.ok(existsSync(gate));
   assert.equal(entries.find(e => e.id === 'subagent').config.maxActiveSubagents, 4, 'at least the 4 helpers; more only with more slots');
   assert.equal(entries.find(e => e.id === 'preset-standard').config.plugins.some(x => x.id === 'tool-schedule'), false);
   assert.ok(!p.patch.includes('sekret-key-123'));
   const api = buildProfile({ local: [], connections: [{ id: 'c1', name: 'C', baseUrl: 'https://x/v1', protocol: 'openai-chat', models: [{ id: 'm' }] }] });
   assert.equal(JSON.parse(api.patch.split('\n').slice(1).join('\n')).find(e => e.id === 'subagent').config.maxActiveSubagents, 8, 'API models take the Harness limit');
+});
+
+test('every plugin and tool server that the profile names is a file of the app, and its own servers get their token by name', () => {
+  const at = { api: 'http://127.0.0.1:1', token: 'sekret-token' }, tools = { off: new Set(), search: { provider: 'builtin', key: '' }, toolFile: 'tools.json', hasInstructionTools: true, hasCommandTools: true, runAsAdminEnabled: true };
+  const profile = more => buildProfile({ goalEngine: true, workingMemory: true, tools, local: [{ id: 'a', baseUrl: 'http://127.0.0.1:1/v1', modelId: 'm' }], ...more }), rowsOf = p => JSON.parse(p.patch.slice(p.patch.indexOf('\n')).replace(/!!js ([\w.]+)/g, '"$1"')).flatMap(e => e.insert ?? []);
+  const p = profile({ visualBrowser: at, cognitiveMemory: at }), rows = rowsOf(p), files = rows.flatMap(r => [r.name, ...(r.config.args ?? [])]).filter(f => f.endsWith('.mjs'));
+  assert.ok(files.length > 18, String(files.length));
+  assert.deepEqual(files.filter(f => !existsSync(f)), []);
+  for (const [id, name] of [['mcp-strata-visual-browser', 'STRATA_VISUAL_BROWSER'], ['mcp-strata-memory', 'STRATA_MEMORY']]) {
+    assert.deepEqual(rows.find(r => r.id === id).config.env, { [`${name}_API`]: `process.env.${name}_API`, [`${name}_TOKEN`]: `process.env.${name}_TOKEN` });
+    assert.equal(p.env[`${name}_TOKEN`], 'sekret-token');
+  }
+  assert.ok(!p.patch.includes('sekret'));
+  // It tells the two servers that talk to the host which chat a call comes from: one of them is enough, none needs it.
+  for (const [more, needed] of [[{ visualBrowser: at }, true], [{ cognitiveMemory: at }, true], [{}, false]]) assert.equal(rowsOf(profile(more)).some(r => r.id === 'strata-session-context'), needed, JSON.stringify(Object.keys(more)));
+});
+
+test('a local family has its own thinking levels by the name of its engine alone and by the name of its model alone', () => {
+  const levels = (arch, modelId) => Object.values(JSON.parse(buildProfile({ local: [{ id: 'a', baseUrl: 'http://127.0.0.1:1/v1', arch, modelId }] }).patch.split('\n').slice(1).join('\n')).find(e => e.id === 'llm-pi-ai').config.providers)[0].models[0].reasoningEfforts;
+  for (const [arch, name, efforts] of [['nemochonk', 'NemoChonk-X', NEMOCHONK_LOCAL_EFFORTS], ['hy4flash', 'Hy4-Flash-SQ', HY4_LOCAL_EFFORTS], ['inkling2_loop', 'Inkling-2-Mini-X', INKLING_LOCAL_EFFORTS],
+    ['ling32', 'Ling-3.2-Air-X', LING32_LOCAL_EFFORTS], ['qwen4exp_q4_lite', 'Qwen4-35B-A3B-X', QWEN4_LOCAL_EFFORTS]]) {
+    assert.deepEqual(levels(arch, 'renamed'), efforts, arch);
+    assert.deepEqual(levels(undefined, name), efforts, name);
+  }
+  assert.deepEqual(levels('other', 'renamed'), LOCAL_EFFORTS);
 });
 
 test('tool failures are said in plain words with the original text kept after them', () => {
@@ -126,7 +152,7 @@ async function rig(t) {
       chatId, message, workspacePath: ws, mode,
       onFrame: f => {
         frames.push(f);
-        if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, decision: answer }).catch(e => frames.push({ type: 'test-error', message: e.message }));
+        if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: answer }).catch(e => frames.push({ type: 'test-error', message: e.message }));
       },
     });
     return frames;
@@ -151,7 +177,18 @@ test('the agent is offered exactly these tools: everything useful including web 
   const r = await rig(t);
   await r.run('inv', 'SCRIPT:echo hi');
   const offered = [...r.worker.requests].reverse().find(q => q.toolNames.length)?.toolNames.sort();
-  assert.deepEqual(offered, ['ask_user_question', 'create_goal', 'edit', 'get_goal', 'glob', 'grep', 'interrupt_agent', 'job_kill', 'job_list', 'job_output', 'list_agents', 'list_subagent_models', 'present', SHELL, 'read', 'read_image', 'send_message', 'skill', 'subagent', 'subagent_fork', 'todo_write', 'update_goal', 'web_fetch', 'web_search', 'workflow', 'working_directory', 'write'].sort());
+  const all = ['ask_user_question', 'create_goal', 'edit', 'get_goal', 'glob', 'grep', 'interrupt_agent', 'job_kill', 'job_list', 'job_output', 'list_agents', 'list_subagent_models', 'present', SHELL, 'read', 'read_image', 'send_message', 'skill', 'subagent', 'subagent_fork', 'todo_write', 'update_goal', 'web_fetch', 'web_search', 'workflow', 'working_directory', 'write','result_range'];
+  const optimized = resolveHarness({ env: process.env }).strata?.capabilities.includes('local-efficiency') && process.env.STRATA_AGENT_EFFICIENCY !== '0';
+  if (optimized) {
+    // The rig has a 32K window: the list there holds what almost every task needs (small-window.mjs), the rest comes in by name.
+    const discoverable = ['workflow','subagent_fork','list_agents','interrupt_agent','send_message','subagent','list_subagent_models','create_goal','get_goal','update_goal','job_list','working_directory'];
+    const expected = all.filter(t=>!discoverable.includes(t)).concat('find_tools','read_batch');
+    assert.deepEqual(offered, expected.sort());
+    for (const name of discoverable) {
+      await r.call('inv','find_tools',{query:name});
+      assert.ok(r.worker.requests.at(-1).toolNames.includes(name), name+' can be enabled by name');
+    }
+  } else assert.deepEqual(offered, all.sort());
   assert.ok(!offered.some(n => n.startsWith('schedule_')) && offered.includes('web_search') && offered.includes('ask_user_question') && !offered.includes('exit_plan_mode'));
 });
 
@@ -259,13 +296,13 @@ test('a tool server set up for the model is connected to the agent: its tools ar
   const manual = [];
   await bridge.runTurn({
     chatId: 'mcp-manual', message: `SCRIPT:call mcp__demo__shout ${JSON.stringify({ text: 'ask me' })}`, workspacePath: ws, mode: 'manual',
-    onFrame: f => { manual.push(f); if (f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId: 'mcp-manual', callId: f.tool.id, decision: 'approve' }); },
+    onFrame: f => { manual.push(f); if (f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId: 'mcp-manual', callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: 'approve' }); },
   });
   assert.deepEqual(cards(manual).map(c => c.state), ['running', 'proposed', 'running', 'done']);
   assert.match(cards(manual)[1].effect, /Use the connected tool demo \/ shout/);
   // the secret is in the environment of the agent only: never in the profile file
   const files = JSON.stringify(readdirDeep(join(dir, 'agent')).filter(f => f.endsWith('.yml')).map(f => readFileSync(f, 'utf8')));
-  assert.ok(files.includes('process.env.STRATA_MCP_0_E_DEMO_TOKEN') && !files.includes('tok-123456-secret'));
+  assert.ok(files.includes('process.env.STRATA_MCP_SECRET_0_E_0') && !files.includes('tok-123456-secret'));
 });
 
 function readdirDeep(dir) {

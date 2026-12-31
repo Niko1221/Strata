@@ -8,7 +8,7 @@ import { tidyAnswer } from './answer-text';
  * that arrives between activities reads as one continuous piece.
  */
 export type DeliverableKind = 'html' | 'markdown' | 'pdf' | 'csv' | 'image' | 'code' | 'text' | 'other';
-export interface Deliverable { path: string; abs: string; name: string; kind: DeliverableKind; status: 'created' | 'changed'; size: number; lines: number | null; added: number; removed: number;
+export interface Deliverable { path: string; abs: string; name: string; kind: DeliverableKind; status: 'created' | 'changed' | 'deleted'; size: number; lines: number | null; added: number; removed: number;
   /** Which write came last in this reply (set when the host's frames are merged): the newest is the run's main result. */ order?: number }
 export interface GroupFile { path: string; name: string; kind: DeliverableKind; status: string; added: number; removed: number }
 /** What is happening in a run right now (the host sends it while the group is open and drops it when the group closes): `label` is the step in plain words
@@ -29,7 +29,7 @@ export function readDeliverable(raw: unknown): Deliverable | null {
   const name = typeof f.name === 'string' && f.name ? f.name : f.path.split(/[\\/]/).at(-1) ?? f.path;
   return {
     path: f.path, abs: typeof f.abs === 'string' ? f.abs : f.path, name, kind: KINDS.includes(String(f.kind)) ? f.kind as DeliverableKind : 'other',
-    status: f.status === 'changed' ? 'changed' : 'created', size: num(f.size), lines: f.lines === null || f.lines === undefined ? null : num(f.lines), added: num(f.added), removed: num(f.removed),
+    status: f.status === 'changed' || f.status === 'deleted' ? f.status : 'created', size: num(f.size), lines: f.lines === null || f.lines === undefined ? null : num(f.lines), added: num(f.added), removed: num(f.removed),
   };
 }
 
@@ -88,7 +88,7 @@ export const SIDEBAR_KINDS: DeliverableKind[] = ['html', 'markdown', 'pdf', 'ima
  * written last. Only kinds the sidebar can show count, so a run that made a script and a page opens the page, and several files open one.
  */
 export function mainResult(files: Deliverable[] | undefined, answer: string): Deliverable | null {
-  const shown = (files ?? []).filter(f => SIDEBAR_KINDS.includes(f.kind));
+  const shown = (files ?? []).filter(f => f.status !== 'deleted' && SIDEBAR_KINDS.includes(f.kind));
   if (!shown.length) return null;
   const text = answer.toLowerCase();
   let named: Deliverable | null = null, at = -1;
@@ -102,6 +102,9 @@ export function mainResult(files: Deliverable[] | undefined, answer: string): De
 
 /** Past this many files a run's results are one compact summary (the two folders and a count that opens the list) instead of one card per file. */
 export const COMPACT_FILES_FROM = 6;
+/** The files under an answer in the order they are drawn: what can be opened, then what was deleted. Each part counts for itself, so deleted files never hide the card of a result. */
+export const fileParts = (files: Deliverable[]): { files: Deliverable[]; compact: boolean }[] =>
+  [files.filter(f => f.status !== 'deleted'), files.filter(f => f.status === 'deleted')].filter(part => part.length).map(part => ({ files: part, compact: part.length >= COMPACT_FILES_FROM }));
 
 /** The folder part of a path inside the chat's folder, with forward slashes ('' for a file that sits directly in it). */
 export const dirOf = (path: string): string => { const parts = path.replace(/\\/g, '/').split('/').filter(Boolean); parts.pop(); return parts.join('/'); };
@@ -111,7 +114,7 @@ export const dirOf = (path: string): string => { const parts = path.replace(/\\/
  * answer names, else the one written last); with no previewable result, the top-level folder that holds the most files. A tie goes to the folder written to last.
  */
 export function deliveryFolder(files: Deliverable[] | undefined, answer: string): string {
-  const list = files ?? [];
+  const list = (files ?? []).filter(f => f.status !== 'deleted');
   const main = mainResult(list, answer);
   if (main) return dirOf(main.path);
   const counts = new Map<string, { n: number; last: number }>();

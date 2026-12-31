@@ -3845,43 +3845,53 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         bool enable_cold_stage = false;
         int cold_min_t = 32;
         if (Tmax >= 32 && nc_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+            const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
             if (pcie_cold_mode > 0) {
                 enable_cold_stage = true;
                 cold_min_t = 32;
+                std::fprintf(stderr, "[nc]   GPU %d cold-expert GPU prefill FORCED ON (STRATA_PCIE_COLD_PREFILL=%d, min_t=%d, CPU=%d thr)\n",
+                             g.dev_id, pcie_cold_mode, cold_min_t, eff_cpu_thr);
+            } else if (pcie_cold_mode == 0) {
+                std::fprintf(stderr, "[nc]   GPU %d cold-expert GPU prefill FORCED OFF (STRATA_PCIE_COLD_PREFILL=0, CPU=%d thr)\n",
+                             g.dev_id, eff_cpu_thr);
             } else if (pcie_cold_mode < 0 && opts.peer_device < 0) {
-                // Quick 2ms 16 MiB pinned H2D PCIe bandwidth probe: PCIe Gen4/5 x16 (>=22 GB/s) beats CPU AVX2;
-                // PCIe Gen3 / x8 (<22 GB/s) or Peer multi-GPU stays on 3-way CPU AVX2 with 0 MiB staging VRAM.
-                constexpr size_t PROBE_B = 16ULL << 20;
+                // Stabilized pinned H2D PCIe bandwidth probe (#11477): warmup + best of 5 x 32 MiB copies so transient
+                // scheduler/PCIe-power-state jitter does not flip cold-expert GPU prefill ON/OFF between starts.
+                constexpr size_t PROBE_B = 32ULL << 20;
+                constexpr int PROBE_REPS = 5;
                 void *h_pr = nullptr, *d_pr = nullptr;
                 if (cudaMallocHost(&h_pr, PROBE_B) == cudaSuccess && cudaMalloc(&d_pr, PROBE_B) == cudaSuccess) {
                     std::memset(h_pr, 0, PROBE_B);
                     cudaEvent_t pe0 = nullptr, pe1 = nullptr;
                     cudaEventCreate(&pe0);
                     cudaEventCreate(&pe1);
+                    // Warmup copy to wake PCIe link from L0s/L1 power saving
                     cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaEventRecord(pe0, g.copy_stream);
-                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaEventRecord(pe1, g.copy_stream);
-                    cudaEventSynchronize(pe1);
-                    float ms = 0.0f;
-                    cudaEventElapsedTime(&ms, pe0, pe1);
+                    (void)cudaStreamSynchronize(g.copy_stream);
+                    double best_gbps = 0.0;
+                    for (int rep = 0; rep < PROBE_REPS; ++rep) {
 #if defined(STRATA_USE_HIP)
-                    {
-                        // HIP events around async copies give 0 or absurd times on some Windows drivers: time the copies on the host clock instead
-                        // (warm copy first, then three timed 16 MiB copies, all synchronized).
-                        (void)cudaStreamSynchronize(g.copy_stream);
                         const auto t0 = std::chrono::steady_clock::now();
-                        for (int r = 0; r < 3; ++r) cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
                         (void)cudaStreamSynchronize(g.copy_stream);
-                        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                        ms = (float)(s * 1e3 * (2.0 / 3.0));   // the formula below counts 2 copies
-                    }
+                        const double ms_rep = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+#else
+                        cudaEventRecord(pe0, g.copy_stream);
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaEventRecord(pe1, g.copy_stream);
+                        cudaEventSynchronize(pe1);
+                        float ms_f = 0.0f;
+                        cudaEventElapsedTime(&ms_f, pe0, pe1);
+                        const double ms_rep = (double)ms_f;
 #endif
-                    const double gbps = (ms > 1e-3f) ? ((2.0 * (double)PROBE_B) / ((double)ms * 1e6)) : 0.0;
+                        if (ms_rep > 1e-3) {
+                            const double cur = (double)PROBE_B / (ms_rep * 1e6);
+                            if (cur > best_gbps) best_gbps = cur;
+                        }
+                    }
+                    const double gbps = best_gbps;
                     cudaEventDestroy(pe0);
                     cudaEventDestroy(pe1);
-                    const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
                     if (gbps >= 36.0) {
                         enable_cold_stage = true;
                         cold_min_t = 32;
@@ -3889,8 +3899,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                         enable_cold_stage = true;
                         cold_min_t = 512;
                     }
-                    std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (CPU=%d thr) -> cold-expert GPU prefill %s\n",
-                                 g.dev_id, gbps, eff_cpu_thr, enable_cold_stage ? "ON" : "OFF (CPU AVX2)");
+                    std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (best of %dx32 MiB, CPU=%d thr) -> cold-expert GPU prefill %s\n",
+                                 g.dev_id, gbps, PROBE_REPS, eff_cpu_thr, enable_cold_stage ? "ON" : "OFF (CPU AVX2)");
                 }
                 if (d_pr) cudaFree(d_pr);
                 if (h_pr) cudaFreeHost(h_pr);

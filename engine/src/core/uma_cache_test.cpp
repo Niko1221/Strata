@@ -109,13 +109,23 @@ int main() {
         CHECK(uma_pinned_complement_cap_bytes(kv * 14) > 0);                  // 14 sessions: 1.05 GiB left
         CHECK(uma_pinned_complement_budget_bytes(kv * 5) == uma_pinned_complement_cap_bytes(kv * 5));   // above zero the budget is the cap itself
     }
-    // 96/32 BIOS split carve-out all-VRAM mode on Windows gfx1151
+    // 96/32 BIOS split carve-out all-VRAM mode on Windows & Linux gfx1151 (A19 / #9719)
     CHECK(uma_carveout_all_vram_default(true, true, false, 31 * GiB, 104 * GiB, 20 * GiB));
-    CHECK(!uma_carveout_all_vram_default(true, true, false, 63 * GiB, 63 * GiB, 20 * GiB));    // 64/64 split keeps host arena
-    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 50 * GiB, 20 * GiB));    // small GPU pool
-    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 64 * GiB, 52 * GiB));    // experts do not fit with 16 GiB headroom
-    CHECK(!uma_carveout_all_vram_default(true, false, false, 31 * GiB, 104 * GiB, 20 * GiB));  // prefill borrows cache slots
-    CHECK(!uma_carveout_all_vram_default(false, true, false, 31 * GiB, 104 * GiB, 20 * GiB));  // non-gfx1151 / Linux
+    CHECK(uma_carveout_all_vram_default(true, true, false, 31 * GiB, 87 * GiB, 20 * GiB));      // #9719 Linux 96/32 exact report
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 63 * GiB, 63 * GiB, 20 * GiB));     // 64/64 split keeps host arena
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 40 * GiB, 87 * GiB, 20 * GiB));     // >= 40 GiB host keeps standard rule
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 50 * GiB, 20 * GiB));     // small GPU pool
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 64 * GiB, 52 * GiB));     // experts do not fit with 16 GiB headroom
+    CHECK(!uma_carveout_all_vram_default(true, false, false, 31 * GiB, 104 * GiB, 20 * GiB));   // prefill borrows cache slots
+    CHECK(!uma_carveout_all_vram_default(false, true, false, 31 * GiB, 104 * GiB, 20 * GiB));   // non-gfx1151
+    // A19 (#9719): Linux 96/32 carve-out skips host MemAvailable clamp, while 64/64 and small pools keep it
+    CHECK(uma_carveout_skip_host_ram_clamp(true, 31 * GiB, 87 * GiB, 20 * GiB));
+    CHECK(uma_carveout_skip_host_ram_clamp(true, 31 * GiB, 60 * GiB, 44 * GiB));
+    CHECK(!uma_carveout_skip_host_ram_clamp(true, 31 * GiB, 60 * GiB, 45 * GiB));               // lacks 16 GiB headroom
+    CHECK(!uma_carveout_skip_host_ram_clamp(true, 63 * GiB, 63 * GiB, 20 * GiB));               // 64/64 split keeps clamp
+    CHECK(!uma_carveout_skip_host_ram_clamp(true, 31 * GiB, 59 * GiB, 20 * GiB));               // < 60 GiB carve-out keeps clamp
+    CHECK(!uma_carveout_skip_host_ram_clamp(false, 31 * GiB, 87 * GiB, 20 * GiB));              // non-gfx1151 keeps clamp
+    CHECK(!uma_carveout_skip_host_ram_clamp(true, 31 * GiB, 87 * GiB, 0));                      // unknown expert_bytes keeps clamp
     if (fails == 0) std::printf("uma_cache_test: all checks passed\n");
     return fails == 0 ? 0 : 1;
 }

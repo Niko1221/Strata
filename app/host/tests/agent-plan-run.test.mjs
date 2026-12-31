@@ -148,7 +148,7 @@ test('/research: gathering is not shown, a run that opened no pages is sent back
   const last = r.worker.requests.at(-1).raw;
   assert.ok(last.includes('Now write the final answer to the research task') && last.includes('## Summary'), 'the last request carries the writing prompt');
   const research = out.find(f => f.type === 'research');
-  assert.deepEqual(research.sources, [{ n: 1, title: 'a.example', url: 'https://a.example/x' }]);
+  assert.deepEqual(research.sources, [{ n: 1, title: 'a.example', url: 'https://a.example/x', opened: false }]);
   assert.ok(out.findIndex(f => f.type === 'research') < out.findIndex(f => f.type === 'done'));
   assert.equal(out.at(-1).type, 'done');
   // without a topic, or with search turned off, nothing runs
@@ -169,10 +169,39 @@ test('an opted-in plan pauses and can retry when the model claims completion wit
   for (let attempt = 0; attempt < 2; attempt++) {
     const frames = [];
     await r.bridge.planGoal({ ...r.base(chat, f => frames.push(f)), planId: plan.id });
-    assert.match(words(frames), /until the required line is verified with Read/);
+    assert.match(words(frames), /until the assistant has read the required line in the file again/);
     assert.doesNotMatch(words(frames), /The goal is complete/);
     assert.equal(r.bridge.planState(chat).state, 'paused');
     assert.deepEqual(r.bridge.planState(chat).steps.map(s => s.state), ['pending', 'pending']);
     assert.equal((await r.bridge.goalState(chat)).phase, 'paused');
   }
+});
+
+test('a lost queue acknowledgement keeps both IDs for review and never announces delivery or submits the next item', { skip }, async t => {
+  const r = await rig(t);
+  await r.bridge.planCommand({ ...r.base('uncertain'), line: 'SCRIPT:planreply' });
+  const plan = r.bridge.planState('uncertain');
+  const gateway = r.bridge._debug().rt.gw;
+  const rpc = gateway.rpc.bind(gateway);
+  let attempts = 0;
+  gateway.rpc = (endpoint, payload, ...rest) => {
+    if (endpoint === 'session/prompt' && payload?.request?.requestId?.startsWith('queued-')) {
+      attempts++;
+      return Promise.reject(new Error('Lost acknowledgement'));
+    }
+    return rpc(endpoint, payload, ...rest);
+  };
+  const out=[], ids=[];
+  await r.bridge.planGoal({ ...r.base('uncertain', f => {
+    out.push(f);
+    if (f.type === 'plan-step' && f.state === 'running' && !ids.length) {
+      for(let i=0;i<2;++i) ids.push(r.bridge.queueMessage({chatId:'uncertain',text:'Same task'}).message.id);
+    }
+  }), planId: plan.id });
+  assert.equal(attempts,1);
+  assert.equal(out.some(f => f.type==='queued-message' && f.state==='delivered'),false);
+  const releases=out.filter(f=>f.type==='queued-release');
+  assert.equal(releases[0].uncertain,true);
+  assert.deepEqual(releases.flatMap(f=>f.messages.map(m=>m.id)),ids);
+  assert.deepEqual(releases.map(f=>f.queue?.map(m=>m.id)),[[ids[1]],[]],'the page is told what still waits');
 });

@@ -1,0 +1,30 @@
+.model-logo {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  vertical-align: middle;
+  border-radius: 26%;
+  background: var(--ui-soft);
+  color: var(--st-ink-soft);
+  font-weight: var(--st-fw-bold);
+  line-height: 1;
+  text-transform: uppercase;
+  letter-spacing: normal;
+  user-select: none;
+}
+
+/* Preserve the contrast of dark brand artwork in either theme. */
+.model-logo:has(> img) {
+  background: var(--ui-field);
+  box-shadow: inset 0 0 0 1px var(--ui-rule);
+}
+[data-theme='dark'] .model-logo:has(> img) {
+  background: color-mix(in srgb, var(--st-ink) 90%, var(--ui-field));
+  box-shadow: none;
+}
+.model-logo > img {
+  display: block;
+  width: 70%;
+  height: 70%;
+  object-fit: contain;
+}

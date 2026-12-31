@@ -47,9 +47,9 @@ RUN test -f /opt/strata/terminal/third_party/strata-gguf-py/gguf/__init__.py
 #         bundled or belongs to the OS / GPU driver (packaging/binary_deps.py, the check the packager runs)
 FROM ${BASE_IMAGE} AS verify
 COPY --from=terminal /opt/strata/terminal /opt/strata/terminal
-# package_engine.py imports its sibling modules (binary_deps, lib_notices, elf_check) and lib_notices reads the licence texts from notices/ beside it:
+# package_engine.py imports its sibling modules (binary_deps, hip_runtime_check, lib_notices, elf_check) and lib_notices reads the licence texts from notices/ beside it:
 # every one of them has to be here (test_docker_files checks the list against the imports)
-COPY terminal-src/tools/packaging/package_engine.py terminal-src/tools/packaging/binary_deps.py terminal-src/tools/packaging/lib_notices.py terminal-src/tools/packaging/elf_check.py /opt/strata/terminal/packaging/
+COPY terminal-src/tools/packaging/package_engine.py terminal-src/tools/packaging/binary_deps.py terminal-src/tools/packaging/hip_runtime_check.py terminal-src/tools/packaging/lib_notices.py terminal-src/tools/packaging/elf_check.py /opt/strata/terminal/packaging/
 COPY terminal-src/tools/packaging/notices/ /opt/strata/terminal/packaging/notices/
 COPY engine/ /engine/
 COPY shapes/ /shapes/
@@ -75,6 +75,7 @@ ARG ENGINE_LABEL=
 ENV DEBIAN_FRONTEND=noninteractive
 
 # system libraries the engine packages leave to the OS (SYSTEM-LIBS.txt), plus tini (PID 1: forwards docker stop, reaps children)
+# Q4-13: sycl images for oneAPI 2026.2.1+ packages require Ubuntu 26.04+ base (libze1 >= 1.34, intel-opencl-icd >= 26.44)
 RUN set -e; \
     pkgs="tini ca-certificates libgomp1 libatomic1 libnuma1 zlib1g"; \
     case "$FLAVOR" in \
@@ -115,6 +116,9 @@ ENV STRATA_COMPONENTS_DIR=/opt/strata/components \
     PORT=8080 \
     LANG=C.UTF-8 PYTHONUNBUFFERED=1 PYTHONNOUSERSITE=1 \
     STRATA_IN_DOCKER=1 \
+    STRATA_NO_AUTO_UPDATE=1 \
+    STRATA_IMAGE_VERSION=${STRATA_VERSION} \
+    STRATA_IMAGE_ENGINE_LABEL=${ENGINE_LABEL} \
     NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
 VOLUME ["/data"]
 EXPOSE 8080

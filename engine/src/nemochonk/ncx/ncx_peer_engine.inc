@@ -37,6 +37,18 @@ void Engine::setup_experts_peer() {
         one_card("the peer card cannot be used");
         return;
     }
+    {
+        // Issue #10396: identify both primary and peer GPUs unambiguously by PCI bus ID and UUID.
+        ncx::ArchInfo ai_peer;
+        if (ncx::detect_arch(peer_dev, ai_peer)) {
+            std::fprintf(stderr, "[ncx] peer devices: dev0 %s [pci=%s%s%s] <-> dev%d %s [pci=%s%s%s, VRAM %.1f GiB]\n",
+                         arch.name.c_str(), arch.pci_bus_id.empty() ? "?" : arch.pci_bus_id.c_str(),
+                         arch.uuid.empty() ? "" : " uuid=", arch.uuid.empty() ? "" : arch.uuid.c_str(),
+                         peer_dev, ai_peer.name.c_str(), ai_peer.pci_bus_id.empty() ? "?" : ai_peer.pci_bus_id.c_str(),
+                         ai_peer.uuid.empty() ? "" : " uuid=", ai_peer.uuid.empty() ? "" : ai_peer.uuid.c_str(),
+                         ai_peer.vram_bytes / 1073741824.0);
+        }
+    }
     CK(cudaSetDevice(0));
     size_t fb = 0, tb = 0;
     cudaMemGetInfo(&fb, &tb);
@@ -86,6 +98,25 @@ void Engine::setup_experts_peer() {
         std::fprintf(stderr, "[ncx] peer: %s (experts %.2f GiB, room %.2f GiB on GPU0 + %.2f GiB on GPU%d)\n", err.c_str(), pack.sec_len[4] / 1073741824.0,
                      cap[0] / 1073741824.0, cap[1] / 1073741824.0, peer_dev);
         if (strict || !pp.out_of_room) std::exit(6);
+        // Issue #11405: when full EP-2 does not fit across both GPUs (e.g., Ultra 47 GiB on 2x 20 GB RTX 3080),
+        // automatically switch to PEER-POOL (static hot shard on GPU1 + pool/RAM tier on GPU0) instead of abandoning GPU1.
+        const bool no_auto_pool = std::getenv("NCX_PEER_NO_AUTO_POOL") && std::atoi(std::getenv("NCX_PEER_NO_AUTO_POOL")) != 0;
+        if (!no_auto_pool && cap[1] >= (256ull << 20)) {
+            peer.reset();
+            peer.reset(new ncx::PeerExperts());
+            if (peer->init(pack, 0, peer_dev, Tmax, peer_staged, err, /*pool=*/true) &&
+                ncx::peer_plan_pool(pack, cap[1], pp, err) &&
+                peer->load_peer_only(pack, pp, err)) {
+                peer_pool = true;
+                peer_own1.swap(pp.owner);
+                peer_expert_count = (int)std::count(peer_own1.begin(), peer_own1.end(), 1);
+                std::fprintf(stderr, "[ncx] peer: full EP-2 did not fit; auto-switched to PEER-POOL (GPU%d holds %d experts, %.2f GiB; GPU0 builds pool+RAM)\n",
+                             peer_dev, peer_expert_count, pp.bytes[1] / 1073741824.0);
+                CK(cudaSetDevice(0));
+                return;
+            }
+            std::fprintf(stderr, "[ncx] peer: auto PEER-POOL fallback failed (%s)\n", err.c_str());
+        }
         one_card("the experts do not fit the two cards");
         return;
     }

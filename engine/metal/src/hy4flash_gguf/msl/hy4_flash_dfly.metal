@@ -199,3 +199,210 @@ kernel void hy4_flash_dfly_gather_bf16(device const uchar* tbl [[buffer(0)]], de
     const ushort u16 = *(device const ushort*)(row + 2ul * gid);
     out[gid] = as_type<float>(uint(u16) << 16);
 }
+
+// ---- Radix top-N candidate gather & rank-128 candidate scorer (eliminates full 120,832-vocab lc_out GEMV x k) -----
+
+static inline uint hy4_flash_dfly_fkey(float f) {
+    const uint b = as_type<uint>(f);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+struct Hy4FlashDflyTopnArgs {
+    uint vocab;
+    uint n_cand;   // rv (default 512)
+    uint k_slots;
+};
+
+// 4-pass MSB-first 8-bit radix top-N select over base_logits[k_slots][vocab].
+// Emits deterministic ascending-token candidate IDs `cand_ids[slot][n_cand]` and base logits `cand_base[slot][n_cand]`.
+// grid (k_slots), threads HY4_FLASH_TG (256).
+kernel void hy4_flash_dfly_topn(device const float* base_logits [[buffer(0)]], device int* cand_ids [[buffer(1)]],
+                                device float* cand_base [[buffer(2)]], constant Hy4FlashDflyTopnArgs& a [[buffer(3)]],
+                                uint tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                                ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (tgp >= a.k_slots) return;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint st[2];
+    threadgroup uint psum[2][HY4_FLASH_TG_SG];
+
+    device const float* lg = base_logits + (ulong)tgp * a.vocab;
+    device int* cids = cand_ids + (ulong)tgp * a.n_cand;
+    device float* cbase = cand_base + (ulong)tgp * a.n_cand;
+
+    if (a.vocab <= a.n_cand) {
+        for (uint i = tid; i < a.n_cand; i += HY4_FLASH_TG) {
+            if (i < a.vocab) {
+                const float v = lg[i];
+                cids[i] = int(i);
+                cbase[i] = isfinite(v) ? v : -INFINITY;
+            } else {
+                cids[i] = -1;
+                cbase[i] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    uint prefix = 0u, need = a.n_cand;
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint shift = 24u - 8u * uint(pass);
+        const uint hmask = pass == 0 ? 0u : (0xFFFFFFFFu << (shift + 8u));
+        for (uint b = tid; b < 256u; b += HY4_FLASH_TG)
+            atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < a.vocab; i += HY4_FLASH_TG) {
+            const float v = lg[i];
+            const uint fk = hy4_flash_dfly_fkey(isfinite(v) ? v : -INFINITY);
+            if ((fk & hmask) == prefix)
+                atomic_fetch_add_explicit(&hist[(fk >> shift) & 255u], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint above = 0u;
+            int d = 255;
+            for (; d > 0; --d) {
+                const uint h = atomic_load_explicit(&hist[d], memory_order_relaxed);
+                if (above + h >= need) break;
+                above += h;
+            }
+            st[0] = prefix | (uint(d) << shift);
+            st[1] = need - above;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = st[0];
+        need = st[1];
+    }
+
+    const uint K = prefix;
+    const uint quota = need;
+    uint eq_base = 0u, take_base = 0u;
+    for (uint c0 = 0u; c0 < a.vocab; c0 += HY4_FLASH_TG) {
+        const uint i = c0 + uint(tid);
+        const float raw = i < a.vocab ? lg[i] : -INFINITY;
+        const float vf = isfinite(raw) ? raw : -INFINITY;
+        const uint fk = i < a.vocab ? hy4_flash_dfly_fkey(vf) : 0u;
+        const uint eq = (i < a.vocab && fk == K) ? 1u : 0u;
+        const uint gt = (i < a.vocab && fk > K) ? 1u : 0u;
+        const uint eq_ex = simd_prefix_exclusive_sum(eq);
+        if (lane == 31) psum[0][sg] = eq_ex + eq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint eq_sg = 0u, eq_all = 0u;
+        for (ushort q = 0; q < HY4_FLASH_TG_SG; ++q) {
+            eq_sg += q < sg ? psum[0][q] : 0u;
+            eq_all += psum[0][q];
+        }
+        const uint rank = eq_base + eq_sg + eq_ex;
+        const uint take = (gt != 0u || (eq != 0u && rank < quota)) ? 1u : 0u;
+        const uint tk_ex = simd_prefix_exclusive_sum(take);
+        if (lane == 31) psum[1][sg] = tk_ex + take;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tk_sg = 0u, tk_all = 0u;
+        for (ushort q = 0; q < HY4_FLASH_TG_SG; ++q) {
+            tk_sg += q < sg ? psum[1][q] : 0u;
+            tk_all += psum[1][q];
+        }
+        const uint dst = take_base + tk_sg + tk_ex;
+        if (take != 0u && dst < a.n_cand) {
+            cids[dst] = int(i);
+            cbase[dst] = vf;
+        }
+        eq_base += eq_all;
+        take_base += tk_all;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+struct Hy4FlashDflyLcCandArgs {
+    uint n_cand;
+    uint lc_rank;
+    uint row_bytes;
+    uint out_type;   // 8=Q8_0, 30=BF16, 1=F16, 0=F32
+    uint slot;
+};
+
+// Score top-N candidates with rank-128 logit_correction out_proj:
+//   out_scores[c] = cand_base[c] + scales[slot] * dot(out_proj[cand_ids[c]], lc_vec)
+// 8 simdgroups per threadgroup (256 threads), 1 candidate per simdgroup (32 lanes).
+// grid (ceil(n_cand / 8)), threads 256.
+kernel void hy4_flash_dfly_lc_cand_score(device const uchar* W [[buffer(0)]], device const int* cand_ids [[buffer(1)]],
+                                         device const float* cand_base [[buffer(2)]], device const float* lc_vec [[buffer(3)]],
+                                         device const float* scales [[buffer(4)]], device float* out_scores [[buffer(5)]],
+                                         constant Hy4FlashDflyLcCandArgs& a [[buffer(6)]],
+                                         uint tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sLC[512];
+    for (uint d = tid; d < a.lc_rank; d += HY4_FLASH_TG) sLC[d] = lc_vec[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint c = tgp * HY4_FLASH_TG_SG + uint(sg);
+    if (c >= a.n_cand) return;
+    const int tok = cand_ids[c];
+    if (tok < 0) {
+        if (lane == 0) out_scores[c] = -INFINITY;
+        return;
+    }
+    device const uchar* wp = W + (ulong)uint(tok) * a.row_bytes;
+    float acc = 0.0f;
+    if (a.out_type == 8u) {   // Q8_0: 34 B per 32 weights
+        const uint nb = a.lc_rank >> 5;
+        for (uint b = 0u; b < nb; ++b) {
+            device const uchar* bp = wp + (ulong)b * 34u;
+            const float d = float(*(device const half*)bp);
+            const float q = float(as_type<char>(bp[2u + lane]));
+            acc += (d * q) * sLC[b * 32u + lane];
+        }
+    } else if (a.out_type == 30u) {   // BF16
+        device const ushort* wb = (device const ushort*)wp;
+        for (uint d = lane; d < a.lc_rank; d += 32u) {
+            const float wv = as_type<float>(uint(wb[d]) << 16);
+            acc += wv * sLC[d];
+        }
+    } else if (a.out_type == 1u) {   // F16
+        device const half* wh = (device const half*)wp;
+        for (uint d = lane; d < a.lc_rank; d += 32u) acc += float(wh[d]) * sLC[d];
+    } else {   // F32
+        device const float* wf = (device const float*)wp;
+        for (uint d = lane; d < a.lc_rank; d += 32u) acc += wf[d] * sLC[d];
+    }
+    acc = hy4_flash_simd_sum(acc);
+    if (lane == 0) out_scores[c] = cand_base[c] + scales[a.slot] * acc;
+}
+
+struct Hy4FlashDflyCandArgmaxArgs {
+    uint n_cand;
+};
+
+// Argmax over scored candidates, mapping winning candidate back to its vocabulary token ID (smaller token ID wins ties).
+// grid (1), threads HY4_FLASH_TG (256).
+kernel void hy4_flash_dfly_cand_argmax(device const float* scores [[buffer(0)]], device const int* cand_ids [[buffer(1)]],
+                                       device int* out_id [[buffer(2)]], constant Hy4FlashDflyCandArgmaxArgs& a [[buffer(3)]],
+                                       ushort tid [[thread_index_in_threadgroup]],
+                                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sv[HY4_FLASH_TG_SG];
+    threadgroup int si[HY4_FLASH_TG_SG];
+    float bv = -INFINITY;
+    int bi = 0x7FFFFFFF;
+    for (uint c = tid; c < a.n_cand; c += HY4_FLASH_TG) {
+        const int tok = cand_ids[c];
+        if (tok < 0) continue;
+        const float v = scores[c];
+        if (v > bv || (v == bv && tok < bi)) { bv = v; bi = tok; }
+    }
+    for (ushort o = 16; o > 0; o >>= 1) {
+        const float ov = simd_shuffle_xor(bv, o);
+        const int oi = simd_shuffle_xor(bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { sv[sg] = bv; si[sg] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float best_v = sv[0];
+        int best_i = si[0];
+        for (ushort q = 1; q < HY4_FLASH_TG_SG; ++q) {
+            if (sv[q] > best_v || (sv[q] == best_v && si[q] < best_i)) {
+                best_v = sv[q];
+                best_i = si[q];
+            }
+        }
+        out_id[0] = best_i == 0x7FFFFFFF ? 0 : best_i;
+    }
+}

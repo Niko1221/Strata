@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the Linux ARM64 CUDA engine package for the release feed, for the NVIDIA DGX Spark (GB10, sm_121).
+# Build the Linux ARM64 CUDA engine package for the release feed, for the NVIDIA DGX Spark (GB10, sm_121) and Jetson AGX Thor (sm_110).
 #
 #   COMMIT=<40 hex> tools/packaging/build_cuda_linux_aarch64.sh
 #   SHAPE=q4_lite COMMIT=<40 hex> tools/packaging/build_cuda_linux_aarch64.sh   # the engine of a model shape (tools/packaging/shape_build.sh)
@@ -40,7 +40,7 @@ cudafull=$(sed -n 's/.*"cuda": "\([^"]*\)".*/\1/p' "$stage/engine/BUILD.json")
 id="release-${ver}-cuda13-${cudafull}-aarch64-$(printf '%s' "$commit" | cut -c1-12)"
 mkdir -p "$out"
 # the engine package
-"$py" tools/packaging/package_engine.py --src "$stage/engine" --backend cuda --version "$ver" --out "$out" --arch sm_121 --arch compute_121 \
+"$py" tools/packaging/package_engine.py --src "$stage/engine" --backend cuda --version "$ver" --out "$out" --arch sm_110 --arch sm_121 --arch compute_121 \
     --min-driver nvidia=$mindriver --variant cuda13 --platform linux-aarch64 --build-id "$id" $req \
     --include SYSTEM-LIBS.txt --include 'libstrata_kq*' --include 'licenses/*'
 for d in "$out"/*/; do

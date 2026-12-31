@@ -702,7 +702,13 @@ bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t 
 
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream) {
-    if (!X || !W || !Y || T < 64 || N < 512 || K % pfg::BK != 0 || K < pfg::BK) return false;
+    // #9039 piece 11 (STRATA_PF_GEMM_MIN_N, default 512, opt-in down to 32): allow narrow WMMA GEMMs (router, etc.).
+    static const int64_t min_n = [] {
+        const char* v = std::getenv("STRATA_PF_GEMM_MIN_N");
+        const int64_t n = (v && v[0]) ? (int64_t) std::atoll(v) : 512;
+        return n >= 32 ? n : (int64_t) 32;
+    }();
+    if (!X || !W || !Y || T < 64 || N < min_n || K % pfg::BK != 0 || K < pfg::BK) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
     if (ldy <= 0) ldy = N;
     if (ldx < K || ldw < K || ldx % 8 != 0 || ldw % 8 != 0 || ldx > (1LL << 30) || ldw > (1LL << 30)) return false;

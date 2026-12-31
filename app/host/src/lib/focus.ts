@@ -23,6 +23,10 @@ const FOCUSABLE = [
 ].join(',');
 const activeSurfaces: { identity: symbol; root: HTMLElement }[] = [];
 export function isTopSurface(root: HTMLElement | null) { return activeSurfaces.at(-1)?.root === root; }
+// A dialog may hand off directly to another (e.g. loading → Settings or
+// sharing → API key). The removed button is no longer document.activeElement.
+// Carry its original trigger only across this commit, never to a later dialog.
+let handoff: HTMLElement | null = null;
 const managedInert = new Map<HTMLElement, boolean>();
 
 /** Recompute from the top surface instead of restoring stale sibling snapshots.
@@ -55,7 +59,8 @@ function syncBackgroundInert() {
 
 function focusables(root: HTMLElement): HTMLElement[] {
   return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-    (el) => !el.closest('[inert]') && getComputedStyle(el).visibility === 'visible' && (el.offsetParent !== null || el === document.activeElement),
+    (el) => el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[inert]') &&
+      getComputedStyle(el).visibility === 'visible' && el.getClientRects().length > 0,
   );
 }
 
@@ -76,7 +81,9 @@ export function useSurfaceFocus(
   useEffect(() => {
     if (!open || !ref.current) return;
     const identity = token.current;
-    returnTo.current = document.activeElement as HTMLElement | null;
+    const active = document.activeElement;
+    returnTo.current = active instanceof HTMLElement && active !== document.body && !active.closest('[inert]') ? active : handoff;
+    handoff = null;
     wasOpen.current = true;
     activeSurfaces.push({ identity, root: ref.current });
     syncBackgroundInert();
@@ -84,6 +91,16 @@ export function useSurfaceFocus(
       const at = activeSurfaces.findIndex(surface => surface.identity === identity);
       if (at >= 0) activeSurfaces.splice(at, 1);
       syncBackgroundInert();
+      // Conditional dialogs can unmount without a render with open=false. Wait
+      // until React has committed the next surface before handing focus back.
+      const trigger = returnTo.current;
+      if (trigger?.isConnected && !ref.current) handoff = trigger;
+      if (trigger && !ref.current) queueMicrotask(() => {
+        if (handoff === trigger) handoff = null;
+        const top = activeSurfaces.at(-1)?.root;
+        if (document.activeElement === document.body && trigger.isConnected &&
+            !trigger.closest('[inert]') && (!top || top.contains(trigger))) trigger.focus({ preventScroll: true });
+      });
     };
   }, [open, ref]);
 
@@ -94,14 +111,21 @@ export function useSurfaceFocus(
     let tries = 0;
     const attempt = () => {
       const el = ref.current;
-      if (!el) return;
+      // The user may already be navigating inside, or have opened a child
+      // dialog before the first frame paints. Do not steal that focus back.
+      const active = document.activeElement;
+      if (!el || !isTopSurface(el) || el.contains(active)) return;
+      // The background-window timer can run after a child portal has opened.
+      // Its keyboard focus belongs to that menu, even outside the surface DOM.
+      if (active?.closest('[role="menu"], [data-menu-dialog], [role="listbox"]') && !active.closest('[inert]')) return;
       if (getComputedStyle(el).visibility !== 'visible' && tries < 30) {
         tries += 1;
         frame = requestAnimationFrame(attempt);
         return;
       }
-      const target = initial?.current ?? el.querySelector<HTMLElement>('[data-initial-focus]') ?? focusables(el)[0] ?? el;
-      target?.focus();
+      const preferred = initial?.current ?? el.querySelector<HTMLElement>('[data-initial-focus]');
+      preferred?.focus();
+      if (!el.contains(document.activeElement)) (focusables(el)[0] ?? el).focus();
     };
     frame = requestAnimationFrame(attempt);
     // A page that is not being painted (a window that is covered or in the background) holds animation frames back, and then focus would stay
@@ -115,9 +139,11 @@ export function useSurfaceFocus(
     if (!open) return undefined;
     const onKey = (e: KeyboardEvent) => {
       if (activeSurfaces.at(-1)?.identity !== token.current) return;
-      if (e.key !== 'Tab') return;
+      if (e.key !== 'Tab' || e.isComposing || e.keyCode === 229) return;
       const el = ref.current;
       if (!el) return;
+      // A portal menu owns its Tab behavior and restores its own trigger.
+      if ((e.target as HTMLElement)?.closest?.('[role="menu"], [data-menu-dialog]')) return;
       const items = focusables(el);
       if (!items.length) {
         e.preventDefault();

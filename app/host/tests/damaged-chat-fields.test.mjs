@@ -79,3 +79,20 @@ test('the store repairs every chat it reads (fixSession)', () => {
   assert.match(store, /import \{ repairSession \} from '\.\/session-repair';/);
   assert.match(store, /function fixSession\(raw: Session\): Session \{\n  const session = repairSession\(raw\);/);
 });
+
+test('damaged attachment records cannot hide message text or break searching', () => {
+  const session = good('a', '2026-10-10T10:00:00Z');
+  const message = session.messages[0];
+  const attachments = [{ kind: 'pdf', name: 'ok.pdf', id: 'pdf' }];
+  const repaired = repairSession({ ...session, messages: [
+    { ...message, attachments: [null, { name: 7 }], promptOffset: 3 },
+    { ...message, attachments, promptOffset: 9999 },
+    { ...message, attachments, promptOffset: 2 },
+  ] });
+  assert.equal(repaired.messages[0].attachments, undefined);
+  assert.equal(repaired.messages[0].promptOffset, undefined);
+  assert.equal(repaired.messages[0].content, message.content);
+  assert.equal(repaired.messages[1].promptOffset, undefined);
+  assert.deepEqual(repaired.messages[2].attachments, attachments);
+  assert.equal(repaired.messages[2].promptOffset, 2);
+});

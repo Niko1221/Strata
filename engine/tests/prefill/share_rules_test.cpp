@@ -19,6 +19,20 @@ int main() {
     CHECK(default_share_has_work(100000, 0));              // total unknown: keep today's behaviour
     static_assert(!default_share_has_work(10, 10), "constexpr");
 
+    // #10842: Multi-GPU layer split: sum per-stage resident slots clamped to each stage's layer range
+    {
+        using strata::prefill::share_rules::clamped_stage_slots;
+        const int64_t q4_pairs = 40 * 256;
+        const int64_t full_split = clamped_stage_slots(6144, 24, 256) + clamped_stage_slots(4096, 16, 256);
+        CHECK(full_split == q4_pairs && !default_share_has_work(full_split, q4_pairs));
+        const int64_t one_miss = clamped_stage_slots(6144, 24, 256) + clamped_stage_slots(4095, 16, 256);
+        CHECK(one_miss == q4_pairs - 1 && default_share_has_work(one_miss, q4_pairs));
+        const int64_t spare_on_s0 = clamped_stage_slots(7000, 24, 256) + clamped_stage_slots(3500, 16, 256);
+        CHECK(spare_on_s0 == 6144 + 3500 && default_share_has_work(spare_on_s0, q4_pairs));
+        CHECK(clamped_stage_slots(0, 24, 256) == 0 && clamped_stage_slots(-1, 24, 256) == 0 && clamped_stage_slots(6144, 0, 256) == 0);
+        static_assert(clamped_stage_slots(7000, 24, 256) == 6144, "constexpr");
+    }
+
     // BW-MEASURE E25: the default limit is 3,072 tokens, 1,024 for a class that keeps the old one
     CHECK(strata::prefill::share_rules::default_share_limit() == 3072);
     CHECK(strata::prefill::share_rules::default_share_limit(true) == strata::prefill::share_rules::kShareLimitNew);
@@ -46,8 +60,10 @@ int main() {
     CHECK(default_share_memory_verdict(m).arm);                                   // nothing known: today's behaviour
     m.avail_ram = 20 * G; m.avail_commit = 30 * G;
     CHECK(default_share_memory_verdict(m).arm);                                   // plenty of RAM and commit
-    m.avail_ram = 3 * G;
-    CHECK(!default_share_memory_verdict(m).arm);                                  // RAM below buffers + margin
+    m.avail_ram = 2 * G;                                                          // Q4-41: 1.5 GiB margin + 0.33 GiB buffer fits in 2 GiB
+    CHECK(default_share_memory_verdict(m).arm);
+    m.avail_ram = G;
+    CHECK(!default_share_memory_verdict(m).arm);                                  // RAM below buffers + 1.5 GiB margin
     CHECK(default_share_memory_verdict(m).why.find("RAM is free") != std::string::npos);
     m.avail_ram = kShareRamMargin + m.buffer_bytes;
     CHECK(default_share_memory_verdict(m).arm);                                   // exactly enough
@@ -60,7 +76,7 @@ int main() {
         CHECK(v.why.find("commit") != std::string::npos);
     }
     m.avail_commit = kUnknown;
-    m.inplace_bytes = 18 * G;                                                     // file pages the RAM cannot keep
+    m.inplace_bytes = 19 * G;                                                     // file pages the RAM cannot keep (19 + 1.5 > 20)
     {
         const ShareVerdict v = default_share_memory_verdict(m);
         CHECK(!v.arm);

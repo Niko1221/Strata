@@ -5,18 +5,18 @@
  *   1. the Strata engine — the C++ engine behind Strata's own Python API worker. This is the
  *      product's inference path and is tried first. `STRATA_SERVER_URL` names it explicitly;
  *      otherwise the Strata worker's default loopback address is probed.
- *   2. the engine Strata supervises itself (llama.cpp), when one is configured
- *   3. a *different* OpenAI-compatible server already running on localhost, but only when it
+ *   2. a *different* OpenAI-compatible server already running on localhost, but only when it
  *      identifies itself as one; a host that merely answers a port is not adopted silently
- *   4. a clearly-labelled demo engine — **development only**. A packaged or `STRATA_REAL_ENGINE=1`
+ *   3. a clearly-labelled demo engine — **development only**. A packaged or `STRATA_REAL_ENGINE=1`
  *      run never reaches this branch: it raises a typed error instead, so no simulated answer can
  *      enter a production success path.
  */
-import * as supervisor from './supervisor.mjs';
 import { get as getStore } from './store.mjs';
 import { which } from './util.mjs';
-import { cancelOnAbort } from './stream-abort.mjs';
+import { chatOutput, readCompletion } from './completion-stream.mjs';
 import { samplingFromExpert } from './agent/llm-shape.mjs';
+import { askWithin } from './agent/context-budget.mjs';
+import { wholeSigns } from './agent/plugins/strata-stream-repair.mjs';
 
 /** Where Strata's own API worker listens by default (`serve/server.py`, `--port 8095`). */
 const STRATA_DEFAULT_URL = 'http://127.0.0.1:8095/v1';
@@ -100,24 +100,7 @@ export async function detectBackend({ force = false } = {}) {
     return backend;
   }
 
-  if (requiresRealEngine() && !supervisor.isRunning()) {
-    // No simulation is permitted here. Try the supervisor and the identified candidates below,
-    // and if none is a real engine the caller gets a typed error rather than invented tokens.
-  }
-
-  if (supervisor.isRunning()) {
-    const status = supervisor.status();
-    backend = {
-      kind: 'engine',
-      name: 'Strata engine · llama.cpp',
-      baseUrl: `http://127.0.0.1:${status.port}/v1`,
-      models: status.modelId ? [status.modelId] : [],
-    };
-    checkedAt = Date.now();
-    return backend;
-  }
-
-  if (!force && backend && backend.kind !== 'engine' && Date.now() - checkedAt < 20_000) return backend;
+  if (!force && backend && Date.now() - checkedAt < 20_000) return backend;
 
   for (const c of CANDIDATES) {
     try {
@@ -147,7 +130,7 @@ export async function detectBackend({ force = false } = {}) {
       baseUrl: null,
       models: [],
       error:
-        `No Strata engine answered at ${strataUrl()} and no supervised engine is running. ` +
+        `No Strata engine answered at ${strataUrl()}. ` +
         'Start Strata (or load a model) and retry. Simulated output is disabled in this build.',
     };
     checkedAt = Date.now();
@@ -167,18 +150,7 @@ export async function detectBackend({ force = false } = {}) {
   return backend;
 }
 
-export function currentBackend() {
-  if (supervisor.isRunning()) {
-    const status = supervisor.status();
-    return {
-      kind: 'engine',
-      name: 'Strata engine · llama.cpp',
-      baseUrl: `http://127.0.0.1:${status.port}/v1`,
-      models: status.modelId ? [status.modelId] : [],
-    };
-  }
-  return backend;
-}
+export const currentBackend = () => backend;
 
 /* ------------------------------------------------------------------- utils --- */
 
@@ -218,13 +190,12 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
       systemPrompt,
       onFrame,
       signal,
-      supervised: false,
       engine,
       modelId: be.modelId || 'strata',
     });
   }
 
-  if (be.kind === 'engine' || be.kind === 'openai-compatible') {
+  if (be.kind === 'openai-compatible') {
     return proxyCompletion({
       baseUrl: be.baseUrl,
       message,
@@ -232,10 +203,9 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
       systemPrompt,
       onFrame,
       signal,
-      supervised: be.kind === 'engine',
       engine,
       // an adopted server (Ollama, LM Studio, llama.cpp) is asked for a model it listed, not the placeholder "local" (#5574)
-      ...(be.kind === 'openai-compatible' ? { modelId: chatModelId(be.models) } : {}),
+      modelId: chatModelId(be.models),
     });
   }
 
@@ -249,7 +219,7 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
 
 /* --------------------------------------------------------- real engine path --- */
 
-export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, supervised = false, engine,modelId='local',authorization,images=[],extra={} }) {
+export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, engine,modelId='local',authorization,images=[],extra={},window=0 }) {
   const started = Date.now();
   engine?.beginReading(0, engine.variantId);
   const messages = [
@@ -259,120 +229,90 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   ];
 
   const sampling = samplingFromExpert(getStore().expert);
-  const res = await fetch(`${baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`} :supervised && getStore().serving?.apiKey ? { authorization: `Bearer ${getStore().serving.apiKey}` } : {}) },
-    signal,
-    body: JSON.stringify({
-      model: modelId,
-      stream: true,
-      stream_options: { include_usage: true },
-      ...sampling,
-      ...extra,
-      messages,
-    }),
-  });
-
-  if (!res.ok || !res.body) {
+  const res = await askWithin(messages, window, async () => {
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`}:{}) },
+      signal,
+      body: wholeSigns(JSON.stringify({ model: modelId, stream: true, stream_options: { include_usage: true }, ...sampling, ...extra, messages })),
+    });
+    if (res.ok && res.body) return res;
     const detail = await res.text().catch(() => '');
-    throw new Error(`Engine responded ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
-  }
+    throw new Error(`Engine responded ${res.status}${detail ? `: ${detail.slice(0, 1000)}` : ''}`);
+  });
 
   onFrame({ type: 'start', demo: false });
 
-  const reader = res.body.getReader();
-  const stopListening = cancelOnAbort(reader, signal);   // the engine's request ends when the person leaves, even if fetch's own abort is not heard (stream-abort.mjs)
-  const decoder = new TextDecoder();
-  let buffer = '';
   let out = null;
   let promptTokens = null;
   let cachedTokens = null;
   let firstTokenAt = null;
-  let streaming = true;
-  let writing = false;
-  let timings=null,finishReason=null;
+  let phase, timings, toolResult = false;
   /* The speed shown while it streams is the decode speed of everything generated, reasoning included, from the first token: tokens
      (one per streamed chunk, or characters / 4 when the server batches) over the time since the first token, never the visible
      answer over the whole wall time. The engine's own numbers replace it when the answer is done. */
-  let chunks=0,chars=0,lastStats=0;
-  const liveStats=()=>{if(supervised||firstTokenAt===null)return;const now=Date.now();if(now-lastStats<400)return;const seconds=(now-firstTokenAt)/1000;if(seconds<.5)return;lastStats=now;
-   const tokens=chars/Math.max(1,chunks)<8?chunks:Math.ceil(chars/4);onFrame({type:'stats',tokensOut:tokens,tps:Number((tokens/seconds).toFixed(1)),source:'stream'});};
-
-  const metricsTicker = supervised
-    ? setInterval(() => {
-        void supervisor.pollMetrics().then((m) => {
-          if (streaming && m.source === 'engine' && m.outputTps > 0) {
-            onFrame({ type: 'stats', tokensOut: out, tps: m.outputTps, promptTps: m.promptTps, source: 'engine' });
-          }
-        }).catch(() => {});
-      }, 900)
-    : null;
-
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const payload = trimmed.slice(5).trim();
-        if (payload === '[DONE]') continue;
-        let parsed;
-        try {
-          parsed = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-        if (parsed.error) throw new Error(parsed.error.message ?? 'Inference failed.');
-        if(parsed.strata_mcp)onFrame({type:'native-tool',event:parsed.strata_mcp});
-        if(parsed.timings)timings=parsed.timings;
-        if(parsed.choices?.[0]?.finish_reason)finishReason=parsed.choices[0].finish_reason;
-
-        if (parsed.usage) {
-          if (Number.isFinite(parsed.usage.prompt_tokens)) promptTokens = parsed.usage.prompt_tokens;
-          if (Number.isFinite(parsed.usage.completion_tokens)) out = parsed.usage.completion_tokens;
-          if (Number.isFinite(parsed.usage.prompt_tokens_details?.cached_tokens)) cachedTokens = parsed.usage.prompt_tokens_details.cached_tokens;
-        }
-
-        const delta = parsed.choices?.[0]?.delta;
-        if (!delta) continue;
-
-        // Qwen3-style thinking models stream reasoning separately.
-        if (delta.reasoning_content) {
-          if (firstTokenAt === null) engine?.beginThinking();
-          if (firstTokenAt === null) firstTokenAt = Date.now();
-          chunks++; chars+=delta.reasoning_content.length;
-          onFrame({ type: 'reasoning', text: delta.reasoning_content });
-          liveStats();
-        }
-        if (delta.content) {
-          if (!writing) { engine?.beginGenerating(); writing = true; }
-          if (firstTokenAt === null) firstTokenAt = Date.now();
-          chunks++; chars+=delta.content.length;
-          onFrame({ type: 'delta', text: delta.content });
-          liveStats();
-        }
-      }
-      if (done) break;
+  // Supervisor throughput may include other requests. Only use this response's timings and deltas.
+  let chunks = 0, chars = 0, lastStats = 0;
+  const marks = [];
+  const liveStats = () => {
+    const now = Date.now();
+    if (!marks.length && firstTokenAt !== null) marks.push({ t: firstTokenAt, tokens: 0 });
+    if (now - lastStats < 400 || now - firstTokenAt < 500) return;
+    lastStats = now;
+    const tokens = chars / Math.max(1, chunks) < 8 ? chunks : Math.ceil(chars / 4);
+    let anchor = marks[0] ?? { t: firstTokenAt, tokens: 0 };
+    for (let i = 0; i < marks.length; i++) {
+      if (now - marks[i].t <= 2500) { anchor = marks[i]; break; }
+      anchor = marks[i];
     }
-  } finally {
-    streaming = false;
-    if (metricsTicker) clearInterval(metricsTicker);
-    stopListening();
-    reader.releaseLock();
-  }
+    const spanMs = now - anchor.t;
+    const deltaTokens = tokens - anchor.tokens;
+    const rate = spanMs >= 350 && deltaTokens > 0 ? deltaTokens * 1000 / spanMs : tokens * 1000 / (now - firstTokenAt);
+    marks.push({ t: now, tokens });
+    while (marks.length > 2 && now - marks[1].t > 2500) marks.shift();
+    onFrame({
+      type: 'stats', elapsedMs: now - started, ttftMs: firstTokenAt - started, tokensOut: tokens,
+      tps: Number(rate.toFixed(1)), source: 'stream',
+      ...(Number.isFinite(timings?.prompt_per_second) ? { promptTps: timings.prompt_per_second } : {}),
+    });
+  };
 
+  const output = chatOutput((type, text) => {
+    if (phase !== type) {
+      if (type === 'reasoning') engine?.beginThinking();
+      else engine?.beginGenerating();
+      phase = type;
+    }
+    firstTokenAt ??= Date.now();
+    chunks++;
+    chars += text.length;
+    onFrame({ type, text });
+    liveStats();
+  }, true);
+  const finishReason = await readCompletion(res.body, signal, parsed => {
+    if (parsed.error) throw new Error(parsed.error.message ?? 'Inference failed.');
+    if (parsed.strata_mcp) {
+      const event = parsed.strata_mcp;
+      if (event.id && event.event === 'result' && event.ok === true) toolResult = true;
+      onFrame({ type: 'native-tool', event });
+    }
+    if (parsed.timings) timings = parsed.timings;
+    const usage = parsed.usage;
+    if (Number.isSafeInteger(usage?.prompt_tokens) && usage.prompt_tokens >= 0) promptTokens = usage.prompt_tokens;
+    if (Number.isSafeInteger(usage?.completion_tokens) && usage.completion_tokens > 0) out = usage.completion_tokens;
+    if (Number.isFinite(usage?.prompt_tokens_details?.cached_tokens)) cachedTokens = usage.prompt_tokens_details.cached_tokens;
+    return output.accept(parsed);
+  });
+  output.finish(toolResult, finishReason === 'length');
   signal?.throwIfAborted();
   const durationMs = Date.now() - started;
-  const decodeMs = firstTokenAt ? Date.now() - firstTokenAt : durationMs;
-  const tps = Number.isFinite(timings?.predicted_per_second)?timings.predicted_per_second:out !== null && decodeMs > 0 ? Number((out / (decodeMs / 1000)).toFixed(1)) : null;
+  const decodeMs = firstTokenAt === null ? 0 : Date.now() - firstTokenAt;
+  const measured = Number.isFinite(timings?.predicted_per_second) && timings.predicted_per_second > 0;
+  const tps = measured ? timings.predicted_per_second : out !== null && decodeMs > 0 ? Number((out / (decodeMs / 1000)).toFixed(1)) : null;
   const usageSource = promptTokens !== null && out !== null ? 'reported' : 'unavailable';
 
   const result = { tokensIn: promptTokens, tokensOut: out, cachedTokens, tps, promptTps:Number.isFinite(timings?.prompt_per_second)?timings.prompt_per_second:null,hitRate:Number.isFinite(timings?.hit_rate)?timings.hit_rate:null,pcieShare:Number.isFinite(timings?.pcie_share)?timings.pcie_share:null,finishReason,durationMs, usageSource, ttftMs: firstTokenAt === null ? null : firstTokenAt - started };
-  onFrame({ type: 'done', ...result, demo: false });
+  onFrame({ type: 'done', ...result, demo: false, ...(tps ? { source: measured ? 'engine' : 'stream' } : {}) });
   return result;
 }
 
@@ -492,6 +432,7 @@ function proposeTools(message, candidates = []) {
 }
 
 async function demoCompletion({ message, modelLabel, onFrame, signal, engine, candidates = [] }) {
+  const requested = Date.now();
   const variety = modelLabel ?? 'the loaded model';
   const promptTokens = estimateTokens(message);
 
@@ -523,15 +464,15 @@ async function demoCompletion({ message, modelLabel, onFrame, signal, engine, ca
     signal?.throwIfAborted();
     onFrame({ type: 'delta', text: chunk });
     emitted += estimateTokens(chunk);
-    if (emitted % 3 === 0) {
+    if (emitted % 3 === 0 && Date.now() - started >= 100) {
       const seconds = Math.max(0.001, (Date.now() - started) / 1000);
-      onFrame({ type: 'stats', tokensOut: emitted, tps: Number((emitted / seconds).toFixed(1)) });
+      onFrame({ type: 'stats', elapsedMs: Date.now() - requested, ttftMs: started - requested, tokensOut: emitted, tps: Number((emitted / seconds).toFixed(1)) });
     }
     await sleep(CHUNK_MS);
   }
 
-  const durationMs = Date.now() - started;
-  const tps = Number((emitted / Math.max(0.001, durationMs / 1000)).toFixed(1));
+  const durationMs = Date.now() - requested;
+  const tps = Number((emitted / Math.max(0.001, (Date.now() - started) / 1000)).toFixed(1));
   signal?.throwIfAborted();
   if (wantsPreviewExamples(message)) onFrame({ type: 'artifacts', artifacts: previewExamples });
   onFrame({ type: 'done', tokensIn: promptTokens, tokensOut: emitted, tps, durationMs, demo: true, usageSource: 'demo' });

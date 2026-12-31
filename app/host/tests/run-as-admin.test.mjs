@@ -11,7 +11,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { CANCELLED, NOT_STARTED, REFUSED, TOOL, innerScript, launcherScript, resultText, runAsAdministrator } from '../server/agent/admin-tool-mcp.mjs';
+import { CANCELLED, NOT_STARTED, REFUSED, TOOL, innerScript, resultText, runAsAdministrator } from '../server/agent/admin-tool-mcp.mjs';
 import { createAgentTools } from '../server/agent/tools-settings.mjs';
 import { buildProfile, ADMIN_TOOL_SCRIPT } from '../server/agent/profile.mjs';
 import { manualDecision, planDecision } from '../server/agent/plugins/strata-gate.mjs';
@@ -34,6 +34,24 @@ test('the setting is off by default, offered on Windows only, and reaches the ag
   assert.equal(make('win32', { runAsAdmin: 'yes' }).profileView().runAsAdminEnabled, false, 'only a real true turns it on');
 });
 
+test('Windows agentShell preference defaults to auto, validates choices, and propagates STRATA_AGENT_SHELL in profile (#12270)', () => {
+  const make = (platform, state = {}) => { let saved = state; return createAgentTools({ read: () => saved, write: v => { saved = v; }, dataDir: mkdtempSync(join(tmpdir(), 'strata-shell-set-')), platform }); };
+  const win = make('win32');
+  assert.deepEqual(win.view().agentShell, { value: 'auto', available: true });
+  assert.equal(win.profileView().agentShell, 'auto');
+  assert.deepEqual(win.update({ agentShell: { value: 'git-bash' } }).agentShell, { value: 'git-bash', available: true });
+  assert.equal(win.profileView().agentShell, 'git-bash');
+  assert.deepEqual(win.update({ agentShell: 'cmd' }).agentShell, { value: 'cmd', available: true });
+  assert.throws(() => win.update({ agentShell: 'pwsh-evil' }), /Choose Automatic/);
+  assert.deepEqual(make('linux', { agentShell: 'cmd' }).view().agentShell, { value: 'cmd', available: false });
+  assert.equal(make('linux', { agentShell: 'cmd' }).profileView().agentShell, 'auto');
+  const pAuto = buildProfile({ local: [], connections: [], tools: { ...base, agentShell: 'auto' } });
+  const pCmd = buildProfile({ local: [], connections: [], tools: { ...base, agentShell: 'cmd' } });
+  assert.equal('STRATA_AGENT_SHELL' in pAuto.env, false);
+  if (process.platform === 'win32') assert.equal(pCmd.env.STRATA_AGENT_SHELL, 'cmd');
+  assert.notEqual(pAuto.toolsSignature, pCmd.toolsSignature);
+});
+
 test('the profile adds the tool server only when the setting is on', () => {
   assert.equal(adminRow(buildProfile({ local: [], connections: [], tools: { ...base, runAsAdminEnabled: false } })), false);
   assert.equal(adminRow(buildProfile({ local: [], connections: [] })), false, 'no settings: no tool');
@@ -50,17 +68,12 @@ test('Manual asks first with the command in the card; Plan refuses; the Windows 
   assert.equal(planDecision({ name: NAME, arguments: {} }).kind, 'deny');
 });
 
-test('the command reaches the elevated PowerShell in a file, never on a command line, and non-terminating errors count as errors', () => {
+test('the command reaches the elevated PowerShell in a file via native ShellExecuteExW("runas"), never on a command line, and non-terminating errors count as errors', () => {
   const inner = innerScript("Set-ItemProperty -Path 'HKLM:\\X' -Name Y -Value 1", 'C:\\t\\output.txt', 'C:\\t\\status.json');
   assert.match(inner, /\$Error\.Clear\(\)/);
   assert.match(inner, /\$failed = \(\$Error\.Count -gt 0\) -or \(\$exit -ne 0\)/, 'an error PowerShell only wrote out still makes it fail');
   assert.ok(inner.includes("Set-ItemProperty -Path 'HKLM:\\X' -Name Y -Value 1"));
   assert.ok(inner.includes("Set-Content -LiteralPath 'C:\\t\\output.txt'"));
-  const launcher = launcherScript("C:\\Users\\o'neil\\AppData\\Local\\Temp\\strata-admin-1\\command.ps1");
-  assert.match(launcher, /-Verb RunAs/);
-  assert.match(launcher, new RegExp(`NativeErrorCode -eq ${CANCELLED}\\) \\{ exit ${CANCELLED} \\}`));
-  assert.ok(launcher.includes("'\"C:\\Users\\o''neil\\AppData\\Local\\Temp\\strata-admin-1\\command.ps1\"'"), 'the path is quoted for PowerShell');
-  assert.ok(!launcher.includes('Set-ItemProperty'));
 });
 
 test('what the model reads: done, errors, No at the prompt, not started, still running', () => {
@@ -74,12 +87,11 @@ test('what the model reads: done, errors, No at the prompt, not started, still r
   assert.match(resultText({ code: 0, output: 'x'.repeat(30000), status: { failed: false, exit: 0 } }).text, /\[cut at 20000 characters\]$/);
 });
 
-test('a call writes the two scripts, asks once, and reads back the result (the launcher replaced)', async () => {
+test('a call writes command.ps1, invokes native elevation once, and reads back the result', async () => {
   const seen = [];
-  const fake = (code, write) => async launcher => {
-    const text = readFileSync(launcher, 'utf8'); seen.push(text);
-    const inner = /'"(.+command\.ps1)"'/.exec(text)[1];
-    const script = readFileSync(inner, 'utf8');
+  const fake = (code, write) => async inner => {
+    const script = readFileSync(inner, 'utf8'); seen.push(inner);
+    assert.ok(inner.endsWith('command.ps1'));
     assert.ok(script.startsWith('\ufeff'), 'a byte-order mark for Windows PowerShell 5.1');
     if (write) {
       const out = /Set-Content -LiteralPath '([^']+output\.txt)'/.exec(script)[1], status = /Set-Content -LiteralPath '([^']+status\.json)'/.exec(script)[1];
@@ -105,7 +117,7 @@ test('No at the Windows prompt adds one line to the reply, in the person\'s lang
   };
   const out = run(`${REFUSED} Do not try again unless the person asks for it.`);
   const line = out.find(f => f.type === 'delta');
-  assert.deepEqual({ own: line.own, key: line.key, text: line.text }, { own: true, key: 'Administrator rights were refused at the Windows prompt.', text: '\n\nAdministrator rights were refused at the Windows prompt.' });
+  assert.deepEqual({ own: line.own, key: line.key, text: line.text }, { own: true, key: 'Administrator rights were refused at the Windows prompt.', text: '\n\nAdministrator rights were refused at the Windows prompt.\n\n' });
   assert.equal(run('Ran as administrator, but the command reported errors (exit code 1).').some(f => f.type === 'delta'), false);
   const en = JSON.parse(readFileSync(new URL('../src/locales/en.json', import.meta.url), 'utf8'));
   assert.ok(Object.values(en).includes(line.key), 'the line has a catalog key, so it is translated');
