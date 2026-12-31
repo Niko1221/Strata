@@ -349,7 +349,7 @@ bool ink_cuda_compact_trunk_supported(int gpu_index);
 std::unique_ptr<InkBackend> make_ep_cuda_backend();
 #endif
 #ifdef INKLING_ENABLE_HIP
-std::unique_ptr<InkBackend> make_hip_backend();
+std::unique_ptr<InkBackend> make_hip_backend(const BackendOpts* opts = nullptr);
 #endif
 #ifdef INKLING_ENABLE_METAL
 std::unique_ptr<InkBackend> make_metal_backend();
@@ -370,7 +370,7 @@ inline std::unique_ptr<InkBackend> make_default_backend(bool force_cpu = false, 
 #elif defined(INKLING_ENABLE_EP_CUDA)
         return make_ep_cuda_backend();
 #elif defined(INKLING_ENABLE_HIP)
-        return make_hip_backend();
+        return make_hip_backend(opts);
 #elif defined(INKLING_ENABLE_METAL)
         return make_metal_backend();
 #elif defined(INKLING_ENABLE_SYCL)

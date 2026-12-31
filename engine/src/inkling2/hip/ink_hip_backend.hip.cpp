@@ -853,6 +853,31 @@ __global__ void __launch_bounds__(256) k_elastic_stage_copy(const ElasticColdEnt
 
 class HipBackend final : public InkBackend {
 public:
+    explicit HipBackend(const BackendOpts* opts = nullptr) {
+        if (opts) {
+            opts_ = *opts;
+            const int req_gpu = !opts_.gpu_ids.empty() ? opts_.gpu_ids[0] : opts_.gpu_index;
+#if defined(_WIN32)
+            // #10676: isolate Windows single-GPU --gpu N before the first HIP call (including --selfcheck without --native).
+            if (opts_.gpus == 1 && opts_.gpu_ids.size() <= 1 && req_gpu > 0) {
+                const char* hvd = std::getenv("HIP_VISIBLE_DEVICES");
+                const char* rvd = std::getenv("ROCR_VISIBLE_DEVICES");
+                if ((!hvd || !*hvd) && (!rvd || !*rvd)) {
+                    const std::string ord = std::to_string(req_gpu);
+                    if (_putenv_s("HIP_VISIBLE_DEVICES", ord.c_str()) == 0) {
+                        opts_.gpu_index = 0;
+                        if (!opts_.gpu_ids.empty()) opts_.gpu_ids[0] = 0;
+                        gpu0_id_ = 0;
+                        std::fprintf(stderr, "[ink-hip] Windows single-GPU --gpu %d: isolating device via HIP_VISIBLE_DEVICES=%d\n",
+                                     req_gpu, req_gpu);
+                        return;
+                    }
+                }
+            }
+#endif
+            gpu0_id_ = std::max(0, req_gpu);
+        }
+    }
     ~HipBackend() override { cleanup(); }
 
     const char* backend_name() const noexcept override { return ep2_active_ ? "hip-ep2" : "hip"; }
@@ -17040,8 +17065,8 @@ private:
 
 }  // namespace
 
-std::unique_ptr<InkBackend> make_hip_backend() {
-    return std::make_unique<HipBackend>();
+std::unique_ptr<InkBackend> make_hip_backend(const BackendOpts* opts) {
+    return std::make_unique<HipBackend>(opts);
 }
 
 }  // namespace ink2

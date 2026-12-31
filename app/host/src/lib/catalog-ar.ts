@@ -22,4 +22,5 @@ import files from '../locales/files-ar.json';
 import hist from '../locales/hist-ar.json';
 import live from '../locales/live-ar.json';
 import words from '../locales/words-ar.json';
-export default { ...base, ...tune, ...tools, ...fix, ...gh, ...ui, ...engine, ...pick, ...df2, ...upd, ...r3, ...pic, ...gui, ...sav, ...net, ...dmg, ...guic, ...fixa, ...gtui, ...files, ...hist, ...live, ...words } as Record<string, string>;
+import addons2 from '../locales/addons2-ar.json';
+export default { ...base, ...tune, ...tools, ...fix, ...gh, ...ui, ...engine, ...pick, ...df2, ...upd, ...r3, ...pic, ...gui, ...sav, ...net, ...dmg, ...guic, ...fixa, ...gtui, ...files, ...hist, ...live, ...words, ...addons2 } as Record<string, string>;
