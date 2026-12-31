@@ -1,6 +1,6 @@
 # Strata standard benchmark: AMD Radeon RX 6900 XT
 
-Protocol `strata-qwen38-thinking-v1-draft.1` (draft), run `20261231T005321Z-6e855bcb`, started 2026-12-31T00:53:21Z. **Status: nonconforming.**
+Protocol `strata-qwen38-thinking-v1-draft.1` (draft), run `20261231T053341Z-494964d5`, started 2026-12-31T05:33:41Z. **Status: nonconforming.**
 
 Written by `strata bench run`. The machine-readable result is [results.json](results.json); every request, its raw usage and timings and the client event offsets are in [outputs.jsonl](outputs.jsonl).
 
@@ -35,9 +35,9 @@ The frozen requests of `bench/prompts/standard-v1` (corpus `e75eff8b9feea04f...`
 
 | Case | Prompt tok/s | Decode tok/s | TTFT s | First answer s | Total s | Capped |
 | --- | --- | --- | --- | --- | --- | --- |
-| short | n/a | 74.4 (74.3-75.5) n=3 | 0.41 (0.25-0.42) n=3 | not measured | 7.2 (7.1-7.3) n=3 | 3/3 |
-| prompt-4k | 2010.6 (1948.9-2035.3) n=3 | 69.8 (68.6-72.5) n=3 | 1.66 (1.63-1.68) n=3 | not measured | 8.9 (8.6-9.0) n=3 | 3/3 |
-| prompt-16k | 1852.7 (1850.7-1855.0) n=3 | 68.8 (67.9-70.6) n=3 | 6.74 (6.73-6.76) n=3 | not measured | 14.0 (13.8-14.1) n=3 | 3/3 |
+| short | n/a | 73.7 (72.2-75.1) n=3 | 0.44 (0.26-0.45) n=3 | not measured | 7.2 (7.2-7.5) n=3 | 3/3 |
+| prompt-4k | 1948.9 (1928.6-1963.1) n=3 | 70.9 (70.1-74.1) n=3 | 1.69 (1.67-1.70) n=3 | not measured | 8.8 (8.4-8.9) n=3 | 3/3 |
+| prompt-16k | 1879.5 (1878.3-1882.6) n=3 | 69.6 (66.6-69.8) n=3 | 6.65 (6.64-6.65) n=3 | not measured | 13.8 (13.8-14.1) n=3 | 3/3 |
 
 Cells are median (min-max) n=samples. Short is a prompt of about 80 tokens: its prompt rate is dominated by the fixed cost of a request, so it is not shown; read prompt speed from prompt-4k and prompt-16k. Capped = requests that reached the 512-token cap, reasoning and answer together. A capped request's total time is the time to the cap, not to an answer, and it has no first-answer time when it was still reasoning.
 
