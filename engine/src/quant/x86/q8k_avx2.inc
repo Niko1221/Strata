@@ -75,8 +75,7 @@ void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy
             __m256i v[4];
             for (int q = 0; q < 4; ++q) {
                 __m256 p = _mm256_mul_ps(vis, _mm256_loadu_ps(x + j + 8 * q));
-// ROCm's clang on Windows defines no __GNUC__ and fuses under -ffp-contract=fast
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__)
                 // Keep multiply rounded before add to match scalar nearest_int(iscale * x) bit-for-bit
                 __asm__("" : "+x"(p));
 #endif
