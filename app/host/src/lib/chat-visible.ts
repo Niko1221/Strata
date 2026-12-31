@@ -50,9 +50,16 @@ export function partitionStageBlocks(
   const indexed: IndexedBlock[] = blocks.map((block, index) => ({ block, index }));
   if (m.streaming) {
     const last = indexed.at(-1)!;
-    return last.block.kind === 'text'
-      ? { stage: indexed.slice(0, -1), answer: [last] }
-      : { stage: indexed, answer: [] };
+    if (last.block.kind === 'text') return { stage: indexed.slice(0, -1), answer: [last] };
+    // Avoid even a single-frame disappearance if finishTurn() emits a closed files-only sweep group
+    // right before the final `done` frame clears `streaming` (#12823).
+    if (last.block.kind === 'group' && last.block.closed && !last.block.line && last.block.files.length > 0 && indexed.length >= 2) {
+      const prev = indexed.at(-2)!;
+      if (prev.block.kind === 'text' && modelTextIn(prev.block.text, m.appLines).length > 0) {
+        return { stage: [...indexed.slice(0, -2), last], answer: [prev] };
+      }
+    }
+    return { stage: indexed, answer: [] };
   }
   let realIdx = -1;
   for (let i = blocks.length - 1; i >= 0; i--) {
