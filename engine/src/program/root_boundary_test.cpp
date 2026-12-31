@@ -111,6 +111,30 @@ int main() {
         ++checks;
         ok &= !seen.split(b, 4400, false);
     }
+    {
+        strata::program::SeenPrefixes seen;
+        const auto a = prompt(12000, {{0, sys}, {11856, user}, {11990, asst}});
+        auto b = a;
+        b[11900] += 1;  // a different question
+        auto other = a;
+        other[100] += 1;
+        auto check = [&](const auto& ids, int64_t start, bool resumed, int64_t expected) {
+            ++checks;
+            const auto at = strata::program::short_streamed_root(seen, ids, 11856, start, resumed);
+            if (at != expected) std::printf("short root: expected %lld, got %lld\n",
+                                             (long long) expected, (long long) at);
+            ok &= at == expected;
+        };
+        check(a, 0, false, -1);
+        check(a, 4096, true, -1);
+        check(other, 0, false, -1);
+        check(b, 0, false, 11856);
+        check(b, 4096, true, 11856);
+        check(b, 11856, false, -1);
+        check(a, 0, false, 11856);
+        check(other, 1200, false, -1);
+        check(other, 11900, true, -1);
+    }
     if (!ok) return 1;
     std::printf("root_boundary_test OK (%d checks)\n", checks);
 }
