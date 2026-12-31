@@ -317,6 +317,15 @@ inline CompiledEngine compile_engine(const EngineSpec& spec) {
         return qwen4_detail::fail_engine(BuildError::backend_mismatch, "provider contract is inconsistent");
     }
     const backends::ProviderContract& provider = *spec.provider;
+    // Consistency checks the declaration itself. Even a plain Q4 pack needs
+    // every operation in the Qwen4 graph, independently of NVFP4 support.
+    if (spec.model.id == models::FamilyId::qwen4_moe) {
+        using Op = backends::OperationKind;
+        for (const auto op : {Op::moe, Op::projection, Op::recurrence, Op::attention, Op::lm_head, Op::norms_rope}) {
+            if (!provider.supports(op))
+                return qwen4_detail::fail_engine(BuildError::backend_mismatch, "provider lacks a required Qwen4 operation");
+        }
+    }
 
     const FrozenSettings frozen = qwen4_detail::parse_frozen_settings(spec.settings);
 
