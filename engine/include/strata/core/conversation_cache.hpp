@@ -964,13 +964,15 @@ public:
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         bool had_sup = false;
         uint32_t sup_hits = 0;
+        drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
+                             &had_sup, &sup_hits
 #ifdef STRATA_WITH_LOOP
-        drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
-                             &had_sup, &sup_hits, image.loop_key, image.cache_salt);
-#else
-        drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
-                             &had_sup, &sup_hits, image.cache_salt);
+                             , image.loop_key
 #endif
+#if defined(STRATA_Q4_LITE)
+                             , nullptr
+#endif
+                             , image.cache_salt);
 #ifdef STRATA_Q4_LITE
         // (a side request's conversation evicts only what make_room_aside allows; every other conversation follows the usual order)
         if (!(image.aside ? make_room_aside(n, image.live.ids.size()) : make_room(n, held))) return false;
@@ -1013,13 +1015,15 @@ public:
         }
         bool had_sup = false;
         uint32_t sup_hits = 0;
+        drop_superseded_impl(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr,
+                             &had_sup, &sup_hits
 #ifdef STRATA_WITH_LOOP
-        drop_superseded_impl(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr,
-                             &had_sup, &sup_hits, staged.loop_key, staged.cache_salt);
-#else
-        drop_superseded_impl(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr,
-                             &had_sup, &sup_hits, staged.cache_salt);
+                             , staged.loop_key
 #endif
+#if defined(STRATA_Q4_LITE)
+                             , nullptr
+#endif
+                             , staged.cache_salt);
         if (gdsf_) stamp_gdsf(staged, had_sup, sup_hits);
         entries_.back() = std::move(staged);
         ++next_serial_;
@@ -1328,12 +1332,12 @@ public:
     ~SupersededCopies() { for (auto& c : copies_) try { cache_.restore(std::move(c)); } catch (...) {} }
     void take(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
               const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, std::vector<size_t>* tokens = nullptr,
-              uint64_t loop_key = 0) {
+              uint64_t loop_key = 0, const std::string& cache_salt = {}) {
 #ifdef STRATA_WITH_LOOP
-        (void) cache_.drop_superseded(ids, images, checkpoints, cvec, tokens, loop_key, &copies_);
+        (void) cache_.drop_superseded(ids, images, checkpoints, cvec, tokens, loop_key, &copies_, cache_salt);
 #else
         (void) loop_key;
-        (void) cache_.drop_superseded(ids, images, checkpoints, cvec, tokens, &copies_);
+        (void) cache_.drop_superseded(ids, images, checkpoints, cvec, tokens, &copies_, cache_salt);
 #endif
     }
     std::optional<uint64_t> without(std::optional<uint64_t> available) const {

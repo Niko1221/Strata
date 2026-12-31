@@ -22886,9 +22886,9 @@ int main(int argc, char** argv) {
                                  src.ids.size(), src.checks.size(), conversations.size(),
                                  conversations.debug_supersede(src.ids, src.imgs, src.checks, src.cvec).c_str());
 #ifdef STRATA_WITH_LOOP
-                older.take(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key);
+                older.take(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key, src.cache_salt);
 #else
-                older.take(src.ids, src.imgs, src.checks, src.cvec, &gone);
+                older.take(src.ids, src.imgs, src.checks, src.cvec, &gone, 0, src.cache_salt);
 #endif
                 // With an SSD tier the copies in RAM wait until the new snapshot is safe (without one they go now)
                 if (!spill_direct) drop_older(older.release());
@@ -22901,9 +22901,9 @@ int main(int argc, char** argv) {
                                  conversations.debug_supersede(src.ids, src.imgs, src.checks, src.cvec).c_str());
                 std::vector<size_t> gone;
 #ifdef STRATA_WITH_LOOP
-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key);
+                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key, src.cache_salt);
 #else
-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone);
+                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.cache_salt);
 #endif
                 if (dropped)
                     std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
