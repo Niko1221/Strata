@@ -207,6 +207,51 @@ void test_dflash_rollback_and_swa_ring_policy() {
               "Task C must still hit 18,000 via retained base SWA checkpoint");
     }
 
+    // Stale rollback invalidation & seam trimming (no dead-branch SWA rows may ever be restored):
+    {
+        SwaCheckpointRange ck{16398, 16398 - (kTargetSw + 1024)}; // [13326..16398)
+        CHECK(ck.trim_to(15800, kTargetSw), "seam trim inside slack stays valid");
+        CHECK(ck.anchor_pos == 15800 && ck.covers(15800, kTargetSw), "trimmed anchor still covers 15800");
+        CHECK(!ck.covers(16000, kTargetSw), "overwritten tail > 15800 must not be covered");
+        CHECK(!ck.trim_to(14502, kTargetSw) && !ck.valid(),
+              "rollback past slack must invalidate stale checkpoint");
+        CHECK(!ck.covers(14502, kTargetSw), "invalidated checkpoint must not cover anything");
+    }
+
+    // Growing-depth promotion (16k -> 24k -> 24k+5.5k wrap -> 24k) and short-warmup slot0 fill:
+    {
+        SwaCheckpointRange slot0{}, slot1{};
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 500, kTargetSw) == SwaCheckpointSaveSlot::None,
+              "short warmup < sw_win saves nothing");
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 16000, kTargetSw) == SwaCheckpointSaveSlot::Slot0,
+              "first >= sw_win turn must fill empty slot0 even with cached > 0");
+        slot0 = SwaCheckpointRange{16000, 16000 - (kTargetSw + 1024)};
+
+        CHECK(!should_promote_swa_checkpoint(slot0, slot1, 16000, kTargetSw), "no promotion at 16k");
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 24000, kTargetSw) == SwaCheckpointSaveSlot::Slot1,
+              "24k saves into slot1");
+        slot1 = SwaCheckpointRange{24000, 24000 - (kTargetSw + 1024)};
+
+        CHECK(should_promote_swa_checkpoint(slot0, slot1, 24000, kTargetSw),
+              "branching from 24k must promote slot1 -> slot0");
+        slot0 = slot1;
+        slot1 = {};
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 29500, kTargetSw) == SwaCheckpointSaveSlot::Slot1,
+              "sibling 1 end saves into slot1");
+        slot1 = SwaCheckpointRange{29500, 29500 - (kTargetSw + 1024)};
+
+        CHECK(slot0.covers(24000, kTargetSw), "sibling 2 must hit promoted 24k anchor in slot0");
+        CHECK(!slot1.trim_to(24000, kTargetSw) && !slot1.valid(),
+              "trim(24000) must clear overwritten 29.5k slot1");
+
+        CHECK(!slot0.covers(24006, kTargetSw), "exact covers() stays strict for raw > anchor_pos");
+        CHECK(slot0.best_match(24006, kTargetSw) == 24000,
+              "best_match must clamp raw > anchor_pos to anchor_pos (24000)");
+        SwaCheckpointRange trimmed = slot0;
+        CHECK(trimmed.trim_to(23500, kTargetSw) && trimmed.best_match(24006, kTargetSw) == 23500,
+              "trimmed checkpoint best_match must stop at trimmed anchor_pos");
+    }
+
     // Continuation validation checks
     CHECK(validate_explicit_continuation(100, 120, 1000, true, 100, 2048, 4096, 0) != nullptr,
           "corrupted KV must reject pos0 > 0");
