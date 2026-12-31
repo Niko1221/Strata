@@ -440,6 +440,8 @@ class TestInklingDialect(unittest.TestCase):
         one = ["--native", "m.strata", "--draft", "dspark"]
         self.assertEqual(inkling_kind.drafting_info(one, {"drafter": "dspark", "drafting": "dspark", "backend": "cuda"}),
                          {"drafting": "dflash2", "drafting_note": ""})
+        self.assertEqual(inkling_kind.drafting_info(one, {"drafter": "dflash2", "drafting": "dflash2", "backend": "cuda"}),
+                         {"drafting": "dflash2", "drafting_note": ""})
         self.assertEqual(inkling_kind.drafting_info(one, {"drafter": "none", "drafting": "off"}),
                          {"drafting": "off", "drafting_note": inkling_kind.DRAFTING_NO_DRAFTER_NOTE})
         self.assertEqual(inkling_kind.drafting_info(one, {"drafter": "dspark", "drafting": "off", "backend": "cuda"}),
@@ -447,6 +449,23 @@ class TestInklingDialect(unittest.TestCase):
         # asked off and off: no note
         self.assertEqual(inkling_kind.drafting_info(split[:-2] + ["--draft", "off"], {"drafter": "dspark", "drafting": "off"}),
                          {"drafting": "off", "drafting_note": ""})
+
+    def test_inkling_sampled_requests_get_random_seed_7497(self):
+        from serve.server import StrataEngine
+        # Greedy (temperature=0 or absent) emits no seed unless explicitly requested
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({"temperature": 0}, inkling=True))
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({}, inkling=True))
+        # Explicit seed is preserved verbatim
+        self.assertIn("seed=42", StrataEngine.sampling_keys({"temperature": 1.0, "seed": 42}, inkling=True))
+        # Sampled (temperature > 0) without a positive seed gets a fresh random positive seed
+        seeds = set()
+        for _ in range(4):
+            k = StrataEngine.sampling_keys({"temperature": 1.0}, inkling=True)
+            m = [p.split("=", 1)[1] for p in k.split() if p.startswith("seed=")]
+            self.assertEqual(len(m), 1, k)
+            self.assertGreater(int(m[0]), 0)
+            seeds.add(int(m[0]))
+        self.assertGreater(len(seeds), 1)
 
     def test_finish_prompt_skips_hidden_thinking_for_plain_and_tool_turns_6612_6627(self):
         base_prompt = (

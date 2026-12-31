@@ -2504,6 +2504,13 @@ class SharedPrefix(unittest.TestCase):
             req = {}
             svc.prepare(self.MSGS, None, {}, 16, req=req)
             self.assertNotIn("strata_prefix", req)
+        # INK-18 step 3: unset STRATA_INKLING_SHARED_PREFIX defaults ON when engine advertises shared_prefix=1
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_INKLING_SHARED_PREFIX", None)
+            req_default = {}
+            svc.prepare(self.MSGS, None, {}, 16, req=req_default)
+            self.assertIn("strata_prefix", req_default)
+            self.assertGreater(req_default["strata_prefix"]["tokens"], 0)
         with mock.patch.dict(os.environ, {"STRATA_INKLING_SHARED_PREFIX": "1"}):
             req = {}
             first, _, _ = svc.prepare(self.MSGS, None, {}, 16, req=req)

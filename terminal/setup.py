@@ -12151,8 +12151,24 @@ def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool) -> list:
                                *toolkit_root_defs(nvcc)])
 
 
+def shape_engine_hip_archs(gpu: dict) -> list[str]:
+    """AMD gfx architectures for local `--build` of shape engines (#9064, INK-24): mirrors the main engine's
+    HIP target list so an RX 9070 XT (gfx1201) is not compiled for CMake's default gfx1100."""
+    from strata_control import vision_reader as VR
+    out: list[str] = []
+    raw = list(gpu.get("archs") or ([gpu["arch"]] if gpu.get("arch") else []))
+    for c in gpus():
+        if isinstance(c, dict) and c.get("arch"):
+            raw.append(c["arch"])
+    for item in raw:
+        gfx = VR.gfx_of(item)
+        if gfx and gfx not in out:
+            out.append(gfx)
+    return out
+
+
 def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
-    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
+    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`, `ling32` -> `strata-ling32`) locally from `engine/` when `--build` is passed (#6588, #9064).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
     if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
@@ -12171,21 +12187,31 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     cfg_cmd = [cmake, "-S", str(src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
     if ninja:
         cfg_cmd += ["-G", "Ninja"]
+    hip_archs = shape_engine_hip_archs(gpu) if hip else []
+    hip_arch_defs = [f"-DCMAKE_HIP_ARCHITECTURES={';'.join(hip_archs)}"] if hip_archs else []
+    built_archs: list = list(hip_archs) if hip else ([] if sys.platform == "darwin" else [str(x) for x in local_build_archs(gpu.get("archs", [gpu["arch"]]), gpus())])
     if shape == shape_engine.HY4_SHAPE:
-        cfg_cmd += ["-DSTRATA_BUILD_HY4=ON", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
-            cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
+            cfg_cmd += ["-DSTRATA_BUILD_HY4=ON", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF",
+                        "-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", *hip_arch_defs]
         else:
-            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
+            # INK-24 step 4: on CUDA, STRATA_BUILD_HY4_FLASH=ON with STRATA_BUILD_HY4=OFF builds the released `strata-hy4` binary.
+            cfg_cmd += ["-DSTRATA_BUILD_HY4_FLASH=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF",
+                        "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
         target = "strata-hy4"
     elif shape == shape_engine.LING32_SHAPE:
         cfg_cmd += ["-DSTRATA_BUILD_LING32=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
-        cfg_cmd += ["-DLING32_CUDA=ON", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF"]       # NVIDIA only for now (P4 brings the other backends)
+        if hip:
+            cfg_cmd += ["-DLING32_HIP=ON", "-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", *hip_arch_defs]
+            if hip_archs:
+                cfg_cmd += [f"-DLING32_HIP_ARCH={';'.join(hip_archs)}"]
+        else:
+            cfg_cmd += ["-DLING32_CUDA=ON", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
         target = "strata-ling32"
     else:
         cfg_cmd += ["-DSTRATA_BUILD_INKLING=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
-            cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
+            cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", *hip_arch_defs]
         elif sys.platform == "darwin":
             cfg_cmd += ["-DSTRATA_ENABLE_METAL=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
         else:
@@ -12208,7 +12234,8 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     if not WIN:
         dst.chmod(dst.stat().st_mode | 0o755)
     meta = {"version": "local", "backend": "hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"),
-            "source": "local", "shape": shape, "entrypoint": exe_name}
+            "source": "local", "shape": shape, "entrypoint": exe_name,
+            **({"archs": built_archs} if built_archs else {})}
     (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     ok(f"built {target} locally: {dst}")
     return out_dir

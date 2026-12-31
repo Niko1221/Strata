@@ -2347,8 +2347,12 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed == -1:        # standard convention: -1 asks for a fresh seed
             seed = time.time_ns() & 0x7fffffffffffffff or 1
-        if isinstance(seed, int) and seed > 0:
+        if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
             keys += f" seed={seed}"
+        elif inkling and isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) > 0.0 and (
+                seed is None or (isinstance(seed, int) and not isinstance(seed, bool) and seed <= 0)):
+            # #7497: sampled Inkling requests without an explicit seed get a fresh random seed (matching NemoChonk).
+            keys += f" seed={secrets.randbelow(0x7fffffff - 1) + 1}"
         if hy4 or inkling:
             # Hy4-Flash & Inkling-2-Mini: strip Flash-Next-only keys; pass image=<path> keys cleanly
             for p in sampling.get("strata_hy4_images") or []:
@@ -3516,6 +3520,11 @@ class StrataEngine:
                             reused0 = (self.last or {}).get("reused")
                         carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                                                             # the held prefix: prompt_read 1) and BDONE replace them
+                        if getattr(self, "inkling_engine", False) and self.batch and solo_leg is not None:
+                            # #8524: slot 0 holds the solo leg's prompt + fed tokens; record them before pick_slot()
+                            # so the promoted request stays in slot 0 instead of picking an idle slot and re-prefilling.
+                            self.slot_held[0] = (list(ids) + out[:-1]) if out else list(prompt)
+                            self.slot_used[0] = time.time()
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                 if c is not None:
                     # masked and not alone: the batch windows never answer an MQ (the engine waits on stdin, the
@@ -9121,10 +9130,10 @@ class Service:
                 except ValueError:
                     pass
 
-            def picture(data, _cap=ink_cap if self.inkling else 0):     # #7043: the CPU picture reader gets a bounded picture
+            def picture(data, _cap=ink_cap if self.inkling else 0, _cpu=ink_cpu):
                 data = muse_kind.normalize_image(data) if getattr(self, "muse", False) else Vision.normalize(data)
                 if _cap:
-                    data, note = inkling_kind.cap_picture(data, _cap)
+                    data, note = inkling_kind.cap_picture(data, _cap, cpu=_cpu)
                     if note:
                         print(f"[strata] {note}", flush=True)
                 if self.inkling:
@@ -9279,7 +9288,7 @@ class Service:
         auto_prefix = False
         inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
         if (req is not None and "strata_prefix" not in req and self.inkling and not had_images and
-                os.environ.get("STRATA_INKLING_SHARED_PREFIX") == "1" and inkling_shared_ok):
+                os.environ.get("STRATA_INKLING_SHARED_PREFIX") != "0" and inkling_shared_ok):
             # Pin only leading instructions; never include conversation-specific user text.
             count = 0
             for message in messages:
