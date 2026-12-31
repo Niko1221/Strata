@@ -106,8 +106,8 @@ constexpr Trit5Table kT5{};
 #if defined(STRATA_SK_NEON_DOTPROD)
 #if defined(__ARM_FEATURE_DOTPROD) || !(defined(__GNUC__) || defined(__clang__))
 #define STRATA_SK_DP_TARGET
-#elif !defined(__clang__) && __GNUC__ < 12
-// GCC 11 (Ubuntu 22.04, JetPack 6): target("+dotprod") does not let arm_neon.h's always_inline vdotq_s32 inline ("target specific option
+#elif !defined(__clang__) && __GNUC__ <= 12
+// GCC 11 and 12: target("+dotprod") does not let arm_neon.h's always_inline vdotq_s32 inline ("target specific option
 // mismatch"); the full spelling does, and still only for these two functions (the run-time check below stays the gate).
 #define STRATA_SK_DP_TARGET __attribute__((target("arch=armv8.2-a+dotprod")))
 #else
