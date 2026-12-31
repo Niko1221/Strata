@@ -346,5 +346,7 @@
   "guic160": "¿Mover {0} chats a la papelera?",
   "guic161": "¿Eliminar {0} chats permanentemente?",
   "guic162": "Puedes restaurar estos chats durante siete días. Los archivos originales permanecen en tu equipo.",
-  "guic163": "Error al cargar el modelo"
+  "guic163": "Error al cargar el modelo",
+  "guic164": "Copiar clave de API",
+  "guic165": "No se ha establecido ninguna clave de API."
 }

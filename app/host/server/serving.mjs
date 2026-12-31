@@ -96,6 +96,15 @@ export function patch(body) {
   return state();
 }
 
+export function readApiKey() {
+  const key = getStore().serving?.apiKey;
+  return typeof key === 'string' && key.trim() ? key.trim() : null;
+}
+
+export function isLoopbackAddress(remoteAddress) {
+  return LOOPBACK.test(String(remoteAddress ?? ''));
+}
+
 export function authorized(req) {
   const key = getStore().serving?.apiKey;
   if (!key) return true;

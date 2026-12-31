@@ -346,5 +346,7 @@
   "guic160": "Mover {0} chats para a Lixeira?",
   "guic161": "Excluir {0} chats permanentemente?",
   "guic162": "Você pode restaurar estes chats por sete dias. Os arquivos originais continuam no seu computador.",
-  "guic163": "Falha ao carregar o modelo"
+  "guic163": "Falha ao carregar o modelo",
+  "guic164": "Copiar chave de API",
+  "guic165": "Nenhuma chave de API está definida."
 }

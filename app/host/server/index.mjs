@@ -2418,6 +2418,15 @@ async function api(req, res, path, method, url) {
   }
   if (is('GET', '/api/serving')) return send(serving.state());
   if (is('PATCH', '/api/serving')) return send(serving.patch(await readBody(req)));
+  // #12197: Return the saved API key ONLY on explicit loopback click (never in GET /api/serving or /api/state).
+  if (is('POST', '/api/serving/key')) {
+    if (!serving.isLoopbackAddress(req.socket?.remoteAddress) || serving.foreignOrigin(req.headers?.origin)) {
+      return error(res, 403, 'API key copy is only available from this computer.');
+    }
+    const apiKey = serving.readApiKey();
+    if (!apiKey) return error(res, 404, 'No API key is set.');
+    return send({ apiKey });
+  }
   const cancelMatch = /^\/api\/serving\/requests\/([^/]+)\/cancel$/.exec(path);
   if (cancelMatch && method === 'POST') return send(serving.cancel(cancelMatch[1]));
 
