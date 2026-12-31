@@ -1211,7 +1211,10 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
     else launch_s1(std::integral_constant<int, 0>{});
 #endif
 
-    const dim3 grid_s2(32u, (unsigned) T);
+    // STRATA_VHEAD_STAGE2_WIDE=1 (opt-in): a narrow window gives each token more blocks (512 a launch), so the tiles that survive
+    // stage 1 wait behind fewer others in their warp.  The same exact rows and the same maximum: the ids do not change.
+    static const bool s2_wide = [] { const char* e = std::getenv("STRATA_VHEAD_STAGE2_WIDE"); return e != nullptr && e[0] == '1'; }();
+    const dim3 grid_s2(s2_wide ? (unsigned) std::max(32, 512 / T) : 32u, (unsigned) T);
     if (h->type == kTypeQ6_K) {
         vhead_eval_seed_kernel<kTypeQ6_K><<<(unsigned) T, 32, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->d_seed_best, h->d_max_lo, h->d_best);
