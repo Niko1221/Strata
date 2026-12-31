@@ -131,7 +131,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/hc_read.cu
       src/kernels/cuda/expert_wide.cu)
   endif()
-  if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_ENABLE_CUDA)
+  # the 2-GPU tensor-parallel files are NVIDIA code, and every caller leaves them out on gfx906 (STRATA_HIP_GFX906)
+  if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/tp2_comm.cu)
   endif()
   if(STRATA_ENABLE_HIP)
@@ -595,7 +596,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # v100/gdn-chunk: the chunked Volta GDN prompt recurrence.  The dispatch (src/prefill/kernels.cu) is
     # Volta-only (cc 7.0) and gated on STRATA_EXPERIMENTAL_SM60; the path itself stays opt-in (STRATA_GDN_CHUNK).
     target_sources(strata_prefill PRIVATE src/prefill/gdn_chunk.cu)
-    if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_HIP_GFX906)
       target_sources(strata_prefill PRIVATE src/prefill/tp2_prefill_q4.cu)
     endif()
   endif()
