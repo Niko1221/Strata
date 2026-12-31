@@ -9736,6 +9736,15 @@ class Service:
                     i for i, ty in enumerate(types)
                     if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
                 }
+        muse_special_ids = None
+        if self.muse and hasattr(parser, "feed_token"):
+            types = getattr(self.tok, "token_types", None)
+            toks = getattr(self.tok, "tokens", None)
+            if types and toks:
+                muse_special_ids = {
+                    i for i, ty in enumerate(types)
+                    if ty == 3 and i < len(toks) and toks[i] in muse_dialect.ALL_CHANNEL_TAGS
+                }
         think_end_special_id = None
         if self.family == "qwen4" and hasattr(parser, "feed_token") and getattr(self, "think_end", None):
             try:
@@ -9747,6 +9756,28 @@ class Service:
                         parser.strict_think_end = True
             except Exception:                           # noqa: BLE001
                 think_end_special_id = None
+
+        def _feed_token(tid: int, piece: str):
+            """Feed decoded token piece, splitting off any flushed broken-UTF-8 prefix before a real special control token."""
+            if inkling_special_ids is not None:
+                is_sp = tid in inkling_special_ids
+                if is_sp:
+                    tok_text = self.tok.tokens[tid]
+                    if piece != tok_text and piece.endswith(tok_text):
+                        return (parser.feed_token(piece[:-len(tok_text)], is_special=False)
+                                + parser.feed_token(tok_text, is_special=True))
+                return parser.feed_token(piece, is_special=is_sp)
+            if muse_special_ids is not None:
+                is_sp = tid in muse_special_ids
+                if is_sp:
+                    tok_text = self.tok.tokens[tid]
+                    if piece != tok_text and piece.endswith(tok_text):
+                        return (parser.feed_token(piece[:-len(tok_text)], is_special=False)
+                                + parser.feed_token(tok_text, is_special=True))
+                return parser.feed_token(piece, is_special=is_sp)
+            if think_end_special_id is not None:
+                return parser.feed_token(piece, is_special=(tid == think_end_special_id))
+            return parser.feed(piece)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -10043,12 +10074,7 @@ class Service:
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
                                 ltail = (ltail + piece)[-16:]
-                                if inkling_special_ids is not None:
-                                    evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
-                                elif think_end_special_id is not None:
-                                    evs = cut(parser.feed_token(piece, is_special=(t == think_end_special_id)))
-                                else:
-                                    evs = cut(parser.feed(piece))
+                                evs = cut(_feed_token(t, piece))
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
@@ -10271,7 +10297,7 @@ class Service:
                                     n += 1
                                     raw_ids.append(t)
                                     thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                    evs = cut(parser.feed(detok.push(t)))
+                                    evs = cut(_feed_token(t, detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
@@ -10324,7 +10350,7 @@ class Service:
                                         n += 1
                                         raw_ids.append(t)
                                         thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                        evs = cut(parser.feed(detok.push(t)))
+                                        evs = cut(_feed_token(t, detok.push(t)))
                                         self._note(n, evs, st, rate)
                                         for ev in evs:
                                             yield "event", ev
@@ -10432,7 +10458,7 @@ class Service:
                                     n += 1
                                     raw_ids.append(t)
                                     thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                    evs = cut(parser.feed(detok.push(t)))
+                                    evs = cut(_feed_token(t, detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
@@ -10500,7 +10526,7 @@ class Service:
                                 n += 1
                                 raw_ids.append(t)
                                 thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                evs = cut(parser.feed(detok.push(t)))
+                                evs = cut(_feed_token(t, detok.push(t)))
                                 self._note(n, evs, st, rate)
                                 for ev in evs:
                                     yield "event", ev
@@ -10758,6 +10784,9 @@ class Service:
                 # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
                 # never ran for it, and a cut by max tokens would only meet the same cap again.
                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
+            if "unread_tool_markup" not in done and getattr(parser, "unread_tool_channel_chars", 0):
+                # #11721 (GL-02): a declared tool's channel ended with text that was not a valid call.
+                done["unread_tool_markup"] = {"reason": "tool_channel_text", "chars": int(parser.unread_tool_channel_chars)}
         yield "done", done
 
 
@@ -10861,15 +10890,17 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             break
         messages.append({"role": "assistant", "content": "".join(text).strip(),
                          **({"reasoning_content": "".join(reasoning).strip()} if reasoning else {}),
-                         "tool_calls": [{"function": {"name": c.name, "arguments": c.arguments}} for c in calls]})
-        messages += [{"role": "tool", "content": r} for r in results]
+                         "tool_calls": [{"id": c.id, "type": "function",
+                                         "function": {"name": c.name, "arguments": c.arguments}} for c in calls]})
+        messages += [{"role": "tool", "tool_call_id": c.id, "name": c.name, "content": r}
+                     for c, r in zip(calls, results)]
         if rounds >= max_rounds:
             finalizing = True
             # #9426 / #8649 (ALL-59): keep `tools` in the prompt so KV prefix cache stays intact, disable tool parsing
             # (parse_tools=False + opener logit_bias ban on the finalizing pass), and append the limit note AFTER the
             # last tool result (as a tool note, never at the start of the prompt where it busts the prefix cache or
-            # violates system-at-beginning template rules).
-            messages.append({"role": "tool", "content":
+            # violates system-at-beginning template rules). Include `name` so Muse-Glimmer's template accepts it (#11891).
+            messages.append({"role": "tool", "name": "strata_mcp", "content":
                 f"The tool-use limit of {max_rounds} rounds has been reached. No tools are available for this final "
                 "reply. Answer the user's original request in their language using the results already obtained. "
                 "Explain any gaps in the available evidence. Do not request or emit further tool calls."})
