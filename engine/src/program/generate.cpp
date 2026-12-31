@@ -6454,6 +6454,20 @@ int main(int argc, char** argv) {
         o.pcie_frac < 0.0 && !g_deterministic && ::strata::program::RuntimeConfig::value("STRATA_RDNA23_KEEP_PCIE") == nullptr) {
         o.pcie_frac = 0.0;
     }
+#if defined(STRATA_Q4_LITE)
+    // With no PCIe share the card can plan the hits of its own experts, and a window no longer waits for the
+    // host's plan (STRATA_VERIFY_DEVICE_HITS). Measured on the RX 7900 XT with one chat; the other cards, --batch,
+    // several GPUs and STRATA_RDNA23_EXACT keep 0. A value the user set stays.
+    if (o.pcie_frac == 0.0 && !g_deterministic && o.batch <= 1 && o.layer_split.empty() && !peer_on(o) && !rdna23_user_env.verify_device_hits &&
+        !strata::core::rdna23_exact() && strata::core::rdna23_enabled() &&
+        strata::core::rdna23_device_card(primary_device) == strata::core::Rdna23Card::Rx7900Xt) {
+#if defined(_WIN32)
+        _putenv_s("STRATA_VERIFY_DEVICE_HITS", "1");
+#else
+        setenv("STRATA_VERIFY_DEVICE_HITS", "1", 1);
+#endif
+    }
+#endif
 #endif
     const bool pcie_given = o.pcie_frac >= 0.0;
 #ifdef STRATA_Q4_TP2
