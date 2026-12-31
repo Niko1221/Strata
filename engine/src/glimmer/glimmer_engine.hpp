@@ -64,6 +64,11 @@ enum class VisionDeviceMode {
     Gpu = 2
 };
 
+struct GlimmerControlVector {
+    std::string path;
+    float scale = 1.0f;
+};
+
 // More than two cards, --layer-split and request lanes are in glimmer_engine.cu only; the HIP, SYCL and Metal engines share
 // this header and glimmer_main.cpp.
 #if defined(STRATA_GLIMMER_HIP) || defined(STRATA_GLIMMER_SYCL) || defined(STRATA_GLIMMER_METAL)
@@ -112,6 +117,11 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+    std::vector<GlimmerControlVector> control_vectors; // Opt-in runtime control vectors (standard controlvector GGUF)
+    int control_vector_first = 0;           // 0 = default first layer 1
+    int control_vector_last = 0;            // 0 = default last layer
+    int control_vector_single = -1;         // --cvec-dir single:L source layer; -1 = per-layer
+    int cvec_mode = 1;                      // 0 = project, 1 = add (default)
     int slot_cache_mib = 0;                 // Host-RAM conversation slot KV cache budget in MiB (0 = off; #11341/#11286)
     int tp_mode = -1;                       // Dual-GPU mode: -1 = auto, 0 = layer-split, 1 = 2-GPU tensor parallel
     double vram_gib_cap = 0.0;              // Optional VRAM cap (--vram-gib N, 0 = disabled, else >= 4.0)
