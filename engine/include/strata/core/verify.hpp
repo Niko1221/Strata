@@ -139,13 +139,15 @@ public:
     /// TP=2 (q4_lite CUDA): configure this Verifier as Rank 0 or Rank 1 sharing `comm`.
     /// Must be called before init(). On Rank 0, `peer_ver` and `peer_worker` drive Rank 1 concurrently.
     void set_tp2(int rank, Tp2Comm* comm, Verifier* peer_ver, Tp2Worker* peer_worker,
-                 bool all_combined_resident, const int32_t* combined_d_res = nullptr) {
+                 bool all_combined_resident, const int32_t* combined_d_res = nullptr,
+                 const int32_t* combined_h_res = nullptr) {
         tp2_rank_ = rank;
         tp2_comm_ = comm;
         tp2_peer_ = peer_ver;
         tp2_worker_ = peer_worker;
         tp2_all_combined_ = all_combined_resident;
         tp2_combined_d_res_ = combined_d_res;
+        tp2_combined_h_res_ = combined_h_res;
     }
     bool tp2_on() const { return (tp2_rank_ == 0 || tp2_rank_ == 1) && tp2_comm_ != nullptr; }
     bool tp2_prepare_capture(int T, int64_t pos0, std::string& err,
@@ -1155,6 +1157,7 @@ private:
     Tp2Worker* tp2_worker_ = nullptr;
     bool tp2_all_combined_ = false;
     const int32_t* tp2_combined_d_res_ = nullptr;
+    const int32_t* tp2_combined_h_res_ = nullptr;
 #endif
 
     // device

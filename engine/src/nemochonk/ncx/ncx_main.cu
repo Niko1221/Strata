@@ -10758,7 +10758,7 @@ static int ncx_main_impl(int argc, char** argv) {
     bool use_tp2 = false;
 #if !defined(STRATA_USE_HIP)
     {
-        const bool cmd_tp_ok = (cmd == "serve" || cmd == "bench" || cmd == "spec2" || cmd == "spec" || cmd == "run" || cmd == "golden" || cmd == "longctx" || cmd == "ident2");
+        const bool cmd_tp_ok = (cmd == "serve" || cmd == "bench" || cmd == "spec2" || cmd == "spec" || cmd == "run" || cmd == "gen" || cmd == "golden" || cmd == "longctx" || cmd == "ident2");
         const bool env_tp_off = std::getenv("NCX_TP_AUTO") && std::atoi(std::getenv("NCX_TP_AUTO")) == 0;
         const bool user_wants_multi = (tp_arg == 2) || (tp_explicit && tp_arg == -1) || (gpus_arg == 2);
         const bool peer_or_split_explicit = (peer_dev_arg >= 0) || peer_pool_arg || (split_k > 0);

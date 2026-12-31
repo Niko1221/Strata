@@ -2212,11 +2212,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
 #if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     if (tp2_on()) {
-        if (tp2_rank_ == 1 || tp2_all_combined_) {
+        if (tp2_rank_ == 1) {
             all_resident_ = true;
             ar_off_ = false;
             device_hits_ = false;
             device_plan_ = false;
+        } else if (tp2_all_combined_) {
+            all_resident_ = true;
+            ar_off_ = false;
+            device_hits_ = true;
+            device_plan_ = false;
+            no_pcie_share_ = true;
         } else {
             all_resident_ = false;
             ar_off_ = true;
@@ -2489,7 +2495,11 @@ bool Verifier::prepare_window(int T, bool indexed, bool tree, cuda_provider::Win
     const bool split_wide_lookup = !indexed && !tree && T > kernels::kVerifyNarrowT && T <= 16 &&
                                    !strata::core::kqp_parallel_active() && !strata::core::r9700_q4_active() &&
                                    strata::kernels::mmvq_wide_exact_parse(std::getenv("STRATA_MMVQ_WIDE_EXACT")) == 0;
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    plan.groups = tp2_on() ? 1 : ((((split_ && T >= 2) || T > kernels::kVerifyMaxT || split_wide_lookup) && !indexed && !tree) ? 2 : 1);
+#else
     plan.groups = ((split_ && T >= 2) || T > kernels::kVerifyMaxT || split_wide_lookup) && !indexed && !tree ? 2 : 1;
+#endif
     const auto& g = *g_;
     const auto& layout = kernels::cpu::expert_layout();
     const int K = (int) ss_->k;
@@ -6563,8 +6573,26 @@ void Verifier::refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots) {
 void Verifier::refresh_ar() {
 #if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     if (tp2_on()) {
-        all_resident_ = (tp2_rank_ == 1 || tp2_all_combined_);
-        ar_off_ = !all_resident_;
+        if (tp2_rank_ == 1) {
+            all_resident_ = true;
+            ar_off_ = false;
+        } else if (all_resident_ && tp2_combined_h_res_ != nullptr && g_ != nullptr) {
+            const int64_t total_e = g_->n_layers * g_->n_expert;
+            bool combined_ok = true;
+            for (int64_t i = 0; i < total_e; ++i) {
+                if (tp2_combined_h_res_[i] < 0) { combined_ok = false; break; }
+            }
+            const bool off = !combined_ok;
+            if (off != ar_off_) {
+                ar_off_ = off;
+                std::fprintf(stderr, "strata verify: [strata-tp2] %s\n",
+                             off ? "combined residency has evicted experts (elastic K/V): switching rank 0 to doorbell graph"
+                                 : "combined residency is 100% VRAM resident again: switching rank 0 to zero-doorbell graph");
+            }
+        } else {
+            all_resident_ = tp2_all_combined_;
+            ar_off_ = !all_resident_;
+        }
         layer_ar_ = strata::core::LayerArSchedule{};
         return;
     }
