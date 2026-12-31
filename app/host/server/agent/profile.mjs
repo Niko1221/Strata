@@ -477,7 +477,7 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
     // This replaces the Harness's own three presets as well: a chat is always in one of ours.
     { id: 'permission', config: { presets: Object.fromEntries(Object.values(MODE_PRESETS).map(({ key, sandbox, approval, name, description }) => [key, { sandbox, approval, name, description }])), defaultPreset: MODE_PRESETS[DEFAULT_MODE].key } },
     { id: 'subagent', config: { maxActiveSubagents: helperLimit } },
-    ...(gate ? [{ insert: [plugin('strata-gate', { web: { provider: SEARCH_NAMES[keyed ?? 'builtin'], skipAsk: tools.webWithoutAsking === true }, blocked: tools.blockedFolders ?? [], trusted: tools.trustedFolders ?? [], ...(tools.toolFile ? { settings: tools.toolFile, chatGrants: join(dirname(tools.toolFile), 'chat-grants.json') } : {}), ...(skillsDir ? { skillCopies: skillsDir } : {}) })] }] : []),
+    ...(gate ? [{ insert: [plugin('strata-gate', { web: { provider: SEARCH_NAMES[keyed ?? 'builtin'], skipAsk: tools.webWithoutAsking === true }, blocked: tools.blockedFolders ?? [], ...(tools.trustedFolders?.length ? { trusted: tools.trustedFolders } : {}), ...(tools.toolFile ? { settings: tools.toolFile, chatGrants: join(dirname(tools.toolFile), 'chat-grants.json') } : {}), ...(skillsDir ? { skillCopies: skillsDir } : {}) })] }] : []),
     { insert: [plugin('strata-log')] },
     { insert: [plugin('strata-results', { limits: compactionLimits }), plugin('strata-hold', holdMs ? { shortMs: holdMs } : {}), plugin('strata-skills')] },
     { id: 'repeat-tool-reminder', config: { exclude: ['job_output'] } },
