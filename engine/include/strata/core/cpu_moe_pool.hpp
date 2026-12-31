@@ -54,6 +54,7 @@ struct CpuMoePolicyThresholds {
 struct CpuMoeActivationInput {
     CpuExpertsConfig cfg{};
     double pool_frac           = 1.0;   ///< live_gpu_slots / total_expert_pairs in [0.0, 1.0]
+    bool   vram_elastic        = false; ///< --vram-elastic: experts can leave VRAM later, so a full cache is planned like a spill (#12834)
     double link_gbs            = 0.0;   ///< measured pinned H2D link speed (GB/s; <= 0 if unprobed)
     int    cpu_workers         = 0;     ///< participating CPU threads (pool workers + host if host_works)
     int    batch_slots         = 0;     ///< configured --batch slots (0/1 = single-slot, >= 2 = concurrent batch)

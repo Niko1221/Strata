@@ -23687,6 +23687,9 @@ int main(int argc, char** argv) {
         strata::core::CpuMoeActivationInput moe_in;
         moe_in.cfg                = cpu_exp_cfg;
         moe_in.pool_frac          = moe_pool_frac;
+#if defined(STRATA_Q4_LITE)
+        moe_in.vram_elastic       = o.vram_elastic;
+#endif
         moe_in.link_gbs           = o.pcie_probe_gbps;
         moe_in.cpu_workers        = pool.workers() + (pool.host_works() ? 1 : 0);
         moe_in.batch_slots        = o.batch;
@@ -23843,7 +23846,7 @@ int main(int argc, char** argv) {
             void sync() { on = impl != nullptr && impl->calibrating(); link_gbps = impl ? impl->link_gbs() : 0.0; }
             void mark(double ms_run, int64_t jobs) { if (impl) impl->mark(ms_run, jobs); }
         } pcie_auto{&cpu_moe_pool, false, o.pcie_probe_gbps};
-        if (o.pcie_frac_auto && !all_experts_resident && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
+        if (o.pcie_frac_auto && (!all_experts_resident || !moe_plan.dormant) && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
             double avg_blob = 0.0;
 #if defined(STRATA_HAVE_Q4S)
