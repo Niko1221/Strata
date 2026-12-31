@@ -127,6 +127,12 @@ inline strata::inkling2::ArchProfile current_arch_profile(int dev = 0) {
     return strata::inkling2::select_arch_profile(major, minor);
 }
 
+// Optional effective VRAM ceiling (--vram-gib <F>) for tight-VRAM QA / Gate #10 verification (0 = uncapped).
+inline size_t& ink_vram_cap_bytes() noexcept {
+    static size_t cap = 0;
+    return cap;
+}
+
 // Unified-Memory-safe VRAM query: on Linux integrated GPUs (e.g. DGX Spark GB10 sm_121 128 GB UMA),
 // cudaMemGetInfo subtracts reclaimable OS page cache (like the 19 GB .strata file just read!),
 // so take max(cuda_free, /proc/meminfo MemAvailable) to prevent false hybrid spill!
@@ -168,6 +174,12 @@ inline cudaError_t ink_cuda_mem_info(size_t* vfree, size_t* vtot, int dev = -1) 
 #else
     (void)dev;
 #endif
+    const size_t vcap = ink_vram_cap_bytes();
+    if (vcap > 0 && vtot && vfree && *vtot > vcap) {
+        const size_t used = (*vtot > *vfree) ? (*vtot - *vfree) : 0;
+        *vtot = vcap;
+        *vfree = (vcap > used) ? std::min(*vfree, vcap - used) : 0;
+    }
     return cudaSuccess;
 }
 

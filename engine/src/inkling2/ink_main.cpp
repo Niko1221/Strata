@@ -1236,6 +1236,8 @@ int main(int argc, char** argv) {
             cfg.bopts.ssd_experts = true;
         } else if (a == "--vram-reserve-mib") {
             cfg.bopts.vram_reserve_mib = std::atoi(next().c_str());
+        } else if (a == "--vram-gib") {
+            cfg.bopts.vram_gib = std::atof(next().c_str());
         } else if (a == "--cpu-threads") {
             cfg.bopts.cpu_threads = std::atoi(next().c_str());
         } else if (a == "--gpu") {
@@ -1300,7 +1302,7 @@ int main(int argc, char** argv) {
                    "  --info PATH [--vision VISION] [--dspark PATH]\n"
                    "  --export-tokenizer PATH OUT_DIR\n"
                    "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpu N] [--gpus 1|2] [--kv auto|fp16|fp8|k8v8|k8v4]\n"
-                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dflash2|on|off] [--prompt-len N] [--gen N]\n"
+                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|spread|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--vram-gib F] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dflash2|on|off] [--prompt-len N] [--gen N]\n"
                    "  --draft auto|dflash2|on|off   speculative drafting via DFlash 2 (loads dflash2.safetensors beside the model or STRATA_INK_DFLASH2; 'on' forces loading even when experts spill; 'off' disables)\n"
                    "  --no-anti-loop   disable the repetition-loop detector (default on: stops after 256 repeats of 1..4 tokens or 64 repeats of 5..32 tokens with finish reason 'repeat')\n"
                    "  --turbo | --turbo-max   opt-in speed presets (answers differ slightly; CUDA, HIP, Intel Arc B-series; see docs/INKLING_TURBO.md)\n"

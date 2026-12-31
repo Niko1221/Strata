@@ -37,7 +37,8 @@ struct BackendOpts {
     std::vector<int> gpu_ids;    // optional explicit GPU ordinals (--gpus 0,1 / --devices 0,1 / IK2_GPUS)
     double ep_split = 0.5;       // GPU 1 expert share in (0, 1) (--ep-split / IK2_EP_SPLIT)
     std::string layer_split;     // "", "auto", or "K1,K2,..." (2..4 GPUs pipeline layer split, zero duplicated KV/experts!)
-    int vram_reserve_mib = -1;   // >= 0 reserves N MiB free VRAM & activates hybrid offload (#6520)
+    int vram_reserve_mib = -1;   // >= 0 sets VRAM reserve floor (can raise or lower with warning)
+    double vram_gib = -1.0;      // > 0 caps simulated/effective VRAM budget in GiB (e.g. --vram-gib 8 for tight-VRAM QA)
     int cpu_threads = 0;         // > 0 activates CUDA-Graph mapped-memory doorbell NUMA CPU expert pool (#6520)
     int threads = 0;             // 0 = auto
     double vram_experts_gb = -1.0; // <0 = auto (3x loop-weighted vram_load_order!)

@@ -23,6 +23,7 @@
 #include "ink_rtx5090_bspec_kernels.cuh"
 #include "ink_pdl_kernels.cuh"   // PERF-STEP: programmatic dependent launch of the decode graphs
 #include "ink_head_screen.cuh"   // PERF-STEP: INT8-screened exact top-128 of the head (STRATA_INK_HEAD_SCREEN)
+#include "ink_layer_split.hpp"   // INK-19 (#7030 / #7292): visit- and speed-aware automatic layer split
 
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/ink_cold_lane.hpp"
@@ -38,10 +39,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -304,6 +307,7 @@ struct InkCudaModel {
     bool layer_has_host[24] = {};
     bool layer_has_peer[24] = {};
     InkHybridEngine hybrid;
+    std::string gguf_cold_tmp_path;   // INK-15 (#7169): temporary cold-expert file beside GGUF (removed on free_all)
     // Elastic expert pool (ink_elastic_sec4.hpp): d_sec4 in virtual memory, the coldest tail goes to the K/V when it grows. The hybrid engine
     // is not started until the first expert leaves the card (elastic_arm); until then the card holds all 3072 experts exactly as before.
     InkElasticSec4Pool elastic_sec4;
@@ -1081,8 +1085,21 @@ struct InkCudaModel {
                 : std::max(reserve, (size_t)(1408ull << 20) + wddm_floor / 2);
             const size_t hyb_reserve = hyb_post_res + pf_bytes + (64ull << 20);
             size_t vram_budget = (vfree > hyb_reserve) ? (vfree - hyb_reserve) : 0;
+            const size_t vram_shortfall = (user_vram_cap < static_cast<size_t>(-1) && vram_budget < user_vram_cap)
+                ? (user_vram_cap - vram_budget) : 0;
             if (user_vram_cap < vram_budget) vram_budget = user_vram_cap;
-            const size_t ram_cap = safe_host_ram_cap(ram_experts_gb, ssd_experts);
+            size_t ram_cap = safe_host_ram_cap(ram_experts_gb, ssd_experts);
+            // INK-02 step 7 (#7145): when GPU holds less than --vram-experts-gb, raise the RAM limit by the shortfall up to engine cap.
+            if (vram_shortfall > 0 && ram_experts_gb > 0.0 && !ssd_experts) {
+                const size_t auto_cap = safe_host_ram_cap(-1.0, false);
+                const size_t bumped = std::min(auto_cap, ram_cap + vram_shortfall);
+                if (bumped > ram_cap) {
+                    std::fprintf(stderr, "[InkCUDA] VRAM held %.2f GiB < --vram-experts-gb %.2f GiB: raising RAM expert budget %.2f -> %.2f GiB\n",
+                                 (double)vram_budget / 1073741824.0, (double)user_vram_cap / 1073741824.0,
+                                 (double)ram_cap / 1073741824.0, (double)bumped / 1073741824.0);
+                    ram_cap = bumped;
+                }
+            }
             size_t vram_used = 0, host_used = 0, max_exp_bytes = 0, n_ssd_experts = 0;
             std::vector<uint8_t> in_vram(n_total, 0);
             std::vector<uint8_t> in_ram(n_total, 0);
@@ -1575,7 +1592,8 @@ struct InkCudaModel {
         bool ssd_experts = false,
         const std::vector<int>& all_gpus = {},
         const std::string& layer_split_spec = "",
-        int cpu_threads = 0) {
+        int cpu_threads = 0,
+        const strata::core::InkLayerSplitKvBudget& ls_kv_budget = {}) {
         // Fast zero-overhead path for single-GPU .strata v1.1!
         // The file's real kind decides, not the manifest's format string: a GGUF / safetensors file must never reach load() (the .strata reader).
         const bool is_strata_fmt = mf.is_native_strata();
@@ -1877,7 +1895,12 @@ struct InkCudaModel {
                     std::fprintf(stderr, " layers per stage\n");
                 }
             };
-            if (!layer_split_spec.empty() && layer_split_spec != "auto") {
+            const bool spread_req = (layer_split_spec == "spread" || layer_split_spec == "vram");
+            if (!layer_split_spec.empty() && layer_split_spec != "auto" && !spread_req) {
+                if (layer_split_spec.find_first_not_of("0123456789, ") != std::string::npos) {
+                    err = "invalid --layer-split '" + layer_split_spec + "': expected 'auto', 'spread', or comma-separated counts like '18,6' matching --gpus " + std::to_string(n_stages);
+                    return false;
+                }
                 size_t ppos = 0;
                 while (ppos < layer_split_spec.size()) {
                     size_t comma = layer_split_spec.find(',', ppos);
@@ -1886,6 +1909,12 @@ struct InkCudaModel {
                     if (v > 0) counts.push_back(v);
                     if (comma == std::string::npos) break;
                     ppos = comma + 1;
+                }
+                if ((int)counts.size() != n_stages) {
+                    err = "--layer-split '" + layer_split_spec + "' specifies " + std::to_string(counts.size()) +
+                          " stage(s), but " + std::to_string(n_stages) + " GPU(s) are active; pass exactly " +
+                          std::to_string(n_stages) + " comma-separated layer counts (e.g. --layer-split 18,6) or --layer-split auto";
+                    return false;
                 }
             }
             if ((int)counts.size() == n_stages) {
@@ -1901,8 +1930,8 @@ struct InkCudaModel {
                     counts[n_stages - 1] = std::max(1, man.c.n_phys - acc);
                 }
                 clamp_peers();
-            } else {
-                // Automatic VRAM-weighted partition (ensuring peer stages s > 0 fit 100% in VRAM!)
+            } else if (spread_req) {
+                // Legacy VRAM-weighted spread (--layer-split spread)
                 counts.assign(n_stages, 0);
                 std::vector<double> usable(n_stages, 0.0);
                 double tot_u = 0.0;
@@ -1922,14 +1951,61 @@ struct InkCudaModel {
                     for (int s = n_stages - 1; s >= 1; --s) {
                         int want = std::max(1, (int)std::lround((double)man.c.n_phys * (usable[s] / tot_u)));
                         want = std::min(want, rem - s);
-                        // Clamp stage s > 0 to layers that fit 100% in stage_gpu[s] VRAM (leaving stage 0 to handle any hybrid overflow!)
-                        // (#7093: counts the packed trunk bytes of those layers and the --vram-experts-gb cap too, and keeps the
-                        // shortfall found by an earlier try as extra margin)
                         const int fit = fit_tail(s, rem, want);
                         counts[s] = fit;
                         rem -= fit;
                     }
                     counts[0] = rem;
+                }
+            } else {
+                // INK-19 (#7030 / #7292): visit-aware, speed-weighted, per-stage-KV-aware automatic layer split!
+                strata::core::InkLayerSplitIn ls_in;
+                ls_in.n_phys = man.c.n_phys;
+                ls_in.core_start = man.c.core_start;
+                ls_in.core_end = man.c.core_end;
+                ls_in.num_passes = man.c.num_passes;
+                ls_in.is_swa = man.c.is_swa;
+                ls_in.layer_exp_bytes = layer_exp_b;
+                ls_in.layer_trunk_bytes = layer_trunk_b;
+                ls_in.n_stages = n_stages;
+                ls_in.stage_speed.resize(n_stages, 1.0);
+                for (int s = 0; s < n_stages; ++s) {
+                    int mem_clk_khz = 0, bus_bits = 0;
+                    cudaDeviceGetAttribute(&mem_clk_khz, cudaDevAttrMemoryClockRate, stage_gpu[s]);
+                    cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, stage_gpu[s]);
+                    ls_in.stage_speed[s] = strata::core::ink_stage_rel_speed(mem_clk_khz, bus_bits, stage_cc[s]);
+                    for (int t = 0; t < n_stages; ++t) ls_in.stage_p2p[s][t] = stage_p2p[s][t];
+                }
+                const size_t wddm0 = wddm_safety_floor(gpu_vt[0]);
+                const size_t base_res0 = ((gpu_vt[0] >= (20ull << 30)) ? (1600ull << 20)
+                                        : (gpu_vt[0] <= (13ull << 30)) ? (960ull << 20) : (1280ull << 20))
+                                       + (wddm0 > (512ull << 20) ? (wddm0 - (512ull << 20)) : 0ull);
+                ls_in.stage0_free_bytes = gpu_vf[0];
+                ls_in.stage0_base_reserve_bytes = base_res0;
+                ls_in.stage0_wddm_floor_bytes = wddm0;
+                ls_in.stage0_extra_reserve_bytes = extra_reserve_bytes;
+                ls_in.stage0_ws_reserve_bytes = ls_kv_budget.ws_reserve_bytes;
+                ls_in.stage0_swa_kv_per_visit = ls_kv_budget.swa_kv_per_visit;
+                ls_in.stage0_glob_kv_per_visit = ls_kv_budget.glob_kv_per_visit;
+                ls_in.stage0_sconv_per_visit = ls_kv_budget.sconv_per_visit;
+                ls_in.peer_room_bytes.assign(n_stages, 0);
+                for (int s = 1; s < n_stages; ++s) ls_in.peer_room_bytes[s] = peer_room(s);
+                ls_in.user_expert_cap_bytes = ls_user_cap;
+
+                const strata::core::InkLayerSplitOut ls_out = strata::core::ink_plan_layer_split(ls_in);
+                counts = ls_out.counts;
+                size_t tot_exp = 0;
+                for (size_t b : layer_exp_b) tot_exp += b;
+                if (counts[0] == man.c.n_phys) {
+                    std::fprintf(stderr, "[InkCUDA] layer split auto: whole model + KV fits on GPU%d (%.2f GiB experts <= %.2f GiB budget); using single card (--layer-split spread to force splitting)\n",
+                                 stage_gpu[0], (double)tot_exp / 1073741824.0, (double)ls_out.stage0_budget_bytes / 1073741824.0);
+                } else {
+                    std::fprintf(stderr, "[InkCUDA] layer split auto (#7030): counts");
+                    for (int s = 0; s < n_stages; ++s) std::fprintf(stderr, "%s%d", s ? "," : " ", counts[s]);
+                    std::fprintf(stderr, " (visits");
+                    for (int s = 0; s < n_stages; ++s) std::fprintf(stderr, "%s%d", s ? "+" : " ", ls_out.visits[s]);
+                    std::fprintf(stderr, ", hops %d, stage0_bud %.2f GiB, ovf %.0f MiB)\n",
+                                 ls_out.hops, (double)ls_out.stage0_budget_bytes / 1073741824.0, (double)ls_out.overflow_bytes / 1048576.0);
                 }
             }
             // Drop any empty peer stages if a secondary GPU had zero usable VRAM
@@ -2092,12 +2168,16 @@ struct InkCudaModel {
             eff_split = (float)std::max(0.50, std::min(0.625, ratio));
         }
         std::vector<uint8_t> target_tier(n_total, 2);
-        size_t u0 = 0, u1 = 0, uh = 0, max_exp_b = 0;
+        std::vector<uint8_t> in_ssd(n_total, 0);
+        size_t u0 = 0, u1 = 0, uh = 0, max_exp_b = 0, n_ssd_experts = 0;
         size_t stage_u[kMaxStages] = {};
         size_t stage_bud[kMaxStages] = {};
         const size_t user_vram_cap = (vram_experts_gb >= 0.0)
             ? static_cast<size_t>(vram_experts_gb * 1073741824.0)
             : static_cast<size_t>(-1);
+        size_t ram_cap_gguf = safe_host_ram_cap(ram_experts_gb, ssd_experts);
+        const bool enforce_ssd_cap = !ls_active && !ep2_active && (ssd_experts || ram_experts_gb >= 0.0);
+        const bool force_ssd_only_gguf = !ls_active && !ep2_active && (ssd_experts && ram_experts_gb <= 0.0);
         size_t max_body_all = 0;
         for (int di = 0; di < n_total; ++di) max_body_all = std::max<size_t>(max_body_all, eff_bytes[di]);
         const size_t pf_bytes = 2 * InkHybridEngine::pf_stage_size(max_body_all);
@@ -2163,7 +2243,19 @@ struct InkCudaModel {
                 else                              need0_ideal += eff_bytes[di];
             }
             const bool all_fit_gpu = !ssd_experts && (need0_ideal <= std::min(bud0, user_vram_cap) && need1_ideal <= std::min(bud1, user_vram_cap));
-            const size_t cap0 = std::min(all_fit_gpu ? bud0 : hyb_bud0, user_vram_cap);
+            const size_t raw_cap0 = all_fit_gpu ? bud0 : hyb_bud0;
+            const size_t cap0 = std::min(raw_cap0, user_vram_cap);
+            // INK-02 step 7 (#7145): when GPU holds less than --vram-experts-gb, raise the RAM limit by the shortfall up to engine cap.
+            if (!ep2_active && user_vram_cap < static_cast<size_t>(-1) && raw_cap0 < user_vram_cap && ram_experts_gb > 0.0 && !force_ssd_only_gguf) {
+                const size_t auto_cap = safe_host_ram_cap(-1.0, false);
+                const size_t bumped = std::min(auto_cap, ram_cap_gguf + (user_vram_cap - raw_cap0));
+                if (bumped > ram_cap_gguf) {
+                    std::fprintf(stderr, "[InkCUDA] VRAM held %.2f GiB < --vram-experts-gb %.2f GiB: raising RAM expert budget %.2f -> %.2f GiB\n",
+                                 (double)raw_cap0 / 1073741824.0, (double)user_vram_cap / 1073741824.0,
+                                 (double)ram_cap_gguf / 1073741824.0, (double)bumped / 1073741824.0);
+                    ram_cap_gguf = bumped;
+                }
+            }
             if (user_vram_cap < bud1) bud1 = user_vram_cap;
 
             for (uint16_t di : order) {
@@ -2178,9 +2270,16 @@ struct InkCudaModel {
                 } else if (u0 + eb <= cap0) {
                     target_tier[di] = 0; u0 += eb; ++n_vram_experts;
                 } else {
-                    // Preserve lossless native FMT_GGUF_RAW blocks in host RAM (evaluated via strata::quant SIMD & GPU DP4A staging!)
+                    // Preserve lossless native FMT_GGUF_RAW blocks in host RAM (or SSD cold store when --ssd-experts / --ram-experts-gb cap is reached!)
                     const size_t hb = (eff_bytes[di] + 63ull) & ~63ull;
-                    target_tier[di] = 2; uh += hb; ++n_host_experts;
+                    target_tier[di] = 2;
+                    if (enforce_ssd_cap && (force_ssd_only_gguf || ram_experts_gb == 0.0 || (uh + hb > ram_cap_gguf))) {
+                        in_ssd[di] = 1;
+                        ++n_ssd_experts;
+                    } else {
+                        uh += hb;
+                    }
+                    ++n_host_experts;
                     max_exp_b = std::max(max_exp_b, eff_bytes[di]);
                 }
             }
@@ -2208,11 +2307,11 @@ struct InkCudaModel {
             }
         }
 
-        // Adaptive hot-expert tier (one GPU, experts partly in RAM): the card's expert bytes become a pool of slots that follows the router;
+        // Adaptive hot-expert tier (one GPU, experts partly in RAM, no SSD spill): the card's expert bytes become a pool of slots that follows the router;
         // every expert then has a host copy. Needs the RAM for the card's share on top of the host share (checked against what is available).
         bool tier_mode = false;
         std::vector<int> tier_key_of_di;
-        if (!ls_active && !ep2_active && n_host_experts > 0 && u0 > 0 && !ssd_experts && InkHybridEngine::tier_enabled_env()) {
+        if (!ls_active && !ep2_active && n_host_experts > 0 && n_ssd_experts == 0 && u0 > 0 && !ssd_experts && InkHybridEngine::tier_enabled_env()) {
             size_t add = 0;
             for (int di = 0; di < n_total; ++di) if (target_tier[di] == 0) add += (eff_bytes[di] + 63ull) & ~63ull;
             const uint64_t avail_ram = ink_ram_available_bytes();
@@ -2250,7 +2349,14 @@ struct InkCudaModel {
             }
         }
         if (tier_mode) {
+            // INK-15 (#7560): wire elastic_sec4 VMM onto hybrid GGUF slot pool so global KV & elastic vision can borrow from cold slots!
+            const char* kv_vmm_env_t = std::getenv("STRATA_INK_KV_VMM");
+            if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) &&
+                !(kv_vmm_env_t && kv_vmm_env_t[0] == '0') && strata::core::vmm_available()) {
+                hybrid.tier_vmm = &elastic_sec4;
+            }
             if (hybrid.tier_alloc()) {
+                elastic_tier = (hybrid.tier_vmm != nullptr);
                 // every expert is now a host expert; the ones that start in a slot are copied into it below
                 int n_start = 0;
                 size_t uh2 = 0;
@@ -2265,12 +2371,59 @@ struct InkCudaModel {
                 n_host_experts = (size_t)(n_total - n_start);
                 max_exp_b = max_body_all;
             } else {
+                hybrid.tier_vmm = nullptr;
                 tier_mode = false;
                 std::fprintf(stderr, "[InkTier] off: the card has no room for the slot pool (%.2f GiB)\n", (double)hybrid.tier_pool_bytes / 1073741824.0);
             }
         }
-        sec4_bytes = u0;
-        INK_CK(cudaMalloc(&d_sec4, std::max<size_t>(256, sec4_bytes)));
+        // INK-15 (#7561): All-VRAM single-GPU GGUF/HF elastic expert pool (VMM) ordered in layer-contiguous heat order
+        // (core L6..17, prelude L0..5, coda L18..23 — compatible with async layer upload #12571 AND elastic KV / Vision borrow!).
+        bool used_elastic_vmm_mf = false;
+        std::vector<size_t> elastic_off_by_di;
+        if (!ls_active && !ep2_active && n_host_experts == 0 && !tier_mode && u0 > 0) {
+            const char* kv_vmm_env_ld = std::getenv("STRATA_INK_KV_VMM");
+            const int plan_slots_el = sm120_plan_slots_ref().load();
+            if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(plan_slots_el) &&
+                !(kv_vmm_env_ld && kv_vmm_env_ld[0] == '0') && strata::core::vmm_available()) {
+                const int E = man.c.n_experts;
+                std::vector<uint16_t> key_order;
+                std::vector<InkElasticSlot> eslots;
+                key_order.reserve(order.size());
+                eslots.reserve(order.size());
+                elastic_off_by_di.assign(n_total, 0);
+                uint64_t pack_off = 0;
+                for (uint16_t di : order) {
+                    const int il = (int)di / E;
+                    const int key = il * E + dir[di].expert_id;
+                    key_order.push_back((uint16_t)key);
+                    InkElasticSlot s{};
+                    s.key        = key;
+                    s.body_off   = pack_off;
+                    s.body_bytes = (uint32_t)eff_bytes[di];
+                    s.gu_code    = need_sf4_repack[di] ? (uint8_t)FMT_SF4 : dir[di].gu_code_id;
+                    s.dn_code    = need_sf4_repack[di] ? (uint8_t)FMT_SF4 : dir[di].dn_code_id;
+                    s.resident   = true;
+                    eslots.push_back(s);
+                    elastic_off_by_di[di] = (size_t)pack_off;
+                    pack_off += eff_bytes[di];
+                }
+                elastic_sec4.heat().init(man.c.n_phys, E, man.c.core_start, man.c.core_end, key_order);
+                if (elastic_sec4.init_vmm(pack_off, pack_off, eslots)) {
+                    d_sec4 = elastic_sec4.base();
+                    sec4_bytes = (size_t)pack_off;
+                    elastic_cpu_threads = cpu_threads;
+                    elastic_src.assign((size_t)n_total, {});
+                    elastic_max_body = max_body_all;
+                    used_elastic_vmm_mf = true;
+                } else {
+                    elastic_sec4.release();
+                }
+            }
+        }
+        if (!used_elastic_vmm_mf) {
+            sec4_bytes = u0;
+            INK_CK(cudaMalloc(&d_sec4, std::max<size_t>(256, sec4_bytes)));
+        }
         stage_d_sec4[0] = d_sec4;
         stage_sec4_bytes[0] = sec4_bytes;
         if (ls_active) {
@@ -2287,16 +2440,48 @@ struct InkCudaModel {
             INK_CK(cudaSetDevice(primary_gpu));
         }
         uint8_t* h_arena_base = nullptr;
-        if (uh > 0) {
-            const size_t ram_cap = safe_host_ram_cap(ram_experts_gb, ssd_experts);
-            if (ram_cap < uh && !is_strata_fmt) {
-                std::fprintf(stderr, "[InkCUDA] Note: GGUF/HF host spill %.2f GiB exceeds soft RAM cap %.2f GiB (allocating pageable host arena)\n",
-                             (double)uh / 1073741824.0, (double)ram_cap / 1073741824.0);
+        if (n_host_experts > 0) {
+            if (uh > 0) {
+                if (ram_cap_gguf < uh && !is_strata_fmt && !enforce_ssd_cap) {
+                    std::fprintf(stderr, "[InkCUDA] Note: GGUF/HF host spill %.2f GiB exceeds soft RAM cap %.2f GiB (allocating pageable host arena; pass --ssd-experts or --ram-experts-gb to bound RAM)\n",
+                                 (double)uh / 1073741824.0, (double)ram_cap_gguf / 1073741824.0);
+                }
+                h_arena_base = hybrid.alloc_host_arena(uh);
+                if (!h_arena_base) { err = "cannot allocate host expert arena"; return false; }
             }
-            h_arena_base = hybrid.alloc_host_arena(uh);
-            if (!h_arena_base) { err = "cannot allocate host expert arena"; return false; }
             hybrid.host_meta.assign((size_t)man.c.n_phys * man.c.n_experts, {});
             hybrid.orig_host_off.assign((size_t)man.c.n_phys * man.c.n_experts, 0);
+        }
+
+        // INK-15 step 4 (#7169): GGUF/HF SSD cold-expert backing file beside model with free-disk check & cleanup on free_all()
+        std::FILE* gguf_cold_fp = nullptr;
+        std::vector<ink2::InkColdExpertDesc> gguf_cdescs;
+        uint64_t gguf_cold_off = 0;
+        if (n_ssd_experts > 0) {
+            uint64_t cold_need = 0;
+            for (int di = 0; di < n_total; ++di) {
+                if (in_ssd[di]) cold_need += ((uint64_t)eff_bytes[di] + 4095ull) & ~4095ull;
+            }
+            std::filesystem::path mp(mf.path);
+            std::filesystem::path dir_p = mp.has_parent_path() ? mp.parent_path() : std::filesystem::current_path();
+            std::error_code sp_ec;
+            const auto sp_info = std::filesystem::space(dir_p, sp_ec);
+            if (!sp_ec && sp_info.available < cold_need + (256ull << 20)) {
+                err = "not enough free disk space beside model for --ssd-experts cold store (need " +
+                      std::to_string((cold_need + (256ull << 20)) >> 20) + " MiB, available " +
+                      std::to_string(sp_info.available >> 20) + " MiB)";
+                return false;
+            }
+            const auto stamp = (unsigned long long)std::chrono::steady_clock::now().time_since_epoch().count();
+            std::filesystem::path tmp_p = dir_p / (".strata-ink-cold-" + std::to_string(stamp) + ".tmp");
+            gguf_cold_tmp_path = tmp_p.string();
+            gguf_cold_fp = std::fopen(gguf_cold_tmp_path.c_str(), "wb");
+            if (!gguf_cold_fp) {
+                gguf_cold_tmp_path.clear();
+                err = "cannot create temporary GGUF cold-expert file beside model: " + tmp_p.string();
+                return false;
+            }
+            gguf_cdescs.resize((size_t)man.c.n_phys * man.c.n_experts);
         }
 
         // Precompute exact destination offsets so we can upload/repack in parallel chunks!
@@ -2309,9 +2494,14 @@ struct InkCudaModel {
                     const int s = layer_owner[di / man.c.n_experts];
                     dst_off[di] = cs[s];
                     cs[s] += eff_bytes[di];
-                } else if (target_tier[di] == 0) { dst_off[di] = c0; c0 += eff_bytes[di]; }
-                else if (target_tier[di] == 1)   { dst_off[di] = c1; c1 += eff_bytes[di]; }
-                else                             { dst_off[di] = ch; ch += (eff_bytes[di] + 63ull) & ~63ull; }
+                } else if (target_tier[di] == 0) {
+                    dst_off[di] = used_elastic_vmm_mf ? elastic_off_by_di[di] : c0;
+                    c0 += eff_bytes[di];
+                } else if (target_tier[di] == 1) {
+                    dst_off[di] = c1; c1 += eff_bytes[di];
+                } else if (!in_ssd[di]) {
+                    dst_off[di] = ch; ch += (eff_bytes[di] + 63ull) & ~63ull;
+                }
             }
         }
 
@@ -2421,6 +2611,12 @@ struct InkCudaModel {
                     d0.body_off = dst_off[di]; d0.tier = 0;
                     d1.body_off = 0;           d1.tier = 3;
                     mark_info(moe_info[il], layer_gu_code[r], layer_dn_code[r]);
+                    if (used_elastic_vmm_mf) {
+                        elastic_src[(size_t)key].body_bytes = (uint32_t)body.size();
+                        elastic_src[(size_t)key].dn_off     = layer_dn_off[r];
+                        elastic_src[(size_t)key].gu_code    = layer_gu_code[r];
+                        elastic_src[(size_t)key].dn_code    = layer_dn_code[r];
+                    }
                 } else if (target_tier[di] == 1) {
                     INK_CK(cudaSetDevice(peer_gpu));
                     INK_CK(cudaMemcpy(d_sec4_peer + dst_off[di], body.data(), body.size(), cudaMemcpyHostToDevice));
@@ -2428,6 +2624,35 @@ struct InkCudaModel {
                     d1.body_off = dst_off[di]; d1.tier = 0;
                     layer_has_peer[il] = true;
                     mark_info(moe_info_peer[il], layer_gu_code[r], layer_dn_code[r]);
+                } else if (in_ssd[di]) {
+                    const uint64_t pad_off = (gguf_cold_off + 4095ull) & ~4095ull;
+                    if (pad_off > gguf_cold_off) {
+                        static const uint8_t zpad[4096] = {};
+                        std::fwrite(zpad, 1, (size_t)(pad_off - gguf_cold_off), gguf_cold_fp);
+                        gguf_cold_off = pad_off;
+                    }
+                    if (std::fwrite(body.data(), 1, body.size(), gguf_cold_fp) != body.size()) {
+                        std::fclose(gguf_cold_fp);
+                        std::error_code ec_rm; std::filesystem::remove(gguf_cold_tmp_path, ec_rm); gguf_cold_tmp_path.clear();
+                        err = "failed writing GGUF cold-expert store to disk";
+                        return false;
+                    }
+                    gguf_cdescs[(size_t)key].file_off   = gguf_cold_off;
+                    gguf_cdescs[(size_t)key].body_bytes = (uint32_t)body.size();
+                    gguf_cdescs[(size_t)key].dn_off     = layer_dn_off[r];
+                    gguf_cdescs[(size_t)key].gu_code    = layer_gu_code[r];
+                    gguf_cdescs[(size_t)key].dn_code    = layer_dn_code[r];
+                    gguf_cold_off += body.size();
+                    hybrid.host_meta[key].body       = nullptr;
+                    hybrid.host_meta[key].body_bytes = (uint32_t)body.size();
+                    hybrid.host_meta[key].dn_off     = layer_dn_off[r];
+                    hybrid.host_meta[key].gu_code    = layer_gu_code[r];
+                    hybrid.host_meta[key].dn_code    = layer_dn_code[r];
+                    hybrid.host_meta[key].cold_ssd   = true;
+                    d0.body_off = 0; d0.tier = 2;
+                    d1.body_off = 0; d1.tier = 3;
+                    layer_has_host[il] = true;
+                    mark_info(moe_info[il], layer_gu_code[r], layer_dn_code[r]);
                 } else {
                     uint8_t* hdst = h_arena_base + dst_off[di];
                     std::memcpy(hdst, body.data(), body.size());
@@ -2436,6 +2661,7 @@ struct InkCudaModel {
                     hybrid.host_meta[key].dn_off     = layer_dn_off[r];
                     hybrid.host_meta[key].gu_code    = layer_gu_code[r];
                     hybrid.host_meta[key].dn_code    = layer_dn_code[r];
+                    hybrid.host_meta[key].cold_ssd   = false;
                     hybrid.orig_host_off[key]        = dst_off[di];
                     d0.body_off = dst_off[di]; d0.tier = 2;
                     d1.body_off = 0;           d1.tier = 3;
@@ -2466,6 +2692,38 @@ struct InkCudaModel {
             }
         }
         INK_CK(cudaSetDevice(primary_gpu));
+        if (gguf_cold_fp) {
+            std::fflush(gguf_cold_fp);
+            std::fclose(gguf_cold_fp);
+            gguf_cold_fp = nullptr;
+            hybrid.ssd_only = true;
+            const size_t ring_bytes = (ram_experts_gb > 0.0)
+                ? std::min<size_t>(2ull << 30, std::max<size_t>(256ull << 20, ram_cap_gguf))
+                : (512ull << 20);
+            hybrid.cold_store = std::make_unique<ink2::InkColdStore>();
+            auto pin_alloc = [](size_t b) -> uint8_t* {
+                uint8_t* p = nullptr;
+                if (cudaHostAlloc(&p, b, cudaHostAllocDefault) == cudaSuccess) return p;
+                return nullptr;
+            };
+            auto pin_free = [](uint8_t* p) { if (p) cudaFreeHost(p); };
+            if (!hybrid.cold_store->open(gguf_cold_tmp_path, std::move(gguf_cdescs), max_exp_b, ring_bytes, 4, err, pin_alloc, pin_free)) {
+                std::error_code ec_rm; std::filesystem::remove(gguf_cold_tmp_path, ec_rm); gguf_cold_tmp_path.clear();
+                return false;
+            }
+            INK_CK(cudaHostAlloc(&hybrid.h_copyback_buf, (max_exp_b + 255ull) & ~255ull, cudaHostAllocDefault));
+            hybrid.h_copyback_bytes = (max_exp_b + 255ull) & ~255ull;
+            std::fprintf(stderr, "[InkCUDA] GGUF GPU+RAM+SSD streaming active (#7169): %zu VRAM (%.2f GiB), %zu RAM (%.2f GiB), %zu SSD "
+                                 "(%d-slot pinned DMA ring = %.0f MiB, direct=%d)\n",
+                         n_vram_experts, (double)u0 / 1073741824.0,
+                         n_host_experts - n_ssd_experts, (double)uh / 1073741824.0, n_ssd_experts,
+                         hybrid.cold_store->num_slots(), (double)hybrid.cold_store->pool_bytes() / 1048576.0,
+                         (int)hybrid.cold_store->is_direct());
+        }
+        if (used_elastic_vmm_mf) {
+            h_exp_shadow = h_exp0;
+            elastic_heat_on();
+        }
         if (n_host_experts > 0) {
             hybrid.start_workers(cpu_threads);
             size_t vf_now = 0, vt_now = 0;
@@ -2963,6 +3221,11 @@ struct InkCudaModel {
         all_sf4_vram = false;
         compact_trunk_built = false;
         if (d_trunk) { cudaFree(d_trunk); d_trunk = nullptr; }
+        if (!gguf_cold_tmp_path.empty()) {
+            std::error_code ec_rm;
+            std::filesystem::remove(gguf_cold_tmp_path, ec_rm);
+            gguf_cold_tmp_path.clear();
+        }
     }
 };
 
@@ -3146,6 +3409,14 @@ struct InkCudaRunner {
         int pf_kv_cap = 0;
         __nv_bfloat16 *d_x_bf16 = nullptr, *d_w_scratch = nullptr;
         int32_t *d_slots = nullptr, *d_pos = nullptr;
+        float *d_stage_k = nullptr, *d_stage_v = nullptr, *d_stage_sconv = nullptr;
+        InkKvVisitDesc* d_kv_desc_arr = nullptr;
+        float** d_sconv_pool_arr = nullptr;
+        int32_t* d_acc_path = nullptr;
+        int8_t*  d_sconv_lag = nullptr;
+        uint8_t* d_tree_anc = nullptr;
+        uint8_t* d_tree_dep = nullptr;
+        float*   d_sconv_snap = nullptr;
         InkMoeWorkspace ws;
     };
     StageExec ls_stages[InkCudaModel::kMaxStages]{};
@@ -3301,6 +3572,10 @@ struct InkCudaRunner {
         pf_kv_cap = se.pf_kv_cap;
         d_x_bf16 = se.d_x_bf16; d_w_scratch = se.d_w_scratch;
         d_slots = se.d_slots; d_pos = se.d_pos;
+        d_stage_k = se.d_stage_k; d_stage_v = se.d_stage_v; d_stage_sconv = se.d_stage_sconv;
+        d_kv_desc_arr = se.d_kv_desc_arr; d_sconv_pool_arr = se.d_sconv_pool_arr;
+        d_acc_path = se.d_acc_path; d_sconv_lag = se.d_sconv_lag;
+        d_tree_anc = se.d_tree_anc; d_tree_dep = se.d_tree_dep;
         cur_moe_ws = (s == 0) ? &moe_ws : &se.ws;
     }
 
@@ -3570,7 +3845,10 @@ struct InkCudaRunner {
                 std::fprintf(stderr, "[InkCUDA] Elastic expert pool (kv_fmt=%d): K/V starts at %d tokens on the card and grows to %d with no host K/V; at most %.2f GiB of the coldest experts leave the card for it (%.2f GiB may)\n",
                              (int)kv_dtype, kv_dev_ctx, max_ctx, (double)need_evict / 1073741824.0, (double)m.elastic_sec4.reclaimable_bytes() / 1073741824.0);
             } else if (kv_offload_mode == 0 && host_fit_ctx >= 256) {
-                int dev_part = (vram_fit_ctx >= 1024) ? ((vram_fit_ctx * 3 / 4) & ~255) : 0;
+                // INK-15 step 2 (#7561): fill available device KV room minus 256 MiB margin instead of capping at 3/4 * vram_fit_ctx.
+                const size_t safe_dev_b = (avail_glob > kElasticGrowFloor) ? (avail_glob - kElasticGrowFloor) : 0;
+                const int dev_fit_safe = (int)std::min<size_t>((size_t)vram_fit_ctx, safe_dev_b / std::max<size_t>(1, per_pos_glob)) & ~255;
+                int dev_part = (dev_fit_safe >= 1024) ? dev_fit_safe : ((vram_fit_ctx >= 1024) ? ((vram_fit_ctx * 3 / 4) & ~255) : 0);
                 int host_part = std::min(max_ctx - dev_part, host_fit_ctx);
                 if (dev_part + host_part < max_ctx) {
                     max_ctx = std::max(256, dev_part + host_part);
@@ -3851,8 +4129,21 @@ struct InkCudaRunner {
             d_act_slab = dalloc<uint8_t>(act_slab_off);
         }
         bind_acts(1);
-        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
-        INK_CK(cudaMemcpy(d_sconv_pool_arr, d_sconv_pool, sizeof(d_sconv_pool), cudaMemcpyHostToDevice));
+        if (m.ls_active) {
+            InkKvVisitDesc stage0_kv[kInkVisits]{};
+            float* stage0_sc[kInkVisits] = {};
+            for (int v = 0; v < kInkVisits; ++v) {
+                if (m.layer_owner[ink_visit_phys(v)] == 0) {
+                    stage0_kv[v] = kv_desc[v];
+                    stage0_sc[v] = d_sconv_pool[v];
+                }
+            }
+            INK_CK(cudaMemcpy(d_kv_desc_arr, stage0_kv, sizeof(stage0_kv), cudaMemcpyHostToDevice));
+            INK_CK(cudaMemcpy(d_sconv_pool_arr, stage0_sc, sizeof(stage0_sc), cudaMemcpyHostToDevice));
+        } else {
+            INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+            INK_CK(cudaMemcpy(d_sconv_pool_arr, d_sconv_pool, sizeof(d_sconv_pool), cudaMemcpyHostToDevice));
+        }
         if (!m.ls_active && max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu) && d_cublas_ws_5090 == nullptr) {
             d_cublas_ws_5090 = dalloc<uint8_t>(8ull << 20);
             cublasSetWorkspace(cublas, d_cublas_ws_5090, 8ull << 20);
@@ -3998,6 +4289,11 @@ struct InkCudaRunner {
             s0.pf_kv_cap = pf_kv_cap;
             s0.d_x_bf16 = d_x_bf16; s0.d_w_scratch = d_w_scratch;
             s0.d_slots = d_slots; s0.d_pos = d_pos;
+            s0.d_stage_k = d_stage_k; s0.d_stage_v = d_stage_v; s0.d_stage_sconv = d_stage_sconv;
+            s0.d_kv_desc_arr = d_kv_desc_arr; s0.d_sconv_pool_arr = d_sconv_pool_arr;
+            s0.d_acc_path = d_acc_path; s0.d_sconv_lag = d_sconv_lag;
+            s0.d_tree_anc = d_tree_anc; s0.d_tree_dep = d_tree_dep;
+            s0.d_sconv_snap = dalloc<float>((size_t)kInkVisits * 3 * kInkSconvCh);
 
             INK_CK(cudaHostAlloc(&h_ls_bounce, MB * kInkHidden * sizeof(float), cudaHostAllocPortable));
             INK_CK(cudaHostAlloc(&h_ls_meta_bounce, MB * sizeof(int32_t), cudaHostAllocPortable));
@@ -4048,6 +4344,27 @@ struct InkCudaRunner {
                 se.d_w_scratch = dalloc<__nv_bfloat16>((size_t)kInkDsparkInter * kInkHidden);
                 se.d_slots     = dalloc<int32_t>(MB);
                 se.d_pos       = dalloc<int32_t>(MB);
+                // INK-19: per-stage speculative verify staging + commit buffers so DFlash 2 runs cleanly on Layer-Split!
+                se.d_stage_k     = dalloc<float>((size_t)kInkVisits * tree_cap * kInkKVDim);
+                se.d_stage_v     = dalloc<float>((size_t)kInkVisits * tree_cap * kInkKVDim);
+                se.d_stage_sconv = dalloc<float>((size_t)kInkVisits * tree_cap * kInkSconvCh);
+                se.d_kv_desc_arr    = dalloc<InkKvVisitDesc>(kInkVisits);
+                se.d_sconv_pool_arr = dalloc<float*>(kInkVisits);
+                se.d_acc_path    = dalloc<int32_t>(kInkMaxTree);
+                se.d_sconv_lag   = dalloc<int8_t>(kInkMaxTree * 3);
+                se.d_tree_anc    = dalloc<uint8_t>(kInkMaxTree * kInkMaxTreeDepth);
+                se.d_tree_dep    = dalloc<uint8_t>(kInkMaxTree);
+                se.d_sconv_snap  = dalloc<float>((size_t)kInkVisits * 3 * kInkSconvCh);
+                InkKvVisitDesc skv[kInkVisits]{};
+                float* ssc[kInkVisits] = {};
+                for (int v = 0; v < kInkVisits; ++v) {
+                    if (m.layer_owner[ink_visit_phys(v)] == s) {
+                        skv[v] = kv_desc[v];
+                        ssc[v] = d_sconv_pool[v];
+                    }
+                }
+                INK_CK(cudaMemcpy(se.d_kv_desc_arr, skv, sizeof(skv), cudaMemcpyHostToDevice));
+                INK_CK(cudaMemcpy(se.d_sconv_pool_arr, ssc, sizeof(ssc), cudaMemcpyHostToDevice));
                 se.ws.alloc(max_batch);
             }
             INK_CK(cudaSetDevice(m.primary_gpu));
@@ -4756,7 +5073,7 @@ struct InkCudaRunner {
         const XCacheFmt gemm_fmt = (cur_cc >= 80) ? XC_BF16 : ((cur_cc >= 70) ? XC_FP16 : XC_NONE);
         if (ti.fmt == FMT_BF16) {
             const bool is_fp16 = cur_attn_fp16 && (tname.find(".attn.") != std::string::npos);
-            const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80) ? 16 : 7);
+            const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80 || m_invariant()) ? 16 : 7);
             if (M <= bf16_gemv_max) return XC_NONE;
             return is_fp16 ? XC_FP16 : gemm_fmt;
         }
@@ -4815,7 +5132,7 @@ struct InkCudaRunner {
         const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
         const bool cur_attn_fp16 = m.ls_active ? m.stage_trunk_attn_fp16[cur_stage] : m.trunk_attn_fp16;
         const bool is_fp16 = cur_attn_fp16 && (names[0].find(".attn.") != std::string::npos);
-        const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80) ? 16 : 7);
+        const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80 || m_invariant()) ? 16 : 7);
         bool can_fuse = (count <= 5) && ((ti0.fmt == FMT_BF16 && M <= bf16_gemv_max) || (ti0.fmt == FMT_Q8ROW && M <= 16) ||
                                          (ti0.fmt == FMT_SF4 && M <= 16) || (ti0.fmt == FMT_Q8_0F && q8f_ok(M, K)));
         InkMultiProj mp{};
@@ -4885,6 +5202,18 @@ struct InkCudaRunner {
         for (int i = 0; i < count; ++i) linear_cached(names[i], X, Ys[i], M, x_cached, exact_fp32_x);
     }
 
+    // INK-20 (#6671 / #6960): STRATA_INK_M_INVARIANT=1 keeps small-M (<=16) ops on M-invariant kernels so verify matches M=1 decode.
+    static bool m_invariant() {
+        static const bool on = [] { const char* e = std::getenv("STRATA_INK_M_INVARIANT"); return e && std::strcmp(e, "0") != 0; }();
+        return on;
+    }
+
+    // Telemetry counter for INK-11 (#6798 / #6958) direct S_K GEMV dispatches.
+    static std::atomic<uint64_t>& sk_gemv_hits() noexcept {
+        static std::atomic<uint64_t> n{0};
+        return n;
+    }
+
     void linear(const std::string& tname, const float* X, float* Y, int M, int N_override = 0, bool reuse_x_bf16 = false, bool exact_fp32_x = false) {
         const auto& ti = m.tinfo(tname);
         const int N = N_override > 0 ? N_override : (int)ti.rows();
@@ -4895,7 +5224,7 @@ struct InkCudaRunner {
 
         if (ti.fmt == FMT_BF16) {
             const bool is_fp16 = cur_attn_fp16 && (tname.find(".attn.") != std::string::npos);
-            const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80) ? 16 : 7);
+            const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80 || m_invariant()) ? 16 : 7);
             if (M <= bf16_gemv_max) {
                 InkMultiProj mp{};
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
@@ -5055,6 +5384,27 @@ struct InkCudaRunner {
             const int tile_n = std::min(N, (int)(max_tile / (size_t)K));
             const size_t row_b = (size_t)(K / 256) * ink_sb_bytes(ti.fmt);
             __nv_bfloat16* w_dst = (cur_cc < 70) ? (d_w_scratch + 2 * (cap / 3)) : d_w_scratch;
+            // INK-11 (#6798 / #6958): Direct S_K GEMV (default-ON; STRATA_INK_SK_GEMV=0 disables) avoids unpacking the entire
+            // 200,058 x 2,304 S6_K unembed matrix to BF16 every token (~5.9 ms saved/token on RTX 5060 Ti!).
+            static const bool sk_gemv = [] { const char* e = std::getenv("STRATA_INK_SK_GEMV"); return !(e && std::strcmp(e, "0") == 0); }();
+            if (sk_gemv && M <= 16 && (K % 256) == 0 && (((uintptr_t)X) & 15) == 0) {
+                sk_gemv_hits().fetch_add(1, std::memory_order_relaxed);
+                const dim3 g((N + 3) / 4);
+                auto launch = [&](auto fmt_tag) {
+                    constexpr int F = decltype(fmt_tag)::value;
+                    if (M == 1)      k_ink_gemv_sk<F, 1><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                    else if (M <= 4) k_ink_gemv_sk<F, 4><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                    else if (M <= 8) k_ink_gemv_sk<F, 8><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                    else             k_ink_gemv_sk<F, 16><<<g, 128, 0, st>>>(W, X, Y, M, N, K, N);
+                };
+                if (ti.fmt == FMT_S5_K)      launch(std::integral_constant<int, FMT_S5_K>{});
+                else if (ti.fmt == FMT_S6_K) launch(std::integral_constant<int, FMT_S6_K>{});
+                else                         launch(std::integral_constant<int, FMT_S8_K>{});
+                const size_t nx = (size_t)M * K;
+                if (cur_cc >= 80)      k_ink_f32_to_bf16<<<((nx + 3) / 4 + 255) / 256, 256, 0, st>>>(X, d_x_bf16, nx);
+                else if (cur_cc >= 70) k_ink_f32_to_fp16<<<(nx + 255) / 256, 256, 0, st>>>(X, reinterpret_cast<__half*>(d_x_bf16), nx);
+                return;
+            }
             for (int n0 = 0; n0 < N; n0 += tile_n) {
                 const int nt = std::min(tile_n, N - n0);
                 dim3 dg((K + 255) / 256, nt);
@@ -5148,7 +5498,7 @@ struct InkCudaRunner {
         const std::string p = "model.llm.layers." + std::to_string(ip);
         const bool is_swa = m.man.c.is_swa[ip] != 0;
         const bool has_msg = (bank_stp != nullptr);
-        const bool exact_x = (mode == 2);
+        const bool exact_x = (mode == 2) && !m_invariant();
         const size_t n_hid = (size_t)M * kInkHidden;
         ink_tail_cur_visit() = visit;   // the opt-in tail skip (ink_tail_skip.cuh) reads the visit number at launch time
 
@@ -7578,6 +7928,16 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_sconv_lag, h_bytes,       kInkMaxTree * 3, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_tree_anc,  h_bytes + 128, kInkMaxTree * kInkMaxTreeDepth, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_tree_dep,  h_bytes + 384, kInkMaxTree, cudaMemcpyHostToDevice, st));
+        if (m.ls_active) {
+            for (int s = 1; s < m.n_stages; ++s) {
+                INK_CK(cudaSetDevice(m.stage_gpu[s]));
+                StageExec& se = ls_stages[s];
+                INK_CK(cudaMemcpyAsync(se.d_sconv_lag, h_bytes,       kInkMaxTree * 3, cudaMemcpyHostToDevice, se.st));
+                INK_CK(cudaMemcpyAsync(se.d_tree_anc,  h_bytes + 128, kInkMaxTree * kInkMaxTreeDepth, cudaMemcpyHostToDevice, se.st));
+                INK_CK(cudaMemcpyAsync(se.d_tree_dep,  h_bytes + 384, kInkMaxTree, cudaMemcpyHostToDevice, se.st));
+            }
+            INK_CK(cudaSetDevice(m.stage_gpu[0]));
+        }
         if (d_tree_anc32) {
             INK_CK(cudaMemcpyAsync(d_tree_anc32, h_bytes + 512, kInkMaxTree * kInkMaxTree, cudaMemcpyHostToDevice, st));
         }
@@ -8130,6 +8490,7 @@ struct InkCudaRunner {
         if (m.ls_active) {
             auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
             if (ls_stages[0].ev_done) { cudaEventDestroy(ls_stages[0].ev_done); ls_stages[0].ev_done = nullptr; }
+            fr(ls_stages[0].d_sconv_snap);
             for (int s = 1; s < m.n_stages; ++s) {
                 cudaSetDevice(m.stage_gpu[s]);
                 StageExec& se = ls_stages[s];
@@ -8146,6 +8507,10 @@ struct InkCudaRunner {
                 fr(se.d_pf_q); fr(se.d_pf_k); fr(se.d_pf_v); fr(se.d_pf_p);
                 fr(se.d_pf_s); fr(se.d_pf_o); fr(se.d_pf_ot); fr(se.d_pf_m); fr(se.d_pf_l);
                 fr(se.d_x_bf16); fr(se.d_w_scratch); fr(se.d_slots); fr(se.d_pos);
+                fr(se.d_stage_k); fr(se.d_stage_v); fr(se.d_stage_sconv);
+                fr(se.d_kv_desc_arr); fr(se.d_sconv_pool_arr);
+                fr(se.d_acc_path); fr(se.d_sconv_lag); fr(se.d_tree_anc); fr(se.d_tree_dep);
+                fr(se.d_sconv_snap);
                 if (se.ev_done) { cudaEventDestroy(se.ev_done); se.ev_done = nullptr; }
                 if (se.cublas) { cublasDestroy(se.cublas); se.cublas = nullptr; }
                 if (se.st) { cudaStreamDestroy(se.st); se.st = nullptr; }
