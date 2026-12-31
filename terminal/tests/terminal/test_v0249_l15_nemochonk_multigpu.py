@@ -131,6 +131,25 @@ class TestNemoChonkMultiGpuP0(unittest.TestCase):
         self.assertNotIn("--peer-device", served)
         self.assertEqual(served[served.index("--tp") + 1], "2")
 
+    def test_12883_ram_budget_gib_respected_for_nemochonk_ncx(self):
+        from strata_cli.launch import settings as S
+        s = S.LaunchSettings(family="nemochonk", model="Compact", ram_budget=32.0)
+        self.assertEqual(S.check_ling32(s, vram_gb=24.0, ram_gb=64.0), [])
+        base = {
+            "exe": "component:strata-nemochonk",
+            "arch": "nemochonk",
+            "backend": "cuda",
+            "gpu": 0,
+            "args": ["--model", "NemoChonk-Nano-95B-A7B-Compact.strata", "--ctx", "65536"],
+        }
+        derived = launch_runner.derive_config(base, s, bool_flags=frozenset())
+        self.assertEqual(derived.get("nemochonk_ram_budget_gib"), 32.0)
+        with mock.patch.object(nemochonk_kind, "_ram_now", return_value=(128.0, 96.0)), \
+             mock.patch.object(nemochonk_kind, "_card_gib", return_value=24.0):
+            margs = nemochonk_kind.memory_args(list(derived["args"]), derived, [])
+        self.assertIn("--ram-gib", margs)
+        self.assertLessEqual(float(margs[margs.index("--ram-gib") + 1]), 32.0)
+
 
 if __name__ == "__main__":
     unittest.main()

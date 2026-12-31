@@ -479,6 +479,9 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                 ttm_gib = _linux_ttm_gib()
                 if ttm_gib is not None and ttm_gib > 0:
                     gib = round(min(gib, max(0.0, ttm_gib - 2.0)), 2)
+            budget = float(cfg.get("nemochonk_ram_budget_gib") or 0.0)
+            if budget > 0:
+                gib = min(gib, budget)
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
     hip_names = _hip_names_for(cfg, exe) if amd else None
