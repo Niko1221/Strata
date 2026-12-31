@@ -914,10 +914,8 @@ class GgufBuild(unittest.TestCase):
                 shard2 = folder / qwen4_family.gguf_files(quant)["shard2"][0]                       # the PLE shard of this quant (IQ4_NL / Q5_1 / Q8_0: qwen4_family.GGUF_PLE_SHARDS)
                 mmproj = folder / qwen4_family.GGUF_FILES["mmproj"][0]
                 pack = root / "data" / "packs" / f"qwen4-35b-a3b-{low}"
-                # Deduplicated 2-shard builds whose shared shard 2 has another quant's prefix fall back cleanly to trunk40 (split_shards_complete=False).
-                expect_direct = shard2.name == shard1.name.replace("-00001-of-00002.gguf", "-00002-of-00002.gguf")
-                native_file = shard1 if expect_direct else trunk
-                self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(native_file, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE, vision=mmproj, ctx=65536, vram_gb=24.0, ram_gb=64, direct_native=expect_direct))
+                direct = shard2.name == shard1.name.replace("-00001-of-", "-00002-of-")             # a build that borrows another build's PLE shard is no complete split set: setup writes the trunk view
+                self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(shard1 if direct else trunk, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE, vision=mmproj, ctx=65536, vram_gb=24.0, ram_gb=64, direct_native=direct))
                 self.assertEqual(cfg["model_name"], f"qwen4-35b-a3b-{low}")
                 self.assertEqual(w["path"].name, f"strata-qwen4-35b-a3b-{low}.json")
                 self.assertEqual(cfg["tokenizer"], str(pack / "tokenizer"))
@@ -927,13 +925,11 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "int8")                            # int8 K/V like UD-Q4_K_XL
                 self.assertEqual(cfg["args"][cfg["args"].index("--spec") + 1], "2")
                 tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
-                if expect_direct:
-                    self.assertEqual(tools, ["iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
-                    self.assertEqual(ran[0][ran[0].index("--gguf") + 1], str(shard1))
-                    self.assertIn("--direct-native", ran[0])
-                else:
-                    self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
-                    self.assertEqual(ran[1][ran[1].index("--gguf") + 1], str(trunk))
+                self.assertEqual(tools, ([] if direct else [qwen4_family.GGUF_SPLIT_TOOL.rsplit("/", 1)[-1]]) + ["iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
+                self.assertEqual(ran[0][ran[0].index("--gguf") + 1], str(shard1))                              # the first tool (the splitter, or the packer itself) reads shard 1
+                iq = ran[tools.index("iq_pack.py")]
+                self.assertEqual(iq[iq.index("--gguf") + 1], str(shard1 if direct else trunk))                  # the packer reads what the splitter wrote
+                self.assertEqual("--direct-native" in iq, direct)
                 self.assertEqual(len(downloaded), 3)                                                          # shard 1 of this quant, the shared shard 2, the picture reader
                 self.assertTrue(any(u.endswith(f"/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf") for u in downloaded), downloaded)
                 self.assertTrue(any(u.endswith("/" + qwen4_family.gguf_remote(quant)["shard2"]) for u in downloaded), downloaded)      # shard 2: one file, fetched once
