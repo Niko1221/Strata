@@ -34298,6 +34298,42 @@ int main(int argc, char** argv) {
                                     rebase_tier_snap();
                                 } else {
                                     int tfail = 0;
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                                    std::vector<strata::core::ResidentResetSwap> moves;
+                                    if (all_ready && srcp == &src && src.gguf_mode() && src.complement_ready() &&
+                                        src.exchange_capacity() > 0 && !tlay.sk && !nib::any_on() && !fs_swap &&
+                                        strata::core::resident_reset_plan(host_res, tier_res0, g.n_expert, cur_slots,
+                                            [&](int64_t l, int64_t e) { return src.has_resident(l, e); }, moves)) {
+                                        // With full coverage, a GPU-only victim must replace the
+                                        // promoted expert in RAM before the next request can miss.
+                                        for (const auto& m : moves) {
+                                            const size_t bytes = tlay.blob_bytes(m.layer, m.incoming);
+                                            const bool ok = strata::core::resident_reset_swap(m, src,
+                                                [&](int32_t slot, uint8_t* p) {
+                                                    return cudaMemcpy(p, xcache.device_slot(slot), bytes,
+                                                                      cudaMemcpyDeviceToHost) == cudaSuccess;
+                                                },
+                                                [&](int32_t slot, const uint8_t* p) {
+                                                    return xcache.fill_slot_blocking(slot, p, terr, bytes);
+                                                },
+                                                [&](int32_t dst, int32_t from) {
+                                                    return cudaMemcpy(xcache.device_slot(dst), xcache.device_slot(from),
+                                                                      bytes, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                                                });
+                                            if (!ok) {
+                                                std::fprintf(stderr, "strata serve: resident tier reset failed at layer %d slot %d\n",
+                                                             m.layer, m.dst);
+                                                return 1;
+                                            }
+                                        }
+                                        host_res = tier_res0;
+                                        if ((d_res && res_put(d_res) != cudaSuccess) ||
+                                            cudaStreamSynchronize(main_stream) != cudaSuccess) {
+                                            std::fprintf(stderr, "strata serve: failed to publish resident tier reset\n");
+                                            return 1;
+                                        }
+                                    } else
+#endif
                                     if (all_ready) {
                                         // Fetch and copy one slot at a time via blocking staging so transient
                                         // staging rings (e.g. Q4sExpertSource::kStageSlots = 64) never wrap.
