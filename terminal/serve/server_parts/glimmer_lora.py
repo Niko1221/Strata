@@ -6,40 +6,39 @@ from pathlib import Path
 import subprocess
 import sys
 
+from strata_control import user_args
 from strata_control.childenv import quiet_crash_env
 
 
 def parse(args, cwd):
-    stripped, paths, scales = [], [], None
-    listed = False
-    it = iter(args)
-    for key in it:
-        if key not in ("--inner-lora", "--inner-loras", "--inner-lora-scales"):
-            stripped.append(key)
-            continue
-        value = next(it, "")
-        if not value or value.startswith("--"):
-            raise ValueError(f"missing {key} value")
-        if key == "--inner-lora-scales":
-            if scales is not None:
-                raise ValueError("duplicate --inner-lora-scales")
-            scales = [float(s) for s in value.split(",")]
+    rest, singles, stacks, scales = [], [], [], []
+    options = {"--inner-lora": singles, "--inner-loras": stacks, "--inner-lora-scales": scales}
+    if options.keys().isdisjoint(args):
+        return args, []
+    for group in user_args.groups(list(args)):
+        key = group[0]
+        if key not in options:
+            rest.extend(group)
+        elif len(group) != 2:
+            raise ValueError(f"{key} expects one value")
         else:
-            # user_args.merge groups repeated flags, so mixed forms could reorder scales.
-            if listed or (paths and key == "--inner-loras"):
-                raise ValueError("use --inner-loras once or repeat --inner-lora")
-            listed = key == "--inner-loras"
-            paths.extend(value.split(",") if listed else [value])
-    if scales is None:
-        scales = [1.] * len(paths)
-    if not 1 <= len(paths) <= 8 or len(scales) != len(paths) or any(not 0 <= s <= 2 for s in scales):
+            options[key].append(group[1])
+
+    # Profile edits can regroup repeated flags. Never guess which scale belongs to which file.
+    if stacks and (singles or len(stacks) > 1):
+        raise ValueError("use --inner-loras once or repeat --inner-lora")
+    if len(scales) > 1:
+        raise ValueError("duplicate --inner-lora-scales")
+    paths = stacks[0].split(",") if stacks else singles
+    weights = [float(s) for s in scales[0].split(",")] if scales else [1.] * len(paths)
+    if not 1 <= len(paths) <= 8 or len(weights) != len(paths) or any(not 0 <= s <= 2 for s in weights):
         raise ValueError("use 1..8 internal LoRAs with one scale per file in [0,2]")
     if not all(p.strip() for p in paths):
         raise ValueError("empty adapter path")
     files = [str((Path(cwd or ".") / p.strip()).resolve()) for p in paths]
     if len(set(files)) != len(files):
         raise ValueError("duplicate internal adapter")
-    return stripped, [(p, s) for p, s in zip(files, scales) if s]
+    return rest, [(p, s) for p, s in zip(files, weights) if s]
 
 
 @contextmanager

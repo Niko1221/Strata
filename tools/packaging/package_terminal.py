@@ -114,8 +114,7 @@ PAYLOAD = (
 TOOLS_SUBSET = (
     "strata_tokenizer.py",
     "gguf_reader.py",
-    # Glimmer starts this worker by path, including in the read-only Terminal.
-    "glimmer_inner_lora.py",
+    "glimmer_inner_lora.py",   # optional Glimmer attention worker, also used without the installer
     "dflash2_pack.py",     # the DFlash2 drafter: strata_control/drafting_fetch.py packs the download with it (numpy only)
     "download_source.py",  # mirror / endpoint selection for strata_control/pictures.py & drafting_fetch.py (stdlib only)
 )
@@ -410,14 +409,10 @@ def local_imports(folder: Path, entry: tuple[str, ...]) -> list[str]:
     return sorted(seen)
 
 
-def copy_runtime_tools(folder: Path) -> list[str]:
-    """Stage runtime entry points and their imports, even without the installer."""
-    tools = folder / "tools"
-    tools.mkdir(exist_ok=True)
-    names = local_imports(ROOT, tuple(name.removesuffix(".py") for name in TOOLS_SUBSET))
-    for name in names:
-        shutil.copy2(ROOT / "tools" / f"{name}.py", tools / f"{name}.py")
-    return [f"{name}.py" for name in names]
+def runtime_tools() -> list[str]:
+    """The read-only Terminal needs the entry points and their local imports."""
+    entries = tuple(Path(item).stem for item in TOOLS_SUBSET)
+    return [f"{name}.py" for name in local_imports(ROOT, entries)]
 
 
 def setup_tool_imports(source: Path = ROOT) -> list[str]:
@@ -571,7 +566,14 @@ def main() -> int:
                 shutil.copytree(src, dst, ignore=ignore)
             else:
                 shutil.copy2(src, dst)
-        runtime_tools = copy_runtime_tools(root)
+        tools_dir = root / "tools"
+        tools_dir.mkdir(exist_ok=True)
+        tools = runtime_tools()
+        for item in tools:
+            src = ROOT / "tools" / item
+            if not src.exists():
+                raise SystemExit(f"missing tools module: {item}")
+            shutil.copy2(src, tools_dir / item)
         installer = None if args.no_installer else add_installer(root)
         (root / "VERSION").write_text(version + "\n", encoding="utf-8")
         # the commit the archive was built from: `strata bench run` records it (an archive has no .git to ask)
@@ -634,7 +636,7 @@ def main() -> int:
             "launchers_removed": removed,
             "pip_removed": pip_removed,
             "payload": list(PAYLOAD),
-            "tools_subset": runtime_tools,
+            "tools_subset": tools,
             "installer": installer,
             "excludes": ["engine binary", "model weights", "prepared data", "UI", "node_modules"],
             "deps_installed": not args.skip_deps,

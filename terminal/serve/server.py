@@ -1443,7 +1443,7 @@ class StrataEngine:
         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         try:
             launch = contextlib.nullcontext((args, {}))
-            if self.muse_engine and any(k in args for k in ("--inner-lora", "--inner-loras", "--inner-lora-scales")):
+            if self.muse_engine:
                 from serve.server_parts import glimmer_lora
                 launch = glimmer_lora.prepare(args, cwd)
             with launch as (engine_args, handles):
