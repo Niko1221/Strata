@@ -2264,6 +2264,12 @@ textarea.st-input {
   -webkit-backdrop-filter: var(--st-material-regular);
   backdrop-filter: var(--st-material-regular);
 }
+/* While a reply streams, avoid re-blurring moving text beneath composer/header glass every frame (#11893). */
+html[data-streaming='true'] .composer,
+html[data-streaming='true'] .main__head {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 /* The box's third line: the keys you need, inside the surface you are typing
    into, rather than floating underneath it. */
 .composer__hints {
@@ -3446,12 +3452,10 @@ textarea.st-input {
   }
 }
 
-/* Long transcripts: skip laying out turns that are far off screen. The
-   intrinsic size is a guess that keeps the scrollbar from jumping; it is
-   replaced by the real height as soon as a turn is near the viewport. */
+/* Keep every turn at its real height while the transcript scrolls. Off-screen
+   size estimates change scrollHeight as turns become visible, making the
+   scrollbar sticky; layout containment alone does not change that geometry (#11893). */
 .st-msg {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
   contain: layout style;
 }
 

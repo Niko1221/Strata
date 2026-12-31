@@ -11,7 +11,7 @@ import { chosenRemote, remoteReadiness } from '../lib/composer-model';
 import { chatInstance, noModelNotice } from '../lib/no-model';
 import { useBoardNeed } from '../lib/use-board';
 /** Quiet navigation, with the same destinations at every window size. */
-import { memo, useSyncExternalStore, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { memo, useCallback, useSyncExternalStore, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { FloatingMenu } from '../components/FloatingMenu';
 import { measureFrame } from '../lib/overlay-place';
 import { QuitStrataDialog } from '../components/QuitStrata';
@@ -47,6 +47,29 @@ const DraftMark = memo(function DraftMark({ id }: { id: string }) {
 function hasDraft(id: string) {
     return !!(draftText(id) || draftFiles(id).files.length || pendingChatPhotos(id).length);
 }
+
+/** One chat row in the sidebar. Memoised so unchanged chats do not re-render on every streaming token flush (#11893). */
+const SessionRow = memo(function SessionRow({ session: s, visibleChat, current, working, attentionText, onSelect, onMenu }: {
+    session: Session;
+    visibleChat: string | null;
+    current: boolean;
+    working: boolean;
+    attentionText: string;
+    onSelect: (id: string) => void;
+    onMenu: (id: string, trigger: HTMLElement) => void;
+}) {
+    useStore(state => state.language);
+    return <div>
+      <div className="ws__session row"><a className="navsession" href={href('chat', s.id)} data-working={working || undefined} aria-current={current ? 'page' : undefined} onClick={e => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onSelect(s.id); } }}
+          onKeyDown={e => {
+            if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+                e.preventDefault();
+                onMenu(s.id, e.currentTarget);
+            }
+          }}
+          onContextMenu={e => { e.preventDefault(); onMenu(s.id, e.currentTarget); }} title={sessionTitle(s)}>{attentionText ? <span className="navsession__decision" role="img" aria-label={tr(attentionText)} title={tr(attentionText)}><Icon name="chat" size={15}/></span> : tr(working ? <span className="navsession__working" role="img" aria-label={tr("Working")} title={tr("Working")}><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle className="navsession__track" cx="8" cy="8" r="6"/><circle className="navsession__arc" cx="8" cy="8" r="6" pathLength="100"/></svg></span> : null)}<span className="navsession__title">{sessionTitle(s)}</span><DraftMark id={s.id}/>{tr(attentionText ? <span className="navsession__decision-text" aria-hidden="true">{tr(attentionText)}</span> : s.pinned ? <span aria-label={tr("Pinned")}><Icon name="pin" size={12}/></span> : <span className="navsession__time">{tr(relTimeShort(s.updatedAt))}</span>)}{tr(!working && isUnread(s, visibleChat) ? <span className="navsession__unread" aria-label={tr("Unread")}/> : null)}</a><button className="st-btn st-btn--icon session-overflow" aria-label={tr("Actions for {0}", [sessionTitle(s)])} onClick={e => onMenu(s.id, e.currentTarget)}><Icon name="ellipsis" size={16}/></button></div>
+    </div>;
+});
 
 export function Sidebar({ containerRef }: {
     containerRef: RefObject<HTMLElement | null>;
@@ -200,6 +223,18 @@ export function Sidebar({ containerRef }: {
     }, [matching, workspaces]);
     function openMenu(id: string, trigger: HTMLElement) { menuTrigger.current = trigger; setMenuId(id); }
     function closeMenu() { setMenuId(null); menuTrigger.current?.focus(); }
+    // Keep row callbacks stable across streaming flushes so unchanged SessionRow items stay memoised (#11893).
+    const openMenuRef = useRef(openMenu);
+    openMenuRef.current = openMenu;
+    const onMenu = useCallback((id: string, trigger: HTMLElement) => openMenuRef.current(id, trigger), []);
+    const compactRef = useRef(compact);
+    compactRef.current = compact;
+    const onSelectRow = useCallback((id: string) => {
+        if (compactRef.current) focusChat.current = id;
+        setNavOpen(false);
+        go('chat', id);
+        if (window.location.hash === href('chat', id)) selectSession(id);
+    }, []);
     function focusAfterRemoval() {
         const nav = containerRef.current;
         const triggerRow = menuTrigger.current?.closest('.ws__session');
@@ -213,20 +248,9 @@ export function Sidebar({ containerRef }: {
     }
     function chatRows(rows: Session[]) {
         return <div className="navsessions">
-            {tr(rows.slice(0, 20).map(s => <div key={s.id}>
-              <div className="ws__session row"><a className="navsession" href={href('chat', s.id)} data-working={working.has(s.id) || undefined} aria-current={activeSession === s.id && location.route === 'chat' ? 'page' : undefined} onClick={e => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault();
-                    if (compact) focusChat.current = s.id;
-                    setNavOpen(false);
-                    go('chat', s.id);
-                    if (window.location.hash === href('chat', s.id)) selectSession(s.id); } }}
-                  onKeyDown={e => {
-                    if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
-                        e.preventDefault();
-                        openMenu(s.id, e.currentTarget);
-                    }
-                  }}
-                  onContextMenu={e => { e.preventDefault(); openMenu(s.id, e.currentTarget); }} title={sessionTitle(s)}>{attention(s) ? <span className="navsession__decision" role="img" aria-label={tr(attention(s))} title={tr(attention(s))}><Icon name="chat" size={15}/></span> : tr(working.has(s.id) ? <span className="navsession__working" role="img" aria-label={tr("Working")} title={tr("Working")}><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle className="navsession__track" cx="8" cy="8" r="6"/><circle className="navsession__arc" cx="8" cy="8" r="6" pathLength="100"/></svg></span> : null)}<span className="navsession__title">{sessionTitle(s)}</span><DraftMark id={s.id}/>{tr(attention(s) ? <span className="navsession__decision-text" aria-hidden="true">{tr(attention(s))}</span> : s.pinned ? <span aria-label={tr("Pinned")}><Icon name="pin" size={12}/></span> : <span className="navsession__time">{tr(relTimeShort(s.updatedAt))}</span>)}{tr(!working.has(s.id) && isUnread(s, visibleChat) ? <span className="navsession__unread" aria-label={tr("Unread")}/> : null)}</a><button className="st-btn st-btn--icon session-overflow" aria-label={tr("Actions for {0}", [sessionTitle(s)])} onClick={e => openMenu(s.id, e.currentTarget)}><Icon name="ellipsis" size={16}/></button></div>
-            </div>))}
+            {tr(rows.slice(0, 20).map(s => (
+              <SessionRow key={s.id} session={s} visibleChat={visibleChat} current={activeSession === s.id && location.route === 'chat'} working={working.has(s.id)} attentionText={attention(s)} onSelect={onSelectRow} onMenu={onMenu}/>
+            )))}
             {!rows.length && !offline && !failedCount && <p className="small muted ws__empty">{tr(historyLoading ? 'Loading chats…' : 'No chats yet')}</p>}
         </div>;
     }

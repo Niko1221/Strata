@@ -136,8 +136,15 @@ export function ChatScreen() {
             const { scale, viewport } = measureFrame();
             setSelection({ text, messageId: host.getAttribute('data-message-id') ?? '', role: host.classList.contains('st-msg--user') ? 'user' : 'assistant', x: Math.min(viewport.width - 96 * scale, Math.max(8, rect.left)) / scale, y: Math.max(8, rect.top - 40 * scale) / scale });
         };
-        document.addEventListener('selectionchange', read);
-        return () => document.removeEventListener('selectionchange', read);
+        // Coalesce selectionchange reads to one layout measurement per animation frame (#11893).
+        let frame = 0;
+        const onSelectionChange = () => {
+            if (frame)
+                return;
+            frame = requestAnimationFrame(() => { frame = 0; read(); });
+        };
+        document.addEventListener('selectionchange', onSelectionChange);
+        return () => { document.removeEventListener('selectionchange', onSelectionChange); if (frame) cancelAnimationFrame(frame); };
     }, [session?.id]);
     const composerRef = useRef<ComposerHandle | null>(null);
     const chooseFolder = useCallback(() => {
@@ -505,6 +512,25 @@ export function ChatScreen() {
         const botClearance = parseFloat(el.closest<HTMLElement>('.chatcol')?.style.getPropertyValue('--st-composer-clearance') ?? '') || 24;
         return mr.bottom < vr.top + topPad + 20 ? 'up' : mr.top > vr.bottom - botClearance ? 'down' : null;
     };
+    const promptOffsetRef = useRef(promptOffset);
+    promptOffsetRef.current = promptOffset;
+    const pageNewerRef = useRef(page.newer);
+    pageNewerRef.current = page.newer;
+    // Coalesce scroll/pill geometry reads to at most once per animation frame (#11893).
+    const scrollStateFrame = useRef(0);
+    const scheduleScrollState = useCallback(() => {
+        if (scrollStateFrame.current)
+            return;
+        scrollStateFrame.current = requestAnimationFrame(() => {
+            scrollStateFrame.current = 0;
+            const el = scroller.current;
+            if (!el)
+                return;
+            setAwayFromBottom(pageNewerRef.current || distanceFromBottom(el) > PILL_DISTANCE);
+            setLastPromptOff(promptOffsetRef.current(el));
+        });
+    }, []);
+    useEffect(() => () => { if (scrollStateFrame.current) cancelAnimationFrame(scrollStateFrame.current); }, []);
     /* A reply that ends while the reader is further up stops arriving out of sight: the pill pulses once, on opacity alone. */
     const [justFinished, setJustFinished] = useState(false);
     const wasStreaming = useRef(false);
@@ -563,9 +589,7 @@ export function ChatScreen() {
             letGo(el);
             if (pinned.current)
                 el.scrollTop = el.scrollHeight;
-            else
-                setAwayFromBottom(page.newer || distanceFromBottom(el) > PILL_DISTANCE);
-            setLastPromptOff(promptOffset(el));
+            scheduleScrollState();
         });
         ro.observe(inner);
         // The scroller shrinks when a question appears above the message box: keep the end in view then too.
@@ -590,8 +614,8 @@ export function ChatScreen() {
         if (!sent) letGo(el);
         if (sent || (pinned.current && !page.newer))
             scrollToLatest();
-        setLastPromptOff(promptOffset(el));
-    }, [session?.messages.length, session?.messages.at(-1)?.content, scrollToLatest]);
+        scheduleScrollState();
+    }, [session?.messages.length, session?.messages.at(-1)?.content, scrollToLatest, scheduleScrollState]);
     // Coming back to a conversation shows the place where it was left.
     useEffect(() => {
         const el = scroller.current;
@@ -886,8 +910,7 @@ export function ChatScreen() {
             page.remember();
             if (distance <= FOLLOW_SLACK && pinned.current) scrollPositions.current.delete(session.id);
             else scrollPositions.current.set(session.id, el.scrollTop);
-            setAwayFromBottom(page.newer || distance > PILL_DISTANCE);
-            setLastPromptOff(promptOffset(el));
+            scheduleScrollState();
         }} onWheel={(e) => {
             readerInput.current = Date.now();
             if (wheelLeavesBottom(e.deltaY) && e.currentTarget.scrollTop > 0) pinned.current = false;
