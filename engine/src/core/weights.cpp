@@ -22,6 +22,10 @@
 #include <unistd.h>
 #endif
 
+#ifdef STRATA_Q4_LITE
+#include "strata/kernels/gdn_pairing.hpp"
+#endif
+
 namespace strata::core {
 namespace {
 
@@ -234,7 +238,11 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
 }
 
 bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
-                       const std::set<std::string>* skip) {
+                       const std::set<std::string>* skip
+#ifdef STRATA_Q4_LITE
+                       , int tp2_rank
+#endif
+                       ) {
     const std::string path = pack_dir + "/index.txt";
     std::FILE* idx = std::fopen(path.c_str(), "rb");
     if (!idx) { err = "cannot open " + path + " (run tools/pack_index.py)"; return false; }
@@ -575,6 +583,85 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         wr.file_id = r.file;
         wr.scales_fp16 = r.scales_fp16 != 0;
         wr.act_kind = r.act_kind;
+#ifdef STRATA_Q4_LITE
+        if ((tp2_rank == 0 || tp2_rank == 1) && r.name.rfind("blk.", 0) == 0 && !wr.quantized()) {
+            auto slice_v_ranges = [&](int64_t total_v, int64_t (&off)[2], int64_t (&len)[2]) -> int {
+#if defined(STRATA_GDN_PAIR_GROUPED)
+                off[0] = (int64_t) tp2_rank * (total_v / 2);
+                len[0] = total_v / 2;
+                return 1;
+#else
+                const int64_t q = total_v / 4;
+                off[0] = (int64_t) tp2_rank * q;
+                len[0] = q;
+                off[1] = 2 * q + (int64_t) tp2_rank * q;
+                len[1] = q;
+                return 2;
+#endif
+            };
+            const bool is_conv = r.name.ends_with(".ssm_conv1d.weight") && wr.ne0 == 4 && wr.ne1 == 8192 && wr.kind == WeightKind::F32;
+            const bool is_ab = (r.name.ends_with(".ssm_alpha.weight") || r.name.ends_with(".ssm_beta.weight")) &&
+                               wr.ne0 == 2048 && wr.ne1 == 32 && wr.kind == WeightKind::Bf16InF32;
+            const bool is_dt_a = (r.name.ends_with(".ssm_dt.bias") || r.name.ends_with(".ssm_a")) &&
+                                 wr.ne0 == 32 && wr.ne1 <= 1 && wr.kind == WeightKind::F32;
+            if (is_conv || is_ab || is_dt_a) {
+                std::vector<uint8_t> full_b((size_t) wr.bytes), sl_b;
+                if (cudaMemcpy(full_b.data(), wr.data, (size_t) wr.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = "TP2 weight slice D2H failed for " + r.name;
+                    cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+                    return false;
+                }
+                if (is_conv) {
+                    const size_t rb = 4u * sizeof(float);
+                    sl_b.resize(4096u * rb);
+                    size_t dst_r = 0;
+                    auto copy_rows = [&](int64_t r0, int64_t nr) {
+                        std::memcpy(sl_b.data() + dst_r * rb, full_b.data() + (size_t) r0 * rb, (size_t) nr * rb);
+                        dst_r += (size_t) nr;
+                    };
+                    copy_rows((int64_t) tp2_rank * 1024, 1024);          // Q half
+                    copy_rows(2048 + (int64_t) tp2_rank * 1024, 1024);   // K half
+                    int64_t vo[2], vl[2];
+                    const int nv = slice_v_ranges(4096, vo, vl);
+                    for (int si = 0; si < nv; ++si) copy_rows(4096 + vo[si], vl[si]);
+                    wr.ne1 = 4096;
+                    wr.elements = wr.ne0 * wr.ne1;
+                    wr.bytes = sl_b.size();
+                } else if (is_ab) {
+                    const size_t rb = 2048u * sizeof(uint16_t);
+                    sl_b.resize(16u * rb);
+                    int64_t vo[2], vl[2];
+                    const int nv = slice_v_ranges(32, vo, vl);
+                    size_t dst_r = 0;
+                    for (int si = 0; si < nv; ++si) {
+                        std::memcpy(sl_b.data() + dst_r * rb, full_b.data() + (size_t) vo[si] * rb, (size_t) vl[si] * rb);
+                        dst_r += (size_t) vl[si];
+                    }
+                    wr.ne1 = 16;
+                    wr.elements = wr.ne0 * wr.ne1;
+                    wr.bytes = sl_b.size();
+                } else {
+                    const size_t eb = sizeof(float);
+                    sl_b.resize(16u * eb);
+                    int64_t vo[2], vl[2];
+                    const int nv = slice_v_ranges(32, vo, vl);
+                    size_t dst_e = 0;
+                    for (int si = 0; si < nv; ++si) {
+                        std::memcpy(sl_b.data() + dst_e * eb, full_b.data() + (size_t) vo[si] * eb, (size_t) vl[si] * eb);
+                        dst_e += (size_t) vl[si];
+                    }
+                    wr.ne0 = 16;
+                    wr.elements = 16;
+                    wr.bytes = sl_b.size();
+                }
+                if (cudaMemcpy(const_cast<void*>(wr.data), sl_b.data(), sl_b.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "TP2 weight slice H2D failed for " + r.name;
+                    cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+                    return false;
+                }
+            }
+        }
+#endif
         table_[r.name] = wr;
 
         ++report_.tensors;

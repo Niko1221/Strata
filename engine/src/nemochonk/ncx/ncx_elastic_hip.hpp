@@ -9,9 +9,21 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace ncx {
+
+static inline bool is_recoverable_vmm_err(hipError_t e) {
+    return e == hipErrorOutOfMemory || e == hipErrorMemoryAllocation ||
+           e == hipErrorNotSupported || e == hipErrorInvalidValue;
+}
+
+static inline void clear_recoverable_vmm_err(hipError_t e) {
+    if (is_recoverable_vmm_err(e) && hipPeekAtLastError() == e) {
+        (void)hipGetLastError();
+    }
+}
 
 #if defined(__HIPCC__)
 static __global__ void k_elastic_selftest_fill(uint32_t* p, uint32_t n, uint32_t tag) {
@@ -51,11 +63,47 @@ public:
     }
 
     static bool supported(int dev) {
+#if defined(__linux__)
+        // #7884: Linux ROCm hipMemUnmap -> hipMemMap on RDNA2 (gfx103x, e.g., RX 6700 XT gfx1031) triggers fatal
+        // AMDKFD GPU Memory Faults + hangs on reset/remap cycles even when the 2-chunk selftest passes.
+        // Route Linux RDNA2 --kv-grow to #11860 elastic dynamic hipMalloc (in-place pool-tail borrow, 0 VMM churn)
+        // unless explicitly forced with NCX_ELASTIC_KV=2.
+        {
+            const char* ek = std::getenv("NCX_ELASTIC_KV");
+            const bool force_vmm = (ek != nullptr && std::atoi(ek) >= 2);
+            if (!force_vmm) {
+                hipDeviceProp_t prop{};
+                if (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+                    std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) {
+                    static unsigned logged_mask = 0u;
+                    if (dev >= 0 && dev < 31 && (logged_mask & (1u << dev)) == 0u) {
+                        logged_mask |= (1u << dev);
+                        std::fprintf(stderr,
+                                     "[ncx] HIP VMM disabled by default on Linux %s "
+                                     "(ROCm hipMemUnmap->hipMemMap UTCL2 fault, #7884); "
+                                     "routing --kv-grow to elastic dynamic hipMalloc (#11860)\n",
+                                     prop.gcnArchName);
+                    }
+                    return false;
+                }
+                (void)hipGetLastError();
+            }
+        }
+#endif
         int v = 0;
-        if (hipDeviceGetAttribute(&v, hipDeviceAttributeVirtualMemoryManagementSupported, dev) != hipSuccess || !v) return false;
-        static int ok = -1;
-        if (ok < 0) ok = selftest(dev) ? 1 : 0;
-        return ok == 1;
+        const hipError_t e = hipDeviceGetAttribute(&v, hipDeviceAttributeVirtualMemoryManagementSupported, dev);
+        if (e != hipSuccess) {
+            clear_recoverable_vmm_err(e);
+            return false;
+        }
+        if (!v) return false;
+        // Cache selftest per device so dual-GPU machines (e.g., gfx1100 dev=0 + gfx1031 dev=1) never alias state.
+        static int ok_dev[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        if (dev >= 0 && dev < 16) {
+            if (ok_dev[dev] < 0) ok_dev[dev] = selftest(dev) ? 1 : 0;
+            return ok_dev[dev] == 1;
+        }
+        return selftest(dev);
     }
 
     // Exercise independent mappings and unmap->remap cycles (WDDM aliasing and Linux remap coherence, #9409).
@@ -109,10 +157,23 @@ public:
         prop_.location.id = dev;
         size_t gran = 0;
         const size_t cs = chunk_size();
-        if (bytes == 0 || cs == 0 || hipMemGetAllocationGranularity(&gran, &prop_, hipMemAllocationGranularityMinimum) != hipSuccess || gran == 0 || cs % gran != 0) return false;
-        const size_t n = (bytes + cs - 1) / cs;
+        if (bytes == 0 || cs == 0) return false;
+        const hipError_t ge = hipMemGetAllocationGranularity(&gran, &prop_, hipMemAllocationGranularityMinimum);
+        if (ge != hipSuccess) {
+            clear_recoverable_vmm_err(ge);
+            return false;
+        }
+        if (gran == 0 || cs % gran != 0) return false;
+        const size_t q = bytes / cs;
+        const size_t r = bytes % cs;
+        if (q > (SIZE_MAX / cs) - (r ? 1u : 0u)) return false;
+        const size_t n = q + (r ? 1u : 0u);
         void* p = nullptr;
-        if (hipMemAddressReserve(&p, n * cs, ((cs & (cs - 1)) == 0) ? cs : 0, nullptr, 0) != hipSuccess) return false;
+        const hipError_t re = hipMemAddressReserve(&p, n * cs, ((cs & (cs - 1)) == 0) ? cs : 0, nullptr, 0);
+        if (re != hipSuccess || !p) {
+            if (re != hipSuccess) clear_recoverable_vmm_err(re);
+            return false;
+        }
         base_ = static_cast<uint8_t*>(p);
         h_.assign(n, nullptr);
         mapped_ = 0;
@@ -128,21 +189,39 @@ public:
 
     // make [0, bytes) backed by device memory; defer_flush lets callers flush once across all buffers
     bool ensure(size_t bytes, bool* defer_flush = nullptr) {
-        if (chunk_size() == 0) return false;
-        const size_t need = (bytes + chunk_size() - 1) / chunk_size();
+        const size_t cs = chunk_size();
+        if (cs == 0) return false;
+        const size_t q = bytes / cs;
+        const size_t r = bytes % cs;
+        if (q > (SIZE_MAX / cs) - (r ? 1u : 0u)) return false;
+        const size_t need = q + (r ? 1u : 0u);
         if (need > h_.size()) return false;
         const size_t prev_mapped = mapped_;
         bool ok = true;
         while (mapped_ < need) {
             hipMemGenericAllocationHandle_t h = nullptr;
-            if (hipMemCreate(&h, chunk_size(), &prop_, 0) != hipSuccess) { ok = false; break; }
-            uint8_t* at = base_ + mapped_ * chunk_size();
-            if (hipMemMap(at, chunk_size(), 0, h, 0) != hipSuccess) { hipMemRelease(h); ok = false; break; }
+            hipError_t e = hipMemCreate(&h, cs, &prop_, 0);
+            if (e != hipSuccess) { clear_recoverable_vmm_err(e); ok = false; break; }
+            uint8_t* at = base_ + mapped_ * cs;
+            e = hipMemMap(at, cs, 0, h, 0);
+            if (e != hipSuccess) {
+                if (hipMemRelease(h) == hipSuccess) clear_recoverable_vmm_err(e);
+                ok = false;
+                break;
+            }
             hipMemAccessDesc acc = {};
             acc.location = prop_.location;
             acc.flags = hipMemAccessFlagsProtReadWrite;
-            if (hipMemSetAccess(at, chunk_size(), &acc, 1) != hipSuccess) { hipMemUnmap(at, chunk_size()); hipMemRelease(h); if (mapped_ + 1 > unmapped_hi_) unmapped_hi_ = mapped_ + 1; ok = false; break; }
-            if (std::getenv("NCX_EKV_LOG")) std::fprintf(stderr, "[ekv] chunk handle %p at %p size %zu\n", (void*)h, (void*)at, chunk_size());
+            e = hipMemSetAccess(at, cs, &acc, 1);
+            if (e != hipSuccess) {
+                const hipError_t ue = hipMemUnmap(at, cs);
+                const hipError_t re = hipMemRelease(h);
+                if (ue == hipSuccess && re == hipSuccess) clear_recoverable_vmm_err(e);
+                if (mapped_ + 1 > unmapped_hi_) unmapped_hi_ = mapped_ + 1;
+                ok = false;
+                break;
+            }
+            if (std::getenv("NCX_EKV_LOG")) std::fprintf(stderr, "[ekv] chunk handle %p at %p size %zu\n", (void*)h, (void*)at, cs);
             h_[mapped_++] = h;
         }
         if (mapped_ > prev_mapped && prev_mapped < unmapped_hi_) flush_pending_ = true;
@@ -157,7 +236,7 @@ public:
             }
         }
         if (do_memset) {
-            if (hipMemset(base_ + prev_mapped * chunk_size(), 0, (mapped_ - prev_mapped) * chunk_size()) != hipSuccess ||
+            if (hipMemset(base_ + prev_mapped * cs, 0, (mapped_ - prev_mapped) * cs) != hipSuccess ||
                 hipDeviceSynchronize() != hipSuccess) return false;
         }
         return true;
@@ -165,12 +244,13 @@ public:
 
     // give back everything above `bytes` (the stream must be idle)
     void trim(size_t bytes) {
-        if (chunk_size() == 0) return;
-        const size_t keep = (bytes + chunk_size() - 1) / chunk_size();
+        const size_t cs = chunk_size();
+        if (cs == 0) return;
+        const size_t keep = (bytes / cs) + ((bytes % cs) ? 1u : 0u);
         if (mapped_ > keep && mapped_ > unmapped_hi_) unmapped_hi_ = mapped_;
         while (mapped_ > keep) {
             --mapped_;
-            hipMemUnmap(base_ + mapped_ * chunk_size(), chunk_size());
+            hipMemUnmap(base_ + mapped_ * cs, cs);
             hipMemRelease(h_[mapped_]);
             h_[mapped_] = nullptr;
         }

@@ -80,11 +80,11 @@ def engine_plan(cfg, components=None) -> dict | None:
         be = str((cfg or {}).get("backend") or "cuda").strip().lower()
         if be not in F.MAIN_BACKENDS:
             return None
-        have = shape_engine.newest_version(F.SHAPE, components)
+        have = shape_engine.newest_version(F.SHAPE, components, backend=be)
         pkg = shape_engine.planned_package(F.SHAPE, components)
         lacks: list[str] = []
         if have:
-            lacks = sorted(w for w in F.planned_features(components, be) if not F.engine_declares(w, components))
+            lacks = sorted(w for w in F.planned_features(components, be) if not F.engine_declares(w, components, backend=be))
         older = pkg is not None and (not have or ec._version_key(str(pkg.version)) > ec._version_key(str(have)))
         if have and not older and not lacks:
             return None
