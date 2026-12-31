@@ -664,6 +664,15 @@ static double best_look_k(const MtpState& m, double q, int avail, int kmax, int&
     return best;
 }
 
+static void reset_verify_costs(MtpState& m) {
+    for (int t = 1; t <= MtpState::HIST_SLOTS; ++t) {
+        m.cw[t] = 0.0;
+        m.cn[t] = m.seen[t] = 0;
+        m.last_t[t] = 0;
+    }
+    m.cal_plain_left = 3;  // one cold step and two measured single-row steps
+}
+
 void mtp_begin_request(Engine& E, const int32_t* prompt, int n) {
     MtpState& m = E.mtp;
     if (!m.loaded) return;
@@ -673,8 +682,7 @@ void mtp_begin_request(Engine& E, const int32_t* prompt, int n) {
     m.since_mtp = 0;
     if (m.last_req_ctx < 0 || std::abs(n - m.last_req_ctx) > 2048) {
         m.cost_tick += 128;
-        for (int t = 1; t <= MtpState::HIST_SLOTS; ++t) { m.cn[t] = 0; m.seen[t] = 0; }
-        m.cal_plain_left = 3;  // 1 cold + 2 measured plain steps to anchor exact c1 at this context depth
+        reset_verify_costs(m);
     } else if (!cost_fresh(m, 1)) {
         m.cal_plain_left = 2;
     } else {
@@ -911,6 +919,13 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     MtpState& m = E.mtp;
     constexpr int32_t EOS = 2;
     const bool sampled = static_cast<bool>(sample_row);
+    const bool ordered = E.is_gguf && !peer0 && !sampled;
+    // Ordered verification can stop at the first rejection. Its timings
+    // cannot price a batch of the same proposed width, or vice versa.
+    if (m.ordered_costs != ordered) {
+        reset_verify_costs(m);
+        m.ordered_costs = ordered;
+    }
     emitted.clear();
     stop = false;
     ++m.cycles;
@@ -1086,7 +1101,6 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
 
     int32_t am[MtpState::HIST_SLOTS];
     int n_acc = 0;
-    const bool ordered = E.is_gguf && !peer0 && !sampled;
     if (ordered) {
         // GGUF misses use different arithmetic on the CPU and GPU. Even a
         // fully accepted batch delays expert promotions between its rows.
