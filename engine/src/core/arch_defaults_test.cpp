@@ -1,5 +1,6 @@
 // src/core/arch_defaults_test.cpp - the per-architecture default table (no GPU needed).
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/gfx103_extra.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
@@ -999,6 +1000,16 @@ int main() {
             CHECK(arch_default_env(a, false, true).empty());
             CHECK(prompt_f16_resolve(nullptr, a, false, false));
             CHECK(prompt_f16_resolve(nullptr, a, false, true));
+#if defined(STRATA_Q4_LITE)
+            // #12248 & #12358/#12488: keep STRATA_PCIE_SIDE Linux-only on Q4-Lite (Windows WDDM decode -19..-26% regression)
+            // and keep STRATA_MMVQ_WIDE_EXACT=1 on both Linux and Windows RDNA2.
+            const auto lin103 = strata::core::gfx103_discrete_exact_env(a, false, false);
+            const auto win103 = strata::core::gfx103_discrete_exact_env(a, false, true);
+            CHECK(contains(lin103, "STRATA_PCIE_SIDE"));
+            CHECK(!contains(win103, "STRATA_PCIE_SIDE"));
+            CHECK(contains(lin103, "STRATA_MMVQ_WIDE_EXACT"));
+            CHECK(contains(win103, "STRATA_MMVQ_WIDE_EXACT"));
+#endif
         }
         // NVIDIA per-arch separation: Turing (75) != Ampere (80/86) != Ada (89) != Blackwell (120) != GB10 (121).
         using namespace strata;

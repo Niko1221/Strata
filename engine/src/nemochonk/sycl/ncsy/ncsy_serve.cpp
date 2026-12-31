@@ -14,6 +14,10 @@
 #include <random>
 #include <unordered_set>
 
+// ncx_vision_img.cpp (linked via ncsy_vision_cpu): image file -> normalised [3,H,W] float for the Pixtral encoder.
+bool ncx_load_image_rgb(const std::string& path, int target_h, int target_w, std::vector<float>& chw,
+                        int* out_h = nullptr, int* out_w = nullptr, int max_side = 1540);
+
 namespace ncsy {
 
 namespace {
@@ -50,6 +54,18 @@ struct Ckpt {
 };
 
 constexpr size_t kSsm = 24 * 64 * 128, kPrev = 3 * 16896;
+
+// Image files arrive as percent-encoded paths (image=<path> in the GEN line); the wrapper writes uploads to files.
+static std::string pct_decode(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == (char)37 && i + 2 < s.size() && std::isxdigit((unsigned char)s[i + 1]) && std::isxdigit((unsigned char)s[i + 2])) {
+            o.push_back((char)std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
+            i += 2;
+        } else o.push_back(s[i]);
+    }
+    return o;
+}
 
 void ckpt_save(Engine& e, Ckpt& c, bool save_mtp) {
     const size_t n = e.gdp_S.size();
@@ -147,6 +163,16 @@ double pipe_slice_ms() {
         return std::max(0.0, std::atof(v));
     }();
     return ms;
+}
+
+// Solo-decode DMTP-5 in --parallel > 1 mode (default ON when DMTP-5 drafter is loaded; NCSY_SOLO_MTP=0 opts out).
+// Uses DMTP-5 whenever exactly 1 slot is decoding (B == 1) and seamlessly falls back to batched decode for B >= 2.
+bool solo_mtp_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("NCSY_SOLO_MTP");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
 }
 
 int choose_pipe_chunk(int rem, int max_ch) {
@@ -530,8 +556,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
     const int V = e.V;
     const int tmax = e.CH;
     const bool serve_mtp = e.mtp.loaded && e.o.spec;
-    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=0 prefix_cache=%d\n",
-                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>((e.ram_bytes + e.page_bytes) >> 20), serve_mtp ? 1 : 0, so.prefix_cache ? 1 : 0);
+    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
+                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>((e.ram_bytes + e.page_bytes) >> 20), serve_mtp ? 1 : 0, e.has_vision() ? 1 : 0, so.prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.o.max_ctx);
     std::fflush(stdout);
 
@@ -541,13 +567,14 @@ int run_serve(Engine& e, const ServeOpts& so) {
     e.reset();
     GpuSampler gsampler;
     gsampler.init(e);
+    bool no_ckpt = false;  // per-request: image requests neither reuse nor save checkpoints (v1)
     auto prune = [&]() {
         for (size_t i = 0; i < cks.size();) {
             if (lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + static_cast<long>(i)); else ++i;
         }
     };
     auto add_ckpt = [&](bool save_mtp) {
-        if (!so.prefix_cache || e.past < 16) return;
+        if (no_ckpt || !so.prefix_cache || e.past < 16) return;
         for (auto& c : cks) {
             if (c.toks.size() == static_cast<size_t>(e.past) && lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
                 if (save_mtp && !c.has_mtp) ckpt_save(e, c, true);
@@ -591,6 +618,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             uint64_t seed = 0;
             bool has_seed = false;
             bool prefill_only = false, has_img = false;
+            std::vector<std::string> image_paths;
             std::string tok, csv;
             while (iss >> tok) {
                 const size_t eq = tok.find('=');
@@ -606,7 +634,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                     if (endp != v.c_str() && *endp == '\0') { seed = static_cast<uint64_t>(uv); has_seed = true; }
                 }
                 else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
-                else if (k == "image") has_img = true;
+                else if (k == "image") { has_img = true; image_paths.push_back(pct_decode(v)); }
                 // predict= (a draft source of the verify loop in the CUDA engine) is ignored: this engine does not draft
             }
             if (prefill_only) max_new = 0;
@@ -628,7 +656,48 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 for (int t : ids) if (t < 0 || t >= V) { bad = true; break; }
                 if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
             }
-            if (has_img) { std::printf("ERR images_not_enabled\n"); std::fflush(stdout); continue; }
+            std::vector<uint16_t> img_emb_storage;
+            bool has_new_img = false;
+            no_ckpt = false;
+            e.img_rows = nullptr; e.img_total = 0; e.img_next = 0;
+            if (has_img) {
+                if (!e.vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
+                size_t total_new = 0;
+                bool bad = false;
+                for (const std::string& path : image_paths) {
+                    std::vector<float> chw;
+                    int ih = 0, iw = 0;
+                    double vms[4];
+                    std::string verr;
+                    std::vector<uint16_t> emb;
+                    try {
+                        if (!ncx_load_image_rgb(path, 0, 0, chw, &ih, &iw) || !e.vis->encode(chw.data(), ih, iw, emb, vms, verr)) {
+                            std::printf("ERR image_failed %s\n", verr.c_str());
+                            bad = true;
+                            break;
+                        }
+                    } catch (const std::exception& ex) {
+                        std::printf("ERR image_failed %s\n", ex.what());
+                        bad = true;
+                        break;
+                    }
+                    total_new += emb.size() / static_cast<size_t>(e.D);
+                    img_emb_storage.insert(img_emb_storage.end(), emb.begin(), emb.end());
+                }
+                if (bad) { std::fflush(stdout); continue; }
+                size_t n_img_tok = 0;
+                for (int t : ids) if (t == 10) ++n_img_tok;  // [IMG] placeholders (image_token_id 10)
+                if (n_img_tok != total_new) {
+                    std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n_img_tok, total_new);
+                    std::fflush(stdout);
+                    continue;
+                }
+                e.img_rows = img_emb_storage.data();
+                e.img_total = total_new;
+                e.img_next = 0;
+                has_new_img = total_new > 0;
+                no_ckpt = has_new_img;  // v1: image requests neither reuse nor save checkpoints
+            }
             if (static_cast<int>(ids.size()) >= e.o.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
             std::mt19937_64 rng(has_seed ? seed : ncsy_random_seed());
             const long h0 = e.n_hit, m0 = e.n_miss;
@@ -636,7 +705,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             // ---- choose the checkpoint to resume from ----
             int reused = 0;
             const Ckpt* best = nullptr;
-            if (so.prefix_cache) {
+            if (so.prefix_cache && !has_new_img) {
                 for (auto& c : cks) {
                     const size_t pc = c.toks.size();
                     if (pc >= ids.size()) continue;
@@ -662,7 +731,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             // ---- prefill ----
             const int n = static_cast<int>(ids.size());
             static const bool allow_spec_sampled = !std::getenv("NCSY_SPEC_SAMPLED") || std::atoi(std::getenv("NCSY_SPEC_SAMPLED")) != 0;
-            const bool use_spec_req = serve_mtp && (temp <= 0.f || allow_spec_sampled);
+            const bool use_spec_req = serve_mtp && (temp <= 0.f || allow_spec_sampled) && !has_new_img;
             bool mtp_have_prev = false;
             if (use_spec_req) {
                 e.mtp.reset_stats();
@@ -1037,11 +1106,16 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
     const int n_gpus = e1 ? 2 : 1;
     const int vram_exps = e1 ? (e0.n_resident + e1->n_resident) : e0.n_resident;
     const int cache_mib = static_cast<int>(((e0.ram_bytes + e0.page_bytes) + (e1 ? (e1->ram_bytes + e1->page_bytes) : 0ull)) >> 20);
-    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=0 images=0 prefix_cache=%d\n",
+    const bool solo_mtp = solo_mtp_enabled() && e_out.mtp.loaded && e_out.mtp.rb_ready && (!e1 || e0.mtp.rb_ready);
+    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=0 prefix_cache=%d\n",
                 n_gpus, static_cast<int>(e0.lids.size()), V, e0.CH, vram_exps, static_cast<int>(e0.ents.size()),
-                vram_exps, static_cast<int>(e0.ents.size()), cache_mib, so.prefix_cache ? 1 : 0);
+                vram_exps, static_cast<int>(e0.ents.size()), cache_mib, solo_mtp ? 1 : 0, so.prefix_cache ? 1 : 0);
     std::printf("READY %d stop multi=%d\n", max_ctx, num_slots);
     std::fflush(stdout);
+    if (solo_mtp) {
+        std::fprintf(stderr, "[ncsy] solo-decode DMTP-5 active in multi-slot serve (default ON; NCSY_SOLO_MTP=0 to disable)\n");
+        std::fflush(stderr);
+    }
 
     struct SlotCkpt {
         Ckpt c0, c1;
@@ -1069,6 +1143,7 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
         double t_tg0 = 0.0;
         int gen_cnt = 0;
         int32_t next_tok = 0;
+        uint64_t mtp_accepted = 0, mtp_drafted = 0;
     };
 
     std::vector<ServeSlot> slots(static_cast<size_t>(num_slots));
@@ -1091,6 +1166,8 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
 
     uint64_t tick = 0;
     uint64_t admit_seq = 0;
+    int mtp_owner_slot = -1;
+    std::vector<int32_t> mtp_em;
     const int ckpt_cap_per_slot = std::max(2, std::min(so.max_ckpts, 4));
 
     auto prune_slot = [&](ServeSlot& sl) {
@@ -1133,13 +1210,18 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
         } else if (sl.state == ServeSlot::DECODE) {
             add_ckpt_slot(sl);
         }
-        std::printf("DONE %lld %d %d %.2f %.2f %s 0 0 %d 0 0 0 0\n",
+        std::printf("DONE %lld %d %d %.2f %.2f %s %llu %llu %d 0 0 0 0\n",
                     sl.rid, sl.gen_cnt, static_cast<int>(sl.prompt_ids.size()),
-                    sl.pp_ms, tg_ms, reason, sl.reused);
+                    sl.pp_ms, tg_ms, reason,
+                    static_cast<unsigned long long>(sl.mtp_accepted),
+                    static_cast<unsigned long long>(sl.mtp_drafted), sl.reused);
         std::fflush(stdout);
+        if (mtp_owner_slot == sl.idx) mtp_owner_slot = -1;
         sl.state = ServeSlot::IDLE;
         sl.rid = -1;
         sl.prompt_ids.clear();
+        sl.mtp_accepted = 0;
+        sl.mtp_drafted = 0;
         sl.last_used = ++tick;
     };
 
@@ -1303,6 +1385,8 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
                 sl.rng.seed(has_seed ? seed : ncsy_random_seed());
                 sl.prompt_ids = std::move(ids);
                 sl.gen_cnt = 0;
+                sl.mtp_accepted = 0;
+                sl.mtp_drafted = 0;
                 sl.pp_ms = 0.0;
                 sl.t_pp0 = now_s();
                 sl.t_last_pp = sl.t_pp0;
@@ -1502,10 +1586,66 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
                     if (sl.state != ServeSlot::DECODE) continue;
                     dec_slots[B] = sl.idx;
                     dec_toks[B] = sl.next_tok;
-                    sl.live.push_back(sl.next_tok);
                     ++B;
                 }
                 if (B == 0) break;
+                if (solo_mtp && B == 1 && !slice_expired) {
+                    ServeSlot& sl = slots[static_cast<size_t>(dec_slots[0])];
+                    e0.bind_slot(sl.idx);
+                    if (e1) e1->bind_slot(sl.idx);
+                    const int cur_past = e0.slots[static_cast<size_t>(sl.idx)].past;
+                    const int budget = std::min(sl.max_new - sl.gen_cnt, max_ctx - cur_past - 1);
+                    if (budget <= 0) {
+                        finish_slot(sl, "length");
+                        break;
+                    }
+                    if (mtp_owner_slot != sl.idx) {
+                        e_out.mtp.reset_ring(0);
+                        mtp_begin_request(e_out, sl.live.data(), static_cast<int>(sl.live.size()));
+                        e_out.sync();
+                        mtp_note_tokens(e_out, &sl.next_tok, 1);
+                        e_out.mtp.cal_plain_left = std::max(e_out.mtp.cal_plain_left, 1);
+                        mtp_owner_slot = sl.idx;
+                    }
+                    const uint64_t acc0 = e_out.mtp.accepted;
+                    const uint64_t dr0 = e_out.mtp.drafted;
+                    mtp_em.clear();
+                    bool stop = false;
+                    bool batch_ok = false;
+                    std::function<void(int)> prep_fn;
+                    std::function<int(int)> sample_fn;
+                    if (sl.temp > 0.f) {
+                        prep_fn = [&](int T) {
+                            batch_ok = gsampler.prepare_batch(e_out, T, sl.temp, sl.top_p, sl.min_p, sl.top_k);
+                        };
+                        sample_fn = [&](int r) {
+                            return batch_ok
+                                ? gsampler.sample_prepared_row(e_out, r, sl.temp, sl.top_p, sl.min_p, sl.top_k, sl.rng)
+                                : gsampler.sample_row_cpu(e_out, r, sl.temp, sl.top_p, sl.min_p, sl.top_k, sl.rng);
+                        };
+                    }
+                    mtp_spec_cycle(e_out, sl.next_tok, budget, mtp_em, stop, prep_fn, sample_fn,
+                                   e1 ? &e0 : nullptr, e1 ? h_stage.data() : nullptr);
+                    sl.mtp_accepted += (e_out.mtp.accepted - acc0);
+                    sl.mtp_drafted += (e_out.mtp.drafted - dr0);
+                    for (int32_t tk : mtp_em) {
+                        sl.live.push_back(sl.next_tok);
+                        std::printf("T %lld %d\n", sl.rid, tk);
+                        ++sl.gen_cnt;
+                        sl.next_tok = tk;
+                    }
+                    std::fflush(stdout);
+                    if (stop) {
+                        finish_slot(sl, "stop");
+                    } else if (sl.gen_cnt >= sl.max_new || e0.slots[static_cast<size_t>(sl.idx)].past + 1 >= max_ctx) {
+                        finish_slot(sl, "length");
+                    }
+                    break;
+                }
+                mtp_owner_slot = -1;
+                for (int b = 0; b < B; ++b) {
+                    slots[static_cast<size_t>(dec_slots[b])].live.push_back(dec_toks[b]);
+                }
                 if (e1) {
                     e0.forward_stage0_multi(dec_slots, dec_toks, B, h_stage.data());
                     e1->forward_stage1_multi(dec_slots, h_stage.data(), B);

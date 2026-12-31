@@ -208,12 +208,14 @@ int main() {
         cudaMemset(d_w, 0, w_alloc);
         cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
 
-        for (int M : {1, 4, 8}) {
+        for (int M : {1, 2, 3, 4, 8}) {
 #ifdef STRATA_Q4_LITE
-            if ((op.ggml_type == 8 && op.N < 100000) ||
-                (op.ggml_type == 12 && M == 4) ||
-                (op.ggml_type == 23 && M == 1)) {
-                std::printf("%-34s | %d |  (scoped to native_mmvq: faster E2E without unpack)\n", op.name, M);
+            const bool active_m = (op.N >= 100000) &&
+                ((op.ggml_type == 8 && (M == 2 || M == 3 || M == 4 || M == 8)) ||
+                 (op.ggml_type == 12 && M == 8) ||
+                 (op.ggml_type != 8 && op.ggml_type != 12 && (M == 4 || M == 8)));
+            if (!active_m) {
+                std::printf("%-34s | %d |  (scoped to native_mmvq/il: faster E2E without unpack, 0-ULP)\n", op.name, M);
                 continue;
             }
 #endif

@@ -14,6 +14,12 @@
 #include <dpct/dpct.hpp>
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#ifdef STRATA_Q4_LITE
+#ifdef STRATA_Q4S_BMG_AOT
+#include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kqp_b70.hpp"
+#endif
+#endif
 #include "../qwen4_bmg.hpp"
 
 #include <algorithm>
@@ -35,7 +41,64 @@ void ck(dpct::err0 e, const char *w) {
     */
 }
 
+#ifdef STRATA_Q4_LITE
+#ifdef STRATA_Q4S_BMG_AOT
+// A captured verifier can use different live block counts for each row.
+// Compare against the SIMD32 scorer with an explicit launch extent.
+bool live_scores(sycl::queue& q) {
+    const auto shape = k::qsa_real_shapes();
+    constexpr int rows = 8, stride = 33792 / 4 + 2;
+    const size_t pooled = size_t(stride) * shape.idx_dim;
+    const size_t inputs = pooled + shape.idx_dim + rows * shape.idx_dim * shape.idx_n_head;
+    std::vector<float> src(inputs), ref(rows * stride), got(rows * stride);
+    std::mt19937 rng(147);
+    std::uniform_real_distribution<float> value(-1.f, 1.f);
+    for (float& x : src) x = value(rng);
+    auto* data = sycl::malloc_device<float>(inputs + 2 * ref.size(), q);
+    auto* step = sycl::malloc_device<int32_t>(rows * k::kStepCount, q);
+    if (!data || !step) {
+        sycl::free(data, q);
+        sycl::free(step, q);
+        return false;
+    }
+    q.memcpy(data, src.data(), inputs * sizeof(float));
+    auto* tail = data + pooled;
+    auto* queries = tail + shape.idx_dim;
+    auto* a = data + inputs;
+    auto* b = a + ref.size();
+    int32_t st[rows * k::kStepCount]{};
+    // Reverse order, partial blocks, shared block boundaries and the capacity limit.
+    constexpr int cells[rows] = {33792, 32769, 32771, 8192, 4099, 4098, 2051, 1};
+    for (int i = 0; i < rows; ++i) {
+        auto* row = st + i * k::kStepCount;
+        row[k::kStepPos] = cells[i] - 1;
+        row[k::kStepNKv] = cells[i];
+        row[k::kStepNBid] = cells[i] / shape.idx_block;
+        row[k::kStepWidth] = k::qsa_selection_width(cells[i], shape);
+    }
+    q.memcpy(step, st, sizeof(st));
+    bool ok = true;
+    for (int n = 1; n <= rows && ok; ++n) {
+        q.memset(a, 0xff, 2 * ref.size() * sizeof(float));
+        k::qsa_block_scores(data, tail, queries, step, n, stride, shape, a, &q, stride);
+        ok = k::q4s_block_scores(data, tail, queries, step, n, stride, shape, b, &q, 0);
+        q.memcpy(ref.data(), a, ref.size() * sizeof(float));
+        q.memcpy(got.data(), b, got.size() * sizeof(float)).wait_and_throw();
+        if (std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float))) {
+            std::fprintf(stderr, "Qwen4 score mismatch with %d rows\n", n);
+            ok = false;
+        }
+    }
+    sycl::free(step, q);
+    sycl::free(data, q);
+    return ok;
+}
+#endif
+
+bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted, [[maybe_unused]] bool live = false) {
+#else
 bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted) {
+#endif
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t max_blocks = capacity / s.idx_block + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
     std::vector<int32_t> steps((size_t) (nq * k::kStepCount));
@@ -86,6 +149,21 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
        "upload");
     const int64_t active = counted ? steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1 : -1;
     std::vector<int32_t> a((size_t) (nq * cap)), b(a.size());
+#ifdef STRATA_Q4_LITE
+    auto selected = [&] {
+#ifdef STRATA_Q4S_BMG_AOT
+        if (live) {
+            if (!k::q4s_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new,
+                                   &dpct::get_in_order_queue(), 0)) {
+                std::fputs("device top-k dispatch declined the live-block test\n", stderr);
+                std::exit(1);
+            }
+            return;
+        }
+#endif
+        k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active);
+    };
+#endif
     auto same = [&](const std::vector<float> &sc) -> int64_t {
         /*
         DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
@@ -106,7 +184,11 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
                                 .wait()),
            "memset");
         k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr);
+#ifdef STRATA_Q4_LITE
+        selected();
+#else
         k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active);
+#endif
         ck(DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()),
            "sync");
         ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
@@ -130,6 +212,42 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
       std::exit(1);
     }
     };
+#ifdef STRATA_Q4_LITE
+    if (live) {
+        // Force a cutoff in the interior and in each overflow bin. Include
+        // ties that straddle the last cell and preserve the partial block.
+        for (float first : {1.f, 1e-8f, 1e6f}) {
+            auto narrow = scores;
+            for (int64_t i = 0; i < nq; ++i) {
+                auto* row = narrow.data() + i * max_blocks;
+                const int full = steps[i * k::kStepCount + k::kStepNBid];
+                row[0] = first;
+                for (int b = 1; b < full; ++b)
+                    row[b] = 1.f + float(b % 19) / 256.f;
+            }
+            if (same(narrow) != nq) return false;
+        }
+        // At the cutoff the fast path can inspect one key per subgroup.
+        // Exercise the 32-key limit and the first bin that requires a
+        // further histogram pass. Some candidates have identical scores.
+        if (ctx >= 4101) {
+            for (int count : {2, 31, 32, 33}) {
+                auto bin = scores;
+                for (int64_t i = 0; i < nq; ++i) {
+                    auto* row = bin.data() + i * max_blocks;
+                    const int full = steps[i * k::kStepCount + k::kStepNBid];
+                    std::fill_n(row, full + 1, .5f);
+                    row[0] = 1.f;
+                    std::fill_n(row + 1, 510, 1.25f);
+                    for (int j = 1; j < count; ++j)
+                        row[510 + j] = 1.f + float(j % 5) / 32768.f;
+                    row[full] = 2.f;
+                }
+                if (same(bin) != nq) return false;
+            }
+        }
+    }
+#endif
     const int64_t same_tied = same(tied), same_equal = same(equal), same_cont = same(scores);   // d_scores: continuous
     dpct::event_ptr e0, e1;
     ck(DPCT_CHECK_ERROR(e0 = new sycl::event()), "event");
@@ -169,7 +287,11 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
     }
     };
     const float t_ref = timed([&] { k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr); });
+#ifdef STRATA_Q4_LITE
+    const float t_new = timed([&] { selected(); });
+#else
     const float t_new = timed([&] { k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active); });
+#endif
     dpct::destroy_event(e0); dpct::destroy_event(e1);
     sycl::free(d_steps, dpct::get_in_order_queue());
         sycl::free(d_scores, dpct::get_in_order_queue());
@@ -190,6 +312,19 @@ int main(int argc, char** argv) {
     auto& queue = dpct::get_in_order_queue();
     if (strata::qwen4_bmg::verify(queue.get_device()))
         strata::qwen4_bmg::resident_serving.store(true, std::memory_order_relaxed);
+#ifdef STRATA_Q4_LITE
+#ifdef STRATA_Q4S_BMG_AOT
+    if (argc == 2 && std::strcmp(argv[1], "--qwen4-live") == 0) {
+        if (!strata::qwen4_bmg::resident() || !strata::kqp_b70::enabled(queue.get_device())) return 77;
+        if (!live_scores(queue)) return 1;
+        // Include a mixed window at the two-keys-per-lane boundary, a
+        // partial final block, and a long request using all nine keys per lane.
+        for (int rows : {2050, 4101, 8195, 32768, 33792})
+            if (!run_case(rows, 8, 1, 33792, false, true)) return 1;
+        return 0;
+    }
+#endif
+#endif
     if (argc > 1 && std::strcmp(argv[1], "--selftest") == 0) {
         // {context, capacity}: both sides of the register kernel's reach (33,792 blocks = 135,168 cells), short
         // contexts under a long capacity (fewer blocks than the kernel's threads; a prompt batch below the dispatch's

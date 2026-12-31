@@ -1,6 +1,10 @@
 #pragma once
 #include "../qwen4_bmg.hpp"
 #include "../qwen4_hc.hpp"
+#ifdef STRATA_Q4_LITE
+#include "qwen4_gdn_q5.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#endif
 #include "../qwen4_hc_up_q6.hpp"
 #include "../qwen4_hc_down_q8.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -22,6 +26,9 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
     using namespace strata::qwen4_bmg;
     auto& q = dpct::get_in_order_queue();
     if (!verify(q.get_device())) return 77;
+#ifdef STRATA_Q4_LITE
+    resident_serving.store(true, std::memory_order_relaxed);
+#endif
     constexpr int M = 8, N = 2048, HC = 4, LR = 256, D = N * HC, qbytes = N / 32 * 36;
     auto gguf = q8_gguf ? std::make_unique<strata::GgufFile>(q8_gguf) : nullptr;
     const char* name = gguf ? "HC Q8 down/inject" : "HC Q6";
@@ -57,10 +64,20 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
     };
     auto f32 = [&](int count) { return allocate.template operator()<float>(count); };
     auto u16 = [&](int count) { return allocate.template operator()<uint16_t>(count); };
+#ifdef STRATA_Q4_LITE
+    std::vector<uint8_t> host_packed(hc_down_inject_q8_bytes);
+#else
     std::vector<uint8_t> host_packed(gguf ? hc_down_inject_q8_bytes : hc_up_elements);
+#endif
     std::vector<uint16_t> host_down(LR * D), host_up(D * LR), host_inject(HC * D);
     std::vector<float> host_norm(D);
     auto* packed = allocate.template operator()<uint8_t>(host_packed.size());
+#ifdef STRATA_Q4_LITE
+    std::vector<uint8_t> host_q6(hc_up_elements);
+    auto* q6 = allocate.template operator()<uint8_t>(host_q6.size());
+    std::vector<uint8_t> host_columns(hc_up_column_bytes);
+    auto* columns = allocate.template operator()<uint8_t>(host_columns.size());
+#endif
     auto *wd = u16(LR * D), *wu = u16(D * LR), *wi = u16(HC * D);
     auto *wn = f32(D), *R = f32(M * D), *bo = f32(M * N), *inj = f32(M * HC), *xn = f32(M * D);
     std::mt19937 random(20261207);
@@ -69,16 +86,49 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
     for (auto& v : host_r) v = sample(random);
     for (auto& v : host_bo) v = sample(random);
     for (auto& v : host_inj) v = sample(random);
+#ifdef STRATA_Q4_LITE
+    // Keep the original expected update. A zero shared gate logit
+    // supplies one half. Distribute the other half over all eight
+    // possible route ranks, with a different active rank in each column.
+    auto* route_counts = allocate.template operator()<int>(2);
+    auto* partial = f32(M * 8 * N);
+    auto* weights = f32(M * 8);
+    auto* gates = f32(M);
+    std::vector<float> terms(M * 8 * N);
+    std::vector<float> routes(M * 8);
+    for (int t = 0; t < M; ++t) {
+        for (int r = 0; r < 8; ++r) routes[t * 8 + r] = 1.f / float(2 << r);
+        for (int i = 0; i < N; ++i) {
+            const int rank = (t + i) % 8;
+            terms[(t * 8 + rank) * N + i] = host_bo[t * N + i] * float(1 << rank);
+        }
+    }
+    q.memcpy(partial, terms.data(), terms.size() * sizeof(float));
+    q.memcpy(weights, routes.data(), routes.size() * sizeof(float));
+    q.memset(gates, 0, M * sizeof(float));
+    const Qwen4RoutedTerms join{route_counts, partial, weights, gates};
+#endif
     constexpr size_t row_words = LR + 2 * HC + N + D;
     float *ref = f32(M * row_words), *got = f32(M * row_words);
     auto *ref_q8 = allocate.template operator()<uint8_t>(M * qbytes), *got_q8 = allocate.template operator()<uint8_t>(M * qbytes);
+#ifdef STRATA_Q4_LITE
+    auto* stage = allocate.template operator()<Qwen4GdnQ5Input>(M + 1);
+    auto* reference = allocate.template operator()<Qwen4GdnQ5Input>(M);
+    constexpr size_t prepared_bytes = sizeof(Qwen4GdnQ5Input);
+    std::vector<uint8_t> actual_stage((M + 1) * prepared_bytes), expected_stage((M + 1) * prepared_bytes, 0xa5);
+    int checked_stage = 0;
+#endif
     std::vector<float> host_ref(M * row_words), host_got(M * row_words);
     std::vector<uint8_t> host_ref_q8(M * qbytes), host_got_q8(M * qbytes);
     uint16_t rejected[16]{0x3f80, 0x3b80};
     uint8_t scratch[16];
     float scale;
     if (fit_hc_up_q6(rejected, scratch, scale)) throw std::runtime_error("inconsistent scale was accepted");
+#ifdef STRATA_Q4_LITE
+    int checked = 0, paired_banks = 0;
+#else
     int checked = 0;
+#endif
     for (int bank = 0; bank < 16; ++bank) {
         const std::string p = "blk." + std::to_string(bank / 2) + (bank % 2 ? ".hc_ffn_" : ".hc_attn_");
         load(p + "up.weight", host_up);
@@ -103,8 +153,22 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
             check_down(p + "down.weight", host_down.data(), hc_up_elements, host_packed.data());
             check_down(p + "inject.weight", host_inject.data(), hc_inject_elements,
                        host_packed.data() + hc_q8_bytes(hc_up_elements));
+#ifdef STRATA_Q4_LITE
+        }
+        // A BF16-only pack may also admit lossless Q8 down and injection
+        // weights. Exercise the paired tile in that case, with no shard.
+        const bool q6_ok = pack_hc_up_q6(host_up.data(), hc_up_elements, host_q6.data());
+        if (!gguf && !q6_ok) throw std::runtime_error("HC pack rejected " + p);
+        const bool q8_ok = gguf ||
+            (pack_hc_down_q8(host_down.data(), hc_up_elements, nullptr, host_packed.data()) &&
+             pack_hc_down_q8(host_inject.data(), hc_inject_elements, nullptr,
+                             host_packed.data() + hc_q8_bytes(hc_up_elements)));
+        const bool paired = q6_ok && q8_ok;
+        paired_banks += paired;
+#else
         } else if (!pack_hc_up_q6(host_up.data(), hc_up_elements, host_packed.data()))
             throw std::runtime_error("HC pack rejected " + p);
+#endif
         if (bank == 0) {
             std::fprintf(stderr, "%s: first weight bank read and packed on host\n", name);
             q.memcpy(R, host_r.data(), host_r.size() * sizeof(float));
@@ -115,11 +179,30 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
         q.memcpy(wd, host_down.data(), host_down.size() * sizeof(uint16_t));
         q.memcpy(wi, host_inject.data(), host_inject.size() * sizeof(uint16_t));
         q.memcpy(wn, host_norm.data(), host_norm.size() * sizeof(float));
+#ifdef STRATA_Q4_LITE
+        if (q6_ok) q.memcpy(q6, host_q6.data(), host_q6.size());
+        if (paired) {
+            if (!pack_hc_up_q6(host_up.data(), hc_up_elements, host_columns.data(), true))
+                throw std::runtime_error("HC column pack rejected " + p);
+            q.memcpy(columns, host_columns.data(), host_columns.size());
+        }
+        if (q8_ok) q.memcpy(packed, host_packed.data(), host_packed.size());
+#else
         q.memcpy(packed, host_packed.data(), host_packed.size());
+#endif
         q.wait_and_throw();
         if (bank == 0) std::fprintf(stderr, "%s: first weight bank uploaded to device\n", name);
         for (int n = 1; n <= M; ++n) for (bool apply : {false, true}) for (bool quant : {false, true}) {
+#ifdef STRATA_Q4_LITE
+            const int modes = !paired ? 3 : apply && quant && n >= 2 ? 8 : 6;
+            for (int mode = 0; mode < modes; ++mode) {
+                if (mode >= 6) {
+                    // A short plan must leave the original update alone.
+                    q.fill(route_counts + 1, mode == 6 ? 8 * n : 0, 1);
+                }
+#else
             for (int mode = 0; mode < 3; ++mode) {
+#endif
                 float* output = mode ? got : ref;
                 auto* q8 = mode ? got_q8 : ref_q8;
                 q.memset(output, mode ? 0x3c : 0x38, n * row_words * sizeof(float));
@@ -129,7 +212,11 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
                     auto& a = args[t];
                     a.R = R + t * D; a.apply = apply; a.bo_prev = bo + t * N; a.inj_prev = inj + t * HC;
                     a.w_norm = wn; a.w_down = wd; a.w_up = wu; a.w_inject = wi; a.eps = 1.e-6f;
+#ifdef STRATA_Q4_LITE
+                    if (mode >= 2) {
+#else
                     if (mode == 2) {
+#endif
                         // Verification uses consecutive tokens in each output plane.
                         a.lo = output + t * LR;
                         a.rs = output + n * LR + t * HC;
@@ -142,10 +229,45 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
                     }
                     a.q8_mixed = quant ? q8 + t * qbytes : nullptr;
                 }
+#ifdef STRATA_Q4_LITE
+                const bool use_q6 = mode >= 3 || (mode && !gguf);
+                const bool use_q8 = mode >= 3 || (mode && gguf);
+                const auto layout = mode >= 4 ? HcUpLayout::Q6Columns : use_q6 ? HcUpLayout::Q6Rows : HcUpLayout::Default;
+                HcGdnOutput gdn;
+                if (mode >= 4 && !apply && quant) {
+                    gdn.buffer = qwen4_gdn_q5_buffer(q8, stage, M * prepared_bytes, N, 8192, 4096, n, &q);
+                    q.memset(stage, 0xa5, (M + 1) * prepared_bytes);
+                }
+                // A separate resident matrix exercises the B70 prefetch
+                // specialization without changing any arithmetic input.
+                const auto* next = mode == 5 ? reinterpret_cast<const uint8_t*>(wd) : nullptr;
+#endif
                 const bool produced = fused_gr_read_multi_packed(args, n, xn, &q, nullptr, 0,
+#ifdef STRATA_Q4_LITE
+                    mode >= 4 ? columns : use_q6 ? q6 : nullptr, use_q8 ? packed : nullptr, layout, use_q8, &gdn, next,
+                    mode >= 6 ? &join : nullptr);
+                if (gdn.prepared) {
+                    if (n < 1 || !gdn.buffer || !produced ||
+                        !native_qwen4_prepare_gdn_q5(q8, reference, M * prepared_bytes, N, 8192, 4096, n, &q))
+                        throw std::runtime_error("unexpected HC to GDN dispatch");
+                    q.memcpy(expected_stage.data(), reference, n * prepared_bytes);
+                    q.memcpy(actual_stage.data(), stage, (n + 1) * prepared_bytes).wait_and_throw();
+                    if (std::memcmp(actual_stage.data(), expected_stage.data(), n * prepared_bytes) ||
+                        !std::all_of(actual_stage.begin() + n * prepared_bytes, actual_stage.begin() + (n + 1) * prepared_bytes,
+                                     [](uint8_t b) { return b == 0xa5; }))
+                        throw std::runtime_error("prepared GDN input or guard mismatch for " + p + " rows=" + std::to_string(n));
+                    ++checked_stage;
+                }
+                if (produced != quant) {
+                    std::fprintf(stderr, "%s format mismatch %s rows=%d apply=%d quant=%d layout=%d\n", name, p.c_str(), n, apply, quant, mode);
+                    return 1;
+                }
+                if (mode >= 2) {
+#else
                     mode && !gguf ? packed : nullptr, mode && gguf ? packed : nullptr, mode && !gguf, mode && gguf);
                 if (produced != quant) throw std::runtime_error("unexpected HC output format");
                 if (mode == 2) {
+#endif
                     for (int t = 0; t < n; ++t) {
                         float* dst = host_got.data() + t * row_words;
                         const auto& a = args[t];
@@ -174,7 +296,15 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
             }
         }
     }
+#ifdef STRATA_Q4_LITE
+    std::printf("%s: %d prepared GDN inputs match the Q8_1 conversion and keep their guards\n", name, checked_stage);
+#endif
     for (void* ptr : buffers) sycl::free(ptr, q);
+#ifdef STRATA_Q4_LITE
+    std::printf("%s: %d real-weight cases match the original BF16 projections (%d paired banks)\n",
+                name, checked, paired_banks);
+#else
     std::printf("%s: %d real-weight cases match the original BF16 projections\n", name, checked);
+#endif
     return 0;
 }

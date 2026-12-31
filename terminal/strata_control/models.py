@@ -376,6 +376,7 @@ _QWEN4_HEADERS = {
     ),
     "UD-IQ4_XS": (
         (912, 32_025_533_952, frozenset({"IQ4_XS", "Q4_K", "Q5_K"})),  # Unsloth 252c8a4e / e1bd2361, both shard headers
+        (912, 32_036_540_960, frozenset({"IQ4_XS", "Q4_K", "Q5_K"})),  # ThinkingCap's three-shard single-file bundle
     ),
 }
 
@@ -412,6 +413,40 @@ def _qwen4_published_gguf(shards: list[Path], tensors: int, payload: int, expert
         "expected_expert_types": sorted(matched[2]),
         "expected_tensor_count": matched[0],
         "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", model, "--gguf-dir", str(shards[0].parent)],
+    }
+
+
+def _qwen4_bundle_gguf(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
+    """Recognize a complete, renamed Qwen4 single-file bundle such as ThinkingCap's three shards.
+
+    Unsloth's published GGUF layout has a separate PLE shard, while these community files keep the PLE table in
+    shard 1 and distribute the remaining tensors over all shards.  The exact header fingerprint prevents a
+    different model with the same family being adopted; the PLE and split checks make sure setup can use the
+    bundle without inventing a second shard.
+    """
+    if len(shards) < 3:
+        return None
+    from strata_control import qwen4_family
+    matches = [model for model, rows in _QWEN4_HEADERS.items()
+               if (tensors, payload, frozenset(experts)) in rows]
+    if len(matches) != 1:
+        return None
+    try:
+        header = qwen4_family.validate_gguf_header_before_copy(shards[0], "cuda")
+    except Exception:                                         # noqa: BLE001 - an unreadable header is not a candidate
+        return None
+    if not header.get("ok") or not header.get("single_file_bundle"):
+        return None
+    if not qwen4_family.split_shards_complete(shards[0]):
+        return None
+    model = matches[0]
+    return {
+        "family": qwen4_family.FAMILY,
+        "model": model,
+        "basis": "same_layout_other_build",
+        "expected_expert_types": sorted(experts),
+        "expected_tensor_count": tensors,
+        "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", model, "--gguf-dir", str(shards[0])],
     }
 
 
@@ -718,10 +753,55 @@ def known_set_by_header(first_shard: Any) -> str | None:
         return None
 
 
+# L12: Layout-recognition rows for EXISTING Qwen4-35B-A3B GGUF builds (911/912/882 tensors = 40L trunk +/- blk.40 +/- PLE).
+# Lets fine-tunes, renamed files, and updated quantizations with Qwen4-35B-A3B layout be imported cleanly without adding
+# any new download catalog entries or altering any pinned GGUF URLs/revisions.
+_QWEN4_TENSOR_COUNTS = frozenset({882, 911, 912})
+_QWEN4_LAYOUT_ROWS: tuple[tuple[str, int, frozenset[str]], ...] = (
+    ("UD-IQ3_XXS", 25_000_000_000, frozenset({"IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K"})),
+    ("GSQ-RCO-IQ2_S", 22_000_000_000, frozenset({"IQ2_S", "IQ2_XS", "IQ2_XXS", "Q2_0"})),
+    ("GSQ-RCO-IQ3_XXS", 26_000_000_000, frozenset({"IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL"})),
+    ("GSQ-RCO-Q3_K", 28_000_000_000, frozenset({"Q3_K", "Q4_K", "Q5_K"})),
+    ("GSQ-RCO-Q4_K_S", 32_000_000_000, frozenset({"Q4_K", "Q5_K"})),
+    ("UD-IQ4_XS", 32_025_533_952, frozenset({"IQ4_XS", "Q4_K", "Q5_K"})),
+    ("UD-Q4_K_M", 34_000_000_000, frozenset({"Q4_K", "Q5_K", "Q6_K"})),
+    ("UD-Q4_K_XL", 36_228_357_632, frozenset({"Q4_K", "Q5_K", "Q6_K"})),
+    ("UD-Q5_K_XL", 42_000_000_000, frozenset({"Q5_K", "Q6_K", "Q8_0"})),
+    ("UD-Q6_K_XL", 47_000_000_000, frozenset({"Q6_K", "Q8_0"})),
+    ("UD-Q8_K_XL", 55_000_000_000, frozenset({"Q8_0"})),
+)
+
+
 def _candidate_by_layout(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
     """A qwen4exp file set that is no build Strata has tested (a fine-tune, a K-quant mix from another maker) but has the layout of one
-    (#3651 #3777): the closest row by expert formats, then by size. Strata uses the files as that model and says so; it never refuses a
+    (#3651 #3777, L12): the closest row by expert formats, then by size. Strata uses the files as that model and says so; it never refuses a
     working file for not being on the list (recommend, never force)."""
+    if tensors in _QWEN4_TENSOR_COUNTS and experts:
+        from strata_control import qwen4_family
+        # #12639: multi-shard (>= 3) Qwen4 bundles require an embedded PLE table in shard 1 (single_file_bundle).
+        if len(shards) >= 3:
+            try:
+                hdr = qwen4_family.validate_gguf_header_before_copy(shards[0], "cuda")
+                if not (hdr.get("ok") and hdr.get("single_file_bundle")):
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
+        best_q4 = None
+        for model, approx_bytes, have in _QWEN4_LAYOUT_ROWS:
+            union = have | experts
+            score = (len(have & experts) / len(union)) if union else 0.0
+            key = (-score, abs(approx_bytes - payload), model)
+            if score > 0 and (best_q4 is None or key < best_q4[0]):
+                best_q4 = (key, model, have)
+        if best_q4 is not None:
+            return {
+                "family": qwen4_family.FAMILY,
+                "model": best_q4[1],
+                "basis": "same_layout_other_build",
+                "expected_expert_types": sorted(best_q4[2] | experts),
+                "expected_tensor_count": tensors,
+                "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", best_q4[1], "--gguf-dir", str(shards[0].parent)],
+            }
     try:
         catalog = json.loads((ROOT / "data" / "gguf_fingerprints.json").read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
@@ -1506,6 +1586,11 @@ def plan_import(raw_path: str) -> dict:
             messages.append(f'Hy4.1-Flash GGUF ({candidate["model"]}) ready: strata launch --family hy4-flash --model-path "{shards[0]}"{engram_flag}')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
         candidate = _qwen4_published_gguf(shards, observed_tensor_count, observed_payload, observed_experts)
+        if candidate is None:
+            candidate = _qwen4_bundle_gguf(shards, observed_tensor_count, observed_payload, observed_experts)
+            if candidate is not None:
+                messages.append(f"These files are a Qwen4 single-file bundle with the layout of {candidate['family']} "
+                                f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
         if candidate is None:
             # A file set that is exactly one of the builds the install flow pins, adopted from a folder the person downloaded it
             # into (shard 1 by name and size): the pins are the source of truth, not a second fingerprint table.

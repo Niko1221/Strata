@@ -185,7 +185,7 @@ STRATA_PROGRAMS = {
     "strata_control/native_helpers.py": 1,  # an opted-in native helper (strata-<name>, no ggml; inherits)
     "strata_control/local_engine.py": 3,  # the added build's --version check (#5114), its --geometry and its --expert-support question, all quiet_crash_env
     "strata_control/engine_update.py": 1, # post-control-update handover child (handover._child_env)
-    "strata_control/updater.py": 4,       # --version probes and the AMD test start's strata-device probe (inherit)
+    "strata_control/updater.py": 6,       # --version probes, AMD strata-device probe, and probe_gpu_runtime's strata-device + hipGetDeviceCount probes (quiet_crash_env)
     "strata_cli/bench_standard.py": 2,    # `strata.py serve` (inherits: cli.main sets it) + taskkill
     "strata_cli/topo_cmd.py": 1,          # `strata topo`: the engine package's strata-topo probe (quiet_crash_env on its environment)
     "strata_cli/launch/runner.py": 2,     # setup.py and the other children (_env)

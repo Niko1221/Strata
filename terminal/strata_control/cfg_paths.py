@@ -30,7 +30,7 @@ _COMPONENT = re.compile(rf"^(?P<head>.*?{_SEP}components{_SEP})(?P<kind>control|
 # an engine package of a model shape: <components>/shapes/<shape>/engine/<version>-<platform>-<backend>[-<variant>] (QA0234 GHV-N-10033: a removed one in `cwd` stopped every start)
 _SHAPE_COMPONENT = re.compile(rf"^(?P<head>.*?{_SEP}components{_SEP}shapes{_SEP}(?P<shape>[^\\/]+){_SEP})engine{_SEP}(?P<ver>[^\\/]+)(?P<rest>(?:{_SEP}.*)?)$", re.S)
 _VERSION = re.compile(r"^\d+(?:\.\d+)+")
-SKIP_KEYS = ("log",)                      # paths the engine writes, not reads
+SKIP_KEYS = ("log", "api_key", "api_keys", "telemetry_read_key")  # paths the engine writes and auth keys (never rewritten, #12528)
 SKIP_FLAGS = ("--expert-profile-save",)
 
 

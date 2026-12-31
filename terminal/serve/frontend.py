@@ -1251,6 +1251,19 @@ def _tool_references(content, deferred: dict):
             for p in content]
 
 
+def _collect_tool_references(content, deferred: dict) -> list[dict]:
+    """The deferred tool dicts referenced by `tool_reference` blocks inside a tool_result (in order, deduped)."""
+    if not isinstance(content, list) or not deferred:
+        return []
+    out, seen = [], set()
+    for p in content:
+        name = p.get("tool_name") if isinstance(p, dict) and p.get("type") == "tool_reference" else None
+        if isinstance(name, str) and name in deferred and name not in seen:
+            seen.add(name)
+            out.append(deferred[name])
+    return out
+
+
 def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
@@ -1279,7 +1292,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
-        text, reasoning, calls, parts = [], [], [], []
+        text, reasoning, calls, parts, added_tools = [], [], [], [], []
         for j, block in enumerate(content or []):
             if not isinstance(block, dict):       # a non-object block is skipped leniently, as _text_of / _check_parts
                 continue                          # do on OpenAI; it used to raise AttributeError here (a generic 400)
@@ -1303,8 +1316,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                                  "without a tool definition" if d is None else f"in a {m.get('role')} message")
                 elif d["name"] not in shown:
                     shown.add(d["name"])
-                    added = ("<tools>\n" + json.dumps(_anthropic_tool(callable_defs[d["name"]]), ensure_ascii=False) +
-                             "\n</tools>")
+                    tdef = _anthropic_tool(callable_defs[d["name"]])
+                    added_tools.append(tdef)
+                    added = "<tools>\n" + json.dumps(tdef, ensure_ascii=False) + "\n</tools>"
                     text.append(added)
                     parts.append({"type": "text", "text": added})
             elif kind == "tool_use":
@@ -1314,10 +1328,15 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
-                messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    _tool_references(block.get("content"), deferred),
+                raw_content = block.get("content")
+                refs = _collect_tool_references(raw_content, deferred)
+                tmsg = {"role": "tool", "content": _parts_of(_check_parts(
+                    _tool_references(raw_content, deferred),
                     f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
-                                 "_call_id": block.get("tool_use_id")})
+                        "_call_id": block.get("tool_use_id")}
+                if refs:
+                    tmsg["added_tools"] = refs
+                messages.append(tmsg)
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -1325,6 +1344,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
                 out["tool_calls"] = calls
+            if added_tools:
+                out["added_tools"] = added_tools
             messages.append(out)
     # A client may send results in the order its tools finished (Claude Code does for parallel calls)
     _order_chat_tool_results(messages)
@@ -3186,6 +3207,26 @@ class OutputParser:
                     return None                              # wait for a 3rd char so a ``` code fence opener is never taken for a closing single backtick
                 return after_s.startswith("`") and not after_s.startswith("```")
             return False
+        # Count unescaped delimiters (handling consecutive backslashes like \\" vs \").
+        def _count_unescaped(text: str, ch: str) -> int:
+            total = 0
+            bs = 0
+            for c in text:
+                if c == "\\":
+                    bs += 1
+                    continue
+                if c == ch and bs % 2 == 0:
+                    total += 1
+                bs = 0
+            return total
+
+        if before == '"' and _count_unescaped(head, '"') % 2 == 0:
+            # the double quote before the tag pairs with an earlier one on this line, so it closes a quotation: the tag
+            # is not inside one.  A candidate the model weighs often ends in a space (`pick "thanks. "` + tag + answer),
+            # which the after-a-space test below reads as an opening quote, keeping the answer as reasoning.  The count is
+            # the unescaped one (an escaped `\"` inside an earlier string on the line must not pair the tag's quote, as in
+            # `prefix = "a\"b"; x=r"` + tag: that tag is inside the r"..." literal and stays reasoning).
+            return False
         # #5605: a quote that CLOSES a sentence ("... said "Reply with the number only."" + tag + answer) is not the opening of a quotation the tag
         # is in: a quote right after a non-space character (a full stop, a letter) closes one.  A quote after a space, a bracket, an `=` or at the
         # start of a line opens one, as in `returns "</think>`.
@@ -3203,19 +3244,6 @@ class OutputParser:
             return False                                     # a fenced code block right after </think> is the answer, never a closing inline/string quote
         run = len(head) - len(head.rstrip(before))
         prev = head[-run - 1:-run] if len(head) > run else ""
-        # Count unescaped delimiters (handling consecutive backslashes like \\" vs \").
-        def _count_unescaped(text: str, ch: str) -> int:
-            total = 0
-            bs = 0
-            for c in text:
-                if c == "\\":
-                    bs += 1
-                    continue
-                if c == ch and bs % 2 == 0:
-                    total += 1
-                bs = 0
-            return total
-
         *done, last = head.split("\n")
         fence, ticks = self.fence, self.ticks
         for line in done:                            # lines not yet tracked: the fence and the open span as _track will find them
@@ -4478,6 +4506,10 @@ class NemochonkOutputParser(JsonOutputParser):
         self._live_call: ToolCall | None = None
         self.wrap_up = nemochonk_dialect.WRAP_UP                     # what closes the thinking when its budget is spent
         self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT
+
+    def open_thinking(self) -> None:
+        """The prompt ended with `[THINK]` (nemochonk_dialect.THINK_FIRST): the reply starts inside the block."""
+        self._dialect.open_thinking()
 
     @classmethod
     def tool_call_openers(cls) -> tuple[str, ...]:               # the dialect's own opener ([TOOL_CALLS])

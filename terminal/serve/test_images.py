@@ -424,6 +424,16 @@ class Policy(unittest.TestCase):
             self.assertEqual(eng.calls[-1], ("vram", 512))
             self.assertTrue(eng.up)
 
+    def test_shrink_short_of_vram_unloads(self):
+        with tempfile.TemporaryDirectory() as d:
+            gen = images_api.ImageGen(image_cfg(d, gpu_policy="shrink", need_mib=15000))   # FakeEngine frees 9000
+            eng = FakeEngine(elastic=True)
+            svc = self.svc(eng)
+            with images_api.gpu_turn(svc, gen, {"width": 512, "height": 512}):
+                self.assertFalse(eng.up)
+            self.assertEqual([c if isinstance(c, str) else c[0] for c in eng.calls], ["vram", "save", "unload"])
+            self.assertTrue(svc.restore_after_load)
+
     def test_keep_touches_nothing(self):
         with tempfile.TemporaryDirectory() as d:
             gen = images_api.ImageGen(image_cfg(d, gpu_policy="keep"))

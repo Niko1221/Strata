@@ -13,11 +13,14 @@
 
 namespace ncx {
 
+static constexpr uint16_t NCX_CPUX_FLAG_IMMUTABLE_W1 = 4;  // caller guarantees slab W1 storage stays immutable until pool teardown (eligible for R4 cache)
+static constexpr uint16_t NCX_CPUX_FLAG_W2_COL = 8;        // w2 is MXFP4 col-major blocked via repack_mxfp4_w2_colmajor
+
 struct NcxCpuExpertJob {
     const uint8_t* slab;  // w1 at +0, w2 at +w2off (or w2_ptr when non-null)
     uint32_t w2off;
     uint8_t c1, c2;
-    uint16_t flags;       // EFFECTIVE flags: bit0 w1 FWHT128-rotated, bit1 w2 rotated, bit2 w2 MXFP4 col-major blocked
+    uint16_t flags;       // EFFECTIVE flags: bit0 w1 FWHT128-rotated, bit1 w2 rotated, bit2 IMMUTABLE_W1, bit3 W2_COL
     const float* z;       // [768] plain latent
     const float* zh;      // [768] H-transformed copy, may be null (then computed here)
     float* y;             // [768] out (not scaled by the router weight)
@@ -55,10 +58,11 @@ public:
     // NCX_CPU_INT8=1 turns it on); force_isa() turns it off.
     bool set_int8(bool on);
     bool int8() const;
-    // Jobs with the same slab pointer (several tokens routed to one expert, e.g. prefill or a speculative batch) are
-    // grouped and run through multi-RHS kernels that decode each weight once (default on; env NCX_CPU_GROUP=0 off).
-    // Not used in int8 mode.
+    // Jobs can share a multi-RHS kernel when both weight addresses, both codecs and the W2 rotation match.
+    // Grouping decodes each weight once (default on; env NCX_CPU_GROUP=0 off). Not used in int8 mode.
     void set_grouping(bool on);
+    // Toggle lazy async CPU-side bit-exact 4-bit R4 repack cache for GGUF IQ1_M..IQ3_S W1 matrices.
+    void set_w1_r4(bool on, bool sync_build = false);
 
     struct Impl;
 private:
