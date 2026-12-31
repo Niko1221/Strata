@@ -535,7 +535,7 @@ struct ServeConfig {
     // and read back by the first request that continues it, also after a restart. Files of another model, engine build or K/V layout are ignored and removed; the folder is capped (LRU).
     std::string conv_cache_dir;
     int64_t conv_cache_bytes = 0;
-    std::string version = "0.1.83";
+    std::string version = "0.1.101";
 };
 
 /// Where the prompt checkpoint of `ids` goes: prompt_len - 1 (the end of the prompt; the default), or with tail_role_token >= 0 and a system turn
@@ -1021,7 +1021,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             // The digest of each picture's exact encoder input (ink_pic_reuse.h): the key of the encoded-picture cache and of the prefix test
             std::vector<PicDigest> digs;
             if (pic_reuse) for (const auto& rc : recs) digs.push_back(picture_digest(rc));
-            // Encode images (try GPU backend first, fallback to CPU ViT); a picture seen lately comes from the cache
+            // Encode images (try GPU backend first, fallback to 70%-capped CPU ViT); a picture seen lately comes from the cache
+            auto is_cancelled = [&]() -> bool { return rq.cancelled; };
             for (size_t k = 0; k < recs.size(); ++k) {
                 std::vector<float> emb;
                 std::string verr;
@@ -1029,13 +1030,18 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (hit) {
                     emb = *hit;
                 } else {
-                    if (!(vision_gpu && backend.encode_image(recs[k], emb, verr))) {
+                    if (!(vision_gpu && backend.encode_image_cancellable(recs[k], emb, is_cancelled, verr))) {
+                        if (verr == "cancelled" || rq.cancelled) {
+                            err = "cancelled";
+                            rq.active = false;
+                            return false;
+                        }
                         if (vision_gpu && !verr.empty() && !vision_gpu_failed_noted) {
                             vision_gpu_failed_noted = true;
                             fprintf(stderr, "[inkling2-vision] the GPU reader could not read this picture (%s): reading it on the CPU\n", verr.c_str());
                         }
                         if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { rq.active = false; return false; }
-                        if (!cpu_vit.encode(recs[k], emb, err)) { rq.active = false; return false; }
+                        if (!cpu_vit.encode(recs[k], emb, err, is_cancelled)) { rq.active = false; return false; }
                     }
                     if (pic_reuse) pic_cache.put(digs[k], emb);
                 }
