@@ -1244,6 +1244,9 @@ struct InkMetalRunner {
             exit(2);
         }
         d.args = {w_arg, x_arg, y_arg, mtl::Arg::V(N), mtl::Arg::V(K), mtl::Arg::V(M)};
+        // Q8_ROW is [rows float32 scales][rows * K int8]: the int8 plane starts after the scales of every STORED row, and a
+        // caller may ask for fewer rows than are stored (the unembed: 200,058 of 201,024).
+        if (ti.fmt == FMT_Q8ROW) d.args.push_back(mtl::Arg::V((int)ti.rows()));
         ds.push_back(std::move(d));
     }
 

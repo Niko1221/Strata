@@ -553,12 +553,13 @@ kernel void ink_linear_q8row_mv_m1order(
     device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
     device float* Y [[buffer(2)]], constant int& N [[buffer(3)]],
     constant int& K [[buffer(4)]], constant int& M [[buffer(5)]],
+    constant int& Ns [[buffer(6)]],   // rows the tensor stores (its scale plane); N <= Ns rows are computed
     uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const int lane = int(tid & 31u);
     const int row0 = int(tg) * 32 + int(tid >> 5) * 4;
     const int mm = min(M, 8);
     device const float* scales = (device const float*)W;
-    device const uchar* codes = W + (size_t)N * 4;
+    device const uchar* codes = W + (size_t)Ns * 4;
     for (int r = 0; r < 4; ++r) {
         const int row = row0 + r;
         if (row >= N) return;
