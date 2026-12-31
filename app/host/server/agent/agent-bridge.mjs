@@ -3585,11 +3585,10 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
         const entry = projector.tools.get(callId);
         if (!entry || entry.seq < seq || entry.card.state === 'proposed') break;
         if (entry.seq !== seq || entry.claimed || entry.card.name !== name || entry.card.state !== 'running') return null;
-        // A broad tool policy never grants consent to write durable memory.
-        // Consume only the arguments of the exact one-time approval, never
-        // a second copy supplied by the MCP transport.
+        // Consume only the arguments of the exact tool event, never a second copy supplied by the MCP transport.
+        // Manual mode requires explicit card approval; Auto (bypass) mode permits workspace memory mutations (#12384, #12749).
         const mutatesMemory = name === 'mcp__strata-memory__memory_remember' || name === 'mcp__strata-memory__memory_forget';
-        if (mutatesMemory && !entry.card.approved) break;
+        if (mutatesMemory && !entry.card.approved && turn.mode !== 'bypass') break;
         entry.claimed = true;
         return {
           ...(mutatesMemory ? { memoryArgs: entry.card.args ?? {} } : {}),
