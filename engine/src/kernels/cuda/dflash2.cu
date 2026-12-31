@@ -25,6 +25,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -73,18 +74,30 @@ __device__ __forceinline__ int df2_xmov_i32(int v) {
 #endif
 }
 
+// Keep the score, token and removal slot on the same lane permutation (#11328).
+// On RDNA2 (gfx103x) the DPP path can repeat the winner instead of retiring it.
+template <int O, typename T>
+__device__ __forceinline__ T df2_topk_peer(T v) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
+    return __shfl_xor(v, O, 32);
+#else
+    if constexpr (std::is_same_v<T, float>) return s26ts::xmov<O>(v);
+    else return df2_xmov_i32<O>(v);
+#endif
+}
+
 template <int O>
 __device__ __forceinline__ void df2_topk_step(float& bv, int& bi) {
-    const float ov = s26ts::xmov<O>(bv);
-    const int oi = df2_xmov_i32<O>(bi);
+    const float ov = df2_topk_peer<O>(bv);
+    const int oi = df2_topk_peer<O>(bi);
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
 }
 
 template <int O>
 __device__ __forceinline__ void df2_topk_step3(float& bv, int& bi, int& bp) {
-    const float ov = s26ts::xmov<O>(bv);
-    const int oi = df2_xmov_i32<O>(bi);
-    const int op = df2_xmov_i32<O>(bp);
+    const float ov = df2_topk_peer<O>(bv);
+    const int oi = df2_topk_peer<O>(bi);
+    const int op = df2_topk_peer<O>(bp);
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
 }
 
@@ -2282,8 +2295,10 @@ gemm_kv_all_kernel(const Df2KvLayerDesc* __restrict__ layers, int n_layers, int 
     const int tiles_per_mat = n_out >> 4;
     const int tiles_per_layer = tiles_per_mat << 1;
     const int bid = blockIdx.x;
+    const int c_base = (int) blockIdx.y * 8;
+    const int nc = (ncols - c_base < 8) ? (ncols - c_base) : 8;
     const int l = bid / tiles_per_layer;
-    if (l >= n_layers) { pdl_trigger(); return; }
+    if (l >= n_layers || nc <= 0) { pdl_trigger(); return; }
     const int rem = bid - l * tiles_per_layer;
     const bool is_v = rem >= tiles_per_mat;
     const int tile_in_mat = is_v ? (rem - tiles_per_mat) : rem;
@@ -2306,16 +2321,16 @@ gemm_kv_all_kernel(const Df2KvLayerDesc* __restrict__ layers, int n_layers, int 
 
     pdl_wait();
     for (int st = 0; st < steps; ++st) {
-        const int tot_i4 = ncols * 32;
+        const int tot_i4 = nc * 32;
         for (int i = tid; i < tot_i4; i += 128) {
             const int c = i >> 5;
             const int k4 = i & 31;
-            *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) = xq4[(size_t) c * n_in_i4 + st * 32 + k4];
+            *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) = xq4[(size_t) (c_base + c) * n_in_i4 + st * 32 + k4];
         }
-        if (tid < ncols * 16) {
+        if (tid < nc * 16) {
             const int c = tid >> 4;
             const int bi = tid & 15;
-            s_xd[c][bi] = xd[(size_t) c * nb + st * 16 + bi];
+            s_xd[c][bi] = xd[(size_t) (c_base + c) * nb + st * 16 + bi];
         }
         __syncthreads();
 
@@ -2345,16 +2360,16 @@ gemm_kv_all_kernel(const Df2KvLayerDesc* __restrict__ layers, int n_layers, int 
             }
             const float dw0 = __half2float(base_d0[(size_t) st * 128 + g * 16 + bi]);
             const float dw1 = __half2float(base_d1[(size_t) st * 128 + g * 16 + bi]);
-            const uint32_t b0 = (g < ncols) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + tig * 4]) : 0u;
-            const uint32_t b1 = (g < ncols) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + 16 + tig * 4]) : 0u;
+            const uint32_t b0 = (g < nc) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + tig * 4]) : 0u;
+            const uint32_t b1 = (g < nc) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + 16 + tig * 4]) : 0u;
             int32_t d[4] = {0, 0, 0, 0};
             df2_mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
-            if (t0 < ncols) {
+            if (t0 < nc) {
                 const float dx0 = s_xd[t0][bi];
                 acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
                 acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
             }
-            if (t1 < ncols) {
+            if (t1 < nc) {
                 const float dx1 = s_xd[t1][bi];
                 acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
                 acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
@@ -2372,10 +2387,10 @@ gemm_kv_all_kernel(const Df2KvLayerDesc* __restrict__ layers, int n_layers, int 
     pdl_trigger();
     const int r = tid >> 3;
     const int c = tid & 7;
-    if (c < ncols) {
+    if (c < nc) {
         const float sum = (s_out[0][r][c] + s_out[1][r][c]) + (s_out[2][r][c] + s_out[3][r][c]);
         float* dst = is_v ? desc.vc_scratch : desc.kc_scratch;
-        dst[(size_t) c * n_out + row0 + r] = sum;
+        dst[(size_t) (c_base + c) * n_out + row0 + r] = sum;
     }
 #else
     (void) layers; (void) n_layers; (void) heads; (void) xq_; (void) xd_; (void) n_in; (void) ncols;
@@ -3113,6 +3128,165 @@ __global__ void select_walk_kernel(const float* pair_sc_, const int32_t* tok_, i
     pdl_trigger();
 }
 
+// Opt-in STRATA_DF2_FORK_2ND=1: zero-GEMM 2nd-branch fork from precomputed pair_sc_ (STACK:0 LOCAL:0).
+// Primary chain out_tok[0..rows-1] and out_prob[0..rows-1] are 0-ULP bit-identical to select_walk_kernel;
+// additionally selects highest-EV early runner-up at step d in {0, 1} and walks up to 2 conditioned
+// continuation tokens directly in pair_sc_ (0 extra GEMMs, 0 extra codebook loads).
+__global__ void __launch_bounds__(32)
+select_walk_fork_kernel(const float* pair_sc_, const int32_t* tok_, int rows,
+                        int32_t* out_tok_, float* out_prob_, int32_t* fork_out_) {
+    const float* DF2_PDL_RESTRICT pair_sc = pair_sc_;
+    const int32_t* DF2_PDL_RESTRICT tok = tok_;
+    int32_t* DF2_PDL_RESTRICT out_tok = out_tok_;
+    float* DF2_PDL_RESTRICT out_prob = out_prob_;
+    int32_t* DF2_PDL_RESTRICT fork_out = fork_out_;
+    pdl_wait();
+    if (threadIdx.x == 0) {
+        int b = 0;
+        float p0 = 1.0f;
+        int best_d = -1;
+        int best_alt_j = -1;
+        int32_t best_alt_tok = -1;
+        float best_alt_prob = 0.0f;
+        float best_ev = 0.0f;
+        for (int i = 0; i < rows; ++i) {
+            const float* sc = pair_sc + b * kDf2TopK;
+            int bj = 0;
+            float bv = sc[0];
+            for (int j = 1; j < kDf2TopK; ++j)
+                if (sc[j] > bv) { bv = sc[j]; bj = j; }
+            float z = 0.0f;
+            for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
+            const int32_t btok = tok[i * kDf2TopK + bj];
+            const float p1 = 1.0f / z;
+            out_tok[i] = btok;
+            out_prob[i] = p1;
+            if (i <= 1 && p1 <= 0.88f) {
+                int aj = -1;
+                float av = -INFINITY;
+                for (int j = 0; j < kDf2TopK; ++j) {
+                    if (j != bj && tok[i * kDf2TopK + j] != btok && (aj < 0 || sc[j] > av)) {
+                        av = sc[j];
+                        aj = j;
+                    }
+                }
+                if (aj >= 0 && isfinite(av)) {
+                    const float p2 = __expf(av - bv) / z;
+                    const float ev = (i == 0 ? 1.0f : p0) * p2;
+                    if (p2 >= 0.09f && ev > best_ev) {
+                        best_d = i;
+                        best_alt_j = aj;
+                        best_alt_tok = tok[i * kDf2TopK + aj];
+                        best_alt_prob = p2;
+                        best_ev = ev;
+                    }
+                }
+            }
+            if (i == 0) p0 = p1;
+            b = 1 + i * kDf2TopK + bj;
+        }
+        int32_t next_tok = -1, next2_tok = -1;
+        float next_prob = 0.0f, next2_prob = 0.0f;
+        if (best_d >= 0 && best_alt_j >= 0 && best_d + 1 < rows) {
+            int fb = 1 + best_d * kDf2TopK + best_alt_j;
+            const int s1 = best_d + 1;
+            const float* sc1 = pair_sc + fb * kDf2TopK;
+            int bj1 = 0;
+            float bv1 = sc1[0];
+            for (int j = 1; j < kDf2TopK; ++j)
+                if (sc1[j] > bv1) { bv1 = sc1[j]; bj1 = j; }
+            float z1 = 0.0f;
+            for (int j = 0; j < kDf2TopK; ++j) z1 += __expf(sc1[j] - bv1);
+            next_tok = tok[s1 * kDf2TopK + bj1];
+            next_prob = 1.0f / z1;
+            if (best_d + 2 < rows) {
+                const int fb2 = 1 + s1 * kDf2TopK + bj1;
+                const int s2 = best_d + 2;
+                const float* sc2 = pair_sc + fb2 * kDf2TopK;
+                int bj2 = 0;
+                float bv2 = sc2[0];
+                for (int j = 1; j < kDf2TopK; ++j)
+                    if (sc2[j] > bv2) { bv2 = sc2[j]; bj2 = j; }
+                float z2 = 0.0f;
+                for (int j = 0; j < kDf2TopK; ++j) z2 += __expf(sc2[j] - bv2);
+                next2_tok = tok[s2 * kDf2TopK + bj2];
+                next2_prob = 1.0f / z2;
+            }
+        }
+        int32_t ap_bits = 0, np_bits = 0, n2p_bits = 0;
+        memcpy(&ap_bits, &best_alt_prob, sizeof(ap_bits));
+        memcpy(&np_bits, &next_prob, sizeof(np_bits));
+        memcpy(&n2p_bits, &next2_prob, sizeof(n2p_bits));
+        fork_out[0] = best_d;
+        fork_out[1] = best_alt_tok;
+        fork_out[2] = ap_bits;
+        fork_out[3] = next_tok;
+        fork_out[4] = np_bits;
+        fork_out[5] = next2_tok;
+        fork_out[6] = n2p_bits;
+    }
+    __syncwarp();
+    pdl_trigger();
+}
+
+// Opt-in STRATA_DF2_WIDE_COMMIT_GRAPH=1: graph-captured ring tag clear inside exec_[0] (1 warp, PDL-safe, STACK:0 LOCAL:0).
+__global__ void __launch_bounds__(32)
+clear_ring_tags_dev_kernel(int64_t* tag_, int ring_slots, const int32_t* pos0_ptr_, const int32_t* count_ptr_) {
+    int64_t* DF2_PDL_RESTRICT tag = tag_;
+    const int32_t* DF2_PDL_RESTRICT pos0_ptr = pos0_ptr_;
+    const int32_t* DF2_PDL_RESTRICT count_ptr = count_ptr_;
+    pdl_wait();
+    const int count = *count_ptr;
+    const int pos0 = *pos0_ptr;
+    if (count > 0 && pos0 >= 0 && ring_slots > 0) {
+        const int n = (count > ring_slots) ? ring_slots : count;
+        for (int i = (int) threadIdx.x; i < n; i += 32) {
+            const int64_t slot = ((int64_t) pos0 + (int64_t) i) % (int64_t) ring_slots;
+            tag[slot] = -1;
+        }
+    }
+    __syncwarp();
+    pdl_trigger();
+}
+
+// Opt-in STRATA_DF2_WIDE_COMMIT_GRAPH=1: 1-warp PDL bridge between B2 and B3 inside fused exec_b2_b3_ graph
+// (replaces 7 eager 132 B cudaMemcpyAsync calls with 1 graph-captured kernel, 0-ULP bit-exact, STACK:0 LOCAL:0).
+__global__ void __launch_bounds__(32)
+bridge_b2_b3_kernel(int32_t* out_tok_, const float* out_prob_, int32_t* d_meta_, const int32_t* m_meta_, int ndraft) {
+    int32_t* out_tok = out_tok_;
+    const float* DF2_PDL_RESTRICT out_prob = out_prob_;
+    int32_t* DF2_PDL_RESTRICT d_meta = d_meta_;
+    const int32_t* DF2_PDL_RESTRICT m_meta = m_meta_;
+    pdl_wait();
+    const int tid = (int) threadIdx.x;
+    if (tid < 7) {
+        out_tok[64 + tid] = out_tok[tid];
+        const float p = out_prob[tid];
+        int32_t pbits = 0;
+        memcpy(&pbits, &p, sizeof(pbits));
+        out_tok[80 + tid] = pbits;
+    }
+    if (tid < 8) {
+        d_meta[8 + tid] = m_meta[32 + 8 + tid];
+    }
+    if (tid < 6) {
+        d_meta[26 + tid] = m_meta[32 + 26 + tid];
+    }
+    if (tid == 0) {
+        d_meta[17] = m_meta[32 + 17];
+        d_meta[18] = m_meta[32 + 18];
+        d_meta[20] = 0;
+        d_meta[21] = 0;
+        const int32_t t0 = out_tok[ndraft - 2];
+        const int32_t t1 = out_tok[ndraft - 1];
+        d_meta[16] = t0;
+        d_meta[24] = t0;
+        d_meta[25] = t1;
+    }
+    __syncwarp();
+    pdl_trigger();
+}
+
 __global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
@@ -3219,6 +3393,8 @@ bool df2_kv_fuse_opt_on() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DF2_KV_FUSE");
         if (e != nullptr && e[0] != '\0') return e[0] == '1';
+        const char* wc = std::getenv("STRATA_DF2_WIDE_COMMIT_GRAPH");
+        if (wc != nullptr && wc[0] == '1' && wc[1] == '\0') return true;
         return strata::core::kqp_cuda_active();
     }();
     return on;
@@ -3305,11 +3481,11 @@ void df2_record_kv_all(const Df2KvLayerDesc* layers, int n_layers, int heads, co
     int dev = 0;
     if (!df2_current_dev(dev) || !df2_dev_is_sm80_plus(dev))
         throw std::runtime_error("df2_record_kv_all: requires CUDA sm_80+ binary");
-    if (n_layers < 1 || heads < 1 || n_in % 512 != 0 || ncols < 1 || ncols > kDf2Rows)
+    if (n_layers < 1 || heads < 1 || n_in % 512 != 0 || ncols < 1 || ncols > 32)
         throw std::invalid_argument("df2_record_kv_all: unsupported shape");
     const int n_out = heads * HD;
     const int tiles_per_layer = (n_out / 16) * 2;
-    const dim3 gemm_grid((unsigned) (n_layers * tiles_per_layer));
+    const dim3 gemm_grid((unsigned) (n_layers * tiles_per_layer), (unsigned) ((ncols + 7) / 8));
     const dim3 ring_grid((unsigned) ncols, (unsigned) heads, (unsigned) n_layers);
     cudaStream_t st = (cudaStream_t) stream;
     const int8_t* xqp = static_cast<const int8_t*>(xq);
@@ -3887,6 +4063,35 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
     check("select");
 }
 
+void df2_select_fork(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                     const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch, int32_t* fork_out) {
+    if (rank != 256) throw std::invalid_argument("df2_select_fork: the selector rank must be 256");
+    cudaStream_t st = (cudaStream_t) stream;
+    if (pair_scratch != nullptr && fork_out != nullptr && rows > 1) {
+        const int nblocks = 1 + (rows - 1) * kDf2TopK;
+        if (cb_q4) launch_pdl(select_pair_kernel<true>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
+        else launch_pdl(select_pair_kernel<false>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
+        check("select_pair");
+        launch_pdl(select_walk_fork_kernel, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, out_tok, out_prob, fork_out);
+        check("select_walk_fork");
+        return;
+    }
+    df2_select(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, stream, cb_q4, pair_scratch);
+}
+
+void df2_clear_ring_tags_dev(int64_t* tag, int ring_slots, const int32_t* pos0_ptr, const int32_t* count_ptr, void* stream) {
+    if (tag == nullptr || pos0_ptr == nullptr || count_ptr == nullptr || ring_slots <= 0) return;
+    launch_pdl(clear_ring_tags_dev_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, tag, ring_slots, pos0_ptr, count_ptr);
+    check("clear_ring_tags_dev");
+}
+
+void df2_bridge_b2_b3(int32_t* out_tok, const float* out_prob, int32_t* d_meta, const int32_t* m_meta, int ndraft, void* stream) {
+    if (out_tok == nullptr || out_prob == nullptr || d_meta == nullptr || m_meta == nullptr || ndraft < 2)
+        throw std::invalid_argument("df2_bridge_b2_b3: invalid arguments");
+    launch_pdl(bridge_b2_b3_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, out_tok, out_prob, d_meta, m_meta, ndraft);
+    check("bridge_b2_b3");
+}
+
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {
     tap_rows_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), rows), 256, 0, (cudaStream_t) stream>>>(R, out, out_stride, n_embd, hc);
     check("tap_rows");
@@ -4103,7 +4308,443 @@ __global__ void __launch_bounds__(256) df2_select_tree16_kernel(
         out_reach[tid] = t_reach[tid];
     }
 }
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+// Multi-CTA calibrated probability lattice builder for Tree-16 selection (rank == 256, rows in [1, 14]).
+// Grid: dim3(rows), Block: 512 threads (16 warps).
+// Output layout: row 0 -> prob_lattice[0..15]; row r >= 1 -> prob_lattice[(r * 16 + p) * 16 + c].
+template <bool Q4>
+__device__ __forceinline__ float df2_cal_dot8(const float* vp_reg, const void* succ_row, int lane) {
+    float acc = 0.0f;
+    if constexpr (Q4) {
+        const float* sf = static_cast<const float*>(succ_row) + lane * 8;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc = fmaf(sf[e], vp_reg[e], acc);
+    } else {
+        const uint16_t* sb = static_cast<const uint16_t*>(succ_row) + lane * 8;
+        const uint4 raw = *reinterpret_cast<const uint4*>(sb);
+        const uint32_t u4[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            acc = fmaf(__uint_as_float(u4[e] << 16), vp_reg[e * 2], acc);
+            acc = fmaf(__uint_as_float(u4[e] & 0xffff0000u), vp_reg[e * 2 + 1], acc);
+        }
+    }
+    return df2_t16_wsum32(acc);
+}
+
+template <bool Q4>
+__global__ void __launch_bounds__(512, 1) df2_build_prob_lattice_kernel(
+    const float* __restrict__ hp,
+    const float* __restrict__ unary,
+    const int32_t* __restrict__ tok,
+    const uint16_t* __restrict__ pred_cb,
+    const uint16_t* __restrict__ succ_cb,
+    int rank,
+    const int32_t* __restrict__ anchor_tok,
+    float tau, float beta0, float beta_deep,
+    float* __restrict__ prob_lattice,
+    const float* __restrict__ log_z_tail) {
+    __shared__ float s_hp[256];
+    __shared__ float s_vp[256];
+    __shared__ float s_unary[16];
+    __shared__ int32_t s_tok_cur[16];
+    __shared__ int32_t s_tok_prev[16];
+    __shared__ uint8_t s_real_cur[16];
+    __shared__ uint8_t s_real_prev[16];
+    __shared__ float s_sc[16][16];
+    __shared__ float s_p_in_top;
+    // Storage sized exactly for the specialization: 8 KiB for BF16, 16 KiB for Q4_0.
+    __align__(16) __shared__ typename std::conditional<Q4, float, uint16_t>::type s_succ[16][256];
+
+    const int r = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float inv_tau = 1.0f / fmaxf(0.1f, fminf(10.0f, tau));
+    const float beta = (r == 0) ? beta0 : beta_deep;
+
+    if (tid < rank) s_hp[tid] = hp[(size_t) r * rank + tid];
+    if (tid < 16) {
+        const int32_t id = tok[(size_t) r * kDf2TopK + tid];
+        const float u = unary[(size_t) r * kDf2TopK + tid];
+        const bool ok = (id >= 0) && isfinite(u);
+        s_tok_cur[tid] = ok ? id : 0;
+        s_unary[tid] = ok ? u : -INFINITY;
+        s_real_cur[tid] = ok ? 1u : 0u;
+    } else if (r >= 1 && tid < 32) {
+        const int p = tid - 16;
+        const int32_t id = tok[(size_t) (r - 1) * kDf2TopK + p];
+        const float u = unary[(size_t) (r - 1) * kDf2TopK + p];
+        const bool ok = (id >= 0) && isfinite(u);
+        s_tok_prev[p] = ok ? id : 0;
+        s_real_prev[p] = ok ? 1u : 0u;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float pit = 1.0f;
+        if (log_z_tail != nullptr) {
+            bool any_v = false;
+            float umax = -INFINITY;
+            for (int j = 0; j < 16; ++j) {
+                if (s_real_cur[j] != 0u) {
+                    if (!any_v || s_unary[j] > umax) umax = s_unary[j];
+                    any_v = true;
+                }
+            }
+            if (any_v) {
+                const float lzt = log_z_tail[r];
+                const float um = (lzt > umax) ? lzt : umax;
+                float z_top = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    if (s_real_cur[j] != 0u) z_top += expf(s_unary[j] - um);
+                }
+                const float denom = z_top + expf(lzt - um);
+                pit = (denom > 0.0f) ? (z_top / denom) : 0.0f;
+            } else {
+                pit = 0.0f;
+            }
+        }
+        s_p_in_top = pit;
+    }
+
+    const bool bf16_aligned = !Q4 &&
+                              ((reinterpret_cast<uintptr_t>(pred_cb) & 15u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(succ_cb) & 15u) == 0u);
+
+    // Cooperatively stage all 16 successor rows into shared memory once per CTA.
+    if constexpr (Q4) {
+        const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) s_tok_cur[warp] * (rank / 32 * 18);
+        if (s_real_cur[warp] != 0u) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) s_succ[warp][lane * 8 + e] = df2_t16_q4_at(row, lane * 8 + e);
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) s_succ[warp][lane * 8 + e] = 0.0f;
+        }
+    } else {
+        if (s_real_cur[warp] != 0u) {
+            const uint16_t* row = succ_cb + (size_t) s_tok_cur[warp] * rank + lane * 8;
+            if (bf16_aligned) {
+                *reinterpret_cast<uint4*>(&s_succ[warp][lane * 8]) = *reinterpret_cast<const uint4*>(row);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) s_succ[warp][lane * 8 + e] = row[e];
+            }
+        } else {
+            *reinterpret_cast<uint4*>(&s_succ[warp][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+
+    if (r == 0) {
+        int32_t anc = *anchor_tok;
+        if (anc < 0) anc = 0;
+        if (tid < rank) {
+            if constexpr (Q4) {
+                const uint8_t* prow = reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) anc * (rank / 32 * 18);
+                s_vp[tid] = df2_t16_q4_at(prow, tid) * s_hp[tid];
+            } else {
+                s_vp[tid] = df2_t16_bf16(pred_cb[(size_t) anc * rank + tid]) * s_hp[tid];
+            }
+        }
+        __syncthreads();
+        float vp_reg[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) vp_reg[e] = s_vp[lane * 8 + e];
+        const float dot = df2_cal_dot8<Q4>(vp_reg, &s_succ[warp][0], lane);
+        if (lane == 0) {
+            s_sc[0][warp] = (s_real_cur[warp] != 0u) ? fmaf(beta, dot, s_unary[warp]) : -INFINITY;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const bool ok_l = (lane < 16) && (s_real_cur[lane] != 0u);
+            const float sc_l = ok_l ? s_sc[0][lane] : -INFINITY;
+            int valid = (ok_l && isfinite(sc_l)) ? 1 : 0;
+            float mx = valid ? (sc_l * inv_tau) : -INFINITY;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, mx, off);
+                const int ovalid = __shfl_xor_sync(0xffffffffu, valid, off);
+                if (ovalid && (!valid || ov > mx)) { mx = ov; valid = 1; }
+            }
+            const int any_v = __shfl_sync(0xffffffffu, valid, 0);
+            const float rmx = __shfl_sync(0xffffffffu, mx, 0);
+            const float e = (any_v && ok_l && isfinite(sc_l)) ? expf(sc_l * inv_tau - rmx) : 0.0f;
+            float sum = (lane < 16) ? e : 0.0f;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            const float rsum = __shfl_sync(0xffffffffu, sum, 0);
+            if (lane < 16) {
+                prob_lattice[lane] = ((rsum > 0.0f) ? (e / rsum) : 0.0f) * s_p_in_top;
+            }
+        }
+    } else {
+        __syncthreads();
+        const int p = warp;
+        const bool ok_p = (s_real_prev[p] != 0u);
+        float vp_reg[8];
+        if (ok_p) {
+            if constexpr (Q4) {
+                const uint8_t* prow = reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) s_tok_prev[p] * (rank / 32 * 18);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) vp_reg[e] = df2_t16_q4_at(prow, lane * 8 + e) * s_hp[lane * 8 + e];
+            } else {
+                const uint16_t* prow = pred_cb + (size_t) s_tok_prev[p] * rank + lane * 8;
+                if (bf16_aligned) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(prow);
+                    const uint32_t u4[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        vp_reg[e * 2] = __uint_as_float(u4[e] << 16) * s_hp[lane * 8 + e * 2];
+                        vp_reg[e * 2 + 1] = __uint_as_float(u4[e] & 0xffff0000u) * s_hp[lane * 8 + e * 2 + 1];
+                    }
+                } else {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) vp_reg[e] = df2_t16_bf16(prow[e]) * s_hp[lane * 8 + e];
+                }
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) vp_reg[e] = 0.0f;
+        }
+        for (int c = 0; c < 16; ++c) {
+            const float dot = (ok_p && s_real_cur[c] != 0u) ? df2_cal_dot8<Q4>(vp_reg, &s_succ[c][0], lane) : 0.0f;
+            if (lane == 0) {
+                s_sc[p][c] = (ok_p && s_real_cur[c] != 0u) ? fmaf(beta, dot, s_unary[c]) : -INFINITY;
+            }
+        }
+        __syncwarp();
+        const bool ok_l = (lane < 16) && ok_p && (s_real_cur[lane] != 0u);
+        const float sc_l = ok_l ? s_sc[p][lane] : -INFINITY;
+        int valid = (ok_l && isfinite(sc_l)) ? 1 : 0;
+        float mx = valid ? (sc_l * inv_tau) : -INFINITY;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, mx, off);
+            const int ovalid = __shfl_xor_sync(0xffffffffu, valid, off);
+            if (ovalid && (!valid || ov > mx)) { mx = ov; valid = 1; }
+        }
+        const int any_v = __shfl_sync(0xffffffffu, valid, 0);
+        const float rmx = __shfl_sync(0xffffffffu, mx, 0);
+        const float e = (any_v && ok_l && isfinite(sc_l)) ? expf(sc_l * inv_tau - rmx) : 0.0f;
+        float sum = (lane < 16) ? e : 0.0f;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        const float rsum = __shfl_sync(0xffffffffu, sum, 0);
+        if (lane < 16) {
+            prob_lattice[(size_t) (r * 16 + p) * 16u + lane] = ((rsum > 0.0f) ? (e / rsum) : 0.0f) * s_p_in_top;
+        }
+    }
+}
+
+// Single-CTA exact best-first Tree-16 selector consuming the precomputed probability lattice.
+__global__ void __launch_bounds__(512, 1) df2_select_tree16_from_lattice_kernel(
+    const float* __restrict__ unary,
+    const int32_t* __restrict__ tok,
+    const float* __restrict__ prob_lattice,
+    int rows, int max_nodes,
+    const int32_t* __restrict__ anchor_tok,
+    float gamma,
+    int32_t* __restrict__ out_tok,
+    int32_t* __restrict__ out_parent,
+    int32_t* __restrict__ out_depth,
+    uint32_t* __restrict__ out_anc,
+    float* __restrict__ out_reach) {
+    __shared__ int32_t s_tok[14][16];
+    __shared__ uint8_t s_real[14][16];
+    __shared__ float s_p0[16];
+    __shared__ float s_prob[13][16][16];
+
+    __shared__ int32_t t_tok[16];
+    __shared__ int32_t t_par[16];
+    __shared__ int32_t t_dep[16];
+    __shared__ uint32_t t_anc[16];
+    __shared__ float t_reach[16];
+    __shared__ int8_t t_cidx[16];
+    __shared__ uint16_t t_exp[16];
+
+    __shared__ uint8_t s_best_ok[16];
+    __shared__ float s_best_sc[16];
+    __shared__ int8_t s_best_c[16];
+    __shared__ int32_t s_best_id[16];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int budget = (max_nodes < 2) ? 2 : (max_nodes > 16 ? 16 : max_nodes);
+    const float g_clamped = fmaxf(0.1f, fminf(1.0f, gamma));
+
+    const int total_cands = rows * 16;
+    for (int idx = tid; idx < total_cands; idx += 512) {
+        const int r = idx >> 4;
+        const int c = idx & 15;
+        const int32_t id = tok[idx];
+        const float u = unary[idx];
+        const bool ok = (id >= 0) && isfinite(u);
+        s_tok[r][c] = ok ? id : 0;
+        s_real[r][c] = ok ? 1u : 0u;
+    }
+    if (tid < 16) s_p0[tid] = prob_lattice[tid];
+    const int pair_elems = (rows > 1) ? ((rows - 1) * 256) : 0;
+    for (int idx = tid; idx < pair_elems; idx += 512) {
+        const int r = idx >> 8;
+        const int rem = idx & 255;
+        s_prob[r][rem >> 4][rem & 15] = prob_lattice[256 + idx];
+    }
+    if (tid == 0) {
+        t_tok[0] = *anchor_tok;
+        t_par[0] = -1;
+        t_dep[0] = 0;
+        t_anc[0] = 0u;
+        t_reach[0] = 1.0f;
+        t_cidx[0] = -1;
+        t_exp[0] = 0u;
+    }
+    if (warp == 0 && lane >= 1 && lane < 16) {
+        t_tok[lane] = 0;
+        t_par[lane] = 0;
+        t_dep[lane] = rows;
+        t_anc[lane] = 1u;
+        t_reach[lane] = 0.0f;
+        t_cidx[lane] = -1;
+        t_exp[lane] = 0u;
+    }
+    __syncthreads();
+
+    for (int step = 1; step < budget; ++step) {
+        if (warp < step) {
+            const int u = warp;
+            const int d = t_dep[u];
+            const int pc = (int) t_cidx[u];
+            const bool parent_ok = (d < rows) && (d == 0 || (pc >= 0 && s_real[d - 1][pc] != 0u));
+            int my_ok = 0;
+            float my_sc = -1.0f;
+            int my_c = 16;
+            int32_t my_id = 0x7fffffff;
+            if (parent_ok && lane < 16) {
+                const int c = lane;
+                if ((((t_exp[u] >> c) & 1u) == 0u) && (s_real[d][c] != 0u)) {
+                    const int32_t cid = s_tok[d][c];
+                    bool dup = false;
+                    for (int v = u + 1; v < step; ++v) {
+                        if (t_par[v] == u && t_tok[v] == cid) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        const float tr = ((d == 0) ? s_p0[c] : s_prob[d - 1][pc][c]) * g_clamped;
+                        my_ok = 1;
+                        my_sc = t_reach[u] * tr;
+                        my_c = c;
+                        my_id = cid;
+                    }
+                }
+            }
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                const int o_ok = __shfl_xor_sync(0xffffffffu, my_ok, off);
+                const float o_sc = __shfl_xor_sync(0xffffffffu, my_sc, off);
+                const int o_c = __shfl_xor_sync(0xffffffffu, my_c, off);
+                const int32_t o_id = __shfl_xor_sync(0xffffffffu, my_id, off);
+                if (o_ok && (!my_ok || o_sc > my_sc ||
+                             (o_sc == my_sc && (o_id < my_id || (o_id == my_id && o_c < my_c))))) {
+                    my_ok = 1;
+                    my_sc = o_sc;
+                    my_c = o_c;
+                    my_id = o_id;
+                }
+            }
+            if (lane == 0) {
+                s_best_ok[u] = (uint8_t) my_ok;
+                s_best_sc[u] = my_sc;
+                s_best_c[u] = (int8_t) (my_ok ? my_c : -1);
+                s_best_id[u] = my_id;
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            int u_ok = (lane < step) ? (int) s_best_ok[lane] : 0;
+            float u_sc = u_ok ? s_best_sc[lane] : -1.0f;
+            int u_idx = lane;
+            int32_t u_id = u_ok ? s_best_id[lane] : 0x7fffffff;
+            int u_c = u_ok ? (int) s_best_c[lane] : -1;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                const int o_ok = __shfl_xor_sync(0xffffffffu, u_ok, off);
+                const float o_sc = __shfl_xor_sync(0xffffffffu, u_sc, off);
+                const int o_idx = __shfl_xor_sync(0xffffffffu, u_idx, off);
+                const int32_t o_id = __shfl_xor_sync(0xffffffffu, u_id, off);
+                const int o_c = __shfl_xor_sync(0xffffffffu, u_c, off);
+                if (o_ok && (!u_ok || o_sc > u_sc ||
+                             (o_sc == u_sc && (o_idx < u_idx || (o_idx == u_idx && o_id < u_id))))) {
+                    u_ok = 1;
+                    u_sc = o_sc;
+                    u_idx = o_idx;
+                    u_id = o_id;
+                    u_c = o_c;
+                }
+            }
+            if (lane == 0) {
+                if (!u_ok) {
+                    t_tok[step] = t_tok[0];
+                    t_par[step] = 0;
+                    t_dep[step] = rows;
+                    t_anc[step] = 1u;
+                    t_reach[step] = 0.0f;
+                    t_cidx[step] = -1;
+                    t_exp[step] = 0u;
+                } else {
+                    t_tok[step] = u_id;
+                    t_par[step] = u_idx;
+                    t_dep[step] = t_dep[u_idx] + 1;
+                    t_anc[step] = t_anc[u_idx] | (1u << u_idx);
+                    t_reach[step] = u_sc;
+                    t_cidx[step] = (int8_t) u_c;
+                    t_exp[u_idx] = (uint16_t) (t_exp[u_idx] | (uint16_t(1u) << u_c));
+                    t_exp[step] = 0u;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < budget) {
+        out_tok[tid] = t_tok[tid];
+        out_parent[tid] = t_par[tid];
+        out_depth[tid] = t_dep[tid];
+        out_anc[tid] = t_anc[tid];
+        out_reach[tid] = t_reach[tid];
+    }
+}
+#endif  // STRATA_RTX30_CUDA
 }  // namespace
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+void df2_select_tree16_calibrated(const float* hp, const float* unary, const int32_t* tok,
+                                  const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
+                                  const int32_t* anchor_tok, float tau, float beta0, float beta_deep, float gamma,
+                                  float* prob_lattice, int32_t* out_tok, int32_t* out_parent,
+                                  int32_t* out_depth, uint32_t* out_anc, float* out_reach,
+                                  void* stream, bool q4_cb, const float* log_z_tail) {
+    if (rank != 256) throw std::invalid_argument("df2_select_tree16_calibrated: selector rank must be 256");
+    if (rows < 1 || rows > 14) throw std::invalid_argument("df2_select_tree16_calibrated: rows must be in [1, 14]");
+    if (prob_lattice == nullptr) throw std::invalid_argument("df2_select_tree16_calibrated: prob_lattice is null");
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (q4_cb) {
+        df2_build_prob_lattice_kernel<true><<<dim3(rows), 512, 0, st>>>(
+            hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, tau, beta0, beta_deep, prob_lattice, log_z_tail);
+    } else {
+        df2_build_prob_lattice_kernel<false><<<dim3(rows), 512, 0, st>>>(
+            hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, tau, beta0, beta_deep, prob_lattice, log_z_tail);
+    }
+    df2_select_tree16_from_lattice_kernel<<<1, 512, 0, st>>>(
+        unary, tok, prob_lattice, rows, max_nodes, anchor_tok, gamma,
+        out_tok, out_parent, out_depth, out_anc, out_reach);
+    check("df2_select_tree16_calibrated");
+}
+#endif  // STRATA_RTX30_CUDA
 
 void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
                        const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,

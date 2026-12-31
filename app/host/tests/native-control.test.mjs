@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync,readdirSync,mkdirSync,writeFileSync} from 'node:fs';
+import {createServer} from 'node:net';
 import {join} from 'node:path';
 import {nativeFixture,finishJob} from './helpers/native-fixture.mjs';
 test('native instances isolate devices, ports, IDs and private keys; default loading switches one model',async()=>{
@@ -13,6 +14,14 @@ test('native instances isolate devices, ports, IDs and private keys; default loa
   await f.control.unload(b.id);const c=await load({model:'iq2_xs',gpus:[1],multiple:true});assert.equal(c.apiModelId,'iq2_xs--2');const same=await load({model:'iq2_xs',gpus:[1],multiple:true});assert.equal(same.id,c.id);const beforeCount=f.control.state().instances.length;const reloaded=await load({model:'iq2_xs',gpus:[1],multiple:true,values:{parallel:2}});assert.equal(reloaded.id,c.id);assert.equal(reloaded.apiModelId,c.apiModelId);assert.equal(f.control.state().instances.length,beforeCount);assert.deepEqual(f.control.resolveInstance(a.apiModelId).gpus,[0]);
   await load({model:'iq3_s',gpus:[0]});assert.equal(f.control.state().instances.length,1);assert.equal(readdirSync(join(f.directory,'native-instances')).length,1);
  }finally{await f.cleanup();}
+});
+test('the same model loaded again keeps its id, port and key; a new port in Settings wins; a port of another program is refused before the unload',async()=>{
+ const f=nativeFixture(),taken=createServer();try{
+  await f.control.refresh(true);const load=async args=>{const job=await finishJob(f.control,f.control.operation('load',{model:'iq2_xs',...args}).id);const i=job.state==='done'?f.control.resolveInstance(job.result.instanceId):null;return i?{id:i.id,port:i.port,key:i.key}:job.state;};
+  const first=await load({});assert.deepEqual(await load({values:{parallel:2}}),first);assert.deepEqual(await load({values:{parallel:3},port:first.port}),first);
+  await new Promise(r=>taken.listen(0,'127.0.0.1',r));assert.equal(await load({values:{parallel:4},port:taken.address().port}),'error');assert.deepEqual(f.control.state().instances.map(i=>[i.id,i.port,i.status]),[[first.id,first.port,'ready']]);
+  const free=await new Promise(r=>{const s=createServer();s.listen(0,'127.0.0.1',()=>{const {port}=s.address();s.close(()=>r(port));});});f.control.saveModelPort(free);assert.deepEqual(await load({values:{parallel:1}}),{...first,port:free});
+ }finally{taken.close();await f.cleanup();}
 });
 test('native save preserves unknown fields, credentials and a backup; null restores native defaults',async()=>{
  const f=nativeFixture();try{await f.control.refresh();const original=f.control.settings('iq2_xs');assert.equal(original.values.env.STRATA_TOKEN,'••••••••');f.control.save('iq2_xs',{values:{...original.values,parallel:2,reasoning_budget_tokens:null},mcp:{files:{command:'node',args:['file-server.mjs'],env:{TOKEN:'secret'}}}});

@@ -107,7 +107,7 @@ test('liquid.css defines Liquid Glass × Studio tokens, concentric radii, scroll
   );
 
   for (const helperClass of [
-    '.first-chat-starter__icon',
+    '.first-chat-starter',
     '.composer__hint-action',
     '.error-detail__head',
     '.status-notice',
@@ -130,12 +130,13 @@ test('Chat.tsx collapses Work log by default and keeps composer__hint-action on 
     'activity-history must not force open={m.streaming}',
   );
 
-  const hintLine = chat
-    .split('\n')
-    .find((line) => line.includes('showNoModelHint('));
-  assert.ok(hintLine, 'showNoModelHint status line exists');
-  assert.match(hintLine, /role="status"/);
-  assert.match(hintLine, /className="composer__hint-action"/);
+  assert.match(chat, /showNoModelHint\([\s\S]*?<ModelRecovery compact/, 'the composer uses the inline recovery action');
+  const recovery = chat.slice(chat.indexOf('function ModelRecovery('), chat.indexOf('function ChatStart('));
+  assert.match(recovery, /composer__busy-hint" role="status"/, 'recovery is announced politely');
+  assert.match(recovery, /className="composer__hint-action" onClick=\{recover\}/);
+  assert.match(recovery, /refreshModelProviders\(\)/);
+  assert.match(recovery, /refreshNative\(true\)/);
+  assert.match(recovery, /go\('models'\)/);
 });
 
 test('App.tsx delays connecting state in ConnectionBar via 1800ms grace timeout while offline stays immediate', () => {
@@ -194,22 +195,29 @@ test('NativeModels.tsx, Serving.tsx, and Skills.tsx wire dismissible errors and 
   const asideEnd = models.indexOf('</aside>', asideStart);
   assert.ok(asideStart !== -1 && asideEnd > asideStart);
   const aside = models.slice(asideStart, asideEnd);
-  assert.match(aside, /<\/section><div className="native-api-link"><Btn[\s\S]*?>\{tr\("Connect an API model"\)\}<\/Btn><\/div>$/);
+  assert.match(aside, /<\/section><div className="native-api-link"><Btn[\s\S]*?>\{tr\("Connect an API model"\)\}<\/Btn><\/div><\/>\}$/);
   assert.doesNotMatch(aside, /<section className="st-card">[^<]*<div className="model-files__actions">[^<]*Connect an API model/);
 
   // NativeModels clears loadedError on family/version switch and passes onDismiss
   const familyPick = models.match(/<FamilySwitch[\s\S]*?onPick=\{([\s\S]*?)\}\/>/);
   assert.ok(familyPick && familyPick[1].includes("setLoadedError('')"), 'FamilySwitch onPick clears loadedError');
   const versionPick = models.match(/<VersionPicker[\s\S]*?onSelect=\{([\s\S]*?)\}\s+onOwnGguf/);
-  assert.ok(versionPick && versionPick[1].includes("setLoadedError('')"), 'VersionPicker onSelect clears loadedError');
-  assert.match(models, /<ErrorNotice message=\{loadedError\}[^\n]*onDismiss=\{\(\) => setLoadedError\(''\)\}\/>/);
-  assert.match(models, /<ErrorNotice message=\{error\}[^\n]*onDismiss=\{\(\) => setError\(''\)\}\/>/);
+  assert.ok(versionPick && versionPick[1].includes('pinVersion(id)') && models.slice(models.indexOf('function pinVersion'), models.indexOf('function configure(version')).includes("setLoadedError('')"), 'VersionPicker onSelect clears loadedError');
+  assert.match(models, /<ModelActionError message=\{loadedError\}[^\n]*onDismiss=\{\(\) => setLoadedError\(''\)\}\/>/);
+  assert.match(models, /<ModelActionError message=\{error\}[^\n]*onDismiss=\{\(\) => setError\(''\)\}\/>/);
 
-  // Serving & Skills wire onDismiss={() => setError('')}
-  const servingDismisses = serving.match(/<ErrorNotice message=\{error\}[^\n]*onDismiss=\{\(\) => setError\(''\)\}\/>/g) ?? [];
-  assert.equal(servingDismisses.length, 5, 'all 5 transient ErrorNotice instances in Serving.tsx support dismiss');
-  const skillsDismisses = skills.match(/<ErrorNotice message=\{error\}[^\n]*onDismiss=\{\(\) => setError\(''\)\}\/>/g) ?? [];
-  assert.equal(skillsDismisses.length, 2, 'both ErrorNotice instances in Skills.tsx support dismiss');
+  assert.match(read('src/components/ModelFeedback.tsx'), /<ErrorNotice \{\.\.\.props\}/, 'the scrolled notice forwards dismiss and retry controls');
+
+  // The host load notice is persistent. Dismiss controls belong to transient action errors.
+  for (const [source, areas] of [
+    [serving, ['overview and sharing dialogs']],
+    [read('src/components/ServingRequests.tsx'), ['cancellation']],
+    [skills, ['row switch', 'folder review', 'removal', 'editor']],
+  ]) {
+    const notices = source.match(/<ErrorNotice\s+message=\{(?:error|toggleError)\}[\s\S]*?\/>/g) ?? [];
+    assert.equal(notices.length, areas.length, areas.join(', '));
+    notices.forEach((notice, index) => assert.match(notice, /onDismiss=\{\(\) => setError\(''\)\}/, areas[index]));
+  }
 });
 
 test('True Liquid Glass shell, floating chat chrome, glass ReasoningBlock, and Studio CodeFenceBlock contracts hold', () => {
@@ -242,12 +250,13 @@ test('True Liquid Glass shell, floating chat chrome, glass ReasoningBlock, and S
   assert.match(rz, /className="rz__panel"/);
   assert.match(rz, /className="rz__para"/);
 
-  // Studio CodeFenceBlock with human language badge, wrap toggle, line numbers, and icon-only CopyBtn
+  // Studio CodeFenceBlock with human language badge, wrap toggle, line numbers, and labeled source copying
   assert.match(lang, /export function codeLanguageLabel/);
   assert.match(md, /className="st-code__lang"/);
   assert.match(md, /st-code__wrap/);
   assert.match(md, /<CopyBtn[^>]*title="Copy code"/);
-  assert.doesNotMatch(md, /<CopyBtn[^>]*\bshowLabel\b/);
+  assert.match(md, /<CopyBtn text=\{code\}[^>]*\bshowLabel\b/, 'code control labels the copied source');
+  assert.match(md, /<SyntaxCode text=\{code\}[^>]*lineNumbers=\{multiLine\} wrap=\{wrap\}/);
   assert.match(copy, /showLabel\s*\?\s*'st-code__copy'\s*:\s*'st-btn--icon'/);
 });
 
@@ -328,7 +337,10 @@ test('Preview sidebar subbar, HTML Preview/Code toggle, header context meter, un
   assert.match(panel, /className="artifact-kind-badge"/);
   assert.match(panel, /label:\s*'Preview'[\s\S]*?label:\s*'Code'/);
   assert.match(panel, /label:\s*'Read'[\s\S]*?label:\s*'Source'/);
-  assert.match(toolbar, /<HeaderContextMeter session=\{session\}\/>/);
+  assert.match(toolbar, /<HeaderContextMeter session=\{session\} open=\{performance.open\}[^>]*onToggle=\{performance.toggle\}[^>]*pinned=\{performance.pinned\}/);
+  assert.match(chat,/PerformancePanel session=\{session\} replyId=\{performance.replyId\}/);
+  assert.match(toolbar, /openFiles[\s\S]*?onSelect\(FILES_ID\);[\s\S]*?Files[\s\S]*?\{fileCount\}/, 'Files lives inside the chat options dropdown, opens the conversation index, and reports its count');
+  assert.match(telemetry, /liveDecodeTps[\s\S]*?tok\/s/);
   assert.match(toolbar, /className="st-btn st-btn--icon chat-preview-toggle"/);
   assert.match(toolbar, /data-unseen=\{unseenPreview \|\| undefined\}/);
   assert.doesNotMatch(toolbar, /chat-preview-toggle__label/, 'preview toggle uses clean icon without text');
@@ -364,9 +376,11 @@ test('Markdown file/path split coloring, nested step lists, hidden FolderChip af
   assert.match(toolbarSrc, /chooseChatFolder\(/);
   assert.doesNotMatch(controlsSrc, /chooseChatFolder\(/);
 
-  // New chat always opens directly to the "What do we start with?" activity screen with no alternate greeting screen
-  assert.match(usageSrc, /What do we start with\?/);
-  assert.doesNotMatch(usageSrc, /first-chat-start|Hello, I\\u2019m Strata\.|Hide activity/);
+  assert.match(chatSrc, /<h2 id="chat-invitation" tabIndex=\{-1\}>\{tr\("What are we working on\?"\)\}<\/h2>/);
+  assert.match(chatSrc, /<ChatStart ready=\{canChat\} drafting=\{drafting\}/);
+  assert.doesNotMatch(chatSrc, /<UsageDashboard/);
+  assert.doesNotMatch(toolbarSrc, /Usage dashboard/, 'chat options dropdown stays minimal: Files, Response settings, and Download session log');
+  assert.match(usageSrc, /usage-heatmap/);
 
   // Composer order: + -> thinking effort -> mode -> spacer -> DictationControl, and conditional icon-only Send
   const addIdx = controlsSrc.indexOf('className="composer-add"');
@@ -383,7 +397,7 @@ test('Markdown file/path split coloring, nested step lists, hidden FolderChip af
   assert.match(chatSrc, /id="branch-chat-name"/);
   assert.match(mdSrc, /className="md-file__dir md-file__dir--btn"/);
   assert.match(mdSrc, /className="md-file__name md-file__name--btn"/);
-  assert.match(read('src/styles/liquid.css'), /--st-measure:\s*88ch;/);
+  assert.doesNotMatch(read('src/styles/liquid.css'), /--st-measure:\s*88ch;/);
 });
 
 

@@ -132,7 +132,7 @@ test('a chat of a newer Strata is shown with a note to update and never gets a D
   assert.ok(!/deleteDamagedId|setDeleteDamagedId|trash|button/i.test(row[1]), 'no Delete in a newer chat row');
   assert.ok(!/newer\.map[\s\S]{0,400}setDeleteDamagedId/.test(sidebar.slice(sidebar.indexOf('newer.map'), sidebar.indexOf('newer.map') + 600)));
   const store = src('src/lib/store.ts');
-  assert.match(store, /set\(\{ damagedChats: state\.damagedChats\.filter\(d => d !== id\) \}\);\s*\/\/[^\n]*\n\s*pushToast\('success', tr\('\{0\} was deleted\. Your other chats are not affected\.', \[`\$\{id\}\.json`\]\)\);/);
-  assert.match(store, /set\(\{ sessions, damagedChats: result\.damaged, newerChats: result\.newer \}\);/);
+  assert.match(store, /set\(\{ damagedChats: state\.damagedChats\.filter\(d => d !== id\) \}\);\s*pushToast\('success', tr\('\{0\} was deleted\. Your other chats are not affected\.', \[`\$\{id\}\.json`\]\)\);/);
+  assert.match(store, /set\(\{ sessions, damagedChats: result\.damaged, newerChats: result\.newer[, }]/);
   assert.match(src('src/styles/annotation-fixes.css'), /\.navsession--damaged \{ cursor:default; color:var\(--st-ink-soft\); \}/);
 });

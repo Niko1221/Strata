@@ -50,10 +50,30 @@ def _effort(value: str) -> str:
     low = str(value or "").strip().lower()
     if low in ("medium", "med"):
         return "medium"
+    if low in ("no_think", "no-think", "nothink"):
+        return "off"
+    if low in ("max", "maximum"):
+        return "xhigh"
     got = qwen4_family.effort_of(value)
     if got is None:
         raise argparse.ArgumentTypeError(f"'{value}' is not a thinking effort. Choose one of: {', '.join(qwen4_family.EFFORTS)}, medium.")
     return got
+
+
+def _kv_resident(value: str) -> int:
+    raw = str(value).strip().lower().replace(" ", "").replace("_", "").replace(",", "")
+    if raw in ("0", "off", "none"):
+        return 0
+    try:
+        return S.parse_context(raw)
+    except ValueError:
+        try:
+            n = int(raw)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"'{value}' is not a KV resident cell count. Use 0 (off) or a token count such as 16k, 32k, 32768.") from None
+        if n < 0:
+            raise argparse.ArgumentTypeError("--kv-resident must be 0 or a positive number of tokens.")
+        return n
 
 
 def _context(value: str) -> int:
@@ -120,6 +140,16 @@ def _disk_free(catalog) -> float | None:
         return None
 
 
+def _vision_tokens(value: str) -> int:
+    try:
+        tokens = int(value)
+        if tokens > 0:
+            return tokens
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Use a positive number of image tokens, for example 1024.")
+
+
 def _parallel(value: str) -> int:
     try:
         p = int(value)
@@ -147,6 +177,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--custom-label", metavar="NAME", help="with --model-path: the name your own build is listed under (default: the file's own name). It gets a run config of its own; the official build is never replaced and your files are never copied or deleted")
     g.add_argument("--engine-path", metavar="FILE", help="hy4-flash: locally built Strata engine (default: build-local-h20/strata or build/strata)")
     g.add_argument("--pack-path", metavar="DIR", help="hy4-flash: prepared pack (default: pack beside the GGUF); missing packs are prepared locally")
+    g.add_argument("--engram", dest="engram_path", metavar="GGUF", help="hy4-flash: separate Engram GGUF file (e.g. ngram.gguf; auto-discovered beside single-file trunks)")
+    g.add_argument("--engram-quant", choices=("bf16", "iq4_nl"), help="hy4-flash GSQ-RCO: Engram precision: bf16 (126.7 GB, default) or iq4_nl (35.6 GB / 33.2 GiB, saves ~91 GB)")
     g.add_argument("--expert-vram", type=float, metavar="GiB", help="hy4-flash: resident GPU expert budget")
     g.add_argument("--resident-experts", action=argparse.BooleanOptionalAction, default=None,
                    help="hy4-flash: split trunk experts across GPU and RAM (default: full host preload)")
@@ -157,6 +189,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="with --data-dir: move the models you already have into the new folder. Without it nothing is moved: your models stay "
                         "where they are and stay usable, and the new folder gets the new downloads")
     g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens")
+    g.add_argument("--kv-resident", type=_kv_resident, metavar="CELLS", help="tokens of KV cache kept resident in VRAM (0 = off, or e.g. 16k, 32k; auto-engaged on tight VRAM at 128K+)")
+    g.add_argument("--kv-grow", action=argparse.BooleanOptionalAction, default=None, help="elastic VMM KV cache growth (--kv-grow / --no-kv-grow) for Qwen4 and NemoChonk")
     g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4)")
     g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
@@ -164,6 +198,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "other families: CPU under 24 GB, GPU from 24 GB); gpu / cpu choose one; off turns pictures off")
     g.add_argument("--vision-mode", type=_choice("a picture device", ("cpu", "gpu")), metavar="cpu|gpu",
                    help="choose where the picture encoder runs (cpu or gpu; alias for --vision cpu|gpu so users on 20 GB+ cards can move NemoChonk vision to GPU anytime)")
+    g.add_argument("--vision-tokens", type=_vision_tokens, metavar="N",
+                   help="maximum image tokens per picture when a separate picture reader is on, e.g. 1024")
     g.add_argument("--parallel", type=_parallel, metavar="N", help="requests answered at the same time, 1 to 64 (Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere; Hy4-Flash answers one; default: fit to your graphics card; one request at a time with the DFlash2 drafter)")
     g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off|auto",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
@@ -184,10 +220,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "where it is supported and starts the normal layer split everywhere else; on asks for it and says in one line why it cannot run; "
                         "off never uses it. Your choice is saved with the preset")
     g.add_argument("--thinking", type=_choice("a thinking setting", S.THINKING_MODES), metavar="on|off",
-                   help="Ling-3.2-Air only (Qwen4-35B-A3B: same as --effort high | off): whether it thinks before it answers. off (the default for Ling) answers at once; on shows its thinking as reasoning_content first. "
+                   help="Ling-3.2-Air, Qwen4-35B-A3B, and Hy4.1-Flash (same as --effort high | off): whether it thinks before it answers. off answers at once; on shows its thinking as reasoning_content first. "
                         "A request can still ask the other way (enable_thinking or reasoning_effort)")
     g.add_argument("--effort", type=_effort, metavar="off|low|high|xhigh",
-                   help="Qwen4-35B-A3B only: how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off answers at once. "
+                   help="Qwen4-35B-A3B, Hy4.1-Flash, NemoChonk, and Muse-Glimmer: how hard it thinks before it answers. high is the default; off (or no_think) answers at once; low/max apply on models whose template supports them. "
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
                    help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
@@ -339,7 +375,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             s.draft_tokens = None
     elif s.dfly_model and (a.drafting not in (None, "dfly") or (a.mtp == "on" and a.drafting is None)):
         s.dfly_model = s.drafting = s.draft_tokens = s.mtp = None
-    for key in ("engine_path", "pack_path", "expert_vram", "resident_experts", "draft_tokens", "dfly_model"):
+    for key in ("engine_path", "pack_path", "engram_path", "engram_quant", "expert_vram", "resident_experts", "draft_tokens", "dfly_model", "kv_resident", "kv_grow"):
         value = getattr(a, key, None)
         if value is not None:
             setattr(s, key, value)
@@ -360,7 +396,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         if catalog is None:
             raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")
         from strata_cli.launch import custom
-        found = custom.find(catalog, a.model)                       # one of the person's own builds, by its id or the name they gave it
+        found = custom.find(catalog, a.model, family=a.family)      # one of the person's own builds, by its id or the name they gave it
         if found is not None:
             custom.use_installed(s, found)
         else:
@@ -375,10 +411,13 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
+        if a.family and not s.family:
+            s.family = a.family
     elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk", "glimmer", "deepseek41")):         # auto-recommend build when only --family is passed
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
-            s.model = "Q4_K_M"
+            from strata_control import hy4_flash
+            s.model = hy4_flash.detect_build(s) or (None if s.model_path else "Q4_K_M")
     if a.data_dir:
         from strata_control import folders
         found = folders.problem(a.data_dir)
@@ -395,6 +434,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.vision = a.vision
     if getattr(a, "vision_mode", None) and s.vision not in ("off", "no"):
         s.vision = a.vision_mode
+    if a.vision_tokens is not None:
+        s.vision_tokens = a.vision_tokens
     if a.parallel:
         s.parallel = a.parallel
     if a.mtp:
@@ -466,7 +507,19 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     elif s.api_key:
         s.no_key = False
     if a.set:
-        s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+        from strata_cli.launch import params as P
+        pairs = S.settings_from_pairs(a.set)
+        known = P.known_flags()
+        for key in pairs:
+            warning = P.check_name(key, known)
+            if warning:
+                notices.append(S.Notice("warn", warning, ""))
+        s.extra = {**s.extra, **pairs}
+        s.set_keys = tuple(dict.fromkeys([*s.set_keys, *pairs]))    # the names --set supplied: the launch checks them against the engine's own flag list (an unknown name is warned and dropped, never fabricated into an engine flag)
+    # #11387: refuse --effort medium once the model family is known to be Qwen4 (Muse-Glimmer keeps medium).
+    if getattr(s, "effort", None) == "medium" and str(s.family or a.family or "").lower() in ("qwen4-35b-a3b", "qwen4"):
+        from strata_control import qwen4_family
+        raise ValueError(f"'medium' is not a thinking effort for Qwen4-35B-A3B. Choose one of: {', '.join(qwen4_family.EFFORTS)}.")
     if getattr(a, "vram_reserve_mib", None) is not None:
         s.extra.pop("--vram-reserve-mib", None)
         s.extra["--vram-reserve-mib"] = str(a.vram_reserve_mib)
@@ -552,8 +605,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                                     "A card with more memory takes 128K; --context sets another size."))
     elif not S.is_hy4_gguf(s) and s.drafting == "dfly":
         raise ValueError("--drafting dfly requires --family hy4-flash and --dfly-model GGUF")
-    elif not S.is_hy4_gguf(s) and (s.resident_experts or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "expert_vram", "dfly_model"))):
-        raise ValueError("--engine-path, --pack-path, --expert-vram, --dfly-model and --resident-experts are currently hy4-flash launch options.")
+    elif not S.is_hy4_gguf(s) and (s.resident_experts or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "engram_path", "expert_vram", "dfly_model"))):
+        raise ValueError("--engine-path, --pack-path, --engram, --expert-vram, --dfly-model and --resident-experts are currently hy4-flash launch options.")
     if s.family == "hy4-flash" and not s.model and not s.model_path:
         from strata_control import hy4_family, hy4_fit, hy4_gguf
         cards = comp.usable_gpus
@@ -704,16 +757,37 @@ def roles_line(s: S.LaunchSettings, catalog) -> str | None:
         return None
 
 
+def _installed_hip_archs() -> tuple[str, ...] | None:
+    """Architectures compiled into the installed Qwen4 or general HIP engine package, or None if unavailable."""
+    try:
+        from strata_control import engine_component as ec, qwen4_family, shape_engine
+        for finder in (lambda: shape_engine.find(qwen4_family.SHAPE, backend="hip", full=False),
+                       lambda: ec.resolve(backend="hip", full=False)):
+            try:
+                found = finder()
+                if found and getattr(found, "hip_archs", None):
+                    return tuple(found.hip_archs)
+            except Exception:                                # noqa: BLE001
+                continue
+    except Exception:                                        # noqa: BLE001
+        pass
+    return None
+
+
 def split_across_card_families(s: S.LaunchSettings, comp) -> "S.Notice | None":
     """An error notice when the cards named for this launch (--gpu with two or more cards, or two or more roles that are on) are AMD cards of different engine families: no single engine
-    package has code for both, so the launch is refused before anything is saved, with the best single card offered. None when it is fine (or the cards are not AMD / not known)."""
+    package has code for both, so the launch is refused before anything is saved, with the best single card offered. None when it is fine (or the cards are not AMD / not known, or the
+    Windows / installed multi-arch HIP package covers all chosen cards, #8244)."""
     if str(comp.engine_vendor or "").lower() != "amd":
         return None
     named = {int(i) for i in (s.gpus or [])} | {int(k) for k, v in (s.gpu_roles or {}).items() if v != "off"}
     if len(named) < 2:
         return None
     from strata_control import qwen4_fit
-    words = qwen4_fit.split_refusal_words([c for c in comp.usable_gpus if int(c.get("index", -1)) in named])
+    is_win = str(getattr(comp, "os", "") or "").lower().startswith("win")
+    built_archs = None if is_win else _installed_hip_archs()
+    words = qwen4_fit.split_refusal_words([c for c in comp.usable_gpus if int(c.get("index", -1)) in named],
+                                          built_archs=built_archs, windows=is_win)
     return S.Notice("error", words[0], words[1]) if words else None
 
 
@@ -1088,11 +1162,12 @@ def run_launch(a: argparse.Namespace) -> int:
             else:
                 for i in items:
                     sm = store.summary(i)
+                    fam = str(sm.get("family") or i.family or "")
                     is_hy4 = i.family == "hy4-flash"
                     is_native = i.family in ("hy4-flash", "inkling-2-mini")
                     req = "1 request" if is_hy4 else ((str(i.parallel) + ' request' + ('s' if i.parallel != 1 else '')) if i.parallel else 'fit to card')
                     tuned = "built-in" if is_native else (('tuned ' + (i.tuned_at or '')) if i.is_tuned else 'not tuned')
-                    _say(f"{i.name:<28} {sm['model']:<14} {S.context_label(i.context):<6} "
+                    _say(f"{i.name:<28} {fam:<18} {sm['model']:<14} {S.context_label(i.context):<6} "
                          f"{req:<14} "
                          f"{tuned:<16} {i.last_used or ''}")
             return 0
@@ -1171,7 +1246,7 @@ def run_launch(a: argparse.Namespace) -> int:
             notices.append(S.Notice("warn", backend_note, ""))
         if not machine:
             _interrupted_move_notice()
-        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or getattr(a, "vision_mode", None) or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
+        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or getattr(a, "vision_mode", None) or a.vision_tokens or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
                             getattr(a, "split_engine", None))
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False
@@ -1207,6 +1282,10 @@ def run_launch(a: argparse.Namespace) -> int:
         except LaunchError as e:
             return fail(f"{e.text}" + (f" {e.next}" if e.next else ""), e.code)
         s, notes = apply_defaults(s, catalog)
+        # #11387: also refuse --effort medium when default_settings resolved the family to Qwen4.
+        if getattr(s, "effort", None) == "medium" and str(s.family or "").lower() in ("qwen4-35b-a3b", "qwen4"):
+            from strata_control import qwen4_family
+            return fail(f"'medium' is not a thinking effort for Qwen4-35B-A3B. Choose one of: {', '.join(qwen4_family.EFFORTS)}.", 2)
         notes = [*notices, *notes]                           # what the flags themselves said (a --pool-cores list that could not be read, a key beside --no-api-key)
         held = [n for n in notes if n.after_write]           # "A new API key was made": said when the run config holding it has been written, never in the plan or before a refusal
         notes = [n for n in notes if not n.after_write]

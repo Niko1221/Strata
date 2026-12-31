@@ -1,93 +1,75 @@
-import { useEffect, useRef, useState } from 'react';
-import { tr } from '../lib/i18n';
-import { activeStatusWords, formatTurnElapsed, isPlayful, useLiveStatus } from '../lib/live-status';
-import { useNative } from '../lib/native';
+import { localeTag, tr } from '../lib/i18n';
+import { formatTurnElapsed, statusWords } from '../lib/live-status';
+import { useStore } from '../lib/store';
+import { useChatReadout } from './TelemetryPopover';
+
+const fmtCount = (n: number) => Math.round(n).toLocaleString(localeTag());
 
 /**
- * The line under the newest message while the model works: a live pulse, what stage/action it is doing now,
- * active generation speed, elapsed duration, and token count — plus an amber stall cue if engine & stream sit idle >45s.
+ * Quiet inline turn progress & elapsed timer row.
+ * Live decode tok/s already lives in the top-right header pill, so this row displays only active phase
+ * feedback (prefill progress bar, queued state, stall notice) and quiet elapsed time.
  */
 export function StatusLine({
   sessionId,
-  startedAt,
-  tokens,
-  tps,
-  stageTitle,
-  completedStages,
-  hasContent,
-  hasReasoning,
+  requestId,
+  showingDraft = false,
+  hasActiveStage = false,
+  hasLiveWork = false,
+  hasLiveHeader = false,
 }: {
   sessionId: string | null;
-  startedAt: number;
-  tokens?: number;
-  tps?: number;
-  stageTitle?: string | null;
-  completedStages?: number;
-  hasContent?: boolean;
-  hasReasoning?: boolean;
+  requestId?: string;
+  showingDraft?: boolean;
+  hasActiveStage?: boolean;
+  hasLiveWork?: boolean;
+  hasLiveHeader?: boolean;
 }) {
-  const frame = useLiveStatus(sessionId);
-  const engineSnap = useNative(n => {
-    const inst = n?.instances?.find(i => i.id === n.defaultId && i.status === 'ready')
-      ?? n?.instances?.find(i => i.status === 'ready');
-    if (!inst) return '';
-    const live = inst.metrics?.live as { state?: string; tps?: number; predicted_per_second?: number; prompt_per_second?: number } | undefined;
-    const phase = live?.state ?? inst.phase ?? 'idle';
-    const speed = Number(live?.tps ?? live?.predicted_per_second ?? live?.prompt_per_second ?? 0) || 0;
-    return `${phase}|${speed > 0 ? speed.toFixed(1) : ''}`;
-  });
-  const [enginePhase, engineSpeedRaw] = engineSnap ? engineSnap.split('|') : ['', ''];
-  const engineSpeed = engineSpeedRaw ? Number(engineSpeedRaw) : null;
-
-  const [now, setNow] = useState(() => Date.now());
-  const [rotation, setRotation] = useState(0);
-  const lastActivityRef = useRef<number>(Date.now());
-  const count = frame?.tokens ?? tokens;
-
-  useEffect(() => {
-    lastActivityRef.current = Date.now();
-  }, [frame?.seq, frame?.receivedAt, count, tps, engineSnap]);
-
-  useEffect(() => {
-    if (!frame) return;
-    const tick = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(tick);
-  }, [!!frame]);
-
-  const playful = !!frame && isPlayful(frame);
-  useEffect(() => {
-    if (!playful) return;
-    const spin = setInterval(() => setRotation(r => r + 1), 3500);
-    return () => clearInterval(spin);
-  }, [playful]);
-
-  if (!frame) return null;
-
-  const silentSec = Math.floor(Math.max(0, now - lastActivityRef.current) / 1000);
-  const stalled = frame.phase === 'waiting' && (!enginePhase || enginePhase === 'idle') && silentSec >= 45;
-  const shownTps: number | null = !stalled
-    ? (typeof tps === 'number' && tps > 0 ? tps : engineSpeed && engineSpeed > 0 ? engineSpeed : null)
-    : null;
-  const effectivePhase = (frame.phase === 'answering' && hasContent === false && hasReasoning) ? 'thinking' : frame.phase;
-  const label = activeStatusWords(frame, rotation, {
-    stageTitle,
-    completedStages,
-    enginePhase: enginePhase || null,
-    tps: shownTps,
-    stalledSec: stalled ? silentSec : 0,
-    hasContent,
-    hasReasoning,
-  });
-
+  const session = useStore(s => s.sessions.find(chat => chat.id === sessionId) ?? null);
+  const { last, frame, stalled, status, now, prefill } = useChatReadout(session);
+  if (!last?.streaming || last.requestId !== requestId) return null;
+  const startedAt = Date.parse(last.at) || now;
+  const draftHasLabel = showingDraft && frame?.code === 'preparing-tool' && !!frame.args?.target &&
+    last.drafts?.some(d => d.target === frame.args?.target && d.name === frame.args?.tool);
+  const isReadingPrefill = prefill?.kind === 'reading';
+  const isQueued = prefill?.kind === 'queued';
+  // When ReasoningBlock or StageChecklist is already displaying live turn status + elapsed time,
+  // avoid flickering StatusLine in and out across rapid thinking <-> tool <-> writing transitions
+  // unless an essential prefill progress bar, queue notice, or stall alert needs to be shown.
+  if (hasLiveHeader && !isReadingPrefill && !isQueued && !stalled) return null;
+  // If an active tool is already displayed inline in StageChecklist and we are not prefilling/queued/stalled, avoid duplicating it.
+  if (hasActiveStage && !isReadingPrefill && !isQueued && !stalled && frame?.phase === 'tool') return null;
+  const hasPrefillCounts = isReadingPrefill && prefill.total !== null && prefill.total > 0;
+  const passiveInterStep = hasLiveWork && !stalled && !isReadingPrefill && !isQueued &&
+    (frame?.code === 'model-working' || status === 'Working');
+  const timeOnly = !stalled && !isReadingPrefill && !isQueued && (
+    showingDraft || draftHasLabel || passiveInterStep || (last.content.trim() && frame?.phase === 'answering')
+  );
+  const prefillCountText = hasPrefillCounts
+    ? prefill.pct !== null
+      ? tr('{0} / {1} tokens ({2}%)', [fmtCount(prefill.done ?? 0), fmtCount(prefill.total!), prefill.pct])
+      : tr('{0} / {1} tokens', [fmtCount(prefill.done ?? 0), fmtCount(prefill.total!)])
+    : '';
+  const label = isQueued ? tr('Queued · waiting for model…')
+    : isReadingPrefill ? (hasPrefillCounts ? tr('Reading prompt') : tr('Reading prompt…'))
+    : status === 'Reading prompt' ? tr('Reading prompt…')
+    : status === 'Working' ? tr('Waiting for the model…')
+    : frame && (status === 'Thinking' || status === 'Writing') ? statusWords(frame) : tr(status);
+  const showElapsed = !!(showingDraft || last.content || isReadingPrefill || isQueued || now - startedAt >= 2000);
+  if (timeOnly && !showElapsed && !prefillCountText) return null;
+  const phaseAttr = isQueued ? 'queued' : isReadingPrefill ? 'reading' : (frame?.phase ?? 'waiting');
   return (
-    <div className="live-status" data-phase={effectivePhase} data-stalled={stalled ? 'true' : undefined} aria-live="off">
-      <span className="live-status__pulse" aria-hidden="true"><i/><i/></span>
-      <span className="live-status__verb" key={playful ? rotation : frame.code + String(frame.args?.target ?? '') + (stalled ? ':stalled' : '')} title={label}>{label}</span>
-      {shownTps && (frame.phase === 'thinking' || frame.phase === 'preparing' || frame.phase === 'answering' || enginePhase === 'prompt' || enginePhase === 'generating')
-        ? <span className="live-status__speed">{shownTps.toFixed(1)} tok/s</span>
-        : null}
-      <span className="live-status__time">{formatTurnElapsed(startedAt, now)}</span>
-      <span className="live-status__tokens">{count ? tr('{0} tokens', [count.toLocaleString()]) : ''}</span>
+    <div className="live-status" data-phase={phaseAttr} data-stalled={stalled || undefined} aria-live="off">
+      <div className="live-status__row">
+        {!timeOnly && <><span className="live-status__pulse" aria-hidden="true"><i/><i/></span>
+          <span className="live-status__verb" role="status" title={label}>{label}</span></>}
+        {prefillCountText && <span className="live-status__detail live-status__tokens" dir="ltr">{prefillCountText}</span>}
+        {showElapsed && <span className="live-status__time">{formatTurnElapsed(startedAt, now)}</span>}
+      </div>
+      {hasPrefillCounts && <div className="live-status__bar" role="progressbar" aria-label={tr('Reading prompt')}
+        aria-valuemin={0} aria-valuemax={100} aria-valuenow={prefill.pct ?? 0}>
+        <span className="live-status__bar-fill" style={{ width: `${Math.max(2, prefill.pct ?? 0)}%` }}/>
+      </div>}
     </div>
   );
 }

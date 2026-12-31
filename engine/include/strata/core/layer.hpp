@@ -312,6 +312,8 @@ void qsa_set_kv_resident(int64_t cells);
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the
 /// captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
+/// Release all elastic VMM KV pools explicitly before main() exits so static destruction never touches a torn-down driver (#11285).
+void qsa_release_elastic_pools();
 bool qsa_kv_elastic();
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells();
@@ -364,6 +366,14 @@ uint64_t qsa_kv_host_lazy_pinned_bytes();
 bool qsa_kv_host_ensure(int64_t cells);
 /// Enable/disable lazy host KV pinning programmatically on Linux (honors explicit STRATA_KV_HOST_LAZY=0/1 first).
 void qsa_set_kv_host_lazy(bool enabled);
+#ifdef STRATA_Q4_LITE
+/// E12: configure directory for active cold-KV SSD spill (empty string disables).
+void qsa_set_kv_host_ssd_dir(const std::string& dir);
+/// E12: true when at least one streamed QSA state is backed by an active cold-KV SSD spill file.
+bool qsa_kv_host_ssd_active();
+/// E12: total virtual bytes backed by cold-KV SSD spill files.
+uint64_t qsa_kv_host_ssd_bytes();
+#endif
 /// True when at least one streamed state's host copy is pinned lazily.
 bool qsa_kv_host_lazy();
 /// Minimum cells currently pinned across all lazy host copies (INT64_MAX when none are lazy): O(1) decode hot-loop guard.

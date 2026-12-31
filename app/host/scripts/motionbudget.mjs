@@ -4,22 +4,15 @@
  *
  *   node scripts/motionbudget.mjs
  *
- * The plans ask for one thing about the scroll-driven effects that a static
- * audit cannot answer: what do they cost while you actually scroll? Six rules
- * are bound to the transcript's scroll timeline, and "it looks smooth" is not a
- * measurement.
+ * Drive a fixed, synthetic conversation with Chromium's frame cap off. Time
+ * the same scroll distance with and without the transcript timeline and check
+ * the median against the existing 1.2x budget. The calibration must demonstrate
+ * a measurable difference with an intentionally expensive scroll animation.
  *
- * So this scrolls a real transcript twice — once as shipped, once with the
- * scroll-driven animations switched off — and compares p95 frame time. The
- * budget is 1.2x, taken from plan 15. A ratio rather than an absolute figure
- * because absolute frame times depend on the machine running the check.
- *
- * Requires the dev server.
+ * This is a relative rendering probe. It does not predict native frame rates.
  */
 import { chromium } from 'playwright-core';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { homedir } from 'node:os';
+import { preparePage, visit } from './ui-fixture.mjs';
 import { requireChromium } from './browser.mjs';
 
 const BASE = process.env.STRATA_URL ?? 'http://localhost:5199';
@@ -27,46 +20,28 @@ const BUDGET = 1.2;
 
 const executablePath = requireChromium();
 
-if (!executablePath) {
-  console.error('No cached Chromium found. Run `npm run shot -- x.png <url>` once to confirm the harness.');
-  process.exit(2);
-}
+const browser = await chromium.launch({ executablePath, args: ['--no-sandbox', '--disable-frame-rate-limit', '--disable-gpu-vsync'] });
 
-const browser = await chromium.launch({ executablePath, args: ['--no-sandbox'] });
-
-/**
- * Confirms the harness can see a cost at all, before trusting it to report one.
- *
- * This was written after the check passed with a deliberately expensive effect
- * injected — blur, saturation and scale bound to every message's scroll
- * timeline — and the ratio did not move. In this environment, programmatic
- * scrolling does not appear to drive scroll-timeline paint cost, so the
- * measurement cannot distinguish cheap from expensive here.
- *
- * A budget check that cannot detect a six-fold increase in per-frame work is
- * worse than no check: it reports "within budget" with confidence it has not
- * earned. So it measures a known-expensive case first and says so when it
- * cannot see the difference.
- */
+// Calibrate with a visibly costly, scroll-driven repaint. The timeline
+// belongs to the scrolling transcript, never to its non-scrolling messages.
 async function canDiscriminate() {
-  const page = await browser.newPage({ viewport: { width: 1512, height: 700 } });
-  await page.goto(`${BASE}/#/chat`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(1500);
-  await page.click('button.nav-new');
-  await page.waitForTimeout(400);
-  for (const m of ['write a paragraph about tides', 'and another about the moon']) {
-    await page.fill('textarea', m);
-    await page.keyboard.press('Enter');
-    await page.waitForTimeout(8000);
-    await page.keyboard.press('Enter').catch(() => {});
-    await page.waitForTimeout(3500);
-  }
+  const page = await makeTranscript();
   await scrollProfile(page);
   const before = await scrollProfile(page);
+  const shadows = Array.from({ length: 10 }, (_, n) => n + 'px 4px 14px #0006').join(', ');
   await page.addStyleTag({
-    content: `@keyframes probe-expensive { from { filter: blur(0px); } to { filter: blur(8px) saturate(2); } }
-              .st-msg { scroll-timeline: --probe block; animation: probe-expensive linear both; animation-timeline: --probe; }`,
+    content: `@keyframes probe-expensive {
+      from { text-shadow: none; filter: blur(0px); }
+      to { text-shadow: ${shadows}; filter: blur(8px) saturate(2); }
+    }
+    .main__body.chat .st-msg {
+      animation: probe-expensive auto linear both !important;
+      animation-timeline: --transcript !important;
+    }`,
   });
+  const active = await page.evaluate(() => document.getAnimations().some(a =>
+    a.animationName === 'probe-expensive' && a.timeline instanceof ScrollTimeline && a.timeline.currentTime != null));
+  if (!active) throw Error('Calibration animation has no active transcript timeline.');
   await scrollProfile(page);
   const after = await scrollProfile(page);
   await page.close();
@@ -82,9 +57,12 @@ async function canDiscriminate() {
 async function scrollProfile(page) {
   return page.evaluate(
     () =>
-      new Promise((resolve) => {
+      new Promise((resolve, reject) => {
         const el = document.querySelector('.main__body.chat');
-        if (!el) return resolve(null);
+        if (!el || el.scrollHeight - el.clientHeight < 1200) return reject(new Error('Transcript cannot be scrolled.'));
+        el.scrollTop = 0;
+        let distance = 0;
+        let top = 0;
         const frames = [];
         let last = performance.now();
         const started = last;
@@ -93,11 +71,15 @@ async function scrollProfile(page) {
           const now = performance.now();
           frames.push(now - last);
           last = now;
-          // sweep down then up, so both directions are represented
+          // Reverse halfway even in a long transcript.
+          distance += Math.abs(el.scrollTop - top);
+          top = el.scrollTop;
           el.scrollTop += dir * 24;
+          if (frames.length === 120) dir = -1;
           if (el.scrollTop <= 0) dir = 1;
           if (el.scrollTop >= el.scrollHeight - el.clientHeight) dir = -1;
           if (frames.length < 240) requestAnimationFrame(step);
+          else if (distance < 4500) reject(new Error('Transcript did not move reliably.'));
           else resolve({ frames: frames.slice(5), wall: performance.now() - started });
         };
         requestAnimationFrame(step);
@@ -105,19 +87,8 @@ async function scrollProfile(page) {
   );
 }
 
-/**
- * What is measured, and why not p95 frame time.
- *
- * The first version of this compared p95 frame deltas and reported a ratio of
- * exactly 1.000 — then still reported 1.006 against a deliberately expensive
- * scroll-driven effect (blur, saturation and scale on every message). p95 sits
- * at the 60fps frame cap in both runs, so it is saturated: any cost that fits
- * inside a frame reads as free. A check that cannot detect a six-fold increase
- * in per-frame work is not measuring the thing it claims to.
- *
- * What does discriminate is **total scripting time for a fixed amount of
- * scrolling**, which accumulates work that individual frames hide.
- */
+// A fixed frame count lets us compare elapsed time, including missed frames.
+// Also report p95, which can stay at the refresh cap on a fast machine.
 const stats = (xs) => {
   const sorted = [...xs].sort((a, b) => a - b);
   const at = (q) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
@@ -126,17 +97,13 @@ const stats = (xs) => {
 
 async function makeTranscript() {
   const page = await browser.newPage({ viewport: { width: 1512, height: 700 } });
-  await page.goto(`${BASE}/#/chat`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(1500);
-  await page.click('button.nav-new');
-  await page.waitForTimeout(400);
-  for (const m of ['write a paragraph about tides', 'and another about the moon', 'and one about the wind']) {
-    await page.fill('textarea', m);
-    await page.keyboard.press('Enter');
-    await page.waitForTimeout(8000);
-    await page.keyboard.press('Enter').catch(() => {});
-    await page.waitForTimeout(3500);
-  }
+  await preparePage(page, 'light', 12, true, 12);
+  await visit(page, BASE, 'chat/read_test', 'light');
+  await page.locator('.st-msg--assistant').nth(11).waitFor({ timeout: 5000 });
+  // Release follow-latest as a reader would before profiling scripted scrolling.
+  await page.locator('.main__body.chat').hover();
+  await page.mouse.wheel(0, -180);
+  await page.waitForTimeout(250);
   return page;
 }
 
@@ -154,48 +121,44 @@ console.log(`  total frame time ${probe.before.total.toFixed(0)}ms -> ${probe.af
 if (blind) {
   console.log('  the harness cannot see a deliberately expensive effect, so it cannot');
   console.log('  measure the real one either. Reporting nothing rather than passing.');
-  console.log('\nmotion budget: NOT MEASURED — see plan 15');
+  console.log('\nmotion budget: NOT MEASURED — the calibration failed');
   await browser.close();
   process.exit(3);
 }
 console.log('  detected, so the measurement below is meaningful\n');
 
 const page = await makeTranscript();
-const room = await page.evaluate(() => {
+const { room, live } = await page.evaluate(() => {
   const el = document.querySelector('.main__body.chat');
-  return el ? el.scrollHeight - el.clientHeight : 0;
+  const live = document.getAnimations().filter(a => a.timeline instanceof ScrollTimeline && a.timeline.source === el);
+  return { room: el ? el.scrollHeight - el.clientHeight : 0, live: live.length };
 });
 
 if (room < 200) {
-  console.log(`motion budget: not enough transcript to scroll (${room}px) — skipped`);
+  console.log(`motion budget: not enough transcript to scroll (${room}px) — inconclusive`);
   await browser.close();
-  process.exit(0);
+  process.exit(3);
 }
 
-// warm up so the first pass is not paying for layout the second one gets free
-await scrollProfile(page);
-const shipped = await scrollProfile(page);
-
-// the same page, with the scroll-driven animations switched off
-await page.addStyleTag({
-  content: `*, *::before, *::after { animation-timeline: none !important; animation-name: none !important; }`,
-});
-await scrollProfile(page);
-const withoutEffects = await scrollProfile(page);
-
+// Alternating order avoids favouring one condition as the caches warm.
+const disable = await page.addStyleTag({ content: '.main__body.chat { scroll-timeline-name: none !important; }' });
+const on = [], off = [];
+for (let round = 0; round < 6; round++) {
+  for (const enabled of (round % 2 ? [false, true] : [true, false])) {
+    await disable.evaluate((style, enabled) => { style.sheet.disabled = enabled; }, enabled);
+    const sample = await scrollProfile(page);
+    if (round) (enabled ? on : off).push(stats(sample.frames));
+  }
+}
 await browser.close();
-
-const a = stats(shipped.frames);
-const b = stats(withoutEffects.frames);
-// Compared on total frame time for the same number of scroll steps.
-const ratio = b.total > 0 ? a.total / b.total : 1;
-// Reported alongside, to show whether the p95 was saturated.
-const p95Ratio = b.p95 > 0 ? a.p95 / b.p95 : 1;
-
+const median = samples => samples.sort((a, b) => a.total - b.total)[Math.floor(samples.length / 2)];
+const a = median(on), b = median(off);
+const ratio = a.total / b.total;
 console.log(`scroll room           : ${Math.round(room)}px`);
-console.log(`frames sampled        : ${a.n} (${Math.round(shipped.wall)}ms as shipped, ${Math.round(withoutEffects.wall)}ms without)`);
-console.log(`total frame time      : ${a.total.toFixed(0)}ms shipped vs ${b.total.toFixed(0)}ms without`);
-console.log(`p95 frame             : ${a.p95.toFixed(2)}ms vs ${b.p95.toFixed(2)}ms (ratio ${p95Ratio.toFixed(3)}x — usually saturated at the frame cap)`);
+console.log(`active scroll effects : ${live}` + (live ? '' : ' (layout baseline only)'));
+console.log(`frames sampled        : ${a.n} per sweep, ${on.length} sweeps per condition, uncapped`);
+console.log(`median total time     : ${a.total.toFixed(0)}ms shipped vs ${b.total.toFixed(0)}ms without`);
+console.log(`p95 frame             : ${a.p95.toFixed(2)}ms vs ${b.p95.toFixed(2)}ms`);
 console.log(`ratio                 : ${ratio.toFixed(3)}x (budget ${BUDGET}x)`);
 
 if (ratio > BUDGET) {

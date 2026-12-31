@@ -18,8 +18,10 @@
 
 #include "hy4_flash_kernels.h"
 #include "mtl_rt.h"
+#include "resident_uma_v2.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -93,22 +95,63 @@ inline bool& prefill_mm_flag() {
     static bool on = [] {
         const char* e = std::getenv("HY4_FLASH_PREFILL_DENSE_MM");
         if (e == nullptr || *e == 0) return true;
-        return std::string(e) == "half" || std::atoi(e) != 0;   // "0" / "off" / "no" all mean the GEMV
+        return std::string(e) == "half" || std::string(e) == "f16" || std::string(e) == "f32" || std::atoi(e) != 0;
     }();
     return on;
 }
 inline bool prefill_mm_enabled() { return prefill_mm_flag(); }
-/// HY4_FLASH_PREFILL_DENSE_MM=half: the MMA rounds both operands to fp16 when it stages them (hy4_flash_mmh), still
-/// accumulating in fp32.  Allowed for prefill only, and only because the operands on this path stay far inside
-/// fp16's range - HY4_FLASH_MM_RANGE below is how that is checked for a new shape.
+/// HY4_FLASH_PREFILL_DENSE_MM=half (opt-in): rounds both dense MMA operands to fp16 when staging (Metal 3
+/// hy4_flash_mmh), still accumulating in fp32. Default OFF (`f32`) because M5 Max silicon A/B showed Metal 3
+/// hy4_flash_mmh was 3.3-7.2% slower than f32 dense MMA AND degraded KLD +39% (0.0447 -> 0.0621, top-1 95.00% ->
+/// 93.85%); Metal 4 MPP dense FP16 lands in Stage 2.
 inline bool prefill_mm_half() {
     static const bool h = [] {
         const char* e = std::getenv("HY4_FLASH_PREFILL_DENSE_MM");
-        return e != nullptr && std::string(e) == "half";
+        if (e == nullptr || *e == 0) return false;
+        return std::string(e) == "half" || std::string(e) == "f16";
     }();
     return h;
 }
 inline void set_prefill_mm(bool on) { prefill_mm_flag() = on; }
+
+/// Runtime Metal 4 MPP cooperative-tensor K4 layout probe (distinguishes Apple M5+ from M1-M4 Macs).
+/// Returns true ONLY when the device supports Metal 4 AND cooperative tensors have M5's 4-consecutive-k layout.
+/// Honors COOP_K4=0|1 override for testing M1-M4 simdgroup_matrix fallback on M5 silicon.
+inline bool probe_moe_mpp(mtl::Context& cx) {
+    if (const char* e = std::getenv("COOP_K4"); e != nullptr && *e != '\0') {
+        if (std::atoi(e) == 0) return false;
+    }
+    if (!cx.supports_metal4()) return false;
+    const std::string probe_file = strata_hy4_flash_metal::kernel_dir() + "/hy4_flash_coop_probe.metal";
+    std::string why;
+    const int plib = cx.compile_try({probe_file}, strata_hy4_flash_metal::hy4_flash_prelude(), false, &why);
+    if (plib < 0) return false;
+    mtl::Pipeline p = cx.pipeline(plib, "hy4_flash_coop_layout_16_64_32");
+    mtl::Buffer out = cx.alloc(32 * 128 * 4 * sizeof(int));
+    mtl::Dispatch d;
+    d.p = &p;
+    d.args = {mtl::Arg::B(out)};
+    d.tg[0] = 32;
+    cx.run({d});
+    const int* o = out.as<int>();
+    bool k4 = true;
+    for (int l = 0; l < 32 && k4; ++l) {
+        const int* q = o + l * 128 * 4;
+        const int cap = q[2];
+        if (cap < 4) { k4 = false; break; }
+        for (int i = 0; i + 3 < cap && k4; i += 4)
+            for (int j = 1; j < 4; ++j)
+                if (q[(i + j) * 4] != q[i * 4] + j || q[(i + j) * 4 + 1] != q[i * 4 + 1]) { k4 = false; break; }
+    }
+    cx.free(out);
+    return k4;
+}
+
+/// Zero-env dense MMA dispatch counters for Rule-2 HY4_FLASH_DISPATCH_STATS telemetry.
+struct DenseMmCounters {
+    static std::atomic<uint64_t>& total() { static std::atomic<uint64_t> c{0}; return c; }
+    static std::atomic<uint64_t>& half() { static std::atomic<uint64_t> c{0}; return c; }
+};
 
 /// HY4_FLASH_MM_RANGE=1: every prefill MMA shape records max |w| and max |x| over all its dispatches (msl/hy4_flash_mm.metal's
 /// range probe), printed to stderr at exit - whether each operand would fit fp16 (max 65504).  The slots live in
@@ -171,6 +214,42 @@ struct GemvHeads {
     bool any() const { return w != 0 || x != 0 || y != 0; }
 };
 
+/// Minimum token count for v2 quantized matrix verify (A2.5): > 8 for prefill chunks;
+/// HY4_FLASH_V2_QMM_MIN_T=5 enables tall-matrix MPP/qmm verify at T = 5..8 (A/B gated on M5 silicon).
+inline uint32_t v2_qmm_min_tok() {
+    static const uint32_t v = [] {
+        if (const char* e = std::getenv("HY4_FLASH_V2_QMM_MIN_T"); e != nullptr && *e != '\0')
+            return (uint32_t) std::max(1, std::atoi(e));
+        return (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok + 1u;
+    }();
+    return v;
+}
+
+/// Shared v2 dense scratch & runtime profile passed from Forward into DenseGemvF32.
+struct V2DenseScratch {
+    const mtl::Buffer* xh = nullptr;    // FP16 activation scratch [max_tok * max_in]
+    const mtl::Buffer* wh = nullptr;    // FP16 dequantized weight scratch for 2-pass M5 MPP gemm_f16
+    const mtl::Pipeline* p_act = nullptr;
+    v2::V2DispatchStats* stats = nullptr;
+    bool use_mpp = false;               // true on Apple M5 Metal 4 MPP, false on M1-M4 pure Metal 3
+    bool enable_v2_prefill = false;     // M5 MPP gemm_f16/qmm_mpp or M1-M4 double-buffered qmm_f16
+    bool enable_gemv16 = false;         // FP16 decode hy4_v2_gemv16
+    bool decode_once = false;           // Apple7/8 M1/M2 FC 70 HY4_V2_DECODE_ONCE
+};
+
+struct V2DqArgs {
+    uint32_t n_in, n_out, row_bytes, out_stride;
+};
+struct V2GemmArgs {
+    int32_t M, N, K, ldc;
+};
+struct V2QmmArgs {
+    uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride;
+};
+struct V2Gemv16Args {
+    uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride;
+};
+
 /// One weight shape's GEMV.  gemv.metal holds acc[NR][8], so a dispatch covers at most 8 tokens: a window of T rows
 /// runs as ceil(T / 8) dispatches of the SAME frozen tile, which is arithmetically what decode does for each of
 /// those positions.  Q8_0 / F32 / BF16 read units.metal's RAW x plane, so there is no xprep pass and no activation
@@ -190,7 +269,8 @@ class DenseGemvF32 {
 public:
     DenseGemvF32() = default;
     DenseGemvF32(mtl::Context& cx, int lib, int gguf_type, uint32_t n_in, uint32_t n_out, uint32_t row_bytes,
-                 GemvHeads heads = {}, bool allow_mm = false)
+                 GemvHeads heads = {}, bool allow_mm = false, const V2DenseScratch* v2 = nullptr,
+                 bool allow_v2_f16 = false)
         : type_(gguf_type),
           // a per-head weight (append_heads, grid = {row groups, H}) takes gemv_head_tile, which gives the narrow
           // band NR 2 for the one geometry its guard admits.  Same tile for every T.  NOTE for anyone reading a
@@ -198,23 +278,26 @@ public:
           // gemv_30_8_2_4_1 rather than gemv_30_8_1_4_1.
           tile_(heads.any() ? strata_hy4_flash_metal::gemv_head_tile(gguf_type, n_in, n_out)
                             : strata_hy4_flash_metal::gemv_tile(gguf_type, n_in, n_out)),
-          n_in_(n_in), n_out_(n_out), row_bytes_(row_bytes), heads_(heads) {
+          n_in_(n_in), n_out_(n_out), row_bytes_(row_bytes), heads_(heads),
+          need_xprep_(strata_hy4_flash_metal::xprep_needed(gguf_type)), v2_(v2) {
         const bool h = heads.any();
-        if (h && !strata_hy4_flash_metal::gemv_f32_raw_x(gguf_type)) {
-            // gemv.metal offsets the s16 plane like x, which is only right for formats that never read it
-            std::fprintf(stderr, "hy4_flash dense gemv: per-head dispatch needs a raw-x format, got GGUF type %d\n",
-                         gguf_type);
-            std::abort();
-        }
+        // Raw-x formats run all heads in one dispatch via function constants 10-12; non-raw formats (Q3_K/Q4_K/Q6_K)
+        // prepare x via xprep_strided and dispatch per head cleanly when h is true.
+        const bool fused_heads = h && !need_xprep_;
         for (int t = 0; t < strata_hy4_flash_metal::kHy4FlashGemvMaxTok; ++t) {
             mtl::Constants c;
             c.i(0, t + 1);
-            if (h) c.u(10, heads.w).u(11, heads.x).u(12, heads.y);
+            if (fused_heads) c.u(10, heads.w).u(11, heads.x).u(12, heads.y);
             p_[t] = cx.pipeline(lib, tile_.engine_name(gguf_type), c);
         }
-        // prefill's MMA (hy4_flash_mm.metal): the formats it decodes, K in steps of 32, and x rows / head slices that
-        // start on a float4 (every hy4-flash dense matrix qualifies; anything else keeps the GEMV)
-        mm_ok_ = allow_mm && (gguf_type == 0 || gguf_type == 8 || gguf_type == 30) && n_in % 32 == 0 &&
+        if (need_xprep_) {
+            p_xprep_ = cx.pipeline(lib, "xprep_strided");
+            xp_ = cx.alloc(4 * strata_hy4_flash_metal::xprep_floats(
+                                   n_in, (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok));
+        }
+        // prefill's MMA (hy4_flash_mm.metal): all 17 decoded formats via Hy4Deq16<F>, K in steps of 32, and x rows /
+        // head slices that start on a float4 (reads raw x directly for all formats, zero xprep needed).
+        mm_ok_ = allow_mm && strata_hy4_flash_metal::dense_mm_supports(gguf_type) && n_in % 32 == 0 &&
                  heads.x % 4 == 0;
         if (mm_ok_ && prefill_mm_enabled()) {   // =0 does not even compile them
             mtl::Constants c;
@@ -227,12 +310,150 @@ public:
         } else {
             mm_ok_ = false;
         }
+        // v2 Prefill / Tall-Verify Dense (M5 Metal 4 MPP gemm_f16 / qmm_mpp; M1-M4 pure Metal 3 double-buffered qmm_f16)
+        if (v2_ != nullptr && v2_->enable_v2_prefill && allow_v2_f16 && (mm_ok_ || (n_in % 32 == 0 && heads.x % 4 == 0)) &&
+            strata_hy4_flash_metal::dense_mm_supports(gguf_type)) {
+            mtl::Constants hc;
+            if (h) hc.u(10, heads.w).u(11, heads.x).u(12, heads.y);
+            if (v2_->use_mpp) {
+                v2_pf_ok_ = true;
+                if (!h) {
+                    p_v2_dq_ = cx.pipeline(lib, "hy4_v2_dq_f16_" + std::to_string(gguf_type));
+                    v2_gemm_tm_ = 64;
+                    v2_gemm_tn_ = (n_out >= 1024) ? 128 : 64;
+                    p_v2_gemm_ = cx.pipeline(lib, v2_gemm_tn_ == 128 ? "hy4_v2_gemm_f16_64_128_4"
+                                                                     : "hy4_v2_gemm_f16_64_64_4");
+                    v2_has_2pass_ = true;
+                }
+                v2_qmm_ms_ = 4;
+                v2_qmm_tn_ = (!h && n_out >= 1024) ? 128 : 64;
+                p_v2_qmm_ = cx.pipeline(lib, "hy4_v2_qmm_mpp_" + std::to_string(gguf_type) + "_" +
+                                                 std::to_string(v2_qmm_ms_) + "_" + std::to_string(v2_qmm_tn_),
+                                        hc);
+            } else {
+                v2_pf_ok_ = true;
+                v2_qmm_ms_ = 4;
+                v2_qmm_tn_ = 64;
+                if (!h && gguf_type == 8) {
+                    p_v2_qmm_ = cx.pipeline(lib, "hy4_v2_qmm_f16_q8_k32");
+                } else {
+                    p_v2_qmm_ = cx.pipeline(lib, "hy4_v2_qmm_f16_" + std::to_string(gguf_type) + "_64_64_4", hc);
+                }
+            }
+        }
+        // v2 FP16 Decode GEMV (hy4_v2_gemv16: M1-M5, exact T-invariance across NTOK=1..8)
+        if (v2_ != nullptr && v2_->enable_gemv16 && allow_v2_f16 && n_in % 32 == 0 &&
+            strata_hy4_flash_metal::dense_mm_supports(gguf_type)) {
+            if (n_in >= 6144) {
+                gv16_tile_ = {32, n_out >= 1024 ? 2 : 1, 8, 2};
+            } else if (n_in <= 640) {
+                const int nr = (h && n_out >= 512 && n_in <= 192) ? 2 : 1;
+                gv16_tile_ = {8, nr, 4, 1};
+            } else {
+                gv16_tile_ = {16, n_out >= 6144 ? 2 : 1, 4, 1};
+            }
+            const std::string fn = "hy4_v2_gemv16_" + std::to_string(gguf_type) + "_" +
+                                   std::to_string(gv16_tile_.lpr) + "_" + std::to_string(gv16_tile_.nr) + "_" +
+                                   std::to_string(gv16_tile_.sg) + "_" + std::to_string(gv16_tile_.ks);
+            for (int t = 0; t < strata_hy4_flash_metal::kHy4FlashGemvMaxTok; ++t) {
+                mtl::Constants c;
+                c.i(0, t + 1);
+                c.b(70, v2_->decode_once);
+                if (h) c.u(10, heads.w).u(11, heads.x).u(12, heads.y);
+                p_gv16_[t] = cx.pipeline(lib, fn, c);
+            }
+            v2_gv16_ok_ = true;
+        }
     }
 
     const strata_hy4_flash_metal::GemvTile& tile() const { return tile_; }
     std::string tile_name() const { return tile_.engine_name(type_); }
     uint32_t n_in() const { return n_in_; }
     uint32_t n_out() const { return n_out_; }
+    bool has_v2_prefill() const { return v2_pf_ok_; }
+    bool has_v2_gemv16() const { return v2_gv16_ok_; }
+
+    /// Appends using a caller-supplied pre-converted FP16 activation buffer `xh` (avoids redundant act_f16
+    /// conversions and lets sibling projections reading `xh` overlap concurrently!).
+    void append_f16x(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& W, size_t w_off, const mtl::Buffer& xh,
+                     uint32_t x_stride, const mtl::Buffer& y, uint32_t y_stride, uint32_t t0, uint32_t n_tok,
+                     uint32_t n_heads = 1, size_t x_base = 0, size_t y_base = 0) const {
+        const size_t xho = 2 * ((size_t) t0 * x_stride + x_base);
+        const size_t yo = 4 * ((size_t) t0 * y_stride + y_base);
+        const bool use_v2_matrix =
+            v2_pf_ok_ && (n_tok > (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok ||
+                          (n_tok >= v2_qmm_min_tok() && !heads_.any() && n_heads == 1 && n_out_ >= 4096u));
+        if (use_v2_matrix) {
+            if (v2_->use_mpp) {
+                if (n_tok > (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok && v2_has_2pass_ && !heads_.any() &&
+                    n_heads == 1 && x_stride == n_in_ && v2_->wh != nullptr && v2_->wh->handle != nullptr &&
+                    (size_t) n_out_ * (size_t) n_in_ * 2ull <= v2_->wh->bytes) {
+                    mtl::Dispatch dq;
+                    dq.p = &p_v2_dq_;
+                    V2DqArgs da{n_in_, n_out_, row_bytes_, n_in_};
+                    dq.args = {mtl::Arg::B(W, w_off), mtl::Arg::B(*v2_->wh), mtl::Arg::V(da)};
+                    dq.grid[0] = (((n_in_ / 32u) * 4u) + 63u) / 64u;
+                    dq.grid[1] = n_out_;
+                    dq.tg[0] = 64;
+                    mtl::require_fit(dq, "hy4_v2_dq_f16");
+                    ds.push_back(dq);
+
+                    mtl::Dispatch gm;
+                    gm.p = &p_v2_gemm_;
+                    V2GemmArgs ga{(int32_t) n_tok, (int32_t) n_out_, (int32_t) n_in_, (int32_t) y_stride};
+                    gm.args = {mtl::Arg::B(xh, xho), mtl::Arg::B(*v2_->wh), mtl::Arg::B(y, yo), mtl::Arg::V(ga)};
+                    gm.grid[0] = (n_out_ + (uint32_t) v2_gemm_tn_ - 1u) / (uint32_t) v2_gemm_tn_;
+                    gm.grid[1] = (n_tok + (uint32_t) v2_gemm_tm_ - 1u) / (uint32_t) v2_gemm_tm_;
+                    gm.grid[2] = 1;
+                    gm.tg[0] = 128;
+                    mtl::require_fit(gm, "hy4_v2_gemm_f16");
+                    ds.push_back(gm);
+                } else {
+                    mtl::Dispatch qm;
+                    qm.p = &p_v2_qmm_;
+                    V2QmmArgs qa{n_in_, n_out_, n_tok, row_bytes_, x_stride, y_stride};
+                    qm.args = {mtl::Arg::B(xh, xho), mtl::Arg::B(W, w_off), mtl::Arg::B(y, yo), mtl::Arg::V(qa)};
+                    qm.grid[0] = (n_out_ + (uint32_t) v2_qmm_tn_ - 1u) / (uint32_t) v2_qmm_tn_;
+                    qm.grid[1] = (n_tok + (uint32_t) (v2_qmm_ms_ * 16) - 1u) / (uint32_t) (v2_qmm_ms_ * 16);
+                    qm.grid[2] = n_heads;
+                    qm.tg[0] = (uint32_t) v2_qmm_ms_ * 32u;
+                    mtl::require_fit(qm, "hy4_v2_qmm_mpp");
+                    ds.push_back(qm);
+                }
+                if (v2_->stats) v2_->stats->mpp_dense_hits.fetch_add(1, std::memory_order_relaxed);
+                DenseMmCounters::total().fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            mtl::Dispatch qm;
+            qm.p = &p_v2_qmm_;
+            V2QmmArgs qa{n_in_, n_out_, n_tok, row_bytes_, x_stride, y_stride};
+            qm.args = {mtl::Arg::B(xh, xho), mtl::Arg::B(W, w_off), mtl::Arg::B(y, yo), mtl::Arg::V(qa)};
+            qm.grid[0] = (n_out_ + 63u) / 64u;
+            qm.grid[1] = (n_tok + 63u) / 64u;
+            qm.grid[2] = n_heads;
+            qm.tg[0] = 128;
+            mtl::require_fit(qm, "hy4_v2_qmm_f16");
+            ds.push_back(qm);
+            if (v2_->stats) v2_->stats->m3_qmm_hits.fetch_add(1, std::memory_order_relaxed);
+            DenseMmCounters::total().fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (n_tok <= (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok && v2_gv16_ok_) {
+            mtl::Dispatch d;
+            d.p = &p_gv16_[n_tok - 1];
+            V2Gemv16Args ga{n_in_, n_out_, n_tok, row_bytes_, x_stride, y_stride};
+            d.args = {mtl::Arg::B(W, w_off), mtl::Arg::B(xh, xho), mtl::Arg::B(y, yo), mtl::Arg::V(ga)};
+            d.grid[0] = (n_out_ + (uint32_t) gv16_tile_.rows_per_tg() - 1u) / (uint32_t) gv16_tile_.rows_per_tg();
+            d.grid[1] = n_heads;
+            d.tg[0] = (uint32_t) gv16_tile_.sg * 32u;
+            mtl::require_fit(d, "hy4_v2_gemv16");
+            ds.push_back(d);
+            if (v2_->stats) v2_->stats->gemv16_hits.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::fprintf(stderr, "hy4_flash dense append_f16x called without v2 support\n");
+        std::abort();
+    }
 
     /// Appends the dispatches that write y[t0 .. t0 + n_tok) from x[t0 .. t0 + n_tok).  `x_base` / `y_base` are
     /// extra element offsets into the row (a slice of a packed row).  For a shape built with `heads`, this is head
@@ -252,6 +473,40 @@ public:
         if (n_heads > 1 && heads_.w == 0 && heads_.x == 0 && heads_.y == 0) {
             std::fprintf(stderr, "hy4_flash dense gemv: %u heads asked of a shape built without head strides\n", n_heads);
             std::abort();
+        }
+        const bool can_conv_x = v2_ != nullptr && v2_->xh != nullptr && v2_->xh->handle != nullptr &&
+                                v2_->p_act != nullptr && x_base == 0 &&
+                                (size_t) n_tok * (size_t) x_stride * 2ull <= v2_->xh->bytes;
+        const bool use_v2_matrix_h =
+            v2_pf_ok_ && (n_tok > (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok ||
+                          (n_tok >= v2_qmm_min_tok() && !heads_.any() && n_heads == 1 && n_out_ >= 4096u));
+        if (use_v2_matrix_h && can_conv_x) {
+            const uint32_t nx = n_tok * x_stride;
+            const size_t xo = 4 * ((size_t) t0 * x_stride + x_base);
+            mtl::Dispatch ac;
+            ac.p = v2_->p_act;
+            ac.args = {mtl::Arg::B(x, xo), mtl::Arg::B(*v2_->xh), mtl::Arg::V(nx)};
+            ac.grid[0] = (((nx >> 2) + (nx & 3u)) + 255u) / 256u;
+            ac.tg[0] = 256;
+            mtl::require_fit(ac, "hy4_v2_act_f16");
+            ds.push_back(ac);
+            append_f16x(ds, W, w_off, *v2_->xh, x_stride, y, y_stride, 0, n_tok, n_heads, 0,
+                        (size_t) t0 * y_stride + y_base);
+            return;
+        }
+        if (n_tok <= (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok && v2_gv16_ok_ && can_conv_x) {
+            const uint32_t nx = n_tok * x_stride;
+            const size_t xo = 4 * ((size_t) t0 * x_stride + x_base);
+            mtl::Dispatch ac;
+            ac.p = v2_->p_act;
+            ac.args = {mtl::Arg::B(x, xo), mtl::Arg::B(*v2_->xh), mtl::Arg::V(nx)};
+            ac.grid[0] = (((nx >> 2) + (nx & 3u)) + 255u) / 256u;
+            ac.tg[0] = 256;
+            mtl::require_fit(ac, "hy4_v2_act_f16 (decode)");
+            ds.push_back(ac);
+            append_f16x(ds, W, w_off, *v2_->xh, x_stride, y, y_stride, 0, n_tok, n_heads, 0,
+                        (size_t) t0 * y_stride + y_base);
+            return;
         }
         if (n_tok > (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok && mm_ok_ && prefill_mm_enabled()) {
             // a prefill chunk: ONE fp32 MMA dispatch for all n_tok rows (decode and MTP verify never get here -
@@ -274,31 +529,66 @@ public:
             d.tg[0] = 128;
             mtl::require_fit(d, "hy4_flash dense mm");
             ds.push_back(d);
+            DenseMmCounters::total().fetch_add(1, std::memory_order_relaxed);
+            if (prefill_mm_half()) DenseMmCounters::half().fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        const strata_hy4_flash_metal::GemvTile run = tile_.engine_tile(type_);
         const size_t at = ds.size();
         for (uint32_t done = 0; done < n_tok; done += strata_hy4_flash_metal::kHy4FlashGemvMaxTok) {
             const uint32_t nt = std::min<uint32_t>(strata_hy4_flash_metal::kHy4FlashGemvMaxTok, n_tok - done);
             const uint32_t t = t0 + done;
-            mtl::Dispatch d;
-            d.p = &p_[nt - 1];
-            GemvArgs a{n_in_, n_out_, nt, row_bytes_, x_stride, y_stride};
-            const size_t xo = 4 * ((size_t) t * x_stride + x_base), yo = 4 * ((size_t) t * y_stride + y_base);
-            // buffer 2 is the S16 plane: the RAW formats never read it (units.metal X<F>::load leaves xsum at 0),
-            // so x is bound again rather than allocating a plane that would only be zeroed.
-            d.args = {mtl::Arg::B(W, w_off), mtl::Arg::B(x, xo), mtl::Arg::B(x, xo), mtl::Arg::B(y, yo),
-                      mtl::Arg::V(a)};
-            // (the engine's thread group shape, GemvTile::engine_tile; tile_ is the logical tile the bits follow)
-            const strata_hy4_flash_metal::GemvTile run = tile_.engine_tile(type_);
-            d.grid[0] = (n_out_ + run.rows_per_tg() - 1) / run.rows_per_tg();
-            d.grid[1] = n_heads;
-            d.tg[0] = run.sg * 32;
-            mtl::require_fit(d, "hy4_flash dense gemv");
-            ds.push_back(d);
+            if (need_xprep_) {
+                const uint32_t plane = nt * n_in_;
+                const size_t xp_off = 4 * (size_t) strata_hy4_flash_metal::xprep_kind(type_) * plane;
+                const size_t s16_off = 4 * 4 * (size_t) plane;
+                for (uint32_t hd = 0; hd < n_heads; ++hd) {
+                    const size_t wo = w_off + (size_t) hd * heads_.w;
+                    const size_t xo = 4 * ((size_t) t * x_stride + x_base + (size_t) hd * heads_.x);
+                    const size_t yo = 4 * ((size_t) t * y_stride + y_base + (size_t) hd * heads_.y);
+                    {
+                        mtl::Dispatch px;
+                        px.p = &p_xprep_;
+                        px.args = {mtl::Arg::B(x, xo), mtl::Arg::B(xp_), mtl::Arg::V(n_in_), mtl::Arg::V(nt),
+                                   mtl::Arg::V(x_stride)};
+                        px.tg[0] = 256;
+                        px.grid[0] = (uint32_t) (((size_t) nt * (n_in_ / 16) + 255) / 256);
+                        mtl::require_fit(px, "hy4_flash dense xprep");
+                        ds.push_back(px);
+                    }
+                    {
+                        mtl::Dispatch d;
+                        d.p = &p_[nt - 1];
+                        GemvArgs a{n_in_, n_out_, nt, row_bytes_, n_in_, y_stride};
+                        d.args = {mtl::Arg::B(W, wo), mtl::Arg::B(xp_, xp_off), mtl::Arg::B(xp_, s16_off),
+                                  mtl::Arg::B(y, yo), mtl::Arg::V(a)};
+                        d.grid[0] = (n_out_ + run.rows_per_tg() - 1) / run.rows_per_tg();
+                        d.grid[1] = 1;
+                        d.tg[0] = run.sg * 32;
+                        mtl::require_fit(d, "hy4_flash dense gemv (xprep)");
+                        ds.push_back(d);
+                    }
+                }
+            } else {
+                mtl::Dispatch d;
+                d.p = &p_[nt - 1];
+                GemvArgs a{n_in_, n_out_, nt, row_bytes_, x_stride, y_stride};
+                const size_t xo = 4 * ((size_t) t * x_stride + x_base), yo = 4 * ((size_t) t * y_stride + y_base);
+                // buffer 2 is the S16 plane: the RAW formats never read it (units.metal X<F>::load leaves xsum at 0),
+                // so x is bound again rather than allocating a plane that would only be zeroed.
+                d.args = {mtl::Arg::B(W, w_off), mtl::Arg::B(x, xo), mtl::Arg::B(x, xo), mtl::Arg::B(y, yo),
+                          mtl::Arg::V(a)};
+                // (the engine's thread group shape, GemvTile::engine_tile; tile_ is the logical tile the bits follow)
+                d.grid[0] = (n_out_ + run.rows_per_tg() - 1) / run.rows_per_tg();
+                d.grid[1] = n_heads;
+                d.tg[0] = run.sg * 32;
+                mtl::require_fit(d, "hy4_flash dense gemv");
+                ds.push_back(d);
+            }
         }
-        // the ceil(T / 8) splits of ONE append write disjoint token rows of y and read disjoint rows of x, so
-        // they may overlap (relax_after's contract); the first keeps its barrier against whatever wrote x
-        relax_after(ds, at, kOverlapGemvSplit);
+        // Raw-x splits write disjoint token rows of y and read disjoint rows of x, so they may overlap;
+        // xprep splits reuse xp_ so they keep their barriers.
+        if (!need_xprep_) relax_after(ds, at, kOverlapGemvSplit);
     }
 
 private:
@@ -306,10 +596,22 @@ private:
     strata_hy4_flash_metal::GemvTile tile_{1, 1, 2, 1};
     uint32_t n_in_ = 0, n_out_ = 0, row_bytes_ = 0;
     GemvHeads heads_;
+    bool need_xprep_ = false;
     mtl::Pipeline p_[strata_hy4_flash_metal::kHy4FlashGemvMaxTok];
+    mtl::Pipeline p_xprep_;
+    mtl::Buffer xp_;
     bool mm_ok_ = false;
     int mm_slot_ = -1;
     mtl::Pipeline pm_;
+    const V2DenseScratch* v2_ = nullptr;
+    bool v2_pf_ok_ = false;
+    bool v2_has_2pass_ = false;
+    bool v2_gv16_ok_ = false;
+    int v2_gemm_tm_ = 64, v2_gemm_tn_ = 128;
+    int v2_qmm_ms_ = 4, v2_qmm_tn_ = 64;
+    mtl::Pipeline p_v2_dq_, p_v2_gemm_, p_v2_qmm_;
+    strata_hy4_flash_metal::GemvTile gv16_tile_{16, 1, 4, 1};
+    mtl::Pipeline p_gv16_[strata_hy4_flash_metal::kHy4FlashGemvMaxTok];
 };
 
 // ---- the routed experts -------------------------------------------------------------------------------------------
@@ -429,6 +731,13 @@ struct MoeSlots {
     /// The order of the groups decides only which h / ye rows an entry uses, never a value: every group is one
     /// expert's entries, computed alone, and the combine adds them back in SLOT order through tokent.
     std::vector<uint32_t> n_res;
+    // Persistent O(E + N) flat scratch buffers for fill(): eliminates 2.69M RB-tree ops/4K prefill chunk.
+    std::vector<uint8_t> seen_scratch_;
+    std::vector<Place> place_scratch_;
+    std::vector<uint8_t> late_scratch_;
+    std::vector<int32_t> head_scratch_, tail_scratch_, next_sel_scratch_, order_scratch_;
+    std::vector<uint32_t> bucket_cnt_, bucket_off_, g_scratch_, cend_scratch_;
+
     std::string fill(const int32_t* ids, const float* w, uint32_t n_tok, uint32_t topk_,
                      const std::function<Place(int32_t)>& where,
                      const std::function<bool(int32_t)>& late = {}) {
@@ -436,13 +745,116 @@ struct MoeSlots {
             return "the plan was laid out for " + std::to_string(cap_tok) + " x " + std::to_string(topk) +
                    " but was filled with " + std::to_string(n_tok) + " x " + std::to_string(topk_);
         std::fill(buf.begin(), buf.end(), 0);
-        n_res.assign((size_t) subs_for(n_tok) * n_chunk, 0);
+        const uint32_t n_subs = subs_for(n_tok);
+        n_res.assign((size_t) n_subs * n_chunk, 0);
+        const uint64_t total_sels = (uint64_t) n_tok * (uint64_t) topk_;
+        if (total_sels == 0) return {};
+
+        int32_t min_e = ids[0], max_e = ids[0];
+        for (uint64_t i = 1; i < total_sels; ++i) {
+            const int32_t e = ids[i];
+            if (e < min_e) min_e = e;
+            if (e > max_e) max_e = e;
+        }
+        if (min_e >= 0 && max_e < 65536) {
+            const uint32_t E = (uint32_t) max_e + 1u;
+            if (seen_scratch_.size() < E) {
+                seen_scratch_.resize(E);
+                place_scratch_.resize(E);
+                late_scratch_.resize(E);
+                head_scratch_.resize(E);
+                tail_scratch_.resize(E);
+                order_scratch_.resize(E);
+            }
+            if (next_sel_scratch_.size() < n_entry) next_sel_scratch_.resize(n_entry);
+            if (bucket_cnt_.size() < (size_t) n_chunk * 2) {
+                bucket_cnt_.resize((size_t) n_chunk * 2);
+                bucket_off_.resize((size_t) n_chunk * 2);
+            }
+            if (g_scratch_.size() < n_chunk) {
+                g_scratch_.resize(n_chunk);
+                cend_scratch_.resize(n_chunk);
+            }
+            std::memset(seen_scratch_.data(), 0, E);
+
+            for (uint32_t s = 0; s < n_subs; ++s) {
+                const uint32_t t0 = sub_first(s), nt = sub_tokens(n_tok, s);
+                const uint32_t N = nt * topk_;
+                int32_t* b = buf.data() + (size_t) s * plan_stride;
+                std::memset(head_scratch_.data(), 0xFF, (size_t) E * sizeof(int32_t));
+                std::fill_n(bucket_cnt_.begin(), (size_t) n_chunk * 2, 0u);
+                uint32_t e_lo = E, e_hi = 0;
+                for (uint32_t i = 0; i < N; ++i) {
+                    const uint32_t e = (uint32_t) ids[(size_t) t0 * topk_ + i];
+                    if (!seen_scratch_[e]) {
+                        const Place pl = where((int32_t) e);
+                        if (pl.chunk < 0 || (uint32_t) pl.chunk >= n_chunk)
+                            return "expert " + std::to_string(e) + " is in arena chunk " +
+                                   std::to_string(pl.chunk) + ", outside the " + std::to_string(n_chunk) +
+                                   " the plan was laid out for";
+                        place_scratch_[e] = pl;
+                        late_scratch_[e] = late ? (late((int32_t) e) ? 1u : 0u) : 0u;
+                        seen_scratch_[e] = 1;
+                    }
+                    if (head_scratch_[e] < 0) {
+                        head_scratch_[e] = (int32_t) i;
+                        tail_scratch_[e] = (int32_t) i;
+                        next_sel_scratch_[i] = -1;
+                        ++bucket_cnt_[(size_t) place_scratch_[e].chunk * 2 + late_scratch_[e]];
+                        if (e < e_lo) e_lo = e;
+                        if (e > e_hi) e_hi = e;
+                    } else {
+                        next_sel_scratch_[(size_t) tail_scratch_[e]] = (int32_t) i;
+                        tail_scratch_[e] = (int32_t) i;
+                        next_sel_scratch_[i] = -1;
+                    }
+                }
+                uint32_t tot_groups = 0;
+                for (uint32_t bi = 0; bi < n_chunk * 2; ++bi) {
+                    bucket_off_[bi] = tot_groups;
+                    tot_groups += bucket_cnt_[bi];
+                }
+                if (tot_groups > 0) {
+                    for (uint32_t e = e_lo; e <= e_hi; ++e) {
+                        if (head_scratch_[e] >= 0) {
+                            const uint32_t bi = (uint32_t) place_scratch_[e].chunk * 2u + late_scratch_[e];
+                            order_scratch_[bucket_off_[bi]++] = (int32_t) e;
+                        }
+                    }
+                }
+                uint32_t c = 0;
+                std::fill_n(g_scratch_.begin(), (size_t) n_chunk, 0u);
+                std::fill_n(cend_scratch_.begin(), (size_t) n_chunk, 0u);
+                for (uint32_t gi = 0; gi < tot_groups; ++gi) {
+                    const uint32_t e = (uint32_t) order_scratch_[gi];
+                    const uint32_t ch = (uint32_t) place_scratch_[e].chunk;
+                    if (g_scratch_[ch] >= g_max) return "more groups in one chunk than the sub-batch can have";
+                    b[off_gexp + ch * g_max + g_scratch_[ch]] = place_scratch_[e].ex;
+                    if (late_scratch_[e] == 0) n_res[(size_t) s * n_chunk + ch] = g_scratch_[ch] + 1;
+                    b[off_gstart + ch * (g_max + 1) + g_scratch_[ch]] = (int32_t) c;
+                    for (int32_t sel = head_scratch_[e]; sel >= 0; sel = next_sel_scratch_[(size_t) sel]) {
+                        const uint32_t u = (uint32_t) sel;
+                        b[off_etok + c] = (int32_t) (u / topk_);
+                        std::memcpy(&b[off_ew + c], &w[(size_t) t0 * topk_ + u], 4);
+                        b[off_tokent + u] = (int32_t) c;
+                        ++c;
+                    }
+                    ++g_scratch_[ch];
+                    cend_scratch_[ch] = c;
+                }
+                for (uint32_t ch = 0; ch < n_chunk; ++ch)
+                    for (uint32_t k = g_scratch_[ch]; k <= g_max; ++k)
+                        b[off_gstart + ch * (g_max + 1) + k] = (int32_t) cend_scratch_[ch];
+            }
+            return {};
+        }
+
+        // Generic fallback for out-of-range synthetic IDs (negative or >= 65536).
         std::map<int32_t, Place> place;
         std::map<int32_t, bool> is_late;
-        for (uint32_t s = 0; s < subs_for(n_tok); ++s) {
+        for (uint32_t s = 0; s < n_subs; ++s) {
             const uint32_t t0 = sub_first(s), nt = sub_tokens(n_tok, s);
             int32_t* b = buf.data() + (size_t) s * plan_stride;
-            // (chunk, late, expert) -> selections, ascending; `late` is always 0 without the predicate
             std::map<std::tuple<int, int, int32_t>, std::vector<uint32_t>> by;
             for (uint32_t i = 0; i < nt * topk_; ++i) {
                 const int32_t e = ids[(size_t) t0 * topk_ + i];
@@ -460,7 +872,7 @@ struct MoeSlots {
                 }
                 by[{it->second.chunk, lt, e}].push_back(i);
             }
-            uint32_t c = 0;   // entries, numbered within the sub-batch so h / ye rows do not collide
+            uint32_t c = 0;
             std::vector<uint32_t> g(n_chunk, 0), cend(n_chunk, 0);
             for (const auto& kv : by) {
                 const uint32_t ch = (uint32_t) std::get<0>(kv.first);
@@ -475,16 +887,8 @@ struct MoeSlots {
                     ++c;
                 }
                 ++g[ch];
-                cend[ch] = c;   // where THIS chunk's entries end
+                cend[ch] = c;
             }
-            // The terminator of each chunk's group list is that chunk's OWN entry end, and so are the slots it did
-            // not use (an empty range, so the kernels' `for (k < ne)` runs zero times).
-            //
-            // IT MUST NOT BE THE WINDOW'S TOTAL `c` FOR EVERY CHUNK: chunk 0's last group would then claim every
-            // later chunk's entries as well and recompute them with the wrong expert, coming out right only
-            // because the dispatches run in chunk order and the owner writes last - correct by accident, at the
-            // cost of the duplicated work, and it forbids the dispatches from overlapping.  `by` is ordered by
-            // chunk, so a chunk's entries are contiguous and `cend` is all this needs.
             for (uint32_t ch = 0; ch < n_chunk; ++ch)
                 for (uint32_t k = g[ch]; k <= g_max; ++k)
                     b[off_gstart + ch * (g_max + 1) + k] = (int32_t) cend[ch];
@@ -542,24 +946,38 @@ struct MoeSlots {
 class MoeF32 {
 public:
     MoeF32() = default;
-    /// `down_tile` (tests only) runs the down with another instantiated tile in place of moe_down_tile's - the
-    /// bitwise check of a tile change compares the two.
-    MoeF32(mtl::Context& cx, int lib, int gu_type, int d_type, uint32_t n_latent, uint32_t n_ff,
+    /// Heterogeneous (gate_type, up_type, d_type) constructor: uses fused hy4_flash_moe_gu when gate_type == up_type,
+    /// or bit-exact split hy4_flash_moe_gate + hy4_flash_moe_up_glu when gate_type != up_type.
+    MoeF32(mtl::Context& cx, int lib, int gate_type, int up_type, int d_type, uint32_t n_latent, uint32_t n_ff,
            const mtl::Constants& probe = {}, const strata_hy4_flash_metal::GemvTile* down_tile = nullptr)
-        : gu_type_(gu_type), d_type_(d_type), n_latent_(n_latent), n_ff_(n_ff),
-          tile_(strata_hy4_flash_metal::moe_tile(gu_type, n_latent)),
+        : gate_type_(gate_type), up_type_(up_type), d_type_(d_type), n_latent_(n_latent), n_ff_(n_ff),
+          tile_(strata_hy4_flash_metal::moe_tile(gate_type, n_latent)),
           dn_tile_(down_tile ? *down_tile : strata_hy4_flash_metal::moe_down_tile(d_type, n_ff)) {
         p_xprep_ = cx.pipeline(lib, "xprep");
-        p_gu_ = cx.pipeline(lib, strata_hy4_flash_metal::moe_gu_name(gu_type, n_latent), probe);
+        if (gate_type == up_type) {
+            p_gu_ = cx.pipeline(lib, strata_hy4_flash_metal::moe_gu_name(gate_type, n_latent), probe);
+        } else {
+            p_gate_ = cx.pipeline(lib, strata_hy4_flash_metal::moe_gate_name(gate_type, n_latent), probe);
+            p_up_glu_ = cx.pipeline(lib, strata_hy4_flash_metal::moe_up_glu_name(up_type, n_latent), probe);
+        }
         p_dn_ = cx.pipeline(lib, down_name(), probe);
         p_comb_ = cx.pipeline(lib, "hy4_flash_moe_combine_latent");
     }
+    /// Homogeneous (gate_type == up_type == gu_type) constructor.
+    MoeF32(mtl::Context& cx, int lib, int gu_type, int d_type, uint32_t n_latent, uint32_t n_ff,
+           const mtl::Constants& probe = {}, const strata_hy4_flash_metal::GemvTile* down_tile = nullptr)
+        : MoeF32(cx, lib, gu_type, gu_type, d_type, n_latent, n_ff, probe, down_tile) {}
 
-    std::string gu_name() const { return strata_hy4_flash_metal::moe_gu_name(gu_type_, n_latent_); }
+    bool split_gu() const { return gate_type_ != up_type_; }
+    std::string gu_name() const { return strata_hy4_flash_metal::moe_gu_name(gate_type_, n_latent_); }
+    std::string gate_name() const { return strata_hy4_flash_metal::moe_gate_name(gate_type_, n_latent_); }
+    std::string up_glu_name() const { return strata_hy4_flash_metal::moe_up_glu_name(up_type_, n_latent_); }
     std::string down_name() const { return strata_hy4_flash_metal::moe_name("down", d_type_, dn_tile_); }
     int rows_per_tg() const { return tile_.rows_per_tg(); }        ///< the gate/up's
     int down_rows_per_tg() const { return dn_tile_.rows_per_tg(); }
-    bool gu_prep() const { return strata_hy4_flash_metal::xprep_needed(gu_type_); }
+    bool gate_prep() const { return strata_hy4_flash_metal::xprep_needed(gate_type_); }
+    bool up_prep() const { return strata_hy4_flash_metal::xprep_needed(up_type_); }
+    bool gu_prep() const { return gate_prep() || up_prep(); }
     bool d_prep() const { return strata_hy4_flash_metal::xprep_needed(d_type_); }
 
     // Scratch sizes in floats, for a window of n_tok tokens with topk slots each.
@@ -581,9 +999,10 @@ public:
                    const mtl::Buffer& x, size_t x_off, const mtl::Buffer& xp, const mtl::Buffer& h) const {
         if (a.n_group == 0) return;
         const size_t plane = (size_t) a.n_tok * n_latent_;
-        const mtl::Buffer& gb = gu_prep() ? xp : x;
-        const size_t gx = gu_prep() ? 4 * (size_t) strata_hy4_flash_metal::xprep_kind(gu_type_) * plane : x_off;
-        const size_t gs = gu_prep() ? 4 * 4 * plane : x_off;   // S16 follows the four planes
+        const bool gp = gate_prep();
+        const mtl::Buffer& gb = gp ? xp : x;
+        const size_t gx = gp ? 4 * (size_t) strata_hy4_flash_metal::xprep_kind(gate_type_) * plane : x_off;
+        const size_t gs = gp ? 4 * 4 * plane : x_off;   // S16 follows the four planes
         mtl::Dispatch d;
         d.p = &p_gu_;
         d.args = {mtl::Arg::B(W), mtl::Arg::B(gb, gx), mtl::Arg::B(h), mtl::Arg::B(plan), mtl::Arg::V(a),
@@ -592,6 +1011,44 @@ public:
         d.grid[1] = launch_groups(a);
         d.tg[0] = tile_.sg * 32;
         mtl::require_fit(d, "hy4_flash_moe_gu");
+        ds.push_back(d);
+    }
+
+    void append_gate(std::vector<mtl::Dispatch>& ds, const MoeArgs& a, const mtl::Buffer& W, const mtl::Buffer& plan,
+                     const mtl::Buffer& x, size_t x_off, const mtl::Buffer& xp, const mtl::Buffer& h) const {
+        if (a.n_group == 0) return;
+        const size_t plane = (size_t) a.n_tok * n_latent_;
+        const bool gp = gate_prep();
+        const mtl::Buffer& gb = gp ? xp : x;
+        const size_t gx = gp ? 4 * (size_t) strata_hy4_flash_metal::xprep_kind(gate_type_) * plane : x_off;
+        const size_t gs = gp ? 4 * 4 * plane : x_off;
+        mtl::Dispatch d;
+        d.p = &p_gate_;
+        d.args = {mtl::Arg::B(W), mtl::Arg::B(gb, gx), mtl::Arg::B(h), mtl::Arg::B(plan), mtl::Arg::V(a),
+                  mtl::Arg::B(gb, gs)};
+        d.grid[0] = (n_ff_ + tile_.rows_per_tg() - 1) / tile_.rows_per_tg();
+        d.grid[1] = launch_groups(a);
+        d.tg[0] = tile_.sg * 32;
+        mtl::require_fit(d, "hy4_flash_moe_gate");
+        ds.push_back(d);
+    }
+
+    void append_up_glu(std::vector<mtl::Dispatch>& ds, const MoeArgs& a, const mtl::Buffer& W, const mtl::Buffer& plan,
+                       const mtl::Buffer& x, size_t x_off, const mtl::Buffer& xp, const mtl::Buffer& h) const {
+        if (a.n_group == 0) return;
+        const size_t plane = (size_t) a.n_tok * n_latent_;
+        const bool up = up_prep();
+        const mtl::Buffer& ub = up ? xp : x;
+        const size_t ux = up ? 4 * (size_t) strata_hy4_flash_metal::xprep_kind(up_type_) * plane : x_off;
+        const size_t us = up ? 4 * 4 * plane : x_off;
+        mtl::Dispatch d;
+        d.p = &p_up_glu_;
+        d.args = {mtl::Arg::B(W), mtl::Arg::B(ub, ux), mtl::Arg::B(h), mtl::Arg::B(plan), mtl::Arg::V(a),
+                  mtl::Arg::B(ub, us)};
+        d.grid[0] = (n_ff_ + tile_.rows_per_tg() - 1) / tile_.rows_per_tg();
+        d.grid[1] = launch_groups(a);
+        d.tg[0] = tile_.sg * 32;
+        mtl::require_fit(d, "hy4_flash_moe_up_glu");
         ds.push_back(d);
     }
 
@@ -631,10 +1088,28 @@ public:
                 const mtl::Buffer& x, size_t x_off, const mtl::Buffer& xp, const mtl::Buffer& h,
                 const mtl::Buffer& hp, const mtl::Buffer& ye, const mtl::Buffer& y, size_t y_off) const {
         append_xprep_x(ds, x, x_off, xp, a.n_tok);
-        append_gu(ds, a, W, plan, x, x_off, xp, h);
+        if (split_gu()) {
+            append_gate(ds, a, W, plan, x, x_off, xp, h);
+            append_up_glu(ds, a, W, plan, x, x_off, xp, h);
+        } else {
+            append_gu(ds, a, W, plan, x, x_off, xp, h);
+        }
         append_xprep_h(ds, h, hp, a.n_tok * a.topk);
         append_down(ds, a, W, plan, h, hp, ye);
         append_combine(ds, a, ye, plan, y, y_off);
+    }
+
+    /// Heterogeneous chain where gate and up have distinct row byte strides (`a_gate.gu_row` vs `a_up.gu_row`).
+    void append_split(std::vector<mtl::Dispatch>& ds, const MoeArgs& a_gate, const MoeArgs& a_up,
+                      const mtl::Buffer& W, const mtl::Buffer& plan, const mtl::Buffer& x, size_t x_off,
+                      const mtl::Buffer& xp, const mtl::Buffer& h, const mtl::Buffer& hp, const mtl::Buffer& ye,
+                      const mtl::Buffer& y, size_t y_off) const {
+        append_xprep_x(ds, x, x_off, xp, a_gate.n_tok);
+        append_gate(ds, a_gate, W, plan, x, x_off, xp, h);
+        append_up_glu(ds, a_up, W, plan, x, x_off, xp, h);
+        append_xprep_h(ds, h, hp, a_gate.n_tok * a_gate.topk);
+        append_down(ds, a_gate, W, plan, h, hp, ye);
+        append_combine(ds, a_gate, ye, plan, y, y_off);
     }
 
     static uint32_t n_entry_of(const MoeArgs& a) { return a.n_tok * a.topk; }
@@ -668,11 +1143,11 @@ private:
         ds.push_back(d);
     }
 
-    int gu_type_ = 0, d_type_ = 0;
+    int gate_type_ = 0, up_type_ = 0, d_type_ = 0;
     uint32_t n_latent_ = 0, n_ff_ = 0;
     strata_hy4_flash_metal::GemvTile tile_{8, 1, 4, 1};      ///< gate/up
     strata_hy4_flash_metal::GemvTile dn_tile_{8, 1, 4, 1};   ///< down (moe_down_tile)
-    mtl::Pipeline p_xprep_, p_gu_, p_dn_, p_comb_;
+    mtl::Pipeline p_xprep_, p_gu_, p_gate_, p_up_glu_, p_dn_, p_comb_;
 };
 
 /// The routed experts of a PREFILL chunk as a grouped GEMM on the simdgroup matrix units, fp32 throughout
@@ -694,10 +1169,16 @@ struct MoeMmTile { int tm = 64, tn = 32, sgm = 4, sgn = 1; bool half = true; boo
 class MoeMmF32 {
 public:
     using Tile = MoeMmTile;
+    static bool supports_fmt(int t) {
+        switch (t) {
+            case 10: case 11: case 12: case 13: case 14:
+            case 16: case 17: case 18: case 20: case 21: case 22: case 23:
+            case 41: return true;
+            default: return false;
+        }
+    }
     static bool supports(int gu_type, int d_type) {
-        const bool gu_ok = gu_type == 16 /* IQ2_XXS */ || gu_type == 12 /* Q4_K */ || gu_type == 11 /* Q3_K */;
-        const bool dn_ok = d_type == 12 /* Q4_K */ || d_type == 18 /* IQ3_XXS */ || d_type == 14 /* Q6_K */;
-        return gu_ok && dn_ok;
+        return supports_fmt(gu_type) && supports_fmt(d_type);
     }
     MoeMmF32() = default;
     MoeMmF32(mtl::Context& cx, int lib, uint32_t n_latent, uint32_t n_ff, Tile gu = {}, Tile dn = {},

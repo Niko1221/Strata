@@ -312,6 +312,10 @@ public:
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
+#if defined(STRATA_Q4_LITE)
+    /// Re-upload device slot offsets and refresh Wave-3 MoE device pointers after BankedSlabs shrink/grow.
+    void refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots);
+#endif
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
@@ -487,6 +491,14 @@ private:
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
+#ifdef STRATA_Q4_LITE
+    float* hand_in_local_ = nullptr;     ///< per-context pinned copy when hand_in_ belongs to another GPU's sycl::context
+    float* hand_out_local_ = nullptr;    ///< per-context pinned copy when hand_out_ belongs to another GPU's sycl::context
+    int b_hbase_ = 0;                    ///< batch_launch: handoff row offset for batch_poll sync
+    int b_hrows_ = 0;                    ///< batch_launch: handoff row count for batch_poll sync
+    void sync_handoff_in(int hrow0, int n_rows) const;
+    void sync_handoff_out(int hrow0, int n_rows) const;
+#endif
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
@@ -555,6 +567,7 @@ private:
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
+    int32_t* h_tok_pos_ = nullptr; int32_t* m_tok_pos_ = nullptr; // T per-token positions (Wave-3 kvpack)
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
@@ -588,7 +601,7 @@ private:
 
     // device
     void* arena_ = nullptr;
-    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
+    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *tok_pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1

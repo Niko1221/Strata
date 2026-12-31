@@ -1,6 +1,6 @@
 # Several requests at once (batch slots)
 
-By default Strata serves **one request at a time**: the others wait in the server's queue. With `"parallel": N`
+By default Strata serves **one request at a time**: the others wait in the server's queue and get their turn in the order they came. With `"parallel": N`
 (the engine's `--batch N`, also spelled `--slots N`) the engine keeps up to N conversations open and decodes them
 **together**: every verify window then carries one token of each conversation, so the dense weights, the shared
 expert, the head and every routed expert two conversations share are read once per window for all of them.
@@ -228,10 +228,14 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
     `512` tokens; zero or negative allows every eligible chunk). This needs CUDA 12.4+ headers and a driver with
     Green Context support including `cuGreenCtxStreamCreate`. Otherwise the engine uses the default streams.
     (Two-way disjoint partitioning follows Perence, MIT.)
-- **A long prompt gives way to a short one** (#656's cooperative preemption): when a request with a prompt under
-  half as long is waiting, the server sends `BYIELD`; at its next chunk boundary the long read stops, the part read
-  so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the
-  same chunks (at most twice per request).
+- **A long prompt gives way to a short one** (#656's cooperative preemption): when a request is waiting that has at
+  most half as many tokens to read as the one being read, the server sends `BYIELD`; at its next chunk
+  boundary the long read stops, the part read so far is copied into a slot, the short request is admitted, and the
+  long one then goes on from its slot with the same chunks. The next turn of a conversation that a free slot holds
+  counts with its new tokens only. The HTTP server allows two give-ways per request by default. To allow more, set
+  `STRATA_YIELDS_MAX` in the server process environment before startup. Use `0` to disable give-way;
+  invalid or negative values use the default. A higher limit lets more short turns through but can
+  delay a long read when short requests keep arriving.
 - **Each slot is a conversation cache.** A finished slot keeps what it holds (the prompt, the answer, and the
   checkpoint at the prompt's last turn boundary); the next turn of that conversation goes to that slot and the
   engine copies its state back (50-60 ms for a short conversation) instead of reading the history again - also for
@@ -345,7 +349,7 @@ instead of 85-92.
 The same randomised load (`soak`: three streams, cold joins of 4-64K, short questions, follow-ups of earlier joins,
 clients leaving mid-read and mid-answer; 5 minutes, the same seed) on main and in this mode: 167 and 180 requests
 answered; the longest gap inside a stream 9.8 and 1.0 s (90th percentile 8.5 and 0.7 s); the joins' TTFT median 3.8
-and 4.6 s. A request that comes during a read still waits for it, unless its prompt is under half as long (`BYIELD`).
+and 4.6 s. A request that comes during a read still waits for it, unless it has at most half as many tokens to read (`BYIELD`).
 
 A 16 GB card on each side (`--vram-reserve-mib 16600 --kv-resident 16384`, the same flags otherwise):
 
@@ -658,6 +662,8 @@ Not done: the hand-off of a batch window between stages (`§7f` of the paralleli
 this; it can emit a wrong token from time to time and is listed for later.
 
 ## Exactness
+
+For the full single-chat and spilled-card determinism promises — including unified `--deterministic` / `STRATA_REPEATABLE=1` and the per-card lossless-drafting table — see [DETERMINISM.md](DETERMINISM.md).
 
 A batch row's arithmetic is the single-token window's, so with greedy decoding **every conversation of a batch
 produces exactly the tokens it produces alone** - verified token by token for 8 concurrent conversations of 150

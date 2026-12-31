@@ -11,7 +11,7 @@
  * `message` is the same sentence in English for logs and the Details of a refused start.
  */
 import { NATIVE_FIELDS } from './native-settings.mjs';
-import { isHy4 } from './hy4.mjs';
+import { isHy4, isHy4Gguf } from './hy4.mjs';
 import { isLing32 } from './ling32.mjs';
 import { isNemochonk } from './nemochonk.mjs';
 import { isGlimmer } from './glimmer.mjs';
@@ -23,23 +23,25 @@ import { isInkling } from './inkling.mjs';
 export const KNOWN_KEYS = new Set([
   ...NATIVE_FIELDS.map(f => f.id),
   'exe', 'args', 'args_written', 'user_args', 'gpus_by', 'cwd', 'tokenizer', 'model_name', 'model', 'arch', 'log', 'lib_dirs', 'port', 'host', 'api_key', 'cuda', 'backend', 'gpu', 'gpus_asked',
-  'gpu_roles', 'gpu_cards', 'gpu_none', 'gpu_policy', 'hip_ordinal', 'env', 'env_to_user', 'sampling', 'mcp_servers', 'mcpServers', 'before_load', 'before_load_ignore_failure',
+  'gpu_roles', 'gpu_order', 'gpu_cards', 'gpu_none', 'gpu_policy', 'hip_ordinal', 'env', 'env_to_user', 'sampling', 'mcp_servers', 'mcpServers', 'before_load', 'before_load_ignore_failure',
   'before_load_strict', 'before_load_timeout_s', 'cors_origins', 'trusted_origins', 'allowed_hosts', 'open_browser', 'prevent_sleep',
   'max_queue', 'queue_timeout', 'max_tokens', 'min_tokens', 'answer_room', 'threads', 'replicas', 'replica_cpus', 'replica_load_tokens',
+  'conversation_cache_gb', 'strata_saved_cache_gb',
   'elastic', 'elastic_idle_s', 'elastic_mib', 'min_free_vram_mib', 'vram_segment_mib', 'slot_save_path', 'telemetry_read_key', 'batch_telemetry',
   'reasoning_effort', 'inkling_thinking_budget', 'inkling_budget_cap', 'reasoning_close_retry', 'think_eos_ban', 'reasoning_loop_recovery', 'repeat_stop_tokens', 'tool_call_recovery', 'codex_compaction_cache',
   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
-  'thinking', 'engine_ready_s', 'nemochonk_dmtp5', 'nemochonk_vision', 'nemochonk_vision_device', 'vision_device', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch', 'custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files', 'qwen4_mtp_spec', 'qwen4_mtp_min_p', 'qwen4_mtp_q4', 'qwen4_draft_vocab', 'qwen4_ple', 'qwen4_mtp_sidecar',  /* qwen4_ple: the word table (PLE) choice of a kquants build or GSQ-RCO-IQ3_S (Control 0.1.81+, read by setup and the Models screen); qwen4_mtp_sidecar: the draft layer's own sidecar file */  /* what setup writes for a custom build and for the person's own folder (#8588) */ 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
+  'thinking', 'engine_ready_s', 'engine_quit_wait_s', 'nemochonk_dmtp5', 'nemochonk_vision', 'nemochonk_vision_device', 'vision_device', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch', 'custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files', 'qwen4_mtp_spec', 'qwen4_mtp_min_p', 'qwen4_mtp_q4', 'qwen4_draft_vocab', 'qwen4_ple', 'qwen4_mtp_sidecar',  /* qwen4_ple: the word table (PLE) choice of a kquants build or GSQ-RCO-IQ3_S (Control 0.1.81+, read by setup and the Models screen); qwen4_mtp_sidecar: the draft layer's own sidecar file */  /* what setup writes for a custom build and for the person's own folder (#8588) */ 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
   'family', 'nemochonk_plan', 'nemochonk_vision_ram_gib', 'nemochonk_tier', 'glimmer_mmproj', 'glimmer_draft', 'glimmer_vision_device',
   'dsv41_engram', 'dsv41_dspark', 'dsv41_mmproj', 'dsv41_vision_device', 'opencc',
-  'hy4_gguf_build', 'hy4_engram', 'hy4_vision', 'hy4_dfly', 'vision_mode',
+  'hy4_gguf_build', 'hy4_engram', 'hy4_vision', 'hy4_dfly', 'vision_mode', 'kv_resident', 'kv_grow',
 ]);
 
-const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'think_eos_ban', 'reasoning_loop_recovery', 'inkling_budget_cap']);
-const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7] };
+const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'think_eos_ban', 'inkling_budget_cap', 'kv_grow']);
+const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7], engine_quit_wait_s: [1, 600], kv_resident: [0, 1048576] };
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
 const INKLING_REASONING = ['low', 'medium', 'high', 'none', 'off'];   // Inkling-2-Mini thinks (0.2.21): the same levels as the other local models; none / off turn it off
 const HY4_REASONING = ['none', 'off', 'no_think', 'high', 'max'];
+const HY41_REASONING = ['none', 'off', 'no_think', 'low', 'high', 'max'];
 const NEMOCHONK_REASONING = ['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'];   // NemoChonk-Nano-95B-A7B: low / high / max, none or off leaves the model-settings block out; medium goes to high, xhigh to max
 const GLIMMER_REASONING = ['low', 'medium', 'high', 'xhigh', 'max', 'none', 'off'];   // Meta Muse-Glimmer 1.5: low (8) / medium (32) / high (256) / xhigh (512, default)
 const DSV41_REASONING = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];   // DeepSeek-V4.1-Flash-1214: none (chat) / low / medium / high (default) / max
@@ -139,11 +141,13 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       }
     } else if (BOOLS.has(key)) {
       if (typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, `"${key}" must be true or false, not ${show(value)}.`);
+    } else if (key === 'reasoning_loop_recovery') {
+      if (typeof value !== 'boolean' && !['off', 'stop', 'recover'].includes(value)) add('error', 'choice', key, { key, choices: 'true, false, off, stop, recover', value: show(value) }, `"reasoning_loop_recovery" must be true, false, off, stop or recover, not ${show(value)}.`);
     } else if (key in NUMBERS) {
       const [lo, hi] = NUMBERS[key];
       if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);
     } else if (key === 'reasoning_effort') {
-      const allowed = isInkling(config) ? INKLING_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : isNemochonk(config) ? NEMOCHONK_REASONING : isGlimmer(config) ? GLIMMER_REASONING : isDsv41(config) ? DSV41_REASONING : isQwen4(config) ? QWEN4_REASONING : REASONING;
+      const allowed = isInkling(config) ? INKLING_REASONING : isHy4Gguf(config) ? HY41_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : isNemochonk(config) ? NEMOCHONK_REASONING : isGlimmer(config) ? GLIMMER_REASONING : isDsv41(config) ? DSV41_REASONING : isQwen4(config) ? QWEN4_REASONING : REASONING;
       if (!allowed.includes(value)) add('error', 'choice', key, { key, choices: allowed.join(', '), value: show(value) }, `"reasoning_effort" must be one of ${allowed.join(', ')}, not ${show(value)}.`);
     } else if (key === 'thinking') {   // Ling-3.2-Air and Qwen4-35B-A3B: whether a request that says nothing thinks (off unless the file says on)
       if (!['on', 'off'].includes(value)) add('error', 'choice', key, { key, choices: 'on, off', value: show(value) }, `"thinking" must be one of on, off, not ${show(value)}.`);
@@ -164,7 +168,7 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
     } else if (key === 'qwen4_mtp') {
       if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, '"qwen4_mtp" must be the path of the MTP sidecar file, in quotes.');
     } else if (key === 'qwen4_mtp_mode') {
-      if (!['auto', 'on'].includes(value)) add('error', 'choice', key, { key, choices: 'auto, on', value: show(value) }, `"qwen4_mtp_mode" must be one of auto, on, not ${show(value)}.`);
+      if (!['auto', 'on', 'off'].includes(value)) add('error', 'choice', key, { key, choices: 'auto, on, off', value: show(value) }, `"qwen4_mtp_mode" must be one of auto, on, off, not ${show(value)}.`);
     } else if (key === 'gpu') {
       const ok = Number.isInteger(value) && value >= 0 || Array.isArray(value) && value.length > 0 && value.every(n => Number.isInteger(n) && n >= 0);
       if (!ok) add('error', 'gpu', key, {}, '"gpu" must be a graphics card number such as 0, or a list such as [0, 1].');

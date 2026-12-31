@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
-import { settleStaleAgent } from '../server/agent/harness-runtime.mjs';
+import { settleStaleAgent, stopStaleAgent, taskkillTree } from '../server/agent/harness-runtime.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
 
 /**
@@ -71,6 +71,17 @@ test('a record whose PID is a live Harness of ours that stays up: the update is 
   const { bridge, pidFile } = bridgeWith({ pid: stubborn.pid });
   await assert.rejects(bridge.prepareForUpdate(), /no confirmed exit/);
   assert.equal(existsSync(pidFile), false, 'the record is cleared either way; the live process is what refuses');
+});
+
+test('a leftover Harness is ended at the next start when taskkill does not work', { skip: win ? false : 'taskkill is a program of Windows' }, async t => {
+  const left = await sleeper(t, { harness: true }), pidFile = join(mkdtempSync(join(ROOT, 'k-')), 'harness.pid'), path = process.env.PATH;
+  const ended = new Promise(resolve => left.once('exit', () => resolve(true)));
+  writeFileSync(pidFile, JSON.stringify({ pid: left.pid }));
+  t.after(() => { process.env.PATH = path; });
+  process.env.PATH = ROOT;   // System32 is not on PATH: taskkill is not found; command line comes from the native Win32 bridge
+  assert.equal(taskkillTree(left.pid).status, null, 'taskkill cannot be started here');
+  assert.equal(stopStaleAgent(pidFile, { commandLine: pid => (pid === left.pid ? `${process.execPath} ${join(ROOT, 'lib', 'bin.js')} --profile web` : null) }), left.pid);
+  assert.equal(await Promise.race([ended, new Promise(r => setTimeout(() => r(false), 5000))]), true, 'the leftover Harness has ended');
 });
 
 test('settleStaleAgent: a leftover Harness that ends when asked is cleared and the update goes on; the answers for the other cases', async () => {

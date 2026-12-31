@@ -175,6 +175,10 @@ class DsmlTranslator:
 class DsmlOutputParser(OutputParser):
     """OutputParser for DeepSeek-V4.1-Flash-1214: parallel DSML calls are read as template-form calls."""
 
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:               # the single special token that opens every DSML tag
+        return (DSML,)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._declared_schemas = self.schemas.copy()
@@ -212,15 +216,20 @@ class DsmlOutputParser(OutputParser):
             self.sdeclared[name] = "string"
 
     def feed(self, delta: str):
+        if not self.parse_tools:
+            return self._watch(super().feed(delta))
         out = []
         for part in self.dsml.parts(delta):
             out.extend(super().feed(part))
         return self._watch(out)
 
     def finish(self, reason: str | None = None):
-        rest = self.dsml.flush()
-        out = self._watch(super().feed(rest) if rest else [])
-        out += self._watch(super().finish(reason))
+        if not self.parse_tools:
+            out = self._watch(super().finish(reason))
+        else:
+            rest = self.dsml.flush()
+            out = self._watch(super().feed(rest) if rest else [])
+            out += self._watch(super().finish(reason))
         text = "".join(self._reasoning).strip()
         if reason in (None, "stop") and text and not self._answered:
             self._answered = True
@@ -230,7 +239,7 @@ class DsmlOutputParser(OutputParser):
     @property
     def clean(self) -> bool:
         """No tag is held back anywhere: a clean point to stop the thinking at."""
-        return not self.buf and not self.dsml.held
+        return not self.buf and (not self.parse_tools or not self.dsml.held)
 
 
 FIXTURE_TEMPLATE = Path(__file__).resolve().parent / "fixtures" / "deepseek41" / "chat_template.jinja"

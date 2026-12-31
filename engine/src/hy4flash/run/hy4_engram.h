@@ -15,8 +15,25 @@ namespace hy4 {
 constexpr int ENGRAM_MODULES = 4;
 constexpr int ENGRAM_COLS = 16;        // 8 bigram heads + 8 trigram heads
 constexpr int ENGRAM_ROW_DIM = 96;
-constexpr int ENGRAM_ROW_BYTES = 100;  // legacy .strata Q8: f32 scale + 96 int8
-constexpr int ENGRAM_ROW_BYTES_FP8 = 96;  // GGUF Shard 2 F8_E4M3(43): 96 raw FP8 bytes
+constexpr int ENGRAM_ROW_BYTES = 100;         // legacy .strata Q8: f32 scale + 96 int8
+constexpr int ENGRAM_ROW_BYTES_FP8 = 96;      // GGUF F8_E4M3(43): 96 raw FP8 bytes
+constexpr int ENGRAM_ROW_BYTES_BF16 = 192;    // GGUF BF16(30): 96 x 2B BF16
+constexpr int ENGRAM_ROW_BYTES_F16 = 192;     // GGUF F16(1): 96 x 2B FP16
+constexpr int ENGRAM_ROW_BYTES_Q8_0 = 102;    // GGUF Q8_0(8): 3 x 34B Q8_0 blocks
+constexpr int ENGRAM_ROW_BYTES_IQ4_NL = 54;   // GGUF IQ4_NL(20): 3 x 18B IQ4_NL blocks
+constexpr int ENGRAM_MAX_ROW_BYTES = 192;     // max raw bytes/row across all Engram formats
+
+enum EngramFmt : int {
+    ENGRAM_FMT_STRATA_Q8 = 0,
+    ENGRAM_FMT_F16       = 1,
+    ENGRAM_FMT_Q8_0      = 8,
+    ENGRAM_FMT_IQ4_NL    = 20,
+    ENGRAM_FMT_BF16      = 30,
+    ENGRAM_FMT_FP8_E4M3  = 43,
+};
+
+// Probe bytes/row for an Engram shard (.strata or GGUF BF16/F16/F8_E4M3/IQ4_NL/Q8_0) for accurate LRU cache sizing.
+size_t engram_probe_row_bytes(const std::string& path);
 constexpr int ENGRAM_ROWS_PER_PAGE = 40;
 constexpr size_t ENGRAM_PAGE = 4096;
 constexpr size_t ENGRAM_DEFAULT_LRU_ROWS = 6000000;  // 600 MB of rows (+ ~90 MB keys/table) ~ the 836 MiB budget
@@ -116,9 +133,12 @@ public:
     bool open(const std::string& shard, const uint8_t* sec2_seed, size_t sec2_bytes, size_t lru_rows, int io_threads, int qd, std::string& err);
     void close();
     bool is_open() const { return open_; }
-    bool is_fp8() const { return fp8_gguf_; }
+    bool is_fp8() const { return engram_fmt_ == ENGRAM_FMT_FP8_E4M3; }
+    bool is_gguf() const { return gguf_engram_; }
+    EngramFmt engram_fmt() const { return engram_fmt_; }
     size_t row_bytes() const { return row_bytes_; }
-    // out: n rows of row_bytes() (100 B for legacy .strata Q8, 96 B for GGUF Shard-2 F8_E4M3). Blocking, internally parallel. One call at a time.
+    uint64_t total_rows() const { return total_rows_; }
+    // out: n rows of row_bytes() (100 B .strata Q8, 96 B FP8, 192 B BF16, 102 B Q8_0, 54 B IQ4_NL). Blocking, internally parallel. One call at a time.
     bool fetch_raw(const uint64_t* row_ids, size_t n, uint8_t* out, std::string& err);
     EngramStats stats() const;
     void reset_stats();
@@ -133,7 +153,8 @@ public:
 private:
     struct Impl;
     bool open_ = false;
-    bool fp8_gguf_ = false;
+    bool gguf_engram_ = false;
+    EngramFmt engram_fmt_ = ENGRAM_FMT_STRATA_Q8;
     size_t row_bytes_ = ENGRAM_ROW_BYTES;
     uint64_t gguf_data_start_ = 0;
     uint64_t total_rows_ = 0;

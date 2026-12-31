@@ -180,6 +180,65 @@ int main() {
         check(arena_grow(m6, 4.5 * kGB, 1.5 * kGB, 0.0),
               "M6 32 GB with 2048 MiB reserve: stepped fill proceeds when headroom exceeds reserve + PLE", 4.5 * kGB);
     }
+    // Q4-08 (#11806): post-release stepped refill must add back `arena_unfilled()` (not 0.0).
+    // 14.6 GB released arena, 5 GB (or 3.5 GB) free on a 32 GB Mac with 2 GiB GPU reserve:
+    {
+        ArenaMem m32{34.4 * kGB, 26.8 * kGB, 5.22 * kGB, 23.6 * kGB};
+        m32.gpu_reserve = 2048.0 * 1048576.0;
+        // 14.6 GB arena released -> MADV_FREE_REUSE drops available_now to 3.5 GB (or 5.0 GB); without add-back (0.0)
+        // at 3.5 GB free, 3.5 - 1.5 = 2.0 < 2.65 GB floor -> stops immediately at 0.0 GB!
+        check(!arena_grow(m32, 3.5 * kGB, 1.5 * kGB, 0.0),
+              "Q4-08 bug repro: refill with 0.0 unfilled stops immediately at 3.5 GB free", 3.5 * kGB);
+        check(arena_grow(m32, 3.5 * kGB, 1.5 * kGB, 14.6 * kGB),
+              "Q4-08 fix: refill with 14.6 GB unfilled proceeds at 3.5 GB free", 14.6 * kGB);
+        check(arena_grow(m32, 5.0 * kGB, 1.5 * kGB, 14.6 * kGB),
+              "Q4-08 check: 14.6 GB released, 5.0 GB free, refill goes on", 14.6 * kGB);
+        // Same check under from_avail / big-Mac keep rule (7.5 GB floor): 5 GB free + 14.6 GB unfilled proceeds,
+        // while 0.0 unfilled stops immediately at 0.0 GB!
+        ArenaMem m32_av = m32;
+        m32_av.from_avail = true;
+        check(!arena_grow(m32_av, 5.0 * kGB, 1.5 * kGB, 0.0),
+              "Q4-08 from_avail bug repro: 5 GB free with 0.0 unfilled stops at 0.0 GB", 5.0 * kGB);
+        check(arena_grow(m32_av, 5.0 * kGB, 1.5 * kGB, 14.6 * kGB),
+              "Q4-08 from_avail fix: 14.6 GB released, 5 GB free, refill proceeds", 14.6 * kGB);
+        // Full stepped refill simulation of 14.6 GB after release with 5.0 GB free
+        std::vector<double> rcost(7300, 2.0e6);   // 14.6 GB of experts
+        const size_t refill_ok = arena_fill_plan(m32, rcost.data(), rcost.size(), 1.5 * kGB,
+                                                 [](double) { return 5.0 * kGB; }, 14.6 * kGB);
+        check(refill_ok == rcost.size(),
+              "Q4-08 refill plan: all 14.6 GB refill when unfilled add-back is tracked", refill_ok * 2.0e6);
+        // Guardrail still holds when another app actually exhausts available memory below gpu_reserve
+        check(!arena_grow(m32, 1.5 * kGB, 1.5 * kGB, 14.6 * kGB),
+              "Q4-08 safety: refill still stops if available drops below gpu_reserve", 1.5 * kGB);
+    }
+    // Q4-08 (#11396): STRATA_METAL_PRESSURE_RELEASE_GB default 0 (off) keeps critical level>=4 active
+    {
+        const uint64_t low = 7'200'000'000ull;
+        const uint64_t osc = 9'600'000'000ull;   // +2.4 GB Strata self-fluctuation measured in #11396
+        const uint64_t app10 = low + 10'000'000'000ull;
+        check(!idle_pressure_hit(1, osc, low, 0.0), "Q4-08 pressure default=0: level 1 +2.4 GB wired does not release", (double) (osc - low));
+        check(!idle_pressure_hit(2, osc, low, 0.0), "Q4-08 pressure default=0: level 2 +2.4 GB wired does not release", (double) (osc - low));
+        check(idle_pressure_hit(4, low, low, 0.0), "Q4-08 pressure default=0: critical level 4 still releases", 0.0);
+        check(idle_pressure_hit(1, app10, low, 1.0), "Q4-08 pressure setting=1: +10 GB GPU app triggers release", (double) (app10 - low));
+        check(!idle_pressure_hit(1, low + 500'000'000ull, low, 1.0), "Q4-08 pressure setting=1: +0.5 GB wired does not release", 0.5 * kGB);
+    }
+    // Q4-10 (#10839): GPU-working-set 85% check for vhead (~550 MiB) and fq8 (~1.88 GiB)
+    {
+        const uint64_t vhead_b = 550ull << 20;
+        const uint64_t fq8_b = 1880ull << 20;
+        const uint64_t ws24 = 17'180'000'000ull;    // 24 GB Mac (16 GiB working set)
+        const uint64_t ws32 = 26'840'000'000ull;    // 32 GB Mac (25 GiB working set)
+        const uint64_t ws128 = 115'400'000'000ull;  // 128 GB Mac
+        const uint64_t compact_base = 15'800'000'000ull;   // 12.2 GB experts + 3.6 GB dense
+        const uint64_t balanced_base = 23'100'000'000ull;  // 19.5 GB experts + 3.6 GB dense
+        check(!aux_copy_fits(compact_base, vhead_b, ws24), "Q4-10 24 GB Compact: skips vhead (>85% working set)", (double) (compact_base + vhead_b));
+        check(!aux_copy_fits(compact_base, fq8_b, ws24), "Q4-10 24 GB Compact: skips fq8 (>85% working set)", (double) (compact_base + fq8_b));
+        check(!aux_copy_fits(balanced_base, vhead_b, ws32), "Q4-10 32 GB Balanced: skips vhead (>85% working set)", (double) (balanced_base + vhead_b));
+        check(!aux_copy_fits(balanced_base, fq8_b, ws32), "Q4-10 32 GB Balanced: skips fq8 (>85% working set)", (double) (balanced_base + fq8_b));
+        check(aux_copy_fits(compact_base, vhead_b, ws32), "Q4-10 32 GB Compact: allows vhead (<=85% working set)", (double) (compact_base + vhead_b));
+        check(aux_copy_fits(compact_base + vhead_b, fq8_b, ws32), "Q4-10 32 GB Compact: allows fq8 (<=85% working set)", (double) (compact_base + vhead_b + fq8_b));
+        check(aux_copy_fits(balanced_base, vhead_b + fq8_b, ws128), "Q4-10 128 GB Balanced: allows both copies", (double) (balanced_base + vhead_b + fq8_b));
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

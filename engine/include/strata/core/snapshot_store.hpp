@@ -197,7 +197,8 @@ struct SpillCost {
     void saw_read(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(read_bytes_per_ms, (double) bytes / ms); }
     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
     double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
-    bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
+    double threshold_ms(uint64_t bytes) const { return kMargin * round_trip_ms(bytes); }
+    bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > threshold_ms(bytes); }
 };
 
 /// This process's spill folder.  open() makes `<root>`, cleans the dead folders and takes its own; the destructor gives the
@@ -652,13 +653,15 @@ public:
                 status.error = SessionError::invalid;
                 ok = false;
             }
-            if (ram_short) *ram_short = !ok && status.error == SessionError::memory;
+            const bool short_of_ram = !ok && status.error == SessionError::memory;
+            if (ram_short) *ram_short = short_of_ram;
             if (ok && lease) {
                 ++entry.readers;
                 lease->store_ = this;
                 lease->serial_ = serial;
                 lease->epoch_ = epoch_;
-            } else {
+            } else if (!short_of_ram) {
+                // RAM pressure leaves even a temporary entry available for a later retry.
                 if (!keep || (!ok && status.error == SessionError::invalid)) drop_locked(i);
                 else if (ok) touch_locked(entry);
             }
@@ -689,12 +692,14 @@ public:
     /// token counts of the deleted entries.
     template<class Checkpoint = SnapshotPrefix>
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
-                                        bool cvec, uint64_t loop_key = 0, const std::vector<Checkpoint>& checks = {}) {
+                                        bool cvec, uint64_t loop_key = 0, const std::vector<Checkpoint>& checks = {},
+                                        uint64_t keep_serial = 0) {
         std::lock_guard<std::mutex> lk(mu_);
         if (entries_.empty()) return {};
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
-            if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
+            if (entries_[i].serial != keep_serial &&
+                !(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
                 superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
         return out;
     }
@@ -1207,10 +1212,10 @@ private:
 };
 
 /// P2 step 2c: writes parked conversations to the SSD tier on its own thread, so a request's park does not wait for the disk.
-/// At most one image is written at a time and one waits behind it (push() blocks past that): what the writer holds in RAM is at
-/// most two images over the RAM tier's budget, and the physical-RAM gate sees it (it is still allocated).  A written image is not
-/// freed on the writer thread: it is handed back (take_done) to be freed - or reused, it is still in RAM - on the caller's
-/// thread, the one that owns the cache's allocators.  `write` runs on the writer thread and returns the SSD serial (0: failed).
+/// At most one image is being written and one is queued.  push() waits for queue space.  Completed images (including
+/// failed writes) also stay in RAM until the caller collects them with take_done(), even after wait_idle().  Count all
+/// three groups with for_each_held() when sizing memory.  The caller owns the cache's allocators and frees or reuses the
+/// returned images.  `write` runs on the writer thread and returns the SSD serial (0: failed).
 template <class Item>
 class BackgroundWriter {
 public:

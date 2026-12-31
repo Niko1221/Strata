@@ -87,6 +87,15 @@ i8h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     const int nv = e_hi - e_lo;
     I8P blob = i8_uniform(I8_GPTR(grp_ptr[g]));
     const int tid = threadIdx.x;
+    if (blob == nullptr) {
+        if (blockIdx.y == 0u && tid == 0) atomicAdd(&g_decode_null_expert_hits, 1u);
+        if constexpr (GU) {
+            iq_zero_hq_tile(hq, (int) (L.n_ff / 32), (int) blockIdx.y, e_lo, e_hi, tid, I8_NT);
+        } else {
+            iq_zero_down_rows(out, ent_idx, (int) L.n_embd, (int) blockIdx.y * 64, 64, e_lo, e_hi, tid, I8_NT);
+        }
+        return;
+    }
     const int K = GU ? (int) L.n_embd : (int) L.n_ff;
     const int ns = K / I8_KS;
     const size_t wrb = GU ? L.gu_row : L.d_row;

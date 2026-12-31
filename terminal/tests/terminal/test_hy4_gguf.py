@@ -57,31 +57,74 @@ class Data(unittest.TestCase):
             "Hy4.1-flash-Q4_K_M-00002-of-00002.gguf",
         ])
         self.assertTrue(all(n in hy4_gguf.pins() for b in hy4_gguf.ORDER for n in hy4_gguf.files_of(b)))
-        # All 3 live builds share the exact same Hy4.1 Shard-2 SHA-256
-        for b in hy4_gguf.ORDER:
+        # All 3 live AngelSlim builds share the exact same Hy4.1 FP8 Shard-2 SHA-256
+        for b in hy4_gguf.ANGELSLIM_ORDER:
             s2 = hy4_gguf.second_shard_name(b)
             self.assertEqual(hy4_gguf.FILES[s2], (hy4_gguf.SHARD2_BYTES, hy4_gguf.SHARD2_SHA256))
+        # All 4 official ISTA-DASLab GSQ-RCO builds share the exact same BF16 Engram + Q8 DFly2.1 + zero-collision Vision
+        self.assertEqual(hy4_gguf.GSQ_RCO_REPO, "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF")
+        self.assertEqual(hy4_gguf.GSQ_RCO_REVISION, "d889a8ef40bc02a08db0719920607c095de81541")
+        for b in hy4_gguf.GSQ_RCO_ORDER:
+            self.assertEqual(hy4_gguf.files_of(b), [
+                hy4_gguf.GSQ_RCO_BUILDS[b]["file"],
+                hy4_gguf.GSQ_RCO_ENGRAM_FILE,
+                hy4_gguf.GSQ_RCO_DFLY_FILE,
+                hy4_gguf.VISION_FILE,
+            ])
+            self.assertEqual(
+                hy4_gguf.url_of(hy4_gguf.GSQ_RCO_BUILDS[b]["file"]),
+                f"https://huggingface.co/{hy4_gguf.GSQ_RCO_REPO}/resolve/{hy4_gguf.GSQ_RCO_REVISION}/{hy4_gguf.GSQ_RCO_BUILDS[b]['file']}",
+            )
+        self.assertEqual(
+            hy4_gguf.url_of(hy4_gguf.GSQ_RCO_ENGRAM_FILE),
+            f"https://huggingface.co/{hy4_gguf.GSQ_RCO_REPO}/resolve/{hy4_gguf.GSQ_RCO_REVISION}/{hy4_gguf.GSQ_RCO_ENGRAM_FILE}",
+        )
+        self.assertEqual(
+            hy4_gguf.url_of(hy4_gguf.GSQ_RCO_DFLY_FILE),
+            f"https://huggingface.co/{hy4_gguf.GSQ_RCO_REPO}/resolve/{hy4_gguf.GSQ_RCO_REVISION}/{hy4_gguf.GSQ_RCO_DFLY_FILE}",
+        )
+        # Q8 DFly ONLY: BF16 DFly must never appear in GSQ_RCO_FILES or pins()
+        self.assertFalse(any("bf16" in k.lower() and "dfly" in k.lower() for k in hy4_gguf.pins()))
         self.assertEqual(
             hy4_gguf.url_of("Hy4.1-flash-IQ2_CH-00001-of-00002.gguf"),
             f"https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF/resolve/{hy4_gguf.REVISION}/Hy4.1-flash-IQ2_CH-00001-of-00002.gguf",
         )
-        for comp in (hy4_gguf.DFLY_FILE, hy4_gguf.VISION_FILE):
+        self.assertEqual(
+            hy4_gguf.url_of(hy4_gguf.VISION_FILE),
+            f"https://huggingface.co/{hy4_gguf.GSQ_RCO_REPO}/resolve/{hy4_gguf.GSQ_RCO_REVISION}/{hy4_gguf.VISION_FILE}",
+        )
+        for comp in (hy4_gguf.DFLY_FILE, hy4_gguf.VISION_BF16_FILE):
             self.assertEqual(
                 hy4_gguf.url_of(comp),
                 f"https://huggingface.co/{hy4_gguf.COMPANION_REPO}/resolve/{hy4_gguf.COMPANION_REVISION}/{comp}",
             )
 
     def test_sizes_and_the_default(self):
-        self.assertEqual(hy4_gguf.ORDER, ("IQ2_CH", "IQ2_AH", "Q4_K_M"))
+        self.assertEqual(hy4_gguf.ANGELSLIM_ORDER, ("IQ2_CH", "IQ2_AH", "Q4_K_M"))
+        self.assertEqual(hy4_gguf.GSQ_RCO_ORDER, ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-Q3_K_S"))
+        self.assertEqual(hy4_gguf.ORDER, (*hy4_gguf.GSQ_RCO_ORDER, *hy4_gguf.ANGELSLIM_ORDER, *hy4_gguf.XYLOLABS_ORDER))
         self.assertEqual(hy4_gguf.DEFAULT_BUILD, "IQ2_CH")
         comp_bytes = hy4_gguf.DFLY_BYTES + hy4_gguf.VISION_BYTES
+        gsq_comp_bytes = hy4_gguf.GSQ_RCO_ENGRAM_BYTES + hy4_gguf.GSQ_RCO_DFLY_BYTES + hy4_gguf.VISION_BYTES
+        self.assertEqual(hy4_gguf.download_gb("GSQ-RCO-IQ2_XXS"), round((44_406_053_824 + gsq_comp_bytes) / 1e9, 1))
+        self.assertEqual(hy4_gguf.download_gb("GSQ-RCO-IQ2_S"), round((54_102_711_232 + gsq_comp_bytes) / 1e9, 1))
+        self.assertEqual(hy4_gguf.download_gb("GSQ-RCO-Q2_K_XL"), round((58_929_880_000 + gsq_comp_bytes) / 1e9, 1))
+        self.assertEqual(hy4_gguf.download_gb("GSQ-RCO-Q3_K_S"), round((68_667_235_264 + gsq_comp_bytes) / 1e9, 1))
         self.assertEqual(hy4_gguf.download_gb("IQ2_CH"), round((62_736_392_224 + 63_360_616_128 + comp_bytes) / 1e9, 1))
         self.assertEqual(hy4_gguf.download_gb("IQ2_AH"), round((71_635_656_736 + 63_360_616_128 + comp_bytes) / 1e9, 1))
         self.assertEqual(hy4_gguf.download_gb("Q4_K_M"), round((104_986_517_536 + 63_360_616_128 + comp_bytes) / 1e9, 1))
         self.assertEqual(hy4_gguf.DEFAULT_CONTEXT, 131072)
+        self.assertEqual(hy4_gguf.canonical("gsq-rco-iq2_xxs"), "GSQ-RCO-IQ2_XXS")
+        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-2.25"), "GSQ-RCO-IQ2_XXS")
+        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-2.75"), "GSQ-RCO-IQ2_S")
+        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-3.0"), "GSQ-RCO-Q2_K_XL")
+        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-Q3_K_XXS"), "GSQ-RCO-Q2_K_XL")
+        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-3.5"), "GSQ-RCO-Q3_K_S")
+        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-Q3_K"), "GSQ-RCO-Q3_K_S")
         self.assertEqual(hy4_gguf.canonical("iq2_ch"), "IQ2_CH")
         self.assertEqual(hy4_gguf.canonical("iq2_ah"), "IQ2_AH")
         self.assertEqual(hy4_gguf.canonical("q4_k_m"), "Q4_K_M")
+        self.assertEqual(hy4_gguf.canonical("iq3_s"), "IQ3_S")
         self.assertIsNone(hy4_gguf.canonical("SQ-64"))
         self.assertIsNone(hy4_gguf.canonical("Q3_K"))  # pending until AngelSlim uploads shard 1
 
@@ -96,6 +139,13 @@ class Data(unittest.TestCase):
         self.assertEqual(hy4_gguf.recommend(192, 32), "Q4_K_M")
         self.assertEqual(hy4_gguf.recommend(128, 32), "Q4_K_M")
         self.assertEqual(hy4_gguf.recommend(96, None, unified=True), "IQ2_AH")
+        # X2: 128 GB unified Macs prefer resident IQ2_AH / GSQ-RCO-Q2_K_XL over non-resident Q4_K_M
+        self.assertEqual(hy4_gguf.recommend(128, None, unified=True), "IQ2_AH")
+        self.assertEqual(hy4_gguf.recommend(192, None, unified=True), "Q4_K_M")
+        self.assertEqual(hy4_gguf.recommend_v4(128, None, unified=True)["build"], "GSQ-RCO-Q2_K_XL")
+        self.assertEqual(hy4_gguf.recommend_v4(192, None, unified=True)["build"], "Q4_K_M")
+        mac128_q4 = hy4_gguf.fit_words("Q4_K_M", 128, unified=True)
+        self.assertEqual((mac128_q4["level"], mac128_q4["suggest"]), ("tight", "IQ2_AH"))
         self.assertEqual(hy4_gguf.recommend(64, 16), "IQ2_CH")
 
     def test_local_files_need_the_exact_size_and_no_part_file(self):
@@ -118,7 +168,12 @@ class Setup(unittest.TestCase):
         self.assertEqual(models["IQ2_CH"]["ram_gb"], 64)
         self.assertEqual(models["IQ2_AH"]["ram_gb"], 80)
         self.assertEqual(models["Q4_K_M"]["ram_gb"], 128)
-        self.assertEqual(setup.REPO_PINS[hy4_gguf.REPO], hy4_gguf.pins())
+        self.assertEqual(setup.REPO_PINS[hy4_gguf.GSQ_RCO_REPO], hy4_gguf.GSQ_RCO_FILES)
+        self.assertEqual(setup.HF_REVISIONS[hy4_gguf.GSQ_RCO_REPO], hy4_gguf.GSQ_RCO_REVISION)
+        self.assertIn(hy4_gguf.GSQ_RCO_REPO, setup.MS_UNAVAILABLE_REPOS)
+        self.assertEqual(setup.REPO_PINS[hy4_gguf.REPO], hy4_gguf.FILES)
+        self.assertEqual(setup.REPO_PINS[hy4_gguf.XYLOLABS_REPO], hy4_gguf.XYLOLABS_FILES)
+        self.assertEqual(setup.HF_REVISIONS[hy4_gguf.XYLOLABS_REPO], hy4_gguf.XYLOLABS_REVISION)
         self.assertEqual(setup.REPO_PINS[hy4_gguf.COMPANION_REPO], hy4_gguf.COMPANION_FILES)
         self.assertEqual(setup.HF_REVISIONS[hy4_gguf.COMPANION_REPO], hy4_gguf.COMPANION_REVISION)
         self.assertTrue(setup.sizes_of_family(setup.HY4_FAMILIES["hy4-flash"]).keys() >= set(hy4_gguf.ORDER))
@@ -151,7 +206,7 @@ class Catalog(unittest.TestCase):
             return {}
         return {x["model"]: x for x in fams["hy4-flash"]["sizes"] if x.get("format") == "gguf"}
 
-    def test_all_four_gpu_vendors_get_all_three_hy41_builds(self):
+    def test_all_four_gpu_vendors_get_all_eleven_hy41_builds(self):
         for hw in (
             {"ram_gb": 192.0, "gpus": [NV]},
             {"ram_gb": 192.0, "gpus": [AMD]},
@@ -159,10 +214,18 @@ class Catalog(unittest.TestCase):
             {"ram_gb": 128.0, "gpus": [MAC], "mac": {"chip": "Apple M4 Max", "macos": "15.4", "unified_gb": 128.0}},
         ):
             by = self.rows(hw)
-            self.assertEqual(list(by), ["IQ2_CH", "IQ2_AH", "Q4_K_M"], hw)
+            self.assertEqual(list(by), list(hy4_gguf.ORDER), hw)
+            self.assertEqual(by["GSQ-RCO-IQ2_XXS"]["id"], "hy4-flash-gsq-rco-iq2_xxs")
+            self.assertEqual(by["GSQ-RCO-IQ2_S"]["id"], "hy4-flash-gsq-rco-iq2_s")
+            self.assertEqual(by["GSQ-RCO-Q2_K_XL"]["id"], "hy4-flash-gsq-rco-q2_k_xl")
+            self.assertEqual(by["GSQ-RCO-Q3_K_S"]["id"], "hy4-flash-gsq-rco-q3_k_s")
+            self.assertTrue(by["GSQ-RCO-IQ2_XXS"]["hy4"]["gsq_rco"])
+            self.assertEqual(by["GSQ-RCO-IQ2_XXS"]["hy4"]["engram_gb"], 126.7)
+            self.assertEqual(by["GSQ-RCO-IQ2_XXS"]["hy4"]["dfly_file"], hy4_gguf.GSQ_RCO_DFLY_FILE)
             self.assertEqual(by["IQ2_CH"]["id"], "hy4-flash-iq2_ch")
             self.assertEqual(by["IQ2_AH"]["id"], "hy4-flash-iq2_ah")
             self.assertEqual(by["Q4_K_M"]["id"], "hy4-flash-q4_k_m")
+            self.assertEqual(by["IQ3_S"]["id"], "hy4-flash-iq3_s")
             self.assertEqual(by["IQ2_CH"]["hy4"]["context"], 131072)
             self.assertTrue(by["IQ2_CH"]["images"])
 
@@ -219,6 +282,32 @@ class Plan(unittest.TestCase):
         self.assertEqual(out[1]["bytes"], 63_360_616_128)
         self.assertEqual(out[2]["bytes"], hy4_gguf.DFLY_BYTES)
         self.assertEqual(out[3]["bytes"], hy4_gguf.VISION_BYTES)
+
+    def test_gsq_rco_install_plan_aliases_and_expected_files(self):
+        plan, args = self.plan("GSQ-RCO-IQ2_XXS", self.HW)
+        self.assertEqual(args[:6], ["--yes", "--no-start", "--family", "hy4-flash", "--model", "GSQ-RCO-IQ2_XXS"])
+        self.assertEqual(plan["images"], "yes")
+        self.assertEqual(plan["download_gb"], hy4_gguf.download_gb("GSQ-RCO-IQ2_XXS"))
+        # Legacy alias GSQ-RCO-2.25 resolves cleanly to GSQ-RCO-IQ2_XXS in install_plan
+        plan_alias, args_alias = self.plan("GSQ-RCO-2.25", self.HW)
+        self.assertEqual(args_alias[5], "GSQ-RCO-IQ2_XXS")
+        self.assertEqual(plan_alias["download_gb"], plan["download_gb"])
+        # Xylolabs IQ3_S also passes install_plan cleanly
+        plan_x, args_x = self.plan("IQ3_S", self.HW)
+        self.assertEqual(args_x[5], "IQ3_S")
+        self.assertEqual(plan_x["download_gb"], hy4_gguf.download_gb("IQ3_S"))
+        # expected_files for GSQ-RCO lists trunk + shared BF16 Engram + Q8 DFly + zero-collision Vision
+        out = M.expected_files(setup, "hy4-flash", "GSQ-RCO-IQ2_XXS", Path("/models"), True)
+        self.assertEqual([(Path(x["path"]).name, x["role"]) for x in out], [
+            ("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf", "model"),
+            ("Hy4.1-flash-Engram-BF16.gguf", "model"),
+            ("dfly-Hy4.1-flash-Q8_0.gguf", "model"),
+            ("mmproj-Hy4.1-flash-Q8_0.gguf", "vision"),
+        ])
+        self.assertEqual(out[0]["bytes"], 44_406_053_824)
+        self.assertEqual(out[1]["bytes"], 126_721_232_160)
+        self.assertEqual(out[2]["bytes"], 910_535_456)
+        self.assertEqual(out[3]["bytes"], 784_523_840)
 
 
 class MtpSwitch(unittest.TestCase):

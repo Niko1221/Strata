@@ -10,6 +10,7 @@
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once
 #include "strata/execution/runtime_policy.hpp"
+#include "strata/execution/qwen4_engine.hpp"
 
 #include <array>
 
@@ -64,6 +65,9 @@ class Prefill {
     operations::PrefillSchedule schedule_{};
     operations::PreparedPrefill prepared_;
     operations::SelectorOp selector_op_{};
+    execution::CompiledEngine compiled_engine_{};
+    bool compiled_nvfp4_w4a4_for(int layer) const noexcept;
+    void sync_compiled_overrides() noexcept;
 public:
     /// E-9: the draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
     /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle
@@ -79,6 +83,17 @@ public:
         schedule_=policy.schedule;
         prepared_=policy.prepared;
         selector_op_=policy.selector;
+    }
+    explicit Prefill(const execution::CompiledEngine& engine) : Prefill(engine.plan.runtime_policy) {
+        bind_compiled_engine(engine);
+    }
+    void bind_compiled_engine(const execution::CompiledEngine& engine) {
+        prefill_policy_ = engine.plan.runtime_policy.prefill;
+        schedule_ = engine.plan.runtime_policy.schedule;
+        prepared_ = engine.plan.runtime_policy.prepared;
+        selector_op_ = engine.plan.runtime_policy.selector;
+        compiled_engine_ = engine;
+        sync_compiled_overrides();
     }
     ~Prefill();
     Prefill(const Prefill&) = delete;
@@ -97,16 +112,21 @@ public:
     bool init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
               core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
               void* stream, std::string& err, void* borrow = nullptr, uint64_t borrow_bytes = 0,
-              bool borrow_spill = false);
+              bool borrow_spill = false, int64_t kv_stage_cells = 0);
 
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
     /// `tail` (>= 0, a fused layout only): the MMQ rows, in tokens, the layout holds for a chunk below the stream floor
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
-    bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
+    /// `kv_stage_cells` (> 0, streamed KV only, A24.8 #11074): size the borrowed KV staging buffer to `kv_stage_cells`
+    /// cells (prompt end) instead of the full `max_context` (0 = full `q0.n_pages`).
+    bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1,
+                  int64_t kv_stage_cells = 0);
     // On the owning device, after graph capture and before lending any expert slots.
     uint64_t prepare_residency(int64_t chunk,execution::ExecutionBudget budget);
     int64_t chunk() const;
+    /// Streamed-KV staging capacity (in cells) of the layout currently carved (0 if non-streamed or full-context).
+    int64_t kv_stage_cells() const;
 #ifdef STRATA_RTX30_CUDA
     int64_t chunk_max() const;
     /// Opt-in RTX 30 (STRATA_RTX30_Q4=1) spilling-card layer-major prefill auto mode (off by default).
@@ -218,9 +238,10 @@ public:
     bool set_session(core::SessionState* ss, std::string& err);
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).  `src`: init gets an
-    /// ExpertSource (carve picks the fused MoE layout only then).
+    /// ExpertSource (carve picks the fused MoE layout only then).  `kv_stage_cells` (> 0, A24.8 #11074): size the
+    /// streamed-KV staging pool to this prompt end instead of full `max_context`.
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                 bool src = true, int64_t tail = -1);
+                                 bool src = true, int64_t tail = -1, int64_t kv_stage_cells = 0);
 
     /// Before init, reserve a compact full-residency slab only if it leaves keep bytes free.
     /// Returns its size or zero (unchanged layout). The caller must not lend cache slots on success.
@@ -436,7 +457,8 @@ public:
 
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                      bool owned_pages, bool src, int64_t tail = -1, bool compact = false);
+                                      bool owned_pages, bool src, int64_t tail = -1, bool compact = false,
+                                      int64_t kv_stage_cells = 0);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages

@@ -47,9 +47,11 @@ test('a real change of a choice still prepares again: context, K/V, low RAM, the
   assert.equal(loadsAsIs(undefined, choices()), false, 'not installed');
 });
 
-test('pictures: a family whose Load fetches the picture files itself (packaged) is loaded as it is; without that, asking for pictures prepares again', () => {
+test('a local launch can enable a prepared picture reader but never acquires one', () => {
   const other = { isQ4Selected: false, q4Own: false };          // a Flash-Next / Hy4 / Ling / Inkling model
-  assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ ...other, picturesByLoad: true })), true);
+  assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ ...other, picturesByLoad: true })), false);
+  assert.equal(loadsAsIs(installed({ images: 'off', visionPrepared: true }), choices({ ...other, picturesByLoad: true })), true);
+  assert.equal(loadsAsIs(installed({ images: 'on', visionPrepared: false }), choices({ ...other, picturesByLoad: true })), false);
   assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ ...other, picturesByLoad: false })), false);
   assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ ...other, picturesByLoad: false, vision: 'no' })), true);
   assert.equal(loadsAsIs(installed({ images: 'on' }), choices({ ...other, picturesByLoad: false })), true);
@@ -73,7 +75,9 @@ test('defect D: a Qwen4 model with no picture setting is not loaded as it is whe
 test('the page decides with loadsAsIs and the condition is not repeated there; Control reports the context from --max-ctx', () => {
   const page = readFileSync(join(root, 'src/components/NativeModels.tsx'), 'utf8');
   assert.match(page, /import \{ loadsAsIs, moveNote, movesOnly \} from '\.\.\/lib\/load-decision';/);
-  assert.match(page, /if \(installed && loadsAsIs\(installed, \{ context, vision, kv, lowRam, lingMtp, q4Loop, imagesOffered: !!selectedSize\?\.images, picturesByLoad, isLingSelected, isQ4Selected, q4Own, tunedKv: tunedNow\?\.fields\.kv, tunedLowRam: tunedNow\?\.fields\.lowRam, \.\.\.\(q4PleOptions\.length \? \{ q4Ple \} : \{\}\) \}\)\) \{/);
+  assert.match(page, /const choices = \{ context, vision, kv: values\.kv, lowRam: values\.low_ram, lingMtp, q4Loop, imagesOffered: !!selectedSize\?\.images, picturesByLoad, isLingSelected, isQ4Selected, q4Own, tunedKv: tunedNow\?\.fields\.kv, tunedLowRam: tunedNow\?\.fields\.lowRam, \.\.\.\(q4PleOptions\.length \? \{ q4Ple \} : \{\}\) \};/);
+  assert.match(page, /const directLoad = installed && [\s\S]*?readiness\.action === 'load'[\s\S]*?!picturesNeeded && !draftNeeded &&\s*!installed\.missing_files\?\.length && loadsAsIs\(installed, choices\);/);
+  assert.match(page, /if \(installed && directLoad\) \{/);
   assert.doesNotMatch(page, /context === installed\.context/);
   const models = readFileSync(join(root, '../../terminal/strata_control/models.py'), 'utf8');
   assert.match(models, /"qwen4exp_q4_lite"[\s\S]{0,40}return \("--max-ctx", "--max-context", "--ctx"\)/);
@@ -119,4 +123,12 @@ test('a word table (PLE) other than the saved one prepares again; the same one, 
   assert.equal(loadsAsIs(installed({ q4Ple: 'bf16' }), choices({ q4Ple: 'bf16' })), true);
   assert.equal(loadsAsIs(installed(), choices({ q4Ple: 'default' })), true, 'a config without the key is the standard table');
   assert.equal(loadsAsIs(installed({ q4Ple: 'bf16' }), choices()), true, 'a build without the choice sends no q4Ple');
+});
+
+test('the current local inspection supersedes stale settings hints, never a changed setting', () => {
+  const local = installed({readiness:{action:'load'},settings_epoch:{refresh:true}});
+  assert.equal(loadsAsIs(local, choices()),true);
+  assert.equal(loadsAsIs(local, choices({context:65536})),false);
+  for (const action of ['engine','repair','prepare','locate'])
+    assert.equal(loadsAsIs({...local,readiness:{action}},choices()),false);
 });

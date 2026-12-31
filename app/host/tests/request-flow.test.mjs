@@ -55,6 +55,7 @@ test('stream usage comes from the server, includes reasoning latency and preserv
     await wait(20);
     res.write('data: {"choices":[{"delta":{"content":"Several words in a single');
     res.write(' chunk"}}]}\n\n');
+    res.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
     res.end('data: {"choices":[],"usage":{"prompt_tokens":31,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":7}}}');
   });
   const port = await listen(fixture);

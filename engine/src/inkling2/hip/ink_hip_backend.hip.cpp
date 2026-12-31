@@ -1988,7 +1988,13 @@ public:
         size_t static_vram_budget = vram_budget;
         if (total_all_exp_bytes > vram_budget && max_exp_bytes > 0) {
             const size_t stage2_b = 2u * max_exp_bytes;
-            if (static_vram_budget > stage2_b + 16u * max_exp_bytes) {
+            // #12288: Size the dynamic elastic VRAM expert cache to 25% of VRAM budget (up to 2 GiB,
+            // ~300-400 hot expert slots on 12-16 GB RDNA2/3 cards) instead of the old 256 MiB (~48-slot)
+            // cap that thrashed every single token on partial-VRAM builds like SQ-20.
+            if (static_vram_budget > stage2_b + 32u * max_exp_bytes) {
+                hybrid_cache_budget = std::min<size_t>(2048ULL << 20, std::max<size_t>(32u * max_exp_bytes, static_vram_budget / 4));
+                static_vram_budget -= (hybrid_cache_budget + stage2_b);
+            } else if (static_vram_budget > stage2_b + 16u * max_exp_bytes) {
                 hybrid_cache_budget = std::min<size_t>(256ULL << 20, std::max<size_t>(16u * max_exp_bytes, static_vram_budget / 10));
                 static_vram_budget -= (hybrid_cache_budget + stage2_b);
             } else if (static_vram_budget > stage2_b) {
@@ -6974,8 +6980,39 @@ public:
 
     bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
         if (opts_.vision_path.empty()) return false;
+        int64_t borrowed_chunks = 0;
+        auto restore_borrowed = [&]() {
+            if (borrowed_chunks > 0) {
+                (void)elastic_regrow(borrowed_chunks, /*allow_os=*/true);
+                borrowed_chunks = 0;
+            }
+        };
         if (!vision_.loaded) {
-            if (!load_vision_gpu(opts_.vision_path, err)) return false;
+            if (!mem_info_.is_uma && elastic_.active() && !elastic_off_) {
+                size_t vf = 0, vt = 0;
+                if (hipMemGetInfo(&vf, &vt) == hipSuccess) {
+                    const size_t est_need = 1024ull << 20;
+                    if (vf < est_need) {
+                        const uint64_t gran = strata::core::vmm_granularity();
+                        if (gran > 0) {
+                            const int64_t want = static_cast<int64_t>((est_need - vf + (64ull << 20) + gran - 1) / gran);
+                            const int64_t got = shed_experts_for_chunks(want, stream_);
+                            for (int64_t i = 0; i < got; ++i) {
+                                const strata::core::VmmChunk h = elastic_.take_donated_chunk();
+                                if (h == 0) break;
+                                strata::core::vmm_chunk_free(h);
+                                ++borrowed_chunks;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!load_vision_gpu(opts_.vision_path, err)) {
+                vision_.release();
+                (void)hipGetLastError();
+                restore_borrowed();
+                return false;
+            }
         }
         const VitCfg& vc = vision_.info.c;
         const int merge = vc.merge;
@@ -7081,6 +7118,9 @@ public:
             !hip_ok(alloc_gpu_buffer(d_mid, static_cast<size_t>(n_tok) * vc.proj_hidden * 4, mem_info_.is_uma), "vit mid", err) ||
             !hip_ok(alloc_gpu_buffer(d_out, static_cast<size_t>(n_tok) * vc.out_hidden * 4, mem_info_.is_uma), "vit out", err)) {
             cleanup_img();
+            vision_.release();
+            (void)hipGetLastError();
+            restore_borrowed();
             return false;
         }
 
@@ -7151,6 +7191,19 @@ public:
         const bool ok = hip_ok(hipMemcpyAsync(out_embeds.data(), d_out.dev_ptr, out_embeds.size() * 4, hipMemcpyDeviceToHost, stream_), "vit D2H", err)
                      && hip_ok(hipStreamSynchronize(stream_), "vit sync", err);
         cleanup_img();
+        size_t vis_bytes = 0;
+        for (const auto& kv : vision_.w_bf16) vis_bytes += kv.second.bytes;
+        for (const auto& kv : vision_.w_f32) vis_bytes += kv.second.bytes;
+        size_t vf_post = 0, vt_post = 0;
+        const bool have_mem = (hipMemGetInfo(&vf_post, &vt_post) == hipSuccess);
+        const bool all_res = (vram_experts_loaded_ == adj_dir_.size()) && (elastic_n_evicted_ == 0);
+        const bool warm_keep = ok && borrowed_chunks == 0 &&
+                               (mem_info_.is_uma || (all_res && have_mem && vf_post >= vis_bytes + (1ull << 30)));
+        if (!ok || !warm_keep) {
+            vision_.release();
+            (void)hipGetLastError();
+            restore_borrowed();
+        }
         return ok;
     }
 
@@ -10856,6 +10909,7 @@ private:
                 const bool is_core_repeat_candidate = (ip >= c_.core_start && ip < c_.core_end && visit < (c_.core_start + 2 * (c_.core_end - c_.core_start)));
 
                 std::vector<GpuExpertDesc> step_exps = h_layer_exps_[ip];
+                std::vector<int> used_cache_dirs;
                 bool any_gpu_exp = false;
                 bool any_cache_patch = false;
                 std::vector<HybridCpuExpertPool::CpuJob> cpu_jobs;
@@ -10880,8 +10934,8 @@ private:
                             any_gpu_exp = true;
                             continue;
                         }
-                        // Probe elastic VRAM cache ring first (zero stall!)
-                        const uint8_t* cached_dev = hybrid_.probe_ready(dir_idx);
+                        // Probe elastic VRAM cache ring first (non-blocking GPU-side event wait, zero CPU stall!)
+                        const uint8_t* cached_dev = hybrid_.probe_ready(dir_idx, stream_);
                         if (cached_dev != nullptr) {
                             step_exps[eid].body = cached_dev;
                             step_exps[eid].dn_offset = dir[dir_idx].dn_offset;
@@ -10889,6 +10943,7 @@ private:
                             step_exps[eid].dn_code = dir[dir_idx].dn_code_id;
                             any_gpu_exp = true;
                             any_cache_patch = true;
+                            used_cache_dirs.push_back(dir_idx);
                             continue;
                         }
                         // MX8 RAM experts stream to GPU via double-buffered PCIe DMA (15x faster than scalar CPU MX8!)
@@ -10971,8 +11026,10 @@ private:
                 if (any_gpu_exp) {
                     const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
                     if (any_cache_patch) {
-                        (void)hipMemcpyAsync(hybrid_.d_step_exps(), step_exps.data(),
-                                             step_exps.size() * sizeof(GpuExpertDesc), hipMemcpyHostToDevice, stream_);
+                        const size_t nbytes = step_exps.size() * sizeof(GpuExpertDesc);
+                        std::memcpy(hybrid_.h_step_exps(), step_exps.data(), nbytes);
+                        (void)hipMemcpyAsync(hybrid_.d_step_exps(), hybrid_.h_step_exps(),
+                                             nbytes, hipMemcpyHostToDevice, stream_);
                         d_exps = hybrid_.d_step_exps();
                     }
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
@@ -10982,6 +11039,7 @@ private:
                     k_moe_direct_w2_reduce<<<dim3((D + 7) / 8, B), 256, 0, stream_>>>(
                         d_exps, tk_i, tk_w, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
                         moeout, B, c_.top_k, D, c_.inter);
+                    for (int cd : used_cache_dirs) hybrid_.mark_cache_used(cd, stream_);
                 } else {
                     (void)hipMemsetAsync(moeout, 0, static_cast<size_t>(B) * D * 4, stream_);
                 }
@@ -11074,7 +11132,7 @@ private:
                     if (expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) {
                         dev_p = expert_gpu_arena_.dev_ptr + expert_gpu_offset_[dir_idx];
                     } else if (hybrid_.active()) {
-                        dev_p = hybrid_.probe_ready(dir_idx);
+                        dev_p = hybrid_.probe_ready(dir_idx, stream_);
                     }
                     if (dev_p != nullptr) {
                         gpu_exps.push_back({eid, dir_idx, beg, m_e, dev_p, nullptr});

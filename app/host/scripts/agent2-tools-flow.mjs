@@ -73,8 +73,6 @@ async function newChat() {
 
 try {
   await page.goto(`${BASE}/`);
-  const skip = page.getByText('Go straight to the app');
-  await skip.waitFor({ timeout: 8000 }).then(() => skip.click()).catch(() => {});
 
   // 1. the screen, and two tools of my own
   if (!SKIP.has('own')) {

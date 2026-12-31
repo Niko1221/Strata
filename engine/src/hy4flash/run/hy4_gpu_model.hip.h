@@ -15,10 +15,13 @@
 
 #include "hy4_io.h"
 #include "hy4_gguf_loader.h"
+#include "hy4_kv_resident.h"
 #include "hy4_manifest.h"
 #include "hy4_plan_math.h"
 #include "hy4_uma_pool.h"
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/hy4flash_gguf/expert_mask.hpp"
+#include "strata/hy4flash_gguf/zipf_profile.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #if !HY4_CUDA
 #include "strata/hip_uma_guard.hpp"
@@ -42,13 +45,19 @@ inline double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-inline bool gpu_is_uma() {
-    static int cached = -1;
-    if (cached < 0) {
-        hipDeviceProp_t dp{};
-        cached = (hipGetDeviceProperties(&dp, 0) == hipSuccess && dp.integrated != 0) ? 1 : 0;
+inline bool gpu_is_uma(int dev = -1) {
+    static std::atomic<signed char> cached[64] = {};
+    if (dev < 0) {
+        if (hipGetDevice(&dev) != hipSuccess) dev = 0;
     }
-    return cached != 0;
+    if (dev < 0 || dev >= 64) dev = 0;
+    signed char v = cached[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        hipDeviceProp_t dp{};
+        v = (hipGetDeviceProperties(&dp, dev) == hipSuccess && dp.integrated != 0) ? 2 : 1;
+        cached[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 2;
 }
 
 inline void gpu_mem_avail(size_t& fr, size_t& tot) {
@@ -126,7 +135,8 @@ struct ExpertRef {  // per (moe_layer, expert id); offsets relative to the arena
     uint64_t body_off;
     uint32_t dn_off;  // relative to body_off
     uint8_t gu_code, dn_code;
-    uint8_t tier = 0;  // 0 device arena, 1 pinned host memory read by the GPU, 2 host RAM computed by the CPU (hybrid)
+    uint8_t tier = 0;     // 0 device arena, 1 pinned host memory read by the GPU, 2 host RAM computed by the CPU (hybrid)
+    uint8_t up_code = 0;  // 0 = same as gu_code (legacy .strata / uniform GGUF); else GGUF up quant code
 };
 
 struct PeerGpu {
@@ -135,6 +145,17 @@ struct PeerGpu {
     uint8_t* d_sec4 = nullptr;
     uint64_t vram_bytes = 0, n_experts = 0;
     std::vector<ExpertRef> experts;  // [41*512], tier=0 on this peer, tier=4 elsewhere
+    // L4: per-card adaptive VRAM expert cache slabs on peer GPU
+    std::vector<uint8_t*> vcache_slabs;
+    int vcache_slots_per_slab = 0;
+    size_t vcache_slot_bytes = 0;
+    int vcache_nslots = 0;
+    uint8_t* vcache_slot_ptr(int s) const {
+        return vcache_slabs[(size_t)(s / vcache_slots_per_slab)] + (size_t)(s % vcache_slots_per_slab) * vcache_slot_bytes;
+    }
+    uint64_t vcache_slot_off(int s) const {
+        return (uint64_t)(uintptr_t)vcache_slot_ptr(s) - (uint64_t)(uintptr_t)d_sec4;
+    }
 };
 
 struct GpuModel {
@@ -143,6 +164,10 @@ struct GpuModel {
     std::string path;
     bool is_gguf = false;
     bool has_mtp = false;
+    bool trunk_q8_active = false;
+    bool gguf_slot_guard_active = false;
+    bool uma_noncoherent_used = false;
+    strata::hy4_flash::ExpertMask expert_mask;
     std::vector<GgufExpertLoc> gguf_expert_locs;  // [41*512] when is_gguf
     std::string gguf_shard2_path;                 // auto-discovered Shard 2 FP8 E4M3 Engram GGUF
     int primary_gpu = 0;
@@ -172,6 +197,11 @@ struct GpuModel {
     uint64_t vram_expert_bytes = 0, host_expert_bytes = 0, n_vram_experts = 0, n_host_experts = 0;
     std::vector<uint8_t> expert_tier;
     std::vector<int> expert_rank;              // [41*512] indexed by moe_layer*512 + expert_id -> hotness rank 0..511
+    std::string expert_profile_path;           // A13: explicit --expert-profile <path> (or companion auto-discovered STRP)
+    std::string save_expert_profile_path;      // A13: optional --save-expert-profile <path>
+    std::vector<float> expert_heat;            // [41*512] normalized per-layer routing frequency prior (STRP or router prior)
+    bool expert_profile_loaded = false;        // true when calibrated STRP file was loaded
+    bool expert_rank_by_profile = false;       // true when VRAM/RAM/SSD ordering uses routing profile or router prior
     std::vector<std::vector<bool>> cpu_mask;   // [41][512] by expert id: tier-2 experts (resident in host RAM, computed by hy4_cpu_experts); empty when none
     std::vector<std::vector<bool>> cold_mask;  // [41][512] by expert id: tier-3 experts (do not fit the RAM budget: read from the .strata on demand by hy4_cpu_experts); empty when none
     // host-mapped embed_tokens (discrete cards < 48 GB): frees 0.38 GB of d_trunk VRAM
@@ -256,8 +286,9 @@ inline bool load_expert_shard(GpuModel& g, const std::string& path, size_t budge
 }
 #endif
 
-// Parallel direct read into a host-accessible buffer (used for UMA zero-copy mapped load).
-inline void read_file_parallel(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what) {
+// Parallel direct read into a host-accessible buffer (checked non-exiting variant for HY-04 Vision error handling).
+inline bool read_file_parallel_checked(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what, std::string& err) {
+    if (bytes == 0) { *seconds = 0.0; return true; }
     const size_t CH = 64ull << 20;
     const uint64_t nchunks = (bytes + CH - 1) / CH;
     const int NT = (int)std::min<uint64_t>(4, std::max<uint64_t>(1, nchunks));
@@ -289,23 +320,54 @@ inline void read_file_parallel(const std::string& path, uint64_t file_off, uint6
         });
     }
     for (auto& t : th) t.join();
-    if (failed.load()) exit(1);
+    if (failed.load()) {
+        err = std::string("short read while loading ") + what + " from " + path;
+        return false;
+    }
     *seconds = now_s() - t0;
+    return true;
 }
 
-// Streams [file_off, file_off+bytes) into device memory dst with parallel unbuffered readers and a ring of pinned staging buffers (handles arbitrary file_off alignment).
-inline void stream_to_device(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what) {
-    if (bytes == 0) { *seconds = 0.0; return; }
+inline void read_file_parallel(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what) {
+    std::string err;
+    if (!read_file_parallel_checked(path, file_off, bytes, dst, seconds, what, err)) {
+        fprintf(stderr, "%s\n", err.c_str());
+        exit(1);
+    }
+}
+
+// Non-exiting variant of stream_to_device (HY-04: allows bad/truncated .strata Vision shards to report ERR instead of exit(1)/exit(3)).
+inline bool stream_to_device_checked(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what, std::string& err) {
+    if (bytes == 0) { *seconds = 0.0; return true; }
     const uint64_t fo_al = file_off & ~4095ull;
     const size_t head_skip = (size_t)(file_off - fo_al);
     const uint64_t total_span = bytes + head_skip;
     const size_t CH = 64ull << 20;
     const int NB = 4;
-    std::vector<void*> buf(NB);
-    std::vector<hipEvent_t> ev(NB);
+    std::vector<void*> buf(NB, nullptr);
+    std::vector<hipEvent_t> ev(NB, nullptr);
+    hipStream_t st = nullptr;
+    auto cleanup = [&]() {
+        if (st) { (void)hipStreamSynchronize(st); (void)hipStreamDestroy(st); st = nullptr; }
+        for (int i = 0; i < NB; ++i) {
+            if (ev[i]) { (void)hipEventDestroy(ev[i]); ev[i] = nullptr; }
+            if (buf[i]) { (void)hipHostFree(buf[i]); buf[i] = nullptr; }
+        }
+    };
     for (int i = 0; i < NB; ++i) {
-        HCK(hipHostMalloc(&buf[i], CH, hipHostMallocDefault));
-        HCK(hipEventCreateWithFlags(&ev[i], hipEventDisableTiming));
+        if (hipHostMalloc(&buf[i], CH, hipHostMallocDefault) != hipSuccess ||
+            hipEventCreateWithFlags(&ev[i], hipEventDisableTiming) != hipSuccess) {
+            (void)hipGetLastError();
+            cleanup();
+            err = std::string("failed to allocate pinned staging buffers for ") + what;
+            return false;
+        }
+    }
+    if (hipStreamCreate(&st) != hipSuccess) {
+        (void)hipGetLastError();
+        cleanup();
+        err = std::string("failed to create HIP stream for ") + what;
+        return false;
     }
     uint64_t nchunks = (total_span + CH - 1) / CH;
     const int NRD = (int)std::min<uint64_t>(4, std::max<uint64_t>(1, nchunks));
@@ -353,8 +415,6 @@ inline void stream_to_device(const std::string& path, uint64_t file_off, uint64_
             }
         });
     }
-    hipStream_t st;
-    HCK(hipStreamCreate(&st));
     uint64_t copied = 0, last_print = 0;
     while (copied < nchunks && !failed.load()) {
         bool did = false;
@@ -363,9 +423,14 @@ inline void stream_to_device(const std::string& path, uint64_t file_off, uint64_
                 uint64_t c = slot_chunk[s];
                 const size_t sk = (c == 0) ? head_skip : 0;
                 const uint64_t dst_off = (c == 0) ? 0 : (c * CH - head_skip);
-                HCK(hipMemcpyAsync(dst + dst_off, (const uint8_t*)buf[s] + sk, slot_len[s] - sk, hipMemcpyHostToDevice, st));
-                HCK(hipEventRecord(ev[s], st));
-                HCK(hipEventSynchronize(ev[s]));
+                if (hipMemcpyAsync(dst + dst_off, (const uint8_t*)buf[s] + sk, slot_len[s] - sk, hipMemcpyHostToDevice, st) != hipSuccess ||
+                    hipEventRecord(ev[s], st) != hipSuccess ||
+                    hipEventSynchronize(ev[s]) != hipSuccess) {
+                    (void)hipGetLastError();
+                    failed = 1;
+                    slot_state[s].store(0, std::memory_order_release);
+                    break;
+                }
                 slot_state[s].store(0, std::memory_order_release);
                 ++copied;
                 did = true;
@@ -379,14 +444,22 @@ inline void stream_to_device(const std::string& path, uint64_t file_off, uint64_
         if (!did) std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
     for (auto& t : readers) t.join();
-    if (failed.load()) exit(1);
-    HCK(hipStreamSynchronize(st));
-    HCK(hipStreamDestroy(st));
-    for (int i = 0; i < NB; ++i) {
-        HCK(hipEventDestroy(ev[i]));
-        HCK(hipHostFree(buf[i]));
+    cleanup();
+    if (failed.load()) {
+        err = std::string("failed streaming ") + what + " from " + path;
+        return false;
     }
     *seconds = now_s() - t0;
+    return true;
+}
+
+// Streams [file_off, file_off+bytes) into device memory dst with parallel unbuffered readers and a ring of pinned staging buffers (handles arbitrary file_off alignment).
+inline void stream_to_device(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what) {
+    std::string err;
+    if (!stream_to_device_checked(path, file_off, bytes, dst, seconds, what, err)) {
+        fprintf(stderr, "%s\n", err.c_str());
+        exit(1);
+    }
 }
 
 // Modern x86-64 CPUs (AVX2 / AVX-512) and ARM64 dotprod CPUs run fast CPU experts + AdaptiveExpertCache + bounce-ring prefill streaming.
@@ -440,15 +513,22 @@ inline double wddm_vram_floor_gb(size_t total_bytes) {
 #endif
 }
 
-// Auto-enable load-time BF16->Q8_0 dense trunk compression on discrete GPUs <= 32 GB (< 36 GiB, e.g. RX 6700 XT 12 GB, 16 GB, RX 7900 XT/XTX 20-24 GB, R9700 32 GB),
-// where MoE experts spill to host RAM: shrinking BF16 dense trunk projections (~4.7 -> 2.5 GiB) frees +2.21 GiB VRAM for +1,100+ extra hot expert slots (+19-31% faster TG).
-// Strix Halo 128 GB UMA and >= 48 GB cards keep native BF16 trunk. Override anytime with HY4_TRUNK_Q8=0|1.
+// Auto-enable load-time BF16->Q8_0 dense trunk compression on discrete GPUs <= 32 GB (< 36 GiB, e.g. RX 6700 XT 12 GB, 16 GB, RX 7900 XT/XTX 20-24 GB, R9700 32 GB)
+// AND on unified memory APUs (e.g. Strix Halo 128 GB UMA @ 256 GB/s LPDDR5X), where shrinking BF16 dense trunk projections (~4.7 -> 2.5 GiB)
+// frees +2.21 GiB VRAM for extra hot expert slots on discrete cards and cuts 2.21 GiB/tok of LPDDR5X decode traffic on UMA (+18-24% plain TG).
+// >= 48 GB discrete cards keep native BF16 trunk. Override anytime with HY4_TRUNK_Q8=0|1.
 inline bool want_gguf_trunk_q8(size_t total_vram) {
     if (const char* e = getenv("HY4_TRUNK_Q8")) return atoi(e) != 0;
-    return !gpu_is_uma() && total_vram > 0 && total_vram < (36ull << 30);
+    return gpu_is_uma() || (total_vram > 0 && total_vram < (36ull << 30));
 }
 
-inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& model_path, bool multi_gpu = false, bool has_vision = false, int n_peers = 0, size_t min_peer_total = 0, size_t free_bytes = 0, bool has_draft = true) {
+// Tracks whether plan_memory auto-selected lossless Q8_0 KV (for HY4_FLASH_ACTIVE_FEATURES telemetry).
+inline bool& q8_kv_auto_selected() {
+    static bool v = false;
+    return v;
+}
+
+inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& model_path, bool multi_gpu = false, bool has_vision = false, int n_peers = 0, size_t min_peer_total = 0, size_t free_bytes = 0, bool has_draft = true, int kv_resident_arg = -1) {
     const double GB = 1e9, tot = (double)total / GB;
     const double free_gb = (free_bytes > 0 && free_bytes <= total) ? ((double)free_bytes / GB) : tot;
     const double eff_tot = std::min(tot, free_gb + 0.35);
@@ -475,19 +555,43 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     const bool host_embed = !getenv("HY4_EMBED_VRAM") && (total < (48ull << 30));
     if (host_embed && trunk > 0.5) trunk -= 0.38;
     // Compressed Q8 MLA KV cache (656 B/slot vs 1152 B/slot FP16, lossless FP16 RoPE):
-    // Available via --kv q8 / HY4_KV_Q8=1 (saves 780 MiB at 128K); default remains lossless FP16.
+    // Auto-select Q8_0 KV on tight discrete cards (<= 18 GiB) at >= 64K context so 12-16 GB cards
+    // keep full 128K KV in VRAM via L3 elastic KV (6x faster than PCIe host-mapped KV above 8K).
     bool kv_q8 = false;
+    q8_kv_auto_selected() = false;
     if (getenv("HY4_KV_Q8")) {
         kv_q8 = atoi(getenv("HY4_KV_Q8")) != 0;
+    } else if (!gpu_is_uma() && eff_tot <= 18.0 && max_ctx >= 65536) {
+        kv_q8 = true;
+        q8_kv_auto_selected() = true;
+        hy4_setenv("HY4_KV_Q8", "1", 1);
     }
     const double kv_row_b = kv_q8 ? 656.0 : 1152.0;
+    // Plan explicit or OOTB auto --kv-resident <cells> (authoritative full-ctx pinned host KV + hot VRAM window).
+    // Respects Windows WDDM commit ceilings, Linux cgroup v1/v2 memory.stat, and Linux AMDGPU ttm.pages_limit.
+    int eff_kv_res_arg = kv_resident_arg;
+    if (eff_kv_res_arg < 0) {
+        if (const char* kr = getenv("HY4_KV_RESIDENT")) eff_kv_res_arg = atoi(kr);
+    }
+    const bool explicit_kv_host_env = (getenv("HY4_KV_HOST") != nullptr);
+    const uint64_t host_pin_cap = kv_host_pin_ceiling_bytes();
+    const KvResidentDecision krd = plan_kv_resident(
+        eff_tot * 1.0e9 / 1073741824.0, max_ctx, kv_q8, 12,
+        gpu_is_uma(), host_pin_cap, eff_kv_res_arg, explicit_kv_host_env);
+    if (krd.enabled) {
+        char rb[16];
+        snprintf(rb, sizeof rb, "%d", krd.resident_cells);
+        hy4_setenv("HY4_KV_RESIDENT_CELLS", rb, 1);
+    } else {
+        hy4_setenv("HY4_KV_RESIDENT_CELLS", "0", 1);
+    }
     // Elastic KV initial sizing on single discrete cards (< 44 GiB, i.e. <= 32 GB cards) so idle KV never starves hot experts on 4-32 GB cards:
     //   <= 8 GB -> init 4096 (step 4096); 12 GB -> init 8192 (step 8192); 16..32 GB -> init 16384 (step 16384).
     // 48 GB cards (47.4 GiB >= 44 GiB) allocate full max_ctx KV directly without under-reserving (#6693).
     const double per_pos = 12.0 * kv_row_b + 12.0 * 512.0 + 12.0 * 64.0;
-    int init_slots = max_ctx;
+    int init_slots = krd.enabled ? krd.resident_cells : max_ctx;
     int kv_step = 16384;
-    if (!multi_gpu && !getenv("HY4_KV_NO_GROW") && total < (44ull << 30)) {
+    if (!krd.enabled && !multi_gpu && !getenv("HY4_KV_NO_GROW") && total < (44ull << 30)) {
         const int target_init = (tot <= 9.0) ? 4096 : (tot <= 13.5 ? 8192 : 16384);
         kv_step = target_init;
         if (max_ctx > target_init) {
@@ -516,10 +620,12 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         return arena + c * 0.195e6 / GB + 0.22 + 30.0 * (512.0 + c) * kv_row_b / GB;
     };
     if (chunk <= 0) {
-        // #6614: on 16 GB discrete cards (tot < 20 GB), default chunk = 2048 saves ~0.8 GB VRAM (~300 hot experts) vs 4096 while keeping fast prefill.
+        // L1: with zero-copy pinned-RAM prefill (HY4_PF_BOUNCE=0), 4096 chunks on 16+ GB cards and 8192 on 32+ GB cards
+        // amortize PCIe/stream overhead (especially on x4/x8 links), while est_work_gb steps down cleanly at 256K-1M ctx (#6744).
         int c = (multi_gpu && max_ctx >= 98304 && tot < 40.0) ? 2048
               : (tot >= 44.0 ? ((max_ctx >= 8192) ? 8192 : 4096)
-              : (tot >= 20.0 ? 4096 : (tot >= 11.5 ? 2048 : (tot >= 7.0 ? 1024 : 512))));
+              : (tot >= 28.0 ? ((max_ctx >= 8192 && max_ctx <= 65536) ? 8192 : 4096)
+              : (tot >= 15.0 ? 4096 : (tot >= 11.5 ? 2048 : (tot >= 7.0 ? 1024 : 512)))));
         if (multi_gpu && min_card_gb < 14.0 && c > 4096) c = 4096;
         if (multi_gpu && min_card_gb < 10.0 && c > 2048) c = 2048;
         const double work_cap = (tot >= 15.0) ? 0.22 : (tot >= 7.0 ? 0.16 : 0.14);
@@ -541,9 +647,9 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     // Check if initial elastic KV fits in VRAM with WDDM floor + DFly2; on 4-6 GB cards (where trunk spills or barely fits), put KV in pinned host RAM.
     const double trunk_in_vram = (eff_tot < trunk + wddm_floor + 0.50) ? 0.0 : trunk;
     int mask = 0;
-    if (trunk_in_vram + work_gb + pivg + rows + wkv + cublas_gb + dfly_gb + wddm_floor > eff_tot) mask |= 1;
+    if (!krd.enabled && trunk_in_vram + work_gb + pivg + rows + wkv + cublas_gb + dfly_gb + wddm_floor > eff_tot) mask |= 1;
     long dev_pos = 0;
-    if ((mask & 1) && !getenv("HY4_KV_HOST")) {
+    if (!krd.enabled && (mask & 1) && !getenv("HY4_KV_HOST")) {
         const double avail = eff_tot - trunk_in_vram - work_gb - wkv - cublas_gb - dfly_gb - wddm_floor;
         dev_pos = avail > 0 ? (long)(avail * GB / per_pos) / 1024 * 1024 : 0;
         if (dev_pos >= 4096 && dev_pos < max_ctx && trunk_in_vram > 0.0) {
@@ -553,7 +659,10 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
             hy4_setenv("HY4_KV_DEVPOS", b, 1);
         } else dev_pos = 0;
     }
-    if (getenv("HY4_KV_HOST")) mask = atoi(getenv("HY4_KV_HOST"));
+    if (krd.enabled) {
+        mask = 0;
+        hy4_setenv("HY4_KV_HOST", "0", 1);
+    } else if (getenv("HY4_KV_HOST")) mask = atoi(getenv("HY4_KV_HOST"));
     else {
         char m[8];
         snprintf(m, sizeof m, "%d", mask);
@@ -561,7 +670,8 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     }
     {
         char b[32];
-        const double host_kv = ((mask & 1) || dev_pos) ? (rows + (dev_pos ? pivg : 0.0)) : 0.0;
+        const double host_kv = krd.enabled ? ((double)krd.full_host_bytes / GB)
+                             : (((mask & 1) || dev_pos) ? (rows + (dev_pos ? pivg : 0.0)) : 0.0);
         const double host_emb = host_embed ? 0.40 : 0.0;
         const double host_trunk = (trunk_in_vram == 0.0) ? trunk : 0.0;
         const double host_bounce = (tot < 48.0) ? ((tot >= 20.0) ? 0.82 : ((tot >= 10.0) ? 0.28 : 0.22)) : 0.0;
@@ -569,12 +679,22 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         hy4_setenv("HY4_HOST_NEED_GB", b, 1);
     }
     if (!getenv("HY4_RESERVE_GB")) {
-        // Reserve full --max-context KV+IndexPool on >= 30 GB cards (e.g. 32/48/96 GB) so KV growth never starves VRAM or OOMs (#6693);
-        // on smaller cards with elastic KV, reserve initial KV (kv_grow_to reclaims vcache slabs on demand).
+        // L3: Extend elastic growing KV reserve to 32 GB cards (total < 44 GiB, matching init_slots above) so idle KV
+        // never starves hot experts on 4-32 GB cards; load_experts_tiered ensures reclaimable vcache slabs cover KV growth
+        // and kv_grow_to() spills cleanly to host RAM if context reaches 1M (#6693).
         const double full_kv_gb = rows + pivg;
-        const double kv_res = (mask & 1) ? 0.0
+        const bool elastic_kv_vram = !krd.enabled && !(mask & 1) && !dev_pos && (init_slots < max_ctx) && (total < (44ull << 30));
+        const double kv_res = krd.enabled ? ((double)krd.vram_res_bytes / GB)
+                            : ((mask & 1) ? 0.0
                             : (dev_pos ? (dev_pos * per_pos / GB)
-                            : ((init_slots < max_ctx && tot < 30.0) ? kv_init_gb : full_kv_gb));
+                            : (elastic_kv_vram ? kv_init_gb : full_kv_gb)));
+        if (elastic_kv_vram && full_kv_gb > kv_init_gb) {
+            char bg[32];
+            snprintf(bg, sizeof bg, "%.2f", std::max(0.0, full_kv_gb - kv_init_gb));
+            hy4_setenv("HY4_KV_GROW_DELTA_GB", bg, 1);
+        } else {
+            hy4_setenv("HY4_KV_GROW_DELTA_GB", "0", 1);
+        }
         // Compact double-buffered d_scratch[0..1]: 2x96 MiB on 8 GB, 2x160 MiB on 10-12 GB, 2x256 MiB on 16 GB, 2x384 MiB on 24-48 GB!
         const double pf_res = (mask != 0 || tot >= 64.0) ? 0.0
                             : (tot >= 21.5 ? 0.82 : (tot >= 14.5 ? 0.56 : (tot >= 10.0 ? 0.34 : 0.22)));
@@ -589,6 +709,12 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     }
     fprintf(stderr, "[plan] ctx %d (init %d, kv=%s) chunk %d: buffers ~%.2f GB, KV+idx %.2f GB (128K full %.2f GB), dfly %.2f GB, floor %.2f GB, trunk %.2f GB%s on %.1f/%.1f GB -> host mask %d; reserve %s GiB\n",
             max_ctx, init_slots, kv_q8 ? "q8" : "fp16", chunk, work_gb, kv_init_gb, rows + pivg, dfly_gb, wddm_floor, trunk, host_embed ? " (embed in RAM)" : "", free_gb, tot, atoi(getenv("HY4_KV_HOST")), getenv("HY4_RESERVE_GB"));
+    if (krd.enabled) {
+        fprintf(stderr, "[plan] --kv-resident active (%s): %d VRAM cells (%.1f MiB VRAM) + %d full ctx pinned host (%.2f GiB RAM, pin cap %.1f GiB) -> saved %.2f GiB VRAM\n",
+                krd.reason, krd.resident_cells, krd.vram_res_bytes / 1048576.0, max_ctx,
+                krd.full_host_bytes / 1073741824.0, host_pin_cap / 1073741824.0,
+                (double)(krd.full_host_bytes > krd.vram_res_bytes ? (krd.full_host_bytes - krd.vram_res_bytes) : 0) / 1073741824.0);
+    }
     if (dev_pos) fprintf(stderr, "[plan] growable KV: up to %ld positions stay in VRAM, moves to pinned host memory if context exceeds that\n", dev_pos);
     return chunk;
 }
@@ -874,10 +1000,10 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
             const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.85 - vis_extra;
             const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.65 - vis_extra;
 #else
-            const double os_tot_res = std::max(3.5, 0.06 * lim_gb);
-            const double os_avail_res = std::max(2.2, 0.04 * lim_gb);
-            const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.65 - vis_extra;
-            const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.50 - vis_extra;
+            const double os_tot_res = std::max(5.5, 0.11 * lim_gb);
+            const double os_avail_res = std::max(4.5, 0.08 * lim_gb);
+            const double by_total = lim_gb - os_tot_res - need - engram_gb - 1.15 - vis_extra;
+            const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.85 - vis_extra;
 #endif
             ram_budget_gb = std::max(0.0, (avail_gb > 0.5) ? std::min(by_total, by_avail) : by_total);
         }
@@ -915,41 +1041,17 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         fprintf(stderr, "[load] host experts %.1f GB exceed safe RAM budget %.1f GB (avail %.1f / %.1f GiB); auto-enabling 4-tier CPU + SSD cold-expert streaming\n",
                 est_host_need / 1e9, ram_budget_gb, avail_gb, lim_gb);
     }
-    double dyn_frac = (ng == 1) ? 1.0 : 0.0;
-    if (ng == 1) {
-        if (getenv("HY4_VCACHE_FRAC")) {
-            dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
-        } else if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
-            const uint64_t overflow = all_al_bytes - ram_budget_bytes;
-            const double static_share = std::min(0.75, (double)overflow / (double)vram_budget);
-            dyn_frac = std::max(0.25, 1.0 - static_share);
-        } else if (cpu_mode && N > 0 && vram_budget >= (3ull << 30)) {
-            // #6614: Mixed-precision SQ packs (e.g. SQ-64: S6/S8 hot experts 3.7 MB vs avg 2.67 MB) waste ~25-39% VRAM when 100% uniform-slot vcache is used.
-            // Lowering the threshold from 12 GiB to 3 GiB enables tight static VRAM (65%, 0% padding) + compact adaptive vcache slabs (35%, sized to tier-2 max)
-            // on 16 GB discrete cards like RX 9070 XT (~6-8 GiB expert VRAM), adding ~25% more VRAM-resident experts and eliminating cold-start misses on rank 0..N.
-            const double avg_body_sz = (double)all_al_bytes / (double)N;
-            if ((double)max_body_sz > 1.20 * avg_body_sz) dyn_frac = 0.35;
-        }
-    }
-    dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
-    size_t static_budget = vram_budget;
-    int dyn_slots = 0;
-    size_t dyn_bytes = 0;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget >= 2 * max_body_sz && max_body_sz > 0) {
-        size_t want_dyn = (size_t)((double)vram_budget * dyn_frac);
-        dyn_slots = (int)(want_dyn / max_body_sz);
-        dyn_bytes = (size_t)dyn_slots * max_body_sz;
-        static_budget = vram_budget - dyn_bytes;
-    }
-    vcap[0] = static_budget;
+    std::vector<uint64_t> tot_vcap(ng, 0);
+    tot_vcap[0] = vram_budget;
     std::vector<bool> peer_p2p(g.peer_devs.size(), false);
+    size_t preserve = (size_t)1024 << 20;
 #if HY4_CUDA || HY4_HIP_PEERS
     const bool force_no_p2p = getenv("HY4_PEER_NO_P2P") && atoi(getenv("HY4_PEER_NO_P2P")) != 0;
     // Per-peer reserve covers exact moe_ws_bytes(Tc) + z_h/idx/w/zout + 41-layer CUDA Graph capture + driver context headroom
     const size_t chunk_ws = (size_t)std::max(g.planned_chunk, 1024) * 16ull * 1536ull * 6ull +
                             (size_t)std::max(g.planned_chunk, 1024) * 1536ull * 10ull + (512ull << 20);
     const char* reserve_mb = getenv("HY4_PEER_RESERVE_MB");
-    const size_t preserve = (reserve_mb && atoi(reserve_mb) > 0)
+    preserve = (reserve_mb && atoi(reserve_mb) > 0)
         ? ((size_t)atoi(reserve_mb) << 20)
         : std::max<size_t>((size_t)1024 << 20, chunk_ws);
     for (size_t p = 0; p < g.peer_devs.size(); ++p) {
@@ -957,8 +1059,8 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         HCK(hipSetDevice(pd));
         size_t pfr = 0, ptot = 0;
         HCK(hipMemGetInfo(&pfr, &ptot));
-        vcap[1 + p] = pfr > preserve ? (uint64_t)(pfr - preserve) : 0;
-        if (vcap[1 + p] == 0) {
+        tot_vcap[1 + p] = pfr > preserve ? (uint64_t)(pfr - preserve) : 0;
+        if (tot_vcap[1 + p] == 0) {
             fprintf(stderr, "[load] peer GPU%d free %.2f GiB <= required reserve %.2f GiB (chunk=%d); placing 0 experts on GPU%d\n",
                     pd, pfr / 1073741824.0, preserve / 1073741824.0, g.planned_chunk, pd);
         }
@@ -1006,20 +1108,84 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     if (g.vram_experts_gb_cap >= 0.0) {
         const uint64_t total_cap_b = (uint64_t)(g.vram_experts_gb_cap * 1073741824.0);
         uint64_t sum_vcap = 0;
-        for (size_t gi = 0; gi < ng; ++gi) sum_vcap += vcap[gi];
+        for (size_t gi = 0; gi < ng; ++gi) sum_vcap += tot_vcap[gi];
         if (sum_vcap > total_cap_b) {
             const double scale = sum_vcap > 0 ? ((double)total_cap_b / (double)sum_vcap) : 0.0;
             for (size_t gi = 0; gi < ng; ++gi) {
-                vcap[gi] = (uint64_t)((double)vcap[gi] * scale);
+                tot_vcap[gi] = (uint64_t)((double)tot_vcap[gi] * scale);
             }
             fprintf(stderr, "[load] --vram-experts-gb %.2f cap applied across %zu GPU(s):", g.vram_experts_gb_cap, ng);
             for (size_t gi = 0; gi < ng; ++gi) {
                 const int dev = gi == 0 ? g.primary_gpu : g.peer_devs[gi - 1];
-                fprintf(stderr, " GPU%d<=%.2fGiB", dev, vcap[gi] / 1073741824.0);
+                fprintf(stderr, " GPU%d<=%.2fGiB", dev, tot_vcap[gi] / 1073741824.0);
             }
             fprintf(stderr, "\n");
         }
+        vram_budget = (size_t)tot_vcap[0];
     }
+    uint64_t sum_vram_budget = 0;
+    for (size_t gi = 0; gi < ng; ++gi) sum_vram_budget += tot_vcap[gi];
+
+    // L4: Enable per-card adaptive VRAM expert cache on BOTH single-GPU AND multi-GPU whenever experts spill to host RAM!
+    // If all experts already fit 100% in static multi-GPU VRAM (all_al_bytes <= sum_vram_budget), keep dyn_frac=0 (zero padding waste).
+    double dyn_frac = 1.0;
+    if (getenv("HY4_VCACHE_FRAC")) {
+        dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
+    } else if (ng >= 2) {
+        if (!cpu_mode || all_al_bytes <= sum_vram_budget) {
+            dyn_frac = 0.0;  // 100% VRAM-resident across GPUs: no host misses to adaptively promote
+        } else {
+            const double avg_body_sz = N > 0 ? ((double)all_al_bytes / (double)N) : (double)max_body_sz;
+            if (all_al_bytes > ram_budget_bytes && sum_vram_budget > 0) {
+                const uint64_t overflow = all_al_bytes - ram_budget_bytes;
+                const double static_share = std::min(0.75, (double)overflow / (double)sum_vram_budget);
+                dyn_frac = std::max(0.25, 1.0 - static_share);
+            } else if ((double)max_body_sz > 1.20 * avg_body_sz) {
+                dyn_frac = 0.35;  // mixed-precision SQ pack: tight static hot core + 35% adaptive vcache per GPU
+            } else {
+                dyn_frac = 0.50;  // uniform pack: 50% static hot core + 50% adaptive vcache per GPU
+            }
+        }
+    } else if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
+        const uint64_t overflow = all_al_bytes - ram_budget_bytes;
+        const double static_share = std::min(0.75, (double)overflow / (double)vram_budget);
+        dyn_frac = std::max(0.25, 1.0 - static_share);
+    } else if (cpu_mode && N > 0 && vram_budget >= (3ull << 30)) {
+        // #6614: Mixed-precision SQ packs (e.g. SQ-64: S6/S8 hot experts 3.7 MB vs avg 2.67 MB) waste ~25-39% VRAM when 100% uniform-slot vcache is used.
+        // Lowering the threshold from 12 GiB to 3 GiB enables tight static VRAM (65%, 0% padding) + compact adaptive vcache slabs (35%, sized to tier-2 max)
+        // on 16 GB discrete cards like RX 9070 XT (~6-8 GiB expert VRAM), adding ~25% more VRAM-resident experts and eliminating cold-start misses on rank 0..N.
+        const double avg_body_sz = (double)all_al_bytes / (double)N;
+        if ((double)max_body_sz > 1.20 * avg_body_sz) dyn_frac = 0.35;
+    }
+    // L3: When elastic growing KV is active on a 4-32 GB single card, guarantee reclaimable dynamic vcache slabs cover
+    // at least the KV growth delta (up to 95% of vram_budget) so kv_grow_to() can smoothly shed slabs without OOM (#6693).
+    if (ng == 1 && cpu_mode && !uma_pool && vram_budget > 0 && !getenv("HY4_VCACHE_FRAC")) {
+        const double kv_delta_gb = getenv("HY4_KV_GROW_DELTA_GB") ? std::max(0.0, atof(getenv("HY4_KV_GROW_DELTA_GB"))) : 0.0;
+        if (kv_delta_gb > 0.05) {
+            // Reserve full elastic KV growth + single-layer kv_grow_to double-buffer + allocator headroom in evictable vcache.
+            // On tight <= 16 GB cards (e.g. RX 6700 XT 12 GB Q3_K_S at 128K), never lock non-evictable static VRAM experts
+            // ahead of 128K elastic KV headroom so kv_grow_to stays cleanly in VRAM (fixes >73K freeze).
+            const double need_evict_gb = kv_delta_gb + 1.0;
+            const double need_frac = std::min(1.0, (need_evict_gb * 1e9) / (double)vram_budget);
+            if (dyn_frac < need_frac) dyn_frac = need_frac;
+            if (vram_budget <= (6ull << 30)) dyn_frac = 1.0;
+        }
+    }
+    dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
+    std::vector<int> dyn_slots_gpu(ng, 0);
+    std::vector<size_t> dyn_bytes_gpu(ng, 0);
+    for (size_t gi = 0; gi < ng; ++gi) {
+        size_t s_bud = (size_t)tot_vcap[gi];
+        if (cpu_mode && dyn_frac > 0.01 && tot_vcap[gi] >= 2 * max_body_sz && max_body_sz > 0) {
+            const size_t want_dyn = (size_t)((double)tot_vcap[gi] * dyn_frac);
+            dyn_slots_gpu[gi] = (int)(want_dyn / max_body_sz);
+            dyn_bytes_gpu[gi] = (size_t)dyn_slots_gpu[gi] * max_body_sz;
+            s_bud = (size_t)tot_vcap[gi] - dyn_bytes_gpu[gi];
+        }
+        vcap[gi] = s_bud;
+    }
+    int dyn_slots = dyn_slots_gpu[0];
+    size_t dyn_bytes = dyn_bytes_gpu[0];
     // Compute optional --layer-split auto|K1,K2,... layer ownership across GPUs so each layer's experts stay contiguous
     // on one GPU (eliminating per-layer cross-EPYC-root synchronization barriers on non-NVLink / unequal multi-GPU rigs!).
     g.layer_split_counts.clear();
@@ -1140,15 +1306,24 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         }
     }
     uint64_t vb = vb_gpu[0];
-    // Size adaptive vcache slots to the largest remaining non-VRAM (tier != 0) expert so static S6/S8 hot experts do not bloat dynamic slot stride!
+    // Size adaptive vcache slots to the largest remaining non-VRAM (tier != 0 && tier != 4) expert so static S6/S8 hot experts do not bloat dynamic slot stride!
     size_t vcache_slot_sz = max_body_sz;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget > vb) {
+    if (cpu_mode && dyn_frac > 0.01) {
         size_t t2_max = 0;
         for (size_t i = 0; i < N; ++i)
-            if (tier[i] != 0) t2_max = std::max<size_t>(t2_max, (size_t)al(dir[i].body_bytes));
+            if (tier[i] != 0 && tier[i] != 4) t2_max = std::max<size_t>(t2_max, (size_t)al(dir[i].body_bytes));
         if (t2_max > 0 && t2_max < vcache_slot_sz) vcache_slot_sz = t2_max;
-        dyn_slots = vcache_slot_sz > 0 ? (int)((vram_budget - vb) / vcache_slot_sz) : 0;
-        dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
+        for (size_t gi = 0; gi < ng; ++gi) {
+            if (tot_vcap[gi] > vb_gpu[gi] && vcache_slot_sz > 0) {
+                dyn_slots_gpu[gi] = (int)((tot_vcap[gi] - vb_gpu[gi]) / vcache_slot_sz);
+                dyn_bytes_gpu[gi] = (size_t)dyn_slots_gpu[gi] * vcache_slot_sz;
+            } else {
+                dyn_slots_gpu[gi] = 0;
+                dyn_bytes_gpu[gi] = 0;
+            }
+        }
+        dyn_slots = dyn_slots_gpu[0];
+        dyn_bytes = dyn_bytes_gpu[0];
     }
     uint64_t n_v = nv_gpu[0], n_h = 0, n_cold = 0, cold_bytes = 0;
     for (size_t i = 0; i < N; ++i) {
@@ -1195,7 +1370,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     g.vcache_slot_bytes = vcache_slot_sz;
     {
         size_t vf_s = 0, vt_s = 0;
-        HCK(hipMemGetInfo(&vf_s, &vt_s));
+        gpu_mem_avail(vf_s, vt_s);
         // Finer 64 MiB slabs on <= 13.5 GiB cards so KV growth / Vision reclaims only 64 MiB at a time and zero VRAM is lost to slab rounding!
         const size_t slab_bytes = (vt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20) : (384ull << 20);
         g.vcache_slots_per_slab = vcache_slot_sz > 0 ? std::max(1, (int)(slab_bytes / vcache_slot_sz)) : 1;
@@ -1208,7 +1383,8 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         const size_t slab_b = (size_t)take * vcache_slot_sz;
         if (keep_res_bytes > 0) {
             size_t cur_fr = 0, cur_tot = 0;
-            if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= slab_b + keep_res_bytes) {
+            gpu_mem_avail(cur_fr, cur_tot);
+            if (cur_fr <= slab_b + keep_res_bytes) {
                 break;  // Never eat into reserved KV + workspace + VRAM safety headroom (#6693)
             }
         }
@@ -1231,6 +1407,29 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         g.peers[p].experts.assign(41 * 512, ExpertRef{0, 0, 0, 0, 4});
         HCK(hipSetDevice(g.peer_devs[p]));
         HCK(hipMalloc((void**)&g.peers[p].d_sec4, vb_gpu[1 + p] ? vb_gpu[1 + p] : 4096));
+        // L4: allocate per-card dynamic vcache slabs on peer GPU p (respecting peer reserve!)
+        g.peers[p].vcache_slabs.clear();
+        g.peers[p].vcache_slot_bytes = vcache_slot_sz;
+        const int want_pdyn = dyn_slots_gpu[1 + p];
+        if (want_pdyn > 0 && vcache_slot_sz > 0) {
+            size_t pf_s = 0, pt_s = 0;
+            HCK(hipMemGetInfo(&pf_s, &pt_s));
+            const size_t pslab_b = (pt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20) : (384ull << 20);
+            g.peers[p].vcache_slots_per_slab = std::max(1, (int)(pslab_b / vcache_slot_sz));
+            int p_act = 0;
+            while (p_act < want_pdyn) {
+                const int take = std::min(g.peers[p].vcache_slots_per_slab, want_pdyn - p_act);
+                const size_t sb = (size_t)take * vcache_slot_sz;
+                size_t cur_fr = 0, cur_tot = 0;
+                if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= sb + preserve) break;
+                uint8_t* sl = nullptr;
+                if (hipMalloc((void**)&sl, sb) != hipSuccess) { (void)hipGetLastError(); break; }
+                g.peers[p].vcache_slabs.push_back(sl);
+                p_act += take;
+            }
+            g.peers[p].vcache_nslots = p_act;
+            g.peers[p].vram_bytes += (uint64_t)p_act * vcache_slot_sz;
+        }
     }
     HCK(hipSetDevice(g.primary_gpu));
     uint8_t* hbase = nullptr;
@@ -1267,6 +1466,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         th.emplace_back([&]() {
             AlignedFile f;
             if (!f.open(path, false)) { failed = 1; return; }
+            f.set_drop_cache(true);
             void* stg = nullptr;
             HCK(hipSetDevice(g.primary_gpu));
             HCK(hipHostMalloc(&stg, 8u << 20, hipHostMallocDefault));
@@ -1319,6 +1519,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
             pr.dn_off = er.dn_off;
             pr.gu_code = er.gu_code;
             pr.dn_code = er.dn_code;
+            pr.up_code = er.up_code;
             pr.tier = 0;
             er.body_off = 0;
             continue;
@@ -1333,11 +1534,12 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
                 (unsigned long long)n_v, vb / 1e9, dyn_slots, dyn_bytes / 1e9, total_vram_arena / 1e9, (unsigned long long)n_h,
                 cpu_mode ? "RAM (CPU)" : "pinned host (GPU)", ram_gb_shown, (unsigned long long)n_cold, cold_bytes / 1e9, g.t_load_experts);
     } else {
-        uint64_t tot_vram_b = vb, tot_vram_n = n_v;
-        for (const auto& pr : g.peers) { tot_vram_b += pr.vram_bytes; tot_vram_n += pr.n_experts; }
+        uint64_t tot_vram_b = total_vram_arena, tot_vram_n = n_v + (uint64_t)dyn_slots;
+        for (const auto& pr : g.peers) { tot_vram_b += pr.vram_bytes; tot_vram_n += pr.n_experts + (uint64_t)pr.vcache_nslots; }
         const double ram_gb_shown = (double)(g.sec4_bytes > tot_vram_b + cold_bytes ? g.sec4_bytes - tot_vram_b - cold_bytes : 0) / 1e9;
-        fprintf(stderr, "[load] multi-GPU experts (%zu GPUs): total %llu in VRAM (%.2f GB: GPU%d=%llu/%.2fGB", ng, (unsigned long long)tot_vram_n, tot_vram_b / 1e9, g.primary_gpu, (unsigned long long)n_v, vb / 1e9);
-        for (const auto& pr : g.peers) fprintf(stderr, ", GPU%d=%llu/%.2fGB", pr.dev, (unsigned long long)pr.n_experts, pr.vram_bytes / 1e9);
+        fprintf(stderr, "[load] multi-GPU experts (%zu GPUs): total %llu in VRAM (%.2f GB: GPU%d=%llu+%ddyn/%.2fGB",
+                ng, (unsigned long long)tot_vram_n, tot_vram_b / 1e9, g.primary_gpu, (unsigned long long)n_v, dyn_slots, total_vram_arena / 1e9);
+        for (const auto& pr : g.peers) fprintf(stderr, ", GPU%d=%llu+%ddyn/%.2fGB", pr.dev, (unsigned long long)pr.n_experts, pr.vcache_nslots, pr.vram_bytes / 1e9);
         fprintf(stderr, "), %llu in RAM (%.2f GB), %llu on SSD (%.2f GB), %.1f s\n", (unsigned long long)n_h, ram_gb_shown, (unsigned long long)n_cold, cold_bytes / 1e9, g.t_load_experts);
     }
     return true;
@@ -1353,6 +1555,17 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     std::vector<uint8_t> tier(N, 1);
     std::vector<int> owner(N, -1);
     std::vector<uint64_t> off(N, 0);
+    uint64_t masked_skip_bytes = 0;
+    uint64_t masked_skip_cnt = 0;
+    if (g.expert_mask.active()) {
+        for (size_t i = 0; i < N; ++i) {
+            if (g.expert_mask.is_masked((int)(i / 512), (int)(i % 512))) {
+                tier[i] = 5;  // masked: skipped from VRAM, vcache, RAM, and SSD
+                masked_skip_bytes += al(ebytes(i));
+                ++masked_skip_cnt;
+            }
+        }
+    }
     const size_t ng = 1 + g.peer_devs.size();
     std::vector<uint64_t> vcap(ng, 0), vb_gpu(ng, 0), nv_gpu(ng, 0);
 
@@ -1373,10 +1586,10 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.85 - vis_extra;
             const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.65 - vis_extra;
 #else
-            const double os_tot_res = std::max(3.5, 0.06 * lim_gb);
-            const double os_avail_res = std::max(2.2, 0.04 * lim_gb);
-            const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.65 - vis_extra;
-            const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.50 - vis_extra;
+            const double os_tot_res = std::max(5.5, 0.11 * lim_gb);
+            const double os_avail_res = std::max(4.5, 0.08 * lim_gb);
+            const double by_total = lim_gb - os_tot_res - need - engram_gb - 1.15 - vis_extra;
+            const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.85 - vis_extra;
 #endif
             ram_budget_gb = std::max(0.0, (avail_gb > 0.5) ? std::min(by_total, by_avail) : by_total);
         }
@@ -1386,6 +1599,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     uint64_t all_al_bytes = 0;
     size_t max_body_sz = 0;
     for (size_t i = 0; i < N; ++i) {
+        if (tier[i] == 5) continue;
         const uint64_t sz = al(ebytes(i));
         all_al_bytes += sz;
         max_body_sz = std::max<size_t>(max_body_sz, (size_t)sz);
@@ -1408,41 +1622,22 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
                 est_host_need / 1e9, ram_budget_gb);
     }
 
-    double dyn_frac = (ng == 1) ? 1.0 : 0.0;
-    if (ng == 1) {
-        if (getenv("HY4_VCACHE_FRAC")) {
-            dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
-        } else if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
-            const uint64_t overflow = all_al_bytes - ram_budget_bytes;
-            const double static_share = std::min(0.75, (double)overflow / (double)vram_budget);
-            dyn_frac = std::max(0.25, 1.0 - static_share);
-        }
-    }
-    dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
-    size_t static_budget = vram_budget;
-    int dyn_slots = 0;
-    size_t dyn_bytes = 0;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget >= 2 * max_body_sz && max_body_sz > 0) {
-        const size_t want_dyn = (size_t)((double)vram_budget * dyn_frac);
-        dyn_slots = (int)(want_dyn / max_body_sz);
-        dyn_bytes = (size_t)dyn_slots * max_body_sz;
-        static_budget = vram_budget - dyn_bytes;
-    }
-    vcap[0] = static_budget;
-
+    std::vector<uint64_t> tot_vcap(ng, 0);
+    tot_vcap[0] = vram_budget;
     std::vector<bool> peer_p2p(g.peer_devs.size(), false);
+    size_t preserve = (size_t)1024 << 20;
 #if HY4_CUDA || HY4_HIP_PEERS
     const bool force_no_p2p = getenv("HY4_PEER_NO_P2P") && atoi(getenv("HY4_PEER_NO_P2P")) != 0;
     const size_t chunk_ws = (size_t)std::max(g.planned_chunk, 1024) * 16ull * 1536ull * 6ull +
                             (size_t)std::max(g.planned_chunk, 1024) * 1536ull * 10ull + (512ull << 20);
     const char* reserve_mb = getenv("HY4_PEER_RESERVE_MB");
-    const size_t preserve = (reserve_mb && atoi(reserve_mb) > 0) ? ((size_t)atoi(reserve_mb) << 20) : std::max<size_t>((size_t)1024 << 20, chunk_ws);
+    preserve = (reserve_mb && atoi(reserve_mb) > 0) ? ((size_t)atoi(reserve_mb) << 20) : std::max<size_t>((size_t)1024 << 20, chunk_ws);
     for (size_t p = 0; p < g.peer_devs.size(); ++p) {
         const int pd = g.peer_devs[p];
         HCK(hipSetDevice(pd));
         size_t pfr = 0, ptot = 0;
         HCK(hipMemGetInfo(&pfr, &ptot));
-        vcap[1 + p] = pfr > preserve ? (uint64_t)(pfr - preserve) : 0;
+        tot_vcap[1 + p] = pfr > preserve ? (uint64_t)(pfr - preserve) : 0;
         int can01 = 0, can10 = 0;
         if (!force_no_p2p &&
             hipDeviceCanAccessPeer(&can01, g.primary_gpu, pd) == hipSuccess && can01 &&
@@ -1464,19 +1659,90 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     if (g.vram_experts_gb_cap >= 0.0) {
         const uint64_t total_cap_b = (uint64_t)(g.vram_experts_gb_cap * 1073741824.0);
         uint64_t sum_vcap = 0;
-        for (size_t gi = 0; gi < ng; ++gi) sum_vcap += vcap[gi];
+        for (size_t gi = 0; gi < ng; ++gi) sum_vcap += tot_vcap[gi];
         if (sum_vcap > total_cap_b && sum_vcap > 0) {
             const double scale = (double)total_cap_b / (double)sum_vcap;
-            for (size_t gi = 0; gi < ng; ++gi) vcap[gi] = (uint64_t)((double)vcap[gi] * scale);
+            for (size_t gi = 0; gi < ng; ++gi) tot_vcap[gi] = (uint64_t)((double)tot_vcap[gi] * scale);
+        }
+        vram_budget = (size_t)tot_vcap[0];
+    }
+    uint64_t sum_vram_budget = 0;
+    for (size_t gi = 0; gi < ng; ++gi) sum_vram_budget += tot_vcap[gi];
+
+    // L4: Enable per-card adaptive VRAM expert cache on BOTH single-GPU AND multi-GPU for GGUF models too!
+    // Note: Unlike hotness-ranked .strata packs, GGUF files store experts in unsorted e=0..511 order;
+    // silicon A/B on R9700 proved locking 65% static VRAM (dyn_frac=0.35) regressed unsorted GGUF TG by -22%
+    // by shrinking adaptive vcache from ~5,200 to ~1,969 slots, so partial-VRAM single-GPU GGUF keeps dyn_frac=1.0
+    // (100% adaptive vcache) unless SSD overflow requires pinning cold experts or the whole model fits in VRAM.
+    double dyn_frac = 1.0;
+    g.gguf_slot_guard_active = false;
+    if (getenv("HY4_VCACHE_FRAC")) {
+        dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
+    } else if (ng >= 2) {
+        if (!cpu_mode || all_al_bytes <= sum_vram_budget) {
+            dyn_frac = 0.0;
+        } else if (all_al_bytes > ram_budget_bytes && sum_vram_budget > 0) {
+            const uint64_t overflow = all_al_bytes - ram_budget_bytes;
+            const double static_share = std::min(0.75, (double)overflow / (double)sum_vram_budget);
+            dyn_frac = std::max(0.25, 1.0 - static_share);
+        } else {
+            dyn_frac = 0.50;
+        }
+    } else if (!cpu_mode || all_al_bytes <= vram_budget) {
+        dyn_frac = 0.0;
+    } else if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
+        const uint64_t overflow = all_al_bytes - ram_budget_bytes;
+        const double static_share = std::min(0.75, (double)overflow / (double)vram_budget);
+        dyn_frac = std::max(0.25, 1.0 - static_share);
+    }
+    if (ng == 1 && cpu_mode && !uma_pool && vram_budget > 0 && !getenv("HY4_VCACHE_FRAC")) {
+        const double kv_delta_gb = getenv("HY4_KV_GROW_DELTA_GB") ? std::max(0.0, atof(getenv("HY4_KV_GROW_DELTA_GB"))) : 0.0;
+        if (kv_delta_gb > 0.05) {
+            // Reserve full elastic KV growth + single-layer kv_grow_to double-buffer + allocator headroom in evictable vcache.
+            // On tight <= 16 GB cards (e.g. RX 6700 XT 12 GB Q3_K_S at 128K), never lock non-evictable static VRAM experts
+            // ahead of 128K elastic KV headroom so kv_grow_to stays cleanly in VRAM (fixes >73K freeze).
+            const double need_evict_gb = kv_delta_gb + 1.0;
+            const double need_frac = std::min(1.0, (need_evict_gb * 1e9) / (double)vram_budget);
+            if (dyn_frac < need_frac) dyn_frac = need_frac;
+            if (vram_budget <= (6ull << 30)) dyn_frac = 1.0;
         }
     }
+    dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
+    std::vector<int> dyn_slots_gpu(ng, 0);
+    std::vector<size_t> dyn_bytes_gpu(ng, 0);
+    for (size_t gi = 0; gi < ng; ++gi) {
+        size_t s_bud = (size_t)tot_vcap[gi];
+        if (cpu_mode && dyn_frac > 0.01 && tot_vcap[gi] >= 2 * max_body_sz && max_body_sz > 0) {
+            const size_t want_dyn = (size_t)((double)tot_vcap[gi] * dyn_frac);
+            dyn_slots_gpu[gi] = (int)(want_dyn / max_body_sz);
+            dyn_bytes_gpu[gi] = (size_t)dyn_slots_gpu[gi] * max_body_sz;
+            s_bud = (size_t)tot_vcap[gi] - dyn_bytes_gpu[gi];
+        }
+        vcap[gi] = s_bud;
+    }
+    int dyn_slots = dyn_slots_gpu[0];
+    size_t dyn_bytes = dyn_bytes_gpu[0];
 
     uint64_t hb = 0;
     const size_t n_moe = N / 512;
-    for (size_t e = 0; e < 512; ++e) {
+    // A13: Build per-layer hot-to-cold expert ordering from STRP profile (or router weight/bias prior) instead of raw e=0..511!
+    std::vector<std::vector<int>> rank_order(n_moe, std::vector<int>(512));
+    for (size_t L = 0; L < n_moe; ++L) {
+        for (int e = 0; e < 512; ++e) rank_order[L][(size_t)e] = e;
+        if (g.expert_rank.size() == N) {
+            std::stable_sort(rank_order[L].begin(), rank_order[L].end(), [&](int a, int b) {
+                const int ra = g.expert_rank[L * 512 + (size_t)a];
+                const int rb = g.expert_rank[L * 512 + (size_t)b];
+                return ra != rb ? (ra < rb) : (a < b);
+            });
+        }
+    }
+    for (size_t r = 0; r < 512; ++r) {
         bool any_placed = false;
         for (size_t L = 0; L < n_moe; ++L) {
+            const size_t e = (size_t)rank_order[L][r];
             const size_t i = L * 512 + e;
+            if (tier[i] == 5) continue;
             const uint64_t sz = al(ebytes(i));
             int best_g = -1;
             double best_frac = -1.0;
@@ -1499,10 +1765,24 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     }
 
     uint64_t vb = vb_gpu[0];
+    // Size adaptive vcache slots to the largest remaining non-VRAM expert so static large experts do not bloat dynamic slot stride.
     size_t vcache_slot_sz = max_body_sz;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget > vb && vcache_slot_sz > 0) {
-        dyn_slots = (int)((vram_budget - vb) / vcache_slot_sz);
-        dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
+    if (cpu_mode && dyn_frac > 0.01 && vcache_slot_sz > 0) {
+        size_t t2_max = 0;
+        for (size_t i = 0; i < N; ++i)
+            if (tier[i] != 0 && tier[i] != 4 && tier[i] != 5) t2_max = std::max<size_t>(t2_max, (size_t)al(ebytes(i)));
+        if (t2_max > 0 && t2_max < vcache_slot_sz) vcache_slot_sz = t2_max;
+        for (size_t gi = 0; gi < ng; ++gi) {
+            if (tot_vcap[gi] > vb_gpu[gi]) {
+                dyn_slots_gpu[gi] = (int)((tot_vcap[gi] - vb_gpu[gi]) / vcache_slot_sz);
+                dyn_bytes_gpu[gi] = (size_t)dyn_slots_gpu[gi] * vcache_slot_sz;
+            } else {
+                dyn_slots_gpu[gi] = 0;
+                dyn_bytes_gpu[gi] = 0;
+            }
+        }
+        dyn_slots = dyn_slots_gpu[0];
+        dyn_bytes = dyn_bytes_gpu[0];
     }
     uint64_t n_v = nv_gpu[0], n_h = 0, n_cold = 0, cold_bytes = 0;
     for (size_t i = 0; i < N; ++i) {
@@ -1516,8 +1796,10 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         if (host_total > host_room_bytes) {
             uint64_t used2 = 0;
             bool cold = false;
-            for (size_t e = 0; e < 512; ++e)
+            // A13: Place hottest-ranked experts in RAM (tier 2) and spill coldest-ranked tail to SSD (tier 3)!
+            for (size_t r = 0; r < 512; ++r)
                 for (size_t L = 0; L < n_moe; ++L) {
+                    const size_t e = (size_t)rank_order[L][r];
                     const size_t i = L * 512 + e;
                     if (tier[i] != 2) continue;
                     const uint64_t sz = al(ebytes(i));
@@ -1525,8 +1807,10 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
                     if (cold) { tier[i] = 3; ++n_cold; cold_bytes += sz; --n_h; }
                     else used2 += sz;
                 }
-            fprintf(stderr, "[load] GGUF RAM budget %.1f GB (%.1f GB wanted): %llu experts (%.2f GB) stay on SSD\n",
-                    ram_budget_gb, host_total / 1e9, (unsigned long long)n_cold, cold_bytes / 1e9);
+            fprintf(stderr, "[load] GGUF RAM budget %.1f GB (%.1f GB wanted, %s-ranked): %llu experts (%.2f GB) stay on SSD\n",
+                    ram_budget_gb, host_total / 1e9,
+                    g.expert_profile_loaded ? "strp-profile" : (g.expert_rank_by_profile ? "router-prior" : "index"),
+                    (unsigned long long)n_cold, cold_bytes / 1e9);
         }
     }
 
@@ -1560,7 +1844,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     g.vcache_slot_bytes = vcache_slot_sz;
     {
         size_t vf_s = 0, vt_s = 0;
-        HCK(hipMemGetInfo(&vf_s, &vt_s));
+        gpu_mem_avail(vf_s, vt_s);
         const size_t slab_bytes = (vt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20) : (384ull << 20);
         g.vcache_slots_per_slab = vcache_slot_sz > 0 ? std::max(1, (int)(slab_bytes / vcache_slot_sz)) : 1;
     }
@@ -1572,7 +1856,8 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         const size_t slab_b = (size_t)take * vcache_slot_sz;
         if (keep_res_bytes > 0) {
             size_t cur_fr = 0, cur_tot = 0;
-            if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= slab_b + keep_res_bytes) break;
+            gpu_mem_avail(cur_fr, cur_tot);
+            if (cur_fr <= slab_b + keep_res_bytes) break;
         }
         uint8_t* slab = nullptr;
         if (hipMalloc((void**)&slab, slab_b) != hipSuccess) {
@@ -1627,8 +1912,10 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             if (cur_ram_b > safe_commit) {
                 uint64_t used2 = 0;
                 uint64_t demoted = 0;
-                for (size_t e = 0; e < 512; ++e) {
+                // A13: Demote coldest-ranked experts to SSD first under Windows commit guard!
+                for (size_t r = 0; r < 512; ++r) {
                     for (size_t L = 0; L < n_moe; ++L) {
+                        const size_t e = (size_t)rank_order[L][r];
                         const size_t i = L * 512 + e;
                         if (tier[i] != 2) continue;
                         const uint64_t sz = al(ebytes(i));
@@ -1662,6 +1949,28 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         g.peers[p].experts.assign(N, ExpertRef{0, 0, 0, 0, 4});
         HCK(hipSetDevice(g.peer_devs[p]));
         HCK(hipMalloc((void**)&g.peers[p].d_sec4, vb_gpu[1 + p] ? vb_gpu[1 + p] : 4096));
+        g.peers[p].vcache_slabs.clear();
+        g.peers[p].vcache_slot_bytes = vcache_slot_sz;
+        const int want_pdyn = dyn_slots_gpu[1 + p];
+        if (want_pdyn > 0 && vcache_slot_sz > 0) {
+            size_t pf_s = 0, pt_s = 0;
+            HCK(hipMemGetInfo(&pf_s, &pt_s));
+            const size_t pslab_b = (pt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20) : (384ull << 20);
+            g.peers[p].vcache_slots_per_slab = std::max(1, (int)(pslab_b / vcache_slot_sz));
+            int p_act = 0;
+            while (p_act < want_pdyn) {
+                const int take = std::min(g.peers[p].vcache_slots_per_slab, want_pdyn - p_act);
+                const size_t sb = (size_t)take * vcache_slot_sz;
+                size_t cur_fr = 0, cur_tot = 0;
+                if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= sb + preserve) break;
+                uint8_t* sl = nullptr;
+                if (hipMalloc((void**)&sl, sb) != hipSuccess) { (void)hipGetLastError(); break; }
+                g.peers[p].vcache_slabs.push_back(sl);
+                p_act += take;
+            }
+            g.peers[p].vcache_nslots = p_act;
+            g.peers[p].vram_bytes += (uint64_t)p_act * vcache_slot_sz;
+        }
     }
     HCK(hipSetDevice(g.primary_gpu));
 
@@ -1697,6 +2006,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         th.emplace_back([&]() {
             AlignedFile f;
             if (!f.open(path, false)) { failed = 1; return; }
+            f.set_drop_cache(true);
             void* stg = nullptr;
             HCK(hipSetDevice(g.primary_gpu));
             HCK(hipHostMalloc(&stg, std::max<size_t>(8u << 20, max_body_sz), hipHostMallocDefault));
@@ -1708,7 +2018,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             for (;;) {
                 const size_t i = next.fetch_add(1);
                 if (i >= N || failed.load()) break;
-                if (tier[i] == 2 || tier[i] == 3) continue;
+                if (tier[i] == 2 || tier[i] == 3 || tier[i] == 5) continue;
                 const GgufExpertLoc& loc = locs[i];
                 const size_t n = (size_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes;
                 uint8_t* dst_buf = (tier[i] == 1) ? (hbase + off[i]) : (uint8_t*)stg;
@@ -1747,9 +2057,11 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         er.dn_off = loc.gate_bytes + loc.up_bytes;
         er.gu_code = loc.gu_code;
         er.dn_code = loc.dn_code;
+        er.up_code = loc.up_code;
         er.tier = tier[i];
         if (tier[i] == 2) { g.cpu_mask[i / 512][i % 512] = true; continue; }
         if (tier[i] == 3) { g.cold_mask[i / 512][i % 512] = true; continue; }
+        if (tier[i] == 5) { er.body_off = 0; continue; }
         if (tier[i] == 4) {
             const int p = owner[i] - 1;
             ExpertRef& pr = g.peers[p].experts[i];
@@ -1757,6 +2069,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             pr.dn_off = er.dn_off;
             pr.gu_code = er.gu_code;
             pr.dn_code = er.dn_code;
+            pr.up_code = er.up_code;
             pr.tier = 0;
             er.body_off = 0;
             continue;
@@ -1765,12 +2078,63 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         er.body_off = (uint64_t)(uintptr_t)dst - (uint64_t)(uintptr_t)g.d_sec4;
     }
     g.t_load_experts = now_s() - t0;
-    const double ram_gb_shown = cpu_mode ? (double)(g.sec4_bytes > vb + cold_bytes ? g.sec4_bytes - vb - cold_bytes : 0) / 1e9 : hb / 1e9;
+    const uint64_t active_bytes = all_al_bytes;
+    const double ram_gb_shown = cpu_mode ? (double)(active_bytes > vb + cold_bytes ? active_bytes - vb - cold_bytes : 0) / 1e9 : hb / 1e9;
+    if (masked_skip_cnt > 0) {
+        fprintf(stderr, "[expert-mask] active=%llu masked=%llu (%.1f%%), skipped %.2f GB from VRAM/RAM/SSD\n",
+                (unsigned long long)(N - masked_skip_cnt), (unsigned long long)masked_skip_cnt,
+                100.0 * (double)masked_skip_cnt / (double)std::max<size_t>(1, N), masked_skip_bytes / 1e9);
+    }
     fprintf(stderr, "[load] GGUF experts 4-tier: %llu static VRAM (%.2f GB) + %d vcache slots (%.2f GB), %llu in %s (%.2f GB), %llu on SSD (%.2f GB), %.1f s\n",
             (unsigned long long)n_v, vb / 1e9, dyn_slots, dyn_bytes / 1e9, (unsigned long long)n_h,
             cpu_mode ? "RAM (CPU)" : "pinned host (GPU)", ram_gb_shown, (unsigned long long)n_cold, cold_bytes / 1e9, g.t_load_experts);
     return true;
 }
+
+#if !HY4_CUDA
+// NonCoherent GTT read-only weight allocation for AMD UMA / Strix Halo (bypasses coherent cache snooping -> 1.15-1.35x UMA BW).
+// Set STRATA_UMA_COHERENT=1 to force legacy coherent GTT; zero edits to shared strata/hip_uma_guard.hpp.
+inline bool hip_uma_alloc_ro_weights(GpuModel& g, uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_gtt) {
+    const bool force_coherent = getenv("STRATA_UMA_COHERENT") && atoi(getenv("STRATA_UMA_COHERENT")) != 0;
+    if (!force_gtt) {
+        strata::hip_uma::GpuBuffer b;
+        if (strata::hip_uma::alloc_gpu_buffer(b, (size_t)sz_al, gpu_is_uma(), false) == hipSuccess) {
+            if (!b.host_ptr || force_coherent) {
+                *d_out = b.dev_ptr;
+                if (h_out) *h_out = b.host_ptr;
+                return true;
+            }
+            (void)hipHostFree(b.host_ptr);
+            force_gtt = true;
+        } else {
+            (void)hipGetLastError();
+            force_gtt = true;
+        }
+    }
+#ifdef hipHostMallocNonCoherent
+    if (force_gtt && !force_coherent) {
+        void* hp = nullptr;
+        if (hipHostMalloc(&hp, (size_t)sz_al, hipHostMallocMapped | hipHostMallocNonCoherent) == hipSuccess && hp) {
+            void* dp = nullptr;
+            if (hipHostGetDevicePointer(&dp, hp, 0) == hipSuccess && dp) {
+                strata::hip_uma::advise_no_thp_linux(hp, (size_t)sz_al);
+                *d_out = static_cast<uint8_t*>(dp);
+                if (h_out) *h_out = static_cast<uint8_t*>(hp);
+                g.uma_noncoherent_used = true;
+                return true;
+            }
+            (void)hipHostFree(hp);
+        }
+        (void)hipGetLastError();
+    }
+#endif
+    strata::hip_uma::GpuBuffer b;
+    if (strata::hip_uma::alloc_gpu_buffer(b, (size_t)sz_al, gpu_is_uma(), true) != hipSuccess) return false;
+    *d_out = b.dev_ptr;
+    if (h_out) *h_out = b.host_ptr;
+    return true;
+}
+#endif
 
 inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_experts) {
     std::string err;
@@ -1803,6 +2167,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
     fprintf(stderr, "[load] GGUF manifest %.2f s: %zu trunk views (%.2f GB), %zu experts (%.2f GB)%s\n",
             now_s() - t0, g.man.T.size(), g.trunk_bytes / 1e9, g.gguf_expert_locs.size(), g.sec4_bytes / 1e9,
             g.has_mtp ? ", blk.42 MTP present" : "");
+    g.trunk_q8_active = (n_q8_comp > 0);
     if (n_q8_comp > 0) {
         fprintf(stderr, "[load] GGUF tight-VRAM BF16->Q8_0 trunk compression: %zu projections %.2f -> %.2f GiB (saved %.2f GiB VRAM; lm_head/router/hc/sinks/indexer untouched)\n",
                 n_q8_comp, q8_src_b / 1073741824.0, q8_dst_b / 1073741824.0, (q8_src_b - q8_dst_b) / 1073741824.0);
@@ -1811,12 +2176,8 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
     const bool uma_mapped = gpu_is_uma() && getenv("HY4_UMA_MAPPED") && atoi(getenv("HY4_UMA_MAPPED")) != 0;
     const uint64_t trunk_al = (g.trunk_bytes + 4095ull) & ~4095ull;
 #if !HY4_CUDA
-    auto hip_uma_alloc_or_malloc = [](uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_uma) -> bool {
-        strata::hip_uma::GpuBuffer b;
-        if (strata::hip_uma::alloc_gpu_buffer(b, (size_t)sz_al, gpu_is_uma(), force_uma) != hipSuccess) return false;
-        *d_out = b.dev_ptr;
-        if (h_out) *h_out = b.host_ptr;
-        return true;
+    auto hip_uma_alloc_or_malloc = [&](uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_uma) -> bool {
+        return hip_uma_alloc_ro_weights(g, d_out, h_out, sz_al, force_uma);
     };
 #endif
 
@@ -1829,6 +2190,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
         for (const auto& cp : copies) max_b = std::max<size_t>(max_b, (size_t)std::max(cp.src_bytes, cp.dst_bytes));
         std::vector<uint8_t> raw(max_b);
         std::vector<float> ftmp;
+        std::vector<float> mask_bias_tmp;
         std::vector<uint8_t> qtmp;
         for (const auto& cp : copies) {
             if (skip_embed && cp.runner_name == "model.embed_tokens.weight") continue;
@@ -1867,9 +2229,27 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                 }
                 src_p = qtmp.data();
             }
+            if (g.expert_mask.active() && cp.dst_bytes == 512u * 4u) {
+                static const std::string kBiasSuffix = ".mlp.gate.e_score_correction_bias";
+                static const std::string kLayerPrefix = "model.layers.";
+                if (cp.runner_name.size() > kLayerPrefix.size() + kBiasSuffix.size() &&
+                    cp.runner_name.compare(0, kLayerPrefix.size(), kLayerPrefix) == 0 &&
+                    cp.runner_name.compare(cp.runner_name.size() - kBiasSuffix.size(), kBiasSuffix.size(), kBiasSuffix) == 0) {
+                    const int il = atoi(cp.runner_name.c_str() + kLayerPrefix.size());
+                    if (il >= 1 && il <= g.expert_mask.n_layers()) {
+                        mask_bias_tmp.resize(512);
+                        g.expert_mask.build_masked_bias_row(il - 1, reinterpret_cast<const float*>(src_p), mask_bias_tmp.data(), 512);
+                        src_p = reinterpret_cast<const uint8_t*>(mask_bias_tmp.data());
+                    }
+                }
+            }
             const uint64_t doff = (skip_embed && cp.dev_off >= shift_after_embed) ? (cp.dev_off - shift_after_embed) : cp.dev_off;
             if (is_host_ptr) std::memcpy(dst + doff, src_p, (size_t)cp.dst_bytes);
             else HCK(hipMemcpy(dst + doff, src_p, (size_t)cp.dst_bytes, hipMemcpyHostToDevice));
+        }
+        if (is_host_ptr && g.uma_noncoherent_used) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            HCK(hipDeviceSynchronize());
         }
         secs_out = now_s() - tu0;
         return true;
@@ -1939,17 +2319,122 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
         }
     }
 
-    // Initialize expert table
+    // Initialize expert table + A13 routing-frequency profile / router-prior ranking
     const size_t N = g.gguf_expert_locs.size();
+    const size_t n_moe = N / 512;
     g.experts.assign(N, ExpertRef{0, 0, 0, 0, 0});
     g.expert_rank.assign(N, 0);
+    g.expert_heat.assign(N, 1.0f / 512.0f);
+    g.expert_profile_loaded = false;
+    g.expert_rank_by_profile = false;
     auto al = [](uint64_t x) { return (x + 4095ull) & ~4095ull; };
     uint64_t cur_off = 0;
     for (size_t i = 0; i < N; ++i) {
         const GgufExpertLoc& loc = g.gguf_expert_locs[i];
-        g.experts[i] = ExpertRef{cur_off, loc.gate_bytes + loc.up_bytes, loc.gu_code, loc.dn_code, 0};
+        const bool masked = g.expert_mask.active() && g.expert_mask.is_masked((int)(i / 512), (int)(i % 512));
+        g.experts[i] = ExpertRef{masked ? 0ull : cur_off, loc.gate_bytes + loc.up_bytes, loc.gu_code, loc.dn_code, masked ? (uint8_t)5 : (uint8_t)0, loc.up_code};
         g.expert_rank[i] = (int)(i % 512);
-        cur_off += al((uint64_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes);
+        if (!masked) cur_off += al((uint64_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes);
+    }
+    if (n_moe > 0 && N == n_moe * 512) {
+        std::vector<std::string> prof_cands;
+        if (!g.expert_profile_path.empty()) prof_cands.push_back(g.expert_profile_path);
+        if (const char* ep_env = getenv("STRATA_EXPERT_PROFILE"); ep_env && ep_env[0]) prof_cands.push_back(ep_env);
+        {
+            prof_cands.push_back(path + ".profile");
+            prof_cands.push_back(path + ".strp");
+            const size_t dot = path.rfind('.');
+            if (dot != std::string::npos) {
+                prof_cands.push_back(path.substr(0, dot) + ".profile");
+                prof_cands.push_back(path.substr(0, dot) + ".strp");
+            }
+            const size_t sl = path.find_last_of("/\\");
+            const std::string dir = (sl == std::string::npos) ? std::string(".") : path.substr(0, sl);
+            prof_cands.push_back(dir + "/hy41_expert_profile.strp");
+            prof_cands.push_back(dir + "/expert_profile.strp");
+        }
+        for (const std::string& pc : prof_cands) {
+            std::error_code ec;
+            if (!std::filesystem::exists(pc, ec)) continue;
+            strata::hy4_flash::ZipfExpertProfile zp;
+            std::string perr;
+            if (strata::hy4_flash::read_strp_profile(pc, (int32_t)n_moe, 512, zp, perr) && zp.valid()) {
+                g.expert_heat = zp.p_hit;
+                for (size_t L = 0; L < n_moe; ++L) {
+                    std::vector<int> ord(512);
+                    for (int e = 0; e < 512; ++e) ord[(size_t)e] = e;
+                    std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                        return g.expert_heat[L * 512 + (size_t)a] > g.expert_heat[L * 512 + (size_t)b];
+                    });
+                    for (int r = 0; r < 512; ++r) g.expert_rank[L * 512 + (size_t)ord[(size_t)r]] = r;
+                }
+                g.expert_profile_loaded = true;
+                g.expert_rank_by_profile = true;
+                fprintf(stderr, "[profile] loaded STRP v%u routing profile %s (%zu ranked pairs)\n",
+                        zp.version, pc.c_str(), zp.ranked.size());
+                break;
+            } else if (!g.expert_profile_path.empty() && pc == g.expert_profile_path) {
+                fprintf(stderr, "[profile] warning: failed loading %s (%s)\n", pc.c_str(), perr.c_str());
+            }
+        }
+        // Zero-env A13 fallback when no .strp file exists: rank experts by real Hy4.1 router propensity
+        // (e_score_correction_bias + normalized router row L2 norm from already-loaded trunk) instead of raw index 0..511!
+        if (!g.expert_profile_loaded && g.d_trunk != nullptr) {
+            std::vector<float> rb(512), rw;
+            bool any_scored = false;
+            for (size_t L = 0; L < n_moe; ++L) {
+                const std::string pfx = "model.layers." + std::to_string(L + 1) + ".mlp.gate.";
+                auto it_b = g.man.T.find(pfx + "e_score_correction_bias");
+                auto it_w = g.man.T.find(pfx + "weight");
+                if (it_b == g.man.T.end() && it_w == g.man.T.end()) continue;
+                std::vector<float> sc(512, 0.0f);
+                if (it_b != g.man.T.end() && it_b->second.bytes >= 512u * 4u) {
+                    if (hipMemcpy(rb.data(), g.d_trunk + it_b->second.off, 512u * 4u, hipMemcpyDeviceToHost) == hipSuccess) {
+                        for (int e = 0; e < 512; ++e) sc[(size_t)e] += std::isfinite(rb[(size_t)e]) ? rb[(size_t)e] : 0.0f;
+                        any_scored = true;
+                    } else { (void)hipGetLastError(); }
+                }
+                if (it_w != g.man.T.end() && it_w->second.fmt == F_F32 && it_w->second.rows() == 512 && it_w->second.cols() > 0) {
+                    const size_t K = (size_t)it_w->second.cols();
+                    rw.resize(512u * K);
+                    if (hipMemcpy(rw.data(), g.d_trunk + it_w->second.off, 512u * K * 4u, hipMemcpyDeviceToHost) == hipSuccess) {
+                        std::vector<float> norms(512, 0.0f);
+                        double mean_n = 0.0;
+                        for (int e = 0; e < 512; ++e) {
+                            double ss = 0.0;
+                            const float* rowp = rw.data() + (size_t)e * K;
+                            for (size_t k = 0; k < K; ++k) ss += (double)rowp[k] * (double)rowp[k];
+                            norms[(size_t)e] = (float)std::sqrt(ss);
+                            mean_n += norms[(size_t)e];
+                        }
+                        mean_n /= 512.0;
+                        const float inv_n = mean_n > 1e-6 ? (float)(1.0 / mean_n) : 0.0f;
+                        for (int e = 0; e < 512; ++e) sc[(size_t)e] += 0.25f * (norms[(size_t)e] * inv_n - 1.0f);
+                        any_scored = true;
+                    } else { (void)hipGetLastError(); }
+                }
+                std::vector<int> ord(512);
+                for (int e = 0; e < 512; ++e) ord[(size_t)e] = e;
+                std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                    return sc[(size_t)a] != sc[(size_t)b] ? (sc[(size_t)a] > sc[(size_t)b]) : (a < b);
+                });
+                double z = 0.0;
+                for (int r = 0; r < 512; ++r) {
+                    const int e = ord[(size_t)r];
+                    g.expert_rank[L * 512 + (size_t)e] = r;
+                    const float w = (float)std::pow((double)(r + 1), -0.95);
+                    g.expert_heat[L * 512 + (size_t)e] = w;
+                    z += w;
+                }
+                if (z > 0.0) {
+                    for (int e = 0; e < 512; ++e) g.expert_heat[L * 512 + (size_t)e] = (float)(g.expert_heat[L * 512 + (size_t)e] / z);
+                }
+            }
+            if (any_scored) {
+                g.expert_rank_by_profile = true;
+                fprintf(stderr, "[profile] derived router-propensity prior across %zu MoE layers (pass --expert-profile <strp> for corpus-calibrated ranking)\n", n_moe);
+            }
+        }
     }
 
     if (with_experts) {
@@ -1965,7 +2450,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
             budget = std::min(budget, g.vram_experts_gb_cap * 1073741824.0);
         if (g.h_trunk_mapped != nullptr) budget = 0.0;
 
-        const uint64_t sec4_al = (g.sec4_bytes + 4095ull) & ~4095ull;
+        const uint64_t sec4_al = g.expert_mask.active() ? std::max<uint64_t>(4096ull, cur_off) : ((g.sec4_bytes + 4095ull) & ~4095ull);
         bool loaded_full = false;
         if (g.peer_devs.empty() && budget >= (double)sec4_al) {
             struct Sec4Chunk {
@@ -2025,6 +2510,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                 uint64_t coff = 0;
                 chunks.push_back(Sec4Chunk{0, 0, 0, nullptr, nullptr});
                 for (size_t i = 0; i < N; ++i) {
+                    if (g.experts[i].tier == 5) continue;
                     const GgufExpertLoc& loc = g.gguf_expert_locs[i];
                     const uint64_t eb_al = al((uint64_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes);
                     if (coff > 0 && coff + eb_al > kMaxChunkBytes) {
@@ -2091,6 +2577,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                 }
                 const uint64_t base_addr = (uint64_t)(uintptr_t)g.d_sec4;
                 for (size_t i = 0; i < N; ++i) {
+                    if (g.experts[i].tier == 5) continue;
                     const uint64_t dev_addr = (uint64_t)(uintptr_t)(chunks[exp_chunk[i]].dev_ptr + exp_local_off[i]);
                     g.experts[i].body_off = dev_addr - base_addr;
                 }
@@ -2117,6 +2604,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                         for (;;) {
                             const size_t i = next.fetch_add(1);
                             if (i >= N || failed.load()) break;
+                            if (g.experts[i].tier == 5) continue;
                             const GgufExpertLoc& loc = g.gguf_expert_locs[i];
                             const size_t eb = (size_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes;
                             const Sec4Chunk& ch = chunks[exp_chunk[i]];
@@ -2143,6 +2631,10 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                 if (failed.load()) {
                     fprintf(stderr, "GGUF full expert load failed\n");
                     return false;
+                }
+                if (n_gtt_chunks > 0 && g.uma_noncoherent_used) {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    HCK(hipDeviceSynchronize());
                 }
                 g.h_arena = (chunks.size() == 1) ? chunks[0].host_ptr : nullptr;
                 g.vram_expert_bytes = sec4_al;
@@ -2198,13 +2690,9 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
     gpu_mem_avail(fr0, tot0);
 #if !HY4_CUDA
     // On UMA / iGPU (780M gfx1103, 890M gfx1150, Strix Halo gfx1151) with a small BIOS carveout (512 MB - 4 GB),
-    // automatically allocate trunk & experts via hipHostMallocCoherent | hipHostMallocMapped when carveout VRAM is too small.
-    auto hip_uma_alloc_or_malloc = [](uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_uma) -> bool {
-        strata::hip_uma::GpuBuffer b;
-        if (strata::hip_uma::alloc_gpu_buffer(b, (size_t)sz_al, gpu_is_uma(), force_uma) != hipSuccess) return false;
-        *d_out = b.dev_ptr;
-        if (h_out) *h_out = b.host_ptr;
-        return true;
+    // automatically allocate read-only trunk & experts via NonCoherent GTT (bypassing coherent cache snooping).
+    auto hip_uma_alloc_or_malloc = [&](uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_uma) -> bool {
+        return hip_uma_alloc_ro_weights(g, d_out, h_out, sz_al, force_uma);
     };
 #endif
     const bool want_host_embed = !uma_mapped && !getenv("HY4_EMBED_VRAM") && (tot0 < (48ull << 30)) && g.man.T.count("model.embed_tokens.weight");
@@ -2257,7 +2745,12 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
                 return false;
             }
             if (hp) {
-                read_file_parallel(path, h.sections[1].file_offset, g.trunk_bytes, hp, &g.t_load_trunk, "trunk(uma-coherent)");
+                read_file_parallel(path, h.sections[1].file_offset, g.trunk_bytes, hp, &g.t_load_trunk,
+                                   g.uma_noncoherent_used ? "trunk(uma-noncoherent)" : "trunk(uma-coherent)");
+                if (g.uma_noncoherent_used) {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    HCK(hipDeviceSynchronize());
+                }
             } else {
                 stream_to_device(path, h.sections[1].file_offset, g.trunk_bytes, g.d_trunk, &g.t_load_trunk, "trunk");
             }
@@ -2354,7 +2847,12 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
                 uint8_t* hp = nullptr;
                 if (hip_uma_alloc_or_malloc(&g.d_sec4, &hp, sec4_al, uma_mapped)) {
                     if (hp) {
-                        read_file_parallel(path, h.sections[4].file_offset, g.sec4_bytes, hp, &g.t_load_experts, "experts(uma-coherent)");
+                        read_file_parallel(path, h.sections[4].file_offset, g.sec4_bytes, hp, &g.t_load_experts,
+                                           g.uma_noncoherent_used ? "experts(uma-noncoherent)" : "experts(uma-coherent)");
+                        if (g.uma_noncoherent_used) {
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                            HCK(hipDeviceSynchronize());
+                        }
                         g.h_arena = hp;
                     } else {
                         stream_to_device(path, h.sections[4].file_offset, g.sec4_bytes, g.d_sec4, &g.t_load_experts, "experts");
@@ -2369,7 +2867,7 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
                     (void)hipGetLastError();
                     fprintf(stderr, "[load] full expert hipMalloc (%.2f GB) failed; falling back to tiered loading\n", sec4_al / 1e9);
                     size_t fr2 = 0, tot2 = 0;
-                    HCK(hipMemGetInfo(&fr2, &tot2));
+                    gpu_mem_avail(fr2, tot2);
                     budget = (double)fr2 - reserve_gb * 1073741824.0;
                 }
             }

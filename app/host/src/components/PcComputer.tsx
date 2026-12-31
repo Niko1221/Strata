@@ -21,10 +21,16 @@ export function PcComputer(props: Omit<React.ComponentProps<typeof PcFitCard>, '
   const ramUsed = bytesGb(nativeHw?.ram_used) ?? hostRamUsed;
   const diskRead = useStore(s => tenth(s.monitor?.hardware?.diskReadGbs));
   useEffect(() => {
-    const ask = () => { if (typeof document === 'undefined' || document.visibilityState !== 'hidden') void api.get('/api/monitor').catch(() => undefined); };
-    ask();
-    const timer = setInterval(ask, 10000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const isHidden = () => typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+    const ask = () => { if (!isHidden()) void api.get('/api/monitor').catch(() => undefined); };
+    const start = () => { if (timer === null && !isHidden()) timer = setInterval(ask, 10000); };
+    const stop = () => { if (timer !== null) { clearInterval(timer); timer = null; } };
+    const onVis = () => { if (isHidden()) stop(); else { ask(); start(); } };
+    if (!isHidden()) { ask(); start(); }
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onVis);
+    return () => { stop(); document.removeEventListener('visibilitychange', onVis); window.removeEventListener('focus', onVis); };
   }, []);
   const vramTotal = bytesGb(nativeHw?.gpu_mem_total) ?? props.vramAllGb ?? props.vramGb;
   const live: PcLive = {

@@ -35,8 +35,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <vector>
+
+#include "strata/ze_loader_select.hpp"
 
 #ifndef STRATA_ZE_SDK_HEADER
 extern "C" {
@@ -170,6 +175,8 @@ namespace strata::ze {
 
 struct Api {
     bool loaded = false;
+    bool ambiguous = false;
+    std::string loader_path;
 
     // Copy engine / queue group discovery & direct immediate copy (#6162)
     ze_result_t (STRATA_ZE_CALL *deviceGetCommandQueueGroupProperties)(
@@ -219,8 +226,40 @@ inline const Api& api() {
     static std::once_flag once;
     std::call_once(once, [] {
 #if defined(_WIN32)
-        HMODULE h = GetModuleHandleA("ze_loader.dll");
-        if (!h) h = LoadLibraryA("ze_loader.dll");
+        // #9001 / #9053 (Q4-23): resolve the Level Zero loader the SYCL runtime initialized rather than
+        // blindly opening System32's ze_loader.dll. Prefer HKLM\...\LevelZeroLoaderPath (matching
+        // xe_telemetry_win.py:31), then an already-loaded module; if multiple distinct ze_loader.dll
+        // copies are loaded and ambiguous, disable direct L0 calls cleanly and log every loaded path.
+        std::vector<HMODULE> loaded_mods;
+        std::vector<std::string> loaded_paths;
+        windows_enumerate_ze_loaders(loaded_mods, loaded_paths);
+        const std::string reg_val = windows_l0_loader_registry_path();
+        const std::string reg_dll = join_registry_loader_path(reg_val);
+        const bool reg_exists = windows_file_exists(reg_dll);
+        const LoaderSelection sel = select_windows_loader(loaded_paths, reg_val, reg_exists);
+        HMODULE h = nullptr;
+        if (sel.action == LoaderAction::Ambiguous) {
+            a.ambiguous = true;
+            std::string paths;
+            for (const std::string& p : sel.distinct_loaded) paths += (paths.empty() ? "" : ", ") + p;
+            std::fprintf(stderr,
+                         "strata: WARNING: multiple ze_loader.dll modules loaded (%s; LevelZeroLoaderPath=%s) — "
+                         "disabling direct Level Zero calls to avoid dual-loader crash\n",
+                         paths.c_str(), reg_val.empty() ? "(unset)" : reg_val.c_str());
+            return;
+        } else if (sel.action == LoaderAction::UseLoaded) {
+            h = loaded_mods[sel.loaded_index];
+            a.loader_path = sel.resolved_path;
+        } else if (sel.action == LoaderAction::LoadPath) {
+            h = LoadLibraryA(sel.resolved_path.c_str());
+            if (h) a.loader_path = sel.resolved_path;
+        } else {
+            h = LoadLibraryA("ze_loader.dll");
+            if (h) {
+                char buf[MAX_PATH] = {};
+                if (GetModuleFileNameA(h, buf, MAX_PATH) > 0) a.loader_path = buf;
+            }
+        }
         if (!h) return;
         auto sym = [&](const char* n) -> void* { return reinterpret_cast<void*>(GetProcAddress(h, n)); };
 #else

@@ -2848,6 +2848,25 @@ struct InkCudaModel {
         return elastic_evict_chunks(want_chunks + arm_loss_chunks, /*release_to_os=*/false, sync_st);
     }
 
+    // Reclaim up to `want_chunks` physical chunks from the expert pool and return them directly to the OS
+    // (used by on-demand Vision borrowing on tight-VRAM GPUs). Returns chunks freed to OS.
+    int64_t shed_experts_to_os(int64_t want_chunks, cudaStream_t sync_st) {
+        if (want_chunks <= 0) return 0;
+        const int64_t got = reclaim_experts_for_kv(want_chunks, sync_st);
+        if (got <= 0) return 0;
+        auto* pool = elastic_tier ? hybrid.tier_vmm : &elastic_sec4;
+        int64_t freed = 0;
+        if (pool) {
+            for (int64_t i = 0; i < got; ++i) {
+                const strata::core::VmmChunk h = pool->take_donated_chunk();
+                if (h == 0) break;
+                strata::core::vmm_chunk_free(h);
+                ++freed;
+            }
+        }
+        return freed;
+    }
+
     // Chunks the K/V gave back (a context that ended): they map behind the experts that left, which are read back from the host copy.
     int64_t regrow_experts_from_donated(cudaStream_t sync_st) {
         return regrow_experts((int64_t)elastic_sec4.donated_chunk_count(), /*allow_os=*/false, sync_st);

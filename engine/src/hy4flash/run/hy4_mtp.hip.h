@@ -24,13 +24,11 @@ inline void quantize_bf16_to_q8_0(const uint16_t* src, size_t n_elems, uint8_t* 
     gcpu::quantize_bf16_to_q8_0(src, n_elems, dst);
 }
 
-// Direct top-k routed MoE expert GU + SwiGLU(clamp=10) for blk.42 (single token or small batch M <= 8).
-// Wg / Wu: [512][1536][1536] in GGUF FMT_G_Q8_0 or FMT_G_BF16.
+// Direct top-k routed MoE expert GU + SwiGLU(clamp=10) for blk.42 (all 16 GGUF formats, supports gate_fmt != up_fmt).
 // grid: (192, topk * M), block: 256 (8 waves x 32 lanes = 8 output rows per block).
-template <int FMT>
 __global__ void __launch_bounds__(256) k_mtp_moe_gu(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,
                                                     const __half* __restrict__ z, const int32_t* __restrict__ ids,
-                                                    __half* __restrict__ h2, int topk) {
+                                                    __half* __restrict__ h2, int topk, int gate_fmt, int up_fmt) {
     const int pid = blockIdx.y;
     const int tok = pid / topk;
     const int e = ids[pid];
@@ -39,16 +37,16 @@ __global__ void __launch_bounds__(256) k_mtp_moe_gu(const uint8_t* __restrict__ 
     __shared__ uint4 xs[192];
     for (int i = tid; i < 192; i += 256) xs[i] = *reinterpret_cast<const uint4*>(z + (size_t)tok * 1536 + i * 8);
     __syncthreads();
-    const size_t rb = gguf_row_bytes(FMT, 1536);
-    const size_t e_bytes = (size_t)1536 * rb;
-    const uint8_t* rg = Wg + (size_t)e * e_bytes + (size_t)r * rb;
-    const uint8_t* ru = Wu + (size_t)e * e_bytes + (size_t)r * rb;
+    const size_t rbg = gguf_row_bytes(gate_fmt, 1536);
+    const size_t rbu = gguf_row_bytes(up_fmt, 1536);
+    const uint8_t* rg = Wg + (size_t)e * (size_t)1536 * rbg + (size_t)r * rbg;
+    const uint8_t* ru = Wu + (size_t)e * (size_t)1536 * rbu + (size_t)r * rbu;
     float ag = 0.f, au = 0.f;
 #pragma unroll
     for (int s = 0; s < 6; ++s) {
         float wg[8], wu[8];
-        gq::decode_8_f32<FMT>(rg, s, lane, wg);
-        gq::decode_8_f32<FMT>(ru, s, lane, wu);
+        gq::decode_8_f32_sw(gate_fmt, rg, s, lane, wg);
+        gq::decode_8_f32_sw(up_fmt, ru, s, lane, wu);
         const uint4 xv = xs[s * 32 + lane];
         float x0, x1, x2, x3, x4, x5, x6, x7;
         h2_unpack(xv.x, x0, x1); h2_unpack(xv.y, x2, x3);
@@ -61,11 +59,10 @@ __global__ void __launch_bounds__(256) k_mtp_moe_gu(const uint8_t* __restrict__ 
     if (lane == 0) h2[(size_t)pid * 1536 + r] = __float2half(gq::hy4_swiglu_clamp(ag, au));
 }
 
-// Direct top-k routed MoE expert Down for blk.42: grid (192, topk * M), block 256.
-template <int FMT>
+// Direct top-k routed MoE expert Down for blk.42 (all 16 GGUF formats): grid (192, topk * M), block 256.
 __global__ void __launch_bounds__(256) k_mtp_moe_dn(const uint8_t* __restrict__ Wd, const __half* __restrict__ h2,
                                                     const int32_t* __restrict__ ids, const float* __restrict__ wts,
-                                                    float* __restrict__ parts) {
+                                                    float* __restrict__ parts, int dn_fmt) {
     const int pid = blockIdx.y;
     const int e = ids[pid];
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
@@ -73,14 +70,13 @@ __global__ void __launch_bounds__(256) k_mtp_moe_dn(const uint8_t* __restrict__ 
     __shared__ uint4 xs[192];
     for (int i = tid; i < 192; i += 256) xs[i] = *reinterpret_cast<const uint4*>(h2 + (size_t)pid * 1536 + i * 8);
     __syncthreads();
-    const size_t rb = gguf_row_bytes(FMT, 1536);
-    const size_t e_bytes = (size_t)1536 * rb;
-    const uint8_t* rd = Wd + (size_t)e * e_bytes + (size_t)r * rb;
+    const size_t rb = gguf_row_bytes(dn_fmt, 1536);
+    const uint8_t* rd = Wd + (size_t)e * (size_t)1536 * rb + (size_t)r * rb;
     float acc = 0.f;
 #pragma unroll
     for (int s = 0; s < 6; ++s) {
         float wd[8];
-        gq::decode_8_f32<FMT>(rd, s, lane, wd);
+        gq::decode_8_f32_sw(dn_fmt, rd, s, lane, wd);
         const uint4 xv = xs[s * 32 + lane];
         float x0, x1, x2, x3, x4, x5, x6, x7;
         h2_unpack(xv.x, x0, x1); h2_unpack(xv.y, x2, x3);
@@ -220,7 +216,7 @@ struct MtpDraft {
             return false;
         }
         size_t fr = 0, tot = 0;
-        if (hipMemGetInfo(&fr, &tot) != hipSuccess) (void)hipGetLastError();
+        gpu_mem_avail(fr, tot);
         // Decide BF16 vs load-time Q8_0 compression and whether the 3 expert stacks sit in VRAM or host-mapped RAM.
         const char* env_q8 = getenv("HY4_MTP_Q8");
         const bool is_uma = gpu_is_uma();
@@ -418,26 +414,17 @@ struct MtpDraft {
         // Latent MoE (512 experts, top-16) + shared expert
         hipLaunchKernelGGL(k_rms_rows, dim3(1), dim3(256), 0, st, (const float*)d_state, wf("ffn_norm.weight"), d_f4, d_hn, HID, c.rms_eps);
         linear_f32(st, wf("ffn_gate_inp.weight"), MOE_E, HID, d_f4, d_scores, 1);
-        hipLaunchKernelGGL(k_router_topk_w32, dim3(1), dim3(32), 0, st, (const float*)d_scores, wf("exp_probs_b.bias"), d_ids, d_wts, MOE_TOPK, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
+        hipLaunchKernelGGL(k_router_topk_w32, dim3(1), dim3(32), 0, st, (const float*)d_scores, wf("exp_probs_b.bias"), d_ids, d_wts, MOE_TOPK, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr, 0.0f, (const uint4*)nullptr);
         lin("ffn_routed_down.weight", d_hn, d_f1, 1);
         hipLaunchKernelGGL(mtpk::k_mtp_f2h_rows, dim3((1536 + 255) / 256), dim3(256), 0, st, (const float*)d_f1, d_zh, 1536);
 
-        const int ef = ti("ffn_gate_exps.weight").fmt;
+        const int gf = ti("ffn_gate_exps.weight").fmt;
+        const int uf = ti("ffn_up_exps.weight").fmt;
         const int df = ti("ffn_down_exps.weight").fmt;
-        if (ef == FMT_G_Q8_0) {
-            hipLaunchKernelGGL((mtpk::k_mtp_moe_gu<FMT_G_Q8_0>), dim3(192, MOE_TOPK), dim3(256), 0, st,
-                               (const uint8_t*)tw("ffn_gate_exps.weight"), (const uint8_t*)tw("ffn_up_exps.weight"), d_zh, d_ids, d_h2, MOE_TOPK);
-        } else {
-            hipLaunchKernelGGL((mtpk::k_mtp_moe_gu<FMT_G_BF16>), dim3(192, MOE_TOPK), dim3(256), 0, st,
-                               (const uint8_t*)tw("ffn_gate_exps.weight"), (const uint8_t*)tw("ffn_up_exps.weight"), d_zh, d_ids, d_h2, MOE_TOPK);
-        }
-        if (df == FMT_G_Q8_0) {
-            hipLaunchKernelGGL((mtpk::k_mtp_moe_dn<FMT_G_Q8_0>), dim3(192, MOE_TOPK), dim3(256), 0, st,
-                               (const uint8_t*)tw("ffn_down_exps.weight"), d_h2, d_ids, d_wts, d_parts);
-        } else {
-            hipLaunchKernelGGL((mtpk::k_mtp_moe_dn<FMT_G_BF16>), dim3(192, MOE_TOPK), dim3(256), 0, st,
-                               (const uint8_t*)tw("ffn_down_exps.weight"), d_h2, d_ids, d_wts, d_parts);
-        }
+        hipLaunchKernelGGL(mtpk::k_mtp_moe_gu, dim3(192, MOE_TOPK), dim3(256), 0, st,
+                           (const uint8_t*)tw("ffn_gate_exps.weight"), (const uint8_t*)tw("ffn_up_exps.weight"), d_zh, d_ids, d_h2, MOE_TOPK, gf, uf);
+        hipLaunchKernelGGL(mtpk::k_mtp_moe_dn, dim3(192, MOE_TOPK), dim3(256), 0, st,
+                           (const uint8_t*)tw("ffn_down_exps.weight"), d_h2, d_ids, d_wts, d_parts, df);
         hipLaunchKernelGGL(mtpk::k_mtp_reduce_parts, dim3(1), dim3(256), 0, st, (const float*)d_parts, d_zout, 1, MOE_TOPK);
         lin("ffn_routed_up.weight", d_zout, d_f2, 1);
 

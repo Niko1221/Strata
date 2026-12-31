@@ -95,7 +95,7 @@ bool Window::pc_setup(int C) {
         auto v7_gu_ok = [](int t) {
             return t == ref::Q6_K || t == ref::IQ4_XS || t == ref::Q4_K || t == ref::IQ3_S || t == ref::Q3_K ||
                    t == ref::Q2_K || t == ref::Q5_K || t == ref::Q8_0 || t == ref::IQ3_XXS || t == ref::IQ2_S ||
-                   t == ref::IQ2_XS || t == ref::IQ2_XXS || t == ref::Q2_0;
+                   t == ref::IQ2_XS || t == ref::IQ2_XXS || t == ref::IQ1_M || t == ref::Q2_0;
         };
         auto v7_dn_ok = [](int t) {
             return t == ref::Q6_K || t == ref::IQ4_XS || t == ref::Q4_K || t == ref::IQ3_S || t == ref::Q3_K ||
@@ -135,8 +135,8 @@ bool Window::pc_setup(int C) {
                 if ((vg || vd) && vms_ok) { b.v7gu = vg; b.v7dn = vd; b.ms = vms; }
             }
         }
-    } else if (!sx_on_ && !(std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "0")) {
-        // M1-M4 (!k4): threadgroup-staged ragged-tile expert GEMMs (mm_gu6_tg / mm_down6_tg, MS=4 weight reuse)
+    } else if (!sx_on_ && cx_->supports_metal4() && !(std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "0")) {
+        // M1-M4 on Metal 4 (!k4): threadgroup-staged ragged-tile expert GEMMs (mm_gu6_tg / mm_down6_tg, MS=4 weight reuse; Metal 4 MPP only)
         auto kq_ok = [](int t) { return t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K; };
         bool ok = true;
         for (int l = 0; l < G_NL && ok; ++l) {
@@ -450,6 +450,9 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     };
     const int hp = hp_;
     int gi = 0, qi = 0;
+#if defined(STRATA_Q4_LITE)
+    std::vector<int> pcuts;
+#endif
     for (int l = 0; l < G_NL; ++l) {
         const std::string bl = "blk." + std::to_string(l) + ".";
         hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
@@ -605,6 +608,9 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         const uint32_t nh = (uint32_t) nT * NFF;
         D(P_(b.lib, "swiglu_h"), {mtl::Arg::B(b.gsh), mtl::Arg::B(b.ush), mtl::Arg::B(b.hh), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 256, 1, false);
         rot16(b.hh, NFF);
+#if defined(STRATA_Q4_LITE)
+        if (sx_stream_) pcuts.push_back((int) ds.size());
+#endif
         if (sx_on_) {
             // Qwen4 .strata routed experts for the chunk: pair kernels (q4m_moe.metal) on the router's ids / weights, the weighted sum into yr;
             // the shared expert and moe_out below are the GGUF path's
@@ -733,15 +739,18 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         } else {
         const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
         // this layer's tiles and the grid x each one is dispatched over, computed together (src/moe_tiles.h)
+        static const bool pc_v6m3_on = !(std::getenv("STRATA_METAL_PG_V6") && std::string(std::getenv("STRATA_METAL_PG_V6")) == "0");
+        const bool use_v6m3 = pc_v6m3_on && !b.v3e && !b.v6tg && !m8_tail && (N % 64 == 0) && (NFF % 64 == 0) &&
+                              gu6_m3_ok(eg.type) && dn6_m3_ok(ed.type);
         const MoeTile gu2 = gu2_tile(eg.type), dn2 = dn2_tile(ed.type);
-        PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (b.v6 ? b.ms : b.tm), (uint32_t) nblk,
-                        (uint32_t) (b.v7gu ? moe_grid_x(NFF, b.v7gu) : b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, b.v6tg ? b.gu3[1] : gu2.tn)),
-                        (uint32_t) (b.v7dn ? moe_grid_x(N, b.v7dn) : b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, b.v6tg ? b.dn3[1] : dn2.tn))};
+        PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (use_v6m3 ? 4 : (b.v6 ? b.ms : b.tm)), (uint32_t) nblk,
+                        (uint32_t) (b.v7gu ? moe_grid_x(NFF, b.v7gu) : b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, use_v6m3 ? 32 : (b.v6tg ? b.gu3[1] : gu2.tn))),
+                        (uint32_t) (b.v7dn ? moe_grid_x(N, b.v7dn) : b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, use_v6m3 ? 64 : (b.v6tg ? b.dn3[1] : dn2.tn)))};
         const uint32_t nclr = (uint32_t) b.maxrows;
         D(P_(b.lib, "mm_clear"), {mtl::Arg::B(b.stok), mtl::Arg::V(nclr)}, (b.maxrows + 255) / 256, 1, 256, 1, true);
         D(P_(b.lib, "mm_hist"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024, 1, false);
         gemm(b.hh, b.Wshd, b.ys, nT, N, NFF, false);
-        D(m8_tail ? P_(b.lib, "mm_scan", tail_constants, "mm_scan#m8") : P_(b.lib, b.v6 ? "mm_scan6" : "mm_scan"),
+        D(m8_tail ? P_(b.lib, "mm_scan", tail_constants, "mm_scan#m8") : P_(b.lib, (b.v6 || use_v6m3) ? "mm_scan6" : "mm_scan"),
           {mtl::Arg::B(b.bcnt), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.tiles), mtl::Arg::B(b.meta),
                                 mtl::Arg::V(pa)}, 1, 1, nexp_);
         D(P_(b.lib, "mm_place"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.stok),
@@ -773,12 +782,15 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             const std::string fn = "mm_gu6_tg_" + std::to_string(eg.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.gu3[1]) + "_" +
                                    std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3]);
             gu.p = P_(b.lib, fn);
+        } else if (use_v6m3) {
+            const std::string fn = "mm_gu6_m3_" + std::to_string(eg.type) + "_4_32_64_4";
+            gu.p = P_(b.lib, fn, mtl::Constants().i(5, 0), fn + "#p0");
         } else {
             const std::string fn = "mm_gu2_" + std::to_string(eg.type) + gu2.name;
             gu.p = P_(b.lib, fn, gu_constants, fn + (m8_tail ? "#m8" : "#p0"));
         }
         gu.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.XS), mtl::Arg::B(b.HS), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        gu.tg[0] = b.v7gu ? 32 * b.ms : (b.v3e || b.v6tg) ? 32 * b.gu3[3] : 64;
+        gu.tg[0] = b.v7gu ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.gu3[3] : 64;
         gu.indirect = &b.meta;
         gu.ind_off = 2 * 4;
         ds.push_back(gu);
@@ -794,12 +806,14 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             const std::string fn = "mm_down6_tg_" + std::to_string(ed.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.dn3[1]) + "_" +
                                    std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3]);
             dn.p = P_(b.lib, fn);
+        } else if (use_v6m3) {
+            dn.p = P_(b.lib, "mm_down6_m3_" + std::to_string(ed.type) + "_4_64_64_4");
         } else {
             const std::string fn = "mm_down2_" + std::to_string(ed.type) + dn2.name;
             dn.p = m8_tail ? P_(b.lib, fn, tail_constants, fn + "#m8") : P_(b.lib, fn);
         }
         dn.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        dn.tg[0] = b.v7dn ? 32 * b.ms : (b.v3e || b.v6tg) ? 32 * b.dn3[3] : 64;
+        dn.tg[0] = b.v7dn ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.dn3[3] : 64;
         dn.indirect = &b.meta;
         dn.ind_off = 5 * 4;
         ds.push_back(dn);
@@ -866,7 +880,20 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     // the allowance.  Cleared right after, so every later step keeps the ordinary limit.
     static const bool graph_on = !(std::getenv("STRATA_PROMPT_GRAPH") && std::string(std::getenv("STRATA_PROMPT_GRAPH")) == "0");
     strata::core::progress_allow(30 + nT / 8);
+#if defined(STRATA_Q4_LITE)
+    double g = 0.0;
+    if (sx_stream_ && !pcuts.empty()) {
+        struct PcutCtx { Window* w; const int32_t* ids; int n; } pctx{this, b.ids.as<int32_t>(), nT * TOPK};
+        g = cx_->run_graph_seg(ds, pcuts, [](void* u, int s) {
+            auto* c = (PcutCtx*) u;
+            c->w->sx_st_->ensure_layer(s, c->ids, c->n, c->w->sxd_.as<strata_metal::SxDescH>());
+        }, &pctx);
+    } else {
+        g = graph_on ? cx_->run_graph(ds) : cx_->run(ds);
+    }
+#else
     const double g = graph_on ? cx_->run_graph(ds) : cx_->run(ds);
+#endif
     strata::core::progress_allow(0);   // the ordinary limit again, and a beat
     b.gpu_ms += 1000.0 * g;
     hp_ = 1 - hp_;
@@ -898,15 +925,32 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     return true;
 }
 
-bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
-                    const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
-    static const int C = [&] {
+// the prompt chain's upper-bound chunk size: STRATA_METAL_PROMPT_CHUNK rows (default 1024 on <=24 GB Macs, else 2048; 64..8192)
+static int prompt_chain_rows() {
+    static const int C = [] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
         if (e) return std::max(64, std::min(8192, std::atoi(e)));
-        uint64_t phys = 0; size_t plen = sizeof(phys);
-        sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
+        return metal_phys_bytes() <= (24ull << 30) ? 1024 : 2048;
+    }();
+    return C;
+}
+
+bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
+                    const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
+    static const bool chunk_env = std::getenv("STRATA_METAL_PROMPT_CHUNK") != nullptr;
+    static const uint64_t phys = metal_phys_bytes();
+    static const int C_cfg = [&] {
+        const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
+        if (e) return std::max(64, std::min(8192, std::atoi(e)));
+        if (phys <= (24ull << 30)) return 1024;   // #10839 / Q4-10: save ~1.5 GB peak on <=24 GB Macs
         return (kqp_metal_on_ && m5_layout() && phys >= (64ull << 30)) ? 1024 : 2048;
     }();
+    // #11473: a streaming native pack (prompt_run_rows) below 96 GB uses 1024 unless STRATA_METAL_PROMPT_CHUNK sets one
+#if defined(STRATA_Q4_LITE)
+    const int C = (sx_stream_ && !chunk_env) ? 512 : ((stream_ && phys < (96ull << 30) && !chunk_env) ? 1024 : C_cfg);
+#else
+    const int C = stream_ && phys < (96ull << 30) && !chunk_env ? 1024 : C_cfg;
+#endif
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = pb_.hidden_ms = pb_.emb_ms = pb_.ple_ms = 0;
@@ -1239,14 +1283,17 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
         const uint32_t nt = (uint32_t) nT;
         D(P_(b.lib, "route_topk"), {mtl::Arg::B(b.logits), mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (nT + 7) / 8, 1, 256);
         const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
+        static const bool pc_v6m3_on = !(std::getenv("STRATA_METAL_PG_V6") && std::string(std::getenv("STRATA_METAL_PG_V6")) == "0");
+        const bool use_v6m3 = pc_v6m3_on && !b.v3e && !b.v6tg && (N % 64 == 0) && (NFF % 64 == 0) &&
+                              gu6_m3_ok(eg.type) && dn6_m3_ok(ed.type);
         const MoeTile gu2 = gu2_tile(eg.type), dn2 = dn2_tile(ed.type);
-        PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (b.v6 ? b.ms : b.tm), (uint32_t) nblk,
-                        (uint32_t) (b.v7gu ? moe_grid_x(NFF, b.v7gu) : b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, gu2.tn)),
-                        (uint32_t) (b.v7dn ? moe_grid_x(N, b.v7dn) : b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, dn2.tn))};
+        PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (use_v6m3 ? 4 : (b.v6 ? b.ms : b.tm)), (uint32_t) nblk,
+                        (uint32_t) (b.v7gu ? moe_grid_x(NFF, b.v7gu) : b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, use_v6m3 ? 32 : (b.v6tg ? b.gu3[1] : gu2.tn))),
+                        (uint32_t) (b.v7dn ? moe_grid_x(N, b.v7dn) : b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, use_v6m3 ? 64 : (b.v6tg ? b.dn3[1] : dn2.tn)))};
         const uint32_t nclr = (uint32_t) b.maxrows;
         D(P_(b.lib, "mm_clear"), {mtl::Arg::B(b.stok), mtl::Arg::V(nclr)}, (b.maxrows + 255) / 256, 1, 256);
         D(P_(b.lib, "mm_hist"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024);
-        D(P_(b.lib, b.v6 ? "mm_scan6" : "mm_scan"), {mtl::Arg::B(b.bcnt), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.tiles), mtl::Arg::B(b.meta),
+        D(P_(b.lib, (b.v6 || use_v6m3) ? "mm_scan6" : "mm_scan"), {mtl::Arg::B(b.bcnt), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.tiles), mtl::Arg::B(b.meta),
                                 mtl::Arg::V(pa)}, 1, 1, nexp_);
         D(P_(b.lib, "mm_place"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.stok),
                                  mtl::Arg::B(b.sw), mtl::Arg::B(b.pos), mtl::Arg::V(pa)}, nblk, 1, 1024);
@@ -1273,12 +1320,19 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                                               std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3])
                                         : "mm_gu3_" + std::to_string(eg.type) + "_" + tl3(b.gu3);
             gu.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.v6tg) {
+            const std::string fn = "mm_gu6_tg_" + std::to_string(eg.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.gu3[1]) + "_" +
+                                   std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3]);
+            gu.p = P_(b.lib, fn);
+        } else if (use_v6m3) {
+            const std::string fn = "mm_gu6_m3_" + std::to_string(eg.type) + "_4_32_64_4";
+            gu.p = P_(b.lib, fn, mtl::Constants().i(5, 0), fn + "#p0");
         } else {
             const std::string fn = "mm_gu2_" + std::to_string(eg.type) + gu2.name;
             gu.p = P_(b.lib, fn, mtl::Constants().i(5, 0), fn + "#p0");
         }
         gu.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.XS), mtl::Arg::B(b.HS), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        gu.tg[0] = b.v7gu ? 32 * b.ms : b.v3e ? 32 * b.gu3[3] : 64;
+        gu.tg[0] = b.v7gu ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.gu3[3] : 64;
         gu.indirect = &b.meta;
         gu.ind_off = 2 * 4;
         ds.push_back(gu);
@@ -1290,11 +1344,17 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                                               std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3])
                                         : "mm_down3_" + std::to_string(ed.type) + "_" + tl3(b.dn3);
             dn.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.v6tg) {
+            const std::string fn = "mm_down6_tg_" + std::to_string(ed.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.dn3[1]) + "_" +
+                                   std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3]);
+            dn.p = P_(b.lib, fn);
+        } else if (use_v6m3) {
+            dn.p = P_(b.lib, "mm_down6_m3_" + std::to_string(ed.type) + "_4_64_64_4");
         } else {
             dn.p = P_(b.lib, "mm_down2_" + std::to_string(ed.type) + dn2.name);
         }
         dn.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        dn.tg[0] = b.v7dn ? 32 * b.ms : b.v3e ? 32 * b.dn3[3] : 64;
+        dn.tg[0] = b.v7dn ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.dn3[3] : 64;
         dn.indirect = &b.meta;
         dn.ind_off = 5 * 4;
         ds.push_back(dn);
@@ -1381,8 +1441,8 @@ bool Window::prompt_multi(const std::vector<MultiSeg>& segs, std::string& err) {
     static const int C = [&] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
         if (e) return std::max(64, std::min(8192, std::atoi(e)));
-        uint64_t phys = 0; size_t plen = sizeof(phys);
-        sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
+        const uint64_t phys = metal_phys_bytes();
+        if (phys <= (24ull << 30)) return 1024;
         return (kqp_metal_on_ && m5_layout() && phys >= (64ull << 30)) ? 1024 : 2048;
     }();
     int64_t total = 0;

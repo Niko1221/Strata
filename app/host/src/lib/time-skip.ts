@@ -15,6 +15,10 @@ export interface TimeSkipRun {
   completedAt?: number;
   /** The selected result. */
   retainedVersion?: TimeSkipVersion;
+  /** Keep or "Put the original back" could not finish: the files that are not the original ones, and the folder with their originals. `lost`: those whose original is gone from it. */
+  half?: { files: string[]; folder: string; lost?: string[] };
+  /** The host does not know the run any more: its copies and the originals are gone. */
+  gone?: boolean;
   /** Present only for a real job. */
   job?: TimeSkipJob;
 }
@@ -50,12 +54,12 @@ export interface TimeSkipJob {
 }
 
 export interface ForkLever { step: number; total: number; text: string; why: string; defaulted: boolean }
-export interface ForkLane { state: string; step: number; total: number; text: string; line: string; waiting: boolean }
+export interface ForkLane { state: string; step: number; total: number; text: string; line: string; waiting: boolean; note?: string }
 
 const lane = (raw: unknown): ForkLane | null => {
   if (!raw || typeof raw !== 'object') return null;
   const l = raw as Record<string, unknown>;
-  return { state: typeof l.state === 'string' ? l.state : 'waiting', step: Number(l.step) || 0, total: Number(l.total) || 0, text: typeof l.text === 'string' ? l.text : '', line: typeof l.line === 'string' ? l.line : '', waiting: l.waiting === true };
+  return { state: typeof l.state === 'string' ? l.state : 'waiting', step: Number(l.step) || 0, total: Number(l.total) || 0, text: typeof l.text === 'string' ? l.text : '', line: typeof l.line === 'string' ? l.line : '', waiting: l.waiting === true, ...(typeof l.note === 'string' && l.note ? { note: l.note } : {}) };
 };
 
 /**
@@ -187,16 +191,6 @@ function realResultState(job: TimeSkipJob, chosen?: TimeSkipVersion) {
   const frame = { ...moments[Math.max(0, Math.min(moments.length - 1, index))], index, done,
                   pass: job.attempts.length > 1 ? 2 : 1 };
   return { frame, ready: index >= 3, kept, status };
-}
-
-/**
- * Whether a run still needs a person to choose.
- *
- * The panel uses this to offer Compare instead of claiming a result. It is deliberately not the same
- * question as "is the run finished".
- */
-export function timeSkipNeedsReview(run: TimeSkipRun): boolean {
-  return Boolean(run.job?.needsUserReview);
 }
 
 /** The job's own check outcomes for a checkpoint, for the details table. */

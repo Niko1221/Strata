@@ -5,8 +5,11 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -16,10 +19,75 @@
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#endif
 #endif
 
 namespace strata::hy4_flash {
 namespace {
+
+// D15: Runtime CPUID guard so AVX2/FMA/F16C intrinsics never SIGILL on pre-AVX2 x86 CPUs.
+inline bool vision_cpu_has_avx2_fma() noexcept {
+#if defined(__AVX2__)
+    static const bool ok = [] {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+#if defined(_MSC_VER)
+        int info[4] = {};
+        __cpuid(info, 1);
+        ecx = static_cast<unsigned>(info[2]);
+        const bool osxsave = (ecx & (1u << 27)) != 0;
+        const bool avx = (ecx & (1u << 28)) != 0;
+        const bool fma = (ecx & (1u << 12)) != 0;
+        if (!osxsave || !avx || !fma) return false;
+        const unsigned long long xcr0 = _xgetbv(0);
+        if ((xcr0 & 0x6ull) != 0x6ull) return false;
+        __cpuidex(info, 7, 0);
+        return (static_cast<unsigned>(info[1]) & (1u << 5)) != 0;
+#elif defined(__GNUC__) || defined(__clang__)
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+        const bool osxsave = (ecx & (1u << 27)) != 0;
+        const bool avx = (ecx & (1u << 28)) != 0;
+        const bool fma = (ecx & (1u << 12)) != 0;
+        if (!osxsave || !avx || !fma) return false;
+        unsigned xlo = 0, xhi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+        if ((xlo & 0x6u) != 0x6u) return false;
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+        return (ebx & (1u << 5)) != 0;
+#else
+        return false;
+#endif
+    }();
+    return ok;
+#else
+    return false;
+#endif
+}
+
+inline bool vision_cpu_has_f16c() noexcept {
+#if defined(__AVX2__)
+    static const bool ok = [] {
+        if (!vision_cpu_has_avx2_fma()) return false;
+#if defined(_MSC_VER)
+        int info[4] = {};
+        __cpuid(info, 1);
+        return (static_cast<unsigned>(info[2]) & (1u << 29)) != 0;
+#elif defined(__GNUC__) || defined(__clang__)
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+        return (ecx & (1u << 29)) != 0;
+#else
+        return false;
+#endif
+    }();
+    return ok;
+#else
+    return false;
+#endif
+}
 
 constexpr int kHidden = 1152;
 constexpr int kHeads  = 16;
@@ -62,7 +130,7 @@ inline float fp16_to_f32(uint16_t h) {
 
 struct MatrixView {
     const uint8_t* data = nullptr;
-    uint32_t type = 0;   // 0=F32, 1=F16, 30=BF16
+    uint32_t type = 0;   // 0=F32, 1=F16, 8=Q8_0, 30=BF16
     int in_dim = 0;
     int out_dim = 0;
 };
@@ -101,10 +169,12 @@ struct CpuWeights {
         auto tensor = [&](const std::string& name, std::vector<uint64_t> dims, bool matrix = false,
                           int in_d = 0, int out_d = 0) {
             auto t = file.find(name);
-            if (!t || t->shape != dims || (t->type != 0 && !(matrix && (t->type == 1 || t->type == 30))))
+            const size_t n = t ? static_cast<size_t>(t->elements()) : 0u;
+            const bool type_ok = t && (t->type == 0 || (matrix && (t->type == 1 || t->type == 30 ||
+                                                                   (t->type == 8 && (n % 32u == 0u)))));
+            if (!t || t->shape != dims || !type_ok)
                 throw std::runtime_error("missing or incompatible mmproj tensor: " + name);
-            const size_t n = static_cast<size_t>(t->elements());
-            const size_t bytes = n * (t->type == 0 ? 4u : 2u);
+            const size_t bytes = (t->type == 8) ? ((n / 32u) * 34u) : (n * (t->type == 0 ? 4u : 2u));
             const auto start = file.data_start(), size = file.file_size();
             if (start > size || t->offset > size - start || bytes > size - start - t->offset)
                 throw std::runtime_error("truncated mmproj tensor: " + name);
@@ -146,33 +216,34 @@ struct CpuWeights {
 
 inline float dot_f32_bf16(const float* x, const uint16_t* w, int k) {
     int i = 0;
-#if defined(__AVX2__)
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    for (; i + 16 <= k; i += 16) {
-        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i));
-        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 8));
-        const __m256 wf0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
-        const __m256 wf1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b1), 16));
-        const __m256 xf0 = _mm256_loadu_ps(x + i);
-        const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
-#if defined(__FMA__) || defined(_MSC_VER)
-        acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
-        acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
-#else
-        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(xf0, wf0));
-        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(xf1, wf1));
-#endif
-    }
-    const __m256 acc = _mm256_add_ps(acc0, acc1);
-    const __m128 lo = _mm256_castps256_ps128(acc);
-    const __m128 hi = _mm256_extractf128_ps(acc, 1);
-    __m128 sum4 = _mm_add_ps(lo, hi);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    float sum = _mm_cvtss_f32(sum4);
-#else
     float sum = 0.0f;
+#if defined(__AVX2__)
+    if (vision_cpu_has_avx2_fma()) {
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (; i + 16 <= k; i += 16) {
+            const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i));
+            const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 8));
+            const __m256 wf0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
+            const __m256 wf1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b1), 16));
+            const __m256 xf0 = _mm256_loadu_ps(x + i);
+            const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
+#if defined(__FMA__) || defined(_MSC_VER)
+            acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
+            acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
+#else
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(xf0, wf0));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(xf1, wf1));
+#endif
+        }
+        const __m256 acc = _mm256_add_ps(acc0, acc1);
+        const __m128 lo = _mm256_castps256_ps128(acc);
+        const __m128 hi = _mm256_extractf128_ps(acc, 1);
+        __m128 sum4 = _mm_add_ps(lo, hi);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum = _mm_cvtss_f32(sum4);
+    }
 #endif
     for (; i < k; ++i) sum += x[i] * bf16_to_f32(w[i]);
     return sum;
@@ -180,31 +251,32 @@ inline float dot_f32_bf16(const float* x, const uint16_t* w, int k) {
 
 inline float dot_f32_f32(const float* x, const float* w, int k) {
     int i = 0;
-#if defined(__AVX2__)
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    for (; i + 16 <= k; i += 16) {
-        const __m256 xf0 = _mm256_loadu_ps(x + i);
-        const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
-        const __m256 wf0 = _mm256_loadu_ps(w + i);
-        const __m256 wf1 = _mm256_loadu_ps(w + i + 8);
-#if defined(__FMA__) || defined(_MSC_VER)
-        acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
-        acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
-#else
-        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(xf0, wf0));
-        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(xf1, wf1));
-#endif
-    }
-    const __m256 acc = _mm256_add_ps(acc0, acc1);
-    const __m128 lo = _mm256_castps256_ps128(acc);
-    const __m128 hi = _mm256_extractf128_ps(acc, 1);
-    __m128 sum4 = _mm_add_ps(lo, hi);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    float sum = _mm_cvtss_f32(sum4);
-#else
     float sum = 0.0f;
+#if defined(__AVX2__)
+    if (vision_cpu_has_avx2_fma()) {
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (; i + 16 <= k; i += 16) {
+            const __m256 xf0 = _mm256_loadu_ps(x + i);
+            const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
+            const __m256 wf0 = _mm256_loadu_ps(w + i);
+            const __m256 wf1 = _mm256_loadu_ps(w + i + 8);
+#if defined(__FMA__) || defined(_MSC_VER)
+            acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
+            acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
+#else
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(xf0, wf0));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(xf1, wf1));
+#endif
+        }
+        const __m256 acc = _mm256_add_ps(acc0, acc1);
+        const __m128 lo = _mm256_castps256_ps128(acc);
+        const __m128 hi = _mm256_extractf128_ps(acc, 1);
+        __m128 sum4 = _mm_add_ps(lo, hi);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum = _mm_cvtss_f32(sum4);
+    }
 #endif
     for (; i < k; ++i) sum += x[i] * w[i];
     return sum;
@@ -212,29 +284,79 @@ inline float dot_f32_f32(const float* x, const float* w, int k) {
 
 inline float dot_f32_f16(const float* x, const uint16_t* w, int k) {
     int i = 0;
-#if defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    for (; i + 16 <= k; i += 16) {
-        const __m256 wf0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i)));
-        const __m256 wf1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 8)));
-        const __m256 xf0 = _mm256_loadu_ps(x + i);
-        const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
-        acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
-        acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
-    }
-    const __m256 acc = _mm256_add_ps(acc0, acc1);
-    const __m128 lo = _mm256_castps256_ps128(acc);
-    const __m128 hi = _mm256_extractf128_ps(acc, 1);
-    __m128 sum4 = _mm_add_ps(lo, hi);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    float sum = _mm_cvtss_f32(sum4);
-#else
     float sum = 0.0f;
+#if defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))
+    if (vision_cpu_has_f16c()) {
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (; i + 16 <= k; i += 16) {
+            const __m256 wf0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i)));
+            const __m256 wf1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 8)));
+            const __m256 xf0 = _mm256_loadu_ps(x + i);
+            const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
+            acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
+            acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
+        }
+        const __m256 acc = _mm256_add_ps(acc0, acc1);
+        const __m128 lo = _mm256_castps256_ps128(acc);
+        const __m128 hi = _mm256_extractf128_ps(acc, 1);
+        __m128 sum4 = _mm_add_ps(lo, hi);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum = _mm_cvtss_f32(sum4);
+    }
 #endif
     for (; i < k; ++i) sum += x[i] * fp16_to_f32(w[i]);
     return sum;
+}
+
+inline float dot_f32_q8_0(const float* x, const uint8_t* w, int k) {
+    // Cleanroom Q8_0 dot product: 32 elements per 34-byte block (2-byte LE FP16 scale d + 32 int8 quants).
+    const int nblocks = k / 32;
+    float total = 0.0f;
+#if defined(__AVX2__)
+    if (vision_cpu_has_avx2_fma()) {
+        for (int b = 0; b < nblocks; ++b) {
+            const uint8_t* bp = w + static_cast<size_t>(b) * 34u;
+            const uint16_t dh = static_cast<uint16_t>(bp[0] | (static_cast<uint16_t>(bp[1]) << 8));
+            const float d = fp16_to_f32(dh);
+            const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+            const float* xb = x + static_cast<size_t>(b) * 32u;
+            const __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs))));
+            const __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 8))));
+            const __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 16))));
+            const __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 24))));
+            __m256 acc0 = _mm256_mul_ps(_mm256_loadu_ps(xb), q0);
+            __m256 acc1 = _mm256_mul_ps(_mm256_loadu_ps(xb + 8), q1);
+#if defined(__FMA__) || defined(_MSC_VER)
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(xb + 16), q2, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(xb + 24), q3, acc1);
+#else
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(xb + 16), q2));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(xb + 24), q3));
+#endif
+            const __m256 acc = _mm256_add_ps(acc0, acc1);
+            const __m128 lo = _mm256_castps256_ps128(acc);
+            const __m128 hi = _mm256_extractf128_ps(acc, 1);
+            __m128 s4 = _mm_add_ps(lo, hi);
+            s4 = _mm_hadd_ps(s4, s4);
+            s4 = _mm_hadd_ps(s4, s4);
+            total += d * _mm_cvtss_f32(s4);
+        }
+        return total;
+    }
+#endif
+    for (int b = 0; b < nblocks; ++b) {
+        const uint8_t* bp = w + static_cast<size_t>(b) * 34u;
+        const uint16_t dh = static_cast<uint16_t>(bp[0] | (static_cast<uint16_t>(bp[1]) << 8));
+        const float d = fp16_to_f32(dh);
+        const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+        const float* xb = x + static_cast<size_t>(b) * 32u;
+        float bsum = 0.0f;
+        for (int j = 0; j < 32; ++j) bsum += xb[j] * static_cast<float>(qs[j]);
+        total += d * bsum;
+    }
+    return total;
 }
 
 template <class Fn>
@@ -297,6 +419,13 @@ void cpu_linear(const CpuWeights& w, const std::string& name, const float* x, fl
                         if (residual) v += yr[o];
                         yr[o] = apply_act(v, act);
                     }
+                } else if (mv.type == 8) {
+                    const size_t row_bytes = static_cast<size_t>(in_d / 32) * 34u;
+                    for (int o = 0; o < out_d; ++o) {
+                        float v = dot_f32_q8_0(xr, mv.data + static_cast<size_t>(o) * row_bytes, in_d) + bias[o];
+                        if (residual) v += yr[o];
+                        yr[o] = apply_act(v, act);
+                    }
                 } else {
                     const auto* wt = reinterpret_cast<const float*>(mv.data);
                     for (int o = 0; o < out_d; ++o) {
@@ -323,6 +452,13 @@ void cpu_linear(const CpuWeights& w, const std::string& name, const float* x, fl
                     const auto* wt = reinterpret_cast<const uint16_t*>(mv.data);
                     for (int o = o0; o < o1; ++o) {
                         float v = dot_f32_f16(xr, wt + static_cast<size_t>(o) * in_d, in_d) + bias[o];
+                        if (residual) v += yr[o];
+                        yr[o] = apply_act(v, act);
+                    }
+                } else if (mv.type == 8) {
+                    const size_t row_bytes = static_cast<size_t>(in_d / 32) * 34u;
+                    for (int o = o0; o < o1; ++o) {
+                        float v = dot_f32_q8_0(xr, mv.data + static_cast<size_t>(o) * row_bytes, in_d) + bias[o];
                         if (residual) v += yr[o];
                         yr[o] = apply_act(v, act);
                     }
@@ -395,11 +531,32 @@ void cpu_attention(const float* q, const float* k, const float* v, float* out, i
     });
 }
 
-void encode_one_image_cpu(const CpuWeights& w, const CpuPictureInput& pic, float* result, int n_threads) {
+void encode_one_image_cpu(const CpuWeights& w, const CpuPictureInput& pic, float* result,
+                          int n_threads, int img_idx, int img_total) {
+    const auto t0 = std::chrono::steady_clock::now();
     const int width = pic.width, height = pic.height;
     const int gw = width / 16, gh = height / 16;
     const int n = gw * gh;
     const int rows = n / 4;
+    // M8: Enforce a sane CPU pixel cap (default 2 MP, overridable via STRATA_HY4_FLASH_VISION_CPU_MAX_PIXELS)
+    // so an accidental 4 MP 2048x2048 image fails fast with an actionable message instead of stalling for minutes.
+    static const int64_t cpu_max_pixels = [] {
+        if (const char* e = std::getenv("STRATA_HY4_FLASH_VISION_CPU_MAX_PIXELS")) {
+            const long long v = std::atoll(e);
+            if (v > 0) return static_cast<int64_t>(v);
+        }
+        return int64_t(2097152); // 2.0 MP default ceiling on CPU (~2048x1024 or ~1440x1440)
+    }();
+    if (static_cast<int64_t>(width) * height > cpu_max_pixels) {
+        throw std::runtime_error(
+            "CPU vision image " + std::to_string(width) + "x" + std::to_string(height) + " (" +
+            std::to_string(static_cast<long long>(width) * height) + " px) exceeds CPU limit (" +
+            std::to_string(static_cast<long long>(cpu_max_pixels)) +
+            " px); resize image <= 2 MP or pass --vision-mode gpu / STRATA_HY4_FLASH_VISION_CPU_MAX_PIXELS");
+    }
+    std::fprintf(stderr, "HY4_FLASH_VISION_CPU start image=%d/%d size=%dx%d patches=%d threads=%d\n",
+                 img_idx + 1, img_total, width, height, n, n_threads);
+    std::fflush(stderr);
 
     std::vector<float> patches(static_cast<size_t>(n) * 768);
     parallel_for(n, n_threads, [&](int p0, int p1) {
@@ -461,6 +618,13 @@ void encode_one_image_cpu(const CpuWeights& w, const CpuPictureInput& pic, float
         cpu_layernorm(x.data(), w.vec(p + "ln2.weight"), w.vec(p + "ln2.bias"), norm_x.data(), n, w.epsilon, n_threads);
         cpu_linear(w, p + "ffn_up", norm_x.data(), work.data(), n, kHidden, kFfn, CpuAct::GeluTanh, false, n_threads);
         cpu_linear(w, p + "ffn_down", work.data(), x.data(), n, kFfn, kHidden, CpuAct::Linear, true, n_threads);
+        // M8: Emit live per-layer progress so server silence watchdogs & logs see active CPU vision encoding.
+        if ((i + 1) % 3 == 0 || i + 1 == kLayers) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "HY4_FLASH_VISION_CPU image=%d/%d layer=%d/%d patches=%d elapsed_ms=%.0f\n",
+                         img_idx + 1, img_total, i + 1, kLayers, n, ms);
+            std::fflush(stderr);
+        }
     }
 
     // RMSNorm + 2x2 spatial gather into merged [rows, 4 * hidden] (matches vision_kernels.cuh::normalize).
@@ -509,8 +673,11 @@ bool encode_pictures_cpu(const std::string& shard, const std::vector<CpuPictureI
         const unsigned hw = std::thread::hardware_concurrency();
         const int n_threads = static_cast<int>(std::max(1u, std::min(hw ? hw : 4u, 16u)));
         int row = 0;
-        for (const auto& img : images) {
-            encode_one_image_cpu(weights, img, out_rows.data() + static_cast<size_t>(row) * kOutput, n_threads);
+        const int img_total = static_cast<int>(images.size());
+        for (int idx = 0; idx < img_total; ++idx) {
+            const auto& img = images[static_cast<std::size_t>(idx)];
+            encode_one_image_cpu(weights, img, out_rows.data() + static_cast<size_t>(row) * kOutput,
+                                 n_threads, idx, img_total);
             row += img.rows();
         }
         return true;

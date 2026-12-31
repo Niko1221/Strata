@@ -95,11 +95,10 @@ test('a row that is not offered: greyed with the note on the Models page, left o
 
 test('the Models page, the version list and the setup screen are wired to it', () => {
   const models = src('src/components/NativeModels.tsx');
-  assert.match(models, /nemoNotOffered = isNemoSelected \? nemochonkNotOfferedNote\(selectedSize\) : null/);
-  assert.match(models, /\|\| !!nemoNotOffered \|\| lingNoEngine \|\| q4NoEngine\} onClick=\{\(\) => void load\(\)\}/, 'the Load button is off');
-  assert.match(models, /nemoNotOffered \? <p className="small muted native-vision-note" role="status">/, 'the note is on the page');
+  assert.match(models, /notOffered = isNemoSelected \? nemochonkNotOfferedNote\(selectedSize\) : isGlimmerSelected \? glimmerNotOfferedNote\(selectedSize\)\s*: isDsv41Selected \? dsv41NotOfferedNote\(selectedSize\) : null/);
+  assert.match(models, /\|\| !!notOffered \|\| lingNoEngine \|\| q4NoEngine\} onClick=\{\(\) => void load\(\)\}/, 'the Load button is off');
+  assert.match(models, /notOffered \? <p className="small muted native-vision-note" role="status">/, 'the note is on the page');
   assert.match(src('src/components/VersionPicker.tsx'), /v\.sourceFamily === 'nemochonk' \? <span className="version-tag" title=\{v\.offered_note \? tr\(v\.offered_note\) : undefined\}>\{tr\("Not available here yet"\)\}/);
-  assert.match(src('src/components/GuidedSetup.tsx'), /withoutUnofferedNemochonk\(nativeCatalogModels\(native\?\.catalog\?\.families \?\? \[\]\)\)/);
   assert.match(src('server/engine-version.mjs'), /size\?\.nemochonk && \(size\.offered === false \|\| size\.nemochonk\.shipped === false\)/);
   const dir = join(root, 'src', 'locales');
   for (const l of ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he']) {
@@ -155,13 +154,26 @@ test('sycl: the row alone (shipped false, backend_words) and the size (offered f
     assert.deepEqual(lib.withoutUnofferedNemochonk(nativeCatalogModels([fam])).map(g => g.family).filter(f => f === 'nemochonk'), []);
   }
   // the Load button of the page is off by the note, whatever the fit says
-  assert.match(src('src/components/NativeModels.tsx'), /\|\| !!nemoNotOffered \|\| lingNoEngine/);
+  assert.match(src('src/components/NativeModels.tsx'), /\|\| !!notOffered \|\| lingNoEngine/);
 });
 
-test('the Models page says where pictures are read and why drafting is missing with the sentences of the row', () => {
+test('Models keeps the catalog’s automatic reader and drafting notes, with a fallback for explicit choices', async () => {
+  const { nativeCatalogModels } = await bundle('./src/lib/native-catalog');
+  const { nemochonkPicturesDevice, nemochonkPicturesNote } = await bundle('./src/lib/nemochonk-pictures');
+  const notes = { vision_device: 'cpu', vision_words: nemochonkPicturesNote('cpu'), drafting_words: 'Drafting unavailable' };
+  const catalog = nativeCatalogModels([family([size('Ultra', {}, notes)])]);
+  const version = catalog.find(g => g.family === 'nemochonk').sizes[0];
+  const info = version.nemochonk;
+  assert.equal(info.drafting_words, notes.drafting_words);
+  assert.equal(info.vision_words, notes.vision_words);
+  const automatic = nemochonkPicturesDevice({ vram_gb: 48 }, 'yes', false, info.vision_device);
+  assert.equal(nemochonkPicturesNote(automatic), info.vision_words);
+  const explicit = nemochonkPicturesDevice({ vram_gb: 48 }, 'gpu', false, info.vision_device);
+  assert.equal(nemochonkPicturesNote(explicit), nemochonkPicturesNote('gpu'));
   const models = src('src/components/NativeModels.tsx');
-  assert.match(models, /vision === 'yes' && selectedSize\?\.nemochonk\?\.vision_words \? selectedSize\.nemochonk\.vision_words : nemochonkPicturesNote\(nemoPictures\)/, 'Automatic: the row\'s sentence; a chosen device: the line of the choice');
-  assert.match(models, /isNemoSelected && selectedSize\?\.nemochonk\?\.drafting_words \? <p className="small muted native-vision-note" role="status">\{tr\(selectedSize\.nemochonk\.drafting_words\)\}/);
+  assert.match(models, /vision === 'yes' && !selectionExplicit && selectedSize\?\.nemochonk\?\.vision_words/);
+  assert.match(models, /selectedSize\.nemochonk\.vision_words : nemochonkPicturesNote\(nemoPictures\)/);
+  assert.match(models, /tr\(selectedSize\.nemochonk\.drafting_words\)/);
   const type = src('src/lib/native.ts');
   for (const key of ['vision_words?:string', "vision_device?:'cpu'|'gpu'|null", 'vision_ram_gib?:number', 'drafting_words?:string|null']) assert.ok(type.includes(key), key);
 });

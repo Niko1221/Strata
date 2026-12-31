@@ -1059,6 +1059,125 @@ void unit_tests() {
         SuffixDrafter::set_v2_default(saved_v2);
         SuffixDrafter::set_sam_default(saved_sam);
     }
+    // 13. Opt-in STRATA_SFX_RAW_GUARD=1 (Table A/B separation + miss_cooldown hysteresis) &
+    //     STRATA_SPEC_MID_SPLICE=1 8-gram long-order index (default-off invariance, non-mutating propose_after).
+    {
+        // 13a. Default-off invariance
+        {
+            SuffixDrafter d;
+            check(!d.raw_guard_enabled() && !d.long8_index_enabled() && d.raw_guard_cooldown() == 0,
+                  "raw_guard and long8_index are default-off");
+        }
+        // 13b. Table A (prompt) bans noisy 3-grams while allowing >=4-grams with >=4 continuation tokens;
+        //      Table B (generated) beats Table A on equal match length and allows 3-gram fast-lock (>=7 cont).
+        {
+            SuffixDrafter d(3, 32, 4096);
+            d.set_raw_guard(true);
+            // Prompt has 3-gram {10,11,12} -> {700..709} (only 3-gram match), AND 4-gram {20,21,22,23} -> {800..809}
+            const std::vector<int32_t> prompt = {
+                1, 10, 11, 12, 700, 701, 702, 703, 704, 705, 706, 707,
+                2, 20, 21, 22, 23, 800, 801, 802, 803, 804, 805, 806, 807
+            };
+            d.append(prompt.data(), prompt.size());
+            d.set_prompt_len(prompt.size());
+            // Query prompt 3-gram {99, 10, 11, 12} -> MUST BE REJECTED under raw_guard (no prompt 3-grams)!
+            const int32_t q3[] = {99, 10, 11, 12};
+            d.append(q3, 4);
+            int32_t out[16] = {};
+            check(d.propose(8, out) == 0, "raw_guard blocks noisy prompt-only 3-gram matches");
+
+            // Query prompt 4-gram {98, 20, 21, 22, 23} -> MUST HIT Table A (prompt 4-gram with >=4 cont)!
+            const int32_t q4[] = {98, 20, 21, 22, 23};
+            d.append(q4, 5);
+            const int k4 = d.propose(6, out);
+            check(k4 == 6 && out[0] == 800 && d.last_source() == 1 && d.last_match() == 4,
+                  "raw_guard accepts prompt 4-gram match with >=4 continuation tokens");
+
+            // Now add same 4-gram {20,21,22,23} inside Table B (generated output) -> {900..907};
+            // Table B MUST beat Table A on equal match length!
+            const int32_t gen_b[] = {97, 20, 21, 22, 23, 900, 901, 902, 903, 904, 905, 906, 907, 96, 20, 21, 22, 23};
+            d.append(gen_b, sizeof(gen_b) / sizeof(gen_b[0]));
+            const int kb = d.propose(6, out);
+            check(kb == 6 && out[0] == 900 && d.last_source() == 1 && d.last_match() == 4,
+                  "raw_guard Table B (generated) beats Table A (prompt) on equal match length");
+
+            // Table B 3-gram fast-lock (>=7 continuation tokens, gen_len >= 8, miss_cooldown == 0)
+            const int32_t gen3[] = {31, 32, 33, 601, 602, 603, 604, 605, 606, 607, 608, 95, 31, 32, 33};
+            d.append(gen3, sizeof(gen3) / sizeof(gen3[0]));
+            const int k3b = d.propose(6, out);
+            check(k3b == 6 && out[0] == 601 && d.last_match() == 3,
+                  "raw_guard Table B 3-gram fast-lock fires when cooldown==0 and cont>=7");
+
+            // Miss cooldown hysteresis: 0-accept miss sets miss_cooldown=2 -> blocks 3-gram & 4-gram,
+            // allows >=5-gram, and 2 tick_raw_guard_round() calls restore cooldown==0!
+            d.observe(k3b, 0, 1);
+            check(d.raw_guard_cooldown() == 2, "raw_guard sets miss_cooldown=2 on 0-accept raw miss");
+            check(d.propose(6, out) == 0, "raw_guard suppresses Table B 3-gram during miss_cooldown");
+
+            // propose_after() MUST NOT mutate miss_cooldown or committed last_source/last_match!
+            const int32_t ext_miss[] = {94, 20, 21, 22, 23};
+            int pm = -1, ps = -1;
+            const int kpa = d.propose_after(ext_miss, 5, 6, out, &pm, &ps);
+            check(kpa == 0 && d.raw_guard_cooldown() == 2,
+                  "raw_guard suppresses 4-gram during cooldown and propose_after preserves cooldown");
+
+            // Strong >=5-gram still passes during cooldown!
+            const int32_t ext_5[] = {97, 20, 21, 22, 23};
+            const int kpa5 = d.propose_after(ext_5, 5, 6, out, &pm, &ps);
+            check(kpa5 == 6 && out[0] == 900 && pm == 5 && d.raw_guard_cooldown() == 2,
+                  "raw_guard allows strong >=5-gram during cooldown without mutating state");
+
+            d.tick_raw_guard_round();
+            check(d.raw_guard_cooldown() == 1, "first tick_raw_guard_round decrements cooldown 2->1");
+            d.tick_raw_guard_round();
+            check(d.raw_guard_cooldown() == 0, "second tick_raw_guard_round restores cooldown 1->0");
+            const int k_rec = d.propose(6, out);
+            check(k_rec == 6 && out[0] == 601, "raw_guard Table B 3-gram recovers after cooldown expires");
+
+            // Positive accept immediately clears cooldown
+            d.observe(k_rec, 0, 1);
+            check(d.raw_guard_cooldown() == 2, "cooldown re-arms on miss");
+            d.observe(k_rec, 2, 1);
+            check(d.raw_guard_cooldown() == 0, "raw_guard clears cooldown immediately on accept >= 1");
+        }
+        // 13c. Batch order (set_prompt_len BEFORE append) matches CLI order (append BEFORE set_prompt_len)
+        {
+            const std::vector<int32_t> p = {5, 6, 7, 8, 9, 400, 401, 402, 403, 404, 405};
+            const std::vector<int32_t> r = {99, 6, 7, 8, 9};
+            SuffixDrafter d_cli(3, 32, 1024), d_bat(3, 32, 1024);
+            d_cli.set_raw_guard(true);
+            d_bat.set_raw_guard(true);
+            d_cli.append(p.data(), p.size()); d_cli.set_prompt_len(p.size()); d_cli.append(r.data(), r.size());
+            d_bat.set_prompt_len(p.size()); d_bat.append(p.data(), p.size()); d_bat.append(r.data(), r.size());
+            int32_t o1[8] = {}, o2[8] = {};
+            const int k1 = d_cli.propose(6, o1), k2 = d_bat.propose(6, o2);
+            check(k1 == 6 && k2 == 6 && o1[0] == 400 && o2[0] == 400 && d_cli.last_match() == d_bat.last_match(),
+                  "raw_guard batch order matches CLI order bit-for-bit");
+        }
+        // 13d. 8-gram long-order index recovers 8-gram match even after flooding 3-gram and 6-gram buckets
+        {
+            SuffixDrafter d8(3, 32, 4096);
+            d8.set_long8_index(true);
+            // Put unique 8-gram {10,11,12,13,14,15,16,17} -> {501,502,503,504}
+            const int32_t g8[] = {10, 11, 12, 13, 14, 15, 16, 17, 501, 502, 503, 504};
+            d8.append(g8, 12);
+            // Flood trailing 6-gram {12,13,14,15,16,17} WAYS+2 times so table6_ and table_ evict g8!
+            for (int i = 0; i < SuffixDrafter::WAYS + 2; ++i) {
+                const int32_t decoy[] = {900 + i, 910 + i, 12, 13, 14, 15, 16, 17, 700 + i, 710 + i, 720 + i, 730 + i};
+                d8.append(decoy, 12);
+            }
+            const int32_t pfx[] = {999, 10, 11, 12, 13};
+            d8.append(pfx, 5);
+            const int32_t extra[] = {14, 15, 16, 17};
+            int32_t out[8] = {};
+            int pm = 0, ps = 0;
+            const int k8 = d8.propose_after(extra, 4, 4, out, &pm, &ps);
+            check(k8 == 4 && out[0] == 501 && out[3] == 504 && pm == 8 && ps == 1,
+                  "long8_index recovers 8-gram propose_after match despite 3-gram & 6-gram eviction");
+            check(d8.last_match() == 0 && d8.last_source() == 0,
+                  "long8_index propose_after does not mutate committed state");
+        }
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 

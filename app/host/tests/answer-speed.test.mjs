@@ -38,7 +38,10 @@ test('drafted tokens are not output: the speed uses the engine count, whatever w
 test("another chat's requests on the same engine are not this turn's", () => {
   const stranger = { time: 1011.0, prompt_tokens: 10, reused: 0, prompt_ms: 100, decode_ms: 1000, engine_generated: 10 };
   const r = sumEngineRequests([REAL[1], stranger], { since: 1009_000, attempts: 1 });
-  assert.equal(r.tokens, 10);           // the newest one only: the turn made one model request
+  assert.equal(r, null, 'the most recent request may belong to a different chat');
+  assert.equal(sumEngineRequests([stranger], { since: 1009_000, attempts: 1, expectedTokens: 73 }), null);
+  assert.equal(sumEngineRequests(REAL, { since: 1009_000, attempts: 2 }), null);
+  assert.equal(sumEngineRequests(REAL, { since: 1009_000, attempts: 1, expectedTokens: 73 }).tokens, 73);
   assert.equal(sumEngineRequests([], { since: 0 }), null);
   assert.equal(sumEngineRequests([{ time: 5, engine_generated: 5, decode_ms: 0 }], { since: 0 }), null);
 });
@@ -59,12 +62,15 @@ const chunk = (attemptId, c) => ({ type: 'assistant-stream', frame: { type: 'chu
 test('the finished agent turn shows the engine speed and the prompt reading speed', () => {
   const p = new TurnProjector({ startedAt: Date.now() });
   p.consume(chunk('a1', { type: 'text-delta', text: 'Done.' }));
-  p.consume(chunk('a1', { type: 'usage', usage: { inputTokens: 308, outputTokens: 73 } }));
+  p.consume(chunk('a1', { type: 'usage', usage: { inputTokens: 208, cacheReadTokens: 100, outputTokens: 73 } }));
   p.ended = { kind: 'completed' };
   const done = p.finish({ model: 'm', contextMax: 32768, engine: { tps: 65.9, promptTps: 254.1 } }).find(f => f.type === 'done');
   assert.equal(done.tps, 65.9);
   assert.equal(done.promptTps, 254.1);
   assert.equal(done.tokensOut, 73);
+  assert.equal(done.tokensIn, 308);
+  assert.equal(done.cachedTokens, 100);
+  assert.equal(done.source, 'engine');
 });
 
 test('a short reply still gets a speed (it used to come out empty under 0.3 s of streaming)', () => {

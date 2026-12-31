@@ -14,12 +14,13 @@ from serve import hip_graph_env as G  # noqa: E402
 RX6000 = ["gfx1030", "gfx1031", "gfx1032"]
 RX7000 = ["gfx1100", "gfx1101", "gfx1102", "gfx1151"]
 RX9000 = ["gfx1200", "gfx1201"]
-HIP = {"exe": "component:strata", "backend": "hip"}
+HIP = {"exe": "component:strata", "backend": "hip", "parallel": 2}
+HIP_SINGLE = {"exe": "component:strata", "backend": "hip"}
 
 
-def run(cfg, env=None, *, cards=None, built=None):
+def run(cfg, env=None, *, cards=None, built=None, platform="linux"):
     env = {} if env is None else dict(env)
-    return G.with_gfx103_graph_env(cfg, env, cards=cards, built=built, announce=False)
+    return G.with_gfx103_graph_env(cfg, env, cards=cards, built=built, platform=platform, announce=False)
 
 
 class Gfx103(unittest.TestCase):
@@ -31,6 +32,11 @@ class Gfx103(unittest.TestCase):
 
     def test_gfx1031_card_gets_it(self):
         self.assertEqual(run(HIP, built=[], cards={0: "gfx1031:xnack-"}).get(G.GRAPH_SEGMENT_ENV), "0")
+
+    def test_single_chat_and_windows_stay_off(self):
+        # A11 (#10357): single-chat and Windows never set DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=0
+        self.assertNotIn(G.GRAPH_SEGMENT_ENV, run(HIP_SINGLE, built=RX6000, cards={0: "gfx1030"}, platform="linux"))
+        self.assertNotIn(G.GRAPH_SEGMENT_ENV, run(HIP, built=RX6000, cards={0: "gfx1030"}, platform="win32"))
 
     def test_person_value_wins(self):
         env = run(HIP, {G.GRAPH_SEGMENT_ENV: "1"}, built=RX6000, cards={0: "gfx1031"})

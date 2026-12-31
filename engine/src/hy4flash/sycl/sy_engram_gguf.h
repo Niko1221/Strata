@@ -42,6 +42,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "sy_common.h"
 #include "sy_gguf_loader.h"
+#include "sy_gguf_tables.hpp"
 #include "sy_kernels.h"
 
 namespace hy4s {
@@ -261,27 +262,100 @@ inline float fp8_e4m3_to_f32_dev(uint8_t b) {
     return sycl::bit_cast<float>(sign | fexp | fman);
 }
 
-// Decode [T][16][96] FP8 E4M3 bytes -> RMSNorm96 (kEngramEps) * lookup_norm[16][96] * valid[T][16] -> half[T][1536]
-inline void engram_rows_fp8(const uint8_t* raw_fp8, const float* lnw /*[16][96]*/,
-                            const uint8_t* valid /*[T][16]*/, half* r, int T) {
+inline size_t engram_table_row_bytes(uint32_t gtype) {
+    switch (gtype) {
+        case 43u: return 96u;   // F8_E4M3 (96 x 1 B)
+        case 30u: return 192u;  // BF16 (96 x 2 B)
+        case 20u: return 54u;   // IQ4_NL (3 x 18 B)
+        case 8u:  return 102u;  // Q8_0 (3 x 34 B)
+        case 1u:  return 192u;  // F16 (96 x 2 B)
+        case 0u:  return 384u;  // F32 (96 x 4 B)
+        default:  return 0u;
+    }
+}
+
+inline const char* engram_table_type_name(uint32_t gtype) {
+    switch (gtype) {
+        case 43u: return "F8_E4M3";
+        case 30u: return "BF16";
+        case 20u: return "IQ4_NL";
+        case 8u:  return "Q8_0";
+        case 1u:  return "F16";
+        case 0u:  return "F32";
+        default:  return "UNKNOWN";
+    }
+}
+
+// Decode [T][16][row_bytes] Engram rows (F8_E4M3(43), BF16(30), IQ4_NL(20), Q8_0(8), F16(1), F32(0))
+// -> RMSNorm96 (kEngramEps) * lookup_norm[16][96] * valid[T][16] -> half[T][1536]
+template <uint32_t GTYPE>
+inline void k_engram_rows_gguf_t(const uint8_t* raw, const float* lnw /*[16][96]*/,
+                                 const uint8_t* valid /*[T][16]*/, half* r, int T,
+                                 const int8_t* iq4nl) {
+    constexpr size_t RB = (GTYPE == 43u) ? 96u
+                        : (GTYPE == 30u) ? 192u
+                        : (GTYPE == 20u) ? 54u
+                        : (GTYPE == 8u)  ? 102u
+                        : (GTYPE == 1u)  ? 192u
+                                         : 384u;
     Q().parallel_for(NR(T, 512), [=](sycl::nd_item<1> it) REQD_SG32 {
         const int t = static_cast<int>(it.get_group(0));
-        const int c = static_cast<int>(it.get_local_id(0)) >> 5;   // 0..15
-        const int lane = static_cast<int>(it.get_local_id(0)) & 31; // 0..31
-        const uint8_t* row = raw_fp8 + (static_cast<size_t>(t) * 16 + c) * 96;
+        const int c = static_cast<int>(it.get_local_id(0)) >> 5;     // 0..15
+        const int lane = static_cast<int>(it.get_local_id(0)) & 31;  // 0..31
+        const uint8_t* row = raw + (static_cast<size_t>(t) * 16 + c) * RB;
         float v[3], ss = 0.0f;
+#pragma unroll
         for (int j = 0; j < 3; ++j) {
-            v[j] = fp8_e4m3_to_f32_dev(row[lane + 32 * j]);
+            const int k = lane + 32 * j;
+            if constexpr (GTYPE == 43u) {
+                v[j] = fp8_e4m3_to_f32_dev(row[k]);
+            } else if constexpr (GTYPE == 30u) {
+                v[j] = sycl::bit_cast<float>(static_cast<uint32_t>(ld16(row + 2 * k)) << 16);
+            } else if constexpr (GTYPE == 20u) {
+                const uint8_t* blk = row + static_cast<size_t>(j) * 18;
+                const float d = h2f_bits(ld16(blk));
+                const uint32_t nib = (lane < 16) ? (blk[2 + lane] & 15u) : (blk[2 + lane - 16] >> 4);
+                v[j] = d * static_cast<float>(iq4nl[nib]);
+            } else if constexpr (GTYPE == 8u) {
+                const uint8_t* blk = row + static_cast<size_t>(j) * 34;
+                const float d = h2f_bits(ld16(blk));
+                v[j] = d * static_cast<float>(static_cast<int8_t>(blk[2 + lane]));
+            } else if constexpr (GTYPE == 1u) {
+                v[j] = h2f_bits(ld16(row + 2 * k));
+            } else {
+                v[j] = reinterpret_cast<const float*>(row)[k];
+            }
             ss += v[j] * v[j];
         }
         ss = sg_sum(it, ss);
         const float inv = sycl::rsqrt(ss / 96.0f + kEngramEps);
         const float vm = valid[static_cast<size_t>(t) * 16 + c] ? 1.0f : 0.0f;
+#pragma unroll
         for (int j = 0; j < 3; ++j) {
             const int idx = c * 96 + lane + 32 * j;
             r[static_cast<size_t>(t) * 1536 + idx] = static_cast<half>(v[j] * inv * lnw[idx] * vm);
         }
     });
+}
+
+inline void engram_rows_fp8(const uint8_t* raw_fp8, const float* lnw /*[16][96]*/,
+                            const uint8_t* valid /*[T][16]*/, half* r, int T) {
+    k_engram_rows_gguf_t<43u>(raw_fp8, lnw, valid, r, T, nullptr);
+}
+
+inline void engram_rows_gguf(uint32_t table_type, const uint8_t* raw, const float* lnw /*[16][96]*/,
+                             const uint8_t* valid /*[T][16]*/, half* r, int T) {
+    switch (table_type) {
+        case 43u: k_engram_rows_gguf_t<43u>(raw, lnw, valid, r, T, nullptr); break;
+        case 30u: k_engram_rows_gguf_t<30u>(raw, lnw, valid, r, T, nullptr); break;
+        case 20u: k_engram_rows_gguf_t<20u>(raw, lnw, valid, r, T, gguf_dev_tables(Q()).kvalues_iq4nl); break;
+        case 8u:  k_engram_rows_gguf_t<8u>(raw, lnw, valid, r, T, nullptr); break;
+        case 1u:  k_engram_rows_gguf_t<1u>(raw, lnw, valid, r, T, nullptr); break;
+        case 0u:  k_engram_rows_gguf_t<0u>(raw, lnw, valid, r, T, nullptr); break;
+        default:
+            std::fprintf(stderr, "engram_rows_gguf: unsupported table_type %u\n", table_type);
+            std::abort();
+    }
 }
 
 // GGUF Engram apply: fused `engram_kv.weight` outputs layout [T][5][3072] (slices 0..3 = keys, slice 4 = value)!
@@ -466,14 +540,15 @@ struct GgufEngramStats {
     uint64_t lru_hits = 0;
     uint64_t page_reads = 0;
     uint64_t bytes_read = 0;
+    uint64_t qd64_batches = 0;
     double io_seconds = 0.0;
 };
 
 class GgufEngramPrefetcher {
 public:
     static constexpr size_t kRowBytes = 96;
-    static constexpr size_t kLruSlots = 262144;  // 256K rows = 24 MiB direct-mapped cache
-    static constexpr uint64_t kRamPinMinAvailBytes = 192ull << 30;  // Only auto-pin 63 GB Shard 2 at >= 192 GiB RAM!
+    static constexpr size_t kLruSlots = 262144;  // 256K-row direct-mapped cache
+    static constexpr uint64_t kRamPinMinAvailBytes = 192ull << 30;  // Only auto-pin full table at >= 192 GiB RAM!
 
     GgufEngramPrefetcher() = default;
     ~GgufEngramPrefetcher() { close(); }
@@ -482,39 +557,51 @@ public:
         close();
         meta_ = meta;
         if (!meta_.valid) {
-            err = "GGUF Engram metadata incomplete in Shard 1";
+            err = "GGUF Engram metadata incomplete in trunk GGUF";
             return false;
         }
-        if (!verify_hy41_shard2_sha256(shard2_path, err)) return false;
 
         try {
             strata::GgufFile gf2(shard2_path);
             const auto* te = gf2.find("per_layer_token_embd.weight");
             if (!te) {
-                err = "Shard 2 missing tensor 'per_layer_token_embd.weight'";
+                err = "Engram GGUF missing tensor 'per_layer_token_embd.weight'";
                 return false;
             }
-            if (te->type != 43u) {  // 43 = F8_E4M3
-                err = "Shard 2 per_layer_token_embd.weight is not F8_E4M3(43)";
+            const size_t rb = engram_table_row_bytes(te->type);
+            if (rb == 0u) {
+                err = "Engram per_layer_token_embd.weight has unsupported GGUF type " + std::to_string(te->type) +
+                      " (expected F8_E4M3(43), BF16(30), IQ4_NL(20), Q8_0(8), F16(1), or F32(0))";
                 return false;
             }
+            table_type_ = te->type;
+            row_bytes_ = rb;
             data_offset_ = gf2.data_start() + te->offset;
             total_rows_ = (te->shape.size() >= 2) ? te->shape[1] : meta_.total_rows;
         } catch (const std::exception& e) {
-            err = std::string("Shard 2 GGUF header parse failed: ") + e.what();
+            err = std::string("Engram GGUF header parse failed: ") + e.what();
             return false;
         }
 
-        // Check if host has >= 192 GiB free RAM -> auto-pin Shard 2 in RAM; otherwise SSD + 256K LRU
+        // Strict full SHA-256 verification for 63.36 GB AngelSlim F8_E4M3 Shard 2 (rejects exact-same-size Hy4.0 trap!)
+        std::error_code ec;
+        const uint64_t fsz = std::filesystem::file_size(shard2_path, ec);
+        file_size_ = ec ? (data_offset_ + total_rows_ * row_bytes_) : fsz;
+        if (table_type_ == 43u && !ec && fsz == kHy41Shard2ExpectedBytes) {
+            if (!verify_hy41_shard2_sha256(shard2_path, err)) return false;
+        }
+
+        // Check if host has sufficient free RAM -> auto-pin table in RAM; otherwise SSD + 256K LRU
+        const uint64_t total_b = total_rows_ * row_bytes_;
         bool pin_ram = false;
         if (const char* env_pin = std::getenv("HY4S_ENGRAM_RAM")) {
             pin_ram = (env_pin[0] == '1');
         } else {
-            pin_ram = (host_avail_ram_bytes() >= kRamPinMinAvailBytes);
+            const uint64_t min_avail = std::max<uint64_t>(kRamPinMinAvailBytes, total_b + (32ull << 30));
+            pin_ram = (host_avail_ram_bytes() >= min_avail);
         }
 
         if (pin_ram) {
-            const uint64_t total_b = total_rows_ * kRowBytes;
             FILE* f = std::fopen(shard2_path.c_str(), "rb");
             if (f) {
                 try {
@@ -528,9 +615,10 @@ public:
                     std::fclose(f);
                     if (rd == ram_table_.size()) {
                         ram_pinned_ = true;
-                        fprintf(stderr, "[engram-gguf] pinned Shard 2 FP8 table in RAM (%.2f GiB, %llu rows)\n",
+                        fprintf(stderr, "[engram-gguf] pinned %s table in RAM (%.2f GiB, %llu rows, %zu B/row)\n",
+                                engram_table_type_name(table_type_),
                                 static_cast<double>(total_b) / 1073741824.0,
-                                static_cast<unsigned long long>(total_rows_));
+                                static_cast<unsigned long long>(total_rows_), row_bytes_);
                     } else {
                         ram_table_.clear();
                     }
@@ -550,6 +638,9 @@ public:
                 err = "CreateFileA(FILE_FLAG_OVERLAPPED) failed for " + shard2_path;
                 return false;
             }
+            for (size_t i = 0; i < kAsyncQd; ++i) {
+                ov_events_[i] = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+            }
 #else
             fd_ = ::open(shard2_path.c_str(), O_RDONLY);
             if (fd_ < 0) {
@@ -558,10 +649,11 @@ public:
             }
 #endif
             lru_keys_.assign(kLruSlots, ~0ull);
-            lru_vals_.resize(kLruSlots * kRowBytes);
-            fprintf(stderr, "[engram-gguf] SSD async prefetcher ready (data_start=%llu, %llu FP8 rows, 256K-row LRU)\n",
+            lru_vals_.resize(kLruSlots * row_bytes_);
+            fprintf(stderr, "[engram-gguf] SSD async prefetcher ready (%s, data_start=%llu, %llu rows, %zu B/row, 256K-row LRU)\n",
+                    engram_table_type_name(table_type_),
                     static_cast<unsigned long long>(data_offset_),
-                    static_cast<unsigned long long>(total_rows_));
+                    static_cast<unsigned long long>(total_rows_), row_bytes_);
         }
 
         open_ = true;
@@ -572,6 +664,9 @@ public:
     void close() {
         cancel_all();
 #ifdef _WIN32
+        for (size_t i = 0; i < kAsyncQd; ++i) {
+            if (ov_events_[i]) { CloseHandle(ov_events_[i]); ov_events_[i] = nullptr; }
+        }
         if (hfile_ != INVALID_HANDLE_VALUE) { CloseHandle(hfile_); hfile_ = INVALID_HANDLE_VALUE; }
 #else
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
@@ -581,9 +676,13 @@ public:
         lru_vals_.clear();
         ram_pinned_ = false;
         open_ = false;
+        table_type_ = 43u;
+        row_bytes_ = kRowBytes;
     }
 
     bool ready() const { return open_; }
+    uint32_t table_type() const { return table_type_; }
+    size_t row_bytes() const { return row_bytes_; }
     const GgufEngramMeta& meta() const { return meta_; }
     const GgufEngramStats& stats() const { return stats_; }
 
@@ -603,15 +702,16 @@ public:
         gen_.fetch_add(1, std::memory_order_acq_rel);
     }
 
-    // Fetch FP8 E4M3 rows for a set of row IDs with 4 KiB page coalescing + 256K direct-mapped LRU cache.
-    bool fetch_rows(const uint64_t* ids, size_t n, uint8_t* out_fp8, std::string& err, uint64_t gen_expected = 0) {
+    // Fetch raw Engram rows for a set of row IDs with 4 KiB page coalescing + 256K direct-mapped LRU cache.
+    bool fetch_rows(const uint64_t* ids, size_t n, uint8_t* out_raw, std::string& err, uint64_t gen_expected = 0) {
         if (!open_) { err = "engram prefetcher not open"; return false; }
+        const size_t rb = row_bytes_;
         stats_.lookups += n;
         if (ram_pinned_) {
             stats_.ram_hits += n;
             for (size_t i = 0; i < n; ++i) {
                 const uint64_t r = ids[i] < total_rows_ ? ids[i] : 0ull;
-                std::memcpy(out_fp8 + i * kRowBytes, ram_table_.data() + r * kRowBytes, kRowBytes);
+                std::memcpy(out_raw + i * rb, ram_table_.data() + r * rb, rb);
             }
             return true;
         }
@@ -630,10 +730,10 @@ public:
                 const uint64_t r = ids[i] < total_rows_ ? ids[i] : 0ull;
                 const size_t slot = static_cast<size_t>((r * 0x9E3779B97F4A7C15ull) >> 46) & (kLruSlots - 1);
                 if (lru_keys_[slot] == r) {
-                    std::memcpy(out_fp8 + i * kRowBytes, lru_vals_.data() + slot * kRowBytes, kRowBytes);
+                    std::memcpy(out_raw + i * rb, lru_vals_.data() + slot * rb, rb);
                     ++stats_.lru_hits;
                 } else {
-                    misses.push_back({r, data_offset_ + r * kRowBytes, i});
+                    misses.push_back({r, data_offset_ + r * rb, i});
                 }
             }
         }
@@ -653,7 +753,8 @@ public:
         constexpr size_t kMaxSpan = 65536u;
         for (size_t i = 0; i < misses.size(); ++i) {
             const uint64_t p_lo = misses[i].byte_off & ~(kPage - 1);
-            const uint64_t p_hi = (misses[i].byte_off + kRowBytes + kPage - 1) & ~(kPage - 1);
+            uint64_t p_hi = (misses[i].byte_off + rb + kPage - 1) & ~(kPage - 1);
+            if (file_size_ > 0 && p_hi > file_size_) p_hi = file_size_;
             if (!spans.empty() && p_lo <= spans.back().off + spans.back().len &&
                 (p_hi - spans.back().off) <= kMaxSpan) {
                 spans.back().len = static_cast<size_t>(std::max<uint64_t>(spans.back().off + spans.back().len, p_hi) - spans.back().off);
@@ -663,7 +764,198 @@ public:
             }
         }
 
-        // Execute coalesced page reads (parallel batches of up to 8 concurrent I/Os on Windows OVERLAPPED or Linux pread)
+        // Execute coalesced page reads with high queue-depth (QD=64 Windows OVERLAPPED / parallel Linux pread)
+        // so NVMe saturates 200K+ IOPS instead of stalling at QD=1 (~8K IOPS)!
+        const size_t n_spans = spans.size();
+#ifdef _WIN32
+        if (n_spans > 1 && ov_events_[0] != nullptr) {
+            std::lock_guard<std::mutex> io_lk(io_mu_);
+            const size_t qd = std::min<size_t>(kAsyncQd, n_spans);
+            std::vector<std::vector<uint8_t>> bufs(qd, std::vector<uint8_t>(kMaxSpan));
+            std::vector<OVERLAPPED> ovs(qd);
+            std::vector<size_t> slot_span(qd, ~size_t(0));
+            std::vector<HANDLE> active_ev;
+            std::vector<size_t> active_slot;
+            active_ev.reserve(qd);
+            active_slot.reserve(qd);
+
+            size_t next_sp = 0;
+            size_t inflight = 0;
+            bool cancelled = false;
+            bool io_err = false;
+            ++stats_.qd64_batches;
+
+            auto retire_slot = [&](size_t sl) -> bool {
+                const size_t si = slot_span[sl];
+                slot_span[sl] = ~size_t(0);
+                const auto& sp = spans[si];
+                DWORD got = 0;
+                if (!GetOverlappedResult(hfile_, &ovs[sl], &got, TRUE) || got < sp.len) {
+                    err = "OVERLAPPED ReadFile failed on Engram table at offset " + std::to_string(sp.off);
+                    io_err = true;
+                    return false;
+                }
+                ++stats_.page_reads;
+                stats_.bytes_read += sp.len;
+                std::lock_guard<std::mutex> lk(lru_mu_);
+                for (size_t m = sp.first_m; m <= sp.last_m; ++m) {
+                    const size_t rel = static_cast<size_t>(misses[m].byte_off - sp.off);
+                    const uint8_t* src = bufs[sl].data() + rel;
+                    std::memcpy(out_raw + misses[m].out_idx * rb, src, rb);
+                    const uint64_t r = misses[m].row;
+                    const size_t lslot = static_cast<size_t>((r * 0x9E3779B97F4A7C15ull) >> 46) & (kLruSlots - 1);
+                    lru_keys_[lslot] = r;
+                    std::memcpy(lru_vals_.data() + lslot * rb, src, rb);
+                }
+                return true;
+            };
+
+            auto submit_slot = [&](size_t sl, size_t si) -> bool {
+                const auto& sp = spans[si];
+                std::memset(&ovs[sl], 0, sizeof(OVERLAPPED));
+                ovs[sl].Offset = static_cast<DWORD>(sp.off & 0xFFFFFFFFull);
+                ovs[sl].OffsetHigh = static_cast<DWORD>(sp.off >> 32);
+                ovs[sl].hEvent = ov_events_[sl];
+                ResetEvent(ov_events_[sl]);
+                DWORD got = 0;
+                BOOL ok = ReadFile(hfile_, bufs[sl].data(), static_cast<DWORD>(sp.len), &got, &ovs[sl]);
+                if (ok) {
+                    // Completed synchronously (e.g. OS page cache hit!) — retire immediately!
+                    slot_span[sl] = si;
+                    ++stats_.page_reads;
+                    stats_.bytes_read += sp.len;
+                    std::lock_guard<std::mutex> lk(lru_mu_);
+                    for (size_t m = sp.first_m; m <= sp.last_m; ++m) {
+                        const size_t rel = static_cast<size_t>(misses[m].byte_off - sp.off);
+                        const uint8_t* src = bufs[sl].data() + rel;
+                        std::memcpy(out_raw + misses[m].out_idx * rb, src, rb);
+                        const uint64_t r = misses[m].row;
+                        const size_t lslot = static_cast<size_t>((r * 0x9E3779B97F4A7C15ull) >> 46) & (kLruSlots - 1);
+                        lru_keys_[lslot] = r;
+                        std::memcpy(lru_vals_.data() + lslot * rb, src, rb);
+                    }
+                    slot_span[sl] = ~size_t(0);
+                    return true;
+                }
+                if (GetLastError() != ERROR_IO_PENDING) {
+                    err = "OVERLAPPED ReadFile submit failed on Engram table at offset " + std::to_string(sp.off);
+                    io_err = true;
+                    return false;
+                }
+                slot_span[sl] = si;
+                ++inflight;
+                return true;
+            };
+
+            while ((next_sp < n_spans && !cancelled && !io_err) || inflight > 0) {
+                while (next_sp < n_spans && inflight < qd && !cancelled && !io_err) {
+                    if (gen_expected != 0 && gen_.load(std::memory_order_acquire) != gen_expected) {
+                        cancelled = true;
+                        break;
+                    }
+                    size_t free_sl = qd;
+                    for (size_t sl = 0; sl < qd; ++sl) {
+                        if (slot_span[sl] == ~size_t(0)) { free_sl = sl; break; }
+                    }
+                    if (free_sl == qd) break;
+                    if (!submit_slot(free_sl, next_sp++)) break;
+                }
+                if (inflight == 0) break;
+
+                active_ev.clear();
+                active_slot.clear();
+                for (size_t sl = 0; sl < qd; ++sl) {
+                    if (slot_span[sl] != ~size_t(0)) {
+                        active_ev.push_back(ov_events_[sl]);
+                        active_slot.push_back(sl);
+                    }
+                }
+                const DWORD n_wait = static_cast<DWORD>(std::min<size_t>(active_ev.size(), MAXIMUM_WAIT_OBJECTS));
+                DWORD wr = WaitForMultipleObjects(n_wait, active_ev.data(), FALSE, INFINITE);
+                if (wr >= WAIT_OBJECT_0 && wr < WAIT_OBJECT_0 + n_wait) {
+                    // Drain ALL currently signaled slots in one sweep!
+                    for (size_t k = 0; k < active_slot.size(); ++k) {
+                        const size_t sl = active_slot[k];
+                        if (k == static_cast<size_t>(wr - WAIT_OBJECT_0) ||
+                            WaitForSingleObject(ov_events_[sl], 0) == WAIT_OBJECT_0) {
+                            --inflight;
+                            if (!cancelled && !io_err) {
+                                retire_slot(sl);
+                            } else {
+                                DWORD dummy = 0;
+                                GetOverlappedResult(hfile_, &ovs[sl], &dummy, TRUE);
+                                slot_span[sl] = ~size_t(0);
+                            }
+                        }
+                    }
+                } else {
+                    err = "WaitForMultipleObjects failed on Engram table";
+                    io_err = true;
+                    break;
+                }
+            }
+            if (io_err) {
+                // Drain any remaining pending overlapped ops before buffers go out of scope!
+                for (size_t sl = 0; sl < qd; ++sl) {
+                    if (slot_span[sl] != ~size_t(0)) {
+                        DWORD dummy = 0;
+                        GetOverlappedResult(hfile_, &ovs[sl], &dummy, TRUE);
+                    }
+                }
+                return false;
+            }
+            stats_.io_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0;
+            return true;
+        }
+#else
+        if (n_spans >= 32) {
+            const size_t n_thr = std::min<size_t>(16, (n_spans + 7) / 8);
+            std::atomic<size_t> next_i{0};
+            std::atomic<bool> failed{false};
+            std::mutex err_mu;
+            ++stats_.qd64_batches;
+            auto worker = [&]() {
+                std::vector<uint8_t> page_buf(kMaxSpan);
+                for (;;) {
+                    if (failed.load(std::memory_order_relaxed)) break;
+                    if (gen_expected != 0 && gen_.load(std::memory_order_acquire) != gen_expected) break;
+                    const size_t si = next_i.fetch_add(1, std::memory_order_relaxed);
+                    if (si >= n_spans) break;
+                    const auto& sp = spans[si];
+                    std::string lerr;
+                    if (!read_at_os(sp.off, page_buf.data(), sp.len, lerr)) {
+                        std::lock_guard<std::mutex> elk(err_mu);
+                        if (!failed.exchange(true)) err = lerr;
+                        break;
+                    }
+                    for (size_t m = sp.first_m; m <= sp.last_m; ++m) {
+                        const size_t rel = static_cast<size_t>(misses[m].byte_off - sp.off);
+                        std::memcpy(out_raw + misses[m].out_idx * rb, page_buf.data() + rel, rb);
+                    }
+                }
+            };
+            std::vector<std::thread> threads;
+            threads.reserve(n_thr);
+            for (size_t t = 0; t < n_thr; ++t) threads.emplace_back(worker);
+            for (auto& th : threads) th.join();
+            if (failed.load()) return false;
+            if (gen_expected == 0 || gen_.load(std::memory_order_acquire) == gen_expected) {
+                std::lock_guard<std::mutex> lk(lru_mu_);
+                for (const auto& sp : spans) {
+                    ++stats_.page_reads;
+                    stats_.bytes_read += sp.len;
+                    for (size_t m = sp.first_m; m <= sp.last_m; ++m) {
+                        const uint64_t r = misses[m].row;
+                        const size_t lslot = static_cast<size_t>((r * 0x9E3779B97F4A7C15ull) >> 46) & (kLruSlots - 1);
+                        lru_keys_[lslot] = r;
+                        std::memcpy(lru_vals_.data() + lslot * rb, out_raw + misses[m].out_idx * rb, rb);
+                    }
+                }
+            }
+            stats_.io_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0;
+            return true;
+        }
+#endif
         std::vector<uint8_t> page_buf(kMaxSpan);
         for (const auto& sp : spans) {
             if (gen_expected != 0 && gen_.load(std::memory_order_acquire) != gen_expected) {
@@ -676,11 +968,11 @@ public:
             for (size_t m = sp.first_m; m <= sp.last_m; ++m) {
                 const size_t rel = static_cast<size_t>(misses[m].byte_off - sp.off);
                 const uint8_t* src = page_buf.data() + rel;
-                std::memcpy(out_fp8 + misses[m].out_idx * kRowBytes, src, kRowBytes);
+                std::memcpy(out_raw + misses[m].out_idx * rb, src, rb);
                 const uint64_t r = misses[m].row;
                 const size_t slot = static_cast<size_t>((r * 0x9E3779B97F4A7C15ull) >> 46) & (kLruSlots - 1);
                 lru_keys_[slot] = r;
-                std::memcpy(lru_vals_.data() + slot * kRowBytes, src, kRowBytes);
+                std::memcpy(lru_vals_.data() + slot * rb, src, rb);
             }
         }
         stats_.io_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0;
@@ -726,7 +1018,7 @@ private:
         }
         CloseHandle(ov.hEvent);
         if (!ok || got < len) {
-            err = "OVERLAPPED ReadFile failed on Shard 2 at offset " + std::to_string(off);
+            err = "OVERLAPPED ReadFile failed on Engram table at offset " + std::to_string(off);
             return false;
         }
         return true;
@@ -735,7 +1027,7 @@ private:
         while (done < len) {
             const ssize_t r = ::pread(fd_, dst + done, len - done, static_cast<off_t>(off + done));
             if (r <= 0) {
-                err = "pread failed on Shard 2 at offset " + std::to_string(off + done);
+                err = "pread failed on Engram table at offset " + std::to_string(off + done);
                 return false;
             }
             done += static_cast<size_t>(r);
@@ -745,19 +1037,25 @@ private:
     }
 
     GgufEngramMeta meta_;
+    uint32_t table_type_ = 43u;
+    size_t row_bytes_ = kRowBytes;
     uint64_t data_offset_ = 0;
     uint64_t total_rows_ = 0;
+    uint64_t file_size_ = 0;
     bool open_ = false;
     bool ram_pinned_ = false;
     std::vector<uint8_t> ram_table_;
     std::vector<uint64_t> lru_keys_;
     std::vector<uint8_t> lru_vals_;
     std::mutex lru_mu_;
+    std::mutex io_mu_;
     EngramCarry carry_;
     std::atomic<uint64_t> gen_{1};
     GgufEngramStats stats_;
 #ifdef _WIN32
+    static constexpr size_t kAsyncQd = 64;
     HANDLE hfile_ = INVALID_HANDLE_VALUE;
+    HANDLE ov_events_[kAsyncQd] = {};
 #else
     int fd_ = -1;
 #endif

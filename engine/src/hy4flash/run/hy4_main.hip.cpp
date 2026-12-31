@@ -27,7 +27,13 @@ __global__ void k_hy4_arch_probe(int* p) {
 #endif
 
 #ifndef HY4_VERSION
-#define HY4_VERSION "0.1.95"
+#if defined(STRATA_VERSION_STR)
+#define HY4_VERSION STRATA_VERSION_STR
+#elif defined(STRATA_VERSION)
+#define HY4_VERSION STRATA_VERSION
+#else
+#define HY4_VERSION "0.1.96"
+#endif
 #endif
 
 // `strata-hy4 --export-tokenizer FILE.{strata|gguf} DIR`: exports tokenizer + chat_template to DIR.
@@ -393,6 +399,12 @@ static int run_dump_dfly_batch(Runner& r, const std::string& manifest_path, cons
 
 int main(int argc, char** argv) {
 #if defined(__linux__) && !HY4_CUDA
+    // A10: Match Qwen engine Linux AMD stability default (prevents RDNA2/MI50 SDMA faults on small pinned H2D copies).
+    // Must be set before any HIP runtime initialization.
+    if (!getenv("GPU_PINNED_MIN_XFER_SIZE")) {
+        const char* xfer = getenv("STRATA_PIN_XFER");
+        hy4_setenv("GPU_PINNED_MIN_XFER_SIZE", (xfer && xfer[0] != '\0') ? xfer : "1000000", 0);
+    }
     // Must run before any worker thread is created: hipHostRegister on Linux HIP creates KFD userptr mappings that
     // kernel.numa_balancing=1 otherwise invalidates, stalling AMD GPU queues for 77-236 s (numa_balancing.hpp).
     if (const std::string nb = strata::platform::numa_balancing::keep_scanner_off(); !nb.empty()) {
@@ -408,7 +420,8 @@ int main(int argc, char** argv) {
     VisionMode vision_mode = VisionMode::Auto;
     std::vector<std::string> image_files;
     std::string info_file;
-    int64_t image_max_pixels = 4194304;
+    int64_t image_max_pixels = 1048576;
+    bool image_max_pixels_explicit = false;
     bool load_only = false, dump = false, save_logits = false, all_logits = false, no_engram = false, no_index = false, prof = false, prof2 = false;
     int gen = 0, max_ctx = 0, chunk = 0 /* 0: auto from the card */, index_topk = 2048;
     bool serve = false, session_reuse = false;
@@ -416,7 +429,10 @@ int main(int argc, char** argv) {
     bool mpi_experts = false;
 #endif
     std::string cc_dir;
-    double cc_gib = 40.0;
+    double cc_gib = 32.0;
+    int cc_ssd_slots = 64;
+    double cc_ram_mib = -1.0;
+    int cc_ram_slots = 4;
     int cc_min = 1024;
     int gpu = -1;
     std::string gpus_csv = getenv("HY4_GPUS") ? getenv("HY4_GPUS") : "";
@@ -425,6 +441,15 @@ int main(int argc, char** argv) {
     SpecCfg scfg;
     SampleOpts cli_samp;
     int tail_skip_arg = 0;  // opt-in only (0 = OFF by default)
+    int kv_resident_arg = -1;  // --kv-resident <cells>: -1=auto, 0=off, >0=hot VRAM window cells
+    std::string expert_mask_path;          // opt-in --expert-mask <path>
+    std::string expert_profile_path;       // A13: --expert-profile <path>
+    std::string save_expert_profile_path;  // A13: --save-expert-profile <path>
+    float route_prior_arg = 0.0f;  // opt-in --route-prior <lambda> / STRATA_ROUTE_PRIOR (default 0.0f = OFF)
+    if (const char* rpe = getenv("STRATA_ROUTE_PRIOR")) {
+        const float v = (float)atof(rpe);
+        if (v > 0.0f) route_prior_arg = v;
+    }
     double vram_experts_gb = -1.0, ram_experts_gb = -1.0;
     std::string dump_dfly_batch, dump_dfly_out;
     int dump_dfly_gen = 384;
@@ -481,10 +506,25 @@ int main(int argc, char** argv) {
         else if (a == "--spec-tree") scfg.tree = atoi(nxt().c_str()) != 0;
         else if (a == "--spec-early") scfg.early_cut = (float)atof(nxt().c_str());
         else if (a == "--tail-skip") tail_skip_arg = atoi(nxt().c_str());
-        else if (a == "--temperature") cli_samp.temperature = (float)atof(nxt().c_str());
+        else if (a == "--expert-mask") expert_mask_path = nxt();
+        else if (a == "--expert-profile") expert_profile_path = nxt();
+        else if (a == "--save-expert-profile") save_expert_profile_path = nxt();
+        else if (a == "--route-prior") {
+            const float v = (float)atof(nxt().c_str());
+            if (v < 0.0f || !std::isfinite(v)) {
+                printf("ERR --route-prior must be finite and >= 0.0\n");
+                fflush(stdout);
+                return 2;
+            }
+            route_prior_arg = v;
+        }
+        else if (a == "--temperature" || a == "--temp") cli_samp.temperature = (float)atof(nxt().c_str());
         else if (a == "--top-p") cli_samp.top_p = (float)atof(nxt().c_str());
         else if (a == "--top-k") cli_samp.top_k = atoi(nxt().c_str());
         else if (a == "--min-p") cli_samp.min_p = (float)atof(nxt().c_str());
+        else if (a == "--repeat-penalty") cli_samp.rep = (float)atof(nxt().c_str());
+        else if (a == "--repeat-last") cli_samp.last_n = atoi(nxt().c_str());
+        else if (a == "--greedy") cli_samp.temperature = 0.0f;
         else if (a == "--seed") cli_samp.seed = (uint64_t)strtoull(nxt().c_str(), nullptr, 10);
         else if (a == "--dump-dfly-batch") dump_dfly_batch = nxt();
         else if (a == "--dump-dfly-out") dump_dfly_out = nxt();
@@ -510,8 +550,54 @@ int main(int argc, char** argv) {
         else if (a == "--spec-exact") scfg.exact = atoi(nxt().c_str()) != 0;
         else if (a == "--parity-m") parity_list = nxt();
         else if (a == "--session-reuse") session_reuse = atoi(nxt().c_str()) != 0;
-        else if (a == "--conversation-cache-dir") cc_dir = nxt();
-        else if (a == "--conversation-cache-gib") cc_gib = atof(nxt().c_str());
+        else if (a == "--conversation-cache-dir" || a == "--session-cache-dir") {
+            cc_dir = nxt();
+            if (cc_dir.empty()) cc_dir = "off";  // F8: explicit empty dir disables SSD session cache instead of falling back to default!
+        }
+        else if (a == "--conversation-cache-gib" || a == "--session-cache-max-gib") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const double gval = std::strtod(v.c_str(), &end);
+            if (v.empty() || end == v.c_str() || *end != '\0' || !std::isfinite(gval) || gval < 0.0) {
+                printf("ERR %s requires a nonnegative finite number\n", a.c_str());
+                fflush(stdout);
+                return 2;
+            }
+            cc_gib = gval;
+        }
+        else if (a == "--session-cache-slots") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const long sval = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || end == v.c_str() || *end != '\0' || sval < 0) {
+                printf("ERR --session-cache-slots requires a nonnegative integer\n");
+                fflush(stdout);
+                return 2;
+            }
+            cc_ssd_slots = (int)sval;
+        }
+        else if (a == "--conversation-cache-mib") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const double mval = std::strtod(v.c_str(), &end);
+            if (v.empty() || end == v.c_str() || *end != '\0' || !std::isfinite(mval) || mval < 0.0) {
+                printf("ERR --conversation-cache-mib requires a nonnegative finite number\n");
+                fflush(stdout);
+                return 2;
+            }
+            cc_ram_mib = mval;
+        }
+        else if (a == "--conversation-cache-slots") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const long sval = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || end == v.c_str() || *end != '\0' || sval < 0) {
+                printf("ERR --conversation-cache-slots requires a nonnegative integer\n");
+                fflush(stdout);
+                return 2;
+            }
+            cc_ram_slots = (int)sval;
+        }
         else if (a == "--conversation-cache-min-tokens") cc_min = atoi(nxt().c_str());
         else if (a == "--vision" || a == "--vision-shard" || a == "--mmproj") vision_path = nxt();           // HY4-VISION: mmproj GGUF or Vision shard; loaded on the first request that carries a picture
         else if (a == "--vision-mode") {
@@ -523,7 +609,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--image") image_files.push_back(nxt());  // HY4-VISION (offline runs): a picture file per image-pad token of --tokens, in order (the engine expands each pad)
-        else if (a == "--image-max-pixels") image_max_pixels = atoll(nxt().c_str());
+        else if (a == "--image-max-pixels") { image_max_pixels = atoll(nxt().c_str()); image_max_pixels_explicit = true; }
         else if (a == "--vram-experts-gb" || a == "--expert-vram") {
             const std::string v = nxt();
             vram_experts_gb = atof(v.c_str());
@@ -544,14 +630,15 @@ int main(int argc, char** argv) {
             const std::string v = nxt();
             if (atof(v.c_str()) >= 0.0) hy4_setenv("HY4_ENGRAM_CACHE_MIB", v.c_str(), 1);
         }
+        else if (a == "--kv-resident") kv_resident_arg = atoi(nxt().c_str());
         else if (a == "--kv") {
             std::string kv = nxt();
             if (kv == "fp16" || kv == "f16") {
                 hy4_setenv("HY4_KV_Q8", "0", 1);
-            } else if (kv == "q8" || kv == "int8" || kv == "i8" || kv == "k8v8") {
+            } else if (kv == "q8" || kv == "q8_0" || kv == "int8" || kv == "i8" || kv == "k8v8") {
                 hy4_setenv("HY4_KV_Q8", "1", 1);
             } else if (kv != "auto") {
-                printf("ERR --kv %s: expected fp16, q8 or auto\n", kv.c_str());
+                printf("ERR --kv %s: expected fp16, q8, q8_0, or auto\n", kv.c_str());
                 fflush(stdout);
                 return 2;
             }
@@ -579,6 +666,21 @@ int main(int argc, char** argv) {
             }
             return 2;
         }
+    }
+    if (!getenv("HY4_KV_Q8")) {
+        if (const char* kv_env = getenv("STRATA_HY4_FLASH_KV")) {
+            const std::string ke(kv_env);
+            if (ke == "q8" || ke == "q8_0" || ke == "int8" || ke == "i8" || ke == "k8v8") hy4_setenv("HY4_KV_Q8", "1", 1);
+            else if (ke == "fp16" || ke == "f16") hy4_setenv("HY4_KV_Q8", "0", 1);
+        }
+    }
+    // F13 (#7376): Canonicalize cross-vendor --draft aliases (case-insensitive off/none/0/false) before serve/CLI dispatch.
+    {
+        std::string dl = draft;
+        for (char& ch : dl) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        if (dl == "off" || dl == "none" || dl == "0" || dl == "false" || dl == "disabled") draft = "off";
+        else if (dl == "dfly" || dl == "dfly21") draft = "dfly2.1";
+        else draft = dl;
     }
     if (!info_file.empty()) return print_info(info_file, vision_path, draft_model);
 #ifdef STRATA_HY4_DISTRIBUTED
@@ -649,7 +751,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (draft != "off" && draft != "dfly2" && draft != "dfly2.1" && draft != "mtp" && draft != "auto") {
-            printf("ERR --draft %s: expected off, auto, dfly2, dfly2.1 or mtp\n", draft.c_str());
+            printf("ERR --draft %s: expected off, none, auto, dfly, dfly2, dfly21, dfly2.1, or mtp\n", draft.c_str());
             fflush(stdout);
             return 2;
         }
@@ -665,6 +767,9 @@ int main(int argc, char** argv) {
         so.session_reuse = session_reuse;
         so.cc_dir = cc_dir;
         so.cc_gib = cc_gib;
+        so.cc_ssd_slots = cc_ssd_slots;
+        so.cc_ram_mib = cc_ram_mib;
+        so.cc_ram_slots = cc_ram_slots;
         so.cc_min = cc_min;
         so.tail_skip = tail_skip_arg;
         so.draft = draft;
@@ -673,11 +778,17 @@ int main(int argc, char** argv) {
         so.vision = vision_path;  // HY4-VISION
         so.vision_mode = vision_mode;
         so.image_max_pixels = image_max_pixels;
+        so.image_max_pixels_explicit = image_max_pixels_explicit;
         so.primary_gpu = primary_gpu;
         so.peer_devs = peer_devs;
         so.vram_experts_gb = vram_experts_gb;
         so.ram_experts_gb = ram_experts_gb;
+        so.kv_resident = kv_resident_arg;
         so.layer_split = layer_split;
+        so.expert_mask_path = expert_mask_path;
+        so.expert_profile_path = expert_profile_path;
+        so.save_expert_profile_path = save_expert_profile_path;
+        so.route_prior = route_prior_arg;
 #ifdef STRATA_HY4_DISTRIBUTED
         if (mpi_experts) {
             try {
@@ -714,7 +825,7 @@ int main(int argc, char** argv) {
         return hy4_serve_main(so);
     }
     if (model.empty()) {
-        fprintf(stderr, "usage: strata-hy4 --model SQ64.strata --engram Engram-Q8.strata --tokens ids.txt [--gen N] [--chunk N] [--ctx N] [--gpus 0,1] [--dump] [--all-logits] [--out dir]\n");
+        fprintf(stderr, "usage: strata-hy4 --model SQ64.strata --engram Engram-Q8.strata --tokens ids.txt [--gen N] [--chunk N] [--ctx N] [--kv-resident N] [--gpus 0,1] [--dump] [--all-logits] [--out dir]\n");
         return 2;
     }
     hipDeviceProp_t p;
@@ -744,7 +855,7 @@ int main(int argc, char** argv) {
     for (int pd : peer_devs) {
         HCK(hipSetDevice(pd));
         size_t pfr = 0, ptot = 0;
-        HCK(hipMemGetInfo(&pfr, &ptot));
+        gpu_mem_avail(pfr, ptot);
         min_peer_tot = (min_peer_tot == 0) ? ptot : std::min(min_peer_tot, ptot);
     }
     if (!peer_devs.empty()) HCK(hipSetDevice(primary_gpu));
@@ -752,7 +863,7 @@ int main(int argc, char** argv) {
         vision_path = find_companion_mmproj(model);
     }
     const bool cli_vision_gpu = !vision_path.empty() && !VisionEncoder::should_use_cpu(vision_mode);
-    chunk = plan_memory(max_ctx > 0 ? max_ctx : 32768, chunk, tot, model, !peer_devs.empty(), cli_vision_gpu, (int)peer_devs.size(), min_peer_tot, fr, draft != "off");
+    chunk = plan_memory(max_ctx > 0 ? max_ctx : 32768, chunk, tot, model, !peer_devs.empty(), cli_vision_gpu, (int)peer_devs.size(), min_peer_tot, fr, draft != "off", kv_resident_arg);
     GpuModel g;
     g.primary_gpu = primary_gpu;
     g.planned_chunk = chunk;
@@ -762,6 +873,18 @@ int main(int argc, char** argv) {
     g.ram_experts_gb_cap = ram_experts_gb;
     g.layer_split_spec = layer_split;
     g.peer_devs = peer_devs;
+    g.expert_profile_path = expert_profile_path;
+    g.save_expert_profile_path = save_expert_profile_path;
+    if (!expert_mask_path.empty()) {
+        std::string merr;
+        if (!g.expert_mask.load_file(expert_mask_path, 41, 512, 16, merr)) {
+            fprintf(stderr, "expert-mask: %s\n", merr.c_str());
+            return 1;
+        }
+        fprintf(stderr, "[expert-mask] loaded %s: active=%lld masked=%lld (%.1f%%)\n",
+                expert_mask_path.c_str(), (long long)g.expert_mask.active_count(),
+                (long long)g.expert_mask.masked_count(), 100.0 * g.expert_mask.masked_fraction());
+    }
     double t_load0 = now_s();
     if (!load_gpu_model(g, model, true)) return 1;
     if (!dfly_override.empty()) {
@@ -804,11 +927,13 @@ int main(int argc, char** argv) {
     r.prof = prof;
     r.prof2 = prof2;
     r.tail_skip = tail_skip_arg;
+    r.route_prior = route_prior_arg;
+    r.kv_resident_req = kv_resident_arg;
     const bool cli_draft_req = (draft == "dfly2" || draft == "dfly2.1" || draft == "mtp" || (!draft_model.empty() && draft != "off"));
     r.det_mix = det_flag || cli_draft_req;
     const bool spec_mode = cli_draft_req && gen > 0 && !alloc_only;
     std::string err;
-    if (!r.init(no_engram ? std::string() : engram, err)) {
+    if (!r.init(no_engram ? std::string() : engram, err, no_engram)) {
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
@@ -837,18 +962,31 @@ int main(int argc, char** argv) {
             }
         }
     }
+    {
+        int k_feat = 0;
+        if (spec_mode) {
+            k_feat = scfg.K > 0 ? scfg.K : ((df.is_v21 && !r.has_cold) ? 7 : (r.hyb ? 3 : 5));
+            const int max_k = df.is_v21 ? DFLY_KMAX : 5;
+            k_feat = std::max(1, std::min(k_feat, max_k));
+        }
+        emit_hy4_active_features(r, k_feat);
+    }
     // HY4-VISION: pictures of an offline run (--images): encode them now, the runner hooks do the rest
     VisionEncoder venc;
     VisionCtx vctx;
     if (!recs.empty()) {
+        const int vc_before = r.vcache_nslots;
         if (!VisionEncoder::should_use_cpu(vision_mode))
             r.vcache_release_vram(1280ull << 20);  // reclaim ~1.25 GiB from tail vcache slabs only when Vision runs on GPU
         if (!venc.load(vision_path, err, vision_mode) || !vctx.setup(venc, r.st, tok, recs, r.Tc, err)) {
+            venc.unload();
+            if (r.vcache_nslots < vc_before) r.vcache_reclaim_vram();
             fprintf(stderr, "images: %s\n", err.c_str());
             return 1;
         }
         fprintf(stderr, "[vision] %zu picture(s), %d image rows, encoded in %.2f s%s\n", recs.size(), vctx.n_rows, vctx.t_encode, venc.cpu_mode ? " (CPU)" : "");
         venc.unload();
+        if (r.vcache_nslots < vc_before) r.vcache_reclaim_vram();
         r.vis = &vctx;
     }
     if (prof && r.engram_ready) {
@@ -879,25 +1017,43 @@ int main(int argc, char** argv) {
     std::vector<float> hl;
     int last_p0 = 0, last_T = 0;
     while (done < T0) {
-        int T = std::min(r.Tc, T0 - done);
-        if (!r.forward_chunk(tok.data(), done, T, err)) {
-            fprintf(stderr, "forward: %s\n", err.c_str());
-            return 1;
+        const int rem = T0 - done;
+        const bool use_sc = r.can_superchunk_lm(rem) && (!all_logits || (done == 0 && rem <= 8192));
+        int T = use_sc ? r.pick_superchunk_T(rem) : std::min(r.Tc, rem);
+        const bool ran_sc = use_sc && T > r.Tc;
+        int last_T_mb = T;
+        if (ran_sc) {
+            if (!r.forward_superchunk_lm(tok.data(), done, T, last_T_mb, err)) {
+                fprintf(stderr, "forward_superchunk_lm: %s\n", err.c_str());
+                return 1;
+            }
+        } else {
+            if (!r.forward_chunk(tok.data(), done, T, err)) {
+                fprintf(stderr, "forward: %s\n", err.c_str());
+                return 1;
+            }
         }
         done += T;
         bool last = done == T0;
         if (last) {
-            last_p0 = done - T;
-            last_T = T;
-            int first = (all_logits && !spec_mode) ? 0 : T - 1;
-            r.head(T, first);
-            if (df.ok) df.snap_h(T - first - 1);
-            HCK(hipStreamSynchronize(r.st)); r.pflush();
-            int n = T - first;
-            hl.resize((size_t)n * V);
-            HCK(hipMemcpy(hl.data(), r.logits, hl.size() * 4, hipMemcpyDeviceToHost));
-            for (int i = 0; i < n; ++i) top5_line(&hl[(size_t)i * V], V, done - n + i, top_out);
-            if (dump || save_logits) save_npy_f32(out_dir + "/logits.npy", hl.data(), {n, V});
+            last_p0 = done - last_T_mb;
+            last_T = last_T_mb;
+            if (ran_sc && all_logits && !spec_mode) {
+                r.head_from_sc_x(T, hl, V);
+                r.pflush();
+                for (int i = 0; i < T; ++i) top5_line(&hl[(size_t)i * V], V, done - T + i, top_out);
+                if (dump || save_logits) save_npy_f32(out_dir + "/logits.npy", hl.data(), {T, V});
+            } else {
+                int first = (all_logits && !spec_mode) ? 0 : last_T_mb - 1;
+                r.head(last_T_mb, first);
+                if (df.ok) df.snap_h(last_T_mb - first - 1);
+                HCK(hipStreamSynchronize(r.st)); r.pflush();
+                int n = last_T_mb - first;
+                hl.resize((size_t)n * V);
+                HCK(hipMemcpy(hl.data(), r.logits, hl.size() * 4, hipMemcpyDeviceToHost));
+                for (int i = 0; i < n; ++i) top5_line(&hl[(size_t)i * V], V, done - n + i, top_out);
+                if (dump || save_logits) save_npy_f32(out_dir + "/logits.npy", hl.data(), {n, V});
+            }
         } else {
             HCK(hipStreamSynchronize(r.st)); r.pflush();
         }
@@ -1070,10 +1226,8 @@ int main(int argc, char** argv) {
                     if (next == r.c.eos || s + 1 == gen) break;
                     if (!r.forward_chunk(tok.data(), (int)tok.size() - 1, 1, err)) { fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
                     r.head(1, 0);
-                    hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, r.st, r.logits, V, r.d_argmax);
-                    int32_t nx = 0;
-                    HCK(hipMemcpy(&nx, r.d_argmax, 4, hipMemcpyDeviceToHost));
-                    next = nx;
+                    next = r.argmax_logits(V);
+                    if (next < 0) { fprintf(stderr, "ab plain: nonfinite logits\n"); return 1; }
                 }
             }
             const double tp = now_s() - tp0;
@@ -1189,10 +1343,8 @@ int main(int argc, char** argv) {
                 HCK(hipMemcpy(hrow.data(), d, (size_t)V * 4, hipMemcpyDeviceToHost));
                 margs.push_back(gap2(hrow.data()));
             }
-            hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, r.st, d, V, r.d_argmax);
-            int32_t nx = 0;
-            HCK(hipMemcpy(&nx, r.d_argmax, 4, hipMemcpyDeviceToHost));
-            next = nx;
+            next = r.argmax_logits(V, d);
+            if (next < 0) { fprintf(stderr, "decode: nonfinite logits\n"); return 1; }
             times.push_back(now_s() - ts);
         }
         double td = now_s() - t1;
@@ -1204,7 +1356,7 @@ int main(int argc, char** argv) {
         if (r.n_eng_dec && r.engram_ready) { const EngramStats e1 = r.eio.stats(); const double n = r.n_eng_dec; fprintf(stderr, "[decode] engram io per step: %.1f pages, page-read wall %.3f ms, whole fetch %.3f ms, lookups %.0f (seed+lru hits %.0f)\n", (e1.page_reads - es0.page_reads) / n, (e1.io_seconds - es0.io_seconds) * 1000 / n, (e1.fetch_seconds - es0.fetch_seconds) * 1000 / n, (e1.lookups - es0.lookups) / n, (e1.seed_hits + e1.lru_hits - es0.seed_hits - es0.lru_hits) / n); }
         if (r.n_eng_dec) fprintf(stderr, "[decode] engram per step: prefetch issue %.3f ms, host wait+upload at layer 1 %.3f ms\n", r.t_eng_issue * 1000 / r.n_eng_dec, r.t_eng_prep * 1000 / r.n_eng_dec);
         if (r.hyb) fprintf(stderr, "[hybrid] decode: host waited %.2f ms per step for the CPU experts after queueing the GPU work\n", (r.t_cpu_wait - cpu_wait0) * 1000 / std::max<size_t>(times.size(), 1));
-        if (r.vcache_nslots > 1 && (r.vc_hits + r.vc_misses) > 0) {
+        if (r.total_vcache_nslots() > 1 && (r.vc_hits + r.vc_misses) > 0) {
             const uint64_t tot_p = r.vc_hits + r.vc_misses;
             fprintf(stderr, "[vcache] decode: %.1f%% VRAM expert hit rate (%llu / %llu pairs), %llu promotions\n", 100.0 * (double)r.vc_hits / (double)tot_p,
                     (unsigned long long)r.vc_hits, (unsigned long long)tot_p, (unsigned long long)r.vc_promotes);
@@ -1216,7 +1368,11 @@ int main(int argc, char** argv) {
                     (c1.cold_bytes - cold0.cold_bytes) / 1e6 / nt, (c1.cold_hits - cold0.cold_hits) / nt, (c1.cold_io_s - cold0.cold_io_s) > 0 ? (c1.cold_bytes - cold0.cold_bytes) / 1e9 / (c1.cold_io_s - cold0.cold_io_s) : 0.0,
                     (c1.cold_wait_s - cold0.cold_wait_s) * 1000 / nt, (unsigned long long)c1.cold_errors);
         }
-        fprintf(stderr, "[decode] %zu tokens in %.2f s = %.2f tok/s (median step %.1f ms)\n", times.size(), td, times.size() / td, times.empty() ? 0.0 : times[times.size() / 2] * 1000);
+        fprintf(stderr, "[decode] %zu tokens in %.2f s = %.2f tok/s (median step %.1f ms, p99 %.1f ms, max_pause %.1f ms)\n",
+                times.size(), td, times.size() / td,
+                times.empty() ? 0.0 : times[times.size() / 2] * 1000,
+                times.empty() ? 0.0 : times[(size_t)(0.99 * (double)(times.size() - 1))] * 1000,
+                times.empty() ? 0.0 : times.back() * 1000);
         std::ofstream f(out_dir + "/gen_ids.txt");
         f << gen_ids << "\n";
         if (want_margins) {
@@ -1230,18 +1386,20 @@ int main(int argc, char** argv) {
         std::ofstream f(out_dir + "/top5.txt");
         f << top_out;
     }
-    if (r.vcache_nslots > 1 && (r.vc_hits + r.vc_misses) > 0) {
+    if (r.total_vcache_nslots() > 1 && (r.vc_hits + r.vc_misses) > 0) {
         const uint64_t tot_p = r.vc_hits + r.vc_misses;
         fprintf(stderr, "[vcache] session: %.1f%% VRAM expert hit rate (%llu / %llu pairs), %llu promotions\n", 100.0 * (double)r.vc_hits / (double)tot_p,
                 (unsigned long long)r.vc_hits, (unsigned long long)tot_p, (unsigned long long)r.vc_promotes);
     }
+    if (!save_expert_profile_path.empty()) r.save_expert_profile(save_expert_profile_path);
     {
         size_t f2 = 0, t2 = 0;
-        HCK(hipMemGetInfo(&f2, &t2));
+        gpu_mem_avail(f2, t2);
         fprintf(stderr, "[gpu] end: used %.2f GiB of %.2f GiB (free %.2f)\n", (t2 - f2) / 1073741824.0, t2 / 1073741824.0, f2 / 1073741824.0);
     }
     auto s = r.eio.stats();
     fprintf(stderr, "[engram] lookups %llu seed %llu lru %llu page reads %llu (%.1f MB) io %.2f s\n", (unsigned long long)s.lookups, (unsigned long long)s.seed_hits,
             (unsigned long long)s.lru_hits, (unsigned long long)s.page_reads, s.bytes_read / 1e6, s.io_seconds);
+    emit_hy4_dispatch_stats();
     return 0;
 }

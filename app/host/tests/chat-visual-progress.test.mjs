@@ -110,3 +110,101 @@ test('live-status replaces passive Waiting for the model with active stage/engin
   assert.equal(L.formatTurnElapsed(0, 4167_000), '1h 09m');
   assert.equal(L.formatTurnElapsed(0, 64_000), '1m 04s');
 });
+
+test('checklists preserve every item and distinguish interrupted, declined and failed outcomes', async () => {
+  const { deriveStages, stageLabel } = await loadTs('lib/stage-checklist.ts');
+  const checklist = todos => [{id:'todo',name:'todo_write',state:'done',args:{todos}}];
+  const ten = Array.from({length:10},(_,i)=>({content:'Item '+(i+1),status:i<8?'done':i===8?'active':'pending'}));
+  const live = deriveStages(checklist(ten),true);
+  assert.equal(stageLabel(live),'8 of 10 done');
+  assert.equal(live.activeTitle,'Item 9');
+  assert.equal(deriveStages(checklist(ten),false).items[8].state,'unknown');
+  const stopped = deriveStages(checklist([ten[8],ten[9],ten[9]]),false,true);
+  assert.equal(stageLabel(stopped),'Stopped · 0 of 3 done');
+  assert.equal(stopped.activeTitle,null);
+  assert.equal(deriveStages(checklist([ten[9]]),true).activeIndex,-1,'pending is not evidence that work began');
+  const receipts = ['done','denied','error'].map((state,i)=>({state,id:String(i),name:'read'}));
+  const mixed = deriveStages([...receipts,{...receipts[2],id:'retry',superseded:true}],false);
+  assert.equal(stageLabel(mixed),'1 done · 1 declined · 1 failed');
+  assert.equal(deriveStages([{...checklist(ten)[0],state:'denied'}],false),null);
+});
+
+test('Copy and Quote never include hidden attachments, injected quote prefixes or prior activity', async () => {
+  const { visiblePrompt, visibleAnswer } = await loadTs('lib/chat-visible.ts');
+  const attached = {content:'SECRET\nNotes?',promptOffset:7,attachments:[{end:6}]};
+  assert.equal(visiblePrompt(attached),'Notes?');
+  for(const promptOffset of [undefined, -1, 0, 0.1, 100]) assert.equal(visiblePrompt({...attached,promptOffset}),'');
+  assert.equal(visiblePrompt({content:'> Intro\n\nQuestion'}, 'Question'),'Question');
+  assert.equal(visibleAnswer({content:'Stored work\nAnswer',finalTextAt:12}),'Answer');
+  assert.equal(visibleAnswer({content:'Stored work\nAnswer',blocks:[{kind:'group'},{kind:'text',text:'Answer'}]}),'Answer');
+});
+
+test('older/newer pages stay bounded, overlap for anchor restoration and can reach every row', async () => {
+  const {messageRange,messagePageAt,PAGE_ROWS,PAGE_STEP} = await loadTs('lib/chat-page.ts');
+  for (const size of [0,1,PAGE_ROWS-1,PAGE_ROWS,PAGE_ROWS+1,1000,12345]) {
+    const tail = messageRange(size,null);
+    assert.equal(tail.end,size);
+    assert.equal(tail.newer,false);
+    let at = tail;
+    while (at.older) {
+      const previous = messageRange(size,at.start-PAGE_STEP);
+      assert.ok(previous.start<at.start && previous.end>at.start);
+      at=previous;
+    }
+    for (let i=0;i<size;++i) {
+      const range = messageRange(size,messagePageAt(i));
+      assert.ok(range.start<=i && range.end>i && range.end-range.start<=PAGE_ROWS);
+    }
+    assert.deepEqual(messageRange(size,null,true), {start:0,end:size,older:false,newer:false});
+  }
+});
+
+test('edit approvals show only a real replacement, keep the full change and avoid misleading path-only comparisons', async () => {
+  const {approvalChange} = await loadTs('lib/approvals.ts');
+  const edit={scope:'write',name:'edit',preview:'notes.md',target:'notes.md'};
+  assert.equal(approvalChange(edit).excerpt,undefined);
+  assert.equal(approvalChange({...edit,scope:'shell'}),null);
+  const changed=approvalChange({...edit,args:{old_string:'1\n2\n3',new_string:'a\nb\nc'}});
+  assert.equal(changed.partial,true);
+  assert.equal(changed.excerpt.length,4);
+  assert.match(changed.full,/\+ c$/);
+  assert.equal(approvalChange({...edit,args:{edits:[]}}).single,false);
+});
+
+test('source labels require a successful fetch and distinguish redirects, errors and model-written links', async () => {
+  const {sourceEvidence} = await loadTs('lib/chat-sources.ts');
+  const tool=(url,result,state='done')=>({name:'web_fetch',args:{url:'https://example.org/'+url},result,state});
+  const text='[reference](https://example.org/a#one) [other](https://example.org/a?q=1)';
+  assert.deepEqual(sourceEvidence(text),[]);
+  assert.deepEqual(sourceEvidence(text,[tool('a','some content'),tool('b','HTTP 403'),tool('c','Final URL: https://other.example.org'),tool('d','blocked','denied')]).map(s=>s.state),
+    ['Opened','Failed','Redirected','Declined','Unconfirmed']);
+});
+
+test('duplicate folder names show only the distinguishing parent directories',async()=>{
+  const {folderLabel}=await loadTs('lib/chat-folder.ts');
+  const projects=[{path:'/Work/US/Reports'},{path:'/Work/EU/Reports'},{path:'/Work/Notes'}];
+  assert.equal(folderLabel(projects[0].path,projects),'US/Reports');
+  assert.equal(folderLabel(projects[2].path,projects),'Notes');
+  assert.equal(folderLabel('C:\\Work\\Reports',[{path:'D:\\Work\\Reports'}]),'C:/Work/Reports');
+});
+
+test('numbered URLs and Markdown citations count actual opened pages only', async () => {
+  const {webSummary} = await loadTs('lib/chat-sources.ts');
+  const opened = host => ({name:'web_fetch',args:{url:'https://'+host+'.test/june'},result:'June updates',state:'done'});
+  const text = [
+    '1. City rail - https://rail.test/june#results',
+    '2. Weather report - https://weather.test/june.',
+    '[Rail](https://rail.test/june) and `https://code.test`',
+    '~~~text', 'https://code.test/extra', '~~~',
+    '![example](https://image.test/picture.png)',
+  ].join('\n');
+  const summary = webSummary(text,[opened('rail'),opened('board')]);
+  assert.equal(summary.cited,true);
+  assert.equal(summary.opened,1);
+  assert.deepEqual(summary.primary.map(s=>[s.url,s.state]),[
+    ['https://rail.test/june','Opened'],['https://weather.test/june','Unconfirmed'],
+  ]);
+  assert.deepEqual(summary.other.map(s=>s.url),['https://board.test/june']);
+  assert.equal(webSummary('No references',[opened('rail')]).cited,false);
+  assert.equal(webSummary(text,[{...opened('rail'),superseded:true}]),null);
+});

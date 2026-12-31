@@ -1,0 +1,36 @@
+.vb-panel .vb-status {
+  background: transparent;
+  color: var(--st-ink-muted);
+  padding-inline: 0;
+}
+.vb-panel .vb-status__dot {
+  animation: none;
+  background: currentColor;
+}
+.vb-feedback {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  font-size: var(--st-fs-sm);
+  color: var(--st-ink);
+  background: var(--st-surface);
+  border-bottom: 1px solid var(--st-glass-rim);
+}
+.vb-feedback button { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.vb-panel .vb-vp-btn[aria-disabled='true'] { cursor: progress; }
+.vb-panel .vb-stage { min-height: 0; }
+.vb-panel .vb-steps { max-height: min(150px, 22vh); }
+.vb-panel .vb-cursor__tag { max-width: min(210px, 42cqi); }
+@container (max-width: 430px) {
+  .vb-panel .vb-chrome { gap: 5px; padding-inline: 8px; flex-wrap: wrap; }
+  .vb-panel .vb-address { min-width: 84px; border: 0; padding-inline: 4px; background: transparent; }
+  .vb-controls { margin-inline-start: auto; }
+}
+@media (max-width: 1040px) {
+  .main:has(.context--browser) .preview-window-actions > button:first-child {
+    color: var(--st-ink);
+    background: var(--st-surface-2);
+  }
+}

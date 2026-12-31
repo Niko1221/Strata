@@ -93,6 +93,23 @@ bool mem_credit_inactive_only(const char* env_value);
 void set_locked_own_file_bytes(uint64_t bytes);
 uint64_t locked_own_file_bytes();
 
+/// STRATA_MEM_GUARD_SUBTRACT_PLE (#11050 / Q4-45): subtract unlocked RAM-mapped PLE file bytes from Linux MemAvailable
+/// before combining with cgroup/operator limits, so parked chats do not push an unlocked PLE table out of page cache.
+/// Explicit "1"/"true"/"on"/"yes" forces ON (even for --ple-io mmap); explicit "0"/"false"/"off"/"no" forces OFF;
+/// unset defaults ON automatically when a RAM lock was requested and refused (lock_refused=true) and stays OFF for --ple-io mmap.
+bool mem_guard_subtract_ple(const char* env_value);
+bool mem_guard_subtract_ple_enabled();
+bool mem_guard_subtract_ple_active();
+
+/// Unlocked file-backed PLE table bytes mapped in RAM (--ple-io ram when mlock failed, or --ple-io mmap; 0 = locked,
+/// direct I/O, or none). `lock_refused` is true when mlock was requested and refused by the OS (auto-protects PLE pages).
+void set_unlocked_ple_bytes(uint64_t bytes, bool lock_refused = false);
+uint64_t unlocked_ple_bytes();
+bool unlocked_ple_lock_refused();
+
+/// Saturating subtraction of unlocked RAM-mapped PLE bytes from an available-memory figure.
+uint64_t adjust_available_for_unlocked_ple(uint64_t available, uint64_t unlocked_ple, bool subtract_enabled);
+
 /// This process's resident file mappings that sit on the file lists: RssFile from a /proc/self/status text, less the
 /// locked bytes above (floor 0).  nullopt when the text has no readable RssFile line.
 std::optional<uint64_t> own_evictable_mapped_bytes(const std::string& status_text, uint64_t locked_file_bytes);
@@ -152,6 +169,31 @@ std::optional<uint64_t> conversation_mem_available(std::istream& meminfo);
 inline bool conversation_memory_admit(std::optional<uint64_t> available,
                                       uint64_t allocation, uint64_t floor) {
     return available && *available >= floor && allocation <= *available - floor;
+}
+
+// #10939 (Q4-73): Request only the measured shortfall when trimming idle pools on SSD spill restore.
+// Retries a one-off probe error once without draining the pool, and re-samples after each partial shrink.
+template<class Pools, class Sample>
+inline bool conversation_spill_admit(Pools& pools, uint64_t need, uint64_t floor, Sample sample) {
+    auto read_available = [&] {
+        auto value = sample();
+        return value ? value : sample();
+    };
+    auto available = read_available();
+    if (need > UINT64_MAX - floor) return false;
+    const uint64_t required = floor + need;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!available) return false;
+        if (*available >= required) return true;
+        const size_t idle = pools.idle_bytes();
+        if (idle == 0) return false;
+        const uint64_t gap = required - *available;
+        const size_t released = pools.shrink(gap < idle ? static_cast<size_t>(gap) : idle);
+        const auto before = *available;
+        available = read_available();
+        if (!available || released == 0 || *available <= before) break;
+    }
+    return conversation_memory_admit(available, need, floor);
 }
 
 /// #5697: the physical-RAM gate's eviction loop (generate.cpp, park_source).  `admit()` samples the memory reading and

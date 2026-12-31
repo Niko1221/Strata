@@ -43,7 +43,7 @@ _MAX_TAG = max(len(t) for ts in _TAGS.values() for t in ts)
 class Ling32Dialect:
     """Stateful: one per reply."""
 
-    def __init__(self, *, thinking: bool = False):
+    def __init__(self, *, thinking: bool = False, parse_tools: bool = True):
         self.state = "think" if thinking else "text"
         self.buf = ""
         self.name = ""
@@ -51,6 +51,7 @@ class Ling32Dialect:
         self.key = ""
         self.opened = False
         self.calls = 0
+        self.parse_tools = parse_tools
 
     # ------------------------------------------------------------------ helpers
     def _open(self) -> str:
@@ -81,7 +82,7 @@ class Ling32Dialect:
         self.buf += text
         out: list[str] = []
         while True:
-            tags = _TAGS[self.state]
+            tags = (THINK,) if (self.state == "text" and not self.parse_tools) else _TAGS[self.state]
             i, tag, hold = self._split(tags)
             if tag is None:
                 end = len(self.buf) if (hold < 0 or final) else hold

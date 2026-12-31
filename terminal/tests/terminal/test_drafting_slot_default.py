@@ -36,7 +36,7 @@ def tearDownModule():
 
 class TheRule(unittest.TestCase):
     def setUp(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_BATCH_DF2", "STRATA_BATCH_MTP")}
+        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_BATCH_DF2", "STRATA_BATCH_MTP", "STRATA_PIPED_MTP", "STRATA_BATCH_MTP_SERIAL")}
         patch = mock.patch.dict(os.environ, env, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
@@ -99,7 +99,7 @@ class TheStart(unittest.TestCase):
     ARGS = ["--pack", "/d/packs/gyro", "--native", "/d/m.gguf", "--mtp", "", "--spec", "4", "--spec-min-p", "0.5", "--expert-cache", "auto"]
 
     def setUp(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_BATCH_DF2", "STRATA_BATCH_MTP")}
+        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_BATCH_DF2", "STRATA_BATCH_MTP", "STRATA_PIPED_MTP", "STRATA_BATCH_MTP_SERIAL")}
         patch = mock.patch.dict(os.environ, env, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
@@ -289,10 +289,12 @@ class TheStart(unittest.TestCase):
         self.assertEqual(self.lines(self.cfg(parallel=4, args=[*self.args, *flag, "--batch-groups", "1"], gpu=gpus)), old, "one group: the serial windows draft")
         self.assertEqual(self.lines(self.cfg(parallel=4, args=[*self.args, *flag])), old, "one card")
 
-    def plan_by_command(self, parallel, args=None, gpus=None, **env) -> str:
+    def plan_by_command(self, parallel, args=None, gpus=None, cfg_env=None, drafting_mode=None, **env) -> str:
         """The plan line `strata drafting plan` shows for this config (strata_cli/drafting_cmd.py: _inputs, then decide)."""
         from strata_cli import drafting_cmd
-        cfg = {**self.cfg(), **({} if parallel is None else {"parallel": parallel}), **({"gpu": gpus} if gpus else {}), "args": list(args if args is not None else self.args)}
+        cfg = {**self.cfg(), **({} if parallel is None else {"parallel": parallel}), **({"gpu": gpus} if gpus else {}),
+               **({"env": cfg_env} if cfg_env is not None else {}), **({"drafting": drafting_mode} if drafting_mode is not None else {}),
+               "args": list(args if args is not None else self.args)}
         path = self.data / "plan.json"
         path.write_text(__import__("json").dumps(cfg), encoding="utf-8")
         a = SimpleNamespace(config=str(path), data_dir=str(self.data), mode=None, family="qwen", model=None, no_split=True, engines_unloading=False, drafting_command="plan")
@@ -302,12 +304,13 @@ class TheStart(unittest.TestCase):
             sig = drafting_cmd._signals(a, want)
             return drafting.summary_line(drafting.decide(**want, **sig))
 
-    def plan_by_launch(self, parallel, args=None, gpus=None, **env) -> str:
+    def plan_by_launch(self, parallel, args=None, gpus=None, cfg_env=None, drafting_mode=None, **env) -> str:
         """The plan line the Terminal's `strata launch --plan` shows (runner.drafting_plan_line) for an installed config like this one."""
         from strata_cli.launch import settings as S
         from strata_cli.launch.runner import Runner
         from tests.terminal.launch_support import HW_12, Home, catalog
-        cfg = {**self.cfg(), "args": list(args if args is not None else self.args)}
+        cfg = {**self.cfg(), **({"env": cfg_env} if cfg_env is not None else {}),
+               **({"drafting": drafting_mode} if drafting_mode is not None else {}), "args": list(args if args is not None else self.args)}
         with Home():
             runner = Runner(S.LaunchSettings(family="qwen", model="IQ3_S", context=32768, vision="off", parallel=parallel, **({"gpus": gpus} if gpus else {})), catalog=catalog(HW_12))
             runner._split_expected = False
@@ -342,6 +345,109 @@ class TheStart(unittest.TestCase):
                     mock.patch.object(drafting_cmd, "_split_expected", return_value=False):
                 want = drafting_cmd._inputs(a)
             self.assertEqual(want["blocked"], expect_blocked, parallel)
+
+    def test_config_env_switches_in_apply_server_and_plans(self):
+        self.pack()
+        flag = ["--batch-mtp"]
+        split_args = [*self.args, *flag, "--layer-split", "13,25,38"]
+        gpus = [0, 1, 2, 3]
+        none_line = drafting.line("mtp", drafting.NONE_IN_SLOTS)
+        mtp_slots_line = drafting.line("mtp", drafting.NOT_HERE)
+
+        for name in ("STRATA_PIPED_MTP", "STRATA_BATCH_MTP_SERIAL"):
+            c_mtp = self.cfg(drafting="mtp", args=split_args, env={name: "1"})
+            d_mtp = self.apply(c_mtp, slots=4, stages=4)
+            self.assertEqual((d_mtp.drafter, d_mtp.note), ("mtp", ""), name)
+            self.assertEqual(drafting.engine_info(c_mtp["args"], note=d_mtp.note)["drafting_note"], "", name)
+
+            c_auto = self.cfg(args=split_args, env={name: "1"})
+            d_auto = self.apply(c_auto, slots=4, stages=4)
+            self.assertEqual((d_auto.drafter, d_auto.note), ("mtp", drafting.NOT_HERE), name)
+            self.assertEqual(self.lines(self.cfg(drafting="mtp", parallel=4, gpu=gpus, args=split_args, env={name: "1"})), [], name)
+            self.assertEqual(self.lines(self.cfg(parallel=4, gpu=gpus, args=split_args, env={name: "1"})), ["[strata] " + mtp_slots_line], name)
+            for how in (self.plan_by_command, self.plan_by_launch):
+                self.assertEqual(how(4, args=split_args, gpus=gpus, cfg_env={name: "1"}, drafting_mode="mtp"), "Drafting: MTP", (how.__name__, name, "mtp"))
+                self.assertEqual(how(4, args=split_args, gpus=gpus, cfg_env={name: "1"}), mtp_slots_line, (how.__name__, name, "auto"))
+
+        with mock.patch.dict(os.environ, {"STRATA_PIPED_MTP": "1"}):
+            c_off = self.cfg(drafting="mtp", args=split_args, env={"STRATA_PIPED_MTP": "0"})
+            d_off = self.apply(c_off, slots=4, stages=4)
+            self.assertEqual((d_off.drafter, d_off.note), ("mtp", drafting.NONE_IN_SLOTS))
+            self.assertEqual(self.lines(self.cfg(drafting="mtp", parallel=4, gpu=gpus, args=split_args, env={"STRATA_PIPED_MTP": "0"})), ["[strata] " + none_line])
+            for how in (self.plan_by_command, self.plan_by_launch):
+                self.assertEqual(how(4, args=split_args, gpus=gpus, cfg_env={"STRATA_PIPED_MTP": "0"}, drafting_mode="mtp"), none_line, how.__name__)
+
+        self.assertEqual(self.lines(self.cfg(parallel=3, env={"STRATA_BATCH_MTP": "1"})), ["[strata] " + mtp_slots_line])
+        self.assertEqual(self.lines(self.cfg(parallel=2, env={"STRATA_BATCH_MTP": "1"})), ["[strata] " + mtp_slots_line])
+        self.assertEqual(self.lines(self.cfg(parallel=4, gpu=gpus, env={"STRATA_BATCH_MTP": "1", "STRATA_PIPED_MTP": "1"})), ["[strata] " + mtp_slots_line])
+        self.assertEqual(self.lines(self.cfg(parallel=2, env={"STRATA_BATCH_DF2": "0"})), ["[strata] " + none_line])
+        df2_off_lines = [x for x in self.lines(self.cfg(parallel=4, drafting="dflash2", env={"STRATA_BATCH_DF2": "0"})) if "vocab" not in x]
+        self.assertEqual(len(df2_off_lines), 1)
+        self.assertRegex(df2_off_lines[0], r"^\[strata\] drafting: DFlash2 alone \(--draft dflash2, --draft-conf [0-9.]+\)$")
+        for how in (self.plan_by_command, self.plan_by_launch):
+            self.assertEqual(how(3, cfg_env={"STRATA_BATCH_MTP": "1"}), mtp_slots_line, (how.__name__, "STRATA_BATCH_MTP=1"))
+            self.assertEqual(how(2, cfg_env={"STRATA_BATCH_MTP": "1"}), mtp_slots_line, (how.__name__, "STRATA_BATCH_MTP=1 2 slots"))
+            self.assertEqual(how(4, gpus=gpus, cfg_env={"STRATA_BATCH_MTP": "1", "STRATA_PIPED_MTP": "1"}), mtp_slots_line, (how.__name__, "STRATA_BATCH_MTP+STRATA_PIPED_MTP"))
+            self.assertEqual(how(2, cfg_env={"STRATA_BATCH_DF2": "0"}), none_line, (how.__name__, "STRATA_BATCH_DF2=0"))
+            self.assertEqual(how(2, cfg_env={"STRATA_BATCH_DF2": "1"}, STRATA_BATCH_DF2="0"), "Drafting: DFlash2", (how.__name__, "cfg env overrides process env"))
+
+        from strata_cli.launch import settings as S
+        from strata_cli.launch.runner import Runner
+        from tests.terminal.launch_support import HW_12, Home, catalog
+        installed_path = self.data / "installed-piped.json"
+        summary = {"model": "IQ3_S", "model_name": GYRO}
+        with Home():
+            runner = Runner(S.LaunchSettings(family="qwen", model="IQ3_S", context=32768, vision="off", parallel=4), catalog=catalog(HW_12))
+            runner._split_expected = False
+            with mock.patch.object(Runner, "installed_state", return_value=(installed_path, summary)), mock.patch.object(drafting, "detect_hardware", return_value=("cuda", ["sm_120"])), \
+                    mock.patch.object(drafting, "card_vram_mib", return_value=PRO5000), mock.patch.object(drafting, "data_dir_of", return_value=self.data):
+                installed_path.write_text(__import__("json").dumps(self.cfg(drafting="mtp", parallel=4, gpu=gpus, args=split_args, env={"STRATA_PIPED_MTP": "1"})), encoding="utf-8")
+                self.assertEqual(runner.drafting_plan_line(), "Drafting: MTP")
+                runner_off = Runner(S.LaunchSettings(family="qwen", model="IQ3_S", context=32768, vision="off", parallel=4, extra={"STRATA_PIPED_MTP": "0"}), catalog=catalog(HW_12))
+                runner_off._split_expected = False
+                self.assertEqual(runner_off.drafting_plan_line(), none_line)
+                installed_path.write_text(__import__("json").dumps(self.cfg(drafting="mtp", parallel=4, gpu=gpus, args=split_args, env={"STRATA_PIPED_MTP": "0"})), encoding="utf-8")
+                self.assertEqual(runner.drafting_plan_line(), none_line)
+                runner_on = Runner(S.LaunchSettings(family="qwen", model="IQ3_S", context=32768, vision="off", parallel=4, extra={"STRATA_PIPED_MTP": "1"}), catalog=catalog(HW_12))
+                runner_on._split_expected = False
+                self.assertEqual(runner_on.drafting_plan_line(), "Drafting: MTP")
+                installed_path.write_text(__import__("json").dumps(self.cfg(parallel=2, gpu=[0, 1], args=self.args)), encoding="utf-8")
+                runner_one = Runner(S.LaunchSettings(family="qwen", model="IQ3_S", context=32768, vision="off", parallel=2, gpu_roles={"0": "main", "1": "off"}), catalog=catalog(HW_12))
+                runner_one._split_expected = False
+                with mock.patch.object(drafting, "card_vram_mib", side_effect=lambda cfg, *_: PRO5000 if cfg.get("gpu") == [0] else None):
+                    self.assertEqual(runner_one.drafting_plan_line(), "Drafting: DFlash2")
+            other_dir = self.data / "new-data-dir"
+            pack_args = ["--pack", str(self.data / "packs" / "gyro"), *self.args[2:]]
+            installed_path.write_text(__import__("json").dumps(self.cfg(args=pack_args)), encoding="utf-8")
+            runner_other = Runner(S.LaunchSettings(family="qwen", model="IQ3_S", context=32768, vision="off", data_dir=str(other_dir)), catalog=catalog(HW_12))
+            runner_other._split_expected = False
+            with mock.patch.object(Runner, "installed_state", return_value=(installed_path, summary)), mock.patch.object(Runner, "other_copy", return_value=self.data), \
+                    mock.patch.object(drafting, "detect_hardware", return_value=("cuda", ["sm_120"])), mock.patch.object(drafting, "card_vram_mib", return_value=PRO5000):
+                line_other = runner_other.drafting_plan_line()
+            self.assertNotEqual(line_other, "Drafting: DFlash2")
+            self.assertIn("DFlash2", line_other)
+        self.assertEqual(self.plan_by_command(4, args=split_args, gpus="0,1", cfg_env={"STRATA_PIPED_MTP": "0"}, drafting_mode="mtp"), none_line)
+        self.assertEqual(self.plan_by_command(4, args=split_args, gpus="0,1", cfg_env={"STRATA_PIPED_MTP": "1"}, drafting_mode="mtp"), "Drafting: MTP")
+
+    def test_env_parameter_on_drafting_helpers(self):
+        flag = ["--batch-mtp"]
+        for name in ("STRATA_PIPED_MTP", "STRATA_BATCH_MTP_SERIAL"):
+            self.assertFalse(drafting.batch_mtp_dropped(flag, 4, 4, env={name: "1"}), name)
+            self.assertFalse(drafting.batch_mtp_dropped(flag, 4, 4, env={name: 1}), (name, "int"))
+            self.assertTrue(drafting.batch_mtp_dropped(flag, 4, 4, env={name: "0"}), (name, "0"))
+        self.assertFalse(drafting.slots_draft_nothing([], 3, env={"STRATA_BATCH_MTP": "1"}))
+        self.assertTrue(drafting.slots_draft_nothing([], 3, env={"STRATA_BATCH_MTP": "0"}))
+        self.assertTrue(drafting.batch_mtp_dropped([], 4, 4, env={"STRATA_BATCH_MTP": "1"}))
+        self.assertFalse(drafting.batch_mtp_dropped([], 4, 4, env={"STRATA_BATCH_MTP": "1", "STRATA_PIPED_MTP": "1"}))
+        self.assertFalse(drafting.slot_drafts_run([], 2, env={"STRATA_BATCH_DF2": "0"}))
+        self.assertFalse(drafting.slot_drafts_run([], 2, env={"STRATA_BATCH_DF2": 0}))
+        self.assertTrue(drafting.slot_drafts_run([], 2, env={"STRATA_BATCH_DF2": "1"}))
+        self.assertFalse(rule(env={"STRATA_BATCH_MTP": "1"}))
+        self.assertFalse(rule(env={"STRATA_BATCH_DF2": "0"}))
+        self.assertTrue(rule(env={"STRATA_BATCH_DF2": "1"}))
+        with mock.patch.dict(os.environ, {"STRATA_PIPED_MTP": "1"}):
+            self.assertEqual(drafting.merged_env({"env": {"STRATA_PIPED_MTP": 0}})["STRATA_PIPED_MTP"], "0")
+            self.assertEqual(drafting.merged_env({"env": "not-a-dict"})["STRATA_PIPED_MTP"], "1")
 
 
 if __name__ == "__main__":

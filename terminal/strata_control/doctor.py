@@ -414,6 +414,9 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
     rebar = _intel_rebar_issue(cfg.get("backend"))
     if rebar:
         report["issues"].append(rebar)
+    intel_rt = _intel_runtime_issue(cfg.get("backend"))
+    if intel_rt:
+        report["issues"].append(intel_rt)
     cpu_pack = _cpu_pack_issue(cfg, config_path)
     if cpu_pack:
         report["issues"].append(cpu_pack)
@@ -478,6 +481,62 @@ def _intel_rebar_issue(backend: str | None, pci_root: str = "/sys/bus/pci/device
                     "message": f"Intel Arc PCIe device {dev.name} has only a {max_bar >> 20} MiB prefetchable BAR aperture "
                                "(Resizable BAR appears off in BIOS). Enable Above 4G Decoding and Resizable BAR in BIOS for full VRAM access and MoE throughput"}
     return None
+
+
+INTEL_MIN_VERSIONS = {"libze1": (1, 34), "intel-opencl-icd": (26, 44)}
+
+
+def _parse_pkg_major_minor(version: str) -> tuple[int, int] | None:
+    """Parse leading major.minor from a Linux package version like '1:1.20.6-1' or '26.35.37120-0ubuntu1'."""
+    s = str(version or "").strip()
+    if ":" in s:
+        s = s.split(":", 1)[1]
+    s = s.split("-", 1)[0].split("+", 1)[0]
+    parts = s.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def _intel_runtime_issue(backend: str | None, *, versions: dict[str, str] | None = None) -> dict | None:
+    """Q4-13: Linux SYCL packages built with oneAPI 2026.2.1+ need libze1 >= 1.34 (avoids Level Zero v2 error 44)
+    and intel-opencl-icd (compute-runtime) >= 26.44 (avoids extra driver VRAM reserve on Battlemage)."""
+    if backend != "sycl" or (versions is None and not sys.platform.startswith("linux")):
+        return None
+    if versions is None:
+        if not shutil.which("dpkg-query"):
+            return None
+        versions = {}
+        try:
+            proc = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Package}\t${Version}\n", "libze1", "intel-opencl-icd"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            for line in (proc.stdout or "").splitlines():
+                pkg, sep, ver = line.partition("\t")
+                if sep and pkg.strip() and ver.strip():
+                    versions[pkg.strip()] = ver.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    old = []
+    for pkg, min_ver in INTEL_MIN_VERSIONS.items():
+        raw = versions.get(pkg)
+        if not raw:
+            continue
+        parsed = _parse_pkg_major_minor(raw)
+        if parsed is not None and parsed < min_ver:
+            old.append(f"{pkg} {raw} (recommend >= {min_ver[0]}.{min_ver[1]})")
+    if not old:
+        return None
+    return {
+        "code": "INTEL_RUNTIME_OUTDATED",
+        "severity": "warning",
+        "message": "Intel GPU runtime package(s) are older than recommended for SYCL: " + ", ".join(old)
+                   + ". Update libze1 (>= 1.34 avoids Level Zero error 44) and intel-opencl-icd (>= 26.44 for full Battlemage VRAM headroom).",
+    }
 
 
 AVX512_FULL = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni", "avx512vbmi"}   # what the Q2_0 pack's CPU kernel uses

@@ -1,3 +1,6 @@
+import { isGlimmer } from './glimmer.mjs';
+import { isInkling } from './inkling.mjs';
+import { isHy4, isHy4Gguf } from './hy4.mjs';
 import { validMcpName, MCP_NAME_HELP } from './mcp-names.mjs';
 import { SPEED_SWITCH_TABLE, DRAFTING_FAMILIES as GENERATED_DRAFTING_FAMILIES, DFLASH2_MODEL_PATTERN, DFLASH2_NAMED_FAMILIES, DFLASH2_NAMED_PATTERN } from './policy-generated.mjs';
 /** Editable native keys. Unknown config keys and program paths stay intact. */
@@ -115,7 +118,7 @@ export function withPromptCacheSpread(args){
 export function withoutPromptCacheSpread(args){
  return (args??[]).map(String).filter(a=>a!=='--prompt-cache-spread');
 }
-export function validateNativeSettings(values){
+export function validateNativeSettings(values,config){
  if(!values||typeof values!=='object'||Array.isArray(values))throw new Error('Native settings must be an object.');
  const result={};
  for(const [key,value] of Object.entries(values)){
@@ -123,12 +126,21 @@ export function validateNativeSettings(values){
   if(key==='args'){if(!Array.isArray(value)||value.length>200||value.some(v=>typeof v!=='string'||v.length>4000||/[\n\r\0]/.test(v))||value.some(v=>['--host','--port','--api-key'].includes(v)))throw new Error('Engine arguments must be text values. Network access stays managed by Strata.');result.args=[...value];continue;}
   if(key==='env'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Engine environment must be an object.');const env={};for(const [name,text] of Object.entries(value)){if(!ENV_FLAG.test(name)||typeof text!=='string'||text.length>4000||text.includes('\0'))throw new Error('Use STRATA_ environment flags with text values.');env[name]=text;}result.env=env;continue;}
   if(key==='sampling'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Sampling must be an object.');const limits={temperature:[0,10],top_p:[Number.MIN_VALUE,1],top_k:[1,64],min_p:[0,1],repetition_penalty:[Number.MIN_VALUE,10],presence_penalty:[0,10],frequency_penalty:[0,10],penalty_last_n:[0,1048576],seed:[1,2147483647]};for(const [name,n] of Object.entries(value)){if(name==='experimental_speed_projection'){if(typeof n!=='boolean')throw new Error('Speed projection must be on or off.');continue;}if(!limits[name]||!Number.isFinite(n)||(['top_k','seed','penalty_last_n'].includes(name)&&!Number.isInteger(n))||n<limits[name][0]||n>limits[name][1])throw new Error(`Choose a valid sampling ${name}.`);}result.sampling={...value};continue;}
-  const field=NATIVE_FIELDS.find(f=>f.id===key);if(!field)throw new Error(`Unknown native setting: ${key}`);
+  if(key==='context'){if(value===null||value===''){result.context=null;continue;}if(typeof value!=='number'||!Number.isSafeInteger(value)||value<1024||value>16777216)throw new Error('Conversation context: choose a whole number from 1024 to 16777216.');result.context=value;continue;}
+  let field=NATIVE_FIELDS.find(f=>f.id===key);
+  if(key==='parallel' && isGlimmer(config))field={...field,max:64};
+  if(!field)throw new Error(`Unknown native setting: ${key}`);
   if(value===null||value===''){result[key]=null;continue;}
   if(field.type==='number'&&(!Number.isFinite(value)||value<field.min||value>field.max||!Number.isInteger(value)))throw new Error(`${field.label}: choose a whole number from ${field.min} to ${field.max}.`);
   if(field.type==='boolean'&&typeof value!=='boolean')throw new Error(`${field.label}: choose on or off.`);
   if(field.type==='string'&&(typeof value!=='string'||value.length>256))throw new Error(`${field.label}: enter at most 256 characters.`);
-  if(field.type==='enum'&&!(key==='drafting'&&(value==='dfly2'||value==='dspark'))&&!(key==='q4_mtp'&&value==='dflash2')&&!field.choices.includes(value))throw new Error(`${field.label}: choose a supported option.`);
+  if(key==='drafting'){
+   // An older Inkling install called its DFlash2 sidecar dspark.
+   if(isInkling(config))field={...field,choices:['auto','dflash2','dspark','off']};
+   else if(isHy4Gguf(config))field={...field,choices:['auto','mtp','dfly','dfly2.1','off']};
+   else if(isHy4(config))field={...field,choices:['auto','dfly2','off']};
+  }
+  if(field.type==='enum'&&!(key==='q4_mtp'&&value==='dflash2')&&!field.choices.includes(value))throw new Error(`${field.label}: choose a supported option.`);
   if(field.type==='array'&&(!Array.isArray(value)||value.length>24||value.some(v=>typeof v!=='string'||!v.trim()||v.length>80)||new Set(value).size!==value.length))throw new Error('Choose distinct model aliases, up to 80 characters each.');
   if(key==='layer_split'&&value!=='auto'){const points=value.split(',').map(Number);if(!points.length||points.some((n,i)=>!Number.isInteger(n)||n<1||n>=48||(i>0&&n<=points[i-1])))throw new Error('Layer split points must increase from 1 to 47, for example 16,32.');}
   result[key]=value;
