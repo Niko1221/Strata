@@ -3631,6 +3631,27 @@ bool df2_sm89_gemm_opt_on() {
 }
 #endif
 
+bool df2_dev_is_sm75_hw(int dev) {
+    static strata::core::PerDeviceFlag<> sm75_hw;
+    return sm75_hw.get(dev, [](int d) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return strata::cc_of(maj, mnr) == 75;
+    });
+}
+
+bool df2_sm75_gemm_opt_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DF2_SM75_GEMM");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
 bool df2_attn_split_opt_on() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DF2_ATTN_SPLIT");
@@ -3970,6 +3991,11 @@ static int df2_q4_auto(int rows, int n_in) {
             return rows <= 640 ? 21 : n_in >= 6144 ? 31 : 40;
         }
 #endif
+        if (df2_sm75_gemm_opt_on() && df2_dev_is_sm75_hw(dev)) {
+            // Opt-in STRATA_DF2_SM75_GEMM=1 (0-ULP bitwise identical to v17, STACK:0 LOCAL:0 on sm_75; RTX 2080 Ti):
+            // <=640: v29 (kv/akp/sel -19%..-30%), >640: v41 (gate+up/down/fc -19%..-29%, qkv/o within 0.2 us of #1).
+            return rows <= 640 ? 29 : 41;
+        }
         if (df2_dev_is_sm120(dev)) {
             // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
             // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r).
@@ -4015,6 +4041,11 @@ static int df2_q8_auto(int rows) {
             return rows <= 3072 ? 11 : 20;
         }
 #endif
+        if (df2_sm75_gemm_opt_on() && df2_dev_is_sm75_hw(dev)) {
+            // Opt-in STRATA_DF2_SM75_GEMM=1 (0-ULP bitwise identical to default, STACK:0 LOCAL:0 on sm_75; RTX 2080 Ti):
+            // <=1024: v20 (kv/akp/sel #1), >1024: v24 (down/fc -49%..-50%, o -22%, qkv -15%, gate+up -10%).
+            return rows <= 1024 ? 20 : 24;
+        }
         if (df2_dev_is_sm120(dev)) {
             // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
             // <=3072: v24 (1w x 1r u2, 0 spill), >3072: v26 (1w x 1r u8, 0 spill; eliminates 12288-row cliff).
