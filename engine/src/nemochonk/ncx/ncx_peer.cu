@@ -1,6 +1,7 @@
 // ncx_peer.cu - two-GPU routed experts for ncx (see ncx_peer.hpp)
 #include "ncx_peer.hpp"
 #include "ncx_sm120.hpp"
+#include "ncx_rh.hpp"
 #include "nc_kernels.cuh"
 
 #include <cublas_v2.h>
@@ -328,6 +329,13 @@ bool peer_plan_owner(const Pack& pack, const uint64_t cap[2], double s0, PeerPla
 // PeerExperts
 // ---------------------------------------------------------------------------------------------
 PeerExperts::~PeerExperts() {
+    if (rh_) {
+        delete rh_;
+        rh_ = nullptr;
+        cudaSetDevice(dev0_);
+        cudaFree(d_sec0_); cudaFree(d_tab0_); cudaFree(d_own1_);
+        return;
+    }
     if (!inited_) return;
     if (timing_) {  // NCX_PEER_TIME=1 (needs NCX_NO_GRAPH=1): send -> combine time of each layer of the last step
         cudaSetDevice(dev0_);
@@ -598,7 +606,10 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     return true;
 }
 
+void PeerExperts::check_result() { if (rh_) rh_->check_result(); }
+
 void PeerExperts::begin_token(int T, float clamp) {
+    if (rh_) { rh_->begin_token(T); return; }  // every forward: the helper runs the same n_moe layer calls
 #if defined(STRATA_USE_HIP)
     (void)T; (void)clamp;
 #else
@@ -641,6 +652,7 @@ void PeerExperts::begin_token(int T, float clamp) {
 }
 
 size_t PeerExperts::peer_free_bytes() const {
+    if (rh_) return (size_t)rh_->helper_free();
     size_t fb = 0, tb = 0;
     int cur = 0;
     cudaGetDevice(&cur);
@@ -660,7 +672,7 @@ bool PeerExperts::load_peer_only(const Pack& pack, const PeerPlan& plan, std::st
     return upload(pack, plan, 1, err);
 }
 
-bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err) {
+bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err, int last_rank) {
     const size_t total = pack.experts.size();
     // MXFP4 slabs are the untouched native checkpoint experts: the pack sets flags=3 on every slab but only the S*_K / S2_E8P
     // sides are rotated (same fix as Engine::setup_experts)
@@ -674,14 +686,14 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
     uint64_t bytes[2] = {0, 0};
     for (size_t g = 0; g < total; ++g) {
         const int r = plan.owner[g];
-        if (r < first_rank) continue;
+        if (r < first_rank || r > last_rank) continue;
         loff[g] = (int64_t)bytes[r];
         bytes[r] += (pack.experts[g].bytes + 255u) & ~255u;  // 256-byte aligned slabs
     }
     shard_bytes_[0] = bytes[0];
     shard_bytes_[1] = bytes[1];
     uint8_t* d_sec[2] = {nullptr, nullptr};
-    for (int r = first_rank; r < 2; ++r) {
+    for (int r = first_rank; r <= last_rank; ++r) {
         PCK(cudaSetDevice(r == 0 ? dev0_ : dev1_));
         PCK(cudaMalloc(&d_sec[r], std::max<uint64_t>(bytes[r], 256)));
     }
@@ -690,7 +702,7 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
     // upload: blocks of ~64 MiB of local bytes per card, read with pread into pinned buffers by 4 threads per card
     struct Blk { int r; size_t first, last; uint64_t lo, hi; };
     std::vector<Blk> blks;
-    for (int r = first_rank; r < 2; ++r) {
+    for (int r = first_rank; r <= last_rank; ++r) {
         size_t first = 0;
         bool open = false;
         uint64_t lo = 0;
@@ -716,7 +728,7 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
             uint8_t* hb[2] = {nullptr, nullptr};
             cudaStream_t s[2] = {nullptr, nullptr};
             const size_t HB = 192ull << 20;
-            for (int r = first_rank; r < 2; ++r) {
+            for (int r = first_rank; r <= last_rank; ++r) {
                 cudaSetDevice(r == 0 ? dev0_ : dev1_);
                 if (cudaMallocHost(&hb[r], HB) != cudaSuccess) { failed = true; return; }
                 cudaStreamCreateWithFlags(&s[r], cudaStreamNonBlocking);
@@ -735,7 +747,7 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
                 cudaMemcpyAsync(d_sec[b.r] + b.lo, hb[b.r], b.hi - b.lo, cudaMemcpyHostToDevice, s[b.r]);
                 cudaStreamSynchronize(s[b.r]);
             }
-            for (int r = first_rank; r < 2; ++r) {
+            for (int r = first_rank; r <= last_rank; ++r) {
                 cudaSetDevice(r == 0 ? dev0_ : dev1_);
                 cudaStreamDestroy(s[r]);
                 cudaFreeHost(hb[r]);
@@ -750,7 +762,7 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
     for (size_t g = 0; g < total; ++g) {
         const Expert& x = pack.experts[g];
         const int r = plan.owner[g];
-        if (r < first_rank) continue;
+        if (r < first_rank || r > last_rank) continue;
         ExpDesc d;
         d.base = d_sec[r] + loff[g];
         d.w2off = x.w2off;
@@ -766,14 +778,62 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
     }
     PCK(cudaMalloc(&d_own1_, total));
     PCK(cudaMemcpy(d_own1_, plan.owner.data(), total, cudaMemcpyHostToDevice));
-    PCK(cudaSetDevice(dev1_));
-    PCK(cudaMalloc(&d_tab1_, total * sizeof(ExpDesc)));
-    PCK(cudaMemcpy(d_tab1_, tab[1].data(), total * sizeof(ExpDesc), cudaMemcpyHostToDevice));
+    if (last_rank >= 1) {
+        PCK(cudaSetDevice(dev1_));
+        PCK(cudaMalloc(&d_tab1_, total * sizeof(ExpDesc)));
+        PCK(cudaMemcpy(d_tab1_, tab[1].data(), total * sizeof(ExpDesc), cudaMemcpyHostToDevice));
+    }
     PCK(cudaSetDevice(dev0_));
     return true;
 }
 
+bool PeerExperts::init_remote(const Pack& pack, int tmax, int want_rows, const std::string& name, std::string& err, bool& starting) {
+#if defined(STRATA_USE_HIP)
+    // the HIP build serves as the helper (--rhelper-serve); leading from an AMD card has not been tried
+    (void)pack; (void)tmax; (void)want_rows; (void)name;
+    starting = false;
+    err = "leading with a cross-process expert helper (--rhelper) is not available in the HIP build";
+    return false;
+#else
+    dev0_ = 0;
+    dev1_ = -1;
+    tmax_ = tmax;
+    n_exp_ = pack.n_experts;
+    n_moe_ = (int)pack.moe_ids.size();
+    p2p_ = false;
+    direct_ = true;
+    PCK(cudaSetDevice(dev0_));
+    RhLead* r = new RhLead();
+    if (!r->open(name, pack, tmax, want_rows, err, starting)) { delete r; return false; }
+    rh_ = r;
+    return true;
+#endif
+}
+
+int PeerExperts::remote_rows() const { return rh_ ? rh_->rows() : 0; }
+uint64_t PeerExperts::remote_free_bytes() const { return rh_ ? rh_->helper_free() : 0; }
+const char* PeerExperts::remote_dev() const { return rh_ ? rh_->helper_dev() : ""; }
+double PeerExperts::remote_load_s() const { return rh_ ? rh_->helper_load_s() : 0.0; }
+
+bool PeerExperts::load_remote(const Pack& pack, const PeerPlan& plan, bool pool, float clamp, ExpDesc*& d_tab0_out, std::string& err) {
+    if (!rh_) { err = "no helper"; return false; }
+    const size_t total = pack.experts.size();
+    if (!pool) {
+        if (!upload(pack, plan, 0, err, 0)) return false;
+        d_tab0_out = d_tab0_;
+    } else {
+        PCK(cudaSetDevice(dev0_));
+        PCK(cudaMalloc(&d_own1_, total));
+        PCK(cudaMemcpy(d_own1_, plan.owner.data(), total, cudaMemcpyHostToDevice));
+        d_tab0_out = nullptr;
+    }
+    if (!rh_->start(plan.owner, clamp, err)) return false;
+    shard_bytes_[1] = rh_->helper_shard_bytes();
+    return true;
+}
+
 void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const float* d_wts0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0) {
+    if (rh_) { rh_->dispatch(T, d_ids0, d_wts0, d_lat0, st0); return; }
 #if defined(STRATA_USE_HIP)
     (void)d_wts0;
     const size_t nid = (size_t)T * 10 * 4, nlat = (size_t)T * 768 * 2, ny = (size_t)T * 10 * 768 * 4;
@@ -905,6 +965,7 @@ void PeerExperts::run_local(int slot, int T, const int32_t* d_ids0, const __nv_b
 
 void PeerExperts::finish(int slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                          cudaStream_t st0) {
+    if (rh_) { rh_->finish(T, d_ids0, d_wts0, xs0.y, d_own1_ + (size_t)slot * n_exp_, d_z_out, st0); return; }
 #if defined(STRATA_USE_HIP)
     const int cur = cur_slot_;
     PCK_FATAL(cudaStreamWaitEvent(st0, p2p_ ? ev_out_[cur] : ev_yp_[cur], 0));
