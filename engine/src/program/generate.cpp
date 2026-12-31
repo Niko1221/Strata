@@ -13099,6 +13099,8 @@ int main(int argc, char** argv) {
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
 #endif
+    // An adapter on output.weight needs every row on this card: the split head's own pass cannot add it, and the others read the whole matrix.
+    const int head_peer = strata::kernels::lora().covers(strata::kernels::LoraTarget::kHead) ? -1 : o.peer_device;
     strata::core::NativeHead native_head;
     if (!metal_window_slim && !o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -13108,10 +13110,10 @@ int main(int argc, char** argv) {
         // reading full head_->weights() on GPU 0. Over Pinned-host-bridge or with MTP/DFlash-2, keeping
         // the full 515 MiB head on GPU 0 unlocks VHEAD_BITPLANE (2.5x faster LM head) and native drafters.
         const bool tp2_split_head = tp2_active && tp2_comm.p2p() && o.mtp.empty() && o.draft != "dflash2" && o.draft != "auto";
-        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, tp2_split_head ? tp2_dev1 : o.peer_device,
+        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, tp2_split_head ? tp2_dev1 : head_peer,
                               /*defer_packed=*/true, /*force_split=*/tp2_split_head)) {
 #else
-        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device, /*defer_packed=*/true)) {
+        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, head_peer, /*defer_packed=*/true)) {
 #endif
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
             return 1;
@@ -32574,10 +32576,10 @@ int main(int argc, char** argv) {
                 }
 #ifdef STRATA_Q4_TP2
                 const bool head_ok = native_head.load(o.native_head_shards, g.n_embd, n_vocab, err,
-                                                      tp2_active ? tp2_dev1 : o.peer_device,
+                                                      tp2_active ? tp2_dev1 : head_peer,
                                                       /*defer_packed=*/false, /*force_split=*/tp2_active);
 #else
-                const bool head_ok = native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device);
+                const bool head_ok = native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, head_peer);
 #endif
                 if (move_spacer != nullptr) (void) cudaFree(move_spacer);
                 if (!head_ok) {
