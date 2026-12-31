@@ -7,8 +7,26 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 namespace hy4 {
+
+// VRAM of one card that is really free, from the amdgpu driver: total - used by ALL processes. `devices` is /sys/bus/pci/devices, `bus` the
+// card's PCI address, so with several cards only the one asked for counts. false = not available (no such files, e.g. in some containers).
+inline bool amdgpu_vram_free(const std::string& devices, const std::string& bus, uint64_t& free_bytes) {
+    auto read = [&](const char* name, unsigned long long& v) {
+        std::FILE* f = std::fopen((devices + "/" + bus + "/" + name).c_str(), "r");
+        if (!f) return false;
+        const bool ok = std::fscanf(f, "%llu", &v) == 1;
+        std::fclose(f);
+        return ok;
+    };
+    unsigned long long total = 0, used = 0;
+    if (bus.empty() || !read("mem_info_vram_total", total) || !read("mem_info_vram_used", used) || total == 0) return false;
+    free_bytes = total > used ? total - used : 0;
+    return true;
+}
 
 inline uint64_t score_buffer_bytes(uint64_t chunk, uint64_t max_ctx) { return chunk * (max_ctx / 4 + 8) * 4ull; }
 
