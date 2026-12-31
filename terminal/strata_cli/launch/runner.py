@@ -2257,6 +2257,8 @@ class Runner:
         s = self.s
         if s.vision is None and S.is_hy4_gguf_local(s):
             s.vision = "off"
+        if s.vision is None and s.model and self.catalog.app_pictures_off(s.family, s.model, s.custom_id) is True:
+            s.vision = "off"                                                # #11697: keep the app's Read pictures box off
         if s.vision is None:
             row = self.row()
             images = bool(row.images) if row is not None else False

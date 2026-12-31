@@ -9503,6 +9503,12 @@ def carry_over(old: dict, cfg: dict, explicit: list[str] | None = None) -> list[
         if k not in SETUP_KEYS and k not in cfg:
             cfg[k] = v
             kept.append(k)
+    # #11697: Muse-Glimmer / DeepSeek-V4.1: serve drops the picture reader while the app's Read pictures box is off
+    # (ui_vision_enabled false). When setup wrote --mmproj, pictures were asked for: clear the stale false.
+    if cfg.get("ui_vision_enabled") is False and cfg.get("arch") in ("muse-glimmer", "deepseek41") and "--mmproj" in (cfg.get("args") or []):
+        del cfg["ui_vision_enabled"]
+        if "ui_vision_enabled" in kept:
+            kept.remove("ui_vision_enabled")
     # #12528: NEVER silently blank or drop a non-empty manual api_key during setup/refresh unless explicitly overridden.
     old_key = old.get("api_key")
     old_key_nonempty = (
@@ -18843,6 +18849,10 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
         cfg[glimmer_family.VISION_DEVICE_KEY] = pl.vision_mode
     if draft_path is not None:
         cfg[glimmer_family.DRAFT_CONFIG_KEY] = str(draft_path)
+    if own:
+        cfg["own_gguf_dir"] = str(folder)
+    if getattr(a, "vram_reserve_mib", None) is not None:
+        cfg["vram_reserve_mib"] = int(a.vram_reserve_mib)
     effort = getattr(a, "effort", None)
     if effort:
         cfg["reasoning_effort"] = glimmer_family.reasoning_level(effort)

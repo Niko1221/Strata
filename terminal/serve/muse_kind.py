@@ -93,6 +93,83 @@ def slot_cache_args(args: list[str], cfg: dict, exe: str | None, *, announce: bo
     return args + ["--slot-cache-mib", str(mib)]
 
 
+def _drop_flag(args: list[str], flag: str) -> list[str]:
+    out, i = [], 0
+    while i < len(args):
+        if args[i] == flag:
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+def _binary_supports(exe: str | None, needle: bytes) -> bool:
+    if not exe:
+        return False
+    try:
+        with open(str(exe), "rb") as f:
+            return needle in f.read()
+    except (OSError, TypeError):
+        return False
+
+
+def person_vram_reserve_mib(cfg: dict, mine: list[str]) -> int | None:
+    """#12760: Explicit VRAM reserve (MiB) chosen by the user (0 included), or None when unset."""
+    val = next((str(mine[i + 1]) for i, a in enumerate(mine[:-1]) if a == "--vram-reserve-mib"), None)
+    if val is None:
+        key = cfg.get("vram_reserve_mib")
+        applied = cfg.get("ui_reserve_applied")
+        if key is not None and str(key) != "" and (applied is None or str(key) != str(applied)):
+            val = str(key)
+    if val is None:
+        return None
+    try:
+        n = int(round(float(val)))
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+def vram_reserve_args(args: list[str], cfg: dict, mine: list[str], exe: str | None, *,
+                      announce: bool = True, environ=None, vram_gib: float | None = None) -> list[str]:
+    """#12760: Forward profile-driven or user-requested VRAM reserve (`--vram-reserve-mib`) to strata-glimmer
+    when the engine binary supports the flag (safe no-op on older binaries without the flag)."""
+    import os
+    import sys
+    from strata_control import glimmer_family
+
+    backend = str(cfg.get("backend") or "cuda").lower()
+    if backend == "metal" or cfg.get("unified"):
+        return args
+    user_mib = person_vram_reserve_mib(cfg, mine)
+    profile = glimmer_family.resource_profile(cfg.get(glimmer_family.RESOURCE_PROFILE_KEY))
+    env = os.environ if environ is None else environ
+    headless = bool(cfg.get("headless"))
+    display_floor = (profile == "performance" and not headless and user_mib is None
+                     and sys.platform.startswith("linux") and bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")))
+    want_mib = glimmer_family.vram_reserve_mib(
+        profile, vram_gib, user_mib, headless=headless, unified=bool(cfg.get("unified")), display_floor=display_floor
+    )
+    has_flag = "--vram-reserve-mib" in args
+    if want_mib <= 0 and not has_flag:
+        return args
+    if not _binary_supports(exe, b"--vram-reserve-mib"):
+        if has_flag and "--vram-reserve-mib" not in mine:
+            args = _drop_flag(args, "--vram-reserve-mib")
+        if announce and (user_mib or profile == "work"):
+            print('[strata] VRAM reserve requested, but this Muse Glimmer engine has no --vram-reserve-mib (update Strata)', flush=True)
+        return args
+    if has_flag and "--vram-reserve-mib" in mine:
+        return args
+    args = _drop_flag(args, "--vram-reserve-mib")
+    if want_mib > 0:
+        if announce:
+            print(f"[strata] VRAM reserve: keeping {want_mib} MiB free for other apps (--vram-reserve-mib)", flush=True)
+        return args + ["--vram-reserve-mib", str(want_mib)]
+    return args
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a Muse Glimmer start: the config's and the options the person set by hand over them, and nothing else."""
     from strata_control import user_args
@@ -106,6 +183,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # #10827: strip --prompt-cache-spread from saved configs (strata-glimmer rejects it as an unknown flag in --serve mode).
     args = [a for a in args if a != "--prompt-cache-spread"]
     args = slot_cache_args(args, cfg, exe, announce=announce)
+    args = vram_reserve_args(args, cfg, mine, exe, announce=announce)
     return args
 
 

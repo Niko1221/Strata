@@ -219,6 +219,36 @@ class ServeParityTest(unittest.TestCase):
         self.assertIn("logprobs=5", keys)
         self.assertIn("allowed=10,20", keys)
 
+    def test_vram_reserve_profile_and_binary_probe_12760(self):
+        """#12760: ui_resource_profile='work' and explicit vram_reserve_mib forward --vram-reserve-mib when supported."""
+        import tempfile
+        from strata_control import glimmer_family as gf
+        self.assertEqual(gf.vram_reserve_mib("work", 16.0), 1536)
+        self.assertEqual(gf.vram_reserve_mib("work", 24.0), 1024)
+        self.assertEqual(gf.vram_reserve_mib("work", 16.0, headless=True), 0)
+        self.assertEqual(gf.vram_reserve_mib("work", 16.0, unified=True), 0)
+        self.assertEqual(gf.vram_reserve_mib("performance", 16.0, display_floor=True), 512)
+        self.assertEqual(gf.vram_reserve_mib("work", 16.0, user_mib=2048), 2048)
+        self.assertEqual(gf.vram_reserve_mib("work", 16.0, user_mib=0), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            new_exe = Path(td) / "strata-glimmer-new"
+            old_exe = Path(td) / "strata-glimmer-old"
+            new_exe.write_bytes(b"ELF\x00--vram-reserve-mib\x00--slot-cache-mib\x00")
+            old_exe.write_bytes(b"ELF\x00--slot-cache-mib\x00")
+
+            cfg_work = {"arch": "muse-glimmer", "args": ["--model", "m.gguf"], "ui_resource_profile": "work"}
+            got_new = K.engine_args(cfg_work, exe=str(new_exe), announce=False)
+            self.assertEqual(got_new[-2:], ["--vram-reserve-mib", "1536"])
+            got_old = K.engine_args(cfg_work, exe=str(old_exe), announce=False)
+            self.assertNotIn("--vram-reserve-mib", got_old)
+
+            cfg_user = {"arch": "muse-glimmer", "args": ["--model", "m.gguf"], "vram_reserve_mib": 2048}
+            self.assertEqual(K.engine_args(cfg_user, exe=str(new_exe), announce=False)[-2:], ["--vram-reserve-mib", "2048"])
+            cfg_zero = {"arch": "muse-glimmer", "args": ["--model", "m.gguf"], "ui_resource_profile": "work",
+                        "user_args": ["--vram-reserve-mib", "0"]}
+            self.assertEqual(K.engine_args(cfg_zero, exe=str(new_exe), announce=False)[-2:], ["--vram-reserve-mib", "0"])
+
     def test_executable_only_muse_config_sets_arch_and_avoids_qwen_defaults(self):
         from serve import server
         from serve.server_parts import http_api
