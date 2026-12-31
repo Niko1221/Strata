@@ -1450,7 +1450,7 @@ bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 ||
 #if !defined(STRATA_USE_HIP)
 #include "ncx_oldtc.cuh"  // sp-pp-old: FP16 tensor-core prefill helpers for sm_70 / sm_75
 #else
-__global__ void k_bf16_to_h_hip(const __nv_bfloat16* __restrict__ x, __half* __restrict__ out, size_t n) {
+__global__ void k_bf16_to_h_hip(const __nv_bfloat16* x, __half* out, size_t n) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2half_rn(fminf(fmaxf(__bfloat162float(x[i]), -65504.f), 65504.f));
 }
@@ -1894,6 +1894,18 @@ __global__ void k_topk_det(const float* __restrict__ scores, int stride, int32_t
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
     k_topk_det<<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk);
 }
+}  // namespace ncx
+#include "ncx_hip_mqa_r2.cuh"  // RDNA2: one-wave dot2 prompt attention over a Q8_0 K/V cache (default ON on gfx103x, #12018)
+namespace ncx {
+bool launch_mqa_prefill_r2_q8(const __nv_bfloat16* q, const void* k_cache, const void* v_cache, const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                              int pos_start, int T, int n_heads, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return mqar2::launch_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, st);
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk; (void)out; (void)pos_start; (void)T; (void)n_heads; (void)st;
+    return false;
+#endif
+}
 
 #include "ncx_mtp_kernels.cuh"
 
@@ -1918,8 +1930,9 @@ void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __n
 }
 
 void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
-                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
-    gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st);
+                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st,
+                          int8_t* xq_out, float* xsc_out) {
+    gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st, xq_out, xsc_out);
 }
 
 void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st) {
@@ -2389,6 +2402,16 @@ bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
     return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, st);
 }
+bool launch_mqa_prefill_whole_row_q8(const __nv_bfloat16* q, const uint8_t* k_cache, const uint8_t* v_cache,
+                                     const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                     int pos_start, int T, int n_heads, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return dsapp::launch_mqa_prefill_whole_row_q8_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, st);
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk; (void)out; (void)pos_start; (void)T; (void)n_heads; (void)st;
+    return false;
+#endif
+}
 
 __global__ void k_logit_hist_topk(const float* __restrict__ logits, int vocab, const float* __restrict__ d_max_val,
                                   uint32_t* __restrict__ d_hist) {
@@ -2603,15 +2626,25 @@ __global__ void k_gemv_iq(int code, const uint8_t* __restrict__ raw, const __nv_
     }
 }
 
+void hip_act_buf_ptrs(int8_t** xq, float** xsc) {
+#if defined(STRATA_USE_HIP)
+    hipiq::get_act_buf_ptrs(xq, xsc);
+#else
+    if (xq) *xq = nullptr;
+    if (xsc) *xsc = nullptr;
+#endif
+}
+
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
-                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
+                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st, bool x_prequant) {
 #if defined(STRATA_USE_HIP)
     static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
     if (hip_iq_on) {
-        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)
-                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)) return;
+        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)
+                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)) return;
     }
 #else
+    (void)x_prequant;
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
     if (!iq_fp32 && M >= 1 && M <= 16 && K <= 12288 && (K & 255) == 0) {
         iqtrunk::launch_gemv_iq_q8_impl<__nv_bfloat16>(code, raw, x, M, N, K, act, cs, y, st);
@@ -2638,10 +2671,11 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
 
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
-                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
+                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st, bool x_prequant) {
 #if defined(STRATA_USE_HIP)
-    hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
+    hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st, x_prequant);
 #else
+    (void)x_prequant;
     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 #endif
 }
@@ -2651,10 +2685,11 @@ void hip_iq_init_act_buf() {
     hipiq::init_act_buf();
 }
 void hip_iq_dump_w2_zstat() {
-    if (!hipiq::g_act_buf.w2_zstat) return;
+    auto& ab = hipiq::cur_act_buf();
+    if (!ab.w2_zstat) return;
     uint64_t h[2] = {0, 0};
     cudaDeviceSynchronize();
-    cudaMemcpy(h, hipiq::g_act_buf.w2_zstat, sizeof(h), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h, ab.w2_zstat, sizeof(h), cudaMemcpyDeviceToHost);
     if (h[1] > 0) {
         std::fprintf(stderr, "[p24] W2 activation zero-fraction: %llu / %llu = %.2f%%\n",
                      (unsigned long long)h[0], (unsigned long long)h[1], 100.0 * (double)h[0] / (double)h[1]);

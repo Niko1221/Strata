@@ -379,6 +379,10 @@ struct Dsa {
     void *ks = nullptr, *vs = nullptr;     // Task 18/18c: planar Q8_0 (fp16) or FP8 (f32) scales
     bf16 *ikc = nullptr;
     void *ikc_f16 = nullptr;               // Task 18: fp16 indexer key cache for sm120 exact FP16 top-k indexer
+#if defined(STRATA_USE_HIP)
+    void *kc_init = nullptr, *vc_init = nullptr;
+    bf16 *ikc_init = nullptr;              // #11860: initial 8K dynamic hipMalloc KV buffers (restored on kv_trim)
+#endif
     ncx::KvStreamLayer kv_stream;  // populated when --kv-resident streamed host-pinned DSA KV is active
 };
 struct Layer {
@@ -1200,12 +1204,27 @@ struct Engine {
     double peer_share0 = -1, vram_cap1_gib = 0;
     void setup_experts_peer();
     bool ensure_kv_for(int tokens);
+    size_t trim_kv_for(int keep_tokens);
     void shrink_hot_pool_for_kv(size_t want_free, const char* reason = "KV growth");
     void restore_hot_pool_after_kv(size_t target_bytes = 0);
     struct VisEvict { int slot; int g; uint64_t last; };
     std::vector<VisEvict> vis_ev;
     int vis_old_nhot = 0;
-    bool vision_borrow_vram(size_t want_bytes, void** out_ptr = nullptr, size_t* out_bytes = nullptr);
+    size_t budget_free_vram(size_t* raw_fb = nullptr, size_t* raw_tb = nullptr) const {
+        size_t fb = 0, tb = 0;
+        ncx_mem_info(&fb, &tb);
+        if (raw_fb) *raw_fb = fb;
+        if (raw_tb) *raw_tb = tb;
+        if (arch.integrated) return fb;
+        if (vram_cap_gib > 0.0) {
+            const size_t cap = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
+            const size_t used = (tb > fb) ? (tb - fb) : 0;
+            return (cap > used) ? std::min(fb, cap - used) : 0;
+        }
+        const size_t res = acfg.reserve_gib > 0.0 ? (size_t)(acfg.reserve_gib * 1073741824.0) : 0;
+        return (fb > res) ? (fb - res) : 0;
+    }
+    bool vision_borrow_vram(size_t want_bytes, void** out_ptr = nullptr, size_t* out_bytes = nullptr, bool force = false);
     void vision_restore_vram();
     struct VisionElasticScope {
         Engine& e;
@@ -1367,6 +1386,13 @@ struct Engine {
     std::vector<ncx::ElasticBuf> ekv;
     std::vector<size_t> ekv_bpt;  // bytes per token of each elastic buffer
     bool elastic_kv = false;
+    bool hip_dyn_kv = false;      // #11860: dynamic 8K->max_ctx hipMalloc KV with elastic pool-tail borrow (0 static idle reserve)
+    int kv_cap_ctx = 0;
+    bool hip_dyn_kv_borrowed = false;
+    int kv_old_nhot = 0;
+    size_t kv_pool_end = 0;
+    size_t kv_pool_lo = 0;
+    std::vector<VisEvict> kv_ev;
     size_t ekv_logged = 0;
 #endif
     uint8_t* kv_alloc_bytes(size_t total_bytes, size_t per_token_bytes, size_t* acct) {
@@ -1392,48 +1418,8 @@ struct Engine {
     bf16* kv_alloc(size_t n, int per_token_elems, size_t* acct) {
         return reinterpret_cast<bf16*>(kv_alloc_bytes(n * sizeof(bf16), (size_t)per_token_elems * sizeof(bf16), acct));
     }
-    void kv_ensure(int upto) {
-#if defined(STRATA_USE_HIP)
-        if (!elastic_kv) return;
-        // the attention / indexer kernels read whole split-KV tiles past the last valid position (masked): map a margin of rows (4096-row rounding + 8192), never past the reserved range
-        const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
-        bool need_flush = false;
-        for (size_t i = 0; i < ekv.size(); ++i) {
-            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()), &need_flush)) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
-        }
-        if (need_flush) {
-            if (!ncx::ElasticBuf::flush_tlb()) {
-                std::fprintf(stderr, "elastic KV: cannot flush GPU TLB after remap for %d tokens\n", upto_m);
-                std::exit(2);
-            }
-            for (auto& b : ekv) b.mark_flushed();
-        }
-        size_t tot = 0;
-        for (auto& b : ekv) tot += b.mapped_bytes();
-        if (tot >= ekv_logged + (256u << 20)) {
-            ekv_logged = tot;
-            size_t fb = 0, tb = 0;
-            ncx_mem_info(&fb, &tb);
-            std::fprintf(stderr, "[kv] ctx %d: KV mapped %.3f GiB, GPU used %.2f GiB\n", upto, tot / 1073741824.0, (tb - fb) / 1073741824.0);
-        }
-#else
-        (void)upto;
-#endif
-    }
-    void kv_trim() {
-#if defined(STRATA_USE_HIP)
-        if (!elastic_kv) return;
-        size_t tot = 0;
-        for (auto& b : ekv) tot += b.mapped_bytes();
-        for (auto& b : ekv) b.trim(0);
-        if (tot) {
-            size_t fb = 0, tb = 0;
-            ncx_mem_info(&fb, &tb);
-            std::fprintf(stderr, "[kv] reset: KV unmapped %.3f GiB, GPU used %.2f GiB\n", tot / 1073741824.0, (tb - fb) / 1073741824.0);
-        }
-        ekv_logged = 0;
-#endif
-    }
+    void kv_ensure(int upto);
+    void kv_trim();
 
     const ncx::Tensor* tensor(const std::string& n) {
         if (auto* t = P->find(n)) return t;
@@ -1687,7 +1673,85 @@ struct Engine {
         return nullptr;
 #endif
     }
-    void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) {
+#if defined(STRATA_USE_HIP)
+    // Race-free scratch placement inside [xs.h, xs.h + h_cap*4): carves aligned a16[Mt*K] and c16[Mt*nsl]
+    // strictly disjoint from both full input [x, x + M*K*2) and full output [y, y + M*y_ld*y_elem_bytes) so
+    // aliased buffers (d_dense_inter, d_shared_inter, d_gdp_fused, d_dsa_*) never race with a16/c16 (#12600).
+    // Picking the largest free segment keeps a16 invariant across gdp_in_f16() projections (a16_ready=true).
+    struct HipF16Plan {
+        __half* a16 = nullptr;
+        __half* c16 = nullptr;
+        int nsl = 0;
+    };
+    HipF16Plan hip_f16_place(const void* x, const void* y, int M, int N, int y_ld, int K, size_t y_elem_bytes, int M_tile) const {
+        HipF16Plan plan{};
+        if (!xs.h || M <= 0 || N <= 0 || y_ld <= 0 || K <= 0) return plan;
+        const int Mt = (M_tile > 0 && M_tile < M) ? M_tile : M;
+        const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
+        const uintptr_t h_lo = reinterpret_cast<uintptr_t>(xs.h);
+        const uintptr_t h_hi = h_lo + h_cap * sizeof(float);
+        const size_t a16_bytes = (((size_t)Mt * (size_t)K * sizeof(__half)) + 255u) & ~(size_t)255u;
+        auto align_up = [](uintptr_t p) -> uintptr_t { return (p + 255u) & ~(uintptr_t)255u; };
+        auto align_dn = [](uintptr_t p) -> uintptr_t { return p & ~(uintptr_t)255u; };
+
+        struct Seg { uintptr_t lo, hi; };
+        Seg segs[4] = {{h_lo, h_hi}};
+        int nseg = 1;
+        auto subtract = [&](const void* ptr, size_t bytes) {
+            if (!ptr || bytes == 0) return;
+            const uintptr_t flo = reinterpret_cast<uintptr_t>(ptr);
+            const uintptr_t fhi = flo + bytes;
+            Seg nxt[4];
+            int nn = 0;
+            for (int i = 0; i < nseg; ++i) {
+                if (fhi <= segs[i].lo || flo >= segs[i].hi) {
+                    if (nn < 4) nxt[nn++] = segs[i];
+                } else {
+                    if (flo > segs[i].lo && nn < 4) nxt[nn++] = {segs[i].lo, flo};
+                    if (fhi < segs[i].hi && nn < 4) nxt[nn++] = {fhi, segs[i].hi};
+                }
+            }
+            nseg = nn;
+            for (int i = 0; i < nn; ++i) segs[i] = nxt[i];
+        };
+        const uintptr_t mix_lo = reinterpret_cast<uintptr_t>(d_gdp_fused);
+        const uintptr_t gdp_hi = d_gdp_onorm ? (reinterpret_cast<uintptr_t>(d_gdp_onorm) + (size_t)Tcap * DG * sizeof(bf16)) : mix_lo;
+        const uintptr_t dsa_hi = d_split_ml ? (reinterpret_cast<uintptr_t>(d_split_ml) + split_slots_cap * ATT_HEADS * 2u * sizeof(float)) : mix_lo;
+        const uintptr_t mix_hi = std::min(h_hi, std::max(gdp_hi, dsa_hi));
+        const uintptr_t x_lo = reinterpret_cast<uintptr_t>(x);
+        const uintptr_t y_lo = reinterpret_cast<uintptr_t>(y);
+        if (d_gdp_fused && mix_lo >= h_lo && mix_lo < mix_hi &&
+            ((x_lo >= mix_lo && x_lo < mix_hi) || (y_lo >= mix_lo && y_lo < mix_hi))) {
+            // Mixer GEMM (GDP or DSA): preserve all live aliased mixer intermediates (d_dsa_*, d_idx_*, d_gdp_*).
+            subtract(reinterpret_cast<const void*>(mix_lo), (size_t)(mix_hi - mix_lo));
+        }
+        subtract(y, (size_t)M * (size_t)y_ld * y_elem_bytes);
+        subtract(x, (size_t)M * (size_t)K * sizeof(bf16));
+
+        uintptr_t best_lo = 0;
+        size_t best_len = 0;
+        for (int i = 0; i < nseg; ++i) {
+            const uintptr_t s0 = align_up(segs[i].lo), s1 = align_dn(segs[i].hi);
+            if (s1 > s0 && (size_t)(s1 - s0) >= a16_bytes) {
+                const size_t c_len = (size_t)(s1 - s0) - a16_bytes;
+                if (c_len > best_len) { best_lo = s0; best_len = c_len; }
+            }
+        }
+        const int nsl = (int)std::min<size_t>((size_t)N, ((best_len / sizeof(__half)) / (size_t)Mt) & ~(size_t)7u);
+        if (nsl > 0) {
+            plan.a16 = reinterpret_cast<__half*>(best_lo);
+            plan.c16 = reinterpret_cast<__half*>(best_lo + a16_bytes);
+            plan.nsl = nsl;
+        }
+        return plan;
+    }
+    // RDNA2 rocBLAS/Tensile hits a performance cliff on FP16 GEMM when K > 4096 and M > 2048
+    // (e.g. dense_ffn W2: N=3072, M=4096, K=12288). Tiling M <= 2048 stays on the fast fdot2 path,
+    // halves a16 + c16 scratch, and preserves exact single-pass FP32 K-accumulation (beta = 0).
+    static int hip_f16_m_step(int M, int K) { return (K > 4096 && M > 2048) ? 2048 : M; }
+#endif
+    // ld_y / y_off write the N outputs into columns [y_off, y_off + N) of a row-major [M, ld_y] matrix; a16_ready: a16 already holds x as FP16 (RDNA2 fast path only)
+    void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K, int ld_y = 0, int y_off = 0, bool a16_ready = false) {
         // E9: keep wide verify windows (T = 9..32) 0-ULP bit-identical to T = 1 row-invariant GEMV.
         if (record_hist && M > 8) {
             for (int r0 = 0; r0 < M; r0 += 8) {
@@ -1700,30 +1764,30 @@ struct Engine {
         static const bool hip_f16_bf = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
         if (hip_f16_bf && arch.cls == ncx::ArchClass::RDNA2 && M > 8 && M <= Tcap && xs.h && (K & 7) == 0 && (size_t)N * (size_t)K <= wscratch_elems) {
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)N * (size_t)K));
-            const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
-            const size_t a16_off = ((((size_t)M * (size_t)K + 1u) / 2u) + 15u) & ~(size_t)15u;
-            if (a16_off < h_cap) {
-                __half* a16 = reinterpret_cast<__half*>(xs.h);
-                __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
-                const size_t c16_cap = (h_cap - a16_off) * 2u;
+            const int out_ld = ld_y > 0 ? ld_y : N;
+            const int m_step = hip_f16_m_step(M, K);
+            const HipF16Plan pl = hip_f16_place(x, y, M, N, out_ld, K, sizeof(bf16), m_step);
+            if (pl.nsl > 0) {
                 __half* w16 = reinterpret_cast<__half*>(d_wscratch);
                 ncx::launch_bf16_to_h(w, w16, (size_t)N * (size_t)K, st);
-                ncx::launch_bf16_to_h(x, a16, (size_t)M * (size_t)K, st);
                 cublasSetStream(cb, st);
                 const float one = 1.0f, zero = 0.0f;
-                const int nsl = (int)std::min<size_t>((size_t)N, (c16_cap / (size_t)M) & ~(size_t)7);
-                if (nsl > 0) {
-                    for (int n0 = 0; n0 < N; n0 += nsl) {
-                        const int nn = std::min(nsl, N - n0);
-                        const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, K, &one, w16 + (size_t)n0 * K, CUDA_R_16F, K, a16, CUDA_R_16F, K, &zero,
-                                                              c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                for (int m0 = 0; m0 < M; m0 += m_step) {
+                    const int mm = std::min(m_step, M - m0);
+                    if (!a16_ready || m_step < M) ncx::launch_bf16_to_h(x + (size_t)m0 * (size_t)K, pl.a16, (size_t)mm * (size_t)K, st);
+                    for (int n0 = 0; n0 < N; n0 += pl.nsl) {
+                        const int nn = std::min(pl.nsl, N - n0);
+                        const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, mm, K, &one, w16 + (size_t)n0 * K, CUDA_R_16F, K, pl.a16, CUDA_R_16F, K, &zero,
+                                                              pl.c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                         if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 bf16_linear GEMM failed (%d)\n", (int)s); std::exit(2); }
-                        ncx::launch_slice_out_h_bf16(c16, M, nn, N, n0, y, st);
+                        ncx::launch_slice_out_h_bf16(pl.c16, mm, nn, out_ld, y_off + n0, y + (size_t)m0 * (size_t)out_ld, st);
                     }
-                    return;
                 }
+                return;
             }
         }
+#else
+        (void)ld_y; (void)y_off; (void)a16_ready;
 #endif
         bf16* sc = bf16_f32_scratch(w, M, N, K, true);
         nc_bf16_linear(cb, x, w, y, M, N, K, st, sc ? sc : trunk_f32_scratch(N, K, M));
@@ -1745,33 +1809,35 @@ struct Engine {
     __half* d_a16 = nullptr;        // [Tmax, 12288] activation rows as FP16
     float* d_c32 = nullptr;         // GEMM tile of the output (FP32), sliced over N when M * N does not fit
     size_t c32_elems = 0;
-    bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr) {
+    bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr, int ld_y = 0, int y_off = 0, bool a16_ready = false) {
 #if defined(STRATA_USE_HIP)
         static const bool hip_f16_on = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
         if (!hip_f16_on || arch.cls != ncx::ArchClass::RDNA2 || !w.is_iq() || !xs.h || !wscr || M <= 8 || M > Tcap || (w.K & 7)) return false;
-        const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
-        const size_t a16_off = ((((size_t)M * (size_t)w.K + 1u) / 2u) + 15u) & ~(size_t)15u;
-        if (a16_off >= h_cap) return false;
-        __half* a16 = reinterpret_cast<__half*>(xs.h);
-        __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
-        const size_t c16_cap = (h_cap - a16_off) * 2u;
+        const int out_ld = ld_y > 0 ? ld_y : w.N;
+        const void* y_ptr = yb ? static_cast<const void*>(yb) : static_cast<const void*>(yf);
+        const size_t y_eb = yb ? sizeof(bf16) : sizeof(float);
+        const int m_step = hip_f16_m_step(M, w.K);
+        const HipF16Plan pl = hip_f16_place(x, y_ptr, M, w.N, out_ld, w.K, y_eb, m_step);
+        if (pl.nsl <= 0) return false;
         __half* w16 = reinterpret_cast<__half*>(wscr);
         ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
-        ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
         cublasSetStream(cb, st);
         const float one = 1.0f, zero = 0.0f;
-        const int nsl = (int)std::min<size_t>((size_t)w.N, (c16_cap / (size_t)M) & ~(size_t)7);
-        if (nsl <= 0) return false;
-        for (int n0 = 0; n0 < w.N; n0 += nsl) {
-            const int nn = std::min(nsl, w.N - n0);
-            const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
-                                                  c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
-            if (yb) ncx::launch_slice_out_h_bf16(c16, M, nn, w.N, n0, yb, st);
-            else ncx::launch_slice_out_h_f32(c16, M, nn, w.N, n0, yf, st);
+        for (int m0 = 0; m0 < M; m0 += m_step) {
+            const int mm = std::min(m_step, M - m0);
+            if (!a16_ready || m_step < M) ncx::launch_bf16_to_h(x + (size_t)m0 * (size_t)w.K, pl.a16, (size_t)mm * (size_t)w.K, st);
+            for (int n0 = 0; n0 < w.N; n0 += pl.nsl) {
+                const int nn = std::min(pl.nsl, w.N - n0);
+                const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, mm, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, pl.a16, CUDA_R_16F, w.K, &zero,
+                                                      pl.c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
+                if (yb) ncx::launch_slice_out_h_bf16(pl.c16, mm, nn, out_ld, y_off + n0, yb + (size_t)m0 * (size_t)out_ld, st);
+                else ncx::launch_slice_out_h_f32(pl.c16, mm, nn, out_ld, y_off + n0, yf + (size_t)m0 * (size_t)out_ld, st);
+            }
         }
         return true;
 #else
+        (void)ld_y; (void)y_off; (void)a16_ready;
         __half* a16 = xs.a ? reinterpret_cast<__half*>(xs.a) : d_a16;
         float* c32 = xs.h ? xs.h : d_c32;
         const size_t c32_cap = (xs.h ? (size_t)Tcap * TOPK * IDIM : c32_elems);
@@ -1793,6 +1859,31 @@ struct Engine {
             else ncx::launch_slice_out_f32(c32, M, nn, w.N, n0, yf, st);
         }
         return true;
+#endif
+    }
+    // RDNA2 prefill of a split GDP input projection (q, k, v, gate IQ + decay, beta BF16): x goes to FP16 once and each projection is written straight
+    // into its columns of the [T, GDP_FUSED] row, so the six separate outputs and the pack launch are not needed.
+    bool gdp_in_f16(const Gdp& g, bf16* dst, int T) {
+#if defined(STRATA_USE_HIP)
+        static const bool f16_on = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+        if (!f16_on || record_hist || arch.cls != ncx::ArchClass::RDNA2 || T <= 8 || T > Tcap || !xs.h || (H & 7)) return false;
+        const QLin* p = g.w_in_parts;
+        for (int i = 0; i < 4; ++i) if (!p[i].is_iq()) return false;
+        if (!p[4].bf || !p[5].bf || (size_t)DB * H > wscratch_elems) return false;
+        size_t need = 0;
+        for (int i = 0; i < 4; ++i) need = std::max(need, (size_t)p[i].N * (size_t)p[i].K);
+        if (need > wscratch_elems) return false;
+        if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, need));
+        const int col[4] = {0, DQ, DQ + DK, DQ + DK + DV};
+        if (!trunk_f16(p[0], d_normed, T, dst, nullptr, d_wscratch, GDP_FUSED, col[0], false)) return false;
+        for (int i = 1; i < 4; ++i)
+            if (!trunk_f16(p[i], d_normed, T, dst, nullptr, d_wscratch, GDP_FUSED, col[i], true)) return false;
+        bf16_linear(d_normed, p[4].bf, dst, T, DD, H, GDP_FUSED, DQ + DK + DV + DG, true);
+        bf16_linear(d_normed, p[5].bf, dst, T, DB, H, GDP_FUSED, DQ + DK + DV + DG + DD, true);
+        return true;
+#else
+        (void)g; (void)dst; (void)T;
+        return false;
 #endif
     }
     // NCX_PP_TILE=1 (default ON on CUDA): reuse the PP workspace for oversized M via row tiling; same-stream launches serialize each tile.
@@ -1839,7 +1930,7 @@ struct Engine {
 #endif
     }
     // y[M,N] (bf16) = W x[M,K]
-    void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
+    void qlin(const QLin& w, const bf16* x, int M, bf16* y, bool x_prequant = false) {
         if (record_hist && M > 8) {
 #if !defined(STRATA_USE_HIP)
             // E9: CUDA IQ trunk GEMV supports MT=16 single-pass weight reads (0-ULP bit-exact with M=1).
@@ -1864,7 +1955,7 @@ struct Engine {
                     ncx::sm120::v3_launch_iq_single_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st)) return;
                 if (sm120_iq_single_on && (M == 1 || M == 4 || M == 8) &&
                     ncx::sm120::launch_iq_single_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st)) return;
-                ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st);
+                ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st, x_prequant);
                 return;
             }
             if (sm120_prefill_on && M >= 16 &&
@@ -1989,14 +2080,14 @@ struct Engine {
     cudaEvent_t ev_rd = nullptr;  // the routed branch has read the wide streams (the mixer branch may update them)
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
     bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp; }
-    void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
+    void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra, bool x_prequant = false) {
         if (!pack.is_gguf && !w.bf && !w.is_qsub() && !w.is_iq() && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
             ncx::WrArgs wr;
             wr.streams = d_streams; wr.wp = wp; wr.rp = rp; wr.extra = extra; wr.mf = MAX_FORGET;
             ncx::launch_gemv_q8f_write(w.q, w.sc, x, w.N, w.K, w.fwht, act, CLAMP, wr, st);
             return;
         }
-        if (act) qlin_act(w, x, T, ybuf); else qlin(w, x, T, ybuf);
+        if (act) qlin_act(w, x, T, ybuf); else qlin(w, x, T, ybuf, x_prequant);
         if (extra) nc_wide_write(d_streams, extra, ybuf, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
         else nc_wide_write(d_streams, ybuf, nullptr, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
     }
@@ -2366,12 +2457,15 @@ struct Engine {
     void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
     void fetch_prefill_readahead(const int* experts, int count, int base_g, int slot0);
     void pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T);
+#if defined(STRATA_USE_HIP)
+    double time_miss_copy_path(int layer, int n);
+#endif
     int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
     int pick_victim_heat(const std::vector<char>& protect, uint32_t need);
     void enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect);
     void forward(const int* ids, int T);
-    void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
-    void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
+    void run_gdp(Layer& l, int T, bool skip_wo = false, bool x_prequant = false, bool* wo_preq_out = nullptr);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
+    void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false, bool x_prequant = false);
     void logits(int row0, int n);
     void reset();
 };
@@ -2789,17 +2883,36 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                         return false;
                     }
                 } else {
-                    if (use_planar) {
-                        d.kc = kv_alloc_bytes((size_t)max_ctx * planar_code_bpt, planar_code_bpt, &bytes_state);
-                        d.vc = kv_alloc_bytes((size_t)max_ctx * planar_code_bpt, planar_code_bpt, &bytes_state);
-                        d.ks = kv_alloc_bytes((size_t)max_ctx * planar_scale_bpt, planar_scale_bpt, &bytes_state);
-                        d.vs = kv_alloc_bytes((size_t)max_ctx * planar_scale_bpt, planar_scale_bpt, &bytes_state);
-                    } else {
-                        d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
-                        d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+#if defined(STRATA_USE_HIP)
+                    static const bool dyn_kv_env = !std::getenv("NCX_HIP_DYN_KV") || std::atoi(std::getenv("NCX_HIP_DYN_KV")) != 0;
+                    if (dyn_kv_env && !use_planar && !elastic_kv && !kv_elastic && !kv_stream_on && max_ctx > 8192) {
+                        if (!hip_dyn_kv) {
+                            hip_dyn_kv = true;
+                            kv_cap_ctx = 8192;
+                            std::fprintf(stderr, "[ncx] KV cache: elastic dynamic hipMalloc (init %d -> max %d tokens, 0 static reserve)\n", kv_cap_ctx, max_ctx);
+                        }
+                        CK(cudaMalloc(&d.kc, (size_t)kv_cap_ctx * kv_rb));
+                        CK(cudaMalloc(&d.vc, (size_t)kv_cap_ctx * kv_rb));
+                        CK(cudaMalloc(&d.ikc, (size_t)kv_cap_ctx * IDX_HD * sizeof(bf16)));
+                        d.kc_init = d.kc;
+                        d.vc_init = d.vc;
+                        d.ikc_init = d.ikc;
+                        bytes_state += (size_t)kv_cap_ctx * (2 * kv_rb + (size_t)IDX_HD * sizeof(bf16));
+                    } else
+#endif
+                    {
+                        if (use_planar) {
+                            d.kc = kv_alloc_bytes((size_t)max_ctx * planar_code_bpt, planar_code_bpt, &bytes_state);
+                            d.vc = kv_alloc_bytes((size_t)max_ctx * planar_code_bpt, planar_code_bpt, &bytes_state);
+                            d.ks = kv_alloc_bytes((size_t)max_ctx * planar_scale_bpt, planar_scale_bpt, &bytes_state);
+                            d.vs = kv_alloc_bytes((size_t)max_ctx * planar_scale_bpt, planar_scale_bpt, &bytes_state);
+                        } else {
+                            d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                            d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                        }
+                        d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                        if (sm120_idx_on) d.ikc_f16 = kv_alloc_bytes((size_t)max_ctx * IDX_HD * 2, (size_t)IDX_HD * 2, &bytes_state);
                     }
-                    d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
-                    if (sm120_idx_on) d.ikc_f16 = kv_alloc_bytes((size_t)max_ctx * IDX_HD * 2, (size_t)IDX_HD * 2, &bytes_state);
                 }
             }
         }
@@ -3193,8 +3306,13 @@ void Engine::setup_experts() {
             const bool dxgi_budgeted = (!wb || wb[0] != '0');
             if (dxgi_budgeted) {
                 if (tb_gib <= 9.0) base_reserve_gib = std::min(base_reserve_gib, 0.20);
+                else if (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 14.5) base_reserve_gib = std::max(base_reserve_gib, 2.75);
+                else if (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 11.0) base_reserve_gib = std::max(base_reserve_gib, 1.50);
+                else if (tb_gib >= 11.0 && tb_gib <= 16.5) base_reserve_gib = std::max(base_reserve_gib, 0.85);
             } else {
-                const double wddm_floor = tb_gib >= 11.0 ? 1.15 : 0.75;
+                const double wddm_floor = (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 14.5) ? 3.25
+                                        : (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 11.0) ? 2.00
+                                        : (tb_gib >= 11.0 ? 1.15 : 0.75);
                 base_reserve_gib = std::max(base_reserve_gib, wddm_floor);
             }
 #else
@@ -4689,13 +4807,21 @@ void Engine::setup_experts() {
                 std::sort(ts1.begin(), ts1.end());
                 const double t_cpu3 = ts3[ts3.size() / 4];
                 const double t_cpu1 = ts1[ts1.size() / 4];
-                const double t_copy3 = bytes / (link_gbs * 1e9);
+                double t_copy3 = bytes / (link_gbs * 1e9);
+                bool copy_timed = false;
+#if defined(STRATA_USE_HIP)
+                // The copied experts also have to run on the GPU, and small copies do not reach link_gbs: time the real path (#11644).
+                if (const double t = time_miss_copy_path(pick[0] / NEXP, NJ); t > 0) {
+                    t_copy3 = t;
+                    copy_timed = true;
+                }
+#endif
                 const bool fast_cpu = t_cpu3 <= cpu_calib_ratio * t_copy3;
                 cpu_max_pageable = 4;
                 cpu_max_pinned = fast_cpu ? 4 : 0;
                 promo_budget = 2;
-                std::fprintf(stderr, "[ncx] CPU expert timing: 1 job %.0f us, %d jobs %.0f us vs %d slab copies %.0f us (%.1f MiB at %.1f GB/s): split cpu_max_pinned=%d cpu_max_pageable=%d\n",
-                             1e6 * t_cpu1, NJ, 1e6 * t_cpu3, NJ, 1e6 * t_copy3, bytes / 1048576.0, link_gbs, cpu_max_pinned, cpu_max_pageable);
+                std::fprintf(stderr, "[ncx] CPU expert timing: 1 job %.0f us, %d jobs %.0f us vs %d slab copies %.0f us (%s, %.1f MiB, link %.1f GB/s): split cpu_max_pinned=%d cpu_max_pageable=%d\n",
+                             1e6 * t_cpu1, NJ, 1e6 * t_cpu3, NJ, 1e6 * t_copy3, copy_timed ? "timed with their GPU compute" : "estimated", bytes / 1048576.0, link_gbs, cpu_max_pinned, cpu_max_pageable);
             } else {
                 cpu_max_pinned = 0;
                 cpu_max_pageable = 4;
@@ -4795,8 +4921,14 @@ void Engine::setup_experts() {
         // P13: rank-ordered seed age so coldest seeded slots are evicted first instead of tying with slot 0 (hottest).
         tier.last[(size_t)s] = (uint64_t)(n_seed - s);
 #if defined(STRATA_USE_HIP)
-        // Windows WDDM / RDNA2 (#10343): flush the seeding queue every 64 slabs so thousands of queued H2D copies never trip WDDM TDR / ULF.
-        if ((s & 63) == 63) CK(cudaStreamSynchronize(st));
+        // Windows WDDM / RDNA2 (#10343, #12671): flush the seeding queue periodically so thousands of queued
+        // H2D copies never trip WDDM TDR / ULF (tighter 32-slab cadence on Windows RDNA2).
+#if defined(_WIN32)
+        const int seed_flush_mask = (arch.cls == ncx::ArchClass::RDNA2) ? 31 : 63;
+#else
+        const int seed_flush_mask = 63;
+#endif
+        if ((s & seed_flush_mask) == seed_flush_mask) CK(cudaStreamSynchronize(st));
 #endif
     }
     if (tier.clock <= (uint64_t)n_seed + 1) tier.clock = (uint64_t)n_seed + 2;
@@ -4974,13 +5106,14 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free, const char* reason) {
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
     const int old_nhot = tier.nhot_active;
-    const size_t old_mapped = pool_arena.mapped_bytes();
     const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
-    const int min_keep = std::min(tier.nhot_active, 2);
+    // PoolArena trims in whole mapped chunks (up to 64 MiB on HIP / 16 MiB coarse on CUDA): evict past
+    // enough chunk boundaries so trim_to() always frees >= want_free instead of 0.000 GiB.
+    const size_t max_keep_end = pool_arena.keep_limit_for_free(want_free);
     int nh = tier.nhot_active;
-    while (nh > min_keep) {
+    while (nh > 0) {
         const size_t cur_end = tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1];
-        if (old_mapped > cur_end && old_mapped - cur_end >= want_free) break;
+        if (cur_end <= max_keep_end) break;
         --nh;
         const int g = tier.slot_g[(size_t)nh];
         if (g >= 0) {
@@ -4990,20 +5123,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free, const char* reason) {
             tab_dirty[(size_t)(g / NEXP)] = 1;
         }
     }
-    size_t new_end = nh > 0 ? (tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1]) : scratch_end;
-    if (old_mapped <= new_end || old_mapped - new_end < want_free) {
-        while (nh > 0) {
-            --nh;
-            const int g = tier.slot_g[(size_t)nh];
-            if (g >= 0) {
-                tier.res[(size_t)g] = -1;
-                tier.slot_g[(size_t)nh] = -1;
-                tier.last[(size_t)nh] = 0;
-                tab_dirty[(size_t)(g / NEXP)] = 1;
-            }
-        }
-        new_end = scratch_end;
-    }
+    const size_t new_end = nh > 0 ? (tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1]) : scratch_end;
     tier.nhot_active = nh;
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
     const size_t freed = pool_arena.trim_to(new_end);
@@ -5021,8 +5141,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free, const char* reason) {
 void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
     if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
     const size_t goal = target_bytes > 0 ? std::min(target_bytes, pool_arena.reserved_bytes()) : pool_arena.reserved_bytes();
-    if (goal <= pool_arena.mapped_bytes()) return;
-    const size_t mapped = pool_arena.grow_to(goal);
+    const size_t mapped = (goal > pool_arena.mapped_bytes()) ? pool_arena.grow_to(goal) : pool_arena.mapped_bytes();
     int nh = tier.nhot_active;
     while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;
     if (nh > tier.nhot_active) {
@@ -5033,13 +5152,292 @@ void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
     }
 }
 
-bool Engine::vision_borrow_vram(size_t want_bytes, void** out_ptr, size_t* out_bytes) {
+void Engine::kv_ensure(int upto) {
+#if defined(STRATA_USE_HIP)
+    if (hip_dyn_kv && upto > kv_cap_ctx) {
+        int new_cap = kv_cap_ctx > 0 ? kv_cap_ctx : 8192;
+        while (new_cap < upto && new_cap < max_ctx) new_cap = std::min(max_ctx, new_cap * 2);
+        if (new_cap < upto) new_cap = std::min(max_ctx, upto);
+        const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
+        const size_t ik_rb = (size_t)IDX_HD * sizeof(bf16);
+        const size_t kc_b = ((size_t)new_cap * kv_rb + 255u) & ~size_t{255};
+        const size_t ik_b = ((size_t)new_cap * ik_rb + 255u) & ~size_t{255};
+        const size_t layer_b = 2u * kc_b + ik_b;
+        size_t n_dsa = 0;
+        for (const auto& l : L) if (l.mixer == 2) ++n_dsa;
+        const size_t total_need = n_dsa * layer_b + 512u;
+
+        CK(cudaStreamSynchronize(st));
+        if (st2) CK(cudaStreamSynchronize(st2));
+        if (st3) CK(cudaStreamSynchronize(st3));
+        if (stc) CK(cudaStreamSynchronize(stc));
+        std::fill(promo_pending.begin(), promo_pending.end(), 0);
+        for (auto& g : seg_graphs) (void)cudaGraphExecDestroy(g.second);
+        seg_graphs.clear();
+
+        size_t fb = 0, tb = 0;
+        const size_t eff_fb = budget_free_vram(&fb, &tb);
+
+        // Path 1: direct hipMalloc when budget-free VRAM headroom is ample (e.g. tier.full or large cards) and not already pool-borrowed.
+        if (!hip_dyn_kv_borrowed && eff_fb >= total_need + (256ull << 20)) {
+            std::vector<void*> nkc_v(n_dsa, nullptr), nvc_v(n_dsa, nullptr);
+            std::vector<bf16*> nikc_v(n_dsa, nullptr);
+            bool ok = true;
+            for (size_t di = 0; di < n_dsa; ++di) {
+                if (cudaMalloc(&nkc_v[di], kc_b) != cudaSuccess ||
+                    cudaMalloc(&nvc_v[di], kc_b) != cudaSuccess ||
+                    cudaMalloc(&nikc_v[di], ik_b) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                size_t di = 0;
+                for (auto& l : L) {
+                    if (l.mixer != 2) continue;
+                    Dsa& d = l.dsa;
+                    if (pos > 0 && d.kc && d.vc && d.ikc) {
+                        CK(cudaMemcpyAsync(nkc_v[di], d.kc, (size_t)pos * kv_rb, cudaMemcpyDeviceToDevice, st));
+                        CK(cudaMemcpyAsync(nvc_v[di], d.vc, (size_t)pos * kv_rb, cudaMemcpyDeviceToDevice, st));
+                        CK(cudaMemcpyAsync(nikc_v[di], d.ikc, (size_t)pos * ik_rb, cudaMemcpyDeviceToDevice, st));
+                        CK(cudaStreamSynchronize(st));
+                    }
+                    if (d.kc && d.kc != d.kc_init) CK(cudaFree(d.kc));
+                    if (d.vc && d.vc != d.vc_init) CK(cudaFree(d.vc));
+                    if (d.ikc && d.ikc != d.ikc_init) CK(cudaFree(d.ikc));
+                    d.kc = nkc_v[di];
+                    d.vc = nvc_v[di];
+                    d.ikc = nikc_v[di];
+                    ++di;
+                }
+                kv_cap_ctx = new_cap;
+                std::fprintf(stderr, "[kv] dynamic HIP KV grown to %d tokens (%.2f MiB hipMalloc)\n",
+                             kv_cap_ctx, (double)(n_dsa * layer_b) / 1048576.0);
+                return;
+            }
+            for (size_t di = 0; di < n_dsa; ++di) {
+                if (nkc_v[di]) (void)cudaFree(nkc_v[di]);
+                if (nvc_v[di]) (void)cudaFree(nvc_v[di]);
+                if (nikc_v[di]) (void)cudaFree(nikc_v[di]);
+            }
+        }
+
+        // Path 2: elastic in-place borrow from expert-pool tail (0 static idle VRAM, 0 VMM churn, 0 extra VRAM peak).
+        if (!tier.full && !tier.direct_pin && tier.d_pool && !pp_on && (tier.nhot_active > 0 || hip_dyn_kv_borrowed)) {
+            std::vector<uint8_t> h_k, h_v, h_ik;
+            if (pos > 0) {
+                h_k.resize(n_dsa * (size_t)pos * kv_rb);
+                h_v.resize(n_dsa * (size_t)pos * kv_rb);
+                h_ik.resize(n_dsa * (size_t)pos * ik_rb);
+                size_t di = 0;
+                for (const auto& l : L) {
+                    if (l.mixer != 2) continue;
+                    const Dsa& d = l.dsa;
+                    CK(cudaMemcpy(h_k.data() + di * (size_t)pos * kv_rb, d.kc, (size_t)pos * kv_rb, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(h_v.data() + di * (size_t)pos * kv_rb, d.vc, (size_t)pos * kv_rb, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(h_ik.data() + di * (size_t)pos * ik_rb, d.ikc, (size_t)pos * ik_rb, cudaMemcpyDeviceToHost));
+                    ++di;
+                }
+            }
+            const int before_nhot = tier.nhot_active;
+            if (!hip_dyn_kv_borrowed) {
+                for (auto& l : L) {
+                    if (l.mixer != 2) continue;
+                    Dsa& d = l.dsa;
+                    if (d.kc && d.kc != d.kc_init) CK(cudaFree(d.kc));
+                    if (d.vc && d.vc != d.vc_init) CK(cudaFree(d.vc));
+                    if (d.ikc && d.ikc != d.ikc_init) CK(cudaFree(d.ikc));
+                }
+                kv_old_nhot = tier.nhot_active;
+                kv_pool_end = tier.slot_off[(size_t)kv_old_nhot - 1] + tier.slot_cap[(size_t)kv_old_nhot - 1];
+                kv_pool_lo = kv_pool_end;
+                kv_ev.clear();
+            }
+            int nh = tier.nhot_active;
+            while (nh > 0) {
+                const size_t al = (kv_pool_lo + 255u) & ~size_t{255};
+                if (kv_pool_end > al && kv_pool_end - al >= total_need) break;
+                --nh;
+                const int g = tier.slot_g[(size_t)nh];
+                if (g >= 0) {
+                    kv_ev.push_back(VisEvict{nh, g, tier.last[(size_t)nh]});
+                    tier.res[(size_t)g] = -1;
+                    tier.slot_g[(size_t)nh] = -1;
+                    tier.last[(size_t)nh] = 0;
+                    tab_dirty[(size_t)(g / NEXP)] = 1;
+                }
+                kv_pool_lo = tier.slot_off[(size_t)nh];
+            }
+            const size_t aligned_lo = (kv_pool_lo + 255u) & ~size_t{255};
+            if (kv_pool_end > aligned_lo && kv_pool_end - aligned_lo >= total_need) {
+                tier.nhot_active = nh;
+                vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+                if (d_tab_all) {
+                    for (size_t sl = 0; sl < tab_dirty.size(); ++sl)
+                        if (tab_dirty[sl]) tab_flush((int)sl);
+                    CK(cudaStreamSynchronize(st));
+                }
+                uint8_t* ptr = tier.d_pool + aligned_lo;
+                size_t di = 0;
+                for (auto& l : L) {
+                    if (l.mixer != 2) continue;
+                    Dsa& d = l.dsa;
+                    d.kc = ptr; ptr += kc_b;
+                    d.vc = ptr; ptr += kc_b;
+                    d.ikc = reinterpret_cast<bf16*>(ptr); ptr += ik_b;
+                    if (pos > 0) {
+                        CK(cudaMemcpy(d.kc, h_k.data() + di * (size_t)pos * kv_rb, (size_t)pos * kv_rb, cudaMemcpyHostToDevice));
+                        CK(cudaMemcpy(d.vc, h_v.data() + di * (size_t)pos * kv_rb, (size_t)pos * kv_rb, cudaMemcpyHostToDevice));
+                        CK(cudaMemcpy(d.ikc, h_ik.data() + di * (size_t)pos * ik_rb, (size_t)pos * ik_rb, cudaMemcpyHostToDevice));
+                    }
+                    ++di;
+                }
+                hip_dyn_kv_borrowed = true;
+                kv_cap_ctx = new_cap;
+                std::fprintf(stderr, "[kv] elastic HIP KV grown to %d tokens (%.2f MiB borrowed in-place, hot slots %d -> %d, 0 VMM churn)\n",
+                             kv_cap_ctx, (double)(n_dsa * layer_b) / 1048576.0, before_nhot, tier.nhot_active);
+                return;
+            }
+            std::fprintf(stderr, "[kv] FATAL: elastic HIP KV growth to %d tokens (%.2f MiB) exceeded expert pool capacity\n",
+                         new_cap, (double)total_need / 1048576.0);
+            std::exit(2);
+        }
+
+        // Fallback: plain hipMalloc (e.g. tier.full or forced growth)
+        for (auto& l : L) {
+            if (l.mixer != 2) continue;
+            Dsa& d = l.dsa;
+            void *nkc = nullptr, *nvc = nullptr;
+            bf16* nikc = nullptr;
+            CK(cudaMalloc(&nkc, kc_b));
+            CK(cudaMalloc(&nvc, kc_b));
+            CK(cudaMalloc(&nikc, ik_b));
+            if (pos > 0 && d.kc && d.vc && d.ikc) {
+                CK(cudaMemcpyAsync(nkc, d.kc, (size_t)pos * kv_rb, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(nvc, d.vc, (size_t)pos * kv_rb, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(nikc, d.ikc, (size_t)pos * ik_rb, cudaMemcpyDeviceToDevice, st));
+                CK(cudaStreamSynchronize(st));
+            }
+            if (d.kc && d.kc != d.kc_init) CK(cudaFree(d.kc));
+            if (d.vc && d.vc != d.vc_init) CK(cudaFree(d.vc));
+            if (d.ikc && d.ikc != d.ikc_init) CK(cudaFree(d.ikc));
+            d.kc = nkc; d.vc = nvc; d.ikc = nikc;
+        }
+        kv_cap_ctx = new_cap;
+        std::fprintf(stderr, "[kv] dynamic HIP KV grown to %d tokens (%.2f MiB hipMalloc fallback)\n",
+                     kv_cap_ctx, (double)(n_dsa * layer_b) / 1048576.0);
+        return;
+    }
+    if (!elastic_kv) return;
+    // the attention / indexer kernels read whole split-KV tiles past the last valid position (masked): map a margin of rows (4096-row rounding + 8192), never past the reserved range
+    const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
+    bool need_flush = false;
+    for (size_t i = 0; i < ekv.size(); ++i) {
+        if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()), &need_flush)) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+    }
+    if (need_flush) {
+        if (!ncx::ElasticBuf::flush_tlb()) {
+            std::fprintf(stderr, "elastic KV: cannot flush GPU TLB after remap for %d tokens\n", upto_m);
+            std::exit(2);
+        }
+        for (auto& b : ekv) b.mark_flushed();
+    }
+    size_t tot = 0;
+    for (auto& b : ekv) tot += b.mapped_bytes();
+    if (tot >= ekv_logged + (256u << 20)) {
+        ekv_logged = tot;
+        size_t fb = 0, tb = 0;
+        ncx_mem_info(&fb, &tb);
+        std::fprintf(stderr, "[kv] ctx %d: KV mapped %.3f GiB, GPU used %.2f GiB\n", upto, tot / 1073741824.0, (tb - fb) / 1073741824.0);
+    }
+#else
+    (void)upto;
+#endif
+}
+
+void Engine::kv_trim() {
+#if defined(STRATA_USE_HIP)
+    if (hip_dyn_kv && (kv_cap_ctx > 8192 || hip_dyn_kv_borrowed)) {
+        const double t0 = now_s();
+        CK(cudaStreamSynchronize(st));
+        if (st2) CK(cudaStreamSynchronize(st2));
+        if (st3) CK(cudaStreamSynchronize(st3));
+        if (stc) CK(cudaStreamSynchronize(stc));
+        for (auto& g : seg_graphs) (void)cudaGraphExecDestroy(g.second);
+        seg_graphs.clear();
+        for (auto& l : L) {
+            if (l.mixer != 2) continue;
+            Dsa& d = l.dsa;
+            if (!hip_dyn_kv_borrowed) {
+                if (d.kc && d.kc != d.kc_init) CK(cudaFree(d.kc));
+                if (d.vc && d.vc != d.vc_init) CK(cudaFree(d.vc));
+                if (d.ikc && d.ikc != d.ikc_init) CK(cudaFree(d.ikc));
+            }
+            d.kc = d.kc_init;
+            d.vc = d.vc_init;
+            d.ikc = d.ikc_init;
+        }
+        kv_cap_ctx = std::min(max_ctx, 8192);
+        if (hip_dyn_kv_borrowed) {
+            const int before = tier.nhot_active;
+            if (kv_old_nhot > tier.nhot_active) tier.nhot_active = std::min(kv_old_nhot, tier.nhot);
+            std::vector<int> r_gs, r_slots;
+            r_gs.reserve(kv_ev.size());
+            r_slots.reserve(kv_ev.size());
+            for (const VisEvict& v : kv_ev) {
+                if (v.slot >= 0 && v.slot < tier.nhot_active && v.g >= 0) {
+                    tier.res[(size_t)v.g] = v.slot;
+                    tier.slot_g[(size_t)v.slot] = v.g;
+                    tier.last[(size_t)v.slot] = v.last;
+                    tab_dirty[(size_t)(v.g / NEXP)] = 1;
+                    r_gs.push_back(v.g);
+                    r_slots.push_back(v.slot);
+                }
+            }
+            const size_t fb = tier.fetch_bytes;
+            if (!r_gs.empty()) {
+                fetch_experts_batch(r_gs.data(), r_slots.data(), (int)r_gs.size(), stc);
+                CK(cudaEventRecord(ev_copy, stc));
+                CK(cudaStreamWaitEvent(st, ev_copy, 0));
+                CK(cudaStreamSynchronize(stc));
+            }
+            tier.fetch_bytes = fb;
+            if (d_tab_all) {
+                for (size_t sl = 0; sl < tab_dirty.size(); ++sl)
+                    if (tab_dirty[sl]) tab_flush((int)sl);
+                CK(cudaStreamSynchronize(st));
+            }
+            vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+            const size_t n_restored = r_gs.size();
+            kv_ev.clear();
+            kv_old_nhot = 0;
+            kv_pool_end = 0;
+            kv_pool_lo = 0;
+            hip_dyn_kv_borrowed = false;
+            std::fprintf(stderr, "[kv] elastic HIP KV reset: hot slots %d -> %d (re-seeded %zu experts in %.1f ms)\n",
+                         before, tier.nhot_active, n_restored, (now_s() - t0) * 1000.0);
+        }
+        return;
+    }
+    if (!elastic_kv) return;
+    size_t tot = 0;
+    for (auto& b : ekv) tot += b.mapped_bytes();
+    for (auto& b : ekv) b.trim(0);
+    if (tot) {
+        size_t fb = 0, tb = 0;
+        ncx_mem_info(&fb, &tb);
+        std::fprintf(stderr, "[kv] reset: KV unmapped %.3f GiB, GPU used %.2f GiB\n", tot / 1073741824.0, (tb - fb) / 1073741824.0);
+    }
+    ekv_logged = 0;
+#endif
+}
+
+bool Engine::vision_borrow_vram(size_t want_bytes, void** out_ptr, size_t* out_bytes, bool force) {
     if (out_ptr) *out_ptr = nullptr;
     if (out_bytes) *out_bytes = 0;
     if (arch.integrated || want_bytes == 0) return false;
-    size_t fb = 0, tb = 0;
-    ncx_mem_info(&fb, &tb);
-    if (fb >= want_bytes + (192ull << 20)) return false;
+    if (!force && budget_free_vram() >= want_bytes + (192ull << 20)) return false;
     if (tier.full || !tier.d_pool || tier.nhot_active <= 0) return false;
     if (pp_on) pp_end();
     CK(cudaStreamSynchronize(st));
@@ -5159,49 +5557,85 @@ bool Engine::encode_image_elastic(NcxVision& vis, const float* chw, int h, int w
         sc.borrowed_vmm = false;
     }
 
-    const size_t est_w = (ondemand && vis.vram_bytes() == 0) ? vis.estimated_weight_bytes() : 0;
     const size_t need_act = vis.scratch_bytes_for(h, w);
+    if (sc.borrowed_inplace && vis.vram_bytes() > 0 && need_act > vis.arena_act_capacity()) {
+        // Multi-image batch stepped up to a larger image: re-borrow a larger arena instead of spilling to cudaMalloc (#12592).
+        vis.unload_gpu();
+        vision_restore_vram();
+        sc.borrowed_inplace = false;
+    }
+
+    const size_t est_w = (ondemand && vis.vram_bytes() == 0) ? vis.estimated_weight_bytes() : 0;
     const size_t held_act = vis.scratch_bytes_held();
     const size_t margin = ondemand ? (256ull << 20) : (128ull << 20);
     const size_t need_extra = est_w + (need_act > held_act ? (need_act - held_act) : 0);
+    const size_t want_arena = vis.estimated_weight_bytes() + (need_act > 0 ? (need_act + (32ull << 20)) : (512ull << 20));
+    bool skip_budget_oom = false;
 
     if (need_extra > 0) {
         if (held_act > 0 && need_act > held_act) vis.release_scratch();
         size_t fb = 0, tb = 0;
-        ncx_mem_info(&fb, &tb);
-        if (fb < need_extra + margin) {
+        const size_t eff_fb = budget_free_vram(&fb, &tb);
+        if (eff_fb < need_extra + margin) {
             // Prefer zero-VMM-churn in-place expert-pool tail borrow when weights aren't loaded yet
-            // (works on BOTH CUDA and non-VMM AMD HIP, and re-seeds evicted tail experts from Host RAM on restore).
+            // (works on BOTH CUDA and non-VMM AMD HIP, respects --vram-gib / display reserve, and re-seeds on restore; #12592).
             if (ondemand && vis.vram_bytes() == 0 && !sc.borrowed_inplace && !sc.borrowed_vmm && !tier.full && tier.d_pool && tier.nhot_active > 0) {
                 void* vis_arena_ptr = nullptr;
                 size_t vis_arena_bytes = 0;
-                const size_t want_arena = vis.estimated_weight_bytes() + std::max(need_act, (size_t)(512ull << 20));
                 if (vision_borrow_vram(want_arena, &vis_arena_ptr, &vis_arena_bytes) && vis_arena_ptr && vis_arena_bytes > 0) {
-                    vis.set_borrow_arena(vis_arena_ptr, vis_arena_bytes);
-                    sc.borrowed_inplace = true;
+                    const bool strict = (vis_arena_bytes >= want_arena) || (eff_fb < (192ull << 20)) || (vram_cap_gib > 0.0);
+                    if (strict && vis_arena_bytes < vis.estimated_weight_bytes()) {
+                        // Even shedding the entire expert pool cannot fit ViT weights inside VRAM budget; avoid raiding display VRAM.
+                        vision_restore_vram();
+                    } else {
+                        vis.set_borrow_arena(vis_arena_ptr, vis_arena_bytes, strict);
+                        sc.borrowed_inplace = true;
+                    }
                 }
             }
             if (!sc.borrowed_inplace && pool_elastic && !pp_on) {
-                shrink_hot_pool_for_kv(need_extra + margin - fb, ondemand ? "Dynamic Elastic GPU vision" : "GPU vision");
+                shrink_hot_pool_for_kv(need_extra + margin - eff_fb, ondemand ? "Dynamic Elastic GPU vision" : "GPU vision");
                 if (pool_arena.mapped_bytes() < sc.prev_mapped) sc.borrowed_vmm = true;
+            }
+            if (!sc.borrowed_inplace && !sc.borrowed_vmm && ondemand && vis.vram_bytes() == 0 && vram_cap_gib > 0.0 && eff_fb < need_extra) {
+                // Respect --vram-gib strictly: never attempt doomed cudaMalloc into Linux desktop / display framebuffer headroom (#12592).
+                skip_budget_oom = true;
+                err = "out of memory (vision exceeds --vram-gib budget with no borrowable expert pool)";
             }
         }
     }
 
     if (ondemand && vis.vram_bytes() == 0) {
-        if (!vis.ensure_gpu_loaded(err)) {
+        if (skip_budget_oom || !vis.ensure_gpu_loaded(err)) {
             const bool oom = err.find("out of memory") != std::string::npos;
             if (sc.borrowed_inplace) {
                 vis.unload_gpu();
                 vision_restore_vram();
                 sc.borrowed_inplace = false;
+            } else if (oom && !skip_budget_oom && !tier.full && tier.d_pool && tier.nhot_active > 0) {
+                vis.unload_gpu();
+                void* vis_arena_ptr = nullptr;
+                size_t vis_arena_bytes = 0;
+                if (vision_borrow_vram(want_arena, &vis_arena_ptr, &vis_arena_bytes, /*force=*/true) &&
+                    vis_arena_ptr && vis_arena_bytes >= vis.estimated_weight_bytes()) {
+                    vis.set_borrow_arena(vis_arena_ptr, vis_arena_bytes, /*strict=*/true);
+                    sc.borrowed_inplace = true;
+                    err.clear();
+                    if (!vis.ensure_gpu_loaded(err)) {
+                        vis.unload_gpu();
+                        vision_restore_vram();
+                        sc.borrowed_inplace = false;
+                    }
+                } else if (vis_arena_ptr) {
+                    vision_restore_vram();
+                }
             }
-            if (oom && pool_elastic && !pp_on) {
+            if (vis.vram_bytes() == 0 && oom && pool_elastic && !pp_on) {
                 size_t fb = 0, tb = 0;
-                ncx_mem_info(&fb, &tb);
+                const size_t eff_fb = budget_free_vram(&fb, &tb);
                 const size_t want_w = vis.estimated_weight_bytes() + (512ull << 20);
                 const size_t before = pool_arena.mapped_bytes();
-                shrink_hot_pool_for_kv(fb < want_w ? (want_w - fb) : (512ull << 20), "Dynamic Elastic GPU vision weights retry");
+                shrink_hot_pool_for_kv(eff_fb < want_w ? (want_w - eff_fb) : (512ull << 20), "Dynamic Elastic GPU vision weights retry");
                 if (pool_arena.mapped_bytes() < sc.prev_mapped) sc.borrowed_vmm = true;
                 if (pool_arena.mapped_bytes() < before) {
                     err.clear();
@@ -5235,26 +5669,105 @@ bool Engine::encode_image_elastic(NcxVision& vis, const float* chw, int h, int w
         return true;
     }
 
-    if (err != "cancelled" && err.find("out of memory") != std::string::npos && pool_elastic && !pp_on && !sc.borrowed_inplace) {
-        vis.release_scratch();
-        size_t fb = 0, tb = 0;
-        ncx_mem_info(&fb, &tb);
-        const size_t extra = (need_act > 0 ? need_act : (512ull << 20)) + (256ull << 20);
-        const size_t want = fb < extra ? (extra - fb) : (256ull << 20);
-        const size_t before_retry = pool_arena.mapped_bytes();
-        shrink_hot_pool_for_kv(want, "Dynamic Elastic GPU vision retry");
-        if (pool_arena.mapped_bytes() < sc.prev_mapped) sc.borrowed_vmm = true;
-        if (pool_arena.mapped_bytes() < before_retry) {
-            err.clear();
-            if (vis.encode(chw, h, w, out, gh, gw, err, cancel_fn)) {
-                const size_t cur_v = vis.vram_bytes();
-                if (cur_v > sc.peak_vram_bytes) sc.peak_vram_bytes = cur_v;
-                return true;
+    if (err != "cancelled" && err.find("out of memory") != std::string::npos && !sc.borrowed_inplace) {
+        if (ondemand && !tier.full && tier.d_pool && tier.nhot_active > 0) {
+            vis.unload_gpu();
+            void* vis_arena_ptr = nullptr;
+            size_t vis_arena_bytes = 0;
+            if (vision_borrow_vram(want_arena, &vis_arena_ptr, &vis_arena_bytes, /*force=*/true) &&
+                vis_arena_ptr && vis_arena_bytes >= vis.estimated_weight_bytes()) {
+                vis.set_borrow_arena(vis_arena_ptr, vis_arena_bytes, /*strict=*/true);
+                sc.borrowed_inplace = true;
+                err.clear();
+                if (vis.ensure_gpu_loaded(err) && vis.encode(chw, h, w, out, gh, gw, err, cancel_fn)) {
+                    const size_t cur_v = vis.vram_bytes();
+                    if (cur_v > sc.peak_vram_bytes) sc.peak_vram_bytes = cur_v;
+                    return true;
+                }
+                vis.unload_gpu();
+                vision_restore_vram();
+                sc.borrowed_inplace = false;
+            } else if (vis_arena_ptr) {
+                vision_restore_vram();
+            }
+        }
+        if (pool_elastic && !pp_on) {
+            vis.release_scratch();
+            size_t fb = 0, tb = 0;
+            const size_t eff_fb = budget_free_vram(&fb, &tb);
+            const size_t extra = (need_act > 0 ? need_act : (512ull << 20)) + (256ull << 20);
+            const size_t want = eff_fb < extra ? (extra - eff_fb) : (256ull << 20);
+            const size_t before_retry = pool_arena.mapped_bytes();
+            shrink_hot_pool_for_kv(want, "Dynamic Elastic GPU vision retry");
+            if (pool_arena.mapped_bytes() < sc.prev_mapped) sc.borrowed_vmm = true;
+            if (pool_arena.mapped_bytes() < before_retry) {
+                err.clear();
+                if (vis.encode(chw, h, w, out, gh, gw, err, cancel_fn)) {
+                    const size_t cur_v = vis.vram_bytes();
+                    if (cur_v > sc.peak_vram_bytes) sc.peak_vram_bytes = cur_v;
+                    return true;
+                }
             }
         }
     }
     return false;
 }
+size_t Engine::trim_kv_for(int keep_tokens) {
+    if (!kv_elastic || pp_on || kv_arena.granule() == 0) return 0;
+    const size_t raw_keep = (size_t)std::max(pos, std::max(0, keep_tokens));
+    // Preserve the same +256 split-KV / indexer tile alignment margin as ensure_kv_for() when keeping live tokens.
+    const size_t safe_keep = raw_keep > 0 ? std::min<size_t>((size_t)max_ctx, raw_keep + 256u) : 0u;
+    const size_t before = kv_arena.mapped_bytes();
+    if (before == 0 || kv_arena.bytes_reclaimable(safe_keep) == 0) return 0;
+
+    // A checkpoint rewind can leave physical KV pages mapped beyond the restored position.
+    // Synchronize every stream before unmapping them, and return borrowed granules to the
+    // expert pool when the pool can accept them directly.
+    CK(cudaStreamSynchronize(st));
+    if (st2) CK(cudaStreamSynchronize(st2));
+    if (st3) CK(cudaStreamSynchronize(st3));
+    if (stc) CK(cudaStreamSynchronize(stc));
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    const size_t ret_before = kv_arena.returned_chunks();
+    if (pool_elastic && tier.nhot_active < tier.nhot &&
+        pool_arena.chunk_size() == pool_arena.granule()) {
+        kv_arena.shrink_with(safe_keep, [&](auto h) { return pool_arena.give_chunk(h); });
+    } else {
+        kv_arena.shrink(safe_keep);
+    }
+    const size_t after = kv_arena.mapped_bytes();
+#if defined(STRATA_USE_HIP)
+    if (before > 0 && after == 0 && kv_arena.rotate_vas()) {
+        const bool use_planar = sm120_kv_planar && (kv_type == NcKvType::Q8_0 || kv_type == NcKvType::FP8);
+        size_t ridx = 0;
+        for (auto& ly : L) {
+            if (ly.mixer != 2) continue;
+            Dsa& d = ly.dsa;
+            d.kc = kv_arena.region_va(ridx++);
+            d.vc = kv_arena.region_va(ridx++);
+            if (use_planar) {
+                d.ks = kv_arena.region_va(ridx++);
+                d.vs = kv_arena.region_va(ridx++);
+            }
+            d.ikc = (bf16*)kv_arena.region_va(ridx++);
+            if (sm120_idx_on) d.ikc_f16 = kv_arena.region_va(ridx++);
+        }
+        for (auto& g : seg_graphs) (void)cudaGraphExecDestroy(g.second);
+        seg_graphs.clear();
+    }
+#endif
+    const size_t freed = before - after;
+    if (freed > 0) {
+        const size_t returned = kv_arena.returned_chunks() - ret_before;
+        kv_logged = after;
+        std::fprintf(stderr, "[kv] elastic trim: pos %d (keep %zu) freed %.3f GiB (mapped %.3f -> %.3f GiB, returned %zu chunks)\n",
+                     pos, safe_keep, freed / 1073741824.0, before / 1073741824.0, after / 1073741824.0, returned);
+        restore_hot_pool_after_kv();
+        if (sm120_overlap_on) refresh_sm120_overlap_tables();
+    }
+    return freed;
+}
+
 bool Engine::ensure_kv_for(int tokens) {
     if (!kv_elastic) return true;
     // Small margin covers split-KV / indexer tile alignment past the last valid position without overshooting max_ctx.
@@ -5345,7 +5858,7 @@ bool Engine::ensure_kv_for(int tokens) {
         // When PoolArena uses uniform coarse chunks (e.g. HIP 64 MiB BOs) and cannot hand off 2 MiB handles directly,
         // proactively trim tail chunks before kv_arena.ensure_with() so hipMemCreate/cuMemCreate never hits mid-loop OOM.
         if (pool_elastic && !pp_on && !pool_arena.can_take_chunk(scratch_end) && fb < need_kv + margin) {
-            const size_t deficit = (need_kv + margin) - fb + pool_arena.chunk_size();
+            const size_t deficit = (need_kv + margin) - fb;
             shrink_hot_pool_for_kv(deficit);
             ncx_mem_info(&fb, &tb);
         }
@@ -5407,12 +5920,12 @@ bool Engine::ensure_kv_for(int tokens) {
             }
             if (!ok) {
                 const size_t rem_need = kv_arena.bytes_needed(eff_tokens);
-                shrink_hot_pool_for_kv(rem_need + (256ull << 20) + pool_arena.chunk_size());
+                shrink_hot_pool_for_kv(rem_need + (256ull << 20));
                 ok = kv_arena.ensure(eff_tokens);
             }
             if (!ok) {
                 const size_t rem_need = kv_arena.bytes_needed(eff_tokens);
-                shrink_hot_pool_for_kv(rem_need + (512ull << 20) + pool_arena.chunk_size());
+                shrink_hot_pool_for_kv(rem_need + (512ull << 20));
                 ok = kv_arena.ensure(eff_tokens);
             }
         }
@@ -5451,6 +5964,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
     }
+#if defined(STRATA_USE_HIP)
+    if (hip_dyn_kv && pos + n_tokens <= max_ctx) kv_ensure(pos + n_tokens);
+#endif
     if (std::getenv("NCX_PP_CHUNK") && pp_max <= 0) return tmax;
     const double eff_vram_gib = (vram_cap_gib > 0.0)
         ? std::min((double)arch.vram_bytes / 1073741824.0, vram_cap_gib)
@@ -6615,6 +7131,44 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
 }
 
+#if defined(STRATA_USE_HIP)
+// Load-time timing for the CPU-expert policy: median seconds to copy n pinned experts of one MoE layer into scratch slots and run
+// them on the GPU for one decode row, as a miss does. Returns 0 if the layer has fewer than n pinned experts.
+double Engine::time_miss_copy_path(int layer, int n) {
+    const int base_g = layer * NEXP;
+    std::vector<int> es;
+    for (int e = 0; e < NEXP && (int)es.size() < n; ++e)
+        if (tier.pin_host_ptr(base_g + e) != nullptr && pack.experts[(size_t)(base_g + e)].bytes > 0) es.push_back(e);
+    if ((int)es.size() < n || n > tier.nscratch || n > TOPK) return 0;
+    std::vector<std::vector<int>> by_e((size_t)NEXP);
+    std::vector<int32_t> ids((size_t)TOPK, 0);
+    std::vector<uint16_t> z((size_t)LAT);
+    for (int i = 0; i < LAT; ++i) z[(size_t)i] = f2bf(0.01f * (float)(i % 37 - 18));
+    for (int k = 0; k < n; ++k) {
+        ids[(size_t)k] = es[(size_t)k];
+        by_e[(size_t)es[(size_t)k]].push_back(k);
+        tier.res[(size_t)(base_g + es[(size_t)k])] = tier.nhot + k;
+    }
+    CK(cudaMemcpy(d_topk_ids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_latent, z.data(), z.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    ncx::launch_expert_prep(d_latent, 1, xs, st);
+    std::vector<double> ts;
+    for (int rep = 0; rep < 24; ++rep) {
+        CK(cudaStreamSynchronize(st));
+        const double t0 = now_s();
+        for (int k = 0; k < n; ++k) fetch_expert(base_g + es[(size_t)k], tier.nhot + k, stc);
+        CK(cudaEventRecord(ev_copy, stc));
+        CK(cudaStreamWaitEvent(st, ev_copy, 0));
+        pool_group(es, by_e, base_g, 1);
+        CK(cudaStreamSynchronize(st));
+        if (rep >= 8) ts.push_back(now_s() - t0);
+    }
+    for (int e : es) tier.res[(size_t)(base_g + e)] = -1;
+    std::sort(ts.begin(), ts.end());
+    return ts[ts.size() / 2];
+}
+#endif
+
 void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (phase == 2) {  // finish of a decode step whose copies were issued by phase 3: wait for them, run the experts, collect the CPU experts, combine
         if (!pp.grp.empty() && !(kcopy_opt && !cpool)) CK(cudaStreamWaitEvent(st, ev_copy, 0));
@@ -7275,7 +7829,7 @@ void Engine::reset() {
     }
 }
 
-void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
+void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool x_prequant, bool* wo_preq_out) {
     Gdp& g = l.gdp;
     pmark("g_pre");
     auto run_in = [&](bf16* dst) {
@@ -7297,7 +7851,8 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 for (int r0 = 0; r0 < T; r0 += step_g6) {
                     const int mm = std::min(step_g6, T - r0);
                     ncx::launch_gdp_in_iq6(codes, raws, ns, g.w_in_parts[4].bf, DD, g.w_in_parts[5].bf, DB,
-                                           d_normed + (size_t)r0 * H, mm, H, dst + (size_t)r0 * GDP_FUSED, st);
+                                           d_normed + (size_t)r0 * H, mm, H, dst + (size_t)r0 * GDP_FUSED, st,
+                                           x_prequant && r0 == 0 && mm == T);
                 }
             } else
             if (T == 1) {
@@ -7307,6 +7862,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 qlin(g.w_in_parts[3], d_normed, 1, dst + DQ + DK + DV);
                 qlin(g.w_in_parts[4], d_normed, 1, dst + DQ + DK + DV + DG);
                 qlin(g.w_in_parts[5], d_normed, 1, dst + DQ + DK + DV + DG + DD);
+            } else if (gdp_in_f16(g, dst, T)) {
             } else {
                 qlin(g.w_in_parts[0], d_normed, T, d_gdp_q);
                 qlin(g.w_in_parts[1], d_normed, T, d_gdp_k);
@@ -7317,18 +7873,24 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 ncx::launch_pack_6_bf16(d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, dst, T, st);
             }
         } else {
-            qlin(g.w_in, d_normed, T, dst);
+            qlin(g.w_in, d_normed, T, dst, x_prequant);
         }
     };
     const bool rec_commit = record_hist && T <= HIST_SLOTS && g.ver_fused != nullptr && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
     if (rec_commit) {
         run_in(g.ver_fused);
         pmark("g_in");
+        int8_t* gxq = nullptr; float* gxsc = nullptr;
+        bool gpq = false;
+#if defined(STRATA_USE_HIP)
+        if (wo_preq_out != nullptr && T <= 8 && g.wo.is_iq() && g.wo.K <= 3072) { ncx::hip_act_buf_ptrs(&gxq, &gxsc); gpq = (gxq && gxsc); }
+#endif
         ncx::GdpCommitDesc desc{g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm};
-        ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st);
+        ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st, gxq, gxsc);
         pmark("g_ver_ro");
+        if (wo_preq_out) *wo_preq_out = gpq;
         if (skip_wo) return;
-        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        qlin(g.wo, d_gdp_onorm, T, d_mixer, gpq);
         return;
     }
     run_in(d_gdp_fused);
@@ -7339,12 +7901,16 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
 #if defined(STRATA_USE_HIP)
     if (gdp_fuse && T >= 1 && T <= 8 && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3 && (((uintptr_t)g.ssm & 15u) == 0u) &&
         (((uintptr_t)d_gdp_fused | (uintptr_t)d_gdp_onorm) & 3u) == 0u) {
+        int8_t* gxq = nullptr; float* gxsc = nullptr;
+        bool gpq = false;
+        if (wo_preq_out != nullptr && g.wo.is_iq() && g.wo.K <= 3072) { ncx::hip_act_buf_ptrs(&gxq, &gxsc); gpq = (gxq && gxsc); }
         ncx::launch_gdp_fused(d_gdp_fused, T, g.q_conv, g.conv_w, g.k_conv, g.conv_w + (size_t)DQ * 4, g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4,
                               g.A_log, g.dt_bias, g.ssm, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS,
-                              rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr, rec ? g.v_hist : nullptr, rec ? g.ssm_hist : nullptr, st);
+                              rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr, rec ? g.v_hist : nullptr, rec ? g.ssm_hist : nullptr, st, gxq, gxsc);
         pmark("g_fused");
+        if (wo_preq_out) *wo_preq_out = gpq;
         if (skip_wo) return;
-        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        qlin(g.wo, d_gdp_onorm, T, d_mixer, gpq);
         return;
     }
 #endif
@@ -7406,11 +7972,19 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     qlin(g.wo, d_gdp_onorm, T, d_mixer);
 }
 
-void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
-    qlin(d.wq, d_normed, T, d_dsa_q);
-    bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
-    bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
-    bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
+void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo, bool x_prequant) {
+    qlin(d.wq, d_normed, T, d_dsa_q, x_prequant);
+#if defined(STRATA_USE_HIP)
+    static const bool fuse_bf16_multi = !std::getenv("NCX_FUSE_BF16_MULTI") || std::atoi(std::getenv("NCX_FUSE_BF16_MULTI")) != 0;
+    if (fuse_bf16_multi && T <= 8 && (H & 7) == 0 && (ATT_HD & 3) == 0 && (IDX_HD & 3) == 0) {
+        nc_bf16_linear_tri_bf16(d_normed, d.wk, d_dsa_k, ATT_HD, d.wv, d_dsa_v, ATT_HD, d.idx_wk, d_idx_k, IDX_HD, T, H, st);
+    } else
+#endif
+    {
+        bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
+        bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
+        bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
+    }
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     void* eff_kc = d.kc;
     void* eff_vc = d.vc;
@@ -7676,6 +8250,9 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 
     const bool eff_kv_is_host = kv_stream_on && (eff_kc == d.kc || eff_vc == d.vc);
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
+    // #12018: RDNA2 (gfx103x) one-wave dot2 Q8_0 MQA prefill (default ON; NCX_MQA_R2=0 disables).
+    static const bool mqa_r2 = !std::getenv("NCX_MQA_R2") || std::atoi(std::getenv("NCX_MQA_R2")) != 0;
+    const bool mqa_r2_ok = mqa_r2 && !use_planar && !eff_kv_is_host && eff_sparse == sparse && kv_type == NcKvType::Q8_0 && T > 8;
     if (use_planar) {
         const int step_p = (record_hist && T > 8) ? 8 : T;
         for (int t0 = 0; t0 < T; t0 += step_p) {
@@ -7738,7 +8315,10 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                              d_split_o, d_split_ml, p0 + t0, tb, ATT_HEADS, ATT_HD, st, nullptr,
                              kv_type, use_tc_mqa);
         }
-    } else if (!(mqa_wr && !eff_kv_is_host && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)eff_kc, (const bf16*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    } else if (mqa_r2_ok && ncx::launch_mqa_prefill_r2_q8(d_dsa_q, eff_kc, eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st)) {
+    } else if (!(mqa_wr && !eff_kv_is_host && T > 8 && (
+            (kv_type == NcKvType::BF16 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)eff_kc, (const bf16*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st)) ||
+            (kv_type == NcKvType::Q8_0 && ncx::launch_mqa_prefill_whole_row_q8(d_dsa_q, (const uint8_t*)eff_kc, (const uint8_t*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st))))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
@@ -7801,24 +8381,34 @@ void Engine::forward(const int* ids, int T) {
     bool rd_wait = false;
     bool normed_ready = false;
     bool ffn_in_ready = false;
+    int8_t* hip_xq = nullptr;
+    float* hip_xsc = nullptr;
+#if defined(STRATA_USE_HIP)
+    static const bool hip_fuse_preq_env = !std::getenv("NCX_HIP_FUSE_PREQ") || std::atoi(std::getenv("NCX_HIP_FUSE_PREQ")) != 0;
+    if (hip_fuse_preq_env && T <= 8 && H <= 3072 && pack.is_gguf && !sub_cb && !use_wstep && !acfg.shortcut_overlap) {
+        ncx::hip_act_buf_ptrs(&hip_xq, &hip_xsc);
+    }
+#endif
     auto mixer_body = [&](Layer& l, bool fuse_ffn_read) {
         if ((dbgp & 4) && l.mixer == 1) return;
-        if (!normed_ready) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr);
-        if (l.mixer == 1) run_gdp(l, T, true);
-        else run_dsa(l.dsa, pos, T, true);
+        const bool fpq = (!normed_ready && hip_xq != nullptr && hip_xsc != nullptr);
+        if (!normed_ready) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr, fpq ? hip_xq : nullptr, fpq ? hip_xsc : nullptr);
+        bool wo_pq = false;
+        if (l.mixer == 1) run_gdp(l, T, true, fpq, hip_xq ? &wo_pq : nullptr);
+        else run_dsa(l.dsa, pos, T, true, fpq);
         if (rd_wait) CK(cudaStreamWaitEvent(st, ev_rd, 0));  // the routed branch has finished reading the streams
         const QLin& wo = (l.mixer == 1) ? l.gdp.wo : l.dsa.wo;
         bf16* m_in = (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o);
         if (use_wstep && fuse_ffn_read) {
-            qlin(wo, m_in, T, d_mixer);
+            qlin(wo, m_in, T, d_mixer, wo_pq);
             ncx::launch_wide_step(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET,
                                   l.f_read, l.ffn_norm, d_ffn_in, nullptr, nullptr, nullptr, T, H, EPS, st, pack.is_gguf);
             ffn_in_ready = true;
         } else if (use_wstep && l.ffn == 0) {
-            qlin(wo, m_in, T, d_mixer);
+            qlin(wo, m_in, T, d_mixer, wo_pq);
             pw = {d_mixer, nullptr, l.a_write, l.a_ret};
         } else {
-            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr);
+            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr, wo_pq);
         }
         pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
         if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
@@ -7851,9 +8441,17 @@ void Engine::forward(const int* ids, int T) {
     auto moe_tail = [&](Layer& l, bool fr_) {
         if (fr_ && l.up) nc_rmsnorm_up_fused(d_zroute, l.latent_norm, l.up, d_routed_out, H, EPS, st);
         else if (!(dbgp & 16)) {
-            nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
-            if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, T, d_routed_out);
-            else bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+#if defined(STRATA_USE_HIP)
+            static const bool fuse_norm_up = !std::getenv("NCX_FUSE_NORM_UP") || std::atoi(std::getenv("NCX_FUSE_NORM_UP")) != 0;
+            if (fuse_norm_up && !l.up_q.is_iq() && l.up != nullptr && T <= 8 && LAT == 768) {
+                nc_rmsnorm_up_fused_m(d_zroute, l.latent_norm, l.up, d_routed_out, T, H, EPS, st);
+            } else
+#endif
+            {
+                nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
+                if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, T, d_routed_out);
+                else bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+            }
         }
     };
     const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
@@ -7937,6 +8535,7 @@ void Engine::forward(const int* ids, int T) {
             const bool layer_ov = sm120_overlap_ok && ncx::sm120::overlap_supports_layer(l.moe_slot);
             pmark("pre");
             fr = fuse_decode_ok(T) && !(dbgp & 16);
+            bool dual_done = false;
             if (fr && l.down) {  // wide read + norm + router GEMV + down GEMV in one launch (T == 1)
                 if (ov) { CK(cudaEventRecord(ev_fork, st)); tl(l, 0); }
                 nc_route_down_fused(d_streams, l.sc_read, l.sc_norm, l.gate, l.down, d_router, d_latent, NEXP, LAT, EPS, st);
@@ -7988,21 +8587,44 @@ void Engine::forward(const int* ids, int T) {
                 }
             }
             if (!(dbgp & 16)) {
-            bf16_linear(d_shortcut, l.gate, d_router, T, NEXP, H);
+#if defined(STRATA_USE_HIP)
+            static const bool fuse_bf16_multi = !std::getenv("NCX_FUSE_BF16_MULTI") || std::atoi(std::getenv("NCX_FUSE_BF16_MULTI")) != 0;
+            if (fuse_bf16_multi && !dpar && !fr && !l.down_q.is_iq() && l.down != nullptr && T <= 8 && (H & 7) == 0 && (NEXP & 3) == 0 && (LAT & 3) == 0) {
+                nc_bf16_linear_dual_f32_bf16(d_shortcut, l.gate, d_router, NEXP, l.down, d_latent, LAT, T, H, st);
+                dual_done = true;
+            } else
+#endif
+            {
+                bf16_linear(d_shortcut, l.gate, d_router, T, NEXP, H);
+            }
             if (!layer_ov) nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             }
             }
             pmark("moe_router");
             if (sub_cb) { sub_cb("shortcut", d_shortcut, (size_t)T * H * 2); sub_cb("router_f32", d_router, (size_t)T * NEXP * 4); sub_cb("topk_ids", d_topk_ids, (size_t)T * TOPK * 4); sub_cb("topk_wts", d_topk_wts, (size_t)T * TOPK * 4); }
             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
-            else if (!fr && !(dbgp & 16)) {
+            else if (!fr && !dual_done && !(dbgp & 16)) {
                 if (l.down_q.is_iq()) qlin(l.down_q, d_shortcut, T, d_latent);
                 else bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             }
             if (peer) {
+#if defined(STRATA_USE_HIP)
+                if (pack.iq_experts()) {
+                    const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+                    ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, nullptr);
+                }
+#endif
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_topk_wts, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 if (!tier.full) run_moe_pool(l, T);
-                else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+                else {
+#if defined(STRATA_USE_HIP)
+                    if (pack.iq_experts()) {
+                        const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+                        ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, hip_colw2_layer_ptrs(l.moe_slot));
+                    }
+#endif
+                    peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+                }
             } else if (layer_ov) {
                 if (!ncx::sm120::overlap_launch_layer(l.moe_slot, d_router, d_latent, d_zroute, st)) {
                     std::fprintf(stderr, "[ncx-sm120] OverlappedMoe launch failed on layer %d; falling back to pool path\n", l.moe_slot);
@@ -8100,8 +8722,9 @@ void Engine::forward(const int* ids, int T) {
         else if (l.mixer) mixer_body(l, fuse_mix_ffn);
         hts(2);
         if (l.ffn == 1) {
-            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
-            qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
+            const bool fpq = (!ffn_in_ready && hip_xq != nullptr && hip_xsc != nullptr);
+            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr, fpq ? hip_xq : nullptr, fpq ? hip_xsc : nullptr);
+            qlin(l.d_w1, d_ffn_in, T, d_dense_inter, fpq);
             const bool fuse_dact = ((T <= 8 || record_hist) && !l.d_w2.bf && !sub_cb);
             if (!fuse_dact) nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
             if (use_wstep) {
@@ -8116,8 +8739,9 @@ void Engine::forward(const int* ids, int T) {
             else nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
             hts(3);
         } else if (l.ffn == 2) {
-            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
-            if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
+            const bool fpq = (!ffn_in_ready && hip_xq != nullptr && hip_xsc != nullptr);
+            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr, fpq ? hip_xq : nullptr, fpq ? hip_xsc : nullptr);
+            if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter, fpq);
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
             if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
@@ -8129,9 +8753,17 @@ void Engine::forward(const int* ids, int T) {
                 if (T <= 8) run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine (a prefill chunk did all of it in phase 3)
                 hts(5);
                 pmark("moe_experts");
-                nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
-                if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, T, d_routed_out);
-                else bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+#if defined(STRATA_USE_HIP)
+                static const bool fuse_norm_up = !std::getenv("NCX_FUSE_NORM_UP") || std::atoi(std::getenv("NCX_FUSE_NORM_UP")) != 0;
+                if (fuse_norm_up && !l.up_q.is_iq() && l.up != nullptr && T <= 8 && LAT == 768) {
+                    nc_rmsnorm_up_fused_m(d_zroute, l.latent_norm, l.up, d_routed_out, T, H, EPS, st);
+                } else
+#endif
+                {
+                    nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
+                    if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, T, d_routed_out);
+                    else bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                }
                 pmark("moe_norm_up");
             }
             if (peer) {
@@ -8772,24 +9404,24 @@ static int ncx_main_impl(int argc, char** argv) {
     }
     if (!vision_pack.empty() && vision_enc.is_ondemand_gpu() && (cmd == "serve" || cmd == "image")) {
         size_t fb_v = 0, tb_v = 0;
-        ncx_mem_info(&fb_v, &tb_v);
+        const size_t eff_fb_v = e.budget_free_vram(&fb_v, &tb_v);
         const size_t warm_thresh = vision_enc.estimated_weight_bytes() + (1ull << 30);
-        // Auto Warm-Keep ONLY when 100% of experts already fit in VRAM AND >= ViT + 1 GiB remains free.
-        if (e.tier.full && fb_v >= warm_thresh) {
+        // Auto Warm-Keep ONLY when 100% of experts already fit in VRAM AND >= ViT + 1 GiB remains free inside budget.
+        if (e.tier.full && eff_fb_v >= warm_thresh) {
             std::string verr;
             const double tl = now_s();
             if (vision_enc.ensure_gpu_loaded(verr)) {
                 vision_load_s = now_s() - tl;
                 vision_enc.set_warm_keep(true);
                 e.vision_loaded_gpu = true;
-                std::fprintf(stderr, "[ncx] vision encoder: GPU Warm-Keep (100%% experts resident, %.2f GiB free; VRAM %.2f GiB, %.1fs)\n",
-                             fb_v / 1073741824.0, vision_enc.vram_bytes() / 1073741824.0, vision_load_s);
+                std::fprintf(stderr, "[ncx] vision encoder: GPU Warm-Keep (100%% experts resident, %.2f GiB budget-free / %.2f GiB raw-free; VRAM %.2f GiB, %.1fs)\n",
+                             eff_fb_v / 1073741824.0, fb_v / 1073741824.0, vision_enc.vram_bytes() / 1073741824.0, vision_load_s);
             } else {
                 std::fprintf(stderr, "[ncx] vision encoder: Dynamic Elastic GPU on-demand (Warm-Keep skipped: %s; 0.00 GiB idle VRAM)\n", verr.c_str());
             }
         } else {
-            std::fprintf(stderr, "[ncx] vision encoder: Dynamic Elastic GPU on-demand (0.00 GiB idle VRAM, %.2f GiB free, pool_elastic=%d; CPU fallback cap 70%%)\n",
-                         fb_v / 1073741824.0, e.pool_elastic ? 1 : 0);
+            std::fprintf(stderr, "[ncx] vision encoder: Dynamic Elastic GPU on-demand (0.00 GiB idle VRAM, %.2f GiB budget-free / %.2f GiB raw-free, pool_elastic=%d; CPU fallback cap 70%%)\n",
+                         eff_fb_v / 1073741824.0, fb_v / 1073741824.0, e.pool_elastic ? 1 : 0);
         }
     }
     if (cmd == "serve") {
