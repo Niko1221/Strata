@@ -70,6 +70,7 @@ from jinja2 import TemplateSyntaxError
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+from serve.server_parts import head_lora
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
     THINKING_SIGNATURE,
     anthropic_collect,
@@ -1460,6 +1461,7 @@ class StrataEngine:
         ready_deadline = None if ready_window is None else ReadyDeadline(ready_window, self._ready_signs)
         timed_out = False
         ready_err: list[str] = []
+        adapter_error = None
         while True:
             left = None if ready_deadline is None else ready_deadline.left()
             if left is not None and left <= 0:
@@ -1471,6 +1473,8 @@ class StrataEngine:
                 continue
             if line is None:
                 break
+            if self.nemochonk_engine and line.startswith("ERR head_lora "):
+                adapter_error = line[len("ERR head_lora "):].strip()
             if line.startswith("INFO "):
                 self._update_info(line)
             elif line.startswith("ERR") or line.startswith(FATAL_PREFIXES):
@@ -1490,6 +1494,9 @@ class StrataEngine:
                 self.max_context = int(f[1])
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
+                self.head_loras = head_lora.capacity(f[2:])
+                if self.head_loras is None and getattr(self, "nemochonk_engine", False):
+                    self.head_loras = 0  # older ncx must reject an explicit selection
                 self.can_hold_batch = "holdb" in f[2:]
                 for tok in f[2:]:
                     if tok.startswith("multi="):
@@ -1517,6 +1524,8 @@ class StrataEngine:
                     self.log.close()
             except (OSError, subprocess.TimeoutExpired):
                 pass
+            if adapter_error and proc.returncode in (1, 2):
+                raise EngineDied(f"ncx: output LoRA configuration: {adapter_error}")
             if not timed_out and _attempt < START_RETRIES and \
                     transient_start_failure(log, log_start, time.monotonic() - spawned_at, proc.returncode):
                 wait_s = 2.0 * (2 ** _attempt)              # 2, 4, 8 s: the previous process's GPU queues go away
@@ -2203,6 +2212,13 @@ class StrataEngine:
             else:
                 keys += " penalty_last_n=64"
         return keys
+
+    def _gen_keys(self, sampling):
+        return head_lora.keys(self, sampling) + self.sampling_keys(
+            sampling or {}, hy4=getattr(self, "hy4_engine", False),
+            inkling=getattr(self, "inkling_engine", False), ling32=getattr(self, "ling32_engine", False),
+            nemochonk=getattr(self, "nemochonk_engine", False), muse=getattr(self, "muse_engine", False),
+            split=getattr(self, "split_engine", False))
 
     @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
@@ -3158,13 +3174,7 @@ class StrataEngine:
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
-        keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
-                                   hy4=getattr(self, "hy4_engine", False),
-                                   inkling=getattr(self, "inkling_engine", False),
-                                   ling32=getattr(self, "ling32_engine", False),
-                                   nemochonk=getattr(self, "nemochonk_engine", False),
-                                   muse=getattr(self, "muse_engine", False),
-                                   split=getattr(self, "split_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+        keys0 = self._gen_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY})   # (the hold's key goes on per leg: leg_keys below)
         c = (sampling or {}).get(constrain.KEY) if self.supports_mask and not embeddings else None
         # a masked request runs on the solo path only: a mask is never sent on a
         # BGEN - the engine parses the mask key for BGEN too and would wait on stdin for the MQ
@@ -3960,7 +3970,7 @@ class StrataEngine:
                 self._dsv41_next_rid = rid
             rid_map = self._dsv41_rids
             rid_map[rid] = slot
-            line = f"{int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} rid={rid}"
+            line = f"{int(max_new)}{self._gen_keys(sampling)} rid={rid}"
             if embeddings:
                 head = f"GENI {line} {embeddings}"
             else:
@@ -4152,8 +4162,8 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
+        head = f"GENI {int(max_new)}{self._gen_keys(sampling)} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self._gen_keys(sampling)}"
         c = (sampling or {}).get(constrain.KEY) if self.supports_mask and not embeddings else None
         if c is not None:
             head += " mask=1"                               # the engine asks MQ before every window
@@ -6487,6 +6497,7 @@ def refuse_for_split(engine, req: dict) -> None:
     inkling_kind.refuse(engine, req)
     ling32_kind.refuse(engine, req)
     nemochonk_kind.refuse(engine, req)
+    head_lora.keys(engine, req)
     muse_kind.refuse(engine, req)
     dsv41_kind.refuse(engine, req)
     if not getattr(engine, "split_engine", False):
@@ -12413,6 +12424,8 @@ def make_handler(svc: Service):
             self._watch_client(cancel)
             svc.validate_loop_request(req)
             svc.load()
+            if "lora" in req:
+                head_lora.keys(svc.engine, req)
             model = svc.model_for(req)
             cid, created = "cmpl-" + uuid.uuid4().hex[:24], int(time.time())
             max_new = max_new if max_new > 0 else None
@@ -12838,6 +12851,11 @@ def make_handler(svc: Service):
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()
+            if "lora" in req:
+                try:
+                    head_lora.keys(svc.engine, req)
+                except ValueError as e:
+                    raise ResponsesError(str(e), "lora") from None
             try:
                 svc.validate_loop_request(req)
             except ValueError as e:
@@ -12994,6 +13012,8 @@ def make_handler(svc: Service):
             has_tools = bool((callable_tools or req.get("strata_mcp")) and not no_tools)
             messages, validator = prepare_format(fmt, messages, with_tools=has_tools)
             svc.load()
+            if "lora" in req:
+                head_lora.keys(svc.engine, req)
             force = None if no_tools else svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
             max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
@@ -13329,7 +13349,7 @@ _NON_ROLLBACK_START_REFUSAL = re.compile(
     r"did not report READY within|timed?[ -]?out|killed by signal 9\b|\bsigkill\b|oom-killer|systemd-oomd|"
     r"unknown argument|unknown option|unrecognized option|missing required|no such file|"
     r"cannot open|failed to open|permission denied|bad magic|split\.tensors\.count|"
-    r"address already in use|port .*in use",
+    r"address already in use|port .*in use|^ncx: output LoRA configuration:",
     re.I,
 )
 

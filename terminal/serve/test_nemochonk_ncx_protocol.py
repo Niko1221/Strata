@@ -80,5 +80,78 @@ class ContextMemoryError(unittest.TestCase):
         self.assertIsNone(eng.last_err)
 
 
+class HeadLoRATest(unittest.TestCase):
+    def test_adapter_refusal_does_not_roll_back_the_engine(self):
+        import subprocess
+        from unittest.mock import patch
+
+        # No log file: a bad adapter must be distinguishable from a crash even without stderr.
+        def launch(_, cmd, **kwargs):
+            return subprocess.Popen([sys.executable, "-c", script], **kwargs)
+
+        with patch.object(server, "popen", launch), patch.object(server, "end_leftover_engines"):
+            for reason, code in (("invalid adapter", 1), ("invalid flags", 2), ("", 2)):
+                script = (f"print('ERR head_lora {reason}'); " if reason else "") + f"raise SystemExit({code})"
+                with self.subTest(reason=reason), self.assertRaises(server.EngineDied) as raised:
+                    server.StrataEngine("strata-nemochonk", ["--head-lora", "bad.gguf"])
+                self.assertEqual(server._should_rollback_unproven_start(raised.exception), not reason)
+                if reason:
+                    self.assertIn(reason, str(raised.exception))
+
+    def test_legacy_and_future_engines(self):
+        engine = object.__new__(server.StrataEngine)
+        req = {"lora": [{"id": 0, "scale": 1}]}
+        engine.head_loras = server.head_lora.capacity(["stop"])
+        self.assertEqual(engine._gen_keys(req), engine._gen_keys({}))
+        engine.head_loras = server.head_lora.capacity(["stop", "head_loras=8"])
+        self.assertIn("head_lora=1.0,", engine._gen_keys(req))
+        for caps in (["head_loras=9"], ["head_loras=bad"], ["head_loras=1"] * 2):
+            engine.head_loras = server.head_lora.capacity(caps)
+            self.assertEqual(engine.head_loras, 0)
+            with self.assertRaises(ValueError):
+                engine._gen_keys(req)
+
+    def test_empty_selection_matches_omitting_lora(self):
+        engine = object.__new__(server.StrataEngine)
+        engine.nemochonk_engine = True
+        req = {"temperature": 0.5, "seed": 42, "top_k": 20}
+        for count in (0, 2):
+            engine.head_loras = count
+            expected = engine._gen_keys(req)
+            for value in (None, []):
+                with self.subTest(count=count, value=value):
+                    empty = dict(req, lora=value)
+                    server.refuse_for_split(engine, empty)
+                    self.assertEqual(engine._gen_keys(empty), expected)
+
+    def test_scales_apply_to_just_one_request(self):
+        engine = object.__new__(server.StrataEngine)
+        engine.nemochonk_engine = True
+        engine.head_loras = 2
+        keys = engine._gen_keys
+        first = {"lora": [{"id": 1, "scale": 0.5}, {"id": 0, "scale": 1}]}
+        self.assertIn(" head_lora=1.0,0.5", keys(first))
+        self.assertIn(" head_lora=0.0,0.5", keys({"lora": first["lora"][:1]}))
+        self.assertNotIn("head_lora", keys({"lora": []}))
+        self.assertNotIn("head_lora", keys({}))
+
+    def test_refuse_bad_selections_before_generation(self):
+        engine = object.__new__(server.StrataEngine)
+        engine.nemochonk_engine = True
+        engine.head_loras = 0
+        item = {"id": 0, "scale": 1}
+        with self.assertRaises(ValueError):  # no adapters were loaded
+            server.refuse_for_split(engine, {"lora": [item]})
+        engine.head_loras = 2
+        server.refuse_for_split(engine, {"lora": [item]})
+        for bad in (False, 0, "", {}, "path", [item, item], [dict(item, id=True)], [dict(item, id=2)],
+                    [dict(item, id=-1)], [dict(item, path="file")], [{}]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                server.refuse_for_split(engine, {"lora": bad})
+        for value in (-1, 3, False, "1", float("nan"), float("inf")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                server.refuse_for_split(engine, {"lora": [dict(item, scale=value)]})
+
+
 if __name__ == "__main__":
     unittest.main()

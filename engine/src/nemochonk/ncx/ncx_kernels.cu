@@ -2379,9 +2379,9 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
 bool launch_dsa_indexer_topk_filtered(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                       const __nv_bfloat16* idx_k_cache, float* score_scratch, size_t score_scratch_elems,
                                       int32_t* topk_out, int pos_start, int T, int idx_heads, int idx_dim, int topk,
-                                      cudaStream_t st) {
+                                      int sm_ver, cudaStream_t st) {
     return dsapp::launch_dsa_indexer_topk_filtered_impl(q_idx, w_idx, idx_k_cache, score_scratch, score_scratch_elems,
-                                                        topk_out, pos_start, T, idx_heads, idx_dim, topk, st);
+                                                        topk_out, pos_start, T, idx_heads, idx_dim, topk, sm_ver, st);
 }
 
 bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
@@ -2397,10 +2397,10 @@ bool launch_topk_det_fast_mb(const float* scores, int stride, int32_t* topk_out,
     return dsapp::launch_topk_det_fast_mb_impl(scores, stride, topk_out, pos_start, T, topk, st);
 }
 
-bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
-                                  int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
-    return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, st);
+                                  int pos_start, int T, int n_heads, int sm_ver, int kv_fmt, cudaStream_t st) {
+    return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, kv_fmt, st);
 }
 bool launch_mqa_prefill_whole_row_q8(const __nv_bfloat16* q, const uint8_t* k_cache, const uint8_t* v_cache,
                                      const int32_t* sparse_idx, int topk, __nv_bfloat16* out,

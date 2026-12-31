@@ -11,6 +11,10 @@
 //   ncx golden  --model PACK --prompts prompts.json --out DIR [--max-prompts N]   teacher-forced top-64 + lse per position
 //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
 #include "nc_kernels.cuh"
+#if !defined(STRATA_USE_HIP)
+#include "nc_gguf.hpp"
+#include "strata/cuda/head_lora.cuh"
+#endif
 #include "nc_sampling.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
@@ -90,6 +94,12 @@ using bf16 = __nv_bfloat16;
 
 // --vram-reserve-mib N: VRAM left free for other programs (the app's "GPU memory for other apps"); < 0 = the arch table default (0.375 GiB)
 static double g_vram_reserve_mib = -1;
+
+// Also report on the serve pipe: stderr can be disabled before READY.
+static void refuse_head_lora(const char* reason) {
+    std::fprintf(stderr, "ncx: %s\n", reason);
+    std::printf("ERR head_lora %s\n", reason);
+}
 
 static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -308,11 +318,26 @@ static bool file_is_gguf(const std::string& path) {
     }
     return std::memcmp(magic, "GGUF", 4) == 0;
 }
-// VRAM of the draft layer: a DMTP5 pack holds most of its experts in 2 bits, an mtp-*.gguf file holds all of them in MXFP4
+// VRAM of the draft layer: exact mixed-codec expert footprint (<=64 MXFP4 + remaining S2_E8P for DMTP5 pack;
+// all-MXFP4 for mtp-*.gguf) plus configurable proxy context and INT8 KV ring window deltas.
 static double mtp_plan_gib(double budget_gib, const std::string& path) {
     const bool gguf = file_is_gguf(path);
     const int hot = default_mtp_hot_experts(budget_gib, gguf);
-    return (hot > 0 && hot < NEXP) ? 0.36 : gguf ? 1.80 : 1.07;
+    int req_ctx = 512;
+    if (const char* penv = std::getenv("NCX_MTP_PROXY_CTX")) req_ctx = std::atoi(penv);
+    req_ctx = std::max(512, std::min(32768, ((req_ctx + 31) / 32) * 32));
+    const double proxy_delta_mib = ((double)(req_ctx - 512) / 32.0) * (48.0 * 32.0 * 20.0 + 40.0) / 1048576.0;
+    int w_req = std::getenv("NCX_MTP_WINDOW") ? std::atoi(std::getenv("NCX_MTP_WINDOW")) : 8192;
+    w_req = std::max(1024, std::min(32768, w_req));
+    int wp2 = 1024;
+    while ((wp2 << 1) <= w_req) wp2 <<= 1;
+    const double win_delta_mib = ((double)wp2 - 8192.0) * (double)(ATT_HD * 2 + 8) / 1048576.0;
+    if (gguf) return (1843.20 + proxy_delta_mib + win_delta_mib) / 1024.0;
+    if (hot <= 0 || hot >= NEXP) return (1095.68 + proxy_delta_mib + win_delta_mib) / 1024.0;
+    const int n_mx = std::min(hot, 64);
+    const int n_s2 = std::max(0, std::min(hot, NEXP) - 64);
+    const double exp_mib = (double)n_mx * 3.19 + (double)n_s2 * 1.641;
+    return (164.48 + exp_mib + proxy_delta_mib + win_delta_mib) / 1024.0;
 }
 
 // Per-layer non-uniform slot priority weights for the 28 MoE layers: layers 0..5 receive ~1.3-1.4x priority
@@ -446,7 +471,7 @@ struct Tier {
         pin_bytes = 0;
         direct_pin = false;
     }
-    std::vector<uint8_t> h_pageable;   // stable ordinary-pageable slabs; never resized after setup or while CPU jobs can refer to them
+    std::unique_ptr<uint8_t[]> h_pageable;   // stable uninitialized ordinary-pageable slabs; never resized after setup or while CPU jobs can refer to them
     std::vector<int64_t> pageable_off; // global expert -> offset in h_pageable (-1 not pageable; empty when the tier is off or setup failed)
     uint64_t pageable_bytes = 0;
     uint64_t hits = 0, misses = 0, fetch_bytes = 0, ssd_reads = 0, scratch_fetch = 0, cpu_expert_calls = 0;
@@ -670,6 +695,12 @@ struct Engine {
     cublasHandle_t cb = nullptr;
     std::vector<Layer> L;
     QLin lm_head;
+
+#if !defined(STRATA_USE_HIP)
+    strata::cuda::HeadLoRA head_loras;
+    strata::cuda::HeadLoRA::Selection head_choice;
+    std::vector<std::string> head_lora_paths;
+#endif
     bf16 *final_norm = nullptr, *ones768 = nullptr;
     std::vector<uint8_t> emb_host;
     const ncx::Tensor* embed_t = nullptr;  // embedding rows are decoded on demand (host gather -> GPU decode)
@@ -880,7 +911,7 @@ struct Engine {
     // measured on NVIDIA pool cards only (sp-pp-pool): the HIP builds keep the old prefill unless NCX_PP_CHUNK / NCX_PP_DEFER=1 ask for it
     int pp_max = []() { const char* v = std::getenv("NCX_PP_CHUNK"); return v ? std::atoi(v) : 0; }();
 #else
-    int pp_max = []() { const char* v = std::getenv("NCX_PP_CHUNK"); return v ? std::atoi(v) : 4096; }();  // 0 / <= Tmax: off
+    int pp_max = []() { const char* v = std::getenv("NCX_PP_CHUNK"); return v ? std::atoi(v) : 8192; }();  // 0 / <= Tmax: off
 #endif
     bool pp_on = false;
 #if defined(STRATA_USE_HIP)
@@ -1149,6 +1180,9 @@ struct Engine {
          *d_idx_k = nullptr, *d_idx_kn = nullptr, *d_idx_w = nullptr;
     float *d_idx_scores = nullptr, *d_split_o = nullptr, *d_split_ml = nullptr;
     size_t idx_scores_elems = 0;
+    float* pp_saved_idx_scores = nullptr;
+    size_t pp_saved_idx_scores_elems = 0;
+    uint64_t dsa_flt_hits = 0;
     size_t split_slots_cap = 0, pp_saved_split_slots_cap = 0;
     uint32_t* d_idx_topk_scratch = nullptr;
     int32_t* d_idx_topk = nullptr;
@@ -2399,15 +2433,15 @@ struct Engine {
         float *ks_f32 = nullptr, *vs_f32 = nullptr;
         ncx::MtpRingMeta* d_ring_meta = nullptr;
         ncx::MtpRingMeta* h_ring_meta = nullptr;
-        // 2-Bit Unshrunk Proxy Draft Head (32,768 base + 512 dynamic context = 33,280 rows, ~30.5 MiB L2-resident)
+        // 2-Bit Unshrunk Proxy Draft Head (32,768 base + configurable dynamic context, default 512 = 384 prompt + 128 reply)
         static constexpr int PROXY_BASE = 32768;
-        static constexpr int PROXY_CTX = 512;
-        static constexpr int PROXY_PROMPT = 384;
-        static constexpr int PROXY_ROWS = PROXY_BASE + PROXY_CTX;  // 33280
-        static constexpr int PROXY_TILES = PROXY_ROWS / 32;        // 1040
-        int32_t* d_dvocab = nullptr;          // [PROXY_ROWS] global Tekken token IDs (-1 = masked)
-        uint4* d_proxy_codes = nullptr;       // [PROXY_TILES * 48 * 32] packed 2-bit codes (12.375 MiB)
-        __half2* d_proxy_scales = nullptr;    // [PROXY_TILES * 48 * 32] unshrunk FP16 scales (3.094 MiB)
+        int proxy_ctx = 512;
+        int proxy_prompt = 384;
+        int proxy_rows = PROXY_BASE + 512;
+        int proxy_tiles = (PROXY_BASE + 512) / 32;
+        int32_t* d_dvocab = nullptr;          // [proxy_rows] global Tekken token IDs (-1 = masked)
+        uint4* d_proxy_codes = nullptr;       // [proxy_tiles * 48 * 32] packed 2-bit codes
+        __half2* d_proxy_scales = nullptr;    // [proxy_tiles * 48 * 32] unshrunk FP16 scales
         float* d_proxy_xrot = nullptr;        // [H] FWHT-rotated float activation for exact S8_K rescore
         ncx::MtpActBlk32* d_proxy_act = nullptr;  // [96] quantized activation blocks
         float *d_proxy_tm = nullptr, *d_proxy_tz = nullptr, *d_proxy_cval = nullptr;
@@ -3039,6 +3073,12 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_idx_topk_scratch = dalloc<uint32_t>(idx_topk_scratch_words);
     logit_rows = want_golden ? std::min(Tmax, 128) : ((arch.vram_bytes >= (20ull << 30) && Tmax >= 16) ? 16 : 8);
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
+#if !defined(STRATA_USE_HIP)
+    if (!head_loras.load<NcGgufDir>(head_lora_paths, "nemochonk", H, VOCAB, logit_rows, true)) {
+        refuse_head_lora("unable to load output LoRA (check format, dimensions and free VRAM)");
+        return false;
+    }
+#endif
     d_xh = dalloc<float>((size_t)8 * 12288);
     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
 #if !defined(STRATA_USE_HIP)
@@ -3131,7 +3171,8 @@ void Engine::alloc_row_scratch(size_t T) {
     static const bool mqa_wr_env = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     static const bool no_grp_env = std::getenv("NCX_NO_GROUPED") != nullptr && std::atoi(std::getenv("NCX_NO_GROUPED")) != 0;
     const bool skip_gdp_split = !pack.is_gguf && pp_aliasing && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
-    const bool compact_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16) && (ATT_HEADS == 16);
+    const bool compact_split = pp_aliasing && mqa_wr_env && (T > 8) && (ATT_HEADS == 16) &&
+                               (kv_type == NcKvType::BF16 || (!kv_stream_on && arch.sm >= 75 && (kv_type == NcKvType::Q8_0 || kv_type == NcKvType::Q4_0)));
     const size_t mqa_split_slots = compact_split ? size_t{256} : split_slots;  // keep 8x32 split scratch for prefill_super tail chunks (Tc <= 8)
     const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
@@ -3230,14 +3271,15 @@ void Engine::alloc_row_scratch(size_t T) {
         // When shortcut_overlap is off (or in pp_begin where T > 8), mixer + shared/dense intermediates and routed-expert
         // intermediates never execute concurrently on `st`. Note xs.y stays outside the alias on steady decode scratch so
         // pp.early can hold resident outputs across the mixer; inside pp_begin (pp.early == false) xs.y aliases too.
-        if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+        const bool alias_xs_y = pp_aliasing && !peer;
+        if (!alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         const size_t after_perm = arena_used;
         arena_used = mix_ffn_base;
         xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
         xs.a = xs.h;
         xs.aq = dalloc<int8_t>((size_t)T * TOPK * aq_stride);
         xs.as = dalloc<float>((size_t)T * TOPK * 32);
-        if (pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+        if (alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         const size_t exp_end = arena_used;
         if (exp_end > mix_ffn_end) {
             // Re-place the small permanent buffers above max(mix_ffn_end, exp_end) so they never overlap xs.*.
@@ -3250,7 +3292,7 @@ void Engine::alloc_row_scratch(size_t T) {
             d_znorm = dalloc<bf16>(T * LAT);
             xs.zp = dalloc<float>(T * LAT);
             xs.zh = dalloc<float>(T * LAT);
-            if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+            if (!alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         } else {
             arena_used = after_perm;
         }
@@ -4718,8 +4760,7 @@ void Engine::setup_experts() {
                         pageable.push_back(g);
                     }
                     if (off > 0) {
-                        std::vector<uint8_t> data;
-                        data.resize((size_t)off);
+                        std::unique_ptr<uint8_t[]> data(new uint8_t[(size_t)off]);  // uninitialized: pread_expert overwrites every slab without zero-faulting 2+ GiB
                         // P27: sort disk reads by ascending file offset for sequential NVMe/SSD streaming
                         std::sort(pageable.begin(), pageable.end(), [&](int a, int b) {
                             return pack.experts[(size_t)a].off < pack.experts[(size_t)b].off;
@@ -4738,7 +4779,7 @@ void Engine::setup_experts() {
                                     for (size_t i = i0; i < i1; ++i) {
                                         const int g = pageable[i];
                                         const ncx::Expert& x = pack.experts[(size_t)g];
-                                        if (!pack.pread_expert(x, data.data() + offsets[(size_t)g])) {
+                                        if (!pack.pread_expert(x, data.get() + offsets[(size_t)g])) {
                                             read_ok.store(false, std::memory_order_relaxed);
                                             return;
                                         }
@@ -4750,7 +4791,7 @@ void Engine::setup_experts() {
                             std::fprintf(stderr, "[ncx] pageable RAM tier: pack read failed; all of its experts remain on PACK\n");
                         } else {
                             tier.pageable_off.swap(offsets);
-                            tier.h_pageable.swap(data);
+                            tier.h_pageable = std::move(data);
                             tier.pageable_bytes = off;
                         }
                     }
@@ -4788,7 +4829,7 @@ void Engine::setup_experts() {
                         j.w2off = h_tab_meta[(size_t)g].w2off;
                         j.c1 = h_tab_meta[(size_t)g].c1;
                         j.c2 = h_tab_meta[(size_t)g].c2;
-                        j.flags = h_tab_meta[(size_t)g].flags;
+                        j.flags = h_tab_meta[(size_t)g].flags | ncx::NCX_CPUX_FLAG_IMMUTABLE_W1;
                         j.z = zt.data() + (size_t)k * LAT;
                         j.zh = nullptr;
                         j.y = yt.data() + (size_t)k * LAT;
@@ -4897,7 +4938,7 @@ void Engine::setup_experts() {
     {
         const char* kh = std::getenv("NCX_KEEP_HOMELESS");
         keep_homeless = kh ? (std::atoi(kh) != 0)
-                           : (!peer && (tier.pin_bytes + tier.pageable_bytes < n4_local) && tier.nhot > 64);
+                           : ((tier.pin_bytes + tier.pageable_bytes < n4_local) && tier.nhot > 64);
     }
     const int hot_slots = tier.nhot;
     const int n_seed = std::min(hot_slots, (int)order.size());
@@ -4955,7 +4996,7 @@ void Engine::setup_experts() {
                     if (const uint8_t* hp = tier.pin_host_ptr(g)) {
                         CK(cudaMemcpyAsync(d_tmp, hp + x.w2off, x.w2_raw_bytes, cudaMemcpyHostToDevice, st));
                     } else if (!tier.pageable_off.empty() && tier.pageable_off[(size_t)g] >= 0) {
-                        std::memcpy(hb, tier.h_pageable.data() + tier.pageable_off[(size_t)g] + x.w2off, x.w2_raw_bytes);
+                        std::memcpy(hb, tier.h_pageable.get() + tier.pageable_off[(size_t)g] + x.w2off, x.w2_raw_bytes);
                         CK(cudaMemcpyAsync(d_tmp, hb, x.w2_raw_bytes, cudaMemcpyHostToDevice, st));
                     } else {
                         if (!pack.pread_expert(x, hb)) { std::fprintf(stderr, "colw2 pool expert read failed\n"); std::exit(8); }
@@ -5972,7 +6013,8 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         ? std::min((double)arch.vram_bytes / 1073741824.0, vram_cap_gib)
         : (double)arch.vram_bytes / 1073741824.0;
     if (!std::getenv("NCX_PP_CHUNK") && eff_vram_gib < 7.5) return tmax;
-    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+    const bool peer_all_resident = peer && ((size_t)tier.nhot_active + peer_expert_count >= pack.experts.size()) && (pos + n_tokens <= 65536);
+    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer_all_resident || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
     if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
     const bool small_vram = eff_vram_gib < 10.5;
@@ -6059,7 +6101,48 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     }
     const bool use_multi = (super_T > T);
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : (allow_super && lm_env ? zacc_s1_need : 0);
-    const size_t need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need + kv_mir_need;
+    // Borrow a larger d_idx_scores from the prefill arena so k_dsa_indexer_scores_fast (64x64 mma.sync) stays active past 131K/262K
+    // instead of falling back to scores_tc (32x32) or non-TC scores_vec, and concurrent grid.y tiles share d.ikc in L2.
+    // Zero permanent VRAM cost; restored in pp_end().
+    static const int pp_idx_req = std::getenv("NCX_PP_IDX_TILE") ? std::atoi(std::getenv("NCX_PP_IDX_TILE")) : 256;
+    const size_t max_end = (size_t)std::min(max_ctx, pos + n_tokens);
+    const size_t base_need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need + kv_mir_need;
+    int pp_idx_tile = 0;
+    size_t pp_idx_elems = 0, idx_need = 0;
+    if (pp_idx_req >= 32 && max_end > (size_t)DSA_TOPK) {
+        const size_t cur_fit = max_end ? (idx_scores_elems / max_end) : 0;
+        const int cap_tile = std::min(T, pp_idx_req);
+        for (int cand_tile : { cap_tile, 128, 64, 32 }) {
+            if (cand_tile < 32 || cand_tile > cap_tile || (size_t)cand_tile <= cur_fit) continue;
+            const size_t elems = (size_t)cand_tile * max_end;
+            const size_t bytes = elems * sizeof(float) + 256;
+            if ((double)(base_need + bytes) <= frac * (double)hot_span) {
+                pp_idx_tile = cand_tile;
+                pp_idx_elems = elems;
+                idx_need = bytes;
+                break;
+            }
+        }
+        // Past 512K->1M on tighter arenas where dense 32*max_end exceeds budget, still borrow compact
+        // scratch for the stride-8 filtered 64x64 mma.sync indexer (8x smaller: max(max_end/8, 64K) floats/row).
+        if (pp_idx_tile == 0 && max_end >= 131072u) {
+            const size_t per_row_flt = std::max<size_t>((max_end + 7u) / 8u, 65536u);
+            const size_t cur_flt_fit = idx_scores_elems / per_row_flt;
+            const int flt_cap = std::min(T, std::max(pp_idx_req, 512));
+            for (int cand_tile : { flt_cap, 256, 128, 64 }) {
+                if (cand_tile < 64 || cand_tile > flt_cap || (size_t)cand_tile <= cur_flt_fit) continue;
+                const size_t elems = (size_t)cand_tile * per_row_flt;
+                const size_t bytes = elems * sizeof(float) + 256;
+                if ((double)(base_need + bytes) <= frac * (double)hot_span) {
+                    pp_idx_tile = cand_tile;
+                    pp_idx_elems = elems;
+                    idx_need = bytes;
+                    break;
+                }
+            }
+        }
+    }
+    const size_t need = base_need + idx_need;
 
     int k = tier.nhot_active - 1;
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
@@ -6132,6 +6215,12 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         d_pp_kv_ik = dalloc<bf16>((size_t)kv_ik_plan_cells * IDX_HD);
         pp_kv_ik_cells = kv_ik_plan_cells;
     }
+    pp_saved_idx_scores = d_idx_scores;
+    pp_saved_idx_scores_elems = idx_scores_elems;
+    if (pp_idx_elems > 0) {
+        d_idx_scores = dalloc<float>(pp_idx_elems);
+        idx_scores_elems = pp_idx_elems;
+    }
     if (allow_super && lm_env) {
         // Allocate static ExpDesc tables + layer-major buffers inside the same borrowed arena
         d_pp_res_tab = dalloc<ncx::ExpDesc>(n_moe * NEXP);
@@ -6144,7 +6233,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
                 const size_t g = m * NEXP + (size_t)e;
                 ncx::ExpDesc d = h_tab_meta[g];
                 const int r = tier.res[g];
-                if (r >= 0 && r < tier.nhot_active) {
+                if (peer && peer_own1[g]) {
+                    d.base = nullptr;
+                } else if (r >= 0 && r < tier.nhot_active) {
                     d.base = tier.d_pool + tier.slot_off[(size_t)r];
                 } else {
                     d.base = nullptr;
@@ -6275,6 +6366,10 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
                      pp_kv_mirror_cells > 0 ? pp_kv_mirror_cells : pp_kv_ik_cells,
                      kv_mir_need / 1048576.0);
     }
+    if (pp_idx_tile > 0) {
+        std::fprintf(stderr, "[pp-pool] indexer tile %d (%.1f MiB borrowed from arena for pos+n=%zu)\n",
+                     pp_idx_tile, (double)idx_need / 1048576.0, max_end);
+    }
     return T;
 }
 
@@ -6307,6 +6402,12 @@ void Engine::pp_end() {
     d_lm_zacc = nullptr;
     d_lm_ids = nullptr;
     d_lm_wts = nullptr;
+    if (pp_saved_idx_scores != nullptr) {
+        d_idx_scores = pp_saved_idx_scores;
+        idx_scores_elems = pp_saved_idx_scores_elems;
+        pp_saved_idx_scores = nullptr;
+        pp_saved_idx_scores_elems = 0;
+    }
     pp_stg_groups.clear();
     pp_on = false;
     pp_lm_on = false;
@@ -6355,6 +6456,9 @@ void Engine::pp_end() {
                  r_gs.size(), reused_untouched, 1e3 * (now_s() - t0), pp_t_end - pp_t_begin);
     std::fprintf(stderr, "[pp-pool] PCIe during the prefill: %.2f GiB of expert slabs uploaded in %.2fs = %.2f GiB/s (%.2f GB/s) average, %ld expert copies\n",
                  pf_gib, pf_s, pf_s > 0 ? pf_gib / pf_s : 0.0, pf_s > 0 ? pf_gib * 1.073741824 / pf_s : 0.0, (long)tier.misses - pp_miss0);
+    if (dsa_flt_hits > 0) {
+        std::fprintf(stderr, "[pp-pool] filtered 64x64 DSA indexer+topk hits=%llu\n", (unsigned long long)dsa_flt_hits);
+    }
     pp_ev.clear();
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
     if (sm120_overlap_on) sm120_overlap_dirty = true;
@@ -6433,7 +6537,7 @@ void Engine::fetch_prefill_readahead_gs(const int* gs, const int* slots, int cou
         j.dst = tier.h_stage + (size_t)si * tier.slot_bytes;
         j.bytes = x.bytes;
         if (home == HOME_PACK) { j.pack = &pack; j.exp = &x; j.off = x.off; ++tier.ssd_reads; }
-        else j.src = tier.h_pageable.data() + tier.pageable_off[(size_t)g];
+        else j.src = tier.h_pageable.get() + tier.pageable_off[(size_t)g];
         if (!pp_read_pool) pp_read_pool.reset(new PPReadPool);
         pp_read_pool->submit(&j);
         ++outstanding;
@@ -6658,6 +6762,31 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         }
         // MoE layer: B1 = router + down + mixer for all S chunks in exact sequential order
         const bool did_mir = begin_dsa_mirror(l);
+        int peer_sent = 0, peer_done = 0, peer_head = 0, peer_tail = 0, peer_inflight = 0, zacc_ready = 0;
+        int peer_tc[2] = {0, 0};
+        const int peer_step = peer ? peer->tmax() : 0;
+        auto peer_fill = [&](int avail_tokens) {
+            if (!peer) return;
+            while (peer_inflight < 2 && peer_sent < avail_tokens) {
+                const int tc = std::min(peer_step, avail_tokens - peer_sent);
+                peer->start_slice(l.moe_slot, tc, d_lm_ids + (size_t)peer_sent * TOPK, d_lm_latent + (size_t)peer_sent * LAT, CLAMP, st, peer_tail);
+                peer_tc[peer_tail] = tc;
+                peer_sent += tc;
+                peer_tail = 1 - peer_tail;
+                ++peer_inflight;
+            }
+        };
+        auto peer_drain_one = [&]() {
+            if (!peer || peer_inflight == 0) return;
+            const int tc = peer_tc[peer_head];
+            if (peer_done + tc > zacc_ready) return;
+            peer->finish_slice_f64(l.moe_slot, tc, d_lm_ids + (size_t)peer_done * TOPK, d_lm_wts + (size_t)peer_done * TOPK,
+                                   d_lm_zacc + (size_t)peer_done * LAT, st, peer_head);
+            peer_done += tc;
+            peer_head = 1 - peer_head;
+            --peer_inflight;
+            peer_fill(M_tot);
+        };
         for (int c = 0; c < S; ++c) {
             const int off = chunks[(size_t)c].off;
             const int Tc = chunks[(size_t)c].len;
@@ -6667,6 +6796,8 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
             if (l.down_q.is_iq()) qlin(l.down_q, d_shortcut, Tc, d_lm_latent + (size_t)off * LAT);
             else nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+            // Early B1 dispatch: start GPU1 double-buffered slices while GPU0 runs B1 mixers!
+            peer_fill(off + Tc);
             if (l.mixer) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
                 if (l.mixer == 1) {
@@ -6689,6 +6820,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         }
 #endif
         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
+        peer_fill(M_tot);
         for (int c = 0; c < S; ++c) {
             const int off = chunks[(size_t)c].off;
             const int Tc = chunks[(size_t)c].len;
@@ -6697,6 +6829,9 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
             ncx::launch_expert_combine_accum_f64(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
                                                  Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
+            zacc_ready = off + Tc;
+            peer_drain_one();
+            peer_drain_one();
         }
         pmark("super_res");
 #if defined(STRATA_USE_HIP)
@@ -6740,10 +6875,13 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                 ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
                 ncx::launch_expert_combine_accum_f64(d_tab_g, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
                                                      Tc, TOPK, d_lm_zacc + (size_t)off * LAT, false, st);
+                peer_drain_one();
+                peer_drain_one();
             }
             CK(cudaEventRecord(ev_comp[h], st));
             issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
         }
+        while (peer_inflight > 0) peer_drain_one();
         if ((size_t)NEXP > off_cnt) tier.hits += (size_t)NEXP - off_cnt;
         pmark("super_stg");
         // B3 = up projection + shared expert + wide write for all S chunks
@@ -6856,7 +6994,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
             CK(cudaMemcpy(tier.d_pool + tier.slot_off[(size_t)slot], tmp.data(), x.bytes, cudaMemcpyHostToDevice));
         } else {
             // cudaMemcpy accepts ordinary pageable and mapped PACK sources and performs its own driver staging.
-            const uint8_t* src = home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
+            const uint8_t* src = home == HOME_PAGEABLE ? tier.h_pageable.get() + tier.pageable_off[(size_t)g]
                                                        : pack.at(x.off);
             CK(cudaMemcpy(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice));
         }
@@ -6867,7 +7005,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     tier.stage_cur = (tier.stage_cur + 1) % Tier::NSTAGE;
     if (tier.stage_used[si]) CK(cudaEventSynchronize(tier.stage_ev[si]));  // the previous H2D must finish before this pinned slot is overwritten
     uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
-    if (home == HOME_PAGEABLE) std::memcpy(hb, tier.h_pageable.data() + tier.pageable_off[(size_t)g], x.bytes);
+    if (home == HOME_PAGEABLE) std::memcpy(hb, tier.h_pageable.get() + tier.pageable_off[(size_t)g], x.bytes);
     else if (!pack.pread_expert(x, hb)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
     expert_h2d(slot, hb, x.bytes, cs);
     CK(cudaEventRecord(tier.stage_ev[si], cs));
@@ -6914,7 +7052,7 @@ void Engine::fetch_prefill_readahead(const int* experts, int count, int base_g, 
         j.dst = tier.h_stage + (size_t)si * tier.slot_bytes;
         j.bytes = x.bytes;
         if (home == HOME_PACK) { j.pack = &pack; j.exp = &x; j.off = x.off; ++tier.ssd_reads; }
-        else j.src = tier.h_pageable.data() + tier.pageable_off[(size_t)g];
+        else j.src = tier.h_pageable.get() + tier.pageable_off[(size_t)g];
         if (!pp_read_pool) pp_read_pool.reset(new PPReadPool);
         pp_read_pool->submit(&j);
         ++outstanding;
@@ -7308,8 +7446,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             else if (!cpu_can_read(g)) missing.push_back(e);
             else non_pinned.push_back(e);
         }
-        // Coldest misses compute in place on CPU (zero PCIe stall); overflow hottest misses (if any) go to GPU copy+compute.
+        // Coldest 1-token misses compute in place on CPU (zero PCIe stall); multi-token shared misses go to GPU dedup.
         std::sort(pinned_miss.begin(), pinned_miss.end(), [&](int a, int b) {
+            if (T > 1) {
+                const size_t ca = by_e[(size_t)a].size(), cb = by_e[(size_t)b].size();
+                if (ca != cb) return ca < cb;
+            }
             return tier.heat[(size_t)(base_g + a)] < tier.heat[(size_t)(base_g + b)];
         });
         for (int e : non_pinned) {
@@ -7462,7 +7604,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const ncx::Expert& x = pack.experts[(size_t)g];
             const TierHome home = source_home(g);
             const uint8_t* slab = home == HOME_PINNED ? tier.pin_host_ptr(g)
-                                  : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
+                                  : home == HOME_PAGEABLE ? tier.h_pageable.get() + tier.pageable_off[(size_t)g]
                                                           : pack.at(x.off);
             if (home == HOME_PACK) {
                 ++tier.ssd_reads;
@@ -7481,7 +7623,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 j.w2off = h_tab_meta[(size_t)g].w2off;
                 j.c1 = h_tab_meta[(size_t)g].c1;
                 j.c2 = h_tab_meta[(size_t)g].c2;
-                j.flags = h_tab_meta[(size_t)g].flags;
+                j.flags = h_tab_meta[(size_t)g].flags | ncx::NCX_CPUX_FLAG_IMMUTABLE_W1;
                 j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
                 j.zh = nullptr;
                 j.y = ((cpu_mapped && T <= 8) ? h_ycpu_m : h_ycpu.data()) + cjobs.size() * LAT;
@@ -8141,44 +8283,69 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo, bool x_prequant) {
             static const bool idx_fast = !std::getenv("NCX_IDX_FAST") || std::atoi(std::getenv("NCX_IDX_FAST")) != 0;
             const int smv = nc_device_sm_version(0);
             const bool eff_ikc_is_host = kv_stream_on && (eff_ikc == d.ikc);
-            for (int t0 = 0; t0 < T; t0 += dyn_tile) {
-                const int tc = std::min(dyn_tile, T - t0);
-                if (record_hist && T > 8 && sm120_idx_on && d.ikc_f16 != nullptr && (tc == 1 || tc == 4 || tc == 8) &&
-                    ncx::sm120::index_topk_fp16(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD,
-                                                d_idx_w + (size_t)t0 * IDX_HEADS,
-                                                d.ikc_f16, p0 + t0, tc, DSA_TOPK, max_ctx,
-                                                d_idx_topk + (size_t)t0 * DSA_TOPK, st)) {
-                    continue;
-                }
-                if (det_topk && idx_fast && !record_hist && tc >= 16 && p0 + t0 + tc >= 65536 &&
-                    ncx::launch_dsa_indexer_topk_filtered(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
-                                                          eff_ikc, d_idx_scores, idx_scores_elems,
-                                                          d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st)) {
-                    continue;
-                }
-                // Never issue cp.async.cg.shared.global (k_dsa_indexer_scores_fast, tc >= 32) against host-mapped sysmem;
-                // T <= 8 uses k_dsa_indexer_scores_window with plain coalesced loads (safe on host memory).
-                const bool did_fast_idx = det_topk && idx_fast && !(eff_ikc_is_host && tc > 8) &&
-                    ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
-                                                        eff_ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
-                if (!did_fast_idx) {
-                    nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, eff_ikc, d_idx_scores,
-                                        d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                        !eff_ikc_is_host && smv >= 80, det_topk);
-                }
-                if (det_topk) {
-                    if (topk_fast && (T <= 8 || record_hist) && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
-                                                                    d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
-                    else if (topk_fast) {
-                        static const bool topk_mb = std::getenv("NCX_TOPK_MB") && std::atoi(std::getenv("NCX_TOPK_MB")) != 0;
-                        const bool mb_ok = topk_mb && tc <= 4 && (p0 + t0) >= DSA_TOPK &&
-                            ncx::launch_topk_det_fast_mb(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
-                        if (!mb_ok) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
-                    } else {
-                        ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+            auto run_dense_idx_range = [&](int r0, int rn) {
+                for (int dt = 0; dt < rn; dt += dyn_tile) {
+                    const int t0 = r0 + dt;
+                    const int tc = std::min(dyn_tile, rn - dt);
+                    if (record_hist && T > 8 && sm120_idx_on && d.ikc_f16 != nullptr && (tc == 1 || tc == 4 || tc == 8) &&
+                        ncx::sm120::index_topk_fp16(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD,
+                                                    d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                    d.ikc_f16, p0 + t0, tc, DSA_TOPK, max_ctx,
+                                                    d_idx_topk + (size_t)t0 * DSA_TOPK, st)) {
+                        continue;
                     }
-                    pmark("dsa_topk");
+                    // Never issue cp.async.cg.shared.global (k_dsa_indexer_scores_fast, tc >= 32) against host-mapped sysmem;
+                    // T <= 8 uses k_dsa_indexer_scores_window with plain coalesced loads (safe on host memory).
+                    const bool did_fast_idx = det_topk && idx_fast && !(eff_ikc_is_host && tc > 8) &&
+                        ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                            eff_ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+                    if (!did_fast_idx) {
+                        nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, eff_ikc, d_idx_scores,
+                                            d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
+                                            !eff_ikc_is_host && smv >= 80, det_topk);
+                    }
+                    if (det_topk) {
+                        if (topk_fast && (T <= 8 || record_hist) && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
+                                                                        d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
+                        else if (topk_fast) {
+                            static const bool topk_mb = std::getenv("NCX_TOPK_MB") && std::atoi(std::getenv("NCX_TOPK_MB")) != 0;
+                            const bool mb_ok = topk_mb && tc <= 4 && (p0 + t0) >= DSA_TOPK &&
+                                ncx::launch_topk_det_fast_mb(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                            if (!mb_ok) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                        } else {
+                            ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                        }
+                        pmark("dsa_topk");
+                    }
                 }
+            };
+            // Stride-8 exact filtered indexer + top-k (#12075): sizes tile by compact coarse/candidate footprint
+            // (8x smaller than dense d_idx_scores, 2x cand_cap headroom -> 0% overflow) so 64x64 mma.sync stays active past 512K -> 1M!
+            int flt_tile = 0;
+            if (det_topk && idx_fast && !record_hist && !eff_ikc_is_host && p0 + T >= 131072 && idx_scores_elems > 0) {
+                const size_t n_coarse = ((size_t)(p0 + T) + 7u) / 8u;
+                const size_t per_row_flt = std::max<size_t>(n_coarse, 65536u);
+                const size_t flt_fit = idx_scores_elems / per_row_flt;
+                if (flt_fit >= 32u) {
+                    const int capped = (int)std::min<size_t>((size_t)T, std::min<size_t>(512u, flt_fit));
+                    flt_tile = (capped >= 64) ? (capped & ~63) : (capped & ~31);
+                }
+            }
+            if (flt_tile >= 32) {
+                for (int t0 = 0; t0 < T; t0 += flt_tile) {
+                    const int tc = std::min(flt_tile, T - t0);
+                    if (tc >= 32 && p0 + t0 + tc >= 131072 &&
+                        ncx::launch_dsa_indexer_topk_filtered(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                              eff_ikc, d_idx_scores, idx_scores_elems,
+                                                              d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, smv, st)) {
+                        ++dsa_flt_hits;
+                        pmark("dsa_topk");
+                        continue;
+                    }
+                    run_dense_idx_range(t0, tc);
+                }
+            } else {
+                run_dense_idx_range(0, T);
             }
             if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
         }
@@ -8316,9 +8483,23 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo, bool x_prequant) {
                              kv_type, use_tc_mqa);
         }
     } else if (mqa_r2_ok && ncx::launch_mqa_prefill_r2_q8(d_dsa_q, eff_kc, eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st)) {
-    } else if (!(mqa_wr && !eff_kv_is_host && T > 8 && (
-            (kv_type == NcKvType::BF16 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)eff_kc, (const bf16*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st)) ||
-            (kv_type == NcKvType::Q8_0 && ncx::launch_mqa_prefill_whole_row_q8(d_dsa_q, (const uint8_t*)eff_kc, (const uint8_t*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st))))) {
+    } else if (!([&]() {
+        static const bool mqa_wr_q8 = !std::getenv("NCX_MQA_WR_Q8") || std::atoi(std::getenv("NCX_MQA_WR_Q8")) != 0;
+        if (!mqa_wr || eff_kv_is_host || T <= 8) return false;
+#if defined(STRATA_USE_HIP)
+        if (kv_type == NcKvType::BF16)
+            return ncx::launch_mqa_prefill_whole_row(d_dsa_q, eff_kc, eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), 0, st);
+        if (kv_type == NcKvType::Q8_0 && mqa_wr_q8)
+            return ncx::launch_mqa_prefill_whole_row_q8(d_dsa_q, (const uint8_t*)eff_kc, (const uint8_t*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st);
+        return false;
+#else
+        const int smv = nc_device_sm_version(0);
+        if (kv_type == NcKvType::Q8_0 && !mqa_wr_q8) return false;
+        const int kv_fmt = (kv_type == NcKvType::BF16) ? 0 : (kv_type == NcKvType::Q8_0 ? 1 : (kv_type == NcKvType::Q4_0 ? 2 : -1));
+        if (kv_fmt < 0) return false;
+        return ncx::launch_mqa_prefill_whole_row(d_dsa_q, eff_kc, eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, smv, kv_fmt, st);
+#endif
+    }())) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
@@ -8972,6 +9153,16 @@ void Engine::logits(int row0, int n) {
     static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
     if ((dbg_skip & 2) && n == 1) return;
     qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
+#if !defined(STRATA_USE_HIP)
+    if (head_choice.active) {
+        float* input = head_loras.input_buffer(n);
+        if (input) nc_bf16_to_f32(d_final_h + (size_t)row0 * H, input, n * H, st);
+        if (!head_loras.apply(head_choice, input, n, d_logits, cb)) {
+            std::fprintf(stderr, "ncx: output LoRA projection failed\n");
+            std::exit(2);
+        }
+    }
+#endif
 }
 void Engine::logits_argmax(int row0, int n, int* out) {
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(64); d_amax_val = dalloc<float>(64); }
@@ -8992,7 +9183,7 @@ void Engine::logits_argmax(int row0, int n, int* out) {
             continue;
         }
 #elif !defined(STRATA_USE_HIP)
-        if (lm_head.is_iq() && !lm_head.bf && m > 8) {
+        if (!head_choice.active && lm_head.is_iq() && !lm_head.bf && m > 8) {
             ncx::launch_gemv_iq_f32(lm_head.code, lm_head.raw, d_final_h + (size_t)(row0 + o) * H, m, lm_head.N, lm_head.K, d_logits, st);
             argmax_rows(m, out + o);
             continue;
@@ -9160,6 +9351,9 @@ static int ncx_main_impl(int argc, char** argv) {
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     int conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
     std::string predict_arg;
+#if !defined(STRATA_USE_HIP)
+    strata::cuda::HeadLoRA::Files head_files;
+#endif
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
@@ -9231,6 +9425,17 @@ static int ncx_main_impl(int argc, char** argv) {
         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
+        else if (a == "--head-lora" || a == "--head-loras") {
+#if defined(STRATA_USE_HIP)
+            refuse_head_lora("--head-lora requires CUDA");
+            return 2;
+#else
+            if (cmd != "serve" || !head_files.append(nx(), a == "--head-loras")) {
+                refuse_head_lora("with --serve use --head-lora FILE repeatedly or one --head-loras A,B (max 8), not both");
+                return 2;
+            }
+#endif
+        }
         else if (a == "--image") image_path = nx();
         else if (a == "--ids-file") ids_file = nx();
         else if (a == "--taps") taps = nx();
@@ -9309,6 +9514,9 @@ static int ncx_main_impl(int argc, char** argv) {
     }
     Engine e;
     e.kv_resident_arg = kv_resident_cli;
+#if !defined(STRATA_USE_HIP)
+    e.head_lora_paths = std::move(head_files.paths);
+#endif
     e.kv_grow_arg = kv_grow_cli;
     if (kv_arg_set) {
         e.kv_type = kv_arg;

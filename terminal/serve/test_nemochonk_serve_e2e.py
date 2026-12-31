@@ -172,6 +172,28 @@ class Harness:
 
 
 class NemochonkServeE2E(unittest.TestCase):
+    def test_head_lora_request_lifetime(self):
+        body = {"messages": [{"role": "user", "content": "Hi"}], "temperature": 0}
+        for count in (None, 0, 2):
+            env = {"NEMOCHONK_MOCK_HEAD_LORAS": "" if count is None else str(count)}
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["OK" + EOS], env=env) as h:
+                url = h.base + "/v1/chat/completions"
+                if count:
+                    post_json(url, dict(body, lora=[{"id": 1, "scale": 0.5}]))
+                    self.assertIn("head_lora=0.0,0.5", h.gens()[0][0])
+                invalid = [{"id": count or 0, "scale": 1}]
+                for api, data in (("chat/completions", body), ("responses", {"input": "Hi"}),
+                                  ("messages", dict(body, max_tokens=16)), ("completions", {"prompt": "Hi"})):
+                    for stream in (False, True):
+                        with self.subTest(api=api, stream=stream, count=count):
+                            status, error = post_error(f"{h.base}/v1/{api}", dict(data, stream=stream, lora=invalid))
+                            self.assertEqual(status, 400)
+                            self.assertIn("lora", error["error"]["message"])
+                for extra in ({"lora": None}, {"lora": []}, {}):
+                    post_json(url, {**body, **extra})
+                    self.assertNotIn("head_lora=", " ".join(h.gens()[-1][0]))
+                self.assertEqual(len(h.gens()), 4 if count else 3)
+
     def test_a_chat_and_the_gen_keys_of_the_model_cards_sampling(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["Hello there!" + EOS]) as h:
             r = post_json(f"{h.base}/v1/chat/completions", {"model": "nemochonk-ultra", "messages": [{"role": "user", "content": "Say hi"}]})
