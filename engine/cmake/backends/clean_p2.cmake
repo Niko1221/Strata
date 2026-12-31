@@ -45,7 +45,7 @@ if(STRATA_BUILD_TESTS)
       if(MSVC)
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       else()
-        if(STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+        if(STRATA_QWEN4_35B_SHAPE)
           # Match dot_avx2.cpp for the Q5_K minimum sum. Keep contraction off in the test driver.
           set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast")
         else()
