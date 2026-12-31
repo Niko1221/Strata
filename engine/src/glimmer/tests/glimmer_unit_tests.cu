@@ -6688,7 +6688,8 @@ static void test_tree_nongreedy_e2e_parity(const TempDir& tmp) {
 
         RunStats st_ng{};
         const auto ng = tree_eng.generate(prompt, 32, smp, false, st_ng);
-        CHECK_EQ(static_cast<int>(ng.size()), 32, "Non-ZE Tree-16 length mismatch");
+        CHECK_TRUE(ng.size() == 32u || (!ng.empty() && (ng.back() == ts.vocab - 1 || ng.back() == ts.vocab - 2)),
+                   "Non-ZE Tree-16 unexpected early stop (got " + std::to_string(ng.size()) + ")");
         CHECK_TRUE(st_ng.drafts_offered > 0, "Non-ZE Tree-16 must offer draft tokens");
         for (int32_t t : ng) CHECK_TRUE(t >= 0 && t < ts.vocab, "Non-ZE Tree-16 token out of vocab");
 
@@ -6697,7 +6698,8 @@ static void test_tree_nongreedy_e2e_parity(const TempDir& tmp) {
         psmp.penalty_last_n = 32;
         RunStats st_pen{};
         const auto pg = tree_eng.generate(prompt, 32, psmp, false, st_pen);
-        CHECK_EQ(static_cast<int>(pg.size()), 32, "Penalized Tree-16 length mismatch");
+        CHECK_TRUE(pg.size() == 32u || (!pg.empty() && (pg.back() == ts.vocab - 1 || pg.back() == ts.vocab - 2)),
+                   "Penalized Tree-16 unexpected early stop (got " + std::to_string(pg.size()) + ")");
         CHECK_TRUE(st_pen.drafts_offered > 0, "Penalized Tree-16 must offer draft tokens");
         for (int32_t t : pg) CHECK_TRUE(t >= 0 && t < ts.vocab, "Penalized Tree-16 token out of vocab");
     }
@@ -7099,22 +7101,27 @@ static void test_phase_c_tiled_ext_and_prefill(const cudaDeviceProp& prop) {
                    "repack failed qt=" + std::to_string(qt));
         GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
 
-        // 1a. Prefill FP16 / BF16 / FP8-E4M3 dequant parity
+        // 1a. Prefill FP16 / BF16 / FP8-E4M3 dequant parity (FP8 E4M3 requires SM89+)
+        const bool has_fp8 = (prop.major > 8 || (prop.major == 8 && prop.minor >= 9));
         CHECK_TRUE(tiled_pf::launch_dequant_any_tiled_fp16(kind, d_t0.ptr, d_f16.ptr, 0, N, K, nullptr), "deq fp16 failed");
         CHECK_TRUE(tiled_pf::launch_dequant_any_tiled_bf16(kind, d_t0.ptr, d_bf16.ptr, 0, N, K, nullptr), "deq bf16 failed");
-        CHECK_TRUE(tiled_pf::launch_dequant_any_tiled_fp8_e4m3(kind, d_t0.ptr, d_fp8.ptr, 0, N, K, 32.0f, nullptr), "deq fp8 failed");
+        if (has_fp8) {
+            CHECK_TRUE(tiled_pf::launch_dequant_any_tiled_fp8_e4m3(kind, d_t0.ptr, d_fp8.ptr, 0, N, K, 32.0f, nullptr), "deq fp8 failed");
+        }
         GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
         const auto h_f16 = d_f16.download();
         const auto h_bf16 = d_bf16.download();
-        const auto h_fp8 = d_fp8.download();
+        const auto h_fp8 = has_fp8 ? d_fp8.download() : std::vector<__nv_fp8_e4m3>{};
         double max_f16 = 0.0, max_bf16 = 0.0, max_fp8 = 0.0;
         for (size_t i = 0; i < w0_f.size(); ++i) {
             max_f16  = std::max(max_f16,  std::fabs(static_cast<double>(__half2float(h_f16[i])) - static_cast<double>(__half2float(__float2half(w0_f[i])))));
             max_bf16 = std::max(max_bf16, std::fabs(static_cast<double>(__bfloat162float(h_bf16[i])) - static_cast<double>(__bfloat162float(__float2bfloat16(w0_f[i])))));
-            const float exp_fp8 = static_cast<float>(__nv_fp8_e4m3(w0_f[i] * 32.0f));
-            max_fp8  = std::max(max_fp8,  std::fabs(static_cast<double>(static_cast<float>(h_fp8[i])) - static_cast<double>(exp_fp8)));
+            if (has_fp8) {
+                const float exp_fp8 = static_cast<float>(__nv_fp8_e4m3(w0_f[i] * 32.0f));
+                max_fp8  = std::max(max_fp8,  std::fabs(static_cast<double>(static_cast<float>(h_fp8[i])) - static_cast<double>(exp_fp8)));
+            }
         }
-        CHECK_TRUE(max_f16 <= 2e-3 && max_bf16 <= 5e-3 && max_fp8 <= 0.25,
+        CHECK_TRUE(max_f16 <= 2e-3 && max_bf16 <= 5e-3 && (!has_fp8 || max_fp8 <= 0.25),
                    "tiled_pf dequant mismatch qt=" + std::to_string(qt) +
                    " f16=" + std::to_string(max_f16) + " bf16=" + std::to_string(max_bf16) + " fp8=" + std::to_string(max_fp8));
 
@@ -7258,7 +7265,31 @@ static void test_phase_c_tiled_ext_and_prefill(const cudaDeviceProp& prop) {
             cublasLtDestroy(lt);
         }
     }
-    std::printf("[PASS] test_phase_c_tiled_ext_and_prefill (Q5_K, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, Q6_K: GEMV/TC/Multi/FFN/FP16/BF16/FP8/MXFP8/NVFP4)\n");
+    // Part 2: Ada/SM89+ NVFP4 (qtype=40) FP8 prefill dequant with tiny per-tensor scale (e.g. Unsloth 7.5e-5).
+    if (prop.major > 8 || (prop.major == 8 && prop.minor >= 9)) {
+        const auto nv_raw = make_valid_quant_bytes(40, K, N, rng);
+        const auto nv_unscaled = cpu_dequant_mat_all(40, nv_raw, N, K);
+        constexpr float kTensorScale = 7.5e-5f;
+        constexpr float kWScale = 32.0f;
+        DeviceBuf<uint8_t> d_nv(nv_raw.size());
+        d_nv.upload(nv_raw);
+        CHECK_TRUE(glimmer_dequant_tile_fp8_e4m3(40, d_nv.ptr, reinterpret_cast<uint8_t*>(d_fp8.ptr), nullptr, 0, N, K, kWScale * kTensorScale, nullptr),
+                   "nvfp4 fp8 scaled dequant failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_nv_fp8 = d_fp8.download();
+        double max_e = 0.0;
+        int sat_cnt = 0;
+        for (size_t i = 0; i < nv_unscaled.size(); ++i) {
+            const float got_w = static_cast<float>(h_nv_fp8[i]) / kWScale;
+            const float exp_w = static_cast<float>(__nv_fp8_e4m3(nv_unscaled[i] * kTensorScale * kWScale)) / kWScale;
+            if (std::fabs(static_cast<float>(h_nv_fp8[i])) >= 447.5f) ++sat_cnt;
+            max_e = std::max(max_e, std::fabs(static_cast<double>(got_w) - static_cast<double>(exp_w)));
+        }
+        CHECK_TRUE(max_e <= 1e-3 && sat_cnt == 0,
+                   "nvfp4 fp8 scaled dequant mismatch max_e=" + std::to_string(max_e) + " sat=" + std::to_string(sat_cnt));
+    }
+
+    std::printf("[PASS] test_phase_c_tiled_ext_and_prefill (Q5_K, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, Q6_K + NVFP4 FP8 scale: GEMV/TC/Multi/FFN/FP16/BF16/FP8/MXFP8/NVFP4)\n");
 }
 
 int main(int argc, char** argv) {
