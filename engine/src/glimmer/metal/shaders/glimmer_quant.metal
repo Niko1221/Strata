@@ -623,6 +623,29 @@ static inline void decode_8_qt_core(int qt, device const uchar* row, uint g8, fl
         }
         return;
     }
+    if (qt == 55) { // RP_Q3K (256 vals, 112 B — lossless Q3_K with whole 3-bit codes and one 16-byte header)
+        const uint b = g8 >> 5;
+        const uint rem = g8 & 31u;
+        const uint ib = rem >> 2;
+        const uint l = rem & 3u;
+        device const uchar* blk = row + b * 112u;
+        const uint4 h = *(device const uint4*)(blk + 96u);
+        const uint sc = (h[ib >> 1] >> (12u * (ib & 1u) + ((l >= 2u) ? 6u : 0u))) & 63u;
+        const float d = float(as_type<half>(ushort((h.x >> 24) | ((h.y >> 16) & 0xFF00u))));
+        const float dl = d * float(int(sc) - 32);
+        device const uint* up = (device const uint*)(blk + ib * 12u); // codes as in RP_Q3, see rp_pack_q3
+        uint c0 = up[min(l, 2u)], c1 = c0 >> 3;
+        if (l == 3u) {
+            const uint u0 = up[0], u1 = up[1];
+            c1 = ((c0 >> 6) & 0x03030303u) | ((u1 >> 5) & 0x04040404u);
+            c0 = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+        }
+        for (uint j = 0; j < 4u; ++j) {
+            out[j] = dl * float(int((c0 >> (8u * j)) & 7u) - 4);
+            out[4u + j] = dl * float(int((c1 >> (8u * j)) & 7u) - 4);
+        }
+        return;
+    }
     if (qt == 52) { // RP_Q4_IQ3S (256 vals, 136 B — 100% lossless zero-LUT IQ3_S)
         const uint b = g8 >> 5;
         const uint rem = g8 & 31u;
@@ -870,6 +893,229 @@ kernel void k_gemv_swiglu_pair(
             Y[ulong(t) * ulong(a.y_stride) + row] = (gv / (1.0f + exp(-gv))) * uv;
         }
     }
+}
+
+// ---- Kernel 2b: Field-Denormal GEMV + Fused SwiGLU (T=1; RP_Q3/Q3K/Q4*, Q2_K, Q4_K, IQ4_XS; GLIMMER_METAL_FD=1) ----
+// A code masked in place inside the low 10 bits of a 16-bit word and read as a half is the half denormal
+// code * 2^(pos - 24). Half -> float is lossless, so the code feeds a float fma directly: one AND + one fma per
+// weight and no int -> float conversion. The factor 2^(24 - pos) goes into the block scale.
+// Each lane owns a whole 32-weight sub-block: it reads the codes in one load and the superblock's scales in another
+// (Q2_K and Q4_K keep their stored layout and need one or two loads more). All rows of a simdgroup share X.
+// In these kernels NTOK_FC is the number of rows per simdgroup (n_out must be a multiple of it).
+constant float P24 = 16777216.0f, P23 = 8388608.0f, P21 = 2097152.0f, P20 = 1048576.0f, P18 = 262144.0f, P17 = 131072.0f;
+
+static inline float fd_val(ushort b) { return float(as_type<half>(b)); }
+static inline float fd_val(uint b) { return float(as_type<half>(ushort(b))); }
+static inline float fd_lo_half(uint v) { return float(as_type<half2>(v).x); }
+
+// The four bytes of a word, each in the low byte of a ushort (the upper byte holds its neighbour: mask before use).
+static inline ushort4 fd_bytes(uint w) { return ushort4(as_type<ushort2>(w), as_type<ushort2>(w >> 8)).xzyw; }
+
+static inline uint fd_sb_bytes(int qt) { // bytes per 256 weights
+    return qt == 10 ? 84u : (qt == 12 ? 144u : (qt == 51 ? 108u : (qt == 55 ? 112u : 136u)));
+}
+
+// 4-bit code (denormal in units of 1/u) -> kvalues_iq4nl[code], exactly: a quartic that stays within 0.44 of the
+// table, rounded to the nearest integer by the 1.5 * 2^23 trick (fast math could fold that away).
+static inline float fd_iq4(float q, float u) {
+#pragma METAL fp math_mode(safe)
+    float p = fma(q, 1.448018460e-03f * (u * u * u * u), 3.627324960e-02f * (u * u * u));
+    p = fma(p, q, -1.438563752e+00f * (u * u));
+    p = fma(p, q, 2.450059934e+01f * u);
+    return fma(p, q, 12582912.0f - 127.0f) - 12582912.0f;
+}
+
+// Dot product of sub-block `ib` (32 weights) of superblock `blk` with x; sxl / sxh = sums of x[0..15] / x[16..31].
+static inline float fd_dot32(int qt, device const uchar* blk, uint ib, thread const float4* x, float sxl, float sxh) {
+    if (qt == 52 || qt == 53 || qt == 23) { // 16 bytes of nibbles: low = weights 0-15, high = weights 16-31
+        const uint2 h = *(device const uint2*)(blk + (qt == 23 ? 0u : 128u));
+        uint4 w = *(device const packed_uint4*)(blk + ib * 16u + (qt == 23 ? 8u : 0u));
+        if (qt == 53) { // sign | index -> offset binary q = 0..15, eight nibbles at a time
+            const uint4 s = w & 0x88888888u;
+            w = w ^ 0x88888888u ^ (s - (s >> 3));
+        }
+        float lo = 0.0f, hi = 0.0f;
+        for (uint i = 0; i < 4u; ++i) {
+            const ushort4 v = fd_bytes(w[i]);
+            for (uint c = 0; c < 4u; ++c) {
+                float ql = fd_val(ushort(v[c] & 0x000F)), qh = fd_val(ushort(v[c] & 0x00F0));
+                if (qt == 23) {
+                    ql = fd_iq4(ql, P24);
+                    qh = fd_iq4(qh, P20);
+                }
+                if (qt == 53) { // -31, -26, -22, .. 22, 26, 31 = 5q - 31 - 13 * saturate((q - 1) / 13)
+                    ql = fma(saturate(fma(ql, P24 / 13.0f, -1.0f / 13.0f)), -13.0f / (5.0f * P24), ql);
+                    qh = fma(saturate(fma(qh, P20 / 13.0f, -1.0f / 13.0f)), -13.0f / (5.0f * P20), qh);
+                }
+                lo = fma(ql, x[i][c], lo);
+                hi = fma(qh, x[4u + i][c], hi);
+            }
+        }
+        if (qt == 23) {
+            const float ls = fd_val(((h.y >> (4u * ib)) & 0x0Fu) | ((h.x >> (12u + 2u * ib)) & 0x30u));
+            return fd_lo_half(h.x) * fma(ls, P24, -32.0f) * (lo + hi);
+        }
+        const float sc = fd_val((h.x >> (4u * ib)) & 0x0Fu), d = fd_lo_half(h.y), sx = sxl + sxh;
+        if (qt == 52) return d * fma(sc, 2.0f * P24, 1.0f) * fma(lo, 2.0f * P24, fma(hi, 2.0f * P20, -15.0f * sx));
+        return d * fma(sc, P24, 0.5f) * fma(lo, 5.0f * P24, fma(hi, 5.0f * P20, -31.0f * sx));
+    }
+    if (qt == 51 || qt == 55) { // 12 bytes of 3-bit codes, see rp_pack_q3
+        uint3 u = *(device const packed_uint3*)(blk + ib * 12u);
+        if (qt == 51) { // sign | index -> q = 1..6 for -43, -25, -8, 8, 25, 43: flip the index bits of negative codes
+            const uint3 s = u & 0x24242424u;                           // signs of weights 0-23
+            const uint s6 = u.y & 0x40404040u, s7 = u.y & 0x80808080u; // signs of weights 24-27 and 28-31
+            u = u ^ 0x24242424u ^ (s - (s >> 2)) ^ uint3(s6 | (s6 << 1), 0xC0C0C0C0u, s7 | (s7 >> 1));
+        }
+        const uint4 h = (qt == 51) ? uint4(*(device const packed_uint3*)(blk + 96u), 0u) : *(device const uint4*)(blk + 96u);
+        const ushort4 v0 = fd_bytes(u.x), v1 = fd_bytes(u.y), v2 = fd_bytes(u.z);
+        float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f, c1 = 0.0f;
+        for (uint c = 0; c < 4u; ++c) {
+            float p0 = fd_val(ushort(v0[c] & 0x07)), r0 = fd_val(ushort(v0[c] & 0x38));
+            float p1 = fd_val(ushort(v1[c] & 0x07)), r1 = fd_val(ushort(v1[c] & 0x38));
+            float p2 = fd_val(ushort(v2[c] & 0x07)), r2 = fd_val(ushort(v2[c] & 0x38));
+            float s0 = fma(fd_val(ushort(v1[c] & 0x40)), 4.0f, fd_val(ushort(v0[c] & 0xC0)));
+            float s1 = fma(fd_val(ushort(v1[c] & 0x80)), 2.0f, fd_val(ushort(v2[c] & 0xC0)));
+            if (qt == 51) { // value = 18q - 61 - 4 * saturate((q - 2.5) / 2)
+                constexpr float ka = -4.0f / 18.0f / 16777216.0f, kb = -4.0f / 18.0f / 2097152.0f, kc = -4.0f / 18.0f / 262144.0f;
+                p0 = fma(saturate(fma(p0, P23, -1.25f)), ka, p0);
+                r0 = fma(saturate(fma(r0, P20, -1.25f)), kb, r0);
+                p1 = fma(saturate(fma(p1, P23, -1.25f)), ka, p1);
+                r1 = fma(saturate(fma(r1, P20, -1.25f)), kb, r1);
+                p2 = fma(saturate(fma(p2, P23, -1.25f)), ka, p2);
+                r2 = fma(saturate(fma(r2, P20, -1.25f)), kb, r2);
+                s0 = fma(saturate(fma(s0, P17, -1.25f)), kc, s0);
+                s1 = fma(saturate(fma(s1, P17, -1.25f)), kc, s1);
+            }
+            a0 = fma(p0, x[0][c], a0); b0 = fma(r0, x[1][c], b0);
+            a0 = fma(p1, x[2][c], a0); b0 = fma(r1, x[3][c], b0);
+            a1 = fma(p2, x[4][c], a1); b1 = fma(r2, x[5][c], b1);
+            c1 = fma(s0, x[6][c], c1); c1 = fma(s1, x[7][c], c1);
+        }
+        const float q0 = fma(a0, P24, b0 * P21), q1 = fma(a1, P24, fma(b1, P21, c1 * P18));
+        if (qt == 51) {
+            const uint sb = ((ib < 4u) ? h.x : h.y) >> (8u * (ib & 3u));
+            return fd_lo_half(h.z) * (fma(fd_val(sb & 0x0Fu), 0.25f * P24, 0.125f) * fma(q0, 18.0f, -61.0f * sxl) +
+                                      fma(fd_val(sb & 0xF0u), 0.25f * P20, 0.125f) * fma(q1, 18.0f, -61.0f * sxh));
+        }
+        const uint hw = (ib < 4u) ? ((ib < 2u) ? h.x : h.y) : ((ib < 6u) ? h.z : h.w);
+        const uint sc = hw >> (12u * (ib & 1u));
+        const float d = fd_val((h.x >> 24) | ((h.y >> 16) & 0xFF00u));
+        return d * (fma(fd_val(sc & 0x3Fu), P24, -32.0f) * fma(-4.0f, sxl, q0) +
+                    fma(fd_val((sc >> 6) & 0x3Fu), P24, -32.0f) * fma(-4.0f, sxh, q1));
+    }
+    if (qt == 10 || qt == 12) { // Q2_K / Q4_K: 32 bytes, this sub-block's 2-bit plane / nibble in each
+        const uint sh = (ib & 3u) * 2u;
+        device const packed_uint4* qp = (device const packed_uint4*)(blk + 16u + (qt == 10 ? (ib >> 2) : (ib >> 1)) * 32u);
+        const uint4 q0 = qp[0], q1 = qp[1];
+        const ushort m = (qt == 12) ? ((ib & 1u) ? ushort(0xF0) : ushort(0x0F)) : ushort(3u << sh);
+        const float k = (qt == 12) ? ((ib & 1u) ? P20 : P24) : as_type<float>((151u - sh) << 23); // 2^(24 - sh)
+        float lo = 0.0f, hi = 0.0f;
+        for (uint i = 0; i < 4u; ++i) {
+            const ushort4 a = fd_bytes(q0[i]), b = fd_bytes(q1[i]);
+            for (uint c = 0; c < 4u; ++c) {
+                lo = fma(fd_val(ushort(a[c] & m)), x[i][c], lo);
+                hi = fma(fd_val(ushort(b[c] & m)), x[4u + i][c], hi);
+            }
+        }
+        if (qt == 10) {
+            const ushort s0 = *(device const ushort*)(blk + ib * 2u), s1 = s0 >> 8; // scale | min << 4, per 16 weights
+            const float2 d = float2(as_type<half2>(*(device const uint*)(blk + 80u)));
+            return d.x * k * P24 * (fd_val(ushort(s0 & 0x0F)) * lo + fd_val(ushort(s1 & 0x0F)) * hi) -
+                   d.y * P20 * (fd_val(ushort(s0 & 0xF0)) * sxl + fd_val(ushort(s1 & 0xF0)) * sxh);
+        }
+        const uint4 h = *(device const packed_uint4*)blk;
+        const uint3 y = h.yzw >> (8u * (ib & 3u));
+        const uint sc = (ib < 4u) ? (y.x & 0x3Fu) : ((y.z & 0x0Fu) | ((y.x >> 2) & 0x30u));
+        const uint mn = (ib < 4u) ? (y.y & 0x3Fu) : (((y.z >> 4) & 0x0Fu) | ((y.y >> 2) & 0x30u));
+        const float2 d = float2(as_type<half2>(h.x));
+        return d.x * fd_val(sc) * P24 * k * (lo + hi) - d.y * fd_val(mn) * P24 * (sxl + sxh);
+    }
+    return 0.0f;
+}
+
+static inline void fd_load_x(device const float* xp, thread float4* x, thread float& sxl, thread float& sxh) {
+    device const float4* p = (device const float4*)xp;
+    for (uint i = 0; i < 8u; ++i) x[i] = p[i];
+    const float4 l = x[0] + x[1] + x[2] + x[3], h = x[4] + x[5] + x[6] + x[7];
+    sxl = l.x + l.y + l.z + l.w;
+    sxh = h.x + h.y + h.z + h.w;
+}
+
+kernel void k_gemv_fd(
+    device const uchar* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatArgs& a [[buffer(3)]],
+    uint tg_x [[threadgroup_position_in_grid]],
+    ushort n_sg [[simdgroups_per_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+
+    const uint row0 = (tg_x * uint(n_sg) + uint(sg)) * uint(NTOK_FC);
+    if (row0 >= a.n_out) return;
+
+    device const uchar* rp = W + ulong(row0) * ulong(a.row_bytes);
+    const uint ib = uint(lane) & 7u, n_sub = a.n_in >> 5, sb_b = fd_sb_bytes(QT);
+    uint off = (uint(lane) >> 3) * sb_b;
+
+    float acc[8];
+    for (int r = 0; r < NTOK_FC; ++r) acc[r] = 0.0f;
+    for (uint s = uint(lane); s < n_sub; s += 32u, off += 4u * sb_b) {
+        float4 x[8];
+        float sxl, sxh;
+        fd_load_x(X + s * 32u, x, sxl, sxh);
+        for (int r = 0; r < NTOK_FC; ++r) acc[r] += fd_dot32(QT, rp + uint(r) * a.row_bytes + off, ib, x, sxl, sxh);
+    }
+    for (int r = 0; r < NTOK_FC; ++r) {
+        const float v = simd_sum(acc[r]);
+        if (lane == 0) Y[row0 + uint(r)] = v;
+    }
+}
+
+kernel void k_gemv_swiglu_fd(
+    device const uchar* Wg [[buffer(0)]],
+    device const uchar* Wu [[buffer(1)]],
+    device const float* X [[buffer(2)]],
+    device float* Y [[buffer(3)]],
+    constant SwigluMatArgs& a [[buffer(4)]],
+    uint tg_x [[threadgroup_position_in_grid]],
+    ushort n_sg [[simdgroups_per_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+
+    const uint row0 = (tg_x * uint(n_sg) + uint(sg)) * uint(NTOK_FC);
+    if (row0 >= a.n_out) return;
+
+    device const uchar* rg = Wg + ulong(row0) * ulong(a.rb_gate);
+    device const uchar* ru = Wu + ulong(row0) * ulong(a.rb_up);
+    const uint ib = uint(lane) & 7u, n_sub = a.n_in >> 5, sb_g = fd_sb_bytes(QT), sb_u = fd_sb_bytes(QT2);
+    uint og = (uint(lane) >> 3) * sb_g, ou = (uint(lane) >> 3) * sb_u;
+
+    float ag[4], au[4];
+    for (int r = 0; r < NTOK_FC; ++r) {
+        ag[r] = 0.0f;
+        au[r] = 0.0f;
+    }
+    for (uint s = uint(lane); s < n_sub; s += 32u, og += 4u * sb_g, ou += 4u * sb_u) {
+        float4 x[8];
+        float sxl, sxh;
+        fd_load_x(X + s * 32u, x, sxl, sxh);
+        for (int r = 0; r < NTOK_FC; ++r) ag[r] += fd_dot32(QT, rg + uint(r) * a.rb_gate + og, ib, x, sxl, sxh);
+        for (int r = 0; r < NTOK_FC; ++r) au[r] += fd_dot32(QT2, ru + uint(r) * a.rb_up + ou, ib, x, sxl, sxh);
+    }
+    for (int r = 0; r < NTOK_FC; ++r) {
+        const float gv = simd_sum(ag[r]);
+        const float uv = simd_sum(au[r]);
+        if (lane == 0) Y[row0 + uint(r)] = (gv / (1.0f + exp(-gv))) * uv;
+    }
+}
+
+// Load-time probe for the two properties these kernels rely on: out[i] = i for i < 1024 (half denormals are not
+// flushed, as a factor or as an addend) and kvalues_iq4nl[i & 15] from there on (fd_iq4 really rounds). bits[i] = i.
+kernel void k_fd_probe(device const ushort* bits [[buffer(0)]], device float* out [[buffer(1)]],
+                       uint i [[thread_position_in_grid]]) {
+    const ushort b = bits[i];
+    out[i] = (i < 1024u) ? fma(fd_val(b), P24 - 1.0f, fd_lo_half(uint(b))) : fd_iq4(fd_val(ushort(b & 0x0F)), P24);
 }
 
 // ---- Kernel 3: FP32 -> Zero-Padded FP16 Activation Converter (for k_mm_sg & MPS) ----
@@ -1653,6 +1899,24 @@ static inline uchar rp_iq2_encode_m(uchar mag, bool neg) {
     return uchar(m | (neg ? 4u : 0u));
 }
 
+// 32 3-bit codes -> 12 bytes. Byte j of word i = 0..2 holds weights 8i+j (bits 0-2) and 8i+4+j (bits 3-5); weights
+// 24+j and 28+j have their low two bits in bits 6-7 of words 0 and 2 and their high bits in bits 6 and 7 of word 1.
+static inline void rp_pack_q3(thread const uchar* c, device uint* out) {
+    uint u0 = 0u, u1 = 0u, u2 = 0u;
+    for (uint j = 0; j < 4u; ++j) {
+        const uint b0 = uint(c[0u + j]) | (uint(c[4u + j]) << 3) | ((uint(c[24u + j]) & 3u) << 6);
+        const uint b1 = uint(c[8u + j]) | (uint(c[12u + j]) << 3) |
+                        (((uint(c[24u + j]) >> 2) & 1u) << 6) | (((uint(c[28u + j]) >> 2) & 1u) << 7);
+        const uint b2 = uint(c[16u + j]) | (uint(c[20u + j]) << 3) | ((uint(c[28u + j]) & 3u) << 6);
+        u0 |= (b0 << (8u * j));
+        u1 |= (b1 << (8u * j));
+        u2 |= (b2 << (8u * j));
+    }
+    out[0] = u0;
+    out[1] = u1;
+    out[2] = u2;
+}
+
 kernel void k_repack_iq_to_rp(
     device const uchar* src [[buffer(0)]],
     device uchar* dst [[buffer(1)]],
@@ -1767,23 +2031,32 @@ kernel void k_repack_iq_to_rp(
                         c[l * 8u + j] = rp_iq2_encode_m(uchar((gv >> (8u * j)) & 0xFFu), (sgn & (1u << j)) != 0u);
                 }
             }
-            uint u0 = 0u, u1 = 0u, u2 = 0u;
-            for (uint j = 0; j < 4u; ++j) {
-                const uint b0 = uint(c[0u + j]) | (uint(c[4u + j]) << 3) | ((uint(c[24u + j]) & 3u) << 6);
-                const uint b1 = uint(c[8u + j]) | (uint(c[12u + j]) << 3) |
-                                (((uint(c[24u + j]) >> 2) & 1u) << 6) | (((uint(c[28u + j]) >> 2) & 1u) << 7);
-                const uint b2 = uint(c[16u + j]) | (uint(c[20u + j]) << 3) | ((uint(c[28u + j]) & 3u) << 6);
-                u0 |= (b0 << (8u * j));
-                u1 |= (b1 << (8u * j));
-                u2 |= (b2 << (8u * j));
-            }
-            *(device uint*)(out + ib * 12u + 0u) = u0;
-            *(device uint*)(out + ib * 12u + 4u) = u1;
-            *(device uint*)(out + ib * 12u + 8u) = u2;
+            rp_pack_q3(c, (device uint*)(out + ib * 12u));
             out[96u + ib] = scb;
         }
         *(device ushort*)(out + 104u) = d_u16;
         *(device ushort*)(out + 106u) = 0u;
+        return;
+    }
+    if (QT == 11) { // Q3_K (110 B) -> RP_Q3K (112 B): header word ib / 2 = 6-bit scales (two per sub-block); d in the top bytes of words 0 and 1
+        device const uchar* p = src + ulong(sb) * 110u;
+        device uchar* out = dst + ulong(sb) * 112u;
+        const uint d_u16 = rd_u16_2b(p + 108u);
+        uint4 h = uint4((d_u16 & 0xFFu) << 24, (d_u16 >> 8) << 24, 0u, 0u);
+        for (uint is = 0; is < 16u; ++is) {
+            const uint lo = (is < 8u) ? (uint(p[96u + is]) & 0x0Fu) : (uint(p[88u + is]) >> 4);
+            const uint hi = (uint(p[104u + (is & 3u)]) >> (2u * (is >> 2))) & 3u;
+            h[is >> 2] |= (lo | (hi << 4)) << (6u * (is & 3u));
+        }
+        for (uint ib = 0; ib < 8u; ++ib) {
+            uchar c[32];
+            for (uint i = 0; i < 32u; ++i) {
+                const uint lo = (uint(p[32u + (ib >> 2) * 32u + i]) >> (2u * (ib & 3u))) & 3u;
+                c[i] = uchar(lo | (((uint(p[i]) >> ib) & 1u) << 2));
+            }
+            rp_pack_q3(c, (device uint*)(out + ib * 12u));
+        }
+        *(device uint4*)(out + 96u) = h;
         return;
     }
     if (QT == 21) { // IQ3_S (110 B) -> RP_Q4_IQ3S (136 B)
