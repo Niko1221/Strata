@@ -656,11 +656,15 @@ def _make_room(svc, gen: ImageGen, policy: str, need: int):
     if policy == "shrink":
         try:
             out = eng.vram(need)
-            gen._say(f"image job: the engine's expert cache gave VRAM back ({out.get('vram_free_mib')} MiB free)")
-            return "shrunk"
-        except Exception as e:                       # noqa: BLE001 - the job still runs, with what is free
-            gen._say(f"image job: the engine could not give VRAM back ({e}); the job runs with what is free")
-            return None
+            free = out.get("vram_free_mib")
+            gen._say(f"image job: the engine's expert cache gave VRAM back ({free} MiB free)")
+            if free is None or free >= need:
+                return "shrunk"
+            # a job started short of VRAM hung a 3090 under WDDM (TDR, then a dead card): unload instead
+            gen._say(f"image job: {free} MiB free is less than the {need} MiB the job needs; unloading the model")
+        except Exception as e:                       # noqa: BLE001 - unloading still frees the GPU
+            gen._say(f"image job: the engine could not give VRAM back ({e}); unloading the model")
+        policy = "unload"
     if policy == "unload":
         saved = None
         if hasattr(eng, "session_file") and not getattr(eng, "batch", 0):
@@ -693,7 +697,7 @@ def _give_back(svc, gen: ImageGen, policy: str, restore) -> None:
             eng.vram(svc.vram_reserve)               # the reserve asked for last (None: the start's)
         except Exception as e:                       # noqa: BLE001
             gen._say(f"image job: the expert cache did not grow back ({e}); POST /v1/vram can retry")
-    elif policy == "unload" and restore:
+    elif restore:                                # "unload", or a shrink that fell back to it
         if restore != "unloaded":
             svc.restore_after_load = restore         # Service.ensure_loaded restores it after the next start
         if gen.reload == "eager":

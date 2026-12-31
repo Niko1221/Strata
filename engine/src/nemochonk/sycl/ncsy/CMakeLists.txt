@@ -38,6 +38,22 @@ else()
   endif()
 endif()
 
+# Host-only Pixtral CPU vision encoder (the ncx CPU path, shared sources, no CUDA):
+# AVX2/FMA runtime-dispatched, weights RAM-resident. Used by --vision PACK --vision-mode cpu.
+add_library(ncsy_vision_cpu STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../ncx/ncx_vision_cpu.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../ncx/ncx_vision_img.cpp)
+target_include_directories(ncsy_vision_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../ncx ${_ncroot}/third_party/stb)
+target_link_libraries(ncsy_vision_cpu PRIVATE Threads::Threads)
+if(WIN32)
+  target_compile_definitions(ncsy_vision_cpu PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(ncsy_vision_cpu PRIVATE /O2 /arch:AVX2)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
+  target_compile_options(ncsy_vision_cpu PRIVATE -O3 -mavx2 -mfma)
+else()
+  target_compile_options(ncsy_vision_cpu PRIVATE -O3)
+endif()
+
 set(_srcs ncsy_main.cpp ncsy_engine.cpp ncsy_moe.cpp ncsy_mtp.cpp ncsy_serve.cpp ncsy_iq_esimd.cpp
   ncsy_xe2_iqx.cpp ncsy_xe2_router.cpp xe2/xe2_norm3.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../../ncx/ncx_pack.cpp)
@@ -48,7 +64,7 @@ if(NCSY_WITH_PACK_KERNELS)
 endif()
 add_executable(ncsy ${_srcs})
 set_target_properties(ncsy PROPERTIES OUTPUT_NAME strata-nemochonk)
-target_link_libraries(ncsy PRIVATE ncsy_zstd ncsy_cpu_moe Threads::Threads)
+target_link_libraries(ncsy PRIVATE ncsy_zstd ncsy_cpu_moe ncsy_vision_cpu Threads::Threads)
 target_include_directories(ncsy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/xe2 ${_ncroot}/include/strata/sycl_compat ${_ncroot}/include ${_ncroot}/src/nemochonk)
 target_compile_definitions(ncsy PRIVATE STRATA_USE_SYCL=1 NCSY_VERSION="${NCSY_VERSION}")
 if(WIN32)

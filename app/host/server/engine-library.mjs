@@ -303,15 +303,16 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
         if (group && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
         if (!offers.some(offer => offer.family === family && offer.identity === identity)) return fail('Check for engine updates again.');
         if (list.busy || !idle(native.state())) return fail('Unload models and wait for active work to finish first.');
-        return reply({ job: await native.operation('update-engine', { stageEngine: identity }) });
+        return reply({ job: await native.operation('update-engine', { stageEngine: identity, ...(family && family !== 'qwen' ? { family } : {}) }) });
       }
-      // Control without policy_version (e.g. schema_version: 1): still installs offered engines via `strata update --want-engine`.
+      // Control without policy_version (e.g. schema_version: 1): still installs offered engines via `strata update`.
       if (group && revision && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
       if (hasIdentity && offers.length > 0 && !offers.some(offer => offer.family === family && offer.identity === identity)) {
         return fail('Check for engine updates again.');
       }
       if (list.busy || !idle(native.state())) return fail('Unload models and wait for active work to finish first.');
-      return reply({ job: await native.operation('update-engine', { wantEngine: true, family: family || 'qwen', ...(hasIdentity ? { expectedIdentity: identity } : {}) }) });
+      const targetFamily = family || 'qwen';
+      return reply({ job: await native.operation('update-engine', { wantEngine: targetFamily === 'qwen', family: targetFamily, ...(hasIdentity ? { expectedIdentity: identity } : {}) }) });
     }
     if (!['use', 'remove', 'compare'].includes(action) || !/^[a-f0-9]{64}$/.test(identity)) return fail('Choose an engine from the list.', 400);
     const response = await inventory();

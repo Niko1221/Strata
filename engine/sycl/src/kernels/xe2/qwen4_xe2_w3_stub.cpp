@@ -86,4 +86,24 @@ bool qwen4_xe2_w4_head_ready(int, const void*, int, int, int, void*) noexcept { 
 bool qwen4_xe2_w4_try_head_argmax(const float*, int, int32_t*, void*) noexcept { return false; }
 bool qwen4_xe2_w4_try_head_logits(const float*, int, float*, void*) noexcept { return false; }
 
+bool qwen4_xe2_w4_moep_enabled(void*) noexcept { return false; }
+bool qwen4_xe2_w4_moep_pair_supported(int, int) noexcept { return false; }
+bool qwen4_xe2_w4_try_prompt_moe(int, int, const uint8_t* const*, size_t, size_t, int, int, int, int, int,
+                                 const float*, const float*, const float*, const float*, float*, void*) noexcept {
+    return false;
+}
+
+bool qwen4_xe2_w4_stream_enabled(void*) noexcept { return false; }
+bool qwen4_xe2_w4_prewarm_stream(int, int, int, int, int, int, const Qwen4W3MoeLayerDesc*, const int32_t*,
+                                 const uint8_t*, const uint64_t*, int64_t, const uint8_t* const*, void*) noexcept {
+    return false;
+}
+void qwen4_xe2_w4_stream_refresh_slots(const int32_t*, const uint8_t*, const uint64_t*, int64_t, void*, bool) noexcept {}
+bool qwen4_xe2_w4_stream_ready(void*) noexcept { return false; }
+bool qwen4_xe2_w4_try_stream_moe_layer(int, int, int, int, int, int, int, int, const float*, const float*,
+                                       const float*, const float*, float*, void*, void*) noexcept {
+    return false;
+}
+void qwen4_xe2_w4_stream_note_step(int, void*) noexcept {}
+
 }  // namespace strata::kernels

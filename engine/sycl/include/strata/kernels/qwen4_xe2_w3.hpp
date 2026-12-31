@@ -172,6 +172,31 @@ bool qwen4_xe2_w4_head_ready(int quant_type, const void* dev_weights, int V, int
 bool qwen4_xe2_w4_try_head_argmax(const float* x_f32, int M, int32_t* out_ids, void* stream) noexcept;
 bool qwen4_xe2_w4_try_head_logits(const float* x_f32, int M, float* logits_out, void* stream) noexcept;
 
+// --- Wave-4 Single-Launch Prompt MoE (`xe2_prompt_moe_gemm`, GRF128, 0 B spills) ---
+bool qwen4_xe2_w4_moep_enabled(void* stream) noexcept;
+bool qwen4_xe2_w4_moep_pair_supported(int gu_type, int d_type) noexcept;
+bool qwen4_xe2_w4_try_prompt_moe(int gu_type, int d_type, const uint8_t* const* expert_blobs,
+                                 size_t up_off, size_t down_off, int n_expert, int top_k,
+                                 int n_embd, int n_ff, int T, const float* router_logits,
+                                 const float* mixed_x, const float* shared_out,
+                                 const float* shared_gate, float* out_bo, void* stream) noexcept;
+
+// --- Wave-4 Zero-Stall Partial-VRAM Expert Stream (`xe2_expert_stream`, GRF128, 0 B spills) ---
+bool qwen4_xe2_w4_stream_enabled(void* stream) noexcept;
+bool qwen4_xe2_w4_prewarm_stream(int n_layers, int n_expert, int top_k, int n_embd, int n_ff, int max_t,
+                                 const Qwen4W3MoeLayerDesc* layers, const int32_t* h_res,
+                                 const uint8_t* cache_base, const uint64_t* slot_off, int64_t blob_stride,
+                                 const uint8_t* const* host_aliases, void* stream) noexcept;
+void qwen4_xe2_w4_stream_refresh_slots(const int32_t* h_res, const uint8_t* cache_base,
+                                       const uint64_t* slot_off, int64_t blob_stride, void* stream,
+                                       bool force = false) noexcept;
+bool qwen4_xe2_w4_stream_ready(void* stream) noexcept;
+bool qwen4_xe2_w4_try_stream_moe_layer(int layer, int gu_type, int d_type, int n_tok, int n_embd, int n_ff,
+                                       int n_expert, int top_k, const float* router_logits, const float* xm,
+                                       const float* shared_out, const float* shared_gate, float* out_bo,
+                                       void* stream, void* shared_join_event = nullptr) noexcept;
+void qwen4_xe2_w4_stream_note_step(int n_tok, void* stream) noexcept;
+
 #else  // !STRATA_Q4_LITE — zero-touch inline no-ops for flash_next and all other geometries
 
 inline bool qwen4_xe2_w3_compiled() noexcept { return false; }

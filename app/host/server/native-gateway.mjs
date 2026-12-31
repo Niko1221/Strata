@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { request } from 'node:http';
 import { Readable } from 'node:stream';
 import { cancelOnAbort } from './stream-abort.mjs';
-import { looksLikeStrataModelId, sameModelName, notLoadedMessage } from './model-ids.mjs';
+import { looksLikeStrataModelId, matchesLoadedInstance, notLoadedMessage } from './model-ids.mjs';
 /** FIX-APP A4: more than one model is loaded and the request named none of them: say which names work (the same IDs /v1/models lists). The engine's own sentence stays when there is nothing to list. */
 export function unknownModelMessage(error,asked,control){
  let ids=[];try{ids=(control.state?.().instances??[]).filter(i=>i.status==='ready').map(i=>i.apiModelId).filter(Boolean);}catch{ids=[];}
@@ -28,8 +28,9 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=e
   const notFound=e.message==='Choose a loaded model ID.'||e.message.startsWith('This alias matches');
   if(body.model&&notFound&&looksLikeStrataModelId(body.model)){
    let ready=[];try{ready=(control.readyInstances?.()??control.state?.().instances?.filter(i=>i.status==='ready')??[]);}catch{ready=[];}
-   const same=ready.find(i=>[i.apiModelId,...(i.aliases??[])].some(n=>sameModelName(body.model,n)));
-   if(same){try{instance=control.resolveInstance(same.id);}catch{}}
+   const matches=ready.filter(i=>matchesLoadedInstance(body.model,i));
+   if(matches.length===1){try{instance=control.resolveInstance(matches[0].id);}catch{}}
+   if(matches.length>1){res.writeHead(400,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:`The model "${String(body.model).slice(0,80)}" matches more than one loaded model: ${matches.map(i=>i.apiModelId).filter(Boolean).join(', ')}. Use one of these names as "model".`,type:'invalid_request_error',param:'model',code:null}}));return;}
    if(!instance){res.writeHead(404,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:notLoadedMessage(body.model,ready.map(i=>i.apiModelId)),type:'invalid_request_error',param:'model',code:'model_not_found'}}));return;}
   }
   if(!instance&&body.model){try{instance=control.resolveInstance(undefined);}catch{}}

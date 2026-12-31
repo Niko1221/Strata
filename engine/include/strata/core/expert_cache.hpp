@@ -79,6 +79,12 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 /// card STRATA_VRAM_FREE=device (opt-in) takes the smaller of that and NVML's figure for the whole card: under WDDM
 /// cudaMemGetInfo does not count what other processes hold.  It can only make the figure smaller.
 size_t device_free_bytes();
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_Q4_LITE) && defined(__linux__) && defined(SYCL_LANGUAGE_VERSION)
+/// Call once at process startup before SYCL/UR initializes core-only drivers so zesInit(0) succeeds.
+void ensure_sysman_vram_init() noexcept;
+#endif
+#endif
 
 /// One piece of an expert blob that lives contiguously in a source's own memory: `n` bytes at `p`, to land `at` bytes into the blob.
 struct BlobPart { const uint8_t* p; uint64_t n; uint64_t at; };
@@ -147,6 +153,29 @@ public:
     bool vmm_chunk_shrunk(int64_t chunk) const {
         return chunk >= 0 && (size_t) chunk < vmm_shrunk_.size() && vmm_shrunk_[(size_t) chunk] != 0;
     }
+#if defined(STRATA_Q4_LITE)
+    /// True when every physical page backing `slot` is currently mapped (guards against writing into
+    /// VMM chunks unmapped for elastic K/V growth `[kvg.lo, kvg.top)` or shrunk slabs).
+    bool slot_mapped(int32_t slot) const {
+        if (slot < 0 || slot >= live_slots_) return false;
+        if (arena_mode_ == ArenaMode::BankedSlabs) {
+            const int32_t k = slot_slab_[(size_t) slot];
+            return k >= 0 && k < live_slabs_ && slabs_[(size_t) k] != nullptr;
+        }
+        if (vmm_) {
+            const uint64_t G = vmm_granularity();
+            if (G == 0) return false;
+            const uint64_t lo = slot_offset(slot), hi = slot_offset(slot + 1);
+            if (hi <= lo) return false;
+            const int64_t c0 = (int64_t) (lo / G);
+            const int64_t c1 = (int64_t) ((hi + G - 1) / G);
+            for (int64_t c = c0; c < c1; ++c) {
+                if (!vmm_->mapped(c) || vmm_chunk_shrunk(c)) return false;
+            }
+        }
+        return base_ != nullptr;
+    }
+#endif
     /// Per-slot byte offsets relative to `device_slot(0)` for GPU kernel addressing (handles non-contiguous BankedSlabs).
     const uint64_t* device_slot_offsets() const {
         if (arena_mode_ == ArenaMode::BankedSlabs) return dev_off_.empty() ? nullptr : dev_off_.data();
@@ -183,6 +212,13 @@ public:
     /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
+#ifdef STRATA_Q4_LITE
+
+    /// Publish a whole residency table after its slot copies have completed (deterministic request-scoped tier, #12179).
+    void set_residency(const std::vector<int32_t>& res) {
+        if (res.size() == residency_.size()) residency_ = res;
+    }
+#endif
 
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {

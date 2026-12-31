@@ -461,21 +461,8 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
 
     const double mtp_core_mib = static_cast<double>(E.tracked_bytes - tracked0) / 1048576.0;
 
-    // Allocate 4-slot GDP rollback buffers for all 32 GDP layers (~121 MiB)
-    std::vector<GdpRollbackDesc> desc;
-    const size_t ng = E.gdp_S.size();
-    m.gdp_S_hist.resize(ng, nullptr);
-    m.gdp_prev_hist.resize(ng, nullptr);
-    for (size_t i = 0; i < ng; ++i) {
-        m.gdp_S_hist[i] = E.dalloc<float>(static_cast<size_t>(MtpState::HIST_SLOTS) * 24 * 64 * 128);
-        m.gdp_prev_hist[i] = E.dalloc<float>(static_cast<size_t>(MtpState::HIST_SLOTS) * 3 * 16896);
-        desc.push_back(GdpRollbackDesc{E.gdp_S[i], m.gdp_S_hist[i], 24 * 64 * 128, 0});
-        desc.push_back(GdpRollbackDesc{E.gdp_prev[i], m.gdp_prev_hist[i], 3 * 16896, 0});
-    }
-    m.n_rb = static_cast<int>(desc.size());
-    m.rb_max = 24 * 64 * 128;
-    m.d_rb = E.dalloc<GdpRollbackDesc>(desc.size());
-    E.q.memcpy(m.d_rb, desc.data(), desc.size() * sizeof(GdpRollbackDesc)).wait();
+    // Allocate HIST_SLOTS GDP rollback buffers for owned GDP layers
+    if (!mtp_init_rollback(E)) return false;
 
     m.look_on = std::getenv("NCSY_NO_LOOK") == nullptr;
     m.look_htab.assign(MtpState::LOOK_MASK + 1, -1);
@@ -487,6 +474,61 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
                  mtp_core_mib, mtp_core_mib / 1024.0, mtp_tot_mib - mtp_core_mib, MtpState::HIST_SLOTS,
                  m.max_depth, m.dcut, m.look_on ? "on" : "off", m.graph_on ? "on" : "off", now_s() - t0);
     return true;
+}
+
+void mtp_refresh_rollback_slots(Engine& E) {
+    MtpState& m = E.mtp;
+    if (!m.rb_ready || m.n_rb <= 0) return;
+    const size_t ng = m.gdp_S_hist.size();
+    const size_t nslots = std::max<size_t>(1, E.slots.size());
+    if (m.d_rb_slots.size() < nslots) m.d_rb_slots.resize(nslots, nullptr);
+    std::vector<GdpRollbackDesc> desc;
+    desc.reserve(ng * 2);
+    for (size_t s = 0; s < nslots; ++s) {
+        if (m.d_rb_slots[s]) continue;
+        desc.clear();
+        const auto& gS = (!E.slots.empty()) ? E.slots[s].gdp_S : E.gdp_S;
+        const auto& gP = (!E.slots.empty()) ? E.slots[s].gdp_prev : E.gdp_prev;
+        for (size_t i = 0; i < ng; ++i) {
+            desc.push_back(GdpRollbackDesc{gS[i], m.gdp_S_hist[i], 24 * 64 * 128, 0});
+            desc.push_back(GdpRollbackDesc{gP[i], m.gdp_prev_hist[i], 3 * 16896, 0});
+        }
+        GdpRollbackDesc* p = (s == 0 && m.d_rb) ? m.d_rb : E.dalloc<GdpRollbackDesc>(desc.size());
+        E.q.memcpy(p, desc.data(), desc.size() * sizeof(GdpRollbackDesc)).wait();
+        m.d_rb_slots[s] = p;
+        if (s == 0) m.d_rb = p;
+    }
+}
+
+bool mtp_init_rollback(Engine& E) {
+    MtpState& m = E.mtp;
+    if (m.rb_ready) {
+        mtp_refresh_rollback_slots(E);
+        return true;
+    }
+    const size_t ng = E.gdp_S.size();
+    if (ng == 0) {
+        m.rb_ready = true;
+        return true;
+    }
+    try {
+        m.gdp_S_hist.resize(ng, nullptr);
+        m.gdp_prev_hist.resize(ng, nullptr);
+        for (size_t i = 0; i < ng; ++i) {
+            m.gdp_S_hist[i] = E.dalloc<float>(static_cast<size_t>(MtpState::HIST_SLOTS) * 24 * 64 * 128);
+            m.gdp_prev_hist[i] = E.dalloc<float>(static_cast<size_t>(MtpState::HIST_SLOTS) * 3 * 16896);
+        }
+        m.n_rb = static_cast<int>(ng * 2);
+        m.rb_max = 24 * 64 * 128;
+        m.rb_ready = true;
+        mtp_refresh_rollback_slots(E);
+        return true;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "[ncsy] GDP rollback alloc failed on GPU%d (%s); disabling rollback\n", E.dev_idx, ex.what());
+        m.rb_ready = false;
+        m.n_rb = 0;
+        return false;
+    }
 }
 
 static inline uint32_t look_hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
@@ -1082,15 +1124,21 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     const bool warm_ver = (m.seen[T] >= 1) && (dt_ver * 1e3 < 2.8 * c1);
     cost_measured(m, T, dt_ver * 1e3);
 
-    // 1-launch GPU rollback of all 32 GDP layers to post-token slot n_acc (skipped on 100% accept!) + rewind DSA KV position!
+    // 1-launch GPU rollback of owned GDP layers to post-token slot n_acc (skipped on 100% accept!) + rewind DSA KV position!
     if (K > 0 && n_acc < K) {
-        gdp_rollback_all(E.q, m.d_rb, m.n_rb, n_acc, m.rb_max);
-        if (peer0 && peer0->mtp.loaded && peer0->mtp.n_rb > 0) {
-            gdp_rollback_all(peer0->q, peer0->mtp.d_rb, peer0->mtp.n_rb, n_acc, peer0->mtp.rb_max);
+        if (m.rb_ready && m.n_rb > 0) {
+            gdp_rollback_all(E.q, m.rb_for_slot(E.bound_slot), m.n_rb, n_acc, m.rb_max);
+        }
+        if (peer0 && peer0->mtp.rb_ready && peer0->mtp.n_rb > 0) {
+            gdp_rollback_all(peer0->q, peer0->mtp.rb_for_slot(peer0->bound_slot), peer0->mtp.n_rb, n_acc, peer0->mtp.rb_max);
         }
     }
     E.past = pos0 + n_acc + 1;
-    if (peer0) peer0->past = pos0 + n_acc + 1;
+    if (!E.slots.empty()) E.slots[static_cast<size_t>(E.bound_slot)].past = E.past;
+    if (peer0) {
+        peer0->past = pos0 + n_acc + 1;
+        if (!peer0->slots.empty()) peer0->slots[static_cast<size_t>(peer0->bound_slot)].past = peer0->past;
+    }
 
     // Emit accepted drafts + bonus target token
     for (int j = 0; j < n_acc && !stop; ++j) {

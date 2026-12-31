@@ -421,6 +421,13 @@ def _models_chain(first: Path) -> tuple[Path, list[Path]]:
     return chain[-1].parent, chain
 
 
+def _usable_data_root(path: Path | None) -> Path | None:
+    """#11273: never infer a filesystem root (e.g. `/` from a Docker `/models/...` mount or `C:\\`) as a writable data folder."""
+    if path is None:
+        return None
+    return None if path == path.parent else path
+
+
 def data_dir_of(fp: Footprint) -> Path | None:
     """The data folder an installed model lives in: the parent of its ``packs`` folder, else the one holding ``models`` (a nest of
     ``models`` dirs counts as one, ``_models_chain``).  A ready-made pack downloaded into ``models/<owner>--<repo>/pack`` sits under
@@ -429,14 +436,22 @@ def data_dir_of(fp: Footprint) -> Path | None:
         if fp.pack.parent.name.lower() != "packs":
             for parent in fp.pack.parents:
                 if parent.name.lower() == "models":
-                    return _models_chain(parent)[0]
-        return fp.pack.parent.parent
+                    cand = _usable_data_root(_models_chain(parent)[0])
+                    if cand is not None:
+                        return cand
+        cand = _usable_data_root(fp.pack.parent.parent)
+        if cand is not None:
+            return cand
     if fp.mtp is not None and fp.mtp.name.lower() == "rt":
-        return fp.mtp.parent.parent
+        cand = _usable_data_root(fp.mtp.parent.parent)
+        if cand is not None:
+            return cand
     for w in fp.weights:
         for parent in w.parents:
             if parent.name.lower() == "models":
-                return _models_chain(parent)[0]
+                cand = _usable_data_root(_models_chain(parent)[0])
+                if cand is not None:
+                    return cand
     return None
 
 
@@ -647,12 +662,13 @@ def prepared_beside(gguf: Path, data_dirs: Iterable[str | os.PathLike[str] | Non
     for parent in folder.parents:
         if parent.name.lower() == "models":
             data, levels = _models_chain(parent)                # #3528: a nest of models dirs is one
-            out["data_dir"] = data
+            out["data_dir"] = _usable_data_root(data)
             tag = folder.name.lower() if folder not in levels else ""
-            if tag and (data / "packs" / tag).is_dir():
-                out["pack"] = data / "packs" / tag
-            if (data / "mtp" / "rt" / "experts.bin").is_file():
-                out["mtp"] = data / "mtp" / "rt"
+            if out["data_dir"] is not None:
+                if tag and (data / "packs" / tag).is_dir():
+                    out["pack"] = data / "packs" / tag
+                if (data / "mtp" / "rt" / "experts.bin").is_file():
+                    out["mtp"] = data / "mtp" / "rt"
             # the picture reader in any models level of the nest (innermost first, as before), then beside the model
             for cand in [c for level in levels for c in sorted(level.glob("mmproj*.gguf"))] + sorted(folder.glob("mmproj*.gguf")):
                 out["mmproj"] = cand

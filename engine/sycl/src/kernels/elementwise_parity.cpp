@@ -147,6 +147,34 @@ int main(int argc, char** argv) {
         // double softplus and double multiply on both sides, then one cast
         if (!(rel <= 1e-6)) { std::printf("    *** over 1e-6 ***\n"); ++bad; }
 
+#if defined(STRATA_Q4_LITE)
+        // Several tokens: the gate of token t is the one-token gate of row t (the kernel once stopped after the first token).
+        {
+            const int NT = 3;
+            dpct::queue_ptr q = &dpct::get_in_order_queue();
+            float *m_a = sycl::malloc_device<float>((size_t) n * NT, *q);
+            float *m_g = sycl::malloc_device<float>((size_t) n * NT, *q);
+            check(m_a && m_g ? 0 : 1, "ma");
+            q->memset(m_g, 0xFF, (size_t) n * 4 * NT).wait();   // NaN everywhere first: an unwritten token cannot match
+            std::vector<float> many((size_t) n * NT);
+            for (int t = 0; t < NT; ++t) for (size_t j = 0; j < (size_t) n; ++j) many[(size_t) t * n + j] = alpha[j] + 0.5f * (float) t;
+            q->memcpy(m_a, many.data(), (size_t) n * 4 * NT).wait();
+            strata::kernels::gdn_gate(m_a, d_dt, d_sa, m_g, NT, H_V, nullptr);
+            std::vector<float> gm((size_t) n * NT);
+            q->memcpy(gm.data(), m_g, (size_t) n * 4 * NT).wait();
+            int diff = 0;
+            for (int t = 0; t < NT; ++t) {
+                strata::kernels::gdn_gate(m_a + (size_t) t * n, d_dt, d_sa, d_g, 1, H_V, nullptr);
+                std::vector<float> one((size_t) n);
+                q->memcpy(one.data(), d_g, (size_t) n * 4).wait();
+                for (size_t j = 0; j < (size_t) n; ++j) if (std::memcmp(&one[j], &gm[(size_t) t * n + j], 4) != 0) ++diff;
+            }
+            std::printf("  %-44s %d of %d values differ\n", "gdn_gate 3 tokens vs 3 single-token calls", diff, (int) (n * NT));
+            if (diff) ++bad;
+            sycl::free(m_a, *q); sycl::free(m_g, *q);
+        }
+#endif
+
         // TRAP: no large-x branch.  `log1p(exp(x))` in f32, with no `x > 20` path.
         //
         // AND THE MEASUREMENT SAYS WHERE THE BRANCH ACTUALLY MATTERS.  The first version of this fixture

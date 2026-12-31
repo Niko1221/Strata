@@ -32,11 +32,12 @@
 #include <string>
 #include <vector>
 
-#if defined(__HIPCC__) || defined(HY4_HAS_HIP_RUNTIME)
+#if defined(__CUDACC__) || (defined(HY4_CUDA) && HY4_CUDA)
+#include <cuda_runtime.h>
+#define HY4_CONV3TIER_GPU_CUDA 1
+#elif defined(__HIPCC__) || defined(HY4_HAS_HIP_RUNTIME)
 #include <hip/hip_runtime.h>
-#if defined(HY4_CUDA) && HY4_CUDA && !defined(hipMemcpyDefault)
-#define hipMemcpyDefault cudaMemcpyDefault
-#endif
+#define HY4_CONV3TIER_GPU_HIP 1
 #endif
 
 namespace hy4 {
@@ -52,14 +53,18 @@ static_assert(sizeof(HipConvMeta) == 16, "HipConvMeta must stay packed (16 bytes
 namespace conv3tier_detail {
 
 inline void gpu_sync() {
-#if defined(__HIPCC__) || defined(HY4_HAS_HIP_RUNTIME)
+#if defined(HY4_CONV3TIER_GPU_CUDA)
+    (void)cudaDeviceSynchronize();
+#elif defined(HY4_CONV3TIER_GPU_HIP)
     (void)hipDeviceSynchronize();
 #endif
 }
 
 template <class RunnerT>
 inline void stream_sync(const RunnerT& r) {
-#if defined(__HIPCC__) || defined(HY4_HAS_HIP_RUNTIME)
+#if defined(HY4_CONV3TIER_GPU_CUDA)
+    (void)cudaStreamSynchronize(r.st);
+#elif defined(HY4_CONV3TIER_GPU_HIP)
     (void)hipStreamSynchronize(r.st);
 #else
     (void)r;
@@ -68,7 +73,9 @@ inline void stream_sync(const RunnerT& r) {
 
 inline void copy_d2h(void* dst, const void* src, std::size_t bytes) {
     if (bytes == 0) return;
-#if defined(__HIPCC__) || defined(HY4_HAS_HIP_RUNTIME)
+#if defined(HY4_CONV3TIER_GPU_CUDA)
+    (void)cudaMemcpy(dst, src, bytes, cudaMemcpyDefault);
+#elif defined(HY4_CONV3TIER_GPU_HIP)
     (void)hipMemcpy(dst, src, bytes, hipMemcpyDefault);
 #else
     std::memcpy(dst, src, bytes);
@@ -77,7 +84,9 @@ inline void copy_d2h(void* dst, const void* src, std::size_t bytes) {
 
 inline void copy_h2d(void* dst, const void* src, std::size_t bytes) {
     if (bytes == 0) return;
-#if defined(__HIPCC__) || defined(HY4_HAS_HIP_RUNTIME)
+#if defined(HY4_CONV3TIER_GPU_CUDA)
+    (void)cudaMemcpy(dst, src, bytes, cudaMemcpyDefault);
+#elif defined(HY4_CONV3TIER_GPU_HIP)
     (void)hipMemcpy(dst, src, bytes, hipMemcpyDefault);
 #else
     std::memcpy(dst, src, bytes);

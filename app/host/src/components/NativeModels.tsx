@@ -18,7 +18,7 @@ import { PcComputer } from './PcComputer';
 import { cardRoomGb, cardMemoryGb, sharesMemory, contextCacheGb, fitOn, memoryNeeded, versionFit } from '../lib/native-fit';
 import { contextIsTight, DEFAULT_CONTEXT, openingContext, versionContext } from '../lib/default-context';
 import { GpuRoles } from './GpuRoles';
-import { fromLegacy, normalize as normalizeRoles, order as roleOrder, recommend as recommendRoles, rows as roleRows, sameRoles, rolesForConfig, layerSplitIssue, layerSplitExample, vramOn, type RoleCard, type Roles } from '../lib/gpu-roles';
+import { fromLegacy, normalize as normalizeRoles, order as roleOrder, recommend as recommendRoles, rows as roleRows, sameRoles, rolesForConfig, savedSelection, layerSplitIssue, layerSplitExample, vramOn, type RoleCard, type Roles } from '../lib/gpu-roles';
 import { Btn, Dialog, ErrorNotice, Icon, Select } from './ui';
 import { DownloadReview } from './ChatDownloadReview';
 import { DownloadGuard, LoadAfterChoice } from './DownloadConfirmation';
@@ -147,7 +147,7 @@ export function NativeModels({ onOtherModels, onImport }: {
     useEffect(() => { if (view === 'engines') setPanel(false); }, [view]);
     const configuring = panel || tuningPage;
     const manual = useStore(s => s.setup?.choices?.onboarding?.manual ?? false);
-    const [expert, setExpert] = useKept('models.expert', manual || location.route === 'tuning'), [multiple, setMultiple] = useKept('models.multiple', false), [roles, setRoles] = useKept<Roles | null>('models.roles', null), [kv, setKv] = useKept('models.kv', 'int8'), [lowRam, setLowRam] = useKept('models.lowRam', 'auto'), [split, setSplit] = useKept('models.split', 'auto');
+    const [expert, setExpert] = useKept('models.expert', manual || location.route === 'tuning'), [multiple, setMultiple] = useKept('models.multiple', false), [roles, setRoles] = useKept<Roles | null>('models.roles', null), [kv, setKv] = useKept('models.kv', 'int8'), [lowRam, setLowRam] = useKept('models.lowRam', 'auto'), [split, setSplit] = useKept('models.split', 'auto'), [nvlink, setNvlink] = useKept('models.nvlink', false);
     const [resourceProfileAny, setResourceProfileAny] = useKept<'work' | 'performance'>('models.profile', 'work'), [nemoProfile, setNemoProfile] = useKept<'work' | 'performance'>('models.profile.nemochonk', 'performance');
     // Keep both Drafting controls alive as long as the applied settings signature.
     const [drafting, setDrafting] = useKept('models.drafting', 'auto'), [preferredLayer, setLingMtp] = useKept('models.lingMtp', 'auto');
@@ -358,6 +358,8 @@ export function NativeModels({ onOtherModels, onImport }: {
     // #6117: the cards the model was last started with (its run config's gpu_roles) are what a Load keeps while the page asks for the recommendation, so the box shows
     // them: it said "Recommended" and the Load ran on one card. Back to recommended, and a pick equal to the recommendation, are then sent as a choice that replaces them.
     const {roles: savedRoles, invalid: invalidSaved} = rolesForConfig(installed, roleCards);
+    const saved = savedSelection(installed?.gpuRoles, roleCards, installed?.gpu, installed?.gpuOrder);
+    const savedConflict = !!saved?.conflict && !roles && (!loadedRoles || sameRoles(loadedRoles, saved.roles));
     const effectiveRoles: Roles = roles ? normalizeRoles(roles, roleCards) : loadedRoles ?? savedRoles ?? recommended.roles;
     const customRoles = !sameRoles(effectiveRoles, recommended.roles);
     const changeRoles = (next: Roles) => setRoles(next);
@@ -365,6 +367,7 @@ export function NativeModels({ onOtherModels, onImport }: {
     const chosenCards = roleOrder(effectiveRoles, roleCards);
     const peerNotice = isNemoSelected ? nemochonkPeerFallbackNotice(selectedSize?.nemochonk, chosenCards.length) : null;
     const cardsGpus = roleCards.length > 1 || roles ? chosenCards : [];
+    const nvlinkOffered = roleCards.length > 1 && cardsGpus.length >= 2 && engineVendor === 'nvidia' && (isQ4Selected || !isHy4Selected);
     const pcGpu = pcGpus.find(g => g.index === chosenCards.at(-1));
     const pcVram = cardRoomGb(pcGpu ? [pcGpu] : []);
     const splitValue = expert && !isHy4Selected && cardsGpus.length > 1 ? split.trim() || 'auto' : 'auto';
@@ -379,10 +382,10 @@ export function NativeModels({ onOtherModels, onImport }: {
         vram_gb: Math.max(0, (chosenCards.length > 1 ? vramOn(effectiveRoles, roleCards) : pcVram) - keptVramOn(chosenCards))};
     const labelHardware0 = fitHardware;
     const nemoPictures = isNemoSelected && !!selectedSize?.images && !noReader && vision !== 'no' ? nemochonkPicturesDevice(pcGpu, vision, pcGpu ? sharesMemory(pcGpu) : selectedSize?.nemochonk?.unified, selectionExplicit ? undefined : selectedSize?.nemochonk?.vision_device) : null;
-    // the DMTP5 shard (1.00 GiB) is counted only while drafting is on: it is off by default (0.2.35), Auto is off
+    // Fast Partial-MTP uses 0.35 GiB when drafting is on. Auto follows the hardware default.
     // Full performance keeps 2 GiB of RAM free, Leave room for my work 20 % (5 to 8 GiB): the only memory held back from the fit (the card is the experts' whole); the reader and the draft shard count at their real sizes
     const labelHardwareKept = isNemoSelected ? nemochonkKeepFitHardware(labelHardware0, nemochonkRamKeepGib(resourceProfile, pcRam, null)) : labelHardware0;
-    const labelHardware = isNemoSelected ? nemochonkDraftFitHardware(nemoPictures ? nemochonkFitHardware(labelHardwareKept, nemoPictures) : labelHardwareKept, nemochonkDraftingWanted(lingMtp)) : labelHardware0;
+    const labelHardware = isNemoSelected ? nemochonkDraftFitHardware(nemoPictures ? nemochonkFitHardware(labelHardwareKept, nemoPictures) : labelHardwareKept, nemochonkDraftingWanted(lingMtp, selectedSize?.nemochonk?.dmtp5)) : labelHardware0;
     // the card's download total and memory line follow the chosen word table (lib/qwen4.ts withWordTable: Control's figures, the same plan as setup)
     const q4Figures = withWordTable({ downloadGb: selectedSize?.download_gb ?? null, remainingGb: selectedSize?.remaining_download_gb ?? null, fit: configuring && selectedSize && !isQ4Selected ? fitOn(selectedSize, labelHardware, true, { context, kv: q4Kv }) : null }, q4PleOptions, q4Ple);
     // Qwen4 supplies its own memory plan. Only show figures for the context and cache it planned.
@@ -435,7 +438,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         ...(splitValue !== 'auto' ? {layerSplit: splitValue} : {}),
         loadAfter: false, multiple: expert && multiple,
     };
-    const downloadValues = { ...values, ...(draftingChoices ? { drafting } : {}), ...((isLingSelected || (isQ4Selected && qwen4MtpReady(selectedSize?.model, undefined, selectedSize?.qwen4?.backend))) && lingMtp !== 'auto' ? (isQ4Selected && q4Dflash2Ready && lingMtp === 'dflash2' ? { drafting: 'dflash2' } : { mtp: lingMtp }) : {}), ...(q4LoopReady && q4Loop === 'on' ? { loop: 'on' } : {}), ...(q4PleOptions.length ? { ple: q4Ple } : {}), ...(isLingSelected && lingSkip === 'medium' ? { ling_skip: lingSkip } : {}), vision: selectedSize?.images && vision !== 'no' ? 'yes' : 'no', loadVision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked ? { contextChosen: true } : {}) };
+    const downloadValues = { ...values, ...(draftingChoices ? { drafting } : {}), ...((isLingSelected || (isQ4Selected && qwen4MtpReady(selectedSize?.model, undefined, selectedSize?.qwen4?.backend))) && lingMtp !== 'auto' ? (isQ4Selected && q4Dflash2Ready && lingMtp === 'dflash2' ? { drafting: 'dflash2' } : { mtp: lingMtp }) : {}), ...(q4LoopReady && q4Loop === 'on' ? { loop: 'on' } : {}), ...(q4PleOptions.length ? { ple: q4Ple } : {}), ...(isLingSelected && lingSkip === 'medium' ? { ling_skip: lingSkip } : {}), vision: selectedSize?.images && vision !== 'no' ? 'yes' : 'no', loadVision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked ? { contextChosen: true } : {}), ...(nvlinkOffered && nvlink ? { nvlink: true } : {}) };
     function openingVersion(groups: typeof families) {
         if (!native) return;
         const versions = groups.flatMap(group => group.sizes);
@@ -913,17 +916,17 @@ export function NativeModels({ onOtherModels, onImport }: {
         setPlan(null); setDrafterGb(null); await perform(async () => { if (selectedSize.custom === true && !installed)
         throw new Error("This custom model is not in the installed list right now, so Strata did not start anything (it would have downloaded the official model). Wait a moment and try again, or add the files again with Use local model files.");
     if (installed && directLoad) {
-        const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { ...localLoadOptions(installed), model: selectedSize.id, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked && !installed.contextChosen ? { contextChosen: true } : {}), multiple: !!keepOthers, ...(hyDraft || inkDraft ? {values:{drafting}} : companionDraft ? {values:{ling_mtp:lingMtp}} : {}), ...(draftingChoices ? { values: { drafting } } : isLingSelected && (lingMtp !== (installed?.lingMtp ?? 'auto') || lingSkip !== (installed?.lingSkip ?? 'off')) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { ling_mtp: lingMtp } : {}), ...(lingSkip !== (installed?.lingSkip ?? 'off') ? { ling_skip: lingSkip } : {}) } } : isQ4Selected && (lingMtp !== (installed?.lingMtp ?? 'auto') || (q4Own && q4Loop !== (installed?.q4Loop ?? 'off'))) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { q4_mtp: lingMtp } : {}), ...(q4LoopReady && q4Loop !== (installed?.q4Loop ?? 'off') ? { q4_loop: q4Loop } : {}) } } : {}), ...(cardsGpus.length ? {
+        const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { ...localLoadOptions(installed), model: selectedSize.id, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked && !installed.contextChosen ? { contextChosen: true } : {}), multiple: !!keepOthers, ...(nvlinkOffered ? { nvlink } : {}), ...(hyDraft || inkDraft ? {values:{drafting}} : companionDraft ? {values:{ling_mtp:lingMtp}} : {}), ...(draftingChoices ? { values: { drafting } } : isLingSelected && (lingMtp !== (installed?.lingMtp ?? 'auto') || lingSkip !== (installed?.lingSkip ?? 'off')) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { ling_mtp: lingMtp } : {}), ...(lingSkip !== (installed?.lingSkip ?? 'off') ? { ling_skip: lingSkip } : {}) } } : isQ4Selected && (lingMtp !== (installed?.lingMtp ?? 'auto') || (q4Own && q4Loop !== (installed?.q4Loop ?? 'off'))) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { q4_mtp: lingMtp } : {}), ...(q4LoopReady && q4Loop !== (installed?.q4Loop ?? 'off') ? { q4_loop: q4Loop } : {}) } } : {}), ...(cardsGpus.length ? {
             ...(selectionExplicit ? {gpuRoles: effectiveRoles} : {gpus: cardsGpus, gpusFromRecommendation: true}),
-            ...(!isHy4Selected ? {layerSplit: splitValue} : {}),
+            ...(!(nvlinkOffered && nvlink) && !isHy4Selected ? {layerSplit: splitValue} : {}),
         } : {}), confirmedUnloads: approved } });
         launched(result.id);
     }
     else if (installed && runtimeConfigOnly) {
         const updated = await persistRunSettings(installed);
-        const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { ...localLoadOptions(updated), model: selectedSize.id, context, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), contextChosen: true, multiple: !!keepOthers, ...(hyDraft || inkDraft ? {values:{drafting}} : companionDraft ? {values:{ling_mtp:lingMtp}} : {}), ...(draftingChoices ? { values: { drafting } } : isLingSelected ? { values: { ling_mtp: lingMtp, ling_skip: lingSkip } } : isQ4Selected ? { values: { q4_mtp: lingMtp, ...(q4LoopReady ? { q4_loop: q4Loop } : {}) } } : {}), ...(cardsGpus.length ? {
+        const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { ...localLoadOptions(updated), model: selectedSize.id, context, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), contextChosen: true, multiple: !!keepOthers, ...(nvlinkOffered ? { nvlink } : {}), ...(hyDraft || inkDraft ? {values:{drafting}} : companionDraft ? {values:{ling_mtp:lingMtp}} : {}), ...(draftingChoices ? { values: { drafting } } : isLingSelected ? { values: { ling_mtp: lingMtp, ling_skip: lingSkip } } : isQ4Selected ? { values: { q4_mtp: lingMtp, ...(q4LoopReady ? { q4_loop: q4Loop } : {}) } } : {}), ...(cardsGpus.length ? {
             ...(selectionExplicit ? {gpuRoles: effectiveRoles} : {gpus: cardsGpus, gpusFromRecommendation: true}),
-            ...(!isHy4Selected ? {layerSplit: splitValue} : {}),
+            ...(!(nvlinkOffered && nvlink) && !isHy4Selected ? {layerSplit: splitValue} : {}),
         } : {}), confirmedUnloads: approved } });
         launched(result.id);
     }
@@ -996,6 +999,10 @@ export function NativeModels({ onOtherModels, onImport }: {
             setPending(false); setPendingId('');
         }
     }
+    useEffect(() => {
+        if (!selectedSize) return;
+        setNvlink(installed?.nvlink === true);
+    }, [selectedSize?.id, installed?.nvlink]);
     // The drafter note belongs to the download that is running; the not-enough-disk message belongs to the version it was said for.
     useEffect(() => { if (!active) setDrafterGb(null); }, [!!active]);
     useEffect(() => { setPlan(null); }, [selectedSize?.id]);
@@ -1140,7 +1147,8 @@ export function NativeModels({ onOtherModels, onImport }: {
       {tr(loadedCommit ? <div className="native-commit-note" role="status"><p className="small"><Icon name="warning" size={16}/>{tr("Windows is close to its memory limit (memory plus page file). Strata may stop without a message. Make the Windows page file larger, or choose a shorter context.")}</p><p className="small muted">{tr("{0} GB of {1} GB are left.", [loadedCommit.left, loadedCommit.limit])}</p></div> : null)}
       {savedDeviceMissing && <div className="models-gpu-reset" role="status"><span>{tr(deviceError!)}</span>
         <Btn size="sm" onClick={backToRecommended}>{tr('Use recommended GPU')}</Btn></div>}
-      {roleCards.length > 1 ? <GpuRoles cards={roleCards} roles={effectiveRoles} custom={customRoles} recommendedRoles={recommended.roles} vendor={engineVendor} disabled={!!active} onChange={changeRoles} onBack={backToRecommended} memoryGb={selectedSize ? memoryNeeded(selectedSize) || null : null} ramGb={fitHardware.ram_gb} vramGb={fitHardware.vram_gb} spillGb={selectedSize ? fitOn(selectedSize, fitHardware).spillGb : 0} usedBy={i => usedBy([i])}/> : null}
+      {roleCards.length > 1 ? <GpuRoles cards={roleCards} roles={effectiveRoles} custom={customRoles} savedConflict={savedConflict} recommendedRoles={recommended.roles} vendor={engineVendor} disabled={!!active} onChange={changeRoles} onBack={backToRecommended} memoryGb={selectedSize ? memoryNeeded(selectedSize) || null : null} ramGb={fitHardware.ram_gb} vramGb={fitHardware.vram_gb} spillGb={selectedSize ? fitOn(selectedSize, fitHardware).spillGb : 0} usedBy={i => usedBy([i])}/> : null}
+      {nvlinkOffered ? <label className="native-toggle native-nvlink-toggle"><span><strong>{tr("NVLink peer mode")}</strong><small>{tr("Share experts, dense layers, and output head directly across both NVIDIA cards over NVLink P2P instead of layer split.")}</small></span><button type="button" className="st-toggle" role="switch" aria-label={tr("NVLink peer mode")} aria-checked={nvlink} disabled={!!active} onClick={() => setNvlink(v => !v)}/></label> : null}
       {peerNotice && <p className="small muted native-cards__note" role="status"><Icon name="warning" size={16}/>{tr(peerNotice)}</p>}
       {tr(roleCards.length > 1 && (native?.hardware?.gpus ?? []).length > roleCards.length ? <p className="small muted native-cards__note">{tr('Not used: {0} (another make of graphics card than this engine drives).', [(native?.hardware?.gpus ?? []).filter(g => !roleCards.some(r => r.index === g.index && r.vendor === g.vendor)).map(g => g.name).join(', ')])}</p> : null)}
       {tr(selectedSize?.images || noReader ? <><div className="native-image-reading"><label title={noReader ? tr("Needs an engine update") : undefined}><input type="checkbox" checked={!noReader && vision !== 'no'} disabled={noReader || !!active} onChange={e => pickVision(e.target.checked ? 'yes' : 'no')}/><span><strong>{tr("Read pictures")}</strong></span></label>{tr(expert && (!isHy4Selected || isNemoSelected || isGgufSelected || isGlimmerSelected || isDsv41Selected) && vision !== 'no' ? <Select ariaLabel={tr("Image encoder device")} value={vision === 'yes' ? 'yes' : vision} options={[{ value: 'yes', label: 'Automatic' }, { value: 'gpu', label: 'GPU' }, { value: 'cpu', label: 'CPU' }]} onChange={pickVision}/> : null)}{tr(expert && isGgufSelected && vision !== 'no' ? <Select ariaLabel={tr("Image encoder device")} value={vision === 'yes' ? 'yes' : vision} options={[{ value: 'yes', label: 'Automatic' }, { value: 'gpu', label: 'GPU' }, { value: 'cpu', label: 'CPU' }]} onChange={pickVision}/> : null)}{tr(expert && isGlimmerSelected && vision !== 'no' ? <Select ariaLabel={tr("Image encoder device")} value={vision === 'yes' ? 'yes' : vision} options={[{ value: 'yes', label: 'Automatic' }, { value: 'gpu', label: 'GPU' }, { value: 'cpu', label: 'CPU' }]} onChange={pickVision}/> : null)}</div>{tr(notOffered ? <p className="small muted native-vision-note" role="status">{tr(notOffered)}</p> : null)}{tr(nemoPictures ? <p className="small muted native-vision-note" role="status">{tr(vision === 'yes' && !selectionExplicit && selectedSize?.nemochonk?.vision_words ? selectedSize.nemochonk.vision_words : nemochonkPicturesNote(nemoPictures))}</p> : null)}{tr(vision !== 'no' && !noReader && !active && loadedSelected?.picturesNote ? <p className="small muted native-vision-note" role="status">{tr(loadedSelected.picturesNote)}</p> : null)}</> : null)}

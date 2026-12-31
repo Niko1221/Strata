@@ -1,0 +1,14 @@
+{
+ "args": [
+  "--model",
+  "MODELS/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+  "--ctx",
+  "131072",
+  "--dmtp5",
+  "MODELS/NemoChonk-Nano-95B-A7B-DMTP5.strata"
+ ],
+ "env": {},
+ "gpu": [
+  0
+ ]
+}
