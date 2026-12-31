@@ -11769,8 +11769,11 @@ int main(int argc, char** argv) {
                                   ? *bslot_ss.front().front() : ss;
         const auto* state = session.qsa_states ? &session.qsa_states[session.qsa_primary()] : nullptr;
         const auto actual_kv = strata::program::serve_kv(compiled_engine.plan.backend, state, strata::kernels::kv_fp8_enabled());
+        // Pipeline groups can alternate, but a group always launches as one window.
+        const int group_width = !stages.empty() && o.batch_groups > 1 ? allocated / o.batch_groups : 1;
         const auto schedule = strata::program::serve_execution(compiled_engine.plan, requested_sessions, allocated,
-                                                               planner_window_rows(planner), can_split, o.kv, actual_kv);
+                                                               planner_window_rows(planner), can_split, o.kv, actual_kv,
+                                                               group_width);
         if (!schedule) {
             std::fprintf(stderr, "strata generate: EngineBuilder rejected %d sessions (%d fit): %s\n",
                          requested_sessions, allocated, schedule.error);
@@ -25997,6 +26000,8 @@ int main(int argc, char** argv) {
                 }
                 win_cap = batch_plan.rows;
             }
+            // A writer consumes one decode slot, but may need several verifier rows.
+            const int max_writers = o.engine_builder ? std::min(win_cap, compiled_engine.plan.execution.decode_rows) : win_cap;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             int df2_extra[64] = {};
             bool used_sfx[64] = {};
@@ -26302,7 +26307,7 @@ int main(int argc, char** argv) {
                     demands.push_back({(int) b, true, last_ms, want});
                 }
                 const auto wplan = strata::core::plan_rtx30_writer_window(
-                    demands, win_cap, now_ms, rtx30_gap_ms, in_conc_prompt_read || in_prompt_read);
+                    demands, win_cap, now_ms, rtx30_gap_ms, in_conc_prompt_read || in_prompt_read, 0.65, max_writers);
                 for (const auto& pk : wplan.picks) {
                     const int b = pk.slot;
                     const int extra = pk.extra_rows;
@@ -26311,8 +26316,9 @@ int main(int argc, char** argv) {
                 }
             } else {
 #endif  // STRATA_RTX30_CUDA
-            const bool kqp_canon_order = strata::core::kqp_parallel_or_amd_batch() && nact_all <= win_cap;
-            const size_t start_slot = kqp_canon_order ? 0 : strata::program::batch_groups::batch_start_slot(
+            const bool kqp_canon_order = strata::core::kqp_parallel_or_amd_batch() && nact_all <= max_writers;
+            const size_t start_slot = nact_all > max_writers ? next_slot
+                                    : kqp_canon_order ? 0 : strata::program::batch_groups::batch_start_slot(
                 batch_df2, batch_wide_df2, df2_backoff, batch_mtp, batch_mtp_canon, nact_all, win_cap, next_slot);
             // The epoch planner may reorder slots. Stage only the rows that the verifier will see.
             if (planner_active && bs.size() <= (size_t) strata::program::batch_window_planner::kMaxPlannerSlots) {
@@ -26324,7 +26330,7 @@ int main(int argc, char** argv) {
                     slot_req[b] = 1 + slot_extra((int) b);
                 }
                 const auto plan = strata::program::batch_window_planner::plan_epoch_window(
-                    active_mask, slot_req, (int) bs.size(), win_cap, saved_next_slot);
+                    active_mask, slot_req, (int) bs.size(), win_cap, saved_next_slot, max_writers);
                 for (int pi = 0; pi < plan.count; ++pi) {
                     if (!stage_slot(plan.slots[pi], plan.rows[pi] - 1)) return false;
                 }
@@ -26335,7 +26341,7 @@ int main(int argc, char** argv) {
                 // overlap without altering router outputs (100% bit-exact).
                 static std::vector<int> kqp_wait;
                 std::vector<int> slot_order;
-                if (kqp_spill_on && !all_experts_resident && !batch_mtp && !batch_df2 && bs.size() > (size_t) win_cap) {
+                if (kqp_spill_on && !all_experts_resident && !batch_mtp && !batch_df2 && bs.size() > (size_t) max_writers) {
                     if (kqp_wait.size() < bs.size()) kqp_wait.assign(bs.size(), 0);
                     std::vector<int> act;
                     act.reserve(bs.size());
@@ -26344,7 +26350,7 @@ int main(int argc, char** argv) {
                         if (bs[(size_t) b].active) act.push_back(b);
                         else kqp_wait[(size_t) b] = 0;
                     }
-                    if ((int) act.size() > win_cap) {
+                    if ((int) act.size() > max_writers) {
                         const int64_t anchor_bucket = bs[(size_t) act[0]].p >> 7;
                         std::stable_sort(act.begin(), act.end(), [&](int a, int b) {
                             const bool a_due = kqp_wait[(size_t) a] >= 2;
@@ -26358,7 +26364,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 const size_t n_iter = slot_order.empty() ? bs.size() : slot_order.size();
-                for (size_t offset = 0; offset < n_iter; ++offset) {
+                for (size_t offset = 0; offset < n_iter && A < max_writers; ++offset) {
                     const int b = slot_order.empty() ? (int) ((start_slot + offset) % bs.size()) : slot_order[offset];
                     if (!bs[(size_t) b].active) continue;
                     const int extra = slot_extra(b);
@@ -26369,7 +26375,7 @@ int main(int argc, char** argv) {
                     for (int b : slot_order) ++kqp_wait[(size_t) b];
                     for (int a = 0; a < A; ++a) kqp_wait[(size_t) active[a]] = 0;
                 }
-                if ((batch_mtp || bs.size() > (size_t) win_cap) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+                if ((batch_mtp || bs.size() > (size_t) max_writers) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             }
 #ifdef STRATA_RTX30_CUDA
             }
@@ -26433,7 +26439,7 @@ int main(int argc, char** argv) {
             const int fixed_slot_lim = strata::program::batch_window_planner::fixed_graph_max_slots(
                 planner_active, (int) strata::kernels::kVerifyMaxT, win_cap, batch_max_t());
             bool fixed = allow_fixed && fixed_graph && !slot_kv_elastic && !slot_gdn_elastic && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
-                         bs.size() <= (size_t) fixed_slot_lim;
+                         (!o.engine_builder || A == nact_all) && bs.size() <= (size_t) fixed_slot_lim;
             if (fixed) {
                 for (size_t b = 0; b < bs.size(); ++b) {
                     const BSlot& sl = bs[b];

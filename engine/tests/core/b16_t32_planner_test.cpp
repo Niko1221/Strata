@@ -1106,6 +1106,33 @@ int main() {
         expect(!serve_execution(plan, 4, 1, 16, false, "fp16", "fp16"), "batch fell back to serial");
         expect(!serve_execution(plan, 65, 65, 8, true, "fp16", "fp16"), "compiled slot limit");
         expect(serve_execution(plan, 32, 32, 32, true, "fp16", "fp16").decode_rows == 16, "verifier cap");
+        // Four conversations stay resident. Two can advance at a time, and
+        // their drafts may still use the rest of the verifier.
+        plan.verification = {Kernel::slot_rows, 8};
+        expect(!serve_execution(plan, 8, 8, 2, true, "fp16", "fp16", 4),
+               "reject a fixed pipeline group wider than the fitted decode budget");
+        expect(bool(serve_execution(plan, 8, 8, 2, true, "fp16", "fp16", 2)),
+               "four independently runnable two-writer pipeline groups fit");
+        const auto split = serve_execution(plan, 4, 4, 2, true, "fp16", "fp16");
+        expect(split && split.sequences == 4 && split.decode_rows == 2, "fit two of four writers");
+        bool live[] = {true, true, true, true};
+        for (int rows : {1, 3}) {
+            const int need[] = {rows, rows, rows, rows};
+            const auto next = [&](size_t cursor) {
+                return plan_epoch_window(live, need, 4, plan.verification.rows, cursor, plan.execution.decode_rows);
+            };
+            const auto first = next(0);
+            expect(first.count == 2 && first.slots[0] == 0 && first.slots[1] == 1 &&
+                   first.total_rows == 2 * rows && !first.full_fit && !first.epoch_done, "respect both budgets");
+            const auto second = next(first.next_cursor);
+            expect(second.count == 2 && second.slots[0] == 2 && second.slots[1] == 3 &&
+                   second.total_rows == 2 * rows && second.epoch_done, "finish all four once");
+            live[2] = false;
+            const auto after_cancel = next(first.next_cursor);
+            expect(after_cancel.count == 1 && after_cancel.slots[0] == 3 && after_cancel.epoch_done,
+                   "skip a cancellation at the cursor");
+            live[2] = true;
+        }
         plan.verification = {Kernel::gen, 8};
         expect(!serve_execution(plan, 2, 2, 8, false, "fp16", "fp16"), "no private rows");
         expect(bool(serve_execution(plan, 1, 1, 8, false, "fp16", "fp16")), "solo");

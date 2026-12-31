@@ -25,6 +25,13 @@ void check(bool ok, const char* what) {
 
 int main() {
     std::printf("rtx30_serving_policy_test\n");
+    {
+        const std::vector<WriterSlotDemand> slots{
+            {0, true, 100., 3}, {1, true, 101., 3}, {2, true, 98., 3}, {3, true, 99., 3}};
+        const auto plan = plan_rtx30_writer_window(slots, 8, 102., 35., false, 0.65, 2);
+        check(plan.picks.size() == 2 && plan.picks[0].slot == 2 && plan.picks[1].slot == 3 &&
+              plan.total_rows == 8, "oldest two writers can use all eight verifier rows");
+    }
 
     // 1. PR 14: Decode-first admission reserves 1 row per active writer BEFORE any speculative drafts.
     {

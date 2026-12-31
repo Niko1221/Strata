@@ -35,7 +35,7 @@ inline std::string_view serve_kv(execution::Backend backend, const core::QsaStat
 inline execution::ExecutionSchedule serve_execution(execution::BuiltExecutionPlan& plan,
                                                     int requested, int allocated, int window_rows,
                                                     bool can_split, std::string_view requested_kv,
-                                                    std::string_view actual_kv) {
+                                                    std::string_view actual_kv, int min_decode_rows = 1) {
     using namespace execution;
     ExecutionCapabilities caps{};
     caps.backend = plan.backend;
@@ -54,6 +54,7 @@ inline execution::ExecutionSchedule serve_execution(execution::BuiltExecutionPla
     ExecutionRequest req{};
     req.backend = plan.backend;
     req.sequences = requested;
+    req.min_decode_rows = min_decode_rows;
     req.required.cancel = requested > 1;
     if (caps.kv) req.kv = plan.runtime_policy.memory.kv;
     const auto schedule = EngineBuilder{}.with_capabilities(caps).build_schedule(req, plan.verification.rows);
