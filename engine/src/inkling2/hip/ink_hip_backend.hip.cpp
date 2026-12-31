@@ -3337,6 +3337,7 @@ public:
         for (auto& p : glob_pools_) p.free_slot_pages(slot);
         slots_[slot].release();
         if (slot < static_cast<int>(ckpts_.size())) ckpts_[slot].valid = false;  // its SWA pages are unmapped
+        if (slot < static_cast<int>(shared_ckpts_.size())) shared_ckpts_[slot].valid = false;
         if (r9700_) {
             if (slot < static_cast<int>(r9700_->pld.size())) r9700_->pld[slot].clear();
             if (slot < static_cast<int>(r9700_->slot_rec16.size())) r9700_->slot_rec16[slot].release();
@@ -3363,6 +3364,7 @@ public:
         sl.tree_cool_rem = 0;
         clear_slot_sconv(slot);
         if (slot < static_cast<int>(ckpts_.size())) ckpts_[slot].valid = false;  // as in the CPU and CUDA backends
+        if (slot < static_cast<int>(shared_ckpts_.size())) shared_ckpts_[slot].valid = false;
         if (r9700_) {
             if (slot < static_cast<int>(r9700_->pld.size())) r9700_->pld[slot].clear();
             if (slot < static_cast<int>(r9700_->pend_ckpt.size())) r9700_->pend_ckpt[slot].valid = false;
@@ -3517,14 +3519,35 @@ public:
     static constexpr int kPromptCkptMaxSlots = 8;  // bounds pinned host RAM; same slot limit as the CUDA backend
 
     bool save_prompt_checkpoint(int slot, int seq_len) override {
+        return save_ckpt_impl(slot, seq_len, false);
+    }
+
+    bool restore_prompt_checkpoint(int slot, int seq_len) override {
+        return restore_ckpt_impl(slot, seq_len, false);
+    }
+
+    bool supports_shared_checkpoint() const override {
+        return !swa_pools_.empty() && max_slots_ <= kPromptCkptMaxSlots;
+    }
+
+    bool save_shared_checkpoint(int slot, int seq_len) override {
+        return save_ckpt_impl(slot, seq_len, true);
+    }
+
+    bool restore_shared_checkpoint(int slot, int seq_len) override {
+        return restore_ckpt_impl(slot, seq_len, true);
+    }
+
+    bool save_ckpt_impl(int slot, int seq_len, bool shared) {
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated || max_slots_ > kPromptCkptMaxSlots) return false;
         if (swa_pools_.empty() || seq_len <= 0) return false;
-        if (static_cast<int>(ckpts_.size()) < max_slots_) ckpts_.resize(max_slots_);
-        PromptCkpt& ck = ckpts_[slot];
+        auto& ckpts = shared ? shared_ckpts_ : ckpts_;
+        if (static_cast<int>(ckpts.size()) < max_slots_) ckpts.resize(max_slots_);
+        PromptCkpt& ck = ckpts[slot];
         ck.valid = false;
         // The SWA ring holds positions [seq_len - swa_win, seq_len) (and older ones up to the ring size) only when nothing past seq_len has been fed.
         // R9700 async_ckpt mode: prefill already ran through seq_len (prompt_len - 1) + 1 token while capturing exact ShortConv state at seq_len!
-        const bool use_async_r9700 = (r9700_ && r9700_->cfg.async_ckpt && r9700_->dma_stream != nullptr &&
+        const bool use_async_r9700 = (!shared && r9700_ && r9700_->cfg.async_ckpt && r9700_->dma_stream != nullptr &&
                                       slot < static_cast<int>(r9700_->pend_ckpt.size()) &&
                                       r9700_->pend_ckpt[slot].valid && r9700_->pend_ckpt[slot].seq_len == seq_len &&
                                       slots_[slot].seq_len == seq_len + 1);
@@ -3539,7 +3562,7 @@ public:
         }
         const size_t need_kvb = static_cast<size_t>(n_pools) * mpp * page_b;
         const size_t need_scb = fp8 ? static_cast<size_t>(n_pools) * mpp * sc_page_b : 0;
-        const bool try_vram_ckpt = (r9700_v2() && max_slots_ == 1 && !mem_info_.is_uma && !swa_pools_[0].host_offload);
+        const bool try_vram_ckpt = (!shared && r9700_v2() && max_slots_ == 1 && !mem_info_.is_uma && !swa_pools_[0].host_offload);
         if (!(try_vram_ckpt && ck.alloc_dev(need_kvb, need_scb)) && !ck.alloc_host(need_kvb, need_scb)) return false;
         const int kv_dim = c_.n_kv * c_.head_dim;
         const size_t kv_one = 3u * kv_dim * sizeof(uint16_t);
@@ -3622,11 +3645,12 @@ public:
         return true;
     }
 
-    bool restore_prompt_checkpoint(int slot, int seq_len) override {
-        if (slot < 0 || slot >= max_slots_ || slot >= static_cast<int>(ckpts_.size()) || !slots_[slot].allocated) return false;
-        PromptCkpt& ck = ckpts_[slot];
+    bool restore_ckpt_impl(int slot, int seq_len, bool shared) {
+        auto& ckpts = shared ? shared_ckpts_ : ckpts_;
+        if (slot < 0 || slot >= max_slots_ || slot >= static_cast<int>(ckpts.size()) || !slots_[slot].allocated) return false;
+        PromptCkpt& ck = ckpts[slot];
         if (!ck.valid || ck.seq_len != seq_len || swa_pools_.empty()) return false;
-        if (r9700_ && slot < static_cast<int>(r9700_->pend_ckpt.size()) && r9700_->pend_ckpt[slot].dma_inflight) {
+        if (!shared && r9700_ && slot < static_cast<int>(r9700_->pend_ckpt.size()) && r9700_->pend_ckpt[slot].dma_inflight) {
             (void)hipStreamWaitEvent(stream_, r9700_->pend_ckpt[slot].ev_dma_done, 0);
             r9700_->pend_ckpt[slot].dma_inflight = false;
         }
@@ -3702,6 +3726,363 @@ public:
         sl.tree_ema_gain = 1.25f;
         sl.tree_cool_rem = 0;
         return true;
+    }
+
+    // ---- INK-18 (#7233 / #7620): Host RAM conversation parking + conversation cache serialization on HIP ----
+    struct HipParked final : public ParkedState {
+        int seq_len = 0;
+        int dspark_len = 0;
+        int fp8 = 0;
+        int n_swa_visits = 0, swa_mpp = 0, n_glob_visits = 0, n_gpages = 0, n_visits = 0, kv_dim = 0, hidden = 0;
+        std::vector<uint8_t> swa_present;  // [n_swa_visits * swa_mpp], 1 if mapped
+        std::vector<uint8_t> swa_k, swa_v, swa_ks, swa_vs;
+        std::vector<uint8_t> glob_k, glob_v, glob_ks, glob_vs;
+        std::vector<uint8_t> sc_k, sc_v, sc_attn, sc_mlp;
+
+        size_t bytes() const override {
+            return swa_present.size() + swa_k.size() + swa_v.size() + swa_ks.size() + swa_vs.size() +
+                   glob_k.size() + glob_v.size() + glob_ks.size() + glob_vs.size() +
+                   sc_k.size() + sc_v.size() + sc_attn.size() + sc_mlp.size();
+        }
+
+        bool serialize(std::vector<uint8_t>& out) const override {
+            static constexpr char kMagic[8] = {'H','I','P','P','0','0','0','1'};
+            const int32_t hdr[10] = {seq_len, dspark_len, fp8, n_swa_visits, swa_mpp, n_glob_visits, n_gpages, n_visits, kv_dim, hidden};
+            const std::vector<uint8_t>* vecs[13] = {
+                &swa_present, &swa_k, &swa_v, &swa_ks, &swa_vs,
+                &glob_k, &glob_v, &glob_ks, &glob_vs,
+                &sc_k, &sc_v, &sc_attn, &sc_mlp
+            };
+            size_t total = 8 + sizeof(hdr) + 13 * sizeof(uint64_t);
+            for (const auto* v : vecs) total += v->size();
+            try { out.resize(total); } catch (const std::bad_alloc&) { return false; }
+            size_t off = 0;
+            std::memcpy(out.data() + off, kMagic, 8); off += 8;
+            std::memcpy(out.data() + off, hdr, sizeof(hdr)); off += sizeof(hdr);
+            for (const auto* v : vecs) {
+                const uint64_t sz = static_cast<uint64_t>(v->size());
+                std::memcpy(out.data() + off, &sz, sizeof(sz)); off += sizeof(sz);
+            }
+            for (const auto* v : vecs) {
+                if (!v->empty()) { std::memcpy(out.data() + off, v->data(), v->size()); off += v->size(); }
+            }
+            return true;
+        }
+
+        static std::unique_ptr<HipParked> from_bytes(const uint8_t* p, size_t n) {
+            static constexpr char kMagic[8] = {'H','I','P','P','0','0','0','1'};
+            constexpr size_t kMinHdr = 8 + 10 * sizeof(int32_t) + 13 * sizeof(uint64_t);
+            if (!p || n < kMinHdr || std::memcmp(p, kMagic, 8) != 0) return nullptr;
+            auto st = std::make_unique<HipParked>();
+            size_t off = 8;
+            int32_t hdr[10]{};
+            std::memcpy(hdr, p + off, sizeof(hdr)); off += sizeof(hdr);
+            st->seq_len = hdr[0]; st->dspark_len = hdr[1]; st->fp8 = hdr[2];
+            st->n_swa_visits = hdr[3]; st->swa_mpp = hdr[4]; st->n_glob_visits = hdr[5];
+            st->n_gpages = hdr[6]; st->n_visits = hdr[7]; st->kv_dim = hdr[8]; st->hidden = hdr[9];
+            if (st->seq_len <= 0 || st->n_swa_visits <= 0 || st->swa_mpp <= 0 ||
+                st->n_glob_visits <= 0 || st->n_gpages <= 0 || st->n_visits <= 0 ||
+                st->kv_dim <= 0 || st->hidden <= 0) return nullptr;
+            uint64_t szs[13]{};
+            std::memcpy(szs, p + off, sizeof(szs)); off += sizeof(szs);
+            uint64_t sum = 0;
+            for (int i = 0; i < 13; ++i) {
+                if (szs[i] > n - off || sum > n - off - szs[i]) return nullptr;
+                sum += szs[i];
+            }
+            if (off + sum != n) return nullptr;
+            std::vector<uint8_t>* vecs[13] = {
+                &st->swa_present, &st->swa_k, &st->swa_v, &st->swa_ks, &st->swa_vs,
+                &st->glob_k, &st->glob_v, &st->glob_ks, &st->glob_vs,
+                &st->sc_k, &st->sc_v, &st->sc_attn, &st->sc_mlp
+            };
+            try {
+                for (int i = 0; i < 13; ++i) {
+                    vecs[i]->resize(static_cast<size_t>(szs[i]));
+                    if (szs[i] > 0) {
+                        std::memcpy(vecs[i]->data(), p + off, static_cast<size_t>(szs[i]));
+                        off += static_cast<size_t>(szs[i]);
+                    }
+                }
+            } catch (const std::bad_alloc&) {
+                return nullptr;
+            }
+            return st;
+        }
+    };
+
+    bool can_park() const override {
+        return !ep2_active_ && !swa_pools_.empty() && !glob_pools_.empty() && max_slots_ <= kPromptCkptMaxSlots;
+    }
+
+    std::string conversation_identity() const override {
+        if (!can_park()) return std::string();
+        const uint16_t one = 1;
+        if (*reinterpret_cast<const uint8_t*>(&one) != 1) return std::string();
+        char b[256];
+        std::snprintf(b, sizeof(b), "hip;kvdtype=%d;swa_ring=%d;visits=%d;swa=%d;glob=%d;kvdim=%d;hidden=%d",
+                      static_cast<int>(default_kv_dtype_), swa_ring_, c_.n_visits, c_.n_swa_visits, c_.n_global_visits,
+                      c_.n_kv * c_.head_dim, c_.hidden);
+        return b;
+    }
+
+    std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) override {
+        if (!can_park() || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= static_cast<int>(ckpts_.size())) return nullptr;
+        PromptCkpt& ck = ckpts_[slot];
+        if (!ck.valid || ck.seq_len != seq_len) return nullptr;
+        if (r9700_ && slot < static_cast<int>(r9700_->pend_ckpt.size()) && r9700_->pend_ckpt[slot].dma_inflight) {
+            (void)hipStreamWaitEvent(stream_, r9700_->pend_ckpt[slot].ev_dma_done, 0);
+            r9700_->pend_ckpt[slot].dma_inflight = false;
+        }
+        if (hipStreamSynchronize(stream_) != hipSuccess) { (void)hipGetLastError(); return nullptr; }
+        const int n_swa = static_cast<int>(swa_pools_.size());
+        const int swa_mpp = swa_pools_[0].max_pages_per_slot;
+        const int n_glob = static_cast<int>(glob_pools_.size());
+        const int glob_mpp = glob_pools_[0].max_pages_per_slot;
+        const int n_gpages = (seq_len + kKvPageTokens - 1) / kKvPageTokens;
+        if (n_gpages > glob_mpp) return nullptr;
+        const bool fp8 = swa_pools_[0].is_fp8;
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const size_t page_b = static_cast<size_t>(kKvPageTokens) * kv_dim * (fp8 ? 1u : 2u);
+        const size_t sc_page_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
+        const size_t swa_kv_tot = static_cast<size_t>(n_swa) * swa_mpp * page_b;
+        const size_t swa_sc_tot = fp8 ? static_cast<size_t>(n_swa) * swa_mpp * sc_page_b : 0u;
+        const size_t glob_kv_tot = static_cast<size_t>(n_glob) * n_gpages * page_b;
+        const size_t glob_sc_tot = fp8 ? static_cast<size_t>(n_glob) * n_gpages * sc_page_b : 0u;
+        const size_t sc_kv_b = static_cast<size_t>(c_.n_visits) * 3u * kv_dim * sizeof(uint16_t);
+        const size_t sc_h_b  = static_cast<size_t>(c_.n_visits) * 3u * c_.hidden * sizeof(uint16_t);
+        if (ck.phys.size() != static_cast<size_t>(n_swa) * swa_mpp) return nullptr;
+
+        auto parked = std::make_unique<HipParked>();
+        parked->seq_len = seq_len;
+        parked->dspark_len = ck.dspark_len;
+        parked->fp8 = fp8 ? 1 : 0;
+        parked->n_swa_visits = n_swa;
+        parked->swa_mpp = swa_mpp;
+        parked->n_glob_visits = n_glob;
+        parked->n_gpages = n_gpages;
+        parked->n_visits = c_.n_visits;
+        parked->kv_dim = kv_dim;
+        parked->hidden = c_.hidden;
+        try {
+            parked->swa_present.assign(ck.phys.size(), 0);
+            for (size_t i = 0; i < ck.phys.size(); ++i) parked->swa_present[i] = (ck.phys[i] >= 0) ? 1u : 0u;
+            parked->swa_k.resize(swa_kv_tot);
+            parked->swa_v.resize(swa_kv_tot);
+            if (fp8) { parked->swa_ks.resize(swa_sc_tot); parked->swa_vs.resize(swa_sc_tot); }
+            parked->glob_k.resize(glob_kv_tot);
+            parked->glob_v.resize(glob_kv_tot);
+            if (fp8) { parked->glob_ks.resize(glob_sc_tot); parked->glob_vs.resize(glob_sc_tot); }
+            parked->sc_k.resize(sc_kv_b); parked->sc_v.resize(sc_kv_b);
+            parked->sc_attn.resize(sc_h_b); parked->sc_mlp.resize(sc_h_b);
+        } catch (const std::bad_alloc&) {
+            return nullptr;
+        }
+        // Copy SWA checkpoint data
+        if (ck.on_dev) {
+            if (hipMemcpy(parked->swa_k.data(), ck.d_k.dev_ptr, swa_kv_tot, hipMemcpyDeviceToHost) != hipSuccess ||
+                hipMemcpy(parked->swa_v.data(), ck.d_v.dev_ptr, swa_kv_tot, hipMemcpyDeviceToHost) != hipSuccess ||
+                (fp8 && (hipMemcpy(parked->swa_ks.data(), ck.d_ks.dev_ptr, swa_sc_tot, hipMemcpyDeviceToHost) != hipSuccess ||
+                         hipMemcpy(parked->swa_vs.data(), ck.d_vs.dev_ptr, swa_sc_tot, hipMemcpyDeviceToHost) != hipSuccess))) {
+                (void)hipGetLastError(); return nullptr;
+            }
+        } else {
+            std::memcpy(parked->swa_k.data(), ck.h_k, swa_kv_tot);
+            std::memcpy(parked->swa_v.data(), ck.h_v, swa_kv_tot);
+            if (fp8) {
+                std::memcpy(parked->swa_ks.data(), ck.h_ks, swa_sc_tot);
+                std::memcpy(parked->swa_vs.data(), ck.h_vs, swa_sc_tot);
+            }
+        }
+        // Copy ShortConv checkpoint state D2H
+        if (hipMemcpy(parked->sc_k.data(), ck.sc_k.dev_ptr, sc_kv_b, hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(parked->sc_v.data(), ck.sc_v.dev_ptr, sc_kv_b, hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(parked->sc_attn.data(), ck.sc_attn.dev_ptr, sc_h_b, hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(parked->sc_mlp.data(), ck.sc_mlp.dev_ptr, sc_h_b, hipMemcpyDeviceToHost) != hipSuccess) {
+            (void)hipGetLastError(); return nullptr;
+        }
+        // Copy global KV pages [0, n_gpages) D2H
+        for (int i = 0; i < n_glob; ++i) {
+            const VisitKvPool& kvp = glob_pools_[i];
+            const int32_t* row = kvp.h_pt.data() + static_cast<size_t>(slot) * glob_mpp;
+            for (int lp = 0; lp < n_gpages; ++lp) {
+                const int32_t ph = row[lp];
+                if (ph < 0) return nullptr;
+                const size_t dst_idx = static_cast<size_t>(i) * n_gpages + lp;
+                if (hipMemcpy(parked->glob_k.data() + dst_idx * page_b,
+                              static_cast<const uint8_t*>(kvp.k_pool.dev_ptr) + static_cast<size_t>(ph) * page_b,
+                              page_b, hipMemcpyDefault) != hipSuccess ||
+                    hipMemcpy(parked->glob_v.data() + dst_idx * page_b,
+                              static_cast<const uint8_t*>(kvp.v_pool.dev_ptr) + static_cast<size_t>(ph) * page_b,
+                              page_b, hipMemcpyDefault) != hipSuccess) {
+                    (void)hipGetLastError(); return nullptr;
+                }
+                if (fp8) {
+                    if (hipMemcpy(parked->glob_ks.data() + dst_idx * sc_page_b,
+                                  static_cast<const uint8_t*>(kvp.k_scales.dev_ptr) + static_cast<size_t>(ph) * sc_page_b,
+                                  sc_page_b, hipMemcpyDefault) != hipSuccess ||
+                        hipMemcpy(parked->glob_vs.data() + dst_idx * sc_page_b,
+                                  static_cast<const uint8_t*>(kvp.v_scales.dev_ptr) + static_cast<size_t>(ph) * sc_page_b,
+                                  sc_page_b, hipMemcpyDefault) != hipSuccess) {
+                        (void)hipGetLastError(); return nullptr;
+                    }
+                }
+            }
+        }
+        ck.valid = false;
+        return parked;
+    }
+
+    std::unique_ptr<ParkedState> parked_from_bytes(const uint8_t* p, size_t n) override {
+        if (!can_park()) return nullptr;
+        auto hp = HipParked::from_bytes(p, n);
+        if (!hp) return nullptr;
+        const bool fp8 = swa_pools_[0].is_fp8;
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const int n_swa = static_cast<int>(swa_pools_.size());
+        const int swa_mpp = swa_pools_[0].max_pages_per_slot;
+        const int n_glob = static_cast<int>(glob_pools_.size());
+        const int n_gpages = (hp->seq_len + kKvPageTokens - 1) / kKvPageTokens;
+        if (hp->seq_len > max_ctx_ || (hp->fp8 != 0) != fp8 ||
+            hp->n_swa_visits != n_swa || hp->swa_mpp != swa_mpp ||
+            hp->n_glob_visits != n_glob || hp->n_gpages != n_gpages ||
+            hp->n_visits != c_.n_visits || hp->kv_dim != kv_dim || hp->hidden != c_.hidden) {
+            return nullptr;
+        }
+        const size_t page_b = static_cast<size_t>(kKvPageTokens) * kv_dim * (fp8 ? 1u : 2u);
+        const size_t sc_page_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
+        if (hp->swa_present.size() != static_cast<size_t>(n_swa) * swa_mpp ||
+            hp->swa_k.size() != static_cast<size_t>(n_swa) * swa_mpp * page_b ||
+            hp->swa_v.size() != hp->swa_k.size() ||
+            hp->glob_k.size() != static_cast<size_t>(n_glob) * n_gpages * page_b ||
+            hp->glob_v.size() != hp->glob_k.size() ||
+            hp->sc_k.size() != static_cast<size_t>(c_.n_visits) * 3u * kv_dim * sizeof(uint16_t) ||
+            hp->sc_v.size() != hp->sc_k.size() ||
+            hp->sc_attn.size() != static_cast<size_t>(c_.n_visits) * 3u * c_.hidden * sizeof(uint16_t) ||
+            hp->sc_mlp.size() != hp->sc_attn.size()) {
+            return nullptr;
+        }
+        if (fp8 && (hp->swa_ks.size() != static_cast<size_t>(n_swa) * swa_mpp * sc_page_b ||
+                    hp->swa_vs.size() != hp->swa_ks.size() ||
+                    hp->glob_ks.size() != static_cast<size_t>(n_glob) * n_gpages * sc_page_b ||
+                    hp->glob_vs.size() != hp->glob_ks.size())) {
+            return nullptr;
+        }
+        return hp;
+    }
+
+    bool unpark_slot(int slot, int seq_len, ParkedState& st) override {
+        if (!can_park() || slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return false;
+        auto* hp = dynamic_cast<HipParked*>(&st);
+        if (!hp || hp->seq_len != seq_len) return false;
+        const bool fp8 = swa_pools_[0].is_fp8;
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const int n_swa = static_cast<int>(swa_pools_.size());
+        const int swa_mpp = swa_pools_[0].max_pages_per_slot;
+        const int n_glob = static_cast<int>(glob_pools_.size());
+        const int n_gpages = (seq_len + kKvPageTokens - 1) / kKvPageTokens;
+        if ((hp->fp8 != 0) != fp8 || hp->n_swa_visits != n_swa || hp->swa_mpp != swa_mpp ||
+            hp->n_glob_visits != n_glob || hp->n_gpages != n_gpages || hp->kv_dim != kv_dim || hp->hidden != c_.hidden) {
+            return false;
+        }
+        const size_t kv_headroom = !mem_info_.is_uma ? (768ULL << 20) : 0u;
+        std::string gerr;
+        for (int i = 0; i < n_swa; ++i) {
+            for (int lp = 0; lp < swa_mpp; ++lp) {
+                if (hp->swa_present[static_cast<size_t>(i) * swa_mpp + lp]) {
+                    if (!swa_pools_[i].ensure_page(slot, lp, stream_, gerr, kv_headroom)) return false;
+                }
+            }
+            if (!swa_pools_[i].sync_pt(stream_, gerr)) return false;
+        }
+        for (int i = 0; i < n_glob; ++i) {
+            for (int lp = 0; lp < n_gpages; ++lp) {
+                if (!glob_pools_[i].ensure_page(slot, lp, stream_, gerr, kv_headroom)) return false;
+            }
+            if (!glob_pools_[i].sync_pt(stream_, gerr)) return false;
+        }
+        if (hipStreamSynchronize(stream_) != hipSuccess) { (void)hipGetLastError(); return false; }
+
+        const size_t page_b = static_cast<size_t>(kKvPageTokens) * kv_dim * (fp8 ? 1u : 2u);
+        const size_t sc_page_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
+        for (int i = 0; i < n_glob; ++i) {
+            VisitKvPool& kvp = glob_pools_[i];
+            const int32_t* row = kvp.h_pt.data() + static_cast<size_t>(slot) * kvp.max_pages_per_slot;
+            for (int lp = 0; lp < n_gpages; ++lp) {
+                const int32_t ph = row[lp];
+                if (ph < 0) return false;
+                const size_t src_idx = static_cast<size_t>(i) * n_gpages + lp;
+                if (hipMemcpy(static_cast<uint8_t*>(kvp.k_pool.dev_ptr) + static_cast<size_t>(ph) * page_b,
+                              hp->glob_k.data() + src_idx * page_b, page_b, hipMemcpyDefault) != hipSuccess ||
+                    hipMemcpy(static_cast<uint8_t*>(kvp.v_pool.dev_ptr) + static_cast<size_t>(ph) * page_b,
+                              hp->glob_v.data() + src_idx * page_b, page_b, hipMemcpyDefault) != hipSuccess) {
+                    (void)hipGetLastError(); return false;
+                }
+                if (fp8) {
+                    if (hipMemcpy(static_cast<uint8_t*>(kvp.k_scales.dev_ptr) + static_cast<size_t>(ph) * sc_page_b,
+                                  hp->glob_ks.data() + src_idx * sc_page_b, sc_page_b, hipMemcpyDefault) != hipSuccess ||
+                        hipMemcpy(static_cast<uint8_t*>(kvp.v_scales.dev_ptr) + static_cast<size_t>(ph) * sc_page_b,
+                                  hp->glob_vs.data() + src_idx * sc_page_b, sc_page_b, hipMemcpyDefault) != hipSuccess) {
+                        (void)hipGetLastError(); return false;
+                    }
+                }
+            }
+        }
+        // Populate ckpts_[slot] with the parked SWA & ShortConv state, mapped to the slot's current physical SWA pages
+        if (static_cast<int>(ckpts_.size()) < max_slots_) ckpts_.resize(max_slots_);
+        PromptCkpt& ck = ckpts_[slot];
+        ck.valid = false;
+        const size_t swa_kv_tot = hp->swa_k.size();
+        const size_t swa_sc_tot = fp8 ? hp->swa_ks.size() : 0u;
+        const bool try_vram_ckpt = (r9700_v2() && max_slots_ == 1 && !mem_info_.is_uma && !swa_pools_[0].host_offload);
+        if (!(try_vram_ckpt && ck.alloc_dev(swa_kv_tot, swa_sc_tot)) && !ck.alloc_host(swa_kv_tot, swa_sc_tot)) return false;
+        const size_t sc_kv_b = hp->sc_k.size();
+        const size_t sc_h_b  = hp->sc_attn.size();
+        if (!ck.sc_k.dev_ptr) {
+            if (alloc_gpu_buffer(ck.sc_k, sc_kv_b, mem_info_.is_uma) != hipSuccess ||
+                alloc_gpu_buffer(ck.sc_v, sc_kv_b, mem_info_.is_uma) != hipSuccess ||
+                alloc_gpu_buffer(ck.sc_attn, sc_h_b, mem_info_.is_uma) != hipSuccess ||
+                alloc_gpu_buffer(ck.sc_mlp, sc_h_b, mem_info_.is_uma) != hipSuccess) {
+                (void)hipGetLastError();
+                ck.release();
+                return false;
+            }
+        }
+        if (ck.on_dev) {
+            if (hipMemcpy(ck.d_k.dev_ptr, hp->swa_k.data(), swa_kv_tot, hipMemcpyHostToDevice) != hipSuccess ||
+                hipMemcpy(ck.d_v.dev_ptr, hp->swa_v.data(), swa_kv_tot, hipMemcpyHostToDevice) != hipSuccess ||
+                (fp8 && (hipMemcpy(ck.d_ks.dev_ptr, hp->swa_ks.data(), swa_sc_tot, hipMemcpyHostToDevice) != hipSuccess ||
+                         hipMemcpy(ck.d_vs.dev_ptr, hp->swa_vs.data(), swa_sc_tot, hipMemcpyHostToDevice) != hipSuccess))) {
+                (void)hipGetLastError(); return false;
+            }
+        } else {
+            std::memcpy(ck.h_k, hp->swa_k.data(), swa_kv_tot);
+            std::memcpy(ck.h_v, hp->swa_v.data(), swa_kv_tot);
+            if (fp8) {
+                std::memcpy(ck.h_ks, hp->swa_ks.data(), swa_sc_tot);
+                std::memcpy(ck.h_vs, hp->swa_vs.data(), swa_sc_tot);
+            }
+        }
+        if (hipMemcpy(ck.sc_k.dev_ptr, hp->sc_k.data(), sc_kv_b, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(ck.sc_v.dev_ptr, hp->sc_v.data(), sc_kv_b, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(ck.sc_attn.dev_ptr, hp->sc_attn.data(), sc_h_b, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(ck.sc_mlp.dev_ptr, hp->sc_mlp.data(), sc_h_b, hipMemcpyHostToDevice) != hipSuccess) {
+            (void)hipGetLastError(); return false;
+        }
+        ck.phys.assign(static_cast<size_t>(n_swa) * swa_mpp, -1);
+        for (int i = 0; i < n_swa; ++i) {
+            const int32_t* row = swa_pools_[i].h_pt.data() + static_cast<size_t>(slot) * swa_mpp;
+            for (int lp = 0; lp < swa_mpp; ++lp) {
+                if (hp->swa_present[static_cast<size_t>(i) * swa_mpp + lp]) {
+                    ck.phys[static_cast<size_t>(i) * swa_mpp + lp] = row[lp];
+                }
+            }
+        }
+        ck.seq_len = seq_len;
+        ck.dspark_len = hp->dspark_len;
+        ck.valid = true;
+        if (slot < static_cast<int>(shared_ckpts_.size())) shared_ckpts_[slot].valid = false;
+        return restore_ckpt_impl(slot, seq_len, false);
     }
 
     // R9700: the new fast kernel paths (--fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1, or one of their switches set by hand) may run. False in EXACT and in the 0.2.23 default.
@@ -3867,12 +4248,15 @@ public:
             }
             return true;
         }
-        // A prompt checkpoint is only valid while nothing below its seq_len is written again.
-        if (!ckpts_.empty()) {
+        // A prompt/shared checkpoint is only valid while nothing below its seq_len is written again.
+        if (!ckpts_.empty() || !shared_ckpts_.empty()) {
             for (int b = 0; b < B_tot; ++b) {
                 const int s = batch.slot_ids[b];
                 if (s >= 0 && s < static_cast<int>(ckpts_.size()) && ckpts_[s].valid && batch.pos[b] < ckpts_[s].seq_len) {
                     ckpts_[s].valid = false;
+                }
+                if (s >= 0 && s < static_cast<int>(shared_ckpts_.size()) && shared_ckpts_[s].valid && batch.pos[b] < shared_ckpts_[s].seq_len) {
+                    shared_ckpts_[s].valid = false;
                 }
             }
         }
@@ -3965,11 +4349,14 @@ public:
             }
             return true;
         }
-        if (!ckpts_.empty()) {
+        if (!ckpts_.empty() || !shared_ckpts_.empty()) {
             for (int b = 0; b < B_tot; ++b) {
                 const int s = batch.slot_ids[b];
                 if (s >= 0 && s < static_cast<int>(ckpts_.size()) && ckpts_[s].valid && batch.pos[b] < ckpts_[s].seq_len) {
                     ckpts_[s].valid = false;
+                }
+                if (s >= 0 && s < static_cast<int>(shared_ckpts_.size()) && shared_ckpts_[s].valid && batch.pos[b] < shared_ckpts_[s].seq_len) {
+                    shared_ckpts_[s].valid = false;
                 }
             }
         }
@@ -15715,6 +16102,8 @@ private:
         slots_.clear();
         for (auto& ck : ckpts_) ck.release();
         ckpts_.clear();
+        for (auto& ck : shared_ckpts_) ck.release();
+        shared_ckpts_.clear();
         for (auto& p : swa_pools_) p.release();
         for (auto& p : glob_pools_) p.release();
         swa_pools_.clear(); glob_pools_.clear();
@@ -16073,6 +16462,7 @@ private:
         }
     };
     std::vector<PromptCkpt> ckpts_;
+    std::vector<PromptCkpt> shared_ckpts_;
 
     int scratch_B_ = 0;
     int sc_moe_gu_cap_ = 0;
