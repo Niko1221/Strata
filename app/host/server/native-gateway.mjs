@@ -20,14 +20,31 @@ function engineFetch(url,{signal,body,...options}){
  }).then(reply=>new Response(Readable.toWeb(reply),{status:reply.statusCode,headers:reply.headers}));
 }
 /* #5661: mcpAllowed(model) says whether this request may use the model's MCP tools (serving.mjs mcpToolsAllowed); without it they stay off. */
-export async function nativeGateway({req,res,path,body,control,serving,fetcher=engineFetch,mcpAllowed=()=>false}){
+/* G-37 (#6332, #6931, #7078, #7914): optional `hotSwitch(asked, signal)` is supplied ONLY when opt-in `serving.hotSwitchModels` is enabled. */
+export async function nativeGateway({req,res,path,body,control,serving,fetcher=engineFetch,mcpAllowed=()=>false,hotSwitch=null}){
+ const abort=new AbortController(),started=Date.now();let sawDone=false;/* #4690: a client that hangs up after `data: [DONE]` (the OpenAI SDK does) has the whole answer: that is not a cancel. */res.on('close',()=>{if(!res.writableEnded&&!sawDone)abort.abort();});
  let instance;try{instance=control.resolveInstance(body.model);}catch(e){/* #5312: an Anthropic client sends a model name of its own (Claude Desktop: claude-5-5-sonnet) and cannot change it: with exactly one model loaded the route answers with it.
    FIX-APP A4 (0.2.16 test round): the same for chat completions and responses, as `strata serve` has always done ("Other names are still served"): an app that sends "gpt-4o" or "x" to the one
    loaded model got HTTP 400 here but works against the Terminal's server. With two or more loaded, an unknown name stays a 400, and it names the loaded IDs. */
   /* #6778 / #6621: but a name that is one of Strata's own catalog ids (another size, "iq3_s" while "iq2_xs" is loaded) is a request for THAT model: the loaded one does not answer it, the error says what is loaded
      (the same rule as `strata serve`, model-ids.mjs). A placeholder from another app still gets the loaded model. */
   const notFound=e.message==='Choose a loaded model ID.'||e.message.startsWith('This alias matches');
-  if(body.model&&notFound&&looksLikeStrataModelId(body.model)){
+  if(body.model&&notFound&&typeof hotSwitch==='function'){
+   let ready=[];try{ready=(control.readyInstances?.()??control.state?.().instances?.filter(i=>i.status==='ready')??[]);}catch{ready=[];}
+   const matches=ready.filter(i=>matchesLoadedInstance(body.model,i));
+   if(matches.length===1){try{instance=control.resolveInstance(matches[0].id);}catch{}}
+   if(!instance&&matches.length===0){
+    try{
+     const switched=await hotSwitch(body.model,abort.signal);
+     if(switched)instance=switched;
+    }catch(switchErr){
+     const status=Number.isInteger(switchErr?.status)&&switchErr.status>=400&&switchErr.status<600?switchErr.status:503;
+     if(!res.headersSent){res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:String(switchErr?.message??switchErr),type:'server_error',param:'model',code:switchErr?.code??'model_switch_failed'}}));}
+     return;
+    }
+   }
+  }
+  if(!instance&&body.model&&notFound&&looksLikeStrataModelId(body.model)){
    let ready=[];try{ready=(control.readyInstances?.()??control.state?.().instances?.filter(i=>i.status==='ready')??[]);}catch{ready=[];}
    const matches=ready.filter(i=>matchesLoadedInstance(body.model,i));
    if(matches.length===1){try{instance=control.resolveInstance(matches[0].id);}catch{}}
@@ -36,7 +53,6 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=e
   }
   if(!instance&&body.model){try{instance=control.resolveInstance(undefined);}catch{}}
   if(!instance){res.writeHead(400,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:unknownModelMessage(e,body.model,control),type:'invalid_request_error',param:'model',code:null}}));return;}}
- const abort=new AbortController(),started=Date.now();let sawDone=false;/* #4690: a client that hangs up after `data: [DONE]` (the OpenAI SDK does) has the whole answer: that is not a cancel. */res.on('close',()=>{if(!res.writableEnded&&!sawDone)abort.abort();});
  const entry=serving.open({client:classifyClient(req.headers),apiKeyLabel:maskApiKeyLabel(req.headers),endpoint:path.slice(3),model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>abort.abort()});
  let tokensIn=null,tokensOut=null,tps=null,promptTps=null;
  const observe=value=>{/* Anthropic's stream carries the prompt count in message_start (message.usage) and only the output count in message_delta (usage): both are read (#4678). */for(const usage of [value.message?.usage,value.usage??value.response?.usage])if(usage){tokensIn=usage.prompt_tokens??usage.input_tokens??tokensIn;tokensOut=usage.completion_tokens??usage.output_tokens??tokensOut;}if(value.timings){tps=value.timings.predicted_per_second??tps;promptTps=value.timings.prompt_per_second??promptTps;}};

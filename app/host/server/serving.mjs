@@ -87,6 +87,11 @@ export function state() {
     requests: [...requests].reverse(),
     apiKeyUsage: [...apiKeyStats.values()].sort((a, b) => b.requests - a.requests || b.tokensOut - a.tokensOut),
     pauseServing: !!s.serving?.pauseServing,
+    /** G-37 (#6332, #6931, #7078, #7914): opt-in multi-model hot-switch on the unified API endpoint (OFF by default). */
+    hotSwitchModels: s.serving?.hotSwitchModels === true,
+    hotSwitchTimeoutMs: Number.isFinite(Number(s.serving?.hotSwitchTimeoutMs))
+      ? Math.max(10_000, Math.min(600_000, Math.round(Number(s.serving.hotSwitchTimeoutMs))))
+      : 120_000,
     mcpTools: Array.isArray(s.serving?.mcpTools) ? [...s.serving.mcpTools] : [],
     trustedOrigins: Array.isArray(s.serving?.trustedOrigins) ? [...s.serving.trustedOrigins] : [],
   };
@@ -106,6 +111,12 @@ export function patch(body) {
   else if (typeof body.apiKey === 'string' && body.apiKey.trim()) serving.apiKey = body.apiKey.trim();
   else if (body.generateKey) serving.apiKey = `sk-strata-${randomBytes(12).toString('hex')}`;
   if (typeof body.pauseServing === 'boolean') serving.pauseServing = body.pauseServing;
+  if (typeof body.hotSwitchModels === 'boolean') serving.hotSwitchModels = body.hotSwitchModels;
+  if (body.hotSwitchTimeoutMs !== undefined) {
+    const ms = Number(body.hotSwitchTimeoutMs);
+    if (!Number.isFinite(ms) || ms < 10_000 || ms > 600_000) throw new Error('Model switch timeout must be between 10 and 600 seconds.');
+    serving.hotSwitchTimeoutMs = Math.round(ms);
+  }
   // The origins of pages that may use /v1 without an API key besides this app's own (as strata serve's trusted_origins): exact
   // http(s) origins, at most 32. No UI; set through PATCH /api/serving.
   if (Array.isArray(body.trustedOrigins)) serving.trustedOrigins = [...new Set(body.trustedOrigins.map(trustedOrigin).filter(Boolean))].slice(0, 32);

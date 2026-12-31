@@ -112,7 +112,8 @@ import { createEngineLibrary } from './engine-library.mjs';
 import { forbidden as acquisitionForbidden } from './acquisition.mjs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { nativeGateway } from './native-gateway.mjs';
-import { nativeModelEntries, lazyModelEntries } from './native-models.mjs';
+import { nativeModelEntries, lazyModelEntries, installedModelEntries } from './native-models.mjs';
+import { createHotSwitcher, readyInstalledModels } from './hot-switch.mjs';
 import { apiPath } from './api-paths.mjs';
 import { appHostAnswers, findFreePort, listenProblem } from './ports.mjs';
 import { validateChatImages } from './chat-images.mjs';
@@ -297,6 +298,7 @@ const fileDownloads=createDownloads({control});
 let catalogDownloads=null;
 const native=createNativeControl({control,apiKey:()=>store.get().serving?.apiKey??null,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>{catalogDownloads?.syncFromNative();hub.send('native',value);}});
 catalogDownloads=createCatalogDownloadQueue({directory:store.DATA_DIR,native,log:msg=>{try{console.log(msg);}catch{}}});
+const hotSwitcher = createHotSwitcher({ control: native, serving, log: msg => { try { console.log(msg); } catch {} } });
 const engineLibrary = createEngineLibrary({ control, native, otherWork: () =>
   agent.runningTurns().length > 0 || serving.state().requests.some(r => ['queued', 'generating'].includes(r.state)) });
 /* The Harness is a component of its own (STRATA_HARNESS_DIR). When it is missing the chat goes the direct way and says so, never to another model. */
@@ -3270,25 +3272,50 @@ async function openai(req, res, path, method, via) {
 async function routeInference(req, res, path, method, via) {
   const maxBody = inferenceBodyLimit();
   const lazyList = typeof native.lazyModels === 'function' ? native.lazyModels() : [];
+  const servingSnap = serving.state();
+  const hotSwitchOn = servingSnap.hotSwitchModels === true;
+  const hotSwitchFn = hotSwitchOn
+    ? (asked, signal) => hotSwitcher.switchTo(asked, { signal, timeoutMs: servingSnap.hotSwitchTimeoutMs })
+    : null;
   if(native.state().instances.length){
-    if(path==='/v1/models'&&method==='GET'&&lazyList.length){const liveRows=nativeModelEntries(native.readyInstances());return json(res,200,{object:'list',data:[...liveRows,...lazyModelEntries(lazyList,new Set(liveRows.map(r=>r.id)))]});}
-    if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.readyInstances())});
-    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
-  } else if (lazyList.length) {
-    // #12568: when no instance is running yet but installed model(s) have `lazy_load: true`,
-    // keep them discoverable on /v1/models and auto-load on the first API request instead of 409.
+    if(path==='/v1/models'&&method==='GET'){
+      const liveRows=nativeModelEntries(native.readyInstances());
+      const seenIds=new Set(liveRows.map(r=>r.id));
+      const extraLazy=lazyList.length?lazyModelEntries(lazyList,seenIds):[];
+      for(const r of extraLazy)seenIds.add(r.id);
+      const extraInstalled=hotSwitchOn?installedModelEntries(readyInstalledModels(native),seenIds):[];
+      return json(res,200,{object:'list',data:[...liveRows,...extraLazy,...extraInstalled]});
+    }
+    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model),hotSwitch:hotSwitchFn});}
+  } else if (hotSwitchOn || lazyList.length) {
+    const installedList = hotSwitchOn ? readyInstalledModels(native) : [];
+    // #12568 (lazy_load) & G-37 (opt-in hot-switch): expose unloaded installed models on /v1/models and load on demand.
     if (path === '/v1/models' && method === 'GET') {
-      return json(res, 200, { object: 'list', data: lazyModelEntries(lazyList) });
+      const lazyRows = lazyModelEntries(lazyList);
+      const seenIds = new Set(lazyRows.map(r => r.id));
+      const installedRows = hotSwitchOn ? installedModelEntries(installedList, seenIds) : [];
+      return json(res, 200, { object: 'list', data: [...lazyRows, ...installedRows] });
     }
     if (method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/responses'].includes(path)) {
       if (store.get().serving?.pauseServing) return error(res, 503, 'New API requests are paused.');
       const body = await readBody(req, maxBody);
-      if (typeof native.ensureLazyLoaded === 'function') {
+      if (hotSwitchFn && body?.model) {
+        try {
+          await hotSwitchFn(body.model, undefined);
+        } catch (switchErr) {
+          const status = Number.isInteger(switchErr?.status) && switchErr.status >= 400 && switchErr.status < 600 ? switchErr.status : 503;
+          return json(res, status, { error: { message: String(switchErr?.message ?? switchErr), type: 'server_error', param: 'model', code: switchErr?.code ?? 'model_switch_failed' } });
+        }
+      }
+      if (!native.state().instances.length && lazyList.length && typeof native.ensureLazyLoaded === 'function') {
         await native.ensureLazyLoaded(body?.model);
       }
       if (native.state().instances.length) {
         if (path === '/v1/responses' && !native.state().capabilities.responses) return error(res, 501, 'Update the native Strata installation to use the Responses API.');
-        return nativeGateway({ req, res, path, body, control: native, serving, mcpAllowed: model => serving.mcpToolsAllowed(req, via, model) });
+        return nativeGateway({ req, res, path, body, control: native, serving, mcpAllowed: model => serving.mcpToolsAllowed(req, via, model), hotSwitch: hotSwitchFn });
+      }
+      if (hotSwitchOn && body?.model) {
+        return json(res, 404, { error: { message: `The model "${String(body.model).slice(0, 80)}" is not installed on this computer.`, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } });
       }
     }
   }

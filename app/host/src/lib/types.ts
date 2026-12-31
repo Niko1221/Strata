@@ -276,6 +276,9 @@ export interface ServingState {
   /** Per-API-key usage summary (#7067 / V-10), keyed strictly by masked display labels. */
   apiKeyUsage?: { name: string; requests: number; active: number; tokensIn: number; tokensOut: number; lastUsedAt: string | null }[];
   pauseServing: boolean;
+  /** G-37 (#6332, #6931, #7078): opt-in automatic model switching on API requests (OFF by default). */
+  hotSwitchModels?: boolean;
+  hotSwitchTimeoutMs?: number;
   /** #5661: models whose MCP tools an API client of this computer may use (opt-in, default none). */
   mcpTools?: string[];
   /** Origins of pages that may use /v1 without an API key besides the app's own (no UI; PATCH /api/serving). */

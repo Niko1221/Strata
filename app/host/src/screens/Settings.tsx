@@ -28,7 +28,7 @@ import { RamReserveSetting } from '../components/RamReserveSetting';
 import { HelperLimitSetting } from '../components/HelperLimitSetting';
 import { ChatDefaultsSetting } from '../components/ChatDefaultsSetting';
 import { LANGUAGES } from '../lib/i18n';
-import { setLanguage, setWhileBusy } from '../lib/store';
+import { setLanguage, setWhileBusy, setHotSwitchModels } from '../lib/store';
 import { UserRulesSetting } from '../components/UserRules';
 import { CONTENT_FONT_RANGE, setContentFontSize, setDensity, setReplyWidth, setFocus, setMotion, setShortcuts, setTheme, setTransparency, setUiScale, UI_SCALES, useStore, setSettingsSection } from '../lib/store';
 
@@ -45,6 +45,15 @@ const PANELS = [
 ] as const satisfies readonly {name: string; icon: IconName; sections: readonly string[]}[];
 type Panel = typeof PANELS[number]['name'];
 const panelId = (name: Panel) => name.replaceAll(' ', '-');
+
+function HotSwitchModelsSetting() {
+    const serving = useStore(s => s.serving);
+    const [busy, setBusy] = useState(false);
+    const on = serving?.hotSwitchModels === true;
+    return <button type="button" className="st-toggle" role="switch" aria-checked={on}
+      aria-label={tr('Switch local models on API request')} disabled={busy || !serving}
+      onClick={() => { setBusy(true); void setHotSwitchModels(!on).finally(() => setBusy(false)); }} />;
+}
 
 export function SettingsScreen() {
     return <SettingsDraftBoundary guardHistory><SettingsView /></SettingsDraftBoundary>;
@@ -126,6 +135,7 @@ function SettingsView() {
         ...(night.goOn !== undefined ? [{ section: 'General', label: 'Go on with goals after a restart', hint: 'Goals that were at work go on one minute after Strata starts. Off: they wait for you.', aliases: 'goal resume continue night start', control: <GoalNightSetting label="Go on with goals after a restart" name="goOn" night={night} set={setNight} /> }] : []),
         ...(night.awake !== undefined ? [{ section: 'General', label: 'Keep the computer awake for goals', hint: 'While a goal works, or waits for up to 12 hours. The screen may go dark. Not on battery, and not with the lid closed.', aliases: 'goal sleep standby power night', control: <GoalNightSetting label="Keep the computer awake for goals" name="awake" night={night} set={setNight} /> }] : []),
         { section: 'Local models', label: 'Auto-load last used model', hint: 'Only when the model is ready on disk.', aliases: 'setup startup model load automatic last used', control: <AutoLoadModelSetting /> },
+        { section: 'Local models', label: 'Switch local models on API request', hint: 'When an OpenAI or Anthropic API request names another installed local model, wait for active replies, unload the current model, and load the requested one automatically. Off by default.', aliases: 'hot switch swap api endpoint multi model load on demand v1 models', control: <HotSwitchModelsSetting /> },
         { section: 'All chats', label: 'Auto-generate short chat titles', hint: 'Uses the active model to name a new conversation with a short title after the first reply.', aliases: 'title chat name summary automatic generate', control: <AutoChatTitleSetting /> },
         { section: 'Update', label: 'Check for updates automatically', hint: 'Quietly checks once per day on startup whether a newer Strata release is available, without downloading anything.', aliases: 'auto update check release background version', control: <AutoUpdateCheckSetting /> },
         ...(shell?.desktop ? [{ section: 'General', label: 'App port', hint: 'The port Strata’s window and local address use. Leave it empty to let Strata choose (47831 when it is free). Applies the next time Strata starts.', aliases: 'network address 47831 localhost api', advanced: true, control: <PortSetting shell={shell} save={saveShell} /> }] : []),

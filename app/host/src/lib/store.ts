@@ -1520,6 +1520,10 @@ export async function pauseServing(paused: boolean) {
   receiveServing(await api.patch<ServingState>('/api/serving', { pauseServing: paused }));
 }
 
+export async function setHotSwitchModels(on: boolean) {
+  receiveServing(await api.patch<ServingState>('/api/serving', { hotSwitchModels: on }));
+}
+
 export async function cancelRequest(id: string) {
   receiveServing(await api.post<ServingState>(`/api/serving/requests/${encodeURIComponent(id)}/cancel`));
 }
