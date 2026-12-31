@@ -3950,7 +3950,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
     }
 
     int n_splits = 1;
-    if (T <= 4 && max_kv >= 128) n_splits = 8;
+    if (n_heads == 8 && T <= 8 && max_kv >= 128) n_splits = 16;  // TP=2: invariant across T=1..8 verify windows
+    else if (T <= 4 && max_kv >= 128) n_splits = 8;
     else if (T <= 16 && max_kv >= 512) n_splits = 4;
 
     dim3 grid(T * n_heads, n_splits);

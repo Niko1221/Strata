@@ -1,6 +1,9 @@
 // ncx_peer.cu - two-GPU routed experts for ncx (see ncx_peer.hpp)
 #include "ncx_peer.hpp"
 #include "ncx_sm120.hpp"
+#include "nc_kernels.cuh"
+
+#include <cublas_v2.h>
 
 #include <algorithm>
 #include <atomic>
@@ -363,6 +366,21 @@ PeerExperts::~PeerExperts() {
     }
     cudaSetDevice(dev1_);
     cudaStreamSynchronize(s1_);
+    if (head_on_) {
+        if (cb1_) cublasDestroy(reinterpret_cast<cublasHandle_t>(cb1_));
+        cudaFree(d_hq1_); cudaFree(d_hsc1_); cudaFree(d_hraw1_); cudaFree(d_hhi1_);
+        cudaFree(d_hsd1_); cudaFree(d_hsu1_); cudaFree(d_hbf1_);
+        cudaFree(d_hx1_); cudaFree(d_hxh1_); cudaFree(d_hlog1_);
+        cudaFree(d_hamax_id1_); cudaFree(d_hamax_val1_);
+        if (ev_hout_) cudaEventDestroy(ev_hout_);
+        if (h_hx_) cudaFreeHost(h_hx_);
+        if (h_hlog_) cudaFreeHost(h_hlog_);
+        if (h_hamax_id_) cudaFreeHost(h_hamax_id_);
+        if (h_hamax_val_) cudaFreeHost(h_hamax_val_);
+        cudaSetDevice(dev0_);
+        if (ev_hin_) cudaEventDestroy(ev_hin_);
+        cudaSetDevice(dev1_);
+    }
 #if defined(STRATA_USE_HIP)
     if (h_wts_) cudaFreeHost(h_wts_);
 #else
@@ -967,6 +985,323 @@ void PeerExperts::finish_slice_f64(int slot, int tc, const int32_t* d_ids0, cons
     k_accum_peer_f64<<<tc, 256, 0, st0>>>(d_yp0_[b], d_ids0, d_wts0, d_own1_ + (size_t)slot * n_exp_, 10, d_zacc0);
     PCK_FATAL(cudaEventRecord(ev_merge_[b], st0));
     merge_recorded_[b] = true;
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// 50/50 split LM head across GPU 0 and GPU 1 (#12512, NCX_PEER_HEAD_SPLIT)
+// ---------------------------------------------------------------------------------------------
+size_t PeerExperts::estimate_head_bytes(const Pack& pack, int n_rows, int K, bool r4_trunk) {
+#if defined(STRATA_USE_HIP)
+    (void)pack; (void)n_rows; (void)K; (void)r4_trunk;
+    return 0;
+#else
+    const Tensor* t = pack.find("output.weight");
+    if (!t) t = pack.find("model.output.weight");
+    if (!t || n_rows <= 0 || K <= 0) return 0;
+    size_t wbytes = 0;
+    if (code_is_gguf_iq(t->code) && (K % 256) == 0) {
+        const uint8_t r4c = r4_trunk ? r4_code_for(t->code) : 0;
+        if (r4c != 0) wbytes = ((size_t)n_rows * (size_t)K / 256u) * 144u;
+        else wbytes = (size_t)matrix_bytes(t->code, (uint64_t)n_rows, (uint64_t)K) + 16u;
+    } else if (t->code == C_S8_K && (K % 512) == 0) {
+        wbytes = (size_t)n_rows * (size_t)K + ((size_t)n_rows * (size_t)K / 64u) * 4u;
+    } else if (t->code == C_S4_K && (K % 512) == 0) {
+        const size_t nsb = (size_t)n_rows * (size_t)K / 256u;
+        wbytes = (size_t)n_rows * (size_t)K / 2u + nsb * 6u;
+    } else if (t->code == C_S3_K && (K % 512) == 0) {
+        const size_t nsb = (size_t)n_rows * (size_t)K / 256u;
+        wbytes = (size_t)n_rows * (size_t)K * 3u / 8u + nsb * 6u;
+    } else if (t->code == C_MXFP4 && (K % 512) == 0) {
+        wbytes = (size_t)n_rows * (size_t)K / 2u + (size_t)n_rows * (size_t)K / 32u;
+    } else {
+        wbytes = (size_t)n_rows * (size_t)K * 2u;  // BF16 fallback
+    }
+    const size_t scratch = (size_t)kHeadMaxM * (size_t)n_rows * 4u + (32ull << 20);  // logits buf + staging/margin
+    return wbytes + scratch;
+#endif
+}
+
+bool PeerExperts::init_head(const Pack& pack, int n_start, int n_rows, int K, bool r4_trunk, bool use_fused, bool sm120_v3_trunk, std::string& err) {
+#if defined(STRATA_USE_HIP)
+    (void)pack; (void)n_start; (void)n_rows; (void)K; (void)r4_trunk; (void)use_fused; (void)sm120_v3_trunk;
+    err = "NCX_PEER_HEAD_SPLIT is CUDA-only";
+    return false;
+#else
+    if (!inited_ || head_on_) return head_on_;
+    const Tensor* t = pack.find("output.weight");
+    if (!t) t = pack.find("model.output.weight");
+    if (!t) { err = "peer head split: output.weight not found"; return false; }
+    const int64_t full_rows = t->numel() / (int64_t)K;
+    if (n_start < 0 || n_rows <= 0 || (int64_t)n_start + (int64_t)n_rows > full_rows) {
+        err = "peer head split: row slice out of range";
+        return false;
+    }
+    const uint8_t* base_src = pack.ptr(*t);
+    if (!base_src) { err = "peer head split: output.weight has no host backing"; return false; }
+
+    PCK(cudaSetDevice(dev1_));
+    dm_init_slots(nullptr);  // ensure dev1_ has its own per-device dp4a / iqtrunk activation slots
+    head_n0_ = n_start;
+    head_n1_ = n_rows;
+    head_K_ = K;
+    head_use_fused_ = use_fused;
+    head_sm120_v3_ = sm120_v3_trunk;
+    head_fwht_ = (t->code == C_MXFP4) ? false : t->fwht;
+    head_bytes_ = 0;
+
+    uint8_t* d_tmp_stage = nullptr;
+    auto cleanup_fail = [&]() {
+        if (d_tmp_stage) { cudaFree(d_tmp_stage); d_tmp_stage = nullptr; }
+        if (cb1_) { cublasDestroy(reinterpret_cast<cublasHandle_t>(cb1_)); cb1_ = nullptr; }
+        cudaFree(d_hq1_); d_hq1_ = nullptr;
+        cudaFree(d_hsc1_); d_hsc1_ = nullptr;
+        cudaFree(d_hraw1_); d_hraw1_ = nullptr;
+        cudaFree(d_hhi1_); d_hhi1_ = nullptr;
+        cudaFree(d_hsd1_); d_hsd1_ = nullptr;
+        cudaFree(d_hsu1_); d_hsu1_ = nullptr;
+        cudaFree(d_hbf1_); d_hbf1_ = nullptr;
+        cudaFree(d_hx1_); d_hx1_ = nullptr;
+        cudaFree(d_hxh1_); d_hxh1_ = nullptr;
+        cudaFree(d_hlog1_); d_hlog1_ = nullptr;
+        cudaFree(d_hamax_id1_); d_hamax_id1_ = nullptr;
+        cudaFree(d_hamax_val1_); d_hamax_val1_ = nullptr;
+        if (ev_hout_) { cudaEventDestroy(ev_hout_); ev_hout_ = nullptr; }
+        if (h_hx_) { cudaFreeHost(h_hx_); h_hx_ = nullptr; }
+        if (h_hamax_id_) { cudaFreeHost(h_hamax_id_); h_hamax_id_ = nullptr; }
+        if (h_hamax_val_) { cudaFreeHost(h_hamax_val_); h_hamax_val_ = nullptr; }
+        cudaSetDevice(dev0_);
+        if (ev_hin_) { cudaEventDestroy(ev_hin_); ev_hin_ = nullptr; }
+        cudaGetLastError();
+    };
+    #define PH_CK(call) do { cudaError_t e__ = (call); if (e__ != cudaSuccess) { err = std::string("peer head split CUDA ") + #call + ": " + cudaGetErrorString(e__); cleanup_fail(); return false; } } while (0)
+
+    if (code_is_gguf_iq(t->code) && (K % 256) == 0) {
+        const size_t rb = (size_t)matrix_bytes(t->code, 1, (uint64_t)K);
+        const size_t slice_bytes = (size_t)n_rows * rb;
+        const uint8_t* slice_src = base_src + (size_t)n_start * rb;
+        const uint8_t r4c = r4_trunk ? r4_code_for(t->code) : 0;
+        head_fwht_ = false;
+        if (r4c != 0) {
+            const size_t nsb = (size_t)n_rows * (size_t)K / 256u;
+            head_code_ = r4c;
+            PH_CK(cudaMalloc(&d_hraw1_, nsb * 144u));
+            PH_CK(cudaMalloc(&d_tmp_stage, slice_bytes));
+            PH_CK(cudaMemcpyAsync(d_tmp_stage, slice_src, slice_bytes, cudaMemcpyHostToDevice, s1_));
+            launch_repack_iq_to_r4(t->code, d_tmp_stage, d_hraw1_, (int64_t)nsb, s1_);
+            PH_CK(cudaStreamSynchronize(s1_));
+            cudaFree(d_tmp_stage); d_tmp_stage = nullptr;
+            head_bytes_ += nsb * 144u;
+        } else {
+            head_code_ = t->code;
+            PH_CK(cudaMalloc(&d_hraw1_, slice_bytes + 16u));
+            PH_CK(cudaMemsetAsync(d_hraw1_ + slice_bytes, 0, 16u, s1_));
+            PH_CK(cudaMemcpyAsync(d_hraw1_, slice_src, slice_bytes, cudaMemcpyHostToDevice, s1_));
+            PH_CK(cudaStreamSynchronize(s1_));
+            head_bytes_ += slice_bytes + 16u;
+        }
+    } else if (t->code == C_S8_K && (K % 512) == 0) {
+        const size_t rb = (size_t)matrix_bytes(C_S8_K, 1, (uint64_t)K);
+        const size_t slice_bytes = (size_t)n_rows * rb;
+        const size_t nsb = (size_t)n_rows * (size_t)K / 256u;
+        head_code_ = C_S8_K;
+        PH_CK(cudaMalloc(&d_hq1_, (size_t)n_rows * (size_t)K));
+        PH_CK(cudaMalloc(&d_hsc1_, ((size_t)n_rows * (size_t)K / 64u) * sizeof(float)));
+        PH_CK(cudaMalloc(&d_tmp_stage, slice_bytes));
+        PH_CK(cudaMemcpyAsync(d_tmp_stage, base_src + (size_t)n_start * rb, slice_bytes, cudaMemcpyHostToDevice, s1_));
+        launch_relayout_s8(d_tmp_stage, nsb, d_hq1_, d_hsc1_, s1_);
+        PH_CK(cudaStreamSynchronize(s1_));
+        cudaFree(d_tmp_stage); d_tmp_stage = nullptr;
+        head_bytes_ += (size_t)n_rows * (size_t)K + ((size_t)n_rows * (size_t)K / 64u) * sizeof(float);
+    } else if (t->code == C_S4_K && (K % 512) == 0) {
+        const size_t rb = (size_t)matrix_bytes(C_S4_K, 1, (uint64_t)K);
+        const size_t slice_bytes = (size_t)n_rows * rb;
+        const size_t nsb = (size_t)n_rows * (size_t)K / 256u;
+        head_code_ = C_S4_K;
+        PH_CK(cudaMalloc(&d_hraw1_, (size_t)n_rows * (size_t)K / 2u));
+        PH_CK(cudaMalloc(&d_hsd1_, nsb * sizeof(uint16_t)));
+        PH_CK(cudaMalloc(&d_hsu1_, nsb * sizeof(uint32_t)));
+        PH_CK(cudaMalloc(&d_tmp_stage, slice_bytes));
+        PH_CK(cudaMemcpyAsync(d_tmp_stage, base_src + (size_t)n_start * rb, slice_bytes, cudaMemcpyHostToDevice, s1_));
+        launch_relayout_s4(d_tmp_stage, nsb, d_hraw1_, d_hsd1_, d_hsu1_, s1_);
+        PH_CK(cudaStreamSynchronize(s1_));
+        cudaFree(d_tmp_stage); d_tmp_stage = nullptr;
+        head_bytes_ += (size_t)n_rows * (size_t)K / 2u + nsb * 6u;
+    } else if (t->code == C_S3_K && (K % 512) == 0) {
+        const size_t rb = (size_t)matrix_bytes(C_S3_K, 1, (uint64_t)K);
+        const size_t slice_bytes = (size_t)n_rows * rb;
+        const size_t nsb = (size_t)n_rows * (size_t)K / 256u;
+        head_code_ = C_S3_K;
+        PH_CK(cudaMalloc(&d_hraw1_, (size_t)n_rows * (size_t)K / 4u));
+        PH_CK(cudaMalloc(&d_hhi1_, (size_t)n_rows * (size_t)K / 8u));
+        PH_CK(cudaMalloc(&d_hsd1_, nsb * sizeof(uint16_t)));
+        PH_CK(cudaMalloc(&d_hsu1_, nsb * sizeof(uint32_t)));
+        PH_CK(cudaMalloc(&d_tmp_stage, slice_bytes));
+        PH_CK(cudaMemcpyAsync(d_tmp_stage, base_src + (size_t)n_start * rb, slice_bytes, cudaMemcpyHostToDevice, s1_));
+        launch_relayout_s3(d_tmp_stage, nsb, d_hraw1_, d_hhi1_, d_hsd1_, d_hsu1_, s1_);
+        PH_CK(cudaStreamSynchronize(s1_));
+        cudaFree(d_tmp_stage); d_tmp_stage = nullptr;
+        head_bytes_ += (size_t)n_rows * (size_t)K * 3u / 8u + nsb * 6u;
+    } else if (t->code == C_MXFP4 && (K % 512) == 0) {
+        // Planar MXFP4 layout in .strata pack: raw [full_rows, K/2] followed by hi [full_rows, K/32]
+        const size_t full_wb = (size_t)full_rows * (size_t)K / 2u;
+        const size_t slice_wb = (size_t)n_rows * (size_t)K / 2u;
+        const size_t slice_sb = (size_t)n_rows * (size_t)K / 32u;
+        head_code_ = C_MXFP4;
+        PH_CK(cudaMalloc(&d_hraw1_, slice_wb));
+        PH_CK(cudaMalloc(&d_hhi1_, slice_sb));
+        PH_CK(cudaMemcpyAsync(d_hraw1_, base_src + (size_t)n_start * (size_t)K / 2u, slice_wb, cudaMemcpyHostToDevice, s1_));
+        PH_CK(cudaMemcpyAsync(d_hhi1_, base_src + full_wb + (size_t)n_start * (size_t)K / 32u, slice_sb, cudaMemcpyHostToDevice, s1_));
+        PH_CK(cudaStreamSynchronize(s1_));
+        head_bytes_ += slice_wb + slice_sb;
+    } else if (t->code == C_BF16) {
+        head_code_ = C_BF16;
+        const size_t sb = (size_t)n_rows * (size_t)K * sizeof(__nv_bfloat16);
+        PH_CK(cudaMalloc(&d_hbf1_, sb));
+        PH_CK(cudaMemcpyAsync(d_hbf1_, base_src + (size_t)n_start * (size_t)K * 2u, sb, cudaMemcpyHostToDevice, s1_));
+        cublasHandle_t hcb = nullptr;
+        if (cublasCreate(&hcb) != CUBLAS_STATUS_SUCCESS) { err = "peer head split: cublasCreate failed on peer"; cleanup_fail(); return false; }
+        cublasSetStream(hcb, s1_);
+        cb1_ = reinterpret_cast<void*>(hcb);
+        PH_CK(cudaStreamSynchronize(s1_));
+        head_bytes_ += sb;
+    } else {
+        err = "peer head split: unsupported output.weight format code " + std::to_string((int)t->code);
+        cleanup_fail();
+        return false;
+    }
+
+    PH_CK(cudaMalloc(&d_hx1_, (size_t)kHeadMaxM * (size_t)K * sizeof(__nv_bfloat16)));
+    PH_CK(cudaMalloc(&d_hxh1_, (size_t)kHeadMaxM * (size_t)K * sizeof(float)));
+    PH_CK(cudaMalloc(&d_hlog1_, (size_t)kHeadMaxM * (size_t)n_rows * sizeof(float)));
+    PH_CK(cudaMalloc(&d_hamax_id1_, (size_t)kHeadMaxM * sizeof(int32_t)));
+    PH_CK(cudaMalloc(&d_hamax_val1_, (size_t)kHeadMaxM * sizeof(float)));
+    PH_CK(cudaEventCreateWithFlags(&ev_hout_, cudaEventDisableTiming));
+    PH_CK(cudaHostAlloc((void**)&h_hx_, (size_t)kHeadMaxM * (size_t)K * sizeof(__nv_bfloat16), cudaHostAllocPortable));
+    PH_CK(cudaHostAlloc((void**)&h_hamax_id_, (size_t)kHeadMaxM * sizeof(int32_t), cudaHostAllocPortable));
+    PH_CK(cudaHostAlloc((void**)&h_hamax_val_, (size_t)kHeadMaxM * sizeof(float), cudaHostAllocPortable));
+    head_bytes_ += (size_t)kHeadMaxM * (size_t)n_rows * sizeof(float);
+
+    PH_CK(cudaSetDevice(dev0_));
+    PH_CK(cudaEventCreateWithFlags(&ev_hin_, cudaEventDisableTiming));
+    #undef PH_CK
+    head_on_ = true;
+    return true;
+#endif
+}
+
+void PeerExperts::head_launch(const __nv_bfloat16* d_x0, int M, bool do_argmax, cudaStream_t st0) {
+#if defined(STRATA_USE_HIP)
+    (void)d_x0; (void)M; (void)do_argmax; (void)st0;
+#else
+    if (!head_on_ || M <= 0 || M > kHeadMaxM) return;
+    const size_t xbytes = (size_t)M * (size_t)head_K_ * sizeof(__nv_bfloat16);
+    if (!p2p_) {
+        PCK_FATAL(cudaMemcpyAsync(h_hx_, d_x0, xbytes, cudaMemcpyDeviceToHost, st0));
+    }
+    PCK_FATAL(cudaEventRecord(ev_hin_, st0));
+
+    PCK_FATAL(cudaSetDevice(dev1_));
+    PCK_FATAL(cudaStreamWaitEvent(s1_, ev_hin_, 0));
+    if (p2p_) {
+        PCK_FATAL(cudaMemcpyPeerAsync(d_hx1_, dev1_, d_x0, dev0_, xbytes, s1_));
+    } else {
+        PCK_FATAL(cudaMemcpyAsync(d_hx1_, h_hx_, xbytes, cudaMemcpyHostToDevice, s1_));
+    }
+
+    // Run upper half [head_n0_, head_n0_ + head_n1_) GEMV -> d_hlog1_ [M, head_n1_]
+    if (d_hbf1_) {
+        strata::nemochonk::nc_bf16_linear_f32(reinterpret_cast<cublasHandle_t>(cb1_), d_hx1_, d_hbf1_, d_hlog1_, M, head_n1_, head_K_, s1_, nullptr);
+    } else if (code_is_gguf_iq(head_code_)) {
+        bool ran = false;
+        if (head_sm120_v3_ && M <= 8) {
+            ran = sm120::v3_launch_iq_single_f32(head_code_, d_hraw1_, d_hx1_, M, head_n1_, head_K_, d_hlog1_, s1_);
+        }
+        if (!ran) {
+            launch_gemv_iq_f32(head_code_, d_hraw1_, d_hx1_, M, head_n1_, head_K_, d_hlog1_, s1_);
+        }
+    } else if (head_code_ == C_S4_K || head_code_ == C_S3_K || head_code_ == C_MXFP4) {
+        for (int r0 = 0; r0 < M; r0 += 8) {
+            const int mm = std::min(8, M - r0);
+            launch_gemv_qsub_f32(head_code_, d_hraw1_, d_hhi1_, d_hsd1_, d_hsu1_,
+                                 d_hx1_ + (size_t)r0 * head_K_, mm, head_n1_, head_K_, head_fwht_,
+                                 d_hlog1_ + (size_t)r0 * head_n1_, s1_);
+        }
+    } else {  // C_S8_K
+        for (int r0 = 0; r0 < M; r0 += 8) {
+            const int mm = std::min(8, M - r0);
+            const __nv_bfloat16* xr = d_hx1_ + (size_t)r0 * head_K_;
+            float* yr = d_hlog1_ + (size_t)r0 * head_n1_;
+            if (gemv_dm_supported(head_K_)) {
+                launch_gemv_dm_f32(d_hq1_, d_hsc1_, xr, mm, head_n1_, head_K_, head_fwht_, yr, s1_);
+            } else if (mm == 1 && head_use_fused_ && gemv_fused_supported(head_K_)) {
+                launch_gemv_q8f_f32(d_hq1_, d_hsc1_, xr, head_n1_, head_K_, head_fwht_, yr, s1_);
+            } else {
+                launch_xprep(xr, mm, head_K_, head_fwht_, d_hxh1_, s1_);
+                launch_gemv_q8_f32(d_hq1_, d_hsc1_, d_hxh1_, mm, head_n1_, head_K_, yr, s1_);
+            }
+        }
+    }
+
+    if (do_argmax) {
+        for (int i = 0; i < M; ++i) {
+            strata::nemochonk::nc_argmax_f32(d_hlog1_ + (size_t)i * head_n1_, head_n1_, d_hamax_id1_ + i, d_hamax_val1_ + i, s1_);
+        }
+        PCK_FATAL(cudaMemcpyAsync(h_hamax_id_, d_hamax_id1_, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, s1_));
+        PCK_FATAL(cudaMemcpyAsync(h_hamax_val_, d_hamax_val1_, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost, s1_));
+    } else if (!p2p_) {
+        const size_t need = (size_t)M * (size_t)head_n1_;
+        if (need > h_hlog_cap_) {
+            if (h_hlog_) cudaFreeHost(h_hlog_);
+            h_hlog_cap_ = (size_t)kHeadMaxM * (size_t)head_n1_;
+            PCK_FATAL(cudaHostAlloc((void**)&h_hlog_, h_hlog_cap_ * sizeof(float), cudaHostAllocPortable));
+        }
+        PCK_FATAL(cudaMemcpyAsync(h_hlog_, d_hlog1_, need * sizeof(float), cudaMemcpyDeviceToHost, s1_));
+    }
+    PCK_FATAL(cudaEventRecord(ev_hout_, s1_));
+    (void)cudaStreamQuery(s1_);  // Windows WDDM flush: submit peer LM-head work immediately before switching back to dev0
+    PCK_FATAL(cudaSetDevice(dev0_));
+#endif
+}
+
+void PeerExperts::head_finish_logits(int M, float* d_logits0_full, int full_vocab, cudaStream_t st0) {
+#if defined(STRATA_USE_HIP)
+    (void)M; (void)d_logits0_full; (void)full_vocab; (void)st0;
+#else
+    if (!head_on_ || M <= 0 || M > kHeadMaxM) return;
+    // If M > 1, GPU 0 wrote M contiguous rows of width head_n0_ at d_logits0_full[0 .. M*head_n0_).
+    // Expand rows [M-1 .. 1] in-place to stride full_vocab before filling upper half [head_n0_, full_vocab).
+    for (int r = M - 1; r >= 1; --r) {
+        PCK_FATAL(cudaMemcpyAsync(d_logits0_full + (size_t)r * full_vocab,
+                                  d_logits0_full + (size_t)r * head_n0_,
+                                  (size_t)head_n0_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
+    }
+    PCK_FATAL(cudaStreamWaitEvent(st0, ev_hout_, 0));
+    const size_t hi_row_bytes = (size_t)head_n1_ * sizeof(float);
+    if (p2p_) {
+        for (int r = 0; r < M; ++r) {
+            PCK_FATAL(cudaMemcpyPeerAsync(d_logits0_full + (size_t)r * full_vocab + head_n0_, dev0_,
+                                          d_hlog1_ + (size_t)r * head_n1_, dev1_, hi_row_bytes, st0));
+        }
+    } else {
+        for (int r = 0; r < M; ++r) {
+            PCK_FATAL(cudaMemcpyAsync(d_logits0_full + (size_t)r * full_vocab + head_n0_,
+                                      h_hlog_ + (size_t)r * head_n1_, hi_row_bytes, cudaMemcpyHostToDevice, st0));
+        }
+    }
+#endif
+}
+
+void PeerExperts::head_finish_argmax(int M, int32_t* h_id1, float* h_val1) {
+#if defined(STRATA_USE_HIP)
+    (void)M; (void)h_id1; (void)h_val1;
+#else
+    if (!head_on_ || M <= 0 || M > kHeadMaxM) return;
+    PCK_FATAL(cudaEventSynchronize(ev_hout_));
+    for (int i = 0; i < M; ++i) {
+        h_id1[i] = h_hamax_id_[i] + head_n0_;
+        h_val1[i] = h_hamax_val_[i];
+    }
 #endif
 }
 

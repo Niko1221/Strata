@@ -70,24 +70,38 @@ struct NcxCkpt {
     std::vector<uint16_t> hprev;
 };
 
-static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
+static size_t ncx_ckpt_layer_bytes(const Engine& e) {
+    return (size_t)(e.gdp_dq() + e.gdp_dk() + e.gdp_dv()) * 3 * 2 + (size_t)e.gdp_heads() * GDP_V * GDP_QK * 4;
+}
 
-static void ncx_ckpt_save(Engine& e, NcxCkpt& c, int slot = 0, bool mtp_has_prev = true) {
-    c.blob.resize(ncx_ckpt_layer_bytes() * 32);
-    size_t off = 0;
+static size_t ncx_ckpt_stage_bytes(const Engine& e) {
+    return ncx_ckpt_layer_bytes(e) * (size_t)std::count_if(e.L.begin(), e.L.end(), [](const Layer& l) { return l.mixer == 1; });
+}
+
+static size_t ncx_expected_ckpt_bytes(const Engine& e) {
+    return ncx_ckpt_stage_bytes(e) + (e.nxt ? ncx_ckpt_stage_bytes(*e.nxt) : (e.tp_peer ? ncx_ckpt_stage_bytes(*e.tp_peer) : 0));
+}
+
+static void ncx_ckpt_save_stage(Engine& e, uint8_t* b, int slot = 0) {
+    const size_t dq6 = (size_t)e.gdp_dq() * 6;
+    const size_t dk6 = (size_t)e.gdp_dk() * 6;
+    const size_t dv6 = (size_t)e.gdp_dv() * 6;
+    const size_t ssm_b = (size_t)e.gdp_heads() * GDP_V * GDP_QK * 4;
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
         const auto state = l.gdp.state(slot);
-        if (off + ncx_ckpt_layer_bytes() > c.blob.size()) c.blob.resize(off + ncx_ckpt_layer_bytes());
-        uint8_t* b = c.blob.data() + off;
-        CK(cudaMemcpyAsync(b, state.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)DQ * 6, state.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, state.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, state.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
-        off += ncx_ckpt_layer_bytes();
+        CK(cudaMemcpyAsync(b, state.q_conv, dq6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + dq6, state.k_conv, dk6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + dq6 + dk6, state.v_conv, dv6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + dq6 + dk6 + dv6, state.ssm, ssm_b, cudaMemcpyDeviceToHost, e.st));
+        b += dq6 + dk6 + dv6 + ssm_b;
     }
-    c.blob.resize(off);
-    c.mtp_ok = e.batch_slots <= 1 && mtp_has_prev && e.mtp.loaded && e.mtp.mpos == e.pos - 1 && e.mtp.mpos >= 0;
+    CK(cudaStreamSynchronize(e.st));
+}
+
+// the drafter's part of a checkpoint, if the drafter is at the checkpoint's position
+static void ncx_ckpt_save_mtp(Engine& e, NcxCkpt& c, bool mtp_has_prev = true) {
+    c.mtp_ok = e.batch_slots <= 1 && mtp_has_prev && e.mtp.loaded && e.mtp.mpos == (int)c.toks.size() - 1 && e.mtp.mpos >= 0;
     if (c.mtp_ok) {
         c.hprev.resize((size_t)H);
         CK(cudaMemcpyAsync(c.hprev.data(), e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
@@ -95,28 +109,39 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c, int slot = 0, bool mtp_has_prev
     CK(cudaStreamSynchronize(e.st));
 }
 
-static size_t ncx_expected_ckpt_bytes(const Engine& e) {
-    size_t bytes = 0;
-    for (const auto& l : e.L) if (l.mixer == 1) bytes += ncx_ckpt_layer_bytes();
-    return bytes;
+static void ncx_ckpt_save(Engine& e, NcxCkpt& c, int slot = 0, bool mtp_has_prev = true) {
+    const size_t front = ncx_ckpt_stage_bytes(e);
+    const size_t extra = e.nxt ? ncx_ckpt_stage_bytes(*e.nxt) : (e.tp_peer ? ncx_ckpt_stage_bytes(*e.tp_peer) : 0);
+    c.blob.resize(front + extra);
+    ncx_ckpt_save_stage(e, c.blob.data(), slot);
+    if (e.nxt) {  // runs after the chunk the next stage is reading, so both halves are the state after the same token
+        Engine* n = e.nxt;
+        uint8_t* b = c.blob.data() + front;  // stays valid when c moves
+        e.nxt_job = e.nxt_w->submit([n, b, slot] { ncx_ckpt_save_stage(*n, b, slot); });
+        if (!e.pipe_next) e.split_drain();  // in a pipelined prefill the next hand-off waits for it, long before this checkpoint can be read or dropped
+    } else if (e.tp_peer) {
+        e.tp_drain();
+        Engine* p = e.tp_peer;
+        uint8_t* b = c.blob.data() + front;
+        e.tp_w->run([p, b, slot] { ncx_ckpt_save_stage(*p, b, slot); });
+    }
+    ncx_ckpt_save_mtp(e, c, mtp_has_prev);
 }
 
-static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c, bool allow_mtp = true, int slot = 0, int keep_tokens = -1) {
-    size_t off = 0;
+static void ncx_ckpt_restore_stage(Engine& e, const NcxCkpt& c, size_t& off, int slot = 0) {
+    const size_t dq6 = (size_t)e.gdp_dq() * 6;
+    const size_t dk6 = (size_t)e.gdp_dk() * 6;
+    const size_t dv6 = (size_t)e.gdp_dv() * 6;
+    const size_t ssm_b = (size_t)e.gdp_heads() * GDP_V * GDP_QK * 4;
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
         const auto state = l.gdp.state(slot);
         const uint8_t* b = c.blob.data() + off;
-        CK(cudaMemcpyAsync(state.q_conv, b, (size_t)DQ * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(state.k_conv, b + (size_t)DQ * 6, (size_t)DK * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(state.v_conv, b + (size_t)(DQ + DK) * 6, (size_t)DV * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(state.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
-        off += ncx_ckpt_layer_bytes();
-    }
-    if (allow_mtp && e.mtp.loaded && c.mtp_ok && c.hprev.size() == (size_t)H) {
-        CK(cudaMemcpyAsync(e.mtp.h_prev, c.hprev.data(), (size_t)H * 2, cudaMemcpyHostToDevice, e.st));
-        e.mtp.mpos = (int)c.toks.size() - 1;
-        e.mtp.mpos_lo = std::min(e.mtp.mpos, std::max(e.mtp.mpos_lo, e.mtp.ring_max_written - e.mtp.W_mtp));
+        CK(cudaMemcpyAsync(state.q_conv, b, dq6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(state.k_conv, b + dq6, dk6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(state.v_conv, b + dq6 + dk6, dv6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(state.ssm, b + dq6 + dk6 + dv6, ssm_b, cudaMemcpyHostToDevice, e.st));
+        off += dq6 + dk6 + dv6 + ssm_b;
     }
     if (e.kv_stream_on) {
         // Rewinding pos to an earlier checkpoint invalidates any hot-cached KV entries from positions >= new pos.
@@ -129,6 +154,22 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c, bool allow_mtp = true,
     }
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
+}
+
+static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c, bool allow_mtp = true, int slot = 0, int keep_tokens = -1) {
+    size_t off = 0;
+    ncx_ckpt_restore_stage(e, c, off, slot);
+    if (e.nxt) e.nxt_w->run([&] { ncx_ckpt_restore_stage(*e.nxt, c, off, slot); });
+    if (e.tp_peer) {
+        e.tp_drain();
+        e.tp_w->run([&] { ncx_ckpt_restore_stage(*e.tp_peer, c, off, slot); });
+    }
+    if (allow_mtp && e.mtp.loaded && c.mtp_ok && c.hprev.size() == (size_t)H) {
+        CK(cudaMemcpyAsync(e.mtp.h_prev, c.hprev.data(), (size_t)H * 2, cudaMemcpyHostToDevice, e.st));
+        e.mtp.mpos = (int)c.toks.size() - 1;
+        e.mtp.mpos_lo = std::min(e.mtp.mpos, std::max(e.mtp.mpos_lo, e.mtp.ring_max_written - e.mtp.W_mtp));
+        CK(cudaStreamSynchronize(e.st));
+    }
     // Preserve KV needed by the incoming prompt when requested; otherwise release
     // physical pages left mapped beyond the restored checkpoint position (#12650).
     if (e.batch_slots <= 1 && slot == 0 && e.kv_elastic && !e.pp_on) e.trim_kv_for(std::max(e.pos, keep_tokens));
@@ -342,7 +383,7 @@ static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<in
     }
     const bool mtp_valid = e.batch_slots <= 1 && e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1;
     if (!has_end) {
-        bytes += ncx_ckpt_layer_bytes() * 32 + (size_t)len * sizeof(int);
+        bytes += (e.tp_peer ? ncx_ckpt_layer_bytes(e) * 2u : ncx_ckpt_layer_bytes(e)) * 32 + (size_t)len * sizeof(int);
         if (mtp_valid) { need_mtp = true; bytes += (size_t)H * 2; }
     }
     if (mtp_valid && need_mtp) bytes += ncx_mtp_ring_bytes(e);
@@ -1610,7 +1651,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                                 nc_wide_read_rmsnorm(e.d_lm_streams + (size_t)ch.off * R * H, e.readout, e.final_norm, e.d_final_h,
                                                      Tc, H, R, EPS, e.st, e.pack.is_gguf, nullptr);
                                 computed_final_h = true;
-                                mtp_prefill_chunk(e, ids.data(), co, Tc, n, have_prev);
+                                mtp_prefill_chunk(e, ids.data(), co, Tc, n, have_prev, e.d_final_h);
                             } else {
                                 const int c_end = end_pos - 1;
                                 if (c_end > e.mtp.mpos) {
@@ -1662,8 +1703,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 }
             }
             const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
+            e.pipe_next = e.nxt && o + T < n;
             e.forward(ids.data() + o, T);
-            if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
+            if (mtp_live && e.fin_rows) {  // pipelined layer split: the drafter reads the previous chunk now, its final rows came back with this hand-off
+                mtp_prefill_chunk(e, ids.data(), o - e.fin_rows, e.fin_rows, n, have_prev, e.d_fin);
+                CK(cudaStreamSynchronize(e.st));  // the next embed_rows refills the pinned rows this one uploads
+                if (!cks.empty() && cks.back().toks.size() == (size_t)o && !cks.back().mtp_ok) ncx_ckpt_save_mtp(e, cks.back(), have_prev);
+            }
+            if (mtp_live && !e.pipe_next) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev, e.d_final_h);
             o += T;
             if (o == n) e.logits(T - 1, 1);
             if (o < n && (o % ncx::SERVE_CHECKPOINT_ROWS == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(mtp_live && have_prev); live = std::move(save); }
@@ -1677,6 +1724,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         e.img_active = false;
         e.img_next = 0;
+        e.pipe_next = false;
+        e.split_drain();  // stopped: the next stage finishes its chunk first
+        e.fin_under_way = 0;
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();
@@ -1761,6 +1811,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (mtp_live) e.mtp_note_tokens(&next, 1);
             const bool cpu_prev = e.cpu_experts_on;
             e.cpu_experts_on = e.spec_allow_cpu_experts();
+            if (e.nxt) e.nxt->cpu_experts_on = e.nxt->spec_allow_cpu_experts();  // the next stage is idle here
+            if (e.tp_peer) e.tp_peer->cpu_experts_on = e.tp_peer->spec_allow_cpu_experts();
             std::vector<int> emitted;
             int y = next;
             std::printf("T %d\n", y);
@@ -1822,6 +1874,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) { finish = "hold"; break; }
             }
             e.cpu_experts_on = cpu_prev;
+            e.split_drain();
+            if (e.nxt) e.nxt->cpu_experts_on = cpu_prev;
+            if (e.tp_peer) { e.tp_drain(); e.tp_peer->cpu_experts_on = cpu_prev; }
             if (e.mtp.anchor_ready) { --e.mtp.mpos; e.mtp.anchor_ready = false; }
             if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];

@@ -18,6 +18,35 @@
 namespace ncx {
 namespace gdppp {
 
+template <int HEADS>
+struct GdpLayout {
+    static constexpr int DQ = HEADS * 128;
+    static constexpr int DK = HEADS * 384;
+    static constexpr int DV = HEADS * 192;
+    static constexpr int DG = HEADS * 64;
+    static constexpr int DD = HEADS;
+    static constexpr int DB = HEADS * 3;
+    static constexpr int Q_OFF = 0;
+    static constexpr int K_OFF = DQ;
+    static constexpr int V_OFF = DQ + DK;
+    static constexpr int G_OFF = DQ + DK + DV;
+    static constexpr int D_OFF = DQ + DK + DV + DG;
+    static constexpr int B_OFF = DQ + DK + DV + DG + DD;
+    static constexpr int QKV_C = DQ + DK + DV;
+    static constexpr int FUSED_STRIDE = DQ + DK + DV + DG + DD + DB;
+};
+
+#define GDP_USE_LAYOUT(HEADS)                                                                    \
+    using L_ = GdpLayout<HEADS>;                                                                 \
+    constexpr int Q_OFF = L_::Q_OFF; (void)Q_OFF;                                                \
+    constexpr int K_OFF = L_::K_OFF; (void)K_OFF;                                                \
+    constexpr int V_OFF = L_::V_OFF; (void)V_OFF;                                                \
+    constexpr int G_OFF = L_::G_OFF; (void)G_OFF;                                                \
+    constexpr int D_OFF = L_::D_OFF; (void)D_OFF;                                                \
+    constexpr int B_OFF = L_::B_OFF; (void)B_OFF;                                                \
+    constexpr int QKV_C = L_::QKV_C; (void)QKV_C;                                                \
+    constexpr int FUSED_STRIDE = L_::FUSED_STRIDE; (void)FUSED_STRIDE
+
 constexpr int FUSED_STRIDE = 18528;  // DQ(3072) + DK(9216) + DV(4608) + DG(1536) + DD(24) + DB(72)
 constexpr int Q_OFF = 0;
 constexpr int K_OFF = 3072;
@@ -48,10 +77,12 @@ __device__ __forceinline__ float wsum32(float v) {
 }
 
 // Phase 1 of in-place tiled conv1d: snapshot tile boundary halos [n_tiles, 3, QKV_C] and update live q/k/v_conv state.
+template <int HEADS = 24>
 __global__ void __launch_bounds__(256) k_gdp_save_halos(
     const __nv_bfloat16* __restrict__ fused, int T, int n_tiles,
     __nv_bfloat16* __restrict__ q_conv, __nv_bfloat16* __restrict__ k_conv, __nv_bfloat16* __restrict__ v_conv,
     __nv_bfloat16* __restrict__ halo) {
+    GDP_USE_LAYOUT(HEADS);
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= QKV_C) return;
     __nv_bfloat16* st;
@@ -87,10 +118,12 @@ __global__ void __launch_bounds__(256) k_gdp_save_halos(
 }
 
 // Phase 2 of in-place tiled conv1d: grid(QKV_C / 128, n_tiles), 128 threads/block.
-// Coalesced 256-byte row reads & in-place writes directly on d_gdp_fused[T, 18528].
+// Coalesced 256-byte row reads & in-place writes directly on d_gdp_fused[T, FUSED_STRIDE].
+template <int HEADS = 24>
 __global__ void __launch_bounds__(128) k_gdp_conv1d_silu_tiled_inplace(
     __nv_bfloat16* __restrict__ fused, const __nv_bfloat16* __restrict__ conv_w,
     const __nv_bfloat16* __restrict__ halo, int T) {
+    GDP_USE_LAYOUT(HEADS);
     const int c = blockIdx.x * 128 + threadIdx.x;
     if (c >= QKV_C) return;
     const int tb = blockIdx.y;
@@ -116,11 +149,13 @@ __global__ void __launch_bounds__(128) k_gdp_conv1d_silu_tiled_inplace(
 // Gram-coupled warp-specialized GDP prompt scan (B = 8 tokens -> M = 24 Householder-3 steps).
 // Reads Q, K, V, Decay, Beta directly from strided d_gdp_fused[T, 18528]; writes out[T, 24, 64] BF16 and updates ssm[24, 64, 128].
 // Grid: dim3(24, 8) = 192 blocks, 128 threads (4 warps x 2 dv rows = 8 dv rows/block). ~22.5 KiB SMEM -> 4 CTAs/SM.
+template <int HEADS = 24>
 __global__ void __launch_bounds__(128, 4) k_gdp_scan_prompt(
     const __nv_bfloat16* __restrict__ fused,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
     float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
     int T, int H, float decay_lower_bound) {
+    GDP_USE_LAYOUT(HEADS);
     const int h = blockIdx.x;
     const int dv0 = blockIdx.y * 8;
     const int tid = threadIdx.x;
@@ -564,12 +599,14 @@ constexpr size_t WY_CHUNK_BYTES = WY_GTOT_OFF + 16;      // 36880 B
 
 // Stage 1: Parallel chunkwise WY preparation (C = 16 tokens, M = 48 HH steps, grid(sub_chunks, H), 128 threads/block).
 // All chunks run 100% in parallel with BF16 TC Gram + FP32 parallel forward-substitution (zero cuBLAS!).
+template <int HEADS = 24>
 __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
     const __nv_bfloat16* __restrict__ fused,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
     uint8_t* __restrict__ ws_base,
     int t_base, int T, int H, float decay_lower_bound) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    GDP_USE_LAYOUT(HEADS);
     const int ch = blockIdx.x;
     const int h = blockIdx.y;
     const int t0 = t_base + ch * 16;
@@ -923,12 +960,14 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
 // Stage 1 with a right-looking solve. The left-looking loops of k_gdp_wy_prep_c16 wait for a shared-memory load and an FMA per (i, j) step, one after the other, with
 // 8 warps per SM. Here every unknown of a column lives in a register and row j is subtracted from all later rows at once: for each row the subtractions still run in
 // ascending j with the same operands, so the results are bit-identical, and nothing waits. The forward-substituted rows need no shared memory (4 blocks per SM).
+template <int HEADS = 24>
 __global__ void __launch_bounds__(128, 4) k_gdp_wy_prep_rl(
     const __nv_bfloat16* __restrict__ fused,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
     uint8_t* __restrict__ ws_base,
     int t_base, int T, int H, float decay_lower_bound) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    GDP_USE_LAYOUT(HEADS);
     const int ch = blockIdx.x;
     const int h = blockIdx.y;
     const int t0 = t_base + ch * 16;
@@ -1258,12 +1297,14 @@ __global__ void __launch_bounds__(128) k_gdp_wy_scan_nd(
 // Packs K[24,128] + Q[8,128] into sKQ[32,132]; computes SK, SQ, G, AQ in ONE fused 32-MMA/warp loop,
 // solves 24-step scalar triangular system, and updates S^T[128,8] in MMA accumulator registers (6 MMAs/warp).
 // Grid: dim3(H, 8) = 192 blocks x 128 threads, ~28 KiB SMEM -> 3 CTAs/SM.
+template <int HEADS = 24>
 __global__ void __launch_bounds__(128, 3) k_gdp_scan_tc(
     const __nv_bfloat16* __restrict__ fused,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
     float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
     int T, int H, float decay_lower_bound) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    GDP_USE_LAYOUT(HEADS);
     const int h = blockIdx.x;
     const int dv0 = blockIdx.y * 8;
     const int tid = threadIdx.x;
@@ -1504,11 +1545,13 @@ __global__ void __launch_bounds__(128, 3) k_gdp_scan_tc(
 
 // Direct zero-sync strided GDP scan: grid(H, 32) = 768 blocks x 32 threads (1 warp = 2 dv rows, 0 SMEM, 0 __syncthreads()).
 // Reads Q, K, V, Decay, Beta directly from strided d_gdp_fused[T, 18528].
+template <int HEADS = 24>
 __global__ void __launch_bounds__(32, 16) k_gdp_scan_strided(
     const __nv_bfloat16* __restrict__ fused,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
     float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
     int T, int H, float decay_lower_bound) {
+    GDP_USE_LAYOUT(HEADS);
     const int h = blockIdx.x;
     const int dv0 = blockIdx.y * 2;
     const int lane = threadIdx.x;
@@ -1565,12 +1608,14 @@ __global__ void __launch_bounds__(32, 16) k_gdp_scan_strided(
 
 // Zero-barrier, zero-SMEM 4-warp/block gated RMSNorm reading gate directly from d_gdp_fused[t, G_OFF + h*64 + d].
 // Matches nc_gdp_o_norm_gated bit-for-bit: g = x * silu(gate), out = g * rsqrt(mean(g^2) + eps) * w.
+template <int HEADS = 24>
 __global__ void __launch_bounds__(128) k_gdp_onorm_gated_strided(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ fused,
     const __nv_bfloat16* __restrict__ w,
     __nv_bfloat16* __restrict__ out,
     int total_heads, int H, float eps) {
+    GDP_USE_LAYOUT(HEADS);
     const int th = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (th >= total_heads) return;
     const int t = th / H;
@@ -1596,12 +1641,12 @@ __global__ void __launch_bounds__(128) k_gdp_onorm_gated_strided(
 #include "ncx_hip_gdp_wmma.cuh"
 #endif
 
-static __nv_bfloat16* g_gdp_halo[16] = {};
-static size_t g_gdp_halo_cap[16] = {};
+static thread_local __nv_bfloat16* g_gdp_halo[16] = {};
+static thread_local size_t g_gdp_halo_cap[16] = {};
 // Dedicated fixed 1-tile halo buffer for T <= CONV_BT (includes all graph-captured T <= graph_max_t).
 // Pre-allocated eagerly outside graph capture and never freed/reallocated so captured seg_graphs cannot
 // fail with cudaErrorStreamCaptureUnsupported (#11047) or hit a stale pointer when a later T > 4096 grows g_gdp_halo.
-static __nv_bfloat16* g_gdp_halo_small[16] = {};
+static thread_local __nv_bfloat16* g_gdp_halo_small[16] = {};
 
 static bool reserve_gdp_halo(int T) {
     int dev = 0;
@@ -1629,11 +1674,13 @@ static bool reserve_gdp_halo(int T) {
     return true;
 }
 
-static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
-                                          const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
-                                          float* ssm, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
-                                          void* wy_ws, size_t wy_ws_bytes,
-                                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+template <int HEADS>
+static void launch_gdp_prefill_fused_t(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
+                                       const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
+                                       float* ssm, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                                       void* wy_ws, size_t wy_ws_bytes,
+                                       int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+    constexpr int QKV_C_L = GdpLayout<HEADS>::QKV_C;
     int dev = 0;
     cudaGetDevice(&dev);
     dev &= 15;
@@ -1652,8 +1699,8 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
         }
         halo = g_gdp_halo[dev];
     }
-    k_gdp_save_halos<<<(QKV_C + 255) / 256, 256, 0, st>>>(d_fused, T, n_tiles, q_conv, k_conv, v_conv, halo);
-    k_gdp_conv1d_silu_tiled_inplace<<<dim3((QKV_C + 127) / 128, n_tiles), 128, 0, st>>>(d_fused, conv_w, halo, T);
+    k_gdp_save_halos<HEADS><<<(QKV_C_L + 255) / 256, 256, 0, st>>>(d_fused, T, n_tiles, q_conv, k_conv, v_conv, halo);
+    k_gdp_conv1d_silu_tiled_inplace<HEADS><<<dim3((QKV_C_L + 127) / 128, n_tiles), 128, 0, st>>>(d_fused, conv_w, halo, T);
     if (g_probe) g_probe("g_conv");
     static const char* scan_env = std::getenv("NCX_GDP_SCAN");
     static const int scan_mode = scan_env ? std::atoi(scan_env) : 0;
@@ -1682,16 +1729,16 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
             const int sc = std::min(max_sub_ch, n_chunks - ch0);
             const int t_base = ch0 * 16;
             if (wy_rl) {
-                k_gdp_wy_prep_rl<<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, reinterpret_cast<uint8_t*>(wy_ws), t_base, T, H, decay_lower_bound);
+                k_gdp_wy_prep_rl<HEADS><<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, reinterpret_cast<uint8_t*>(wy_ws), t_base, T, H, decay_lower_bound);
                 k_gdp_wy_scan_nd<4><<<dim3(H, 2), 128, 0, st>>>(reinterpret_cast<const uint8_t*>(wy_ws), ssm, d_o, t_base, T, sc, H);
                 continue;
             }
-            k_gdp_wy_prep_c16<<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, reinterpret_cast<uint8_t*>(wy_ws), t_base, T, H, decay_lower_bound);
+            k_gdp_wy_prep_c16<HEADS><<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, reinterpret_cast<uint8_t*>(wy_ws), t_base, T, H, decay_lower_bound);
             k_gdp_wy_scan_c16<<<dim3(H, 8), 128, 0, st>>>(reinterpret_cast<const uint8_t*>(wy_ws), ssm, d_o, t_base, T, sc, H);
         }
     } else if ((scan_mode == 0 || scan_mode >= 3) && sm_ver >= 80) {
-        k_gdp_scan_tc<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
-    } else if (scan_mode == 0 && sm_ver == 70 && (!std::getenv("NCX_GDP_V70") || std::atoi(std::getenv("NCX_GDP_V70")) != 0)) {
+        k_gdp_scan_tc<HEADS><<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+    } else if (scan_mode == 0 && sm_ver == 70 && HEADS == 24 && (!std::getenv("NCX_GDP_V70") || std::atoi(std::getenv("NCX_GDP_V70")) != 0)) {
         static float* s_gates[16] = {};
         static size_t s_gates_cap[16] = {};
         const int nsteps = (T + 7) / 8;
@@ -1711,20 +1758,44 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
 #else
     (void)wy_ws; (void)wy_ws_bytes;
     static const bool scan_wave_off = scan_env && (scan_mode == 0 || scan_mode == 2);
-    if (scan_mode == 0 && !scan_wave_off && launch_gdp_wy_gfx12(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound, st)) {
-        // RDNA4 (gfx1200/1201): native BF16 WMMA chunk-16 WY scan (NCX_GDP_SCAN=3 selects upstream wave scan)
-    } else if (!scan_wave_off && scan_mode != 1 && hip_grouped_arch_gen() >= 10) {  // RDNA2/3/3.5/4: register-resident chunk scan; NCX_GDP_SCAN=0|2 = k_gdp_scan_prompt
-        k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
-    } else
+    if constexpr (HEADS == 24) {
+        if (scan_mode == 0 && !scan_wave_off && launch_gdp_wy_gfx12(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound, st)) {
+            // RDNA4 (gfx1200/1201): native BF16 WMMA chunk-16 WY scan (NCX_GDP_SCAN=3 selects upstream wave scan)
+            if (g_probe) g_probe("g_scan");
+            const int total_heads = T * H;
+            k_gdp_onorm_gated_strided<HEADS><<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);
+            return;
+        } else if (!scan_wave_off && scan_mode != 1 && hip_grouped_arch_gen() >= 10) {
+            k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+            if (g_probe) g_probe("g_scan");
+            const int total_heads = T * H;
+            k_gdp_onorm_gated_strided<HEADS><<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);
+            return;
+        }
+    }
 #endif
     if (scan_mode == 1) {
-        k_gdp_scan_strided<<<dim3(H, 32), 32, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+        k_gdp_scan_strided<HEADS><<<dim3(H, 32), 32, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     } else {
-        k_gdp_scan_prompt<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+        k_gdp_scan_prompt<HEADS><<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     }
     if (g_probe) g_probe("g_scan");
     const int total_heads = T * H;
-    k_gdp_onorm_gated_strided<<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);
+    k_gdp_onorm_gated_strided<HEADS><<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);
+}
+
+static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
+                                          const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
+                                          float* ssm, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                                          void* wy_ws, size_t wy_ws_bytes,
+                                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+    if (H == 12) {
+        launch_gdp_prefill_fused_t<12>(d_fused, q_conv, k_conv, v_conv, conv_w, A_log, dt_bias,
+                                       ssm, o_norm_w, d_o, d_onorm, wy_ws, wy_ws_bytes, T, H, decay_lower_bound, eps, st);
+    } else {
+        launch_gdp_prefill_fused_t<24>(d_fused, q_conv, k_conv, v_conv, conv_w, A_log, dt_bias,
+                                       ssm, o_norm_w, d_o, d_onorm, wy_ws, wy_ws_bytes, T, H, decay_lower_bound, eps, st);
+    }
 }
 
 // Fast-math helpers matching nemochonk_core's --use_fast_math PTX for bit-exact verify/commit parity with T=1 decode.
@@ -1757,9 +1828,11 @@ __device__ __forceinline__ float fm_softplus(float x) { return (x <= 20.0f) ? lo
 
 // ---- Milestone 4: Zero-history speculative verify (read-only) + single-launch multi-layer commit ----
 // Saves ~208 MiB VRAM by eliminating ssm_hist and q/k/v_hist snapshots; bit-identical to sequential T=1 decode.
+template <int HEADS = 24>
 __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
     ncx::GdpCommitDesc desc, __nv_bfloat16* __restrict__ out,
     int T, int H, float decay_lower_bound) {
+    GDP_USE_LAYOUT(HEADS);
     const int h = blockIdx.x;
     const int by = blockIdx.y;
     const int tid = threadIdx.x;
@@ -1873,8 +1946,10 @@ __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
 
 // Single-launch race-free multi-layer commit: 1 CTA (256 threads = 8 warps) owns 1 entire (layer, head).
 // Each warp owns 8 dv rows (64 rows total), and the same CTA updates q/k/v_conv in-place with zero cross-CTA races.
+template <int HEADS = 24>
 __global__ void __launch_bounds__(256, 2) k_gdp_commit(
     const ncx::GdpCommitDesc* __restrict__ descs, int n_commit, int H, float decay_lower_bound) {
+    GDP_USE_LAYOUT(HEADS);
     const int li = blockIdx.x / H;
     const int h = blockIdx.x - li * H;
     const ncx::GdpCommitDesc desc = descs[li];
@@ -2001,6 +2076,7 @@ __global__ void __launch_bounds__(256, 2) k_gdp_commit(
 }
 
 // Exact 64-thread (2-warp) gated RMSNorm matching k_gdp_t1_fused / k_gdp_o_norm_gated bit-for-bit (same s_w[0] + s_w[1] reduction order).
+template <int HEADS = 24>
 __global__ void __launch_bounds__(64, 8) k_gdp_onorm_gated_strided_exact(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ fused,
@@ -2008,6 +2084,7 @@ __global__ void __launch_bounds__(64, 8) k_gdp_onorm_gated_strided_exact(
     __nv_bfloat16* __restrict__ out,
     int H, float eps,
     int8_t* __restrict__ xq_out, float* __restrict__ xsc_out) {
+    GDP_USE_LAYOUT(HEADS);
     const int th = blockIdx.x;
     const int t = th / H;
     const int h = th - t * H;
@@ -2041,15 +2118,25 @@ static void launch_gdp_verify_ro_impl(const ncx::GdpCommitDesc& desc, const __nv
                                       __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
                                       int T, int H, float decay_lower_bound, float eps, cudaStream_t st,
                                       int8_t* xq_out = nullptr, float* xsc_out = nullptr) {
-    k_gdp_verify_ro<<<dim3(H, 8), 128, 0, st>>>(desc, d_o, T, H, decay_lower_bound);
-    k_gdp_onorm_gated_strided_exact<<<T * H, 64, 0, st>>>(d_o, desc.ver_fused, o_norm_w, d_onorm, H, eps, xq_out, xsc_out);
+    if (H == 12) {
+        k_gdp_verify_ro<12><<<dim3(H, 8), 128, 0, st>>>(desc, d_o, T, H, decay_lower_bound);
+        k_gdp_onorm_gated_strided_exact<12><<<T * H, 64, 0, st>>>(d_o, desc.ver_fused, o_norm_w, d_onorm, H, eps, xq_out, xsc_out);
+    } else {
+        k_gdp_verify_ro<24><<<dim3(H, 8), 128, 0, st>>>(desc, d_o, T, H, decay_lower_bound);
+        k_gdp_onorm_gated_strided_exact<24><<<T * H, 64, 0, st>>>(d_o, desc.ver_fused, o_norm_w, d_onorm, H, eps, xq_out, xsc_out);
+    }
 }
 
 static void launch_gdp_commit_impl(const ncx::GdpCommitDesc* d_descs, int n_layers, int n_commit,
                                    int H, float decay_lower_bound, cudaStream_t st) {
     if (n_layers <= 0 || n_commit <= 0) return;
-    k_gdp_commit<<<n_layers * H, 256, 0, st>>>(d_descs, n_commit, H, decay_lower_bound);
+    if (H == 12) {
+        k_gdp_commit<12><<<n_layers * H, 256, 0, st>>>(d_descs, n_commit, H, decay_lower_bound);
+    } else {
+        k_gdp_commit<24><<<n_layers * H, 256, 0, st>>>(d_descs, n_commit, H, decay_lower_bound);
+    }
 }
+#undef GDP_USE_LAYOUT
 
 }  // namespace gdppp
 }  // namespace ncx

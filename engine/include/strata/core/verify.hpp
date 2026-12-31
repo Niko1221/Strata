@@ -59,6 +59,10 @@ namespace strata::execution { struct CompiledEngine; }
 namespace strata::core {
 
 class PeerExperts;
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+class Tp2Comm;
+class Tp2Worker;
+#endif
 
 /// 0.1.43 (STRATA_ADAPT_OVERLAP): the adaptive tier's copies still landing while a decode window runs.  The window's
 /// residency tables are the baseline's (the swapped-in experts are resident from the window's first layer), but their
@@ -131,6 +135,33 @@ public:
     float* h_ymiss() const { return h_ymiss_; }
     void set_peer(PeerExperts* peer, int parity = 0);
     bool peer_autonomous() const { return peer_autonomous_; }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    /// TP=2 (q4_lite CUDA): configure this Verifier as Rank 0 or Rank 1 sharing `comm`.
+    /// Must be called before init(). On Rank 0, `peer_ver` and `peer_worker` drive Rank 1 concurrently.
+    void set_tp2(int rank, Tp2Comm* comm, Verifier* peer_ver, Tp2Worker* peer_worker,
+                 bool all_combined_resident, const int32_t* combined_d_res = nullptr) {
+        tp2_rank_ = rank;
+        tp2_comm_ = comm;
+        tp2_peer_ = peer_ver;
+        tp2_worker_ = peer_worker;
+        tp2_all_combined_ = all_combined_resident;
+        tp2_combined_d_res_ = combined_d_res;
+    }
+    bool tp2_on() const { return (tp2_rank_ == 0 || tp2_rank_ == 1) && tp2_comm_ != nullptr; }
+    bool tp2_prepare_capture(int T, int64_t pos0, std::string& err,
+                             const strata::spec::TreePlan* tree = nullptr,
+                             const strata::spec::TreePlan16* tree16 = nullptr);
+    bool tree_graph_ready(int T, int sel = -1) const {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (T < 1 || T > strata::spec::TreePlan16::kMaxT) return false;
+        const int s = (sel == 0 || sel == 1) ? sel : sel_long_;
+        return (ar_off_ ? exec_tree_nr_[s][T] : exec_tree_[s][T]) != nullptr;
+#else
+        (void) T; (void) sel;
+        return false;
+#endif
+    }
+#endif
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
@@ -160,12 +191,13 @@ public:
     /// Diagnostic (STRATA_UBTREE=4): use sequential gdn_step_norm_multi inside tree capture (linear chains only).
     void set_tree_seq_gdn(bool on) { tree_seq_gdn_ = on; }
     /// Returns true if the linear CUDA graph for width T (current sel_long_/ar_off_ mode) is already captured.
-    bool linear_graph_ready(int T) const {
+    bool linear_graph_ready(int T, int sel = -1) const {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if (T < 1 || T > strata::kernels::kVerifyLongT) return false;
-        return (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr;
+        const int s = (sel == 0 || sel == 1) ? sel : sel_long_;
+        return (ar_off_ ? exec_nr_[s][T] : exec_[s][T]) != nullptr;
 #else
-        (void) T;
+        (void) T; (void) sel;
         return false;
 #endif
     }
@@ -610,6 +642,9 @@ public:
     /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
     void set_no_pcie_share(bool on) { no_pcie_share_ = on; }
     bool device_hits_active() const {
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (tp2_on()) return true;
+#endif
         return device_hits_ && no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
                adapt_gate_ == nullptr && m_bal_ == nullptr;
     }
@@ -1113,6 +1148,14 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    int tp2_rank_ = -1;
+    Tp2Comm* tp2_comm_ = nullptr;
+    Verifier* tp2_peer_ = nullptr;
+    Tp2Worker* tp2_worker_ = nullptr;
+    bool tp2_all_combined_ = false;
+    const int32_t* tp2_combined_d_res_ = nullptr;
+#endif
 
     // device
     void* arena_ = nullptr;

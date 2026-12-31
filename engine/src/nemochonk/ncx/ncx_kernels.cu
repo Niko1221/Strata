@@ -881,7 +881,7 @@ void (*g_probe)(const char*) = nullptr;
 int g_expert_i8 = 0;
 int g_trunk_dp = 0;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
-static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
+static thread_local int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
 #define NCX_GROUPED_MIN_T 32
 static int g_grouped_dp4a = 0;
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
@@ -1259,7 +1259,7 @@ __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict_
         sr[r] = sc + (size_t)row * (K >> 6);
     }
     #pragma unroll
-    for (int c = 0; c < K; c += 512) {
+    for (int c = 0; c < (K & ~511); c += 512) {
         const int base = c + lane * 16;
         uint4 qq[RW];
         float e[RW];
@@ -1291,6 +1291,40 @@ __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict_
             }
         }
     }
+    if constexpr ((KT & 256) != 0) {
+        if (lane < 16) {
+            const int base = (K & ~511) + lane * 16;
+            uint4 qq[RW];
+            float e[RW];
+            #pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                qq[r] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr[r] + base));
+                e[r] = sr[r][base >> 6];
+            }
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const float4* xp = reinterpret_cast<const float4*>(xh + (size_t)m * K + base);
+                    float4 xv[4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) xv[i] = xp[i];
+                    #pragma unroll
+                    for (int r = 0; r < RW; ++r) {
+                        const int8_t* qb = reinterpret_cast<const int8_t*>(&qq[r]);
+                        float s = 0.f;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            s = fmaf((float)qb[4 * i + 0], xv[i].x, s);
+                            s = fmaf((float)qb[4 * i + 1], xv[i].y, s);
+                            s = fmaf((float)qb[4 * i + 2], xv[i].z, s);
+                            s = fmaf((float)qb[4 * i + 3], xv[i].w, s);
+                        }
+                        acc[r][m] = fmaf(e[r], s, acc[r][m]);
+                    }
+                }
+            }
+        }
+    }
     #pragma unroll
     for (int r = 0; r < RW; ++r) {
         #pragma unroll
@@ -1315,7 +1349,9 @@ static void gemv_dispatch(const int8_t* q, const float* sc, const float* xh, int
     } while (0)
 #define NCX_GEMV_K(MTV)                                                                   \
     switch (K) {                                                                          \
+        case 768: NCX_GEMV_MT(MTV, 768); break;                                           \
         case 1536: NCX_GEMV_MT(MTV, 1536); break;                                         \
+        case 2048: NCX_GEMV_MT(MTV, 2048); break;                                         \
         case 3072: NCX_GEMV_MT(MTV, 3072); break;                                         \
         case 4096: NCX_GEMV_MT(MTV, 4096); break;                                         \
         case 6144: NCX_GEMV_MT(MTV, 6144); break;                                         \
@@ -1445,7 +1481,7 @@ void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks,
     if (n16 == 0) return;
     k_l2_prefetch<<<blocks, 256, 0, st>>>(reinterpret_cast<const uint4*>(p), n16, sink);
 }
-bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 || K == 6144; }
+bool gemv_fused_supported(int K) { return K == 1536 || K == 2048 || K == 3072 || K == 4096 || K == 6144; }
 #include "ncx_sm86_trunk.cuh"
 #if !defined(STRATA_USE_HIP)
 #include "ncx_oldtc.cuh"  // sp-pp-old: FP16 tensor-core prefill helpers for sm_70 / sm_75
@@ -1513,13 +1549,13 @@ void launch_gemv_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, cons
     else if (code == DC_MX) qsub::launch_dg_code<DC_MX, __nv_bfloat16>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
 }
 void launch_gemv_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
-                          const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st) {
+                          const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st, bool act, float cs) {
 #if defined(STRATA_USE_HIP)
-    if (code == DC_S4 && hipq::try_launch_lds_tb<DC_S4, false, float>(raw, nullptr, sd, su, x, M, N, K, fwht, 0.f, y, st)) return;
+    if (!act && code == DC_S4 && hipq::try_launch_lds_tb<DC_S4, false, float>(raw, nullptr, sd, su, x, M, N, K, fwht, 0.f, y, st)) return;
 #endif
-    if (code == DC_S4) qsub::launch_dg_code<DC_S4, float>(raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
-    else if (code == DC_S3) qsub::launch_dg_code<DC_S3, float>(raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
-    else if (code == DC_MX) qsub::launch_dg_code<DC_MX, float>(raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
+    if (code == DC_S4) qsub::launch_dg_code<DC_S4, float>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
+    else if (code == DC_S3) qsub::launch_dg_code<DC_S3, float>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
+    else if (code == DC_MX) qsub::launch_dg_code<DC_MX, float>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
 }
 template <bool ACT, typename OutT>
 static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
@@ -1527,6 +1563,7 @@ static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfl
     if (g_trunk_dp) { sm86q::launch_dm<ACT, OutT>(q, sc, x, 1, N, K, fwht, cs, y, st); return; }
     switch (K) {
         case 1536: ncpdl::launch(k_gemv_q8f<1536, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
+        case 2048: ncpdl::launch(k_gemv_q8f<2048, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
         case 3072: ncpdl::launch(k_gemv_q8f<3072, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
         case 4096: ncpdl::launch(k_gemv_q8f<4096, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
         case 6144: ncpdl::launch(k_gemv_q8f<6144, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
@@ -1538,8 +1575,9 @@ void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16*
     if (act) gemv_fused_dispatch<true, __nv_bfloat16>(q, sc, x, N, K, fwht, cs, y, st);
     else gemv_fused_dispatch<false, __nv_bfloat16>(q, sc, x, N, K, fwht, cs, y, st);
 }
-void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st) {
-    gemv_fused_dispatch<false, float>(q, sc, x, N, K, fwht, 0.f, y, st);
+void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st, bool act, float cs) {
+    if (act) gemv_fused_dispatch<true, float>(q, sc, x, N, K, fwht, cs, y, st);
+    else gemv_fused_dispatch<false, float>(q, sc, x, N, K, fwht, 0.f, y, st);
 }
 // sp-trunk: fused GEMV + residual write (x -> W x -> bf16 -> update of the wide streams); K = 1536 / 3072 / 4096 / 6144
 template <bool ACT>
@@ -1562,14 +1600,18 @@ void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16
 // sp-trunk: plane scratch of the dp4a trunk GEMV, one slot for `main_st` and one for `second_st` (the mixer branch); called once at load
 void dm_set_global(bool on) { sm86q::g_dm_global = on; }
 void dm_init_slots(cudaStream_t second_st) {
-    if (sm86q::dm_slots_ready()) return;
-    for (int i = 0; i < 2; ++i) {
-        sm86q::DmSlot& s = sm86q::g_dm_slot[i];
-        cudaMalloc(&s.xh, (size_t)8 * 12288);
-        cudaMalloc(&s.xl, (size_t)8 * 12288);
-        cudaMalloc(&s.xsc, (size_t)8 * 96 * sizeof(float));
+    const int dev = sm86q::dm_cur_dev();
+    if (second_st) sm86q::g_dm_stream1[dev] = second_st;
+    if (!sm86q::dm_slots_ready()) {
+        for (int i = 0; i < 2; ++i) {
+            sm86q::DmSlot& s = sm86q::g_dm_slot[dev][i];
+            if (!s.xh) {
+                cudaMalloc(&s.xh, (size_t)8 * 12288);
+                cudaMalloc(&s.xl, (size_t)8 * 12288);
+                cudaMalloc(&s.xsc, (size_t)8 * 96 * sizeof(float));
+            }
+        }
     }
-    sm86q::g_dm_stream1 = second_st;
 #if !defined(STRATA_USE_HIP)
     iqtrunk::ensure_slots(second_st);
 #endif
@@ -1578,7 +1620,7 @@ void dm_init_slots(cudaStream_t second_st) {
 #endif
     (void)0;
 }
-bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 1536 || K == 3072 || K == 4096 || K == 6144 || K == 12288); }
+bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 768 || K == 1536 || K == 2048 || K == 3072 || K == 4096 || K == 6144 || K == 12288); }
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
                          cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
@@ -1589,11 +1631,12 @@ void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* 
     if (act) sm86q::launch_dm<true, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st);
     else sm86q::launch_dm<false, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st);
 }
-void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st) {
+void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st, bool act, float cs) {
 #if defined(STRATA_USE_HIP)
-    if (hipq::try_launch_lds_tb<DC_S8, false, float>(q, sc, nullptr, nullptr, x, M, N, K, fwht, 0.f, y, st)) return;
+    if (!act && hipq::try_launch_lds_tb<DC_S8, false, float>(q, sc, nullptr, nullptr, x, M, N, K, fwht, 0.f, y, st)) return;
 #endif
-    sm86q::launch_dm<false, float>(q, sc, x, M, N, K, fwht, 0.f, y, st);
+    if (act) sm86q::launch_dm<true, float>(q, sc, x, M, N, K, fwht, cs, y, st);
+    else sm86q::launch_dm<false, float>(q, sc, x, M, N, K, fwht, 0.f, y, st);
 }
 
 // ncx gbench: trunk GEMV variants on the real shapes with rotating weight buffers (the memory-side cache must not serve the repeats)
@@ -2655,18 +2698,19 @@ void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, i
 }
 
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
-                        float* y, cudaStream_t st) {
+                        float* y, cudaStream_t st, bool act, float cs) {
 #if defined(STRATA_USE_HIP)
     static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
-    if (hip_iq_on && hipiq::launch_gemv_iq_hip<false, float>(code, raw, x, M, N, K, 0.0f, y, st)) return;
+    if (hip_iq_on && (act ? hipiq::launch_gemv_iq_hip<true, float>(code, raw, x, M, N, K, cs, y, st)
+                          : hipiq::launch_gemv_iq_hip<false, float>(code, raw, x, M, N, K, 0.0f, y, st))) return;
 #else
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
     if (!iq_fp32 && M >= 1 && M <= 16 && K <= 12288 && (K & 255) == 0) {
-        iqtrunk::launch_gemv_iq_q8_impl<float>(code, raw, x, M, N, K, false, 0.0f, y, st);
+        iqtrunk::launch_gemv_iq_q8_impl<float>(code, raw, x, M, N, K, act, cs, y, st);
         return;
     }
 #endif
-    k_gemv_iq<float><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, 0, 0.0f, y);
+    k_gemv_iq<float><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, act ? 1 : 0, cs, y);
 }
 
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],

@@ -323,7 +323,7 @@ bool Engine::load_dmtp(const std::string& path) {
     for (auto& L2 : L) {
         if (L2.mixer != 1) continue;
         Gdp& g = L2.gdp;
-        if (!g.ver_fused) g.ver_fused = dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &bytes_state);
+        if (!g.ver_fused) g.ver_fused = dalloc<bf16>((size_t)HIST_SLOTS * (size_t)gdp_fused(), &bytes_state);
         cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
     }
     m.n_gdp_commit = (int)cdesc.size();
@@ -339,7 +339,7 @@ bool Engine::load_dmtp(const std::string& path) {
                  n_loaded_exp, NEXP, mtp_exp_bytes / 1048576.0, m.topk, m.router_mode, Mtp::PROXY_BASE, m.proxy_ctx,
                  ((double)m.proxy_tiles * 48.0 * 32.0 * 20.0) / 1048576.0, m.W_mtp,
                  ((size_t)m.W_mtp * (ATT_HD * 2 + 8)) / 1048576.0, m.n_gdp_commit,
-                 (double)m.n_gdp_commit * HIST_SLOTS * GDP_FUSED * 2.0 / 1048576.0, mtp_delta_mib, mtp_delta_mib / 1024.0, now_s() - t0);
+                 (double)m.n_gdp_commit * HIST_SLOTS * (double)gdp_fused() * 2.0 / 1048576.0, mtp_delta_mib, mtp_delta_mib / 1024.0, now_s() - t0);
     return true;
 }
 
@@ -708,7 +708,8 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         m.emitted += (uint64_t)n_acc + 1;
         const double tcp = now_s(); m.t_verify += tcp - tcv;
         // commit the accepted GDP state (y_cur + n_acc drafts) in ONE single 2D-grid launch across all GDP layers
-        ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, st);
+        ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, gdp_heads(), -1e30f, st);
+        if (tp_peer) tp_commit(n_acc + 1, pos0 + n_acc + 1);
         pos = pos0 + n_acc + 1;
         // MTP cache sync: pairs (chain[j], h after token j) for the accepted drafts
         if (n_acc > 0 && !stop && (int)out.size() < max_new) mtp_forward(chain.data(), d_final_h, n_acc, nullptr, true);
