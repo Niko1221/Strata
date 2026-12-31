@@ -7,6 +7,7 @@
 // one's answer at the adaptive tier's speed.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -31,6 +32,30 @@ inline bool tier_reset_plan(const std::vector<int32_t>& cur, const std::vector<i
         fills.push_back(TierResetFill{snap[i], (int32_t) (i / (size_t) n_expert), (int32_t) (i % (size_t) n_expert)});
     }
     return !fills.empty();
+}
+
+enum class TierResetResult { complete, rolled_back, unrecoverable };
+
+/// A failed blocking copy may already have modified its destination. Recover every
+/// attempted slot still named by the current map, including the failing slot.
+/// Look up previous owners only on failure. No extra storage or copies on success.
+template<class Copy>
+inline TierResetResult tier_reset_refill(const std::vector<TierResetFill>& fills,
+                                         const std::vector<int32_t>& current, int64_t n_expert, Copy copy) {
+    for (size_t i = 0; i < fills.size(); ++i) {
+        if (copy(fills[i])) continue;
+        for (size_t j = 0; j <= i; ++j) {
+            const int32_t slot = fills[j].slot;
+            for (size_t id = 0; id < current.size(); ++id) {
+                if (current[id] != slot) continue;
+                const TierResetFill old{slot, (int32_t) (id / n_expert), (int32_t) (id % n_expert)};
+                if (!copy(old)) return TierResetResult::unrecoverable;
+                break;
+            }
+        }
+        return TierResetResult::rolled_back;
+    }
+    return TierResetResult::complete;
 }
 
 }  // namespace strata::core

@@ -34297,33 +34297,49 @@ int main(int argc, char** argv) {
                                 if (any_unmapped) {
                                     rebase_tier_snap();
                                 } else {
-                                    int tfail = 0;
                                     if (all_ready) {
-                                        // Fetch and copy one slot at a time via blocking staging so transient
-                                        // staging rings (e.g. Q4sExpertSource::kStageSlots = 64) never wrap.
-                                        for (size_t fi = 0; fi < tf.size(); ++fi) {
-                                            const strata::core::TierResetFill& f = tf[fi];
+                                        // Fetch one blob at a time, including on rollback (the staging ring is reused).
+                                        const auto copy = [&](const strata::core::TierResetFill& f) {
 #if defined(STRATA_HAVE_Q4S)
                                             const int64_t tbytes = (int64_t) tlay.blob_bytes(f.layer, f.expert);
 #else
                                             const int64_t tbytes = (int64_t) tlay.blob_bytes(f.layer);
 #endif
+                                            if (tbytes <= 0 || (size_t) tbytes > xcache.slot_capacity(f.slot)) return false;
                                             const uint8_t* tb = srcp->blob_stable(f.layer, f.expert);
-                                            if (tb == nullptr || !xcache.fill_slot_blocking(f.slot, tb, terr, tbytes)) ++tfail;
+                                            return tb && xcache.fill_slot_blocking(f.slot, tb, terr, tbytes);
+                                        };
+                                        using strata::core::TierResetResult;
+                                        const auto result = strata::core::tier_reset_refill(tf, host_res, g.n_expert, copy);
+                                        if (result == TierResetResult::unrecoverable) {
+                                            std::printf("ERR q4 tier reset: cannot restore expert weights after a failed refill\n");
+                                            std::fflush(stdout);
+                                            return 1;
                                         }
-                                        if (tfail == 0) host_res = tier_res0;
+                                        if (result == TierResetResult::complete) host_res = tier_res0;
                                         if (d_res != nullptr) {
                                             const cudaError_t tre_err = res_put(d_res);
-                                            if (tre_err != cudaSuccess)
-                                                std::fprintf(stderr, "strata serve: q4 tier reset: residency table upload failed: %s\n",
-                                                             cudaGetErrorString(tre_err));
+                                            if (tre_err != cudaSuccess) {
+                                                std::printf("ERR q4 tier reset: residency table upload failed: %s\n",
+                                                            cudaGetErrorString(tre_err));
+                                                std::fflush(stdout);
+                                                return 1;
+                                            }
                                         }
-                                        cudaStreamSynchronize(main_stream);
+                                        if (cudaStreamSynchronize(main_stream) != cudaSuccess) {
+                                            std::printf("ERR q4 tier reset: stream synchronization failed\n");
+                                            std::fflush(stdout);
+                                            return 1;
+                                        }
+                                        if (result == TierResetResult::complete) {
+                                            std::fprintf(stderr, "strata serve: q4 tier reset: %zu slots refilled to the first request's residency (0 failed)\n",
+                                                         tf.size());
+                                        } else {
+                                            std::fprintf(stderr, "strata serve: q4 tier reset: refill failed, previous weights restored\n");
+                                        }
                                     } else {
-                                        tfail = (int) tf.size();
+                                        std::fprintf(stderr, "strata serve: q4 tier reset: skipped unavailable slots\n");
                                     }
-                                    std::fprintf(stderr, "strata serve: q4 tier reset: %zu slots refilled to the first request's residency (%d failed)%s\n",
-                                                 tf.size(), tfail, tfail ? " - answers may still differ" : "");
                                 }
                             }
                             if (tier_usage0.size() == drive.d.usage.size()) drive.d.usage = tier_usage0;
