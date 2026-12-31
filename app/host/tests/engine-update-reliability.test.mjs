@@ -7,7 +7,8 @@ import { join, resolve } from 'node:path';
 import { build } from 'esbuild';
 import { createEngineLibrary } from '../server/engine-library.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
-import { formatUpdatePhase, PHASE_TEXT } from '../server/update-messages.mjs';
+import { formatUpdatePhase, resolveUpdatePercent, PHASE_TEXT } from '../server/update-messages.mjs';
+import { createEngineStep } from '../server/engine-step.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 
@@ -113,25 +114,33 @@ test('P0 loaded-model update flow: stage with stopModel=true cleanly unloads idl
   assert.deepEqual(opCalls, [['update-engine', { stageEngine: sha }]]);
 });
 
-test('P0 #12397: post-download phases clear frozen 100% download bar and report live stage labels', async () => {
+test('P0 #12397: all 5 Control progress phases (download, extract, verify, install, test) with stage & elapsed_s render live without freezing at 100%', async () => {
   assert.equal(PHASE_TEXT.verify, 'Verifying download…');
   assert.equal(PHASE_TEXT.extract, 'Extracting files…');
   assert.equal(PHASE_TEXT.install, 'Installing engine files…');
   assert.equal(PHASE_TEXT.test, 'Testing new engine…');
-  assert.equal(formatUpdatePhase('extract', { percent: 42 }), 'Extracting files (42%)…');
+  assert.equal(resolveUpdatePercent({ done: 3, total: 10 }), 30);
+  assert.equal(formatUpdatePhase('extract', { done: 42, total: 100, percent: 42 }), 'Extracting files (42%)…');
+  assert.equal(formatUpdatePhase('verify', { done: 5, total: 10 }), 'Verifying download (50%)…');
+  assert.equal(formatUpdatePhase('install', { done: 0, total: 100, elapsed_s: 12, message: 'Installing engine (waiting for file lock, 12 s)...' }), 'Installing engine files (waiting for file lock, 12 s)…');
+  assert.equal(formatUpdatePhase('test', { done: 35, total: 100, percent: 35, stage: 'loading', elapsed_s: 30 }), 'Testing new engine (loading, 30 s)…');
+  assert.equal(formatUpdatePhase('test', { done: 80, total: 100, percent: 80, stage: 'verifying_generation', elapsed_s: 45 }), 'Testing new engine (verifying reply, 45 s)…');
+  assert.equal(formatUpdatePhase('test', { done: 100, total: 100, percent: 100, stage: 'passed' }), 'New engine test passed.');
   assert.equal(formatUpdatePhase('test-start', { model: 'Qwen3.8-Flash-Next' }), 'Testing new engine with Qwen3.8-Flash-Next…');
 
   const dir = await mkdtemp(join(tmpdir(), 'strata-12397-phases-'));
   try {
     const snapshots = [];
     const control = {
-      version: '0.1.100',
+      version: '0.1.101',
       control: { python: 'py', cli: 'strata.py', dir },
       update: async ({ onEvent }) => {
         onEvent({ event: 'progress', phase: 'download', percent: 100, done: 900e6, total: 900e6, label: 'engine.zip' });
-        onEvent({ event: 'phase', phase: 'verify' });
-        onEvent({ event: 'progress', phase: 'extract', percent: 60 });
-        onEvent({ event: 'phase', phase: 'test-start', model: 'Qwen3.8-Flash-Next' });
+        onEvent({ event: 'progress', phase: 'extract', done: 60, total: 100, percent: 60, file: 'strata.exe' });
+        onEvent({ event: 'progress', phase: 'verify', done: 50, total: 100, percent: 50, file: 'strata.exe' });
+        onEvent({ event: 'phase', phase: 'test', done: 35, total: 100, percent: 35, stage: 'loading', elapsed_s: 15 });
+        onEvent({ event: 'phase', phase: 'test', done: 80, total: 100, percent: 80, stage: 'verifying_generation', elapsed_s: 30 });
+        onEvent({ event: 'progress', phase: 'install', done: 25, total: 100, percent: 25, elapsed_s: 5, message: 'Installing engine (waiting for file lock, 5 s)...' });
         return { ok: true, results: [{ component: 'engine', status: 'updated', changed: true, note: 'Updated.' }] };
       },
     };
@@ -152,23 +161,56 @@ test('P0 #12397: post-download phases clear frozen 100% download bar and report 
         cur = native.state().jobs.find(j => j.id === job.id);
       }
       assert.equal(cur.state, 'done');
-      const verifySnap = snapshots.find(s => s.progress?.phase === 'verify');
-      assert.ok(verifySnap, 'verify phase emitted');
-      assert.equal(verifySnap.summary, 'Verifying download…');
-      assert.equal(verifySnap.dlPct, null, 'stale 100% download percent cleared during verify');
 
       const extractSnap = snapshots.find(s => s.progress?.phase === 'extract');
       assert.ok(extractSnap, 'extract phase emitted');
       assert.equal(extractSnap.summary, 'Extracting files (60%)…');
+      assert.equal(extractSnap.progress.done, 60);
+      assert.equal(extractSnap.progress.total, 100);
       assert.equal(extractSnap.dlPct, 60);
 
-      const testSnap = snapshots.find(s => s.progress?.phase === 'test-start');
-      assert.ok(testSnap, 'test-start phase emitted');
-      assert.equal(testSnap.summary, 'Testing new engine with Qwen3.8-Flash-Next…');
-      assert.equal(testSnap.dlPct, null, 'indeterminate bar while testing new engine');
+      const verifySnap = snapshots.find(s => s.progress?.phase === 'verify');
+      assert.ok(verifySnap, 'verify phase emitted');
+      assert.equal(verifySnap.summary, 'Verifying download (50%)…');
+      assert.equal(verifySnap.dlPct, 50);
+
+      const testLoad = snapshots.find(s => s.progress?.phase === 'test' && s.progress?.stage === 'loading');
+      assert.ok(testLoad, 'test loading heartbeat emitted');
+      assert.equal(testLoad.summary, 'Testing new engine (loading, 15 s)…');
+      assert.equal(testLoad.progress.elapsed_s, 15);
+      assert.equal(testLoad.dlPct, 35);
+
+      const testGen = snapshots.find(s => s.progress?.phase === 'test' && s.progress?.stage === 'verifying_generation');
+      assert.ok(testGen, 'test generation heartbeat emitted');
+      assert.equal(testGen.summary, 'Testing new engine (verifying reply, 30 s)…');
+      assert.equal(testGen.progress.elapsed_s, 30);
+      assert.equal(testGen.dlPct, 80);
+
+      const installSnap = snapshots.find(s => s.progress?.phase === 'install');
+      assert.ok(installSnap, 'install phase emitted');
+      assert.equal(installSnap.summary, 'Installing engine files (waiting for file lock, 5 s)…');
+      assert.equal(installSnap.dlPct, 25);
     } finally {
       await native.close();
     }
+
+    // Also verify createEngineStep forwards stage & elapsed_s across post-download phases
+    const stepEvents = [];
+    const step = createEngineStep({
+      control: {
+        engine: async () => ({ usable: false }),
+        updateCheck: async () => ({ engine: { status: 'install', offered: { version: '0.1.101' }, download_bytes: 500e6 } }),
+        update: async ({ onEvent }) => {
+          onEvent({ event: 'progress', phase: 'extract', done: 2, total: 4 });
+          onEvent({ event: 'phase', phase: 'test', done: 80, total: 100, percent: 80, stage: 'verifying_generation', elapsed_s: 20 });
+          return { results: [{ component: 'engine', installed_after: { version: '0.1.101' } }] };
+        },
+      },
+      onChange: p => stepEvents.push(p),
+    });
+    await step.run();
+    assert.ok(stepEvents.some(e => e.phase === 'extract' && e.percent === 50 && e.message === 'Extracting files (50%)…'));
+    assert.ok(stepEvents.some(e => e.phase === 'test' && e.stage === 'verifying_generation' && e.elapsed_s === 20 && e.message === 'Testing new engine (verifying reply, 20 s)…'));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

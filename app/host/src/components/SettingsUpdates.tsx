@@ -4,7 +4,7 @@ import { Btn, Icon } from './ui';
 import { api } from '../lib/client';
 import { useStore } from '../lib/store';
 import type { SoftwareUpdate, UpdateCheckResult } from '../lib/types';
-import { nativeAction, useNative } from '../lib/native';
+import { refreshNative, useNative } from '../lib/native';
 import { NativeProgress } from './NativeProgress';
 import { navigate } from '../lib/router';
 import { currentUpdateFailure, jobErrorText, pendingEngineNotice, updateFinishedAfter } from '../lib/native-job-diagnostics';
@@ -108,8 +108,8 @@ export function SettingsUpdates() {
             <><span className="sr-only">{tr(result.strata.message)} {tr(result.engine.message)} </span>{tr('Checked at ')}{checkedLabel(result.checkedAt)}</> : null}
         </div>
       </div>
-      {tr(pendingEngineAfterControl && !active ? <div role="status" className="settings-update-notice"><Icon name="info" size={14}/><span>{tr('Control updated. Engine update is still pending — install it in Models → Engines to finish.')}</span><Btn size="sm" variant="ghost" onClick={() => navigate('models', undefined, { view: 'engines' })}>{tr('Manage engines')}</Btn><Btn size="sm" variant="ghost" onClick={() => void nativeAction(`operations/${pendingEngineAfterControl.id}/dismiss`).catch(() => undefined)}>{tr('Dismiss')}</Btn></div> : null)}
-      {tr(failure ? <div role="alert" key={failure.id} className="settings-update-notice"><Icon name="info" size={14}/><span>{tr(failureText)}</span><Btn size="sm" variant="ghost" onClick={() => void nativeAction(`operations/${failure.id}/dismiss`).catch(() => undefined)}>{tr('Dismiss')}</Btn></div> : null)}
+      {tr(pendingEngineAfterControl && !active ? <div role="status" className="settings-update-notice"><Icon name="info" size={14}/><span>{tr('Control updated. Engine update is still pending — install it in Models → Engines to finish.')}</span><Btn size="sm" variant="ghost" onClick={() => navigate('models', undefined, { view: 'engines' })}>{tr('Manage engines')}</Btn><Btn size="sm" variant="ghost" onClick={() => void api.post(`/api/native/operations/${pendingEngineAfterControl.id}/dismiss`, {}).then(() => refreshNative(true)).catch(() => undefined)}>{tr('Dismiss')}</Btn></div> : null)}
+      {tr(failure ? <div role="alert" key={failure.id} className="settings-update-notice"><Icon name="info" size={14}/><span>{tr(failureText)}</span><Btn size="sm" variant="ghost" onClick={() => void api.post(`/api/native/operations/${failure.id}/dismiss`, {}).then(() => refreshNative(true)).catch(() => undefined)}>{tr('Dismiss')}</Btn></div> : null)}
     </div>
     {tr(active ? <NativeProgress job={active}/> : null)}
   </>;

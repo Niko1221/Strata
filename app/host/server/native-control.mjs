@@ -41,7 +41,7 @@ import { inspectLocalFiles, reviewLocalFiles, verifyLocalFiles, relinkLocalFiles
 import { installReview, checkInstallConsent } from './install-review.mjs';
 import { dataFolderFromPick, isDriveRoot, makeFolder, rememberDataFolder, syncDataFolder, terminalSettingsFile } from './model-folder.mjs';
 import { createAutoTune, withTuneConfig } from './native-autotune.mjs';
-import { plainError, formatUpdatePhase, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY, APP_CHECK_FAILED, CONTROL_UPDATED, CONTROL_UPDATED_DOWNLOADING_ENGINE, CONTROL_UPDATED_ENGINE_PENDING, CONTROL_AND_ENGINE_UPDATED, partialEngineUpdateError } from './update-messages.mjs';
+import { plainError, formatUpdatePhase, resolveUpdatePercent, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY, APP_CHECK_FAILED, CONTROL_UPDATED, CONTROL_UPDATED_DOWNLOADING_ENGINE, CONTROL_UPDATED_ENGINE_PENDING, CONTROL_AND_ENGINE_UPDATED, partialEngineUpdateError } from './update-messages.mjs';
 import { runFourStageBenchmark, normalizeBenchmarkReport } from './benchmark.mjs';
 import { cachedHardware, detect as detectHostHardware } from './hardware.mjs';
 import { checkAndParseRunConfig, checkRunConfig, describeIssues } from './run-config-check.mjs';
@@ -2477,25 +2477,33 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  async function componentSteps(job,subject,args={}){
   let outsideModel=false;
   const onEvent=event=>{
+   const pct=resolveUpdatePercent(event);
+   const meta={
+    ...(typeof event.done==='number'&&Number.isFinite(event.done)?{done:event.done}:{}),
+    ...(typeof event.total==='number'&&Number.isFinite(event.total)?{total:event.total}:{}),
+    ...(pct!==null?{percent:pct}:{}),
+    ...(typeof event.stage==='string'&&event.stage?{stage:event.stage}:{}),
+    ...(typeof event.elapsed_s==='number'&&Number.isFinite(event.elapsed_s)?{elapsed_s:Math.round(event.elapsed_s)}:{}),
+    ...(event.model?{model:String(event.model)}:{}),
+   };
    if(event.event==='progress'){
     const phase=typeof event.phase==='string'&&event.phase?event.phase:'download';
-    const pct=Number.isFinite(Number(event.percent))?Math.max(0,Math.min(100,Math.round(Number(event.percent)))):null;
     if(phase==='download'){
      job.summary=pct!==null?`Downloading: ${pct}%`:'Downloading…';
-     job.progress={phase:'download',done:event.done,total:event.total,percent:pct};
-     job.result={install:{step:job.summary,phase:'download',download:{file:event.label,percent:pct}}};
+     job.progress={phase:'download',...meta};
+     job.result={install:{step:job.summary,phase:'download',...meta,download:{file:event.label,percent:pct}}};
     }else{
      job.summary=formatUpdatePhase(phase,event)||job.summary;
-     job.progress={phase,...(pct!==null?{percent:pct}:{}),...(event.model?{model:String(event.model)}:{})};
-     job.result={install:{step:job.summary,phase,...(pct!==null?{download:{file:event.label||phase,percent:pct}}:{})}};
+     job.progress={phase,...meta};
+     job.result={install:{step:job.summary,phase,...meta,...(pct!==null?{download:{file:event.label||event.model||phase,percent:pct}}:{})}};
     }
    }
    else if(event.event==='phase'){
-    const text=formatUpdatePhase(event.phase,event);
+    const phase=typeof event.phase==='string'&&event.phase?event.phase:'';
+    const text=formatUpdatePhase(phase,event);
     if(text)job.summary=text;
-    const pct=Number.isFinite(Number(event.percent))?Math.max(0,Math.min(100,Math.round(Number(event.percent)))):null;
-    job.progress={phase:event.phase,...(pct!==null?{percent:pct}:{}),...(event.model?{model:String(event.model)}:{})};
-    job.result={install:{step:job.summary,phase:event.phase,...(pct!==null?{download:{file:event.model||event.phase,percent:pct}}:{})}};
+    job.progress={phase,...meta};
+    job.result={install:{step:job.summary,phase,...meta,...(pct!==null?{download:{file:event.label||event.model||phase,percent:pct}}:{})}};
    }
    else if(event.event==='waiting'){job.summary='Waiting for the running model to stop…';job.progress={phase:'waiting'};job.result={install:{step:job.summary,phase:'waiting'}};}
    else if(event.event==='models'&&event.phase==='consent'&&event.models?.length&&!instances.size)outsideModel=true;
