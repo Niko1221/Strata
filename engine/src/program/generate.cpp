@@ -22367,6 +22367,9 @@ int main(int argc, char** argv) {
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
             bool to_disk = false;                         ///< write the snapshot to the persistent SSD tier and free it, not park it in RAM
+#ifdef STRATA_Q4_LITE
+            bool aside = false;                           ///< a side request's conversation: parked only where it costs no long one its place
+#endif
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -22772,6 +22775,13 @@ int main(int argc, char** argv) {
                 drop_ssd_superseded(streamed_serial);
                 return true;
             };
+            // A side request's conversation (park_aside) may replace only what make_room_aside allows.  No room: it is not parked, and its next
+            // turn reads it again.  That is no error, so the request goes on.
+            if (src.aside && !conversations.make_room_aside(estimate, src.ids.size())) {
+                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%zu tokens%s: no room beside the "
+                                     "longer conversations; parked=%zu)\n", src.ids.size(), src.what.c_str(), conversations.size());
+                return true;
+            }
 #endif
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
             struct ReapScope {   // STRATA_START_PARK: what make_room and put drop is freed behind this request
@@ -22782,9 +22792,11 @@ int main(int argc, char** argv) {
             strata::core::StartLap lap_evict(strata::core::StartTiming::evict);
             const bool room = [&] {
                 const ReapScope reap(start_reap_now, !disk_only);
-                return disk_only || conversations.make_room(estimate, held);
+                return src.aside || disk_only || conversations.make_room(estimate, held);
             }();
             if (!room) {
+#elif defined(STRATA_Q4_LITE)
+            if (!src.aside && !disk_only && !conversations.make_room(estimate, held)) {
 #else
             if (!disk_only && !conversations.make_room(estimate, held)) {
 #endif
@@ -22851,7 +22863,12 @@ int main(int argc, char** argv) {
                 uint64_t capture_floor = floor;
 #endif
                 std::string cannot_help_note;   // #2253: the refusal line's note when no eviction could have made room
+#ifdef STRATA_Q4_LITE
+                // (nor for a side request's conversation: it is not worth another one's place when the RAM is short)
+                if (!fits && !disk_only && !src.aside) {   // (a disk-only snapshot evicts nothing: it is written out and freed at once)
+#else
                 if (!fits && !disk_only) {   // (a disk-only snapshot evicts nothing: it is written out and freed at once)
+#endif
                     // make_room's victims above are still with the background writer: their memory is back once written
                     uint64_t settling = 0;
                     if (spill_writer)
@@ -22902,7 +22919,12 @@ int main(int argc, char** argv) {
                 }
                 // physical RAM is short for parking, but the snapshot can still go to the persistent SSD tier: it is held
                 // only for the write, so it needs only a small floor (512 MiB), not the parking floor
+#ifdef STRATA_Q4_LITE
+                // (not for a side request's conversation: it is not worth an SSD write)
+                if (!fits && !disk_only && !src.aside && spill_direct) {
+#else
                 if (!fits && !disk_only && spill_direct) {
+#endif
                     const int64_t disk_floor_mib = std::min<int64_t>(o.conversation_cache_min_free_mib, 512);
                     mem = strata::core::sample_host_memory();
 #if defined(STRATA_Q4_LITE)
@@ -22922,7 +22944,7 @@ int main(int argc, char** argv) {
                 }
                 if (!fits) {
 #if defined(STRATA_Q4_LITE)
-                    if (spill_direct && try_stream_to_ssd(disk_only ? "physical RAM short for direct-to-SSD RAM copy"
+                    if (!src.aside && spill_direct && try_stream_to_ssd(disk_only ? "physical RAM short for direct-to-SSD RAM copy"
                                                                      : "physical RAM short for a RAM copy")) return true;
                     const int64_t eff_floor_mib = (int64_t) (capture_floor >> 20);
                     std::fprintf(stderr, "strata serve: conversation cache: %s (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
@@ -22990,7 +23012,15 @@ int main(int argc, char** argv) {
                         storage.push_back(std::move(c));
                     }
                 std::vector<ConvCheckpoint> moved;   // STRATA_PARK_ASYNC: the ones this request drops (view: the rest)
+#ifdef STRATA_Q4_LITE
+                if (src.aside) {
+                    // Moved, not copied: `checks` gets the long conversation's own checkpoints back right after this park,
+                    // so the side request's would be thrown away.
+                    moved.swap(checks);
+                } else if (park_drops && n_st == 0 && src.with_reuse) {   // (the main session's checkpoints only, not an idle slot's)
+#else
                 if (park_drops && n_st == 0 && src.with_reuse) {   // (the main session's checkpoints only, not an idle slot's)
+#endif
                     size_t w = 0;
                     for (size_t i = 0; i < checks.size(); ++i) {
                         if (park_drops(static_cast<const ConvCheckpoint&>(checks[i]))) { moved.push_back(std::move(checks[i])); continue; }
@@ -23004,6 +23034,9 @@ int main(int argc, char** argv) {
                         moved.empty() ? nullptr : &moved);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
+#ifdef STRATA_Q4_LITE
+                image.aside = src.aside;   // put() and later evictions go by this mark
+#endif
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
@@ -23160,6 +23193,31 @@ int main(int argc, char** argv) {
                 return true;
             }
         };
+#ifdef STRATA_Q4_LITE
+        // #12734: parks the conversation of a side request.  Called when its answer is done, just before the long conversation
+        // held in place (side_preserve) comes back and overwrites it.  Its next turn then continues from here instead of
+        // reading the whole prompt from token 0.
+        auto park_aside = [&] {
+            if (!conversations.enabled() || !live_ok || live.empty()) return;   // no cache, or no valid state to park
+            // What to park: the session as it stands.  with_reuse is false because the K/V retained from the last park
+            // belongs to the long conversation: it must be neither used for this image nor replaced by it.
+#ifdef STRATA_WITH_LOOP
+            ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
+#else
+            ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
+#endif
+                           use_mtp ? &mtp.kv_state() : nullptr, nullptr, /*with_reuse=*/false, " (a side request)",
+                           /*to_disk=*/false, /*aside=*/true};
+            // Best effort: a failure costs this conversation's reuse and nothing else.  It is logged, and `err` is cleared so
+            // that nothing after this takes it for an error of its own.
+            std::string why;
+            try { if (!park_source(src, 0)) why = err; }
+            catch (const std::bad_alloc&) { why = "allocation failed"; }
+            if (why.empty()) return;
+            std::fprintf(stderr, "strata serve: conversation cache: the side request is not parked (%s)\n", why.c_str());
+            err.clear();
+        };
+#endif
         // --conversation-spill-persist: the live conversation - the one the next request most likely continues, never parked
         // while it does - written to the SSD tier as it stands (a snapshot held only for the write, then freed; the session
         // itself is not touched), so an idle unload, a stop or a reboot does not lose it.  Once per state: a conversation
@@ -33602,12 +33660,23 @@ int main(int argc, char** argv) {
                 const char* e = ::strata::program::RuntimeConfig::value("STRATA_SIDE_REQ_INPLACE");
                 return e == nullptr || e[0] == '\0' || e[0] != '0';
             }();
+#ifdef STRATA_Q4_LITE
+            // The parked conversation this request continues, if any: taken out of the cache (incoming), or left there and
+            // copied because only its beginning matches (borrow).
+            const strata::core::SavedConversation* side_saved =
+                incoming ? &*incoming : borrow ? conversations.find(parked.serial) : nullptr;
+            const auto side_fits = [&](int64_t prefix) {
+                return !side_saved || ((int64_t) side_saved->live.ids.size() <= prefix - 32 &&
+                                       (side_saved->aside || (max_new > 0 && n + max_new <= prefix - 32)));
+            };
+#endif
             if (side_req_inplace_on && stages.empty() && o.batch == 0 && o.prompt_cache > 0 &&
                 req_imgs.empty() && live_imgs.empty() && live_ok && (int64_t) live.size() >= 4096 &&
-                !from_live && resume == 0 && !incoming && !borrow && slot_source < 0 && !ss.shared_kv &&
 #ifdef STRATA_Q4_LITE
+                !from_live && resume == 0 && !swapped_parked && slot_source < 0 && !ss.shared_kv &&
                 max_new > 0 && want_cvec == cvec_cached
 #else
+                !from_live && resume == 0 && !incoming && !borrow && slot_source < 0 && !ss.shared_kv &&
                 n < 4096 && want_cvec == cvec_cached
 #endif
 #ifdef STRATA_WITH_LOOP
@@ -33632,8 +33701,10 @@ int main(int argc, char** argv) {
                 if (sh_mem) sh_in.avail_ram = sh_mem->available;
                 sh_in.ram_floor_bytes = (uint64_t) std::min<int64_t>(o.conversation_cache_min_free_mib, 512) << 20;
                 const auto sh_plan = strata::program::side_hold::plan_side_hold(sh_in);
-                const int64_t save_upto = sh_plan.hold ? sh_plan.save_upto : 0;
-                bool sp_ok = sh_plan.hold && (cudaDeviceSynchronize() == cudaSuccess);
+                // The planned prefix covers this request's prompt and reply; the parked state it continues has to fit too.
+                const bool sh_hold = sh_plan.hold && side_fits(sh_plan.save_upto);
+                const int64_t save_upto = sh_hold ? sh_plan.save_upto : 0;
+                bool sp_ok = sh_hold && (cudaDeviceSynchronize() == cudaSuccess);
 #else
                 const int64_t save_upto = std::min<int64_t>((int64_t) live.size(), 4096);
                 bool sp_ok = (cudaDeviceSynchronize() == cudaSuccess);
@@ -33712,7 +33783,7 @@ int main(int argc, char** argv) {
 #endif
                     side_preserve = SidePreserve{};
 #ifdef STRATA_Q4_LITE
-                    if (sh_plan.hold)
+                    if (sh_hold)
                         std::fprintf(stderr, "strata serve: conversation cache: in-place side-request preserve skipped (%s); falling back to normal park\n",
                                      sp_err.empty() ? "sync failed" : sp_err.c_str());
 #else
@@ -34233,7 +34304,14 @@ int main(int argc, char** argv) {
 #endif
                 resume = taken.tokens;   // (parked.tokens unless the image came from the SSD tier)
                 from_live = taken.live;
+#ifdef STRATA_Q4_LITE
+                // The restored image's K/V is retained so that the next park copies only what changed.  Not while a long
+                // conversation is held in place: the retained K/V is the long one's, and it is the one that comes back.
+                if (!swapped_parked && !side_preserve.active &&
+                    ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+#else
                 if (!swapped_parked && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+#endif
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
 #ifdef STRATA_WITH_LOOP
@@ -41885,6 +41963,11 @@ int main(int argc, char** argv) {
                     const auto rst_t0 = Clock::now();
                     std::string rst_err;
                     bool rst_ok = (cudaDeviceSynchronize() == cudaSuccess);
+#ifdef STRATA_Q4_LITE
+                    // The session still holds the side request's conversation.  Park it now: the restore below overwrites it.
+                    // (DONE is already sent, so this does not delay the answer; a request right behind it waits.)
+                    if (rst_ok) park_aside();
+#endif
                     for (int64_t j = 0; rst_ok && j < ss.qsa_alloc; ++j) {
                         rst_ok = strata::core::conversation_kv_restore_prefix_inplace(
                             side_preserve.prefix_kv[(size_t) j], ss.qsa_states[ss.qsa_ord0 + j], g,

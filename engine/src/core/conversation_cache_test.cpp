@@ -1887,6 +1887,53 @@ int main() {
               cache.best(next(b, 301), {}, true).tokens == (int64_t) own, "agents: a conversation's own old copy still goes");
     }
 #endif
+#ifdef STRATA_Q4_LITE
+    {
+        // #12734: a side request's conversation is parked, but never costs a long conversation its place
+        auto aside = [](std::initializer_list<int32_t> ids) { SavedConversation c = image(ids); c.aside = true; return c; };
+        auto tokens = [](int32_t salt) { return std::vector<int32_t>(ConversationCache::kAsideTokens, salt); };
+        auto held = [](const ConversationCache& c, std::vector<int64_t> prompt) { prompt.push_back(999); return c.best(prompt, {}, true).tokens; };
+        auto holds_long = [&](const ConversationCache& c, int32_t salt) {
+            return held(c, std::vector<int64_t>(ConversationCache::kAsideTokens, salt)) == int64_t(ConversationCache::kAsideTokens); };
+        ConversationCache c(1 << 20, 3);
+        check(c.put(image(tokens(1))) && c.put(image({1, 2, 3})) && c.put(aside({50, 51})) && c.size() == 3, "a side conversation takes a free slot");
+        check(c.put(aside({60, 61})) && c.size() == 3 && c.evictions() == 1 && held(c, {1, 2, 3}) == 0 && held(c, {50, 51}) == 2,
+              "with none free it takes the place of the oldest short one");
+        check(c.put(aside({60, 61, 62, 63})) && c.size() == 3 && c.evictions() == 1 && held(c, {60, 61, 62, 63}) == 4,
+              "its next turn replaces it without an eviction");
+        check(c.put(aside({70, 71})) && holds_long(c, 1) && held(c, {50, 51}) == 0, "... and the long one, the oldest of all, stays");
+        check(c.put(image(tokens(2))) && c.put(image(tokens(3))) && holds_long(c, 1) && holds_long(c, 2) && holds_long(c, 3),
+              "an ordinary park evicts side conversations before an older long one");
+        const size_t before = c.evictions();
+        check(!c.make_room_aside(1, 1) && !c.put(aside({80, 81})) && c.size() == 3 && c.evictions() == before,
+              "with every slot taken by long ones it is refused and nothing is evicted");
+        const size_t one = image(tokens(1)).bytes();
+        ConversationCache tight(one + 8, 4);
+        check(tight.put(image(tokens(1))) && !tight.put(aside({80, 81, 82})) && tight.size() == 1 && tight.evictions() == 0,
+              "nor is a long one evicted for its bytes");
+        auto long_aside = [&](int32_t salt) { SavedConversation c = image(tokens(salt)); c.aside = true; return c; };
+        ConversationCache grown(1 << 20, 2);
+        check(grown.put(image(tokens(1))) && grown.put(long_aside(2)) && grown.size() == 2, "a longer side conversation takes a free slot");
+        check(grown.put(aside({50, 51})) && holds_long(grown, 1) && !holds_long(grown, 2) && held(grown, {50, 51}) == 2,
+              "a later side conversation replaces it, and the ordinary long one stays");
+        check(grown.put(long_aside(3)) && grown.put(image(tokens(4))) && holds_long(grown, 1) && !holds_long(grown, 3) && holds_long(grown, 4),
+              "an ordinary park evicts a longer side conversation first too");
+        ConversationCache tiny(1 << 20, 2);
+        check(tiny.put(long_aside(2)) && tiny.put(aside({50, 51})) && tiny.put(aside({60, 61})) && holds_long(tiny, 2) &&
+                  held(tiny, {50, 51}) == 0 && held(tiny, {60, 61}) == 2,
+              "tiny side conversations replace each other before an older, longer one");
+        const int64_t base = ConversationCache::kAsideTokens;
+        auto sized = [](int32_t salt, int64_t n) { return image(std::vector<int32_t>((size_t) n, salt)); };
+        auto holds = [&](const ConversationCache& c, int64_t salt, int64_t n) { return held(c, std::vector<int64_t>((size_t) n, salt)) == n; };
+        SavedConversation longer = sized(5, base + 1); longer.aside = true;
+        ConversationCache full(1 << 20, 2);
+        check(full.put(sized(1, base + 2)) && full.put(sized(2, base)) && full.put(std::move(longer)) && full.size() == 2 &&
+                  holds(full, 1, base + 2) && !holds(full, 2, base) && holds(full, 5, base + 1),
+              "with every slot taken it replaces an ordinary one shorter than itself, not the older, longer one");
+        ConversationCache off(0, 4);
+        check(!off.make_room_aside(1, 1), "a disabled cache has no room");
+    }
+#endif
     gdsf_eviction_policy();
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

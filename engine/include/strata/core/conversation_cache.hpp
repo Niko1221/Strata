@@ -243,6 +243,11 @@ struct SavedConversation {
 #ifdef STRATA_WITH_LOOP
     uint64_t loop_key = 0; // looped adapter execution mode key (0 = stock, 1 = T=1 bypass, >=2 = looped config hash)
 #endif
+#ifdef STRATA_Q4_LITE
+    // True for a short conversation that ran while a long live one was held in place, and was parked before the long one
+    // came back (park_aside in generate.cpp).  It is stored under stricter rules than the others: see make_room_aside.
+    bool aside = false;
+#endif
     // STRATA_CONV_CACHE_GDSF metadata (only read/updated when GDSF is enabled; placed before pending/live_pending).
     uint64_t gdsf_touched = 0;
     uint32_t gdsf_hits = 0;
@@ -648,6 +653,41 @@ public:
         return true;
     }
 
+#ifdef STRATA_Q4_LITE
+    // Makes room for the conversation of a side request (#12734).  A long conversation is slow to read again and a short
+    // one is quick, so a side request must never cost a longer one its place.  It may take:
+    //   - a free slot, and bytes of the budget nobody uses;
+    //   - the place of another one that is short, or shorter than it (`tokens`), the oldest first;
+    //   - then the place of any other side request's conversation, the oldest first.
+    // Returns false when only longer conversations could make room; nothing is evicted then.
+    static constexpr size_t kAsideTokens = 4096;   // "short": below the shortest chat that is held in place (side_preserve)
+    bool make_room_aside(size_t incoming, size_t tokens) {
+        if (!enabled() || incoming > budget_) return false;
+        // A side request's conversation can be longer than kAsideTokens itself: the prefix it runs in grows with the long
+        // chat (#12460).  Then a shorter one is quicker to read again than this one.
+        const size_t shorter_than = std::max(kAsideTokens, tokens);
+        // may entry i be replaced?  Never one that is pinned or guarded for the current request
+        auto is_short = [&](size_t i) { return entries_[i].live.ids.size() < shorter_than; };
+        auto yields = [&](size_t i) { return !sticky(i) && !entries_[i].pinned() && (entries_[i].aside || is_short(i)); };
+        // First count what has to stay (with the K/V retained for the live conversation's next park).  If that alone leaves
+        // no slot or not enough bytes, give up here, before anything is evicted for nothing.
+        size_t kept = 0, kept_bytes = reuse_.bytes();
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!yields(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
+        if (kept >= slots_ || kept_bytes > budget_ - incoming) return false;
+        trim_pool(incoming);
+        // Now evict those that may go, only until the new one fits: the short ones first, so a row of tiny requests does not
+        // push out a longer side conversation.  drop_at(i) moves the next entry to i, so i advances only past one that stays.
+        for (const bool short_only : {true, false})
+            for (size_t i = 0; i < entries_.size() && (entries_.size() >= slots_ || bytes() > budget_ - incoming);) {
+                if (yields(i) && (is_short(i) || !short_only)) drop_at(i);
+                else ++i;
+            }
+        trim_pool(incoming);
+        return true;
+    }
+#endif
+
     // The parked conversation that has gone unused the longest, for the callers that free RAM one entry at a time
     // and read MemAvailable after each (the physical-RAM admission gate in generate.cpp, session_save_reclaim).
     // #5697: a ConversationBuffer's segments are plain allocations of up to 16 MiB; once glibc's dynamic mmap
@@ -871,7 +911,12 @@ public:
         drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
                              &had_sup, &sup_hits);
 #endif
+#ifdef STRATA_Q4_LITE
+        // (a side request's conversation evicts only what make_room_aside allows; every other conversation follows the usual order)
+        if (!(image.aside ? make_room_aside(n, image.live.ids.size()) : make_room(n, held))) return false;
+#else
         if (!make_room(n, held)) return false;
+#endif
         // Published as one transaction (upstream PR #5530, aktalascloud d2fb1b9e4c), as put_exchanged below: the serial goes
         // first and is undone when the image's push throws; the image moves last (a deque's push_back has no effect when its
         // allocation throws, so the caller keeps its image); next_serial_ advances only when both are in.  Before, a bad_alloc
@@ -1062,6 +1107,13 @@ private:
     }
 
     size_t pick_victim(bool by_bytes) const noexcept {
+#ifdef STRATA_Q4_LITE
+        // Side requests' conversations go first, even when another one is older: parking them must not cost any other
+        // conversation its place.
+        // Without one in the cache, the choice below is what it always was.
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (entries_[i].aside && !sticky(i)) return i;
+#endif
         size_t best_idx = SIZE_MAX;
         double best_score = 0.0;
         uint64_t best_touched = 0;
@@ -1150,6 +1202,19 @@ private:
         // one nor the donor (#2255)
         const size_t i = pick_victim(by_bytes);
         if (i == SIZE_MAX) return false;
+#ifdef STRATA_Q4_LITE
+        drop_at(i);
+        return true;
+    }
+    // Evicts entry i, whoever chose it (drop_oldest and make_room_aside), and hands it to the sink when there is one.
+    void drop_at(size_t i) {
+        bytes_ -= entries_[i].bytes();
+        SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
+        erase(i);
+        ++evictions_;
+        if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
+    }
+#else
         bytes_ -= entries_[i].bytes();
         SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
         erase(i);
@@ -1157,6 +1222,7 @@ private:
         if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
         return true;
     }
+#endif
     // #2255: the newest parked conversation that holds a pinned shared prefix stays, so the prefix stays findable.
     // Older holders may go after every unpinned conversation: a client that pins its prompt on every request (an
     // agent, a voice assistant) otherwise fills every slot with pinned conversations and nothing is parked again.
