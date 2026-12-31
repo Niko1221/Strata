@@ -318,80 +318,15 @@ private:
 };
 
 int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& opts, std::mt19937_64& rng) {
-    if (opts.temperature <= 0.0f) {
-        int best = 0;
-        float best_v = logits[0];
-        for (int i = 1; i < vocab; ++i) {
-            if (logits[i] > best_v) { best_v = logits[i]; best = i; }
-        }
-        return best;
-    }
-    const float inv_t = 1.0f / opts.temperature;
-    auto cands = sycl_sampling::select_logits(logits, vocab, opts.top_k, inv_t);
-    double sum = 0.0;
-    for (auto& c : cands) {
-        c.p = std::exp(c.p);
-        sum += c.p;
-    }
-    const double inv_sum = 1.0 / sum;
-    for (auto& c : cands) c.p = static_cast<float>(c.p * inv_sum);
-
-    if (opts.min_p > 0.0f && !cands.empty()) {
-        const float thresh = opts.min_p * cands[0].p;
-        size_t keep = 1;
-        while (keep < cands.size() && cands[keep].p >= thresh) ++keep;
-        cands.resize(keep);
-    }
-    if (opts.top_p < 1.0f && !cands.empty()) {
-        double cum = 0.0;
-        size_t keep = 0;
-        for (; keep < cands.size(); ++keep) {
-            cum += cands[keep].p;
-            if (cum >= opts.top_p) { ++keep; break; }
-        }
-        cands.resize(std::max<size_t>(1, keep));
-    }
-
-    double final_sum = 0.0;
-    for (const auto& c : cands) final_sum += c.p;
-    std::uniform_real_distribution<double> dist(0.0, final_sum);
-    const double r = dist(rng);
-    double acc = 0.0;
-    for (const auto& c : cands) {
-        acc += c.p;
-        if (acc >= r) return c.id;
-    }
-    return cands.back().id;
+    return sycl_sampling::sample_fast(logits, vocab, opts.temperature, opts.top_k, opts.top_p, opts.min_p, rng);
 }
 
 // Compute filtered target probability vector on host (for lossless sampled speculative verification).
 void compute_filtered_probs(const float* logits, int vocab, const SampleOptions& opts, std::vector<float>& probs) {
     probs.assign(static_cast<size_t>(vocab), 0.0f);
-    const float inv_t = 1.0f / std::max(1e-5f, opts.temperature);
-    auto cands = sycl_sampling::select_logits(logits, vocab, opts.top_k, inv_t);
-    double sum = 0.0;
-    for (auto& c : cands) { c.p = std::exp(c.p); sum += c.p; }
-    const double inv_sum = 1.0 / std::max(sum, 1e-30);
-    for (auto& c : cands) c.p = static_cast<float>(c.p * inv_sum);
-    if (opts.min_p > 0.0f && !cands.empty()) {
-        const float thresh = opts.min_p * cands[0].p;
-        size_t keep = 1;
-        while (keep < cands.size() && cands[keep].p >= thresh) ++keep;
-        cands.resize(keep);
-    }
-    if (opts.top_p < 1.0f && !cands.empty()) {
-        double cum = 0.0;
-        size_t keep = 0;
-        for (; keep < cands.size(); ++keep) {
-            cum += cands[keep].p;
-            if (cum >= opts.top_p) { ++keep; break; }
-        }
-        cands.resize(std::max<size_t>(1, keep));
-    }
-    double final_sum = 0.0;
-    for (const auto& c : cands) final_sum += c.p;
-    const double inv_f = 1.0 / std::max(final_sum, 1e-30);
-    for (const auto& c : cands) probs[static_cast<size_t>(c.id)] = static_cast<float>(c.p * inv_f);
+    thread_local std::vector<sycl_sampling::Candidate> cands;
+    sycl_sampling::filter_distribution_fast(logits, vocab, opts.temperature, opts.top_k, opts.top_p, opts.min_p, cands);
+    for (const auto& c : cands) probs[static_cast<size_t>(c.id)] = c.p;
 }
 
 void prescan_gguf_for_planner(const std::string& target_gguf, const std::string& draft_gguf,
@@ -639,7 +574,30 @@ struct GlimmerEngine::Impl {
         return !is_float_qtype(mat.qtype) && ((mat.n_in & 31) == 0) && (T <= 64);
     }
 
+    uint64_t tel_soa16_xmx = 0;
+    uint64_t tel_soa16_nvfp4 = 0;
+    uint64_t tel_w2_prefill = 0;
+    uint64_t tel_w2_prefill_ext = 0;
+    uint64_t tel_bmg_q4k_fast = 0;
+    uint64_t tel_bp_head = 0;
+    uint64_t tel_paged_split_kv = 0;
+    uint64_t tel_fast_sample = 0;
+
     ~Impl() {
+        if (tel_soa16_xmx || tel_w2_prefill || tel_bmg_q4k_fast || tel_bp_head || tel_paged_split_kv || tel_fast_sample) {
+            std::fprintf(stderr,
+                         "[glimmer-sycl] telemetry: soa16_xmx=%llu soa16_nvfp4=%llu w2_prefill=%llu w2_prefill_ext=%llu "
+                         "bmg_q4k_fast=%llu bp_head=%llu paged_split_kv=%llu fast_sample=%llu draft_k=%d\n",
+                         static_cast<unsigned long long>(tel_soa16_xmx),
+                         static_cast<unsigned long long>(tel_soa16_nvfp4),
+                         static_cast<unsigned long long>(tel_w2_prefill),
+                         static_cast<unsigned long long>(tel_w2_prefill_ext),
+                         static_cast<unsigned long long>(tel_bmg_q4k_fast),
+                         static_cast<unsigned long long>(tel_bp_head),
+                         static_cast<unsigned long long>(tel_paged_split_kv),
+                         static_cast<unsigned long long>(tel_fast_sample),
+                         draft_offer_k);
+        }
         const int td = std::max(0, model.num_gpus - 1);
         if (ws[td].q) {
             try { ws[td].q->wait(); } catch (...) {}
@@ -1544,10 +1502,15 @@ struct GlimmerEngine::Impl {
                     ((K == 4096 && N == 6656) || (K == 6656 && (N == 1664 || N == 4096 || N == 19968)) ||
                      (K == 19968 && N == 6656)) && sycl_rt::device_info(w.dev).is_bmg) {
                     sycl_kernels::launch_bmg_q4k_linear16(*w.q, mat.d_ptr, w.q8_1_tiles, y_f32, K, N, w.iq_tbl);
+                    ++tel_bmg_q4k_fast;
                     dispatched = true;
                 } else {
                     dispatched = sycl_kernels::launch_esimd_xmx_q8_1_soa16(
                         *w.q, mat.qtype, mat.d_ptr, w.q8_1, w.q8_1_tiles, w.q8_1_split, y_f32, K, N, T, w.iq_tbl);
+                    if (dispatched) {
+                        ++tel_soa16_xmx;
+                        if (mat.qtype == 40) ++tel_soa16_nvfp4;
+                    }
                 }
             }
             if (!dispatched) {
@@ -1562,9 +1525,10 @@ struct GlimmerEngine::Impl {
         } else {
             // T > 64 (Prefill): Wave-2 native ESIMD INT8 XMX DPAS v2 directly on SOA-16 tiles (reuses tile_deq_buf for act2, +0 MiB VRAM!)
             const bool is_soa = (repacked_ptrs_.count(mat.d_ptr) > 0);
-            const bool is_w2_qt = (mat.qtype == 2 || mat.qtype == 12 || mat.qtype == 13 || mat.qtype == 14 ||
-                                   mat.qtype == 23 || mat.qtype == 50 || mat.qtype == 51 || mat.qtype == 52 || mat.qtype == 53);
-            if (is_soa && is_w2_qt && alpha == 1.0f &&
+            const bool is_w2_qt = (mat.qtype == 2 || mat.qtype == 8 || mat.qtype == 11 || mat.qtype == 12 ||
+                                   mat.qtype == 13 || mat.qtype == 14 || mat.qtype == 23 || mat.qtype == 40 ||
+                                   mat.qtype == 42 || mat.qtype == 50 || mat.qtype == 51 || mat.qtype == 52 || mat.qtype == 53);
+            if (is_soa && is_w2_qt && (alpha == 1.0f || mat.qtype == 40) &&
                 (K % 256) == 0 && (N % 16) == 0 &&
                 sycl_kernels::w2_q8k_act2_bytes(T, K) > 0 &&
                 sycl_kernels::w2_q8k_act2_bytes(T, K) <= w.tile_deq_bytes) {
@@ -1576,7 +1540,9 @@ struct GlimmerEngine::Impl {
                     w.w2_q8k_t = act_ok ? T : 0;
                     w.w2_q8k_k = act_ok ? K : 0;
                 }
-                if (act_ok && sycl_kernels::launch_w2_kquant_prefill_soa16(*w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, y_f32, T, N, K)) {
+                if (act_ok && sycl_kernels::launch_w2_kquant_prefill_soa16(*w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, y_f32, T, N, K, alpha)) {
+                    ++tel_w2_prefill;
+                    if (mat.qtype == 8 || mat.qtype == 11 || mat.qtype == 40 || mat.qtype == 42) ++tel_w2_prefill_ext;
                     w.q8_1_valid = false;
                     w.x_f16_fmt = ActBufFormat::Invalid;
                     projection_end(w, t0, mat.qtype, mat.bytes);
@@ -1907,6 +1873,7 @@ struct GlimmerEngine::Impl {
             if (time_lm) { w.q->wait(); t0 = now_sec(); }
             if (bp_head.exact_argmax(*w.q, model.output_weight.d_ptr, model.output_weight.qtype,
                                      logit_x, w.q8_1, logit_rows, out_ids, w.iq_tbl)) {
+                ++tel_bp_head;
                 if (time_lm) {
                     w.q->wait();
                     op_stats[5].ms += (now_sec() - t0) * 1000.0;
@@ -2668,6 +2635,7 @@ struct GlimmerEngine::Impl {
         }
         w.q->memcpy(h_logits.data(), w.logits + static_cast<size_t>(row_idx) * static_cast<size_t>(vocab),
                     static_cast<size_t>(vocab) * sizeof(float)).wait();
+        ++tel_fast_sample;
         return sample_from_logits(h_logits.data(), vocab, opts, rng);
     }
 
@@ -2932,6 +2900,7 @@ struct GlimmerEngine::Impl {
             const int q_dim = cfg.n_head * cfg.head_dim;
             const bool can_fuse_wo = ((q_dim & 31) == 0) && will_use_q8_1_proj(lw.wo, B);
             const int paged_splits = (sw_win == 0 && B <= 64) ? kv_splits_t16 : 1;
+            if (paged_splits > 1) ++tel_paged_split_kv;
             sycl_kernels::launch_gqa_paged_batched_decode(
                 *w.q, lfmt, w.q_buf, ck, cv, w.attn_gate, w.attn_out,
                 d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,

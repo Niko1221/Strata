@@ -247,7 +247,7 @@ size_t w2_q8k_act2_bytes(int M, int K) noexcept;
 bool launch_w2_quantize_q8k(sycl::queue& q, const float* x_f32, void* act2_buf, size_t act2_cap_bytes,
                             int M, int K);
 bool launch_w2_kquant_prefill_soa16(sycl::queue& q, int qtype, const void* W_soa16, const void* act2_buf,
-                                    float* Y_f32, int M, int N, int K);
+                                    float* Y_f32, int M, int N, int K, float alpha = 1.0f);
 
 // Wave-2 1-pass ESIMD GRF128 fused norms & Q8_1 quantizers (0 B spill)
 bool launch_w2_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* y,
