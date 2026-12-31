@@ -2,6 +2,7 @@ import { useId, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { localeTag, tr } from '../lib/i18n';
 import { nearestSample, referencePaths, sampleAxis, speedScale, type Series } from '../lib/monitor-chart';
 import { sampleRange } from '../lib/monitor-time';
+import { clientXInRectSpace } from '../lib/overlay-place';
 import type { MonitorSample } from '../lib/types';
 import { Icon, Select } from './ui';
 import '../styles/monitor-plots.css';
@@ -117,7 +118,7 @@ function Plots({ data, timestamps, label, unit, secondary, maximum, compact, det
   }
   function position(event: MouseEvent<HTMLDivElement>) {
     const bounds = event.currentTarget.getBoundingClientRect();
-    return nearestSample(axis.x, 100 * (event.clientX - bounds.left) / (bounds.width || 1));
+    return nearestSample(axis.x, 100 * (clientXInRectSpace(event.clientX) - bounds.left) / (bounds.width || 1));
   }
   const interaction = {
     onFocus: () => { if (expired) setPin(null); setHover(last); },
