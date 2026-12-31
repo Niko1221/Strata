@@ -10004,10 +10004,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     }
     int pp_chunks = 0;   // recorded since the tail card was last waited for
     int pp_off = (pos0_override >= 0 ? 0 : cached);
-    if (n_cards >= 2 && !impl_->tp_active && !impl_->paged_batch_active && !prof && impl_->model.draft_device == n_cards - 1 &&
-        !impl_->has_cpu_ffn && !impl_->prof_ops_active && impl_->can_gpu_embed()) {
+    if (glimmer_staggered_prefill_ok(n_cards, impl_->tp_active, impl_->paged_batch_active, prof || impl_->prof_ops_active,
+                                     use_dflash, impl_->model.draft_device, impl_->has_cpu_ffn, impl_->can_gpu_embed())) {
         // Staggered: in step s card d gets chunk s - d, and no step is handed out before every card has finished the
         // one kWaveDeep steps earlier.  Chunks that feed the drafter or give the first word stay with the loop below.
+        // forward_step captures no drafter taps, so only a drafter in use has to sit on the tail card.
         int n_wave = 0;
         while (pp_off + (n_wave + 1) * chunk_cap < n_prompt && (!use_dflash || pos + (n_wave + 1) * chunk_cap <= tap_start_pos)) ++n_wave;
         if (n_wave >= 2) {

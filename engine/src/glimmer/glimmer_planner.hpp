@@ -317,6 +317,14 @@ inline std::string glimmer_layer_split_from_counts(const std::vector<int>& count
     return {};
 }
 
+// The staggered multi-card prefill (every card reads its own chunk at once) runs when the layers are split over 2+ cards
+// without tensor parallel, paged batching, profiling or CPU FFN, with GPU embedding. Its steps capture no drafter taps,
+// so only a drafter in use must sit on the tail card; without one the drafter card is irrelevant.
+inline bool glimmer_staggered_prefill_ok(int n_cards, bool tp, bool paged, bool profiling, bool use_dflash,
+                                         int draft_device, bool cpu_ffn, bool gpu_embed) {
+    return n_cards >= 2 && !tp && !paged && !profiling && (!use_dflash || draft_device == n_cards - 1) && !cpu_ffn && gpu_embed;
+}
+
 struct GlimmerPlacementRequest {
     uint64_t vram_bytes[kGlimmerMaxGpus] = {};
     int n_gpus = 1;
