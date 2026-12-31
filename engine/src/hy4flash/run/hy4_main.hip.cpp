@@ -480,6 +480,7 @@ int main(int argc, char** argv) {
             std::string f = nxt();
             return export_tokenizer(f, nxt());
         }
+        bool arg_matched = true;
         if (a == "--serve") serve = true;
 #ifdef STRATA_HY4_DISTRIBUTED
         else if (a == "--mpi-experts") mpi_experts = true;
@@ -526,7 +527,11 @@ int main(int argc, char** argv) {
         else if (a == "--repeat-last") cli_samp.last_n = atoi(nxt().c_str());
         else if (a == "--greedy") cli_samp.temperature = 0.0f;
         else if (a == "--seed") cli_samp.seed = (uint64_t)strtoull(nxt().c_str(), nullptr, 10);
-        else if (a == "--dump-dfly-batch") dump_dfly_batch = nxt();
+        else arg_matched = false;
+        if (arg_matched) continue;
+
+        arg_matched = true;
+        if (a == "--dump-dfly-batch") dump_dfly_batch = nxt();
         else if (a == "--dump-dfly-out") dump_dfly_out = nxt();
         else if (a == "--dump-dfly-gen") dump_dfly_gen = atoi(nxt().c_str());
         else if (a == "--dump-dfly-temp") dump_dfly_temp = (float)atof(nxt().c_str());
@@ -599,7 +604,10 @@ int main(int argc, char** argv) {
             cc_ram_slots = (int)sval;
         }
         else if (a == "--conversation-cache-min-tokens") cc_min = atoi(nxt().c_str());
-        else if (a == "--vision" || a == "--vision-shard" || a == "--mmproj") vision_path = nxt();           // HY4-VISION: mmproj GGUF or Vision shard; loaded on the first request that carries a picture
+        else arg_matched = false;
+        if (arg_matched) continue;
+
+        if (a == "--vision" || a == "--vision-shard" || a == "--mmproj") vision_path = nxt();           // HY4-VISION: mmproj GGUF or Vision shard; loaded on the first request that carries a picture
         else if (a == "--vision-mode") {
             const std::string vm = nxt();
             if (!parse_vision_mode(vm, vision_mode)) {
