@@ -25,6 +25,9 @@
 #include "strata/platform/numa_balancing.hpp"
 #include "strata/core/win_hip_risky.hpp"
 #include "strata/platform/io_priority.hpp"
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 #include "strata/core/adapt_async_default.hpp"
 #include "strata/core/async_promo.hpp"
 #include "strata/core/arch_defaults.hpp"
@@ -8875,6 +8878,12 @@ int main(int argc, char** argv) {
         return true;
     };
     strata::kernels::PleTable ple_table;
+#if defined(__linux__)
+    const char* ple_trace = ::strata::program::RuntimeConfig::value("STRATA_TRACE");
+    const bool trace_ple_placement = o.serve && o.resident_soft && !o.ple_io_explicit &&
+        std::strcmp(strata::core::kGeometryName, "flash_next") == 0 && ple_trace && std::strcmp(ple_trace, "1") == 0;
+    std::optional<uint64_t> ple_preplacement_estimate;
+#endif
     bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
@@ -9004,6 +9013,16 @@ int main(int argc, char** argv) {
             constexpr bool rdna23_ram_guard = false;
             const bool halo_ple_unlocked_mmap = false;
 #endif
+#if defined(__linux__)
+            if (trace_ple_placement && !rdna23_ram_guard && allowed && available && need > 0 && experts_ram > 0 &&
+                !strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+                ple_preplacement_estimate = experts_ram;
+                std::fprintf(stderr, "strata trace: PLE pre-placement RAM check: table %.2f GiB + expert estimate %.2f GiB "
+                                     "+ 8 GiB headroom exceeds %.2f GiB available\n",
+                             (double) need / strata::core::kGiB, (double) experts_ram / strata::core::kGiB,
+                             (double) *available / strata::core::kGiB);
+            }
+#endif
             if (rdna23_ram_guard && allowed && need > 0 && available.has_value() && *available < (72ull << 30) &&
                 need + experts_ram + (20ull << 30) > *available) {
                 if (need + experts_ram + (14ull << 30) > *available) {
@@ -9108,6 +9127,9 @@ int main(int argc, char** argv) {
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
                                      "recommended\n", o.ple_gguf.c_str(), dev.c_str());
         }
+#endif
+#if defined(__linux__)
+        if (pio.mode != strata::kernels::PleIo::Direct) ple_preplacement_estimate.reset();
 #endif
         // the memory guard credits the process's own mapped file pages back only when they are not locked (conversation_memory.hpp)
         strata::core::set_locked_own_file_bytes(ple_table.locked() ? ple_table.table_bytes() : 0);
@@ -26108,6 +26130,42 @@ int main(int argc, char** argv) {
         }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         hip_win_check_shared_spillover("after load", true, true);
+#endif
+#if defined(__linux__)
+        if (ple_preplacement_estimate) {
+            const uint64_t table = ple_table.table_bytes();
+            const auto mem = strata::core::sample_host_memory();
+            const auto mib_bytes = [](uint64_t mib) { return std::min<uint64_t>(mib, UINT64_MAX >> 20) << 20; };
+            const uint64_t floor = std::max({8 * strata::core::kGiB, o.ram_keep,
+                                             mib_bytes(std::max<int64_t>(0, o.conversation_cache_min_free_mib))});
+            const uint64_t cache_budget = mib_bytes(cache_mib_now);
+            const uint64_t cache_resident = conversations.resident_bytes();
+            const auto need = strata::core::ple_placement_ram_need(table, cache_budget, cache_resident, floor);
+            const bool ram_copy = srcp == &src && src.complement_ready();
+            const auto gib = [](uint64_t bytes) { return (double) bytes / strata::core::kGiB; };
+            const auto amount = [&](uint64_t bytes) {
+                char buf[64];
+                std::snprintf(buf, sizeof buf, "%.2f GiB", gib(bytes));
+                return std::string(buf);
+            };
+            struct rlimit limit {};
+            const bool have_limit = getrlimit(RLIMIT_MEMLOCK, &limit) == 0;
+            const auto hard = have_limit ? (limit.rlim_max == RLIM_INFINITY ? "unlimited" : amount(limit.rlim_max)) : "unknown";
+            const bool hard_below_table = have_limit && limit.rlim_max != RLIM_INFINITY && limit.rlim_max < table;
+            std::fprintf(stderr, "strata trace: PLE post-placement, using direct reads: RAM expert copy %s "
+                                 "(%lld prefilling loan slots kept); effective available RAM %s (%s); "
+                                 "table %.2f GiB, cache budget %.2f GiB (%.2f GiB resident), headroom %.2f GiB; "
+                                 "additional RAM estimate %s; RLIMIT_MEMLOCK hard limit %s%s. "
+                                 "RAM comparison: %s (snapshot only)\n",
+                         ram_copy ? amount(src.resident_bytes()).c_str() : "unavailable",
+                         (long long) (ram_copy ? src.resident_lent_slots() : 0),
+                         mem ? amount(mem->available).c_str() : "unknown",
+                         mem ? strata::core::memory_source_name(mem->source) : "no reading",
+                         gib(table), gib(cache_budget), gib(cache_resident), gib(floor),
+                         need ? amount(*need).c_str() : "unavailable", hard.c_str(),
+                         hard_below_table ? " (below table size)" : "",
+                         mem && need ? (mem->available < *need ? "short" : "within snapshot budget") : "unavailable");
+        }
 #endif
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);

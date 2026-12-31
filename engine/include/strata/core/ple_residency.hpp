@@ -182,6 +182,16 @@ inline uint64_t fallback_budget(uint64_t available, uint64_t headroom) {
     return (headroom <= UINT64_MAX - kGiB && available > headroom + kGiB) ? available - headroom : 0;
 }
 
+/// Report the extra room a late PLE lock would need, without making a placement decision. The host sample already
+/// includes resident experts and allocated cache pages; reserve only the conversation cache budget still to fill.
+inline std::optional<uint64_t> ple_placement_ram_need(uint64_t table, uint64_t cache_budget, uint64_t cache_resident,
+                                                       uint64_t headroom) {
+    const uint64_t cache_remaining = cache_budget > cache_resident ? cache_budget - cache_resident : 0;
+    if (!table || table > UINT64_MAX - headroom || cache_remaining > UINT64_MAX - headroom - table)
+        return std::nullopt;
+    return table + headroom + cache_remaining;
+}
+
 /// Both decisions at once, for the tests and the startup line.
 struct RamKeepPlan { bool arena; uint64_t headroom; uint64_t budget; };
 inline RamKeepPlan ram_keep_plan(uint64_t arena_need, uint64_t available, uint64_t keep, std::optional<uint64_t> env_headroom, uint64_t safety) {
