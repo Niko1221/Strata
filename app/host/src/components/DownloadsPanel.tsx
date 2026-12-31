@@ -266,7 +266,8 @@ function groupDownloads(items: DownloadItem[], jobs: NativeJob[]) {
   const preparing = transfers.filter(j => j.state === 'running');
   // A later job for this exact build supersedes an old failure. Do not
   // match unregistered local builds to the official version by quant.
-  const interrupted = transfers.filter((j, i) => j.state === 'error' && !transfers.slice(i + 1).some(next =>
+  // #12587: dismissed failed install cards stay out of "Needs attention".
+  const interrupted = transfers.filter((j, i) => j.state === 'error' && !j.dismissed && !transfers.slice(i + 1).some(next =>
       next.kind === j.kind && j.catalogId && next.catalogId === j.catalogId));
   const queue: DownloadItem[] = [], issues: DownloadItem[] = [], history: DownloadItem[] = [];
   const titles = new Set<string>(), duplicates = new Set<string>();
@@ -389,6 +390,9 @@ function DownloadsList({ groups, downloads, nativeStale, onBrowse, onLocate, onR
             </div>
             <div className="dl-actions">
               <Btn size="sm" disabled={nativeStale} onClick={() => onReview(job)}>{tr('Review and retry')}</Btn>
+              <Btn size="sm" variant="ghost" disabled={nativeStale} onClick={() => {
+                void nativeAction(`operations/${encodeURIComponent(job.id)}/dismiss`).catch(() => undefined);
+              }}>{tr('Dismiss')}</Btn>
             </div>
           </li>;
         })}

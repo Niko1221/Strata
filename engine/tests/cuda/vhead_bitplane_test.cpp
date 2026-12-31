@@ -301,6 +301,11 @@ int main(int argc, char** argv) {
     const int n_out = full ? 248320 : 16384;
     test_type(8, "Q8_0", 2560, n_out, full);
     test_type(14, "Q6_K", 2560, n_out, full);
+#if defined(STRATA_Q4_LITE)
+    // A single live warp in the final block still needs all four warps to
+    // load activations for tokens 4..15 into shared memory.
+    if (!full) test_type(14, "Q6_K", 2048, 32784, false);
+#endif
     std::printf("vhead_bitplane_test: ok\n");
     return 0;
 }

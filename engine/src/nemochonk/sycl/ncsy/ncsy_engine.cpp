@@ -64,6 +64,7 @@ Engine::Engine(const sycl::device& dev, int dev_idx_, int layer_begin_, int laye
 
 Engine::~Engine() {
     try { q.wait(); qc.wait(); } catch (...) {}
+    if (stage_host) { try { sycl::free(stage_host, q); } catch (...) {} stage_host = nullptr; }
     kv_stage.release(q);
     for (auto& ks : kv_stream) ks.release(q);
     kv_stream.clear();
@@ -166,6 +167,16 @@ void Engine::load(const Opts& op) {
         layer_end = op.layer_end;
     }
     CH = o.chunk;
+    if (!o.vision.empty()) {
+        if (o.vision_gpu) std::fprintf(stderr, "[ncsy] --vision-mode gpu is not implemented in ncsy yet; using CPU vision\n");
+        ncx::Pack vp;
+        std::string verr;
+        if (!vp.open(o.vision, verr)) throw std::runtime_error("vision pack: " + verr);
+        vis = std::make_unique<ncxv::CpuVision>();
+        if (!vis->load(vp, verr)) throw std::runtime_error("vision: " + verr);
+        std::fprintf(stderr, "[ncsy] CPU vision loaded from %s (%.0f MiB RAM)\n", o.vision.c_str(),
+                     (double)vis->ram_bytes() / (1024.0 * 1024.0));
+    }
     // Open pack via ncx::Pack when --idx is not given (supports both .strata v3.1 and GGUF GSQ-RCO!)
     if (o.idx.empty()) {
         auto pk = std::make_unique<ncx::Pack>();
@@ -604,6 +615,11 @@ void Engine::load(const Opts& op) {
                          o.dmtp5.c_str(), mtp_err.c_str());
             mtp.loaded = false;
             if (hfin_raw) { sycl::free(hfin_raw, q); hfin_raw = nullptr; }
+        }
+    } else if (o.alloc_rb) {
+        if (mtp_init_rollback(*this)) {
+            std::fprintf(stderr, "[ncsy] GPU%d GDP rollback buffers ready (%d tensors, %d slots)\n",
+                         dev_idx, mtp.n_rb, MtpState::HIST_SLOTS);
         }
     }
     {
@@ -1187,6 +1203,65 @@ void Engine::load(const Opts& op) {
         }
         exp_host_soa = true;
     }
+    // Only immutable device slots can change layout. In particular,
+    // CPU workers, the promotion clock and the borrowed arena all read
+    // the ordinary pack layout. Do not change any of their inputs.
+    bool bmg = false;
+    try {
+        const auto arch = q.get_device().get_info<sycl::ext::oneapi::experimental::info::device::architecture>();
+        bmg = arch == sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21 ||
+              arch == sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31;
+    } catch (...) {
+        const std::string dn = q.get_device().get_info<sycl::info::device::name>();
+        bmg = dn.find("B70") != std::string::npos || dn.find("B60") != std::string::npos ||
+              dn.find("B580") != std::string::npos || dn.find("B570") != std::string::npos ||
+              dn.find("Battlemage") != std::string::npos;
+    }
+    pinned_grid = bmg && i8pf && !no_xmx && uniform_flags && g_multi_lc && !ents.empty() &&
+                  !std::getenv("NCSY_SIMPLE_MOE") && !std::getenv("NCSY_LCR1") && !std::getenv("NCSY_LCR2") &&
+                  !std::getenv("NCSY_FAKE_STAGE") && !std::getenv("NCSY_ABL") && !n_file && !n_page;
+    if (pinned_grid) {
+        auto supported = [](int code) { return code == C_E8P || code == C_S3K || code == C_MXFP4; };
+        for (size_t i = 0; i < ents.size(); ++i) {
+            const auto& e = ents[i];
+            if (!supported(e.w1_code) || !supported(e.w2_code) ||
+                (!exp_dev[i] && !exp_host[i]) || ((e.w2_off | e.body_bytes) & 15u) ||
+                e.w2_off < mat_bytes(e.w1_code, 4096, 768) || e.w2_off > e.body_bytes ||
+                e.body_bytes - e.w2_off < mat_bytes(e.w2_code, 768, 4096)) {
+                pinned_grid = false;
+                break;
+            }
+        }
+    }
+    if (pinned_grid) {
+        unsigned count = 0;
+        auto pack = [&](uint8_t* weight, uint8_t& tag, int k) {
+            if (tag == C_MXFP4) return;
+            const int code = tag;
+            auto* from = scratch[0];
+            q.memcpy(from, weight, ExpertRows4::blocks * sb_bytes(code));
+            q.parallel_for(sycl::range<1>(ExpertRows4::groups * 16), [=](sycl::id<1> i) {
+                ExpertRows4::pack(from, weight, k, code, i[0] / 16, i[0] % 16);
+            });
+            tag = code == C_E8P ? C_E8P4 : C_S3K4;
+            ++count;
+        };
+        for (const auto& cls : vram_classes) {
+            const auto& slots = cls.second;
+            for (size_t j = 0; j < fixed_slots(slots.size()); ++j) {
+                const auto& slot = slots[j];
+                if (pp_arena && slot.ptr >= pp_arena && slot.ptr < pp_arena + pp_arena_bytes) continue;
+                auto& e = ents[slot.owner];
+                pack(slot.ptr, e.w1_code, 768);
+                pack(slot.ptr + e.w2_off, e.w2_code, 4096);
+            }
+        }
+        q.wait_and_throw();
+        stage_list = dalloc<StageCopy>(kScratch);
+        stage_host = sycl::malloc_host<StageCopy>(kScratch, q);
+        std::fprintf(stderr, "[ncsy] BMG four-channel resident matrices: %u, pinned grid: %s\n",
+                     count, stage_host ? "enabled" : "off");
+    }
     if (async_ok) {
         std::vector<ExpDev> h(ents.size());
         for (size_t i = 0; i < ents.size(); ++i) {
@@ -1438,6 +1513,7 @@ void Engine::alloc_extra_slots() {
     if (num_slots < want) {
         std::fprintf(stderr, "[ncsy] --parallel %d: reduce --ctx to fit more concurrent slots\n", want);
     }
+    if (mtp.rb_ready) mtp_refresh_rollback_slots(*this);
 }
 
 void Engine::bind_slot(int s) {
@@ -1488,6 +1564,11 @@ bool Engine::trim_one_expert_chunk() {
                     const int owner = vs.owner;
                     c.saved_slots.push_back(SavedVramSlot{cls_key, static_cast<int>(si), static_cast<size_t>(vs.ptr - lo), owner});
                     if (owner >= 0) {
+                        ExpertEntry& oe = ents[static_cast<size_t>(owner)];
+                        if (oe.w1_code == C_E8P4) oe.w1_code = C_E8P;
+                        if (oe.w1_code == C_S3K4) oe.w1_code = C_S3K;
+                        if (oe.w2_code == C_E8P4) oe.w2_code = C_E8P;
+                        if (oe.w2_code == C_S3K4) oe.w2_code = C_S3K;
                         exp_dev[static_cast<size_t>(owner)] = nullptr;
                         exp_slot_idx[static_cast<size_t>(owner)] = -1;
                         exp_miss_cnt[static_cast<size_t>(owner)] = 0;
@@ -2140,7 +2221,7 @@ void Engine::gdp_layer(int lid, int Tn) {
             }
             tick("gdp_scan", tt); tt = now_s();
         } else {
-            const bool rec = record_hist && mtp.loaded && Tn <= MtpState::HIST_SLOTS;
+            const bool rec = record_hist && mtp.rb_ready && Tn <= MtpState::HIST_SLOTS;
             if (rec) {
                 if (wc.code == C_F32) gdp_conv_hist_f32(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
                 else gdp_conv_hist(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
@@ -2551,6 +2632,8 @@ void Engine::pick_swaps(std::vector<int>& cands, size_t max_n, bool idle, std::v
         for (size_t s = 0; s < vec.size(); ++s) {
             const int o = vec[s].owner;
             if (!vec[s].ptr || o < 0 || (is_gguf && !backed(o))) continue;
+            const ExpertEntry& oe = ents[static_cast<size_t>(o)];
+            if (oe.w1_code == C_E8P4 || oe.w1_code == C_S3K4 || oe.w2_code == C_E8P4 || oe.w2_code == C_S3K4) continue;
             if (!idle && vec[s].last_use + 1 >= cache_tick) continue;
             vic.push_back({exp_heat[o], static_cast<int>(s)});
         }
@@ -2689,7 +2772,7 @@ void Engine::launch_pending_promos() {
         }
         auto& vec = it->second;
         // Protect the hottest 75% prior-seeded head; only evict truly cold victims from the bottom 25% tail!
-        const size_t tail_beg = (vec.size() * 3) / 4;
+        const size_t tail_beg = fixed_slots(vec.size());
         const size_t tail_len = vec.size() - tail_beg;
         if (tail_len < 4) {
             exp_in_promo[req.cand] = 0;
@@ -2882,6 +2965,29 @@ void Engine::gather_embed(const int32_t* ids, int n, float* dst_emb) {
         embed_rows(q, te.code, emb_raw_d, nullptr, dst_emb, n, D, e8p);
     }
     if (te.fwht) fwht128(q, dst_emb, static_cast<size_t>(n) * (D / 128));
+    if (img_rows && img_next < img_total) {
+        // Splice Pixtral image embeddings over the [IMG] (token 10) placeholder rows, in order.
+        // Runs after the FWHT above: encoder rows are plain embeddings, not FWHT-coded.
+        // Copies are issued per contiguous run from the persistent img_stage buffer, then the
+        // queue is waited on: async memcpy sources must stay alive until the copies complete
+        // (a stack/heap temporary freed at return faults on the copy engine).
+        size_t i = 0;
+        while (i < static_cast<size_t>(n) && img_next < img_total) {
+            if (ids[i] != 10) { ++i; continue; }
+            const size_t run_start = i;
+            const size_t row0 = img_next;
+            while (i < static_cast<size_t>(n) && ids[i] == 10 && img_next < img_total) { ++i; ++img_next; }
+            const size_t run = i - run_start;
+            img_stage.resize(run * static_cast<size_t>(D));
+            for (size_t r = 0; r < run; ++r) {
+                const uint16_t* row = img_rows + (row0 + r) * static_cast<size_t>(D);
+                float* dst = img_stage.data() + r * static_cast<size_t>(D);
+                for (int j = 0; j < D; ++j) dst[j] = bf16f(row[j]);
+            }
+            q.memcpy(dst_emb + run_start * static_cast<size_t>(D), img_stage.data(), run * static_cast<size_t>(D) * sizeof(float));
+        }
+        q.wait();
+    }
 }
 
 void Engine::run_block_pre_dsa(int bi, int Tn) {
@@ -3032,7 +3138,7 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
     alt = st_b;
     st_m = st_m_base;
     static const bool trace = std::getenv("NCSY_TRACE") != nullptr;
-    if (async_ok && trunk_graph_on && !o.prof && !trace && !all_cb && !g_abl && want_logits && nlog == n && n >= 1 && n <= 8) {
+    if (async_ok && trunk_graph_on && !o.prof && !trace && !all_cb && !g_abl && img_next >= img_total && want_logits && nlog == n && n >= 1 && n <= 8) {
         if (prefill_chunk_graphed(ids, n)) return;
         cur = st_a;
         alt = st_b;

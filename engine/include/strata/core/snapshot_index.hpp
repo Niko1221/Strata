@@ -110,9 +110,10 @@ int64_t conversation_prefix(const Prefix& c, const std::vector<Token>& prompt,
 ///    give a request that follows `ids` is then given by the chain, as for a deepest checkpoint held (#342).
 /// Same pictures below that checkpoint; a pinned shared prefix is kept.  `e` is a SavedConversation or a spill Entry.
 template<class E, class Checkpoint>
-bool conversation_rewritten_tail_held(const E& e, const std::vector<int32_t>& ids,
+bool snapshot_rewritten_tail_held(const E& e, const std::vector<int32_t>& ids,
                                       const std::vector<ConversationImageKey>& images,
-                                      const std::vector<Checkpoint>& checks) {
+                                      const std::vector<Checkpoint>& checks,
+                                      bool (*different)(const std::vector<int32_t>&, size_t) = nullptr) {
     const size_t n = e.live.ids.size();
     if (n == 0) return false;
     for (const auto& c : e.checkpoints) {
@@ -121,7 +122,7 @@ bool conversation_rewritten_tail_held(const E& e, const std::vector<int32_t>& id
     const size_t lim = std::min(n, ids.size());
     size_t l = 0;
     while (l < lim && e.live.ids[l] == ids[l]) ++l;
-    if (n - l > n / 4) return false;
+    if (n - l > n / 4 || (different && l < lim && different(ids, l))) return false;
     decltype(&e.checkpoints.front()) p = nullptr;
     for (const auto& c : e.checkpoints) {
         if (c.ids.empty() || c.ids.size() > l || (p && c.ids.size() <= p->ids.size())) continue;

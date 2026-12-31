@@ -343,6 +343,7 @@ public:
         uint64_t used = 0;
         bool compatible = true; // Alternate cuts consume quota but cannot satisfy a lookup.
         size_t readers = 0;
+        size_t leaving = 0;  // native writes holding a replacement until commit
         bool exact_boundaries = Provider::format_id != 0;
         bool peer = false;  // read-only, never charged here
     };
@@ -402,6 +403,7 @@ public:
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
+        guarded_ = 0;
         if (adopted) *adopted = 0;
         // Namespace zero preserves existing fp-*/ paths. Foreign codecs
         // get independent cleanup domains even under the same cache root.
@@ -468,7 +470,19 @@ public:
     /// A failed cleanup stays charged until a later write can remove the file.
     bool put(const Image& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr,
              const Options& options = {}) {
-        const uint64_t payload = Provider::encoded_bytes(image, options);
+        return put_with(image, id, error, serial_out, Provider::encoded_bytes(image, options),
+                        [&](const Entry& e, uint64_t& need) { return reserve_locked(e, need, &error); },
+                        [&](const std::string& path, size_t& written, SessionStatus& status) {
+                            return Provider::write(path, image, id, written, error, options, &status);
+                        });
+    }
+
+protected:
+    // Admission runs under the store lock. The native streaming path shares
+    // the same serial, ownership, rollback, index and cancellation checks.
+    template<class Reserve, class Write>
+    bool put_with(const Image& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out,
+                  uint64_t payload, Reserve reserve, Write write, uint64_t keep = 0, SessionError* kind = nullptr) {
         if (payload == UINT64_MAX) { error = "invalid snapshot size or sources"; return false; }
         Entry e;
         static_cast<Index&>(e) = Provider::index(image);
@@ -514,7 +528,7 @@ public:
             e.file = f;
             e.bytes = payload;
             e.index_bytes = index_bytes;
-            if (!reserve_locked(e, need, &error)) return false;
+            if (!reserve(e, need)) return false;
             serial = next_serial_++;
             epoch = epoch_;
         }
@@ -523,7 +537,7 @@ public:
         SessionStatus status;
         try {
             const auto path = snapshot_utf8(f);
-            ok = Provider::write(path, image, id, written, error, options, &status);
+            ok = write(path, written, status);
             if (ok && written != payload) {
                 ok = false;
                 error = "provider size differs from reservation";
@@ -553,18 +567,27 @@ public:
             rollback_locked(f, need, status, e);
             throw;
         }
-        if (!ok) { rollback_locked(f, need, status, e); return false; }
+        if (!ok) {
+            if (kind) *kind = status.error == SessionError::none ? SessionError::io : status.error;
+            rollback_locked(f, need, status, e);
+            return false;
+        }
         budget_.finish(need, written + index_bytes);
         e.used = ++tick_;
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], e)) drop_locked(i);
+            if (entries_[i].serial != keep && entries_[i].serial != guarded_ && superseded_by(entries_[i], e))
+                drop_locked(i);
         entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) if (!evict_locked(serial)) break;
+        // A native replacement can still be held by another writer. Its
+        // planner accounts for those bytes until that writer completes.
+        if (budget_.over() && std::none_of(entries_.begin(), entries_.end(), [](const Entry& entry) { return entry.leaving; }))
+            while (budget_.over() && entries_.size() > 1) if (!evict_locked(serial, nullptr, 0, keep)) break;
         if (serial_out) *serial_out = serial;
         return true;
     }
 
+public:
     /// The entry and the prefix it gives `prompt`, by the RAM cache's rule (ConversationCache::best): its live state or a
     /// checkpoint, same pictures, same steering; ties prefer the newest.  Reach it by `serial` (find / take_serial).
     template <class Token>
@@ -703,7 +726,7 @@ public:
         if (entries_.empty()) return {};
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
-            if (entries_[i].serial != keep_serial &&
+            if (entries_[i].serial != keep_serial && entries_[i].serial != guarded_ &&
                 !(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
                 superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
         return out;
@@ -749,9 +772,8 @@ public:
         ns_.close();
     }
 
-private:
-    bool reserve_locked(const Entry& e, uint64_t bytes, std::string* error = nullptr) {
-        if (budget_.reserve(bytes)) return true;
+protected:
+    bool available_locked(const Entry& e, std::string* error) {
         // Don't sacrifice an LRU entry for a publication that is already
         // impossible. This preflight does not replace exclusive creation.
         const auto free_name = [](const std::filesystem::path& p) {
@@ -767,6 +789,11 @@ private:
             if (error) *error = "cannot create the conversation file: occupied publication path";
             return false;
         }
+        return true;
+    }
+    bool reserve_locked(const Entry& e, uint64_t bytes, std::string* error = nullptr) {
+        if (budget_.reserve(bytes)) return true;
+        if (!available_locked(e, error)) return false;
         while (!budget_.reserve(bytes)) {
             if (!evict_locked(0, &e, bytes)) {
                 if (error) *error = "no room in the SSD tier";
@@ -890,12 +917,13 @@ private:
         return m;
     }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
-    bool evict_locked(uint64_t keep = 0, const SnapshotIndex* incoming = nullptr, uint64_t need = 0) {
+    bool evict_locked(uint64_t keep = 0, const SnapshotIndex* incoming = nullptr, uint64_t need = 0, uint64_t held = 0) {
         size_t lru = SIZE_MAX, replaced = SIZE_MAX;
         uint64_t fixed = budget_.used;  // includes files still awaiting unlink
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& entry = entries_[i];
-            if (entry.peer || entry.readers || (keep && entry.serial == keep)) continue;
+            if (entry.peer || entry.readers || entry.leaving || entry.serial == guarded_ ||
+                entry.serial == keep || entry.serial == held) continue;
             fixed -= entry.bytes + entry.index_bytes;
             if (incoming && replaced == SIZE_MAX && superseded_by(entry, *incoming)) replaced = i;
             if (lru == SIZE_MAX || entry.used < entries_[lru].used) lru = i;
@@ -927,8 +955,12 @@ private:
         if (e.peer || !e.compatible || e.readers) return false;
         const size_t n = e.live.ids.size();
         if (!e.exact_boundaries && n != 0 && e.cvec == cvec && e.loop_key == loop_key &&
-            conversation_rewritten_tail_held(e, ids, imgs, checks))
-            return true;   // the same conversation, its tail re-rendered by the client
+            [&] {
+                if constexpr (requires { Provider::rewritten_tail_held(e, ids, imgs, checks); })
+                    return Provider::rewritten_tail_held(e, ids, imgs, checks);
+                else
+                    return snapshot_rewritten_tail_held(e, ids, imgs, checks);
+            }()) return true;   // the same conversation, its tail re-rendered by the client
         if (n == 0 || e.cvec != cvec || e.loop_key != loop_key || n > ids.size() ||
             !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) return false;
         // A longer token prefix cannot reconstruct an old recurrent state.
@@ -1214,6 +1246,7 @@ private:
     std::vector<PendingUnlink> pending_unlinks_;
     std::vector<Entry> entries_;
     uint64_t next_serial_ = 1, tick_ = 0, epoch_ = 0;
+    uint64_t guarded_ = 0;
 };
 
 /// P2 step 2c: writes parked conversations to the SSD tier on its own thread, so a request's park does not wait for the disk.

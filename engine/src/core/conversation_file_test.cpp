@@ -17,6 +17,10 @@
 #include <utility>
 #include <vector>
 #ifndef _WIN32
+#if defined(__APPLE__) && defined(STRATA_Q4_LITE)
+#include <fcntl.h>
+#include <sys/mman.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -148,6 +152,43 @@ bool rejects(const fs::path& p, const SessionFileIdentity& id, const char* expec
     }
     return !ok && !error.empty();
 }
+
+// same() plus the later stage images, compared stage by stage
+bool same_full(const SavedConversation& a, const SavedConversation& b) {
+    if (!same(a, b)) return false;
+    if (a.stage_images.size() != b.stage_images.size()) return false;
+    for (size_t i = 0; i < a.stage_images.size(); ++i)
+        if (!same(a.stage_images[i], b.stage_images[i])) return false;
+    return true;
+}
+
+uint32_t file_version(const std::vector<char>& d) {
+    uint32_t v = 0; std::memcpy(&v, d.data() + 8, 4); return v;
+}
+
+// a two-stage image: stage 0 is sample() (layers [0,48)), one later stage owns [48,96) with its own checkpoints/K/V
+SavedConversation two_stage() {
+    SavedConversation s = sample();
+    SavedConversation st;
+    for (size_t i = 0; i < st.geometry.size(); ++i) st.geometry[i] = int64_t(100 + i);   // same model geometry
+    st.layer_lo = 48; st.layer_hi = 96;
+    st.cvec = false;
+    st.live = checkpoint(20, 7);
+    st.checkpoints.push_back(checkpoint(5, 8));
+    for (int layer = 0; layer < 2; ++layer) {
+        ConversationKv kv;
+        kv.format = 2 + layer; kv.cells = 512; kv.heads = 2; kv.head_dim = 256;
+        kv.page_size = 64; kv.pooled_rows = 0; kv.idx_dim = 128;
+        kv.k = pattern(1024, uint8_t(50 + layer));
+        kv.v = pattern(1024 + layer, uint8_t(60 + layer));
+        kv.k_scale = pattern(256, uint8_t(70 + layer));
+        kv.v_scale = pattern(256, uint8_t(80 + layer));
+        kv.pooled = pattern(0, 0);
+        st.kv.push_back(std::move(kv));
+    }
+    s.stage_images.push_back(std::move(st));
+    return s;
+}
 } // namespace
 
 int main() {
@@ -241,13 +282,22 @@ int main() {
     // other model or other configuration
     check(rejects(good, {id.model ^ 1, id.config}, "model"), "different model fingerprint rejected");
     check(rejects(good, {id.model, id.config ^ 1}, "config"), "different configuration rejected");
-    // wrong version: header field patched and header hash recomputed so only the version differs
+    // wrong version: header field patched and header hash recomputed so only the version differs.
+    // v1 and v3 are accepted; v2 (reserved for #2247's state codec) and v4+ are rejected.
+    {
+        auto d = image;
+        uint32_t v = 4; std::memcpy(d.data() + 8, &v, 4);
+        const uint64_t h = session_hash64(d.data(), 56, 0); std::memcpy(d.data() + 56, &h, 8);
+        const fs::path p = dir / "ver.bin"; spit(p, d);
+        check(rejects(p, id, "version"), "unknown version (4) rejected");
+    }
+    // v2 is reserved for #2247's state codec; this build rejects it explicitly (not a silent v1 misparse).
     {
         auto d = image;
         uint32_t v = 2; std::memcpy(d.data() + 8, &v, 4);
         const uint64_t h = session_hash64(d.data(), 56, 0); std::memcpy(d.data() + 56, &h, 8);
-        const fs::path p = dir / "ver.bin"; spit(p, d);
-        check(rejects(p, id, "version"), "unknown version rejected");
+        const fs::path p = dir / "ver2.bin"; spit(p, d);
+        check(rejects(p, id, "version"), "version 2 (state codec) rejected by this build");
     }
     // a corrupted element count with a recomputed payload hash must fail on bounds, not allocate
     {
@@ -289,16 +339,19 @@ int main() {
         a.stage_images.push_back(std::move(b));
         const auto p = dir / "two.bin";
         size_t n = 0;
-        check(!session_file_write(p.string(), a, id, n, error), "missing device architecture");
+        SessionWriteOptions spill;
+        spill.new_entry = true;
+        check(!session_file_write(p.string(), a, id, n, error, spill), "missing device architecture");
         id.stage_arch = {"cuda:sm_86", "cuda:sm_120"};
-        check(session_file_write(p.string(), a, id, n, error), "write v2 dual");
+        check(session_file_write(p.string(), a, id, n, error), "write v3 dual");
         auto raw = slurp(p);
-        check(raw.size() == n && raw.at(8) == 2, "v2 length and version");
+        check(raw.size() == n && raw.at(8) == 3, "v3 length and version");
         SessionReadLimits l;
         l.geometry = a.geometry;
         l.layer_range = std::make_pair(0, 15);
         l.stage_limits.emplace_back();
-        l.stage_limits[0].geometry = a.geometry;
+        l.max_stages = 1;
+        l.stage_limits[0].max_kv_bytes.resize(a.stage_images[0].kv.size(), {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX});
         l.stage_limits[0].layer_range = std::make_pair(15, 48);
         SavedConversation out;
         size_t rd = 0;
@@ -314,12 +367,21 @@ int main() {
                   same(a, out) && out.stage_images.size() == 1 && same(a.stage_images[0], out.stage_images[0]), label);
         };
         auto wrong = l;
+        wrong.stage_limits[0].max_tokens = a.live.ids.size() - 1;
+        reject(wrong, "later stage with fewer token cells");
+        wrong = l;
+        wrong.stage_limits.emplace_back();
+        wrong.max_stages = 2;
+        auto extra = id;
+        extra.stage_arch.push_back("cuda:sm_86");
+        check(rejects(p, extra, "config fingerprint", wrong), "stage order and count bind the header");
+        wrong = l;
         id.stage_arch[1] = "cuda:sm_86";
         reject(l, "different second stage architecture");
         id.stage_arch[1].clear();
         reject(l, "missing second stage architecture");
         id.stage_arch[1] = "cuda:sm_120";
-        wrong.stage_limits[0].max_kv_layers = 1;
+        wrong.stage_limits[0].max_kv_bytes.resize(1);
         reject(wrong, "second stage limit before allocation");
         wrong = l;
         wrong.stage_limits[0].layer_range = std::make_pair(16, 48);
@@ -327,12 +389,28 @@ int main() {
         wrong = l;
         wrong.max_file_bytes = n - 1;
         reject(wrong, "multi-stage aggregate limit");
-        for (size_t pos : {size_t(64), size_t(72), size_t(87), n - 25, n - 17, n - 16}) {
+        auto first = a;
+        first.stage_images.clear();
+        const size_t count_at = session_file_size(first) - 16;
+        check(raw.at(count_at) == 1, "native v3 stage section follows a v1 stage");
+        for (size_t pos : {size_t(64), size_t(72), count_at, count_at + 8, n - 25, n - 17, n - 16}) {
             raw.at(pos) ^= 1;
             spit(p, raw);
             reject(l, "stage count, order, length, data or checksum corruption");
             raw[pos] ^= 1;
         }
+        auto altered = raw;
+        altered[8] = 2;
+        const auto hh = session_hash64(altered.data(), 56, 0);
+        std::memcpy(altered.data() + 56, &hh, 8);
+        spit(p, altered);
+        check(rejects(p, id, "unsupported version 2", l), "reserved v2 refused even with a valid header");
+        altered = raw;
+        altered[count_at] = 0;
+        const auto ph = session_hash64(altered.data() + 64, n - 80, 0);
+        std::memcpy(altered.data() + n - 16, &ph, 8);
+        spit(p, altered);
+        check(rejects(p, id, "wrong stage count", l), "automatic split requires the exact runtime stage count");
         raw.resize(n / 2);
         spit(p, raw);
         reject(l, "missing second stage");
@@ -349,6 +427,13 @@ int main() {
         check(session_file_write(p.string(), a, id, n, error) && n == session_file_size(a) &&
               session_file_read(p.string(), id, out, rd, error, l) && rd == n && out.loop_key == 42 &&
               out.stage_images.size() == 1 && out.stage_images[0].loop_key == 42, "split: both Loop keys survive");
+        const auto manual = dir / "manual-loop.bin";
+        const SessionFileIdentity manual_id{id.model, id.config};
+        check(session_file_write(manual.string(), a, manual_id, n, error) &&
+              session_file_read(manual.string(), manual_id, out, rd, error, l) &&
+              out.loop_key == 42 && out.stage_images[0].loop_key == 42,
+              "manual v3 can read a Loop key before the stage count");
+        check(rejects(manual, id, "config fingerprint", l), "manual files cannot stand in for automatic snapshots");
         a.loop_key = a.stage_images[0].loop_key = 0;
 #endif
         auto& d = a.draft_history;
@@ -356,7 +441,7 @@ int main() {
         d.positions = {97, 500, 998};
         d.codes.assign(3 * 64, -31);
         d.scales.assign(6, 0.125f);
-        check(session_file_write(p.string(), a, id, n, error) && n == session_file_size(a), "v2 with bounded draft log");
+        check(session_file_write(p.string(), a, id, n, error) && n == session_file_size(a), "v3 with bounded draft log");
         check(rejects(p, id, "draft history", l), "draft log rejected for runtime without draft support");
         l.draft_width = 32;
         check(rejects(p, id, "draft history", l), "draft log width mismatch");
@@ -392,7 +477,8 @@ int main() {
             stage.live.gdn[0] ^= uint8_t(i);
             root.stage_images.push_back(std::move(stage));
             auto& lim = limits.stage_limits.emplace_back();
-            lim.geometry = root.geometry;
+            limits.max_stages = count - 1;
+            lim.max_kv_bytes.resize(root.kv.size(), {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX});
             lim.layer_range = std::make_pair(i, i + 1);
         }
         const auto path = (dir / ("stages-" + std::to_string(count))).string();
@@ -432,6 +518,25 @@ int main() {
         check(bind(b, 24, digest.c_str(), "cuda:sm_120") && a.config != b.config, "architecture in exact identity");
         check(bind(b, 24, std::string(64, 'c').c_str()) && a.layout_family != b.layout_family &&
               a.config != b.config, "frontend drift is not layout drift");
+    }
+    // the same refusal for a later stage's own checkpoints: put_checkpoint has no room for stage_parts, so a stage
+    // image carrying them would round-trip silently truncated
+    {
+        SavedConversation split = two_stage();
+        split.stage_images[0].checkpoints.back().stage_parts.push_back(checkpoint(1, 10));
+        const fs::path p = dir / "stageparts.bin";
+        check(!session_file_write(p.string(), split, id, written, error), "a stage image with checkpoint parts refused");
+        check(error.find("layer-split state") != std::string::npos, "the refusal names the split-state guard");
+        check(!fs::exists(p) && no_temp(dir), "refused stage-part write leaves no file");
+    }
+    // ... and for a later stage's live checkpoint, which the same writer cannot round-trip
+    {
+        SavedConversation split = two_stage();
+        split.stage_images[0].live.stage_parts.push_back(checkpoint(1, 11));
+        const fs::path p = dir / "stageparts_live.bin";
+        check(!session_file_write(p.string(), split, id, written, error), "a stage image with live parts refused");
+        check(error.find("layer-split state") != std::string::npos, "the refusal names the split-state guard");
+        check(!fs::exists(p) && no_temp(dir), "refused live-part write leaves no file");
     }
     // a write into a missing directory fails cleanly
     check(!session_file_write((dir / "nope" / "x.bin").string(), original, id, written, error),
@@ -1004,7 +1109,183 @@ int main() {
         struct stat st {};
         check(::stat(link.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "the session file is mode 0600");
     }
+#if defined(__APPLE__) && defined(STRATA_Q4_LITE)
+    // #11858: F_NOCACHE keeps macOS session spill payloads out of the unified buffer cache while
+    // STRATA_SESSION_BUFFERED=1 uses ordinary buffered I/O.
+    {
+        auto resident_pages = [](const fs::path& p, size_t& total_pages) -> size_t {
+            total_pages = 0;
+            const int fd = ::open(p.c_str(), O_RDONLY);
+            if (fd < 0) return 0;
+            struct stat st {};
+            if (::fstat(fd, &st) != 0 || st.st_size <= 0) { ::close(fd); return 0; }
+            const long ps = ::sysconf(_SC_PAGESIZE);
+            if (ps <= 0) { ::close(fd); return 0; }
+            const size_t sz = (size_t) st.st_size;
+            const size_t pages = (sz + (size_t) ps - 1) / (size_t) ps;
+            void* addr = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (addr == MAP_FAILED) { ::close(fd); return 0; }
+            std::vector<char> vec(pages, 0);
+            size_t res = 0;
+            if (::mincore(addr, sz, vec.data()) == 0) {
+                total_pages = pages;
+                for (size_t i = 0; i < pages; ++i)
+                    if ((static_cast<unsigned char>(vec[i]) & 1u) != 0) ++res;
+            }
+            ::munmap(addr, sz);
+            ::close(fd);
+            return res;
+        };
+        const char* inherited = std::getenv("STRATA_SESSION_BUFFERED");
+        const std::string kept = inherited ? inherited : "";
+
+        set_env("STRATA_SESSION_BUFFERED", "1");
+        const fs::path buf_path = dir / "cache-buffered.bin";
+        check(session_file_write(buf_path.string(), original, id, written, error), "page cache: buffered write");
+        size_t total_pages = 0;
+        const size_t buf_res = resident_pages(buf_path, total_pages);
+
+        set_env("STRATA_SESSION_BUFFERED", nullptr);
+        const fs::path dir_path = dir / "cache-direct.bin";
+        check(session_file_write(dir_path.string(), original, id, written, error), "page cache: default write");
+        size_t dir_write_pages = 0;
+        const size_t write_res = resident_pages(dir_path, dir_write_pages);
+
+        SavedConversation back;
+        size_t read_bytes = 0;
+        check(session_file_read(dir_path.string(), id, back, read_bytes, error) && same(original, back),
+              "page cache: default read");
+        size_t dir_read_pages = 0;
+        const size_t read_res = resident_pages(dir_path, dir_read_pages);
+
+        set_env("STRATA_SESSION_BUFFERED", inherited ? kept.c_str() : nullptr);
+        std::printf("mincore pages: buffered=%zu/%zu direct_write=%zu/%zu direct_read=%zu/%zu\n",
+                    buf_res, total_pages, write_res, dir_write_pages, read_res, dir_read_pages);
+        if (total_pages > 0 && dir_write_pages == total_pages && dir_read_pages == total_pages &&
+            buf_res * 2 > total_pages) {
+            check(write_res * 16 < total_pages, "page cache: macOS write stays out of unified buffer cache");
+            check(read_res * 16 < total_pages, "page cache: macOS read stays out of unified buffer cache");
+        }
+    }
 #endif
+#endif
+
+    // ---- multi-GPU stage format (v3) ----
+    // a two-stage image writes as v3 and reads back identical, including the later stage
+    {
+        SavedConversation two = two_stage();
+        const fs::path p = dir / "twostage.bin";
+        check(session_file_write(p.string(), two, id, written, error), "two-stage image written");
+        const auto d = slurp(p);
+        check(file_version(d) == 3, "a split image is written as version 3 (never silently truncated to v1)");
+        SavedConversation back; size_t n = 0; std::string err;
+        check(session_file_read(p.string(), id, back, n, err) && back.stage_images.size() == 1 &&
+              same_full(two, back), "two-stage round trip is identical");
+    }
+    // a v3 file truncated inside its stage section is rejected.  A plain truncation is caught by the file-size
+    // check (the header still declares the full payload); a truncation whose header is made self-consistent with
+    // the shorter file reaches the parser, which stops at the truncated stage section ("payload ends early").
+    {
+        const auto d = slurp(dir / "twostage.bin");
+        const size_t V = d.size();
+        // stage 0's payload is byte-identical to the v1 file's, so the stage section begins where the v1 trailer is
+        const size_t stage0_end = image.size() - 16;
+        check(stage0_end + 100 < V - 16, "the v3 file has a stage section to truncate");
+        // plain truncations inside the stage section: rejected (the declared payload no longer matches the file)
+        for (size_t cut : {stage0_end + 1, stage0_end + 8, stage0_end + 100, V - 1}) {
+            const fs::path p = dir / "cutstage.bin";
+            spit(p, std::vector<char>(d.begin(), d.begin() + (std::ptrdiff_t) cut));
+            check(rejects(p, id), "v3 file truncated inside its stage section rejected");
+        }
+        // a truncation the size check accepts: rewrite the payload length and header hash so the declared payload
+        // covers stage 0 only; the parser finishes stage 0 and stops reading the stage-count field, i.e. the
+        // truncated-stage-section path, not the file-size guard.
+        {
+            const size_t cut = stage0_end + 16;   // declared payload = stage 0's payload exactly
+            auto t = std::vector<char>(d.begin(), d.begin() + (std::ptrdiff_t) cut);
+            const uint64_t payload = (uint64_t) cut - 64 - 16;   // kHeader + kTrailer, so the size check passes
+            std::memcpy(t.data() + 32, &payload, 8);
+            const uint64_t hh = session_hash64(t.data(), 56, 0);
+            std::memcpy(t.data() + 56, &hh, 8);
+            const fs::path p = dir / "cutstageparse.bin"; spit(p, t);
+            SavedConversation back; size_t n = 0; std::string err;
+            const bool ok = session_file_read(p.string(), id, back, n, err);
+            check(!ok && !err.empty(), "v3 file truncated at its stage section is rejected");
+            check(err.find("does not match the header") == std::string::npos,
+                  "the truncated stage section reaches the parser, not the file-size guard");
+            check(err.find("payload ends early") != std::string::npos,
+                  "the truncated stage section reports 'payload ends early'");
+        }
+    }
+    // a v1 file (no stage section) still reads, with stage_images empty and the version byte still 1
+    {
+        SavedConversation back; size_t n = 0; std::string err;
+        check(session_file_read(good.string(), id, back, n, err) && back.stage_images.empty() && same(back, original),
+              "a v1 file reads with no stage images");
+        check(file_version(slurp(good)) == 1, "the single-GPU file is still version 1");
+    }
+    // reading a file with 2 later stages when the runtime allows only 1 is refused before allocation
+    {
+        SavedConversation three = two_stage();
+        three.stage_images.push_back(three.stage_images[0]);   // a second later stage -> n_stages = 2
+        const fs::path p = dir / "threestage.bin";
+        check(session_file_write(p.string(), three, id, written, error), "three-stage image written");
+        check(file_version(slurp(p)) == 3, "a multi-stage image is version 3");
+        SessionReadLimits l; l.max_stages = 1;
+        check(rejects(p, id, "count", l), "stage count over the runtime limit refused");
+    }
+    // a stage block whose layer range differs from the runtime's is refused before its state is read
+    {
+        SessionReadLimits l; l.max_stages = 2;
+        SessionReadLimits::SessionStageLimits sl;
+        sl.layer_range = std::make_pair(int64_t(0), int64_t(24));   // the file's later stage is [48,96)
+        l.stage_limits.push_back(sl);
+        check(rejects(dir / "twostage.bin", id, "layer", l), "a foreign stage layer range refused");
+    }
+    // a split image must be given K/V for every stage: a wrong-sized kv_stages list is refused (no silent truncation).
+    // The image's own K/V is cleared so the refusal can only come from the stage-count consistency check.
+    {
+        SavedConversation meta = two_stage();   // stage 0 + 1 later stage -> needs 2 K/V stage lists
+        meta.kv.clear();
+        meta.stage_images[0].kv.clear();
+        const std::vector<std::vector<SessionKvSource>> bad(1);   // only stage 0 given, the later stage's K/V would be dropped
+        const fs::path p = dir / "badstages.bin";
+        std::string err;
+        check(!session_file_write(p.string(), meta, bad, id, written, err), "split image with the wrong K/V stage count refused");
+        check(err.find("stage(s) but the image has") != std::string::npos, "the refusal names both stage counts");
+        check(!fs::exists(p) && no_temp(dir), "refused split write leaves no file");
+    }
+    // fully-specified per-stage limits bound a v3 file, the read succeeds, and a tightened stage bound is refused
+    {
+        SavedConversation two = two_stage();
+        const fs::path p = dir / "bounded.bin";
+        check(session_file_write(p.string(), two, id, written, error), "bounded split written");
+        const auto d = slurp(p);
+        SessionReadLimits l;
+        l.max_tokens = 1000; l.max_checkpoints = 2; l.max_kv_layers = 3;
+        l.geometry = two.geometry;
+        l.layer_range = std::make_pair(two.layer_lo, two.layer_hi);
+        l.max_state_bytes = {two.live.gdn.size(), two.live.ple.size(), two.live.tails.size(), two.live.dead.size(), two.live.block_pos.size()};
+        for (const auto& k : two.kv)
+            l.max_kv_bytes.push_back({k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()});
+        l.max_stages = 1;
+        const SavedConversation& s0 = two.stage_images[0];
+        SessionReadLimits::SessionStageLimits sl;
+        sl.layer_range = std::make_pair(s0.layer_lo, s0.layer_hi);
+        sl.max_state_bytes = {s0.live.gdn.size(), s0.live.ple.size(), s0.live.tails.size(), s0.live.dead.size(), s0.live.block_pos.size()};
+        for (const auto& k : s0.kv)
+            sl.max_kv_bytes.push_back({k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()});
+        l.stage_limits.push_back(sl);
+        check(session_read_max_file_bytes(l) >= d.size() && session_read_max_file_bytes(l) < UINT64_MAX,
+              "limits: the per-stage limits bound the v3 file size");
+        SavedConversation back; size_t n = 0; std::string err;
+        check(session_file_read(p.string(), id, back, n, err, l) && same_full(two, back),
+              "limits: a v3 file within the full per-stage limits reads");
+        auto l2 = l; l2.stage_limits[0].max_state_bytes[0] = s0.live.gdn.size() - 1;
+        check(rejects(p, id, "limit", l2), "limits: a later stage's GDN state over its bound refused");
+        l2 = l; l2.stage_limits[0].max_kv_bytes[0][0] = s0.kv[0].k.size() - 1;
+        check(rejects(p, id, "limit", l2), "limits: a later stage's K buffer over its bound refused");
+    }
 
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);

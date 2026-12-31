@@ -94,6 +94,11 @@ estimated 2 GB of its own buffers.
 
 ## How the split works
 
+**Automatic 2-GPU Tensor Parallelism (`TP=2`, v0.2.48+):** On matched dual NVIDIA GPU systems (Windows & Linux),
+**Qwen4-35B-A3B** (`q4_lite`) and **Mistral 5 NemoChonk-Nano-95B** (`nemochonk`) automatically enable 2-GPU Tensor Parallelism
+(`E13` `TP=2`), keeping both cards near 100% load simultaneously (falling back cleanly on single-GPU or asymmetric rigs).
+Other model families and asymmetric multi-GPU setups use the pipeline layer split described below.
+
 The layers are cut into contiguous ranges, one per card. The first card runs layers 0 to K-1, the next runs K onward, and the
 last card also runs the output head and the draft (MTP) layer. Each card keeps an expert cache for its own layers only, so two
 cards hold about twice the experts one card holds.
@@ -139,7 +144,7 @@ that stays flat from 4K to 16K tokens is the sign of an idle card. On an unequal
 ## Park split conversations on SSD
 
 For a local layer split, set a dedicated, private spill directory in the
-Terminal model config. For example, merge these options into `user_args`:
+Terminal model config. Add these options to `user_args`.
 
 ```json
 {
@@ -153,12 +158,12 @@ When running the engine directly, pass the same 64-character lowercase hex
 digest via `STRATA_SPILL_FRONTEND_SHA256` (see `terminal/serve/spill_identity.py`).
 If the digest is missing or malformed, a split stays RAM-only. Do not reuse a
 digest after changing the frontend. Do not share the directory with another
-model or application: startup can remove
-unrelated files from the cache namespace. Snapshots contain private data.
+model or application. Startup can remove unrelated files from the cache
+namespace. Snapshots contain private data.
 With a pack in `<data>/packs/<tag>`, the default is `<data>/conversation-spill`.
 For other locations, set the directory explicitly. Set the spill budget to
-zero to stop new writes. Only parked conversations can survive a restart;
-this is not a backup of the active turn.
+zero to stop new writes. Only parked conversations can survive a restart.
+Save active work separately.
 
 The split reader checks the layers and GPU architecture of every stage before
 restoring. If `auto` chooses another split or changes how much KV stays in
@@ -169,9 +174,15 @@ On the Qwen4 main engine, keep the Loop adapter, its JSON file (if present)
 and the external MTP weights with the model. Changing the Loop coda or the
 DFlash2 tap also changes which snapshots the engine can read.
 
-Single-stage files keep their original format. DFlash2 on a supported split
-needs its ring log. Without the log the split stays RAM-only. This is automatic
-spill, not the manual session save/restore API, which still requires one stage.
+Single-stage files keep their original format. Automatic split snapshots use
+the v3 stage layout with a separate configuration fingerprint. DFlash2 also
+stores a bounded history at the end of the payload. Without its ring log,
+a DFlash2 split stays RAM-only. Caches from the earlier experimental v2
+format cannot be restored.
+
+Manual session files follow the engine's usual rules. The Qwen4 main engine
+can save and restore a layer split in v3 with one request slot and prompt
+caching enabled. Manual saves work independently of the SSD tier.
 
 ## Tuning options
 
