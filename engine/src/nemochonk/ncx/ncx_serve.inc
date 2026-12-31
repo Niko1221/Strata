@@ -797,6 +797,7 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
                                   top_k, d_hist, d_cut);
         CK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
+        e.result_ok();
         const int cnt = (int)*h_cnt;
         if (cnt > 0 && cnt <= MAX_CAND) {
             CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
@@ -808,6 +809,7 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
         }
     }
     CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+    e.result_ok();
     return ncx_sample(row, temp, top_p, min_p, top_k, rng);
 }
 
@@ -862,6 +864,7 @@ struct NcxBatchSampler {
         CK(cudaMemcpyAsync(h_cnt, d_cnt, (size_t)n_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)n_rows * FAST_CAND * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
+        e.result_ok();
         prepared_rows = n_rows;
     }
 
@@ -947,13 +950,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
 #else
     const char* backend = "cuda";
 #endif
-    const int expert_cache_mib = (int)((e.bytes_experts + (e.peer ? e.peer->shard_bytes(1) : 0ull) + 524288ull) / 1048576ull);
+    const int expert_cache_mib = (int)((e.bytes_experts + (e.peer && e.rh_name.empty() ? e.peer->shard_bytes(1) : 0ull) + 524288ull) / 1048576ull);
     const std::string batch_info = batching ? " byield=1 batch_slots=" + std::to_string(e.batch_slots) : "";
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=%s gpus=%d blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d%s\n",
-                backend, e.peer ? 2 : 1, VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
+                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d%s%s\n",
+                backend, e.peer && e.rh_name.empty() ? 2 : 1, VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
                 (int)e.pack.experts.size(), expert_cache_mib, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, slot_cache ? 1 : 0,
-                conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0, batch_info.c_str());
+                conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0, batch_info.c_str(),
+                !e.rh_asked ? "" : e.rh_name.empty() ? " expert_helper=alone" : " expert_helper=attached");
     std::printf("READY %d stop hold%s", e.max_ctx, batching ? " holdb" : "");
 #if !defined(STRATA_USE_HIP)
     std::printf(" head_loras=%zu", e.head_loras.size());
@@ -1194,6 +1198,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int top_k = 0;
         int hold_n = -1, hold_id = -1;
         uint64_t seed = 0;
+        uint64_t rng_skip = 0;
         bool has_seed = false;
         bool prefill_only = false;
         std::vector<std::string> image_paths;
@@ -1237,6 +1242,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 const unsigned long long uv = std::strtoull(v.c_str(), &endp, 10);
                 if (endp != v.c_str() && *endp == '\0') { seed = (uint64_t)uv; has_seed = true; }
             }
+            else if (k == "rng_skip") rng_skip = std::strtoull(v.c_str(), nullptr, 10);  // a request that goes on after an engine restart: the draws its tokens so far have used
             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
             else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
             else if (k == "head_lora") {
@@ -1273,6 +1279,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
         std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
+        if (rng_skip > 0 && rng_skip <= (uint64_t)e.max_ctx) rng.discard(rng_skip);  // one draw per sampled token
         if (bgen) {
             if (!image_paths.empty()) { std::printf("ERR images require exclusive GEN\n"); std::fflush(stdout); continue; }
             e.img_active = false;
@@ -1740,6 +1747,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         add_ckpt(mtp_live && have_prev);  // end of prompt
         if (max_new == 0) {
+            CK(cudaStreamSynchronize(e.st));
+            e.result_ok();
             if (e.pp_on) e.pp_end();
             if (batching) e.trim_slot(0);
             std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),

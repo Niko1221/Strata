@@ -27,6 +27,8 @@
 
 namespace ncx {
 
+class RhLead;
+
 struct PeerPlan {
     std::vector<uint8_t> owner;  // [n_moe * n_experts] -> 0 primary, 1 peer
     uint64_t bytes[2] = {0, 0};
@@ -53,6 +55,16 @@ public:
     size_t peer_free_bytes() const;
     bool load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& d_tab0_out, std::string& err);
     bool load_peer_only(const Pack& pack, const PeerPlan& plan, std::string& err);
+    // ---- cross-process helper (ncx_rh.hpp): the peer card belongs to another process (any vendor), reached through /dev/shm ----
+    // init_remote opens the helper's block; load_remote uploads this card's shard (pool == false) and starts the helper session.
+    // starting = true: there is no helper yet, one that is being started can still appear; false: there is one and it cannot be used (dead, hung, another pack).
+    bool init_remote(const Pack& pack, int tmax, int want_rows, const std::string& name, std::string& err, bool& starting);
+    int remote_rows() const;  // most rows of one forward the helper takes; 0 = no helper process
+    uint64_t remote_free_bytes() const;
+    bool load_remote(const Pack& pack, const PeerPlan& plan, bool pool, float clamp, ExpDesc*& d_tab0_out, std::string& err);
+    bool remote() const { return rh_ != nullptr; }
+    const char* remote_dev() const;
+    double remote_load_s() const;
     bool p2p() const { return p2p_; }
     int dev0() const { return dev0_; }
     int dev1() const { return dev1_; }
@@ -97,20 +109,23 @@ public:
         (void)T;
         return false;  // direct-mode mailboxes use CUDA PTX; HIP uses the host-staged/P2P transport
 #else
-        return direct_ && T <= kDirectMaxT;
+        return (direct_ || rh_ != nullptr) && T <= kDirectMaxT;
 #endif
     }
     void begin_token(int T, float clamp);
+    // the GPU has finished a forward and its logits are about to be used: does not return when the helper process failed to deliver its part (--rhelper)
+    void check_result();
     bool use_sum(int T) const { return sum_ && T > kDirectMaxT; }
     static constexpr int kDirectMaxT = 8;
 
 private:
-    bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
+    bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err, int last_rank = 1);
 #if !defined(STRATA_USE_HIP)
     void dispatch_slice(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0, int buf = 0);
     const __nv_bfloat16* last_lat0_ = nullptr;
     float last_clamp_ = 0.0f;
 #endif
+    RhLead* rh_ = nullptr;
     bool direct_ = true, timing_ = false, sm120_ar_ = false;
     cudaEvent_t tev_[2][64] = {}, tev1_[2][64] = {};
     void* mb_ = nullptr;          // Mailbox in pinned host memory
