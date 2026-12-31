@@ -122,13 +122,16 @@ bool spec_draft_sample_select(const float* logits, int nv, const int32_t* sub_to
                               float* out_prob, int32_t* qrows, int32_t* m_out, float* m_prob, int gate_pick,
                               float tscale, void* stream, const MtpCondTail* cond = nullptr);
 // Greedy fused argmax + top-1 softmax probability + optional R_src -> R_dst copy + mapped publish + optional
-// MtpCondTail conditional gate in a single launch (sm_90+ 8-CTA cluster with 32-CTA fallback; bit-exact with
-// mtp_greedy_select_prob). Returns false where unavailable (HIP).
+// MtpCondTail conditional gate + optional fused top-4 token/probability extraction in a single launch
+// (sm_90+ 8-CTA cluster when top4 is off; 32-CTA fused fallback; bit-exact with mtp_greedy_select_prob).
+// Returns false where unavailable (HIP).
 bool mtp_greedy_select_prob_cond(const float* logits, int n_vocab, const int32_t* dvocab,
                                  const float* R_src, int64_t R_stride, const int32_t* row_dev,
                                  float* R_dst, int32_t* out_ids, float* out_probs,
                                  int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
-                                 void* scratch, const MtpCondTail* cond, void* stream);
+                                 void* scratch, const MtpCondTail* cond, void* stream,
+                                 int32_t* m_top4_tok = nullptr, float* m_top4_prob = nullptr,
+                                 void* top4_scratch = nullptr);
 // CUDA 12.4+ conditional graph helper (STRATA_MTP_COND_GRAPH=1): adds a 1-thread kernel node to `graph` depending on
 // `dep_node` that updates running cumulative probability in `cum_dev[0]` from `probs_dev[0]`, sets conditional handle
 // `handle_bits` (0 or 1) using runtime thresholds `(min_p, cum_tau)` from mapped `m_gate[0..1]` (or pre-staged
@@ -155,6 +158,21 @@ bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const in
 bool sample_tokens_proposal(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
                         void* stream);
+
+// Tree-aware lossless sampled verification (`--spec-tree` / `STRATA_SPEC_TREE`).
+// For each tree node u in [0, n_tokens):
+//   - Philox counter is `p.counter + d_depth[u]` (matching T=1 autoregressive sampling on every root-to-leaf path).
+//   - When `d_drawn_tok[u] >= 0`: performs exact Leviathan rejection sampling against `qbuf + d_q_idx[u] * kSpecQStride`
+//     (or point mass at `d_drawn_tok[u]` if `d_q_idx[u] < 0`), emitting `d_drawn_tok[u]` on accept or a residual draw
+//     from norm(max(0, p_u - q_u)) on reject.
+//   - When `d_drawn_tok[u] < 0`: draws directly from `p_u` via `sampled_tail_warp` (bit-identical to T=1 `sample_tokens`).
+// All pointer arguments (`logits`, `history`, `d_depth`, `d_drawn_tok`, `d_q_idx`, `qbuf`, `out`) are device pointers.
+// `d_depth`, `d_drawn_tok`, `d_q_idx`, and `qbuf` may be null when unused.
+bool sample_tokens_tree(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                        const SamplerParams& p, const int32_t* d_depth, const int32_t* d_drawn_tok,
+                        const int32_t* d_q_idx, const int32_t* qbuf, int n_q, int* out, void* stream);
+/// Returns true iff `sample_tokens_tree` is supported for `(n_tokens, n_vocab)` under the active sampler path.
+bool sample_tokens_tree_supported(int n_tokens, int n_vocab);
 
 // #4590: which tokens the repeat / frequency / presence penalties count.  By default only the current reply: the
 // tokens the answer has written (the window starts at the last prompt token, the one the first decode step feeds in).
