@@ -909,12 +909,32 @@ public:
             err = "[ink-hip] --kv k8v4/k8v8 is not supported on the HIP backend (allocates fp16-sized pages); use --kv fp8 or fp16";
             return false;
         }
+#if defined(_WIN32)
+        // #10676: On Windows ROCm, single-arch HIP builds register their fatbinary across all visible devices on
+        // first HIP init. When device 0 is an integrated Ryzen GPU absent from the fatbinary, selecting a discrete
+        // card via --gpu N (N > 0) without HIP_VISIBLE_DEVICES fails kernel launches with hipErrorInvalidDeviceFunction.
+        // Isolate the requested single GPU before the first HIP call.
+        if (opts.gpus == 1 && opts.gpu_ids.size() <= 1) {
+            const int req_gpu = !opts.gpu_ids.empty() ? opts.gpu_ids[0] : opts.gpu_index;
+            const char* hvd = std::getenv("HIP_VISIBLE_DEVICES");
+            const char* rvd = std::getenv("ROCR_VISIBLE_DEVICES");
+            if (req_gpu > 0 && (!hvd || !*hvd) && (!rvd || !*rvd)) {
+                const std::string ord = std::to_string(req_gpu);
+                if (_putenv_s("HIP_VISIBLE_DEVICES", ord.c_str()) == 0) {
+                    opts_.gpu_index = 0;
+                    if (!opts_.gpu_ids.empty()) opts_.gpu_ids[0] = 0;
+                    std::fprintf(stderr, "[ink-hip] Windows single-GPU --gpu %d: isolating device via HIP_VISIBLE_DEVICES=%d\n",
+                                 req_gpu, req_gpu);
+                }
+            }
+        }
+#endif
         int dev_count = 0;
         if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count < 1) {
             err = "[ink-hip] no HIP devices visible";
             return false;
         }
-        gpu0_id_ = (!opts.gpu_ids.empty()) ? opts.gpu_ids[0] : opts.gpu_index;
+        gpu0_id_ = (!opts_.gpu_ids.empty()) ? opts_.gpu_ids[0] : opts_.gpu_index;
         gpu0_id_ = std::max(0, std::min(gpu0_id_, dev_count - 1));
         gpu1_id_ = -1;
         ep2_active_ = false;
@@ -7208,6 +7228,18 @@ public:
     }
 
     bool selfcheck(std::string& err) override {
+        // When --selfcheck runs without --native, init() has not populated mem_info_ or set the active device yet.
+        if (mem_info_.arch_name[0] == '\0') {
+            int dev_count = 0;
+            if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count < 1) {
+                err = "[ink-hip] no HIP devices visible";
+                return false;
+            }
+            const int dev = std::max(0, std::min(gpu0_id_, dev_count - 1));
+            if (!hip_ok(hipSetDevice(dev), "sc hipSetDevice", err)) return false;
+            gpu0_id_ = dev;
+            mem_info_ = query_device_memory(gpu0_id_);
+        }
         // Verify SF4 GPU GEMV & WMMA parity against exact CPU dequant on active GPU!
         const int M = 8, N = 64, K = 2304;
         std::vector<uint8_t> h_p(static_cast<size_t>(N) * (K / 2));
@@ -7222,12 +7254,17 @@ public:
         if (!upload_raw(dp, h_p.data(), h_p.size(), err) ||
             !upload_raw(ds, h_s.data(), h_s.size(), err) ||
             !upload_raw(dx, h_x.data(), h_x.size() * sizeof(half_t), err) ||
-            !hip_ok(alloc_gpu_buffer(dy, static_cast<size_t>(M) * N * 4, mem_info_.is_uma), "sc dy", err)) {
+            !hip_ok(alloc_gpu_buffer(dy, static_cast<size_t>(M) * N * 4, mem_info_.is_uma), "sc dy", err) ||
+            !hip_ok(hipMemsetAsync(dy.dev_ptr, 0, static_cast<size_t>(M) * N * 4, stream_), "sc memset", err)) {
             rel();
             return false;
         }
         launch_sf4_linear(dp.dev_ptr, ds.dev_ptr, 0.25f, reinterpret_cast<const half_t*>(dx.dev_ptr),
                           reinterpret_cast<float*>(dy.dev_ptr), M, N, K, mem_info_.gen, stream_, false);
+        if (!hip_ok(hipGetLastError(), "sc launch", err)) {
+            rel();
+            return false;
+        }
         std::vector<float> got(static_cast<size_t>(M) * N);
         if (!hip_ok(hipMemcpyAsync(got.data(), dy.dev_ptr, got.size() * 4, hipMemcpyDeviceToHost, stream_), "sc D2H", err) ||
             !hip_ok(hipStreamSynchronize(stream_), "sc sync", err)) {
