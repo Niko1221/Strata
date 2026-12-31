@@ -47,7 +47,6 @@
 #include "ncx_pack.hpp"
 #include "ncx_vision.hpp"
 #include "ncx_vision_cpu.hpp"
-#include "nc_vision_metal.hpp"
 
 namespace iqtab {
 #define GGML_COMMON_IMPL_CPP
@@ -618,55 +617,23 @@ struct Engine {
     std::map<int, id<MTLBuffer>> kc, vc, ikc;
     std::map<int, int> gdp_idx;
     id<MTLBuffer> CONVALL = nil, RECALL = nil, CHIST = nil, RHIST = nil;
-    // #11505 / #12663: macOS Metal Pixtral Vision encoder (native Metal GPU + MPS default, CPU fallback)
+    // #11505: macOS Metal Pixtral Vision encoder (portable CPU path -> shared Metal embedding patch buffer)
+    std::unique_ptr<ncx::Pack> vis_pack;
     std::unique_ptr<ncxv::CpuVision> vis_cpu;
-    std::unique_ptr<ncxv_metal::MetalVision> vis_gpu;
     bool vis_ok = false;
-    bool vis_on_gpu = false;
     id<MTLBuffer> IMG_EMB = nil, IMG_ROWS = nil;
     uint32_t img_patch_cap = 0, img_patch_n = 0;
 
-    bool load_vision(const std::string& path, const std::string& req_mode, std::string& err) {
+    bool load_vision(const std::string& path, std::string& err) {
         vis_ok = false;
-        vis_on_gpu = false;
-        vis_gpu.reset();
-        vis_cpu.reset();
-        std::string mode = req_mode;
-        for (char& c : mode) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-        if (mode.empty()) mode = "auto";
-        if (mode != "auto" && mode != "gpu" && mode != "cpu") {
-            err = "unsupported --vision-mode '" + mode + "' (expected auto, gpu, or cpu)";
-            return false;
-        }
-        ncx::Pack pk;
-        if (!pk.open(path, err)) return false;
-        if (mode != "cpu") {
-            vis_gpu.reset(new ncxv_metal::MetalVision());
-            std::string gerr;
-            if (vis_gpu->load((__bridge void*)dev, pk, gerr)) {
-                vis_ok = true;
-                vis_on_gpu = true;
-                fprintf(stderr, "[metal] vision loaded: %s (Metal GPU %.1f MiB, mode=%s, 0.0 MiB idle scratch)\n",
-                        path.c_str(), double(vis_gpu->weight_bytes()) / 1048576.0, mode.c_str());
-                return true;
-            }
-            vis_gpu.reset();
-            if (mode == "gpu") {
-                err = gerr.empty() ? "Metal GPU vision load failed" : gerr;
-                return false;
-            }
-            fprintf(stderr, "[metal] WARNING: Metal GPU vision init failed (%s); falling back to CPU vision\n",
-                    gerr.c_str());
-        }
+        vis_pack.reset(new ncx::Pack());
+        if (!vis_pack->open(path, err)) { vis_pack.reset(); return false; }
         vis_cpu.reset(new ncxv::CpuVision());
         vis_cpu->round_bf16 = false;  // match ncx default fp32_activations=true precision
-        vis_cpu->cap_70_default = (mode == "auto");
-        if (!vis_cpu->load(pk, err)) { vis_cpu.reset(); return false; }
+        if (!vis_cpu->load(*vis_pack, err)) { vis_cpu.reset(); vis_pack.reset(); return false; }
         vis_ok = true;
-        vis_on_gpu = false;
-        fprintf(stderr, "[metal] vision loaded: %s (CPU %.1f MiB, %d threads, mode=%s)\n",
-                path.c_str(), double(vis_cpu->ram_bytes()) / 1048576.0,
-                vis_cpu->pool ? vis_cpu->pool->size() : 1, mode.c_str());
+        fprintf(stderr, "[metal] vision loaded: %s (CPU %.1f MiB, %d threads)\n",
+                path.c_str(), double(vis_cpu->ram_bytes()) / 1048576.0, vis_cpu->pool ? vis_cpu->pool->size() : 1);
         return true;
     }
 
@@ -5293,7 +5260,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         const bool has_img = !image_paths.empty();
         eng.img_patch_n = 0;
         if (has_img) {
-            if (!eng.vis_ok || (!eng.vis_gpu && !eng.vis_cpu)) {
+            if (!eng.vis_ok || !eng.vis_cpu) {
                 printf("ERR images_not_enabled (start with --vision PACK)\n");
                 fflush(stdout);
                 continue;
@@ -5329,17 +5296,10 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 }
                 std::vector<uint16_t> out_bf16;
                 double ms[4] = {};
-                const bool enc_ok = (eng.vis_on_gpu && eng.vis_gpu)
-                    ? eng.vis_gpu->encode(chw.data(), ih, iw, out_bf16, ms, img_err, cancel_cb)
-                    : eng.vis_cpu->encode(chw.data(), ih, iw, out_bf16, ms, img_err, cancel_cb);
-                if (!enc_ok) {
+                if (!eng.vis_cpu->encode(chw.data(), ih, iw, out_bf16, ms, img_err, cancel_cb)) {
                     if (!img_cancelled) img_failed = true;
                     break;
                 }
-                fprintf(stderr, "[metal] vision encoded %dx%d (%d tokens) on %s in %.1f ms (patch=%.1f layers=%.1f merge=%.1f)\n",
-                        iw, ih, int(out_bf16.size() / 3072u),
-                        (eng.vis_on_gpu && eng.vis_gpu) ? "Metal GPU" : "CPU",
-                        ms[3], ms[0], ms[1], ms[2]);
                 const int n_tok = int(out_bf16.size() / 3072u);
                 total_img_toks += n_tok;
                 all_img_bf16.insert(all_img_bf16.end(), out_bf16.begin(), out_bf16.end());
@@ -6003,7 +5963,7 @@ int main(int argc, char** argv) {
     }
     if (!vision_pack.empty() && !no_vision) {
         std::string verr;
-        if (!eng.load_vision(vision_pack, vision_mode, verr)) {
+        if (!eng.load_vision(vision_pack, verr)) {
             fprintf(stderr, "[metal] WARNING: vision pack failed to load (%s: %s); continuing without vision\n",
                     vision_pack.c_str(), verr.c_str());
         }
