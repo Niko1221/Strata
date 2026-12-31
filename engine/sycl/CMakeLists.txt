@@ -366,7 +366,7 @@ set(_kernel_cu dequant_s2 s2_gemv s_gemv s2_gemv_quads s2_gemv_fast router_top10
     s2_expert_grouped shared_expert gr gdn qsa elementwise bf16_gemv native_mmvq native_bf16 native_gr_norm native_moe
     native_gdn native_gr_postops native_router native_gdn_preprocess native_qsa native_rope native_ple_postops
     native_flash_attn native_qsa_indexer native_qsa_score ple kv_q8 kv_stream kv_q4 fused_gr cvec qsa_decode_attn
-    qsa_prompt_attn fused_gdn dequant_bf16 qsa_select verify_kernels iq_kernels dflash2)
+    qsa_prompt_attn fused_gdn dequant_bf16 qsa_select verify_kernels iq_kernels dflash2 lora)
 if(_strata_is_q4_lite)
   list(APPEND _kernel_cu qwen4_draft_head)
 endif()
@@ -981,6 +981,11 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   target_link_libraries(qsa_prompt_attn_union_parity PRIVATE strata_kernels)
   add_test(NAME qsa_prompt_attn_union_parity COMMAND qsa_prompt_attn_union_parity --selftest)
   set_tests_properties(qsa_prompt_attn_union_parity PROPERTIES SKIP_RETURN_CODE 77)
+  # --lora: the same source the CUDA/HIP engine builds
+  add_executable(lora_parity ${STRATA_ROOT}/src/kernels/lora_parity.cpp)
+  target_link_libraries(lora_parity PRIVATE strata_kernels)
+  add_test(NAME lora_parity COMMAND lora_parity)
+  set_tests_properties(lora_parity PROPERTIES SKIP_RETURN_CODE 77)
   # the hybrid K8V4 KV test (upstream 0.1.27) passes its appends, gathers and attention here and fails only its
   # last step, the same tensor-core prompt kernel. Built, not registered, until that kernel is ported.
   strata_resolve(_src src/kernels/kv_hybrid_parity.cpp)
