@@ -495,7 +495,7 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
       routes: routes.filter(r => r.kind === 'local').map(r => ({ route: r.route, window: r.contextWindow, slots: r.slots })),
       batch: !tools.off.has('files'), skills: !tools.off.has('skills'),
     } }] }] : []),
-    { insert: [plugin('strata-context', { ...(contextOptimizer?.enabled ? { contextOptimizer } : {}), ...(ownServers.length ? { ownServers } : {}), replies })] },
+    { insert: [plugin('strata-context', { ...(contextOptimizer?.enabled ? { contextOptimizer } : {}), ...(ownServers.length ? { ownServers } : {}), ...(tools.toolFile ? { chatMcpTogglesFile: join(dirname(tools.toolFile), 'chat-mcp-toggles.json') } : {}), replies })] },
     ...(workingMemory ? [{ insert: [plugin('strata-working-memory'), plugin('strata-edit-recovery')] }] : []),
     ...(!tools.off.has('questions') ? [{ insert: [plugin('strata-questions', { goalWaitMs: Number(process.env.STRATA_GOAL_QUESTION_MS) || 600_000 })] }] : []),
     ...(subagentRoutes.length ? [{ id: 'subagent-model-selection-settings', config: { enabled: true, allowedModels: routes.flatMap(r => [r.route, ...Object.values(r.shaped ?? {})].map(provider => ({ provider, model: r.modelId }))) } },

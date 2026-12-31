@@ -20,6 +20,7 @@ import { guardGoals, refuseUnknownTools } from '../goal-guards.mjs';
 import { askForNews, countTokens, densityOf, estimateMessage, estimateTools, isContextOverflow, keptThinking, MAX_DENSITY, pressureNow, promptTokensOf, shortenThinking, splitMessages, summaryBudget, usageOfEvent, WINDOW_SLACK, withSummaryLanguage } from '../context-budget.mjs';
 import { HELPER_WORDS } from '../preset.mjs';
 import { manyServerTools, openedTools, SMALL_WINDOW, toolList } from '../small-window.mjs';
+import { filterToolsForSession, readDisabledServersForSession } from '../mcp-chat-toggles.mjs';
 import { olderHalf, PICTURE_LEFT_OUT } from '../../chat-images.mjs';
 import { callName, reasonOf, wholeSigns } from './strata-stream-repair.mjs';
 
@@ -406,6 +407,11 @@ export function apply(ctx, config = {}) {
       try { model = this.modelOf(snapshot, options.provider, options.model); } catch { /* the adapter itself says what is wrong */ }
       const all = next;
       next = viewOf(all, model?.contextWindow);
+      // G-19 (#7935, #8924, #11206): opt-in per-chat MCP server filtering (OFF by default; 0 prompt drift when OFF or empty).
+      if (config.chatMcpTogglesFile && next.tools?.length && options.sessionId) {
+        const disabled = readDisabledServersForSession(config.chatMcpTogglesFile, idOf(options));
+        if (disabled?.size) next = { ...next, tools: filterToolsForSession(next.tools, disabled) };
+      }
       // The tools stand before the messages: a summary with another list makes a local engine read the whole prompt again, and once more after it.
       if (summary && all.tools?.length) next = { ...next, tools: sentTools.get(idOf(options)) ?? next.tools };
       if (options.purpose === undefined && options.sessionId) {

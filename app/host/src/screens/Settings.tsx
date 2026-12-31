@@ -29,6 +29,7 @@ import { HelperLimitSetting } from '../components/HelperLimitSetting';
 import { ChatDefaultsSetting } from '../components/ChatDefaultsSetting';
 import { LANGUAGES } from '../lib/i18n';
 import { setLanguage, setWhileBusy, setHotSwitchModels } from '../lib/store';
+import { savePerChatMcpEnabled, usePerChatMcpEnabled } from '../lib/mcp-chat-toggles';
 import { UserRulesSetting } from '../components/UserRules';
 import { CONTENT_FONT_RANGE, setContentFontSize, setDensity, setReplyWidth, setFocus, setMotion, setShortcuts, setTheme, setTransparency, setUiScale, UI_SCALES, useStore, setSettingsSection } from '../lib/store';
 
@@ -45,6 +46,14 @@ const PANELS = [
 ] as const satisfies readonly {name: string; icon: IconName; sections: readonly string[]}[];
 type Panel = typeof PANELS[number]['name'];
 const panelId = (name: Panel) => name.replaceAll(' ', '-');
+
+function PerChatMcpTogglesSetting() {
+    const on = usePerChatMcpEnabled();
+    const [busy, setBusy] = useState(false);
+    return <button type="button" className="st-toggle" role="switch" aria-checked={on}
+      aria-label={tr('Per-chat MCP tool toggles')} disabled={busy}
+      onClick={() => { setBusy(true); void savePerChatMcpEnabled(!on).finally(() => setBusy(false)); }} />;
+}
 
 function HotSwitchModelsSetting() {
     const serving = useStore(s => s.serving);
@@ -145,6 +154,7 @@ function SettingsView() {
         { section: 'All chats', label: 'Number quotes', hint: 'When one message quotes several passages, each gets a number and says who wrote it, so the assistant can tell them apart. Start a line with [1] or [2] to answer one of them.', aliases: 'quote quoting numbered reference passages', advanced: true, control: <NumberQuotesSetting /> },
         { section: 'All chats', label: 'Hide failed steps', hint: 'A step the assistant tried that did not work, such as a page that would not open, is left out of the conversation. The assistant still sees the error and can try again. A step that was refused, or that needs your answer, is always shown.', aliases: 'tool call failed error row cross red hide steps noise', advanced: true, control: <HideFailedToolsSetting /> },
         { section: 'All chats', label: 'Your rules', hint: 'Rules the assistant follows in every chat, for example "Answer in German" or "Keep answers short". New answers use them right away.', aliases: 'instructions system prompt agents.md custom global always reply language', control: <UserRulesSetting /> },
+        { section: 'All chats', label: 'Per-chat MCP tool toggles', hint: 'Show connected MCP servers, their context token cost, and per-chat ON/OFF switches at the bottom of the Performance sidebar. Off by default.', aliases: 'mcp tool servers per chat toggle token cost context budget performance sidebar', control: <PerChatMcpTogglesSetting /> },
         { section: 'General', label: 'Electricity price', hint: 'Price of one kilowatt-hour. The Monitor then shows what your graphics card has cost since Strata started. Leave it empty to hide the cost.', aliases: 'cost power energy kwh currency money', advanced: true, control: <ElectricityPrice /> },
         { section: 'Chat context', label: 'Summarize older messages', hint: 'How full a chat has to get before the assistant condenses its beginning to make room. Later keeps more of the conversation and leaves less room for one answer; the assistant picks the new number up on its next message.', aliases: 'compact compaction context window threshold summarize tokens history memory', control: <CompactionSetting /> },
         { section: 'Chat context', label: 'Spread prompt cache checkpoints', hint: 'Passes --prompt-cache-spread to local models so saved checkpoints thin out back through long conversations instead of clustering at the end. Uses the same RAM and cuts compaction re-read time on hybrid models. Applies the next time a model loads.', aliases: 'prompt cache spread compaction hybrid gyro prefill checkpoints memory', advanced: true, control: <PromptCacheSpreadSetting /> },

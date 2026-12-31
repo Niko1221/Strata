@@ -40,6 +40,7 @@ import { agentWindowVerdict, agentWindowNote } from './agent/agent-window.mjs';
 import { skipAutoTitle } from './title-policy.mjs';
 import { ASSUMED_API_CONTEXT, chatModeOf, narrower, connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, compactionNumber, compactionThreshold, compactionView, localOutputBudget, MIN_THRESHOLD_RATIO } from './agent/profile.mjs';
 import { createAgentTools } from './agent/tools-settings.mjs';
+import { createChatMcpTogglesStore, summarizeChatMcpServers } from './agent/mcp-chat-toggles.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
 import { createVisualBrowserManager } from './visual-browser.mjs';
@@ -305,6 +306,60 @@ const engineLibrary = createEngineLibrary({ control, native, otherWork: () =>
 const llmProxy = createLlmProxy({ targetOf: key => agent.llmTarget(key), samplingNow: () => samplingFromExpert(store.get().expert), onMarker: marker => agent.noteToolMarker(marker), onBytes: key => agent.noteModelBytes(key), onRefused: (key, text) => native.noteRefusal(agent.llmTarget(key), text) });
 const agentTools = createAgentTools({ read: () => store.get().agentTools, write: value => store.update({ agentTools: value }), dataDir: store.DATA_DIR, browser: () => ({ ...findBrowser(), cli: findPlaywrightMcp(agent.harnessDir()) }), serverFaults: () => agent.toolServerFaults() });
 agentTools.ensureFile();
+const chatMcpToggles = createChatMcpTogglesStore({ filePath: join(store.DATA_DIR, 'agent', 'chat-mcp-toggles.json') });
+chatMcpToggles.setFeatureEnabled(agentTools.view().perChatMcpToggles === true);
+
+function collectChatMcpServers() {
+  const out = [];
+  const seen = new Set();
+  const nativeSnap = native.state();
+  const primary = nativeSnap.instances.find(i => i.id === nativeSnap.defaultId) ?? nativeSnap.instances[0];
+  const engineMcp = primary?.metrics?.mcp;
+  if (engineMcp && Array.isArray(engineMcp.servers)) {
+    for (const s of engineMcp.servers) {
+      if (!s || typeof s !== 'object' || !s.name) continue;
+      const name = String(s.name).trim();
+      const key = name.toLowerCase();
+      if (!name || seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        name,
+        displayName: name,
+        state: String(s.state ?? s.status ?? 'ready').toLowerCase(),
+        transport: s.transport ? String(s.transport) : undefined,
+        tools: Array.isArray(s.tools) ? s.tools : [],
+      });
+    }
+  }
+  const toolsView = agentTools.view();
+  for (const custom of toolsView.custom ?? []) {
+    if (custom.kind !== 'server' || !custom.enabled) continue;
+    const harnessName = `custom-${custom.id.replace(/_/g, '-')}`.slice(0, 32);
+    const key = harnessName.toLowerCase();
+    if (seen.has(key) || seen.has(custom.name.toLowerCase())) continue;
+    seen.add(key);
+    out.push({
+      name: harnessName,
+      displayName: custom.name,
+      state: custom.fault ? 'failed' : 'ready',
+      transport: /^https?:\/\//i.test(custom.address ?? '') ? 'http' : 'stdio',
+      tools: [],
+      toolCount: 0,
+      tokens: 0,
+    });
+  }
+  return { servers: out, defaultContext: Number(primary?.metrics?.engine?.max_context ?? primary?.context ?? 0) || 0 };
+}
+
+function chatMcpToolsView(chatId, requestedContext = 0) {
+  const sessionId = agent.sessionOf?.(chatId);
+  if (sessionId) chatMcpToggles.bindSession(chatId, sessionId);
+  const { servers, defaultContext } = collectChatMcpServers();
+  const disabled = chatMcpToggles.disabledForChat(chatId);
+  const enabled = agentTools.view().perChatMcpToggles === true;
+  const ctx = Number(requestedContext) > 0 ? Number(requestedContext) : defaultContext;
+  return { enabled, ...summarizeChatMcpServers(servers, disabled, ctx) };
+}
 const visionProbe = createVisionProbe();
 /** The loaded model of this id, else the one that is chosen. Throws when there is none. */
 const localModel = id => native.resolveInstance(id ?? native.state().defaultId);
@@ -2849,7 +2904,23 @@ async function api(req, res, path, method, url) {
     return answer(() => agent.cancelQueued({ chatId: String(body.sessionId ?? ''), id: String(body.id ?? '') }), byCode({ 'queue-gone': 409 }));
   }
   if (is('GET', '/api/agent/tools')) return send(agentTools.view());
-  if (is('PUT', '/api/agent/tools')) return answer(async () => { const set = agentTools.update(await readBody(req)); void goals?.tick(); return set; });
+  if (is('PUT', '/api/agent/tools')) return answer(async () => { const set = agentTools.update(await readBody(req)); chatMcpToggles.setFeatureEnabled(set.perChatMcpToggles === true); void goals?.tick(); return set; });
+  const chatMcpRoute = /^\/api\/chat\/([^/]+)\/mcp-tools$/.exec(path);
+  if (chatMcpRoute && method === 'GET') {
+    const chatId = decodeURIComponent(chatMcpRoute[1]);
+    return send(chatMcpToolsView(chatId, Number(url.searchParams.get('context') || 0)));
+  }
+  if (chatMcpRoute && method === 'PUT') {
+    const chatId = decodeURIComponent(chatMcpRoute[1]);
+    return answer(async () => {
+      const b = await readBody(req);
+      const sessionId = agent.sessionOf?.(chatId);
+      if (Array.isArray(b.disabled)) chatMcpToggles.setChatDisabled(chatId, b.disabled, sessionId);
+      else if (typeof b.server === 'string' && typeof b.enabled === 'boolean') chatMcpToggles.toggleServer(chatId, b.server, b.enabled, sessionId);
+      else throw new Error('Specify server and enabled, or disabled list.');
+      return chatMcpToolsView(chatId, Number(b.context || 0));
+    });
+  }
   if (is('POST', '/api/agent/tools/custom')) return answer(async () => agentTools.addCustom(await readBody(req)));
   const customToolRoute = /^\/api\/agent\/tools\/custom\/([A-Za-z0-9_-]+)$/.exec(path);
   if (customToolRoute && method === 'PATCH') return answer(async () => agentTools.editCustom(customToolRoute[1], await readBody(req)));

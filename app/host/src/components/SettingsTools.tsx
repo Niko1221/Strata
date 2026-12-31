@@ -57,6 +57,8 @@ export interface ToolsState {
   blockedFolders?: string[];
   /** #7541 (G-21): folders where the assistant may write/edit files without asking in Ask first mode. */
   trustedFolders?: string[];
+  /** #7935, #8924, #11206 (G-19): opt-in per-chat MCP tool toggles + token cost panel under Performance sidebar. */
+  perChatMcpToggles?: boolean;
   custom: CustomTool[];
 }
 
