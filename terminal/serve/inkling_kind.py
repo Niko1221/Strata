@@ -313,16 +313,43 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = _strip_flag(args, "--vram-experts-gb")
         if "--ram-experts-gb" not in mine_flags:
             args = _strip_flag(args, "--ram-experts-gb")
-    # strata-inkling reads --ram-experts-gb 0 as "no RAM tier, GPU + SSD only", but setup used to write 0.00 for a plan with every
-    # expert on the card: drop that 0 (unless the person set it, or the plan streams from the SSD) so experts that do not fit go to RAM
-    if "--ram-experts-gb" in args and "--ram-experts-gb" not in mine_flags and "--ssd-experts" not in args:
-        at = args.index("--ram-experts-gb")
+    # strata-inkling reads --ram-experts-gb 0 as "no RAM tier, GPU + SSD only", and treats --ssd-experts as "no RAM tier at all"
+    # on both CUDA and HIP (#8852, #12692). Repair setup-written configs that combined --ram-experts-gb > 0 with --ssd-experts
+    # (which forced all non-VRAM experts to stream from SSD even with plenty of RAM), drop setup-written --ram-experts-gb 0.00
+    # without --ssd-experts, and on single-GPU NVIDIA .strata 1-slot non-SSD plans omit setup-written expert limits so the engine
+    # fills VRAM itself and keeps the RTX 50 compact fast path (#6998, #6877, #10868, INK-02). Explicit user_args always win.
+    def _flag_num(items: list[str], flag: str) -> float | None:
+        if flag not in items:
+            return None
+        idx = items.index(flag)
+        if idx + 1 >= len(items):
+            return None
         try:
-            zero = at + 1 < len(args) and float(args[at + 1]) <= 0.0
+            return float(items[idx + 1])
         except ValueError:
-            zero = False
-        if zero:
+            return None
+
+    ram_cap = _flag_num(args, "--ram-experts-gb")
+    if "--ssd-experts" in args and "--ssd-experts" not in mine_flags and ram_cap is not None and ram_cap > 0.05 and "--ram-experts-gb" not in mine_flags:
+        args = _strip_flag(args, "--ssd-experts")
+    if ram_cap is not None and ram_cap <= 0.0 and "--ram-experts-gb" not in mine_flags and "--ssd-experts" not in args:
+        args = _strip_flag(args, "--ram-experts-gb")
+        ram_cap = None
+    eff_par = par if isinstance(par, int) and par >= 1 else 1
+    if "--parallel" in args:
+        p_num = _flag_num(args, "--parallel")
+        if p_num is not None and p_num >= 1:
+            eff_par = int(p_num)
+    model_path = str(model_of(args) or "").lower()
+    is_strata_pack = model_path.endswith(".strata")
+    pure_ssd = "--ssd-experts" in args and (ram_cap is None or ram_cap <= 0.05)
+    if is_cuda and n_gpus < 2 and is_strata_pack and eff_par <= 1 and not pure_ssd:
+        if "--vram-experts-gb" not in mine_flags:
+            args = _strip_flag(args, "--vram-experts-gb")
+        if "--ram-experts-gb" not in mine_flags:
             args = _strip_flag(args, "--ram-experts-gb")
+        if "--ssd-experts" not in mine_flags:
+            args = _strip_flag(args, "--ssd-experts")
     wants_images = "--vision" in args
     want_draft = wants_drafter(cfg)
     need_draft = "--draft" not in args and want_draft

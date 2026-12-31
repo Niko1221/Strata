@@ -355,24 +355,65 @@ class TestInklingDialect(unittest.TestCase):
                 self.assertIn('[strata] config "layer_split" is the first layer of each later GPU', str(stop.exception))
 
     def test_ram_experts_zero_from_a_full_vram_plan_is_dropped(self):
-        # strata-inkling reads --ram-experts-gb 0 as GPU + SSD only: setup's 0.00 for a plan with every expert on the card
-        # must not send the experts a --vram-experts-gb cap or a bigger context pushes off the card to the SSD
+        # INK-02 (#6998/#6877/#8852/#10868): single-GPU CUDA .strata 1-slot omits setup-written expert limits so the engine
+        # fills VRAM dynamically and keeps the RTX 50 compact fast path; broken --ram-experts-gb > 0 + --ssd-experts configs
+        # are repaired on ALL backends (#8852, #12692). Explicit user_args and pure GPU+SSD plans stay untouched.
         base = ["--native", "Inkling-2-Mini-SQ-20.strata", "--max-context", "65536", "--vram-experts-gb", "19.86"]
         got = inkling_kind.engine_args({"arch": "inkling2_loop", "backend": "cuda", "args": base + ["--ram-experts-gb", "0.00"]}, announce=False)
         self.assertNotIn("--ram-experts-gb", got)
-        self.assertEqual(got[got.index("--vram-experts-gb") + 1], "19.86")
+        self.assertNotIn("--vram-experts-gb", got)
 
-        # a RAM tier the plan asked for stays
         got_ram = inkling_kind.engine_args({"arch": "inkling2_loop", "backend": "cuda", "args": base + ["--ram-experts-gb", "4.63"]}, announce=False)
-        self.assertEqual(got_ram[got_ram.index("--ram-experts-gb") + 1], "4.63")
+        self.assertNotIn("--vram-experts-gb", got_ram)
+        self.assertNotIn("--ram-experts-gb", got_ram)
 
-        # GPU + SSD only, chosen by the plan (--ssd-experts) or by the person (user_args), stays
+        # #8852: RTX 3060 setup config with --vram-experts-gb 0.00 --ram-experts-gb 5.86 --ssd-experts drops all three
+        got_8852 = inkling_kind.engine_args(
+            {"arch": "inkling2_loop", "backend": "cuda",
+             "args": ["--native", "Inkling-2-Mini-SQ-10.strata", "--max-context", "32768", "--vram-experts-gb", "0.00", "--ram-experts-gb", "5.86", "--ssd-experts"]},
+            announce=False)
+        self.assertNotIn("--vram-experts-gb", got_8852)
+        self.assertNotIn("--ram-experts-gb", got_8852)
+        self.assertNotIn("--ssd-experts", got_8852)
+
+        # #12692: AMD HIP config with --ram-experts-gb > 0 and --ssd-experts keeps the caps and drops --ssd-experts
+        got_12692 = inkling_kind.engine_args(
+            {"arch": "inkling2_loop", "backend": "hip",
+             "args": ["--native", "Inkling-2-Mini-SQ-15.strata", "--max-context", "65536", "--vram-experts-gb", "9.11", "--ram-experts-gb", "2.33", "--ssd-experts"]},
+            announce=False)
+        self.assertEqual(got_12692[got_12692.index("--vram-experts-gb") + 1], "9.11")
+        self.assertEqual(got_12692[got_12692.index("--ram-experts-gb") + 1], "2.33")
+        self.assertNotIn("--ssd-experts", got_12692)
+
+        # HIP full-VRAM plan with setup --ram-experts-gb 0.00 still drops 0.00 and keeps --vram-experts-gb
+        got_hip_zero = inkling_kind.engine_args({"arch": "inkling2_loop", "backend": "hip", "args": base + ["--ram-experts-gb", "0.00"]}, announce=False)
+        self.assertNotIn("--ram-experts-gb", got_hip_zero)
+        self.assertEqual(got_hip_zero[got_hip_zero.index("--vram-experts-gb") + 1], "19.86")
+
+        # CUDA multi-slot and GGUF keep their setup caps (only single-GPU CUDA .strata 1-slot drops them)
+        got_multi_slot = inkling_kind.engine_args(
+            {"arch": "inkling2_loop", "backend": "cuda", "parallel": 4, "args": base + ["--ram-experts-gb", "4.63"]}, announce=False)
+        self.assertEqual(got_multi_slot[got_multi_slot.index("--vram-experts-gb") + 1], "19.86")
+        self.assertEqual(got_multi_slot[got_multi_slot.index("--ram-experts-gb") + 1], "4.63")
+
+        got_gguf = inkling_kind.engine_args(
+            {"arch": "inkling2_loop", "backend": "cuda",
+             "args": ["--native", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "--max-context", "32768", "--vram-experts-gb", "10.00", "--ram-experts-gb", "5.00"]},
+            announce=False)
+        self.assertEqual(got_gguf[got_gguf.index("--vram-experts-gb") + 1], "10.00")
+        self.assertEqual(got_gguf[got_gguf.index("--ram-experts-gb") + 1], "5.00")
+
+        # GPU + SSD only, chosen by the plan (--ssd-experts with --ram-experts-gb 0) or by the person (user_args), stays
         got_ssd = inkling_kind.engine_args(
             {"arch": "inkling2_loop", "backend": "cuda", "args": base + ["--ram-experts-gb", "0", "--ssd-experts"]}, announce=False)
         self.assertEqual(got_ssd[got_ssd.index("--ram-experts-gb") + 1], "0")
+        self.assertIn("--ssd-experts", got_ssd)
         got_user = inkling_kind.engine_args(
             {"arch": "inkling2_loop", "backend": "cuda", "args": list(base), "user_args": ["--ram-experts-gb", "0"]}, announce=False)
         self.assertEqual(got_user[got_user.index("--ram-experts-gb") + 1], "0")
+        got_user_vram = inkling_kind.engine_args(
+            {"arch": "inkling2_loop", "backend": "cuda", "args": list(base), "user_args": ["--vram-experts-gb", "8.00"]}, announce=False)
+        self.assertEqual(got_user_vram[got_user_vram.index("--vram-experts-gb") + 1], "8.00")
 
     def test_dspark_drafting_off_flag_and_drafting_info_6633(self):
         base = ["--native", "Inkling-2-Mini-SQ-20.strata", "--max-context", "32768"]

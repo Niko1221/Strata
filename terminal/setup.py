@@ -17267,8 +17267,8 @@ def inkling_expert_flags(placed, ram_free_gib=None, backend=None) -> list:
     # out, so experts that do not fit after all (a bigger context, a --vram-experts-gb cap) go to RAM, not the SSD (#6752)
     if placed["ram_gb"] > 0.05 or placed.get("ssd_gb", 0.0) > 0.05:
         ram_slack = 0.0
-        if backend == "hip" and placed["ram_gb"] > 0.05 and placed.get("ssd_gb", 0.0) <= 0.05 and not placed.get("full_vram"):
-            # card + RAM, no SSD tier, no room: give the RAM cap room (see RAM_TIER_SLACK_GIB), never more than the free RAM allows
+        if backend in ("hip", "cuda") and placed["ram_gb"] > 0.05 and placed.get("ssd_gb", 0.0) <= 0.05 and not placed.get("full_vram"):
+            # card + RAM, no SSD tier, no room: give the RAM cap room (see RAM_TIER_SLACK_GIB), never more than the free RAM allows (#7145)
             total_gib = (placed["vram_gb"] + placed["ram_gb"]) / inkling_fit.GIB_TO_GB
             ram_slack = max(RAM_TIER_SLACK_GIB, RAM_TIER_SLACK_FRAC * total_gib)
             if ram_free_gib is not None:
@@ -17712,8 +17712,14 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     if mgpu_flags:
         args += mgpu_flags
     if not unified and len(ink_gpus) < 2:
-        args += inkling_expert_flags(placed, ram_free_gib=plan_extra.get("ram_free_gib"), backend=ink_backend)
-        if placed.get("ssd_gb", 0.0) > 0.05:
+        # #6998 / #6877 / #8852 / #10868 (INK-02): on a single NVIDIA card with a .strata pack and 1 slot,
+        # omit fixed expert caps so the engine fills VRAM dynamically and keeps the RTX 50 compact fast path.
+        # Pure GPU+SSD plans, multi-slot, GGUF, HIP, and SYCL keep planner caps; --ssd-experts is only written
+        # when the RAM share is 0 (#8852, #12692: strata-inkling treats --ssd-experts as "no RAM tier at all").
+        pure_ssd = placed.get("ram_gb", 0.0) <= 0.05 and placed.get("ssd_gb", 0.0) > 0.05
+        if not (ink_backend == "cuda" and not is_gguf and par == 1 and not pure_ssd):
+            args += inkling_expert_flags(placed, ram_free_gib=plan_extra.get("ram_free_gib"), backend=ink_backend)
+        if pure_ssd:
             args += ["--ssd-experts"]
     cfg = {
         "exe": engine_exe(eng),
@@ -17729,6 +17735,8 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             inkling_family.DEFAULT_DRAFTER if drafter_asked in ("dflash2", "dspark") else inkling_family.default_drafting(ink_backend)),    # the choice, not today's missing file
         "parallel": par if par > 1 else inkling_family.DEFAULT_PARALLEL,
     }
+    if not vision:
+        cfg["ui_vision_enabled"] = False
     if use_ink_ls:
         cfg["layer_split"] = "auto"
     if hip:

@@ -1635,14 +1635,21 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg.pop(key, None)
         else:
             cfg[key] = value
-    if is_inkling and prev and "drafting_probe" in prev:
+    if is_inkling:
         from serve.inkling_kind import needs_drafting_probe
         from strata_control import inkling_probe
 
-        # Keep a measurement only if the rebuilt launch would use one.
-        probe = prev["drafting_probe"]
-        if needs_drafting_probe(cfg) and not inkling_probe.is_stale({**cfg, "drafting_probe": probe}):
-            inkling_probe.record(cfg, probe)
+        # Drop any stale or non-auto probe inherited from base, then keep a valid probe from prev.
+        if "drafting_probe" in cfg:
+            raw_d = cfg.get("drafting")
+            choice_d = str(raw_d if raw_d not in (None, "") else "auto").strip().lower()
+            if raw_d is False or choice_d != "auto" or inkling_probe.is_stale(cfg):
+                cfg.pop("drafting_probe", None)
+        if prev and "drafting_probe" in prev and "drafting_probe" not in cfg:
+            # Keep a measurement only if the rebuilt launch would use one.
+            probe = prev["drafting_probe"]
+            if needs_drafting_probe(cfg) and not inkling_probe.is_stale({**cfg, "drafting_probe": probe}):
+                inkling_probe.record(cfg, probe)
     return cfg
 
 
@@ -4297,6 +4304,19 @@ class Runner:
             self.emit("start", "Measuring whether drafting makes this model faster on this computer (two short runs; once for this setup)…", None)
             inkling_probe.probe_run_config(cfg, exe, args, env=child_env(cfg), cwd=cfg.get("cwd"))
             _atomic_mod.write_text(self.config_path, json.dumps(cfg, indent=1))
+            # INK-03 (#7594): also persist the measured probe to the installed model config when it shares
+            # the same placement so `strata serve` and the desktop app reuse the measurement without re-probing.
+            if isinstance(cfg.get("drafting_probe"), dict) and self.s.family and self.s.model:
+                try:
+                    tag = self.catalog.tag_of(self.s.family, self.s.model, getattr(self.s, "custom_id", None))
+                    inst = self.catalog.installed_config(tag)
+                    if inst is not None and inst.is_file() and inst.resolve() != self.config_path.resolve():
+                        icfg = read_config(inst)
+                        if isinstance(icfg, dict) and not inkling_probe.is_stale({**icfg, "drafting_probe": cfg["drafting_probe"]}):
+                            inkling_probe.record(icfg, cfg["drafting_probe"])
+                            _atomic_mod.write_text(inst, json.dumps(icfg, indent=1))
+                except Exception:                            # noqa: BLE001 - best-effort sync to installed config
+                    pass
         except Exception as e:                               # noqa: BLE001 - a measurement is never a reason to stop a launch
             self.emit("start", f"The drafting measurement could not be made ({type(e).__name__}: {e}); drafting stays off.", None, level="warn")
 
