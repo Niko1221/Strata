@@ -644,15 +644,17 @@ Other gfx103x and RDNA2-adjacent cards (community reports):
 
 On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP numbers the RX 6800 as 1).
 
-## RX 7900 XT, Navi 22 cards, RX 6800, RX 6800 XT and RX 6900 XT: the opt-in `STRATA_RDNA23` path
+## RX 7900 XT, Navi 22 cards, RX 6800, RX 6800 XT, RX 6900 XT and RX 6650 XT: the opt-in `STRATA_RDNA23` path
 
 `STRATA_RDNA23=1` turns on a set of speed changes measured on an RX 7900 XT (gfx1100) and an RX 6700 XT (gfx1031) with a Zen 5
 host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies to the RX 7900 XT (gfx1100), to the
-three desktop Navi 22 cards (RX 6700 XT, RX 6750 XT, and RX 6700 on gfx1031), and to the RX 6800, RX 6800 XT and RX 6900 XT
-(gfx1030, [RX 6800 XT](#rx-6800-xt-gfx1030), [RX 6800](#rx-6800-gfx1030)), which take the RX 6700 XT's RDNA2 path: the card must
+three desktop Navi 22 cards (RX 6700 XT, RX 6750 XT, and RX 6700 on gfx1031), to the RX 6800, RX 6800 XT and RX 6900 XT
+(gfx1030, [RX 6800 XT](#rx-6800-xt-gfx1030), [RX 6800](#rx-6800-gfx1030)), and to the RX 6650 XT (gfx1032,
+[RX 6650 XT](#rx-6650-xt-gfx1032)), which take the RX 6700 XT's RDNA2 path: the card must
 name itself "RX 7900 XT", "RX 6700 XT",
-"RX 6750 XT", "RX 6700", "RX 6800", "RX 6800 XT", or "RX 6900 XT" (an XTX or a laptop chip with the same PCI ID is refused;
-the PCI ID counts only when the driver reports no model name). On two RX 6900 XT (gfx1030, 80 CUs / 40 WGPs, 16 GB) with a layer
+"RX 6750 XT", "RX 6700", "RX 6800", "RX 6800 XT", "RX 6900 XT", or "RX 6650 XT" (an XTX or a laptop chip with the same PCI ID is refused;
+the PCI ID counts only when the driver reports no model name — the RX 6650 XT is taken by its name alone, its PCI ID 0x73EF
+is also the RX 6700S and RX 6800S). On two RX 6900 XT (gfx1030, 80 CUs / 40 WGPs, 16 GB) with a layer
 split and a Zen 3 host (AVX2): Qwen4-35B-A3B UD-IQ4_XS prompt read +50% at 32K to +104% at 4K over the default path, decode +1 to +6%
 ([details](bench-results/2026-12-16-rdna23-rx-6900-xt/README.md)). Any other card, NVIDIA included, prints one refusal line and runs
 the default paths. On Qwen4-35B-A3B GGUF builds, the launcher sets `STRATA_RDNA23=1` + `STRATA_RDNA23_EXACT=1` automatically on matched
@@ -730,6 +732,30 @@ model. Four rounds in alternating order, a fresh start for every run, 400 greedy
 With the CPU prompt share on, two starts gave different greedy text on 8 of 8 long prompts. `STRATA_RDNA23_NO_PF_SHARE=1` made two starts
 give the same text on 8 of 8. The path still answers in other words than the default path. All three rows answered 60 of 60 retrieval
 questions (8K and 16K tokens) correctly.
+
+### RX 6650 XT (gfx1032)
+
+The RX 6650 XT (Navi 23: 32 CUs, which HIP reports as 16, and 8 GB) takes the same path, and the engine's lines name an RX 6700 XT
+here too. It is taken by its name alone: its PCI ID (0x73EF) is also the RX 6700S and RX 6800S laptop parts, which stay refused.
+
+Measured on one card, Linux (Arch), ROCm 5.8.0 (rocBLAS 5.8.0.8faffed0f), an i5-10400 (AVX2: the AVX-512 parts stay off),
+31.3 GB RAM; Strata 0.2.45 (`233fe3b3d56`), engine 0.1.97 hip local build, Qwen4-35B-A3B GSQ-RCO IQ3_XXS (native-experts pack),
+`--kv int8 --max-context 262144 --kv-resident 16384 --prefill auto --spec 3 --expert-cache auto`. Same-day A/B, one patched build,
+identical launch args; three runs each on fresh prompts, medians (tok/s), `tools/strata_bench.py` suite:
+
+| Run config `env` (2026-12-30) | Chat decode | Prompt 4K | Prompt 16K | Agent decode |
+| --- | ---: | ---: | ---: | ---: |
+| `STRATA_RDNA23=0`, switch off | 62.2 | 817.9 | 965.6 | 69.8 |
+| `STRATA_RDNA23=1 STRATA_RDNA23_EXACT=1`, switch on | 62.7 | 999.3 | 1,088.9 | 69.1 |
+
+Prompt +22.2% at 4K and +12.8% at 16K over the switch-off row (off = 100%). The same-day A/B
+reproduces on a second quant, Q3_K: +15.0% at 4K and +10.3% at 16K. The prompt gain comes from the
+CPU prompt share the switch arms: this card's VRAM expert cache holds 3,340 experts (3.68 GiB) of
+the ~11.3 GiB expert set, and the share computes the rest of the prompt's expert work on the CPU
+beside the GPU. Decode is inside this card's run-to-run band (±3–5 tok/s). The switch-off row also
+reproduces the previous day's unpatched build within 0.2% on prompts (817.9 vs 819.6 at 4K), so off
+runs as upstream. Greedy text can differ from the switch-off path under the CPU prompt share (as
+measured above for the RX 6800); the text was not compared on this card.
 
 ## RX 7900 XTX: the opt-in `STRATA_XTX_Q4` path
 
