@@ -741,6 +741,7 @@ void PeerExperts::begin_token(int T, float clamp) {
             launch_expert_prep(d_lat1_, T, xs1_, s1_);
             { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
               set_expert_rows(T);
+              if ((size_t)slot < lc1_.size()) set_iq_host_codes(lc1_[(size_t)slot], lc2_[(size_t)slot]);
               launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
               g_probe = pr_; }
             if (sm120_ar_) {
@@ -811,6 +812,12 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
     }
     d_sec0_ = d_sec[0];
     d_sec1_ = d_sec[1];
+    lc1_.assign((size_t)(n_moe_ > 0 ? n_moe_ : 1), 0);
+    lc2_.assign((size_t)(n_moe_ > 0 ? n_moe_ : 1), 0);
+    for (int s = 0; s < n_moe_; ++s) {
+        const size_t g = (size_t)s * (size_t)n_exp_;
+        if (g < total) { lc1_[(size_t)s] = pack.experts[g].c1; lc2_[(size_t)s] = pack.experts[g].c2; }
+    }
     // upload: blocks of ~64 MiB of local bytes per card, read with pread into pinned buffers by 4 threads per card
     struct Blk { int r; size_t first, last; uint64_t lo, hi; };
     std::vector<Blk> blks;
@@ -1003,6 +1010,7 @@ void PeerExperts::dispatch_slice(int slot, int T, const int32_t* d_ids0, const f
     if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
     { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
       set_expert_rows(T);
+      if ((size_t)slot < lc1_.size()) set_iq_host_codes(lc1_[(size_t)slot], lc2_[(size_t)slot]);
       launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
       g_probe = pr_; }
     if (sum) k_peer_sum<<<T, 256, 0, s1_>>>(d_tab1_ + (size_t)slot * n_exp_, xs1_.y, d_ids1_, d_wts1_, 10, d_sum1_);
@@ -1028,6 +1036,7 @@ void PeerExperts::run_local(int slot, int T, const int32_t* d_ids0, const __nv_b
                             ExpertScratch& xs0, cudaStream_t st0) {
     launch_expert_prep(d_lat0, T, xs0, st0);
     set_expert_rows(T);
+    if ((size_t)slot < lc1_.size()) set_iq_host_codes(lc1_[(size_t)slot], lc2_[(size_t)slot]);
     launch_expert_pairs(d_tab0_ + (size_t)slot * n_exp_, d_ids0, nullptr, T * 10, 10, clamp, d_e8p0, xs0, st0);
 }
 

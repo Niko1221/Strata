@@ -1810,6 +1810,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const char* finish = "length";
         auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
         const double tg0 = now_s();
+        if (e.prof) {
+            e.pflush();
+            const int pfn = std::max(1, (int)(o - reused));
+            std::fprintf(stderr, "[prof] serve prefill %d tokens (per token):\n", (int)(o - reused));
+            e.pprint(pfn);
+            e.pacc.clear();
+        }
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
         unsigned long long wide_cycles = 0;

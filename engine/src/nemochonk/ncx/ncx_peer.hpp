@@ -166,6 +166,7 @@ private:
     bool sum_ = false;
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
+    std::vector<uint8_t> lc1_, lc2_;  // per MoE slot expert codes (host copy, selects the sm_75 TC prefill path)
 
     // 50/50 split LM head state on peer GPU (#12512, CUDA-only)
     bool head_on_ = false;

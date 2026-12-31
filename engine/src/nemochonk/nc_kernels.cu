@@ -1935,6 +1935,120 @@ __global__ void k_gdp_recurrence_warp128x8(
     head_state4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
 }
 
+// Expanded Householder-3 warp recurrence for Turing (sm_75): unrolls the 3 Householder steps and
+// computes the 3 pairwise key dot-products once per token (exact same FP32 arithmetic as k_gdp_recurrence_warp128x8).
+__global__ void k_gdp_recurrence_warp128x8_exp(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    const __nv_bfloat16* __restrict__ decay_raw,
+    const __nv_bfloat16* __restrict__ beta_raw,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ ssm_state,
+    __nv_bfloat16* __restrict__ out,
+    int T, int H, int dv, float decay_lower_bound,
+    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer) {
+
+    const int h    = blockIdx.x;
+    const int wid  = threadIdx.x >> 5;
+    ncpdl::trigger();
+    ncpdl::wait();
+    const int lane = threadIdx.x & 31;
+    const int dv0  = blockIdx.y * 8 + wid * 2;
+
+    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (int64_t)h * dv * 128);
+    float4 s0 = head_state4[(int64_t)dv0 * 32 + lane];
+    float4 s1 = head_state4[(int64_t)(dv0 + 1) * 32 + lane];
+
+    const float neg_exp_a = neg_exp_a_prebaked ? A_log[h] : -expf(A_log[h]);
+    const float bias_h    = dt_bias[h];
+    const float q_scale   = rsqrtf(128.0f);
+
+    for (int t = 0; t < T; ++t) {
+        const float d_in = nc_bf16_to_f32_dev(decay_raw[(int64_t)t * H + h]) + bias_h;
+        const float decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
+        const int64_t row_base = (int64_t)t * H + h;
+        const int64_t kh_base  = hh_outer ? ((int64_t)t * 3 * H + h) : (row_base * 3);
+        const int64_t kh_step  = hh_outer ? (int64_t)H : 1;
+
+        uint2  kb[3];
+        float2 vf[3];
+        float  beta_f[3];
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const int64_t kh_idx = kh_base + (int64_t)i * kh_step;
+            kb[i] = reinterpret_cast<const uint2*>(k + kh_idx * 128)[lane];
+            vf[i] = nc_bf162_to_f32x2_dev(*reinterpret_cast<const uint32_t*>(v + kh_idx * dv + dv0));
+            beta_f[i] = d_sigmoid(nc_bf16_to_f32_dev(beta_raw[kh_idx]));
+        }
+        float ksq[3];
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const float2 a = nc_bf162_to_f32x2_dev(kb[i].x);
+            const float2 b = nc_bf162_to_f32x2_dev(kb[i].y);
+            ksq[i] = warp_reduce_sum(a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y);
+        }
+        float4 kh[3];
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const float kinv = rsqrtf(ksq[i] + 1e-6f);
+            const float2 a = nc_bf162_to_f32x2_dev(kb[i].x);
+            const float2 b = nc_bf162_to_f32x2_dev(kb[i].y);
+            kh[i] = make_float4(a.x * kinv, a.y * kinv, b.x * kinv, b.y * kinv);
+        }
+        const float c01 = warp_reduce_sum(kh[0].x * kh[1].x + kh[0].y * kh[1].y + kh[0].z * kh[1].z + kh[0].w * kh[1].w);
+        const float c02 = warp_reduce_sum(kh[0].x * kh[2].x + kh[0].y * kh[2].y + kh[0].z * kh[2].z + kh[0].w * kh[2].w);
+        const float c12 = warp_reduce_sum(kh[1].x * kh[2].x + kh[1].y * kh[2].y + kh[1].z * kh[2].z + kh[1].w * kh[2].w);
+
+        s0.x *= decay_f; s0.y *= decay_f; s0.z *= decay_f; s0.w *= decay_f;
+        s1.x *= decay_f; s1.y *= decay_f; s1.z *= decay_f; s1.w *= decay_f;
+
+        float a0[3], a1[3];
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            a0[i] = warp_reduce_sum(s0.x * kh[i].x + s0.y * kh[i].y + s0.z * kh[i].z + s0.w * kh[i].w);
+            a1[i] = warp_reduce_sum(s1.x * kh[i].x + s1.y * kh[i].y + s1.z * kh[i].z + s1.w * kh[i].w);
+        }
+        const float u00 = (vf[0].x - a0[0]) * beta_f[0];
+        const float u10 = (vf[0].y - a1[0]) * beta_f[0];
+        const float u01 = (vf[1].x - a0[1] - u00 * c01) * beta_f[1];
+        const float u11 = (vf[1].y - a1[1] - u10 * c01) * beta_f[1];
+        const float u02 = (vf[2].x - a0[2] - u00 * c02 - u01 * c12) * beta_f[2];
+        const float u12 = (vf[2].y - a1[2] - u10 * c02 - u11 * c12) * beta_f[2];
+
+        s0.x += u00 * kh[0].x + u01 * kh[1].x + u02 * kh[2].x;
+        s0.y += u00 * kh[0].y + u01 * kh[1].y + u02 * kh[2].y;
+        s0.z += u00 * kh[0].z + u01 * kh[1].z + u02 * kh[2].z;
+        s0.w += u00 * kh[0].w + u01 * kh[1].w + u02 * kh[2].w;
+        s1.x += u10 * kh[0].x + u11 * kh[1].x + u12 * kh[2].x;
+        s1.y += u10 * kh[0].y + u11 * kh[1].y + u12 * kh[2].y;
+        s1.z += u10 * kh[0].z + u11 * kh[1].z + u12 * kh[2].z;
+        s1.w += u10 * kh[0].w + u11 * kh[1].w + u12 * kh[2].w;
+
+        const uint2 qb = reinterpret_cast<const uint2*>(q + row_base * 128)[lane];
+        const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
+        const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
+        const float qsq = warp_reduce_sum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y);
+        const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
+        const float qx = q01.x * qinv, qy = q01.y * qinv, qz = q23.x * qinv, qw = q23.y * qinv;
+
+        const float o0 = warp_reduce_sum(s0.x * qx + s0.y * qy + s0.z * qz + s0.w * qw);
+        const float o1 = warp_reduce_sum(s1.x * qx + s1.y * qy + s1.z * qz + s1.w * qw);
+        if (lane == 0) {
+            *reinterpret_cast<uint32_t*>(out + row_base * dv + dv0) = nc_f32x2_to_bf162_bits(o0, o1);
+        }
+        if (ssm_hist != nullptr) {
+            float4* hist4 = reinterpret_cast<float4*>(ssm_hist + (row_base * dv) * 128);
+            hist4[(int64_t)dv0 * 32 + lane] = s0;
+            hist4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
+        }
+    }
+
+    head_state4[(int64_t)dv0 * 32 + lane] = s0;
+    head_state4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
+}
+
 // Cleanroom 8-token blocked Gram-coupled GDP recurrence (#11642):
 // Exact algebraic identity for B=8 tokens (M=24 Householder-3 steps), sharing normalized k_hat, q_hat,
 // and the 24x24 / 8x24 Gram matrices in shared memory across all 8 dv rows in the block, eliminating
@@ -2151,6 +2265,16 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
         return;
     }
     if (dk == 128 && (dv & 7) == 0 && aligned) {
+#if !defined(STRATA_USE_HIP)
+        static const int gdp_exp_env = std::getenv("NCX_GDP_EXP") ? std::atoi(std::getenv("NCX_GDP_EXP")) : -1;
+        const bool gdp_exp = (gdp_exp_env >= 0) ? (gdp_exp_env != 0) : (current_device_sm() == 75);
+        if (gdp_exp && n_hh == 3) {
+            ncpdl::launch(k_gdp_recurrence_warp128x8_exp, grid, dim3(128), 0, stream,
+                q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv,
+                decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
+            return;
+        }
+#endif
         ncpdl::launch(k_gdp_recurrence_warp128x8, grid, dim3(128), 0, stream,
             q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
             decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);

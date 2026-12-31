@@ -728,6 +728,7 @@ struct Engine {
         if (h_ycpu_m) { (void)cudaFreeHost(h_ycpu_m); h_ycpu_m = nullptr; d_ycpu_m = nullptr; }
         if (h_cpidx_m) { (void)cudaFreeHost(h_cpidx_m); h_cpidx_m = nullptr; d_cpidx_m = nullptr; }
         if (h_emb_raw) { (void)cudaFreeHost(h_emb_raw); h_emb_raw = nullptr; }
+        if (d_gdp_prep) { (void)cudaFree(d_gdp_prep); d_gdp_prep = nullptr; }
         tier.free_pin();
         if (tier.h_stage) { (void)cudaFreeHost(tier.h_stage); tier.h_stage = nullptr; }
     }
@@ -1249,6 +1250,7 @@ struct Engine {
     bf16 *d_gdp_fused = nullptr, *d_gdp_q = nullptr, *d_gdp_k = nullptr, *d_gdp_v = nullptr, *d_gdp_qc = nullptr, *d_gdp_kc = nullptr,
          *d_gdp_vc = nullptr, *d_gdp_gate = nullptr, *d_gdp_decay = nullptr, *d_gdp_beta = nullptr, *d_gdp_o = nullptr, *d_gdp_onorm = nullptr;
     void* d_gdp_wy = nullptr;
+    float* d_gdp_prep = nullptr;  // sm_75 GDP recurrence v2 scratch (Tmax * GDP_HEADS * 520 floats; allocated only on CUDA sm_75)
     // sp-pp-trunk: tokens per WY-prefill call. The call costs ~0.15 ms of mostly launch / latency per 32-token chunk batch, so a 64-token workspace made a
     // 2048-token chunk 32 calls per GDP layer (20% of the 4090 prefill); a bigger workspace (9.3 MB per 32 tokens) cuts the calls. NCX_WY_SUB=<tokens> overrides.
     int wy_sub() const {
@@ -3780,6 +3782,14 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
     (void)used0;
     if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }  // upload staging is not part of the steady footprint
+#if !defined(STRATA_USE_HIP)
+    if (arch.sm == 75 && Tmax > 8 && d_gdp_prep == nullptr) {
+        if (cudaMalloc(&d_gdp_prep, (size_t)Tmax * GDP_HEADS * 520 * sizeof(float)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            d_gdp_prep = nullptr;
+        }
+    }
+#endif
     if (defer_setup_experts) {
         reset();
         return true;
@@ -5836,7 +5846,13 @@ void Engine::setup_experts() {
     promo_pending.assign(n_moe_layers, 0);
     for (size_t sl = 0; sl < n_moe_layers; ++sl) CK(cudaEventCreateWithFlags(&ev_promo[sl], cudaEventDisableTiming));
     slot_promo_gen.assign((size_t)tier.nslots, 0);
-    if (early_on && !peer) {
+#if !defined(STRATA_USE_HIP)
+    static const int peer_early_env = std::getenv("NCX_PEER_EARLY") ? std::atoi(std::getenv("NCX_PEER_EARLY")) : -1;
+    const bool peer_early_alloc = (peer_early_env >= 0) ? (peer_early_env != 0) : (arch.sm == 75);
+#else
+    const bool peer_early_alloc = false;
+#endif
+    if (early_on && (!peer || (peer_early_alloc && !tier.full))) {
         d_tab_all = dalloc<ncx::ExpDesc>(total_experts);
         h_tab_all.assign(total_experts, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         for (size_t sl = 0; sl < n_moe_layers; ++sl) tab_build_layer((int)sl);
@@ -7730,6 +7746,10 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
 #endif
         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
         peer_fill(M_tot);
+        {
+            const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+            ncx::set_iq_host_codes(dm.c1, dm.c2);
+        }
         for (int c = 0; c < S; ++c) {
             const int off = chunks[(size_t)c].off;
             const int Tc = chunks[(size_t)c].len;
@@ -7756,8 +7776,10 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             const int h = grp.half;
             CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
             const ncx::ExpDesc* d_tab_g = d_pp_stg_tabs + (size_t)gi * NEXP;
+            bool stg_repacked_r4 = false;
 #if !defined(STRATA_USE_HIP)
             if (d_pp_r4_stg && d_pp_r4_tabs && S >= 2 && grp.gs.size() <= pp_r4_cap_slots) {
+                stg_repacked_r4 = true;
                 constexpr size_t R4_MAT_B = (size_t)(IDIM * LAT / 256) * 144u;
                 constexpr size_t R4_SLAB_B = 2u * R4_MAT_B;
                 for (size_t j = 0; j < grp.gs.size(); ++j) {
@@ -7776,6 +7798,12 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                 d_tab_g = d_pp_r4_tabs + (size_t)gi * NEXP;
             }
 #endif
+            if (stg_repacked_r4) {
+                ncx::set_iq_host_codes(0, 0);
+            } else {
+                const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+                ncx::set_iq_host_codes(dm.c1, dm.c2);
+            }
             for (int c = 0; c < S; ++c) {
                 const int off = chunks[(size_t)c].off;
                 const int Tc = chunks[(size_t)c].len;
@@ -8175,6 +8203,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     }
 #endif
     ncx::set_expert_rows(T);
+    ncx::set_iq_host_codes(h_tab_meta[(size_t)base_g].c1, h_tab_meta[(size_t)base_g].c2);
     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
 }
 
@@ -8242,7 +8271,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
             }
         }
-        ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+        if (!peer) ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
         pp.active = false;
         return;
     }
@@ -8263,7 +8292,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if (decode_like) {
             tab_flush(l.moe_slot);
         }
-        pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
+#if !defined(STRATA_USE_HIP)
+        static const int peer_early_env = std::getenv("NCX_PEER_EARLY") ? std::atoi(std::getenv("NCX_PEER_EARLY")) : -1;
+        const bool peer_early_sw = (peer_early_env >= 0) ? (peer_early_env != 0) : (arch.sm == 75);
+#else
+        const bool peer_early_sw = false;
+#endif
+        pp.early = early_on && d_tab_all && decode_like && (!peer || peer_early_sw) && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
         if (use_cpu || use_cpu_short) CK(cudaMemcpyAsync(h_lat_ptr(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         ncx::launch_expert_prep(d_latent, T, xs, st);
@@ -8274,6 +8309,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if (hip_kick && phase == 1) (void)cudaStreamQuery(st);
 #endif
         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
+            ncx::set_iq_host_codes(h_tab_meta[(size_t)(l.moe_slot * NEXP)].c1, h_tab_meta[(size_t)(l.moe_slot * NEXP)].c2);
 #if defined(STRATA_USE_HIP)
             if (pack.iq_experts()) {
                 const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
@@ -9050,8 +9086,18 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool x_prequant, bool* wo_pr
     const bool use_wy = (T >= 32) && !rec && !no_wy && acfg.gdp_wy && d_gdp_wy != nullptr;
     if (!use_wy || !nc_gdp_wy_prefill(cb, d_gdp_wy, gdp_wy_bytes, d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, state.ssm,
                                       d_gdp_o, T, gh_l, -1e30f, st, false, false)) {
-        nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, state.ssm, d_gdp_o, T, gh_l, GDP_QK, GDP_V, GDP_HH,
-                          -1e30f, st, rec ? g.ssm_hist : nullptr, false, false);
+#if !defined(STRATA_USE_HIP)
+        static const int rec2_env = std::getenv("NCX_GDP_REC2") ? std::atoi(std::getenv("NCX_GDP_REC2")) : -1;
+        const bool rec2_on = (rec2_env >= 0) ? (rec2_env != 0) : (arch.sm == 75);
+        if (rec2_on && d_gdp_prep != nullptr && T > 8 && T <= Tmax && !rec && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3) {
+            ncx::launch_gdp_rec2_prep(d_gdp_qc, d_gdp_kc, pd, pb, g.A_log, g.dt_bias, d_gdp_prep, T, gh_l, -1e30f, false, st);
+            ncx::launch_gdp_rec2_scan(d_gdp_vc, d_gdp_prep, state.ssm, d_gdp_o, T, gh_l, GDP_V, st);
+        } else
+#endif
+        {
+            nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, state.ssm, d_gdp_o, T, gh_l, GDP_QK, GDP_V, GDP_HH,
+                              -1e30f, st, rec ? g.ssm_hist : nullptr, false, false);
+        }
     }
     pmark("g_rec");
     nc_gdp_o_norm_gated(d_gdp_o, pg, g.o_norm, d_gdp_onorm, T, gh_l, GDP_V, EPS, st);
@@ -9468,6 +9514,20 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
         if (kv_type == NcKvType::Q8_0 && !mqa_wr_q8) return false;
         const int kv_fmt = (kv_type == NcKvType::BF16) ? 0 : (kv_type == NcKvType::Q8_0 ? 1 : (kv_type == NcKvType::Q4_0 ? 2 : -1));
         if (kv_fmt < 0) return false;
+        static const int dense_env = std::getenv("NCX_MQA_DENSE") ? std::atoi(std::getenv("NCX_MQA_DENSE")) : -1;
+        const bool dense_on = (dense_env >= 0) ? (dense_env != 0) : (smv == 75);
+        if (dense_on && kv_fmt == 0 && T > 8 && ah_l == 16 && ATT_HD == 256) {
+            const int mqa_done = ncx::launch_mqa_prefill_dense((void*)cb, query, (const __nv_bfloat16*)eff_kc, (const __nv_bfloat16*)eff_vc,
+                                                               eff_sparse, DSA_TOPK, output, p0, T, ah_l, st);
+            if (mqa_done >= T) return true;
+            if (mqa_done > 0) {
+                const int rem = T - mqa_done;
+                if (rem <= 8) return false;
+                return ncx::launch_mqa_prefill_whole_row(query + (size_t)mqa_done * ah_l * ATT_HD, eff_kc, eff_vc,
+                                                         eff_sparse ? eff_sparse + (size_t)mqa_done * DSA_TOPK : nullptr,
+                                                         DSA_TOPK, output + (size_t)mqa_done * ah_l * ATT_HD, p0 + mqa_done, rem, ah_l, smv, kv_fmt, st);
+            }
+        }
         return ncx::launch_mqa_prefill_whole_row(query, eff_kc, eff_vc, eff_sparse, DSA_TOPK, output, p0, T, ah_l, smv, kv_fmt, st);
 #endif
     }())) {
@@ -9637,6 +9697,16 @@ void Engine::forward(const int* ids, int T) {
                                   ((double)tier.nhot_active / (double)pack.experts.size() >= 0.98);
         const bool spec_active = spec_env_set ? spec_on : near_res_p16;
         const bool spec_tail = spec_active && ov && !tier.full && !direct_pin_ok && !sm120_overlap_ok && early_on && d_tab_all && taps_dir.empty();
+#if !defined(STRATA_USE_HIP)
+        static const int peer_early_env = std::getenv("NCX_PEER_EARLY") ? std::atoi(std::getenv("NCX_PEER_EARLY")) : -1;
+        const bool peer_early_sw = (peer_early_env >= 0) ? (peer_early_env != 0) : (arch.sm == 75);
+        static const int peer_split_env = std::getenv("NCX_PEER_EARLY_SPLIT") ? std::atoi(std::getenv("NCX_PEER_EARLY_SPLIT")) : -1;
+        const bool peer_early_split = peer_early_sw && ((peer_split_env >= 0) ? (peer_split_env != 0) : (arch.sm == 75));
+        const bool peer_pf_split = (arch.sm == 75);
+#else
+        const bool peer_early_split = false;
+        const bool peer_pf_split = false;
+#endif
         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
         // sp-trunk: L2 warm-up of the next layer's weights on a side stream (decode only), joined at the end of this layer
         const bool pfw = use_pf && T == 1 && !prof && !sub_cb && !peer;
@@ -9777,7 +9847,10 @@ void Engine::forward(const int* ids, int T) {
                 }
 #endif
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_topk_wts, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
-                if (!tier.full) run_moe_pool(l, T);
+                if (!tier.full) {
+                    if ((T > 8 && peer_pf_split) || (T <= 8 && peer_early_split)) run_moe_pool(l, T, 1);
+                    else run_moe_pool(l, T);
+                }
                 else {
 #if defined(STRATA_USE_HIP)
                     if (pack.iq_experts()) {
@@ -9823,6 +9896,12 @@ void Engine::forward(const int* ids, int T) {
                         layer_zs, d_topk_ids, d_topk_wts, d_latent, T, d_zroute, st);
                 }
                 if (!ran_sm120) {
+                    if (!r4_extra_active && pack.iq_experts()) {
+                        const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+                        ncx::set_iq_host_codes(dm.c1, dm.c2);
+                    } else {
+                        ncx::set_iq_host_codes(0, 0);
+                    }
                     if (record_hist && T > 8) {
                         // E9: wide verify chunks non-v3 routed experts in <= 8-token slices for 0-ULP parity with T = 1.
                         for (int t0 = 0; t0 < T; t0 += 8) {
@@ -9909,6 +9988,15 @@ void Engine::forward(const int* ids, int T) {
             if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
             else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
             hts(3);
+            if (peer && !tier.full && T > 8 && peer_pf_split && !defer_pool) {
+                run_moe_pool(l, T, 3);
+                pmark("moe_experts");
+            }
+            if (peer && !tier.full && T <= 8 && peer_early_split && !defer_pool) {
+                run_moe_pool(l, T, 3);
+                run_moe_pool(l, T, 2);
+                pmark("moe_experts");
+            }
             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
                 hts(4);
@@ -9963,6 +10051,7 @@ void Engine::forward(const int* ids, int T) {
             if (l.down_q.is_iq()) qlin(l.down_q, d_shortcut, T, d_latent);
             else bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (tier.full) {
+                { const ncx::Expert& tc = pack.experts[(size_t)l.moe_slot * NEXP]; ncx::set_iq_host_codes(tc.c1, tc.c2); }
                 if (record_hist && T > 8) {
                     for (int t0 = 0; t0 < T; t0 += 8) {
                         const int tb = std::min(8, T - t0);
