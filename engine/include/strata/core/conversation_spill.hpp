@@ -144,11 +144,7 @@ public:
         if (kind) *kind = SessionError::none;
         if (!image.stage_images.empty() || !id.stage_arch.empty() || id.layout_family)
             return Base::put(image, id, error, serial_out, write_opts);
-        const uint64_t need = (uint64_t) image.bytes() + kFileTables;
-        return put_native(image, session_file_size(image), need, [&](const std::string& path, size_t& written, std::string& e,
-                                         const SessionWriteOptions& o, SessionStatus* st) {
-            return session_file_write(path, image, id, written, e, o, st);
-        }, id, error, serial_out, write_opts, kind, keep);
+        return put_native(image, nullptr, id, error, serial_out, write_opts, kind, keep);
     }
 
     /// Q4-73 (#8357 / #12412 / #9521): stream an entry directly from VRAM / pinned KV pool (`kv`) without making
@@ -158,16 +154,11 @@ public:
                      SessionError* kind = nullptr, uint64_t keep = 0) {
         if (kind) *kind = SessionError::none;
         if (!meta.kv.empty()) { error = "put_sources: the K/V comes from the sources, not from meta"; return false; }
-        uint64_t need = (uint64_t) meta.bytes() + kFileTables;
-        for (const auto& s : kv)
-            for (const size_t n : s.sizes) {
-                if (need > UINT64_MAX - 64 || n > UINT64_MAX - 64 - need) { error = "size overflow"; return false; }
-                need += (uint64_t) n + 64;
-            }
-        return put_native(meta, session_file_size(meta, kv), need, [&](const std::string& path, size_t& written, std::string& e,
-                                        const SessionWriteOptions& o, SessionStatus* st) {
-            return session_file_write(path, meta, kv, id, written, e, o, st);
-        }, id, error, serial_out, write_opts, kind, keep);
+        if (!id.stage_arch.empty() || !meta.stage_images.empty()) {
+            error = "put_sources: expected a single stage";
+            return false;
+        }
+        return put_native(meta, &kv, id, error, serial_out, write_opts, kind, keep);
     }
 
     /// Protect entry `serial` from eviction / supersession while a restore is making room to read it back (0 clears).
@@ -190,18 +181,40 @@ private:
     };
     static uint64_t charge(const Entry& e) { return e.bytes + e.index_bytes; }
 
-    template<class WriteFn>
-    bool put_native(const SavedConversation& image, uint64_t payload, uint64_t estimate, WriteFn write,
+    bool put_native(const SavedConversation& image, const std::vector<SessionKvSource>* kv,
                     const SessionFileIdentity& id, std::string& error, uint64_t* serial_out,
                     const SessionWriteOptions& opts, SessionError* kind, uint64_t keep) {
+        const auto payload = [&] { return kv ? session_file_size(image, *kv) : session_file_size(image); };
+        uint64_t estimate = image.bytes();
+        if (estimate > UINT64_MAX - kFileTables) { error = "size overflow"; return false; }
+        estimate += kFileTables;
+        if (kv) for (const auto& layer : *kv)
+            for (const size_t n : layer.sizes) {
+                if (estimate > UINT64_MAX - 64 || n > UINT64_MAX - 64 - estimate) { error = "size overflow"; return false; }
+                estimate += (uint64_t) n + 64;
+            }
         Pending pending{*this};
         SessionWriteOptions o = opts;
         o.new_entry = true;
-        auto reserve = [&](const Entry& e, uint64_t& need) {
+        auto reserve = [&](Entry& e, uint64_t& need) {
             need = std::max(need, estimate);
             std::vector<char> go;
             uint64_t beside = 0;
             if (!plan_locked(states(image), need, go, error, opts, kind, keep, &beside)) return false;
+            // The native preflight can finish with a larger image than it
+            // started with. Revise the reservation before dropping a victim.
+            const auto actual = payload();
+            if (actual != e.bytes) {
+                if (actual > budget_.cap - e.index_bytes || !ConversationStateProvider::matches(image, e)) {
+                    error = "snapshot changed during admission";
+                    return false;
+                }
+                e.bytes = actual;
+                if (charge(e) > need) {
+                    need = charge(e);
+                    if (!plan_locked(states(image), need, go, error, opts, kind, keep, &beside)) return false;
+                }
+            }
             if (!available_locked(e, &error)) return false;
             if (o.min_free_bytes) {
                 if (o.min_free_bytes > UINT64_MAX - beside) { error = "size overflow"; return false; }
@@ -220,10 +233,11 @@ private:
             budget_.reserved += need;
             return true;
         };
-        return put_with(image, id, error, serial_out, payload, reserve,
-                        [&](const std::string& path, size_t& written, SessionStatus& status) {
-                            return write(path, written, error, o, &status);
-                        }, keep, kind);
+        auto write = [&](const std::string& path, size_t& written, SessionStatus& status) {
+            if (kv) return session_file_write(path, image, *kv, id, written, error, o, &status);
+            return session_file_write(path, image, id, written, error, o, &status);
+        };
+        return put_with(image, id, error, serial_out, payload(), reserve, write, keep, kind);
     }
 
     size_t lru_locked(const std::vector<char>& go = {}, uint64_t keep = 0) const {

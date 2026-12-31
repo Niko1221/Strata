@@ -538,7 +538,7 @@ protected:
         try {
             const auto path = snapshot_utf8(f);
             ok = write(path, written, status);
-            if (ok && written != payload) {
+            if (ok && written != e.bytes) {
                 ok = false;
                 error = "provider size differs from reservation";
             }

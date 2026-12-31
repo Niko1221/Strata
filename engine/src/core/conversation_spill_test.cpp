@@ -672,6 +672,46 @@ int main() {
             check(reader.bytes() == 0 && writer.take_serial(writer.entry(0).serial, A, {}, other, e),
                   "peer: cancelling a lease after clear preserves the owner's payload");
         }
+        {   // Exact reservations can admit a second writer beside a read lease.
+            Store s;
+            check(s.open(proot / "in-flight", hard_cap, e, nullptr, &A) &&
+                  s.put(img({1, 2, 3, 4}, 7), A, e) && s.put(img({20, 21}, 8), A, e) &&
+                  s.put(img({30, 31}, 9), A, e), "in-flight: fill the hard cap");
+            const auto old = s.best(std::vector<int32_t>{1, 2, 3, 4, 0}, {}, true);
+            const fs::path oldf = s.find(old.serial)->file;
+            // When room exists (below cap) or an entry is pinned, failed writes never drop it and return their reservation.
+            SessionWriteOptions opt;
+            opt.fault = [](const char* step) { return std::string(step) == "write" ? ENOSPC : 0; };
+            {
+                Store::ReadLease pin_old({0, 1, 1});
+                SavedConversation tmp_back;
+                check(s.take_serial(old.serial, A, {}, tmp_back, e, &pin_old), "pin old entry before fault checks");
+                check(!s.put(img({1, 2, 3, 4, 5}, 6), A, e, nullptr, opt), "ENOSPC refuses replacement");
+                check(fs::exists(oldf) && s.find(old.serial).has_value() && s.budget().reserved == 0,
+                      "failed replacement preserves pinned original and returns reservation");
+                bool interleaved = false;
+                opt.fault = [&](const char* step) {
+                    if (std::string(step) != "write" || interleaved) return 0;
+                    interleaved = true;
+                    const auto held = s.budget();
+                    std::string other_error;
+                    check(held.reserved > 0 && held.used + held.reserved <= held.cap, "pending write counts against hard cap");
+                    check(s.put(img({91, 92}, 7), A, other_error) && s.budget().used + s.budget().reserved <= s.budget().cap,
+                          "concurrent writer respects outstanding reservation and hard cap");
+                    return ENOSPC;
+                };
+                check(!s.put(img({80, 81}, 8), A, e, nullptr, opt) && interleaved &&
+                      s.budget().reserved == 0 && !s.budget().over() && s.find(old.serial).has_value(),
+                      "failed write returns reservation beside concurrent commit");
+                opt = {};
+                opt.min_free_bytes = UINT64_MAX;
+                check(!s.put(img({1, 2, 3, 4, 5}, 6), A, e, nullptr, opt) && fs::exists(oldf) &&
+                      s.find(old.serial) && !s.budget().reserved, "free-space floor preserves pinned entry");
+                check(pin_old.commit({0, 1, 1}), "commit refreshes pinned entry LRU");
+            }
+            check(s.put(img({20, 21}, 9), A, e) && s.put(img({30, 31}, 4), A, e), "re-seed unrelated entries");
+            check(s.find(old.serial).has_value() && s.size() == 3, "old entry still present");
+        }
         {   // run 0: another model leaves an entry
             ConversationSpill s;
             check(s.open(proot, cap, e, &cleaned, &B, &adopted) && s.persistent() && adopted == 0, "persist: a first run on a new root");
@@ -721,38 +761,6 @@ int main() {
             // supersede: the same conversation grown replaces its prefix; an entry that is no prefix is never removed for it
             const auto old = s.best(std::vector<int32_t>{1, 2, 3, 4, 0}, {}, true);
             const fs::path oldf = s.find(old.serial)->file;
-            // When room exists (below cap) or an entry is pinned, failed writes never drop it and return their reservation.
-            SessionWriteOptions opt;
-            opt.fault = [](const char* step) { return std::string(step) == "write" ? ENOSPC : 0; };
-            {
-                ConversationSpill::ReadLease pin_old({0, 1, 1});
-                SavedConversation tmp_back;
-                check(s.take_serial(old.serial, A, {}, tmp_back, e, &pin_old), "pin old entry before fault checks");
-                check(!s.put(img({1, 2, 3, 4, 5}, 6), A, e, nullptr, opt), "ENOSPC refuses replacement");
-                check(fs::exists(oldf) && s.find(old.serial).has_value() && s.budget().reserved == 0,
-                      "failed replacement preserves pinned original and returns reservation");
-                bool interleaved = false;
-                opt.fault = [&](const char* step) {
-                    if (std::string(step) != "write" || interleaved) return 0;
-                    interleaved = true;
-                    const auto held = s.budget();
-                    std::string other_error;
-                    check(held.reserved > 0 && held.used + held.reserved <= held.cap, "pending write counts against hard cap");
-                    check(s.put(img({91, 92}, 7), A, other_error) && s.budget().used + s.budget().reserved <= s.budget().cap,
-                          "concurrent writer respects outstanding reservation and hard cap");
-                    return ENOSPC;
-                };
-                check(!s.put(img({80, 81}, 8), A, e, nullptr, opt) && interleaved &&
-                      s.budget().reserved == 0 && !s.budget().over() && s.find(old.serial).has_value(),
-                      "failed write returns reservation beside concurrent commit");
-                opt = {};
-                opt.min_free_bytes = UINT64_MAX;
-                check(!s.put(img({1, 2, 3, 4, 5}, 6), A, e, nullptr, opt) && fs::exists(oldf) &&
-                      s.find(old.serial) && !s.budget().reserved, "free-space floor preserves pinned entry");
-                check(pin_old.commit({0, 1, 1}), "commit refreshes pinned entry LRU");
-            }
-            check(s.put(img({20, 21}, 9), A, e) && s.put(img({30, 31}, 4), A, e), "re-seed unrelated entries");
-            check(s.find(old.serial).has_value() && s.size() == 3, "old entry still present");
             check(s.put(img({1, 2, 3, 4, 5, 6}, 6), A, e) && s.size() == 3 && !fs::exists(oldf) && !s.find(old.serial), "supersede: P+Q replaces P");
             check(s.best(std::vector<int32_t>{20, 21, 0}, {}, true).tokens == 2 && s.best(std::vector<int32_t>{30, 31, 0}, {}, true).tokens == 2,
                   "supersede: entries that are no prefix stay");
@@ -1410,6 +1418,36 @@ int main() {
             grow.min_free_bytes = 1;
             grow.free_space = [&](const std::string&, uint64_t& out) { grows.live.gdn.resize(3 * MiB); out = avail; return true; };
             check(t.put(grows, id, e, nullptr, grow, nullptr, live_sn) && t.size() == 2 && t.holds(live_sn) && !t.budget().over(), "trim: the kept entry stays");
+        }
+        {
+            // The single-stage estimate includes 1 MiB of tables per write.
+            // Two estimates plus a borrowed file exceed 5 MiB even after eviction.
+            ConversationSpill t;
+            uint64_t serial = 0;
+            check(t.open(groot / "reserve", 5 * MiB, e, nullptr, &id) && t.put(img(300), id, e, &serial),
+                  "native reserve: seed");
+            ConversationSpill::ReadLease lease({0, 1, 1});
+            SavedConversation back;
+            check(t.take_serial(serial, id, {}, back, e, &lease), "native reserve: borrow");
+            SessionWriteOptions outer;
+            bool nested = false;
+            outer.fault = [&](const char* step) {
+                if (nested || std::string(step) != "write") return 0;
+                nested = true;
+                std::string why;
+                const auto before = t.budget();
+                check(!t.put(img(302), id, why) && t.find(serial) && t.budget().reserved == before.reserved &&
+                      !t.budget().over(), "native reserve: reject the second estimate and retain the lease");
+                return ENOSPC;
+            };
+            check(!t.put(img(301), id, e, nullptr, outer) && nested && !t.budget().reserved &&
+                  t.size() == 1 && lease.commit({0, 1, 1}), "native reserve: release only the failed writer");
+            auto grows = img(303);
+            SessionWriteOptions grow;
+            grow.min_free_bytes = 1;
+            grow.free_space = [&](const std::string&, uint64_t& out) { grows.live.gdn.resize(6 * MiB); out = avail; return true; };
+            check(!t.put(grows, id, e, nullptr, grow) && t.holds(serial) && t.size() == 1 && !t.budget().reserved,
+                  "native reserve: oversized growth preserves the existing file");
         }
         g.clear();
         check(!g.skip(key(parked[6])), "idle: clear() forgets everything");
