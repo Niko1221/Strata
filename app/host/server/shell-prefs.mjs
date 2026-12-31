@@ -134,7 +134,11 @@ export function createShellNotifier({ env = process.env, fetcher = fetch } = {})
       const response = await fetcher(`${base}/shell/autostart?enabled=${flag}`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000) });
       let reply = null;
       try { reply = await response.json(); } catch { /* no body */ }
-      return { updated: response.ok && reply?.updated === true, enabled: enabled === true };
+      return {
+        updated: response.ok && reply?.updated === true,
+        enabled: enabled === true,
+        ...(typeof reply?.error === 'string' && reply.error ? { error: reply.error } : {}),
+      };
     },
   };
 }

@@ -179,21 +179,35 @@ const resolveWorkspaceId = ws => {
 };
 onFileNotice(notice => { hub.send('file-notice', notice); return hub.size > 0; });   // no page is open yet: the first one asks (/api/file-notices)
 const server = http.createServer();
+let listenRetries = 0;
+const MAX_LISTEN_RETRIES = 8;
 server.on('error', error => {
   if (server.listening) { console.error(`[strata] ${error.message}`); return; }
-  console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
   if (error?.code === 'EADDRINUSE') {
     // A host that an earlier session left behind answers on this port: leave it running and exit with 0, then the shell attaches to it (desktop start_host).
+    // If no Strata host answers, retry listen briefly to ride out transient OS socket/probe races (#12475).
     void appHostAnswers(PORT, HOST).then(answers => {
       if (answers === 'own-window' && guard.strict) {   // its window has another secret, so a second window could change nothing
         console.error(`[strata] Strata is still running from before on port ${PORT}. Wait until it has stopped, or end it, then start Strata again.`);
         process.exit(1);
       }
-      if (answers) console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
-      process.exit(answers ? 0 : 1);
+      if (answers) {
+        console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
+        process.exit(0);
+      }
+      if (listenRetries < MAX_LISTEN_RETRIES) {
+        listenRetries += 1;
+        const delayMs = 20 + Math.floor(Math.random() * 40) + listenRetries * 20;
+        console.warn(`[strata] Port ${PORT} transiently busy (attempt ${listenRetries}/${MAX_LISTEN_RETRIES}); retrying in ${delayMs}ms.`);
+        setTimeout(() => { if (!server.listening) server.listen(PORT, HOST); }, delayMs);
+        return;
+      }
+      console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
+      process.exit(1);
     });
     return;
   }
+  console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
   process.exit(1);
 });
 const startup = libraryStartup(server, { port: PORT, host: HOST, packaged: process.env.STRATA_PACKAGED === '1' });
@@ -2866,8 +2880,33 @@ async function api(req, res, path, method, url) {
   }
   if (path === '/api/shell/prefs' && method === 'POST') {
     const b = await readBody(req);
-    try { writeShellPrefs(b); } catch (e) { return error(res, 400, e.message); }
-    if ('autoStart' in (b ?? {}) && shellNotifier) void shellNotifier.setAutoStart(b.autoStart === true).catch(() => {});
+    const wantsAutoStart = Boolean(b && typeof b === 'object' && 'autoStart' in b);
+    const prevPrefs = wantsAutoStart ? readShellPrefs() : null;
+    if (wantsAutoStart) {
+      // Route login autostart through the active shell bridge (including dynamically registered Linux AppImage window bridge)
+      // and verify registration succeeded before persisting autoStart in shell-prefs.json (#12754).
+      const want = b.autoStart === true;
+      if (appUi.mode === 'window') {
+        let reg;
+        try { reg = await appUi.setAutoStart(want); }
+        catch (e) { return error(res, 500, e?.message || 'Could not update the login startup setting.'); }
+        if (reg?.available === false && shellNotifier) {
+          try { reg = await shellNotifier.setAutoStart(want); }
+          catch (e) { return error(res, 500, e?.message || 'Could not update the login startup setting.'); }
+        }
+        if (reg?.available === false) return error(res, 503, 'The desktop shell bridge is not ready yet. Try again in a moment.');
+        if (reg && reg.updated === false) return error(res, 500, reg.error || 'Could not update the login startup setting.');
+      } else if (shellNotifier) {
+        try {
+          const reg = await shellNotifier.setAutoStart(want);
+          if (reg && reg.updated === false) return error(res, 500, reg.error || 'Could not update the login startup setting.');
+        } catch (e) { return error(res, 500, e?.message || 'Could not update the login startup setting.'); }
+      }
+    }
+    try { writeShellPrefs(b); } catch (e) {
+      if (wantsAutoStart && prevPrefs && appUi.mode === 'window') void appUi.setAutoStart(prevPrefs.autoStart === true).catch(() => {});
+      return error(res, 400, e.message);
+    }
     return json(res, 200, await shellState());
   }
   if (is('POST', '/api/shell/notify')) {

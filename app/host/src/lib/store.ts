@@ -2282,6 +2282,8 @@ export function ensureFullChat(id: string): Promise<Session | null> {
     if (!got || got.rev < sessionWriter.rev(id) || got.rev < (outstanding.get(id)?.rev ?? 0) || sessionWriter.deleting(id)) throw new Error('Chat unavailable');
     const full = inMode(fixSession(got.session));
     sessionWriter.adopt(full, got.rev, got.session);
+    recentBodies.delete(id);
+    recentBodies.add(id);
     set({ sessions: state.sessions.map(s => s.id === id ? full : s),
       historyFailures: state.historyFailures.filter(key => key !== id) });
     void askCardEnds(id);
@@ -2306,28 +2308,48 @@ function loadBeforeEdit(id: string, edit: () => void) {
   return true;
 }
 
+/** Approximate in-memory footprint of a loaded chat, including reasoning and tool payloads (ALL-07). */
+export function estimateSessionChars(s: Session): number {
+  let total = 0;
+  for (const m of s.messages) {
+    total += m.content?.length ?? 0;
+    if (m.reasoning) total += m.reasoning.length;
+    if (m.tools?.length) {
+      for (const tool of m.tools) {
+        total += (tool.result?.length ?? 0) + (tool.preview?.length ?? 0) + (tool.effect?.length ?? 0) + (tool.target?.length ?? 0) + (tool.ask?.detail?.length ?? 0);
+      }
+    }
+  }
+  return total;
+}
+
 function trimOpenedChats(active: string) {
-  if (!chatTransport.incremental?.()) return;
+  const incremental = !!chatTransport.incremental?.();
   recentBodies.delete(active);
   recentBodies.add(active);
   const rows = new Map(state.sessions.map(s => [s.id, s]));
+  const order = [...recentBodies].reverse();
+  const seen = new Set(order);
+  for (const s of state.sessions) if (!s.summary && !seen.has(s.id)) order.push(s.id);
   let left = 16_000_000, slots = 6, changed = false;
-  for (const id of [...recentBodies].reverse()) {
+  for (const id of order) {
     const s = rows.get(id);
     if (!s || s.summary) { recentBodies.delete(id); continue; }
     if (id === active || busyChat(id) || !sessionWriter.rev(id) || sessionWriter.dirty(s)
       || !sessionWriter.canEvict(id) || state.chatVersions.includes(id) || state.parked[id]?.length || s.messages.at(-1)?.interrupted) continue;
-    left -= s.messages.reduce((n, m) => n + m.content.length, 0);
-    if (left > 0 && slots-- > 0) continue;
+    left -= estimateSessionChars(s);
+    if (left > 0 && (!incremental || slots-- > 0)) continue;
     const { messages, ...meta } = s;
     const answer = [...messages].reverse().find(m => m.role === 'assistant' && !m.local);
+    const rev = sessionWriter.rev(id);
     const row: Session = { ...meta, messages: [], unloaded: true, summary: {
+      revision: rev,
       messageCount: messages.length, photoIds: messages.flatMap(m => m.photos?.map(p => p.id) ?? []),
       preview: answer?.content.slice(0, 180) ?? '', needsRecovery: false, latestFinishedAt: latestFinishedAt(messages),
       boardMessages: answer ? [{ id: answer.id, role: answer.role, content: answer.content.slice(0, 280),
         at: answer.at, error: answer.error, stopped: answer.stopped, goalEnd: answer.goalEnd, appLines: answer.appLines }] : [],
     } };
-    sessionWriter.adopt(row, sessionWriter.rev(id));
+    sessionWriter.adopt(row, rev);
     recentBodies.delete(id);
     rows.set(id, row);
     changed = true;
