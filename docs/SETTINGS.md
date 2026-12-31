@@ -375,8 +375,10 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_HY4_FLASH_PREFILL_PREWARM` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_PREFILL_SUPER_MOE` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_PRE_READY_EXPERT_WARM` | number | NVIDIA and AMD | - |
+| `STRATA_HY4_FLASH_RAM_FLOOR_GIB` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_REMOTE_PEER` | on / off | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_REMOTE_PEER_MAX_RTT_MS` | number | NVIDIA and AMD | - |
+| `STRATA_HY4_FLASH_S4_SKIP` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_SELECTIVE_DENSE_PP` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_SESSION_DEBOUNCE_MS` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_SESSION_DIR` | on / off | NVIDIA and AMD, Intel Arc, Mac | - |
@@ -404,8 +406,10 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_HY4_FLASH_SORT_SAMPLE` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_SSD_DIRECT` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_SSD_GBPS` | number | NVIDIA and AMD | - |
+| `STRATA_HY4_FLASH_SSD_GROW_FLOOR_GIB` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_SSD_MIRROR` | on / off | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_SSD_RAM_GIB` | number | NVIDIA and AMD | - |
+| `STRATA_HY4_FLASH_SSD_SHRINK_GIB` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_SSD_STORE` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_SSD_THREADS` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_SSD_UNMAP` | number | NVIDIA and AMD | - |

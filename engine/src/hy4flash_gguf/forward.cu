@@ -2160,9 +2160,13 @@ struct ExpertSlices {
 
         SsdExpertStore::Config cfg{};
         cfg.budget_bytes = ram_budget_bytes;
+        bool explicit_budget = false;
         if (const char* v = std::getenv("STRATA_HY4_FLASH_SSD_RAM_GIB")) {
             const double gib = std::atof(v);
-            if (gib > 0.25) cfg.budget_bytes = (std::size_t)(gib * double(1ull << 30));
+            if (gib > 0.25) {
+                cfg.budget_bytes = (std::size_t)(gib * double(1ull << 30));
+                explicit_budget = true;
+            }
         }
         if (const char* v = std::getenv("STRATA_HY4_FLASH_SSD_THREADS")) {
             const int nt = std::atoi(v);
@@ -2173,6 +2177,27 @@ struct ExpertSlices {
         }
         if (const char* v = std::getenv("STRATA_HY4_FLASH_SSD_DIRECT")) {
             cfg.allow_direct = std::atoi(v) != 0;
+        }
+        bool explicit_grow = false, explicit_shrink = false;
+        if (const char* v = std::getenv("STRATA_HY4_FLASH_SSD_GROW_FLOOR_GIB")) {
+            const double gib = std::atof(v);
+            if (gib > 0.05) { cfg.floor_bytes = (std::size_t)(gib * double(1ull << 30)); explicit_grow = true; }
+        }
+        if (const char* v = std::getenv("STRATA_HY4_FLASH_SSD_SHRINK_GIB")) {
+            const double gib = std::atof(v);
+            if (gib > 0.05) { cfg.shrink_floor = (std::size_t)(gib * double(1ull << 30)); explicit_shrink = true; }
+        }
+        if (explicit_budget) {
+            // The default 8 GiB growth floor / 4 GiB shrink trigger would leave most of an explicitly
+            // requested budget uncommitted on a small-RAM host; scale them to the requested arena.
+            if (!explicit_grow) {
+                const std::size_t f = std::max<std::size_t>(std::size_t(512) << 20, cfg.budget_bytes / 8);
+                if (f < cfg.floor_bytes) cfg.floor_bytes = f;
+            }
+            if (!explicit_shrink) {
+                const std::size_t f = std::max<std::size_t>(std::size_t(256) << 20, cfg.budget_bytes / 16);
+                if (f < cfg.shrink_floor) cfg.shrink_floor = f;
+            }
         }
         // Plan 3 S9: parse comma/semicolon-separated mirror shard paths (--ssd-mirror or STRATA_HY4_FLASH_SSD_MIRROR).
         std::string mspec = mirror_spec;
@@ -7109,9 +7134,13 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         const char* ssd_env = std::getenv("STRATA_HY4_FLASH_SSD_STORE");
         const bool ssd_force_on = ssd_env != nullptr && std::atoi(ssd_env) != 0;
         const bool ssd_force_off = ssd_env != nullptr && std::atoi(ssd_env) == 0;
-        const uint64_t unified_floor = comp_plan.safety_floor_bytes > 0
+        uint64_t unified_floor = comp_plan.safety_floor_bytes > 0
             ? comp_plan.safety_floor_bytes
             : (avail_ram > (16ull << 30) ? (10ull << 30) : (avail_ram / 3));
+        if (const char* v = std::getenv("STRATA_HY4_FLASH_RAM_FLOOR_GIB")) {
+            const double gib = std::atof(v);
+            if (gib > 0.0) unified_floor = static_cast<uint64_t>(gib * double(1ull << 30));
+        }
         const uint64_t live_comp_unpinned = unpinned_warm_bytes > s.tier_capacity
             ? static_cast<uint64_t>(unpinned_warm_bytes - s.tier_capacity) : 0ull;
         const bool ssd_auto = !ssd_force_off && avail_ram > 0 &&
