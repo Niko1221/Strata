@@ -16,6 +16,7 @@ from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import hipblaslt_tuning
 
+from serve import nemochonk_kind
 from serve.server_parts.base import LOOPBACK_NAMES
 
 
@@ -624,6 +625,14 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             out[key] = value
         else:
             print(f"[strata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
+    # #12672: NemoChonk's model card forbids repetition/frequency/presence penalties and refuses them with HTTP 400.
+    # Strip any legacy/global penalty defaults from the run config so readiness probes and default requests succeed;
+    # explicit per-request penalties are still refused by nemochonk_kind.refuse().
+    if nemochonk_kind.is_nemochonk(cfg):
+        for refused in ("repetition_penalty", "frequency_penalty", "presence_penalty"):
+            if refused in out:
+                dropped = out.pop(refused)
+                print(f"[strata] config sampling.{refused}={dropped!r}: not supported by NemoChonk-Nano-95B-A7B, ignored", flush=True)
     return out
 
 
@@ -926,7 +935,7 @@ def text_only_after_reader_failure(cfg: dict, error, say=None) -> dict:
 
 
 def with_component_engine(cfg: dict) -> dict:
-    """A run config that names "component:strata-engine" gets the engine package for this PC: the path in `exe`, and
+    """A component run config gets the engine package for this PC: the path in `exe`, the backend if unset, and
     the package's own folder first on the library path (the GPU runtime libraries ship beside the binary)."""
     if not engine_component.is_reference(cfg.get("exe")):
         exe = cfg.get("exe")
@@ -936,7 +945,9 @@ def with_component_engine(cfg: dict) -> dict:
     orig_ref = cfg["exe"]
     cfg = dict(cfg)
     cfg["_component_exe_ref"] = orig_ref
-    cfg["exe"] = _component_exe(orig_ref, cfg)
+    cfg["exe"], backend = _component_exe_and_backend(orig_ref, cfg)
+    if not cfg.get("backend") and backend:
+        cfg["backend"] = backend
     cfg["lib_dirs"] = [*engine_component.package_lib_dirs(Path(cfg["exe"]).parent), *(cfg.get("lib_dirs") or [])]
     cfg = with_current_reader(cfg, Path(cfg["exe"]).parent)
     if cfg.get("backend") == "hip":     # AMD: the package's own hipBLASLt tuning table for this card, when its hipBLASLt version matches
@@ -1027,13 +1038,42 @@ def with_history_tools(tools, req) -> list:
 
 
 def _component_exe(reference: str, cfg: dict) -> str:
-    """The engine a run config names as "component:strata-engine". No engine for this PC is a clear notice and exit 5;
-    the server never goes looking on the internet for one (strata_control/engine_component.py)."""
     try:
-        return engine_component.expand(reference, cfg)
+        exe = engine_component.expand(reference, cfg)
     except engine_component.EngineMissing as e:
         print(f"[strata] {e}", file=sys.stderr, flush=True)
         raise SystemExit(e.exit_code) from None
+    if isinstance(cfg, dict) and cfg.get("arch") == "hy4-flash":
+        try:
+            from strata_control import hy4_flash
+            sib = hy4_flash.gguf_sibling_of(exe)
+            if sib is not None:
+                return str(sib)
+        except Exception:  # noqa: BLE001
+            pass
+    return exe
+
+
+def _component_exe_and_backend(reference: str, cfg: dict) -> tuple[str, str | None]:
+    """The engine a run config names as "component:strata-engine". No engine for this PC is a clear notice and exit 5;
+    the server never goes looking on the internet for one (strata_control/engine_component.py)."""
+    try:
+        exe, backend = engine_component.expand_with_backend(reference, cfg)
+    except engine_component.EngineMissing as e:
+        print(f"[strata] {e}", file=sys.stderr, flush=True)
+        raise SystemExit(e.exit_code) from None
+    # #12158: In dual-binary CUDA `strata-hy4` shape packages (`strata-hy4` for legacy SQ `.strata` packs +
+    # `strata-hy4-gguf` for Hy4.1-Flash GGUF), route `arch="hy4-flash"` GGUF configs transparently to the
+    # `strata-hy4-gguf` sibling while legacy `.strata` configs keep `strata-hy4`.
+    if isinstance(cfg, dict) and cfg.get("arch") == "hy4-flash":
+        try:
+            from strata_control import hy4_flash
+            sib = hy4_flash.gguf_sibling_of(exe)
+            if sib is not None:
+                return str(sib), backend
+        except Exception:  # noqa: BLE001
+            pass
+    return exe, backend
 
 
 def undeclared_tool_calls_setting(cfg: dict) -> str:

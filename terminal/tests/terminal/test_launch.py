@@ -375,10 +375,41 @@ class RunConfig(unittest.TestCase):
         self.assertNotIn("idle_unload_s", plain)
         lazy = derive_config({**self.BASE, "vision": True}, S.LaunchSettings(), bool_flags=frozenset(),
                              prev={**self.BASE, "lazy_load": True})
-        self.assertNotIn("lazy_load", lazy)                                       # lazy loading is text-only; the page itself refuses it for a picture model
+        self.assertIs(lazy["lazy_load"], True)                                    # a picture model too: the page saves it since #9115
 
     Q4_BASE = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "port": 8095, "env": {}, "drafting": "off",
                "args": ["--model", "Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768", "--kv", "int8"], "effort": "high", "thinking": "on"}
+
+    def test_think_eos_ban_hand_edits_survive_rebuilding_the_launch_file(self):
+        key = "think_eos_ban"
+        with Home() as h, mock.patch.object(Runner, "start_wait", return_value=600):
+            installed = h.base / "strata-qwen4-compact.json"
+            original = json.dumps(self.Q4_BASE).encode()
+            installed.write_bytes(original)
+            cat = catalog(HW_12)
+            settings = S.LaunchSettings(family="qwen4-35b-a3b", name="eos-ban")
+
+            def rebuild():
+                return Runner(settings, catalog=cat).build_config(installed)
+
+            out = rebuild()
+            self.assertNotIn(key, json.loads(out.read_text()))
+            for value in (True, False, True):
+                with self.subTest(value=value):
+                    out.write_text(json.dumps({**json.loads(out.read_text()), key: value}))
+                    for _ in range(2):
+                        self.assertIs(json.loads(rebuild().read_text()).get(key), value)
+            for invalid in ("true", 0, 1, None):
+                with self.subTest(invalid=invalid):
+                    out.write_text(json.dumps({**json.loads(out.read_text()), key: invalid}))
+                    self.assertNotIn(key, json.loads(rebuild().read_text()))
+            self.assertEqual(installed.read_bytes(), original)
+
+    def test_invalid_prior_think_eos_ban_does_not_replace_installed_setting(self):
+        base = {**self.Q4_BASE, "think_eos_ban": True}
+        cfg = derive_config(base, S.LaunchSettings(), bool_flags=frozenset(),
+                            prev={**base, "think_eos_ban": "false"})
+        self.assertIs(cfg["think_eos_ban"], True)
 
     def test_qwen4_vision_cpu_starts_the_installed_reader_without_gpu(self):
         from serve.server import Vision

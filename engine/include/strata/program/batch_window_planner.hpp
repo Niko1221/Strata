@@ -53,7 +53,16 @@ inline constexpr int parse_window_cap(const char* raw, int verify_max_t) noexcep
 
 /// Cached process-wide value of STRATA_BATCH_WINDOW_PLANNER (single getenv site).
 inline int planner_mode() noexcept {
-    static const int mode = parse_planner_mode(std::getenv("STRATA_BATCH_WINDOW_PLANNER"));
+    static const int mode = [] {
+        const char* raw = std::getenv("STRATA_BATCH_WINDOW_PLANNER");
+#ifdef STRATA_Q4_LITE
+        // E7: default-ON (mode 2: canonical epoch-aligned batch window planner + decoupled slots +
+        // T=17..32 fused QSA/Q8_0 verify while preserving solo dense_i8_tc / w64_tc speed).
+        // Explicit STRATA_BATCH_WINDOW_PLANNER=0 opts out; =1 enforces strict 0-ULP track.
+        if (raw == nullptr || raw[0] == '\0') return 2;
+#endif
+        return parse_planner_mode(raw);
+    }();
     return mode;
 }
 

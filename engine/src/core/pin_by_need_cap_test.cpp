@@ -156,10 +156,14 @@ int main() {
         CHECK(d_num.note == "cap 32.0 GiB (STRATA_ARENA_PIN_GIB=32)");
     }
 
-    // #11321: Windows tight-RAM (<= 36 GiB, e.g. 16-32 GB RTX 2060 6 GB) sliced fallback WDDM cap
+    // #11321: Windows tight-RAM (<= 36 GiB, e.g. 16-32 GB PCs) sliced fallback WDDM cap
     {
         CHECK(sliced_fallback_needs_wddm_cap(true, false, -1, 16 * GiB, 14 * GiB));
         CHECK(sliced_fallback_needs_wddm_cap(true, false, -1, 32 * GiB, 20 * GiB));
+#if defined(STRATA_Q4_LITE)
+        CHECK(sliced_fallback_needs_wddm_cap(true, false, -1, 32 * GiB, 11 * GiB));  // <= RAM/2 still needs WDDM cap once whole-arena pin failed (e.g. Qwen4 IQ3_XXS + auto KV-spill)
+        CHECK(!sliced_fallback_needs_wddm_cap(true, false, -1, 32 * GiB, 0));        // empty arena
+#endif
         CHECK(!sliced_fallback_needs_wddm_cap(true, false, -1, 64 * GiB, 30 * GiB));  // 64 GB PCs stay unchanged
         CHECK(!sliced_fallback_needs_wddm_cap(true, false, 0, 16 * GiB, 14 * GiB));   // explicit STRATA_ARENA_PIN_GIB=0
         CHECK(!sliced_fallback_needs_wddm_cap(true, true, -1, 16 * GiB, 14 * GiB));   // already capped
@@ -175,6 +179,33 @@ int main() {
         CHECK(bounded.size() == kByNeedMaxRegisterCalls);
         CHECK(bounded.front().first == 0 && bounded.back().first == (kByNeedMaxRegisterCalls - 1) * (2ull << 20));
     }
+#if defined(STRATA_Q4_LITE)
+    // #12248: physically contiguous ranges (even when input is priority-sorted out of address order)
+    // coalesce before enforcing max_ranges so >45% RAM arenas stay pinned instead of dropping >90% of experts.
+    {
+        std::vector<std::pair<uint64_t, uint64_t>> contig;
+        for (uint64_t i = 0; i < 4000; ++i) {
+            const uint64_t idx = (i * 257ull) % 4000ull;  // scrambled priority order covering 0..3999 MiB
+            contig.emplace_back(idx * (1ull << 20), 1ull << 20);
+        }
+        const auto merged = coalesce_by_need_ranges(contig);
+        CHECK(merged.size() == 1);
+        CHECK(merged[0].first == 0 && merged[0].second == 4000ull * (1ull << 20));
+
+        // Overlapping + disjoint runs preserve highest routing priority when capping at max_ranges.
+        std::vector<std::pair<uint64_t, uint64_t>> mixed = {
+            {10ull << 20, 2ull << 20},  // prio 0 -> run B [10M, 14M)
+            {0ull << 20, 2ull << 20},   // prio 1 -> run A [0M, 3M)
+            {11ull << 20, 3ull << 20},  // prio 2 -> overlaps run B
+            {2ull << 20, 1ull << 20},   // prio 3 -> adjacent to run A
+            {20ull << 20, 1ull << 20},  // prio 4 -> run C (dropped when max_ranges=2)
+        };
+        const auto top2 = coalesce_by_need_ranges(mixed, 2);
+        CHECK(top2.size() == 2);
+        CHECK(top2[0].first == (10ull << 20) && top2[0].second == (4ull << 20));
+        CHECK(top2[1].first == 0 && top2[1].second == (3ull << 20));
+    }
+#endif
 
     if (fails == 0) std::printf("pin_by_need_cap_test: ok\n");
     return fails == 0 ? 0 : 1;

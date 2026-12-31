@@ -25,8 +25,8 @@ const python = readFileSync(join(root, '..', '..', 'terminal', 'strata_control',
 // the table: [card, expected device]
 const card = vram_gb => ({ index: 0, name: 'x', vram_gb, usable: true, vendor: 'nvidia' });
 const TABLE = [
-  [card(8), 'cpu'], [card(10), 'cpu'], [card(12), 'cpu'], [card(16), 'cpu'], [card(20), 'cpu'],
-  [card(22.5), 'cpu'], [card(22.99), 'cpu'], [card(23), 'gpu'], [card(23.6), 'gpu'], [card(23.99), 'gpu'],
+  [card(8), 'gpu'], [card(10), 'gpu'], [card(12), 'gpu'], [card(16), 'gpu'], [card(20), 'gpu'],
+  [card(22.5), 'gpu'], [card(22.99), 'gpu'], [card(23), 'gpu'], [card(23.6), 'gpu'], [card(23.99), 'gpu'],
   [card(24), 'gpu'], [card(32), 'gpu'], [card(40), 'gpu'],
   [card(48), 'gpu'], [card(96), 'gpu'], [{ ...card(0), vendor: 'apple' }, 'gpu'],
   [{ ...card(8), uma: true }, 'gpu'],                              // Strix Halo: a small BIOS carve-out beside a big shared pool
@@ -35,11 +35,11 @@ const TABLE = [
   [null, 'cpu'], [undefined, 'cpu'], [{}, 'cpu'], [card(0), 'cpu'],
 ];
 
-test('the automatic reader uses shared memory or a 24 GB card with 1 GiB reporting slack', () => {
+test('the automatic reader uses GPU on all discrete GPUs and shared memory (v0.2.47 elastic Vision)', () => {
   for (const [c, want] of TABLE) assert.equal(nemochonkVisionDevice(c, null), want, JSON.stringify(c));
-  assert.equal(NEMOCHONK_VISION_GPU_MIN_GB, 24);
-  assert.equal(nemochonkVisionDevice(card(20), 'yes'), 'cpu', 'Automatic is the rule');
-  assert.equal(nemochonkVisionDevice(card(20), undefined), 'cpu');
+  assert.equal(NEMOCHONK_VISION_GPU_MIN_GB, 0);
+  assert.equal(nemochonkVisionDevice(card(20), 'yes'), 'gpu', 'Automatic is the rule');
+  assert.equal(nemochonkVisionDevice(card(20), undefined), 'gpu');
 });
 
 test('the person\'s choice wins over the rule, both ways', () => {
@@ -67,7 +67,7 @@ test('the app\'s rule (src/lib/nemochonk-pictures.ts) is the host\'s rule, for e
 test('Automatic uses the catalog plan until a device is selected, including shared-memory Radeon GPUs', async () => {
   const { nemochonkPicturesDevice: device } = await bundle('./src/lib/nemochonk-pictures');
   const { sharesMemory } = await bundle('./src/lib/native-fit');
-  for (const [gpu, planned, defaultDevice] of [[card(12), 'gpu', 'cpu'], [card(48), 'cpu', 'gpu']]) {
+  for (const [gpu, planned, defaultDevice] of [[card(12), 'cpu', 'gpu'], [card(48), 'cpu', 'gpu']]) {
     assert.equal(device(gpu, 'yes', false, planned), planned);
     assert.equal(device(gpu, 'yes', false), defaultDevice);
     assert.equal(device(gpu, defaultDevice, false, planned), defaultDevice);
@@ -87,11 +87,7 @@ test('the fit figures count the 1.62 GiB in RAM on the processor and in video me
   assert.deepEqual(lib.nemochonkPicturesCost('cpu'), { ramGb: 1.62, vramGb: 0 });
   assert.deepEqual(lib.nemochonkPicturesCost('gpu'), { ramGb: 0, vramGb: 1.62 });
   const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
-  for (const vram of [8, 12, 16, 20, 22.5]) {      // below 24 GB: the processor reads, the RAM is 1.62 short, the card keeps all of it
-    const hw = lib.nemochonkFitHardware({ ram_gb: 32, vram_gb: vram }, nemochonkVisionDevice(card(vram), null));
-    close(hw.ram_gb, 32 - 1.62); close(hw.vram_gb, vram);
-  }
-  for (const vram of [23, 24, 32, 48]) {
+  for (const vram of [8, 12, 16, 20, 22.5, 23, 24, 32, 48]) {
     const hw = lib.nemochonkFitHardware({ ram_gb: 32, vram_gb: vram }, nemochonkVisionDevice(card(vram), null));
     close(hw.ram_gb, 32); close(hw.vram_gb, vram - 1.62);
   }
@@ -126,7 +122,7 @@ test('a Load\'s picture word is written into nemochonk_vision_device; no takes t
   assert.equal(NEMOCHONK_VISION_DEVICE_KEY, 'nemochonk_vision_device');
   assert.deepEqual(nemochonkVisionPatch('cpu', card(48)), { nemochonk_vision_device: 'cpu' });
   assert.deepEqual(nemochonkVisionPatch('gpu', card(8)), { nemochonk_vision_device: 'gpu' });
-  assert.deepEqual(nemochonkVisionPatch('yes', card(12)), { nemochonk_vision_device: 'cpu' }, 'Automatic on a 12 GB card: the processor');
+  assert.deepEqual(nemochonkVisionPatch('yes', card(12)), { nemochonk_vision_device: 'gpu' }, 'Automatic on a 12 GB card: ALL-GPU elastic Vision');
   assert.deepEqual(nemochonkVisionPatch('yes', card(24)), { nemochonk_vision_device: 'gpu' });
   assert.deepEqual(nemochonkVisionPatch('yes', { uma: true, vram_gb: 4 }), { nemochonk_vision_device: 'gpu' });
   assert.deepEqual(nemochonkVisionPatch('yes', null), { nemochonk_vision_device: 'cpu' });

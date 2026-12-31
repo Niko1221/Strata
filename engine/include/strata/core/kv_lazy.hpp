@@ -26,6 +26,7 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -55,6 +56,9 @@ struct KvLazy {
     int drop_errno = 0;                                  // last shrink's remap errno (0 = all dropped cleanly)
     uint8_t* base = nullptr;                             // owning mmap base (layer.cpp teardown)
     size_t alloc_bytes = 0;                              // owning mmap byte length (layer.cpp teardown)
+#ifdef STRATA_Q4_LITE
+    int ssd_fd = -1;                                     // E12: unlinked sparse SSD spill fd (>=0 => file-backed)
+#endif
 };
 
 /// Registers [p, p + n) for the GPU (and notes it for split async copies); false means nothing remained registered.
@@ -155,6 +159,19 @@ inline int kv_lazy_drop(const KvLazy& l, int64_t b, int64_t e, uint64_t page_byt
             reinterpret_cast<uintptr_t>(a.first) + static_cast<uintptr_t>(e) * static_cast<uintptr_t>(a.second);
         const uintptr_t hi = e >= l.pages ? (raw_hi + pg - 1) / pg * pg : raw_hi / pg * pg;
         if (lo >= hi) continue;
+#if defined(STRATA_Q4_LITE) && defined(__linux__)
+        if (l.ssd_fd >= 0) {
+            const size_t len = static_cast<size_t>(hi - lo);
+            if (madvise(reinterpret_cast<void*>(lo), len, MADV_DONTNEED) != 0 && err == 0) err = errno;
+#if defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+            if (l.base != nullptr && lo >= reinterpret_cast<uintptr_t>(l.base)) {
+                const off_t off = static_cast<off_t>(lo - reinterpret_cast<uintptr_t>(l.base));
+                (void) fallocate(l.ssd_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, static_cast<off_t>(len));
+            }
+#endif
+            continue;
+        }
+#endif
         void* m = mmap(reinterpret_cast<void*>(lo), static_cast<size_t>(hi - lo), PROT_READ | PROT_WRITE, kFlags, -1, 0);
         if (m == MAP_FAILED && err == 0) err = errno;
     }

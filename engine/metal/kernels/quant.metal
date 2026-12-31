@@ -470,6 +470,15 @@ static inline void put_signed4(thread float* q, uint g, uint s) {
     q[2] = (s & 4) ? -float(v[2]) : float(v[2]);
     q[3] = (s & 8) ? -float(v[3]) : float(v[3]);
 }
+#if defined(STRATA_Q4_LITE)
+static inline void put_signed4h(thread half* q, uint g, uint s) {
+    const uchar4 v = as_type<uchar4>(g);
+    q[0] = (s & 1) ? -half(v[0]) : half(v[0]);
+    q[1] = (s & 2) ? -half(v[1]) : half(v[1]);
+    q[2] = (s & 4) ? -half(v[2]) : half(v[2]);
+    q[3] = (s & 8) ? -half(v[3]) : half(v[3]);
+}
+#endif
 
 // IQ3_XXS: 256 = 8 x 32; unit = half of a 32 (two grid pairs).
 template <> inline float deq<T_IQ3_XXS>(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab) {

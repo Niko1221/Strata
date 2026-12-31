@@ -14,6 +14,9 @@
 //      script adds it to its requests. Scripts, curl and the shell send neither Origin nor Sec-Fetch-Site and are not browsers.
 //   5. CORS. Only /v1 (the OpenAI-compatible API, for local web UIs) answers any origin; /api and the page answer none.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { makePrivate } from './private-file.mjs';
 
 const LOOPBACK_NAME = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
 const DOCKER_HOST = /^(?:host\.docker\.internal|gateway\.docker\.internal|[a-z0-9-]+\.docker\.internal)$/i;
@@ -23,6 +26,33 @@ const DEV_PORTS = [5199];
 export const isLoopbackName = name => LOOPBACK_NAME.test(String(name ?? ''));
 export const isDockerHostName = name => DOCKER_HOST.test(String(name ?? ''));
 export const isLoopbackBind = bind => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(String(bind ?? '').toLowerCase()) || /^127(\.\d{1,3}){3}$/.test(String(bind ?? ''));
+
+function isLoopbackPeer(req) {
+  const addr = String(req?.socket?.remoteAddress ?? req?.connection?.remoteAddress ?? '').trim().toLowerCase();
+  if (!addr) return true;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1' || /^127(?:\.\d{1,3}){3}$/.test(addr) || /^::ffff:127(?:\.\d{1,3}){3}$/.test(addr);
+}
+
+/**
+ * #12310: Write the current launch's `/api` token to an owner-only file when the user sets `STRATA_API_TOKEN_FILE`,
+ * allowing local automation scripts to authenticate via `x-strata-token` without weakening `strict` mode.
+ * Returns a cleanup function that removes the token file on shutdown.
+ */
+export function writeApiTokenFile(filePath, token, { platform = process.platform } = {}) {
+  const raw = String(filePath ?? '').trim();
+  if (!raw || !token) return () => {};
+  const abs = resolve(raw);
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  makePrivate(abs, { platform });
+  let removed = false;
+  const cleanup = () => {
+    if (removed) return;
+    removed = true;
+    try { rmSync(abs, { force: true }); } catch { /* best effort */ }
+  };
+  return cleanup;
+}
 
 function sameToken(given, token) {
   const a = Buffer.from(typeof given === 'string' ? given : '');
@@ -39,7 +69,12 @@ export function createRequestGuard({ port, bind, env = process.env, token = env.
   const packaged = env.STRATA_PACKAGED === '1';
   // STRATA_WINDOW_TOKEN: the program that opens the window made the secret and hands it to the window itself. Then every change needs it, from any
   // program, and the page never carries it. The paths of ownSecret below have a secret of their own.
-  let strict = !!env.STRATA_WINDOW_TOKEN;
+  // #12310: STRATA_ALLOW_LOCAL_SCRIPTS=1 is an explicit owner opt-in allowing non-browser loopback scripts to mutate /api
+  // without x-strata-token while keeping browsers, cross-site requests, non-loopback peers, and goal checks blocked.
+  // #12632: STRATA_BROWSER_UI=1 is an explicit owner opt-in for accessing the web UI via a non-HTTPS reverse proxy
+  // (e.g. Tailscale/LAN proxy) where browsers may omit Sec-Fetch-* metadata, while keeping Host/Origin/CSRF checks intact.
+  let strict = !!env.STRATA_WINDOW_TOKEN && env.STRATA_BROWSER_UI !== '1';
+  const allowLocalScripts = env.STRATA_ALLOW_LOCAL_SCRIPTS === '1';
   const loopbackOnly = isLoopbackBind(bind);
   const allowDockerHost = env.STRATA_ALLOW_DOCKER_HOST === '1';
   const allowedHosts = new Set(String(env.STRATA_ALLOWED_HOSTS ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
@@ -94,7 +129,8 @@ export function createRequestGuard({ port, bind, env = process.env, token = env.
     const changes = !['GET', 'HEAD', 'OPTIONS'].includes(method);
     const browser = origin !== undefined || site !== '';
     if (changes && checking && !ownSecret(path) && !sameToken(req.headers?.[TOKEN_HEADER], token)) return { status: 423, message: 'A check of a goal is running. Try again in a moment.', code: 'check-running' };
-    if (changes && (browser || (strict && !ownSecret(path))) && kind !== 'dev' && !sameToken(req.headers?.[TOKEN_HEADER], token)) return { status: 403, message: 'Reload the Strata page and try again.', code: 'bad-token' };
+    const localScriptBypass = allowLocalScripts && !browser && isLoopbackPeer(req);
+    if (changes && (browser || (strict && !ownSecret(path) && !localScriptBypass)) && kind !== 'dev' && !sameToken(req.headers?.[TOKEN_HEADER], token)) return { status: 403, message: 'Reload the Strata page and try again.', code: 'bad-token' };
     return null;
   }
 
@@ -120,12 +156,22 @@ export function createRequestGuard({ port, bind, env = process.env, token = env.
       if (path.startsWith('/api/') && origin !== undefined && originKind(origin, req)) return { 'access-control-allow-origin': String(origin), vary: 'Origin', 'access-control-allow-headers': `content-type, x-strata-client, x-strata-window, x-strata-base-rev, x-strata-save-mode, x-strata-library, x-strata-delta, x-strata-operation-id, x-strata-channel, x-strata-stream, ${TOKEN_HEADER}`, 'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS' };
       return {};
     },
-    /** May this static request be given the token? Only the page's own origin, or a navigation with no Origin. */
+    /** May this static request be given the token? Only the page's own origin, or a navigation with no Origin.
+     *  #12622: In desktop window (`strict`) mode, genuine top-level browser document navigations from loopback
+     *  (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`, `Sec-Fetch-Site: none|same-origin`, no `Origin`)
+     *  also receive the token so opening `http://127.0.0.1:<port>/` in a local browser works without 403 bad-token,
+     *  while cross-site/other-port pages, JS fetch(), iframes, remote peers, and plain scripts without Fetch Metadata
+     *  remain blocked. */
     mayHaveToken(req) {
-      if (strict) return false;
       const origin = req.headers?.origin;
       const site = String(req.headers?.['sec-fetch-site'] ?? '').toLowerCase();
       if (site === 'cross-site' || site === 'same-site') return false;
+      if (strict) {
+        if (checking || origin !== undefined || !isLoopbackPeer(req)) return false;
+        const mode = String(req.headers?.['sec-fetch-mode'] ?? '').toLowerCase();
+        const dest = String(req.headers?.['sec-fetch-dest'] ?? '').toLowerCase();
+        return mode === 'navigate' && dest === 'document' && (site === 'none' || site === 'same-origin');
+      }
       return origin === undefined || originKind(origin, req) !== null;
     },
     /** The page with this launch's token in it (and the same-origin framing rule). */
