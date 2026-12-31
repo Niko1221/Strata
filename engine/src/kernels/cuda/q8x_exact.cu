@@ -131,10 +131,14 @@ __global__ void q8x_kernel(const uint8_t* __restrict__ w, const Q81Block* x_, fl
                 for (int f = 0; f < FR; ++f) {
                     float* c = acc[f * T + j];
                     const float dd = d0[f] * dx;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     c[0] = fmaf(dd, i2f_small(__dp4a((int) lo[f].y, (int) a.y, __dp4a((int) lo[f].x, (int) a.x, kI2fMagic))), c[0]);
                     c[1] = fmaf(dd, i2f_small(__dp4a((int) lo[f].w, (int) a.w, __dp4a((int) lo[f].z, (int) a.z, kI2fMagic))), c[1]);
                     c[2] = fmaf(dd, i2f_small(__dp4a((int) hi[f].y, (int) b.y, __dp4a((int) hi[f].x, (int) b.x, kI2fMagic))), c[2]);
                     c[3] = fmaf(dd, i2f_small(__dp4a((int) hi[f].w, (int) b.w, __dp4a((int) hi[f].z, (int) b.z, kI2fMagic))), c[3]);
+#else
+                    (void) c; (void) dd; (void) a; (void) b;
+#endif
                 }
             }
         }

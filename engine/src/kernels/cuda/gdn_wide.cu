@@ -483,7 +483,12 @@ __device__ __forceinline__ WeightBlock unpack(const RawBlock& r, int lane) {
     return k;
 }
 __device__ __forceinline__ float dot8(uint32_t w0, uint32_t w1, uint32_t x0, uint32_t x1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return add_z(__int_as_float(__dp4a((int) w1, (int) x1, __dp4a((int) w0, (int) x0, kMagic))), -12582912.0f);
+#else
+    (void) w0; (void) w1; (void) x0; (void) x1;
+    return 0.0f;
+#endif
 }
 
 // RW matrix rows of 1024 NS weights a warp at once (a task), TB rows of x reduced together (RW TB = 8); a block has 8 to 16 warps, of which `active` work

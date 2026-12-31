@@ -166,10 +166,14 @@ __device__ __forceinline__ WBlock unpack_block(const RawBlock& r, int lane) {
 }
 __device__ __forceinline__ void mac_block(float (&c)[4], const WBlock& w, const uint4 a, const uint4 b, float dx) {
     const float dd = w.d * dx;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     c[0] = fmaf(dd, i2f_small(__dp4a((int) w.lo.y, (int) a.y, __dp4a((int) w.lo.x, (int) a.x, kI2fMagic))), c[0]);
     c[1] = fmaf(dd, i2f_small(__dp4a((int) w.lo.w, (int) a.w, __dp4a((int) w.lo.z, (int) a.z, kI2fMagic))), c[1]);
     c[2] = fmaf(dd, i2f_small(__dp4a((int) w.hi.y, (int) b.y, __dp4a((int) w.hi.x, (int) b.x, kI2fMagic))), c[2]);
     c[3] = fmaf(dd, i2f_small(__dp4a((int) w.hi.w, (int) b.w, __dp4a((int) w.hi.z, (int) b.z, kI2fMagic))), c[3]);
+#else
+    (void) c; (void) dd; (void) w; (void) a; (void) b;
+#endif
 }
 // block k of an activation row set into shared memory: xq[k / 64][(k / 32) % 2][half][k % 32]
 __device__ __forceinline__ void stage_block(const Q81Block* x, uint4 (*q)[2][32], float (*d)[32], int b) {
