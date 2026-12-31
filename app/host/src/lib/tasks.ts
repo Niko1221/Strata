@@ -30,6 +30,15 @@ export interface Task {
   lastLine?: string | null;
   /** The person dismissed this run's card on the board. A new run clears it. */
   ackedAt?: string | null;
+  /** Optional multi-bot cycle, per-task model, catch-up, and alert settings (P1). */
+  modelProfileId?: string | null;
+  nextTaskId?: string | null;
+  maxHops?: number;
+  handoffKeys?: ('lastLine' | 'files' | 'memory')[];
+  catchUpMissed?: boolean;
+  alertMode?: 'none' | 'toast' | 'os' | 'banner';
+  monthDay?: number;
+  missedRunAt?: string | null;
 }
 
 // The host checks both version and attempt. Mirror that check in the dialog
@@ -41,7 +50,11 @@ export function taskReviewCurrent(reviewed: Task, latest: Task | undefined) {
     reviewed.status === latest.status && reviewed.enabled === latest.enabled &&
     reviewed.mode === latest.mode && reviewed.prompt === latest.prompt &&
     reviewed.title === latest.title && reviewed.frequency === latest.frequency &&
-    reviewed.at === latest.at && reviewed.weekday === latest.weekday && reviewed.timeZone === latest.timeZone;
+    reviewed.at === latest.at && reviewed.weekday === latest.weekday && reviewed.timeZone === latest.timeZone &&
+    (reviewed.modelProfileId ?? null) === (latest.modelProfileId ?? null) &&
+    (reviewed.nextTaskId ?? null) === (latest.nextTaskId ?? null) &&
+    !!reviewed.catchUpMissed === !!latest.catchUpMissed &&
+    (reviewed.alertMode ?? 'toast') === (latest.alertMode ?? 'toast');
 }
 
 /** An edit may survive a run. A decision about a specific attempt must not apply to a later one. */
@@ -58,10 +71,12 @@ export const blankTask = (): Task => ({
 });
 
 export const taskFrequencies = ['hourly', 'daily', 'weekdays', 'weekly'] as const;
+export const taskExtendedFrequencies = ['hourly', 'daily', 'weekdays', 'weekly', 'monthly', 'once'] as const;
 export const taskTitleLimit = 120;
 export const taskPromptLimit = 12000;
 export const validTaskTime = (at: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(at);
-export type TaskFields = Required<Pick<Task, 'title' | 'prompt' | 'frequency' | 'at' | 'weekday' | 'timeZone' | 'mode' | 'enabled'>>;
+export type TaskFields = Required<Pick<Task, 'title' | 'prompt' | 'frequency' | 'at' | 'weekday' | 'timeZone' | 'mode' | 'enabled'>> &
+  Pick<Task, 'modelProfileId' | 'nextTaskId' | 'maxHops' | 'handoffKeys' | 'catchUpMissed' | 'alertMode' | 'monthDay'>;
 
 /** One ID per editor, including on LAN pages where crypto.randomUUID is unavailable. */
 export function newTaskRequestId() {
@@ -69,8 +84,16 @@ export function newTaskRequestId() {
 }
 
 export function matchesTaskFields(saved: Task, fields: TaskFields) {
-  return typeof saved?.id === 'string' && !!saved.id &&
-    (Object.keys(fields) as (keyof TaskFields)[]).every(key => saved[key] === fields[key]);
+  if (typeof saved?.id !== 'string' || !saved.id) return false;
+  return (Object.keys(fields) as (keyof TaskFields)[]).every(key => {
+    const a = saved[key];
+    const b = fields[key];
+    if (b === null && (a === undefined || a === null || a === '')) return true;
+    if (Array.isArray(b)) {
+      return Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]);
+    }
+    return a === b;
+  });
 }
 
 export function confirmedCreation(tasks: Task[], requestId: string, fields: TaskFields) {
@@ -80,11 +103,19 @@ export function confirmedCreation(tasks: Task[], requestId: string, fields: Task
 /** Only send editable fields back. In particular a save must never dismiss a newer run. */
 export function taskFields(task: Task): TaskFields {
   const { title, prompt, frequency, at, weekday, timeZone } = task;
-  return {
+  const fields: TaskFields = {
     title, prompt, frequency, at, weekday, timeZone,
     mode: task.id ? task.mode ?? 'plan' : 'plan',
     enabled: !!task.id && task.enabled,
   };
+  if (task.modelProfileId != null && task.modelProfileId !== '') fields.modelProfileId = task.modelProfileId;
+  if (task.nextTaskId != null && task.nextTaskId !== '') fields.nextTaskId = task.nextTaskId;
+  if (task.maxHops !== undefined) fields.maxHops = task.maxHops;
+  if (task.handoffKeys !== undefined) fields.handoffKeys = [...task.handoffKeys];
+  if (task.catchUpMissed !== undefined) fields.catchUpMissed = task.catchUpMissed;
+  if (task.alertMode !== undefined) fields.alertMode = task.alertMode;
+  if (task.monthDay !== undefined) fields.monthDay = task.monthDay;
+  return fields;
 }
 
 export type TaskSuggestion = Pick<TaskFields, 'title' | 'prompt' | 'frequency' | 'at' | 'weekday'>;

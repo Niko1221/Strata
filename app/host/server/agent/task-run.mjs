@@ -14,7 +14,7 @@ import { taskReport } from '../task-report.mjs';
 export function createAgentTaskRunner({ agent, choice, workspace }) {
   return async function runAgentTask(task, signal) {
     signal?.throwIfAborted();
-    const model = choice();
+    const model = choice(task);
     if (!model) return null;
     const chatId = `task:${task.id}`;
     const cards = new Map();

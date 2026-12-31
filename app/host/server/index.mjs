@@ -1263,7 +1263,14 @@ const timeskip = createTimeSkip({
 const runAgentTask = createAgentTaskRunner({
   agent, workspace: WORKSPACE,
   // STRATA_TASK_REMOTE_MODEL="<connection id>:<model id>" names a saved API model for a setup without a local one.
-  choice: () => {
+  choice: (task) => {
+    if (task?.modelProfileId) {
+      const target = String(task.modelProfileId);
+      const match = (native.state().instances ?? []).find(
+        i => i.status === 'ready' && (i.id === target || i.model === target || i.apiModelId === target),
+      );
+      if (match) return { instanceId: match.id };
+    }
     try { return { instanceId: localModel().id }; } catch { /* no local model is ready */ }
     const [connectionId, ...rest] = String(process.env.STRATA_TASK_REMOTE_MODEL ?? '').split(':');
     return connectionId && rest.length ? { connectionId, modelId: rest.join(':') } : null;
@@ -1273,6 +1280,16 @@ const tasks = createTaskService({
   read: () => store.get().tasks ?? [],
   write: records => store.update({ tasks: records }),
   notify: notice => hub.send('task', notice),
+  onRecordMemory: (task) => {
+    const content = `[Task: ${task.title}] ${task.lastLine || task.output?.slice(0, 300) || 'Completed.'}`;
+    cognitiveMemoryStore.remember({
+      title: `Task summary: ${task.title}`.slice(0, 120),
+      content: content.slice(0, 800),
+      kind: 'convention',
+      workspacePath: WORKSPACE,
+      source: 'task-cycle',
+    });
+  },
   run: async (task, signal) => {
     if (agent.status().state !== 'unavailable') { const agentResult = await runAgentTask(task, signal); if (agentResult) return agentResult; }
     let text = '', failure = null, demo = !models.REAL, modelLabel = null;
