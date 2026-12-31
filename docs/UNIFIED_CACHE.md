@@ -94,7 +94,7 @@ Use a private directory. Snapshots contain conversation data.
 
 ## Keeping conversations across restarts
 
-Use these engine arguments with single-GPU CUDA Glimmer
+Use these engine arguments with NCX (C++20) or single-GPU CUDA Glimmer
 in line-protocol serve mode. Choose a directory reserved for this model.
 
 ```sh
@@ -134,8 +134,9 @@ the RAM budget. It checks KV bytes before use. Reads retain persistent
 entries. The monitor reads the same SSD startup, write and read messages
 as Qwen.
 
-Glimmer matches expanded image IDs and clamps
-the prefix at image boundaries. Glimmer saves a conversation containing images
+Image matching belongs to each engine. NCX checks image hashes and sizes
+at checkpoint boundaries. Glimmer matches expanded image IDs and clamps
+the prefix at image boundaries. Both save a conversation containing images
 as a whole. An unrelated prompt containing the same picture can still
 need vision encoding. Glimmer's separate image cache is unchanged.
 
@@ -171,7 +172,8 @@ Named reads retain their entries and do not park a live session.
 
 The cache owns duplicate checks, ranking and the incoming handle during a
 swap. Backend callbacks run on the calling thread. The background writer
-never touches live state. See `glimmer_cache_adapter.cuh`.
+never touches live state. See `glimmer_cache_adapter.cuh` and
+`ncx_cache_adapter.cuh` for the two session registrations.
 
 ## Glimmer
 
@@ -209,6 +211,21 @@ draft state. Only Glimmer touches device memory.
    and p50/p95 turn latency on identical alternating conversations. Agree on
    performance thresholds before changing defaults. Roll back by selecting
    the existing facade implementation.
+
+## NemoChonk integration
+
+On C++20 builds keep prefix caching on and set a positive RAM budget,
+for example `--conversation-cache-mib 4096`. The slot count and minimum
+token count apply to RAM parking. A checkpoint wins when it matches
+more tokens than the live checkpoint and its pictures match.
+
+NCX writes DSA KV rows into a shared buffer or a mapped file.
+Persistent snapshots also include GDP checkpoints, image signatures,
+previous hidden state and the MTP ring. These count against the RAM
+budget when indexed. The selected buffer stays pinned through the GPU copy.
+
+Before changing defaults, compare text and image outputs, partial checkpoint
+hits and MTP wraparound against the original RAM path on hardware.
 
 ## Validation
 
@@ -251,3 +268,30 @@ Both runs reported `RESUME 2048` and returned tokens `2946,40` on the
 last request. The second run created a 151,076,940-byte session file.
 This checks text restore with a warm filesystem cache. Physical disk reads,
 real images and ABBA performance were not measured in this run.
+
+### NCX text restore on the same checkout and GPU
+
+Use the same ID formula, wait times and SSD arguments as above. Start a
+fresh process for each row. Only the 4096 MiB runs omit the SSD arguments.
+
+```sh
+ncx serve --model NemoChonk-Nano-95B-A7B-Ultra.strata --ctx 4096 \
+  --kv bf16 --no-mtp --max-ckpts 1 --conversation-cache-slots 4 \
+  --conversation-cache-min-tokens 1024 --conversation-cache-mib "$RAM"
+```
+
+Each base supplies 2048 IDs. Append the suffix only to the final request.
+Use `GEN 1 temperature=0 IDS` for the first row and
+`GEN 2 cache_prompt=1 temperature=0 IDS` for the other rows.
+
+| RAM (MiB) | Bases in order | Suffix | Final resume | Output IDs |
+| --- | --- | --- | --- | --- |
+| 4096 and 64 | 3000, 6000, 9000, 3000 | 42,43 | 2048 | 1058 |
+| 4096 and 128 | 3000, 6000, 9000, 3000 | 42,43 | 0 | 1058,1032 |
+| 40 | 3000, 6000, 3000 | 3000,3001,42 | 2049 | 1010,4321 |
+
+In the second row the saved checkpoint included the first generated token,
+3000. The new suffix began with 42, so NCX ran prefill on the full prompt again.
+In the last row the suffix included both generated IDs. The log showed
+direct SSD capture and restore of 2049 tokens. All five processes exited
+with code zero. These cases did not cover MTP or cross-process restore.
