@@ -218,6 +218,10 @@ target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_z
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
 add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp
   ${_engine_root}/src/platform/vram_guard.cpp)
+# SessionSnapshots uses C++20. Keep older toolchains on the RAM path.
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
+  set_property(TARGET ncx PROPERTY CUDA_STANDARD 20)
+endif()
 target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb ${_engine_root}/include)
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
 if(NOT NEMOCHONK_HIP)
