@@ -17,6 +17,9 @@ import { createLocalShare } from './local-share.mjs';
 import { workspaceBases } from './model-directory-default.mjs';
 import { createTaskService, nextRun, validateTask } from './tasks.mjs';
 import { listSnapshots, restoreSnapshot } from './agent/snapshot-undo.mjs';
+import { DEFAULT_ADAPTER_PREFS, discoverAdapters, inspectSm120AbbaStatus, validateAdapterPrefs } from './adapter-prefs.mjs';
+import { createChatVault } from './chat-vault.mjs';
+import { DEFAULT_PERSONALIZE_CONFIG, EMPIRICAL_NOTE, createAcceptanceTracker, shouldRunIdleCycle, validatePersonalizeConfig } from './drafter-personalize.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { askModel, createGoalRunner } from './agent/goal-turn.mjs';
 import { sameGoal } from './agent/goal-view.mjs';
@@ -329,6 +332,8 @@ const visualBrowser = createVisualBrowserManager({
 const validTurnId = id => typeof id === 'string' && /^[A-Za-z0-9._:-]{1,160}$/.test(id);
 const cognitiveMemoryToken = randomBytes(32).toString('hex');
 const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
+const chatVault = createChatVault({ dataDir: store.DATA_DIR });
+const acceptanceTracker = createAcceptanceTracker();
 const workspaceIndexManager = projectSearch(store.DATA_DIR);
 
 /**
@@ -2081,6 +2086,68 @@ async function api(req, res, path, method, url) {
     }
     return answer(() => restoreSnapshot(String(body.id).trim()));
   }
+  if (is('GET', '/api/adapters')) {
+    const hw = await hardware.detect().catch(() => null);
+    const prefs = { ...DEFAULT_ADAPTER_PREFS, ...(store.get().reasoningAdapter ?? {}) };
+    const adapterDirs = [join(store.DATA_DIR, 'adapters'), join(store.HOME, 'adapters')];
+    const installDir = process.platform === 'win32' && process.env.LOCALAPPDATA
+      ? join(process.env.LOCALAPPDATA, 'Strata', 'install')
+      : join(store.HOME, 'install');
+    return send({ prefs, discovered: discoverAdapters(adapterDirs), sm120Status: inspectSm120AbbaStatus(installDir, hw) });
+  }
+  if (is('POST', '/api/adapters')) {
+    const body = await readBody(req);
+    return answer(async () => {
+      const prefs = validateAdapterPrefs(body ?? {});
+      store.update({ reasoningAdapter: prefs });
+      const hw = await hardware.detect().catch(() => null);
+      const adapterDirs = [join(store.DATA_DIR, 'adapters'), join(store.HOME, 'adapters')];
+      const installDir = process.platform === 'win32' && process.env.LOCALAPPDATA
+        ? join(process.env.LOCALAPPDATA, 'Strata', 'install')
+        : join(store.HOME, 'install');
+      return { prefs, discovered: discoverAdapters(adapterDirs), sm120Status: inspectSm120AbbaStatus(installDir, hw) };
+    }, 400);
+  }
+  if (is('GET', '/api/vault/status')) return send(chatVault.status());
+  if (is('POST', '/api/vault/enable')) {
+    const body = await readBody(req);
+    return answer(() => chatVault.enable(body?.pin, { autoLockMin: body?.autoLockMin ?? 15, maxFailedAttempts: body?.maxFailedAttempts ?? 0 }));
+  }
+  if (is('POST', '/api/vault/unlock')) {
+    const body = await readBody(req);
+    return answer(() => chatVault.unlock(body?.pin));
+  }
+  if (is('POST', '/api/vault/lock')) return send(chatVault.lock());
+  if (is('POST', '/api/vault/rekey')) {
+    const body = await readBody(req);
+    return answer(() => chatVault.changePin(body?.oldPin, body?.newPin));
+  }
+  if (is('POST', '/api/vault/disable')) {
+    const body = await readBody(req);
+    return answer(() => chatVault.disable(body?.pin));
+  }
+  if (is('GET', '/api/drafter-personalize')) {
+    const config = { ...DEFAULT_PERSONALIZE_CONFIG, ...(store.get().drafterPersonalize ?? {}) };
+    return send({
+      config,
+      telemetry: acceptanceTracker.summary(),
+      schedulePreview: shouldRunIdleCycle(config, { activeInference: false, onBattery: false, idleMs: 0 }),
+      empiricalNote: EMPIRICAL_NOTE,
+    });
+  }
+  if (is('POST', '/api/drafter-personalize')) {
+    const body = await readBody(req);
+    return answer(() => {
+      const config = validatePersonalizeConfig(body ?? {});
+      store.update({ drafterPersonalize: config });
+      return {
+        config,
+        telemetry: acceptanceTracker.summary(),
+        schedulePreview: shouldRunIdleCycle(config, { activeInference: false, onBattery: false, idleMs: 0 }),
+        empiricalNote: EMPIRICAL_NOTE,
+      };
+    }, 400);
+  }
   if (is('GET', '/api/tasks')) return send({ tasks: tasks.list() });
   // With the time zone rules of a saved schedule.
   if (is('GET', '/api/tasks/next')) {
@@ -3469,6 +3536,7 @@ const shutdown = async () => {
   await agent.close();
   try { rulesBack(store.DATA_DIR); } catch (e) { console.error(`[strata] the rules have no copy for 0.2.1: ${e.message}`); }
   cognitiveMemoryStore.close();
+chatVault.lock();
   await workspaceIndexManager.close();
   await chatRecovery.drain();
   await drainChatStore(chatStore, { timeoutMs: 1000 });
