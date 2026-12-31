@@ -11414,6 +11414,80 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+def loads_body(body: bytes) -> dict:
+    """The JSON object a request body holds.  A client that serialises a whole session (Grok Build compacts one)
+    can put a byte that is no UTF-8 inside an otherwise valid body; json.loads on the bytes then fails the request
+    with 'utf-8 codec can't decode byte ...' before any of it is read.  The bytes are decoded first with the same
+    errors="replace" the serve uses everywhere else, so one illegal byte costs one character and the rest of the
+    request answers; a body that is no JSON at all stays the 400 it was."""
+    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else (body or "")
+    req = json.loads(text or "{}")
+    if not isinstance(req, dict):
+        raise ValueError("send a JSON object")
+    return req
+
+
+def _zstd_decompressobj():
+    """A fresh zstd decompressobj (the `decompress`/`eof` stream API of zlib): Python 3.14's `compression.zstd`,
+    else the pinned `zstandard`.  None when neither is importable (a source checkout with no install) - a zstd body
+    then says so."""
+    try:
+        from compression import zstd  # noqa: F401  (3.14+)
+        return zstd.decompressobj()
+    except (ImportError, AttributeError):
+        pass
+    try:
+        import zstandard
+        return zstandard.ZstdDecompressor().decompressobj()
+    except ImportError:
+        return None
+
+
+def decompress_body(raw: bytes, encoding: str, limit: int) -> bytes:
+    """A request body a client sent compressed (Grok Build zips its whole compaction session): the bytes decoded
+    according to Content-Encoding, at most `limit` of them out (BadBody 413 past it, so a few KB cannot expand into
+    gigabytes).  gzip/deflate use the standard library, zstd `_zstd_backend`; an encoding this server does not read
+    (or cannot, with no zstd) is BadBody 415, and bytes that do not decode are BadBody 400."""
+    enc = encoding.split(",")[-1].strip().lower()          # a list: the applied (last) coding wins, as Transfer-Encoding
+    if not raw or enc in ("", "identity"):
+        return raw
+    import zlib
+    if enc == "zstd":
+        d = _zstd_decompressobj()
+        if d is None:
+            raise BadBody(415, "the request body is zstd-compressed and this server has no zstd decoder")
+        out = bytearray()
+        for i in range(0, len(raw), 1 << 20):
+            out += d.decompress(raw[i:i + (1 << 20)])
+            if len(out) > limit:
+                raise BadBody(413, f"the decompressed request body is larger than {limit >> 20} MiB "
+                                   "(STRATA_MAX_BODY_MIB raises the limit)")
+        if not getattr(d, "eof", True):
+            raise BadBody(400, "the zstd request body ended early")
+        return bytes(out)
+    if enc in ("gzip", "x-gzip"):
+        obj = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif enc == "deflate":
+        # RFC 9110 lets "deflate" be the zlib stream or raw deflate; try the zlib header, fall back to raw.
+        obj = zlib.decompressobj()
+    else:
+        raise BadBody(415, f"unsupported Content-Encoding: {encoding.strip() or enc}")
+    try:
+        out = obj.decompress(raw, limit + 1)
+    except zlib.error:
+        if enc != "deflate":
+            raise BadBody(400, f"the {enc} request body does not decode") from None
+        obj, out = zlib.decompressobj(-zlib.MAX_WBITS), b""
+        try:
+            out = obj.decompress(raw, limit + 1)
+        except zlib.error:
+            raise BadBody(400, "the deflate request body does not decode") from None
+    if len(out) > limit:
+        raise BadBody(413, f"the decompressed request body is larger than {limit >> 20} MiB "
+                           "(STRATA_MAX_BODY_MIB raises the limit)")
+    return out
+
+
 class _ChunkedWriter:
     """Wrap a socket `wfile` to emit RFC 9112 chunked transfer encoding for SSE responses (#8121)."""
 
@@ -11536,8 +11610,9 @@ def make_handler(svc: Service):
         def _body(self) -> bytes:
             self.body_read = True
             limit = body_limit()
+            enc = self.headers.get("Content-Encoding", "") or ""
             if self._chunked():
-                return self._read_chunked(limit)
+                return decompress_body(self._read_chunked(limit), enc, limit)
             try:
                 length = int(self.headers.get("Content-Length", 0))
             except ValueError:
@@ -11548,7 +11623,7 @@ def make_handler(svc: Service):
                 self.close_connection = True               # the body is not read: the connection ends with the answer
                 raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
                                    "(STRATA_MAX_BODY_MIB raises the limit)")
-            return self.rfile.read(length)
+            return decompress_body(self.rfile.read(length), enc, limit)
 
         def _drain_body(self):
             """An answer sent before the body was read (a 401, a 403, /load, a method with no handler) must not close
@@ -12243,9 +12318,7 @@ def make_handler(svc: Service):
                             if path == "/v1/responses" else {"error": error}
                         self._json(429, body, retry_after=1)
                         return
-                req = json.loads(self._body() or b"{}")
-                if not isinstance(req, dict):
-                    raise ValueError("send a JSON object")
+                req = loads_body(self._body())
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
