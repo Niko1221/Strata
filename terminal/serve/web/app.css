@@ -417,7 +417,7 @@ h2.card-title .st-icon { width: 18px; height: 18px; color: var(--st-ink-muted); 
 #req-wrap .st-table th,
 #req-wrap .st-table td {
   white-space: nowrap;
-  padding-inline: 8px;
+  padding-inline: 4px;
 }
 .req-head { display: flex; align-items: center; justify-content: space-between; gap: var(--st-s-2); flex-wrap: wrap; }
 .req-head .req-filter { margin-inline-end: auto; display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px;
