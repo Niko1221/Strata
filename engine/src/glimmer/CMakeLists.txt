@@ -25,6 +25,23 @@ set(STRATA_SYCL_AOT "bmg-g31,bmg-g21" CACHE STRING "SYCL AOT targets (e.g. bmg-g
 set(STRATA_SYCL_LINK_JOBS "8" CACHE STRING "Parallel AOT ocloc link jobs (-fsycl-max-parallel-link-jobs)")
 option(STRATA_BUILD_TESTS "Build strata-glimmer unit tests" OFF)
 
+# #11140: Standalone builds (tools/packaging/glimmer/build.py) configure engine/src/glimmer
+# directly without engine/CMakeLists.txt, so strata_utf8_manifest() is not defined.
+# Fall back to the shared engine/cmake/strata-utf8.manifest so Windows binaries receive UTF-8 paths.
+function(_glimmer_utf8_manifest target)
+  if(COMMAND strata_utf8_manifest)
+    strata_utf8_manifest(${target})
+  elseif(EXISTS "${_glimmer_engine_root}/cmake/strata-utf8.manifest")
+    if(MSVC AND NOT STRATA_ENABLE_HIP)
+      target_sources(${target} PRIVATE "${_glimmer_engine_root}/cmake/strata-utf8.manifest")
+    elseif(WIN32 AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_SYCL))
+      target_link_options(${target} PRIVATE
+        "LINKER:/MANIFEST:EMBED"
+        "LINKER:/MANIFESTINPUT:${_glimmer_engine_root}/cmake/strata-utf8.manifest")
+    endif()
+  endif()
+endfunction()
+
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(_glimmer_standalone ON)
   if(APPLE)
@@ -345,9 +362,7 @@ if(STRATA_ENABLE_SYCL)
     ${_glimmer_cpu_ffn_srcs}
     ${_glimmer_sycl_srcs}
   )
-  if(COMMAND strata_utf8_manifest)
-    strata_utf8_manifest(strata-glimmer)
-  endif()
+  _glimmer_utf8_manifest(strata-glimmer)
   target_include_directories(strata-glimmer PRIVATE ${_glimmer_sycl_includes})
   target_compile_definitions(strata-glimmer PRIVATE GLIMMER_VERSION="${GLIMMER_VERSION}" STRATA_GLIMMER_SYCL=1)
   if(STRATA_GLIMMER_AVX2 AND MSVC)
@@ -382,9 +397,7 @@ if(STRATA_ENABLE_SYCL)
       glimmer_vision.cpp
       ${_glimmer_cpu_ffn_srcs}
     )
-    if(COMMAND strata_utf8_manifest)
-      strata_utf8_manifest(glimmer_unit_tests)
-    endif()
+    _glimmer_utf8_manifest(glimmer_unit_tests)
     target_include_directories(glimmer_unit_tests PRIVATE ${_glimmer_sycl_includes})
     target_compile_definitions(glimmer_unit_tests PRIVATE GLIMMER_VERSION="${GLIMMER_VERSION}" STRATA_GLIMMER_SYCL=1)
     target_link_libraries(glimmer_unit_tests PRIVATE ${_glimmer_sycl_libs})
@@ -477,13 +490,7 @@ add_executable(strata-glimmer
   ${_glimmer_gpu_srcs}
   ${_glimmer_cpu_ffn_srcs}
 )
-if(COMMAND strata_utf8_manifest)
-  strata_utf8_manifest(strata-glimmer)
-elseif(WIN32 AND STRATA_ENABLE_HIP AND EXISTS "${_glimmer_engine_root}/cmake/strata-utf8.manifest")
-  target_link_options(strata-glimmer PRIVATE
-    "LINKER:/MANIFEST:EMBED"
-    "LINKER:/MANIFESTINPUT:${_glimmer_engine_root}/cmake/strata-utf8.manifest")
-endif()
+_glimmer_utf8_manifest(strata-glimmer)
 if(_glimmer_standalone)
   if(STRATA_ENABLE_HIP)
     set_target_properties(strata-glimmer PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
@@ -563,9 +570,7 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
     list(APPEND _glimmer_unit_test_srcs $<TARGET_OBJECTS:glimmer_sm120_wave2_obj>)
   endif()
   add_executable(glimmer_unit_tests ${_glimmer_unit_test_srcs})
-  if(COMMAND strata_utf8_manifest)
-    strata_utf8_manifest(glimmer_unit_tests)
-  endif()
+  _glimmer_utf8_manifest(glimmer_unit_tests)
   if(_glimmer_standalone)
     set_target_properties(glimmer_unit_tests PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
   endif()
