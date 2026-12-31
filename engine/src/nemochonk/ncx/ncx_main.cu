@@ -11856,14 +11856,18 @@ static int ncx_main_impl(int argc, char** argv) {
         std::printf("prefill %zu tokens: %.3fs (%.1f tok/s)\n", ids.size(), t1 - t0, ids.size() / (t1 - t0));
         std::printf("gen:");
         double tg = now_s();
-        for (int g = 0; g < gen; ++g) {
+        int n = 0;
+        while (n < gen) {
             std::printf(" %d", last);
             std::fflush(stdout);
+            ++n;
+            if (last == 2) break;  // </s>
             e.forward(&last, 1);
             e.logits(0, 1);
             last = e.argmax_row0();
         }
-        if (gen) std::printf("\ndecode %d tokens: %.3fs (%.2f tok/s)\n", gen, now_s() - tg, gen / (now_s() - tg));
+        const double td = std::max(1e-9, now_s() - tg);
+        if (gen) std::printf("\ndecode %d tokens: %.3fs (%.2f tok/s)\n", n, td, n / td);
         else std::printf(" %d\n", last);
         return 0;
     }
