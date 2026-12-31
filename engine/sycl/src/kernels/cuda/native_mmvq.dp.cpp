@@ -2285,7 +2285,7 @@ bool try_wide(const void* weights, const void* x_q8_1, float* y, int n_in, int n
     }
 }
 
-// SYCL port: KREG small-batch kernels for Q4_K, Q5_K, Q6_K and IQ4_XS (STRATA_MMVQ_KREG=1, default off)
+// SYCL port: KREG small-batch kernels for Q4_K, Q5_K, Q6_K and IQ4_XS (STRATA_MMVQ_KREG=1; on by default only on Lunar Lake)
 //
 // K split across the work-group, activations in registers. Lane l of a group owns 32 weights of every row (8 lanes per
 // 256-block, block l / 8, position group g = l % 8: the wide kernels' per-lane split) and loads its NCOLS activation
@@ -2304,8 +2304,15 @@ constexpr int KREG_SG = 16;
 inline bool kreg_env() {   // latched before graph capture
     static const bool v = [] {
         const char* e = std::getenv("STRATA_MMVQ_KREG");
-        const bool on = e && e[0] == '1';
-        if (on) std::fprintf(stderr, "strata: STRATA_MMVQ_KREG=1: Q4_K/Q5_K/Q6_K/IQ4_XS mmvq at 1-8 columns runs the KREG kernels\n");
+        bool on = e && e[0] == '1';
+        if (e == nullptr || e[0] == '\0') {   // unset: on for the Xe2 GPU built into Lunar Lake (Arc 140V: 7% less decode time)
+            try {
+                const sycl::device d = dpct::get_in_order_queue().get_device();
+                on = d.has(sycl::aspect::ext_oneapi_is_integrated_gpu) && intel_gpu_gen(d) == IntelGpuGen::Battlemage && !intel_gpu_xe3(d);
+            } catch (...) {
+            }
+        }
+        if (on) std::fprintf(stderr, "strata: Q4_K/Q5_K/Q6_K/IQ4_XS mmvq at 1-8 columns runs the KREG kernels (STRATA_MMVQ_KREG=0 turns them off)\n");
         return on;
     }();
     return v;
