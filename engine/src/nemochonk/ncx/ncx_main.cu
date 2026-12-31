@@ -4167,11 +4167,17 @@ void Engine::setup_experts() {
         }
     }
 #endif
-#if defined(_WIN32)
-    // Keep the same reserve when the KV grows. Filling the card to the last 128 MiB lets WDDM move engine memory to system RAM without an
-    // error, and every kernel that touches it crawls (#11895).
-    if (!arch.integrated) kv_headroom = std::max(kv_headroom, (size_t)(base_reserve_gib * 1073741824.0));
-#endif
+    // Keep the load-time VRAM reserve / --vram-gib cap when KV grows or the hot pool restores (#11895, #12868).
+    // On Windows, prevents WDDM shared-RAM paging; on Linux/Docker, enforces --vram-reserve-mib / --vram-gib so
+    // long-context KV borrows from the hot expert pool instead of eating into the user's VRAM reserve.
+    if (!arch.integrated) {
+        size_t reserve_floor = (size_t)(base_reserve_gib * 1073741824.0);
+        if (vram_cap_gib > 0.0) {
+            const size_t cap_b = (size_t)(vram_cap_gib * 1073741824.0);
+            if (tb > cap_b) reserve_floor = std::max(reserve_floor, tb - cap_b);
+        }
+        kv_headroom = std::max(kv_headroom, reserve_floor);
+    }
     const double vision_res = vision_loaded_gpu ? 0.0 : vision_gib_plan;
     const size_t post_alloc_reserve = (size_t)((vision_res + mtp_gib_plan) * 1073741824.0) + history_reserve;
     size_t reserve = (size_t)(base_reserve_gib * 1073741824.0) + post_alloc_reserve;
