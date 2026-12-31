@@ -38,6 +38,7 @@ struct MtpState {
     bool loaded = false;
     bool graph_on = true;
     bool look_on = true;
+    bool ordered_costs = false;  // verification mode that owns the window timings
     int hot_experts = 64;
     int topk = 6;
     int W_mtp = 8192;
