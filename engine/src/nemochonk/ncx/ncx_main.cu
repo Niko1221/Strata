@@ -2442,6 +2442,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::set_bw_experts(acfg.bw_experts);
 #if !defined(STRATA_USE_HIP)
             ncx::set_expert_f16(acfg.expert_f16 && arch.cls == ncx::ArchClass::PASCAL_SM60);
+            ncx::set_trunk_s16(acfg.trunk_s16 && !acfg.trunk_dp && arch.cls == ncx::ArchClass::PASCAL_SM60);
 #endif
             ncx::set_grouped_f16(acfg.grouped_f16); ncx::set_grouped_i8(acfg.grouped_i8); ncx::arch_print(arch, acfg); arch_ready = true;
             overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap;

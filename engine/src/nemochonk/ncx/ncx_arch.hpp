@@ -91,6 +91,7 @@ struct ArchConfig {
     bool trunk_dp = false;      // dp4a single-token trunk GEMV with 16-bit activation planes (ncx_sm86_trunk.cuh)
     bool dm_global = true;      // sp-trunk: the dp4a trunk GEMV reads its activation planes from global memory (k_dm_prep + k_gemv_q8dg); false = the shared-memory kernel (NCX_DM_SMEM=1)
     bool expert_f16 = false;    // sm_60 only: FP16 HFMA2 decode experts (ncx_s60_decode.cuh); opt-in, NCX_EXPERT_F16=1
+    bool trunk_s16 = false;     // sm_60 only: 16-bit integer S8_K decode GEMV (ncx_s60_trunk.cuh); opt-in, NCX_TRUNK_S16=1
     int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
     int grouped_dp4a = 0;          // CUDA sm_61+, grouped routed-expert prefill with DP4A X8 (1) or X16 (2); Pascal default = 2, NCX_GROUPED_DP4A=0|1|2
@@ -509,6 +510,7 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_DM_SMEM")) k.dm_global = std::atoi(v) == 0;
     if (const char* v = std::getenv("NCX_EXPERT_INT8")) k.expert_int8 = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_EXPERT_F16")) k.expert_f16 = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_TRUNK_S16")) k.trunk_s16 = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_GROUPED_F16")) k.grouped_f16 = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_BW")) k.bw_experts = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_WY")) k.gdp_wy = std::atoi(v) != 0;
