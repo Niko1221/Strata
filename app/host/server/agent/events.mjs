@@ -489,6 +489,50 @@ export class TurnProjector {
         if (!this.picturesSaid) out.push({ type: 'delta', own: true, text: `\n\n${PICTURES_REFUSED}\n\n`, key: PICTURES_REFUSED, values: [], noteReason: 'pictures-refused' });
         this.picturesSaid = true;
         break;
+      case 'plugin:strata/mcp-progress':
+      case 'mcp/progress': {
+        const callId = d.callId ?? this.running.at(-1);
+        const entry = callId ? this.tools.get(callId) : null;
+        if (!entry) break;
+        const prev = entry.card.progress ?? { current: null, total: null, pct: null, message: null, lines: [] };
+        const current = Number.isFinite(Number(d.progress ?? d.current)) ? Number(d.progress ?? d.current) : prev.current;
+        const total = Number.isFinite(Number(d.total)) && Number(d.total) > 0 ? Number(d.total) : prev.total;
+        const pct = current !== null && total !== null && total > 0 ? Math.max(0, Math.min(100, Math.round((current / total) * 100))) : prev.pct;
+        const message = typeof d.message === 'string' && d.message.trim() ? clip(d.message, 240) : prev.message;
+        const lines = Array.isArray(d.lines)
+          ? d.lines.slice(-40).map(l => clip(l, 240))
+          : (typeof d.message === 'string' && d.message.trim() ? [...(prev.lines ?? []), clip(d.message, 240)].slice(-40) : (prev.lines ?? []));
+        const progress = { current, total, pct, message, lines };
+        const frame = this.#card(callId, { progress });
+        if (message) {
+          this.#status({ phase: 'tool', code: 'mcp-progress', text: pct !== null ? `${message} (${pct}%)` : message, args: { tool: entry.card.name, pct } });
+        }
+        if (frame) out.push(frame);
+        break;
+      }
+      case 'plugin:strata/mcp-task':
+      case 'mcp/task': {
+        const callId = d.callId ?? this.running.at(-1);
+        const entry = callId ? this.tools.get(callId) : null;
+        if (!entry || !d.taskId) break;
+        const status = ['working', 'input_required', 'completed', 'failed', 'cancelled'].includes(String(d.status)) ? String(d.status) : 'working';
+        const statusMessage = typeof d.statusMessage === 'string' && d.statusMessage.trim() ? clip(d.statusMessage, 240) : null;
+        const mcpTask = {
+          taskId: String(d.taskId),
+          status,
+          statusMessage,
+          cancellable: d.cancellable !== false && !['completed', 'failed', 'cancelled'].includes(status),
+        };
+        const patch = { mcpTask };
+        if (status === 'cancelled') patch.state = 'denied';
+        else if (status === 'failed') patch.state = 'error';
+        const frame = this.#card(callId, patch);
+        if (statusMessage) {
+          this.#status({ phase: 'tool', code: 'mcp-task', text: statusMessage, args: { tool: entry.card.name, taskId: mcpTask.taskId, status } });
+        }
+        if (frame) out.push(frame);
+        break;
+      }
       case 'job/settled':
         this.jobEnds.set(d.jobId, jobEnd(d));
         out.push(...this.#endJob(d.jobId));

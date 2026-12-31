@@ -2946,6 +2946,12 @@ async function api(req, res, path, method, url) {
     }
     return answer(() => agent.approve({ chatId: b.sessionId, requestId: b.requestId, callId: b.toolId, decision: b.decision, approvalKey: b.approvalKey, requestedAt: b.requestedAt, forGoals: b.forGoals === true, allowInChat: b.allowInChat === true }), byCode({ 'approval-gone': 409 }));
   }
+  /* G-39 (#12470): Cancel an active MCP 2.0 Task (`tasks/cancel`). */
+  if (is('POST', '/api/chat/mcp-task/cancel')) {
+    const b = await readBody(req);
+    if (typeof b.sessionId !== 'string' || (!b.taskId && !b.toolId)) return error(res, 400, 'sessionId and taskId or toolId are required');
+    return answer(() => agent.cancelMcpTask({ chatId: b.sessionId, callId: b.toolId, taskId: b.taskId }));
+  }
   /* The desktop shell's own choices (#3402, #3477): the port it asks for, the tray, and a desktop notification through the shell. */
   if (path === '/api/locale' && method === 'GET') return json(res, 200, systemLocale());
   if (path === '/api/shell' && method === 'GET') return json(res, 200, await shellState());

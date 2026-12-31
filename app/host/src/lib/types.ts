@@ -537,6 +537,10 @@ export interface ToolCall {
   superseded?: boolean;
   /** The background job this call started and that still runs: the call is done, its command is not. */
   background?: string | null;
+  /** G-39 (#12470): Live MCP 2.0 progress telemetry (`notifications/progress` / `notifications/message`). */
+  progress?: { current?: number | null; total?: number | null; pct?: number | null; message?: string | null; lines?: string[] } | null;
+  /** G-39 (#12470): Active or completed MCP 2.0 Task extension state (`io.modelcontextprotocol/tasks`). */
+  mcpTask?: { taskId: string; status: 'working' | 'input_required' | 'completed' | 'failed' | 'cancelled'; statusMessage?: string | null; cancellable?: boolean } | null;
   /** Nobody knows how the command ended (it was cut off, or the assistant was closed). */
   unsure?: boolean;
   /** The exit code of a command that has ended. */

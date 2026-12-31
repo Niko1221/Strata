@@ -75,7 +75,7 @@ import { composerCap, scrollBehavior } from '../lib/responsive';
 import { relTime, cx, duration, tokens, tps } from '../lib/format';
 import { chosenRemote, hasModelToChat, modelBlocksSend, remoteReadiness, showNoModelHint } from '../lib/composer-model';
 import { restoreChatComposerFocus } from '../lib/composer-focus';
-import { addQuote, branchFrom, branchLimit, changeTrash, clearQuotes, clearUnavailableSelection, continueLast, createSubagentExample, ensureSessionLoaded, flushSessions, forgetWaitingInput, getState, go, markRead, newSession, parkMessage, parkedHere, plainError, pushToast, refreshModelProviders, rememberReceipt, removeQuote, resumeNewDraft, retryChatHistory, retryLast, reviewChat, rewindTo, selectSession, sendMessage, setPreviewPanelClosed, setPreviewTabClosed, setSettingsSection, steerMessage, stopStreaming, stopTimeSkip, takeParked, useStore } from '../lib/store';
+import { addQuote, branchFrom, branchLimit, cancelMcpTask, changeTrash, clearQuotes, clearUnavailableSelection, continueLast, createSubagentExample, ensureSessionLoaded, flushSessions, forgetWaitingInput, getState, go, markRead, newSession, parkMessage, parkedHere, plainError, pushToast, refreshModelProviders, rememberReceipt, removeQuote, resumeNewDraft, retryChatHistory, retryLast, reviewChat, rewindTo, selectSession, sendMessage, setPreviewPanelClosed, setPreviewTabClosed, setSettingsSection, steerMessage, stopStreaming, stopTimeSkip, takeParked, useStore } from '../lib/store';
 import { CopyBtn } from '../components/CopyBtn';
 import { FOLLOW_SLACK, KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, wheelLeavesBottom } from '../lib/follow-scroll';
 import { getSlashCommands } from '../lib/commands';
@@ -1706,10 +1706,10 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
           finishedDurationMs={!m.streaming ? (m.durationMs ?? workLog?.totalDurationMs) : undefined}>
           {stagePriorBlocks.length > 0 && stagePriorBlocks.map(({ block, index }) => renderBlock(block, index))}
           {split > 0 && <Markdown text={m.content.slice(0, split)} onOpenLink={onOpenLink} imageSession={activeSession}/>}
-          {toolRows.filter(t => !outsideStageTool(t) && (t.state === 'error' || t.state === 'denied' || t.unsure || !!t.background)).map(t => <ToolCard key={t.id} tool={t}/>)}
+          {toolRows.filter(t => !outsideStageTool(t) && (t.state === 'error' || t.state === 'denied' || t.unsure || !!t.background || !!t.progress || !!t.mcpTask)).map(t => <ToolCard key={t.id} tool={t} sessionId={activeSession}/>)}
         </StageChecklist>}
       {toolRows.filter(outsideStageTool)
-        .map(t => <ToolCard key={t.id} tool={t}/>)}
+        .map(t => <ToolCard key={t.id} tool={t} sessionId={activeSession}/>)}
 
       {!(m.timeSkipId && timeSkipReal && !timeSkipDone) && (planCard || recoverable || !!m.error || hasWorkLogRow || hasVisibleBlocks || hasVisibleMarkdown || !!m.drafts?.length) ? <div className="st-bubble">
         {planCard ? <PlanCard chatId={activeSession} planId={m.planId!}/> : null}
@@ -1835,8 +1835,48 @@ function SentQuotes({ quotes, numbered, sources, exists }: { quotes: string[]; n
     })}</div>;
     return <div className="sent-quotes" data-open={open || undefined}>{quotes.map((q, i) => <button type="button" key={i} className="sent-quote" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}><span className="xs muted">{tr("Quoted")}</span><span className="sent-quote__text">{q}</span></button>)}</div>;
 }
-/** A tool call that runs, has ended or was refused. */
-function ToolCard({ tool: t }: { tool: ToolCall }) {
-    const running = t.state === 'running' || !!t.background;
-    return <details className="disclosure tool-summary" data-running={running || undefined}><summary><Icon name="chevron" size={14}/>{tr(t.verb ?? t.name)}{t.target ? <><span>·</span><span className="tool-summary__target" title={t.target}>{t.target}</span></> : null}<span>·</span>{running ? <span className="tool-summary__run" role="status">{tr("Running\u2026")}</span> : <><Icon name={t.state === 'denied' || t.state === 'error' ? 'x' : 'check'} size={14}/>{tr(t.state === 'denied' ? 'Denied' : t.unsure ? 'Unconfirmed' : t.state === 'error' ? 'Failed' : t.live && t.state === 'done' && t.approved ? 'Approved' : 'Done')}</>}</summary><div><code>{t.preview}</code><p className="small muted">{tr(t.result ?? t.effect)}</p></div></details>;
+/** A tool call that runs, has ended or was refused. Displays live MCP 2.0 progress telemetry & cancellable Tasks (#12470 / G-39). */
+function ToolCard({ tool: t, sessionId }: { tool: ToolCall; sessionId?: string | null }) {
+    const [cancelling, setCancelling] = useState(false);
+    const running = t.state === 'running' || !!t.background || t.mcpTask?.status === 'working' || t.mcpTask?.status === 'input_required';
+    const pct = typeof t.progress?.pct === 'number' && Number.isFinite(t.progress.pct) ? Math.max(0, Math.min(100, t.progress.pct)) : null;
+    const taskActive = !!t.mcpTask && (t.mcpTask.status === 'working' || t.mcpTask.status === 'input_required');
+    const taskLabel = t.mcpTask?.status === 'input_required' ? 'Waiting for input'
+      : t.mcpTask?.status === 'cancelled' ? 'Cancelled'
+      : t.mcpTask?.status === 'failed' ? 'Failed'
+      : t.mcpTask?.status === 'completed' ? 'Completed'
+      : 'Working';
+    const onCancelTask = () => {
+        if (!sessionId || !t.mcpTask?.taskId || cancelling) return;
+        setCancelling(true);
+        void cancelMcpTask(sessionId, t.id, t.mcpTask.taskId)
+          .catch(e => pushToast('error', tr('Could not cancel task'), plainError(e)))
+          .finally(() => setCancelling(false));
+    };
+    return <details className="disclosure tool-summary" data-running={running || undefined} open={!!(running && (t.progress || t.mcpTask)) || undefined}>
+      <summary>
+        <Icon name="chevron" size={14}/>{tr(t.verb ?? t.name)}
+        {t.target ? <><span>·</span><span className="tool-summary__target" title={t.target}>{t.target}</span></> : null}
+        <span>·</span>
+        {running ? <span className="tool-summary__run" role="status">{pct !== null ? `${pct}%` : tr("Running\u2026")}</span> : <><Icon name={t.state === 'denied' || t.state === 'error' ? 'x' : 'check'} size={14}/>{tr(t.state === 'denied' ? 'Denied' : t.unsure ? 'Unconfirmed' : t.state === 'error' ? 'Failed' : t.live && t.state === 'done' && t.approved ? 'Approved' : 'Done')}</>}
+      </summary>
+      <div>
+        {t.progress && <div className="tool-mcp-progress" role="status">
+          <div className="tool-mcp-progress__bar" data-indeterminate={running && pct === null ? 'true' : undefined}>
+            <i style={{ width: `${pct ?? 100}%` }}/>
+          </div>
+          <div className="tool-mcp-progress__meta">
+            <span>{t.progress.message || tr('Running\u2026')}</span>
+            {pct !== null && <strong className="num">{pct}%</strong>}
+          </div>
+          {!!t.progress.lines?.length && t.progress.lines.length > 1 && <pre className="tool-mcp-progress__log">{t.progress.lines.join('\n')}</pre>}
+        </div>}
+        {t.mcpTask && <div className="tool-mcp-task">
+          <span><strong>{tr(taskLabel)}</strong>{t.mcpTask.statusMessage ? <> · {t.mcpTask.statusMessage}</> : null}</span>
+          {taskActive && t.mcpTask.cancellable && sessionId && <Btn size="sm" variant="ghost" disabled={cancelling} onClick={onCancelTask}>{tr(cancelling ? 'Cancelling…' : 'Cancel task')}</Btn>}
+        </div>}
+        <code>{t.preview}</code>
+        <p className="small muted">{tr(t.result ?? t.effect)}</p>
+      </div>
+    </details>;
 }

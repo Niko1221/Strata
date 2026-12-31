@@ -25,6 +25,7 @@ import { keysIn } from './check-runner.mjs';
 import { serveGoals } from './goal-link.mjs';
 import { HarnessProcess, resolveHarness, redact, removeRecordFile, stopStaleAgent, settleStaleAgent, confirmedOffline } from './harness-runtime.mjs';
 import { StatusReporter } from './status.mjs';
+import { McpTaskManager } from './mcp-tasks.mjs';
 import { shippedCatalog } from './shipped-models.mjs';
 import { checkRuleFiles } from './rule-files.mjs';
 import { buildProfile, routeFor, MODE_PRESETS, modeOf, narrower, effortOf, localOutputBudget, compactionThreshold, mcpSkippedNotices } from './profile.mjs';
@@ -242,6 +243,16 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
   // G-21 (#9656): Ephemeral session-scoped "Allow edits in this chat" grants (never persisted across restarts).
   const chatGrantsPath = join(root, 'chat-grants.json');
   const chatEditGrants = new Map(); // harnessSessionId -> grantedAtMs
+  // G-39 (#12470): MCP 2.0 Tasks & live progress manager (heartbeats keep long-running MCP tool turns alive).
+  const mcpTasks = new McpTaskManager({
+    onHeartbeat: ({ callId }) => {
+      for (const c of chats.values()) {
+        if (c.turn && !c.turn.finished && (!callId || c.turn.projector?.tools?.has?.(callId))) {
+          c.turn.lastActivity = c.turn.heard = Date.now();
+        }
+      }
+    },
+  });
   function syncChatGrants() {
     try {
       mkdirSync(root, { recursive: true });
@@ -1996,6 +2007,14 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
           break;
         case 'tool/call':
           if (d.name === 'subagent' || d.name === 'subagent_fork' || d.name === 'send_message') turn.subagentCalls.set(d.callId, parseArgs(d.arguments));
+          break;
+        case 'plugin:strata/mcp-progress':
+        case 'mcp/progress':
+        case 'plugin:strata/mcp-task':
+        case 'mcp/task':
+          // G-39 (#12470): Live MCP progress & task status updates serve as watchdog heartbeats.
+          turn.lastActivity = turn.heard = Date.now();
+          turn.idleSince = 0;
           break;
         case 'job/registered': if (!turn.rests) turn.ownJobs?.add(d.jobId); turn.jobs.set(d.jobId, { id: d.jobId, call: d.toolCall?.callId ?? null, left: false, since: Date.now(), asked: turn.advancing, label: String(d.label ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) }); saveJobs(); break;
         case 'job/settled': { endCard(c, d.jobId, jobEnd(d)); const since = turn.jobs.get(d.jobId)?.since; if (since) tracker.ran(since); jobOver(d.jobId); if (d.cause !== 'teardown') saveJobs(); break; }
@@ -3896,9 +3915,26 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
       ?? null;
   }
 
+  async function cancelMcpTask({ chatId, callId, taskId }) {
+    if (taskId) {
+      const res = await mcpTasks.cancelTask(taskId);
+      if (res.ok) return res;
+    }
+    const c = chats.get(chatId);
+    const turn = c?.turn;
+    if (turn && !turn.finished && rt?.hp.running && turn.sessionId) {
+      // Fall back to signalling cancellation on the active tool/session if the task lives inside the Harness MCP client.
+      try {
+        await boundedRpc(rt, 'session/cancel', { sessionId: turn.sessionId, ...(callId ? { callId } : {}), ...(taskId ? { taskId } : {}) });
+        return { ok: true, taskId: taskId ?? null, callId: callId ?? null };
+      } catch { /* fall through */ }
+    }
+    return { ok: false, reason: 'not-found' };
+  }
+
   return {
     whenOffline, archiveSession, closeRuntime, releaseSessions, ownedSessions: ownership.owned, sessionOwner: ownership.owner, sessionInventory: ownership.inventory, sessionHealth: ownership.health,
-    reserveRequest, purgeReceipts: receipts.purge, requestReceipt: receipts.receipt, prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion: via(answerQuestion), goalState, goalControl, goalOutcome, endGoal, goesFirst, clean, oldGoals: () => [...goals.plans.keys()].map(chat => ({ chat, folder: sessionMap[chat]?.cwd ?? null })), harnessDir, toolServerFaults, status, turnOf, runningTurns, wokenTurns, attach: via(attach), cardEnds, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, noteModelBytes, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage: via(steerMessage), queueMessage: via(queueMessage), cancelQueued: via(cancelQueued), takeQueue: (id, o) => takeQueue(at(id), o), keepQueue: (id, list) => { const had = queues.get(id) ?? []; queues.set(id, [...list.filter(m => !had.some(x => x.id === m.id)), ...had]); holdNarrow(id, ownership.picks.get(id)); onQueue(id, queueView(id)); }, holdQueue, forget, approve: via(approve), setMode, sayMode, modeNumber, chatModes, stop: (id, o = {}) => { const to = at(id, o.requestId), c = chats.get(to); if (c?.turn || c?.starting) c.goalCall?.('stop'); return stop(to, o); }, pendingFor: id => [id, ...goalChats(id).map(c => c.id)].flatMap(pendingFor), pendingAll, claimTool, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, chatIdOfSession: chatOfSession, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, goalFolder: (id, requestId) => { const t = chats.get(at(id, requestId))?.turn; return t?.goalCall ? t.workspacePath : null; }, isRunning: id => isRunning(id) || goalChats(id).some(c => isRunning(c.id)), isTalking: isRunning, _debug: () => ({ rt, sessionMap, chats }),
+    reserveRequest, purgeReceipts: receipts.purge, requestReceipt: receipts.receipt, prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion: via(answerQuestion), goalState, goalControl, goalOutcome, endGoal, goesFirst, clean, oldGoals: () => [...goals.plans.keys()].map(chat => ({ chat, folder: sessionMap[chat]?.cwd ?? null })), harnessDir, toolServerFaults, status, turnOf, runningTurns, wokenTurns, attach: via(attach), cardEnds, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, noteModelBytes, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage: via(steerMessage), queueMessage: via(queueMessage), cancelQueued: via(cancelQueued), takeQueue: (id, o) => takeQueue(at(id), o), keepQueue: (id, list) => { const had = queues.get(id) ?? []; queues.set(id, [...list.filter(m => !had.some(x => x.id === m.id)), ...had]); holdNarrow(id, ownership.picks.get(id)); onQueue(id, queueView(id)); }, holdQueue, forget, approve: via(approve), cancelMcpTask, mcpTasks, setMode, sayMode, modeNumber, chatModes, stop: (id, o = {}) => { const to = at(id, o.requestId), c = chats.get(to); if (c?.turn || c?.starting) c.goalCall?.('stop'); return stop(to, o); }, pendingFor: id => [id, ...goalChats(id).map(c => c.id)].flatMap(pendingFor), pendingAll, claimTool, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, chatIdOfSession: chatOfSession, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, goalFolder: (id, requestId) => { const t = chats.get(at(id, requestId))?.turn; return t?.goalCall ? t.workspacePath : null; }, isRunning: id => isRunning(id) || goalChats(id).some(c => isRunning(c.id)), isTalking: isRunning, _debug: () => ({ rt, sessionMap, chats }),
   };
 }
 

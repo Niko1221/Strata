@@ -3965,6 +3965,11 @@ export function resolveTool(messageId: string, toolId: string, approved: boolean
   }) });
 }
 
+/** G-39 (#12470): Cancel an active MCP 2.0 Task (`tasks/cancel`). */
+export async function cancelMcpTask(sessionId: string, toolId: string, taskId: string) {
+  await api.post('/api/chat/mcp-task/cancel', { sessionId, toolId, taskId });
+}
+
 /* ------------------------------------------------------------------- routes */
 
 export function go(route: Route, param?: string) {

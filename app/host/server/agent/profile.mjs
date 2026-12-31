@@ -501,7 +501,7 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
     ...(subagentRoutes.length ? [{ id: 'subagent-model-selection-settings', config: { enabled: true, allowedModels: routes.flatMap(r => [r.route, ...Object.values(r.shaped ?? {})].map(provider => ({ provider, model: r.modelId }))) } },
       { insert: [plugin('strata-models', { routes: subagentRoutes, ...(tools.paidHelpers === true ? { paidHelpers: true, settings: tools.toolFile } : {}) })] }] : []),
     ...(hostRows.length ? [{ insert: [plugin('strata-session-context')] }] : []),
-    ...(mcp.length || ownRows.length ? [{ insert: [...mcp, ...ownRows] }] : []),
+    ...(mcp.length || ownRows.length ? [{ insert: [...mcp, ...ownRows, plugin('strata-mcp-telemetry')] }] : []),
     // Three tools for the resources of tool servers. The app's own servers have none.
     ...(mcp.length ? [] : [{ id: 'mcp-resources', disabled: true }]),
     ...webRows,
