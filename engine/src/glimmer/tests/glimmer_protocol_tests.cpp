@@ -501,6 +501,27 @@ void test_staggered_prefill_gate() {
     std::printf("[PASS] test_staggered_prefill_gate\n");
 }
 
+void test_sm86_pool_choice() {
+    const uint64_t M = 1024ull * 1024ull, large = 256 * M;
+    // 3+ cards: the budget decides; 3 GiB free alone no longer promotes the pool (review table: 3071/3072/3073 MiB).
+    for (uint64_t f : {3071ull, 3072ull, 3073ull})
+        CHECK(glimmer_sm86_pool_bytes(3, f * M, 4000 * M, 32 * M, large) == 64 * M, "pool: 3 cards, budget short -> 64 MiB");
+    CHECK(glimmer_sm86_pool_bytes(3, 5000 * M, 4000 * M, 32 * M, large) == large, "pool: 3 cards, budget fits -> 256 MiB");
+    CHECK(glimmer_sm86_pool_bytes(8, 900 * M, 4000 * M, 32 * M, large) == 32 * M, "pool: little free -> unchanged");
+    // 1-2 cards keep the 3 GiB rule.
+    CHECK(glimmer_sm86_pool_bytes(2, 3072 * M, ~0ull, 32 * M, large) == large, "pool: 2 cards, 3 GiB -> 256 MiB");
+    CHECK(glimmer_sm86_pool_bytes(2, 3071 * M, 0, 32 * M, large) == 64 * M, "pool: 2 cards, under 3 GiB -> 64 MiB");
+    // Work estimate counts only the layers placed on the card.
+    GlimmerPlacementPlan pl;
+    pl.kv_resident_layers = 13;
+    pl.global_kv_vram_bytes = 13 * 100 * M;
+    pl.swa_kv_bytes = static_cast<uint64_t>(kGlimmerSwaLayers) * 10 * M;
+    const uint64_t a = glimmer_card_work_bytes(pl, 4, 12, 1024, false), b = glimmer_card_work_bytes(pl, 3, 13, 1024, false);
+    CHECK(a - b == 90 * M, "work: one global layer more, one SWA layer less = +90 MiB");
+    CHECK(glimmer_card_work_bytes(pl, 4, 12, 1024, true) - a == 256 * M, "work: the last card adds the drafter buffers");
+    std::printf("[PASS] test_sm86_pool_choice\n");
+}
+
 #ifndef _WIN32
 // ---- Request lanes: same-slot reuse right after a lane frees its slot (host stub engine) ----
 struct LaneStubStats { int cached_tokens = 0; double pp_s = 0.0; int drafts_accepted = 0; int drafts_offered = 0; };
@@ -600,6 +621,7 @@ int main() {
     test_e9_wide24_wide32_suffix_burst();
     test_ncard_layer_split_and_placement();
     test_staggered_prefill_gate();
+    test_sm86_pool_choice();
 #ifndef _WIN32
     test_lane_same_slot_reuse();
 #endif
