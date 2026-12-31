@@ -250,6 +250,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                          SKIP_RETURN_CODE 77)
     set_tests_properties(qsa_merge_daily_parity_daily PROPERTIES ENVIRONMENT "STRATA_ATTN_DAILY=1"
                          SKIP_RETURN_CODE 77)
+    if(STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+      foreach(tc IN ITEMS 0 1)
+        add_test(NAME qsa_merge_ada_gate_tc${tc} COMMAND qsa_merge_daily_parity --ada-gate)
+        set_tests_properties(qsa_merge_ada_gate_tc${tc} PROPERTIES SKIP_RETURN_CODE 77
+                             ENVIRONMENT "STRATA_ATTN_DAILY=1;STRATA_QSA_DEC_FP16TC=${tc}")
+      endforeach()
+    endif()
     # the prompt path's block scores on the thread-per-head kernel (Turing) against the warp kernel, bitwise
     add_executable(qsa_scores_parity src/kernels/qsa_scores_parity.cpp)
     target_include_directories(qsa_scores_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

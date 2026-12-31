@@ -24,6 +24,11 @@
 
 #include "strata/kernels/native_qsa.hpp"
 #include <cuda_runtime.h>
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+#include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/qsa.hpp"
+#include <cfloat>
+#endif
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -164,4 +169,123 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
     gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
     check_launch();
 }
+
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+
+// This TU is built with --use_fast_math, as is native_mmvq.cu.  The merge it
+// replaces is not. Pin the merge's IEEE operations, including subnormal handling.
+// qsa_decode_attn.cu emits ex2.approx.f32 for __expf, whereas this TU would emit
+// ex2.approx.ftz.f32. A tiny normalized weight may still multiply
+// a large partial, so retain the full non-FTZ instruction sequence.
+namespace {
+__device__ __forceinline__ float merge_max_rn(float x, float y) {
+    float z;
+    asm("max.f32 %0,%1,%2;" : "=f"(z) : "f"(x), "f"(y));
+    return z;
+}
+__device__ __forceinline__ float merge_weight(float m, float M) {
+    float w;
+    asm("{ .reg .f32 d;\n"
+        "  sub.rn.f32 d, %1, %2;\n"
+        "  mul.rn.f32 d, d, 0f3FB8AA3B;\n"
+        "  ex2.approx.f32 %0, d; }"
+        : "=f"(w) : "f"(m), "f"(M));
+    return w;
+}
+__device__ __forceinline__ float merge_fma_rn(float x, float y, float z) {
+    float out;
+    asm("fma.rn.f32 %0,%1,%2,%3;" : "=f"(out) : "f"(x), "f"(y), "f"(z));
+    return out;
+}
+__device__ __forceinline__ float merge_normalize(float acc, float L) {
+    // IEEE L > 0, including positive subnormals, excluding NaNs.
+    const unsigned bits = __float_as_uint(L);
+    if (!bits || bits > 0x7f800000u) return 0.0f;
+    float out;
+    asm("div.rn.f32 %0,%1,%2;" : "=f"(out) : "f"(acc), "f"(L));
+    return out;
+}
+
+struct alignas(4) MergeQ81 {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(MergeQ81) == 36, "native Q8_1 layout");
+
+// Each CTA owns 4 Q8_1 blocks. At T=1 the grid has 32 CTAs.
+// pm and pl are strided by 8 across chunks. Read each scalar once per CTA.
+// Fetch partial sums while computing the max, then share the weights.
+// The sign sentinel skips a masked accumulator even if its contents are NaN.
+__global__ void __launch_bounds__(128) sm89_merge_gate_kernel(
+        const float* __restrict__ scratch, const int32_t* __restrict__ steps,
+        const float* __restrict__ q_full, MergeQ81* __restrict__ dst,
+        int stride) {
+    constexpr int NC = 33, NH = 16, D = 256, GROUP = 8;
+    const int row = blockIdx.y;
+    const int h = blockIdx.x;
+    const int t = threadIdx.x;
+    const int d = 128 * int(blockIdx.z) + t;
+    const int i = (row * NH + h) * D + d;
+    const int width = steps[row * kStepCount + kStepWidth];
+    const int n = width <= 0 ? 0 : min(NC, 1 + (width - 1) / 64);
+    const int base = (h / GROUP) * NC * GROUP + (h % GROUP);
+    const float* const row_data = scratch + row * stride;
+    const float* const pm = row_data + NC * NH * D + base;
+    const float* const pl = pm + NC * NH;
+    const float* const pa = row_data + base * D + d;
+    const float raw = q_full[(i / D) * (2 * D) + D + d];
+
+    __shared__ float m[NC], l[NC], wt[NC];
+    if (t < NC) {
+        m[t] = t < n ? pm[t * GROUP] : -FLT_MAX;
+        l[t] = t < n ? pl[t * GROUP] : 0.0f;
+    }
+    float a[NC];
+    if (n == NC) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) a[c] = pa[c * GROUP * D];
+    } else {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) a[c] = c < n ? pa[c * GROUP * D] : 0.0f;
+    }
+    __syncthreads();
+    if (t < NC) {
+        float M = -FLT_MAX;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) M = merge_max_rn(M, m[c]);
+        wt[t] = m[t] == -FLT_MAX ? -1.0f : merge_weight(m[t], M);
+    }
+    __syncthreads();
+    float L = 0.0f, acc = 0.0f;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float w = wt[c];
+        if (w != -1.0f) {
+            L = merge_fma_rn(l[c], w, L);
+            acc = merge_fma_rn(a[c], w, acc);
+        }
+    }
+    const float val = merge_normalize(acc, L);
+
+    // Same fast-math expression, XOR reduction and finite Q8_1 conversion
+    // as native_mmvq.cu::ad102_qsa_gate_quant_kernel.
+    const float xi = val * (1.0f / (1.0f + expf(-raw)));
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o; o >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32));
+    const float sum = warp_sum(xi);
+    const float sc = q8_1_finite(amax / 127.0f);
+    dst[i / 32].qs[i % 32] = q8_1_quant(xi, sc, amax);
+    if (i % 32 == 0) dst[i / 32].ds = q8_1_ds(sc, sum);
+}
+} // namespace
+
+void sm89_merge_gate_launch(const float* scratch, const int32_t* steps, const float* q_full,
+                            void* dst, int rows, int stride, void* stream) {
+    sm89_merge_gate_kernel<<<dim3(16, unsigned(rows), 2), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        scratch, steps, q_full, static_cast<MergeQ81*>(dst), stride);
+    check_launch();
+}
+#endif
 } // namespace strata::kernels

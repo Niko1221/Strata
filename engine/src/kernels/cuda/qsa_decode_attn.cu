@@ -4105,6 +4105,35 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
 }
 
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+void sm89_merge_gate_launch(const float* scratch, const int32_t* steps, const float* q_full,
+                            void* dst, int rows, int stride, void* stream);
+
+bool sm89_qsa_merge_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                          int64_t cap, const QsaShapes& s, float* scratch, const float* q_full,
+                          void* dst, int64_t n_q, void* stream) {
+    if (n_q < 1 || n_q > 6 || cap != 2051 || s.n_head != 16 || s.n_head_kv != 2 || s.head_dim != 256 ||
+        s.page_size != 4 || G != 8 || HD != 256 || CHUNK != 64 || !stream || !q || !ids || !steps || !scratch ||
+        !q_full || !dst || reinterpret_cast<uintptr_t>(dst) % 4 || !pools.page_table ||
+        !pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale || attn_kernel_mode(pools) != 1 ||
+        !pre75_attn() || !attn_merge_v2()) return false;
+
+    static strata::core::PerDeviceFlag<> supported;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || !supported.get(dev, [](int d) {
+            cudaDeviceProp p{};
+            return cudaGetDeviceProperties(&p, d) == cudaSuccess &&
+                   p.major == 8 && p.minor == 9 && p.multiProcessorCount == 66;
+        })) return false;
+
+    strata::dispatch::Stats::get().note("kv_decode_int8");
+    strata::dispatch::Stats::get().note("qsa_merge_gate_q8");
+    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, static_cast<cudaStream_t>(stream), -1);
+    sm89_merge_gate_launch(scratch, steps, q_full, dst, int(n_q), int(qsa_decode_attn_scratch_floats(cap, s)), stream);
+    return true;
+}
+#endif
+
 void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, const int32_t* ids,
                                     const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch,
                                     const float* q_full, void* x_q8_1, int64_t n_q, void* stream) {

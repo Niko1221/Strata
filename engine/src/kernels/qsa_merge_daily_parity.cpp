@@ -28,6 +28,10 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#if defined(STRATA_Q4_LITE)
+#include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -214,6 +218,42 @@ struct Harness {
         k::qsa_decode_attn_chunks_only(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, c.n_q, 0, nullptr);
     }
 
+#if defined(STRATA_Q4_LITE)
+    bool check_gate(const Case& c) {
+        const size_t n = size_t(c.n_q * s.n_head * s.head_dim);
+        const size_t bytes = n / 32 * 36;
+        std::mt19937 rng(1849);
+        std::vector<float> gate(2 * n);
+        for (auto& x : gate) x = float(int(rng() % 8193) - 4096) / 512.f;
+        float* full = upload(gate);
+        auto* want = dalloc<uint8_t>(bytes);
+        auto* got = dalloc<uint8_t>(bytes);
+        cudaStream_t stream;
+        ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "gate stream");
+        ck(cudaDeviceSynchronize(), "gate inputs");
+        // Use the selected chunk kernel for both paths. FP16 tensor cores and
+        // the scalar chunk reference can produce different partials.
+        const size_t span = k::qsa_decode_attn_scratch_floats(c.cap, s) * c.n_q * sizeof(float);
+        ck(cudaMemsetAsync(scratch, 0xff, span, stream), "reference scratch");
+        k::qsa_decode_attn_batch(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, attn_old, c.n_q, stream);
+        k::native_qsa_gate_apply(attn_old, full, attn_new, int(c.n_q * s.n_head), int(s.head_dim), stream);
+        k::native_quantize_q8_1(attn_new, want, int(s.n_head * s.head_dim), c.n_q, stream);
+        ck(cudaMemsetAsync(got, 0xA5, bytes, stream), "gate sentinel");
+        ck(cudaMemsetAsync(scratch, 0xff, span, stream), "candidate scratch");
+        const bool launched = k::sm89_qsa_merge_batch(q, pools.view(c.fmt, table), ids, steps, c.cap, s,
+                                                      scratch, full, got, c.n_q, stream);
+        ck(cudaStreamSynchronize(stream), "gate result");
+        std::vector<uint8_t> ref(bytes), out(bytes);
+        ck(cudaMemcpy(ref.data(), want, bytes, cudaMemcpyDeviceToHost), "reference Q8_1");
+        ck(cudaMemcpy(out.data(), got, bytes, cudaMemcpyDeviceToHost), "merged Q8_1");
+        ck(cudaStreamDestroy(stream), "gate stream");
+        ck(cudaFree(full), "free gate");
+        ck(cudaFree(want), "free reference");
+        ck(cudaFree(got), "free result");
+        return launched && ref == out;
+    }
+#endif
+
     // true when the two merges' outputs are bit-identical (and the original's has no NaN)
     bool check(const Case& c, long long& nonzero) {
         const int64_t D = s.head_dim, NH = s.n_head;
@@ -356,11 +396,21 @@ void bench(Harness& hx, std::mt19937& rng) {
 int main(int argc, char** argv) {
     int device = 0;
     bool do_bench = false;
+#if defined(STRATA_Q4_LITE)
+    bool test_gate = false;
+#endif
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+#if defined(STRATA_Q4_LITE)
+        else if (std::strcmp(argv[i], "--ada-gate") == 0) test_gate = true;
+#endif
         else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
         else {
+#if defined(STRATA_Q4_LITE)
+            std::fprintf(stderr, "usage: qsa_merge_daily_parity [--device N] [--bench | --ada-gate]\n");
+#else
             std::fprintf(stderr, "usage: qsa_merge_daily_parity [--device N] [--bench]\n");
+#endif
             return 2;
         }
     }
@@ -374,8 +424,34 @@ int main(int argc, char** argv) {
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
     std::printf("qsa_merge_daily_parity on device %d (%s, %d.%d)\n", device, prop.name, prop.major, prop.minor);
 
+#if defined(STRATA_Q4_LITE)
+    if (test_gate && (prop.major != 8 || prop.minor != 9 || prop.multiProcessorCount != 66)) {
+        std::puts("SKIP: gate merge requires 66-SM Ada");
+        return 77;
+    }
+#endif
     std::mt19937 rng(20261004u);
     Harness hx;
+#if defined(STRATA_Q4_LITE)
+    if (test_gate) {
+        hx.init(rng, 6, 2051);
+        int cases = 0;
+        for (int n = 1; n <= 6 && n <= STRATA_VERIFY_MAX_T; ++n) {
+            for (int width : {0, 1, 63, 64, 65, 1023, 1024, 1025, 1984, 2048, 2051}) {
+                Case c{kFmtInt8, 2051, n, std::vector<int32_t>(n, width)};
+                if (n > 1) c.widths.back() = 2051 - width;
+                hx.prepare(c, rng);
+                if (!hx.check_gate(c)) {
+                    std::fprintf(stderr, "FAIL Ada merge with %d rows at width %d\n", n, width);
+                    return 1;
+                }
+                ++cases;
+            }
+        }
+        std::printf("Ada QSA merged gate and Q8_1 output: %d bitwise matches\n", cases);
+        return cases ? 0 : 1;
+    }
+#endif
     hx.init(rng, 7, 32768);
 
     // 1023 / 1024 / 1025 and 16383 / 16385: the v2 merge's U = 16 chunks x 64 cells block edges
