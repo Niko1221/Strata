@@ -2526,6 +2526,64 @@ public:
             }
         }
         ram_experts_loaded_ = ram_plan.size();
+        // INK-09: Pack RAM-resident experts into a single pinned host arena so async PCIe H2D DMAs
+        // (prefetch_async / stage_prefill_async) run zero-bounce on dma_stream_ at full PCIe bandwidth!
+        expert_ram_ptrs_.assign(n_dir, nullptr);
+        if (!ram_plan.empty()) {
+            size_t ram_tot_aligned = 0;
+            for (uint16_t idx : ram_plan) {
+                if (!expert_ram_bodies_[idx].empty()) {
+                    ram_tot_aligned += (expert_ram_bodies_[idx].size() + 63u) & ~size_t(63u);
+                }
+            }
+            const uint64_t host_avail = host_mem_available_bytes();
+#if defined(_WIN32)
+            const uint64_t pin_hard_cap = 16ULL << 30;
+#else
+            const uint64_t pin_hard_cap = 24ULL << 30;
+#endif
+            uint64_t pin_cap = std::min<uint64_t>(ram_tot_aligned, pin_hard_cap);
+            if (host_avail > 0) pin_cap = std::min<uint64_t>(pin_cap, host_avail / 2);
+            pin_cap = (pin_cap + 63u) & ~uint64_t(63u);
+            const char* no_pin_ev = std::getenv("STRATA_HIP_RAM_PIN");
+            const bool allow_pin = !(no_pin_ev && no_pin_ev[0] == '0');
+            void* pin_ptr = nullptr;
+            if (allow_pin && pin_cap >= (16ULL << 20)) {
+                size_t try_b = static_cast<size_t>(pin_cap);
+                while (try_b >= (16ULL << 20)) {
+                    if (hipHostMalloc(&pin_ptr, try_b, hipHostMallocDefault) == hipSuccess && pin_ptr != nullptr) {
+                        h_ram_pinned_arena_ = static_cast<uint8_t*>(pin_ptr);
+                        ram_pinned_bytes_ = try_b;
+                        break;
+                    }
+                    (void)hipGetLastError();
+                    pin_ptr = nullptr;
+                    try_b = (try_b / 2) & ~size_t(63u);
+                }
+            }
+            size_t pin_off = 0;
+            size_t n_pinned = 0;
+            for (uint16_t idx : ram_plan) {
+                auto& v = expert_ram_bodies_[idx];
+                if (v.empty()) continue;
+                const size_t aligned = (v.size() + 63u) & ~size_t(63u);
+                if (h_ram_pinned_arena_ != nullptr && pin_off + aligned <= ram_pinned_bytes_) {
+                    uint8_t* dst = h_ram_pinned_arena_ + pin_off;
+                    std::memcpy(dst, v.data(), v.size());
+                    expert_ram_ptrs_[idx] = dst;
+                    pin_off += aligned;
+                    ++n_pinned;
+                    v.clear();
+                    v.shrink_to_fit();
+                } else {
+                    expert_ram_ptrs_[idx] = v.data();
+                }
+            }
+            if (n_pinned > 0) {
+                std::fprintf(stderr, "[ink-hip] pinned RAM expert arena: %.2f GiB (%zu/%zu RAM experts pinned for zero-bounce async PCIe DMA)\n",
+                             static_cast<double>(pin_off) / 1073741824.0, n_pinned, ram_plan.size());
+            }
+        }
         if (model.kind == ModelSourceKind::Strata && vram_experts_loaded_ + ram_experts_loaded_ < n_dir && max_exp_bytes > 0) {
             std::vector<InkColdExpertDesc> cdescs(n_dir);
             const uint64_t sec4_off = model.rd.header().sections[4].file_offset;
@@ -2565,11 +2623,17 @@ public:
         layer_all_ep2_.assign(c_.n_phys, true);
         layer_gu_class_.assign(c_.n_phys, 3);
         layer_dn_class_.assign(c_.n_phys, 3);
+        layer_vram_gu_class_.assign(c_.n_phys, 3);
+        layer_vram_dn_class_.assign(c_.n_phys, 3);
+        layer_vram_count_.assign(c_.n_phys, 0);
         for (int il = 0; il < c_.n_phys; ++il) {
             std::vector<GpuExpertDesc> tbl(c_.n_experts);
             std::vector<GpuExpertDesc> peer_tbl(ep2_active_ ? c_.n_experts : 0);
             bool all_gu_sk = true, all_gu_sf4 = true, all_gu_mx8 = true;
             bool all_dn_sk = true, all_dn_sf4 = true, all_dn_mx8 = true;
+            bool vram_gu_sk = true, vram_gu_sf4 = true, vram_gu_mx8 = true;
+            bool vram_dn_sk = true, vram_dn_sf4 = true, vram_dn_mx8 = true;
+            int vram_cnt = 0;
             for (int e = 0; e < c_.n_experts; ++e) {
                 const int dir_idx = model.dir_index_of[il * c_.n_experts + e];
                 GpuExpertDesc d{};
@@ -2582,12 +2646,13 @@ public:
                     d.dn_offset = dir[dir_idx].dn_offset;
                     d.gu_code = dir[dir_idx].gu_code_id;
                     d.dn_code = dir[dir_idx].dn_code_id;
-                    if (d.gu_code != CODE_SF4) all_gu_sf4 = false;
-                    if (d.gu_code != CODE_MX8) all_gu_mx8 = false;
-                    if (d.gu_code == CODE_SF4 || d.gu_code == CODE_MX8 || d.gu_code == CODE_GGUF_RAW) all_gu_sk = false;
-                    if (d.dn_code != CODE_SF4) all_dn_sf4 = false;
-                    if (d.dn_code != CODE_MX8) all_dn_mx8 = false;
-                    if (d.dn_code == CODE_SF4 || d.dn_code == CODE_MX8 || d.dn_code == CODE_GGUF_RAW) all_dn_sk = false;
+                    ++vram_cnt;
+                    if (d.gu_code != CODE_SF4) { all_gu_sf4 = false; vram_gu_sf4 = false; }
+                    if (d.gu_code != CODE_MX8) { all_gu_mx8 = false; vram_gu_mx8 = false; }
+                    if (d.gu_code == CODE_SF4 || d.gu_code == CODE_MX8 || d.gu_code == CODE_GGUF_RAW) { all_gu_sk = false; vram_gu_sk = false; }
+                    if (d.dn_code != CODE_SF4) { all_dn_sf4 = false; vram_dn_sf4 = false; }
+                    if (d.dn_code != CODE_MX8) { all_dn_mx8 = false; vram_dn_mx8 = false; }
+                    if (d.dn_code == CODE_SF4 || d.dn_code == CODE_MX8 || d.dn_code == CODE_GGUF_RAW) { all_dn_sk = false; vram_dn_sk = false; }
                 } else if (ep2_active_ && dir_idx >= 0 && peer_expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) {
                     pd.body = peer_expert_gpu_arena_.dev_ptr + peer_expert_gpu_offset_[dir_idx];
                     pd.dn_offset = dir[dir_idx].dn_offset;
@@ -2605,6 +2670,9 @@ public:
             }
             layer_gu_class_[il] = all_gu_sk ? 0 : (all_gu_sf4 ? 1 : (all_gu_mx8 ? 2 : 3));
             layer_dn_class_[il] = all_dn_sk ? 0 : (all_dn_sf4 ? 1 : (all_dn_mx8 ? 2 : 3));
+            layer_vram_count_[il] = vram_cnt;
+            layer_vram_gu_class_[il] = (vram_cnt > 0) ? (vram_gu_sk ? 0 : (vram_gu_sf4 ? 1 : (vram_gu_mx8 ? 2 : 3))) : 3;
+            layer_vram_dn_class_[il] = (vram_cnt > 0) ? (vram_dn_sk ? 0 : (vram_dn_sf4 ? 1 : (vram_dn_mx8 ? 2 : 3))) : 3;
             h_layer_exps_[il] = tbl;
             if (!upload_raw(d_layer_exps_[il], tbl.data(), tbl.size() * sizeof(GpuExpertDesc), err)) return false;
             if (ep2_active_) {
@@ -11798,27 +11866,57 @@ private:
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                     d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
             } else if (hybrid_.active() && B <= 16) {
-                // Fast Path B1: Strata Predictive CPU/RAM Hybrid Decode!
-                // Coherent Host Doorbell + Spin-Wait AVX-512/AVX2 CPU Worker Pool overlapped with GPU VRAM + Elastic Cache + 3x-Loop Predictive Async DMA Prefetch!
+                // Fast Path B1 (INK-09): Zero-Bubble Async CPU/RAM Hybrid Decode!
+                // 1. Copy route/activation D2H on d2h_stream_ WHILE launching ALL VRAM-resident experts immediately
+                //    on stream_ (8x-parallel k_moe_direct_w2_par + k_moe_direct_reduce, ZERO pre-launch host stall!).
+                // 2. Host syncs ONLY ev_d2h_done (not GPU MoE!) -> dispatches CPU AVX-512/AVX2 pool + ElasticCache
+                //    + double-buffered MX8 DMA in true parallel with the running GPU VRAM experts!
                 const double hp_t0 = hyb_prof_.on ? HybProf::now() : 0.0;
                 if (!hybrid_.ensure_doorbell_cap(B, D, c_.top_k)) {
                     err = "hybrid doorbell resize failed";
                     return false;
                 }
-                if (!hip_ok(hipMemcpyAsync(hybrid_.h_ids(), tk_i, static_cast<size_t>(B) * c_.top_k * 4, hipMemcpyDeviceToHost, stream_), "hyb ids D2H", err) ||
-                    !hip_ok(hipMemcpyAsync(hybrid_.h_ws(),  tk_w, static_cast<size_t>(B) * c_.top_k * 4, hipMemcpyDeviceToHost, stream_), "hyb ws D2H", err) ||
-                    !hip_ok(hipMemcpyAsync(hybrid_.h_x(),   mlpin, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToHost, stream_), "hyb x D2H", err) ||
-                    !hip_ok(hipStreamSynchronize(stream_), "hyb route sync", err)) {
+                if (!hip_ok(hipEventRecord(hybrid_.ev_route_done(), stream_), "hyb ev_route", err) ||
+                    !hip_ok(hipStreamWaitEvent(hybrid_.d2h_stream(), hybrid_.ev_route_done(), 0), "hyb wait_route", err) ||
+                    !hip_ok(hipMemcpyAsync(hybrid_.h_ids(), tk_i, static_cast<size_t>(B) * c_.top_k * 4, hipMemcpyDeviceToHost, hybrid_.d2h_stream()), "hyb ids D2H", err) ||
+                    !hip_ok(hipMemcpyAsync(hybrid_.h_ws(),  tk_w, static_cast<size_t>(B) * c_.top_k * 4, hipMemcpyDeviceToHost, hybrid_.d2h_stream()), "hyb ws D2H", err) ||
+                    !hip_ok(hipMemcpyAsync(hybrid_.h_x(),   mlpin, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToHost, hybrid_.d2h_stream()), "hyb x D2H", err) ||
+                    !hip_ok(hipEventRecord(hybrid_.ev_d2h_done(), hybrid_.d2h_stream()), "hyb ev_d2h", err)) {
+                    return false;
+                }
+
+                // Launch GPU VRAM-resident experts IMMEDIATELY on stream_ (zero wait for host scan!)
+                float* y_part = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
+                bool mlpf16_ready = fused_router_f16;
+                if (layer_vram_count_[ip] > 0) {
+                    const GpuExpertDesc* d_vram_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+                    if (!mlpf16_ready) {
+                        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                        mlpf16_ready = true;
+                    }
+                    k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                        d_vram_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                        B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                        d_vram_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                        y_part, B, c_.top_k, D, c_.inter);
+                    k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        y_part, tk_w, moeout, B, c_.top_k, D);
+                } else {
+                    (void)hipMemsetAsync(moeout, 0, static_cast<size_t>(B) * D * 4, stream_);
+                }
+
+                // Wait ONLY on tiny route/activation D2H copy (GPU VRAM MoE keeps running concurrently!)
+                if (!hip_ok(hipEventSynchronize(hybrid_.ev_d2h_done()), "hyb d2h sync", err)) {
                     return false;
                 }
                 const double hp_t1 = hyb_prof_.on ? HybProf::now() : 0.0;
                 const auto& dir = adj_dir_;
                 const bool is_core_repeat_candidate = (ip >= c_.core_start && ip < c_.core_end && visit < (c_.core_start + 2 * (c_.core_end - c_.core_start)));
 
-                std::vector<GpuExpertDesc> step_exps = h_layer_exps_[ip];
+                std::array<GpuExpertDesc, 128> cache_exps{};
                 std::vector<int> used_cache_dirs;
-                bool any_gpu_exp = false;
-                bool any_cache_patch = false;
+                bool any_cache_hit = false;
                 std::vector<HybridCpuExpertPool::CpuJob> cpu_jobs;
                 std::vector<HybridCpuExpertPool::CpuJob> mx8_stream_jobs;
                 std::vector<std::vector<uint8_t>> disk_fallback_bufs;
@@ -11829,6 +11927,7 @@ private:
                 std::memset(eid_to_mx8, -1, sizeof(eid_to_mx8));
                 const int32_t* h_ids = hybrid_.h_ids();
                 const float*   h_ws  = hybrid_.h_ws();
+                const auto& vram_tbl = h_layer_exps_[ip];
 
                 for (int b = 0; b < B; ++b) {
                     for (int k = 0; k < c_.top_k; ++k) {
@@ -11837,19 +11936,15 @@ private:
                         const int dir_idx = model_->dir_index_of[ip * c_.n_experts + eid];
                         if (dir_idx < 0) continue;
                         if (ep2_active_ && peer_expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) continue;  // handled by GPU 1!
-                        if (step_exps[eid].body != nullptr) {
-                            any_gpu_exp = true;
-                            continue;
-                        }
+                        if (vram_tbl[eid].body != nullptr) continue;  // already executing on stream_!
                         // Probe elastic VRAM cache ring first (non-blocking GPU-side event wait, zero CPU stall!)
                         const uint8_t* cached_dev = hybrid_.probe_ready(dir_idx, stream_);
                         if (cached_dev != nullptr) {
-                            step_exps[eid].body = cached_dev;
-                            step_exps[eid].dn_offset = dir[dir_idx].dn_offset;
-                            step_exps[eid].gu_code = dir[dir_idx].gu_code_id;
-                            step_exps[eid].dn_code = dir[dir_idx].dn_code_id;
-                            any_gpu_exp = true;
-                            any_cache_patch = true;
+                            cache_exps[eid].body = cached_dev;
+                            cache_exps[eid].dn_offset = dir[dir_idx].dn_offset;
+                            cache_exps[eid].gu_code = dir[dir_idx].gu_code_id;
+                            cache_exps[eid].dn_code = dir[dir_idx].dn_code_id;
+                            any_cache_hit = true;
                             used_cache_dirs.push_back(dir_idx);
                             continue;
                         }
@@ -11857,9 +11952,8 @@ private:
                         if (dir[dir_idx].gu_code_id == CODE_MX8 || dir[dir_idx].dn_code_id == CODE_MX8) {
                             int mi = eid_to_mx8[eid];
                             if (mi < 0) {
-                                const uint8_t* host_body = nullptr;
-                                if (!expert_ram_bodies_[dir_idx].empty()) {
-                                    host_body = expert_ram_bodies_[dir_idx].data();
+                                const uint8_t* host_body = host_body_of(dir_idx);
+                                if (host_body != nullptr) {
                                     hybrid_.prefetch_async(dir_idx, host_body, dir[dir_idx].body_bytes, false);
                                 } else if (cold_store_.is_open()) {
                                     int cslot = -1;
@@ -11891,9 +11985,8 @@ private:
                         // S_K / SF4 RAM expert -> dispatch to CPU AVX-512/AVX2 pool + trigger predictive async DMA prefetch!
                         int ji = eid_to_job[eid];
                         if (ji < 0) {
-                            const uint8_t* host_body = nullptr;
-                            if (!expert_ram_bodies_[dir_idx].empty()) {
-                                host_body = expert_ram_bodies_[dir_idx].data();
+                            const uint8_t* host_body = host_body_of(dir_idx);
+                            if (host_body != nullptr) {
                                 hybrid_.prefetch_async(dir_idx, host_body, dir[dir_idx].body_bytes, is_core_repeat_candidate);
                             } else if (cold_store_.is_open()) {
                                 int cslot = -1;
@@ -11923,32 +12016,35 @@ private:
                     }
                 }
 
-                // OVERLAPPED EXECUTION: CPU computes S_K/SF4 RAM experts in DDR5 WHILE GPU computes VRAM + ElasticCache + double-buffered MX8!
+                // OVERLAPPED EXECUTION: CPU computes S_K/SF4 RAM experts in DDR5 WHILE GPU finishes VRAM + ElasticCache + MX8!
+                int hy_slot = 0;
                 if (!cpu_jobs.empty()) {
-                    hybrid_.pool().launch_async(&cpu_jobs, hybrid_.h_x(), hybrid_.h_y(), B, D, c_.inter);
+                    hy_slot = hybrid_.next_hy_slot();
+                    hybrid_.pool().launch_async(&cpu_jobs, hybrid_.h_x(), hybrid_.h_y(hy_slot), B, D, c_.inter);
                 }
                 for (int p_i = 0; p_i < 2 && p_i < static_cast<int>(mx8_stream_jobs.size()); ++p_i) {
                     (void)hybrid_.stage_prefill_async(p_i, mx8_stream_jobs[p_i].body, dir[mx8_stream_jobs[p_i].dir_idx].body_bytes, false);
                 }
-                if (any_gpu_exp) {
-                    const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
-                    if (any_cache_patch) {
-                        const size_t nbytes = step_exps.size() * sizeof(GpuExpertDesc);
-                        std::memcpy(hybrid_.h_step_exps(), step_exps.data(), nbytes);
-                        (void)hipMemcpyAsync(hybrid_.d_step_exps(), hybrid_.h_step_exps(),
-                                             nbytes, hipMemcpyHostToDevice, stream_);
-                        d_exps = hybrid_.d_step_exps();
+                if (any_cache_hit) {
+                    const size_t nbytes = static_cast<size_t>(c_.n_experts) * sizeof(GpuExpertDesc);
+                    hybrid_.wait_step_exps_ready();
+                    std::memcpy(hybrid_.h_step_exps(), cache_exps.data(), nbytes);
+                    (void)hipMemcpyAsync(hybrid_.d_step_exps(), hybrid_.h_step_exps(), nbytes, hipMemcpyHostToDevice, stream_);
+                    hybrid_.mark_step_exps_copied(stream_);
+                    if (!mlpf16_ready) {
+                        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                        mlpf16_ready = true;
                     }
-                    k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                     k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                        hybrid_.d_step_exps(), tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
                         B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                    k_moe_direct_w2_reduce<<<dim3((D + 7) / 8, B), 256, 0, stream_>>>(
-                        d_exps, tk_i, tk_w, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
-                        moeout, B, c_.top_k, D, c_.inter);
+                    k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                        hybrid_.d_step_exps(), tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                        y_part, B, c_.top_k, D, c_.inter);
+                    k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        y_part, tk_w, hybrid_.d_cpu_y(), B, c_.top_k, D);
+                    k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(moeout, hybrid_.d_cpu_y(), moeout, B * D);
                     for (int cd : used_cache_dirs) hybrid_.mark_cache_used(cd, stream_);
-                } else {
-                    (void)hipMemsetAsync(moeout, 0, static_cast<size_t>(B) * D * 4, stream_);
                 }
                 for (int mi = 0; mi < static_cast<int>(mx8_stream_jobs.size()); ++mi) {
                     const auto& mj = mx8_stream_jobs[mi];
@@ -11980,7 +12076,8 @@ private:
                 if (!cpu_jobs.empty()) {
                     hybrid_.pool().wait_and_reduce();
                     // Upload ONLY the tiny 9 KB/tok output vector (NOT 4.5 MB expert weights!) and accumulate!
-                    (void)hipMemcpyAsync(hybrid_.d_cpu_y(), hybrid_.h_y(), static_cast<size_t>(B) * D * 4, hipMemcpyHostToDevice, stream_);
+                    (void)hipMemcpyAsync(hybrid_.d_cpu_y(), hybrid_.h_y(hy_slot), static_cast<size_t>(B) * D * 4, hipMemcpyHostToDevice, stream_);
+                    hybrid_.mark_hy_copied(hy_slot, stream_);
                     k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(moeout, hybrid_.d_cpu_y(), moeout, B * D);
                 }
                 const double hp_t3 = hyb_prof_.on ? HybProf::now() : 0.0;
@@ -11988,6 +12085,7 @@ private:
                     (void)hipStreamSynchronize(hybrid_.dma_stream());
                     (void)hipStreamSynchronize(stream_);
                 }
+                ++n_hyb_async_hits_;
                 if (hyb_prof_.on) {
                     const double hp_t4 = HybProf::now();
                     hyb_prof_.route_sync += hp_t1 - hp_t0;
@@ -11999,8 +12097,9 @@ private:
                     hyb_prof_.report();
                 }
             } else {
-                // Fast Path B2: Chunked Double-Buffered GPU Matrix-Core Expert Streaming for Hybrid Prefill!
-                // Overlaps PCIe H2D of RAM expert i+1 on dma_stream_ with GPU hipBLASLt/WMMA compute of expert i!
+                // Fast Path B2 (INK-09): Grouped-WMMA VRAM Experts + Double-Buffered Pinned-DMA Streaming for Hybrid Prefill!
+                // Overlaps PCIe H2D of RAM expert i+1 on dma_stream_ with grouped WMMA over ALL VRAM experts (2 launches total!)
+                // instead of falling back to 127 sequential single-expert scalar launches when even 1 expert spills to RAM!
                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
                 int32_t* d_btk = reinterpret_cast<int32_t*>(sc_bucket_tok_.dev_ptr);
                 int32_t* d_s2b = reinterpret_cast<int32_t*>(sc_slotk_bidx_.dev_ptr);
@@ -12026,6 +12125,7 @@ private:
                     int eid, dir_idx, beg, m_e;
                     const uint8_t* dev_ptr;
                     const uint8_t* host_ptr;
+                    bool from_cache;
                 };
                 std::vector<ActiveExp> gpu_exps, ram_exps;
                 std::vector<std::vector<uint8_t>> disk_bufs;
@@ -12038,17 +12138,19 @@ private:
                     if (dir_idx < 0) continue;
                     if (ep2_active_ && peer_expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) continue;  // handled by GPU 1!
                     const uint8_t* dev_p = nullptr;
+                    bool from_cache = false;
                     if (expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) {
                         dev_p = expert_gpu_arena_.dev_ptr + expert_gpu_offset_[dir_idx];
                     } else if (hybrid_.active()) {
                         dev_p = hybrid_.probe_ready(dir_idx, stream_);
+                        from_cache = (dev_p != nullptr);
                     }
                     if (dev_p != nullptr) {
-                        gpu_exps.push_back({eid, dir_idx, beg, m_e, dev_p, nullptr});
+                        gpu_exps.push_back({eid, dir_idx, beg, m_e, dev_p, nullptr, from_cache});
                     } else {
                         const uint8_t* hp = nullptr;
                         if (const uint8_t* hb = host_body_of(dir_idx)) {
-                            hp = hb;   // RAM tier, or the pinned copy of an expert that left the card
+                            hp = hb;   // Pinned RAM tier, or the pinned copy of an expert that left the card
                         } else if (cold_store_.is_open()) {
                             int cslot = -1;
                             const uint8_t* cp = cold_store_.demand_wait(dir_idx, ip, cold_gen_, cslot);
@@ -12062,7 +12164,7 @@ private:
                             if (!read_expert_for_hip(dir_idx, disk_bufs.back(), tmp_dn, tmp_gu, tmp_dnc, err)) return false;
                             hp = disk_bufs.back().data();
                         }
-                        ram_exps.push_back({eid, dir_idx, beg, m_e, nullptr, hp});
+                        ram_exps.push_back({eid, dir_idx, beg, m_e, nullptr, hp, false});
                     }
                 }
 
@@ -12112,8 +12214,105 @@ private:
                 if (ep2_active_) {
                     (void)hipMemsetAsync(d_by, 0, static_cast<size_t>(B) * c_.top_k * D * sizeof(float), stream_);
                 }
+
+                // INK-09: Execute ALL VRAM-resident experts in 2 grouped WMMA/RDNA2 launches (d_layer_exps_[ip] has
+                // body == nullptr for non-VRAM experts, which every grouped kernel skips in 1 cycle!).
+                bool vram_grouped_done = false;
+                if (!moe_y_f16_ && layer_vram_count_[ip] > 0 && !gpu_exps.empty()) {
+                    const GpuExpertDesc* d_vram_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+                    const uint8_t v_gu = layer_vram_gu_class_[ip];
+                    const uint8_t v_dn = layer_vram_dn_class_[ip];
+                    const int tot_pairs_b2 = B * c_.top_k;
+                    if (mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+                        if (B >= 64) {
+                            const int m_tiles_128 = (B >= 1024) ? 8 : ((B >= 256) ? 4 : 2);
+                            const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, m_tiles_128);
+                            const dim3 g2((D + 127) / 128, c_.n_experts, m_tiles_128);
+                            int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                            float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                            int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                            float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                            if (use_i8_moe_wmma_ && v_gu == 0) {
+                                const int nb64 = B * (D >> 6);
+                                k_quant_f32_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(mlpin, xq, xd, nb64);
+                                k_moe_grouped_w13_situ_wmma_sk_i8_128<<<g13, 256, 0, stream_>>>(
+                                    d_vram_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else if (use_i8_moe_wmma_ && v_gu == 1) {
+                                const int nb16 = B * (D >> 4);
+                                k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
+                                if (pf_moe_on(B)) {
+                                    launch_moe_pf_sf4_i8(pf_moe_, B, c_.n_experts, D, c_.inter, c_.situ_beta, c_.situ_lb,
+                                                         d_vram_exps, d_off, d_btk, xq, xd, d_act, true, nullptr, nullptr, nullptr, stream_);
+                                } else {
+                                    k_moe_grouped_w13_situ_wmma_sf4_i8_128<<<g13, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                }
+                            } else {
+                                k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                                if (v_gu == 0) {
+                                    k_moe_grouped_w13_situ_wmma_128_spec<0><<<g13, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                } else if (v_gu == 1) {
+                                    k_moe_grouped_w13_situ_wmma_128_spec<1><<<g13, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                } else if (v_gu == 2) {
+                                    k_moe_grouped_w13_situ_wmma_128_spec<2><<<g13, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                } else {
+                                    k_moe_grouped_w13_situ_wmma_128<<<g13, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                }
+                            }
+                            if (use_i8_moe_wmma_ && v_dn == 0) {
+                                const int nb64 = tot_pairs_b2 * (c_.inter >> 6);
+                                k_quant_f16_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(d_act, aq, ad, nb64);
+                                k_moe_grouped_w2_wmma_sk_i8_128<<<g2, 256, 0, stream_>>>(
+                                    d_vram_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            } else if (use_i8_moe_wmma_ && v_dn == 1) {
+                                const int nb16 = tot_pairs_b2 * (c_.inter >> 4);
+                                k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16);
+                                if (pf_moe_on(B)) {
+                                    launch_moe_pf_sf4_i8(pf_moe_, B, c_.n_experts, D, c_.inter, 0.f, 0.f,
+                                                         d_vram_exps, d_off, nullptr, nullptr, nullptr, nullptr, false, aq, ad, d_by, stream_);
+                                } else {
+                                    k_moe_grouped_w2_wmma_sf4_i8_128<<<g2, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, aq, ad, d_by, D, c_.inter);
+                                }
+                            } else {
+                                if (v_dn == 0) {
+                                    k_moe_grouped_w2_wmma_128_spec<0><<<g2, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_act, d_by, D, c_.inter);
+                                } else if (v_dn == 1) {
+                                    k_moe_grouped_w2_wmma_128_spec<1><<<g2, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_act, d_by, D, c_.inter);
+                                } else if (v_dn == 2) {
+                                    k_moe_grouped_w2_wmma_128_spec<2><<<g2, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_act, d_by, D, c_.inter);
+                                } else {
+                                    k_moe_grouped_w2_wmma_128<<<g2, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_act, d_by, D, c_.inter);
+                                }
+                            }
+                        } else {
+                            k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                            const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, 1);
+                            const dim3 g2((D + 127) / 128, c_.n_experts, 1);
+                            k_moe_grouped_w13_situ_wmma<<<g13, 256, 0, stream_>>>(
+                                d_vram_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            k_moe_grouped_w2_wmma<<<g2, 256, 0, stream_>>>(
+                                d_vram_exps, d_off, d_act, d_by, D, c_.inter);
+                        }
+                    } else {
+                        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                        launch_moe_w13_rdna2(d_vram_exps, d_off, d_btk, mlpf16, d_act, B, D, c_.inter, c_.n_experts, c_.situ_beta, c_.situ_lb, stream_);
+                        launch_moe_w2_rdna2(d_vram_exps, d_off, d_act, d_by, B, D, c_.inter, c_.n_experts, stream_);
+                    }
+                    vram_grouped_done = true;
+                    ++n_hyb_grouped_hits_;
+                }
                 for (const auto& ge : gpu_exps) {
                     if (small_done[ge.eid]) continue;
+                    if (vram_grouped_done && !ge.from_cache) continue;
                     if (!exec_one(ge, ge.dev_ptr)) return false;
                 }
 
@@ -15889,6 +16088,9 @@ private:
                 (void)hipMemcpyAsync(h_elastic_arena_ + ao, arena + expert_gpu_offset_[key], bytes, hipMemcpyDeviceToHost, stream_);
                 expert_gpu_offset_[key] = static_cast<size_t>(-1);
                 elastic_evicted_[key] = 1;
+                if (h_layer_exps_[il][eid].body != nullptr && static_cast<size_t>(il) < layer_vram_count_.size() && layer_vram_count_[il] > 0) {
+                    --layer_vram_count_[il];
+                }
                 h_layer_exps_[il][eid].body = nullptr;   // dn_offset and the codes stay: the staged copy has the same layout
                 elastic_cold_ent_h_[il][eid] = ElasticColdEnt{d_elastic_arena_ + ao, static_cast<uint32_t>(bytes), 0u};
                 ++elastic_n_evicted_;
@@ -15961,6 +16163,9 @@ private:
                 const int eid = dir[key].expert_id;
                 expert_gpu_offset_[key] = static_cast<size_t>(rk.second);
                 elastic_evicted_[key] = 0;
+                if (h_layer_exps_[il][eid].body == nullptr && static_cast<size_t>(il) < layer_vram_count_.size()) {
+                    ++layer_vram_count_[il];
+                }
                 h_layer_exps_[il][eid].body = arena + rk.second;
                 elastic_cold_ent_h_[il][eid] = ElasticColdEnt{nullptr, 0u, 0u};
                 if (elastic_n_evicted_ > 0) --elastic_n_evicted_;
@@ -16133,6 +16338,9 @@ private:
         elastic_cold_ent_d_.clear(); elastic_cold_ent_h_.clear();
         free_gpu_buffer(d_elastic_stage_); free_gpu_buffer(d_elastic_step_); free_gpu_buffer(d_elastic_plan_);
         if (h_elastic_arena_) { (void)hipHostFree(h_elastic_arena_); h_elastic_arena_ = nullptr; d_elastic_arena_ = nullptr; }
+        if (h_ram_pinned_arena_) { (void)hipHostFree(h_ram_pinned_arena_); h_ram_pinned_arena_ = nullptr; ram_pinned_bytes_ = 0; }
+        expert_ram_ptrs_.clear();
+        expert_ram_bodies_.clear();
         elastic_n_evicted_ = 0; elastic_small_ready_ = elastic_stage_ready_ = false;
         free_gpu_buffer(d_exp_stage_);
         free_gpu_buffer(d_exp_w13_f16_); free_gpu_buffer(d_exp_w2_f16_);
@@ -16309,6 +16517,9 @@ private:
     std::vector<strata::artifact::StrataExpertEntry> adj_dir_;
     std::vector<uint8_t> expert_native_gguf_;
     std::vector<std::vector<uint8_t>> expert_ram_bodies_;
+    std::vector<const uint8_t*> expert_ram_ptrs_;
+    uint8_t* h_ram_pinned_arena_ = nullptr;
+    size_t ram_pinned_bytes_ = 0;
     InkColdStore cold_store_;
     uint64_t cold_gen_ = 1;
     std::vector<std::pair<float, float>> expert_sf4_outer_;
@@ -16317,6 +16528,11 @@ private:
     std::vector<bool> layer_all_gpu_;
     std::vector<uint8_t> layer_gu_class_;
     std::vector<uint8_t> layer_dn_class_;
+    std::vector<uint8_t> layer_vram_gu_class_;
+    std::vector<uint8_t> layer_vram_dn_class_;
+    std::vector<int> layer_vram_count_;
+    uint64_t n_hyb_async_hits_ = 0;
+    uint64_t n_hyb_grouped_hits_ = 0;
     size_t vram_experts_loaded_ = 0;
     size_t ram_experts_loaded_ = 0;
 
@@ -16360,9 +16576,10 @@ private:
     bool elastic_multi_off_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_MULTI"); return e && e[0] == '0'; }();   // test: cold layers of prompt batches take the host-copy path
     bool elastic_stage_off_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_STAGE"); return e && e[0] == '0'; }();   // test: no staging in the fast path (cold layers take the host-copy path)
 
-    // The host copy of an expert that is not on the card (RAM bodies of the hybrid tier, or the pinned copy of an expert that left); nullptr when none.
+    // The host copy of an expert that is not on the card (pinned/pageable RAM bodies of the hybrid tier, or the pinned copy of an expert that left); nullptr when none.
     const uint8_t* host_body_of(int dir_idx) const {
         if (dir_idx < 0) return nullptr;
+        if (static_cast<size_t>(dir_idx) < expert_ram_ptrs_.size() && expert_ram_ptrs_[dir_idx] != nullptr) return expert_ram_ptrs_[dir_idx];
         if (static_cast<size_t>(dir_idx) < expert_ram_bodies_.size() && !expert_ram_bodies_[dir_idx].empty()) return expert_ram_bodies_[dir_idx].data();
         if (static_cast<size_t>(dir_idx) < elastic_evicted_.size() && elastic_evicted_[dir_idx]) return h_elastic_arena_ + elastic_arena_off_[dir_idx];
         return nullptr;
