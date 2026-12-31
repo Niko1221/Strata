@@ -447,9 +447,29 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
     env.STRATA_ADMIN_BRIDGE_TOKEN = String(process.env.STRATA_SHELL_TOKEN);
     return { env: { STRATA_SHELL_BRIDGE: fromEnv('STRATA_ADMIN_BRIDGE_URL'), STRATA_SHELL_TOKEN: fromEnv('STRATA_ADMIN_BRIDGE_TOKEN') } };
   })();
+  const defaultSupportsVision = defaultRoute ? !!defaultRoute.vision : routes.some(r => r.vision || (r.kind === 'api' && !r.textOnly));
+  const useCuaTextOnly = tools.computerUseSupportsTextOnly !== false && (
+    tools.computerUseMode === 'text-only' ||
+    (tools.computerUseMode !== 'visual' && !defaultSupportsVision)
+  );
+  const cuaArgs = [...(Array.isArray(tools.computerUseMcpArgs) && tools.computerUseMcpArgs.length ? tools.computerUseMcpArgs : ['mcp'])];
+  if (useCuaTextOnly && !cuaArgs.includes('--text-only')) cuaArgs.push('--text-only');
+  const computerUseOn = !!(tools.computerUseEnabled && tools.computerUsePath);
   const ownRows = [...own('instructions', tools.hasInstructionTools), ...own('commands', tools.hasCommandTools, { toolCallTimeoutMs: 3_615_000 }),
     // Playwright's tool server on the person's own Chrome or Edge, in a separate empty profile.
     ...(tools.browserEnabled && tools.browserPath && tools.browserCli ? [serverRow('browser', ['--import', new URL('../safe-rm.mjs', import.meta.url).href, tools.browserCli, '--browser', 'chromium', '--isolated', ...(process.env.STRATA_BROWSER_HEADLESS === '1' ? ['--headless'] : []), '--executable-path', tools.browserPath])] : []),
+    ...(computerUseOn ? [{
+      id: 'mcp-strata-computer-use',
+      name: '@deepseek-ai/dsh-mcp-client',
+      config: {
+        serverName: 'strata-computer-use',
+        transport: 'stdio',
+        command: tools.computerUsePath,
+        args: cuaArgs,
+        toolCallTimeoutMs: 120_000,
+        reconnect: { maxAttempts: 1e9, maxDelayMs: 60000 },
+      },
+    }] : []),
     ...hostRows,
     ...(tools.runAsAdminEnabled ? [serverRow('strata-admin', [ADMIN_TOOL_SCRIPT], { toolCallTimeoutMs: 135_000, ...adminEnv })] : [])];
   const mcp = mcpRows({ ...modelServers, ...(tools.servers ?? {}) }, mcpEnv, mcpSkipped, ownRows.map(r => r.id));
@@ -469,7 +489,7 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
   const helperLimit = slots > 0 ? Math.max(slots, 4) : 8;
   const standard = standardPreset({ off: tools.off, search: searchOn, skillsDir, compaction, compactionLimits, helperLimit,
     instructionBytes: Math.min(65536, ...local.map(i => Math.floor((i.context ?? 32768) / 2))),   // project rules never fill a small window
-    modelNames: subagentRoutes.length > 0 });
+    modelNames: subagentRoutes.length > 0, computerUse: computerUseOn });
   const entries = [
     ...(workspaceHook ? [{ insert: [{ id: 'strata-workspace', name: workspaceHook, config: {} }] }] : []),
     ...(defaultRoute ? [{ id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model', config: { provider: defaultRoute.route, model: defaultRoute.modelId } }] : []),
@@ -477,7 +497,7 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
     // This replaces the Harness's own three presets as well: a chat is always in one of ours.
     { id: 'permission', config: { presets: Object.fromEntries(Object.values(MODE_PRESETS).map(({ key, sandbox, approval, name, description }) => [key, { sandbox, approval, name, description }])), defaultPreset: MODE_PRESETS[DEFAULT_MODE].key } },
     { id: 'subagent', config: { maxActiveSubagents: helperLimit } },
-    ...(gate ? [{ insert: [plugin('strata-gate', { web: { provider: SEARCH_NAMES[keyed ?? 'builtin'], skipAsk: tools.webWithoutAsking === true }, blocked: tools.blockedFolders ?? [], ...(tools.toolFile ? { settings: tools.toolFile } : {}), ...(skillsDir ? { skillCopies: skillsDir } : {}) })] }] : []),
+    ...(gate ? [{ insert: [plugin('strata-gate', { web: { provider: SEARCH_NAMES[keyed ?? 'builtin'], skipAsk: tools.webWithoutAsking === true }, blocked: tools.blockedFolders ?? [], protectedPids: [process.pid, process.ppid].filter(n => Number.isInteger(n) && n > 0), ...(tools.toolFile ? { settings: tools.toolFile } : {}), ...(skillsDir ? { skillCopies: skillsDir } : {}) })] }] : []),
     { insert: [plugin('strata-log')] },
     { insert: [plugin('strata-results', { limits: compactionLimits }), plugin('strata-hold', holdMs ? { shortMs: holdMs } : {}), plugin('strata-skills')] },
     { id: 'repeat-tool-reminder', config: { exclude: ['job_output'] } },

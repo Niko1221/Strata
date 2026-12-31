@@ -10,6 +10,7 @@
  */
 
 import { REACHES, TOO_FAR } from './closed-places.mjs';
+import { COMPUTER_USE_SERVER } from './computer-use-guard.mjs';
 import { isReadOnlyShell } from './plugins/strata-gate.mjs';
 
 const KNOWN_FOLDERS = { documents: 'Documents', downloads: 'Downloads', desktop: 'Desktop', pictures: 'Pictures', music: 'Music', videos: 'Videos' };
@@ -124,6 +125,81 @@ function shellAsk(command) {
   return { id: 'run-command', params: [], why: 'run-command-why' };
 }
 
+function computerUseTarget(args = {}) {
+  if (args.element_token) return `element ${clip(args.element_token, 48)}`;
+  if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y))) {
+    const coord = `(${Math.round(Number(args.x))}, ${Math.round(Number(args.y))})`;
+    return args.pid !== undefined ? `PID ${args.pid} at ${coord}` : coord;
+  }
+  if (args.pid !== undefined) return `PID ${args.pid}`;
+  if (args.window_title || args.app) return clip(args.window_title || args.app, 60);
+  return '';
+}
+
+function computerUseKeys(args = {}) {
+  if (Array.isArray(args.keys)) return clip(args.keys.join('+'), 60);
+  if (typeof args.keys === 'string') return clip(args.keys, 60);
+  if (typeof args.hotkey === 'string') return clip(args.hotkey, 60);
+  if (typeof args.shortcut === 'string') return clip(args.shortcut, 60);
+  return clip(args.key ?? args.name ?? '', 40);
+}
+
+function computerUseAsk(action, args = {}) {
+  switch (action) {
+    case 'launch_app': {
+      const rawPath = args.launch_path ?? args.path ?? '';
+      const rawApp = args.name || args.app || (rawPath ? baseName(rawPath) : '') || args.bundle_id || args.aumid || args.executable || '';
+      const app = clip(rawApp, 80);
+      const detail = rawPath && clip(rawPath, 160) !== app ? clip(rawPath, 160) : '';
+      return { id: 'desktop-open-app', params: [app || 'an app'], why: 'desktop-action-why', ...(detail ? { detail } : {}) };
+    }
+    case 'kill_app':
+      return { id: 'desktop-close-app', params: [args.pid !== undefined ? `PID ${args.pid}` : 'an app'], why: 'desktop-close-why' };
+    case 'click':
+    case 'double_click':
+    case 'right_click':
+    case 'drag':
+    case 'scroll':
+    case 'move_cursor': {
+      const verbs = {
+        click: 'Click',
+        double_click: 'Double-click',
+        right_click: 'Right-click',
+        drag: 'Drag',
+        scroll: 'Scroll',
+        move_cursor: 'Move the cursor',
+      };
+      const target = computerUseTarget(args);
+      return { id: 'desktop-click', params: [verbs[action]], why: 'desktop-action-why', ...(target ? { detail: target } : {}) };
+    }
+    case 'type_text':
+    case 'set_value': {
+      const preview = clip(args.text ?? args.value ?? '', 80);
+      return { id: 'desktop-type', params: [], why: 'desktop-action-why', ...(preview ? { detail: preview } : {}) };
+    }
+    case 'press_key':
+    case 'hotkey':
+      return { id: 'desktop-keys', params: [computerUseKeys(args) || 'a key'], why: 'desktop-action-why' };
+    case 'run_steps': {
+      const steps = Array.isArray(args.steps) ? args.steps : [];
+      const summary = clip(steps.map(s => String(s?.tool ?? s?.action ?? s?.name ?? '').trim()).filter(Boolean).join(', '), 80);
+      return { id: 'desktop-steps', params: [steps.length], why: 'run-steps-why', ...(summary ? { detail: summary } : {}) };
+    }
+    case 'run_script':
+      return { id: 'desktop-script', params: [], why: 'desktop-action-why' };
+    case 'clipboard_read':
+      return { id: 'desktop-read-clipboard', params: [], why: 'desktop-clipboard-read-why' };
+    case 'clipboard_write':
+      return { id: 'desktop-write-clipboard', params: [], why: 'desktop-action-why' };
+    case 'invoke_menu': {
+      const menu = clip(Array.isArray(args.path) ? args.path.join(' → ') : (args.path ?? args.menu ?? ''), 80);
+      return { id: 'desktop-menu', params: [menu || 'an app menu'], why: 'desktop-action-why' };
+    }
+    default:
+      return { id: 'desktop-control', params: [action.replaceAll('_', ' ')], why: 'desktop-action-why' };
+  }
+}
+
 /** The gate asks because the command can open a closed place: the card keeps its question ("Delete x?") and names that place too. */
 export const askClosed = (reason, ask) => (reason === TOO_FAR ? { ask: { id: 'run-command', ...ask, why: 'too-far' } } : reason?.startsWith(`${REACHES}: `) ? { ask: { id: 'run-command', ...ask, closed:reason.slice(REACHES.length + 2) } } : {});
 
@@ -158,6 +234,7 @@ export function askFor(name, args = {}, described = null) {
     default:
       // The person's own command run in a folder the assistant chose: the card has to say which (without a `why`, like a shell command above).
       if (String(name).startsWith('mcp__strata-commands__') && args.cwd) return { id: 'use-tool', params: [String(name).split('__').slice(1).join(' / ')], detail: clip(args.cwd, 300) };
+      if (String(name).startsWith(COMPUTER_USE_SERVER)) return computerUseAsk(String(name).slice(COMPUTER_USE_SERVER.length), args);
       if (String(name).startsWith('mcp__')) return { id: 'use-tool', params: [String(name).split('__').slice(1).join(' / ')], why: 'use-tool-why' };
       return { id: 'use-other', params: [String(name)] };
   }

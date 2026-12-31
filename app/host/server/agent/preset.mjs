@@ -25,6 +25,8 @@ export const REMOVED_PLUGIN_IDS = ['tool-schedule', 'planning'];
 /** A request without the helper tools goes without this paragraph (plugins/strata-context.mjs, helperWords). */
 export const HELPER_WORDS = 'To continue delegated work (also after a pause), use list_agents and send_message; idle helpers resume. Use subagent for new work ("ask a subagent", "ask model X": set model). subagent_fork copies only finished messages: put the newest and your findings into prompt. Never look for a model with shell commands or wait with sleep: end your turn so its answer arrives.';
 
+export const COMPUTER_USE_WORDS = 'Desktop control (Cua Driver) is enabled. Use find_tools("strata-computer-use") to load desktop tools, start with list_windows, inspect apps with get_window_state using a query filter instead of full raw trees, act with element_token or batched run_steps (with observe), and verify state afterwards. Never click, type into, or close Strata Desktop itself.';
+
 /**
  * The whole system prompt of a chat. The Harness's own is about 4.8 KB about working on the Harness itself: a local model would pay for it on every first
  * message, and the person sees its words in the chat ("DSH", "sandbox"). The tools state their own rules.
@@ -46,13 +48,16 @@ export const OS_LINES = {
   linux: 'This computer runs Linux and the shell tool is a Unix shell. There is no need to check which system this is.',
 };
 
-export function agentPromptFor(platform = process.platform, { modelNames = false } = {}) {
+export function agentPromptFor(platform = process.platform, { modelNames = false, computerUse = false } = {}) {
   // {{model_name}}, the name as the person knows it, comes from plugins/strata-models.mjs (#5971); a variable that nobody registered fails the prompt.
   const prompt = modelNames ? AGENT_PROMPT.replace('{{model}}', '{{model_name}}') : AGENT_PROMPT;
   const line = OS_LINES[platform];
-  if (!line) return prompt;
-  const [first, ...rest] = prompt.split('\n\n');
-  return [first, line, ...rest].join('\n\n');
+  const base = (() => {
+    if (!line) return prompt;
+    const [first, ...rest] = prompt.split('\n\n');
+    return [first, line, ...rest].join('\n\n');
+  })();
+  return computerUse ? `${base}\n\n${COMPUTER_USE_WORDS}` : base;
 }
 
 /** The small preset a goal works on, about half of the chat's: no helpers, no questions, no plan list. The rules of the person and the files of the project are cut at the same place as in a chat. */
@@ -62,9 +67,9 @@ export const goalPreset = standard => ({ id: 'goal', order: 2, plugins: standard
 /** A plugin of the Harness: most packages are called like their row. */
 const dsh = (id, config, file = id) => ({ id, name: `@deepseek-ai/dsh-${file}`, ...(config ? { config } : {}) });
 /** @returns {object} the `config` of the `preset-standard` row */
-export function standardPreset({ platform = process.platform, search = false, off = new Set(), skillsDir, compaction = [], compactionLimits = {}, instructionBytes = 65536, modelNames, helperLimit } = {}) {
+export function standardPreset({ platform = process.platform, search = false, off = new Set(), skillsDir, compaction = [], compactionLimits = {}, instructionBytes = 65536, modelNames, helperLimit, computerUse = false } = {}) {
   const plugins = [
-    dsh('persona', { prefix: agentPromptFor(platform, { modelNames }) + '{{person_rules}}', complete: false, includeRuntimeContext: false }),
+    dsh('persona', { prefix: agentPromptFor(platform, { modelNames, computerUse }) + '{{person_rules}}', complete: false, includeRuntimeContext: false }),
     dsh('agent-instructions', { maxBytes: instructionBytes }),
     dsh('time-context'),
     dsh(platform === 'win32' ? 'tool-pwsh' : 'tool-bash'),

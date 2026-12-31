@@ -45,6 +45,16 @@ export interface ToolsState {
   /** Lets a chat on an own model start helpers on an online model. Off unless the person turned it on. */
   paidHelpers?: boolean;
   browser: { enabled: boolean; found: boolean; name: string | null; missing?: 'component' };
+  /** Built-in Cua Driver desktop control. Off unless the person turned it on. */
+  computerUse?: {
+    enabled: boolean;
+    mode: 'auto' | 'text-only' | 'visual';
+    customPath: string;
+    found: boolean;
+    path: string | null;
+    version: string | null;
+    supportsTextOnly: boolean;
+  };
   /** #5968: Run as administrator, Windows only (`available`). Off unless the person turned it on. */
   runAsAdmin?: { enabled: boolean; available: boolean };
   /** #12270: Windows agent shell selector (auto = Direct-Exec / cmd.exe + PowerShell fallback, git-bash, or cmd). */
@@ -76,6 +86,20 @@ const AGENT_SHELL_CHOICES: { value: 'auto' | 'git-bash' | 'cmd'; label: string }
   { value: 'git-bash', label: 'Git Bash (when installed)' },
   { value: 'cmd', label: 'Command Prompt (cmd.exe)' },
 ];
+const COMPUTER_USE_MODE_CHOICES: { value: 'auto' | 'text-only' | 'visual'; label: string }[] = [
+  { value: 'auto', label: 'Automatic (text-only unless model has vision)' },
+  { value: 'text-only', label: 'Text-only (accessibility tree, no screenshots)' },
+  { value: 'visual', label: 'Visual (screenshots + accessibility)' },
+];
+interface CuaTestResult {
+  ok: boolean;
+  steps: { id: string; message: string; status: string; fix?: string | null }[];
+  fixes: string[];
+  note?: string | null;
+  error?: string | null;
+  version?: string | null;
+  path?: string | null;
+}
 
 interface Draft {
   id?: string;
@@ -125,6 +149,13 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
     return () => { cancelAnimationFrame(frame); observer?.disconnect(); };
   }, [error]);
   const [blockedDraft, setBlockedDraft] = useState('');
+  const [cuaTesting, setCuaTesting] = useState(false);
+  const [cuaTestResult, setCuaTestResult] = useState<CuaTestResult | null>(null);
+  const [cuaRevoking, setCuaRevoking] = useState(false);
+  const [cuaPathDraft, setCuaPathDraft] = useState(preview?.computerUse?.customPath ?? '');
+  useEffect(() => {
+    setCuaPathDraft(state?.computerUse?.customPath ?? '');
+  }, [state?.computerUse?.customPath]);
   const ime = useImeKeys();
   useSettingsDraft(!!blockedDraft, busy && !draft, !!error);
   const dirty = draft && Object.keys(draft).some(k => draft[k as keyof Draft] !== original.current?.[k as keyof Draft]);
@@ -181,6 +212,33 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
       setError(e instanceof Error ? e.message : 'The change could not be saved.');
       return false;
     } finally { setBusy(false); }
+  }
+
+  async function runCuaTest() {
+    if (preview || cuaTesting) return;
+    setCuaTesting(true);
+    setCuaTestResult(null);
+    try {
+      setCuaTestResult(await api.post<CuaTestResult>('/api/agent/tools/computer-use/test', {}));
+    } catch (e) {
+      setCuaTestResult({ ok: false, steps: [], fixes: [], error: e instanceof Error ? e.message : 'The self-check could not run.' });
+    } finally {
+      setCuaTesting(false);
+    }
+  }
+
+  async function revokeCua() {
+    if (preview || cuaRevoking) return;
+    setCuaRevoking(true);
+    try {
+      const res = await api.post<{ revoked: boolean }>('/api/agent/tools/computer-use/revoke', {});
+      pushToast(res.revoked ? 'success' : 'info', tr(res.revoked ? 'Active desktop sessions stopped' : 'No active desktop sessions to stop'));
+    } catch (e) {
+      setSaveTarget('computerUse');
+      setError(e instanceof Error ? e.message : 'Active desktop sessions could not be stopped.');
+    } finally {
+      setCuaRevoking(false);
+    }
   }
 
   async function removeTool() {
@@ -287,6 +345,101 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
       </div>
       {saveError('browser')}
     </section>
+
+    {state.computerUse ? (() => {
+      const cua = state.computerUse;
+      const cuaPathTrimmed = cuaPathDraft.trim();
+      const cuaPathDirty = cuaPathTrimmed !== cua.customPath;
+      return <section className="settings-section">
+        <h3 className="h4">{tr('Desktop control (Cua Driver)')}</h3>
+        <div className="st-card st-card--flush">
+          <Field
+            label={tr('Control this computer (Cua Driver)')}
+            hint={cua.found
+              ? tr('Cua Driver {0} detected. Observing windows runs automatically in Ask first; clicking, typing, and shortcuts ask for your permission. Strata Desktop itself is protected.', [cua.version ?? ''])
+              : tr('Cua Driver was not found on this computer. Install cua-driver or set its path below, then turn this on.')}
+          >
+            <button
+              className="st-toggle"
+              role="switch"
+              data-settings-target="computerUse"
+              aria-checked={cua.enabled && cua.found}
+              aria-label={tr('Control this computer (Cua Driver)')}
+              aria-disabled={busy || (!cua.found && !cua.enabled)}
+              disabled={!cua.found && !cua.enabled}
+              onClick={() => void save({ computerUse: { enabled: !cua.enabled } }, 'computerUse')}
+            />
+          </Field>
+          {cua.found ? <>
+            <Field label={tr('Input mode')} hint={tr('Automatic uses the accessibility tree without screenshots unless the active model supports vision.')}>
+              <Select
+                ariaLabel={tr('Input mode')}
+                value={cua.mode}
+                options={COMPUTER_USE_MODE_CHOICES}
+                disabled={busy}
+                onChange={value => void save({ computerUse: { mode: value } }, 'computerUse')}
+              />
+            </Field>
+            <Field label={tr('Self-check & session control')} hint={cua.path ?? undefined}>
+              <div className="row">
+                <Btn size="sm" disabled={busy || cuaTesting || !!preview} onClick={() => void runCuaTest()}>
+                  {tr(cuaTesting ? 'Checking…' : 'Run self-check')}
+                </Btn>
+                {cua.enabled ? <Btn size="sm" disabled={busy || cuaRevoking || !!preview} onClick={() => void revokeCua()}>
+                  {tr(cuaRevoking ? 'Stopping…' : 'Stop active sessions')}
+                </Btn> : null}
+              </div>
+            </Field>
+            {cuaTestResult ? <div style={{ padding: '10px 16px', borderTop: '1px solid var(--border)' }} role="status">
+              <p className={cuaTestResult.ok ? 'small' : 'small inline-error'}>
+                {tr(cuaTestResult.ok ? 'Self-check passed.' : 'Self-check found an issue.')}
+                {cuaTestResult.error ? ` ${cuaTestResult.error}` : ''}
+              </p>
+              {cuaTestResult.steps.length ? <ul className="small muted" style={{ margin: '6px 0 0 18px', padding: 0 }}>
+                {cuaTestResult.steps.map(step => <li key={step.id}>
+                  <strong>{step.status === 'pass' ? '✓' : '✕'}</strong> {step.message}{step.fix ? ` (${step.fix})` : ''}
+                </li>)}
+              </ul> : null}
+              {cuaTestResult.fixes.length ? <ul className="small muted" style={{ margin: '6px 0 0 18px', padding: 0 }}>
+                {cuaTestResult.fixes.map((fix, i) => <li key={i}>{fix}</li>)}
+              </ul> : null}
+            </div> : null}
+          </> : null}
+          <details className="disclosure" style={{ padding: '10px 16px', borderTop: '1px solid var(--border)' }}>
+            <summary><Icon name="chevron" size={14}/>{tr('Custom binary path (optional)')}</summary>
+            <div className="row" style={{ marginTop: 10 }}>
+              <input
+                className="st-input"
+                style={{ flex: 1, minWidth: 220 }}
+                aria-label={tr('Custom Cua Driver path')}
+                spellCheck={false}
+                placeholder={isWindowsPath ? 'C:\\Users\\…\\cua-driver.exe' : '/usr/local/bin/cua-driver'}
+                value={cuaPathDraft}
+                readOnly={busy}
+                onChange={e => setCuaPathDraft(e.target.value)}
+                {...ime.events}
+                onKeyDown={e => {
+                  if (ime.owns(e)) return;
+                  if (e.key === 'Enter' && cuaPathDirty && !busy) {
+                    setCuaTestResult(null);
+                    void save({ computerUse: { customPath: cuaPathTrimmed } }, 'computerUse');
+                  }
+                }}
+              />
+              <Btn
+                size="sm"
+                disabled={busy || !cuaPathDirty || !!preview}
+                onClick={() => {
+                  setCuaTestResult(null);
+                  void save({ computerUse: { customPath: cuaPathTrimmed } }, 'computerUse');
+                }}
+              >{tr('Save path')}</Btn>
+            </div>
+          </details>
+        </div>
+        {saveError('computerUse')}
+      </section>;
+    })() : null}
 
     <section className="settings-section">
       <h3 className="h4">{tr('Your own tools')}</h3>

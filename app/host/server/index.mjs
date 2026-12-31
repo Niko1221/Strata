@@ -42,6 +42,7 @@ import { ASSUMED_API_CONTEXT, chatModeOf, narrower, connectionReasoningEfforts, 
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
+import { clearCuaCache, findCuaDriver, revokeCuaSessions, runCuaSelfTest } from './agent/cua-probe.mjs';
 import { createVisualBrowserManager } from './visual-browser.mjs';
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
@@ -283,7 +284,7 @@ const engineLibrary = createEngineLibrary({ control, native, otherWork: () =>
   agent.runningTurns().length > 0 || serving.state().requests.some(r => ['queued', 'generating'].includes(r.state)) });
 /* The Harness is a component of its own (STRATA_HARNESS_DIR). When it is missing the chat goes the direct way and says so, never to another model. */
 const llmProxy = createLlmProxy({ targetOf: key => agent.llmTarget(key), samplingNow: () => samplingFromExpert(store.get().expert), onMarker: marker => agent.noteToolMarker(marker), onBytes: key => agent.noteModelBytes(key), onRefused: (key, text) => native.noteRefusal(agent.llmTarget(key), text) });
-const agentTools = createAgentTools({ read: () => store.get().agentTools, write: value => store.update({ agentTools: value }), dataDir: store.DATA_DIR, browser: () => ({ ...findBrowser(), cli: findPlaywrightMcp(agent.harnessDir()) }), serverFaults: () => agent.toolServerFaults() });
+const agentTools = createAgentTools({ read: () => store.get().agentTools, write: value => store.update({ agentTools: value }), dataDir: store.DATA_DIR, browser: () => ({ ...findBrowser(), cli: findPlaywrightMcp(agent.harnessDir()) }), computerUse: customPath => findCuaDriver({ customPath }), serverFaults: () => agent.toolServerFaults() });
 agentTools.ensureFile();
 const visionProbe = createVisionProbe();
 /** The loaded model of this id, else the one that is chosen. Throws when there is none. */
@@ -2812,7 +2813,17 @@ async function api(req, res, path, method, url) {
     return answer(() => agent.cancelQueued({ chatId: String(body.sessionId ?? ''), id: String(body.id ?? '') }), byCode({ 'queue-gone': 409 }));
   }
   if (is('GET', '/api/agent/tools')) return send(agentTools.view());
-  if (is('PUT', '/api/agent/tools')) return answer(async () => { const set = agentTools.update(await readBody(req)); void goals?.tick(); return set; });
+  if (is('PUT', '/api/agent/tools')) return answer(async () => { const body = await readBody(req); if (body?.computerUse?.customPath !== undefined) clearCuaCache(); const set = agentTools.update(body); void goals?.tick(); return set; });
+  if (is('POST', '/api/agent/tools/computer-use/test')) return answer(async () => {
+    const cua = agentTools.view().computerUse;
+    if (!cua?.found || !cua.path) { const e = new Error('Cua Driver was not found on this computer.'); e.status = 400; throw e; }
+    return { ...runCuaSelfTest(cua.path), version: cua.version, path: cua.path };
+  });
+  if (is('POST', '/api/agent/tools/computer-use/revoke')) return answer(async () => {
+    const cua = agentTools.view().computerUse;
+    const res = revokeCuaSessions(cua?.path ?? null);
+    return { revoked: res.revokedCount > 0, revokedCount: res.revokedCount };
+  });
   if (is('POST', '/api/agent/tools/custom')) return answer(async () => agentTools.addCustom(await readBody(req)));
   const customToolRoute = /^\/api\/agent\/tools\/custom\/([A-Za-z0-9_-]+)$/.exec(path);
   if (customToolRoute && method === 'PATCH') return answer(async () => agentTools.editCustom(customToolRoute[1], await readBody(req)));

@@ -20,6 +20,7 @@ import { EDITS, SHELLS, boxed, mayEdit } from '../goal-rights.mjs';
 import { askedByPerson } from '../goal-guards.mjs';
 import { BOX_NOTE, FAILED, argsOf, foundNoTest, hidesEnd, isCheck, jobEnd, jobNoticed, jobSettled, jobStarted, textOf } from '../goal-proof.mjs';
 import { GIT, SPECS, words } from '../shell-options.mjs';
+import { COMPUTER_USE_SERVER, computerUseActionName, computerUseManualDecision, computerUseSelfGuard, isComputerUseReadOnly } from '../computer-use-guard.mjs';
 
 export const name = 'strata-gate';
 export const inject = ['approval', 'permissionPresets', 'sessions', 'tools', 'workingDirectory', 'fs'];
@@ -173,6 +174,7 @@ export function manualDecision(exec, options = {}) {
   }
   if (tool.startsWith(BROWSER_SERVER)) return browserDecision(tool.slice(BROWSER_SERVER.length), args);
   if (tool.startsWith(VISUAL_BROWSER_SERVER)) return visualBrowserDecision(visualName(tool), args);
+  if (tool.startsWith(COMPUTER_USE_SERVER)) return computerUseManualDecision(computerUseActionName(tool), args);
   if (tool === ADMIN_TOOL) return ask(`Run as administrator (Windows will ask too): ${clip(args.command, 160)}${args.reason ? ` (${clip(args.reason, 120)})` : ''}`);
   if (tool.startsWith(COMMANDS_SERVER)) return ask(`Run your tool “${tool.slice(COMMANDS_SERVER.length).replace(/_/g, ' ')}”${args.cwd ? ` in the folder ${clip(args.cwd, 200)}` : ''}${args.input ? ` with: ${clip(args.input, 120)}` : ''}`);
   if (tool.startsWith('mcp__')) return ask(`Use the connected tool ${tool.split('__').slice(1).join(' / ')}`);
@@ -217,7 +219,7 @@ export function planDecision(exec) {
   const tool = String(exec.name ?? '');
   // The sandbox would refuse these too, but it answers "retry with sandbox_permissions" and then "the user rejected it": nobody was asked.
   if (EDITS.has(tool) || (SHELLS.has(tool) && exec.arguments?.sandbox_permissions !== undefined)) return deny(PLAN_ONLY);
-  if (!outsideBox(tool) || (tool.startsWith(VISUAL_BROWSER_SERVER) && VISUAL_BROWSER_LOOKING.has(visualName(tool)))) return null;
+  if (!outsideBox(tool) || (tool.startsWith(VISUAL_BROWSER_SERVER) && VISUAL_BROWSER_LOOKING.has(visualName(tool))) || isComputerUseReadOnly(tool)) return null;
   return deny(`This tool did not run. ${PLAN_ONLY}`);
 }
 
@@ -311,8 +313,14 @@ const MODE_CHANGED = 'The mode of this chat was changed just now, so this call d
 const GONE = 'This did not run, and no tool can run here now: the chat that this work belongs to is closed, or its mode is not known. End with a short answer that says what is done and what is not.';
 const FILES_FIRST = 'Nothing was run. Each command waits here until the person allows it, and nobody may be there. Look with read, glob and grep, change files with edit and write. If this command is really needed, send it again: then the person is asked.';
 
+/** Refuse Cua Driver actions that would interact with or close Strata Desktop or its active engine PIDs. */
+export function computerUseSelfGuardDecision(exec, options = {}) {
+  const hit = computerUseSelfGuard(String(exec?.name ?? ''), argumentsOf(exec), options);
+  return hit.blocked ? deny(hit.reason) : null;
+}
+
 /** `web`: { provider: the name of the search service, skipAsk: the person wants no question }. `blocked`: the closed places at the start; `settings`: the file that names those of now (tools-settings.mjs, writeToolFile). */
-export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCopies } = {}) {
+export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCopies, enginePids, protectedPids } = {}) {
   /** A folder blocked in Settings is closed from the next call on, also in the middle of a reply. One that was unblocked opens with the next start. */
   let added = [], webAsks = false;      // webAsks: the person took "without asking" back since the start
   const blockedNow = () => {
@@ -496,6 +504,13 @@ export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCop
       const { length } = resolve(here, String(argumentsOf(exec).workdir ?? ''));
       if (length > 258) return deny(`Nothing ran. Windows starts no program in a folder whose path has more than 258 characters, and this one has ${length}. Files there can still be read and written. Tell the person that commands need a project folder with a shorter path.`);
     }
+    const cuaHit = computerUseSelfGuardDecision(exec, {
+      hostPid: process.pid,
+      parentPid: process.ppid,
+      protectedPids: typeof protectedPids === 'function' ? protectedPids() : (protectedPids ?? []),
+      enginePids: typeof enginePids === 'function' ? enginePids() : (enginePids ?? []),
+    });
+    if (cuaHit) return cuaHit;
     // Strata writes these copies again before the next message: an edit there reports success and is then lost.
     if (skillCopies && EDITS.has(exec.name) && isSkillCopy(exec.arguments?.file_path, skillCopies))
       return deny('This file is a copy that Strata overwrites. Keep a lesson for this project in .agents/skills/<name>/SKILL.md inside the project (frontmatter: name, description).');

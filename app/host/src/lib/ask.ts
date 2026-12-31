@@ -29,6 +29,17 @@ export function askQuestion(ask: Ask): string {
     case 'forget-rule': return tr('Remove this saved rule from this workspace?');
     case 'stop-task': return tr("Stop a background task?");
     case 'open-page': return tr("Open the web page {0}?", p);
+    case 'desktop-open-app': return tr("Open the app {0}?", p);
+    case 'desktop-close-app': return tr("Close the app {0}?", p);
+    case 'desktop-click': return tr("{0} on your screen?", p);
+    case 'desktop-type': return tr("Type into an app on your screen?");
+    case 'desktop-keys': return tr("Press {0} on your keyboard?", p);
+    case 'desktop-steps': return tr("Run {0} desktop actions?", p);
+    case 'desktop-script': return tr("Run a desktop automation script?");
+    case 'desktop-read-clipboard': return tr("Read your clipboard?");
+    case 'desktop-write-clipboard': return tr("Replace your clipboard?");
+    case 'desktop-menu': return tr("Use the app menu {0}?", p);
+    case 'desktop-control': return tr("Control your desktop ({0})?", p);
     case 'use-tool': return tr("Use the connected tool {0}?", p);
     default: return tr("Use the tool {0}?", p);
   }
@@ -46,6 +57,9 @@ function askWhy({ why }: Ask): string | null {
     case 'run-steps-why': return tr("More than one thing happens. Details shows each step.");
     case 'run-command-why': return tr("Details shows exactly what it does.");
     case 'use-tool-why': return tr("It can act on the service you connected.");
+    case 'desktop-action-why': return tr("Strata will interact with another app via Cua Driver. Details shows the exact target.");
+    case 'desktop-close-why': return tr("It force-closes that app. Unsaved work in it may be lost.");
+    case 'desktop-clipboard-read-why': return tr("The text currently copied to your clipboard will be sent to the assistant.");
     case 'too-far': return tr("It goes through links or very many folders. One of them can be closed to the assistant.");
     default: return null;
   }
@@ -59,14 +73,15 @@ export function askSub({ closed, ...ask }: Ask): string {
   if (ask.id.startsWith('open-') && ask.detail) return ask.detail;
   // The question names the file only; the folder it lies in must be readable too.
   if (['create-file', 'write-file', 'delete'].includes(ask.id) && ask.detail && ask.detail !== ask.params?.[0]) return [ask.detail, why].filter(Boolean).join(' · ');
+  if (ask.id.startsWith('desktop-') && ask.detail && ask.detail !== ask.params?.[0]) return [ask.detail, why].filter(Boolean).join(' · ');
   return why ?? ask.detail ?? '';
 }
 
 export function askIcon(ask: Ask): IconName {
   if (ask.id.startsWith('open-')) return ask.id === 'open-page' ? 'link' : 'folder';
-  if (ask.id === 'delete') return 'trash';
+  if (ask.id === 'delete' || ask.id === 'desktop-close-app') return 'trash';
   if (['create-file', 'write-file', 'change-file', 'copy', 'move', 'rename'].includes(ask.id)) return 'file';
   if (ask.id === 'create-folder') return 'folder-plus';
-  if (['run-program', 'run-script', 'run-steps', 'run-command', 'git', 'install'].includes(ask.id)) return 'bolt';
+  if (['run-program', 'run-script', 'run-steps', 'run-command', 'git', 'install'].includes(ask.id) || ask.id.startsWith('desktop-')) return 'bolt';
   return 'tool';
 }

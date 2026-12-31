@@ -20,6 +20,7 @@ import { blockedFolderIn, closes, idOf, insideFolder } from './closed-places.mjs
 
 export const SEARCH_PROVIDERS = ['builtin', 'exa', 'perplexity', 'deepseek'];
 export const AGENT_SHELLS = ['auto', 'git-bash', 'cmd'];
+export const COMPUTER_USE_MODES = ['auto', 'text-only', 'visual'];
 const KINDS = ['instructions', 'command', 'server'];
 const NAME = /^[A-Za-z][A-Za-z0-9 _-]{0,39}$/;
 const MAX_CUSTOM = 40;
@@ -36,6 +37,11 @@ function normalize(raw, platform = process.platform) {
     off: [...new Set((Array.isArray(r.off) ? r.off : []).filter(id => GROUP_IDS.includes(id)))],
     search: { provider: SEARCH_PROVIDERS.includes(search.provider) ? search.provider : 'builtin', key: typeof search.key === 'string' ? search.key : '' },
     browser: { enabled: r.browser?.enabled === true },
+    computerUse: {
+      enabled: r.computerUse?.enabled === true,
+      mode: COMPUTER_USE_MODES.includes(r.computerUse?.mode) ? r.computerUse.mode : 'auto',
+      customPath: clean(r.computerUse?.customPath ?? '', 1000).trim(),
+    },
     // Manual mode asks once per chat before the first web search or page. This switch (off unless the person turned it on) skips that question.
     webWithoutAsking: r.webWithoutAsking === true,
     // A chat on an own model starts no helper on an online model, unless the person turned this on (plugins/strata-models.mjs).
@@ -118,7 +124,7 @@ function namedServers(custom) {
 /**
  * @param {{read: () => object|undefined, write: (value: object) => void, dataDir: string, serverFaults?: () => Map<string, string>, browser?: () => {found: boolean, name: string|null, path?: string|null, cli?: string|null}}} deps
  */
-export function createAgentTools({ read, write, dataDir, browser = () => ({ found: false, name: null }), serverFaults = () => new Map(), platform = process.platform }) {
+export function createAgentTools({ read, write, dataDir, browser = () => ({ found: false, name: null }), computerUse = () => ({ found: false, path: null, version: null, mcpArgs: ['mcp'], supportsTextOnly: false }), serverFaults = () => new Map(), platform = process.platform }) {
   const state = () => normalize(read(), platform);
   const filePath = join(dataDir, 'agent', 'custom-tools.json');
   /** The saved API keys, the search key and the login of the Harness. Each is the start of a name: .damaged-…, .new and .bak hold the same keys (closed-places.mjs, closes). */
@@ -143,6 +149,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
     const s = state(), named = namedServers(s.custom);
     const faults = new Map(named.size ? [...serverFaults()].map(([name, why]) => [named.get(name)?.id, why]) : []);
     const probe = browser();
+    const cua = computerUse(s.computerUse.customPath);
     return {
       groups: TOOL_GROUPS.map(g => ({ id: g.id, name: g.name, about: g.about, area: g.area, asks: g.asks, enabled: !s.off.includes(g.id) })),
       search: { provider: s.search.provider, keySet: !!s.search.key },
@@ -153,6 +160,15 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       blockedFolders: s.blockedFolders,
       // `found` means the browser tool can run: a browser on this computer AND the tool server in the agent component.
       browser: { enabled: s.browser.enabled, found: !!(probe.found && probe.cli), name: probe.name ?? null, ...(probe.found && !probe.cli ? { missing: 'component' } : {}) },
+      computerUse: {
+        enabled: s.computerUse.enabled,
+        mode: s.computerUse.mode,
+        customPath: s.computerUse.customPath,
+        found: !!cua.found,
+        path: cua.path ?? null,
+        version: cua.version ?? null,
+        supportsTextOnly: !!cua.supportsTextOnly,
+      },
       custom: s.custom.map(t => ({
         id: t.id, name: t.name, about: t.about, kind: t.kind, enabled: t.enabled,
         summary: t.kind === 'instructions' ? t.instructions.slice(0, 80) : t.kind === 'command' ? t.command : t.address,
@@ -178,6 +194,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
     /** For the profile builder: plain values, secrets included. Never sent to the screen. */
     profileView() {
       const s = state();
+      const cua = computerUse(s.computerUse.customPath);
       const custom = s.custom.filter(t => t.enabled);
       const servers = Object.fromEntries([...namedServers(s.custom)].map(([name, t]) => [name, {
         ...(/^https?:\/\//i.test(t.address) ? { url: t.address } : { command: t.address, args: t.args }),
@@ -195,6 +212,11 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
         browserEnabled: s.browser.enabled && !!(browser().found && browser().cli),
         browserPath: browser().path ?? null,
         browserCli: browser().cli ?? null,
+        computerUseEnabled: s.computerUse.enabled && !!(cua.found && cua.path),
+        computerUsePath: cua.path ?? null,
+        computerUseMode: s.computerUse.mode,
+        computerUseMcpArgs: Array.isArray(cua.mcpArgs) && cua.mcpArgs.length ? cua.mcpArgs : ['mcp'],
+        computerUseSupportsTextOnly: !!cua.supportsTextOnly,
         servers,
         hasInstructionTools: custom.some(t => t.kind === 'instructions'),
         hasCommandTools: custom.some(t => t.kind === 'command'),
@@ -239,6 +261,18 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       }
       if (typeof change?.blockedFolders?.remove === 'string') s.blockedFolders = s.blockedFolders.filter(f => f !== change.blockedFolders.remove);
       if (change?.browser && typeof change.browser.enabled === 'boolean') s.browser = { enabled: change.browser.enabled };
+      if (change?.computerUse && typeof change.computerUse === 'object') {
+        if (typeof change.computerUse.enabled === 'boolean') s.computerUse.enabled = change.computerUse.enabled;
+        if (change.computerUse.mode !== undefined) {
+          if (!COMPUTER_USE_MODES.includes(change.computerUse.mode)) throw new Error('Choose Automatic, Text-only or Visual.');
+          s.computerUse.mode = change.computerUse.mode;
+        }
+        if (change.computerUse.customPath !== undefined) {
+          const customPath = clean(change.computerUse.customPath, 1000).trim();
+          if (/[\r\n]/.test(customPath)) throw new Error('Put the Cua Driver path on one line.');
+          s.computerUse.customPath = customPath;
+        }
+      }
       if (change?.custom) {
         for (const [id, on] of Object.entries(change.custom)) {
           const t = s.custom.find(x => x.id === id);
