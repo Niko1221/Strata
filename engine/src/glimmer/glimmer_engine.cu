@@ -2343,6 +2343,10 @@ struct GlimmerEngine::Impl {
             vram_cap_override_bytes = static_cast<uint64_t>(flags.vram_gib_cap * static_cast<double>(kGiB));
         }
 
+        bool any_pre_ampere = false;
+        bool any_sm61 = false;
+        bool any_sm86 = false;
+        bool any_sm80_plus = false;
         for (int d = 0; d < opts.gpus; ++d) {
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             cudaDeviceProp prop{};
@@ -2355,6 +2359,10 @@ struct GlimmerEngine::Impl {
                 preq.sm_count = prop.multiProcessorCount;
                 preq.is_uma = (prop.integrated != 0);
             }
+            if (prop.major < 8) any_pre_ampere = true;
+            if (prop.major == 6 && prop.minor >= 1) any_sm61 = true;
+            if (prop.major == 8 && prop.minor == 6) any_sm86 = true;
+            if (prop.major >= 8) any_sm80_plus = true;
             const uint64_t res_b = glimmer_vram_safety_reserve(static_cast<uint64_t>(total_b), prop.integrated != 0, preq.is_windows);
             uint64_t eff_total = std::min<uint64_t>(
                 static_cast<uint64_t>(total_b),
@@ -2365,19 +2373,20 @@ struct GlimmerEngine::Impl {
             preq.vram_bytes[d] = (eff_total > 0) ? eff_total : static_cast<uint64_t>(total_b);
         }
 
-        // Auto-enable pre-Ampere (Turing / Volta / Pascal) optimal paths out of the box (zero env vars).
+        // Auto-enable per-generation optimal paths across ALL active GPUs (fixes mixed Ada+Turing #11094).
+        // Each kernel dispatch site already gates on the executing device's w.sm_major / w.sm_minor.
         if (flags.kv_flash_fp32_override >= 0) {
             enable_kv_flash_fp32 = (flags.kv_flash_fp32_override != 0);
         } else {
-            enable_kv_flash_fp32 = (preq.sm_major < 8);
+            enable_kv_flash_fp32 = any_pre_ampere;
         }
         if (flags.sm61_dp4a_override >= 0) {
             enable_sm61_dp4a = (flags.sm61_dp4a_override != 0);
         } else {
             // Auto-ON on Pascal (sm_61) which lacks Tensor Cores; Volta (sm_70) uses 125-TFLOPS FP16 TC!
-            enable_sm61_dp4a = (preq.sm_major == 6 && preq.sm_minor >= 1);
+            enable_sm61_dp4a = any_sm61;
         }
-        if (preq.sm_major == 8 && preq.sm_minor == 6) {
+        if (any_sm86) {
             if (flags.q4k_group_repack_override < 0) {
                 use_q4k_group_repack = true;
             }
@@ -2385,7 +2394,7 @@ struct GlimmerEngine::Impl {
         // SM80+ (Ampere/Ada/Hopper/Blackwell): split-stage Q4_0/Q5_0 KV-cache TC attention
         // delivers +55%..+67% faster 32K DFlash-2 decode and +3%..+10% faster quantized-KV
         // prefill with 100% bit-exact parity; GLIMMER_KVQ_TC_SPLIT=0 opts out.
-        if (preq.sm_major >= 8 && flags.kvq_tc_split_override < 0) {
+        if (any_sm80_plus && flags.kvq_tc_split_override < 0) {
             use_kvq_tc_split = true;
         }
 
@@ -2447,9 +2456,8 @@ struct GlimmerEngine::Impl {
             use_fp8_prefill = sm_has_fp8 && plan.tuning.supports_fp8_tc && !flags.bf16_prefill;
         }
         // Ampere sm_86 (RTX 3090/3080): Per-Token Scaled FP16-16F (142 TFLOPS, Pos0KL < 0.0015) by default;
-        // respects --no-fp8-prefill and GLIMMER_BF16_PREFILL=1 for bit-exact BF16+FP32 fallback.
-        use_sm86_fast_prefill = (preq.sm_major == 8 && preq.sm_minor == 6) &&
-                                (opts.prefill_fp8 != 0) && !flags.bf16_prefill;
+        // respects --prefill-fp8 0 and GLIMMER_BF16_PREFILL=1 for bit-exact BF16+FP32 fallback.
+        use_sm86_fast_prefill = any_sm86 && (opts.prefill_fp8 != 0) && !flags.bf16_prefill;
         // GB10 (sm_121) on CUDA 12.8 cuBLASLt corrupts NVFP4 prefill while MXFP8 is 4.6x faster than BF16 and 100% bit-exact.
         // On discrete SM120a (both BwBig and BwSmall), NVFP4 beats MXFP8 by +43% to +55% across pp512..pp32768 on Q4_K & IQ3_XXS.
         // Keep GLIMMER_PREFILL_MXFP8=1 available as an explicit opt-in override while preserving the unconditional Gb10 guard.
@@ -2471,7 +2479,25 @@ struct GlimmerEngine::Impl {
         }
         if (opts.cpu_ffn_groups >= 0) {
             const int g = std::clamp(opts.cpu_ffn_groups, 0, kGlimmerFfnGroups);
-            for (int l = 0; l < kGlimmerLayers; ++l) load_opts.cpu_ffn_groups[l] = g;
+            int planned_groups = 0;
+            int planned_layers = 0;
+            for (int l = 0; l < kGlimmerLayers; ++l) {
+                load_opts.cpu_ffn_groups[l] = g;
+                if (plan.cpu_ffn_groups[static_cast<size_t>(l)] > 0) {
+                    ++planned_layers;
+                    planned_groups += plan.cpu_ffn_groups[static_cast<size_t>(l)];
+                }
+            }
+            const int forced_total = g * kGlimmerLayers;
+            if (planned_groups > forced_total && plan.total_cpu_ffn_bytes > 0) {
+                std::fprintf(stderr,
+                             "[glimmer] WARNING: explicit --cpu-ffn %d overrides planner CPU FFN split "
+                             "(planned %d layers / %d groups, %.2f GiB) to stay within the %.0f MiB VRAM reserve; "
+                             "this can oversubscribe VRAM and trigger WDDM stalls/OOM (#11509). Use --cpu-ffn auto.\n",
+                             g, planned_layers, planned_groups,
+                             static_cast<double>(plan.total_cpu_ffn_bytes) / (1024.0 * 1024.0 * 1024.0),
+                             static_cast<double>(plan.vram_safety_reserve_bytes) / (1024.0 * 1024.0));
+            }
         } else {
             for (int l = 0; l < kGlimmerLayers; ++l) {
                 load_opts.cpu_ffn_groups[l] = std::clamp(plan.cpu_ffn_groups[static_cast<size_t>(l)], 0, kGlimmerFfnGroups);
@@ -3442,7 +3468,7 @@ struct GlimmerEngine::Impl {
         }
         std::fprintf(stderr,
                      "[glimmer] ready: arch=%s kv_global=%s(res=%d/%d,host_mib=%.1f,hm=%d,ssd_tier2_mib=%.1f,spill=%d) kv_swa=%s ctx=%d parallel=%d chunk=%d swa_ring=%d "
-                     "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld tp=%d(ar=%s) slot_cache_mib=%d\n",
+                     "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d sm86_pf=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld tp=%d(ar=%s) slot_cache_mib=%d\n",
                      rt_info.arch_class.c_str(), rt_info.global_kv_name.c_str(),
                      kv_resident_layers, n_global_layers,
                      static_cast<double>(ws[0].host_kv_bytes + (model.num_gpus > 1 ? ws[1].host_kv_bytes : 0u)) / (1024.0 * 1024.0),
@@ -3454,6 +3480,7 @@ struct GlimmerEngine::Impl {
                      rt_info.dflash_loaded ? 1 : 0, rt_info.host_selector_active ? 1 : 0,
                      rt_info.draft_ring_cap, rt_info.suffix_enabled ? 1 : 0,
                      rt_info.fp8_prefill_active ? 1 : 0, use_nvfp4_prefill ? 1 : 0,
+                     use_sm86_fast_prefill ? 1 : 0,
                      ws[0].tile_deq_pool_bytes / (1024u * 1024u), use_bitplane_head ? 1 : 0,
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages),
@@ -3863,6 +3890,25 @@ struct GlimmerEngine::Impl {
         cond_loop.reset();
         cond_loop_tried = false;
         if (graph_verify16_raw) { cudaGraphDestroy(graph_verify16_raw); graph_verify16_raw = nullptr; }
+        // #11509 (GL-27): Also release drafter/tap graphs when target KV/repack state invalidates so
+        // WDDM does not keep stale graph memory pinned across elastic KV growth.
+        if (graph_draft_raw) { cudaGraphDestroy(graph_draft_raw); graph_draft_raw = nullptr; }
+        if (graph_tap_ingest16_raw) { cudaGraphDestroy(graph_tap_ingest16_raw); graph_tap_ingest16_raw = nullptr; }
+        if (graph_draft) {
+            cudaSetDevice(model.draft_device);
+            cudaGraphExecDestroy(graph_draft);
+            graph_draft = nullptr;
+            cudaSetDevice(0);
+        }
+        if (graph_tap_ingest16) {
+            cudaSetDevice(model.draft_device);
+            cudaGraphExecDestroy(graph_tap_ingest16);
+            graph_tap_ingest16 = nullptr;
+            cudaSetDevice(0);
+        }
+        graph_draft_state = 0;
+        graph_tap_ingest16_state = 0;
+        graph_tap_ingest16_tried = false;
         for (int i = 0; i < kGraphWidthCount; ++i) {
             if (graph_greedy_no_taps[i]) { cudaGraphExecDestroy(graph_greedy_no_taps[i]); graph_greedy_no_taps[i] = nullptr; }
             if (graph_greedy_taps[i])    { cudaGraphExecDestroy(graph_greedy_taps[i]);    graph_greedy_taps[i] = nullptr; }
@@ -4715,6 +4761,10 @@ struct GlimmerEngine::Impl {
                     return;
                 }
             }
+            // #12072: NVFP4 (qtype=40) stores unscaled block values up to ~2688 before multiplying by
+            // mat.nvfp4_scale (~1e-4); scaling by kWeightFp8Scale=32 into E4M3 (max 448) saturates every
+            // weight. Skip E4M3 FP8 for NVFP4/externally-scaled tensors and fall through to FP32-accum BF16.
+            if (qt != 40 && nvfp4_s == 1.0f) {
             auto* a_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.x_f16);
             if (w.x_f16_fmt != ActBufFormat::Fp8) {
                 const int64_t total_x = static_cast<int64_t>(T) * static_cast<int64_t>(K);
@@ -4778,15 +4828,19 @@ struct GlimmerEngine::Impl {
                     return;
                 }
             }
+            }
         }
 
-        // 4b-sm86. Ampere sm_86 High-Throughput Prefill (disabled by --no-fp8-prefill / GLIMMER_BF16_PREFILL=1):
+        // 4b-sm86. Ampere sm_86 High-Throughput Prefill (disabled by --prefill-fp8 0 / GLIMMER_BF16_PREFILL=1):
         //   Default: Per-Token Scaled FP16-16F (142 TFLOPS, Pos0KL < 0.0015, 0 HC-flips).
         //   Opt-in GLIMMER_SM86_INT8_PREFILL=1: Hybrid Direct Q4_K->INT8 IMMA (284 TOPS, K<=8192) + Scaled FP16-16F (ffn_down).
+        //   #12072: NVFP4 (qtype=40) defers tensor_scale (~1e-4) until after GEMM, so raw unscaled weights up to
+        //   ~2688 * x_f16 (<=16) overflow CUBLAS_COMPUTE_16F (65504) into Inf/NaN. Keep NVFP4 on FP32-accum BF16 (4b)
+        //   unless INT8 IMMA (per-row normalized, INT32 accum) is explicitly selected.
         if (use_sm86_fast_prefill && w.sm_major == 8 && w.sm_minor == 6 &&
             T >= 16 && T <= 16384 && (K & 7) == 0 && (N & 3) == 0 && w.lt_ws != nullptr) {
             const bool want_i8 = flags.sm86_int8_prefill && (K <= 8192);
-            const bool want_f16 = !want_i8;
+            const bool want_f16 = !want_i8 && (qt != 40) && (nvfp4_s == 1.0f);
             if (want_i8) {
                 auto* x_i8 = reinterpret_cast<int8_t*>(w.x_f16);
                 auto* s_x  = reinterpret_cast<float*>(w.lt_ws);
@@ -6091,6 +6145,7 @@ struct GlimmerEngine::Impl {
                 auto* stage_v = stage_k + static_cast<size_t>(seg_tokens) * n_kv_l * cfg.head_dim;
                 float* st_m = w.branch;
                 float* st_l = w.branch + static_cast<size_t>(T) * n_head_l;
+                bool seg_ok = true;
                 for (int s0 = 0; s0 < end_tokens; s0 += seg_tokens) {
                     const int s1 = std::min(end_tokens, s0 + seg_tokens);
                     if (!fatc::launch_stage_kv_to_fp16(
@@ -6100,10 +6155,22 @@ struct GlimmerEngine::Impl {
                             w.q, stage_k, stage_v, w.attn_out, st_m, st_l, w.d_pos, T,
                             n_head_l, n_kv_l, cfg.head_dim, s0, s1, s1 == end_tokens,
                             attn_scale, w.stream)) {
-                        throw std::runtime_error("segmented KV prefill attention failed");
+                        // GL-01 (#11640/#11902): Never fail a long prompt on segmented staging error;
+                        // clear sticky error, log once per device, and fall through to direct packed-KV attention.
+                        (void)cudaGetLastError();
+                        static std::atomic<uint32_t> seg_warn_mask{0u};
+                        const uint32_t bit = (w.dev >= 0 && w.dev < 32) ? (1u << w.dev) : 1u;
+                        if ((seg_warn_mask.fetch_or(bit, std::memory_order_relaxed) & bit) == 0u) {
+                            std::fprintf(stderr,
+                                         "[glimmer] segmented KV prefill attention failed on dev %d (kv_fmt=%d, T=%d, end=%d, seg=%d..%d); "
+                                         "falling back to direct packed-KV attention\n",
+                                         w.dev, static_cast<int>(lfmt), T, end_tokens, s0, s1);
+                        }
+                        seg_ok = false;
+                        break;
                     }
                 }
-                return;
+                if (seg_ok) return;
             }
             if (fatc::launch_flash_prefill_gqa16_tc(
                     static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
@@ -8747,7 +8814,8 @@ struct GlimmerEngine::Impl {
             target_swa_oldest = 0;
             draft_kv_oldest = 0;
             draft_kv_valid_from = 0;
-            ensure_kv_mapped(std::min(max_ctx, n_prompt + max_tokens));
+            // GL-30 (#11629): Grow elastic KV as decoding advances rather than pre-mapping full max_tokens.
+            ensure_kv_mapped(std::min(max_ctx, n_prompt + 64));
 
             const bool pen_on = opts.penalties_active();
             const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
@@ -9740,7 +9808,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     const bool use_dflash = impl_->model.df_cfg.enabled;
     const bool pen_on = opts.penalties_active();
     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
-    impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
+    // GL-30 (#11629): Reserve prompt + first decode block; step loops map their own span as decoding grows.
+    impl_->ensure_kv_mapped(std::min(impl_->max_ctx,
+                                     start_pos + n_prompt + (use_dflash ? impl_->model.df_cfg.block_size : 1) + 64));
 
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
@@ -9886,7 +9956,12 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                     GLIMMER_CUDA_CHECK(cudaEventSynchronize(pp_ev[pp_pending_slot].get()));
                     const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
                     if (!on_prefill(pp_pending_done, n_prompt, elapsed_ms)) {
-                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+                        // GL-12: Drain every GPU queue before returning on cancel so GPU 0 never leaves work in flight.
+                        for (int d = 0; d < impl_->model.num_gpus; ++d) {
+                            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[d].stream));
+                        }
+                        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                         stats.pp_s = now_sec() - t_setup_done;
                         stats.wall_s = now_sec() - t_start;
                         return {};
@@ -9913,6 +9988,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 }
                 const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
                 if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                    for (int d = 0; d < impl_->model.num_gpus; ++d) {
+                        GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[d].stream));
+                    }
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                     stats.pp_s = now_sec() - t_setup_done;
                     stats.wall_s = now_sec() - t_start;
                     return {};

@@ -5328,6 +5328,79 @@ static void test_sm120_wave2_tasks(const cudaDeviceProp& prop) {
     }
 }
 
+// #12072: NVFP4 (qtype=40) with large raw E4M3 block scales (e.g. 0x78 -> raw weight 1536) and small
+// tensor_scale (1/16384) must NEVER overflow FP16-16F on sm_86 or saturate E4M3 FP8 on sm_89 during prefill.
+static void test_nvfp4_prefill_range_parity(const TempDir& tmp, const cudaDeviceProp& prop) {
+    constexpr int K = 256;
+    constexpr int N = 64;
+    constexpr float kTensorScale = 1.0f / 16384.0f;
+    // Build a minimal real engine workspace so project_inner exercises the exact live arch prefill dispatch.
+    const std::string target_path = (tmp.path / "target_nvfp4_range.gguf").string();
+    write_synthetic_target_gguf(target_path, 2, 128, 128, 256, 256, 128);
+    GlimmerEngine eng(target_path, "", 1, 256, KvMode::Fp16);
+    auto& impl = *eng.impl_;
+    auto& w = impl.ws[0];
+    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+
+    // Construct raw NVFP4 blocks (36 B per 64 elements): 4x UE4M3 scale bytes = 0x78 (256.0f),
+    // alternating nibbles 0x7 (+6.0 -> raw +1536) and 0xF (-6.0 -> raw -1536) so any FP16-16F or E4M3 path overflows!
+    const int nb_per_row = K / 64;
+    std::vector<uint8_t> raw(static_cast<size_t>(N) * nb_per_row * 36u, 0u);
+    std::vector<float> w_ref(static_cast<size_t>(N) * K, 0.0f);
+    // Exact E2M1 nibble values for 0..15 (matching nvfp4_ue4m3_half_dev * c_kvalues_mxfp4x2):
+    // scale byte 0x78 = exp 15, mant 0 -> 2^(15-7) = 256.0; nibble 7 = +6.0 -> +1536.0; nibble 15 = -6.0 -> -1536.0.
+    // Use biased positive majority so dot product across K=256 easily exceeds FP16_MAX (65504) before tensor_scale!
+    for (int r = 0; r < N; ++r) {
+        for (int b = 0; b < nb_per_row; ++b) {
+            uint8_t* blk = raw.data() + (static_cast<size_t>(r) * nb_per_row + b) * 36u;
+            for (int s = 0; s < 4; ++s) blk[s] = 0x78u; // scale = 256.0
+            for (int s = 0; s < 4; ++s) {
+                for (int j = 0; j < 8; ++j) {
+                    const bool neg0 = ((r + s + j) % 7 == 0);
+                    const bool neg1 = ((r + s + j) % 5 == 0);
+                    const uint8_t n0 = neg0 ? 0xFu : 0x7u;
+                    const uint8_t n1 = neg1 ? 0xFu : 0x7u;
+                    blk[4 + s * 8 + j] = static_cast<uint8_t>(n0 | (n1 << 4));
+                    const int col0 = b * 64 + s * 16 + j;
+                    const int col1 = col0 + 8;
+                    w_ref[static_cast<size_t>(r) * K + col0] = (neg0 ? -1536.0f : 1536.0f) * kTensorScale;
+                    w_ref[static_cast<size_t>(r) * K + col1] = (neg1 ? -1536.0f : 1536.0f) * kTensorScale;
+                }
+            }
+        }
+    }
+    DeviceBuf<uint8_t> d_w(raw.size());
+    d_w.upload(raw);
+    GpuMatrix m_nvfp4{};
+    m_nvfp4.d_ptr = d_w.ptr;
+    m_nvfp4.bytes = raw.size();
+    m_nvfp4.n_in = K;
+    m_nvfp4.n_out = N;
+    m_nvfp4.qtype = 40;
+    m_nvfp4.nvfp4_scale = kTensorScale;
+    m_nvfp4.owns_mem = false;
+
+    SplitMix64 rng(0x12072CAFEULL);
+    for (int T : {1, 16, 32, 128}) {
+        std::vector<float> h_x(static_cast<size_t>(T) * K);
+        for (float& v : h_x) v = rng.uniform(0.5f, 1.5f); // strictly positive so dot product sums to ~250k before scale!
+        DeviceBuf<float> d_x(h_x.size());
+        DeviceBuf<float> d_y(static_cast<size_t>(T) * N);
+        d_x.upload(h_x);
+        d_y.poison_nan();
+        w.q8_1_valid = false;
+        w.x_f16_fmt = ActBufFormat::Invalid;
+        impl.project_inner(w, m_nvfp4, d_x.ptr, d_y.ptr, T, false);
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        const auto got = d_y.download();
+        check_all_finite(got, "NVFP4 range parity T=" + std::to_string(T));
+        check_matmul_parity(w_ref, h_x, got, T, N, K, 0.25, 0.05,
+                            "NVFP4 high-raw-scale prefill T=" + std::to_string(T));
+    }
+    std::printf("[PASS] test_nvfp4_prefill_range_parity (#12072, sm_%d%d, T=1/16/32/128)\n",
+                prop.major, prop.minor);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5365,6 +5438,7 @@ int main(int argc, char** argv) {
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
         run_if("test_vision_tower_parity", [&]() { test_vision_tower_parity(); });
+        run_if("test_nvfp4_prefill_range_parity", [&]() { test_nvfp4_prefill_range_parity(tmp, prop); });
         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
         run_if("test_gather_embed_superblock", [&]() { test_gather_embed_superblock(); });
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
