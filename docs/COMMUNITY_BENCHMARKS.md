@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-31: NVIDIA A16 (one board with four sm_86 chips of 16 GB), 2x Xeon Platinum 8380, 2 TB RAM, RHEL 8](bench-results/2026-12-31-community-4x-a16-qwen4-35b-a3b/README.md):
+  custom source builds with opt-in patches (not stock `main`, not a release). `Qwen4-35B-A3B` GSQ-RCO IQ3_XXS on a four-chip layer split at 262,144-token
+  context, 0.2.30 and 0.2.32: one request 45-61 tok/s with the patches' switches off and 66-90 with them on, an 81,279-token prompt read at about 2,430 tok/s
+  either way (24 starts, every request recorded). Medians only: three chips 91 tok/s, two chips 63 tok/s, one chip 55 tok/s, Muse-Glimmer 1.5 30B on three
+  chips 49 to 52 tok/s for one request and 76 tok/s for two together.
 - [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
   Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
   `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s

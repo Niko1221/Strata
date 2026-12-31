@@ -1,0 +1,44 @@
+0.2.32 with patches 0001 and 0002, switches on, first start (2026-12-16 06:56). Selected lines, long ones cut.
+
+strata: sm_86 (Ampere): 18 exact speed switches on by default (STRATA_SM86_PERF=0 turns them off; a switch you set is kept): ADAPT_LAG CPU_IQ_ALL_EXACT1 SIDE_MIXER ATTN_DAILY GR_UP75 GU_SWIGLU QSA_ROWS B6_MMVQ_ROWS DEQUANT_SIDE LFUSE PLE_COMPACT PLE_COPY_STREAM HC_UPMIX Q80_ROWS1 EXP_MODE PREFILL_CPU_SHARE_NT QFUSE SMALL_UNR
+strata generate: layer split across 4 GPUs: CUDA0, then CUDA1,2,3 (split 11,22,33)
+strata generate: layer split: CUDA0 loads the dense weights of layers 0-10 only
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.2 s
+strata generate: layer split: CUDA1 loads the dense weights of layers 11-21 only
+strata generate: layer split: CUDA2 loads the dense weights of layers 22-32 only
+strata generate: layer split: CUDA3 loads the dense weights of layers 33-39 only
+strata generate: layer split: CUDA1 holds its weights, session [11, 22); 12.72 GiB free
+strata generate: layer split: CUDA2 holds its weights, session [22, 33); 12.73 GiB free
+strata generate: layer split: CUDA3 holds its weights, session [33, 40) and the head; 12.89 GiB free
+strata generate: --batch-groups auto: 4 groups of 1 slot
+strata generate: --batch: 4 slot sessions on CUDA0 (0.67 GiB each); 10.07 GiB free
+strata generate: --batch: 4 slot sessions on CUDA1 (0.95 GiB each); 8.90 GiB free
+strata generate: --batch: 4 slot sessions on CUDA2 (0.95 GiB each); 8.91 GiB free
+strata generate: --batch: 4 slot sessions on CUDA3 (0.66 GiB each); 10.25 GiB free
+strata mtp: draft layer loaded (native Q4_K/Q4_K), 804 MiB of VRAM (experts 432, dense 61), files read in 0.24 s (2086 MiB/s)
+strata generate: GPU 0: NVIDIA A16, compute capability 8.6
+strata generate: loaded 11.28 GiB at 15.52 GiB/s
+strata generate: CPU pool: 32 workers by default (40 physical cores, 80 logical processors; bounded by the measured cap)
+strata generate: expert cache 2816 slots, 2.68 GiB of VRAM; policy is
+strata generate: layer split: CUDA1 runs layers 11-21, expert cache 2816 slots (3.17 GiB), 2816 of its 2816 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA2 runs layers 22-32, expert cache 2816 slots (3.31 GiB), 2816 of its 2816 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA3 runs layers 33-39, expert cache 1792 slots (2.12 GiB), 1792 of its 1792 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-10
+strata generate: session is up (engine 0.1.81)
+strata generate: token graph hit path: 10240 resident experts, decided on the device
+strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots
+strata: STRATA_DENSE_SPLIT: layers 11-21 (CUDA1): 22 groups of matrices on 4 cards, output identical, up to 58 MiB on each other card; us by columns; GDN in 1: 134 -> 62 copied, 76 direct, 2: 162 -> 77 copied, 111 direct, 3: 185 -> 92 copied, 207 direct, 4: 238 -> 111 copied, 268 direct; QSA in 1: 101 -> 56 copied, 64 direct, 2: 119 -> 64 copied, 87 direct, 3: 138 -> 76 copied, 166 direct, 4: 153 -> 86 copied, 226 di ...
+strata: STRATA_MOE_SPLIT: layers 11-21 (CUDA1): the experts of 11 layers on 4 cards, rows identical, up to 812 MiB on each other card; us a layer by tokens 1: 124 -> 93, 2: 238 -> 131, 3: 348 -> 178, 4: 454 -> 210
+strata: STRATA_DENSE_SPLIT: layers 22-32 (CUDA2): 22 groups of matrices on 4 cards, output identical, up to 52 MiB on each other card; us by columns; GDN in 1: 134 -> 63 copied, 76 direct, 2: 163 -> 79 copied, 111 direct, 3: 189 -> 93 copied, 221 direct, 4: 240 -> 112 copied, 284 direct; QSA in 1: 109 -> 57 copied, 63 direct, 2: 130 -> 68 copied, 89 direct, 3: 147 -> 81 copied, 188 direct, 4: 185 -> 92 copied, 244 di ...
+strata: STRATA_MOE_SPLIT: layers 22-32 (CUDA2): the experts of 11 layers on 4 cards, rows identical, up to 847 MiB on each other card; us a layer by tokens 1: 133 -> 96, 2: 260 -> 139, 3: 378 -> 185, 4: 488 -> 218
+strata: STRATA_HEAD_SPLIT: the main head (248320 rows) on 4 cards, logits identical; ms by columns 1: 3.74 -> 1.06, 2: 4.49 -> 1.32, 3: 4.28 -> 1.36, 4: 5.23 -> 1.66
+strata: STRATA_DENSE_SPLIT: layers 33-39 (CUDA3): 14 groups of matrices on 4 cards, output identical, up to 30 MiB on each other card; us by columns; GDN in 1: 134 -> 63 copied, 57 direct, 2: 155 -> 75 copied, 128 direct, 3: 130 -> 88 copied, 182 direct, 4: 149 -> 93 copied, 280 direct; QSA in 1: 104 -> 59 copied, 51 direct, 2: 123 -> 66 copied, 101 direct, 3: 110 -> 77 copied, 150 direct, 4: 127 -> 80 copied, 242 di ...
+strata: STRATA_MOE_SPLIT: layers 33-39 (CUDA3): the experts of 7 layers on 4 cards, rows identical, up to 541 MiB on each other card; us a layer by tokens 1: 133 -> 98, 2: 253 -> 143, 3: 364 -> 180, 4: 502 -> 224
+strata serve: layer split: layers 0-10 (CUDA0), 11-21 (CUDA1), 22-32 (CUDA2), 33-39 (CUDA3), one hand-off per window
+strata: STRATA_DENSE_SPLIT: layers 0-10 (CUDA0): 22 groups of matrices on 4 cards, output identical, up to 51 MiB on each other card; us by columns; GDN in 1: 124 -> 58 copied, 74 direct, 2: 149 -> 73 copied, 104 direct, 3: 175 -> 90 copied, 201 direct, 4: 195 -> 103 copied, 258 direct; QSA in 1: 108 -> 57 copied, 50 direct, 2: 124 -> 66 copied, 100 direct, 3: 111 -> 77 copied, 135 direct, 4: 127 -> 80 copied, 218 di ...
+strata: STRATA_MOE_SPLIT: layers 0-10 (CUDA0): the experts of 11 layers on 4 cards, rows identical, up to 685 MiB on each other card; us a layer by tokens 1: 114 -> 88, 2: 220 -> 127, 3: 323 -> 171, 4: 422 -> 199
+strata serve: 3022 MiB of VRAM free with everything loaded
+strata serve: CUDA1: 1466 MiB of VRAM free with everything loaded
+strata serve: CUDA2: 1366 MiB of VRAM free with everything loaded
+strata serve: CUDA3: 1412 MiB of VRAM free with everything loaded
+strata: STRATA_HEAD_SPLIT: the draft head (106299 rows) on 4 cards, logits identical; ms by columns 1: 1.60 -> 0.47, 2: 1.84 -> 0.58, 3: 1.71 -> 0.60, 4: 2.09 -> 0.72
