@@ -64,7 +64,7 @@ import * as models from './models.mjs';
 import * as engine from './engine.mjs';
 import * as monitor from './monitor.mjs';
 import * as serving from './serving.mjs';
-import { createRequestGuard } from './request-guard.mjs';
+import { createRequestGuard, writeApiTokenFile } from './request-guard.mjs';
 import * as store from './store.mjs';
 import { createChatRecovery } from './chat-recovery.mjs';
 import { libraryStartup } from './chat-startup.mjs';
@@ -111,7 +111,7 @@ import { createEngineLibrary } from './engine-library.mjs';
 import { forbidden as acquisitionForbidden } from './acquisition.mjs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { nativeGateway } from './native-gateway.mjs';
-import { nativeModelEntries } from './native-models.mjs';
+import { nativeModelEntries, lazyModelEntries } from './native-models.mjs';
 import { apiPath } from './api-paths.mjs';
 import { appHostAnswers, findFreePort, listenProblem } from './ports.mjs';
 import { validateChatImages } from './chat-images.mjs';
@@ -131,8 +131,12 @@ const DIST = process.env.STRATA_DIST
 const PORT = Number(process.env.STRATA_PORT ?? 8791);
 const HOST = process.env.STRATA_BIND ?? '127.0.0.1';
 const guard = createRequestGuard({ port: PORT, bind: HOST, allowV1Auth: req => !!store.get().serving?.apiKey && serving.authorized(req) });
+const cleanupApiTokenFile = (() => {
+  try { return writeApiTokenFile(process.env.STRATA_API_TOKEN_FILE, guard.token); } catch { return () => {}; }
+})();
+process.once('exit', cleanupApiTokenFile);
 const SHELL_SECRET = process.env.STRATA_SHUTDOWN_TOKEN ?? '';
-for (const name of ['STRATA_WINDOW_TOKEN', 'STRATA_SHUTDOWN_TOKEN']) delete process.env[name];   // held here only. Before anything copies the environment or starts a program
+for (const name of ['STRATA_WINDOW_TOKEN', 'STRATA_SHUTDOWN_TOKEN', 'STRATA_ALLOW_LOCAL_SCRIPTS', 'STRATA_BROWSER_UI', 'STRATA_API_TOKEN_FILE']) delete process.env[name];   // held here only. Before anything copies the environment or starts a program
 /* The folder for chats that chose none: Documents\Strata\Workspace, made on first use, or STRATA_WORKSPACE. Never the app's own folder (the working directory
  *  of an installed app): the agent could write into the app. */
 function defaultWorkspace() {
@@ -248,6 +252,7 @@ async function shellState() {
     port: PORT, defaultPort: DEFAULT_PORT,
     pinnedPort: saved.port || null, minimizeToTray: saved.tray,
     autoStart: saved.autoStart === true,
+    startMinimized: saved.startMinimized === true,
     windowDrawing: saved.windowDrawing ?? 'auto',
     ...(saved.windowDrawingFallback ? { windowDrawingFallback: true } : {}),
     portNotice: parsePortNotice(process.env.STRATA_PORT_NOTICE),
@@ -1856,12 +1861,16 @@ async function api(req, res, path, method, url) {
   if(tunePreset&&method==='POST')return send(await native.tunePresets.action(tunePreset[2],tunePreset[1],await readBody(req)));
   const nativeOperation=/^\/api\/native\/operations\/([a-z0-9-]+)\/cancel$/.exec(path);
   if(nativeOperation&&method==='POST')return send(await native.cancel(nativeOperation[1]));
+  const nativeOperationDismiss=/^\/api\/native\/operations\/([a-z0-9-]+)\/dismiss$/.exec(path);
+  if(nativeOperationDismiss&&method==='POST')return send(native.dismissJob(nativeOperationDismiss[1]));
   const nativeInstance=/^\/api\/native\/instances\/([a-z0-9-]+)\/(unload|default)$/.exec(path);
   if(nativeInstance&&method==='POST')return send(nativeInstance[2]==='unload'?await native.unload(nativeInstance[1]):native.setDefault(nativeInstance[1]));
   const nativeSettings=/^\/api\/native\/models\/([a-z0-9_.-]+)\/settings$/.exec(path);
   /* Expert mode shows what will actually run: the saved tuning's values come with the settings (null when none applies or unreadable). */
   if(nativeSettings&&method==='GET'){const settings=native.settings(nativeSettings[1]);let tuned=null;try{const t=await native.tuneEffective({model:nativeSettings[1],resourceProfile:url.searchParams.get('resourceProfile')||undefined,vision:url.searchParams.get('vision')||undefined});tuned=t.applied?t:null;}catch{tuned=null;}return json(res,200,{...settings,tuned,hints:await native.settingsHints?.(nativeSettings[1])});}
   if(nativeSettings&&method==='PATCH'){const saved=native.save(nativeSettings[1],await readBody(req));Promise.resolve(native.refresh?.(true)).catch(()=>{/* the next poll reads it */});return json(res,200,saved);}   /* the Models page reads the saved choices (Draft layer, Expert skip) from the installed list: read it again, or it shows the old choice until the next poll */
+  const nativeRunSettings=/^\/api\/native\/models\/([a-z0-9_.-]+)\/run-settings$/.exec(path);
+  if(nativeRunSettings&&method==='PATCH'){const saved=native.saveRunSettings(nativeRunSettings[1],await readBody(req));await Promise.resolve(native.refresh?.(true)).catch(()=>{});return json(res,200,{...saved,state:native.state()});}
   const cacheModel=/^\/api\/native\/models\/([a-z0-9_.-]+)\/conversation-cache$/.exec(path);
   if(cacheModel&&method==='GET')return json(res,200,await native.conversationCache(cacheModel[1]));
   if(cacheModel&&method==='POST')return json(res,200,await native.conversationCache(cacheModel[1],await readBody(req)));
@@ -2871,6 +2880,7 @@ async function api(req, res, path, method, url) {
     const result = await appUi.windowAction(typeof b.action === 'string' ? b.action : '');
     return json(res, result.status ?? 200, result);
   }
+  if (is('POST', '/api/shell/monitor-window')) return answer(() => appUi.openMonitorWindow(), 502);
   /* The mode holds from the next tool call on, goal and helpers included (setMode). */
   if (is('POST', '/api/chat/mode')) {
     const b = await readBody(req);
@@ -3199,9 +3209,28 @@ async function openai(req, res, path, method, via) {
 
 async function routeInference(req, res, path, method, via) {
   const maxBody = inferenceBodyLimit();
+  const lazyList = typeof native.lazyModels === 'function' ? native.lazyModels() : [];
   if(native.state().instances.length){
+    if(path==='/v1/models'&&method==='GET'&&lazyList.length){const liveRows=nativeModelEntries(native.readyInstances());return json(res,200,{object:'list',data:[...liveRows,...lazyModelEntries(lazyList,new Set(liveRows.map(r=>r.id)))]});}
     if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.readyInstances())});
     if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
+  } else if (lazyList.length) {
+    // #12568: when no instance is running yet but installed model(s) have `lazy_load: true`,
+    // keep them discoverable on /v1/models and auto-load on the first API request instead of 409.
+    if (path === '/v1/models' && method === 'GET') {
+      return json(res, 200, { object: 'list', data: lazyModelEntries(lazyList) });
+    }
+    if (method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/responses'].includes(path)) {
+      if (store.get().serving?.pauseServing) return error(res, 503, 'New API requests are paused.');
+      const body = await readBody(req, maxBody);
+      if (typeof native.ensureLazyLoaded === 'function') {
+        await native.ensureLazyLoaded(body?.model);
+      }
+      if (native.state().instances.length) {
+        if (path === '/v1/responses' && !native.state().capabilities.responses) return error(res, 501, 'Update the native Strata installation to use the Responses API.');
+        return nativeGateway({ req, res, path, body, control: native, serving, mcpAllowed: model => serving.mcpToolsAllowed(req, via, model) });
+      }
+    }
   }
   if(path==='/v1/responses'&&method==='POST')return error(res,503,'Load a native Strata model to use the Responses API.');
 

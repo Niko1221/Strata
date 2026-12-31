@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { transform } from 'esbuild';
-import { createRequestGuard } from '../server/request-guard.mjs';
+import { createRequestGuard, writeApiTokenFile } from '../server/request-guard.mjs';
 import { CHANNEL_HEADER, STREAM_HEADER } from '../server/chat-channel.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -247,4 +247,121 @@ test('in the window of the app the page takes the secret that the shell gave it;
   assert.equal(mod.hostToken(doc()), ''); globalThis.__STRATA_WINDOW_TOKEN__ = 'of the shell'; try { assert.equal(mod.hostToken(doc()), 'of the shell'); assert.equal(mod.hostToken(doc('of the page')), 'of the page'); } finally { delete globalThis.__STRATA_WINDOW_TOKEN__; }
   // The shell and the page use one name, and the shell gives it to the app's own address only.
   const shell = await readFile(new URL('../../desktop/src-tauri/src/main.rs', import.meta.url), 'utf8'); assert.match(shell, /'__STRATA_WINDOW_TOKEN__'/); assert.match(shell, /location\.origin === 'http:\/\/127\.0\.0\.1:\{port\}' && window === window\.top/);
+});
+
+test('#12310: sanctioned opt-in escape hatch (STRATA_ALLOW_LOCAL_SCRIPTS=1 and STRATA_API_TOKEN_FILE) keeps strict ON by default and browsers blocked', async () => {
+  const secret = 'a'.repeat(64);
+  const host = '127.0.0.1:47831';
+  const guard = createRequestGuard({ port: 47831, bind: '127.0.0.1', env: { STRATA_WINDOW_TOKEN: secret, STRATA_ALLOW_LOCAL_SCRIPTS: '1' } });
+  assert.equal(guard.strict, true, 'strict stays ON even when local scripts are opted in');
+  assert.equal(guard.mayHaveToken({ headers: { host } }), false, 'page still never leaks token');
+  // Non-browser loopback script succeeds without x-strata-token
+  assert.equal(guard.refusal({ method: 'POST', headers: { host }, socket: { remoteAddress: '127.0.0.1' } }, '/api/chat/mode', 'POST'), null);
+  assert.equal(guard.refusal({ method: 'POST', headers: { host }, socket: { remoteAddress: '::1' } }, '/api/chat/mode', 'POST'), null);
+  // Non-loopback peer is STILL rejected without token
+  assert.equal(guard.refusal({ method: 'POST', headers: { host }, socket: { remoteAddress: '192.168.1.99' } }, '/api/chat/mode', 'POST')?.code, 'bad-token');
+  // Browser requests (Origin or Sec-Fetch-Site) STILL require the token!
+  assert.equal(guard.refusal({ method: 'POST', headers: { host, origin: 'http://127.0.0.1:47831' }, socket: { remoteAddress: '127.0.0.1' } }, '/api/chat/mode', 'POST')?.code, 'bad-token');
+  assert.equal(guard.refusal({ method: 'POST', headers: { host, 'sec-fetch-site': 'same-origin' }, socket: { remoteAddress: '127.0.0.1' } }, '/api/chat/mode', 'POST')?.code, 'bad-token');
+  assert.equal(guard.refusal({ method: 'POST', headers: { host, origin: 'https://evil.example' }, socket: { remoteAddress: '127.0.0.1' } }, '/api/chat/mode', 'POST')?.code, 'bad-origin');
+  // Active goal check STILL returns 423 without token
+  guard.check(true);
+  assert.equal(guard.refusal({ method: 'POST', headers: { host }, socket: { remoteAddress: '127.0.0.1' } }, '/api/chat/mode', 'POST')?.code, 'check-running');
+  guard.check(false);
+  // STRATA_API_TOKEN_FILE writes an owner-only file and cleans up on exit
+  const dir = await mkdtemp(join(tmpdir(), 'strata-tokfile-'));
+  try {
+    const tokFile = join(dir, 'sub', 'api.token');
+    const cleanup = writeApiTokenFile(tokFile, secret);
+    assert.equal((await readFile(tokFile, 'utf8')).trim(), secret);
+    cleanup();
+    await assert.rejects(readFile(tokFile, 'utf8'));
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('#12622: desktop window mode allows top-level loopback browser navigation to receive the token while blocking cross-site, JS fetch, iframes, and scripts', () => {
+  const secret = 'b'.repeat(64);
+  const host = '127.0.0.1:47831';
+  const guard = createRequestGuard({ port: 47831, bind: '127.0.0.1', env: { STRATA_WINDOW_TOKEN: secret } });
+  assert.equal(guard.strict, true);
+  // Top-level local browser navigation (address bar / bookmark / same-origin reload) gets the token
+  assert.equal(guard.mayHaveToken({
+    headers: { host, 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'none' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }), true);
+  assert.equal(guard.mayHaveToken({
+    headers: { host, 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'same-origin' },
+    socket: { remoteAddress: '::1' },
+  }), true);
+  // With that token, browser mutations on /api/shell/* and /api/native/operations pass
+  assert.equal(guard.refusal({
+    method: 'POST',
+    headers: { host, origin: 'http://127.0.0.1:47831', 'sec-fetch-site': 'same-origin', 'x-strata-token': secret },
+    socket: { remoteAddress: '127.0.0.1' },
+  }, '/api/shell/title', 'POST'), null);
+  assert.equal(guard.refusal({
+    method: 'POST',
+    headers: { host, origin: 'http://127.0.0.1:47831', 'sec-fetch-site': 'same-origin', 'x-strata-token': secret },
+    socket: { remoteAddress: '127.0.0.1' },
+  }, '/api/native/operations', 'POST'), null);
+  // JS fetch(), iframes, cross-site/other-port navigations, remote peers, and plain scripts MUST NOT get the token
+  assert.equal(guard.mayHaveToken({
+    headers: { host, 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty', 'sec-fetch-site': 'same-origin' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }), false);
+  assert.equal(guard.mayHaveToken({
+    headers: { host, 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'iframe', 'sec-fetch-site': 'same-origin' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }), false);
+  assert.equal(guard.mayHaveToken({
+    headers: { host, 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'cross-site' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }), false);
+  assert.equal(guard.mayHaveToken({
+    headers: { host, 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'same-site' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }), false);
+  assert.equal(guard.mayHaveToken({
+    headers: { host, 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'none' },
+    socket: { remoteAddress: '192.168.1.50' },
+  }), false);
+  assert.equal(guard.mayHaveToken({ headers: { host }, socket: { remoteAddress: '127.0.0.1' } }), false);
+  // Goal check running suppresses token injection in strict mode too
+  guard.check(true);
+  assert.equal(guard.mayHaveToken({
+    headers: { host, 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'none' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }), false);
+  guard.check(false);
+});
+
+test('#12632: STRATA_BROWSER_UI=1 allows non-HTTPS reverse-proxy browser access while preserving Host, Origin, and CSRF checks', () => {
+  const secret = 'c'.repeat(64);
+  const guard = createRequestGuard({
+    port: 47831,
+    bind: '127.0.0.1',
+    env: { STRATA_WINDOW_TOKEN: secret, STRATA_BROWSER_UI: '1', STRATA_ALLOWED_HOSTS: 'strata.tailnet.ts.net' },
+  });
+  assert.equal(guard.strict, false);
+  // Reverse-proxied browser document request without Sec-Fetch-* receives the token
+  assert.equal(guard.mayHaveToken({ headers: { host: 'strata.tailnet.ts.net:47831' } }), true);
+  // Matching Origin + token succeeds
+  assert.equal(guard.refusal({
+    method: 'POST',
+    headers: { host: 'strata.tailnet.ts.net:47831', origin: 'http://strata.tailnet.ts.net:47831', 'x-strata-token': secret },
+  }, '/api/native/operations', 'POST'), null);
+  // Missing token, untrusted Origin, bad Host, and cross-site remain blocked!
+  assert.equal(guard.refusal({
+    method: 'POST',
+    headers: { host: 'strata.tailnet.ts.net:47831', origin: 'http://strata.tailnet.ts.net:47831' },
+  }, '/api/native/operations', 'POST')?.code, 'bad-token');
+  assert.equal(guard.refusal({
+    method: 'POST',
+    headers: { host: 'strata.tailnet.ts.net:47831', origin: 'https://evil.example', 'x-strata-token': secret },
+  }, '/api/native/operations', 'POST')?.code, 'bad-origin');
+  assert.equal(guard.refusal({
+    method: 'POST',
+    headers: { host: 'evil.example:47831', origin: 'http://evil.example:47831', 'x-strata-token': secret },
+  }, '/api/native/operations', 'POST')?.code, 'bad-host');
+  assert.equal(guard.mayHaveToken({ headers: { host: 'strata.tailnet.ts.net:47831', 'sec-fetch-site': 'cross-site' } }), false);
 });

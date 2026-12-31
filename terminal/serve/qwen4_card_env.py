@@ -386,10 +386,7 @@ def safe_card_env(
         if not _is_retired("a11", retired) and _is_windows(platform) and _has_prefix(a_set, ("gfx103",)):
             recs["STRATA_SH_STREAM"] = "0"
             recs["STRATA_SIDE_MIXER"] = "0"
-        # 2. R9700 (gfx1201): disable broken lane-cell selectors until A12 lands (#11524, #11538).
-        if not _is_retired("a12", retired) and "gfx1201" in a_set:
-            recs["STRATA_R9700_Q4_PF_SEL_H16"] = "0"
-            recs["STRATA_R9700_Q4_PF_SEL_F16"] = "0"
+        # (F15: a12 R9700 lane-cell selector stopgap retired — fixed in engine 0.1.97+.)
         # 3. RX 6800+/7000/9000 when model + packed copies exceed VRAM (#10966, #11202, A13).
         if not _is_retired("a13", retired) and k_packed_spills and _has_prefix(a_set, ("gfx1030", "gfx1031", "gfx110", "gfx120")):
             recs["STRATA_Q8_PACKED"] = "0"
@@ -399,9 +396,7 @@ def safe_card_env(
             recs["HSA_USERPTR_FOR_PAGED_MEM"] = "0"
             recs["HSA_SVM_FOR_PAGED_MEM"] = "0"
     elif backend == "sycl":
-        # 5. Multi-Arc: repack bug with shared queue (#9437, #8098, A17).
-        if not _is_retired("a17", retired) and n_gpus >= 2:
-            recs["STRATA_PRIVATE_MTP_Q8_SOA"] = "0"
+        # (F15: a17 multi-Arc STRATA_PRIVATE_MTP_Q8_SOA stopgap retired — fixed in engine 0.1.97+.)
         # 6. Intel Xe3 (Panther Lake iGPU): int8 ESIMD prompt compiler crash (#8448, U6).
         if not _is_retired("u6_xe3", retired) and _has_prefix(a_set, ("xe3", "ptl")):
             recs["STRATA_PREFILL_MMQ"] = "0"

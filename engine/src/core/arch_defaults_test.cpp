@@ -1,5 +1,6 @@
 // src/core/arch_defaults_test.cpp - the per-architecture default table (no GPU needed).
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/gfx103_extra.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
@@ -120,14 +121,15 @@ int main() {
     CHECK(launch_default_env("gfx1151", true).size() == 1 && launch_default_env("gfx1151", true)[0].first == "STRATA_VERIFY_ASYNC_LAUNCH");
     CHECK(launch_default_env("gfx1151:sramecc-:xnack-", true).size() == 1);
     CHECK(launch_default_env("gfx1151", false).empty());
-    CHECK(launch_default_env("gfx1201", true).size() == 1 && launch_default_env("gfx1201", true)[0].first == "STRATA_VERIFY_ASYNC_LAUNCH");
-    CHECK(launch_default_env("gfx1200", true).size() == 1);
+    CHECK(launch_default_env("gfx1201", true).size() == 2 && launch_default_env("gfx1201", true)[0].first == "STRATA_VERIFY_ASYNC_LAUNCH" &&
+          launch_default_env("gfx1201", true)[1].first == "STRATA_SUFFIX_DRAFT" && launch_default_env("gfx1201", true)[1].second == "0");
+    CHECK(launch_default_env("gfx1200", true).size() == 2);
     CHECK(launch_default_env("gfx1201", false).empty());
     CHECK(launch_default_env("gfx1100", true).empty());
     CHECK(launch_default_env("", true).empty());
     put("STRATA_GFX1151_DEFAULTS", "0");
     CHECK(launch_default_env("gfx1151", true).empty());
-    CHECK(launch_default_env("gfx1201", true).size() == 1);   // each family has its own off switch
+    CHECK(launch_default_env("gfx1201", true).size() == 2);   // each family has its own off switch
     unset("STRATA_GFX1151_DEFAULTS");
     put("STRATA_GFX12_DEFAULTS", "0");
     CHECK(launch_default_env("gfx1201", true).empty());
@@ -414,16 +416,27 @@ int main() {
     const char* five[] = {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_SELECT_WMMA", "STRATA_HC_UPMIX"};
     for (const char* k : five) unset(k);
     CHECK(apply_arch_defaults("gfx1030", false).empty());
-    // gfx12: a discrete RDNA4 card gets its full exact table; a second call has nothing to do
+    // gfx12: a discrete RDNA4 card gets its full exact table (+ Windows launch defaults); a second call has nothing to do
     const auto g12_expected = arch_default_env("gfx1201");
     for (const auto& kv : g12_expected) unset(kv.first.c_str());
+#if defined(_WIN32)
+    const auto g12_launch = launch_default_env("gfx1201", true);
+    for (const auto& kv : g12_launch) unset(kv.first.c_str());
+#else
+    const auto g12_launch = launch_default_env("gfx1201", false);
+#endif
     const auto g12set = apply_arch_defaults("gfx1201", false);
-    CHECK(g12set.size() == g12_expected.size());
+    CHECK(g12set.size() == g12_expected.size() + g12_launch.size());
     for (const auto& kv : g12_expected) {
         CHECK(std::getenv(kv.first.c_str()) != nullptr);
         CHECK(std::string(std::getenv(kv.first.c_str())) == kv.second);
     }
+    for (const auto& kv : g12_launch) {
+        CHECK(std::getenv(kv.first.c_str()) != nullptr);
+        CHECK(std::string(std::getenv(kv.first.c_str())) == kv.second);
+    }
     CHECK(apply_arch_defaults("gfx1201", false).empty());
+    for (const auto& kv : g12_launch) unset(kv.first.c_str());
     for (const char* k : five) unset(k);
     unset("STRATA_PF_FUSED"); unset("STRATA_PF_F16"); unset("STRATA_PF_DM16"); unset("STRATA_PF_P1A");
     unset("STRATA_PF_P1A_L2"); unset("STRATA_HIP_FAST_DEC"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
@@ -987,6 +1000,16 @@ int main() {
             CHECK(arch_default_env(a, false, true).empty());
             CHECK(prompt_f16_resolve(nullptr, a, false, false));
             CHECK(prompt_f16_resolve(nullptr, a, false, true));
+#if defined(STRATA_Q4_LITE)
+            // #12248 & #12358/#12488: keep STRATA_PCIE_SIDE Linux-only on Q4-Lite (Windows WDDM decode -19..-26% regression)
+            // and keep STRATA_MMVQ_WIDE_EXACT=1 on both Linux and Windows RDNA2.
+            const auto lin103 = strata::core::gfx103_discrete_exact_env(a, false, false);
+            const auto win103 = strata::core::gfx103_discrete_exact_env(a, false, true);
+            CHECK(contains(lin103, "STRATA_PCIE_SIDE"));
+            CHECK(!contains(win103, "STRATA_PCIE_SIDE"));
+            CHECK(contains(lin103, "STRATA_MMVQ_WIDE_EXACT"));
+            CHECK(contains(win103, "STRATA_MMVQ_WIDE_EXACT"));
+#endif
         }
         // NVIDIA per-arch separation: Turing (75) != Ampere (80/86) != Ada (89) != Blackwell (120) != GB10 (121).
         using namespace strata;

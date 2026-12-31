@@ -616,11 +616,15 @@ kernel void gemv_w16(device const uchar* W [[buffer(0)]], device const float* xp
         }
     }
 }
-#define GVW(F, L, R, S, K) template [[host_name("gemvw_" #F "_" #L "_" #R "_" #S "_" #K)]] kernel decltype(gemv_w16<F, L, R, S, K>) gemv_w16<F, L, R, S, K>;
+#define GVW_(F, L, R, S, K) template [[host_name("gemvw_" #F "_" #L "_" #R "_" #S "_" #K)]] kernel decltype(gemv_w16<F, L, R, S, K>) gemv_w16<F, L, R, S, K>;
+#define GVW(F, L, R, S, K) GVW_(F, L, R, S, K)
 #define GVW_SET(F) GVW(F, 32, 1, 4, 1) GVW(F, 32, 2, 4, 1) GVW(F, 16, 1, 4, 1) GVW(F, 16, 2, 4, 1) GVW(F, 8, 1, 4, 1) \
-                   GVW(F, 8, 2, 4, 1) GVW(F, 4, 2, 4, 1) GVW(F, 4, 1, 4, 1) GVW(F, 32, 1, 4, 4) GVW(F, 32, 1, 8, 2) GVW(F, 32, 2, 4, 2)
+                   GVW(F, 8, 2, 4, 1) GVW(F, 4, 2, 4, 1) GVW(F, 4, 1, 4, 1) GVW(F, 32, 1, 4, 4) GVW(F, 32, 2, 4, 2) \
+                   GVW(F, 32, 1, 8, 8) GVW(F, 16, 1, 8, 4) GVW(F, 32, 1, 8, 2) GVW(F, 32, 2, 8, 2) GVW(F, 8, 1, 8, 1) \
+                   GVW(F, 1, 1, 4, 1) GVW(F, 1, 2, 4, 1) GVW(F, 2, 1, 4, 1) GVW(F, 2, 2, 4, 1) GVW(F, 1, 1, 2, 1) GVW(F, 4, 4, 4, 1)
 GVW_SET(T_F32) GVW_SET(T_BF16) GVW_SET(T_Q8_0) GVW_SET(T_Q4_0) GVW_SET(T_Q5_0) GVW_SET(T_IQ4_NL) GVW_SET(T_IQ4_XS)
-GVW_SET(T_Q2_0) GVW_SET(T_Q2_0R) GVW_SET(T_Q2_K) GVW_SET(T_Q3_K) GVW_SET(T_Q4_K) GVW_SET(T_Q5_K) GVW_SET(T_Q6_K) GVW_SET(T_NVFP4)
+GVW_SET(T_Q2_0) GVW_SET(T_Q2_0R) GVW_SET(T_IQ3_XXS) GVW_SET(T_IQ3_S) GVW_SET(T_Q2_K) GVW_SET(T_Q3_K) GVW_SET(T_Q4_K)
+GVW_SET(T_Q5_K) GVW_SET(T_Q6_K) GVW_SET(T_NVFP4)
 
 template <int F, int LPR, int NR, int SG>
 kernel void gemv_cat_w16(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
@@ -1227,13 +1231,21 @@ kernel void gemv_mma_q8(device const uchar* W [[buffer(0)]], device const float*
     const uint ks = (KS > 1) ? (uint(sgi) / uint(RS)) : 0u;
     const uint rs = (KS > 1) ? (uint(sgi) % uint(RS)) : uint(sgi);
     const uint rt0 = (tg.x * uint(RS) + rs) * uint(RT);
+#if defined(STRATA_Q4_LITE)
+    if ((KS == 1 ? rt0 : tg.x * uint(RS * RT)) >= nrt_total) return;
+#else
     if (rt0 >= nrt_total) return;
+#endif
 
     const uint qid = uint(lane) >> 2;
     const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
     const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
     const uint b0 = (KS > 1) ? (nb * ks / uint(KS)) : 0u;
+#if defined(STRATA_Q4_LITE)
+    const uint b1 = (rt0 < nrt_total) ? ((KS > 1) ? (nb * (ks + 1u) / uint(KS)) : nb) : b0;
+#else
     const uint b1 = (KS > 1) ? (nb * (ks + 1u) / uint(KS)) : nb;
+#endif
 
     device const uchar* wp[RT];
     for (int r = 0; r < RT; ++r) {
@@ -1362,13 +1374,21 @@ kernel void gemv_mma_bf16(device const uchar* W [[buffer(0)]], device const floa
     const uint ks = (KS > 1) ? (uint(sgi) / uint(RS)) : 0u;
     const uint rs = (KS > 1) ? (uint(sgi) % uint(RS)) : uint(sgi);
     const uint rt0 = (tg.x * uint(RS) + rs) * uint(RT);
+#if defined(STRATA_Q4_LITE)
+    if ((KS == 1 ? rt0 : tg.x * uint(RS * RT)) >= nrt_total) return;
+#else
     if (rt0 >= nrt_total) return;
+#endif
 
     const uint qid = uint(lane) >> 2;
     const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
     const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
     const uint b0 = (KS > 1) ? (nb * ks / uint(KS)) : 0u;
+#if defined(STRATA_Q4_LITE)
+    const uint b1 = (rt0 < nrt_total) ? ((KS > 1) ? (nb * (ks + 1u) / uint(KS)) : nb) : b0;
+#else
     const uint b1 = (KS > 1) ? (nb * (ks + 1u) / uint(KS)) : nb;
+#endif
 
     device const uchar* wp[RT];
     for (int r = 0; r < RT; ++r) {
@@ -1566,13 +1586,21 @@ kernel void gemv_fq8(device const uint2* qw [[buffer(0)]], device const half* sc
     const uint ks = (KS > 1) ? (uint(sgi) / uint(RS)) : 0u;
     const uint rs = (KS > 1) ? (uint(sgi) % uint(RS)) : uint(sgi);
     const uint rt0 = (tg.x * uint(RS) + rs) * uint(RT);
+#if defined(STRATA_Q4_LITE)
+    if ((KS == 1 ? rt0 : tg.x * uint(RS * RT)) >= nrt_total) return;
+#else
     if (rt0 >= nrt_total) return;
+#endif
 
     const uint qid = uint(lane) >> 2;
     const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
     const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
     const uint b0 = (KS > 1) ? (nb * ks / uint(KS)) : 0u;
+#if defined(STRATA_Q4_LITE)
+    const uint b1 = (rt0 < nrt_total) ? ((KS > 1) ? (nb * (ks + 1u) / uint(KS)) : nb) : b0;
+#else
     const uint b1 = (KS > 1) ? (nb * (ks + 1u) / uint(KS)) : nb;
+#endif
 
     device const uint2* wp[RT];
     device const half* sp[RT];

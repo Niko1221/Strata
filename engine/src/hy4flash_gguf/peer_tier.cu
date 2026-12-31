@@ -1430,23 +1430,51 @@ struct PeerExpertTier::Impl {
     }
 
     bool ensure_lm_prefill_buffers(bool multi_row) {
-        if (h_pf_lm_in != nullptr && (!multi_row || d0_pf_lm_tmp0 != nullptr)) return true;
+        if (h_pf_lm_in != nullptr && h_pf_lm_out != nullptr &&
+            d1_pf_lm_in != nullptr && d1_pf_lm_out != nullptr &&
+            (!multi_row || (d0_pf_lm_tmp0 != nullptr && d0_pf_lm_tmp1 != nullptr))) {
+            return true;
+        }
         const std::size_t in_b = static_cast<std::size_t>(kLmPfBatch) * n_embd * sizeof(float);
         const std::size_t out1_b = static_cast<std::size_t>(kLmPfBatch) * vocab1 * sizeof(float);
         const std::size_t out0_b = static_cast<std::size_t>(kLmPfBatch) * vocab0 * sizeof(float);
-        if (!h_pf_lm_in) {
-            if (cudaHostAlloc(&h_pf_lm_in, in_b, cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc(&h_pf_lm_out, out1_b, cudaHostAllocPortable) != cudaSuccess)
+        auto cleanup_partial = [&]() {
+            if (h_pf_lm_in) { cudaFreeHost(h_pf_lm_in); h_pf_lm_in = nullptr; }
+            if (h_pf_lm_out) { cudaFreeHost(h_pf_lm_out); h_pf_lm_out = nullptr; }
+            {
+                ScopedDev dg(peer_dev);
+                if (d1_pf_lm_in) { cudaFree(d1_pf_lm_in); d1_pf_lm_in = nullptr; }
+                if (d1_pf_lm_out) { cudaFree(d1_pf_lm_out); d1_pf_lm_out = nullptr; }
+            }
+            {
+                ScopedDev dg0(primary_dev);
+                if (d0_pf_lm_tmp0) { cudaFree(d0_pf_lm_tmp0); d0_pf_lm_tmp0 = nullptr; }
+                if (d0_pf_lm_tmp1) { cudaFree(d0_pf_lm_tmp1); d0_pf_lm_tmp1 = nullptr; }
+            }
+            (void) cudaGetLastError();
+        };
+        if (!h_pf_lm_in || !h_pf_lm_out || !d1_pf_lm_in || !d1_pf_lm_out) {
+            if ((!h_pf_lm_in && cudaHostAlloc(&h_pf_lm_in, in_b, cudaHostAllocPortable) != cudaSuccess) ||
+                (!h_pf_lm_out && cudaHostAlloc(&h_pf_lm_out, out1_b, cudaHostAllocPortable) != cudaSuccess)) {
+                cleanup_partial();
                 return false;
+            }
             ScopedDev dg(peer_dev);
-            if (cudaMalloc(&d1_pf_lm_in, in_b) != cudaSuccess ||
-                cudaMalloc(&d1_pf_lm_out, out1_b) != cudaSuccess)
+            if ((!d1_pf_lm_in && cudaMalloc(&d1_pf_lm_in, in_b) != cudaSuccess) ||
+                (!d1_pf_lm_out && cudaMalloc(&d1_pf_lm_out, out1_b) != cudaSuccess)) {
+                cleanup_partial();
                 return false;
+            }
         }
-        if (multi_row && !d0_pf_lm_tmp0) {
-            if (cudaMalloc(&d0_pf_lm_tmp0, out0_b) != cudaSuccess ||
-                cudaMalloc(&d0_pf_lm_tmp1, out1_b) != cudaSuccess)
+        if (multi_row && (!d0_pf_lm_tmp0 || !d0_pf_lm_tmp1)) {
+            ScopedDev dg0(primary_dev);
+            if ((!d0_pf_lm_tmp0 && cudaMalloc(&d0_pf_lm_tmp0, out0_b) != cudaSuccess) ||
+                (!d0_pf_lm_tmp1 && cudaMalloc(&d0_pf_lm_tmp1, out1_b) != cudaSuccess)) {
+                if (d0_pf_lm_tmp0) { cudaFree(d0_pf_lm_tmp0); d0_pf_lm_tmp0 = nullptr; }
+                if (d0_pf_lm_tmp1) { cudaFree(d0_pf_lm_tmp1); d0_pf_lm_tmp1 = nullptr; }
+                (void) cudaGetLastError();
                 return false;
+            }
         }
         return true;
     }
@@ -2309,7 +2337,7 @@ bool PeerExpertTier::init(int peer_dev, int primary_dev, const PeerReadFn& reade
     const std::size_t dense_pf_reserve = do_attn_tp ? (96u << 20) : 0u;   // DenseGemm 80M (attn pf buffers alias mmq_1k!)
     const std::size_t reserve_mib = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_PEER_RESERVE_MIB");
-        return v ? static_cast<std::size_t>(std::max(128, std::atoi(v))) : std::size_t(220);
+        return v ? static_cast<std::size_t>(std::max(128, std::atoi(v))) : std::size_t(448);
     }();
     const std::size_t reserve_b = mmq_1k + dense_pf_reserve + (reserve_mib << 20);
     std::size_t budget = free_b > (reserve_b + d1_dense_need) ? (free_b - reserve_b - d1_dense_need) : 0u;
@@ -2847,11 +2875,18 @@ bool PeerExpertTier::init(int peer_dev, int primary_dev, const PeerReadFn& reade
         return false;
     }
 
+    // #12341: Preallocate MoE 1024-token scratch FIRST so ensure_attn_prefill_buffers() can
+    // alias d_pf_mmq_scratch when peer VRAM is tight instead of stealing headroom before MoE alloc.
+    if (!chosen.empty() && !p_->ensure_prefill_buffers(1024)) {
+        std::fprintf(stderr, "HY4_FLASH_PEER_TIER warning: 1024-token MoE prefill scratch prealloc failed\n");
+    }
     if (do_attn_tp && !p_->ensure_attn_prefill_buffers(1024)) {
         std::fprintf(stderr, "HY4_FLASH_PEER_TIER warning: 1024-token attn prefill scratch prealloc failed\n");
     }
-    if (!chosen.empty() && !p_->ensure_prefill_buffers(1024)) {
-        std::fprintf(stderr, "HY4_FLASH_PEER_TIER warning: 1024-token MoE prefill scratch prealloc failed\n");
+    // #12333: Preallocate multi-row LM prefill buffers during init so DFly rounds never trigger
+    // lazy cudaMalloc/cudaHostAlloc mid-request.
+    if (do_lm_tp && !p_->ensure_lm_prefill_buffers(true)) {
+        std::fprintf(stderr, "HY4_FLASH_PEER_TIER warning: LM prefill scratch prealloc failed\n");
     }
 
     if (do_attn_tp && own::sm120_allreduce_enabled()) {
@@ -2915,15 +2950,23 @@ void PeerExpertTier::lm_head_decode(const float* reduced_d0, float* logits_d0, v
 
 bool PeerExpertTier::lm_head_prefill(const float* reduced_d0, float* logits_d0, int logits_rows, void* stream0) const {
     if (!p_->lm_tp_active || logits_rows <= 0) return false;
+    auto st0 = static_cast<cudaStream_t>(stream0);
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st0, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+        std::fprintf(stderr, "HY4_FLASH_PEER_TIER error: lm_head_prefill called during stream capture (rows=%d)\n",
+                     logits_rows);
+        return false;
+    }
     p_->enter_prefill();
     p_->sync_decode_if_dirty();
     const bool multi = logits_rows > 1;
     if (!p_->ensure_lm_prefill_buffers(multi)) {
+        std::fprintf(stderr, "HY4_FLASH_PEER_TIER error: ensure_lm_prefill_buffers(multi=%d) failed (cudaErr=%d)\n",
+                     multi ? 1 : 0, (int) cudaGetLastError());
         p_->leave_prefill();
         return false;
     }
     const bool async_ev = peer_async_sync_enabled();
-    auto st0 = static_cast<cudaStream_t>(stream0);
     bool ok = true;
     for (int r0 = 0; r0 < logits_rows && ok; r0 += Impl::kLmPfBatch) {
         const int b = std::min(Impl::kLmPfBatch, logits_rows - r0);
@@ -3017,6 +3060,8 @@ bool PeerExpertTier::attn_gate_prefill_begin(int block, const float* reduced_d0,
     p_->enter_prefill();
     p_->sync_decode_if_dirty();
     if (!p_->ensure_attn_prefill_buffers(n_tok)) {
+        std::fprintf(stderr, "HY4_FLASH_PEER_TIER error: ensure_attn_prefill_buffers(n_tok=%d) failed at block=%d (cudaErr=%d)\n",
+                     n_tok, block, (int) cudaGetLastError());
         p_->leave_prefill();
         return false;
     }

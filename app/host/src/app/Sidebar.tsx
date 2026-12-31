@@ -25,6 +25,7 @@ import { historyEvent, historyMatches, setHistoryJump, type ChatFilter, type His
 import { useImeKeys } from '../lib/ime-keys';
 import type { Session } from '../lib/types';
 import { runCommand } from '../lib/commands';
+import { focusChatComposer } from '../lib/composer-focus';
 import { useBindings } from '../lib/shortcut-bindings';
 import { useListWindow } from '../components/ListTools';
 import { Btn, Dialog, Icon, IconBtn, Select, Empty, type IconName } from '../components/ui';
@@ -239,7 +240,7 @@ export function Sidebar({ containerRef }: {
         </div>
       </div>
       <div className="nav__scroll">
-        <button className="st-btn st-btn--primary nav-new" aria-label={tr("New chat")} title={tr("New chat")} onClick={() => runCommand('new')}>
+        <button type="button" className="st-btn st-btn--primary nav-new" aria-label={tr("New chat")} title={tr("New chat")} onClick={e => { e.currentTarget.blur(); runCommand('new'); requestAnimationFrame(() => focusChatComposer(document)); }}>
           <Icon name="new-chat" size={18}/><span>{tr("New chat")}</span>
         </button>
         {!collapsed ? <div className="ws">
@@ -250,7 +251,7 @@ export function Sidebar({ containerRef }: {
           {workspaces.length <= 1 ? <div className="ws__group">{chatRows(matching)}</div> : workspaces.map(w => {
                 const expanded = folders[w.id] !== false;
                 return <div className="ws__group" key={w.id}>
-              <div className={cx('ws__row', activeWorkspace === w.id && 'is-active')}><button className="ws__name" title={w.name} aria-expanded={expanded} onClick={() => { setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: !expanded })); }}><Icon name="chevron" size={14} className={cx('ws__chev', expanded && 'is-open')}/><Icon name="folder" size={17}/><span>{w.name}</span></button><div className="ws__actions"><IconBtn name="new-chat" title={tr("New chat in {0}", [w.name])} onClick={() => { setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: true })); setNavOpen(false); runCommand('new'); }}/><IconBtn name="pencil" title={tr("Rename {0}", [w.name])} onClick={() => { setWsName(w.name); setNavOpen(false); setRenameWsId(w.id); }}/>{tr(w.id !== 'root' ? <IconBtn name="x" title={tr("Remove {0} from sidebar", [w.name])} onClick={() => { setNavOpen(false); setRemoveWorkspaceId(w.id); }}/> : null)}</div></div>
+              <div className={cx('ws__row', activeWorkspace === w.id && 'is-active')}><button className="ws__name" title={w.name} aria-expanded={expanded} onClick={() => { setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: !expanded })); }}><Icon name="chevron" size={14} className={cx('ws__chev', expanded && 'is-open')}/><Icon name="folder" size={17}/><span>{w.name}</span></button><div className="ws__actions"><IconBtn name="new-chat" title={tr("New chat in {0}", [w.name])} onClick={() => { (document.activeElement as HTMLElement | null)?.blur?.(); setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: true })); setNavOpen(false); runCommand('new'); requestAnimationFrame(() => focusChatComposer(document)); }}/><IconBtn name="pencil" title={tr("Rename {0}", [w.name])} onClick={() => { setWsName(w.name); setNavOpen(false); setRenameWsId(w.id); }}/>{tr(w.id !== 'root' ? <IconBtn name="x" title={tr("Remove {0} from sidebar", [w.name])} onClick={() => { setNavOpen(false); setRemoveWorkspaceId(w.id); }}/> : null)}</div></div>
               {expanded && chatRows(groups.get(w.id) ?? [])}
             </div>;
             })}

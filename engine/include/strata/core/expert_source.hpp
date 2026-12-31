@@ -1119,16 +1119,32 @@ public:
     };
     IoCounters io_counters() const;
 
+#if defined(STRATA_Q4_LITE)
+    /// STRATA_FILE_CACHE_MIB diagnostics: (hits, puts) of the fixed file-tier cache since open.  (0, 0) when the
+    /// cache is off.  A hit is a blob served from the cache instead of the file; a put is a blob stored in it.
+    std::pair<uint64_t, uint64_t> file_cache_counters() const;
+#endif
+
 private:
     const uint8_t* resident_blob(size_t index) const;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
+#if defined(STRATA_Q4_LITE)
+    /// The file read with no cache in front of it: unbuffered handles when open, else the mapping.
+    bool copy_from_files_uncached(int64_t layer, int64_t expert, uint8_t* dst) const;
+    /// Diagnostics only: would copy_from_files be served from the RAM cache?  False when the cache is off.
+    bool fcache_hit(int64_t layer, int64_t expert) const;
+#endif
     bool open_gguf(std::string& err);
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
     bool claim_stage(int64_t key, size_t& v, bool& fill, bool ahead = false);
     bool fill_stage(size_t v, int64_t layer, int64_t expert, uint8_t* dst);
+#if defined(STRATA_Q4_LITE)
+    void publish_stage(size_t v, int64_t layer, bool ok, double us, bool hit = false);
+#else
     void publish_stage(size_t v, int64_t layer, bool ok, double us);
+#endif
     struct Fill { size_t v; int64_t layer, e; uint8_t* dst; };
     /// The claimed buffers' blobs: one overlapped batch when unbuffered, else the fetch threads' mapped copies.
     void fill_many(const std::vector<Fill>& todo);
@@ -1219,6 +1235,12 @@ private:
     std::vector<void*> pdirect_;              ///< open_prompt_direct: O_DIRECT fds for copy_blobs only
     std::vector<void*> direct_;               ///< #286: per file, an unbuffered handle (Windows) or O_DIRECT fd (Linux)
     uint64_t direct_sector_ = 4096;           ///< Windows FileStorageInfo hardware sector alignment (>= 4096)
+#if defined(STRATA_Q4_LITE)
+    /// STRATA_FILE_CACHE_MIB (opt-in, unset or 0 = off): a fixed, pageable RAM cache in front of the file tier.
+    struct FileBlobCache;
+    FileBlobCache* fcache_ = nullptr;
+    void setup_file_cache();
+#endif
     std::vector<int> role_file_;              ///< 3 x n_layers: index into maps_ / direct_
     /// blobs assembled in the stage buffers (`blob` hands those out): the GGUF in place, or any unbuffered source
     bool staged() const { return !role_ptr_.empty() || !direct_.empty() || io_pf_; }
@@ -1356,6 +1378,9 @@ private:
     bool complement_pinned_ = false;
     bool complement_partial_ = false;         ///< CS-T: only the first complement_pin_limit_ bytes are registered
     bool complement_registered_ = false;      ///< the arena is ordinary memory registered with cudaHostRegister (not cudaHostAlloc)
+#ifdef STRATA_Q4_LITE
+    bool complement_virtual_alloc_ = false;   ///< Windows VirtualAlloc backing for a page-aligned split complement
+#endif
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
     bool complement_ready_ = false;
@@ -1625,6 +1650,6 @@ private:
 /// `pad` (optional): the destination is the page-aligned padded layout (pin by need), see PadMap.
 LoadStats load_experts_gguf(const std::string& native, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered = false, const std::atomic<int>* ready = nullptr,
-                            const PadMap* pad = nullptr);
+                            const PadMap* pad = nullptr, bool drop_behind = false);
 
 }  // namespace strata::core

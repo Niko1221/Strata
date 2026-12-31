@@ -51,8 +51,12 @@ class CardList(unittest.TestCase):
 
     def test_only_linux_and_windows_with_ling_and_only_when_the_engine_is_the_intel_one(self):
         self.assertEqual([c["name"] for c in self.add([], [], platform="win32")], ["Intel Arc A750"])      # Windows: the Ling Intel engine ships (ling32_family.SYCL_ENGINE_SHIPPED)
-        from strata_control import ling32_family
-        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False), mock.patch.object(intel_app, "INKLING_SYCL_WINDOWS_SHIPPED", False), mock.patch.object(intel_app, "QWEN_SYCL_WINDOWS_SHIPPED", False):
+        from strata_control import glimmer_family, ling32_family
+        with (mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False),
+              mock.patch.object(intel_app, "INKLING_SYCL_WINDOWS_SHIPPED", False),
+              mock.patch.object(intel_app, "HY4_SYCL_WINDOWS_SHIPPED", False),
+              mock.patch.object(intel_app, "QWEN_SYCL_WINDOWS_SHIPPED", False),
+              mock.patch.object(glimmer_family, "backend_shipped", return_value=False)):
             self.assertEqual(self.add([], [], platform="win32"), [])       # every Windows switch off: no Windows Intel engine
         self.assertEqual(self.add([], [], platform="darwin"), [])
         self.assertEqual(self.add([], [], intel=False), [])                # the engine Control would pick is not SYCL (STRATA_ENGINE_BACKEND, a saved choice)
@@ -89,7 +93,9 @@ class WindowsIntel(unittest.TestCase):
         self.assertTrue(intel_app.route_here("ling32", "win32"))               # Ling-3.2-Air ships on Windows Intel (ling32_family.SYCL_ENGINE_SHIPPED)
         self.assertTrue(intel_app.route_here("inkling", "win32"))              # Inkling-2-Mini: INK-B70 gated it on the Windows B70
         self.assertTrue(intel_app.route_here("qwen", "win32"))                 # QFN-B70's shipping package passed its gate (the packs: intel_app.QWEN_SYCL_WINDOWS_PACKS)
-        self.assertFalse(intel_app.route_here("hy4", "win32"))                 # no gated Windows Hy4 engine
+        self.assertTrue(intel_app.route_here("hy4", "win32"))                  # HY4_SYCL_WINDOWS_SHIPPED is True (#12563)
+        with mock.patch.object(intel_app, "HY4_SYCL_WINDOWS_SHIPPED", False):
+            self.assertFalse(intel_app.route_here("hy4", "win32"))
         self.assertFalse(intel_app.route_here("inkling", "darwin"))
         for kind in ("ling32", "inkling", "hy4", "qwen"):
             self.assertTrue(intel_app.route_here(kind, "linux"), kind)

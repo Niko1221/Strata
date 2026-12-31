@@ -7,6 +7,7 @@
 //   - rdna_q80_wmma_t8_kernel: T=8..16 Q8_0 x q8_1 direct Wave32 INT8 WMMA (__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
 // Enabled via STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151 (zero rocWMMA dependency).
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/r9700_q4.hpp"
@@ -65,7 +66,13 @@ __device__ __forceinline__ float wsum32(float v) {
 }
 
 __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {
+#if defined(STRATA_Q4_LITE)
+    // Q6_K (210 B) and IQ3_S (110 B) superblocks are only 2-byte aligned on odd blocks/rows.
+    typedef uint32_t u32_a2_t __attribute__((aligned(2), may_alias));
+    return *reinterpret_cast<const u32_a2_t*>(p);
+#else
     return *reinterpret_cast<const uint32_t*>(p);
+#endif
 }
 
 __device__ __forceinline__ int dot4_s8(int w, int a, int acc) {
@@ -475,7 +482,9 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
                 break;
             case 8:
             case 18:
-                if (w2 != nullptr) return false;
+                // #12265: in-place packed Q8_0 matrices store split qs/d planes (not raw 34-byte GGUF blocks);
+                // decline so native_q8_0_mmvq falls through to q8_packed_mmvq.
+                if (w2 != nullptr || (type == 8 && native_q8_0_is_inplace(wb))) return false;
                 if (!strata::kernels::hip_unsloth::hip_unsloth_dp4a_mmvq(type, wb, xc, yc, n_in, n_out, nc, 1.0f, s)) {
                     return false;
                 }
@@ -521,7 +530,9 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
 }
 
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!rdna_q6k_enabled()) return false;
+    // #12265: on <= 20 GiB HIP cards (#11641) or under STRATA_Q8_INPLACE=1, eligible Q8_0 dense matrices are
+    // repacked in-place as split qs/d planes; raw-block WMMA readers must decline so q8_packed_mmvq serves them.
+    if (!rdna_q6k_enabled() || native_q8_0_is_inplace(w)) return false;
     static const bool wmma_dec_off = [] {
         const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
         return v != nullptr && v[0] == '0';
@@ -538,7 +549,7 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
 }
 
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!rdna_q6k_enabled() || ncols < 1 || ncols > 7 || (n_in % 32) != 0 || n_out <= 0) return false;
+    if (!rdna_q6k_enabled() || native_q8_0_is_inplace(w) || ncols < 1 || ncols > 7 || (n_in % 32) != 0 || n_out <= 0) return false;
     const auto* wb = static_cast<const Q80*>(w);
     const auto* x = static_cast<const Q81*>(xq);
     const unsigned blocks = (unsigned) ((n_out + 7) / 8);
