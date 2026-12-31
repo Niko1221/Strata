@@ -1,8 +1,14 @@
 # Unified session cache pilot (#11744)
 
-The shared session cache in #11616 lets NCX park conversations in RAM
-and on SSD. The Glimmer adapter follows separately in #11787.
+Glimmer uses the native `HostSlotCache` from main for `--slot-cache-mib`
+alone. USCE plugs into the same text and multimodal request paths. It owns
+the session budget when enabled. The read-only prefix query leaves device
+state unchanged. The multimodal prepare step can restore a parked session.
+
+The swap accounting and picture regression tests build on work by
+erkineren and TobbyTravel in [#11421](https://github.com/Niko1221/Strata/pull/11421).
 The incoming handle remains charged while parking the outgoing conversation.
+The Glimmer adapter in #11787 builds on the shared cache introduced by #11616.
 
 The SSD tier uses beforetheflood's `SnapshotStore` and `BackgroundWriter`
 from [#12190](https://github.com/Niko1221/Strata/pull/12190). The session
@@ -39,9 +45,56 @@ cache.erase(17);
 | refresh() | After publication, discard stale references. Keep resident data even if publication failed. |
 | resident(), size(), evictions() | Report charged RAM bytes, indexed objects and evictions. |
 
+## Historical measurements on RTX 5070 Ti (fa1619a5e)
+
+These runs predate the switch to the shared writer.
+
+Same synthetic sequence as the old PR: warmup (step 19, 64), A (7, 2048),
+B (11, 2048), side (17, 16), then A plus its eight output IDs and
+[1222, 1234]. Off: `--conversation-cache-mib 0`; RAM: `4096`;
+Disk: RAM `152` + `--conversation-cache-dir` + disk `4096`. Final turn,
+three fresh processes per mode; TTFT from submission to first `T`,
+prompt/decode from `DONE`.
+
+| Mode | Reused tokens | TTFT | Prompt | Decode |
+| --- | ---: | --- | ---: | ---: |
+| Off | 1 | 614.33 / 615.66 / 616.01 | 613.7 / 615.1 / 615.4 | 74.5 / 74.7 / 74.7 |
+| RAM | 2055 | 39.84 / 39.58 / 39.88 | 25.1 / 25.0 / 25.1 | 72.4 / 72.5 / 72.3 |
+| Disk | 2055 | 228.45 / 228.52 / 253.29 | 24.8 / 24.7 / 24.8 | 71.9 / 72.0 / 72.0 |
+
+Final output IDs were `[1499, 1506, 1513, 1520, 1527, 1534, 222, 1548]`
+in all nine runs (greedy, DFlash on). Disk restore reads go through
+`SnapshotStore`; the OS page cache may serve them. Functional smoke
+observations with synthetic IDs, no cold-device or throughput claim.
+
+Serialize operations on the serve thread. Callbacks must not reenter. Handles
+can outlive the store. RAM accounting covers declared metadata and payloads,
+excluding allocator overhead, list nodes and operating system buffers.
+
+The temporary pilot path submits one immutable RAM payload to BackgroundWriter at a time.
+Before the next park or resume it drains the writer and refreshes the index.
+Shutdown drains the writer before closing the private namespace. A failed
+write leaves the RAM entry usable. A demoted entry stays searchable while
+SnapshotStore holds its serial. A transient read into RAM consumes that serial.
+
+If the payload does not fit in RAM but the descriptor does,
+UCE can park it directly on SSD. This requires both cache tiers and a file
+system that supports preallocation. The serving thread reserves the file,
+captures into a shared mapping and flushes it before publication. Look for
+`parked directly on SSD` in the engine log. This can delay a session switch.
+If the payload still does not fit on restore, a read-only mapping keeps the
+file pinned through the copy. The OS may use RAM for file pages. If even the
+descriptor cannot fit, UCE skips parking.
+
+For both read paths, UCE checks the identity,
+token count, ring coordinates and payload size against the selected entry,
+then verifies the payload checksum stored in the file. SnapshotStore checks
+the token IDs before restore. Invalid snapshots fall back to prefill.
+Use a private directory. Snapshots contain conversation data.
+
 ## Keeping conversations across restarts
 
-Use these engine arguments with NCX (C++20)
+Use these engine arguments with NCX (C++20) or single-GPU CUDA Glimmer
 in line-protocol serve mode. Choose a directory reserved for this model.
 
 ```sh
@@ -82,7 +135,10 @@ entries. The monitor reads the same SSD startup, write and read messages
 as Qwen.
 
 Image matching belongs to each engine. NCX checks image hashes and sizes
-at checkpoint boundaries. A snapshot keeps the whole conversation, including images.
+at checkpoint boundaries. Glimmer matches expanded image IDs and clamps
+the prefix at image boundaries. Both save a conversation containing images
+as a whole. An unrelated prompt containing the same picture can still
+need vision encoding. Glimmer's separate image cache is unchanged.
 
 ## Shared session policy
 
@@ -116,7 +172,25 @@ Named reads retain their entries and do not park a live session.
 
 The cache owns duplicate checks, ranking and the incoming handle during a
 swap. Backend callbacks run on the calling thread. The background writer
-never touches live state. See `ncx_cache_adapter.cuh` for the NCX registration.
+never touches live state. See `glimmer_cache_adapter.cuh` and
+`ncx_cache_adapter.cuh` for the two session registrations.
+
+## Glimmer
+
+For an existing `--slot-cache-mib N` configuration, adding
+`--conversation-spill-dir DIR` in serve mode gives USCE the same RAM budget.
+An explicit `--conversation-cache-mib` takes precedence for USCE.
+When USCE is inactive the native slot cache keeps its configured budget.
+The INFO line reports the active values. A model path alone never enables spill.
+
+For single-GPU CUDA serve with one slot and elastic mode off, append
+`--conversation-cache-mib 4096` for RAM. Add
+`--conversation-cache-dir /path/to/private/cache --conversation-cache-disk-mib 16384`
+for SSD. The host free-memory floor defaults to 2560 MiB and can be set with
+`--conversation-cache-min-free-mib`. The temporary pilot skips
+conversations under 1024 tokens and requires a gain of at least 1024 tokens
+over the live prefix. Glimmer checks image boundaries, window validity and
+draft state. Only Glimmer touches device memory.
 
 ## Qwen migration
 
@@ -164,14 +238,42 @@ To check direct SSD capture and mapped restore alone, run
 `ctest --test-dir <build> -R '^direct_sessions$' --output-on-failure`.
 This runs the same CPU cases as `unified_cache_test`, including a simulated
 217,000-token session with a 5 MiB payload and a 4 MiB RAM cache.
+On a CUDA host run the Glimmer unit suite including `test_conversation_cache`.
+It compares greedy output for RAM and forced SSD reloads against uninterrupted
+generation and exercises image prompts, wrapped rings and constrained RAM.
 
-### Historical NCX text restore on December 29, 2026
+### Historical Glimmer text restore on December 29, 2026
 
-These results used `9dc357b0e034a2263dbde20a58ba747746a72340` on RHEL 8.10
-with a GeForce RTX 5070 Ti (16 GB). Generate each ID as `base + (i % 1024)`
-starting at zero. Wait 800 ms after each DONE. For SSD runs append
-`--conversation-cache-dir DIR --conversation-cache-disk-mib 4096` with
-an empty private directory. Start a
+The test checkout was `9dc357b0e034a2263dbde20a58ba747746a72340` on RHEL 8.10
+with a GeForce RTX 5070 Ti (16 GB). Its Glimmer and shared cache sources
+match `f9dd13e28411de6d1ec50e723a5af227b698e450`. All 23 Glimmer CUDA unit
+tests passed, including `test_conversation_cache`.
+
+Run each configuration in a fresh process. Set RAM to 4096 MiB for the
+first run. For the second, set RAM to 152 MiB and append
+`--conversation-cache-dir DIR --conversation-cache-disk-mib 4096` with an
+empty private directory.
+
+```sh
+strata-glimmer --serve --model Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf \
+  --draft dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --ctx 8192 --parallel 1 \
+  --kv auto --conversation-cache-mib "$RAM"
+```
+
+After `READY`, send `GEN 2 cache_prompt=1 temperature=0 IDS` four times.
+Use comma-separated IDs given by `base + (i % 1024)` starting at zero.
+Use (base, length) pairs (3000, 2048), (6000, 2048), (9000, 16) and
+(3000, 2048). Append `42,43` to the final request. Wait for `DONE` and
+800 ms between requests. Send `QUIT` at the end.
+
+Both runs reported `RESUME 2048` and returned tokens `2946,40` on the
+last request. The second run created a 151,076,940-byte session file.
+This checks text restore with a warm filesystem cache. Physical disk reads,
+real images and ABBA performance were not measured in this run.
+
+### NCX text restore on the same checkout and GPU
+
+Use the same ID formula, wait times and SSD arguments as above. Start a
 fresh process for each row. Only the 4096 MiB runs omit the SSD arguments.
 
 ```sh
