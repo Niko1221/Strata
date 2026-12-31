@@ -782,14 +782,18 @@ def recommend_build(
                                       parallel=parallel, backend=str(backend or "cuda"), preference=preference)
         return {**picked, "ple": "default"}
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd)
-    if on_main and rec["build"] in BUILD_BYTES:
+    if on_main:
         b = rec["build"]
-        spilled = 0.0 if unified else main_spilled_expert_gib(b, vram_gib, ctx, mtp=True, kv="int8")
-        m = mode_of(b, vram_gib, ram_gib, rec["ple"], unified=unified, ctx=ctx, mtp=True, kv="int8", backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd, on_main=True)
+        if b in BUILD_BYTES:
+            spilled = 0.0 if unified else main_spilled_expert_gib(b, vram_gib, ctx, mtp=True, kv="int8")
+            m = mode_of(b, vram_gib, ram_gib, rec["ple"], unified=unified, ctx=ctx, mtp=True, kv="int8", backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd, on_main=True)
+            return {**rec, "mode": m, "on_main": True, "spilled_gib": round(spilled, 2)}
+        need, _ram_need, m = gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=True, kv="int8", build=b)
+        spilled = 0.0 if unified else max(0.0, need - float(vram_gib or 0.0))
         return {**rec, "mode": m, "on_main": True, "spilled_gib": round(spilled, 2)}
     use_stopgap = spill_gguf_enabled(env) if spill_gguf is None else bool(spill_gguf)
     be = str(backend or "cuda").lower()
-    if use_stopgap and not unified and be in ("cuda", "hip") and vram_gib is not None and 0 < float(vram_gib) < 22.0:
+    if use_stopgap and rec["build"] in BUILD_BYTES and not unified and be in ("cuda", "hip") and vram_gib is not None and 0 < float(vram_gib) < 22.0:
         v = float(vram_gib)
         need = vram_need_gib(rec["build"], ctx, mtp=True, kv="int8")
         if v < need:
