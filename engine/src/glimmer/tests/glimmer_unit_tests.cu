@@ -1237,15 +1237,24 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         RunStats st_long{}, st_evicted{}, st_unckpt{};
         (void)eng.generate(long_prompt, 1, greedy, true, st_long);
 
-        // Rollback to an uncheckpointed evicted prefix (pos 500: evicted from ring and not covered by base ckpt @ 24)
-        // must reset cached_tokens to 0.
+        // Rollback to pos 500 (evicted from live ring, shares base checkpoint @ 24):
+        // #11759 SwaCheckpointRange::best_match clamps cleanly to the 24-token checkpoint (never 500!)
+        // and produces bit-exact output vs fresh prefill.
         std::vector<int32_t> mid_turn(long_prompt.begin(), long_prompt.begin() + 500);
         mid_turn.push_back(99);
         RunStats st_mid_fresh{};
         const auto out_mid_fresh = eng_ref.generate(mid_turn, 4, greedy, false, st_mid_fresh);
         const auto out_mid_evict = eng.generate(mid_turn, 4, greedy, true, st_unckpt);
-        CHECK_EQ(st_unckpt.cached_tokens, 0, "Uncheckpointed evicted SWA prefix must reset cached_tokens to 0");
-        CHECK_TRUE(out_mid_evict == out_mid_fresh, "Uncheckpointed post-eviction output must match fresh prefill");
+        CHECK_EQ(st_unckpt.cached_tokens, 24, "Evicted mid-turn sharing base checkpoint must clamp to checkpoint anchor (24)");
+        CHECK_TRUE(out_mid_evict == out_mid_fresh, "Checkpoint-clamped post-eviction output must match fresh prefill");
+
+        // Re-evict and test a completely uncheckpointed diverged prompt -> must reset cached_tokens to 0.
+        (void)eng.generate(long_prompt, 1, greedy, true, st_long);
+        std::vector<int32_t> diverged_turn = mid_turn;
+        diverged_turn[0] = (diverged_turn[0] + 1) % 200;
+        RunStats st_div{};
+        (void)eng.generate(diverged_turn, 2, greedy, true, st_div);
+        CHECK_EQ(st_div.cached_tokens, 0, "Completely uncheckpointed prompt must reset cached_tokens to 0");
 
         // Re-evict and roll back to the checkpointed base prefix (24 tokens): #11615 2-slot host-RAM SWA checkpoint
         // preserves base prefix across ring eviction with bit-exact output!
@@ -1330,15 +1339,16 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         long_p.resize(1100);
         for (int i = 24; i < 1100; ++i) long_p[i] = (i * 7 + 1) % 50;
         (void)eng.generate(long_p, 2, greedy, true, st_long);
-        // Uncheckpointed evicted rollback (pos 500 was never a turn boundary -> never checkpointed) must reset cached_tokens to 0.
+        // Rollback to pos 500 sharing base checkpoint @ 24: #11759 best_match clamps cleanly to 24 (never 500)
+        // and matches fresh prefill bit-for-bit!
         {
             std::vector<int32_t> mid_p(long_p.begin(), long_p.begin() + 500);
             mid_p.push_back(13);
             RunStats st_mf{}, st_me{};
             const auto gen_me = eng.generate(mid_p, 4, greedy, true, st_me);
-            CHECK_EQ(st_me.cached_tokens, 0, "Uncheckpointed target SWA ring eviction must reset cached_tokens to 0");
+            CHECK_EQ(st_me.cached_tokens, 24, "Evicted target SWA rollback sharing base checkpoint must clamp to 24");
             const auto gen_mf = eng.generate(mid_p, 4, greedy, false, st_mf);
-            CHECK_TRUE(gen_me == gen_mf, "Uncheckpointed post target-eviction output must match fresh prefill");
+            CHECK_TRUE(gen_me == gen_mf, "Checkpoint-clamped post target-eviction output must match fresh prefill");
         }
         // Re-evict and roll back to checkpointed base prefix (24 tokens): #11615 restores 24 tokens bit-exact!
         (void)eng.generate(short_p, 2, greedy, true, st1);
@@ -5586,9 +5596,9 @@ static void test_nvfp4_prefill_range_parity(const TempDir& tmp, const cudaDevice
     constexpr int N = 64;
     constexpr float kTensorScale = 1.0f / 16384.0f;
     // Build a minimal real engine workspace so project_inner exercises the exact live arch prefill dispatch.
-    const std::string target_path = (tmp.path / "target_nvfp4_range.gguf").string();
-    write_synthetic_target_gguf(target_path, 2, 128, 128, 256, 256, 128);
-    GlimmerEngine eng(target_path, "", 1, 256, KvMode::Fp16);
+    const auto target_path = tmp.path / "target_nvfp4_range.gguf";
+    write_synthetic_target_gguf(target_path, SynthTargetSpec{});
+    GlimmerEngine eng(target_path.string(), "", 1, 256, KvMode::Fp16);
     auto& impl = *eng.impl_;
     auto& w = impl.ws[0];
     GLIMMER_CUDA_CHECK(cudaSetDevice(0));
@@ -5644,9 +5654,11 @@ static void test_nvfp4_prefill_range_parity(const TempDir& tmp, const cudaDevice
         impl.project_inner(w, m_nvfp4, d_x.ptr, d_y.ptr, T, false);
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
         const auto got = d_y.download();
-        check_all_finite(got, "NVFP4 range parity T=" + std::to_string(T));
-        check_matmul_parity(w_ref, h_x, got, T, N, K, 0.25, 0.05,
-                            "NVFP4 high-raw-scale prefill T=" + std::to_string(T));
+        const std::string lbl = "NVFP4 range parity T=" + std::to_string(T);
+        check_all_finite(got, lbl.c_str());
+        // True dot products are ~18.0; allow E2M1 activation quant (~1-2% rel_rms on sm_120 cuBLASLt)
+        // while strictly catching sm_86 FP16-16F overflow (Inf/NaN or ~75% drop) and sm_89 E4M3 clamp (~80% drop).
+        check_matmul_parity(w_ref, h_x, got, T, N, K, 1.5, 0.05, lbl.c_str());
     }
     std::printf("[PASS] test_nvfp4_prefill_range_parity (#12072, sm_%d%d, T=1/16/32/128)\n",
                 prop.major, prop.minor);

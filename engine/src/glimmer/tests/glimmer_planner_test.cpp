@@ -58,8 +58,9 @@ int main() {
     check_eq("win_rdna4_24gb", plan_glimmer_placement(make_rdna_req(GlimmerArchClass::Rdna4, 24, true)).prefill_chunk, 1024);
     check_eq("win_rdna2_24gb", plan_glimmer_placement(make_rdna_req(GlimmerArchClass::Rdna2, 24, true)).prefill_chunk, 256);
     {
-        auto tight_r4 = make_rdna_req(GlimmerArchClass::Rdna4, 17, true);
-        tight_r4.total_active_bytes = 12ull * kGiB + 640ull * kMiB;
+        // Tight RDNA4 Windows card: 1024 exceeds usable headroom, cleanly steps down to 512.
+        auto tight_r4 = make_rdna_req(GlimmerArchClass::Rdna4, 18, true);
+        tight_r4.total_active_bytes = 13ull * kGiB;
         check_eq("win_rdna4_tight_steps_to_512", plan_glimmer_placement(tight_r4).prefill_chunk, 512);
     }
 
