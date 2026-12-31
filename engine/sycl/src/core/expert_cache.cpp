@@ -28,6 +28,11 @@
 #include <cstdlib>
 #include <utility>
 #include <cstring>
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_Q4_LITE) && defined(__linux__)
+#include <dlfcn.h>
+#endif
+#endif
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -277,6 +282,149 @@ size_t uma_free_bytes(size_t total_b) {
 // not to rely on cudaMemGetInfo alone but to count the memory the OS can reclaim.  Swap is not counted here (unlike
 // NVIDIA's reference snippet): an expert cache that pushes the system into swap would be far slower than a smaller one.
 // On an integrated GPU (#6448) the figure is uma_free_bytes(), capped at the device's global memory.
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_Q4_LITE) && defined(__linux__)
+// Level Zero Sysman local VRAM budget (#11911). On Arc / xe the UR adapter does not expose
+// ext_intel_free_memory, so get_memory_info reports 0 free (or the whole card on i915) and
+// the DRM fdinfo fallback only sees this process - other processes and the desktop are invisible.
+// zesMemoryGetState reports the card's real total/free across all consumers. Loaded via dlopen
+// so no static libze_loader link is required; libze_loader stays resident for the process lifetime.
+namespace sysman_vram {
+using ZeResult = uint32_t;
+using ZesHandle = void*;
+constexpr uint32_t kStypeMemProperties = 0xb;
+constexpr uint32_t kStypeMemState = 0x1e;
+constexpr uint32_t kMemLocationDevice = 1;
+struct ZesMemProperties {
+    uint32_t stype; void* pNext; uint32_t type; uint8_t onSubdevice; uint32_t subdeviceId;
+    uint32_t location; uint64_t physicalSize; int32_t busWidth; int32_t numChannels;
+};
+struct ZesMemState {
+    uint32_t stype; void* pNext; uint32_t health; uint64_t free; uint64_t size;
+};
+using FnInit = ZeResult (*)(uint32_t);
+using FnDriverGet = ZeResult (*)(uint32_t*, ZesHandle*);
+using FnDeviceGet = ZeResult (*)(ZesHandle, uint32_t*, ZesHandle*);
+using FnMemEnum = ZeResult (*)(ZesHandle, uint32_t*, ZesHandle*);
+using FnMemProps = ZeResult (*)(ZesHandle, ZesMemProperties*);
+using FnMemState = ZeResult (*)(ZesHandle, ZesMemState*);
+struct State { bool ready = false; bool hidden = false; uint64_t total = 0, free = 0; };
+
+inline int selector_ordinal() noexcept {
+    const char* e = std::getenv("ONEAPI_DEVICE_SELECTOR");
+    if (e == nullptr) return -1;
+    const char* key = "level_zero:";
+    for (const char* p = e; *p; ++p) {
+        size_t i = 0;
+        while (key[i] && p[i] == key[i]) ++i;
+        if (key[i] == '\0') {
+            const char* q = p + i;
+            if (*q == 'g' && q[1] == 'p' && q[2] == 'u' && q[3] == ':') q += 4;
+            char* end = nullptr;
+            long v = std::strtol(q, &end, 10);
+            if (end != q && v >= 0 && v < 64) return (int) v;
+        }
+    }
+    return -1;
+}
+
+struct Symbols {
+    void* mod = nullptr;
+    FnInit init = nullptr;
+    FnDriverGet driverGet = nullptr;
+    FnDeviceGet deviceGet = nullptr;
+    FnMemEnum memEnum = nullptr;
+    FnMemProps memProps = nullptr;
+    FnMemState memState = nullptr;
+    bool ready = false;
+};
+
+// zesInit(0) must run before SYCL UR calls zeInitDrivers(), otherwise libze_loader leaves
+// Sysman uninitialized. Called at the top of main() and again lazily if needed.
+inline const Symbols& symbols() noexcept {
+    static const Symbols s = []() -> Symbols {
+        Symbols out;
+        out.mod = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (out.mod == nullptr) out.mod = dlopen("libze_loader.so", RTLD_NOW | RTLD_LOCAL);
+        if (out.mod == nullptr) return out;
+        out.init = reinterpret_cast<FnInit>(dlsym(out.mod, "zesInit"));
+        out.driverGet = reinterpret_cast<FnDriverGet>(dlsym(out.mod, "zesDriverGet"));
+        out.deviceGet = reinterpret_cast<FnDeviceGet>(dlsym(out.mod, "zesDeviceGet"));
+        out.memEnum = reinterpret_cast<FnMemEnum>(dlsym(out.mod, "zesDeviceEnumMemoryModules"));
+        out.memProps = reinterpret_cast<FnMemProps>(dlsym(out.mod, "zesMemoryGetProperties"));
+        out.memState = reinterpret_cast<FnMemState>(dlsym(out.mod, "zesMemoryGetState"));
+        if (!out.init || !out.driverGet || !out.deviceGet || !out.memEnum || !out.memProps || !out.memState)
+            return out;
+        if (out.init(0) != 0) return out;
+        out.ready = true;
+        return out;
+    }();
+    return s;
+}
+
+inline void ensure_init() noexcept { (void) symbols(); }
+
+// Queries live free VRAM on every call (not cached: allocations during model load change it).
+inline State query() noexcept {
+    State out;
+    if (const char* off = std::getenv("STRATA_SYSMAN_VRAM"); off && off[0] == '0') return out;
+    const auto& sy = symbols();
+    if (!sy.ready) return out;
+    {
+        uint32_t nDrivers = 0;
+        if (sy.driverGet(&nDrivers, nullptr) != 0 || nDrivers == 0) return out;
+        std::vector<ZesHandle> drivers(nDrivers);
+        if (sy.driverGet(&nDrivers, drivers.data()) != 0) return out;
+        struct Dev { uint64_t total = 0, free = 0; bool any = false; };
+        std::vector<Dev> devs;
+        for (const auto drv : drivers) {
+            uint32_t nDev = 0;
+            if (sy.deviceGet(drv, &nDev, nullptr) != 0) continue;
+            std::vector<ZesHandle> handles(nDev);
+            if (sy.deviceGet(drv, &nDev, handles.data()) != 0) continue;
+            for (const auto dev : handles) {
+                Dev d;
+                uint32_t nMod = 0;
+                if (sy.memEnum(dev, &nMod, nullptr) == 0 && nMod > 0) {
+                    std::vector<ZesHandle> mods(nMod);
+                    if (sy.memEnum(dev, &nMod, mods.data()) == 0) {
+                        for (const auto m : mods) {
+                            ZesMemProperties p{}; p.stype = kStypeMemProperties;
+                            if (sy.memProps(m, &p) != 0 || p.location != kMemLocationDevice) continue;
+                            ZesMemState st{}; st.stype = kStypeMemState;
+                            if (sy.memState(m, &st) != 0 || st.size == 0) continue;
+                            d.total += (p.physicalSize > 0 ? p.physicalSize : st.size);
+                            d.free += (st.free <= st.size ? st.free : st.size);
+                            d.any = true;
+                        }
+                    }
+                }
+                devs.push_back(d);
+            }
+        }
+        int sel = selector_ordinal();
+        if (sel < 0 || sel >= (int) devs.size() || !devs[(size_t) sel].any) {
+            sel = -1;
+            for (size_t i = 0; i < devs.size(); ++i)
+                if (devs[i].any && (sel < 0 || devs[i].total > devs[(size_t) sel].total)) sel = (int) i;
+        }
+        if (sel < 0) return out;
+        const Dev& d = devs[(size_t) sel];
+        // On Linux i915 without CAP_PERFMON/CAP_SYS_ADMIN, zesMemoryGetState hides unallocated_size
+        // and reports free == size; fail closed instead of claiming 100% free VRAM.
+        if (d.free >= d.total || d.total == 0) { out.hidden = true; return out; }
+        out.ready = true; out.total = d.total; out.free = d.free;
+    }
+    return out;
+}
+}  // namespace sysman_vram
+
+#if defined(SYCL_LANGUAGE_VERSION)
+void ensure_sysman_vram_init() noexcept { sysman_vram::ensure_init(); }
+#endif
+#endif
+
+#endif
 size_t device_free_bytes() try {
     size_t free_b = 0, total_b = 0;
     if (device_unified_memory())
@@ -287,6 +435,21 @@ size_t device_free_bytes() try {
     You may need to adjust the code.
     */
     dpct::get_current_device().get_memory_info(free_b, total_b);
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_Q4_LITE) && defined(__linux__)
+    if (total_b > 0 && (free_b == 0 || free_b + (16ull << 20) >= total_b)) {
+        const auto sm = sysman_vram::query();
+        if (sm.ready && sm.free <= sm.total) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "strata: Level Zero Sysman local VRAM free %.2f / %.2f GiB "
+                                     "(UR get_memory_info reports no reliable free memory)\n",
+                             (double) sm.free / 1073741824.0, (double) sm.total / 1073741824.0);
+            return (size_t) sm.free;
+        }
+    }
+#endif
+#endif
     // An Arc on the xe driver whose Level Zero has no ext_intel_free_memory reports 0 free (Arc A770 16 GB, xe, #1545):
     // --expert-cache auto then sized its caches from 0 bytes.  0 with a known total means "the driver does not know", so on
     // Linux (xe is Linux-only) the card's total less what this process holds (the DRM fdinfo, as for the A750/i915 below)
@@ -772,6 +935,18 @@ bool ExpertCache::open_banked(const std::vector<int64_t>& slot_strides, int64_t 
                           "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
                           (long long) n_slots, (double) want / 1073741824.0,
                           (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
+#ifdef STRATA_Q4_LITE
+                          (double) total_b / 1073741824.0);
+            err = buf;
+            return false;
+        }
+    }
+    int64_t eff_seg = seg_req_;
+    if (total_b > 0 && total_b <= ((12ull << 30) + (512ull << 20))) {
+        eff_seg = std::min<int64_t>(eff_seg, 256ll << 20);
+    }
+    const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(eff_seg, 64ll << 20), max_blob);
+#else
                           (double) total_b / 1073741824.0);
             err = buf;
             return false;
@@ -785,6 +960,7 @@ bool ExpertCache::open_banked(const std::vector<int64_t>& slot_strides, int64_t 
     const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(eff_seg, 64ll << 20), max_blob);
 #else
     const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(seg_req_, 64ll << 20), max_blob);
+#endif
 #endif
     slot_slab_.assign((size_t) n_slots, 0);
     slot_in_slab_.assign((size_t) n_slots, 0);

@@ -914,11 +914,11 @@ class Strata:
             ram_gib, unified = float(ram), False
             cards = [float(g["vram_gb"]) for g in usable if g.get("vram_gb")]
         vendor = str(next((g.get("vendor") for g in usable if g.get("vendor")), "") or "").lower()
-        backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(vendor, "cuda")
-        vendor0 = str(next((g.get("vendor") for g in usable if g.get("vendor")), "") or "").lower()
-        metal = vendor0 == "apple" or mac
-        kw = dict(unified=unified, mac=mac, vision=vision, ram_available_gib=ram_available_gib)
-        p = nemochonk_fit.plan(build, cards, ram_gib, ctx=ctx or nemochonk_family.DEFAULT_CONTEXT, backend=backend, **kw)
+        metal = vendor == "apple" or mac
+        backend = "metal" if metal else {"amd": "hip", "intel": "sycl"}.get(vendor, "cuda")
+        kw = dict(unified=unified, mac=mac, vision=vision, ram_available_gib=ram_available_gib,
+                  backend=backend, card=max(usable, key=lambda c: float(c.get("vram_gb") or 0), default=None))
+        p = nemochonk_fit.plan(build, cards, ram_gib, ctx=ctx or nemochonk_family.DEFAULT_CONTEXT, **kw)
         rec = nemochonk_fit.recommend_gsqrco(cards, ram_gib, **kw) if nemochonk_family.gsqrco_released() else nemochonk_fit.recommend(cards, ram_gib, **kw)
         nemo_feed = self.nemochonk_feed()
         return {"tier": p["tier_mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["tier_mode"] == "C" else "ram_vram_zero_ssd",

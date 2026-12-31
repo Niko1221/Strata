@@ -222,6 +222,7 @@ class LaunchSettings:
     listen: str | None = None                  # access "address" (#5917): the one address of this computer the server listens on
     port: int = DEFAULT_PORT
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
+    api_key_env: str | None = None             # #12675: env var name supplying api_key so plaintext secret is never persisted on disk
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
     extra: dict[str, str] = field(default_factory=dict)    # Advanced: --set key=value (flags and STRATA_* variables)
     set_keys: tuple[str, ...] = ()    # the keys --set and the Advanced screen supplied: the launch checks them against the engine's own flag list, so a name it does not have is warned and dropped instead of becoming an engine flag
@@ -241,8 +242,12 @@ class LaunchSettings:
         d = {"schema": SCHEMA, **asdict(self)}
         if self.vision_tokens is None:
             d.pop("vision_tokens")
+        if self.api_key_env is None:
+            d.pop("api_key_env")
+        elif with_key:
+            d["api_key"] = None                # #12675: env-backed keys store only the env var name, never plaintext
         if not with_key:
-            d["api_key"] = "set" if self.api_key else None
+            d["api_key"] = "set" if (self.api_key or self.api_key_env) else None
         return d
 
     @classmethod
@@ -425,7 +430,10 @@ def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
     if family in ("inkling-2-mini", "glimmer"):
         return INKLING_MAX_PARALLEL
-    if family in ("hy4-flash", "ling-3.2-air", "nemochonk"):
+    if family == "nemochonk":
+        from strata_control import nemochonk_family
+        return nemochonk_family.PARALLEL_MAX if str(vendor or "").lower() in ("nvidia", "cuda") else 1
+    if family in ("hy4-flash", "ling-3.2-air"):
         return 1
     return QWEN_WINDOW.get(str(vendor or "").lower(), QWEN_WINDOW_OTHER)
 
@@ -524,7 +532,8 @@ def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: 
     return out
 
 
-def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | None = None, ram_gb: float | None = None, vendor: str | None = None) -> list[Notice]:
+def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | None = None, ram_gb: float | None = None, vendor: str | None = None,
+                   cards: list[dict] | None = None) -> list[Notice]:
     out: list[Notice] = []
     if s.parallel is None:
         return out
@@ -546,9 +555,26 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
     if s.family == "nemochonk":
-        if int(s.parallel) > 1:
-            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B answers one request at a time with this engine, so --parallel {s.parallel} is not used.",
-                              "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
+        cap = max_parallel(s.family, vendor)
+        if cards is None:
+            count = len(s.gpus) if s.gpus else int(bool(vram_gb))
+        else:
+            selected = [c for i, c in enumerate(cards) if c.get("usable", True)
+                        and (not s.gpus or c.get("index", i) in s.gpus)]
+            count = len(selected)
+            if _cards_unified(selected, vendor):
+                count = 0
+        if count != 1 or (s.gpus and len(s.gpus) != 1):
+            cap = 1
+        if int(s.parallel) > cap:
+            out.append(Notice("error", f"This NemoChonk setup supports up to {cap} concurrent requests.",
+                              "Use 2 to 4 only with an ncx pack on one NVIDIA GPU."))
+        elif int(s.parallel) > 1 and (s.kv_grow is False or (s.kv_resident or 0) > 0):
+            out.append(Notice("error", "Concurrent NemoChonk requests need growing GPU KV.",
+                              "Remove --no-kv-grow and --kv-resident or use one request."))
+        elif int(s.parallel) > 1:
+            out.append(Notice("warn", "Concurrent NemoChonk requests turn off drafting and conversation parking.",
+                              "Each request has its own context. Image requests run alone."))
         return out
     if s.family == "glimmer":
         if int(s.parallel) > INKLING_MAX_PARALLEL:
@@ -633,10 +659,10 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         gcards = [float(c.get("vram_gb") or 0.0) for c in (cards or []) if str(c.get("vendor") or "").lower() in ("", str(vendor or "").lower()) and c.get("vram_gb")] or ([float(vram_gb)] if vram_gb else [])
         mac = str(vendor or "").lower() == "apple"
         is_unified = bool(unified or mac or _cards_unified(cards, vendor))
-        plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
-        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
+        plan_backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")          # #12070: Mac NemoChonk must plan as metal (not cuda)
+        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), slots=int(s.parallel or 1), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
                                vision=s.vision not in ("off", "no"), vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,
-                               dmtp5=nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
+                               dmtp5=nemochonk_mtp_choice(s), kv=(s.kv or nemochonk_family.DEFAULT_KV).lower(), tier=s.tier or "auto", backend=plan_backend)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")

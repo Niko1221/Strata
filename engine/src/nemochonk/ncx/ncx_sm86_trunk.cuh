@@ -91,7 +91,7 @@ __global__ void __launch_bounds__(256) k_gemv_q8dm(const int8_t* __restrict__ q,
 template <int KT, int MT, bool ACT, typename OutT>
 static void launch_dm_inst(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const size_t bytes = (size_t)MT * KT * 2 + (size_t)MT * (KT / 128) * 4;
-    static bool attr_set = false;
+    static thread_local bool attr_set = false;
     if (!attr_set) {
         cudaFuncSetAttribute(k_gemv_q8dm<KT, MT, ACT, OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
         attr_set = true;
@@ -234,6 +234,31 @@ __global__ void __launch_bounds__(256) k_gemv_q8dg_gen(const int8_t* __restrict_
             }
         }
     }
+    if ((K & 256) && lane < 16) {  // trailing 256 elements (e.g., TP=2 sharded gdp.wo K=768)
+        const int base = (NC << 9) + lane * 16;
+        const uint4 qq = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
+        const float ec = sr[base >> 6];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                const uint4 h4 = *reinterpret_cast<const uint4*>(xh + (size_t)m * K + base);
+                int sh = __dp4a((int)qq.x, (int)h4.x, 0x4B400000);
+                sh = __dp4a((int)qq.y, (int)h4.y, sh);
+                sh = __dp4a((int)qq.z, (int)h4.z, sh);
+                sh = __dp4a((int)qq.w, (int)h4.w, sh);
+                float fv = __uint_as_float((uint32_t)sh) - 12582912.0f;
+                if constexpr (X16) {
+                    const uint4 l4 = *reinterpret_cast<const uint4*>(xl + (size_t)m * K + base);
+                    int sl = __dp4a((int)qq.x, (int)l4.x, 0x4B400000);
+                    sl = __dp4a((int)qq.y, (int)l4.y, sl);
+                    sl = __dp4a((int)qq.z, (int)l4.z, sl);
+                    sl = __dp4a((int)qq.w, (int)l4.w, sl);
+                    fv = fmaf(fv, 256.0f, __uint_as_float((uint32_t)sl) - 12582912.0f);
+                }
+                acc[m] = fmaf(ec * xsc[m * NCH + (base >> 7)], fv, acc[m]);
+            }
+        }
+    }
     #pragma unroll
     for (int m = 0; m < MT; ++m) {
         float a = acc[m];
@@ -243,16 +268,24 @@ __global__ void __launch_bounds__(256) k_gemv_q8dg_gen(const int8_t* __restrict_
     }
 }
 
-// plane scratch: one slot per stream that runs trunk GEMVs (the mixer branch runs on a second stream beside the routed branch)
+// plane scratch: per-device slots (main stream + second overlap stream), safe across multi-GPU peer/TP=2/layer-split
 struct DmSlot { int8_t* xh = nullptr; int8_t* xl = nullptr; float* xsc = nullptr; };
-static DmSlot g_dm_slot[2];
-static cudaStream_t g_dm_stream1 = nullptr;
+static DmSlot g_dm_slot[16][2];
+static cudaStream_t g_dm_stream1[16] = {};
 static bool g_dm_global = true;
-static DmSlot& dm_slot_for(cudaStream_t st) {
-    DmSlot& s = (st == g_dm_stream1 && g_dm_stream1) ? g_dm_slot[1] : g_dm_slot[0];
-    return s;
+static inline int dm_cur_dev() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return dev & 15;
 }
-static bool dm_slots_ready() { return g_dm_slot[0].xh && g_dm_slot[1].xh; }
+static DmSlot& dm_slot_for(cudaStream_t st) {
+    const int dev = dm_cur_dev();
+    return (st == g_dm_stream1[dev] && g_dm_stream1[dev]) ? g_dm_slot[dev][1] : g_dm_slot[dev][0];
+}
+static bool dm_slots_ready() {
+    const int dev = dm_cur_dev();
+    return g_dm_slot[dev][0].xh && g_dm_slot[dev][1].xh;
+}
 
 template <int KT, bool ACT, typename OutT>
 static void launch_dg_k(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {
@@ -286,7 +319,9 @@ template <bool ACT, typename OutT>
 static void launch_dm(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     if (g_dm_global && dm_slots_ready() && M >= 1 && M <= 8) {
         switch (K) {
+            case 768: launch_dg_gen<ACT, OutT>(q, sc, x, M, N, K, fwht, cs, y, st); return;
             case 1536: launch_dg_k<1536, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); return;
+            case 2048: launch_dg_k<2048, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); return;
             case 3072: launch_dg_k<3072, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); return;
             case 4096: launch_dg_k<4096, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); return;
             case 6144: launch_dg_k<6144, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); return;
@@ -295,7 +330,9 @@ static void launch_dm(const int8_t* q, const float* sc, const __nv_bfloat16* x, 
         }
     }
     switch (K) {
+        case 768: if (dm_slots_ready()) launch_dg_gen<ACT, OutT>(q, sc, x, M, N, K, fwht, cs, y, st); break;
         case 1536: launch_dm_k<1536, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); break;
+        case 2048: launch_dm_k<2048, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); break;
         case 3072: launch_dm_k<3072, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); break;
         case 4096: launch_dm_k<4096, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); break;
         case 6144: launch_dm_k<6144, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); break;
