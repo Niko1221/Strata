@@ -2659,6 +2659,7 @@ async function generateReply(opts = {}) {
     saveChat({interrupted:true});
   };
   const onHidden = () => { if (document.hidden) checkpoint(); };
+  window.addEventListener("beforeunload", checkpoint);   // pagehide is too late for the chat list: it reads before it writes
   window.addEventListener("pagehide", checkpoint);
   document.addEventListener("visibilitychange", onHidden);
   updateAssistant(el, m, true);
@@ -2771,6 +2772,7 @@ async function generateReply(opts = {}) {
     }
   } finally {
     clearTimeout(checkpointTimer);
+    window.removeEventListener("beforeunload", checkpoint);
     window.removeEventListener("pagehide", checkpoint);
     document.removeEventListener("visibilitychange", onHidden);
   }
@@ -2798,7 +2800,7 @@ async function generateReply(opts = {}) {
   if (frame) cancelAnimationFrame(frame);
   busy.settling = true;
   updateAssistant(el, m, false);
-  const committed = await saveChat();
+  const committed = (!finishing || !m.error || m.text.trim() || m.tools?.length) ? await saveChat() : true;
   busy.release?.();
   if (!committed && listOn && failures.get(chatId) === "conflict") await preserveConflict(true);
   busy = null;

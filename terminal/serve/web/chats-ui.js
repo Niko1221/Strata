@@ -364,6 +364,7 @@ function saveChat({interrupted = false, reserve = false} = {}) {
       clean.pop();
       if (clean.at(-1)?.role === "user") clean.at(-1).unconfirmed = true;
     }
+    else if (m.fromThinking && !m.text.trim() && !m.tools?.length) { delete m.fromThinking; m.stopped = true; }  // still offers to finish
     else {
       m.stopped = m.interrupted = true;
       m.meta = tr("chat.interrupted", "Interrupted");
