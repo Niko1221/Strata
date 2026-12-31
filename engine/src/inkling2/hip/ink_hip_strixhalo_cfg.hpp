@@ -159,17 +159,20 @@ inline bool verify_strixhalo_device(int dev) noexcept {
     return pass;
 }
 
-// STRATA_INK_GFX11_FAST=1 (default off): gfx1100/1101/1102 (discrete) or gfx1103. With the switch unset no HIP call is made.
+// Promoted default-ON on discrete gfx1100/1101/1102 and gfx1103 (+57%..+73% prefill, 64/64 greedy parity on RX 7900 XT).
+// STRATA_INK_GFX11_FAST=0 turns it off cleanly.
 inline bool gfx11_fast_requested(int dev) noexcept {
     const char* v = std::getenv("STRATA_INK_GFX11_FAST");
-    if (v == nullptr || v[0] != '1' || v[1] != '\0') return false;
+    if (v != nullptr && v[0] == '0') return false;
     hipDeviceProp_t dp{};
     if (hipGetDeviceProperties(&dp, dev) != hipSuccess) return false;
     const char* a = dp.gcnArchName;   // "gfx1100", possibly with ":feature" suffixes
     const bool gfx11 = std::strncmp(a, "gfx110", 6) == 0 && a[6] >= '0' && a[6] <= '3' && (a[7] == '\0' || a[7] == ':');
     if (gfx11 && (a[6] == '3' || dp.integrated == 0)) return true;
-    std::fprintf(stderr, "[ink-hip] STRATA_INK_GFX11_FAST=1 ignored on GPU %d (arch=%s, integrated=%d): needs gfx1100/1101/1102 (discrete) or gfx1103\n",
-                 dev, dp.gcnArchName, dp.integrated);
+    if (v != nullptr && v[0] == '1' && v[1] == '\0') {
+        std::fprintf(stderr, "[ink-hip] STRATA_INK_GFX11_FAST=1 ignored on GPU %d (arch=%s, integrated=%d): needs gfx1100/1101/1102 (discrete) or gfx1103\n",
+                     dev, dp.gcnArchName, dp.integrated);
+    }
     return false;
 }
 

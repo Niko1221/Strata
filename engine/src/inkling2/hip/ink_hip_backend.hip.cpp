@@ -1273,7 +1273,7 @@ public:
             if (hcfg.wddm_flush_stride >= 0) guard_.visit_flush_stride = hcfg.wddm_flush_stride;
             if (hcfg.zen5_l3) pin_zen5_physical_core_high_qos(0);
             if (hcfg.gfx11_fast)
-                std::fprintf(stderr, "[ink-halo] STRATA_INK_GFX11_FAST=1 on %s (%s): fused SWA prefill attention (fp16 WMMA flash kernel, not bit-exact), fused loop controllers, prefill chunk=%d\n",
+                std::fprintf(stderr, "[ink-halo] RDNA3 (%s, %s) fused SWA prefill attention active (fp16 WMMA flash kernel, prefill chunk=%d; STRATA_INK_GFX11_FAST=0 turns off)\n",
                              mem_info_.device_name, mem_info_.arch_name, hcfg.prefill_chunk);
             if (!hcfg.default_set) std::fprintf(stderr,
                          "[ink-halo] Strix Halo gfx1151 %s mode ACTIVE (chunk=%d flush=%d slab=%d swa_fused=%d "
@@ -1318,14 +1318,22 @@ public:
                                                                       !opts.kv_dtype_auto, kv_why).c_str());
         max_slots_ = std::max(1, std::min(kMaxParallelSlots, opts.parallel));
         max_ctx_ = std::max(256, opts.max_ctx);
-        if (const char* e = std::getenv("STRATA_INK_GQA_SHARED"); e != nullptr && e[0] == '1' && e[1] == '\0') {
+        // #11483: Shared-K/V global attention promoted default-ON on gfx1100..gfx1103 (+8.4% @ 4K, +20.1% @ 16K, 64/64 parity).
+        // STRATA_INK_GQA_SHARED=0 turns it off cleanly.
+        {
+            const char* e = std::getenv("STRATA_INK_GQA_SHARED");
+            const bool explicit_off = (e != nullptr && e[0] == '0');
+            const bool explicit_on  = (e != nullptr && e[0] == '1' && e[1] == '\0');
             const char* a = mem_info_.arch_name;
             const bool gfx11 = std::strncmp(a, "gfx110", 6) == 0 && a[6] >= '0' && a[6] <= '3';
             const bool halo_ok = (halo_ == nullptr || halo_->cfg.gfx11_fast);
-            gqa_shared_ = gfx11 && r9700_ == nullptr && halo_ok && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
-            std::fprintf(stderr, gqa_shared_ ? "[ink-hip] STRATA_INK_GQA_SHARED=1: global-visit attention of a one-token step and of a tree-verify window reads each K/V token once "
-                                               "for the 3 query heads of a group (and up to 4 rows); not bit-exact (reduction order)\n"
-                                             : "[ink-hip] STRATA_INK_GQA_SHARED=1 is taken on the generic/gfx11-fast gfx1100..gfx1103 path with 24 q / 8 kv heads of 128 only: off\n");
+            gqa_shared_ = !explicit_off && gfx11 && r9700_ == nullptr && halo_ok && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
+            if (gqa_shared_) {
+                std::fprintf(stderr, "[ink-hip] RDNA3 (%s) shared-K/V global attention active (3 Q heads share 1 K/V load; STRATA_INK_GQA_SHARED=0 turns off)\n",
+                             mem_info_.arch_name);
+            } else if (explicit_on) {
+                std::fprintf(stderr, "[ink-hip] STRATA_INK_GQA_SHARED=1 is taken on the generic/gfx11-fast gfx1100..gfx1103 path with 24 q / 8 kv heads of 128 only: off\n");
+            }
         }
         // SWA KV ring. forward_batch_chunk stores K/V of all B batch tokens before attention reads the ring, so a
         // ring of exactly swa_win positions lets a later token of the same batch overwrite a key that an earlier
@@ -2852,8 +2860,15 @@ public:
                     const double kv_est_gib = (default_kv_dtype_ == KvDtype::FP8_E4M3 ? 0.55 : 1.0) *
                                               static_cast<double>(fp16_kv_need + sconv_need) / 1073741824.0;
                     auto chunk_need_gib = [&](int ch) -> double {
+#if defined(_WIN32)
+                        // Windows WDDM reserves desktop/driver working set and demotes weights over PCIe if total
+                        // committed VRAM nears physical VRAM; keep chunk <= 2048 unless >= 14+ GiB stays free.
+                        const double scratch_g = 7.5 * static_cast<double>(std::max(0, ch - 512)) / (8192.0 - 512.0);
+                        return scratch_g + 6.5 + std::min(kv_est_gib, 4.0);
+#else
                         const double scratch_g = 5.7 * static_cast<double>(std::max(0, ch - 512)) / (8192.0 - 512.0);
                         return scratch_g + 2.0 + (r9700_->cfg.v2 ? std::min(kv_est_gib, 4.0) : 0.0);
+#endif
                     };
                     int chosen = big;
                     if (free_gib < chunk_need_gib(chosen)) {
