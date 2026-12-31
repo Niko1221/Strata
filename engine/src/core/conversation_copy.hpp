@@ -46,7 +46,7 @@ struct CopyHandlePool {
     std::mutex mu;
     std::vector<std::vector<cudaStream_t>> streams;   // free ones, by device
     std::vector<std::vector<cudaEvent_t>> events;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
 #if defined(STRATA_Q4_LITE)
     std::vector<std::array<void*, 2>> hip_bounces;                         // pooled 2x8 MiB pinned ping-pong bounce rings (#10402, PR #10741)
     std::vector<std::vector<std::array<hipEvent_t, 2>>> hip_bounce_events; // per-device completion events for bounce slots
@@ -72,7 +72,7 @@ inline long copy_events_created() {
     std::lock_guard<std::mutex> lk(p.mu);
     return p.events_created;
 }
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(STRATA_Q4_LITE)
 struct HipD2hPending {
     uint8_t* dst = nullptr;
     size_t off = 0;
@@ -82,7 +82,7 @@ struct HipD2hPending {
 struct ThreadCopyHandles {
     std::vector<cudaStream_t> streams;   // by device, nullptr = none yet
     std::vector<cudaEvent_t> events;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
 #if defined(STRATA_Q4_LITE)
     std::array<void*, 2> hip_bounce = {nullptr, nullptr};
     std::vector<std::array<hipEvent_t, 2>> hip_bounce_events;   // by device
@@ -102,7 +102,7 @@ struct ThreadCopyHandles {
     ThreadCopyHandles(const ThreadCopyHandles&) = delete;
     ThreadCopyHandles& operator=(const ThreadCopyHandles&) = delete;
     ~ThreadCopyHandles() {
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(STRATA_Q4_LITE)
         // Drain any bounce slot that still has GPU DMA in flight before returning buffers/events to the pool.
         int cur_dev = -1;
         const bool have_cur = (hipGetDevice(&cur_dev) == hipSuccess);
@@ -136,7 +136,7 @@ struct ThreadCopyHandles {
             if (streams[d]) p.streams[d].push_back(streams[d]);
         for (size_t d = 0; d < events.size(); ++d)
             if (events[d]) p.events[d].push_back(events[d]);
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
 #if defined(STRATA_Q4_LITE)
         if (hip_bounce[0] && hip_bounce[1]) p.hip_bounces.push_back(hip_bounce);
         if (p.hip_bounce_events.size() < hip_bounce_events.size())
@@ -220,7 +220,7 @@ inline void background_thread_placement() {
 #endif
 }
 
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(STRATA_Q4_LITE)
 /// #10402 + Perry-style double-buffered pinned bounce ring (arXiv:2612.29939, PR #10741):
 /// ROCm 7.x multi-GPU SDMA1 faults (PERMISSION_FAULTS: 0x3) when hipMemcpyAsync(..., hipMemcpyDefault)
 /// copies directly between unregistered pageable host memory (e.g. parked ConversationBuffer mmap/heap) and a
@@ -371,7 +371,7 @@ public:
 private:
     bool flushed_ = false;
 };
-#elif defined(STRATA_USE_HIP)
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
 /// #10402: ROCm 7.x multi-GPU SDMA1 faults (PERMISSION_FAULTS: 0x3) when hipMemcpyAsync(..., hipMemcpyDefault)
 /// copies directly between unregistered pageable host memory (e.g. parked ConversationBuffer mmap/heap) and a
 /// non-zero GPU (or across 2 MiB VMM elastic KV chunks). Stage pageable host <-> device transfers through a
@@ -415,7 +415,7 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
     if (e != cudaSuccess) return e;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     if (bytes > 0) {
         hipPointerAttribute_t da{}, sa{};
         const hipError_t drc = hipPointerGetAttributes(&da, dst);
@@ -656,7 +656,7 @@ inline std::vector<ConversationCheckpoint> copy_checkpoints_beating(const std::v
 /// Work queued on the legacy stream after this call starts after every copy this thread queued on the current
 /// device's private stream (an event the legacy stream waits for; no host wait).
 inline cudaError_t order_after_queued() {
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(STRATA_Q4_LITE)
     {
         ThreadCopyHandles& t = thread_copy_handles();
         if (t.hip_active_dir == 2 || !t.hip_d2h_pending[0].empty() || !t.hip_d2h_pending[1].empty()) {
