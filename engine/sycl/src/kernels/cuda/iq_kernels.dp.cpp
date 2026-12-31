@@ -4894,10 +4894,31 @@ inline int lanes_env(const char* name) {
     return n == 4 || n == 8 || n == 16 || n == 32 ? n : kExpertLanes;
 }
 inline int gu_lanes() { static const int v = lanes_env("STRATA_GU_LANES"); return v; }
+#ifdef STRATA_Q4_LITE
+// The Xe2 GPU built into Lunar Lake (Arc 140V / 130V) with a 2048-wide model: 8 lanes per down row and the IqFast decodes
+// (below) take less time per token there; the cards keep their defaults.
+inline bool lunar_lake_experts() {
+    static const bool v = [] {
+        if (strata::core::kCompiledGeometry.n_embd == 2560) return false;
+        try {
+            const sycl::device d = dpct::get_in_order_queue().get_device();
+            return d.has(sycl::aspect::ext_oneapi_is_integrated_gpu) &&
+                   strata::intel_gpu_gen(d) == strata::IntelGpuGen::Battlemage && !strata::intel_gpu_xe3(d);
+        } catch (...) { return false; }
+    }();
+    return v;
+}
+#endif
 inline int down_lanes() {
     static const int v = [] {
         if (std::getenv("STRATA_DOWN_LANES")) return lanes_env("STRATA_DOWN_LANES");
+#ifdef STRATA_Q4_LITE
+        const int ln = strata::core::kCompiledGeometry.n_embd != 2560 && !lunar_lake_experts() ? 16 : kExpertLanes;
+        if (lunar_lake_experts()) std::fprintf(stderr, "strata q4-dispatch: sycl_down_lanes=8 (Lunar Lake Xe2)\n");
+        return ln;
+#else
         return strata::core::kCompiledGeometry.n_embd != 2560 ? 16 : kExpertLanes;
+#endif
     }();
     return v;
 }
@@ -6612,8 +6633,14 @@ __dpct_inline__ void native_down_kernel_fast(
 int g_iq_fast_force = -1;   // >= 0 overrides the environment
 bool iq_fast_on(int ty) {
     static const bool env = [] {
+#ifdef STRATA_Q4_LITE
+        const char* e = std::getenv("STRATA_IQ_DECODE_FAST");
+        const bool b = e != nullptr && e[0] != '\0' ? env_on("STRATA_IQ_DECODE_FAST") : lunar_lake_experts();
+        if (b) std::fprintf(stderr, "strata q4-dispatch: sycl_iq_decode_fast=1 (cheaper IQ decodes; STRATA_IQ_DECODE_FAST=0 turns off)\n");
+#else
         const bool b = env_on("STRATA_IQ_DECODE_FAST");
         if (b) std::fprintf(stderr, "strata: STRATA_IQ_DECODE_FAST=1 (cheaper IQ decodes in the grouped expert kernels)\n");
+#endif
         return b;
     }();
     static const uint64_t fmts = [] {   // bit t: type t
