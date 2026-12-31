@@ -1206,6 +1206,17 @@ void Engine::load(const Opts& op) {
     // Only immutable device slots can change layout. In particular,
     // CPU workers, the promotion clock and the borrowed arena all read
     // the ordinary pack layout. Do not change any of their inputs.
+    bool bmg = false;
+    try {
+        const auto arch = q.get_device().get_info<sycl::ext::oneapi::experimental::info::device::architecture>();
+        bmg = arch == sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21 ||
+              arch == sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31;
+    } catch (...) {
+        const std::string dn = q.get_device().get_info<sycl::info::device::name>();
+        bmg = dn.find("B70") != std::string::npos || dn.find("B60") != std::string::npos ||
+              dn.find("B580") != std::string::npos || dn.find("B570") != std::string::npos ||
+              dn.find("Battlemage") != std::string::npos;
+    }
     pinned_grid = bmg && i8pf && !no_xmx && uniform_flags && g_multi_lc && !ents.empty() &&
                   !std::getenv("NCSY_SIMPLE_MOE") && !std::getenv("NCSY_LCR1") && !std::getenv("NCSY_LCR2") &&
                   !std::getenv("NCSY_FAKE_STAGE") && !std::getenv("NCSY_ABL") && !n_file && !n_page;
