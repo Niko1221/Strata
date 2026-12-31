@@ -4,6 +4,7 @@ import { request } from 'node:http';
 import { Readable } from 'node:stream';
 import { cancelOnAbort } from './stream-abort.mjs';
 import { looksLikeStrataModelId, matchesLoadedInstance, notLoadedMessage } from './model-ids.mjs';
+import { classifyClient, maskApiKeyLabel } from './caller-name.mjs';
 /** FIX-APP A4: more than one model is loaded and the request named none of them: say which names work (the same IDs /v1/models lists). The engine's own sentence stays when there is nothing to list. */
 export function unknownModelMessage(error,asked,control){
  let ids=[];try{ids=(control.state?.().instances??[]).filter(i=>i.status==='ready').map(i=>i.apiModelId).filter(Boolean);}catch{ids=[];}
@@ -36,7 +37,7 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=e
   if(!instance&&body.model){try{instance=control.resolveInstance(undefined);}catch{}}
   if(!instance){res.writeHead(400,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:unknownModelMessage(e,body.model,control),type:'invalid_request_error',param:'model',code:null}}));return;}}
  const abort=new AbortController(),started=Date.now();let sawDone=false;/* #4690: a client that hangs up after `data: [DONE]` (the OpenAI SDK does) has the whole answer: that is not a cancel. */res.on('close',()=>{if(!res.writableEnded&&!sawDone)abort.abort();});
- const entry=serving.open({client:req.headers['user-agent']?.slice(0,100)??'API client',endpoint:path.slice(3),model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>abort.abort()});
+ const entry=serving.open({client:classifyClient(req.headers),apiKeyLabel:maskApiKeyLabel(req.headers),endpoint:path.slice(3),model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>abort.abort()});
  let tokensIn=null,tokensOut=null,tps=null,promptTps=null;
  const observe=value=>{/* Anthropic's stream carries the prompt count in message_start (message.usage) and only the output count in message_delta (usage): both are read (#4678). */for(const usage of [value.message?.usage,value.usage??value.response?.usage])if(usage){tokensIn=usage.prompt_tokens??usage.input_tokens??tokensIn;tokensOut=usage.completion_tokens??usage.output_tokens??tokensOut;}if(value.timings){tps=value.timings.predicted_per_second??tps;promptTps=value.timings.prompt_per_second??promptTps;}};
  try{
