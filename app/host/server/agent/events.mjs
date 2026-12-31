@@ -517,11 +517,12 @@ export class TurnProjector {
         if (!entry || !d.taskId) break;
         const status = ['working', 'input_required', 'completed', 'failed', 'cancelled'].includes(String(d.status)) ? String(d.status) : 'working';
         const statusMessage = typeof d.statusMessage === 'string' && d.statusMessage.trim() ? clip(d.statusMessage, 240) : null;
+        const isTerminal = status === 'completed' || status === 'failed' || status === 'cancelled';
         const mcpTask = {
           taskId: String(d.taskId),
           status,
           statusMessage,
-          cancellable: d.cancellable !== false && !['completed', 'failed', 'cancelled'].includes(status),
+          cancellable: d.cancellable !== false && !isTerminal,
         };
         const patch = { mcpTask };
         if (status === 'cancelled') patch.state = 'denied';
