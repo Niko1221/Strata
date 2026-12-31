@@ -110,6 +110,8 @@ class ChatTemplate:
             from serve import muse_dialect
             # Muse emits {{ bos_token }} itself; its tokenizer does not auto-prepend it.
             env.globals["bos_token"] = "<|begin_of_text|>"
+            env.filters["muse_exact_text"] = muse_dialect.exact_text
+            self.source = muse_dialect.exact_text_template(self.source)
             flat = muse_dialect.flat_tool_template(self.source)
             if flat is not None:
                 self._muse_flat = env.from_string(flat)
@@ -4670,7 +4672,7 @@ class MuseOutputParser(JsonOutputParser):
         self._reset_live()
         self.wrap_up = muse_dialect.WRAP_UP                 # close to=self and open to=user at the budget
         self.wrap_up_short = muse_dialect.WRAP_UP_SHORT
-        self.wrap_up_for_force = muse_dialect.EOM           # a forced call opens its own recipient instead of to=user
+        self.wrap_up_for_force = muse_dialect.EOM + muse_dialect._START  # reopen assistant header before forced ` to=NAME` (#11555)
 
     @classmethod
     def tool_call_openers(cls) -> tuple[str, ...]:               # the dialect's own call wrappers

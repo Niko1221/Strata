@@ -43,6 +43,32 @@ _ARGS = re.compile(r"<arguments>(.*?)</arguments>", re.S)
 _XPARAM = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.S)
 
 
+# #11300: The pack template's `esc` breaks every "<|" and the bare media words, so a file that merely contains such text
+# reaches the model changed. Only break real Muse control tokens.
+_ESC_ALL = """        | replace('<|', '< |')
+        | replace('<image>', '< image>')
+        | replace('<video>', '< video>') -}}"""
+CONTROL = tuple(f"<|{name}|>" for name in (
+    "begin_of_text", "end_of_text", "eom", "eot", "start", "message", "finetune_right_pad", "image_start", "image_end",
+    "vid_start", "vid_end", "vid_frame_separator", "image", "video", "patch")) + ("<|reserved_special_token_",)
+_CONTROL_RE = re.compile("|".join(map(re.escape, CONTROL)))
+
+
+def exact_text(value: str) -> str:
+    """`value` with only real control tokens broken (`<|eot|>` -> `< |eot|>`). An unfinished one at the very end is broken
+    too: the template writes a message's text parts one after the other, and the next part could finish it."""
+    text = _CONTROL_RE.sub(lambda m: "< " + m[0][1:], value)
+    at = text.rfind("<")
+    if at >= 0 and any(t.startswith(text[at:]) for t in CONTROL):
+        text = text[:at] + "< " + text[at + 1:]
+    return text
+
+
+def exact_text_template(source: str) -> str:
+    """The template with `exact_text` as its `esc`; unchanged when its `esc` is not the known one."""
+    return source.replace(_ESC_ALL, "        | muse_exact_text -}}") if source.count(_ESC_ALL) == 1 else source
+
+
 def flat_tool_template(source: str) -> str | None:
     """Adapt the pack's two namespaced examples for requests with only flat tools.
 
@@ -75,21 +101,24 @@ def flat_tools(tools: list[dict]) -> bool:
 
 
 # The pack's template takes one of low / medium / high / xhigh (Reasoning strength 8 / 32 / 256 / 512).
-# It has no off switch: the closest request is low.
-EFFORT = {"none": "low", "off": "low", "minimal": "low", "disabled": "low", "false": "low",
+# "none"/"off" uses low + enable_thinking=False so render_prompt opens ` to=user<|message|>` directly (#11760).
+EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
           "max": "xhigh", "maximum": "xhigh"}
-OFF_KWARGS = {"reasoning_effort": "low"}
+OFF_KWARGS = {"reasoning_effort": "low", "enable_thinking": False}
 # What closes the reasoning channel and opens the answer channel when its budget is spent.
 WRAP_UP = EOM + _START + LEAD + "user" + MSG
 WRAP_UP_SHORT = EOM + LEAD + "user" + MSG
+# With tools offered, let the model pick its own tool recipient instead of forcing to=user (#11349, #12535).
+WRAP_UP_TOOLS = EOM + _START + LEAD
 
 
 def effort_kwargs(value) -> dict:
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or xhigh")
-    return {"reasoning_effort": EFFORT[key]}
+    level = EFFORT[key]
+    return dict(OFF_KWARGS) if level is None else {"reasoning_effort": level}
 
 
 def force_text(force):

@@ -398,7 +398,7 @@ class ForceEffortAndBudgetTest(unittest.TestCase):
         old = frontend._FAMILY, dict(frontend.EFFORT), dict(frontend._OFF_KWARGS)
         try:
             frontend.use_family("muse")
-            self.assertEqual(frontend.effort_kwargs("none"), {"reasoning_effort": "low"})
+            self.assertEqual(frontend.effort_kwargs("none"), {"reasoning_effort": "low", "enable_thinking": False})
             self.assertEqual(frontend.effort_kwargs("low"), {"reasoning_effort": "low"})
             self.assertEqual(frontend.effort_kwargs("medium"), {"reasoning_effort": "medium"})
             self.assertEqual(frontend.effort_kwargs("high"), {"reasoning_effort": "high"})
@@ -1004,6 +1004,105 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         """#11555: normal budget wrap must include <|start|>assistant to match the template on turn N+1."""
         self.assertEqual(D.WRAP_UP, "<|eom|><|start|>assistant to=user<|message|>")
         self.assertEqual(D.WRAP_UP_SHORT, "<|eom|> to=user<|message|>")
+        self.assertEqual(D.WRAP_UP_TOOLS, "<|eom|><|start|>assistant to=")
+
+    def test_render_prompt_thinking_off_opens_user_channel(self):
+        """#11760: reasoning_effort=none/off opens to=user directly without tools, keeps thinking with tools."""
+        from serve import server
+
+        class _Tpl:
+            source = "{{ prompt }} to={{ role }}" + MSG + "<atem:function_calls>"
+            def render(self, messages, tools=None, **kwargs):
+                return "<|start|>user<|message|>hi<|eot|><|start|>assistant"
+
+        eng = type("E", (), {"muse_engine": True, "batch": 0, "max_context": 4096, "info": {}})()
+        tok = type("Tok", (), {
+            "eos_token_id": 200001,
+            "encode": lambda self, text, parse_special=False: [ord(c) for c in text],
+        })()
+        svc = server.Service(eng, tok, _Tpl(), model_name="muse-glimmer")
+        svc.muse = True
+
+        p_off = svc.render_prompt([{"role": "user", "content": "hi"}], None, D.effort_kwargs("none"))
+        self.assertTrue(p_off.endswith("<|start|>assistant to=user<|message|>"))
+        _, thinking_no_tools, _ = svc.prepare([{"role": "user", "content": "hi"}], None, D.effort_kwargs("none"))
+        self.assertFalse(thinking_no_tools)
+
+        p_low = svc.render_prompt([{"role": "user", "content": "hi"}], None, D.effort_kwargs("low"))
+        self.assertTrue(p_low.endswith("<|start|>assistant"))
+
+        tools = [{"name": "echo", "parameters": {"type": "object", "properties": {}}}]
+        p_tools = svc.render_prompt([{"role": "user", "content": "hi"}], tools, D.effort_kwargs("none"))
+        self.assertTrue(p_tools.endswith("<|start|>assistant"))
+        _, thinking_with_tools, _ = svc.prepare([{"role": "user", "content": "hi"}], tools, D.effort_kwargs("none"))
+        self.assertTrue(thinking_with_tools)
+
+    def test_thinking_budget_wrap_with_tools_lets_model_choose_tool_channel_12535(self):
+        """#11349 / #12535 (GL-03): budget wrap with tools opens `<|eom|><|start|>assistant to=` so the model can invoke a tool,
+        and falls back to `to=user<|message|>` if it re-enters `to=self` and hits the re-wrap budget."""
+        import threading
+        from serve import server
+
+        class _Tok:
+            eos_token_id = 200001
+            def encode(self, text, parse_special=False):
+                return [ord(c) for c in text]
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(chr(i) for i in ids)
+
+        def _run_with_script(scripts):
+            prompts = []
+            class _Eng:
+                muse_engine = True
+                batch = 0
+                max_context = 4096
+                info = {}
+                def __init__(self):
+                    self.calls = 0
+                    self.last = {}
+                def alive(self):
+                    return True
+                def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+                    prompts.append("".join(chr(i) for i in ids))
+                    text = scripts[self.calls]
+                    self.calls += 1
+                    self.last = {"finish": "stop", "generated": len(text), "prompt_tokens": len(ids), "prompt_read": len(ids)}
+                    for ch in text:
+                        yield ord(ch)
+            eng, tok = _Eng(), _Tok()
+            tpl = type("T", (), {"source": "{{ prompt }} to={{ role }}" + MSG + "<atem:function_calls>"})()
+            svc = server.Service(eng, tok, tpl, model_name="muse-glimmer")
+            svc.muse = True
+            svc.stop_ids = set()
+            svc.parser_cls = MuseOutputParser
+            tools = [{"name": "submit_answer", "parameters": {"type": "object", "properties": {"answer": {"type": "string"}}}}]
+            evs = list(svc.run([ord("x")], True, tools, 512, {"thinking_budget": 8}, threading.Event()))
+            return evs, prompts
+
+        # Case 1: after budget wrap, model picks `submit_answer<|message|>...` -> clean tool_call, zero planning in content
+        evs, prompts = _run_with_script([
+            " to=self" + MSG + "long reasoning plan",
+            'submit_answer' + MSG + '<atem:function_calls><atem:invoke name="submit_answer"><atem:parameter name="answer">42</atem:parameter></atem:invoke></atem:function_calls><|eot|>',
+        ])
+        self.assertTrue(prompts[1].endswith("<|eom|><|start|>assistant to="))
+        calls = [(x.call.name, x.call.arguments) for k, x in evs if k == "event" and x.kind == "tool_call"]
+        self.assertEqual(calls, [("submit_answer", {"answer": "42"})])
+        self.assertEqual("".join(x.text for k, x in evs if k == "event" and x.kind == "content"), "")
+
+        # Case 2: if model picks `self<|message|>` again, second budget wrap forces `to=user<|message|>`
+        old_rewrap = server.MUSE_REWRAP_BUDGET
+        server.MUSE_REWRAP_BUDGET = 6
+        try:
+            evs2, prompts2 = _run_with_script([
+                " to=self" + MSG + "first reasoning pass",
+                "self" + MSG + "second reasoning pass",
+                "Final answer.<|eot|>",
+            ])
+        finally:
+            server.MUSE_REWRAP_BUDGET = old_rewrap
+        self.assertTrue(prompts2[1].endswith("<|eom|><|start|>assistant to="))
+        self.assertTrue(prompts2[2].endswith("<|eom|><|start|>assistant to=user<|message|>"))
+        self.assertEqual("".join(x.text for k, x in evs2 if k == "event" and x.kind == "content"), "Final answer.")
 
 
 class CallEndedAfterItsJsonTest(unittest.TestCase):

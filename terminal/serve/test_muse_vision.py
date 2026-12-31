@@ -330,3 +330,40 @@ class MuseGlimmerServingVision(unittest.TestCase):
             self.assertEqual(muse_kind.normalize_image(good_png), good_png)
         finally:
             builtins.__import__ = real_import
+
+    def test_projected_rows_matches_glimmer_aspect_ratio_grid(self):
+        from serve import muse_kind
+        cases = [
+            (482, 1048, 629), (479, 915, 544), (600, 1150, 924), (1392, 132, 250),
+            (1085, 170, 228), (1085, 236, 304), (1085, 341, 456), (1086, 220, 312),
+            (1086, 420, 585), (1086, 450, 624), (590, 465, 374), (599, 658, 483),
+            (655, 658, 576), (831, 873, 960), (966, 765, 918), (1005, 849, 986),
+            (1082, 1016, 1023), (1180, 930, 1008), (1211, 908, 972), (1468, 810, 989),
+            (16, 16, 64), (None, None, 1024),
+        ]
+        for w, h, expected in cases:
+            with self.subTest(w=w, h=h):
+                self.assertEqual(muse_kind.projected_rows(w, h), expected)
+
+    def test_rectangular_images_do_not_overcount_budget_in_prepare(self):
+        import base64
+        from serve import server
+        png = self._png_bytes(482, 1048)
+        src = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+        class _Eng:
+            muse_engine = True
+            max_context = 4096
+            info = {"images": 1}
+        class _Tok:
+            def encode(self, text, parse_special=False):
+                return [1, vision.PATCH, 2, vision.PATCH, 3] if parse_special else [99]
+        class _Tpl:
+            source = ""
+        svc = server.Service(_Eng(), _Tok(), _Tpl(), model_name="muse-glimmer")
+        svc._encode_prompt = lambda messages, tools, kwargs: ([1, vision.PATCH, 2, vision.PATCH, 3], False)
+        _, _, max_new = svc.prepare(
+            [{"role": "user", "content": [{"type": "image", "source": src}, {"type": "image", "source": src}]}],
+            None, {}, max_new=None,
+        )
+        self.assertEqual(max_new, 4096 - server.CTX_SLACK - (5 + 2 * (629 + 1)))
+        svc.drop_embeddings()

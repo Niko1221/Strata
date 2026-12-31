@@ -2241,7 +2241,7 @@ class StrataEngine:
     @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
         if muse:
-            keys = ""
+            keys = " cache_prompt=0" if sampling.get("cache_prompt") is False else ""      # #11537: false re-reads the prompt (default reuses)
             t = sampling.get("temperature")
             if isinstance(t, (int, float)) and float(t) > 0.0:
                 keys += f" temperature={float(t)!r}"
@@ -2260,6 +2260,14 @@ class StrataEngine:
                 keys += f" seed={seed}"
             for p in sampling.get("strata_hy4_images") or []:
                 keys += " image=" + muse_kind.encode_path(p)
+            if sampling.get("ignore_eos") is True:                                         # #11760
+                keys += " ignore_eos=1"
+            k = top_logprobs(sampling)                                                     # #11761 (serve side)
+            if k is not None:
+                keys += f" logprobs={k}"
+                ids = allowed_ids(sampling)
+                if ids:
+                    keys += " allowed=" + ",".join(str(i) for i in ids)
             return keys
         if nemochonk:
             # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): the GEN keys it takes are temperature, top_p, top_k, min_p and seed (+ image=<path> per picture); the model's own sampling
@@ -6671,6 +6679,7 @@ def refuse_for_split(engine, req: dict) -> None:
 #: #7084: Inkling's thinking budget stays armed after a wrap-up, for a thinking turn the model opens again: at most this many tokens of it (or the budget, when smaller).
 #: 0 spends the budget once, as 0.2.21 did.
 INKLING_REWRAP_BUDGET = 512
+MUSE_REWRAP_BUDGET = 128
 INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
 
 
@@ -8763,6 +8772,11 @@ class Service:
             return self.template.render(messages, tools=tools, **kwargs)
         if self.hy4:                                   # legacy Hy4: template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
+        if getattr(self, "muse", False):               # #11760: Muse's pack template has no off switch; open user channel directly when no tools are offered
+            rendered = self.template.render(messages, tools=tools, **kwargs)
+            if not tools and kwargs.get("enable_thinking") is False and rendered.endswith("<|start|>assistant"):
+                rendered += muse_dialect.LEAD + "user" + muse_dialect.MSG
+            return rendered
         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
         if getattr(self, "nemochonk", False):         # NemoChonk: the template (frontend.ChatTemplate.render) always passes reasoning_effort (low / high / max, or none), serve/nemochonk_dialect.py
@@ -9051,6 +9065,10 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
+        if getattr(self, "muse", False) and tools and kwargs.get("enable_thinking") is False:
+            # #11760: with tools, render_prompt cannot prefill to=user so Muse still thinks at low;
+            # keep thinking enabled for budget/wrap-up and reasoning restore.
+            kwargs = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
         keep_hist = (kwargs.get("preserve_thinking") is not False and kwargs.get("preserve_reasoning") is not False
                      and kwargs.get("preserved_thinking") is not False)
@@ -10477,7 +10495,7 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             wraps += 1
-                            reached, opener = thought, ""
+                            reached, opener, wrap_override = thought, "", None
                             if self.inkling and INKLING_REWRAP_BUDGET > 0 and budget:
                                 # #7084: the model may open a second thinking turn after the wrap-up; with the budget cleared nothing capped it (32,000 hidden
                                 # tokens, an empty reply).  Keep it armed for such a turn, shorter; the second wrap-up also opens the text turn so the model answers.
@@ -10486,10 +10504,19 @@ class Service:
                                 thought = 0
                                 if wraps >= 2 and not force:
                                     opener = INKLING_ANSWER_OPENER
+                            elif self.muse and tools and not force and MUSE_REWRAP_BUDGET > 0 and budget and wraps == 1:
+                                # #11349 / #12535 (GL-03): with tools enabled, forcing `to=user<|message|>` blocks tool calls
+                                # (causing empty stops or planning bleed into content). Open `<|eom|><|start|>assistant to=`
+                                # so the model can choose its tool channel; keep a short re-wrap budget armed in case it
+                                # re-enters `to=self`, falling back to `to=user<|message|>` on the second hit.
+                                budget = min(budget, MUSE_REWRAP_BUDGET)
+                                st["thinking_budget"] = budget
+                                thought = 0
+                                wrap_override = muse_dialect.WRAP_UP_TOOLS
                             else:
                                 budget = st["thinking_budget"] = None
                             text = ((getattr(parser, "wrap_up_for_force", None) if force else None)
-                                    or self.wrap_up_text(parser)) + opener + (force or "")
+                                    or wrap_override or self.wrap_up_text(parser)) + opener + (force or "")
                         else:
                             # a forced call while Muse is inside an open channel (to=self, to=user, to=commentary) closes that channel first
                             closing = (getattr(parser, "wrap_up_for_force", "")
