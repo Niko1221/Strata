@@ -50,6 +50,12 @@ class BundleImports(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
+    def test_glimmer_attention_worker_ships_without_the_installer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pt.copy_runtime_tools(Path(tmp))
+            code = "import sys; sys.path.insert(0, 'tools'); import glimmer_inner_lora"
+            subprocess.run([sys.executable, "-IB", "-c", code], cwd=tmp, check=True, timeout=30)
+
     def test_gguf_py_and_the_converter_are_in_the_bundle(self):
         """OWN-1B: the Terminal and Control packages carry third_party/strata-gguf-py (the preparation tools' gguf-py and llama.cpp's converter), so
         preparing a model downloads no llama.cpp; the bundled copy is byte-identical to the source tree's."""

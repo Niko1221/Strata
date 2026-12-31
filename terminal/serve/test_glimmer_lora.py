@@ -34,6 +34,14 @@ class InnerLora(unittest.TestCase):
                 inner.parse(args.split(), None)
 
     @unittest.skipUnless(hasattr(os, "memfd_create"), "Linux")
+    def test_worker_respects_backtrace_setting_without_changing_parent(self):
+        for dev, expected in (("0", "1"), ("1", None)):
+            with patch.dict(os.environ, {"STRATA_BACKTRACE": dev}, clear=True), patch.object(inner.subprocess, "run") as run:
+                with inner.prepare(["--model", __file__, "--inner-lora", "a"], None):
+                    self.assertEqual(run.call_args.kwargs["env"].get("GGML_NO_BACKTRACE"), expected)
+                self.assertNotIn("GGML_NO_BACKTRACE", os.environ)
+
+    @unittest.skipUnless(hasattr(os, "memfd_create"), "Linux")
     def test_child_keeps_read_only_overlay(self):
         def write(cmd, **kw):
             fd, = kw["pass_fds"]

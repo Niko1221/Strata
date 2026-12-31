@@ -6,6 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from strata_control.childenv import quiet_crash_env
+
 
 def parse(args, cwd):
     stripped, paths, scales = [], [], None
@@ -59,7 +61,7 @@ def prepare(args, cwd):
         fd = buffer.fileno()
         path = f"/proc/self/fd/{fd}"
         subprocess.run([sys.executable, "-B", str(tool), path, str(source), json.dumps(adapters)],
-                       pass_fds=(fd,), env=env, check=True)
+                       pass_fds=(fd,), env=quiet_crash_env(env), check=True)
         with open(path, "rb") as overlay:
             reader = overlay.fileno()
             yield [*args, "--projection-overlay", f"/proc/self/fd/{reader}"], {"pass_fds": (reader,)}
