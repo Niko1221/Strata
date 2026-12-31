@@ -262,10 +262,13 @@ function listIndent(line: string): number {
     }
     return n;
 }
-function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): { node: ReactNode; next: number } | null {
+function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers, previousOne = 0): { node: ReactNode; next: number; continuedOne: number } | null {
     const first = lines[startAt];
     const baseIndent = listIndent(first);
-    const ordered = /^\s*\d+[.)]\s+\S/.test(first);
+    const orderedMatch = first.match(/^\s*(\d+)([.)])\s+\S/);
+    const ordered = !!orderedMatch;
+    const isOneDot = orderedMatch?.[1] === '1' && orderedMatch[2] === '.';
+    const startNum = orderedMatch ? (isOneDot ? previousOne + 1 : Number(orderedMatch[1])) : 1;
     const re = ordered ? /^\s*\d+[.)]\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/;
     const items: ReactNode[] = [];
     const key = startAt;
@@ -312,7 +315,14 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
     }
     if (i === key)
         return null;
-    return { node: ordered ? <ol key={key}>{tr(items)}</ol> : <ul key={key}>{tr(items)}</ul>, next: i };
+    const continuedOne = isOneDot && items.length === 1 ? startNum : 0;
+    return {
+        node: ordered
+            ? <ol key={key} start={startNum !== 1 ? startNum : undefined}>{tr(items)}</ol>
+            : <ul key={key}>{tr(items)}</ul>,
+        next: i,
+        continuedOne,
+    };
 }
 /** Split long Markdown into immutable completed top-level segments + active streaming tail so streaming renders in O(L) instead of O(L^2). */
 export function splitMarkdownSegments(text: string): string[] {
@@ -380,7 +390,7 @@ export function splitMarkdownSegments(text: string): string[] {
         else if (inToolCall && line.includes('</tool_call>')) {
             inToolCall = false;
         }
-        if (i > segStart && i < mathHoldFrom && !inToolCall && line.trim() !== '' && lines[i - 1].trim() === '' && segChars >= 600) {
+        if (i > segStart && i < mathHoldFrom && !inToolCall && line.trim() !== '' && lines[i - 1].trim() === '' && segChars >= 600 && !/^\s*1\.\s+\S/.test(line)) {
             segments.push(lines.slice(segStart, i).join('\n'));
             segStart = i;
             segChars = 0;
@@ -415,12 +425,15 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
     // A file written on Windows has \r\n: the \r stays at the end of every line, where `.` does not match it, so a list line was never taken and the
     // list loop below never moved on (an endless loop that filled the page's memory, found in the sidebar preview). Line ends are read as one.
     const lines = text.split(/\r\n|\r|\n/);
+    let ones = 0;
     for (let i = 0; i < lines.length;) {
         const line = lines[i];
         if (!line.trim()) {
             i++;
             continue;
         }
+        const previousOnes = ones;
+        ones = 0;
         const fence = openFence(line);
         if (fence) {
             const language = fence.info;
@@ -465,12 +478,13 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             continue;
         }
         if (/^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line)) {
-            const parsed = parseList(lines, i, onOpenLink, imageSession, fileHandlers);
+            const parsed = parseList(lines, i, onOpenLink, imageSession, fileHandlers, previousOnes);
             if (!parsed) {
                 nodes.push(<p key={i}>{line}</p>);
                 i++;
                 continue;
             }
+            ones = parsed.continuedOne;
             nodes.push(parsed.node);
             i = parsed.next;
             continue;
