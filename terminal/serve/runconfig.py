@@ -38,6 +38,7 @@ EDITABLE = [
                     "empty or on: as installed"),
     ("lazy_load", "bool", "Start without loading the model; the first request loads it"),
     ("engine_silence_s", "num>=0", "End a request when the engine says nothing for this long (default 300 s, 0 = wait)"),
+    ("pp_floor_tok_s", "num>=0", "Minimum prompt-read speed (tok/s) for the silence watchdog (default 50, 0 = default)"),
     ("api_monitor", "bool", "Keep the last 100 requests' prompts and answers in memory for /api-monitor"),
     ("caller_detail", "bool",
      "Include workspace directory and a short in-memory topic hint in /metrics caller entries"),

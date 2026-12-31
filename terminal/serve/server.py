@@ -281,6 +281,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     parse_stage_in_flight_sample,
     pick_hip_devices,
     pool_cores_args,
+    pp_floor_tok_s,
     profile_shape,
     read_engine_stage_log,
     sh_stream_warning,
@@ -322,6 +323,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     apply_saved_tuning,
     arm_faulthandler,
     asks_greedy,
+    bearer_or_api_keys,
     check_request_sampling,
     clean_shared_defaults,
     default_model_name,
@@ -1318,6 +1320,7 @@ class StrataEngine:
     engine's default, which is greedy; `temperature=0` means the same thing, so it is not forwarded.
     """
     silence_s = ENGINE_SILENCE_S         # #481: main() sets the config's engine_silence_s (survives restart())
+    pp_floor_tok_s = PP_FLOOR_TOK_S      # #12541: main() sets the config's pp_floor_tok_s (survives restart())
     silent_note = None                   # #481: why the server ended a silent engine (death_note says it)
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
@@ -4170,7 +4173,8 @@ class StrataEngine:
             if started is not None:
                 started()
             silence = float(self.silence_s or 0)
-            allow = silence + min(len(ids), PP_CHUNK_MAX) / PP_FLOOR_TOK_S if silence > 0 else 0.0
+            pp_floor = float(getattr(self, "pp_floor_tok_s", PP_FLOOR_TOK_S) or PP_FLOOR_TOK_S)
+            allow = silence + min(len(ids), PP_CHUNK_MAX) / pp_floor if silence > 0 else 0.0
             picture_s = float(getattr(self, "picture_allow_s", 0.0) or 0.0)
             if allow > 0 and picture_s > allow:
                 allow = picture_s
@@ -4362,7 +4366,8 @@ class StrataEngine:
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
         silence = float(self.silence_s or 0)
-        allow = silence + min(len(ids), PP_CHUNK_MAX) / PP_FLOOR_TOK_S if silence > 0 else 0.0
+        pp_floor = float(getattr(self, "pp_floor_tok_s", PP_FLOOR_TOK_S) or PP_FLOOR_TOK_S)
+        allow = silence + min(len(ids), PP_CHUNK_MAX) / pp_floor if silence > 0 else 0.0
         picture_s, self.picture_allow_s = float(getattr(self, "picture_allow_s", 0.0) or 0.0), 0.0    # #7043: the CPU picture reader's time, this request only
         if allow > 0 and picture_s > allow:
             allow = picture_s                          # (a larger engine_silence_s of the person's stays: it is already above)
@@ -11633,23 +11638,21 @@ def make_handler(svc: Service):
             self.key_id = None                             # #5004: which configured key this request came with (None = keyless)
             if not svc.api_key:
                 return True
-            auth = self.headers.get("Authorization", "")
-            given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-            hit = matched_key(given, svc.api_key)
-            if hit is not None:
-                self.key_id = hit                          # #5004: the per-key limits count this request against it
-                return True
+            for given in bearer_or_api_keys(self.headers):
+                hit = matched_key(given, svc.api_key)
+                if hit is not None:
+                    self.key_id = hit                      # #5004: the per-key limits count this request against it
+                    return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
         def _authorized_telemetry(self) -> bool:
             if not svc.api_key and not svc.telemetry_key:
                 return True
-            auth = self.headers.get("Authorization", "")
-            given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-            if (svc.api_key and key_matches(given, svc.api_key)) or \
-                    (svc.telemetry_key and key_matches(given, svc.telemetry_key)):
-                return True
+            for given in bearer_or_api_keys(self.headers):
+                if (svc.api_key and key_matches(given, svc.api_key)) or \
+                        (svc.telemetry_key and key_matches(given, svc.telemetry_key)):
+                    return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong telemetry key"}})
             return False
 
@@ -14417,6 +14420,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         _thread.interrupt_main()
     lifeline.install_stop_handlers(request_stop, finished)
     if a.owner_fd is not None:
+        if os.name == "nt" and a.config:
+            try:
+                _pre_cfg = json.loads(Path(a.config).read_bytes().decode("utf-8-sig"))
+                if isinstance(_pre_cfg, dict) and _pre_cfg.get("images"):
+                    images_api.preload_png_deps()
+            except Exception:  # noqa: BLE001 - main()'s own config read below reports any error
+                pass
         try:
             owner_guard.start(a.owner_fd, grace=(a.shutdown_timeout or 0) + 40)
         except (OSError, ValueError) as exc:
@@ -14692,6 +14702,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
         try:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
+            pp_floor = pp_floor_tok_s(cfg)              # #12541: checked before start
             apply_ready_timeout(cfg)
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
@@ -14751,6 +14762,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                         cfg = text_only_after_reader_failure(cfg, _ve)
                         vision = None
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
+        engine.pp_floor_tok_s = pp_floor                # #12541: survives restart() and propagates to replicas/split
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
                                  linux_desktop()) if not groups and not split else None
