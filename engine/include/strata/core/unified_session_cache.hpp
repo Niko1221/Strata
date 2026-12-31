@@ -54,6 +54,8 @@ public:
         // Optional for RAM and transient storage. Rebuild the searchable
         // descriptor before any device restore is attempted.
         std::function<bool(SessionArchive&, const Tokens&, Descriptor&)> archive;
+        // Optional minimal descriptor for restoring the payload without archive.
+        decltype(archive) recovery;
         size_t slots = 0;
         size_t minimum_gain = 0; // zero inherits the parking minimum
     };
@@ -98,8 +100,13 @@ private:
         if (persistent() || !result.type.empty()) result.variant = disk_tag(*index.type, view);
         if (persistent()) {
             result.metadata = metadata;
-            result.encode = [codec=cb.archive, state=index.state](SessionArchive& ar, const Tokens& ids) mutable {
-                return codec(ar, ids, state);
+            result.encode = [codec=cb.archive, fallback=cb.recovery, state=index.state](SessionArchive& ar, const Tokens& ids) mutable {
+                if (!fallback) return codec(ar, ids, state);
+                auto backup = ar;
+                const auto end = ar.end_position();
+                return codec(ar, ids, state) && backup.recovery(end, [&](SessionArchive& stream) {
+                    return fallback(stream, ids, state);
+                });
             };
         }
         return result;
@@ -196,7 +203,14 @@ private:
                                 [&](Index& entry) -> typename Store::Backing {
                 entry.type = &type;
                 entry.ids = saved.ids;
-                if (!cb.archive(ar, entry.ids, entry.state) || ar.checksum() != hash) return {};
+                auto backup = ar;
+                const auto end = ar.end_position();
+                if (!cb.archive(ar, entry.ids, entry.state) || ar.checksum() != hash) {
+                    entry.state = Descriptor{};
+                    if (!cb.recovery || !backup.recovery(end, [&](SessionArchive& stream) {
+                        return cb.recovery(stream, entry.ids, entry.state);
+                    })) return {};
+                }
                 View view{&entry.ids, entry.state};
                 auto size = cb.size(view);
                 if (size.payload != saved.payload_len || disk_tag(type, view) != saved.variant) return {};

@@ -300,6 +300,11 @@ static void persistent_sessions(const fs::path& root) {
         return ar.number(state) && state == tokens.front() && state >= 1 && state <= 4;
     };
 
+    int recoveries = 0;
+    cb.recovery = [&](SessionArchive& ar, const auto& tokens, int& state) {
+        if (ar.reading()) ++recoveries;
+        return ar.number(state) && state == tokens.front();
+    };
     auto probe = [] { HostRamBudget b; b.usable_budget_bytes = 4 << 20; return b; };
     SessionFileIdentity identity{11, session_version_key(22, "0.1.96"), 1};
     auto save = [&] {
@@ -366,6 +371,37 @@ static void persistent_sessions(const fs::path& root) {
         file.seekp(24);
         file.write("bad hash", 8);
     }
+    CHECK(recoveries == 0);
+    {
+        Sessions recovered(options, identity, cb, 1024, probe);
+        CHECK(recoveries > 0 && recovered.get(3, live()) && ids.front() == 3);
+    }
+    ids.clear();
+    auto flip = [&](int offset) {
+        for (const auto& f : fs::recursive_directory_iterator(root)) {
+            if (f.path().extension() != ".session") continue;
+            std::fstream file(f.path(), std::ios::binary | std::ios::in | std::ios::out);
+            file.seekg(offset, offset < 0 ? std::ios::end : std::ios::beg);
+            auto pos = file.tellg();
+            int byte = file.get();
+            CHECK(byte != EOF);
+            file.seekp(pos);
+            CHECK(file.put(char(byte ^ 1)));
+        }
+    };
+    flip(-1);
+    {
+        Sessions damaged(options, identity, cb, 1024, probe);
+        CHECK(damaged.size() && !damaged.get(3, live()));
+    }
+    flip(-1);
+    flip(32); // primary decoder rejects the state before checking the hash
+    {
+        Sessions recovered(options, identity, cb, 1024, probe);
+        CHECK(recovered.size() && recovered.get(1, live()));
+    }
+    ids.clear();
+    flip(36); // damage the independent recovery record too
     Sessions broken(options, identity, cb, 1024, probe);
     CHECK(!broken.size() && !broken.select(1, live()));
     broken.clear();

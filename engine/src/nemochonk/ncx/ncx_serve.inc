@@ -138,6 +138,7 @@ struct NcxParkedConv {
     std::vector<NcxCkpt> ckpts;
     std::vector<uint8_t> dsa_kv;  // per DSA layer: kc [saved_len, kv_rb], vc [saved_len, kv_rb], ikc [saved_len, IDX_HD * 2]
     std::vector<uint8_t> mtp_ring;  // Fast Partial-MTP bounded INT8 KV ring (kc_i8, vc_i8, ks_f32, vs_f32)
+    size_t recovery_count = 0, recovery_index = 0; // full-prefix GDP only after descriptor failure
     int saved_len = 0;
     int prompt_len = 0;  // token length of the turn's prompt so thinking-turn follow-ups supersede prior snapshots (#10551)
     int mtp_mpos = 0, mtp_mpos_lo = 0, mtp_ring_max = 0, mtp_w = 0;

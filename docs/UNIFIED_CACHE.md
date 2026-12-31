@@ -106,6 +106,13 @@ under the same name on restart to load its index.
 | restore(view, src) | Restore the selected state using the matched length. |
 | supersedes(newer, older) | Optionally identify older entries that can be retired. |
 | archive(stream, ids, state) | Encode or validate the descriptor. Required only for persistence so startup can rebuild the index without restoring device state. |
+| recovery(stream, ids, state) | Optionally save a minimal descriptor with a separate checksum. Reserve its size plus `SessionArchive::recovery_footer` in the metadata budget. |
+
+If the main descriptor fails to decode or its checksum fails, USCE tries
+the recovery record. NCX can then reuse the full saved prefix and its
+final recurrent checkpoint. Earlier checkpoints and the MTP ring are
+unavailable on this path. The payload still has to pass its own checks.
+Older snapshots without a recovery record need a valid main descriptor.
 
 Call `put(live)` before overwriting live state or `get(request, live)` to
 look up a session and handle the swap. A live view borrows the IDs and

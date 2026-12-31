@@ -88,9 +88,9 @@ public:
             }
             return longest;
         };
-        cb.size = [&e, &live, &cks, row, gdp](View v) {
+        cb.size = [&e, &live, &cks, row, gdp, persist=options.conversation_spill_persist](View v) {
             const auto& p = *v.state;
-            size_t count = p.ckpts.size();
+            size_t count = p.recovery_count ? p.recovery_count : p.ckpts.size();
             size_t metadata = 0;
             // Historical descriptors never consult the live checkpoint list.
             if (!p.saved_len) {
@@ -108,6 +108,7 @@ public:
                 if (!has_end) { ++count; tokens += len; }
                 metadata = sizeof(NcxParkedConv) + images + (cks.size() + 1) * (sizeof(NcxCkpt) + images + size_t(H) * 2) +
                            tokens * sizeof(int) + ncx_mtp_ring_bytes(e);
+                if (persist) metadata += strata::core::SessionArchive::recovery_footer + 32 + 20 * p.imgs.size();
             }
             return Sessions::Size{row * v.ids->size() + gdp * count, metadata,
                 {row, uint64_t(e.kv_type), uint64_t(p.saved_len), uint64_t(p.mtp_w), uint64_t(gdp), uint64_t(count)}};
@@ -122,7 +123,7 @@ public:
         };
         cb.restore = [this, &e, row, gdp](View v, const uint8_t* kv) {
             resumed.clear();
-            const uint8_t* blob = kv + row * v.ids->size();
+            const uint8_t* blob = kv + row * v.ids->size() + gdp * v.state->recovery_index;
             for (const auto& c : v.state->ckpts) {
                 if (c.toks.size() <= v.matched) {
                     resumed.push_back(c);
@@ -145,6 +146,41 @@ public:
                                uint64_t(e.sm120_kv_planar), uint64_t(e.sm120_idx_on),
                                uint64_t(H), uint64_t(e.vision_loaded_gpu)})
                 identity.config = (identity.config ^ v) * 1099511628211ull;
+            // Preserve only the terminal recurrent state location and image identity.
+            // The normal restore path verifies KV/GDP and starts with a cold MTP ring.
+            cb.recovery = [limit=e.max_ctx, width=e.mtp.W_mtp, row, gdp](
+                    strata::core::SessionArchive& ar, const Sessions::Tokens& ids,
+                    std::shared_ptr<NcxParkedConv>& state) {
+                if (ids.empty() || ids.size() > size_t(limit) || !gdp) return false;
+                if (ar.reading()) state = std::make_shared<NcxParkedConv>();
+                auto& p = *state;
+                uint32_t version = 1;
+                uint64_t count = p.ckpts.size(), index = 0, images = p.imgs.size();
+                if (!ar.reading())
+                    while (index < count && p.ckpts[index].toks.size() != ids.size()) ++index;
+                if (!ar.number(version) || version != 1 || !ar.number(count) || !ar.number(index) ||
+                    index >= count || count > (SIZE_MAX - row * ids.size()) / gdp ||
+                    !ar.number(p.mtp_w) || (p.mtp_w && p.mtp_w != width) ||
+                    !ar.number(images) || images > ids.size() || images > ar.left() / 20) return false;
+                if (ar.reading()) p.imgs.resize(images);
+                size_t total = 0;
+                for (auto& im : p.imgs) {
+                    if (!ar.number(im.hash) || !ar.number(im.bytes) || !ar.number(im.n_tokens) ||
+                        !im.bytes || im.n_tokens <= 0 || size_t(im.n_tokens) > ids.size() - total) return false;
+                    total += im.n_tokens;
+                }
+                if (total != size_t(std::count(ids.begin(), ids.end(), 10))) return false;
+                if (ar.reading()) {
+                    p.saved_len = p.prompt_len = int(ids.size());
+                    p.toks = ids;
+                    p.recovery_count = count;
+                    p.recovery_index = index;
+                    auto& end = p.ckpts.emplace_back();
+                    end.toks = ids;
+                    end.imgs = p.imgs;
+                }
+                return true;
+            };
             cb.archive = [ring, limit=e.max_ctx, width=e.mtp.W_mtp](
                     strata::core::SessionArchive& ar, const Sessions::Tokens& ids,
                     std::shared_ptr<NcxParkedConv>& state) {
