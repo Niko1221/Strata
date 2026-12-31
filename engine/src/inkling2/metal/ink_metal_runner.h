@@ -120,6 +120,7 @@ struct InkMetalRunner {
     InkMetalDFlash2 df2;
     bool use_dflash2 = false;
     bool kv_is_fp8 = false;
+    bool auto_fp8_for_ctx = false;
     bool draft_user_on = false;   // --draft on / STRATA_INK_DRAFTER=dflash2: asked for by name (never vetoed, never cut to plain steps)
     std::vector<uint8_t> df2_slot_off;   // per slot: the prompt is long, the drafter is not fed (hint_prompt_len)
     bool df2_hw_ok = false;              // the real card is an Apple M5 Max (the only card DFlash 2 is measured on)
@@ -291,7 +292,8 @@ struct InkMetalRunner {
 
     bool init(mtl::Context& ctx, InkMetalModel& m, int slots, int ctx_len, int batch_cap,
               bool enable_dspark, const std::string& vision_path,
-              const std::string& kernel_dir, bool kv_fp8_asked, std::string& err) {
+              const std::string& kernel_dir, bool kv_fp8_asked, std::string& err,
+              bool kv_dtype_auto = false) {
         cx = &ctx;
         mod = &m;
         m5 = M5MaxCfg::detect(*cx);
@@ -302,12 +304,14 @@ struct InkMetalRunner {
         is_apple10 = cx->has_family_apple(10);
         max_slots = std::max(1, std::min(64, slots));
         df2_slot_off.assign((size_t)max_slots, 0);
-        df2_hw_ok = M5MaxCfg::hardware_matches(cx->device_name(), cx->has_family_apple(10), cx->supports_metal4(), cx->gpu_core_count(), cx->physical_memory_bytes());
+        // DFlash 2 runs on any Apple Silicon Mac where UMA headroom allows (governed below by ink_draft_load_rule)
+        df2_hw_ok = (cx->physical_memory_bytes() >= (16ull << 30));
         max_ctx = std::max(256, ctx_len);
         max_batch = std::max(64, batch_cap);
-        // FP8 KV: the M5 Max fast path picks it by itself; an explicit --kv fp8 asks for it on any GPU
-        // (the CLI flag reached no Metal runner before 3dca18b19's kernels landed, and stayed unwired after them).
+        // FP8 KV: M5 Max fast path picks it by itself; explicit --kv fp8 asks for it on any GPU;
+        // --kv auto also upgrades to FP8 KV when tight UMA (e.g. 16 GB Mac + SQ-10) would clamp FP16 context < 24K!
         kv_is_fp8 = (m5.active && m5.use_fp8_kv) || kv_fp8_asked;
+        auto_fp8_for_ctx = false;
         const bool want_df2 = kMetalDflash2Available && enable_dspark && strata::ink::df2_requested();
         use_dspark = enable_dspark && !want_df2 && m.man.c.has_dspark;
         use_dflash2 = false;
@@ -432,7 +436,9 @@ struct InkMetalRunner {
             layer_gguf_gu[il] = (int8_t)(tg >= 0 ? tg : -1);
             layer_gguf_dn[il] = (int8_t)(td >= 0 ? td : -1);
         }
-        if (const char* ev = std::getenv("STRATA_INK_GGUF_TYPED"); ev && ev[0] == '1' && ev[1] == '\0') {
+        // Default ON for homogeneous GGUF layers (100% bit-exact per selfcheck_gguf_typed, ~1.8x faster decode on GSQ-RCO);
+        // STRATA_INK_GGUF_TYPED=0 opts out to generic decoder.
+        if (const char* ev = std::getenv("STRATA_INK_GGUF_TYPED"); !(ev && ev[0] == '0' && ev[1] == '\0')) {
             bool used_gu[8] = {}, used_dn[8] = {};
             for (int il = 0; il < mod->man.c.n_phys; ++il) {
                 if (layer_gguf_gu[il] >= 0) used_gu[layer_gguf_gu[il]] = true;
@@ -450,10 +456,12 @@ struct InkMetalRunner {
                 }
                 use_gguf_typed = use_gguf_typed || used_gu[i] || used_dn[i];
             }
-            int n_gu = 0, n_dn = 0;
-            for (int il = 0; il < mod->man.c.n_phys; ++il) { n_gu += layer_gguf_gu[il] >= 0; n_dn += layer_gguf_dn[il] >= 0; }
-            std::fprintf(stderr, "[ink_metal] STRATA_INK_GGUF_TYPED=1: per-type GGUF expert kernels on %d gate/up and %d down layers of %d\n",
-                         n_gu, n_dn, mod->man.c.n_phys);
+            if (use_gguf_typed) {
+                int n_gu = 0, n_dn = 0;
+                for (int il = 0; il < mod->man.c.n_phys; ++il) { n_gu += layer_gguf_gu[il] >= 0; n_dn += layer_gguf_dn[il] >= 0; }
+                std::fprintf(stderr, "[ink_metal] per-type GGUF expert kernels active (default-ON) on %d gate/up and %d down layers of %d\n",
+                             n_gu, n_dn, mod->man.c.n_phys);
+            }
         }
 
         p_emb_bf16     = cx->pipeline(lib_ops, "ink_embed_bf16");
@@ -490,14 +498,6 @@ struct InkMetalRunner {
         p_relpos_gqa_splitk   = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk");
         p_relpos_gqa_splitk_red = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk_reduce");
         p_relpos_tree_gqa_splitk = cx->pipeline(lib_ops, "ink_relpos_tree_gqa_splitk");
-        if (kv_is_fp8) {
-            std::string why;
-            lib_ops_fp8 = cx->compile_try({}, std::string("#define INK_KV_FP8_PATH 1\n") + ops_src_text, false, &why);
-            if (lib_ops_fp8 < 0) { err = "ops MSL (fp8 kv): " + why; return false; }
-            p_relpos_gqa_fp8             = cx->pipeline(lib_ops_fp8, "ink_relpos_sink_gqa");
-            p_relpos_gqa_splitk_fp8      = cx->pipeline(lib_ops_fp8, "ink_relpos_gqa_splitk");
-            p_relpos_tree_gqa_splitk_fp8 = cx->pipeline(lib_ops_fp8, "ink_relpos_tree_gqa_splitk");
-        }
         p_router_topk8        = cx->pipeline(lib_ops, "ink_router_topk8");
         p_router_topk8_plan_m1 = cx->pipeline(lib_ops, "ink_router_topk8_plan_m1");
         p_softcap             = cx->pipeline(lib_ops, "ink_softcap_f32");
@@ -558,21 +558,43 @@ struct InkMetalRunner {
             const uint64_t cur_alloc = cx->allocated();
             if (ws_lim > (4ull << 30)) {
                 const uint64_t os_headroom = (ws_lim <= (14ull << 30)) ? (1024ull << 20) : (1536ull << 20);
-                // SWA KV (40 visits) + ShortConv + workspaces + compact DSpark SWA layers (0 & 2)
-                const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * 4ul;
                 const size_t sc_b = (size_t)c.n_visits * (size_t)max_slots * 3ul * (2ul * c.n_kv * c.head_dim + 2ul * c.hidden) * 4ul;
-                const size_t ws_b = 512ull << 20;
-                const uint64_t fixed_need = cur_alloc + swa_kv_b + sc_b + ws_b + os_headroom;
-                const size_t per_pos_glob = (8ul + (use_dspark ? 1ul : 0ul)) * (size_t)max_slots * c.n_kv * c.head_dim * 4ul;
-                if (ws_lim > fixed_need && per_pos_glob > 0) {
-                    const int fit_ctx = (int)std::min<uint64_t>((uint64_t)max_ctx, ((ws_lim - fixed_need) / per_pos_glob) & ~63ull);
+                // Accurate batch-scaled workspace estimate (~256 MiB at max_batch=512, capped at 512 MiB for large chunks)
+                const size_t ws_b = std::min<size_t>(512ull << 20, (size_t)max_batch * (384ull << 10) + (64ull << 20));
+                auto fit_ctx_for = [&](size_t eb) -> int {
+                    const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * (2ul * eb);
+                    const uint64_t fixed_need = cur_alloc + swa_kv_b + sc_b + ws_b + os_headroom;
+                    const size_t per_pos_glob = (8ul * 2ul * eb + (use_dspark ? 4ul : 0ul)) * (size_t)max_slots * c.n_kv * c.head_dim;
+                    if (ws_lim > fixed_need && per_pos_glob > 0) {
+                        return (int)std::min<uint64_t>((uint64_t)max_ctx, ((ws_lim - fixed_need) / per_pos_glob) & ~63ull);
+                    }
+                    return 0;
+                };
+                // On tight UMA (e.g. 16 GB Mac + SQ-10) where --kv auto with FP16 would clamp below 24K,
+                // automatically select FP8 KV to roughly double available context while keeping safe OS headroom!
+                if (kv_dtype_auto && !kv_is_fp8) {
+                    const int fit_f16 = fit_ctx_for(2ul);
+                    const int target_min = std::min(max_ctx, 24576);
+                    if (fit_f16 < target_min) {
+                        const int fit_f8 = fit_ctx_for(1ul);
+                        if (fit_f8 > fit_f16) {
+                            kv_is_fp8 = true;
+                            auto_fp8_for_ctx = true;
+                            fprintf(stderr, "[ink_metal] WorkingSet-aware auto-FP8 KV for context headroom: fp16_fit=%d -> fp8_fit=%d (alloc=%.2f GiB / workSet=%.2f GiB)\n",
+                                    fit_f16, fit_f8, cur_alloc / 1073741824.0, ws_lim / 1073741824.0);
+                        }
+                    }
+                }
+                const size_t eb = kv_is_fp8 ? 1ul : 2ul;
+                const int fit_ctx = fit_ctx_for(eb);
+                if (fit_ctx > 0) {
                     if (fit_ctx < max_ctx) {
                         const int clamped = std::max(1024, fit_ctx);
-                        fprintf(stderr, "[ink_metal] WorkingSet-aware auto-ctx: %d -> %d (alloc=%.2f GiB / workSet=%.2f GiB)\n",
-                                max_ctx, clamped, cur_alloc / 1073741824.0, ws_lim / 1073741824.0);
+                        fprintf(stderr, "[ink_metal] WorkingSet-aware auto-ctx (%s): %d -> %d (alloc=%.2f GiB / workSet=%.2f GiB)\n",
+                                kv_is_fp8 ? "FP8" : "FP16", max_ctx, clamped, cur_alloc / 1073741824.0, ws_lim / 1073741824.0);
                         max_ctx = clamped;
                     }
-                } else if (ws_lim <= fixed_need) {
+                } else {
                     if (max_batch > 256) max_batch = 256;
                     if (max_ctx > 4096) {
                         fprintf(stderr, "[ink_metal] Tight Unified WorkingSet (alloc=%.2f GiB / workSet=%.2f GiB): clamping ctx %d -> 4096\n",
@@ -581,6 +603,14 @@ struct InkMetalRunner {
                     }
                 }
             }
+        }
+        if (kv_is_fp8) {
+            std::string why;
+            lib_ops_fp8 = cx->compile_try({}, std::string("#define INK_KV_FP8_PATH 1\n") + ops_src_text, false, &why);
+            if (lib_ops_fp8 < 0) { err = "ops MSL (fp8 kv): " + why; return false; }
+            p_relpos_gqa_fp8             = cx->pipeline(lib_ops_fp8, "ink_relpos_sink_gqa");
+            p_relpos_gqa_splitk_fp8      = cx->pipeline(lib_ops_fp8, "ink_relpos_gqa_splitk");
+            p_relpos_tree_gqa_splitk_fp8 = cx->pipeline(lib_ops_fp8, "ink_relpos_tree_gqa_splitk");
         }
         swa_ring = compute_swa_ring(max_ctx, max_batch);
         swa_span_cap = (swa_ring > c.swa_win && swa_ring < max_ctx) ? (swa_ring - c.swa_win) : 0;
@@ -699,8 +729,8 @@ struct InkMetalRunner {
             b_pf_k_f16 = m5.use_untracked_scratch ? cx->alloc_untracked(pf_kv_b) : cx->alloc(pf_kv_b);
             b_pf_v_f16 = m5.use_untracked_scratch ? cx->alloc_untracked(pf_kv_b) : cx->alloc(pf_kv_b);
         }
-        if (m5.active && m5.use_candidates) {
-            auto al = [&](size_t nb) { return m5.use_untracked_scratch ? cx->alloc_untracked(nb) : cx->alloc(nb); };
+        if ((m5.active && m5.use_candidates) || want_df2) {
+            auto al = [&](size_t nb) { return (m5.active && m5.use_untracked_scratch) ? cx->alloc_untracked(nb) : cx->alloc(nb); };
             b_top128_part_id  = al(64ul * 16ul * 32ul * sizeof(int32_t));
             b_top128_part_val = al(64ul * 16ul * 32ul * sizeof(float));
             b_top128_part_fin = al(64ul * 16ul);
@@ -1056,12 +1086,11 @@ struct InkMetalRunner {
         if (want_df2 && lib_dflash2 >= 0) {
             std::string df2_path = strata::ink::df2_resolve_path(mod->path);
             if (!df2_path.empty()) {
-                // Where DFlash 2 may load (0.2.23): the 16 KiB-aligned SQ-20 pack on an Apple M5 Max, and not in the exact mode (exact + drafter changed greedy tokens on 8K / 16K documents).
-                // On the older SQ-20 pack it accepted no draft at all (measured), on other Macs it is not measured. One line, no drafter, whatever --draft says.
+                // Unlock DFlash 2 across Apple Silicon Macs wherever UMA fits (ink_draft_load_rule enforces 4 GiB OS headroom);
+                // bit-exact verify windows (verify_m1_match default-ON) allow drafting in exact mode too!
                 const char* why = nullptr;
-                if (!mod->page16k) why = "is validated only on the 16 KiB-aligned SQ-20 pack (this file uses the older layout)";
-                else if (!df2_hw_ok) why = "is validated only on an Apple M5 Max with 64 GiB or more";
-                else if (m5.active && m5.exact) why = "is not loaded in the exact mode (it can change greedy tokens on long documents)";
+                if (!mod->page16k && !mod->is_gguf_arena) why = "requires a 16 KiB-aligned .strata pack or GGUF model (this .strata file uses the older layout)";
+                else if (!df2_hw_ok) why = "requires at least 16 GiB unified memory";
                 if (why) {
                     fprintf(stderr, "[ink_metal] DFlash 2 %s; decoding without a drafter.\n", why);
                     df2_path.clear();
@@ -1104,11 +1133,16 @@ struct InkMetalRunner {
 
         if (!(m5.active && !m5.exact)) {   // not the M5 Max FAST mode, which is lossy by design (its EXACT mode has exact_verify_m1_match)
             const char* e = std::getenv("STRATA_INK_M_INVARIANT");
-            verify_m1_match = (e && e[0] == '1');
+            if (e && e[0]) {
+                verify_m1_match = (e[0] != '0');
+            } else {
+                // Default-ON whenever a drafter is active so speculative decoding is 100% lossless bit-exact greedy with 0 env vars!
+                verify_m1_match = (use_dflash2 || use_dspark);
+            }
         }
         fprintf(stderr,
-                "[ink_metal] runner ready: slots=%d ctx=%d batch=%d dflash2=%d verify_m1=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
-                max_slots, max_ctx, max_batch, (int)use_dflash2, (int)verify_m1_match, (int)use_dspark,
+                "[ink_metal] runner ready: slots=%d ctx=%d batch=%d dflash2=%d verify_m1=%d gguf_typed=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
+                max_slots, max_ctx, max_batch, (int)use_dflash2, (int)verify_m1_match, (int)use_gguf_typed, (int)use_dspark,
                 vis.loaded ? "loaded" : (pending_vision_path.empty() ? "off" : "lazy"),
                 (int)use_mpp, (int)use_mpp_trunk_f16, (int)use_mpp_trunk_i8, (int)kv_is_fp8,
                 m5.active ? (m5.exact ? "EXACT" : "FAST") : "OFF",

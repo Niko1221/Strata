@@ -2002,11 +2002,18 @@ kernel void ink_moe_plan(
     uint e    [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint tg_cnt[128];
     threadgroup int sg_u[4];
     threadgroup int sg_p[4];
     threadgroup int sg_t[4];
-    int c = 0;
-    for (int i = 0; i < P; ++i) if (topk_idx[i] == int(e)) ++c;
+    atomic_store_explicit(&tg_cnt[e], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(e); i < P; i += 128) {
+        const uint ex = uint(topk_idx[i]);
+        if (ex < 128u) atomic_fetch_add_explicit(&tg_cnt[ex], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int c = int(atomic_load_explicit(&tg_cnt[e], memory_order_relaxed));
     const int has = c > 0 ? 1 : 0;
     const int nt = (c + 31) >> 5;
     const int ex_u = simd_prefix_exclusive_sum(has);
@@ -2017,13 +2024,20 @@ kernel void ink_moe_plan(
     int base_u = 0, base_p = 0, base_t = 0;
     for (uint w = 0; w < sg; ++w) { base_u += sg_u[w]; base_p += sg_p[w]; base_t += sg_t[w]; }
     const int pos_u = base_u + ex_u, pos_p = base_p + ex_p, pos_t = base_t + ex_t;
+    atomic_store_explicit(&tg_cnt[e], uint(pos_p), memory_order_relaxed);
     if (has) {
         uexp[pos_u] = int(e); uoff[pos_u] = pos_p; ucnt[pos_u] = c;
-        int k = 0;
-        for (int i = 0; i < P; ++i) if (topk_idx[i] == int(e)) pair_list[pos_p + k++] = i;
         for (int ti = 0; ti < nt; ++ti) {
             const int rem = min(32, c - ti * 32);
             tiles[pos_t + ti] = uint2((e << 16) | uint(rem), uint(pos_p + ti * 32));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(e); i < P; i += 128) {
+        const uint ex = uint(topk_idx[i]);
+        if (ex < 128u) {
+            const uint dst = atomic_fetch_add_explicit(&tg_cnt[ex], 1u, memory_order_relaxed);
+            pair_list[dst] = i;
         }
     }
     if (e == 127) {
