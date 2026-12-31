@@ -12,20 +12,22 @@ static void spec2_prefill(Engine& e, const std::vector<int>& prompt, bool with_m
     bool have_prev = false;
     for (int o = 0; o < Pn; o += e.Tmax) {
         const int T = std::min(e.Tmax, Pn - o);
+        ncx_df2_prefill_chunk(e, Pn - o, T);
         e.forward(prompt.data() + o, T);
         if (with_mtp) mtp_prefill_chunk(e, prompt.data(), o, T, Pn, have_prev, e.d_final_h);
         if (o + T == Pn) e.logits(T - 1, 1);
     }
+    ncx_df2_prefill_done(e);
 }
 
 static double g_last_prefill_s = 0;  // seconds of the last prefill (spec2_generate / plain_generate)
 static int spec2_generate(Engine& e, Spec2& S, const std::vector<int>& prompt, int max_new, std::vector<int>& out) {
     const int EOS = 2;
     out.clear();
-    { const double tp0 = now_s(); spec2_prefill(e, prompt, e.mtp.loaded); CK(cudaStreamSynchronize(e.st)); g_last_prefill_s = now_s() - tp0; }
+    { const double tp0 = now_s(); spec2_prefill(e, prompt, e.mtp.loaded && !e.df2_enabled); CK(cudaStreamSynchronize(e.st)); g_last_prefill_s = now_s() - tp0; }
     int y = e.argmax_row0();
     out.push_back(y);
-    if (e.mtp.loaded) e.mtp_note_tokens(&y, 1);
+    if (e.mtp.loaded && !e.df2_enabled) e.mtp_note_tokens(&y, 1);
     S.begin(prompt, y);
     std::vector<int> emitted;
     while ((int)out.size() < max_new && y != EOS) {
@@ -99,9 +101,21 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
         std::vector<int> o1, o2;
         CK(cudaDeviceSynchronize());
         double t0 = now_s();
+        // The plain arm is the control: do not charge it for DFlash2 tap capture or ingestion.
+        const bool saved_df2_enabled = e.df2_enabled, saved_df2_capture = e.df2_capture, saved_df2_ingest = e.df2_ingest_forward;
+        if (saved_df2_enabled) {
+            e.df2_enabled = false;
+            e.df2_capture = false;
+            e.df2_ingest_forward = false;
+        }
         plain_generate(e, ids, gen, o1);
         double t1 = now_s();
         const double pf_plain = g_last_prefill_s;
+        if (saved_df2_enabled) {
+            e.df2_enabled = saved_df2_enabled;
+            e.df2_capture = saved_df2_capture;
+            e.df2_ingest_forward = saved_df2_ingest;
+        }
         if (predict == "self") S.set_prediction(o1);
         else if (predict == "noisy") {  // the plain output with ~5% of the tokens replaced and a few dropped: an edited file
             std::vector<int> pn;

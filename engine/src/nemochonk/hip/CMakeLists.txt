@@ -102,14 +102,35 @@ add_library(ncx_zstd STATIC
   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-set(_ncx_cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu ${_nc_dir}/ncx/ncx_peer.cu)
+set(_ncx_cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu ${_nc_dir}/ncx/ncx_peer.cu ${_nc_dir}/ncx/ncx_df2.cpp)
 set_source_files_properties(${_ncx_cu} PROPERTIES LANGUAGE HIP)
+
+# Reusable DF2 kernels plus the small NCX-only capture-safe adapters.  Keep this
+# separate from the monolithic generic Dflash2Drafter host object.
+set(_ncx_df2_kernels ${_engine_root}/src/kernels/cuda/dflash2.cu ${_nc_dir}/ncx/ncx_df2_kernels.cu)
+set_source_files_properties(${_ncx_df2_kernels} PROPERTIES LANGUAGE HIP)
+add_library(ncx_df2_kernels STATIC ${_ncx_df2_kernels})
+target_include_directories(ncx_df2_kernels BEFORE PUBLIC "${_hc}")
+target_include_directories(ncx_df2_kernels PRIVATE ${_nc_dir}/ncx ${_engine_root}/include ${_engine_root})
+target_compile_definitions(ncx_df2_kernels PUBLIC STRATA_USE_HIP=1 STRATA_WMMA_GFX11=1 NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+target_compile_options(ncx_df2_kernels PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:-include> $<$<COMPILE_LANGUAGE:HIP>:${_hc_force}>
+  $<$<COMPILE_LANGUAGE:HIP>:-w> $<$<COMPILE_LANGUAGE:HIP>:-O3>
+  $<$<COMPILE_LANGUAGE:HIP>:-freciprocal-math> $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=fast>
+  $<$<COMPILE_LANGUAGE:HIP>:-fno-math-errno> $<$<COMPILE_LANGUAGE:HIP>:-fgpu-flush-denormals-to-zero>)
+target_link_libraries(ncx_df2_kernels PUBLIC hip::host)
 set(_ncx_vis ${_nc_dir}/ncx/ncx_vision.cu)
 set_source_files_properties(${_ncx_vis} PROPERTIES LANGUAGE HIP)
 add_executable(ncx ${_ncx_cu} ${_ncx_vis} ${_nc_dir}/ncx/ncx_pack.cpp ${_nc_dir}/ncx/ncx_sm120_stub.cpp ${_nc_dir}/ncx/ncx_vision_cpu.cpp ${_nc_dir}/ncx/ncx_vision_img.cpp)
 target_include_directories(ncx PRIVATE ${_engine_root}/third_party/stb)
 target_include_directories(ncx PRIVATE ${_nc_dir}/ncx)
-target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
+target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd ncx_df2_kernels)
+add_executable(ncx_df2_host_test ${_nc_dir}/ncx/ncx_df2_host_test.cpp)
+target_include_directories(ncx_df2_host_test PRIVATE ${_nc_dir}/ncx)
+if(STRATA_BUILD_TESTS)
+  enable_testing()
+  add_test(NAME ncx_df2_host COMMAND ncx_df2_host_test)
+endif()
 if(WIN32)
   target_link_libraries(ncx PRIVATE ws2_32)
 endif()

@@ -22,6 +22,9 @@
 #include "ncx_ram_policy.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
+#include "ncx_df2.hpp"
+#include "ncx_df2_host.hpp"
+#include "ncx_df2_kernels.hpp"
 #include "ncx_kvarena.hpp"
 #include "ncx_kv_stream.hpp"
 #include "ncx_pack.hpp"
@@ -60,6 +63,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <map>
 #include <functional>
 #include <future>
@@ -712,6 +716,8 @@ struct Engine {
 #else
         if (prefill_lt) (void)cublasLtDestroy(prefill_lt);
 #endif
+        if (df2_tap_buf) { (void)cudaFree(df2_tap_buf); df2_tap_buf = nullptr; df2_tap_bytes = 0; }
+        if (df2) { delete df2; df2 = nullptr; }
         if (arch_ready) (void)cudaDeviceSynchronize();
         // Issue #11745: explicitly unregister pinned host vectors and release pinned host allocations before destruction.
         if (h_lat_registered && !h_lat.empty()) {
@@ -780,6 +786,9 @@ struct Engine {
 #endif
     QLin lm_head_lo;  // zero-copy view of rows [0, VOCAB/2) for #12512 NCX_PEER_HEAD_SPLIT
     int peer_head_check_rem = 0;
+    ncx::df2::LinearDrafter* df2 = nullptr;
+    std::string df2_path;
+    double df2_gib_plan = 0;
     bf16 *final_norm = nullptr, *ones768 = nullptr;
     std::vector<uint8_t> emb_host;
     const ncx::Tensor* embed_t = nullptr;  // embedding rows are decoded on demand (host gather -> GPU decode)
@@ -2924,7 +2933,7 @@ struct Engine {
         p.state = state / GIB;
         p.scratch = sc / GIB;
         p.budget = budget;
-        const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan + mtp_gib_plan;
+        const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan + mtp_gib_plan + df2_gib_plan;
         const double avail = budget - fixed - acfg.reserve_gib;
         if (e_total / GIB + 0.0625 <= avail) { p.full = true; p.experts = e_total / GIB; }
         else {
@@ -2942,6 +2951,11 @@ struct Engine {
     bool record_hist = false;
     std::function<void(int, int)> tap_cb;  // debug (ncx ident): called after each layer of an eager forward with (layer index, rows)
     bool overlap_in_graphs = false;  // the mixer on a 2nd stream inside the captured graphs of FULL mode: follows acfg.shortcut_overlap (sp-trunk: md5-identical to the 1-stream graphs); NCX_OVERLAP_GRAPH=0/1 overrides
+    float* df2_tap_buf = nullptr;
+    size_t df2_tap_bytes = 0;
+    bool df2_enabled = false, df2_capture = false, df2_ingest_forward = true;
+    int df2_capture_rows = 0;
+    std::vector<int> df2_tap_slots;
     bool cpu_experts_on = true;  // false = pool misses are fetched and computed on the GPU only
     bool spec_allow_cpu_experts() const {
         if (const char* v = std::getenv("NCX_SPEC_CPU")) return std::atoi(v) != 0;
@@ -3186,6 +3200,19 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         if (!pack.read_sec1(err)) { std::fprintf(stderr, "%s\n", err.c_str()); return false; }
         std::fprintf(stderr, "[ncx] Section 1 (%.2f GiB) read sequentially in %.1fs\n", pack.sec_len[1] / 1073741824.0, now_s() - ts);
     }
+    // Keep the planning row count identical to the allocation in ncx_df2_init().
+    // Tmax can change during the architecture/tight-VRAM steps below, so refresh
+    // the estimate whenever one of those steps selects a new value.
+    auto refresh_df2_plan = [&]() -> bool {
+        if (df2_path.empty()) return true;
+        const ncx::Tensor* et = pack.find("tok_embeddings.weight");
+        const uint64_t bytes = ncx::df2::LinearDrafter::estimate_bytes(
+            df2_path, et ? et->bytes : 0, std::max({8, Tmax, Tcap}), err);
+        if (!bytes) { std::fprintf(stderr, "df2 plan: %s\n", err.c_str()); return false; }
+        df2_gib_plan = (double)bytes / 1073741824.0;
+        return true;
+    };
+    if (!refresh_df2_plan()) return false;
 #if defined(STRATA_USE_HIP)
     // The pool path synchronizes the stream once per MoE layer (router ids to the host): spin-wait instead of the default blocking wait
     // (the wake-up latency of a blocking wait is paid 28 times per decoded token). NCX_SPIN=0 keeps the default.
@@ -3226,12 +3253,14 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         if (arch.cls == ncx::ArchClass::RDNA4 && !tmax_explicit && !std::getenv("NCX_TMAX") && Tmax < 4096 && p.full) {
             const int saved_tmax = Tmax;
             Tmax = 4096;
+            if (!refresh_df2_plan()) return false;
             Plan p4 = plan(plan_base_gib, vram_cap_gib);
             if (p4.full && p4.total + 0.5 <= p4.budget) {
                 p = p4;
                 std::fprintf(stderr, "[ncx] RDNA4 full-VRAM fit: raised prefill chunk Tmax %d -> %d (%.2f / %.2f GiB)\n", saved_tmax, Tmax, p.total, p.budget);
             } else {
                 Tmax = saved_tmax;
+                if (!refresh_df2_plan()) return false;
             }
         }
 #endif
@@ -3249,6 +3278,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             if (plan_tight(p) && Tmax > 512) {
                 std::fprintf(stderr, "[ncx] context %dK: clamping prefill chunk Tmax %d -> 512 to preserve expert pool headroom\n", max_ctx / 1024, Tmax);
                 Tmax = 512;
+                if (!refresh_df2_plan()) return false;
                 p = plan(plan_base_gib, vram_cap_gib);
             }
             if (plan_tight(p) && !kv_pinned && kv_type == NcKvType::Q8_0) {
@@ -3259,6 +3289,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             if (plan_tight(p) && Tmax > 256) {
                 std::fprintf(stderr, "[ncx] context %dK: clamping prefill chunk Tmax %d -> 256 to preserve expert pool headroom\n", max_ctx / 1024, Tmax);
                 Tmax = 256;
+                if (!refresh_df2_plan()) return false;
                 p = plan(plan_base_gib, vram_cap_gib);
             }
         }
@@ -3322,6 +3353,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                              sm120_prefill_on ? "ON" : "off");
             }
         }
+        // The final Tmax/Tcap selection is now known.  Recompute once more so
+        // the plan and the later tap allocation use exactly the same rows.
+        if (!refresh_df2_plan()) return false;
+        p = plan(plan_base_gib, vram_cap_gib);
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f (kv_max %.2f%s) + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
                      p.state, p.kv_max, p.elastic_kv ? " elastic" : "", p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
@@ -4129,12 +4164,17 @@ void Engine::setup_experts() {
 #endif
     const double vision_res = vision_loaded_gpu ? 0.0 : vision_gib_plan;
     const size_t post_alloc_reserve = (size_t)((vision_res + mtp_gib_plan) * 1073741824.0) + history_reserve;
+    // DFlash2 is bound after expert setup in this engine.  Reserve its planned
+    // footprint now; otherwise setup_experts() can spend the memory that the
+    // later drafter and tap-buffer allocations need.  If a future caller binds
+    // earlier, the live object already accounts for those bytes.
+    const size_t df2_reserve = df2 ? 0 : (size_t)(df2_gib_plan * 1073741824.0);
     size_t reserve = (size_t)(base_reserve_gib * 1073741824.0) + post_alloc_reserve;
     // Issues #10420, #10435, #10660, #11641: when --vram-gib was explicitly supplied, budget_total already reflects the user's
     // --vram-reserve-mib; unified VMM PoolArena <-> KvArena handles KV growth dynamically without static ekv_hold subtraction.
-    const size_t budget_reserve = (vram_cap_gib > 0) ? post_alloc_reserve : reserve;
+    const size_t budget_reserve = ((vram_cap_gib > 0) ? post_alloc_reserve : reserve) + df2_reserve;
     const size_t avail_budget = budget_total > used_now + budget_reserve ? budget_total - used_now - budget_reserve : 0;
-    const size_t avail_free = fb > reserve ? fb - reserve : 0;
+    const size_t avail_free = fb > reserve + df2_reserve ? fb - reserve - df2_reserve : 0;
     const size_t avail = std::min(avail_budget, avail_free);
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
@@ -8713,6 +8753,8 @@ void Engine::clear_slot(int slot) {
     }
 }
 
+#include "ncx_df2.inc"
+
 void Engine::reset() {
     if (pp_on) pp_end();
     pos = 0;
@@ -8729,6 +8771,7 @@ void Engine::reset() {
     if (st3) CK(cudaStreamSynchronize(st3));
     if (nxt) nxt_w->run([this] { nxt->reset(); });
     if (tp_peer) { tp_drain(); tp_w->run([this] { tp_peer->reset(); }); }
+    if (df2) df2->reset();
     if (kv_stream_on) {
         release_tmp_kv_mirror();
         size_t freed_host = 0, pinned_now = 0;
@@ -9394,6 +9437,7 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
 }
 
 void Engine::forward(const int* ids, int T) {
+    const int df2_pos0 = pos;
     if (pp_on && (T <= 8 || record_hist)) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
     if ((T <= 8 || record_hist) && (d_tmp_kv_k || d_tmp_kv_ik)) {
         CK(cudaStreamSynchronize(st));
@@ -9430,7 +9474,7 @@ void Engine::forward(const int* ids, int T) {
     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
     static const int wstep_env = std::getenv("NCX_WIDE_STEP") ? std::atoi(std::getenv("NCX_WIDE_STEP")) : -1;
     const bool wstep_on = (wstep_env >= 0) ? (wstep_env != 0) : !pack.is_gguf;
-    const bool use_wstep = !tp_on() && wstep_on && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on;
+    const bool use_wstep = !tp_on() && wstep_on && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on && !df2_capture;
     struct PendingWrite {
         const bf16* u0 = nullptr;
         const bf16* u1 = nullptr;
@@ -9464,6 +9508,7 @@ void Engine::forward(const int* ids, int T) {
         if ((dbgp & 4) && l.mixer == 1) return;
         const bool fpq = (!normed_ready && hip_xq != nullptr && hip_xsc != nullptr);
         if (!normed_ready) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr, fpq ? hip_xq : nullptr, fpq ? hip_xsc : nullptr);
+        ncx_df2_capture_mixer(*this, l, T);
         bool wo_pq = false;
         if (l.mixer == 1) run_gdp(l, T, true, fpq, hip_xq ? &wo_pq : nullptr);
         else run_dsa(l.dsa, pos, T, true, fpq);
@@ -9525,8 +9570,8 @@ void Engine::forward(const int* ids, int T) {
             }
         }
     };
-    const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
-    const bool sm120_overlap_ok = sm120_overlap_on && T == 1 && !tier.full && !direct_pin_ok && !pp_on && !peer &&
+    const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb && !df2_capture;
+    const bool sm120_overlap_ok = sm120_overlap_on && T == 1 && !tier.full && !direct_pin_ok && !pp_on && !peer && !df2_capture &&
                                   taps_dir.empty() && !sub_cb && ncx::sm120::overlap_healthy();
     if (sm120_overlap_ok) {
         bool need_refresh = sm120_overlap_dirty;
@@ -9540,15 +9585,15 @@ void Engine::forward(const int* ids, int T) {
         ffn_in_ready = false;
         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
-        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok && !sm120_overlap_ok) || overlap_in_graphs);
-        const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && !sm120_overlap_ok && pool_overlap && !ov && (T <= 8 || (!record_hist && pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
+        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && !df2_capture && ((!tier.full && !direct_pin_ok && !sm120_overlap_ok) || overlap_in_graphs);
+        const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && !sm120_overlap_ok && pool_overlap && !ov && (T <= 8 || (!record_hist && pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer && !df2_capture;
         const bool near_res_p16 = !tier.full && !direct_pin_ok && !sm120_overlap_ok && tier.nhot_active > 0 && !pack.experts.empty() &&
                                   ((double)tier.nhot_active / (double)pack.experts.size() >= 0.98);
         const bool spec_active = spec_env_set ? spec_on : near_res_p16;
         const bool spec_tail = spec_active && ov && !tier.full && !direct_pin_ok && !sm120_overlap_ok && early_on && d_tab_all && taps_dir.empty();
         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
         // sp-trunk: L2 warm-up of the next layer's weights on a side stream (decode only), joined at the end of this layer
-        const bool pfw = use_pf && T == 1 && !prof && !sub_cb && !peer;
+        const bool pfw = use_pf && T == 1 && !prof && !sub_cb && !peer && !df2_capture;
         if (pfw) {
             CK(cudaEventRecord(ev_pf, st));
             CK(cudaStreamWaitEvent(stp, ev_pf, 0));
@@ -9948,7 +9993,7 @@ void Engine::forward(const int* ids, int T) {
     };
     // T <= graph_max_t decode (and E9 wide verify checkpoints T = 16, 24, 32) in FULL, direct-mapped pinned RAM, or Task 15 OverlappedMoe mode:
     // position-independent runs of layers (everything except DSA layers, whose kernels take KV position) are captured once as graphs and replayed.
-    const bool graphs = use_graph && acfg.graphs && (T <= acfg.graph_max_t || (record_hist && (T == 16 || T == 24 || T == 32))) && (tier.full || direct_pin_ok || sm120_overlap_ok) && (!peer || peer->use_direct(T)) && (!tp_on() || (tier.full && T <= 32)) && taps_dir.empty() && !prof;
+    const bool graphs = use_graph && acfg.graphs && (T <= acfg.graph_max_t || (record_hist && (T == 16 || T == 24 || T == 32))) && (tier.full || direct_pin_ok || sm120_overlap_ok) && (!peer || peer->use_direct(T)) && (!tp_on() || (tier.full && T <= 32)) && taps_dir.empty() && !prof && !df2_capture;
     auto layer_graph_ok = [&](const Layer& ly) -> bool {
         if (ly.mixer == 2) return false;
         if (tier.full || direct_pin_ok) return true;
@@ -10117,6 +10162,7 @@ void Engine::forward(const int* ids, int T) {
         }
     }
 #endif
+    ncx_df2_capture_forward(*this, T, df2_pos0);
     if (tl_on && T == 1 && !tl_ev.empty()) {
         CK(cudaStreamSynchronize(st));
         CK(cudaStreamSynchronize(st2));
@@ -10613,7 +10659,7 @@ static int ncx_main_impl(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
-    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
+    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, df2_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
     bool info_kv = false;
     bool vision_gpu = false;
     bool kv_arg_set = false;
@@ -10663,6 +10709,7 @@ static int ncx_main_impl(int argc, char** argv) {
         else if (a == "--out") out = nx();
         else if (a == "--teacher-dir") teacher_dir = nx();
         else if (a == "--dmtp5") dmtp_path = nx();
+        else if (a == "--dflash2") df2_path = nx();
         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
@@ -10730,6 +10777,10 @@ static int ncx_main_impl(int argc, char** argv) {
 #endif
         if (no) { std::fprintf(stderr, "--layer-split does not support %s\n", no); return 2; }
     }
+    if (!df2_path.empty() && cmd != "plan" && cmd != "serve" && cmd != "spec2") {
+        std::fprintf(stderr, "[ncx] --dflash2 is supported only with plan, serve, or spec2 (not %s)\n", cmd.c_str());
+        return 1;
+    }
     if (!gpu_ids_arg.empty() || gpus_arg > 0) {
         std::vector<int> req_ids = gpu_ids_arg.empty() ? std::vector<int>{} : parse_ids(gpu_ids_arg);
         const int req_n = std::max(gpus_arg, (int)req_ids.size());
@@ -10794,6 +10845,10 @@ static int ncx_main_impl(int argc, char** argv) {
         cudaGetDeviceCount(&nd);
         peer_dev_arg = nd >= 2 ? 1 : -1;
     }
+    if (!df2_path.empty() && (slots > 1 || use_tp2 || split_k > 0 || peer_dev_arg >= 0 || peer_pool_arg || tp_arg == 2 || gpus_arg == 2)) {
+        std::fprintf(stderr, "[ncx] --dflash2 requires a single-GPU target; peer, TP2, layer-split, and parallel request slots are unsupported\n");
+        return 2;
+    }
     if (tmax <= 0) {
         ncx::ArchInfo ai0;
         tmax = 512;
@@ -10832,6 +10887,11 @@ static int ncx_main_impl(int argc, char** argv) {
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
+    const bool df2_requested_mode = !df2_path.empty() && (cmd == "plan" || cmd == "serve" || cmd == "spec2");
+    if (!df2_path.empty() && spec_arg == 0) {
+        std::fprintf(stderr, "[ncx] --dflash2 requires speculative decoding; --spec 0 is incompatible\n");
+        return 1;
+    }
     if (cmd == "plan") {
         Engine pe;
         std::string err;
@@ -10841,9 +10901,17 @@ static int ncx_main_impl(int argc, char** argv) {
         pe.kv_grow_arg = kv_grow_cli;
         if (kv_arg_set) pe.kv_type = kv_arg;
         pe.Tmax = tmax;
+        if (!df2_path.empty()) {
+            pe.df2_path = df2_path;
+            const ncx::Tensor* et = pe.pack.find("tok_embeddings.weight");
+            const uint64_t bytes = ncx::df2::LinearDrafter::estimate_bytes(df2_path, et ? et->bytes : 0,
+                                                                           std::max(8, tmax), err);
+            if (!bytes) { std::fprintf(stderr, "df2 plan: %s\n", err.c_str()); return 1; }
+            pe.df2_gib_plan = (double)bytes / 1073741824.0;
+        }
         pe.want_golden = (taps == "golden");
-        pe.want_hist = spec_arg > 0 || !dmtp_path.empty();  // DMTP loads history even with --spec 0; a plain dry-run stays unchanged
-        if (!dmtp_path.empty()) {
+        pe.want_hist = spec_arg > 0 || !dmtp_path.empty() || df2_requested_mode;  // DMTP/DF2 verify needs history; a plain dry-run stays unchanged
+        if (!dmtp_path.empty() && !df2_requested_mode) {
             const double p_bud = vram_cap > 0 ? std::min(plan_total > 0 ? plan_total : 94.97, vram_cap) : (plan_total > 0 ? plan_total : 94.97);
             pe.mtp_gib_plan = mtp_plan_gib(p_bud, dmtp_path);  // excludes GDP rollback history (counted in want_hist)
         }
@@ -10891,7 +10959,7 @@ static int ncx_main_impl(int argc, char** argv) {
         std::fprintf(stderr, "image needs --vision, --image, --ids-file\n");
         return 1;
     }
-    e.want_hist = (cmd == "serve" && spec_arg != 0) || cmd == "spec2" || !dmtp_path.empty();  // load_dmtp allocates history even with --spec 0
+    e.want_hist = (cmd == "serve" && spec_arg != 0) || cmd == "spec2" || !dmtp_path.empty() || df2_requested_mode;  // load_dmtp allocates history even with --spec 0
     NcxVision vision_enc;
     double vision_load_s = 0;
     {
@@ -10929,7 +10997,7 @@ static int ncx_main_impl(int argc, char** argv) {
             }
         }
     }
-    if (!dmtp_path.empty()) {
+    if (!dmtp_path.empty() && !df2_requested_mode) {
         size_t fb_m = 0, tb_m = 0;
         ncx_mem_info(&fb_m, &tb_m);
         const double m_bud = (vram_cap > 0 ? std::min(vram_cap, tb_m / 1073741824.0) : tb_m / 1073741824.0);
@@ -10945,6 +11013,7 @@ static int ncx_main_impl(int argc, char** argv) {
             if (sz <= ctx && sz + gen_need > ctx_need) ctx_need = sz + gen_need;
         ctx = ctx_need;
     }
+    e.df2_path = df2_path;
     e.tmax_explicit = tmax_arg_set;
     if (split_k > 0) e.stage_le = split_k;
 #if !defined(STRATA_USE_HIP)
@@ -11070,10 +11139,19 @@ static int ncx_main_impl(int argc, char** argv) {
         e.nxt = n;
         if (conv_cache_mib_arg < 0) conv_cache_mib_arg = 0;  // --layer-split does not support conversation cache
     }
-    if (!use_tp2 && !dmtp_path.empty() && !e.load_dmtp(dmtp_path)) {
+    if (!use_tp2 && !df2_requested_mode && !dmtp_path.empty() && !e.load_dmtp(dmtp_path)) {
         std::fprintf(stderr, "[ncx] WARNING: drafter failed to load (%s); continuing without speculative drafting\n", dmtp_path.c_str());
         e.mtp.loaded = false;
         e.mtp.pack.close();
+    } else if (!dmtp_path.empty() && df2_requested_mode) {
+        std::fprintf(stderr, "[ncx] DFlash2 active; skipping the unused DMTP5 drafter\n");
+    }
+    if (!df2_path.empty() && (cmd == "serve" || cmd == "spec2")) {
+        std::string df2_err;
+        if (!ncx_df2_init(e, df2_path, df2_err)) {
+            std::fprintf(stderr, "[ncx] DFlash2 initialization failed: %s\n", df2_err.c_str());
+            return 1;
+        }
     }
     if (!vision_pack.empty() && vision_enc.is_ondemand_gpu() && (cmd == "serve" || cmd == "image")) {
         size_t fb_v = 0, tb_v = 0;
@@ -11123,7 +11201,8 @@ static int ncx_main_impl(int argc, char** argv) {
             if (tot_p > 0.0) covered_hit = res_p / tot_p;
             if (loc_tot_p > 0.0) local_covered_hit = loc_res_p / loc_tot_p;
         }
-        g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered_hit >= 0.40 ? 1 : 0) : ((covered_hit >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
+        if (e.df2_enabled) g_serve_spec = 1;
+        else g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered_hit >= 0.40 ? 1 : 0) : ((covered_hit >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
         if (g_serve_spec) gdp_hist_setup(e);
         if (g_serve_spec && e.nxt) e.nxt_w->run([&] { gdp_hist_setup(*e.nxt); });
         if (g_serve_spec && e.tp_peer) e.tp_w->run([&] { gdp_hist_setup(*e.tp_peer); });

@@ -239,7 +239,7 @@ struct Spec2 {
     int since_mtp = 0;
     struct Stats {
         uint64_t cycles = 0, emitted = 0;
-        uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
+        uint64_t used[4] = {0, 0, 0, 0}, drafted[4] = {0, 0, 0, 0}, accepted[4] = {0, 0, 0, 0};
         uint64_t plain = 0, look_try = 0, look_found = 0, look_minlen = 0, look_Lsum = 0;
         uint64_t wide_cycles = 0;
         int wide_max_t_used = 0;
@@ -579,7 +579,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const int EOS = 2;
     emitted.clear();
     stop = false;
-    const bool have_mtp = m.loaded && S.cfg.use_mtp;
+    const bool df2_mode = e.df2 && e.df2_enabled;
+    const bool have_mtp = m.loaded && S.cfg.use_mtp && !df2_mode;
     const double c1 = S.cn[1] ? S.cw[1] : 7.5;
     const double plain_rate = 1.0 / c1;
     ++S.st.cycles;
@@ -588,8 +589,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     Spec2::Cand c_pred, c_look;
     const bool calibrating = S.cn[1] < 4 && S.st.cycles <= 8;  // the first cycles run plain: they measure the cost of a step
     const bool can_draft = !calibrating && budget > 1 && S.cfg.max_t > 1;
-    if (can_draft) c_pred = S.cand_pred(plain_rate);
-    if (can_draft && c_pred.src < 0) c_look = S.cand_look(plain_rate);
+    if (!df2_mode && can_draft) c_pred = S.cand_pred(plain_rate);
+    if (!df2_mode && can_draft && c_pred.src < 0) c_look = S.cand_look(plain_rate);
     std::vector<int> chain;
     int src = -1, bin = 0;
     S.last_mtp_len = 0;
@@ -599,7 +600,27 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const bool look_strong = (c_look.src >= 0) &&
                              (!have_mtp || (c_look.match_len >= 6 && (int)c_look.toks.size() >= 3 && c_look.rate >= plain_rate * 1.45)
                                         || (c_look.match_len >= 8 && (int)c_look.toks.size() >= 4));
-    if (c_pred.src >= 0) {
+    if (df2_mode && can_draft) {
+        const int max_k = std::min({7, budget - 1, S.cfg.max_t - 1});
+        int32_t drafts[7] = {};
+        float probs[7] = {0, 0, 0, 0, 0, 0, 0};
+        std::string err;
+        if (max_k > 0 && !e.df2->draft_block_only(e.pos, y_cur, drafts, probs, err)) {
+            std::fprintf(stderr, "ncx df2: draft failed: %s\n", err.c_str());
+            std::exit(2);
+        } else if (max_k > 0) {
+            for (int i = 0; i < max_k; ++i) {
+                if (drafts[i] < 0 || drafts[i] >= VOCAB || !std::isfinite(probs[i]) || probs[i] <= 0) break;
+                chain.push_back(drafts[i]);
+                if (drafts[i] == EOS) break;
+            }
+            if (chain.empty()) {
+                std::fprintf(stderr, "ncx df2: draft produced no valid candidates\n");
+                std::exit(2);
+            }
+            src = 3;
+        }
+    } else if (c_pred.src >= 0) {
         chain = c_pred.toks;
         src = c_pred.src;
         bin = c_pred.bin;
@@ -715,9 +736,12 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             e.logits_argmax(0, 1, am);
         }
     } else {
+        const bool saved_df2_ingest = e.df2_ingest_forward;
+        e.df2_ingest_forward = false;
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
+        e.df2_ingest_forward = saved_df2_ingest;
         if (sampler) {
             const int lchunk = std::max(1, std::min(e.logit_rows, 8));
             bool matched = true;
@@ -747,11 +771,19 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
         }
     }
-    if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
-    if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, e.gdp_heads(), -1e30f, e.st);
-    if (K > 0 && e.nxt) e.split_commit(n_acc + 1, pos0 + n_acc + 1);
-    if (K > 0 && e.tp_peer) e.tp_commit(n_acc + 1, pos0 + n_acc + 1);
-    e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
+    n_acc = ncx::df2::host::clamp_accepted_drafts(n_acc, K, budget);
+    const int commit_rows = ncx::df2::host::committed_rows(n_acc);  // y_cur + accepted drafts; never the bonus
+    if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, commit_rows, e.gdp_heads(), -1e30f, e.st);
+    if (K > 0 && e.nxt) e.split_commit(commit_rows, pos0 + commit_rows);
+    if (K > 0 && e.tp_peer) e.tp_commit(commit_rows, pos0 + commit_rows);
+    e.pos = pos0 + commit_rows;  // roll back rejected rows and the unfed bonus
+    if (K > 0 && df2_mode) {
+        std::string df2_err;
+        if (!ncx_df2_ingest_forward(e, pos0, commit_rows, df2_err)) {
+            std::fprintf(stderr, "ncx df2: committed-row ingestion failed: %s\n", df2_err.c_str());
+            std::exit(2);
+        }
+    }
     const double ms = 1e3 * (now_s() - tv0);
     S.st.t_verify += now_s() - tv0;
     S.measured(K + 1, ms);
@@ -776,7 +808,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         auto upd = [&](Spec2::Bin& b) { b.acc = 0.98 * b.acc + n_acc; b.dr = 0.98 * b.dr + std::min(K, n_acc + 1); };
         if (src == 0) upd(S.pb[bin]);
         else if (src == 1) upd(S.lb[bin]);
-        else {
+        else if (src == 2) {
             for (int k = 0; k < S.last_mtp_len; ++k) {
                 if (k > n_acc) break;
                 Spec2::Bin& b = S.mp[k == 0 ? 0 : 1][S.last_b[k]];
@@ -787,6 +819,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             const double cyc_ms = ms + S.mtp_draft_ms;
             const double ratio = ((double)emitted.size() / cyc_ms) / plain_rate;
             S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
+        } else if (src == 3) {
+            // DFlash2 uses the source counters above, not the MTP calibration bins.
         }
     }
     // the next position: history, cursors, SuffixDrafter + MTP dynamic context arena + catch-up

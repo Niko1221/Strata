@@ -894,6 +894,8 @@ static std::string ncx_pct_decode(const std::string& s) {
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
+    // DFlash2 has no checkpoint/parking ring log yet: always prefill the full prompt.
+    prefix_cache = prefix_cache && !e.df2_enabled;
     struct Q {
         std::mutex mu;
         std::condition_variable cv;
@@ -1289,6 +1291,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         NcxParkedConv* best_parked = nullptr;
         const NcxCkpt* best_parked_ckpt = nullptr;
         const bool has_img = !image_paths.empty();
+        if (e.df2_enabled && has_img) {
+            std::printf("ERR df2_images_unsupported\n");
+            std::fflush(stdout);
+            continue;
+        }
         e.img_active = false;
         std::vector<uint64_t> req_img_h, req_img_b;
         if (has_img) {
@@ -1435,7 +1442,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             batch.discard(0);
         }
         const double t0 = now_s();
-        bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
+        bool mtp_live = e.mtp.loaded && g_serve_spec && !e.df2_enabled && !has_new_img_tokens;  // the MTP cells are kept in step through this request
         bool have_prev = false;
         if (use_parked) {
             best_parked->used = ++park_clock;
@@ -1540,9 +1547,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
 #else
         static const bool serve_super_env = !std::getenv("NCX_SERVE_SUPER") || std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
 #endif
-        const bool allow_super_serve = serve_super_env && (pp_main_end - o) > tmax;
+        const bool allow_super_serve = serve_super_env && !e.df2_enabled && (pp_main_end - o) > tmax;
         // P07/P15: pass allow_super=true ONLY when server super-batching can actually run (never waste ~1.96 GiB of hot experts on unused buffers).
-        const int ppc = e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
+        const int ppc = e.df2_enabled ? tmax : e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
         auto publish_super_ckpt = [&](int pos_len, std::vector<uint8_t>&& blob, bool ck_mtp_ok, std::vector<uint16_t>&& ck_hprev) {
             if (!prefix_cache || pos_len < 16 || live.size() < (size_t)pos_len) return;
             std::vector<NcxImgSig> c_imgs;
@@ -1704,6 +1711,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
             e.pipe_next = e.nxt && o + T < n;
+            ncx_df2_prefill_chunk(e, n - o, T);
             e.forward(ids.data() + o, T);
             if (mtp_live && e.fin_rows) {  // pipelined layer split: the drafter reads the previous chunk now, its final rows came back with this hand-off
                 mtp_prefill_chunk(e, ids.data(), o - e.fin_rows, e.fin_rows, n, have_prev, e.d_fin);
@@ -1727,6 +1735,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         e.pipe_next = false;
         e.split_drain();  // stopped: the next stage finishes its chunk first
         e.fin_under_way = 0;
+        ncx_df2_prefill_done(e);
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();
@@ -1883,7 +1892,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
             mtp_drafted = S.st.drafted[2]; mtp_accepted = S.st.accepted[2];
             mtp_used = S.st.used[2];
-            mtp_cycles = S.st.plain + S.st.used[0] + S.st.used[1] + S.st.used[2];
+            mtp_cycles = S.st.plain + S.st.used[0] + S.st.used[1] + S.st.used[2] + S.st.used[3];
             mtp_emitted = S.st.emitted;
             wide_cycles = S.st.wide_cycles;
             wide_max_t_used = S.st.wide_max_t_used;
