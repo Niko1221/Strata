@@ -306,5 +306,7 @@
   "chatRecovery14": "Strata ne peut pas écrire dans le dossier des discussions. Vérifiez les autorisations et copiez vos discussions non enregistrées.",
   "chatRecovery15": "Les dernières modifications sont uniquement dans cette fenêtre. Copiez vos discussions non enregistrées pendant que Strata réessaie.",
   "guic14b": "Cette compétence a été modifiée dans une autre fenêtre. Copiez votre texte, fermez ceci et rouvrez la compétence pour voir la version la plus récente.",
-  "tskStopped1": "Encore en cours à la fin de la tâche, donc arrêté : {0}"
+  "tskStopped1": "Encore en cours à la fin de la tâche, donc arrêté : {0}",
+  "guic124": "Citations en ligne",
+  "guic125": "Chaque appui sur Citation écrit un passage sur sa propre ligne dans la zone de message, et vous répondez juste après la flèche. Chaque passage se trouve au-dessus de sa propre réponse. Le message part exactement tel que vous l’avez écrit. Désactivé, la carte de citation reste au-dessus de la zone."
 }

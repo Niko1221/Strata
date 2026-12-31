@@ -306,5 +306,7 @@
   "chatRecovery14": "O Strata não pode gravar na pasta de conversas. Verifique as permissões e copie as conversas não salvas.",
   "chatRecovery15": "As últimas alterações estão apenas nesta janela. Copie as conversas não salvas enquanto o Strata tenta novamente.",
   "guic14b": "Esta habilidade foi alterada em outra janela. Copie seu texto, feche isto e abra a habilidade de novo para ver a versão mais recente.",
-  "tskStopped1": "Ainda estava em execução no fim da tarefa e por isso foi parado: {0}"
+  "tskStopped1": "Ainda estava em execução no fim da tarefa e por isso foi parado: {0}",
+  "guic124": "Citações em linha",
+  "guic125": "Cada toque em Citar escreve uma passagem em sua própria linha dentro da caixa de mensagem, e você responde logo depois da seta. Cada passagem fica acima da sua própria resposta. A mensagem sai exatamente como você digitou. Desligado mantém o cartão de citação acima da caixa."
 }

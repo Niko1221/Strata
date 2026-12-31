@@ -306,5 +306,7 @@
   "chatRecovery14": "Strata kann nicht in den Chatordner schreiben. Prüfen Sie die Berechtigungen und kopieren Sie Ihre ungespeicherten Chats.",
   "chatRecovery15": "Die letzten Änderungen sind nur in diesem Fenster verfügbar. Kopieren Sie Ihre ungespeicherten Chats, während Strata es erneut versucht.",
   "guic14b": "Dieser Skill wurde in einem anderen Fenster geändert. Kopieren Sie Ihren Text, schließen Sie dies und öffnen Sie den Skill erneut, um die neueste Fassung zu sehen.",
-  "tskStopped1": "Lief am Ende der Aufgabe noch und wurde deshalb gestoppt: {0}"
+  "tskStopped1": "Lief am Ende der Aufgabe noch und wurde deshalb gestoppt: {0}",
+  "guic124": "Inline-Zitate",
+  "guic125": "Jeder Druck auf „Zitieren“ schreibt eine Stelle als eigene Zeile direkt in das Nachrichtenfeld, und du antwortest direkt nach dem Pfeil. Jede Stelle steht über ihrer eigenen Antwort. Gesendet wird genau das, was du geschrieben hast. Aus lässt die Karte über dem Feld."
 }
