@@ -592,6 +592,11 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         const bool slots = (plan.parallel > 1);
         constexpr int kCandidates[5] = {4096, 2048, 1024, 512, 256};
         int wddm_chunk_cap = 4096;
+        if (plan.arch == GlimmerArchClass::BwSmall) {
+            // Measured on RTX 5060 Ti 16 GB (36 SMs, smaller L2 than BwBig 170+ SMs):
+            // chunk=2048 beats chunk=4096 by +4.7-5.7% at 4K/8K prefill while saving 736 MiB scratch VRAM!
+            wddm_chunk_cap = 2048;
+        }
         if (req.is_windows && glimmer_arch_is_hip(plan.arch)) {
             wddm_chunk_cap = (plan.arch == GlimmerArchClass::Rdna4) ? 1024
                            : (plan.arch == GlimmerArchClass::Rdna2) ? 256

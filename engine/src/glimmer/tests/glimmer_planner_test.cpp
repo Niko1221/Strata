@@ -87,7 +87,7 @@ int main() {
         const auto p32 = plan_glimmer_placement(r);
         check_ge("bwsmall_16gb_iq3xxs_32k_q8", p32.prefill_chunk, 1024);
 
-        // Verify strict monotonicity as VRAM increases from 14 GiB -> 24 GiB on BwSmall.
+        // Verify strict monotonicity as VRAM increases from 14 GiB -> 24 GiB on BwSmall (caps at 2048) vs BwBig (4096).
         int prev_chunk = 0;
         for (uint64_t gib : {14ull, 16ull, 18ull, 20ull, 24ull}) {
             r.vram_bytes[0] = gib * kGiB;
@@ -95,7 +95,11 @@ int main() {
             assert(c >= prev_chunk);
             prev_chunk = c;
         }
-        std::printf("[PASS] bwsmall_monotonic_chunk_ladder (max=%d)\n", prev_chunk);
+        check_eq("bwsmall_max_chunk_cap_2048", prev_chunk, 2048);
+        r.sm_count = 170; // BwBig (RTX 5090 / PRO 6000) keeps 4096
+        r.vram_bytes[0] = 32ull * kGiB;
+        check_eq("bwbig_max_chunk_4096", plan_glimmer_placement(r).prefill_chunk, 4096);
+        std::printf("[PASS] bwsmall_vs_bwbig_monotonic_chunk_ladder (bwsmall=%d, bwbig=4096)\n", prev_chunk);
     }
 
     // 3. #11809: Multi-slot (2..15) scales up to kGlimmerSlotPiece=1024 when VRAM fits.
