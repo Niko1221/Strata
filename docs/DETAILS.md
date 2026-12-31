@@ -88,9 +88,15 @@ changes the order only with `--reorder` (your trace's pairs first, then the base
 
 ## Which model?
 
-[MODELS.md](MODELS.md) is the page for choosing a model: sizes, memory, providers and what fits. The families are
-Qwen3.8-Flash-Next (with its Coder, Swift, Gyro, Unsloth and NVFP4 variants) and Qwen3.6-35B-A3B
-([QWEN36.md](QWEN36.md)). The ISTA-DASLab Qwen3.8-Flash-Next packs are:
+[MODELS.md](MODELS.md) is the page for choosing a model: sizes, memory, providers and what fits. The primary shipped
+families are **Qwen4-35B-A3B** ([QWEN4_35B.md](QWEN4_35B.md), `STRATA_Q4_LITE`-fenced with bit-exact Blackwell
+`STRATA_SM120_FILL` `34_wide_steps` default-ON), **Mistral 5 NemoChonk Nano** ([NEMOCHONK.md](NEMOCHONK.md)),
+**Qwen3.8-Flash-Next** (carried `strata-engine`, with its Coder, Swift, Gyro, Unsloth and NVFP4 variants),
+**Tencent Hy4.1-Flash**, **DeepSeek-V4.1-Flash-1214** ([DEEPSEEK41.md](DEEPSEEK41.md)), **Meta Muse-Glimmer 1.5 30B**,
+**Ling 3.2 Air**, and **Inkling-2-Mini** (plus secondary catalog entry [Qwen3.6-35B-A3B](QWEN36.md)).
+The server also supports optional `llguidance`-backed constrained JSON/tool grammar (`terminal/serve/constrain.py`),
+opt-in byte-range GGUF delta updates (`STRATA_DELTA_UPDATE=1`), and fail-closed `api_key_env` credentials.
+The ISTA-DASLab Qwen3.8-Flash-Next packs are:
 
 | Model | Download | RAM it uses | Speed | Quality |
 | --- | ---: | ---: | --- | --- |
