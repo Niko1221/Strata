@@ -327,8 +327,7 @@ html[data-motion='reduced'] .dictation-feedback, html[data-motion='reduced'] .di
 .settings-dialog .settingsindex { position: static; display: flex; flex-direction: column; align-items: stretch; align-self: start; gap: 6px; margin: 0; padding: 0; background: transparent; }
 .settings-dialog .settingsindex__item { display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 12px; text-align: left; border-radius: var(--st-r-item); }
 .settings-pane { min-height: 0; overflow: auto; scrollbar-gutter: stable; padding-right: 6px; }
-.enginechip__family { position: relative; width: 24px; height: 24px; display: grid; place-items: center; flex: none; color: var(--st-icon); }
-.enginechip .enginechip__family .enginechip__dot { position: absolute; right: -1px; bottom: -1px; width: 6px; height: 6px; box-shadow: 0 0 0 2px var(--st-surface); }
+.enginechip__family { width: 24px; height: 24px; display: grid; place-items: center; flex: none; color: var(--st-icon); }
 @media (max-width: 600px) {
   .dialog-layer:has(.settings-dialog) { padding: 16px; }
   .dialog-surface.settings-dialog { height: calc(100dvh - 32px); max-height: calc(100dvh - 32px); }
