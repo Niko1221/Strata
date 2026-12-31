@@ -4529,7 +4529,8 @@ struct GlimmerEngine::Impl {
         const int prefix_end = (reused < n_prompt - 1) ? (n_prompt - 1) : reused;
         for (int off = reused; off < prefix_end; ) {
             const bool interleave_now = (on_prefill_chunk && batch_active_count_impl() > 0);
-            const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
+            const int step_cap = interleave_now ? std::min(batch_prefill_chunk, 512) : batch_prefill_chunk;   // 1024 stops a live answer for up to 3.9 s (gfx1201)
+            const int chunk = std::min(step_cap, prefix_end - off);
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));
