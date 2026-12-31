@@ -64,6 +64,14 @@ enum class VisionDeviceMode {
     Gpu = 2
 };
 
+// More than two cards, --layer-split and request lanes are in glimmer_engine.cu only; the HIP, SYCL and Metal engines share
+// this header and glimmer_main.cpp.
+#if defined(STRATA_GLIMMER_HIP) || defined(STRATA_GLIMMER_SYCL) || defined(STRATA_GLIMMER_METAL)
+#define GLIMMER_CUDA_ENGINE 0
+#else
+#define GLIMMER_CUDA_ENGINE 1
+#endif
+
 struct GlimmerEngineOptions {
     std::string target_gguf;
     std::string draft_gguf;
@@ -89,6 +97,8 @@ struct GlimmerEngineOptions {
     float df2_tau_ramp = -1.0f;             // < 0 = env/default (0.0f), else per-depth tau ramp in [0.0, 1.0]
     int df2_adaptive = -1;                  // -1 = env/default (0), 0 = fixed width, 1 = adaptive W in {4,8,16}
     int split_layer = 0;                    // 0 = auto byte-balanced dual-GPU layer cut
+    std::vector<int> layer_counts;          // layers per card (--layer-split a,b,c...), empty = auto
+    int lanes = 1;                          // engines that will share the weights: > 1 leaves the spare memory to them
     int prefill_fp8 = -1;                   // -1 = auto (ON on SM89/120/121), 0 = force BF16/FP16, 1 = force FP8
     bool fast_exp2 = false;
     bool disable_tc16 = false;
@@ -136,13 +146,15 @@ struct EngineRuntimeInfo {
     int slot_cache_mib = 0;
     uint64_t kv_tier2_ssd_bytes = 0;
     std::string kv_spill_dir;
-    size_t vram_bytes[2] = {0, 0};
+    size_t vram_bytes[8] = {};
     size_t host_ffn_bytes = 0;
 };
 
 class GlimmerEngine {
 public:
     explicit GlimmerEngine(const GlimmerEngineOptions& options);
+    // A lane: its own KV, streams and work memory on the weights `primary` loaded.  One thread at a time per engine.
+    GlimmerEngine(const GlimmerEngineOptions& options, const GlimmerEngine& primary);
 
     // Backward-compatible constructor forwarding to GlimmerEngineOptions
     GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
