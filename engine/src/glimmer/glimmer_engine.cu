@@ -2496,14 +2496,12 @@ struct GlimmerEngine::Impl {
                                        ? opts.split_layer
                                        : ((opts.gpus == 2) ? plan.split_layer : 0);
         if (!opts.layer_counts.empty()) {
-            if (static_cast<int>(opts.layer_counts.size()) != opts.gpus) {
-                throw std::runtime_error("--layer-split needs one layer count per card");
-            }
-            for (int d = 0; d < opts.gpus; ++d) {
-                load_opts.layer_dev.insert(load_opts.layer_dev.end(),
-                                           static_cast<size_t>(std::max(0, opts.layer_counts[static_cast<size_t>(d)])), d);
-            }
+            std::vector<int> layer_dev;
+            const std::string bad = glimmer_layer_split_from_counts(opts.layer_counts, opts.gpus, layer_dev);
+            if (!bad.empty()) throw std::runtime_error(bad);
+            if (opts.gpus > 1) load_opts.layer_dev = std::move(layer_dev);   // one card: a valid split changes nothing
         } else if (opts.gpus > 2) {
+            if (!plan.placement_error.empty()) throw std::runtime_error("cannot place the layers: " + plan.placement_error);
             load_opts.layer_dev.assign(plan.layer_dev.begin(), plan.layer_dev.end());
         }
 
@@ -3416,8 +3414,7 @@ struct GlimmerEngine::Impl {
             const char* hm_env = std::getenv("STRATA_GLIMMER_KV_HEADMAJOR");
             const bool want_hm = (hm_env != nullptr && std::atoi(hm_env) != 0);
             if (want_hm && !paged_batch_active && !elastic && global_kv_mode == KvMode::Fp16 &&
-                ws[0].sm120_w2.has(sm120w2::kGqa128Fp16) &&
-                (model.num_gpus == 1 || ws[1].sm120_w2.has(sm120w2::kGqa128Fp16))) {
+                [&] { for (int d = 0; d < model.num_gpus; ++d) if (!ws[d].sm120_w2.has(sm120w2::kGqa128Fp16)) return false; return true; }()) {
                 kv_headmajor_fp16 = true;
                 std::fprintf(stderr, "[glimmer] sm120_gqa128_fp16 head-major global KV enabled (max_ctx=%d, n_kv_local=%d)\n",
                              max_ctx, local_n_kv());
@@ -3480,7 +3477,7 @@ struct GlimmerEngine::Impl {
                      "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld tp=%d(ar=%s) slot_cache_mib=%d\n",
                      rt_info.arch_class.c_str(), rt_info.global_kv_name.c_str(),
                      kv_resident_layers, n_global_layers,
-                     static_cast<double>(ws[0].host_kv_bytes + (model.num_gpus > 1 ? ws[1].host_kv_bytes : 0u)) / (1024.0 * 1024.0),
+                     [&] { size_t b = 0; for (int d = 0; d < model.num_gpus; ++d) b += ws[d].host_kv_bytes; return static_cast<double>(b); }() / (1024.0 * 1024.0),
                      kv_headmajor_fp16 ? 1 : 0,
                      static_cast<double>(rt_info.kv_tier2_ssd_bytes) / (1024.0 * 1024.0),
                      tiered_kv.ssd_spill_active() ? 1 : 0,

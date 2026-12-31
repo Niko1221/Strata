@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace strata::glimmer {
 
@@ -296,6 +297,26 @@ inline uint64_t glimmer_vram_safety_reserve(uint64_t vram_bytes, bool is_uma, bo
     return 1024ull * kMiB; // 16-32 GB+
 }
 
+// --layer-split A,B,...: one positive count per card, summing to kGlimmerLayers. Fills out[l] = card of layer l.
+// Returns an empty string on success, else the reason (checked before anything is allocated).
+inline std::string glimmer_layer_split_from_counts(const std::vector<int>& counts, int n_gpus, std::vector<int>& out) {
+    out.clear();
+    if (static_cast<int>(counts.size()) != n_gpus)
+        return "--layer-split needs one layer count per card (" + std::to_string(counts.size()) + " given for " +
+               std::to_string(n_gpus) + " cards)";
+    int total = 0;
+    for (int d = 0; d < n_gpus; ++d) {
+        const int c = counts[static_cast<size_t>(d)];
+        if (c < 1) return "--layer-split: every card needs at least one layer (card " + std::to_string(d) + " has " + std::to_string(c) + ")";
+        if (c > kGlimmerLayers - total) return "--layer-split adds up to more than " + std::to_string(kGlimmerLayers) + " layers";
+        total += c;
+    }
+    if (total != kGlimmerLayers)
+        return "--layer-split adds up to " + std::to_string(total) + " layers; it must be " + std::to_string(kGlimmerLayers);
+    for (int d = 0; d < n_gpus; ++d) out.insert(out.end(), static_cast<size_t>(counts[static_cast<size_t>(d)]), d);
+    return {};
+}
+
 struct GlimmerPlacementRequest {
     uint64_t vram_bytes[kGlimmerMaxGpus] = {};
     int n_gpus = 1;
@@ -382,6 +403,7 @@ struct GlimmerPlacementPlan {
 
     // Human-readable diagnostic summary.
     std::string note;
+    std::string placement_error;   // 3+ cards: non-empty when even the smallest contiguous placement overfills a card
 };
 
 inline uint64_t estimate_global_kv_bytes(int ctx, int parallel, GlimmerKvFormat fmt) noexcept {
@@ -875,6 +897,15 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             for (int d = 0; d + 1 < n_gpus; ++d)   // a last forward pass, only into cards with room left
                 while (load(d) > room[d] && first_of(d) != last_of(d) && load(d + 1) + layer_b[last_of(d)] <= room[d + 1])
                     plan.layer_dev[static_cast<size_t>(last_of(d))] = d + 1;
+        }
+        // Still over after rebalancing (or the layers never fit): loading would run a card out of memory, so say which.
+        for (int d = 0; d < n_gpus && plan.placement_error.empty(); ++d) {
+            uint64_t b = 0;
+            for (int l = 0; l < kGlimmerLayers; ++l) if (plan.layer_dev[static_cast<size_t>(l)] == d) b += layer_b[l];
+            if (b > room[d])
+                plan.placement_error = "card " + std::to_string(d) + " needs " + std::to_string(b / kMiB) +
+                                       " MiB for its layers but has " + std::to_string(room[d] / kMiB) + " MiB" +
+                                       (d == n_gpus - 1 ? " left after the output head and drafter" : "") + "; use fewer cards (--gpus), put a larger card last, or set --layer-split";
         }
     }
 

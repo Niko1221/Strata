@@ -3,6 +3,7 @@
 // planning/clamping, and SWA/DFlash rollback prefix reuse (#11186, #10996).
 
 #include "glimmer_kv_pool.hpp"
+#include "glimmer_planner.hpp"
 #include "glimmer_protocol.hpp"
 #include "glimmer_slot_cache.hpp"
 #include "glimmer_suffix.hpp"
@@ -429,6 +430,55 @@ void test_e9_wide24_wide32_suffix_burst() {
     std::printf("[PASS] test_e9_wide24_wide32_suffix_burst\n");
 }
 
+void test_ncard_layer_split_and_placement() {
+    std::vector<int> dev;
+    // --layer-split: positive counts, one per card, exactly kGlimmerLayers in total (checked before any allocation).
+    CHECK(glimmer_layer_split_from_counts({52}, 1, dev).empty() && dev.size() == 52, "split: 52 on one card is valid");
+    CHECK(!glimmer_layer_split_from_counts({1}, 1, dev).empty() && dev.empty(), "split: 1 layer on one card is rejected");
+    CHECK(!glimmer_layer_split_from_counts({0, 0, 0}, 3, dev).empty(), "split: zero counts are rejected");
+    CHECK(!glimmer_layer_split_from_counts({26, 26, 0}, 3, dev).empty(), "split: an empty card is rejected");
+    CHECK(!glimmer_layer_split_from_counts({-1, 27, 26}, 3, dev).empty(), "split: negative counts are rejected");
+    CHECK(!glimmer_layer_split_from_counts({40, 40, 40}, 3, dev).empty(), "split: a total above 52 is rejected");
+    CHECK(!glimmer_layer_split_from_counts({18, 18, 15}, 3, dev).empty(), "split: a total below 52 is rejected");
+    CHECK(!glimmer_layer_split_from_counts({26, 26}, 3, dev).empty(), "split: count must match the cards");
+    CHECK(glimmer_layer_split_from_counts({18, 18, 16}, 3, dev).empty() && dev.size() == 52 && dev[17] == 0 &&
+              dev[18] == 1 && dev[35] == 1 && dev[36] == 2 && dev.back() == 2,
+          "split: 18,18,16 maps contiguous layers");
+
+    auto req_for = [](std::initializer_list<int> gib) {
+        GlimmerPlacementRequest r;
+        r.n_gpus = static_cast<int>(gib.size());
+        int d = 0;
+        for (int g : gib) r.vram_bytes[d++] = static_cast<uint64_t>(g) * kGiB;
+        r.sm_major = 8; r.sm_minor = 6; r.sm_count = 28;
+        r.host_ram_available_bytes = 64ull * kGiB;
+        r.requested_ctx = 131072;
+        r.kv_override = GlimmerKvFormat::Fp16;
+        r.draft_policy = GlimmerDraftPolicy::On;
+        r.total_active_bytes = 185ull * kGiB / 10ull;
+        return r;
+    };
+    auto ordered = [](const GlimmerPlacementPlan& pl, int n) {
+        int prev = 0;
+        for (int l = 0; l < kGlimmerLayers; ++l) {
+            const int c = pl.layer_dev[static_cast<size_t>(l)];
+            if (c < prev || c > prev + 1 || c >= n) return false;
+            prev = c;
+        }
+        return pl.layer_dev[0] == 0 && pl.layer_dev[kGlimmerLayers - 1] == n - 1;
+    };
+    // Equal 12 GB cards: a valid, ordered placement with every card used.
+    const auto eq = plan_glimmer_placement(req_for({12, 12, 12}));
+    CHECK(eq.placement_error.empty() && ordered(eq, 3), "placement: 3x12 GiB is ordered and fits");
+    // A 4 GiB tail cannot hold even one layer plus the head and drafter (review counterexample): reject, do not load.
+    const auto small_tail = plan_glimmer_placement(req_for({24, 24, 4}));
+    CHECK(!small_tail.placement_error.empty(), "placement: 24/24/4 GiB with the tail overfilled is rejected");
+    // The small card first: layers move to the big cards, no error.
+    const auto small_first = plan_glimmer_placement(req_for({4, 24, 24}));
+    CHECK(small_first.placement_error.empty() && ordered(small_first, 3), "placement: 4/24/24 GiB fits");
+    std::printf("[PASS] test_ncard_layer_split_and_placement\n");
+}
+
 } // namespace
 
 int main() {
@@ -439,6 +489,7 @@ int main() {
     test_host_slot_cache();
     test_e12_tier2_ssd_kv_spill();
     test_e9_wide24_wide32_suffix_burst();
+    test_ncard_layer_split_and_placement();
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;
