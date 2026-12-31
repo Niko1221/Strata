@@ -3081,6 +3081,9 @@ async function api(req, res, path, method, url) {
         res.end();
         return;
       }
+      // Always notify when the Agent Harness is unavailable — even if the standalone visual browser
+      // handles a web prompt — so shell/hardware turns never appear silently bypassed (#12731).
+      res.write(`${JSON.stringify({ type: 'notice', code: 'agent-unavailable', message: `${capability.reason}`, ...(capability.detail ? { details: capability.detail } : {}) })}\n`);
       let priorArtifactHtml = null;
       try { priorArtifactHtml = ((await savedChat(chatId))?.messages ?? []).flatMap(m => m?.artifacts ?? []).findLast(a => a?.kind === 'website' && typeof a.content === 'string' && a.content.trim())?.content ?? null; } catch { /* none */ }
       const wantsVisual = visualBrowser.available().found && shouldUseVisualBrowser({
@@ -3165,7 +3168,6 @@ async function api(req, res, path, method, url) {
           return;
         }
       }
-      res.write(`${JSON.stringify({ type: 'notice', code: 'agent-unavailable', message: `${capability.reason}`, ...(capability.detail ? { details: capability.detail } : {}) })}\n`);
     } else if (agentSkip && chatId && body.agent !== false && body.tools !== false && !chatOnlyMode && process.env.STRATA_AGENT !== 'off') {
       res.write(`${JSON.stringify({ type: 'notice', code: 'agent-skipped', message: agentSkip })}\n`);
     }

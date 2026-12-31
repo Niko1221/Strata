@@ -74,20 +74,28 @@ export function resolveHarness({ env = process.env, componentsDir = null, bundle
     : null;
   const candidates = [env.STRATA_HARNESS_DIR, bundledDir, componentsDir ? join(componentsDir, 'harness') : null, installedDir].filter(Boolean);
   if (!candidates.length) return { ok: false, reason: 'The agent component (DeepSeek Harness) is not installed.' };
+  let firstFailure = null;
   for (const dir of candidates.map(c => resolve(c))) {
     // A source checkout keeps the CLI in apps/cli; the installer's pruned production copy IS the CLI package.
     const nested = join(dir, 'apps', 'cli', 'lib', 'bin.js');
     const bin = existsSync(nested) ? nested : join(dir, 'lib', 'bin.js');
     if (!existsSync(bin)) continue;
-    if (!existsSync(join(dir, 'node_modules'))) return { ok: false, reason: `The agent component at ${dir} has no installed dependencies.` };
+    if (!existsSync(join(dir, 'node_modules'))) {
+      // Do not fail early if a subsequent candidate (e.g. bundledDir or installedDir) is intact (#12731).
+      firstFailure ??= { ok: false, reason: `The agent component at ${dir} has no installed dependencies.` };
+      continue;
+    }
     let version = null;
     try { version = JSON.parse(readFileSync(existsSync(nested) ? join(dir, 'apps', 'cli', 'package.json') : join(dir, 'package.json'), 'utf8')).version ?? null; } catch { /* version is informational */ }
     try {
       const strata = identifyHarness(dir);
       return { ok: true, dir, bin, version, ...(strata && { strata }) };
-    } catch { return { ok: false, reason: 'The agent component is damaged or incompatible. Install the matching Strata Harness.' }; }
+    } catch {
+      firstFailure ??= { ok: false, reason: 'The agent component is damaged or incompatible. Install the matching Strata Harness.' };
+      continue;
+    }
   }
-  return { ok: false, reason: `The agent component was not found at ${candidates.join(' or ')}. Install or repair it.` };
+  return firstFailure ?? { ok: false, reason: `The agent component was not found at ${candidates.join(' or ')}. Install or repair it.` };
 }
 
 export class HarnessProcess {

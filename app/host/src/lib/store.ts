@@ -3597,6 +3597,8 @@ export async function sendMessage(text: string, options: {
           if (code === 'chat-checkpoint') {
             void flushSessions();
             pushToast('warn', tr('Could not save reply progress'), tr('Keep this window open until the reply is saved.'));
+          } else if (code === 'agent-unavailable') {
+            if (!noticed.has(code)) { noticed.add(code); pushToast('warn', tr('Agent'), plainFailureText(String(frame.message ?? '')).message); }
           } else if (!noticed.has(code)) { noticed.add(code); pushToast('info', 'Agent', plainFailureText(String(frame.message ?? '')).message); }
         } else if (type === 'agent-question') {
           addAgentAsk(sessionId, frame);
