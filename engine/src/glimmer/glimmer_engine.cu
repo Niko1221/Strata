@@ -8844,13 +8844,11 @@ struct GlimmerEngine::Impl {
         const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
         // prefix-reusing Slots 1..N evaluate the final prompt token through the exact same T=1 path.
-        // E7: When live slots are actively decoding, bound chunk size to <= 256 tokens and invoke
-        // on_prefill_chunk between chunks so active streams emit tokens every ~25-30 ms!
+        // E7: When live slots are actively decoding, invoke on_prefill_chunk between chunks so active streams go on.
         const int prefix_end = (reused < n_prompt - 1) ? (n_prompt - 1) : reused;
         for (int off = reused; off < prefix_end; ) {
             const bool interleave_now = (on_prefill_chunk && batch_active_count_impl() > 0);
-            const int step_cap = interleave_now ? std::min(batch_prefill_chunk, 256) : batch_prefill_chunk;
-            const int chunk = std::min(step_cap, prefix_end - off);
+            const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));
