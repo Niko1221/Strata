@@ -21,14 +21,20 @@
 #include "strata/hy4flash_gguf/session_disk.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <list>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -142,6 +148,7 @@ struct Session3TierStats {
     uint64_t ssd_floor_rejects = 0;
     uint64_t ssd_bytes_used = 0;
     uint64_t ram_bytes_used = 0;
+    uint64_t inflight_ram_bytes = 0;
     std::size_t ram_entries = 0;
     std::size_t ssd_entries = 0;
 };
@@ -180,6 +187,7 @@ public:
         ram_budget_ = cfg.ram_budget_bytes;
         ram_max_slots_ = cfg.ram_max_slots;
         ram_used_ = 0;
+        inflight_ram_bytes_ = 0;
         stats_ = Session3TierStats{};
         const std::string clean_dir = is_session_dir_disabled(cfg.ssd_dir) ? std::string() : cfg.ssd_dir;
         ssd_ = SessionDiskStore(clean_dir, static_cast<std::size_t>(cfg.ssd_max_bytes),
@@ -216,6 +224,7 @@ public:
         ram_.clear();
         inflight_ram_.clear();
         ram_used_ = 0;
+        inflight_ram_bytes_ = 0;
         sync_counters();
     }
 
@@ -415,11 +424,19 @@ public:
         }
 
         if (ssd_.enabled()) {
-            const uint64_t inflight_id = ++next_ram_id_;
-            inflight_ram_.push_back(RamEntry{inflight_id, shared, need});
-            deferred_direct = {inflight_id, std::move(shared)};
-            sync_counters();
-            return ParkOutcome::SpilledDirectSsd;
+            if (can_defer_spill(need)) {
+                const uint64_t inflight_id = ++next_ram_id_;
+                inflight_ram_.push_back(RamEntry{inflight_id, shared, need});
+                inflight_ram_bytes_ += need;
+                deferred_direct = {inflight_id, std::move(shared)};
+                sync_counters();
+                return ParkOutcome::SpilledDirectSsd;
+            }
+            if (spill_payload_to_ssd(*shared)) {
+                ++stats_.ssd_direct_parks;
+                sync_counters();
+                return ParkOutcome::SpilledDirectSsd;
+            }
         }
         sync_counters();
         return ParkOutcome::Skipped;
@@ -462,13 +479,24 @@ public:
     void complete_inflight_evict(uint64_t inflight_id) {
         for (auto it = inflight_ram_.begin(); it != inflight_ram_.end(); ++it) {
             if (it->id == inflight_id) {
+                inflight_ram_bytes_ = (inflight_ram_bytes_ >= it->bytes) ? (inflight_ram_bytes_ - it->bytes) : 0;
                 inflight_ram_.erase(it);
+                sync_counters();
                 return;
             }
         }
     }
 
+    bool can_defer_spill(std::size_t extra_bytes) const noexcept {
+        if (inflight_ram_.empty()) return true;
+        if (ram_budget_ == 0 || extra_bytes > ram_budget_) return false;
+        const std::size_t total = ram_used_ + inflight_ram_bytes_;
+        return total <= ram_budget_ && extra_bytes <= ram_budget_ - total;
+    }
+
     std::size_t inflight_ram_count() const noexcept { return inflight_ram_.size(); }
+    std::size_t inflight_ram_bytes() const noexcept { return inflight_ram_bytes_; }
+    std::size_t ram_resident_bytes() const noexcept { return ram_used_; }
 
     /// Directly persist a session to Tier-3 SSD (e.g. turn-end snapshot or shutdown save) while keeping
     /// the in-memory Tier-3 index completely consistent.
@@ -483,7 +511,7 @@ public:
     /// Inspect all currently indexed Tier-3 SSD paths (for diagnostics/tests).
     std::size_t ssd_entry_count() const noexcept { return ssd_index_.size(); }
     std::size_t ram_entry_count() const noexcept { return ram_.size(); }
-    std::size_t ram_used_bytes() const noexcept { return ram_used_; }
+    std::size_t ram_used_bytes() const noexcept { return ram_used_ + inflight_ram_bytes_; }
 
 private:
     struct RamEntry {
@@ -533,9 +561,10 @@ private:
             if (victim == ram_.end()) return false;
 
             if (ssd_.enabled()) {
-                if (deferred_evicts != nullptr) {
+                if (deferred_evicts != nullptr && can_defer_spill(victim->bytes)) {
                     deferred_evicts->emplace_back(victim->id, victim->payload);
                     inflight_ram_.push_back(RamEntry{victim->id, victim->payload, victim->bytes});
+                    inflight_ram_bytes_ += victim->bytes;
                 } else if (spill_payload_to_ssd(*victim->payload)) {
                     ++stats_.ram_evict_to_ssd;
                 } else {
@@ -763,7 +792,8 @@ private:
     }
 
     void sync_counters() noexcept {
-        stats_.ram_bytes_used = ram_used_;
+        stats_.ram_bytes_used = ram_used_ + inflight_ram_bytes_;
+        stats_.inflight_ram_bytes = inflight_ram_bytes_;
         stats_.ram_entries = ram_.size();
         uint64_t sb = 0;
         for (const auto& e : ssd_index_) sb += e.file_bytes;
@@ -776,6 +806,7 @@ private:
     std::size_t ram_budget_ = 0;
     std::size_t ram_max_slots_ = 4;
     std::size_t ram_used_ = 0;
+    std::size_t inflight_ram_bytes_ = 0;
     uint64_t next_ram_id_ = 0;
 
     SessionDiskStore ssd_;
@@ -787,6 +818,274 @@ private:
     uint32_t scanned_kv_format_ = 0;
 
     Session3TierStats stats_{};
+};
+
+/// Bounded asynchronous SSD spill/save writer for `Session3TierManager`.
+/// Tracks queued urgent, debounced pending, and active write payload bytes so producers throttle
+/// before capturing more sessions whenever SSD writes fall behind the configured RAM budget.
+class AsyncSessionSpillWriter {
+public:
+    static constexpr std::size_t kMaxUrgentJobs = 8;
+
+    using CommitCallback = std::function<void(bool is_evict, int tokens)>;
+    using BeforeExecuteHook = std::function<void(const SessionPayload& payload, uint64_t inflight_id)>;
+
+    AsyncSessionSpillWriter(std::mutex& tier_mu, Session3TierManager& tier)
+        : tier_mu_(tier_mu), tier_(tier) {}
+
+    ~AsyncSessionSpillWriter() { stop(); }
+
+    AsyncSessionSpillWriter(const AsyncSessionSpillWriter&) = delete;
+    AsyncSessionSpillWriter& operator=(const AsyncSessionSpillWriter&) = delete;
+
+    void start(std::size_t ram_budget_bytes, int debounce_ms = 1500, CommitCallback on_commit = nullptr) {
+        stop();
+        {
+            std::lock_guard<std::mutex> lk(bg_mu_);
+            ram_budget_ = ram_budget_bytes;
+            debounce_ms_ = debounce_ms >= 0 ? debounce_ms : 0;
+            on_commit_ = std::move(on_commit);
+            stop_ = false;
+            flush_now_ = false;
+            busy_ = false;
+            urgent_.clear();
+            pending_.reset();
+            queued_urgent_bytes_ = 0;
+            pending_debounce_bytes_ = 0;
+            active_write_bytes_ = 0;
+            active_untracked_bytes_ = 0;
+        }
+        thread_ = std::thread([this] { worker_loop(); });
+    }
+
+    void stop() {
+        flush();
+        if (thread_.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(bg_mu_);
+                stop_ = true;
+                flush_now_ = true;
+            }
+            cv_.notify_all();
+            thread_.join();
+        }
+    }
+
+    bool running() const noexcept { return thread_.joinable(); }
+
+    void set_before_execute_hook(BeforeExecuteHook hook) {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        before_exec_hook_ = std::move(hook);
+    }
+
+    /// Block the producer (without holding `tier_mu_`) while resident RAM + queued + active write payloads
+    /// would exceed the configured RAM budget or urgent queue cap. Always permits at least 1 write when idle.
+    void wait_for_write_budget(std::size_t incoming_bytes, std::size_t resident_ram_bytes = 0) {
+        if (!thread_.joinable()) return;
+        std::unique_lock<std::mutex> lk(bg_mu_);
+        auto within_budget = [&]() -> bool {
+            if (stop_) return true;
+            if (urgent_.empty() && active_write_bytes_ == 0 && !pending_.has_value()) return true;
+            if (urgent_.size() >= kMaxUrgentJobs) return false;
+            if (ram_budget_ == 0 || incoming_bytes > ram_budget_ || resident_ram_bytes > ram_budget_) {
+                return urgent_.empty() && active_write_bytes_ == 0 && !pending_.has_value();
+            }
+            const std::size_t live = queued_urgent_bytes_ + pending_debounce_bytes_ + active_write_bytes_;
+            return live <= ram_budget_ - resident_ram_bytes &&
+                   incoming_bytes <= (ram_budget_ - resident_ram_bytes) - live;
+        };
+        if (!within_budget() && pending_.has_value() && !flush_now_) {
+            flush_now_ = true;
+            cv_.notify_all();
+        }
+        cv_.wait(lk, within_budget);
+    }
+
+    void enqueue_urgent(Session3TierManager::DeferredSpillList& evicts,
+                        std::pair<uint64_t, std::shared_ptr<const SessionPayload>>* direct_spill = nullptr) {
+        if (evicts.empty() && (direct_spill == nullptr || !direct_spill->second)) return;
+        {
+            std::lock_guard<std::mutex> lk(bg_mu_);
+            for (auto& ev : evicts) {
+                if (!ev.second) continue;
+                const std::size_t bytes = ev.second->memory_bytes();
+                queued_urgent_bytes_ += bytes;
+                urgent_.push_back(Job{std::move(ev.second), ev.first, bytes, /*is_evict=*/true});
+            }
+            if (direct_spill != nullptr && direct_spill->second) {
+                const std::size_t bytes = direct_spill->second->memory_bytes();
+                queued_urgent_bytes_ += bytes;
+                urgent_.push_back(Job{std::move(direct_spill->second), direct_spill->first, bytes, /*is_evict=*/false});
+            }
+        }
+        cv_.notify_all();
+    }
+
+    void schedule_debounced(std::shared_ptr<const SessionPayload> payload) {
+        if (!thread_.joinable() || !payload) return;
+        const std::size_t bytes = payload->memory_bytes();
+        {
+            std::lock_guard<std::mutex> lk(bg_mu_);
+            pending_debounce_bytes_ = bytes;
+            pending_ = Job{std::move(payload), 0, bytes, /*is_evict=*/false};
+            due_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(debounce_ms_);
+            flush_now_ = (debounce_ms_ == 0);
+        }
+        cv_.notify_all();
+    }
+
+    void cancel_debounced() {
+        if (!thread_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(bg_mu_);
+            pending_.reset();
+            pending_debounce_bytes_ = 0;
+            flush_now_ = false;
+        }
+        cv_.notify_all();
+    }
+
+    void flush() {
+        if (!thread_.joinable()) return;
+        std::unique_lock<std::mutex> lk(bg_mu_);
+        if (pending_.has_value()) {
+            flush_now_ = true;
+            cv_.notify_all();
+        }
+        cv_.wait(lk, [&] { return urgent_.empty() && !pending_.has_value() && !busy_; });
+    }
+
+    std::size_t pending_write_bytes() const {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        return queued_urgent_bytes_ + pending_debounce_bytes_ + active_write_bytes_;
+    }
+
+    /// Bytes held by debounced (`inflight_id == 0`) jobs not tracked in `Session3TierManager::inflight_ram_`.
+    std::size_t untracked_write_bytes() const {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        return pending_debounce_bytes_ + active_untracked_bytes_;
+    }
+
+    std::size_t urgent_queue_size() const {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        return urgent_.size();
+    }
+
+private:
+    struct Job {
+        std::shared_ptr<const SessionPayload> payload;
+        uint64_t inflight_id = 0;
+        std::size_t bytes = 0;
+        bool is_evict = false;
+    };
+
+    void worker_loop() {
+        for (;;) {
+            std::optional<Job> job;
+            BeforeExecuteHook hook;
+            CommitCallback on_commit;
+            {
+                std::unique_lock<std::mutex> lk(bg_mu_);
+                cv_.wait(lk, [&] { return stop_ || !urgent_.empty() || pending_.has_value(); });
+                if (!urgent_.empty()) {
+                    job = std::move(urgent_.front());
+                    urgent_.pop_front();
+                    queued_urgent_bytes_ = (queued_urgent_bytes_ >= job->bytes) ? (queued_urgent_bytes_ - job->bytes) : 0;
+                    active_write_bytes_ = job->bytes;
+                    active_untracked_bytes_ = (job->inflight_id == 0) ? job->bytes : 0;
+                    busy_ = true;
+                    hook = before_exec_hook_;
+                    on_commit = on_commit_;
+                } else {
+                    if (stop_ && !pending_.has_value()) return;
+                    while (!stop_ && !flush_now_ && urgent_.empty() && pending_.has_value()) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now >= due_) break;
+                        cv_.wait_until(lk, due_);
+                    }
+                    if (!urgent_.empty()) {
+                        job = std::move(urgent_.front());
+                        urgent_.pop_front();
+                        queued_urgent_bytes_ = (queued_urgent_bytes_ >= job->bytes) ? (queued_urgent_bytes_ - job->bytes) : 0;
+                        active_write_bytes_ = job->bytes;
+                        active_untracked_bytes_ = (job->inflight_id == 0) ? job->bytes : 0;
+                        busy_ = true;
+                        hook = before_exec_hook_;
+                        on_commit = on_commit_;
+                    } else if (pending_.has_value()) {
+                        job = std::move(pending_);
+                        pending_.reset();
+                        pending_debounce_bytes_ = 0;
+                        flush_now_ = false;
+                        active_write_bytes_ = job->bytes;
+                        active_untracked_bytes_ = (job->inflight_id == 0) ? job->bytes : 0;
+                        busy_ = true;
+                        hook = before_exec_hook_;
+                        on_commit = on_commit_;
+                    } else {
+                        if (stop_) return;
+                        continue;
+                    }
+                }
+            }
+            if (job.has_value() && job->payload) {
+                try {
+                    if (hook) hook(*job->payload, job->inflight_id);
+                    bool prepared = false;
+                    {
+                        std::lock_guard<std::mutex> tlk(tier_mu_);
+                        prepared = tier_.prepare_ssd_write(*job->payload);
+                    }
+                    std::string out_path;
+                    bool floor_rej = false;
+                    std::vector<std::filesystem::path> fs_evicted;
+                    const bool ok = prepared && tier_.execute_ssd_write(*job->payload, out_path, floor_rej, fs_evicted);
+                    {
+                        std::lock_guard<std::mutex> tlk(tier_mu_);
+                        if (tier_.commit_ssd_write(*job->payload, ok, out_path, floor_rej, fs_evicted,
+                                                   !job->is_evict, job->is_evict, job->inflight_id)) {
+                            if (on_commit) on_commit(job->is_evict, static_cast<int>(job->payload->ids.size()));
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    if (job->inflight_id != 0) {
+                        std::lock_guard<std::mutex> tlk(tier_mu_);
+                        tier_.complete_inflight_evict(job->inflight_id);
+                    }
+                    std::fprintf(stderr, "hy4-flash async session save failed: %s\n", e.what());
+                }
+                job.reset();
+            }
+            {
+                std::lock_guard<std::mutex> lk(bg_mu_);
+                active_write_bytes_ = 0;
+                active_untracked_bytes_ = 0;
+                busy_ = false;
+            }
+            cv_.notify_all();
+        }
+    }
+
+    std::mutex& tier_mu_;
+    Session3TierManager& tier_;
+
+    mutable std::mutex bg_mu_;
+    std::condition_variable cv_;
+    std::deque<Job> urgent_;
+    std::optional<Job> pending_;
+    std::chrono::steady_clock::time_point due_{};
+    std::size_t ram_budget_ = 0;
+    std::size_t queued_urgent_bytes_ = 0;
+    std::size_t pending_debounce_bytes_ = 0;
+    std::size_t active_write_bytes_ = 0;
+    std::size_t active_untracked_bytes_ = 0;
+    int debounce_ms_ = 1500;
+    bool flush_now_ = false;
+    bool stop_ = false;
+    bool busy_ = false;
+    CommitCallback on_commit_;
+    BeforeExecuteHook before_exec_hook_;
+    std::thread thread_;
 };
 
 } // namespace strata::hy4_flash

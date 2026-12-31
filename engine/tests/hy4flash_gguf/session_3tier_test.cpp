@@ -22,14 +22,18 @@
 #include "../../src/hy4flash/sycl/sy_convcache_3tier.h"
 #include "../../metal/src/hy4flash_gguf/metal_convcache_3tier.h"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -858,6 +862,179 @@ void test_zero_copy_shared_and_deferred_evict_rescue() {
           "ZCopy: SSD->RAM promotion shares exact shared_ptr with 0 byte copy and bit-exact payload");
 }
 
+void test_slow_ssd_barrier_throttles_urgent_queue_and_accounts_memory() {
+    using namespace strata::hy4_flash;
+    DirGuard dg{make_temp_dir("barrier32")};
+    const uint64_t mkey = session_hash_string("hy41-slow-ssd-barrier");
+    const uint64_t gkey = session_hash_string("geom-slow-ssd-barrier");
+    const uint32_t kvfmt = 2;
+
+    // Reproduce 192 KiB RAM budget + 1 RAM slot with 32 distinct ~131 KiB payloads under a slow SSD barrier.
+    Session3TierConfig cfg{};
+    cfg.ram_budget_bytes = 192u << 10;
+    cfg.ram_max_slots = 1;
+    cfg.ssd_dir = dg.path.string();
+    cfg.ssd_max_bytes = 64ull << 20;
+    cfg.ssd_max_files = 64;
+    cfg.ssd_min_free_bytes = 0;
+
+    std::mutex tier_mu;
+    Session3TierManager mgr(cfg);
+    AsyncSessionSpillWriter writer(tier_mu, mgr);
+
+    std::mutex bar_mu;
+    std::condition_variable bar_cv;
+    bool hold_first = true;
+    bool first_arrived = false;
+    int hook_calls = 0;
+
+    writer.set_before_execute_hook([&](const SessionPayload&, uint64_t) {
+        std::unique_lock<std::mutex> lk(bar_mu);
+        ++hook_calls;
+        if (hook_calls == 1) {
+            first_arrived = true;
+            bar_cv.notify_all();
+            bar_cv.wait(lk, [&] { return !hold_first; });
+        }
+    });
+    writer.start(cfg.ram_budget_bytes, /*debounce_ms=*/0);
+
+    std::vector<SessionPayload> golden;
+    golden.reserve(32);
+    for (int s = 0; s < 32; ++s) {
+        // 64*4 (ids) + 88832 (rows) + 0 (rings) + 20992*2 (heat) + 64 (meta) = 131,136 bytes.
+        SessionPayload p = make_session(s, mkey, gkey, kvfmt, 64, 88832, 0);
+        p.meta.assign(64, static_cast<uint8_t>(s ^ 0xA5));
+        golden.push_back(std::move(p));
+    }
+    const std::size_t payload_sz = golden[0].memory_bytes();
+    check(payload_sz == 131136u, "Barrier32: payload size matches 131,136-byte repro");
+
+    std::atomic<int> parked_count{0};
+    std::atomic<int> producer_park_errors{0};
+    std::atomic<std::size_t> peak_inflight_count{0};
+    std::atomic<std::size_t> peak_pending_bytes{0};
+    std::atomic<bool> producer_entered_third_wait{false};
+
+    std::thread producer([&] {
+        for (int s = 0; s < 32; ++s) {
+            std::size_t resident_now = 0;
+            {
+                std::lock_guard<std::mutex> lk(tier_mu);
+                resident_now = mgr.ram_resident_bytes();
+            }
+            if (s == 2) producer_entered_third_wait.store(true, std::memory_order_release);
+            writer.wait_for_write_budget(payload_sz, resident_now);
+
+            Session3TierManager::DeferredSpillList evicts;
+            std::pair<uint64_t, std::shared_ptr<const SessionPayload>> direct;
+            {
+                std::lock_guard<std::mutex> lk(tier_mu);
+                const auto outcome = mgr.park_defer_evicts(SessionPayload(golden[static_cast<std::size_t>(s)]),
+                                                           0, nullptr, evicts, direct);
+                if (outcome != Session3TierManager::ParkOutcome::ParkedRam) {
+                    producer_park_errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                const std::size_t inf_cnt = mgr.inflight_ram_count();
+                std::size_t prev = peak_inflight_count.load(std::memory_order_relaxed);
+                while (inf_cnt > prev && !peak_inflight_count.compare_exchange_weak(prev, inf_cnt)) {}
+            }
+            writer.enqueue_urgent(evicts, &direct);
+            const std::size_t pend = writer.pending_write_bytes();
+            std::size_t prev_p = peak_pending_bytes.load(std::memory_order_relaxed);
+            while (pend > prev_p && !peak_pending_bytes.compare_exchange_weak(prev_p, pend)) {}
+            parked_count.store(s + 1, std::memory_order_release);
+        }
+    });
+
+    // Wait until writer holds job 0 behind the barrier and producer has blocked before parking payload 2.
+    {
+        std::unique_lock<std::mutex> lk(bar_mu);
+        bar_cv.wait(lk, [&] { return first_arrived; });
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!producer_entered_third_wait.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // Give the producer a brief slice to verify it stays blocked at s==2 while the barrier is held.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    {
+        std::lock_guard<std::mutex> lk(tier_mu);
+        check(parked_count.load(std::memory_order_acquire) == 2,
+              "Barrier32: producer throttled at 2 parked sessions while writer is blocked");
+        check(mgr.inflight_ram_count() == 1 && mgr.inflight_ram_bytes() == payload_sz,
+              "Barrier32: inflight_ram strictly bounded to 1 live write payload");
+        check(mgr.ram_resident_bytes() == payload_sz && mgr.ram_used_bytes() == 2 * payload_sz &&
+              mgr.stats().ram_bytes_used == 2 * payload_sz && mgr.stats().inflight_ram_bytes == payload_sz,
+              "Barrier32: ram_used_bytes() truthfully accounts for both resident and in-flight write payloads");
+        check(writer.pending_write_bytes() == payload_sz && writer.urgent_queue_size() == 0,
+              "Barrier32: urgent queue did not accumulate behind stalled writer");
+    }
+
+    // Release barrier -> all remaining 30 parks throttle cleanly as writes commit, then flush and verify reopen!
+    {
+        std::lock_guard<std::mutex> lk(bar_mu);
+        hold_first = false;
+    }
+    bar_cv.notify_all();
+    producer.join();
+    writer.flush();
+    writer.stop();
+
+    check(producer_park_errors.load() == 0, "Barrier32: all 32 producer parks landed in RAM");
+
+    check(peak_inflight_count.load() <= 1 && peak_pending_bytes.load() <= payload_sz,
+          "Barrier32: peak in-flight count <= 1 and peak pending bytes <= 1 payload across all 32 parks");
+    check(mgr.inflight_ram_count() == 0 && mgr.inflight_ram_bytes() == 0 &&
+          mgr.ram_used_bytes() == payload_sz && mgr.ssd_entry_count() == 31,
+          "Barrier32: drained cleanly with 31 committed SSD entries and 1 resident RAM entry");
+
+    // Reopen a fresh Session3TierManager on the same directory and verify all 31 spilled payloads byte-for-byte!
+    Session3TierManager reopened(cfg);
+    int recovered = 0;
+    for (int s = 0; s < 31; ++s) {
+        std::vector<int32_t> q = golden[static_cast<std::size_t>(s)].ids;
+        q.push_back(999999);
+        const auto m = reopened.find_best(mkey, gkey, kvfmt, q, {}, 4, 0);
+        SessionPayload out;
+        if (m.tier == Session3TierManager::Tier::Ssd && m.matched_tokens == 64 &&
+            reopened.restore_ssd(m.ssd_path, mkey, gkey, kvfmt, out) &&
+            out.ids == golden[static_cast<std::size_t>(s)].ids &&
+            out.rows == golden[static_cast<std::size_t>(s)].rows &&
+            out.heat == golden[static_cast<std::size_t>(s)].heat &&
+            out.meta == golden[static_cast<std::size_t>(s)].meta) {
+            ++recovered;
+        }
+    }
+    check(recovered == 31, "Barrier32: reopened directory recovered all 31 spilled payloads byte-for-byte");
+
+    // Direct park_defer_evicts caller without draining must also cap inflight_ram_ and keep ram_used_bytes truthful.
+    DirGuard dg2{make_temp_dir("capdirect32")};
+    cfg.ssd_dir = dg2.path.string();
+    Session3TierManager mgr2(cfg);
+    Session3TierManager::DeferredSpillList deferred;
+    for (int s = 0; s < 32; ++s) {
+        std::pair<uint64_t, std::shared_ptr<const SessionPayload>> direct;
+        const auto out = mgr2.park_defer_evicts(SessionPayload(golden[static_cast<std::size_t>(s)]),
+                                                0, nullptr, deferred, direct);
+        check(out == Session3TierManager::ParkOutcome::ParkedRam, "CapDirect32: park lands in RAM");
+    }
+    check(deferred.size() == 1 && mgr2.inflight_ram_count() == 1 &&
+          mgr2.inflight_ram_bytes() == payload_sz && mgr2.ram_used_bytes() == 2 * payload_sz,
+          "CapDirect32: undrained park_defer_evicts caps inflight queue to 1 job instead of 31");
+    for (auto& d : deferred) {
+        check(mgr2.prepare_ssd_write(*d.second), "CapDirect32: prepare deferred");
+        std::string out_path; bool floor_rej = false; std::vector<std::filesystem::path> fs_ev;
+        check(mgr2.execute_ssd_write(*d.second, out_path, floor_rej, fs_ev), "CapDirect32: execute deferred");
+        check(mgr2.commit_ssd_write(*d.second, true, out_path, floor_rej, fs_ev, false, true, d.first),
+              "CapDirect32: commit deferred");
+    }
+    check(mgr2.inflight_ram_count() == 0 && mgr2.ram_used_bytes() == payload_sz && mgr2.ssd_entry_count() == 31,
+          "CapDirect32: draining 1 deferred job yields all 31 SSD records with accurate ram_used_bytes");
+}
+
 }  // namespace
 
 int main() {
@@ -872,6 +1049,7 @@ int main() {
     test_f2_rope_delta_session_persistence();
     test_c2_same_chat_prefix_supersede();
     test_zero_copy_shared_and_deferred_evict_rescue();
+    test_slow_ssd_barrier_throttles_urgent_queue_and_accounts_memory();
     std::printf("session_3tier_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
