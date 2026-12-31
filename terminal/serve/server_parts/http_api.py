@@ -288,6 +288,43 @@ def matched_key(given: str, key):
     return hit
 
 
+_BEARER_RE = re.compile(r"^\s*bearer[\t ]+(.+?)\s*$", re.IGNORECASE)
+
+
+def bearer_or_api_keys(headers) -> list[str]:
+    """#12171: candidate API keys presented on a request's Authorization (Bearer) and/or x-api-key headers.
+    Inspects every Authorization header (RFC 7230 allows multiple) tolerating leading/multiple horizontal spaces
+    around the Bearer scheme, then every x-api-key header (stripped), preserving order and deduping."""
+    if headers is None:
+        return []
+    get_all = getattr(headers, "get_all", None)
+    auth_vals = (get_all("Authorization") or []) if callable(get_all) else [headers.get("Authorization", "")]
+    api_vals = (get_all("x-api-key") or []) if callable(get_all) else [headers.get("x-api-key", "")]
+    out: list[str] = []
+    for raw in auth_vals:
+        if not isinstance(raw, str):
+            continue
+        m = _BEARER_RE.match(raw)
+        if m:
+            tok = m.group(1).strip()
+            if tok and tok not in out:
+                out.append(tok)
+        if "," in raw:
+            for part in raw.split(","):
+                m2 = _BEARER_RE.match(part)
+                if m2:
+                    tok = m2.group(1).strip()
+                    if tok and tok not in out:
+                        out.append(tok)
+    for raw in api_vals:
+        if not isinstance(raw, str):
+            continue
+        tok = raw.strip()
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
 def origin_allowed(origin: str, host, names, origins=()) -> bool:
     """A browser page's Origin that may use the model without an API key: this server's own page (the Origin is the
     request's own Host), a page on one of the names this server answers to (any port), or an origin the config lists
@@ -405,6 +442,8 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
                 value = "none"
             elif (qwen4 or muse) and value == "max":
                 value = "xhigh"                                 # (the app's check accepts max for Qwen4/Muse; the request side maps it the same way)
+            elif muse and str(value).strip().lower() in ("8", "32", "256", "512", "maximum"):
+                value = {"8": "low", "32": "medium", "256": "high", "512": "xhigh", "maximum": "xhigh"}[str(value).strip().lower()]
             if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk or dsv41 else ()) + (("xhigh",) if qwen4 or muse else ()):    # Hy4/DSV4.1 templates also have max (so does Ling/NemoChonk); Qwen4 and Muse have xhigh
                 raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32 or nemochonk or dsv41
                                  else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4 or muse
