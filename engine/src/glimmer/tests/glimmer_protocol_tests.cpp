@@ -648,6 +648,20 @@ void test_ncard_layer_split_and_placement() {
     std::printf("[PASS] test_ncard_layer_split_and_placement\n");
 }
 
+void test_staggered_prefill_gate() {
+    // No drafter: the drafter card (default 0) must not block the staggered path on 2, 3 or 8 cards.
+    for (int n : {2, 3, 8})
+        CHECK(glimmer_staggered_prefill_ok(n, false, false, false, /*use_dflash=*/false, /*draft_device=*/0, false, true),
+              "staggered: runs without a drafter");
+    CHECK(glimmer_staggered_prefill_ok(3, false, false, false, true, 2, false, true), "staggered: drafter on the tail");
+    CHECK(!glimmer_staggered_prefill_ok(3, false, false, false, true, 0, false, true), "staggered: drafter off the tail");
+    CHECK(!glimmer_staggered_prefill_ok(1, false, false, false, false, 0, false, true), "staggered: one card");
+    CHECK(!glimmer_staggered_prefill_ok(2, true, false, false, false, 0, false, true), "staggered: tensor parallel");
+    CHECK(!glimmer_staggered_prefill_ok(3, false, false, false, false, 0, true, true), "staggered: CPU FFN");
+    CHECK(!glimmer_staggered_prefill_ok(3, false, false, false, false, 0, false, false), "staggered: no GPU embedding");
+    std::printf("[PASS] test_staggered_prefill_gate\n");
+}
+
 } // namespace
 
 int main() {
@@ -662,6 +676,7 @@ int main() {
     test_format_lp_line();
     test_serve_schedule_validation();
     test_ncard_layer_split_and_placement();
+    test_staggered_prefill_gate();
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;
