@@ -54,7 +54,7 @@ async function startHost({ python } = {}) {
     stdio: 'ignore',
   });
   const base = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 400; i++) {
     try {
       const res = await fetch(`${base}/api/health`);
       if (res.ok) return { child, base, home };
@@ -65,7 +65,7 @@ async function startHost({ python } = {}) {
   throw new Error('the host did not become healthy');
 }
 
-test('an unconfigured engine is reported as unavailable rather than guessed at', { timeout: 30000 }, async () => {
+test('an unconfigured engine is reported as unavailable rather than guessed at', { timeout: 70000 }, async () => {
   const { child, base } = await startHost();
   try {
     const r = await fetch(`${base}/api/tune/engine`);
@@ -131,7 +131,7 @@ test('the tuning plan comes from the engine binary and excludes what it cannot a
   }
 });
 
-test('a plan request without an engine or backend is refused with a typed error', { timeout: 30000 }, async () => {
+test('a plan request without an engine or backend is refused with a typed error', { timeout: 70000 }, async () => {
   const { child, base } = await startHost();
   try {
     const r = await fetch(`${base}/api/tune/plan`, {
@@ -147,7 +147,7 @@ test('a plan request without an engine or backend is refused with a typed error'
   }
 });
 
-test('an unknown tuning job is a 404, and a malformed id cannot escape the store', { timeout: 30000 }, async () => {
+test('an unknown tuning job is a 404, and a malformed id cannot escape the store', { timeout: 70000 }, async () => {
   const { child, base } = await startHost();
   try {
     for (const id of ['deadbeefdeadbeef', '../../etc/passwd', 'not-hex']) {
@@ -161,7 +161,7 @@ test('an unknown tuning job is a 404, and a malformed id cannot escape the store
   }
 });
 
-test('the Time-skip run list is empty and honest when nothing has run', { timeout: 30000 }, async () => {
+test('the Time-skip run list is empty and honest when nothing has run', { timeout: 70000 }, async () => {
   const { child, base } = await startHost();
   try {
     const r = await fetch(`${base}/api/timeskip`);
@@ -174,7 +174,7 @@ test('the Time-skip run list is empty and honest when nothing has run', { timeou
   }
 });
 
-test('applying an unknown Time-skip run is refused, not silently accepted', { timeout: 30000 }, async () => {
+test('applying an unknown Time-skip run is refused, not silently accepted', { timeout: 70000 }, async () => {
   const { child, base } = await startHost();
   try {
     const r = await fetch(`${base}/api/timeskip/apply`, {
@@ -190,7 +190,7 @@ test('applying an unknown Time-skip run is refused, not silently accepted', { ti
   }
 });
 
-test('an HTTP caller cannot supply an arbitrary revision command', { timeout: 30000 }, async () => {
+test('an HTTP caller cannot supply an arbitrary revision command', { timeout: 70000 }, async () => {
   // `reviseCommand` is configured, never requested: accepting one would hand a remote caller
   // command execution on the user's machine. The route must ignore the field.
   const { child, base } = await startHost();

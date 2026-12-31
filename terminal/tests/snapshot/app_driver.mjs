@@ -34,7 +34,7 @@ const { tag, family, modelName, model, configPath, hardware, sizeId, backend } =
 
 const calls = [];
 const real = createControl({ control: { dir: repo, python, cli: join(here, 'control_shim.py') } });
-const saved = [];
+const saved = [], running = new Set();
 const pick = (o, keys) => { const out = {}; for (const k of keys) if (o && k in o) out[k] = o[k]; return out; };
 const fake = {
   ...real,
@@ -44,9 +44,9 @@ const fake = {
   },
   async engine() { return { usable: true, backend, components_dir: join(root, 'components'), engine: { version: '0.1.55', platform: info.platform, backend, exe: info.exe, root: dirname(info.exe) } }; },
   async saveProfile(name, path) { calls.push(['saveProfile', name]); saved.push(JSON.parse(readFileSync(path, 'utf8'))); return {}; },
-  async start(name) { calls.push(['start', name]); return { ok: true, state: 'ready' }; },
-  async stop() { return { ok: true }; },
-  async status() { return { state: 'ready' }; },
+  async start(name) { calls.push(['start', name]); running.add(name); return { ok: true, state: 'ready' }; },
+  async stop(name) { running.delete(name); return { ok: true }; },
+  async status(name) { return { state: running.has(name) ? 'ready' : 'stopped' }; },     // the host asks before a start whether the slot is free
 };
 const draftingPlan = real.draftingPlan.bind(real), draftingFetch = real.draftingFetch.bind(real);
 let probe = null;

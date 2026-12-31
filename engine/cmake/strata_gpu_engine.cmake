@@ -116,9 +116,28 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels: the q4_lite shape only (cmake/strata_geometry.cmake)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
   endif()
+  if(STRATA_Q4_SM120_FILL_BUILD)   # Qwen4 sm_120 wide-step / fill-the-card kernels: CUDA q4_lite only (0 symbols in flash_next)
+    target_sources(strata_kernels PRIVATE
+      src/kernels/cuda/q8x_exact.cu
+      src/kernels/cuda/draft_fuse.cu
+      src/kernels/cuda/draft_attn.cu
+      src/kernels/cuda/chats_kernels.cu
+      src/kernels/cuda/gdn_wide.cu
+      src/kernels/cuda/qsa_attn.cu
+      src/kernels/cuda/qsa_attn_heads.cu
+      src/kernels/cuda/head_wide.cu
+      src/kernels/cuda/router_fuse.cu
+      src/kernels/cuda/qsa_index.cu
+      src/kernels/cuda/hc_read.cu
+      src/kernels/cuda/expert_wide.cu)
+  endif()
+  if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_ENABLE_CUDA)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/tp2_comm.cu)
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
+      src/kernels/cuda/qwen4_sm120_ops_absent.cpp
       src/kernels/hip/hip_unsloth_wmma.cu
       src/kernels/hip/hip_unsloth_dp4a.cu)
   endif()
@@ -302,6 +321,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/native_qsa_indexer.cu
       src/kernels/cuda/native_qsa_score.cu
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
+    if(STRATA_Q4_SM120_FILL_BUILD)
+      set_source_files_properties(
+        src/kernels/cuda/q8x_exact.cu
+        src/kernels/cuda/head_wide.cu
+        src/kernels/cuda/qsa_index.cu
+        src/kernels/cuda/draft_fuse.cu
+        src/kernels/cuda/qsa_attn_heads.cu
+        PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+    endif()
   elseif(STRATA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
     # FMA changes tie results. The embedding gather also relies on separately rounded operations.
@@ -360,6 +388,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/shared_kv_pool.cpp
     src/core/cpu_moe_pool.cpp)
+  if(STRATA_Q4_SM120_FILL_BUILD)
+    target_sources(strata_engine PRIVATE src/core/mtp_fuse.cpp src/core/mtp_chats.cpp)
+  endif()
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
@@ -422,6 +453,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         -Wl,--wrap=cudaMemGetInfo -Wl,--wrap=cudaHostAlloc -Wl,--wrap=cudaFreeHost)
       add_test(NAME split_lend_complement_test COMMAND split_lend_complement_test)
       set_tests_properties(split_lend_complement_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+      if(STRATA_GEOMETRY STREQUAL "q4_lite")
+        # STRATA_TOPK_SPLIT_AT when its graph finds no VRAM: the verifier's own capture path, no GPU needed
+        add_executable(qsa_topk_fallback_test tests/core/qsa_topk_fallback_test.cpp)
+        target_link_libraries(qsa_topk_fallback_test PRIVATE strata_engine)
+        foreach(fn IN ITEMS GetDevice GetDeviceCount GetDeviceProperties GetDeviceProperties_v2 DeviceGetAttribute
+                GetLastError PeekAtLastError MemGetInfo Malloc Free HostAlloc FreeHost HostGetDevicePointer Memset
+                MemsetAsync Memcpy MemcpyAsync StreamCreateWithFlags StreamDestroy StreamSynchronize StreamQuery
+                StreamWaitEvent StreamBeginCapture StreamEndCapture EventCreate EventCreateWithFlags EventDestroy
+                EventRecord GetSymbolAddress LaunchKernel GraphInstantiate GraphUpload GraphLaunch GraphDestroy
+                GraphExecDestroy)
+          target_link_options(qsa_topk_fallback_test PRIVATE -Wl,--wrap=cuda${fn})
+        endforeach()
+        add_test(NAME qsa_topk_fallback_test COMMAND qsa_topk_fallback_test)
+        set_tests_properties(qsa_topk_fallback_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+      endif()
     endif()
   endif()
   # #477: the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
@@ -549,6 +595,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # v100/gdn-chunk: the chunked Volta GDN prompt recurrence.  The dispatch (src/prefill/kernels.cu) is
     # Volta-only (cc 7.0) and gated on STRATA_EXPERIMENTAL_SM60; the path itself stays opt-in (STRATA_GDN_CHUNK).
     target_sources(strata_prefill PRIVATE src/prefill/gdn_chunk.cu)
+    if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+      target_sources(strata_prefill PRIVATE src/prefill/tp2_prefill_q4.cu)
+    endif()
   endif()
   if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
     target_compile_definitions(strata_prefill PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)
@@ -557,7 +606,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(tune_hipblaslt ../terminal/tools/hip/tune_hipblaslt.cpp)
     target_link_libraries(tune_hipblaslt PRIVATE hip::host roc::hipblas roc::hipblaslt)
   endif()
-  if(STRATA_ENABLE_HIP AND STRATA_ROCBLAS_AVAILABLE)
+  if((STRATA_ENABLE_HIP OR STRATA_HIP_GFX906) AND STRATA_ROCBLAS_AVAILABLE)
     # the prompt path's rocBLAS solution table (STRATA_ROCBLAS_TUNING; tools/hip/tune_rocblas makes one)
     target_compile_definitions(strata_prefill PRIVATE STRATA_ROCBLAS_AVAILABLE=1)
     target_link_libraries(strata_prefill PRIVATE roc::rocblas)
@@ -1048,6 +1097,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(hc_q8_stream_test tests/cuda/hc_q8_stream_test.cu)
     target_link_libraries(hc_q8_stream_test PRIVATE strata_prefill )
     add_test(NAME hc_q8_stream COMMAND hc_q8_stream_test)
+    if(STRATA_Q4_SM120_FILL_BUILD)
+      # hc_read.cu against the engine's chain, byte for byte, and both on the clock (needs a compute capability 9.0+ card)
+      add_executable(hc_check EXCLUDE_FROM_ALL tests/cuda/hc_check.cu)
+      target_link_libraries(hc_check PRIVATE strata_kernels)
+    endif()
     set_tests_properties(hc_q8_stream PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # native_expert_grouped's group stride and fused SwiGLU + q8_1, bitwise vs the launches before them (GPU, synthetic,
@@ -1085,6 +1139,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME native_i8_q3k COMMAND native_i8_parity --q3k)
     set_tests_properties(native_i8_q3k PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
       ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=1;STRATA_R9700_Q4=0")
+    add_test(NAME native_i8_q3k_rdna23 COMMAND native_i8_parity --q3k)
+    set_tests_properties(native_i8_q3k_rdna23 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+      ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=1;STRATA_RDNA23=1;STRATA_R9700_Q4=0")
     add_test(NAME native_i8_q3k_prompt_off COMMAND native_i8_parity --q3k-prompt-off)
     set_tests_properties(native_i8_q3k_prompt_off PROPERTIES SKIP_RETURN_CODE 77
       ENVIRONMENT "STRATA_EXPERT_I8=0;STRATA_EXPERT_I8_KQUANTS=1;STRATA_R9700_Q4=0")
@@ -1461,7 +1518,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   # Plan v0.3 P0.1: working-set lock of a host region (CPU only).
   add_executable(platform_memory_test src/platform/memory_test.cpp)
-  target_link_libraries(platform_memory_test PRIVATE strata_core ${_strata_gpu_runtime_target})
+  target_link_libraries(platform_memory_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME platform_memory_test COMMAND platform_memory_test)
   set_tests_properties(platform_memory_test PROPERTIES SKIP_RETURN_CODE 77)   # the system refused to lock the region (small memory-lock limit): skipped, with the reason printed
 
@@ -1479,7 +1536,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # #3350 / #3470: the conversation copy streams and events are pooled across short-lived threads (needs a device, else skips)
   add_executable(conversation_copy_streams_test src/core/conversation_copy_streams_test.cpp)
   target_include_directories(conversation_copy_streams_test PRIVATE include)
-  target_link_libraries(conversation_copy_streams_test PRIVATE strata_core ${_strata_gpu_runtime_target})
+  target_link_libraries(conversation_copy_streams_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME conversation_copy_streams_test COMMAND conversation_copy_streams_test)
   set_tests_properties(conversation_copy_streams_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 

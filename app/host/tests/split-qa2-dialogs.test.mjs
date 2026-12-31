@@ -6,13 +6,26 @@ import { readFile } from 'node:fs/promises';
 
 const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));
 
-test('every dialog the menu opens closes the menu first, and the task dialogs stay mounted while it is closed', async () => {
-  const tree = await read('../src/app/TaskTree.tsx');
-  assert.match(tree, /import \{ pushToast, setNavOpen \} from '\.\.\/lib\/store'/);
-  for (const opener of ['setEditor(blankTask())', 'setEditor({ ...t })', 'setRemove(t)']) assert.ok(tree.includes(`setNavOpen(false); ${opener}`), `${opener} closes the menu`);
-  assert.match(tree, /if \(collapsed\)\n\s+return dialogs;/, 'a closed menu still renders the dialogs');
+test('the sidebar closes before dialogs open and before navigating to the Tasks board', async () => {
   const side = await read('../src/app/Sidebar.tsx');
-  for (const opener of ['setRenameId(menuId)', 'setDeleteId(menuId)', 'setRecentOpen(true)', 'setRemoveWorkspaceId(w.id)', 'setRenameWsId(w.id)', 'setQuitOpen(true)']) assert.ok(side.includes(`setNavOpen(false); ${opener}`), `${opener} closes the menu`);
+  assert.match(side, /<NavLink route="tasks"/);
+  assert.match(side, /href=\{href\(route\)\}[^>]*onClick=\{\(\) => setNavOpen\(false\)\}/);
+  for (const opener of ['setMoveId(menuId)', 'setDeleteDamagedId(id)', 'setRenameId(menuId)', 'setDeleteId(menuId)', 'setRecentOpen(true)', 'setRemoveWorkspaceId(w.id)', 'setRenameWsId(w.id)', 'setQuitOpen(true)']) assert.ok(side.includes(`setNavOpen(false); ${opener}`), `${opener} closes the menu`);
+});
+
+test('the Tasks screen owns the editor and delete confirmation independently of the sidebar and card menu', async () => {
+  const page = await read('../src/screens/Tasks.tsx');
+  const board = await read('../src/components/TaskBoard.tsx');
+  assert.match(page, /const create = \(\) => open\(blank\(\)\)/);
+  assert.match(page, /onClick=\{create\}/);
+  assert.match(page, /onClick=\{\(\) => open\(currentTask\)\}/);
+  assert.match(page, /<TaskEditor task=\{editor\} onClose=\{closeEditor\}/);
+  assert.match(page, /<TaskBoard[^>]*[\s\S]*?onManage=\{manage\}/);
+  assert.match(board, /actions.onManage\(task, e.currentTarget\)/);
+  assert.match(page, /setMenu\(null\);\s+choose\(\);/);
+  assert.match(page, /ask\(task, 'remove'\), locked/);
+  assert.match(page, /<Btn data-initial-focus disabled=\{busy\}[^\n]*\s*\{remove \? tr\('Keep task'\)/);
+  assert.match(page, /disabled=\{busy \|\| target.status === 'running'\}/);
 });
 
 test('a surface that opens moves the keyboard in even when animation frames are held back', async () => {

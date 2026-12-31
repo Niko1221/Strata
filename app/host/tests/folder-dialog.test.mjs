@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chooseFolder, cleanChosenPath, typedFolder, windowsFolderScript } from '../server/folder-dialog.mjs';
+import { chooseFolder, cleanChosenPath, typedFolder } from '../server/folder-dialog.mjs';
 
 const HOST_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const failure = (code) => Object.assign(new Error(`exit ${code}`), { code });
@@ -22,32 +22,23 @@ test('macOS keeps the osascript chooser and treats any dismissal as a cancel', a
   assert.deepEqual(await chooseFolder('Pick', { platform: 'darwin', run: c.run(failure(1)) }), { cancelled: true });
 });
 
-test('Windows uses a PowerShell FolderBrowserDialog passed as an encoded command', async () => {
-  const c = recorder();
-  const result = await chooseFolder("Don't panic", { platform: 'win32', run: c.run('C:\\Users\\me\\Skills\r\n') });
+test('Windows uses the native Win32 IFileOpenDialog shell bridge with zero PowerShell spawns (#12270)', async () => {
+  const prompts = [];
+  const result = await chooseFolder("Don't panic", {
+    platform: 'win32',
+    windowsDialog: async prompt => { prompts.push(prompt); return { ok: true, path: 'C:\\Users\\me\\Skills\\' }; },
+  });
   assert.deepEqual(result, { path: 'C:\\Users\\me\\Skills' });
-  assert.match(c.seen[0].command, /powershell\.exe$/i);
-  assert.ok(c.seen[0].args.includes('-STA'));
-  const script = Buffer.from(c.seen[0].args.at(-1), 'base64').toString('utf16le');
-  assert.equal(script, windowsFolderScript("Don't panic"));
-  assert.match(script, /FolderBrowserDialog/);
-  assert.match(script, /Description = 'Don''t panic'/);
-  assert.deepEqual(await chooseFolder('Pick', { platform: 'win32', run: c.run('') }), { cancelled: true });
-  const missing = await chooseFolder('Pick', { platform: 'win32', run: c.run(failure('ENOENT')) });
-  assert.equal(missing.unavailable, true);
-  // A window that fails after it was started no longer ends in an error with no way on (AGENT-LOST, item 11): the app asks for the path.
-  const failed = await chooseFolder('Pick', { platform: 'win32', run: c.run(failure(2)) });
-  assert.equal(failed.unavailable, true); assert.match(failed.reason, /Type the folder path/);
-  const nodialog = await chooseFolder('Pick', { platform: 'win32', run: c.run('NODIALOG' + String.fromCharCode(13, 10)) });
-  assert.equal(nodialog.unavailable, true); assert.match(nodialog.reason, /Type the folder path/);
-});
-
-test('the generated PowerShell parses without errors', { skip: process.platform !== 'win32' && 'needs Windows PowerShell to parse the script (Windows only)' }, () => {
-  const shell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const out = execFileSync(shell,
-    ['-NoProfile', '-NonInteractive', '-Command', '$e=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:SCRIPT,[ref]$null,[ref]$e); $e.Count'],
-    { encoding: 'utf8', env: { ...process.env, SCRIPT: windowsFolderScript('Choose a folder for Strata') }, windowsHide: true }).trim();
-  assert.equal(out, '0');
+  assert.deepEqual(prompts, ["Don't panic"]);
+  assert.deepEqual(await chooseFolder('Pick', { platform: 'win32', windowsDialog: async () => ({ ok: true, cancelled: true }) }), { cancelled: true });
+  const noBridge = await chooseFolder('Pick', { platform: 'win32', windowsDialog: async () => null });
+  assert.equal(noBridge.unavailable, true);
+  assert.match(noBridge.reason, /Type the folder path/);
+  const failed = await chooseFolder('Pick', { platform: 'win32', windowsDialog: async () => ({ ok: false, error: 'COM init failed' }) });
+  assert.equal(failed.unavailable, true);
+  assert.equal(failed.failed, true);
+  assert.match(failed.reason, /Type the folder path/);
+  assert.equal(failed.detail, 'COM init failed');
 });
 
 test('Linux tries zenity, falls back to kdialog, then reports that none exists', async () => {
@@ -127,13 +118,20 @@ test('the host accepts a typed folder path for the picker and for adding a skill
     r = await post('/api/workspaces/pick', { path: join(skill, 'nope') });
     assert.equal(r.status, 400);
     assert.match((await r.json()).error, /does not exist/);
-    r = await post('/api/skills/add', { path: skill });
+    r = await post('/api/skills/preview', { path: skill });
     assert.equal(r.status, 400);
     assert.match((await r.json()).error, /no SKILL\.md/);
     await writeFile(join(skill, 'SKILL.md'), '---\nname: Typed\n---\nbody\n');
-    r = await post('/api/skills/add', { path: skill });
+    r = await post('/api/skills/preview', { path: skill });
     assert.equal(r.status, 200);
-    assert.ok((await r.json()).added);
+    const preview = await r.json();
+    assert.equal(preview.folder, skill);
+    assert.equal(preview.body, 'body');
+    r = await post('/api/skills/add', { token: preview.token });
+    assert.equal(r.status, 200);
+    const result = await r.json();
+    assert.ok(result.added);
+    assert.equal(result.skills.find(s => s.id === result.id).enabled, false);
   } finally {
     child.kill();
     await rm(skill, { recursive: true, force: true });
@@ -141,42 +139,10 @@ test('the host accepts a typed folder path for the picker and for adding a skill
   }
 });
 
-// QA report F06: a Windows folder window that never opens must not leave the button disabled forever.
-import { EventEmitter } from 'node:events';
-import { watchedWindowsDialog } from '../server/folder-dialog.mjs';
-function fakeShell() {
-  const child = new EventEmitter(); child.stdout = new EventEmitter(); child.killed = false; child.kill = () => { child.killed = true; };
-  return { child, spawnProcess: () => child };
-}
-test('Windows: no READY from the dialog script means the host gives up and the app asks for the path', async () => {
-  const f = fakeShell();
-  const result = await watchedWindowsDialog('powershell.exe', [], { readyMs: 30, spawnProcess: f.spawnProcess });
-  assert.deepEqual(result, { noDialog: true }); assert.equal(f.child.killed, true, 'the stuck PowerShell is ended');
-  const answer = await chooseFolder('Pick', { platform: 'win32', windowsDialog: async () => ({ noDialog: true }) });
-  assert.equal(answer.unavailable, true); assert.match(answer.reason, /Type the folder path/);
-});
-test('Windows: once READY has come the person may take their time, and the answer is read without the READY line', async () => {
-  const f = fakeShell();
-  const pending = watchedWindowsDialog('powershell.exe', [], { readyMs: 30, spawnProcess: f.spawnProcess });
-  f.child.stdout.emit('data', 'READY\r\n');
-  await new Promise(r => setTimeout(r, 80));   // longer than readyMs: still waiting, not given up
-  assert.equal(f.child.killed, false);
-  f.child.stdout.emit('data', 'C:\Users\me\Skills'); f.child.emit('close', 0);
-  const done = await pending;
-  const answer = await chooseFolder('Pick', { platform: 'win32', windowsDialog: async () => done });
-  assert.deepEqual(answer, { path: 'C:\Users\me\Skills' });
-  const cancelled = await chooseFolder('Pick', { platform: 'win32', windowsDialog: async () => ({ stdout: 'READY\r\n' }) });
-  assert.deepEqual(cancelled, { cancelled: true });
-});
-test('Windows: a PowerShell that is missing or fails is reported as before', async () => {
-  const f = fakeShell();
-  const missing = watchedWindowsDialog('powershell.exe', [], { spawnProcess: f.spawnProcess });
-  f.child.emit('error', Object.assign(new Error('x'), { code: 'ENOENT' }));
-  await assert.rejects(missing, e => e.code === 'ENOENT');
-  const g = fakeShell(); const failed = watchedWindowsDialog('powershell.exe', [], { spawnProcess: g.spawnProcess });
-  g.child.emit('close', 1);
-  // Ended by security software before any window opened (#3831): the app asks for the path instead of an error.
-  assert.deepEqual(await failed, { noDialog: true });
-  const h = fakeShell(); const late = watchedWindowsDialog('powershell.exe', [], { spawnProcess: h.spawnProcess });
-  h.child.stdout.emit('data', 'READY\n'); h.child.emit('close', 1); await assert.rejects(late, e => e.code === 1);
+// Windows dialog exceptions also fall back cleanly to typing the path.
+test('Windows: an error from the native folder dialog bridge asks for a typed path', async () => {
+  const answer = await chooseFolder('Pick', { platform: 'win32', windowsDialog: async () => { throw new Error('bridge closed'); } });
+  assert.equal(answer.unavailable, true);
+  assert.equal(answer.failed, true);
+  assert.match(answer.reason, /Type the folder path/);
 });

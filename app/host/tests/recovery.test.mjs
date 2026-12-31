@@ -70,12 +70,13 @@ test('no address to read is an ordinary start, not an error', () => {
   assert.equal(lib.startRecovery(), 0);
 });
 
-test('the page reads the mark before the first render, and the chat honours it', () => {
+// What the chat then shows: page-details.test.mjs.
+test('the page reads the mark before the first render, and a preview the person opens ends the deferral', () => {
   const main = readFileSync(resolve(root, 'src/main.tsx'), 'utf8');
   assert.ok(main.indexOf('startRecovery();') > 0 && main.indexOf('startRecovery();') < main.indexOf('createRoot(el).render'));
   const chat = readFileSync(resolve(root, 'src/screens/Chat.tsx'), 'utf8');
-  assert.match(chat, /setSelectedPreview\(session && previewsDeferred\(session\.id\) \|\|/);
-  assert.match(chat, /function openPreview\(item: PreviewArtifact\) \{\s*endPreviewDeferral\(\);/);
+  const openPreview = chat.slice(chat.indexOf('function openPreview(item: PreviewArtifact, byPage = false)'), chat.indexOf('const replyWasStreaming'));
+  assert.match(openPreview, /getState\(\)\.activeSession\) \{[\s\S]*?return;\s*\}\s*endPreviewDeferral\(\);/);
   assert.match(chat, /function selectPreview\(id: string\) \{\s*endPreviewDeferral\(\);/);
 });
 

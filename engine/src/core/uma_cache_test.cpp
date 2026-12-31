@@ -109,13 +109,36 @@ int main() {
         CHECK(uma_pinned_complement_cap_bytes(kv * 14) > 0);                  // 14 sessions: 1.05 GiB left
         CHECK(uma_pinned_complement_budget_bytes(kv * 5) == uma_pinned_complement_cap_bytes(kv * 5));   // above zero the budget is the cap itself
     }
-    // 96/32 BIOS split carve-out all-VRAM mode on Windows gfx1151
+    // 96/32 BIOS split carve-out all-VRAM mode on Windows & Linux gfx1151 (A19 / #9719)
     CHECK(uma_carveout_all_vram_default(true, true, false, 31 * GiB, 104 * GiB, 20 * GiB));
-    CHECK(!uma_carveout_all_vram_default(true, true, false, 63 * GiB, 63 * GiB, 20 * GiB));    // 64/64 split keeps host arena
-    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 50 * GiB, 20 * GiB));    // small GPU pool
-    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 64 * GiB, 52 * GiB));    // experts do not fit with 16 GiB headroom
-    CHECK(!uma_carveout_all_vram_default(true, false, false, 31 * GiB, 104 * GiB, 20 * GiB));  // prefill borrows cache slots
-    CHECK(!uma_carveout_all_vram_default(false, true, false, 31 * GiB, 104 * GiB, 20 * GiB));  // non-gfx1151 / Linux
+    CHECK(uma_carveout_all_vram_default(true, true, false, 31 * GiB, 87 * GiB, 20 * GiB));      // #9719 Linux 96/32 exact report
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 63 * GiB, 63 * GiB, 20 * GiB));     // 64/64 split keeps host arena
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 40 * GiB, 87 * GiB, 20 * GiB));     // >= 40 GiB host keeps standard rule
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 50 * GiB, 20 * GiB));     // small GPU pool
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 64 * GiB, 52 * GiB));     // experts do not fit with 16 GiB headroom
+    CHECK(!uma_carveout_all_vram_default(true, false, false, 31 * GiB, 104 * GiB, 20 * GiB));   // prefill borrows cache slots
+    CHECK(!uma_carveout_all_vram_default(false, true, false, 31 * GiB, 104 * GiB, 20 * GiB));   // non-gfx1151
+    // A19 (#9719): Linux 96/32 carve-out skips host MemAvailable clamp, while 64/64 and small pools keep it
+    CHECK(uma_carveout_skip_host_ram_clamp(true, 31 * GiB, 87 * GiB, 20 * GiB));
+    CHECK(uma_carveout_skip_host_ram_clamp(true, 31 * GiB, 60 * GiB, 44 * GiB));
+    CHECK(!uma_carveout_skip_host_ram_clamp(true, 31 * GiB, 60 * GiB, 45 * GiB));               // lacks 16 GiB headroom
+    CHECK(!uma_carveout_skip_host_ram_clamp(true, 63 * GiB, 63 * GiB, 20 * GiB));               // 64/64 split keeps clamp
+    CHECK(!uma_carveout_skip_host_ram_clamp(true, 31 * GiB, 59 * GiB, 20 * GiB));               // < 60 GiB carve-out keeps clamp
+    CHECK(!uma_carveout_skip_host_ram_clamp(false, 31 * GiB, 87 * GiB, 20 * GiB));              // non-gfx1151 keeps clamp
+    CHECK(!uma_carveout_skip_host_ram_clamp(true, 31 * GiB, 87 * GiB, 0));                      // unknown expert_bytes keeps clamp
+    // #12545: two 524K slim slot sessions drop free VRAM from ~83 GiB to 59.38 GiB (< 60 GiB) on a 96/32 BIOS split;
+    // pre-slot pool reading identifies the 96 GiB carve-out while current free reading verifies experts + 16 GiB fit.
+    {
+        const uint64_t pre_slot_free = 83 * GiB;
+        const uint64_t post_slot_free = 59 * GiB + (380ull << 20);
+        const uint64_t compact_experts = 11 * GiB + (350ull << 20);
+        CHECK(uma_carveout_skip_host_ram_clamp(true, 31 * GiB, post_slot_free, compact_experts, pre_slot_free));
+        CHECK(uma_carveout_all_vram_default(true, true, false, 31 * GiB, post_slot_free, compact_experts, pre_slot_free));
+        // Current free reading still guards headroom (45 GiB + 16 GiB > 59.38 GiB -> false).
+        CHECK(!uma_carveout_skip_host_ram_clamp(true, 31 * GiB, post_slot_free, 45 * GiB, pre_slot_free));
+        // 64/64 split still keeps clamp even with large pre-slot free reading.
+        CHECK(!uma_carveout_skip_host_ram_clamp(true, 63 * GiB, post_slot_free, compact_experts, pre_slot_free));
+    }
     if (fails == 0) std::printf("uma_cache_test: all checks passed\n");
     return fails == 0 ? 0 : 1;
 }

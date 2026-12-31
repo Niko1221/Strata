@@ -24,6 +24,7 @@
 #include <cfloat>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <thread>
 
@@ -59,6 +60,30 @@ __device__ __forceinline__ uint16_t to16(float f, int fp16) {
 #else
     (void) fp16;
     return bfr(f);
+#endif
+}
+
+__device__ __forceinline__ float vis_expf(float x) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(__CUDA_ARCH__)
+    return __expf(x);
+#else
+    return expf(x);
+#endif
+}
+
+__device__ __forceinline__ float vis_fdivf(float a, float b) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(__CUDA_ARCH__)
+    return __fdividef(a, b);
+#else
+    return a / b;
+#endif
+}
+
+__device__ __forceinline__ void vis_sincosf(float x, float* sn, float* cs) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(__CUDA_ARCH__)
+    __sincosf(x, sn, cs);
+#else
+    sincosf(x, sn, cs);
 #endif
 }
 
@@ -161,18 +186,47 @@ __global__ void patchify_kernel(const uint8_t* __restrict__ rgb, int width, int 
     if (e >= 3 * pp) return;
     const int c = e / pp, r = e % pp, y = (i / gw) * p + r / p, x = (i % gw) * p + r % p;
     const float u = (float) rgb[((size_t) y * width + x) * 3 + c];
-    out[(size_t) i * 3 * pp + e] = to16(__fdiv_rn(__fsub_rn(__fdiv_rn(u, 255.0f), 0.5f), 0.5f), fp16);
+    out[(size_t) i * 3 * pp + e] = to16(fmaf(u, 2.0f / 255.0f, -1.0f), fp16);
 }
 
 // x[r] += y[r] (y null: nothing) + bias
 __global__ void add_rows_kernel(float* __restrict__ x, const float* __restrict__ y, int ldy,
                                 const uint16_t* __restrict__ bias, int dim) {
     const int r = blockIdx.x;
+    float* xr = x + (size_t) r * dim;
+    const float* yr = y != nullptr ? (y + (size_t) r * ldy) : nullptr;
+    if (((dim & 3) == 0) && (yr == nullptr || (ldy & 3) == 0) &&
+        (((uintptr_t) xr & 15u) == 0u) && (yr == nullptr || ((uintptr_t) yr & 15u) == 0u) &&
+        (bias == nullptr || ((uintptr_t) bias & 7u) == 0u)) {
+        const int dim4 = dim >> 2;
+        float4* x4 = reinterpret_cast<float4*>(xr);
+        const float4* y4 = reinterpret_cast<const float4*>(yr);
+        const uint2* b4 = reinterpret_cast<const uint2*>(bias);
+        for (int e4 = threadIdx.x; e4 < dim4; e4 += blockDim.x) {
+            float4 v = x4[e4];
+            if (y4 != nullptr) {
+                const float4 yv = y4[e4];
+                v.x += yv.x;
+                v.y += yv.y;
+                v.z += yv.z;
+                v.w += yv.w;
+            }
+            if (b4 != nullptr) {
+                const uint2 bv = b4[e4];
+                v.x += bf((uint16_t) (bv.x & 0xffffu));
+                v.y += bf((uint16_t) (bv.x >> 16));
+                v.z += bf((uint16_t) (bv.y & 0xffffu));
+                v.w += bf((uint16_t) (bv.y >> 16));
+            }
+            x4[e4] = v;
+        }
+        return;
+    }
     for (int e = threadIdx.x; e < dim; e += blockDim.x) {
-        float v = x[(size_t) r * dim + e];
-        if (y != nullptr) v += y[(size_t) r * ldy + e];
+        float v = xr[e];
+        if (yr != nullptr) v += yr[e];
         if (bias != nullptr) v += bf(bias[e]);
-        x[(size_t) r * dim + e] = v;
+        xr[e] = v;
     }
 }
 
@@ -180,11 +234,42 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x, const uint16_t* __re
                                uint16_t* __restrict__ out, int fp16) {
     const int r = blockIdx.x;
     const float* xr = x + (size_t) r * dim;
+    uint16_t* orow = out + (size_t) r * dim;
+    const bool vec4 = ((dim & 3) == 0) && (((uintptr_t) xr & 15u) == 0u) &&
+                      (((uintptr_t) w & 7u) == 0u) && (((uintptr_t) orow & 7u) == 0u);
     float ss = 0.0f;
-    for (int e = threadIdx.x; e < dim; e += blockDim.x) ss += xr[e] * xr[e];
+    if (vec4) {
+        const int dim4 = dim >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (int e4 = threadIdx.x; e4 < dim4; e4 += blockDim.x) {
+            const float4 v = x4[e4];
+            ss = fmaf(v.x, v.x, ss);
+            ss = fmaf(v.y, v.y, ss);
+            ss = fmaf(v.z, v.z, ss);
+            ss = fmaf(v.w, v.w, ss);
+        }
+    } else {
+        for (int e = threadIdx.x; e < dim; e += blockDim.x) ss += xr[e] * xr[e];
+    }
     ss = block_reduce(ss, false);
-    const float rs = rsqrtf(ss / (float) dim + eps);
-    for (int e = threadIdx.x; e < dim; e += blockDim.x) out[(size_t) r * dim + e] = to16(bf(w[e]) * (xr[e] * rs), fp16);
+    const float rs = rsqrtf(vis_fdivf(ss, (float) dim) + eps);
+    if (vec4) {
+        const int dim4 = dim >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const uint2* w4 = reinterpret_cast<const uint2*>(w);
+        uint2* o4 = reinterpret_cast<uint2*>(orow);
+        for (int e4 = threadIdx.x; e4 < dim4; e4 += blockDim.x) {
+            const float4 v = x4[e4];
+            const uint2 wv = w4[e4];
+            const uint32_t o0 = to16(bf((uint16_t) (wv.x & 0xffffu)) * (v.x * rs), fp16);
+            const uint32_t o1 = to16(bf((uint16_t) (wv.x >> 16)) * (v.y * rs), fp16);
+            const uint32_t o2 = to16(bf((uint16_t) (wv.y & 0xffffu)) * (v.z * rs), fp16);
+            const uint32_t o3 = to16(bf((uint16_t) (wv.y >> 16)) * (v.w * rs), fp16);
+            o4[e4] = make_uint2(o0 | (o1 << 16), o2 | (o3 << 16));
+        }
+    } else {
+        for (int e = threadIdx.x; e < dim; e += blockDim.x) orow[e] = to16(bf(w[e]) * (xr[e] * rs), fp16);
+    }
 }
 
 // a piece's rows of wqkv's output (+ bias, rounded to BF16/FP16 as the reference's linear) into qkv, q and k rotated: the
@@ -200,7 +285,7 @@ __global__ void qkv_rope_kernel(const float* __restrict__ y, const uint16_t* __r
         const float x1 = bf(bfr(yr[base + d] + bf(bias[base + d])));
         const float x2 = bf(bfr(yr[base + d + half] + bf(bias[base + d + half])));
         float sn, cs;
-        sincosf((float) (d < nf ? row : col) * inv_freq[d % nf], &sn, &cs);
+        vis_sincosf((float) (d < nf ? row : col) * inv_freq[d % nf], &sn, &cs);
         o[base + d] = to16(x1 * cs - x2 * sn, fp16);
         o[base + d + half] = to16(x2 * cs + x1 * sn, fp16);
     }
@@ -223,10 +308,10 @@ __global__ void __launch_bounds__(kSmT) softmax_kernel(const float* __restrict__
 #pragma unroll
     for (int k = 0; k < kSmPer; ++k) {
         const int e = threadIdx.x + k * kSmT;
-        v[k] = e < n ? expf(v[k] - m) : 0.0f;
+        v[k] = e < n ? vis_expf(v[k] - m) : 0.0f;
         sum += v[k];
     }
-    const float inv = 1.0f / block_reduce(sum, false);
+    const float inv = vis_fdivf(1.0f, block_reduce(sum, false));
 #pragma unroll
     for (int k = 0; k < kSmPer; ++k) {
         const int e = threadIdx.x + k * kSmT;
@@ -239,7 +324,7 @@ __global__ void silu_mul_kernel(const float* __restrict__ y, int inter, uint16_t
     const int r = blockIdx.y, e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= inter) return;
     const float gt = bf(bfr(y[(size_t) r * 2 * inter + e])), up = bf(bfr(y[(size_t) r * 2 * inter + inter + e]));
-    mid[(size_t) r * inter + e] = to16(bf(bfr(gt / (1.0f + expf(-gt)))) * up, fp16);
+    mid[(size_t) r * inter + e] = to16(bf(bfr(vis_fdivf(gt, 1.0f + vis_expf(-gt)))) * up, fp16);
 }
 
 // the aligner's input: block (bi, bj) of the m x m patches as one row, value c * m * m + kh * m + kw (F.unfold's
@@ -584,15 +669,49 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
         for (size_t i = 0; i < pew_n; ++i)
             small_host_[pe_w_off_ + i] = host_f32_to_f16(host_bf16_to_f32(small_host_[pe_w_off_ + i]));
     }
-    // the device side once: it is what stays (not lazy), or what a lazy tower's size is measured by
+    // Analytical device-memory footprint of acquire() so lazy towers reserve 0 MiB at startup (ALL GPUs 6..96 GB).
+    auto estimate_need_bytes = [&]() -> size_t {
+        const int L = cells_, hd = D / g.heads;
+        const int rb_e = 2048;
+        const int qb_e = std::max(16, (int) ((48u << 20) / ((size_t) max_n_ * 4)) / 16 * 16);
+        const size_t slot_e = std::max(block_n_, (size_t) 1 << 22);
+        const size_t y_n = (size_t) rb_e * std::max({3 * D, 2 * I, D});
+        const size_t qkv_n = std::max({(size_t) max_n_ * 3 * D,
+                                       (size_t) max_n_ * 3 * P * P + ((size_t) max_n_ * 3 * P * P + 1) / 2,
+                                       (size_t) L * D * M * M + (size_t) 2 * L * g.out});
+        auto a256 = [](size_t b) { return (b + 255u) & ~(size_t) 255u; };
+        size_t tot = a256(small_host_.size() * 2) + a256((size_t) (hd / 4) * 4);
+        tot += a256((size_t) max_n_ * D * sizeof(float));
+        tot += a256((size_t) max_n_ * D * sizeof(uint16_t));
+        tot += a256(qkv_n * sizeof(uint16_t));
+        tot += a256(y_n * sizeof(float));
+        tot += a256((size_t) max_n_ * D * sizeof(uint16_t));
+        tot += a256((size_t) rb_e * I * sizeof(uint16_t));
+        tot += a256((size_t) qb_e * max_n_ * sizeof(float));
+        tot += a256((size_t) qb_e * max_n_ * sizeof(uint16_t));
+        tot += 2 * a256(slot_e * sizeof(uint16_t));
+        tot += a256(kWs);
+        if (use_fp32_) {
+            const size_t fw = std::max({(size_t) 3 * D * D, (size_t) 2 * I * D, (size_t) D * 3 * P * P, slot_e});
+            const size_t fx = std::max({(size_t) max_n_ * 3 * P * P, (size_t) rb_e * std::max(D, I),
+                                        (size_t) L * D * M * M, (size_t) L * g.out, (size_t) qb_e * max_n_});
+            tot += a256(fw * sizeof(float)) + a256(fx * sizeof(float));
+        }
+        return tot + (4ull << 20);  // alignment slack across small tensors
+    };
+    if (lazy_reserve_mib >= 0) {
+        // Universal ALL-GPU elastic lazy mode: 0 MiB VRAM at startup; acquire() or expert-tail lend runs on demand.
+        dev_ = device;
+        lazy_ = true;
+        need_bytes_ = estimate_need_bytes();
+        dev_bytes_ = need_bytes_;
+        return true;
+    }
+    // Non-lazy (UMA or explicit --vision-resident): acquire once up front.
     if (!acquire(err)) return false;
     dev_ = device;
     lazy_ = false;
     need_bytes_ = dev_bytes_;
-    if (lazy_reserve_mib >= 0 && lazy_reserve_mib >= (int64_t) (dev_bytes_ >> 20) + kLazyMargin) {
-        free_device();   // (dev_bytes_ stays: what an encode will take)
-        lazy_ = true;
-    }
     return true;
 }
 
@@ -872,8 +991,8 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
         err = "vision: not loaded";
         return false;
     }
-    // a lazy tower takes its graphics memory now (a card another program just filled gets a few tries; the caller gives
-    // it back with release_device when the picture turn is over)
+    // a lazy tower takes its graphics memory now (or borrows expert-tail VRAM via lend_); if neither fits,
+    // falls back cleanly to multi-threaded CPU vision (70% CPU cap) instead of failing the request.
     for (int tries = 0; !ready_; ++tries) {
         if (acquire(err)) break;
         if (lend_ && !lent_) {   // no free graphics memory: the experts' slots lend the room for this picture turn
@@ -897,12 +1016,49 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
                 err += " (lending the experts' slots: " + e2 + ")";
             }
         }
-        if (tries >= 3) {
+        if (tries >= 2) {
+            // Automatic CPU fallback when free VRAM + lendable tail < ViT_min (never OOMs on tight 6 GB cards)
+            if (host_ != nullptr) {
+                std::fprintf(stderr, "ds4: GPU vision could not acquire %.0f MiB (%s); falling back to CPU vision\n",
+                             (double) need_bytes_ / 1048576.0, err.c_str());
+                const size_t host_n = al2_off_ + (size_t) g_.out * (size_t) g_.out;
+                if (host_cpu_.empty()) {
+                    host_cpu_.resize(host_n);
+                    if (use_fp16_) {
+                        auto f16_to_bf16 = [](uint16_t h) -> uint16_t {
+                            const uint32_t sign = ((uint32_t) (h & 0x8000u)) << 16;
+                            const uint32_t exp = (h >> 10) & 0x1Fu;
+                            const uint32_t man = h & 0x3FFu;
+                            float f = 0.0f;
+                            if (exp == 0) {
+                                f = std::ldexp((float) man, -24) * (sign ? -1.0f : 1.0f);
+                            } else if (exp == 31) {
+                                const uint32_t u = sign | 0x7F800000u | (man << 13);
+                                std::memcpy(&f, &u, 4);
+                            } else {
+                                const uint32_t u = sign | ((exp + 112u) << 23) | (man << 13);
+                                std::memcpy(&f, &u, 4);
+                            }
+                            return host_f32_to_bf16(f);
+                        };
+                        for (size_t i = 0; i < host_n; ++i) host_cpu_[i] = f16_to_bf16(host_[i]);
+                    } else {
+                        std::memcpy(host_cpu_.data(), host_, host_n * sizeof(uint16_t));
+                    }
+                }
+                std::string cerr;
+                if (encode_cpu(rgb, width, height, rows, n_h, n_w, cerr)) {
+                    err.clear();
+                    return true;
+                }
+                err = cerr;
+                return false;
+            }
             err = "vision: no graphics memory free for the picture tower (it takes " + std::to_string(need_bytes_ >> 20) +
                   " MiB for a picture turn: " + err + "); --vision-resident keeps it on the card";
             return false;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
     const VisionGeo& g = g_;
     const int D = g.dim, I = g.inter, P = g.patch, M = g.merge, hd = D / g.heads, H3 = 3 * D;

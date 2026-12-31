@@ -11,7 +11,6 @@ export const fileSize = (kb: number) => {
 };
 /** Human size for model files: keeps one decimal below 1 GB. */
 export const sizeGb = (n: number) => (n < 1 ? `${n.toFixed(1)} GB` : `${Math.round(n)} GB`);
-export const gbShort = (n: number) => n >= 100 ? `${Math.round(n)}` : `${n.toFixed(n < 10 ? 1 : 0)}`;
 export const pct = (n: number, digits = 0) => `${n.toFixed(digits)}%`;
 export const num = (n: number) => n.toLocaleString(localeTag());
 export const tps = (n: number) => n >= 1000 ? `${Math.round(n).toLocaleString(localeTag())}` : n.toFixed(1);
@@ -91,45 +90,6 @@ export function tokens(n: number | null | undefined): string {
     return `${Math.round(n)}`;
 }
 export const contextLabel = (max: number) => (max >= 1024 ? `${Math.round(max / 1024)}K` : `${max}`);
-/**
- * Whether a model can actually run on this computer.
- *
- * A variant carries its requirement as a RAM class range; the machine has one
- * figure. Turning that into three plain words is the whole job of the Models
- * screen — "48 GB RAM class" asks the reader to know their own memory and do the
- * comparison themselves, which is precisely what someone who finds computers
- * intimidating cannot do.
- */
-export type Fit = 'good' | 'tight' | 'too-large';
-export function fitFor(ramClass: {
-    minGb: number;
-    maxGb: number;
-}, memoryGb: number): Fit {
-    if (memoryGb >= ramClass.maxGb)
-        return 'good';
-    if (memoryGb >= ramClass.minGb)
-        return 'tight';
-    return 'too-large';
-}
-export const FIT_LABEL: Record<Fit, string> = {
-    good: 'Likely to fit (estimate)',
-    tight: 'Memory may be tight (estimate)',
-    'too-large': 'Exceeds estimated memory budget',
-};
-/**
- * A rough wall-clock estimate for fetching a model.
- *
- * Downloads dominate the time the setup wizard and the Models screen are asking
- * about, and both need to give the same answer — a figure that differs between
- * two screens describing the same download is worse than no figure. Kept here so
- * there is one formula rather than two.
- *
- * Deliberately coarse: it is rounded to whole minutes and floored at 2, because
- * a precise-looking number from an unknown connection is a false promise.
- */
-export function downloadMinutes(gb: number): number {
-    return Math.max(2, Math.round(1 + gb * 1.2));
-}
 export function clamp(n: number, min = 0, max = 1): number {
     return Math.min(max, Math.max(min, n));
 }

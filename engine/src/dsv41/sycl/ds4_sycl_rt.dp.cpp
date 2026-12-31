@@ -42,6 +42,10 @@
 #include <stdexcept>
 #include <unordered_map>
 
+namespace strata::ds4::sycl_w4 {
+void w4_on_device_free(const void* ptr) noexcept;
+}
+
 namespace strata::ds4::sycl_rt {
 
 namespace {
@@ -668,6 +672,55 @@ size_t audit_all_bundle_spills(int dev, bool print_report) {
     return total_spills;
 }
 
+size_t audit_w3_bundle_spills(int dev, size_t* w3_kernel_count_out, bool print_report) {
+    if (w3_kernel_count_out) *w3_kernel_count_out = 0;
+    const auto& api = ZeDynApi::get();
+    auto& q = queue_of(dev);
+    if (!api.loaded || !api.kernelGetProperties ||
+        q.get_backend() != sycl::backend::ext_oneapi_level_zero) {
+        return 0;
+    }
+    std::vector<sycl::kernel_id> ids;
+    try { ids = sycl::get_kernel_ids(); } catch (...) { return 0; }
+    std::vector<SpillEntry> entries;
+    size_t total_spills = 0;
+    int non_zero = 0;
+    for (const auto& kid : ids) {
+        const char* nm = kid.get_name();
+        if (!nm) continue;
+        const std::string s(nm);
+        if (s.find("sycl_w3") == std::string::npos && s.find("sycl_w4") == std::string::npos && s.find("3xe2") == std::string::npos) continue;
+        try {
+            auto bundle = sycl::get_kernel_bundle<sycl::bundle_state::executable>(
+                q.get_context(), {q.get_device()}, {kid});
+            if (!bundle.has_kernel(kid)) continue;
+            auto k = bundle.get_kernel(kid);
+            auto zk = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(k);
+            ze_kernel_properties_t props{};
+            props.stype = kZeStructKernelProperties;
+            if (api.kernelGetProperties(zk, &props) == kZeSuccess) {
+                entries.push_back(SpillEntry{s, props.spillMemSize, props.privateMemSize});
+                total_spills += props.spillMemSize;
+                if (props.spillMemSize > 0) ++non_zero;
+            }
+        } catch (...) {
+        }
+    }
+    if (w3_kernel_count_out) *w3_kernel_count_out = entries.size();
+    if (print_report) {
+        std::fprintf(stderr, "[dsv41-sycl-w3-spills] device=%s w3_kernels=%zu nonzero=%d total_spill=%zu B\n",
+                     device_info(dev).name.c_str(), entries.size(), non_zero, total_spills);
+        for (const auto& e : entries) {
+            if (e.spill_bytes > 0) {
+                std::fprintf(stderr, "  W3 SPILL=%6u B  priv=%6u B  %s\n",
+                             e.spill_bytes, e.private_bytes, e.name.c_str());
+            }
+        }
+        std::fflush(stderr);
+    }
+    return total_spills;
+}
+
 void launch_pred_proj(int T, const float* x, int D, float* out, cudaStream_t s) noexcept {
     if (T <= 0 || D <= 0 || !x || !out) return;
     try {
@@ -799,7 +852,9 @@ cudaError_t malloc_device(void** ptr, size_t bytes) noexcept {
     try {
         const int d = current_device();
         auto& q = queue_of(d);
-        void* p = sycl::aligned_alloc_device(256, std::max<size_t>(bytes, 256u), q);
+        // Reserve +256 B readable tail padding so Xe2 ESIMD raw gather loads (+64 B tail)
+        // never cross an unmapped 4 KB / 64 KB GPU page boundary on page-multiple weight buffers.
+        void* p = sycl::aligned_alloc_device(256, std::max<size_t>(bytes, 256u) + 256u, q);
         if (!p) return (tl_last_err = cudaErrorMemoryAllocation);
         {
             std::lock_guard<std::mutex> lk(rt().alloc_mu);
@@ -814,6 +869,7 @@ cudaError_t malloc_device(void** ptr, size_t bytes) noexcept {
 
 cudaError_t free_device(void* ptr) noexcept {
     if (!ptr) return cudaSuccess;
+    strata::ds4::sycl_w4::w4_on_device_free(ptr);
     try {
         int d = current_device();
         {

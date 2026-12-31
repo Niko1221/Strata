@@ -1,0 +1,218 @@
+/* Downloads and the inline transfer in "Use model files I have". The shared
+   dialog supplies the single translucent backdrop and focus boundary. */
+.dialog-surface.downloads-dialog {
+  width: min(836px, 100%);
+  border-radius: 20px;
+  background: var(--ui-paper);
+  container: downloads / inline-size;
+}
+.downloads-dialog > .dialog-head {
+  padding: 18px 24px;
+  background: var(--ui-paper);
+  border-bottom-color: var(--ui-rule);
+  box-shadow: none;
+}
+.downloads-dialog .dialog-head h2 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 22px;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -.025em;
+  overflow-wrap: anywhere;
+}
+.downloads-dialog .dialog-head small {
+  display: block;
+  margin-top: 4px;
+  font-size: 14px;
+  font-weight: 400;
+  letter-spacing: normal;
+  color: var(--st-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.dl-stamp {
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--st-ink);
+}
+.downloads-dialog > .dialog-body {
+  padding: var(--ui-inset) 24px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 14px;
+}
+.dl-dock-meta { max-width: 46%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dl-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ui-inset); }
+.dl-list .empty { min-height: 248px; }
+.dl-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px;
+  margin: 0 2px 9px;
+  color: var(--st-ink);
+  font-size: 16px;
+  line-height: 1.4;
+  font-weight: 500;
+}
+.dl-heading > span {
+  font-weight: 500;
+  color: var(--st-ink-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.dl-heading > button, .dl-heading small { margin-inline-start: auto; }
+.dl-heading small { color: var(--st-ink-muted); font-weight: 400; font-size: 14px; }
+.dl-issues .dl-heading :is(span,svg), .dl-row[data-state=failed] .dl-title span { color: var(--st-warn-text); }
+.dl-history, .dl-files {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font-family: inherit;
+}
+.dl-history {
+  width: 100%;
+  margin: 0;
+  padding: 5px 3px;
+  border-radius: 10px;
+  text-align: start;
+}
+.dl-history:hover { background: var(--st-fill-hover); }
+.dl-history > svg, .dl-files > svg { transition: transform var(--st-t-control) var(--st-ease-standard); }
+.dl-history[aria-expanded=false] > svg { transform: rotate(-90deg); }
+.dl-history[aria-expanded=false]:dir(rtl) > svg { transform: rotate(90deg); }
+.dl-history + .dl-rows { margin-top: 8px; }
+.dl-rows {
+  container: transfer / inline-size;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border-radius: var(--ui-radius);
+  border: 1px solid var(--ui-rule);
+  background: var(--ui-field);
+  box-shadow: var(--ui-shadow);
+  color: var(--st-ink);
+  font-variant-numeric: tabular-nums;
+}
+.dl-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px 14px;
+  padding: 15px var(--ui-inset);
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.dl-row + .dl-row { border-top: 1px solid var(--ui-rule); }
+[data-density='compact'] .dl-row { padding-block: 11px; }
+.dl-row:focus-visible { outline-offset: -3px; border-radius: var(--ui-radius); }
+.dl-row > .model-logo { align-self: start; margin-top: 2px; }
+.dl-row .model-logo:not(:has(img)) { border: 1px solid var(--ui-rule); background: var(--ui-field); }
+.dl-main { min-width: 0; }
+.dl-title, .dl-metrics, .dl-actions, .dl-files {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 11px;
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--st-ink-muted);
+  font-weight: 400;
+}
+.dl-title strong { font-size: 16px; font-weight: 500; letter-spacing: -.01em; color: var(--st-ink); }
+.dl-row[data-state=running] .dl-title span, .dl-actions > svg { color: var(--st-ink-soft); }
+.dl-row[data-state=verifying] .dl-title span { color: var(--st-info-text); }
+.dl-bar {
+  margin-block: 10px 7px;
+  border-radius: var(--st-r-pill);
+  overflow: hidden;
+  height: 4px;
+  background: var(--ui-rule);
+}
+.dl-bar i {
+  display: block;
+  height: 100%;
+  background: var(--st-accent);
+  transform-origin: left;
+  border-radius: inherit;
+}
+.dl-bar:dir(rtl) i { transform-origin: right; }
+.dl-row[data-state=verifying] .dl-bar i { background: var(--st-info); }
+.dl-row[data-state=paused] .dl-bar i { background: color-mix(in srgb, var(--st-ink-muted) 65%, var(--st-line)); }
+.dl-cause { margin-block: 4px; font: 400 14px/1.45 var(--ui-reading); }
+.dl-metrics { margin-top: 3px; row-gap: 0; }
+.dl-metrics > span, .downloads-dialog .dialog-head small { text-wrap: pretty; }
+.dl-files { gap: 2px; padding: 3px 0; border-radius: 6px; }
+.dl-files:hover, .dl-files[aria-expanded=true] { color: var(--st-ink); }
+.dl-files[aria-expanded=true] > svg { transform: rotate(180deg); }
+.dl-detail {
+  flex: 1 1 100%;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding-block: 9px 3px;
+  font-size: 13px;
+  font-weight: 400;
+  user-select: text;
+}
+.dl-detail code, .dl-path { display: block; font-size: 13px; overflow-wrap: anywhere; }
+.dl-path { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; direction: rtl; text-align: left; }
+.dl-detail p { margin: 0; }
+.dl-detail > div { border-top: 1px solid var(--ui-rule); padding-top: 6px; }
+.dl-actions { justify-content: flex-end; gap: 6px; max-width: 340px; }
+.dl-actions .st-btn { height: auto; min-height: 38px; max-width: 100%; padding-block: 8px; white-space: normal; font-size: 14px; font-weight: 500; }
+.dl-actions .dl-toggle { min-width: 104px; }
+.dl-actions .dl-toggle:not(:hover, :focus-visible) { background: var(--ui-soft); }
+.dl-actions .dl-toggle:not(:hover, :focus-visible), .dl-actions .dl-cancel {
+  border-color: transparent;
+  box-shadow: none;
+}
+.dl-actions .dl-cancel { padding: 0; width: 38px; color: var(--st-ink-muted); background: transparent; }
+.dl-actions .dl-cancel:hover { color: var(--st-ink); background: var(--st-fill-hover); }
+.dl-row > .error-notice { grid-column: 2 / -1; min-width: 0; }
+.dl-list .error-detail pre { max-height: 20vh; white-space: pre-wrap; overflow-wrap: anywhere; }
+@container downloads (max-width: 615px) {
+  .downloads-dialog > .dialog-head, .downloads-dialog > .dialog-body { padding: 16px; }
+  .downloads-dialog .dialog-head h2 { font-size: 22px; gap: 10px; }
+  .dl-list { gap: 18px; }
+}
+@container transfer (max-width: 660px) {
+  .dl-row { grid-template-columns: auto minmax(0, 1fr); gap: 10px 12px; padding: 14px; }
+  .dl-actions { grid-column: 2; justify-content: flex-start; max-width: 100%; }
+  .dl-actions .st-btn { min-height: 42px; }
+  .dl-actions .dl-cancel { width: 42px; }
+  .dl-row > .error-notice { grid-column: 1 / -1; }
+  .dl-row > .model-logo { max-width: 34px; max-height: 34px; }
+  .dl-actions:has(.st-btn--ghost) { grid-column: 1 / -1; }
+  .dl-title { gap: 3px 7px; }
+  .dl-metrics { gap: 2px 8px; }
+}
+/* On small windows the cancel target belongs beside Resume, even with Review storage. */
+@container transfer (max-width: 345px) {
+  .dl-actions:has(.st-btn--ghost) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 42px;
+    gap: 4px;
+  }
+  .dl-actions:has(.st-btn--ghost) .st-btn {
+    min-width: 0;
+    padding-inline: 5px;
+    text-wrap: balance;
+  }
+}
+@container transfer (max-width: 315px) {
+  .dl-main { grid-column: 1 / -1; }
+  .dl-row > .model-logo { display: none; }
+  .dl-actions { grid-column: 1 / -1; }
+}
+@media (max-width: 680px) {
+  .dialog-layer:has(> .downloads-dialog) { padding: 10px; }
+}
+
+.dl-source { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.dl-default-source { font-size: 14px; color: var(--st-ink-muted); }
+.dl-default-source summary { cursor: pointer; }
+.dl-default-source[open] summary { margin-bottom: 8px; }

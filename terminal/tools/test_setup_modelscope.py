@@ -152,6 +152,69 @@ class Download(Base):
             setup.download(HF_URL, self.dst)
         self.assertTrue(calls and all(u == HF_URL for u in calls), calls[:2])
 
+    def test_new_family_repos_map_to_modelscope_and_rehost_hf_endpoint(self):
+        """#11924 & multi-family mirrors: DeepSeek-V4.1, Xylolabs Hy4.1, Inkling, Ling-3.2, NemoChonk GSQ-RCO, Qwen4 ISTA/UkisAI, and Glimmer mmproj."""
+        from strata_control import dsv41_family, glimmer_family, hy4_gguf, inkling_family, nemochonk_family, qwen4_family
+        self.assertEqual(
+            setup.ms_file(dsv41_family.urls_for(dsv41_family.shards_of("GSQ-RCO-IQ2_XXS")[0])[0]),
+            (dsv41_family.GSQ_REPO, dsv41_family.shards_of("GSQ-RCO-IQ2_XXS")[0]),
+        )
+        self.assertEqual(
+            setup.ms_file(hy4_gguf.url_of("Hy4.1-flash-IQ3_XXS-00001-of-00002.gguf")),
+            (hy4_gguf.XYLOLABS_REPO, "Hy4.1-flash-IQ3_XXS-00001-of-00002.gguf"),
+        )
+        # Official ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF is NOT mirrored on ModelScope yet (only README/metadata);
+        # ms_file MUST return None while HF_ENDPOINT rehosting still applies cleanly!
+        self.assertIn(hy4_gguf.GSQ_RCO_REPO, setup.MS_UNAVAILABLE_REPOS)
+        self.assertEqual(setup.source_hint(hy4_gguf.url_of("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf")), "")
+        self.assertIsNone(setup.ms_file(hy4_gguf.url_of("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf")))
+        self.assertIsNone(setup.ms_file(hy4_gguf.url_of(hy4_gguf.GSQ_RCO_ENGRAM_FILE)))
+        self.assertIsNone(setup.ms_file(hy4_gguf.url_of(hy4_gguf.GSQ_RCO_DFLY_FILE)))
+        self.assertIsNone(setup.ms_file(hy4_gguf.url_of(hy4_gguf.VISION_FILE)))
+        # Companion DFly2.1 & legacy BF16 Vision mmproj on strata-engine/Hy4.1-Flash-Strata ARE mirrored on ModelScope
+        self.assertEqual(
+            setup.ms_file(hy4_gguf.url_of(hy4_gguf.DFLY_FILE)),
+            (hy4_gguf.COMPANION_REPO, hy4_gguf.DFLY_FILE),
+        )
+        self.assertEqual(
+            setup.ms_file(hy4_gguf.url_of(hy4_gguf.VISION_BF16_FILE)),
+            (hy4_gguf.COMPANION_REPO, hy4_gguf.VISION_BF16_FILE),
+        )
+        self.assertEqual(
+            setup.ms_file(f"https://huggingface.co/{inkling_family.GSQ_REPO}/resolve/{inkling_family.GSQ_COMMIT}/{inkling_family.GSQ_IQ3S_FILE}"),
+            (inkling_family.GSQ_REPO, inkling_family.GSQ_IQ3S_FILE),
+        )
+        self.assertEqual(
+            setup.ms_file(glimmer_family.urls_for(glimmer_family.MMPROJ_FILE)[0]),
+            (glimmer_family.GSQ_REPO, glimmer_family.MMPROJ_FILE),
+        )
+        self.assertIn(nemochonk_family.GSQRCO_REPO, setup.MS_EXTRA_REPOS)
+        self.assertIn(qwen4_family.KQ_REPO, setup.MS_EXTRA_REPOS)
+        # HF_ENDPOINT rehosting applies inside download() for families like DeepSeek-V4.1 (#11924)
+        os.environ["STRATA_SOURCE"] = "huggingface"
+        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+        setup._sources.clear()
+        seen = []
+        dsv_url = dsv41_family.urls_for(dsv41_family.shards_of("GSQ-RCO-IQ2_XXS")[0])[0]
+        with mock.patch.object(setup.netpolicy, "urlopen",
+                               side_effect=lambda req, timeout=0: seen.append(req.full_url) or (_ for _ in ()).throw(OSError("offline"))), \
+                mock.patch.object(setup.time, "sleep"), self.assertRaises(SystemExit):
+            setup.download(dsv_url, self.dst)
+        self.assertTrue(seen and seen[0].startswith("https://hf-mirror.com/" + dsv41_family.GSQ_REPO + "/"), seen)
+
+    def test_falls_back_to_hf_when_modelscope_size_differs_from_pin(self):
+        """Rolling master drift on ModelScope (e.g. Glimmer DFlash) falls back to the pinned HF copy instead of failing."""
+        sha = hashlib.sha256(self.data).hexdigest()
+        self.api(sha)
+        pins = {**setup.REPO_PINS, REPO: {**setup.REPO_PINS[REPO], Path(PATH).name: (len(self.data) + 4096, sha)}}
+        seen = []
+        with mock.patch.object(setup, "REPO_PINS", pins), \
+                mock.patch.object(setup.netpolicy, "urlopen",
+                                  side_effect=lambda req, timeout=0: seen.append(req.full_url) or (_ for _ in ()).throw(OSError("offline"))), \
+                mock.patch.object(setup.time, "sleep"), self.assertRaises(SystemExit):
+            setup.download(HF_URL, self.dst)
+        self.assertTrue(seen and any(u == HF_URL for u in seen), seen)
+
 
 if __name__ == "__main__":
     unittest.main()

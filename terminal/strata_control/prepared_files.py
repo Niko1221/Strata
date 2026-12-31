@@ -37,29 +37,58 @@ def stamp(path: Path, tool: str, *, version: int | None = None, source: dict | N
         pass
 
 
-#: how much of a source file's start and end is read to tell it from another file of the same size (the GGUF header holds the tensor offsets, so a different build differs there)
-IDENTITY_CHUNK = 1 << 20
+#: chunk size for streaming full-file SHA-256 (C3, #8719)
+IDENTITY_CHUNK = 8 << 20
+#: files smaller than this are hashed directly instead of trusting stat metadata (guards same-size, same-mtime overwrites)
+_CACHE_MIN_BYTES = 64 << 20
+_IDENTITY_CACHE: dict[tuple[str, int, int, bytes, bytes], str] = {}
+
+
+def full_sha256(path: Path) -> str:
+    """Compute full SHA-256 of `path`, caching large files (>= 64 MiB) by `(abs_path, size, mtime_ns, head4k, tail4k)`."""
+    import hashlib
+    p = Path(path)
+    st = p.stat()
+    size = int(st.st_size)
+    key = None
+    if size >= _CACHE_MIN_BYTES:
+        with open(p, "rb") as f:
+            head = f.read(4096)
+            f.seek(max(0, size - 4096))
+            tail = f.read(4096)
+        key = (str(p.resolve()), size, int(st.st_mtime_ns), head, tail)
+        cached = _IDENTITY_CACHE.get(key)
+        if cached is not None:
+            return cached
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        while True:
+            blk = f.read(IDENTITY_CHUNK)
+            if not blk:
+                break
+            h.update(blk)
+    digest = h.hexdigest()
+    if key is not None:
+        if len(_IDENTITY_CACHE) > 256:
+            _IDENTITY_CACHE.clear()
+        _IDENTITY_CACHE[key] = digest
+    return digest
 
 
 def source_identity(path: Path, args=None) -> dict | None:
-    """What a prepared file was made from, in a form that does not depend on the clock: the source's size and a SHA-256 of its first and last MiB (and its size).  Not its modification time (#8476:
-    a file whose time differs from the prepared file's by a copy, a time zone, a file system with a coarse clock or a network share was taken for changed, and a 25 GB split ran again at every load).
-    `args`: the tool's extra arguments for this file (the trunk split's `--iq1s-as-iq1m` of a GSQ-RCO row): part of the digest when there are any, so the same shard prepared with other
-    arguments is another file; with none the digest is the one stamps had before (an existing stamp stays current).  None when the file cannot be read."""
+    """C3 (#8719): What a prepared file was made from, identified by size and FULL SHA-256 (plus extra `args`),
+    never just the first and last MiB (which held no expert weights, causing fine-tunes with identical headers
+    and sizes to reuse the official model's prepared folder). None when the file cannot be read."""
     import hashlib
     try:
         path = Path(path)
         size = path.stat().st_size
-        digest = hashlib.sha256(str(size).encode("ascii"))
-        with open(path, "rb") as f:
-            digest.update(f.read(IDENTITY_CHUNK))
-            if size > 2 * IDENTITY_CHUNK:
-                f.seek(size - IDENTITY_CHUNK)
-                digest.update(f.read(IDENTITY_CHUNK))
+        file_sha = full_sha256(path)
+        digest = hashlib.sha256(f"{size}:{file_sha}".encode("ascii"))
         args = [str(a) for a in (args or [])]
         if args:
             digest.update(b"\x00args\x00" + "\x00".join(args).encode("utf-8"))
-        out = {"size": size, "digest": digest.hexdigest()}
+        out = {"size": size, "digest": digest.hexdigest(), "sha256": file_sha}
         if args:
             out["args"] = args
         return out

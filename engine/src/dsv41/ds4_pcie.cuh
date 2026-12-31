@@ -13,6 +13,7 @@
 #endif
 
 #include "ds4_launch.h"   // strata_ds4_launch
+#include "ds4_sm120_bridge.cuh"
 
 namespace strata::ds4::pcie {
 
@@ -119,7 +120,11 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
             uint4* dst = (uint4*) (s_dst[i] + m.off[r]);
             const size_t n16 = (m.bytes[r] + 15) / 16;
             for (size_t j = (size_t) blockIdx.x * blockDim.x + tid; j < n16; j += (size_t) gridDim.x * blockDim.x)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(STRATA_USE_HIP)
+                dst[j] = __ldcs(&src[j]);
+#else
                 dst[j] = src[j];
+#endif
         }
     }
     __syncthreads();
@@ -140,12 +145,15 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
     }
     // (a verify window) each entry whose expert streamed: its slot into the window's plan - the grouping that follows
     // takes it as a VRAM expert (a failed read: the entry stays the CPU lane's, which left it out - the token goes
-    // without it, as a token does)
+    // without it, as a token does). When plan2 (wplan2) is non-null, write only the newly-streamed entries there
+    // (0 elsewhere) so VRAM experts can run before the pull while streamed experts run in a second pass.
     if (blockIdx.x == 0 && wplan != nullptr)
         for (int e = tid; e < went; e += blockDim.x) {
             const int i = vp->ent[e];
-            if (i < 0 || i >= k || s_src[i] == 0ull || s_bad[i]) continue;
-            wplan[e] = copy ? s_dst[i] : s_src[i];
+            const unsigned long long d =
+                (i >= 0 && i < k && s_src[i] != 0ull && !s_bad[i]) ? (copy ? s_dst[i] : s_src[i]) : 0ull;
+            if (d != 0ull) wplan[e] = d;
+            if (plan2 != nullptr) plan2[e] = d;
         }
 }
 
@@ -155,9 +163,48 @@ inline void stream_fetch(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram, 
     strata_ds4_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0, plan, plan2, k, nullptr, 0);
 }
 // (a verify window of T tokens) the streamed experts pulled as above, then their entries' slots into its plan
+// (and when wplan2 != nullptr, only the newly-streamed entries into wplan2, 0 elsewhere)
 inline void stream_fetch_win(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram, size_t stride, const Mats& m,
-                             bool copy, unsigned long long* wplan, int T, int blocks, cudaStream_t s) {
-    strata_ds4_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0, nullptr, nullptr, kSlots, wplan, T * 8);
+                             bool copy, unsigned long long* wplan, int T, int blocks, cudaStream_t s,
+                             unsigned long long* wplan2 = nullptr) {
+    strata_ds4_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0, nullptr, wplan2, kSlots, wplan, T * 8);
 }
+
+// Task 20 Dual-Blackwell Fused AllReduce (`allreduce_sm120.cuh` via `ds4_sm120_ops.cu` sm_120a bridge).
+// Active strictly on 2x sm_120 (Blackwell) TP groups; cleanly bypassed (active() == false) on older GPUs / HIP / Metal.
+struct TpAllReduce {
+    strata::ds4::sm120::TpChannel* ch = nullptr;
+
+    bool init(int dev0, int dev1, int max_rows = 64) {
+        destroy();
+        ch = strata::ds4::sm120::tp_create(dev0, dev1, max_rows);
+        return ch != nullptr;
+    }
+
+    void destroy() {
+        if (ch != nullptr) {
+            strata::ds4::sm120::tp_destroy(ch);
+            ch = nullptr;
+        }
+    }
+
+    bool active() const noexcept { return ch != nullptr; }
+
+    const char* transport_name() const noexcept {
+        return strata::ds4::sm120::tp_transport_name(ch);
+    }
+
+    bool run(int rank, float* x, int M, int D, cudaStream_t s, bool pdl = false) const {
+        return ch != nullptr && strata::ds4::sm120::tp_allreduce_f32(ch, rank, x, M, D, s, pdl);
+    }
+
+    bool check_ok(int* bad_rank = nullptr, uint32_t* bad_code = nullptr) const {
+        return ch == nullptr || strata::ds4::sm120::tp_check_ok(ch, bad_rank, bad_code);
+    }
+
+    bool reset() const {
+        return ch != nullptr && strata::ds4::sm120::tp_reset(ch);
+    }
+};
 
 }  // namespace strata::ds4::pcie

@@ -517,6 +517,7 @@ def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], em
             return {"exit_code": 6, "results": [{"component": "engine", "status": "failed", "changed": False,
                                                  "error": f"Control {ver} was installed, but could not start automatically ({exc}). Run `strata update` again."}]}
         final = None
+        err_msg = None
         for raw in (done.stdout or "").splitlines():
             raw = raw.strip()
             if not raw:
@@ -527,12 +528,17 @@ def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], em
                 continue
             if "results" in ev:
                 final = ev
+            elif ev.get("ok") is False and isinstance(ev.get("error"), dict):
+                err_msg = str(ev["error"].get("message") or ev["error"].get("detail") or ev["error"].get("code") or "").strip() or err_msg
             elif ev.get("event"):
                 emit(ev)
                 if ev.get("event") == "phase" and ev.get("message"):
                     say(str(ev["message"]))
         if isinstance(final, dict):
             return {"exit_code": int(final.get("exit_code", done.returncode)), "results": list(final.get("results") or [])}
+        if done.returncode != 0 or err_msg:
+            msg = err_msg or ((done.stderr or "").strip().splitlines()[-1] if (done.stderr or "").strip() else f"exit code {done.returncode}")
+            return {"exit_code": done.returncode or 1, "results": [{"component": "engine", "status": "failed", "changed": False, "error": msg}]}
         return {"exit_code": done.returncode, "results": []}
     return handoff
 

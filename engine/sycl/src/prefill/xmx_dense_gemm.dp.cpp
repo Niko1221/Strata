@@ -552,17 +552,15 @@ bool gemm_tn(sycl::queue& q, Elem e, const uint16_t* W, int64_t lda, const uint1
 #endif
 #if STRATA_HAVE_XMX_SG8
     if (xmx_ok && is_alch) {
-        const bool few = T <= 64;
+        // Alchemist (DG2, SG8): Big8 (16 joint_matrix accumulators) triggers deterministic NaNs (#10208 / Q4-14); keep Small8.
         if (e == Elem::f16) {
             auto w = reinterpret_cast<const half*>(W);
             auto x = reinterpret_cast<const half*>(X);
-            if (few) launch_xmx<half, Small8, k_x_f16_s8>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
-            else launch_xmx<half, Big8, k_x_f16_b8>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+            launch_xmx<half, Small8, k_x_f16_s8>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
         } else {
             auto w = reinterpret_cast<const bf16*>(W);
             auto x = reinterpret_cast<const bf16*>(X);
-            if (few) launch_xmx<bf16, Small8, k_x_bf16_s8>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
-            else launch_xmx<bf16, Big8, k_x_bf16_b8>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+            launch_xmx<bf16, Small8, k_x_bf16_s8>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
         }
         return true;
     }

@@ -40,10 +40,24 @@ class Markers:
         self.call_open, self.call_close = f"<tool_call{s}>", f"</tool_call{s}>"
         self.key_open, self.key_close = f"<arg_key{s}>", f"</arg_key{s}>"
         self.val_open, self.val_close = f"<arg_value{s}>", f"</arg_value{s}>"
-        # The turn markers. They are single tokens and the engine stops on hy_end's id, so they do not normally
-        # reach this - but a template rendered into a prompt the model continues can echo one, and a control
-        # marker shown to a user as text is worse than a dropped one.
-        self.turn = tuple(f"<｜hy_{p}{s}｜>" for p in ("start", "middle", "end"))
+        # Control markers (turn, padding, reasoning mode, vision/video placeholders, FIM, EOT, dfly mask, and
+        # suffixed tool_response wrappers). They are single tokens and the engine stops on hy_end's id, so they
+        # do not normally reach this - but a template rendered into a prompt the model continues can echo one,
+        # and a control marker shown to a user as text is worse than a dropped one.
+        turn: list[str] = [
+            *(f"<｜hy_{p}{s}｜>" for p in ("start", "middle", "pad", "end")),
+            f"<｜reasoning_mode{s}｜>",
+            *(f"<｜hy_image▁{p}{s}｜>" for p in ("start", "end", "pad", "newline")),
+            *(f"<｜hy_video▁{p}{s}｜>" for p in ("start", "end", "pad")),
+            "<｜hy_EOT｜>",
+            "<｜hy_fim▁hole｜>",
+            "<｜hy_fim▁begin｜>",
+            "<｜hy_fim▁end｜>",
+            "<｜hy_place▁holder▁no▁120009｜>",
+        ]
+        if s:
+            turn.extend((f"<tool_response{s}>", f"</tool_response{s}>"))
+        self.turn = tuple(turn)
         self.all = (self.think_open, self.think_close, self.calls_open, self.calls_close, self.call_open,
                     self.call_close, self.key_open, self.key_close, self.val_open, self.val_close) + self.turn
 
@@ -58,8 +72,10 @@ class Markers:
 class HyTranslator:
     """hy4-flash text -> the Qwen tool-call text, a delta at a time. Text outside a call passes through unchanged."""
 
-    def __init__(self, markers: Markers | None = None):
+    def __init__(self, markers: Markers | None = None, *, parse_tools: bool = True):
         self.m = markers or Markers()
+        self.parse_tools = parse_tools
+        self._active_tags = self.m.all if parse_tools else (self.m.think_open, self.m.think_close) + self.m.turn
         self.buf = ""
         # Parse tool names and arguments incrementally so delimiters may span input chunks.
         self.state = "text"
@@ -151,9 +167,9 @@ class HyTranslator:
         s = self.buf
         gt = s.find(">")
         if gt < 0:
-            return "wait" if self.m.could_still_be_a_tag(s) else None
+            return "wait" if (len(s) <= _TAG_MAX and any(t.startswith(s) for t in self._active_tags)) else None
         head = s[:gt + 1]
-        if head not in self.m.all:
+        if head not in self._active_tags:
             return None
         out = outl.append
         eat = lambda: setattr(self, "buf", s[gt + 1:])   # noqa: E731 - one line, used a dozen times below
@@ -247,7 +263,11 @@ class HyOutputParser(OutputParser):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.hy = HyTranslator(type(self).markers)
+        self.hy = HyTranslator(type(self).markers, parse_tools=self.parse_tools)
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:               # this pack's configured opener markers
+        return (cls.markers.calls_open, cls.markers.call_open)
 
     def feed(self, delta: str):
         return super().feed(self.hy.feed(delta))

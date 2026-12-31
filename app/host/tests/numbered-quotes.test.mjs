@@ -22,6 +22,10 @@ test('switch off: the old form, byte for byte, for 0, 1 and 8 quotes (composeQuo
   assert.equal(Q.composeQuoted([...eight, 'ninth'], 'x'), Q.composeQuoted(eight, 'x'), 'the limit of eight is unchanged');
 });
 
+test('a long quote is never cut inside an emoji', () => {
+  for (const pad of ['', 'a']) { const text = Q.cleanQuote(pad + '😀'.repeat(3000)); assert.ok(text.isWellFormed()); assert.ok(text.endsWith('😀…') && text.length <= Q.MAX_QUOTE_CHARS); }
+});
+
 test('switch on: no quote and one quote are the same text as with the switch off, and keep no sources', () => {
   assert.deepEqual(Q.composeNumbered([], 'hi'), { text: 'hi', sources: [] });
   const one = Q.composeNumbered([q('only', 'm1', 'assistant')], 'yes');
@@ -83,7 +87,7 @@ test('the switch is a saved preference, off by default, and the composer reads i
   const store = src('src/lib/store.ts');
   assert.match(store, /numberQuotes: false,/);
   assert.match(store, /numberQuotes: parsed\.numberQuotes === true,/);
-  assert.match(store, /export function setNumberQuotes\(numberQuotes: boolean\) \{\n  set\(\{ numberQuotes: numberQuotes === true \}\);\n  savePrefs\(\);\n\}/);
+  assert.match(store, /export function setNumberQuotes\(numberQuotes: boolean\) \{ savePrefs\(\{ numberQuotes \}\); \}/);
   assert.match(store, /const quoteSources = takeQuoteSources\(body\);/);
   assert.match(store, /\.\.\.\(quoteSources\?\{quotes:quoteSources\}:\{\}\)/);
   const chat = src('src/screens/Chat.tsx');
@@ -99,7 +103,10 @@ test('the transcript labels each quote, jumps while the source is there and show
   const chat = src('src/screens/Chat.tsx');
   assert.match(chat, /tr\(role === 'user' \? "Quote \{0\} · you" : "Quote \{0\} · the assistant", \[n\]\)/);
   assert.match(chat, /const canJump = !!source && !!exists\?\.\(source\.messageId\);/);
-  assert.match(chat, /\{canJump \? <button type="button" className="sent-quote__label"[^\n]*scrollIntoView\(\{ block: 'center', behavior: scrollBehavior\(\) \}\)\}>\{label\}<\/button> : <span className="sent-quote__label xs muted">\{label\}<\/span>\}/);
+  assert.match(chat, /\{canJump \? <button type="button" className="sent-quote__label"[^\n]*jumpToMessage\(source!\.messageId\)\}>\{label\}<\/button> : <span className="sent-quote__label xs muted">\{label\}<\/span>\}/);
+  const pager = src('src/lib/use-message-page.ts');
+  assert.match(pager, /if \(!rowFor\(el,id\)\) setCursor\(\{[^}]*first: messagePageAt\(index\)/, 'materialize the page for a distant quote before centering');
+  assert.match(pager, /row\.scrollIntoView\(\{ block: 'center', behavior: 'instant' \}\)/);
   assert.match(chat, /quoteSourcesHere\[i\] === '1'/);
   assert.match(chat, /<SentQuotes quotes=\{sentQuote\.quotes\} numbered=\{sentQuote\.numbered\} sources=\{m\.quotes\}/);
   assert.match(src('src/lib/types.ts'), /quotes\?: import\('\.\/quotes'\)\.QuoteSource\[\];/);

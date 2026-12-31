@@ -40,7 +40,7 @@ function fixture({ plan }) {
     },
     async engine() { return { usable: true, backend: 'cuda', components_dir: join(root, 'c'), engine: { version: '0.1.60', platform: 'linux-x86_64', backend: 'cuda', exe: join(root, 'engine', 'strata'), root: join(root, 'engine') } }; },
     async draftingPlan(options) { state.planCalls.push(options); return plan(options, state); },
-    async draftingFetch() { return { ok: true, event: 'result', pack: null, skipped: false }; },
+    async draftingFetch(options) { state.fetched ??= []; state.fetched.push(options.mode); return { ok: true, event: 'result', pack: null, skipped: false }; },
     async splitEngine() { return { ok: true, split: false, line: '', warn: false, reasons: [], written: null }; },
     async saveProfile() { return {}; },
     async start() { state.starts += 1; return { ok: true, state: 'ready' }; },
@@ -89,6 +89,92 @@ const fetches = f => f.state.planCalls.length;       // (draftingFetch is not co
 const offerOf = f => f.native.state().instances[0]?.drafterOffer ?? null;
 const load = (f, extra = {}) => finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', ...extra }).id);
 const writeLayer = f => { mkdirSync(f.mtp, { recursive: true }); writeFileSync(join(f.mtp, 'experts.bin'), 'x'); f.state.layerWritten = true; };
+
+const prepareLoad = (f, extra) => finish(f.native, f.native.operation('prepare-load', { model: 'ud_q4_k_xl', ...extra }).id);
+
+for (const [label, after, expected] of [
+  ['installed', here(), null],
+  ['still missing', missing('dflash2'), 'dflash2'],
+  ['plan unavailable', () => null, 'dflash2'],
+  ['draft layer still needed', missing('mtp'), 'mtp'],
+]) {
+  test('explicit DFlash2 download during load: ' + label, async () => {
+    const f = fixture({ plan: (options, state) => (state.fetched ? after : missing('dflash2'))(options, state) });
+    try {
+      await f.native.refresh(true);
+      const job = await prepareLoad(f, { firstLoad: true, downloadDrafter: true, values: { drafting: 'dflash2' } });
+      assert.equal(job.state, 'done', job.error);
+      assert.equal(f.state.fetched?.length, 1);
+      const instance = f.native.state().instances[0];
+      assert.equal(instance.drafterOffer?.kind ?? null, expected);
+      assert.equal(instance.drafterMissing?.kind ?? null, expected);
+    } finally { await f.native.close(); f.cleanup(); }
+  });
+}
+
+test('a download on a repeated load updates the running instance without restarting it', async () => {
+  const f = fixture({ plan: (options, state) => (state.fetched ? here() : missing('dflash2'))(options, state) });
+  try {
+    await f.native.refresh(true);
+    const values = { drafting: 'dflash2' };
+    await load(f, { values });
+    await load(f, { values });
+    const starts = f.state.starts;
+    assert.equal(offerOf(f).kind, 'dflash2');
+    const job = await prepareLoad(f, { values, downloadDrafter: true });
+    assert.equal(job.state, 'done', job.error);
+    assert.equal(f.state.fetched?.length, 1);
+    assert.equal(f.state.starts, starts);
+    const instance = f.native.state().instances[0];
+    assert.equal(instance.drafterOffer ?? null, null);
+    assert.equal(instance.drafterMissing ?? null, null);
+    assert.equal(instance.drafterReadyKind, 'dflash2');
+    assert.equal((await load(f, { values })).state, 'done');
+    assert.equal(f.state.starts, starts + 1, 'Reload to use DFlash2 must start the engine');
+    assert.equal(f.native.state().instances[0].drafterReadyKind ?? null, null);
+    await load(f, { values });
+    assert.equal(f.state.starts, starts + 1, 'ordinary loads reuse the new engine');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('a later load picks up the downloaded DFlash2 pack after a failed recheck', async () => {
+  let available = false;
+  const f = fixture({ plan: (options, state) => !state.fetched ? missing('dflash2')(options, state)
+    : available ? { ...here()(options), choice: 'dflash2', drafter: 'dflash2' } : null });
+  try {
+    await f.native.refresh(true);
+    const values = { drafting: 'dflash2' };
+    await load(f, { values });
+    await load(f, { values });
+    await prepareLoad(f, { values, downloadDrafter: true });
+    assert.equal(offerOf(f)?.kind, 'dflash2');
+    const starts = f.state.starts;
+    available = true;
+    assert.equal((await load(f, { values })).state, 'done');
+    assert.equal(f.state.starts, starts + 1);
+    assert.equal(offerOf(f), null);
+    assert.equal(f.state.fetched?.length, 1);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+for (const available of [true, false]) {
+  test('download button rechecks an existing offer: ' + (available ? 'installed' : 'plan unavailable'), async () => {
+    let plan = missing('dflash2');
+    const f = fixture({ plan: (...args) => plan(...args) });
+    try {
+      await f.native.refresh(true);
+      await load(f);
+      assert.equal(offerOf(f).kind, 'dflash2');
+      plan = available ? here() : () => null;
+      const job = await finish(f.native, f.native.operation('drafter', { model: 'ud_q4_k_xl' }).id);
+      assert.equal(job.state, available ? 'done' : 'error');
+      assert.equal(f.state.fetched, undefined);
+      const instance = f.native.state().instances[0];
+      assert.equal(instance.drafterOffer?.kind ?? null, available ? null : 'dflash2');
+      assert.equal(instance.drafterMissing?.kind ?? null, available ? null : 'dflash2');
+    } finally { await f.native.close(); f.cleanup(); }
+  });
+}
 
 test('1. model and drafter on the disk: it loads with its drafting, no prompt, no installer, no offer', async () => {
   const f = fixture({ plan: here() });
@@ -254,7 +340,10 @@ test('8. offline: a Load attempts nothing and shows no error; the button\'s atte
 
 const src = readFileSync(join(import.meta.dirname, '../server/native-control.mjs'), 'utf8');
 test('a restart of stopped models and a tuning run never fetch either', () => {
-  assert.match(src, /async function autoDrafterFor\(job,model,after\)\{\s*return false;/);
+  for (const [from, to] of [['async function restartStopped', 'function dismissRestart'], ['async function autotune', 'function operation']]) {
+    const part = src.slice(src.indexOf(from), src.indexOf(to));
+    assert.ok(part.length > 300); assert.doesNotMatch(part, /draftingFetch|fetchAutoDrafter|prepareDrafter|installMtpLayer/);
+  }
   assert.match(src, /if\(args\.downloadDrafter===true&&drafts\?\.mtp_needed===true/);
   assert.match(src, /if\(args\.downloadDrafter===true&&args\.values\?\.drafting===undefined&&drafts\?\.needed===true\)/);
   assert.match(src, /asked===undefined\|\|drafts\?\.needed!==true\|\|args\.downloadDrafter!==true\)return;/);
@@ -267,5 +356,88 @@ test('the Models page: the offer row (sentence, Download, Not now) and the Draft
     '0.2.33 (QA 0232): the card names the DFlash2 drafter when that is what is missing; "draft layer" is the MTP word');
   assert.match(page, /kind: 'drafter', args: \{ model: selectedSize!\.id \}/, 'the button is the explicit request');
   assert.match(page, /kind: 'drafter-decline'/);
-  assert.match(page, /loadedSelected\?\.drafterMissing\?\.kind === v && \(v === 'mtp' \|\| v === 'dflash2'\) \? tr\("\{0\} \(download \{1\} GB\)"/, 'MTP (download N GB) stays in the dropdown after a "not now"');
+  assert.ok(page.includes('missing={loadedSelected?.drafterMissing}'));
+  const picker = readFileSync(join(import.meta.dirname, '../src/components/DrafterPicker.tsx'), 'utf8');
+  assert.ok(picker.includes('missing?.kind === key(v)') && picker.includes('Download {0} GB'), 'MTP size stays in the picker after a dismissal');
+});
+
+test('Run settings reads all methods once, never installs, and discards stale revisions', async () => {
+  const f = fixture({plan: options=>({ok:true,serves:true,drafter:'mtp',options:[
+    {id:'mtp',state:'ready'}, {id:'dflash2',state:'download',gb:1.2}, {id:'dspark',state:'ready'}
+  ]})});
+  try {
+    await f.native.refresh(true);
+    const before = readFileSync(f.configPath,'utf8');
+    const request = {model:'ud_q4_k_xl',gpus:[1]};
+    const response = await f.native.drafterOptions(request);
+    assert.deepEqual(response.options.map(o=>o.id),['mtp','dflash2']);
+    assert.equal(response.auto,'mtp');
+    assert.equal(f.state.planCalls.filter(p=>p.options).length,1);
+    assert.deepEqual(installs(f),[]);
+    assert.equal(readFileSync(f.configPath,'utf8'),before);
+    await assert.rejects(f.native.drafterOptions({...request,expectedRevision:'stale'}));
+    assert.equal(f.state.planCalls.filter(p=>p.options).length,1);
+  } finally {await f.native.close();f.cleanup();}
+});
+
+test('reject a stale or mismatched drafter download before writing settings or invoking the installer', async () => {
+  const f=fixture({plan:missing('mtp')});
+  try {
+    await f.native.refresh(true);
+    const before=readFileSync(f.configPath,'utf8');
+    for (const params of [{drafting:'dspark'},{drafting:'mtp',reviewedGb:0.1},{drafting:'dflash2'},{drafting:'mtp',expectedRevision:'stale'}]) {
+      const job=await finish(f.native,f.native.operation('drafter',{model:'ud_q4_k_xl',...params}).id);
+      assert.ok(job.error,JSON.stringify(params));
+    }
+    assert.equal(readFileSync(f.configPath,'utf8'),before);
+    assert.deepEqual(installs(f),[]);
+  } finally {await f.native.close();f.cleanup();}
+});
+
+test('adding DFlash2 leaves the selected MTP, its file and the running instance alone', async () => {
+  const f = fixture({plan: (opts, state) => {
+    if (opts.mode !== 'dflash2') return here()(opts);
+    if (!state.fetched) return missing('dflash2')(opts,state);
+    return {ok:true,serves:true,drafter:'dflash2',choice:'dflash2',needed:false,mtp_needed:false,gb:0};
+  }});
+  try {
+    writeLayer(f);
+    const config = JSON.parse(readFileSync(f.configPath,'utf8'));
+    writeFileSync(f.configPath,JSON.stringify({...config,drafting:'mtp'}));
+    await f.native.refresh(true);
+    const started = await load(f);
+    assert.equal(started.state,'done',started.error);
+    const running = f.native.state().instances[0];
+    const job = await finish(f.native,f.native.operation('drafter',{
+      model:'ud_q4_k_xl',drafting:'dflash2',reviewedGb:1.2
+    }).id);
+    assert.equal(job.state,'done',job.error);
+    assert.deepEqual(f.state.fetched,['dflash2']);
+    assert.equal(f.state.installs,0);
+    assert.equal(JSON.parse(readFileSync(f.configPath,'utf8')).drafting,'mtp');
+    assert.equal(readFileSync(join(f.mtp,'experts.bin'),'utf8'),'x');
+    const current = f.native.state().instances[0];
+    assert.equal(current.id,running.id);
+    assert.equal(current.drafterReadyKind,undefined);
+    assert.equal(f.state.starts,1);
+  } finally {await f.native.close();f.cleanup();}
+});
+
+test('legacy Off survives inspection and only an explicit selection can turn it back on', async () => {
+  const f=fixture({plan:here()});
+  try {
+    writeLayer(f);
+    const cfg=JSON.parse(readFileSync(f.configPath,'utf8'));
+    writeFileSync(f.configPath,JSON.stringify({...cfg,mtp:false}));
+    await f.native.refresh(true);
+    assert.equal(f.native.state().installed.models[0].drafting,'off');
+    await f.native.drafterOptions({model:'ud_q4_k_xl'});
+    assert.equal(JSON.parse(readFileSync(f.configPath,'utf8')).mtp,false);
+    const start=await load(f,{values:{drafting:'mtp'}});
+    assert.equal(start.state,'done',start.error);
+    const after=JSON.parse(readFileSync(f.configPath,'utf8'));
+    assert.equal(after.drafting,'mtp');
+    assert.equal(after.mtp,undefined);
+    assert.equal(f.state.installs,0);
+  } finally {await f.native.close();f.cleanup();}
 });

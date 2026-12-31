@@ -38,6 +38,29 @@ public:
         for (auto& p : data_) if (p) { release(p); p = nullptr; }
         whole_ = initialized_ = false;
     }
+#if defined(STRATA_Q4_LITE)
+    template<class Allocate>
+    float* reserve_indexed(std::int64_t pos, int n, std::size_t width, bool batch, Allocate allocate) {
+        if (pos < 0 || !width || n <= 0 || n > Rows - pos % Rows ||
+            width > std::numeric_limits<std::size_t>::max() / sizeof(float) / Rows) return nullptr;
+        const bool whole = initialized_ ? whole_ : !batch;
+        if (!whole && n > span(pos)) return nullptr;
+        const int slot = whole ? 0 : int(pos % Rows) / page;
+        float*& p = data_[slot];
+        if (!p) {
+            float* mem = allocate(slot, std::size_t(whole ? Rows : page) * width * sizeof(float));
+            if (!mem) return nullptr;
+            p = mem;
+            initialized_ = true;
+            whole_ = whole;
+        }
+        return row(pos, width);
+    }
+    template<class Release> void clear_indexed(Release release) {
+        for (int i = 0; i < Rows / page; ++i) if (data_[i]) { release(i, data_[i]); data_[i] = nullptr; }
+        whole_ = initialized_ = false;
+    }
+#endif
 private:
     float* data_[Rows / page]{};
     bool initialized_ = false, whole_ = false;

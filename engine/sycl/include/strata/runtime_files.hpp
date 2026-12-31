@@ -7,8 +7,12 @@
 // the file name or the folder. Host only; no SYCL headers.
 #pragma once
 
+#include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
+
+#include "strata/ze_loader_select.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -63,8 +67,57 @@ inline std::vector<std::string> loaded_runtime_files(const std::vector<std::stri
     return out;
 }
 
-/// The Intel runtime files in use, for the start-up log: the Level Zero loader, the Unified Runtime loader and adapters
-/// (the legacy and the v2 Level Zero adapter have different files) and the SYCL runtime.  Empty: none was found.
+/// Best-effort file version string for a loaded runtime library (empty if unavailable):
+///   - Windows: PE VS_FIXEDFILEINFO FileVersion via dynamically loaded version.dll (`a.b.c.d`).
+///   - Linux: symlink-resolved `.so.X.Y.Z` suffix when `path` is a SONAME symlink (e.g. `libze_loader.so.1` -> `1.20.6`).
+inline std::string runtime_file_version(const std::string& path) {
+    if (path.empty()) return {};
+#if defined(_WIN32)
+    struct VerApi {
+        using SizeFn = DWORD(WINAPI*)(LPCSTR, LPDWORD);
+        using InfoFn = BOOL(WINAPI*)(LPCSTR, DWORD, DWORD, LPVOID);
+        using QueryFn = BOOL(WINAPI*)(LPCVOID, LPCSTR, LPVOID*, PUINT);
+        SizeFn get_size = nullptr;
+        InfoFn get_info = nullptr;
+        QueryFn query = nullptr;
+        VerApi() {
+            if (HMODULE m = LoadLibraryA("version.dll")) {
+                get_size = reinterpret_cast<SizeFn>(GetProcAddress(m, "GetFileVersionInfoSizeA"));
+                get_info = reinterpret_cast<InfoFn>(GetProcAddress(m, "GetFileVersionInfoA"));
+                query = reinterpret_cast<QueryFn>(GetProcAddress(m, "VerQueryValueA"));
+            }
+        }
+    };
+    static const VerApi api;
+    if (!api.get_size || !api.get_info || !api.query) return {};
+    DWORD handle = 0;
+    const DWORD sz = api.get_size(path.c_str(), &handle);
+    if (sz == 0 || sz > (1u << 20)) return {};
+    std::vector<char> buf(sz);
+    if (!api.get_info(path.c_str(), handle, sz, buf.data())) return {};
+    VS_FIXEDFILEINFO* ffi = nullptr;
+    UINT len = 0;
+    if (!api.query(buf.data(), "\\", reinterpret_cast<LPVOID*>(&ffi), &len) ||
+        ffi == nullptr || len < sizeof(VS_FIXEDFILEINFO))
+        return {};
+    char ver[64];
+    std::snprintf(ver, sizeof(ver), "%u.%u.%u.%u",
+                  (unsigned) HIWORD(ffi->dwFileVersionMS), (unsigned) LOWORD(ffi->dwFileVersionMS),
+                  (unsigned) HIWORD(ffi->dwFileVersionLS), (unsigned) LOWORD(ffi->dwFileVersionLS));
+    return ver;
+#else
+    std::error_code ec;
+    const auto canon = std::filesystem::canonical(path, ec);
+    const std::string name = ec ? std::filesystem::path(path).filename().string() : canon.filename().string();
+    const size_t pos = name.find(".so.");
+    if (pos != std::string::npos && pos + 4 < name.size()) return name.substr(pos + 4);
+    return {};
+#endif
+}
+
+/// The Intel runtime files in use, for the start-up log: the Level Zero loader (with its resolved version),
+/// the Unified Runtime loader and adapters (the legacy and the v2 Level Zero adapter have different files)
+/// and the SYCL runtime, plus the Windows `LevelZeroLoaderPath` registry value when present. Empty: none found.
 inline std::string intel_runtime_files_line() {
 #if defined(_WIN32)
     const std::vector<std::string> prefixes = {"ze_loader", "ur_loader", "ur_adapter_level_zero", "ur_adapter_opencl", "sycl"};
@@ -73,7 +126,15 @@ inline std::string intel_runtime_files_line() {
                                                "libsycl.so"};
 #endif
     std::string s;
-    for (const std::string& f : loaded_runtime_files(prefixes)) s += (s.empty() ? "" : ", ") + f;
+    for (const std::string& f : loaded_runtime_files(prefixes)) {
+        const std::string ver = runtime_file_version(f);
+        s += (s.empty() ? "" : ", ") + f;
+        if (!ver.empty()) s += " (v" + ver + ")";
+    }
+#if defined(_WIN32)
+    if (const std::string reg = strata::ze::windows_l0_loader_registry_path(); !reg.empty())
+        s += (s.empty() ? "" : "; ") + std::string("LevelZeroLoaderPath=") + reg;
+#endif
     return s;
 }
 

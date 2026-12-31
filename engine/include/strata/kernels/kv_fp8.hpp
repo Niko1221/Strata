@@ -15,6 +15,9 @@
 
 #include <cstdint>
 #include <cstring>
+#if defined(__HIPCC__) && !defined(__forceinline__)
+#define __forceinline__ inline __attribute__((always_inline))
+#endif
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include <cuda_fp16.h>

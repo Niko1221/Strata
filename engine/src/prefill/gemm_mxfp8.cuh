@@ -25,6 +25,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include <mutex>
+#endif
 #include <unordered_map>
 #include <vector>
 
@@ -291,6 +294,9 @@ struct CachedWeight {
     int64_t k = 0;
     uint8_t* fp8 = nullptr;
     uint8_t* sf = nullptr;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    bool foreign = false;   // taken over from another State (adopt)
+#endif
 };
 
 struct State {
@@ -323,10 +329,34 @@ struct State {
     size_t slab_used = 0;
     bool slab_tried = false;
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    // STRATA_PP_TWIN (Gemm::share_weights): two prompt units on one card, each with a State on a thread of its own, cut
+    // their weights from one slab and take over each other's between two runs.
+    State* slab_from = nullptr;   // the State whose slab this one cuts from (nullptr: its own)
+    std::mutex slab_mu;           // guards slab_used of the State that has the slab
+    size_t adopted = 0;           // how much of the other State's wcache adopt() has looked at
+#endif
+
     std::unordered_map<ShapeKey, CachedAlgo, ShapeKeyHash> algos;
     std::vector<CachedWeight> wcache;
     bool failed = false;
     bool logged = false;
+
+    // Shared (x_fp8, x_sf) + tail (tx_fp8, tx_sf) cache keyed by (X, x_is_bf16, T, K, x_epoch, s)
+    // within a single HC step (0 extra VRAM, invalidated at HC boundaries / set_stream / rebind).
+    const uint16_t* x_cache_ptr = nullptr;
+    bool x_cache_bf16 = false;
+    int64_t x_cache_T = 0;
+    int64_t x_cache_K = 0;
+    uint64_t x_cache_epoch = 0;
+    cudaStream_t x_cache_stream = nullptr;
+    bool x_cache_has_tail = false;
+
+    void invalidate_x() {
+        x_cache_ptr = nullptr;
+        x_cache_epoch = 0;
+        x_cache_has_tail = false;
+    }
 
     ~State() {
         if (slab) cudaFree(slab);
@@ -353,7 +383,7 @@ struct State {
         return true;
     }
 
-    bool init(void* workspace, size_t workspace_bytes) {
+    bool init(void* workspace, size_t workspace_bytes, uint64_t min_reserve_bytes = 0) {
         if (lt != nullptr) return !failed;
         if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) {
             failed = true;
@@ -380,8 +410,8 @@ struct State {
             }
             if (budget > 0) {
                 size_t fb = 0, tb = 0;
-                // Keep 2 GiB headroom for verify buffers, CUDA graphs, and 1M/multi-slot KV allocations after prefill init().
-                const size_t reserve = 2ull << 30;
+                // Keep >= 2 GiB (or caller's --vram-reserve-mib, #10833) headroom for verify buffers, CUDA graphs, and KV allocations after prefill init().
+                const size_t reserve = std::max<size_t>(2ull << 30, (size_t) min_reserve_bytes);
                 if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > reserve + (128ull << 20)) {
                     const size_t want = std::min<size_t>((size_t) budget, fb - reserve);
                     if (cudaMalloc((void**) &slab, want) == cudaSuccess) {
@@ -450,6 +480,18 @@ struct State {
     }
 
     bool alloc_from_slab(size_t fp8_bytes, size_t sf_bytes, uint8_t*& p_fp8, uint8_t*& p_sf) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        State& o = slab_from != nullptr ? *slab_from : *this;
+        std::lock_guard<std::mutex> lk(o.slab_mu);
+        if (o.slab == nullptr) return false;
+        const size_t a_fp8 = (fp8_bytes + 255u) & ~(size_t) 255u;
+        const size_t a_sf = (sf_bytes + 255u) & ~(size_t) 255u;
+        if (o.slab_used + a_fp8 + a_sf > o.slab_cap) return false;
+        p_fp8 = o.slab + o.slab_used;
+        p_sf = o.slab + o.slab_used + a_fp8;
+        o.slab_used += a_fp8 + a_sf;
+        return true;
+#else
         if (slab == nullptr) return false;
         const size_t a_fp8 = (fp8_bytes + 255u) & ~(size_t) 255u;
         const size_t a_sf = (sf_bytes + 255u) & ~(size_t) 255u;
@@ -458,7 +500,28 @@ struct State {
         p_sf = slab + slab_used + a_fp8;
         slab_used += a_fp8 + a_sf;
         return true;
+#endif
     }
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    // Gives the cut at `p_fp8` back; one that is no longer the slab's last (the other unit cut meanwhile) stays unused.
+    void undo_slab(const uint8_t* p_fp8, size_t fp8_bytes, size_t sf_bytes) {
+        State& o = slab_from != nullptr ? *slab_from : *this;
+        std::lock_guard<std::mutex> lk(o.slab_mu);
+        const size_t cut = ((fp8_bytes + 255u) & ~(size_t) 255u) + ((sf_bytes + 255u) & ~(size_t) 255u);
+        if (o.slab != nullptr && p_fp8 + cut == o.slab + o.slab_used) o.slab_used -= cut;
+    }
+
+    // The other unit's cached weights since the last call, read here from now on (both units idle).
+    void adopt(const State& other) {
+        for (; adopted < other.wcache.size(); ++adopted) {
+            CachedWeight e = other.wcache[adopted];
+            if (e.foreign) continue;   // it came from here
+            e.foreign = true;
+            wcache.push_back(e);
+        }
+    }
+#endif
 
     bool matmul_fp8(const uint8_t* dW_fp8, const uint8_t* dSW, const uint8_t* dX_fp8, const uint8_t* dSX,
                     float* Y, int M, int N_tok, int K, int ldc, float beta, cudaStream_t s) {
@@ -526,7 +589,8 @@ struct State {
 
     bool run_16(const uint16_t* X, bool x_is_bf16, const void* w_key, int w_type, const uint16_t* w16_ready,
                 bool w_is_bf16, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s,
-                bool (*dequant_fn)(void*, uint16_t*), void* dequant_ctx, uint16_t* dequant_buf) {
+                bool (*dequant_fn)(void*, uint16_t*), void* dequant_ctx, uint16_t* dequant_buf,
+                uint64_t x_epoch = 0) {
         // Default N >= 1024 across all geometries: N=256 (hc_down) is slower in MXFP8 and hurts KL.
         static const int64_t min_n = [] {
             const char* v = std::getenv("STRATA_PF_MXFP8_MIN_N");
@@ -544,6 +608,10 @@ struct State {
         static const bool n512_q86_on = [] {
             const char* v = std::getenv("STRATA_PF_MXFP8_N512");
             return v != nullptr && v[0] == '1';
+        }();
+        static const bool xcache_on = [] {
+            const char* v = std::getenv("STRATA_PF_MXFP8_XCACHE");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
         }();
         uint8_t* p_wfp8 = nullptr;
         uint8_t* p_wsf = nullptr;
@@ -564,16 +632,26 @@ struct State {
         const int t_pad = (int) ((T_al + 127) & ~127);
         const int n_pad = (int) ((N + 127) & ~127);
 
-        if (!grow_buf(x_fp8, x_fp8_cap, (size_t) T_al * (size_t) K) ||
-            !grow_buf(x_sf, x_sf_cap, (size_t) t_pad * (size_t) kb_pad)) {
-            return false;
+        const bool use_xcache = xcache_on && x_epoch != 0;
+        const bool x_hit = use_xcache && x_cache_ptr == X && x_cache_bf16 == x_is_bf16 &&
+                           x_cache_T == T && x_cache_K == K && x_cache_epoch == x_epoch &&
+                           x_cache_stream == s && x_fp8 != nullptr && x_sf != nullptr &&
+                           (T_rem == 0 || (x_cache_has_tail && tx_fp8 != nullptr && tx_sf != nullptr));
+        if (!x_hit) {
+            invalidate_x();
+            if (!grow_buf(x_fp8, x_fp8_cap, (size_t) T_al * (size_t) K) ||
+                !grow_buf(x_sf, x_sf_cap, (size_t) t_pad * (size_t) kb_pad)) {
+                return false;
+            }
+            if (!quantize_16(X, x_is_bf16, (int) T_al, (int) T_al, (int) K, x_fp8, x_sf, s)) return false;
         }
-        if (!quantize_16(X, x_is_bf16, (int) T_al, (int) T_al, (int) K, x_fp8, x_sf, s)) return false;
 
         if (!hit) {
             const size_t fp8_bytes = (size_t) N * (size_t) K;
             const size_t sf_bytes = (size_t) n_pad * (size_t) kb_pad;
+#if !defined(STRATA_Q4_LITE) || !defined(STRATA_Q4_SM120_FILL)
             const size_t slab_mark = slab_used;
+#endif
             const bool cached = (w_key != nullptr) && alloc_from_slab(fp8_bytes, sf_bytes, p_wfp8, p_wsf);
             if (!cached) {
                 if (!grow_buf(w_fp8, w_fp8_cap, fp8_bytes) || !grow_buf(w_sf, w_sf_cap, sf_bytes)) return false;
@@ -589,7 +667,11 @@ struct State {
                 ok_w = quantize_16(dequant_buf, false, (int) N, (int) N, (int) K, p_wfp8, p_wsf, s);
             }
             if (!ok_w) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                if (cached) undo_slab(p_wfp8, fp8_bytes, sf_bytes);
+#else
                 if (cached) slab_used = slab_mark;
+#endif
                 return false;
             }
             if (cached) wcache.push_back({w_key, w_type, N, K, p_wfp8, p_wsf});
@@ -598,14 +680,25 @@ struct State {
         // Compute T_rem (1..15) tail into scratch ty_buf BEFORE mutating Y so any OOM/heuristic failure falls back cleanly even when beta != 0.
         float* ty_f = nullptr;
         if (T_rem > 0) {
-            if (!grow_buf(tx_fp8, tx_fp8_cap, (size_t) 16 * (size_t) K) ||
-                !grow_buf(tx_sf, tx_sf_cap, (size_t) 128 * (size_t) kb_pad) ||
-                !grow_buf(ty_buf, ty_buf_cap, (size_t) 16 * (size_t) N * sizeof(float))) {
-                return false;
+            if (!grow_buf(ty_buf, ty_buf_cap, (size_t) 16 * (size_t) N * sizeof(float))) return false;
+            if (!x_hit) {
+                if (!grow_buf(tx_fp8, tx_fp8_cap, (size_t) 16 * (size_t) K) ||
+                    !grow_buf(tx_sf, tx_sf_cap, (size_t) 128 * (size_t) kb_pad)) {
+                    return false;
+                }
+                if (!quantize_16(X + T_al * K, x_is_bf16, (int) T_rem, 16, (int) K, tx_fp8, tx_sf, s)) return false;
             }
-            if (!quantize_16(X + T_al * K, x_is_bf16, (int) T_rem, 16, (int) K, tx_fp8, tx_sf, s)) return false;
             ty_f = reinterpret_cast<float*>(ty_buf);
             if (!matmul_fp8(p_wfp8, p_wsf, tx_fp8, tx_sf, ty_f, (int) N, 16, (int) K, (int) N, 0.0f, s)) return false;
+        }
+        if (!x_hit && use_xcache) {
+            x_cache_ptr = X;
+            x_cache_bf16 = x_is_bf16;
+            x_cache_T = T;
+            x_cache_K = K;
+            x_cache_epoch = x_epoch;
+            x_cache_stream = s;
+            x_cache_has_tail = (T_rem > 0);
         }
         if (!matmul_fp8(p_wfp8, p_wsf, x_fp8, x_sf, Y, (int) N, (int) T_al, (int) K, ldc, beta, s)) {
             return false;
@@ -652,7 +745,9 @@ struct State {
         if (!find_cached(w_key, -2, N, K, p_wfp8, p_wsf)) {
             const size_t fp8_bytes = (size_t) N * (size_t) K;
             const size_t sf_bytes = (size_t) n_pad * (size_t) kb_pad;
+#if !defined(STRATA_Q4_LITE) || !defined(STRATA_Q4_SM120_FILL)
             const size_t slab_mark = slab_used;
+#endif
             const bool cached = (w_key != nullptr) && alloc_from_slab(fp8_bytes, sf_bytes, p_wfp8, p_wsf);
             if (!cached) {
                 if (!grow_buf(w_fp8, w_fp8_cap, fp8_bytes) || !grow_buf(w_sf, w_sf_cap, sf_bytes)) return false;
@@ -660,7 +755,11 @@ struct State {
                 p_wsf = w_sf;
             }
             if (!quantize_16(w_bf16, true, (int) N, (int) N, (int) K, p_wfp8, p_wsf, s)) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                if (cached) undo_slab(p_wfp8, fp8_bytes, sf_bytes);
+#else
                 if (cached) slab_used = slab_mark;
+#endif
                 return false;
             }
             if (cached) wcache.push_back({w_key, -2, N, K, p_wfp8, p_wsf});

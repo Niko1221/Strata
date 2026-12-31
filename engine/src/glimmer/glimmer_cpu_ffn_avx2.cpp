@@ -637,13 +637,16 @@ inline void dot_row_q4_K_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act, i
         }
         for (int t = 0; t < NT; ++t) {
             const ActQ8_KBlock& ab = act.q8k[static_cast<size_t>(t0 + t) * nsb + sb];
-            int32_t sum_ds = 0, sum_ms = 0;
+            __m256i sum_ds_v = _mm256_setzero_si256();
+            int32_t sum_ms = 0;
             for (int is = 0; is < 8; ++is) {
                 const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + is * 32));
-                const int32_t isum = dot_u8_i8x32_avx2(wu[is], aq);
-                sum_ds += static_cast<int32_t>(sv[is]) * isum;
+                const __m256i prod = _mm256_maddubs_epi16(wu[is], aq);
+                sum_ds_v = _mm256_add_epi32(
+                    sum_ds_v, _mm256_madd_epi16(prod, _mm256_set1_epi16(static_cast<int16_t>(sv[is]))));
                 sum_ms += static_cast<int32_t>(mv[is]) * (ab.bsums[is * 2 + 0] + ab.bsums[is * 2 + 1]);
             }
+            const int32_t sum_ds = hsum_i32_avx2(sum_ds_v);
             acc[t] += ab.d * (d * static_cast<float>(sum_ds) - dmin * static_cast<float>(sum_ms));
         }
     }
@@ -682,13 +685,16 @@ inline void dot_row_q5_K_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act, i
         }
         for (int t = 0; t < NT; ++t) {
             const ActQ8_KBlock& ab = act.q8k[static_cast<size_t>(t0 + t) * nsb + sb];
-            int32_t sum_ds = 0, sum_ms = 0;
+            __m256i sum_ds_v = _mm256_setzero_si256();
+            int32_t sum_ms = 0;
             for (int is = 0; is < 8; ++is) {
                 const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + is * 32));
-                const int32_t isum = dot_u8_i8x32_avx2(wu[is], aq);
-                sum_ds += static_cast<int32_t>(sv[is]) * isum;
+                const __m256i prod = _mm256_maddubs_epi16(wu[is], aq);
+                sum_ds_v = _mm256_add_epi32(
+                    sum_ds_v, _mm256_madd_epi16(prod, _mm256_set1_epi16(static_cast<int16_t>(sv[is]))));
                 sum_ms += static_cast<int32_t>(mv[is]) * (ab.bsums[is * 2 + 0] + ab.bsums[is * 2 + 1]);
             }
+            const int32_t sum_ds = hsum_i32_avx2(sum_ds_v);
             acc[t] += ab.d * (d * static_cast<float>(sum_ds) - dmin * static_cast<float>(sum_ms));
         }
     }

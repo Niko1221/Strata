@@ -23,6 +23,7 @@ sys.path.insert(0, str(PACK.parents[1] / "terminal"))
 import binary_deps  # noqa: E402
 import elf_check  # noqa: E402
 import engine_version  # noqa: E402
+import hip_runtime_check  # noqa: E402
 import lib_notices  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 
@@ -113,7 +114,8 @@ def build_id_problems(folder: Path, component) -> list[str]:
     return out
 
 
-def check(folder: Path, *, run: bool = True, notes: list[str] | None = None) -> list[str]:
+def check(folder: Path, *, run: bool = True, notes: list[str] | None = None,
+          hip_probe: bool = False, require_gpu: bool = False) -> list[str]:
     problems: list[str] = []
     notes = notes if notes is not None else []
     try:
@@ -148,6 +150,15 @@ def check(folder: Path, *, run: bool = True, notes: list[str] | None = None) -> 
         for p in sorted(folder.rglob("*")):
             if p.is_file():
                 problems += elf_check.problems(p)
+        if component.backend == "hip":
+            problems += hip_runtime_check.check_folder(folder)
+            if hip_probe:
+                probe_bad, probe_info = hip_runtime_check.probe_folder(folder, require_gpu=require_gpu)
+                problems += probe_bad
+                if probe_info.get("ok"):
+                    notes.append(f"--hip-probe: ok (devices={probe_info.get('device_count')}, rocr={probe_info.get('rocr_build_id', 'unknown')})")
+                elif probe_info.get("skipped_no_kfd") and not probe_bad:
+                    notes.append("--hip-probe: skipped (/dev/kfd absent)")
     problems += [f"notice: {m}" for m in lib_notices.missing(folder, component.entrypoint)]
     if component.backend == "sycl":
         plat = "windows" if component.platform.startswith("windows") else "linux"
@@ -159,6 +170,13 @@ def check(folder: Path, *, run: bool = True, notes: list[str] | None = None) -> 
             problems.append(f"notice: licenses/{lib_notices.INTEL_NOTICE} missing from SYCL package")
     if component.platform.startswith("macos") and not (list(folder.rglob("*.metal")) or list(folder.rglob("*.metallib"))):
         problems.append("macOS Metal package must include *.metal or *.metallib beside the program")
+    if component.platform.startswith("windows") and component.backend == "hip":
+        # #11488: rocblas.dll/libhipblaslt.dll resolve ../.kpack from rocm/bin/; never flatten them into package root.
+        for flat in ("rocblas.dll", "libhipblaslt.dll"):
+            if (folder / flat).is_file():
+                problems.append(f"Windows HIP package must keep {flat} under rocm/bin/, not package root (#11488)")
+        if (folder / "rocm" / "bin" / "rocblas.dll").is_file() and not (folder / "rocm" / ".kpack").is_dir():
+            problems.append("Windows HIP package has rocm/bin/rocblas.dll without rocm/.kpack/ (#11488)")
     problems += build_id_problems(folder, component)
     if not run:
         problems += version_problems(folder, component, None, source_version())
@@ -166,6 +184,12 @@ def check(folder: Path, *, run: bool = True, notes: list[str] | None = None) -> 
         env = dict(os.environ)
         if os.name != "nt":
             env["LD_LIBRARY_PATH"] = str(folder) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+        else:
+            lib_dirs = ec.package_lib_dirs(folder)
+            rocm_bin = folder / "rocm" / "bin"
+            if rocm_bin.is_dir() and str(rocm_bin) not in lib_dirs:
+                lib_dirs.append(str(rocm_bin))
+            env["PATH"] = os.pathsep.join(lib_dirs + ([env["PATH"]] if env.get("PATH") else []))
         try:
             out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=60, env=env, cwd=folder, errors="replace")
             first = (out.stdout.strip().splitlines() or [""])[0]
@@ -181,10 +205,17 @@ def main(argv=None) -> int:
     ap.add_argument("folder", type=Path, nargs="?")
     ap.add_argument("--archive", type=Path, default=None)
     ap.add_argument("--no-run", action="store_true")
+    ap.add_argument("--hip-probe", action="store_true", help="on a Linux HIP package/archive: run isolated env -i hsa_init() + hipGetDeviceCount() probe")
+    ap.add_argument("--require-gpu", action="store_true", help="with --hip-probe: fail if /dev/kfd is absent or hipGetDeviceCount() < 1")
     a = ap.parse_args(argv)
     if a.archive is not None:
         exe = f"{PROGRAM}.exe" if "windows" in a.archive.name else PROGRAM
         bad = [] if "windows" in a.archive.name else elf_check.archive_problems(a.archive, exe)
+        if "linux" in a.archive.name and "-hip" in a.archive.name:
+            bad += hip_runtime_check.check_archive(a.archive)
+            if a.hip_probe and not bad:
+                probe_bad, _ = hip_runtime_check.probe_archive(a.archive, require_gpu=a.require_gpu)
+                bad += probe_bad
         sv = source_version()
         if sv is not None and not a.archive.name.startswith(f"{PROGRAM}-{sv}-"):
             bad.append(f"archive {a.archive.name!r} does not match engine version {sv}")
@@ -196,7 +227,7 @@ def main(argv=None) -> int:
     if a.folder is None:
         ap.error("a package folder or --archive FILE is required")
     notes: list[str] = []
-    problems = check(a.folder, run=not a.no_run, notes=notes)
+    problems = check(a.folder, run=not a.no_run, notes=notes, hip_probe=a.hip_probe, require_gpu=a.require_gpu)
     for n in notes:
         print(f"{a.folder}: {n}")
     if problems:

@@ -9,6 +9,15 @@
 
 #include <atomic>
 #include <cstddef>
+#if defined(__linux__)
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#endif
 
 namespace strata::hy4_flash::own {
 
@@ -67,10 +76,78 @@ private:
     bool changed_ = false;
 };
 
+#if defined(__linux__)
+/// On Linux integrated/UMA devices (e.g. DGX Spark GB10), cudaMemGetInfo() reports MemFree rather than
+/// MemAvailable, ignoring clean reclaimable OS page cache right after reading large GGUF files.
+inline std::size_t linux_uma_available_bytes() {
+    std::size_t avail = 0;
+    {
+        std::ifstream mi("/proc/meminfo");
+        std::string k, unit;
+        unsigned long long v = 0;
+        while (mi >> k >> v >> unit) {
+            if (k == "MemAvailable:") {
+                avail = static_cast<std::size_t>(v) * 1024u;
+                break;
+            }
+        }
+    }
+    auto read_u64 = [](const char* path, std::uint64_t& out) -> bool {
+        std::ifstream f(path);
+        std::string s;
+        if (!(f >> s) || s == "max") return false;
+        char* end = nullptr;
+        unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+        if (!end || *end != '\0') return false;
+        out = static_cast<std::uint64_t>(v);
+        return true;
+    };
+    std::uint64_t lim = 0, cur = 0;
+    const bool cg_v2 = read_u64("/sys/fs/cgroup/memory.max", lim) &&
+                       read_u64("/sys/fs/cgroup/memory.current", cur);
+    const bool cg_v1 = !cg_v2 &&
+                       read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes", lim) &&
+                       read_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes", cur);
+    if ((cg_v2 || cg_v1) && lim > 0 && lim < (1ull << 60)) {
+        std::uint64_t reclaimable = 0;
+        std::ifstream st(cg_v2 ? "/sys/fs/cgroup/memory.stat" : "/sys/fs/cgroup/memory/memory.stat");
+        std::string k;
+        std::uint64_t v = 0;
+        while (st >> k >> v) {
+            if (cg_v2) {
+                if (k == "inactive_file" || k == "file") reclaimable = std::max(reclaimable, v);
+            } else {
+                if (k == "total_cache" || k == "cache" || k == "total_inactive_file" || k == "inactive_file")
+                    reclaimable = std::max(reclaimable, v);
+            }
+        }
+        const std::uint64_t eff_used = cur > reclaimable ? (cur - reclaimable) : 0;
+        const std::uint64_t cg_avail = lim > eff_used ? (lim - eff_used) : 0;
+        if (avail == 0 || cg_avail < avail) avail = static_cast<std::size_t>(cg_avail);
+    }
+    constexpr std::size_t kUmaOsReserve = std::size_t(2) << 30;
+    return avail > kUmaOsReserve ? (avail - kUmaOsReserve) : 0;
+}
+#endif
+
 /// cudaMemGetInfo for a device (default: the engine's), without leaving the device changed.
+/// On Linux integrated/UMA devices (e.g. DGX Spark GB10), lifts MemFree up to reclaimable MemAvailable.
 inline cudaError_t mem_info(std::size_t* free_b, std::size_t* total_b, int device = -1) {
-    DeviceGuard g(device >= 0 ? device : engine_device());
-    return cudaMemGetInfo(free_b, total_b);
+    const int target = device >= 0 ? device : engine_device();
+    DeviceGuard g(target);
+    const cudaError_t rc = cudaMemGetInfo(free_b, total_b);
+#if defined(__linux__)
+    if (rc == cudaSuccess && free_b != nullptr && total_b != nullptr && *total_b > 0) {
+        int integrated = 0;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, target) == cudaSuccess && integrated != 0) {
+            const std::size_t avail = linux_uma_available_bytes();
+            if (avail > *free_b) *free_b = std::min(avail, *total_b);
+        } else {
+            cudaGetLastError();
+        }
+    }
+#endif
+    return rc;
 }
 
 /// What one device can give the engine: free and total as the driver reports them, minus a reserve the engine keeps back.
@@ -86,8 +163,7 @@ inline DeviceBudget device_budget(int device, std::size_t reserve_b) {
     DeviceBudget b;
     b.device = device;
     b.reserve_b = reserve_b;
-    DeviceGuard g(device);
-    if (cudaMemGetInfo(&b.free_b, &b.total_b) != cudaSuccess) {
+    if (mem_info(&b.free_b, &b.total_b, device) != cudaSuccess) {
         cudaGetLastError();
         b.free_b = b.total_b = 0;
     }

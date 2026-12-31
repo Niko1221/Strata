@@ -19,9 +19,12 @@ on:
       - engine/cmake/**
       - engine/src/**
       - engine/include/**
+      - engine/tests/**
       - engine/bench/micro/**
       - engine/third_party/**
       - tests/**
+      - terminal/tests/**
+      - terminal/data/**
       - terminal/serve/**
       - terminal/strata.py
       - terminal/setup.py
@@ -47,9 +50,12 @@ on:
       - engine/cmake/**
       - engine/src/**
       - engine/include/**
+      - engine/tests/**
       - engine/bench/micro/**
       - engine/third_party/**
       - tests/**
+      - terminal/tests/**
+      - terminal/data/**
       - terminal/serve/**
       - terminal/strata.py
       - terminal/setup.py
@@ -68,8 +74,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.ref }}
-  cancel-in-progress: true
+  group: checks-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 jobs:
   cleanroom:

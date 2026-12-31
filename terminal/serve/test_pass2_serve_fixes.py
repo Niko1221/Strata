@@ -134,6 +134,38 @@ class TestHy4AndInklingEffortAndWebUI6680(unittest.TestCase):
             health = json.loads(r.read().decode("utf-8"))
         self.assertEqual(health["family"], "hy4")
 
+    def test_clean_and_load_shared_settings_qwen4_ling32_nemochonk(self):
+        with tempfile.TemporaryDirectory() as td:
+            p_q4 = Path(td) / "qwen4.shared-settings.json"
+            p_q4.write_text(json.dumps({"reasoning_effort": "xhigh", "temperature": 0.8}), encoding="utf-8")
+            self.assertEqual(load_shared_settings(p_q4, qwen4=True), {"reasoning_effort": "xhigh", "temperature": 0.8})
+
+            p_max = Path(td) / "max.shared-settings.json"
+            p_max.write_text(json.dumps({"reasoning_effort": "max", "temperature": 0.7}), encoding="utf-8")
+            self.assertEqual(load_shared_settings(p_max, qwen4=True), {"reasoning_effort": "xhigh", "temperature": 0.7})
+            self.assertEqual(load_shared_settings(p_max, ling32=True), {"reasoning_effort": "max", "temperature": 0.7})
+            self.assertEqual(load_shared_settings(p_max, nemochonk=True), {"reasoning_effort": "max", "temperature": 0.7})
+
+            tok = ByteTokenizer()
+            eng_q4 = MockEngine(tok, "ok", max_context=4096)
+            svc_q4 = Service(eng_q4, tok, ChatTemplate(TERMINAL / "serve" / "chat_template.jinja"), model_name="qwen4-35b-a3b")
+            svc_q4.set_family("qwen4")
+            svc_q4.shared_path = str(Path(td) / "live-q4.shared-settings.json")
+            self.addCleanup(lambda: svc_q4.set_family(None))
+            self.assertEqual(svc_q4.set_shared({"reasoning_effort": "xhigh"}), {"reasoning_effort": "xhigh"})
+            self.assertEqual(load_shared_settings(svc_q4.shared_path, qwen4=True), {"reasoning_effort": "xhigh"})
+            self.assertEqual(svc_q4.set_shared({"reasoning_effort": "max"}), {"reasoning_effort": "xhigh"})
+
+            eng_l32 = MockEngine(tok, "ok", max_context=4096)
+            eng_l32.ling32_engine = True
+            svc_l32 = Service(eng_l32, tok, ChatTemplate(TERMINAL / "serve" / "chat_template.jinja"), model_name="ling-3.2-air")
+            self.assertEqual(svc_l32.set_shared({"reasoning_effort": "max"}), {"reasoning_effort": "max"})
+
+            eng_nc = MockEngine(tok, "ok", max_context=4096)
+            eng_nc.nemochonk_engine = True
+            svc_nc = Service(eng_nc, tok, ChatTemplate(TERMINAL / "serve" / "chat_template.jinja"), model_name="nemochonk-nano")
+            self.assertEqual(svc_nc.set_shared({"reasoning_effort": "xhigh"}), {"reasoning_effort": "max"})
+
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_web_ui_thinking_selector_for_hy4_inkling_and_qwen(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")

@@ -427,16 +427,368 @@ void test_rule() {
     }
 }
 
+// ---- 4. STRATA_SELECT_F16_FP32_NORM=1: exact IEEE-754 binary32 directed-rounding host model
+float f32_from_f64_ru(double s, double err) {
+    if (!(s <= 3.4028234663852886e+38)) return std::numeric_limits<float>::infinity();
+    float r = (float) s;
+    if ((double) r < s || ((double) r == s && err > 0.0)) r = std::nextafter(r, std::numeric_limits<float>::infinity());
+    return r;
+}
+float f32_from_f64_rd(double s, double err) {
+    if (!(s >= -3.4028234663852886e+38)) return -std::numeric_limits<float>::infinity();
+    float r = (float) s;
+    if ((double) r > s || ((double) r == s && err < 0.0)) r = std::nextafter(r, -std::numeric_limits<float>::infinity());
+    return r;
+}
+float f32_add_ru(float a, float b) {
+    const double da = (double) a, db = (double) b;
+    const double s = da + db, bb = s - da;
+    const double err = (da - (s - bb)) + (db - bb);
+    return f32_from_f64_ru(s, err);
+}
+float f32_add_rd(float a, float b) {
+    const double da = (double) a, db = (double) b;
+    const double s = da + db, bb = s - da;
+    const double err = (da - (s - bb)) + (db - bb);
+    return f32_from_f64_rd(s, err);
+}
+float f32_sub_ru(float a, float b) { return f32_add_ru(a, -b); }
+float f32_sub_rd(float a, float b) { return f32_add_rd(a, -b); }
+float f32_fma_ru(float a, float b, float c) {
+    const double p = (double) a * (double) b;   // exact in binary64
+    const double dc = (double) c;
+    const double s = p + dc, bb = s - p;
+    const double err = (p - (s - bb)) + (dc - bb);
+    return f32_from_f64_ru(s, err);
+}
+float f32_sqrt_ru(float a) {
+    if (a <= 0.0f) return 0.0f;
+    float r = (float) std::sqrt((double) a);
+    if ((double) r * (double) r < (double) a) r = std::nextafter(r, std::numeric_limits<float>::infinity());
+    return r;
+}
+
+float mma_f16_rn(float c, const double* p) {
+    std::vector<double> t(p, p + 16);
+    t.push_back(c);
+    return (float) fsum(t);
+}
+float mma_f16_trunc(float c, const double* p) {
+    double t[17];
+    for (int i = 0; i < 16; ++i) t[i] = p[i];
+    t[16] = c;
+    int emax = std::numeric_limits<int>::min();
+    for (double v : t)
+        if (v != 0.0) { int e; std::frexp(v, &e); emax = std::max(emax, e); }
+    if (emax == std::numeric_limits<int>::min()) return 0.0f;
+    std::vector<double> a;
+    for (double v : t) {
+        const double q = std::ldexp(1.0, emax - 24);
+        a.push_back(std::trunc(v / q) * q);
+    }
+    const double s = fsum(a);
+    if (s == 0.0) return 0.0f;
+    int e;
+    std::frexp(s, &e);
+    return trunc_to(s, e - 24);
+}
+
+void key_norms_f16_both(const float* k, float& kf_f64, float& kd_f64, uint32_t& bf16_f64,
+                        float& kf_f32, float& kd_f32, uint32_t& bf16_f32) {
+    double sf64 = 0.0, sd64 = 0.0;
+    float sf32 = 0.0f, sd32 = 0.0f;
+    bool bad = false;
+    for (int i = 0; i < 128; ++i) {
+        const float x = k[i];
+        if (!(std::fabs(x) <= tp::kF16MaxFinite)) { bad = true; continue; }
+        const float xh = tp::tf32_rna_host(x);
+        const float xl = tp::tf32_rna_host(x - xh);
+        const float xf = tp::f16_rn_host(x);
+        const double d64 = std::fmax(std::fabs(((double) xh - (double) xf) + (double) xl), std::fabs((double) xl));
+        sf64 += (double) xf * (double) xf;
+        sd64 += d64 * d64;
+        const float d_lo = f32_add_rd(f32_sub_rd(xh, xf), xl);
+        const float d_hi = f32_add_ru(f32_sub_ru(xh, xf), xl);
+        const float d32 = std::fmax(std::fmax(std::fabs(d_lo), std::fabs(d_hi)), std::fabs(xl));
+        CHECK((double) d32 >= d64, "FP32 d upper bound violated: %.9g < %.9g (x=%.9g)", (double) d32, d64, (double) x);
+        sf32 = f32_fma_ru(xf, xf, sf32);
+        sd32 = f32_fma_ru(d32, d32, sd32);
+    }
+    if (bad) {
+        kf_f64 = kd_f64 = kf_f32 = kd_f32 = std::numeric_limits<float>::infinity();
+        bf16_f64 = bf16_f32 = 0x7f807f80u;
+        return;
+    }
+    kf_f64 = up(std::sqrt(sf64));
+    kd_f64 = up(std::sqrt(sd64));
+    bf16_f64 = tp::pack_kn_bf16_host(kf_f64, kd_f64);
+    kf_f32 = f32_sqrt_ru(sf32);
+    kd_f32 = f32_sqrt_ru(sd32);
+    bf16_f32 = tp::pack_kn_bf16_host(kf_f32, kd_f32);
+}
+
+void test_f16_fp32_norm() {
+    std::mt19937 rng(20261223);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_int_distribution<int> expo(-26, 15), coin(0, 9);
+    auto worst = [&](float sign) {
+        uint32_t b = 0x3f800000u | ((rng() & 0x3ffu) << 13) | 0x0fffu;
+        float f;
+        std::memcpy(&f, &b, 4);
+        return sign * std::ldexp(f, std::min(14, expo(rng)));
+    };
+
+    double max_ratio_rnd = 0.0, max_ratio_tr = 0.0, max_eps_inflate = 0.0;
+    for (int mode = 0; mode < 5; ++mode) {
+        for (int n = 0; n < 800; ++n) {
+            Pair x;
+            x.q.resize(512);
+            x.k.resize(128);
+            for (int i = 0; i < 128; ++i) {
+                float v;
+                if (mode == 0) v = nd(rng);
+                else if (mode == 1) v = coin(rng) == 0 ? 0.0f : std::ldexp(nd(rng), expo(rng));
+                else if (mode == 2) v = (i == 0) ? tp::kF16MaxFinite : ((i == 1) ? 0x1p-25f : nd(rng) * 0.01f);
+                else if (mode == 3) v = worst(nd(rng) > 0 ? 1.0f : -1.0f);
+                else v = (float) ((int) (rng() % 7) - 3);
+                if (std::fabs(v) > tp::kF16MaxFinite) v = std::copysign(tp::kF16MaxFinite, v);
+                x.k[i] = v;
+            }
+            for (int h = 0; h < 4; ++h) {
+                for (int i = 0; i < 128; ++i) {
+                    float v = (mode == 3) ? x.k[i] : (mode == 1 ? (coin(rng) == 0 ? 0.0f : std::ldexp(nd(rng), expo(rng))) : nd(rng));
+                    if (mode == 2 && i == 0) v = 0x1p-14f - 0x1p-25f;
+                    if (std::fabs(v) > tp::kF16MaxFinite) v = std::copysign(tp::kF16MaxFinite, v);
+                    x.q[h * 128 + i] = v;
+                }
+            }
+            float kf64, kd64, kf32, kd32;
+            uint32_t pk64, pk32;
+            key_norms_f16_both(x.k.data(), kf64, kd64, pk64, kf32, kd32, pk32);
+            float bkf64, bkd64, bkf32, bkd32;
+            tp::unpack_kn_bf16_host(pk64, bkf64, bkd64);
+            tp::unpack_kn_bf16_host(pk32, bkf32, bkd32);
+            CHECK(kf32 >= kf64 || std::fabs((double) kf32 - (double) kf64) <= 0.0, "kf32 < kf64");
+            CHECK(kd32 >= kd64 || std::fabs((double) kd32 - (double) kd64) <= 0.0, "kd32 < kd64");
+            CHECK(bkf32 >= kf64 && bkd32 >= kd64, "BF16 packed FP32 norm under-bounded exact norm");
+
+            double a64 = 0.0, c64 = 0.0;
+            float a32 = 0.0f, c32 = 0.0f;
+            for (int h = 0; h < 4; ++h) {
+                float qf64, qd64, qf32, qd32;
+                uint32_t dummy1, dummy2;
+                key_norms_f16_both(x.q.data() + h * 128, qf64, qd64, dummy1, qf32, qd32, dummy2);
+                a64 += (double) qf64;
+                c64 += (double) qd64;
+                a32 = f32_add_ru(a32, qf32);
+                c32 = f32_add_ru(c32, qd32);
+            }
+            double P64d, Q64d;
+            tp::coefficients_f16(a64, c64, P64d, Q64d);
+            const float P64 = up(P64d), Q64 = up(Q64d);
+            float P32 = 0.0f, Q32 = 0.0f;
+            tp::coefficients_f16_f32_ru(a32, c32, P32, Q32);
+            CHECK((double) P32 >= P64d && (double) Q32 >= Q64d,
+                  "FP32 coeffs under-bounded exact coeffs: P32=%.9g < %.9g or Q32=%.9g < %.9g",
+                  (double) P32, P64d, (double) Q32, Q64d);
+
+            const float eps64 = f32_fma_ru(P64, bkd64, f32_fma_ru(Q64, bkf64, tp::kAbs));
+            const float eps32 = f32_fma_ru(P32, bkd32, f32_fma_ru(Q32, bkf32, tp::kAbs));
+            CHECK(eps32 >= eps64 || (eps32 <= tp::kMaxEps && eps32 >= eps64 * 0.999999f), "eps32 regression");
+            if (eps64 > 1e-20f && eps64 <= tp::kMaxEps) {
+                max_eps_inflate = std::max(max_eps_inflate, (double) eps32 / (double) eps64);
+            }
+
+            // Verify actual |S1_f16 - S3_3xtf32| <= eps32 under both rounding and truncating MMA models.
+            for (int model = 0; model < 2; ++model) {
+                float s1_f16 = 0.0f, s3 = 0.0f;
+                for (int h = 0; h < 4; ++h) {
+                    float c1 = 0.0f, c3 = 0.0f;
+                    for (int st = 0; st < 8; ++st) {
+                        double pf[16];
+                        for (int j = 0; j < 16; ++j) {
+                            const int idx = 16 * st + j;
+                            pf[j] = (double) tp::f16_rn_host(x.q[h * 128 + idx]) * (double) tp::f16_rn_host(x.k[idx]);
+                        }
+                        c1 = model ? mma_f16_trunc(c1, pf) : mma_f16_rn(c1, pf);
+                    }
+                    for (int st = 0; st < 16; ++st) {
+                        double p_hh[8], p_lh[8], p_hl[8];
+                        for (int j = 0; j < 8; ++j) {
+                            const int idx = 8 * st + j;
+                            const Op qop = split(x.q[h * 128 + idx]), kop = split(x.k[idx]);
+                            p_hh[j] = (double) qop.h * kop.h;
+                            p_lh[j] = (double) qop.l * kop.h;
+                            p_hl[j] = (double) qop.h * kop.l;
+                        }
+                        c3 = model ? mma_trunc(c3, p_lh) : mma_rn(c3, p_lh);
+                        c3 = model ? mma_trunc(c3, p_hl) : mma_rn(c3, p_hl);
+                        c3 = model ? mma_trunc(c3, p_hh) : mma_rn(c3, p_hh);
+                    }
+                    s1_f16 += c1 > 0.0f ? c1 : 0.0f;
+                    s3 += c3 > 0.0f ? c3 : 0.0f;
+                }
+                const double d = std::fabs((double) s1_f16 - (double) s3);
+                CHECK(d <= (double) eps32, "FP32 norm bound failed (mode %d model %d): |S1_f16-S3|=%.9g > eps32=%.9g",
+                      mode, model, d, (double) eps32);
+                if (model == 0) max_ratio_rnd = std::max(max_ratio_rnd, d / (double) eps32);
+                else max_ratio_tr = std::max(max_ratio_tr, d / (double) eps32);
+            }
+        }
+    }
+    // Fail-closed overflow / non-finite guard checks: 65504.0f finite, 65505.0f / +inf / -inf / NaN -> 0x7f807f80u.
+    {
+        std::vector<float> v(128, 1.0f);
+        float kf64, kd64, kf32, kd32;
+        uint32_t pk64, pk32;
+        v[0] = tp::kF16MaxFinite;
+        key_norms_f16_both(v.data(), kf64, kd64, pk64, kf32, kd32, pk32);
+        CHECK(pk32 != 0x7f807f80u && std::isfinite(kf32) && std::isfinite(kd32), "65504.0f must remain finite");
+        for (float bad_v : {65505.0f, -65520.0f, std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+            v[0] = bad_v;
+            key_norms_f16_both(v.data(), kf64, kd64, pk64, kf32, kd32, pk32);
+            CHECK(pk32 == 0x7f807f80u && pk64 == 0x7f807f80u, "bad value must fail closed to 0x7f807f80u");
+        }
+    }
+    CHECK(max_eps_inflate <= 1.02, "FP32 norm inflated eps too much: %.6f", max_eps_inflate);
+    std::printf("f16 fp32_norm: 4000 cases, max |S1_f16-S3|/eps32 %.4f (rounding), %.4f (truncating), max eps32/eps64 %.6f\n",
+                max_ratio_rnd, max_ratio_tr, max_eps_inflate);
+}
+
+// ---- 5. STRATA_SELECT_TIE_FAST=1 and STRATA_SELECT_F16_FAST=1 host invariants
+void test_tie_fast_and_f16_fast() {
+    auto select_8bit_host = [](const std::vector<uint32_t>& keys, const std::vector<int>& weights, int width,
+                               int npass, bool tie_fast, int& passes_run) -> uint32_t {
+        uint32_t prefix = 0u;
+        int above = 0;
+        const uint32_t keep_mask = (npass == 4) ? 0xffffffffu : (0xffffffffu << (32 - npass * 8));
+        passes_run = 0;
+        for (int pass = 0; pass < npass; ++pass) {
+            ++passes_run;
+            const int shift = 24 - pass * 8;
+            const uint32_t hi_mask = (pass == 0) ? 0u : (0xffffffffu << (shift + 8));
+            int hist[256] = {};
+            uint32_t bmin = 0xffffffffu, bmax = 0u;
+            bool hit = false;
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const uint32_t k = keys[i];
+                if ((k & hi_mask) == prefix) {
+                    hist[(k >> shift) & 255u] += weights[i];
+                    if (k < bmin) bmin = k;
+                    if (k > bmax) bmax = k;
+                    hit = true;
+                }
+            }
+            if (tie_fast && hit && bmin <= bmax && ((bmin & keep_mask) == (bmax & keep_mask)) &&
+                above + hist[(bmin >> shift) & 255u] >= width) {
+                prefix = bmin & keep_mask;
+                break;
+            }
+            int cum = above, d = 255;
+            for (; d > 0; --d) {
+                if (cum + hist[d] >= width) break;
+                cum += hist[d];
+            }
+            prefix |= ((uint32_t) d << shift);
+            above = cum;
+        }
+        return prefix;
+    };
+
+    std::mt19937 rng(998877);
+    int64_t saved_passes = 0, total_cases = 0;
+    for (int kind = 0; kind < 7; ++kind) {
+        for (int rep = 0; rep < 30; ++rep) {
+            const int n = (kind == 5) ? 1 : (64 + (int) (rng() % 300));
+            std::vector<uint32_t> keys((size_t) n);
+            std::vector<int> weights((size_t) n, R);
+            weights[(size_t) (n - 1)] = 1 + (rep % 4);
+            int total_w = 0;
+            for (int w : weights) total_w += w;
+            for (int i = 0; i < n; ++i) {
+                if (kind == 0) keys[(size_t) i] = 0u;
+                else if (kind == 1) keys[(size_t) i] = 0xffffffffu;
+                else if (kind == 2) keys[(size_t) i] = key(0.0f);
+                else if (kind == 3) keys[(size_t) i] = key((float) (rng() % 5));
+                else if (kind == 4) keys[(size_t) i] = (i % 3 == 0) ? 0x40a00000u : (uint32_t) rng();
+                else if (kind == 5) keys[(size_t) i] = (uint32_t) rng();
+                else keys[(size_t) i] = (uint32_t) rng();
+            }
+            for (int npass : {3, 4}) {
+                // Include normal width AND intentional underflow width = total_w + 10.
+                for (int width : {1, std::max(1, total_w / 2), total_w, total_w + 10}) {
+                    int p_ref = 0, p_fast = 0;
+                    const uint32_t k_ref = select_8bit_host(keys, weights, width, npass, false, p_ref);
+                    const uint32_t k_fast = select_8bit_host(keys, weights, width, npass, true, p_fast);
+                    CHECK(k_ref == k_fast, "tie_fast mismatch (kind=%d npass=%d w=%d/%d): got 0x%08x != ref 0x%08x",
+                          kind, npass, width, total_w, k_fast, k_ref);
+                    saved_passes += (p_ref - p_fast);
+                    ++total_cases;
+                }
+            }
+        }
+    }
+    CHECK(saved_passes > 0, "tie_fast short-circuit must trigger and save passes");
+
+    // Verify STRATA_SELECT_F16_FAST=1 tp_pack_keys XOR-swizzle (s_f16[8][64]) matches baseline s_f16[8][65] bit-for-bit.
+    uint32_t ref_s[8][65] = {};
+    uint32_t fast_s[8][64] = {};
+    for (int r = 0; r < 8; ++r) {
+        for (int c4 = 0; c4 < 32; ++c4) {
+            const uint32_t p0 = (uint32_t) ((r << 16) | (2 * c4));
+            const uint32_t p1 = (uint32_t) ((r << 16) | (2 * c4 + 1));
+            ref_s[r][2 * c4] = p0;
+            ref_s[r][2 * c4 + 1] = p1;
+            const int col2 = (2 * c4) ^ ((r & 7) << 2);
+            const bool swap_odd = ((c4 >> 2) & 1) != 0;
+            fast_s[r][col2] = swap_odd ? p1 : p0;
+            fast_s[r][col2 + 1] = swap_odd ? p0 : p1;
+        }
+    }
+    for (int t = 0; t < 128; ++t) {
+        const int s = t >> 4, lane16 = t & 15, r = lane16 >> 1, tig0 = (lane16 & 1) * 2;
+        const int cols[4] = {8 * s + tig0, 8 * s + 4 + tig0, 8 * s + tig0 + 1, 8 * s + 4 + tig0 + 1};
+        for (int j = 0; j < 4; ++j) {
+            const int col = cols[j];
+            const uint32_t got = fast_s[r][col ^ ((r & 7) << 2) ^ ((col >> 3) & 1)];
+            CHECK(got == ref_s[r][col], "tp_pack_keys<true> swizzle mismatch at t=%d j=%d", t, j);
+        }
+    }
+
+    // Verify SmemTcV2F16Fast red[4][32][32] XOR-swizzle and odd-row lead=0..3 alignment mapping.
+    uint32_t red_fast[4][32][32] = {};
+    for (int h = 0; h < 4; ++h)
+        for (int r = 0; r < 32; ++r)
+            for (int c = 0; c < 32; c += 2) {
+                const int cs = c ^ ((r & 3) << 3);
+                CHECK((cs & 1) == 0 && cs >= 0 && cs + 1 < 32, "red swizzle must stay 8B-aligned");
+                red_fast[h][r][cs] = (uint32_t) ((h << 16) | (r << 8) | c);
+                red_fast[h][r][cs + 1] = (uint32_t) ((h << 16) | (r << 8) | (c + 1));
+            }
+    for (int h = 0; h < 4; ++h)
+        for (int r = 0; r < 32; ++r)
+            for (int c = 0; c < 32; ++c) {
+                const uint32_t got = red_fast[h][r][c ^ ((r & 3) << 3)];
+                CHECK(got == (uint32_t) ((h << 16) | (r << 8) | c), "red XOR swizzle mismatch");
+            }
+
+    std::printf("tie_fast & f16_fast: %lld radix cases bit-exact (%lld passes saved); swizzles verified\n",
+                (long long) total_cases, (long long) saved_passes);
+}
+
 }  // namespace
 
 int main() {
     test_tf32();
     test_bound();
     test_rule();
+    test_f16_fp32_norm();
+    test_tie_fast_and_f16_fast();
     if (g_fail) {
         std::fprintf(stderr, "FAILED: %d checks\n", g_fail);
         return 1;
     }
-    std::puts("PASS: qsa_two_pass_test (TF32 split, the bound under two MMA models, the cut-off rule)");
+    std::puts("PASS: qsa_two_pass_test (TF32 split, bound, cut-off rule, FP32 norm, tie_fast, f16_fast)");
     return 0;
 }

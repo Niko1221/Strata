@@ -240,6 +240,69 @@ template <> struct IqDec64Avx512<DC_IQ4_XS> {
 };
 
 template <int CODE, int M>
+void rows_iq_std_m_avx512(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs);
+
+// P21: 4-row unrolled M=1 fast path sharing 512-bit L1 activation loads across 4 output rows (100% bit-exact with 1-row)
+template <int CODE>
+void rows_iq_std_r4_avx512(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* qx0, float* out0) {
+    using Dec = IqDec64Avx512<CODE>;
+    const size_t rowb = static_cast<size_t>(nsb) * Dec::SBB;
+    const __m512i zero = _mm512_setzero_si512();
+    int i = 0;
+    for (; i + 3 < nrows; i += 4) {
+        const uint8_t* rp0 = base + static_cast<size_t>(r0 + i + 0) * rowb;
+        const uint8_t* rp1 = rp0 + rowb;
+        const uint8_t* rp2 = rp1 + rowb;
+        const uint8_t* rp3 = rp2 + rowb;
+        __m512 accf0 = _mm512_setzero_ps(), accf1 = _mm512_setzero_ps();
+        __m512 accf2 = _mm512_setzero_ps(), accf3 = _mm512_setzero_ps();
+        for (int s = 0; s < nsb; ++s) {
+            const uint8_t nz = qx0[s].nz64;
+            if (!nz) continue;
+            const size_t sbo = static_cast<size_t>(s) * Dec::SBB;
+            const uint8_t* sb0 = rp0 + sbo;
+            const uint8_t* sb1 = rp1 + sbo;
+            const uint8_t* sb2 = rp2 + sbo;
+            const uint8_t* sb3 = rp3 + sbo;
+            // The weights come from RAM: fetch the same block of the next four rows (a block is larger than a cache line).
+            for (const uint8_t* sb : {sb0, sb1, sb2, sb3}) {
+                _mm_prefetch(reinterpret_cast<const char*>(sb + 4 * rowb), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(sb + 4 * rowb + 64), _MM_HINT_T0);
+            }
+            __m512i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+            for (int j = 0; j < 4; ++j) {
+                if (!(nz & static_cast<uint8_t>(1u << j))) continue;
+                const __m512i xv = _mm512_load_si512(reinterpret_cast<const void*>(qx0[s].qs + j * 64));
+                __m512i g, sc;
+                __mmask64 sm;
+                Dec::decode(sb0, j, g, sm, sc);
+                a0 = _mm512_add_epi32(a0, _mm512_madd_epi16(_mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(xv, sm, zero, xv)), sc));
+                Dec::decode(sb1, j, g, sm, sc);
+                a1 = _mm512_add_epi32(a1, _mm512_madd_epi16(_mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(xv, sm, zero, xv)), sc));
+                Dec::decode(sb2, j, g, sm, sc);
+                a2 = _mm512_add_epi32(a2, _mm512_madd_epi16(_mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(xv, sm, zero, xv)), sc));
+                Dec::decode(sb3, j, g, sm, sc);
+                a3 = _mm512_add_epi32(a3, _mm512_madd_epi16(_mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(xv, sm, zero, xv)), sc));
+            }
+            const float xd = qx0[s].d * Dec::K;
+            accf0 = _mm512_fmadd_ps(_mm512_set1_ps(h2f_512(iq_u16(sb0)) * xd), _mm512_cvtepi32_ps(a0), accf0);
+            accf1 = _mm512_fmadd_ps(_mm512_set1_ps(h2f_512(iq_u16(sb1)) * xd), _mm512_cvtepi32_ps(a1), accf1);
+            accf2 = _mm512_fmadd_ps(_mm512_set1_ps(h2f_512(iq_u16(sb2)) * xd), _mm512_cvtepi32_ps(a2), accf2);
+            accf3 = _mm512_fmadd_ps(_mm512_set1_ps(h2f_512(iq_u16(sb3)) * xd), _mm512_cvtepi32_ps(a3), accf3);
+        }
+        out0[i + 0] = _mm512_reduce_add_ps(accf0);
+        out0[i + 1] = _mm512_reduce_add_ps(accf1);
+        out0[i + 2] = _mm512_reduce_add_ps(accf2);
+        out0[i + 3] = _mm512_reduce_add_ps(accf3);
+    }
+    if (i < nrows) {
+        const Q8KBlk* qp[1] = {qx0};
+        float* op[1] = {out0 + i};
+        rows_iq_std_m_avx512<CODE, 1>(base, nsb, r0 + i, nrows - i, qp, op);
+    }
+}
+
+template <int CODE, int M>
 void rows_iq_std_m_avx512(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
     using Dec = IqDec64Avx512<CODE>;
     const size_t rowb = static_cast<size_t>(nsb) * Dec::SBB;
@@ -517,6 +580,17 @@ void rows_q80_m_avx512(const uint8_t* base, int nsb, int r0, int nrows, const Q8
 
 template <int M>
 void dispatch_iq_m_avx512(int code, const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
+    if constexpr (M == 1) {
+        switch (code) {
+            case DC_IQ2_XXS: rows_iq_std_r4_avx512<DC_IQ2_XXS>(base, nsb, r0, nrows, qx[0], outs[0]); return;
+            case DC_IQ2_XS:  rows_iq_std_r4_avx512<DC_IQ2_XS>(base, nsb, r0, nrows, qx[0], outs[0]); return;
+            case DC_IQ2_S:   rows_iq_std_r4_avx512<DC_IQ2_S>(base, nsb, r0, nrows, qx[0], outs[0]); return;
+            case DC_IQ3_XXS: rows_iq_std_r4_avx512<DC_IQ3_XXS>(base, nsb, r0, nrows, qx[0], outs[0]); return;
+            case DC_IQ3_S:   rows_iq_std_r4_avx512<DC_IQ3_S>(base, nsb, r0, nrows, qx[0], outs[0]); return;
+            case DC_IQ4_XS:  rows_iq_std_r4_avx512<DC_IQ4_XS>(base, nsb, r0, nrows, qx[0], outs[0]); return;
+            default: break;
+        }
+    }
     switch (code) {
         case DC_IQ1_S:   rows_iq1s_m_avx512<M>(base, nsb, r0, nrows, qx, outs); break;
         case DC_IQ1_M:   rows_iq1m_m_avx512<M>(base, nsb, r0, nrows, qx, outs); break;

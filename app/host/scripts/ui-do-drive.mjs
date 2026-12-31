@@ -41,8 +41,6 @@ const worker = await startScriptedWorker({ model: 'cloud-model' });
 const saved = await (await fetch(`${base}/api/model-providers`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind: 'custom', name: 'Scripted API', baseUrl: worker.url, protocol: 'openai-chat', apiKey: 'sk-ui-do-test-0123456789', models: [{ id: 'cloud-model', name: 'Cloud model', contextMax: 64000 }] }) })).json();
 const remoteModel = { connectionId: saved.connections?.[0]?.id, modelId: 'cloud-model' };
 check(!!remoteModel.connectionId, 'a scripted API model is connected');
-// "Go straight to the app": the first-run screens are not what these cases look at.
-await fetch(`${base}/api/setup/step`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ step: 1, dismissed: true, flowVersion: 2 }) });
 const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ['--no-sandbox'] });
 
 const iso = (n = 0) => new Date(Date.UTC(2026, 9, 31, 9, 0, n)).toISOString();
@@ -51,7 +49,7 @@ export const reply = (id, content, extra = {}) => ({ id, role: 'assistant', cont
 export const chat = (id, title, messages) => ({ id, title, defaultTitle: false, updatedAt: iso(9), createdAt: iso(0), messages, workspace: ws, tokensIn: 0, tokensOut: 0, preferences: { useTools: true, mode: 'manual', remoteModel } });
 
 /** A page with the given chats already in local storage. `prefs` are merged into the saved preferences. */
-export async function open(scheme, width, height, sessions, { hash = '#/chat', prefs = {}, origin = base, before = null, locale = 'en-US', keepSetup = false } = {}) {
+export async function open(scheme, width, height, sessions, { hash = '#/chat', prefs = {}, origin = base, before = null, locale = 'en-US' } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, colorScheme: scheme, locale, permissions: ['clipboard-read', 'clipboard-write'] });
   const page = await context.newPage();
   pages.push(page);
@@ -70,8 +68,6 @@ export async function open(scheme, width, height, sessions, { hash = '#/chat', p
   if (before) await before(page);
   await page.goto(`${origin}/${hash}`);
   await page.waitForTimeout(1800);
-  const skip = page.getByText('Go straight to the app');
-  if (!keepSetup && await skip.count()) { await skip.click(); await page.waitForTimeout(600); }
   return page;
 }
 export const shot = (page, name) => page.screenshot({ path: join(SHOTS, `${name}.png`) });
@@ -419,33 +415,31 @@ cases.width = async () => {
 
 /* ------------------------------------------------------------------------------------------------------------------- #3723 */
 cases.firstrun = async () => {
-  const setupStep = dismissed => fetch(`${base}/api/setup/step`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ step: 1, dismissed, flowVersion: 2 }) });
-  await setupStep(false);
   // A computer set to a language Strata does not have: English.
-  const page = await open('light', 1280, 860, null, { hash: '#/setup', locale: 'sv-SE', keepSetup: true });
+  const page = await open('light', 1280, 860, null, { hash: '#/chat', locale: 'sv-SE' });
   await page.locator('.onboard-language').waitFor({ timeout: 20000 });
   check(/English/.test(await page.locator('.onboard-language').innerText()), 'Swedish computer: English');
   await page.context().close();
   // A first start (nothing saved) on a computer set to Chinese opens in Chinese, with a language choice on the first screen.
   for (const scheme of ['light', 'dark']) for (const [sizeName, [w, h]] of Object.entries(sizes)) {
     const tag = `${scheme}-${sizeName}`;
-    const page = await open(scheme, w, h, null, { hash: '#/setup', locale: 'zh-CN', keepSetup: true });
+    const page = await open(scheme, w, h, null, { hash: '#/chat', locale: 'zh-CN' });
     await page.locator('.onboard-language').waitFor({ timeout: 20000 });
     await page.waitForTimeout(500);
     const pick = page.locator('.onboard-language [role=combobox], .onboard-language button').first();
     const shown = await pick.innerText();
     check(/中文/.test(shown), `${tag}: a computer set to Chinese starts in Chinese`, shown);
-    check(/[\u4e00-\u9fff]/.test(await page.locator('.guided-onboarding h1').first().innerText()), `${tag}: the first screen is in Chinese`);
+    check(/[\u4e00-\u9fff]/.test(await page.locator('#chat-invitation').first().innerText()), `${tag}: the first screen is in Chinese`);
     const box = await page.locator('.onboard-language').boundingBox();
     check(!!box && box.x >= 0 && box.x + box.width <= w && box.y >= 0, `${tag}: the choice is on screen`, JSON.stringify(box));
-    const brand = await page.locator('.guided-onboarding .onboard-header .brand').first().boundingBox();
-    check(!brand || box.x >= brand.x + brand.width - 1 || box.x + box.width <= brand.x + 1 || box.y >= brand.y + brand.height || box.y + box.height <= brand.y, `${tag}: the choice does not cover the logo`, JSON.stringify({ brand, box }));
+    const brand = await page.locator('.chat-toolbar .chat-model-picker').first().boundingBox();
+    check(!brand || box.x >= brand.x + brand.width - 1 || box.x + box.width <= brand.x + 1 || box.y >= brand.y + brand.height || box.y + box.height <= brand.y, `${tag}: the choice does not cover the model menu`, JSON.stringify({ brand, box }));
     await shot(page, `3723-${tag}-first-zh`);
     // Choosing German changes the screen at once, and it is kept.
     await pick.click();
     await page.getByRole('option', { name: 'Deutsch' }).click();
     await page.waitForTimeout(500);
-    check(/[A-Za-zäöü]/.test(await page.locator('.guided-onboarding h1').first().innerText()) && !/[\u4e00-\u9fff]/.test(await page.locator('.guided-onboarding h1').first().innerText()), `${tag}: choosing Deutsch changes the first screen`);
+    check(/[A-Za-zäöü]/.test(await page.locator('#chat-invitation').first().innerText()) && !/[\u4e00-\u9fff]/.test(await page.locator('#chat-invitation').first().innerText()), `${tag}: choosing Deutsch changes the first screen`);
     await shot(page, `3723-${tag}-first-de`);
     await page.reload();
     await page.locator('.onboard-language').waitFor({ timeout: 20000 });
@@ -453,7 +447,6 @@ cases.firstrun = async () => {
     check(page.problems.length === 0, `${tag}: no page error`, page.problems.join('; '));
     await page.context().close();
   }
-  await setupStep(true);
 };
 
 cases.kv = async () => {

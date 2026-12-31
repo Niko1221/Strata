@@ -3,6 +3,12 @@
 #include "stream.h"
 
 #include "arena_budget.h"
+#if defined(STRATA_Q4_LITE)
+#include "ref_quant.h"
+#endif
+#if defined(STRATA_Q4_LITE)
+#include "qwen4_strp_ranks.inc"
+#endif
 
 #include <sys/sysctl.h>
 
@@ -36,7 +42,8 @@ int env_int(const char* n, int d) {
 }
 }  // namespace
 
-bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx) {
+bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx, int64_t max_cells) {
+    (void) max_cells;
     const char* e = std::getenv("STRATA_METAL_STREAM");
     if (e && std::string(e) == "1") return true;
     if (e && std::string(e) == "0") return false;
@@ -49,7 +56,33 @@ bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx) {
     uint64_t phys = 0;
     size_t len = sizeof phys;
     sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
-    return !resident_fits((double) phys, (double) cx.recommended_working_set(), (double) all, 12.0 * (1ull << 30));
+    double phys_f = (double) phys;
+    double ws_f = (double) cx.recommended_working_set();
+    if (const char* pe = std::getenv("STRATA_METAL_PHYS_GB"); pe && *pe) {
+        phys_f = std::atof(pe) * 1.0737418e9;
+        ws_f = 0.78 * phys_f;
+    }
+#if defined(STRATA_Q4_LITE)
+    // F16: context-aware overhead for q4_lite (10 QSA layers + 1 MTP KV layer: ~12.3 KiB/cell for INT8 K/V + scales +
+    // f16 pooled indexer, plus ~3.9 GiB non-KV prompt scratch, drafter, and runtime overhead; ~4.7 GiB at 64K,
+    // ~5.5 GiB at 128K, ~7.2 GiB at 256K). Prevents 32 GB Macs from OOMing on Q4_K_S at 256K context.
+    double overhead = 5.5 * (double) (1ull << 30);
+    if (max_cells > 0) {
+        const double kv_per_cell = (double) (strata_metal::geo::NQSA + 1) *
+                                   (double) (2 * strata_metal::geo::KV + 2 * strata_metal::geo::QKV * 4 * 2 +
+                                             (strata_metal::geo::ID * 2) / 4);
+        const double kv_bytes = (double) max_cells * kv_per_cell;
+        overhead = std::max(4.6 * (double) (1ull << 30), 3.9 * (double) (1ull << 30) + kv_bytes);
+    }
+    return !resident_fits(phys_f, ws_f, (double) all, overhead);
+#else
+    // U4: q4_lite (40L, N=2048, 10 QSA layers) needs ~5.5 GiB for prompt scratch, KV, and drafter (vs 12 GiB for 67B Flash-Next),
+    // letting 32 GB Macs keep Compact / Q3_K / Q3_K_XL / Q4_K_S resident instead of forcing SSD streaming.
+    constexpr double kOverhead = (strata_metal::geo::N <= 2048 && strata_metal::geo::NL <= 40)
+                                     ? (5.5 * (1ull << 30))
+                                     : (12.0 * (1ull << 30));
+    return !resident_fits(phys_f, ws_f, (double) all, kOverhead);
+#endif
 }
 
 ExpertStream::~ExpertStream() {
@@ -191,7 +224,7 @@ bool ExpertStream::open(const gguf::File& f, const std::vector<std::string>& blo
     pre_mru_ = env_int("STRATA_METAL_PREFETCH_MRU", big ? 0 : 1) != 0;
     // timing only (WRONG answers): every missing expert is pointed at slot 0, nothing is read
     fake_ = env_int("STRATA_METAL_STREAM_FAKE", 0) != 0;
-    held_on_ = env_int("STRATA_METAL_HELD", 1) != 0;
+    held_on_ = env_int("STRATA_METAL_HELD", 0) != 0;
     hold_.assign((size_t) nl_, 0);
     skip_.assign((size_t) nl_, 0);
     return true;
@@ -230,6 +263,116 @@ bool ExpertStream::load_dense(gguf::File& f, mtl::Context& cx, const std::vector
                               std::string& err) {
     const double t0 = now_ms();
     std::vector<gguf::Tensor*> ts;
+#if defined(STRATA_Q4_LITE)
+    for (auto& kv : f.tensors) {
+        gguf::Tensor& t = kv.second;
+        if (t.name.find("_exps") != std::string::npos) continue;
+        // the n-gram table is read by the host from the SSD, a few rows at a time (src/ngram/ple_reader.cpp).  It is its own shard in
+        // the ISTA / Unsloth files; in agentionai's Gyro files it is the first 28.8 GB of the one file, and must not be read in here
+        if (t.name == "per_layer_token_embd.weight") continue;
+        if (std::find(skip.begin(), skip.end(), t.name) != skip.end()) { t.offset = 0; continue; }
+        ts.push_back(&t);
+    }
+    // #10793: Lossless BF16 narrowing for zero-extended F32 router weights (ffn_gate_inp.weight & ffn_gate_inp_shexp.weight):
+    // saves ~40 MiB unified memory and halves router + read-ahead prediction bandwidth with bit-identical math.
+    // STRATA_METAL_ROUTER_BF16=0 disables.
+    const bool router_bf16 = env_int("STRATA_METAL_ROUTER_BF16", 1) != 0;
+    auto is_router_f32_candidate = [](const gguf::Tensor& t) -> bool {
+        if (t.type != ref::F32 || t.bytes < 4 || (t.bytes % 4) != 0) return false;
+        if (t.shape.empty() || (t.shape[0] % 16) != 0) return false;
+        auto ends_with = [&](const char* suf) {
+            const size_t sl = std::strlen(suf);
+            return t.name.size() >= sl && t.name.compare(t.name.size() - sl, sl, suf) == 0;
+        };
+        return ends_with(".ffn_gate_inp.weight") || ends_with(".ffn_gate_inp_shexp.weight");
+    };
+    std::vector<std::vector<uint16_t>> narrowed(ts.size());
+    std::vector<size_t> cand_idx;
+    if (router_bf16) {
+        for (size_t i = 0; i < ts.size(); ++i)
+            if (is_router_f32_candidate(*ts[i])) cand_idx.push_back(i);
+    }
+    if (!cand_idx.empty()) {
+        std::atomic<size_t> cnext{0};
+        std::atomic<bool> cok{true};
+        std::vector<std::thread> cth;
+        for (int k = 0; k < 4; ++k)
+            cth.emplace_back([&] {
+                std::vector<uint32_t> tmp;
+                for (;;) {
+                    const size_t ci = cnext++;
+                    if (ci >= cand_idx.size()) break;
+                    const size_t i = cand_idx[ci];
+                    const gguf::Tensor& t = *ts[i];
+                    const size_t n = (size_t) (t.bytes / 4);
+                    tmp.resize(n);
+                    if (!read(tmp.data(), t.bytes, t.offset)) { cok = false; break; }
+                    bool exact_bf16 = true;
+                    for (size_t j = 0; j < n; ++j) {
+                        if ((tmp[j] & 0xFFFFu) != 0u) { exact_bf16 = false; break; }
+                    }
+                    if (exact_bf16) {
+                        std::vector<uint16_t> b16(n);
+                        for (size_t j = 0; j < n; ++j) b16[j] = (uint16_t) (tmp[j] >> 16);
+                        narrowed[i] = std::move(b16);
+                    }
+                }
+            });
+        for (auto& x : cth) x.join();
+        if (!cok) { err = "metal stream: reading router tensors for BF16 narrowing failed"; return false; }
+    }
+    uint64_t tot = 0;
+    size_t narrowed_cnt = 0;
+    uint64_t saved_bytes = 0;
+    std::vector<uint64_t> src(ts.size()), dst(ts.size()), store_bytes(ts.size());
+    for (size_t i = 0; i < ts.size(); ++i) {
+        src[i] = ts[i]->offset;
+        dst[i] = tot;
+        if (!narrowed[i].empty()) {
+            store_bytes[i] = ts[i]->bytes / 2;
+            saved_bytes += ts[i]->bytes - store_bytes[i];
+            ++narrowed_cnt;
+        } else {
+            store_bytes[i] = ts[i]->bytes;
+        }
+        tot += (store_bytes[i] + 255) / 256 * 256;
+    }
+    out = cx.alloc((tot + PAGE - 1) / PAGE * PAGE);
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> th;
+    for (int k = 0; k < 4; ++k)
+        th.emplace_back([&] {
+            for (;;) {
+                const size_t i = next++;
+                if (i >= ts.size()) break;
+                if (!narrowed[i].empty()) {
+                    std::memcpy(out.as<uint8_t>() + dst[i], narrowed[i].data(), (size_t) store_bytes[i]);
+                    narrowed[i].clear();
+                    narrowed[i].shrink_to_fit();
+                } else if (!read(out.as<uint8_t>() + dst[i], store_bytes[i], src[i])) {
+                    ok = false;
+                }
+            }
+        });
+    for (auto& x : th) x.join();
+    if (!ok) { err = "metal stream: reading the dense tensors failed"; return false; }
+    for (size_t i = 0; i < ts.size(); ++i) {
+        const bool nb = store_bytes[i] != ts[i]->bytes;
+        if (nb) {
+            ts[i]->type = ref::BF16;
+            ts[i]->bytes = store_bytes[i];
+        }
+        dense_reads_.push_back({dst[i], store_bytes[i], src[i], nb});
+        ts[i]->offset = dst[i];
+    }
+    if (narrowed_cnt > 0)
+        std::fprintf(stderr, "strata metal stream: narrowed %zu F32 router tensors to native BF16 (saved %.2f MiB; STRATA_METAL_ROUTER_BF16=0 disables)\n",
+                     narrowed_cnt, (double) saved_bytes / 1048576.0);
+    std::fprintf(stderr, "strata metal stream: %zu dense tensors read into memory (%.2f GB, %.1f s; %zu left out)\n", ts.size(),
+                 tot / 1e9, (now_ms() - t0) / 1e3, skip.size());
+    return true;
+#else
     uint64_t tot = 0;
     for (auto& kv : f.tensors) {
         gguf::Tensor& t = kv.second;
@@ -267,6 +410,7 @@ bool ExpertStream::load_dense(gguf::File& f, mtl::Context& cx, const std::vector
     std::fprintf(stderr, "strata metal stream: %zu dense tensors read into memory (%.2f GB, %.1f s; %zu left out)\n", ts.size(),
                  tot / 1e9, (now_ms() - t0) / 1e3, skip.size());
     return true;
+#endif
 }
 
 bool ExpertStream::reload_dense(uint8_t* base) {
@@ -275,8 +419,24 @@ bool ExpertStream::reload_dense(uint8_t* base) {
     std::vector<std::thread> th;
     for (int k = 0; k < 4; ++k)
         th.emplace_back([&] {
+#if defined(STRATA_Q4_LITE)
+            std::vector<uint32_t> tmp;
+            for (size_t i; (i = next++) < dense_reads_.size();) {
+                const DenseRead& dr = dense_reads_[i];
+                if (dr.narrow_bf16) {
+                    const size_t n = (size_t) (dr.len / 2);
+                    tmp.resize(n);
+                    if (!read(tmp.data(), dr.len * 2, dr.src)) { ok = false; continue; }
+                    uint16_t* dst = (uint16_t*) (base + dr.dst);
+                    for (size_t j = 0; j < n; ++j) dst[j] = (uint16_t) (tmp[j] >> 16);
+                } else {
+                    if (!read(base + dr.dst, dr.len, dr.src)) ok = false;
+                }
+            }
+#else
             for (size_t i; (i = next++) < dense_reads_.size();)
                 if (!read(base + dense_reads_[i].dst, dense_reads_[i].len, dense_reads_[i].src)) ok = false;
+#endif
         });
     for (auto& x : th) x.join();
     return ok;
@@ -323,10 +483,17 @@ int ExpertStream::victim(int ci) {
     Cls& k = cls_[(size_t) ci];
     // Not evictable: a slot with a read queued or running (state != 0, its bytes are being written), and a slot the
     // GPU was handed within the last fence_lag_ + 1 handshakes (stream.h: set_fence_lag).
-    for (int s = k.tail; s >= 0; s = slots_[(size_t) s].prev)
-        if (slots_[(size_t) s].state.load() == 0 && slots_[(size_t) s].pin + (uint64_t) fence_lag_ < stamp_.load(std::memory_order_relaxed)) {
+    // Pass 1 protects held-whole layers (hold_[l]) so skipped layers never silently lose experts (#10835, #10792);
+    // Pass 2 falls back only if every unpinned slot is held, clearing skip_[l] so correctness stays airtight.
+    const uint64_t cur_stamp = stamp_.load(std::memory_order_relaxed);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int s = k.tail; s >= 0; s = slots_[(size_t) s].prev) {
             Slot& x = slots_[(size_t) s];
+            if (x.state.load() != 0 || x.pin + (uint64_t) fence_lag_ >= cur_stamp) continue;
+            const bool is_held = x.layer >= 0 && (size_t) x.layer < hold_.size() && hold_[(size_t) x.layer] != 0;
+            if (pass == 0 && is_held) continue;
             if (x.layer >= 0) {
+                if (is_held && (size_t) x.layer < skip_.size()) skip_[(size_t) x.layer] = 0;
                 const int key = x.layer * NE + x.e;
                 where_[(size_t) key] = -1;
                 smap_.as<uint32_t>()[key] = 0xFFFFFFFFu;
@@ -334,6 +501,7 @@ int ExpertStream::victim(int ci) {
             x.layer = x.e = -1;
             return s;
         }
+    }
     return -1;
 }
 
@@ -548,9 +716,33 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
             }
         }
         std::fclose(f);
+#if defined(STRATA_Q4_LITE)
+        if (!rank.empty() && nl_ == 40 && ne_ == 256) {
+            std::fprintf(stderr, "strata metal stream: L7: loaded calibrated Qwen4 STRP expert ranks (%zu pairs from %s)\n",
+                         rank.size(), profile.c_str());
+        }
+#endif
     } else {
         std::fprintf(stderr, "strata metal stream: no expert profile at %s: the arena starts layer-interleaved\n", profile.c_str());
     }
+#if defined(STRATA_Q4_LITE)
+    // L7: expert-profile.bin has 48x512 (Flash-Next) geometry and fails the 40x256 check above; if no calibrated
+    // 40x256 profile was loaded from disk, use the compiled-in Qwen4 STRP ranking unless STRATA_NO_STRP_PROFILE=1.
+    if (rank.empty() && nl_ == 40 && ne_ == 256) {
+        const char* no_strp = std::getenv("STRATA_NO_STRP_PROFILE");
+        if (!(no_strp && no_strp[0] != '\0' && no_strp[0] != '0')) {
+            for (uint16_t code : kQwen4StrpRanks) {
+                const int l = (int) (code >> 8), e = (int) (code & 0xFFu);
+                if (l < nl_ && e < ne_ && !seen[(size_t) l * NE + e]) {
+                    seen[(size_t) l * NE + e] = 1;
+                    rank.push_back({l, e});
+                }
+            }
+            std::fprintf(stderr, "strata metal stream: L7: loaded calibrated Qwen4 STRP expert ranks (%zu pairs, built-in fallback)\n",
+                         rank.size());
+        }
+    }
+#endif
     const size_t from_profile = rank.size();
     loaded_rank_ = rank;
     heat_.assign((size_t) nl_ * (size_t) ne_, 0);
@@ -826,14 +1018,19 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
             const uint64_t end_b = (at[(size_t) s].second + cls_[(size_t) cls_of(s)].pages) * PAGE;
             if (end_b > active_end[(size_t) ci]) active_end[(size_t) ci] = end_b;
         }
+        uint64_t* tab = table_.as<uint64_t>();
         for (size_t ci = 0; ci < chunks_.size(); ++ci) {
             const uint64_t keep_b = std::max<uint64_t>(PAGE, active_end[ci]);
             if (keep_b < chunks_[ci].bytes) {
                 uint8_t* ptr = chunks_[ci].as<uint8_t>();
                 const uint64_t old_b = chunks_[ci].bytes;
+                cx.keep_resident(chunks_[ci], false);
                 cx.free(chunks_[ci]);
                 (void) munmap(ptr + keep_b, (size_t) (old_b - keep_b));
                 chunks_[ci] = cx.wrap(ptr, (size_t) keep_b);
+                cx.keep_resident(chunks_[ci], true);
+                tab[ci] = cx.gpu_address(chunks_[ci]);
+                if (ci < parked_mem_.size()) parked_mem_[ci].second = (size_t) keep_b;
                 arena_bytes_ -= (old_b - keep_b);
                 trimmed += (old_b - keep_b);
             }
@@ -975,6 +1172,16 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
     begin_layer(l, T, topk, ids, pred, pred2);
     finish_layer();
 }
+
+#if defined(STRATA_Q4_LITE)
+void ExpertStream::check_misses(int l, int n, const int32_t* ids, bool* is_miss) {
+    std::lock_guard<std::mutex> g(mu_);
+    for (int i = 0; i < n; ++i) {
+        const int e = ids[i];
+        is_miss[i] = (e >= 0 && e < NE && l >= 0 && l < nl_) ? (where_[(size_t) (l * NE + e)] < 0) : false;
+    }
+}
+#endif
 
 bool ExpertStream::pending(int l, int e) const {
     if (l != pend_l_) return false;
@@ -1154,12 +1361,17 @@ uint8_t* ExpertStream::region(uint64_t bytes) {
             const uint64_t sz = cls_[(size_t) cls_of(s)].pages * PAGE;
             if (h + sz > lo && h < end) { region_slots_.push_back(s); first = std::min(first, (uint8_t*) h); }
         }
-        {   // a class left with fewer slots than a prompt chunk's layer can use (NE) would stop with "no free slot": a small
-            // arena (a Mac with little free memory at start) gets the prompt's buffers as their own allocation instead
-            std::vector<int> stolen(cls_.size(), 0);
-            for (int s : region_slots_) ++stolen[(size_t) cls_of(s)];
+        {   // a class left with fewer LIVE LRU slots than a prompt chunk's layer can use (ne_) would stop with "no free slot":
+            // count only non-retired/non-shed slots actually in each class's LRU outside region_slots_ (#10835).
+            std::vector<uint8_t> in_region(slots_.size(), 0);
+            for (int s : region_slots_) in_region[(size_t) s] = 1;
             bool tight = false;
-            for (size_t i = 0; i < cls_.size(); ++i) tight = tight || (cls_[i].n > 0 && cls_[i].n - stolen[i] < ne_);
+            for (size_t i = 0; i < cls_.size(); ++i) {
+                int live_left = 0;
+                for (int s = cls_[i].head; s >= 0; s = slots_[(size_t) s].next)
+                    if (!in_region[(size_t) s]) ++live_left;
+                tight = tight || (cls_[i].n > 0 && live_left < ne_);
+            }
             tight = tight || full_ || extra0_ >= 0;   // a full arena keeps every expert through a prompt; an elastic one
                                                       // may release the chunk the region would use
             if (tight) return standalone_region(bytes);
@@ -1274,6 +1486,7 @@ bool ExpertStream::release() {
     }
     wired_ = false;
     released_ = true;
+    fill_progress_ = 0;
     std::fprintf(stderr, "strata metal stream: idle: the arena released (%.1f GB back to macOS) in %.0f ms\n", freed / 1e9,
                  now_ms() - t0);
     return true;
@@ -1289,6 +1502,8 @@ bool ExpertStream::refill(const std::function<bool(uint64_t)>& grow) {
     std::vector<int> slot_of(fill_.size(), -1);
     size_t done = 0;
     bool stopped = false;
+    uint64_t filled = 0;
+    fill_progress_ = 0;
     while (done < fill_.size()) {
         size_t j = done;
         uint64_t sb = 0;
@@ -1316,6 +1531,8 @@ bool ExpertStream::refill(const std::function<bool(uint64_t)>& grow) {
             std::unique_lock<std::mutex> g(mu_);
             done_cv_.wait(g, [&] { return outstanding_ == 0; });
         }
+        filled += sb;
+        fill_progress_ = filled;
         done = j;
     }
     {
@@ -1537,8 +1754,8 @@ void ExpertStream::hold() {
     }
     if (queued) cv_.notify_all();
     if (held != held_n_ || (whole != skip_n_ && (whole == held || whole == 0))) {
-        std::fprintf(stderr, "strata metal stream: %.0f layers held whole: %d of %d chosen, %d complete (no host turn there)\n",
-                     (double) time(nullptr), held, nl_, whole);
+        std::fprintf(stderr, "strata metal stream: layers held whole: %d of %d chosen, %d complete (no host turn there)\n",
+                     held, nl_, whole);
         held_n_ = held;
         skip_n_ = whole;
     }

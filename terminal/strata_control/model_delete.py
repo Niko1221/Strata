@@ -116,6 +116,9 @@ def _family_companions(cfg: dict) -> list[Path]:
         ("dsv41_mmproj", "--mmproj", (".gguf",)),
         ("glimmer_draft", "--draft", (".gguf",)),
         ("glimmer_mmproj", "--mmproj", (".gguf",)),
+        ("hy4_engram", "--engram", (".gguf", ".strata")),
+        ("hy4_vision", "--vision-shard", (".gguf",)),
+        ("hy4_dfly", "--draft-model", (".gguf",)),
         ("nemochonk_dmtp5", "--dmtp5", (".strata",)),
         ("nemochonk_dmtp5", "--spec-pack", (".strata",)),
         ("nemochonk_vision", "--vision", (".strata",)),
@@ -155,21 +158,41 @@ def _weight_files(cfg: dict, fp: discovery.Footprint) -> list[Path]:
     return out
 
 
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    """Stable filesystem identity `(st_dev, st_ino)` for hardlink-safe shared-file detection (e.g. deduplicated Hy4.1 Shard 2)."""
+    try:
+        st = path.stat()
+        if st.st_ino:
+            return (int(st.st_dev), int(st.st_ino))
+    except OSError:
+        pass
+    return None
+
+
+def _referenced_paths_and_idents(cfg: dict, cfg_path: Path) -> tuple[set[str], set[tuple[int, int]]]:
+    """Normalized paths and filesystem identities of every weight, pack, and companion file referenced by `cfg`."""
+    refs: set[str] = set()
+    idents: set[tuple[int, int]] = set()
+    fp = discovery.footprint(cfg, cfg_path)
+    all_paths: list[Path] = list(_weight_files(cfg, fp))
+    if fp.pack is not None:
+        all_paths.append(fp.pack)
+    if fp.mmproj is not None:
+        all_paths.append(fp.mmproj)
+    if fp.mtp is not None:
+        all_paths.append(fp.mtp)
+    all_paths.extend(_family_companions(cfg))
+    for p in all_paths:
+        refs.add(_norm(p))
+        ident = _file_identity(p)
+        if ident is not None:
+            idents.add(ident)
+    return refs, idents
+
+
 def _referenced_paths(cfg: dict, cfg_path: Path) -> set[str]:
     """Normalized paths of every weight, pack, and vision file referenced by `cfg`."""
-    refs: set[str] = set()
-    fp = discovery.footprint(cfg, cfg_path)
-    for w in _weight_files(cfg, fp):
-        refs.add(_norm(w))
-    if fp.pack is not None:
-        refs.add(_norm(fp.pack))
-    if fp.mmproj is not None:
-        refs.add(_norm(fp.mmproj))
-    if fp.mtp is not None:
-        refs.add(_norm(fp.mtp))
-    for comp in _family_companions(cfg):
-        refs.add(_norm(comp))
-    return refs
+    return _referenced_paths_and_idents(cfg, cfg_path)[0]
 
 
 def _all_other_configs(config_path: Path, explicit: list[Path] | None = None) -> list[Path]:
@@ -229,13 +252,16 @@ def plan_delete(config_path: str | os.PathLike[str], *, all_configs: list[Path] 
     is_custom = custom_models.is_custom_cfg(cfg)
     own_external = is_custom or bool(cfg.get("own_gguf_dir"))
 
-    # Collect everything referenced by any OTHER installed model so shared files are never deleted.
+    # Collect everything referenced by any OTHER installed model so shared files (including deduplicated Hy4.1 Shard 2) are never deleted.
     shared_refs: set[str] = set()
+    shared_idents: set[tuple[int, int]] = set()
     for other in _all_other_configs(cfg_path, all_configs):
         try:
             ocfg = json.loads(other.read_text(encoding="utf-8-sig"))
             if isinstance(ocfg, dict):
-                shared_refs.update(_referenced_paths(ocfg, other))
+                orefs, oidents = _referenced_paths_and_idents(ocfg, other)
+                shared_refs.update(orefs)
+                shared_idents.update(oidents)
         except (OSError, ValueError):
             continue
 
@@ -260,7 +286,8 @@ def plan_delete(config_path: str | os.PathLike[str], *, all_configs: list[Path] 
         if k in seen_targets:
             return
         seen_targets.add(k)
-        if k in shared_refs:
+        ident = _file_identity(p)
+        if k in shared_refs or (ident is not None and ident in shared_idents):
             kept_shared.append(p)
             return
         if not allow_external and (own_external or not _is_managed(p)):

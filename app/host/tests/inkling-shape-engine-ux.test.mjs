@@ -20,7 +20,7 @@ const bundle = async file => {
     setup(b) {
       b.onResolve({ filter: /^react(-dom)?(\/.*)?$|^\.\.?\/(Brand|ui|FirstRunLanguage|lib\/(i18n|client|download-eta|first-run-card|connect-only|store|router|format))$/ }, args => ({ path: args.path, namespace: 'stub' }));
       b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
-        contents: 'export const tr = s => s; export const useState = () => [null, () => {}]; export const useEffect = () => {}; export const useRef = () => ({ current: null }); export const useCallback = fn => fn; export const useMemo = fn => fn(); export const Brand = () => null; export const Bar = () => null; export const Btn = () => null; export const Icon = () => null; export const FirstRunLanguage = () => null; export const api = { get: async () => ({}) }; export const useDownloadEta = () => ""; export const megabytes = x => x; export const firstRunCard = () => null; export const intelProcessorGraphics = () => false; export const memoryWords = () => ""; export const connectOnly = async () => {}; export const completeSetupStep = async () => {}; export const openSetup = () => {}; export const setSettingsSection = () => {}; export const navigate = () => {}; export const jsx = () => null; export const jsxs = () => null; export const Fragment = Symbol("F"); export default {};',
+        contents: 'export const tr = s => s; export const useState = () => [null, () => {}]; export const useEffect = () => {}; export const useRef = () => ({ current: null }); export const useCallback = fn => fn; export const useMemo = fn => fn(); export const Brand = () => null; export const Bar = () => null; export const Btn = () => null; export const Icon = () => null; export const IconBtn = () => null; export const FirstRunLanguage = () => null; export const api = { get: async () => ({}) }; export const useDownloadEta = () => ""; export const megabytes = x => x; export const firstRunCard = () => null; export const intelProcessorGraphics = () => false; export const memoryWords = () => ""; export const connectOnly = async () => {}; export const completeSetupStep = async () => {}; export const openSetup = () => {}; export const setSettingsSection = () => {}; export const navigate = () => {}; export const jsx = () => null; export const jsxs = () => null; export const Fragment = Symbol("F"); export default {};',
         loader: 'js',
       }));
     },
@@ -38,7 +38,7 @@ const bundle = async file => {
   return import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
 };
 
-const firstRun = await bundle('../src/components/EngineFirstRun.tsx');
+const firstRun = await bundle('../src/lib/engine-setup.ts');
 const warning = await bundle('../src/components/EngineWarning.tsx');
 
 test('engineNeededFromStatus suppresses first-run modal when a shape engine is usable', () => {
@@ -131,7 +131,7 @@ test('engineMissing hides yellow banner for installed shape engine family and ke
 
 test('host server wires shapeEngines, allows .strata local preview, and skips Qwen engineStep for Inkling', () => {
   const indexSrc = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.match(indexSrc, /fileType:\/\\\.\(gguf\|strata\)\$\/i/, '/api/native/local/preview accepts .gguf and .strata');
+  assert.match(indexSrc, /pick\(\(await readBody\(req\)\)\.path,[^\n]*,\/\\\.\(gguf\|strata\)\$\/i\)/, '/api/native/local/preview accepts .gguf and .strata');
   assert.match(indexSrc, /anyUsableEngine/, '/api/control/status exposes anyUsableEngine');
   assert.match(indexSrc, /shapeEngines/, '/api/control/status exposes shapeEngines');
 

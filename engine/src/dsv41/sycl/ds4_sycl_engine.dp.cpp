@@ -7,6 +7,8 @@
 // Tuned for Intel Xe2 Battlemage (bmg-g31 Arc Pro B70 / bmg-g21 B580) + portable spir64.
 
 #include "ds4_sycl_rt.hpp"
+#include "ds4_sycl_w3_esimd.hpp"
+#include "ds4_sycl_w4_esimd.hpp"
 #include "ds4_kernels.cuh"
 #include "strata/dsv41/exl3.hpp"
 #include "strata/dsv41/exl3_cpu.hpp"
@@ -405,10 +407,17 @@ static void finish_launch(sycl::queue& q, float* x, int n_vec, int len, long lon
 void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cudaStream_t s) {
     if (n_vec <= 0 || len <= 0 || len > kFinMax * kThreads) return;
     auto& q = sycl_rt::queue_from_stream(s);
+    const int dev = sycl_rt::device_from_stream(s);
     if (f.pdst != nullptr) {
         if (f.quant < kKvFp8 || f.quant > kKvFp4p || (len % 32) != 0) return;
         finish_launch<true>(q, x, n_vec, len, stride, f);
     } else {
+        // Wave-3 Xe2 Battlemage: 0-spill ESIMD RMSNorm + cached planar Q8_0 (`xe2_norm3`) for pure in-place norms.
+        if (f.w != nullptr && f.rd == 0 && f.quant == 0 && f.dst == nullptr &&
+            stride == len && sycl_w3::w3_finish_rmsnorm_q8_esimd(q, dev, x, f.w, f.eps, n_vec, len)) {
+            return;
+        }
+        sycl_w3::w3_norm3_invalidate(dev, x);
         finish_launch<false>(q, x, n_vec, len, stride, f);
     }
 }
@@ -536,6 +545,7 @@ void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, 
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
                  cudaStream_t s) {
     if (T <= 0 || dim <= 0) return;
+    sycl_w3::w3_norm3_invalidate(sycl_rt::device_from_stream(s), x);
     auto& q = sycl_rt::queue_from_stream(s);
     q.submit([&](sycl::handler& cg) {
         sycl::local_accessor<float, 1> red(sycl::range<1>(kWarps), cg);
@@ -694,7 +704,11 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
     const VlBits vlb = (vl != nullptr) ? *vl : none;
     const float* bvl = (vl != nullptr) ? bias_vl : nullptr;
     auto& q = sycl_rt::queue_from_stream(s);
-    int* bad = router_bad_ptr(sycl_rt::device_from_stream(s));
+    const int dev = sycl_rt::device_from_stream(s);
+    if (sycl_w3::w3_route_tokens_esimd(q, dev, logits, bias, bvl, vlb.w[0], T, n, k, route_scale, idx, w)) {
+        return;
+    }
+    int* bad = router_bad_ptr(dev);
     q.submit([&](sycl::handler& cg) {
         sycl::local_accessor<float, 1> sc(sycl::range<1>(1024), cg);
         sycl::local_accessor<float, 1> bs(sycl::range<1>(1024), cg);
@@ -1872,6 +1886,7 @@ void iota_rows(int* out, int T, int n, int stride, cudaStream_t s) {
 void markov_add(float* logits, const uint16_t* E, const uint16_t* H, const int* tok, int V, int R, cudaStream_t s) {
     if (V <= 0 || R <= 0) return;
     auto& q = sycl_rt::queue_from_stream(s);
+    sycl_w4::w4_invalidate_head_argmax(sycl_rt::device_from_stream(s), logits);
     const size_t gx = static_cast<size_t>(cdiv(V, kWarps)) * kThreads;
     q.submit([&](sycl::handler& cg) {
         sycl::local_accessor<float, 1> er(sycl::range<1>(static_cast<size_t>(R)), cg);
@@ -1901,6 +1916,7 @@ void markov_add(float* logits, const uint16_t* E, const uint16_t* H, const int* 
 void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R, cudaStream_t s) {
     if (V <= 0 || R <= 0) return;
     auto& q = sycl_rt::queue_from_stream(s);
+    sycl_w4::w4_invalidate_head_argmax(sycl_rt::device_from_stream(s), logits);
     const size_t gx = static_cast<size_t>(cdiv(V, kWarps)) * kThreads;
     q.submit([&](sycl::handler& cg) {
         sycl::local_accessor<float, 1> er(sycl::range<1>(static_cast<size_t>(R)), cg);
@@ -2416,6 +2432,11 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         }
         // Fast GPU-resident parallel argmax (zero D2H, lowest-index tie-break)
         auto& q = strata::ds4::sycl_rt::queue_from_stream(static_cast<cudaStream_t>(stream));
+        const int dev = strata::ds4::sycl_rt::device_from_stream(static_cast<cudaStream_t>(stream));
+        if (p.logit_bias == nullptr &&
+            strata::ds4::sycl_w4::w4_try_consume_head_argmax(q, dev, logits, n_tokens, n_vocab, out)) {
+            return;
+        }
         const float* lb = p.logit_bias;
         constexpr int kST = 256, kSW = kST / 32;
         q.submit([&](sycl::handler& cg) {

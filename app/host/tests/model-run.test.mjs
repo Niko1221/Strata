@@ -59,11 +59,12 @@ test('unified memory is counted once; SSD plans change with context and computer
   const parallel=memory.planMemory(experience,hardware,'shared',4);assert.equal(parallel.cacheFits,false);
   const locked=memory.planMemory(experience,hardware,'shared',1,false);assert.equal(locked.ssd,0);assert.ok(locked.total>locked.budget,'Locked model memory must not be presented as an SSD spill plan');
 });
-test('multi-GPU planning retains individual budgets and respects CPU-only and unknown partial placement',()=>{
+test('multi-GPU planning retains individual budgets and rejects CPU-only and unknown partial placement',()=>{
   const discrete={...hardware,memory:{totalGb:32},accelerator:{backend:'cuda',unified:false},gpus:[{id:'a',name:'GPU A',vramGb:24,backend:'cuda'},{id:'b',name:'GPU B',vramGb:12,backend:'cuda'}]};
   const plan=memory.planMemory(experience,discrete,'shared');
   assert.equal(plan.devices.length,2);assert.equal(plan.budget,24+21.6+10.8);assert.equal(plan.ssd,0);
-  const cpu=memory.planMemory({...experience,config:{placement:'CPU only'}},discrete,'shared');assert.equal(cpu.gpu,0);assert.equal(cpu.devices.length,0);assert.equal(cpu.budget,24);
+  const cpu=memory.planMemory({...experience,config:{placement:'CPU only'}},discrete,'shared');assert.equal(cpu,null);
+  assert.equal(memory.planMemory(experience,{...discrete,accelerator:{backend:'cpu'},gpus:[]},'shared'),null);
   assert.equal(memory.planMemory({...experience,config:{placement:'Half'}},discrete,'shared'),null);
 });
 test('illustrative spill penalties never modify or impersonate measured performance',()=>{

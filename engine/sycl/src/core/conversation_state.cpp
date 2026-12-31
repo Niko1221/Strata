@@ -2,6 +2,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/kernels/qwen4_xe2_w3.hpp"
 #include "conversation_checked.hpp"
 
 #include <algorithm>
@@ -166,6 +167,12 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
                                   const ModelGeometry& g, std::string& error) {
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    if (ss.gdn_state && z.gdn > 0) {
+        const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                    (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+        strata::kernels::qwen4_xe2_w3_gdn_flush_to_flat(ss.gdn_state, ss.gdn_ord0, gdn_floats,
+                                                        &dpct::get_in_order_queue());
+    }
     const size_t layers = owned_qsa(ss);
     c.gdn.resize(z.gdn); c.ple.resize(ss.ple_hist ? z.ple : 0);
     c.tails.resize(layers * z.tail); c.dead.resize(layers * z.dead); c.block_pos.resize(layers * z.block_pos);
@@ -187,6 +194,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error) ||
         !copy(ss.ple_hist, c.ple.data(), c.ple.size(), error)) return false;
+    strata::kernels::qwen4_xe2_w3_gdn_invalidate();
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
         if (!copy(st.idx_tail, c.tails.data() + j * z.tail, z.tail, error) ||

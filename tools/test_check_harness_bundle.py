@@ -1,4 +1,4 @@
-"""tools/packaging/check_harness_bundle.py: the release gate that every installer ships the pinned Harness with all three Strata patches."""
+"""tools/packaging/check_harness_bundle.py: the release gate that every installer ships the pinned Harness with all pinned Strata patches."""
 import hashlib
 import io
 import json
@@ -23,7 +23,11 @@ FILES = {  # patched file -> bytes of the patched version (a stand-in; the test 
     "node_modules/@deepseek-ai/dsh-tool-fs-search/lib/index.js": b"// patched search\n",
     "node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js": b"// patched mcp\n",
 }
-IDS = ["strata-pi-ai-context-safety-v2", "strata-fs-search-partial-v1", "strata-mcp-session-reconnect-v1"]
+IDS = ["strata-pi-ai-context-safety-v2", "strata-fs-search-partial-v8", "strata-mcp-session-reconnect-v5"]
+# The pinned order; stage-harness.mjs applies and records the patches in it.
+PINNED = IDS + ["strata-pwsh-command-v13", "strata-session-link-eperm-v1", "strata-fs-line-ends-v5", "strata-fetch-pages-v4", "strata-fetch-script-page-v2", "strata-builtin-realm-v1",
+                "strata-no-acl-skill-v1", "strata-subagent-end-v1", "strata-anthropic-cache-zero-v1", "strata-responses-cache-zero-whole-calls-v1",
+                "strata-pi-ai-cache-zero-v1", "strata-llm-cache-zero-v1"]
 PKGS = ["@earendil-works/pi-ai", "@deepseek-ai/dsh-tool-fs-search", "@deepseek-ai/dsh-mcp-client"]
 
 
@@ -89,8 +93,8 @@ class GateTests(unittest.TestCase):
         code, text = self.run_gate(str(self.tmp / "h"))
         self.assertEqual(code, 1)
         self.assertIn("commit None", text)
-        self.assertIn("strata-fs-search-partial-v1 is missing", text)
-        self.assertIn("strata-mcp-session-reconnect-v1 is missing", text)
+        self.assertIn("strata-fs-search-partial-v8 is missing", text)
+        self.assertIn("strata-mcp-session-reconnect-v5 is missing", text)
         self.assertIn("dsh-mcp-client/lib/index.js hashes to", text)
 
     def test_a_bundle_json_that_claims_the_patch_but_a_file_that_is_not_patched_fails(self):
@@ -203,10 +207,10 @@ class GateTests(unittest.TestCase):
 
 
 class RepoPin(unittest.TestCase):
-    def test_the_real_pin_names_a_commit_a_version_and_three_patches(self):
+    def test_the_real_pin_names_a_commit_a_version_and_all_patches(self):
         p = json.loads((REPO / "app" / "desktop" / "harness-pin.json").read_text(encoding="utf-8"))
         self.assertRegex(p["commit"], r"^[0-9a-f]{40}$")
-        self.assertEqual([x["id"] for x in p["patches"]], IDS)
+        self.assertEqual([x["id"] for x in p["patches"]], PINNED)
         for x in p["patches"]:
             self.assertRegex(x["afterSha256"], r"^[0-9a-f]{64}$")
 

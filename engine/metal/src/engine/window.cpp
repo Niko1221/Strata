@@ -17,9 +17,13 @@
 #include "resource_path.h"
 #include "ref_quant.h"
 #include "arena_budget.h"
+#include "f16_auto.h"
 #include "prompt_v6_types.h"
 #include "ple_conv_kw.h"
 #include "stream.h"
+#if defined(STRATA_Q4_LITE)
+#include "sx_stream.h"
+#endif
 #include "geo.h"
 #include "msl_libs.h"
 #include "loop_vhead.h"
@@ -43,6 +47,9 @@
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/sampler.hpp"
+#if defined(STRATA_Q4_LITE)
+#include "strata/kernels/cvec.hpp"
+#endif
 namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -76,13 +83,23 @@ namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include <thread>
 #include <vector>
 
-namespace strata::gpu { uint64_t purge_device_allocations(size_t min_bytes); }   // metal/src/gpu/runtime.cpp
+namespace strata::gpu {
+uint64_t purge_device_allocations(size_t min_bytes);   // metal/src/gpu/runtime.cpp
+#if defined(STRATA_Q4_LITE)
+void set_oom_reclaimer(uint64_t (*fn)(void*, size_t), void* user);
+#endif
+}  // namespace strata::gpu
 
 namespace {
 std::string engine_msl_dir() { return strata_metal::resource("STRATA_METAL_ENGINE_KERNELS", "engine-msl", STRATA_METAL_ENGINE_KERNELS_DEFAULT); }
 }  // namespace
 
 namespace strata::metal_engine {
+#if defined(STRATA_Q4_LITE)
+void metal_cvec_bind(int* on_gpu_ptr, float* s_gpu_ptr);
+uint64_t metal_cvec_gen();
+void metal_cvec_copy_tables(std::vector<float>& dir, std::vector<float>& s, int& on);
+#endif
 
 // The prompt GDN scan kernel, chosen by chip and prompt length (gdn_prompt.metal, gdn_scan_r<IB, TB>; every choice is
 // bit-identical to gdn_scanr_4: the token order and the arithmetic are the same, only the staged block size TB changes, which
@@ -210,13 +227,6 @@ bool g_f16_auto = false;
 bool metal_f16() {
     static const int mode = [] { const char* e = std::getenv("STRATA_METAL_F16"); return e == nullptr || *e == '\0' ? -1 : (std::string(e) == "1" ? 1 : 0); }();
     return mode == 1 || (mode < 0 && g_f16_auto);
-}
-bool f16_auto_for(const std::string& path, bool streaming) {
-    const size_t k = path.find_last_of("/\\");
-    std::string n = k == std::string::npos ? path : path.substr(k + 1);
-    for (char& c : n) c = (char) std::toupper((unsigned char) c);
-    if (streaming) return n.find("IQ4_XS") != std::string::npos;
-    return n.find("-IQ3_S-") != std::string::npos || n.find("-Q2_0-") != std::string::npos;
 }
 // the half plane a format reads: 0 raw, 1 x * 4^-(i % 4), 2 x * 2^-8 at odd i; -1 no fp16 decode
 int x16_kind(int ty) {
@@ -360,6 +370,7 @@ public:
     int64_t vocab() const { return n_vocab_; }
     bool ready() const { return cx_ != nullptr; }
     bool streaming() const { return stream_; }
+    bool native_experts() const { return sx_on_; }
     // --serve's conversation checkpoints: the window's running state (the GDN recurrences and conv histories, the
     // PLE history, each QSA layer's indexer tail and tail-block key); the KV and pooled keys are positional
     bool checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err);
@@ -391,7 +402,7 @@ public:
     void set_max_t(int t) { max_t_ = std::min(t, kqp_metal_on_ ? MAXT : 8); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
-    bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+    bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, std::string& err);
     bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs,
                    float min_p, int* n_drafts, std::string& err);
     bool mtp_loaded() const { return mtp_on_; }
@@ -406,7 +417,11 @@ public:
     bool df2_context_ptr(const float* taps, int64_t n, int64_t pos0, std::string& err);
     bool df2_prepare(std::string& err);
     void df2_set_cap(int n);
+#if defined(STRATA_Q4_LITE)
+    void df2_set_floor(int64_t pos, int64_t hi = -1);
+#else
     void df2_set_floor(int64_t pos);
+#endif
     int64_t df2_restore_lineage(const std::vector<int32_t>& cur_hist, int64_t cur_hi, const int32_t* ids, int64_t resume, std::string& err);
     void df2_kv_list(std::vector<mtl::Dispatch>& ds, int n, const mtl::Buffer& pos, size_t pos_off, const mtl::Buffer& rt, size_t rt_off);
     int64_t df2_floor() const;
@@ -508,6 +523,17 @@ private:
         return (size_t) b;
     }
     int lib_ = -1, lgdn_ = -1, lqsa_ = -1, lsmp_ = -1, lple_ = -1;
+#if defined(STRATA_Q4_LITE)
+    struct SampArgs {
+        uint32_t n_vocab, parts, k, hist_len, pen_n, min_keep, flags;
+        float top_p, min_p, inv_t, rep, freq, pres;
+        uint32_t seed_lo, seed_hi, ctr_lo, ctr_hi;
+    };
+    bool samp_done_in_cb_ = false;
+    uint64_t same_cb_samp_hits_ = 0;
+    uint64_t zero_cut_windows_ = 0;
+    bool samp_prepare(int n, const strata::kernels::SamplerParams& sp, const int32_t* hist_in, int hl, SampArgs& a, std::string& err);
+#endif
     bool samp_on_ = false;
     strata::kernels::SamplerParams samp_;
     const int32_t* samp_hist_ = nullptr;
@@ -522,6 +548,14 @@ private:
     LoopA* lp_ = nullptr;
     int pass_ = 0;          // the core pass of the layer being encoded (0: the stock pass)
     bool r_live_ = false;   // R_ already holds the last sublayer's write: the next read applies nothing
+#if defined(STRATA_Q4_LITE)
+    // #11166: control vector (ESP / --control-vector-scaled): unified-memory tables + live on/off flag
+    mtl::Buffer cvec_dir_, cvec_s_, cvec_on_;
+    uint64_t cvec_gen_ = 0;
+    bool cvec_sync(std::string& err);
+    void cvec_dispatch(std::vector<mtl::Dispatch>& ds, int lib, const std::string& pfx, int l, const mtl::Buffer& R,
+                       const mtl::Buffer& bo, const mtl::Buffer& inj, int ntok, bool write);
+#endif
     std::vector<int>* cut_l_ = nullptr;             // encoding: the physical layer of each streaming cut
     const std::vector<int>* run_cut_l_ = nullptr;   // running: the same, read by at_cut
     bool loop_open(std::string& err);
@@ -608,7 +642,7 @@ private:
     struct Fq8Entry { size_t q_off = 0, s_off = 0; };
     mtl::Buffer FQ8_;
     std::map<std::string, Fq8Entry> fq8_;
-    void fq8_init();
+    void fq8_init(bool for_batch = false);
     int cur_inj_ = 0;
     // state
     std::vector<mtl::Buffer> gst_, ghist_[2], kq_, vq_, ksc_, vsc_, tail_, dead_, pooled_;
@@ -624,6 +658,10 @@ private:
     // Qwen4-35B-A3B .strata (GGUF key qwen4exp.strata_experts): the dense half is in the GGUF (tools: strata_to_gguf.py), the routed experts are read
     // from the owner's file by q4m_moe.metal (per-expert S_K codes 1..8, FWHT-128 convention); sx_on_ replaces the window's expert dispatches
     bool sx_on_ = false;
+#if defined(STRATA_Q4_LITE)
+    bool sx_stream_ = false;
+    std::unique_ptr<strata_metal::SxStream> sx_st_;
+#endif
     bool rot_ = false;   // qwen4exp.dense_rot: the dense weights are in the .strata's rotated domain (W H128 on K); every prepared activation they read is FWHT-128 rotated (q4m_act_rot)
     int lsx_ = -1;
     int lmm_ = -1;   // q4m_mm.metal (the prompt chunk's .strata expert GEMMs), compiled with sk_codes.metal and q4m_moe.metal
@@ -631,7 +669,7 @@ private:
     int sxp_rows_ = 0;
     void* sx_map_ = nullptr;
     size_t sx_len_ = 0;
-    bool sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::Buffer& bd, void*& map, size_t& len, std::string& err);
+    bool sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::Buffer& bd, void*& map, size_t& len, std::string& err, uint64_t dense_bytes = 0);
     bool mtp_sx_ = false;   // the draft layer's routed experts from MTP.strata
     mtl::Buffer sxm4_, sxmd_;
     void* sxm_map_ = nullptr;
@@ -735,6 +773,9 @@ private:
         std::vector<int> cut_gx_gu;             // split_moe: per-layer indirect grid x for moe_gu
         std::vector<int> cut_gx_dn;             // split_moe: per-layer indirect grid x for moe_down
         bool split_moe = false;
+#if defined(STRATA_Q4_LITE)
+        int samp_idx = -1;                      // SAME_CB_SAMP (#10795): dispatch index of samp_part inside ds (-1 if separate CB)
+#endif
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
     };
     std::map<int, Cached> wcache_;
@@ -772,8 +813,14 @@ public:
     bool prompt_gemm_init(std::string& err);
     bool prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err);
     int prompt_chunk_rows() const;
+    int prompt_gemm_rows() const;   // the chunk prompt_gemm_init sizes PromptGemm for
     void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold); }
-    bool stream_release() { return st_ ? st_->release() : resident_release(); }
+    bool stream_release() {
+        if (cx_) cx_->set_keepalive_paused(true);
+        const bool ok = st_ ? st_->release() : resident_release();
+        if (!ok && cx_ && !(st_ ? st_->released() : res_released_)) cx_->set_keepalive_paused(false);
+        return ok;
+    }
     bool stream_refill();
     ExpertStream* arena() { return stream_ && st_ && st_->ready() ? st_.get() : nullptr; }
     // A resident model is the GGUF's own file pages (wrapped without a copy), so giving them back writes nothing.
@@ -868,8 +915,64 @@ public:
     bool profile_saved_ = false;
     int win_n_[MAXT + 1] = {};
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
+#if defined(STRATA_Q4_LITE)
+    std::vector<int> turn_cuts_, turn_waits_, turn_layer_;   // run_ds / run_segs active cuts, waits, and original indices
+#else
     std::vector<int> turn_cuts_, turn_layer_;   // run_segs' cuts and the layer of each
+#endif
     void at_cut(int s) {
+#if defined(STRATA_Q4_LITE)
+        static const int raw_tail_r = [] {
+            const char* e = std::getenv("STRATA_ROUTE_TAIL_SKIP");
+            if (!e || !*e) return 0;
+            return std::atoi(e);
+        }();
+        const int tail_max_t = kqp_metal_on_ ? 7 : 8;
+        const int tail_r = (raw_tail_r >= 1 && raw_tail_r < TOPK && !cut_ids_ && seg_T_ > 0 && seg_T_ <= tail_max_t) ? raw_tail_r : 0;
+        auto apply_tail_skip = [&](int layer, const int32_t* ids, int ne, int32_t* feed_ids, float* fw, bool* skipped) -> bool {
+            bool is_miss[MAXT * TOPK];
+            st_->check_misses(layer, ne, ids, is_miss);
+            std::memcpy(fw, wts_.ptr, (size_t) ne * sizeof(float));
+            bool any_skipped = false;
+            for (int i = 0; i < ne; ++i) {
+                const int32_t e = ids[i];
+                if (is_miss[i]) {
+                    int min_r = TOPK;
+                    for (int j = 0; j < ne; ++j) if (ids[j] == e) min_r = std::min(min_r, j % TOPK);
+                    if (min_r >= tail_r) { skipped[i] = true; any_skipped = true; }
+                }
+                feed_ids[i] = skipped[i] ? -1 : e;
+            }
+            if (any_skipped) {
+                for (int t = 0; t < seg_T_; ++t) {
+                    float orig_sum = 0.0f, kept_sum = 0.0f;
+                    for (int r = 0; r < TOPK; ++r) {
+                        const float w = fw[t * TOPK + r];
+                        orig_sum += w;
+                        if (!skipped[t * TOPK + r]) kept_sum += w;
+                    }
+                    if (kept_sum > 0.0f && kept_sum < orig_sum) {
+                        const float sc = orig_sum / kept_sum;
+                        for (int r = 0; r < TOPK; ++r)
+                            fw[t * TOPK + r] = skipped[t * TOPK + r] ? 0.0f : fw[t * TOPK + r] * sc;
+                    }
+                }
+            }
+            return any_skipped;
+        };
+        auto collect_uniq = [](const int32_t* lid, int ne, int32_t* uniq) -> int {
+            int nu = 0;
+            for (int i = 0; i < ne; ++i) {
+                const int32_t e = lid[i];
+                if (e < 0) continue;
+                bool seen = false;
+                for (int u = 0; u < nu; ++u) if (uniq[u] == e) { seen = true; break; }
+                if (!seen) uniq[nu++] = e;
+            }
+            std::sort(uniq, uniq + nu);
+            return nu;
+        };
+#endif
         if (run_split_moe_ && run_cut_l_ && !cut_ids_) {
             const int code = (*run_cut_l_)[(size_t) s];
             const int l = code >> 1;
@@ -880,22 +983,47 @@ public:
             const int32_t* ids = ids_.as<int32_t>();
             const float* pred = st_pred_ ? predL_.as<float>() + (size_t) l * MAXT * 512 : nullptr;
             const float* pred2 = predL2_.ptr ? predL2_.as<float>() + (size_t) l * MAXT * 512 : nullptr;
-            st_->begin_layer(l, seg_T_, TOPK, ids, pred, pred2);
             const int ne = seg_T_ * TOPK;
+#if defined(STRATA_Q4_LITE)
+            int32_t feed_ids[MAXT * TOPK];
+            float fw[MAXT * TOPK];
+            bool skipped[MAXT * TOPK] = {};
+            const bool any_skipped = tail_r > 0 && apply_tail_skip(l, ids, ne, feed_ids, fw, skipped);
+            st_->begin_layer(l, seg_T_, TOPK, any_skipped ? feed_ids : ids, pred, pred2);
+#else
+            st_->begin_layer(l, seg_T_, TOPK, ids, pred, pred2);
+#endif
             const int gx_gu = (*run_cut_gx_gu_)[(size_t) l];
             const int gx_dn = (*run_cut_gx_dn_)[(size_t) l];
             bool any_pend = false;
             for (int i = 0; i < ne; ++i) {
+#if defined(STRATA_Q4_LITE)
+                if (!skipped[i] && st_->pending(l, ids[i])) { any_pend = true; break; }
+#else
                 if (st_->pending(l, ids[i])) { any_pend = true; break; }
+#endif
             }
             int32_t* pm = plan_miss_.as<int32_t>();
+#if defined(STRATA_Q4_LITE)
+            if (!any_pend && !any_skipped) {
+#else
             if (!any_pend) {
+#endif
                 ++split_hit_layers_;
                 pm[P_NG] = 0;
                 pm[P_IGU] = gx_gu; pm[P_IGU + 1] = 0; pm[P_IGU + 2] = 1;
                 pm[P_IDN] = gx_dn; pm[P_IDN + 1] = 0; pm[P_IDN + 2] = 1;
                 return;
             }
+#if defined(STRATA_Q4_LITE)
+            if (any_pend) ++split_miss_layers_; else ++split_hit_layers_;
+            int32_t lid[MAXT * TOPK], lw[MAXT * TOPK];
+            std::memcpy(lid, any_skipped ? feed_ids : ids, (size_t) ne * sizeof(int32_t));
+            if (any_skipped) std::memcpy(lw, fw, (size_t) ne * sizeof(int32_t));
+            else std::memcpy(lw, wts_.ptr, (size_t) ne * sizeof(int32_t));
+            int32_t uniq[MAXT * TOPK];
+            const int nu = collect_uniq(lid, ne, uniq);
+#else
             ++split_miss_layers_;
             int32_t lid[MAXT * TOPK], lw[MAXT * TOPK];
             std::memcpy(lid, ids, (size_t) ne * sizeof(int32_t));
@@ -909,6 +1037,7 @@ public:
                 if (!seen) uniq[nu++] = e;
             }
             std::sort(uniq, uniq + nu);
+#endif
             int32_t hit_e[MAXT * TOPK], miss_e[MAXT * TOPK];
             int nh = 0, nm = 0;
             for (int u = 0; u < nu; ++u) {
@@ -952,6 +1081,11 @@ public:
                     }
                 }
             }
+#if defined(STRATA_Q4_LITE)
+            if (any_skipped) {
+                for (int i = 0; i < ne; ++i) if (skipped[i]) ph[pm_tokent + i] = MAXT * TOPK;
+            }
+#endif
             pm[pm_gstart + nm] = oe;
             pm[P_NG] = nm;
             pm[P_IGU] = gx_gu; pm[P_IGU + 1] = nm; pm[P_IGU + 2] = 1;
@@ -959,6 +1093,53 @@ public:
             return;
         }
         if (run_cut_l_ && (size_t) s < run_cut_l_->size()) s = (*run_cut_l_)[(size_t) s];   // (looped: the cut's physical layer)
+#if defined(STRATA_Q4_LITE)
+        if (sx_stream_) {
+            sx_st_->ensure_layer(s, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), seg_T_ * TOPK, sxd_.as<strata_metal::SxDescH>());
+            return;
+        }
+#endif
+#if defined(STRATA_Q4_LITE)
+        if (tail_r > 0) {
+            const int32_t* ids = ids_.as<int32_t>();
+            const int ne = seg_T_ * TOPK;
+            int32_t feed_ids[MAXT * TOPK];
+            float fw[MAXT * TOPK];
+            bool skipped[MAXT * TOPK] = {};
+            if (apply_tail_skip(s, ids, ne, feed_ids, fw, skipped)) {
+                st_->at_layer(s, seg_T_, TOPK, feed_ids, st_pred_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
+                              predL2_.ptr ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
+                int32_t lw[MAXT * TOPK];
+                std::memcpy(lw, fw, (size_t) ne * sizeof(int32_t));
+                int32_t uniq[MAXT * TOPK];
+                const int nu = collect_uniq(feed_ids, ne, uniq);
+                const int pm_maxe = kqp_metal_on_ ? 640 : 128;
+                const int pm_gstart = P_GEXP + pm_maxe, pm_etok = pm_gstart + pm_maxe + 4,
+                          pm_ew = pm_etok + pm_maxe, pm_tokent = pm_ew + pm_maxe;
+                int32_t* ph = plan_.as<int32_t>();
+                int oe = 0;
+                for (int gi = 0; gi < nu; ++gi) {
+                    const int32_t e = uniq[gi];
+                    ph[P_GEXP + gi] = e;
+                    ph[pm_gstart + gi] = oe;
+                    for (int i = 0; i < ne; ++i) {
+                        if (feed_ids[i] == e) {
+                            ph[pm_etok + oe] = i / TOPK;
+                            ph[pm_ew + oe] = lw[i];
+                            ph[pm_tokent + i] = oe;
+                            ++oe;
+                        }
+                    }
+                }
+                for (int i = 0; i < ne; ++i) if (skipped[i]) ph[pm_tokent + i] = MAXT * TOPK;
+                ph[pm_gstart + nu] = oe;
+                ph[P_NG] = nu;
+                ph[P_IGU + 1] = nu;
+                ph[P_IDN + 1] = nu;
+                return;
+            }
+        }
+#endif
         st_->at_layer(s, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
                       predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
     }
@@ -1011,6 +1192,41 @@ private:
     bool hc_q8_ = false;
     mtl::Buffer Q8_;
     std::map<std::string, size_t> q8off_;
+#if defined(STRATA_Q4_LITE)
+    // #10793: On-demand token_embd.weight streaming (saves ~785 MB - 1.0 GB in W_ in streaming mode):
+    // memb_tab_ holds the active dvocab_ rows for single-CB GPU MTP + fast CPU lookup;
+    // rare tokens outside dvocab_ fall back to F_NOCACHE pread via st_->read().
+    bool te_stream_ = false;
+    uint64_t te_off_ = 0;
+    int te_type_ = 0;
+    size_t te_rb_ = 0;
+    mtl::Buffer memb_tab_;
+    std::vector<int32_t> dvocab_inv_;
+    void dequant_embd_row(int32_t tok, float* dst) const {
+        if (tok < 0 || (int64_t) tok >= n_vocab_) { std::memset(dst, 0, (size_t) N * 4); return; }
+        if (!te_stream_) {
+            const gguf::Tensor& te = T("token_embd.weight");
+            ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tok * ref::row_bytes(te.type, N), dst, N);
+            return;
+        }
+        if (memb_tab_.ptr && (size_t) tok < dvocab_inv_.size()) {
+            const int32_t idx = dvocab_inv_[(size_t) tok];
+            if (idx >= 0) {
+                ref::dequant(te_type_, (const uint8_t*) memb_tab_.ptr + (size_t) idx * te_rb_, dst, N);
+                return;
+            }
+        }
+        uint8_t raw[8192];
+        if (te_rb_ <= sizeof(raw) && st_ && st_->read(raw, te_rb_, te_off_ + (uint64_t) tok * te_rb_)) {
+            ref::dequant(te_type_, raw, dst, N);
+        } else {
+            std::vector<uint8_t> buf(te_rb_);
+            if (st_ && st_->read(buf.data(), te_rb_, te_off_ + (uint64_t) tok * te_rb_))
+                ref::dequant(te_type_, buf.data(), dst, N);
+            else std::memset(dst, 0, (size_t) N * 4);
+        }
+    }
+#endif
     // MTP
     bool mtp_on_ = false;
     uint32_t mtp_ring_mask_ = 0;   // MTP 4096-cell ring mask (0 when max_cells_ <= 4096)
@@ -1128,11 +1344,39 @@ long repack_pid_running(const std::string& model_file) {
 }
 }  // namespace
 
+uint64_t metal_phys_bytes() {
+    uint64_t phys = 0;
+    size_t plen = sizeof(phys);
+    sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
+    if (const char* pe = std::getenv("STRATA_METAL_PHYS_GB"); pe && *pe) {
+        const double gb = std::atof(pe);
+        if (gb > 0.0) phys = (uint64_t) (gb * (double) (1ull << 30));
+    }
+    return phys;
+}
+
+uint64_t metal_working_set_bytes(const mtl::Context& cx) {
+    uint64_t ws = cx.recommended_working_set();
+    if (const char* pe = std::getenv("STRATA_METAL_PHYS_GB"); pe && *pe) {
+        const double gb = std::atof(pe);
+        if (gb > 0.0) {
+            const double frac = gb <= 24.0 ? (2.0 / 3.0) : 0.78;
+            const uint64_t sim = (uint64_t) (gb * (double) (1ull << 30) * frac);
+            if (ws == 0 || sim < ws) ws = sim;
+        }
+    }
+    return ws;
+}
+
 static constexpr int NEXP_SX = 256;   // routed experts per layer of Qwen4-35B-A3B
 // The routed experts of a Qwen4 .strata file: the header's section table (no zstd: the manifest is not needed), the expert directory
 // (Section 3, 32-byte entries, [layer * n_expert + expert]) as the descriptor table of q4m_moe.metal, Section 4 mapped and wrapped.
-bool Window::sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::Buffer& bd, void*& map, size_t& len, std::string& err) {
+bool Window::sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::Buffer& bd, void*& map, size_t& len, std::string& err, uint64_t dense_bytes) {
+#if defined(STRATA_Q4_LITE)
+    using SxDescH = strata_metal::SxDescH;
+#else
     struct SxDescH { uint64_t ptr; int32_t gu, dn, dn_off, body; };
+#endif
     std::FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) { err = "metal window: cannot open the .strata experts file " + path; return false; }
     uint8_t hdr[4096];
@@ -1168,6 +1412,37 @@ bool Window::sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::
         if ((size_t) bb > max_expert) max_expert = (size_t) bb;
     }
     if (fo[4] % 16384 || bl[4] % 16384) { err = "metal window: Section 4 of " + path + " is not 16 KiB aligned"; return false; }
+#if defined(STRATA_Q4_LITE)
+    // #11766 (F23): on tight-RAM Macs (e.g. 16 GB) where Section 4 + dense weights exceed Metal working set,
+    // stream .strata experts through a bounded hot-expert LRU arena instead of failing or OOMing.
+    if (layers == G_NL && strata_metal::SxStream::wanted((size_t) bl[4], (size_t) dense_bytes, *cx_)) {
+        bd = cx_->alloc(want * sizeof(SxDescH));
+        b4 = cx_->alloc(64);
+        sx_st_ = std::make_unique<strata_metal::SxStream>();
+        if (!sx_st_->init(*cx_, path, fo[4], bl[4], layers, NEXP_SX, d, (size_t) dense_bytes, bd.as<SxDescH>(), err)) {
+            sx_st_.reset();
+            return false;
+        }
+        sx_stream_ = true;
+        map = nullptr;
+        len = (size_t) bl[4];
+        return true;
+    }
+#endif
+    // #8352 / Q4-10: a .strata pack currently maps all of Section 4 into GPU memory; fail upfront with a clear
+    // memory message rather than crashing inside Metal with kIOGPUCommandBufferCallbackErrorOutOfMemory on 16 GB Macs.
+    const uint64_t rws_lim = metal_working_set_bytes(*cx_);
+    const uint64_t sx_need = (uint64_t) bl[4] + dense_bytes;
+    if (rws_lim > 0 && sx_need > rws_lim) {
+        char msg[512];
+        std::snprintf(msg, sizeof msg,
+                      "metal window: this .strata pack needs %.1f GB of GPU memory (%.1f GB experts + %.1f GB dense weights), "
+                      "which exceeds this Mac's %.1f GB GPU working set limit (a .strata pack currently keeps all experts resident "
+                      "in GPU memory; use a smaller tier or a GGUF quant that can stream experts from the SSD)",
+                      sx_need / 1e9, (double) bl[4] / 1e9, (double) dense_bytes / 1e9, rws_lim / 1e9);
+        err = msg;
+        return false;
+    }
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "metal window: cannot open " + path; return false; }
     map = ::mmap(nullptr, (size_t) bl[4], PROT_READ, MAP_PRIVATE, fd, (off_t) fo[4]);
@@ -1219,16 +1494,56 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     if (!f_.open(shard1, err)) return false;
     cx_ = std::make_unique<mtl::Context>();
+#if defined(STRATA_Q4_LITE)
+    {
+        auto reclaim_cb = [](void* u, size_t need) -> uint64_t {
+            Window* w = static_cast<Window*>(u);
+            uint64_t freed = strata::gpu::purge_device_allocations(1u << 20);
+            if (w->st_ && w->st_->ready()) {
+                const uint64_t ask = std::max<uint64_t>(need, 2ull << 30);
+                freed += w->st_->shrink(ask);
+                if (freed < ask) freed += w->st_->shed_prompt_band();
+            }
+            if (freed == 0 && !w->stream_) {
+                resident_purge();
+                freed += strata::gpu::purge_device_allocations(64u << 10);
+            }
+            return freed;
+        };
+        cx_->set_oom_reclaimer(reclaim_cb, this);
+        strata::gpu::set_oom_reclaimer(reclaim_cb, this);
+    }
+#endif
     if (const auto it = f_.meta_str.find("qwen4exp.strata_experts"); it != f_.meta_str.end()) {
         sx_on_ = true;
-        if (!sx_open(it->second, G_NL, sx4_, sxd_, sx_map_, sx_len_, err)) return false;
+        uint64_t dense_bytes = 0;
+        for (const auto& kv : f_.tensors) {
+            if (kv.first == "per_layer_token_embd.weight") continue;
+            if (kv.first.find("_exps.") != std::string::npos) continue;
+            dense_bytes += kv.second.bytes;
+        }
+        if (!sx_open(it->second, G_NL, sx4_, sxd_, sx_map_, sx_len_, err, dense_bytes)) return false;
         if (const auto dr = f_.meta_str.find("qwen4exp.dense_rot"); dr != f_.meta_str.end() && dr->second == "1") {
             if (loop_adapter_wanted()) { err = "metal window: this GGUF keeps the dense weights in the .strata's rotated domain (qwen4exp.dense_rot); the Loop adapter reads the raw activations: convert with Q4S_ROT=0 for the Loop"; return false; }
             rot_ = true;
         }
     }
+#if defined(STRATA_Q4_LITE)
+    stream_ = sx_stream_ ? false : ExpertStream::wanted(f_, *cx_, max_cells);
+    {
+        std::vector<int> exp_types;
+        exp_types.reserve((size_t) G_NL);
+        for (int l = 0; l < G_NL; ++l) {
+            if (const gguf::Tensor* g = f_.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight"))
+                exp_types.push_back((int) g->type);
+        }
+        g_f16_auto = !sx_on_ && f16_auto_for_dtypes(f_.path, exp_types, stream_, m5_layout());
+    }
+#else
     stream_ = ExpertStream::wanted(f_, *cx_);
-    g_f16_auto = f16_auto_for(f_.path, stream_);   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows
+    // STRATA_METAL_F16 unset: per-generation auto policy (M5: IQ3_S/Q2_0 resident + IQ4_XS streamed; M1-M4: K builds + IQ3_XXS too).
+    g_f16_auto = !sx_on_ && f16_auto_for(f_.path, stream_, m5_layout());
+#endif
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
         st_ = std::make_unique<ExpertStream>();
@@ -1297,8 +1612,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
-        const bool m1 = cx_->has_family_apple(7) && !cx_->has_family_apple(8);
-        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), kqp_metal_on_, m1));
+        // Enable GEMV_DECODE_ONCE on both Apple7 (M1) and Apple8 (M2) (#10989, #11345, #11348).
+        const bool decode_once = cx_->has_family_apple(7) && !cx_->has_family_apple(9);
+        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), kqp_metal_on_, decode_once));
         lgdn_ = cc(lib_gdn());
         lqsa_ = cc(lib_qsa());
         lsmp_ = cc(lib_sample());
@@ -1314,7 +1630,13 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * G_CONV); z_ = A(4 * MAXT * G_ZV);
     al_ = A(4 * MAXT * G_HV); be_ = A(4 * MAXT * G_HV); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
     ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); plan_miss_ = A(4 * P_INTS); smap_miss_ = A(4 * 512); h_ = A(4 * MAXT * TOPK * NFF);
-    ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
+#if defined(STRATA_Q4_LITE)
+    ye_ = A(4 * (MAXT * TOPK + 1) * N);
+    std::memset(ye_.as<float>() + (size_t) MAXT * TOPK * N, 0, (size_t) N * sizeof(float));
+#else
+    ye_ = A(4 * MAXT * TOPK * N);
+#endif
+    gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
     iqr_ = A(4 * MAXT * G_IQR); ikr_ = A(4 * MAXT * G_ID); qcur_ = A(4 * MAXT * G_QOUT); qidx_ = A(4 * MAXT * G_IH * G_ID);
     scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * G_BUD);
@@ -1538,9 +1860,23 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                      names.size(), tot / 1e6, now_ms() - tq);
     }
     if (stream_) {
-        std::vector<std::string> skip;   // the BF16 originals of the Q8_0 HC copies are not read again
-        if (hc_q8_)
+        std::vector<std::string> skip;   // the BF16 originals of the Q8_0 HC copies are not read again (a native pack's prompt chain reads them)
+        if (hc_q8_ && !sx_on_)
             for (const auto& kv : q8off_) skip.push_back(kv.first);
+#if defined(STRATA_Q4_LITE)
+        const bool stream_embd = !(std::getenv("STRATA_METAL_STREAM_EMBD") && std::atoi(std::getenv("STRATA_METAL_STREAM_EMBD")) == 0);
+        if (stream_embd) {
+            if (const gguf::Tensor* te = f_.find("token_embd.weight")) {
+                te_stream_ = true;
+                te_off_ = te->offset;
+                te_type_ = te->type;
+                te_rb_ = ref::row_bytes(te->type, N);
+                skip.push_back("token_embd.weight");
+                std::fprintf(stderr, "strata metal stream: streaming token_embd.weight on demand (saved %.1f MB from dense W_; STRATA_METAL_STREAM_EMBD=0 disables)\n",
+                             (double) te->bytes / 1e6);
+            }
+        }
+#endif
         if (!st_->load_dense(f_, *cx_, skip, W_, err)) return false;
         const char* e = std::getenv("STRATA_METAL_PREFETCH");
         st_pred_ = !(e && std::atoi(e) <= 0);
@@ -1577,18 +1913,17 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     last_norm_.assign((size_t) MAXT * strata::kernels::NG_HC_DIM, 0.0f);
     vhead_init();
     fq8_init();
-    std::fprintf(stderr, "strata metal: decode window on %s: %s %s (%.1f GB), %d cells, PLE %s, ready in %.0f ms\n",
+    std::fprintf(stderr, "strata metal: decode window on %s: %s %s (%.1f GB), %d cells, PLE %s%s, ready in %.0f ms\n",
                  cx_->device_name().c_str(), shard1.c_str(), stream_ ? "streamed from the SSD (experts)" : "wrapped",
-                 f_.file_bytes / 1e9, MAXC, ple_on_ ? "on" : "OFF", now_ms() - t0);
+                 f_.file_bytes / 1e9, MAXC, ple_on_ ? "on" : "OFF", metal_f16() ? ", f16 decode" : "", now_ms() - t0);
     return true;
 }
 
 void Window::vhead_init() {
     if (!kqp_metal_on_ || stream_) return;
-    if (const char* e = std::getenv("STRATA_METAL_VHEAD"); e && std::string(e) == "0") return;
-    uint64_t phys = 0; size_t plen = sizeof(phys);
-    sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
-    if (phys < (24ull << 30)) return;   // preserve 16 GB Mac memory headroom (#9767)
+    const char* ev = std::getenv("STRATA_METAL_VHEAD");
+    if (ev && std::string(ev) == "0") return;
+    const bool force_on = ev && std::string(ev) == "1";
     const gguf::Tensor& ot = T("output.weight");
     const int ty = ot.type;
     if (ty != ref::Q6_K && ty != ref::Q8_0 && ty != ref::Q4_K && ty != ref::Q5_K) return;
@@ -1601,6 +1936,19 @@ void Window::vhead_init() {
     constexpr int kRhoGroups = 8;
     const uint64_t bpg = nb / (uint64_t) kRhoGroups;
     const size_t rb = ref::row_bytes(ty, N);
+    const uint32_t s1_tgs = (uint32_t) ((nrt + 7u) / 8u);
+    const uint64_t need_bytes =
+        (nrt * nb * 32u * 8u + 4096u) + (nrt * nb * 8u * 2u + 4096u) +
+        (nrow * (uint64_t) kRhoGroups * 2u + 4096u) + (nrow * 2u + 4096u) +
+        ((uint64_t) MAXT * (uint64_t) N * 2u + 4096u) +
+        ((uint64_t) MAXT * (uint64_t) nrt * 4u + 4096u) +
+        3u * ((uint64_t) MAXT * (uint64_t) s1_tgs * 4u + 4096u) + 32768u;
+    const uint64_t rws = metal_working_set_bytes(*cx_);
+    if (!force_on && !aux_copy_fits(cx_->allocated(), need_bytes, rws)) {
+        std::fprintf(stderr, "strata metal: skipping bit-plane LM head (+%.1f MiB would reach %.1f / %.1f GB GPU working set)\n",
+                     need_bytes / 1048576.0, (cx_->allocated() + need_bytes) / 1e9, rws / 1e9);
+        return;
+    }
 
     vh_hi_    = cx_->alloc((size_t) (nrt * nb * 32u * 8u) + 4096u);   // uint2 fragment order (8 int8/lane)
     vh_d_     = cx_->alloc((size_t) (nrt * nb * 8u * 2u) + 4096u);
@@ -1728,13 +2076,22 @@ void Window::vhead_init() {
                  ty, (long long) n_vocab_, N, (vh_hi_.bytes + vh_d_.bytes + vh_rho_.bytes + vh_wnorm_.bytes) / 1048576.0, now_ms() - t0);
 }
 
-void Window::fq8_init() {
-    if (!kqp_metal_on_ || stream_ || f16_enc_) return;
-    if (const char* e = std::getenv("STRATA_METAL_FQ8"); e && std::string(e) == "0") return;
+void Window::fq8_init(bool for_batch) {
+    (void) for_batch;
+    if (!kqp_metal_on_ || stream_ || f16_enc_ || !fq8_.empty()) return;
+    const char* ef = std::getenv("STRATA_METAL_FQ8");
+    if (ef && std::string(ef) == "0") return;
     if (const char* e = std::getenv("STRATA_METAL_MMA_DENSE"); e && std::string(e) == "0") return;
-    uint64_t phys = 0; size_t plen = sizeof(phys);
-    sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
-    if (phys < (24ull << 30)) return;   // preserve 16 GB Mac memory headroom (#9767)
+    const bool force_on = ef && std::string(ef) == "1";
+#if defined(STRATA_Q4_LITE)
+    // F16: on single-chat M1-M4 with FP16 decode active, decode windows use f16_enc_=true and never read FQ8_,
+    // wasting ~1.9 GB of unified memory. Defer FQ8 initialization until --batch activates multi-chat slots.
+    if (!force_on && !for_batch && !m5_layout() && metal_f16()) {
+        std::fprintf(stderr, "strata metal: deferring FQ8 dense repack (~1.9 GB saved in single-chat M1-M4 FP16 mode; "
+                             "STRATA_METAL_FQ8=1 forces eager init)\n");
+        return;
+    }
+#endif
 
     const double t0 = now_ms();
     auto up256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t(255u); };
@@ -1807,6 +2164,12 @@ void Window::fq8_init() {
         }
     }
     if (jobs.empty() || tot == 0) return;
+    const uint64_t rws = metal_working_set_bytes(*cx_);
+    if (!force_on && !aux_copy_fits(cx_->allocated(), (uint64_t) tot + 4096u, rws)) {
+        std::fprintf(stderr, "strata metal: skipping fragment-order Q8_0 (+%.1f MiB would reach %.1f / %.1f GB GPU working set)\n",
+                     (tot + 4096u) / 1048576.0, (cx_->allocated() + tot + 4096u) / 1e9, rws / 1e9);
+        return;
+    }
 
     FQ8_ = cx_->alloc(tot + 4096u);
     if (!FQ8_.handle) return;
@@ -2413,6 +2776,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         r.tg[0] = 512;
         push(ds, r);
+#if defined(STRATA_Q4_LITE)
+        if (sx_stream_ && cuts_) {
+            cuts_->push_back((int) ds.size());
+            if (cut_l_) cut_l_->push_back(l);
+        }
+#endif
         {
             GlueArgs ga{NFF, MAXT, N, TOPK};
             mtl::Dispatch d;
@@ -2565,7 +2934,22 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (dn_e && !dq2) { dl = dn_o[0]; dr = dn_o[1]; ds_ = dn_o[2]; }
         }
         const bool mq6 = f16_enc_ && !stream_ && tg_.type == ref::Q6_K && td.type == ref::Q6_K && !had_gu(l) && !had_dn(l);
+#if defined(STRATA_Q4_LITE)
+        static const bool moe16_stream_en = [] {
+            const char* e = std::getenv("STRATA_METAL_MOE16_STREAM");
+            return e && std::atoi(e) != 0;
+        }();
+        const bool miq_gu_ok = (gl == 32 || gl == 16) && (gr == 1 || gr == 2) && gs == 4;
+        const bool miq_dn_ok = dq2 || (td.type == ref::IQ4_NL && (dl == 4 || dl == 8) && (dr == 1 || dr == 2) && ds_ == 4);
+        const bool miq = f16_enc_ && stream_ && moe16_stream_en && !had_gu(l) && !had_dn(l) &&
+                         (tg_.type == ref::IQ2_XXS || tg_.type == ref::IQ2_XS || tg_.type == ref::IQ2_S ||
+                          tg_.type == ref::IQ3_XXS || tg_.type == ref::IQ3_S) &&
+                         miq_gu_ok && miq_dn_ok;
+        const bool m16 = (f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l)) || mq6 || miq;
+#else
+        constexpr bool miq = false;
         const bool m16 = (f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l)) || mq6;
+#endif
         const bool kqp_dn_k = td.type == ref::Q2_K || td.type == ref::Q3_K || td.type == ref::Q4_K || td.type == ref::Q5_K || td.type == ref::Q6_K;
         static const bool kqp_hprep_en = [] {
             const char* e = std::getenv("STRATA_KQP_METAL_HPREP");
@@ -2626,7 +3010,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                           mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
                 for (int c = -1; c < 3; ++c)
                     g.args.push_back(c < 0 ? (is_miss ? mtl::Arg::B(smap_miss_, 0) : mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4))
-                                           : mtl::Arg::B(st_->chunk(c + 1)));
+                                           : mtl::Arg::B(st_->table()));
                 g.tg[0] = 32 * gs;
                 g.indirect = &pbuf;
                 g.ind_off = P_IGU * 4;
@@ -2638,7 +3022,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                 dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(h_)};
                 for (int c = -1; c < 3; ++c)
                     dd.args.push_back(c < 0 ? (is_miss ? mtl::Arg::B(smap_miss_, 0) : mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4))
-                                           : mtl::Arg::B(st_->chunk(c + 1)));
+                                           : mtl::Arg::B(st_->table()));
                 dd.tg[0] = 32 * ds_;
                 dd.indirect = &pbuf;
                 dd.ind_off = P_IDN * 4;
@@ -2674,13 +3058,13 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         mtl::Constants ac = stream_ ? mtl::Constants().b(20, true) : mtl::Constants();
         ac.b(23, ct);
         const std::string ak = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "");
-        g.p = m16 ? P(lib_, gun, {}, gun) : P(lib_, gun, ac, gun + ak);
+        g.p = (m16 && !stream_) ? P(lib_, gun, {}, gun) : P(lib_, gun, ac, gun + ak);
         const bool hg = had_gu(l), hd = had_dn(l);
         if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);
         g.args = {mtl::Arg::B(EW, ebase), hg ? mtl::Arg::B(XR_) : mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
                   mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
-        if (m16) {   // Q2_0: half plane x * 4^-(i % 4); Q6_K: raw half plane 0; h also as half
-            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (mq6 ? 0 : (size_t) 2 * MAXT * N));
+        if (m16) {   // Q2_0: half plane x * 4^-(i % 4); Q6_K / IQ2 / IQ3: raw half plane 0; h also as half
+            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + ((mq6 || miq) ? 0 : (size_t) 2 * MAXT * N));
             g.args.push_back(mtl::Arg::B(h16_));
         }
         if (stream_)
@@ -2717,7 +3101,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             push(ds, hp);
         }
         mtl::Dispatch dd;
-        dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
+        dd.p = (m16 && !stream_) ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(use_hprep ? hprep_ : h_), mtl::Arg::B(ye_),
                    mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(use_hprep ? hs16_ : h_)};
         if (m16) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
@@ -2750,6 +3134,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     }
     loop_lora(ds, l, kMlp, XF_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the MoE input to the MoE output)
     if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
+#if defined(STRATA_Q4_LITE)
+    if (strata::kernels::cvec().covers(l)) {
+        cvec_dispatch(ds, lib_, "", l, R_, bo_, inj_[cur_inj_], ntok, true);
+        r_live_ = true;
+    }
+#endif
 }
 
 namespace {
@@ -2828,6 +3218,14 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     loop_flags(tokens, Tn, pos0);   // (the dual-coda loop: the rows' after-</think> flags; nothing otherwise)
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
+#if defined(STRATA_Q4_LITE)
+    for (int t = 0; t < Tn; ++t) {
+        float* r = R_.as<float>() + (size_t) t * HC * N;
+        if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
+        else dequant_embd_row(tokens[t], r);
+        for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+    }
+#else
     const gguf::Tensor& te = T("token_embd.weight");
     const size_t rb = ref::row_bytes(te.type, N);
     for (int t = 0; t < Tn; ++t) {
@@ -2836,6 +3234,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
         for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
     }
+#endif
     // ---- the PLE rows (the table read is the shared host code's), projected on the GPU
     if (ple_on_) {
         strata::core::SessionState& ss = *ss_;
@@ -2870,18 +3269,36 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     static const bool nfc_env = std::getenv("STRATA_METAL_NFCHECK") != nullptr;
     static const bool trace_env = std::getenv("STRATA_METAL_TRACE") != nullptr;
+#if defined(STRATA_Q4_LITE)
+    samp_done_in_cb_ = false;
+    static const bool same_cb_samp_env = !(std::getenv("STRATA_METAL_SAME_CB_SAMP") && std::string(std::getenv("STRATA_METAL_SAME_CB_SAMP")) == "0");
+    const bool same_cb_samp = same_cb_samp_env && head && !rows_ && samp_on_ && token_mask == nullptr && (int64_t) n_vocab_ <= 64 * 4096;
+    SampArgs sa{};
+    if (same_cb_samp && !samp_prepare(Tn, samp_, samp_hist_, samp_hist_len_, sa, err)) return false;
+#endif
     const bool use_vhead = head && vhead_on_ && Tn >= 3 && !(rows_ ? rows_need_logits_ : samp_on_) &&
                            token_mask == nullptr && !nfc_env && !trace_env && logpos_ == nullptr;
     last_vhead_ = use_vhead;
+#if defined(STRATA_Q4_LITE)
+    const int key = (rows_ ? 1000000 + (((Tn * 2 + (head ? 1 : 0)) * 2 + (sel ? 1 : 0)) * 2 + (rows_multi_ ? 1 : 0)) * 65
+                                + (rows_multi_ ? rows_ng_ : 0) + (int) (pend_fold_ * 100000)
+                           : (((((((Tn * 2 + (head ? 1 : 0)) * 2 + hp_) * (MAXT + 1)) + pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
+                                 (mrope_on() ? 1 : 0)) * 2 + (tk_split_now_ ? 1 : 0)) * 2 + (same_cb_samp ? 1 : 0))
+                    + (use_vhead ? 50000000 : 0);
+#else
     const int key = (rows_ ? 1000000 + (((Tn * 2 + (head ? 1 : 0)) * 2 + (sel ? 1 : 0)) * 2 + (rows_multi_ ? 1 : 0)) * 65
                                 + (rows_multi_ ? rows_ng_ : 0) + (int) (pend_fold_ * 100000)
                            : ((((((Tn * 2 + (head ? 1 : 0)) * 2 + hp_) * (MAXT + 1)) + pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
                                  (mrope_on() ? 1 : 0)) * 2 + (tk_split_now_ ? 1 : 0))
                     + (use_vhead ? 50000000 : 0);
+#endif
     mrope_sync(pos0, Tn);
     const int fold_n = pend_fold_;
     pend_fold_ = 0;
     win_head_ = head;
+#if defined(STRATA_Q4_LITE)
+    if (strata::kernels::cvec().loaded() && !cvec_sync(err)) return false;
+#endif
     auto hit = wcache_.find(key);
     if (hit != wcache_.end()) {
         // the same window shape: only the positions change (QSA's cells, the score grid)
@@ -2896,6 +3313,16 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
             std::memcpy(qa->bytes.data(), &a, sizeof a);
             if (kind == 2) d.grid[0] = (uint32_t) (((pos0 + Tn) / 4 + 1 + 7) / 8);
         }
+#if defined(STRATA_Q4_LITE)
+        if (same_cb_samp && c.samp_idx >= 0) {
+            mtl::Dispatch& d1 = c.ds[(size_t) c.samp_idx];
+            mtl::Dispatch& d2 = c.ds[(size_t) c.samp_idx + 1];
+            d1.args[1] = mtl::Arg::B(sbias_);
+            d1.args[2] = mtl::Arg::B(shist_);
+            std::memcpy(d1.args[5].bytes.data(), &sa, sizeof sa);
+            std::memcpy(d2.args[3].bytes.data(), &sa, sizeof sa);
+        }
+#endif
         seg_T_ = Tn;
         if (!rows_ && Tn > 1) {
         solo_pos0_ = pos0;
@@ -2909,6 +3336,9 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     const double r0 = now_ms();
         last_gpu_ms_ = 1000.0 * run_ds(c);
+#if defined(STRATA_Q4_LITE)
+        if (same_cb_samp) { samp_done_in_cb_ = true; ++samp_windows_; ++same_cb_samp_hits_; }
+#endif
         {
             static const int kt = std::getenv("STRATA_METAL_KPROF") ? std::atoi(std::getenv("STRATA_METAL_KPROF")) : 0;
             static int seen = 0;
@@ -2932,16 +3362,32 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     Cached& cw = wcache_[key];
     rec_ = &cw.qsa;
     f16_enc_ = metal_f16() && head && !rows_;   // decode head windows only; stream MoE kernels keep their FP32 path
+#if defined(STRATA_Q4_LITE)
+    static const int split_env = [] {
+        const char* e = std::getenv("STRATA_METAL_MOE_SPLIT");
+        if (!e || !*e) return -1;
+        return std::atoi(e) != 0 ? 1 : 0;
+    }();
+    const bool use_split = stream_ && !sx_on_ && !lp_ && !had_on_ &&
+                           ((split_env == 1 && (!kqp_metal_on_ || Tn < 8)) || (split_env < 0 && !kqp_metal_on_));
+#else
     static const bool split_env = [] {
         const char* e = std::getenv("STRATA_METAL_MOE_SPLIT");
         return !(e && std::string(e) == "0");
     }();
     const bool use_split = stream_ && split_env && !kqp_metal_on_ && !sx_on_ && !lp_ && !had_on_;
+#endif
     cw.split_moe = use_split;
     build_split_moe_ = use_split;
+#if defined(STRATA_Q4_LITE)
+    cuts_ = (stream_ || sx_stream_) ? &cw.cuts : nullptr;
+    waits_ = use_split ? &cw.waits : nullptr;
+    cut_l_ = ((stream_ && (lp_ || use_split)) || (sx_stream_ && lp_)) ? &cw.cut_l : nullptr;
+#else
     cuts_ = stream_ ? &cw.cuts : nullptr;
     waits_ = use_split ? &cw.waits : nullptr;
     cut_l_ = stream_ && (lp_ || use_split) ? &cw.cut_l : nullptr;
+#endif
     cut_gx_gu_ = use_split ? &cw.cut_gx_gu : nullptr;
     cut_gx_dn_ = use_split ? &cw.cut_gx_dn : nullptr;
     std::vector<mtl::Dispatch>& ds = cw.ds;
@@ -2997,11 +3443,47 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     loop_layers(ds, Tn, pos0);   // layers 1..NL-1 (the looped core visited T times when --loop-adapter)
     // ---- the final mixer and the head
+#if defined(STRATA_Q4_LITE)
+    gr_read(ds, "output_hc", !r_live_, XA_, true, Tn);
+    r_live_ = false;
+#else
     gr_read(ds, "output_hc", true, XA_, true, Tn);
+#endif
     if (head && use_vhead) {
         vhead_encode(ds, Tn);
     } else if (head) {
         gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
+#if defined(STRATA_Q4_LITE)
+        if (same_cb_samp) {
+            cw.samp_idx = (int) ds.size();
+            mtl::Dispatch d1, d2;
+            d1.p = P(lsmp_, "samp_part", {}, "samp_part");
+            d1.args = {mtl::Arg::B(lm_), mtl::Arg::B(sbias_), mtl::Arg::B(shist_), mtl::Arg::B(scv_), mtl::Arg::B(sci_), mtl::Arg::V(sa)};
+            d1.grid[0] = 64u;
+            d1.grid[1] = (uint32_t) Tn;
+            d1.tg[0] = 256;
+            push(ds, d1);
+            d2.p = P(lsmp_, "samp_pick", {}, "samp_pick");
+            d2.args = {mtl::Arg::B(scv_), mtl::Arg::B(sci_), mtl::Arg::B(tokout_), mtl::Arg::V(sa)};
+            d2.grid[0] = (uint32_t) Tn;
+            d2.tg[0] = 256;
+            push(ds, d2);
+        } else {
+            ArgArgs a{(uint32_t) n_vocab_, 120};
+            mtl::Dispatch d1, d2;
+            d1.p = P(lsmp_, "argmax_part", {}, "argmax_part");
+            d1.args = {mtl::Arg::B(lm_), mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::V(a)};
+            d1.grid[0] = 120;
+            d1.grid[1] = Tn;
+            d1.tg[0] = 256;
+            push(ds, d1);
+            d2.p = P(lsmp_, "argmax_final", {}, "argmax_final");
+            d2.args = {mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::B(tokout_), mtl::Arg::V(a)};
+            d2.grid[0] = Tn;
+            d2.tg[0] = 256;
+            push(ds, d2);
+        }
+#else
         ArgArgs a{(uint32_t) n_vocab_, 120};
         mtl::Dispatch d1, d2;
         d1.p = P(lsmp_, "argmax_part", {}, "argmax_part");
@@ -3015,6 +3497,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         d2.grid[0] = Tn;
         d2.tg[0] = 256;
         push(ds, d2);
+#endif
     }
     rec_ = nullptr;
     f16_enc_ = false;
@@ -3037,6 +3520,14 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     const double r0 = now_ms();
     last_gpu_ms_ = 1000.0 * run_ds(cw);
+#if defined(STRATA_Q4_LITE)
+    if (same_cb_samp) {
+        samp_done_in_cb_ = true;
+        ++samp_windows_;
+        if (++same_cb_samp_hits_ == 1)
+            std::fprintf(stderr, "strata metal: SAME_CB_SAMP fused decode+sample CB active (#10795)\n");
+    }
+#endif
     tp_rg_ = now_ms() - r0;
     last_n_disp_ = (int) ds.size();
     return rows_ ? finish_rows(Tn, tokens, head, out, t0) : finish(Tn, tokens, pos0, head, out, t0);
@@ -3227,6 +3718,64 @@ bool Window::commit_slot_prefixes(const int* keep, std::string& err) {
 }
 
 double Window::run_ds(Cached& c) {
+#if defined(STRATA_Q4_LITE)
+    if (!stream_ && !sx_stream_) return cx_->run_graph(c.ds);
+    if (st_ && st_->complete()) {
+        st_->note_window();
+        if (++zero_cut_windows_ == 1)
+            std::fprintf(stderr, "strata metal: stream complete(): single-CB zero-cut decode active (#10795)\n");
+        return cx_->run_graph(c.ds);
+    }
+    run_cut_l_ = c.cut_l.empty() ? nullptr : &c.cut_l;
+    run_split_moe_ = c.split_moe;
+    run_cut_gx_gu_ = c.split_moe ? &c.cut_gx_gu : nullptr;
+    run_cut_gx_dn_ = c.split_moe ? &c.cut_gx_dn : nullptr;
+    double r = 0.0;
+    if (st_ && st_->holding()) {
+        st_->hold();
+        turn_cuts_.clear();
+        turn_waits_.clear();
+        turn_layer_.clear();
+        for (size_t s = 0; s < c.cuts.size(); ++s) {
+            const int l = c.split_moe ? (c.cut_l[s] >> 1)
+                                      : (c.cut_l.empty() ? (int) s : c.cut_l[s]);
+            if (!st_->skip(l)) {
+                turn_cuts_.push_back(c.cuts[s]);
+                if (c.split_moe) turn_waits_.push_back(c.waits[s]);
+                turn_layer_.push_back((int) s);
+            }
+        }
+        if (st_->skip(0)) st_->note_window();
+        if (turn_cuts_.size() < c.cuts.size()) {
+            if (turn_cuts_.empty()) {
+                r = cx_->run_graph(c.ds);
+            } else if (c.split_moe) {
+                r = cx_->run_graph_seg(c.ds, turn_cuts_, turn_waits_, [](void* u, int s) {
+                    Window* w = (Window*) u;
+                    w->at_cut(w->turn_layer_[(size_t) s]);
+                }, this);
+            } else {
+                r = cx_->run_graph_seg(c.ds, turn_cuts_, [](void* u, int s) {
+                    Window* w = (Window*) u;
+                    w->at_cut(w->turn_layer_[(size_t) s]);
+                }, this);
+            }
+        } else {
+            r = c.split_moe
+                ? cx_->run_graph_seg(c.ds, c.cuts, c.waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this)
+                : cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+        }
+    } else {
+        r = c.split_moe
+            ? cx_->run_graph_seg(c.ds, c.cuts, c.waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this)
+            : cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+    }
+    run_cut_l_ = nullptr;
+    run_split_moe_ = false;
+    run_cut_gx_gu_ = nullptr;
+    run_cut_gx_dn_ = nullptr;
+    return r;
+#else
     if (!stream_) return cx_->run_graph(c.ds);
     run_cut_l_ = c.cut_l.empty() ? nullptr : &c.cut_l;
     run_split_moe_ = c.split_moe;
@@ -3241,6 +3790,7 @@ double Window::run_ds(Cached& c) {
     run_cut_gx_dn_ = nullptr;
     return r;
     return run_segs(c.ds, c.cuts);
+#endif
 }
 
 // every expert in the arena (complete()): no host turn; otherwise a host turn only at the layers not held whole (cut s
@@ -3326,8 +3876,13 @@ bool Window::stream_arena(std::string& err) {
         mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
         if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
             const double pg = (double) vm_page_size;
+#if defined(STRATA_Q4_LITE)
+            return (double) mac_available_pages(vs.free_count, vs.purgeable_count, vs.inactive_count,
+                                                vs.speculative_count, vs.external_page_count) * pg;
+#else
             return arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg, vs.speculative_count * pg,
                                vs.external_page_count * pg);
+#endif
         }
         return (double) phys - (double) cx_->allocated();
     };
@@ -3377,7 +3932,25 @@ bool Window::stream_arena(std::string& err) {
     std::string prof;
     if (const char* e = std::getenv("STRATA_METAL_EXPERT_PROFILE"); e && *e) prof = e;
     else if (!g_expert_profile.empty()) prof = g_expert_profile;
+#if defined(STRATA_Q4_LITE)
+    else {
+        const char* no_strp = std::getenv("STRATA_NO_STRP_PROFILE");
+        const bool strp_ok = !(no_strp && no_strp[0] != '\0' && no_strp[0] != '0');
+        const std::string data_dir = strata_metal::resource(nullptr, "data", STRATA_METAL_DATA_DEFAULT);
+        const std::string q4_strp = data_dir + "/qwen4_strp_ranks.bin";
+        if (strp_ok) {
+            if (std::FILE* tf = std::fopen(q4_strp.c_str(), "rb")) {
+                std::fclose(tf);
+                prof = q4_strp;
+            }
+        }
+        if (prof.empty()) {
+            prof = data_dir + "/expert-profile.bin";
+        }
+    }
+#else
     else prof = strata_metal::resource(nullptr, "data", STRATA_METAL_DATA_DEFAULT) + "/expert-profile.bin";
+#endif
     if (const char* e = std::getenv("STRATA_METAL_PROFILE_SAVE"); e && *e) profile_save_path_ = e;
     else if (!g_expert_profile_save.empty()) profile_save_path_ = g_expert_profile_save;
     if (const char* e = std::getenv("STRATA_METAL_PROFILE_REPLACE"); e && std::atoi(e) != 0) profile_save_replace_ = true;
@@ -3397,12 +3970,12 @@ bool Window::stream_arena(std::string& err) {
                                                      "resident of 128)" : "");
     }
     const char* epg = std::getenv("STRATA_METAL_PROMPT_GEMM");
-    const bool pg_on = !(epg && std::string(epg) == "0");
+    const bool pg_on = !(epg && std::string(epg) == "0") && !sx_on_;   // (a native pack's prompt takes the resident chain: prompt_run_rows)
     bool minimal = false;   // the arena's least layout (the min slots) is not shrunk further: it goes ahead, filled in steps
     for (int tries = 0;; ++tries) {
         const double planned = budget;
         std::function<uint64_t()> recheck = [&]() -> uint64_t { return (uint64_t) arena_shrink(am, planned, avail_now()); };
-        if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? 576 : 64, err, minimal ? std::function<uint64_t()>() : recheck,
+        if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? (nexp_ + 64) : 64, err, minimal ? std::function<uint64_t()>() : recheck,
                             [&](uint64_t step) { return arena_grow(am, avail_now(), (double) step, addback ? (double) st_->arena_unfilled() : 0.0); }))
             break;
         if (st_->shrink_to() == 0 || tries == 4) return false;
@@ -3426,20 +3999,38 @@ bool Window::stream_arena(std::string& err) {
 }
 
 bool Window::stream_refill() {
-    if (!st_) return resident_refill();
-    if (!arena_mem_valid_) return st_->refill();
+    if (!st_) {
+        const bool ok = resident_refill();
+        if (ok && cx_) cx_->set_keepalive_paused(false);
+        return ok;
+    }
+    if (!arena_mem_valid_) {
+        const bool ok = st_->refill();
+        if (ok && cx_) cx_->set_keepalive_paused(false);
+        return ok;
+    }
     const ArenaMem am = arena_mem_;
+    const bool addback = !(std::getenv("STRATA_METAL_ARENA_ADDBACK") && std::atoi(std::getenv("STRATA_METAL_ARENA_ADDBACK")) == 0);
     auto avail_now = [&]() -> double {
         vm_statistics64_data_t vs;
         mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
         if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
             const double pg = (double) vm_page_size;
+#if defined(STRATA_Q4_LITE)
+            return (double) mac_available_pages(vs.free_count, vs.purgeable_count, vs.inactive_count,
+                                                vs.speculative_count, vs.external_page_count) * pg;
+#else
             return arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg, vs.speculative_count * pg,
                                vs.external_page_count * pg);
+#endif
         }
         return am.phys - (double) cx_->allocated();
     };
-    return st_->refill([&](uint64_t step) { return arena_grow(am, avail_now(), (double) step, 0.0); });
+    const bool ok = st_->refill([&](uint64_t step) {
+        return arena_grow(am, avail_now(), (double) step, addback ? (double) st_->arena_unfilled() : 0.0);
+    });
+    if (ok && cx_) cx_->set_keepalive_paused(false);
+    return ok;
 }
 
 void Window::logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head) {
@@ -3680,7 +4271,64 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     std::fflush(stderr);
 }
 
+#if defined(STRATA_Q4_LITE)
+bool Window::cvec_sync(std::string& err) {
+    const uint64_t g = metal_cvec_gen();
+    if (g == cvec_gen_ && cvec_on_.handle) return true;
+    const auto& cv = strata::kernels::cvec();
+    if (cv.n_embd != N || cv.hc != HC) {
+        err = "metal control vector: geometry mismatch";
+        std::fprintf(stderr, "strata metal: %s (expected n_embd=%d hc=%d, got %lld/%lld)\n",
+                     err.c_str(), N, HC, (long long) cv.n_embd, (long long) cv.hc);
+        return false;
+    }
+    std::vector<float> dir, s;
+    int on = 0;
+    metal_cvec_copy_tables(dir, s, on);
+    if (dir.empty() || s.empty()) return true;
+    if (cvec_on_.handle || cvec_s_.handle) metal_cvec_bind(nullptr, nullptr);
+    if (cvec_dir_.handle) cx_->free(cvec_dir_);
+    if (cvec_s_.handle) cx_->free(cvec_s_);
+    if (cvec_on_.handle) cx_->free(cvec_on_);
+    cvec_dir_ = cx_->alloc(dir.size() * sizeof(float));
+    cvec_s_ = cx_->alloc(s.size() * sizeof(float));
+    cvec_on_ = cx_->alloc(sizeof(int));
+    if (!cvec_dir_.ptr || !cvec_s_.ptr || !cvec_on_.ptr) {
+        err = "metal control vector: buffer allocation failed";
+        return false;
+    }
+    std::memcpy(cvec_dir_.ptr, dir.data(), dir.size() * sizeof(float));
+    std::memcpy(cvec_s_.ptr, s.data(), s.size() * sizeof(float));
+    *cvec_on_.as<int>() = on;
+    metal_cvec_bind(cvec_on_.as<int>(), cvec_s_.as<float>());
+    cvec_gen_ = g;
+    wcache_.clear();
+    return true;
+}
+
+void Window::cvec_dispatch(std::vector<mtl::Dispatch>& ds, int lib, const std::string& pfx, int l, const mtl::Buffer& R,
+                           const mtl::Buffer& bo, const mtl::Buffer& inj, int ntok, bool write) {
+    struct CvecArgs { uint32_t n_embd, hc, layer, mode, write; };
+    CvecArgs a{(uint32_t) N, (uint32_t) HC, (uint32_t) l, (uint32_t) strata::kernels::cvec().mode, write ? 1u : 0u};
+    mtl::Dispatch d;
+    d.p = P(lib, "cvec_apply", {}, pfx + "cvec_apply");
+    d.args = {mtl::Arg::B(R), mtl::Arg::B(bo), mtl::Arg::B(inj), mtl::Arg::B(cvec_dir_), mtl::Arg::B(cvec_s_),
+              mtl::Arg::B(cvec_on_), mtl::Arg::V(a)};
+    d.grid[0] = HC;
+    d.grid[1] = (uint32_t) ntok;
+    d.tg[0] = 256;
+    nb_ = false;
+    push(ds, d);
+}
+#endif
+
 Window::~Window() {
+#if defined(STRATA_Q4_LITE)
+    metal_cvec_bind(nullptr, nullptr);
+    strata::gpu::set_oom_reclaimer(nullptr, nullptr);
+    if (cx_) cx_->set_oom_reclaimer(nullptr, nullptr);
+    if (sx_st_) sx_st_->report(stderr);
+#endif
     df2_free();
     if (logpos_) std::fclose(logpos_);
     print_prof();
@@ -3866,6 +4514,9 @@ bool Window::slots_init(const std::vector<strata::core::SessionState*>& slots, s
     if (!sets_.empty()) return true;   // (asked once)
     if (cx_ == nullptr) { err = "metal window: slots before the window is up"; return false; }
     if (lp_) { err = "metal window: --loop-adapter does not run batch slots (--batch) yet"; return false; }
+#if defined(STRATA_Q4_LITE)
+    if (fq8_.empty()) fq8_init(true);
+#endif
     if (mrope_on() && bigs_ok_) mropeBig_ = cx_->alloc(st_mrope_ * (1 + (size_t) std::max(0, g_slot_cap)));
     std::vector<std::unique_ptr<SeqSet>> v;
     v.push_back(std::make_unique<SeqSet>());
@@ -4381,20 +5032,80 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     mtp_on_ = true;
     if (g_draft_state) bind_draft(*g_draft_state);
     {
+#if defined(STRATA_Q4_LITE)
+        const int ty = te_stream_ ? te_type_ : T("token_embd.weight").type;
+#else
         const int ty = T("token_embd.weight").type;
+#endif
         const int ok_types[] = {30, 8, 2, 6, 20, 23, 42, 21, 11, 12, 13, 14, 18};
         const char* e = std::getenv("STRATA_METAL_MTP_CHAIN");
         chain_ = !(e && std::string(e) == "0") && std::find(std::begin(ok_types), std::end(ok_types), ty) != std::end(ok_types);
+#if defined(STRATA_Q4_LITE)
+        if (te_stream_ && !dvocab_.empty()) {
+            const double t_eb = now_ms();
+            memb_tab_ = A(dvocab_.size() * te_rb_ + 4096);
+            dvocab_inv_.assign((size_t) n_vocab_, -1);
+            for (size_t i = 0; i < dvocab_.size(); ++i) dvocab_inv_[(size_t) dvocab_[i]] = (int32_t) i;
+            const unsigned nth = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            std::atomic<bool> ok{true};
+            std::vector<std::thread> th;
+            for (unsigned k = 0; k < nth; ++k)
+                th.emplace_back([&, k] {
+                    uint8_t* dst_base = memb_tab_.as<uint8_t>();
+                    for (size_t i = k; i < dvocab_.size(); i += nth) {
+                        if (!st_->read(dst_base + i * te_rb_, te_rb_, te_off_ + (uint64_t) dvocab_[i] * te_rb_)) ok = false;
+                    }
+                });
+            for (auto& t : th) t.join();
+            if (!ok) { err = "metal mtp: failed reading compact token_embd subset"; return false; }
+            std::fprintf(stderr, "strata metal: compact token_embd subset loaded (%.1f MB for %zu draft tokens in %.0f ms; saved %.1f MB vs full table)\n",
+                         (dvocab_.size() * te_rb_) / 1e6, dvocab_.size(), now_ms() - t_eb,
+                         ((double) ((size_t) n_vocab_ - dvocab_.size()) * te_rb_) / 1e6);
+        } else if (te_stream_ && dvocab_.empty()) {
+            chain_ = false;
+        }
+#endif
         if (chain_) {
             {
                 const strata_metal::MslLib L = strata_metal::lib_mtp_chain(engine_msl_dir());
                 lchain_ = cx_->compile(L.files, L.prelude);
             }
+#if defined(STRATA_Q4_LITE)
+            dout_ = A(4 * 2 * (size_t) MAXT); dprob_ = A(4 * MAXT); posv_ = A(4 * N);
+#else
             dout_ = A(4 * MAXT); dprob_ = A(4 * MAXT); posv_ = A(4 * N);
+#endif
             for (int i = 0; i < N; ++i) posv_.as<float>()[i] = (float) i;
             dmap_ = A(4 * std::max<size_t>(1, dvocab_.size()));
             if (!dvocab_.empty()) std::memcpy(dmap_.as<int32_t>(), dvocab_.data(), 4 * dvocab_.size());
             // parity: a few tokens' embeddings, GPU vs the host's dequant (the per-step path's)
+#if defined(STRATA_Q4_LITE)
+            const size_t rb = te_stream_ ? te_rb_ : ref::row_bytes(ty, N);
+            const bool use_compact = te_stream_ && memb_tab_.handle != nullptr;
+            constexpr int kProbeN = 8;
+            const int32_t probe_full[kProbeN] = {0, 1, 271, 760, 6511, 11751, 100000, (int32_t) n_vocab_ - 1};
+            double worst = 0.0;
+            std::vector<float> ref_row(N);
+            for (int k = 0; k < kProbeN; ++k) {
+                const int32_t idx = use_compact ? (int32_t) ((size_t) k * (dvocab_.size() - 1) / (kProbeN - 1)) : probe_full[k];
+                const int32_t tok_id = use_compact ? dvocab_[(size_t) idx] : idx;
+                dout_.as<int32_t>()[use_compact ? MAXT : 0] = idx;
+                std::vector<mtl::Dispatch> ds;
+                nb_ = false;
+                mtl::Dispatch d;
+                d.p = P(lchain_, "mtp_embed_" + std::to_string(ty), {}, "mtp_embed_" + std::to_string(ty));
+                struct EmbArgs { uint32_t n, row_bytes, j; } ea{(uint32_t) N, (uint32_t) rb, 0};
+                if (use_compact) d.args = {mtl::Arg::B(memb_tab_, 0), mtl::Arg::B(dout_, (size_t) MAXT * 4), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+                else d.args = {mtl::Arg::B(W_, T("token_embd.weight").offset), mtl::Arg::B(dout_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+                d.tg[0] = 256;
+                push(ds, d);
+                cx_->run_graph(ds);
+                dequant_embd_row(tok_id, ref_row.data());
+                for (int i = 0; i < N; ++i) worst = std::max(worst, (double) std::fabs(ref_row[i] - memb_.as<float>()[i]));
+            }
+            std::fprintf(stderr, "strata metal: MTP draft round in one command buffer (embedding type %d on the GPU%s: max "
+                                 "|GPU - host| %.3g over %d rows)\n", ty, use_compact ? " [compact]" : "", worst, kProbeN);
+#else
             const gguf::Tensor& te = T("token_embd.weight");
             const size_t rb = ref::row_bytes(te.type, N);
             constexpr int kProbeN = 8;
@@ -4417,6 +5128,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
             }
             std::fprintf(stderr, "strata metal: MTP draft round in one command buffer (embedding type %d on the GPU: max "
                                  "|GPU - host| %.3g over %d rows)\n", ty, worst, kProbeN);
+#endif
             if (worst > 1e-6) {
                 std::fprintf(stderr, "strata metal: the GPU embedding differs from the host's: a command buffer per step\n");
                 chain_ = false;
@@ -4437,7 +5149,7 @@ void Window::gr_read_m(std::vector<mtl::Dispatch>& ds, const std::string& pre, m
     const gguf::Tensor& tup = TQ(pre + ".input_mix_weight_up.weight");
     const gguf::Tensor& tin = final_ ? tdn : TQ(pre + ".block_inject_weight.weight");
     const bool q8 = tdn.type == ref::Q8_0 && tup.type == ref::Q8_0 && tin.type == ref::Q8_0;
-    const mtl::Buffer& WB = q8 ? mq8_ : Wm_;
+    const mtl::Buffer& WB = mq8t_.count(pre + ".input_mix_weight_down.weight") ? mq8_ : Wm_;
     GrArgs a{N, HC, LR, (uint32_t) ntok, apply ? 1u : 0u, eps_};
     mtl::Dispatch d1;
     d1.p = P(lib_, k_norm(), {}, k_norm());
@@ -4477,12 +5189,18 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     struct XpArgs { uint32_t n, n_tok, plane_tok, stride, kind; int32_t k16; };
     struct CombArgs { uint32_t n, hc, n_tok, h_stride; };
     // ---- the embedding rows (host tokens: dequantized on the CPU into the shared buffer)
+#if defined(STRATA_Q4_LITE)
+    if (tokens)
+        for (int i = 0; i < n; ++i)
+            dequant_embd_row(tokens[i], (membp_ ? *membp_ : memb_).as<float>() + (size_t) (erow + i) * N);
+#else
     const gguf::Tensor& te = T("token_embd.weight");
     const size_t rb = ref::row_bytes(te.type, N);
     if (tokens)
         for (int i = 0; i < n; ++i)
             ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[i] * rb,
                          (membp_ ? *membp_ : memb_).as<float>() + (size_t) (erow + i) * N, N);
+#endif
     const std::string L = "mtp.layers.0.";
     auto rms = [&](const mtl::Buffer& x, size_t xo, const std::string& w, mtl::Buffer& y, int width, int rows) {
         mtl::Dispatch d;
@@ -4512,9 +5230,10 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         if (n_in >= 6144) { Lq = 32; Rr = 1; S = 8; K = 2; }
         else if (n_in == 640) { Lq = 8; Rr = 1; S = 4; K = 1; }
         else if (n_out <= 640 || ty == ref::Q2_0 || ty == ref::BF16) { Lq = 32; Rr = 1; S = 4; K = 1; }
-        const int k16 = mtp_f16() && x.n == n_in ? x16_kind(ty) : -1;
+        const bool wide_g = kqp_metal_on_ && rows > 8;
+        const int k16 = (!wide_g && mtp_f16() && x.n == n_in) ? x16_kind(ty) : -1;
         const bool f16 = k16 >= 0 && gemv16_tile(Lq, Rr, S, K);
-        const std::string fn = std::string(f16 ? "gemv16_" : "gemv_") + std::to_string(ty) + "_" + std::to_string(Lq) + "_" +
+        const std::string fn = std::string(wide_g ? "gemvw_" : (f16 ? "gemv16_" : "gemv_")) + std::to_string(ty) + "_" + std::to_string(Lq) + "_" +
                                std::to_string(Rr) + "_" + std::to_string(S) + "_" + std::to_string(K);
         GemvArgs a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) rows, (uint32_t) ref::row_bytes(ty, n_in), (uint32_t) n_in,
                    (uint32_t) y_stride};
@@ -4532,7 +5251,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     xp(men_, 0, XEn_, N, n, N, TQ("mtp.fc_embedding.weight").type);
     gm("mtp.fc_embedding.weight", XEn_, me2_, N, n);
     rms(srcR, src_off, "mtp.pre_fc_norm_hidden.weight", mhn_, HC * N, n);
-    const bool batch_hidden = HC > 1 && HC <= MAXT && n * HC <= MAXT;
+    const bool batch_hidden = HC > 1 && HC <= MAXT && n * HC <= (kqp_metal_on_ ? MAXT : 8);
     if (batch_hidden) {
         // The GEMV decodes each weight unit once for every row in the batch. Flatten [token][stream] in mhn_ and
         // keep that order through mh2_; mtp_combine recognizes the zero stride and scatters it back to [token][stream].
@@ -4749,25 +5468,29 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     }
 }
 
-// the prompt's K/V: cell cell0 + i pairs the main window's final residual row i with the token at cell0 + i + 1
-bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+// the prompt's K/V: cell cell0 + i pairs the main window's final residual row i with the token at cell0 + i + 1.
+// Only the rows from first_needed on are computed (MtpDrafter::first_needed_for, #6415): the draft attention never reads earlier cells.
+bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
+    const int64_t start = std::max<int64_t>(0, first_needed - cell0);
+    if (start >= n) return true;
     mtp_wait();   // (the previous chunk's rows share the cache, the scratch and the embedding rows)
-    mrope_sync(cell0, n);
-    // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c + i)
-    if ((int64_t) mpemb_rows_ < n) {
+    const int64_t count = n - start;
+    mrope_sync(cell0 + start, count);
+    // every group of kMtpChunk rows in one command buffer: the embedding rows of all of them in mpemb_ (row c - start + i)
+    if ((int64_t) mpemb_rows_ < count) {
         if (mpemb_rows_ > 0) cx_->free(mpemb_);
-        mpemb_rows_ = (size_t) std::max<int64_t>(n, 64);
+        mpemb_rows_ = (size_t) std::max<int64_t>(count, 64);
         mpemb_ = cx_->alloc(4 * mpemb_rows_ * N);
     }
     membp_ = &mpemb_;
     std::vector<mtl::Dispatch> ds;
     nb_ = false;
     constexpr int64_t kMtpChunk = 8;   // gr_read_m / gm() use the 1..8-token kernels
-    for (int64_t c = 0; c < n; c += kMtpChunk) {
+    for (int64_t c = start; c < n; c += kMtpChunk) {
         const int k = (int) std::min<int64_t>(kMtpChunk, n - c);
         mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) c * HC * N * 4, k, next_tokens + c,
-                   cell0 + c, false, (int) c, 0);
+                   cell0 + c, false, (int) (c - start), 0);
     }
     membp_ = nullptr;
     if (mtp_ovl_ && mpsrc_ == &pb_.R && pb_.R2.handle != nullptr && !mrope_on()) mtp_async_ = cx_->run_graph_async(ds);
@@ -4776,22 +5499,40 @@ bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, s
 }
 
 void Window::mtp_pick(std::vector<mtl::Dispatch>& ds, int j, bool embed) {
-    struct PickArgs { uint32_t nv, j, use_map, parts; };
+    struct PickArgs { uint32_t nv, j, use_map, parts, raw_off; };
     const int64_t nv = dvocab_.empty() ? n_vocab_ : (int64_t) dvocab_.size();
     mtl::Dispatch d;
     d.p = P(lchain_, "mtp_pick", {}, "mtp_pick");
-    PickArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, 120};
+#if defined(STRATA_Q4_LITE)
+    PickArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, 120,
+                (te_stream_ && memb_tab_.handle != nullptr) ? (uint32_t) MAXT : 0u};
+#else
+    PickArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, 120, 0u};
+#endif
     d.args = {mtl::Arg::B(mlm_), mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::B(dmap_), mtl::Arg::B(dout_),
               mtl::Arg::B(dprob_), mtl::Arg::V(pa)};
     d.tg[0] = 1024;
     push(ds, d);
     if (!embed) return;
+#if defined(STRATA_Q4_LITE)
+    const int ty = te_stream_ ? te_type_ : T("token_embd.weight").type;
+    const size_t rb = te_stream_ ? te_rb_ : ref::row_bytes(ty, N);
+    struct EmbArgs { uint32_t n, row_bytes, j; } ea{(uint32_t) N, (uint32_t) rb, (uint32_t) j};
+    mtl::Dispatch e;
+    const std::string fn = "mtp_embed_" + std::to_string(ty);
+    e.p = P(lchain_, fn, {}, fn);
+    if (te_stream_ && memb_tab_.handle != nullptr)
+        e.args = {mtl::Arg::B(memb_tab_, 0), mtl::Arg::B(dout_, (size_t) MAXT * 4), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+    else
+        e.args = {mtl::Arg::B(W_, T("token_embd.weight").offset), mtl::Arg::B(dout_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+#else
     const gguf::Tensor& te = T("token_embd.weight");
     struct EmbArgs { uint32_t n, row_bytes, j; } ea{(uint32_t) N, (uint32_t) ref::row_bytes(te.type, N), (uint32_t) j};
     mtl::Dispatch e;
     const std::string fn = "mtp_embed_" + std::to_string(te.type);
     e.p = P(lchain_, fn, {}, fn);
     e.args = {mtl::Arg::B(W_, te.offset), mtl::Arg::B(dout_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+#endif
     e.tg[0] = 256;
     push(ds, e);
 }
@@ -4807,11 +5548,27 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
     mrope_sync(p, a + max_steps + 1);
     int n = 0;
     int32_t tok = tokens[a];
+#if defined(STRATA_Q4_LITE)
+    auto first_step = [&](std::vector<mtl::Dispatch>& ds) {
+        // #12415 (#12372, #12423): as in mtp_prefill, gr_read_m / gm use at most eight rows. Keep
+        // each chunk's embeddings distinct until the command buffer runs.
+        constexpr int chunk = strata::kernels::kVerifyNarrowT;
+        for (int c = 0; c < a; c += chunk) {
+            mtp_encode(ds, R_, (size_t) c * HC * N * 4, std::min(chunk, a - c),
+                       tokens + c, p + c, false, c);
+        }
+        mtp_encode(ds, R_, (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0);
+    };
+#endif
     if (chain_ && max_steps > 0) {
         auto add_step = [&](std::vector<mtl::Dispatch>& ds, int j) {
             if (j == 0) {
+#if defined(STRATA_Q4_LITE)
+                first_step(ds);
+#else
                 if (a > 0) mtp_encode(ds, R_, 0, a, tokens, p, false);
                 mtp_encode(ds, R_, (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0);
+#endif
             } else {
                 mtp_encode(ds, mR_, 0, 1, nullptr, p + a + j, true, 0, j);
             }
@@ -4851,8 +5608,12 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
         std::vector<mtl::Dispatch> ds;
         nb_ = false;
         if (j == 0) {
+#if defined(STRATA_Q4_LITE)
+            first_step(ds);
+#else
             if (a > 0) mtp_encode(ds, R_, 0, a, tokens, p, false);
             mtp_encode(ds, R_, (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0);
+#endif
         } else {
             mtp_encode(ds, mR_, 0, 1, &tok, p + a + j, true);
         }
@@ -4903,7 +5664,11 @@ bool Window::ensure_mtp_ring(std::string& err) {
     mR_in_ = A(4 * (size_t) MAXT * HC * N);
     const int64_t nv = dvocab_.empty() ? n_vocab_ : (int64_t) dvocab_.size();
     mlm_b_ = A(4 * (size_t) MAXT * (size_t) nv);
+#if defined(STRATA_Q4_LITE)
+    dout_b_ = A(4 * 2 * (size_t) kMtpBatchMaxSteps * MAXT);
+#else
     dout_b_ = A(4 * (size_t) kMtpBatchMaxSteps * MAXT);
+#endif
     dprob_b_ = A(4 * (size_t) kMtpBatchMaxSteps * MAXT);
     mtp_slot_floor_.assign(sets_.size(), -1);
     mtp_ring_init_ = true;
@@ -4917,12 +5682,18 @@ void Window::mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer&
     struct RmsArgs { uint32_t n; float eps; };
     struct XpArgs { uint32_t n, n_tok, plane_tok, stride; };
     struct CombArgs { uint32_t n, hc, n_tok, h_stride; };
+#if defined(STRATA_Q4_LITE)
+    if (tokens)
+        for (int i = 0; i < n; ++i)
+            dequant_embd_row(tokens[i], memb_.as<float>() + (size_t) i * N);
+#else
     const gguf::Tensor& te = T("token_embd.weight");
     const size_t rb = ref::row_bytes(te.type, N);
     if (tokens)
         for (int i = 0; i < n; ++i)
             ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[i] * rb,
                          memb_.as<float>() + (size_t) i * N, N);
+#endif
     const std::string L = "mtp.layers.0.";
     auto rms = [&](const mtl::Buffer& x, size_t xo, const std::string& w, mtl::Buffer& y, int width, int rows) {
         mtl::Dispatch d;
@@ -5262,16 +6033,28 @@ bool Window::mtp_draft_slots(int A, const int* slots, const int* first_row, cons
         std::memcpy(mR_in_.as<uint8_t>() + (size_t) i * r_row_bytes,
                     R_.as<uint8_t>() + (size_t) (first_row[i] + keep[i] - 1) * r_row_bytes, r_row_bytes);
     const int64_t nv = dvocab_.empty() ? n_vocab_ : (int64_t) dvocab_.size();
+#if defined(STRATA_Q4_LITE)
+    const int te_ty = te_stream_ ? te_type_ : T("token_embd.weight").type;
+    const uint32_t rb = (uint32_t) (te_stream_ ? te_rb_ : ref::row_bytes(te_ty, N));
+    const std::string emb_fn = "mtp_embed_batch_" + std::to_string(te_ty);
+    const bool use_compact_b = te_stream_ && memb_tab_.handle != nullptr;
+#else
     const gguf::Tensor& te = T("token_embd.weight");
     const uint32_t rb = (uint32_t) ref::row_bytes(te.type, N);
     const std::string emb_fn = "mtp_embed_batch_" + std::to_string(te.type);
-    struct PickBatchArgs { uint32_t nv, j, use_map, stride; };
+#endif
+    struct PickBatchArgs { uint32_t nv, j, use_map, stride, raw_steps; };
     struct EmbBatchArgs { uint32_t n, row_bytes, j, stride; };
     for (int j = 0; j < steps; ++j) {
         mtp_encode_batch(ds, j == 0 ? mR_in_ : mR_, A, j == 0 ? fr_tok : nullptr, j + 1, true);
         mtl::Dispatch pk;
         pk.p = P(lchain_, "mtp_pick_batch", {}, "mtp_pick_batch");
-        PickBatchArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, (uint32_t) MAXT};
+#if defined(STRATA_Q4_LITE)
+        PickBatchArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, (uint32_t) MAXT,
+                         use_compact_b ? (uint32_t) kMtpBatchMaxSteps : 0u};
+#else
+        PickBatchArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, (uint32_t) MAXT, 0u};
+#endif
         pk.args = {mtl::Arg::B(mlm_b_), mtl::Arg::B(tokout_), mtl::Arg::B(dmap_), mtl::Arg::B(dout_b_), mtl::Arg::B(dprob_b_),
                    mtl::Arg::V(pa)};
         pk.grid[0] = (uint32_t) A;
@@ -5281,7 +6064,14 @@ bool Window::mtp_draft_slots(int A, const int* slots, const int* first_row, cons
             mtl::Dispatch em;
             em.p = P(lchain_, emb_fn, {}, emb_fn);
             EmbBatchArgs ea{(uint32_t) N, rb, (uint32_t) j, (uint32_t) MAXT};
+#if defined(STRATA_Q4_LITE)
+            if (use_compact_b)
+                em.args = {mtl::Arg::B(memb_tab_, 0), mtl::Arg::B(dout_b_, (size_t) kMtpBatchMaxSteps * MAXT * 4), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+            else
+                em.args = {mtl::Arg::B(W_, T("token_embd.weight").offset), mtl::Arg::B(dout_b_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+#else
             em.args = {mtl::Arg::B(W_, te.offset), mtl::Arg::B(dout_b_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+#endif
             em.grid[0] = (uint32_t) A;
             em.tg[0] = 256;
             push(ds, em);
@@ -5323,6 +6113,7 @@ bool Window::copy_logits(int t, float* host) const {
 namespace {
 struct PgDq { uint32_t n_in, n_out, row_bytes, perm; };
 struct PgGemm { int M, N, K, pad; };
+struct PgQmm { int M, N, K, ldc; uint32_t row_bytes; int col_off; };
 struct PgEpi { uint32_t n_tok, n_embd, hc, hc_lr; };
 struct PgGdnP { uint32_t n_tok, h_k, h_v, channels; float eps; uint32_t f32; };
 struct PgPlan { uint32_t n_ent, topk, n_expert, tm, n_blocks, gu_gx, dn_gx; };   // moe_mm.metal's MmPlanArgs
@@ -5334,6 +6125,7 @@ struct Window::PromptGemm {
     int MT = 0, QS = 128, TM = 16, maxrows = 0, nblk_max = 0;
     int lib = -1, lgdn = -1, lqsa = -1;
     bool k4 = false, gu_v3 = false, dn_v3 = false, flash = false, gdn_fused = false;
+    mtl::Buffer slab;   // single backing MTLBuffer when region != nullptr (views use .bias to avoid illegal cross-MTLBuffer aliasing)
     mtl::Buffer R, bo, inj[2], xnh, V, loh, mixed, mixh, qkv, z, al, be, yf, ygh, gqn, gkn, gvc, ggb, gkq, go, yg, qfull, kcur, vcur,
         iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta, stok, sw, pos,
         XS, HS, YE, yr, gsh, ush, hh, ys, sgv, emb, embh, pkey, pval, keyn, qn, gated, normW;
@@ -5355,19 +6147,22 @@ bool Window::prompt_gemm_on(int64_t n) const {
     return on && n >= mn && pg_ != nullptr;
 }
 
-bool Window::prompt_gemm_init(std::string& err) {
-    if (pg_) return true;
-    if (stream_ && !st_->ready()) return stream_arena(err);   // it makes the prompt buffers after the arena
+// the prompt GEMMs' chunk (PromptGemm::MT)
+int Window::prompt_gemm_rows() const {
     const char* ec = std::getenv("STRATA_METAL_PROMPT_CHUNK");
     // Streaming: every chunk makes one pass over the layer's experts that are not in the arena, so a longer chunk
     // streams each expert fewer times. M5 Max, UD-Q5, warm: 1024 -> 700 tok/s at 4K, 2048 -> 920, 4096 -> 1,100 (32K the
     // same). The longer chunk's buffers (4.3 GB) come out of the arena only while a prompt runs, so it is the default on a
     // big Mac; a small one keeps 1024 (the buffers would cost it cache).
-    uint64_t phys = 0;
-    size_t plen = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
-    const int stream_chunk = phys >= (96ull << 30) ? 4096 : 1024;
-    const int C = std::max(64, ec ? std::atoi(ec) : (stream_ ? stream_chunk : 2048)) / 64 * 64;
+    const uint64_t phys = metal_phys_bytes();
+    const int stream_chunk = phys >= (96ull << 30) ? 4096 : (phys >= (22ull << 30) && max_cells_ <= 32768) ? 2048 : 1024;
+    return std::max(64, ec ? std::atoi(ec) : (stream_ ? stream_chunk : 2048)) / 64 * 64;
+}
+
+bool Window::prompt_gemm_init(std::string& err) {
+    if (pg_) return true;
+    if (stream_ && !st_->ready()) return stream_arena(err);   // it makes the prompt buffers after the arena
+    const int C = prompt_gemm_rows();
     auto pg = std::make_unique<PromptGemm>();
     PromptGemm& p = *pg;
     p.MT = C;
@@ -5391,64 +6186,111 @@ bool Window::prompt_gemm_init(std::string& err) {
     p.nblk_max = (C * TOPK + 1023) / 1024;
     const int MB = (int) max_cells_ / 4 + 2;
     // the buffers: measured first, then placed - on a streaming Mac inside the expert arena (a region of its slots
-    // reserved only while a prompt runs: the prompt's scratch costs no decode memory), else allocated
+    // reserved only while a prompt runs: the prompt's scratch costs no decode memory), else allocated.
+    // Non-overlapping phases (sequential W* buffers; GDN vs QSA vs MoE vs PLE-epilogue) share offsets within a single
+    // backing slab so a 1024-row chunk borrows ~0.48 GB instead of ~1.24 GB.
     uint64_t need = 0;
     uint8_t* region = nullptr;
     bool measure = true;
+    uint64_t cur = 0;
     auto AB = [&](size_t bytes) -> mtl::Buffer {
         const size_t b = (bytes + 16383) / 16384 * 16384;
-        if (measure) { need += b; return mtl::Buffer{}; }
+        if (measure) {
+            cur += b;
+            if (cur > need) need = cur;
+            return mtl::Buffer{};
+        }
         if (region == nullptr) return cx_->alloc(bytes);
-        mtl::Buffer r = cx_->wrap(region, b);
-        region += b;
+        mtl::Buffer r;
+        r.handle = p.slab.handle;
+        r.ptr = region + cur;
+        r.bytes = b;
+        r.bias = (size_t) cur;
+        cur += b;
         return r;
     };
     auto F32 = [&](size_t n) { return AB(4 * n); };
     auto F16 = [&](size_t n) { return AB(2 * n); };
     auto make = [&] {
+        cur = 0;
         const size_t mr = (size_t) p.maxrows;
+        // Group 0: persistent across the chunk (p.meta first at bias==0 because indirect dispatch uses B(*d.indirect))
+        p.meta = AB(64);
         p.R = F32(MT * HC * N); p.bo = F32(MT * N); p.inj[0] = F32(MT * HC); p.inj[1] = F32(MT * HC); p.xnh = F16(MT * HC * N);
         p.V = F32(MT * (LR + HC)); p.loh = F16(MT * LR); p.mixed = F32(MT * N); p.mixh = F16(MT * N);
+        p.ids = AB(4 * MT * TOPK);
+        if (had_on_) p.mixr = F32(MT * N);
+        p.WD = F16((size_t) (LR + HC) * HC * N); p.WU = F16((size_t) HC * N * LR); p.Wsg = F16((size_t) N);
+        if (ple_on_) {
+            p.emb = F32(MT * N); p.embh = F16(MT * N); p.pkey = F32(MT * G_HCD); p.pval = F32(MT * N);
+            p.normW = F32(MT * G_HCD);   // read on host after chunk to update pleHist_
+        }
+        // Group 1: sequential FP16 weight scratch (only one W* buffer is live at a time)
+        const uint64_t w_base = cur;
+        uint64_t w_end = w_base;
+        auto W16 = [&](size_t n) {
+            cur = w_base;
+            mtl::Buffer r = F16(n);
+            if (cur > w_end) w_end = cur;
+            return r;
+        };
+        if (p.gdn_fused) p.Wcat = W16((size_t) G_GDNF * N);
+        else { p.Wqkv = W16((size_t) G_CONV * N); p.Wz = W16((size_t) G_ZV * N); p.Wal = W16((size_t) G_HV * N); p.Wbe = W16((size_t) G_HV * N); }
+        p.Wout = W16((size_t) N * G_QOUT);
+        p.Wq = W16((size_t) G_QFULL * N); p.Wk = W16((size_t) G_KV * N); p.Wv = W16((size_t) G_KV * N); p.Wiq = W16((size_t) G_IQR * N);
+        p.Wik = W16((size_t) G_ID * N); p.Wr = W16((size_t) nexp_ * N);
+        p.Wshg = W16((size_t) NFF * N); p.Wshu = W16((size_t) NFF * N); p.Wshd = W16((size_t) N * NFF);
+        if (ple_on_) { p.Wpk = W16((size_t) G_HCD * N); p.Wpv = W16((size_t) N * N); }
+        cur = w_end;
+        // Group 2: mutually exclusive sub-layer scratch phases (GDN vs QSA vs MoE vs PLE-epilogue)
+        const uint64_t ph_base = cur;
+        uint64_t ph_end = ph_base;
+        // Phase A: GDN attention (l % 4 != 3)
+        cur = ph_base;
         if (p.gdn_fused) p.yf = F32(MT * G_GDNF);
         else { p.qkv = F32(MT * G_CONV); p.z = F32(MT * G_ZV); p.al = F32(MT * G_HV); p.be = F32(MT * G_HV); }
         p.yg = F32(MT * G_ZV);
         p.ygh = F16(MT * G_ZV); p.gqn = F32(MT * G_HK * G_SS); p.gkn = F32(MT * G_HK * G_SS); p.gvc = F32(MT * G_ZV);
         p.ggb = F32(MT * G_HV * 2); p.gkq = F32(MT * G_HK); p.go = F32(MT * G_ZV);
+        if (cur > ph_end) ph_end = cur;
+        // Phase B: QSA attention (l % 4 == 3)
+        cur = ph_base;
         p.qfull = F32(MT * G_QFULL); p.kcur = F32(MT * G_KV); p.vcur = F32(MT * G_KV); p.iqr = F32(MT * G_IQR); p.ikr = F32(MT * G_ID);
-        p.qcur = F32(MT * G_QOUT); p.qcurh = F16(MT * G_QOUT); p.qidx = F32(MT * G_IH * G_ID); p.scores = F32(MT * (size_t) MB);
+        p.qcur = F32(MT * G_QOUT); p.qcurh = F16(MT * G_QOUT); p.qidx = F32(MT * G_IH * G_ID); p.scores = F32((size_t) p.QS * (size_t) MB);
         p.qids = AB(4 * MT * G_BUD);
         p.part = p.flash ? F32(16) : F32((size_t) p.QS * G_QCHUNKS * G_QH * (G_QD + 2));
         p.XQ = F32(4 * MT * G_QOUT + 3 * (size_t) p.QS * G_QOUT + MT * G_QOUT / 16); p.xqh = F16(MT * G_QOUT);
-        p.logits = F32(MT * nexp_); p.ids = AB(4 * MT * TOPK); p.wts = F32(MT * TOPK);
+        if (cur > ph_end) ph_end = cur;
+        // Phase C: MoE FFN (and final gr_norm into p.YE after all layers)
+        cur = ph_base;
+        p.logits = F32(MT * nexp_); p.wts = F32(MT * TOPK);
         p.bcnt = AB(4 * (size_t) p.nblk_max * nexp_); p.boff = AB(4 * (size_t) p.nblk_max * nexp_);
-        p.eoff = AB(4 * nexp_); p.tiles = AB(8 * (mr / p.TM + 1)); p.meta = AB(64);
+        p.eoff = AB(4 * nexp_); p.tiles = AB(8 * (mr / p.TM + 1));
         p.stok = AB(4 * mr); p.sw = F32(mr); p.pos = AB(4 * MT * TOPK); p.XS = F16(mr * N); p.HS = F16(mr * NFF);
         p.YE = F32(mr * N); p.yr = F32(MT * N); p.gsh = F32(MT * NFF); p.ush = F32(MT * NFF); p.hh = F16(MT * NFF);
         p.ys = F32(MT * N); p.sgv = F32(MT);
-        if (had_on_) p.mixr = F32(MT * N);
-        p.WD = F16((size_t) (LR + HC) * HC * N); p.WU = F16((size_t) HC * N * LR);
-        if (p.gdn_fused) p.Wcat = F16((size_t) G_GDNF * N);
-        else { p.Wqkv = F16((size_t) G_CONV * N); p.Wz = F16((size_t) G_ZV * N); p.Wal = F16((size_t) G_HV * N); p.Wbe = F16((size_t) G_HV * N); }
-        p.Wout = F16((size_t) N * G_QOUT);
-        p.Wq = F16((size_t) G_QFULL * N); p.Wk = F16((size_t) G_KV * N); p.Wv = F16((size_t) G_KV * N); p.Wiq = F16((size_t) G_IQR * N);
-        p.Wik = F16((size_t) G_ID * N); p.Wr = F16((size_t) nexp_ * N); p.Wsg = F16((size_t) N); p.Wshg = F16((size_t) NFF * N);
-        p.Wshu = F16((size_t) NFF * N); p.Wshd = F16((size_t) N * NFF);
+        if (cur > ph_end) ph_end = cur;
+        // Phase D: PLE layer-0 epilogue scratch (runs after layer 0 MoE finishes, before layer 1 starts)
         if (ple_on_) {
-            p.emb = F32(MT * N); p.embh = F16(MT * N); p.pkey = F32(MT * G_HCD); p.pval = F32(MT * N); p.keyn = F32(MT * G_HCD);
-            p.qn = F32(MT * G_HCD); p.gated = F32(MT * G_HCD); p.normW = F32(MT * G_HCD);
-            p.Wpk = F16((size_t) G_HCD * N); p.Wpv = F16((size_t) N * N);
+            cur = ph_base;
+            p.keyn = F32(MT * G_HCD); p.qn = F32(MT * G_HCD); p.gated = F32(MT * G_HCD);
+            if (cur > ph_end) ph_end = cur;
         }
+        cur = ph_end;
     };
     make();
     measure = false;
     if (stream_) {
         region = st_->region(need);
         if (region == nullptr) { err = "metal prompt: no arena region for the prompt buffers"; return false; }
+        p.slab = cx_->wrap(region, (size_t) need);
     }
     make();
     pg_ = pg.release();
+    static const bool pg_v6_log = !(std::getenv("STRATA_METAL_PG_V6") && std::string(std::getenv("STRATA_METAL_PG_V6")) == "0");
+    const char* exp_mode = p.gu_v3 ? "v3" : (pg_v6_log && (N % 64 == 0) && (NFF % 64 == 0) ? "v6-m3" : "v2");
     std::fprintf(stderr, "strata metal: prompts on the matrix units in chunks of %d (experts %s, QSA %s, matmul2d layout %s; "
-                         "%.2f GB of buffers%s)\n", C, p.gu_v3 ? "v3" : "v2", p.flash ? "flash" : "v1", p.k4 ? "K4" : "other",
+                         "%.2f GB of buffers%s)\n", C, exp_mode, p.flash ? "flash" : "v1", p.k4 ? "K4" : "other",
                  need / 1e9, stream_ ? ", in the expert arena while a prompt runs" : "");
     (void) err;
     return true;
@@ -5474,6 +6316,15 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     const int T = Tn;
     // ---- the embeddings into every stream, the PLE rows
     {
+#if defined(STRATA_Q4_LITE)
+        mrope_sync(pos0, T);
+        for (int t = 0; t < T; ++t) {
+            float* r = p.R.as<float>() + (size_t) t * HC * N;
+            if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
+            else dequant_embd_row(tokens[t], r);
+            for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+        }
+#else
         const gguf::Tensor& te = TN("token_embd.weight");
         const size_t rb = ref::row_bytes(te.type, N);
         mrope_sync(pos0, T);
@@ -5483,6 +6334,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
             for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
         }
+#endif
     }
     strata::core::SessionState& ss = *ss_;
     if (ple_on_) {
@@ -5526,53 +6378,151 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         if (hc_q8_ && q8off_.count(t.name)) dqb(Q8_, q8off_.at(t.name), ref::Q8_0, n_in, n_out, out, out_off, perm);
         else dqb(W_, t.offset, t.type, n_in, n_out, out, out_off, perm);
     };
+    static const bool qmm_on = !(std::getenv("STRATA_METAL_PG_QMM") && std::string(std::getenv("STRATA_METAL_PG_QMM")) == "0");
+    auto qmm_ok = [&](const gguf::Tensor& t, int M, int Nn, int K) -> bool {
+        if (!qmm_on || p.k4 || M < 64 || (M & 63) != 0 || (K & 31) != 0) return false;
+        const int ty = (hc_q8_ && q8off_.count(t.name)) ? ref::Q8_0 : t.type;
+        if (ty == ref::Q8_0 || ty == ref::BF16) return (Nn >= 64 && (Nn & 63) == 0) || Nn == 32;
+        return false;
+    };
+    auto qmm_dispatch = [&](const mtl::Buffer& A, const gguf::Tensor& t, const mtl::Buffer& Y, int M, int Nn, int K,
+                            int ldc = 0, int col_off = 0) {
+        const bool is_hc_q8 = hc_q8_ && q8off_.count(t.name);
+        const int ty = is_hc_q8 ? ref::Q8_0 : t.type;
+        const mtl::Buffer& wb = is_hc_q8 ? Q8_ : W_;
+        const size_t woff = is_hc_q8 ? q8off_.at(t.name) : (size_t) t.offset;
+        const int tn = (Nn == 32) ? 32 : 64;
+        const int sg = (tn == 32) ? 2 : 4;
+        const std::string fn = (tn == 64)
+                                   ? ("qmm_f16_" + std::to_string(ty) + "_64_64_4_k32")
+                                   : ("qmm_f16_" + std::to_string(ty) + "_64_" + std::to_string(tn) + "_" + std::to_string(sg));
+        PgQmm qa{M, Nn, K, ldc > 0 ? ldc : Nn, (uint32_t) ref::row_bytes(ty, K), col_off};
+        D(PP(p.lib, fn), {mtl::Arg::B(A), mtl::Arg::B(wb, woff), mtl::Arg::B(Y), mtl::Arg::V(qa)},
+          (uint32_t) (Nn / tn), (uint32_t) (M / 64), (uint32_t) (sg * 32));
+    };
+    auto dense_proj = [&](const mtl::Buffer& A, const gguf::Tensor& t, const mtl::Buffer& Wtmp, const mtl::Buffer& Y, int M, int Nn, int K) {
+        if (qmm_ok(t, M, Nn, K)) { qmm_dispatch(A, t, Y, M, Nn, K); return; }
+        dq(t, Wtmp);
+        gemm(A, Wtmp, Y, M, Nn, K);
+    };
     auto act16 = [&](const mtl::Buffer& x, const mtl::Buffer& xh, size_t n) {
         const uint32_t nn = (uint32_t) n;
-        D(PP(p.lib, "act_f16"), {mtl::Arg::B(x), mtl::Arg::B(xh), mtl::Arg::V(nn)}, (nn + 255) / 256, 1, 256);
+        const uint32_t nitems = (nn >> 2) + (nn & 3u);
+        D(PP(p.lib, "act_f16"), {mtl::Arg::B(x), mtl::Arg::B(xh), mtl::Arg::V(nn)}, (nitems + 255) / 256, 1, 256);
     };
     int ci = 0;
     auto hc_read = [&](const std::string& pre, bool apply) {
         const gguf::Tensor &tn = TN(pre + "_norm.weight"), &tdn = TN(pre + "_down.weight"), &tin = TN(pre + "_inject.weight"),
                            &tup = TN(pre + "_up.weight");
-        dq(tdn, p.WD);
-        dq(tin, p.WD, (size_t) 2 * LR * HC * N);
-        dq(tup, p.WU, 0, HC);
+        const bool tdn_q8 = (hc_q8_ && q8off_.count(tdn.name)) || tdn.type == ref::Q8_0;
+        const bool tin_q8 = (hc_q8_ && q8off_.count(tin.name)) || tin.type == ref::Q8_0;
+        const bool tup_q8 = (hc_q8_ && q8off_.count(tup.name)) || tup.type == ref::Q8_0;
+        const bool hc_qmm = qmm_on && !p.k4 && tdn_q8 && T >= 64 && (T & 63) == 0 && (LR & 63) == 0 && HC > 0 && HC < 8 && ((HC * N) & 31) == 0;
+        const bool hc_dn_k32 = hc_qmm && tin_q8;
+        const bool hc_up_qmm = qmm_on && !p.k4 && tup_q8 && T >= 64 && (T & 63) == 0 && (LR & 31) == 0 && ((HC * N) & 63) == 0;
+        if (hc_dn_k32) {
+            // Both down and inject read Q8_0 directly: zero dq_f16_8 calls.
+        } else if (hc_qmm) {
+            dq(tin, p.WD);
+        } else {
+            dq(tdn, p.WD);
+            dq(tin, p.WD, (size_t) 2 * LR * HC * N);
+        }
+        if (!hc_up_qmm) dq(tup, p.WU, 0, HC);
         GrArgs a{N, HC, LR, (uint32_t) T, apply ? 1u : 0u, eps_};
         PgEpi ea{(uint32_t) T, N, HC, LR};
         D(PP(p.lib, "gr_norm_h"), {mtl::Arg::B(p.R), mtl::Arg::B(p.bo), mtl::Arg::B(p.inj[ci]), mtl::Arg::B(W_, tn.offset),
                                    mtl::Arg::B(p.xnh), mtl::Arg::V(a)}, HC, T, 256);
-        gemm(p.xnh, p.WD, p.V, T, LR + HC, HC * N);
-        D(PP(p.lib, "gr_epi_down"), {mtl::Arg::B(p.V), mtl::Arg::B(p.loh), mtl::Arg::B(p.inj[1 - ci]), mtl::Arg::V(ea)},
-          (T * (LR + HC) + 255) / 256, 1, 256);
-        PgGemm g{T, HC * N, LR, 0};
-        D(PP(p.lib, "gemm_hc_up_64_64_4"), {mtl::Arg::B(p.loh), mtl::Arg::B(p.WU), mtl::Arg::B(p.xnh), mtl::Arg::B(p.mixed),
-                                            mtl::Arg::B(p.mixh), mtl::Arg::V(g), mtl::Arg::V(ea)}, HC * N / 64, (T + 63) / 64, 128);
+        if (hc_dn_k32) {
+            const bool is_dn_q8 = hc_q8_ && q8off_.count(tdn.name);
+            const bool is_in_q8 = hc_q8_ && q8off_.count(tin.name);
+            const mtl::Buffer& wdn_b = is_dn_q8 ? Q8_ : W_;
+            const size_t wdn_off = is_dn_q8 ? q8off_.at(tdn.name) : (size_t) tdn.offset;
+            const mtl::Buffer& win_b = is_in_q8 ? Q8_ : W_;
+            const size_t win_off = is_in_q8 ? q8off_.at(tin.name) : (size_t) tin.offset;
+            PgQmm qa{T, LR, HC * N, LR + HC, (uint32_t) ref::row_bytes(ref::Q8_0, HC * N), 0};
+            D(PP(p.lib, "qmm_hc_down_epi_q8_k32_64_64_4"),
+              {mtl::Arg::B(p.xnh), mtl::Arg::B(wdn_b, wdn_off), mtl::Arg::B(win_b, win_off), mtl::Arg::B(p.loh),
+               mtl::Arg::B(p.inj[1 - ci]), mtl::Arg::V(qa)},
+              (uint32_t) (LR / 64 + 1), (uint32_t) (T / 64), 128u);
+        } else if (hc_qmm) {
+            const bool is_hc_q8 = hc_q8_ && q8off_.count(tdn.name);
+            const mtl::Buffer& wb = is_hc_q8 ? Q8_ : W_;
+            const size_t woff = is_hc_q8 ? q8off_.at(tdn.name) : (size_t) tdn.offset;
+            PgQmm qa{T, LR, HC * N, LR + HC, (uint32_t) ref::row_bytes(ref::Q8_0, HC * N), 0};
+            D(PP(p.lib, "qmm_hc_down_q8_64_64_4"),
+              {mtl::Arg::B(p.xnh), mtl::Arg::B(wb, woff), mtl::Arg::B(p.WD), mtl::Arg::B(p.V), mtl::Arg::V(qa)},
+              (uint32_t) (LR / 64 + 1), (uint32_t) (T / 64), 128u);
+        } else {
+            gemm(p.xnh, p.WD, p.V, T, LR + HC, HC * N);
+        }
+        if (!hc_dn_k32)
+            D(PP(p.lib, "gr_epi_down"), {mtl::Arg::B(p.V), mtl::Arg::B(p.loh), mtl::Arg::B(p.inj[1 - ci]), mtl::Arg::V(ea)},
+              (T * (LR + HC) + 255) / 256, 1, 256);
+        if (hc_up_qmm) {
+            const bool is_up_q8 = hc_q8_ && q8off_.count(tup.name);
+            const mtl::Buffer& wb = is_up_q8 ? Q8_ : W_;
+            const size_t woff = is_up_q8 ? q8off_.at(tup.name) : (size_t) tup.offset;
+            PgQmm qa{T, HC * N, LR, HC * N, (uint32_t) ref::row_bytes(ref::Q8_0, LR), 0};
+            D(PP(p.lib, "qmm_hc_up_q8_64_64_4"),
+              {mtl::Arg::B(p.loh), mtl::Arg::B(wb, woff), mtl::Arg::B(p.xnh), mtl::Arg::B(p.mixed),
+               mtl::Arg::B(p.mixh), mtl::Arg::V(qa), mtl::Arg::V(ea)}, HC * N / 64, (uint32_t) (T / 64), 128u);
+        } else {
+            PgGemm g{T, HC * N, LR, 0};
+            D(PP(p.lib, "gemm_hc_up_64_64_4"), {mtl::Arg::B(p.loh), mtl::Arg::B(p.WU), mtl::Arg::B(p.xnh), mtl::Arg::B(p.mixed),
+                                                mtl::Arg::B(p.mixh), mtl::Arg::V(g), mtl::Arg::V(ea)}, HC * N / 64, (T + 63) / 64, 128);
+        }
         ci = 1 - ci;
     };
     // the PLE projections (the window's gemv pair as GEMMs)
     if (ple_on_) {
         act16(p.emb, p.embh, (size_t) T * N);
-        dq(TN("blk.1.ple_key.weight"), p.Wpk);
-        dq(TN("blk.1.ple_value.weight"), p.Wpv);
-        gemm(p.embh, p.Wpk, p.pkey, T, G_HCD, N);
-        gemm(p.embh, p.Wpv, p.pval, T, N, N);
+        dense_proj(p.embh, TN("blk.1.ple_key.weight"), p.Wpk, p.pkey, T, G_HCD, N);
+        dense_proj(p.embh, TN("blk.1.ple_value.weight"), p.Wpv, p.pval, T, N, N);
     }
     const int MB = (int) max_cells_ / 4 + 2;
     (void) MB;
+#if defined(STRATA_Q4_LITE)
+    if (strata::kernels::cvec().loaded() && !cvec_sync(err)) return false;
+    bool p_r_live = false;
+#endif
     for (int l = 0; l < G_NL; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
+#if defined(STRATA_Q4_LITE)
+        hc_read(b + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !p_r_live);
+        p_r_live = false;
+#else
         hc_read(b + "hc_attn", l > 0 && !(l == 1 && ple_on_));
+#endif
         if (taps_on_ && tap_block_input_ && tap_slot_[l] >= 0) tap_block_dispatch(ds, l, p.mixed, N, tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2 block-input
         if (l % 4 != 3) {
             const int gi = l - l / 4;
-            dq(TN(b + "ssm_out.weight"), p.Wout);
+            const gguf::Tensor &tqkv = TN(b + "attn_qkv.weight"), &tgate = TN(b + "attn_gate.weight"),
+                               &tal = TN(b + "ssm_alpha.weight"), &tbe = TN(b + "ssm_beta.weight"),
+                               &tout = TN(b + "ssm_out.weight");
             PgGdnP ga{(uint32_t) T, G_HK, G_HV, G_CONV, eps_, 0};
             if (p.gdn_fused) {
-                dq(TN(b + "attn_qkv.weight"), p.Wcat, 0);
-                dq(TN(b + "attn_gate.weight"), p.Wcat, (size_t) 2 * G_CONV * N);
-                dq(TN(b + "ssm_alpha.weight"), p.Wcat, (size_t) 2 * (G_CONV + G_ZV) * N);
-                dq(TN(b + "ssm_beta.weight"), p.Wcat, (size_t) 2 * (G_CONV + G_ZV + G_HV) * N);
-                gemm(p.mixh, p.Wcat, p.yf, T, G_GDNF, N);
+                if (qmm_ok(tqkv, T, G_CONV, N) && qmm_ok(tgate, T, G_ZV, N) &&
+                    qmm_ok(tal, T, G_HV, N) && qmm_ok(tbe, T, G_HV, N)) {
+                    qmm_dispatch(p.mixh, tqkv, p.yf, T, G_CONV, N, G_GDNF, 0);
+                    qmm_dispatch(p.mixh, tgate, p.yf, T, G_ZV, N, G_GDNF, G_CONV);
+                    if (G_HV == 32 && tal.type == ref::BF16 && tbe.type == ref::BF16) {
+                        PgQmm qa{T, 64, N, G_GDNF, (uint32_t) ref::row_bytes(ref::BF16, N), G_CONV + G_ZV};
+                        D(PP(p.lib, "qmm_f16_30_pair_64_64_4_k32"),
+                          {mtl::Arg::B(p.mixh), mtl::Arg::B(W_, tal.offset), mtl::Arg::B(W_, tbe.offset),
+                           mtl::Arg::B(p.yf), mtl::Arg::V(qa)},
+                          1u, (uint32_t) (T / 64), 128u);
+                    } else {
+                        qmm_dispatch(p.mixh, tal, p.yf, T, G_HV, N, G_GDNF, G_CONV + G_ZV);
+                        qmm_dispatch(p.mixh, tbe, p.yf, T, G_HV, N, G_GDNF, G_CONV + G_ZV + G_HV);
+                    }
+                } else {
+                    dq(tqkv, p.Wcat, 0);
+                    dq(tgate, p.Wcat, (size_t) 2 * G_CONV * N);
+                    dq(tal, p.Wcat, (size_t) 2 * (G_CONV + G_ZV) * N);
+                    dq(tbe, p.Wcat, (size_t) 2 * (G_CONV + G_ZV + G_HV) * N);
+                    gemm(p.mixh, p.Wcat, p.yf, T, G_GDNF, N);
+                }
                 D(PP(p.lgdn, "gdn_pre", mtl::Constants().i(7, G_GDNF), "gdn_pre_f"),
                   {mtl::Arg::B(p.yf), mtl::Arg::B(ghist_[hp_][(size_t) gi]), mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
                    mtl::Arg::B(p.yf, (size_t) 4 * (G_CONV + G_ZV)), mtl::Arg::B(p.yf, (size_t) 4 * (G_CONV + G_ZV + G_HV)),
@@ -5580,14 +6530,10 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                    mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb), mtl::Arg::B(p.gkq),
                    mtl::Arg::B(ghist_[1 - hp_][(size_t) gi]), mtl::Arg::V(ga)}, G_HK + G_HV / 2, T, 256);
             } else {
-                dq(TN(b + "attn_qkv.weight"), p.Wqkv);
-                dq(TN(b + "attn_gate.weight"), p.Wz);
-                dq(TN(b + "ssm_alpha.weight"), p.Wal);
-                dq(TN(b + "ssm_beta.weight"), p.Wbe);
-                gemm(p.mixh, p.Wqkv, p.qkv, T, G_CONV, N);
-                gemm(p.mixh, p.Wz, p.z, T, G_ZV, N);
-                gemm(p.mixh, p.Wal, p.al, T, G_HV, N);
-                gemm(p.mixh, p.Wbe, p.be, T, G_HV, N);
+                dense_proj(p.mixh, tqkv, p.Wqkv, p.qkv, T, G_CONV, N);
+                dense_proj(p.mixh, tgate, p.Wz, p.z, T, G_ZV, N);
+                dense_proj(p.mixh, tal, p.Wal, p.al, T, G_HV, N);
+                dense_proj(p.mixh, tbe, p.Wbe, p.be, T, G_HV, N);
                 D(PP(p.lgdn, "gdn_pre"),
                   {mtl::Arg::B(p.qkv), mtl::Arg::B(ghist_[hp_][(size_t) gi]), mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
                    mtl::Arg::B(p.al), mtl::Arg::B(p.be), mtl::Arg::B(W_, TN(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, TN(b + "ssm_a").offset),
@@ -5604,20 +6550,14 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             else
                 D(PP(p.lgdn, "gdn_post"), {mtl::Arg::B(p.go), mtl::Arg::B(p.z), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
                                            mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);
-            gemm(p.ygh, p.Wout, p.bo, T, N, G_ZV);
+            dense_proj(p.ygh, tout, p.Wout, p.bo, T, N, G_ZV);
         } else {
             const int qi = l / 4;
-            dq(TN(b + "attn_q.weight"), p.Wq);
-            dq(TN(b + "attn_k.weight"), p.Wk);
-            dq(TN(b + "attn_v.weight"), p.Wv);
-            dq(TN(b + "indexer.q_proj.weight"), p.Wiq);
-            dq(TN(b + "indexer.k_proj.weight"), p.Wik);
-            dq(TN(b + "attn_output.weight"), p.Wout);
-            gemm(p.mixh, p.Wq, p.qfull, T, G_QFULL, N);
-            gemm(p.mixh, p.Wk, p.kcur, T, 512, N);
-            gemm(p.mixh, p.Wv, p.vcur, T, 512, N);
-            gemm(p.mixh, p.Wiq, p.iqr, T, 512, N);
-            gemm(p.mixh, p.Wik, p.ikr, T, 128, N);
+            dense_proj(p.mixh, TN(b + "attn_q.weight"), p.Wq, p.qfull, T, G_QFULL, N);
+            dense_proj(p.mixh, TN(b + "attn_k.weight"), p.Wk, p.kcur, T, 512, N);
+            dense_proj(p.mixh, TN(b + "attn_v.weight"), p.Wv, p.vcur, T, 512, N);
+            dense_proj(p.mixh, TN(b + "indexer.q_proj.weight"), p.Wiq, p.iqr, T, 512, N);
+            dense_proj(p.mixh, TN(b + "indexer.k_proj.weight"), p.Wik, p.ikr, T, 128, N);
             QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) T, eps_};
             D(PP(p.lqsa, "qsa_prep", qsa_c(), qsa_k()),
               {mtl::Arg::B(p.qfull), mtl::Arg::B(p.kcur), mtl::Arg::B(p.vcur), mtl::Arg::B(p.iqr), mtl::Arg::B(p.ikr),
@@ -5626,11 +6566,15 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                mtl::Arg::B(cs_), mtl::Arg::B(p.qcur), mtl::Arg::B(p.qidx), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]),
                mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(tail_[(size_t) qi]),
                mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)}, G_QPREP, T, 256);
-            if (pos0 + T > G_BUD)
-                D(PP(p.lqsa, "qsa_score_mm"), {mtl::Arg::B(p.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
-                                               mtl::Arg::B(p.scores), mtl::Arg::V(a)},
-                  (uint32_t) (((pos0 + T) / 4 + 1 + 63) / 64), (T + 15) / 16, 128);
-            D(PP(p.lqsa, "qsa_topk"), {mtl::Arg::B(p.scores), mtl::Arg::B(p.qids), mtl::Arg::V(a)}, T, 1, 1024);
+            for (int t0 = 0; t0 < T; t0 += p.QS) {
+                const int ns = std::min(p.QS, T - t0);
+                QsaArgs as{(uint32_t) (pos0 + t0), 0, (uint32_t) max_cells_, (uint32_t) ns, eps_};
+                if (pos0 + t0 + ns > G_BUD)
+                    D(PP(p.lqsa, "qsa_score_mm"), {mtl::Arg::B(p.qidx, (size_t) t0 * G_IH * G_ID * 4), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
+                                                   mtl::Arg::B(p.scores), mtl::Arg::V(as)},
+                      (uint32_t) (((pos0 + t0 + ns) / 4 + 1 + 63) / 64), (ns + 15) / 16, 128);
+                D(PP(p.lqsa, "qsa_topk"), {mtl::Arg::B(p.scores), mtl::Arg::B(p.qids, (size_t) t0 * G_BUD * 4), mtl::Arg::V(as)}, ns, 1, 1024);
+            }
             if (p.flash) {
                 const uint32_t nq = (uint32_t) T * G_QOUT;
                 D(PP(p.lqsa, "qsa_q_f16"), {mtl::Arg::B(p.qcur), mtl::Arg::B(p.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
@@ -5643,16 +6587,18 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                 for (int t0 = 0; t0 < T; t0 += p.QS) {
                     const int ns = std::min(p.QS, T - t0);
                     QsaArgs as{(uint32_t) (pos0 + t0), 0, (uint32_t) max_cells_, (uint32_t) ns, eps_};
+                    const uint32_t max_w = std::min<uint32_t>((uint32_t) (pos0 + t0 + ns), (uint32_t) G_BUD);
+                    const uint32_t nch = std::max<uint32_t>(1u, (max_w + geo::QCH - 1) / geo::QCH);
                     D(PP(p.lqsa, "qsa_attn"), {mtl::Arg::B(p.qcur, (size_t) t0 * G_QOUT * 4), mtl::Arg::B(kq_[(size_t) qi]),
                                                mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]),
                                                mtl::Arg::B(p.qids, (size_t) t0 * G_BUD * 4), mtl::Arg::B(p.part), mtl::Arg::V(as)},
-                      G_QCHUNKS, G_QKV, 256, (uint32_t) ns);
+                      nch, G_QKV, 256, (uint32_t) ns);
                     D(PP(p.lqsa, "qsa_merge"), {mtl::Arg::B(p.part), mtl::Arg::B(p.qfull, (size_t) t0 * G_QFULL * 4),
                                                 mtl::Arg::B(p.XQ, (size_t) t0 * G_QOUT * 4), mtl::Arg::V(as)}, G_QH, ns, 256);
                 }
                 act16(p.XQ, p.xqh, (size_t) T * G_QOUT);
             }
-            gemm(p.xqh, p.Wout, p.bo, T, N, G_QOUT);
+            dense_proj(p.xqh, TN(b + "attn_output.weight"), p.Wout, p.bo, T, N, G_QOUT);
         }
         if (l == 0 && ple_on_) {
             // layer 0's attention write applied to R happens in the FFN read below; the PLE block comes after the FFN
@@ -5663,26 +6609,28 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                            &tg_ = TN(b + "ffn_gate_shexp.weight"), &tu_ = TN(b + "ffn_up_shexp.weight"),
                            &td_ = TN(b + "ffn_down_shexp.weight"), &eg = TN(b + "ffn_gate_exps.weight"),
                            &ed = TN(b + "ffn_down_exps.weight");
-        dq(tr, p.Wr);
-        dq(tsg, p.Wsg);
-        dq(tg_, p.Wshg);
-        dq(tu_, p.Wshu);
-        dq(td_, p.Wshd);
-        gemm(p.mixh, p.Wr, p.logits, T, nexp_, N);
+        const bool sh_gate_direct = tsg.type == ref::BF16 && (N & 3) == 0;
+        if (!sh_gate_direct) dq(tsg, p.Wsg);
+        dense_proj(p.mixh, tr, p.Wr, p.logits, T, nexp_, N);
         const uint32_t nt = (uint32_t) T;
         D(PP(p.lib, "route_topk"), {mtl::Arg::B(p.logits), mtl::Arg::B(p.ids), mtl::Arg::B(p.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (T + 7) / 8, 1, 256);
         const int nent = T * TOPK, nblk = (nent + 1023) / 1024;
         // this layer's tiles and the grid x each one is dispatched over, computed together (src/moe_tiles.h): the
-        // tile is the layer's own quant type's, so a K-quant layer's gate/up grid is 640 / 16 and not 640 / 64
-        const MoeTile gu_t = p.gu_v3 ? MoeTile{"_16_32_32_4", GU3_TN} : gu2_tile(eg.type);
-        const MoeTile dn_t = p.dn_v3 ? MoeTile{"_16_64_32_2", DN3_TN} : dn2_tile(ed.type);
-        PgPlan pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) p.TM, (uint32_t) nblk,
+        // tile is the layer's own quant type's, so a K-quant layer's gate/up grid is 640 / 16 and not 640 / 64.
+        // On M1-M4 (!gu_v3 && !dn_v3), use ragged-tile weight-reuse v6 (mm_scan6 + mm_gu6_m3 / mm_down6_m3) when
+        // both gate/up and down formats are supported.
+        static const bool pg_v6_on = !(std::getenv("STRATA_METAL_PG_V6") && std::string(std::getenv("STRATA_METAL_PG_V6")) == "0");
+        const bool use_v6 = pg_v6_on && !p.gu_v3 && !p.dn_v3 && (N % 64 == 0) && (NFF % 64 == 0) &&
+                            gu6_m3_ok(eg.type) && dn6_m3_ok(ed.type);
+        const MoeTile gu_t = p.gu_v3 ? MoeTile{"_16_32_32_4", GU3_TN} : (use_v6 ? MoeTile{"_4_32_64_4", 32} : gu2_tile(eg.type));
+        const MoeTile dn_t = p.dn_v3 ? MoeTile{"_16_64_32_2", DN3_TN} : (use_v6 ? MoeTile{"_4_64_64_4", 64} : dn2_tile(ed.type));
+        PgPlan pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (use_v6 ? 4 : p.TM), (uint32_t) nblk,
                   (uint32_t) moe_grid_x(NFF, gu_t.tn, p.gu_v3 ? GU3_SG : 1),
                   (uint32_t) moe_grid_x(N, dn_t.tn, p.dn_v3 ? DN3_SG : 1)};
         const uint32_t nclr = (uint32_t) p.maxrows;
         D(PP(p.lib, "mm_clear"), {mtl::Arg::B(p.stok), mtl::Arg::V(nclr)}, (p.maxrows + 255) / 256, 1, 256);
         D(PP(p.lib, "mm_hist"), {mtl::Arg::B(p.ids), mtl::Arg::B(p.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024);
-        D(PP(p.lib, "mm_scan"), {mtl::Arg::B(p.bcnt), mtl::Arg::B(p.boff), mtl::Arg::B(p.eoff), mtl::Arg::B(p.tiles),
+        D(PP(p.lib, use_v6 ? "mm_scan6" : "mm_scan"), {mtl::Arg::B(p.bcnt), mtl::Arg::B(p.boff), mtl::Arg::B(p.eoff), mtl::Arg::B(p.tiles),
                                  mtl::Arg::B(p.meta), mtl::Arg::V(pa)}, 1, 1, nexp_);
         D(PP(p.lib, "mm_place"), {mtl::Arg::B(p.ids), mtl::Arg::B(p.wts), mtl::Arg::B(p.boff), mtl::Arg::B(p.eoff),
                                   mtl::Arg::B(p.stok), mtl::Arg::B(p.sw), mtl::Arg::B(p.pos), mtl::Arg::V(pa)}, nblk, 1, 1024);
@@ -5713,11 +6661,11 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         const std::string ak = stream_ ? "#arena" : "";
         mtl::Dispatch gu;
         {
-            const std::string fn = "mm_gu" + std::string(p.gu_v3 ? "3_" : "2_") + std::to_string(eg.type) + gu_t.name;
+            const std::string fn = (use_v6 ? "mm_gu6_m3_" : (p.gu_v3 ? "mm_gu3_" : "mm_gu2_")) + std::to_string(eg.type) + gu_t.name;
             mtl::Constants c = p.gu_v3 ? mtl::Constants().b(7, p.k4) : mtl::Constants().i(5, 0);
             if (stream_) c.b(20, true);
             gu.p = PP(p.lib, fn, c, fn + ak);
-            gu.tg[0] = p.gu_v3 ? 32 * GU3_SG : 64;
+            gu.tg[0] = use_v6 ? 128 : (p.gu_v3 ? 32 * GU3_SG : 64);
         }
         gu.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(p.XS), mtl::Arg::B(p.HS), mtl::Arg::B(p.tiles), mtl::Arg::V(ma)};
         arena_args(gu);
@@ -5728,30 +6676,51 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         if (hd) had_rows_ind(ds, p.lib, "pg:", p.HS, p.meta);
         mtl::Dispatch dn;
         {
-            const std::string fn = "mm_down" + std::string(p.dn_v3 ? "3_" : "2_") + std::to_string(ed.type) + dn_t.name;
+            const std::string fn = (use_v6 ? "mm_down6_m3_" : (p.dn_v3 ? "mm_down3_" : "mm_down2_")) + std::to_string(ed.type) + dn_t.name;
             mtl::Constants c = p.dn_v3 ? mtl::Constants().b(7, p.k4) : mtl::Constants();
             if (stream_) c.b(20, true);
             dn.p = PP(p.lib, fn, c, fn + ak);
-            dn.tg[0] = p.dn_v3 ? 32 * DN3_SG : 64;
+            dn.tg[0] = use_v6 ? 128 : (p.dn_v3 ? 32 * DN3_SG : 64);
         }
         dn.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(p.HS), mtl::Arg::B(p.YE), mtl::Arg::B(p.tiles), mtl::Arg::V(ma)};
         arena_args(dn);
         dn.indirect = &p.meta;
         dn.ind_off = 5 * 4;
         push(ds, dn);
-        const uint32_t ca[4] = {(uint32_t) T, N, TOPK, 0};
-        D(PP(p.lib, "mm_combine"), {mtl::Arg::B(p.YE), mtl::Arg::B(p.pos), mtl::Arg::B(p.sw), mtl::Arg::B(p.yr), mtl::Arg::V(ca)},
-          (T * N + 255) / 256, 1, 256);
-        gemm(p.mixh, p.Wshg, p.gsh, T, NFF, N);
-        gemm(p.mixh, p.Wshu, p.ush, T, NFF, N);
+        dense_proj(p.mixh, tg_, p.Wshg, p.gsh, T, NFF, N);
+        dense_proj(p.mixh, tu_, p.Wshu, p.ush, T, NFF, N);
         const uint32_t nh = (uint32_t) T * NFF;
-        D(PP(p.lib, "swiglu_h"), {mtl::Arg::B(p.gsh), mtl::Arg::B(p.ush), mtl::Arg::B(p.hh), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 256);
-        gemm(p.hh, p.Wshd, p.ys, T, N, NFF);
-        gemm(p.mixh, p.Wsg, p.sgv, T, 1, N);
-        const uint32_t oa[2] = {(uint32_t) T, N};
-        D(PP(p.lib, "moe_out"), {mtl::Arg::B(p.yr), mtl::Arg::B(p.ys), mtl::Arg::B(p.sgv), mtl::Arg::B(p.bo), mtl::Arg::V(oa)},
-          (T * N + 255) / 256, 1, 256);
+        const uint32_t nh_items = (nh >> 2) + (nh & 3u);
+        D(PP(p.lib, "swiglu_h"), {mtl::Arg::B(p.gsh), mtl::Arg::B(p.ush), mtl::Arg::B(p.hh), mtl::Arg::V(nh)}, (nh_items + 255) / 256, 1, 256);
+        dense_proj(p.hh, td_, p.Wshd, p.ys, T, N, NFF);
+        if (sh_gate_direct) {
+            const uint32_t sga[2] = {(uint32_t) T, N};
+            D(PP(p.lib, "sh_gate_bf16"), {mtl::Arg::B(p.mixh), mtl::Arg::B(W_, tsg.offset), mtl::Arg::B(p.sgv), mtl::Arg::V(sga)},
+              (uint32_t) ((T + 3) / 4), 1, 128);
+        } else {
+            gemm(p.mixh, p.Wsg, p.sgv, T, 1, N);
+        }
+        if ((N & 3) == 0 && TOPK <= 16) {
+            const uint32_t ca[4] = {(uint32_t) T, N, TOPK, 0};
+            D(PP(p.lib, "mm_combine_moe_out"),
+              {mtl::Arg::B(p.YE), mtl::Arg::B(p.pos), mtl::Arg::B(p.sw), mtl::Arg::B(p.ys), mtl::Arg::B(p.sgv),
+               mtl::Arg::B(p.bo), mtl::Arg::V(ca)},
+              (uint32_t) (((N >> 2) + 255) / 256), (uint32_t) T, 256);
+        } else {
+            const uint32_t ca[4] = {(uint32_t) T, N, TOPK, 0};
+            D(PP(p.lib, "mm_combine"), {mtl::Arg::B(p.YE), mtl::Arg::B(p.pos), mtl::Arg::B(p.sw), mtl::Arg::B(p.yr), mtl::Arg::V(ca)},
+              (T * N + 255) / 256, 1, 256);
+            const uint32_t oa[2] = {(uint32_t) T, N};
+            D(PP(p.lib, "moe_out"), {mtl::Arg::B(p.yr), mtl::Arg::B(p.ys), mtl::Arg::B(p.sgv), mtl::Arg::B(p.bo), mtl::Arg::V(oa)},
+              (T * N + 255) / 256, 1, 256);
+        }
         if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
+#if defined(STRATA_Q4_LITE)
+        if (strata::kernels::cvec().covers(l)) {
+            cvec_dispatch(ds, lib_, "", l, p.R, p.bo, p.inj[ci], T, true);
+            p_r_live = true;
+        }
+#endif
         if (l == 0 && ple_on_) {
             // layer 0's FFN write applied to R, then the PLE block (as the window, for T rows)
             const gguf::Tensor& tn = TN("blk.1.hc_attn_norm.weight");
@@ -5776,7 +6745,11 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     // the last layer's write applied to R (the draft layer's K/V read the final residual rows)
     {
         const gguf::Tensor& tn = TN("output_hc_norm.weight");
+#if defined(STRATA_Q4_LITE)
+        GrArgs a{N, HC, LR, (uint32_t) T, p_r_live ? 0u : 1u, eps_};
+#else
         GrArgs a{N, HC, LR, (uint32_t) T, 1u, eps_};
+#endif
         D(P(lib_, "gr_norm", {}, "gr_norm"), {mtl::Arg::B(p.R), mtl::Arg::B(p.bo), mtl::Arg::B(p.inj[ci]), mtl::Arg::B(W_, tn.offset),
                                               mtl::Arg::B(p.YE), mtl::Arg::V(a)}, HC, T, 256);
     }
@@ -5843,6 +6816,13 @@ void Window::set_sampling(const strata::kernels::SamplerParams* sp, const int32_
 }
 
 bool Window::sample_rows(int Tn, int32_t* out, std::string& err) {
+#if defined(STRATA_Q4_LITE)
+    if (samp_done_in_cb_) {
+        samp_done_in_cb_ = false;
+        for (int t = 0; t < Tn; ++t) out[t] = tokout_.as<int32_t>()[t];
+        return true;
+    }
+#endif
     if (!samp_on_ || Tn < 1 || Tn > MAXT) return true;
     if (!sample_run(0, Tn, samp_, samp_hist_, samp_hist_len_, err)) return false;
     for (int t = 0; t < Tn; ++t) out[t] = tokout_.as<int32_t>()[t];
@@ -5881,6 +6861,60 @@ bool Window::sample_slot_row(int row, const strata::kernels::SamplerParams& sp, 
     return true;
 }
 
+#if defined(STRATA_Q4_LITE)
+bool Window::samp_prepare(int n, const strata::kernels::SamplerParams& sp, const int32_t* hist_in, int hl, SampArgs& a, std::string& err) {
+    const int Tn = n;
+    const int64_t V = n_vocab_;
+    constexpr uint32_t PARTS = 64;
+    if (V > (int64_t) PARTS * 4096) { err = "metal sampler: the vocabulary is wider than 64 parts of 4096"; return false; }
+    if (!scv_.handle) {
+        scv_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
+        sci_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
+    }
+    const bool greedy = sp.greedy || strata::kernels::sampler_temperature_greedy(sp.temperature);
+    uint32_t flags = greedy ? 2u : 0u;
+    if (sp.logit_bias != nullptr) {
+        if (sbias_cap_ < 4 * (size_t) V) {
+            if (sbias_.handle) cx_->free(sbias_);
+            sbias_ = cx_->alloc(4 * (size_t) V);
+            sbias_cap_ = 4 * (size_t) V;
+        }
+        std::memcpy(sbias_.ptr, strata::gpu::host_view(sp.logit_bias), 4 * (size_t) V);
+        flags |= 1u;
+    } else if (!sbias_.handle) {
+        sbias_ = cx_->alloc(16);
+        sbias_cap_ = 16;
+    }
+    uint32_t pen_n = 0;
+    if (hist_in != nullptr && hl > 0 && sp.penalty_last_n > 0) {
+        pen_n = (uint32_t) std::min(sp.penalty_last_n, hl);
+        const size_t need_h = 4 * (size_t) MAXT * (size_t) hl;
+        if (shist_cap_ < need_h) { if (shist_.handle) cx_->free(shist_); shist_ = cx_->alloc(need_h); shist_cap_ = need_h; }
+        std::memcpy(shist_.ptr, strata::gpu::host_view(hist_in), 4 * (size_t) Tn * (size_t) hl);
+        flags |= 4u;
+    } else if (!shist_.handle) {
+        shist_ = cx_->alloc(16); shist_cap_ = 16;
+    }
+    a = SampArgs{};
+    a.n_vocab = (uint32_t) V;
+    a.parts = PARTS;
+    a.k = greedy ? 1u : (uint32_t) ((sp.top_k > 0 && sp.top_k < 64) ? sp.top_k : 64);
+    a.hist_len = (flags & 4u) ? (uint32_t) hl : 0u;
+    a.pen_n = pen_n;
+    a.min_keep = (uint32_t) std::max(1, sp.min_keep);
+    a.flags = flags;
+    a.top_p = sp.top_p;
+    a.min_p = sp.min_p;
+    a.inv_t = greedy ? 1.0f : 1.0f / sp.temperature;
+    a.rep = sp.penalty_repeat;
+    a.freq = sp.penalty_freq;
+    a.pres = sp.penalty_present;
+    a.seed_lo = (uint32_t) sp.seed; a.seed_hi = (uint32_t) (sp.seed >> 32);
+    a.ctr_lo = (uint32_t) sp.counter; a.ctr_hi = (uint32_t) (sp.counter >> 32);
+    return true;
+}
+#endif
+
 // the chain over logits rows [row0, row0 + n) of lm_, written to tokout_[row0 ..]; row r's draw is Philox(seed, counter + r - row0)
 bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& sp, const int32_t* hist_in, int hl, std::string& err) {
     const int need = std::min(MAXT, std::max(last_head_T_, row0 + n));
@@ -5888,6 +6922,10 @@ bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& s
     const int Tn = n;
     const int64_t V = n_vocab_;
     constexpr uint32_t PARTS = 64;
+#if defined(STRATA_Q4_LITE)
+    SampArgs a{};
+    if (!samp_prepare(n, sp, hist_in, hl, a, err)) return false;
+#else
     if (V > (int64_t) PARTS * 4096) { err = "metal sampler: the vocabulary is wider than 64 parts of 4096"; return false; }
     if (!scv_.handle) {
         scv_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
@@ -5938,6 +6976,7 @@ bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& s
     a.pres = sp.penalty_present;
     a.seed_lo = (uint32_t) sp.seed; a.seed_hi = (uint32_t) (sp.seed >> 32);
     a.ctr_lo = (uint32_t) sp.counter; a.ctr_hi = (uint32_t) (sp.counter >> 32);
+#endif
     mtl::Dispatch d1, d2;
     d1.p = P(lsmp_, "samp_part", {}, "samp_part");
     const size_t cand_off = 4 * (size_t) row0 * PARTS * 64;
@@ -5995,12 +7034,15 @@ Window* g_the_window = nullptr;
 // STRATA_METAL_IDLE_RELEASE_MS)
 bool idle_release() { return g_the_window != nullptr && g_the_window->stream_release(); }
 bool idle_refill() { return g_the_window != nullptr && g_the_window->stream_refill(); }
-// Another process needs memory: the wired total grew by STRATA_METAL_PRESSURE_RELEASE_GB over its low point since the
-// last request (another model loading onto the GPU), or macOS reports critical pressure. Not "warn": a resident model
-// alone holds a 64 GB Mac at warn, which would release it after every reply.
+// Another process needs memory: macOS reports critical pressure (level >= 4), or STRATA_METAL_PRESSURE_RELEASE_GB
+// is explicitly set > 0 and system wired memory grew by more than that over its idle low.  Default is 0 (off) per
+// Q4-08 (#11396 / #11806): Strata's own GPU wired allocations fluctuate by 1-2.4 GB while idle, which falsely
+// evicted models at normal/warn pressure while critical-pressure (level >= 4) release stays active.
 bool idle_pressure(uint64_t& wired_low) {
-    const double grow = 1.0;   // GB over the low point
-    if (grow <= 0) return false;
+    static const double grow = [] {
+        const char* e = std::getenv("STRATA_METAL_PRESSURE_RELEASE_GB");
+        return (e && *e) ? std::atof(e) : 0.0;
+    }();
     int level = 0;
     size_t len = sizeof level;
     sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, nullptr, 0);
@@ -6009,7 +7051,7 @@ bool idle_pressure(uint64_t& wired_low) {
     host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &v, &c);
     const uint64_t wired = (uint64_t) v.wire_count * vm_page_size;
     wired_low = std::min(wired_low, wired);
-    const bool hit = level >= 4 || wired > wired_low + (uint64_t) (grow * 1e9);
+    const bool hit = idle_pressure_hit(level, wired, wired_low, grow);
     if (hit) std::fprintf(stderr, "strata metal: memory wanted elsewhere (pressure level %d, wired %.1f GB, %.1f GB over its low)\n",
                           level, wired / 1e9, ((double) wired - (double) wired_low) / 1e9);
     return hit;
@@ -6247,6 +7289,11 @@ void window_flush_archives() {
 }  // namespace strata::metal_engine
 void strata_metal_window_flush_archives() { strata::metal_engine::window_flush_archives(); }
 namespace strata::metal_engine {
+#if defined(STRATA_Q4_LITE)
+void metal_cvec_bind(int* on_gpu_ptr, float* s_gpu_ptr);
+uint64_t metal_cvec_gen();
+void metal_cvec_copy_tables(std::vector<float>& dir, std::vector<float>& s, int& on);
+#endif
 void window_reset(const strata::core::SessionState* ss) {
     if (g_the_window == nullptr || !g_the_window->ready()) return;
     g_the_window->activate(g_the_window->set_of(ss));
@@ -6372,8 +7419,11 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     // chain and the prompt GEMMs have no extra passes yet - port prompt_chain.inc when long prompts matter
     const bool windows = windows_env || g_window->looped();
     static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
-    if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
-    if (!windows && g_window->streaming()) {
+    // #8838 / #11473: a native .strata pack's routed experts are never in the stream's arena (sx_open maps them; the GGUF holds zero
+    // placeholders), and prompt_chunk reads the arena: its prompt takes the resident chain, which reads sx4_ / sxd_
+    const bool chain = !g_window->streaming() || g_window->native_experts();
+    if (!windows && chain && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
+    if (!windows && !chain) {
         const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
         const char* em = std::getenv("STRATA_METAL_PROMPT_GEMM_MIN");
         const int64_t mn = em ? std::atoll(em) : 64;
@@ -6433,9 +7483,18 @@ bool prompt_run_multi(const std::vector<MetalPromptSeg>& segs, std::string& err)
     }
     return g_window->prompt_multi(msegs, err);
 }
-bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+int64_t mtp_attn_cells() { return G_BUD; }   // mtp_encode: the draft attention reads [max(0, cell0 - (G_BUD - 1)), cell0]
+// the most rows one on_chunk call of prompt_run_rows reports: the prompt chain's chunk, the prompt GEMMs' (streaming), a decode
+// window's (MtpDrafter::prompt_chunk_max: no chunk is longer, so a tail checkpoint leaves at most this many rows)
+static int prompt_chain_rows();   // prompt_chain.inc
+int64_t prompt_chunk_max() {
+    int64_t m = std::max<int64_t>(MAXT, prompt_chain_rows());
+    if (g_window != nullptr) m = std::max<int64_t>(m, g_window->prompt_gemm_rows());
+    return m;
+}
+bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, std::string& err) {
     if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }
-    return g_window->mtp_prefill(next_tokens, n, cell0, err);
+    return g_window->mtp_prefill(next_tokens, n, cell0, first_needed, err);
 }
 bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
                int* n_drafts, std::string& err) {
@@ -6461,5 +7520,10 @@ void mrope_table_set(const int32_t* device_table) {
 const int32_t* mrope_table() { return strata::metal_engine::g_mrope_dev; }
 }  // namespace strata::kernels
 namespace strata::metal_engine {
+#if defined(STRATA_Q4_LITE)
+void metal_cvec_bind(int* on_gpu_ptr, float* s_gpu_ptr);
+uint64_t metal_cvec_gen();
+void metal_cvec_copy_tables(std::vector<float>& dir, std::vector<float>& s, int& on);
+#endif
 
 }  // namespace strata::metal_engine

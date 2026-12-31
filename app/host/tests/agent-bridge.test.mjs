@@ -45,7 +45,7 @@ async function rig(t, { connections = [], dataDir } = {}) {
         frames.push(f);
         opts.onFrame?.(f);
         if (answerWith && f.type === 'agent-tool' && f.tool.state === 'proposed') {
-          void bridge.approve({ chatId, callId: f.tool.id, decision: answerWith }).catch(e => frames.push({ type: 'test-error', message: e.message }));
+          void bridge.approve({ chatId, callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: answerWith }).catch(e => frames.push({ type: 'test-error', message: e.message }));
         }
       },
       signal: opts.signal,
@@ -179,10 +179,10 @@ test('A08 two chats run independently, each with its own session and approval', 
   assert.equal(r.bridge.pendingFor('chat-a08-b').length, 0);
   assert.equal(r.bridge.pendingFor('chat-a08-a').length, 1);
   assert.deepEqual(r.bridge.pendingAll().map(c => c.chatId), ['chat-a08-a'], 'the board lists every chat that waits, and only those');
-  const callId = a.frames.find(f => f.type === 'agent-tool').tool.id;
+  const { id: callId, approvalKey } = a.frames.find(f => f.type === 'agent-tool' && f.tool.state === 'proposed').tool;
   // An approval cannot be answered through the wrong chat.
-  await assert.rejects(r.bridge.approve({ chatId: 'chat-a08-b', callId, decision: 'approve' }), /no longer waiting/);
-  await r.bridge.approve({ chatId: 'chat-a08-a', callId, decision: 'approve' });
+  await assert.rejects(r.bridge.approve({ chatId: 'chat-a08-b', callId, approvalKey, decision: 'approve' }), /no longer waiting/);
+  await r.bridge.approve({ chatId: 'chat-a08-a', callId, approvalKey, decision: 'approve' });
   await a.promise;
   assert.equal(states(a.frames).at(-1), 'done');
   assert.equal(lines(join(r.ws, 'a.txt')), 1);
@@ -295,7 +295,7 @@ test('a question the agent asks the person waits for the person (#4244); a skip 
   assert.ok(asked, 'the question reaches the page as a frame');
   assert.equal(asked.questions[0].id, 'q1'); assert.deepEqual(asked.questions[0].options.map(o => o.label), ['Red', 'Blue']);
   await r.bridge.answerQuestion({ chatId: 'chat-ask', callId: asked.callId, skip: true });
-  const result = await Promise.race([promise, new Promise(x => setTimeout(() => x('hung'), 30_000))]);
+  const result = await Promise.race([promise, new Promise(x => setTimeout(x, 30_000, 'hung').unref())]);
   assert.notEqual(result, 'hung', 'the turn must not wait forever once the question is skipped');
   assert.equal(frames.at(-1).type, 'done');
   assert.equal(frames.filter(f => f.type === 'agent-tool').at(-1).tool.name, 'ask_user_question');

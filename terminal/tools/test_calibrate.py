@@ -282,11 +282,11 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(envs[-2:], [{CAL.SH_STREAM: "0"}, {CAL.SH_STREAM: "1"}])
         self.assertEqual(starts[-1], starts[-2])                      # the same args for both: only the variable differs
         self.assertGreater(res["report"]["tok_s"], 52.0)              # the reported speed is the fork's
-        flat, _, _ = run(1.02)                                        # within noise: the default stays
-        self.assertEqual(flat["env"], {})
+        flat, _, _ = run(1.02)                                        # within noise: explicit 0 keeps main stream
+        self.assertEqual(flat["env"], {CAL.SH_STREAM: "0"})
         self.assertEqual(set(flat["report"]["sh_stream"]), {"0", "1"})
         slower, _, _ = run(0.80)
-        self.assertEqual(slower["env"], {})
+        self.assertEqual(slower["env"], {CAL.SH_STREAM: "0"})
         cuda, _, envs = run(1.50, hip=False)                          # not AMD: no step, no engine variable
         self.assertEqual(cuda["env"], {})
         self.assertNotIn("sh_stream", cuda["report"])
@@ -298,7 +298,7 @@ class Calibrate(unittest.TestCase):
                 raise RuntimeError("out of memory")
             return FakeEngine(args, lambda f, p, w: 50.0, 6)
         res = CAL.measure(BASE, [[1, 2, 3]] * 3, start, say=lambda *_: None, hip=True)
-        self.assertEqual(res["env"], {})
+        self.assertEqual(res["env"], {CAL.SH_STREAM: "0"})
         self.assertIn(f"{CAL.SH_STREAM}=1", res["report"]["failed_starts"])
 
     def test_engine_death_during_a_fork_measurement_keeps_the_run(self):
@@ -309,7 +309,7 @@ class Calibrate(unittest.TestCase):
                 e.dies = True
             return e
         res = CAL.measure(BASE, [[1, 2, 3]] * 3, start, say=lambda *_: None, hip=True)
-        self.assertEqual(res["env"], {})
+        self.assertEqual(res["env"], {CAL.SH_STREAM: "0"})
         self.assertEqual(list(res["report"]["sh_stream"]), ["0"])
         self.assertIn(f"{CAL.SH_STREAM}=1", res["report"]["failed_starts"])
 

@@ -18,6 +18,8 @@ public:
 
     static bool make_format(int gu_type, int down_type, int64_t dim, int64_t ff, float clamp,
                             cpu::NativeFmt& out, std::string& err, bool gpu_compatible = false);
+    static bool make_format(int gate_type, int up_type, int down_type, int64_t dim, int64_t ff, float clamp,
+                            cpu::NativeFmt& out, std::string& err, bool gpu_compatible = false);
     /// Plane pointers are indexed by job. ranks[j] selects the destination for job j.
     bool compute(const cpu::NativeFmt& layer,
                  const uint8_t* const gates[16], const uint8_t* const ups[16],

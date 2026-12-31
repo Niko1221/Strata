@@ -32,7 +32,7 @@ PRs touching >15 files or >600 lines require a linked, scope-approved issue in "
 <!-- check, why, and what stays unverified (for example CUDA, HIP, SYCL, or Metal builds/hardware you could not run; keep PR as Draft if touched backends/hardware were not verified) -->
 
 ## Quality and parity
-<!-- Full Golden-36 KLD/top-1 vs BF16 and greedy/speculative lossless parity results for quant/kernel/numerics changes, or "n/a — <reason>" if no model math/kernels changed. -->
+<!-- Public quality proof (quant_quality.py run, force_check.py gate on neutral text — "inconclusive" is not a pass, or the 454-question paired suite; pass --env STRATA_VHEAD_BITPLANE=0 on >=22 GB NVIDIA cards) and greedy/speculative lossless parity (plus Golden-36 when run by maintainers), or "n/a — <reason>" if no model math/kernels changed. -->
 
 ## Limits
 <!-- Known limitations, tradeoffs, or remaining work, or "n/a — <reason>". -->

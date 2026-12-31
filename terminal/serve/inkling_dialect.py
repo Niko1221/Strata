@@ -122,7 +122,7 @@ def _parse_tool_body(header_name: str, body: str, kind: str, *, truncated: bool 
 class InklingDialect:
     """Stateful streaming translator: one instance per assistant reply."""
 
-    def __init__(self):
+    def __init__(self, *, parse_tools: bool = True):
         self.state = "idle"          # idle | header | think | think_end | text | text_end | tool_json | tool_text
         self.buf = ""
         self.header_acc = ""
@@ -132,6 +132,7 @@ class InklingDialect:
         self._emitted_visible = False
         self.calls = 0
         self._in_think = False
+        self.parse_tools = parse_tools
 
     def _tags_for(self):
         if self.state == "idle":
@@ -349,12 +350,28 @@ class InklingDialect:
         if tag == CONTENT_TOOL_JSON:
             if self.state in ("think", "think_end", "text_end"):
                 self._close_channel_typed(out)
+            if not self.parse_tools:
+                if self.header_acc:
+                    out.append(("content", self.header_acc))
+                    self.header_acc = ""
+                out.append(("content", tag))
+                self._emitted_visible = True
+                self.state = "text"
+                return
             self.state = "tool_json"
             self.tool_acc = ""
             return
         if tag in (CONTENT_TOOL_TEXT, CONTENT_XML):
             if self.state in ("think", "think_end", "text_end"):
                 self._close_channel_typed(out)
+            if not self.parse_tools:
+                if self.header_acc:
+                    out.append(("content", self.header_acc))
+                    self.header_acc = ""
+                out.append(("content", tag))
+                self._emitted_visible = True
+                self.state = "text"
+                return
             self.state = "tool_text"
             self.tool_acc = ""
             return
