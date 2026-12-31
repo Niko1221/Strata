@@ -12,6 +12,7 @@
 // Activations use a 48-byte full-dynamic-range block (32B contiguous E2M1 + 4B UE4M3 + 4B float g_blk)
 // so SwiGLU and RMSNorm activations never clip or need a 2-pass global amax kernel.
 
+#include "glimmer_gb10_sm121.cuh"
 #include "glimmer_nvfp4_prefill.cuh"
 #include "glimmer_pdl.cuh"
 #include "glimmer_tc16_wide.cuh"
@@ -38,8 +39,9 @@ inline constexpr int kActBlkBytes = 48; // 32B contiguous E2M1 + 4B UE4M3 + 4B f
 
 inline bool available(int sm_major, int sm_minor) noexcept {
 #if GLIMMER_NVFP4_FAST_TOOLKIT
-    // Strictly Blackwell sm_120 (RTX 5090 / 5080 / 5070 / 5060 Ti / PRO 6000); keep sm_121 GB10 fenced separately.
-    return (sm_major == 12 && sm_minor == 0);
+    // Strict per-architecture separation: sm_120 (BW_BIG/BW_SMALL) != sm_121 (DGX Spark GB10).
+    if (sm_major == 12 && sm_minor == 0) return true;
+    return gb10::allow_nvfp4_fast(sm_major, sm_minor);
 #else
     (void)sm_major;
     (void)sm_minor;

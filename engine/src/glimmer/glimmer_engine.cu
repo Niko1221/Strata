@@ -22,6 +22,7 @@
 #include "glimmer_engine.hpp"
 #include "glimmer_flash_attn_tc.cuh"
 #include "glimmer_fp4_tc.cuh"
+#include "glimmer_gb10_sm121.cuh"
 #include "glimmer_host_pool.hpp"
 #include "glimmer_iq_repack.cuh"
 #include "glimmer_kernels.cuh"
@@ -29,6 +30,7 @@
 #include "glimmer_mxfp8_prefill.cuh"
 #include "glimmer_nvfp4_fast.cuh"
 #include "glimmer_nvfp4_prefill.cuh"
+#include "glimmer_pascal_sm61.cuh"
 #include "glimmer_sm120_wave2.hpp"
 #include "glimmer_planner.hpp"
 #include "glimmer_prefill70.cuh"
@@ -44,7 +46,9 @@
 #include "glimmer_tiled_sm86.cuh"
 #include "glimmer_tiles70.hpp"
 #include "glimmer_tree.hpp"
+#include "glimmer_turing_sm75.cuh"
 #include "glimmer_v70.hpp"
+#include "glimmer_volta_sm70.cuh"
 #include "glimmer_vision.hpp"
 #include "nc_image_ids.hpp"
 #include "nc_kernels.cuh"
@@ -1653,6 +1657,14 @@ struct GlimmerEngine::Impl {
         uint64_t cond_bursts = 0;
         uint64_t tree_rounds = 0;
         uint64_t shadow_hits = 0;
+        uint64_t pascal_dp4a = 0;
+        uint64_t pascal_i8_pf = 0;
+        uint64_t volta_i8h = 0;
+        uint64_t volta_4p8c = 0;
+        uint64_t volta_fused = 0;
+        uint64_t turing_imma = 0;
+        uint64_t turing_pf16f = 0;
+        uint64_t turing_pfi8 = 0;
     };
     DispatchCounters dispatch_cnt;
     bool use_q4k_group_repack = false;
@@ -1666,6 +1678,7 @@ struct GlimmerEngine::Impl {
     GlimmerArchClass arch_class = GlimmerArchClass::Unknown;
     bool use_fp8_prefill = false;
     bool use_sm86_fast_prefill = false;
+    bool use_sm75_fast_prefill = false;
     bool use_nvfp4_prefill = true;
     bool use_suffix = true;
     bool suffix_strict = true;
@@ -2390,6 +2403,10 @@ struct GlimmerEngine::Impl {
         return !disable_nvfp4_fast && nvfp4fast::available(w.sm_major, w.sm_minor);
     }
 
+    int nvfp4_fast_max_t(const DeviceWorkspace& w) const noexcept {
+        return gb10::nvfp4_fast_max_t(w.sm_major, w.sm_minor);
+    }
+
     bool sm120_w2_handles_decode(const DeviceWorkspace& w, const GpuMatrix& mat, int T) const noexcept {
         return w.sm120_w2.available() && !mat.packed && !mat.nvfp4_prepacked &&
                mat.nvfp4_scale == 1.0f && !d_ptr_is_tiled(mat) && (r4_tiled_ptr(mat) == nullptr) &&
@@ -2408,10 +2425,11 @@ struct GlimmerEngine::Impl {
             w.mxfp8_act_sf == nullptr || ((mat.n_in & 31) != 0) || ((mat.n_out & 15) != 0)) {
             return false;
         }
-        // Native NVFP4 (qtype=40): prepacked uses Blackwell cuBLASLt at T>=8 (1.66x faster than non-TMA TC at T=16),
-        // nvfp4fast fused TC at T=4..7, and fused Q8_1 GEMV at T=1..3.
+        // Native NVFP4 (qtype=40): prepacked uses Blackwell cuBLASLt above nvfp4_fast_max_t
+        // (T>=8 on sm_120; T>=17 on 48-SM GB10 sm_121), nvfp4fast fused TC below, and Q8_1 GEMV at T=1..3.
         if (mat.qtype == 40) {
-            return (mat.nvfp4_prepacked ? (T >= 8) : (T >= 16)) &&
+            const int prepacked_min_t = use_nvfp4_fast(w) ? (nvfp4_fast_max_t(w) + 1) : 8;
+            return (mat.nvfp4_prepacked ? (T >= prepacked_min_t) : (T >= 16)) &&
                    mat.n_in >= 64 && ((mat.n_in & 63) == 0);
         }
         // Non-NVFP4 <= 4.5 bpw quantized packs: keep T <= 32 on 1-pass tc16_wide; use NVFP4 cuBLASLt for T >= 64 (C=64 & prefill).
@@ -2838,12 +2856,20 @@ struct GlimmerEngine::Impl {
         // respects --no-fp8-prefill and GLIMMER_BF16_PREFILL=1 for bit-exact BF16+FP32 fallback.
         use_sm86_fast_prefill = (preq.sm_major == 8 && preq.sm_minor == 6) &&
                                 (opts.prefill_fp8 != 0) && !flags.bf16_prefill;
-        // GB10 (sm_121) on CUDA 12.8 cuBLASLt corrupts NVFP4 prefill while MXFP8 is 4.6x faster than BF16 and 100% bit-exact.
-        // On discrete SM120a (both BwBig and BwSmall), NVFP4 beats MXFP8 by +43% to +55% across pp512..pp32768 on Q4_K & IQ3_XXS.
-        // Keep GLIMMER_PREFILL_MXFP8=1 available as an explicit opt-in override while preserving the unconditional Gb10 guard.
+        // Turing sm_75 (RTX 2080 Ti/2080/2070/2060): Per-Token Scaled FP16-16F (107.6 TFLOPS = 2x FP32-acc)
+        // or opt-in INT8 IMMA (215 TOPS) by default; respects --no-fp8-prefill and GLIMMER_BF16_PREFILL=1.
+        use_sm75_fast_prefill = turing75::is_turing_sm75(preq.sm_major, preq.sm_minor) &&
+                                (opts.prefill_fp8 != 0) && !flags.bf16_prefill;
+        // DGX Spark GB10 (sm_121, 48 SMs, 273 GB/s LPDDR5X UMA): calibrate T=1 KV splits to 1 exact SM wave.
+        if (!flags.has_kv_splits_t1 && gb10::is_gb10(preq.sm_major, preq.sm_minor)) {
+            kv_splits_t1 = gb10::preferred_kv_splits_t1(
+                preq.sm_major, preq.sm_minor, preq.sm_count, kGlimmerKvHeads, kv_splits_t1);
+        }
+        // GB10 (sm_121) keeps MXFP8 default for generic quantized prefill (bit-exact & fast) unless
+        // explicitly A/B tested via GLIMMER_GB10_NVFP4_PREFILL=1.
         const bool default_nvfp4 = true;
         use_nvfp4_prefill = use_fp8_prefill &&
-                            (plan.arch != GlimmerArchClass::Gb10) &&
+                            gb10::allow_cublaslt_nvfp4_prefill(preq.sm_major, preq.sm_minor) &&
                             ((flags.prefill_mxfp8_override >= 0)
                                  ? (flags.prefill_mxfp8_override == 0)
                                  : default_nvfp4);
@@ -3401,6 +3427,30 @@ struct GlimmerEngine::Impl {
                     }
                 }
             }
+            // Expand tile dequant pool on Volta (sm_70), Turing (sm_75), and Pascal (sm_6x) when VRAM
+            // headroom allows, turning 16 tiny 16 MiB cuBLAS tiles per FFN into 1-2 full-matrix GEMMs.
+            if (volta70::is_volta_sm70(w.sm_major, w.sm_minor) ||
+                turing75::is_turing_sm75(w.sm_major, w.sm_minor)) {
+                size_t free_v7 = 0, total_v7 = 0;
+                if (cudaMemGetInfo(&free_v7, &total_v7) == cudaSuccess) {
+                    if (free_v7 >= 3072ull * kMiB && w.tile_deq_pool_bytes < 256ull * kMiB) {
+                        w.tile_deq_pool_bytes = 256ull * kMiB;
+                    } else if (free_v7 >= 1536ull * kMiB && w.tile_deq_pool_bytes < 128ull * kMiB) {
+                        w.tile_deq_pool_bytes = 128ull * kMiB;
+                    } else if (free_v7 >= 768ull * kMiB && w.tile_deq_pool_bytes < 64ull * kMiB) {
+                        w.tile_deq_pool_bytes = 64ull * kMiB;
+                    }
+                }
+            } else if (pascal61::is_pascal(w.sm_major, w.sm_minor)) {
+                size_t free_p6 = 0, total_p6 = 0;
+                if (cudaMemGetInfo(&free_p6, &total_p6) == cudaSuccess) {
+                    if (free_p6 >= 2048ull * kMiB && w.tile_deq_pool_bytes < 128ull * kMiB) {
+                        w.tile_deq_pool_bytes = 128ull * kMiB;
+                    } else if (free_p6 >= 768ull * kMiB && w.tile_deq_pool_bytes < 64ull * kMiB) {
+                        w.tile_deq_pool_bytes = 64ull * kMiB;
+                    }
+                }
+            }
             // The size decides how a matrix product is cut, and so its rounding: every lane takes the size of the first one, or
             // the same prompt would give different words in different lanes.
             if (primary) w.tile_deq_pool_bytes = primary->ws[d].tile_deq_pool_bytes;
@@ -3474,8 +3524,9 @@ struct GlimmerEngine::Impl {
             const size_t ffn_q8_rows = (w.sm_major >= 8 || uses_inplace_tiles(w)) ? 64u : 3u;
             w.ffn_q8_1 = w.alloc<uint8_t>(ffn_q8_rows * ((static_cast<size_t>(I) + 31u) / 32u) * 36u);
 
-            // Blackwell Wave-2 sm_120a bridge (strictly sm_120; excludes sm_121 GB10 and pre-Blackwell).
-            if (w.sm_major == 12 && w.sm_minor == 0) {
+            // Blackwell Wave-2 kernel bridge (sm_120 discrete cards get kDefaultFeatureMask;
+            // sm_121 GB10 has its own separate mask defaulted to 0 unless A/B-enabled).
+            if (w.sm_major == 12 && (w.sm_minor == 0 || w.sm_minor == 1)) {
                 const int max_n_w2 = std::max({H, I, cfg.vocab_size, cfg.n_head * cfg.head_dim});
                 w.sm120_w2.init(d, kMaxChunk, max_k, max_n_w2);
             }
@@ -3989,6 +4040,9 @@ struct GlimmerEngine::Impl {
             (fatc::available(ws[0].sm_major, ws[0].sm_minor) &&
              fatc::supports_kv_fmt(static_cast<int>(global_kv_fmt)) &&
              fatc::supports_kv_fmt(static_cast<int>(swa_kv_fmt))) ||
+            (ws[0].volta_split70_ok &&
+             (global_kv_mode == KvMode::Fp16 || global_kv_mode == KvMode::Q8_0) &&
+             (swa_kv_mode == KvMode::Fp16 || swa_kv_mode == KvMode::Q8_0)) ||
             (global_kv_mode == KvMode::Fp16 && swa_kv_mode == KvMode::Fp16);
         const bool tree_supported_init =
             model.df_cfg.enabled && !has_cpu_ffn && !model.selector_on_host &&
@@ -4017,6 +4071,47 @@ struct GlimmerEngine::Impl {
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages),
                      tp_active ? 1 : 0, tp_ar.transport_name(), rt_info.slot_cache_mib);
+        if (pascal61::is_pascal(ws[0].sm_major, ws[0].sm_minor)) {
+            std::fprintf(stderr,
+                         "[glimmer] ACTIVE_FEATURES arch=sm_%d%d pascal_dp4a=%d pascal_i8_pf=%d sm61_q4k_dp4a=%d tile_mib=%zu\n",
+                         ws[0].sm_major, ws[0].sm_minor,
+                         pascal61::pascal_dp4a_enabled() ? 1 : 0,
+                         (pascal61::is_pascal_sm61(ws[0].sm_major, ws[0].sm_minor) && pascal61::pascal_i8_prefill_enabled()) ? 1 : 0,
+                         allow_sm61_dp4a(ws[0]) ? 1 : 0,
+                         ws[0].tile_deq_pool_bytes / (1024u * 1024u));
+        } else if (volta70::is_volta_sm70(ws[0].sm_major, ws[0].sm_minor)) {
+            std::fprintf(stderr,
+                         "[glimmer] ACTIVE_FEATURES arch=sm_70 volta_sm70_code=%d volta_i8h=%d volta_hmma4p8c=%d(max_t=%d) "
+                         "volta_v70=%d volta_tiles70=%d volta_split70=%d volta_prefill70=%d tile_mib=%zu\n",
+                         volta70::has_sm70_device_code(0) ? 1 : 0,
+                         (volta70::has_sm70_device_code(0) && volta70::i8h_enabled()) ? 1 : 0,
+                         (volta70::hmma4p8c_ready(0) && volta70::hmma4p8c_enabled()) ? 1 : 0,
+                         volta70::hmma4p8c_max_t(),
+                         ws[0].volta_v70_scratch_init ? 1 : 0,
+                         ws[0].volta_tables_init ? 1 : 0,
+                         ws[0].volta_split70_ok ? 1 : 0,
+                         ws[0].volta_prefill70_ok ? 1 : 0,
+                         ws[0].tile_deq_pool_bytes / (1024u * 1024u));
+        } else if (turing75::is_turing_sm75(ws[0].sm_major, ws[0].sm_minor)) {
+            std::fprintf(stderr,
+                         "[glimmer] ACTIVE_FEATURES arch=sm_75 inplace_tiles=%d turing_imma=%d turing_pf16f=%d turing_pfi8=%d tile_mib=%zu\n",
+                         uses_inplace_tiles(ws[0]) ? 1 : 0,
+                         turing75::imma_verify_enabled() ? 1 : 0,
+                         (use_sm75_fast_prefill && turing75::fp16_16f_prefill_enabled()) ? 1 : 0,
+                         (use_sm75_fast_prefill && turing75::int8_prefill_enabled()) ? 1 : 0,
+                         ws[0].tile_deq_pool_bytes / (1024u * 1024u));
+        } else if (gb10::is_gb10(ws[0].sm_major, ws[0].sm_minor)) {
+            std::fprintf(stderr,
+                         "[glimmer] ACTIVE_FEATURES arch=sm_121 tier=GB10_UMA inplace_tiles=%d nvfp4_fast=%d(max_t=%d) "
+                         "mxfp8_pf=%d nvfp4_pf=%d kv_splits_t1=%d tile_mib=%zu\n",
+                         uses_inplace_tiles(ws[0]) ? 1 : 0,
+                         use_nvfp4_fast(ws[0]) ? 1 : 0,
+                         nvfp4_fast_max_t(ws[0]),
+                         (use_fp8_prefill && mxfp8::available(ws[0].sm_major, ws[0].sm_minor)) ? 1 : 0,
+                         use_nvfp4_prefill ? 1 : 0,
+                         kv_splits_t1,
+                         ws[0].tile_deq_pool_bytes / (1024u * 1024u));
+        }
         if (!paged_batch_active && model.num_gpus == 1 && model.df_cfg.enabled) {
             std::vector<void*> h_kp(static_cast<size_t>(cfg.n_layers), nullptr);
             std::vector<void*> h_vp(static_cast<size_t>(cfg.n_layers), nullptr);
@@ -4046,7 +4141,7 @@ struct GlimmerEngine::Impl {
         // 12. Pre-build CUDA Conditional Graph Speculative Loop once at load() so the first request
         //     gets zero capture/instantiation overhead inside decode_s.
         const bool cond_tree = (df2_selector == Df2SelectorMode::Tree);
-        if (condloop::available() && model.df_cfg.enabled && !has_cpu_ffn &&
+        if (condloop::available() && condloop::device_supported(0) && model.df_cfg.enabled && !has_cpu_ffn &&
             (!cond_tree || tree_kv_ok_init) &&
             !model.selector_on_host && can_gpu_embed() && model.num_gpus == 1 &&
             !paged_batch_active && !kv_headmajor_fp16 && !prof_ops && !prof_rounds &&
@@ -4159,12 +4254,16 @@ struct GlimmerEngine::Impl {
         const uint64_t any_hits = dc.tiled_tc + dc.tiled_ext_tc + dc.tiled_gemv + dc.tiled_ffn +
                                   dc.tiled_qkvg + dc.r4t_tc + dc.nvfp4_tc + dc.nvfp4_qkvg +
                                   dc.nvfp4_ffn + dc.tiled_pf + dc.kv_split_rs + dc.cond_bursts +
-                                  dc.tree_rounds + dc.shadow_hits;
+                                  dc.tree_rounds + dc.shadow_hits + dc.pascal_dp4a + dc.pascal_i8_pf +
+                                  dc.volta_i8h + dc.volta_4p8c + dc.volta_fused +
+                                  dc.turing_imma + dc.turing_pf16f + dc.turing_pfi8;
         if (any_hits > 0u) {
             std::fprintf(stderr,
                          "[glimmer] dispatch_summary: tiled_tc=%llu tiled_ext_tc=%llu tiled_gemv=%llu "
                          "tiled_ffn=%llu tiled_qkvg=%llu r4t_tc=%llu nvfp4_tc=%llu nvfp4_qkvg=%llu "
-                         "nvfp4_ffn=%llu tiled_pf=%llu kv_split_rs=%llu cond_bursts=%llu tree_rounds=%llu shadow_hits=%llu\n",
+                         "nvfp4_ffn=%llu tiled_pf=%llu kv_split_rs=%llu cond_bursts=%llu tree_rounds=%llu shadow_hits=%llu "
+                         "pascal_dp4a=%llu pascal_i8_pf=%llu volta_i8h=%llu volta_4p8c=%llu volta_fused=%llu "
+                         "turing_imma=%llu turing_pf16f=%llu turing_pfi8=%llu\n",
                          static_cast<unsigned long long>(dc.tiled_tc),
                          static_cast<unsigned long long>(dc.tiled_ext_tc),
                          static_cast<unsigned long long>(dc.tiled_gemv),
@@ -4178,7 +4277,15 @@ struct GlimmerEngine::Impl {
                          static_cast<unsigned long long>(dc.kv_split_rs),
                          static_cast<unsigned long long>(dc.cond_bursts),
                          static_cast<unsigned long long>(dc.tree_rounds),
-                         static_cast<unsigned long long>(dc.shadow_hits));
+                         static_cast<unsigned long long>(dc.shadow_hits),
+                         static_cast<unsigned long long>(dc.pascal_dp4a),
+                         static_cast<unsigned long long>(dc.pascal_i8_pf),
+                         static_cast<unsigned long long>(dc.volta_i8h),
+                         static_cast<unsigned long long>(dc.volta_4p8c),
+                         static_cast<unsigned long long>(dc.volta_fused),
+                         static_cast<unsigned long long>(dc.turing_imma),
+                         static_cast<unsigned long long>(dc.turing_pf16f),
+                         static_cast<unsigned long long>(dc.turing_pfi8));
         }
         for (int d = 0; d < model.num_gpus; ++d) {
             cudaSetDevice(d);
@@ -4420,11 +4527,12 @@ struct GlimmerEngine::Impl {
 
     // ---- Load-Time Zero-Overhead Ampere sm_86 16-Row MMA-Tiled Q4_K / Q6_K Repack ----
 
-    // In-place 16-row MMA-tiled weights (+0.0 MiB VRAM): default-ON on Blackwell (sm_120, NOT sm_121 GB10),
+    // In-place 16-row MMA-tiled weights (+0.0 MiB VRAM): default-ON on Blackwell (sm_120 & GB10 sm_121),
     // Ada (sm_89), Ampere (sm_86/sm_80), and Turing (sm_75; GLIMMER_TILES_SM75=0 disables on sm_75).
     bool uses_inplace_tiles(const DeviceWorkspace& w) const noexcept {
         if (flags.disable_sm86_tiled) return false;
         if (w.sm_major == 12 && w.sm_minor == 0) return allow_tc16(w);
+        if (gb10::allow_inplace_tiles(w.sm_major, w.sm_minor)) return allow_tc16(w);
         if (w.sm_major == 8 && (w.sm_minor == 9 || w.sm_minor == 6 || w.sm_minor == 0)) return allow_tc16(w);
         return (flags.tiles_sm75_override != 0 && w.sm_major == 7 && w.sm_minor >= 5 && allow_tc16(w));
     }
@@ -5133,7 +5241,8 @@ struct GlimmerEngine::Impl {
 
         // 2a-lt. Blackwell Native NVFP4 (zero-repack prepacked path for qtype=40; tiled path for other <=4.5 bpw).
         if (mat.nvfp4_prepacked) {
-            const bool fast_small_t = (T >= 4 && T <= 7 && use_nvfp4_fast(w));
+            const int nvfp4_max_t = nvfp4_fast_max_t(w);
+            const bool fast_small_t = (T >= 4 && T <= nvfp4_max_t && use_nvfp4_fast(w));
             if (T <= 3 || (!fast_small_t && T <= 7)) {
                 if (!w.q8_1_valid) {
                     glimmer_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
@@ -5275,6 +5384,23 @@ struct GlimmerEngine::Impl {
             }
         }
 
+        // 2a-p61. Clean-room Pascal (sm_61/sm_60) 16-row/CTA double-buffered int4-SMEM DP4A GEMV/verify/short-prefill:
+        //         - Q8_0, Q6_K, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS across T=1..95 (avoids full-weight DRAM dequant on short PP!).
+        //         - Q4_K at T=1 via QFN zero-SMEM register-tiled DP4A (Q4_K T>=2 delegates cleanly to 2a-sm61 below!).
+        if (pascal61::is_pascal(w.sm_major, w.sm_minor) && pascal61::pascal_dp4a_enabled() &&
+            !d_ptr_is_tiled(mat) && !mat.packed && mat.nvfp4_scale == 1.0f &&
+            ((qt == 12 && T == 1) || (pascal61::supports_wide_dp4a_qtype(qt) && T >= 1 && T <= 95))) {
+            if (!w.q8_1_valid) {
+                glimmer_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            if (pascal61::launch_pascal_dp4a_proj(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                ++dispatch_cnt.pascal_dp4a;
+                return;
+            }
+        }
+
         // 2a-sm61. Opt-in cleanroom sm_61+ DP4A Q4_K x Q8_1 kernels (row-major only, skip tiled matrices).
         if (allow_sm61_dp4a(w) && !d_ptr_is_tiled(mat) && qt == 12 && (K & 255) == 0 &&
             (reinterpret_cast<std::uintptr_t>(mat.d_ptr) & 15u) == 0u && T >= 2) {
@@ -5360,6 +5486,21 @@ struct GlimmerEngine::Impl {
                 glimmer_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            // Volta (sm_70) exact int8/quant -> FP16 m8n8k4 Tensor Core verify (Q6_K, Q5_K, Q8_0, NVFP4, Q4_K).
+            if (volta70::is_volta_sm70(w.sm_major, w.sm_minor) && T >= 4 && T <= 16 &&
+                !d_ptr_is_tiled(mat) && volta70::supports_qtype(qt) &&
+                volta70::launch_volta_i8h_m884(w.dev, qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, mat.nvfp4_scale, w.stream)) {
+                ++dispatch_cnt.volta_i8h;
+                return;
+            }
+            // Turing (sm_75) direct m8n8k16 INT8 Tensor Core verify for Q8_0 (8) and NVFP4 (40) (opt-in).
+            if (allow_tc16(w) && turing75::is_turing_sm75(w.sm_major, w.sm_minor) &&
+                turing75::imma_verify_enabled() &&
+                T >= 4 && T <= 32 && (qt == 8 || qt == 40) && !d_ptr_is_tiled(mat) &&
+                turing75::launch_turing_imma_verify(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, mat.nvfp4_scale, w.stream)) {
+                ++dispatch_cnt.turing_imma;
+                return;
             }
             if (allow_tc16(w)) {
                 if (tiled86::is_inplace_tiled(mat.sm86_tiled_kind) &&
@@ -5761,13 +5902,116 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        // 4c. Pre-SM80 (SM75 / SM70) FP16 Tensor Core tiled prefill (32 MiB double-buffered).
+        // 4c-v70. Volta (sm_70) 4P+8C 72 KiB SMEM double-buffered FP16 WMMA fused prefill (opt-in; rejected as default-ON on V100 A/B).
+        if (volta70::is_volta_sm70(w.sm_major, w.sm_minor) && volta70::hmma4p8c_enabled() && !d_ptr_is_tiled(mat) &&
+            T >= 17 && T <= volta70::hmma4p8c_max_t() && volta70::supports_qtype(qt) &&
+            volta70::launch_volta_hmma_4p8c(w.dev, qt, mat.d_ptr, x_f32, y_f32, K, N, T, nvfp4_s, w.stream)) {
+            ++dispatch_cnt.volta_4p8c;
+            return;
+        }
+
+        // 4c-sm75. Turing (sm_75) High-Throughput Prefill:
+        //   Default: Per-Token Scaled FP16-16F (107.6 TFLOPS = 2x FP16-32F, full-panel pool).
+        //   Opt-in GLIMMER_SM75_INT8_PREFILL=1: Per-Row/Per-Token INT8 IMMA (215 TOPS).
+        if (use_sm75_fast_prefill && turing75::is_turing_sm75(w.sm_major, w.sm_minor) &&
+            T >= 16 && T <= 16384 && (K & 15) == 0 && (N & 3) == 0 && w.lt_ws != nullptr) {
+            auto deq_f16_t75 = [&](int row0, int tile_n, __half* panel) -> bool {
+                return tiled_ext::is_any_inplace_tiled(mat.sm86_tiled_kind)
+                    ? tiled_pf::launch_dequant_any_tiled_fp16(mat.sm86_tiled_kind, mat.d_ptr, panel, row0, tile_n, K, w.stream)
+                    : (r4_tiled_ptr(mat) != nullptr
+                        ? tiled86::launch_dequant_r4_tiled_fp16(mat.repack_mode, r4_tiled_ptr(mat), panel, row0, tile_n, K, w.stream)
+                        : ((mat.d_repack != nullptr && mat.repack_mode >= 0)
+                            ? r4::launch_dequant_r4_tile_fp16(mat.repack_mode, mat.d_repack, panel, row0, tile_n, K, w.stream)
+                            : glimmer_dequant_tile_fp16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)));
+            };
+            if (turing75::int8_prefill_enabled()) {
+                auto* x_i8 = reinterpret_cast<int8_t*>(w.x_f16);
+                auto* s_x  = reinterpret_cast<float*>(w.lt_ws);
+                auto* s_w  = s_x + 16384;
+                bool x_ready = (w.x_f16_fmt == ActBufFormat::Int8Row);
+                if (turing75::run_turing_i8_prefill(
+                        w.cublas, deq_f16_t75, x_f32, x_i8, x_ready, s_x, s_w,
+                        w.tile_deq_buf, w.tile_deq_pool_bytes, y_f32, T, N, K, nvfp4_s, w.stream)) {
+                    w.x_f16_fmt = ActBufFormat::Int8Row;
+                    w.q8_1_valid = false;
+                    ++dispatch_cnt.turing_pfi8;
+                    return;
+                }
+            } else if (turing75::fp16_16f_prefill_enabled() && !(qt == 40 && nvfp4_s != 1.0f)) {
+                auto* s_x = reinterpret_cast<float*>(w.lt_ws);
+                if (w.x_f16_fmt != ActBufFormat::Fp16Scaled) {
+                    k_f32_to_f16_rowscale<<<T, 256, 0, w.stream>>>(x_f32, w.x_f16, s_x, T, K);
+                    w.x_f16_fmt = ActBufFormat::Fp16Scaled;
+                    w.q8_1_valid = false;
+                }
+                const bool big_pool = (w.tile_deq_pool_bytes >= 64ull * kMiB);
+                const size_t y_buf_bytes = big_pool ? (w.tile_deq_pool_bytes / 4u)
+                                                    : (DeviceWorkspace::kLtWsBytes - 256u * 1024u);
+                const size_t panel_bytes = big_pool ? (w.tile_deq_pool_bytes - y_buf_bytes)
+                                                    : w.tile_deq_panel_bytes;
+                auto* y_f16 = big_pool
+                    ? reinterpret_cast<__half*>(w.tile_deq_buf + panel_bytes)
+                    : reinterpret_cast<__half*>(static_cast<uint8_t*>(w.lt_ws) + 256u * 1024u);
+                const size_t y_f16_cap = y_buf_bytes / sizeof(__half);
+                int max_tile_rows = static_cast<int>(std::min<size_t>(
+                    (panel_bytes / sizeof(__half)) / static_cast<size_t>(K),
+                    y_f16_cap / static_cast<size_t>(T)));
+                if (max_tile_rows >= 64) max_tile_rows &= ~63;
+                else if (max_tile_rows >= 16) max_tile_rows &= ~15;
+                if (max_tile_rows >= 16) {
+                    const __half alpha_h = __float2half(1.0f);
+                    const __half beta_h  = __float2half(0.0f);
+                    for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
+                        const int tile_n = std::min(max_tile_rows, N - row0);
+                        auto* panel = big_pool
+                            ? reinterpret_cast<__half*>(w.tile_deq_buf)
+                            : reinterpret_cast<__half*>(w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
+                        if (!deq_f16_t75(row0, tile_n, panel)) {
+                            throw std::runtime_error("glimmer_dequant_tile_fp16 (sm75 16F) failed for qtype=" + std::to_string(qt));
+                        }
+                        const auto st = cublasGemmEx(
+                            w.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            tile_n, T, K, &alpha_h,
+                            panel, CUDA_R_16F, K,
+                            w.x_f16, CUDA_R_16F, K,
+                            &beta_h, y_f16, CUDA_R_16F, tile_n,
+                            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        if (st != CUBLAS_STATUS_SUCCESS) {
+                            throw CudaError("cublasGemmEx sm75 FP16-16F failed status=" + std::to_string(int(st)));
+                        }
+                        const int total = T * tile_n;
+                        k_f16_to_f32_rowscale<<<(total + 255) / 256, 256, 0, w.stream>>>(
+                            y_f16, y_f32, s_x, nvfp4_s, tile_n, T, N, row0);
+                    }
+                    ++dispatch_cnt.turing_pf16f;
+                    return;
+                }
+            }
+        }
+
+        // 4c-p61. Pascal sm_61 (GTX 1080 Ti / TITAN Xp / P40) 47-TOPS INT8 DP4A prefill (NOT sm_60 P100!).
+        //         Kicks in at T >= 96 where INT8 cublasGemmEx beats FP16 dequant+GEMM by ~1.93x (short PP T<=95 uses 2a-p61).
+        if (pascal61::is_pascal_sm61(w.sm_major, w.sm_minor) && pascal61::pascal_i8_prefill_enabled() &&
+            !d_ptr_is_tiled(mat) && T >= 96 && T <= 16384 && (K & 3) == 0 && (N & 3) == 0 && w.lt_ws != nullptr) {
+            auto* x_i8 = reinterpret_cast<int8_t*>(w.x_f16);
+            bool x_ready = (w.x_f16_fmt == ActBufFormat::Int8Row);
+            if (pascal61::run_pascal_sm61_i8_prefill(
+                    w.cublas, qt, mat.d_ptr, nvfp4_s, x_f32, x_i8, x_ready, y_f32, T, N, K,
+                    w.tile_deq_buf, w.tile_deq_pool_bytes, w.lt_ws, DeviceWorkspace::kLtWsBytes, w.stream)) {
+                w.x_f16_fmt = ActBufFormat::Int8Row;
+                w.q8_1_valid = false;
+                ++dispatch_cnt.pascal_i8_pf;
+                return;
+            }
+        }
+
+        // 4c. Pre-SM80 (SM75 / SM70 / SM60) FP16 Tensor Core / HFMA2 tiled prefill (full expanded pool!).
         if (w.x_f16_fmt != ActBufFormat::Fp16) {
             kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
             w.x_f16_fmt = ActBufFormat::Fp16;
             w.q8_1_valid = false;
         }
-        int max_tile_rows = static_cast<int>((DeviceWorkspace::kTileDeqPanelBytes / sizeof(__half)) /
+        int max_tile_rows = static_cast<int>((w.tile_deq_panel_bytes / sizeof(__half)) /
                                              static_cast<size_t>(K));
         if (max_tile_rows >= 64) max_tile_rows &= ~63;
         else if (max_tile_rows >= 16) max_tile_rows &= ~15;
@@ -5776,10 +6020,11 @@ struct GlimmerEngine::Impl {
         }
         const float alpha = nvfp4_s;
         const float beta = 0.0f;
+        const cublasGemmAlgo_t f16_algo = (w.sm_major >= 7) ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
         for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
             const int tile_n = std::min(max_tile_rows, N - row0);
             auto* panel = reinterpret_cast<__half*>(
-                w.tile_deq_buf + static_cast<size_t>(ti & 1) * DeviceWorkspace::kTileDeqPanelBytes);
+                w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
             const bool deq_ok = tiled_ext::is_any_inplace_tiled(mat.sm86_tiled_kind)
                 ? tiled_pf::launch_dequant_any_tiled_fp16(mat.sm86_tiled_kind, mat.d_ptr, panel, row0, tile_n, K, w.stream)
                 : (r4_tiled_ptr(mat) != nullptr
@@ -5796,7 +6041,7 @@ struct GlimmerEngine::Impl {
                 panel, CUDA_R_16F, K,
                 w.x_f16, CUDA_R_16F, K,
                 &beta, y_f32 + row0, CUDA_R_32F, N,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                CUBLAS_COMPUTE_32F, f16_algo);
             if (st != CUBLAS_STATUS_SUCCESS) {
                 throw CudaError("cublasGemmEx tiled FP16 prefill failed status=" + std::to_string(int(st)) +
                                 " qtype=" + std::to_string(qt));
@@ -5809,8 +6054,8 @@ struct GlimmerEngine::Impl {
     void run_gpu_ffn_slice(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
                            int T, int ff_dim, bool is_batched_decode) {
         const int H = model.cfg.n_embd;
-        // Native Blackwell sm_120a NVFP4 fused FFN Gate+Up -> SwiGLU -> ActBlk48 -> Down (T = 4..7, +0.0 MiB!).
-        if (T >= 4 && T <= 7 && use_nvfp4_fast(w) &&
+        // Native Blackwell NVFP4 fused FFN Gate+Up -> SwiGLU -> ActBlk48 -> Down (T=4..7 on sm_120, T=4..16 on GB10).
+        if (T >= 4 && T <= nvfp4_fast_max_t(w) && use_nvfp4_fast(w) &&
             lw.wffn_gate.nvfp4_prepacked && lw.wffn_up.nvfp4_prepacked && lw.wffn_down.nvfp4_prepacked &&
             lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
             lw.wffn_gate.nvfp4_kb16_pad == lw.wffn_up.nvfp4_kb16_pad &&
@@ -6433,8 +6678,45 @@ struct GlimmerEngine::Impl {
         if (ffn_fused_done) {
             reuse_dn = true;
         } else {
-            project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
-            project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
+            // Fused 2-matrix Volta (sm_70) v70 / tiles70 FFN Gate+Up (1 kernel launch, 1 activation read!).
+            bool volta_gu_done = false;
+            if (lw.wffn_gate.packed && lw.wffn_up.packed &&
+                lw.wffn_gate.packed_q4k() == lw.wffn_up.packed_q4k() &&
+                lw.wffn_gate.tiles_kind == lw.wffn_up.tiles_kind &&
+                lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
+                (T <= kMaxDraft || (T <= 256 && lw.wffn_gate.packed_q4k()))) {
+                const void* wp[2] = { lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr };
+                float* ys[2] = { w.ffn_g, w.ffn_u };
+                const int ns[2] = { ff_dim, ff_dim };
+                if (T == 1 && lw.wffn_gate.packed_q4k()) {
+                    if (!reuse_ffn_q8) {
+                        glimmer_quantize_q8_1(w.x_norm, w.q8_1, H, T, w.stream);
+                        w.q8_1_valid = true;
+                        w.x_f16_fmt = ActBufFormat::Invalid;
+                    }
+                    v70::q4k_vec(2, wp, ys, ns, w.q8_1, H, w.stream);
+                } else {
+                    if (w.x_f16_fmt != ActBufFormat::Fp16Perm) {
+                        v70::to_f16_perm(w.x_norm, w.x_f16, T * H, w.stream);
+                        w.x_f16_fmt = ActBufFormat::Fp16Perm;
+                        w.q8_1_valid = false;
+                    }
+                    if (T > kMaxDraft) {
+                        v70::q4k_wide(2, wp, ys, ns, w.x_f16, H, T, w.stream, volta_target_blocks, w.dev);
+                    } else if (lw.wffn_gate.packed_q4k()) {
+                        v70::q4k_block(2, wp, ys, ns, w.x_f16, H, T, w.stream, volta_target_blocks, w.dev);
+                    } else {
+                        tiles70::block(static_cast<tiles70::Kind>(lw.wffn_gate.tiles_kind), 2, wp, ys, ns,
+                                       w.x_f16, H, T, w.stream, volta_target_blocks, volta_tiles70_warps, w.dev);
+                    }
+                }
+                ++dispatch_cnt.volta_fused;
+                volta_gu_done = true;
+            }
+            if (!volta_gu_done) {
+                project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
+                project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
+            }
             if (can_fuse_dn_nvfp4 &&
                 nvfp4lt::launch_swiglu_quant_nvfp4_lt(
                     w.ffn_g, w.ffn_u, T, ff_dim,
@@ -7008,7 +7290,8 @@ struct GlimmerEngine::Impl {
                 return;
             }
         }
-        if (!tree_verify_kv_fallback_allowed(active_tree_verify, lkv)) {
+        if (!tree_verify_kv_fallback_allowed(active_tree_verify, lkv) &&
+            !(w.volta_split70_ok && lkv == KvMode::Q8_0 && do_split && T >= 1 && T <= kMaxDraft)) {
             throw std::runtime_error(
                 "DFlash-2 tree verify requires TC split-K attention for quantized KV mode " +
                 std::string(kv_mode_name(lkv)));
@@ -7040,7 +7323,8 @@ struct GlimmerEngine::Impl {
                                                                           kernels::split70::smem_bytes(8), w.stream>>>(
                             w.q, w.cache_k8[l], w.cache_v8[l],
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale, splits,
+                            td_ptr, tm_ptr);
                         GLIMMER_CUDA_CHECK(cudaGetLastError());
                     } else if (use_kv_split_rs && !active_tree_verify) {
                         ++dispatch_cnt.kv_split_rs;
@@ -7268,7 +7552,7 @@ struct GlimmerEngine::Impl {
                             w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                     }
                 } else if (do_split) {
-                    if (w.volta_split70_ok && !active_tree_verify && T >= 1 && T <= kMaxDraft) {
+                    if (w.volta_split70_ok && T >= 1 && T <= kMaxDraft) {
                         const dim3 g1_v70(static_cast<unsigned>((T + 7) / 8),
                                           static_cast<unsigned>(cfg.n_kv),
                                           static_cast<unsigned>(splits));
@@ -7276,7 +7560,8 @@ struct GlimmerEngine::Impl {
                                                                            kernels::split70::smem_bytes(8), w.stream>>>(
                             w.q, w.cache_k[l], w.cache_v[l],
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale, splits,
+                            td_ptr, tm_ptr);
                         GLIMMER_CUDA_CHECK(cudaGetLastError());
                     } else if (use_kv_split_rs && !active_tree_verify) {
                         ++dispatch_cnt.kv_split_rs;
@@ -7762,7 +8047,7 @@ struct GlimmerEngine::Impl {
                 lw.wgate.sm86_tiled_kind == q_tkind &&
                 ((kv_stacked && lw.wkv.sm86_tiled_kind == q_tkind) ||
                  (!kv_stacked && lw.wk.sm86_tiled_kind == q_tkind && lw.wv.sm86_tiled_kind == q_tkind));
-            if (nvfp4_all_qkvg && T >= 4 && T <= 7 && use_nvfp4_fast(w)) {
+            if (nvfp4_all_qkvg && T >= 4 && T <= nvfp4_fast_max_t(w) && use_nvfp4_fast(w)) {
                 auto* act48 = reinterpret_cast<uint8_t*>(w.x_f16);
                 bool q_ok = true;
                 if (w.x_f16_fmt != ActBufFormat::NvFp4Act48) {
@@ -8026,6 +8311,62 @@ struct GlimmerEngine::Impl {
                 } else {
                     project(w, lw.wk, w.x_norm, w.k, T, true);
                     project(w, lw.wv, w.x_norm, w.v, T, true);
+                }
+            } else if (lw.wq.packed && lw.wgate.packed &&
+                       lw.wq.packed_q4k() == lw.wgate.packed_q4k() &&
+                       lw.wq.tiles_kind == lw.wgate.tiles_kind &&
+                       (T <= kMaxDraft || (T <= 256 && lw.wq.packed_q4k()))) {
+                // Fused multi-matrix Volta (sm_70) v70 / tiles70 Q+K+V+Gate (nseg=2..4, 1 activation read!).
+                const bool kv_match = kv_stacked
+                    ? (lw.wkv.packed && lw.wkv.packed_q4k() == lw.wq.packed_q4k() && lw.wkv.tiles_kind == lw.wq.tiles_kind)
+                    : (lw.wk.packed && lw.wv.packed &&
+                       lw.wk.packed_q4k() == lw.wq.packed_q4k() && lw.wv.packed_q4k() == lw.wq.packed_q4k() &&
+                       lw.wk.tiles_kind == lw.wq.tiles_kind && lw.wv.tiles_kind == lw.wq.tiles_kind);
+                const void* wp[4] = {};
+                float* ys[4] = {};
+                int ns[4] = {};
+                int nseg = 0;
+                wp[nseg] = lw.wq.d_ptr; ys[nseg] = w.q; ns[nseg] = lw.wq.n_out; ++nseg;
+                if (kv_match) {
+                    if (kv_stacked) {
+                        wp[nseg] = lw.wkv.d_ptr; ys[nseg] = w.k; ns[nseg] = lw.wkv.n_out; ++nseg;
+                    } else {
+                        wp[nseg] = lw.wk.d_ptr; ys[nseg] = w.k; ns[nseg] = lw.wk.n_out; ++nseg;
+                        wp[nseg] = lw.wv.d_ptr; ys[nseg] = w.v; ns[nseg] = lw.wv.n_out; ++nseg;
+                    }
+                }
+                wp[nseg] = lw.wgate.d_ptr; ys[nseg] = w.attn_gate; ns[nseg] = lw.wgate.n_out; ++nseg;
+                const int Kq = lw.wq.n_in;
+                if (T == 1 && lw.wq.packed_q4k()) {
+                    if (!reuse_in_q8) {
+                        glimmer_quantize_q8_1(w.x_norm, w.q8_1, Kq, T, w.stream);
+                        w.q8_1_valid = true;
+                        w.x_f16_fmt = ActBufFormat::Invalid;
+                    }
+                    v70::q4k_vec(nseg, wp, ys, ns, w.q8_1, Kq, w.stream);
+                } else {
+                    if (w.x_f16_fmt != ActBufFormat::Fp16Perm) {
+                        v70::to_f16_perm(w.x_norm, w.x_f16, T * Kq, w.stream);
+                        w.x_f16_fmt = ActBufFormat::Fp16Perm;
+                        w.q8_1_valid = false;
+                    }
+                    if (T > kMaxDraft) {
+                        v70::q4k_wide(nseg, wp, ys, ns, w.x_f16, Kq, T, w.stream, volta_target_blocks, w.dev);
+                    } else if (lw.wq.packed_q4k()) {
+                        v70::q4k_block(nseg, wp, ys, ns, w.x_f16, Kq, T, w.stream, volta_target_blocks, w.dev);
+                    } else {
+                        tiles70::block(static_cast<tiles70::Kind>(lw.wq.tiles_kind), nseg, wp, ys, ns,
+                                       w.x_f16, Kq, T, w.stream, volta_target_blocks, volta_tiles70_warps, w.dev);
+                    }
+                }
+                ++dispatch_cnt.volta_fused;
+                if (!kv_match) {
+                    if (kv_stacked) {
+                        project(w, lw.wkv, w.x_norm, w.k, T, true);
+                    } else {
+                        project(w, lw.wk, w.x_norm, w.k, T, true);
+                        project(w, lw.wv, w.x_norm, w.v, T, true);
+                    }
                 }
             } else if (kv_stacked) {
                 project(w, lw.wq, w.x_norm, w.q, T, reuse_in_q8);
@@ -9047,7 +9388,7 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            if (M >= 4 && M <= 7 && use_nvfp4_fast(w) &&
+            if (M >= 4 && M <= nvfp4_fast_max_t(w) && use_nvfp4_fast(w) &&
                 dl.wq.nvfp4_prepacked && dl.wk.nvfp4_prepacked && dl.wv.nvfp4_prepacked) {
                 auto* act48 = reinterpret_cast<uint8_t*>(w.x_f16);
                 if (nvfp4fast::quant_f32_to_act48(w.df_prep, M, dl.wq.n_in, act48, w.stream) &&
@@ -9187,7 +9528,7 @@ struct GlimmerEngine::Impl {
                                   will_use_q8_1_proj(w, dl.wffn_down, M, false) &&
                                   !dl.wffn_down.nvfp4_prepacked &&
                                   !will_use_fp4_tc(w, dl.wffn_down, M);
-            if (M >= 4 && M <= 7 && use_nvfp4_fast(w) &&
+            if (M >= 4 && M <= nvfp4_fast_max_t(w) && use_nvfp4_fast(w) &&
                 dl.wffn_gate.nvfp4_prepacked && dl.wffn_up.nvfp4_prepacked && dl.wffn_down.nvfp4_prepacked &&
                 (I & 63) == 0 && (H & 63) == 0 && w.ffn_q8_1 != nullptr) {
                 auto* act_in = reinterpret_cast<uint8_t*>(w.x_f16);
@@ -9702,7 +10043,7 @@ struct GlimmerEngine::Impl {
                 lw.wgate.sm86_tiled_kind == pq_tkind &&
                 ((kv_stacked && lw.wkv.sm86_tiled_kind == pq_tkind) ||
                  (!kv_stacked && lw.wk.sm86_tiled_kind == pq_tkind && lw.wv.sm86_tiled_kind == pq_tkind));
-            if (p_nvfp4_all && B >= 4 && B <= 7 && use_nvfp4_fast(w)) {
+            if (p_nvfp4_all && B >= 4 && B <= nvfp4_fast_max_t(w) && use_nvfp4_fast(w)) {
                 auto* act48 = reinterpret_cast<uint8_t*>(w.x_f16);
                 bool q_ok = true;
                 if (w.x_f16_fmt != ActBufFormat::NvFp4Act48) {
@@ -11776,9 +12117,12 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     if (use_dflash) {
         const int df_verify_w = std::min(impl_->draft_offer_k + 1, impl_->model.df_cfg.block_size);
         const bool tree_kv_ok =
-            fatc::available(impl_->ws[0].sm_major, impl_->ws[0].sm_minor) &&
-            fatc::supports_kv_fmt(static_cast<int>(impl_->global_kv_fmt)) &&
-            fatc::supports_kv_fmt(static_cast<int>(impl_->swa_kv_fmt));
+            (fatc::available(impl_->ws[0].sm_major, impl_->ws[0].sm_minor) &&
+             fatc::supports_kv_fmt(static_cast<int>(impl_->global_kv_fmt)) &&
+             fatc::supports_kv_fmt(static_cast<int>(impl_->swa_kv_fmt))) ||
+            (impl_->ws[0].volta_split70_ok &&
+             (impl_->global_kv_mode == KvMode::Fp16 || impl_->global_kv_mode == KvMode::Q8_0) &&
+             (impl_->swa_kv_mode == KvMode::Fp16 || impl_->swa_kv_mode == KvMode::Q8_0));
         const bool use_tree_mode =
             (impl_->df2_selector == Df2SelectorMode::Tree) &&
             (greedy_fast || impl_->use_ze_spec) &&
@@ -11796,7 +12140,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             tree_kv_ok || (impl_->global_kv_mode == KvMode::Fp16 && impl_->swa_kv_mode == KvMode::Fp16);
         const bool adapt_any = adapt_linear || (use_tree_mode && impl_->df2_adaptive);
         const bool can_cond_loop =
-            condloop::available() && greedy_fast && !impl_->has_cpu_ffn &&
+            condloop::available() && condloop::device_supported(0) && greedy_fast && !impl_->has_cpu_ffn &&
             (impl_->df2_selector != Df2SelectorMode::Tree || tree_kv_ok_any) &&
             !impl_->model.selector_on_host && impl_->can_gpu_embed() && impl_->model.num_gpus == 1 &&
             !impl_->paged_batch_active && !impl_->kv_headmajor_fp16 && df_verify_w == condloop::kBlockSize &&

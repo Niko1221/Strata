@@ -86,7 +86,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
           set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90;120a;121a" CACHE STRING "CUDA architectures" FORCE)
         else()
-          set(CMAKE_CUDA_ARCHITECTURES "70;75;80;86;89;90" CACHE STRING "CUDA architectures" FORCE)
+          set(CMAKE_CUDA_ARCHITECTURES "61;70;75;80;86;89;90" CACHE STRING "CUDA architectures" FORCE)
         endif()
         message(STATUS "strata-glimmer: auto-selected CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} (CUDA ${CMAKE_CUDA_COMPILER_VERSION})")
       endif()
@@ -439,19 +439,28 @@ else()
     ${_glimmer_volta_srcs}
   )
 
-  # Blackwell sm_120a Wave-2 kernel bridge: compiled strictly for 120a ONLY so sm_70..sm_90 / sm_121a
-  # never compile sm_120a PTX (TMA / PDL / block-scaled MMA).
+  # Blackwell Wave-2 kernel bridge: compiled strictly for whichever of {120a, 121a} are requested
+  # so sm_61..sm_90 never compile Blackwell PTX (TMA / PDL / block-scaled MMA) while keeping
+  # sm_120 (BW_BIG/BW_SMALL) and sm_121 (DGX Spark GB10) cleanly separated at runtime.
   set(_glimmer_has_sm120_wave2 OFF)
+  set(_glimmer_w2_archs "")
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
     string(JOIN ";" _glimmer_arch_str ${CMAKE_CUDA_ARCHITECTURES})
     if(_glimmer_arch_str MATCHES "(^|;)120a?($|;)")
+      list(APPEND _glimmer_w2_archs "120a")
+    endif()
+    if(_glimmer_arch_str MATCHES "(^|;)121a?($|;)")
+      list(APPEND _glimmer_w2_archs "121a")
+    endif()
+    if(_glimmer_w2_archs)
       set(_glimmer_has_sm120_wave2 ON)
     endif()
   endif()
   if(_glimmer_has_sm120_wave2)
+    string(JOIN ";" _glimmer_w2_archs_str ${_glimmer_w2_archs})
     add_library(glimmer_sm120_wave2_obj OBJECT glimmer_sm120_wave2.cu)
     set_target_properties(glimmer_sm120_wave2_obj PROPERTIES
-      CUDA_ARCHITECTURES "120a"
+      CUDA_ARCHITECTURES "${_glimmer_w2_archs_str}"
       CUDA_STANDARD 20
       CUDA_STANDARD_REQUIRED ON
     )
@@ -464,7 +473,7 @@ else()
       set_target_properties(glimmer_sm120_wave2_obj PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
     endif()
     list(APPEND _glimmer_gpu_srcs $<TARGET_OBJECTS:glimmer_sm120_wave2_obj>)
-    message(STATUS "strata-glimmer: enabled Blackwell Wave-2 sm_120a kernel bridge")
+    message(STATUS "strata-glimmer: enabled Blackwell Wave-2 kernel bridge (archs=${_glimmer_w2_archs_str})")
   endif()
 endif()
 if(UNIX AND NOT APPLE)

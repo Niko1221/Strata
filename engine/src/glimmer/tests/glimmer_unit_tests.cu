@@ -2396,6 +2396,9 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
             if (impl.allow_sm61_dp4a(w)) {
                 CHECK_TRUE(w.q8_1_valid && w.x_f16_fmt == ActBufFormat::Invalid,
                            "DP4A Q4_K prefill must cache Q8_1 and invalidate the half buffer");
+            } else if (volta70::is_volta_sm70(w.sm_major, w.sm_minor) && volta70::hmma4p8c_ready(w.dev)) {
+                CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Invalid || w.x_f16_fmt == ActBufFormat::Fp16,
+                           "Volta 4P+8C HMMA reads x_f32 directly or falls back to FP16");
             } else {
                 CHECK_TRUE(w.x_f16_fmt == ActBufFormat::MxFp8 || w.x_f16_fmt == ActBufFormat::NvFp4Lt ||
                                w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16 ||
@@ -7409,6 +7412,355 @@ static void test_rank1_adapter_parity(const TempDir& tmp) {
     std::printf("[PASS] test_rank1_adapter_parity (k_rank1_add plain+gated <2e-5, BF16 safetensors, scale=0 bit-exact)\n");
 }
 
+static void test_pascal_sm61_dp4a_parity() {
+    SplitMix64 rng(0x61602026ULL);
+    constexpr int K = 512;
+    constexpr int N = 72; // non-multiple of 16 to test row-tail guards
+    const int qtypes[] = {8, 12, 14, 21, 18, 22, 17};
+    const int ts[] = {1, 3, 4, 8, 16};
+
+    std::vector<float> h_x(static_cast<size_t>(32) * K);
+    for (float& v : h_x) v = rng.uniform(-1.2f, 1.2f);
+    DeviceBuf<float> d_x(h_x.size());
+    d_x.upload(h_x);
+    DeviceBuf<uint8_t> d_q8(static_cast<size_t>(32) * (K / 32) * 36u);
+    glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, 32, 0);
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+    double worst_rel = 0.0;
+    for (int qt : qtypes) {
+        const auto raw_w = make_valid_quant_bytes(qt, K, N, rng);
+        std::vector<float> w_f32(static_cast<size_t>(N) * K);
+        const size_t rb = raw_w.size() / static_cast<size_t>(N);
+        for (int r = 0; r < N; ++r) {
+            CHECK_TRUE(strata::glimmer::dequant_row(qt, raw_w.data() + static_cast<size_t>(r) * rb,
+                                          w_f32.data() + static_cast<size_t>(r) * K, K),
+                       "dequant_row_to_f32 failed for pascal qt=" + std::to_string(qt));
+        }
+        DeviceBuf<uint8_t> d_w(raw_w.size());
+        d_w.upload(raw_w);
+        for (int T : ts) {
+            DeviceBuf<float> d_y(static_cast<size_t>(T) * N);
+            CHECK_TRUE(pascal61::launch_pascal_dp4a_proj(qt, d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, 0),
+                       "launch_pascal_dp4a_proj failed qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got = d_y.download();
+            double max_abs = 0.0, max_ref = 1e-6;
+            for (int t = 0; t < T; ++t) {
+                for (int r = 0; r < N; ++r) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        acc += static_cast<double>(w_f32[static_cast<size_t>(r) * K + k]) *
+                               static_cast<double>(h_x[static_cast<size_t>(t) * K + k]);
+                    }
+                    const float g = got[static_cast<size_t>(t) * N + r];
+                    CHECK_TRUE(std::isfinite(g), "non-finite pascal_dp4a output");
+                    max_abs = std::max(max_abs, std::abs(static_cast<double>(g) - acc));
+                    max_ref = std::max(max_ref, std::abs(acc));
+                }
+            }
+            const double rel = max_abs / max_ref;
+            worst_rel = std::max(worst_rel, rel);
+            CHECK_TRUE(rel < 0.05,
+                       "pascal_dp4a parity mismatch qt=" + std::to_string(qt) +
+                       " T=" + std::to_string(T) + " rel=" + std::to_string(rel));
+        }
+    }
+
+    // Verify Pascal sm_61 INT8 DP4A prefill helper (T = 32) across Q4_K, Q6_K, IQ3_S, NVFP4.
+    cublasHandle_t cb = nullptr;
+    CHECK_TRUE(cublasCreate(&cb) == CUBLAS_STATUS_SUCCESS, "cublasCreate failed");
+    DeviceBuf<int8_t> d_xi8(static_cast<size_t>(32) * K);
+    DeviceBuf<uint8_t> d_pool(16ull * 1024u * 1024u);
+    DeviceBuf<float> d_ws(16384u + 32768u);
+    DeviceBuf<float> d_y32(static_cast<size_t>(32) * N);
+    for (int qt : {12, 14, 21, 40}) {
+        const auto raw_w = make_valid_quant_bytes(qt, K, N, rng);
+        const float nv_s = (qt == 40) ? 0.65f : 1.0f;
+        std::vector<float> w_f32(static_cast<size_t>(N) * K);
+        const size_t rb = raw_w.size() / static_cast<size_t>(N);
+        for (int r = 0; r < N; ++r) {
+            CHECK_TRUE(strata::glimmer::dequant_row(qt, raw_w.data() + static_cast<size_t>(r) * rb,
+                                          w_f32.data() + static_cast<size_t>(r) * K, K),
+                       "dequant failed");
+            if (nv_s != 1.0f) {
+                for (int k = 0; k < K; ++k) w_f32[static_cast<size_t>(r) * K + k] *= nv_s;
+            }
+        }
+        DeviceBuf<uint8_t> d_w(raw_w.size());
+        d_w.upload(raw_w);
+        bool x_ready = false;
+        CHECK_TRUE(pascal61::run_pascal_sm61_i8_prefill(
+                       cb, qt, d_w.ptr, nv_s, d_x.ptr, d_xi8.ptr, x_ready, d_y32.ptr,
+                       32, N, K, d_pool.ptr, 16ull * 1024u * 1024u, d_ws.ptr,
+                       (16384u + 32768u) * sizeof(float), 0),
+                   "run_pascal_sm61_i8_prefill failed qt=" + std::to_string(qt));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto got = d_y32.download();
+        double max_abs = 0.0, max_ref = 1e-6;
+        for (int t = 0; t < 32; ++t) {
+            for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    acc += static_cast<double>(w_f32[static_cast<size_t>(r) * K + k]) *
+                           static_cast<double>(h_x[static_cast<size_t>(t) * K + k]);
+                }
+                const float g = got[static_cast<size_t>(t) * N + r];
+                CHECK_TRUE(std::isfinite(g), "non-finite pascal i8 prefill output");
+                max_abs = std::max(max_abs, std::abs(static_cast<double>(g) - acc));
+                max_ref = std::max(max_ref, std::abs(acc));
+            }
+        }
+        CHECK_TRUE((max_abs / max_ref) < 0.08,
+                   "pascal i8 prefill parity mismatch qt=" + std::to_string(qt) +
+                   " rel=" + std::to_string(max_abs / max_ref));
+    }
+    cublasDestroy(cb);
+    std::printf("[PASS] test_pascal_sm61_dp4a_parity (7 quants T=1..16 + INT8 prefill T=32, worst_rel=%.5f)\n",
+                worst_rel);
+}
+
+static void test_volta_sm70_i8h_and_hmma_parity(const cudaDeviceProp& prop) {
+    if (prop.major != 7 || prop.minor != 0 || !volta70::has_sm70_device_code(0)) {
+        CHECK_TRUE(!volta70::has_sm70_device_code(0) || (prop.major == 7 && prop.minor == 0),
+                   "has_sm70_device_code must return false on non-Volta GPUs");
+        std::printf("[SKIP] test_volta_sm70_i8h_and_hmma_parity (requires sm_70 device + sm_70 CUBIN)\n");
+        return;
+    }
+    SplitMix64 rng(0x70702026ULL);
+    constexpr int K = 512;
+    constexpr int N = 144; // non-multiple of 128 to exercise tail guards
+    const int qtypes[] = {8, 12, 13, 14, 40};
+
+    std::vector<float> h_x(static_cast<size_t>(64) * K);
+    for (float& v : h_x) v = rng.uniform(-1.0f, 1.0f);
+    DeviceBuf<float> d_x(h_x.size());
+    d_x.upload(h_x);
+    DeviceBuf<uint8_t> d_q8(static_cast<size_t>(16) * (K / 32) * 36u);
+    glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, 16, 0);
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+    double worst_rel_m884 = 0.0;
+    double worst_rel_4p8c = 0.0;
+    for (int qt : qtypes) {
+        const auto raw_w = make_valid_quant_bytes(qt, K, N, rng);
+        const float nv_s = (qt == 40) ? 0.37f : 1.0f;
+        std::vector<float> w_f32(static_cast<size_t>(N) * K);
+        const size_t rb = raw_w.size() / static_cast<size_t>(N);
+        for (int r = 0; r < N; ++r) {
+            CHECK_TRUE(strata::glimmer::dequant_row(qt, raw_w.data() + static_cast<size_t>(r) * rb,
+                                          w_f32.data() + static_cast<size_t>(r) * K, K),
+                       "dequant failed for volta qt=" + std::to_string(qt));
+            if (nv_s != 1.0f) {
+                for (int k = 0; k < K; ++k) w_f32[static_cast<size_t>(r) * K + k] *= nv_s;
+            }
+        }
+        DeviceBuf<uint8_t> d_w(raw_w.size());
+        d_w.upload(raw_w);
+        for (int T : {4, 8, 16}) {
+            DeviceBuf<float> d_y(static_cast<size_t>(T) * N);
+            CHECK_TRUE(volta70::launch_volta_i8h_m884(0, qt, d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, nv_s, 0),
+                       "launch_volta_i8h_m884 failed qt=" + std::to_string(qt));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got = d_y.download();
+            double max_abs = 0.0, max_ref = 1e-6;
+            for (int t = 0; t < T; ++t) {
+                for (int r = 0; r < N; ++r) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        acc += static_cast<double>(w_f32[static_cast<size_t>(r) * K + k]) *
+                               static_cast<double>(h_x[static_cast<size_t>(t) * K + k]);
+                    }
+                    const float g = got[static_cast<size_t>(t) * N + r];
+                    CHECK_TRUE(std::isfinite(g), "non-finite volta m884 output");
+                    max_abs = std::max(max_abs, std::abs(static_cast<double>(g) - acc));
+                    max_ref = std::max(max_ref, std::abs(acc));
+                }
+            }
+            const double rel = max_abs / max_ref;
+            worst_rel_m884 = std::max(worst_rel_m884, rel);
+            CHECK_TRUE(rel < 0.05,
+                       "volta m884 parity mismatch qt=" + std::to_string(qt) + " rel=" + std::to_string(rel));
+        }
+        if (volta70::hmma4p8c_ready(0)) {
+            for (int T : {32, 64}) {
+                DeviceBuf<float> d_y(static_cast<size_t>(T) * N);
+                CHECK_TRUE(volta70::launch_volta_hmma_4p8c(0, qt, d_w.ptr, d_x.ptr, d_y.ptr, K, N, T, nv_s, 0),
+                           "launch_volta_hmma_4p8c failed qt=" + std::to_string(qt));
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto got = d_y.download();
+                double max_abs = 0.0, max_ref = 1e-6;
+                for (int t = 0; t < T; ++t) {
+                    for (int r = 0; r < N; ++r) {
+                        double acc = 0.0;
+                        for (int k = 0; k < K; ++k) {
+                            acc += static_cast<double>(w_f32[static_cast<size_t>(r) * K + k]) *
+                                   static_cast<double>(h_x[static_cast<size_t>(t) * K + k]);
+                        }
+                        const float g = got[static_cast<size_t>(t) * N + r];
+                        CHECK_TRUE(std::isfinite(g), "non-finite volta 4p8c output");
+                        max_abs = std::max(max_abs, std::abs(static_cast<double>(g) - acc));
+                        max_ref = std::max(max_ref, std::abs(acc));
+                    }
+                }
+                const double rel = max_abs / max_ref;
+                worst_rel_4p8c = std::max(worst_rel_4p8c, rel);
+                CHECK_TRUE(rel < 0.03,
+                           "volta 4p8c parity mismatch qt=" + std::to_string(qt) + " rel=" + std::to_string(rel));
+            }
+        }
+    }
+    std::printf("[PASS] test_volta_sm70_i8h_and_hmma_parity (m884 worst_rel=%.5f, 4p8c worst_rel=%.5f)\n",
+                worst_rel_m884, worst_rel_4p8c);
+}
+
+static void test_turing_sm75_imma_and_prefill_parity(const cudaDeviceProp& prop) {
+    if (prop.major < 7 || (prop.major == 7 && prop.minor < 5)) {
+        std::printf("[SKIP] test_turing_sm75_imma_and_prefill_parity (requires sm_75+)\n");
+        return;
+    }
+    SplitMix64 rng(0x75752026ULL);
+    constexpr int K = 512;
+    constexpr int N = 72;
+    std::vector<float> h_x(static_cast<size_t>(32) * K);
+    for (float& v : h_x) v = rng.uniform(-1.1f, 1.1f);
+    DeviceBuf<float> d_x(h_x.size());
+    d_x.upload(h_x);
+    DeviceBuf<uint8_t> d_q8(static_cast<size_t>(32) * (K / 32) * 36u);
+    glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, 32, 0);
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+    double worst_rel = 0.0;
+    for (int qt : {8, 40}) {
+        const auto raw_w = make_valid_quant_bytes(qt, K, N, rng);
+        const float nv_s = (qt == 40) ? 0.42f : 1.0f;
+        std::vector<float> w_f32(static_cast<size_t>(N) * K);
+        const size_t rb = raw_w.size() / static_cast<size_t>(N);
+        for (int r = 0; r < N; ++r) {
+            CHECK_TRUE(strata::glimmer::dequant_row(qt, raw_w.data() + static_cast<size_t>(r) * rb,
+                                          w_f32.data() + static_cast<size_t>(r) * K, K),
+                       "dequant failed");
+            if (nv_s != 1.0f) {
+                for (int k = 0; k < K; ++k) w_f32[static_cast<size_t>(r) * K + k] *= nv_s;
+            }
+        }
+        DeviceBuf<uint8_t> d_w(raw_w.size());
+        d_w.upload(raw_w);
+        for (int T : {4, 8, 16, 32}) {
+            DeviceBuf<float> d_y(static_cast<size_t>(T) * N);
+            CHECK_TRUE(turing75::launch_turing_imma_verify(qt, d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, nv_s, 0),
+                       "launch_turing_imma_verify failed qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got = d_y.download();
+            double max_abs = 0.0, max_ref = 1e-6;
+            for (int t = 0; t < T; ++t) {
+                for (int r = 0; r < N; ++r) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        acc += static_cast<double>(w_f32[static_cast<size_t>(r) * K + k]) *
+                               static_cast<double>(h_x[static_cast<size_t>(t) * K + k]);
+                    }
+                    const float g = got[static_cast<size_t>(t) * N + r];
+                    CHECK_TRUE(std::isfinite(g), "non-finite turing imma output");
+                    max_abs = std::max(max_abs, std::abs(static_cast<double>(g) - acc));
+                    max_ref = std::max(max_ref, std::abs(acc));
+                }
+            }
+            const double rel = max_abs / max_ref;
+            worst_rel = std::max(worst_rel, rel);
+            CHECK_TRUE(rel < 0.05,
+                       "turing imma parity mismatch qt=" + std::to_string(qt) + " rel=" + std::to_string(rel));
+        }
+    }
+
+    // Verify Turing INT8 IMMA prefill helper (T=32).
+    cublasHandle_t cb = nullptr;
+    CHECK_TRUE(cublasCreate(&cb) == CUBLAS_STATUS_SUCCESS, "cublasCreate failed");
+    DeviceBuf<int8_t> d_xi8(static_cast<size_t>(32) * K);
+    DeviceBuf<uint8_t> d_pool(16ull * 1024u * 1024u);
+    DeviceBuf<float> d_sx(16384u);
+    DeviceBuf<float> d_sw(32768u);
+    DeviceBuf<float> d_y32(static_cast<size_t>(32) * N);
+    for (int qt : {12, 21, 40}) {
+        const auto raw_w = make_valid_quant_bytes(qt, K, N, rng);
+        const float nv_s = (qt == 40) ? 0.55f : 1.0f;
+        std::vector<float> w_f32(static_cast<size_t>(N) * K);
+        const size_t rb = raw_w.size() / static_cast<size_t>(N);
+        for (int r = 0; r < N; ++r) {
+            CHECK_TRUE(strata::glimmer::dequant_row(qt, raw_w.data() + static_cast<size_t>(r) * rb,
+                                          w_f32.data() + static_cast<size_t>(r) * K, K),
+                       "dequant failed");
+            if (nv_s != 1.0f) {
+                for (int k = 0; k < K; ++k) w_f32[static_cast<size_t>(r) * K + k] *= nv_s;
+            }
+        }
+        DeviceBuf<uint8_t> d_w(raw_w.size());
+        d_w.upload(raw_w);
+        bool x_ready = false;
+        auto deq_fn = [&](int row0, int tile_n, __half* dst) {
+            return glimmer_dequant_tile_fp16(qt, d_w.ptr, dst, row0, tile_n, K, 0);
+        };
+        CHECK_TRUE(turing75::run_turing_i8_prefill(
+                       cb, deq_fn, d_x.ptr, d_xi8.ptr, x_ready, d_sx.ptr, d_sw.ptr,
+                       d_pool.ptr, 16ull * 1024u * 1024u, d_y32.ptr, 32, N, K, nv_s, 0),
+                   "run_turing_i8_prefill failed qt=" + std::to_string(qt));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto got = d_y32.download();
+        double max_abs = 0.0, max_ref = 1e-6;
+        for (int t = 0; t < 32; ++t) {
+            for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    acc += static_cast<double>(w_f32[static_cast<size_t>(r) * K + k]) *
+                           static_cast<double>(h_x[static_cast<size_t>(t) * K + k]);
+                }
+                const float g = got[static_cast<size_t>(t) * N + r];
+                CHECK_TRUE(std::isfinite(g), "non-finite turing i8 prefill output");
+                max_abs = std::max(max_abs, std::abs(static_cast<double>(g) - acc));
+                max_ref = std::max(max_ref, std::abs(acc));
+            }
+        }
+        CHECK_TRUE((max_abs / max_ref) < 0.08,
+                   "turing i8 prefill parity mismatch qt=" + std::to_string(qt));
+    }
+    cublasDestroy(cb);
+    std::printf("[PASS] test_turing_sm75_imma_and_prefill_parity (Q8_0+NVFP4 m8n8k16 T=4..32 + INT8 prefill, worst_rel=%.5f)\n",
+                worst_rel);
+}
+
+static void test_gb10_sm121_policy_and_arch_fence() {
+    // Strict per-architecture separation across all 8 NVIDIA generations.
+    CHECK_TRUE(classify_cuda_arch(6, 0, 56, false)  == GlimmerArchClass::Pascal,  "sm_60 must classify as Pascal");
+    CHECK_TRUE(classify_cuda_arch(6, 1, 30, false)  == GlimmerArchClass::Pascal,  "sm_61 must classify as Pascal");
+    CHECK_TRUE(classify_cuda_arch(7, 0, 80, false)  == GlimmerArchClass::Volta,   "sm_70 must classify as Volta");
+    CHECK_TRUE(classify_cuda_arch(7, 5, 68, false)  == GlimmerArchClass::Turing,  "sm_75 must classify as Turing");
+    CHECK_TRUE(classify_cuda_arch(8, 6, 82, false)  == GlimmerArchClass::Ampere,  "sm_86 must classify as Ampere");
+    CHECK_TRUE(classify_cuda_arch(8, 9, 128, false) == GlimmerArchClass::Ada,     "sm_89 must classify as Ada");
+    CHECK_TRUE(classify_cuda_arch(12, 0, 48, false) == GlimmerArchClass::BwSmall, "sm_120 48 SMs must be BwSmall");
+    CHECK_TRUE(classify_cuda_arch(12, 0, 170, false)== GlimmerArchClass::BwBig,   "sm_120 170 SMs must be BwBig");
+    CHECK_TRUE(classify_cuda_arch(12, 1, 48, true)  == GlimmerArchClass::Gb10,    "sm_121 must be Gb10");
+
+    // Pascal sm_60 vs sm_61 separation (sm_60 P100 must NEVER hit sm_61 INT8 DP4A prefill).
+    CHECK_TRUE(pascal61::is_pascal(6, 0) && !pascal61::is_pascal_sm61(6, 0), "sm_60 must not be sm_61");
+    CHECK_TRUE(pascal61::is_pascal(6, 1) &&  pascal61::is_pascal_sm61(6, 1), "sm_61 must be sm_61");
+    CHECK_TRUE(!pascal61::is_pascal(7, 0), "sm_70 must not be Pascal");
+
+    // GB10 sm_121 vs sm_120 separation.
+    CHECK_TRUE(gb10::is_gb10(12, 1) && !gb10::is_gb10(12, 0), "GB10 check must separate sm_121 from sm_120");
+    CHECK_TRUE(gb10::allow_inplace_tiles(12, 1) && !gb10::allow_inplace_tiles(12, 0), "GB10 inplace tile policy");
+    CHECK_EQ(gb10::nvfp4_fast_max_t(12, 0), 7, "sm_120 nvfp4_fast_max_t must remain 7");
+    CHECK_EQ(gb10::nvfp4_fast_max_t(12, 1), 7, "sm_121 nvfp4_fast_max_t default must be 7 (T=16 uses cuBLASLt FP4 TMA)");
+    CHECK_EQ(gb10::preferred_kv_splits_t1(12, 1, 48, 2, 32), 24, "GB10 48-SM T=1 KV splits must be 24");
+    CHECK_EQ(gb10::preferred_kv_splits_t1(12, 0, 170, 2, 32), 32, "sm_120 must keep fallback KV splits");
+    CHECK_TRUE(!gb10::allow_cublaslt_nvfp4_prefill(12, 1), "GB10 must default cuBLASLt NVFP4 prefill OFF");
+    CHECK_TRUE(gb10::allow_cublaslt_nvfp4_prefill(12, 0), "sm_120 must allow cuBLASLt NVFP4 prefill");
+    // Verified zero-env silicon promotion defaults (real P40 / V100 / 2080 Ti / GB10 A/B).
+    CHECK_TRUE(pascal61::pascal_dp4a_enabled() && pascal61::pascal_i8_prefill_enabled(), "Pascal DP4A + INT8 PP default ON");
+    CHECK_TRUE(volta70::i8h_enabled() && !volta70::hmma4p8c_enabled(), "Volta i8h default ON, 4p8c opt-in OFF");
+    CHECK_TRUE(turing75::fp16_16f_prefill_enabled() && !turing75::imma_verify_enabled(), "Turing FP16-16F PP default ON, IMMA verify opt-in OFF");
+    std::printf("[PASS] test_gb10_sm121_policy_and_arch_fence (all 8 NVIDIA archs strictly separated)\n");
+}
+
 int main(int argc, char** argv) {
     std::string filter;
     for (int i = 1; i < argc; ++i) {
@@ -7485,6 +7837,10 @@ int main(int argc, char** argv) {
         run_if("test_tree_nongreedy_e2e_parity", [&]() { test_tree_nongreedy_e2e_parity(tmp); });
         run_if("test_tree_verify_kv_fallback_fail_closed", [&]() { test_tree_verify_kv_fallback_fail_closed(); });
         run_if("test_rank1_adapter_parity", [&]() { test_rank1_adapter_parity(tmp); });
+        run_if("test_pascal_sm61_dp4a_parity", [&]() { test_pascal_sm61_dp4a_parity(); });
+        run_if("test_volta_sm70_i8h_and_hmma_parity", [&]() { test_volta_sm70_i8h_and_hmma_parity(prop); });
+        run_if("test_turing_sm75_imma_and_prefill_parity", [&]() { test_turing_sm75_imma_and_prefill_parity(prop); });
+        run_if("test_gb10_sm121_policy_and_arch_fence", [&]() { test_gb10_sm121_policy_and_arch_fence(); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());

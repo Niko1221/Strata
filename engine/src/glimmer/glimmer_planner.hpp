@@ -248,7 +248,7 @@ inline GlimmerArchClass classify_cuda_arch(int sm_major, int sm_minor, int sm_co
     if (sm >= 80)  return GlimmerArchClass::Ampere;
     if (sm >= 75)  return GlimmerArchClass::Turing;
     if (sm >= 70)  return GlimmerArchClass::Volta;
-    if (sm >= 61)  return GlimmerArchClass::Pascal;
+    if (sm >= 60)  return GlimmerArchClass::Pascal;
     return GlimmerArchClass::Unknown;
 }
 
