@@ -158,6 +158,35 @@ test('#12655: macOS current Desktop + generic engine still offers Control and al
   assert.deepEqual(checked.body.offers.map(o => o.identity).sort(), [gId, nId, qId].sort());
 });
 
+test('fresh shape-engine install (status: installed) reports install note instead of already up to date', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'strata-install-summary-'));
+  try {
+    const note = 'Engine for Tencent Hy4.1-Flash 0.1.100 (cuda) is installed.';
+    const control = {
+      version: '0.1.100',
+      control: { python: 'py', cli: 'strata.py', dir },
+      readSnapshot: async () => ({ hardware: {}, models: [], installed: { models: [] }, engine: { usable: true }, updates: {} }),
+      update: async () => ({ ok: true, results: [{ component: 'strata-hy4', shape: 'hy4', status: 'installed', changed: true, note }] }),
+    };
+    const native = createNativeControl({ directory: dir, control, changed: () => {} });
+    try {
+      const job = native.operation('update-engine', { family: 'shape:hy4' });
+      const deadline = Date.now() + 5000;
+      let cur = native.state().jobs.find(j => j.id === job.id);
+      while (cur && cur.state === 'running' && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 25));
+        cur = native.state().jobs.find(j => j.id === job.id);
+      }
+      assert.equal(cur.state, 'done');
+      assert.equal(cur.summary, note);
+    } finally {
+      await native.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('#12672 & #12675: NemoChonk native settings strip forbidden penalties and run-config-check allows api_key_env', () => {
   const nemoOut = validateNativeSettings(
     { sampling: { temperature: 0.6, top_p: 0.95, repetition_penalty: 1.1, frequency_penalty: 0.1, presence_penalty: 0.2 } },

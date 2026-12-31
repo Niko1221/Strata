@@ -217,9 +217,25 @@ def main() -> int:
 
     split_count = int(meta.get("split.count") or 0)
     declared = meta.get("split.tensors.count")
-    first_layers = {int(m.group(1)) for t in r.tensors if (m := re.match(r"^blk\.(\d+)\.", t.name))}
+    first_names = {t.name for t in r.tensors}
+    first_layers = {int(m.group(1)) for name in first_names if (m := re.match(r"^blk\.(\d+)\.", name))}
     first_missing = [i for i in range(trunk) if i not in first_layers] if trunk >= 4 else []
-    need_siblings = split_count > 1 and bool(
+    # Deduplicated 2-shard Qwen4 GGUF catalog builds hold all trunk+MTP+core tensors in shard 1 and
+    # ONLY the shared per_layer_token_embd.weight in shard 2 (stored under a canonical shard-2 name
+    # and skipped by this tool anyway). Only require sibling shards when trunk/core tensors are missing
+    # or shard 2+ holds more than that single skipped PLE tensor (#12639 follow-up).
+    ple_only_in_shard2 = (
+        split_count == 2
+        and not first_missing
+        and "per_layer_token_embd.weight" not in first_names
+        and declared is not None
+        and int(declared) == len(r.tensors) + 1
+        and (
+            trunk < 4
+            or {"token_embd.weight", "output.weight", "output_norm.weight"} <= first_names
+        )
+    )
+    need_siblings = split_count > 1 and not ple_only_in_shard2 and bool(
         first_missing or (declared is not None and int(declared) > len(r.tensors)))
     readers = [r]
     if need_siblings:

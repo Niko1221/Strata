@@ -13688,7 +13688,7 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
     """Where a GGUF build (default UD-Q4_K_XL) lives on this PC, the same answer as qwen4_fit.advise gives for the other builds (the rule never recommends these builds): the trunk on the card, what does not fit
     in RAM, the PLE table (shard 2) in RAM or in the one pool.  Estimates (qwen4_fit.GGUF_*) where a file has no pin."""
     F = qwen4_fit
-    build = build if build in qwen4_family.GGUF_BUILDS else qwen4_family.GGUF_BUILD
+    build = build if qwen4_family.is_gguf_build(build) else qwen4_family.GGUF_BUILD
     choice = qwen4_family.gguf_ple_choice(build, ple)
     need, ram_need, mode = F.gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv or qwen4_family.kv_default(build), build=build)       # the one rule (qwen4_fit.gguf_plan)
     ple_note = None

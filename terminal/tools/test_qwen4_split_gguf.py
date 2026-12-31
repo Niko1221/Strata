@@ -244,6 +244,88 @@ class TrunkView(unittest.TestCase):
             self.assertIn("3 parts", out_buf.getvalue())
             self.assertFalse(out.exists())
 
+    def test_deduplicated_two_shard_ple_only_in_shard2_succeeds_without_sibling(self):
+        # Catalog 2-shard Qwen4 GGUFs (42/45 builds) deduplicate shard 2 under a canonical name,
+        # so shard 1 has all trunk+MTP+core tensors and split.tensors.count == len(tensors) + 1
+        # (the 1 missing tensor is per_layer_token_embd.weight, which this tool drops anyway).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = Path(td) / "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf"
+            out = Path(td) / "trunk40-UD-Q2_K_XL.gguf"
+            w = gguf.GGUFWriter(str(src), arch="qwen4exp")
+            meta = dict(META, **{"qwen4exp.block_count": 5, "qwen4exp.nextn_predict_layers": 1})
+            for key, val in meta.items():
+                w.add_key_value(key, val, gguf.GGUFValueType.UINT32)
+            w.add_key_value("qwen4exp.attention.compress_ratios", [0] * 5, gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.UINT32)
+            w.add_key_value("qwen4exp.attention.recurrent_layers", [1] * 5, gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.UINT32)
+            w.add_uint16("split.no", 0)
+            w.add_uint16("split.count", 2)
+            # 8 tensors in shard 1 + 1 skipped PLE tensor in deduplicated shard 2 = 9 total
+            w.add_key_value("split.tensors.count", 9, gguf.GGUFValueType.UINT32)
+            w.add_tensor("token_embd.weight", np.zeros((2, N), dtype=np.float32))
+            w.add_tensor("output.weight", np.zeros((2, N), dtype=np.float32))
+            w.add_tensor("output_norm.weight", np.zeros((N,), dtype=np.float32))
+            for layer in range(4):
+                w.add_tensor(f"blk.{layer}.plain.weight", np.full((3, N), layer + 1, dtype=np.float32))
+            w.add_tensor("blk.4.mtp.weight", np.full((2, N), 9, dtype=np.float32))
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+
+            argv = sys.argv
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out)]
+            out_buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out_buf):
+                    rc = SPLIT.main()
+            finally:
+                sys.argv = argv
+            self.assertEqual(rc, 0, out_buf.getvalue())
+            self.assertTrue(out.is_file())
+            r = gguf.GGUFReader(str(out))
+            names = {t.name for t in r.tensors}
+            self.assertEqual(r.fields["qwen4exp.block_count"].contents(), 4)
+            self.assertIn("token_embd.weight", names)
+            self.assertIn("output.weight", names)
+            self.assertIn("blk.3.plain.weight", names)
+            self.assertNotIn("blk.4.mtp.weight", names)
+            del names, r
+            gc.collect()
+
+    def test_two_shard_missing_core_tensor_without_sibling_is_still_refused(self):
+        # If a 2-shard split puts output.weight (not just PLE) into shard 2, missing shard 2 MUST still fail.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = Path(td) / "model-00001-of-00002.gguf"
+            out = Path(td) / "trunk.gguf"
+            w = gguf.GGUFWriter(str(src), arch="qwen4exp")
+            meta = dict(META, **{"qwen4exp.block_count": 5, "qwen4exp.nextn_predict_layers": 1})
+            for key, val in meta.items():
+                w.add_key_value(key, val, gguf.GGUFValueType.UINT32)
+            w.add_uint16("split.no", 0)
+            w.add_uint16("split.count", 2)
+            w.add_key_value("split.tensors.count", 8, gguf.GGUFValueType.UINT32)
+            w.add_tensor("token_embd.weight", np.zeros((2, N), dtype=np.float32))
+            w.add_tensor("output_norm.weight", np.zeros((N,), dtype=np.float32))
+            for layer in range(4):
+                w.add_tensor(f"blk.{layer}.plain.weight", np.zeros((3, N), dtype=np.float32))
+            w.add_tensor("blk.4.mtp.weight", np.zeros((2, N), dtype=np.float32))
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+
+            argv = sys.argv
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out)]
+            out_buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out_buf):
+                    rc = SPLIT.main()
+            finally:
+                sys.argv = argv
+            self.assertNotEqual(rc, 0)
+            self.assertIn("2 parts", out_buf.getvalue())
+            self.assertFalse(out.exists())
+
 
 def write_trailing_fixture(path: Path, rng: np.random.Generator) -> None:
     """A qwen4exp file in a community converter's shape (the Agentic387 fine-tune): the copied tensors are stored
