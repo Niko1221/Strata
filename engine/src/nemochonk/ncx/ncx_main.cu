@@ -714,7 +714,9 @@ struct Engine {
         if (prefill_lt) (void)cublasLtDestroy(prefill_lt);
 #endif
         if (arch_ready) (void)cudaDeviceSynchronize();
-        // Issue #11745: explicitly unregister pinned host vectors and release pinned host allocations before destruction.
+        // Issue #11745 / #12882: explicitly unregister pinned host vectors and release pinned host allocations before destruction.
+        if (h_lat_pin) { (void)cudaFreeHost(h_lat_pin); h_lat_pin = nullptr; h_lat_n = 0; }
+        if (h_ycpu_pin) { (void)cudaFreeHost(h_ycpu_pin); h_ycpu_pin = nullptr; h_ycpu_n = 0; }
         if (h_lat_registered && !h_lat.empty()) {
             (void)cudaHostUnregister(h_lat.data());
             h_lat_registered = false;
@@ -1455,6 +1457,12 @@ struct Engine {
     bool cpu_calib = false;  // sp-itl: fast link, CPU experts kept only if the timed CPU path beats the copy path
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
+    uint16_t* h_lat_pin = nullptr;   // #12882: page-aligned cudaMallocHost on Windows HIP (avoids hipHostRegister on MSVC heap)
+    float* h_ycpu_pin = nullptr;
+    size_t h_lat_n = 0, h_ycpu_n = 0;
+    uint16_t* h_lat_ptr() { return h_lat_pin ? h_lat_pin : h_lat.data(); }
+    size_t h_lat_len() const { return h_lat_pin ? h_lat_n : h_lat.size(); }
+    float* h_ycpu_ptr() { return h_ycpu_pin ? h_ycpu_pin : h_ycpu.data(); }
     bool h_lat_registered = false;
     bool h_ycpu_registered = false;
     float* d_ycpu = nullptr;
@@ -4131,10 +4139,14 @@ void Engine::setup_experts() {
                 if (tb_gib <= 9.0) base_reserve_gib = std::min(base_reserve_gib, 0.20);
                 else if (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 14.5) base_reserve_gib = std::max(base_reserve_gib, 2.75);
                 else if (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 11.0) base_reserve_gib = std::max(base_reserve_gib, 1.50);
+                else if (arch.cls == ncx::ArchClass::RDNA3 && tb_gib >= 14.5) base_reserve_gib = std::max(base_reserve_gib, 1.75);
+                else if (arch.cls == ncx::ArchClass::RDNA3 && tb_gib >= 11.0) base_reserve_gib = std::max(base_reserve_gib, 1.25);
                 else if (tb_gib >= 11.0 && tb_gib <= 16.5) base_reserve_gib = std::max(base_reserve_gib, 0.85);
             } else {
                 const double wddm_floor = (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 14.5) ? 3.25
                                         : (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 11.0) ? 2.00
+                                        : (arch.cls == ncx::ArchClass::RDNA3 && tb_gib >= 14.5) ? 2.25
+                                        : (arch.cls == ncx::ArchClass::RDNA3 && tb_gib >= 11.0) ? 1.75
                                         : (tb_gib >= 11.0 ? 1.15 : 0.75);
                 base_reserve_gib = std::max(base_reserve_gib, wddm_floor);
             }
@@ -5068,13 +5080,37 @@ void Engine::setup_experts() {
                 ? std::max<size_t>(cpu_t * TOPK, (size_t)std::min<int>((int)cpu_t_alloc * TOPK, (cpu_short_max_t > 128) ? 1024 : (int)CPU_SHORT_MAX_JOBS))
                 : (cpu_t * TOPK);
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
-            h_lat.assign(cpu_t_alloc * LAT, 0);
             h_zf.assign(cpu_t_alloc * LAT, 0.f);
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+            // #12882: on Windows AMD HIP (PAL/WDDM), hipHostRegister on unaligned MSVC std::vector heap buffers
+            // (192 KiB h_lat / 1.5 MiB h_ycpu in SHORT_PREFILL_HYBRID) triggers async launch failures (719).
+            // Allocate genuine page-aligned pinned host buffers via cudaMallocHost instead.
+            if (cudaMallocHost(&h_lat_pin, cpu_t_alloc * LAT * sizeof(uint16_t)) == cudaSuccess && h_lat_pin) {
+                std::memset(h_lat_pin, 0, cpu_t_alloc * LAT * sizeof(uint16_t));
+                h_lat_n = cpu_t_alloc * LAT;
+            } else {
+                (void)cudaGetLastError();
+                h_lat_pin = nullptr;
+                h_lat_n = 0;
+                h_lat.assign(cpu_t_alloc * LAT, 0);
+            }
+            if (cudaMallocHost(&h_ycpu_pin, cpu_jobs_cap * LAT * sizeof(float)) == cudaSuccess && h_ycpu_pin) {
+                std::memset(h_ycpu_pin, 0, cpu_jobs_cap * LAT * sizeof(float));
+                h_ycpu_n = cpu_jobs_cap * LAT;
+            } else {
+                (void)cudaGetLastError();
+                h_ycpu_pin = nullptr;
+                h_ycpu_n = 0;
+                h_ycpu.assign(cpu_jobs_cap * LAT, 0.f);
+            }
+#else
+            h_lat.assign(cpu_t_alloc * LAT, 0);
             h_ycpu.assign(cpu_jobs_cap * LAT, 0.f);
             // P13 (#11142): pin h_lat and h_ycpu on BOTH CUDA and HIP so async D2H/H2D never stalls the host thread.
             h_lat_registered = (cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable) == cudaSuccess);
             h_ycpu_registered = (cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable) == cudaSuccess);
             if (!h_lat_registered || !h_ycpu_registered) (void)cudaGetLastError();
+#endif
             d_ycpu = dalloc<float>(cpu_jobs_cap * LAT);
             d_cpidx = dalloc<int>(cpu_jobs_cap);
             if (cpu_mapped) {
@@ -5655,7 +5691,7 @@ void Engine::setup_experts() {
                          cpu_max_pinned, cpu_max_pageable, async_promo ? "on" : "off", promo_budget, admit_margin);
             // #12645: Calibrate amortized batch CPU throughput (whole-unit mode) so short prefills (T = 9..cpu_short_max_t)
             // self-balance missing RAM-backed experts across CPU cores and PCIe+GPU in parallel with zero env vars.
-            if (!arch.integrated && link_gbs > 0.0 && cpu_short_max_t > 8 && h_lat.size() >= (size_t)9 * LAT) {
+            if (!arch.integrated && link_gbs > 0.0 && cpu_short_max_t > 8 && h_lat_len() >= (size_t)9 * LAT) {
                 const int nb_target = std::min(24, std::max(8, cpool->threads() * 2));
                 std::vector<int> spick;
                 spick.reserve((size_t)nb_target);
@@ -5735,7 +5771,8 @@ void Engine::setup_experts() {
         // Windows WDDM / RDNA2 (#10343, #12671): flush the seeding queue periodically so thousands of queued
         // H2D copies never trip WDDM TDR / ULF (tighter 32-slab cadence on Windows RDNA2).
 #if defined(_WIN32)
-        const int seed_flush_mask = (arch.cls == ncx::ArchClass::RDNA2) ? 31 : 63;
+        // #12671 / #12882: tighter 32-slab flush cadence across all Windows HIP discrete GPUs (RDNA2/RDNA3/RDNA4).
+        const int seed_flush_mask = arch.integrated ? 63 : 31;
 #else
         const int seed_flush_mask = 63;
 #endif
@@ -6008,10 +6045,13 @@ void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
 
 void Engine::kv_ensure(int upto) {
 #if defined(STRATA_USE_HIP)
-    if (hip_dyn_kv && upto > kv_cap_ctx) {
+    // #12882: add +256 split-KV / indexer tile alignment margin (matching ensure_kv_for) so kernels reading
+    // masked tiles past pos + T near a power-of-two boundary (e.g. 8192) never overrun hipMalloc KV buffers.
+    const int eff_upto = std::min(max_ctx, upto + 256);
+    if (hip_dyn_kv && eff_upto > kv_cap_ctx) {
         int new_cap = kv_cap_ctx > 0 ? kv_cap_ctx : 8192;
-        while (new_cap < upto && new_cap < max_ctx) new_cap = std::min(max_ctx, new_cap * 2);
-        if (new_cap < upto) new_cap = std::min(max_ctx, upto);
+        while (new_cap < eff_upto && new_cap < max_ctx) new_cap = std::min(max_ctx, new_cap * 2);
+        if (new_cap < eff_upto) new_cap = std::min(max_ctx, eff_upto);
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
         const size_t ik_rb = (size_t)IDX_HD * sizeof(bf16);
         const size_t kc_b = ((size_t)new_cap * kv_rb + 255u) & ~size_t{255};
@@ -6158,7 +6198,9 @@ void Engine::kv_ensure(int upto) {
             std::exit(2);
         }
 
-        // Fallback: plain hipMalloc (e.g. tier.full or forced growth)
+        // Fallback: plain hipMalloc (e.g. tier.full or forced growth).
+        // #12882: never pass sub-pointers of tier.d_pool to cudaFree when hip_dyn_kv_borrowed is true!
+        const bool was_borrowed = hip_dyn_kv_borrowed;
         for (auto& l : L) {
             if (l.mixer != 2) continue;
             Dsa& d = l.dsa;
@@ -6173,10 +6215,20 @@ void Engine::kv_ensure(int upto) {
                 CK(cudaMemcpyAsync(nikc, d.ikc, (size_t)pos * ik_rb, cudaMemcpyDeviceToDevice, st));
                 CK(cudaStreamSynchronize(st));
             }
-            if (d.kc && d.kc != d.kc_init) CK(cudaFree(d.kc));
-            if (d.vc && d.vc != d.vc_init) CK(cudaFree(d.vc));
-            if (d.ikc && d.ikc != d.ikc_init) CK(cudaFree(d.ikc));
+            if (!was_borrowed) {
+                if (d.kc && d.kc != d.kc_init) CK(cudaFree(d.kc));
+                if (d.vc && d.vc != d.vc_init) CK(cudaFree(d.vc));
+                if (d.ikc && d.ikc != d.ikc_init) CK(cudaFree(d.ikc));
+            }
             d.kc = nkc; d.vc = nvc; d.ikc = nikc;
+        }
+        if (was_borrowed) {
+            // Re-enable borrowed pool tail only on kv_trim; pointers now live in standalone hipMalloc buffers.
+            hip_dyn_kv_borrowed = false;
+            kv_ev.clear();
+            kv_old_nhot = 0;
+            kv_pool_end = 0;
+            kv_pool_lo = 0;
         }
         kv_cap_ctx = new_cap;
         std::fprintf(stderr, "[kv] dynamic HIP KV grown to %d tokens (%.2f MiB hipMalloc fallback)\n",
@@ -8185,7 +8237,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 std::memcpy(h_cpidx_m, pp.cpair.data(), pp.cpair.size() * 4);
                 ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), xs.y, st);
             } else {
-                CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), pp.cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(d_ycpu, h_ycpu_ptr(), pp.cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
                 copy_cpidx(pp.cpair);
                 ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
             }
@@ -8198,7 +8250,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     const bool decode_like = (T <= 8);
     const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
     const bool use_cpu_short = cpool && !decode_like && T > 8 && T <= cpu_short_max_t &&
-                               (size_t)T * LAT <= h_lat.size() && cpu_short_job_s > 0.0 &&
+                               (size_t)T * LAT <= h_lat_len() && cpu_short_job_s > 0.0 &&
                                cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0) &&
                                !peer && !record_hist && !arch.integrated && link_gbs > 0.0 &&
                                taps_dir.empty() && !sub_cb;
@@ -8213,7 +8265,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-        if (use_cpu || use_cpu_short) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        if (use_cpu || use_cpu_short) CK(cudaMemcpyAsync(h_lat_ptr(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         ncx::launch_expert_prep(d_latent, T, xs, st);
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
 #if defined(STRATA_USE_HIP)
@@ -8456,7 +8508,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     cjobs.clear();
     cpair.clear();
     if (!cpu_list.empty()) {
-        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        const uint16_t* lat_p = h_lat_ptr();
+        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(lat_p[(size_t)i]);
         for (int e : cpu_list) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];
@@ -8484,7 +8537,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 j.flags = h_tab_meta[(size_t)g].flags | ncx::NCX_CPUX_FLAG_IMMUTABLE_W1;
                 j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
                 j.zh = nullptr;
-                j.y = ((cpu_mapped && T <= 8) ? h_ycpu_m : h_ycpu.data()) + cjobs.size() * LAT;
+                j.y = ((cpu_mapped && T <= 8) ? h_ycpu_m : h_ycpu_ptr()) + cjobs.size() * LAT;
                 cjobs.push_back(j);
                 cpair.push_back(p);
             }
@@ -8720,7 +8773,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
             ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)cjobs.size(), xs.y, st);
         } else {
-            CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_ycpu, h_ycpu_ptr(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
             copy_cpidx(cpair);
             ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
         }

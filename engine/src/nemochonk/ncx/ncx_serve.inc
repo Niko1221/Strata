@@ -847,6 +847,13 @@ struct NcxBatchSampler {
             init_ok = true;
         } else {
             (void)cudaGetLastError();
+            if (d_max) { (void)cudaFree(d_max); d_max = nullptr; }
+            if (d_cnt) { (void)cudaFree(d_cnt); d_cnt = nullptr; }
+            if (h_cnt) { (void)cudaFreeHost(h_cnt); h_cnt = nullptr; }
+            if (d_cands) { (void)cudaFree(d_cands); d_cands = nullptr; }
+            if (h_cands) { (void)cudaFreeHost(h_cands); h_cands = nullptr; }
+            if (d_hists) { (void)cudaFree(d_hists); d_hists = nullptr; }
+            if (d_cuts) { (void)cudaFree(d_cuts); d_cuts = nullptr; }
         }
         return init_ok;
     }
