@@ -230,7 +230,16 @@ bool run(int fmt) {
         append(ref, ident, step, kc, vc, s, fmt, nullptr);
         const bool seed = fmt == k::kKvInt8 && pos < 131 && k::kv_stream_prime_enabled();
         append(slots, seed ? ident : m.page_table, step, kc, vc, s, fmt, &host.p);
-        if (seed && pos == 130) k::kv_stream_publish_prefix(m, 131 / s.page_size, nullptr);
+        if (seed && (pos == 63 || pos == 127 || pos == 130)) {
+            const int64_t complete = (pos + 1) / s.page_size;
+            k::kv_stream_publish_prefix(m, complete, nullptr);
+            ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "prefix map");
+            ck(cudaMemcpy(sb.data(), m.slot_block, n_slots * 4, cudaMemcpyDeviceToHost), "prefix slots");
+            for (int64_t i = 0; i < n_blocks; ++i)
+                if (pt[i] != (i < complete ? i : -1)) ++bad;
+            for (int64_t i = 0; i < n_slots; ++i)
+                if (sb[i] != (i < complete ? i : -1)) ++bad;
+        }
         if (pos % 131 != 130 && pos != N - 1) continue;
         // a batch: n_q queries at the last n_q positions (as a verify window), each with its own selection
         const int n_q = 1 + (int) (rng() % NQ);

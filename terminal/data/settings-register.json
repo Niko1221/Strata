@@ -54926,7 +54926,7 @@
    "last_date": "2026-12-09",
    "status": "opt-in",
    "owner": "kernels",
-   "note": "1 enables vectorized streamed KV resolution and copy. 2 also fills resident slots during the first aligned INT8 prompt chunk when it fits. Only complete pages enter the map.",
+   "note": "1 enables vectorized streamed KV resolution and copy. 2 also fills resident slots during the first aligned INT8 prompt chunk when it fits. In a cold single-stage CUDA Q4 Lite run, later aligned chunks can read those slots directly if the entire prompt fits. Only complete pages enter the map.",
    "retire_after": "",
    "retired_in": ""
   },
