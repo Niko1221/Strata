@@ -2839,8 +2839,8 @@ class StrataEngine:
                 if line.startswith("BDONE "):
                     confirmed = True
                     reason = line.split()[3:4]
-                    if reason == ["nonfinite"] or (getattr(self, "nemochonk_engine", False)
-                                                   and reason in (["cancel"], ["context_memory"])):
+                    if reason in (["nonfinite"], ["error"]) or (getattr(self, "nemochonk_engine", False)
+                                                                and reason in (["cancel"], ["context_memory"])):
                         tail = []
                     break
             if not confirmed:
@@ -3423,7 +3423,8 @@ class StrataEngine:
                 elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
-                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                    solo = (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                            and not (not embeddings and (self.info or {}).get("lanes")))   # strata-glimmer lanes: a slot drafts as well
                 if solo and not exclusive_images and c is None and getattr(self, "muse_engine", False) and self.batch > 1:
                     # PR #11650: Muse burst grace — concurrent arrivals encode prompts a few ms apart.
                     if self._get_encode_pending() <= 0:
@@ -3836,6 +3837,11 @@ class StrataEngine:
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        if f[3:4] == ["error"]:                  # a request lane failed and the engine runs on (see its log)
+                            self.slot_held[slot] = []
+                            lane_err = EngineDied("the engine could not finish this request in its lane (see the engine log)")
+                            lane_err.restarts = False
+                            raise lane_err
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
@@ -3901,6 +3907,7 @@ class StrataEngine:
                 self._quarantine_control(undrained, born, lines_q, slot if undrained == "BADM" else None, holding)
                 holding, handed = False, True
             bdone_in = False
+            bdone_bad = False      # that BDONE said error / nonfinite: the slot keeps nothing
             # (#7491) a consumer that stops at the budget as the engine does (BGEN carries `left`) takes the slot's BDONE here too:
             # the background wait only frees the slot, so its decode time was never counted
             if phase == "slot" and slot is not None and out and (out[-1] in self.batch_eos_ids or len(out) >= int(max_new)) and self.gen == born:
@@ -3909,6 +3916,7 @@ class StrataEngine:
                     self._apply_bdone(bd.split())
                     admission_pending = False
                     bdone_in = True
+                    bdone_bad = bd.split()[3:4] in (["error"], ["nonfinite"])
             ended_on_yield = bool(yielded_legs and self.last is yielded_legs[-1])
             if admission_pending and isinstance(self.last, dict) and (self.last is not admission_before or carry):
                 # A background drain owns the rest. The admission's one token and time are not this request's totals.
@@ -3965,7 +3973,7 @@ class StrataEngine:
                     held[slot] = list(prompt)
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    lost = ncx and bd.split()[3:4] in (["cancel"], ["context_memory"])
+                    lost = bdone_bad or (ncx and bd.split()[3:4] in (["cancel"], ["context_memory"]))
                     held[slot] = stream[:-1] if stream and not lost else []
                     with self.slot_cv:
                         self._check_slot_cache(slot, held)
@@ -4022,6 +4030,9 @@ class StrataEngine:
             # A history can omit the empty thinking suffix of the last request.
             n = self.slot_turn[b]
             return n if 0 < n < len(prompt) and n <= len(h) and prompt[:n] == h[:n] else 0
+        if (getattr(self, "info", None) or {}).get("lanes"):   # lanes: the engine rolls back up to 2,048 tokens
+            lo = self._slot_agree(b, prompt, agreed)
+            return lo if len(h) - lo <= 2048 and 2 * lo >= len(h) else 0
         if getattr(self, "inkling_engine", False):
             # the engine's prompt-end checkpoint (ink_serve.h prompt_ckpt_prefix): the previous prompt but its last token, or, with
             # --tail-role-token (effort_position "end", the app's default) and a prompt that ends with a level turn, the prompt up to the
@@ -4066,7 +4077,8 @@ class StrataEngine:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
-        if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
+        if (patience_until is not None and time.monotonic() < patience_until
+                and (getattr(self, "inkling_engine", False) or (getattr(self, "info", None) or {}).get("lanes"))):   # lanes: each slot holds its own text
             # a second pass of a request (the thinking budget's wrap-up: the prompt plus what the first pass wrote plus the wrap-up) arrives while
             # the first pass's slot is still being released: it waits for that slot, instead of taking the only free one (the chat's) and wiping it
             for b in range(self.batch):

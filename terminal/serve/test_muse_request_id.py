@@ -44,6 +44,19 @@ class RequestId(unittest.TestCase):
         e._pump()
         self.assertEqual(e.slot_q[0].get_nowait(), "BT 0 6\n")
 
+    def test_glimmer_lanes_slot_prefix_rollback_window(self):
+        """PR #12498: Glimmer multi-GPU request lanes roll back up to 2,048 tokens when >=50% matches."""
+        e = engine([], {"lanes": 2})
+        e.slot_held = [list(range(100))]
+        e.nemochonk_engine = False
+        e.inkling_engine = False
+        # 80 tokens match, 20 rolled back (<= 2048 and 2*80 >= 100) -> reuses 80
+        prompt_hit = list(range(80)) + [999] * 30
+        self.assertEqual(e._slot_prefix(0, prompt_hit, {}), 80)
+        # Only 30 tokens match (2*30 < 100) -> 0
+        prompt_miss = list(range(30)) + [999] * 80
+        self.assertEqual(e._slot_prefix(0, prompt_miss, {}), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
