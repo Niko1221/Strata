@@ -871,6 +871,12 @@ public:
         return 0;
     }
 
+    int min_prefill_tokens_per_slot() const noexcept override {
+        // #7021 / INK-14: Keep concurrent prompt bursts from fracturing into tiny slices per slot that fall off fast prefill kernels.
+        const int ec = effective_chunk();
+        return (ec > 0) ? std::min(ec, 512) : 512;
+    }
+
     bool supports_bco_prewarm() const noexcept override {
         return r9700_ != nullptr && r9700_->cfg.async_ckpt;
     }
@@ -3747,9 +3753,120 @@ public:
         return cap;
     }
 
+    // #7021 / INK-14: If a batch mixes 1-token decode slots with multi-token prefill slots (or multiple concurrent prefill slots),
+    // split decode rows into one pure decode sub-batch and each prefill slot into its own contiguous single-slot sub-batch so
+    // decode never enters prefill kernels and prefill never leaves fast contiguous FlashAttn/RDNA4 kernels.
+    bool split_mixed_batch(const StepBatch& batch, std::vector<std::vector<int>>& groups) const {
+        groups.clear();
+        const int B = batch.n_tokens;
+        if (B <= 1) return false;
+        std::vector<int> counts(max_slots_, 0);
+        int n_slots_present = 0;
+        for (int b = 0; b < B; ++b) {
+            const int s = batch.slot_ids[b];
+            if (s < 0 || s >= max_slots_) return false;
+            if (counts[s]++ == 0) ++n_slots_present;
+        }
+        if (n_slots_present <= 1) return false;
+        int n_dec = 0, n_pf_slots = 0;
+        for (int s = 0; s < max_slots_; ++s) {
+            if (counts[s] == 1) ++n_dec;
+            else if (counts[s] > 1) ++n_pf_slots;
+        }
+        if (n_pf_slots == 0) return false;  // pure multi-slot decode batch (all distinct 1-token rows)
+        if (n_dec > 0) {
+            std::vector<int> dec_idxs;
+            dec_idxs.reserve(n_dec);
+            for (int b = 0; b < B; ++b) {
+                if (counts[batch.slot_ids[b]] == 1) dec_idxs.push_back(b);
+            }
+            groups.push_back(std::move(dec_idxs));
+        }
+        std::vector<int> slot_to_grp(max_slots_, -1);
+        for (int b = 0; b < B; ++b) {
+            const int s = batch.slot_ids[b];
+            if (counts[s] > 1) {
+                if (slot_to_grp[s] < 0) {
+                    slot_to_grp[s] = static_cast<int>(groups.size());
+                    groups.emplace_back();
+                    groups.back().reserve(counts[s]);
+                }
+                groups[slot_to_grp[s]].push_back(b);
+            }
+        }
+        return groups.size() > 1;
+    }
+
+    static StepBatch slice_indexed_batch(const StepBatch& batch, const std::vector<int>& idxs) {
+        StepBatch sub;
+        const int n = static_cast<int>(idxs.size());
+        sub.n_tokens = n;
+        sub.slot_ids.resize(n);
+        sub.pos.resize(n);
+        sub.token_ids.resize(n);
+        sub.img_embed_idx.resize(n);
+        sub.want_logits.resize(n);
+        for (int i = 0; i < n; ++i) {
+            const int b = idxs[i];
+            sub.slot_ids[i] = batch.slot_ids[b];
+            sub.pos[i] = batch.pos[b];
+            sub.token_ids[i] = batch.token_ids[b];
+            sub.img_embed_idx[i] = batch.img_embed_idx[b];
+            sub.want_logits[i] = batch.want_logits[b];
+        }
+        sub.img_embeds = batch.img_embeds;
+        sub.capture_taps = batch.capture_taps;
+        sub.sampled_rows = batch.sampled_rows;
+        return sub;
+    }
+
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
         const int B_tot = batch.n_tokens;
         if (B_tot <= 0) return true;
+        std::vector<std::vector<int>> mixed_groups;
+        if (split_mixed_batch(batch, mixed_groups)) {
+            const int V = c_.vocab_unpadded;
+            const int D = c_.hidden;
+            std::vector<int> orig_want(B_tot, -1);
+            int total_want = 0;
+            for (int b = 0; b < B_tot; ++b) if (batch.want_logits[b]) orig_want[b] = total_want++;
+            if (taps_out) {
+                for (int k = 0; k < 4; ++k) taps_out->taps[k].resize(static_cast<size_t>(B_tot) * D);
+            }
+            std::vector<float> sub_logits;
+            for (const auto& grp : mixed_groups) {
+                StepBatch sub = slice_indexed_batch(batch, grp);
+                const int sub_want = sub.count_logits();
+                if (logits_out && sub_want > 0) sub_logits.resize(static_cast<size_t>(sub_want) * V);
+                TapCapture sub_taps;
+                if (!forward_batch(sub, (logits_out && sub_want > 0) ? sub_logits.data() : nullptr,
+                                   taps_out ? &sub_taps : nullptr, err)) {
+                    return false;
+                }
+                if (logits_out && sub_want > 0) {
+                    int w = 0;
+                    for (size_t i = 0; i < grp.size(); ++i) {
+                        if (sub.want_logits[i]) {
+                            const int ow = orig_want[grp[i]];
+                            std::memcpy(logits_out + static_cast<size_t>(ow) * V,
+                                        sub_logits.data() + static_cast<size_t>(w) * V,
+                                        static_cast<size_t>(V) * sizeof(float));
+                            ++w;
+                        }
+                    }
+                }
+                if (taps_out) {
+                    for (int k = 0; k < 4; ++k) {
+                        for (size_t i = 0; i < grp.size(); ++i) {
+                            std::memcpy(taps_out->taps[k].data() + static_cast<size_t>(grp[i]) * D,
+                                        sub_taps.taps[k].data() + i * D,
+                                        static_cast<size_t>(D) * sizeof(float));
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         // A prompt checkpoint is only valid while nothing below its seq_len is written again.
         if (!ckpts_.empty()) {
             for (int b = 0; b < B_tot; ++b) {
@@ -3817,6 +3934,37 @@ public:
         out.idx.clear();
         out.finite.clear();
         if (B_tot <= 0) return true;
+        std::vector<std::vector<int>> mixed_groups;
+        if (split_mixed_batch(batch, mixed_groups)) {
+            std::vector<int> orig_want(B_tot, -1);
+            int total_want = 0;
+            for (int b = 0; b < B_tot; ++b) if (batch.want_logits[b]) orig_want[b] = total_want++;
+            const int K = out.k;
+            out.rows = total_want;
+            out.val.assign(static_cast<size_t>(total_want) * K, -1e30f);
+            out.idx.assign(static_cast<size_t>(total_want) * K, 0);
+            out.finite.assign(total_want, 1);
+            for (const auto& grp : mixed_groups) {
+                StepBatch sub = slice_indexed_batch(batch, grp);
+                CandRows sub_out;
+                if (!forward_batch_cand(sub, sub_out, err)) return false;
+                int w = 0;
+                for (size_t i = 0; i < grp.size(); ++i) {
+                    if (sub.want_logits[i] && w < sub_out.rows) {
+                        const int ow = orig_want[grp[i]];
+                        std::memcpy(out.val.data() + static_cast<size_t>(ow) * K,
+                                    sub_out.val.data() + static_cast<size_t>(w) * K,
+                                    static_cast<size_t>(K) * sizeof(float));
+                        std::memcpy(out.idx.data() + static_cast<size_t>(ow) * K,
+                                    sub_out.idx.data() + static_cast<size_t>(w) * K,
+                                    static_cast<size_t>(K) * sizeof(int32_t));
+                        out.finite[ow] = sub_out.finite[w];
+                        ++w;
+                    }
+                }
+            }
+            return true;
+        }
         if (!ckpts_.empty()) {
             for (int b = 0; b < B_tot; ++b) {
                 const int s = batch.slot_ids[b];
@@ -8360,8 +8508,11 @@ private:
                 }
             }
         }
-        // 0.2.23 default: the verify batches of the drafter (rec_slot >= 0) run with exact rows; only the fast kernel set drops that
-        const ExactRowsScope exact_scope(exact_rows_, exact_verify_enabled_ && rec_slot >= 0 && !r9700_v2());
+        // 0.2.23 default: the verify batches of the drafter (rec_slot >= 0) run with exact rows; only the fast kernel set drops that.
+        // #7086: Decode steps of 2..4 distinct slots (one row each) take the same exact-row kernels, so a slot that decodes next to
+        // other slots gets the bits it gets alone (the B = 2..8 GEMVs otherwise round X and W to FP16).
+        const bool exact_dec = all_distinct_slots && rec_slot < 0 && B >= 2 && B <= 4 && !r9700_v2();
+        const ExactRowsScope exact_scope(exact_rows_, exact_verify_enabled_ && (rec_slot >= 0 || exact_dec) && !r9700_v2());
 
         bool is_contiguous_single_slot = (!all_distinct_slots && n_groups == 1 && B >= 16);
         for (int b = 1; b < B && is_contiguous_single_slot; ++b) {
@@ -9218,6 +9369,19 @@ private:
                                 q_dim, r_dim, kv_dim, tot_n, ns, D);
                         }
                         sink_done = sink_is_f32;
+                    } else if (exact_rows_ && exact_dec && D <= 4096 && (D & 7) == 0) {
+                        const int ns = sink_is_f32 ? c_.n_head : 0;
+                        const size_t lds = static_cast<size_t>(B) * D * sizeof(float);
+                        const float* wsk = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
+                        float* osk = sink_is_f32 ? sinks : nullptr;
+                        if (B == 2) {
+                            k_bf16_gemvm_qkvrg<2><<<(tot_n + ns + 7) / 8, 256, lds, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, k_raw, v_raw, wsk, osk, q_dim, r_dim, kv_dim, tot_n, ns, B, D);
+                        } else {
+                            k_bf16_gemvm_qkvrg<4><<<(tot_n + ns + 7) / 8, 256, lds, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, k_raw, v_raw, wsk, osk, q_dim, r_dim, kv_dim, tot_n, ns, B, D);
+                        }
+                        sink_done = sink_is_f32;
                     } else {
                         launch_bf16_opt(w_cat, q_in, nullptr, cat_out, B, tot_n, D);
                         k_split_qkvrg<<<dim3(((tot_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
@@ -9245,6 +9409,19 @@ private:
                                 sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
                                 sink_is_f32 ? sinks : nullptr,
                                 q_dim, r_dim, kv_dim, qrg_n, ns, D);
+                        }
+                        sink_done = sink_is_f32;
+                    } else if (exact_rows_ && exact_dec && D <= 4096 && (D & 7) == 0) {
+                        const int ns = sink_is_f32 ? c_.n_head : 0;
+                        const size_t lds = static_cast<size_t>(B) * D * sizeof(float);
+                        const float* wsk = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
+                        float* osk = sink_is_f32 ? sinks : nullptr;
+                        if (B == 2) {
+                            k_bf16_gemvm_qkvrg<2><<<(qrg_n + ns + 7) / 8, 256, lds, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, nullptr, nullptr, wsk, osk, q_dim, r_dim, kv_dim, qrg_n, ns, B, D);
+                        } else {
+                            k_bf16_gemvm_qkvrg<4><<<(qrg_n + ns + 7) / 8, 256, lds, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, nullptr, nullptr, wsk, osk, q_dim, r_dim, kv_dim, qrg_n, ns, B, D);
                         }
                         sink_done = sink_is_f32;
                     } else {
@@ -10167,6 +10344,23 @@ private:
                     reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
                     reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
                     cur, bsave, D, q_dim);
+            } else if (!use_r9700_q8_wo && !use_halo_sf4_wo && !use_halo_q8_wo && exact_rows_ && exact_dec && q_dim <= 4096 && (q_dim & 7) == 0 && trunk_bf16_.count(wo_key) > 0) {
+                const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
+                float* bsave = nullptr;
+                if (ip % c_.block_size == 0) {
+                    bsave = reinterpret_cast<float*>(sc_blocks_[n_blocks].dev_ptr);
+                    blk_ptrs.push_back(bsave);
+                    ++n_blocks;
+                }
+                const size_t lds = static_cast<size_t>(B) * q_dim * sizeof(float);
+                const float* sw = reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr);
+                uint16_t* hp = reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride);
+                const int32_t* sids = reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr);
+                if (B == 2) {
+                    k_bf16_gemvm_wo_sconv<2><<<(D + 7) / 8, 256, lds, stream_>>>(bf16_ptr(wo_key), aout, sw, sids, hp, cur, bsave, B, D, q_dim);
+                } else {
+                    k_bf16_gemvm_wo_sconv<4><<<(D + 7) / 8, 256, lds, stream_>>>(bf16_ptr(wo_key), aout, sw, sids, hp, cur, bsave, B, D, q_dim);
+                }
             } else {
                 if (use_r9700_q8_wo) {
                     launch_r9700_q8_wo(ip, B, aout, oproj, /*fuse_post=*/false, nullptr, nullptr, nullptr, nullptr, nullptr, r9700_any_quant_aout);
