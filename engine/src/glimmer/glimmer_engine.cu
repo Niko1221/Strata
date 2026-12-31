@@ -1483,6 +1483,7 @@ struct GlimmerEngine::Impl {
     bool disable_tc16 = false;
     bool use_q4k_group_repack = false;
     bool use_kvq_tc_split = false;
+    bool use_kv_split_rs = false;
     bool use_batch_sync_consolidate = false;
     bool volta_pack_q4k = true;
     bool volta_tiles70 = true;
@@ -2297,6 +2298,7 @@ struct GlimmerEngine::Impl {
           disable_tc16(opts.disable_tc16 || flags.no_tc16),
           use_q4k_group_repack(flags.q4k_group_repack),
           use_kvq_tc_split(flags.kvq_tc_split),
+          use_kv_split_rs(flags.kv_split_rs_override != 0),
           use_batch_sync_consolidate(flags.batch_sync_consolidate),
           volta_pack_q4k(flags.pack_q4k),
           volta_tiles70(flags.tiles70),
@@ -6228,6 +6230,16 @@ struct GlimmerEngine::Impl {
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
                             w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale, splits);
                         GLIMMER_CUDA_CHECK(cudaGetLastError());
+                    } else if (use_kv_split_rs) {
+                        if (use_fast_exp2) {
+                            kernels::k_gqa_attention_q8_split_s1_rs<true><<<g1, 256, 0, w.stream>>>(
+                                w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        } else {
+                            kernels::k_gqa_attention_q8_split_s1_rs<false><<<g1, 256, 0, w.stream>>>(
+                                w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        }
                     } else if (use_fast_exp2) {
                         kernels::k_gqa_attention_q8_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
@@ -6453,6 +6465,16 @@ struct GlimmerEngine::Impl {
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
                             w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale, splits);
                         GLIMMER_CUDA_CHECK(cudaGetLastError());
+                    } else if (use_kv_split_rs) {
+                        if (use_fast_exp2) {
+                            kernels::k_gqa_attention_fp16_split_s1_rs<true><<<g1, 256, 0, w.stream>>>(
+                                w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        } else {
+                            kernels::k_gqa_attention_fp16_split_s1_rs<false><<<g1, 256, 0, w.stream>>>(
+                                w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        }
                     } else if (use_fast_exp2) {
                         kernels::k_gqa_attention_fp16_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
