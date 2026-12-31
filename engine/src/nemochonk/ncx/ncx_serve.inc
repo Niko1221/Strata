@@ -181,43 +181,31 @@ static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size
     return i;
 }
 
-// Uninitialized host buffer for parked DSA KV snapshots (#12645): avoids single-threaded zero-fill
-// page faults in std::vector<uint8_t>::resize() (up to ~130-200 ms on 16K prompts). Large snapshots
-// are 2 MiB aligned so Linux can back them with huge pages when some are free, but they are not
-// madvise(MADV_HUGEPAGE)d: with the default defrag=madvise that makes every fault compact memory
-// first, and parking 60K tokens took up to 14 s once the page cache had filled the RAM.
+static NcxParkArena g_park_arena;  // reserved by run_serve_ncx with --conversation-cache-reserve
+
+// Uninitialized host buffer for parked DSA KV snapshots (#12645): a block of the arena above when it is on, else plain
+// malloc. Not madvise(MADV_HUGEPAGE)d: with Linux's default defrag=madvise every fault then compacts memory first, and
+// parking 60K tokens took up to 14 s once the page cache had filled the RAM.
 struct NcxRawBuf {
     uint8_t* ptr = nullptr;
     size_t len = 0;
+    bool in_arena = false;
     NcxRawBuf() = default;
     ~NcxRawBuf() { clear(); }
     NcxRawBuf(const NcxRawBuf&) = delete;
     NcxRawBuf& operator=(const NcxRawBuf&) = delete;
-    NcxRawBuf(NcxRawBuf&& o) noexcept : ptr(o.ptr), len(o.len) { o.ptr = nullptr; o.len = 0; }
-    NcxRawBuf& operator=(NcxRawBuf&& o) noexcept {
-        if (this != &o) { clear(); ptr = o.ptr; len = o.len; o.ptr = nullptr; o.len = 0; }
-        return *this;
-    }
     void clear() noexcept {
-        if (ptr) { std::free(ptr); ptr = nullptr; }
+        if (ptr && in_arena) g_park_arena.give(ptr);
+        else if (ptr) std::free(ptr);
+        ptr = nullptr;
         len = 0;
     }
     void resize(size_t n) {
         if (n == len) return;
         clear();
         if (n == 0) return;
-#if defined(__linux__)
-        if (n >= (4u << 20)) {
-            void* p = nullptr;
-            const size_t n_al = (n + 4095u) & ~size_t{4095u};
-            if (posix_memalign(&p, 2u << 20, n_al) == 0 && p != nullptr) {
-                ptr = static_cast<uint8_t*>(p);
-                len = n;
-                return;
-            }
-        }
-#endif
-        ptr = static_cast<uint8_t*>(std::malloc(n));
+        in_arena = g_park_arena.on();
+        ptr = in_arena ? g_park_arena.take(n) : static_cast<uint8_t*>(std::malloc(n));
         if (!ptr) throw std::bad_alloc();
         len = n;
     }
@@ -893,7 +881,8 @@ static std::string ncx_pct_decode(const std::string& s) {
 #include "ncx_batch.inc"
 
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
-                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
+                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024,
+                         bool conv_reserve = false) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
     struct Q {
         std::mutex mu;
@@ -942,6 +931,21 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         conv_min_tokens = std::max(16, conv_min_tokens);
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
+        if (conv_reserve) {
+            // CBA: 3/4 of the cache is reserved for the K/V, the rest is left to the checkpoints (~28 MiB each, still on the
+            // heap): that is their share at 16K-60K tokens. Give the checkpoints blocks of the arena too if they ever matter.
+            const size_t want = (size_t)conv_cache_mib * 1048576ull / 4 * 3;
+            const double ta = now_s();
+            void* mem = nullptr;
+            if (cudaHostAlloc(&mem, want, cudaHostAllocDefault) == cudaSuccess && mem) {
+                g_park_arena.base = static_cast<uint8_t*>(mem);
+                g_park_arena.size = want;
+                std::fprintf(stderr, "[ncx] conv-cache: %zu MiB of pinned RAM reserved in %.1f s\n", want >> 20, now_s() - ta);
+            } else {
+                (void)cudaGetLastError();
+                std::fprintf(stderr, "[ncx] conv-cache: could not reserve %zu MiB of pinned RAM, allocating on demand\n", want >> 20);
+            }
+        }
     }
 #if defined(STRATA_USE_HIP)
     const char* backend = "hip";
@@ -1036,8 +1040,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
         }
         const size_t need = ncx_park_need_bytes(e, len_i, toks, cur_imgs, slot_cks);
-        if (need > conv_cache_bytes) return;
-        while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
+        size_t n_dsa = 0;
+        for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
+        const size_t kv_need = n_dsa * ncx_dsa_kv_layer_bytes(e, len_i);
+        if (need > conv_cache_bytes || (g_park_arena.on() && kv_need > g_park_arena.size)) return;
+        while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes || !g_park_arena.fits(kv_need)) {
             size_t victim = parked.size();
             for (size_t i = 0; i < parked.size(); ++i) {
                 const uint64_t pid = parked[i]->id;
@@ -1051,7 +1058,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const double tp0 = now_s();
         std::shared_ptr<NcxParkedConv> p = std::make_shared<NcxParkedConv>();
-        if (!ncx_park_save(e, *p, toks, cur_imgs, slot_cks, consume_cks, len_i, slot, &park_staging)) return;
+        if (!ncx_park_save(e, *p, toks, cur_imgs, slot_cks, consume_cks, len_i, slot, g_park_arena.on() ? nullptr : &park_staging)) return;
         p->id = ++next_park_id;
         p->prompt_len = (prompt_len_hint > 0 && (size_t)prompt_len_hint <= len) ? prompt_len_hint : len_i;
         p->used = ++park_clock;
@@ -1141,7 +1148,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             const double tr0 = now_s();
             size_t h2d_bytes = 0;
             bool mtp_restored = false;
-            if (!ncx_park_restore(e, *target, *ck, h2d_bytes, mtp_restored, slot, false, &park_staging))
+            if (!ncx_park_restore(e, *target, *ck, h2d_bytes, mtp_restored, slot, false, g_park_arena.on() ? nullptr : &park_staging))
                 return -1;
             std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (slot %d, %.1f MiB H2D) in %.1f ms\n",
                          reused, slot, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
@@ -1444,7 +1451,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             bool mtp_restored = false;
             const double tr0 = now_s();
             size_t h2d_bytes = 0;
-            if (!ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes, mtp_restored, 0, true, &park_staging)) {
+            if (!ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes, mtp_restored, 0, true, g_park_arena.on() ? nullptr : &park_staging)) {
                 e.reset();
                 e.mtp.reset_ring(0);
                 live.clear();
