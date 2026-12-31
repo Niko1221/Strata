@@ -109,6 +109,8 @@ COMPILED = Geometry()
 KNOWN_SHAPES = {
     "q4_lite": Geometry(n_embd=2048, n_layers=40, n_head=16, n_head_kv=2, ssm_v_heads=32, ssm_conv_channels=8192,
                         ssm_value_dim=4096, hc_lr=256, n_expert=256, n_expert_used=8, n_ff=512, n_ff_shexp=512),
+    "agnes31": Geometry(n_embd=2048, n_layers=48, n_head=16, n_head_kv=2, ssm_v_heads=32, ssm_conv_channels=8192,
+                        ssm_value_dim=4096, hc_lr=256, n_expert=256, n_expert_used=8, n_ff=512, n_ff_shexp=512),
     "q4_mid": Geometry(n_embd=3072, n_layers=48, n_head=32, n_head_kv=2, ssm_v_heads=64, ssm_conv_channels=12288,
                        ssm_value_dim=8192, hc_lr=384, n_expert=256, n_expert_used=8, n_ff=1024, n_ff_shexp=1024),
     "q4_big": Geometry(n_embd=4096, n_layers=60, n_head=32, n_head_kv=2, ssm_v_heads=64, ssm_conv_channels=12288,
@@ -424,7 +426,8 @@ def check_layout(tensors: dict[str, list[int]], g: Geometry, complete: bool) -> 
                 mixed.append("%s with %s" % (mk, ak if ak in tensors else bk))
                 mixed_names.add(mk)
     missing = sorted(n for n in wanted if n not in tensors)
-    reshaped = [{"name": n, "got": tensors[n], "want": s} for n, s in wanted.items() if n in tensors and list(tensors[n]) != s]
+    reshaped = [{"name": n, "got": tensors[n], "want": s} for n, s in wanted.items()
+                if n in tensors and list(tensors[n]) not in (s, s + [1])]   # Agnes stores ffn_gate_inp_shexp as [N, 1]
     extra, known = [], []
     for n in sorted(tensors):
         if n in wanted or n in mixed_names:
