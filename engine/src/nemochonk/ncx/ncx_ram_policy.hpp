@@ -1,0 +1,94 @@
+// ncx_ram_policy.hpp - Pure host RAM, Windows commit-limit (#12023), and Windows CUDA WDDM pinned-tier (#12479) sizing rules.
+// Header-only, zero GPU dependencies so unit tests cover every Windows/Linux edge case directly.
+// Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace ncx {
+
+// Windows commit safety margin (GiB) kept free so runtime allocations (conversation cache, serve vectors, tool chats)
+// never exhaust the Windows pagefile commit limit and throw uncaught std::bad_alloc / 0xE06D7363 (#12023, mirroring DSv4.1 70d8bb85a3).
+inline double win_commit_margin_gib(double total_commit_gib, bool vision_cpu) {
+    const double base = vision_cpu ? 8.0 : 6.0;
+    const double frac = (total_commit_gib > 0.0 && std::isfinite(total_commit_gib)) ? (total_commit_gib * 0.08) : 0.0;
+    return std::max(base, frac);
+}
+
+// Usable Windows commit headroom (GiB) after keeping the safety margin free.
+inline double win_commit_usable_gib(double avail_commit_gib, double total_commit_gib, bool vision_cpu) {
+    if (!(avail_commit_gib > 0.0) || !std::isfinite(avail_commit_gib)) return 0.0;
+    return std::max(0.0, avail_commit_gib - win_commit_margin_gib(total_commit_gib, vision_cpu));
+}
+
+// Windows discrete CUDA WDDM safe auto-pinning cap (GiB): stays cleanly below WDDM's 50%-of-RAM shared GPU memory cliff
+// so auto pinned allocation never triggers CUDA 13.3+'s CUDA_ERROR_ALREADY_MAPPED (208) context-poisoning bug (#12479).
+inline double win_cuda_wddm_pin_cap_gib(double total_phys_gib, double avail_phys_gib, double kv_headroom_gib, bool vision_cpu) {
+    const double slice_cap = avail_phys_gib >= 32.0 ? 28.0 : 22.0;
+    if (!(total_phys_gib > 0.0) || !std::isfinite(total_phys_gib)) return slice_cap;
+    const double wddm_shared_cap = total_phys_gib * 0.50;
+    const double reserve = 1.5 + std::max(0.0, kv_headroom_gib) + (vision_cpu ? 1.5 : 0.0);
+    const double safe_wddm = std::max(0.0, wddm_shared_cap - reserve);
+    return std::min(slice_cap, safe_wddm);
+}
+
+// True when a Windows CUDA pinned allocation error indicates WDDM ceiling/poison (2=OOM, 208=CUDA_ERROR_ALREADY_MAPPED,
+// 712=cudaErrorHostMemoryAlreadyRegistered) where retrying cudaMallocHost / half-slice risks poisoning later allocations (#12479).
+inline bool is_wddm_pin_stop_error(int rc) {
+    return rc == 2 || rc == 208 || rc == 712;
+}
+
+// Compute effective pinned RAM budget (GiB), enforcing Windows commit headroom (#12023) on both auto and explicit --ram-gib.
+// Pass commit_usable_gib < 0 on non-commit-limited OSes (Linux/macOS) or when NCX_NO_COMMIT_CAP=1.
+inline double compute_pinned_budget_gib(double ram_gib_arg, double avail_phys_gib, double keep_gib,
+                                        double total_phys_gib, double kv_headroom_gib,
+                                        bool is_windows, bool is_hip, bool integrated, bool uma_ram_tier_env,
+                                        bool vision_cpu, double commit_usable_gib, bool* clamped_by_commit = nullptr) {
+    if (clamped_by_commit) *clamped_by_commit = false;
+    double budget = ram_gib_arg;
+    if (budget < 0.0) {
+        budget = std::max(0.0, avail_phys_gib - keep_gib);
+        if (is_windows) {
+            if (integrated && !uma_ram_tier_env) {
+                budget = 0.0;
+            } else if (!is_hip) {
+                const double cap = win_cuda_wddm_pin_cap_gib(total_phys_gib, avail_phys_gib, kv_headroom_gib, vision_cpu);
+                if (budget > cap) budget = cap;
+            } else {
+                const double cap = avail_phys_gib >= 32.0 ? 28.0 : 22.0;
+                if (budget > cap) budget = cap;
+            }
+        }
+    }
+    if (budget > 0.0 && commit_usable_gib >= 0.0 && std::isfinite(commit_usable_gib) && budget > commit_usable_gib) {
+        if (clamped_by_commit) *clamped_by_commit = true;
+        budget = commit_usable_gib;
+    }
+    return std::max(0.0, budget);
+}
+
+// Compute effective auto pageable RAM overflow budget (GiB):
+// - Always respects physical RAM headroom (`avail_phys_gib - pg_keep_gib`) AND Windows commit headroom (`commit_usable_gib >= 0`).
+// - When `ram_total_env_gib >= 0` (`NCX_RAM_TOTAL_GIB`), caps total `pinned + pageable <= ram_total_env_gib`.
+// - Otherwise when explicit `--ram-gib` (`ram_gib_arg > 0`) was given, caps total `pinned + pageable <= ram_gib_arg` (#12023)
+//   so `--ram-gib` bounds BOTH pinned and pageable tiers instead of silently overflowing unbounded pageable memory.
+inline double compute_pageable_budget_gib(double ram_gib_arg, double pinned_gib, double avail_phys_gib, double pg_keep_gib,
+                                          double commit_usable_gib, double ram_total_env_gib,
+                                          bool* clamped_by_commit = nullptr) {
+    if (clamped_by_commit) *clamped_by_commit = false;
+    double pg = std::max(0.0, avail_phys_gib - pg_keep_gib);
+    if (commit_usable_gib >= 0.0 && std::isfinite(commit_usable_gib) && pg > commit_usable_gib) {
+        if (clamped_by_commit) *clamped_by_commit = true;
+        pg = commit_usable_gib;
+    }
+    if (ram_total_env_gib >= 0.0 && std::isfinite(ram_total_env_gib)) {
+        pg = std::min(pg, std::max(0.0, ram_total_env_gib - pinned_gib));
+    } else if (ram_gib_arg > 0.0 && std::isfinite(ram_gib_arg)) {
+        pg = std::min(pg, std::max(0.0, ram_gib_arg - pinned_gib));
+    }
+    return std::max(0.0, pg);
+}
+
+}  // namespace ncx

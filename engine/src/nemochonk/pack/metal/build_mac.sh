@@ -51,6 +51,23 @@ if [ ! -f "$READER_OBJ" ] || [ "$NC_SRC/nemochonk_file.cpp" -nt "$READER_OBJ" ];
     clang++ -mcpu=apple-m1 -std=c++20 -O2 -I"$ENGINE_ROOT/include" -I"$ZSTD_DIR" -c "$NC_SRC/nemochonk_file.cpp" -o "$READER_OBJ"
 fi
 
+# #11505: portable CPU Pixtral vision encoder (ncx_pack + ncx_vision_img + ncx_vision_cpu)
+NCX_SRC="$ENGINE_ROOT/src/nemochonk/ncx"
+STB_DIR="$ENGINE_ROOT/third_party/stb"
+VIS_OBJS=()
+for vsrc in \
+    "$NCX_SRC/ncx_pack.cpp" \
+    "$NCX_SRC/ncx_vision_img.cpp" \
+    "$NCX_SRC/ncx_vision_cpu.cpp"; do
+    vbase="$(basename "$vsrc" .cpp)"
+    vobj="$OBJ_DIR/${vbase}.o"
+    if [ ! -f "$vobj" ] || [ "$vsrc" -nt "$vobj" ]; then
+        clang++ -mcpu=apple-m1 -std=c++20 -O3 -I"$NCX_SRC" -I"$ENGINE_ROOT/include" -I"$ZSTD_DIR" -I"$STB_DIR" \
+            -c "$vsrc" -o "$vobj"
+    fi
+    VIS_OBJS+=("$vobj")
+done
+
 # Metal library
 xcrun -sdk macosx metal -std=metal4.0 -O2 -fno-fast-math ${NC_METAL_FLAGS:-} -c "$SCRIPT_DIR/nc_kernels.metal" -o "$OBJ_DIR/nc_kernels.air"
 xcrun -sdk macosx metallib "$OBJ_DIR/nc_kernels.air" -o "$OUT_DIR/nc_kernels.metallib"
@@ -58,9 +75,9 @@ xcrun -sdk macosx metallib "$OBJ_DIR/nc_kernels.air" -o "$OUT_DIR/nc_kernels.met
 clang++ -mcpu=apple-m1 -std=c++20 -O2 -fobjc-arc -x objective-c++ \
     -Wno-deprecated-declarations \
     -DNEMOCHONK_VERSION="\"$NC_VER\"" \
-    -I"$ENGINE_ROOT/include" -I"$SCRIPT_DIR" -I"$ZSTD_DIR" \
+    -I"$ENGINE_ROOT/include" -I"$SCRIPT_DIR" -I"$NCX_SRC" -I"$ZSTD_DIR" \
     "$SCRIPT_DIR/nc_engine.mm" \
-    -x none "$READER_OBJ" "$OBJ_DIR/zstd/"*.o \
+    -x none "$READER_OBJ" "${VIS_OBJS[@]}" "$OBJ_DIR/zstd/"*.o \
     -framework Metal -framework MetalPerformanceShaders -framework Foundation -lpthread \
     -o "$OUT_DIR/strata-nemochonk-metal"
 

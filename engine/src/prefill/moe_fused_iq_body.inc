@@ -1,10 +1,21 @@
 // Shared body of native_kernel / native_kernel_dm16 (included inline to avoid helper call-frame stack spills).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#ifdef STRATA_Q4_LITE
+    // Ada's small routed tile has a 2 x 2 warp layout with two m16 tiles per warp.
+    constexpr bool TR32 = NT == 128;
     constexpr int TR = tile_rows(WW, NT), WR = weight_rows(WW);
+    constexpr int MW = TR32 ? 2 : WW, MT = TR32 ? 2 : 4, W_STEP = 16 * MT;
+    static_assert(!TR32 || (WW == 1 && NT == 128 && !F16 && !DM16 && !scheduled && kTileRows == 64));
+    static_assert(WR == MW * W_STEP && TR * MW == NT / 2, "warp mapping must cover both tile dimensions");
+#else
+    constexpr bool TR32 = false;
+    constexpr int TR = tile_rows(WW, NT), WR = weight_rows(WW);
+    constexpr int MW = WW, MT = 4, W_STEP = 64;
+#endif
     static_assert(2 * WR <= NT, "every decode unit is a thread of the block");
     constexpr int WLDX = F16 ? WLDH : WLD;
     constexpr int WT_BYTES = WR * WLDX, WS_FLOATS = F16 ? 0 : WR * 4, ACT_STAGE = TR * AB;
-    constexpr bool TWO_PASS = NT != THREADS;   // the two-pass loads (load_unit_l) only in the opt-in NT = 256 kernels
+    constexpr bool TWO_PASS = NT == 256;   // the two-pass loads (load_unit_l) only in the opt-in NT = 256 kernels
     static_assert(!(TWO_PASS && WT == T_Q5_0), "the NT = 256 kernels have no Q5_0 form");
     static_assert(!(TWO_PASS && (has_min(WT) || WT == T_Q2_K || WT == T_Q3_K || WT == T_Q8_0 || WT == T_Q6_K || is_tq(WT))), "the NT = 256 kernels have no K-quant / Q5_1 / Q8_0 / Q6_K / trellis form");
     constexpr bool SWT = sw_inst(WT, GU, WW, NT, F16) && ASTAGES_DEV == ASTAGES;   // weight staging (see sw_on)
@@ -19,7 +30,12 @@
     constexpr bool K16 = per16(WT);
     // weight staging (see sw_on): this instance's slots, its activation depth, and a ring at the end of shared memory
     constexpr int AST = SWT ? kSwAst : ASTAGES_DEV;
+#ifdef STRATA_Q4_LITE
+    constexpr int SW_SPB = sw_spb(WT, GU, TR32), SW_SB = sw_slot_bytes(WT, GU);
+    constexpr int SW_NCH = sw_chunks(WT, GU, TR32), SW_ROW = sw_stride(WT, GU, TR32);
+#else
     constexpr int SW_SPB = sw_spb(WT, GU), SW_SB = sw_slot_bytes(WT, GU), SW_NCH = sw_chunks(WT, GU), SW_ROW = 16 * SW_NCH;
+#endif
     static_assert(!SWT || (NS % SW_SPB == 0 && SW_SPB >= AST - 1), "staging: whole slots a row, and deep enough for the ring (a slot is read until two stages after the next copy is issued)");
     static_assert(!SWT || smem_bytes(WT, WW, ASTAGES, NT, F16, GU) <= kSmemOptIn, "staging: the ring does not fit the shared memory a block can get");
     extern __shared__ __align__(16) uint8_t smem[];
@@ -31,7 +47,7 @@
     uint8_t* sraw = sgrid + grid_bytes(WT);                           // staged: [2][WR][SW_ROW] the slots' raw bytes (16-byte aligned: every size before it is a multiple of 16)
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
-    const int wf = warp % WW, nb0 = 16 * (warp / WW);
+    const int wf = warp % MW, nb0 = 16 * (warp / MW);
     if constexpr (grid_bytes(WT) > 0) {
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
         for (int i = tid; i < grid_bytes(WT) / 4; i += NT) ((uint32_t*) sgrid)[i] = gs[i];
@@ -50,7 +66,7 @@
     // fragments come by ldmatrix: lane l gives the address of row (l & 7) of matrix l >> 3 - A: {rows 0-7, rows 8-15}
     // x {bytes 0-15, 16-31} of a 32-value chunk; B: {tokens nb0 + 0-7, + 8-15} x {bytes 0-15, 16-31}.
     const int lm = lane >> 3, l8 = lane & 7;
-    const int a_off = (64 * wf + 8 * (lm & 1) + l8) * WLDX + 16 * (lm >> 1);
+    const int a_off = (W_STEP * wf + 8 * (lm & 1) + l8) * WLDX + 16 * (lm >> 1);
     const int b_off = (nb0 + 8 * (lm >> 1) + l8) * AB + 16 * (lm & 1);
     // this thread's decode unit (the first 2 WR threads): local weight row ur, sub-block uj of each stage
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
@@ -77,9 +93,22 @@
             if (w >= nwork) break;
         }
         const int2 tl = tb.tiles[t0 + w / NFB];
-        const int fb = w % NFB, e = tl.x, row0 = tl.y;
+        const int fb = w % NFB, e = tl.x;
+#ifdef STRATA_Q4_LITE
+        if constexpr (TR > kTileRows) {
+            if ((tl.y - tb.off[e]) % TR != 0) continue;  // subsumed by an earlier tile
+        }
+        // group() and group_bounds() emit 64-row tiles, including a partial last tile for each nonempty expert.
+        // Visit both populated halves here. Average rows per expert never bounds an individual expert.
+        const int available = tb.off[e + 1] - tl.y;
+        const int span = TR32 ? min(kTileRows, available) : TR;
+        for (int start = 0; start < span; start += TR) {
+        const int row0 = tl.y + start, nrows = min(TR, available - start);
+#else
+        const int row0 = tl.y;
         if ((row0 - tb.off[e]) % TR != 0) continue;              // a 64-row tile inside an earlier item's TR rows
         const int nrows = min(TR, tb.off[e + 1] - row0);
+#endif
         const uint8_t* blob = b.blob[e - b.e0];
         const int rbase = fb * WR;
         // NVFP4: the expert's weight_scale_2 values, the blob's 16-byte tail {s_gate, s_up, s_down, 0} behind the down matrix (cpu::NativeFmt::tail_off = down_off + d_row n_embd), go on the
@@ -128,7 +157,7 @@
                         else { a = bb + 192 + 8 * n; e = bb + 210; dk = k - 8; }
                         const uint8_t* cs = (const uint8_t*) ((uintptr_t) a & ~(uintptr_t) 15) + 16 * dk;
                         if (cs < e) cp16(d + rr * SW_ROW + 16 * k, cs);
-                    } else if constexpr (WT == T_Q5_K) {   // (down) slot j = half n of super-block j / 2: chunks 0-4 qs of the two stages (64 B at 48 + 64 n), 5-7 qh (32 B at 16), 8-9 d, dmin, scales (16 B at 0)
+                    } else if constexpr (WT == T_Q5_K && !TR32) {   // (down) slot j = half n of super-block j / 2: chunks 0-4 qs of the two stages (64 B at 48 + 64 n), 5-7 qh (32 B at 16), 8-9 d, dmin, scales (16 B at 0)
                         const uint8_t* bb = rp + (size_t) (j >> 1) * BS;
                         const int n = j & 1;
                         const uint8_t *a, *e;
@@ -251,11 +280,11 @@
         };
         auto load_sw = [&](int s, uint32_t (&w)[RAW]) {
             if constexpr (SWT) {
-                if constexpr (WT == T_Q5_K) sw_q5(s, w);
+                if constexpr (WT == T_Q5_K && !TR32) sw_q5(s, w);
                 else if constexpr (WT == T_Q6_K) sw_q6(s, w);
                 else if constexpr (WT == T_Q2_K || WT == T_Q3_K) {
                     kq_lean_load<WT>(sw_unit(s), sub(s), uj, w);
-                } else if constexpr (WT == T_Q4_K && GU) {
+                } else if constexpr ((WT == T_Q4_K && GU) || (WT == T_Q5_K && TR32)) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
                     if (wrow_al16) {   // BS=144 is a multiple of 16 -> 2x LDS.128
                         const int j = s / SW_SPB;
@@ -406,9 +435,9 @@
         if (dec) load_unit<WT>(unit(1), sub(1), raw);
         // a warp whose rows are all past the tile's end only takes part in the loads
         const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
-        float acc[4][2][4];
+        float acc[MT][2][4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < MT; ++i)
 #pragma unroll
             for (int n = 0; n < 2; ++n)
 #pragma unroll
@@ -442,7 +471,7 @@
                             for (int k = 0; k < 2; ++k) i8x4_h2(bq[2 * n + k], dxh, bh[n][k][0], bh[n][k][1]);
                         }
 #pragma unroll
-                        for (int i = 0; i < 4; ++i)
+                        for (int i = 0; i < MT; ++i)
 #pragma unroll
                             for (int k = 0; k < 2; ++k) {
                                 uint32_t a[4];
@@ -464,11 +493,11 @@
                     ldsm4(bq0, sa + b_off);
                     ldsm4(bq1, sa + b_off + 32);
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
+                    for (int i = 0; i < MT; ++i) {
                         uint32_t a0[4], a1[4];
                         ldsm4(a0, W + a_off + 16 * i * WLD);
                         ldsm4(a1, W + a_off + 16 * i * WLD + 32);
-                        const float wa = S[(64 * wf + 16 * i + g) * 4], wb = S[(64 * wf + 16 * i + 8 + g) * 4];
+                        const float wa = S[(W_STEP * wf + 16 * i + g) * 4], wb = S[(W_STEP * wf + 16 * i + 8 + g) * 4];
 #pragma unroll
                         for (int n = 0; n < 2; ++n) {
                             int d0[4], d1[4];
@@ -515,11 +544,11 @@
                         }
                     }
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
+                    for (int i = 0; i < MT; ++i) {
                         uint32_t a[4];                            // {rows g, g + 8} x {bytes 0-15, 16-31}
                         ldsm4(a, W + a_off + 16 * i * WLD + 32 * h);
-                        const float2 swa = *(const float2*) (S + (64 * wf + 16 * i + g) * 4 + 2 * h);
-                        const float2 swb = *(const float2*) (S + (64 * wf + 16 * i + 8 + g) * 4 + 2 * h);
+                        const float2 swa = *(const float2*) (S + (W_STEP * wf + 16 * i + g) * 4 + 2 * h);
+                        const float2 swb = *(const float2*) (S + (W_STEP * wf + 16 * i + 8 + g) * 4 + 2 * h);
                         const float wa0 = swa.x, wa1 = swa.y, wb0 = swb.x, wb1 = swb.y;
                         float da_min = 0.0f, db_min = 0.0f;
                         int ma0 = 0, ma1 = 0, mb0 = 0, mb1 = 0;
@@ -627,7 +656,7 @@
                             for (int k = 0; k < 2; ++k) i8x4_h2(bq[2 * n + k], dxh, bh[n][k][0], bh[n][k][1]);
                         }
 #pragma unroll
-                        for (int i = 0; i < 4; ++i)
+                        for (int i = 0; i < MT; ++i)
 #pragma unroll
                             for (int k = 0; k < 2; ++k) {
                                 uint32_t a[4];
@@ -644,11 +673,11 @@
                     ldsm4(bq0, sa + b_off);
                     ldsm4(bq1, sa + b_off + 32);
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
+                    for (int i = 0; i < MT; ++i) {
                         uint32_t a0[4], a1[4];
                         ldsm4(a0, W + a_off + 16 * i * WLD);
                         ldsm4(a1, W + a_off + 16 * i * WLD + 32);
-                        const float wa = S[(64 * wf + 16 * i + g) * 4], wb = S[(64 * wf + 16 * i + 8 + g) * 4];
+                        const float wa = S[(W_STEP * wf + 16 * i + g) * 4], wb = S[(W_STEP * wf + 16 * i + 8 + g) * 4];
 #pragma unroll
                         for (int n = 0; n < 2; ++n) {
                             if (n == 1 && !on1) break;
@@ -684,11 +713,11 @@
                         }
                     }
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
+                    for (int i = 0; i < MT; ++i) {
                         uint32_t a[4];                            // {rows g, g + 8} x {bytes 0-15, 16-31}
                         ldsm4(a, W + a_off + 16 * i * WLD + 32 * h);
-                        const float2 swa = *(const float2*) (S + (64 * wf + 16 * i + g) * 4 + 2 * h);
-                        const float2 swb = *(const float2*) (S + (64 * wf + 16 * i + 8 + g) * 4 + 2 * h);
+                        const float2 swa = *(const float2*) (S + (W_STEP * wf + 16 * i + g) * 4 + 2 * h);
+                        const float2 swb = *(const float2*) (S + (W_STEP * wf + 16 * i + 8 + g) * 4 + 2 * h);
                         const float wa0 = swa.x, wa1 = swa.y, wb0 = swb.x, wb1 = swb.y;
                         float da_min = 0.0f, db_min = 0.0f;
                         int ma0 = 0, ma1 = 0, mb0 = 0, mb1 = 0;
@@ -760,7 +789,60 @@
 #else
         constexpr bool COALESCED_EP = false;
 #endif
-        if constexpr (COALESCED_EP) __syncthreads();
+        if constexpr (COALESCED_EP || (TR32 && GU)) __syncthreads();
+#ifdef STRATA_Q4_LITE
+        if constexpr (TR32 && GU) {
+            // Join the two 16-feature halves before quantizing. Each Q8 block
+            // needs one maximum, one scale and one code sum over all 32 features.
+            constexpr int pitch = 36;
+            static_assert(TR * pitch * sizeof(float) <= 2 * WT_BYTES && has_min(WT));
+            float* hs = reinterpret_cast<float*>(wt);  // all decoded-weight readers have passed the barrier
+            if (on0) {
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    if (n == 1 && !on1) break;
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int r = nb0 + 8 * n + 2 * tig + c;
+#pragma unroll
+                        for (int i = 0; i < MT; ++i) {
+                            const float gt = acc[i][n][c], up = acc[i][n][2 + c];
+                            const float hv = gt / (1.0f + __expf(-gt)) * up;
+                            hs[r * pitch + 16 * wf + 8 * i + g] = isfinite(hv) ? hv : 0.0f;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            for (int r = warp; r < nrows; r += NT / 32) {
+                const float h = hs[r * pitch + lane];
+#if __CUDA_ARCH__ >= 800
+                // Finite absolute values have the same ordering as their unsigned bit patterns.
+                const float am = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(h))));
+#else
+                float am = fabsf(h);
+#pragma unroll
+                for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+#endif
+                const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                const int code = __float2int_rn(h * inv);
+#if __CUDA_ARCH__ >= 800
+                const int cs = __reduce_add_sync(0xffffffffu, code);
+#else
+                int cs = code;
+#pragma unroll
+                for (int o = 16; o; o >>= 1) cs += __shfl_xor_sync(0xffffffffu, cs, o);
+#endif
+                uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (fb >> 1) * AB;
+                const int hh = fb & 1;
+                o[32 * hh + lane] = (uint8_t) (int8_t) code;
+                if (lane == 0) {
+                    *(float*) (o + 64 + 4 * hh) = am / 127.0f;
+                    *(float*) (o + 72 + 4 * hh) = (float) cs;
+                }
+            }
+        } else
+#endif
         if (on0) {
         if constexpr (GU) {
             // SwiGLU of feature (WR / 2) fb + 32 wf + 8 i + g (lane g of m tile i: rows 64 wf + 16 i + g and + 8), tile
@@ -848,11 +930,15 @@
             static_assert((size_t) (NT / 32) * kDownEpBytes <= (size_t) 2 * WT_BYTES,
                           "down epilogue warp staging must fit inside wt double-buffer");
             const float scale = (WT == T_NVFP4) ? t_down : 1.0f;
+#ifdef STRATA_Q4_LITE
+            down_epilogue_coalesced<MW, 2, WT == T_NVFP4, DM16, MT>(smem, dm, acc, row0, nrows, rbase, scale);
+#else
             down_epilogue_coalesced<WW, 2, WT == T_NVFP4, DM16>(smem, dm, acc, row0, nrows, rbase, scale);
+#endif
 #endif
         } else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < MT; ++i)
 #pragma unroll
                 for (int n = 0; n < 2; ++n) {
                     if (n == 1 && !on1) break;
@@ -864,16 +950,19 @@
                             if constexpr (WT == T_NVFP4) v *= t_down;   // (the expert's s_down)
                             if constexpr (DM16) {
                                 const __half hv = __float2half_rn(v);
-                                reinterpret_cast<uint16_t*>(dm)[(size_t) (row0 + r) * kMoeEmbd + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] =
+                                reinterpret_cast<uint16_t*>(dm)[(size_t) (row0 + r) * kMoeEmbd + rbase + W_STEP * wf + 16 * i + 8 * (q >> 1) + g] =
                                     *reinterpret_cast<const uint16_t*>(&hv);
                             } else {
-                                dm[(size_t) (row0 + r) * kMoeEmbd + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] = v;
+                                dm[(size_t) (row0 + r) * kMoeEmbd + rbase + W_STEP * wf + 16 * i + 8 * (q >> 1) + g] = v;
                             }
                         }
                     }
                 }
         }
         }
-        if constexpr (COALESCED_EP) __syncthreads();
+        if constexpr (COALESCED_EP || TR32) __syncthreads();
+#ifdef STRATA_Q4_LITE
+        }  // next populated half of the metadata tile
+#endif
     }
 #endif

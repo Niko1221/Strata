@@ -302,6 +302,56 @@ __global__ void __launch_bounds__(256)
             }
         }
     }
+    if ((K & 256) && lane < 16) {  // trailing 256 elements (TP=2 sharded gdp.wo K=768)
+        const int base = (NC << 9) + lane * 16;
+        int w0, w1, w2, w3;
+        float ec;
+        if constexpr (CODE == DC_S4) {
+            const uint2 q = ldcs_u2(reinterpret_cast<const uint2*>(raw + (size_t)row * (K >> 1) + (base >> 1)));
+            const size_t sb = sb_row + (base >> 8);
+            ec = sk_half_eff(sd[sb], su[sb], (base >> 6) & 3);
+            w0 = s4_unpack4_lo(q.x);
+            w1 = s4_unpack4_hi(q.x);
+            w2 = s4_unpack4_lo(q.y);
+            w3 = s4_unpack4_hi(q.y);
+        } else if constexpr (CODE == DC_S3) {
+            const uint32_t l = ldcs_u32(reinterpret_cast<const uint32_t*>(raw + (size_t)row * (K >> 2) + (base >> 2)));
+            const uint32_t h = (uint32_t)ldcs_u16(reinterpret_cast<const uint16_t*>(hi + (size_t)row * (K >> 3) + (base >> 3)));
+            const size_t sb = sb_row + (base >> 8);
+            ec = sk_half_eff(sd[sb], su[sb], (base >> 6) & 3);
+            w0 = s3_unpack4(l & 0xFFu, h & 0xFu);
+            w1 = s3_unpack4((l >> 8) & 0xFFu, (h >> 4) & 0xFu);
+            w2 = s3_unpack4((l >> 16) & 0xFFu, (h >> 8) & 0xFu);
+            w3 = s3_unpack4((l >> 24) & 0xFFu, (h >> 12) & 0xFu);
+        } else {
+            const uint2 q = ldcs_u2(reinterpret_cast<const uint2*>(raw + (size_t)row * (K >> 1) + (base >> 1)));
+            ec = 0.5f * ue8m0_f((int)hi[(size_t)row * (K >> 5) + (base >> 5)]);
+            w0 = sm86q::mx4_i8(q.x & 0xFFFFu);
+            w1 = sm86q::mx4_i8(q.x >> 16);
+            w2 = sm86q::mx4_i8(q.y & 0xFFFFu);
+            w3 = sm86q::mx4_i8(q.y >> 16);
+        }
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                const uint4 h4 = *reinterpret_cast<const uint4*>(xh + (size_t)m * K + base);
+                int sh = __dp4a(w0, (int)h4.x, 0x4B400000);
+                sh = __dp4a(w1, (int)h4.y, sh);
+                sh = __dp4a(w2, (int)h4.z, sh);
+                sh = __dp4a(w3, (int)h4.w, sh);
+                float fv = __uint_as_float((uint32_t)sh) - 12582912.0f;
+                if constexpr (X16) {
+                    const uint4 l4 = *reinterpret_cast<const uint4*>(xl + (size_t)m * K + base);
+                    int sl = __dp4a(w0, (int)l4.x, 0x4B400000);
+                    sl = __dp4a(w1, (int)l4.y, sl);
+                    sl = __dp4a(w2, (int)l4.z, sl);
+                    sl = __dp4a(w3, (int)l4.w, sl);
+                    fv = fmaf(fv, 256.0f, __uint_as_float((uint32_t)sl) - 12582912.0f);
+                }
+                acc[m] = fmaf(ec * xsc[m * NCH + (base >> 7)], fv, acc[m]);
+            }
+        }
+    }
     #pragma unroll
     for (int m = 0; m < MT; ++m) {
         float a = acc[m];
@@ -334,13 +384,20 @@ static void launch_dg_code_m(const uint8_t* raw, const uint8_t* hi, const uint16
     if constexpr (sizeof(OutT) == 2) {
         switch (K) {
             case 1536: launch_dg_k<CODE, 1536, X16, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
+            case 2048: launch_dg_k<CODE, 2048, X16, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
             case 3072: launch_dg_k<CODE, 3072, X16, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
             case 4096: launch_dg_k<CODE, 4096, X16, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
             case 6144: launch_dg_k<CODE, 6144, X16, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
             default: break;
         }
+    } else if (K == 2048) {
+        launch_dg_k<CODE, 2048, X16, OutT>(raw, hi, sd, su, s, M, N, y, st);
+        return;
     } else if (K == 3072) {
         launch_dg_k<CODE, 3072, X16, OutT>(raw, hi, sd, su, s, M, N, y, st);
+        return;
+    } else if (K == 6144) {
+        launch_dg_k<CODE, 6144, X16, OutT>(raw, hi, sd, su, s, M, N, y, st);
         return;
     }
     const dim3 grid((N + 7) / 8);
@@ -674,7 +731,7 @@ static void pp_qsub_launch_ns(const uint8_t* raw, const uint8_t* hi, const uint1
     constexpr int B_BYTES = (CODE == DC_MX) ? 4096 : pptrunk::PP_TILE;
     constexpr int SC_BYTES = (CODE == DC_MX) ? (512 + 1024) : (512 + 512);
     constexpr int SMEM = NS * (NA * pptrunk::PP_TILE + B_BYTES + SC_BYTES);
-    static bool attr = false;
+    static thread_local bool attr = false;
     if (!attr) {
         cudaFuncSetAttribute(k_pp_gemm_qsub<CODE, X16, NS, OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
         attr = true;
@@ -694,20 +751,27 @@ static void pp_qsub_launch_code(const uint8_t* raw, const uint8_t* hi, const uin
 template <typename OutT>
 static void pp_qsub_dispatch(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                              const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, OutT* y, cudaStream_t st) {
-    const long long items = (long long)M * (K / 128);
-    const unsigned blocks = (unsigned)std::min<long long>((items + 7) / 8, 1 << 20);
-    if (g_pp_x16) {
-        if (act) pptrunk::k_pp_xq<true, true><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        else pptrunk::k_pp_xq<true, false><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        if (code == DC_S4) pp_qsub_launch_code<DC_S4, true, OutT>(raw, hi, sd, su, M, N, K, y, st);
-        else if (code == DC_S3) pp_qsub_launch_code<DC_S3, true, OutT>(raw, hi, sd, su, M, N, K, y, st);
-        else if (code == DC_MX) pp_qsub_launch_code<DC_MX, true, OutT>(raw, hi, sd, su, M, N, K, y, st);
-    } else {
-        if (act) pptrunk::k_pp_xq<false, true><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        else pptrunk::k_pp_xq<false, false><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        if (code == DC_S4) pp_qsub_launch_code<DC_S4, false, OutT>(raw, hi, sd, su, M, N, K, y, st);
-        else if (code == DC_S3) pp_qsub_launch_code<DC_S3, false, OutT>(raw, hi, sd, su, M, N, K, y, st);
-        else if (code == DC_MX) pp_qsub_launch_code<DC_MX, false, OutT>(raw, hi, sd, su, M, N, K, y, st);
+    if (!g_pp_ah || g_pp_rows == 0) return;
+    const int step = (int)g_pp_rows;
+    for (int m0 = 0; m0 < M; m0 += step) {
+        const int mc = std::min(step, M - m0);
+        const __nv_bfloat16* xm = x + (size_t)m0 * K;
+        OutT* ym = y + (size_t)m0 * N;
+        const long long items = (long long)mc * (K / 128);
+        const unsigned blocks = (unsigned)std::min<long long>((items + 7) / 8, 1 << 20);
+        if (g_pp_x16) {
+            if (act) pptrunk::k_pp_xq<true, true><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            else pptrunk::k_pp_xq<true, false><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            if (code == DC_S4) pp_qsub_launch_code<DC_S4, true, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+            else if (code == DC_S3) pp_qsub_launch_code<DC_S3, true, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+            else if (code == DC_MX) pp_qsub_launch_code<DC_MX, true, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+        } else {
+            if (act) pptrunk::k_pp_xq<false, true><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            else pptrunk::k_pp_xq<false, false><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            if (code == DC_S4) pp_qsub_launch_code<DC_S4, false, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+            else if (code == DC_S3) pp_qsub_launch_code<DC_S3, false, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+            else if (code == DC_MX) pp_qsub_launch_code<DC_MX, false, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+        }
     }
 }
 #endif

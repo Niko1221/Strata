@@ -1,0 +1,65 @@
+/* The menu and dialogs share the existing liquid scrim, surface, focus and motion tokens. */
+.menu:has(.more-separator) { padding: 7px; border-radius: var(--st-r-md); }
+.menu:has(.more-separator) .menu__item {
+  gap: 12px;
+  min-height: 44px;
+  height: auto;
+  padding: 9px 13px;
+  border-radius: var(--st-r-item);
+  font-size: 15px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.menu:has(.more-separator) .menu__item .st-icon { width: 20px; height: 20px; }
+.menu:has(.more-separator) .menu__item:focus-visible { outline-offset: -2px; }
+.more-separator { height: 1px; background: var(--st-line); margin: 6px 9px; }
+.more-shortcut {
+  margin-inline-start: auto;
+  color: var(--st-ink-muted);
+  font: 500 14px var(--st-font);
+}
+.dialog-surface.settings-editor {
+  max-height: 100%;
+}
+.settings-editor .dialog-head { padding: var(--ui-gap) var(--ui-inset); }
+.settings-editor .dialog-head h2 { font-size: 20px; font-weight: 500; line-height: 1.24; overflow-wrap: anywhere; }
+.settings-editor .dialog-body { padding: var(--ui-inset); overscroll-behavior: contain; scroll-padding-block: 14px; overflow-wrap: anywhere; }
+.settings-editor .dialog-body > p { font-family: var(--ui-reading); line-height: 1.5; }
+.settings-editor .dialog-actions { gap: 10px; padding: 14px var(--ui-inset); }
+.settings-editor .dialog-body :is(input,textarea).st-input { font-size: 15px; }
+.settings-editor .dialog-body textarea.st-input { font-family: var(--ui-reading); line-height: 1.5; border-radius: var(--st-r-control); }
+.settings-editor :is(input,textarea):focus-visible { outline-offset: 2px; }
+.rules-editor.dialog-surface { width: min(640px, 100%); }
+.rules-editor .dialog-body { display: grid; gap: var(--st-s-4); grid-template-columns: minmax(0,1fr); }
+.rules-editor .dialog-body p { margin: 0; }
+.rules-editor .input-field { min-width: 0; }
+.rules-editor kbd { font: inherit; }
+.shortcuts-dialog.dialog-surface { width: min(610px, 100%); }
+.shortcuts-dialog .shortcut-editor { margin-block: var(--ui-inset); gap: var(--ui-inset); }
+.shortcuts-dialog .shortcut-editor .h4 { font-size: 15px; font-weight: 500; color: var(--st-ink-muted); margin: 0 0 9px; }
+.shortcuts-dialog .shortcut-editor .shortcutrow { flex-wrap: wrap; padding: 9px var(--ui-gap); border-color: var(--ui-rule); min-width: 0; }
+.shortcuts-dialog .shortcutrow:first-child { border-top: 0; }
+.shortcuts-dialog .shortcutrow__label { min-width: 0; font-size: 15px; font-weight: 500; }
+.shortcuts-dialog .shortcut-capture { border-radius: var(--st-r-control); min-width: 90px; max-width: 50%; flex-wrap: wrap; }
+.shortcuts-dialog .shortcut-capture[data-recording] { background: var(--st-fill-press); color: var(--st-ink); }
+.shortcuts-dialog .shortcutrow .inline-error { flex-basis: 100%; font-size: 14px; line-height: 1.4; font-weight: 400; }
+.shortcut-jump {
+  display: block;
+  background: none;
+  border: 0;
+  padding: 4px 0;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 500;
+  color: var(--st-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.shortcut-jump:hover { color: var(--st-ink); text-decoration: underline; }
+@media (max-width: 580px), (max-height: 500px) {
+  .dialog-layer:has(> .settings-editor) { padding: var(--st-s-3); grid-template-rows: minmax(0,1fr); }
+  .settings-editor :is(.dialog-actions,.dialog-head) { padding: 10px 14px; }
+  .settings-editor .dialog-body { padding: 16px; }
+  .shortcuts-dialog .shortcut-editor .shortcutrow { padding: 8px; gap: 4px; }
+}

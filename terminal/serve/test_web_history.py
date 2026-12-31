@@ -64,7 +64,7 @@ class OffIsThePageFromBefore(unittest.TestCase):
 
     def test_pictures_and_files_are_kept_as_names_only(self):
         self.assertIn("persist(H.cleanChat(c))", self.ui)
-        self.assertIn("persist({...chat, messages: clean})", self.ui)
+        self.assertIn("persist({...chat, messages: clean}, false, reserve)", self.ui)
         self.assertNotIn("chatStore.put(chat)", self.ui)
 
     def test_nothing_about_a_chat_goes_to_the_server(self):
@@ -80,7 +80,9 @@ class OffIsThePageFromBefore(unittest.TestCase):
     def test_an_interrupted_answer_keeps_what_was_written(self):
         self.assertIn("if (cut) m.interrupted = true;", self.app)
         self.assertIn("busy.cutAfterTool = true; return; }   // let the tool finish", self.app)
-        self.assertIn('settlePending(cut, streamDone && (!finishReason || ["stop", "length"].includes(finishReason)) && !m.stopped && !m.error && !m.limit);', self.app)
+        self.assertIn("settlePending(committed && cut, committed && deliver);", self.app)
+        self.assertIn('if (finishReason === "length") throw', self.app)
+        self.assertIn('streamDone && !m.stopped && !m.interrupted && !m.error && !m.limit', self.app)
 
     def test_sending_while_busy_parks_nothing_unless_asked(self):
         self.assertIn('const parksWhileBusy = () => settings.whileBusy === "queue" || settings.whileBusy === "interject";', self.app)
@@ -101,7 +103,7 @@ class NothingOnTheServer(unittest.TestCase):
         cls.httpd.server_close()
 
     def test_the_scripts_are_served_and_there_is_no_chat_endpoint(self):
-        for name in ("history.js", "chatstore.js", "chats-ui.js"):
+        for name in ("history.js", "chatstore.js", "drafts.js", "chats-ui.js"):
             with urllib.request.urlopen(f"{self.base}/web/{name}", timeout=10) as r:
                 self.assertEqual(r.status, 200)
         for path in ("/chats", "/api/chats", "/history", "/api/history"):
@@ -115,7 +117,7 @@ class NothingOnTheServer(unittest.TestCase):
                      "set WEBTEST_MODULES (a folder with node_modules/puppeteer-core) to run the browser tests")
 class InABrowser(unittest.TestCase):
     def test_history_in_chrome(self):
-        for name in ("history", "list", "rewind", "branch", "regenerate", "edit answer", "while answering"):
+        for name in ("drafts", "history", "list", "rewind", "branch", "regenerate", "edit answer", "while answering"):
             with self.subTest(name=name):
                 r = subprocess.run([shutil.which("node"), str(ROOT / "tools" / "webtest" / "browser_test.mjs"), name],
                                    capture_output=True, text=True, timeout=300)

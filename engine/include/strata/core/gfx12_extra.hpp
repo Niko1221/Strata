@@ -66,6 +66,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_value_changing_env
         {"STRATA_HIP_WMMA", "1"},
         {"STRATA_PA_FAST", "1"},
         {"STRATA_SELECT_WMMA", "1"},
+        {"STRATA_SELECT_ALT_MIN_TOKENS", "28672"},
         {"STRATA_PF_GEMM", "1"},
         {"STRATA_HC_UPMIX", "1"},
         {"STRATA_PF_FUSED", "1"},

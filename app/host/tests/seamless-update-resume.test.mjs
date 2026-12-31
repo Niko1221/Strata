@@ -106,7 +106,43 @@ test('ui-resume snapshots active route, chat, previewOpen, and unsent drafts acr
   }
 });
 
-test('SidebarUpdateCard is a minimal single-button control that triggers seamless update-strata', () => {
+test('a background window cannot overwrite a newer draft or resurrect a sent one on navigation', async t => {
+  const built = await build({ entryPoints:['src/lib/ui-resume.ts'], bundle:true, write:false, format:'esm', platform:'node' });
+  const url = 'data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64');
+  const a = await import(url+'#windowA'), b = await import(url+'#windowB');
+  const storage = () => {
+    const data = new Map();
+    return { get length() { return data.size; }, key: i => [...data.keys()][i] ?? null,
+      getItem: key => data.get(key) ?? null, setItem: (key,v) => data.set(key,v), removeItem: key => data.delete(key) };
+  };
+  globalThis.localStorage = storage();
+  const first = storage(), second = storage();
+  t.after(() => { delete globalThis.localStorage; delete globalThis.sessionStorage; });
+  const key = 'strata.chat-draft.s_first';
+  globalThis.sessionStorage = first;
+  first.setItem(key, 'original');
+  a.saveUiResumeSnapshot({activeSession:'s_first'});
+  globalThis.sessionStorage = second;
+  b.hydrateInitialUiResume();
+  assert.equal(second.getItem(key), 'original');
+  second.setItem(key, 'updated');
+  b.syncDraftToResume(key, 'updated', 'original');
+  globalThis.sessionStorage = first;
+  a.saveUiResumeSnapshot({activeSession:'s_second'});
+  assert.equal(a.readUiResume().drafts[key], 'updated');
+  first.removeItem(key);
+  a.syncDraftToResume(key, '', 'original');
+  assert.equal(a.readUiResume().drafts[key], 'updated', 'sending the older draft must not clear a newer one');
+  first.setItem(key, 'original');
+  globalThis.sessionStorage = second;
+  second.removeItem(key);
+  b.syncDraftToResume(key, '', 'updated');
+  globalThis.sessionStorage = first;
+  a.saveUiResumeSnapshot({activeSession:'s_first'});
+  assert.equal(a.readUiResume().drafts[key], undefined, 'do not copy stale window text back into restart state');
+});
+
+test('SidebarUpdateCard is a minimal single-button control that opens review before update-strata', () => {
   const card = src('../src/components/SidebarUpdateCard.tsx');
   const sidebar = src('../src/app/Sidebar.tsx');
   const css = src('../src/styles/liquid.css');
@@ -115,8 +151,9 @@ test('SidebarUpdateCard is a minimal single-button control that triggers seamles
 
   assert.match(card, /nav-update-btn/);
   const startUpdate = src('../src/lib/start-update.ts');
-  assert.ok(card.includes('startSeamlessUpdate()'), 'the sidebar button starts the shared one-click update');
-  assert.ok(startUpdate.includes("nativeAction<NativeJob>('operations', { kind: 'update-strata', args: { seamless: true } })"));
+  assert.ok(card.includes('openUpdateReview'), 'the sidebar opens review');
+  assert.doesNotMatch(card, /startSeamlessUpdate|nativeAction/);
+  assert.ok(startUpdate.includes("nativeAction<NativeJob>('operations', { kind: 'update-strata', args: { seamless: true, reviewId } })"));
   assert.doesNotMatch(card, /Get update/, 'no secondary subtitle clutter');
   assert.doesNotMatch(card, /Pause for update/, 'automatic pause replaces manual button');
 
@@ -139,4 +176,33 @@ test('SidebarUpdateCard is a minimal single-button control that triggers seamles
   assert.match(beforeInstall, /for\(const id of \[\.\.\.instances\.keys\(\)\]\)await unload\(id,true\);/, 'unloads app-managed instances before non-seamless appUpdater.install');
   assert.match(tauriUpdater, /"\/app-update\/download"/);
   assert.match(tauriUpdater, /"\/app-update\/apply"/);
+});
+
+test('draft ownership survives an oversized paste, never a competing edit or clear', async t => {
+  const built = await build({entryPoints:['src/lib/ui-resume.ts'], bundle:true, write:false, format:'esm', platform:'node'});
+  const url = 'data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64');
+  const storage = () => {
+    const data = new Map();
+    return {getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k),length:0};
+  };
+  globalThis.localStorage=storage();
+  const tab = globalThis.sessionStorage=storage();
+  t.after(()=>{delete globalThis.localStorage;delete globalThis.sessionStorage;});
+  const a=await import(url+'#overflow'), b=await import(url+'#other');
+  const key='strata.chat-draft.s_alice', max='🧪'.repeat(32768), long=max+'1';
+  assert.equal(a.syncDraftToResume(key,max,''),true);
+  assert.equal(a.syncDraftToResume(key,long,max),false);
+  assert.equal(a.readUiResume().drafts[key],undefined);
+  assert.equal(a.syncDraftToResume(key,long+'2',long),false);
+  assert.equal(a.syncDraftToResume(key,'smaller',long+'2'),true);
+  assert.equal(a.readUiResume().drafts[key],'smaller');
+  a.syncDraftToResume(key,long,'smaller');
+  globalThis.sessionStorage=storage();
+  assert.equal(b.syncDraftToResume(key,'other',''),true);
+  globalThis.sessionStorage=tab;
+  assert.equal(a.syncDraftToResume(key,'stale',long),false);
+  assert.equal(a.readUiResume().drafts[key],'other');
+  b.syncDraftToResume(key,'','other');
+  assert.equal(a.syncDraftToResume(key,'stale',long),false);
+  assert.equal(a.readUiResume().drafts[key],undefined);
 });

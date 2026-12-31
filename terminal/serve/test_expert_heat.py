@@ -130,11 +130,13 @@ class Page(unittest.TestCase):
 
     def test_the_tab_shows_only_when_the_model_saves_its_profile(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
-        self.assertRegex(html, r'id="tab-btn-experts"[^>]*data-tab="experts" hidden>')
+        self.assertRegex(html, r'id="monitor-experts"[^>]* hidden\b')
+        self.assertNotIn('id="tab-btn-experts"', html)
         self.assertLess(html.index("web/experts.js"), html.index("web/app.js"))
         app = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('$("tab-btn-experts").hidden = !on;', app)
-        self.assertIn('if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();', app)
+        self.assertIn('if (tab !== "monitor") return StrataExperts.stop()', app)
+        self.assertIn('StrataExperts.start($("monitor-experts")', app)
+        self.assertIn('view.hidden = !heat?.configured', (WEB / "experts.js").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

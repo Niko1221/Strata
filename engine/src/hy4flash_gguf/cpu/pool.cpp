@@ -684,6 +684,36 @@ void restore_thread_affinity(const ThreadAffinity& previous) {
 #endif
 }
 
+bool should_pin_service_threads() {
+    if (const char* env = std::getenv("STRATA_HY4_FLASH_PIN_THREADS")) {
+        return std::atoi(env) != 0;
+    }
+    // F6: default OFF until verified faster everywhere on real silicon (no regression vs unpinned).
+    // Even when enabled via STRATA_HY4_FLASH_PIN_THREADS=1, container CPU quotas disable pinning below.
+    return false;
+}
+
+int service_thread_core(int slot) {
+    if (slot < 0 || !should_pin_service_threads()) return -1;
+    // Never pin inside Linux cgroup CPU-quota containers where hard affinity hurts scheduling.
+    const double quota = container_cpu_quota();
+    if (quota > 0.0) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "HY4_FLASH_PIN_THREADS auto-disabled: container CPU quota=%.2f detected\n", quota);
+        }
+        return -1;
+    }
+    // F6/D1: Pin helper threads ONLY to reserved host core 0 (and its SMT sibling if present),
+    // NEVER onto expert worker_cores!
+    static const CpuTopology topo = detect_cpu_topology(/*skip_first=*/true, PoolAffinity::All);
+    if (topo.host_core < 0) return -1;
+    if ((slot & 1) != 0 && topo.host_sibling >= 0 && topo.host_sibling != topo.host_core) {
+        return topo.host_sibling;
+    }
+    return topo.host_core;
+}
+
 namespace {
 std::atomic<const ExpertPool*> g_diag_pool{nullptr};
 void diag_active_pool(std::FILE* f) {
@@ -748,6 +778,18 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
+    // Plan 3 R6: finer gate/up task granularity (6x threads default) while down stays at 3x threads,
+    // plus single-batch merged native dispatch (gate/up -> parallel intermediate quant -> down).
+    if (const char* e = std::getenv("STRATA_HY4_FLASH_CPU_GU_MULT")) {
+        const int m = std::atoi(e);
+        if (m >= 1 && m <= 32) gu_task_mult_ = m;
+    }
+    if (const char* e = std::getenv("STRATA_HY4_FLASH_CPU_DOWN_MULT")) {
+        const int m = std::atoi(e);
+        if (m >= 1 && m <= 32) down_task_mult_ = m;
+    }
+    if (const char* e = std::getenv("STRATA_HY4_FLASH_CPU_MERGED_PHASE"))
+        merged_native_mode_ = std::atoi(e) != 0 ? 1 : 0;
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
     // 0.2.2: with 2 or more NUMA nodes and neither variable set the split is tried by itself, and STRATA_NUMA_POOL=0 turns that
     // off (numa_pool.hpp).  One node: pick_numa_pool says Unchanged and nothing below differs from the pool before the split.
@@ -1039,15 +1081,19 @@ void ExpertPool::worker(int id) {
     }
 }
 
-int ExpertPool::claim(uint32_t epoch) {
-    uint64_t h = head_.load(std::memory_order_acquire);
+int ExpertPool::claim_word(std::atomic<uint64_t>& word, uint32_t epoch) {
+    uint64_t h = word.load(std::memory_order_acquire);
     for (;;) {
-        if ((uint32_t) (h >> 32) != epoch) return -1;               // not the batch this thread woke for
+        if ((uint32_t) (h >> 32) != epoch) return -1;
         const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
-        if (i >= n) return -1;                                       // exhausted
-        if (head_.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+        if (i >= n) return -1;
+        if (word.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return (int) i;
     }
+}
+
+int ExpertPool::claim(uint32_t epoch) {
+    return claim_word(head_, epoch);
 }
 
 int ExpertPool::claim_slice(uint32_t epoch, int slice) {
@@ -1174,7 +1220,114 @@ void ExpertPool::wait_done(int n) {
     }
 }
 
+void ExpertPool::drain_merged_native(int id, uint32_t epoch) {
+    // Stage 1: gate/up rows (finer granularity: gu_task_mult_ per thread).
+    // When merge_q_total_ == 0, rows are 32-row aligned and quantized directly in L1 into sb.hq[t],
+    // eliminating the Stage-2 native_quant_h DRAM pass & spin barrier!
+    const int gu_per = (int) nfmt_->n_ff;
+    const bool fused_gu_q = (merge_q_total_ == 0);
+    const int64_t btot = fused_gu_q ? (merge_gu_rows_ / 32) : 0;
+    for (;;) {
+        const int ci = claim_word(head_, epoch);
+        if (ci < 0) break;
+        if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
+        else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
+        const int64_t g0 = fused_gu_q ? ((btot * (int64_t) ci / merge_gu_tasks_) * 32)
+                                      : (merge_gu_rows_ * (int64_t) ci / merge_gu_tasks_);
+        const int64_t g1 = fused_gu_q ? ((btot * (int64_t) (ci + 1) / merge_gu_tasks_) * 32)
+                                      : (merge_gu_rows_ * (int64_t) (ci + 1) / merge_gu_tasks_);
+        for (int64_t g = g0; g < g1;) {
+            const int e = (int) (g / gu_per), r0 = (int) (g % gu_per);
+            const int r1 = (int) std::min<int64_t>(gu_per, r0 + (g1 - g));
+            SplitBufNative& sb = split_native_[(size_t) e];
+            const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+            if (fused_gu_q) {
+                void* hq[MAXT];
+                for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+                native_gu_quant_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, hq, r0, r1);
+            } else if (q2_native_kernels(nfmt->gu_type)) {
+                thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
+                float* gp[MAXT];
+                float* up[MAXT];
+                for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
+                const int nbk = (int) (nfmt->n_embd / 64);
+                q2_rows_any(mjobs_[e].blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
+                q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
+                for (int t = 0; t < mjobs_[e].nt; ++t)
+                    for (int r = r0; r < r1; ++r)
+                        sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+            } else {
+                float* ff[MAXT];
+                for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+                if (narithmetic_ == NativeArithmetic::WindowInvariant)
+                    native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+                else
+                    native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+            }
+            g += r1 - r0;
+        }
+        done_.fetch_add(1, std::memory_order_release);
+    }
+    // Wait for all gate/up tasks before parallel intermediate quantization (or directly down if fused!).
+    while (done_.load(std::memory_order_acquire) < (uint32_t) merge_gu_tasks_) {
+        if (epoch_.load(std::memory_order_acquire) != epoch) return;
+        strata_cpu_pause();
+    }
+    // Stage 2: parallel intermediate activation quantization across all threads (skipped when fused_gu_q!).
+    if (!fused_gu_q) {
+        for (;;) {
+            const int qi = claim_word(merge_q_head_, epoch);
+            if (qi < 0) break;
+            const int e = merge_q_map_[qi][0], t = merge_q_map_[qi][1];
+            if (q2_native_kernels(nfmt_->d_type))
+                act_quant_any(split_native_[(size_t) e].ff[t], (int) nfmt_->n_ff, split_native_[(size_t) e].a2[t]);
+            else
+                native_quant_h(*nfmt_, split_native_[(size_t) e].ff[t], split_native_[(size_t) e].hq[t]);
+            merge_q_done_.fetch_add(1, std::memory_order_release);
+        }
+        while (merge_q_done_.load(std::memory_order_acquire) < (uint32_t) merge_q_total_) {
+            if (epoch_.load(std::memory_order_acquire) != epoch) return;
+            strata_cpu_pause();
+        }
+    }
+    // Stage 3: down projection rows (3x threads default, zero re-park overhead).
+    const int d_per = (int) nfmt_->n_embd;
+    for (;;) {
+        const int di = claim_word(merge_down_head_, epoch);
+        if (di < 0) break;
+        if (id >= 0) wstate_[(size_t) id].store(di, std::memory_order_relaxed);
+        else { hstate_.store(di, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
+        const int64_t g0 = merge_down_rows_ * (int64_t) di / merge_down_tasks_;
+        const int64_t g1 = merge_down_rows_ * (int64_t) (di + 1) / merge_down_tasks_;
+        for (int64_t g = g0; g < g1;) {
+            const int e = (int) (g / d_per), r0 = (int) (g % d_per);
+            const int r1 = (int) std::min<int64_t>(d_per, r0 + (g1 - g));
+            SplitBufNative& sb = split_native_[(size_t) e];
+            const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+            if (q2_native_kernels(nfmt->d_type)) {
+                const ActQ* a2[MAXT];
+                for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
+                q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
+                            mjobs_[e].nt, mjobs_[e].out, r0, r1);
+            } else {
+                const void* hq[MAXT];
+                for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+                if (narithmetic_ == NativeArithmetic::WindowInvariant)
+                    native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+                else
+                    native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+            }
+            g += r1 - r0;
+        }
+        merge_down_done_.fetch_add(1, std::memory_order_release);
+    }
+}
+
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+    if (mode_ == 7 && numa_n_ == 0) {
+        drain_merged_native(id, epoch);
+        return;
+    }
     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
     for (;;) {
         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
@@ -1322,8 +1475,55 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+int ExpertPool::phase_tasks_mult(int64_t rows, int mult) const {
+    if (tasks_ != 0) return (int) (std::min)(rows, (int64_t) tasks_);
+    const int want = (std::max)(1, mult) * (n_ + (host_works_ ? 1 : 0));
+    return (int) (std::min)(rows, (int64_t) want);
+}
+
 int ExpertPool::phase_tasks(int64_t rows) const {
-    return tasks_ == 0 ? 3 * (n_ + (host_works_ ? 1 : 0)) : (int) (std::min)(rows, (int64_t) tasks_);
+    return phase_tasks_mult(rows, 3);
+}
+
+void ExpertPool::run_merged_native(int nb) {
+    wait_parked("before a merged native phase");
+    mode_ = 7;
+    merge_nb_ = nb;
+    merge_gu_rows_ = (int64_t) nb * nfmt_->n_ff;
+    merge_down_rows_ = (int64_t) nb * nfmt_->n_embd;
+    bool all_fused_q = !q2_native_kernels(nfmt_->gu_type) && !q2_native_kernels(nfmt_->d_type) &&
+                       native_gu_quant_supported(*nfmt_);
+    for (int e = 0; all_fused_q && e < nb; ++e) {
+        const NativeFmt* const nf = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+        if (!native_gu_quant_supported(*nf)) all_fused_q = false;
+    }
+    merge_gu_tasks_ = all_fused_q ? phase_tasks_mult(merge_gu_rows_ / 32, gu_task_mult_)
+                                  : phase_tasks_mult(merge_gu_rows_, gu_task_mult_);
+    merge_down_tasks_ = phase_tasks_mult(merge_down_rows_, down_task_mult_);
+    int qn = 0;
+    if (!all_fused_q) {
+        for (int e = 0; e < nb; ++e)
+            for (int t = 0; t < mjobs_[e].nt; ++t) {
+                merge_q_map_[qn][0] = e;
+                merge_q_map_[qn][1] = t;
+                ++qn;
+            }
+    }
+    merge_q_total_ = qn;
+    njobs_ = merge_gu_tasks_;
+    const uint32_t e = epoch_.load(std::memory_order_relaxed) + 1;
+    done_.store(0, std::memory_order_relaxed);
+    merge_q_done_.store(0, std::memory_order_relaxed);
+    merge_down_done_.store(0, std::memory_order_relaxed);
+    merge_q_head_.store(pack_head(e, (uint32_t) merge_q_total_, 0), std::memory_order_release);
+    merge_down_head_.store(pack_head(e, (uint32_t) merge_down_tasks_, 0), std::memory_order_release);
+    head_.store(pack_head(e, (uint32_t) merge_gu_tasks_, 0), std::memory_order_release);
+    publish();
+    if (host_works_) drain_merged_native(-1, e);
+    while (merge_down_done_.load(std::memory_order_acquire) < (uint32_t) merge_down_tasks_) strata_cpu_pause();
+    wait_parked("after a merged native phase");
+    hstate_.store(kIdle, std::memory_order_relaxed);
+    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
@@ -1379,8 +1579,17 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         narithmetic_ = arithmetic;
+        const bool use_merged = (merged_native_mode_ == 1) ||
+                                (merged_native_mode_ < 0 && (nb >= 4 || native_gu_quant_supported(f)));
+        if (use_merged && numa_n_ == 0 && n_ > 0) {
+            const auto a = std::chrono::steady_clock::now();
+            run_merged_native(nb);
+            const auto d = std::chrono::steady_clock::now();
+            ms_multi_gu += std::chrono::duration<double, std::milli>(d - a).count();
+            continue;
+        }
         mrows_ = (int64_t) nb * f.n_ff;
-        mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
+        mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks_mult(mrows_, gu_task_mult_);
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_);
         const auto b = std::chrono::steady_clock::now();
@@ -1392,7 +1601,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 else native_quant_h(f, split_native_[(size_t) e].ff[t], split_native_[(size_t) e].hq[t]);
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
-        mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);
+        mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks_mult(mrows_, down_task_mult_);
         run_phase(6, mtasks_);
         const auto d = std::chrono::steady_clock::now();
         ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();

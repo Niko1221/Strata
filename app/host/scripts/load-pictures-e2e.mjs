@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * LOAD-PICS end to end: the Models page of a running host, driven in a real Chrome (DevTools protocol, no packages), pressing "Load model" on a model that is
+ * LOAD-PICS end to end: the Models page of a running host, driven in a real Chrome (DevTools protocol, no packages), opting into picture files for a model that is
  * downloaded, with Read pictures on and the picture files not on the computer.
  *
  *   HOST_URL=http://127.0.0.1:18700 CHROME=/usr/bin/google-chrome OUT=/tmp/lp-out node scripts/load-pictures-e2e.mjs
@@ -9,7 +9,7 @@
  * and state), until the job ends or LIMIT_S passes. It writes <OUT>/timeline.json and screenshots; the files on disk are checked by the shell script around it.
  *
  * Environment: HOST_URL (required), CHROME (default /usr/bin/google-chrome), OUT (default ./lp-out), LIMIT_S (default 900), CDP_PORT (default 9333),
- * MODEL (the version's name on the page, default "High quality"), BUTTON (default "Load model").
+ * MODEL (installed version id, default "iq3_s"), BUTTON (default "Download picture files & load").
  */
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -22,7 +22,8 @@ const CHROME = process.env.CHROME ?? '/usr/bin/google-chrome';
 const OUT = process.env.OUT ?? './lp-out';
 const LIMIT = Number(process.env.LIMIT_S ?? 900) * 1000;
 const PORT = Number(process.env.CDP_PORT ?? 9333);
-const BUTTON = process.env.BUTTON ?? 'Load model';
+const MODEL = process.env.MODEL ?? 'iq3_s';
+const BUTTON = process.env.BUTTON ?? 'Download picture files & load';
 mkdirSync(OUT, { recursive: true });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const profile = mkdtempSync(join(tmpdir(), 'lp-chrome-'));
@@ -48,15 +49,25 @@ const shot = async name => { const r = await send('Page.captureScreenshot', { fo
 try {
   await send('Page.enable');
   await send('Page.navigate', { url: `${HOST}/#/models` });
-  // the page is up when the Load button is on it and enabled
-  const ready = `(() => { const b = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === ${JSON.stringify(BUTTON)}); return !!b && !b.disabled; })()`;
+  // Click only the specified installed row. A generic Load elsewhere would start a different version.
+  const ready = `(() => {
+    const row = [...document.querySelectorAll('.library-row')].find(el => el.dataset.model === ${JSON.stringify(MODEL)});
+    if (!row) return false;
+    const panel = document.querySelector('.model-config');
+    if (!panel) { row.querySelector('button[aria-label^="Configure "]')?.click(); return false; }
+    const box = panel.querySelector('.native-image-reading input[type=checkbox]');
+    if (!box || box.disabled) return false;
+    if (!box.checked) { box.click(); return false; }
+    const button = [...panel.querySelectorAll('.native-model-actions button')].find(b => b.textContent.trim() === ${JSON.stringify(BUTTON)});
+    return !!button && !button.disabled;
+  })()`;
   let up = false;
   for (let i = 0; i < 240 && !up; i++) { up = await run(ready).catch(() => false); if (!up) await sleep(500); }
   if (!up) { await shot('never-ready'); throw new Error(`The "${BUTTON}" button never came up`); }
   const before = await run(`(() => { const t = document.body.innerText; const box = document.querySelector('.native-image-reading input[type=checkbox]'); return { readPicturesOn: !!box && box.checked, offersFiles: t.includes('Picture reading needs a few more files'), downloadButton: [...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Download picture-reading files'), modelFiles: document.querySelector('.native-path')?.textContent ?? null, shownModel: document.querySelector('.native-version')?.innerText?.slice(0, 200) ?? null }; })()`);
   await shot('1-before');
   const baseDialogs = await run("document.querySelectorAll('[role=dialog], dialog[open]').length");   // dialogs the page always has (closed ones the app keeps mounted)
-  const clicked = await run(`(() => { const b = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === ${JSON.stringify(BUTTON)}); b.click(); return true; })()`);
+  const clicked = await run(`(() => { const b = [...document.querySelectorAll('.model-config .native-model-actions button')].find(b => b.textContent.trim() === ${JSON.stringify(BUTTON)}); b.click(); return true; })()`);
   const started = Date.now();
   const timeline = []; let last = '', shots = 0, ended = null;
   while (Date.now() - started < LIMIT) {

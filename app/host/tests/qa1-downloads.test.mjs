@@ -31,7 +31,21 @@ test('a slow forced read never holds the light poll: a running download keeps mo
   assert.ok(Date.now() - t0 < 200, 'the light read answered while the forced one was still running');
   assert.equal(lib.nativeState().jobs[0].result.install.download.done_gb, 5);
   await slow;
+  assert.equal(lib.nativeState().jobs[0].result.install.download.done_gb, 5, 'the slow read cannot rewind newer progress');
   assert.ok(seen.some(u => String(u).includes('refresh=1')) && seen.some(u => !String(u).includes('refresh=1')));
+});
+
+test('a late poll response or failure cannot replace a live model switch', async () => {
+  for (const fail of [false, true]) {
+    let reply;
+    globalThis.fetch = () => new Promise(resolve => { reply = resolve; });
+    const reading = lib.refreshNative();
+    const fresh = stateWith([], { defaultId: 'new', instances: [{ id:'new', phase:'idle', status:'ready' }] });
+    lib.applyNativeEvent(fresh);
+    reply(fail ? { ok:false, status:503, text:async () => 'Unavailable' } : answer(stateWith([], { defaultId:'old' })));
+    await reading;
+    assert.deepEqual(lib.nativeState(), fresh);
+  }
 });
 
 test('a second forced read waits for the first and then reads again (it never joins a read that began before the action)', async () => {
@@ -154,16 +168,16 @@ test('4d: picture reading is on unless the person turned it off (no saved choice
 
 test('no recognised engine: the app still downloads, warns in the card, and loading says it with the next step', async () => {
   const { ENGINE_NOT_RECOGNISED } = await import('../server/native-control.mjs');
-  assert.match(ENGINE_NOT_RECOGNISED, /Settings → About/);
+  assert.match(ENGINE_NOT_RECOGNISED, /Models → Engines/);
   assert.match(ENGINE_NOT_RECOGNISED, /didn’t recognise an engine/);
   const source = readSource(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
   assert.equal((source.match(/ENGINE_NOT_RECOGNISED\+/g) ?? []).length, 2, 'both load paths use it');
   const models = readSource(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
-  const guided = readSource(new URL('../src/components/GuidedSetup.tsx', import.meta.url), 'utf8');
-  assert.match(models, /<EngineWarning native=\{native\}(?: family=\{selectedFamily\?\.family\})?( onSetup=\{\(\) => go\('setup'\)\})?\/>/);   // #5529: the Models page adds a way to the guided setup
-  assert.match(guided, /<EngineWarning native=\{native\}(?: family=\{selectedFamily\?\.family\})?\/>/);
+  assert.match(models, /<EngineWarning native=\{native\}[^>]*onReview=\{\(\) => setView\('engines'\)\}/);
   const warn = readSource(new URL('../src/components/EngineWarning.tsx', import.meta.url), 'utf8');
-  assert.match(warn, /The model will download, but it may not run until the right engine is installed \(Settings → About\)\./);
+  assert.match(warn, /An engine is needed before this model can run\./);
+  assert.match(warn, /tr\("Hide"\)/, 'engine notice can always be hidden');
+  assert.doesNotMatch(warn, /native\?\.engine\?\.notice/, 'raw CLI wall is never dumped into the UI');
   // the install is not refused for a missing engine (only the engine-minimum refusal for a version that is too old stays)
   assert.doesNotMatch(source.slice(source.indexOf('async function install(job,args)'), source.indexOf('function terminate')), /engine\.usable/);
 });
@@ -176,4 +190,30 @@ test('the draft layer download of setup step 6 is a stage of its own and counts 
   const p = lib.installProgress(draft);
   assert.equal(p.total_gb, 65);
   assert.equal(p.done_gb, 62);
+});
+
+test('wake invalidates a suspended native read and coalesces foreground checks', async t => {
+  const saved = globalThis.window;
+  const original = globalThis.fetch;
+  globalThis.window = new EventTarget();
+  t.after(() => { globalThis.window = saved; globalThis.fetch = original; });
+  let events = 0, calls = 0, release;
+  globalThis.window.addEventListener('strata:resume', () => events++);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  globalThis.fetch = async () => {
+    if (++calls === 1) {
+      await new Promise(resolve => { release = resolve; });
+      return answer(stateWith([], {summary: 'stale'}));
+    }
+    return answer(stateWith([], {summary: 'resumed'}));
+  };
+  const old = lib.refreshNative();
+  now += 60_000;
+  await Promise.all([lib.refreshNative(), lib.refreshNative()]);
+  release();
+  await old;
+  assert.equal(events, 1);
+  assert.equal(calls, 2);
+  assert.equal(lib.nativeState().summary, 'resumed');
 });

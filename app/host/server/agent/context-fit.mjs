@@ -7,8 +7,8 @@
  * never fit, and the person is offered the two ways out that do (the text as a file the assistant reads in parts, or a shortened preview).
  */
 
-/** What a new chat already holds before the person's first word: the system prompt and the tool list. Measured 10,510 by the Harness's price. */
-export const BASE_TOKENS = 12000;
+/** What a new chat already holds before the person's first word: the system prompt and the tool list. */
+export const BASE_TOKENS = 6500;
 /** The least room a reply needs after the prompt: an eighth of the window, at most this. */
 export const REPLY_FLOOR = 4096;
 /** A message shorter than this many characters cannot matter to a window of 8K or more, so it is not even counted. */
@@ -74,7 +74,7 @@ export const FIT_TEXT = Object.freeze({
   compactFailed: 'The older messages could not be summarized right now. Try again in a moment, or start a new chat.',
   compactBusy: 'This chat is still working. Stop it or wait for it to finish, then try again.',
 });
-export const fill = (template, values = []) => String(template).replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)] ?? ''));
+export { fill } from './say.mjs';
 
 /** A number with thousands separators, the way the page writes it. */
 export const grouped = n => Math.round(n).toLocaleString('en-US');

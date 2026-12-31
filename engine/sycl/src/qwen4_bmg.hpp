@@ -44,11 +44,32 @@ inline bool supported(const sycl::device& device) {
                   core::kCompiledGeometry.n_expert_used != 8) return false;
     return intel_gpu_gen(device) == IntelGpuGen::Battlemage && !intel_gpu_xe3(device);
 }
-// Only the single-device serving path sets this after checking resident slots.
+#ifdef STRATA_Q4_LITE
+// A ranked cache has an offset table even when all experts occupy exactly
+// one stride. Check the actual offsets, including any alignment padding.
+inline bool uniform_slots(const uint64_t* offsets, int64_t count, int64_t stride) {
+    if (!offsets || count <= 0 || stride <= 0) return false;
+    for (int64_t i = 0; i < count; ++i)
+        if (offsets[i] != uint64_t(i) * uint64_t(stride)) return false;
+    return true;
+}
+
+#endif
+// Set for single-device Battlemage Qwen4 GGUF serving with all experts resident, or when
+// STRATA_SYCL_QWEN4_BMG_PARTIAL=1 opts partial-VRAM serving/generate runs into the fused dense paths.
 inline std::atomic<bool> resident_serving{false};
 
 inline bool resident() {
     return resident_serving.load(std::memory_order_relaxed);
+#ifdef STRATA_Q4_LITE
+}
+// Q4S can use the dense kernels on one BMG device while the host still
+// plans nonresident experts. This does not enable resident-only routing.
+inline std::atomic<bool> partial_q4s_serving{false};
+inline std::atomic<uint64_t> q4s_workspace_epoch{0};
+inline bool partial_q4s() {
+    return partial_q4s_serving.load(std::memory_order_relaxed);
+#endif
 }
 inline bool prompt_xmx() {
 #ifdef STRATA_XMX_SG16
@@ -73,7 +94,11 @@ inline bool qsa() {
         const char* value = std::getenv("STRATA_SYCL_QWEN4_QSA");
         return !value || value[0] != '0';
     }();
+#ifdef STRATA_Q4_LITE
+    return enabled && (resident() || partial_q4s());
+#else
     return enabled && resident();
+#endif
 }
 inline bool dense_gdn() {
     static const bool enabled = [] {
@@ -81,6 +106,16 @@ inline bool dense_gdn() {
         return !value || value[0] != '0';
     }();
     return enabled && resident();
+}
+// Arc A-series opt-in (STRATA_A770_GDN16=1, PR #11543): the q4_lite read-only norm decode path and
+// register-QK pair prompt recurrence (variant 8) on Alchemist (ACM != BMG). Default off; callers still
+// validate tensor geometry.
+inline bool a770_gdn16(const sycl::device& device) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_A770_GDN16");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled && intel_gpu_gen(device) == IntelGpuGen::Alchemist;
 }
 inline bool experts() {
     static const bool enabled = [] {

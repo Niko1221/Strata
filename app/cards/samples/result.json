@@ -1,0 +1,24 @@
+{
+  "at": 1798456073159,
+  "build": "v0.0.0",
+  "cpu": "Example CPU 9950",
+  "gpu": "Example GPU",
+  "memory": "32 GB",
+  "model": "Qwen3.8-Flash-Next",
+  "quant": "Q4_K_XL",
+  "ram": "96 GB",
+  "rows": {
+    "conv": {
+      "tps": 133.4
+    },
+    "prefill": {
+      "tps": 2417
+    },
+    "prose": {
+      "tps": 63.6
+    },
+    "struct": {
+      "tps": 344.9
+    }
+  }
+}

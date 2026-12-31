@@ -56,9 +56,10 @@ class Hy4FlashPictures:
             data = Vision.load(source)
         self.prepare(data)
 
-    def build(self, ids: list[int], pictures: list[bytes]) -> tuple[list[int], str]:
+    def build(self, ids: list[int], pictures: list[bytes], *, count_only: bool = False) -> tuple[list[int], str]:
         """The prompt ids with each placeholder expanded to its picture's span, and the path of the DSI1 file for the GENI line.
-        `pictures`: the bytes of every image of the request, in prompt order."""
+        `pictures`: the bytes of every image of the request, in prompt order.
+        When `count_only` is True (e.g. POST /tokenize), expands token spans without creating a temporary `.dsi` file."""
         marks = [i for i, t in enumerate(ids) if t == self.image_token]
         if len(marks) != len(pictures):
             raise ValueError("the prompt and its images do not match")
@@ -68,10 +69,13 @@ class Hy4FlashPictures:
         for pos, data in zip(marks, pictures):
             w, h, rgb = self.prepare(data)
             out += ids[last:pos]
-            entries.append((len(out), w, h, rgb))
+            if not count_only:
+                entries.append((len(out), w, h, rgb))
             out += [self.image_token] * self.span(w, h)
             last = pos + 1
         out += ids[last:]
+        if count_only:
+            return out, ""
         self.dir.mkdir(parents=True, exist_ok=True)
         fd, path = tempfile.mkstemp(prefix="strata-hy4-pics-", suffix=".dsi", dir=str(self.dir))
         try:

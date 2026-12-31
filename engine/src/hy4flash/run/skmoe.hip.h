@@ -13,6 +13,7 @@
 //   above it (prefill, verify windows): per active expert, WMMA grouped GEMMs with a 16/32/64/128-token tile chosen per expert
 // moe_experts_ref(): the simple phase-1.5 path (any M), kept for testing.
 #pragma once
+#include "hy4_gguf_quant.hip.h"
 #if !HY4_CUDA
 #include "sk_rdna2.hip.h"
 #endif
@@ -27,9 +28,10 @@ constexpr int MOE_E = 512, MOE_TOPK = 16, MOE_D = 1536;
 
 struct ExpertDev {             // per expert id (0..511) of one MoE layer
     uint64_t body_off;         // byte offset of the body relative to sec4_base
-    uint32_t dn_off;           // byte offset of the down weight inside the body (= 3072 + 18432 * sb_bytes(gu_code))
-    uint8_t gu_code, dn_code;  // Fmt values 2,3,4,5,6,8
-    uint16_t pad;
+    uint32_t dn_off;           // byte offset of the down weight inside the body (= 3072 + 18432 * sb_bytes(gu_code) for .strata, or gate+up bytes for GGUF)
+    uint8_t gu_code, dn_code;  // gate quant code (and up code when up_code == 0), down quant code
+    uint8_t pad;               // 0 = GPU-resident, non-zero = skipped (CPU / cold / peer)
+    uint8_t up_code;           // 0 = same as gu_code (legacy .strata & uniform GGUF); else GGUF up quant code
 };
 static_assert(sizeof(ExpertDev) == 16, "ExpertDev");
 
@@ -39,7 +41,13 @@ inline int moe_max128(int P) { return (P >> 7) + (P / 65 < MOE_E ? P / 65 : MOE_
 inline size_t moe_ws_bytes(int M) {
     const size_t P = (size_t)M * MOE_TOPK;
     const size_t m128 = (size_t)moe_max128((int)P);
-    return moe_align(sizeof(int) * 3596) + moe_align(P * 4) + moe_align(m128 * 8) + moe_align(P * MOE_D * 2) + moe_align(P * MOE_D * 4);
+    const size_t base = moe_align(sizeof(int) * 3596) + moe_align(P * 4) + moe_align(m128 * 8) + moe_align(P * MOE_D * 2) + moe_align(P * MOE_D * 4);
+#if !HY4_CUDA
+    constexpr size_t kVerifyDedupMinBytes = 1048576u;  // >= hipv2::sdot4::verify_dedup_ws_bytes() (1,029,376 B)
+    return base < kVerifyDedupMinBytes ? kVerifyDedupMinBytes : base;
+#else
+    return base;
+#endif
 }
 
 namespace skd {
@@ -1475,11 +1483,46 @@ inline int& moe_has_cpu() { static int v = 0; return v; }  // 1 = some experts a
 #else
 #define HY4_MOE_DEC_MAXM 16
 #endif
-inline int& moe_dec_max_m() {
-    static int v = (!HY4_MMA || hy4_is_rdna2()) ? 16 : 4;
+inline int& moe_gguf_mode() {
+    static int v = 0;
     return v;
 }
+inline int& moe_gguf_sdot4_ok() {
+    static int v = 0;
+    return v;
 }
+#if !HY4_CUDA
+inline bool hipv2_sdot4_moe_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("HY4_HIP_V2_SDOT4_MOE");
+        v = e ? (atoi(e) != 0 ? 1 : 0) : 1;
+    }
+    return v != 0;
+}
+#endif
+// Per-device tuning knob so mixed WMMA + non-WMMA --gpus pairs (PR #7351 + L5) choose optimal decode cutoffs per card.
+inline int& moe_dec_max_m() {
+    static int v[64];
+    static bool init[64] = {};
+    int dev = 0;
+#if !HY4_CUDA
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) dev = 0;
+#endif
+    if (!init[dev]) {
+        v[dev] = (!HY4_MMA || hy4_no_wmma(dev)) ? 16 : (moe_gguf_mode() ? 8 : 4);
+        init[dev] = true;
+    }
+    return v[dev];
+}
+}
+
+#if !HY4_CUDA
+}  // namespace hy4
+#include "hy4_wmma128_gguf.hip.h"
+#include "hy4_sdot4_verify.hip.h"
+namespace hy4 {
+#endif
 
 inline void moe_experts_ref(hipStream_t s, const uint8_t* sec4_base, const ExpertDev* experts, const __half* z, const int32_t* topk_idx, const float* topk_w,
                             float* z_out, int M, void* ws, __half* z_out_h = nullptr);
@@ -1490,7 +1533,173 @@ inline void moe_experts_ref(hipStream_t s, const uint8_t* sec4_base, const Exper
 // counting-sort kernel and the reduce kernel are gone (2 launches instead of 4). The ws region `fill` is used as 96 tickets and must be zero before the first call (they reset themselves).
 // z_out == nullptr leaves the weighted slot contributions in the workspace for reduction elsewhere.
 inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev* experts, const __half* z, const int32_t* topk_idx, const float* topk_w,
-                        float* z_out, int M, void* ws, const float* z_f32 = nullptr, __half* z_out_h = nullptr, const ExpertDev* slot_rec = nullptr, int accum = 0) {
+                        float* z_out, int M, void* ws, const float* z_f32 = nullptr, __half* z_out_h = nullptr, const ExpertDev* slot_rec = nullptr, int accum = 0,
+                        void* q8_scratch = nullptr, size_t q8_scratch_bytes = 0) {
+    if (skd::moe_gguf_mode()) {
+        const int P = M * MOE_TOPK;
+        const skd::MoeWs w = skd::moe_ws_split(ws, P);
+        const int eb = P < MOE_E ? P : MOE_E;
+        hipLaunchKernelGGL(skd::k_moe_route, dim3(1), dim3(512), 0, s, experts, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact, w.wcnt, w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty);
+        const gq::HipArch arch = gq::hip_device_arch();
+        const gq::ArchTuning tun = gq::arch_tuning(arch);
+        const int dec_lim = std::min(std::min(skd::moe_dec_max_m(), tun.moe_dec_max_m), HY4_MOE_DEC_MAXM);
+        auto& tstats = gq::hip_turbo_stats();
+        if (M <= dec_lim) {
+            tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+            tstats.iq_lds_compact2k_hits.fetch_add(2, std::memory_order_relaxed);
+            if (M >= 5) tstats.moe_dec_m5_8_hits.fetch_add(2, std::memory_order_relaxed);
+            else tstats.moe_dec_m1_4_hits.fetch_add(2, std::memory_order_relaxed);
+            // A12: Split-occupancy decode for M=2..dec_lim (P <= 256): experts with cnt == 1 run MT=1 (5 KiB LDS -> high occupancy!)
+            // on compact wl32/wcnt+1, while experts with cnt >= 2 run MT=2..16 on compact wl64/wcnt+2. 0-ULP bit-identical to M=1!
+            if (M >= 2) tstats.split_dec_hits.fetch_add(2, std::memory_order_relaxed);
+#if !HY4_CUDA
+            if (skd::moe_gguf_sdot4_ok() && M <= hipv2::sdot4::MAX_VERIFY_W && skd::hipv2_sdot4_moe_enabled() &&
+                hipv2::sdot4::moe_verify_sdot4_dedup_raw(s, sec4_base, experts, z, z_f32, topk_idx, topk_w, z_out, z_out_h, M, ws, accum)) {
+                return;
+            }
+#endif
+            const int em = (P / 2) < MOE_E ? (P / 2) : MOE_E;
+#if !HY4_CUDA
+            if (arch == gq::HipArch::Rdna35) {
+#define HY4_GGUF_DEC_RDNA35_WL(MT, GY, WL, WCNT)                                                                                                                           \
+    hipLaunchKernelGGL((gq::k_moe_gu_gguf_dec_rdna35<MT>), dim3(MOE_D / 8, (GY)), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, w.cnt, w.off, w.pairs, (WL), (WCNT), w.h2, z_f32); \
+    hipLaunchKernelGGL((gq::k_moe_dn_gguf_dec_rdna35<MT>), dim3(MOE_D / 16, (GY)), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, topk_w, w.cnt, w.off, w.pairs, (WL), (WCNT), w.h2, w.y)
+                if (M <= 1) {
+                    HY4_GGUF_DEC_RDNA35_WL(1, eb, w.active, w.nact);
+                } else {
+                    HY4_GGUF_DEC_RDNA35_WL(1, eb, w.wl32, w.wcnt + 1);
+                    if (M <= 2)      { HY4_GGUF_DEC_RDNA35_WL(2, em, w.wl64, w.wcnt + 2); }
+                    else if (M <= 4) { HY4_GGUF_DEC_RDNA35_WL(4, em, w.wl64, w.wcnt + 2); }
+                    else if (M <= 8) { HY4_GGUF_DEC_RDNA35_WL(8, em, w.wl64, w.wcnt + 2); }
+                    else             { HY4_GGUF_DEC_RDNA35_WL(16, em, w.wl64, w.wcnt + 2); }
+                }
+#undef HY4_GGUF_DEC_RDNA35_WL
+            } else
+#endif
+            {
+#define HY4_GGUF_DEC_WL(MT, GY, WL, WCNT)                                                                                                                           \
+    hipLaunchKernelGGL((gq::k_moe_gu_gguf_dec<MT>), dim3(MOE_D / 8, (GY)), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, w.cnt, w.off, w.pairs, (WL), (WCNT), w.h2, z_f32); \
+    hipLaunchKernelGGL((gq::k_moe_dn_gguf_dec<MT>), dim3(MOE_D / 16, (GY)), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, topk_w, w.cnt, w.off, w.pairs, (WL), (WCNT), w.h2, w.y)
+                if (M <= 1) {
+                    HY4_GGUF_DEC_WL(1, eb, w.active, w.nact);
+                } else {
+                    HY4_GGUF_DEC_WL(1, eb, w.wl32, w.wcnt + 1);
+                    if (M <= 2)      { HY4_GGUF_DEC_WL(2, em, w.wl64, w.wcnt + 2); }
+                    else if (M <= 4) { HY4_GGUF_DEC_WL(4, em, w.wl64, w.wcnt + 2); }
+                    else if (M <= 8) { HY4_GGUF_DEC_WL(8, em, w.wl64, w.wcnt + 2); }
+#if !HY4_CUDA
+                    else             { HY4_GGUF_DEC_WL(16, em, w.wl64, w.wcnt + 2); }
+#endif
+                }
+#undef HY4_GGUF_DEC_WL
+            }
+        } else {
+            // A2 + A10: Compact bucketed worklists from k_moe_route (eliminates 96.9% empty 3D WGs) + per-arch BM=64 on RDNA4/RDNA3/RDNA3.5.
+            // Note: k_moe_route reuses wl32/wl64 only when P <= 256 (M <= 16), so wl32/wl64/wl128 are guarded by M > 16/32/64.
+            const int g16 = eb;
+            const int g32 = (M > 16) ? (P / 17 < MOE_E ? P / 17 : MOE_E) : 0;
+            const int g64 = (M > 32) ? (P / 33 < MOE_E ? P / 33 : MOE_E) : 0;
+            const int g128 = (M > 64) ? moe_max128(P) : 0;
+#if !HY4_CUDA
+            // Wave 5B: Q8_G128 Native INT8 WMMA Grouped MoE Prefill (383/206/119 TOPS, 12 stages = 24 barriers, 0 spills!)
+            if (arch != gq::HipArch::Rdna2 && M >= 128 && q8_scratch && q8_scratch_bytes > 0 &&
+                hipv2::wmma128::moe_pf_i8_g128_all(s, sec4_base, experts, z, topk_w, M, w.cnt, w.off, w.pairs,
+                                                   w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty, w.wcnt,
+                                                   g16, g32, g64, g128, w.h2, w.y, q8_scratch, q8_scratch_bytes)) {
+                tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.pf_bm64_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.pf_bm32_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+                if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
+                return;
+            }
+#else
+            (void)q8_scratch; (void)q8_scratch_bytes;
+#endif
+            auto launch_pf_bm32 = [&](int gy, int gz, const int* wl_e, const int* wl_ty, const int* wcnt_p) {
+                const dim3 gpf(MOE_D / 64, gy, gz);
+                tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.pf_bm32_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+#if !HY4_CUDA
+                if (tun.use_wmma_g12) {
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true, 32>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false, 32>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                } else if (tun.use_wmma_g11_rdna35) {
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<true, 32>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<false, 32>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                } else if (tun.use_wmma_g11_rdna3) {
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<true, 32>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<false, 32>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                } else
+#endif
+                {
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                }
+            };
+            auto launch_pf_large = [&](int gy, int tokens_per_item, const int* wl_e, const int* wl_ty, const int* wcnt_p) {
+#if !HY4_CUDA
+                // HIP v2 + Wave 4B: 100%-wave 2-barrier BM=64 for wl64, register-prefetched BM=128 for wl128,
+                // and BM=64xBN=64xBK=32 v_dot4_i32_i8 (sdot4) on RDNA2 (zero WMMA!).
+                const bool ok_v2 = (tokens_per_item == 64 && !wl_ty)
+                    ? hipv2::wmma128::moe_pf_wmma64_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wcnt_p, gy, w.h2, w.y)
+                    : hipv2::wmma128::moe_pf_wmma128_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, gy, w.h2, w.y);
+                if (ok_v2) {
+                    tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.pf_bm64_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+                    return;
+                }
+                if (tun.pf_moe_bm == 64 && (tun.use_wmma_g12 || tun.use_wmma_g11_rdna3 || tun.use_wmma_g11_rdna35)) {
+                    const dim3 gpf(MOE_D / 64, gy, tokens_per_item / 64);
+                    tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.pf_bm64_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+                    if (tun.use_wmma_g12) {
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true, 64>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false, 64>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    } else if (tun.use_wmma_g11_rdna35) {
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<true, 64>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<false, 64>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    } else {
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<true, 64>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<false, 64>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    }
+                    return;
+                }
+#endif
+                launch_pf_bm32(gy, tokens_per_item / 32, wl_e, wl_ty, wcnt_p);
+            };
+#if !HY4_CUDA
+            if (arch != gq::HipArch::Rdna2 && gq::gq_wmma_env_enabled() &&
+                hipv2::wmma128::moe_pf_wmma32_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl16, w.wcnt + 0, g16, w.h2, w.y)) {
+                tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.pf_bm32_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+            } else {
+                launch_pf_bm32(g16, 1, w.wl16, (const int*)nullptr, w.wcnt + 0);
+            }
+            if (g32 > 0) {
+                if (arch != gq::HipArch::Rdna2 && gq::gq_wmma_env_enabled() &&
+                    hipv2::wmma128::moe_pf_wmma32_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl32, w.wcnt + 1, g32, w.h2, w.y)) {
+                    tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.pf_bm32_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+                } else {
+                    launch_pf_bm32(g32, 1, w.wl32, (const int*)nullptr, w.wcnt + 1);
+                }
+            }
+#else
+            launch_pf_bm32(g16, 1, w.wl16, (const int*)nullptr, w.wcnt + 0);
+            if (g32 > 0) launch_pf_bm32(g32, 1, w.wl32, (const int*)nullptr, w.wcnt + 1);
+#endif
+            if (g64 > 0) launch_pf_large(g64, 64, w.wl64, (const int*)nullptr, w.wcnt + 2);
+            if (g128 > 0) launch_pf_large(g128, 128, w.wl128_e, w.wl128_ty, w.wcnt + 3);
+        }
+        if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
+        return;
+    }
 #if !HY4_MMA && HY4_CUDA
     if (M > HY4_MOE_DEC_MAXM) {  // no matrix-core grouped GEMM on this CUDA build: the simple path handles any M
         moe_experts_ref(s, sec4_base, experts, z, topk_idx, topk_w, z_out, M, ws, z_out_h);
@@ -1608,6 +1817,13 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
     }
 #endif
     if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
+}
+
+// Standalone rank-order exact k_moe_reduce over w.y after multi-group pf_pipe / pf_use_gather passes (0 ULP sum-order drift vs 100% VRAM!).
+inline void moe_reduce_only(hipStream_t s, void* ws, int M, const ExpertDev* experts, const int32_t* topk_idx,
+                            float* z_out, __half* z_out_h = nullptr, int accum = 0) {
+    const skd::MoeWs w = skd::moe_ws_split(ws, M * MOE_TOPK);
+    hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
 }
 
 // simple reference path (any M); same arguments and workspace

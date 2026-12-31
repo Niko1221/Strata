@@ -414,6 +414,15 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
     rebar = _intel_rebar_issue(cfg.get("backend"))
     if rebar:
         report["issues"].append(rebar)
+    intel_rt = _intel_runtime_issue(cfg.get("backend"))
+    if intel_rt:
+        report["issues"].append(intel_rt)
+    intel_order = _intel_device_order_issue(cfg.get("backend"), cfg)
+    if intel_order:
+        report["issues"].append(intel_order)
+    intel_choice = _intel_device_choice_issue(cfg.get("backend"), cfg)
+    if intel_choice:
+        report["issues"].append(intel_choice)
     cpu_pack = _cpu_pack_issue(cfg, config_path)
     if cpu_pack:
         report["issues"].append(cpu_pack)
@@ -478,6 +487,110 @@ def _intel_rebar_issue(backend: str | None, pci_root: str = "/sys/bus/pci/device
                     "message": f"Intel Arc PCIe device {dev.name} has only a {max_bar >> 20} MiB prefetchable BAR aperture "
                                "(Resizable BAR appears off in BIOS). Enable Above 4G Decoding and Resizable BAR in BIOS for full VRAM access and MoE throughput"}
     return None
+
+
+INTEL_MIN_VERSIONS = {"libze1": (1, 34), "intel-opencl-icd": (26, 44)}
+
+
+def _parse_pkg_major_minor(version: str) -> tuple[int, int] | None:
+    """Parse leading major.minor from a Linux package version like '1:1.20.6-1' or '26.35.37120-0ubuntu1'."""
+    s = str(version or "").strip()
+    if ":" in s:
+        s = s.split(":", 1)[1]
+    s = s.split("-", 1)[0].split("+", 1)[0]
+    parts = s.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def _intel_runtime_issue(backend: str | None, *, versions: dict[str, str] | None = None) -> dict | None:
+    """Q4-13: Linux SYCL packages built with oneAPI 2026.2.1+ need libze1 >= 1.34 (avoids Level Zero v2 error 44)
+    and intel-opencl-icd (compute-runtime) >= 26.44 (avoids extra driver VRAM reserve on Battlemage)."""
+    if backend != "sycl" or (versions is None and not sys.platform.startswith("linux")):
+        return None
+    if versions is None:
+        if not shutil.which("dpkg-query"):
+            return None
+        versions = {}
+        try:
+            proc = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Package}\t${Version}\n", "libze1", "intel-opencl-icd"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            for line in (proc.stdout or "").splitlines():
+                pkg, sep, ver = line.partition("\t")
+                if sep and pkg.strip() and ver.strip():
+                    versions[pkg.strip()] = ver.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    old = []
+    for pkg, min_ver in INTEL_MIN_VERSIONS.items():
+        raw = versions.get(pkg)
+        if not raw:
+            continue
+        parsed = _parse_pkg_major_minor(raw)
+        if parsed is not None and parsed < min_ver:
+            old.append(f"{pkg} {raw} (recommend >= {min_ver[0]}.{min_ver[1]})")
+    if not old:
+        return None
+    return {
+        "code": "INTEL_RUNTIME_OUTDATED",
+        "severity": "warning",
+        "message": "Intel GPU runtime package(s) are older than recommended for SYCL: " + ", ".join(old)
+                   + ". Update libze1 (>= 1.34 avoids Level Zero error 44) and intel-opencl-icd (>= 26.44 for full Battlemage VRAM headroom).",
+    }
+
+
+def _intel_device_order_issue(backend: str | None, cfg: dict | None = None, *, environ: dict | None = None) -> dict | None:
+    """#12563: warn when ZE_ENABLE_PCI_ID_DEVICE_ORDER is set in the environment or config for a SYCL profile."""
+    if backend != "sycl":
+        return None
+    env = os.environ if environ is None else environ
+    cfg_env = (cfg.get("env") if isinstance(cfg, dict) and isinstance(cfg.get("env"), dict) else {})
+    val = cfg_env.get("ZE_ENABLE_PCI_ID_DEVICE_ORDER") or env.get("ZE_ENABLE_PCI_ID_DEVICE_ORDER")
+    if not val or str(val).strip() in ("", "0", "false", "no", "off"):
+        return None
+    return {
+        "code": "INTEL_DEVICE_ORDER_VARIABLE_SET",
+        "severity": "warning",
+        "message": "ZE_ENABLE_PCI_ID_DEVICE_ORDER is set, which can put built-in Intel graphics ahead of a discrete Arc card in Level Zero. "
+                   "Strata strips it on Windows launches; unset it in your shell to avoid device numbering mismatches.",
+    }
+
+
+def _intel_device_choice_issue(backend: str | None, cfg: dict | None = None, *, intel_count: int | None = None) -> dict | None:
+    """#12563: warn when two or more Intel GPUs are present and a SYCL run config does not select a card."""
+    if backend != "sycl" or not isinstance(cfg, dict):
+        return None
+    if cfg.get("gpu") is not None or cfg.get("gpu_roles") or cfg.get("gpu_none"):
+        return None
+    if intel_count is None:
+        try:
+            if sys.platform.startswith("win"):
+                from strata_control import engine_component as ec
+                intel_count = sum(1 for a in ec.windows_display_adapters() if str(a.get("vendor")) == "8086")
+            elif sys.platform.startswith("linux"):
+                intel_count = sum(
+                    1 for c in Path("/sys/class/drm").glob("card[0-9]*")
+                    if "-" not in c.name and (c / "device" / "vendor").is_file()
+                    and (c / "device" / "vendor").read_text(encoding="utf-8", errors="ignore").strip().lower() == "0x8086"
+                )
+            else:
+                intel_count = 0
+        except Exception:  # noqa: BLE001
+            intel_count = 0
+    if intel_count < 2:
+        return None
+    return {
+        "code": "INTEL_DEVICE_CHOICE_UNCLEAR",
+        "severity": "warning",
+        "message": f"{intel_count} Intel GPUs are detected and this SYCL profile selects no card; the engine may land on the built-in GPU. "
+                   "Select the discrete Arc card with --gpu 0 (or choose it as Main in Settings).",
+    }
 
 
 AVX512_FULL = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni", "avx512vbmi"}   # what the Q2_0 pack's CPU kernel uses

@@ -34,6 +34,8 @@ ap.add_argument("--hf-dir", required=True)
 ap.add_argument("--ple-gguf", required=True)
 ap.add_argument("--layers", type=int, default=40)
 ap.add_argument("--alignment", type=int, default=16384)
+ap.add_argument("--relative-experts", action="store_true",
+                help="store qwen4exp.strata_experts relative to the output GGUF directory (portable across Windows/WSL bind mounts, #12438)")
 ap.add_argument("--check-template")
 ap.add_argument("--manifest", help="manifest JSON (when zstandard is not installed)")
 ap.add_argument("--gguf-py", help="a gguf-py directory (default: the vendored copy)")
@@ -77,10 +79,22 @@ if A.check_template:
     if bad:
         sys.exit("the header differs from the template in %d keys" % len(bad))
     print("header: every key equals the template's (%d keys)" % len(ents))
+def _strata_experts_meta_value(strata_path: str, out_path: str, *, relative: bool = False) -> str:
+    """Path recorded in `qwen4exp.strata_experts`: relative POSIX path when requested and on the same drive (#12438), else absolute."""
+    abs_strata = os.path.abspath(strata_path)
+    if not relative:
+        return abs_strata
+    try:
+        rel = os.path.relpath(abs_strata, os.path.dirname(os.path.abspath(out_path)))
+        return rel.replace("\\", "/")
+    except ValueError:
+        return abs_strata
+
+
 w = gguf.GGUFWriter(TMP_OUT, arch="qwen4exp")
 w.data_alignment = int(A.alignment)
 meta.write(w, ents)
-w.add_key_value("qwen4exp.strata_experts", os.path.abspath(A.strata), gguf.GGUFValueType.STRING)
+w.add_key_value("qwen4exp.strata_experts", _strata_experts_meta_value(A.strata, OUT, relative=A.relative_experts), gguf.GGUFValueType.STRING)
 w.add_key_value("qwen4exp.strata_tier", S.manifest.get("tier", ""), gguf.GGUFValueType.STRING)
 # Q4S_ROT=1: the dense matrices the activations of a prepared-activation GEMM group read stay in the file's own rotated domain (W H128 on K: exact, Q8_0 blocks of the
 # file's integer codes and group scales) instead of being un-rotated and widened; the engine then FWHT-128 rotates those activations (window.cpp act_rot).

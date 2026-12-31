@@ -139,12 +139,26 @@ public:
     uint64_t physical_memory_bytes() const;      // Total host unified memory (hw.memsize)
     uint64_t recommended_working_set() const;
     uint64_t max_buffer_length() const;
+#if defined(STRATA_Q4_LITE)
+    uint64_t device_allocated_bytes() const;     // MTLDevice.currentAllocatedSize
+    // #12554: register a reclaimer invoked on Metal allocation failure or IOGPU kIOReturnNoMemory / kIOReturnNoResources
+    // to evict unused buffer-pool / arena allocations and retry gracefully instead of aborting.
+    using OomReclaimer = uint64_t (*)(void* user, size_t need_bytes);
+    void set_oom_reclaimer(OomReclaimer fn, void* user = nullptr);
+    uint64_t reclaim_iogpu_memory(size_t need_bytes);
+    uint64_t oom_recoveries() const { return oom_recoveries_; }
+#endif
     // Keeps the GPU out of its low-clock idle state while dispatches keep coming (DS4_KEEPALIVE=1).
     void start_keepalive();
+    // Pauses/resumes the #6078 idle GPU keep-alive (window.cpp stream_release/stream_refill: do not re-wire
+    // released buffers 250 ms after madvise gave them back to macOS).  Pausing waits for any in-flight keep-alive CB.
+    void set_keepalive_paused(bool paused);
     // Opt-in macOS 15+ MTLResidencySet attached to the command queue (zero effect unless called).
     void enable_residency_set();
     // Opt-in untracked shared buffer (MTLResourceHazardTrackingModeUntracked) for explicit-barrier scratch.
     Buffer alloc_untracked(size_t bytes);
+    // Fallible shared buffer allocation: returns empty Buffer (handle == nullptr) on Metal OOM instead of exit(4).
+    Buffer try_alloc(size_t bytes, bool tracked = true);
     // Opt-in zero-malloc concurrent command-buffer submission over a flat dispatch tape.
     double run_graph_flat(const FlatDispatch* ds, size_t count);
     // Zero-copy weights: the GPU address of host memory [p, p + bytes) (file-backed pages of the model, RAM slots) through a
@@ -305,6 +319,12 @@ private:
     SegTiming seg_tm_;
     int cut_period_ = 0;
     bool safe_math_locked_ = false;
+#if defined(STRATA_Q4_LITE)
+    OomReclaimer oom_reclaimer_ = nullptr;
+    void* oom_reclaimer_user_ = nullptr;
+    uint64_t oom_recoveries_ = 0;
+    bool oom_reclaim_busy_ = false;
+#endif
 };
 
 double now_s();                                  // monotonic wall clock (seconds)

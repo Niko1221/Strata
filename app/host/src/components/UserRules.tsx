@@ -1,3 +1,6 @@
+import { useSettingsDraft } from '../lib/settings-drafts';
+import { useImeKeys } from '../lib/ime-keys';
+import { useCopy } from '../lib/use-copy';
 import { useState } from 'react';
 import { api, ApiError } from '../lib/client';
 import { localeTag, tr } from '../lib/i18n';
@@ -14,8 +17,8 @@ export const ruleBytes = (text: string) => new TextEncoder().encode(text.replace
 const kb = (bytes: number) => `${(Math.ceil(bytes / 102.4) / 10).toLocaleString(localeTag(), { minimumFractionDigits: 1, maximumFractionDigits: 1 })} KB`;
 
 /**
- * Settings > General > Your rules (#5084): the person's own rules for every chat. The host keeps them in the AGENTS.md the coding
- * assistant already reads and adds them to the plain chat's prompt too. A save names the version it opened, so a newer save from
+ * Settings > General > Your rules (#5084): the person's own rules for every chat. The host keeps them in person-rules.md, which the coding
+ * assistant reads in its own prompt, and adds them to the plain chat's prompt too. A save names the version it opened, so a newer save from
  * another window is never overwritten.
  */
 export function UserRulesSetting() {
@@ -23,15 +26,22 @@ export function UserRulesSetting() {
   const [text, setText] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const confirmDiscard = useSettingsDraft(!!open && open.text !== text, busy, !!error);
+  const { copied, copy } = useCopy();
+  const ime = useImeKeys();
+  const close = () => confirmDiscard(() => { setOpen(null); setError(''); setText(''); });
   const bytes = ruleBytes(text), tooLong = bytes > RULES_MAX_BYTES;
 
   async function start() {
-    setError('');
+    if (loading) return;
+    setLoading(true); setError('');
     try { const rules = await api.get<Rules>('/api/rules'); setText(rules.text); setOpen(rules); }
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setLoading(false); }
   }
   async function save() {
-    if (!open || tooLong) return;
+    if (!open || tooLong || busy) return;
     setBusy(true); setError('');
     try { await api.put<Rules>('/api/rules', { text, revision: open.revision }); setOpen(null); }
     catch (e) { setError(e instanceof ApiError && e.status === 409 ? CHANGED : e instanceof ApiError && e.status === 413 ? TOO_LONG : e instanceof Error ? e.message : String(e)); }
@@ -39,12 +49,31 @@ export function UserRulesSetting() {
   }
 
   return <>
-    <Btn size="sm" onClick={() => void start()}>{tr("Edit rules")}</Btn>
+    <Btn size="sm" icon="pencil" aria-disabled={loading} onClick={() => void start()}>{tr(loading ? 'Loading…' : 'Edit rules')}</Btn>
     {!open && error ? <p className="small" role="alert">{tr(error)}</p> : null}
-    <Dialog open={!!open} title={tr("Your rules")} onClose={() => setOpen(null)} actions={<><Btn onClick={() => setOpen(null)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={busy || tooLong} onClick={() => void save()}>{tr("Save rules")}</Btn></>}>
-      <label className="input-field"><span className="sr-only">{tr("Your rules")}</span><textarea className="st-input" rows={12} aria-label={tr("Your rules")} value={text} placeholder={tr("Write one rule per line.")} onChange={e => setText(e.target.value)} /></label>
-      <p className="small muted" data-rules-bytes={bytes}>{tr("{0} of 64 KB used", [kb(bytes)])}</p>
-      {tooLong || error ? <p className="small" role="alert">{tr(tooLong ? TOO_LONG : error)}</p> : null}
+    <Dialog className="settings-editor rules-editor" open={!!open} title={tr("Your rules")} onClose={close}
+      actions={<><Btn disabled={busy} onClick={close}>{tr("Cancel")}</Btn>
+        <Btn variant="primary" disabled={busy || tooLong} onClick={() => void save()}>{tr(busy ? 'Saving…' : 'Save rules')}</Btn></>}>
+      <div className="stack stack--sm">
+        <strong>{tr('Applies to every chat')}</strong>
+        <p className="small muted">{tr('New replies use these rules right away. Put instructions for one conversation in that chat.')}</p>
+      </div>
+      <label className="input-field"><span>{tr('Instructions')}</span>
+        <textarea className="st-input" data-initial-focus rows={8} aria-label={tr("Your rules")} value={text} readOnly={busy}
+          placeholder={tr("Write one rule per line.")} onChange={e => setText(e.target.value)}
+          {...ime.events} onKeyDown={e => {
+            if (ime.owns(e) || e.key !== 'Enter' || !(e.metaKey || e.ctrlKey)) return;
+            e.preventDefault(); void save();
+          }}/>
+      </label>
+      <div className="row row--between small muted">
+        <span data-rules-bytes={bytes}>{tr("{0} of 64 KB used", [kb(bytes)])}</span>
+        <kbd>⌘ / Ctrl + Enter</kbd>
+      </div>
+      {(tooLong || error) && <div className="stack stack--sm">
+        <p className="small inline-error" role="alert">{tr(tooLong ? TOO_LONG : error)}</p>
+        <Btn size="sm" icon={copied ? 'check' : 'copy'} onClick={() => void copy(text, tr('Your rules'))}>{tr(copied ? 'Copied' : 'Copy draft')}</Btn>
+      </div>}
     </Dialog>
   </>;
 }

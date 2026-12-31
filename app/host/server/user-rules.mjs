@@ -1,16 +1,16 @@
 /**
- * The person's own rules for every answer (#5084): one plain-text file, `<data>/agent/home/AGENTS.md`.
+ * The person's own rules for every answer (#5084): one plain-text file, `<data>/agent/home/person-rules.md`.
  *
- * That is the user-global AGENTS.md the Harness already reads in agent mode (its agent-instructions plugin looks in DSH_HOME, which the
- * host sets to `<data>/agent/home`), so the coding assistant picks the rules up by itself. The plain chat paths (the local model and an
- * API connection) get the same text through `promptBlock()`. Empty or missing rules add nothing at all, so the system prompt stays
- * byte-identical to the one without this feature and the engine's prompt cache is unaffected.
+ * In agent mode plugins/strata-rules.mjs puts them into the system prompt. (Up to 0.2.1 the file was called AGENTS.md there, and the Harness
+ * dropped it first when a project's own files were large.) The plain chat paths (the local model and an API connection) get the same text
+ * through `promptBlock()`. Empty or missing rules add nothing at all, so the system prompt stays byte-identical to the one without this feature and the engine's prompt cache is unaffected.
  *
  * Writes carry the revision the editor read: a save over a file another window changed since is refused (409), never merged silently.
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { atStart, renameRetry, replaceFile, retryLocked, setAside, tell } from './atomic-file.mjs';
 
 /** The Harness plugin's own limit (preset.mjs: agent-instructions maxBytes 65536); the editor keeps to it so agent mode reads all of it. */
 export const RULES_MAX_BYTES = 65536;
@@ -21,20 +21,60 @@ export class RulesError extends Error {
 
 const revisionOf = text => createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
 
-export function rulesFile(dataDir) { return join(dataDir, 'agent', 'home', 'AGENTS.md'); }
+const names = dataDir => ['person-rules.md', 'AGENTS.md'].map(name => join(dataDir, 'agent', 'home', name));
+/** Rules that no longer count are kept as .before; a second one gets the time into its name, so none is ever written over. */
+function putAside(file, forMs) {
+  const kept = file + '.before' + (existsSync(file + '.before') ? '-' + Date.now() : '');
+  renameRetry(file, kept, forMs);
+  return kept;
+}
+/**
+ * The file with the rules. An AGENTS.md beside it is the copy that rulesBack left. When they differ, somebody went back to 0.2.1 for a while: the newer
+ * one counts, the other is put aside and the person is told. Zero bytes are damage of the disk.
+ */
+export function rulesFile(dataDir) {
+  const [file, old] = names(dataDir);
+  let kept;
+  try {
+    atStart(() => {
+      const hurt = [file, old].filter(f => existsSync(f) && readFileSync(f).includes(0)), whole = [file, old].some(f => existsSync(f) && !hurt.includes(f));
+      for (const f of hurt) setAside(f, undefined, 0, undefined, whole ? 'copy' : undefined);
+      if (!existsSync(old)) return;
+      if (existsSync(file)) {
+        const [now, then] = [file, old].map(f => readFileSync(f, 'utf8'));
+        if (now !== then) {
+          const newer = statSync(old).mtimeMs > statSync(file).mtimeMs, aside = putAside(newer ? file : old, 0);
+          if ((newer ? now : then).trim()) kept = aside;
+          if (!newer) return;
+        }
+      }
+      renameRetry(old, file, 0);
+    });
+  } catch { /* held by another program: the next start moves it. It never stops the host. */ }
+  if (kept) tell({ kind: 'rules', file: basename(file), kept });
+  return existsSync(file) || !existsSync(old) ? file : old;   // until it is moved the Harness still reads the old name
+}
+/** At the end of the app, when the Harness is gone: 0.2.1 reads only the old name, so somebody who goes back finds a copy there. */
+export function rulesBack(dataDir) {
+  const [file, old] = names(dataDir);
+  if (!existsSync(file)) return;
+  if (existsSync(old) && !readFileSync(old).equals(readFileSync(file))) putAside(old);
+  replaceFile(old, readFileSync(file));
+}
 
 export function createUserRules({ file }) {
   let cache = null; // { mtimeMs, size, text }
 
+  const held = () => new RulesError('Another program is using the file with your rules. Wait a moment, then try again.', 503, 'file-held');
+  /** A file that cannot be read is not an empty one: it throws, so that no rule is saved over the others. */
   function current() {
-    let st;
-    try { st = statSync(file); } catch { cache = null; return ''; }
-    if (cache && cache.mtimeMs === st.mtimeMs && cache.size === st.size) return cache.text;
-    let text = '';
-    try { text = readFileSync(file, 'utf8'); } catch { text = ''; }
-    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-    cache = { mtimeMs: st.mtimeMs, size: st.size, text };
-    return text;
+    try {
+      return retryLocked(() => {
+        const st = statSync(file);
+        if (cache?.mtimeMs !== st.mtimeMs || cache.size !== st.size) cache = { mtimeMs: st.mtimeMs, size: st.size, text: readFileSync(file, 'utf8').replace(/^\uFEFF/, '') };
+        return cache.text;
+      });
+    } catch (e) { if (e.code !== 'ENOENT') throw held(); cache = null; return ''; }
   }
 
   /** What the editor shows, and the revision a save must name. */
@@ -49,17 +89,15 @@ export function createUserRules({ file }) {
     const normalized = text.replace(/\r\n?/g, '\n');
     if (Buffer.byteLength(normalized, 'utf8') > RULES_MAX_BYTES) throw new RulesError('These rules are too long. Make them shorter than 64 KB, then save again.', 413, 'too-long');
     if (revision !== revisionOf(current())) throw new RulesError('The rules were changed in another window. Close this and open them again to see the newest version.', 409, 'changed');
-    mkdirSync(dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, normalized, 'utf8');
-    renameSync(tmp, file);
+    try { replaceFile(file, normalized); } catch (e) { if (e.code === 'ENOSPC') throw e; throw held(); }
     cache = null;
     return read();
   }
 
   /** The block the plain chat paths add after Strata's own prompt: '' when there are no rules, so nothing changes then. */
   function promptBlock() {
-    const text = current().trim();
+    let text;
+    try { text = current().trim(); } catch (e) { if (!cache) throw e; text = cache.text.trim(); }   // held right now: the rules as last read
     return text ? `The person you are helping set these rules for every answer:\n${text}` : '';
   }
 

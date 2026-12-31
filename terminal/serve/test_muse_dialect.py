@@ -956,6 +956,11 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         ev = p.feed(' to=get_time' + MSG + '<function name="get_time"></function><|eot|>') + p.finish("stop")
         self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], [("get_time", {})])
 
+    def test_wrap_up_reopens_assistant_header(self):
+        """#11555: normal budget wrap must include <|start|>assistant to match the template on turn N+1."""
+        self.assertEqual(D.WRAP_UP, "<|eom|><|start|>assistant to=user<|message|>")
+        self.assertEqual(D.WRAP_UP_SHORT, "<|eom|> to=user<|message|>")
+
 
 if __name__ == "__main__":
     unittest.main()

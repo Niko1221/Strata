@@ -50,7 +50,7 @@ static void check(bool ok, const std::string& what) {
     if (!ok) ++g_fail;
 }
 
-static const char* tname(int t) { return t == 8 ? "Q8_0" : (t == 12 ? "Q4_K" : "Q6_K"); }
+static const char* tname(int t) { return t == 8 ? "Q8_0" : (t == 12 ? "Q4_K" : (t == 41 ? "Q1_0" : "Q6_K")); }
 
 // ------------------------------------------------------------------------------------------------ golden vectors
 
@@ -144,6 +144,19 @@ static void test_vectors() {
         pgref::dequant_block(8, b, y);
         ok = ok && y[0] == 127.0 * 65504.0;
         check(ok, "Q8_0 subnormal half d (2^-24) and maximal half d (65504)");
+    }
+    {
+        uint8_t b[18] = {};
+        pgref::wr16(b, 0x3c00);
+        for (int i = 0; i < 16; ++i) b[2 + i] = 0xAAu; // odd bits 1 (+1), even bits 0 (-1)
+        double y[128];
+        pgref::dequant_block(41, b, y);
+        bool ok = true;
+        for (int i = 0; i < 128; ++i) ok = ok && y[i] == ((i & 1) ? 1.0 : -1.0);
+        pgref::wr16(b, 0x0001);
+        pgref::dequant_block(41, b, y);
+        ok = ok && y[0] == -std::ldexp(1.0, -24) && y[1] == std::ldexp(1.0, -24);
+        check(ok, "Q1_0 sign bits (0xAA -> -1/+1) and subnormal half d (2^-24)");
     }
 }
 
@@ -638,8 +651,8 @@ static void test_dequant() {
     }
     {   // synthetic edge blocks: extremes, subnormal / max d
         Rng r(99);
-        for (int type : {12, 14, 8}) {
-            const int64_t K = type == 8 ? 128 : 512, rows = 24;
+        for (int type : {12, 14, 8, 41}) {
+            const int64_t K = type == 8 ? 128 : (type == 41 ? 256 : 512), rows = 24;
             std::vector<uint8_t> m(P::matrix_bytes(type, rows, K));
             const size_t rb = pgref::row_bytes(type, K);
             for (int64_t j = 0; j < rows; ++j) {
@@ -684,7 +697,7 @@ static void test_dense_cublas() {
     std::printf("[5] DenseGemm (own dequantise + cuBLAS fp16, fp32 accumulate): bound 3e-5 x sum|terms| of the fp16-rounded inputs (fp32 accumulation inside cuBLAS)\n");
     struct C { int type; int64_t rows, K; int T; int64_t scratch_rows; };
     const C cs[] = {{8, 1536, 3072, 20, 1536}, {8, 512, 192, 70, 512}, {8, 3072, 1536, 64, 1000}, {12, 1536, 1536, 33, 1536},
-                    {14, 1536, 1536, 33, 700}, {8, 130, 96, 9, 130}, {8, 3072, 8192, 40, 3072}, {8, 13824, 3072, 17, 13824}};
+                    {14, 1536, 1536, 33, 700}, {41, 1536, 1536, 33, 1536}, {8, 130, 96, 9, 130}, {8, 3072, 8192, 40, 3072}, {8, 13824, 3072, 17, 13824}};
     uint64_t seed = 31000;
     for (const C& c : cs) {
         Case cc;
@@ -773,7 +786,7 @@ static void test_products() {
     std::printf("[3] products vs the float64 semantics of rule E (|kernel - oracle| <= 1e-5 * sum|terms|)\n");
     uint64_t seed = 1000;
     Rng cr(4242);
-    for (int type : {8, 12, 14}) {
+    for (int type : {8, 12, 14, 41}) {
         const int t = type;
         auto mk = [&](const char* name, int n, int64_t rows, int64_t K, std::vector<int> counts, int ld_pad = 0, int w_off = 0, int gap = 0,
                       bool perm = true, int wmode = 0, int xmode = 0) {
@@ -810,6 +823,10 @@ static void test_products() {
             run_case(mk("dense K16384 rows3072 T40", 1, 3072, 16384, {40}, 0, 0, 0, false), seed++, false);
             run_case(mk("dense K13824 rows256 T20", 1, 256, 13824, {20}, 0, 0, 0, false), seed++, false);
             run_case(mk("dense K3072 rows13824 T64", 1, 13824, 3072, {64}, 0, 0, 0, false), seed++, false);
+        }
+        if (t == 41) {
+            run_case(mk("dense K128 rows16 T5", 1, 16, 128, {5}, 0, 0, 0, false), seed++, true);
+            run_case(mk("dense K384 rows48 T40", 1, 48, 384, {40}, 0, 2, 0, false), seed++, true);
         }
         // routed experts
         run_case(mk("experts n8 rows1536", 8, 1536, 1536, {0, 1, 17, 64, 300, 5, 0, 33}), seed++, true);

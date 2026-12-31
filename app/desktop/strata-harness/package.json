@@ -1,0 +1,17 @@
+{
+  "name": "strata-harness",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "upstream": "571902028a75c64c1d767f4ae5fd099485f0ddf0",
+  "protocol": 1,
+  "sessionFormat": 4,
+  "capabilities": [
+    "workspace-archive",
+    "offline-purge",
+    "session-write-lease",
+    "workspace-ipc",
+    "local-efficiency"
+  ]
+}

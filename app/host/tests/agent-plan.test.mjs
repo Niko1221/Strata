@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { stepSummary, parsePlan, parsePoints, stepObjective, stepLine, firstSentence, editedSteps, planAsPrompt, PlanStore, planPrompt } from '../server/agent/plan.mjs';
+import { TurnGuard } from '../server/agent/turn-guard.mjs';
+import { stepSummary, parsePlan, parsePoints, stepObjective, stepLine, firstSentence, editedSteps, planAsPrompt, PlanStore, planPrompt, planView } from '../server/agent/plan.mjs';
 
 test('a plan is the last numbered list of the reply, with reasons after a dash and indented detail kept', () => {
   const p = parsePlan([
@@ -30,10 +31,27 @@ test('a reply with no list gives no plan, so the page shows the words as they ar
   assert.equal(parsePlan('3. a\n4. b', 'x'), null, 'a list must start at 1');
 });
 
+test('the names of files and folders stay as they are written, bold words lose their stars', () => {
+  const list = ['Create billing/__init__.py', 'Read src/**/*.ts', 'Run all tests'], text = '1. Create `billing/__init__.py`\n2. Read src/**/*.ts\n3. Run **all** tests';
+  for (const p of [parsePlan(text, 'x'), parsePoints(text)]) assert.deepEqual(p.steps.map(s => s.text), list);
+});
+
 test('the last list wins, and a title falls back to the request', () => {
   const p = parsePlan('1. old a\n2. old b\n\nBetter:\n1. new a\n2. new b\n3. new c', 'Make a thing');
   assert.deepEqual(p.steps.map(s => s.text), ['new a', 'new b', 'new c']);
   assert.equal(p.title, 'Make a thing');
+});
+
+test('a plan in phases or with numbered sub-steps is one plan with all its steps, and is not taken for a plan that is written again', () => {
+  const names = ['Read the settings', 'Write the loader', 'Move the callers', 'Test the result'];
+  const nested = pad => '## Loader\n\n' + names.map((s, i) => `${i + 1}. ${s}\n${pad}1. First part of it\n${pad}2. Second part of it\n`).join('');
+  const phases = '# Loader\n\n' + [1, 2, 3].map(p => `## Phase ${p}: part ${p}\n\n1. Open file ${p}\n2. Change file ${p}\n3. Check file ${p}\n\n`).join('');
+  const all = [1, 2, 3].flatMap(p => ['Open', 'Change', 'Check'].map(w => `${w} file ${p}`));
+  for (const [what, text, steps] of [['by 2', nested('  '), names], ['by 3', nested('   '), names], ['by 4', nested('    '), names], ['phases', phases, all]]) {
+    const guard = new TurnGuard({ plan: true });
+    for (const line of text.split(/(?<=\n)/)) assert.equal(guard.text(line), null, what);
+    assert.deepEqual(parsePlan(text).steps.map(s => s.text), steps, what);
+  }
 });
 
 test('goal points are found in lines or in one sentence, and one point is not a list', () => {
@@ -58,6 +76,15 @@ test('a step goal names its step, what is done and what is not its job', () => {
   assert.equal(firstSentence('   '), null);
 });
 
+test('every word of a goal with points reaches every step; more points than a list holds run as one goal', () => {
+  const points = n => Array.from({ length: n }, (_, i) => `${i + 1}. Write chapter ${i + 1} ${'with care '.repeat(i === 4 ? 60 : 1)}and end-${i + 1}`).join('\n');
+  const request = `RULE-FIRST never touch prices.json.\n\n${points(15)}\n\nRULE-LAST no umlauts.`, plan = { ...parsePoints(request), source: 'goal', request };
+  assert.equal(plan.steps.length, 15);
+  plan.steps.forEach((_, i) => { const told = stepObjective(plan, i); for (const word of request.split(/\s+/)) assert.ok(told.includes(word), `${word} in step ${i + 1}`); });
+  assert.match(stepObjective(plan, 4), /step 5 of 15: Write chapter 5 (with care ){60}and end-5/, 'a long point is whole in its own step');
+  assert.equal(parsePoints(points(41)), null);
+});
+
 test('a step summary says what it changed, and is empty rather than wrong', () => {
   assert.equal(stepSummary([{ verb: 'Wrote a file', target: 'C:\\work\\pagoda.html' }, { verb: 'Changed a file', target: 'style.css' }, { verb: 'Read a file', target: 'a.txt' }, { verb: 'Wrote a file', target: 'pagoda.html' }], 'Done.'), 'Wrote pagoda.html, Changed style.css');
   assert.equal(stepSummary([], 'The roof is tiled and checked. Next I will glow.'), 'The roof is tiled and checked.');
@@ -68,6 +95,8 @@ test('a step summary says what it changed, and is empty rather than wrong', () =
 test('an edit keeps order, drops empty lines and refuses an empty plan', () => {
   const steps = editedSteps(['  one ', '', { text: 'two', detail: 'why' }, { text: '   ' }]);
   assert.deepEqual(steps.map(s => [s.id, s.text, s.detail]), [['s1', 'one', ''], ['s2', 'two', 'why']]);
+  const was = parsePlan('1. Write the page - ' + 'a long reason '.repeat(30) + 'END\n2. Check it').steps, next = editedSteps([was[0], { ...was[1], text: 'Check it twice' }], was);
+  assert.match(next[0].whole, /END$/, 'the words of a step that nobody edited stay whole'); assert.equal(editedSteps([{ ...was[0], text: 'Write two pages' }, was[1]], was)[0].whole, undefined);
   assert.throws(() => editedSteps([]), /at least one step/); assert.throws(() => editedSteps('x'), /list of steps/);
   assert.match(planAsPrompt({ title: 'T', steps }), /1\. one\n2\. two \(why\)/);
   assert.match(planPrompt('do x'), /Request: do x/);
@@ -83,6 +112,24 @@ test('plans survive a restart', () => {
     const b = new PlanStore(file);
     assert.equal(b.get('chat-1').id, plan.id); assert.equal(b.get('chat-1').state, 'approved');
     b.clear('chat-1'); assert.equal(new PlanStore(file).get('chat-1'), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('what has already happened stays true when the plans file cannot be written, and is saved with the next save', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-plans-'));
+  try {
+    const file = join(dir, 'plans.json'), store = new PlanStore(file);
+    store.create('chat-1', { title: 'T', steps: editedSteps(['a', 'b']), request: 'r' });
+    store.update('chat-1', p => { p.state = 'running'; p.steps[0].state = 'running'; p.steps[0].objective = 'the exact words'; });
+    rmSync(file); mkdirSync(join(file, 'x'), { recursive: true });   // a folder in its place: no file can be moved there
+    store.update('chat-1', p => { p.steps[0].goalId = 'goal-1'; }, { keep: true });
+    assert.equal(store.get('chat-1').steps[0].goalId, 'goal-1');
+    assert.throws(() => store.update('chat-1', p => { p.title = 'other'; })); assert.equal(store.get('chat-1').title, 'T', 'an ordinary change is taken back');
+    rmSync(file, { recursive: true });
+    store.update('chat-1', p => { p.title = 'New'; });
+    const back = new PlanStore(file).get('chat-1');
+    assert.deepEqual([back.title, back.state, back.steps[0].state, back.steps[0].goalId, back.steps[0].objective], ['New', 'paused', 'pending', 'goal-1', 'the exact words']);
+    assert.equal(planView(back).steps[0].objective, undefined, 'the page does not get the text for the Harness');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

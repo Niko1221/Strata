@@ -88,6 +88,16 @@ class ModelInventoryTests(unittest.TestCase):
                  for path in self.root.iterdir() if path.is_file()}
         self.assertEqual(after, before)
 
+    def test_launch_readiness_names_the_engine_policy_directory(self):
+        for arch, expected in (("qwen4exp_q4_lite", "q4_lite"), ("inkling2_loop", "inkling2"), ("hy4", "hy4")):
+            cfg = dict(json.loads(self.config.read_text()), arch=arch)
+            self.config.write_text(json.dumps(cfg), encoding="utf-8")
+            code, listed = self.command("list", "--installed")
+            self.assertEqual(code, 0)
+            proof = listed["models"][0]["readiness"]
+            self.assertEqual(proof["engineShape"], expected)
+            self.assertEqual(proof["configHash"], listed["models"][0]["source_sha256"])
+
     def test_missing_and_malformed_components_are_distinguished(self):
         (self.root / "tokenizer" / "vocab.json").unlink()
         code, listed = self.command("list", "--installed")

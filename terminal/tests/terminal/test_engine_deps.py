@@ -97,8 +97,7 @@ class Rule(unittest.TestCase):
     def test_windows_archive_uncovered_flags_missing_amdhip64_and_glimmer_verify_enforces_zero_blas(self):
         import io
         import tarfile
-        sys.path.insert(0, str(ROOT.parent / "tools" / "packaging" / "glimmer"))
-        import verify_pkg as glimmer_verify  # noqa: E402
+        from glimmer import verify_pkg as glimmer_verify
         ver = glimmer_verify.source_version() or "0.1.91"
 
         def make_tar(path: Path, entries: dict[str, bytes]) -> None:

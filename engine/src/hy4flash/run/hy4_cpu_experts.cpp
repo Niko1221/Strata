@@ -17,6 +17,7 @@
 #include "strata/artifact/strata_layout.hpp"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ssd_stream_scheduler.hpp"
+#include "strata/io/direct_io_queue.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/platform/direct_file.hpp"
 #include "strata/quant/sk_codecs.hpp"
@@ -264,10 +265,14 @@ HY4_POP_TARGET
 struct Rec {
     const uint8_t* body = nullptr;  // resident arena pointer (null for cold and GPU-owned experts)
     uint32_t dn_off = 0, body_bytes = 0;
-    uint8_t gu = 0, dn = 0;
-    uint32_t gu_sb = 0, dn_sb = 0;  // superblock bytes
-    bool cold = false;              // not in the arena: the body is read from the .strata file on demand (set_cold_experts)
-    uint64_t file_off = 0;          // absolute file offset of the body (4 KiB aligned)
+    uint8_t gu = 0, up = 0, dn = 0;
+    uint32_t gu_sb = 0, up_sb = 0, dn_sb = 0;  // superblock bytes (S_K) or row bytes (GGUF)
+    bool cold = false;              // not in the arena: the body is read from the model file on demand (set_cold_experts)
+    bool is_gguf = false;           // true when body stores GGUF [gate][up][down] without sq_xd_dn prefix
+    uint64_t file_off = 0;          // absolute file offset of body (.strata) or gate tensor (GGUF)
+    uint64_t up_file_off = 0;       // GGUF up tensor file offset
+    uint64_t dn_file_off = 0;       // GGUF down tensor file offset
+    uint32_t gate_bytes = 0, up_bytes = 0, dn_bytes = 0;
 };
 
 struct DirE {
@@ -1306,16 +1311,14 @@ struct ColdStore {
         int pin = 0;       // > 0: needed by the wave being computed / in flight
         int io_active = 0; // > 0: reader thread currently writing into this slot
     };
-#ifdef _WIN32
-    HANDLE h = INVALID_HANDLE_VALUE;
-#else
-    int fd = -1;
-#endif
+    strata::io::DirectIoFile dio_file;
+    std::unique_ptr<strata::io::DirectIoQueue> dio_queue;
     int io_mode = 0;  // 0 = direct (O_DIRECT / FILE_FLAG_NO_BUFFERING), 1 = buffered, 2 = buffered + POSIX_FADV_DONTNEED
     size_t slot_bytes = 0;
     size_t sector_align = 4096;
     int nslots = 0;
     uint8_t* mem = nullptr;
+    size_t mem_bytes = 0;
     std::mutex slot_mu;
     std::vector<Slot> slots;
     std::unordered_map<int64_t, int> where;
@@ -1331,54 +1334,34 @@ struct ColdStore {
     }
 
     bool read_chunk(uint64_t off, uint8_t* dst, size_t len) {
-        size_t got = 0;
-#ifdef _WIN32
-        HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (len == 0) return true;
+        const uint64_t fsz = dio_file.file_size();
+        const uint64_t rlen = (off < fsz) ? std::min<uint64_t>((uint64_t)len, fsz - off) : 0ull;
         bool ok = true;
-        while (got < len) {
-            OVERLAPPED ov{};
-            const uint64_t o = off + got;
-            ov.Offset = (DWORD)(o & 0xFFFFFFFFu);
-            ov.OffsetHigh = (DWORD)(o >> 32);
-            ov.hEvent = ev;
-            if (ev) ResetEvent(ev);
-            const DWORD chunk = (DWORD)((len - got) > (1u << 30) ? (1u << 30) : (len - got));
-            DWORD n = 0;
-            if (!ReadFile(h, dst + got, chunk, &n, &ov)) {
-                const DWORD le = GetLastError();
-                if (le == ERROR_IO_PENDING) {
-                    if (!GetOverlappedResult(h, &ov, &n, TRUE)) {
-                        if (GetLastError() == ERROR_HANDLE_EOF) break;
-                        ok = false;
-                        break;
-                    }
-                } else if (le == ERROR_HANDLE_EOF) {
-                    break;
-                } else {
-                    ok = false;
-                    break;
-                }
+        if (rlen > 0) {
+            if (dio_queue) {
+                std::atomic<int> left{1};
+                std::atomic<bool> bad{false};
+                strata::io::DirectIoQueue::Job j{};
+                j.file = &dio_file;
+                j.off = off;
+                j.len = rlen;
+                j.dst = dst;
+                const bool aligned = (off & (strata::io::kDirectAlign - 1)) == 0 &&
+                                     ((reinterpret_cast<uintptr_t>(dst) & (strata::io::kDirectAlign - 1)) == 0) &&
+                                     (rlen & (strata::io::kDirectAlign - 1)) == 0;
+                j.exact = !(io_mode == 0 && dio_file.direct_ok() && aligned);
+                j.left = &left;
+                j.bad = &bad;
+                dio_queue->push(&j, 1, false);
+                while (left.load(std::memory_order_acquire) > 0) dio_queue->wait_any(1000);
+                ok = !bad.load(std::memory_order_acquire);
+            } else {
+                ok = dio_file.pread_buffered(dst, off, rlen, io_mode == 2);
             }
-            if (n == 0) break;
-            got += (size_t)n;
         }
-        if (ev) CloseHandle(ev);
         if (!ok) { err.store(true); return false; }
-        if (got < len) std::memset(dst + got, 0, len - got);
-#else
-        while (got < len) {
-            const ssize_t n = ::pread(fd, dst + got, len - got, (off_t)(off + got));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                err.store(true);
-                return false;
-            }
-            if (n == 0) break;
-            got += (size_t)n;
-        }
-        if (got < len) std::memset(dst + got, 0, len - got);
-        if (io_mode == 2) posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
-#endif
+        if (rlen < len) std::memset(dst + rlen, 0, len - (size_t)rlen);
         const int64_t t = now_ns();
         int64_t prev = last_done_ns.load(std::memory_order_relaxed);
         while (prev < t && !last_done_ns.compare_exchange_weak(prev, t, std::memory_order_relaxed)) {}
@@ -1391,18 +1374,24 @@ struct ColdStore {
         io_mode = mode;
 #ifdef _WIN32
         if (mode == 2) io_mode = 0;
-        DWORD fl = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS | (io_mode == 0 ? FILE_FLAG_NO_BUFFERING : 0);
-        h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, fl, nullptr);
-        if (h == INVALID_HANDLE_VALUE && io_mode == 0) {
-            std::fprintf(stderr, "[cpuexp] cold: FILE_FLAG_NO_BUFFERING open failed, using buffered overlapped reads\n");
-            io_mode = 1;
-            fl = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
-            h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, fl, nullptr);
+#endif
+        if (!dio_file.open(path, io_mode == 0)) {
+            e = "cannot open " + path + " for cold reads";
+            return false;
         }
-        if (h == INVALID_HANDLE_VALUE) { e = "cannot open " + path + " for cold reads"; return false; }
-        {
+        if (io_mode == 0 && !dio_file.direct_ok()) {
+#ifdef _WIN32
+            std::fprintf(stderr, "[cpuexp] cold: DirectIoQueue unbuffered open unavailable, using buffered IOCP reads\n");
+            io_mode = 1;
+#else
+            std::fprintf(stderr, "[cpuexp] cold: DirectIoQueue O_DIRECT unavailable, using buffered reads + FADV_DONTNEED\n");
+            io_mode = 2;
+#endif
+        }
+#ifdef _WIN32
+        if (dio_file.direct_ok() && dio_file.direct_handle() != INVALID_HANDLE_VALUE) {
             FILE_STORAGE_INFO fsi{};
-            if (GetFileInformationByHandleEx(h, FileStorageInfo, &fsi, sizeof(fsi))) {
+            if (GetFileInformationByHandleEx(dio_file.direct_handle(), FileStorageInfo, &fsi, sizeof(fsi))) {
                 const size_t phys = fsi.PhysicalBytesPerSectorForPerformance ? (size_t)fsi.PhysicalBytesPerSectorForPerformance
                                                                              : (size_t)fsi.LogicalBytesPerSector;
                 sector_align = strata::platform::round_up_sector_alignment(phys);
@@ -1411,21 +1400,16 @@ struct ColdStore {
                 slot_bytes = (slot_bytes + sector_align - 1u) & ~(sector_align - 1u);
             }
         }
-        mem = (uint8_t*)VirtualAlloc(nullptr, slot_bytes * (size_t)nslots, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!mem) { CloseHandle(h); h = INVALID_HANDLE_VALUE; e = "cannot allocate the cold-expert cache"; return false; }
-#else
-        if (mode == 0) {
-            fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-            if (fd < 0) {
-                std::fprintf(stderr, "[cpuexp] cold: O_DIRECT open failed, using buffered reads + FADV_DONTNEED\n");
-                io_mode = 2;
-            }
-        }
-        if (fd < 0) fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) { e = "cannot open " + path + " for cold reads"; return false; }
-        if (posix_memalign((void**)&mem, 4096, slot_bytes * (size_t)nslots) != 0) { mem = nullptr; e = "cannot allocate the cold-expert cache"; return false; }
-        std::memset(mem, 0, slot_bytes * (size_t)nslots);
 #endif
+        mem_bytes = slot_bytes * (size_t)nslots;
+        mem = static_cast<uint8_t*>(strata::io::alloc_aligned(mem_bytes));
+        if (!mem) {
+            dio_file.close();
+            e = "cannot allocate the cold-expert cache";
+            return false;
+        }
+        std::memset(mem, 0, mem_bytes);
+        dio_queue = std::make_unique<strata::io::DirectIoQueue>(std::max(1, nreaders));
         slots.assign(nslots, Slot());
         sched.start(
             std::max(1, nreaders), nslots,
@@ -1487,15 +1471,37 @@ struct ColdStore {
         sched.enqueue_prefetch(std::move(req));
     }
 
+    void enqueue_demand_gguf(int64_t key, int layer, int slot, uint8_t* dst, const Rec& r) {
+        std::array<strata::core::ExpertProjSpan, 3> spans{{
+            {0, r.file_off,    0u,                     (size_t)r.gate_bytes},
+            {0, r.up_file_off, (size_t)r.gate_bytes,   (size_t)r.up_bytes},
+            {0, r.dn_file_off, (size_t)r.dn_off,       (size_t)r.dn_bytes},
+        }};
+        auto req = strata::core::StreamExpertReq::make_three_proj(
+            key, layer, gen, slot, dst, spans, (size_t)r.body_bytes);
+        sched.enqueue_demand(std::move(req));
+    }
+
+    void enqueue_prefetch_gguf(int64_t key, int layer, const Rec& r) {
+        {
+            std::lock_guard<std::mutex> lk(slot_mu);
+            if (where.find(key) != where.end()) return;
+        }
+        std::array<strata::core::ExpertProjSpan, 3> spans{{
+            {0, r.file_off,    0u,                     (size_t)r.gate_bytes},
+            {0, r.up_file_off, (size_t)r.gate_bytes,   (size_t)r.up_bytes},
+            {0, r.dn_file_off, (size_t)r.dn_off,       (size_t)r.dn_bytes},
+        }};
+        auto req = strata::core::StreamExpertReq::make_three_proj(
+            key, layer, gen, -1, nullptr, spans, (size_t)r.body_bytes);
+        sched.enqueue_prefetch(std::move(req));
+    }
+
     ~ColdStore() {
         sched.stop();
-#ifdef _WIN32
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-        if (mem) VirtualFree(mem, 0, MEM_RELEASE);
-#else
-        if (fd >= 0) ::close(fd);
-        free(mem);
-#endif
+        dio_queue.reset();
+        dio_file.close();
+        if (mem) strata::io::free_aligned(mem, mem_bytes);
     }
 };
 
@@ -1519,11 +1525,14 @@ struct CpuExperts::Impl {
     Job job;
     SpinBarrier bar;
     std::unique_ptr<TScratch[]> ts;
-    int spin_us = 300;
+    int spin_us = 20000;  // A6: keep pool threads warm between MoE layers (41x/tok), then sleep cleanly on cv_work.wait once idle
     // ---- scratch (grown in submit, never while a job runs)
     ABuf<BlockQ8_1_G64> tokq, h2q;  // library path: [Tc][24], [P][24]
     ABuf<ActRow> tokA, h2A;         // fast path:    [Tc],     [P]
     ABuf<BlockQ8_1_G64> tokq2, h2q2;  // library path, hi mode: residual terms
+    ABuf<GgufActRow> tokG, h2G;     // GGUF path:    [Tc],     [P]
+    bool gguf_mode = false;
+    std::vector<GgufExpertLoc> gguf_locs;
     bool fast = false;              // kern != 0
     int kern = 0;                   // 0 = library gemm_sk_q8_1, 1 = AVX2 kernel (k2), 2 = AVX-512 kernel (k512); chosen at init
     bool hi = false;                // high-precision activations (STRATA_CPUEXP_ACT=hi / set_hi_activations)
@@ -1631,6 +1640,8 @@ struct CpuExperts::Impl {
     }
 
     bool load(const std::string& path, int n_threads, const std::vector<std::vector<bool>>* mask, std::string& err);
+    bool load_gguf(const std::string& path, int n_threads, const std::vector<GgufExpertLoc>& locs,
+                   const std::vector<std::vector<bool>>* mask, std::string& err);
 
     // ------------------------------------------------------------------------------------------------ pool
     void start_threads(int n);
@@ -1871,6 +1882,212 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
     std::fprintf(stderr, "[cpuexp] %llu experts resident, %.2f GB in %.1f s (%.2f GB/s), %zu reads, mlock=%s, isa=%s, kernel=%s, act=%s\n",
                  (unsigned long long)n_resident, arena_size / 1e9, t_load, arena_size / 1e9 / std::max(t_load, 1e-9), runs.size(),
                  locked ? "yes" : "no", strata::quant::sk::active_sk_isa(), kern_name(kern), hi ? "hi(2xQ8_1)" : "q8");
+    start_threads(n_threads);
+    return true;
+}
+
+static inline void gguf_gemm_dispatch(int kern, int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out) {
+#if HY4_KERNELS
+    if (kern == 2) {
+        hy4::k512::rows_gemm_gguf(code, W, nrows, X, m, out, g_pf_rows);
+        return;
+    }
+    if (kern == 1 || kern == 4) {
+        hy4::gcpu::rows_gemm_avx2(code, W, nrows, X, m, out, g_pf_rows);
+        return;
+    }
+#endif
+    (void)kern;
+    hy4::gcpu::rows_gemm_scalar(code, W, nrows, X, m, out);
+}
+
+bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, const std::vector<GgufExpertLoc>& locs,
+                                 const std::vector<std::vector<bool>>* mask, std::string& err) {
+    const double t0 = now_s();
+    if (locs.empty() || (locs.size() % E) != 0) {
+        err = "invalid GGUF expert location table";
+        return false;
+    }
+    this->path = gguf_path;
+    this->gguf_mode = true;
+    this->gguf_locs = locs;
+    nlayers = (int)(locs.size() / E);
+    recs.assign(locs.size(), Rec());
+    std::vector<uint64_t> slot(locs.size(), ~0ull);
+    size_t cursor = 0;
+    for (size_t idx = 0; idx < locs.size(); ++idx) {
+        const int layer = (int)(idx / E);
+        const int e = (int)(idx % E);
+        bool res = true;
+        if (mask) res = layer < (int)mask->size() && e < (int)(*mask)[layer].size() && (*mask)[layer][e];
+        if (!res) continue;
+        const GgufExpertLoc& loc = locs[idx];
+        const uint8_t eff_up = loc.up_code ? loc.up_code : loc.gu_code;
+        const size_t body_b = (size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes;
+        if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(eff_up) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
+            err = "unsupported GGUF expert quant code";
+            return false;
+        }
+        slot[idx] = cursor;
+        cursor += (body_b + 4095u) & ~(size_t)4095u;
+        ++n_resident;
+    }
+    if (cursor == 0) cursor = 4096;
+    if (!alloc_arena(cursor, err)) return false;
+
+    std::vector<size_t> load_list;
+    load_list.reserve((size_t)n_resident);
+    for (size_t idx = 0; idx < locs.size(); ++idx)
+        if (slot[idx] != ~0ull) load_list.push_back(idx);
+
+#ifndef _WIN32
+    auto read_self_vmswap_bytes = []() -> uint64_t {
+        FILE* fp = std::fopen("/proc/self/status", "r");
+        if (!fp) return 0;
+        char ln[128];
+        uint64_t kb = 0;
+        while (std::fgets(ln, sizeof ln, fp)) {
+            if (std::sscanf(ln, "VmSwap: %llu kB", (unsigned long long*)&kb) == 1) break;
+        }
+        std::fclose(fp);
+        return kb * 1024ull;
+    };
+    const uint64_t swap0 = read_self_vmswap_bytes();
+    const bool swap_guard = (!std::getenv("HY4_RAM_BUDGET_GB") && !std::getenv("STRATA_HY4_RAM_GB"));
+#endif
+    std::vector<uint8_t> loaded(load_list.size(), 0);
+    std::atomic<size_t> next{0};
+    std::atomic<bool> fail{false};
+    std::atomic<bool> swap_capped{false};
+    const int nr = (int)std::min<size_t>(4, std::max<size_t>(1, load_list.size()));
+    std::vector<CpuTarget> rpins;
+    const char* numa_env = std::getenv("STRATA_NUMA_ARENA");
+    if (!numa_env || numa_env[0] != '0') rpins = pin_list(nr);
+    std::vector<std::thread> rt;
+    for (int ti = 0; ti < nr; ++ti) {
+        rt.emplace_back([&, ti]() {
+            if ((size_t)ti < rpins.size()) pin_current_thread(rpins[ti]);
+            hy4::AlignedFile f;
+            if (!f.open(gguf_path, false)) { fail.store(true); return; }
+            f.set_drop_cache(true);  // Linux: prevent 54-68 GB GGUF read from filling page cache and pushing CpuExperts arena to swap
+            for (;;) {
+                const size_t k = next.fetch_add(1);
+                if (k >= load_list.size() || fail.load() || swap_capped.load(std::memory_order_relaxed)) return;
+#ifndef _WIN32
+                // Detect hidden container/systemd-nspawn host cgroup caps the instant Linux begins swapping our arena!
+                if (swap_guard && ti == 0 && (k & 127u) == 127u) {
+                    const uint64_t sw = read_self_vmswap_bytes();
+                    if (sw > swap0 + (128ull << 20)) {
+                        swap_capped.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+#endif
+                const size_t idx = load_list[k];
+                const GgufExpertLoc& loc = locs[idx];
+                uint8_t* dst = arena + slot[idx];
+                if (f.read_at(loc.gate_off, dst, loc.gate_bytes) != loc.gate_bytes ||
+                    f.read_at(loc.up_off, dst + loc.gate_bytes, loc.up_bytes) != loc.up_bytes ||
+                    f.read_at(loc.down_off, dst + loc.gate_bytes + loc.up_bytes, loc.down_bytes) != loc.down_bytes) {
+                    fail.store(true);
+                    return;
+                }
+                loaded[k] = 1;
+            }
+        });
+    }
+    for (auto& t : rt) t.join();
+    if (fail.load()) { err = "short read while loading GGUF expert bodies"; return false; }
+
+#ifndef _WIN32
+    if (swap_capped.load()) {
+        // Trim back ~2.0 GiB of loaded tail experts + release all untouched pages with MADV_DONTNEED so VmSwap returns to 0
+        // and the remaining unloaded experts fall back cleanly to fast NVMe tier-3 GPU streaming instead of swap thrashing!
+        size_t trim_bytes = 0, trimmed = 0;
+        const size_t kTrimHeadroom = (size_t)3328ull << 20;  // 3.25 GiB container/OS headroom so bounce + page cache stay at 0 swap
+        for (size_t k = load_list.size(); k > 0; --k) {
+            if (!loaded[k - 1]) continue;
+            const size_t idx = load_list[k - 1];
+            const GgufExpertLoc& loc = locs[idx];
+            const size_t sz = ((size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes + 4095u) & ~(size_t)4095u;
+            if (trim_bytes < kTrimHeadroom) {
+                loaded[k - 1] = 0;
+                trim_bytes += sz;
+                ++trimmed;
+            } else {
+                break;
+            }
+        }
+        size_t kept = 0, used_end = 0;
+        for (size_t k = 0; k < load_list.size(); ++k) {
+            const size_t idx = load_list[k];
+            const GgufExpertLoc& loc = locs[idx];
+            const size_t sz = ((size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes + 4095u) & ~(size_t)4095u;
+            if (loaded[k]) {
+                ++kept;
+                used_end = std::max(used_end, (size_t)slot[idx] + sz);
+            } else {
+                madvise(arena + slot[idx], sz, MADV_DONTNEED);
+                slot[idx] = ~0ull;
+            }
+        }
+        if (used_end < arena_size) madvise(arena + used_end, arena_size - used_end, MADV_DONTNEED);
+        const size_t spilled = load_list.size() - kept;
+        std::fprintf(stderr, "[cpuexp] container/OS swap pressure detected (VmSwap > 128 MiB): capped RAM residency at %zu/%zu experts (%.2f GB, trimmed %zu for headroom; %zu -> tier-3 NVMe)\n",
+                     kept, load_list.size(), used_end / 1e9, trimmed, spilled);
+        n_resident = kept;
+        arena_size = used_end;
+    }
+#endif
+
+    for (size_t idx = 0; idx < locs.size(); ++idx) {
+        if (slot[idx] == ~0ull) continue;
+        const GgufExpertLoc& loc = locs[idx];
+        Rec& r = recs[idx];
+        r.body = arena + slot[idx];
+        r.dn_off = loc.gate_bytes + loc.up_bytes;
+        r.body_bytes = loc.gate_bytes + loc.up_bytes + loc.down_bytes;
+        const uint8_t eff_up = loc.up_code ? loc.up_code : loc.gu_code;
+        r.gu = loc.gu_code;
+        r.up = eff_up;
+        r.dn = loc.dn_code;
+        r.gu_sb = (uint32_t)gguf_cpu_row_bytes(loc.gu_code, D);
+        r.up_sb = (uint32_t)gguf_cpu_row_bytes(eff_up, D);
+        r.dn_sb = (uint32_t)gguf_cpu_row_bytes(loc.dn_code, D);
+        r.is_gguf = true;
+        r.file_off = loc.gate_off;
+        r.up_file_off = loc.up_off;
+        r.dn_file_off = loc.down_off;
+        r.gate_bytes = loc.gate_bytes;
+        r.up_bytes = loc.up_bytes;
+        r.dn_bytes = loc.down_bytes;
+    }
+
+    t_load = now_s() - t0;
+    kern = 0;
+#if HY4_KERNELS
+    {
+        const KernCaps kcaps = probe_kernel_caps();
+        const int best = kcaps.avx512 ? 2 : (kcaps.avx_vnni ? 4 : (kcaps.avx2 ? 1 : 0));
+        kern = best;
+        if (const char* k = std::getenv("STRATA_CPUEXP_KERNEL")) {
+            int want = -1;
+            if (!std::strcmp(k, "lib") || !std::strcmp(k, "scalar")) want = 0;
+            else if (!std::strcmp(k, "avx2")) want = 1;
+            else if (!std::strcmp(k, "avx2-vnni") || !std::strcmp(k, "avxvnni")) want = 4;
+            else if (!std::strcmp(k, "avx512")) want = 2;
+            if (want >= 0) {
+                const bool ok_want = (want == 0) || (want == 1 && kcaps.avx2) || (want == 4 && kcaps.avx_vnni) || (want == 2 && kcaps.avx512);
+                if (ok_want) kern = want;
+            }
+        }
+    }
+#endif
+    fast = kern != 0;
+    hi = false;
+    std::fprintf(stderr, "[cpuexp] GGUF: %llu experts resident, %.2f GB in %.1f s (%.2f GB/s), mlock=%s, kernel=%s (Q8_K)\n",
+                 (unsigned long long)n_resident, arena_size / 1e9, t_load, arena_size / 1e9 / std::max(t_load, 1e-9),
+                 locked ? "yes" : "no", kern_name(kern));
     start_threads(n_threads);
     return true;
 }
@@ -2295,9 +2512,35 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
     TScratch& S = ts[tid];
     const Rec& r = recs[(size_t)J.layer * E + act_e[a]];
     const int p0 = act_o[a], m = act_n[a];
+    const uint8_t* body = act_body[a];  // arena pointer or cold slot
+    if (r.is_gguf) {
+        const size_t row_bg = (size_t)r.gu_sb;
+        const size_t row_bu = (size_t)(r.up_sb ? r.up_sb : r.gu_sb);
+        const uint8_t up_code = r.up ? r.up : r.gu;
+        const uint8_t* wg = body + (size_t)b * RB * row_bg;
+        const uint8_t* wu = body + (size_t)r.gate_bytes + (size_t)b * RB * row_bu;
+        for (int g0 = 0; g0 < m; g0 += MGF) {
+            const int mg = std::min(MGF, m - g0);
+            const GgufActRow* xp[MGF];
+            for (int i = 0; i < mg; ++i) xp[i] = tokG.p + (size_t)pair_tok[p0 + g0 + i];
+            gguf_gemm_dispatch(kern, r.gu, wg, RB, xp, mg, S.tg.p);
+            gguf_gemm_dispatch(kern, up_code, wu, RB, xp, mg, S.tu.p);
+            for (int i = 0; i < mg; ++i) {
+                float h[RB];
+                const float* g = S.tg.p + i * RB;
+                const float* u = S.tu.p + i * RB;
+                for (int d = 0; d < RB; ++d) {
+                    const float gc = std::min(g[d], SWIGLU_LIMIT);
+                    const float uc = std::max(-SWIGLU_LIMIT, std::min(u[d], SWIGLU_LIMIT));
+                    h[d] = (gc / (1.0f + fexpf(-gc))) * uc;
+                }
+                gcpu::quantize_gguf_row_64(h, h2G.p + (size_t)(p0 + g0 + i), b);
+            }
+        }
+        return;
+    }
     const SkCode gc = (SkCode)r.gu;
     const size_t row_b = 6ull * r.gu_sb;
-    const uint8_t* body = act_body[a];  // arena pointer or cold slot
     const uint8_t* wgu = body + 3072;
     const uint8_t* wg = wgu + (size_t)b * RB * row_b;
     const uint8_t* wu = wgu + (size_t)(D + b * RB) * row_b;
@@ -2387,6 +2630,19 @@ void CpuExperts::Impl::dn_unit(int tid, const Job& J, int a, int c) {
     TScratch& S = ts[tid];
     const Rec& r = recs[(size_t)J.layer * E + act_e[a]];
     const int p0 = act_o[a], m = act_n[a];
+    if (r.is_gguf) {
+        const size_t row_b = (size_t)r.dn_sb;
+        const uint8_t* wd = act_body[a] + r.dn_off + (size_t)c * RB * row_b;
+        for (int g0 = 0; g0 < m; g0 += MGF) {
+            const int mg = std::min(MGF, m - g0);
+            const GgufActRow* xp[MGF];
+            const GgufActRow* base = h2G.p + (size_t)(p0 + g0);
+            for (int i = 0; i < mg; ++i) xp[i] = base + i;
+            gguf_gemm_dispatch(kern, r.dn, wd, RB, xp, mg, S.tg.p);
+            for (int i = 0; i < mg; ++i) std::memcpy(Y.p + (size_t)(p0 + g0 + i) * D + c * RB, S.tg.p + i * RB, RB * sizeof(float));
+        }
+        return;
+    }
     const size_t row_b = 6ull * r.dn_sb;
     const uint8_t* wd = act_body[a] + r.dn_off + (size_t)c * RB * row_b;
     const int mgmax = fast ? MGF : MG;
@@ -2456,17 +2712,23 @@ void CpuExperts::Impl::flow_phase(int tid, const Job& J, int t0, int Tc) {
         return;
     }
     const int G = nact * NUNIT, total = 2 * G;
+    const int ready_val = gguf_mode ? (NUNIT + 1) : NUNIT;
     for (;;) {
         const int u = fctr.v.fetch_add(1, std::memory_order_relaxed);
         if (u >= total) break;
         if (u < G) {
             const int a = u / NUNIT;
             gu_unit(tid, J, a, u % NUNIT);
-            gdone[a].v.fetch_add(1, std::memory_order_release);
+            const int prev = gdone[a].v.fetch_add(1, std::memory_order_acq_rel);
+            if (gguf_mode && prev == NUNIT - 1) {
+                const int p0 = act_o[a], m = act_n[a];
+                for (int i = 0; i < m; ++i) gcpu::finalize_gguf_row_q8k(h2G.p + (size_t)(p0 + i));
+                gdone[a].v.store(NUNIT + 1, std::memory_order_release);
+            }
         } else {
             const int v = u - G, a = v / NUNIT, c = v % NUNIT;
             uint32_t spins = 0;
-            while (gdone[a].v.load(std::memory_order_acquire) < NUNIT) {
+            while (gdone[a].v.load(std::memory_order_acquire) < ready_val) {
                 HY4_RELAX();
                 if ((++spins & 0xFFFF) == 0) std::this_thread::yield();
             }
@@ -2510,8 +2772,13 @@ void CpuExperts::Impl::cold_issue() {
             batch_start_ns = ColdStore::now_ns();
             batch_open = true;
         }
-        cs->enqueue_demand((int64_t)cold_layer * E + act_e[a], cold_layer, best,
-                           const_cast<uint8_t*>(act_body[a]), r.file_off, (size_t)r.body_bytes, (size_t)r.dn_off);
+        if (r.is_gguf) {
+            cs->enqueue_demand_gguf((int64_t)cold_layer * E + act_e[a], cold_layer, best,
+                                    const_cast<uint8_t*>(act_body[a]), r);
+        } else {
+            cs->enqueue_demand((int64_t)cold_layer * E + act_e[a], cold_layer, best,
+                               const_cast<uint8_t*>(act_body[a]), r.file_off, (size_t)r.body_bytes, (size_t)r.dn_off);
+        }
         bytes += r.body_bytes;
         ++next_miss;
         ++issued;
@@ -2600,6 +2867,12 @@ void CpuExperts::Impl::run_job(int tid) {
             if (u >= Tc * 3) break;
             const int t = u / 3, part = u % 3;
             if (!tok_used[t]) continue;
+            if (gguf_mode) {
+                const float* zs = J.z + (size_t)(t0 + t) * D + part * 512;
+                gcpu::quantize_gguf_row_slice(zs, tokG.p + t, part * 2 + 0);
+                gcpu::quantize_gguf_row_slice(zs + 256, tokG.p + t, part * 2 + 1);
+                continue;
+            }
 #if HY4_ANY_FAST
             if (fast) {
                 alignas(64) BlockQ8_1_G64 blk[8];
@@ -2634,6 +2907,12 @@ void CpuExperts::Impl::run_job(int tid) {
                     gu_unit(tid, J, a0 + u / NUNIT, u % NUNIT);
                 }
                 bar.wait(sense);
+                if (gguf_mode) {
+                    for (int a = cur_a0 + tid; a < cur_a1; a += nth) {
+                        const int p0 = act_o[a], m = act_n[a];
+                        for (int i = 0; i < m; ++i) gcpu::finalize_gguf_row_q8k(h2G.p + (size_t)(p0 + i));
+                    }
+                }
                 // Ensure each cold expert's down projection finished landing (overlapped with gu_unit above via proj_ready[3]!)
                 if (tid == 0) {
                     for (int a = cur_a0; a < cur_a1; ++a) {
@@ -2676,6 +2955,13 @@ void CpuExperts::Impl::run_job(int tid) {
             gu_unit(tid, J, u / NUNIT, u % NUNIT);
         }
         bar.wait(sense);
+        if (gguf_mode) {
+            for (int a = tid; a < nact; a += nth) {
+                const int p0 = act_o[a], m = act_n[a];
+                for (int i = 0; i < m; ++i) gcpu::finalize_gguf_row_q8k(h2G.p + (size_t)(p0 + i));
+            }
+            bar.wait(sense);
+        }
         lap(2);
         for (;;) {
             const int u = dnctr.v.fetch_add(1, std::memory_order_relaxed);
@@ -2710,35 +2996,75 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
         if (r.cold) r = Rec();
     size_t maxsz = 0;
     uint64_t n = 0;
-    for (size_t i = 0; i < dir.size(); ++i) {
-        const DirE& d = dir[i];
-        const int layer = (int)(i / E);
-        if (layer >= (int)cold.size() || d.expert_id >= cold[layer].size() || !cold[layer][d.expert_id]) continue;
-        Rec& r = recs[(size_t)layer * E + d.expert_id];
-        if (r.body) { err = "cold expert is also resident: layer " + std::to_string(layer) + " expert " + std::to_string(d.expert_id); return false; }
-        const uint32_t gsb = (uint32_t)superblock_bytes((SkCode)d.gu), dsb = (uint32_t)superblock_bytes((SkCode)d.dn);
-        if (!gsb || !dsb || d.dn_off != 3072u + 18432u * gsb || (uint64_t)d.dn_off + 9216ull * dsb > d.body_bytes) { err = "unsupported or inconsistent expert body layout (cold)"; return false; }
-        if ((s4_off + d.body_off) % 4096) { err = "cold expert body not 4 KiB aligned in file"; return false; }
-        r.cold = true;
-        r.file_off = s4_off + d.body_off;
-        r.dn_off = d.dn_off;
-        r.body_bytes = d.body_bytes;
-        r.gu = d.gu;
-        r.dn = d.dn;
-        r.gu_sb = gsb;
-        r.dn_sb = dsb;
-        maxsz = std::max(maxsz, ((size_t)d.body_bytes + 4095) & ~(size_t)4095);
-        ++n;
+    if (gguf_mode) {
+        for (size_t idx = 0; idx < gguf_locs.size(); ++idx) {
+            const int layer = (int)(idx / E);
+            const int e = (int)(idx % E);
+            if (layer >= (int)cold.size() || e >= (int)cold[layer].size() || !cold[layer][e]) continue;
+            Rec& r = recs[idx];
+            if (r.body) { err = "cold expert is also resident: layer " + std::to_string(layer) + " expert " + std::to_string(e); return false; }
+            const GgufExpertLoc& loc = gguf_locs[idx];
+            const uint8_t eff_up = loc.up_code ? loc.up_code : loc.gu_code;
+            const uint32_t body_b = loc.gate_bytes + loc.up_bytes + loc.down_bytes;
+            if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(eff_up) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
+                err = "unsupported GGUF cold expert layout";
+                return false;
+            }
+            r.cold = true;
+            r.is_gguf = true;
+            r.file_off = loc.gate_off;
+            r.up_file_off = loc.up_off;
+            r.dn_file_off = loc.down_off;
+            r.gate_bytes = loc.gate_bytes;
+            r.up_bytes = loc.up_bytes;
+            r.dn_bytes = loc.down_bytes;
+            r.dn_off = loc.gate_bytes + loc.up_bytes;
+            r.body_bytes = body_b;
+            r.gu = loc.gu_code;
+            r.up = eff_up;
+            r.dn = loc.dn_code;
+            r.gu_sb = (uint32_t)gguf_cpu_row_bytes(loc.gu_code, D);
+            r.up_sb = (uint32_t)gguf_cpu_row_bytes(eff_up, D);
+            r.dn_sb = (uint32_t)gguf_cpu_row_bytes(loc.dn_code, D);
+            maxsz = std::max(maxsz, ((size_t)body_b + 4095u) & ~(size_t)4095u);
+            ++n;
+        }
+    } else {
+        for (size_t i = 0; i < dir.size(); ++i) {
+            const DirE& d = dir[i];
+            const int layer = (int)(i / E);
+            if (layer >= (int)cold.size() || d.expert_id >= cold[layer].size() || !cold[layer][d.expert_id]) continue;
+            Rec& r = recs[(size_t)layer * E + d.expert_id];
+            if (r.body) { err = "cold expert is also resident: layer " + std::to_string(layer) + " expert " + std::to_string(d.expert_id); return false; }
+            const uint32_t gsb = (uint32_t)superblock_bytes((SkCode)d.gu), dsb = (uint32_t)superblock_bytes((SkCode)d.dn);
+            if (!gsb || !dsb || d.dn_off != 3072u + 18432u * gsb || (uint64_t)d.dn_off + 9216ull * dsb > d.body_bytes) { err = "unsupported or inconsistent expert body layout (cold)"; return false; }
+            if ((s4_off + d.body_off) % 4096) { err = "cold expert body not 4 KiB aligned in file"; return false; }
+            r.cold = true;
+            r.file_off = s4_off + d.body_off;
+            r.dn_off = d.dn_off;
+            r.body_bytes = d.body_bytes;
+            r.gu = d.gu;
+            r.dn = d.dn;
+            r.gu_sb = gsb;
+            r.dn_sb = dsb;
+            maxsz = std::max(maxsz, ((size_t)d.body_bytes + 4095) & ~(size_t)4095);
+            ++n;
+        }
     }
     if (n == 0) return true;
     size_t cache_mb = 256;
     if (const char* e = std::getenv("STRATA_CPUEXP_COLD_CACHE_MB")) cache_mb = (size_t)std::max(1, std::atoi(e));
-    int readers = 8, mode = 0;
+    int readers = 8, mode = gguf_mode ? 2 : 0;  // GGUF tensor offsets are 32B-aligned (not 4KiB O_DIRECT); use buffered+fadvise / buffered overlapped
     if (const char* e = std::getenv("STRATA_CPUEXP_COLD_READERS")) readers = std::max(1, std::atoi(e));
-    if (const char* e = std::getenv("STRATA_CPUEXP_COLD_IO")) {
-        if (!std::strcmp(e, "buffered")) mode = 1;
-        else if (!std::strcmp(e, "fadvise")) mode = 2;
+    if (!gguf_mode) {
+        if (const char* e = std::getenv("STRATA_CPUEXP_COLD_IO")) {
+            if (!std::strcmp(e, "buffered")) mode = 1;
+            else if (!std::strcmp(e, "fadvise")) mode = 2;
+        }
     }
+#ifdef _WIN32
+    if (gguf_mode) mode = 1;  // Windows buffered overlapped ReadFile (allows arbitrary 32-byte GGUF tensor offsets)
+#endif
     const int nslots = (int)std::max<size_t>(2, (cache_mb << 20) / maxsz);
     cs.reset(new ColdStore);
     if (!cs->open(path, maxsz, nslots, readers, mode, err)) {
@@ -3068,6 +3394,11 @@ bool CpuExperts::init(const std::string& path, int n_threads, const std::vector<
     if (n_threads <= 0) n_threads = default_threads();
     return p_->load(path, n_threads, mask, err);
 }
+bool CpuExperts::init_gguf(const std::string& gguf_path, int n_threads, const std::vector<GgufExpertLoc>& locs,
+                           const std::vector<std::vector<bool>>* mask, std::string& err) {
+    if (n_threads <= 0) n_threads = default_threads();
+    return p_->load_gguf(gguf_path, n_threads, locs, mask, err);
+}
 bool CpuExperts::resident(int layer, int e) const {
     return layer >= 0 && layer < p_->nlayers && e >= 0 && e < E && p_->recs[(size_t)layer * E + e].body != nullptr;
 }
@@ -3078,6 +3409,7 @@ CpuExpertView CpuExperts::view(int layer, int e) const {
     v.body = r.body;
     v.dn_off = r.dn_off;
     v.gu_code = r.gu;
+    v.up_code = r.up ? r.up : r.gu;
     v.dn_code = r.dn;
     v.body_bytes = r.body_bytes;
     return v;
@@ -3098,7 +3430,10 @@ void CpuExperts::submit(int layer, int T, const float* z, const int32_t* idx, co
     const int Tc = std::min(T, TC);
     if ((size_t)Tc > I.cap_tok) {
         const size_t cap = std::max<size_t>(Tc, std::min<size_t>(TC, I.cap_tok * 2));
-        if (I.fast) {
+        if (I.gguf_mode) {
+            I.tokG.alloc(cap);
+            I.h2G.alloc(cap * TOPK);
+        } else if (I.fast) {
             I.tokA.alloc(cap);
             I.h2A.alloc(cap * TOPK);
         } else {
@@ -3188,7 +3523,8 @@ void CpuExperts::prefetch_cold(int layer, const int32_t* experts, int n) {
         if (e < 0 || e >= E) continue;
         const Rec& r = lr[e];
         if (r.body || !r.cold) continue;
-        I.cs->enqueue_prefetch((int64_t)layer * E + e, layer, r.file_off, (size_t)r.body_bytes, (size_t)r.dn_off);
+        if (r.is_gguf) I.cs->enqueue_prefetch_gguf((int64_t)layer * E + e, layer, r);
+        else I.cs->enqueue_prefetch((int64_t)layer * E + e, layer, r.file_off, (size_t)r.body_bytes, (size_t)r.dn_off);
     }
 }
 

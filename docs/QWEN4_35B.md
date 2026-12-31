@@ -16,7 +16,8 @@ Owner decisions 2026-12-14 (NVIDIA, Intel Arc, Mac) and 2026-12-16 (AMD): every 
 | Mac (Metal) | `strata` through the converted GGUF (unchanged) | `strata` |
 
 - The switch in code is `qwen4_family.Q4LITE_BACKENDS = ()`; in packaging it is `package_engine.Q4LITE_PACKAGE_BACKENDS = ()` (a q4_lite package that contains `strata-q4-lite` is refused), and no build script builds it. A hip q4_lite package needs `MIN_RUNTIME` (0.1.84): an older Control keeps its older package.
-- A saved run config that still names `strata-q4-lite` moves to the main engine by itself (first Load in the app, `strata models move-to-main`, `strata update`, or the server start itself: serve/qwen4_kind.move_before_start); nothing is downloaded for the move, and a start never runs strata-q4-lite (a move that cannot happen ends the start with one line).
+- `component:strata-q4-lite` is the package reference for the Qwen4 build of `strata`.
+- A saved run config that names the old program explicitly as `component:strata-q4-lite/strata-q4-lite` moves to the main engine by itself (first Load in the app, `strata models move-to-main`, `strata update`, or the server start itself: serve/qwen4_kind.move_before_start); nothing is downloaded for the move, and a start never runs strata-q4-lite (a move that cannot happen ends the start with one line).
   An installed engine older than the main route (no `strata_on_main` word) holds the move back and the Models page says "needs a newer engine".
 - The default number of requests at once on NVIDIA is the fitted one (`qwen4_family.parallel_for`: the q4-lite rule's number for the card and context, at most 8, the batch window); on AMD it is one (`MAIN_PARALLEL_DEFAULT_ONE`). The person can ask for more (`--batch N`, see "Several requests at once on the main route" below). The rule's inputs are q4-lite's and are used as they are: the conservative side for the main route.
 - `STRATA_QWEN4_ON_MAIN` is retired (0.2.34): no code reads it.
@@ -94,11 +95,12 @@ context is 3.09 GiB.
 
 Raw report: [2026-12-03-qwen4-35b-a3b-3x-v100](bench-results/2026-12-03-qwen4-35b-a3b-3x-v100/README.md).
 
-## 5. Not yet
+## 5. Drafting and KV formats
 
-- **MTP drafting.** The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar is a 41-block `qwen4exp` file whose
-  block uses `nextn.hc_head_down/up/norm`; the current runtime (`core/mtp.cpp`) is Flash-Next's `fc_*` layout.  The
-  engine runs without it (`--spec 2` still gives lookup drafting; 2-5 drafts/check accepted on the probes above).
+- **MTP and DFlash2 drafting.** Both the model's built-in MTP block (`blk.40` / `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`) and the
+  `RadixArk/Qwen4-35B-A3B-Dflash2` drafter are supported natively in the unified `strata` engine on NVIDIA (CUDA), AMD (HIP),
+  Intel Arc (SYCL), and Apple Silicon (Metal). Lookup drafting (`--lookup-max-t 12` on wide builds) runs alongside or without a
+  draft model.
 - **KV formats.** `--kv fp16|int8|fp8|k8v4|q4_0`. Only the 10 full-attention layers have a cache (2 KV heads x 256), so the cache is small: per token 20,480 B in fp16,
   10,560 B in int8 and fp8 (one fp16 scale per 64 values), 8,160 B in k8v4 (int8 K, rotated 4-bit V), 5,760 B in q4_0; at 32K tokens 0.62 / 0.32 / 0.32 / 0.25 / 0.18 GiB, at 256K 5.0 / 2.6 / 2.6 / 2.0 / 1.4 GiB.
   fp8 is E4M3 with the int8 pool layout (CUDA, builds with the q4_lite geometry). Measured on UD-Q4_K_XL (RTX A6000, 36 probes, KL against the fp16-KV run of the same engine):
@@ -353,27 +355,17 @@ verifies the SHA-256 of `config.json` and `model.safetensors`, packs `qwen4-35b-
 tensors) and converts its selector codebooks locally to `qwen4-35b-a3b-dflash2.q4_0-selq4.pack` (222.7 MB) with a `.ok`
 marker under `<data_dir>/dflash2/` (separate from Flash-Next's pack files so both families coexist in one data folder).
 
-Both NVIDIA Qwen4 engine programs run the pack natively when DFlash2 is selected (and remain byte-identical to `0.1.76`
-when DFlash2 is not selected):
+The unified `strata` engine (`q4_lite` package shape) runs both GGUF builds (ISTA-DASLab `GSQ-RCO-*` and Unsloth `UD-*` / `Q8_0`) and converted `.strata` builds (`Compact`, `Balanced`, `Ultra`) with native DFlash2 support:
 
-- **`strata` (GGUF builds: Unsloth `UD-*` and ISTA-DASLab `GSQ-RCO-*`):** `Dflash2Drafter::load` (`engine/src/core/dflash2.cpp`)
-  and the CUDA DFlash2 kernels (`engine/src/kernels/cuda/dflash2.cu`) support the Qwen4 geometry (`NH=16, NKV=2, HD=128,
-  hidden=2048`, 512-wide GEMM tiles, `sm_75+`), defaulting to `--spec 6 --draft-conf 0.35` (measured best across `sm_120`,
-  `sm_89`, and 12 GB `sm_86`), including per-slot drafting under `--batch N` and narrower-window retry when a wide verify
-  window runs out of VRAM.
-- **`strata-q4-lite` (`.strata` builds: `Compact`, `Balanced`, `Ultra`):** `Q4Dflash2` (`engine/src/q4lite/q4_dflash2_bw.cu`)
-  reports `dflash2=1` in `strata-q4-lite --features` on CUDA, runs on `sm_75+` without `STRATA_NV_Q4`, defaults to
-  `--spec 5 --draft-conf 0.5`, streams tokens after every draft/verify round (`--serve`), honours `STOP` per round, drafts
-  both greedy and sampled chat requests, sizes the VRAM reserve before expert placement, and falls back cleanly to MTP (or
-  plain decode) with one log line if the pack is missing/damaged or if `--parallel > 1` is explicitly requested.
+- **`strata` (unified Qwen4 engine across CUDA, HIP, SYCL):** `Dflash2Drafter::load` (`engine/src/core/dflash2.cpp`)
+  and the DFlash2 kernels (`engine/src/kernels/cuda/dflash2.cu`, plus HIP and SYCL backends) support the Qwen4 geometry (`NH=16, NKV=2, HD=128,
+  hidden=2048`, 512-wide GEMM tiles on `sm_75+`, RDNA2/3/4, and Intel Arc Battlemage), defaulting to `--spec 6 --draft-conf 0.35`,
+  including per-slot drafting under `--batch N` and narrower-window retry when a wide verify window runs out of VRAM.
+  *(The older standalone `strata-q4-lite` binary is retired and no longer ships in engine packages; all Qwen4 builds run on `strata`.)*
 
-On a 32 GB Intel Arc Pro B70, Control uses `strata-q4-lite` by default for Compact, Balanced and Ultra. For new setups on Intel Arc, Control selects the main SYCL engine automatically only if the tier exceeds VRAM, **Read pictures** is off, there is enough system RAM and the package supports `strata_on_main`.
+On Intel Arc Battlemage (B70 / B60 / B580), Control runs Qwen4 directly on the unified SYCL `strata` engine with native MTP and DFlash2 drafting (leave width unset for six positions and confidence 0.35).
 
-To use the main SYCL engine on the B70, turn off **Read pictures**, set **Concurrent requests** to 1 and set `STRATA_QWEN4_ON_MAIN=1` before starting Control.
-On Battlemage, select DFlash2 with an explicit pack and draft vocabulary in the run config. Leave the width unset to use six positions and confidence 0.35.
-
-AMD (`hip`), Mac (`metal`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
-UI and fall back cleanly to MTP if a config requests it.
+Mac (`metal`) and pre-Turing NVIDIA (`sm_70` V100) fall back cleanly to MTP if a config requests Qwen4 DFlash2. On dual-R9700 Windows layer-split runs, Control also falls back to MTP until the split DFlash2 issue (`#10020`) is resolved.
 
 **Custom config-chosen packs.**  The server also takes a run config's own drafter (`strata_control/drafting.py`):
 `"drafting": "dflash2"` with either `"draft_model": "<path>"` or
@@ -383,6 +375,20 @@ magic, version, an index whose tensors lie inside the file, and its own size + S
 beside it - there is no repository pin to compare a locally made pack with), and nothing is fetched or converted
 for it.  The pinned Flash-Next flow is byte-identical when none of the keys is present.  `"tap": "block-input"`
 adds the engine's `--draft-tap block-input`.
+
+To try a compatible Qwen4 draft checkpoint alongside the installed one, keep the original pack and write a separate
+file. For example, from `terminal/` with the checkpoint's matching config and weights:
+
+```sh
+python tools/dflash2_pack.py model.safetensors config.json agent.pack --q4_0 --q4_0-selector
+```
+
+In the Qwen4 run config, set `"drafting": "dflash2"` and
+`"dflash2": {"pack": "/absolute/path/to/agent.pack", "family": "qwen4", "tap": "block-input"}`.
+Use this tap only for checkpoints trained on block inputs. Keep the checkpoint revision and checksum alongside
+the pack. The packer infers its source label from geometry, so that label alone cannot identify a fine-tune.
+Remove any explicit `--draft-model` override from `user_args` before switching via the config. Restart the model
+and check that the engine log shows the new path exactly once in the launch command.
 
 **The tap in the engine.**  A pinned Flash-Next pack reads each target layer's completed
 output, averaged over the hyper-connection streams (`df2_tap_gr`).  The Qwen4/RadixArk checkpoint (and SGLang's
@@ -403,20 +409,23 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
 
-## 14. ISTA-DAS GSQ-RCO files (IQ2_S, IQ3_XXS, IQ3_S, Q2_K_XL)
+## 14. ISTA-DAS GSQ-RCO files (IQ2_S, Q2_K_XL, IQ3_XXS, IQ3_S, and K builds Q3_K_XXS, Q3_K, Q3_K_XL, Q4_K_S)
 
 [ISTA-DASLab's](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) GSQ-RCO GGUFs of Qwen4-35B-A3B (Apache-2.0, IST Austria) are
 ordinary GGUFs that give every tensor its own type: GSQ quantizes each tensor, RCO picks the type per tensor under a size budget.  The files
 are made with GSQ ([arXiv:2604.18556](https://arxiv.org/abs/2604.18556)) and RCO ([arXiv:2605.00649](https://arxiv.org/abs/2605.00649)); the
-model card asks users to cite both.  Strata offers all four sizes on NVIDIA (CUDA), AMD (HIP) and Intel Arc (SYCL). IQ2_S, IQ3_XXS and IQ3_S are hardware-checked on NVIDIA and AMD; Q2_K_XL has been
-hardware-run by a user on CUDA (RTX 5070 Ti, Blackwell sm_120, engine 0.1.79) - its routed types are covered by the same source files as the IQ1_S gate/up and IQ2 downs - with no AMD run yet:
+model card asks users to cite both.  Strata offers all **eight** sizes on NVIDIA (CUDA), AMD (HIP), Intel Arc (SYCL), and Apple Silicon (Metal) — the four IQ/Q2 sizes plus the four higher-quality **K builds** (`Q3_K_XXS`, `Q3_K`, `Q3_K_XL`, `Q4_K_S`):
 
-| File | bpw | Size | Routed gate/up types (40 layers) | Routed down types (40 layers) |
-| --- | ---: | ---: | --- | --- |
-| `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf` | 2.75 | 13.39 GB | IQ1_S 3, IQ1_M 3, IQ2_XXS 15, IQ2_XS 9, IQ2_S 3, IQ3_S 7 | IQ2_XXS 3, IQ2_XS 10, IQ2_S 9, IQ3_XXS 2, IQ3_S 16 |
-| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 3.25 | 15.54 GB | IQ1_M 1, IQ2_XXS 5, IQ2_XS 4, IQ2_S 9, IQ3_XXS 3, IQ3_S 18 | IQ2_XXS 1, IQ2_XS 1, IQ2_S 4, IQ3_XXS 4, IQ3_S 30 |
-| `Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf` | 3.50 | 16.61 GB | IQ1_M 1, IQ2_XXS 2, IQ2_XS 1, IQ2_S 2, IQ3_XXS 7, IQ3_S 27 | IQ2_S 1, IQ3_XXS 2, IQ3_S 37 |
-| `Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf` | 3.00 | 14.46 GB | IQ1_S 1, IQ2_XXS 9, IQ2_XS 8, IQ2_S 11, IQ3_S 10, IQ3_XXS 1, Q4_K 1 | IQ3_S 24, IQ2_XXS 3, IQ2_S 6, IQ3_XXS 3, IQ1_S 1, IQ2_XS 3, Q4_K 1 |
+| File | bpw | Size | Notes / routed quant family |
+| --- | ---: | ---: | --- |
+| `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf` | 2.75 | 13.39 GB | IQ1_S/IQ1_M/IQ2/IQ3_S mixed |
+| `Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf` | 3.00 | 14.46 GB | IQ1_S/IQ2/IQ3_S/Q4_K mixed |
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 3.25 | 15.54 GB | IQ2/IQ3_XXS/IQ3_S mixed (16 GB fit) |
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf` | 3.50 | 16.61 GB | IQ3_XXS/IQ3_S dominant |
+| `Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf` | 3.45 | 16.43 GB | K-quant build (Q2_0/Q2_K/Q3_K/IQ4_XS), Q8_0 attention |
+| `Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf` | 3.87 | 18.39 GB | K-quant build (Q2_K/Q3_K/IQ4_XS), ISTA recommended balance |
+| `Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL-00001-of-00002.gguf` | 4.24 | 20.11 GB | K-quant build (Q3_K/IQ4_XS/Q4_K), fits 24 GB |
+| `Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf` | 4.65 | 22.02 GB | K-quant build (IQ4_XS/Q4_K), ISTA closest to original |
 
 Gate and up always share a type in a layer.  The attention and shared-expert tensors are IQ4_XS / Q4_K / Q5_K / Q6_K / Q8_0, the token embedding is
 BF16.  The file's "second shard" is the n-gram table, which the model card stores once in `ngram/` (BF16 40.96 GB or Q8_0 21.76 GB); the Q8_0
@@ -550,3 +559,12 @@ in stderr. A bit mismatch disables the kernel for that GEMM instance and reruns 
 the library. A successful shape check covers only the inputs checked. Both modes leave decoding alone.
 
 For SYCL GGUF tuning, see [Qwen4-35B-A3B GGUF on Battlemage](INTEL.md#qwen4-35b-a3b-gguf-on-battlemage).
+
+## 18. Optional AMD Ryzen X3D CCD Pinning (Hybrid CPU/GPU Offload, `#9433`)
+
+On dual-CCD AMD Ryzen X3D CPUs (such as Ryzen 9 7950X3D / 9950X3D), only one CCD carries the 3D V-Cache L3 stack and cross-CCD Infinity Fabric traffic adds latency when running spilled MoE experts on the CPU. Pinning Strata's server/engine process to the 3D V-Cache CCD (typically CCD0, logical CPUs `0-7` / physical cores `0-7` depending on SMT) is an optional user-side tuning step that can improve hybrid CPU-miss decode throughput without changing outputs:
+
+- **Linux (`taskset` / `numactl`):** run `taskset -c 0-7 strata serve ...` (or `numactl --physcpubind=0-7 strata serve ...` — inspect your cache topology with `lscpu -e=CPU,CORE,L3` to confirm which cores share the larger 96 MB L3 cache).
+- **Windows (`start /affinity`):** launch Strata pinned to the first 8 physical cores (CCD0, e.g. `start /affinity 0x00FF ...` for 8 threads or `0xFFFF` for 16 logical threads on CCD0; verify with Task Manager / `coreinfo` which logical processors belong to the 3D V-Cache CCD).
+
+Strata leaves OS CPU scheduling untouched by default so single-CCD and non-X3D systems are unaffected; use CCD pinning only when running hybrid GPU+RAM offload on a dual-CCD X3D system.

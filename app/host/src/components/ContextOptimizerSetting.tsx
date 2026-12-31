@@ -1,3 +1,5 @@
+import { useSettingLoad } from './SettingLoad';
+import { useSettingsDraft } from '../lib/settings-drafts';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
@@ -8,22 +10,23 @@ const path = '/api/agent/context-optimizer';
 
 export function ContextOptimizerSetting() {
   const [draft, setDraft] = useState<OptimizerSettings | null>(null);
-  const [enabled, setEnabled] = useState(false);
+  const [original, setOriginal] = useState<OptimizerSettings | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
+  const { attempt, setFailed, error: loadError } = useSettingLoad();
   useEffect(() => {
     const controller = new AbortController();
     api.get<OptimizerSettings>(path, controller.signal).then(settings => {
       setDraft(settings);
-      setEnabled(settings.enabled);
-    }).catch(() => {
-      if (!controller.signal.aborted) setError(tr('Context Optimizer settings are unavailable.'));
-    });
+      setOriginal(settings);
+    }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, []);
+  }, [attempt, setFailed]);
 
+  useSettingsDraft(!!draft && JSON.stringify(draft) !== JSON.stringify(original), busy, !!error);
+  if (loadError) return loadError;
   if (!draft) return <span className="xs muted" role="status">{error || tr('Loading…')}</span>;
   const edit = (patch: Partial<OptimizerSettings>) => {
     setDraft({ ...draft, ...patch });
@@ -42,7 +45,7 @@ export function ContextOptimizerSetting() {
       } else {
         const saved = await api.post<OptimizerSettings>(path, draft);
         setDraft(saved);
-        setEnabled(saved.enabled);
+        setOriginal(saved);
         setNotice(tr('Saved. The next assistant request applies this after active chats finish.'));
       }
     } catch (e) { setError(e instanceof Error ? tr(e.message) : tr('Context Optimizer settings are unavailable.')); }
@@ -50,7 +53,7 @@ export function ContextOptimizerSetting() {
   };
 
   return <details>
-    <summary>{tr('Configure local model')} · {tr(enabled ? 'On' : 'Off')}</summary>
+    <summary>{tr('Configure local model')} · {tr(original?.enabled ? 'On' : 'Off')}</summary>
     <fieldset className="stack" disabled={busy}>
       <label className="row">
         <input type="checkbox" checked={draft.enabled} onChange={e => edit({ enabled: e.target.checked })}/>
