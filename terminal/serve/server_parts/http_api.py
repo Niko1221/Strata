@@ -442,6 +442,8 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
                 value = "none"
             elif (qwen4 or muse) and value == "max":
                 value = "xhigh"                                 # (the app's check accepts max for Qwen4/Muse; the request side maps it the same way)
+            elif muse and str(value).strip().lower() in ("8", "32", "256", "512", "maximum"):
+                value = {"8": "low", "32": "medium", "256": "high", "512": "xhigh", "maximum": "xhigh"}[str(value).strip().lower()]
             if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk or dsv41 else ()) + (("xhigh",) if qwen4 or muse else ()):    # Hy4/DSV4.1 templates also have max (so does Ling/NemoChonk); Qwen4 and Muse have xhigh
                 raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32 or nemochonk or dsv41
                                  else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4 or muse

@@ -102,9 +102,11 @@ def flat_tools(tools: list[dict]) -> bool:
 
 # The pack's template takes one of low / medium / high / xhigh (Reasoning strength 8 / 32 / 256 / 512).
 # "none"/"off" uses low + enable_thinking=False so render_prompt opens ` to=user<|message|>` directly (#11760).
+STRENGTH_FOR_EFFORT = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
-          "max": "xhigh", "maximum": "xhigh"}
+          "max": "xhigh", "maximum": "xhigh",
+          "8": "low", "32": "medium", "256": "high", "512": "xhigh"}
 OFF_KWARGS = {"reasoning_effort": "low", "enable_thinking": False}
 # What closes the reasoning channel and opens the answer channel when its budget is spent.
 WRAP_UP = EOM + _START + LEAD + "user" + MSG

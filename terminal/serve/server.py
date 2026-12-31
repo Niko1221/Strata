@@ -14841,6 +14841,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             print(f"[strata] NemoChonk-Nano-95B-A7B: reasoning effort is {nemochonk_kind.default_effort(cfg)} for requests that name none; sampling temperature 1.0, top_p 1.0, min_p 0.005 unless the request says", flush=True)
         elif svc.muse:
             svc._force_text = muse_dialect.force_text
+            _meff = muse_kind.default_effort(cfg)
+            _mstr = muse_dialect.STRENGTH_FOR_EFFORT.get(_meff)
+            print(f"[strata] Muse-Glimmer: reasoning effort is {_meff}" + (f" (strength {_mstr})" if _mstr else "") + " for requests that name none", flush=True)
         elif svc.dsv41 or dsv41_kind.is_dsv41(cfg):
             svc.set_family("deepseek41")
             if svc.vision is None:
@@ -14938,6 +14941,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if qwen4_kind.is_qwen4(cfg) and cfg.get("reasoning_effort") is None:       # Qwen4-35B-A3B: the launcher's thinking effort (off | low | high | xhigh) is the level of requests that name none
         level_source = qwen4_kind.effort_source(cfg)                           # (named in the start line below: which key the level came from)
         cfg["reasoning_effort"] = qwen4_kind.effort_default(cfg)
+    if svc.muse and cfg.get("reasoning_effort") is None:
+        cfg["reasoning_effort"] = muse_kind.default_effort(cfg)
+        level_source = "effort in the config" if cfg.get("effort") is not None else "Muse-Glimmer default (strength 512)"
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
             svc.config_effort = clean_shared_defaults(

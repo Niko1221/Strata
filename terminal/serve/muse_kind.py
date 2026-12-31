@@ -73,6 +73,23 @@ def is_muse_model_path(path) -> bool:
     return bool(_MUSE_MODEL_RE.fullmatch(name))
 
 
+def default_effort(cfg: dict | None) -> str:
+    """Default Muse-Glimmer reasoning effort for requests that omit one (`low` 8 / `medium` 32 / `high` 256 / `xhigh` 512 / `none`).
+    Defaults to `xhigh` (strength 512) matching the official model card (`glimmer_family.DEFAULT_REASONING`)."""
+    from serve import muse_dialect
+    raw = None
+    if isinstance(cfg, dict):
+        raw = cfg.get("reasoning_effort")
+        if raw is None or raw == "":
+            raw = cfg.get("effort")
+    if raw is None or raw == "":
+        return "xhigh"
+    key = str(raw).strip().lower()
+    if key in muse_dialect.EFFORT:
+        return muse_dialect.EFFORT[key] or "none"
+    return "xhigh"
+
+
 def slot_cache_args(args: list[str], cfg: dict, exe: str | None, *, announce: bool = True) -> list[str]:
     """Forward run config `slot_cache_mib` (host RAM conversation KV cache, MiB; 0/absent = off) as
     `--slot-cache-mib N` when the engine binary supports the flag (matching `inkling_kind.slot_cache_args`)."""

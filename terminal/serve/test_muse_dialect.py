@@ -1650,5 +1650,43 @@ class RunWithMcpMuseIdsTest(unittest.TestCase):
         self.assertEqual(out[-1][0], "done")
 
 
+class MuseXhighEndToEndTests(unittest.TestCase):
+    """G-08: Muse-Glimmer xhigh (reasoning strength 512) accepted and passed end-to-end."""
+
+    def tearDown(self):
+        from serve import frontend
+        frontend.use_family(None)
+
+    def test_effort_kwargs_and_default_effort_and_shared_defaults(self):
+        from serve import frontend, muse_kind
+        from serve.server_parts.http_api import clean_shared_defaults
+        frontend.use_family("muse")
+        for val in ("xhigh", "max", "maximum", "512", 512):
+            self.assertEqual(D.effort_kwargs(val), {"reasoning_effort": "xhigh"}, val)
+            self.assertEqual(frontend.effort_kwargs(val), {"reasoning_effort": "xhigh"}, val)
+            self.assertEqual(clean_shared_defaults({"reasoning_effort": val}, muse=True), {"reasoning_effort": "xhigh"}, val)
+        for num, want in ((8, "low"), (32, "medium"), (256, "high"), (512, "xhigh")):
+            self.assertEqual(D.effort_kwargs(num), {"reasoning_effort": want})
+            self.assertEqual(D.STRENGTH_FOR_EFFORT[want], num)
+        self.assertEqual(muse_kind.default_effort({}), "xhigh")
+        self.assertEqual(muse_kind.default_effort({"effort": "512"}), "xhigh")
+        self.assertEqual(muse_kind.default_effort({"reasoning_effort": "max"}), "xhigh")
+        self.assertEqual(muse_kind.default_effort({"reasoning_effort": "high"}), "high")
+
+    def test_all_three_api_adapters_pass_xhigh_to_template_kwargs(self):
+        from serve import frontend, responses
+        frontend.use_family("muse")
+        _, _, oai_kw = frontend.openai_to_messages({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "xhigh"})
+        self.assertEqual(oai_kw, {"reasoning_effort": "xhigh"})
+        _, _, oai_512 = frontend.openai_to_messages({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": 512})
+        self.assertEqual(oai_512, {"reasoning_effort": "xhigh"})
+        _, _, ant_kw = frontend.anthropic_to_messages({"messages": [{"role": "user", "content": "hi"}], "output_config": {"effort": "xhigh"}})
+        self.assertEqual(ant_kw, {"reasoning_effort": "xhigh"})
+        resp_kw = responses.template_kwargs({"reasoning": {"effort": "xhigh"}}, {})
+        self.assertEqual(resp_kw, {"reasoning_effort": "xhigh"})
+        resp_shared = responses.template_kwargs({}, {"reasoning_effort": "xhigh"})
+        self.assertEqual(resp_shared, {"reasoning_effort": "xhigh"})
+
+
 if __name__ == "__main__":
     unittest.main()
