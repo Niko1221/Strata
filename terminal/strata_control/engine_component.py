@@ -629,6 +629,37 @@ def save_backend(value, environ=None) -> Path | None:
     return path
 
 
+_BACKEND_CACHE: dict = {}            # (env override, saved choice, platform, os, cache path) -> (backend, how): the probes run
+                                     # tools that cost ~17 ms each when warm and up to 8 s each when cold, and a launch
+                                     # asks for the backend hundreds of times (once per model row). The cards do not
+                                     # change inside one command, so the answer is kept for the process.
+_BACKEND_DISK_TTL_S = 86400          # the cards do not change between commands; a cold driver costs up to 8 s per probe
+
+
+def _backend_disk_file(environ) -> Path:
+    return components_dir(environ) / ".backend-cache.json"
+
+
+def _backend_disk_read(key, environ):
+    try:
+        data = json.loads(_backend_disk_file(environ).read_text(encoding="utf-8"))
+        if tuple(data.get("key") or ()) == key and time.time() - float(data.get("ts") or 0) < _BACKEND_DISK_TTL_S:
+            backend, how = data["result"]
+            return (backend, how) if isinstance(backend, (str, type(None))) and isinstance(how, str) else None
+    except Exception:                                    # noqa: BLE001 - no cache, no answer: probe as before
+        pass
+    return None
+
+
+def _backend_disk_write(key, result, environ) -> None:
+    try:
+        path = _backend_disk_file(environ)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"key": list(key), "result": list(result), "ts": time.time()}), encoding="utf-8")
+    except Exception:                                    # noqa: BLE001 - the cache is an optimisation, never a failure
+        pass
+
+
 def detect_backend(environ=None) -> tuple[str | None, str]:
     """(backend, how) for this machine: the engine family its GPU needs. Bounded, read-only probes of tools that are
     already installed; ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
@@ -643,6 +674,19 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
         return chosen, "saved choice"
     if host_platform().startswith("macos"):
         return "metal", "platform"
+    disk_key = (environ.get(ENV_BACKEND, ""), chosen, host_platform(), os.name)
+    mem_key = (*disk_key, str(_backend_disk_file(environ)))
+    if mem_key in _BACKEND_CACHE:
+        return _BACKEND_CACHE[mem_key]
+    result = _backend_disk_read(disk_key, environ)
+    if result is None:                                   # only a real probe writes the disk entry: a hit must not
+        result = _detect_backend_probes()                # slide the timestamp forward and keep the answer (even a
+        _backend_disk_write(disk_key, result, environ)   # transient "no GPU tool answered") alive indefinitely
+    _BACKEND_CACHE[mem_key] = result
+    return result
+
+
+def _detect_backend_probes() -> tuple[str | None, str]:
     # Windows: the display adapters are the machine's own statement about which cards it has, so they decide first. A leftover
     # nvidia-smi from a card that was taken out, or a toolkit installed for another card, must never outvote them: that is how an
     # AMD PC was given a CUDA engine (#3688). A tool is only asked about a make that has an adapter here.
