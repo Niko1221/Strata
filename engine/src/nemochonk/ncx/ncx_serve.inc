@@ -494,11 +494,12 @@ static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float 
 }
 
 // P20: Single-sync multi-row batched GPU logit filter for sampled speculative verify windows (R <= 8).
-// Copies cnt[0..R-1] + first FAST_CAND=256 candidates per row (~16 KiB total) before ONE cudaStreamSynchronize.
-// Any rare row with >256 surviving candidates falls back cleanly to exact ncx_sample_gpu_ptr (100% lossless bit-exact).
+// Copies cnt[0..R-1] + first FAST_CAND=256 candidates per row (~16 KiB total; WIDE_CAND with top_p) before ONE cudaStreamSynchronize.
+// Any rare row with more surviving candidates falls back cleanly to exact ncx_sample_gpu_ptr (100% lossless bit-exact).
 struct NcxBatchSampler {
     static constexpr int MAX_ROWS = 8;
     static constexpr int FAST_CAND = 256;
+    static constexpr int WIDE_CAND = 2048;  // with top_p
     float* d_max = nullptr;
     int32_t* d_cnt = nullptr;
     int32_t* h_cnt = nullptr;
@@ -508,6 +509,7 @@ struct NcxBatchSampler {
     float* d_cuts = nullptr;
     bool init_done = false, init_ok = false;
     int prepared_rows = 0;
+    int cap = FAST_CAND;  // candidates per prepared row
 
     bool ensure() {
         if (init_done) return init_ok;
@@ -515,8 +517,8 @@ struct NcxBatchSampler {
         if (cudaMalloc((void**)&d_max, MAX_ROWS * sizeof(float)) == cudaSuccess &&
             cudaMalloc((void**)&d_cnt, MAX_ROWS * sizeof(int32_t)) == cudaSuccess &&
             cudaMallocHost((void**)&h_cnt, MAX_ROWS * sizeof(int32_t)) == cudaSuccess &&
-            cudaMalloc((void**)&d_cands, (size_t)MAX_ROWS * FAST_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
-            cudaMallocHost((void**)&h_cands, (size_t)MAX_ROWS * FAST_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cands, (size_t)MAX_ROWS * WIDE_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMallocHost((void**)&h_cands, (size_t)MAX_ROWS * WIDE_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
             cudaMalloc((void**)&d_hists, (size_t)MAX_ROWS * 256u * sizeof(uint32_t)) == cudaSuccess &&
             cudaMalloc((void**)&d_cuts, MAX_ROWS * sizeof(float)) == cudaSuccess) {
             init_ok = true;
@@ -530,15 +532,18 @@ struct NcxBatchSampler {
         static const bool batch_on = (!std::getenv("NCX_GPU_SAMPLE") || std::atoi(std::getenv("NCX_GPU_SAMPLE")) != 0) &&
                                      (!std::getenv("NCX_BATCH_SAMPLE") || std::atoi(std::getenv("NCX_BATCH_SAMPLE")) != 0);
         prepared_rows = 0;
-        if (!batch_on || n_rows <= 1 || n_rows > MAX_ROWS || !ensure()) return;
+        // top_p keeps 16 nats of candidates, often tens of thousands, and ncx_sample_cands reads the best 512: cut near the best 1024 (some may be placeholders)
+        const bool wide = top_k <= 0 && !(top_p >= 1.0f && min_p > 0.f);
+        if (!batch_on || n_rows < (wide ? 1 : 2) || n_rows > MAX_ROWS || !ensure()) return;
+        cap = wide ? WIDE_CAND : FAST_CAND;
         const float minp_off = (min_p > 0.f) ? (temp * std::log(min_p) - 1e-4f) : -1e30f;
         const float offset = (top_p >= 1.0f && min_p > 0.f)
             ? minp_off
             : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
-        ncx::launch_filter_logits_batch(e.d_logits, n_rows, VOCAB, offset, d_max, d_cnt, d_cands, FAST_CAND, e.st,
-                                        top_k, d_hists, d_cuts);
+        ncx::launch_filter_logits_batch(e.d_logits, n_rows, VOCAB, offset, d_max, d_cnt, d_cands, cap, e.st,
+                                        wide ? 1024 : top_k, d_hists, d_cuts);
         CK(cudaMemcpyAsync(h_cnt, d_cnt, (size_t)n_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)n_rows * FAST_CAND * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)n_rows * cap * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
         prepared_rows = n_rows;
     }
@@ -547,8 +552,8 @@ struct NcxBatchSampler {
         if (r >= 0 && r < prepared_rows) {
             const int cnt = (int)h_cnt[r];
             h_cnt[r] = -1;  // consume once; never allow stale reuse across cycles
-            if (cnt > 0 && cnt <= FAST_CAND) {
-                int picked = ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
+            if (cnt > 0 && cnt <= cap) {
+                int picked = ncx_sample_cands(h_cands + (size_t)r * cap, cnt, temp, top_p, min_p, top_k, rng);
                 if (picked >= 0) return picked;
                 // All surviving candidates were placeholders: fall back to the
                 // single-row path, which re-filters the full row.
