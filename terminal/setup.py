@@ -19851,6 +19851,9 @@ def main() -> int:
         pulled = update_pull(sys.argv[1:])
         if pulled is not None:
             return pulled
+    if a.effort and qwen4_family.effort_of(a.effort) is None and (a.family in QWEN4_FAMILIES or (not a.family and a.model in qwen4_family.BUILDS)):
+        # --effort is shared with other families (medium, max): a level Qwen4 does not have is refused, not replaced by the default
+        ap.error(f"--effort {a.effort} is not a Qwen4-35B-A3B level: use one of {'|'.join(qwen4_family.EFFORTS)}")
     if getattr(a, "custom_label", None):
         if not getattr(a, "gguf_dir", None):
             ap.error("--custom-label names your own model files: use it with --gguf-dir FILE_OR_FOLDER")

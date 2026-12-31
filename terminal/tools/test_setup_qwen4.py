@@ -114,6 +114,11 @@ class Table(unittest.TestCase):
         self.assertIn("--effort", r.stderr)
         self.assertIn("argument --effort: invalid choice", r.stderr)               # (the usage line names every flag; the error line is the one complaint)
         self.assertNotIn("argument --model", r.stderr)
+        # a level of another family (Muse-Glimmer's medium, DeepSeek's max) is refused too, as `strata launch` does (#11387), not replaced by the default
+        for which in (["--family", "qwen4-35b-a3b"], ["--model", "Balanced"]):
+            r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), *which, "--effort", "medium", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("--effort medium is not a Qwen4-35B-A3B level", r.stderr)
         r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--model", "UD-Q9", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 2)
         self.assertIn("argument --model: invalid choice", r.stderr)
