@@ -5657,7 +5657,7 @@ void Engine::setup_experts() {
                         const int g = spick[(size_t)k];
                         const TierHome hm = source_home(g);
                         ncx::NcxCpuExpertJob j;
-                        j.slab = (hm == HOME_PINNED) ? tier.pin_host_ptr(g) : (tier.h_pageable.data() + tier.pageable_off[(size_t)g]);
+                        j.slab = (hm == HOME_PINNED) ? tier.pin_host_ptr(g) : (tier.h_pageable.get() + tier.pageable_off[(size_t)g]);
                         j.w2off = h_tab_meta[(size_t)g].w2off;
                         j.c1 = h_tab_meta[(size_t)g].c1;
                         j.c2 = h_tab_meta[(size_t)g].c2;

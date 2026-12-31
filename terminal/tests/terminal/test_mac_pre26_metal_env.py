@@ -199,7 +199,7 @@ class EngineReading(unittest.TestCase):
         sites = {}
         for p in list((self.metal / "src").rglob("*.cpp")) + list((self.metal / "src").rglob("*.inc")) + list((self.metal / "src").rglob("*.mm")):
             txt = p.read_text(encoding="utf-8", errors="replace")
-            for pat in (r"lib_prompt\(", r"lib_prompt_qsa\(", r"lib_coop_probe\(", r"lib_q4m_mm\(", r"mm_bench\.metal", r"dense_mm\.metal|moe_mm\.metal|qsa_prompt\.metal|q4m_mm\.metal"):
+            for pat in (r"lib_prompt\(", r"lib_prompt_qsa\(", r"lib_coop_probe\(", r"lib_q4m_mm\(", r"mm_bench\.metal", r'"(?:dense_mm|moe_mm|qsa_prompt|q4m_mm)\.metal"'):
                 for m in re.finditer(pat, txt):
                     line = txt.count("\n", 0, m.start())
                     # a comment names kernels without compiling them
@@ -207,7 +207,7 @@ class EngineReading(unittest.TestCase):
                     if m.start() - (txt.rfind("\n", 0, m.start()) + 1) > text.find("//") >= 0 or text.lstrip().startswith("//"):
                         continue
                     sites.setdefault(p.relative_to(self.metal).as_posix(), []).append(pat)
-        self.assertEqual(sorted(sites), ["src/engine/prompt_chain.inc", "src/engine/window.cpp"], sites)
+        self.assertEqual(sorted(sites), ["src/dsv41/ds4_finish.cpp", "src/engine/prompt_chain.inc", "src/engine/window.cpp"], sites)
 
     def test_each_site_is_behind_its_guard(self):
         window = self.read("src/engine/window.cpp")
@@ -222,7 +222,8 @@ class EngineReading(unittest.TestCase):
         multi = prefill[prefill.index("bool Prefill::run_multi("):]
         self.assertLess(multi.index("if (strata::core::kqp_metal_enabled()) {"), multi.index("strata::metal_engine::prompt_run_multi("))
         self.assertEqual(len(re.findall(r"[>.]prompt\(", window)), 1)
-        self.assertIn("if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(", window)
+        self.assertIn("const bool chain = !g_window->streaming() || g_window->native_experts();", window)
+        self.assertIn("if (!windows && chain && n >= min_rows) return g_window->prompt(", window)
         self.assertIn('std::string(std::getenv("STRATA_METAL_PROMPT")) == "window"', window)
         # (2) the prompt GEMM: stream_arena and the streaming branch of prompt_run_rows, both behind STRATA_METAL_PROMPT_GEMM=0
         self.assertEqual(len(re.findall(r"[>.]?prompt_gemm_init\(err\)", window)), 2)   # the two callers
@@ -231,8 +232,8 @@ class EngineReading(unittest.TestCase):
         # (3) the layout probe: both versions read COOP_K4 first; m5_layout() has the two decode-tile callers only
         self.assertIn('if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;', chain)
         self.assertIn('if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;', (self.metal / "tests" / "coop_probe.h").read_text(encoding="utf-8"))
-        # the definition and the decode-tile callers: the two of 0.2.33 and (0.2.34) the same tile choice in the STRATA_KQP_METAL batch path
-        self.assertEqual(len(re.findall(r"\bm5_layout\(\)", window)), 4)
+        # the definition, the f16-auto / metal_f16 checks, and the decode-tile callers (including STRATA_KQP_METAL batch)
+        self.assertEqual(len(re.findall(r"\bm5_layout\(\)", window)), 7)
         i = [m.start() for m in re.finditer(r"\bm5_layout\(\)", window)][-1]
         self.assertIn("kqp_metal_on_", window[max(0, i - 12000):i])
         self.assertEqual(len(re.findall(r"[^:\w]coop_k4\(", chain + window)), 3)   # b.k4 in pc_setup, the declaration, m5_layout

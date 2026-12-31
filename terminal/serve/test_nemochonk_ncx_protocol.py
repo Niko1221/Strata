@@ -412,7 +412,8 @@ class Launch(unittest.TestCase):
 
     def test_parallel_keeps_one_growing_gpu_cache_per_slot(self):
         cfg = {"args": ["--model", "Ultra.strata", "--ctx", "262144"], "backend": "cuda"}
-        with mock.patch.object(nemochonk_kind, "_card_gib", return_value=12.0):
+        # #12530 raised 10-12 GiB cards at 256K to keep full VRAM KV (0.28 threshold); 8 GiB still engages --kv-resident.
+        with mock.patch.object(nemochonk_kind, "_card_gib", return_value=8.0):
             self.assertIn("--kv-resident", nemochonk_kind.engine_args(cfg, announce=False))
             self.assertNotIn("--kv-resident", nemochonk_kind.engine_args(dict(cfg, parallel=2), announce=False))
         for flags in (["--no-kv-grow"], ["--kv-resident", "16384"]):

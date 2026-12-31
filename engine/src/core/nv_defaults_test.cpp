@@ -229,8 +229,13 @@ int main() {
         unset("STRATA_SM89_PERF");
         const auto t = nv_default_env(8, 9, false);
 #ifdef STRATA_Q4_LITE
-        const size_t ada_base = 28;   // T17 / #12457: STRATA_PF_GEMM_W8A8 moved to opt-in on q4_lite Ada sm_89
+        const size_t ada_base = 33;   // 28 (T17 / #12457: W8A8 opt-in on q4_lite Ada) + 5 unconditional v0.2.48 Ada speed switches
         CHECK(!find(t, "STRATA_PF_GEMM_W8A8"));
+        CHECK(find(t, "STRATA_DF2_SM89_GEMM") && *find(t, "STRATA_DF2_SM89_GEMM") == "1");
+        CHECK(find(t, "STRATA_PF_FUSED_TILE") && *find(t, "STRATA_PF_FUSED_TILE") == "32");
+        CHECK(find(t, "STRATA_PLE_BATCH_FUSED") && *find(t, "STRATA_PLE_BATCH_FUSED") == "1");
+        CHECK(find(t, "STRATA_IQ4NL_GATHER_VECTOR") && *find(t, "STRATA_IQ4NL_GATHER_VECTOR") == "1");
+        CHECK(find(t, "STRATA_GDN_AB_KBURST") && *find(t, "STRATA_GDN_AB_KBURST") == "1");
 #else
         const size_t ada_base = 29;
         CHECK(find(t, "STRATA_PF_GEMM_W8A8") && *find(t, "STRATA_PF_GEMM_W8A8") == "1");

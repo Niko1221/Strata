@@ -661,7 +661,7 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
     if not newer_or_other_build(shape, ctx.components, pkg, have):
         row["status"] = "current"
         return row
-    row.update(status="available", download_bytes=pkg.size, identity=pkg.manifest_sha256)
+    row.update(status="available", download_bytes=pkg.size, identity=getattr(pkg, "manifest_sha256", ""))
     return row
 
 

@@ -12123,14 +12123,17 @@ def make_handler(svc: Service):
                             return
                 if path in ("/completion", "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
+                    rt = getattr(svc, "request_trace", None)
                     try:
                         from serve.caller import identify_caller
-                        srv_port = getattr(self.server, "server_port", 0) or 0
-                        svc.request_trace.caller = identify_caller(
-                            self.headers, self.client_address, srv_port, path, req, detail=svc.caller_detail,
-                        )
+                        srv_port = getattr(getattr(self, "server", None), "server_port", 0) or 0
+                        if rt is not None:
+                            rt.caller = identify_caller(
+                                self.headers, self.client_address, srv_port, path, req, detail=svc.caller_detail,
+                            )
                     except Exception:
-                        svc.request_trace.caller = None
+                        if rt is not None:
+                            rt.caller = None
                 if path == "/v1/responses":
                     self._responses(req)
                 elif path.startswith("/slots/"):
@@ -12227,13 +12230,16 @@ def make_handler(svc: Service):
                     with svc.status_lock:
                         svc.active_cancels.discard(self.cancel_event)
                 record = self.record
+                rt = getattr(svc, "request_trace", None)
                 if record is not None:
                     with svc.status_lock:
                         record["wallclock_s"] = round(time.perf_counter() - record["_clock"], 3)
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
-                    svc.request_trace.record = None
-                svc.request_trace.caller = None
+                    if rt is not None:
+                        rt.record = None
+                if rt is not None:
+                    rt.caller = None
 
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""

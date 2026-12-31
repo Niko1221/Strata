@@ -60,9 +60,15 @@ struct IqR4Cache {
     bool q_stop = false;
     std::vector<std::thread> builders;
 
+#if defined(NCX_CPUX_HAVE_X86)
     void init(bool w1_on, size_t max_bytes, bool sync_mode = false, int n_builders = 1);
     void stop_builders();
     void clear();
+#else
+    void init(bool, size_t, bool = false, int = 1) {}
+    void stop_builders() {}
+    void clear() {}
+#endif
     ~IqR4Cache() { clear(); }
 
     static inline size_t hash_ptr(const uint8_t* p) {
@@ -92,7 +98,11 @@ struct IqR4Cache {
     }
 
     // Lookup or enqueue lazy async W1 R4 build (returns nullptr while building / unsupported / budget full)
+#if defined(NCX_CPUX_HAVE_X86)
     const CpuR4Blk* get_or_build_w1(int code, const uint8_t* ptr, int rows, int nsb, uint8_t& kind_out);
+#else
+    const CpuR4Blk* get_or_build_w1(int, const uint8_t*, int, int, uint8_t&) { return nullptr; }
+#endif
 };
 
 #if defined(NCX_CPUX_HAVE_X86)

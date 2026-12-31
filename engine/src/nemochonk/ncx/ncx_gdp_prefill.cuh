@@ -1721,7 +1721,7 @@ static void launch_gdp_prefill_fused_t(__nv_bfloat16* d_fused, __nv_bfloat16* q_
     if ((scan_mode == 0 || scan_mode >= 4) && sm_ver >= 75 && T >= 32 && max_sub_ch >= 4) {
         if (!s_wy_carve[dev] && sm_ver == 75) {
             s_wy_carve[dev] = true;
-            cudaFuncSetAttribute(k_gdp_wy_prep_c16, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(k_gdp_wy_prep_c16<HEADS>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(k_gdp_wy_scan_c16, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         }
         const int n_chunks = (T + 15) / 16;

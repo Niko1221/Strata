@@ -240,7 +240,7 @@ struct NcxBatch {
             // Check KV first so exhaustion rejects this request before pp_begin.
             const int automatic = running ? concurrent_cap : solo_cap;
             const int window_cap = std::max(quantum, borrow_limit < 0 ? automatic : borrow_limit);
-            const int window = ncx::next_serve_prefill_chunk(e.pos, n, pre_tail, window_cap, quantum, false, 0, window_cap);
+            const int window = ncx::next_serve_prefill_chunk(e.pos, n, pre_tail, window_cap, quantum, false, 0, window_cap, /*cap_at_checkpoint=*/true);
             if (!e.ensure_kv_for(e.pos + window, i)) {
                 e.prefill_slot = 0;
                 discard(i);

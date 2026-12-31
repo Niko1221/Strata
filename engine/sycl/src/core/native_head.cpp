@@ -85,8 +85,15 @@ NativeHead::~NativeHead() {
 
 bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
                       int64_t n_out, std::string &err, int peer_device,
-                      bool defer_packed) try {
+                      bool defer_packed
+#ifdef STRATA_Q4_LITE
+                      , bool force_split
+#endif
+                      ) try {
     (void) peer_device;
+#ifdef STRATA_Q4_LITE
+    (void) force_split;
+#endif
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";
@@ -213,8 +220,15 @@ NativeHead::~NativeHead() {
 
 bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
                       int64_t n_out, std::string &err, int peer_device,
-                      bool defer_packed) try {
+                      bool defer_packed
+#ifdef STRATA_Q4_LITE
+                      , bool force_split
+#endif
+                      ) try {
     (void) peer_device;
+#ifdef STRATA_Q4_LITE
+    (void) force_split;
+#endif
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";

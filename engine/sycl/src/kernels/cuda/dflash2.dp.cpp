@@ -1938,13 +1938,19 @@ void qwen4_draft_topk(sycl::queue* q, const float* logits, int n, const int32_t*
 #endif
 }
 
+#if defined(STRATA_Q4_LITE)
+void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream, int ld) {
+    const int stride = ld > 0 ? ld : n;
+#else
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
+    const int stride = n;
+#endif
     if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
     float* cval = reinterpret_cast<float*>(scratch);
     int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
     sycl::queue* q = strata::q_of(stream);
 #ifdef STRATA_Q4_LITE
-    if (n >= 32768 && n <= kDf2TopBlocks * 2048 && rows > 0 && rows <= 7 &&
+    if (stride == n && n >= 32768 && n <= kDf2TopBlocks * 2048 && rows > 0 && rows <= 7 &&
         qwen4_bmg::resident() && qwen4_bmg::verify(q->get_device())) {
         qwen4_draft_topk(q, logits, n, idx_map, rows, cval, cidx, val, tok);
         return;
@@ -1958,7 +1964,7 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
             const int row = (int) it.get_group(0), blk = (int) it.get_group(1), tid = (int) it.get_local_id(1);
             const int cs = (n + kDf2TopBlocks - 1) / kDf2TopBlocks;
             const int c0 = blk * cs, c1 = sycl::min(c0 + cs, n);
-            for (int i = tid; i < cs; i += 256) vals[i] = (c0 + i < c1) ? logits[(size_t) row * n + c0 + i] : -INFINITY;
+            for (int i = tid; i < cs; i += 256) vals[i] = (c0 + i < c1) ? logits[(size_t) row * stride + c0 + i] : -INFINITY;
             bar(it);
             for (int k = 0; k < kDf2TopK; ++k) {
                 float bv = -INFINITY;
