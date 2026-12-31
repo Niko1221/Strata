@@ -15,7 +15,7 @@ export const PHASE_TEXT = {
   move: 'Installing engine files…',
   test: 'Testing new engine…',
   'test-start': 'Testing new engine…',
-  probe: 'Testing new engine…',
+  probe: 'Making sure it works…',
   switch: 'Finishing up…',
   done: 'Done.',
 };

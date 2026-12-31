@@ -254,9 +254,12 @@ test('#3723 a first start opens in the first of the computer\'s languages that S
   assert.equal(detectLanguage(['zh-CN', 'en']), 'zh');
   assert.equal(detectLanguage(['zh-TW']), 'zh');
   assert.equal(detectLanguage(['pt-BR']), 'pt');
-  assert.equal(detectLanguage(['sv-SE', 'de-DE', 'en']), 'de', 'the first one that is offered, not the first one');
+  assert.equal(detectLanguage(['fi-FI', 'de-DE', 'en']), 'de', 'the first one that is offered, not the first one');
+  assert.equal(detectLanguage(['sv-SE', 'de-DE']), 'sv');
+  assert.equal(detectLanguage(['it-IT', 'en']), 'it');
+  assert.equal(detectLanguage(['ar-SA', 'en']), 'ar');
   assert.equal(detectLanguage(['ja']), 'ja');
-  assert.equal(detectLanguage(['sv-SE', 'fi']), null);
+  assert.equal(detectLanguage(['nl-NL', 'fi']), null);
   assert.equal(detectLanguage([]), null);
   assert.equal(detectLanguage(undefined), null);
   assert.equal(detectLanguage(['KO_kr']), 'ko');

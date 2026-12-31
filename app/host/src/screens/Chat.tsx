@@ -154,7 +154,7 @@ export function ChatScreen() {
     const findInputRef = useRef<HTMLInputElement | null>(null);
     const findRangesRef = useRef<Range[]>([]);
     const [findOpen, setFindOpen] = useState(false);
-    const [findQuery, setFindQuery] = useState('');
+    const [findQuery, setFindQuery] = useState<string>(() => '');
     const [findTotal, setFindTotal] = useState(0);
     const [findIndex, setFindIndex] = useState(0);
     const chooseFolder = useCallback(() => {
