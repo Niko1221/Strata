@@ -64,7 +64,7 @@ import { GLIMMER_KV_CHOICES, glimmerNotOfferedNote } from '../lib/glimmer-catalo
 import { dsv41NotOfferedNote } from '../lib/dsv41-catalog';
 import { nemochonkPeerFallbackNotice, nemochonkNotOfferedNote, nemochonkDraftingWanted, nemochonkDraftFitHardware, nemochonkKeepFitHardware, nemochonkRamKeepGib } from '../lib/nemochonk-catalog';
 import { nemochonkPicturesDevice, nemochonkFitHardware, nemochonkPicturesNote } from '../lib/nemochonk-pictures';
-import { QWEN4_KV_LABELS, qwen4KvChoices, QWEN4_FAMILY, qwen4Contexts, qwen4LoopReady, qwen4MtpReady, qwen4KvPick, isQwen4GgufBuild, qwen4RamReserveHint, withWordTable, wordTableShownExtra } from '../lib/qwen4';
+import { QWEN4_KV_LABELS, qwen4KvChoices, QWEN4_FAMILY, qwen4Contexts, qwen4LoopReady, qwen4MtpReady, qwen4KvPick, isQwen4GgufBuild, isQwen4CatalogGgufBuild, qwen4RamReserveHint, withWordTable, wordTableShownExtra } from '../lib/qwen4';
 import { VersionMemoryTooltip } from './VersionMemoryTooltip';
 
 // Keep the tuning and advanced editor chunks off the library's initial path.
@@ -250,9 +250,10 @@ export function NativeModels({ onOtherModels, onImport }: {
     const isQ4Selected = selectedFamily?.family === QWEN4_FAMILY, q4 = isQ4Selected ? selectedSize?.qwen4 ?? null : null, q4Own = isQ4Selected && !selectedSize?.custom, q4LoopReady = q4Own && qwen4LoopReady(selectedSize?.model, q4?.backend), q4Kv = isQ4Selected ? qwen4KvPick(selectedSize?.model, q4?.backend, kv, q4?.kv_choices, q4?.kv) : kv;        // Qwen4-35B-A3B: Loop (2 steps) is for Strata's own quantization only
     const q4NoEngine = !!q4 && q4.engine_exists === false;
     // The word table (PLE) choice of a kquants build or GSQ-RCO-IQ3_S (Control's ple_options; none elsewhere): Standard (the default) or Full precision (BF16). A change goes through setup, which downloads only the missing table.
-    const q4PleOptions = q4Own && isQwen4GgufBuild(selectedSize?.model) ? q4?.ple_options ?? [] : [];
+    const q4IsGguf = isQwen4GgufBuild(selectedSize?.model) || isQwen4CatalogGgufBuild(selectedSize?.model);
+    const q4PleOptions = q4Own && q4IsGguf ? q4?.ple_options ?? [] : [];
     // Drafting for Qwen4 and Ling: their draft layer (MTP). Qwen4: off while the engine has none for this build, or while Loop (2 steps) is on (qwen4_family.loop_drops_mtp: a Mac tier keeps it)
-    const q4MtpReady = !!q4 && qwen4MtpReady(selectedSize?.model, undefined, q4.backend), q4MtpPaused = q4MtpReady && q4Own && q4LoopReady && q4Loop === 'on' && (isQwen4GgufBuild(selectedSize?.model) || q4?.backend !== 'metal');
+    const q4MtpReady = !!q4 && qwen4MtpReady(selectedSize?.model, undefined, q4.backend), q4MtpPaused = q4MtpReady && q4Own && q4LoopReady && q4Loop === 'on' && (q4IsGguf || q4?.backend !== 'metal');
     const draftLayerShown = (!!q4 && q4.engine_exists !== false) || (!!ling && ling.engine_exists !== false && !ling.mac), draftLayerLocked = !!q4 && (!q4MtpReady || q4MtpPaused);
     // 0.2.33 (owner: "make sure everyone can select DFlash2 if they want"): every Qwen4 build lists DFlash2; where this PC cannot run it the entry is disabled with Control's one line why (q4.dflash2_note), never hidden
     const q4Dflash2Ready = !!q4 && q4.dflash2_ready === true, draftLayerChoices = q4 ? ['auto', 'on', 'dflash2', 'off'] : ['auto', 'on', 'off'];
