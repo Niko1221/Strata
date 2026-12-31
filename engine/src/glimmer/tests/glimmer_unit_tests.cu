@@ -4424,6 +4424,235 @@ static void test_vision_tower_parity() {
     std::printf("[PASS] test_vision_tower_parity (worst error %.2e)\n", worst);
 }
 
+static void test_vision_cuda_fast_q8_window_and_f16_patch(const TempDir& tmp, const cudaDeviceProp& prop) {
+    if (prop.major < 8) {
+        std::printf("[SKIP] test_vision_cuda_fast_q8_window_and_f16_patch (requires sm_80+)\n");
+        return;
+    }
+    using namespace strata::glimmer::vision_detail;
+
+    // 1. #11779 Q8_0 + Q4_K weight staging parity vs F32 reference in Stream2Slot & Resident modes.
+    {
+        constexpr int H = 64, I = 256, L = 3, grid = 8;
+        SplitMix64 rng(0x8142u);
+        std::vector<float> x(static_cast<size_t>(grid * grid) * H), ones(H, 1.0f), zeros(I, 0.0f);
+        for (float& v : x) v = rng.uniform(-1.0f, 1.0f);
+        std::vector<std::vector<uint8_t>> packed;
+        std::vector<std::vector<float>> expanded;
+        auto add_mat = [&](int qtype, int in, int out, TensorView& qv, TensorView& fv) {
+            packed.push_back(make_matrix_bytes(qtype, in, out, rng));
+            const auto& raw = packed.back();
+            std::vector<float> exp(static_cast<size_t>(in) * out);
+            const size_t rb = raw.size() / static_cast<size_t>(out);
+            for (int r = 0; r < out; ++r) {
+                CHECK_TRUE(strata::glimmer::dequant_row(qtype, raw.data() + static_cast<size_t>(r) * rb,
+                                                        exp.data() + static_cast<size_t>(r) * in, in),
+                           "dequant_row failed");
+            }
+            expanded.push_back(std::move(exp));
+            qv = {raw.data(), qtype, in, out, rb};
+            fv = {reinterpret_cast<const uint8_t*>(expanded.back().data()), 0, in, out, static_cast<size_t>(in) * sizeof(float)};
+        };
+        LayerView qlayers[L], flayers[L];
+        for (int i = 0; i < L; ++i) {
+            auto& q = qlayers[i];
+            auto& f = flayers[i];
+            q.ln1_w = q.ln2_w = ones.data();
+            q.ln1_b = q.ln2_b = q.q_b = q.k_b = q.v_b = q.out_b = q.ffn_up_b = q.ffn_down_b = zeros.data();
+            f = q;
+            add_mat(8, H, H, q.q_w, f.q_w);
+            add_mat(8, H, H, q.k_w, f.k_w);
+            add_mat(8, H, H, q.v_w, f.v_w);
+            add_mat(8, H, H, q.out_w, f.out_w);
+            add_mat(8, H, I, q.ffn_up_w, f.ffn_up_w);
+            add_mat(12, I, H, q.ffn_down_w, f.ffn_down_w); // Q4_K (mmproj-INT4)
+        }
+        ModelView qm{};
+        qm.n_embd = H; qm.n_ff = I; qm.n_layers = L; qm.n_head = 2; qm.merge_size = 2; qm.proj_dim = H;
+        qm.pre_ln_w = qm.post_ln_w = ones.data();
+        qm.pre_ln_b = qm.post_ln_b = zeros.data();
+        ModelView fm = qm;
+        qm.layers = qlayers;
+        fm.layers = flayers;
+        add_mat(8, 4 * H, I, qm.mm0, fm.mm0);
+        add_mat(12, I, I, qm.mm1, fm.mm1);
+        add_mat(8, I, H, qm.mm2, fm.mm2);
+
+        for (VisionGpuMode m : {VisionGpuMode::Stream2Slot, VisionGpuMode::Resident}) {
+            CudaVisionStatePtr sq, sf;
+            GpuResult rq, rf;
+            std::string err;
+            CHECK_TRUE(cuda_vision_encode(qm, x.data(), grid, grid, m, true, sq, rq, err, 0), "q8/q4k encode: " + err);
+            CHECK_TRUE(cuda_vision_encode(fm, x.data(), grid, grid, m, true, sf, rf, err, 0), "f32 ref encode: " + err);
+            CHECK_EQ(rq.proj_out.size(), rf.proj_out.size(), "q8/q4k output size");
+            double max_d = 0.0;
+            for (size_t i = 0; i < rq.proj_out.size(); ++i) {
+                max_d = std::max(max_d, std::fabs(static_cast<double>(rq.proj_out[i]) - static_cast<double>(rf.proj_out[i])));
+            }
+            CHECK_TRUE(max_d < 1e-4, "Q8_0/Q4_K vs F32 max_d=" + std::to_string(max_d));
+        }
+
+        // Stop cancellation check.
+        CudaVisionStatePtr sc;
+        GpuResult rc;
+        std::string cerr;
+        std::function<bool()> cancel_now = []() { return true; };
+        CHECK_TRUE(!cuda_vision_encode(qm, x.data(), grid, grid, VisionGpuMode::Stream2Slot, false, sc, rc, cerr, 0, &cancel_now),
+                   "cancelled encode must return false");
+        CHECK_EQ(cerr, std::string("cancelled"), "cancelled encode err mismatch");
+    }
+
+    // 2. #11287 32x32 Window Attention + #11568 F16 Patch Embeddings parity vs CPU reference (grid=36x34, 4 unequal windows, 5 layers).
+    {
+        constexpr int P = 4, M = 2, gw = 36, gh = 34, H = 32, I = 64, L = 5, heads = 2, pd = 32;
+        constexpr int img_w = gw * P, img_h = gh * P; // 144x136 -> grid 36x34 (> 32 on both axes -> 4 unequal windows!)
+        SplitMix64 rng(0x11287u);
+        auto make_f32_vec = [&](size_t n, float lo, float hi) {
+            std::vector<float> v(n);
+            for (float& x : v) x = rng.uniform(lo, hi);
+            return v;
+        };
+        auto add_f32 = [&](GgufWriter& w, const std::string& name, const std::vector<uint64_t>& dims, const std::vector<float>& v) {
+            std::vector<uint8_t> b(v.size() * 4);
+            std::memcpy(b.data(), v.data(), b.size());
+            w.add_tensor(name, dims, 0, b);
+        };
+        auto add_f16 = [&](GgufWriter& w, const std::string& name, const std::vector<uint64_t>& dims, const std::vector<float>& v) {
+            std::vector<uint16_t> h(v.size());
+            for (size_t i = 0; i < v.size(); ++i) h[i] = __half_as_ushort(__float2half(v[i]));
+            std::vector<uint8_t> b(h.size() * 2);
+            std::memcpy(b.data(), h.data(), b.size());
+            w.add_tensor(name, dims, 1, b);
+        };
+        auto build_mmproj = [&](const std::filesystem::path& path, bool f16_patch, const std::vector<float>& pw,
+                                const std::vector<float>& pos_w, const std::vector<float>& ln_w, const std::vector<float>& ln_b,
+                                const std::vector<std::vector<float>>& layer_ws, const std::vector<float>& m0,
+                                const std::vector<float>& m1, const std::vector<float>& m2) {
+            GgufWriter w;
+            w.add_u32("clip.vision.projection_dim", pd);
+            w.add_u32("clip.vision.image_size", std::max(img_w, img_h));
+            w.add_u32("clip.vision.patch_size", P);
+            w.add_u32("clip.vision.embedding_length", H);
+            w.add_u32("clip.vision.feed_forward_length", I);
+            w.add_u32("clip.vision.block_count", L);
+            w.add_u32("clip.vision.attention.head_count", heads);
+            w.add_u32("clip.vision.spatial_merge_size", M);
+            w.add_f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+            if (f16_patch) add_f16(w, "v.patch_embd.weight", {P, P, 3, H}, pw);
+            else add_f32(w, "v.patch_embd.weight", {P, P, 3, H}, pw);
+            add_f32(w, "v.position_embd.weight", {H, 16}, pos_w);
+            add_f32(w, "v.pre_ln.weight", {H}, ln_w);
+            add_f32(w, "v.pre_ln.bias", {H}, ln_b);
+            add_f32(w, "v.post_ln.weight", {H}, ln_w);
+            add_f32(w, "v.post_ln.bias", {H}, ln_b);
+            for (int l = 0; l < L; ++l) {
+                const std::string p = "v.blk." + std::to_string(l) + ".";
+                add_f32(w, p + "ln1.weight", {H}, ln_w);
+                add_f32(w, p + "ln1.bias", {H}, ln_b);
+                add_f32(w, p + "ln2.weight", {H}, ln_w);
+                add_f32(w, p + "ln2.bias", {H}, ln_b);
+                add_f32(w, p + "attn_q.weight", {H, H}, layer_ws[l * 6 + 0]);
+                add_f32(w, p + "attn_q.bias", {H}, ln_b);
+                add_f32(w, p + "attn_k.weight", {H, H}, layer_ws[l * 6 + 1]);
+                add_f32(w, p + "attn_k.bias", {H}, ln_b);
+                add_f32(w, p + "attn_v.weight", {H, H}, layer_ws[l * 6 + 2]);
+                add_f32(w, p + "attn_v.bias", {H}, ln_b);
+                add_f32(w, p + "attn_out.weight", {H, H}, layer_ws[l * 6 + 3]);
+                add_f32(w, p + "attn_out.bias", {H}, ln_b);
+                add_f32(w, p + "ffn_up.weight", {H, I}, layer_ws[l * 6 + 4]);
+                add_f32(w, p + "ffn_up.bias", {I}, std::vector<float>(I, 0.0f));
+                add_f32(w, p + "ffn_down.weight", {I, H}, layer_ws[l * 6 + 5]);
+                add_f32(w, p + "ffn_down.bias", {H}, ln_b);
+            }
+            add_f32(w, "mm.0.weight", {4 * H, I}, m0);
+            add_f32(w, "mm.1.weight", {I, I}, m1);
+            add_f32(w, "mm.2.weight", {I, pd}, m2);
+            w.write_to(path);
+        };
+        std::vector<float> pw = make_f32_vec(3 * P * P * H, -0.2f, 0.2f);
+        for (float& v : pw) v = __half2float(__float2half(v)); // exact representable in F16
+        auto pos_w = make_f32_vec(16 * H, -0.1f, 0.1f);
+        std::vector<float> ln_w(H, 1.0f), ln_b(H, 0.0f);
+        std::vector<std::vector<float>> lws;
+        for (int l = 0; l < L; ++l) {
+            lws.push_back(make_f32_vec(H * H, -0.15f, 0.15f));
+            lws.push_back(make_f32_vec(H * H, -0.15f, 0.15f));
+            lws.push_back(make_f32_vec(H * H, -0.15f, 0.15f));
+            lws.push_back(make_f32_vec(H * H, -0.15f, 0.15f));
+            lws.push_back(make_f32_vec(H * I, -0.15f, 0.15f));
+            lws.push_back(make_f32_vec(I * H, -0.15f, 0.15f));
+        }
+        auto m0 = make_f32_vec(4 * H * I, -0.1f, 0.1f);
+        auto m1 = make_f32_vec(I * I, -0.1f, 0.1f);
+        auto m2 = make_f32_vec(I * pd, -0.1f, 0.1f);
+
+        const auto p_f32 = tmp.path / "mmproj_win_f32.gguf";
+        const auto p_f16 = tmp.path / "mmproj_win_f16.gguf";
+        build_mmproj(p_f32, false, pw, pos_w, ln_w, ln_b, lws, m0, m1, m2);
+        build_mmproj(p_f16, true,  pw, pos_w, ln_w, ln_b, lws, m0, m1, m2);
+
+        // Synthesize uncompressed 24-bit BMP (img_w x img_h) with high-frequency spatial pattern.
+        const int row_stride = (img_w * 3 + 3) & ~3;
+        const uint32_t pix_sz = static_cast<uint32_t>(row_stride * img_h);
+        const uint32_t file_sz = 54u + pix_sz;
+        std::vector<uint8_t> bmp(file_sz, 0u);
+        bmp[0] = 'B'; bmp[1] = 'M';
+        auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(bmp.data() + off, &v, 4); };
+        auto wr16 = [&](size_t off, uint16_t v) { std::memcpy(bmp.data() + off, &v, 2); };
+        wr32(2, file_sz); wr32(10, 54u); wr32(14, 40u); wr32(18, img_w); wr32(22, img_h);
+        wr16(26, 1u); wr16(28, 24u); wr32(34, pix_sz);
+        for (int y = 0; y < img_h; ++y) {
+            for (int x = 0; x < img_w; ++x) {
+                const size_t o = 54u + static_cast<size_t>(y) * row_stride + static_cast<size_t>(x) * 3u;
+                bmp[o + 0] = static_cast<uint8_t>((x * 7 + y * 3) & 255);
+                bmp[o + 1] = static_cast<uint8_t>((x * 5 + y * 11) & 255);
+                bmp[o + 2] = static_cast<uint8_t>((x * 13 + y * 17) & 255);
+            }
+        }
+
+        GlimmerVision v_cpu, v_gpu, v_f16;
+        std::string err;
+        CHECK_TRUE(v_cpu.load(p_f32.string(), err), "load f32 mmproj: " + err);
+        CHECK_TRUE(v_gpu.load(p_f32.string(), err), "load gpu mmproj: " + err);
+        CHECK_TRUE(v_f16.load(p_f16.string(), err), "load f16 patch mmproj: " + err);
+        v_cpu.set_use_gpu(false);
+        v_cpu.set_gpu_mode(VisionGpuMode::Off);
+        v_gpu.set_use_gpu(true);
+        v_gpu.set_gpu_mode(VisionGpuMode::Stream2Slot);
+        v_f16.set_use_gpu(true);
+        v_f16.set_gpu_mode(VisionGpuMode::Stream2Slot);
+
+        VisionImageResult r_cpu, r_gpu, r_f16;
+        VisionTrace t_cpu, t_gpu;
+        CHECK_TRUE(v_cpu.encode_image_bytes_traced(bmp.data(), bmp.size(), r_cpu, &t_cpu, err), "cpu win encode: " + err);
+        CHECK_TRUE(v_gpu.encode_image_bytes_traced(bmp.data(), bmp.size(), r_gpu, &t_gpu, err), "gpu win encode: " + err);
+        CHECK_TRUE(v_f16.encode_image_bytes(bmp.data(), bmp.size(), r_f16, err), "f16 patch encode: " + err);
+
+        CHECK_EQ(r_gpu.nx, gw / M, "windowed nx");
+        CHECK_EQ(r_gpu.ny, gh / M, "windowed ny");
+        CHECK_EQ(r_gpu.emb.size(), r_cpu.emb.size(), "windowed emb size");
+
+        double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+        for (size_t i = 0; i < r_cpu.emb.size(); ++i) {
+            const double a = r_cpu.emb[i], b = r_gpu.emb[i];
+            dot += a * b; na += a * a; nb += b * b;
+            max_abs = std::max(max_abs, std::fabs(a - b));
+        }
+        const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+        CHECK_TRUE(cos_sim > 0.999, "32x32 windowed GPU vs CPU cosine=" + std::to_string(cos_sim));
+        CHECK_TRUE(max_abs < 0.05, "32x32 windowed GPU vs CPU max_abs=" + std::to_string(max_abs));
+
+        // Verify F16 patch embeddings match widened F32 bit-for-bit on the same GPU path.
+        double f16_diff = 0.0;
+        for (size_t i = 0; i < r_gpu.emb.size(); ++i) {
+            f16_diff = std::max(f16_diff, std::fabs(static_cast<double>(r_gpu.emb[i]) - static_cast<double>(r_f16.emb[i])));
+        }
+        CHECK_TRUE(f16_diff < 1e-5, "F16 patch vs widened F32 max_diff=" + std::to_string(f16_diff));
+        std::printf("[PASS] test_vision_cuda_fast_q8_window_and_f16_patch (Q8_0+Q4_K+32x32win cos=%.6f max_abs=%.2e f16_patch_diff=%.2e)\n",
+                    cos_sim, max_abs, f16_diff);
+    }
+}
+
 static void check_zero_ulp_bits(const std::vector<float>& ref, const std::vector<float>& got,
                                 const std::string& label) {
     CHECK_EQ(ref.size(), got.size(), label + " size mismatch");
@@ -5365,6 +5594,7 @@ int main(int argc, char** argv) {
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
         run_if("test_vision_tower_parity", [&]() { test_vision_tower_parity(); });
+        run_if("test_vision_cuda_fast_q8_window_and_f16_patch", [&]() { test_vision_cuda_fast_q8_window_and_f16_patch(tmp, prop); });
         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
         run_if("test_gather_embed_superblock", [&]() { test_gather_embed_superblock(); });
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });

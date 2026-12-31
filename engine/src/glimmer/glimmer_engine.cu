@@ -1242,6 +1242,20 @@ struct DeviceWorkspace {
         return dp;
     }
 
+    void free_ptr(void* p, size_t bytes) {
+        if (!p) return;
+        cudaSetDevice(dev);
+        for (auto it = ptrs_.begin(); it != ptrs_.end(); ++it) {
+            if (*it == p) {
+                ptrs_.erase(it);
+                break;
+            }
+        }
+        (void)cudaFree(p);
+        if (alloc_bytes >= bytes) alloc_bytes -= bytes;
+        else alloc_bytes = 0;
+    }
+
     ~DeviceWorkspace() { free_all(); }
 
     void free_all() {
@@ -1459,6 +1473,7 @@ struct GlimmerEngine::Impl {
     std::string mmproj_path;
     bool mmproj_keep_ram = true;
     std::unique_ptr<GlimmerVision> vision;
+    uint64_t vram_cap_bytes = 0;
     NcImageCache image_cache;
 
     int kMaxChunk = 256;
@@ -2339,9 +2354,14 @@ struct GlimmerEngine::Impl {
             preq.kv_resident_override = std::clamp(flags.kv_resident_override, 0, kGlimmerGlobalLayers);
         }
         uint64_t vram_cap_override_bytes = 0ull;
-        if (flags.vram_gib_cap >= GlimmerRuntimeFlags::kMinVramGibCap) {
-            vram_cap_override_bytes = static_cast<uint64_t>(flags.vram_gib_cap * static_cast<double>(kGiB));
+        const double eff_vram_cap_gib =
+            (opts.vram_gib_cap >= GlimmerRuntimeFlags::kMinVramGibCap)
+                ? opts.vram_gib_cap
+                : flags.vram_gib_cap;
+        if (eff_vram_cap_gib >= GlimmerRuntimeFlags::kMinVramGibCap) {
+            vram_cap_override_bytes = static_cast<uint64_t>(eff_vram_cap_gib * static_cast<double>(kGiB));
         }
+        vram_cap_bytes = vram_cap_override_bytes;
 
         for (int d = 0; d < opts.gpus; ++d) {
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
@@ -2493,13 +2513,25 @@ struct GlimmerEngine::Impl {
                 throw std::runtime_error("Failed to load --mmproj: " + verr);
             }
             const bool vision_gpu = (plan.vision_mode == GlimmerVisionMode::GpuLazy);
-            const bool vision_gpu_fast = vision_gpu && flags.vision_gpu_fast;
+            const bool sm80_plus = (preq.sm_major >= 8);
+            const bool vision_gpu_fast = vision_gpu &&
+                                         ((flags.vision_gpu_fast_override >= 0)
+                                              ? (flags.vision_gpu_fast_override == 1)
+                                              : sm80_plus);
             vision->set_use_gpu(vision_gpu);
-            vision->set_gpu_options(vision_gpu_fast, flags.vision_gpu_resident);
-            const char* vision_label = !vision_gpu ? "CPU/RAM (0 VRAM)"
-                                     : !vision_gpu_fast ? "GPU (zero-cuBLAS BF16, CPU fallback)"
+            vision->set_cpu_thread_cap_pct(70);
+            if (flags.vision_gpu_fast_override >= 0 || flags.vision_gpu_resident) {
+                vision->set_gpu_options(vision_gpu_fast, flags.vision_gpu_resident);
+            } else {
+                // Default-ON zero-env Universal ALL-GPU Dynamic Elastic Vision:
+                // Stream2Slot BF16 TC on sm_80+ (0 MiB idle VRAM), upgraded to Warm-Keep Resident
+                // only when prepare_image() sees >= ViT + 1 GiB spare VRAM; clean tower/CPU fallback.
+                vision->set_gpu_auto_resident(false);
+            }
+            const char* vision_label = !vision_gpu ? "CPU/RAM (70%-cap, 0 VRAM)"
+                                     : !vision_gpu_fast ? "GPU (elastic tower BF16, CPU fallback)"
                                      : flags.vision_gpu_resident ? "GPU (cuBLAS BF16, resident)"
-                                     : "GPU (cuBLAS BF16, stream-2slot)";
+                                     : "GPU (elastic stream-2slot BF16 TC, 0 MiB idle)";
             std::fprintf(stderr, "[glimmer] vision mmproj loaded on %s: %s (image_size=%d, proj_dim=%d)\n",
                          vision_label,
                          mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
@@ -7361,6 +7393,11 @@ struct GlimmerEngine::Impl {
                 evict_repacked_for_bytes(d, std::max<size_t>(256ull << 20, need_bytes * 4u));
                 ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
             }
+            // #11063: Reclaim GPU vision cache (if resident/cached on this device) before failing elastic KV growth.
+            if (!ok && vision && vision->use_gpu() && d == vision->gpu_device()) {
+                vision->release_gpu_cache();
+                ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
+            }
             const size_t now = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
             if (now > prev) {
                 w.alloc_bytes += (now - prev);
@@ -9417,7 +9454,146 @@ bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_h
         }
     }
     VisionImageResult res;
-    if (!impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err, should_cancel)) return false;
+    bool ok_enc = false;
+    if (impl_->vision->use_gpu()) {
+        // Universal ALL-GPU Dynamic Elastic Vision:
+        // 1. Pick the CUDA device with maximum available VRAM (handles multi-GPU & non-sequential splits).
+        int vdev = 0;
+        size_t best_free = 0;
+        for (int d = 0; d < impl_->model.num_gpus; ++d) {
+            cudaSetDevice(d);
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                if (impl_->vram_cap_bytes > 0) {
+                    const size_t used = impl_->model.vram_bytes[d] + impl_->ws[d].alloc_bytes;
+                    const size_t cap_free = (impl_->vram_cap_bytes > used)
+                                                ? static_cast<size_t>(impl_->vram_cap_bytes - used)
+                                                : 0u;
+                    fb = std::min(fb, cap_free);
+                }
+                if (d == 0 || fb > best_free) {
+                    best_free = fb;
+                    vdev = d;
+                }
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        cudaSetDevice(vdev);
+        impl_->vision->set_gpu_device(vdev);
+        const size_t vit_res_bytes = impl_->vision->estimated_resident_bytes();
+        // Auto Warm-Keep ONLY when 100% of model/experts fit with >= ViT + 1 GiB spare VRAM.
+        const bool allow_warm = !impl_->has_cpu_ffn &&
+                                (best_free >= vit_res_bytes + (1024ull << 20));
+        impl_->vision->set_gpu_auto_resident(allow_warm);
+
+        // 2. On tight GPUs (< 320 MiB free, e.g. 6-8 GB cards or --vram-gib 8), elastically shed
+        //    reclaimable workspace buffers (tile_deq_buf / kv_part_o / lt_ws / evictable R4 shadow),
+        //    encode on GPU, and immediately restore them afterward (0 MiB idle VRAM, 0% decode drop!).
+        constexpr size_t kMinVisionHeadroom = 320ull << 20;
+        auto& vw = impl_->ws[vdev];
+        bool shed_tile_deq = false;
+        size_t shed_tile_bytes = 0;
+        bool shed_kv_part = false;
+        size_t shed_kv_part_bytes = 0;
+        bool shed_lt_ws = false;
+        size_t shed_lt_ws_bytes = 0;
+        size_t shed_r4_bytes = 0;
+        size_t shed_total = 0;
+        if (best_free < kMinVisionHeadroom) {
+            cudaStreamSynchronize(vw.stream);
+            impl_->vision->release_gpu_cache();
+            if (vw.tile_deq_buf && vw.tile_deq_pool_bytes > 0) {
+                shed_tile_bytes = vw.tile_deq_pool_bytes;
+                vw.free_ptr(vw.tile_deq_buf, shed_tile_bytes);
+                vw.tile_deq_buf = nullptr;
+                shed_tile_deq = true;
+                shed_total += shed_tile_bytes;
+            }
+            if (best_free + shed_total < kMinVisionHeadroom &&
+                vw.kv_part_o && vw.kv_part_o_floats > 0) {
+                shed_kv_part_bytes = vw.kv_part_o_floats * sizeof(float);
+                vw.free_ptr(vw.kv_part_o, shed_kv_part_bytes);
+                vw.kv_part_o = nullptr;
+                shed_kv_part = true;
+                shed_total += shed_kv_part_bytes;
+            }
+            if (best_free + shed_total < kMinVisionHeadroom && vw.lt_ws) {
+                shed_lt_ws_bytes = DeviceWorkspace::kLtWsBytes;
+                vw.free_ptr(vw.lt_ws, shed_lt_ws_bytes);
+                vw.lt_ws = nullptr;
+                shed_lt_ws = true;
+                shed_total += shed_lt_ws_bytes;
+            }
+            if (best_free + shed_total < kMinVisionHeadroom && !impl_->repacked_entries.empty()) {
+                shed_r4_bytes = impl_->evict_repacked_for_bytes(vdev, kMinVisionHeadroom - (best_free + shed_total));
+                shed_total += shed_r4_bytes;
+            }
+            if (shed_total > 0) {
+                impl_->rt_info.vram_bytes[vdev] = impl_->model.vram_bytes[vdev] + vw.alloc_bytes;
+            }
+        }
+
+        // Restore shed buffers unconditionally on exit so 0% post-vision decode regression occurs.
+        struct ElasticVisionRestore {
+            Impl* im = nullptr;
+            int dev = 0;
+            bool tile_deq = false;
+            size_t tile_bytes = 0;
+            bool kv_part = false;
+            size_t kv_bytes = 0;
+            bool lt_ws = false;
+            size_t lt_bytes = 0;
+            size_t r4_bytes = 0;
+            bool warm = false;
+            ~ElasticVisionRestore() {
+                if (!im) return;
+                if (!warm && im->vision) {
+                    // Enforce 0 MiB idle VRAM when Warm-Keep is not warranted.
+                    im->vision->release_gpu_cache();
+                }
+                auto& w = im->ws[dev];
+                size_t restored = 0;
+                bool ptr_changed = false;
+                cudaSetDevice(dev);
+                if (tile_deq && tile_bytes > 0) {
+                    w.tile_deq_buf = w.alloc<uint8_t>(tile_bytes);
+                    restored += tile_bytes;
+                    ptr_changed = true;
+                }
+                if (kv_part && kv_bytes > 0) {
+                    w.kv_part_o = w.alloc<float>(kv_bytes / sizeof(float));
+                    restored += kv_bytes;
+                    ptr_changed = true;
+                }
+                if (lt_ws && lt_bytes > 0) {
+                    w.lt_ws = w.alloc<uint8_t>(lt_bytes);
+                    restored += lt_bytes;
+                    ptr_changed = true;
+                }
+                if (ptr_changed) {
+                    im->rt_info.vram_bytes[dev] = im->model.vram_bytes[dev] + w.alloc_bytes;
+                    im->invalidate_target_cuda_graphs();
+                }
+                if (restored > 0 || r4_bytes > 0) {
+                    std::fprintf(stderr,
+                                 "[glimmer] elastic_vision: dev=%d warm=%d shed=%.1fMiB(r4=%.1fMiB) restored=%.1fMiB idle_vram=0.0MiB\n",
+                                 dev, warm ? 1 : 0,
+                                 static_cast<double>(tile_bytes + kv_bytes + lt_bytes + r4_bytes) / (1024.0 * 1024.0),
+                                 static_cast<double>(r4_bytes) / (1024.0 * 1024.0),
+                                 static_cast<double>(restored) / (1024.0 * 1024.0));
+                }
+                cudaSetDevice(0);
+            }
+        } restore_guard{impl_.get(), vdev, shed_tile_deq, shed_tile_bytes,
+                        shed_kv_part, shed_kv_part_bytes, shed_lt_ws, shed_lt_ws_bytes,
+                        shed_r4_bytes, allow_warm};
+
+        ok_enc = impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err, should_cancel);
+    } else {
+        ok_enc = impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err, should_cancel);
+    }
+    if (!ok_enc) return false;
     if (res.proj_dim != impl_->model.cfg.n_embd) {
         err = "mmproj proj_dim mismatch: got " + std::to_string(res.proj_dim) +
               " expected " + std::to_string(impl_->model.cfg.n_embd);

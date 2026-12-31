@@ -1661,6 +1661,13 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
                 opts.kv_spill_dir = argv[++i];
+            } else if (a == "--vram-gib" && i + 1 < argc) {
+                const double vg = std::stod(argv[++i]);
+                if (!(vg == 0.0 || vg >= 4.0)) {
+                    std::cerr << "Invalid --vram-gib value (expected 0 or >= 4.0)\n";
+                    return 2;
+                }
+                opts.vram_gib_cap = vg;
             } else if (a == "--slot-cache-mib" && i + 1 < argc) {
                 int iv = 0;
                 if (!parse_strict_int(argv[++i], iv) || iv < 0) {

@@ -43,6 +43,7 @@ struct TowerView {
     const float *post_w = nullptr, *post_b = nullptr;
     const TowerLayer* layers = nullptr;
     TowerMatrix mm[3];
+    int device = 0;
 };
 
 // All layers and the projector without leaving the card: x_host [patches, n_embd] after the first norm -> emb_host.

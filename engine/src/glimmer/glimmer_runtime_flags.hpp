@@ -291,6 +291,7 @@ struct GlimmerRuntimeFlags {
     bool sm86_int8_prefill = false;       // GLIMMER_SM86_INT8_PREFILL
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
+    int vision_gpu_fast_override = -1;    // GLIMMER_VISION_GPU_FAST (-1=auto [ON sm_80+], 0=off, 1=on)
     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
 
     // ---- Volta sm_70 packing flags ----
@@ -428,7 +429,8 @@ struct GlimmerRuntimeFlags {
         f.kvq_tc_split = (f.kvq_tc_split_override == 1);
         f.sm86_int8_prefill = parse_env_bool(lookup("GLIMMER_SM86_INT8_PREFILL"), false);
         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
-        f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
+        f.vision_gpu_fast_override = parse_env_tristate(lookup("GLIMMER_VISION_GPU_FAST"));
+        f.vision_gpu_fast = (f.vision_gpu_fast_override == 1);
         f.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
 
         // Volta sm_70 packing flags
