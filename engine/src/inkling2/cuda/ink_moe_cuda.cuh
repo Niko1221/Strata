@@ -339,22 +339,29 @@ __global__ void __launch_bounds__(32) k_ink_router_select_topk8(
                 if (ta.ex || ta.hot) atomicAdd(c + 13, (unsigned long long)__popc(applied & cold_mask));
             }
         }
-        if (drop_mask) {
+        if (drop_mask && ta.y_pair) {
             const int nd = __popc(drop_mask);
             const int first = __ffs(drop_mask) - 1;
-#pragma unroll
-            for (int k = 1; k < kInkTopK; ++k) {
-                if (drop_mask & (1u << k)) {
-                    float* row = ta.y_pair + ((size_t)tok * kInkTopK + k) * kInkHidden;
-                    if (ta.comp && k == first) {   // the layer's mean drift of a skipped expert, once per skipped slot
-                        const float* cb = ta.comp + (size_t)ta.ip * kInkHidden;
-                        const float sc = ta.comp_scale * (float)nd;
-                        for (int d = lane; d < kInkHidden; d += 32) row[d] = cb[d] * sc;
-                    } else {
-                        for (int d = lane; d < kInkHidden; d += 32) row[d] = 0.0f;
-                    }
+            // #12708 (sm_89 CUDA 715): avoid unrolled predicated constant-offset 64-bit STG.E register-pair
+            // corruption on small-M grids (M=3,4,5) by iterating warp-uniformly over set drop bits with
+            // explicit 64-bit token base + 32-bit slot byte offset and parallel 32-thread stores.
+            const size_t tok_byte_off = (size_t)tok * (size_t)kInkTopK * (size_t)kInkHidden * sizeof(float);
+            char* const token_base = reinterpret_cast<char*>(ta.y_pair) + tok_byte_off;
+            constexpr uint32_t kSlotStrideBytes = (uint32_t)kInkHidden * (uint32_t)sizeof(float);
+            uint32_t rem_mask = drop_mask & ~1u;   // rank 0 is never dropped
+            while (rem_mask) {
+                const int k = __ffs(rem_mask) - 1;
+                rem_mask &= (rem_mask - 1u);
+                float* row = reinterpret_cast<float*>(token_base + (size_t)((uint32_t)k * kSlotStrideBytes));
+                if (ta.comp && k == first) {   // the layer's mean drift of a skipped expert, once per skipped slot
+                    const float* cb = ta.comp + (size_t)ta.ip * kInkHidden;
+                    const float sc = ta.comp_scale * (float)nd;
+                    for (int d = lane; d < kInkHidden; d += 32) row[d] = cb[d] * sc;
+                } else {
+                    for (int d = lane; d < kInkHidden; d += 32) row[d] = 0.0f;
                 }
             }
+            __syncthreads();
         }
     }
     if (lane < kInkTopK) {
@@ -4261,12 +4268,21 @@ inline void ink_tail_sync_tables(const InkTailCfg& tc) {
     if (tc.comp_path != t.comp_p) { t.comp_p = tc.comp_path; if (!t.comp_p.empty()) ink_tail_load_file(t.comp_p, (void**)&t.comp, (size_t)24 * kInkHidden * 4); else { if (t.comp) cudaFree(t.comp); t.comp = nullptr; } }
     if (tc.hot_path != t.hot_p) { t.hot_p = tc.hot_path; if (!t.hot_p.empty()) ink_tail_load_file(t.hot_p, (void**)&t.hot, (size_t)24 * kInkExperts); else { if (t.hot) cudaFree(t.hot); t.hot = nullptr; } }
     if (tc.fb_path != t.fb_p) { t.fb_p = tc.fb_path; if (!t.fb_p.empty()) ink_tail_load_file(t.fb_p, (void**)&t.fb, (size_t)24 * kInkExperts * 2); else { if (t.fb) cudaFree(t.fb); t.fb = nullptr; } }
+    if (tc.stats && !ink_tail_cnt_dev()) {
+        void* p = nullptr;
+        const size_t stat_bytes = sizeof(unsigned long long) * (size_t)kInkTailVisits * (size_t)kInkTailStatW;
+        if (cudaMalloc(&p, stat_bytes) == cudaSuccess) {
+            cudaMemset(p, 0, stat_bytes);
+            ink_tail_cnt_dev() = static_cast<unsigned long long*>(p);
+        }
+    }
     if (tc.calib && !t.mask) {
+        const size_t cnt_elems = std::max<size_t>(24u, (size_t)kInkTailVisits * (size_t)kInkTailStatW);
         cudaMalloc((void**)&t.mask, sizeof(int) * kInkTailMaskCap);
         cudaMalloc((void**)&t.acc, sizeof(double) * 24 * kInkHidden);
-        cudaMalloc((void**)&t.cnt, sizeof(unsigned long long) * 24);
+        cudaMalloc((void**)&t.cnt, sizeof(unsigned long long) * cnt_elems);
         cudaMemset(t.acc, 0, sizeof(double) * 24 * kInkHidden);
-        cudaMemset(t.cnt, 0, sizeof(unsigned long long) * 24);
+        cudaMemset(t.cnt, 0, sizeof(unsigned long long) * cnt_elems);
     }
 }
 
