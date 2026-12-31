@@ -1038,6 +1038,8 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) z_part += __shfl_xor_sync(0xffffffffu, z_part, off);
     __shared__ float s_wz[16];
+    __shared__ int32_t s_top_c[4];
+    __shared__ float s_top_v[4];
     if (lane == 0) s_wz[warp] = z_part;
     __syncthreads();
 
@@ -1047,11 +1049,42 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
         for (int c = 0; c < n_cand; ++c) {
             z_tot += __expf(s_exact[c] - best_ex) - __expf(s_cval[c] - best_ex);
         }
-        const float prob = 1.0f / fmaxf(1.0f, z_tot);
+        const float inv_z = 1.0f / fmaxf(1.0f, z_tot);
         d_out->tok = s_best_tok;
-        d_out->prob = prob;
+        d_out->prob = inv_z;
         d_out->logit = best_ex;
         d_out->row = s_best_row;
+
+        // Extract top-4 exact-rescored candidates in SMEM (zero local stack / zero extra regs)
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            s_top_c[k] = -1;
+            s_top_v[k] = -3.4e38f;
+        }
+        for (int c = 0; c < n_cand; ++c) {
+            const float val = s_exact[c];
+            if (val > s_top_v[3]) {
+                int pos = 3;
+                while (pos > 0 && val > s_top_v[pos - 1]) {
+                    s_top_v[pos] = s_top_v[pos - 1];
+                    s_top_c[pos] = s_top_c[pos - 1];
+                    --pos;
+                }
+                s_top_v[pos] = val;
+                s_top_c[pos] = c;
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int32_t tc = s_top_c[k];
+            if (tc >= 0) {
+                d_out->top_tok[k] = d_dvocab[s_crow[tc]];
+                d_out->top_prob[k] = __expf(s_top_v[k] - best_ex) * inv_z;
+            } else {
+                d_out->top_tok[k] = -1;
+                d_out->top_prob[k] = 0.0f;
+            }
+        }
     }
 }
 
