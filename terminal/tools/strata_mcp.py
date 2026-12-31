@@ -1949,20 +1949,54 @@ class Strata:
     # ---- the PC
     HW_TTL_S = 600
 
+    def _hw_cache_file(self) -> Path:
+        """The on-disk hardware answer, so a new process does not pay the first probe again. The probe is a row of
+        `nvidia-smi` calls; the first one after the GPU has gone cold (no process has used the card since the last
+        unload) blocks in the kernel driver while the firmware starts, and every launch paid it before this file
+        existed. The cards do not change between launches, so an answer younger than HW_TTL_S is served at once and
+        re-read in the background."""
+        return self.state_dir / "hardware-cache.json"
+
+    def _load_hw_cache_file(self):
+        try:
+            data = json.loads(self._hw_cache_file().read_text(encoding="utf-8"))
+            ts, hw = float(data["ts"]), data["hw"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if not isinstance(hw, dict) or time.time() - ts >= self.HW_TTL_S:
+            return None
+        return ts, hw
+
+    def _store_hw_cache_file(self, hw: dict) -> None:
+        try:
+            path = self._hw_cache_file()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({"ts": time.time(), "hw": hw}), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass                                    # the on-disk answer is a courtesy; the read still stands
+
     def hardware(self, fresh=False, stale_ok=False) -> dict:
         """The PC, read at most once per HW_TTL_S.  stale_ok (a long-lived screen, `strata launch`): an answer older than that is returned AT ONCE
         and a background thread reads the PC again for the next call, so no key press ever waits for the read (#7183: the first value-changing
         key after ten idle minutes froze the Terminal for 12 s on Windows).  The first read has nothing to return and is waited for; fresh=True
-        always reads now."""
+        always reads now. With no in-memory answer, a young on-disk one is served at once and re-read in the background, so a new
+        `strata launch` does not wait for the cold-GPU probe either."""
         cached = self._hw_cache
         if cached and not fresh and time.time() - cached[0] < self.HW_TTL_S:
             hw = dict(cached[1])
         elif cached and not fresh and stale_ok:
             self._refresh_hardware_later()
             hw = dict(cached[1])
+        elif not fresh and (on_disk := self._load_hw_cache_file()) is not None:
+            self._hw_cache = on_disk
+            self._refresh_hardware_later()
+            hw = dict(on_disk[1])
         else:
             hw = self._hardware()
             self._hw_cache = (time.time(), hw)
+            self._store_hw_cache_file(hw)
             hw = dict(hw)
         hw["disk_free_gb"] = self.disk_free(self.data_dir())
         return hw
@@ -1976,7 +2010,9 @@ class Strata:
 
         def work():
             try:
-                self._hw_cache = (time.time(), self._hardware())
+                hw = self._hardware()
+                self._hw_cache = (time.time(), hw)
+                self._store_hw_cache_file(hw)
             except Exception:                           # noqa: BLE001 - the answer from before stays
                 pass
             finally:
