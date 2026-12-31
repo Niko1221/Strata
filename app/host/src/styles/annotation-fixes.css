@@ -95,6 +95,7 @@ html[data-motion='reduced'] .tunnel-automatic .tunnel-stage__symbol .st-icon, ht
 .subagent-row__title strong { font-size: var(--st-fs-sm); }
 .subagent-row__status { font-size: 10px; }
 .subagent-row__metrics { font-size: var(--st-fs-xs); }
+.subagent-row__latest { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 @keyframes agent-feedback { 50% { opacity: .45; } }
 .composer { border-top-color: transparent; }
 .st-composer__bar, .chatsplit[data-preview='true'] .st-composer__bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
