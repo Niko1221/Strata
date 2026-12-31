@@ -2871,7 +2871,7 @@ async function api(req, res, path, method, url) {
         if (goal ? b.expectedFolder && resolve(b.expectedFolder) !== resolve(goal) : (b.expectedFolder && resolve(b.expectedFolder) !== resolve(chatRoot(b.sessionId))) || (cwd && resolve(cwd) !== resolve(chatRoot(b.sessionId)))) return error(res, 409, 'This folder changed. Review the action again.');
       } catch (e) { return error(res, 409, e.message); }
     }
-    return answer(() => agent.approve({ chatId: b.sessionId, requestId: b.requestId, callId: b.toolId, decision: b.decision, approvalKey: b.approvalKey, requestedAt: b.requestedAt, forGoals: b.forGoals === true }), byCode({ 'approval-gone': 409 }));
+    return answer(() => agent.approve({ chatId: b.sessionId, requestId: b.requestId, callId: b.toolId, decision: b.decision, approvalKey: b.approvalKey, requestedAt: b.requestedAt, forGoals: b.forGoals === true, allowInChat: b.allowInChat === true }), byCode({ 'approval-gone': 409 }));
   }
   /* The desktop shell's own choices (#3402, #3477): the port it asks for, the tray, and a desktop notification through the shell. */
   if (path === '/api/locale' && method === 'GET') return json(res, 200, systemLocale());

@@ -239,6 +239,20 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
   let lastError = null;
   let starting = null;
   const chats = new Map();         // chatId -> { turn, route, routeGeneration }
+  // G-21 (#9656): Ephemeral session-scoped "Allow edits in this chat" grants (never persisted across restarts).
+  const chatGrantsPath = join(root, 'chat-grants.json');
+  const chatEditGrants = new Map(); // harnessSessionId -> grantedAtMs
+  function syncChatGrants() {
+    try {
+      mkdirSync(root, { recursive: true });
+      writeFileSync(chatGrantsPath, JSON.stringify({ grants: Object.fromEntries(chatEditGrants) }), { mode: 0o600 });
+    } catch { /* best effort */ }
+  }
+  function revokeChatEditGrant(chatId) {
+    const sid = sessionMap[chatId]?.sessionId;
+    if (sid && chatEditGrants.delete(sid)) syncChatGrants();
+  }
+  syncChatGrants();
   const plans = new PlanStore(join(root, 'plans.json'), { log });
   /** The last known goal of each chat. The Harness answers only while it runs; the bar and Resume need it always. */
   const goals = new PlanStore(join(root, 'goals.json'), { onRead() {
@@ -3263,6 +3277,7 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
     const c = chat(chatId), has = more => ({ applied: true, settled: 0, ...more, ...(c.answered = c.pick) });
     if (c.pick?.n >= n) { while (c.modeChanging && !starts(c)) await c.modeChanging.promise; return has(); }
     const before = c.pick?.mode, pick = { mode: mode === 'chat' ? mode : modeOf(mode), n };
+    if (pick.mode === 'plan') revokeChatEditGrant(chatId);
     takePick(c, pick);
     const set = changeMode(c, () => putInForce(c, pick).catch(e => {
       // It holds all the same when a call was told so already, or while a message is on its way: that begins in it, or not at all and says why.
@@ -3319,8 +3334,8 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
     }
   }
 
-  /** Answer one pending approval. `decision`: `approve`, `deny`, or `nobody` where no person can answer (task-run.mjs). `forGoals`: the yes is also the right that the card of a goal offered. */
-  async function approve({ chatId, callId, decision, requestedAt, requestId, approvalKey, forGoals = false }) {
+  /** Answer one pending approval. `decision`: `approve`, `deny`, or `nobody` where no person can answer (task-run.mjs). `forGoals`: the yes is also the right that the card of a goal offered. `allowInChat`: allow file writes/edits in this chat's folder for the rest of this host session (#9656). */
+  async function approve({ chatId, callId, decision, requestedAt, requestId, approvalKey, forGoals = false, allowInChat = false }) {
     allowWork(chatId);
     const c = chats.get(chatId), turn = c?.turn, sessionId = sessionMap[chatId]?.sessionId, evidence = turn?.approvals.get(callId);
     if (!evidence || turn.sessionId !== sessionId || (requestId !== undefined && requestId !== turn.requestId)) throw notWaiting();
@@ -3348,6 +3363,9 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
       const { right, name, args } = evidence.tool;
       if (!turn.goalCall || !right) throw notWaiting();
       if (!changed) turn.goalCall('give', { right, name, args });   // in the row before the call is let go
+    } else if (allowInChat && decision === 'approve' && !changed && (evidence.tool.name === 'write' || evidence.tool.name === 'edit')) {
+      chatEditGrants.set(sessionId, Date.now());
+      syncChatGrants();
     } else if (decision !== 'nobody') turn.goalCall?.('here');
     turn.unanswered = 0;
     turn.approvals.delete(callId);
@@ -3821,6 +3839,8 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
   }
 
   async function close() {
+    chatEditGrants.clear();
+    try { rmSync(chatGrantsPath, { force: true }); } catch { /* best effort */ }
     try { await closeRuntime(true); } finally { ownership.close(); receipts.close(); }
   }
 
