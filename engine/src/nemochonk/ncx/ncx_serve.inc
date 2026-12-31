@@ -1430,9 +1430,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             e.img_active = has_new_img_tokens;
         }
         // Exclusive GEN owns slot zero only after all image checks succeed.
-        if (batching) {
-            batch.park_slot(0);
-            batch.discard(0);
+        if (batching && !batch.prepare_exclusive_slot0()) {
+            std::printf("ERR batch slots are active\n");
+            std::fflush(stdout);
+            continue;
         }
         const double t0 = now_s();
         bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
