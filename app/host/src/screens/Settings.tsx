@@ -26,6 +26,7 @@ import { CompactionSetting } from '../components/CompactionSetting';
 import { ContextOptimizerSetting } from '../components/ContextOptimizerSetting';
 import { RamReserveSetting } from '../components/RamReserveSetting';
 import { HelperLimitSetting } from '../components/HelperLimitSetting';
+import { TaskLimitSetting } from '../components/TaskLimitSetting';
 import { ChatDefaultsSetting } from '../components/ChatDefaultsSetting';
 import { LANGUAGES } from '../lib/i18n';
 import { setLanguage, setWhileBusy } from '../lib/store';
@@ -141,6 +142,7 @@ function SettingsView() {
         { section: 'Chat context', label: 'Spread prompt cache checkpoints', hint: 'Passes --prompt-cache-spread to local models so saved checkpoints thin out back through long conversations instead of clustering at the end. Uses the same RAM and cuts compaction re-read time on hybrid models. Applies the next time a model loads.', aliases: 'prompt cache spread compaction hybrid gyro prefill checkpoints memory', advanced: true, control: <PromptCacheSpreadSetting /> },
         { section: 'Chat context', label: 'Context Optimizer (experimental)', hint: 'Let a small local model select excerpts from older assistant messages and tool results when the coding assistant makes room. Off by default. Standard summarization takes over if the selection fails.', aliases: 'compaction context window history memory local model', advanced: true, control: <ContextOptimizerSetting /> },
         { section: 'System RAM', label: 'RAM to keep free (GiB) (experimental)', hint: 'Keep system RAM available when loading local models. Applies to all profiles the next time they load.', aliases: 'ram headroom free memory model weights cache keep reserve', control: <RamReserveSetting /> },
+        { section: 'General', label: 'Scheduled task time limit', hint: 'Default limit for one scheduled task run. Individual tasks can override this in their schedule.', aliases: 'task scheduled run limit timeout duration minutes hours no limit', control: <TaskLimitSetting /> },
         { section: 'General', label: 'Helper time limit', hint: 'Stops a helper that keeps working longer than this. Off lets helpers run as long as they need.', aliases: 'helper subagent agent time limit timeout stop long running minutes hours', advanced: true, control: <HelperLimitSetting /> },
         { section: 'Appearance', label: 'Theme', hint: 'System follows your computer by default.', aliases: 'theme light dark system automatic', control: <div className="settings-theme">
             <Seg value={prefs.theme} ariaLabel={tr("Theme")} options={[

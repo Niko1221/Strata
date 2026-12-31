@@ -323,5 +323,13 @@
   "guic137": "Testing new engine…",
   "guic138": "Installing…",
   "guic139": "Downloaded only",
-  "guic140": "Show all or downloaded models"
+  "guic140": "Show all or downloaded models",
+  "guic141": "Scheduled task time limit",
+  "guic142": "Default limit for one scheduled task run. Individual tasks can override this in their schedule.",
+  "guic143": "Run limit",
+  "guic144": "15 minutes",
+  "guic145": "4 hours",
+  "guic146": "8 hours",
+  "guic147": "Default ({0})",
+  "guic148": "How long one run may work before it stops. Change the default in Settings."
 }

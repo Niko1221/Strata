@@ -323,5 +323,13 @@
   "guic137": "Probando el nuevo motor…",
   "guic138": "Instalando…",
   "guic139": "Solo descargados",
-  "guic140": "Mostrar todos o solo los modelos descargados"
+  "guic140": "Mostrar todos o solo los modelos descargados",
+  "guic141": "Límite de tiempo de tareas programadas",
+  "guic142": "Límite predeterminado para una ejecución de tarea programada. Cada tarea puede cambiarlo en su programación.",
+  "guic143": "Límite de ejecución",
+  "guic144": "15 minutos",
+  "guic145": "4 horas",
+  "guic146": "8 horas",
+  "guic147": "Predeterminado ({0})",
+  "guic148": "Cuánto tiempo puede ejecutarse una tarea antes de detenerse. Cambia el valor predeterminado en Ajustes."
 }

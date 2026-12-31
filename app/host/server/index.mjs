@@ -15,7 +15,7 @@ import { resolvePython } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { createLocalShare } from './local-share.mjs';
 import { workspaceBases } from './model-directory-default.mjs';
-import { createTaskService, nextRun, validateTask } from './tasks.mjs';
+import { createTaskService, nextRun, normalizeDefaultTaskTimeout, TASK_DEFAULT_LIMIT_CHOICES_MS, TASK_LIMIT_MS, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { askModel, createGoalRunner } from './agent/goal-turn.mjs';
 import { sameGoal } from './agent/goal-view.mjs';
@@ -1283,10 +1283,12 @@ const runAgentTask = createAgentTaskRunner({
     return connectionId && rest.length ? { connectionId, modelId: rest.join(':') } : null;
   },
 });
+const defaultTaskTimeoutMs = () => normalizeDefaultTaskTimeout(store.get().tasksDefaultTimeoutMs);
 const tasks = createTaskService({
   read: () => store.get().tasks ?? [],
   write: records => store.update({ tasks: records }),
   notify: notice => hub.send('task', notice),
+  defaultTimeoutMs: defaultTaskTimeoutMs,
   run: async (task, signal) => {
     if (agent.status().state !== 'unavailable') { const agentResult = await runAgentTask(task, signal); if (agentResult) return agentResult; }
     let text = '', failure = null, demo = !models.REAL, modelLabel = null;
@@ -2069,6 +2071,17 @@ async function api(req, res, path, method, url) {
     return send({ apply: result.apply });
   }
   if (is('GET', '/api/tasks')) return send({ tasks: tasks.list() });
+  if (is('GET', '/api/tasks/limit')) return send({ defaultTimeoutMs: defaultTaskTimeoutMs() });
+  if (is('POST', '/api/tasks/limit')) {
+    const body = await readBody(req);
+    const raw = body?.defaultTimeoutMs;
+    const next = raw === null || raw === undefined ? TASK_LIMIT_MS : Number(raw);
+    if (!TASK_DEFAULT_LIMIT_CHOICES_MS.includes(next)) {
+      return error(res, 400, 'defaultTimeoutMs must be 0 (no limit) or one of the supported minute/hour durations.');
+    }
+    store.update({ tasksDefaultTimeoutMs: next });
+    return send({ defaultTimeoutMs: next });
+  }
   // With the time zone rules of a saved schedule.
   if (is('GET', '/api/tasks/next')) {
     return answer(() => ({ nextRunAt: nextRun(validateTask({ title: 'Preview', prompt: 'Preview', ...Object.fromEntries(['frequency', 'at', 'weekday', 'timeZone'].map(k => [k, param(k)])) })) }), 400);

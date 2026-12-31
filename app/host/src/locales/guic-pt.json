@@ -323,5 +323,13 @@
   "guic137": "Testando novo motor…",
   "guic138": "Instalando…",
   "guic139": "Somente baixados",
-  "guic140": "Mostrar todos ou somente modelos baixados"
+  "guic140": "Mostrar todos ou somente modelos baixados",
+  "guic141": "Limite de tempo das tarefas agendadas",
+  "guic142": "Limite padrão para uma execução de tarefa agendada. Tarefas individuais podem substituí-lo no agendamento.",
+  "guic143": "Limite de execução",
+  "guic144": "15 minutos",
+  "guic145": "4 horas",
+  "guic146": "8 horas",
+  "guic147": "Padrão ({0})",
+  "guic148": "Quanto tempo uma execução pode durar antes de parar. Altere o padrão em Configurações."
 }

@@ -323,5 +323,13 @@
   "guic137": "Neue Engine wird getestet…",
   "guic138": "Wird installiert…",
   "guic139": "Nur heruntergeladen",
-  "guic140": "Alle oder heruntergeladene Modelle anzeigen"
+  "guic140": "Alle oder heruntergeladene Modelle anzeigen",
+  "guic141": "Zeitlimit für geplante Aufgaben",
+  "guic142": "Standardlimit für einen Lauf einer geplanten Aufgabe. Einzelne Aufgaben können dies im Zeitplan überschreiben.",
+  "guic143": "Lauflimit",
+  "guic144": "15 Minuten",
+  "guic145": "4 Stunden",
+  "guic146": "8 Stunden",
+  "guic147": "Standard ({0})",
+  "guic148": "Wie lange ein Lauf arbeiten darf, bevor er stoppt. Standard in den Einstellungen ändern."
 }

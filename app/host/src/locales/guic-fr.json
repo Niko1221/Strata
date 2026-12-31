@@ -323,5 +323,13 @@
   "guic137": "Test du nouveau moteur…",
   "guic138": "Installation…",
   "guic139": "Téléchargés uniquement",
-  "guic140": "Afficher tous les modèles ou uniquement ceux téléchargés"
+  "guic140": "Afficher tous les modèles ou uniquement ceux téléchargés",
+  "guic141": "Limite de temps des tâches planifiées",
+  "guic142": "Limite par défaut pour une exécution planifiée. Chaque tâche peut la remplacer dans sa planification.",
+  "guic143": "Limite d’exécution",
+  "guic144": "15 minutes",
+  "guic145": "4 heures",
+  "guic146": "8 heures",
+  "guic147": "Par défaut ({0})",
+  "guic148": "Durée maximale d’une exécution avant l’arrêt. Modifiez la valeur par défaut dans les Paramètres."
 }
