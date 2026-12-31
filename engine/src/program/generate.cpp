@@ -5313,6 +5313,23 @@ int main(int argc, char** argv) {
             else if (a == "--memory-limit-mib") o.memory_limit_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
+#ifdef STRATA_Q4_LITE
+        else if (a.rfind("--conversation-spill-mib=", 0) == 0 || a.rfind("--conversation-spill-idle-s=", 0) == 0) {
+            // #12766: honor =0 / =N syntax directly on the engine CLI as well as space-separated args
+            const size_t eq = a.find('=');
+            const std::string flag = a.substr(0, eq);
+            const std::string value = a.substr(eq + 1);
+            int64_t number = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
+            const int64_t limit = (flag == "--conversation-spill-idle-s") ? INT32_MAX : INT64_MAX / (1024 * 1024);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
+                std::fprintf(stderr, "%s needs a nonnegative integer within range\n", flag.c_str());
+                return 2;
+            }
+            if (flag == "--conversation-spill-mib") o.conversation_spill_mib = number;
+            else o.conversation_spill_idle_s = number;
+        }
+#endif
         else if (a == "--conversation-spill-persist") o.conversation_spill_persist = true;
         else if (a == "--conversation-spill-dir") o.conversation_spill_dir = next("--conversation-spill-dir");
         else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
@@ -14542,6 +14559,9 @@ int main(int argc, char** argv) {
         const bool nb_solo = o.batch < 2 && (o.prefill_auto || o.prefill_chunk > 0);
 #if defined(_WIN32)
         const bool nb_batch = false;
+#elif defined(STRATA_Q4_LITE)
+        // #12767: allow auto_noborrow for explicit --prefill N in batch mode too when all experts fit in VRAM
+        const bool nb_batch = (o.prefill_auto || o.prefill_chunk > 0) && o.batch >= 2 && !is_sm121_dev;
 #else
         const bool nb_batch = o.prefill_auto && o.batch >= 2 && !is_sm121_dev;
 #endif
@@ -19412,6 +19432,33 @@ int main(int argc, char** argv) {
         }
 #endif
     }
+#ifdef STRATA_Q4_LITE
+    else if (o.mmap_experts && !o.no_prefill_borrow && srcp == &src && !multi_gpu && stages.empty() &&
+             xcache.slots() > 0 && xcache.resident() >= g.n_layers * g.n_expert &&
+             o.prefill_chunk > 0 && d_res != nullptr) {
+        // #12767: when all experts fit in VRAM under --mmap-experts (without --resident-cpu-experts),
+        // prompt chunks still borrow ~500-1000 tail slots if own prompt buffers didn't fit. Pin ONLY
+        // those borrowable tail slots in RAM (~1.5 GiB) so prompt chunks refill from RAM instead of
+        // re-reading tens of GB from GGUF on every turn.
+        int64_t chunk = o.prefill_auto
+            ? std::min<int64_t>(8192, std::max<int64_t>(256, o.prefill_auto_max))
+            : o.prefill_chunk;
+        const int64_t k = plan_lend(chunk);
+        if (k > 0 && k < xcache.slots()) {
+            const int64_t lend_from = xcache.slots() - k;
+            std::string lerr;
+            const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
+            const uint64_t headroom = std::max<uint64_t>(o.resident_headroom, 4ull << 30);
+            if (src.pin_cache_complement(xcache, lerr, o.resident_pin, {}, lend_from, headroom, 0,
+                                         rank_all.empty() ? nullptr : &rank_all, nullptr) &&
+                src.resident_bytes() > 0) {
+                std::fprintf(stderr, "strata generate: full-VRAM cache with --mmap-experts: kept %lld borrowable tail slots "
+                                     "(%.2f GiB in RAM) so prompt refills avoid GGUF re-reads (#12767)\n",
+                             (long long) k, (double) src.resident_bytes() / 1073741824.0);
+            }
+        }
+    }
+#endif
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
     if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
     // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while
@@ -22098,6 +22145,14 @@ int main(int argc, char** argv) {
         auto spill_write = [&](const strata::core::SavedConversation& img, const char* why, bool foreground = false) -> uint64_t {
 #endif
             try {
+#if defined(STRATA_Q4_LITE)
+                // #12745: refuse to persist a snapshot whose float32 running state contains NaN/Inf.
+                if (!strata::core::saved_conversation_is_finite(img)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: refusing to spill %zu tokens (%s) to SSD: "
+                                         "non-finite running state detected (#12745)\n", img.live.ids.size(), why);
+                    return 0;
+                }
+#endif
                 std::string e;
                 uint64_t serial = 0;
                 const auto t0 = Clock::now();
@@ -33333,9 +33388,19 @@ int main(int argc, char** argv) {
                         bool ram_short = false;
                         if (strata::core::conversation_session_read_limits(limits, active_ss(0), g, use_mtp ? &active_mtp().kv_state() : nullptr,
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short))
+                            spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short)) {
+#if defined(STRATA_Q4_LITE)
+                            // #12745: reject and purge any persisted SSD snapshot whose float32 state is non-finite.
+                            if (!strata::core::saved_conversation_is_finite(image)) {
+                                why = "non-finite running state in persisted spill snapshot (discarded)";
+                                spill.drop_serial(sp.serial);
+                            } else {
+                                from_ssd = true;
+                            }
+#else
                             from_ssd = true;
-                        else if (!ram_short)
+#endif
+                        } else if (!ram_short)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
                         else
                             why += "; kept on the SSD tier for a later request";

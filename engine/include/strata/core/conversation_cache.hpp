@@ -14,6 +14,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#ifdef STRATA_Q4_LITE
+#include <cstring>
+#endif
 #include <deque>
 #include <functional>
 #include <memory>
@@ -274,6 +277,41 @@ struct SavedConversation {
         return n;
     }
 };
+
+#ifdef STRATA_Q4_LITE
+// #12745: Verify that float32 running-state vectors in a checkpoint/snapshot contain only finite values
+// before persisting to or restoring from the SSD spill tier so a transient GPU fault (e.g. gfx1031)
+// cannot poison restarts until the spill directory is manually deleted.
+inline bool float_bytes_are_finite(const std::vector<uint8_t>& buf) noexcept {
+    if (buf.empty()) return true;
+    if ((buf.size() % sizeof(float)) != 0) return false;
+    const size_t n = buf.size() / sizeof(float);
+    for (size_t i = 0; i < n; ++i) {
+        float v = 0.0f;
+        std::memcpy(&v, buf.data() + i * sizeof(float), sizeof(float));
+        if (!std::isfinite(v)) return false;
+    }
+    return true;
+}
+
+inline bool conversation_checkpoint_is_finite(const ConversationCheckpoint& c) noexcept {
+    if (!float_bytes_are_finite(ckpt_gdn(c)) || !float_bytes_are_finite(ckpt_ple(c)) ||
+        !float_bytes_are_finite(ckpt_tails(c)) || !float_bytes_are_finite(ckpt_dead(c)))
+        return false;
+    for (const auto& sp : c.stage_parts)
+        if (!conversation_checkpoint_is_finite(sp)) return false;
+    return true;
+}
+
+inline bool saved_conversation_is_finite(const SavedConversation& img) noexcept {
+    if (!conversation_checkpoint_is_finite(img.live)) return false;
+    for (const auto& c : img.checkpoints)
+        if (!conversation_checkpoint_is_finite(c)) return false;
+    for (const auto& si : img.stage_images)
+        if (!saved_conversation_is_finite(si)) return false;
+    return true;
+}
+#endif
 
 /// `c` holds the state `ids` (with `images`) describes, or a continuation of it: its tokens start with `ids` and
 /// its pictures below ids.size() are exactly `images`.  What an idle batch slot holds is then parked already (or

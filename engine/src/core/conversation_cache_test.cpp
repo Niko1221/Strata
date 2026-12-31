@@ -1977,6 +1977,36 @@ int main() {
               merged[1].stage_parts[0].gdn[0] == (uint8_t) (32 ^ 0x5a),
               "tp2: merged checkpoints restore rank 1 stage_parts intact");
     }
+    {
+        // #12745: spill-persist integrity rejects NaN/Inf float32 running-state snapshots
+        auto pack_floats = [](std::initializer_list<float> xs) {
+            std::vector<uint8_t> out(xs.size() * sizeof(float));
+            size_t i = 0;
+            for (float v : xs) { std::memcpy(out.data() + i * sizeof(float), &v, sizeof(float)); ++i; }
+            return out;
+        };
+        SavedConversation clean = image({1, 2, 3, 4});
+        clean.live.gdn = pack_floats({0.0f, 1.5f, -3.25f, 42.0f});
+        clean.live.ple = pack_floats({-0.5f, 0.25f});
+        clean.live.tails = pack_floats({1.0f, -1.0f});
+        clean.live.dead = pack_floats({0.0f});
+        check(saved_conversation_is_finite(clean), "spill integrity: finite snapshot accepted");
+
+        SavedConversation bad_nan = clean;
+        bad_nan.live.gdn = pack_floats({0.0f, std::numeric_limits<float>::quiet_NaN(), 1.0f});
+        check(!saved_conversation_is_finite(bad_nan), "spill integrity: NaN in live gdn rejected");
+
+        SavedConversation bad_inf = clean;
+        bad_inf.live.ple = pack_floats({1.0f, std::numeric_limits<float>::infinity()});
+        check(!saved_conversation_is_finite(bad_inf), "spill integrity: +Inf in live ple rejected");
+
+        SavedConversation bad_ckpt = clean;
+        ConversationCheckpoint ck;
+        ck.ids = {1, 2};
+        ck.tails = pack_floats({-std::numeric_limits<float>::infinity()});
+        bad_ckpt.checkpoints.push_back(std::move(ck));
+        check(!saved_conversation_is_finite(bad_ckpt), "spill integrity: -Inf in checkpoint tails rejected");
+    }
 #endif
     gdsf_eviction_policy();
     std::printf("conversation_cache_test: %d checks passed\n", checks);
