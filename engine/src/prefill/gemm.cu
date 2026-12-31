@@ -2502,9 +2502,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         };
         // In-place Q8_0 SoA weights have split qs/d planes, not raw 34B blocks: pass w_type=-8 to skip
         // raw-block direct_dequant_to_mxfp8 and dequant via dequant_f16 (which reads SoA planes directly).
-        const int mxfp8_w_type = q8_inplace ? -8 : ggml_type;
+        const int mxfp8_w_type = (q8_inplace || mxfp8_nocache_) ? -8 : ggml_type;
+        const void* mxfp8_w_key = mxfp8_nocache_ ? nullptr : W_blocks;
         if (ms->init(workspace_, ws_bytes_, vram_reserve_bytes()) &&
-            ms->run_16(X, false, W_blocks, mxfp8_w_type, nullptr, false, Y, T, N, K, ldy, beta, (cudaStream_t) stream_,
+            ms->run_16(X, false, mxfp8_w_key, mxfp8_w_type, nullptr, false, Y, T, N, K, ldy, beta, (cudaStream_t) stream_,
                        deq_fn, &dctx, scratch_, x_epoch_)) {
             if (dctx.used_scratch && dctx.side_free)
                 (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
@@ -2599,19 +2600,20 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #ifdef STRATA_Q4_LITE
                         const int8_t* cw_i8 = nullptr;
                         const float* cw_sc = nullptr;
-                        if (strata::prefill::ampere_i8::k_group_size() <= 0 &&
+                        const void* a86_w_key = mxfp8_nocache_ ? nullptr : W_blocks;
+                        if (!mxfp8_nocache_ && strata::prefill::ampere_i8::k_group_size() <= 0 &&
                             as->lookup_wcache(W_blocks, ggml_type, N, K, cw_i8, cw_sc)) {
                             ok = as->run_i8(X, false, x_epoch_, nullptr, nullptr, false, Y, T, N, K, ldy, beta,
-                                            (cudaStream_t) stream_, W_blocks, ggml_type);
+                                            (cudaStream_t) stream_, a86_w_key, ggml_type);
                         } else if (ggml_type == 8 && !q8_inplace && (K & 31) == 0 && ((uintptr_t) W_blocks & 1u) == 0) {
                             ok = as->run_i8(X, false, x_epoch_, W_blocks, nullptr, false, Y, T, N, K, ldy, beta,
-                                            (cudaStream_t) stream_, W_blocks, ggml_type);
+                                            (cudaStream_t) stream_, a86_w_key, ggml_type);
                         } else if (N * K <= scratch_elems_) {
                             if (side_scratch_)
                                 (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
                             strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
                             ok = as->run_i8(X, false, x_epoch_, nullptr, scratch_, false, Y, T, N, K, ldy, beta,
-                                            (cudaStream_t) stream_, W_blocks, ggml_type);
+                                            (cudaStream_t) stream_, a86_w_key, ggml_type);
                             if (side_scratch_)
                                 (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
                         }
@@ -2676,7 +2678,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
         const int8_t* wi8_cached = nullptr;
         const float* wsc_cached = nullptr;
-        if (w8a8_budget_ > 0 && W_blocks != nullptr) {
+        if (!mxfp8_nocache_ && w8a8_budget_ > 0 && W_blocks != nullptr) {
             for (const W8A8Entry& e : w8a8_) {
                 if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) {
                     wi8_cached = e.wi8;
@@ -2899,9 +2901,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #else
     const bool w16_fits = !strata::core::rtx30_q4_active() || N * K <= scratch_elems_;
 #endif
-    if (w16_budget_ > 0 && !side_scratch_ && w16_fits) {
+    if (!mxfp8_nocache_ && w16_budget_ > 0 && !side_scratch_ && w16_fits) {
 #else  // not STRATA_RTX30_CUDA: the base text
-    if (w16_budget_ > 0 && !side_scratch_) {
+    if (!mxfp8_nocache_ && w16_budget_ > 0 && !side_scratch_) {
 #endif  // STRATA_RTX30_CUDA
         const int64_t bytes = N * K * 2;
 #if defined(__HIPCC__)

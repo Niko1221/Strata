@@ -1298,6 +1298,7 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
                 }
                 gather_rows16(xin_h, m.ent_tok_dev + total_entries, m.x_e_h, ne, N, m.cs);
                 gather_rows16(xin_bf, m.ent_tok_dev + total_entries, m.x_e_bf, ne, N, m.cs);
+                m.gemm.set_bf16_nocache(slot < 0);
                 m.gemm.invalidate_x_cache();
                 m.gemm.native(m.x_e_h, fmt.gu_type, blob_dev, m.gu_g, ne, FF_R, N, 0, 0.0f, 0, m.x_e_bf);
                 m.gemm.native(m.x_e_h, fmt.gu_type, blob_dev + fmt.up_off, m.gu_u, ne, FF_R, N, 0, 0.0f, 0, m.x_e_bf);
@@ -1312,6 +1313,7 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
                 m.gemm.invalidate_x_cache();
                 float* dm_out = m.Dm + (size_t) total_entries * (size_t) N;
                 m.gemm.native(m.h_e_h, fmt.d_type, blob_dev + fmt.down_off, dm_out, ne, N, FF_R, 0, 0.0f, 0, m.h_e_bf);
+                m.gemm.set_bf16_nocache(false);
                 if (tail) {
                     tp2_scale_rows_kernel<<<(unsigned) (((int64_t) ne * N + 255) / 256), 256, 0, m.cs>>>(
                         dm_out, (int64_t) ne * N, tail);

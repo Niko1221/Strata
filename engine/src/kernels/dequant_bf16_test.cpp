@@ -27,6 +27,7 @@ bool cpu_block(int type, const uint8_t* b, float* out) {
     case 6: dequantize_q5_0(b, out); return true;
     case 7: dequantize_q5_1(b, out); return true;
     case 8: dequantize_q8_0(b, out); return true;
+    case 10: dequantize_q2_K(b, out); return true;
     case 11: dequantize_q3_K(b, out); return true;
     case 12: dequantize_q4_K(b, out); return true;
     case 13: dequantize_q5_K(b, out); return true;
@@ -58,7 +59,8 @@ int main(int argc, char** argv) {
         strata::GgufFile gguf(argv[a]);
         for (const auto& t : gguf.tensors()) {
             const int type = (int) t.type;
-            if (done.count(type) || !strata::kernels::dequant_bf16_supported(type) || t.shape.size() != 2) continue;
+            if (done.count(type) || !strata::kernels::dequant_bf16_supported(type) ||
+                (t.shape.size() != 2 && t.shape.size() != 3)) continue;
             int be = 0, bb = 0;
             if (!strata::block_geometry(t.type, be, bb)) continue;
             const int64_t cols = (int64_t) t.shape[0];
@@ -68,24 +70,30 @@ int main(int argc, char** argv) {
             void* d_blocks = nullptr;
             float* d_f = nullptr;
             uint16_t* d_h = nullptr;
+            uint16_t* d_f16 = nullptr;
             cudaMalloc(&d_blocks, (size_t) (rows * row_bytes));
             cudaMalloc(&d_f, (size_t) (rows * cols) * 4);
             cudaMalloc(&d_h, (size_t) (rows * cols) * 2);
+            cudaMalloc(&d_f16, (size_t) (rows * cols) * 2);
             cudaMemcpy(d_blocks, host, (size_t) (rows * row_bytes), cudaMemcpyHostToDevice);
             strata::kernels::dequant_f32(type, d_blocks, 0, rows, cols, d_f, nullptr);
             strata::kernels::dequant_bf16(type, d_blocks, 0, rows, cols, d_h, nullptr);
+            strata::kernels::dequant_f16(type, d_blocks, 0, rows, cols, d_f16, nullptr);
             std::vector<float> gf((size_t) (rows * cols));
             std::vector<uint16_t> gh((size_t) (rows * cols));
+            std::vector<uint16_t> gf16((size_t) (rows * cols));
             cudaMemcpy(gf.data(), d_f, gf.size() * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(gh.data(), d_h, gh.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(gf16.data(), d_f16, gf16.size() * 2, cudaMemcpyDeviceToHost);
             cudaFree(d_blocks);
             cudaFree(d_f);
             cudaFree(d_h);
+            cudaFree(d_f16);
             std::vector<float> ref((size_t) (rows * cols));
             for (int64_t r = 0; r < rows; ++r)
                 for (int64_t b = 0; b < cols / be; ++b)
                     cpu_block(type, host + r * row_bytes + b * bb, ref.data() + r * cols + b * be);
-            int64_t bad_f = 0, bad_h = 0;
+            int64_t bad_f = 0, bad_h = 0, bad_f16 = 0;
             double worst = 0;
             for (size_t i = 0; i < ref.size(); ++i) {
                 const double e = std::fabs((double) gf[i] - ref[i]);
@@ -94,14 +102,17 @@ int main(int argc, char** argv) {
                 worst = (std::max)(worst, e / (std::fabs((double) ref[i]) + 1e-30));
                 const double eh = std::fabs((double) bf16_to_f32(gh[i]) - ref[i]);
                 if (eh > std::ldexp(std::fabs((double) ref[i]), -8) + 1e-30) ++bad_h;
+                const double ef16 = std::fabs((double) strata::fp16_to_fp32(gf16[i]) - ref[i]);
+                if (ef16 > std::ldexp(std::fabs((double) ref[i]), -10) + 6.11e-5) ++bad_f16;
             }
             ++checked;
             done[type] = true;
-            const bool ok = bad_f == 0 && bad_h == 0;
+            const bool ok = bad_f == 0 && bad_h == 0 && bad_f16 == 0;
             if (!ok) ++fails;
-            std::printf("type %2d  %-40s %lld x %lld: f32 %s (%lld off, worst rel %.2e), bf16 %s (%lld off)\n", type,
-                        t.name.c_str(), (long long) rows, (long long) cols, bad_f ? "FAIL" : "ok", (long long) bad_f,
-                        worst, bad_h ? "FAIL" : "ok", (long long) bad_h);
+            std::printf("type %2d  %-40s %lld x %lld: f32 %s (%lld off, worst rel %.2e), bf16 %s (%lld off), f16 %s (%lld off)\n",
+                        type, t.name.c_str(), (long long) rows, (long long) cols, bad_f ? "FAIL" : "ok",
+                        (long long) bad_f, worst, bad_h ? "FAIL" : "ok", (long long) bad_h,
+                        bad_f16 ? "FAIL" : "ok", (long long) bad_f16);
         }
     }
     std::printf("dequant_bf16_test: %d types checked, %s\n", checked, fails ? "FAILED" : "OK");

@@ -216,6 +216,31 @@ inline void dequantize_q5_K(const uint8_t* b, float* out) {
     }
 }
 
+// Q2_K: 256 elements, 84 bytes: scales[16] (low4=scale, high4=min per 16 elems), qs[64], d (half), dmin (half).
+inline void dequantize_q2_K(const uint8_t* b, float* out) {
+    const uint8_t* sc = b;
+    const uint8_t* qs = b + 16;
+    const float d = fp16_to_fp32(read_u16(b + 80));
+    const float dmin = fp16_to_fp32(read_u16(b + 82));
+    for (int n = 0; n < 2; ++n) {
+        const uint8_t* q = qs + 32 * n;
+        for (int jj = 0; jj < 4; ++jj) {
+            const int shift = 2 * jj;
+            const uint8_t sc0 = sc[8 * n + 2 * jj + 0];
+            const uint8_t sc1 = sc[8 * n + 2 * jj + 1];
+            const float d0 = d * (float)(sc0 & 15), m0 = dmin * (float)(sc0 >> 4);
+            const float d1 = d * (float)(sc1 & 15), m1 = dmin * (float)(sc1 >> 4);
+            float* o = out + 128 * n + 32 * jj;
+            for (int l = 0; l < 16; ++l) {
+                const float p0 = d0 * (float)((q[l] >> shift) & 3);
+                const float p1 = d1 * (float)((q[l + 16] >> shift) & 3);
+                o[l] = p0 - m0;
+                o[l + 16] = p1 - m1;
+            }
+        }
+    }
+}
+
 // Q3_K: 110 bytes: hmask[32], qs[64], scales[12], d (half, may be negative).
 // y = (d * (u_t - 32)) * q, q = lo if the element's hmask bit is set else lo - 4.
 inline void dequantize_q3_K(const uint8_t* b, float* out) {

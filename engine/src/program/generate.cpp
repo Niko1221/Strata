@@ -6458,7 +6458,7 @@ int main(int argc, char** argv) {
         const char* st_env = ::strata::program::RuntimeConfig::value("STRATA_TP_STAGED");
         const bool tp2_env_staged = st_env != nullptr && st_env[0] != '\0' && st_env[0] != '0';
         const bool tp2_eligible =
-            o.tp_mode != "1" && o.batch <= 1 && !peer_on(o) &&
+            o.tp_mode != "1" && o.batch <= 0 && !peer_on(o) &&
             o.expert_cache_remote[0] == 0 && o.expert_cache_remote[1] == 0 && o.expert_cache_remote[2] == 0 &&
             o.pipeline_windows <= 0 && (o.layer_split.empty() || o.layer_split == "auto")
 #ifdef STRATA_WITH_LOOP
@@ -6504,6 +6504,11 @@ int main(int argc, char** argv) {
                              n_dev_tp);
                 return 2;
             }
+        } else if (o.tp_mode == "2") {
+            std::fprintf(stderr,
+                         "strata generate: --tp 2 requested but incompatible with current options "
+                         "(requires --batch 0, no peer/remote/pipeline/explicit layer-split/loop)\n");
+            return 2;
         }
     }
     struct Tp2SummaryGuard {
@@ -11638,6 +11643,7 @@ int main(int argc, char** argv) {
     };
 #endif
     auto batch_max_t = [&]() -> int {
+        auto raw_batch_max_t = [&]() -> int {
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
         if (chats_on()) {
             // steps past 23 rows only where the wide kernels are the exact ones (from 24 on the shared expert has one that rounds differently)
@@ -11664,6 +11670,15 @@ int main(int argc, char** argv) {
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(strata::kernels::kVerifyNarrowT, pm_group_rows()) : 0;
         return std::max(plain, group_rows);
+        };
+        const int max_t = raw_batch_max_t();
+#ifdef STRATA_Q4_TP2
+        // TP=2 records one group per rank and graph-capturable AllReduce holds at most kMaxGraphRows rows.
+        const int tp2_max_t = std::min<int>((int) strata::kernels::kVerifyMaxT, strata::core::Tp2Comm::kMaxGraphRows);
+        if (tp2_active && max_t > tp2_max_t)
+            return tp2_max_t;
+#endif
+        return max_t;
     };
     // The most slots, up to n, whose windows hold at most kVerifyMaxT rows each: n itself up to that, more only as
     // pipelined groups on a layer split - the groups as resolved below (a number given, auto, or the default's one
@@ -20648,7 +20663,16 @@ int main(int argc, char** argv) {
         // E9: wide lossless suffix-copy verify (24-32 tok) falls back cleanly to 12 when >25% of experts spill off-GPU.
         if (o.lookup_max_t > 12 && !o.lookup_max_t_given && g.n_layers > 0 && g.n_expert > 0) {
             const int64_t total_exp_e9 = g.n_layers * g.n_expert;
+#ifdef STRATA_Q4_TP2
+            int64_t res_exp_e9 = 0;
+            if (tp2_active && !tp2_combined_host_res.empty()) {
+                for (const int32_t s : tp2_combined_host_res) if (s >= 0) ++res_exp_e9;
+            } else {
+                res_exp_e9 = (int64_t) xcache.slots() + (peer.valid() ? (int64_t) peer.resident() : int64_t{0});
+            }
+#else
             const int64_t res_exp_e9 = (int64_t) xcache.slots() + (peer.valid() ? (int64_t) peer.resident() : int64_t{0});
+#endif
             if (res_exp_e9 < (total_exp_e9 * 3) / 4) {
                 const int prev_lmt = o.lookup_max_t;
                 o.lookup_max_t = 12;
@@ -43189,6 +43213,8 @@ int main(int argc, char** argv) {
 #endif
         ver.bind_compiled_engine(&compiled_engine);
 #ifdef STRATA_Q4_TP2
+        const int tp2_max_t = std::min<int>((int) strata::kernels::kVerifyMaxT, strata::core::Tp2Comm::kMaxGraphRows);
+        const int cli_ver_max_t = tp2_active ? std::min(o.spec, tp2_max_t) : o.spec;
         std::unique_ptr<strata::core::Verifier> ver1_cli;
         if (tp2_active) {
             ver1_cli = std::make_unique<strata::core::Verifier>(resolved_policy);
@@ -43207,7 +43233,7 @@ int main(int argc, char** argv) {
                 ver1_cli->bind_compiled_engine(&compiled_engine);
                 ver1_cli->set_no_pcie_share(true);
                 ver1_cli->set_tp2(1, &tp2_comm, nullptr, nullptr, tp2_all_combined, nullptr);
-                if (!ver1_cli->init(wt1, g_tp, ss1, vh1, nullptr, o.spec, err)) {
+                if (!ver1_cli->init(wt1, g_tp, ss1, vh1, nullptr, cli_ver_max_t, err)) {
                     std::fprintf(stderr, "strata generate: [strata-tp2] CUDA%d verifier init: %s\n", tp2_dev1, err.c_str());
                     return 1;
                 }
@@ -43216,13 +43242,22 @@ int main(int argc, char** argv) {
             ver.set_tp2(0, &tp2_comm, ver1_cli.get(), tp2_worker.get(), tp2_all_combined,
                         tp2_combined_d_res, tp2_combined_host_res.data());
         }
-        if (!ver.init(wt, tp2_active ? g_tp : g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
+        if (!ver.init(wt, tp2_active ? g_tp : g, ss, vh, native_head.loaded() ? &native_head : nullptr, cli_ver_max_t, err)) {
 #else
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
 #endif
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+#ifdef STRATA_Q4_TP2
+        if (tp2_active && ver.max_t() < o.spec) {
+            const auto w = strata::program::batch_groups::fit_solo_windows({o.spec, o.lookup_max_t, o.mtp_max_t}, ver.max_t());
+            o.spec = w.spec;
+            o.lookup_max_t = w.lookup_max_t;
+            o.mtp_max_t = w.mtp_max_t;
+            if (!o.lookup_sizes.empty()) o.lookup_sizes += "," + std::to_string(o.spec);
+        }
+#endif
 #if defined(STRATA_Q4_LITE) && defined(STRATA_GPU_METAL)
         {
             const int hard_max_t = std::min<int>(ver.max_t(), (int) strata::kernels::kWindowMaxT);

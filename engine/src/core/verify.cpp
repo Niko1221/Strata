@@ -1533,9 +1533,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     return true;
 #endif
     // a window past kVerifyMaxT tokens runs as two token groups of at most kVerifyMaxT (record_window): the CPU experts
-    // see one group at a time (and take a wider group as jobs of at most cpu::MAXT tokens)
-    if (max_t < 2 || max_t > strata::kernels::kVerifyLongT) {
-        err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyLongT) + " tokens";
+    // see one group at a time (and take a wider group as jobs of at most cpu::MAXT tokens).
+    // TP=2 records one group per rank and graph-capturable AllReduce holds at most Tp2Comm::kMaxGraphRows rows.
+    const int max_allowed =
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        tp2_on() ? std::min<int>((int) strata::kernels::kVerifyMaxT, strata::core::Tp2Comm::kMaxGraphRows) :
+#endif
+        (int) strata::kernels::kVerifyLongT;
+    if (max_t < 2 || max_t > max_allowed) {
+        err = "verify: the window must hold 2.." + std::to_string(max_allowed) + " tokens";
         return false;
     }
     if (hits.d_res == nullptr || hits.blob <= 0 || (hits.n_slots > 0 && hits.cache_base == nullptr)) {
@@ -5804,6 +5810,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr && !fuse_rows &&
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                 !tp2_on() &&
+#endif
                                  native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             hits_in_combine = zc_here ||
                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
@@ -5946,6 +5955,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr &&
                                  !(use_skip && !peer_autonomous_) && !fuse_rows &&
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                 !tp2_on() &&
+#endif
                                  native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             hits_in_combine = zc_here ||
                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
@@ -7893,7 +7905,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             !adapt_gate_wait((int32_t) l, err)) return false;
         cur_layer_ = want - 1;
         set_plan_slot(grp);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        // TP=2 Rank 0's host_res covers BOTH GPUs, while its GPU p_dst only knows GPU 0's own hits.
+        // Host must zero kind==0 rows in h_ymiss_ so GPU 1's resident experts do not inject stale h_ymiss_ rows.
+        sink_.host_zeroes_hits = dev_pcie_run || tp2_on();
+#else
         sink_.host_zeroes_hits = dev_pcie_run;
+#endif
         sink_.want_flag = (k == 0 && do_ple && !dev_pcie_run && !layer_ar_ple) ? 0u : want;
         sink_.peer_signals_flag = false;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
@@ -8385,7 +8403,11 @@ void Verifier::set_plan_slot(int grp) {
     const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.device_hits_only = !last_batch_ && device_hits_active();
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    sink_.host_zeroes_hits = tp2_on();
+#else
     sink_.host_zeroes_hits = false;
+#endif
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this

@@ -96,6 +96,21 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, d * (float) kv_iq4nl[b[2 + j] & 0xf]);
             put(out, j + 16, d * (float) kv_iq4nl[b[2 + j] >> 4]);
         }
+    } else if constexpr (TYPE == 10) {                             // Q2_K: scales[16] qs[64] d dmin
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 84;
+        const int gi = gi_in_row % 8, n = gi / 4, jj = gi % 4;
+        const uint8_t* sc = b;
+        const uint8_t* q = b + 16 + 32 * n;
+        const float d = h2f(b + 80), dmin = h2f(b + 82);
+        const int shift = 2 * jj;
+        const uint8_t sc0 = sc[8 * n + 2 * jj + 0];
+        const uint8_t sc1 = sc[8 * n + 2 * jj + 1];
+        const float d0 = d * (float) (sc0 & 0xF), m0 = dmin * (float) (sc0 >> 4);
+        const float d1 = d * (float) (sc1 & 0xF), m1 = dmin * (float) (sc1 >> 4);
+        for (int l = 0; l < 16; ++l) {
+            put(out, l, d0 * (float) ((q[l] >> shift) & 3) - m0);
+            put(out, l + 16, d1 * (float) ((q[l + 16] >> shift) & 3) - m1);
+        }
     } else if constexpr (TYPE == 11) {                             // Q3_K: hmask[32] qs[64] scales[12] d
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 110;
         const int gi = gi_in_row % 8, n = gi / 4, jj = gi % 4;
@@ -451,6 +466,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 7: block_elems = 32; block_bytes = 24; return true;
     case 8: block_elems = 32; block_bytes = 34; return true;
     case 20: block_elems = 32; block_bytes = 18; return true;
+    case 10: block_elems = 256; block_bytes = 84; return true;
     case 11: block_elems = 256; block_bytes = 110; return true;
     case 12: block_elems = 256; block_bytes = 144; return true;
     case 13: block_elems = 256; block_bytes = 176; return true;
@@ -555,6 +571,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     case 6: STRATA_DQ(6);
     case 7: STRATA_DQ(7);
     case 8: STRATA_DQ(8);
+    case 10: STRATA_DQ(10);
     case 11: STRATA_DQ(11);
     case 12: STRATA_DQ(12);
     case 13: STRATA_DQ(13);
