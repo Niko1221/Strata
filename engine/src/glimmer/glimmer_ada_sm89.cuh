@@ -3949,13 +3949,45 @@ struct Fp8LtAdaPlanCache {
                     if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                         cublasLtMatmulPreferenceSetAttribute(
                             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
-                        cublasLtMatmulHeuristicResult_t heur{};
+                        cublasLtMatmulHeuristicResult_t heurs[16]{};
                         int returned = 0;
                         if (cublasLtMatmulAlgoGetHeuristic(
                                 lt, plan.desc, plan.lW, plan.lA, plan.lY, plan.lY,
-                                pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS &&
+                                pref, 16, heurs, &returned) == CUBLAS_STATUS_SUCCESS &&
                             returned > 0) {
-                            plan.algo = heur.algo;
+                            int best_i = 0;
+                            // Autotune top-16 heuristics on first prefill call (skip during CUDA graph capture).
+                            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                            const bool can_tune = (returned > 1) && (T >= 128) &&
+                                                  (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess) &&
+                                                  (cap_st == cudaStreamCaptureStatusNone);
+                            if (can_tune) {
+                                float best_ms = 1e30f;
+                                const float beta = 0.0f;
+                                cudaEvent_t e0 = nullptr, e1 = nullptr;
+                                if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+                                    for (int i = 0; i < returned; ++i) {
+                                        if (cublasLtMatmul(lt, plan.desc, &alpha, W_fp8, plan.lW, A_fp8, plan.lA, &beta,
+                                                           Y_f32, plan.lY, Y_f32, plan.lY, &heurs[i].algo, ws_buf, ws_bytes, s) != CUBLAS_STATUS_SUCCESS) {
+                                            continue;
+                                        }
+                                        cudaStreamSynchronize(s);
+                                        cudaEventRecord(e0, s);
+                                        for (int r = 0; r < 2; ++r) {
+                                            cublasLtMatmul(lt, plan.desc, &alpha, W_fp8, plan.lW, A_fp8, plan.lA, &beta,
+                                                           Y_f32, plan.lY, Y_f32, plan.lY, &heurs[i].algo, ws_buf, ws_bytes, s);
+                                        }
+                                        cudaEventRecord(e1, s);
+                                        cudaEventSynchronize(e1);
+                                        float ms = 1e30f;
+                                        cudaEventElapsedTime(&ms, e0, e1);
+                                        if (ms < best_ms) { best_ms = ms; best_i = i; }
+                                    }
+                                    cudaEventDestroy(e0);
+                                    cudaEventDestroy(e1);
+                                }
+                            }
+                            plan.algo = heurs[best_i].algo;
                             plan.ok = true;
                         }
                         cublasLtMatmulPreferenceDestroy(pref);
