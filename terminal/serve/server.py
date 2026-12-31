@@ -872,6 +872,9 @@ ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
 
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
 VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
+# #12844: Windows does not count the VRAM another process has just given back as free for the engine, for up to a few seconds:
+# the waits before the expert cache is asked for again (elsewhere: not at all)
+VRAM_SETTLE_S = (2.0, 3.0, 5.0) if sys.platform == "win32" else ()
 ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
 # #7060: ENGINE_READY_S (config "engine_ready_s", STRATA_ENGINE_READY_S) is how long a start may go WITHOUT A SIGN OF LIFE, not
 # how long it may take in all: a model read from a slow disk can need much longer than 15 minutes.  A sign of life is a new line in the
@@ -7585,10 +7588,33 @@ class Service:
         if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
             # the CPU reader needs no VRAM: the cache takes back what it made room for
             try:
-                self._engine_vram_call(self._engine_reserve(), device=vis_dev)
+                self._vision_give_back()
             except ValueError as e:
                 print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
             self.vision_held = False
+
+    def _vision_give_back(self, waits=None) -> dict:
+        """The image encoder is off the card (the caller holds self.fifo): the expert cache takes back what it gave, as far as the
+        reserve allows.  Windows still shows the engine too little free VRAM then, so a cache that is not whole is asked for again
+        after each of `waits`, between two requests (#12844)."""
+        waits = VRAM_SETTLE_S if waits is None else waits
+        out = self._engine_vram_call(self._engine_reserve(), device=self._vision_target_device())
+        if waits and (out.get("expert_cache_mib") or 0) < (out.get("expert_cache_full_mib") or 0):
+            t = threading.Timer(waits[0], self._vision_settle, (waits[1:],))
+            t.daemon = True
+            t.start()
+        return out
+
+    def _vision_settle(self, waits):
+        try:
+            with self.fifo:
+                if not self.loaded() or self.vision_held:    # (an encoder that is up: its end asks)
+                    return
+                out = self._vision_give_back(waits)
+            if (out.get("expert_cache_mib") or 0) >= (out.get("expert_cache_full_mib") or 0):
+                print(f"[strata] images: the expert cache is whole again ({out.get('expert_cache_mib')} MiB)", flush=True)
+        except (ValueError, EngineDied) as e:
+            print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
 
     def _vision_post_encode(self):
         """Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): immediately after image encoding completes (caller holds
@@ -7619,7 +7645,7 @@ class Service:
         back = ""
         if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
             try:
-                out = self._engine_vram_call(self._engine_reserve(), device=self._vision_target_device())
+                out = self._vision_give_back()
                 back = (f"; experts restored ({out.get('expert_cache_mib')} of "
                         f"{out.get('expert_cache_full_mib')} MiB)")
             except ValueError as e:
@@ -7653,7 +7679,7 @@ class Service:
             v.unload()
             back = ""
             if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-                out = self._engine_vram_call(self._engine_reserve(), device=self._vision_target_device())
+                out = self._vision_give_back()
                 back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
                         f"{out.get('expert_cache_full_mib')} MiB)")
             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
