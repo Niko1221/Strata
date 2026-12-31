@@ -48,7 +48,11 @@ __device__ __forceinline__ void ncx_grid_barrier(uint32_t* counter, uint32_t tot
         atomicAdd(counter, 1u);
         const volatile uint32_t* vp = counter;
         const uint32_t target = phase * total;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
         while (*vp < target) { __nanosleep(32); }
+#else
+        while (*vp < target) {}   // __nanosleep is sm_70+ (Pascal: plain spin on the volatile counter)
+#endif
         __threadfence();
     }
     __syncthreads();
