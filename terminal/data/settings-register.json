@@ -91044,7 +91044,7 @@
    "last_date": "2026-12-21",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "Volta (sm_70) and Turing (sm_75): the dense Q8_0 GEMV of 2-4 columns with its block loop unrolled (n_in a multiple of 1024), bitwise the default kernel; not taken with STRATA_TSUM=1.",
+   "note": "Unroll the dense Q8_0 GEMV for 2-4 columns on Volta, Turing and Q4 builds on sm_86. On 66-SM Ada in Q4 builds this applies only to a single matrix of 2048 to 512 or 4096 to 2048. STRATA_TSUM=1 keeps the original path.",
    "retire_after": "",
    "retired_in": ""
   },
