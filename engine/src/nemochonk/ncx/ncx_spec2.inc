@@ -677,11 +677,11 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 const double ratio = c1 / (c1 + dt);
                 S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
             }
+        } else if (c_look.src >= 0) {
+            chain = c_look.toks;
+            src = c_look.src;
+            bin = c_look.bin;
         }
-    } else if (c_look.src >= 0) {
-        chain = c_look.toks;
-        src = c_look.src;
-        bin = c_look.bin;
     }
     if (have_mtp && !mtp_cell_done) {  // keep the MTP cache in step even when no MTP draft is made this cycle (K/V only)
         if (m.anchor_ready) {
