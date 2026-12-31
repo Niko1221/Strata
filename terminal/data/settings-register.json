@@ -89841,9 +89841,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "rollback",
+   "status": "opt-in",
    "owner": "cuda-hip",
-   "note": "Default ON (=1) resets Q4 expert tier placement cleanly on conversation reset; =0 disables.",
+   "note": "1 puts the first request's expert placement back before each new conversation, so equal greedy requests repeat; 0 never does. Unset: on with STRATA_SPEC_FIXED=1 (the repeatable modes set it), else off: the copies are paid inside the prompt time, and equal greedy requests can then differ.",
    "retire_after": "",
    "retired_in": ""
   },

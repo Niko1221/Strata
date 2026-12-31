@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (1049)
+## Switches you can turn on (1050)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -881,6 +881,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q4S_R97_SDOT4` | on / off | AMD | - |
 | `STRATA_Q4_ARCH` | on / off | NVIDIA and AMD, Mac | - |
 | `STRATA_Q4_ARCH_EXACT` | on / off | NVIDIA and AMD, Intel Arc | - |
+| `STRATA_Q4_TIER_RESET` | number | NVIDIA and AMD | - |
 | `STRATA_Q6_PLANAR` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_Q8_GATHER_WIDE` | on / off | NVIDIA | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_Q8_INPLACE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [NVIDIA_V100.md](NVIDIA_V100.md), [README.md](bench-results/2026-12-29-community-rx-6800xt-qwen4-35b-a3b-balanced/README.md) |
@@ -1066,7 +1067,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_XTX_Q4` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_ZERO_COPY_COMBINE` | number | NVIDIA and AMD | - |
 
-## Switches that go back to earlier behaviour (308)
+## Switches that go back to earlier behaviour (307)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -1312,7 +1313,6 @@ version made it the default.
 | `STRATA_Q4_ELASTIC_KEEP` | on / off | AMD | v0.2.28 | - |
 | `STRATA_Q4_MOE_1PASS` | number | Intel Arc | v0.2.28 | - |
 | `STRATA_Q4_OPT` | on / off | NVIDIA and AMD | v0.2.26 | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md) |
-| `STRATA_Q4_TIER_RESET` | number | NVIDIA and AMD | - | - |
 | `STRATA_Q8X` | number | NVIDIA and AMD | - | - |
 | `STRATA_QFUSE_HC_LOCAL` | text | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_QSA_ATTN_FUSE` | number | NVIDIA | - | - |

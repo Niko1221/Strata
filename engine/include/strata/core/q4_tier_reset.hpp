@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace strata::core {
@@ -17,6 +18,15 @@ struct TierResetFill {
     int32_t layer;   ///< the snapshot's (layer, expert) that lived in that slot
     int32_t expert;
 };
+
+/// Whether a new request starts with the reset.  `reset` is STRATA_Q4_TIER_RESET: a value decides, 0 is
+/// off.  Unset or empty, the reset follows `spec_fixed` (STRATA_SPEC_FIXED), the setting of someone who asks
+/// for answers that repeat (the repeatable modes set it).  Everyone else keeps the shorter prompt time;
+/// equal greedy requests can then differ, as they did before the reset existed.
+inline bool tier_reset_wanted(const char* reset, const char* spec_fixed) {
+    if (reset != nullptr && reset[0] != '\0') return std::atoi(reset) != 0;
+    return spec_fixed != nullptr && spec_fixed[0] == '1';   // as spec/draft_policy.cpp reads it
+}
 
 /// The slots that must be refilled with the snapshot's expert: every (layer, expert) that was
 /// resident in `snap` and is now away from its snapshot slot (evicted, swapped for another expert,

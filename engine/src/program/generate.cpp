@@ -34235,15 +34235,18 @@ int main(int argc, char** argv) {
                 // q4_tier_reset: the adaptive tier's swaps (and the fetch admissions) leave the VRAM
                 // residency changed between requests, so every request after the first runs on a
                 // different expert set.  Put the residency the first request saw back before a new
-                // request starts (STRATA_Q4_TIER_RESET=0 turns it off).
+                // request starts.  The copies are paid inside the prompt time (about 500 slots per new
+                // conversation), so this runs only for someone who asks for answers that repeat:
+                // STRATA_SPEC_FIXED=1 (the repeatable modes set it) or STRATA_Q4_TIER_RESET=1.
 #ifdef STRATA_Q4_TP2
                 if (!multi_gpu && !tp2_active && xcache.slots() > 0 && !drive.d.usage.empty() &&
 #else
                 if (!multi_gpu && xcache.slots() > 0 && !drive.d.usage.empty() &&
 #endif
                     host_res.size() == (size_t) (g.n_layers * g.n_expert)) {
-                    const char* tre = ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_RESET");
-                    const bool tier_reset_on = tre == nullptr || tre[0] == '\0' || std::atoi(tre) != 0;
+                    const bool tier_reset_on = strata::core::tier_reset_wanted(
+                        ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_RESET"),
+                        ::strata::program::RuntimeConfig::value("STRATA_SPEC_FIXED"));
                     if (tier_reset_on) {
                         // Quiesce any overlapping adaptive swap copies on adapt_stream before diffing or refilling
                         // slots so the final swap batch lands in host_res and never races with reset copies.

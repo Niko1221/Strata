@@ -6,6 +6,7 @@
 //   3. lookup drafts that are always accepted are taken, and the window grows with them;
 //   4. match-length buckets learn separately (short matches failing does not stop long ones);
 //   5. the policy never proposes a window beyond its cap.
+#include "strata/core/q4_tier_reset.hpp"
 #include "strata/spec/draft_policy.hpp"
 
 #include <cmath>
@@ -1058,6 +1059,13 @@ int main() {
         check(held.table_held() && held.calibrating() && !held.fixed(), "learn (b): a table without marks is still held back (the passive path is unchanged)");
         std::error_code ec;
         fs::remove_all(dir, ec);
+    }
+    {   // STRATA_Q4_TIER_RESET: a value decides; unset, the reset follows STRATA_SPEC_FIXED
+        using strata::core::tier_reset_wanted;
+        check(!tier_reset_wanted(nullptr, nullptr) && !tier_reset_wanted("", ""), "tier reset: off when nothing is set");
+        check(tier_reset_wanted(nullptr, "1") && tier_reset_wanted("", "1"), "tier reset: on with fixed windows");
+        check(!tier_reset_wanted(nullptr, "0"), "tier reset: off when fixed windows are turned off");
+        check(tier_reset_wanted("1", nullptr) && !tier_reset_wanted("0", "1"), "tier reset: its own value wins");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
