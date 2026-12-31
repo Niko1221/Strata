@@ -1,0 +1,57 @@
+Engine plan lines (verbatim, from the engine's own log; the log is
+/root/.local/state/strata/launch/q2_0-256k-vision.engine.log on the measuring host).
+Rows labelled A/G/H/P match results.json. Blank lines separate starts.
+
+A — 2026-12-31 17:05:49, engine 0.1.94, --layer-split auto (legacy heuristic)
+strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)
+strata generate: layer split auto: CUDA0 34 SMs at 2.54 GHz -> 0.84 ms per layer, 10.88 GiB free before its session carve
+strata generate: layer split auto: CUDA1 34 SMs at 2.54 GHz -> 0.84 ms per layer, 11.73 GiB free before its session carve
+strata generate: layer split auto: CUDA0 link 6.2 GB/s -> miss cost x1.00
+strata generate: layer split auto: CUDA1 link 6.2 GB/s -> miss cost x1.00
+strata generate: layer split auto: K=23 - predicted 45.0 ms per decode window; the caches hold 10714 of 24576 profiled pairs (~97.6% of the routed mass), best of 46 placements
+strata generate: layer split: CUDA1 loads the dense weights of layers 23-47 only
+strata generate: expert cache 6289 slots, 11.29 GiB of VRAM; policy is
+strata generate: layer split: CUDA1 runs layers 23-47, expert cache 4242 slots (8.45 GiB), 4242 of its 12800 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-22
+strata generate: layer split auto: L2 probe: the split is startable on the live free figures
+strata generate: session is up (engine 0.1.94)
+strata serve: layer split: layers 0-22 (CUDA0), 23-47 (CUDA1), one hand-off per window
+
+G — engine 0.1.97, --layer-split auto (G2 experts-held default), 20:33:34
+### engine started 2026-12-31 20:33:34  (lines 403628-403873)
+strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)
+strata generate: layer split auto: CUDA0 34 SMs at 2.54 GHz -> 0.84 ms per layer, 11.04 GiB free before its session carve
+strata generate: layer split auto: CUDA1 34 SMs at 2.54 GHz -> 0.84 ms per layer, 11.68 GiB free before its session carve
+strata generate: layer split auto: CUDA0 link 6.2 GB/s -> miss cost x1.00
+strata generate: layer split auto: CUDA1 link 6.2 GB/s -> miss cost x1.00
+strata generate: layer split auto (G2 experts-held): chose K=15 (held=11144, min_spare=-26474 MiB, bottleneck=27.8 ms) over legacy K=16 (held=11109; set STRATA_SPLIT_BY_HELD=0 for legacy)
+strata generate: layer split auto: K=15 - predicted 44.8 ms per decode window; the caches hold 11144 of 24576 profiled pairs (~97.7% of the routed mass), best of 46 placements
+strata generate: layer split: CUDA1 loads the dense weights of layers 15-47 only
+strata generate: expert cache 7034 slots, 12.27 GiB of VRAM; policy is
+strata generate: layer split: CUDA1 runs layers 15-47, expert cache 3840 slots (7.59 GiB), 3840 of its 16896 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-14
+strata generate: layer split auto: L2 probe: the split is startable on the live free figures
+strata generate: session is up (engine 0.1.97)
+strata serve: layer split: layers 0-14 (CUDA0), 15-47 (CUDA1), one hand-off per window
+
+H — engine 0.1.97, --layer-split 23 (test instance, production paused), 20:57:43
+### engine started 2026-12-31 20:57:43  (lines 403874-404056)
+strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split 23)
+strata generate: layer split: CUDA0 loads the dense weights of layers 0-22 only
+strata generate: layer split: CUDA1 loads the dense weights of layers 23-47 only
+strata generate: expert cache 6405 slots, 11.34 GiB of VRAM; policy is
+strata generate: layer split: CUDA1 runs layers 23-47, expert cache 4264 slots (8.52 GiB), 4264 of its 12800 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-22
+strata generate: session is up (engine 0.1.97)
+strata serve: layer split: layers 0-22 (CUDA0), 23-47 (CUDA1), one hand-off per window
+
+P — engine 0.1.97, --layer-split 23 pinned in the production profile, 21:09:13
+### engine started 2026-12-31 21:09:13  (lines 404229-404600)
+strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split 23)
+strata generate: layer split: CUDA0 loads the dense weights of layers 0-22 only
+strata generate: layer split: CUDA1 loads the dense weights of layers 23-47 only
+strata generate: expert cache 6405 slots, 11.34 GiB of VRAM; policy is
+strata generate: layer split: CUDA1 runs layers 23-47, expert cache 4264 slots (8.52 GiB), 4264 of its 12800 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-22
+strata generate: session is up (engine 0.1.97)
+strata serve: layer split: layers 0-22 (CUDA0), 23-47 (CUDA1), one hand-off per window

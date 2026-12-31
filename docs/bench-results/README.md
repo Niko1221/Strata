@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 204 folders and 3 loose files, 2767 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 205 folders and 3 loose files, 2774 files in all.
 
 
 ## 2026-09
@@ -230,6 +230,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-28-standard-rtx-5080-32gb-ram-nano-gsq-rco-iq3_xxs-5d7fb391](2026-12-28-standard-rtx-5080-32gb-ram-nano-gsq-rco-iq3_xxs-5d7fb391/) | Strata standard benchmark: NVIDIA GeForce RTX 5080 - 32GB RAM - Mistral 5 Nano GSQ-RCO-IQ3_XXS | 7 |
 | [2026-12-29-community-rx-6800xt-qwen4-35b-a3b-balanced](2026-12-29-community-rx-6800xt-qwen4-35b-a3b-balanced/) | Community benchmark on AMD Radeon RX 6800 XT (gfx1030) | 2 |
 | [2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs](2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/) | Community benchmark on AMD Radeon RX 9070 XT | 2 |
+| [2026-12-31-community-2x-rtx-4060ti-qwen38-iq3s-split](2026-12-31-community-2x-rtx-4060ti-qwen38-iq3s-split/) | Community benchmark on 2× NVIDIA GeForce RTX 4060 Ti 16 GB (Windows 11, WSL2) | 7 |
 
 ## Loose files
 

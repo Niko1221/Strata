@@ -20,6 +20,12 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-31: 2× NVIDIA GeForce RTX 4060 Ti 16 GB, Windows 11 (WSL2), Xeon W-2145, 128 GiB RAM](bench-results/2026-12-31-community-2x-rtx-4060ti-qwen38-iq3s-split/README.md):
+  Terminal `0.1.57` (engine `0.1.97`), `Qwen3.8-Flash-Next` GSQ-RCO IQ3_S at 262,144-token context: the default G2
+  experts-held split chose K=15 (15/33 layers, 11,144 held pairs) for 103.06 tok/s decode and 1,250.7 tok/s at an 85K
+  prompt, against 123.55 tok/s and 1,575.1 tok/s with `--layer-split 23` (23/25 layers, 10,714 held) on the same
+  profile and machine minutes later; 10/10 short questions and the 85K needle in both. Custom sequential runs, not
+  `strata bench run`; a morning 0.1.94 row (K=23, 127.81 tok/s) also included.
 - [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
   Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
   `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s
