@@ -59,6 +59,14 @@ struct SamplerParams {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+// serve's token mask on the device (core/token_mask.hpp, verify.cpp STRATA_MASK_GPU): rows [0, n_rows) of `logits`
+// (n_vocab floats a row) keep every token whose bit is set in that row's mask and get `masked` everywhere else - the
+// device form of strata::core::mask_apply_row, value for value (an allowed logit is not touched).  Row t's mask is
+// words + t * n_words, bit (v & 31) of word (v >> 5); a token past n_words * 32 is not allowed.  `logits` and `words`
+// are DEVICE pointers.  False, nothing launched: a build without the kernel (HIP), a bad argument, a failed launch.
+bool mask_logits_rows(float* logits, int n_rows, int n_vocab, const uint32_t* words, int n_words, float masked,
+                      void* stream);
+
 // Host descriptors, one per non-greedy row; history and logit_bias are device pointers. Keep the descriptor array
 // alive until stream completion. Returns false without launching if the split path cannot be used.
 struct SamplerSlotRow {

@@ -135,6 +135,17 @@ inline int64_t mask_apply_row(float* row, int64_t n_vocab, const uint32_t* words
     return allowed;
 }
 
+/// Whether the mask allows at least one token of [0, n_vocab): `mask_apply_row(...) != 0` without a logit row (the
+/// device mask path checks its rows with this before it launches; verify.cpp STRATA_MASK_GPU).
+inline bool mask_allows_any(const uint32_t* words, int64_t n_words, int64_t n_vocab) {
+    const int64_t full = n_vocab >> 5;                       // words every bit of which is a token below n_vocab
+    const int64_t n = n_words < full ? n_words : full;
+    for (int64_t w = 0; w < n; ++w)
+        if (words[w] != 0u) return true;
+    const int tail = (int) (n_vocab & 31);                   // the last, partial word: only its low `tail` bits count
+    return tail != 0 && full < n_words && (words[full] & ((1u << tail) - 1u)) != 0u;
+}
+
 /// The accepted-draft count `a` of a free window, ended at the first cut id among the emitted outv[0..a): the
 /// window then emits outv[0..i] and commits window[0..i], exactly as if draft i+1 had been rejected.
 inline int mask_cut_accepted(const int32_t* outv, int a, const std::vector<int32_t>& cut) {

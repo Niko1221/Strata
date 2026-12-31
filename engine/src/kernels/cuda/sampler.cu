@@ -1368,6 +1368,37 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 #endif
 }
 
+#if !defined(__HIPCC__)
+namespace {
+// One thread per (row, token): grid (ceil(n_vocab / 256), n_rows).  A token outside its row's mask gets `masked`;
+// an allowed one is not written, so its logit keeps every bit (what mask_apply_row leaves on the host).
+__global__ void __launch_bounds__(256)
+token_mask_rows_kernel(float* __restrict__ logits, int n_vocab, const uint32_t* __restrict__ words, int n_words,
+                       float masked) {
+    const int v = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (v >= n_vocab) return;
+    const size_t t = blockIdx.y;
+    const int w = v >> 5;
+    const bool allowed = w < n_words && ((words[t * (size_t) n_words + (size_t) w] >> (v & 31)) & 1u) != 0u;
+    if (!allowed) logits[t * (size_t) n_vocab + (size_t) v] = masked;
+}
+}  // namespace
+#endif
+
+bool mask_logits_rows(float* logits, int n_rows, int n_vocab, const uint32_t* words, int n_words, float masked,
+                      void* stream) {
+#if defined(__HIPCC__)
+    (void) logits; (void) n_rows; (void) n_vocab; (void) words; (void) n_words; (void) masked; (void) stream;
+    return false;
+#else
+    if (logits == nullptr || words == nullptr || n_rows <= 0 || n_vocab <= 0 || n_words <= 0) return false;
+    token_mask_rows_kernel<<<dim3((unsigned) ((n_vocab + 255) / 256), (unsigned) n_rows), 256, 0,
+                             (cudaStream_t) stream>>>(logits, n_vocab, words, n_words, masked);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    return true;
+#endif
+}
+
 bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow* rows, int n_rows, int* out, void* stream) {
 #if defined(__HIPCC__)
     if (!strata::core::kqp_amd_sampler()) return false;
