@@ -6834,6 +6834,433 @@ static void test_split_s1_rs_parity() {
     std::printf("[PASS] test_split_s1_rs_parity (Q8_0 + FP16, T=1/2/5/8/16, empty splits + SWA wraparound)\n");
 }
 
+static void test_phase_c_nvfp4_fast_sm120(const cudaDeviceProp& prop) {
+    if (!nvfp4fast::available(prop.major, prop.minor)) {
+        std::printf("[SKIP] test_phase_c_nvfp4_fast_sm120 (requires Blackwell sm_120a/121a + CUDA 12.8+)\n");
+        return;
+    }
+    SplitMix64 rng(0x4F4FA570120ULL);
+    constexpr int K = 2048; // >= 2048 exercises both direct & Split-K paths!
+    constexpr int N = 128;
+    constexpr int Tmax = 32;
+    const float w_scale = 0.37f;
+
+    auto make_prepacked = [&](int k_dim, int n_dim, std::vector<float>& w_f32_out,
+                              DeviceBuf<uint8_t>& d_fp4, DeviceBuf<uint8_t>& d_sf, int& kb16_pad_out) {
+        auto w_raw = make_valid_quant_bytes(40, k_dim, n_dim, rng);
+        // Keep UE4M3 scales small so SwiGLU(g)*u stays finite & well-conditioned.
+        for (size_t off = 0; off < w_raw.size(); off += 36u) {
+            for (int b = 0; b < 4; ++b) {
+                const __nv_fp8_e4m3 s(rng.uniform(0.05f, 0.25f));
+                w_raw[off + static_cast<size_t>(b)] = s.__x;
+            }
+        }
+        w_f32_out = cpu_dequant_mat_all(40, w_raw, n_dim, k_dim);
+        for (float& v : w_f32_out) v *= w_scale;
+        kb16_pad_out = ((k_dim >> 4) + 3) & ~3;
+        const size_t fp4_b = nvfp4lt::detail::align256(static_cast<size_t>(n_dim) * static_cast<size_t>(k_dim >> 1));
+        const size_t sf_b = nvfp4lt::detail::align256(static_cast<size_t>((n_dim + 127) & ~127) * static_cast<size_t>(kb16_pad_out));
+        d_fp4 = DeviceBuf<uint8_t>(fp4_b);
+        d_sf = DeviceBuf<uint8_t>(sf_b);
+        DeviceBuf<uint8_t> d_raw(w_raw.size());
+        d_raw.upload(w_raw);
+        CHECK_TRUE(nvfp4lt::repack_nvfp4_tile_to_lt(d_raw.ptr, 0, n_dim, k_dim, d_fp4.ptr, d_sf.ptr, nullptr),
+                   "repack_nvfp4_tile_to_lt failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    };
+
+    auto check_cos_rel = [&](const std::vector<float>& ref, const std::vector<float>& got,
+                             double min_cos, double max_nrmse, const char* tag) {
+        CHECK_EQ(ref.size(), got.size(), std::string(tag) + " size mismatch");
+        double dot = 0.0, na = 0.0, nb = 0.0, sq = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK_TRUE(std::isfinite(got[i]), std::string(tag) + " non-finite output");
+            const double a = ref[i], b = got[i];
+            dot += a * b; na += a * a; nb += b * b; sq += (a - b) * (a - b);
+        }
+        const double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+        const double nrmse = std::sqrt(sq / (na + 1e-12));
+        CHECK_TRUE(cos_sim >= min_cos && nrmse <= max_nrmse,
+                   std::string(tag) + " cos=" + std::to_string(cos_sim) + " nrmse=" + std::to_string(nrmse));
+    };
+
+    std::vector<float> h_x(Tmax * K);
+    for (float& v : h_x) v = rng.uniform(-1.5f, 1.5f);
+    DeviceBuf<float> d_x(h_x.size());
+    d_x.upload(h_x);
+    DeviceBuf<uint8_t> d_act48(nvfp4fast::act48_bytes(Tmax, K));
+    CHECK_TRUE(nvfp4fast::quant_f32_to_act48(d_x.ptr, Tmax, K, d_act48.ptr, nullptr), "quant_f32_to_act48 failed");
+    DeviceBuf<kern::Q81BlockRaw> d_q8(Tmax * (K / 32));
+    glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, Tmax, nullptr);
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> w0_f, w1_f, w2_f, w3_f;
+    DeviceBuf<uint8_t> w0_fp4, w0_sf, w1_fp4, w1_sf, w2_fp4, w2_sf, w3_fp4, w3_sf;
+    int kb_pad = 0;
+    make_prepacked(K, N, w0_f, w0_fp4, w0_sf, kb_pad);
+    make_prepacked(K, 64, w1_f, w1_fp4, w1_sf, kb_pad);
+    make_prepacked(K, 64, w2_f, w2_fp4, w2_sf, kb_pad);
+    make_prepacked(K, N, w3_f, w3_fp4, w3_sf, kb_pad);
+
+    DeviceBuf<float> d_y0(Tmax * N), d_y1(Tmax * 64), d_y2(Tmax * 64), d_y3(Tmax * N);
+    DeviceBuf<float> d_part(8 * Tmax * N);
+
+    // 1. Single-matrix TC (direct & Split-K) across T = 4, 8, 16, 32
+    for (int T : {4, 8, 16, 32}) {
+        std::vector<float> ref(static_cast<size_t>(T) * N, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < N; ++r) {
+                double s = 0.0;
+                for (int k = 0; k < K; ++k) s += static_cast<double>(h_x[t * K + k]) * w0_f[r * K + k];
+                ref[t * N + r] = static_cast<float>(s);
+            }
+        }
+        d_y0.poison_nan();
+        CHECK_TRUE(nvfp4fast::launch_nvfp4_tc_small_t(
+                       w0_fp4.ptr, w0_sf.ptr, kb_pad, w_scale, d_act48.ptr, d_y0.ptr,
+                       nullptr, 0u, K, N, T, prop.multiProcessorCount, nullptr),
+                   "launch_nvfp4_tc_small_t direct failed T=" + std::to_string(T));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        auto got_dir = d_y0.download();
+        got_dir.resize(ref.size());
+        check_cos_rel(ref, got_dir, 0.990, 0.14, "nvfp4_tc_direct");
+
+        d_y0.poison_nan();
+        CHECK_TRUE(nvfp4fast::launch_nvfp4_tc_small_t(
+                       w0_fp4.ptr, w0_sf.ptr, kb_pad, w_scale, d_act48.ptr, d_y0.ptr,
+                       d_part.ptr, d_part.count, K, N, T, prop.multiProcessorCount, nullptr),
+                   "launch_nvfp4_tc_small_t splitk failed T=" + std::to_string(T));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        auto got_sk = d_y0.download();
+        got_sk.resize(ref.size());
+        check_cos_rel(ref, got_sk, 0.990, 0.14, "nvfp4_tc_splitk");
+        check_cos_rel(got_dir, got_sk, 0.999999, 1e-4, "nvfp4_tc_direct_vs_splitk");
+    }
+
+    // 2. Fused 4-matrix Q+K+V+Gate TC (T=4, 16) + Fused GEMV (T=1, 3)
+    for (int T : {4, 16}) {
+        d_y0.poison_nan(); d_y1.poison_nan(); d_y2.poison_nan(); d_y3.poison_nan();
+        CHECK_TRUE(nvfp4fast::launch_nvfp4_tc_multi_qkvg(
+                       w0_fp4.ptr, w0_sf.ptr, w_scale, d_y0.ptr, N,
+                       w1_fp4.ptr, w1_sf.ptr, w_scale, d_y1.ptr, 64,
+                       w2_fp4.ptr, w2_sf.ptr, w_scale, d_y2.ptr, 64,
+                       w3_fp4.ptr, w3_sf.ptr, w_scale, d_y3.ptr, N,
+                       kb_pad, d_act48.ptr, K, T, nullptr),
+                   "launch_nvfp4_tc_multi_qkvg failed T=" + std::to_string(T));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> ref3(static_cast<size_t>(T) * N, 0.0f);
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < N; ++r) {
+                double s = 0.0;
+                for (int k = 0; k < K; ++k) s += static_cast<double>(h_x[t * K + k]) * w3_f[r * K + k];
+                ref3[t * N + r] = static_cast<float>(s);
+            }
+        auto got3 = d_y3.download(); got3.resize(ref3.size());
+        check_cos_rel(ref3, got3, 0.990, 0.14, "nvfp4_tc_multi_qkvg");
+    }
+    for (int T : {1, 3}) {
+        d_y0.poison_nan(); d_y1.poison_nan(); d_y2.poison_nan(); d_y3.poison_nan();
+        CHECK_TRUE(nvfp4fast::launch_nvfp4_gemv_multi_q8_1(
+                       w0_fp4.ptr, w0_sf.ptr, w_scale, d_y0.ptr, N,
+                       w1_fp4.ptr, w1_sf.ptr, w_scale, d_y1.ptr, 64,
+                       w2_fp4.ptr, w2_sf.ptr, w_scale, d_y2.ptr, 64,
+                       w3_fp4.ptr, w3_sf.ptr, w_scale, d_y3.ptr, N,
+                       kb_pad, d_q8.ptr, K, T, nullptr),
+                   "launch_nvfp4_gemv_multi_q8_1 failed T=" + std::to_string(T));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> ref1(static_cast<size_t>(T) * 64, 0.0f);
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < 64; ++r) {
+                double s = 0.0;
+                for (int k = 0; k < K; ++k) s += static_cast<double>(h_x[t * K + k]) * w1_f[r * K + k];
+                ref1[t * 64 + r] = static_cast<float>(s);
+            }
+        auto got1 = d_y1.download(); got1.resize(ref1.size());
+        check_cos_rel(ref1, got1, 0.998, 0.05, "nvfp4_gemv_multi_q8_1");
+    }
+
+    // 3. Fused FFN Gate+Up -> SwiGLU -> ActBlk48 -> Down (T = 4, 16)
+    std::vector<float> wd_f;
+    DeviceBuf<uint8_t> wd_fp4, wd_sf;
+    int kb_pad_dn = 0;
+    make_prepacked(N, 64, wd_f, wd_fp4, wd_sf, kb_pad_dn);
+    DeviceBuf<uint8_t> d_mid48(nvfp4fast::act48_bytes(Tmax, N));
+    DeviceBuf<float> d_dn(Tmax * 64);
+    for (int T : {4, 16}) {
+        d_dn.poison_nan();
+        CHECK_TRUE(nvfp4fast::launch_nvfp4_tc_ffn_gu_act48(
+                       w0_fp4.ptr, w0_sf.ptr, w_scale, w3_fp4.ptr, w3_sf.ptr, w_scale,
+                       kb_pad, d_act48.ptr, d_mid48.ptr, K, N, T, nullptr),
+                   "launch_nvfp4_tc_ffn_gu_act48 failed");
+        CHECK_TRUE(nvfp4fast::launch_nvfp4_tc_small_t(
+                       wd_fp4.ptr, wd_sf.ptr, kb_pad_dn, w_scale, d_mid48.ptr, d_dn.ptr,
+                       nullptr, 0u, N, 64, T, prop.multiProcessorCount, nullptr),
+                   "launch_nvfp4_tc_small_t ffn_down failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> ref_dn(static_cast<size_t>(T) * 64, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            std::vector<float> mid(N);
+            for (int r = 0; r < N; ++r) {
+                double g = 0.0, u = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    g += static_cast<double>(h_x[t * K + k]) * w0_f[r * K + k];
+                    u += static_cast<double>(h_x[t * K + k]) * w3_f[r * K + k];
+                }
+                mid[r] = static_cast<float>((g / (1.0 + std::exp(-g))) * u);
+            }
+            for (int r = 0; r < 64; ++r) {
+                double s = 0.0;
+                for (int k = 0; k < N; ++k) s += static_cast<double>(mid[k]) * wd_f[r * N + k];
+                ref_dn[t * 64 + r] = static_cast<float>(s);
+            }
+        }
+        auto got_dn = d_dn.download(); got_dn.resize(ref_dn.size());
+        check_cos_rel(ref_dn, got_dn, 0.960, 0.30, "nvfp4_tc_ffn_gu_down");
+    }
+    std::printf("[PASS] test_phase_c_nvfp4_fast_sm120 (T=1..32 direct, Split-K, QKVG, FFN->ActBlk48->Down)\n");
+}
+
+static void test_phase_c_tiled_ext_and_prefill(const cudaDeviceProp& prop) {
+    if (prop.major < 7 || (prop.major == 7 && prop.minor < 5)) {
+        std::printf("[SKIP] test_phase_c_tiled_ext_and_prefill (requires SM75+)\n");
+        return;
+    }
+    SplitMix64 rng(0x71ED102026ULL);
+    constexpr int K = 512;
+    constexpr int N = 64;
+    constexpr int Tmax = 64;
+
+    std::vector<float> h_x(Tmax * K);
+    for (float& v : h_x) v = rng.uniform(-0.8f, 0.8f);
+    DeviceBuf<float> d_x(h_x.size());
+    d_x.upload(h_x);
+    DeviceBuf<kern::Q81BlockRaw> d_q8(Tmax * (K / 32));
+    glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, Tmax, nullptr);
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    const auto h_xq_f32 = cpu_dequant_q8_1_mat(d_q8.download(), Tmax, K);
+
+    DeviceBuf<float> d_y0(Tmax * N), d_y1(Tmax * N), d_y2(Tmax * N), d_part(8 * Tmax * N);
+    DeviceBuf<__half> d_f16(N * K);
+    DeviceBuf<__nv_bfloat16> d_bf16(N * K);
+    DeviceBuf<__nv_fp8_e4m3> d_fp8(N * K);
+    DeviceBuf<kern::Q81BlockRaw> d_ffn_q8(Tmax * (N / 32));
+
+    auto check_max_err = [&](const std::vector<float>& ref, const std::vector<float>& got,
+                             double tol, const std::string& tag) {
+        CHECK_EQ(ref.size(), got.size(), tag + " size mismatch");
+        double max_e = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK_TRUE(std::isfinite(got[i]), tag + " non-finite");
+            max_e = std::max(max_e, std::fabs(static_cast<double>(ref[i]) - static_cast<double>(got[i])));
+        }
+        CHECK_TRUE(max_e <= tol, tag + " max_err=" + std::to_string(max_e) + " tol=" + std::to_string(tol));
+    };
+
+    // Part 1: All 5 new zero-VRAM tiled formats (Q5_K, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS) + Q6_K fused FFN/QKVG
+    const int kExtQtypes[] = {13, 21, 18, 22, 17, 14};
+    for (int qt : kExtQtypes) {
+        const int kind = tiled_ext::any_tiled_kind_for_qtype(qt);
+        CHECK_TRUE(tiled_ext::is_any_inplace_tiled(kind), "any_tiled_kind_for_qtype invalid qt=" + std::to_string(qt));
+        auto w0_raw = make_valid_quant_bytes(qt, K, N, rng);
+        auto w1_raw = make_valid_quant_bytes(qt, K, N, rng);
+        auto w2_raw = make_valid_quant_bytes(qt, K, N, rng);
+        // Clamp superblock fp16 scale d so FP8-E4M3 (w_scale=32) & SwiGLU stay inside finite range.
+        const size_t blk_b = tiled_ext::any_tiled_chunk_bytes(kind) / 16u;
+        const size_t d_off = (qt == 14) ? 208u : 0u;
+        auto clamp_d = [&](std::vector<uint8_t>& buf) {
+            for (size_t off = 0; off < buf.size(); off += blk_b) {
+                const __half hh = __float2half(rng.uniform(0.002f, 0.015f));
+                uint16_t u16 = 0; std::memcpy(&u16, &hh, 2);
+                std::memcpy(buf.data() + off + d_off, &u16, 2);
+                if (qt == 13) {
+                    const __half hm = __float2half(rng.uniform(0.001f, 0.008f));
+                    uint16_t m16 = 0; std::memcpy(&m16, &hm, 2);
+                    std::memcpy(buf.data() + off + 2u, &m16, 2);
+                }
+            }
+        };
+        clamp_d(w0_raw); clamp_d(w1_raw); clamp_d(w2_raw);
+
+        const auto w0_f = cpu_dequant_mat_all(qt, w0_raw, N, K);
+        const auto w1_f = cpu_dequant_mat_all(qt, w1_raw, N, K);
+        const auto w2_f = cpu_dequant_mat_all(qt, w2_raw, N, K);
+        const size_t tbytes = static_cast<size_t>(N >> 4) * static_cast<size_t>(K >> 8) * tiled_ext::any_tiled_chunk_bytes(kind);
+        CHECK_EQ(tbytes, w0_raw.size(), "zero-byte invariant violated qt=" + std::to_string(qt));
+
+        DeviceBuf<uint8_t> d_r0(w0_raw.size()), d_r1(w1_raw.size()), d_r2(w2_raw.size());
+        DeviceBuf<uint8_t> d_t0(tbytes), d_t1(tbytes), d_t2(tbytes);
+        d_r0.upload(w0_raw); d_r1.upload(w1_raw); d_r2.upload(w2_raw);
+        auto do_repack = [&](const void* src, void* dst) {
+            return tiled86::is_inplace_tiled(kind)
+                ? tiled86::launch_repack_to_tiled(kind, src, dst, K, N, nullptr)
+                : tiled_ext::repack_ext_to_tiled(kind, src, dst, K, N, nullptr);
+        };
+        CHECK_TRUE(do_repack(d_r0.ptr, d_t0.ptr) && do_repack(d_r1.ptr, d_t1.ptr) && do_repack(d_r2.ptr, d_t2.ptr),
+                   "repack failed qt=" + std::to_string(qt));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        // 1a. Prefill FP16 / BF16 / FP8-E4M3 dequant parity
+        CHECK_TRUE(tiled_pf::launch_dequant_any_tiled_fp16(kind, d_t0.ptr, d_f16.ptr, 0, N, K, nullptr), "deq fp16 failed");
+        CHECK_TRUE(tiled_pf::launch_dequant_any_tiled_bf16(kind, d_t0.ptr, d_bf16.ptr, 0, N, K, nullptr), "deq bf16 failed");
+        CHECK_TRUE(tiled_pf::launch_dequant_any_tiled_fp8_e4m3(kind, d_t0.ptr, d_fp8.ptr, 0, N, K, 32.0f, nullptr), "deq fp8 failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_f16 = d_f16.download();
+        const auto h_bf16 = d_bf16.download();
+        const auto h_fp8 = d_fp8.download();
+        double max_f16 = 0.0, max_bf16 = 0.0, max_fp8 = 0.0;
+        for (size_t i = 0; i < w0_f.size(); ++i) {
+            max_f16  = std::max(max_f16,  std::fabs(static_cast<double>(__half2float(h_f16[i])) - static_cast<double>(__half2float(__float2half(w0_f[i])))));
+            max_bf16 = std::max(max_bf16, std::fabs(static_cast<double>(__bfloat162float(h_bf16[i])) - static_cast<double>(__bfloat162float(__float2bfloat16(w0_f[i])))));
+            const float exp_fp8 = static_cast<float>(__nv_fp8_e4m3(w0_f[i] * 32.0f));
+            max_fp8  = std::max(max_fp8,  std::fabs(static_cast<double>(static_cast<float>(h_fp8[i])) - static_cast<double>(exp_fp8)));
+        }
+        CHECK_TRUE(max_f16 <= 2e-3 && max_bf16 <= 5e-3 && max_fp8 <= 0.25,
+                   "tiled_pf dequant mismatch qt=" + std::to_string(qt) +
+                   " f16=" + std::to_string(max_f16) + " bf16=" + std::to_string(max_bf16) + " fp8=" + std::to_string(max_fp8));
+
+        // 1b. T=1, 3 GEMV & T=4, 16 TC parity vs exact Q8_1 x W FP64 reference
+        auto cpu_gemm_q8 = [&](const std::vector<float>& w_f, int T) {
+            std::vector<float> ref(static_cast<size_t>(T) * N, 0.0f);
+            for (int t = 0; t < T; ++t)
+                for (int r = 0; r < N; ++r) {
+                    double s = 0.0;
+                    for (int k = 0; k < K; ++k) s += static_cast<double>(h_xq_f32[t * K + k]) * w_f[r * K + k];
+                    ref[t * N + r] = static_cast<float>(s);
+                }
+            return ref;
+        };
+
+        if (tiled_ext::is_ext_inplace_tiled(kind)) {
+            for (int T : {1, 3}) {
+                d_y0.poison_nan();
+                CHECK_TRUE(tiled_ext::launch_ext_tiled_gemv(kind, d_t0.ptr, d_q8.ptr, d_y0.ptr, K, N, T, nullptr),
+                           "launch_ext_tiled_gemv failed qt=" + std::to_string(qt));
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                auto got = d_y0.download(); got.resize(static_cast<size_t>(T) * N);
+                check_max_err(cpu_gemm_q8(w0_f, T), got, 0.05, "ext_gemv_qt" + std::to_string(qt));
+            }
+            for (int T : {4, 16}) {
+                d_y0.poison_nan();
+                CHECK_TRUE(tiled_ext::launch_ext_tiled_tc(kind, d_t0.ptr, d_q8.ptr, d_y0.ptr, d_part.ptr, d_part.count,
+                                                          K, N, T, prop.multiProcessorCount, nullptr),
+                           "launch_ext_tiled_tc failed qt=" + std::to_string(qt));
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                auto got = d_y0.download(); got.resize(static_cast<size_t>(T) * N);
+                check_max_err(cpu_gemm_q8(w0_f, T), got, 0.05, "ext_tc_qt" + std::to_string(qt));
+            }
+        }
+
+        // 1c. Fused Multi QKVG TC (T=4, 16)
+        for (int T : {4, 16}) {
+            d_y0.poison_nan(); d_y1.poison_nan(); d_y2.poison_nan();
+            CHECK_TRUE(tiled_ext::launch_any_tiled_multi_tc(
+                           kind, d_t0.ptr, d_y0.ptr, N, d_t1.ptr, d_y1.ptr, N,
+                           d_t2.ptr, d_y2.ptr, N, nullptr, nullptr, 0,
+                           d_q8.ptr, K, T, nullptr),
+                       "launch_any_tiled_multi_tc failed qt=" + std::to_string(qt));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            auto g0 = d_y0.download(); g0.resize(static_cast<size_t>(T) * N);
+            auto g2 = d_y2.download(); g2.resize(static_cast<size_t>(T) * N);
+            check_max_err(cpu_gemm_q8(w0_f, T), g0, 0.05, "ext_multi_0_qt" + std::to_string(qt));
+            check_max_err(cpu_gemm_q8(w2_f, T), g2, 0.05, "ext_multi_2_qt" + std::to_string(qt));
+        }
+
+        // 1d. Fused FFN Gate+Up -> SwiGLU -> Q8_1 (T=4, 16, plus Q6_K T=1,3 GEMV!)
+        for (int T : {4, 16}) {
+            CHECK_TRUE(tiled_ext::launch_any_tiled_ffn_gu_tc(kind, d_t0.ptr, d_t1.ptr, d_q8.ptr, d_ffn_q8.ptr, K, N, T, nullptr),
+                       "launch_any_tiled_ffn_gu_tc failed qt=" + std::to_string(qt));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got_mid = cpu_dequant_q8_1_mat(d_ffn_q8.download(), T, N);
+            const auto ref_g = cpu_gemm_q8(w0_f, T);
+            const auto ref_u = cpu_gemm_q8(w1_f, T);
+            std::vector<float> ref_mid(static_cast<size_t>(T) * N);
+            double amax_ref = 1e-6;
+            for (size_t i = 0; i < ref_mid.size(); ++i) {
+                ref_mid[i] = (ref_g[i] / (1.0f + std::exp(-ref_g[i]))) * ref_u[i];
+                amax_ref = std::max(amax_ref, std::fabs(static_cast<double>(ref_mid[i])));
+            }
+            check_max_err(ref_mid, got_mid, 0.03 * amax_ref + 0.05, "ext_ffn_gu_qt" + std::to_string(qt));
+        }
+        if (kind == tiled86::kQ6K) {
+            for (int T : {1, 3}) {
+                CHECK_TRUE(tiled_ext::launch_q6k_tiled_ffn_gu_gemv(
+                               d_t0.ptr, d_t1.ptr, d_q8.ptr, d_y0.ptr, d_ffn_q8.ptr, K, N, T, true, nullptr),
+                           "launch_q6k_tiled_ffn_gu_gemv failed");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto got_mid = cpu_dequant_q8_1_mat(d_ffn_q8.download(), T, N);
+                const auto ref_g = cpu_gemm_q8(w0_f, T);
+                const auto ref_u = cpu_gemm_q8(w1_f, T);
+                std::vector<float> ref_mid(static_cast<size_t>(T) * N);
+                double amax_ref = 1e-6;
+                for (size_t i = 0; i < ref_mid.size(); ++i) {
+                    ref_mid[i] = (ref_g[i] / (1.0f + std::exp(-ref_g[i]))) * ref_u[i];
+                    amax_ref = std::max(amax_ref, std::fabs(static_cast<double>(ref_mid[i])));
+                }
+                check_max_err(ref_mid, got_mid, 0.03 * amax_ref + 0.05, "q6k_ffn_gu_gemv");
+            }
+        }
+
+        // 1e. Blackwell MXFP8 & NVFP4-LT direct tiled prefill GEMM (T=19 unaligned tail + T=64)
+        if (mxfp8::available(prop.major, prop.minor) && nvfp4lt::available(prop.major, prop.minor)) {
+            cublasLtHandle_t lt = nullptr;
+            CHECK_TRUE(cublasLtCreate(&lt) == CUBLAS_STATUS_SUCCESS, "cublasLtCreate failed");
+            mxfp8::MxFp8PlanCache mx_cache;
+            nvfp4lt::NvFp4PlanCache nv_cache;
+            DeviceBuf<uint8_t> d_lt_ws(8u << 20), d_pool(32u << 20), d_a_fp8(Tmax * K), d_a_sf(1u << 20);
+            for (int T : {19, 64}) {
+                std::vector<float> ref(static_cast<size_t>(T) * N, 0.0f);
+                for (int t = 0; t < T; ++t)
+                    for (int r = 0; r < N; ++r) {
+                        double s = 0.0;
+                        for (int k = 0; k < K; ++k) s += static_cast<double>(h_x[t * K + k]) * w0_f[r * K + k];
+                        ref[t * N + r] = static_cast<float>(s);
+                    }
+                mxfp8::quant_f32_to_mxfp8(d_x.ptr, T, K, d_a_fp8.ptr, d_a_sf.ptr, nullptr);
+                d_y0.poison_nan();
+                CHECK_TRUE(tiled_pf::run_tiled_mxfp8_gemm(
+                               mx_cache, lt, d_lt_ws.ptr, d_lt_ws.count, kind, d_t0.ptr,
+                               d_a_fp8.ptr, d_a_sf.ptr, d_y0.ptr, T, N, K,
+                               d_pool.ptr, 16u << 20, nullptr, d_pool.count),
+                           "run_tiled_mxfp8_gemm failed qt=" + std::to_string(qt));
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                auto got_mx = d_y0.download(); got_mx.resize(ref.size());
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    CHECK_TRUE(std::isfinite(got_mx[i]), "tiled mxfp8 non-finite");
+                    dot += static_cast<double>(ref[i]) * got_mx[i];
+                    na += static_cast<double>(ref[i]) * ref[i];
+                    nb += static_cast<double>(got_mx[i]) * got_mx[i];
+                }
+                CHECK_TRUE(dot / (std::sqrt(na * nb) + 1e-12) >= 0.995,
+                           "run_tiled_mxfp8_gemm cos too low qt=" + std::to_string(qt));
+
+                CHECK_TRUE(nvfp4lt::quant_f32_to_nvfp4_lt(d_x.ptr, T, K, d_a_fp8.ptr, d_a_sf.ptr, nullptr), "quant nvfp4_lt failed");
+                d_y0.poison_nan();
+                CHECK_TRUE(tiled_pf::run_tiled_nvfp4_gemm(
+                               nv_cache, lt, d_lt_ws.ptr, d_lt_ws.count, kind, d_t0.ptr,
+                               d_a_fp8.ptr, d_a_sf.ptr, d_y0.ptr, T, N, K,
+                               d_pool.ptr, 16u << 20, nullptr, nullptr, d_pool.count),
+                           "run_tiled_nvfp4_gemm failed qt=" + std::to_string(qt));
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                auto got_nv = d_y0.download(); got_nv.resize(ref.size());
+                dot = 0.0; na = 0.0; nb = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    CHECK_TRUE(std::isfinite(got_nv[i]), "tiled nvfp4 non-finite");
+                    dot += static_cast<double>(ref[i]) * got_nv[i];
+                    na += static_cast<double>(ref[i]) * ref[i];
+                    nb += static_cast<double>(got_nv[i]) * got_nv[i];
+                }
+                CHECK_TRUE(dot / (std::sqrt(na * nb) + 1e-12) >= 0.980,
+                           "run_tiled_nvfp4_gemm cos too low qt=" + std::to_string(qt));
+            }
+            mx_cache.clear();
+            nv_cache.clear();
+            cublasLtDestroy(lt);
+        }
+    }
+    std::printf("[PASS] test_phase_c_tiled_ext_and_prefill (Q5_K, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, Q6_K: GEMV/TC/Multi/FFN/FP16/BF16/FP8/MXFP8/NVFP4)\n");
+}
+
 int main(int argc, char** argv) {
     std::string filter;
     for (int i = 1; i < argc; ++i) {
@@ -6896,6 +7323,8 @@ int main(int argc, char** argv) {
         run_if("test_split_s1_rs_parity", [&]() { test_split_s1_rs_parity(); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
         run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
+        run_if("test_phase_c_nvfp4_fast_sm120", [&]() { test_phase_c_nvfp4_fast_sm120(prop); });
+        run_if("test_phase_c_tiled_ext_and_prefill", [&]() { test_phase_c_tiled_ext_and_prefill(prop); });
         run_if("test_sm120_wave2_tasks", [&]() { test_sm120_wave2_tasks(prop); });
         run_if("test_bellman_selector_parity_and_optimality", [&]() { test_bellman_selector_parity_and_optimality(); });
         run_if("test_tree_builder_invariants_and_parity", [&]() { test_tree_builder_invariants_and_parity(); });

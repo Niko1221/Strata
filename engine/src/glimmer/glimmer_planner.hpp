@@ -655,7 +655,16 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         plan.kv_resident_layers = kGlimmerGlobalLayers;
         plan.global_kv_vram_bytes = plan.global_kv_total_bytes;
         plan.cpu_ffn_groups.fill(0);
-        const uint64_t free_after_all = vram_after_fixed - (sum_ffn + plan.global_kv_total_bytes);
+        uint64_t free_after_all = vram_after_fixed - (sum_ffn + plan.global_kv_total_bytes);
+        // Headroom-aware GPU selector promotion on <=16 GB cards (#12548): when all weights + KV fit
+        // with >= selector + 256 MiB spare VRAM, keep the DFlash-2 selector on GPU to unlock Tree-16
+        // and the zero-sync CUDA Conditional Graph speculative loop.
+        if (plan.selector_on_host && plan.draft_enabled && req.selector_bytes > 0 &&
+            free_after_all >= req.selector_bytes + 256ull * kMiB) {
+            plan.selector_on_host = false;
+            fixed_vram += req.selector_bytes;
+            free_after_all -= req.selector_bytes;
+        }
         plan.enable_bitplane_head = supports_bp_head && bp_qtype_ok && (free_after_all >= 1536ull * kMiB);
     } else if (plan.parallel > 1) {
         // Multi-request paged KV batching (C2..C64): keep ALL FFN weights 100% GPU-resident whenever possible.
