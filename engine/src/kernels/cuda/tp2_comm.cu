@@ -231,6 +231,41 @@ bool tp2_gpus_matched(int dev0, int dev1, std::string& reason) {
     return true;
 }
 
+bool tp2_auto_eligible(int dev0, int dev1, std::string& reason) {
+    if (!tp2_gpus_matched(dev0, dev1, reason)) return false;
+    cudaDeviceProp p0{};
+    if (cudaGetDeviceProperties(&p0, dev0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        reason = "failed to query CUDA device properties";
+        return false;
+    }
+    if (p0.major < 7) {
+        char buf[180];
+        std::snprintf(buf, sizeof buf, "sm_%d%d (%s) lacks P2P atomics/Tensor Cores for auto TP=2 (use --tp 2 to force)",
+                      p0.major, p0.minor, p0.name);
+        reason = buf;
+        return false;
+    }
+    int p01 = 0, p10 = 0;
+    if (cudaDeviceCanAccessPeer(&p01, dev0, dev1) != cudaSuccess ||
+        cudaDeviceCanAccessPeer(&p10, dev1, dev0) != cudaSuccess ||
+        !p01 || !p10 || !p2p_topology_safe(dev0, dev1)) {
+        (void) cudaGetLastError();
+        reason = "no direct P2P link between GPUs (Pinned-host-bridge regresses vs layer-split; use --tp 2 to force)";
+        return false;
+    }
+    int atom01 = 0, atom10 = 0;
+    if (cudaDeviceGetP2PAttribute(&atom01, cudaDevP2PAttrNativeAtomicSupported, dev0, dev1) != cudaSuccess ||
+        cudaDeviceGetP2PAttribute(&atom10, cudaDevP2PAttrNativeAtomicSupported, dev1, dev0) != cudaSuccess ||
+        !atom01 || !atom10) {
+        (void) cudaGetLastError();
+        reason = "PCIe P2P without NVLink native atomics (layer-split beats 80 PCIe AllReduces/step; use --tp 2 to force)";
+        return false;
+    }
+    reason += " [NVLink P2P]";
+    return true;
+}
+
 Tp2Comm::~Tp2Comm() {
     release();
 }
@@ -687,18 +722,37 @@ __global__ void tp2_moe_combine_kernel(
     const float* __restrict__ sh_g,
     float4* __restrict__ output4,
     int64_t n4,
-    int k) {
+    int k,
+    const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ combined_res,
+    int64_t n_expert) {
     const int tk = (int) blockIdx.y;
     __shared__ uint32_t hit_mask;
-    if (threadIdx.x == 0) hit_mask = 0u;
+    __shared__ uint32_t miss_mask;
+    if (threadIdx.x == 0) {
+        hit_mask = 0u;
+        miss_mask = 0u;
+    }
     __syncthreads();
     const int nh = *count;
     for (int h = (int) threadIdx.x; h < nh; h += (int) blockDim.x) {
         const int r = dst[h];
         if (r / k == tk) atomicOr(&hit_mask, 1u << (r % k));
     }
+    if constexpr (WITH_CPU_PARTS) {
+        if ((int) threadIdx.x < k) {
+            const int j = (int) threadIdx.x;
+            bool is_global_miss = true;
+            if (ids != nullptr && combined_res != nullptr && n_expert > 0) {
+                const int32_t id = ids[(int64_t) tk * k + j];
+                is_global_miss = (id >= 0 && (int64_t) id < n_expert && combined_res[id] < 0);
+            }
+            if (is_global_miss) atomicOr(&miss_mask, 1u << j);
+        }
+    }
     __syncthreads();
     const uint32_t mask = hit_mask;
+    const uint32_t mmask = miss_mask;
     const int64_t c4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
 
@@ -716,11 +770,13 @@ __global__ void tp2_moe_combine_kernel(
             sum.z = fmaf(v.z, w, sum.z);
             sum.w = fmaf(v.w, w, sum.w);
         } else if constexpr (WITH_CPU_PARTS) {
-            const float4 v = p_tok[(int64_t) j * n4 + c4];
-            sum.x = fmaf(v.x, w, sum.x);
-            sum.y = fmaf(v.y, w, sum.y);
-            sum.z = fmaf(v.z, w, sum.z);
-            sum.w = fmaf(v.w, w, sum.w);
+            if ((mmask >> j) & 1u) {
+                const float4 v = p_tok[(int64_t) j * n4 + c4];
+                sum.x = fmaf(v.x, w, sum.x);
+                sum.y = fmaf(v.y, w, sum.y);
+                sum.z = fmaf(v.z, w, sum.z);
+                sum.w = fmaf(v.w, w, sum.w);
+            }
         }
     }
     if (shared4 != nullptr) {
@@ -752,7 +808,8 @@ void tp2_moe_combine_hits_only(const float* hits, const int32_t* dst, const int3
     tp2_moe_combine_kernel<false><<<dim3((unsigned) ((n4 + 127) / 128), (unsigned) n_tok), 128, 0,
                                     static_cast<cudaStream_t>(stream)>>>(
         nullptr, reinterpret_cast<const float4*>(hits), dst, count, weights,
-        reinterpret_cast<const float4*>(shared), sh_g, reinterpret_cast<float4*>(output), n4, (int) k);
+        reinterpret_cast<const float4*>(shared), sh_g, reinterpret_cast<float4*>(output), n4, (int) k,
+        nullptr, nullptr, 0);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
 }
@@ -760,14 +817,16 @@ void tp2_moe_combine_hits_only(const float* hits, const int32_t* dst, const int3
 void tp2_moe_combine_rank0_partial(const float* cpu_parts, const float* hits, const int32_t* dst,
                                    const int32_t* count, const float* weights, const float* shared,
                                    const float* sh_g, float* output, int64_t n_embd, int64_t k,
-                                   int n_tok, void* stream) {
+                                   int n_tok, void* stream,
+                                   const int32_t* ids, const int32_t* combined_res, int64_t n_expert) {
     if (!stream || !cpu_parts || !hits || !dst || !count || !weights || !output || n_embd <= 0 || (n_embd & 3) != 0 || k < 1 || k > 16 || n_tok < 1)
         throw std::invalid_argument("tp2_moe_combine_rank0_partial: invalid arguments");
     const int64_t n4 = n_embd >> 2;
     tp2_moe_combine_kernel<true><<<dim3((unsigned) ((n4 + 127) / 128), (unsigned) n_tok), 128, 0,
                                    static_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const float4*>(cpu_parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
-        reinterpret_cast<const float4*>(shared), sh_g, reinterpret_cast<float4*>(output), n4, (int) k);
+        reinterpret_cast<const float4*>(shared), sh_g, reinterpret_cast<float4*>(output), n4, (int) k,
+        ids, combined_res, n_expert);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
 }

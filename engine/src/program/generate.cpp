@@ -6502,8 +6502,10 @@ int main(int argc, char** argv) {
             if (cudaGetDeviceCount(&n_dev_tp) != cudaSuccess) { (void) cudaGetLastError(); n_dev_tp = 0; }
             const int cand_dev1 = (o.tp_device == primary_device) ? (primary_device == 0 ? 1 : 0) : o.tp_device;
             if (n_dev_tp >= 2 && cand_dev1 >= 0 && cand_dev1 < n_dev_tp && cand_dev1 != primary_device) {
-                const bool matched = strata::core::tp2_gpus_matched(primary_device, cand_dev1, tp2_reason);
-                if (o.tp_mode == "2" || (o.tp_mode == "auto" && matched)) {
+                const bool auto_ok = (o.tp_mode == "auto")
+                    ? strata::core::tp2_auto_eligible(primary_device, cand_dev1, tp2_reason)
+                    : strata::core::tp2_gpus_matched(primary_device, cand_dev1, tp2_reason);
+                if (o.tp_mode == "2" || (o.tp_mode == "auto" && auto_ok)) {
                     std::string tp_err;
                     if (tp2_comm.init(primary_device, cand_dev1, o.tp_staged || tp2_env_staged, tp_err)) {
                         tp2_active = true;
@@ -11669,6 +11671,13 @@ int main(int argc, char** argv) {
     };
 #endif
     auto batch_max_t = [&]() -> int {
+#ifdef STRATA_Q4_TP2
+        // #12824: TP=2 solo verify windows stay within the compiled single-group fused_gr capacity.
+        if (tp2_active && o.batch <= 0) {
+            const int tp2_cap = std::min<int>((int) strata::kernels::kVerifyMaxT, (int) strata::kernels::kFusedGrWideT);
+            if (o.spec > tp2_cap) return tp2_cap;
+        }
+#endif
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
         if (chats_on()) {
             // steps past 23 rows only where the wide kernels are the exact ones (from 24 on the shared expert has one that rounds differently)
@@ -20500,16 +20509,47 @@ int main(int argc, char** argv) {
             room_path = nullptr;
 #ifdef STRATA_Q4_TP2
             if (tp2_active) {
-                const int64_t tp2_chunk = std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk : 512, 512);
+                // #12807: lift the hardcoded 512-token TP=2 prefill cap up to the requested chunk (<= 4096),
+                // dynamically stepping down only when free VRAM on either rank cannot fit the larger workspace
+                // while keeping >= 1.25 GiB headroom for verify graph capture and drafter state.
+                const int64_t req_chunk = std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk : 2048, 4096);
+                size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
+                {
+                    const strata::core::OnDevice on0(primary_device);
+                    if (cudaMemGetInfo(&f0, &t0) != cudaSuccess) { (void) cudaGetLastError(); f0 = 0; }
+                }
+                {
+                    const strata::core::OnDevice on1(tp2_dev1);
+                    if (cudaMemGetInfo(&f1, &t1) != cudaSuccess) { (void) cudaGetLastError(); f1 = 0; }
+                }
+                const uint64_t min_free = (uint64_t) std::min(f0, f1);
+                const uint64_t keep_vram = 1280ull << 20;
+                // Tp2PrefillQ4 allocates ~300 KiB per token per rank + ~90 MiB fixed overhead.
+                constexpr uint64_t kTp2PerTokB = 320ull << 10;
+                constexpr uint64_t kTp2FixedB = 96ull << 20;
+                const int64_t cands[] = {req_chunk, 4096, 2048, 1024, 512};
+                int64_t tp2_chunk = 512;
+                bool ok_tp2_pf = false;
+                for (int64_t cand : cands) {
+                    if (cand <= 0 || cand > req_chunk) continue;
+                    const uint64_t est = kTp2FixedB + (uint64_t) cand * kTp2PerTokB;
+                    if (cand > 512 && min_free > 0 && min_free < est + keep_vram) continue;
+                    std::string e0, e1;
+                    if (tp2_pf0.init(0, primary_device, &tp2_comm, wt, g_tp, ss, prefill_src, &tp2_src_mu, &xcache,
+                                     host_res.data(), tp2_host_res1.data(), cand, main_cs, e0) &&
+                        tp2_pf1.init(1, tp2_dev1, &tp2_comm, wt1, g_tp, ss1, prefill_src, &tp2_src_mu, &xcache1,
+                                     tp2_host_res1.data(), host_res.data(), cand, tp2_cs1, e1)) {
+                        tp2_chunk = cand;
+                        ok_tp2_pf = true;
+                        break;
+                    }
+                    tp2_pf0.release();
+                    tp2_pf1.release();
+                    err = !e0.empty() ? e0 : e1;
+                    if (cand == 512) break;
+                }
+                if (!ok_tp2_pf) return 1;
                 o.prefill_chunk = tp2_chunk;
-                if (!tp2_pf0.init(0, primary_device, &tp2_comm, wt, g_tp, ss, prefill_src, &tp2_src_mu, &xcache,
-                                  host_res.data(), tp2_host_res1.data(), tp2_chunk, main_cs, err)) {
-                    return 1;
-                }
-                if (!tp2_pf1.init(1, tp2_dev1, &tp2_comm, wt1, g_tp, ss1, prefill_src, &tp2_src_mu, &xcache1,
-                                  tp2_host_res1.data(), host_res.data(), tp2_chunk, tp2_cs1, err)) {
-                    return 1;
-                }
                 std::fprintf(stderr, "[strata-tp2] serve prefill ready (chunk=%lld, rank0=CUDA%d, rank1=CUDA%d)\n",
                              (long long) tp2_chunk, primary_device, tp2_dev1);
                 return 0;
@@ -20781,9 +20821,24 @@ int main(int argc, char** argv) {
         kvg_start(kvg_top);
 #ifdef STRATA_Q4_LITE
         // E9: wide lossless suffix-copy verify (24-32 tok) falls back cleanly to 12 when >25% of experts spill off-GPU.
+#ifdef STRATA_Q4_TP2
+        if (tp2_active && o.batch <= 0) {
+            const int tp2_cap = std::min<int>((int) strata::kernels::kVerifyMaxT, (int) strata::kernels::kFusedGrWideT);
+            if (o.lookup_max_t > tp2_cap) {
+                std::fprintf(stderr, "strata generate: TP=2 verify cap: clamping --lookup-max-t %d -> %d (compiled single-group width)\n",
+                             o.lookup_max_t, tp2_cap);
+                o.lookup_max_t = tp2_cap;
+            }
+            if (o.spec > tp2_cap) o.spec = tp2_cap;
+        }
+#endif
         if (o.lookup_max_t > 12 && !o.lookup_max_t_given && g.n_layers > 0 && g.n_expert > 0) {
             const int64_t total_exp_e9 = g.n_layers * g.n_expert;
-            const int64_t res_exp_e9 = (int64_t) xcache.slots() + (peer.valid() ? (int64_t) peer.resident() : int64_t{0});
+            const int64_t res_exp_e9 = (int64_t) xcache.slots()
+#ifdef STRATA_Q4_TP2
+                                       + (tp2_active ? (int64_t) xcache1.slots() : int64_t{0})
+#endif
+                                       + (peer.valid() ? (int64_t) peer.resident() : int64_t{0});
             if (res_exp_e9 < (total_exp_e9 * 3) / 4) {
                 const int prev_lmt = o.lookup_max_t;
                 o.lookup_max_t = 12;
@@ -26127,7 +26182,11 @@ int main(int argc, char** argv) {
             // N7: structured start summary + health warnings (stderr, immediately before READY).
             {
                 strata::program::telemetry::StartSummary stsum;
+#ifdef STRATA_Q4_TP2
+                stsum.engine = std::string(tp2_active ? "native-tp2" : stages.empty() ? "native-single-gpu" : "native-layer-split") + "@" STRATA_VERSION;
+#else
                 stsum.engine = std::string(stages.empty() ? "native-single-gpu" : "native-layer-split") + "@" STRATA_VERSION;
+#endif
                 stsum.file = !o.native_dense_gguf.empty() ? std::filesystem::path(o.native_dense_gguf.front()).filename().string()
                            : !o.pack.empty() ? std::filesystem::path(o.pack).filename().string() : "unknown";
                 stsum.verify_max_t = (int) strata::kernels::kVerifyMaxT;
@@ -26192,7 +26251,11 @@ int main(int argc, char** argv) {
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
                 M.engine("version", STRATA_VERSION);
+#ifdef STRATA_Q4_TP2
+                M.engine("engine", tp2_active ? "native-tp2" : stages.empty() ? "native-single-gpu" : "native-layer-split");
+#else
                 M.engine("engine", stages.empty() ? "native-single-gpu" : "native-layer-split");
+#endif
                 M.engine("stages", std::to_string(stages.size() + 1));
                 M.engine("kv_format", o.kv);
                 M.engine("drafter", !o.mtp.empty() ? "mtp" : "none-or-lookup");
@@ -34653,7 +34716,16 @@ int main(int argc, char** argv) {
                     const bool tier_reset_on = strata::core::tier_reset_wanted(
                         ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_RESET"),
                         ::strata::program::RuntimeConfig::value("STRATA_SPEC_FIXED"));
-                    if (tier_reset_on) {
+                    if (tier_reset_on && srcp == &src && src.complement_ready()) {
+                        // #12835 / #12818: in resident-RAM complement mode (fs_swap), overwriting VRAM slots
+                        // without exchanging displaced experts back into FileExpertSource's RAM complement
+                        // orphans those experts from both VRAM and RAM, causing thousands of disk reads.
+                        static bool tier_reset_comp_warned = false;
+                        if (!tier_reset_comp_warned) {
+                            tier_reset_comp_warned = true;
+                            std::fprintf(stderr, "strata serve: q4 tier reset skipped in resident-RAM complement mode to preserve RAM-complement integrity (#12835)\n");
+                        }
+                    } else if (tier_reset_on) {
                         // Quiesce any overlapping adaptive swap copies on adapt_stream before diffing or refilling
                         // slots so the final swap batch lands in host_res and never races with reset copies.
                         adapt_quiesce();
