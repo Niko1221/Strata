@@ -18,6 +18,7 @@ struct PickArgs {
     uint j;         // the draft step
     uint use_map;   // 1: map the head's row through the draft vocabulary
     uint parts;     // argmax_part partials (120)
+    uint raw_off;   // 0: unused; >0: write unmapped draft row index di at dout[raw_off + j] (#10793)
 };
 
 // one threadgroup of 1024
@@ -60,6 +61,7 @@ kernel void mtp_pick(device const float* lg [[buffer(0)]], device const float* p
         float t = 0.0f;
         for (int k = 0; k < 32; ++k) t += part[k];
         dout[a.j] = a.use_map ? vmap[di] : di;
+        if (a.raw_off) dout[a.raw_off + a.j] = di;
         dprob[a.j] = 1.0f / t;
     }
 }
@@ -120,7 +122,8 @@ struct PickBatchArgs {
     uint nv;
     uint j;
     uint use_map;
-    uint stride;   // MAXT (dout / dprob laid out as [step][slot])
+    uint stride;     // MAXT (dout / dprob laid out as [step][slot])
+    uint raw_steps;  // 0: unused; >0: write unmapped draft row index di at dout[(raw_steps + j) * stride + r] (#10793)
 };
 
 kernel void mtp_pick_batch(device const float* lg [[buffer(0)]], device const int* pick [[buffer(1)]],
@@ -142,6 +145,7 @@ kernel void mtp_pick_batch(device const float* lg [[buffer(0)]], device const in
         float t = 0.0f;
         for (int k = 0; k < 32; ++k) t += part[k];
         dout[a.j * a.stride + r] = a.use_map ? vmap[di] : di;
+        if (a.raw_steps) dout[(a.raw_steps + a.j) * a.stride + r] = di;
         dprob[a.j * a.stride + r] = 1.0f / t;
     }
 }

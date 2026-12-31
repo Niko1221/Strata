@@ -142,7 +142,7 @@ EXE = "strata-nemochonk"
 
 
 class NemochonkParallelArgs(unittest.TestCase):
-    def test_parallel_flag_propagates_on_sycl_only(self):
+    def test_sycl_parallel_keeps_its_own_limit_and_explicit_flag(self):
         cfg = {"arch": "nemochonk", "backend": "sycl", "args": ["--model", "m.gguf", "--ctx", "8192"]}
         self.assertNotIn("--parallel", nemochonk_kind.engine_args({**cfg, "parallel": 1}, announce=False))
         self.assertNotIn("--parallel", nemochonk_kind.engine_args(cfg, announce=False))
@@ -153,7 +153,9 @@ class NemochonkParallelArgs(unittest.TestCase):
         own = nemochonk_kind.engine_args({**cfg, "parallel": 4, "args": cfg["args"] + ["--parallel", "2"]}, announce=False)
         self.assertEqual(own[own.index("--parallel") + 1], "2")
         cuda_cfg = {**cfg, "backend": "cuda", "parallel": 4}
-        self.assertNotIn("--parallel", nemochonk_kind.engine_args(cuda_cfg, announce=False))
+        # The community CUDA GGUF engine cannot honor this explicit request.
+        with self.assertRaisesRegex(ValueError, "ncx pack"):
+            nemochonk_kind.engine_args(cuda_cfg, announce=False)
 
 
 class ParallelStatus(unittest.TestCase):

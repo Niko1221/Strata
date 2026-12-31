@@ -29,6 +29,9 @@
 #include <mutex>
 
 #include "strata/core/emulate.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/scratch_lane.hpp"
+#endif
 #include "strata/prefill/nvfp4_prefill_mode.hpp"
 #include "strata/quant/types.hpp"
 
@@ -1527,15 +1530,25 @@ struct DevState {
 
 const DevState& dev_state() {
     static std::mutex mu;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    static DevState per[64];   // [device + 32 x lane]: it holds the V5B work lists, which the GPU writes (STRATA_PP_TWIN)
+    static bool done[64] = {};
+#else
     static DevState per[32];
     static bool done[32] = {};
+#endif
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         static const DevState none{};
         return none;
     }
     std::lock_guard<std::mutex> lock(mu);
-    if (!done[dev]) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    const int slot = strata::core::scratch_slot(dev);
+#else
+    const int slot = dev;
+#endif
+    if (!done[slot]) {
         DevState st;
         int major = 0, minor = 0, sms = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -1621,10 +1634,10 @@ const DevState& dev_state() {
         } else {
             (void) cudaGetLastError();
         }
-        per[dev] = st;
-        done[dev] = true;
+        per[slot] = st;
+        done[slot] = true;
     }
-    return per[dev];
+    return per[slot];
 }
 
 std::atomic<int> g_row_scale_override{-1};

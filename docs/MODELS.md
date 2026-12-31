@@ -1,15 +1,18 @@
 ﻿# Which model? Sizes, versions and what fits
 
 This page helps you choose a model and check that your computer can run it. It covers
-Qwen4-35B-A3B, Qwen3.8-Flash-Next (and its variants), Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Tencent Hy4-Flash / Hy4.1-Flash, and Inkling-2-Mini. For installing, see [INSTALL.md](INSTALL.md).
+**Qwen4-35B-A3B**, **Mistral 5 NemoChonk Nano**, **Qwen3.8-Flash-Next** (and its variants),
+**Tencent Hy4.1-Flash** (plus legacy Hy4.0), **DeepSeek-V4.1-Flash-1214**, **Meta Muse-Glimmer 1.5 30B**,
+**Ling 3.2 Air**, **Inkling-2-Mini**, and secondary catalog entries (**Qwen3.6-35B-A3B** / **Ornith-1.5-35B-A3B**).
+For installing, see [INSTALL.md](INSTALL.md).
 
 > **On this page:** [Quick start](#quick-start) · [Pick by memory](#pick-by-memory) ·
-> [Qwen4-35B-A3B](#qwen4-35b-a3b) ·
-> [Qwen3.8-Flash-Next](#qwen38-flash-next) ·
+> [Qwen4-35B-A3B](#qwen4-35b-a3b) · [Mistral 5 NemoChonk Nano](#mistral-5-nemochonk-nano) ·
+> [Qwen3.8-Flash-Next](#qwen38-flash-next) · [Tencent Hy4.1-Flash](#tencent-hy4-flash) ·
+> [DeepSeek-V4.1-Flash-1214](#deepseek-v41-flash-1214) · [Meta Muse-Glimmer 1.5 30B](#meta-muse-glimmer-15-30b) ·
+> [Ling 3.2 Air](#ling-32-air) · [Inkling-2-Mini](#inkling-2-mini) ·
 > [Qwen3.6-35B-A3B](#qwen36-35b-a3b) · [Ornith-1.5-35B-A3B](#ornith-15-35b-a3b) ·
-> [Tencent Hy4-Flash](#tencent-hy4-flash) ·
-> [Inkling-2-Mini](#inkling-2-mini) · [Adding or switching models](#adding-or-switching-models) ·
-> [History](#history--older-measurements)
+> [Adding or switching models](#adding-or-switching-models) · [History](#history--older-measurements)
 
 ## Quick start
 
@@ -58,18 +61,43 @@ If RAM is short, setup can read experts from the SSD instead ([below](#will-it-f
 ## Qwen4-35B-A3B
 
 [Qwen4-35B-A3B](QWEN4_35B.md) runs on the unified `strata` engine (`q4_lite` package shape) on NVIDIA (CUDA), AMD (HIP),
-Intel Arc (SYCL), and Apple Silicon (Metal). It reads pictures (1,024 tokens default) and drafts with its built-in MTP block or DFlash2.
+Intel Arc (SYCL), and Apple Silicon (Metal). It reads pictures with dynamic elastic GPU vision across all VRAM sizes,
+drafts with its built-in MTP block or DFlash-2, supports automatic 2-GPU Tensor Parallelism (`TP=2`) on matched NVIDIA cards,
+and enables bit-exact Blackwell (`sm_120`) `34_wide_steps` optimizations by default (`STRATA_SM120_FILL`).
+
+**Strata native `.strata` packs:** `Compact` (11.49 GB · 12 GiB card), `Balanced` (22.64 GB · 24 GiB card), `Ultra` (28.08 GB · 32 GiB card).
 
 **ISTA-DASLab GSQ-RCO K builds (recommended GGUF)**
 
 | Build | Shard 1 size | Fits whole in VRAM | Notes |
 | --- | ---: | --- | --- |
-| **GSQ-RCO-Q3_K_XXS** | 16.43 GB | 16–20 GB+ | smallest K build |
-| **GSQ-RCO-Q3_K** | 18.39 GB | 24 GB+ | ISTA recommended balance |
-| **GSQ-RCO-Q3_K_XL** | 20.11 GB | 24 GB+ | higher precision K build |
-| **GSQ-RCO-Q4_K_S** | 22.02 GB | 24–32 GB+ | ISTA closest to original |
+| **GSQ-RCO-Q3\_K\_XXS** | 14.46 GB | 15–16 GB+ | smallest K build |
+| **GSQ-RCO-Q3\_K** | 16.61 GB | 18–24 GB+ | ISTA recommended balance |
+| **GSQ-RCO-Q3\_K\_XL** | 18.77 GB | 20–24 GB+ | higher precision K build |
+| **GSQ-RCO-Q4\_K\_S** | 20.92 GB | 22–32 GB+ | ISTA closest to original |
 
-Strata also supports ISTA-DASLab's `GSQ-RCO-IQ2_S`, `Q2_K_XL`, `IQ3_XXS`, `IQ3_S`, the full Unsloth `UD-*` / `Q8_0` GGUF catalog, and the Strata `.strata` builds (`Compact`, `Balanced`, `Ultra`). Full guide: [QWEN4_35B.md](QWEN4_35B.md).
+Strata also supports ISTA-DASLab's `GSQ-RCO-IQ2_S`, `Q2_K_XL`, `IQ3_XXS`, `IQ3_S` (plus UkisAI Swift and abliterated variants),
+and Unsloth Dynamic v3.5 (`UD-IQ2_XS`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-IQ4_XS`, `UD-Q4_K_M`, `UD-Q4_K_XL`, `UD-Q5_K_XL`,
+`UD-Q6_K_XL`, and dual v3.5 + v2 `UD-Q8_K_XL`, plus the extended `UD-*`/`Q8_0` catalog). Full guide: [QWEN4_35B.md](QWEN4_35B.md).
+
+<a id="mistral-5-nemochonk-nano"></a>
+
+## Mistral 5 NemoChonk Nano
+
+[Mistral 5 NemoChonk Nano](NEMOCHONK.md) (`NemoChonk-Nano-95B-A7B`, `strata-nemochonk`, shape `nemochonk`) runs on NVIDIA
+(Windows, Linux, DGX Spark GB10), AMD (Windows, Linux, Strix Halo), Intel Arc (Windows, Linux), and Apple Silicon (macOS 26+ Metal 4).
+It supports automatic 2-GPU Tensor Parallelism (`TP=2`), single-GPU CUDA continuous text batching (`--parallel 1..4`),
+`512K → 1M` DSA long-context prefill, native Metal GPU Pixtral Vision on Apple Silicon, and per-request CUDA Output LoRA.
+
+| Provider | Builds | Notes |
+| --- | --- | --- |
+| **ISTA-DASLab · GSQ-RCO (recommended GGUF)** | `IQ2_XXS` (26.21 GiB), `IQ2_XS` (28.95 GiB), `IQ2_S` (31.71 GiB), `IQ3_XXS` (34.47 GiB), `IQ3_S` (37.22 GiB) | Unified `ncx` runtime; shares DMTP-5 & Pixtral Vision |
+| **Strata native `.strata`** | `Ultra` (47.22 GiB · MXFP4), `Compact` (35.53 GiB), plus `CHiPS-Ultra` / `CHiPS-Compact` | Starts on 8 GiB GPU with RAM or SSD overflow |
+| **Community GGUF / Safetensors** | Unsloth `UD-Q4_K_XL` (49.72 GiB native MXFP4, streams on 24 GB Macs), `Q4_K_M`, `MXFP4_MOE`, `Q8_0`, official BF16+MXFP4 | Local adoption via `--model-path` |
+
+```sh
+strata launch --family nemochonk --model GSQ-RCO-IQ3_S
+```
 
 <a id="the-versions"></a><a id="the-sizes"></a>
 
@@ -297,23 +325,50 @@ strata launch --family ornith --model Q4_K_M
 If you already have one of these files, `strata models import PATH --plan` reads an Ornith file as `--family ornith`
 (a file under another name is read as the Qwen3.6 family, which is the same architecture).
 
-## Tencent Hy4-Flash
+<a id="tencent-hy4-flash"></a>
 
-[Tencent Hy4-Flash](https://huggingface.co/tencent/Hy4-flash) runs on its dedicated Strata shape engine (`strata-hy4`) using
-[Strata's native `.strata` quantizations](https://huggingface.co/strata-engine/Hy4-Flash-Strata). It includes the built-in DFly2
-drafter, reads pictures (`Hy4-Flash-Vision.strata`, 0.93 GB), and streams its 67.6 GB Engram lookup shard (`Hy4-Flash-Engram-Q8.strata`)
-directly from the SSD.
+## Tencent Hy4.1-Flash
 
-| Build | Model file | Engram shard (SSD) | Planning memory | In plain words |
-| --- | ---: | ---: | ---: | --- |
-| **SQ-64** | 62.0 GB | 67.6 GB | 64 GB RAM + 8+ GB GPU | flagship size; also supports 4-tier SSD cold-expert streaming on smaller RAM |
-| **SQ-96** | 89.6 GB | 67.6 GB | 96 GB RAM or 128 GB unified | higher precision, closer to the full model |
-| **SQ-128** | 113.7 GB | 67.6 GB | 128 GB RAM or 128 GB unified | highest precision native build |
+[Tencent Hy4.1-Flash](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) runs on its dedicated dual-target Strata shape engine (`strata-hy4` + `strata-hy4-gguf`, shape `hy4`) across NVIDIA (CUDA), AMD (HIP), Intel Arc (SYCL), and Apple Silicon (Metal), with built-in **DFly2.1** drafting (`Q8_0`), **Vision** (`mmproj-Q8_0`, 748 MiB), and up to 1M context via `30×512` SWA ring KV.
 
-**Hy4.1-Flash direct GGUF builds:** Strata also runs Tencent Hy4.1-Flash GGUF quantizations (`IQ2_CH`, `IQ2_AH`, `Q4_K_M`, plus Xylolabs `IQ2_M`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`) with built-in DFly2.1 drafting, automatic RAM×VRAM quant recommendations, and optional `--kv-resident` streaming on tight VRAM at 128K+.
+| Provider | Builds | Engram table (SSD/RAM) |
+| --- | --- | --- |
+| **ISTA-DASLab · GSQ-RCO (recommended GGUF)** | `GSQ-RCO-IQ2_XXS` (41.36 GiB), `IQ2_S` (50.38 GiB), `Q2_K_XL` (54.88 GiB), `Q3_K_S` (63.95 GiB) | Shared BF16 (118.0 GiB) or compact `IQ4_NL` (33.19 GiB) |
+| **AngelSlim GGUF** | `IQ2_CH` (58.43 GiB), `IQ2_AH` (66.72 GiB), `Q4_K_M` (97.78 GiB) | Shared FP8 E4M3 (59.01 GiB) |
+| **Xylolabs GGUF** | `IQ2_M` (52.40 GiB), `IQ3_XXS` (60.43 GiB), `IQ3_S` (67.28 GiB), `IQ4_XS` (80.97 GiB) | Shared `IQ4_NL` (33.19 GiB) |
+| **Legacy Hy4.0 `.strata`** | Local `SQ-64` (62.0 GB), `SQ-96` (89.6 GB), `SQ-128` (113.7 GB) | `Hy4-Flash-Engram-Q8.strata` (67.6 GB) |
 
 ```sh
-strata launch --family hy4-flash --model SQ-64
+strata launch --family hy4-flash --model GSQ-RCO-IQ2_S
+```
+
+<a id="deepseek-v41-flash-1214"></a>
+
+## DeepSeek-V4.1-Flash-1214
+
+[DeepSeek-V4.1-Flash-1214](DEEPSEEK41.md) (`strata-dsv41`, shape `dsv41`) runs directly from 5-shard [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) builds (`GSQ-RCO-IQ1_S` 96.71 GiB, `IQ1_M` 112.73 GiB, `IQ2_XXS` 129.27 GiB) with 3-format Engram auto-selection (`IQ4_NL` 103.0 GiB, `Q8_0`, or official 1214 MXFP8 safetensors 189.1 GiB), **DSpark-3 MoE drafter** (7.92 GiB), and **Vision** (`mmproj-Q8_0` / `BF16`). See [DEEPSEEK41.md](DEEPSEEK41.md).
+
+<a id="meta-muse-glimmer-15-30b"></a>
+
+## Meta Muse-Glimmer 1.5 30B
+
+**Meta Muse-Glimmer 1.5 30B** (`strata-glimmer`, shape `glimmer`) runs on NVIDIA, AMD, Intel Arc, and Apple Silicon with **DFlash-2** drafting (1.53 GiB) and **Vision** (`mmproj-Q8_0`, 1.91 GiB):
+- **ISTA-DASLab · GSQ-RCO (recommended):** `IQ2_XS` (10.23 GiB), `IQ2_S` (10.99 GiB), `IQ3_XXS` (11.76 GiB), `IQ3_S` (12.52 GiB)
+- **Unsloth:** `NVFP4` (15.24 GiB), `UD-Q4_K_XL` (14.61 GiB), `UD-IQ4_XS` (14.60 GiB), `UD-Q5_K_XL` (20.28 GiB), `UD-Q6_K_XL` (24.44 GiB), `Q8_0` (27.58 GiB), `BF16` (51.90 GiB), plus extended `UD-*` catalog
+- **Meta:** `INT4-Q4_K` (14.61 GiB); **Kujirachan:** `CHiPS-Abliterated` GSQ-RCO & Unsloth variants
+
+```sh
+strata launch --family glimmer --model GSQ-RCO-IQ3_S
+```
+
+<a id="ling-32-air"></a>
+
+## Ling 3.2 Air
+
+**inclusionAI Ling-3.2-Air** (`strata-ling32`, shape `ling32`) ships as a single **Strata `SQ-96`** pack (80.88 GiB, for 96 GiB+ RAM or 128 GiB unified memory, spilling cold experts to SSD when needed) with optional **MTP drafter** (0.92 GiB) and **Vision** (0.81 GiB).
+
+```sh
+strata launch --family ling-3.2-air --model SQ-96
 ```
 
 ## Inkling-2-Mini

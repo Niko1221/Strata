@@ -156,10 +156,14 @@ int main() {
         CHECK(d_num.note == "cap 32.0 GiB (STRATA_ARENA_PIN_GIB=32)");
     }
 
-    // #11321: Windows tight-RAM (<= 36 GiB, e.g. 16-32 GB RTX 2060 6 GB) sliced fallback WDDM cap
+    // #11321: Windows tight-RAM (<= 36 GiB, e.g. 16-32 GB PCs) sliced fallback WDDM cap
     {
         CHECK(sliced_fallback_needs_wddm_cap(true, false, -1, 16 * GiB, 14 * GiB));
         CHECK(sliced_fallback_needs_wddm_cap(true, false, -1, 32 * GiB, 20 * GiB));
+#if defined(STRATA_Q4_LITE)
+        CHECK(sliced_fallback_needs_wddm_cap(true, false, -1, 32 * GiB, 11 * GiB));  // <= RAM/2 still needs WDDM cap once whole-arena pin failed (e.g. Qwen4 IQ3_XXS + auto KV-spill)
+        CHECK(!sliced_fallback_needs_wddm_cap(true, false, -1, 32 * GiB, 0));        // empty arena
+#endif
         CHECK(!sliced_fallback_needs_wddm_cap(true, false, -1, 64 * GiB, 30 * GiB));  // 64 GB PCs stay unchanged
         CHECK(!sliced_fallback_needs_wddm_cap(true, false, 0, 16 * GiB, 14 * GiB));   // explicit STRATA_ARENA_PIN_GIB=0
         CHECK(!sliced_fallback_needs_wddm_cap(true, true, -1, 16 * GiB, 14 * GiB));   // already capped
