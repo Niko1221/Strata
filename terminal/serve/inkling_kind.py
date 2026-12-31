@@ -84,7 +84,7 @@ def parse_info(text: str) -> dict:
     return {}
 
 
-def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float = 30.0) -> dict | None:
+def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float = 120.0) -> dict | None:
     import subprocess
     model = next((args[i + 1] for i, a in enumerate(args) if a in ("--native", "--model") and i + 1 < len(args)), None)
     if not exe or not model or not Path(str(exe)).is_file():
@@ -115,8 +115,12 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
         info = parse_info(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         info = None
-    _PROBES[key] = info or None
-    return _PROBES[key]
+    # A slow or transiently unavailable model file is not evidence that the engine
+    # lacks vision or drafting support. Keep successful capability probes only.
+    if info:
+        _PROBES[key] = info
+        return info
+    return None
 
 
 def drafter_args(cfg: dict, info: dict | None = None) -> list[str]:
