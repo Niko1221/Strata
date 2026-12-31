@@ -72,21 +72,22 @@ struct NcxCkpt {
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
 
-static void ncx_ckpt_save(Engine& e, NcxCkpt& c, bool mtp_has_prev = true) {
+static void ncx_ckpt_save(Engine& e, NcxCkpt& c, int slot = 0, bool mtp_has_prev = true) {
     c.blob.resize(ncx_ckpt_layer_bytes() * 32);
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
+        const auto state = l.gdp.state(slot);
         if (off + ncx_ckpt_layer_bytes() > c.blob.size()) c.blob.resize(off + ncx_ckpt_layer_bytes());
         uint8_t* b = c.blob.data() + off;
-        CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b, state.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + (size_t)DQ * 6, state.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, state.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, state.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
         off += ncx_ckpt_layer_bytes();
     }
     c.blob.resize(off);
-    c.mtp_ok = mtp_has_prev && e.mtp.loaded && e.mtp.mpos == e.pos - 1 && e.mtp.mpos >= 0;
+    c.mtp_ok = e.batch_slots <= 1 && mtp_has_prev && e.mtp.loaded && e.mtp.mpos == e.pos - 1 && e.mtp.mpos >= 0;
     if (c.mtp_ok) {
         c.hprev.resize((size_t)H);
         CK(cudaMemcpyAsync(c.hprev.data(), e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
@@ -94,18 +95,25 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c, bool mtp_has_prev = true) {
     CK(cudaStreamSynchronize(e.st));
 }
 
-static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c, int keep_tokens = -1) {
+static size_t ncx_expected_ckpt_bytes(const Engine& e) {
+    size_t bytes = 0;
+    for (const auto& l : e.L) if (l.mixer == 1) bytes += ncx_ckpt_layer_bytes();
+    return bytes;
+}
+
+static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c, bool allow_mtp = true, int slot = 0, int keep_tokens = -1) {
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
+        const auto state = l.gdp.state(slot);
         const uint8_t* b = c.blob.data() + off;
-        CK(cudaMemcpyAsync(l.gdp.q_conv, b, (size_t)DQ * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.gdp.k_conv, b + (size_t)DQ * 6, (size_t)DK * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.gdp.v_conv, b + (size_t)(DQ + DK) * 6, (size_t)DV * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.gdp.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(state.q_conv, b, (size_t)DQ * 6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(state.k_conv, b + (size_t)DQ * 6, (size_t)DK * 6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(state.v_conv, b + (size_t)(DQ + DK) * 6, (size_t)DV * 6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(state.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
         off += ncx_ckpt_layer_bytes();
     }
-    if (e.mtp.loaded && c.mtp_ok && c.hprev.size() == (size_t)H) {
+    if (allow_mtp && e.mtp.loaded && c.mtp_ok && c.hprev.size() == (size_t)H) {
         CK(cudaMemcpyAsync(e.mtp.h_prev, c.hprev.data(), (size_t)H * 2, cudaMemcpyHostToDevice, e.st));
         e.mtp.mpos = (int)c.toks.size() - 1;
         e.mtp.mpos_lo = std::min(e.mtp.mpos, std::max(e.mtp.mpos_lo, e.mtp.ring_max_written - e.mtp.W_mtp));
@@ -122,8 +130,8 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c, int keep_tokens = -1) 
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
     // Preserve KV needed by the incoming prompt when requested; otherwise release
-    // physical pages left mapped beyond the restored checkpoint position.
-    if (e.kv_elastic && !e.pp_on) e.trim_kv_for(std::max(e.pos, keep_tokens));
+    // physical pages left mapped beyond the restored checkpoint position (#12650).
+    if (e.batch_slots <= 1 && slot == 0 && e.kv_elastic && !e.pp_on) e.trim_kv_for(std::max(e.pos, keep_tokens));
 }
 
 static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
@@ -177,10 +185,119 @@ struct NcxRawBuf {
     bool empty() const noexcept { return len == 0; }
 };
 
+// Double-buffered pinned host staging buffer for fast PCIe D2H/H2D conversation parking & restore.
+struct NcxStagingBuf {
+    static constexpr size_t CHUNK = 16ull << 20;
+    static constexpr size_t THRESHOLD = 1ull << 20;
+#if !defined(STRATA_USE_HIP)
+    uint8_t* buf[2] = {nullptr, nullptr};
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    bool ready = false;
+    bool tried = false;
+    ~NcxStagingBuf() {
+        for (int i = 0; i < 2; ++i) {
+            if (ev[i]) { (void)cudaEventDestroy(ev[i]); ev[i] = nullptr; }
+            if (buf[i]) { (void)cudaFreeHost(buf[i]); buf[i] = nullptr; }
+        }
+    }
+    bool ensure() {
+        if (tried) return ready;
+        tried = true;
+        for (int i = 0; i < 2; ++i) {
+            if (cudaHostAlloc(&buf[i], CHUNK, cudaHostAllocDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaGetLastError();
+                for (int j = 0; j < 2; ++j) {
+                    if (ev[j]) { (void)cudaEventDestroy(ev[j]); ev[j] = nullptr; }
+                    if (buf[j]) { (void)cudaFreeHost(buf[j]); buf[j] = nullptr; }
+                }
+                ready = false;
+                return false;
+            }
+        }
+        ready = true;
+        return true;
+    }
+    void copy_d2h(void* dst, const void* src_dev, size_t n, cudaStream_t st) {
+        if (n == 0) return;
+        if (n <= THRESHOLD || !ensure()) {
+            CK(cudaMemcpyAsync(dst, src_dev, n, cudaMemcpyDeviceToHost, st));
+            return;
+        }
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        const uint8_t* src = static_cast<const uint8_t*>(src_dev);
+        size_t pend_off[2] = {0, 0}, pend_len[2] = {0, 0};
+        bool in_flight[2] = {false, false};
+        int cur = 0;
+        for (size_t off = 0; off < n;) {
+            if (in_flight[cur]) {
+                CK(cudaEventSynchronize(ev[cur]));
+                std::memcpy(out + pend_off[cur], buf[cur], pend_len[cur]);
+                in_flight[cur] = false;
+            }
+            const size_t len = std::min(CHUNK, n - off);
+            CK(cudaMemcpyAsync(buf[cur], src + off, len, cudaMemcpyDeviceToHost, st));
+            CK(cudaEventRecord(ev[cur], st));
+            pend_off[cur] = off;
+            pend_len[cur] = len;
+            in_flight[cur] = true;
+            off += len;
+            cur ^= 1;
+        }
+        for (int s = 0; s < 2; ++s) {
+            const int idx = (cur + s) & 1;
+            if (in_flight[idx]) {
+                CK(cudaEventSynchronize(ev[idx]));
+                std::memcpy(out + pend_off[idx], buf[idx], pend_len[idx]);
+                in_flight[idx] = false;
+            }
+        }
+    }
+    void copy_h2d(void* dst_dev, const void* src, size_t n, cudaStream_t st) {
+        if (n == 0) return;
+        if (n <= THRESHOLD || !ensure()) {
+            CK(cudaMemcpyAsync(dst_dev, src, n, cudaMemcpyHostToDevice, st));
+            return;
+        }
+        uint8_t* dst = static_cast<uint8_t*>(dst_dev);
+        const uint8_t* in = static_cast<const uint8_t*>(src);
+        bool in_flight[2] = {false, false};
+        int cur = 0;
+        for (size_t off = 0; off < n;) {
+            if (in_flight[cur]) {
+                CK(cudaEventSynchronize(ev[cur]));
+                in_flight[cur] = false;
+            }
+            const size_t len = std::min(CHUNK, n - off);
+            std::memcpy(buf[cur], in + off, len);
+            CK(cudaMemcpyAsync(dst + off, buf[cur], len, cudaMemcpyHostToDevice, st));
+            CK(cudaEventRecord(ev[cur], st));
+            in_flight[cur] = true;
+            off += len;
+            cur ^= 1;
+        }
+        for (int s = 0; s < 2; ++s) {
+            const int idx = (cur + s) & 1;
+            if (in_flight[idx]) {
+                CK(cudaEventSynchronize(ev[idx]));
+                in_flight[idx] = false;
+            }
+        }
+    }
+#else
+    void copy_d2h(void* dst, const void* src_dev, size_t n, cudaStream_t st) {
+        if (n) CK(cudaMemcpyAsync(dst, src_dev, n, cudaMemcpyDeviceToHost, st));
+    }
+    void copy_h2d(void* dst_dev, const void* src, size_t n, cudaStream_t st) {
+        if (n) CK(cudaMemcpyAsync(dst_dev, src, n, cudaMemcpyHostToDevice, st));
+    }
+#endif
+};
 // Opt-in host-RAM conversation parking (--conversation-cache-mib): snapshots all live GDP recurrent checkpoints
 // (NcxCkpt) and the 8 DSA attention KV layers [0, saved_len) + Fast Partial-MTP INT8 ring so switching chats
 // restores any matching checkpoint prefix over PCIe instead of re-prefilling from token 0.
 struct NcxParkedConv {
+    uint64_t id = 0;
     std::vector<int> toks;
     std::vector<NcxImgSig> imgs;
     std::vector<NcxCkpt> ckpts;
@@ -198,8 +315,10 @@ struct NcxParkedConv {
 };
 
 static size_t ncx_dsa_kv_layer_bytes(const Engine& e, int len) {
-    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
-    return (size_t)len * (2 * kv_rb + (size_t)IDX_HD * 2);
+    const size_t kv_rb = e.sm120_kv_planar ? (size_t)ATT_HD : nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const size_t sc_rb = e.sm120_kv_planar ? ((e.kv_type == NcKvType::FP8) ? sizeof(float) : (size_t)(ATT_HD / 32) * 2u) : 0u;
+    const size_t index_rb = (size_t)IDX_HD * 2 * (e.sm120_idx_on ? 2 : 1);
+    return (size_t)len * (2 * (kv_rb + sc_rb) + index_rb);
 }
 
 static size_t ncx_mtp_ring_bytes(const Engine& e) {
@@ -221,7 +340,7 @@ static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<in
         if (c.toks.size() == (size_t)len) has_end = true;
         if (c.mtp_ok) need_mtp = true;
     }
-    const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1;
+    const bool mtp_valid = e.batch_slots <= 1 && e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1;
     if (!has_end) {
         bytes += ncx_ckpt_layer_bytes() * 32 + (size_t)len * sizeof(int);
         if (mtp_valid) { need_mtp = true; bytes += (size_t)H * 2; }
@@ -230,9 +349,11 @@ static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<in
     return bytes;
 }
 
-static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
-                          std::vector<NcxCkpt>& cks, bool consume_cks = false) {
-    const int len = e.pos;
+static bool ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
+                          std::vector<NcxCkpt>& cks, bool consume_cks = false, int len_override = -1, int slot = 0,
+                          NcxStagingBuf* stg = nullptr) {
+    const int len = (len_override >= 0) ? len_override : e.pos;
+    if (len <= 0 || live.size() < (size_t)len) return false;
     p.saved_len = len;
     p.toks.assign(live.begin(), live.begin() + len);
     p.imgs = live_imgs;
@@ -249,7 +370,7 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
         NcxCkpt end_c;
         end_c.toks = p.toks;
         end_c.imgs = live_imgs;
-        ncx_ckpt_save(e, end_c);
+        ncx_ckpt_save(e, end_c, slot);
         p.ckpts.push_back(std::move(end_c));
     }
     size_t n_dsa = 0;
@@ -263,8 +384,16 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     const size_t vs_b = ks_b;
     const size_t ikc_b = (size_t)len * IDX_HD * 2;
     const size_t ikc16_b = e.sm120_idx_on ? ikc_b : 0u;
-    const size_t lb = kc_b + vc_b + ikc_b + ks_b + vs_b + ikc16_b;
-    p.dsa_kv.resize(n_dsa * lb);
+    const size_t lb = ncx_dsa_kv_layer_bytes(e, len);
+    try {
+        p.dsa_kv.resize(n_dsa * lb);
+    } catch (const std::bad_alloc&) {
+        p.dsa_kv.clear();
+        p.ckpts.clear();
+        p.toks.clear();
+        p.saved_len = 0;
+        return false;
+    }
     if (e.kv_stream_on) CK(cudaStreamSynchronize(e.st));
     struct ParkHostCopy {
         uint8_t* dst;
@@ -275,8 +404,9 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     std::vector<ParkHostCopy> host_copies;
     if (e.kv_stream_on) host_copies.reserve(n_dsa);
     size_t off = 0;
-    for (const auto& l : e.L) {
+    for (auto& l : e.L) {
         if (l.mixer != 2) continue;
+        const auto& dsa = l.dsa.cache(slot);
         uint8_t* b = p.dsa_kv.data() + off;
         if (e.kv_stream_on && l.dsa.kv_stream.h_kc) {
             // Authoritative streamed KV already lives in contiguous host VA [0, len) across lazy chunks;
@@ -284,19 +414,23 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
             host_copies.push_back(ParkHostCopy{b, static_cast<const uint8_t*>(l.dsa.kv_stream.h_kc),
                                                static_cast<const uint8_t*>(l.dsa.kv_stream.h_vc),
                                                static_cast<const uint8_t*>(l.dsa.kv_stream.h_ikc)});
+        } else if (stg) {
+            stg->copy_d2h(b, dsa.kc, kc_b, e.st);
+            stg->copy_d2h(b + kc_b, dsa.vc, vc_b, e.st);
+            stg->copy_d2h(b + kc_b + vc_b, dsa.ikc, ikc_b, e.st);
         } else {
-            CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
-            CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));
-            CK(cudaMemcpyAsync(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(b, dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(b + kc_b, dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(b + kc_b + vc_b, dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
         }
         size_t xoff = kc_b + vc_b + ikc_b;
-        if (use_planar && l.dsa.ks && l.dsa.vs) {
-            CK(cudaMemcpyAsync(b + xoff, l.dsa.ks, ks_b, cudaMemcpyDeviceToHost, e.st));
-            CK(cudaMemcpyAsync(b + xoff + ks_b, l.dsa.vs, vs_b, cudaMemcpyDeviceToHost, e.st));
+        if (use_planar && dsa.ks && dsa.vs) {
+            CK(cudaMemcpyAsync(b + xoff, dsa.ks, ks_b, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(b + xoff + ks_b, dsa.vs, vs_b, cudaMemcpyDeviceToHost, e.st));
             xoff += ks_b + vs_b;
         }
-        if (ikc16_b > 0 && l.dsa.ikc_f16) {
-            CK(cudaMemcpyAsync(b + xoff, l.dsa.ikc_f16, ikc16_b, cudaMemcpyDeviceToHost, e.st));
+        if (ikc16_b > 0 && dsa.ikc_f16) {
+            CK(cudaMemcpyAsync(b + xoff, dsa.ikc_f16, ikc16_b, cudaMemcpyDeviceToHost, e.st));
         }
         off += lb;
     }
@@ -328,7 +462,7 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
             for (auto& t : th) t.join();
         }
     }
-    const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1 && e.mtp.kc_i8 != nullptr;
+    const bool mtp_valid = e.batch_slots <= 1 && e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1 && e.mtp.kc_i8 != nullptr;
     bool any_mtp = false;
     if (mtp_valid) {
         for (const auto& c : p.ckpts) if (c.mtp_ok) { any_mtp = true; break; }
@@ -342,7 +476,15 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
         p.mtp_w = e.mtp.W_mtp;
         const size_t kb = (size_t)p.mtp_w * ATT_HD;
         const size_t sb = (size_t)p.mtp_w * sizeof(float);
-        p.mtp_ring.resize(2 * kb + 2 * sb);
+        try {
+            p.mtp_ring.resize(2 * kb + 2 * sb);
+        } catch (const std::bad_alloc&) {
+            p.mtp_ring.clear();
+            p.mtp_w = 0;
+            for (auto& c : p.ckpts) { c.mtp_ok = false; c.hprev.clear(); }
+            CK(cudaStreamSynchronize(e.st));
+            return true;
+        }
         CK(cudaMemcpyAsync(p.mtp_ring.data(), e.mtp.kc_i8, kb, cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(p.mtp_ring.data() + kb, e.mtp.vc_i8, kb, cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(p.mtp_ring.data() + 2 * kb, e.mtp.ks_f32, sb, cudaMemcpyDeviceToHost, e.st));
@@ -352,15 +494,27 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
         p.mtp_w = 0;
     }
     CK(cudaStreamSynchronize(e.st));
+    return true;
 }
 
-static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck, size_t& h2d_bytes_out) {
+static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck, size_t& h2d_bytes_out,
+                             bool& mtp_restored, int slot = 0, bool reset_engine = true,
+                             NcxStagingBuf* stg = nullptr) {
+    mtp_restored = false;
+    if (p.saved_len <= 0 || p.saved_len > e.max_ctx || p.toks.size() != (size_t)p.saved_len ||
+        ck.toks.empty() || ck.toks.size() > p.toks.size() || ck.blob.size() != ncx_expected_ckpt_bytes(e)) return false;
+    size_t n_dsa = 0;
+    for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
+    if (p.dsa_kv.size() != n_dsa * ncx_dsa_kv_layer_bytes(e, p.saved_len)) return false;
     const int pc = (int)ck.toks.size();
-    e.reset();
-    e.mtp.reset_ring(0);
+    const int saved_pos = e.pos;
+    if (reset_engine) {
+        e.reset();
+        e.mtp.reset_ring(0);
+    }
     if (e.kv_elastic) {
-        if (!e.ensure_kv_for(pc)) {
-            std::fprintf(stderr, "[ncx] elastic KV: out of memory restoring %d tokens\n", pc);
+        if (!e.ensure_kv_for(pc, slot)) {
+            std::fprintf(stderr, "[ncx] elastic KV: out of memory restoring %d tokens (slot %d)\n", pc, slot);
             return false;
         }
     }
@@ -377,8 +531,7 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     const size_t saved_ks_b = (size_t)p.saved_len * sc_rb;
     const size_t saved_vs_b = saved_ks_b;
     const size_t saved_ikc_b = (size_t)p.saved_len * IDX_HD * 2;
-    const size_t saved_ikc16_b = e.sm120_idx_on ? saved_ikc_b : 0u;
-    const size_t saved_lb = saved_kc_b + saved_vc_b + saved_ikc_b + saved_ks_b + saved_vs_b + saved_ikc16_b;
+    const size_t saved_lb = ncx_dsa_kv_layer_bytes(e, p.saved_len);
     const size_t copy_kc_b = (size_t)pc * kv_rb;
     const size_t copy_vc_b = copy_kc_b;
     const size_t copy_ks_b = (size_t)pc * sc_rb;
@@ -396,25 +549,30 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 2) continue;
+        auto& dsa = l.dsa.cache(slot);
         const uint8_t* b = p.dsa_kv.data() + off;
         if (e.kv_stream_on && l.dsa.kv_stream.h_kc) {
             rhost_copies.push_back(RestoreHostCopy{b, static_cast<uint8_t*>(l.dsa.kv_stream.h_kc),
                                                    static_cast<uint8_t*>(l.dsa.kv_stream.h_vc),
                                                    static_cast<uint8_t*>(l.dsa.kv_stream.h_ikc)});
+        } else if (stg) {
+            stg->copy_h2d(dsa.kc, b, copy_kc_b, e.st);
+            stg->copy_h2d(dsa.vc, b + saved_kc_b, copy_vc_b, e.st);
+            stg->copy_h2d(dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, e.st);
         } else {
-            CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
-            CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));
-            CK(cudaMemcpyAsync(l.dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));
         }
         size_t xoff = saved_kc_b + saved_vc_b + saved_ikc_b;
-        if (use_planar && l.dsa.ks && l.dsa.vs) {
-            CK(cudaMemcpyAsync(l.dsa.ks, b + xoff, copy_ks_b, cudaMemcpyHostToDevice, e.st));
-            CK(cudaMemcpyAsync(l.dsa.vs, b + xoff + saved_ks_b, copy_vs_b, cudaMemcpyHostToDevice, e.st));
+        if (use_planar && dsa.ks && dsa.vs) {
+            CK(cudaMemcpyAsync(dsa.ks, b + xoff, copy_ks_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(dsa.vs, b + xoff + saved_ks_b, copy_vs_b, cudaMemcpyHostToDevice, e.st));
             h2d_bytes += copy_ks_b + copy_vs_b;
             xoff += saved_ks_b + saved_vs_b;
         }
-        if (copy_ikc16_b > 0 && l.dsa.ikc_f16) {
-            CK(cudaMemcpyAsync(l.dsa.ikc_f16, b + xoff, copy_ikc16_b, cudaMemcpyHostToDevice, e.st));
+        if (copy_ikc16_b > 0 && dsa.ikc_f16) {
+            CK(cudaMemcpyAsync(dsa.ikc_f16, b + xoff, copy_ikc16_b, cudaMemcpyHostToDevice, e.st));
             h2d_bytes += copy_ikc16_b;
         }
         if (e.kv_stream_on && l.dsa.kv_stream.d_res_kc) {
@@ -458,7 +616,9 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
             for (auto& t : th) t.join();
         }
     }
-    if (e.mtp.loaded && ck.mtp_ok && p.mtp_w == e.mtp.W_mtp && !p.mtp_ring.empty()) {
+    if (reset_engine && e.mtp.loaded && ck.mtp_ok && ck.hprev.size() == (size_t)H && p.mtp_w == e.mtp.W_mtp &&
+        !p.mtp_ring.empty() && p.mtp_ring.size() == ncx_mtp_ring_bytes(e)) {
+        mtp_restored = true;
         const size_t kb = (size_t)p.mtp_w * ATT_HD;
         const size_t sb = (size_t)p.mtp_w * sizeof(float);
         CK(cudaMemcpyAsync(e.mtp.kc_i8, p.mtp_ring.data(), kb, cudaMemcpyHostToDevice, e.st));
@@ -469,8 +629,9 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
         e.mtp.ring_max_written = p.mtp_ring_max;
         h2d_bytes += p.mtp_ring.size();
     }
-    ncx_ckpt_restore(e, ck);
-    h2d_bytes += ck.blob.size() + (ck.mtp_ok ? ck.hprev.size() * 2 : 0);
+    ncx_ckpt_restore(e, ck, mtp_restored, slot);
+    if (!reset_engine) e.pos = saved_pos;
+    h2d_bytes += ck.blob.size() + (mtp_restored ? ck.hprev.size() * 2 : 0);
     h2d_bytes_out = h2d_bytes;
     return true;
 }
@@ -687,6 +848,8 @@ static std::string ncx_pct_decode(const std::string& s) {
     return o;
 }
 
+#include "ncx_batch.inc"
+
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
@@ -697,6 +860,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         bool eof = false;
         // STOP cancels the GEN it follows: stop_for = number of GEN lines queued when the STOP arrived (a later GEN has a higher number and is not cancelled)
         std::atomic<uint64_t> stop_for{0};
+        std::atomic<uint64_t> cancel[NCX_MAX_SLOTS]{};
+        std::atomic<uint64_t> yield_for[NCX_MAX_SLOTS]{};
     };
     // the reader thread is detached (it can sit in getline after QUIT), so the queue lives as long as the longer of the two
     const std::shared_ptr<Q> qp = std::make_shared<Q>();
@@ -709,28 +874,46 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
             if (ln.empty()) continue;
             if (ln == "STOP") { q.stop_for.store(nq); continue; }
-            if (ln.rfind("GEN ", 0) == 0) ++nq;
+            const bool yield = ln.rfind("BYIELD ", 0) == 0;
+            if (yield || ln.rfind("BSTOP ", 0) == 0) {
+                int i = -1;
+                if (!(std::istringstream(ln.substr(yield ? 7 : 6)) >> i) || i < 0 || i >= NCX_MAX_SLOTS) continue;
+                if (yield) { q.yield_for[i].store(nq); continue; }
+                q.cancel[i].store(nq);
+                // Also wake the owner for a parked read, which has no decode step to observe cancellation.
+            }
+            if (ln.rfind("GEN ", 0) == 0 || ln.rfind("BGEN ", 0) == 0) ++nq;
             { std::lock_guard<std::mutex> lk(q.mu); q.cmds.push_back(ln); }
             q.cv.notify_one();
             if (ln == "QUIT" || ln == "EXIT") { q.stop_for.store(UINT64_MAX); break; }
         }
+        q.stop_for.store(UINT64_MAX);  // stdin closed during an active read or decode
         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
         q.cv.notify_all();
     });
-    const bool conv_on = prefix_cache && conv_cache_mib > 0;
+    const bool batching = e.batch_slots > 1;
+    const bool slot_cache = prefix_cache;
+    if (batching) prefix_cache = false;  // per-slot prefixes replace the single-stream checkpoints
+    const bool conv_on = slot_cache && conv_cache_mib > 0;
     if (conv_on) {
         conv_cache_slots = std::max(1, conv_cache_slots);
         conv_min_tokens = std::max(16, conv_min_tokens);
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
+#if defined(STRATA_USE_HIP)
+    const char* backend = "hip";
+#else
+    const char* backend = "cuda";
+#endif
     const int expert_cache_mib = (int)((e.bytes_experts + (e.peer ? e.peer->shard_bytes(1) : 0ull) + 524288ull) / 1048576ull);
-    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
-                e.peer ? 2 : 1, VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), expert_cache_mib, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
-                conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0);
-    std::printf("READY %d stop hold", e.max_ctx);
+    const std::string batch_info = batching ? " byield=1 batch_slots=" + std::to_string(e.batch_slots) : "";
+    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=%s gpus=%d blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d%s\n",
+                backend, e.peer ? 2 : 1, VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
+                (int)e.pack.experts.size(), expert_cache_mib, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, slot_cache ? 1 : 0,
+                conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0, batch_info.c_str());
+    std::printf("READY %d stop hold%s", e.max_ctx, batching ? " holdb" : "");
 #if !defined(STRATA_USE_HIP)
     std::printf(" head_loras=%zu", e.head_loras.size());
 #endif
@@ -743,9 +926,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     int live_prompt_len = 0;  // prompt length of the live conversation's most recent turn (#10551)
     uint64_t clock = 0;
     const size_t conv_cache_bytes = conv_on ? (size_t)conv_cache_mib * 1048576ull : 0ull;
-    std::vector<std::unique_ptr<NcxParkedConv>> parked;
+    const size_t batch_ckpt_bytes = conv_on ? ncx_expected_ckpt_bytes(e) : 0ull;
+    std::vector<std::shared_ptr<NcxParkedConv>> parked;
+    NcxStagingBuf park_staging;
     size_t parked_bytes = 0;
-    uint64_t park_clock = 0, park_evictions = 0;
+    uint64_t park_clock = 0, park_evictions = 0, next_park_id = 0, active_restore_id = 0;
     // Bounded host-RAM LRU cache of encoded image embeddings keyed by (file_hash, file_bytes) so retries / multi-turn
     // re-sends after a client timeout or context compaction do not re-encode on CPU from scratch (#11394).
     struct NcxImgEmbEntry {
@@ -780,40 +965,41 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         return acc == n10;
     };
-    auto park_live = [&](const NcxParkedConv* protect = nullptr, bool consume_cks = false) {
-        if (!conv_on || e.pos < conv_min_tokens || live.size() < (size_t)e.pos) return;
-        std::vector<NcxImgSig> cur_imgs;
-        if (!imgs_at_pos((size_t)e.pos, cur_imgs)) return;
-        const size_t len = (size_t)e.pos;
+    auto park_conv = [&](int slot, const std::vector<int>& toks, int len_i, const std::vector<NcxImgSig>& cur_imgs,
+                         std::vector<NcxCkpt>& slot_cks, int prompt_len_hint, uint64_t protect_id, bool consume_cks = false) {
+        if (!conv_on || len_i < conv_min_tokens || toks.size() < (size_t)len_i) return;
+        const size_t len = (size_t)len_i;
         for (auto& pp : parked) {
-            if (pp->toks.size() == len && ncx_lcp(pp->toks, live, len) == len &&
+            if (pp->toks.size() == len && ncx_lcp(pp->toks, toks, len) == len &&
                 pp->imgs.size() == cur_imgs.size() && ncx_imgs_match_live(pp->imgs, cur_imgs)) {
                 pp->used = ++park_clock;
                 return;
             }
         }
         // Drop any superseded snapshot of the same conversation (strict prefix of full toks OR strict prefix of its prompt_len
-        // when the prior turn ended with a thinking block that follow-up turns stripped, #10551; never evict `protect`).
+        // when the prior turn ended with a thinking block that follow-up turns stripped, #10551; never evict pinned entries).
         for (size_t i = 0; i < parked.size();) {
+            const uint64_t pid = parked[i]->id;
             const bool strict_full = parked[i]->toks.size() < len &&
-                                     ncx_lcp(parked[i]->toks, live, parked[i]->toks.size()) == parked[i]->toks.size();
+                                     ncx_lcp(parked[i]->toks, toks, parked[i]->toks.size()) == parked[i]->toks.size();
             const size_t plen = (parked[i]->prompt_len > 0) ? (size_t)parked[i]->prompt_len : 0;
             const bool strict_prompt = plen > 0 && plen < len && plen <= parked[i]->toks.size() &&
-                                       ncx_lcp(parked[i]->toks, live, plen) == plen;
-            if (parked[i].get() != protect && (strict_full || strict_prompt) &&
-                ncx_imgs_match_live(parked[i]->imgs, cur_imgs)) {
+                                       ncx_lcp(parked[i]->toks, toks, plen) == plen;
+            if (pid != protect_id && pid != active_restore_id && (strict_full || strict_prompt) &&
+                ncx_imgs_match_live(parked[i]->imgs, cur_imgs) && parked[i]->imgs.size() == cur_imgs.size()) {
                 parked_bytes -= parked[i]->total_bytes();
                 parked.erase(parked.begin() + (long)i);
             } else {
                 ++i;
             }
         }
-        const size_t need = ncx_park_need_bytes(e, e.pos, live, cur_imgs, cks);
+        const size_t need = ncx_park_need_bytes(e, len_i, toks, cur_imgs, slot_cks);
         if (need > conv_cache_bytes) return;
         while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
             size_t victim = parked.size();
             for (size_t i = 0; i < parked.size(); ++i) {
-                if (parked[i].get() == protect) continue;
+                const uint64_t pid = parked[i]->id;
+                if (pid == protect_id || pid == active_restore_id) continue;
                 if (victim == parked.size() || parked[i]->used < parked[victim]->used) victim = i;
             }
             if (victim == parked.size()) return;
@@ -822,17 +1008,24 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             ++park_evictions;
         }
         const double tp0 = now_s();
-        std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
-        ncx_park_save(e, *p, live, cur_imgs, cks, consume_cks);
-        p->prompt_len = (live_prompt_len > 0 && (size_t)live_prompt_len <= len) ? live_prompt_len : (int)len;
+        std::shared_ptr<NcxParkedConv> p = std::make_shared<NcxParkedConv>();
+        if (!ncx_park_save(e, *p, toks, cur_imgs, slot_cks, consume_cks, len_i, slot, &park_staging)) return;
+        p->id = ++next_park_id;
+        p->prompt_len = (prompt_len_hint > 0 && (size_t)prompt_len_hint <= len) ? prompt_len_hint : len_i;
         p->used = ++park_clock;
         const size_t pb = p->total_bytes();
         const size_t n_ck = p->ckpts.size();
         parked_bytes += pb;
         parked.push_back(std::move(p));
-        std::fprintf(stderr, "[ncx] conv-cache: parked %d tokens (%zu ckpts, %.1f MiB) in %.1f ms; slots=%zu/%d used=%.1f/%d MiB evictions=%llu\n",
-                     (int)len, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0, parked.size(), conv_cache_slots,
+        std::fprintf(stderr, "[ncx] conv-cache: parked %d tokens (slot %d, %zu ckpts, %.1f MiB) in %.1f ms; slots=%zu/%d used=%.1f/%d MiB evictions=%llu\n",
+                     len_i, slot, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0, parked.size(), conv_cache_slots,
                      parked_bytes / 1048576.0, conv_cache_mib, (unsigned long long)park_evictions);
+    };
+    auto park_live = [&](const NcxParkedConv* protect = nullptr, bool consume_cks = false) {
+        if (!prefix_cache || !conv_on || e.pos < conv_min_tokens || live.size() < (size_t)e.pos) return;
+        std::vector<NcxImgSig> cur_imgs;
+        if (!imgs_at_pos((size_t)e.pos, cur_imgs)) return;
+        park_conv(0, live, e.pos, cur_imgs, cks, live_prompt_len, protect ? protect->id : 0, consume_cks);
     };
     auto add_ckpt = [&](bool mtp_has_prev = true) {
         if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
@@ -853,26 +1046,104 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         NcxCkpt c;
         c.toks.assign(live.begin(), live.begin() + e.pos);
         c.imgs = std::move(c_imgs);
-        ncx_ckpt_save(e, c, mtp_has_prev);
+        ncx_ckpt_save(e, c, 0, mtp_has_prev);
         c.used = ++clock;
         cks.push_back(std::move(c));
     };
 
+    NcxBatch batch(e, row, q.cancel, q.yield_for);
+    if (batching && conv_on) {
+        batch.conv_find = [&](const std::vector<int>& ids) -> NcxBatch::ConvMatch {
+            NcxBatch::ConvMatch best_m;
+            for (const auto& pp : parked) {
+                if (!pp->imgs.empty()) continue;
+                for (const auto& c : pp->ckpts) {
+                    const size_t pc = c.toks.size();
+                    if (pc >= ids.size() || c.blob.size() != batch_ckpt_bytes) continue;
+                    if (ncx_lcp(c.toks, ids, pc) < pc) continue;
+                    if ((int)pc > best_m.reused) best_m = {pp->id, (int)pc};
+                }
+            }
+            return best_m;
+        };
+        batch.conv_park = [&](int slot, const std::vector<int>& prefix, const NcxCkpt& turn, int prompt_len_hint, uint64_t protect_id) {
+            std::vector<NcxCkpt> slot_cks;
+            if (!turn.toks.empty() && turn.toks.size() >= 16 && turn.toks.size() <= prefix.size() &&
+                turn.blob.size() == batch_ckpt_bytes && ncx_lcp(turn.toks, prefix, turn.toks.size()) == turn.toks.size()) {
+                slot_cks.push_back(turn);
+            }
+            park_conv(slot, prefix, (int)prefix.size(), {}, slot_cks, prompt_len_hint, protect_id);
+        };
+        batch.conv_restore = [&](int slot, uint64_t match_id, int reused) -> int {
+            std::shared_ptr<NcxParkedConv> target;
+            const NcxCkpt* ck = nullptr;
+            for (const auto& pp : parked) {
+                if (pp->id != match_id || !pp->imgs.empty()) continue;
+                for (const auto& c : pp->ckpts) {
+                    if (c.toks.size() == (size_t)reused && c.blob.size() == batch_ckpt_bytes) {
+                        target = pp;
+                        ck = &c;
+                        break;
+                    }
+                }
+                if (target) break;
+            }
+            if (!target || !ck) return 0;
+            target->used = ++park_clock;
+            struct PinGuard {
+                uint64_t& slot_id;
+                uint64_t prev;
+                ~PinGuard() { slot_id = prev; }
+            } pin{active_restore_id, active_restore_id};
+            active_restore_id = match_id;
+            const double tr0 = now_s();
+            size_t h2d_bytes = 0;
+            bool mtp_restored = false;
+            if (!ncx_park_restore(e, *target, *ck, h2d_bytes, mtp_restored, slot, false, &park_staging))
+                return -1;
+            std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (slot %d, %.1f MiB H2D) in %.1f ms\n",
+                         reused, slot, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
+            return 1;
+        };
+    }
+    if (std::getenv("NCX_PP_CHUNK")) batch.borrow_limit = std::max(0, e.pp_max);
+    if (const char* steps = std::getenv("NCX_BATCH_BURST")) {
+        if (!std::strcmp(steps, "2") || !std::strcmp(steps, "4")) batch.decode_steps = steps[0] - '0';
+    }
     uint64_t gen_seq = 0;
     for (;;) {
         std::string line;
         {
             std::unique_lock<std::mutex> lk(q.mu);
+            if (q.cmds.empty() && !q.eof && batch.running) {
+                lk.unlock();
+                batch.step();
+                continue;
+            }
             q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
             if (q.cmds.empty()) break;
             line = q.cmds.front();
             q.cmds.pop_front();
         }
         if (line == "QUIT" || line == "EXIT") break;
-        if (line.rfind("GEN ", 0) != 0) continue;
+        if (line.rfind("BSTOP ", 0) == 0) {
+            int i = -1;
+            if (std::istringstream(line.substr(6)) >> i && i >= 0 && i < e.batch_slots && batch.slots[i].parked)
+                batch.discard(i);
+            continue;
+        }
+        const bool bgen = line.rfind("BGEN ", 0) == 0;
+        if (!bgen && line.rfind("GEN ", 0) != 0) continue;
         const uint64_t gen_no = ++gen_seq;
         auto stop_req = [&]() { return q.stop_for.load() >= gen_no; };
-        std::istringstream iss(line.substr(4));
+        std::istringstream iss(line.substr(bgen ? 5 : 4));
+        int slot = -1;
+        if (bgen && (!batching || !(iss >> slot) || slot < 0 || slot >= e.batch_slots || batch.slots[slot].active)) {
+            std::printf("ERR BGEN: invalid or busy slot\n"); std::fflush(stdout); continue;
+        }
+        if (!bgen && batch.running) {
+            std::printf("ERR batch slots are active\n"); std::fflush(stdout); continue;
+        }
         int max_new = 128;
         std::string mn;
         if (!(iss >> mn)) { std::printf("ERR invalid_max_new\n"); std::fflush(stdout); continue; }
@@ -961,6 +1232,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
         std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
+        if (bgen) {
+            if (!image_paths.empty()) { std::printf("ERR images require exclusive GEN\n"); std::fflush(stdout); continue; }
+            e.img_active = false;
+            batch.admit(slot, gen_no, q.stop_for, ids, max_new, temp, top_p, min_p, top_k, rng,
+                        strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0), slot_cache);
+            continue;
+        }
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
         const uint64_t cs_l0 = e.tier.cpu_short_layers, cs_e0 = e.tier.cpu_short_experts, cs_p0 = e.tier.cpu_short_pairs;
 
@@ -983,10 +1261,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 }
             }
         }
+        const size_t ckpt_bytes = prefix_cache ? ncx_expected_ckpt_bytes(e) : 0;
         if (prefix_cache) {
             for (auto& c : cks) {
                 const size_t pc = c.toks.size();
-                if (pc >= ids.size()) continue;
+                if (pc >= ids.size() || c.blob.size() != ckpt_bytes) continue;
                 if (ncx_lcp(c.toks, ids, pc) < pc) continue;
                 if (!ncx_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) continue;
                 if (!best || pc > best->toks.size()) best = &c;
@@ -995,7 +1274,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 for (auto& pp : parked) {
                     for (auto& c : pp->ckpts) {
                         const size_t pc = c.toks.size();
-                        if (pc >= ids.size()) continue;
+                        if (pc >= ids.size() || c.blob.size() != ckpt_bytes) continue;
                         if (ncx_lcp(c.toks, ids, pc) < pc) continue;
                         if (!ncx_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) continue;
                         if (!best_parked_ckpt || pc > best_parked_ckpt->toks.size()) {
@@ -1109,15 +1388,21 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             has_new_img_tokens = (total_new > 0);
             e.img_active = has_new_img_tokens;
         }
+        // Exclusive GEN owns slot zero only after all image checks succeed.
+        if (batching) {
+            batch.park_slot(0);
+            batch.discard(0);
+        }
         const double t0 = now_s();
         bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
         bool have_prev = false;
         if (use_parked) {
             best_parked->used = ++park_clock;
             park_live(best_parked, /*consume_cks=*/true);
+            bool mtp_restored = false;
             const double tr0 = now_s();
             size_t h2d_bytes = 0;
-            if (!ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes)) {
+            if (!ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes, mtp_restored, 0, true, &park_staging)) {
                 e.reset();
                 e.mtp.reset_ring(0);
                 live.clear();
@@ -1129,7 +1414,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 continue;
             }
             reused = (int)best_parked_ckpt->toks.size();
-            if (best_parked_ckpt->mtp_ok) {
+            if (mtp_restored) {
                 have_prev = true;
             } else if (mtp_live) {
                 // Re-seed the rolling MTP ring at `reused` so text turns resuming from a post-photo checkpoint recover DMTP-5 (#12045).
@@ -1140,9 +1425,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             live_imgs = new_live_imgs;
             cks.clear();
             for (const auto& c : best_parked->ckpts) {
-                if (c.toks.size() <= (size_t)reused && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
+                if (c.blob.size() == ckpt_bytes && c.toks.size() <= (size_t)reused && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
                     ncx_imgs_match_live(c.imgs, live_imgs)) {
                     NcxCkpt copy = c;
+                    if (!mtp_restored || copy.hprev.size() != (size_t)H) copy.mtp_ok = false;
                     copy.used = ++clock;
                     cks.push_back(std::move(copy));
                 }
@@ -1157,9 +1443,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("RESUME %d\n", reused);
         } else if (best) {
             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
-            ncx_ckpt_restore(e, *best, (int)ids.size());
+            ncx_ckpt_restore(e, *best, mtp_live, 0, (int)ids.size());
             reused = (int)best->toks.size();
-            if (best->mtp_ok) {
+            if (best->mtp_ok && best->hprev.size() == (size_t)H) {
                 have_prev = true;
             } else if (mtp_live) {
                 // Re-seed the rolling MTP ring at `reused` so text turns resuming from a post-photo checkpoint recover DMTP-5 (#12045).
@@ -1203,14 +1489,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // If the prompt ends with trailing [THINK] (34) / [/THINK] (35) tokens (e.g. reasoning_effort=none),
         // split right before them so we save a checkpoint at [/INST]: multi-turn follow-ups omit the empty
         // thinking block on historical turns and would otherwise miss the end-of-prompt checkpoint by 1-2 tokens.
-        int pre_tail = -1;
-        if (prefix_cache && !has_new_img_tokens && n >= 18) {
-            int pt = n;
-            if (pt > 0 && ids[(size_t)(pt - 1)] == 35) --pt;
-            if (pt > 0 && ids[(size_t)(pt - 1)] == 34) --pt;
-            if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
-            if (req_pin >= 16 && req_pin > reused && req_pin < n) pre_tail = (int)req_pin;  // one extra cut per prompt: the client's comes first
-        }
+        int pre_tail = prefix_cache && !has_new_img_tokens
+            ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
+        if (prefix_cache && !has_new_img_tokens && req_pin >= 16 && req_pin > reused && req_pin < n)
+            pre_tail = (int)req_pin;  // #12268: one extra cut per prompt: the client's comes first
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
 #if defined(STRATA_USE_HIP)
         static const bool serve_super_env = std::getenv("NCX_SERVE_SUPER") && std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
@@ -1256,7 +1538,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     const int Tc = ncx::next_serve_prefill_chunk(cur, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
                     if (Tc <= 0 || round_tot + Tc > e.pp_super_T || cur + Tc > pp_main_end) break;
                     const int end_pos = cur + Tc;
-                    const bool want_ck = prefix_cache && (end_pos < n) && (end_pos % 4096 == 0 || end_pos == pre_tail);
+                    const bool want_ck = prefix_cache && (end_pos < n) && (end_pos % ncx::SERVE_CHECKPOINT_ROWS == 0 || end_pos == pre_tail);
                     rchunks.push_back(Engine::SuperChunk{round_tot, Tc, want_ck});
                     round_tot += Tc;
                     cur += Tc;
@@ -1304,7 +1586,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         // Mid-round STOP: drop unpublished checkpoints and restore clean recurrent state at round start `o`.
                         e.img_next = saved_img_next;
                         if (o > 0) {
-                            ncx_ckpt_restore(e, existing_start ? *existing_start : round_start_snap);
+                            ncx_ckpt_restore(e, existing_start ? *existing_start : round_start_snap, mtp_live);
                         } else {
                             e.reset();
                             e.mtp.reset_ring(0);
@@ -1384,7 +1666,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
             o += T;
             if (o == n) e.logits(T - 1, 1);
-            if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(mtp_live && have_prev); live = std::move(save); }
+            if (o < n && (o % ncx::SERVE_CHECKPOINT_ROWS == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(mtp_live && have_prev); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
@@ -1400,7 +1682,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (e.pp_on) e.pp_end();
             live.resize((size_t)o);
             prune();
-            if (e.kv_elastic) e.trim_kv_for(std::max(e.pos, (int)live.size()));
+            if (batching) e.trim_slot(0);
+            else if (e.kv_elastic) e.trim_kv_for(std::max(e.pos, (int)live.size()));
             std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
             std::fflush(stdout);
             continue;
@@ -1408,6 +1691,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         add_ckpt(mtp_live && have_prev);  // end of prompt
         if (max_new == 0) {
             if (e.pp_on) e.pp_end();
+            if (batching) e.trim_slot(0);
             std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
             std::fflush(stdout);
@@ -1567,6 +1851,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
+        if (e.pp_on) e.pp_end();
+        if (batching) e.trim_slot(0);
         add_ckpt(mtp_live && have_prev);  // end of generation (covers the prompt and every token fed back)
         if (e.pp_on) e.pp_end();
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's

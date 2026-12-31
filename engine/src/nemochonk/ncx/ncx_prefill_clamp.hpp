@@ -8,10 +8,24 @@
 
 namespace ncx {
 
+// Batch reads can borrow a larger workspace for one window, then give it back before decode.
+constexpr int BATCH_PREFILL_ROWS = 512;
+constexpr int SERVE_CHECKPOINT_ROWS = 4096;
+
 inline int clamp_prefill_tmax(int requested_tmax, int engine_tmax) {
     const int cap = std::max(1, engine_tmax);
     if (requested_tmax <= 0) return cap;
     return std::min(requested_tmax, cap);
+}
+
+// GEN checkpoints just before a trailing [THINK] / [/THINK] block.
+// Use the same forward boundaries in BGEN so the prefill math agrees.
+inline int prefill_thinking_boundary(const int* ids, int n, int reused) {
+    if (n < 18) return -1;
+    int end = n;
+    if (ids[end - 1] == 35) --end;
+    if (ids[end - 1] == 34) --end;
+    return end < n && end > reused && end >= 16 ? end : -1;
 }
 
 inline int next_serve_prefill_chunk(int o, int n, int pre_tail, int ppc, int base_tmax,
@@ -25,7 +39,7 @@ inline int next_serve_prefill_chunk(int o, int n, int pre_tail, int ppc, int bas
     // Only snap to checkpoint boundaries when more tokens remain beyond this chunk;
     // splitting a single <= eff_ppc prompt at 4096 forces two full cold-expert PCIe uploads.
     if (o + T < n && o + T != pre_tail) {
-        const int ckpt_stride = std::max(4096, eff_ppc);
+        const int ckpt_stride = std::max(SERVE_CHECKPOINT_ROWS, eff_ppc);
         const int to_ckpt = ckpt_stride - (o % ckpt_stride);
         if (to_ckpt < T) T = to_ckpt;
     }

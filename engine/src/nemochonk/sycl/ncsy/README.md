@@ -40,4 +40,6 @@ together. Movable slots, the borrowed tail and host copies retain the
 native representation. A grouped copy can stage prompt misses while
 other experts run.
 
-Not in this engine: the Tekken tokenizer and chat template, a server, DMTP5, several slots, CPU compute of cache misses.
+The Intel engine supports the [server protocol](ncsy_serve.cpp) with `--serve`,
+[DMTP-5 drafting](ncsy_mtp.cpp) with `--dmtp5 FILE`, and [CPU expert computation](ncsy_cpu_moe_avx2.cpp).
+The Python server handles the Tekken tokenizer and chat template.
