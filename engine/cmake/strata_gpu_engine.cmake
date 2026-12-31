@@ -116,6 +116,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels: the q4_lite shape only (cmake/strata_geometry.cmake)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
   endif()
+  if(STRATA_Q4_SM120_FILL_BUILD)   # Qwen4 sm_120 wide-step / fill-the-card kernels: CUDA q4_lite only (0 symbols in flash_next)
+    target_sources(strata_kernels PRIVATE
+      src/kernels/cuda/q8x_exact.cu
+      src/kernels/cuda/draft_fuse.cu
+      src/kernels/cuda/draft_attn.cu
+      src/kernels/cuda/chats_kernels.cu
+      src/kernels/cuda/gdn_wide.cu
+      src/kernels/cuda/qsa_attn.cu
+      src/kernels/cuda/qsa_attn_heads.cu
+      src/kernels/cuda/head_wide.cu
+      src/kernels/cuda/router_fuse.cu
+      src/kernels/cuda/qsa_index.cu
+      src/kernels/cuda/hc_read.cu
+      src/kernels/cuda/expert_wide.cu)
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
@@ -303,6 +318,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/native_qsa_indexer.cu
       src/kernels/cuda/native_qsa_score.cu
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
+    if(STRATA_Q4_SM120_FILL_BUILD)
+      set_source_files_properties(
+        src/kernels/cuda/q8x_exact.cu
+        src/kernels/cuda/head_wide.cu
+        src/kernels/cuda/qsa_index.cu
+        src/kernels/cuda/draft_fuse.cu
+        src/kernels/cuda/qsa_attn_heads.cu
+        PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+    endif()
   elseif(STRATA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
     # FMA changes tie results. The embedding gather also relies on separately rounded operations.
@@ -361,6 +385,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/shared_kv_pool.cpp
     src/core/cpu_moe_pool.cpp)
+  if(STRATA_Q4_SM120_FILL_BUILD)
+    target_sources(strata_engine PRIVATE src/core/mtp_fuse.cpp src/core/mtp_chats.cpp)
+  endif()
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
@@ -1064,6 +1091,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(hc_q8_stream_test tests/cuda/hc_q8_stream_test.cu)
     target_link_libraries(hc_q8_stream_test PRIVATE strata_prefill )
     add_test(NAME hc_q8_stream COMMAND hc_q8_stream_test)
+    if(STRATA_Q4_SM120_FILL_BUILD)
+      # hc_read.cu against the engine's chain, byte for byte, and both on the clock (needs a compute capability 9.0+ card)
+      add_executable(hc_check EXCLUDE_FROM_ALL tests/cuda/hc_check.cu)
+      target_link_libraries(hc_check PRIVATE strata_kernels)
+    endif()
     set_tests_properties(hc_q8_stream PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # native_expert_grouped's group stride and fused SwiGLU + q8_1, bitwise vs the launches before them (GPU, synthetic,

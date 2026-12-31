@@ -6,6 +6,9 @@
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "start_copy.hpp"
+#endif
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -242,8 +245,18 @@ VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
         if (s->tag == 0 && s->dev == dev && s->cap >= need && (best == nullptr || s->cap < best->cap)) best = s.get();
     if (best == nullptr) {
         size_t held = 0;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        // STRATA_START_PARK: a free slot that is too small stays while the budget has room for one more beside it (a cudaFree
+        // costs the request 4 to 6 ms)
+        size_t all = 0;
+        for (const auto& s : v.slots) all += s->cap;
+        const size_t next = (need + ((size_t) 64 << 20) - 1) & ~(((size_t) 64 << 20) - 1);
+        const bool keep_free = start_park_on() && all <= budget && next <= budget - all;
+#else
+        constexpr bool keep_free = false;
+#endif
         for (size_t i = 0; i < v.slots.size();) {
-            if (v.slots[i]->tag != 0) { held += v.slots[i]->cap; ++i; continue; }
+            if (keep_free || v.slots[i]->tag != 0) { held += v.slots[i]->cap; ++i; continue; }
             vram_kv_free(*v.slots[i]);
             v.slots.erase(v.slots.begin() + (std::ptrdiff_t) i);
         }
@@ -302,6 +315,10 @@ struct ParkAsync {
     bool active = false;
     VramKvSlot* slot = nullptr;   // STRATA_PARK_VRAM_MIB: the begun park's slot (the stage is not used then)
     uint64_t slot_tag = 0;        // its tag, kept past launch for the image's and its layers' tokens
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    std::vector<Item> sent;       // STRATA_START_PARK: where the copy in flight writes (under mu)
+    std::vector<Item> bad;        // ... and the buffers a failed one left without their bytes: never restored from
+#endif
 };
 ParkAsync& park_async() { static ParkAsync a; return a; }
 constexpr size_t kParkPiece = (size_t) 4 << 20;
@@ -331,6 +348,34 @@ bool park_trace_on() {
     static const bool on = std::getenv("STRATA_PARK_TRACE") != nullptr;
     return on;
 }
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+// STRATA_START_PARK: whether a failed background copy should have filled this buffer (its bytes are not the chat's)
+bool park_bytes_missing(const ConversationBuffer& b) {
+    if (!start_park_on() || b.empty()) return false;
+    ParkAsync& a = park_async();
+    std::lock_guard<std::mutex> lk(a.mu);
+    if (a.bad.empty()) return false;
+    return !b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) {
+        for (const auto& it : a.bad)
+            if (it.dst < p + n && p < it.dst + it.n) return false;
+        return true;
+    });
+}
+bool park_image_ok(const ConversationKv& image, std::string& error) {
+    for (const ConversationBuffer* b : {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled})
+        if (park_bytes_missing(*b)) { error = "conversation snapshot: the background copy of this chat failed"; return false; }
+    return true;
+}
+// STRATA_START_PARK: these buffers are written again now, so an old failure says nothing about them any more
+void park_bytes_written(const uint8_t* p, size_t n) {
+    if (!start_park_on()) return;
+    ParkAsync& a = park_async();
+    std::lock_guard<std::mutex> lk(a.mu);
+    if (a.bad.empty()) return;
+    a.bad.erase(std::remove_if(a.bad.begin(), a.bad.end(), [&](const ParkAsync::Item& it) { return p <= it.dst && it.dst + it.n <= p + n; }), a.bad.end());
+}
+#endif
 
 bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (!n) return true;
@@ -573,6 +618,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
     std::vector<HostCopySpan> host_spans;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    std::vector<start_copy::Span> dev_spans;   // STRATA_START_COPY: this layer's copies, made together
+#endif
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
@@ -613,6 +661,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                     s.used += sizes[i];
                     dst[i]->resize_for_overwrite(sizes[i]);
                     if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                            park_bytes_written(p, n);
+#endif
                             a.items.push_back({p, n, at0 + at});
                             return true;
                         })) return false;
@@ -636,12 +687,22 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                             (st.kv_mode == 0 || on_device(src[i]));
         const auto t1 = tick();
         const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
-        if (staged) dst[i]->resize_for_overwrite(sizes[i]);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        // STRATA_START_COPY: every added byte is written below or the save fails, so no zero fill first
+        const bool pump = !staged && start_copy_on() && st.kv_mode == 0 && src[i] != nullptr && sizes[i] > keep;
+#else
+        constexpr bool pump = false;
+#endif
+        if (staged || pump) dst[i]->resize_for_overwrite(sizes[i]);
         else dst[i]->resize(sizes[i]);
         const auto t2 = tick();
         if (trace) kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
         const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                 const uint8_t* s = src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+                park_bytes_written(p, n);
+                if (pump) { dev_spans.push_back({p, s, n}); return true; }
+#endif
                 if (!staged) return transfer(p, s, n, error);
                 const cudaError_t e = conversation_detail::copy_nonblocking(a.stage + a.used, s, n, true);
                 if (e != cudaSuccess) { error = std::string("conversation snapshot stage copy: ") + cudaGetErrorString(e); return false; }
@@ -658,6 +719,14 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         if (!copied) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (!dev_spans.empty()) {
+        const int r = start_copy::run(dev_spans, /*to_device=*/false, error, "conversation snapshot copy");
+        if (r < 0) return false;
+        if (r == 0)
+            for (const auto& s : dev_spans) if (!transfer(s.dst, s.src, s.n, error)) return false;
+    }
+#endif
     if (!host_spans.empty()) {
         const bool trace = park_trace_on();
         const auto tc0 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -690,6 +759,23 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
 }
 
 namespace {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+// STRATA_START_COPY: the first sizes[i] bytes of every host buffer to its pool, all together.  1: done, 0: not here (nothing copied), -1: failed
+int restore_together(const std::array<const ConversationBuffer*,5>& src, const std::array<void*,5>& dst, const std::array<size_t,5>& sizes,
+                     const QsaState& st, std::string& error) {
+    if (!start_copy_on() || st.kv_mode != 0) return 0;
+    std::vector<start_copy::Span> spans;
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (sizes[i] > 0 && dst[i] == nullptr) return 0;   // (the old way reports it)
+        if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
+                return true;
+            })) return 0;
+    }
+    return start_copy::run(spans, /*to_device=*/true, error, "conversation snapshot copy");
+}
+#endif
+
 void sync_ring_positions(const QsaState& st, int64_t captured, int64_t upto) {
     if (st.kv_ring_cells <= 0 || st.kv_ring_pos == nullptr) return;
     std::fill_n(st.kv_ring_pos, (size_t) st.kv_ring_cells, (int64_t) -1);
@@ -900,7 +986,14 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         sync_ring_positions(st, upto, upto);
         return refresh_residency(st, g, upto, error);
     }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (!park_image_ok(image, error)) return false;
+    const int together = restore_together(src, dst, sizes, st, error);
+    if (together < 0) return false;
+    for (size_t i = 0; together == 0 && i < src.size(); ++i)
+#else
     for (size_t i = 0; i < src.size(); ++i)
+#endif
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
@@ -989,7 +1082,14 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         sync_ring_positions(st, captured, upto);
         return refresh_residency(st, g, upto, error);
     }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (!park_image_ok(image, error)) return false;
+    const int together = restore_together(src, dst, sizes, st, error);
+    if (together < 0) return false;
+    for (size_t i = 0; together == 0 && i < src.size(); ++i)
+#else
     for (size_t i = 0; i < src.size(); ++i)
+#endif
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
@@ -1002,7 +1102,13 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
 // left in-place across a short (<4K) side request, then refresh residency for the ENTIRE `total_tokens`.
 bool conversation_kv_restore_prefix_inplace(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                             int64_t upto, int64_t total_tokens, bool index, std::string& error) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    // STRATA_START_PARK: the held prefix comes from its slot on the card when it is there (no host buffer is read: no join)
+    const VramKvSlot* slot = start_park_on() ? vram_kv_find(image.dev_tag) : nullptr;
+    if (slot == nullptr) conversation_park_join();
+#else
     conversation_park_join();
+#endif
     if (upto < 0 || total_tokens < upto) {
         error = "conversation snapshot: invalid in-place prefix extent";
         return false;
@@ -1036,10 +1142,27 @@ bool conversation_kv_restore_prefix_inplace(const ConversationKv& image, const Q
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
     } else {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        std::array<size_t, 5> off{};
+        if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
+        if (slot != nullptr) {
+            for (size_t i = 0; i < src.size(); ++i)
+                if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        } else {
+            if (!park_image_ok(image, error)) return false;
+            const int together = restore_together(src, dst, sizes, st, error);
+            if (together < 0) return false;
+            for (size_t i = 0; together == 0 && i < src.size(); ++i)
+                if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                    })) return false;
+        }
+#else
         for (size_t i = 0; i < src.size(); ++i)
             if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                     return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
                 })) return false;
+#endif
     }
     if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
     sync_ring_positions(st, total_tokens, total_tokens);
@@ -1478,12 +1601,23 @@ bool conversation_park_join() {
     std::lock_guard<std::mutex> lk(a.mu);
     if (a.pending.valid()) {
         const cudaError_t e = a.pending.get();
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        std::vector<ParkAsync::Item> sent;
+        sent.swap(a.sent);
+#endif
         if (e != cudaSuccess) {
             std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: a parked K/V copy failed (%s)\n", cudaGetErrorString(e));
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+            a.bad.insert(a.bad.end(), sent.begin(), sent.end());   // (STRATA_START_PARK; else empty)
+#endif
             return false;
         }
     }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    return a.bad.empty();   // (while a buffer without its bytes may be around, no parked chat is written to the SSD)
+#else
     return true;
+#endif
 }
 
 void conversation_kv_save_trace(double& attrs_ms, double& resize_ms, double& copy_ms) {
@@ -1594,10 +1728,30 @@ bool conversation_park_async_launch(std::string& error) {
     cudaStream_t st = a.stream;
     const int dev = a.dev;
     std::lock_guard<std::mutex> lk(a.mu);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (start_park_on()) a.sent = items;
+#endif
     // two pinned pieces in turn: the next piece's DMA runs while this one is copied into its segment
     a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, st, dev] {
         conversation_detail::background_thread_placement();
         (void) cudaSetDevice(dev);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        if (start_copy_on()) {   // several lanes; in batches of about 64 MiB, so another copy (a checkpoint's) gets its turn between two
+            std::vector<start_copy::Span> batch;
+            size_t bytes = 0;
+            bool here = true;
+            for (size_t k = 0; here && k <= items.size(); ++k) {
+                if (k < items.size()) { batch.push_back({items[k].dst, stage + items[k].at, items[k].n}); bytes += items[k].n; }
+                if (batch.empty() || (k < items.size() && bytes < ((size_t) 64 << 20))) continue;
+                const cudaError_t r = start_copy::Pump::get().run(dev, batch, /*to_device=*/false);
+                if (r == cudaErrorNotReady) here = false;   // (no lanes: nothing of this batch was copied; all of it the old way below)
+                else if (r != cudaSuccess) return r;
+                batch.clear();
+                bytes = 0;
+            }
+            if (here) return cudaSuccess;
+        }
+#endif
         cudaEvent_t done[2] = {nullptr, nullptr};
         cudaError_t e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
         if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);

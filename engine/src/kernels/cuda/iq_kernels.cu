@@ -25,6 +25,10 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/kqp_parallel.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/scratch_lane.hpp"
+#include "strata/core/sm120_fill_stats.hpp"
+#endif
 #include "strata/program/batch_window_planner.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -9399,6 +9403,9 @@ static unsigned* iq_nvfp4_fused_gud_ctrl(cudaStream_t st) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lk(mu);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    dev = strata::core::scratch_slot(dev);   // STRATA_PP_TWIN: one per prompt unit
+#endif
     if (g_ctrl[dev] != nullptr) return g_ctrl[dev];
     if (st != nullptr) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
@@ -10489,6 +10496,9 @@ namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 #include "i8_expert.cuh"   // OWN-I8: our own int8 dot-product kernels (native_expert_i8 below)
 #include "moe_sh9_q4.cuh"   // w4-moe-shared-9th: 9th-route Q8_0 shared expert in q4_lite MoE
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "expert_fast.cuh"   // STRATA_EXPERT_FAST=1: the same two kernels for IQ4_XS with fewer loads
+#endif
 // OWN-I8: STRATA_EXPERT_I8, read once: 1 = on, 0 = off, -1 = not set (then the card class decides: i8_expert_rule.hpp)
 std::atomic<bool> g_i8_mmq_free{false};   // set before main by a build without MMQ (native_expert_i8_set_mmq_free)
 int i8_switch_raw() {
@@ -10944,6 +10954,14 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 
     const dim3 gl_gu((unsigned) (L.n_ff / 32), (unsigned) (cap_groups + 1));
     const size_t sh_gu = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    static const bool fast_env = [] { const char* v = std::getenv("STRATA_EXPERT_FAST"); return v != nullptr && std::atoi(v) != 0; }();
+    const bool fast_gu = fast_env && L.gu_type == 23, fast_dn = fast_gu && L.d_type == 23;   // (n_embd 2048, n_ff 512: checked above)
+    if (fast_gu) {
+        strata::core::sm120_fill::hit(strata::core::sm120_fill::kExpertFast);
+        launch_pdl(native_gu_fast23_kernel, gl_gu, dim3(512), 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok);
+    } else
+#endif
     switch (L.gu_type) {
         case 8:  launch_pdl(native_gu_fused_sh9_kernel<8>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         case 10: launch_pdl(native_gu_fused_sh9_kernel<10>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
@@ -10968,6 +10986,12 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
     }
     const dim3 gl_dn((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) (cap_groups + 1));
     const size_t sh_dn = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (fast_dn)
+        launch_pdl(native_down_fast23_kernel, gl_dn, dim3(512), 0, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out, sh_d,
+                   (const block_q8_1*) sh_hq_p, sh_out, sh_ntok);
+    else
+#endif
     switch (L.d_type) {
         case 8:  launch_pdl(native_down_lds_sh9_kernel<8>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
         case 10: launch_pdl(native_down_lds_sh9_kernel<10>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;

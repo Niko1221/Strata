@@ -28,6 +28,9 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/qwen4_sm120_ops.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/sm120_fill_stats.hpp"
+#endif
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
@@ -6087,11 +6090,18 @@ bool native_q8_0_soa_sm120_multi(const void* x_q8_1, int n_in, int ncols,
 #endif
 }
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+bool native_q8w_multi(const void* x, int n_in, int T, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* w2, float* y2, int n2,
+                      void* stream);   // gdn_wide.cu
+#endif
 bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
                                    const void* w0, float* y0, int n0,
                                    const void* w1, float* y1, int n1,
                                    const void* w2, float* y2, int n2,
                                    void* stream) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (native_q8w_multi(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) return true;   // STRATA_DENSE_WIDE (gdn_wide.cu)
+#endif
     if (!q8_tc_exact_v2_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) {
         return false;
     }
@@ -6527,8 +6537,20 @@ static bool dense_i8_tc_q8_only_allow(int ggml_type, int n_out, int ncols) {
     return ggml_type == 8 || (ggml_type == 14 && n_out >= 16384);
 }
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+bool native_q8x_launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream);   // q8x_exact.cu, STRATA_Q8X=1
+bool native_q8w_launch(const void* w, const void* x, float* y, int n_in, int n_out, int T, void* stream);          // gdn_wide.cu, STRATA_DENSE_WIDE
+#endif
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (ggml_type == 8 && ncols <= 32 && g_multi_exact && native_q8w_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+    if (ggml_type == 8 && ncols <= 8 && g_multi_exact && native_q8x_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        strata::core::sm120_fill::hit(strata::core::sm120_fill::kQ8x);
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);
+        return;
+    }
+#endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
     if (ggml_type == 8 && q8_soa_sm120_mode() > 0 &&
         q8_soa_sm120_launch_single(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {

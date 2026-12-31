@@ -122,6 +122,10 @@ public:
     int type() const { return type_; }
     /// The table was placed in VRAM (STRATA_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.
     bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    const void* dev_table() const { return dev_; }   ///< the table as kernels read it (mapped host memory or VRAM)
+    size_t row_bytes() const { return row_; }
+#endif
 
 private:
     void* host_ = nullptr;

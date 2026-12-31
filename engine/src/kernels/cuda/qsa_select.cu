@@ -5556,7 +5556,14 @@ void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, con
     if (reach > fit || (turing_wide && counted && reach > 22528)) {   // past the register kernel's reach, or Turing's band
 #if !defined(__HIPCC__)
         const bool lsa_sample = dispatch_policy.lsa && nq <= TS_MAXQ && act_reach >= 32768 && topk_sample_on(dispatch_policy);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        // (block_topk_sample_kernel flags the queries it could not take in g_tk_fail, one table per device: of two prompt
+        // units on one card, STRATA_PP_TWIN, only the first uses it; the second's queries go to the wide kernel, the same ids)
+        const bool own_flags = strata::core::scratch_lane() == 0;
+        if (own_flags && ((counted && nq <= TS_MAXQ && reach > 28672 && topk_sample_on(dispatch_policy)) || lsa_sample)) {   // one read of the scores
+#else
         if (((counted && nq <= TS_MAXQ && reach > 28672 && topk_sample_on(dispatch_policy)) || lsa_sample)) {   // one read of the scores
+#endif
             block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
             block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         } else

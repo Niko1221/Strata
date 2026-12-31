@@ -7,6 +7,10 @@
 // stages or pipelined workers run on multiple GPUs inside one process.
 #pragma once
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/scratch_lane.hpp"
+#endif
+
 #include <cstdint>
 #include <mutex>
 #include <utility>
@@ -30,7 +34,11 @@ public:
         if (dev < 0 || dev >= MaxDevices || need <= 0) {
             return {nullptr, false, {}};
         }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        Slot& slot = slots_[scratch_slot(dev, MaxDevices)];   // (STRATA_PP_TWIN: one per prompt unit)
+#else
         Slot& slot = slots_[dev];
+#endif
         std::unique_lock<std::mutex> lock(slot.mu);
         if (slot.ptr != nullptr && need <= slot.cap) {
             return {slot.ptr, false, std::move(lock)};

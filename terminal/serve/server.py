@@ -6210,6 +6210,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         qwen4_kind.with_dense_arena_env(cfg, _q4_merged_args, env)     # A8: main-route tier or single-GPU GGUF on NVIDIA: dense projections in one VRAM slab (more expert slots)
         qwen4_kind.with_rtx30_exact_env(cfg, _q4_merged_args, env)      # one discrete RTX 30 (sm_86) card of 20 GiB or more: the engine's bit-exact kernels (STRATA_RTX30_Q4_EXACT=1; a name of the person's, =0 too, wins)
         kqp_default.with_kqp_default_env(cfg, _q4_merged_args, env)     # 0.2.34 X4: the KQP switches for parallel chats on a measured card with a W=128 package (serve/kqp_default.py; a name of the person's wins, =0 too)
+        kqp_default.with_spec_fit_env(cfg, _q4_merged_args, env)        # a single chat on an RTX 50 card, nobody chose a draft threshold: the engine's own draft rule and up to 5 drafts if every expert is on the card (the engine checks it)
         if sys.platform == "darwin" and cfg.get("backend") == "metal":
             qwen4_kind.with_kqp_metal_env(cfg, [], env, announce="kqp_metal" not in _KQP_METAL_SAID)    # a Mac, an engine with STRATA_KQP_METAL and a wide window: on (the person's value, 0 too, wins); said once
             _KQP_METAL_SAID.add("kqp_metal")
