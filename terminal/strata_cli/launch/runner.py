@@ -515,7 +515,7 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
     return cfg
 
 
-def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
+def apply_choices(cfg: dict, s: S.LaunchSettings, *, glimmer_draft: str | None = None) -> dict:
     """A copy of the installed run config with this launch's context, memory format and picture choice on its engine command, so the command
     the Advanced step shows is the one these choices run (the installed config only holds the choices it was installed with). Only the command
     preview and the comparison use this; the start itself goes through setup, which writes the same values."""
@@ -559,7 +559,10 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
                 i = args.index("--draft")
                 del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
         drafting_word = str(s.drafting or "").strip().lower()
-        if drafting_word == "off":
+        if glimmer_draft and s.mtp != "off":
+            cfg[GF.DRAFT_CONFIG_KEY] = glimmer_draft
+            put("--draft", glimmer_draft)
+        elif drafting_word == "off":
             cfg.pop(GF.DRAFT_CONFIG_KEY, None)
             while "--draft" in args:
                 i = args.index("--draft")
@@ -1555,8 +1558,13 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cargs_n += [_fl["mmproj"], str(vshard)]
                 cfg[_NF.VISION_CONFIG_KEY] = str(vshard)
         apply_nemochonk_choices(cfg, cargs_n, s)
-    if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
-        extra = {k: v for k, v in extra.items() if k != "--draft"}
+    if "--draft" in extra and not is_inkling:
+        # Glimmer takes a file path, while Inkling takes the words on and off.
+        draft_file = extra["--draft"]
+        if is_muse and s.mtp != "off" and draft_file.lower() not in ("", "on", "off", "yes", "no", "true", "false", "none"):
+            word_flags = word_flags - {"--draft"}     # Keep filename casing on case-sensitive filesystems.
+        else:
+            extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
     server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
     if is_qwen4 and s.vision in ("off", "no"):
@@ -1583,7 +1591,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         if isinstance(vision, dict) and vision:
             vision["max_tokens"] = s.vision_tokens
     if s.family == "glimmer" or str(cfg.get("arch") or "").lower() == "muse-glimmer":
-        cfg = apply_choices(cfg, s)
+        cfg = apply_choices(cfg, s, glimmer_draft=a_changes.get("--draft"))
     if str(cfg.get("arch") or "").lower() == "hy4-flash" and s.vision in ("on", "gpu", "cpu", "off"):
         cargs_h = [str(a) for a in cfg.get("args") or []]
         if s.vision == "off":
