@@ -18,6 +18,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +27,9 @@
 #include <mutex>
 
 #include "strata/core/emulate.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/scratch_lane.hpp"
+#endif
 
 namespace strata::prefill::dense_fp4_tc {
 namespace {
@@ -151,7 +156,7 @@ __global__ void __launch_bounds__(256) quant_f16_to_nvfp4_kernel(const uint16_t*
 __global__ void __launch_bounds__(NT, 2) dense_fp4_tc_kernel(const uint8_t* __restrict__ w_base,
                                                              const uint8_t* __restrict__ x_act,
                                                              float* __restrict__ Y, int N, int T, int K,
-                                                             int ldy, float beta) {
+                                                             int ldy, float beta, float weight_scale_2) {
 #if defined(STRATA_DENSE_FP4_DEV)
     __shared__ alignas(16) uint8_t s_wqs[2][BM * W_STRIDE]; // 2 * 6,144 = 12,288 B
     __shared__ alignas(16) uint8_t s_aqs[2][BN * A_STRIDE]; // 2 * 3,072 =  6,144 B
@@ -324,21 +329,25 @@ __global__ void __launch_bounds__(NT, 2) dense_fp4_tc_kernel(const uint8_t* __re
                     if (tok0 < T) {
                         if (row_lo < N) {
                             float* dst = Y + (size_t) tok0 * (size_t) ldy + row_lo;
-                            *dst = (beta == 0.0f) ? acc[i][n][0] : fmaf(beta, *dst, acc[i][n][0]);
+                            const float val = acc[i][n][0] * weight_scale_2;
+                            *dst = (beta == 0.0f) ? val : fmaf(beta, *dst, val);
                         }
                         if (row_hi < N) {
                             float* dst = Y + (size_t) tok0 * (size_t) ldy + row_hi;
-                            *dst = (beta == 0.0f) ? acc[i][n][2] : fmaf(beta, *dst, acc[i][n][2]);
+                            const float val = acc[i][n][2] * weight_scale_2;
+                            *dst = (beta == 0.0f) ? val : fmaf(beta, *dst, val);
                         }
                     }
                     if (tok1 < T) {
                         if (row_lo < N) {
                             float* dst = Y + (size_t) tok1 * (size_t) ldy + row_lo;
-                            *dst = (beta == 0.0f) ? acc[i][n][1] : fmaf(beta, *dst, acc[i][n][1]);
+                            const float val = acc[i][n][1] * weight_scale_2;
+                            *dst = (beta == 0.0f) ? val : fmaf(beta, *dst, val);
                         }
                         if (row_hi < N) {
                             float* dst = Y + (size_t) tok1 * (size_t) ldy + row_hi;
-                            *dst = (beta == 0.0f) ? acc[i][n][3] : fmaf(beta, *dst, acc[i][n][3]);
+                            const float val = acc[i][n][3] * weight_scale_2;
+                            *dst = (beta == 0.0f) ? val : fmaf(beta, *dst, val);
                         }
                     }
                 }
@@ -347,6 +356,7 @@ __global__ void __launch_bounds__(NT, 2) dense_fp4_tc_kernel(const uint8_t* __re
     }
 #else
     (void) w_base; (void) x_act; (void) Y; (void) N; (void) T; (void) K; (void) ldy; (void) beta;
+    (void) weight_scale_2;
 #endif
 }
 
@@ -358,12 +368,22 @@ struct DevState {
 };
 
 std::mutex g_mu;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+DevState g_dev[64];   // [device + 32 x lane]: it holds the activation buffer, which the GPU writes (STRATA_PP_TWIN)
+bool g_checked[64] = {};
+#else
 DevState g_dev[32];
 bool g_checked[32] = {};
+#endif
 
 DevState& dev_state(int dev) {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (!g_checked[dev]) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    const int slot = strata::core::scratch_slot(dev);
+#else
+    const int slot = dev;
+#endif
+    if (!g_checked[slot]) {
         DevState st;
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -382,11 +402,13 @@ DevState& dev_state(int dev) {
         } else {
             (void) cudaGetLastError();
         }
-        g_dev[dev] = st;
-        g_checked[dev] = true;
+        g_dev[slot] = st;
+        g_checked[slot] = true;
     }
-    return g_dev[dev];
+    return g_dev[slot];
 }
+
+std::atomic<int> g_enabled_override{-1};
 
 }  // namespace
 
@@ -401,7 +423,13 @@ bool available() {
     return dev_state(dev).ok;
 }
 
+void set_enabled_override(int mode) {
+    g_enabled_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
 bool enabled() {
+    const int ov = g_enabled_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0 && available();
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_DENSE_FP4");
         if (v == nullptr || v[0] == '\0') return 1;
@@ -411,8 +439,9 @@ bool enabled() {
 }
 
 bool gemm_f16_nvfp4(const uint16_t* X_f16, const void* W_nvfp4, float* Y, int64_t T, int64_t N, int64_t K,
-                    int64_t ldy, float beta, void* stream) {
+                    int64_t ldy, float beta, void* stream, float weight_scale_2) {
     if (!enabled()) return false;
+    if (!std::isfinite(weight_scale_2) || weight_scale_2 <= 0.0f) return false;
     if (T < 32 || N < 64 || K < 64 || (K & 63) != 0) return false;
     if (ldy <= 0) ldy = N;
 
@@ -424,28 +453,48 @@ bool gemm_f16_nvfp4(const uint16_t* X_f16, const void* W_nvfp4, float* Y, int64_
     DevState& st = dev_state(dev);
     if (!st.ok) return false;
 
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const int64_t nblk = T * (K / K_STEP);
     const size_t need = (size_t) nblk * ACT_BLK;
     uint8_t* x_act = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (need > st.act_cap || st.act_buf == nullptr) {
-            if (st.act_buf != nullptr) {
-                cudaFree(st.act_buf);
-                st.act_buf = nullptr;
-                st.act_cap = 0;
+    for (;;) {
+        uint8_t* old_buf = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (need <= st.act_cap && st.act_buf != nullptr) {
+                x_act = st.act_buf;
+                break;
             }
-            const size_t alloc = (need + 65535u) & ~(size_t) 65535u;
-            if (cudaMalloc((void**) &st.act_buf, alloc) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
-            st.act_cap = alloc;
+            old_buf = st.act_buf;
+            st.act_buf = nullptr;
+            st.act_cap = 0;
         }
-        x_act = st.act_buf;
+        if (old_buf != nullptr) {
+            (void) cudaStreamSynchronize(cs);
+            cudaFree(old_buf);
+        }
+        const size_t alloc = (need + 65535u) & ~(size_t) 65535u;
+        uint8_t* new_buf = nullptr;
+        if (cudaMalloc((void**) &new_buf, alloc) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (st.act_buf == nullptr) {
+            st.act_buf = new_buf;
+            st.act_cap = alloc;
+            x_act = new_buf;
+            break;
+        }
+        if (need <= st.act_cap) {
+            x_act = st.act_buf;
+            cudaFree(new_buf);
+            break;
+        }
+        // Another thread installed a smaller buffer; discard our unlaunched allocation and retry.
+        cudaFree(new_buf);
     }
 
-    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const unsigned qgrid = (unsigned) std::min<int64_t>((nblk + 7) / 8, 0x7fffffffLL);
     quant_f16_to_nvfp4_kernel<<<qgrid, 256, 0, cs>>>(X_f16, nblk, x_act);
 
@@ -453,7 +502,7 @@ bool gemm_f16_nvfp4(const uint16_t* X_f16, const void* W_nvfp4, float* Y, int64_
     const unsigned gy = (unsigned) std::min<int64_t>((N + BM - 1) / BM, 65535LL);
     const dim3 dgrid(gx, gy);
     dense_fp4_tc_kernel<<<dgrid, NT, 0, cs>>>(static_cast<const uint8_t*>(W_nvfp4), x_act, Y, (int) N, (int) T,
-                                              (int) K, (int) ldy, beta);
+                                              (int) K, (int) ldy, beta, weight_scale_2);
     if (cudaGetLastError() != cudaSuccess) return false;
 
     if (!st.logged) {

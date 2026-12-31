@@ -63,13 +63,19 @@ class PictureDefaults(unittest.TestCase):
         self.assertEqual(setup.VISION["gpu"]["reserve_mib"], 700)
 
     def test_one_rule_for_the_reader(self):
-        self.assertEqual(setup.IMAGES_GPU_ENCODER_MIN_VRAM_GB, VR.GPU_MIN_VRAM_GB)
+        # Mature Qwen3.8-Flash-Next keeps its 23.0 GiB cutoff untouched (VR.FLASH_NEXT_GPU_MIN_VRAM_GB).
+        self.assertEqual(setup.IMAGES_GPU_ENCODER_MIN_VRAM_GB, VR.FLASH_NEXT_GPU_MIN_VRAM_GB)
         for vram, want in ((8, "cpu"), (16, "cpu"), (22.0, "cpu"), (23.0, "gpu"), (23.48, "gpu"), (24, "gpu"), (32, "gpu"), (None, "gpu")):
-            self.assertEqual(VR.default_mode(vram), want)
-            self.assertEqual(VR.wanted("yes", vram), want)
+            self.assertEqual(VR.default_mode(vram, flash_next=True), want)
+            self.assertEqual(VR.wanted("yes", vram, flash_next=True), want)
             self.assertEqual(setup.hip_vision("yes", vram or 0.0), want if vram else "gpu")
         self.assertEqual(setup.hip_vision(None, 16.0), "cpu")
         self.assertEqual(setup.hip_vision("gpu", 16.0), "gpu")
+        # Active v0.2.47 engines default to Universal ALL-GPU Dynamic Elastic Vision across all VRAM sizes.
+        self.assertEqual(VR.GPU_MIN_VRAM_GB, 0.0)
+        for vram in (6, 8, 12, 16, 22.0, 23.99, 24, 32, None):
+            self.assertEqual(VR.default_mode(vram), "gpu")
+            self.assertEqual(VR.wanted("yes", vram), "gpu")
 
 class MacPictureDefaults(unittest.TestCase):
     """setup.py on a Mac: pictures on by default, on the Metal reader (strata_control/vision_reader.py)."""

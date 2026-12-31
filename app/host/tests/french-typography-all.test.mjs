@@ -3,14 +3,14 @@
 // pick, r3, sav, ui and upd kept a plain space. french-catalog.test.mjs only looks at the main catalog and the first add-on families.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const APP = join(here, '..', 'src', 'locales');
 const WEB = join(here, '..', '..', '..', 'terminal', 'serve', 'web', 'locales');
-const files = [...readdirSync(APP).filter(f => /(^|-)fr\.json$/.test(f)).map(f => join(APP, f)), join(WEB, 'fr.json')];
+const files = [...readdirSync(APP).filter(f => /(^|-)fr\.json$/.test(f)).map(f => join(APP, f)), ...(existsSync(WEB) ? [join(WEB, 'fr.json')] : [])];   // the web page of the engine is not in every copy of the tree
 
 const PLAIN = /(?<=\S) [;:?!]|« (?=\S)|(?<=\S) »/;
 

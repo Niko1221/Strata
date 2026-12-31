@@ -43,23 +43,22 @@ __device__ __forceinline__ iv8 wmma_i8(iv2 a, iv2 b, iv8 c) {
 }
 
 inline bool is_gfx12_device() {
-    static bool v = []() {
-        int dev = 0;
-        hipDeviceProp_t p{};
-        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&p, dev) != hipSuccess) return false;
-        return strncmp(p.gcnArchName, "gfx12", 5) == 0;
-    }();
-    return v;
+    return hy4_is_gfx12();
 }
 
 // Runtime knob (gfx12 only): 0 = FP16 WMMA, 1 = 1-term INT8 WMMA, 2 = 2-term INT8 WMMA.
+// Evaluated per active device so mixed RDNA4 + non-RDNA4 --gpus pairs never launch gfx12 INT8 WMMA on a non-gfx12 peer!
 inline int& int8_wmma_mode() {
-    static int v = []() {
-        if (!is_gfx12_device()) return 0;
+    static int v[64];
+    static bool init[64] = {};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) dev = 0;
+    if (!init[dev]) {
         const char* e = getenv("HY4_INT8_WMMA");
-        return e ? atoi(e) : 0;
-    }();
-    return v;
+        v[dev] = hy4_is_gfx12(dev) ? (e ? atoi(e) : 0) : 0;
+        init[dev] = true;
+    }
+    return v[dev];
 }
 
 // LDS int8 codebook for S1.25 (32 entries x 4 int8 = 32 uint32 = 128 B)

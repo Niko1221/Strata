@@ -32,6 +32,6 @@ export function NativeTuneBadge({ model, resourceProfile, vision }: { model: str
             <Btn size="sm" variant="ghost" disabled={busy} onClick={() => void flip(() => tuneOff(model, resourceProfile, vision))}>{tr("Switch off")}</Btn></>
             : <>{tr("Your tuning is off. The standard settings are used.")}{' '}
             <Btn size="sm" variant="ghost" disabled={busy} onClick={() => void flip(() => tunePresetAction(status.last_active!.id, 'apply'))}>{tr("Switch on")}</Btn></>}
-        {error ? <span className="inline-error" role="alert"> {error}</span> : null}
+        {error ? <span className="inline-error" role="alert"> {tr(error)}</span> : null}
     </span></p>;
 }

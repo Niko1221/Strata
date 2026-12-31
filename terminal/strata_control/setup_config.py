@@ -184,6 +184,7 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
     hipblaslt_table = lib.hipblaslt_table
     home = lib.home
     is_gb10 = lib.is_gb10
+    is_thor = lib.is_thor
     is_wsl = lib.is_wsl
     kv_streaming_need_gb = lib.kv_streaming_need_gb
     kv_streaming_ram_gb = lib.kv_streaming_ram_gb
@@ -263,6 +264,11 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         # decode on English prompts here (16 samples a cell, 90% interval [1.018, 1.049])
         say("  Tip: for English or code only, --draft-vocab en measured +3.1% decode on this part (the default keeps Chinese, Japanese "
             "and Korean drafts).")
+    elif is_thor(gpu):
+        # a Jetson AGX Thor: one memory as well, so the same mapping. The Spark's other settings were measured on that part only and stay off here
+        args += ["--mmap-experts"]
+        ok("unified memory: the experts are read from the model files in place (--mmap-experts), so the GPU's cache holds them "
+           "instead of a second copy in RAM")
     disk = None if is_wsl() else rotational_disk(ple)  # #605 (WSL's virtual disk says rotational)
     if disk:
         tensor = None if ready else next((t for t in GGUFFile(ple).tensors if t.name == "per_layer_token_embd.weight"), None)

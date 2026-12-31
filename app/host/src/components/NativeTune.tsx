@@ -85,7 +85,7 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
         // A tuning measured on an older engine is not applied on its own (Control, state hard); the same short check the soft case offers makes it usable again (A19).
         const olderEngine = !!active && status?.state === 'hard' && (status.reasons ?? []).some(r => /tuned on an older engine/i.test(r));
         body = <div className="stack">
-            {error ? <p className="small inline-error" role="alert">{error}</p> : null}
+            {error ? <p className="small inline-error" role="alert">{tr(error)}</p> : null}
             {block === 'loading' ? <p className="small muted">{tr("Checking for saved tunings\u2026")}</p> : active ? <div><p className="strong">{tr("Saved tuning in use: {0}", [active.name])}</p>
                 {active.gain_pct ? <p className="small muted">{tr("+{0}% faster answers", [Math.round(active.gain_pct)])}</p> : null}
                 {notice(active.answers?.class, active.answers?.default_repeatable)}

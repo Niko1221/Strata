@@ -15,10 +15,12 @@
  * Requires the dev server and a cached Chromium. The bundled ffmpeg that ships
  * with Playwright is used to extract frames.
  */
+import assert from 'node:assert/strict';
+import { preparePage, screens, visit } from './ui-fixture.mjs';
 import { chromium } from 'playwright-core';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, mkdirSync, rmSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { requireChromium } from './browser.mjs';
@@ -32,9 +34,9 @@ mkdirSync(TMP, { recursive: true });
 const executablePath = requireChromium();
 
 const ffmpeg = [
+  process.env.STRATA_FFMPEG, '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg',
   join(homedir(), 'Library/Caches/ms-playwright/ffmpeg-1011/ffmpeg-mac'),
-  '/opt/homebrew/bin/ffmpeg',
-].find((p) => existsSync(p));
+].find((p) => p && existsSync(p));
 
 if (!executablePath) {
   console.error('No cached Chromium found.');
@@ -57,9 +59,10 @@ async function clip(browser, name, script) {
     recordVideo: { dir, size: { width: W, height: H } },
   });
   const page = await context.newPage();
+  page.setDefaultTimeout(5000);
   page.on('pageerror', (e) => failures.push(`${name}: page error — ${e.message}`));
-  await page.goto(`${BASE}/#/chat`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(1200);
+  await preparePage(page, 'light');
+  await visit(page, BASE, name === 'drawer-toggle' ? 'tasks' : name === 'disclosure' ? 'settings' : 'chat', 'light');
   // Recording starts at context creation, so the first second is page load.
   // Each clip reports when its interaction actually happened, and frames are
   // sampled from that window — otherwise every sheet shows an idle app.
@@ -124,97 +127,84 @@ sheet.save(out)
 const browser = await chromium.launch({ executablePath, args: ['--no-sandbox'] });
 console.log('recording interactions\n');
 
+const newTask = page => page.getByRole('button', { name: 'New task', exact: true }).first();
+const taskField = '.task-editor input[name=title]';
+const paletteField = '.modal[data-open=true] input';
+async function focusVisible(page, selector) {
+  await page.waitForFunction(selector => document.activeElement?.matches(selector), selector, { timeout: 1800 });
+}
+
 const clips = {
-  'route-change': async (page) => {
-    await page.keyboard.press('Meta+3');
-    await page.waitForTimeout(700);
-    await page.keyboard.press('Meta+5');
-    await page.waitForTimeout(700);
-  },
-  'drawer-toggle': async (page) => {
-    await page.click('button.nav-new');
-    await page.waitForTimeout(400);
-    await page.getByRole('button', {name:'Add a task',exact:true}).click();
+  'route-change': async page => {
+    await page.keyboard.press('ControlOrMeta+Alt+3');
+    await page.locator(screens.serving).waitFor();
     await page.waitForTimeout(600);
-    await page.getByRole('button', {name:/Close .*task/i}).click();
+    await page.keyboard.press('ControlOrMeta+Alt+7');
+    await page.locator(screens.skills).waitFor();
     await page.waitForTimeout(600);
   },
-  'palette-toggle': async (page) => {
-    await page.keyboard.press('Meta+k');
-    await page.waitForTimeout(600);
+  'drawer-toggle': async page => {
+    await newTask(page).click();
+    await focusVisible(page, taskField);
+    await page.waitForTimeout(450);
     await page.keyboard.press('Escape');
-    await page.waitForTimeout(600);
+    await page.locator('.task-editor').waitFor({ state: 'hidden' });
+    await page.waitForTimeout(450);
   },
-  disclosure: async (page) => {
-    await page.click('button.nav-new');
-    await page.waitForTimeout(300);
-    await page.fill('textarea', 'read the readme');
-    await page.keyboard.press('Enter');
-    await page.waitForTimeout(7000);
-    const details = page.locator('.st-collapse').first();
-    if (await details.count()) {
-      await details.locator('summary').click();
-      await page.waitForTimeout(400);
-      await details.locator('summary').click();
-      await page.waitForTimeout(500);
-    }
+  'palette-toggle': async page => {
+    await page.keyboard.press('ControlOrMeta+k');
+    await focusVisible(page, paletteField);
+    await page.waitForTimeout(450);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(450);
+  },
+  disclosure: async page => {
+    const details = page.locator('.settings-scroll details.disclosure:visible').first();
+    const summary = details.locator('summary').first();
+    await summary.click();
+    assert.equal(await details.evaluate(el => el.open), true);
+    await page.waitForTimeout(450);
+    await summary.click();
+    assert.equal(await details.evaluate(el => el.open), false);
+    await page.waitForTimeout(450);
   },
 };
 
 for (const [name, script] of Object.entries(clips)) {
-  const result = await clip(browser, name, script);
-  if (result && typeof result === 'object') {
-    console.log(`  ${name}: sampling ${result.window.from.toFixed(2)}s–${result.window.to.toFixed(2)}s`);
-    await contactSheet(name, result.frames);
+  try {
+    const result = await clip(browser, name, script);
+    if (result?.frames) await contactSheet(name, result.frames);
+  } catch (error) {
+    failures.push(name + ': ' + error.message.split('\n')[0]);
   }
 }
 
-/* ---------------------------------------------------- interruptibility ---- */
-
-/**
- * Open a surface, reverse it mid-flight, and confirm it comes to rest in the
- * reversed state. A queued or keyframe-driven animation fails this: it finishes
- * the entrance first and only then plays the exit.
- */
-async function reversesMidFlight(label, open, close, readState) {
+/** Focus must land inside before Escape, then return to the exact opener. */
+async function reversesMidFlight(label, route, opener, open, selector, surface) {
   const page = await browser.newPage({ viewport: { width: W, height: H } });
-  await page.goto(`${BASE}/#/chat`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(1200);
-  await open(page);
-  await page.waitForTimeout(60); // deliberately inside the entrance
-  await close(page);
-  await page.waitForTimeout(500); // longer than any transition on the scale
-  const settled = await readState(page);
-  await page.close();
-  if (!settled) failures.push(`${label}: did not settle in the reversed state`);
-  console.log(`  ${label}: reversed mid-flight — ${settled ? 'settled closed' : 'STUCK OPEN'}`);
+  try {
+    await preparePage(page, 'light');
+    await visit(page, BASE, route, 'light');
+    const trigger = opener(page);
+    await trigger.focus();
+    await open(page);
+    await focusVisible(page, selector);
+    await page.waitForTimeout(45);
+    await page.keyboard.press('Escape');
+    await page.locator(surface).waitFor({ state: 'hidden', timeout: 700 });
+    await page.waitForTimeout(340);
+    assert.ok(await trigger.evaluate(el => el === document.activeElement && !el.closest('[inert]')));
+    console.log('  ' + label + ' closed and restored focus');
+  } catch (error) {
+    failures.push(label + ': ' + error.message.split('\n')[0]);
+  } finally { await page.close(); }
 }
 
-/* A step that throws must still leave the other checks reported — a crash
-   before the summary tells the reader nothing about what did pass. */
 try {
-  await reversesMidFlight(
-    'task dialog',
-    (p) => p.click('button.nav-new').then(() => p.waitForTimeout(300)).then(() => p.getByRole('button', {name:'Add a task',exact:true}).click()),
-    (p) => p.getByRole('button', {name:/Close .*task/i}).click(),
-    (p) =>
-      p.evaluate(() => {
-        const el = document.querySelector('.dialog-layer');
-        if (!el) return true;
-        return getComputedStyle(el).visibility === 'hidden';
-      }),
-  );
-
-  await reversesMidFlight(
-    'command palette',
-    (p) => p.keyboard.press('Meta+k'),
-    (p) => p.keyboard.press('Escape'),
-    (p) =>
-      p.evaluate(() => {
-        const el = document.querySelector('.modal');
-        return !!el && !el.matches('[data-open="true"]') && getComputedStyle(el).visibility === 'hidden';
-      }),
-  );
+  await reversesMidFlight('task dialog', 'tasks', newTask,
+    p => p.keyboard.press('Enter'), taskField, '.task-editor');
+  await reversesMidFlight('command palette', 'chat', p => p.locator('.nav-new'),
+    p => p.keyboard.press('ControlOrMeta+k'), paletteField, '.modal');
 
   /**
    * One loop per region.
@@ -230,34 +220,20 @@ try {
    */
   async function loopBudget(route, theme) {
     const page = await browser.newPage({ viewport: { width: 1512, height: 1110 } });
-    await page.goto(`${BASE}/#/${route}`, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(1500);
-    if (theme === 'dark') {
-      /* Set the theme the way the app does rather than by clicking a control a
-         modal may be covering — the setup screen renders one over the whole
-         window, and clicking through it timed out. */
-      await page.evaluate(() => {
-        const raw = JSON.parse(localStorage.getItem('strata.prefs.v2') ?? '{}');
-        localStorage.setItem('strata.prefs.v2', JSON.stringify({ ...raw, theme: 'dark' }));
-      });
-      await page.reload({ waitUntil: 'domcontentloaded' });
-      await page.waitForTimeout(1200);
-    }
+    await preparePage(page, theme);
+    await visit(page, BASE, route, theme);
     const out = await page.evaluate(() => {
-      const loops = [...document.querySelectorAll('*')].filter((el) => {
-        const cs = getComputedStyle(el);
-        if (!cs.animationIterationCount.split(',').some((v) => v.trim() === 'infinite')) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden';
-      });
+      const loops = document.getAnimations()
+        .filter(a => a.playState === 'running' && a.effect?.getTiming().iterations === Infinity)
+        .map(a => a.effect.target)
+        .filter(el => el?.getClientRects().length && !el.closest('[inert]') && getComputedStyle(el).visibility === 'visible');
       const regions = new Map();
       for (const el of loops) {
         const region =
           el.closest('.st-card, .st-drawer, section, aside, table') ?? document.querySelector('.main__body') ?? document.body;
-        const label = region.className?.toString().split(' ').slice(0, 2).join('.') || region.tagName.toLowerCase();
-        regions.set(label, (regions.get(label) ?? 0) + 1);
+        regions.set(region, (regions.get(region) ?? 0) + 1);
       }
-      return [...regions.entries()].map(([label, n]) => ({ label, n }));
+      return [...regions].map(([el, n]) => ({ label: el.className?.toString() || el.tagName, n }));
     });
     await page.close();
     return out;
@@ -265,8 +241,11 @@ try {
 
   for (const theme of ['light', 'dark']) {
     // Every route a reader can reach, not just the ones the reverse checks visit.
-  for (const route of ['chat', 'models', 'tuning', 'monitor', 'serving', 'workspace', 'skills', 'settings', 'setup']) {
-      const regions = await loopBudget(route, theme);
+    for (const route of Object.keys(screens)) {
+      const regions = await loopBudget(route, theme).catch(error => {
+        failures.push(theme + ' · ' + route + ': ' + error.message.split('\n')[0]);
+        return [];
+      });
       const over = regions.filter((r) => r.n > 1);
       for (const r of over) failures.push(`${theme} · ${route}: ${r.n} loops at once in "${r.label}"`);
     }
@@ -285,7 +264,7 @@ console.log(
     ? `\nmotion: ${failures.length} failure(s)\n  ${failures.join('\n  ')}`
     : [
         '',
-        'motion: every surface reverses mid-flight',
+        'motion: task editor and palette reverse with focus restored',
         'motion: one loop per region on every screen, both themes',
       ].join('\n'),
 );

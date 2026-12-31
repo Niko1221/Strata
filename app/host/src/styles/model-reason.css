@@ -1,0 +1,35 @@
+.model-reason, .model-ssd-note {
+    display: block;
+    font: 400 var(--st-fs-sm)/1.5 var(--st-font);
+    color: var(--st-ink-muted);
+    overflow-wrap: anywhere;
+}
+.model-reason summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 26px;
+    cursor: pointer;
+    list-style: none;
+    border-radius: 5px;
+    color: var(--st-ink-soft);
+}
+.model-reason summary::-webkit-details-marker { display: none; }
+.model-reason summary:hover { color: var(--st-ink); }
+.model-reason summary:focus-visible { outline: 2px solid var(--st-ink-muted); outline-offset: 3px; }
+.model-reason summary svg { transform: rotate(-90deg); transition: transform var(--st-t-control) var(--st-ease-standard); }
+.model-reason[open] summary svg { transform: rotate(0deg); }
+:root[dir=rtl] .model-reason:not([open]) summary svg { transform: rotate(90deg); }
+.model-reason div { display: grid; gap: 3px; margin-block: 4px; }
+.chat-welcome .model-reason { margin-top: 6px; max-width: min(100%, 464px); }
+.chat-welcome .model-ssd-note { margin-top: 10px; }
+
+.chat-welcome .model-reason[open] div {
+    padding: 8px 12px;
+    text-align: start;
+    border-inline-start: 1px solid var(--st-line);
+    color: var(--st-ink-soft);
+}
+@media (prefers-reduced-motion: reduce) {
+    .model-reason summary svg { transition: none; }
+}

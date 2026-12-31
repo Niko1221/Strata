@@ -55,9 +55,14 @@
 
 namespace strata::cuda_provider { struct WindowPlan; class DeviceProviders; class Provider; }
 
+namespace strata::execution { struct CompiledEngine; }
 namespace strata::core {
 
 class PeerExperts;
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+class Tp2Comm;
+class Tp2Worker;
+#endif
 
 /// 0.1.43 (STRATA_ADAPT_OVERLAP): the adaptive tier's copies still landing while a decode window runs.  The window's
 /// residency tables are the baseline's (the swapped-in experts are resident from the window's first layer), but their
@@ -116,6 +121,8 @@ public:
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     void bind_providers(const cuda_provider::DeviceProviders& providers) { providers_ = &providers; }
 #endif
+    void bind_compiled_engine(const execution::CompiledEngine* engine) noexcept { compiled_engine_ = engine; }
+    const execution::CompiledEngine* compiled_engine() const noexcept { return compiled_engine_; }
     Verifier() = default;
     explicit Verifier(const execution::RuntimePolicy& policy):selector_op_(policy.selector){}
     ~Verifier();
@@ -128,6 +135,35 @@ public:
     float* h_ymiss() const { return h_ymiss_; }
     void set_peer(PeerExperts* peer, int parity = 0);
     bool peer_autonomous() const { return peer_autonomous_; }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    /// TP=2 (q4_lite CUDA): configure this Verifier as Rank 0 or Rank 1 sharing `comm`.
+    /// Must be called before init(). On Rank 0, `peer_ver` and `peer_worker` drive Rank 1 concurrently.
+    void set_tp2(int rank, Tp2Comm* comm, Verifier* peer_ver, Tp2Worker* peer_worker,
+                 bool all_combined_resident, const int32_t* combined_d_res = nullptr,
+                 const int32_t* combined_h_res = nullptr) {
+        tp2_rank_ = rank;
+        tp2_comm_ = comm;
+        tp2_peer_ = peer_ver;
+        tp2_worker_ = peer_worker;
+        tp2_all_combined_ = all_combined_resident;
+        tp2_combined_d_res_ = combined_d_res;
+        tp2_combined_h_res_ = combined_h_res;
+    }
+    bool tp2_on() const { return (tp2_rank_ == 0 || tp2_rank_ == 1) && tp2_comm_ != nullptr; }
+    bool tp2_prepare_capture(int T, int64_t pos0, std::string& err,
+                             const strata::spec::TreePlan* tree = nullptr,
+                             const strata::spec::TreePlan16* tree16 = nullptr);
+    bool tree_graph_ready(int T, int sel = -1) const {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (T < 1 || T > strata::spec::TreePlan16::kMaxT) return false;
+        const int s = (sel == 0 || sel == 1) ? sel : sel_long_;
+        return (ar_off_ ? exec_tree_nr_[s][T] : exec_tree_[s][T]) != nullptr;
+#else
+        (void) T; (void) sel;
+        return false;
+#endif
+    }
+#endif
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
@@ -157,12 +193,13 @@ public:
     /// Diagnostic (STRATA_UBTREE=4): use sequential gdn_step_norm_multi inside tree capture (linear chains only).
     void set_tree_seq_gdn(bool on) { tree_seq_gdn_ = on; }
     /// Returns true if the linear CUDA graph for width T (current sel_long_/ar_off_ mode) is already captured.
-    bool linear_graph_ready(int T) const {
+    bool linear_graph_ready(int T, int sel = -1) const {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if (T < 1 || T > strata::kernels::kVerifyLongT) return false;
-        return (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr;
+        const int s = (sel == 0 || sel == 1) ? sel : sel_long_;
+        return (ar_off_ ? exec_nr_[s][T] : exec_[s][T]) != nullptr;
 #else
-        (void) T;
+        (void) T; (void) sel;
         return false;
 #endif
     }
@@ -189,7 +226,7 @@ public:
     /// Row t of the last window (a batch window: each slot's own rows) held a non-finite logit.
     bool nonfinite_in(int t) const {
         if (next_ != nullptr && !last_stage()) return next_->nonfinite_in(t);
-        return t >= 0 && t < 32 && ((nf_mask_ >> t) & 1u) != 0;
+        return t >= 0 && t < strata::kernels::kVerifyMaxT && nf_rows_[t] != 0;
     }
     static bool nan_guard_on();
     /// The most tokens one window holds (`init`'s `max_t`; 0 before it).
@@ -391,6 +428,15 @@ public:
     /// its first use, and again after an eviction).  A round timed across a change of this number held a capture, tens
     /// of milliseconds that are not the round's cost: the pipelined slot groups' draft policy leaves such times out.
     static uint64_t graphs_made() { return graphs_made_counter().load(std::memory_order_relaxed); }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    /// STRATA_CHATS_DRAFTS: this row layout has its graphs (running it captures nothing).
+    bool batch_layout_ready(const int* rows, int S) const {
+        const auto it = exec_bm_.find(bkey(rows, S, 0));
+        return it != exec_bm_.end() && it->second != nullptr;
+    }
+    /// STRATA_CHATS_WARM: capture the graphs of a row layout now.  Nothing runs; the slots only need their addresses.
+    bool prepare_batch(const int* rows, int S, std::string& err);
+#endif
 
     // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP
     // [base, base + S) is launched on ONE stage with its commit right behind it on the stage's stream (a batch window
@@ -598,6 +644,9 @@ public:
     /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
     void set_no_pcie_share(bool on) { no_pcie_share_ = on; }
     bool device_hits_active() const {
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (tp2_on()) return true;
+#endif
         return device_hits_ && no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
                adapt_gate_ == nullptr && m_bal_ == nullptr;
     }
@@ -636,6 +685,10 @@ public:
     std::string profile_by_t_report();
     /// STRATA_ROUTE_STATS=1: per window size, the routed experts per layer: distinct, and new per row (not in the rows before it). Resets.
     std::string route_stats_report();
+#if defined(STRATA_Q4_LITE)
+    /// Re-upload device slot offsets and invalidate captured graphs after BankedSlabs shrink/grow changes slab pointers.
+    void refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots);
+#endif
 
 private:
     const GreenPartition* green_ = nullptr;
@@ -912,6 +965,7 @@ private:
 #else
     bool record_window(int T, cudaStream_t cs, std::string& err);
 #endif
+    const execution::CompiledEngine* compiled_engine_ = nullptr;
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -948,6 +1002,11 @@ private:
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    cudaStream_t loader_cs_ = nullptr;   // STRATA_L2_LOADER: the kernel beside the window (verify_kernels.hpp, l2_loader)
+    cudaEvent_t ev_loader_ = nullptr;
+    bool loader_open_ = false;           // the window being recorded has it, and cs_ has not joined it yet
+#endif
     cudaStream_t pc_cs_ = nullptr;   // STRATA_PCIE_SIDE=1: PCIe expert share beside the VRAM hit experts
     cudaEvent_t ev_pc_fork_ = nullptr, ev_pc_join_ = nullptr;
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
@@ -1030,11 +1089,16 @@ private:
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
+#ifdef STRATA_Q4_LITE
+    // F3: shared per-device zero-copy mapped null-expert counter (O(1) post-sync check, 0 CUDA calls)
+    volatile uint32_t* h_null_hits_ = nullptr;
+    bool check_null_expert_hits(int T, int64_t pos0, std::string& err);
+#endif
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
-    int nf_row_ = -1;                     ///< nonfinite_row()
-    int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
-    uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
-    void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
+    int nf_row_ = -1;                                          ///< nonfinite_row()
+    int64_t nf_pos_ = -1;                                      ///< nonfinite_pos()
+    uint8_t nf_rows_[strata::kernels::kVerifyMaxT] = {};       ///< nonfinite_in(): 1 per row (A20, supports >32 rows)
+    void note_nonfinite(int T, const int64_t* pos_b);          ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
@@ -1086,6 +1150,15 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    int tp2_rank_ = -1;
+    Tp2Comm* tp2_comm_ = nullptr;
+    Verifier* tp2_peer_ = nullptr;
+    Tp2Worker* tp2_worker_ = nullptr;
+    bool tp2_all_combined_ = false;
+    const int32_t* tp2_combined_d_res_ = nullptr;
+    const int32_t* tp2_combined_h_res_ = nullptr;
+#endif
 
     // device
     void* arena_ = nullptr;
@@ -1105,6 +1178,9 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    uint32_t* qsx_ctr_ = nullptr;                             ///< STRATA_QSA_INDEX_FUSE: the fused indexer launch's arrival counters (else null)
+#endif
     int32_t* sel_ = nullptr;
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;

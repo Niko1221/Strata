@@ -9,6 +9,7 @@ import { bundledPython, controlEnvironment, createControl, findControl, runCli, 
 import { checkComponentUpdates, engineFirstRun } from '../server/updates.mjs';
 import { createAppUpdater } from '../server/app-updater.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
+import { packagedGpu } from './helpers/packaged-gpu.mjs';
 
 const isWin = process.platform === 'win32';
 
@@ -176,7 +177,10 @@ test('the Settings update check maps the feed to the existing result shape', asy
   result = await checkComponentUpdates({ control: make(report()), appUpdater, appVersion: '0.1.0' });
   assert.equal(result.strata.status, 'available');
   assert.equal(result.strata.latestVersion, '0.2.0');
-  assert.match(result.strata.message, /new version of Strata is available\. Faster starts/);
+  assert.match(result.strata.message, /new version of Strata is available/);
+  assert.doesNotMatch(result.strata.message, /Faster starts/);
+  assert.equal(result.strata.review.notes, 'Faster starts.');
+  assert.equal(result.strata.review.signed, false);
 });
 
 test('Settings offers one engine update for the installed model engines Control can update', async () => {
@@ -301,7 +305,7 @@ function fixture({ withApp = false, update, appInstall, beforeUpdate } = {}) {
     check: async () => ({ available: true, version: '0.2.0' }),
     install: appInstall ?? (async ({ onProgress }) => { calls.push(['app-install']); onProgress({ downloaded: 50, total: 100 }); return { state: 'done' }; }),
   } : null;
-  const native = createNativeControl({ control, appUpdater, beforeUpdate, directory: data, spawnProcess: (...args) => { if (!args[1]?.some(a => String(a).endsWith('strata_mcp.py'))) spawned.push(args); throw new Error('no process but the installer tool (Control strata_mcp.py, absent in this fixture) may be started by the host in packaged mode'); }, fetcher: async () => Response.json({}), requests: () => [] });
+  const native = createNativeControl({ control, appUpdater, beforeUpdate, directory: data, ...packagedGpu({ unexpected: spawned }), fetcher: async () => Response.json({}), requests: () => [] });
   return { native, calls, spawned, data, control, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 const finish = async (native, id) => { for (let i = 0; i < 400; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };

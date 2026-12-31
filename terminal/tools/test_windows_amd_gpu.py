@@ -68,8 +68,9 @@ class Adapters(unittest.TestCase):
                          ["AMD Radeon(TM) Graphics", "AMD Radeon RX 6900 XT"])
 
     def test_the_integrated_radeon_is_left_out_beside_a_card(self):
-        self.assertEqual([c["name"] for c in T.windows_amd_cards(self.read([IGPU, CARD], "amd"))], ["AMD Radeon RX 6900 XT"])
-        self.assertEqual([c["name"] for c in T.windows_amd_cards(self.read([IGPU], "amd"))], ["AMD Radeon(TM) Graphics"])
+        with mock.patch.object(T, "_dx_amd_lists", return_value=(set(), set())):
+            self.assertEqual([c["name"] for c in T.windows_amd_cards(self.read([IGPU, CARD], "amd"))], ["AMD Radeon RX 6900 XT"])
+            self.assertEqual([c["name"] for c in T.windows_amd_cards(self.read([IGPU], "amd"))], ["AMD Radeon(TM) Graphics"])
 
     def test_off_windows_nothing(self):
         with mock.patch.object(T.os, "name", "posix"):

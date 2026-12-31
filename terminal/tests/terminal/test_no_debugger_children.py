@@ -161,7 +161,7 @@ class EntryPointsSetItForEveryChild(unittest.TestCase):
 # listed here (and, when it starts a Strata program - the engine, the picture reader, sd-cli, setup, a worker - it builds its environment with
 # quiet_crash_env or inherits the one an entry point set).
 STRATA_PROGRAMS = {
-    "serve/server.py": 8,              # the engine, the picture reader (env from child_env / vision_env), the strata-device probe, before_load commands, Muse and shape --export-tokenizer (quiet_crash_env);
+    "serve/server.py": 9,              # the engine, the picture reader (env from child_env / vision_env), strata-device probes (hip_probe_devices + hip_resolve_card_devices #10245), before_load commands, Muse and shape --export-tokenizer (quiet_crash_env);
                                        # ldd on the HIP engine (which rocBLAS it loads: rocblas_library_dir, read-only, nothing of ours)
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
     "serve/images.py": 1,              # sd-cli (image_env)
@@ -183,8 +183,9 @@ STRATA_PROGRAMS = {
     "serve/ling32_kind.py": 1,         # `strata-ling32 --info <model> --kv` before a Ling-3.2-Air start (drafter, images, tiers); env through quiet_crash_env
     "serve/qwen4_kind.py": 2,          # `<q4_lite engine> --info <model> --kv` before a Qwen4-35B-A3B start (drafter, images) and `<engine> --features` (the picture flag: which options the engine takes); env through quiet_crash_env
     "strata_control/native_helpers.py": 1,  # an opted-in native helper (strata-<name>, no ggml; inherits)
-    "strata_control/local_engine.py": 1,  # the added build's --version check (#5114, quiet_crash_env)
-    "strata_control/updater.py": 4,       # --version probes and the AMD test start's strata-device probe (inherit)
+    "strata_control/local_engine.py": 3,  # the added build's --version check (#5114), its --geometry and its --expert-support question, all quiet_crash_env
+    "strata_control/engine_update.py": 1, # post-control-update handover child (handover._child_env)
+    "strata_control/updater.py": 6,       # --version probes, AMD strata-device probe, and probe_gpu_runtime's strata-device + hipGetDeviceCount probes (quiet_crash_env)
     "strata_cli/bench_standard.py": 2,    # `strata.py serve` (inherits: cli.main sets it) + taskkill
     "strata_cli/topo_cmd.py": 1,          # `strata topo`: the engine package's strata-topo probe (quiet_crash_env on its environment)
     "strata_cli/launch/runner.py": 2,     # setup.py and the other children (_env)
@@ -193,15 +194,15 @@ STRATA_PROGRAMS = {
     "strata_cli/drafting_cmd.py": 1,      # setup.py --refresh-draft-layer (main sets the quiet env)
     "strata_cli/tier_update_cmd.py": 1,   # setup.py --update-tier (main sets the quiet env)
     "strata_cli/route_move_cmd.py": 1,    # setup.py --move-to-main (main sets the quiet env, like --update-tier)
-    "setup.py": 21,                      # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref) and the
+    "setup.py": 22,                      # builds, engine probes (including Windows AMD strata-device.exe probe #10245), the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref) and the
                                           # re-run of the pulled setup.py (it inherits main's environment, Q6); vm_stat on macOS (free RAM for the
                                           # Inkling planner, #6662: read-only, nothing of ours)
 }
 OTHER_PROGRAMS = {
     "serve/oomd_pacer.py": 1,            # systemctl (read-only: is systemd-oomd active, its limit)
     "serve/mcp.py": 2,                 # the person's MCP servers and taskkill
-    "serve/telemetry.py": 3,           # sysctl, a Metal tool, PowerShell's Get-PnpDevice (the Windows AMD PCIe link, #4884)
-    "strata_control/doctor.py": 1,
+    "serve/telemetry.py": 4,           # sysctl, a Metal tool, PowerShell's Get-PnpDevice (the Windows AMD PCIe link, #4884), GPU telemetry probe
+    "strata_control/doctor.py": 2,
     "strata_control/engine_component.py": 4,   # nvidia-smi, powershell, lspci-style probes
     "strata_control/gpu_roles.py": 1,          # python -c
     "strata_control/hy4_flash.py": 1,         # nvidia-smi (free memory of the card the expert pool is sized for)
@@ -213,6 +214,7 @@ OTHER_PROGRAMS = {
     "strata_control/tune_machine.py": 3,       # sysctl, vm_stat, a probe
     "strata_cli/bench_facts.py": 1,            # a tool for the facts
     "strata_cli/launch/access.py": 5,          # tunnel programs, powershell, ps
+    "strata_control/hy4_flash.py": 2,          # xpu-smi and nvidia-smi free VRAM probes
 }
 
 _SUBPROCESS = {"Popen", "run", "call", "check_output", "check_call"}

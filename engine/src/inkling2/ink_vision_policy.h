@@ -19,12 +19,14 @@
 
 namespace ink2 {
 
-// Same number as strata_control/vision_reader.py GPU_MIN_VRAM_GB.
-constexpr double kVisionGpuMinGiB = 23.5;
-// Qwen's idle time before the elastic reader gives its VRAM back.
+// Universal ALL-GPU Dynamic Elastic Vision: GPU reader default on ALL GPUs (6..96 GB + Multi-GPU + UMA) across
+// CUDA, HIP, SYCL, and Metal, with 0 MiB idle VRAM and automatic CPU fallback on OOM or --vision-reader cpu.
+// Same constants as strata_control/vision_reader.py (GPU_MIN_VRAM_GB, INTEL_GPU_READER_BY_DEFAULT).
+constexpr double kVisionGpuMinGiB = 0.0;
+// Qwen's idle time before the elastic reader gives its VRAM back (when warm-kept on spare-VRAM GPUs).
 constexpr int kVisionIdleSecondsDefault = 120;
 // Same as strata_control/vision_reader.py INTEL_GPU_READER_BY_DEFAULT.
-constexpr bool kVisionIntelGpuByDefault = false;
+constexpr bool kVisionIntelGpuByDefault = true;
 
 enum class VisionAsk { Auto, Gpu, Cpu };
 
@@ -62,7 +64,7 @@ inline VisionPlan plan_vision_reader(VisionAsk ask, const std::string& backend, 
     if (ask == VisionAsk::Gpu) {
         p.gpu = true;
         p.forced = true;
-        if (mem_gib > 0.0 && mem_gib < kVisionGpuMinGiB && !is_metal) {
+        if (kVisionGpuMinGiB > 0.0 && mem_gib > 0.0 && mem_gib < kVisionGpuMinGiB && !is_metal) {
             p.reason = std::string("pictures are read on the card, as you asked (--vision gpu); it keeps about 1.3 GB of the card's ") + mem +
                        " that the experts would use (--vision cpu reads them on the CPU instead): kept as you chose";
         } else {
@@ -76,12 +78,12 @@ inline VisionPlan plan_vision_reader(VisionAsk ask, const std::string& backend, 
     } else if (is_sycl && !kVisionIntelGpuByDefault) {
         p.gpu = false;
         p.reason = "pictures are read on the CPU on an Intel Arc card (--vision gpu uses the card)";
-    } else if (mem_gib > 0.0 && mem_gib < kVisionGpuMinGiB) {
+    } else if (kVisionGpuMinGiB > 0.0 && mem_gib > 0.0 && mem_gib < kVisionGpuMinGiB) {
         p.gpu = false;
         p.reason = std::string("pictures are read on the CPU: this card has ") + mem + " (under 24 GB), so the experts keep all of it (--vision gpu uses the card anyway)";
     } else {
         p.gpu = true;
-        p.reason = mem_gib > 0.0 ? std::string("pictures are read on the card (") + mem + ", 24 GB or more)" : std::string("pictures are read on the card");
+        p.reason = mem_gib > 0.0 ? std::string("pictures are read on the card (") + mem + ", dynamic elastic VRAM swap)" : std::string("pictures are read on the card (dynamic elastic VRAM swap)");
     }
     return p;
 }

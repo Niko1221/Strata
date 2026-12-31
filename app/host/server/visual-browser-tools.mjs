@@ -223,7 +223,9 @@ export async function executeVisualBrowserTool(visualBrowser, {
   history = [],
   savedHtml = null,
   signal,
+  owner = null, main = false,
 }) {
+  if (owner) { const inner = visualBrowser; visualBrowser = new Proxy(inner, { get: (o, k) => typeof o[k] === 'function' && !['getState', 'available', 'close', 'getStagePage'].includes(k) ? (id, a = {}, ...m) => o[k](id, { ...a, owner, main, signal }, ...m) : o[k] }); }
   const cleanName = String(name ?? '').replace(/^mcp__(?:strata-visual-browser|browser)__/, '');
   switch (cleanName) {
     case 'browser_search':
@@ -249,7 +251,7 @@ export async function executeVisualBrowserTool(visualBrowser, {
       return visualBrowser.type(sessionId, { ref: args.ref, text: args.text, submit: args.submit === true, mode });
     case 'browser_press':
     case 'browser_press_key':
-      return visualBrowser.press(sessionId, { key: args.key });
+      return visualBrowser.press(sessionId, { key: args.key, mode });
     case 'browser_scroll':
       return visualBrowser.scroll(sessionId, { direction: args.direction, amount: args.amount, ref: args.ref });
     case 'browser_set_viewport':

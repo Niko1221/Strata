@@ -132,7 +132,9 @@ test('a strata-q4-lite config that names its picture file (--vision <Vision.stra
     const choices = { context: row.context, vision: 'yes', kv: row.kv ?? 'int8', lowRam: row.lowRamMode ?? 'auto', lingMtp: 'auto', q4Loop: 'off', imagesOffered: true, picturesByLoad: true, isLingSelected: false, isQ4Selected: true, q4Own: true };
     assert.equal(loadsAsIs(row, choices), false, 'the first Load: install');
     assert.equal(movesOnly(row, choices), true, 'because of the move alone: the move job, not the whole setup');
-    assert.equal(loadsAsIs({ ...row, move: undefined }, choices), true, 'without the move it is a plain load (the picture file is the picture setting)');
+    assert.equal(row.readiness.action, 'prepare');
+    assert.equal(loadsAsIs({ ...row, move: undefined }, choices), false, 'a stale page hint cannot override the host preparation requirement');
+    assert.equal(loadsAsIs({ ...row, move: undefined, readiness: undefined }, choices), true, 'older hosts without the move or a readiness decision can load the prepared picture file');
   } finally { await f.native.close(); f.cleanup(); }
   const g = fixture({ move: null });
   try {
@@ -273,10 +275,10 @@ test('Control\'s move has its own time limit, not the 300 s of an engine start, 
 test('the page: the decision is the load-decision module, the first Load of a moving model sends install with moveOnly, and the short-disk line is shown from Control\'s row', () => {
   const page = readFileSync(join(root0, 'src/components/NativeModels.tsx'), 'utf8');
   assert.match(page, /import \{ loadsAsIs, moveNote, movesOnly \} from '\.\.\/lib\/load-decision';/);
-  assert.match(page, /else if \(installed && movesOnly\(installed, \{[^}]*\}\)\) \{[\s\S]{0,700}kind: 'install', args: \{ \.\.\.downloadValues, moveOnly: true, moveModel: installed\.model \}/);
+  assert.match(page, /const convert = movesOnly\(installed, choices\) [\s\S]*?else if \(installed && convert\) \{[\s\S]{0,700}kind: 'install', args: \{ \.\.\.downloadValues, \.\.\.preflight, moveOnly: true, moveModel: installed\.model \}/);
   assert.match(page, /\{!active && installed && moveNote\(installed\) \? <p className="small muted native-move-note" role="status">\{tr\(moveNote\(installed\)!\)\}<\/p> : null\}/);
   const server = readFileSync(join(root0, 'server/native-control.mjs'), 'utf8');
-  assert.match(server, /if\(args\.moveOnly===true\)return moveToMain\(job,args\);\s*\n\s*args=await controlDrafter\(args\)/, 'the move comes before any draft-layer download of the install');
+  assert.match(server, /if\(args\.moveOnly===true\)return moveToMain\(job,args\);\s*\n\s*args=await controlDrafter\(chatDownloadArgs\(args\)\)/, 'the move comes before any draft-layer download of the install');
   assert.match(server, /if\(job\.kind==='install'&&job\.abort\)\{job\.abort\.abort\(\)/);
 });
 

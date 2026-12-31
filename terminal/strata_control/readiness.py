@@ -46,6 +46,11 @@ def _credential(source_bytes: bytes) -> str | None:
     if not isinstance(cfg, dict):
         raise ValueError("run config must be an object")
     raw = os.environ.get("STRATA_API_KEY") or cfg.get("api_key", "")
+    if not raw and isinstance(cfg.get("api_key_env"), str) and cfg["api_key_env"].strip():
+        env_name = cfg["api_key_env"].strip()
+        raw = os.environ.get(env_name, "")
+        if not raw.strip():
+            raise ValueError(f"api_key_env {env_name!r} is empty or not set")
     if str(raw).strip().lower() == "none":               # "api_key": "none" = served without a key on purpose
         return None
     keys = key_list(api_key_of(raw))
@@ -80,7 +85,17 @@ def _request(host: str, port: int, method: str, path: str, key: str | None,
         if len(raw) > 512 * 1024:
             raise ReadinessError("probe_response_too_large")
         if response.status != 200:
-            raise ReadinessError(f"probe_http_{response.status}")
+            detail = ""
+            try:
+                err_body = json.loads(raw)
+                if isinstance(err_body, dict):
+                    err = err_body.get("error")
+                    msg = err.get("message") if isinstance(err, dict) else (err if isinstance(err, str) else "")
+                    if isinstance(msg, str) and msg.strip():
+                        detail = " ".join(msg.split())[:180]
+            except (UnicodeError, ValueError):
+                pass
+            raise ReadinessError(f"probe_http_{response.status}: {detail}" if detail else f"probe_http_{response.status}")
         result = json.loads(raw)
         if not isinstance(result, dict):
             raise ReadinessError("probe_invalid_response")
@@ -145,7 +160,7 @@ def verify(ready: dict, source_bytes: bytes, *, expected_host: str,
                               max(0.1, deadline - time.monotonic()), probe)
             break
         except ReadinessError as exc:
-            if str(exc) not in ("probe_http_409", "probe_http_429", "probe_http_503") or \
+            if not str(exc).startswith(("probe_http_409", "probe_http_429", "probe_http_503")) or \
                     time.monotonic() + 0.25 >= deadline:
                 raise
             time.sleep(0.25)

@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 namespace strata::metal_engine {
 
@@ -112,6 +113,14 @@ inline double footprint_base(const ArenaMem& m) { return std::max(m.allocated, m
 /// speculative pages, at most the file-backed ones).
 inline double arena_avail(double free_b, double purgeable_b, double inactive_b, double speculative_b, double file_b) {
     return free_b + purgeable_b + std::min(inactive_b + speculative_b, file_b);
+}
+
+/// HOST_VM_INFO64 counts speculative file pages in free_count (#10944). Only the remaining
+/// file-backed pages can contribute to the estimate for the inactive queue.
+inline uint64_t mac_available_pages(uint64_t free, uint64_t purgeable, uint64_t inactive,
+                                    uint64_t speculative, uint64_t file_backed) {
+    const uint64_t other_file_pages = file_backed - std::min(file_backed, speculative);
+    return free + purgeable + std::min(inactive, other_file_pages);
 }
 
 inline double arena_ple_reserve(const ArenaMem& m) { return m.ple_mapped > 0 ? m.ple_mapped : 0.5 * kGB; }
@@ -198,6 +207,25 @@ inline size_t arena_fill_plan(const ArenaMem& m, const double* cost, size_t n, d
         i = j;
     }
     return i;
+}
+
+/// Idle pressure release decision (Q4-08, #11396 / #11806): critical pressure (level >= 4) always releases;
+/// the wired-memory growth trigger is off by default (`release_gb <= 0.0`) because Strata's own GPU wired
+/// allocations fluctuate by 1-2.4 GB while idle, causing spurious releases at level 1/2.  Setting
+/// STRATA_METAL_PRESSURE_RELEASE_GB=N (N > 0) re-enables releasing when system wired memory grows by > N GB.
+inline bool idle_pressure_hit(int pressure_level, uint64_t wired, uint64_t wired_low, double release_gb) {
+    if (pressure_level >= 4) return true;
+    if (!(release_gb > 0.0)) return false;
+    const uint64_t delta = (uint64_t) (release_gb * kGB);
+    return wired > wired_low && (wired - wired_low) > delta;
+}
+
+/// Auxiliary speed copies (vhead bit-plane LM head, FQ8 fragment-order Q8_0 matrices) fit when current
+/// GPU allocations plus the copy stay within 85% of the Metal device's recommended working set (Q4-10, #10839).
+/// Decides by GPU memory rather than RAM alone so 24 GB Compact AND 32 GB Balanced are both protected.
+inline bool aux_copy_fits(uint64_t allocated, uint64_t copy_bytes, uint64_t working_set) {
+    if (working_set == 0) return true;
+    return (double) (allocated + copy_bytes) <= 0.85 * (double) working_set;
 }
 
 }  // namespace strata::metal_engine

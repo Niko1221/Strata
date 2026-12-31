@@ -1,0 +1,146 @@
+.gauge {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: var(--monitor-gauge-size, 94px);
+  aspect-ratio: 1;
+  flex: none;
+  font-size: calc(var(--monitor-gauge-size, 94px) / 4);
+}
+.gauge > svg { position: absolute; inset: 0; width: 100%; height: 100%; fill: none; stroke-width: 6; }
+
+/* The time axis runs from left to right in either reading direction. */
+.monitor-history-plots {
+  min-width: 0;
+  container-type: inline-size;
+  --axis-space: 38px;
+  --end-space: 12px;
+}
+.monitor-plot-empty {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: center;
+  color: var(--st-ink-muted);
+  font-size: var(--st-fs-sm);
+  padding-block: 20px;
+}
+.monitor-track-range { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.monitor-history-plots .select__trigger { width: auto; height: 32px; min-height: 32px; font-size: var(--st-fs-sm); }
+.monitor-track-heading,
+.monitor-track-scale {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--st-ink-muted);
+  font-size: var(--st-fs-sm);
+}
+.monitor-track-heading { margin-bottom: 20px; }
+.monitor-track-heading h3,
+.monitor-track-paused,
+.monitor-unpin {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+.monitor-track-heading h3 { font-size: var(--st-fs-md); font-weight: 500; color: var(--st-ink); line-height: 1.3; }
+.monitor-track-heading .st-icon { color: var(--st-ink-muted); }
+.monitor-track-paused,
+.monitor-track-paused .st-icon { color: var(--st-warn-text); }
+.monitor-track + .monitor-track { margin-top: 21px; }
+.monitor-track + .monitor-track .monitor-track-heading { margin-bottom: 14px; }
+.monitor-track-scale {
+  direction: ltr;
+  margin: 10px var(--end-space) 0 var(--axis-space);
+  font-size: var(--st-fs-xs);
+  line-height: 20px;
+}
+.monitor-unpin {
+  padding: 2px 6px;
+  margin: -4px 0;
+  background: var(--ui-soft);
+  color: var(--st-ink);
+  border: 0;
+  border-radius: var(--st-r-sm);
+  cursor: pointer;
+  font: inherit;
+}
+.monitor-unpin:hover { background: var(--st-line); }
+.monitor-pin-expired { color: var(--st-ink-muted); font-size: var(--st-fs-xs); }
+.monitor-plot.spark {
+  width: auto;
+  height: clamp(110px, 22cqi, 144px);
+  margin: 0 var(--end-space) 0 var(--axis-space);
+  color: color-mix(in srgb, var(--plot-tone, var(--st-accent)) 82%, var(--st-ink));
+  touch-action: pan-y;
+  user-select: none;
+}
+.monitor-speed-plots[data-linked] .monitor-plot { height: 84px; }
+.monitor-speed-plots .monitor-track + .monitor-track .monitor-plot { height: 58px; }
+.monitor-mini-plot { --axis-space: 0; --end-space: 0; min-width: 0; position: relative; }
+.monitor-mini-plot .monitor-plot,
+.monitor-track-blank { height: 34px; }
+.monitor-mini-plot .monitor-plot::before { content: ''; position: absolute; inset: -5px 0; }
+.monitor-mini-plot .monitor-pin-expired { position: absolute; bottom: 100%; background: var(--ui-field); pointer-events: none; }
+[data-stale] > .monitor-track .monitor-plot { color: var(--st-ink-muted); }
+.monitor-plot > svg { display: block; position: relative; width: 100%; height: 100%; }
+.monitor-plot:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 4px; border-radius: 6px; }
+.monitor-tick {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  border-top: 1px dashed var(--ui-rule);
+  color: var(--st-ink-muted);
+  font-size: var(--st-fs-xs);
+}
+.monitor-tick > span {
+  position: absolute;
+  right: calc(100% + 8px);
+  transform: translateY(-50%);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.monitor-dot {
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.monitor-marker {
+  width: 11px;
+  height: 11px;
+  box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 14%, transparent);
+  border: 2px solid var(--ui-field);
+}
+[data-stale] > .monitor-track .monitor-marker {
+  background: var(--ui-field);
+  border-color: currentColor;
+  box-shadow: none;
+}
+.monitor-plot .spark__readout {
+  display: flex;
+  gap: 3px 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  position: absolute;
+  z-index: 1;
+  top: 4px;
+  padding: 6px 10px;
+  min-width: min(94px, 42%);
+  max-width: calc(50% - 12px);
+  color: var(--ui-field);
+  background: var(--st-ink);
+  border: 0;
+  box-shadow: var(--st-sh-card);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.monitor-mini-plot .spark__readout { top: auto; bottom: calc(100% + 6px); max-width: 100%; }
+.monitor-mini-plot .spark__readout small { font-size: 11px; }

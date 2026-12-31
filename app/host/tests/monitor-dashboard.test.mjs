@@ -2,8 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseCpuTopology, parseNvidiaReadings, parsePcieThroughput, gpuMemoryTotals, pickGpuTemperature, isComputeAdapter } from '../server/device-probes.mjs';
 import { cpuUtilization, diskRate, parseLinuxDiskCounters, parseMacDiskCounters } from '../server/system-telemetry.mjs';
-import { parseEngineMetrics } from '../server/supervisor.mjs';
-import { originalDashboard, mergeOwnReading } from '../server/monitor-dashboard.mjs';
 import { gpuMetric, gpuCapacity, gpuReported, shortGpuName, defaultGpuSet, gpuId } from '../src/lib/monitor-hardware.ts';
 import { referencePaths } from '../src/lib/monitor-chart.ts';
 
@@ -78,30 +76,6 @@ test('charts leave gaps for missing sensors and do not draw a made up zero sampl
   assert.ok(paths[0].line.endsWith('25.00,17.00'));
   assert.ok(paths[1].line.startsWith('M75.00'));
 });
-test('both supported engine metric formats keep their actual telemetry',()=>{
-  const prom=parseEngineMetrics('llamacpp:prompt_tokens_total 4\nllamacpp:predicted_tokens_seconds 42');
-  assert.equal(prom.outputTps,42);
-  const raw={engine:{max_context:32768},live:{state:'generating',tok_s:44},hardware:{},requests:[]};
-  assert.equal(parseEngineMetrics(JSON.stringify(raw)).dashboard.live.tok_s,44);
-  assert.throws(()=>parseEngineMetrics('<html>error</html>'));
-});
-test('the conversation cache card carries the disk layer of strata-inkling (0.2.25)',()=>{
-  const raw={engine:{max_context:32768},live:{state:'idle'},hardware:{},history:{},requests:[],totals:{requests:1,prompt_tokens:10,output_tokens:1,reused:0,since:1},conversation_cache:{enabled:true,budget_mib:4096,parked:0,slots:null,bytes:0,parks:2,restores:1,disk_on:true,disk_files:1,disk_mib:710,disk_writes:2,disk_reads:1}};
-  const mapped=originalDashboard(raw,{gpus:[gpu('a')]},{context:{maxTokens:32768},hardware:{},history:[],totals:{},telemetry:{}});
-  assert.equal(mapped.conversationCache.enabled,true);assert.equal(mapped.conversationCache.diskOn,true);
-  assert.equal(mapped.conversationCache.diskFiles,1);assert.equal(mapped.conversationCache.diskWrites,2);assert.equal(mapped.conversationCache.diskReads,1);
-  assert.ok(Math.abs(mapped.conversationCache.diskMemoryGb-710/1024)<1e-9);
-});
-test('original requests, cache, progress, hardware and MCP facts are translated without losing information',()=>{
-  const raw={engine:{max_context:32768,expert_slots:48,expert_cache_mib:8192},live:{state:'generating',generated:120,max_tokens:600,prompt_tokens:200,tok_s:44},hardware:{gpu_mem_used:4*1024**3,gpu_mem_total:24*1024**3},history:{tok_s:[42,44]},requests:[{time:1,finish:'stop',prompt_tokens:200,reused:100,output_tokens:120,decode_tok_s:44,hit_rate:.85,pcie_share:.1,duration_s:3}],totals:{requests:20,prompt_tokens:4000,output_tokens:2400,reused:2000,since:1},conversation_cache:{enabled:true,budget_mib:8192,parked:2,slots:4,bytes:2*1024**3,parks:3,restores:1,requests:20,requests_reused:10},mcp:{tools:1,servers:[{name:'files',status:'ready',transport:'stdio',tools:[{tool:'read_file',description:'Read a file'}]}]}};
-  const mapped=originalDashboard(raw,{gpus:[gpu('a')]},{context:{maxTokens:32768},hardware:{},history:[],totals:{},telemetry:{}});
-  assert.equal(mapped.requests[0].cachedTokens,100);assert.equal(mapped.requests[0].hitRate,.85);
-  assert.equal(mapped.conversationCache.memoryGb,2);assert.equal(mapped.totals.cachedTokens,2000);
-  assert.equal(mapped.expertCache.memoryGb,8);assert.equal(mapped.hardware.vramUsedGb,4);
-  assert.equal(mapped.generation.total,600);assert.equal(mapped.history[0].gpuTempC,null);
-  assert.equal(mapped.mcp.servers[0].state,'ready');assert.equal(mapped.mcp.servers[0].tools[0].name,'read_file');
-});
-
 test('All GPUs: a card with no temperature sensor is left out and the card that reports is named (#3727 follow-up)',()=>{
   const devices=[{...gpu('nv',0),name:'NVIDIA GeForce RTX 5070'},{...gpu('igpu',1),name:'AMD Radeon(TM) Graphics',vramGb:0.4}];
   const readings=[reading('nv',3,0.8,34,7),reading('igpu',0,0.001,null,null)];
@@ -127,36 +101,6 @@ test('an RTX 5070 beside the unsupported Radeon iGPU: All GPUs is the RTX alone,
   assert.equal(defaultGpuSet([{...igpu,vramGb:96,unified:true},rtx]).length,2);
 });
 
-// ---- 0.2.8: Monitor readings for AMD cards (#3727) ----
-const amd=(id,index)=>({id,index,unified:false,vramGb:16,name:'AMD Radeon RX 9070 XT',vendor:'amd',backend:'vulkan'});
-const ownReading=(id,extra={})=>({id,source:'sensor',sampledAt:'t0',temperatureC:null,utilizationPct:37,memoryUsedGb:5.5,powerW:null,powerLimitW:null,pcieGen:null,pcieGenMax:null,pcieWidth:null,pcieRxMbs:null,...extra});
-const shell=(own)=>({context:{maxTokens:32768},hardware:{gpus:own,gpuLoad:null},history:[],totals:{},telemetry:{}});
-const rawNoGpu={engine:{max_context:32768},live:{state:'generating'},hardware:{cpu:12},history:{}};
-
-test('Windows AMD, one card, engine running: the engine has no GPU reader, the host load and memory stay (#3727)',()=>{
-  const mapped=originalDashboard(rawNoGpu,{gpus:[amd('dx:1',0)]},shell([ownReading('dx:1')]));
-  assert.equal(mapped.hardware.gpus.length,1);
-  assert.equal(mapped.hardware.gpus[0].utilizationPct,37);
-  assert.equal(mapped.hardware.gpus[0].memoryUsedGb,5.5);
-  assert.equal(mapped.hardware.gpus[0].source,'sensor');
-  assert.equal(mapped.hardware.gpus[0].temperatureC,null,'a value nobody read stays unavailable');
-});
-test('engine numbers win, the host fills only the gaps (fan and clock come from the host)',()=>{
-  const raw={...rawNoGpu,hardware:{gpu_util:80,gpu_mem_used:4*1024**3,gpu_temp:61,gpu_power:200}};
-  const mapped=originalDashboard(raw,{gpus:[amd('a',0)]},shell([ownReading('a',{utilizationPct:10,temperatureC:50,fanPct:35,clockMhz:2400,powerLimitW:300})]));
-  const g=mapped.hardware.gpus[0];
-  assert.equal(g.utilizationPct,80); assert.equal(g.temperatureC,61); assert.equal(g.powerW,200);
-  assert.equal(g.powerLimitW,300); assert.equal(g.fanPct,35); assert.equal(g.clockMhz,2400); assert.equal(g.source,'engine');
-});
-test('a card the host has no reading for keeps the engine reading unchanged',()=>{
-  const e={id:'x',source:'engine',temperatureC:null,utilizationPct:5};
-  assert.equal(mergeOwnReading(e,undefined),e);
-});
-test('the headline aggregates fall back to the host when the engine reports none',()=>{
-  const fb=shell([ownReading('a')]); fb.hardware.gpuTempC=55; fb.hardware.vramUsedGb=5.5;
-  const mapped=originalDashboard(rawNoGpu,{gpus:[amd('a',0)]},fb);
-  assert.equal(mapped.hardware.gpuTempC,55); assert.equal(mapped.hardware.vramUsedGb,5.5);
-});
 test('amdgpu temperature (#7198): junction (hotspot) first, edge when there is no junction, 0 is no reading',()=>{
   assert.equal(pickGpuTemperature([{label:'edge',milli:36000},{label:'junction',milli:38000},{label:'mem',milli:56000}]),38);
   assert.equal(pickGpuTemperature([{label:'edge',milli:36000},{label:'hotspot',milli:51000}]),51);

@@ -10,8 +10,14 @@ export function runtimeVision(config,requested){
  if(mode!==undefined&&!['yes','no','cpu','gpu'].includes(mode))throw new Error('Choose whether to enable picture reading.');
  if(qwen4ReadsWithASection(config)){   // never a refusal: no section means no pictures for this start
   if(mode==='no'||!config.vision)return undefined;
-  if(mode==='cpu'&&config.vision.cpu_exe){const {cpu_exe,...rest}=config.vision;return {...rest,exe:cpu_exe,gpu:false};}
-  return {...config.vision,...(mode==='cpu'?{gpu:false}:mode==='gpu'?{gpu:true}:{})};
+  const base=(()=>{
+   const v=config.vision;
+   // A22 (#7947): Qwen4 GGUF defaults to 1,024 picture tokens; upgrade setup's old 300 default once, keep any other value.
+   if(v.image_token_budget===undefined&&(v.max_tokens===undefined||v.max_tokens===300))return {...v,max_tokens:1024};
+   return v;
+  })();
+  if(mode==='cpu'&&base.cpu_exe){const {cpu_exe,...rest}=base;return {...rest,exe:cpu_exe,gpu:false};}
+  return {...base,...(mode==='cpu'?{gpu:false}:mode==='gpu'?{gpu:true}:{})};
  }
  if(isNativeStrata(config)){   // Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4-35B-A3B and NemoChonk-Nano-95B-A7B pass `--vision <shard.strata>` in their args; there is no separate vision section
   /* Qwen4: pictures asked for where the engine reads none (a .strata tier on NVIDIA / AMD, a GGUF without its reader) are a no-op, never a refusal: Control drops the flag at the start. The other native families need their shard. */

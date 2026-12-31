@@ -54,7 +54,8 @@ class AutoStaysAuto(unittest.TestCase):
             self.assertEqual(drafting.choice_of(None, family="qwen", backend=backend, archs=archs),
                              drafting.choice_of("auto", family="qwen", backend=backend, archs=archs), backend)
         host = (ROOT.parent / "app" / "host" / "server" / "native-control.mjs").read_text(encoding="utf-8")
-        self.assertIn("drafting:cfg.drafting??'auto'", host, "the app reads a missing word as Auto")
+        # (a run config of before with the draft layer switched off and no word is Off)
+        self.assertIn("drafting:!isNativeStrata(cfg)&&cfg.mtp===false?'off':cfg.drafting??'auto'", host, "the app reads a missing word as Auto")
 
     def test_a_first_launch_without_a_word_writes_nothing(self):
         recs = launches(get_machine("nv_resident"), get_set("iq3_s"), [(None, False), (None, False)])

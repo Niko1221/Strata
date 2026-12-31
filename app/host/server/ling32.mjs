@@ -16,7 +16,6 @@ export const LING32_MODELS = ['SQ-96'];
 export const LING32_MTP_KEY = 'ling32_mtp';
 /** The run config's word next to the path (L32-TERM, ling32_family.MTP_MODE_KEY): "auto" (also when absent: the ENGINE decides at start, `--mtp-auto`) or "on" (forced, `--mtp`); no path = off. */
 export const LING32_MTP_MODE_KEY = 'ling32_mtp_mode';
-export const LING32_MTP_MODES = ['auto', 'on', 'off'];
 /** The Draft layer choice of a saved Ling run config as the menu says it: off (the app's own switch, mtp false), on (forced) or auto. */
 export const ling32MtpChoice = config => config?.mtp === false ? 'off' : (config?.mtp === true || config?.[LING32_MTP_MODE_KEY] === 'on') ? 'on' : 'auto';
 /** What to write into a run config for a choice: off = the app's switch false, on = switch true and mode on, auto = neither (the engine decides). */

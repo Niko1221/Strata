@@ -329,20 +329,20 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         dm = nemochonk_family.companion_of(native, nemochonk_family.DMTP5_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.DMTP5_FILE)
         vis = nemochonk_family.companion_of(native, nemochonk_family.VISION_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.VISION_FILE)
         gpus = [{"index": 0, "vram_gb": float(vram_gb or 0.0)}] if vram_gb else []
-        mac = str(backend or "").lower() == "metal"                           # the Metal engine: --model PACK --ctx N [--spec-pack DMTP5], no pictures; drafting on by default when the shard is there
+        mac = str(backend or "").lower() == "metal"                           # the Metal engine: --model PACK --ctx N [--spec-pack DMTP5] [--vision VISION]; drafting on by default when the shard is there
         word = str(drafting or "").strip().lower()
-        pl = nemochonk_fit.launch_plan(build, gpus, float(ram_gb or 64.0), backend="metal" if mac else "cuda", ctx=context, kv=kv if kv in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV, vision=vis is not None,
+        pl = nemochonk_fit.launch_plan(build, gpus, float(ram_gb or 64.0), backend=backend or "cuda", ctx=context, kv=kv, vision=vis is not None,
                                        dmtp5=("on" if word in ("on", "mtp") else "off" if (word == "off" or not mac) else None), dmtp5_path=dm, vision_path=vis)
         serve_tok = nemochonk_family.serve_tokenizer_dir(tokenizer, data_dir=data_dir) if (nemochonk_family.is_ncx_model_path(native) and tokenizer.name == nemochonk_family.TOKENIZER_DIR) else tokenizer
         cfg = {"exe": f"component:{nemochonk_family.COMPONENT}", "args": ["--model", str(native), *pl["args"]], "cwd": str(src), "tokenizer": str(serve_tok),
-               "model_name": model_name, "arch": nemochonk_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": "off", "family": nemochonk_family.FAMILY}
-        if mac:
-            vis = None
+               "model_name": model_name, "arch": nemochonk_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "family": nemochonk_family.FAMILY}
+        if not (dm is not None and pl["dmtp5"]) and word == "off":
+            cfg["drafting"] = "off"
         if dm is not None and pl["dmtp5"]:
             cfg[nemochonk_family.DMTP5_CONFIG_KEY] = str(dm)
         if vis is not None:
             cfg[nemochonk_family.VISION_CONFIG_KEY] = str(vis)
-            cfg[nemochonk_family.VISION_DEVICE_KEY] = pl.get("vision_device") or "cpu"          # a card under 24 GB reads pictures on the processor (owner rule), 24 GB or more on the card
+            cfg[nemochonk_family.VISION_DEVICE_KEY] = pl.get("vision_device") or "cpu"          # a card under 24 GB (and Mac CPU Pixtral) reads pictures on the processor, 24 GB or more on the card
             cfg[nemochonk_family.VISION_RAM_KEY] = pl.get("vision_ram_gib", 0.0)
         if backend:
             cfg["backend"] = backend
@@ -366,9 +366,10 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             is_uma=is_uma, draft_path=dm, mmproj_path=vis, draft=draft_choice,
             kv=kv if kv in glimmer_family.KV_FORMATS else None, data_dir=data_dir,
         )
+        glimmer_drafting = ("dflash2" if word in ("dflash2", "mtp", "on") else "auto") if (dm is not None and "--draft" in args) else "off"
         cfg = {"exe": f"component:{glimmer_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": glimmer_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
-               "drafting": "off", "family": glimmer_family.FAMILY, "sampling": dict(glimmer_family.SAMPLING_DEFAULTS)}
+               "drafting": glimmer_drafting, "family": glimmer_family.FAMILY, "sampling": dict(glimmer_family.SAMPLING_DEFAULTS)}
         if dm is not None and "--draft" in args:
             cfg[glimmer_family.DRAFT_CONFIG_KEY] = str(dm)
         if vis is not None and "--mmproj" in args:
@@ -564,9 +565,37 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
     mtp = Path(data_dir) / "mtp" / "rt"
     args = ["--pack", str(pack), "--native", str(shards[0])]
     if family != "unsloth" and not feed and (len(shards) > 1 or family == "gyro"):            # Gyro's one file holds the n-gram table too
-        # Swift's n-gram table is in shard 1 (with layers 0-12), as setup.py finds it by tensor name; the last shard made the
-        # engine stop with "per_layer_token_embd.weight is not in ...". The other two-file sets keep it in shard 2.
-        args += ["--ple-gguf", str(shards[0] if family == "swift" else shards[-1])]      # (Unsloth's 3-6 shards: the engine finds the n-gram table by its tensor name, as setup.py writes the config; it is shard 2, 3 or the last one by set)
+        # Resolve the PLE table by tensor name (per_layer_token_embd.weight), including a sibling PLE-only GGUF for -noPLE Gyro files (#11486),
+        # falling back to shard 1 for Swift or the last shard for other two-file sets when headers cannot be inspected.
+        ple = None
+        try:
+            tools = str(Path(src) / "tools")
+            if tools not in sys.path:
+                sys.path.insert(0, tools)
+            from gguf_reader import GGUFFile as _GGUFFile
+        except Exception:
+            _GGUFFile = None
+        if _GGUFFile is not None:
+            for s in shards:
+                try:
+                    if any(t.name == "per_layer_token_embd.weight" for t in _GGUFFile(s).tensors):
+                        ple = s
+                        break
+                except Exception:
+                    continue
+            if ple is None and family == "gyro":
+                for candidate in sorted(Path(shards[0]).parent.glob("*.gguf")):
+                    if candidate in shards:
+                        continue
+                    try:
+                        if any(t.name == "per_layer_token_embd.weight" for t in _GGUFFile(candidate).tensors):
+                            ple = candidate
+                            break
+                    except Exception:
+                        continue
+        if ple is None:
+            ple = shards[0] if family == "swift" else shards[-1]
+        args += ["--ple-gguf", str(ple)]      # (Unsloth's 3-6 shards: the engine finds the n-gram table by its tensor name, as setup.py writes the config; it is shard 2, 3 or the last one by set)
     if backend == "metal":
         # a Mac: the Metal defaults metal/setup_mac.py writes for a model that streams from the SSD (one token per step, no draft layer, the GGUF mapped in place)
         args += ["--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2", "--suffix-draft", "0",

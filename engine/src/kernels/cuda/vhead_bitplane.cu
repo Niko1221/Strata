@@ -20,6 +20,7 @@
 //   - Stage 2 scans `tile_hi[t][tile] >= d_max_lo[t]` across all SMs (in L2, ~3 us) and evaluates the exact dot
 //     product ONLY on the surviving 16-row tiles, reducing the exact argmax via an order-preserving 64-bit atomicMax
 //     (lowest row index wins ties). Zero false negatives, 100.000% exact greedy argmax in EXACT=1 & FAST.
+#include "strata/execution/window_width_contract.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/bw_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
@@ -42,6 +43,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace strata::kernels {
 
@@ -52,6 +54,8 @@ struct BitplaneHeadHandle {
     int n_tiles = 0;         // (n_out + 15) / 16
     int nb32 = 0;            // n_in / 32
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static constexpr int kMaxT = 64;
+#elif defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T > 16
     static constexpr int kMaxT = 64;
 #else
     static constexpr int kMaxT = 16;
@@ -524,8 +528,15 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
     const int tig = lane & 3;
     const int nb32 = n_in >> 5;
     const int n_tiles = (n_out + 15) >> 4;
+#if defined(STRATA_Q4_LITE)
+    // Even warps without an output tile must load their share of the activation
+    // rows. Give them valid weight addresses until the last block barrier.
+    const int warp_tile = (int) blockIdx.x * WARPS + warp;
+    const int tile = min(warp_tile, n_tiles - 1);
+#else
     const int tile = (int) blockIdx.x * WARPS + warp;
     if (tile >= n_tiles) return;
+#endif
 
     __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
@@ -632,6 +643,10 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
         }
         __syncthreads();
     }
+
+#if defined(STRATA_Q4_LITE)
+    if (warp_tile >= n_tiles) return;
+#endif
 
     // Load 8 fp16 per-group residual norms in a single 16B coalesced transaction per row!
     float r0_g[kRhoGroups], r1_g[kRhoGroups];
@@ -999,7 +1014,8 @@ bool vhead_bitplane_enabled() {
     return false;
 }
 
-BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out) {
+BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out,
+                                          int runtime_max_rows) {
     if (!vhead_bitplane_supported() || d_weights == nullptr || n_in <= 0 || n_out <= 0 || (n_in & 255) != 0)
         return nullptr;
     if (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ4_K && ggml_type != kTypeQ5_K && ggml_type != kTypeQ6_K)
@@ -1018,7 +1034,10 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
     const size_t d_bytes = (size_t) h->n_tiles * (size_t) h->nb32 * 16u * sizeof(uint16_t);
     const size_t m_bytes = has_off ? d_bytes : 0u;
     const size_t rho_bytes = (size_t) n_out * (size_t) kRhoGroups * sizeof(uint16_t);
-    h->rows_cap = vhead_rows_cap();
+    const int compile_cap = vhead_rows_cap();
+    h->rows_cap = (runtime_max_rows > 0)
+        ? (std::min)(compile_cap, strata::execution::width_contract_detail::vhead_scratch_rows(runtime_max_rows))
+        : compile_cap;
     const size_t scratch_xnorm = (size_t) h->rows_cap * sizeof(float);
     const size_t scratch_xnorm_sb = (size_t) h->rows_cap * (size_t) kRhoGroups * sizeof(float);
     const size_t scratch_xsum = (size_t) h->rows_cap * (size_t) h->nb32 * sizeof(float);
@@ -1176,35 +1195,31 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
         }
     }
 #elif !defined(__HIPCC__)
-    const int ntiles = T <= 8 ? 1 : 2;
-    if (is_q6k) {
-        if (ntiles == 1)
-            vhead_stage1_tc_kernel<1, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
+    auto launch_s1 = [&](auto mode_tag) {
+        constexpr int M = decltype(mode_tag)::value;
+        const uint16_t* mt = (M == 2) ? h->m_tiled : nullptr;
+        if (T <= 8)
+            vhead_stage1_tc_kernel<M, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
+                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+        else if (T <= 16)
+            vhead_stage1_tc_kernel<M, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
+                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+#if defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T > 16
+        else if (T <= 32)
+            vhead_stage1_tc_kernel<M, 4><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
         else
-            vhead_stage1_tc_kernel<1, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
+            vhead_stage1_tc_kernel<M, 8><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-    } else if (has_off) {
-        if (ntiles == 1)
-            vhead_stage1_tc_kernel<2, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        else
-            vhead_stage1_tc_kernel<2, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-    } else {
-        if (ntiles == 1)
-            vhead_stage1_tc_kernel<0, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        else
-            vhead_stage1_tc_kernel<0, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-    }
+#endif
+    };
+    if (is_q6k) launch_s1(std::integral_constant<int, 1>{});
+    else if (has_off) launch_s1(std::integral_constant<int, 2>{});
+    else launch_s1(std::integral_constant<int, 0>{});
 #endif
 
     const dim3 grid_s2(32u, (unsigned) T);

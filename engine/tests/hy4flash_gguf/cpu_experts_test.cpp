@@ -281,7 +281,8 @@ int main() {
     c::NativeFmt bad{};
     check(!CpuExperts::make_format(12, 14, 1536, 1792, 10, bad, err) && !err.empty(), "oversized native FF rejected with a message");
     check(!CpuExperts::make_format(12, 14, 1536, 1536, std::numeric_limits<float>::quiet_NaN(), bad, err), "NaN clamp rejected");
-    check(!CpuExperts::make_format(13, 14, 1536, 1536, 10, bad, err), "Q5_K plane rejected");
+    check(!CpuExperts::make_format(99, 14, 1536, 1536, 10, bad, err), "unknown plane type rejected");
+    check(CpuExperts::make_format(13, 14, 1536, 1536, 10, bad, err), "Q5_K plane accepted");
     {
         std::vector<float> bad_input(dim, 1.f);
         bad_input[5] = std::numeric_limits<float>::infinity();
@@ -292,6 +293,66 @@ int main() {
         int rk[1] = {0};
         std::vector<float> o(16 * dim);
         check(!pool.compute(f, gp, gp, gp, rk, 1, bad_input.data(), o.data(), err), "non-finite input rejected");
+    }
+    // Plan 3 R6 + J7: verify merged single-batch native pool dispatch is 0-ULP bit-exact vs
+    // scalar single-expert composition across IQ2_S/IQ3_S, IQ4_XS/Q5_K, IQ2_XXS/IQ2_XS, IQ3_XXS/IQ3_S.
+    {
+        const int iq_pairs[][2] = {{22, 21}, {23, 13}, {16, 17}, {18, 21}};
+        auto fill_iq_row = [](std::uint8_t* row, int type, std::int64_t k, Rng& r) {
+            const std::size_t bb = rows::block_bytes(type), nb = static_cast<std::size_t>(k / rows::block_elems(type));
+            for (std::size_t b = 0; b < nb; ++b) {
+                std::uint8_t* p = row + b * bb;
+                for (std::size_t i = 0; i < bb; ++i) p[i] = static_cast<std::uint8_t>(r.next());
+                auto put = [&](std::size_t at) {
+                    const std::uint16_t h = static_cast<std::uint16_t>(0x0900 + r.next() % 0x0300);
+                    p[at] = h & 255;
+                    p[at + 1] = h >> 8;
+                };
+                if (type == rows::kTypeQ5_K) { put(0); put(2); }
+                else put(0);
+            }
+        };
+        for (const auto& pr : iq_pairs) {
+            c::NativeFmt f{};
+            check(CpuExperts::make_format(pr[0], pr[1], dim, ff, 10.f, f, err, true), "R6/J7 make_format IQ");
+            std::vector<std::uint8_t> blob(f.bytes);
+            Rng rng{100u + static_cast<std::uint32_t>(pr[0] * 17 + pr[1])};
+            for (int r = 0; r < ff; ++r) fill_iq_row(blob.data() + r * f.gu_row, pr[0], dim, rng);
+            for (int r = 0; r < ff; ++r) fill_iq_row(blob.data() + f.up_off + r * f.gu_row, pr[0], dim, rng);
+            for (int r = 0; r < dim; ++r) fill_iq_row(blob.data() + f.down_off + r * f.d_row, pr[1], ff, rng);
+
+            // Scalar reference
+            const rows::Kernels& S = rows::scalar_kernels();
+            std::vector<own::ActBlock> sact(dim / 32), shact(ff / 32);
+            S.quant(x.data(), dim, sact.data());
+            std::vector<float> gs(ff), us(ff), hs(ff), want(dim);
+            const void* ap1[] = {sact.data()};
+            float* gp1[] = {gs.data()};
+            float* up1[] = {us.data()};
+            S.for_type(pr[0])(blob.data(), f.gu_row, dim, ap1, 1, 0, ff, gp1);
+            S.for_type(pr[0])(blob.data() + f.up_off, f.gu_row, dim, ap1, 1, 0, ff, up1);
+            for (int r = 0; r < ff; ++r) hs[r] = swiglu_f(gs[r], us[r], 10.f);
+            S.quant(hs.data(), ff, shact.data());
+            const void* hp1[] = {shact.data()};
+            float* dp1[] = {want.data()};
+            S.for_type(pr[1])(blob.data() + f.down_off, f.d_row, ff, hp1, 1, 0, dim, dp1);
+
+            // Multi-expert pool compute (exercises R6 single-batch merged dispatch + 6x GU splitting + J7 SIMD)
+            const std::uint8_t* gp[8]; const std::uint8_t* up[8]; const std::uint8_t* dp[8];
+            int rk[8] = {0, 3, 5, 7, 9, 11, 13, 15};
+            for (int i = 0; i < 8; ++i) {
+                gp[i] = blob.data();
+                up[i] = blob.data() + f.up_off;
+                dp[i] = blob.data() + f.down_off;
+            }
+            std::vector<float> out(16 * dim, -77.f);
+            bool ok = pool.compute(f, gp, up, dp, rk, 8, x.data(), out.data(), err);
+            for (int i = 0; i < 8; ++i)
+                ok &= std::memcmp(out.data() + rk[i] * dim, want.data(), dim * sizeof(float)) == 0;
+            char msg[128];
+            std::snprintf(msg, sizeof msg, "R6+J7 merged pool IQ(%d/%d) 8-expert 0-ULP bit-exact vs scalar", pr[0], pr[1]);
+            check(ok, msg);
+        }
     }
     std::printf("SUMMARY cases=%d fail=%d own_rows_float64_oracle\n", g_cases, g_fail);
     return g_fail ? 1 : 0;

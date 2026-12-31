@@ -25,6 +25,11 @@ function trimEnd(url: string): string {
   }
 }
 
+/** Shared with the citation summary so rendered links and evidence use the same boundaries. */
+export function inlineParts(text: string) {
+  return text.split(/(!\[[^\]]*\]\([^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*|\[[^\]]+\]\([^\s)]+\))/g);
+}
+
 export function splitLinks(text: string): TextOrLink[] {
   const out: TextOrLink[] = [];
   let at = 0;
