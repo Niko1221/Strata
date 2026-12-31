@@ -14,6 +14,7 @@
 #include "glimmer_suffix.hpp"
 #include "glimmer_vision.hpp"
 #include "glimmer_metal_ctx.h"
+#include "glimmer_metal_sampling.h"
 
 #include <algorithm>
 #include <array>
@@ -2150,24 +2151,13 @@ struct GlimmerEngine::Impl {
         if (pen_hist && opts.penalties_active()) {
             apply_penalties_cpu(lg, V, *pen_hist, opts);
         }
+        const float max_v = logit_row_max(lg, V);
         if (opts.temperature <= 0.0f) {
-            float best_v = -std::numeric_limits<float>::infinity();
-            int32_t best_i = 0;
-            for (int v = 0; v < V; ++v) {
-                const float x = lg[v];
-                if (!std::isnan(x) && (x > best_v || (x == best_v && v < best_i))) {
-                    best_v = x;
-                    best_i = v;
-                }
-            }
-            return best_i;
+            if (max_v == -std::numeric_limits<float>::infinity()) return 0;
+            return static_cast<int32_t>(std::find(lg, lg + V, max_v) - lg); // lowest id on a tie
         }
 
         const float inv_t = 1.0f / std::max(1e-5f, opts.temperature);
-        float max_v = -std::numeric_limits<float>::infinity();
-        for (int v = 0; v < V; ++v) {
-            if (!std::isnan(lg[v]) && lg[v] > max_v) max_v = lg[v];
-        }
         if (!std::isfinite(max_v)) return 0;
 
         // Gather candidates above min_p / top_k / top_p without O(V log V) full-vocab sorting.
@@ -2179,6 +2169,7 @@ struct GlimmerEngine::Impl {
 
         // Fast zero-sort O(V) path when neither top_k nor top_p truncation is requested.
         if (!has_top_k && !has_top_p) {
+            if (use_exp_race) return exp_race_draw_row(lg, V, max_v, inv_t, min_thresh, ze_seed, abs_pos);
             double sum = 0.0;
             int32_t first_id = 0;
             bool any = false;
@@ -2191,20 +2182,6 @@ struct GlimmerEngine::Impl {
             }
             if (!any || sum <= 0.0) return first_id;
             const double inv_sum = 1.0 / sum;
-            if (use_exp_race) {
-                int32_t best_id = first_id;
-                double best_sc = -1e300;
-                for (int v = 0; v < V; ++v) {
-                    const float x = lg[v];
-                    if (std::isnan(x) || x < min_thresh) continue;
-                    const double p = static_cast<double>(std::exp((x - max_v) * inv_t)) * inv_sum;
-                    if (p <= 0.0) continue;
-                    const double u = exp_race_u(ze_seed, abs_pos, static_cast<uint32_t>(v));
-                    const double sc = std::log(u) / p;
-                    if (sc > best_sc) { best_sc = sc; best_id = v; }
-                }
-                return best_id;
-            }
             std::uniform_real_distribution<double> uni(0.0, 1.0);
             double r = uni(rng);
             int32_t last_id = first_id;
@@ -2218,54 +2195,43 @@ struct GlimmerEngine::Impl {
             return last_id;
         }
 
-        // Exact two-tier pre-filter: collect tokens within 12.0 scaled logits of max_v (~exp(-12) = 6.1e-6).
-        // Because every excluded token has strictly smaller logit than every included token, sorting the
-        // small head set yields the bit-exact same top_k / top_p prefix whenever mass >= top_p (or count >= top_k).
-        const float fast_thresh = std::max(min_thresh, max_v - 12.0f / inv_t);
-        std::vector<std::pair<float, int32_t>> cands;
-        cands.reserve(256);
+        std::vector<std::pair<float, int32_t>> cands; // sorted: largest logit first, lower id first on a tie
         double total_sum = 0.0;
-        double fast_sum = 0.0;
-        for (int v = 0; v < V; ++v) {
-            const float x = lg[v];
-            if (std::isnan(x) || x < min_thresh) continue;
-            const double pv = (!has_top_k) ? static_cast<double>(std::exp((x - max_v) * inv_t)) : 0.0;
-            total_sum += pv;
-            if (x >= fast_thresh) {
-                cands.emplace_back(x, v);
-                fast_sum += pv;
-            }
-        }
-        const bool fast_ok = has_top_k
-                                 ? (static_cast<int>(cands.size()) >= opts.top_k)
-                                 : (total_sum > 0.0 && fast_sum >= std::min(1.0, static_cast<double>(opts.top_p) + 1e-6) * total_sum);
-        bool used_exact_total_sum = (!has_top_k && fast_ok);
-        if (!fast_ok) {
-            cands.clear();
-            cands.reserve(static_cast<size_t>(V));
+        bool used_exact_total_sum = false;
+        if (has_top_k) {
+            logit_row_top_k(lg, V, opts.top_k, min_thresh, cands);
+        } else {
+            // Exact two-tier pre-filter: collect tokens within 12.0 scaled logits of max_v (~exp(-12) = 6.1e-6).
+            // Because every excluded token has strictly smaller logit than every included token, sorting the
+            // small head set yields the bit-exact same top_p prefix whenever mass >= top_p.
+            const float fast_thresh = std::max(min_thresh, max_v - 12.0f / inv_t);
+            cands.reserve(256);
+            double fast_sum = 0.0;
             for (int v = 0; v < V; ++v) {
                 const float x = lg[v];
-                if (!std::isnan(x) && x >= min_thresh) {
+                if (std::isnan(x) || x < min_thresh) continue;
+                const double pv = static_cast<double>(std::exp((x - max_v) * inv_t));
+                total_sum += pv;
+                if (x >= fast_thresh) {
                     cands.emplace_back(x, v);
+                    fast_sum += pv;
                 }
             }
-            used_exact_total_sum = false;
+            used_exact_total_sum = total_sum > 0.0 &&
+                                   fast_sum >= std::min(1.0, static_cast<double>(opts.top_p) + 1e-6) * total_sum;
+            if (!used_exact_total_sum) {
+                cands.clear();
+                cands.reserve(static_cast<size_t>(V));
+                for (int v = 0; v < V; ++v) {
+                    const float x = lg[v];
+                    if (!std::isnan(x) && x >= min_thresh) cands.emplace_back(x, v);
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
+                return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+            });
         }
         if (cands.empty()) return 0;
-
-        const int k_lim = (opts.top_k > 0 && opts.top_k < static_cast<int>(cands.size()))
-                              ? opts.top_k
-                              : static_cast<int>(cands.size());
-        if (k_lim < static_cast<int>(cands.size())) {
-            std::nth_element(cands.begin(), cands.begin() + k_lim, cands.end(),
-                             [](const auto& a, const auto& b) {
-                                 return (a.first > b.first) || (a.first == b.first && a.second < b.second);
-                             });
-            cands.resize(static_cast<size_t>(k_lim));
-        }
-        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
-            return (a.first > b.first) || (a.first == b.first && a.second < b.second);
-        });
 
         double sum = 0.0;
         std::vector<std::pair<int32_t, float>> dist;
