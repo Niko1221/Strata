@@ -28,6 +28,9 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/qwen4_sm120_ops.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/sm120_fill_stats.hpp"
+#endif
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
@@ -1195,6 +1198,32 @@ struct IQ4XSTraits {
     [[maybe_unused]] static constexpr int TYPE = 23;   // ggml type
     static constexpr int DIV = 256, T = 8, KBY = 8, BPI = 4 * WARPS * WARP / 32;
     __device__ static int kqs(int tid) { return 4 * (tid % 8); }
+#if defined(STRATA_Q4_LITE)
+    struct W { int2 v[4]; int ls; float dw; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) r.v[j] = iq4_table_lookup(reinterpret_cast<const int*>(w->qs)[iqs + j]);
+        r.ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) | (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
+        r.dw = __half2float(w->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int u0 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j];
+            const int u1 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j + 4];
+            sumi = STRATA_DP4A(r.v[j].x, u0, sumi);
+            sumi = STRATA_DP4A(r.v[j].y, u1, sumi);
+        }
+        // Keep the signed sub-scale in the integer dot as in iq4_xs_q8_dot, B6 and IL.
+        // Folding it into dw rounds the product with the Q8_1 scale too early.
+        sumi *= r.ls - 32;
+        const float d = r.dw * __low2float(x[iqs / 4].ds);
+        return d * sumi;
+    }
+#else
     struct W { int2 v[4]; int ls; float dw; float d; };
     __device__ static W load(const Block* __restrict__ w, int iqs) {
         W r;
@@ -1217,6 +1246,7 @@ struct IQ4XSTraits {
         const float d = r.d * __low2float(x[iqs / 4].ds);
         return d * sumi;
     }
+#endif
 };
 // The four 32-element formats: `load` decodes the two 32-bit weight chunks and block scale once per (row, block),
 // and `apply` runs the exact same STRATA_DP4A and scale arithmetic per activation column as `small_q8_dot`.
@@ -1767,8 +1797,13 @@ bool ad102_b6_on() {
     if (supported[dev] == 0) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+#ifdef STRATA_Q4_LITE
+        supported[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount >= 114 &&
+                         p.memoryBusWidth == 384 && p.l2CacheSize >= (72 << 20) ? 1 : -1;
+#else
         supported[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount == 114 &&
                          p.memoryBusWidth == 384 && p.l2CacheSize >= (72 << 20) ? 1 : -1;
+#endif
     }
     return supported[dev] == 1;
 }
@@ -1789,6 +1824,20 @@ bool ad102_b6_launch(const typename F::Block* w, const Q81Block* x, float* y, in
         // Match only the measured, even output widths. No padded rows or
         // speculative evaluation of adjacent addresses on a tail.
         if (n_in == 2048 && (q6 ? n_out == 248320 : n_out == 4096 || n_out == 8192) && ad102_b6_on()) {
+#ifdef STRATA_Q4_LITE
+            if constexpr (extra) {
+                static std::atomic<uint64_t> g_ad102_b6_extra_hits{0};
+                static const bool reg = [] {
+                    std::atexit([] {
+                        const uint64_t h = g_ad102_b6_extra_hits.load(std::memory_order_relaxed);
+                        if (h > 0) std::fprintf(stderr, "strata q4-dispatch: ad102_b6_extra=%llu\n", (unsigned long long) h);
+                    });
+                    return true;
+                }();
+                (void) reg;
+                g_ad102_b6_extra_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+#endif
             const dim3 block(WARP, ad102_warps<F, 2048>);
             ad102_b6_kernel<F, 2048, NCOLS><<<n_out / 2, block, 0, s>>>(w, x, y, n_out);
             return true;
@@ -3279,8 +3328,13 @@ struct IlQ6K {
         const int vi1 = sub32_bytes(((r.vl >> 4) & 0x0f0f0f0f) | (r.vh & 0x30303030));
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
+#if defined(STRATA_Q4_LITE)
+            const float p0 = d8[0][c] * float(__mul24(STRATA_DP4A(vi0, u[0][c], 0), r.sc0));
+            const float sumf = __fmaf_rn(d8[1][c], float(__mul24(STRATA_DP4A(vi1, u[1][c], 0), r.sc1)), p0);
+#else
             float sumf = d8[0][c] * float(__mul24(STRATA_DP4A(vi0, u[0][c], 0), r.sc0));
             sumf += d8[1][c] * float(__mul24(STRATA_DP4A(vi1, u[1][c], 0), r.sc1));
+#endif
             out[c] = r.d * sumf;
         }
 #else
@@ -3762,12 +3816,20 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
     // hook STRATA_MMVQ_WAVE_R_MINOUT=<n>, default 2560, lets mmvq_multi_parity exercise the wide shapes too).
     static const int g_wave_r = [] {
         const char* v = std::getenv("STRATA_MMVQ_WAVE_R");
+#if defined(STRATA_Q4_LITE)
+        const int r = v != nullptr ? std::atoi(v) : 2;
+#else
         const int r = v != nullptr ? std::atoi(v) : 1;
+#endif
         return (r == 2 || r == 4) ? r : 1;
     }();
     static const int g_wave_r_minout = [] {
         const char* v = std::getenv("STRATA_MMVQ_WAVE_R_MINOUT");
+#if defined(STRATA_Q4_LITE)
+        const int n = v != nullptr ? std::atoi(v) : 2048;
+#else
         const int n = v != nullptr ? std::atoi(v) : 2560;
+#endif
         return n > 0 ? n : 1;
     }();
     const int rows = (g_wave_r > 1 && n_out >= g_wave_r_minout) ? g_wave_r : 1;
@@ -3824,7 +3886,15 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
+#if defined(STRATA_Q4_LITE)
+    // gfx906 (PR #11785): wave R=2 is slower than the legacy rows-1 layout for a single 2048-wide Q8_0 column
+    // at n_out >= 2048 (2048->8192: 47.2 vs 26.7 us), so that exact case stays on the legacy path.
+    bool wave_skip = false;
+    if constexpr (std::is_same_v<Weight, Q80Block>) wave_skip = (ncols == 1 && n_in == 2048 && n_out >= 2048);
+    if (!wave_skip) STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
+#else
     STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
+#endif
     if (ncols > 1) {
         launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -5589,6 +5659,12 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__)
     if (q45_packed_mmvq_dispatch<true>(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
+#ifdef STRATA_Q4_LITE
+    if (qwen4_sm120_ops_enabled() &&
+        qwen4_sm120_try_dense_q5_k(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
+#endif
 #endif
     validate_shape(n_in, ncols, QK);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -5805,6 +5881,12 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_stream(stream);
 #if !defined(__HIPCC__)
     if (iq4_xs_packed_mmvq_dispatch(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
+#ifdef STRATA_Q4_LITE
+    if (qwen4_sm120_ops_enabled() &&
+        qwen4_sm120_try_dense_iq4_xs(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
+#endif
 #endif
     if (rdna_kq_mmvq(23, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(IQ4XSTraits)
@@ -5842,11 +5924,19 @@ void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__)
+#ifdef STRATA_Q4_LITE
+    if (q45_packed_mmvq_dispatch<false>(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
+    if (qwen4_sm120_ops_enabled() &&
+        qwen4_sm120_try_dense_q4_k(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
+#else
     if (qwen4_sm120_ops_enabled() &&
         qwen4_sm120_try_dense_q4_k(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
         return;
     }
     if (q45_packed_mmvq_dispatch<false>(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
+#endif
     {
         static strata::core::PerDeviceFlag<> is_pascal;
         int dev = 0;
@@ -5912,6 +6002,12 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     if (strata::core::halo_q4_fast() && rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
 #endif
     if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
+#if !defined(__HIPCC__) && defined(STRATA_Q4_LITE)
+    if (qwen4_sm120_ops_enabled() &&
+        qwen4_sm120_try_dense_q6_k(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
+#endif
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -6015,11 +6111,18 @@ bool native_q8_0_soa_sm120_multi(const void* x_q8_1, int n_in, int ncols,
 #endif
 }
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+bool native_q8w_multi(const void* x, int n_in, int T, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* w2, float* y2, int n2,
+                      void* stream);   // gdn_wide.cu
+#endif
 bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
                                    const void* w0, float* y0, int n0,
                                    const void* w1, float* y1, int n1,
                                    const void* w2, float* y2, int n2,
                                    void* stream) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (native_q8w_multi(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) return true;   // STRATA_DENSE_WIDE (gdn_wide.cu)
+#endif
     if (!q8_tc_exact_v2_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) {
         return false;
     }
@@ -6455,8 +6558,20 @@ static bool dense_i8_tc_q8_only_allow(int ggml_type, int n_out, int ncols) {
     return ggml_type == 8 || (ggml_type == 14 && n_out >= 16384);
 }
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+bool native_q8x_launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream);   // q8x_exact.cu, STRATA_Q8X=1
+bool native_q8w_launch(const void* w, const void* x, float* y, int n_in, int n_out, int T, void* stream);          // gdn_wide.cu, STRATA_DENSE_WIDE
+#endif
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (ggml_type == 8 && ncols <= 32 && g_multi_exact && native_q8w_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+    if (ggml_type == 8 && ncols <= 8 && g_multi_exact && native_q8x_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        strata::core::sm120_fill::hit(strata::core::sm120_fill::kQ8x);
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);
+        return;
+    }
+#endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
     if (ggml_type == 8 && q8_soa_sm120_mode() > 0 &&
         q8_soa_sm120_launch_single(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
@@ -6820,6 +6935,32 @@ constexpr IlRows kIlRows_75[] = {
 // Blackwell (sm_120) with mmvq_il_parity --bench --emit-table; other cards have no table yet and keep native_mmvq's
 // kernels at 5+ columns.  STRATA_MMVQ_IL_WIDE=0 turns the 5-8 column path off.
 struct IlRows58 { int type; uint8_t r[4][5]; };
+#ifdef STRATA_Q4_LITE
+// Turing (sm_75) 5-8 columns: measured on RTX 2080 Ti 22 GB by mmvq_il_parity --bench --emit-table --pf 0,3,4,6 --rounds 3
+// (rows 4 runs as 2 at 5+ cols; plain multi -> il cuts dense/head T=5..8 by 20-60%, bitwise equal to native_mmvq).
+constexpr IlRows58 kIlRows58_75[] = {
+    {23, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // IQ4_XS
+    {12, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q6_K
+    {11, {{1, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q3_K
+};
+// Turing (sm_75) hoisted-load exact-integer prefetch table (opt-in STRATA_MMVQ_IL_75_PF=1), 0-ULP bitwise equal.
+constexpr IlPf kIlPf_75[] = {
+    {23, {{0x41, 0x02, 0x41, 0x32, 0x32}, {0x41, 0x02, 0x32, 0x32, 0x32}, {0x31, 0x02, 0x02, 0x02, 0x02}}},   // IQ4_XS
+    {12, {{0x00, 0x42, 0x04, 0x04, 0x04}, {0x61, 0x02, 0x02, 0x02, 0x02}, {0x41, 0x02, 0x02, 0x02, 0x02}}},   // Q4_K
+    {13, {{0x00, 0x04, 0x02, 0x04, 0x04}, {0x00, 0x04, 0x04, 0x02, 0x02}, {0x41, 0x04, 0x02, 0x02, 0x02}}},   // Q5_K
+    {14, {{0x41, 0x31, 0x32, 0x32, 0x32}, {0x31, 0x04, 0x04, 0x04, 0x04}, {0x31, 0x04, 0x04, 0x04, 0x04}}},   // Q6_K
+    {11, {{0x01, 0x42, 0x44, 0x34, 0x44}, {0x31, 0x62, 0x34, 0x44, 0x04}, {0x61, 0x02, 0x42, 0x02, 0x64}}},   // Q3_K
+};
+constexpr IlPf58 kIlPf58_75[] = {
+    {23, {{0x64, 0x64, 0x32, 0x64, 0x64}, {0x04, 0x04, 0x02, 0x04, 0x04}, {0x04, 0x04, 0x04, 0x04, 0x04}, {0x61, 0x04, 0x04, 0x04, 0x04}}},   // IQ4_XS
+    {12, {{0x02, 0x04, 0x04, 0x04, 0x04}, {0x61, 0x04, 0x04, 0x04, 0x04}, {0x04, 0x02, 0x04, 0x02, 0x02}, {0x01, 0x02, 0x02, 0x04, 0x04}}},   // Q4_K
+    {13, {{0x04, 0x04, 0x02, 0x02, 0x04}, {0x02, 0x02, 0x02, 0x04, 0x02}, {0x01, 0x02, 0x04, 0x04, 0x02}, {0x01, 0x04, 0x04, 0x02, 0x02}}},   // Q5_K
+    {14, {{0x00, 0x32, 0x02, 0x02, 0x02}, {0x41, 0x04, 0x04, 0x04, 0x02}, {0x31, 0x02, 0x04, 0x02, 0x02}, {0x31, 0x02, 0x02, 0x02, 0x04}}},   // Q6_K
+    {11, {{0x01, 0x42, 0x64, 0x32, 0x02}, {0x02, 0x32, 0x42, 0x64, 0x34}, {0x62, 0x44, 0x04, 0x02, 0x04}, {0x41, 0x34, 0x02, 0x34, 0x32}}},   // Q3_K
+};
+#endif
 constexpr IlRows58 kIlRows58_120[] = {   // 4 = 2 rows a warp here (launch_il_rows)
     {23, {{0, 4, 4, 4, 4}, {0, 4, 2, 4, 2}, {0, 4, 2, 4, 2}, {0, 4, 2, 2, 2}}},   // IQ4_XS
     {12, {{0, 2, 4, 4, 4}, {0, 4, 4, 4, 4}, {0, 2, 2, 2, 2}, {0, 4, 2, 4, 4}}},   // Q4_K
@@ -6867,6 +7008,9 @@ constexpr IlRows58 kIlRows58_89[] = {   // Ada RTX 4070 (sm_89): mmvq_il_parity 
 };
 constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
+#ifdef STRATA_Q4_LITE
+    {75, kIlRows58_75, sizeof(kIlRows58_75) / sizeof(IlRows58)},
+#endif
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {89, kIlRows58_89, sizeof(kIlRows58_89) / sizeof(IlRows58)},
 #ifdef STRATA_RTX30_CUDA
@@ -7055,8 +7199,49 @@ int il_rows(int type, int ncols, int n_out) {
     if (const int t = il_pf_86_q4(type, ncols, n_out); t != 0) return t & 15;
     return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out);
 }
+#ifdef STRATA_Q4_LITE
+bool sm75_il_pf_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_MMVQ_IL_75_PF"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+#endif
 int il_pf_table(int type, int ncols, int n_out) {
     const int cc = il_cc();
+#ifdef STRATA_Q4_LITE
+#ifdef STRATA_RTX30_CUDA
+    if ((cc != 80 && cc != 70 && cc != 75 && cc != 861 && cc != 1201 && cc != 121) || ncols < 2 || ncols > 8) return 0;
+#else
+    if ((cc != 80 && cc != 70 && cc != 75 && cc != 1201 && cc != 121) || ncols < 2 || ncols > 8) return 0;
+#endif
+    const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
+    if (ncols <= 4) {
+#ifdef STRATA_RTX30_CUDA
+        const IlPf* tbl = cc == 70 ? kIlPf_70 : cc == 75 ? kIlPf_75 : cc == 861 ? kIlPf_86 : cc == 1201 ? kIlPf_120 : cc == 121 ? kIlPf_121 : kIlPf_80;
+        const size_t n = cc == 70 ? sizeof(kIlPf_70) / sizeof(IlPf) : cc == 75 ? sizeof(kIlPf_75) / sizeof(IlPf)
+                       : cc == 861 ? sizeof(kIlPf_86) / sizeof(IlPf) : cc == 1201 ? sizeof(kIlPf_120) / sizeof(IlPf)
+                       : cc == 121 ? sizeof(kIlPf_121) / sizeof(IlPf) : sizeof(kIlPf_80) / sizeof(IlPf);
+#else
+        const IlPf* tbl = cc == 70 ? kIlPf_70 : cc == 75 ? kIlPf_75 : cc == 1201 ? kIlPf_120 : cc == 121 ? kIlPf_121 : kIlPf_80;
+        const size_t n = cc == 70 ? sizeof(kIlPf_70) / sizeof(IlPf) : cc == 75 ? sizeof(kIlPf_75) / sizeof(IlPf)
+                       : cc == 1201 ? sizeof(kIlPf_120) / sizeof(IlPf) : cc == 121 ? sizeof(kIlPf_121) / sizeof(IlPf) : sizeof(kIlPf_80) / sizeof(IlPf);
+#endif
+        for (size_t i = 0; i < n; ++i)
+            if (tbl[i].type == type) return tbl[i].v[ncols - 2][cls];
+    } else {
+#ifdef STRATA_RTX30_CUDA
+        const IlPf58* tbl = cc == 70 ? kIlPf58_70 : cc == 75 ? kIlPf58_75 : cc == 861 ? kIlPf58_86 : cc == 1201 ? kIlPf58_120 : cc == 121 ? kIlPf58_121 : kIlPf58_80;
+        const size_t n = cc == 70 ? sizeof(kIlPf58_70) / sizeof(IlPf58) : cc == 75 ? sizeof(kIlPf58_75) / sizeof(IlPf58)
+                       : cc == 861 ? sizeof(kIlPf58_86) / sizeof(IlPf58) : cc == 1201 ? sizeof(kIlPf58_120) / sizeof(IlPf58)
+                       : cc == 121 ? sizeof(kIlPf58_121) / sizeof(IlPf58) : sizeof(kIlPf58_80) / sizeof(IlPf58);
+#else
+        const IlPf58* tbl = cc == 70 ? kIlPf58_70 : cc == 75 ? kIlPf58_75 : cc == 1201 ? kIlPf58_120 : cc == 121 ? kIlPf58_121 : kIlPf58_80;
+        const size_t n = cc == 70 ? sizeof(kIlPf58_70) / sizeof(IlPf58) : cc == 75 ? sizeof(kIlPf58_75) / sizeof(IlPf58)
+                       : cc == 1201 ? sizeof(kIlPf58_120) / sizeof(IlPf58) : cc == 121 ? sizeof(kIlPf58_121) / sizeof(IlPf58) : sizeof(kIlPf58_80) / sizeof(IlPf58);
+#endif
+        for (size_t i = 0; i < n; ++i)
+            if (tbl[i].type == type) return tbl[i].v[ncols - 5][cls];
+    }
+#else
 #ifdef STRATA_RTX30_CUDA
     if ((cc != 80 && cc != 70 && cc != 861 && cc != 1201 && cc != 121) || ncols < 2 || ncols > 8) return 0;
 #else  // not STRATA_RTX30_CUDA: the base text
@@ -7088,6 +7273,7 @@ int il_pf_table(int type, int ncols, int n_out) {
         for (size_t i = 0; i < n; ++i)
             if (tbl[i].type == type) return tbl[i].v[ncols - 5][cls];
     }
+#endif
     return 0;
 }
 // sm_86 (RTX 3090), the Qwen4-35B-A3B UD-IQ4_XS shapes, STRATA_MMVQ_IL_86Q=1 (opt-in; a STRATA_MMVQ_IL_PF or
@@ -7135,6 +7321,14 @@ int il_pf_86_q4(int type, int ncols, int n_out) {
 bool il_pf_default_on(int type, int ncols) {
     if (g_tune_rows != 0) return false;
     const int cc = il_cc();
+#ifdef STRATA_Q4_LITE
+    if (cc == 75) {
+        if (!sm75_il_pf_on() || strata::qwen_defaults_026()) return false;
+        for (const IlEnvRow& e : il_env_rows())
+            if (e.type == type && e.ncols == ncols) return false;
+        return true;
+    }
+#endif
     if (cc == 121) {
         if (strata::qwen_defaults_026()) return false;
         for (const IlEnvRow& e : il_env_rows())
@@ -7212,6 +7406,23 @@ bool il_arch_ok() {
     return ok[dev] > 0;
 #endif
 }
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
+// When the opt-in STRATA_AD102_B6_EXTRA=1 is enabled on AD102 (with STRATA_AD102_OPT=1 and B6 rows mode),
+// let ad102_b6_kernel take its matched Qwen4 shapes instead of being shadowed by kIlRows_89 / kIlRows58_89
+// (measured on 46/48-SM RTX 4070/4080), avoiding the redundant native_q8_1_interleave launch.
+bool ad102_b6_extra_takes(int type, int ncols, int n_out) {
+    static const bool extra_env = [] {
+        const char* v = std::getenv("STRATA_AD102_B6_EXTRA");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    if (!extra_env || !strata::core::q4_opt_enabled() || (b6_rows_mode() != 1 && b6_rows_mode() != 2) || !ad102_b6_on()) return false;
+    const bool q6 = (type == 14);
+    const bool other = (type == 13 || type == 12 || type == 23);
+    if (!q6 && !other) return false;
+    if (!(ncols == 2 || ncols == 3 || ncols == 4 || ncols == 5 || ncols == 6 || ncols == 8)) return false;
+    return q6 ? (n_out == 248320) : (n_out == 2048 || n_out == 4096 || n_out == 8192);
+}
+#endif
 }  // namespace
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
@@ -7223,6 +7434,11 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
         dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols)) {
         return false;
     }
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
+    if (g_tune_rows == 0 && ad102_b6_extra_takes(ggml_type, ncols, n_out)) {
+        return false;
+    }
+#endif
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }

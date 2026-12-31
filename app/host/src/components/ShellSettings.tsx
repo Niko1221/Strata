@@ -21,13 +21,14 @@ export interface ShellState {
     minimize: boolean;
     menuBar: boolean;
     autoStart?: boolean;
+    startMinimized?: boolean;
     windowDrawing?: WindowDrawing;
     windowDrawingFallback?: boolean;
     platform?: string;
     portNotice: { wanted: number; used: number; terminal?: boolean; reserved?: boolean } | null;
 }
 
-export type ShellPrefsPatch = { port?: number | null; tray?: boolean; minimize?: boolean; autoStart?: boolean; windowDrawing?: WindowDrawing };
+export type ShellPrefsPatch = { port?: number | null; tray?: boolean; minimize?: boolean; autoStart?: boolean; startMinimized?: boolean; windowDrawing?: WindowDrawing };
 
 export function useShellState(): [ShellState | null, (patch: ShellPrefsPatch) => Promise<string | null>, React.ReactNode] {
     const { attempt, setFailed, error } = useSettingLoad();
@@ -120,6 +121,11 @@ export function MinimizeSetting({ shell, save }: { shell: ShellState; save: (pat
 /** Start Strata automatically when logging in (opt-in, off by default). */
 export function AutoStartSetting({ shell, save }: { shell: ShellState | null; save: (patch: { autoStart: boolean }) => Promise<string | null> }) {
     return <SaveSwitch label="Auto-run Strata at startup" on={shell ? !!shell.autoStart : undefined} save={autoStart => save({ autoStart })}/>;
+}
+
+/** Start Strata minimized to taskbar or tray on launch (#12318). */
+export function StartMinimizedSetting({ shell, save }: { shell: ShellState | null; save: (patch: { startMinimized: boolean }) => Promise<string | null> }) {
+    return <SaveSwitch label="Start minimized" on={shell ? !!shell.startMinimized : undefined} save={startMinimized => save({ startMinimized })}/>;
 }
 
 /** Check for updates once per day on startup without downloading anything (opt-in, off by default). */

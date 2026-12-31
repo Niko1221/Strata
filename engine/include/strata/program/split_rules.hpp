@@ -160,11 +160,15 @@ struct ExpertsHeldCandidate {
     int64_t min_spare = 0;      ///< smallest spare room (bytes) on the fullest stage after its session and experts
     double stage_max_ms = 0.0;  ///< slowest stage's layers * layer_ms (pipeline bottleneck)
     double window_ms = 0.0;     ///< predicted decode window time (ms), final tie-breaker
+#ifdef STRATA_Q4_LITE
+    double routed_mass = 0.0;   ///< total routed probability mass held across all stages (0 = legacy / unpopulated)
+#endif
 };
 
 /// Ranks startable layer-split candidates by:
-///   1. maximum total experts held (`held`),
-///   2. leaving at least `min_free_bytes` (default 512 MiB) free on the fullest card (if none at max `held` reaches
+///   1. maximum total experts held (`held`), or (q4_lite, #12247) maximum routed hit mass when `routed_mass > 0`
+///      (rejecting partial-residency splits that hold slightly more cold experts at lower hit mass / slower window),
+///   2. leaving at least `min_free_bytes` (default 512 MiB) free on the fullest card (if none at max reaches
 ///      that floor, maximizes `min_spare`),
 ///   3. smallest slowest stage (`stage_max_ms`),
 ///   4. lowest `window_ms`.
@@ -172,6 +176,64 @@ struct ExpertsHeldCandidate {
 inline size_t pick_by_experts_held(const std::vector<ExpertsHeldCandidate>& c,
                                    int64_t min_free_bytes = kSplitHeadroomBytes) {
     if (c.empty()) return 0;
+#ifdef STRATA_Q4_LITE
+    constexpr double kEps = 1e-6;
+    bool have_mass = false;
+    double max_mass = 0.0;
+    for (const auto& x : c) {
+        if (x.routed_mass > 0.0) {
+            have_mass = true;
+            if (x.routed_mass > max_mass) max_mass = x.routed_mass;
+        }
+    }
+    if (have_mass) {
+        // #12247: when routed mass is populated, rank primarily by routed hit mass (within 1e-4 tolerance) rather than
+        // raw expert count, so holding 3% more cold experts on a lopsided split (e.g. K=30, 97.7% mass, 48.5 ms) never
+        // beats a balanced split with higher hit mass and faster window (K=19, 98.1% mass, 47.2 ms).
+        // When partial residency leaves every candidate with min_spare < 0 and routed mass is within 0.5% of max_mass,
+        // prefer the candidate with the lowest predicted window_ms (protecting uniform-profile equal cards too).
+        bool any_full_headroom = false;
+        for (const auto& x : c)
+            if (x.routed_mass >= max_mass - 1e-4 && x.min_spare >= min_free_bytes) { any_full_headroom = true; break; }
+        bool any_nonneg_spare = false;
+        for (const auto& x : c)
+            if (x.routed_mass >= max_mass - 1e-4 && x.min_spare >= 0) { any_nonneg_spare = true; break; }
+        if (!any_nonneg_spare) {
+            // Partial residency on all top-mass candidates: pick lowest window_ms among candidates within 0.5% of max_mass
+            // (breaking ties by higher routed_mass, then smaller stage_max_ms, then higher held).
+            const double mass_floor = max_mass - 0.005;
+            size_t best = SIZE_MAX;
+            for (size_t i = 0; i < c.size(); ++i) {
+                if (c[i].routed_mass < mass_floor) continue;
+                if (best == SIZE_MAX) { best = i; continue; }
+                if (c[i].window_ms < c[best].window_ms - kEps) { best = i; continue; }
+                if (c[i].window_ms <= c[best].window_ms + kEps) {
+                    if (c[i].routed_mass > c[best].routed_mass + kEps) { best = i; continue; }
+                    if (c[i].routed_mass >= c[best].routed_mass - kEps && c[i].stage_max_ms < c[best].stage_max_ms - kEps) {
+                        best = i; continue;
+                    }
+                    if (c[i].stage_max_ms <= c[best].stage_max_ms + kEps && c[i].held > c[best].held) best = i;
+                }
+            }
+            if (best != SIZE_MAX) return best;
+        }
+        size_t best = SIZE_MAX;
+        for (size_t i = 0; i < c.size(); ++i) {
+            if (c[i].routed_mass < max_mass - 1e-4) continue;
+            if (any_full_headroom && c[i].min_spare < min_free_bytes) continue;
+            if (best == SIZE_MAX) { best = i; continue; }
+            if (!any_full_headroom && c[i].min_spare != c[best].min_spare) {
+                if (c[i].min_spare > c[best].min_spare) best = i;
+                continue;
+            }
+            if (c[i].stage_max_ms < c[best].stage_max_ms - kEps) { best = i; continue; }
+            if (c[i].stage_max_ms <= c[best].stage_max_ms + kEps && c[i].window_ms < c[best].window_ms - kEps) {
+                best = i;
+            }
+        }
+        if (best != SIZE_MAX) return best;
+    }
+#endif
     int64_t max_held = c[0].held;
     for (size_t i = 1; i < c.size(); ++i)
         if (c[i].held > max_held) max_held = c[i].held;
@@ -179,7 +241,7 @@ inline size_t pick_by_experts_held(const std::vector<ExpertsHeldCandidate>& c,
     for (const auto& x : c)
         if (x.held == max_held && x.min_spare >= min_free_bytes) { any_headroom = true; break; }
     size_t best = SIZE_MAX;
-    constexpr double kEps = 1e-6;
+    constexpr double kEpsHeld = 1e-6;
     for (size_t i = 0; i < c.size(); ++i) {
         if (c[i].held != max_held) continue;
         if (any_headroom && c[i].min_spare < min_free_bytes) continue;
@@ -188,8 +250,8 @@ inline size_t pick_by_experts_held(const std::vector<ExpertsHeldCandidate>& c,
             if (c[i].min_spare > c[best].min_spare) best = i;
             continue;
         }
-        if (c[i].stage_max_ms < c[best].stage_max_ms - kEps) { best = i; continue; }
-        if (c[i].stage_max_ms <= c[best].stage_max_ms + kEps && c[i].window_ms < c[best].window_ms - kEps) {
+        if (c[i].stage_max_ms < c[best].stage_max_ms - kEpsHeld) { best = i; continue; }
+        if (c[i].stage_max_ms <= c[best].stage_max_ms + kEpsHeld && c[i].window_ms < c[best].window_ms - kEpsHeld) {
             best = i;
         }
     }

@@ -123,7 +123,11 @@ constexpr float MAGICF = 12582912.0f;
 // per launch by the rows per expert (pick_ww)
 constexpr int THREADS = 512;
 constexpr int WLD = 80;                 // bytes per decoded weight row of a stage: 64 int8 + 16 (no bank conflicts)
+#ifdef STRATA_Q4_LITE
+__host__ __device__ constexpr int tile_rows(int ww, int nt = THREADS) { return nt == 128 ? 32 : nt / 32 / ww * 16; }
+#else
 __host__ __device__ constexpr int tile_rows(int ww, int nt = THREADS) { return nt / 32 / ww * 16; }
+#endif
 __host__ __device__ constexpr int weight_rows(int ww) { return 64 * ww; }
 constexpr int ASTAGES = 4;              // cp.async depth of the activations (64 values of K a stage)
 // Turing: 2 (its copies are plain loads, so depth buys nothing, and 4 does not fit its 64 KB of shared memory)
@@ -253,7 +257,13 @@ __host__ __device__ constexpr bool sw_on(int t, bool gu) {
 }
 // Card-selection / tile-rule staging predicate (excludes T_IQ2_S so non-sm_121 default/tile rules stay unchanged).
 __host__ __device__ constexpr bool sw_rule_on(int t, bool gu) { return sw_on(t, gu) && !(gu && t == T_IQ2_S); }
+#ifdef STRATA_Q4_LITE
+__host__ __device__ constexpr bool sw_inst(int t, bool gu, int ww, int nt, bool f16) {
+    return sw_on(t, gu) && ((ww == 2 && nt == THREADS) || (ww == 1 && nt == 128)) && !f16;
+}
+#else
 __host__ __device__ constexpr bool sw_inst(int t, bool gu, int ww, int nt, bool f16) { return sw_on(t, gu) && ww == 2 && nt == THREADS && !f16; }
+#endif
 // the 32-value-block formats (two blocks a 64-value stage), gate/up (Q8_0) or down
 __host__ __device__ constexpr bool sw_b32(int t) { return t == T_IQ4_NL || t == T_Q5_0 || t == T_Q8_0; }
 // the gate/up formats whose block spans 256 values (the kernel's GU256: one block per four stages)
@@ -262,18 +272,40 @@ __host__ __device__ constexpr bool sw_gu256(int t, bool gu) {
     return (gu || ((t == T_Q2_K || t == T_Q3_K || t == T_Q5_K || t == T_Q6_K || t == T_IQ4_XS) && D_ROWS_K % 256 == 0)) && t != T_Q2_0 && t != T_Q8_0 && t != T_NVFP4 && !is_tq(t);
 }
 // stages a slot: a whole 256-value block (gate/up i-quants), else two (four 32-value blocks; the Q6_K gate/up and the Q5_K / Q6_K downs: half a super-block)
+#ifdef STRATA_Q4_LITE
+__host__ __device__ constexpr int sw_spb(int t, bool gu, bool tr32 = false) {
+    return sw_gu256(t, gu) && t != T_Q6_K && (t != T_Q5_K || tr32) ? 4 : 2;
+}
+#else
 __host__ __device__ constexpr int sw_spb(int t, bool gu) { return sw_gu256(t, gu) && t != T_Q6_K && t != T_Q5_K ? 4 : 2; }
+#endif
 __host__ __device__ constexpr int sw_slot_bytes(int t, bool gu) { return sw_gu256(t, gu) ? block_bytes(t) : sw_spb(t, gu) * 2 * block_bytes(t); }   // (Q6_K: unused, its slot is three windows)
 // 16-byte chunks of a row's slot: the aligned window is at most slot + 14 bytes; Q6_K: ql 64 B (5) + qh 32 B (3) + scales and d, at most 18 B (2);
 // Q5_K (down only): qs 64 B (5) + qh 32 B (3) + d, dmin and the 12 scale bytes 16 B (2)
+#ifdef STRATA_Q4_LITE
+__host__ __device__ constexpr int sw_chunks(int t, bool gu, bool tr32 = false) {
+    // The 32-row activation tile leaves room for a whole Q5_K super-block. Copy its header and high bits once.
+    return (t == T_Q6_K || (t == T_Q5_K && !tr32)) ? 10 : (sw_slot_bytes(t, gu) + 14 + 15) / 16;
+}
+__host__ __device__ constexpr int sw_stride(int t, bool gu, bool tr32) {
+    // A 56-word pitch offsets consecutive Q5_K rows by 24 banks for the paired 16-byte reads.
+    return 16 * sw_chunks(t, gu, tr32) + (tr32 && t == T_Q5_K ? 32 : 0);
+}
+#else
 __host__ __device__ constexpr int sw_chunks(int t, bool gu) { return (t == T_Q6_K || t == T_Q5_K) ? 10 : (sw_slot_bytes(t, gu) + 14 + 15) / 16; }
+#endif
 constexpr int WLDH = 144;               // F16: bytes per decoded weight row of a stage: 64 halves + 16 (ldmatrix rows apart)
 // shared memory of an instance.  `astages` is the device's depth (host_astages()); a staged instance takes kSwAst instead and adds its ring, sized for ITS side
 // (gu) only: a failed shared-memory set-up makes dev_info() drop every fused kernel
 __host__ __device__ constexpr size_t smem_bytes(int t, int ww, int astages, int nt, bool f16, bool gu) {
     const bool sw = sw_inst(t, gu, ww, nt, f16) && astages == ASTAGES;
+#ifdef STRATA_Q4_LITE
+    return (size_t) 2 * weight_rows(ww) * (f16 ? WLDH : WLD + 16) + (size_t) (sw ? kSwAst : astages) * tile_rows(ww, nt) * AB +
+           (size_t) tile_rows(ww, nt) * 4 + grid_bytes(t) + (sw ? (size_t) 2 * weight_rows(ww) * sw_stride(t, gu, nt == 128) : 0);
+#else
     return (size_t) 2 * weight_rows(ww) * (f16 ? WLDH : WLD + 16) + (size_t) (sw ? kSwAst : astages) * tile_rows(ww, nt) * AB +
            (size_t) tile_rows(ww, nt) * 4 + grid_bytes(t) + (sw ? (size_t) 2 * weight_rows(ww) * 16 * sw_chunks(t, gu) : 0);
+#endif
 }
 
 // moe_fused.cu's grouping tables (the same layout: fused::group writes them)
@@ -1206,6 +1238,31 @@ template <> __device__ __forceinline__ void kq_lean_expand<T_Q3_K>(const uint32_
 // Stages 8x32 FP32 into padded stride-36 SMEM (144 B/row, 0 bank conflicts), releasing all 32 acc regs immediately,
 // then performs coalesced float4 (128 B/row full cache line, 100% bit-exact) stores.
 constexpr int kDownEpBytes = 1152;
+#ifdef STRATA_Q4_LITE
+template <int MW, int NB, bool HAS_SCALE, bool DM16 = false, int MT = 4>
+__device__ __forceinline__ void down_epilogue_coalesced(uint8_t* __restrict__ smem_base, float* __restrict__ dm,
+                                                        const float (&acc)[MT][NB][4], int row0, int nrows, int rbase,
+                                                        float scale) {
+    static_assert((kMoeEmbd & 7) == 0, "down_epilogue_coalesced requires kMoeEmbd % 8 == 0");
+    const int ep_tid = threadIdx.x;
+    const int ep_lane = ep_tid & 31;
+    const int ep_warp = ep_tid >> 5;
+    const int ep_g = ep_lane >> 2;
+    const int ep_tig = ep_lane & 3;
+    static_assert(MT == 2 || MT == 4, "one or two 32-column store passes per warp");
+    const int ep_wf = ep_warp % MW;
+    const int ep_nb0 = 16 * (ep_warp / MW);
+    const bool ep_on1 = ep_nb0 + 8 < nrows;
+    float* ep32 = reinterpret_cast<float*>(smem_base + ep_warp * kDownEpBytes);
+    const int col_base = rbase + (16 * MT) * ep_wf;
+    const int c_lane = ep_lane & 7;
+    const int r_off = ep_lane >> 3;
+#pragma unroll
+    for (int n = 0; n < NB; ++n) {
+        if (n == 0 || (n == 1 ? ep_on1 : (ep_nb0 + 8 * n < nrows))) {
+#pragma unroll
+            for (int p = 0; p < MT / 2; ++p) {
+#else
 template <int WW, int NB, bool HAS_SCALE, bool DM16 = false>
 __device__ __forceinline__ void down_epilogue_coalesced(uint8_t* __restrict__ smem_base, float* __restrict__ dm,
                                                         const float (&acc)[4][NB][4], int row0, int nrows, int rbase,
@@ -1228,6 +1285,7 @@ __device__ __forceinline__ void down_epilogue_coalesced(uint8_t* __restrict__ sm
         if (n == 0 || (n == 1 ? ep_on1 : (ep_nb0 + 8 * n < nrows))) {
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
+#endif
 #pragma unroll
                 for (int ii = 0; ii < 2; ++ii) {
 #pragma unroll
@@ -1264,7 +1322,11 @@ __device__ __forceinline__ void down_epilogue_coalesced(uint8_t* __restrict__ sm
 }
 #endif
 
+#ifdef STRATA_Q4_LITE
+template <int NT> using BatchOf = std::conditional_t<NT == 256, WideBatch, Batch>;
+#else
 template <int NT> using BatchOf = std::conditional_t<NT == THREADS, Batch, WideBatch>;
+#endif
 template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
 __global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
 native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
@@ -2969,6 +3031,9 @@ struct DevInfo {
     int occ_kq = 1;     // their blocks per multiprocessor (their own, as occ_q50)
     bool kq8 = false;   // with kq: the Q8_0 down kernels are set up too (A2; UD-Q4_K_XL's five Q8_0-down layers)
     int occ_kq8 = 1;
+#ifdef STRATA_Q4_LITE
+    int occ_kq32_gu = 0, occ_kq32_down = 0;   // opt-in sm_89 32-row tiles, zero if setup declined
+#endif
     bool kqd = false;   // with kq: the Q5_K / Q6_K down kernels are set up too (kKqDownGeo only: Qwen4's UD-Q4_K_XL, STRATA_PF_FUSED_KQD)
     int occ_kqd5 = 1, occ_kqd6 = 1;   // their blocks per multiprocessor (the Q5_K and the Q6_K down's own)
     int occ_iq_down = 0;  // minimum occupancy of both tile sizes across the signed IQ downs
@@ -3056,6 +3121,9 @@ int tq_env() {
 template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup_ww(int& occ) {
     cudaFuncAttributes fa{};
     if (cudaFuncGetAttributes(&fa, native_kernel<T, GU, WW, NT, F16>) != cudaSuccess || fa.ptxVersion < 75) return false;
+#ifdef STRATA_Q4_LITE
+    if (NT == 128 && fa.ptxVersion != 89) return false;   // require an Ada image
+#endif
     const size_t sm = smem_bytes(T, WW, host_astages(), NT, F16, GU);
     {   // the block's shared memory on the card as the code sees it (STRATA_EMULATE_CC=75 on a bigger card: 64 KB, so the Turing set-up does not accept what a real Turing card refuses)
         int dev = 0, optin = 0;
@@ -3064,6 +3132,12 @@ template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup
     }
     if (cudaFuncSetAttribute(native_kernel<T, GU, WW, NT, F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess)
         return false;
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
+    if constexpr (NT == 128) {
+        if (cudaFuncSetAttribute(native_kernel<T, GU, WW, NT, F16>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared) != cudaSuccess) return false;
+    }
+#endif
     int o = 0;
     if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_kernel<T, GU, WW, NT, F16>, NT, sm) != cudaSuccess || o < 1)
         return false;
@@ -3376,6 +3450,19 @@ const DevInfo& dev_info() {
                 d.kqd = true; d.occ_kqd5 = o5; d.occ_kqd6 = o6;
                 d.dm16_q5k = setup_dm16<T_Q5_K>();
                 d.dm16_q6k = setup_dm16<T_Q6_K>();
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_OPT) && !defined(STRATA_FUSED_GEO_N_EMBD)
+                const char* tile = std::getenv("STRATA_PF_FUSED_TILE");
+                if (major == 8 && minor == 9 && tile && std::strcmp(tile, "32") == 0) {
+                    int og = 1 << 20, od = 1 << 20;
+                    if (setup_ww<T_Q4_K, true, 1, 128>(og) && setup_ww<T_Q5_K, true, 1, 128>(og) &&
+                        setup_ww<T_Q5_K, false, 1, 128>(od) && setup_ww<T_Q6_K, false, 1, 128>(od)) {
+                        d.occ_kq32_gu = og;
+                        d.occ_kq32_down = od;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+#endif
             }
             if (int o4d = 1 << 20; kqd_on && setup_one<T_Q4_K, false>(o4d)) {
                 d.kqd4 = true; d.occ_kqd4 = o4d;
@@ -3823,6 +3910,13 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
     }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_FUSED_GEO_N_EMBD)
     if constexpr (GU ? (T == T_Q4_K || T == T_Q5_K) : (T == T_Q5_K || T == T_Q6_K)) {
+#ifdef STRATA_Q4_LITE
+        if (ww == 1) {
+            native_kernel<T, GU, 1, 128><<<grid, 128, smem_bytes(T, 1, host_astages(), 128, false, GU), s>>>(
+                b, g, tb, a, src, o, dm);
+            return;
+        }
+#endif
         const auto& schedule = cuda_provider::active_schedule;
         if (ww == 2 && schedule.routed_whole_stage) {
             // place_kernel has finished using fill. No consumer reads it after placement.
@@ -4166,6 +4260,11 @@ static void pp890_note(int gu_type, int d_type, bool own) {
 }
 #endif
 
+#if defined(__HIPCC__) && defined(STRATA_Q4_LITE)
+bool p1a_wanted();
+static bool p1a_l2();
+#endif
+
 bool native_supported(int gu_type, int d_type) {
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
     if (pp890_takes_pair(gu_type, d_type)) return true;   // the PP890 pairs; every other pair goes on to the rules below (the Control's STRATA_PF_FUSED=1: the int8 kernels)
@@ -4360,6 +4459,13 @@ bool native_supported(int gu_type, int d_type) {
         card.tq_geo_ok = (D_ROWS_K <= D_ROWS_N && D_ROWS_K % 128 == 0 && GU_ROWS_K % 128 == 0);
         card.has_x16 = true;
         card.req_dm16 = true;
+#if defined(STRATA_Q4_LITE)
+        card.p1a_on = p1a_wanted();
+        card.p1a_l2 = p1a_l2();
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+        card.pp890_on = pp890_moe_on();
+#endif
+#endif
         card.r9700_moe = r9700_fused_moe_on();
         card.r9700_w12p = r9700_w12p_wanted();
         card.r9700_h12p = r9700_h12p_wanted();
@@ -4627,6 +4733,46 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     if constexpr (kKqDownGeo) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_OPT) && !defined(STRATA_FUSED_GEO_N_EMBD)
+        // A short K-quant tile needs the staged weight path and FP32 output. The
+        // ordinary tile and KQP dispatch still own every other format and size.
+        if (d.occ_kq32_gu && d.occ_kq32_down && !req_dm16 && !d.ws && !d.occ_nt &&
+            !cuda_provider::active_schedule.routed_queue && !cuda_provider::active_schedule.routed_whole_stage &&
+            n <= int64_t(n_expert) * 28 &&
+            ((g.gu_type == T_Q4_K && (g.d_type == T_Q5_K || g.d_type == T_Q6_K)) ||
+             (g.gu_type == T_Q5_K && g.d_type == T_Q6_K))) {
+            // The staged loads use the 16-byte window around each block.
+            bool aligned = ((g.down_off + size_t(D_ROWS_N) * g.d_row) & 15u) == 0;
+            for (int e = b.e0; aligned && e < b.e1; ++e)
+                aligned = (reinterpret_cast<uintptr_t>(b.blob[e - b.e0]) & 15u) == 0;
+            if (aligned && staged_blobs_ok(b, g)) {
+                const auto s = static_cast<cudaStream_t>(stream);
+                const auto tb = tables(const_cast<void*>(scratch), n_expert);
+                const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
+                const unsigned gu = (unsigned) std::min(tiles * (GU_ROWS_N / weight_rows(1)), int64_t(d.sms) * d.occ_kq32_gu);
+                const unsigned down = (unsigned) std::min(tiles * (D_ROWS_N / weight_rows(1)), int64_t(d.sms) * d.occ_kq32_down);
+                if (g.gu_type == T_Q4_K) launch<T_Q4_K, true>(1, gu, b, g, tb, xa, src, ha, nullptr, s);
+                else launch<T_Q5_K, true>(1, gu, b, g, tb, xa, src, ha, nullptr, s);
+                if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(1, down, b, g, tb, ha, src, nullptr, dm, s);
+                else launch<T_Q6_K, false>(1, down, b, g, tb, ha, src, nullptr, dm, s);
+                ck(cudaGetLastError(), "experts_native 32-row K-quant");
+                strata::dispatch::Stats::get().note("routed_kq32");
+                {
+                    static std::atomic<uint64_t> g_pf_kq32_hits{0};
+                    static const bool reg = [] {
+                        std::atexit([] {
+                            const uint64_t h = g_pf_kq32_hits.load(std::memory_order_relaxed);
+                            if (h > 0) std::fprintf(stderr, "strata q4-dispatch: pf_fused_tile32=%llu\n", (unsigned long long) h);
+                        });
+                        return true;
+                    }();
+                    (void) reg;
+                    g_pf_kq32_hits.fetch_add(1, std::memory_order_relaxed);
+                }
+                return;
+            }
+        }
+#endif
         if (d.kqp_active && strata::core::kqp_cuda_fast()) {
             const KqpStageCaps caps = kqp_stage_caps(d, g.gu_type, g.d_type);
             if (caps.ok()) {

@@ -180,12 +180,13 @@ class Qwen4Wave1Tests(unittest.TestCase):
         self.assertNotIn("STRATA_SH_STREAM", rx6000_override)
         self.assertEqual(rx6000_override["STRATA_SIDE_MIXER"], "0")
 
+        # F15: a12 (R9700 selectors) and a17 (multi-Arc SOA) stopgaps are retired in v0.2.47+.
         r9700 = qwen4_card_env.safe_card_env({"backend": "hip"}, existing_env={}, platform="linux", archs=["gfx1201"])
-        self.assertEqual(r9700["STRATA_R9700_Q4_PF_SEL_H16"], "0")
-        self.assertEqual(r9700["STRATA_R9700_Q4_PF_SEL_F16"], "0")
+        self.assertNotIn("STRATA_R9700_Q4_PF_SEL_H16", r9700)
+        self.assertNotIn("STRATA_R9700_Q4_PF_SEL_F16", r9700)
 
         multi_arc = qwen4_card_env.safe_card_env({"backend": "sycl", "gpus": [0, 1]}, existing_env={}, platform="win32")
-        self.assertEqual(multi_arc["STRATA_PRIVATE_MTP_Q8_SOA"], "0")
+        self.assertNotIn("STRATA_PRIVATE_MTP_Q8_SOA", multi_arc)
 
         nv_small = qwen4_card_env.safe_card_env({"backend": "cuda", "args": ["--max-context", "32768"]},
                                                 existing_env={}, platform="linux", vram_gib=8.0, ram_gib=64.0)
@@ -194,7 +195,8 @@ class Qwen4Wave1Tests(unittest.TestCase):
 
     def test_a2_prefill_default_rules(self):
         cfg_cuda = {"arch": qwen4_family.ARCH, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "backend": "cuda",
-                    "args": ["--native", "m.gguf", "--prefill", "4096"]}
+                    "args": ["--native", "m.gguf", "--prefill", "4096"],
+                    "args_written": ["--native", "m.gguf", "--prefill", "4096"]}
         out = qwen4_kind._with_a2_prefill_default(cfg_cuda, list(cfg_cuda["args"]), engine_version="0.1.94", vram_gib=16.0, announce=False)
         self.assertEqual(out[out.index("--prefill") + 1], "auto")
         # Old engine keeps 4096.
@@ -205,7 +207,8 @@ class Qwen4Wave1Tests(unittest.TestCase):
         self.assertEqual(small[small.index("--prefill") + 1], "4096")
         # Windows RX 7000 uses 7168.
         cfg_hip = {"arch": qwen4_family.ARCH, "model_name": "qwen4-35b-a3b-gsq-rco-q3_k", "backend": "hip",
-                   "args": ["--native", "m.gguf", "--prefill", "4096"]}
+                   "args": ["--native", "m.gguf", "--prefill", "4096"],
+                   "args_written": ["--native", "m.gguf", "--prefill", "4096"]}
         win_hip = qwen4_kind._with_a2_prefill_default(cfg_hip, list(cfg_hip["args"]), engine_version="0.1.94", platform="win32", archs=["gfx1100"], announce=False)
         self.assertEqual(win_hip[win_hip.index("--prefill") + 1], "7168")
 

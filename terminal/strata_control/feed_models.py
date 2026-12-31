@@ -58,9 +58,13 @@ def cache_file(root: str | os.PathLike | None = None) -> Path:
     return updater.updates_dir(Path(root) if root else engine_component.components_dir()) / CACHE_NAME
 
 
+_READ_CACHE_MEMO: dict[tuple, feedmod.Feed] = {}
+
+
 def remember(feed: feedmod.Feed, root: str | os.PathLike | None = None) -> None:
     """Keep the signed feed document that carried a model list, so the list can be shown offline. A feed without models removes an older cache (the list was withdrawn);
     when there is no cache and no models, nothing is written. Never raises: a read-only folder just means no offline list."""
+    _READ_CACHE_MEMO.clear()
     try:
         path = cache_file(root)
         if not feed.models and not any(p.shape == "q4_lite" for p in feed.shape_engines):          # the q4_lite engines are kept too: a PC that has no Qwen4 engine yet judges the one it will install (shape_engine.planned_package)
@@ -127,16 +131,29 @@ def cached_feed(root=None) -> feedmod.Feed | None:
     return _read_cache(root, trusted) if trusted else None
 
 
+def _trusted_fingerprint(trusted: dict) -> tuple:
+    return tuple((str(k), v if isinstance(v, (bytes, str)) else repr(v)) for k, v in sorted(trusted.items()))
+
+
 def _read_cache(root, trusted: dict) -> feedmod.Feed | None:
     """The cached feed, its signature checked again against the trusted keys (a cache file edited by hand is worth nothing). Expiry is not applied: the list of an old
     feed is what an offline PC has. None when there is no cache or it does not verify."""
     from strata_control import signing
     try:
-        doc = json.loads(cache_file(root).read_text(encoding="utf-8"))
+        raw = cache_file(root).read_bytes()
+        memo_key = (raw, _trusted_fingerprint(trusted))
+        hit = _READ_CACHE_MEMO.get(memo_key)
+        if hit is not None:
+            return hit
+        doc = json.loads(raw.decode("utf-8"))
         payload = base64.b64decode(doc["payload"], validate=True)
         signature = base64.b64decode(doc["signature"], validate=True)
         key_id = signing.verify_bytes(trusted, payload, json.loads(signature.decode("utf-8-sig")))
-        return feedmod.parse(payload, source="cache", key_id=key_id)
+        parsed = feedmod.parse(payload, source="cache", key_id=key_id)
+        if len(_READ_CACHE_MEMO) >= 8:
+            _READ_CACHE_MEMO.clear()
+        _READ_CACHE_MEMO[memo_key] = parsed
+        return parsed
     except (OSError, ValueError, KeyError, TypeError, signing.SignatureError, feedmod.FeedError):
         return None
 

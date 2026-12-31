@@ -28,6 +28,11 @@
 #include <cstdlib>
 #include <utility>
 #include <cstring>
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_Q4_LITE) && defined(__linux__)
+#include <dlfcn.h>
+#endif
+#endif
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -277,6 +282,149 @@ size_t uma_free_bytes(size_t total_b) {
 // not to rely on cudaMemGetInfo alone but to count the memory the OS can reclaim.  Swap is not counted here (unlike
 // NVIDIA's reference snippet): an expert cache that pushes the system into swap would be far slower than a smaller one.
 // On an integrated GPU (#6448) the figure is uma_free_bytes(), capped at the device's global memory.
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_Q4_LITE) && defined(__linux__)
+// Level Zero Sysman local VRAM budget (#11911). On Arc / xe the UR adapter does not expose
+// ext_intel_free_memory, so get_memory_info reports 0 free (or the whole card on i915) and
+// the DRM fdinfo fallback only sees this process - other processes and the desktop are invisible.
+// zesMemoryGetState reports the card's real total/free across all consumers. Loaded via dlopen
+// so no static libze_loader link is required; libze_loader stays resident for the process lifetime.
+namespace sysman_vram {
+using ZeResult = uint32_t;
+using ZesHandle = void*;
+constexpr uint32_t kStypeMemProperties = 0xb;
+constexpr uint32_t kStypeMemState = 0x1e;
+constexpr uint32_t kMemLocationDevice = 1;
+struct ZesMemProperties {
+    uint32_t stype; void* pNext; uint32_t type; uint8_t onSubdevice; uint32_t subdeviceId;
+    uint32_t location; uint64_t physicalSize; int32_t busWidth; int32_t numChannels;
+};
+struct ZesMemState {
+    uint32_t stype; void* pNext; uint32_t health; uint64_t free; uint64_t size;
+};
+using FnInit = ZeResult (*)(uint32_t);
+using FnDriverGet = ZeResult (*)(uint32_t*, ZesHandle*);
+using FnDeviceGet = ZeResult (*)(ZesHandle, uint32_t*, ZesHandle*);
+using FnMemEnum = ZeResult (*)(ZesHandle, uint32_t*, ZesHandle*);
+using FnMemProps = ZeResult (*)(ZesHandle, ZesMemProperties*);
+using FnMemState = ZeResult (*)(ZesHandle, ZesMemState*);
+struct State { bool ready = false; bool hidden = false; uint64_t total = 0, free = 0; };
+
+inline int selector_ordinal() noexcept {
+    const char* e = std::getenv("ONEAPI_DEVICE_SELECTOR");
+    if (e == nullptr) return -1;
+    const char* key = "level_zero:";
+    for (const char* p = e; *p; ++p) {
+        size_t i = 0;
+        while (key[i] && p[i] == key[i]) ++i;
+        if (key[i] == '\0') {
+            const char* q = p + i;
+            if (*q == 'g' && q[1] == 'p' && q[2] == 'u' && q[3] == ':') q += 4;
+            char* end = nullptr;
+            long v = std::strtol(q, &end, 10);
+            if (end != q && v >= 0 && v < 64) return (int) v;
+        }
+    }
+    return -1;
+}
+
+struct Symbols {
+    void* mod = nullptr;
+    FnInit init = nullptr;
+    FnDriverGet driverGet = nullptr;
+    FnDeviceGet deviceGet = nullptr;
+    FnMemEnum memEnum = nullptr;
+    FnMemProps memProps = nullptr;
+    FnMemState memState = nullptr;
+    bool ready = false;
+};
+
+// zesInit(0) must run before SYCL UR calls zeInitDrivers(), otherwise libze_loader leaves
+// Sysman uninitialized. Called at the top of main() and again lazily if needed.
+inline const Symbols& symbols() noexcept {
+    static const Symbols s = []() -> Symbols {
+        Symbols out;
+        out.mod = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (out.mod == nullptr) out.mod = dlopen("libze_loader.so", RTLD_NOW | RTLD_LOCAL);
+        if (out.mod == nullptr) return out;
+        out.init = reinterpret_cast<FnInit>(dlsym(out.mod, "zesInit"));
+        out.driverGet = reinterpret_cast<FnDriverGet>(dlsym(out.mod, "zesDriverGet"));
+        out.deviceGet = reinterpret_cast<FnDeviceGet>(dlsym(out.mod, "zesDeviceGet"));
+        out.memEnum = reinterpret_cast<FnMemEnum>(dlsym(out.mod, "zesDeviceEnumMemoryModules"));
+        out.memProps = reinterpret_cast<FnMemProps>(dlsym(out.mod, "zesMemoryGetProperties"));
+        out.memState = reinterpret_cast<FnMemState>(dlsym(out.mod, "zesMemoryGetState"));
+        if (!out.init || !out.driverGet || !out.deviceGet || !out.memEnum || !out.memProps || !out.memState)
+            return out;
+        if (out.init(0) != 0) return out;
+        out.ready = true;
+        return out;
+    }();
+    return s;
+}
+
+inline void ensure_init() noexcept { (void) symbols(); }
+
+// Queries live free VRAM on every call (not cached: allocations during model load change it).
+inline State query() noexcept {
+    State out;
+    if (const char* off = std::getenv("STRATA_SYSMAN_VRAM"); off && off[0] == '0') return out;
+    const auto& sy = symbols();
+    if (!sy.ready) return out;
+    {
+        uint32_t nDrivers = 0;
+        if (sy.driverGet(&nDrivers, nullptr) != 0 || nDrivers == 0) return out;
+        std::vector<ZesHandle> drivers(nDrivers);
+        if (sy.driverGet(&nDrivers, drivers.data()) != 0) return out;
+        struct Dev { uint64_t total = 0, free = 0; bool any = false; };
+        std::vector<Dev> devs;
+        for (const auto drv : drivers) {
+            uint32_t nDev = 0;
+            if (sy.deviceGet(drv, &nDev, nullptr) != 0) continue;
+            std::vector<ZesHandle> handles(nDev);
+            if (sy.deviceGet(drv, &nDev, handles.data()) != 0) continue;
+            for (const auto dev : handles) {
+                Dev d;
+                uint32_t nMod = 0;
+                if (sy.memEnum(dev, &nMod, nullptr) == 0 && nMod > 0) {
+                    std::vector<ZesHandle> mods(nMod);
+                    if (sy.memEnum(dev, &nMod, mods.data()) == 0) {
+                        for (const auto m : mods) {
+                            ZesMemProperties p{}; p.stype = kStypeMemProperties;
+                            if (sy.memProps(m, &p) != 0 || p.location != kMemLocationDevice) continue;
+                            ZesMemState st{}; st.stype = kStypeMemState;
+                            if (sy.memState(m, &st) != 0 || st.size == 0) continue;
+                            d.total += (p.physicalSize > 0 ? p.physicalSize : st.size);
+                            d.free += (st.free <= st.size ? st.free : st.size);
+                            d.any = true;
+                        }
+                    }
+                }
+                devs.push_back(d);
+            }
+        }
+        int sel = selector_ordinal();
+        if (sel < 0 || sel >= (int) devs.size() || !devs[(size_t) sel].any) {
+            sel = -1;
+            for (size_t i = 0; i < devs.size(); ++i)
+                if (devs[i].any && (sel < 0 || devs[i].total > devs[(size_t) sel].total)) sel = (int) i;
+        }
+        if (sel < 0) return out;
+        const Dev& d = devs[(size_t) sel];
+        // On Linux i915 without CAP_PERFMON/CAP_SYS_ADMIN, zesMemoryGetState hides unallocated_size
+        // and reports free == size; fail closed instead of claiming 100% free VRAM.
+        if (d.free >= d.total || d.total == 0) { out.hidden = true; return out; }
+        out.ready = true; out.total = d.total; out.free = d.free;
+    }
+    return out;
+}
+}  // namespace sysman_vram
+
+#if defined(SYCL_LANGUAGE_VERSION)
+void ensure_sysman_vram_init() noexcept { sysman_vram::ensure_init(); }
+#endif
+#endif
+
+#endif
 size_t device_free_bytes() try {
     size_t free_b = 0, total_b = 0;
     if (device_unified_memory())
@@ -287,6 +435,21 @@ size_t device_free_bytes() try {
     You may need to adjust the code.
     */
     dpct::get_current_device().get_memory_info(free_b, total_b);
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_Q4_LITE) && defined(__linux__)
+    if (total_b > 0 && (free_b == 0 || free_b + (16ull << 20) >= total_b)) {
+        const auto sm = sysman_vram::query();
+        if (sm.ready && sm.free <= sm.total) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "strata: Level Zero Sysman local VRAM free %.2f / %.2f GiB "
+                                     "(UR get_memory_info reports no reliable free memory)\n",
+                             (double) sm.free / 1073741824.0, (double) sm.total / 1073741824.0);
+            return (size_t) sm.free;
+        }
+    }
+#endif
+#endif
     // An Arc on the xe driver whose Level Zero has no ext_intel_free_memory reports 0 free (Arc A770 16 GB, xe, #1545):
     // --expert-cache auto then sized its caches from 0 bytes.  0 with a known total means "the driver does not know", so on
     // Linux (xe is Linux-only) the card's total less what this process holds (the DRM fdinfo, as for the A750/i915 below)
@@ -647,6 +810,14 @@ void ExpertCache::release_segmented() {
 }
 
 int64_t ExpertCache::mapped_bytes() const {
+#if defined(STRATA_Q4_LITE)
+    if (arena_mode_ == ArenaMode::VmmUnified && vmm_) return (int64_t) vmm_->mapped_bytes();
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        int64_t b = 0;
+        for (int64_t i = 0; i < live_slabs_; ++i) b += slab_bytes_[(size_t) i];
+        return b;
+    }
+#endif
     if (segs_.empty()) return base_ != nullptr ? full_bytes() : 0;
     int64_t b = 0;
     for (int64_t i = 0; i < mapped_segs_; ++i) b += seg_size_[(size_t) i];
@@ -661,7 +832,272 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
     return (int64_t) (std::upper_bound(off_.begin() + 1, off_.end(), (uint64_t) bytes) - (off_.begin() + 1));
 }
 
+#if defined(STRATA_Q4_LITE)
+int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
+    if (arena_mode_ == ArenaMode::VmmUnified && vmm_) {
+        const uint64_t G = vmm_granularity();
+        if (G == 0) return live_slots_;
+        const int64_t keep_c = std::min<int64_t>(vmm_->chunks(), (int64_t) (((uint64_t) std::max<int64_t>(0, keep_bytes) + G - 1) / G));
+        const int64_t cand = slots_within(keep_c * (int64_t) G);
+        return cand < live_slots_ ? cand : live_slots_;
+    }
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        if (slabs_.empty()) return live_slots_;
+        int64_t keep = 0, at = 0;
+        while (keep < (int64_t) slabs_.size() && (keep == 0 || at < keep_bytes)) at += slab_bytes_[(size_t) keep++];
+        if (keep >= live_slabs_) return live_slots_;
+        return slab_end_slot_[(size_t) (keep - 1)];
+    }
+    if (segs_.empty()) return live_slots_;
+    int64_t keep = 0, at = 0;
+    while (keep < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) keep++];
+    if (keep >= mapped_segs_) return live_slots_;
+    return slots_within(at);
+}
+
+bool ExpertCache::should_use_banked_slabs() const {
+    return !vmm_available();
+}
+
+bool ExpertCache::open_vmm_unified(uint64_t want, std::string& err) {
+    auto r = std::make_unique<VmmRange>();
+    if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: mapping %.2f GiB of Level Zero VMM VRAM failed: out of memory",
+                      (double) want / 1073741824.0);
+        err = buf;
+        return false;
+    }
+    const uint64_t G = vmm_granularity();
+    base_ = r->base();
+    vmm_ = std::move(r);
+    vmm_shrunk_.assign((size_t) vmm_->chunks(), 0);
+    seg_ = (int64_t) (((uint64_t) std::max<int64_t>(seg_req_, (int64_t) G) + G - 1) / G * G);
+    arena_mode_ = ArenaMode::VmmUnified;
+    strata::device_alloc_register(base_, (size_t) ((uint64_t) vmm_->chunks() * G));
+    return true;
+}
+
+void ExpertCache::refresh_banked_dev_offsets(int64_t slab_idx) {
+    if (slab_idx < 0 || slab_idx >= (int64_t) slabs_.size() || slabs_[(size_t) slab_idx] == nullptr || base_ == nullptr) return;
+    const uintptr_t base_addr = (uintptr_t) base_;
+    const uintptr_t slab_addr = (uintptr_t) slabs_[(size_t) slab_idx];
+    const int64_t s0 = slab_start_slot_[(size_t) slab_idx];
+    const int64_t s1 = slab_end_slot_[(size_t) slab_idx];
+    for (int64_t s = s0; s < s1; ++s) {
+        dev_off_[(size_t) s] = (uint64_t) ((slab_addr + (uintptr_t) slot_in_slab_[(size_t) s]) - base_addr);
+    }
+}
+
+void ExpertCache::release_banked() {
+    if (!slabs_.empty()) dpct::get_current_device().queues_wait_and_throw();
+    auto& q = dpct::get_in_order_queue();
+    for (uint8_t* p : slabs_) {
+        if (p != nullptr) {
+            strata::device_alloc_unregister(p);
+            sycl::free(p, q);
+        }
+    }
+    slabs_.clear();
+    slab_bytes_.clear();
+    slab_start_slot_.clear();
+    slab_end_slot_.clear();
+    slot_slab_.clear();
+    slot_in_slab_.clear();
+    dev_off_.clear();
+    live_slabs_ = 0;
+    base_ = nullptr;
+    arena_mode_ = ArenaMode::Contiguous;
+}
+
+bool ExpertCache::open_banked(const std::vector<int64_t>& slot_strides, int64_t uniform_count, int64_t uniform_blob,
+                              int64_t n_layers, int64_t n_expert, std::string& err) {
+    const int64_t n_slots = slot_strides.empty() ? uniform_count : (int64_t) slot_strides.size();
+    if (n_slots <= 0 || n_layers <= 0 || n_expert <= 0) {
+        err = "ExpertCache: invalid banked cache dimensions";
+        return false;
+    }
+    std::vector<uint64_t> off((size_t) n_slots + 1, 0);
+    int64_t max_blob = uniform_blob;
+    for (int64_t s = 0; s < n_slots; ++s) {
+        const int64_t stride = slot_strides.empty() ? uniform_blob : slot_strides[(size_t) s];
+        off[(size_t) s + 1] = off[(size_t) s] + (uint64_t) stride;
+        if (stride > max_blob) max_blob = stride;
+    }
+    const uint64_t want = off.back();
+    size_t free_b = 0, total_b = 0;
+    if (DPCT_CHECK_ERROR(dpct::get_current_device().get_memory_info(free_b, total_b)) == 0) {
+        free_b = expert_cache_available_bytes();
+        if ((uint64_t) free_b < want) {
+            char buf[320];
+            std::snprintf(buf, sizeof buf,
+                          "ExpertCache: %lld slots (%.2f GiB), but only %.2f GiB of VRAM is free "
+                          "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
+                          (long long) n_slots, (double) want / 1073741824.0,
+                          (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
+#ifdef STRATA_Q4_LITE
+                          (double) total_b / 1073741824.0);
+            err = buf;
+            return false;
+        }
+    }
+    int64_t eff_seg = seg_req_;
+    if (total_b > 0 && total_b <= ((12ull << 30) + (512ull << 20))) {
+        eff_seg = std::min<int64_t>(eff_seg, 256ll << 20);
+    }
+    const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(eff_seg, 64ll << 20), max_blob);
+#else
+                          (double) total_b / 1073741824.0);
+            err = buf;
+            return false;
+        }
+    }
+#ifdef STRATA_Q4_LITE
+    int64_t eff_seg = seg_req_;
+    if (total_b > 0 && total_b <= ((12ull << 30) + (512ull << 20))) {
+        eff_seg = std::min<int64_t>(eff_seg, 256ll << 20);
+    }
+    const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(eff_seg, 64ll << 20), max_blob);
+#else
+    const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(seg_req_, 64ll << 20), max_blob);
+#endif
+#endif
+    slot_slab_.assign((size_t) n_slots, 0);
+    slot_in_slab_.assign((size_t) n_slots, 0);
+    slab_bytes_.clear();
+    slab_start_slot_.clear();
+    slab_end_slot_.clear();
+    int64_t cur_bytes = 0, cur_start = 0;
+    for (int64_t s = 0; s < n_slots; ++s) {
+        const int64_t stride = (int64_t) (off[(size_t) s + 1] - off[(size_t) s]);
+        if (cur_bytes > 0 && cur_bytes + stride > slab_cap) {
+            slab_bytes_.push_back(cur_bytes);
+            slab_start_slot_.push_back(cur_start);
+            slab_end_slot_.push_back(s);
+            cur_bytes = 0;
+            cur_start = s;
+        }
+        slot_slab_[(size_t) s] = (int32_t) slab_bytes_.size();
+        slot_in_slab_[(size_t) s] = (uint64_t) cur_bytes;
+        cur_bytes += stride;
+    }
+    if (cur_bytes > 0) {
+        slab_bytes_.push_back(cur_bytes);
+        slab_start_slot_.push_back(cur_start);
+        slab_end_slot_.push_back(n_slots);
+    }
+    slabs_.assign(slab_bytes_.size(), nullptr);
+    auto& q = dpct::get_in_order_queue();
+    for (size_t k = 0; k < slabs_.size(); ++k) {
+        uint8_t* p = static_cast<uint8_t*>(strata::malloc_device_guarded((size_t) slab_bytes_[k], q, "expert cache slab"));
+        if (p == nullptr) {
+            char buf[220];
+            std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: banked slab %zu of %zu (%.1f MiB)",
+                          k + 1, slabs_.size(), (double) slab_bytes_[k] / 1048576.0);
+            err = buf;
+            release_banked();
+            return false;
+        }
+        slabs_[k] = p;
+        strata::device_alloc_register(p, (size_t) slab_bytes_[k]);
+        strata::big_fill_zero(q, p, (size_t) slab_bytes_[k]);
+    }
+    base_ = slabs_[0];
+    live_slabs_ = (int64_t) slabs_.size();
+    seg_ = slab_cap;
+    arena_mode_ = ArenaMode::BankedSlabs;
+    dev_off_.assign((size_t) n_slots, 0);
+    for (int64_t k = 0; k < live_slabs_; ++k) refresh_banked_dev_offsets(k);
+    ++layout_epoch_;
+    residency_.assign((size_t) (n_layers * n_expert), kNotResident);
+    slots_ = n_slots;
+    live_slots_ = n_slots;
+    n_layers_ = n_layers;
+    n_expert_ = n_expert;
+    blob_ = max_blob;
+    off_ = std::move(off);
+    next_free_ = 0;
+    fills_ = 0;
+    admitted_ = 0;
+    layer_next_.assign((size_t) n_layers, 0);
+    for (int64_t l = 0; l < n_layers; ++l) {
+        int64_t lo = 0, hi = 0;
+        layer_slot_range(l, lo, hi);
+        layer_next_[(size_t) l] = (int32_t) lo;
+    }
+    return true;
+}
+
+bool ExpertCache::zero_all() {
+    auto& q = dpct::get_in_order_queue();
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        for (int64_t k = 0; k < live_slabs_; ++k) {
+            if (slabs_[(size_t) k] != nullptr) strata::big_fill_zero(q, slabs_[(size_t) k], (size_t) slab_bytes_[(size_t) k]);
+        }
+        return true;
+    }
+    if (vmm_) {
+        const uint64_t G = vmm_granularity();
+        for (int64_t c = 0; c < vmm_->chunks(); ++c) {
+            if (vmm_->mapped(c)) strata::big_fill_zero(q, base_ + (uint64_t) c * G, (size_t) G);
+        }
+        return true;
+    }
+    if (base_ == nullptr || bytes() <= 0) return true;
+    strata::big_fill_zero(q, base_, (size_t) bytes());
+    return true;
+}
+
+uint64_t ExpertCache::contiguous_tail_bytes(int64_t first_slot) const {
+    if (first_slot < 0 || first_slot >= live_slots_) return 0;
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        const int32_t k0 = slot_slab_[(size_t) first_slot];
+        const int32_t k1 = slot_slab_[(size_t) (live_slots_ - 1)];
+        if (k0 != k1 || k0 < 0 || k0 >= live_slabs_) return 0;
+        return (uint64_t) slab_bytes_[(size_t) k0] - slot_in_slab_[(size_t) first_slot];
+    }
+    return (uint64_t) bytes() - slot_offset(first_slot);
+}
+#endif
+
 bool ExpertCache::shrink(int64_t keep_bytes, std::string &err) try {
+#if defined(STRATA_Q4_LITE)
+    if (arena_mode_ == ArenaMode::VmmUnified && vmm_) {
+        const uint64_t G = vmm_granularity();
+        if (G == 0) { err = "VmmUnified: granularity unavailable"; return false; }
+        const int64_t keep_c = std::min<int64_t>(vmm_->chunks(), (int64_t) (((uint64_t) std::max<int64_t>(0, keep_bytes) + G - 1) / G));
+        dpct::get_current_device().queues_wait_and_throw();
+        for (int64_t c = vmm_->chunks() - 1; c >= keep_c; --c) {
+            if (vmm_->mapped(c)) {
+                const VmmChunk h = vmm_->unmap(c);
+                if (h != 0) vmm_chunk_free(h);
+                vmm_shrunk_[(size_t) c] = 1;
+            }
+        }
+        int64_t top_c = 0;
+        while (top_c < vmm_->chunks() && vmm_shrunk_[(size_t) top_c] == 0) ++top_c;
+        live_slots_ = slots_within(top_c * (int64_t) G);
+        return true;
+    }
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        int64_t keep = 0, at = 0;
+        while (keep < (int64_t) slabs_.size() && (keep == 0 || at < keep_bytes)) at += slab_bytes_[(size_t) keep++];
+        if (keep >= live_slabs_) return true;
+        dpct::get_current_device().queues_wait_and_throw();
+        auto& q = dpct::get_in_order_queue();
+        for (int64_t k = live_slabs_ - 1; k >= keep; --k) {
+            if (slabs_[(size_t) k] != nullptr) {
+                strata::device_alloc_unregister(slabs_[(size_t) k]);
+                sycl::free(slabs_[(size_t) k], q);
+                slabs_[(size_t) k] = nullptr;
+            }
+        }
+        live_slabs_ = keep;
+        live_slots_ = slab_end_slot_[(size_t) (live_slabs_ - 1)];
+        ++layout_epoch_;
+        return true;
+    }
+#endif
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -715,6 +1151,53 @@ catch (sycl::exception const &exc) {
 }
 
 bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
+#if defined(STRATA_Q4_LITE)
+    if (arena_mode_ == ArenaMode::VmmUnified && vmm_) {
+        const uint64_t G = vmm_granularity();
+        if (G == 0) { err = "VmmUnified: granularity unavailable"; return false; }
+        int64_t cur_mapped = (int64_t) vmm_->mapped_bytes();
+        bool ok = true;
+        for (int64_t c = 0; c < vmm_->chunks(); ++c) {
+            if (vmm_shrunk_[(size_t) c] == 0) continue;
+            if (cur_mapped + (int64_t) G > want_bytes && (uint64_t) want_bytes < (uint64_t) full_bytes()) break;
+            if (!vmm_->map_range(c, c + 1, [] { return (VmmChunk) 0; })) {
+                err = "the driver has no VRAM for another expert-cache chunk";
+                ok = false;
+                break;
+            }
+            vmm_shrunk_[(size_t) c] = 0;
+            cur_mapped += (int64_t) G;
+        }
+        int64_t top_c = 0;
+        while (top_c < vmm_->chunks() && vmm_shrunk_[(size_t) top_c] == 0) ++top_c;
+        live_slots_ = slots_within(top_c * (int64_t) G);
+        return ok;
+    }
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        auto& q = dpct::get_in_order_queue();
+        int64_t at = mapped_bytes();
+        bool ok = true;
+        while (live_slabs_ < (int64_t) slabs_.size() &&
+               (at + slab_bytes_[(size_t) live_slabs_] <= want_bytes || want_bytes >= full_bytes())) {
+            const int64_t k = live_slabs_;
+            uint8_t* p = static_cast<uint8_t*>(strata::malloc_device_guarded((size_t) slab_bytes_[(size_t) k], q, "expert cache slab"));
+            if (p == nullptr) {
+                err = "the driver has no VRAM for another expert-cache slab";
+                ok = false;
+                break;
+            }
+            slabs_[(size_t) k] = p;
+            strata::device_alloc_register(p, (size_t) slab_bytes_[(size_t) k]);
+            strata::big_fill_zero(q, p, (size_t) slab_bytes_[(size_t) k]);
+            refresh_banked_dev_offsets(k);
+            at += slab_bytes_[(size_t) k];
+            ++live_slabs_;
+            ++layout_epoch_;
+        }
+        live_slots_ = live_slabs_ > 0 ? slab_end_slot_[(size_t) (live_slabs_ - 1)] : 0;
+        return ok;
+    }
+#endif
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -815,9 +1298,18 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     }
 
+#if defined(STRATA_Q4_LITE)
+    if (seg_req_ > 0 && should_use_banked_slabs()) {
+        return open_banked({}, n_slots, blob_bytes, n_layers, n_expert, err);
+    }
+    if (seg_req_ > 0) {
+        if (!open_vmm_unified(want, err)) return false;
+    } else if (g_cache_vmm && vmm_available()) {
+#else
     if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
     } else if (g_cache_vmm && vmm_available()) {
+#endif
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
         if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
@@ -913,6 +1405,20 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
                              std::string& err) {
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
+#if defined(STRATA_Q4_LITE)
+    if (seg_req_ > 0 && should_use_banked_slabs()) {
+        close();
+        std::vector<int64_t> strides(slot_bytes.size(), 0);
+        int64_t mx = 0;
+        for (size_t i = 0; i < slot_bytes.size(); ++i) {
+            strides[i] = ((slot_bytes[i] + 255) / 256) * 256;
+            if (slot_bytes[i] > mx) mx = slot_bytes[i];
+        }
+        if (!open_banked(strides, 0, mx, n_layers, n_expert, err)) return false;
+        blob_ = mx;
+        return true;
+    }
+#endif
     int64_t mx = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
     for (size_t i = 0; i < slot_bytes.size(); ++i) {
@@ -950,6 +1456,12 @@ void ExpertCache::close() {
     blocking_staging_bytes_ = 0;
 #endif
     off_.clear();
+#if defined(STRATA_Q4_LITE)
+    vmm_shrunk_.clear();
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        release_banked();
+    } else
+#endif
     if (!segs_.empty()) {
         release_segmented();
     } else if (vmm_) {
@@ -968,6 +1480,9 @@ void ExpertCache::close() {
         sycl::free(base_, dpct::get_in_order_queue());
         base_ = nullptr;
     }
+#if defined(STRATA_Q4_LITE)
+    arena_mode_ = ArenaMode::Contiguous;
+#endif
     residency_.clear();
     slots_ = 0;
     live_slots_ = 0;
@@ -1018,12 +1533,26 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
     if (slot < 0 || slot >= slots_) return nullptr;
+#if defined(STRATA_Q4_LITE)
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        const int32_t k = slot_slab_[(size_t) slot];
+        if (k < 0 || k >= live_slabs_ || slabs_[(size_t) k] == nullptr) return nullptr;
+        return slabs_[(size_t) k] + slot_in_slab_[(size_t) slot];
+    }
+#endif
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 const uint8_t* ExpertCache::device_slot(int32_t slot) const {
     if (slot < 0 || slot >= slots_) return nullptr;
+#if defined(STRATA_Q4_LITE)
+    if (arena_mode_ == ArenaMode::BankedSlabs) {
+        const int32_t k = slot_slab_[(size_t) slot];
+        if (k < 0 || k >= live_slabs_ || slabs_[(size_t) k] == nullptr) return nullptr;
+        return slabs_[(size_t) k] + slot_in_slab_[(size_t) slot];
+    }
+#endif
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }

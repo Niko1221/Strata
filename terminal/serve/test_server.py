@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve.fifo_lock import FifoLock  # noqa: E402
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
                           PP_DONE_TAIL, Service,
@@ -3442,6 +3443,26 @@ class PeerDevice(unittest.TestCase):
         env = child_env({"args": ["--peer-device", "1"], "gpu": [0, 1]})
         self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
 
+    def test_peer_device_with_gpu_roles_puts_main_first(self):
+        from serve.server import child_env
+        env = child_env({
+            "args": ["--peer-device", "1"],
+            "gpu": [1, 2],
+            "gpu_order": "as_given",
+            "gpu_roles": {"0": "off", "1": "helper", "2": "main"},
+        })
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "2,1")
+
+    def test_peer_device_with_gpu_roles_keeps_main_first(self):
+        from serve.server import child_env
+        env = child_env({
+            "args": ["--peer-device", "1"],
+            "gpu": [2, 1],
+            "gpu_order": "as_given",
+            "gpu_roles": {"0": "off", "1": "helper", "2": "main"},
+        })
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "2,1")
+
 
 class LearnedProfile(unittest.TestCase):
     """#477: "expert_profile_save" in the config: the engine saves its learned profile there, and the next start
@@ -6862,10 +6883,10 @@ class StatusHandover(unittest.TestCase):
             """A Lock whose release waits (briefly) until the thread it let in has started generating."""
 
             def __init__(self):
-                self.lock, self.armed = threading.Lock(), False
+                self.lock, self.armed = FifoLock(), False
 
-            def acquire(self, blocking=True, timeout=-1):
-                return self.lock.acquire(blocking, timeout)
+            def acquire(self, *args, **kwargs):
+                return self.lock.acquire(*args, **kwargs)
 
             def __enter__(self):
                 self.lock.acquire()
@@ -7468,7 +7489,7 @@ class MacTelemetry(unittest.TestCase):
         from serve import telemetry
         t = telemetry.Telemetry(extra=lambda: {"tok_s": 1.0})
         try:
-            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: self._reader()):
+            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False, intel=False: self._reader()):
                 t2 = telemetry.Telemetry(extra=lambda: {"tok_s": 1.0})
                 try:
                     self.assertEqual(t2.static["gpu_name"], "Apple M1 Max")

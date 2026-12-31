@@ -46,6 +46,19 @@ class OwnFolderShardNames(unittest.TestCase):
             (folder / "mmproj-F16.gguf").write_bytes(BLOB)
             self.assertEqual(setup.qwen4_gguf_own_file("mmproj", folder, "UD-IQ4_XS"), folder / "mmproj-F16.gguf")
 
+    def test_a_renamed_three_shard_folder_uses_its_first_shard(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            first = folder / "ThinkingCap-Qwen4-35B-A3B-IQ4_XS-00001-of-00003.gguf"
+            for i in range(1, 4):
+                (folder / f"ThinkingCap-Qwen4-35B-A3B-IQ4_XS-{i:05d}-of-00003.gguf").write_bytes(BLOB)
+            a = ns(gguf_dir=str(folder), custom_label="ThinkingCap")
+            with mock.patch.object(setup, "_OWN_FIRST", first), \
+                    mock.patch.multiple(setup, own_files_in=lambda *x: None, **QUIET):
+                self.assertEqual(setup.own_first_shard(folder, "UD-IQ4_XS"), first)
+                self.assertEqual(setup.own_file_map(a), {"shard1": first})
+                self.assertEqual(setup.qwen4_gguf_fetch(a, "shard1", folder, True, "UD-IQ4_XS"), first)
+
     def test_the_download_name_still_wins_and_a_folder_with_no_shard_2_still_stops(self):
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)

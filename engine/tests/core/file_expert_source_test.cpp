@@ -2,6 +2,7 @@
 #include "strata/core/foresight_swap.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/platform/memory.hpp"
 
 #if defined(STRATA_NATIVE_EXPERTS)
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -195,8 +196,8 @@ void test_native_variable_layout() {
     using namespace strata::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
-    constexpr int64_t embedding = 2560;
-    constexpr int64_t feed_forward = 640;
+    constexpr int64_t embedding = H;
+    constexpr int64_t feed_forward = FF;
     TempDirectory dir;
 
     NativeFmt first_fmt, second_fmt;
@@ -658,6 +659,136 @@ void test_unbuffered_reads() {
     require(source.direct_fallbacks() == 0, "an unbuffered read fell back to the mapping");
     source.close();
 }
+
+#if defined(STRATA_Q4_LITE)
+// STRATA_FILE_CACHE_MIB: the fixed pageable file-tier cache.  Off by default (the counters stay zero and the read
+// path is the old one); on, a repeat read is served from the cache and the cache stays bounded - a slot is
+// overwritten by the next blob that maps to it, never grown.
+void test_file_cache() {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+    constexpr int64_t layers = 2;
+    constexpr int64_t experts = 3;
+    const uint64_t mib_one = std::max<uint64_t>(1, (2 * BLOB - 1) >> 20);
+    const uint64_t n_slots_one = (mib_one * (1ull << 20)) / BLOB;
+    require(n_slots_one == 1, "the file-cache test needs a cache size that yields exactly one slot");
+    const uint64_t layer_bytes = (uint64_t) experts * BLOB;
+    const uint64_t total = (uint64_t) layers * layer_bytes;
+    TempDirectory dir(fs::current_path());
+    std::string err;
+    require(expert_layout_load(dir.path.string(), layers, experts, err), "could not load canonical layout: " + err);
+    std::vector<uint8_t> bytes((size_t) total);
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    for (uint8_t& b : bytes) {
+        x = x * 6364136223846793005ull + 1442695040888963407ull;
+        b = (uint8_t) (x >> 56);
+    }
+    {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary | std::ios::trunc);
+        out.write((const char*) bytes.data(), (std::streamsize) bytes.size());
+        require((bool) out, "could not write the synthetic experts.bin");
+    }
+    auto expect_blob = [&](FileExpertSource& source, int64_t l, int64_t e) {
+        std::vector<uint8_t> copy((size_t) BLOB);
+        require(source.copy_blob(l, e, copy.data()), "copy_blob failed");
+        require(std::memcmp(copy.data(), bytes.data() + (size_t) (l * (int64_t) layer_bytes + e * (int64_t) BLOB),
+                            (size_t) BLOB) == 0,
+                "a cached blob differs from the file");
+    };
+    {
+        set_env("STRATA_FILE_CACHE_MIB", nullptr);
+        FileExpertSource source;
+        require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
+        expect_blob(source, 0, 0);
+        expect_blob(source, 0, 0);
+        const auto c = source.file_cache_counters();
+        require(c.first == 0 && c.second == 0, "the file-tier cache ran while STRATA_FILE_CACHE_MIB was unset");
+        source.close();
+    }
+    {
+        const char* const bad[] = {"abc", "12abc", "0", "1048577"};
+        for (const char* const v : bad) {
+            set_env("STRATA_FILE_CACHE_MIB", v);
+            FileExpertSource source;
+            require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
+            expect_blob(source, 0, 0);
+            const auto c = source.file_cache_counters();
+            require(c.first == 0 && c.second == 0,
+                    std::string("STRATA_FILE_CACHE_MIB=\"") + v + "\" ran the file-tier cache");
+            set_env("STRATA_FILE_CACHE_MIB", nullptr);
+            source.close();
+        }
+    }
+    {
+        const std::string mib = std::to_string(mib_one);
+        set_env("STRATA_FILE_CACHE_MIB", mib.c_str());
+        FileExpertSource source;
+        require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
+        expect_blob(source, 0, 0);
+        auto c = source.file_cache_counters();
+        require(c.first == 0 && c.second == 1, "a first read was not a cache put");
+        expect_blob(source, 0, 1);
+        expect_blob(source, 0, 0);
+        c = source.file_cache_counters();
+        require(c.first == 0 && c.second == 3, "the one-slot cache did not evict and refill");
+        set_env("STRATA_FILE_CACHE_MIB", nullptr);
+        source.close();
+    }
+    {
+        set_env("STRATA_FILE_CACHE_MIB", "64");
+        FileExpertSource source;
+        require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
+        for (int64_t l = 0; l < layers; ++l)
+            for (int64_t e = 0; e < experts; ++e) expect_blob(source, l, e);
+        auto c = source.file_cache_counters();
+        require(c.first == 0 && c.second == (uint64_t) layers * experts, "the first pass was not all puts");
+        const uint64_t read_bytes_after_first = source.file_read_bytes();
+        for (int64_t l = 0; l < layers; ++l)
+            for (int64_t e = 0; e < experts; ++e) expect_blob(source, l, e);
+        c = source.file_cache_counters();
+        require(c.first == (uint64_t) layers * experts && c.second == (uint64_t) layers * experts,
+                "the second pass was not all hits");
+        require(source.file_read_bytes() == read_bytes_after_first,
+                "the all-hit pass counted cache hits as file reads");
+        set_env("STRATA_FILE_CACHE_MIB", nullptr);
+        source.close();
+    }
+    {
+        set_env("STRATA_FILE_CACHE_MIB", "64");
+        FileExpertSource source;
+        require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
+        set_env("STRATA_UNBUFFERED_LOAD", "1");
+        std::string why;
+        const bool unbuffered = source.set_unbuffered(0, why);
+        set_env("STRATA_UNBUFFERED_LOAD", nullptr);
+        set_env("STRATA_FILE_CACHE_MIB", nullptr);
+        if (!unbuffered) {
+            std::cout << "file_expert_source_test: file-cache batch skipped (" << why << ")\n";
+            source.close();
+            return;
+        }
+        const int32_t bl[experts] = {0, 0, 0};
+        const int32_t be[experts] = {0, 1, 2};
+        std::vector<uint8_t> b0((size_t) BLOB), b1((size_t) BLOB), b2((size_t) BLOB);
+        uint8_t* const dst[experts] = {b0.data(), b1.data(), b2.data()};
+        require(source.copy_blobs(bl, be, dst, experts), "the unbuffered copy_blobs batch failed");
+        require(std::memcmp(b0.data(), bytes.data(), (size_t) BLOB) == 0 &&
+                    std::memcmp(b1.data(), bytes.data() + (size_t) BLOB, (size_t) BLOB) == 0 &&
+                    std::memcmp(b2.data(), bytes.data() + (size_t) 2 * BLOB, (size_t) BLOB) == 0,
+                "a batched blob differs from the file");
+        auto c = source.file_cache_counters();
+        require(c.second == (uint64_t) experts,
+                "the batch did not put its misses (hits=" + std::to_string(c.first) + ", puts=" +
+                    std::to_string(c.second) + ")");
+        require(source.copy_blobs(bl, be, dst, experts), "the second unbuffered batch failed");
+        c = source.file_cache_counters();
+        require(c.first == (uint64_t) experts && c.second == (uint64_t) experts,
+                "the second batch was not served from the cache");
+        source.close();
+    }
+    std::cout << "file_cache: PASS\n";
+}
+#endif
 
 // #633: the host RAM probe with fake /proc and cgroup trees: v2 (a limit, "max", a missing or malformed limit), v1
 // (a limit, unlimited), and no cgroup line at all.  Elsewhere than Linux it reads the machine's RAM.
@@ -1176,6 +1307,171 @@ void test_replace_resident(bool pin) {
     std::cout << "replace_resident: pinned=" << pin << " exact_bytes=PASS\n";
 }
 
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
+void test_wddm_split_complement() {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::cout << "wddm split complement: no CUDA device, SKIPPED\n";
+        return;
+    }
+    auto query_left_mib = [&]() -> std::tuple<bool, uint64_t, int> {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return {false, 0, 0};
+        }
+        uint64_t left = std::numeric_limits<uint64_t>::max();
+        for (int d = 0; d < count; ++d) {
+            cudaDeviceProp prop{};
+            uint64_t seg_budget = 0, seg_usage = 0;
+            std::string why;
+            if (cudaGetDeviceProperties(&prop, d) == cudaSuccess &&
+                strata::platform::gpu_shared_memory_budget(prop.luid, seg_budget, seg_usage, why))
+                left = std::min(left, seg_budget > seg_usage ? seg_budget - seg_usage : 0);
+        }
+        (void) cudaGetLastError();
+        if (left == std::numeric_limits<uint64_t>::max()) return {false, 0, count};
+        return {true, left >> 20, count};
+    };
+    const auto [ok0, left0_mib, dev_count] = query_left_mib();
+    const size_t bytes = (size_t) BLOB;
+    const uint64_t allow_mib = ((2ull * bytes) >> 20) + 1;
+    const int n_comp = (int) ((((allow_mib + 3ull) << 20) + bytes - 1) / bytes);
+    const int n_exp = n_comp + 1;
+    if (!ok0 || left0_mib <= allow_mib + 4) {
+        std::cout << "wddm split complement: DXGI budget unavailable or too small, SKIPPED\n";
+        return;
+    }
+    struct EnvRestore {
+        const char* name;
+        bool had = false;
+        std::string value;
+        explicit EnvRestore(const char* env_name) : name(env_name) {
+            char* raw = nullptr;
+            size_t len = 0;
+            if (_dupenv_s(&raw, &len, name) == 0 && raw != nullptr) {
+                had = true;
+                value = raw;
+                std::free(raw);
+            }
+        }
+        ~EnvRestore() { set_env(name, had ? value.c_str() : nullptr); }
+    };
+    EnvRestore restore_reserve("STRATA_WDDM_SHARED_RESERVE_MIB");
+    EnvRestore restore_rotate("STRATA_EXCHANGE_ROTATE");
+
+    TempDirectory dir;
+    std::string err;
+    require(expert_layout_load(dir.path.string(), 1, n_exp, err), err);
+    std::vector<std::vector<uint8_t>> truth((size_t) n_exp, std::vector<uint8_t>(bytes));
+    {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary);
+        for (size_t e = 0; e < truth.size(); ++e) {
+            for (size_t i = 0; i < bytes; ++i) truth[e][i] = (uint8_t) ((i * 97u + e * 53u) ^ (i >> 7));
+            out.write((const char*) truth[e].data(), (std::streamsize) bytes);
+        }
+        require((bool) out, "fixture write failed");
+    }
+    ExpertCache cache;
+    require(cache.open(1, 1, n_exp, BLOB, err), err);
+    const int slot = cache.admit(0, n_comp);
+    require(slot >= 0 && cache.fill_slot_blocking(slot, truth[(size_t) n_comp].data(), err), err);
+    std::vector<std::pair<int32_t, int32_t>> rank;
+    rank.reserve((size_t) n_exp);
+    for (int e = 0; e < n_exp; ++e) rank.emplace_back(0, e);
+    const uint64_t budget = (uint64_t) n_comp * bytes;
+
+    auto verify_all_resident = [&](FileExpertSource& src, const char* label) {
+        require(src.resident_bytes() == budget, std::string(label) + ": resident_bytes shrunk from " +
+                std::to_string(budget) + " to " + std::to_string(src.resident_bytes()));
+        for (int e = 0; e < n_comp; ++e) {
+            require(src.has_resident(0, e), std::string(label) + ": missing resident expert " + std::to_string(e));
+            const uint8_t* p = src.blob(0, e);
+            require(p != nullptr && std::memcmp(p, truth[(size_t) e].data(), bytes) == 0,
+                    std::string(label) + ": wrong bytes for expert " + std::to_string(e));
+        }
+    };
+
+    {
+        const std::string res = std::to_string(left0_mib + 1024);
+        set_env("STRATA_WDDM_SHARED_RESERVE_MIB", res.c_str());
+        FileExpertSource src;
+        require(src.open(dir.path.string(), 1, n_exp, err), err);
+        require(src.pin_cache_complement(cache, err, true, {}, -1, 0, budget, &rank), err);
+        verify_all_resident(src, "wddm_zero");
+        require(src.pinned_bytes() == 0 && !src.complement_pinned(), "wddm_zero: unexpectedly pinned");
+        for (int e = 0; e < n_comp; ++e)
+            require(!src.pinned(0, e) && src.device_alias(0, e) == nullptr, "wddm_zero: expert reported pinned");
+        src.close();
+        require(cudaGetLastError() == cudaSuccess, "wddm_zero: CUDA error on close");
+        std::cout << "wddm zero-room complement: resident=" << budget << " pinned=0 exact_bytes=PASS\n";
+    }
+    {
+        const auto [ok1, left1_mib, count1] = query_left_mib();
+        (void) count1;
+        require(ok1 && left1_mib > allow_mib + 4, "wddm_split: DXGI budget dropped unexpectedly");
+        const std::string res = std::to_string(left1_mib - allow_mib);
+        set_env("STRATA_WDDM_SHARED_RESERVE_MIB", res.c_str());
+        set_env("STRATA_EXCHANGE_ROTATE", "1");
+        FileExpertSource src;
+        require(src.open(dir.path.string(), 1, n_exp, err), err);
+        require(src.pin_cache_complement(cache, err, true, {}, -1, 0, budget, &rank), err);
+        verify_all_resident(src, "wddm_split");
+        const uint64_t pinned = src.pinned_bytes();
+        require(src.complement_pinned() && pinned > 0 && pinned < budget && pinned % bytes == 0,
+                "wddm_split: expected partial pinned prefix, got " + std::to_string(pinned));
+        require(pinned % 4096 == 0, "wddm_split: pinned prefix is not page-aligned: " + std::to_string(pinned));
+        const int first_pageable = (int) (pinned / bytes);
+        require(first_pageable > 0 && first_pageable < n_comp, "wddm_split: invalid split boundary");
+        require(src.pinned(0, 0) && src.device_alias(0, 0) != nullptr, "wddm_split: hot expert 0 not pinned");
+        std::vector<uint8_t> back(bytes);
+        require(cudaMemcpy(back.data(), src.device_alias(0, 0), bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                back == truth[0], "wddm_split: device alias read mismatch");
+        require(!src.pinned(0, first_pageable) && src.device_alias(0, first_pageable) == nullptr,
+                "wddm_split: first pageable expert reported pinned");
+        const uint8_t* tail_ptr = src.blob_stable(0, first_pageable);
+        require(tail_ptr != nullptr, "wddm_split: first pageable expert missing stable pointer");
+        cudaStream_t stream = nullptr;
+        require(cudaStreamCreate(&stream) == cudaSuccess, "wddm_split: cudaStreamCreate failed");
+        const cudaError_t h2d = cudaMemcpyAsync(cache.device_slot(slot), tail_ptr, bytes, cudaMemcpyHostToDevice, stream);
+        const cudaError_t sync = cudaStreamSynchronize(stream);
+        (void) cudaStreamDestroy(stream);
+        require(h2d == cudaSuccess && sync == cudaSuccess, "wddm_split: async H2D of first pageable expert failed");
+        require(cudaMemcpy(back.data(), cache.device_slot(slot), bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                back == truth[(size_t) first_pageable], "wddm_split: first pageable expert H2D byte mismatch");
+        require(src.reserve_exchanges(1, err) && !src.exchange_rotation(), "wddm_split: rotation enabled on partial pin");
+        src.close();
+        require(cudaGetLastError() == cudaSuccess, "wddm_split: CUDA error on close");
+        std::cout << "wddm split complement: resident=" << budget << " pinned=" << pinned
+                  << " first_pageable=" << first_pageable << " exact_bytes=PASS\n";
+    }
+    {
+        set_env("STRATA_WDDM_SHARED_RESERVE_MIB", nullptr);
+        const auto [ok2, left2_mib, count2] = query_left_mib();
+        const uint64_t default_reserve_mib = (count2 >= 2 ? 2048ull : 1536ull);
+        const uint64_t need_mib = default_reserve_mib + ((budget + (1ull << 20) - 1) >> 20) + 64;
+        if (ok2 && left2_mib > need_mib) {
+            FileExpertSource src;
+            require(src.open(dir.path.string(), 1, n_exp, err), err);
+            require(src.pin_cache_complement(cache, err, true, {}, -1, 0, budget, &rank), err);
+            verify_all_resident(src, "wddm_fit");
+            require(src.pinned_bytes() == budget && src.pinned(0, n_comp - 1) &&
+                    src.device_alias(0, n_comp - 1) != nullptr, "wddm_fit: full complement not pinned");
+            std::vector<uint8_t> back(bytes);
+            require(cudaMemcpy(back.data(), src.device_alias(0, n_comp - 1), bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    back == truth[(size_t) (n_comp - 1)], "wddm_fit: device alias read mismatch");
+            src.close();
+            require(cudaGetLastError() == cudaSuccess, "wddm_fit: CUDA error on close");
+            std::cout << "wddm fitting complement: resident=" << budget << " pinned=" << budget << " exact_bytes=PASS\n";
+        }
+    }
+    (void) dev_count;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1192,6 +1488,9 @@ int main(int argc, char** argv) {
         test_host_memory();
         test_canonical_layout();
         test_unbuffered_reads();
+#if defined(STRATA_Q4_LITE)
+        test_file_cache();
+#endif
         test_io_prefetch();
 #if defined(STRATA_NATIVE_EXPERTS)
         test_native_variable_layout();
@@ -1205,6 +1504,11 @@ int main(int argc, char** argv) {
             test_replace_resident(true);
             test_replace_resident(false);
         }
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
+        if (argc == 2 && std::string(argv[1]) == "--wddm-gpu") {
+            test_wddm_split_complement();
+        }
+#endif
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {
