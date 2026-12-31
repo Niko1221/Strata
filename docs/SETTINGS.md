@@ -101,6 +101,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_DF2_BATCH_AUTO` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_FORK_2ND` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_GEMM_TC` | on / off | NVIDIA and AMD | - |
+| `STRATA_DF2_HEAD_HI4` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_HEAD_TC_V2` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_KV_FUSE` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_MAX_ACTIVE_SLOTS` | text | NVIDIA and AMD | - |

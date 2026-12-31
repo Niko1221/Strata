@@ -41,6 +41,10 @@ void vhead_bitplane_destroy(BitplaneHeadHandle* h);
 /// Approximate VRAM bytes held by `h` (for diagnostics / accounting).
 size_t vhead_bitplane_bytes(const BitplaneHeadHandle* h);
 
+/// Every row's logit for `T` tokens (1..8) from the 4-bit planes of a Q6_K handle: `logits[t * n_out + row]`.  A drafter's head
+/// (STRATA_DF2_HEAD_HI4): approximate, about a third of the exact head's time on sm_86.  False: nothing was launched.
+bool vhead_bitplane_logits(const BitplaneHeadHandle* h, const void* x_q8_1, int T, float* logits, void* stream);
+
 /// Exact greedy argmax over all `n_out` vocabulary rows for `T` tokens (`1 <= T <= 16`).
 /// `x_q8_1` holds `T` contiguous rows of `n_in / 32` `block_q8_1` structs (matching `native_quantize_q8_1`).
 /// Writes exact argmax token ids to `out_tokens[0..T-1]` (lowest index wins exact ties, matching `argmax_rows`).

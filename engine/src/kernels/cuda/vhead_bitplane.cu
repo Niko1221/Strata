@@ -722,6 +722,71 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
 #include "vhead_bitplane_r9700.cuh"
 #endif
 
+#if !defined(__HIPCC__)
+// Every row's logit from the 4-bit planes alone, for a drafter's head: stage 1's pass without its bounds (Q6_K handles, T <= 8).
+// The values are those of a 4-bit head, so they may only choose drafts; the verify window still reads the exact head.
+__global__ void __launch_bounds__(128) vhead_logits_hi4_kernel(
+    const uint2* __restrict__ hi_tiled, const uint16_t* __restrict__ d_tiled, const Q81Block* __restrict__ xq,
+    int n_in, int n_out, int T, float* __restrict__ logits) {
+#if STRATA_VHEAD_SM80
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int nb32 = n_in >> 5;
+    const int tile = (int) blockIdx.x * 4 + warp;
+    const bool live = tile < ((n_out + 15) >> 4);   // the last block's spare warps still stage and meet the barriers
+    __shared__ alignas(16) int8_t s_xq[8 * 256];
+    __shared__ float s_dx[8 * 8];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int t0 = 2 * tig, t1 = t0 + 1;
+    const uint2* hi2 = hi_tiled + (size_t) (live ? tile : 0) * nb32 * 32u + lane;
+    const uint16_t* dt = d_tiled + (size_t) (live ? tile : 0) * nb32 * 16u + g;
+    for (int k0 = 0; k0 < nb32; k0 += 8) {
+        if (tid < 64) {
+            const int t = tid >> 3, b = tid & 7;
+            uint4* dst = reinterpret_cast<uint4*>(s_xq + tid * 32);
+            if (t < T) {
+                const Q81Block& blk = xq[(size_t) t * nb32 + k0 + b];
+                s_dx[tid] = __low2float(blk.ds);
+                const uint32_t* q = reinterpret_cast<const uint32_t*>(blk.qs);
+                dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
+                dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
+            } else {
+                s_dx[tid] = 0.0f;
+                dst[0] = dst[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+        if (live) {
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const uint2 pk = __ldg(hi2 + (size_t) (k0 + b) * 32u);
+                const uint16_t* db = dt + (size_t) (k0 + b) * 16u;
+                const float dw0 = __half2float(__ushort_as_half(__ldg(db))), dw1 = __half2float(__ushort_as_half(__ldg(db + 8)));
+                const uint32_t* x = reinterpret_cast<const uint32_t*>(s_xq + (g * 8 + b) * 32);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, unpack_s4x4((uint16_t) (pk.x & 0xFFFFu)), unpack_s4x4((uint16_t) (pk.x >> 16)),
+                                unpack_s4x4((uint16_t) (pk.y & 0xFFFFu)), unpack_s4x4((uint16_t) (pk.y >> 16)), x[tig], x[4 + tig]);
+                const float x0 = s_dx[t0 * 8 + b], x1 = s_dx[t1 * 8 + b];
+                acc[0] = fmaf(dw0 * x0, (float) d[0], acc[0]);
+                acc[1] = fmaf(dw0 * x1, (float) d[1], acc[1]);
+                acc[2] = fmaf(dw1 * x0, (float) d[2], acc[2]);
+                acc[3] = fmaf(dw1 * x1, (float) d[3], acc[3]);
+            }
+        }
+        __syncthreads();
+    }
+    const int r0 = tile * 16 + g, r1 = r0 + 8;
+    if (t0 < T) {
+        if (r0 < n_out) logits[(size_t) t0 * n_out + r0] = acc[0];
+        if (r1 < n_out) logits[(size_t) t0 * n_out + r1] = acc[2];
+    }
+    if (t1 < T) {
+        if (r0 < n_out) logits[(size_t) t1 * n_out + r0] = acc[1];
+        if (r1 < n_out) logits[(size_t) t1 * n_out + r1] = acc[3];
+    }
+#endif
+}
+#endif
+
 // ---- Exact dot helpers for Seed & Stage 2 ----
 __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__ raw_w, int row,
                                                      const Q81Block* __restrict__ xt, int nb32, int lane) {
@@ -1107,6 +1172,18 @@ void vhead_bitplane_destroy(BitplaneHeadHandle* h) {
     if (h->d_seed_best) cudaFree(h->d_seed_best);
     if (h->d_best) cudaFree(h->d_best);
     delete h;
+}
+
+bool vhead_bitplane_logits(const BitplaneHeadHandle* h, const void* x_q8_1, int T, float* logits, void* stream) {
+#if defined(__HIPCC__)
+    (void) h; (void) x_q8_1; (void) T; (void) logits; (void) stream;
+    return false;
+#else
+    if (h == nullptr || h->type != kTypeQ6_K || x_q8_1 == nullptr || logits == nullptr || T < 1 || T > 8) return false;
+    vhead_logits_hi4_kernel<<<(unsigned) ((h->n_tiles + 3) / 4), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        h->hi_tiled, h->d_tiled, reinterpret_cast<const Q81Block*>(x_q8_1), h->n_in, h->n_out, T, logits);
+    return cudaGetLastError() == cudaSuccess;
+#endif
 }
 
 size_t vhead_bitplane_bytes(const BitplaneHeadHandle* h) {

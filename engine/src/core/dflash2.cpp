@@ -245,6 +245,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     fr(tree_lattice_);
 #endif  // STRATA_Q4_LITE && STRATA_RTX30_CUDA
     if (!dhead_shared_ && !blob_shared_) {
+        kernels::vhead_bitplane_destroy(dhead_hi4_);
         if (dhead_ != nullptr && head_type_ == 14) kernels::native_q6_k_unpack(dhead_);
         fr(dvocab_); fr(dhead_);
     }
@@ -1071,6 +1072,17 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     }
 #endif
     if (!bind_raw(embed, hw, eff_head_type, head_rows, vocab, err)) return false;
+    // STRATA_DF2_HEAD_HI4=1 (opt-in, sm_80+): choose the drafts with the draft head's 4-bit planes (qwen4_fast's drafter reads a
+    // Q4_0 head).  Drafts and their acceptance may change, the accepted tokens may not: the window verifies with the exact head.
+    static const bool head_hi4 = [] { const char* e = std::getenv("STRATA_DF2_HEAD_HI4"); return e != nullptr && e[0] == '1'; }();
+    if (head_hi4 && dhead_ != nullptr && !dhead_shared_ && head_type_ == 14 && ndraft_ <= 8) {
+        dhead_hi4_ = kernels::vhead_bitplane_create(head_type_, dhead_, (int) N_, (int) n_dvocab_);   // (before the pack below reorders dhead_)
+        if (dhead_hi4_ != nullptr) {
+            vram_ += kernels::vhead_bitplane_bytes(dhead_hi4_);
+            std::fprintf(stderr, "strata dflash2: STRATA_DF2_HEAD_HI4: drafts from 4-bit head planes (+%.1f MiB)\n",
+                         (double) kernels::vhead_bitplane_bytes(dhead_hi4_) / 1048576.0);
+        }
+    }
     if (dhead_ != nullptr && !dhead_shared_ && head_type_ == 14 && kernels::native_q6_k_packed_enabled()) {
         if (kernels::native_q6_k_pack(dhead_, (int) N_, (int) n_dvocab_, "dflash2 draft head"))
             vram_ += kernels::native_q6_k_packed_bytes((int) N_, (int) n_dvocab_);
@@ -1376,7 +1388,9 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                 // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
                 static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
                 if (!head_tc_v2_done) {
-                    if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
+                    if (dhead_hi4_ != nullptr && vhead_bitplane_logits(dhead_hi4_, xq_, ndraft_, logits_, cs)) {
+                        // the 4-bit planes' logits
+                    } else if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
                         native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
                         native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
                     } else
@@ -1561,6 +1575,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
 bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) {
     if (!parent.bound_ || !blob_shared_) { err = "dflash2: the parent drafter is not bound"; return false; }
     const OnDevice on_device(device_);
+    dhead_hi4_ = parent.dhead_hi4_;
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
     ndraft_ = parent.ndraft_;
