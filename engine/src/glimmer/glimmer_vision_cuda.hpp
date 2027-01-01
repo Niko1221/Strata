@@ -18,6 +18,19 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
                  int n_in, int n_out, const float* x_host, float* y_host,
                  int T, bool x_staged);
 
+#if defined(STRATA_GLIMMER_HIP)
+// #11447: Direct Q8_0 (qtype=8, 34B per 32 elems) GPU GEMM — skips host dequant and halves PCIe traffic.
+bool linear_q8_0(const void* cache_key, const uint8_t* w_q8_host,
+                 int n_in, int n_out, const float* x_host, float* y_host,
+                 int T, bool x_staged);
+bool linear_q8_0_gelu_stage(const void* cache_key, const uint8_t* w_q8_host,
+                            const float* bias_host,
+                            int n_in, int n_out, const float* x_host, int T);
+// Gate #10 Universal ALL-GPU Dynamic Elastic Vision control & telemetry.
+void set_allow_warm_keep(bool allow);
+void last_elastic_stats(size_t& peak_bytes, size_t& idle_bytes, bool& warm_kept);
+#endif
+
 // Computes bidirectional multi-head self-attention for ViT layer on GPU (zero BLAS).
 // Automatically chunks across heads when free VRAM is tight.
 // Returns false on unsupported head_dim (>128), OOM, or GPU error so caller falls back to CPU.
@@ -43,6 +56,7 @@ struct TowerView {
     const float *post_w = nullptr, *post_b = nullptr;
     const TowerLayer* layers = nullptr;
     TowerMatrix mm[3];
+    int device = 0;
 };
 
 // All layers and the projector without leaving the card: x_host [patches, n_embd] after the first norm -> emb_host.

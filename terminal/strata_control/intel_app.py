@@ -123,8 +123,48 @@ def intel_arch_of(device) -> str:
     return "intel-other"
 
 
+# Built-in Intel Arc / Xe integrated GPU PCI IDs on Windows (Meteor Lake, Arrow Lake, Lunar Lake, Core Ultra iGPUs).
+# Their Windows driver reports ~half of system RAM (~16-19 GB) as adapter memory in the registry, which previously
+# caused `windows_arc_cards` to list the integrated chip as a discrete 19 GB card ahead of a discrete Arc A770 (#12563).
+_WINDOWS_INTEL_IGPU_IDS = frozenset({
+    0x7d40, 0x7d41, 0x7d45, 0x7d51, 0x7d55, 0x7d60, 0x7d67, 0x7dd5,
+    0x6420, 0x64a0, 0x64b0,
+})
+
+
+def is_windows_intel_igpu(adapter: dict) -> bool:
+    """True when a Windows Intel display adapter is built-in processor graphics rather than a discrete Arc card (#12563)."""
+    if str(adapter.get("vendor") or "").lower() != "8086":
+        return False
+    did = adapter.get("device")
+    if did is not None:
+        try:
+            did_int = did if isinstance(did, int) else int(str(did), 16)
+        except (TypeError, ValueError):
+            did_int = None
+        if did_int is not None:
+            if did_int in _WINDOWS_INTEL_IGPU_IDS:
+                return True
+            if intel_arch_of(did_int) != "intel-other":
+                return False
+            return True
+    name = str(adapter.get("name") or "").lower()
+    if any(tok in name for tok in ("uhd", "iris", "hd graphics")):
+        return True
+    # Discrete Intel Arc cards always include a model number (A3xx/A5xx/A7xx/B5xx/B6x/B7x/Pro).
+    # Built-in Core Ultra iGPUs are named "Intel(R) Arc(TM) Graphics" or "Arc 130V/140V/130T/140T".
+    import re
+    if "arc" in name:
+        if re.search(r"\b(?:pro\s+b\d|a[357]\d{2}|b[567]\d{1,2})\b", name):
+            return False
+        if re.search(r"\b(?:1[34]0[vt]|graphics)\b", name):
+            return True
+    return False
+
+
 def windows_intel_archs(adapters=None) -> list[str]:
-    """The architecture tokens of every Intel (vendor 8086) display adapter of this Windows PC, in adapter order, duplicates kept out; [] when there is none or the probe fails.  `adapters`: a mocked list (tests)."""
+    """The architecture tokens of every Intel (vendor 8086) display adapter of this Windows PC, in adapter order, duplicates kept out; [] when there is none or the probe fails.
+    When both a discrete Intel Arc card and a built-in Intel iGPU (`intel-other`) are present, omit `intel-other` so feed matching checks the discrete card (#12563)."""
     try:
         if adapters is None:
             from strata_control import engine_component as ec
@@ -135,7 +175,8 @@ def windows_intel_archs(adapters=None) -> list[str]:
                 arch = intel_arch_of(ad.get("device"))
                 if arch not in out:
                     out.append(arch)
-        return out
+        discrete = [a for a in out if a != "intel-other"]
+        return discrete if discrete else out
     except Exception:                                          # noqa: BLE001
         return []
 
@@ -172,6 +213,8 @@ def linux_intel_archs(root: str = "/sys/class/drm") -> list[str]:
 def route_here(kind: str, platform: str | None = None, model: str | None = None, family: str | None = None, adapters=None) -> bool:
     """Can the Intel Arc route of this model family (`kind`: "ling32", "inkling", "hy4", "qwen") run on this PC: Linux yes; Windows by the family's switch; a Mac never.  Never raises."""
     plat = platform or sys.platform
+    if plat == "darwin" or not (plat.startswith("linux") or plat.startswith("win")):
+        return False
     if kind == "nemochonk":                                        # on every platform: NemoChonk has no Intel Arc row in 0.2.35
         from strata_control import nemochonk_family
         return nemochonk_family.backend_shipped("sycl")
@@ -202,8 +245,10 @@ def route_here(kind: str, platform: str | None = None, model: str | None = None,
 
 
 def cards_supported_here(platform: str | None = None) -> bool:
-    """Is an Intel Arc card part of this computer's hardware report: Linux (the SYCL engines), and Windows when at least one family's Windows Intel engine ships (route_here)."""
+    """Is an Intel Arc card part of this computer's hardware report: Linux (the SYCL engines), and Windows when at least one family's Windows Intel engine ships (route_here); never macOS (#12563)."""
     plat = platform or sys.platform
+    if plat == "darwin" or not (plat.startswith("linux") or plat.startswith("win")):
+        return False
     if plat.startswith("linux"):
         return True
     return any(route_here(k, plat) for k in ("ling32", "inkling", "hy4", "qwen", "glimmer"))
@@ -217,7 +262,7 @@ def family_kind(md: dict | None) -> str:
 
 def windows_arc_cards(adapters=None) -> list[dict]:
     """The Intel Arc cards (discrete, with their own memory) of this Windows PC, from the display adapters' registry entries (engine_component.windows_display_adapters): vendor 8086, "Arc"
-    in the name, 4 GB of memory or more (an integrated Arc Graphics shares the system memory and is left out).  The same list setup.py (ling32_intel_cards) uses to choose the SYCL engine.
+    in the name, 4 GB of memory or more, excluding built-in Intel Arc Graphics iGPUs whose Windows driver reports shared system memory (#12563).
     Never raises: a failed probe lists nothing.  `adapters`: a mocked list (tests)."""
     try:
         if adapters is None:
@@ -225,7 +270,10 @@ def windows_arc_cards(adapters=None) -> list[dict]:
             adapters = ec.windows_display_adapters()
         cards = []
         for ad in adapters:
-            if ad.get("vendor") == "8086" and "arc" in str(ad.get("name", "")).lower() and float(ad.get("vram_gb") or 0) >= 4.0:
+            if (ad.get("vendor") == "8086"
+                    and "arc" in str(ad.get("name", "")).lower()
+                    and float(ad.get("vram_gb") or 0) >= 4.0
+                    and not is_windows_intel_igpu(ad)):
                 cards.append({"vendor": "intel", "name": str(ad["name"]), "vram_gb": float(ad["vram_gb"]), "usable": True, "index": len(cards)})
         return cards
     except Exception:                                          # noqa: BLE001 - a probe that fails lists nothing

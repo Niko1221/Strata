@@ -15,10 +15,19 @@ strata launch --status
 
 ## The desktop app and the Terminal
 
+**On Windows, the app still uses the old Documents folder for its workspace.**
+If you moved Documents, create the folder you want to use, for example
+`D:\Documents\Strata\Workspace`. In Windows, open **Edit environment variables for your account** and add a user variable
+named `STRATA_WORKSPACE` whose value is the full path to that folder. Fully quit Strata and reopen it from a session that
+has picked up the variable. If needed, sign out of Windows and sign back in before reopening Strata.
+
+The app uses this folder as its default workspace. Files and workspaces you already saved stay at their existing paths.
+To use the relocated folder in an existing workspace list, choose **Add a workspace folder** in the sidebar.
+
 **I cannot find `START-HERE.bat` or `SETUP.bat`.**
 Open the installed Strata app, or run `strata launch`. Those wrappers are in the source repository and are not the
 startup path for the app. For a fresh desktop install, download the one installer for your system
-(`Strata-0.2.47-windows-x64-setup.exe`, `Strata-0.2.47-linux-x86_64.AppImage` or `Strata-0.2.47-macos-arm64.dmg`), not a
+(`Strata-0.2.49-windows-x64-setup.exe`, `Strata-0.2.49-linux-x86_64.AppImage` or `Strata-0.2.49-macos-arm64.dmg`), not a
 `strata-engine-…` archive.
 
 **`strata` is not found.**
@@ -35,6 +44,22 @@ selected GPU and driver, and check the [backend guide](INSTALL.md#what-you-need)
 Intel Arc on Linux, so do not assume every machine without an NVIDIA or AMD discrete card is unsupported. If the computer
 has no graphics card Strata can use (only an Intel UHD or Iris chip, a virtual machine, or Windows on ARM), Strata says so
 and there is nothing to install. Verify `strata launch --status` and `/health` before calling the installation successful.
+
+**The engine download times out at `github.com`.**
+From a browser or another computer that can reach the [release page](https://github.com/Niko1221/Strata/releases/latest),
+download the engine archive for your operating system, GPU and model. Copy the file to the affected computer without
+extracting it. On the app's first-run engine screen, select **Choose a downloaded file** or **I already have the file**.
+If you already have the `strata` command, you can install the archive from a terminal instead:
+
+```sh
+strata components install-file "path/to/engine-archive.tar.gz"
+```
+
+Strata verifies the signed package locally. This installs only the engine, so you can keep your downloaded model files.
+
+For Qwen4-35B-A3B, choose the `strata-q4-lite-…` archive for your backend. This is also the archive for
+a Compact, Balanced or Ultra model moved to the main `strata` executable. The moved run config still refers to
+`component:strata-q4-lite`. The `strata-engine-…` archive carries a different model geometry.
 
 **"This model needs a newer engine." (the app), or a button called Update engine.**
 Some models need an engine newer than the one installed: Gyro needs 0.1.45.1 or newer, NVFP4 needs 0.1.44, and NVFP4
@@ -97,6 +122,13 @@ then restart Strata:
 It is a read-only check of the installed engine parts (it changes nothing): which engine and helper files a saved model
 needs, and whether they are there. `strata doctor --live` also asks the computer which graphics cards it sees and compares
 them with the cards the model is set to use; `--output json` prints the same as data. Put its output into a bug report.
+
+**Local Sharing returns HTTP 409 (model ID not loaded), even with Load on first request enabled.**
+In the desktop app, Load on first request controls when a running model server loads its weights; it does not start a
+server for a model that is only installed on disk. Start the model once in the app and leave its server running. Check
+`GET /v1/models` at the sharing address (with the API key if one is configured) and use the listed model ID in your client.
+To free memory between requests, set a positive **Unload after idle seconds** instead of pressing **Unload** in the app. The idle setting lets the running
+server load the model again on a request; the app's Unload action stops that instance and removes its API model ID.
 
 ## While installing or starting
 

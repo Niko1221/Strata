@@ -8,12 +8,20 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "ink_pic_reuse.h"
 
@@ -81,34 +89,63 @@ public:
     size_t dropped() const { return dropped_; }
     uint64_t cap() const { return cap_; }
 
-    /// Writes one conversation. False (nothing written) when the file alone would not fit the cap. An older file with the same prefix is replaced.
-    bool save(const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics, const void* payload, size_t payload_bytes, std::string& err) {
+    struct SavePlan {
+        bool ok = false;
+        std::filesystem::path final_path;
+        std::filesystem::path tmp_path;
+        std::string identity;
+        uint64_t id_hash = 0;
+        uint64_t need = 0;
+    };
+
+    /// Phase 1 (caller-synchronized): check cap, make room for `need`, and return file paths for an unlocked write.
+    SavePlan prepare_save(const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics, size_t payload_bytes, std::string& err) {
         namespace fs = std::filesystem;
-        const uint64_t need = header_bytes(tokens.size(), pics.size()) + payload_bytes;
-        if (need > cap_) { err = "the conversation (" + std::to_string(need >> 20) + " MiB) is larger than the cache cap (" + std::to_string(cap_ >> 20) + " MiB)"; return false; }
+        SavePlan plan;
+        plan.need = header_bytes(tokens.size(), pics.size()) + payload_bytes;
+        if (plan.need > cap_) { err = "the conversation (" + std::to_string(plan.need >> 20) + " MiB) is larger than the cache cap (" + std::to_string(cap_ >> 20) + " MiB)"; return plan; }
         const uint64_t key = conv_hash64(tokens.data(), tokens.size() * sizeof(int32_t), id_hash_);
         char name[64];
         std::snprintf(name, sizeof name, "conv-%016llx.inc", static_cast<unsigned long long>(key));
-        const fs::path final_path = fs::path(dir_) / name;
-        const fs::path tmp_path = fs::path(dir_) / (std::string(name) + ".tmp");
-        make_room(need, final_path, tokens, pics);      // before the write: a file near the cap (a 128K conversation is about 2.4 GB) never needs the folder to hold the old files and the new one at once
-        FILE* f = std::fopen(tmp_path.string().c_str(), "wb");
-        if (!f) { err = "cannot write " + tmp_path.string(); return false; }
-        bool ok = write_header(f, tokens, pics, payload, payload_bytes);
-        ok = ok && (payload_bytes == 0 || std::fwrite(payload, 1, payload_bytes, f) == payload_bytes);
-        ok = (std::fclose(f) == 0) && ok;
+        plan.final_path = fs::path(dir_) / name;
+        plan.tmp_path = fs::path(dir_) / (std::string(name) + ".tmp");
+        plan.identity = identity_;
+        plan.id_hash = id_hash_;
+        make_room(plan.need, plan.final_path, tokens, pics);
+        plan.ok = true;
+        return plan;
+    }
+
+    /// Phase 2 (UNLOCKED): write header + payload via 4 MiB aligned O_DIRECT / F_NOCACHE (with DONTNEED fallback) and atomically rename.
+    static bool write_planned_unlocked(const SavePlan& plan, const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics,
+                                       const void* payload, size_t payload_bytes, std::string& err) {
+        namespace fs = std::filesystem;
+        if (!plan.ok) return false;
+        std::vector<uint8_t> hdr;
+        build_header_bytes(plan.identity, plan.id_hash, tokens, pics, payload, payload_bytes, hdr);
         std::error_code ec;
-        if (!ok) { fs::remove(tmp_path, ec); err = "write failed (disk full?)"; return false; }
-        for (size_t i = 0; i < entries_.size(); ++i) if (entries_[i].path == final_path) { entries_.erase(entries_.begin() + static_cast<long>(i)); break; }
-        fs::rename(tmp_path, final_path, ec);
-        if (ec) { fs::remove(tmp_path, ec); err = "cannot rename the cache file"; return false; }
+        if (!write_file_direct_or_buffered(plan.tmp_path, hdr.data(), hdr.size(), payload, payload_bytes)) {
+            fs::remove(plan.tmp_path, ec);
+            err = "write failed (disk full?)";
+            return false;
+        }
+        fs::rename(plan.tmp_path, plan.final_path, ec);
+        if (ec) { fs::remove(plan.tmp_path, ec); err = "cannot rename the cache file"; return false; }
+        return true;
+    }
+
+    /// Phase 3 (caller-synchronized): register published file, supersede shorter turns of the same chat, and enforce cap.
+    void commit_save(const SavePlan& plan, const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        for (size_t i = 0; i < entries_.size(); ++i) if (entries_[i].path == plan.final_path) { entries_.erase(entries_.begin() + static_cast<long>(i)); break; }
         Entry e;
-        e.path = final_path; e.tokens = tokens; e.pics = pics;
-        e.bytes = static_cast<uint64_t>(fs::file_size(final_path, ec));
+        e.path = plan.final_path; e.tokens = tokens; e.pics = pics;
+        e.bytes = static_cast<uint64_t>(fs::file_size(plan.final_path, ec));
+        if (ec) e.bytes = plan.need;
         e.stamp = ++clock_;
         written_ += e.bytes;
         entries_.push_back(std::move(e));
-        // Only the newest file of a chat stays: the earlier turns (their tokens are a strict prefix of this one, same pictures) go now, not only when the folder is full.
         for (size_t i = entries_.size() - 1; i-- > 0;) {
             const Entry& o = entries_[i];
             if (o.tokens.size() >= tokens.size() || !std::equal(o.tokens.begin(), o.tokens.end(), tokens.begin())) continue;
@@ -119,6 +156,13 @@ public:
             ++superseded_;
         }
         evict_to(cap_);
+    }
+
+    /// Writes one conversation. False (nothing written) when the file alone would not fit the cap. An older file with the same prefix is replaced.
+    bool save(const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics, const void* payload, size_t payload_bytes, std::string& err) {
+        SavePlan plan = prepare_save(tokens, pics, payload_bytes, err);
+        if (!plan.ok || !write_planned_unlocked(plan, tokens, pics, payload, payload_bytes, err)) return false;
+        commit_save(plan, tokens, pics);
         return true;
     }
 
@@ -181,30 +225,235 @@ public:
 
 private:
     static constexpr char kMagic[8] = {'I', 'N', 'K', 'C', 'O', 'N', 'V', '1'};
+    static constexpr size_t kDirectAlign = 4096;
+    static constexpr size_t kDirectBufBytes = 4u << 20;
+    static constexpr size_t kDirectMinBytes = 64u << 10;
 
     uint64_t header_bytes(size_t n_tok, size_t n_pic) const {
         return 8 + 4 + 8 + 4 + identity_.size() + 4 + n_tok * 4 + 4 + n_pic * (4 + 4 + 32) + 8 + 8;
     }
-    static bool put(FILE* f, const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; }
+    static void set_nocache(FILE* f, std::vector<char>& iobuf) {
+#if defined(__APPLE__) && defined(F_NOCACHE)
+        const int fd = ::fileno(f);
+        if (fd >= 0) (void)::fcntl(fd, F_NOCACHE, 1);
+        constexpr size_t kIoBufBytes = 64u << 10;
+        iobuf.resize(kIoBufBytes);
+        (void)std::setvbuf(f, iobuf.data(), _IOFBF, iobuf.size());
+#else
+        (void)f; (void)iobuf;
+#endif
+    }
+    static void drop_cache(FILE* f, bool flush_written) {
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+        if (std::fflush(f) != 0) return;
+        const int fd = ::fileno(f);
+        if (fd < 0) return;
+        if (flush_written) (void)::fdatasync(fd);
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+        (void)f; (void)flush_written;
+#endif
+    }
     static bool get(FILE* f, void* p, size_t n) { return std::fread(p, 1, n, f) == n; }
 
-    bool write_header(FILE* f, const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics, const void* payload, size_t payload_bytes) const {
-        const uint32_t ver = 1, idlen = static_cast<uint32_t>(identity_.size()), nt = static_cast<uint32_t>(tokens.size()), np = static_cast<uint32_t>(pics.size());
-        const uint64_t plen = payload_bytes, phash = conv_hash64(payload, payload_bytes, id_hash_);
-        bool ok = put(f, kMagic, 8) && put(f, &ver, 4) && put(f, &id_hash_, 8) && put(f, &idlen, 4) && put(f, identity_.data(), identity_.size());
-        ok = ok && put(f, &nt, 4) && put(f, tokens.data(), tokens.size() * 4) && put(f, &np, 4);
+    static void append_bytes(std::vector<uint8_t>& dst, const void* p, size_t n) {
+        if (n == 0) return;
+        const auto* b = static_cast<const uint8_t*>(p);
+        dst.insert(dst.end(), b, b + n);
+    }
+
+    static void build_header_bytes(const std::string& identity, uint64_t id_hash,
+                                   const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics,
+                                   const void* payload, size_t payload_bytes, std::vector<uint8_t>& out) {
+        out.clear();
+        out.reserve(8 + 4 + 8 + 4 + identity.size() + 4 + tokens.size() * 4 + 4 + pics.size() * 40 + 16);
+        const uint32_t ver = 1, idlen = static_cast<uint32_t>(identity.size()), nt = static_cast<uint32_t>(tokens.size()), np = static_cast<uint32_t>(pics.size());
+        const uint64_t plen = payload_bytes, phash = conv_hash64(payload, payload_bytes, id_hash);
+        append_bytes(out, kMagic, 8); append_bytes(out, &ver, 4); append_bytes(out, &id_hash, 8);
+        append_bytes(out, &idlen, 4); append_bytes(out, identity.data(), identity.size());
+        append_bytes(out, &nt, 4); append_bytes(out, tokens.data(), tokens.size() * 4); append_bytes(out, &np, 4);
         for (const PicSpan& s : pics) {
             const int32_t a = s.start, b = s.rows;
-            ok = ok && put(f, &a, 4) && put(f, &b, 4) && put(f, s.digest.data(), 32);
+            append_bytes(out, &a, 4); append_bytes(out, &b, 4); append_bytes(out, s.digest.data(), 32);
         }
-        return ok && put(f, &plen, 8) && put(f, &phash, 8);
+        append_bytes(out, &plen, 8); append_bytes(out, &phash, 8);
+    }
+
+    static bool write_file_direct_or_buffered(const std::filesystem::path& path, const void* hdr, size_t hdr_n,
+                                              const void* payload, size_t payload_n) {
+#if defined(__linux__) && defined(O_DIRECT)
+        const size_t total = hdr_n + payload_n;
+        if (total >= kDirectMinBytes) {
+            const int fd = ::open(path.string().c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (fd < 0) return false;
+            auto write_all_fd = [&](const uint8_t* p, size_t n) -> bool {
+                size_t done = 0;
+                while (done < n) {
+                    const ssize_t w = ::write(fd, p + done, n - done);
+                    if (w < 0) { if (errno == EINTR) continue; return false; }
+                    if (w == 0) return false;
+                    done += static_cast<size_t>(w);
+                }
+                return true;
+            };
+            void* raw = nullptr;
+            const int fl = ::fcntl(fd, F_GETFL, 0);
+            bool direct = (fl >= 0 && ::posix_memalign(&raw, kDirectAlign, kDirectBufBytes) == 0 && raw != nullptr &&
+                           ::fcntl(fd, F_SETFL, fl | O_DIRECT) == 0);
+            if (direct) {
+                auto* buf = static_cast<uint8_t*>(raw);
+                size_t used = 0;
+                bool ok = true;
+                auto feed = [&](const uint8_t* src, size_t n) {
+                    size_t off = 0;
+                    while (ok && off < n) {
+                        const size_t cp = std::min(kDirectBufBytes - used, n - off);
+                        std::memcpy(buf + used, src + off, cp);
+                        used += cp; off += cp;
+                        if (used == kDirectBufBytes) {
+                            if (!write_all_fd(buf, kDirectBufBytes)) {
+                                if (errno == EINVAL && ::fcntl(fd, F_SETFL, fl & ~O_DIRECT) == 0) {
+                                    direct = false;
+                                    ok = write_all_fd(buf, kDirectBufBytes);
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            used = 0;
+                        }
+                    }
+                };
+                feed(static_cast<const uint8_t*>(hdr), hdr_n);
+                if (payload_n > 0) feed(static_cast<const uint8_t*>(payload), payload_n);
+                if (ok && used > 0) {
+                    const size_t aligned = used & ~(kDirectAlign - 1);
+                    if (aligned > 0) {
+                        if (!write_all_fd(buf, aligned)) {
+                            if (direct && errno == EINVAL && ::fcntl(fd, F_SETFL, fl & ~O_DIRECT) == 0) {
+                                direct = false;
+                                ok = write_all_fd(buf, aligned);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                    }
+                    const size_t tail = used - aligned;
+                    if (ok && tail > 0) {
+                        if (direct) ok = (::fcntl(fd, F_SETFL, fl & ~O_DIRECT) == 0);
+                        ok = ok && write_all_fd(buf + aligned, tail);
+                    }
+                }
+                std::free(raw);
+#if defined(POSIX_FADV_DONTNEED)
+                if (ok) {
+                    (void)::fdatasync(fd);
+                    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                }
+#endif
+                ok = (::close(fd) == 0) && ok;
+                return ok;
+            }
+            if (raw) std::free(raw);
+            bool ok = write_all_fd(static_cast<const uint8_t*>(hdr), hdr_n) &&
+                      (payload_n == 0 || write_all_fd(static_cast<const uint8_t*>(payload), payload_n));
+#if defined(POSIX_FADV_DONTNEED)
+            if (ok) {
+                (void)::fdatasync(fd);
+                (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            }
+#endif
+            ok = (::close(fd) == 0) && ok;
+            return ok;
+        }
+#endif
+        std::vector<char> iobuf;
+        FILE* f = std::fopen(path.string().c_str(), "wb");
+        if (!f) return false;
+        set_nocache(f, iobuf);
+        bool ok = (hdr_n == 0 || std::fwrite(hdr, 1, hdr_n, f) == hdr_n) &&
+                  (payload_n == 0 || std::fwrite(payload, 1, payload_n, f) == payload_n);
+        if (ok) drop_cache(f, true);
+        return (std::fclose(f) == 0) && ok;
+    }
+
+    static bool read_payload_direct_or_buffered(const std::filesystem::path& p, uint64_t hdr_off,
+                                                FILE* fallback_f, uint8_t* dst, size_t plen) {
+        if (plen == 0) return true;
+#if defined(__linux__) && defined(O_DIRECT)
+        if (plen >= kDirectMinBytes) {
+            const int fd = ::open(p.string().c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            if (fd >= 0) {
+                const int n_thr = (plen >= (16u << 20)) ? 4 : 1;
+                std::atomic<bool> all_ok{true};
+                auto worker = [&](int tid) {
+                    const uint64_t seg_beg = hdr_off + (uint64_t(plen) * uint64_t(tid)) / uint64_t(n_thr);
+                    const uint64_t seg_end = hdr_off + (uint64_t(plen) * uint64_t(tid + 1)) / uint64_t(n_thr);
+                    if (seg_beg >= seg_end) return;
+                    void* raw = nullptr;
+                    if (::posix_memalign(&raw, kDirectAlign, kDirectBufBytes) != 0 || raw == nullptr) {
+                        all_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                    auto* buf = static_cast<uint8_t*>(raw);
+                    uint64_t cur = seg_beg & ~static_cast<uint64_t>(kDirectAlign - 1);
+                    size_t copied = static_cast<size_t>(seg_beg - hdr_off);
+                    const size_t target_end = static_cast<size_t>(seg_end - hdr_off);
+                    while (cur < seg_end && all_ok.load(std::memory_order_relaxed)) {
+                        const uint64_t rem = seg_end - cur;
+                        const size_t want = std::min<size_t>(kDirectBufBytes, ((static_cast<size_t>(rem) + kDirectAlign - 1) & ~(kDirectAlign - 1)));
+                        const ssize_t r = ::pread(fd, buf, want, static_cast<off_t>(cur));
+                        if (r < 0) { if (errno == EINTR) continue; all_ok.store(false, std::memory_order_relaxed); break; }
+                        if (r == 0) { all_ok.store(false, std::memory_order_relaxed); break; }
+                        const uint64_t r_end = cur + static_cast<uint64_t>(r);
+                        const uint64_t take_beg = std::max(cur, seg_beg);
+                        const uint64_t take_end = std::min(r_end, seg_end);
+                        if (take_end > take_beg) {
+                            const size_t n = static_cast<size_t>(take_end - take_beg);
+                            std::memcpy(dst + copied, buf + static_cast<size_t>(take_beg - cur), n);
+                            copied += n;
+                        }
+                        cur = r_end;
+                    }
+                    std::free(raw);
+                    if (copied != target_end) all_ok.store(false, std::memory_order_relaxed);
+                };
+                if (n_thr == 1) {
+                    worker(0);
+                } else {
+                    std::vector<std::thread> ts;
+                    ts.reserve(static_cast<size_t>(n_thr - 1));
+                    for (int t = 1; t < n_thr; ++t) ts.emplace_back(worker, t);
+                    worker(0);
+                    for (auto& th : ts) th.join();
+                }
+                ::close(fd);
+                if (all_ok.load(std::memory_order_relaxed)) return true;
+            }
+        }
+#endif
+        const bool ok = get(fallback_f, dst, plen);
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+        if (ok && plen >= kDirectMinBytes) {
+            (void)::posix_fadvise(::fileno(fallback_f), static_cast<off_t>(hdr_off), static_cast<off_t>(plen), POSIX_FADV_DONTNEED);
+        }
+#endif
+        return ok;
     }
 
     /// Reads and checks one file: identity, structure, and with `payload` also the length and hash of the payload. False = refuse (foreign identity counts).
     bool read_header(const std::filesystem::path& p, Entry& e, std::vector<uint8_t>* payload) const {
+        std::vector<char> iobuf;   // outlives `closer` (destroyed after fclose)
         FILE* f = std::fopen(p.string().c_str(), "rb");
         if (!f) return false;
-        struct Close { FILE* f; ~Close() { std::fclose(f); } } closer{f};
+        if (payload != nullptr) set_nocache(f, iobuf);
+        struct Close {
+            FILE* f;
+            bool drop;
+            ~Close() {
+                if (drop) drop_cache(f, false);
+                std::fclose(f);
+            }
+        } closer{f, payload != nullptr};
         char magic[8];
         uint32_t ver = 0, idlen = 0, nt = 0, np = 0;
         uint64_t idh = 0, plen = 0, phash = 0;
@@ -228,7 +477,7 @@ private:
         if (ec || fsz != hdr + plen) return false;                         // cut short or padded
         if (payload) {
             payload->resize(static_cast<size_t>(plen));
-            if (plen && !get(f, payload->data(), static_cast<size_t>(plen))) return false;
+            if (plen && !read_payload_direct_or_buffered(p, hdr, f, payload->data(), static_cast<size_t>(plen))) return false;
             if (conv_hash64(payload->data(), payload->size(), id_hash_) != phash) return false;
         }
         return true;

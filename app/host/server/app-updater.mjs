@@ -41,6 +41,10 @@ export function createAppUpdater({ env = process.env, fetcher = fetch, sleep = m
       '/shell/monitor-window', 'POST', 10_000,
       'The Strata app could not open the monitor window',
     ),
+    setAutoStart: (enabled) => call(
+      `/shell/autostart?enabled=${enabled === true ? '1' : '0'}`, 'POST', 5000,
+      'Strata could not update its login startup setting',
+    ),
     /** { available, version, current, notes } from the shell's updater (separately signed review, if available). */
     check: () => call('/app-update/check'),
     /**

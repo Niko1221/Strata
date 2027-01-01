@@ -1115,10 +1115,18 @@ bool gemm_dequant_side() {
 }
 
 Gemm::~Gemm() {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    for (W16Entry& e : w16_) if (e.d && e.owned) (void) cudaFree(e.d);
+#else
     for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
+#endif
     for (WCatEntry& e : wcat_) if (e.d) (void) cudaFree(e.d);
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    for (W8A8Entry& e : w8a8_) if (e.wi8 && e.owned) (void) cudaFree(e.wi8);
+#else
     for (W8A8Entry& e : w8a8_) if (e.wi8) (void) cudaFree(e.wi8);
+#endif
     if (w8a8_x_buf_) (void) cudaFree(w8a8_x_buf_);
 #endif
     for (void* e : side_ready_)
@@ -1241,6 +1249,42 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 #endif  // STRATA_RTX30_CUDA
 #endif
 }
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+void Gemm::share_weights(Gemm& other, bool slab) {
+    for (; adopted_w16_ < other.w16_.size(); ++adopted_w16_) {
+        W16Entry e = other.w16_[adopted_w16_];
+        if (!e.owned) continue;   // it came from here
+        e.owned = false;
+        w16_.push_back(e);
+    }
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    for (; adopted_w8a8_ < other.w8a8_.size(); ++adopted_w8a8_) {
+        W8A8Entry e = other.w8a8_[adopted_w8a8_];
+        if (!e.owned) continue;
+        e.owned = false;
+        w8a8_.push_back(e);
+    }
+#endif
+#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+    using MxState = strata::prefill::mxfp8::State;
+    if (!strata::prefill::mxfp8::enabled()) return;
+    if (other.mxfp8_state_ == nullptr) other.mxfp8_state_ = new MxState();
+    if (mxfp8_state_ == nullptr) mxfp8_state_ = new MxState();
+    auto* const mine = static_cast<MxState*>(mxfp8_state_);
+    auto* const theirs = static_cast<MxState*>(other.mxfp8_state_);
+    if (slab && mine->slab_from == nullptr) {
+        (void) theirs->init(other.workspace_, other.ws_bytes_, vram_reserve_bytes());   // its slab, as its first product would make it
+        mine->slab_from = theirs;
+        mine->slab_tried = true;   // none of its own
+        mine->logged = true;       // (the other one's line names the slab)
+    }
+    mine->adopt(*theirs);
+#else
+    (void) slab;
+#endif
+}
+#endif
 
 bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
     side_scratch_ = scratch2;
@@ -2643,7 +2687,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             if (wi8_cached == nullptr && f16_bytes <= scr_bytes) {
                 const size_t entry_bytes = wi8_bytes + wsc_bytes;
                 size_t free_vram = 0, total_vram = 0;
+#if defined(STRATA_Q4_LITE) && defined(_WIN32)
+                // #12836: keep 4 GiB headroom on Windows WDDM so persistent W8A8 weight cache never pushes WDDM into paging mid-prefill.
+                const int64_t reserve = std::max<int64_t>(4ll << 30, (int64_t) vram_reserve_bytes());
+#else
                 const int64_t reserve = std::max<int64_t>(3ll << 30, (int64_t) vram_reserve_bytes());
+#endif
                 if (w8a8_used_ + (int64_t) entry_bytes <= w8a8_budget_ &&
                     cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
                     free_vram > entry_bytes + (size_t) reserve) {
@@ -2694,6 +2743,22 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 x_sc_ptr = reinterpret_cast<float*>(static_cast<uint8_t*>(w8a8_x_buf_) + x_i8_bytes);
             } else if (cur_epoch != 0) {
                 if (x_need > w8a8_x_cap_) {
+#ifdef STRATA_Q4_LITE
+                    // #12836: never call cudaStreamSynchronize + cudaFree + cudaMalloc mid-prefill once w8a8_x_buf_ is allocated
+                    // (can deadlock/stall Windows WDDM when m.copy & side_stream_ are active). Pre-size initial alloc to >= 16 MiB
+                    // (covers T<=4096, K<=4096) with VRAM headroom check; larger rare shapes fall back cleanly to scratch_.
+                    if (w8a8_x_buf_ == nullptr) {
+                        const size_t alloc = std::max<size_t>((x_need + 65535u) & ~size_t(65535u), (16ull << 20) + 65536u);
+                        size_t xf = 0, xt = 0;
+                        const size_t x_res = std::max<size_t>(2ull << 30, (size_t) vram_reserve_bytes());
+                        if (cudaMemGetInfo(&xf, &xt) == cudaSuccess && xf > alloc + x_res &&
+                            cudaMalloc(&w8a8_x_buf_, alloc) == cudaSuccess) {
+                            w8a8_x_cap_ = alloc;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                    }
+#else
                     if (w8a8_x_buf_) {
                         (void) cudaStreamSynchronize((cudaStream_t) stream_);
                         (void) cudaFree(w8a8_x_buf_);
@@ -2706,6 +2771,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     } else {
                         (void) cudaGetLastError();
                     }
+#endif
                 }
                 if (w8a8_x_buf_ != nullptr && w8a8_x_cap_ >= x_need) {
                     x_i8_ptr = static_cast<int8_t*>(w8a8_x_buf_);

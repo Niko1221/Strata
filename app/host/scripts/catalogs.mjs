@@ -4,7 +4,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 
 export const families = ['base', 'tune', 'tools', 'fix', 'gh', 'ui', 'engine', 'pick', 'df2', 'upd',
-  'r3', 'pic', 'gui', 'sav', 'net', 'dmg', 'guic', 'fixa', 'gtui', 'files', 'hist', 'live', 'words'];
+  'r3', 'pic', 'gui', 'sav', 'net', 'dmg', 'guic', 'fixa', 'gtui', 'files', 'hist', 'live', 'words', 'addons2'];
 const lib = new URL('../src/lib/', import.meta.url);
 
 export function catalogSource(language) {

@@ -240,6 +240,7 @@ static int run_iq_self_test(const std::vector<int>& thr, int iters, int seed) {
             };
             std::vector<float> yref((size_t)NJ * L), y2((size_t)NJ * L), yv((size_t)NJ * L);
             pool.set_grouping(true);
+            pool.set_w1_r4(false);
             select_isa(pool, "scalar");
             auto jref = make(yref.data());
             pool.run(jref.data(), NJ);
@@ -263,6 +264,57 @@ static int run_iq_self_test(const std::vector<int>& thr, int iters, int seed) {
                 bool ok = (diff == 0);
                 std::printf("  %-8s M=%d avxvnni vs avx2 bit-exact: %zu / %zu differ %s\n", c.name, M, diff, yv.size(), ok ? "PASS" : "FAIL");
                 if (!ok) ++fails;
+            }
+            if (c.code >= ncx::DC_IQ1_M && c.code <= ncx::DC_IQ3_S) {
+                // Verify W1_R4 cache path: algebraically identical to IQ (relL2 < 1e-5, ~1 ULP sum order)
+                // and bit-exact between avxvnni and avx2.
+                pool.set_w1_r4(true, /*sync_build=*/true);
+                std::vector<float> yr2((size_t)NJ * L), yrv((size_t)NJ * L);
+                if (select_isa(pool, "avx2")) {
+                    auto jr2 = make(yr2.data());
+                    for (auto& j : jr2) j.flags |= ncx::NCX_CPUX_FLAG_IMMUTABLE_W1;
+                    pool.run(jr2.data(), NJ);  // populate W1_R4 cache
+                    pool.run(jr2.data(), NJ);  // exercise cached W1_R4 path
+                    std::vector<double> dy2(y2.begin(), y2.end());
+                    Err er;
+                    for (int q = 0; q < NJ; ++q) acc_err(er, yr2.data() + (size_t)q * L, dy2.data() + (size_t)q * L);
+                    double rl = std::sqrt(er.num / er.den);
+                    // Exact integer W1 math (~1e-7 relL2); 5e-4 accommodates rare 1-ULP tie-flips in W2's Q8_K quantizer
+                    bool ok = std::isfinite(rl) && er.maxrel_l2 < 5e-4;
+                    std::printf("  %-8s M=%d W1_R4 vs IQ relL2=%.3e max_abs=%.3e %s\n", c.name, M, rl, er.maxabs, ok ? "PASS" : "FAIL");
+                    if (!ok) ++fails;
+                }
+                if (select_isa(pool, "avxvnni")) {
+                    auto jrv = make(yrv.data());
+                    for (auto& j : jrv) j.flags |= ncx::NCX_CPUX_FLAG_IMMUTABLE_W1;
+                    pool.run(jrv.data(), NJ);
+                    size_t diff = 0;
+                    for (size_t i = 0; i < yrv.size(); ++i) if (std::memcmp(&yrv[i], &yr2[i], 4) != 0) ++diff;
+                    bool ok = (diff == 0);
+                    std::printf("  %-8s M=%d W1_R4 avxvnni vs avx2 bit-exact: %zu / %zu differ %s\n", c.name, M, diff, yrv.size(), ok ? "PASS" : "FAIL");
+                    if (!ok) ++fails;
+                }
+                if (M == 1 && c.code == ncx::DC_IQ3_S && select_isa(pool, "avx2")) {
+                    // Verify mutable W1 buffer without NCX_CPUX_FLAG_IMMUTABLE_W1 bypasses R4 cache (no stale reuse)
+                    std::vector<uint8_t> mut_slab(slabs.begin(), slabs.begin() + stride);
+                    std::vector<float> ym1(L), ym2(L), ym2_ref(L);
+                    ncx::NcxCpuExpertJob jm{};
+                    jm.slab = mut_slab.data(); jm.w2off = (uint32_t)w1b; jm.c1 = (uint8_t)c.code; jm.c2 = (uint8_t)c.code;
+                    jm.flags = 0; jm.z = z.data(); jm.y = ym1.data();
+                    pool.run(&jm, 1);
+                    for (size_t k = 0; k < w1b; ++k) mut_slab[k] ^= 0x5Au;
+                    jm.y = ym2.data();
+                    pool.run(&jm, 1);
+                    pool.set_w1_r4(false);
+                    jm.y = ym2_ref.data();
+                    pool.run(&jm, 1);
+                    size_t sdiff = 0;
+                    for (int i = 0; i < L; ++i) if (std::memcmp(&ym2[i], &ym2_ref[i], 4) != 0) ++sdiff;
+                    bool ok = (sdiff == 0);
+                    std::printf("  %-8s W1_R4 mutable-slab bypass (no IMMUTABLE_W1 flag): %zu / %d differ %s\n", c.name, sdiff, L, ok ? "PASS" : "FAIL");
+                    if (!ok) ++fails;
+                }
+                pool.set_w1_r4(false);
             }
         }
     }
@@ -497,6 +549,17 @@ int main(int argc, char** argv) {
     {
         ncx::NcxCpuExpertPool pool(std::min(16, std::max(1, (int)std::thread::hardware_concurrency())), pk.e8p);
         std::printf("default ISA: %s\n", pool.isa());
+        if (pool.force_isa("avx2") && pool.set_int8(true)) {
+            if (pool.force_isa("unsupported") || std::strcmp(pool.isa(), "avx2") || !pool.int8()) {
+                std::fprintf(stderr, "failed ISA change lost the AVX2 int8 kernel\n");
+                ++fails;
+            }
+            const bool switched = pool.force_isa("avx512");
+            if (switched ? pool.int8() : (!pool.int8() || std::strcmp(pool.isa(), "avx2"))) {
+                std::fprintf(stderr, "inconsistent int8 state after AVX-512 selection\n");
+                ++fails;
+            }
+        }
         std::printf("\n== accuracy vs double reference (rel L2 = ||y-ref||/||ref|| pooled; max per expert) ==\n");
         std::printf("%-7s %-8s %4s %12s %12s %12s\n", "isa", "pair", "n", "max_abs", "relL2_pool", "relL2_max");
         for (const char* isa : isas) {

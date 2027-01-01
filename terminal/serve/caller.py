@@ -58,6 +58,11 @@ _WIN_TCP_CACHE: dict[bool, tuple[dict[tuple[str, int, int], int], float, float]]
 }
 _WIN_TCP_CACHE_TTL_S = 0.5
 
+_LINUX_TCP_LOCK = threading.Lock()
+_LINUX_TCP_CACHE: dict[tuple[str, int, int], tuple[float, int | None]] = {}
+_LINUX_TCP_CACHE_TTL_S = 1.0
+_LINUX_TCP_CACHE_MAX = 256
+
 _WIN_APIS_LOCK = threading.Lock()
 _WIN_APIS: tuple | None = None
 
@@ -343,11 +348,115 @@ def _psutil_pid_for_loopback_port(client_ip: str, client_port: int, server_port:
         return table.get(key)
 
 
+def _parse_proc_net_tcp_inode(lines, client_ip: str, client_port: int, server_port: int, *, is_v6: bool = False) -> str | None:
+    """Find the socket inode in Linux `/proc/net/tcp` or `/proc/net/tcp6` matching a loopback client socket.
+    Reads only matching rows — avoids `psutil.net_connections()` scanning every process socket (~70 ms, #12820)."""
+    want_lport = f"{int(client_port):04X}"
+    want_rport = f"{int(server_port):04X}" if server_port else None
+    try:
+        want_ip = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return None
+    if not is_v6:
+        b = want_ip.packed
+        # Linux /proc/net/tcp encodes IPv4 as host-order 32-bit hex (little-endian on x86/arm64).
+        want_hex = f"{struct.unpack('<I', b)[0]:08X}" if sys.byteorder == "little" else f"{struct.unpack('>I', b)[0]:08X}"
+        want_addrs = (want_hex,)
+    else:
+        b = want_ip.packed
+        if sys.byteorder == "little":
+            words = struct.unpack("<4I", b)
+        else:
+            words = struct.unpack(">4I", b)
+        want_hex = "".join(f"{w:08X}" for w in words)
+        # Dual-stack IPv6 sockets may also match ::ffff:127.0.0.1 if passed mapped
+        want_addrs = (want_hex,)
+    fallback_inode = None
+    for idx, line in enumerate(lines):
+        if idx == 0:
+            continue
+        parts = line.split()
+        if len(parts) < 10:
+            continue
+        # state 01=ESTABLISHED, 08=CLOSE_WAIT
+        if parts[3] not in ("01", "08"):
+            continue
+        laddr, sep, lport = parts[1].partition(":")
+        if not sep or lport.upper() != want_lport:
+            continue
+        if laddr.upper() not in want_addrs:
+            continue
+        inode = parts[9]
+        if not inode or inode == "0":
+            continue
+        if want_rport:
+            _, rsep, rport = parts[2].partition(":")
+            if rsep and rport.upper() == want_rport:
+                return inode
+            if fallback_inode is None:
+                fallback_inode = inode
+        else:
+            return inode
+    return fallback_inode
+
+
+def _linux_pid_for_inode(inode: str, *, proc_root: str = "/proc") -> int | None:
+    """Resolve a single Linux socket inode (`socket:[<inode>]`) to its owning PID, stopping on first match."""
+    target = f"socket:[{inode}]"
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return None
+    for name in entries:
+        if not name.isdigit():
+            continue
+        fd_dir = os.path.join(proc_root, name, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink(os.path.join(fd_dir, fd)) == target:
+                    return int(name)
+            except OSError:
+                continue
+    return None
+
+
+def _linux_pid_for_loopback_port(client_ip: str, client_port: int, server_port: int, *, proc_root: str = "/proc") -> int | None:
+    """Fast targeted Linux loopback socket -> PID resolver using `/proc/net/tcp{,6}` + `/proc/<pid>/fd` (<1 ms, #12820)."""
+    if not client_port:
+        return None
+    ip_norm = _normalize_ip(client_ip)
+    is_v6 = ":" in ip_norm
+    key = (ip_norm, int(client_port), int(server_port or 0))
+    now = time.monotonic()
+    with _LINUX_TCP_LOCK:
+        hit = _LINUX_TCP_CACHE.get(key)
+        if hit is not None and (now - hit[0]) < _LINUX_TCP_CACHE_TTL_S:
+            return hit[1]
+    tcp_path = os.path.join(proc_root, "net", "tcp6" if is_v6 else "tcp")
+    try:
+        with open(tcp_path, encoding="ascii", errors="ignore") as fh:
+            inode = _parse_proc_net_tcp_inode(fh, ip_norm, client_port, server_port, is_v6=is_v6)
+    except OSError:
+        return None
+    pid = _linux_pid_for_inode(inode, proc_root=proc_root) if inode else None
+    with _LINUX_TCP_LOCK:
+        if len(_LINUX_TCP_CACHE) >= _LINUX_TCP_CACHE_MAX:
+            _LINUX_TCP_CACHE.clear()
+        _LINUX_TCP_CACHE[key] = (time.monotonic(), pid)
+    return pid
+
+
 def _lookup_local_pid(client_ip: str, client_port: int, server_port: int) -> int | None:
     if sys.platform == "win32":
         pid = _win_pid_for_loopback_port(client_ip, client_port, server_port)
         if pid is not None:
             return pid
+    elif sys.platform.startswith("linux"):
+        return _linux_pid_for_loopback_port(client_ip, client_port, server_port)
     return _psutil_pid_for_loopback_port(client_ip, client_port, server_port)
 
 
@@ -806,8 +915,12 @@ def identify_caller(
     req: dict,
     *,
     detail: bool = False,
+    proc_lookup: bool = False,
 ) -> dict:
-    """Build a compact, JSON-serializable caller attribution dict for one inference request."""
+    """Build a compact, JSON-serializable caller attribution dict for one inference request.
+
+    OS process lookup (`proc_lookup`) is strictly opt-in and OFF by default (G-33, #12820) so normal
+    local requests pay zero process-table overhead and never inspect host PIDs unless enabled."""
     raw_ip = client_address[0] if isinstance(client_address, (tuple, list)) and len(client_address) >= 1 else ""
     client_port = int(client_address[1]) if isinstance(client_address, (tuple, list)) and len(client_address) >= 2 else 0
     ip = _normalize_ip(raw_ip)
@@ -818,7 +931,7 @@ def identify_caller(
     is_own_page = bool(origin) and bool(host) and origin.split("://", 1)[-1].lower() == host.lower()
 
     proc = None
-    if is_local and not is_own_page and client_port:
+    if proc_lookup and is_local and not is_own_page and client_port:
         pid = _lookup_local_pid(ip, client_port, server_port)
         if pid is not None:
             proc = _inspect_pid(pid, detail=detail)
