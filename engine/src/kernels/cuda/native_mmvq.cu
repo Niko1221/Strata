@@ -6611,7 +6611,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // 0.000000-ULP exact CUDA path under STRATA_KQP_CUDA=1 / STRATA_KQP_PARALLEL=1:
     // handles Q8_0 (dense/trunk/HC) and Q6_K (LM head) across T=8..128 bit-identically to T=1 DP4A,
     // preserving 100% lossless bit-exact speculative parity across T=1..17 even when STRATA_KQP_CUDA_FAST=1 is active.
-    const bool kqp_exact = strata::core::kqp_cuda_active() || strata::core::kqp_parallel_exact();
+    const bool kqp_exact =
+#if defined(STRATA_Q4_LITE)
+        // Skip live policy queries only when neither Tensor Core path below can run.
+        // The ordinary path can start below eight columns with an explicit minimum.
+        n_out >= 256 && (ncols >= 8 || ncols >= dense_i8_tc_min_t()) &&
+#endif
+        (strata::core::kqp_cuda_active() || strata::core::kqp_parallel_exact());
     if (kqp_exact) {
         if (n_out >= 256 && ncols >= 8 && ncols <= 128 &&
             (ggml_type == 8 || ggml_type == 14) && dense_i8_tc_decode_enabled()) {
