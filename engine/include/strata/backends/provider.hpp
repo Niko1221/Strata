@@ -107,14 +107,7 @@ struct OperationSupport {
         if (!supported) return false;
         if (static_cast<std::uint8_t>(tier) > static_cast<std::uint8_t>(max_tier)) return false;
         if (!all_resident && !supports_hybrid) return false;
-        if (quality == execution::Quality::bitwise) {
-            return max_quality == execution::Quality::bitwise;
-        }
-        if (quality == execution::Quality::bounded_drift) {
-            return max_quality == execution::Quality::bounded_drift ||
-                   max_quality == execution::Quality::bitwise;
-        }
-        return true;
+        return execution::quality_satisfies(max_quality, quality);
     }
 };
 
