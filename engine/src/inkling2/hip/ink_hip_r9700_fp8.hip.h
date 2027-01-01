@@ -51,7 +51,7 @@ __device__ __forceinline__ uint2 load_u64_nt(const void* p) {
 #endif
 }
 
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
 #define INK_R9700_DEV 1
 #else
 #define INK_R9700_DEV 0

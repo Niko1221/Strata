@@ -39,7 +39,7 @@ __global__ void __launch_bounds__(256) k_r9700_sconv_commit_tree16_pair(
     uint16_t* __restrict__ rec_b,
     const uint16_t* __restrict__ trec_b,
     WinPath16 wp, int slot, int max_slots, int n_visits, int rec_cap, int C) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int v = blockIdx.y;
     if (c >= C || v >= n_visits) return;
@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(256) k_r9700_sconv_rollback_pair(
     const uint16_t* __restrict__ rec_b,
     uint16_t* __restrict__ pool_b,
     int slot, int max_slots, int n_visits, int keep_steps, int rec_cap, int C) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int v = blockIdx.y;
     if (c >= C || v >= n_visits) return;
@@ -108,7 +108,7 @@ __global__ void __launch_bounds__(256) k_r9700_kv_commit_tree16_all(
     const half_t* __restrict__ tree_k_all,
     const half_t* __restrict__ tree_v_all,
     WinPath16 wp, int slot, int base_pos, int n_visits, int elems) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int k = blockIdx.x;
     const int v = blockIdx.y;
     if (k >= wp.n_acc || v >= n_visits) return;
@@ -179,7 +179,7 @@ __global__ void __launch_bounds__(256) k_r9700_gather_tree16_taps4(
     float* __restrict__ t0_out, float* __restrict__ t1_out,
     float* __restrict__ t2_out, float* __restrict__ t3_out,
     WinPath16 wp, int D) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     const int k = blockIdx.y;
     if (d >= D || k >= wp.n_acc) return;
@@ -211,7 +211,7 @@ __global__ void __launch_bounds__(256) k_r9700_build_unembed_int4_screen(
     uint8_t* __restrict__ out_q4,          // [V, D/2]
     half_t* __restrict__ out_sc64,         // [V, D/64]
     int V, int D) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     // 1 wave per vocab row v, processes 36 blocks of 64 elements
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -276,7 +276,7 @@ __global__ void __launch_bounds__(256) k_r9700_dspark_screen_int4(
     float* __restrict__ cand_val,           // [n_draft, gridDim.x * 2]
     int32_t* __restrict__ cand_id,          // [n_draft, gridDim.x * 2]
     int n_draft, int D, int V) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -421,7 +421,7 @@ __global__ void __launch_bounds__(32) k_r9700_tree_verify_stochastic_walk(
     uint64_t rng_seed, uint64_t rng_offset,
     int M, int V, int max_emit,
     WinPath16* __restrict__ out_wp) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     if (threadIdx.x != 0) return;
     (void)tree_qprob;
 

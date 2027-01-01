@@ -600,7 +600,7 @@ def _archive_size(archive: Path, fmt: str) -> int:
         return sum(m.size for m in tar.getmembers() if m.isfile())
 
 
-def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
+def _extract_with_links(archive: Path, destination: Path, fmt: str, *, on_progress=None) -> None:
     """Like `components.safe_extract`, but a relative symbolic link that stays inside `destination` is allowed. A Control bundle's
     Python needs them (libpython, terminfo). Every name is checked before anything is written; hard links, devices, absolute
     links and links that leave the folder are refused."""
@@ -623,6 +623,8 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
             if resolved != root and root not in resolved.parents:
                 raise components.UnsafeArchive(f"the symbolic link {m.name!r} leaves the package")
         destination.mkdir(parents=True, exist_ok=True)
+        total_bytes = sum(max(0, int(m.size)) for m in members if m.isfile())
+        done_bytes = 0
         links = []
         for m in members:
             target = components._check_member_within(destination, m.name)
@@ -635,6 +637,9 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
                     shutil.copyfileobj(source, out)
                 if m.mode & 0o111:
                     target.chmod(0o755)
+                done_bytes += max(0, int(m.size))
+                if on_progress is not None:
+                    on_progress(done_bytes, total_bytes or 1, m.name)
             else:
                 links.append((target, m.linkname))
         for target, linkname in links:
@@ -642,7 +647,7 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
             os.symlink(linkname, target)
 
 
-def extract(archive: Path, destination: Path, fmt: str, installed_bytes: int, *, allow_links: bool = False) -> None:
+def extract(archive: Path, destination: Path, fmt: str, installed_bytes: int, *, allow_links: bool = False, on_progress=None) -> None:
     """Unpack into a fresh folder. The archive's own total size must not exceed what the signed feed declared, so a package
     cannot grow into a disk-filling bomb; names and links are checked by `components.safe_extract` before anything is written
     (an engine package may not contain links; a Control bundle may contain relative links that stay inside it)."""
@@ -657,9 +662,9 @@ def extract(archive: Path, destination: Path, fmt: str, installed_bytes: int, *,
         shutil.rmtree(destination, ignore_errors=True)
     try:
         if allow_links:
-            _extract_with_links(archive, destination, fmt)
+            _extract_with_links(archive, destination, fmt, on_progress=on_progress)
         else:
-            components.safe_extract(archive, destination, fmt=fmt)
+            components.safe_extract(archive, destination, fmt=fmt, on_progress=on_progress)
     except components.ComponentError as exc:
         shutil.rmtree(destination, ignore_errors=True)
         raise UpdateError(f"the archive was refused: {exc}", 5) from None
@@ -891,6 +896,14 @@ def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict
                 report["note"] = ec.arch_notice(tuple(sorted({a for p in hip for a in p.archs if a.startswith("gfx")})), ctx.hardware["gfx"])
         return report, None
     report["download_bytes"] = offered.size
+    report["size_bytes"] = offered.size
+    report["version"] = offered.version
+    report["identity"] = offered.manifest_sha256
+    report["url"] = offered.url
+    report["sha256"] = offered.sha256
+    report["backend"] = offered.backend
+    if offered.variant:
+        report["variant"] = offered.variant
     if installed is None:
         report["status"] = "install"
         return report, offered
@@ -1070,7 +1083,8 @@ def _last_check(ctx: Context, report: dict, control_version: str | None = None) 
         # the engines of model shapes (Inkling-2-Mini's): what the feed offers that is newer, with the installed version it was for (the notice is dropped when that changes)
         "shapes": {row["shape"]: {"version": row["offered"], "installed": row["installed"],
                                   "backend": row.get("backend") or ctx.hardware.get("backend") or "cpu",
-                                  "title": row["title"], "bytes": row.get("download_bytes") or 0}
+                                  "title": row["title"], "bytes": row.get("download_bytes") or 0,
+                                  "identity": row.get("identity") or ""}
                    for row in report.get("shape_engines") or [] if row["status"] == "available" and row["offered"]},
         # the versions this result is for, so a later Control, engine or app change drops the cached notice
         "control": control_version or ec.runtime_version(), "engine_installed": ec.newest_installed_version(ctx.components)}
@@ -1183,15 +1197,40 @@ def dedupe_engine_files(component: ec.EngineComponent, components_root: Path) ->
     return saved_bytes
 
 
+def _phase_progress_emitter(ctx: Context, phase: str, component: str, label: str, message_prefix: str):
+    """Build a throttled per-file progress callback for post-download phases (#12397)."""
+    last = {"at": 0.0, "pct": -1}
+
+    def on_progress(done: int, total: int, rel: str = "") -> None:
+        now = time.monotonic()
+        pct = min(100, int(done * 100 / total)) if total else 100
+        if now - last["at"] >= 0.2 or (pct != last["pct"] and pct in (0, 100)):
+            last["at"], last["pct"] = now, pct
+            ctx.emit({
+                "event": "progress",
+                "phase": phase,
+                "component": component,
+                "label": label,
+                "done": done,
+                "total": total,
+                "percent": pct,
+                "file": rel,
+                "message": f"{message_prefix} ({pct}%)",
+            })
+    return on_progress
+
+
 def stage_engine(ctx: Context, feed: feedmod.Feed, pkg: feedmod.EnginePackage, archive: Path, *, component_id: str = ec.COMPONENT_ID) -> tuple[Path, ec.EngineComponent]:
     """Unpack and check a downloaded engine package in a staging component folder. Returns (staging root, component). `component_id`: the engine of a model shape
     (strata_control/shape_engine.py) is read and checked as its own component, never as the Strata engine."""
     stage_root = new_stage(ctx.components)
     folder = stage_root / "engine" / folder_name(pkg)
-    ctx.say("verify", f"Unpacking {pkg.label}", component="engine")
+    comp_name = "engine" if component_id == ec.COMPONENT_ID else component_id
+    ctx.say("verify", f"Unpacking {pkg.label}", component=comp_name)
     longpath.long_path(folder.parent).mkdir(parents=True, exist_ok=True)
     try:
-        extract(archive, folder, pkg.format, pkg.installed_bytes)
+        extract(archive, folder, pkg.format, pkg.installed_bytes,
+                on_progress=_phase_progress_emitter(ctx, "extract", comp_name, pkg.label, f"Extracting {pkg.label}"))
         manifest = folder / ec.MANIFEST
         if not manifest.is_file():
             raise UpdateError(f"the package has no {ec.MANIFEST}", 5)
@@ -1209,12 +1248,13 @@ def stage_engine(ctx: Context, feed: feedmod.Feed, pkg: feedmod.EnginePackage, a
             if a != b]
         if mismatches:
             raise UpdateError(f"the package says something different from the signed feed ({', '.join(mismatches)}); not installed", 5)
-        ctx.say("verify", "Checking the package signature and every file", component="engine")
+        ctx.say("verify", "Checking the package signature and every file", component=comp_name)
         outer = ec._verifier
         signing.install_component_verifier(ctx.trusted)
         try:
             ec.verify_signature(component, {**ctx.environ, ec.ENV_REQUIRE_SIGNED: "1"})
-            ec.verify(component, full=True)
+            ec.verify(component, full=True,
+                      on_progress=_phase_progress_emitter(ctx, "verify", comp_name, pkg.label, f"Verifying {pkg.label}"))
         except ec.ComponentProblem as exc:
             raise UpdateError(f"the package failed its check: {exc}", 5) from None
         finally:
@@ -1657,14 +1697,20 @@ def _test_progress(ctx: Context, component: ec.EngineComponent):
              "verifying_generation": "has loaded the model; waiting for it to answer one token",
              "ready_file_not_matched": "says it is ready; checking that it is the engine Strata started"}
 
+    stage_pct = {"loading": 35, "ready_file_not_matched": 65, "verifying_generation": 80}
+
     def progress(status: dict) -> None:
         phase = status.get("phase") if status.get("state") == "starting" else None
         if phase not in words:
             return
         now = time.monotonic()
-        if phase != seen["phase"] or now - seen["at"] >= 30:
+        if phase != seen["phase"] or now - seen["at"] >= 15:
             seen["phase"], seen["at"] = phase, now
-            ctx.say("test", f"Engine {component.version} {words[phase]} ({int(now - began)} s)", component="engine")
+            elapsed = int(now - began)
+            pct = stage_pct.get(phase, 50)
+            msg = f"Testing new engine... Engine {component.version} {words[phase]} ({elapsed} s)"
+            ctx.say("test", msg, component="engine", label=f"engine {component.version}",
+                    done=pct, total=100, percent=pct, stage=phase, elapsed_s=elapsed)
 
     return progress
 
@@ -1978,13 +2024,14 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
 MOVE_PATIENCE_S = 40.0
 
 
-def _move_dir(source: Path, destination: Path, *, patience: float = MOVE_PATIENCE_S, sleep=time.sleep, clock=time.monotonic) -> None:
+def _move_dir(source: Path, destination: Path, *, patience: float = MOVE_PATIENCE_S, sleep=time.sleep, clock=time.monotonic, on_wait=None) -> None:
     """Put a checked folder where it belongs. A rename is the normal way; on Windows it is refused for as long as any program (the virus
     scanner, the indexer, Explorer) holds one file inside the folder, so it is retried for `patience` seconds. If it is still refused,
     the folder is copied instead: a copy needs only to read the files, and the caller checks the copy again (every file's hash is
     verified when the engine is chosen), so a copy that is wrong is never used."""
     last = None
-    deadline = clock() + patience
+    began = clock()
+    deadline = began + patience
     attempt = 0
     while True:
         try:
@@ -1995,11 +2042,23 @@ def _move_dir(source: Path, destination: Path, *, patience: float = MOVE_PATIENC
             if clock() >= deadline:
                 break
             attempt += 1
+            if on_wait is not None:
+                try:
+                    on_wait(attempt, max(0.0, clock() - began))
+                except Exception:                                  # noqa: BLE001
+                    pass
             sleep(min(0.4 * attempt, 3.0))
+    dest_lp = longpath.long_path(destination)
+    if dest_lp.is_dir():
+        try:
+            if not any(dest_lp.iterdir()):
+                dest_lp.rmdir()
+        except OSError:
+            pass
     try:
-        shutil.copytree(longpath.long_path(source), longpath.long_path(destination))
+        shutil.copytree(longpath.long_path(source), dest_lp, dirs_exist_ok=False)
     except OSError as exc:
-        shutil.rmtree(longpath.long_path(destination), ignore_errors=True)
+        shutil.rmtree(dest_lp, ignore_errors=True)
         raise UpdateError(f"the new engine could not be moved into place ({longpath.describe_oserror(last)}); copying it did not work "
                           f"either ({longpath.describe_oserror(exc)})", 6) from None
     shutil.rmtree(longpath.long_path(source), ignore_errors=True)         # the staging folder is removed again at the end; a held file waits
@@ -2135,10 +2194,14 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
     before_installed, _ = installed_engine(root, ctx.hardware)
     before_identity = preset_marks.identity_of(before_installed, _manifest_sha(before_installed.root)) if before_installed else None
     try:
-        ctx.say("test", f"Test-starting engine {pkg.label} before switching to it", component="engine")
+        ctx.say("test", f"Testing new engine {pkg.label} before switching to it", component="engine")
+        ctx.emit({"event": "progress", "phase": "test", "component": "engine", "label": f"engine {pkg.label}",
+                  "done": 10, "total": 100, "percent": 10, "stage": "start", "message": f"Testing new engine {pkg.label}..."})
         runner = ctx.test_start or default_test_start
         try:
             smoke = runner(stage_root, staged, ctx)
+            ctx.emit({"event": "progress", "phase": "test", "component": "engine", "label": f"engine {pkg.label}",
+                      "done": 100, "total": 100, "percent": 100, "stage": "passed", "message": f"Engine {pkg.label} test passed"})
         except TestStartFailed as exc:
             try:                                             # a model of Strata's own launch holds the card: one next step, not the engine's words
                 own = [s for s in ctx.serving() if str(s.get("profile", "")).startswith("launch-")]
@@ -2164,6 +2227,15 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
         final = live / name
         staged_folder = stage_root / "engine" / name
         damaged_copy: Path | None = None
+        ctx.emit({"event": "progress", "phase": "install", "component": "engine", "label": f"engine {pkg.label}",
+                  "done": 0, "total": 100, "percent": 0, "message": f"Installing engine {pkg.label}..."})
+
+        def _install_wait(attempt: int, elapsed_s: float) -> None:
+            pct = min(90, 10 + attempt * 5)
+            msg = f"Installing engine {pkg.label} (waiting for file lock, {int(elapsed_s)} s)..."
+            ctx.emit({"event": "progress", "phase": "install", "component": "engine", "label": f"engine {pkg.label}",
+                      "done": pct, "total": 100, "percent": pct, "message": msg})
+
         if final.exists():
             if (final / ec.MANIFEST).is_file() and _manifest_sha(final) == pkg.manifest_sha256:
                 try:
@@ -2180,25 +2252,27 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
                     damaged_copy = live / ".damaged" / final.name
                     shutil.rmtree(longpath.long_path(live / ".damaged"), ignore_errors=True)
                     (live / ".damaged").mkdir(parents=True, exist_ok=True)
-                    _move_dir(final, damaged_copy)
-                    _move_dir(staged_folder, final)
+                    _move_dir(final, damaged_copy, on_wait=_install_wait)
+                    _move_dir(staged_folder, final, on_wait=_install_wait)
                     try:
                         dedupe_engine_files(ec.read_manifest(final), root)
                     except (ec.ComponentProblem, OSError):
                         pass
             else:
                 final = live / f"{name}-{pkg.manifest_sha256[:8]}"
-                _move_dir(staged_folder, final)
+                _move_dir(staged_folder, final, on_wait=_install_wait)
                 try:
                     dedupe_engine_files(ec.read_manifest(final), root)
                 except (ec.ComponentProblem, OSError):
                     pass
         else:
-            _move_dir(staged_folder, final)
+            _move_dir(staged_folder, final, on_wait=_install_wait)
             try:
                 dedupe_engine_files(ec.read_manifest(final), root)
             except (ec.ComponentProblem, OSError):
                 pass
+        ctx.emit({"event": "progress", "phase": "install", "component": "engine", "label": f"engine {pkg.label}",
+                  "done": 100, "total": 100, "percent": 100, "message": f"Installed engine {pkg.label}"})
         ctx.say("switch", f"Switching to engine {pkg.label}", component="engine")
         section = state.section("engine")
         old_pin = section.pop("pinned", None)
@@ -2533,6 +2607,19 @@ def active_control(root: Path) -> dict | None:
         return None
 
 
+def installed_control_version(ctx: Context) -> str | None:
+    """Use the newer of the running Control and the cached update pointer (#10122)."""
+    cached = (active_control(ctx.components) or {}).get("version")
+    running = ec.runtime_version()
+    if not cached or not running:
+        return cached or running
+    try:
+        return max((cached, running), key=feedmod.version_key)
+    except feedmod.FeedError:
+        # Preserve the cached value and its existing validation when either version cannot be ordered.
+        return cached
+
+
 def source_tree_version(root: Path | None = None) -> str | None:
     """The version of a source checkout (it has no VERSION file): the project version in its CMakeLists.txt, the same rule `strata --version` uses.
     Used only to PRINT what a checkout runs (`update --check` said `Control  ?: available`); the decision to stage a Control copy does not use it."""
@@ -2547,7 +2634,7 @@ def source_tree_version(root: Path | None = None) -> str | None:
 def decide_control(feed: feedmod.Feed, ctx: Context, state: State) -> dict:
     here = ctx.hardware["platform"]
     pkg = next((p for p in feed.control if p.platform == here), None)
-    installed = (active_control(ctx.components) or {}).get("version") or ec.runtime_version()
+    installed = installed_control_version(ctx)
     report = {"installed": installed, "offered": pkg.version if pkg else None, "status": "not-in-feed", "download_bytes": 0}
     if pkg is None:
         return report
@@ -2792,7 +2879,7 @@ def _installed_before(name: str, ctx: Context):
         if name == "engine":
             return _engine_view(installed_engine(ctx.components, ctx.hardware)[0])
         if name == "control":
-            return (active_control(ctx.components) or {}).get("version") or ec.runtime_version()
+            return installed_control_version(ctx)
     except Exception:                                   # noqa: BLE001 - reporting only
         pass
     return None
@@ -2987,8 +3074,10 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
             offer = decide_control(feed, ctx, state)
             if offer["status"] != "available" or offer.get("identity") != (staging or expected):
                 raise UpdateError("The Control offer changed. Review the update again.", 5)
+        want_shapes_list = tuple(want_shapes or ())
+        run_main_engine = engine and (qwen_engine_wanted(ctx, want_engine) if not want_shapes_list else want_engine)
         if not staging:                                   # a download beside a loaded model changes nothing
-            _model_check(ctx, feed, state, engine=engine, control=control)
+            _model_check(ctx, feed, state, engine=run_main_engine, control=control)
         control_done = False
         if control_first_handoff and control and (engine or app):
             ctl_decision = decide_control(feed, ctx, state)
@@ -3007,8 +3096,6 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
                     failure = failure or exc
                     control_done = True
         if control_handoff is None:
-            want_shapes_list = tuple(want_shapes or ())
-            run_main_engine = engine and (qwen_engine_wanted(ctx, want_engine) if not want_shapes_list else want_engine)
             steps = ([("engine", lambda: update_engine(ctx, feed, state))] if run_main_engine else []) + \
                     _shape_steps(ctx, feed, engine, want_shapes=want_shapes_list) + \
                     _move_steps(ctx, engine) + \

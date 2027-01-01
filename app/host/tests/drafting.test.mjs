@@ -38,7 +38,7 @@ test('the Models screen offers the choice next to context, DFlash2 only for Qwen
   assert.ok(row.indexOf('Conversation context') < row.indexOf('<DrafterPicker') && row.indexOf('<DrafterPicker') < row.indexOf('Computer use'), 'in the same row, between context and computer use');
   assert.ok(read('../src/components/DrafterPicker.tsx').includes("<Select ariaLabel={tr('Drafting')}"), 'the picker reuses the keyboard-friendly Select');
   assert.match(screen, /setDrafting\(installed\.drafting \?\? 'auto'\)/, 'a model shows what it was saved with');
-  assert.match(screen, /const downloadValues = \{ \.\.\.values, \.\.\.\(draftingChoices \? \{ drafting \} : \{\}\)/);
+  assert.match(screen, /const downloadValues = \{ \.\.\.values, (?:\.\.\.\(downloadDir \? \{ data_dir: downloadDir \} : \{\}\), )?\.\.\.\(draftingChoices \? \{ drafting \} : \{\}\)/);
   assert.match(screen, /\.\.\.\(draftingChoices \? \{ values: \{ drafting \} \} : isLingSelected && \(lingMtp !== \(installed\?\.lingMtp \?\? 'auto'\) \|\| lingSkip !== \(installed\?\.lingSkip \?\? 'off'\)\) \? \{ values: \{ \.\.\.\(lingMtp !== \(installed\?\.lingMtp \?\? 'auto'\) \? \{ ling_mtp: lingMtp \} : \{\}\), \.\.\.\(lingSkip !== \(installed\?\.lingSkip \?\? 'off'\) \? \{ ling_skip: lingSkip \} : \{\}\) \} \} : (?:isQ4Selected && .*? \} \} : )?\{\}\)/);
   assert.match(screen, /Choosing MTP downloads its drafter: about \{0\} GB, once\./);
   assert.match(screen, /Choosing DFlash2 downloads its drafter: about \{0\} GB, once\./);

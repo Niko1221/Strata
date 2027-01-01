@@ -74,16 +74,16 @@ def test_control_tokens_and_sampling():
 
 def test_fit_tiers_and_12gb_draft_gate():
     p8 = fit.plan(8, 32)
-    assert p8.build == "GSQ-RCO-IQ2_XS" and not p8.use_dflash and p8.vision_mode == "cpu"
+    assert p8.build == "GSQ-RCO-IQ2_XS" and not p8.use_dflash and p8.vision_mode == "gpu"
 
     p12_25 = fit.plan(12, 32, build="GSQ-RCO-IQ2_XS")
-    assert p12_25.use_dflash is True and p12_25.vision_mode == "cpu" and p12_25.host_selector == "1"
+    assert p12_25.use_dflash is True and p12_25.vision_mode == "gpu" and p12_25.host_selector == "1"
 
     p12_325 = fit.plan(12, 32, build="GSQ-RCO-IQ3_S")
     assert p12_325.use_dflash is False  # 12 GB gate: IQ3_S + draft spills FFN
 
     p16 = fit.plan(16, 32)
-    assert p16.build == "GSQ-RCO-IQ3_XXS" and p16.use_dflash is True and p16.vision_mode == "cpu"
+    assert p16.build == "GSQ-RCO-IQ3_XXS" and p16.use_dflash is True and p16.vision_mode == "gpu"
 
     p24 = fit.plan(24, 64)
     assert p24.build == "GSQ-RCO-IQ3_S" and p24.use_dflash is True and p24.vision_mode == "gpu"
@@ -93,6 +93,9 @@ def test_fit_tiers_and_12gb_draft_gate():
 
     p119 = fit.plan(119, 119, is_uma=True)
     assert p119.build == "Q8_0" and p119.use_dflash is True and p119.vision_mode == "gpu"
+
+    p_cpu_only = fit.plan(0, 32)
+    assert p_cpu_only.vision_mode == "cpu"
 
 
 def test_shape_engine_and_serve_adapters():
@@ -141,17 +144,39 @@ def test_sources_release_gate_and_override(monkeypatch):
     assert fam.sources("2.5") == ["https://example.invalid/glimmer/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf"]
 
 
-def test_primary_unsloth_quants_and_vision_device_rule():
+def test_primary_unsloth_quants_and_vision_device_rule(tmp_path):
     # All 4 GSQ-RCO + base Unsloth quants are directly in primary BUILDS
     for q in ("GSQ-RCO-IQ2_XS", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "NVFP4", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0"):
         assert q in fam.BUILDS
-    assert fam.vision_device(12) == "cpu"
-    assert fam.vision_device(20) == "cpu"
-    assert fam.vision_device(22) == "cpu"
+    # v0.2.47+ Universal ALL-GPU Dynamic Elastic Vision: GPU default on all discrete GPUs (6-96 GB) and UMA; CPU only when no GPU or explicit --vision-mode cpu.
+    assert fam.vision_device(6) == "gpu"
+    assert fam.vision_device(8) == "gpu"
+    assert fam.vision_device(12) == "gpu"
+    assert fam.vision_device(16) == "gpu"
+    assert fam.vision_device(20) == "gpu"
+    assert fam.vision_device(22) == "gpu"
     assert fam.vision_device(24) == "gpu"
     assert fam.vision_device(16, unified=True) == "gpu"
+    assert fam.vision_device(0) == "cpu"
+    assert fam.vision_device(None) == "cpu"
     assert fam.vision_device(12, choice="gpu") == "gpu"
     assert fam.vision_device(32, choice="cpu") == "cpu"
+    # Verify RTX 5070 12 GB launch plan emits --vision-mode gpu (NOT cpu)
+    model_file = tmp_path / "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf"
+    mmproj_file = tmp_path / fam.MMPROJ_FILE
+    model_file.write_bytes(b"gguf")
+    mmproj_file.write_bytes(b"mmproj")
+    pl12 = fit.plan(12.0, 64.0, build="GSQ-RCO-IQ2_XS")
+    assert pl12.vision_mode == "gpu"
+    args12 = fit.launch_plan(model_file, 12.0, 64.0, build="GSQ-RCO-IQ2_XS", mmproj_path=mmproj_file, vision_mode=pl12.vision_mode)
+    assert args12[args12.index("--vision-mode") + 1] == "gpu"
+    # Verify Catalog treats glimmer as a v0.2.47+ Elastic GPU Vision family
+    from strata_cli.launch.catalog import Catalog
+    hw12 = {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "RTX 5070", "vram_gb": 12.0, "usable": True, "vendor": "nvidia", "arch": "120"}], "cpu": {"avx2": True}}
+    cat = Catalog(src=ROOT, root=tmp_path / "home", hardware=hw12)
+    assert cat.reader_state("glimmer") == "present"
+    assert cat.picture_default(True, "glimmer") == "on"
+    assert cat.pictures_not_on_card("glimmer") is False
 
 
 def test_glimmer_kind_extra_prompt_tokens_forwards_patch_count_and_info():

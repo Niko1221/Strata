@@ -111,11 +111,14 @@ class RamTierSlack(unittest.TestCase):
         self.assertEqual(len(S.inkling_expert_flags(full)), 2)
 
 
-    def test_only_hip_gets_the_room(self):
+    def test_hip_and_cuda_get_the_ram_tier_slack(self):
         placed = self._plan()
         plain = float(S.inkling_expert_flags(placed)[3])
         self.assertAlmostEqual(plain, placed["ram_gb"] / 1.073741824, delta=0.011)
-        for backend in (None, "cuda", "sycl", "metal"):
+        for backend in ("hip", "cuda"):
+            got = float(S.inkling_expert_flags(placed, ram_free_gib=58.0, backend=backend)[3])
+            self.assertGreater(got, plain + 0.5, backend)
+        for backend in (None, "sycl", "metal"):
             self.assertEqual(S.inkling_expert_flags(placed, ram_free_gib=58.0, backend=backend), S.inkling_expert_flags(placed), backend)
 
 
