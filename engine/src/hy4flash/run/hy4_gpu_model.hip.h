@@ -60,8 +60,23 @@ inline bool gpu_is_uma(int dev = -1) {
     return v == 2;
 }
 
+// hipMemGetInfo of the current GPU. On Linux it counts only this process, so a desktop, a browser or a game was invisible and the plan gave
+// their memory to the experts: there the amdgpu driver's figure for the same card is used when it is lower.
+inline hipError_t gpu_mem_info(size_t* fr, size_t* tot) {
+    const hipError_t e = hipMemGetInfo(fr, tot);
+#if !HY4_CUDA && defined(__linux__)
+    int dev = 0;
+    char bus[64] = {0};
+    uint64_t real = 0;
+    if (e == hipSuccess && !gpu_is_uma() && hipGetDevice(&dev) == hipSuccess && hipDeviceGetPCIBusId(bus, (int)sizeof bus, dev) == hipSuccess &&
+        amdgpu_vram_free("/sys/bus/pci/devices", bus, real))
+        *fr = std::min(*fr, (size_t)real);
+#endif
+    return e;
+}
+
 inline void gpu_mem_avail(size_t& fr, size_t& tot) {
-    HCK(hipMemGetInfo(&fr, &tot));
+    HCK(gpu_mem_info(&fr, &tot));
 #if !HY4_CUDA
     if (gpu_is_uma()) {
         // First-class UMA / iGPU memory pool query on BOTH Windows (780M gfx1103, 890M gfx1150, Strix Halo gfx1151)
@@ -1058,7 +1073,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         const int pd = g.peer_devs[p];
         HCK(hipSetDevice(pd));
         size_t pfr = 0, ptot = 0;
-        HCK(hipMemGetInfo(&pfr, &ptot));
+        HCK(gpu_mem_info(&pfr, &ptot));
         tot_vcap[1 + p] = pfr > preserve ? (uint64_t)(pfr - preserve) : 0;
         if (tot_vcap[1 + p] == 0) {
             fprintf(stderr, "[load] peer GPU%d free %.2f GiB <= required reserve %.2f GiB (chunk=%d); placing 0 experts on GPU%d\n",
@@ -1421,7 +1436,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
                 const int take = std::min(g.peers[p].vcache_slots_per_slab, want_pdyn - p_act);
                 const size_t sb = (size_t)take * vcache_slot_sz;
                 size_t cur_fr = 0, cur_tot = 0;
-                if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= sb + preserve) break;
+                if (gpu_mem_info(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= sb + preserve) break;
                 uint8_t* sl = nullptr;
                 if (hipMalloc((void**)&sl, sb) != hipSuccess) { (void)hipGetLastError(); break; }
                 g.peers[p].vcache_slabs.push_back(sl);
@@ -1636,7 +1651,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         const int pd = g.peer_devs[p];
         HCK(hipSetDevice(pd));
         size_t pfr = 0, ptot = 0;
-        HCK(hipMemGetInfo(&pfr, &ptot));
+        HCK(gpu_mem_info(&pfr, &ptot));
         tot_vcap[1 + p] = pfr > preserve ? (uint64_t)(pfr - preserve) : 0;
         int can01 = 0, can10 = 0;
         if (!force_no_p2p &&
@@ -1962,7 +1977,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
                 const int take = std::min(g.peers[p].vcache_slots_per_slab, want_pdyn - p_act);
                 const size_t sb = (size_t)take * vcache_slot_sz;
                 size_t cur_fr = 0, cur_tot = 0;
-                if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= sb + preserve) break;
+                if (gpu_mem_info(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= sb + preserve) break;
                 uint8_t* sl = nullptr;
                 if (hipMalloc((void**)&sl, sb) != hipSuccess) { (void)hipGetLastError(); break; }
                 g.peers[p].vcache_slabs.push_back(sl);
@@ -2890,7 +2905,7 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
                     (void)hipGetLastError();
                     fprintf(stderr, "[load] full expert cudaMalloc (%.2f GB) failed; falling back to tiered loading\n", sec4_al / 1e9);
                     size_t fr2 = 0, tot2 = 0;
-                    HCK(hipMemGetInfo(&fr2, &tot2));
+                    HCK(gpu_mem_info(&fr2, &tot2));
                     budget = (double)fr2 - reserve_gb * 1073741824.0;
                 }
             }

@@ -1,6 +1,7 @@
 // hy4_graph.hip.h - the 42-layer hy_v4_flash forward on gfx1151 (HIP): chunked prefill + decode, KV fp16, absorbed MLA, LatentMoE.
 // Built from: skgemm (linear_h / linear_f32), skmoe (moe_experts), mla_attn (mla_*), hy4_kernels (norms, iHC, router, engram), hy4_engram (hash + page reads).
 #pragma once
+#include <thread>
 #include "hy4_gpu.h"
 
 #include <algorithm>
@@ -1833,7 +1834,14 @@ public:
             vslots.resize(cut);
             ++freed_slabs;
             freed_bytes += (size_t)take * vcache_slot_bytes;
-            gpu_mem_avail(fr, tot);
+            fr += (size_t)take * vcache_slot_bytes;  // counted here: the driver's own figure follows a hipFree with a delay
+        }
+        // Callers query the free VRAM again: wait (at most 1 s) until the driver shows the freed slabs.
+        for (int i = 0; freed_slabs > 0 && i < 100; ++i) {
+            size_t now_fr = 0;
+            gpu_mem_avail(now_fr, tot);
+            if (now_fr + (64ull << 20) >= fr) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         if (freed_slabs > 0) {
             HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
