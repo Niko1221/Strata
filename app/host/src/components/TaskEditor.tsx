@@ -8,7 +8,9 @@ import { useSettingsDraft } from '../lib/settings-drafts';
 import { useTaskSnapshot } from '../lib/use-board';
 import { permissionLabel, scheduleText, when } from '../lib/task-outcome';
 import {
-  confirmedCreation, matchesTaskFields, needsTaskAccessReview, newTaskRequestId, taskFields, taskFrequencies, taskPath, taskPromptLimit, taskSuggestion, taskTitleLimit, validTaskTime,
+  confirmedCreation, matchesTaskFields, needsTaskAccessReview, newTaskRequestId,
+  TASK_DEFAULT_TIMEOUT_MS, TASK_TIMEOUT_CHOICES, taskFields, taskFrequencies, taskPath,
+  taskPromptLimit, taskSuggestion, taskTimeoutLabel, taskTitleLimit, validTaskTime,
   type Task, type TaskFields, type TaskSuggestion,
 } from '../lib/tasks';
 import { Btn, Dialog, ErrorNotice, Icon, Select } from './ui';
@@ -129,16 +131,26 @@ function NextRun({ query, timeZone }: { query: string; timeZone: string }) {
   </p>;
 }
 
-function Schedule({ editor, change, disabled, showErrors }: {
+function Schedule({ editor, change, disabled, showErrors, defaultTimeoutMs }: {
   editor: TaskFields;
   change: (fields: Partial<TaskFields>) => void;
   disabled: boolean;
   showErrors: boolean;
+  defaultTimeoutMs: number;
 }) {
   const id = useId();
   const { frequency, weekday, at, timeZone, enabled } = editor;
   const query = new URLSearchParams({ frequency, weekday: String(weekday), at, timeZone }).toString();
   const invalidTime = !validTaskTime(at);
+  const currentLimit = editor.timeoutMs === undefined || editor.timeoutMs === null ? 'default' : String(editor.timeoutMs);
+  const presetValues = new Set<string>(TASK_TIMEOUT_CHOICES.map(String));
+  const limitOptions = [
+    { value: 'default', label: tr('Default ({0})', [tr(taskTimeoutLabel(defaultTimeoutMs))]) },
+    ...TASK_TIMEOUT_CHOICES.map(ms => ({ value: String(ms), label: tr(taskTimeoutLabel(ms)) })),
+    ...(currentLimit !== 'default' && !presetValues.has(currentLimit)
+      ? [{ value: currentLimit, label: taskTimeoutLabel(editor.timeoutMs) }]
+      : []),
+  ];
   return <>
     <strong className="task-editor__name" dir="auto">{editor.title}</strong>
     <div className="task-editor__repeat">
@@ -178,6 +190,18 @@ function Schedule({ editor, change, disabled, showErrors }: {
         {!invalidTime && <NextRun key={query} query={query} timeZone={timeZone}/>}
       </div>
     </>}
+    <div className="input-field">
+      <span>{tr('Run limit')}</span>
+      <Select
+        translateLabels={false}
+        ariaLabel={tr('Run limit')}
+        value={currentLimit}
+        disabled={disabled}
+        options={limitOptions}
+        onChange={value => change({ timeoutMs: value === 'default' ? null : Number(value) })}
+      />
+      <small className="muted">{tr('How long one run may work before it stops. Change the default in Settings.')}</small>
+    </div>
     <div role="radiogroup" aria-labelledby={id + '-access'}>
       <strong id={id + '-access'} className="task-editor__line"><Icon name="shield" size={17}/>{tr('What this task may do')}</strong>
       <div className="task-editor__permissions">
@@ -205,6 +229,14 @@ export function TaskEditor({ task, onClose, onSaved, canRun }: {
   const [original] = useState(() => taskFields(task));
   const [createRequestId] = useState(newTaskRequestId);
   const [editor, setEditor] = useState(original);
+  const [defaultTimeoutMs, setDefaultTimeoutMs] = useState<number>(TASK_DEFAULT_TIMEOUT_MS);
+  useEffect(() => {
+    let alive = true;
+    api.get<{ defaultTimeoutMs: number }>('/api/tasks/limit')
+      .then(v => { if (alive && typeof v.defaultTimeoutMs === 'number') setDefaultTimeoutMs(v.defaultTimeoutMs); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
   // A paused task still needs valid timing in storage. Keep an incomplete
   // edit in the form for re-enabling, and fall back only when committing.
   const lastTime = useRef(validTaskTime(original.at) ? original.at : '09:00');
@@ -227,7 +259,10 @@ export function TaskEditor({ task, onClose, onSaved, canRun }: {
     setError('');
   }
 
-  const dirty = !!description.trim() || (Object.keys(original) as (keyof TaskFields)[]).some(key => editor[key] !== original[key]);
+  const dirty = !!description.trim() ||
+    (editor.timeoutMs ?? null) !== (original.timeoutMs ?? null) ||
+    (Object.keys(original) as (keyof TaskFields)[]).some(key =>
+      key === 'timeoutMs' ? (editor.timeoutMs ?? null) !== (original.timeoutMs ?? null) : editor[key] !== original[key]);
   const leave = useSettingsDraft(dirty, saving, !!error);
   const cancel = () => leave(onClose);
 
@@ -263,12 +298,16 @@ export function TaskEditor({ task, onClose, onSaved, canRun }: {
     setModal(null);
     setError('');
     setSaving(true);
-    const fields = { ...editor, title: editor.title.trim(), prompt: editor.prompt.trim(),
-      at: validTaskTime(editor.at) ? editor.at : lastTime.current };
+    const fields: TaskFields = {
+      ...editor, title: editor.title.trim(), prompt: editor.prompt.trim(),
+      at: validTaskTime(editor.at) ? editor.at : lastTime.current,
+      ...(editor.timeoutMs !== undefined ? { timeoutMs: editor.timeoutMs } : {}),
+    };
+    const payload = { ...fields, timeoutMs: fields.timeoutMs ?? null };
     let saved: Task;
     try {
-      saved = task.id ? await api.patch<Task>(taskPath(task, 'edit'), fields)
-        : await api.post<Task>('/api/tasks', { ...fields, createRequestId }, AbortSignal.timeout?.(15_000));
+      saved = task.id ? await api.patch<Task>(taskPath(task, 'edit'), payload)
+        : await api.post<Task>('/api/tasks', { ...payload, createRequestId }, AbortSignal.timeout?.(15_000));
       if (!matchesTaskFields(saved, fields) || (task.id ? saved.id !== task.id :
           saved.createRequestId !== undefined && saved.createRequestId !== createRequestId)) {
         throw new Error(tr('Strata couldn’t confirm the change. Check whether it was saved before trying again.'));
@@ -358,7 +397,7 @@ export function TaskEditor({ task, onClose, onSaved, canRun }: {
         </div>
 
         <div className="task-editor-panel" role="tabpanel" hidden={step !== 1} id={id + '-panel-1'} aria-labelledby={id + '-tab-1'}>
-          {step === 1 && <Schedule editor={editor} change={change} disabled={saving} showErrors={showErrors}/>}
+          {step === 1 && <Schedule editor={editor} change={change} disabled={saving} showErrors={showErrors} defaultTimeoutMs={defaultTimeoutMs}/>}
         </div>
         {running && <p className="task-editor__running" role="status">{tr(runningMessage)}</p>}
         {error && !running && <div tabIndex={-1} className="task-editor__error">

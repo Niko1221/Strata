@@ -83,10 +83,13 @@ void Engine::setup_experts_peer() {
     double share0 = peer_share0 > 0 ? peer_share0 : 0.25;
     ncx::PeerPlan pp;
 #if !defined(STRATA_USE_HIP)
-    // #12512 (NCX_PEER_HEAD_SPLIT): 50/50 split LM head across GPU 0 and GPU 1 when peer has headroom.
-    // Auto-ON by default on CUDA when experts still fit; drops cleanly if the expert plan needs the room.
+    // #12512 / #12859 (NCX_PEER_HEAD_SPLIT): 50/50 split LM head across GPU 0 and GPU 1.
+    // Auto-ON by default strictly on P2P full EP-2 (where all experts fit in VRAM with spare headroom on GPU 1);
+    // never steal hot expert slots in --peer-pool and never run host-staged (!p2p) 1 MiB/step logit bounces
+    // unless explicitly requested via NCX_PEER_HEAD_SPLIT=1.
     const char* hs_env = std::getenv("NCX_PEER_HEAD_SPLIT");
-    const bool want_head_split = (!hs_env || std::atoi(hs_env) != 0);
+    const bool explicit_head_split = (hs_env && std::atoi(hs_env) != 0);
+    const bool want_head_split = hs_env ? (std::atoi(hs_env) != 0) : (!peer_pool && peer && peer->p2p());
     const auto* out_t = tensor("output.weight");
     const bool r4_head = (out_t && lm_head.code != 0 && lm_head.code != out_t->code && ncx::code_is_gguf_iq(lm_head.code));
     const size_t head_est = want_head_split ? ncx::PeerExperts::estimate_head_bytes(pack, VOCAB - VOCAB / 2, H, r4_head) : 0;
@@ -115,10 +118,11 @@ void Engine::setup_experts_peer() {
     };
 #else
     auto try_init_peer_head = [&]() {};
+    const bool explicit_head_split = false;
     const size_t head_est = 0;
 #endif
     if (peer_pool) {
-        // Reserve room on peer GPU for 50/50 split LM head if peer has >= 2 GiB left for experts
+        // Reserve room on peer GPU for 50/50 split LM head only when explicitly enabled and >= 2 GiB stays for experts
         uint64_t cap1_exp = (head_est > 0 && cap[1] > head_est + (2ull << 30)) ? (cap[1] - head_est) : cap[1];
         if (!ncx::peer_plan_pool(pack, cap1_exp, pp, err)) {
             std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
@@ -146,7 +150,8 @@ void Engine::setup_experts_peer() {
         if (!no_auto_pool && cap[1] >= (256ull << 20)) {
             peer.reset();
             peer.reset(new ncx::PeerExperts());
-            uint64_t cap1_pool = (head_est > 0 && cap[1] > head_est + (2ull << 30)) ? (cap[1] - head_est) : cap[1];
+            const size_t pool_head_est = explicit_head_split ? head_est : 0;
+            uint64_t cap1_pool = (pool_head_est > 0 && cap[1] > pool_head_est + (2ull << 30)) ? (cap[1] - pool_head_est) : cap[1];
             if (peer->init(pack, 0, peer_dev, Tmax, peer_staged, err, /*pool=*/true) &&
                 ncx::peer_plan_pool(pack, cap1_pool, pp, err) &&
                 peer->load_peer_only(pack, pp, err)) {
@@ -155,7 +160,7 @@ void Engine::setup_experts_peer() {
                 peer_expert_count = (int)std::count(peer_own1.begin(), peer_own1.end(), 1);
                 std::fprintf(stderr, "[ncx] peer: full EP-2 did not fit; auto-switched to PEER-POOL (GPU%d holds %d experts, %.2f GiB; GPU0 builds pool+RAM)\n",
                              peer_dev, peer_expert_count, pp.bytes[1] / 1073741824.0);
-                try_init_peer_head();
+                if (pool_head_est > 0) try_init_peer_head();
                 CK(cudaSetDevice(0));
                 return;
             }

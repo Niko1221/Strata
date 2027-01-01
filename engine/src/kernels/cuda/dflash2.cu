@@ -3629,6 +3629,24 @@ bool df2_sm89_gemm_opt_on() {
     }();
     return on;
 }
+
+bool df2_dev_is_sm75_hw(int dev) {
+    static strata::core::PerDeviceFlag<> sm75_hw;
+    return sm75_hw.get(dev, [](int d) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return strata::cc_of(maj, mnr) == 75;
+    });
+}
+
+bool df2_sm75_gemm_opt_on() {
+    static const bool on = !strata::qwen_defaults_026();
+    return on;
+}
 #endif
 
 bool df2_attn_split_opt_on() {
@@ -3969,6 +3987,21 @@ static int df2_q4_auto(int rows, int n_in) {
             // <=640: v21 (kv/akp/sel -25%..-28%), n_in>=6144: v31 (down/fc -19%..-22%), else: v40 (qkv/o/gate+up -6%..-10%).
             return rows <= 640 ? 21 : n_in >= 6144 ? 31 : 40;
         }
+        if (df2_sm75_gemm_opt_on() && df2_dev_is_sm75_hw(dev)) {
+            static std::atomic<uint64_t> g_df2_sm75_q4_hits{0};
+            static const bool reg = [] {
+                std::atexit([] {
+                    const uint64_t h = g_df2_sm75_q4_hits.load(std::memory_order_relaxed);
+                    if (h > 0) std::fprintf(stderr, "strata q4-dispatch: df2_sm75_gemm_q4=%llu\n", (unsigned long long) h);
+                });
+                return true;
+            }();
+            (void) reg;
+            g_df2_sm75_q4_hits.fetch_add(1, std::memory_order_relaxed);
+            // #12806 (promoted C++ default-ON on sm_75 Turing under STRATA_Q4_LITE; 0-ULP bitwise identical, STACK:0 LOCAL:0):
+            // <=640: v29 (kv/akp/sel -19%..-30%), >640: v41 (gate+up/down/fc -19%..-29%, qkv/o within 0.2 us of #1).
+            return rows <= 640 ? 29 : 41;
+        }
 #endif
         if (df2_dev_is_sm120(dev)) {
             // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
@@ -4013,6 +4046,21 @@ static int df2_q8_auto(int rows) {
             // STRATA_DF2_SM89_GEMM=1 (default-ON on sm_89 Ada under STRATA_Q4_LITE; 0-ULP bitwise identical to default):
             // <=3072: v11 (kv/akp/down/qkv/o/fc -3%..-15%), >3072: v20 (gate+up 12288: 29.2 vs 31.1 us, 916 GB/s).
             return rows <= 3072 ? 11 : 20;
+        }
+        if (df2_sm75_gemm_opt_on() && df2_dev_is_sm75_hw(dev)) {
+            static std::atomic<uint64_t> g_df2_sm75_q8_hits{0};
+            static const bool reg = [] {
+                std::atexit([] {
+                    const uint64_t h = g_df2_sm75_q8_hits.load(std::memory_order_relaxed);
+                    if (h > 0) std::fprintf(stderr, "strata q4-dispatch: df2_sm75_gemm_q8=%llu\n", (unsigned long long) h);
+                });
+                return true;
+            }();
+            (void) reg;
+            g_df2_sm75_q8_hits.fetch_add(1, std::memory_order_relaxed);
+            // #12806 (promoted C++ default-ON on sm_75 Turing under STRATA_Q4_LITE; 0-ULP bitwise identical, STACK:0 LOCAL:0):
+            // <=1024: v20 (kv/akp/sel #1), >1024: v24 (down/fc -49%..-50%, o -22%, qkv -15%, gate+up -10%).
+            return rows <= 1024 ? 20 : 24;
         }
 #endif
         if (df2_dev_is_sm120(dev)) {

@@ -29,6 +29,10 @@ struct Source {
 };
 
 int main() {
+    CHECK(!resident_reset_requested(nullptr));
+    for (const char* value : {"", "0", "1", "02", " 2", "2 ", "2x", "-2", "20"})
+        CHECK(!resident_reset_requested(value));
+    CHECK(resident_reset_requested("2"));
     const std::vector<int32_t> current{0, 1, 2, -1, -1};
     std::vector<ResidentResetSwap> plan;
     int cases = 0;

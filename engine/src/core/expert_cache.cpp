@@ -578,7 +578,15 @@ void ExpertCache::refresh_banked_dev_offsets(int64_t slab_idx) {
 }
 
 void ExpertCache::release_banked() {
-    if (!slabs_.empty()) (void) cudaDeviceSynchronize();
+    if (!slabs_.empty() || banked_borrow_ptr_ != nullptr) (void) cudaDeviceSynchronize();
+    if (banked_borrow_ptr_ != nullptr) {
+        (void) cudaFree(banked_borrow_ptr_);
+        banked_borrow_ptr_ = nullptr;
+        banked_borrow_bytes_ = 0;
+        banked_borrow_first_ = -1;
+        banked_borrow_k0_ = -1;
+        banked_borrow_prev_live_ = 0;
+    }
     for (uint8_t* p : slabs_) {
         if (p != nullptr) (void) cudaFree(p);
     }
@@ -733,6 +741,122 @@ uint64_t ExpertCache::contiguous_tail_bytes(int64_t first_slot) const {
     }
     return (uint64_t) bytes() - slot_offset(first_slot);
 }
+
+int64_t ExpertCache::banked_borrow_first_slot(uint64_t need_bytes) const {
+    if (arena_mode_ != ArenaMode::BankedSlabs || live_slabs_ <= 1 || need_bytes == 0) return -1;
+    uint64_t acc = 0;
+    for (int64_t k = live_slabs_ - 1; k >= 1; --k) {
+        acc += (uint64_t) slab_bytes_[(size_t) k];
+        if (acc >= need_bytes) return slab_start_slot_[(size_t) k];
+    }
+    return -1;
+}
+
+uint64_t ExpertCache::banked_tail_bytes(int64_t first_slot) const {
+    if (arena_mode_ != ArenaMode::BankedSlabs || first_slot < 0 || first_slot >= live_slots_) return 0;
+    const int32_t k0 = slot_slab_[(size_t) first_slot];
+    if (k0 < 0 || k0 >= live_slabs_) return 0;
+    uint64_t sum = 0;
+    for (int64_t k = k0; k < live_slabs_; ++k) sum += (uint64_t) slab_bytes_[(size_t) k];
+    if (slot_in_slab_[(size_t) first_slot] <= sum) sum -= slot_in_slab_[(size_t) first_slot];
+    return sum;
+}
+
+void* ExpertCache::borrow_banked_region(int64_t first_slot, uint64_t need_bytes, uint64_t& out_bytes, std::string& err) {
+    out_bytes = 0;
+    if (arena_mode_ != ArenaMode::BankedSlabs) {
+        err = "ExpertCache::borrow_banked_region: cache is not banked";
+        return nullptr;
+    }
+    if (banked_borrow_ptr_ != nullptr) {
+        if (banked_borrow_first_ == first_slot && banked_borrow_bytes_ >= need_bytes) {
+            out_bytes = banked_borrow_bytes_;
+            return banked_borrow_ptr_;
+        }
+        if (!return_banked_region(err)) return nullptr;
+    }
+    if (first_slot < 0 || first_slot >= live_slots_) {
+        err = "ExpertCache::borrow_banked_region: invalid first_slot";
+        return nullptr;
+    }
+    const int64_t k0 = (int64_t) slot_slab_[(size_t) first_slot];
+    if (k0 < 1 || k0 >= live_slabs_ || slot_in_slab_[(size_t) first_slot] != 0) {
+        err = "ExpertCache::borrow_banked_region: first_slot is not a non-zero slab boundary";
+        return nullptr;
+    }
+    uint64_t freed_bytes = 0;
+    for (int64_t k = k0; k < live_slabs_; ++k) freed_bytes += (uint64_t) slab_bytes_[(size_t) k];
+    const uint64_t alloc_bytes = (std::min<uint64_t>(std::max<uint64_t>(need_bytes, 256u), freed_bytes) + 255ull) & ~255ull;
+    if (alloc_bytes < need_bytes) {
+        err = "ExpertCache::borrow_banked_region: tail slabs smaller than requested bytes";
+        return nullptr;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = std::string("ExpertCache::borrow_banked_region: sync failed: ") + cudaGetErrorString(cudaGetLastError());
+        return nullptr;
+    }
+    for (int64_t k = live_slabs_ - 1; k >= k0; --k) {
+        if (slabs_[(size_t) k] != nullptr) {
+            (void) cudaFree(slabs_[(size_t) k]);
+            slabs_[(size_t) k] = nullptr;
+        }
+    }
+    uint8_t* ptr = nullptr;
+    if (cudaMalloc((void**) &ptr, (size_t) alloc_bytes) != cudaSuccess || ptr == nullptr) {
+        const std::string merr = cudaGetErrorString(cudaGetLastError());
+        for (int64_t k = k0; k < live_slabs_; ++k) {
+            if (cudaMalloc((void**) &slabs_[(size_t) k], (size_t) slab_bytes_[(size_t) k]) == cudaSuccess) {
+                refresh_banked_dev_offsets(k);
+            } else {
+                (void) cudaGetLastError();
+                slabs_[(size_t) k] = nullptr;
+            }
+        }
+        ++layout_epoch_;
+        err = "ExpertCache::borrow_banked_region: cudaMalloc failed (" + std::to_string(alloc_bytes >> 20) +
+              " MiB after freeing " + std::to_string(freed_bytes >> 20) + " MiB of slabs): " + merr;
+        return nullptr;
+    }
+    banked_borrow_ptr_ = ptr;
+    banked_borrow_bytes_ = alloc_bytes;
+    banked_borrow_first_ = first_slot;
+    banked_borrow_k0_ = k0;
+    banked_borrow_prev_live_ = live_slabs_;
+    out_bytes = alloc_bytes;
+    return banked_borrow_ptr_;
+}
+
+bool ExpertCache::return_banked_region(std::string& err) {
+    if (banked_borrow_ptr_ == nullptr) return true;
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = std::string("ExpertCache::return_banked_region: sync failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    (void) cudaFree(banked_borrow_ptr_);
+    banked_borrow_ptr_ = nullptr;
+    banked_borrow_bytes_ = 0;
+    banked_borrow_first_ = -1;
+    const int64_t k0 = banked_borrow_k0_;
+    const int64_t prev_live = banked_borrow_prev_live_;
+    banked_borrow_k0_ = -1;
+    banked_borrow_prev_live_ = 0;
+    bool ok = true;
+    for (int64_t k = k0; k >= 0 && k < prev_live && k < (int64_t) slabs_.size(); ++k) {
+        if (slabs_[(size_t) k] != nullptr) continue;
+        if (cudaMalloc((void**) &slabs_[(size_t) k], (size_t) slab_bytes_[(size_t) k]) != cudaSuccess) {
+            err = std::string("ExpertCache::return_banked_region: slab re-allocation failed: ") +
+                  cudaGetErrorString(cudaGetLastError());
+            slabs_[(size_t) k] = nullptr;
+            live_slabs_ = k;
+            live_slots_ = k > 0 ? slab_end_slot_[(size_t) (k - 1)] : 0;
+            ok = false;
+            break;
+        }
+        refresh_banked_dev_offsets(k);
+    }
+    ++layout_epoch_;
+    return ok;
+}
 #endif
 
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
@@ -758,6 +882,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         return true;
     }
     if (arena_mode_ == ArenaMode::BankedSlabs) {
+        if (banked_borrow_ptr_ != nullptr && !return_banked_region(err)) return false;
         int64_t keep = 0, at = 0;
         while (keep < (int64_t) slabs_.size() && (keep == 0 || at < keep_bytes)) at += slab_bytes_[(size_t) keep++];
         if (keep >= live_slabs_) return true;
