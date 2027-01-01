@@ -1564,7 +1564,8 @@ that the OS places.
 pins the workers to exactly these logical processors, in this order. Use it to leave cores for other programs, use one chiplet
 or test a layout. On a dual-CCD Ryzen CPU with 3D V-Cache on one chiplet (for example a Ryzen 9 9950X3D), try `--pool-cores 2-14:2`
 to keep the workers on the cached chiplet (#9432). The list is numbers, ranges and `first-last:step` (`0,2,4,6`, `2-14:2`), as Task Manager and `lscpu` show them.
-The worker count is the length of the list; `--pool-workers N` takes the first N entries. Nothing is refused. The engine warns
+The worker count defaults to the usable entries in the list. If `--pool-workers N` is set, workers use the entries in order
+and any extra workers run unpinned. If no entries are usable, the pool falls back to default placement. The engine warns
 when two entries are the hardware threads of one core, when an entry is the host thread's processor, and when one is not a
 processor the process may use (it is left out). The option moves threads only and never changes a result. The Qwen3.6 engine
 (`strata-q36`) keeps its own `--pool-workers` and default placement.
@@ -1572,8 +1573,9 @@ processor the process may use (it is left out). The option moves threads only an
 If you start two engines separately, compare their CPU worker lists in the startup logs. Even on different GPUs, the
 engines can pin workers to the same cores. Give each engine its own `--pool-cores` list. On Linux, compare CPU, CORE
 and SOCKET in `lscpu -e=CPU,CORE,SOCKET` because different logical processors can share a physical core.
-The worker lists do not move the host threads. To separate those too, try `--host-core last` on the second engine
-and leave both host cores out of the worker lists.
+To separate the host threads as well, try `--host-core last` on the second engine and confirm in the startup logs
+that the host threads use different cores. Hybrid CPUs keep their usual host placement with `last`. Leave both host
+cores, including their SMT siblings, out of the worker lists.
 
 `STRATA_POOL_SPIN_US=N` sets how long an idle CPU worker spins before going to sleep (microseconds; default `20000`, i.e. 20 ms,
 preserving wake-up latency between decode rounds). Set `STRATA_POOL_SPIN_US=200` to keep unused cores cooler between rounds, or
