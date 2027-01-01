@@ -10,10 +10,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <thread>
 
 #include "hy4_io.h"
+#include "hy4_plan_math.h"
 #include "strata/artifact/strata_layout.hpp"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ssd_stream_scheduler.hpp"
@@ -1952,7 +1954,36 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
         std::fclose(fp);
         return kb * 1024ull;
     };
+    // Free RAM the rest of the arena can use: MemAvailable, or less under a cgroup limit that is visible from here. 0 = unknown.
+    auto host_room_bytes = []() -> uint64_t {
+        FILE* fp = std::fopen("/proc/meminfo", "r");
+        if (!fp) return 0;
+        char ln[128];
+        unsigned long long kb = 0;
+        while (std::fgets(ln, sizeof ln, fp)) {
+            if (std::sscanf(ln, "MemAvailable: %llu kB", &kb) == 1) break;
+        }
+        std::fclose(fp);
+        return std::min<uint64_t>(kb * 1024ull, strata::platform::cgroup_mem::probe_cgroup_room(0).available_bytes);
+    };
+    // True when every memory limit of this process can be read: cgroup v2, and /sys/fs/cgroup is the root of the host (only there
+    // memory.max does not exist; in a container it is the container's own group). A memory.high counts as a limit that is not
+    // in host_room_bytes.
+    auto memory_limits_visible = []() -> bool {
+        namespace cg = strata::platform::cgroup_mem;
+        const std::string root = "/sys/fs/cgroup";
+        std::ifstream self("/proc/self/cgroup");
+        std::string line;
+        if (!std::getline(self, line) || line.rfind("0::/", 0) != 0 || line.size() <= 4) return false;
+        if (!std::ifstream(root + "/cgroup.controllers") || std::ifstream(root + "/memory.max")) return false;
+        for (const std::string& rel : cg::detail::ancestor_chain(line.substr(3))) {
+            uint64_t high = 0;
+            if (cg::detail::read_u64_file(root + rel + "/memory.high", high) && high != cg::kUnlimited) return false;
+        }
+        return true;
+    };
     const uint64_t swap0 = read_self_vmswap_bytes();
+    const bool limits_visible = memory_limits_visible();
     const bool swap_guard = (!std::getenv("HY4_RAM_BUDGET_GB") && !std::getenv("STRATA_HY4_RAM_GB"));
 #endif
     std::vector<uint8_t> loaded(load_list.size(), 0);
@@ -1977,7 +2008,9 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
                 // Detect hidden container/systemd-nspawn host cgroup caps the instant Linux begins swapping our arena!
                 if (swap_guard && ti == 0 && (k & 127u) == 127u) {
                     const uint64_t sw = read_self_vmswap_bytes();
-                    if (sw > swap0 + (128ull << 20)) {
+                    const uint64_t grown = sw > swap0 ? sw - swap0 : 0;
+                    const uint64_t left = arena_size - std::min<uint64_t>(arena_size, slot[load_list[k]]);
+                    if (hy4_swap_guard_caps(grown, left, host_room_bytes(), limits_visible)) {
                         swap_capped.store(true, std::memory_order_relaxed);
                         return;
                     }
@@ -2033,7 +2066,7 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
         }
         if (used_end < arena_size) madvise(arena + used_end, arena_size - used_end, MADV_DONTNEED);
         const size_t spilled = load_list.size() - kept;
-        std::fprintf(stderr, "[cpuexp] container/OS swap pressure detected (VmSwap > 128 MiB): capped RAM residency at %zu/%zu experts (%.2f GB, trimmed %zu for headroom; %zu -> tier-3 NVMe)\n",
+        std::fprintf(stderr, "[cpuexp] container/OS swap pressure detected (VmSwap): capped RAM residency at %zu/%zu experts (%.2f GB, trimmed %zu for headroom; %zu -> tier-3 NVMe)\n",
                      kept, load_list.size(), used_end / 1e9, trimmed, spilled);
         n_resident = kept;
         arena_size = used_end;
