@@ -99,7 +99,9 @@ tipBox.addEventListener("click", (e) => {
   expandedTaskKey = expandedTaskKey === k ? null : k;
   if (lastMetrics) render(lastMetrics);
 });
+const imeKey = StrataIme.watch(document);
 tipBox.addEventListener("keydown", (e) => {
+  if (imeKey(e)) return;
   if (e.key !== "Enter" && e.key !== " ") return;
   const row = e.target.closest && e.target.closest("[data-expand-key]");
   if (!row) return;
@@ -139,6 +141,7 @@ document.addEventListener("click", (e) => {
   if (tipPinned) hideTip();
 });
 document.addEventListener("keydown", (e) => {
+  if (imeKey(e)) return;
   if (e.key === "Escape" && tipOn) { hideTip(); return; }
   if (e.key !== "Enter" && e.key !== " ") return;
   const trigger = e.target && e.target.closest && e.target.closest("#pill[data-caller-card], #state-badges[data-caller-card]");

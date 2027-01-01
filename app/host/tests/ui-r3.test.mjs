@@ -104,7 +104,7 @@ test('13: Load model has no pop-up: the size and the warnings are in the page, a
   const load = models.slice(models.indexOf('async function load()'), models.indexOf('/* Unload / Use in chat'));
   assert.match(load, /api\.post<DownloadPlan>\('\/api\/native\/plan', \{ \.\.\.prepareValues, reviewDownload: true \}\)/);
   assert.match(load, /if \(planned\.plan\.disk_short\) \{\s*setPlan\(planned\);\s*return;\s*\}/, 'safety: not enough disk, nothing starts');
-  assert.match(load, /kind: 'install', args: \{ \.\.\.prepareValues, \.\.\.preflight,\s*reviewDownload: true, reviewKey: planned\.review\?\.key, loadAfter: reviewed\.loadAfter \}/, 'installation carries the preflight approvals and the reviewed plan key');
+  assert.match(load, /(?:kind: 'install', args: \{ \.\.\.prepareValues, \.\.\.preflight,\s*reviewDownload: true, reviewKey: planned\.review\?\.key, loadAfter: reviewed\.loadAfter \}|const installArgs = \{ \.\.\.prepareValues, \.\.\.preflight,\s*reviewDownload: true, reviewKey: planned\.review\?\.key, loadAfter: reviewed\.loadAfter \};[\s\S]*kind: 'install', args: installArgs)/, 'installation carries the preflight approvals and the reviewed plan key');
   assert.match(models, /\{tr\(plan\?\.plan\?\.disk_short \? <ModelActionError message=\{plan\.plan\.disk_short\} action=\{tr\('Storage settings'\)\} onRetry=\{storage\}\/> : null\)\}/, 'the disk message is in the page');
   // 0.2.33 (QA 0232): a Qwen4 build's drafterGb is the DFlash2 drafter's, so its hint shows only when DFlash2 is the choice (it read "Choosing MTP downloads its drafter: about 0.79 GB")
   assert.match(models, /\{tr\(\(!isQ4Selected \|\| \(q4Dflash2Ready && lingMtp === 'dflash2'\)\) && active && drafterGb \?/);

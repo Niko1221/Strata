@@ -880,7 +880,9 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   } catch { throw new Error('That folder does not exist. Check the path, or that the drive is connected.'); }
   const knownDirs = knownFolders().map(f => f.path);
   const isKnown = knownDirs.some(k => (process.platform === 'win32' ? k.toLowerCase() === folder.toLowerCase() : k === folder));
-  if (!isKnown && folder !== currentModelsFolder() && !/^strata/i.test(basename(folder))) folder = join(folder, 'Strata');
+  const curDir = currentModelsFolder();
+  const isCur = curDir ? (process.platform === 'win32' ? curDir.toLowerCase() === folder.toLowerCase() : curDir === folder) : false;
+  if (!isKnown && !isCur && !/^strata/i.test(basename(folder)) && !existsSync(join(folder, 'models'))) folder = join(folder, 'Strata');
   const existing = existsSync(folder) ? folder : dirname(folder);
   try {
    if (!statSync(existing).isDirectory()) throw new Error();

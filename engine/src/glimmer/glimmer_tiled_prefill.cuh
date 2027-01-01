@@ -339,14 +339,21 @@ template <int KIND, typename ChunkT>
 __global__ void __launch_bounds__(128) k_dequant_tiled_mxfp8(
     const ChunkT* __restrict__ weights,
     uint8_t* __restrict__ out_fp8, uint8_t* __restrict__ out_sf,
-    int row0, int tile_n, int K, int kb32_pad) {
+    int row0, int tile_n, int rows_pad, int K, int kb32_pad) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     const int chunks = K >> 8;
     const int warp_id = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row_local = warp_id / chunks;
     const int ch = warp_id % chunks;
-    if (row_local >= tile_n) return;
+    if (row_local >= rows_pad) return;
+    if (row_local >= tile_n) {
+        if ((lane & 3) == 0) {
+            const int kb = ch * 8 + (lane >> 2);
+            out_sf[mxfp8::detail::sf_swizzle_off(row_local, kb, kb32_pad)] = 0x7Fu;
+        }
+        return;
+    }
     const int abs_row = row0 + row_local;
     const int tile_idx = abs_row >> 4;
     const int r_in_tile = abs_row & 15;
@@ -378,7 +385,7 @@ __global__ void __launch_bounds__(128) k_dequant_tiled_mxfp8(
         out_sf[mxfp8::detail::sf_swizzle_off(row_local, kb, kb32_pad)] = ue8m0;
     }
 #else
-    (void)weights; (void)out_fp8; (void)out_sf; (void)row0; (void)tile_n; (void)K; (void)kb32_pad;
+    (void)weights; (void)out_fp8; (void)out_sf; (void)row0; (void)tile_n; (void)rows_pad; (void)K; (void)kb32_pad;
 #endif
 }
 
@@ -387,14 +394,21 @@ template <int KIND, typename ChunkT>
 __global__ void __launch_bounds__(128) k_dequant_tiled_nvfp4_lt(
     const ChunkT* __restrict__ weights,
     uint8_t* __restrict__ out_fp4, uint8_t* __restrict__ out_sf,
-    int row0, int tile_n, int K, int kb16_pad) {
+    int row0, int tile_n, int rows_pad, int K, int kb16_pad) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
     const int chunks = K >> 8;
     const int warp_id = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row_local = warp_id / chunks;
     const int ch = warp_id % chunks;
-    if (row_local >= tile_n) return;
+    if (row_local >= rows_pad) return;
+    if (row_local >= tile_n) {
+        if ((lane & 1) == 0) {
+            const int kb16 = ch * 16 + (lane >> 1);
+            out_sf[nvfp4lt::detail::sf_swizzle_off(row_local, kb16, kb16_pad)] = 0x00u;
+        }
+        return;
+    }
     const int abs_row = row0 + row_local;
     const int tile_idx = abs_row >> 4;
     const int r_in_tile = abs_row & 15;
@@ -423,7 +437,7 @@ __global__ void __launch_bounds__(128) k_dequant_tiled_nvfp4_lt(
         out_sf[nvfp4lt::detail::sf_swizzle_off(row_local, kb16, kb16_pad)] = ue4m3;
     }
 #else
-    (void)weights; (void)out_fp4; (void)out_sf; (void)row0; (void)tile_n; (void)K; (void)kb16_pad;
+    (void)weights; (void)out_fp4; (void)out_sf; (void)row0; (void)tile_n; (void)rows_pad; (void)K; (void)kb16_pad;
 #endif
 }
 
@@ -494,11 +508,12 @@ inline bool launch_dequant_any_tiled_mxfp8(
     int kind, const void* W, int row0, int tile_n, int K,
     uint8_t* out_fp8, uint8_t* out_sf, int kb32_pad, cudaStream_t s) {
     if (!W || !out_fp8 || !out_sf || tile_n <= 0 || K <= 0 || (K & 255) != 0 || (row0 & 15) != 0) return false;
-    const unsigned blocks = static_cast<unsigned>((static_cast<size_t>(tile_n) * (K >> 8) + 3u) / 4u);
+    const int rows_pad = (tile_n + 127) & ~127;
+    const unsigned blocks = static_cast<unsigned>((static_cast<size_t>(rows_pad) * (K >> 8) + 3u) / 4u);
     return detail::dispatch_any_tiled_kind(kind, [&](auto kind_c, auto* ptr_tag) -> bool {
         using ChunkT = std::remove_const_t<std::remove_pointer_t<decltype(ptr_tag)>>;
         detail::k_dequant_tiled_mxfp8<kind_c.value, ChunkT><<<blocks, 128, 0, s>>>(
-            static_cast<const ChunkT*>(W), out_fp8, out_sf, row0, tile_n, K, kb32_pad);
+            static_cast<const ChunkT*>(W), out_fp8, out_sf, row0, tile_n, rows_pad, K, kb32_pad);
         return cudaGetLastError() == cudaSuccess;
     });
 }
@@ -507,11 +522,12 @@ inline bool launch_dequant_any_tiled_nvfp4_lt(
     int kind, const void* W, int row0, int tile_n, int K,
     uint8_t* out_fp4, uint8_t* out_sf, int kb16_pad, cudaStream_t s) {
     if (!W || !out_fp4 || !out_sf || tile_n <= 0 || K <= 0 || (K & 255) != 0 || (row0 & 15) != 0) return false;
-    const unsigned blocks = static_cast<unsigned>((static_cast<size_t>(tile_n) * (K >> 8) + 3u) / 4u);
+    const int rows_pad = (tile_n + 127) & ~127;
+    const unsigned blocks = static_cast<unsigned>((static_cast<size_t>(rows_pad) * (K >> 8) + 3u) / 4u);
     return detail::dispatch_any_tiled_kind(kind, [&](auto kind_c, auto* ptr_tag) -> bool {
         using ChunkT = std::remove_const_t<std::remove_pointer_t<decltype(ptr_tag)>>;
         detail::k_dequant_tiled_nvfp4_lt<kind_c.value, ChunkT><<<blocks, 128, 0, s>>>(
-            static_cast<const ChunkT*>(W), out_fp4, out_sf, row0, tile_n, K, kb16_pad);
+            static_cast<const ChunkT*>(W), out_fp4, out_sf, row0, tile_n, rows_pad, K, kb16_pad);
         return cudaGetLastError() == cudaSuccess;
     });
 }

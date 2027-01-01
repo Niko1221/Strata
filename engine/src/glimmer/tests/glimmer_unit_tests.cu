@@ -1317,6 +1317,9 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         dopt.max_context = 2560;
         dopt.kv_mode = KvMode::Fp16;
         dopt.prefill_chunk = 256; // exercise multi-chunk skipped-tap draft KV floor deterministically
+        // Keep T=24 checkpoint and T=256 fresh chunks on exact FP32-accum BF16 prefill so bit-exact
+        // KV/SWA rollback verification is not confounded by 4-bit NVFP4 variance across chunk sizes.
+        dopt.prefill_fp8 = 0;
         GlimmerEngine eng(dopt);
         CHECK_TRUE(eng.draft_config().enabled, "Draft engine must be enabled");
         CHECK_EQ(eng.draft_config().selector_rank, 65, "Draft selector_rank must be 65");
@@ -7541,8 +7544,8 @@ static void test_phase_c_tiled_ext_and_prefill(const cudaDeviceProp& prop) {
         CHECK_TRUE(max_e <= tol, tag + " max_err=" + std::to_string(max_e) + " tol=" + std::to_string(tol));
     };
 
-    // Part 1: All 5 new zero-VRAM tiled formats (Q5_K, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS) + Q6_K fused FFN/QKVG
-    const int kExtQtypes[] = {13, 21, 18, 22, 17, 14};
+    // Part 1: All 5 new zero-VRAM tiled formats (Q5_K, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS) + Q6_K + Q4_K fused FFN/QKVG/NVFP4
+    const int kExtQtypes[] = {12, 13, 21, 18, 22, 17, 14};
     for (int qt : kExtQtypes) {
         const int kind = tiled_ext::any_tiled_kind_for_qtype(qt);
         CHECK_TRUE(tiled_ext::is_any_inplace_tiled(kind), "any_tiled_kind_for_qtype invalid qt=" + std::to_string(qt));
@@ -7557,7 +7560,7 @@ static void test_phase_c_tiled_ext_and_prefill(const cudaDeviceProp& prop) {
                 const __half hh = __float2half(rng.uniform(0.002f, 0.015f));
                 uint16_t u16 = 0; std::memcpy(&u16, &hh, 2);
                 std::memcpy(buf.data() + off + d_off, &u16, 2);
-                if (qt == 13) {
+                if (qt == 12 || qt == 13) {
                     const __half hm = __float2half(rng.uniform(0.001f, 0.008f));
                     uint16_t m16 = 0; std::memcpy(&m16, &hm, 2);
                     std::memcpy(buf.data() + off + 2u, &m16, 2);
@@ -7640,8 +7643,8 @@ static void test_phase_c_tiled_ext_and_prefill(const cudaDeviceProp& prop) {
             }
         }
 
-        // 1c. Fused Multi QKVG TC (T=4, 16)
-        for (int T : {4, 16}) {
+        // 1c. Fused Multi QKVG TC (T=4, 16, 24)
+        for (int T : {4, 16, 24}) {
             d_y0.poison_nan(); d_y1.poison_nan(); d_y2.poison_nan();
             CHECK_TRUE(tiled_ext::launch_any_tiled_multi_tc(
                            kind, d_t0.ptr, d_y0.ptr, N, d_t1.ptr, d_y1.ptr, N,
@@ -7655,8 +7658,8 @@ static void test_phase_c_tiled_ext_and_prefill(const cudaDeviceProp& prop) {
             check_max_err(cpu_gemm_q8(w2_f, T), g2, 0.05, "ext_multi_2_qt" + std::to_string(qt));
         }
 
-        // 1d. Fused FFN Gate+Up -> SwiGLU -> Q8_1 (T=4, 16, plus Q6_K T=1,3 GEMV!)
-        for (int T : {4, 16}) {
+        // 1d. Fused FFN Gate+Up -> SwiGLU -> Q8_1 (T=4, 16, 24, plus Q6_K T=1,3 GEMV!)
+        for (int T : {4, 16, 24}) {
             CHECK_TRUE(tiled_ext::launch_any_tiled_ffn_gu_tc(kind, d_t0.ptr, d_t1.ptr, d_q8.ptr, d_ffn_q8.ptr, K, N, T, nullptr),
                        "launch_any_tiled_ffn_gu_tc failed qt=" + std::to_string(qt));
             GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
@@ -7742,6 +7745,21 @@ static void test_phase_c_tiled_ext_and_prefill(const cudaDeviceProp& prop) {
                 }
                 CHECK_TRUE(dot / (std::sqrt(na * nb) + 1e-12) >= 0.980,
                            "run_tiled_nvfp4_gemm cos too low qt=" + std::to_string(qt));
+                if (qt == 12) {
+                    d_y1.poison_nan();
+                    CHECK_TRUE(nvfp4lt::run_tiled_gemm(
+                                   nv_cache, lt, d_lt_ws.ptr, d_lt_ws.count, qt, d_r0.ptr, 1.0f,
+                                   d_a_fp8.ptr, d_a_sf.ptr, d_y1.ptr, T, N, K,
+                                   d_pool.ptr, 16u << 20, nullptr, nullptr, d_pool.count),
+                               "nvfp4lt::run_tiled_gemm ref failed qt=12");
+                    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                    auto got_nv_ref = d_y1.download(); got_nv_ref.resize(ref.size());
+                    double nv_diff = 0.0;
+                    for (size_t i = 0; i < ref.size(); ++i) {
+                        nv_diff = std::max(nv_diff, std::fabs(static_cast<double>(got_nv[i]) - static_cast<double>(got_nv_ref[i])));
+                    }
+                    CHECK_TRUE(nv_diff == 0.0, "Q4_K tiled_nvfp4 vs untiled_nvfp4 must be bit-exact!");
+                }
             }
             mx_cache.clear();
             nv_cache.clear();
