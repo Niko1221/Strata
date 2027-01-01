@@ -471,7 +471,12 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
             // #11712: enable sampled speculative drafting on RDNA3 >= 11 GiB (RX 7700/7800/7900 XT/XTX & W7800; +18% to +32% T>0 decode).
             if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-            if (!a.integrated && gib <= 16.5 && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
+            // #12882: Windows WDDM on discrete <=16 GB RDNA3 (e.g. RX 7800 XT 16 GB) with sampled DMTP-5,
+            // dynamic HIP KV, and GPU vision overflows DXGI budget at 0.85 GiB and trips async launch failures (719).
+            if (!a.integrated && gib <= 16.5) {
+                const double win_r3_res = (gib >= 14.5) ? 1.75 : (gib >= 11.0 ? 1.25 : 0.85);
+                if (k.reserve_gib < win_r3_res) k.reserve_gib = win_r3_res;
+            }
 #endif
             break;
         case ArchClass::RDNA2:

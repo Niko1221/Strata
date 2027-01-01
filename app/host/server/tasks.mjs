@@ -10,6 +10,30 @@ const frequencies = ['hourly', 'daily', 'weekdays', 'weekly'];
 export const TASK_MODES = ['plan', 'manual', 'bypass'];
 /** The time one run has in all. strata-hold.mjs offers a task no longer wait than fits into it. */
 export const TASK_LIMIT_MS = 15 * 60_000;
+/** Practical ceiling for a single scheduled run override (7 days). */
+export const MAX_TASK_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
+/** Allowed Settings defaults for scheduled task run limit (0 = no limit). */
+export const TASK_DEFAULT_LIMIT_CHOICES_MS = [15 * 60_000, 30 * 60_000, 60 * 60_000, 2 * 60 * 60_000, 4 * 60 * 60_000, 8 * 60 * 60_000, 0];
+/**
+ * Normalize a per-task run limit override:
+ * - null / undefined / '' -> null (inherit Settings default)
+ * - 0 / '0' -> 0 (no time limit)
+ * - positive number -> clamped integer milliseconds up to MAX_TASK_TIMEOUT_MS
+ */
+export function normalizeTaskTimeout(input) {
+  if (input === null || input === undefined || input === '') return null;
+  const n = Number(input);
+  if (!Number.isFinite(n) || n < 0) throw new Error('Choose a valid run limit.');
+  if (n === 0) return 0;
+  return Math.min(Math.round(n), MAX_TASK_TIMEOUT_MS);
+}
+export function normalizeDefaultTaskTimeout(input) {
+  if (input === null || input === undefined || input === '') return TASK_LIMIT_MS;
+  const n = Number(input);
+  if (n === 0) return 0;
+  if (Number.isFinite(n) && n > 0) return Math.min(Math.round(n), MAX_TASK_TIMEOUT_MS);
+  return TASK_LIMIT_MS;
+}
 export function validateTask(input) {
   const title = typeof input.title === 'string' ? input.title.trim() : '';
   const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
@@ -24,7 +48,11 @@ export function validateTask(input) {
   new Intl.DateTimeFormat('en', { timeZone }).format();
   const mode = input.mode ?? 'plan';
   if (!TASK_MODES.includes(mode)) throw new Error('Choose what this task may do.');
-  return { title, prompt, frequency: input.frequency, at: input.at, weekday, timeZone, mode, enabled: input.enabled === true };
+  const timeoutMs = normalizeTaskTimeout(input.timeoutMs);
+  return {
+    title, prompt, frequency: input.frequency, at: input.at, weekday, timeZone, mode, enabled: input.enabled === true,
+    ...(timeoutMs !== null ? { timeoutMs } : {}),
+  };
 }
 export function nextRun(task, after = Date.now()) {
   const format = new Intl.DateTimeFormat('en-GB', { timeZone: task.timeZone, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -76,7 +104,14 @@ function recordEvidence(task, result) {
 /** What the pages are told when a run has ended. */
 const notice = ({ id, title, status, attention, error, stoppedCommands }) => ({ id, title, status, attention, error, stoppedCommands });
 
-export function createTaskService({ read, write, run, notify = () => {}, now = Date.now, timeoutMs = TASK_LIMIT_MS }) {
+export function createTaskService({ read, write, run, notify = () => {}, now = Date.now, timeoutMs = TASK_LIMIT_MS, defaultTimeoutMs }) {
+  function effectiveRunLimit(task) {
+    if (task.timeoutMs === 0) return 0;
+    if (typeof task.timeoutMs === 'number' && Number.isFinite(task.timeoutMs) && task.timeoutMs > 0) return task.timeoutMs;
+    const base = typeof defaultTimeoutMs === 'function' ? defaultTimeoutMs() : timeoutMs;
+    if (base === 0) return 0;
+    return typeof base === 'number' && Number.isFinite(base) && base > 0 ? base : TASK_LIMIT_MS;
+  }
   let records = read().map(t => ({
     ...t,
     // A restart gives us no finish time. A legacy running record may still
@@ -100,13 +135,16 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
       if (typeof requestId !== 'string' || !/^[0-9a-f]{32}$/.test(requestId)) throw new Error('Invalid task request ID.');
       const saved = records.find(t => t.createRequestId === requestId);
       if (saved) {
-        if (saved.archived !== (input.archived ?? false) || Object.keys(fields).some(key => saved[key] !== fields[key])) {
+        if (saved.archived !== (input.archived ?? false) ||
+            (saved.timeoutMs ?? null) !== (fields.timeoutMs ?? null) ||
+            Object.keys(fields).some(key => saved[key] !== fields[key])) {
           throw Object.assign(new Error('This task changed. Check the latest details and try again.'), { code: 'task-changed' });
         }
         return saved;
       }
     }
     const task = { ...old, ...fields, id: old?.id ?? randomUUID(), createdAt: old?.createdAt ?? new Date(now()).toISOString(), status: old?.status ?? 'idle', archived: input.archived ?? old?.archived ?? false };
+    if (fields.timeoutMs === undefined) delete task.timeoutMs;
     if (requestId) task.createRequestId = requestId;
     // A user may still be reviewing an older prompt and permission in another window.
     task.version = (old?.version ?? 0) + 1;
@@ -129,7 +167,8 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
     const controller = new AbortController();
     controllers.set(id, controller);
     save();
-    const endTimeout = awakeTimeout(() => controller.abort('timeout'), timeoutMs);
+    const runLimit = effectiveRunLimit(t);
+    const endTimeout = runLimit > 0 ? awakeTimeout(() => controller.abort('timeout'), runLimit) : () => {};
     try {
       const result = await run(t, controller.signal);
       recordEvidence(t, result);

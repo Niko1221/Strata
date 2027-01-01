@@ -1539,6 +1539,7 @@ __global__ void __launch_bounds__(128) k2_qrkv_kvstore_relpos_fused(
             const int slot = slot_ids[m];
             const int p = (swa_ring > 0) ? (pos[m] % swa_ring) : pos[m];
             const int phys = page_table[slot * max_pages_per_slot + (p >> 6)];
+            if (phys < 0) return;
             const size_t dst = (static_cast<size_t>(phys) * 64 + (p & 63)) * (n_kv * head_dim) + h * head_dim + tid;
             k_pool[dst] = static_cast<half_t>(v * s_fac);
         }
@@ -1559,6 +1560,7 @@ __global__ void __launch_bounds__(128) k2_qrkv_kvstore_relpos_fused(
             const int slot = slot_ids[m];
             const int p = (swa_ring > 0) ? (pos[m] % swa_ring) : pos[m];
             const int phys = page_table[slot * max_pages_per_slot + (p >> 6)];
+            if (phys < 0) return;
             const size_t dst = (static_cast<size_t>(phys) * 64 + (p & 63)) * (n_kv * head_dim) + h * head_dim + tid;
             v_pool[dst] = static_cast<half_t>(v * s_fac);
         }
@@ -1597,6 +1599,7 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store(
     const int lpage = p >> 6;
     const int poff = p & 63;
     const int phys = page_table[slot * max_pages_per_slot + lpage];
+    if (phys < 0) return;
     const size_t tok_base = (static_cast<size_t>(phys) * 64 + poff);
     const size_t dst_base = tok_base * elems;
     const float* ks = K_in + static_cast<size_t>(m) * elems;
@@ -1760,6 +1763,7 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa(
     for (int kp = k_start; kp <= cur_pos; ++kp) {
         const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
         const int phys = pt_row[ring_p >> 6];
+        if (phys < 0) continue;
         const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
         const size_t base = tok_base * elems + kv_off;
 
@@ -1852,6 +1856,7 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_splitkv(
     for (int kp = k_start + wave; kp <= cur_pos; kp += 4) {
         const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
         const int phys = pt_row[ring_p >> 6];
+        if (phys < 0) continue;
         const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
         const size_t base = tok_base * elems + kv_off;
 
@@ -1969,6 +1974,7 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
     for (int kp = sp_beg + wave; kp < sp_end; kp += 8) {
         const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
         const int phys = pt_row[ring_p >> 6];
+        if (phys < 0) continue;
         const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
         const size_t base = tok_base * elems + kv_off;
 
@@ -2025,7 +2031,7 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
                 r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
             }
         }
-        float* dst = partials + ((static_cast<size_t>(m) * n_q_heads + qh) * KSPLITS + sp) * 130;
+        float* dst = partials + ((static_cast<size_t>(m) * n_q_heads + qh) * KSPLITS + sp) * 132;
         *reinterpret_cast<float4*>(dst + d0) = make_float4(r0, r1, r2, r3);
         if (lane == 0) { dst[128] = gmax; dst[129] = tot_s; }
     }
@@ -2044,20 +2050,20 @@ __global__ void __launch_bounds__(32) k3_flash_splitkv_reduce(
     const int m = blockIdx.y;
     if (qh >= n_q_heads || m >= M) return;
     const int d0 = lane * 4;
-    const float* base = partials + (static_cast<size_t>(m) * n_q_heads + qh) * KSPLITS * 130;
+    const float* base = partials + (static_cast<size_t>(m) * n_q_heads + qh) * KSPLITS * 132;
 
     float gmax = -1e30f;
 #pragma unroll
-    for (int s = 0; s < KSPLITS; ++s) gmax = fmaxf(gmax, base[s * 130 + 128]);
+    for (int s = 0; s < KSPLITS; ++s) gmax = fmaxf(gmax, base[s * 132 + 128]);
     float tot_s = 0.0f;
     float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
 #pragma unroll
     for (int s = 0; s < KSPLITS; ++s) {
-        const float ls = base[s * 130 + 129];
+        const float ls = base[s * 132 + 129];
         if (ls > 0.0f) {
-            const float wt = __expf(base[s * 130 + 128] - gmax);
+            const float wt = __expf(base[s * 132 + 128] - gmax);
             tot_s += wt * ls;
-            const float4 p = *reinterpret_cast<const float4*>(base + s * 130 + d0);
+            const float4 p = *reinterpret_cast<const float4*>(base + s * 132 + d0);
             r0 = fmaf(wt, p.x, r0); r1 = fmaf(wt, p.y, r1);
             r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
         }
@@ -2192,6 +2198,10 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_prefill_wmma(
             if (kp <= q_max_pos) {
                 const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
                 const int phys = pt_row[ring_p >> 6];
+                if (phys < 0) {
+                    *reinterpret_cast<uint2*>(dst) = make_uint2(0u, 0u);
+                    continue;
+                }
                 const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
                 const size_t base = tok_base * elems + kv_off + c4 * 4;
                 if constexpr (FP8_KV) {
@@ -2298,6 +2308,13 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_prefill_wmma(
             if (kp <= q_max_pos) {
                 const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
                 const int phys = pt_row[ring_p >> 6];
+                if (phys < 0) {
+                    kv.sVt[(d0 + 0) * LDV + r] = static_cast<half_t>(0.0f);
+                    kv.sVt[(d0 + 1) * LDV + r] = static_cast<half_t>(0.0f);
+                    kv.sVt[(d0 + 2) * LDV + r] = static_cast<half_t>(0.0f);
+                    kv.sVt[(d0 + 3) * LDV + r] = static_cast<half_t>(0.0f);
+                    continue;
+                }
                 const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
                 const size_t base = tok_base * elems + kv_off + d0;
                 if constexpr (FP8_KV) {

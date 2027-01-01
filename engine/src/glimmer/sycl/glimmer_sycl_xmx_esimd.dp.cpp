@@ -506,6 +506,7 @@ template <> struct QtSbBytes<21> { static constexpr uint32_t kBytes = 110; };
 template <> struct QtSbBytes<22> { static constexpr uint32_t kBytes = 82;  };
 template <> struct QtSbBytes<23> { static constexpr uint32_t kBytes = 136; };
 template <> struct QtSbBytes<29> { static constexpr uint32_t kBytes = 56;  };
+template <> struct QtSbBytes<40> { static constexpr uint32_t kBytes = 144; }; // NVFP4 (4x 36B = 144B/256)
 template <> struct QtSbBytes<42> { static constexpr uint32_t kBytes = 72;  };
 // Lossless Fast-IQ SOA-16 synthetic formats (0 quality loss, 0 SLM grid):
 template <> struct QtSbBytes<50> { static constexpr uint32_t kBytes = 102; }; // FAST_IQ2_XXS
@@ -532,6 +533,7 @@ inline uint32_t soa16_sb_bytes(int qtype) noexcept {
         case 22: return 82u;
         case 23: return 136u;
         case 29: return 56u;
+        case 40: return 144u;
         case 42: return 72u;
         case 50: return 102u;
         case 51: return 106u;
@@ -956,6 +958,45 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<uint32_t, L> iq4_lut_bfn(es::simd<uint
     return es::bfn<sel>(c[0], c[1], mask[3]);
 }
 
+// Xe2 BFN 16-entry LUT for NVFP4 (exact 2x-scaled E2M1 table, zero byte-carry!).
+template <int L>
+SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<uint32_t, L> nvfp4_lut_bfn(es::simd<uint32_t, L> q) {
+    constexpr uint32_t table[16] = {
+        0x00000000u, 0x01010101u, 0x02020202u, 0x03030303u,
+        0x04040404u, 0x06060606u, 0x08080808u, 0x0C0C0C0Cu,
+        0x00000000u, 0xFFFFFFFFu, 0xFEFEFEFEu, 0xFDFDFDFDu,
+        0xFCFCFCFCu, 0xFAFAFAFAu, 0xF8F8F8F8u, 0xF4F4F4F4u};
+    constexpr auto sel = (es::bfn_t::x & ~es::bfn_t::z) | (es::bfn_t::y & es::bfn_t::z);
+    es::simd<uint32_t, L> mask[4], a[8], b[4], c[2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        es::simd<uint32_t, L> bit = (q >> i) & 0x01010101u;
+        mask[i] = (bit << 8) - bit;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        a[i] = es::bfn<sel>(es::simd<uint32_t, L>(table[2 * i]), es::simd<uint32_t, L>(table[2 * i + 1]), mask[0]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        b[i] = es::bfn<sel>(a[2 * i], a[2 * i + 1], mask[1]);
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+        c[i] = es::bfn<sel>(b[2 * i], b[2 * i + 1], mask[2]);
+    return es::bfn<sel>(c[0], c[1], mask[3]);
+}
+
+// Branchless SIMD-16 exact conversion of 0.5 * UE4M3(x) matching ue4m3_to_f32_half().
+SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<float, 16> ue4m3_to_f32_half_16(es::simd<uint32_t, 16> x) {
+    es::simd<uint32_t, 16> exp = (x >> 3) & 0x0Fu;
+    es::simd<uint32_t, 16> man = x & 0x07u;
+    es::simd<uint32_t, 16> norm_bits = ((exp + 119u) << 23) | (man << 20);
+    es::simd<float, 16> res = norm_bits.template bit_cast_view<float>();
+    es::simd<float, 16> sub = es::simd<float, 16>(man) * (1.0f / 1024.0f);
+    res.merge(sub, exp == 0u);
+    res.merge(0.0f, x == 0x7Fu);
+    return res;
+}
+
 template <int QT>
 constexpr uint32_t qt_grid_bytes() {
     if constexpr (QT == 16) return 256u * 8u;       // 2048 B
@@ -1188,6 +1229,30 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void process_sb_soa16(
                     }
                 }
                 dpas_accum_soa16<NT, false, false>(bw, dw, zf, zf, zf, X_raw, X_tiles, X_split, t_tile, nb32, sb * 8 + b * 2 + h, acc);
+            }
+        }
+    } else if constexpr (QT == 40) {
+        // NVFP4: 4 blocks x 9 u32 words = 36 u32 words x 16 rows (+0.0 MiB in-place SOA-16!)
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(tile_u8);
+        for (int b = 0; b < 4; ++b) {
+            const int bw0 = b * 9;
+            es::simd<uint32_t, 16> sc_w = es::block_load<uint32_t, 16>(w32 + bw0 * 16);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                es::simd<uint32_t, 64> q4 = es::block_load<uint32_t, 64>(w32 + (bw0 + 1 + h * 4) * 16);
+                es::simd<uint32_t, 32> q01 = q4.template select<32, 1>(0);
+                es::simd<uint32_t, 32> q23 = q4.template select<32, 1>(32);
+                es::simd<uint32_t, 64> n0, n1;
+                n0.template select<32, 1>(0)  = q01 & 0x0F0F0F0Fu;
+                n0.template select<32, 1>(32) = (q01 >> 4) & 0x0F0F0F0Fu;
+                n1.template select<32, 1>(0)  = q23 & 0x0F0F0F0Fu;
+                n1.template select<32, 1>(32) = (q23 >> 4) & 0x0F0F0F0Fu;
+                es::simd<uint32_t, 128> bw;
+                bw.template select<64, 1>(0)  = nvfp4_lut_bfn<64>(n0);
+                bw.template select<64, 1>(64) = nvfp4_lut_bfn<64>(n1);
+                es::simd<float, 16> dw0 = ue4m3_to_f32_half_16((sc_w >> (h * 16)) & 0xFFu);
+                es::simd<float, 16> dw1 = ue4m3_to_f32_half_16((sc_w >> (h * 16 + 8)) & 0xFFu);
+                dpas_accum_soa16<NT, true, false>(bw, dw0, dw1, zf, zf, X_raw, X_tiles, X_split, t_tile, nb32, sb * 8 + b * 2 + h, acc);
             }
         }
     } else if constexpr (QT == 12) {
@@ -2037,6 +2102,29 @@ void launch_deq_bf16_esimd_typed(sycl::queue& q, const uint8_t* W_soa16, uint16_
                         deq_block32_to_bf16_slm<kVnni, false, false>(bw, dw, zf, zf, zf, slm_base, r_off, out_sb_u32 + (b * 2 + h) * kSubStride, k_half);
                     }
                 }
+            } else if constexpr (QT == 40) {
+                const uint32_t* w32 = reinterpret_cast<const uint32_t*>(tile_u8);
+                for (int b = 0; b < 4; ++b) {
+                    const int bw0 = b * 9;
+                    es::simd<uint32_t, 16> sc_w = es::block_load<uint32_t, 16>(w32 + bw0 * 16);
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        es::simd<uint32_t, 64> q4 = es::block_load<uint32_t, 64>(w32 + (bw0 + 1 + h * 4) * 16);
+                        es::simd<uint32_t, 32> q01 = q4.template select<32, 1>(0);
+                        es::simd<uint32_t, 32> q23 = q4.template select<32, 1>(32);
+                        es::simd<uint32_t, 64> n0, n1;
+                        n0.template select<32, 1>(0)  = q01 & 0x0F0F0F0Fu;
+                        n0.template select<32, 1>(32) = (q01 >> 4) & 0x0F0F0F0Fu;
+                        n1.template select<32, 1>(0)  = q23 & 0x0F0F0F0Fu;
+                        n1.template select<32, 1>(32) = (q23 >> 4) & 0x0F0F0F0Fu;
+                        es::simd<uint32_t, 128> bw;
+                        bw.template select<64, 1>(0)  = nvfp4_lut_bfn<64>(n0);
+                        bw.template select<64, 1>(64) = nvfp4_lut_bfn<64>(n1);
+                        es::simd<float, 16> dw0 = ue4m3_to_f32_half_16((sc_w >> (h * 16)) & 0xFFu);
+                        es::simd<float, 16> dw1 = ue4m3_to_f32_half_16((sc_w >> (h * 16 + 8)) & 0xFFu);
+                        deq_block32_to_bf16_slm<kVnni, true, false>(bw, dw0, dw1, zf, zf, slm_base, r_off, out_sb_u32 + (b * 2 + h) * kSubStride, k_half);
+                    }
+                }
             } else if constexpr (QT == 12) {
                 const uint32_t* w32 = reinterpret_cast<const uint32_t*>(tile_u8);
                 es::simd<uint32_t, 64> hdr = es::block_load<uint32_t, 64>(w32);
@@ -2811,6 +2899,7 @@ static bool dispatch_esimd_dequant_tile_bf16_soa16(sycl::queue& q, int qtype, co
         case 13: launch_deq_bf16_esimd_typed<13, kVnni>(q, wb, dst_bf16, row0, tile_n, K); return true;
         case 14: launch_deq_bf16_esimd_typed<14, kVnni>(q, wb, dst_bf16, row0, tile_n, K); return true;
         case 23: launch_deq_bf16_esimd_typed<23, kVnni>(q, wb, dst_bf16, row0, tile_n, K); return true;
+        case 40: launch_deq_bf16_esimd_typed<40, kVnni>(q, wb, dst_bf16, row0, tile_n, K); return true;
         case 42: launch_deq_bf16_esimd_typed<42, kVnni>(q, wb, dst_bf16, row0, tile_n, K); return true;
         case 50: launch_deq_bf16_esimd_typed<50, kVnni>(q, wb, dst_bf16, row0, tile_n, K); return true;
         case 51: launch_deq_bf16_esimd_typed<51, kVnni>(q, wb, dst_bf16, row0, tile_n, K); return true;
@@ -3387,6 +3476,7 @@ bool launch_esimd_xmx_q8_1_soa16(sycl::queue& q, int qtype, const void* W_soa16,
         DISPATCH_SOA16_QT(22)
         DISPATCH_SOA16_NARROW_OR_WIDE(23)
         DISPATCH_SOA16_QT(29)
+        DISPATCH_SOA16_NARROW_OR_WIDE(40)
         DISPATCH_SOA16_QT(42)
         DISPATCH_SOA16_NARROW_OR_WIDE(50)
         DISPATCH_SOA16_NARROW_OR_WIDE(51)
@@ -3428,7 +3518,7 @@ bool launch_w2_quantize_q8k(sycl::queue& q, const float* x_f32, void* act2_buf, 
 }
 
 bool launch_w2_kquant_prefill_soa16(sycl::queue& q, int qtype, const void* W_soa16, const void* act2_buf,
-                                    float* Y_f32, int M, int N, int K) {
+                                    float* Y_f32, int M, int N, int K, float alpha) {
     if (!w2::w2_prefill_enabled()) return false;
     if (!sycl_rt::device_info(sycl_rt::current_device()).is_xe2_plus) return false;
     if (!W_soa16 || !act2_buf || !Y_f32 || M <= 0 || N <= 0 || K <= 0) return false;
@@ -3441,10 +3531,14 @@ bool launch_w2_kquant_prefill_soa16(sycl::queue& q, int qtype, const void* W_soa
     const auto* ab = static_cast<const uint8_t*>(act2_buf);
     switch (qtype) {
         case 2:  w2::launch_extra_soa16_prefill_g<4, 2>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        case 8:  w2::launch_extra_soa16_prefill_g<4, 8>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        case 11: w2::launch_extra_soa16_prefill_g<4, 11>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
         case 12: w2::launch_q45k_soa16_prefill_g<4, false>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
         case 13: w2::launch_q45k_soa16_prefill_g<4, true>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
         case 14: w2::launch_q6k_soa16_prefill_g<4>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
         case 23: w2::launch_extra_soa16_prefill_g<4, 23>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        case 40: w2::launch_extra_soa16_prefill_g<4, 40>(q, wb, ab, Y_f32, M, N, K, rows_per_wg, alpha); return true;
+        case 42: w2::launch_extra_soa16_prefill_g<4, 42>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
         case 50: w2::launch_extra_soa16_prefill_g<4, 50>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
         case 51: w2::launch_extra_soa16_prefill_g<4, 51>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
         case 52: w2::launch_extra_soa16_prefill_g<4, 52>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
