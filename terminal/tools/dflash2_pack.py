@@ -175,7 +175,8 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False, ma
         src_label = "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744"
     meta = {
         "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
-        "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": cfg["rope_parameters"]["rope_theta"],
+        "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"],
+        "rope_theta": cfg.get("rope_parameters", {}).get("rope_theta", cfg.get("rope_theta", 10000.0)),
         "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": src_label,

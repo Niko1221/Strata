@@ -200,7 +200,7 @@ bool LinearDrafter::load(const std::string& path, int device, std::string& err) 
     const bool dominic = block == 8 && top_k == 16 && !causal_ &&
                          reduction_ == "next_layer_mix" && arch_.empty();
     const bool tlwu = block == 16 && top_k == 32 && causal_ &&
-                      reduction_ == "readout" && arch_ == "A";
+                      reduction_ == "readout" && !arch_.empty();
     if (!dominic && !tlwu) {
         err = "ncx df2: unsupported NCX block/selector/tap contract"; return false;
     }
