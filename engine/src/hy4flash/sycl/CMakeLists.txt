@@ -161,7 +161,7 @@ if(NOT TARGET strata_quant)
   endif()
   if(STRATA_CPU_X86)
     target_sources(strata_quant PRIVATE
-      "${_sq}/src/quant/x86/dot_avx2.cpp" "${_sq}/src/quant/x86/act_avx2.cpp"
+      "${_sq}/src/quant/x86/dot_avx2.cpp" "${_sq}/src/quant/x86/dot_avxvnni.cpp" "${_sq}/src/quant/x86/act_avx2.cpp"
       "${_sq}/src/quant/x86/dot_avx.cpp" "${_sq}/src/quant/x86/act_avx.cpp"
       "${_sq}/src/quant/x86/dot_avx512.cpp" "${_sq}/src/quant/x86/act_avx512.cpp"
       "${_sq}/src/quant/sk_dispatch.cpp" "${_sq}/src/quant/sk_codecs_base.cpp"
@@ -173,6 +173,8 @@ if(NOT TARGET strata_quant)
         PROPERTIES COMPILE_OPTIONS "/fp:precise;/clang:-ffp-contract=off")
       set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avx2.cpp" "${_sq}/src/quant/x86/dot_avx2.cpp" "${_sq}/src/quant/x86/act_avx2.cpp"
         PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      set_source_files_properties("${_sq}/src/quant/x86/dot_avxvnni.cpp"
+        PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni")
       set_source_files_properties("${_sq}/src/quant/x86/dot_avx.cpp" "${_sq}/src/quant/x86/act_avx.cpp"
         PROPERTIES COMPILE_OPTIONS "/arch:AVX")
       set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avx512.cpp" "${_sq}/src/quant/x86/dot_avx512.cpp" "${_sq}/src/quant/x86/act_avx512.cpp"
@@ -186,6 +188,8 @@ if(NOT TARGET strata_quant)
         PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
       set_source_files_properties("${_sq}/src/quant/x86/dot_avx2.cpp" "${_sq}/src/quant/x86/act_avx2.cpp"
         PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast")
+      set_source_files_properties("${_sq}/src/quant/x86/dot_avxvnni.cpp"
+        PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni;-ffp-contract=fast")
       set_source_files_properties("${_sq}/src/quant/x86/dot_avx.cpp" "${_sq}/src/quant/x86/act_avx.cpp"
         PROPERTIES COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=fast")
       set_source_files_properties("${_sq}/src/quant/x86/dot_avx512.cpp" "${_sq}/src/quant/x86/act_avx512.cpp"
