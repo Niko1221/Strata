@@ -196,6 +196,21 @@ int main() {
     assert(tail_skip_rank_from_text(" 7") == 7);
 
     test_ssd_aware_tail_skip();
+    {
+        uint8_t drop[4] = {1, 1, 1, 1};
+        const int32_t ids[4] = {1, 2, 3, 4};
+        const float w[4] = {0.4f, 0.3f, 0.2f, 0.1f};
+        const uint8_t gpu[4] = {kTailTierGpu, kTailTierGpu, kTailTierGpu, kTailTierGpu};
+        const uint8_t ssd[4] = {kTailTierFile, kTailTierFile, kTailTierFile, kTailTierFile};
+        compute_route_tail_skip(ids, w, ssd, 0, 4, 3, 0.8f, drop);
+        compute_route_tail_skip(ids, w, ssd, 1, 1, 1, 0.8f, drop); assert(drop[0] == 0);
+        compute_route_tail_skip(ids, w, ssd, 4, 4, 0, 0.8f, drop); assert(drop[0] == 0 && drop[3] == 0);
+        compute_route_tail_skip(ids, w, ssd, 4, 4, 4, 0.8f, drop); assert(drop[0] == 0 && drop[3] == 0);
+        compute_route_tail_skip(ids, w, gpu, 4, 4, 2, 0.9f, drop); assert(drop[0] == 0 && drop[3] == 0);
+        for (float ff : {-0.5f, 1.5f, std::numeric_limits<float>::quiet_NaN()}) {
+            compute_route_tail_skip(ids, w, ssd, 4, 4, 3, ff, drop); assert(drop[0] == 0);
+        }
+    }
 
     std::cout << "tail_skip_default_test: ok\n";
     return 0;

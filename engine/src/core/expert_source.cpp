@@ -4201,7 +4201,9 @@ void RouterLookahead::run() {
         const int tail_rank = tail_skip_rank();
         const int pred_n = (int) (nt * k_);
         const bool prune_tail = tail_rank > 0 && tail_rank < k_ && pred_n > 0 && pred_n <= kTailSkipMaxEntries;
-        const float file_frac = (prune_tail && src_ != nullptr) ? src_->route_file_frac() : 0.0f;
+        const char* renorm_env = std::getenv("STRATA_ROUTE_TAIL_RENORM");
+        const bool tail_renorm = renorm_env != nullptr && renorm_env[0] != '\0' && std::atoi(renorm_env) != 0;
+        const float file_frac = (prune_tail && !tail_renorm && src_ != nullptr) ? src_->route_file_frac() : 0.0f;
         int32_t pred_ids[kTailSkipMaxEntries];
         float pred_w[kTailSkipMaxEntries];
         uint8_t pred_tier[kTailSkipMaxEntries];
