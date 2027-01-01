@@ -36849,7 +36849,7 @@ int main(int argc, char** argv) {
             //   - FAST mode (STRATA_KQP_PARALLEL=fast or STRATA_KQP_COALESCE_BGEN=fast/2): stack all K prompts into ONE
             //     layer-major Prefill::run_multi pass directly into bslot_ss[0][slot_i] + batched K-row 1st-tok verify.
             const bool kqp_coalesce_stacked = strata::core::kqp_parallel_coalesce_bgen_stacked();
-            if (strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
+            if (!req_pcie_set && strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
                 req_logprobs < 0 && req_pin == 0 && req_hold_n < 0 && req_bias.empty() && req_sp.greedy &&
                 hist_n == 0 && !piped && stages.empty() && !multi_gpu && !batch_df2 &&
                 !(batch_mtp && strata::core::kqp_strix_active()) && !o.vram_elastic &&
@@ -41362,6 +41362,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata draft: request %lld drafter=%s window<=%d tokens=%lld rounds=%lld decode_ms=%.1f keep_ms=%.1f (%.3f per round)\n",
                              (long long) ++draft_req_count, req_df2 ? "dflash2" : "mtp", S_mtp, (long long) produced_n, (long long) (rounds - rounds_at_start),
                              decode_ms, keep_ms, rounds > rounds_at_start ? keep_ms / (double) (rounds - rounds_at_start) : 0.0);
+            // Restore the previous route before the cost learner can publish a new one.
+            request_pcie.reset();
             // --draft-costs: at a request's end, a learning stretch that is long enough becomes this machine's table (from the next request
             // on); one that looks disturbed (a load beside the engine, a stall) is dropped and learned again
             if (dc_learning && policy.learning()) {
