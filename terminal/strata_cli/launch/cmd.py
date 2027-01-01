@@ -11,7 +11,7 @@ from pathlib import Path
 
 from strata_cli.launch import settings as S
 from strata_control import qwen4_family
-from strata_cli.launch.catalog import pick_row
+from strata_cli.launch.catalog import inkling_helper_vram, inkling_unified, pick_row
 
 EXAMPLES = """\
 examples:
@@ -684,12 +684,9 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         from strata_control import inkling_fit
         explicit_cards = bool(s.gpus or s.gpu_roles)
         cards = list(ink_hw.get("gpus") or []) if explicit_cards else comp.usable_gpus
-        unified = bool(hw.get("mac") or any(
-            card.get("unified_gb") or card.get("uma") or card.get("unified") or card.get("unified_memory")
-            for card in cards
-        ))
+        unified = bool(hw.get("mac") or (cards and inkling_unified(cards[0])))
         vram = None if unified else (float(cards[0].get("vram_gb") or 0.0) if cards else (0.0 if explicit_cards else comp.main_vram_gb))
-        extra_vram = 0.0 if unified else sum(float(card.get("vram_gb") or 0.0) for card in cards[1:])
+        extra_vram = 0.0 if unified else inkling_helper_vram(cards)
         arch = str(cards[0].get("arch") or "") if cards else None
         igpu = bool(cards and (cards[0].get("igpu") or cards[0].get("integrated")))
         s.model = inkling_fit.recommend(

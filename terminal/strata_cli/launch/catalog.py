@@ -23,6 +23,15 @@ from typing import Any
 from strata_cli.launch import settings as S
 
 
+def inkling_unified(card: dict) -> bool:
+    return bool(card.get("unified_gb") or card.get("uma") or card.get("unified") or card.get("unified_memory"))
+
+
+def inkling_helper_vram(cards: list[dict]) -> float:
+    # The main card is first. A unified helper shares the RAM already in the host budget.
+    return sum((float(c.get("vram_gb") or 0.0) for c in cards[1:] if not inkling_unified(c)), 0.0)
+
+
 def _merge_families(cat: Any, families: dict) -> dict:
     """Flash-Next families plus own-path families (Qwen3.6, Hy4-Flash) so CLI/plan/resolve handle every family setup knows (works with StubCatalog and monkeypatched Catalog)."""
     all_fams = dict(families)
@@ -960,12 +969,7 @@ class Catalog:
             comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
             gpus = list(hw.get("gpus") or []) if explicit_gpus else comp.usable_gpus
             g0 = gpus[0] if gpus else {}
-            if explicit_gpus:
-                unified = bool(hw.get("mac") or any(
-                    g.get("unified_gb") or g.get("uma") or g.get("unified") or g.get("unified_memory") for g in gpus
-                ))
-            else:
-                unified = bool(hw.get("mac") or g0.get("unified_gb") or g0.get("uma") or g0.get("unified") or g0.get("unified_memory"))
+            unified = bool(hw.get("mac") or inkling_unified(g0))
             ram = float(comp.ram_gb or 0.0)
             vendor = str(comp.engine_vendor or "")
             backend = "metal" if hw.get("mac") else {"amd": "hip", "intel": "sycl"}.get(vendor, "cuda" if gpus else None)
@@ -977,7 +981,7 @@ class Catalog:
                 main_vram = float(g0.get("vram_gb") or 0.0) if explicit_gpus else float(comp.main_vram_gb or 0.0)
                 vram = max(0.0, main_vram - 0.75) if gpus else 0.0               # the driver and the desktop keep about 0.75 GiB (as the slot plan)
                 if explicit_gpus:
-                    extra_vram = sum(float(g.get("vram_gb") or 0.0) for g in gpus[1:])
+                    extra_vram = inkling_helper_vram(gpus)
                     if extra_vram > 0:
                         kw["extra_vram_gib"] = extra_vram
                 kw["desktop"] = True
