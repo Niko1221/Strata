@@ -62,13 +62,15 @@ size_t block_bytes(int type) {
 }
 int block_values(int type) { return type == 12 || type == 13 || type == 14 ? 256 : 32; }
 
-// scales / mins of every block get small finite f16 values (0x2e66 = ~0.1); the rest stays random
+// scales / mins of every block get small finite f16 values (0x068e); the rest stays random
 void fix_scales(uint8_t* base, size_t rows, size_t row_bytes, int type, int n) {
     const size_t bb = block_bytes(type);
     const size_t nb = (size_t) n / block_values(type);
     for (size_t r = 0; r < rows; ++r)
         for (size_t k = 0; k < nb; ++k) {
             uint8_t* d = base + r * row_bytes + k * bb;
+            // Q6_K stores its half scale after the packed weights and 16 group scales.
+            if (type == 14) d += bb - 2;
             d[0] = 0x8e; d[1] = 0x06;
             if (type == 12 || type == 13 || type == 7) { d[2] = 0x8e; d[3] = 0x06; }
         }
