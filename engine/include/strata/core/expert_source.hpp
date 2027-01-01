@@ -60,6 +60,16 @@ struct LoadStats;
 
 namespace detail {
 
+// Benchmark evidence after staging and peer/helper claims. Each group of k
+// entries is one token, in router order. This does not attest device completion.
+inline std::string dispatch_line(int64_t layer, int64_t tokens, int64_t k,
+                                 const int32_t* ids, const int32_t* kind) {
+    std::string line = std::to_string(layer) + " " + std::to_string(tokens) + " " + std::to_string(k) + " |";
+    for (int64_t i = 0; i < tokens * k; ++i)
+        line += " " + std::to_string(ids[i]) + ":" + std::to_string(kind[i]);
+    return line + "\n";
+}
+
 /// Sentinel used by the pure complement planner for a blob that remains in the mmap fallback.
 inline constexpr uint64_t kNoCacheComplement = ~uint64_t{0};
 
@@ -523,6 +533,14 @@ struct PcieModel {
         }
     }
     bool ready() const { return on && ncpu >= 8 && ngpu_p >= 4; }
+
+    // Eligibility only. Pinning, staging capacity and peer residency still
+    // determine which experts actually run on each lane.
+    int route_count(int nmiss, int numerator, bool layer_enabled, bool min_one) {
+        if (!layer_enabled || (numerator <= 0 && !on)) return 0;
+        const int count = pick(nmiss, (nmiss * numerator) >> 8);
+        return min_one && nmiss >= 2 && count < 1 ? 1 : count;
+    }
     /// The PCIe count for a layer of `nmiss` misses (`fixed`: pcie_num's).  Every 64th layer with a miss that would
     /// keep them all on one side moves one to the other, so both fits keep seeing both.
     int pick(int nmiss, int fixed) {
