@@ -7,11 +7,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -59,12 +68,64 @@ struct KvCache::VmmState {
 #endif
 
 struct KvCache::SsdSpillState {
+    static constexpr std::size_t kDirectAlign = 4096, kMaxQueuedBytes = 64u << 20, kMaxPoolBytes = 16u << 20;
+    static constexpr int kBlockRows = 64, kMaxReadWorkers = 4;
+    static std::size_t align_up(std::size_t n, std::size_t a) noexcept { return (n + a - 1) & ~(a - 1); }
+
+    struct AlignedBuf {
+        unsigned char* ptr = nullptr;
+        std::size_t cap = 0;
+        AlignedBuf() = default;
+        ~AlignedBuf() { reset(); }
+        AlignedBuf(const AlignedBuf&) = delete;
+        AlignedBuf& operator=(const AlignedBuf&) = delete;
+        AlignedBuf(AlignedBuf&& o) noexcept : ptr(o.ptr), cap(o.cap) { o.ptr = nullptr; o.cap = 0; }
+        AlignedBuf& operator=(AlignedBuf&& o) noexcept {
+            if (this != &o) { reset(); ptr = o.ptr; cap = o.cap; o.ptr = nullptr; o.cap = 0; }
+            return *this;
+        }
+        bool ensure(std::size_t bytes) {
+            const std::size_t need = align_up(std::max<std::size_t>(bytes, kDirectAlign), kDirectAlign);
+            if (cap >= need && ptr) return true;
+            reset();
+            void* p = nullptr;
+#if defined(_WIN32)
+            p = _aligned_malloc(need, kDirectAlign);
+#else
+            if (::posix_memalign(&p, kDirectAlign, need) != 0) p = nullptr;
+#endif
+            if (!p) return false;
+            ptr = static_cast<unsigned char*>(p); cap = need; return true;
+        }
+        void reset() {
+            if (!ptr) return;
+#if defined(_WIN32)
+            _aligned_free(ptr);
+#else
+            std::free(ptr);
+#endif
+            ptr = nullptr; cap = 0;
+        }
+    };
+
+    struct WriteJob { int sp_i = 0, blk0 = 0, n_blks = 0; AlignedBuf buf; };
+    struct ReadRun  { uint64_t off = 0; std::size_t len = 0; int miss_beg = 0, miss_end = 0; };
+    struct SparseTrack {
+        int written_end = 0, evicted_end = 0, queued_blk_end = 0, wb_blk = -1, wb_count = 0;
+        AlignedBuf wb_buf;
+        cudaEvent_t write_ev = nullptr;
+        bool ev_armed = false;
+    };
+
     std::vector<int> block_to_sparse;
     int n_sparse = 0;
     int max_tokens = 0;
     std::size_t lat_rb = 0;
     std::size_t pe_rb = 0;
     std::size_t row_bytes = 0;
+    std::size_t blk_stride = 0;
+    int blocks_per_sparse = 0;
+    bool direct_io = false;
     std::string path;
 #if defined(_WIN32)
     HANDLE fh = INVALID_HANDLE_VALUE;
@@ -78,6 +139,31 @@ struct KvCache::SsdSpillState {
     int32_t* fetch_slot_map = nullptr;///< device [kGatherCap]: slot in fetch_dev_* or -1
     int32_t* host_sel_buf = nullptr;  ///< pinned [kGatherCap] host copy of sel_slots
     int32_t* host_map_buf = nullptr;  ///< pinned [kGatherCap] host copy of fetch_slot_map
+    int32_t* host_at_buf = nullptr;   ///< pinned [1] host copy of d_at for kv_cache_append_dev
+    std::atomic<uint64_t>* pages_written_ctr = nullptr;
+
+    std::vector<SparseTrack> tracks;
+    std::unique_ptr<std::atomic<int>[]> disk_blk_end;
+    std::mutex w_mu;
+    std::condition_variable w_cv, w_done_cv;
+    std::deque<WriteJob> w_queue;
+    std::vector<AlignedBuf> w_pool;
+    std::size_t w_queued_bytes = 0, w_pool_bytes = 0;
+    bool w_busy = false, w_stop = false, w_error = false;
+    std::thread writer_thread;
+
+    std::vector<std::pair<int, int>> miss_work;
+    std::vector<int> miss_fslots;
+    std::vector<ReadRun> read_runs;
+    AlignedBuf read_scratch[kMaxReadWorkers];
+    std::mutex r_mu;
+    std::condition_variable r_cv, r_done_cv;
+    std::vector<std::thread> r_threads;
+    bool r_stop = false;
+    uint64_t r_epoch = 0;
+    int r_active = 0, r_cur_sp = 0;
+    std::atomic<int> r_next_run{0};
+    std::atomic<bool> r_ok{true};
 
     bool open_file(const std::string& dir, std::string& err) {
         const std::string base = dir.empty() ?
@@ -89,6 +175,7 @@ struct KvCache::SsdSpillState {
             : dir;
         static std::atomic<uint64_t> seq{0};
         const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+        direct_io = false;
 #if defined(_WIN32)
         path = base + "\\strata_hy4_kv_spill_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(id) + ".bin";
         fh = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
@@ -99,12 +186,58 @@ struct KvCache::SsdSpillState {
         }
 #else
         path = base + "/strata_hy4_kv_spill_" + std::to_string(getpid()) + "_" + std::to_string(id) + ".bin";
+#if defined(__linux__) && defined(O_DIRECT)
+        const char* de = std::getenv("STRATA_HY4_FLASH_SSD_DIRECT");
+        if (de == nullptr || std::atoi(de) != 0) {
+            const int dfd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0600);
+            if (dfd >= 0) {
+                AlignedBuf probe;
+                if (probe.ensure(kDirectAlign)) {
+                    std::memset(probe.ptr, 0x5A, kDirectAlign);
+                    if (::pwrite(dfd, probe.ptr, kDirectAlign, 0) == static_cast<ssize_t>(kDirectAlign) &&
+                        ::pread(dfd, probe.ptr, kDirectAlign, 0) == static_cast<ssize_t>(kDirectAlign) &&
+                        ::ftruncate(dfd, 0) == 0) {
+                        fd = dfd;
+                        direct_io = true;
+                        (void) ::unlink(path.c_str());
+                        return true;
+                    }
+                }
+                ::close(dfd);
+                (void) ::unlink(path.c_str());
+            }
+        }
+#endif
         fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (fd < 0) {
             err = "E12 kv_ssd_spill: open failed at " + path;
             return false;
         }
         (void) ::unlink(path.c_str()); // auto-reclaim disk space on close/crash
+#endif
+        return true;
+    }
+
+    bool init_runtime(std::atomic<uint64_t>* pw_ctr) {
+        pages_written_ctr = pw_ctr;
+        blk_stride = align_up(static_cast<std::size_t>(kBlockRows) * row_bytes, kDirectAlign);
+        blocks_per_sparse = (max_tokens + kBlockRows - 1) / kBlockRows;
+        tracks.resize(static_cast<std::size_t>(n_sparse));
+        disk_blk_end.reset(new std::atomic<int>[static_cast<std::size_t>(std::max(1, n_sparse))]);
+        for (int s = 0; s < n_sparse; ++s) {
+            disk_blk_end[(std::size_t) s].store(0, std::memory_order_relaxed);
+            if (!tracks[(std::size_t) s].wb_buf.ensure(blk_stride)) return false;
+            if (cudaEventCreateWithFlags(&tracks[(std::size_t) s].write_ev, cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError(); tracks[(std::size_t) s].write_ev = nullptr;
+            }
+        }
+        if (cudaHostAlloc(&host_at_buf, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        miss_work.reserve(KvCache::kGatherBatchCap); miss_fslots.reserve(KvCache::kGatherBatchCap); read_runs.reserve(256);
+        writer_thread = std::thread([this] { writer_loop(); });
+#if !defined(_WIN32)
+        // Windows CreateFileA handle is synchronous (non-OVERLAPPED), so run multi-worker pread only on POSIX.
+        r_threads.reserve(kMaxReadWorkers - 1);
+        for (int w = 1; w < kMaxReadWorkers; ++w) r_threads.emplace_back([this, w] { read_worker_loop(w); });
 #endif
         return true;
     }
@@ -125,8 +258,10 @@ struct KvCache::SsdSpillState {
             done += wrote;
 #else
             const ssize_t w = ::pwrite(fd, p + done, n - done, static_cast<off_t>(off + done));
-            if (w <= 0) return false;
+            if (w < 0) { if (errno == EINTR) continue; return false; }
+            if (w == 0) return false;
             done += static_cast<std::size_t>(w);
+            if (direct_io && done < n && (done % kDirectAlign) != 0) return false;
 #endif
         }
         return true;
@@ -148,19 +283,374 @@ struct KvCache::SsdSpillState {
             done += got;
 #else
             const ssize_t r = ::pread(fd, p + done, n - done, static_cast<off_t>(off + done));
-            if (r <= 0) return false;
+            if (r < 0) { if (errno == EINTR) continue; return false; }
+            if (r == 0) return false;
             done += static_cast<std::size_t>(r);
+            if (direct_io && done < n && (done % kDirectAlign) != 0) return false;
 #endif
+        }
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+        if (!direct_io && n >= kDirectAlign)
+            (void) ::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
+#endif
+        return true;
+    }
+
+    uint64_t block_offset(int sparse_idx, int blk) const noexcept {
+        return (static_cast<uint64_t>(sparse_idx) * static_cast<uint64_t>(blocks_per_sparse) +
+                static_cast<uint64_t>(blk)) * static_cast<uint64_t>(blk_stride);
+    }
+
+    uint64_t row_offset(int sparse_idx, int pos) const noexcept {
+        return block_offset(sparse_idx, pos / kBlockRows) +
+               static_cast<uint64_t>(pos % kBlockRows) * static_cast<uint64_t>(row_bytes);
+    }
+
+    AlignedBuf acquire_write_buf(std::size_t bytes) {
+        const std::size_t need = align_up(std::max<std::size_t>(bytes, kDirectAlign), kDirectAlign);
+        const std::size_t max_fit = (need <= (std::numeric_limits<std::size_t>::max() >> 1)) ? (need * 2) : need;
+        AlignedBuf b;
+        {
+            std::lock_guard<std::mutex> lk(w_mu);
+            std::size_t best_idx = w_pool.size();
+            for (std::size_t i = 0; i < w_pool.size(); ++i) {
+                if (w_pool[i].cap >= need && w_pool[i].cap <= max_fit &&
+                    (best_idx == w_pool.size() || w_pool[i].cap < w_pool[best_idx].cap)) {
+                    best_idx = i;
+                }
+            }
+            if (best_idx < w_pool.size()) {
+                b = std::move(w_pool[best_idx]);
+                w_pool_bytes = (w_pool_bytes >= b.cap) ? (w_pool_bytes - b.cap) : 0;
+                w_pool[best_idx] = std::move(w_pool.back());
+                w_pool.pop_back();
+                return b;
+            }
+        }
+        (void) b.ensure(need); return b;
+    }
+
+    void enqueue_blocks(int sp_i, int blk0, int n_blks, AlignedBuf&& buf) {
+        const std::size_t bytes = static_cast<std::size_t>(n_blks) * blk_stride;
+        {
+            std::unique_lock<std::mutex> lk(w_mu);
+            w_done_cv.wait(lk, [this, bytes] {
+                return w_stop || w_queued_bytes == 0 || (w_queued_bytes + bytes <= kMaxQueuedBytes);
+            });
+            w_queued_bytes += bytes; w_queue.push_back(WriteJob{sp_i, blk0, n_blks, std::move(buf)});
+        }
+        w_cv.notify_one();
+    }
+
+    void writer_loop() {
+        for (;;) {
+            WriteJob job;
+            {
+                std::unique_lock<std::mutex> lk(w_mu);
+                w_cv.wait(lk, [this] { return w_stop || !w_queue.empty(); });
+                if (w_queue.empty()) { if (w_stop) break; continue; }
+                job = std::move(w_queue.front()); w_queue.pop_front(); w_busy = true;
+            }
+            const std::size_t bytes = static_cast<std::size_t>(job.n_blks) * blk_stride;
+            const bool ok = pwrite_at(block_offset(job.sp_i, job.blk0), job.buf.ptr, bytes);
+            if (ok) {
+                disk_blk_end[(std::size_t) job.sp_i].store((job.blk0 + job.n_blks) * kBlockRows, std::memory_order_release);
+                if (pages_written_ctr) pages_written_ctr->fetch_add(static_cast<uint64_t>(job.n_blks) * (kBlockRows / 4), std::memory_order_relaxed);
+            }
+            {
+                std::lock_guard<std::mutex> lk(w_mu);
+                if (!ok) w_error = true;
+                w_queued_bytes = (w_queued_bytes >= bytes) ? (w_queued_bytes - bytes) : 0;
+                if (w_pool.size() < 16 && w_pool_bytes + job.buf.cap <= kMaxPoolBytes) {
+                    w_pool_bytes += job.buf.cap;
+                    w_pool.push_back(std::move(job.buf));
+                }
+                w_busy = false;
+            }
+            w_done_cv.notify_all();
+        }
+    }
+
+    void drain_writer() { std::unique_lock<std::mutex> lk(w_mu); w_done_cv.wait(lk, [this] { return w_queue.empty() && !w_busy; }); }
+
+    bool wait_disk(int sp_i, int need_pos) {
+        if (need_pos <= 0) return true;
+        if (disk_blk_end[(std::size_t) sp_i].load(std::memory_order_acquire) < need_pos) {
+            std::unique_lock<std::mutex> lk(w_mu);
+            w_done_cv.wait(lk, [this, sp_i, need_pos] {
+                return disk_blk_end[(std::size_t) sp_i].load(std::memory_order_acquire) >= need_pos || (w_queue.empty() && !w_busy) || w_stop;
+            });
+            if (w_error) return false;
+        } else {
+            std::lock_guard<std::mutex> lk(w_mu);
+            if (w_error) return false;
+        }
+        return disk_blk_end[(std::size_t) sp_i].load(std::memory_order_acquire) >= need_pos;
+    }
+
+    bool rewind_sparse(int sp_i, int keep_len) {
+        const int kl = std::max(0, keep_len);
+        SparseTrack& tr = tracks[static_cast<std::size_t>(sp_i)];
+        if (tr.queued_blk_end > kl) drain_writer();
+        tr.written_end = std::min(tr.written_end, kl);
+        tr.evicted_end = std::min(tr.evicted_end, kl);
+        const int new_queued = (tr.evicted_end / kBlockRows) * kBlockRows;
+        const int rem = tr.evicted_end % kBlockRows;
+        const int rem_blk = tr.evicted_end / kBlockRows;
+        bool ok = true;
+        if (rem == 0) {
+            tr.wb_blk = -1;
+            tr.wb_count = 0;
+        } else if (tr.wb_blk == rem_blk && tr.wb_count >= rem) {
+            tr.wb_count = rem;
+        } else {
+            // Rewound into a block already committed to SSD: reload its retained prefix [0..rem) into wb_buf.
+            const int need_blk_end = (rem_blk + 1) * kBlockRows;
+            bool had_err = false;
+            { std::lock_guard<std::mutex> lk(w_mu); had_err = w_error; }
+            if (had_err || disk_blk_end[static_cast<std::size_t>(sp_i)].load(std::memory_order_acquire) < need_blk_end ||
+                !tr.wb_buf.ensure(blk_stride) || !pread_at(block_offset(sp_i, rem_blk), tr.wb_buf.ptr, blk_stride)) {
+                { std::lock_guard<std::mutex> lk(w_mu); w_error = true; }
+                tr.wb_blk = -1;
+                tr.wb_count = 0;
+                ok = false;
+            } else {
+                tr.wb_blk = rem_blk;
+                tr.wb_count = rem;
+            }
+        }
+        tr.queued_blk_end = std::min(tr.queued_blk_end, new_queued);
+        auto& dbe = disk_blk_end[static_cast<std::size_t>(sp_i)];
+        if (dbe.load(std::memory_order_acquire) > tr.queued_blk_end)
+            dbe.store(tr.queued_blk_end, std::memory_order_release);
+        return ok;
+    }
+
+    bool rewind_all(int keep_len) {
+        drain_writer();
+        if (keep_len <= 0) {
+            std::lock_guard<std::mutex> lk(w_mu);
+            w_error = false;
+        }
+        bool ok = true;
+        for (int s = 0; s < n_sparse; ++s) {
+            if (!rewind_sparse(s, keep_len)) ok = false;
+        }
+        return ok;
+    }
+
+    void pack_row(const KvCache& c, int block, int p, int ram_cells, unsigned char* dst) const noexcept {
+        const std::size_t hslot = static_cast<std::size_t>(p % ram_cells);
+        std::memcpy(dst, static_cast<const unsigned char*>(c.host_kv_cmpr[(std::size_t) block]) + hslot * lat_rb, lat_rb);
+        std::memcpy(dst + lat_rb, static_cast<const unsigned char*>(c.host_k_pe[(std::size_t) block]) + hslot * pe_rb, pe_rb);
+    }
+
+    bool prepare_evict_before_append(const KvCache& c, int block, int sp_i, int at, int n_tok, bool synced) {
+        if (n_tok <= 0 || c.ssd_ram_cells <= 0) return true;
+        SparseTrack& tr = tracks[static_cast<std::size_t>(sp_i)];
+        if (at < tr.written_end && !rewind_sparse(sp_i, at)) return false;
+        const int ram_cells = c.ssd_ram_cells;
+        const int evict_target = std::min(tr.written_end, std::max(0, (at + n_tok) - ram_cells));
+        if (evict_target <= tr.evicted_end) return true;
+        {
+            std::lock_guard<std::mutex> lk(w_mu);
+            if (w_error) return false;
+        }
+        if (!synced) {
+            if (tr.ev_armed && tr.write_ev) (void) cudaEventSynchronize(tr.write_ev);
+            else (void) cudaDeviceSynchronize();
+        }
+        const std::size_t used = static_cast<std::size_t>(kBlockRows) * row_bytes;
+        while (tr.evicted_end < evict_target) {
+            const int p0 = tr.evicted_end, blk = p0 / kBlockRows, off_in_blk = p0 % kBlockRows;
+            if (off_in_blk == 0 && (evict_target - p0) >= kBlockRows) {
+                const int n_full = std::min((evict_target - p0) / kBlockRows, 32);
+                AlignedBuf job_buf = acquire_write_buf(static_cast<std::size_t>(n_full) * blk_stride);
+                if (job_buf.ptr) {
+                    for (int bi = 0; bi < n_full; ++bi) {
+                        unsigned char* bdst = job_buf.ptr + static_cast<std::size_t>(bi) * blk_stride;
+                        for (int r = 0; r < kBlockRows; ++r)
+                            pack_row(c, block, p0 + bi * kBlockRows + r, ram_cells, bdst + (std::size_t) r * row_bytes);
+                        if (blk_stride > used) std::memset(bdst + used, 0, blk_stride - used);
+                    }
+                    enqueue_blocks(sp_i, blk, n_full, std::move(job_buf));
+                    tr.queued_blk_end = (blk + n_full) * kBlockRows;
+                    tr.evicted_end = p0 + n_full * kBlockRows;
+                    continue;
+                }
+            }
+            const int take = std::min(evict_target - p0, kBlockRows - off_in_blk);
+            if (off_in_blk == 0) {
+                tr.wb_blk = blk;
+                tr.wb_count = 0;
+            } else if (tr.wb_blk != blk || tr.wb_count != off_in_blk) {
+                std::lock_guard<std::mutex> lk(w_mu);
+                w_error = true;
+                return false;
+            }
+            for (int r = 0; r < take; ++r)
+                pack_row(c, block, p0 + r, ram_cells, tr.wb_buf.ptr + (std::size_t) (off_in_blk + r) * row_bytes);
+            tr.wb_count = off_in_blk + take;
+            tr.evicted_end = p0 + take;
+            if (tr.wb_count == kBlockRows) {
+                if (blk_stride > used) std::memset(tr.wb_buf.ptr + used, 0, blk_stride - used);
+                AlignedBuf next_wb = acquire_write_buf(blk_stride);
+                if (next_wb.ptr) {
+                    AlignedBuf ready = std::move(tr.wb_buf);
+                    tr.wb_buf = std::move(next_wb);
+                    enqueue_blocks(sp_i, blk, 1, std::move(ready));
+                } else {
+                    // Drain earlier queued blocks first so inline fallback never overtakes FIFO order.
+                    drain_writer();
+                    bool had_err = false;
+                    { std::lock_guard<std::mutex> lk(w_mu); had_err = w_error; }
+                    if (had_err || !pwrite_at(block_offset(sp_i, blk), tr.wb_buf.ptr, blk_stride)) {
+                        std::lock_guard<std::mutex> lk(w_mu);
+                        w_error = true;
+                        return false;
+                    }
+                    disk_blk_end[(std::size_t) sp_i].store((blk + 1) * kBlockRows, std::memory_order_release);
+                    if (pages_written_ctr) pages_written_ctr->fetch_add(kBlockRows / 4, std::memory_order_relaxed);
+                }
+                tr.queued_blk_end = (blk + 1) * kBlockRows;
+                tr.wb_blk = -1;
+                tr.wb_count = 0;
+            }
         }
         return true;
     }
 
-    uint64_t row_offset(int sparse_idx, int pos) const noexcept {
-        return (static_cast<uint64_t>(sparse_idx) * static_cast<uint64_t>(max_tokens) + static_cast<uint64_t>(pos)) *
-               static_cast<uint64_t>(row_bytes);
+    void mark_appended(int sp_i, int at, int n_tok, cudaStream_t st) {
+        if (n_tok <= 0) return;
+        SparseTrack& tr = tracks[static_cast<std::size_t>(sp_i)];
+        tr.ev_armed = (tr.write_ev != nullptr && cudaEventRecord(tr.write_ev, st) == cudaSuccess);
+        tr.written_end = std::max(tr.written_end, at + n_tok);
+    }
+
+    bool execute_read_run(int wid, int sp_i, const ReadRun& run) {
+        if (!read_scratch[wid].ensure(run.len) || !pread_at(run.off, read_scratch[wid].ptr, run.len))
+            return false;
+        const unsigned char* base = read_scratch[wid].ptr;
+        auto* dlat = static_cast<unsigned char*>(fetch_host_lat);
+        auto* dpe = static_cast<unsigned char*>(fetch_host_pe);
+        for (int m = run.miss_beg; m < run.miss_end; ++m) {
+            const int p = miss_work[(std::size_t) m].first, fslot = miss_fslots[(std::size_t) m];
+            const unsigned char* src = base + static_cast<std::size_t>(row_offset(sp_i, p) - run.off);
+            std::memcpy(dlat + (std::size_t) fslot * lat_rb, src, lat_rb);
+            std::memcpy(dpe + (std::size_t) fslot * pe_rb, src + lat_rb, pe_rb);
+        }
+        return true;
+    }
+
+    void read_worker_loop(int wid) {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(r_mu);
+                r_cv.wait(lk, [this, seen] { return r_stop || r_epoch != seen; });
+                if (r_stop) return;
+                seen = r_epoch;
+            }
+            const int n_runs = static_cast<int>(read_runs.size());
+            for (int idx; (idx = r_next_run.fetch_add(1, std::memory_order_relaxed)) < n_runs;)
+                if (!execute_read_run(wid, r_cur_sp, read_runs[(std::size_t) idx])) r_ok.store(false, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(r_mu);
+            if (--r_active == 0) r_done_cv.notify_one();
+        }
+    }
+
+    bool fetch_ssd_misses(const KvCache& c, int sp_i, int n_items, int active_len,
+                          uint64_t& out_pages, uint64_t& out_bytes) {
+        out_pages = 0; out_bytes = 0;
+        {
+            std::lock_guard<std::mutex> lk(w_mu);
+            if (w_error) return false;
+        }
+        const SparseTrack& tr = tracks[static_cast<std::size_t>(sp_i)];
+        miss_work.clear();
+        int fetched_rows = 0, need_disk_pos = 0;
+        auto* dlat = static_cast<unsigned char*>(fetch_host_lat);
+        auto* dpe = static_cast<unsigned char*>(fetch_host_pe);
+        for (int i = 0; i < n_items; ++i) {
+            const int p = host_sel_buf[i];
+            // Decide physical residency from the actual eviction frontier `tr.evicted_end`, not `active_len - ssd_ram_cells`:
+            // rows < tr.evicted_end may already have been overwritten in the host RAM ring after a rewind or prefill sub-batch.
+            if (p < 0 || p >= active_len || p < c.res_l0_cells || p >= tr.evicted_end) { host_map_buf[i] = -1; continue; }
+            const int blk = p / kBlockRows, in_blk = p % kBlockRows;
+            if (tr.wb_blk == blk && in_blk < tr.wb_count) {
+                const int fslot = fetched_rows++;
+                const unsigned char* src = tr.wb_buf.ptr + (std::size_t) in_blk * row_bytes;
+                std::memcpy(dlat + (std::size_t) fslot * lat_rb, src, lat_rb);
+                std::memcpy(dpe + (std::size_t) fslot * pe_rb, src + lat_rb, pe_rb);
+                host_map_buf[i] = fslot;
+            } else if (p < tr.queued_blk_end) {
+                need_disk_pos = std::max(need_disk_pos, p + 1);
+                miss_work.emplace_back(p, i);
+            } else {
+                return false;
+            }
+        }
+        if (miss_work.empty()) return true;
+        std::sort(miss_work.begin(), miss_work.end(),
+                  [](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.first < b.first; });
+        miss_fslots.resize(miss_work.size());
+        for (std::size_t m = 0; m < miss_work.size(); ++m) {
+            miss_fslots[m] = fetched_rows;
+            host_map_buf[miss_work[m].second] = fetched_rows++;
+        }
+        read_runs.clear();
+        constexpr uint64_t kMaxGapBytes = 65536;
+        constexpr std::size_t kMaxRunBytes = 256u << 10;
+        for (int m = 0, nm = static_cast<int>(miss_work.size()); m < nm;) {
+            const uint64_t off0 = row_offset(sp_i, miss_work[(std::size_t) m].first);
+            const uint64_t aoff = off0 & ~static_cast<uint64_t>(kDirectAlign - 1);
+            uint64_t end_off = off0 + row_bytes;
+            int m2 = m + 1;
+            while (m2 < nm) {
+                const uint64_t noff = row_offset(sp_i, miss_work[(std::size_t) m2].first);
+                const uint64_t nend = noff + row_bytes;
+                const std::size_t alen = align_up(static_cast<std::size_t>(nend - aoff), kDirectAlign);
+                if ((noff > end_off && (noff - end_off) > kMaxGapBytes) || alen > kMaxRunBytes) break;
+                if (nend > end_off) end_off = nend;
+                ++m2;
+            }
+            const std::size_t rlen = align_up(static_cast<std::size_t>(end_off - aoff), kDirectAlign);
+            read_runs.push_back(ReadRun{aoff, rlen, m, m2});
+            out_pages += 1;
+            out_bytes += rlen;
+            m = m2;
+        }
+        if (!wait_disk(sp_i, need_disk_pos)) return false;
+        r_cur_sp = sp_i;
+        const int n_runs = static_cast<int>(read_runs.size());
+        if (n_runs <= 1 || r_threads.empty()) {
+            for (int idx = 0; idx < n_runs; ++idx)
+                if (!execute_read_run(0, sp_i, read_runs[(std::size_t) idx])) return false;
+            return true;
+        }
+        r_next_run.store(0, std::memory_order_relaxed);
+        r_ok.store(true, std::memory_order_relaxed);
+        { std::lock_guard<std::mutex> lk(r_mu); r_active = static_cast<int>(r_threads.size()); ++r_epoch; }
+        r_cv.notify_all();
+        for (int idx; (idx = r_next_run.fetch_add(1, std::memory_order_relaxed)) < n_runs;)
+            if (!execute_read_run(0, sp_i, read_runs[(std::size_t) idx])) r_ok.store(false, std::memory_order_relaxed);
+        std::unique_lock<std::mutex> lk(r_mu);
+        r_done_cv.wait(lk, [this] { return r_active == 0; });
+        return r_ok.load(std::memory_order_relaxed);
     }
 
     ~SsdSpillState() {
+        if (writer_thread.joinable()) {
+            { std::lock_guard<std::mutex> lk(w_mu); w_stop = true; }
+            w_cv.notify_all(); w_done_cv.notify_all(); writer_thread.join();
+        }
+        if (!r_threads.empty()) {
+            { std::lock_guard<std::mutex> lk(r_mu); r_stop = true; }
+            r_cv.notify_all();
+            for (auto& t : r_threads) if (t.joinable()) t.join();
+        }
+        for (auto& tr : tracks) if (tr.write_ev) (void) cudaEventDestroy(tr.write_ev);
+        if (host_at_buf) cudaFreeHost(host_at_buf);
         if (fetch_host_lat) cudaFreeHost(fetch_host_lat);
         if (fetch_host_pe) cudaFreeHost(fetch_host_pe);
         if (fetch_slot_map) cudaFree(fetch_slot_map);
@@ -1310,6 +1800,7 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
             ssd_st->row_bytes = lat_rb + pe_rb;
             std::string serr;
             if (!ssd_st->open_file(ssd_dir, serr) ||
+                !ssd_st->init_runtime(&g_kv_ssd_pages_written) ||
                 cudaHostAlloc(&ssd_st->fetch_host_lat, (std::size_t) KvCache::kGatherBatchCap * lat_rb, hflags) != cudaSuccess ||
                 cudaHostAlloc(&ssd_st->fetch_host_pe, (std::size_t) KvCache::kGatherBatchCap * pe_rb, hflags) != cudaSuccess ||
                 cudaHostGetDevicePointer(&ssd_st->fetch_dev_lat, ssd_st->fetch_host_lat, 0) != cudaSuccess ||
@@ -1598,6 +2089,7 @@ bool kv_cache_reset(KvCache& c, void* stream) {
     }
     // M9: Wait for GPU ring-clear kernels before shrinking elastic VMM backing or returning to caller.
     if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+    if (c.ssd != nullptr) c.ssd->rewind_all(0);
     if (c.elastic && c.vmm != nullptr) {
         kv_cache_shrink(c, 256);
     }
@@ -1626,6 +2118,7 @@ bool kv_cache_swa_truncate(KvCache& c, int keep_len, void* stream) {
             c.dfly_slab_anchor_pos[i] = -1;
         }
     }
+    if (c.ssd != nullptr && !c.ssd->rewind_all(keep_len)) return false;
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1883,6 +2376,26 @@ bool kv_cache_append_dev(KvCache& c, int block, const int32_t* d_at, const float
         return (unsigned) (b < 1 ? 1 : (b > 65535 ? 65535 : b));
     };
     const auto st = static_cast<cudaStream_t>(stream);
+    const int ssd_sp_i = (c.ssd_spill && c.ssd != nullptr && !c.block_is_ring(block) &&
+                          static_cast<std::size_t>(block) < c.ssd->block_to_sparse.size())
+                             ? c.ssd->block_to_sparse[static_cast<std::size_t>(block)]
+                             : -1;
+    int32_t ssd_h_at = -1;
+    if (ssd_sp_i >= 0 && n_tok > 0) {
+        if (cudaMemcpyAsync(c.ssd->host_at_buf, d_at, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            err = "kv_cache_append_dev: failed to read device append offset for SSD spill";
+            return false;
+        }
+        ssd_h_at = *c.ssd->host_at_buf;
+        if (c.ssd_ram_cells > 0 && n_tok > c.ssd_ram_cells) {
+            return kv_cache_append(c, block, ssd_h_at, kv_cmpr, k_pe, n_tok, err, stream);
+        }
+        if (!c.ssd->prepare_evict_before_append(c, block, ssd_sp_i, ssd_h_at, n_tok, /*stream_already_synced=*/true)) {
+            err = "kv_cache_append_dev: SSD spill eviction failed at block " + std::to_string(block);
+            return false;
+        }
+    }
     const long long both = (long long) (c.kv_lora + c.n_rot) * n_tok;
     const int ring_cap = c.block_is_ring(block) ? c.block_cap[(std::size_t) block]
                                                 : (c.ssd_spill ? c.ssd_ram_cells : 0);
@@ -1943,26 +2456,8 @@ bool kv_cache_append_dev(KvCache& c, int block, const int32_t* d_at, const float
             c.res_l1_pos[(std::size_t) block],
             lat_rb, pe_rb, d_at, 0, n_tok, c.res_l0_cells, c.res_l1_cells,
             c.ssd_spill ? c.ssd_ram_cells : 0);
-        // E12: Flush newly written sparse KV rows to SSD backing file when ssd_spill is active.
-        if (c.ssd_spill && c.ssd != nullptr && c.ssd->block_to_sparse[(std::size_t) block] >= 0) {
-            int32_t h_at = 0;
-            if (cudaStreamSynchronize(st) == cudaSuccess &&
-                cudaMemcpy(&h_at, d_at, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
-                const int sp_i = c.ssd->block_to_sparse[(std::size_t) block];
-                std::vector<unsigned char> row_buf(c.ssd->row_bytes);
-                for (int t = 0; t < n_tok; ++t) {
-                    const int p = h_at + t;
-                    const int hslot = p % c.ssd_ram_cells;
-                    std::memcpy(row_buf.data(),
-                                static_cast<const unsigned char*>(c.host_kv_cmpr[(std::size_t) block]) + (std::size_t) hslot * lat_rb,
-                                lat_rb);
-                    std::memcpy(row_buf.data() + lat_rb,
-                                static_cast<const unsigned char*>(c.host_k_pe[(std::size_t) block]) + (std::size_t) hslot * pe_rb,
-                                pe_rb);
-                    (void) c.ssd->pwrite_at(c.ssd->row_offset(sp_i, p), row_buf.data(), c.ssd->row_bytes);
-                }
-                g_kv_ssd_pages_written.fetch_add(static_cast<uint64_t>((n_tok + 3) / 4), std::memory_order_relaxed);
-            }
+        if (ssd_sp_i >= 0 && ssd_h_at >= 0) {
+            c.ssd->mark_appended(ssd_sp_i, ssd_h_at, n_tok, st);
         }
     }
     if (cudaGetLastError() != cudaSuccess) {
@@ -2001,6 +2496,28 @@ bool kv_cache_append(KvCache& c, int block, int at, const float* kv_cmpr, const 
                                 static_cast<std::size_t>(block) < c.host_kv_cmpr.size() &&
                                 c.host_kv_cmpr[(std::size_t) block] != nullptr;
     const int eff_ring_cap = c.block_is_ring(block) ? ring_cap : (c.ssd_spill ? c.ssd_ram_cells : 0);
+    const int ssd_sp_i = (c.ssd_spill && c.ssd != nullptr && !c.block_is_ring(block) &&
+                          static_cast<std::size_t>(block) < c.ssd->block_to_sparse.size())
+                             ? c.ssd->block_to_sparse[static_cast<std::size_t>(block)]
+                             : -1;
+    if (ssd_sp_i >= 0 && n_tok > 0) {
+        if (c.ssd_ram_cells > 0 && n_tok > c.ssd_ram_cells) {
+            for (int off = 0; off < n_tok; off += c.ssd_ram_cells) {
+                const int chunk = std::min(c.ssd_ram_cells, n_tok - off);
+                if (!kv_cache_append(c, block, at + off,
+                                     kv_cmpr + (std::size_t) off * (std::size_t) c.kv_lora,
+                                     k_pe + (std::size_t) off * (std::size_t) c.n_rot,
+                                     chunk, err, stream)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (!c.ssd->prepare_evict_before_append(c, block, ssd_sp_i, at, n_tok, /*synced=*/false)) {
+            err = "kv_cache_append: SSD spill eviction failed at block " + std::to_string(block);
+            return false;
+        }
+    }
     void* dst_lat = c.kv_cmpr[(std::size_t) block];
     void* dst_pe = c.k_pe[(std::size_t) block];
     int write_at = at;
@@ -2110,23 +2627,8 @@ bool kv_cache_append(KvCache& c, int block, int at, const float* kv_cmpr, const 
                 c.res_l1_pos[(std::size_t) block],
                 lat_rb, pe_rb, nullptr, at, n_tok, c.res_l0_cells, c.res_l1_cells,
                 c.ssd_spill ? c.ssd_ram_cells : 0);
-            if (c.ssd_spill && c.ssd != nullptr && c.ssd->block_to_sparse[(std::size_t) block] >= 0) {
-                if (cudaStreamSynchronize(st) == cudaSuccess) {
-                    const int sp_i = c.ssd->block_to_sparse[(std::size_t) block];
-                    std::vector<unsigned char> row_buf(c.ssd->row_bytes);
-                    for (int t = 0; t < n_tok; ++t) {
-                        const int p = at + t;
-                        const int hslot = p % c.ssd_ram_cells;
-                        std::memcpy(row_buf.data(),
-                                    static_cast<const unsigned char*>(c.host_kv_cmpr[(std::size_t) block]) + (std::size_t) hslot * lat_rb,
-                                    lat_rb);
-                        std::memcpy(row_buf.data() + lat_rb,
-                                    static_cast<const unsigned char*>(c.host_k_pe[(std::size_t) block]) + (std::size_t) hslot * pe_rb,
-                                    pe_rb);
-                        (void) c.ssd->pwrite_at(c.ssd->row_offset(sp_i, p), row_buf.data(), c.ssd->row_bytes);
-                    }
-                    g_kv_ssd_pages_written.fetch_add(static_cast<uint64_t>((n_tok + 3) / 4), std::memory_order_relaxed);
-                }
+            if (ssd_sp_i >= 0) {
+                c.ssd->mark_appended(ssd_sp_i, at, n_tok, st);
             }
         }
     }
@@ -2176,38 +2678,8 @@ bool kv_cache_3zone_gather(KvCache& c, int block, const int32_t* sel_slots, int 
             cudaStreamSynchronize(st) != cudaSuccess) {
             return false;
         }
-        int fetched_rows = 0;
-        uint64_t pages_read = 0;
-        uint64_t bytes_read = 0;
-        const int ram_lo = std::max(0, active_len - c.ssd_ram_cells);
-        std::vector<unsigned char> page_buf(4u * c.ssd->row_bytes);
-        int i = 0;
-        while (i < n_sel) {
-            const int p = c.ssd->host_sel_buf[i];
-            if (p < 0 || p >= active_len || p < c.res_l0_cells || p >= ram_lo) {
-                c.ssd->host_map_buf[i++] = -1;
-                continue;
-            }
-            // Coalesce contiguous 4-token DSA pool page [p .. p + run) into ONE pread()!
-            int run = 1;
-            while (run < 4 && (i + run) < n_sel && c.ssd->host_sel_buf[i + run] == p + run &&
-                   (p + run) < ram_lo && (p + run) < active_len) {
-                ++run;
-            }
-            const std::size_t nbytes = static_cast<std::size_t>(run) * c.ssd->row_bytes;
-            if (!c.ssd->pread_at(c.ssd->row_offset(sp_i, p), page_buf.data(), nbytes)) return false;
-            ++pages_read;
-            bytes_read += nbytes;
-            for (int r = 0; r < run; ++r) {
-                const int fslot = fetched_rows++;
-                std::memcpy(static_cast<unsigned char*>(c.ssd->fetch_host_lat) + (std::size_t) fslot * lat_rb,
-                            page_buf.data() + (std::size_t) r * c.ssd->row_bytes, lat_rb);
-                std::memcpy(static_cast<unsigned char*>(c.ssd->fetch_host_pe) + (std::size_t) fslot * pe_rb,
-                            page_buf.data() + (std::size_t) r * c.ssd->row_bytes + lat_rb, pe_rb);
-                c.ssd->host_map_buf[i + r] = fslot;
-            }
-            i += run;
-        }
+        uint64_t pages_read = 0, bytes_read = 0;
+        if (!c.ssd->fetch_ssd_misses(c, sp_i, n_sel, active_len, pages_read, bytes_read)) return false;
         if (cudaMemcpyAsync(c.ssd->fetch_slot_map, c.ssd->host_map_buf, (std::size_t) n_sel * sizeof(int32_t),
                             cudaMemcpyHostToDevice, st) != cudaSuccess) {
             return false;
@@ -2289,37 +2761,8 @@ bool kv_cache_3zone_gather_batch(KvCache& c, int block, const int32_t* sel_slots
                 cudaStreamSynchronize(st) != cudaSuccess) {
                 return false;
             }
-            int fetched_rows = 0;
-            uint64_t pages_read = 0;
-            uint64_t bytes_read = 0;
-            const int ram_lo = std::max(0, active_len - c.ssd_ram_cells);
-            std::vector<unsigned char> page_buf(4u * c.ssd->row_bytes);
-            int i = 0;
-            while (i < h_n_u) {
-                const int p = c.ssd->host_sel_buf[i];
-                if (p < 0 || p >= active_len || p < c.res_l0_cells || p >= ram_lo) {
-                    c.ssd->host_map_buf[i++] = -1;
-                    continue;
-                }
-                int run = 1;
-                while (run < 4 && (i + run) < h_n_u && c.ssd->host_sel_buf[i + run] == p + run &&
-                       (p + run) < ram_lo && (p + run) < active_len) {
-                    ++run;
-                }
-                const std::size_t nbytes = static_cast<std::size_t>(run) * c.ssd->row_bytes;
-                if (!c.ssd->pread_at(c.ssd->row_offset(sp_i, p), page_buf.data(), nbytes)) return false;
-                ++pages_read;
-                bytes_read += nbytes;
-                for (int r = 0; r < run; ++r) {
-                    const int fslot = fetched_rows++;
-                    std::memcpy(static_cast<unsigned char*>(c.ssd->fetch_host_lat) + (std::size_t) fslot * lat_rb,
-                                page_buf.data() + (std::size_t) r * c.ssd->row_bytes, lat_rb);
-                    std::memcpy(static_cast<unsigned char*>(c.ssd->fetch_host_pe) + (std::size_t) fslot * pe_rb,
-                                page_buf.data() + (std::size_t) r * c.ssd->row_bytes + lat_rb, pe_rb);
-                    c.ssd->host_map_buf[i + r] = fslot;
-                }
-                i += run;
-            }
+            uint64_t pages_read = 0, bytes_read = 0;
+            if (!c.ssd->fetch_ssd_misses(c, sp_i, h_n_u, active_len, pages_read, bytes_read)) return false;
             if (cudaMemcpyAsync(c.ssd->fetch_slot_map, c.ssd->host_map_buf, (std::size_t) h_n_u * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, st) != cudaSuccess) {
                 return false;
@@ -2424,7 +2867,7 @@ bool kv_ssd_spill_selftest(std::string& err) {
     // End-to-end E12 + W2-2 parity test: write 512 tokens into Q8_0 KV with L0=64, L1=64, ssd_ram=128
     // so tokens [64..384) are EVICTED from both VRAM L0/L1 and Host RAM ring and live ONLY on SSD!
     // Gather DSA selection spanning L0 + cold SSD + L1 and verify 100% byte-exact match against full-VRAM KV!
-    constexpr int kBlocks = 1, kLora = 512, kRot = 64, kMaxTok = 512, kRes = 128;
+    constexpr int kBlocks = 1, kLora = 512, kRot = 64, kMaxTok = 560, kRes = 128;
     const std::vector<uint8_t> no_swa(kBlocks, 0);
     KvCache ref_kv, ssd_kv;
     if (!kv_cache_init_swa(ref_kv, kBlocks, kLora, kRot, kMaxTok, kKvQ8, no_swa, 0, err, false, 0)) return false;
@@ -2448,19 +2891,39 @@ bool kv_ssd_spill_selftest(std::string& err) {
         err = "kv_ssd_spill_selftest: alloc failed";
         return false;
     }
-    for (int pos = 0; pos < kMaxTok; pos += 64) {
+    const uint64_t writes_before_ram = g_kv_ssd_pages_written.load(std::memory_order_relaxed);
+    for (int pos = 0; pos < 128; pos += 64) {
         if (!kv_cache_append(ref_kv, 0, pos, d_lat + (std::size_t) pos * kLora, d_pe + (std::size_t) pos * kRot, 64, err, nullptr) ||
             !kv_cache_append(ssd_kv, 0, pos, d_lat + (std::size_t) pos * kLora, d_pe + (std::size_t) pos * kRot, 64, err, nullptr)) {
-            cudaFree(d_lat); cudaFree(d_pe);
-            return false;
+            cudaFree(d_lat); cudaFree(d_pe); return false;
         }
     }
-    // Select 32 cells spanning L0 [0..15], strictly SSD-only [120..127] & [240..247], and L1 [504..511]!
+    // Verify DRAM-first lazy write-back: 0 SSD writes while active_len <= ssd_ram_cells.
+    if (ssd_kv.ssd->tracks[0].evicted_end != 0 ||
+        g_kv_ssd_pages_written.load(std::memory_order_relaxed) != writes_before_ram) {
+        cudaFree(d_lat); cudaFree(d_pe);
+        err = "kv_ssd_spill_selftest: unexpected SSD write while fitting in RAM ring";
+        return false;
+    }
+    for (int pos = 128; pos < 512; pos += 64) {
+        if (!kv_cache_append(ref_kv, 0, pos, d_lat + (std::size_t) pos * kLora, d_pe + (std::size_t) pos * kRot, 64, err, nullptr) ||
+            !kv_cache_append(ssd_kv, 0, pos, d_lat + (std::size_t) pos * kLora, d_pe + (std::size_t) pos * kRot, 64, err, nullptr)) {
+            cudaFree(d_lat); cudaFree(d_pe); return false;
+        }
+    }
+    // Append 16 single-token decode steps so [384..400) sit in the partial 64-row write-combining DRAM buffer!
+    for (int pos = 512; pos < 528; ++pos) {
+        if (!kv_cache_append(ref_kv, 0, pos, d_lat + (std::size_t) pos * kLora, d_pe + (std::size_t) pos * kRot, 1, err, nullptr) ||
+            !kv_cache_append(ssd_kv, 0, pos, d_lat + (std::size_t) pos * kLora, d_pe + (std::size_t) pos * kRot, 1, err, nullptr)) {
+            cudaFree(d_lat); cudaFree(d_pe); return false;
+        }
+    }
+    // Unsorted selection spanning L0 [0..15], disk blocks [120..303], partial wb_buf [384..395], and L1 [520..527].
     const std::vector<int32_t> sel = {
-        0, 1, 2, 3, 12, 13, 14, 15,
-        120, 121, 122, 123, 240, 241, 242, 243,
-        244, 245, 246, 247, 300, 301, 302, 303,
-        504, 505, 506, 507, 508, 509, 510, 511
+        300, 301, 302, 303, 120, 121, 122, 123,
+        0, 1, 2, 3, 240, 241, 242, 243,
+        384, 385, 390, 395, 244, 245, 246, 247,
+        520, 521, 522, 523, 524, 525, 526, 527
     };
     const uint64_t before_pages = g_kv_ssd_pages_fetched.load(std::memory_order_relaxed);
     if (cudaMalloc(&d_sel, sel.size() * sizeof(int32_t)) != cudaSuccess ||
@@ -2472,7 +2935,7 @@ bool kv_ssd_spill_selftest(std::string& err) {
     const void *g_lat = nullptr, *g_pe = nullptr;
     const int32_t* g_pos = nullptr;
     int g_n = 0;
-    const bool ok = kv_cache_3zone_gather(ssd_kv, 0, d_sel, (int) sel.size(), kMaxTok, g_lat, g_pe, g_pos, g_n, nullptr);
+    const bool ok = kv_cache_3zone_gather(ssd_kv, 0, d_sel, (int) sel.size(), 528, g_lat, g_pe, g_pos, g_n, nullptr);
     const std::size_t lat_rb = kv_cache_lat_row_bytes(kLora, kKvQ8, kRot);
     const std::size_t pe_rb = kv_cache_pe_row_bytes(kRot, kKvQ8);
     std::vector<unsigned char> got_lat(sel.size() * lat_rb), got_pe(sel.size() * pe_rb);
@@ -2501,6 +2964,122 @@ bool kv_ssd_spill_selftest(std::string& err) {
     if (match && after_pages <= before_pages) {
         match = false;
         err = "kv_ssd_spill_selftest: expected SSD pages fetched > 0";
+    }
+    // Helper to gather a selection at `active_len` and compare every byte against `ref_all_*`.
+    auto verify_sel = [&](const std::vector<int32_t>& qsel, int active_len, const char* tag) -> bool {
+        int32_t* d_qsel = nullptr;
+        if (cudaMalloc(&d_qsel, qsel.size() * sizeof(int32_t)) != cudaSuccess ||
+            cudaMemcpy(d_qsel, qsel.data(), qsel.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (d_qsel) cudaFree(d_qsel);
+            err = std::string("kv_ssd_spill_selftest (") + tag + "): d_qsel alloc failed";
+            return false;
+        }
+        const void *qlat = nullptr, *qpe = nullptr;
+        const int32_t* qpos = nullptr;
+        int qn = 0;
+        std::vector<unsigned char> gl(qsel.size() * lat_rb), gp(qsel.size() * pe_rb);
+        std::vector<int32_t> gpos(qsel.size());
+        bool ok_q = kv_cache_3zone_gather(ssd_kv, 0, d_qsel, (int) qsel.size(), active_len, qlat, qpe, qpos, qn, nullptr) &&
+                    qn == (int) qsel.size() &&
+                    cudaDeviceSynchronize() == cudaSuccess &&
+                    cudaMemcpy(gl.data(), qlat, gl.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(gp.data(), qpe, gp.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(gpos.data(), qpos, gpos.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+        cudaFree(d_qsel);
+        if (!ok_q) {
+            err = std::string("kv_ssd_spill_selftest (") + tag + "): gather failed";
+            return false;
+        }
+        for (std::size_t i = 0; i < qsel.size(); ++i) {
+            const int p = qsel[i];
+            if (gpos[i] != p ||
+                std::memcmp(gl.data() + i * lat_rb, ref_all_lat.data() + (std::size_t) p * lat_rb, lat_rb) != 0 ||
+                std::memcmp(gp.data() + i * pe_rb, ref_all_pe.data() + (std::size_t) p * pe_rb, pe_rb) != 0) {
+                err = std::string("kv_ssd_spill_selftest (") + tag + "): byte mismatch at pos " + std::to_string(p);
+                return false;
+            }
+        }
+        return true;
+    };
+    // 2. Early prefill sub-batch residency: active_len=408 while ring holds [400..527] -> [280..399] must come from SSD/wb_buf.
+    if (match) {
+        match = verify_sel({280, 320, 359, 360, 383, 384, 395, 399, 400, 407}, 408, "prefill_subbatch");
+    }
+    // 3. Rewind above evicted_end (528 -> 480): rows [352..399] were already evicted; ring holds [400..479].
+    if (match) {
+        if (!kv_cache_swa_truncate(ssd_kv, 480, nullptr)) {
+            match = false;
+            err = "kv_ssd_spill_selftest: truncate to 480 failed";
+        } else {
+            match = verify_sel({120, 352, 360, 383, 384, 399, 400, 440, 479}, 480, "rewind_480");
+        }
+    }
+    // 4. Non-block-aligned rewind into committed block 5 (480 -> 350): preserve prefix [320..349], reappend [350..460), verify all.
+    if (match) {
+        if (!kv_cache_swa_truncate(ssd_kv, 350, nullptr)) {
+            match = false;
+            err = "kv_ssd_spill_selftest: truncate to 350 failed";
+        } else {
+            match = verify_sel({120, 319, 320, 335, 349}, 350, "rewind_350_prefix");
+        }
+    }
+    if (match) {
+        // Re-append distinct rows at [350..460) to both ref_kv and ssd_kv so block 5 [320..383] is rewritten across the boundary.
+        for (int t = 350; t < 460; ++t) {
+            for (int i = 0; i < kLora; ++i) h_lat[(std::size_t) t * kLora + i] = std::cos(0.023f * (t * 11 + i));
+            for (int i = 0; i < kRot; ++i)  h_pe[(std::size_t) t * kRot + i]   = std::sin(0.029f * (t * 13 + i));
+        }
+        if (cudaMemcpy(d_lat + (std::size_t) 350 * kLora, h_lat.data() + (std::size_t) 350 * kLora,
+                       (std::size_t) 110 * kLora * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_pe + (std::size_t) 350 * kRot, h_pe.data() + (std::size_t) 350 * kRot,
+                       (std::size_t) 110 * kRot * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            match = false;
+            err = "kv_ssd_spill_selftest: reappend upload failed";
+        } else {
+            for (int pos = 350; pos < 460; pos += 22) {
+                if (!kv_cache_append(ref_kv, 0, pos, d_lat + (std::size_t) pos * kLora, d_pe + (std::size_t) pos * kRot, 22, err, nullptr) ||
+                    !kv_cache_append(ssd_kv, 0, pos, d_lat + (std::size_t) pos * kLora, d_pe + (std::size_t) pos * kRot, 22, err, nullptr)) {
+                    match = false;
+                    break;
+                }
+            }
+            // Append 64 more rows [460..524) so block 5 [320..383] flushes back to SSD with retained [320..349] + new [350..383].
+            if (match &&
+                (!kv_cache_append(ref_kv, 0, 460, d_lat + (std::size_t) 460 * kLora, d_pe + (std::size_t) 460 * kRot, 64, err, nullptr) ||
+                 !kv_cache_append(ssd_kv, 0, 460, d_lat + (std::size_t) 460 * kLora, d_pe + (std::size_t) 460 * kRot, 64, err, nullptr))) {
+                match = false;
+            }
+            if (match &&
+                (cudaDeviceSynchronize() != cudaSuccess ||
+                 cudaMemcpy(ref_all_lat.data(), ref_kv.kv_cmpr[0], ref_all_lat.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                 cudaMemcpy(ref_all_pe.data(), ref_kv.k_pe[0], ref_all_pe.size(), cudaMemcpyDeviceToHost) != cudaSuccess)) {
+                match = false;
+                err = "kv_ssd_spill_selftest: ref refresh failed";
+            }
+            if (match) {
+                match = verify_sel({120, 319, 320, 321, 348, 349, 350, 351, 383, 384, 395, 459, 523}, 524, "reappend_after_350");
+            }
+        }
+    }
+    // 5. Fault-injection recovery: latched w_error fails gather, rewind_all(0) clears it cleanly.
+    if (match) {
+        { std::lock_guard<std::mutex> lk(ssd_kv.ssd->w_mu); ssd_kv.ssd->w_error = true; }
+        const void *elat = nullptr, *epe = nullptr;
+        const int32_t* epos = nullptr;
+        int en = 0;
+        if (kv_cache_3zone_gather(ssd_kv, 0, d_sel, (int) sel.size(), 524, elat, epe, epos, en, nullptr)) {
+            match = false;
+            err = "kv_ssd_spill_selftest: gather succeeded despite latched w_error";
+        } else if (!kv_cache_swa_truncate(ssd_kv, 0, nullptr)) {
+            match = false;
+            err = "kv_ssd_spill_selftest: truncate(0) failed during error recovery";
+        } else {
+            std::lock_guard<std::mutex> lk(ssd_kv.ssd->w_mu);
+            if (ssd_kv.ssd->w_error) {
+                match = false;
+                err = "kv_ssd_spill_selftest: truncate(0) did not clear w_error";
+            }
+        }
     }
     cudaFree(d_lat); cudaFree(d_pe); cudaFree(d_sel);
     return match;

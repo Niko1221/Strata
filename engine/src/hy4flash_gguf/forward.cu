@@ -13123,6 +13123,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 block_d_n_kv = nullptr;
                                 sel = nullptr;
                                 n_sel = 0;
+                            } else if (opt.cache->ssd_spill) {
+                                err = "forward: E12 SSD 3-zone gather failed at block " + std::to_string(il);
+                                return false;
                             }
                         } else if (nt >= 2 && nt <= 8 && (pq_merged || opt.cache->ssd_spill) && max_sel > 0 &&
                                    n_sel <= KvCache::kGatherCap && n_sel * nt <= opt.cache->gather_cap) {
@@ -13144,6 +13147,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 block_kv_stride = g_stride;
                                 block_d_n_kv = nullptr;
                                 if (pq_merged) pq_use.n_kv = const_cast<int32_t*>(g_pq_n_kv);
+                            } else if (opt.cache->ssd_spill) {
+                                err = "forward: E12 SSD 3-zone gather batch failed at block " + std::to_string(il);
+                                return false;
                             }
                         }
                     }
