@@ -2,6 +2,7 @@
 // advances only the sequence selected by its row. No GPU or pack is needed.
 #undef NDEBUG
 #include "strata/core/serve_stop_bound.hpp"
+#include "ncx_batch_plan.hpp"
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -11,7 +12,7 @@
 #include <functional>
 #include <vector>
 
-constexpr int NCX_MAX_SLOTS = 4, VOCAB = 128;
+constexpr int NCX_MAX_SLOTS = ncx::max_request_slots, VOCAB = 128;
 static double clock_s = 0;
 static double now_s() { return clock_s; }
 
@@ -111,7 +112,84 @@ struct NcxBatchSampler {
 
 #include "ncx_batch.inc"
 
+static void test_builder_window() {
+    using namespace strata::execution;
+    constexpr auto& model = strata::models::nemochonk::kDescriptor;
+    constexpr int total_experts = model.moe.moe_layers * model.moe.num_experts;
+    const ExecutionBudget budget{512, 30ull << 30, 29ull << 30};
+    for (int n = 2; n <= NCX_MAX_SLOTS; ++n) {
+        const auto result = ncx::build_bf16_plan(n, budget, {total_experts, false, 7600}, true);
+        assert(result && result.plan.family == strata::models::FamilyId::nemochonk_nano);
+        assert(result.plan.verification.kernel == Kernel::slot_rows);
+        assert(result.plan.verification.rows == n);
+        assert(result.plan.execution.sequences == n && result.plan.execution.decode_rows == n);
+        assert(!result.plan.execution.split());
+        assert(result.plan.runtime_policy.kv_format() == strata::memory::KvFormat::Bf16);
+        assert(!result.plan.all_resident);
+    }
+    assert(!ncx::build_bf16_plan(2, budget, {10, false, 8}, false));
+    ExecutionRequest req{};
+    req.backend = Backend::cuda;
+    req.sequences = 2;
+    const auto caps = ncx::text_capabilities(true, true);
+    req.required.mixed_step = true;
+    assert(!resolve_execution(caps, req, 4));
+    req.required.mixed_step = false;
+    req.drafter = DrafterKind::dmtp;
+    req.draft_tokens = 1;
+    assert(!resolve_execution(caps, req, 4));
+    // A partial placement must leave space for the allocator's minimum pool.
+    for (int slots = 0; slots < 8; ++slots)
+        assert(!ncx::build_bf16_plan(4, budget, {total_experts, false, slots}, true));
+    assert(ncx::build_bf16_plan(4, budget, {total_experts, false, 8}, true));
+    const auto whole = ncx::build_bf16_plan(2, budget, {total_experts, true, 0}, true);
+    assert(whole && whole.plan.all_resident);
+    // A shrinkable pool is still a pool even if all expert slots fit at startup.
+    const auto pooled = ncx::build_bf16_plan(2, budget, {total_experts, false, total_experts}, true);
+    assert(pooled && !pooled.plan.all_resident);
+    assert(!ncx::build_bf16_plan(2, budget, {total_experts, true, 8}, true));
+    assert(!ncx::build_bf16_plan(0, budget, {10, false, 8}, true));
+    assert(!ncx::build_bf16_plan(5, budget, {10, false, 8}, true));
+    assert(!ncx::build_bf16_plan(2, budget, {10, false, 11}, true));
+    assert(ncx::build_bf16_plan(4, {3, 10, 8}, {10, false, 8}, true).error == BuildError::unsupported_execution);
+    assert(ncx::build_bf16_plan(4, {4, 10, 11}, {10, false, 8}, true).error == BuildError::budget_exhausted);
+}
+
+static void test_serial_and_placement() {
+    using namespace strata::execution;
+    for (bool growing : {false, true}) {
+        const auto serial = ncx::build_bf16_plan(1, {1, 100, 90}, {10, true, 0}, growing);
+        assert(serial && serial.plan.verification.kernel == Kernel::gen);
+        assert(serial.plan.execution.sequences == 1 && serial.plan.execution.decode_rows == 1);
+        assert(serial.plan.all_resident);
+        const auto caps = ncx::text_capabilities(false, growing);
+        assert(caps.features.grow_kv == growing && !caps.features.yield_prefill);
+        ExecutionRequest req{};
+        req.backend = Backend::cuda;
+        req.sequences = 2;
+        assert(!resolve_execution(caps, req, 4));
+    }
+    constexpr double byte = 1.0 / (1ull << 30);
+    assert(ncx::full_fits(24, 20, 4));
+    assert(!ncx::full_fits(24, 20, 4 + byte));
+    assert(!ncx::full_fits(20, 20, 0));  // FULL also needs the allocator's 64 MiB margin
+    // Four 1 GiB contexts, 128 MiB per expert. A one-byte deficit loses the eighth slot.
+    assert(ncx::pool_capacity(5 - 4, 128u << 20, 16) == 8);
+    assert(ncx::pool_capacity(5 - 4 - byte, 128u << 20, 16) == 7);
+    assert(ncx::pool_capacity(-1, 128u << 20, 16) == 0);
+    assert(ncx::pool_capacity(5, 0, 16) == 0);
+    assert(ncx::reserve_gib(0.375, 32768, 0) == 32);
+    assert(ncx::reserve_gib(0.375, 0, 0) == 0);
+    assert(ncx::reserve_gib(0.375, 4096, 16) == 0.375);
+    assert(ncx::logits_rows(15, false, true) == 8);
+    assert(ncx::logits_rows(16, false, true) == 16);
+    assert(ncx::logits_rows(16, false, false) == 8);
+    assert(ncx::logits_rows(512, true, true) == 128);
+}
+
 int main() {
+    test_builder_window();
+    test_serial_and_placement();
     Engine e;
     std::vector<float> scratch;
     std::atomic<uint64_t> cancel[NCX_MAX_SLOTS]{}, stop{0};
