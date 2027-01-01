@@ -108,7 +108,7 @@ struct KvCache::SsdSpillState {
         }
     };
 
-    struct WriteJob { int sp_i = 0, blk0 = 0, n_blks = 0; AlignedBuf buf; };
+    struct WriteJob { int sp_i = 0, blk0 = 0, n_blks = 0; AlignedBuf buf; std::size_t charged_bytes = 0; };
     struct ReadRun  { uint64_t off = 0; std::size_t len = 0; int miss_beg = 0, miss_end = 0; };
     struct SparseTrack {
         int written_end = 0, evicted_end = 0, queued_blk_end = 0, wb_blk = -1, wb_count = 0;
@@ -330,16 +330,29 @@ struct KvCache::SsdSpillState {
         (void) b.ensure(need); return b;
     }
 
-    void enqueue_blocks(int sp_i, int blk0, int n_blks, AlignedBuf&& buf) {
+    bool enqueue_blocks(int sp_i, int blk0, int n_blks, AlignedBuf& buf) {
         const std::size_t bytes = static_cast<std::size_t>(n_blks) * blk_stride;
+        const std::size_t charge = std::max(bytes, buf.cap);
         {
             std::unique_lock<std::mutex> lk(w_mu);
-            w_done_cv.wait(lk, [this, bytes] {
-                return w_stop || w_queued_bytes == 0 || (w_queued_bytes + bytes <= kMaxQueuedBytes);
+            w_done_cv.wait(lk, [this, charge] {
+                return w_stop || w_queued_bytes == 0 || (w_queued_bytes + charge <= kMaxQueuedBytes);
             });
-            w_queued_bytes += bytes; w_queue.push_back(WriteJob{sp_i, blk0, n_blks, std::move(buf)});
+            if (w_stop) {
+                w_error = true;
+                return false;
+            }
+            try {
+                w_queue.push_back(WriteJob{sp_i, blk0, n_blks, {}, charge});
+            } catch (...) {
+                w_error = true;
+                return false;
+            }
+            w_queue.back().buf = std::move(buf);
+            w_queued_bytes += charge;
         }
         w_cv.notify_one();
+        return true;
     }
 
     void writer_loop() {
@@ -360,7 +373,7 @@ struct KvCache::SsdSpillState {
             {
                 std::lock_guard<std::mutex> lk(w_mu);
                 if (!ok) w_error = true;
-                w_queued_bytes = (w_queued_bytes >= bytes) ? (w_queued_bytes - bytes) : 0;
+                w_queued_bytes = (w_queued_bytes >= job.charged_bytes) ? (w_queued_bytes - job.charged_bytes) : 0;
                 if (w_pool.size() < 16 && w_pool_bytes + job.buf.cap <= kMaxPoolBytes) {
                     w_pool_bytes += job.buf.cap;
                     w_pool.push_back(std::move(job.buf));
@@ -439,6 +452,66 @@ struct KvCache::SsdSpillState {
         return ok;
     }
 
+    // Reconstruct evicted rows [0..min(keep_len, evicted_end)) back into host RAM after a deep
+    // rewind to keep_len <= ssd_ram_cells, so both direct host attention and L1 mirroring see
+    // contiguous authoritative rows [0..keep_len) and evicted_end resets to 0.
+    bool restore_ram_prefix(const KvCache& c, int block, int sp_i, int keep_len) {
+        if (keep_len <= 0 || keep_len > c.ssd_ram_cells) return true;
+        SparseTrack& tr = tracks[static_cast<std::size_t>(sp_i)];
+        if (tr.evicted_end <= 0) return true;
+        const int restore_end = std::min(keep_len, tr.evicted_end);
+        if (tr.queued_blk_end > 0) drain_writer();
+        {
+            std::lock_guard<std::mutex> lk(w_mu);
+            if (w_error) return false;
+        }
+        const int full_blks = restore_end / kBlockRows;
+        const int full_rows = full_blks * kBlockRows;
+        auto* h_lat = static_cast<unsigned char*>(c.host_kv_cmpr[static_cast<std::size_t>(block)]);
+        auto* h_pe = static_cast<unsigned char*>(c.host_k_pe[static_cast<std::size_t>(block)]);
+        if (full_blks > 0) {
+            if (disk_blk_end[static_cast<std::size_t>(sp_i)].load(std::memory_order_acquire) < full_rows ||
+                !read_scratch[0].ensure(blk_stride)) {
+                std::lock_guard<std::mutex> lk(w_mu);
+                w_error = true;
+                return false;
+            }
+            for (int blk = 0; blk < full_blks; ++blk) {
+                if (!pread_at(block_offset(sp_i, blk), read_scratch[0].ptr, blk_stride)) {
+                    std::lock_guard<std::mutex> lk(w_mu);
+                    w_error = true;
+                    return false;
+                }
+                for (int r = 0; r < kBlockRows; ++r) {
+                    const int p = blk * kBlockRows + r;
+                    const unsigned char* src = read_scratch[0].ptr + static_cast<std::size_t>(r) * row_bytes;
+                    std::memcpy(h_lat + static_cast<std::size_t>(p) * lat_rb, src, lat_rb);
+                    std::memcpy(h_pe + static_cast<std::size_t>(p) * pe_rb, src + lat_rb, pe_rb);
+                }
+            }
+        }
+        const int rem = restore_end - full_rows;
+        if (rem > 0) {
+            if (tr.wb_blk != full_blks || tr.wb_count < rem || !tr.wb_buf.ptr) {
+                std::lock_guard<std::mutex> lk(w_mu);
+                w_error = true;
+                return false;
+            }
+            for (int r = 0; r < rem; ++r) {
+                const int p = full_rows + r;
+                const unsigned char* src = tr.wb_buf.ptr + static_cast<std::size_t>(r) * row_bytes;
+                std::memcpy(h_lat + static_cast<std::size_t>(p) * lat_rb, src, lat_rb);
+                std::memcpy(h_pe + static_cast<std::size_t>(p) * pe_rb, src + lat_rb, pe_rb);
+            }
+        }
+        tr.evicted_end = 0;
+        tr.queued_blk_end = 0;
+        tr.wb_blk = -1;
+        tr.wb_count = 0;
+        disk_blk_end[static_cast<std::size_t>(sp_i)].store(0, std::memory_order_release);
+        return true;
+    }
+
     void pack_row(const KvCache& c, int block, int p, int ram_cells, unsigned char* dst) const noexcept {
         const std::size_t hslot = static_cast<std::size_t>(p % ram_cells);
         std::memcpy(dst, static_cast<const unsigned char*>(c.host_kv_cmpr[(std::size_t) block]) + hslot * lat_rb, lat_rb);
@@ -457,8 +530,14 @@ struct KvCache::SsdSpillState {
             if (w_error) return false;
         }
         if (!synced) {
-            if (tr.ev_armed && tr.write_ev) (void) cudaEventSynchronize(tr.write_ev);
-            else (void) cudaDeviceSynchronize();
+            const cudaError_t sync_err = (tr.ev_armed && tr.write_ev)
+                ? cudaEventSynchronize(tr.write_ev)
+                : cudaDeviceSynchronize();
+            if (sync_err != cudaSuccess) {
+                std::lock_guard<std::mutex> lk(w_mu);
+                w_error = true;
+                return false;
+            }
         }
         const std::size_t used = static_cast<std::size_t>(kBlockRows) * row_bytes;
         while (tr.evicted_end < evict_target) {
@@ -473,7 +552,7 @@ struct KvCache::SsdSpillState {
                             pack_row(c, block, p0 + bi * kBlockRows + r, ram_cells, bdst + (std::size_t) r * row_bytes);
                         if (blk_stride > used) std::memset(bdst + used, 0, blk_stride - used);
                     }
-                    enqueue_blocks(sp_i, blk, n_full, std::move(job_buf));
+                    if (!enqueue_blocks(sp_i, blk, n_full, job_buf)) return false;
                     tr.queued_blk_end = (blk + n_full) * kBlockRows;
                     tr.evicted_end = p0 + n_full * kBlockRows;
                     continue;
@@ -496,9 +575,8 @@ struct KvCache::SsdSpillState {
                 if (blk_stride > used) std::memset(tr.wb_buf.ptr + used, 0, blk_stride - used);
                 AlignedBuf next_wb = acquire_write_buf(blk_stride);
                 if (next_wb.ptr) {
-                    AlignedBuf ready = std::move(tr.wb_buf);
+                    if (!enqueue_blocks(sp_i, blk, 1, tr.wb_buf)) return false;
                     tr.wb_buf = std::move(next_wb);
-                    enqueue_blocks(sp_i, blk, 1, std::move(ready));
                 } else {
                     // Drain earlier queued blocks first so inline fallback never overtakes FIFO order.
                     drain_writer();
@@ -1173,6 +1251,9 @@ __global__ void mirror_resident_rows_k(const unsigned char* src_lat, const unsig
     if (p < (long long) l0_cells) {
         dst_slot = p;
     } else if (l1_cells > 0) {
+        // When an append spans more than l1_cells rows, only the final l1_cells rows survive in
+        // the circular L1 ring; skipping older rows prevents concurrent blocks from racing on the same rslot.
+        if (n_tok > l1_cells && t < n_tok - l1_cells) return;
         const int rslot = (int) ((p - (long long) l0_cells) % (long long) l1_cells);
         dst_slot = (long long) l0_cells + rslot;
         if (threadIdx.x == 0 && l1_pos != nullptr) l1_pos[rslot] = (int32_t) p;
@@ -1878,6 +1959,8 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
                 if (c.gather_sel_local) { cudaFree(c.gather_sel_local); c.gather_sel_local = nullptr; }
                 if (c.gather_n_unique) { cudaFree(c.gather_n_unique); c.gather_n_unique = nullptr; }
                 if (c.gather_pq_n_kv) { cudaFree(c.gather_pq_n_kv); c.gather_pq_n_kv = nullptr; }
+                // E12 SSD spill requires the 3-zone gather slab once the compact host ring wraps.
+                if (ssd_st != nullptr) ok = false;
             }
         }
         if (ok) {
@@ -1885,6 +1968,7 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
             c.resident_cells = resident_cells;
             c.res_l0_cells = l0_cells;
             c.res_l1_cells = l1_cells;
+            c.res_l1_wrapped = false;
             c.ssd_spill = (ssd_st != nullptr);
             c.ssd_ram_cells = c.ssd_spill ? host_cells : 0;
             c.ssd = ssd_st;
@@ -2067,11 +2151,20 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
     return true;
 }
 
+bool KvCache::ssd_has_evicted(int b) const noexcept {
+    if (!ssd_spill || ssd == nullptr || b < 0 ||
+        static_cast<std::size_t>(b) >= ssd->block_to_sparse.size()) return false;
+    const int sp_i = ssd->block_to_sparse[static_cast<std::size_t>(b)];
+    if (sp_i < 0 || static_cast<std::size_t>(sp_i) >= ssd->tracks.size()) return false;
+    return ssd->tracks[static_cast<std::size_t>(sp_i)].evicted_end > 0;
+}
+
 bool kv_cache_reset(KvCache& c, void* stream) {
     c.len = 0;
     c.ring_valid_lo = 0;
     c.rb_base = -1;
     c.rb_count = 0;
+    c.res_l1_wrapped = false;
     const auto st = static_cast<cudaStream_t>(stream);
     for (int b = 0; b < c.n_blocks; ++b) {
         if (c.block_is_ring(b)) {
@@ -2118,7 +2211,39 @@ bool kv_cache_swa_truncate(KvCache& c, int keep_len, void* stream) {
             c.dfly_slab_anchor_pos[i] = -1;
         }
     }
-    if (c.ssd != nullptr && !c.ssd->rewind_all(keep_len)) return false;
+    if (c.ssd != nullptr) {
+        if (keep_len > 0 && keep_len <= c.ssd_ram_cells && cudaStreamSynchronize(st) != cudaSuccess) return false;
+        if (!c.ssd->rewind_all(keep_len)) return false;
+        if (keep_len > 0 && keep_len <= c.ssd_ram_cells) {
+            for (int b = 0; b < c.n_blocks; ++b) {
+                if (c.block_is_ring(b)) continue;
+                const int sp_i = (static_cast<std::size_t>(b) < c.ssd->block_to_sparse.size())
+                                     ? c.ssd->block_to_sparse[static_cast<std::size_t>(b)] : -1;
+                if (sp_i >= 0 && !c.ssd->restore_ram_prefix(c, b, sp_i, keep_len)) return false;
+            }
+        }
+    }
+    if (c.resident_streaming && c.res_l1_wrapped && keep_len <= c.resident_cells &&
+        (!c.ssd_spill || keep_len <= c.ssd_ram_cells)) {
+        if (keep_len > c.res_l0_cells && c.res_l1_cells > 0) {
+            const std::size_t lat_rb = kv_cache_lat_row_bytes(c.kv_lora, c.format, c.n_rot);
+            const std::size_t pe_rb = kv_cache_pe_row_bytes(c.n_rot, c.format);
+            const int cnt = keep_len - c.res_l0_cells;
+            for (int b = 0; b < c.n_blocks; ++b) {
+                if (c.block_is_ring(b) || static_cast<std::size_t>(b) >= c.res_kv_cmpr.size() ||
+                    c.res_kv_cmpr[static_cast<std::size_t>(b)] == nullptr) continue;
+                mirror_resident_rows_k<<<(unsigned) cnt, 256, 0, st>>>(
+                    static_cast<const unsigned char*>(c.kv_cmpr[static_cast<std::size_t>(b)]),
+                    static_cast<const unsigned char*>(c.k_pe[static_cast<std::size_t>(b)]),
+                    static_cast<unsigned char*>(c.res_kv_cmpr[static_cast<std::size_t>(b)]),
+                    static_cast<unsigned char*>(c.res_k_pe[static_cast<std::size_t>(b)]),
+                    c.res_l1_pos[static_cast<std::size_t>(b)],
+                    lat_rb, pe_rb, nullptr, c.res_l0_cells, cnt, c.res_l0_cells, c.res_l1_cells,
+                    c.ssd_spill ? c.ssd_ram_cells : 0);
+            }
+        }
+        c.res_l1_wrapped = false;
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2457,6 +2582,7 @@ bool kv_cache_append_dev(KvCache& c, int block, const int32_t* d_at, const float
             lat_rb, pe_rb, d_at, 0, n_tok, c.res_l0_cells, c.res_l1_cells,
             c.ssd_spill ? c.ssd_ram_cells : 0);
         if (ssd_sp_i >= 0 && ssd_h_at >= 0) {
+            if (ssd_h_at + n_tok > c.resident_cells) c.res_l1_wrapped = true;
             c.ssd->mark_appended(ssd_sp_i, ssd_h_at, n_tok, st);
         }
     }
@@ -2631,6 +2757,7 @@ bool kv_cache_append(KvCache& c, int block, int at, const float* kv_cmpr, const 
                 c.ssd->mark_appended(ssd_sp_i, at, n_tok, st);
             }
         }
+        if (at + n_tok > c.resident_cells) c.res_l1_wrapped = true;
     }
     if (cudaGetLastError() != cudaSuccess) {
         err = "kv_cache_append: the copy failed at block " + std::to_string(block);
@@ -2872,6 +2999,10 @@ bool kv_ssd_spill_selftest(std::string& err) {
     KvCache ref_kv, ssd_kv;
     if (!kv_cache_init_swa(ref_kv, kBlocks, kLora, kRot, kMaxTok, kKvQ8, no_swa, 0, err, false, 0)) return false;
     if (!kv_cache_init_swa(ssd_kv, kBlocks, kLora, kRot, kMaxTok, kKvQ8, no_swa, 0, err, false, kRes, true)) return false;
+    if (!ssd_kv.ssd_spill || ssd_kv.ssd == nullptr) {
+        err = "kv_ssd_spill_selftest: E12 SSD spill did not initialize";
+        return false;
+    }
     // Shrink ssd_ram_cells to 128 so [64..384) is strictly SSD-only!
     ssd_kv.ssd_ram_cells = 128;
 
@@ -3057,8 +3188,40 @@ bool kv_ssd_spill_selftest(std::string& err) {
                 err = "kv_ssd_spill_selftest: ref refresh failed";
             }
             if (match) {
-                match = verify_sel({120, 319, 320, 321, 348, 349, 350, 351, 383, 384, 395, 459, 523}, 524, "reappend_after_350");
+                std::vector<int32_t> all_524(524);
+                for (int p = 0; p < 524; ++p) all_524[static_cast<std::size_t>(p)] = p;
+                match = verify_sel(all_524, 524, "reappend_after_350_all524");
             }
+        }
+    }
+    // 4b. Deep rewind below resident_cells/ssd_ram_cells (524 -> 100): restores RAM + L1 and clears res_l1_wrapped.
+    if (match) {
+        if (!kv_cache_swa_truncate(ssd_kv, 100, nullptr)) {
+            match = false;
+            err = "kv_ssd_spill_selftest: deep truncate to 100 failed";
+        } else if (ssd_kv.res_l1_wrapped || ssd_kv.ssd_has_evicted(0)) {
+            match = false;
+            err = "kv_ssd_spill_selftest: deep truncate to 100 did not restore resident/RAM prefix";
+        } else {
+            std::vector<int32_t> all_100(100);
+            for (int p = 0; p < 100; ++p) all_100[static_cast<std::size_t>(p)] = p;
+            match = verify_sel(all_100, 100, "deep_rewind_100");
+        }
+    }
+    // 4c. Oversized single-call append (n_tok = 200 > ssd_ram_cells = 128, > res_l1_cells = 64).
+    if (match) {
+        if (!kv_cache_swa_truncate(ssd_kv, 0, nullptr) ||
+            !kv_cache_append(ref_kv, 0, 0, d_lat, d_pe, 200, err, nullptr) ||
+            !kv_cache_append(ssd_kv, 0, 0, d_lat, d_pe, 200, err, nullptr) ||
+            cudaDeviceSynchronize() != cudaSuccess ||
+            cudaMemcpy(ref_all_lat.data(), ref_kv.kv_cmpr[0], (std::size_t) 200 * lat_rb, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(ref_all_pe.data(), ref_kv.k_pe[0], (std::size_t) 200 * pe_rb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            match = false;
+            if (err.empty()) err = "kv_ssd_spill_selftest: oversized append failed";
+        } else {
+            std::vector<int32_t> all_200(200);
+            for (int p = 0; p < 200; ++p) all_200[static_cast<std::size_t>(p)] = p;
+            match = verify_sel(all_200, 200, "oversized_append_200");
         }
     }
     // 5. Fault-injection recovery: latched w_error fails gather, rewind_all(0) clears it cleanly.

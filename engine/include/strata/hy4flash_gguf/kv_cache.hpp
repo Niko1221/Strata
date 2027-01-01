@@ -34,6 +34,7 @@ struct KvCache {
     int resident_cells = 0;           ///< VRAM resident capacity (`res_l0_cells + res_l1_cells`)
     int res_l0_cells = 0;             ///< W2-2: Zone L0 permanent prefix VRAM slots [0..L0)
     int res_l1_cells = 0;             ///< W2-2: Zone L1 circular recent-token VRAM ring [L0..L0+L1)
+    bool res_l1_wrapped = false;      ///< W2-2: true once any append writes past resident_cells (L1 ring wrapped)
     bool ssd_spill = false;           ///< E12: DSA-indexed cold-KV SSD spill tier active (<=16-24 GB RAM)
     int ssd_ram_cells = 0;            ///< E12: compact pinned host RAM ring when `ssd_spill` is true
     static constexpr int kGatherCap = 2080;         ///< W2-2: 2048 DSA selected + 32 verify/draft slots (DFly slab cap)
@@ -102,6 +103,8 @@ struct KvCache {
     int capacity_of(int b) const {
         return (b >= 0 && static_cast<std::size_t>(b) < block_cap.size()) ? block_cap[static_cast<std::size_t>(b)] : max_tokens;
     }
+    /// True when E12 SSD spill has evicted at least one row from sparse block `b`'s host RAM ring.
+    bool ssd_has_evicted(int b) const noexcept;
 
     ~KvCache();
     KvCache() = default;
@@ -217,7 +220,7 @@ KvResidentDecision kv_resident_plan(double vram_total_gib, double vram_free_gib,
 /// and switches transparently to authoritative pinned host RAM beyond `resident_cells` (bit-exact!).
 inline void kv_cache_active_ptrs(const KvCache& c, int block, int active_len,
                                  const void*& out_lat, const void*& out_pe, int& out_stride) {
-    if (c.resident_streaming && !c.block_is_ring(block) && active_len <= c.resident_cells &&
+    if (c.resident_streaming && !c.res_l1_wrapped && !c.block_is_ring(block) && active_len <= c.resident_cells &&
         static_cast<std::size_t>(block) < c.res_kv_cmpr.size() && c.res_kv_cmpr[(std::size_t) block] != nullptr) {
         out_lat = c.res_kv_cmpr[(std::size_t) block];
         out_pe = c.res_k_pe[(std::size_t) block];
