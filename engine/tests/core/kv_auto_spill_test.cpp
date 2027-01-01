@@ -391,13 +391,24 @@ void test_10908_and_11275_unified_ram_rule() {
     }
 }
 
-#ifdef STRATA_Q4_LITE
 void test_f5_vram_elastic_allows_auto_kv_spill() {
-    // F5: 24 GB RTX 3090 running with --vram-elastic at 64K & 128K must still engage auto KV-spill
-    // so hot MoE experts are protected instead of starving under static full-context KV!
+    // Explicit typed opt-in (allow_vram_elastic_spill) controls --vram-elastic compatibility
+    // independently of the compiled geometry default.
+    {
+        auto in = make_q4_case(24, 131072, 0, 48, 64, 20, false, true);
+        in.vram_elastic = true;
+        in.allow_vram_elastic_spill = false;
+        auto res = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(131072, w, 0); });
+        CHECK(!res.auto_enabled);
+        CHECK(std::strcmp(res.reason, "ineligible") == 0);
+    }
+
+    // F5: 24 GB RTX 3090 running with --vram-elastic and allow_vram_elastic_spill=true at 64K & 128K
+    // must still engage auto KV-spill so hot MoE experts are protected.
     for (const int64_t ctx : {65536LL, 131072LL, 262144LL}) {
         auto in = make_q4_case(24, ctx, 0, 48, 64, 20, false, true);
         in.vram_elastic = true;
+        in.allow_vram_elastic_spill = true;
         auto res = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(ctx, w, 0); });
         CHECK(res.auto_enabled);
         CHECK(res.chosen_kv_resident > 0 && res.chosen_kv_resident < ctx);
@@ -407,6 +418,7 @@ void test_f5_vram_elastic_allows_auto_kv_spill() {
     {
         auto in = make_q4_case(32, 524288, 0, 96, 128, 21, false, true);
         in.vram_elastic = true;
+        in.allow_vram_elastic_spill = true;
         auto res = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(524288, w, 0); });
         CHECK(res.auto_enabled);
         CHECK(res.chosen_expert_slots > res.full_kv_expert_slots);
@@ -442,6 +454,7 @@ void test_windows_wddm_later_host_and_pin_reserve() {
     {
         auto in = make_q4_case(8, 131072, 0, 22, 32, 11, /*is_windows=*/true, /*lazy_linux=*/false);
         in.kv_grow_effective = false;
+        in.host_ceiling.deduct_later_host_from_wddm = true;
         in.host_ceiling.wddm_shared_budget = 15ull * GiB + 819ull * MiB;
         in.host_ceiling.wddm_shared_usage = 0;
         in.host_ceiling.later_host_bytes = 11ull * GiB + 287ull * MiB;
@@ -458,6 +471,7 @@ void test_windows_wddm_later_host_and_pin_reserve() {
         kas::HostKvCeilingInput h{};
         h.host_mem_known = true;
         h.is_windows = true;
+        h.deduct_later_host_from_wddm = true;
         h.total_phys_ram = 64ull * GiB;
         h.avail_host_ram = 50ull * GiB;
         h.later_host_bytes = 21ull * GiB;
@@ -466,11 +480,16 @@ void test_windows_wddm_later_host_and_pin_reserve() {
         const uint64_t cap = kas::compute_host_kv_pin_ceiling(h);
         const uint64_t expected = 32ull * GiB - 3ull * GiB - 800ull * MiB - 21ull * GiB;
         CHECK(cap == expected);
+        // With deduct_later_host_from_wddm=false (flash_next default), WDDM cap is total_phys_ram / 2 - 3 GiB = 29 GiB,
+        // leaving ram_cap = 50 - 21 - 2 = 27 GiB as the tighter ceiling.
+        h.deduct_later_host_from_wddm = false;
+        CHECK(kas::compute_host_kv_pin_ceiling(h) == 27ull * GiB);
     }
 
     // 64 GiB Windows host with ample WDDM headroom beside full experts still allows C1 256K KV spill.
     {
         auto in = make_q4_case(12, 262144, 0, 50, 64, 21, /*is_windows=*/true, /*lazy_linux=*/false);
+        in.host_ceiling.deduct_later_host_from_wddm = true;
         in.host_ceiling.wddm_shared_budget = 31ull * GiB;
         in.host_ceiling.wddm_shared_usage = 512ull * MiB;
         in.host_ceiling.pin_reserve_bytes = 800ull * MiB;
@@ -479,7 +498,6 @@ void test_windows_wddm_later_host_and_pin_reserve() {
         CHECK(res.host_pin_ceiling_bytes >= 5ull * GiB);
     }
 }
-#endif
 
 }  // namespace
 
@@ -489,11 +507,9 @@ int main() {
     test_dflash2_stream_opt_floor();
     test_4tier_host_ram_wddm_ttm_and_uma_guards();
     test_10908_and_11275_unified_ram_rule();
-#ifdef STRATA_Q4_LITE
     test_f5_vram_elastic_allows_auto_kv_spill();
     test_e12_cold_kv_ssd_spill();
     test_windows_wddm_later_host_and_pin_reserve();
-#endif
     std::printf("kv_auto_spill_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

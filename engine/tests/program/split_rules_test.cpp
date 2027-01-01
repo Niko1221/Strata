@@ -310,7 +310,6 @@ int main() {
         };
         CHECK(pick_by_experts_held(tight_pair) == 1);
         CHECK(pick_by_experts_held({}) == 0);
-#ifdef STRATA_Q4_LITE
         // #12247: 2x RX 9070 XT partial residency: K=30 holds 3% more cold experts (13,079) but lower routed mass
         // (97.7%) and slower window (48.5 ms) vs balanced K=19 (12,704 held, 98.1% routed mass, 47.2 ms).
         const std::vector<ExpertsHeldCandidate> rx9070_pair = {
@@ -324,7 +323,6 @@ int main() {
             {{31}, 12262, -17005 * MiB, 29.0, 49.0, 0.783},
         };
         CHECK(pick_by_experts_held(rx9070_uniform) == 0);
-#endif
     }
     if (failed == 0) std::printf("split_rules_test: ok\n");
     return failed ? 1 : 0;
