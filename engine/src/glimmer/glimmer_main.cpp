@@ -3,6 +3,7 @@
 #include "glimmer_engine.hpp"
 #include "glimmer_gguf.hpp"
 #include "glimmer_lanes.hpp"
+#include "glimmer_planner.hpp"
 #include "glimmer_protocol.hpp"
 
 #include <algorithm>
@@ -1711,10 +1712,11 @@ int main(int argc, char** argv) {
                 opts.max_context = std::stoi(argv[++i]);
 #if GLIMMER_CUDA_ENGINE
             } else if (a == "--layer-split" && i + 1 < argc) {
-                std::stringstream ss(argv[++i]);
-                std::string part;
-                opts.layer_counts.clear();
-                while (std::getline(ss, part, ',')) opts.layer_counts.push_back(std::stoi(part));
+                const std::string err = glimmer_parse_layer_counts(argv[++i], opts.layer_counts);
+                if (!err.empty()) {
+                    std::cerr << "FAIL " << err << "\n";
+                    return 2;
+                }
 #endif
             } else if (a == "--split-layer" && i + 1 < argc) {
                 opts.split_layer = std::max(0, std::stoi(argv[++i]));
