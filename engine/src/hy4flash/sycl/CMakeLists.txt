@@ -202,6 +202,7 @@ set(_hy4_fused_cpu_srcs
 if(STRATA_CPU_X86)
   list(APPEND _hy4_fused_cpu_srcs
     "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avx2.cpp"
+    "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avxvnni.cpp"
     "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_vnni.cpp"
   )
 endif()
@@ -223,7 +224,7 @@ target_include_directories(strata_hy4_sycl_host PUBLIC
 )
 target_compile_definitions(strata_hy4_sycl_host PUBLIC HY4S_HAVE_FUSED_GU_CPU=1)
 if(STRATA_CPU_X86)
-  target_compile_definitions(strata_hy4_sycl_host PUBLIC STRATA_OWN_ROWS_X86=1)
+  target_compile_definitions(strata_hy4_sycl_host PUBLIC STRATA_OWN_ROWS_X86=1 STRATA_OWN_ROWS_AVXVNNI=1)
   if(_hy4_msvc_frontend)
     set_source_files_properties(
       "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows.cpp"
@@ -232,6 +233,9 @@ if(STRATA_CPU_X86)
     set_source_files_properties(
       "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avx2.cpp"
       PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:precise;/clang:-ffp-contract=off")
+    set_source_files_properties(
+      "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avxvnni.cpp"
+      PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni;/fp:precise;/clang:-ffp-contract=off")
     set_source_files_properties(
       "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_vnni.cpp"
       PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/fp:precise;/clang:-ffp-contract=off")
@@ -243,6 +247,9 @@ if(STRATA_CPU_X86)
     set_source_files_properties(
       "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avx2.cpp"
       PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(
+      "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avxvnni.cpp"
+      PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni;-ffp-contract=off")
     set_source_files_properties(
       "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_vnni.cpp"
       PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")

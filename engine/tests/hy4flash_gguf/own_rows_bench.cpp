@@ -89,7 +89,7 @@ static int run_pair(int gt, int dt, int nt, bool bench_quant) {
     for (int i = 0; i < dim; ++i) x[i] = std::sin(i * .051f) * 1.7f;
     std::printf("expert %zu bytes (%s/%s, types %d/%d), %d token(s), STRATA_HY4_FLASH_CPU_IQ_SIMD=%d\n",
                 f.bytes, type_name(gt), type_name(dt), gt, dt, nt, rows::iq_simd_enabled() ? 1 : 0);
-    for (rows::Tier tier : {rows::Tier::Scalar, rows::Tier::Avx2, rows::Tier::Vnni}) {
+    for (rows::Tier tier : {rows::Tier::Scalar, rows::Tier::Avx2, rows::Tier::AvxVnni, rows::Tier::Vnni}) {
         if (!rows::available(tier)) continue;
         const rows::Kernels& K = rows::kernels(tier);
         std::vector<std::vector<std::uint8_t>> act(nt, std::vector<std::uint8_t>(static_cast<size_t>(dim / 32) * 40));

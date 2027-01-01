@@ -670,9 +670,9 @@ static void test_limits() {
 int main() {
     test_golden();
     test_half();
-    const rows::Tier tiers[] = {rows::Tier::Scalar, rows::Tier::Avx2, rows::Tier::Vnni};
-    const char* names[] = {"scalar", "avx2", "vnni"};
-    for (int i = 0; i < 3; ++i) {
+    const rows::Tier tiers[] = {rows::Tier::Scalar, rows::Tier::Avx2, rows::Tier::AvxVnni, rows::Tier::Vnni};
+    const char* names[] = {"scalar", "avx2", "avxvnni", "vnni"};
+    for (int i = 0; i < 4; ++i) {
         if (!rows::available(tiers[i])) {
             std::printf("SKIP tier %s (not available on this CPU or build)\n", names[i]);
             continue;

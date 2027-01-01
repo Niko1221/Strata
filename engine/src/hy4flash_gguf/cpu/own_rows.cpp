@@ -811,7 +811,7 @@ const Kernels g_scalar = {
 
 #if defined(STRATA_OWN_ROWS_X86)
 struct CpuFeatures {
-    bool avx2 = false, f16c = false, avx512 = false, vnni = false;
+    bool avx2 = false, f16c = false, avxvnni = false, avx512 = false, vnni = false;
 };
 
 void cpuid_leaf(unsigned leaf, unsigned sub, unsigned r[4]) {
@@ -850,6 +850,11 @@ CpuFeatures probe() {
     unsigned s[4];
     cpuid_leaf(7, 0, s);
     f.avx2 = ((s[1] >> 5) & 1u) && fma;
+    if (s[0] >= 1u) {
+        unsigned s1[4];
+        cpuid_leaf(7, 1, s1);
+        f.avxvnni = f.avx2 && f.f16c && (((s1[0] >> 4) & 1u) != 0u);
+    }
     const bool zmm_state = (x & 0xE0u) == 0xE0u;
     const bool f512 = (s[1] >> 16) & 1u, dq = (s[1] >> 17) & 1u, bw = (s[1] >> 30) & 1u, vl = (s[1] >> 31) & 1u;
     f.avx512 = zmm_state && f512 && dq && bw && vl;
@@ -971,6 +976,9 @@ bool available(Tier tier) {
     if (tier == Tier::Scalar) return true;
 #if defined(STRATA_OWN_ROWS_X86)
     if (tier == Tier::Avx2) return features().avx2 && features().f16c;
+#if defined(STRATA_OWN_ROWS_AVXVNNI)
+    if (tier == Tier::AvxVnni) return features().avxvnni;
+#endif
     if (tier == Tier::Vnni) return features().avx2 && features().f16c && features().vnni;
 #endif
 #if defined(STRATA_OWN_ROWS_ARM64)
@@ -984,6 +992,9 @@ const Kernels& kernels(Tier tier) {
     switch (tier) {
 #if defined(STRATA_OWN_ROWS_X86)
         case Tier::Avx2: return avx2_kernels();
+#if defined(STRATA_OWN_ROWS_AVXVNNI)
+        case Tier::AvxVnni: return avxvnni_kernels();
+#endif
         case Tier::Vnni: return vnni_kernels();
 #endif
 #if defined(STRATA_OWN_ROWS_ARM64)
@@ -999,10 +1010,11 @@ const Kernels& best() {
             const std::string s(e);
             if (s == "scalar") return &g_scalar;
             if (s == "avx2" && available(Tier::Avx2)) return &kernels(Tier::Avx2);
+            if (s == "avxvnni" && available(Tier::AvxVnni)) return &kernels(Tier::AvxVnni);
             if (s == "vnni" && available(Tier::Vnni)) return &kernels(Tier::Vnni);
             if (s == "neon" && available(Tier::Neon)) return &kernels(Tier::Neon);
         }
-        for (Tier t : {Tier::Vnni, Tier::Avx2, Tier::Neon, Tier::Scalar})
+        for (Tier t : {Tier::Vnni, Tier::AvxVnni, Tier::Avx2, Tier::Neon, Tier::Scalar})
             if (available(t)) return &kernels(t);
         return &g_scalar;
     }();

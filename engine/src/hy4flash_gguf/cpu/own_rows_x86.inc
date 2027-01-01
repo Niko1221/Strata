@@ -16,6 +16,9 @@
 #ifndef OWN_VNNI
 #error "define OWN_VNNI to 0 or 1 before including own_rows_x86.inc"
 #endif
+#ifndef OWN_AVXVNNI
+#define OWN_AVXVNNI 0
+#endif
 
 namespace strata::hy4_flash::cpu::own_rows {
 using own::ActBlock;
@@ -41,6 +44,8 @@ inline __m256i load256(const void* p) { return _mm256_loadu_si256(static_cast<co
 inline __m256i dot_u8s8(__m256i u, __m256i s) {
 #if OWN_VNNI
     return _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, s);
+#elif OWN_AVXVNNI
+    return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s);
 #else
     return _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1));
 #endif
