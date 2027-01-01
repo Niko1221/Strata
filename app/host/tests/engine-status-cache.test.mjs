@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createControl } from '../server/control-runtime.mjs';
 
@@ -114,4 +115,63 @@ test('switching the installed engine invalidates the usable passive report', asy
   await control.useEngine({ family: 'sycl', folder: 'new' });
   assert.deepEqual(await control.engine({ passive: true }), report('0.1.2'));
   assert.equal(polls, 2);
+});
+
+test('passive engine status caches a shape-only usable report, expires at 45 s, and invalidates on useEngine', async () => {
+  let time = 0;
+  let version = '0.1.100';
+  let polls = 0;
+  const shapeReport = v => ({
+    ok: false,
+    usable: false,
+    engine: null,
+    shapes: [{ shape: 'q4_lite', component: 'strata-q4-lite', usable: true, engine: { version: v } }],
+  });
+  const control = createControl({
+    control: controlConfig('/install'),
+    now: () => time,
+    run: async args => {
+      if (args[1] === 'use') {
+        version = '0.1.101';
+        return { code: 0, json: { ok: true } };
+      }
+      polls++;
+      return { code: 5, json: shapeReport(version) };
+    },
+  });
+
+  assert.deepEqual(await control.engine({ passive: true }), shapeReport('0.1.100'));
+  time = 44_999;
+  assert.deepEqual(await control.engine({ passive: true }), shapeReport('0.1.100'));
+  assert.equal(polls, 1);
+
+  time = 45_000;
+  assert.deepEqual(await control.engine({ passive: true }), shapeReport('0.1.100'));
+  assert.equal(polls, 2);
+
+  await control.useEngine({ family: 'q4_lite', folder: 'new' });
+  assert.deepEqual(await control.engine({ passive: true }), shapeReport('0.1.101'));
+  assert.equal(polls, 3);
+});
+
+test('passive engine status still retries when generic and all shape engines are unusable', async () => {
+  const answers = [
+    { code: 5, json: { usable: false, shapes: [{ shape: 'q4_lite', usable: false }] } },
+    { code: 5, json: { usable: false, shapes: [{ shape: 'q4_lite', usable: true, engine: { version: '0.1.100' } }] } },
+  ];
+  let polls = 0;
+  const control = createControl({
+    control: controlConfig('/install'),
+    run: async () => answers[polls++],
+  });
+
+  assert.equal((await control.engine({ passive: true })).shapes[0].usable, false);
+  assert.equal((await control.engine({ passive: true })).shapes[0].usable, true);
+  assert.equal((await control.engine({ passive: true })).shapes[0].usable, true);
+  assert.equal(polls, 2);
+});
+
+test('/api/control/status enables passive engine polling on all platforms once settled', () => {
+  const indexSrc = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
+  assert.match(indexSrc, /control\.engine\(\{\s*passive:\s*bundledEngineSettled\s*\}\)/);
 });
