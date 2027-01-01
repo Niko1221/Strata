@@ -13,6 +13,7 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
+#include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -27,6 +28,7 @@
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/prefill/gemm.hpp"
+#include "strata/prefill/i8_group.hpp"
 #include "strata/prefill/kernels.hpp"
 #if defined(STRATA_PREFILL_FUSED)
 #include "strata/prefill/moe_fused.hpp"
@@ -41,6 +43,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <numeric>
@@ -49,6 +52,15 @@
 namespace strata::prefill {
 
 namespace {
+
+bool tp2_prefill_i8_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_TP2_PREFILL_I8");
+        if (v == nullptr || v[0] == '\0' || v[0] == '0') return false;
+        return strata::kernels::i8_switch_parse(std::getenv("STRATA_EXPERT_I8")) != 0;
+    }();
+    return on;
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -423,6 +435,15 @@ struct Tp2PrefillQ4::Impl {
     void* q4s_scratch = nullptr;
     float* ple_norm = nullptr;      // [D]
 
+    // Opt-in grouped INT8 DP4A GGUF routed-expert scratch (STRATA_TP2_PREFILL_I8=1)
+    bool i8_enabled = false;
+    uint8_t* i8_rec = nullptr;          // [i8grp::kRecBytes]
+    int32_t* i8_ids_identity = nullptr; // [T*KU] = 0..T*KU-1
+    uint8_t* i8_xq = nullptr;           // [T * (N/32) * 36]
+    float* i8_gu_scratch = nullptr;     // [T*KU * 2 * FF_R]
+    size_t i8_gu_bytes = 0;
+    int64_t i8_gu_row_floats = 0;
+
     // Pinned host staging
     int32_t* h_tok = nullptr;
     int32_t* h_steps = nullptr;
@@ -604,6 +625,9 @@ bool Tp2PrefillQ4::init(int rank, int device, core::Tp2Comm* comm, const core::W
     const auto& lay = strata::kernels::cpu::expert_layout();
     m.max_blob = (int64_t) std::max<uint64_t>(lay.max_blob, 256u);
     m.stg_slots = (m.src != nullptr) ? 16 : 0;
+    m.i8_enabled = tp2_prefill_i8_enabled() && (N % 32 == 0) && (FF_R % 32 == 0);
+    m.i8_gu_row_floats = 2 * FF_R;
+    m.i8_gu_bytes = (size_t) (T * KU) * (size_t) m.i8_gu_row_floats * sizeof(float);
 
     // Resolve Hadamard sign vectors on this device if present.
     m.had_sx.assign((size_t) g_local.n_layers, nullptr);
@@ -714,6 +738,10 @@ bool Tp2PrefillQ4::init(int rank, int device, core::Tp2Comm* comm, const core::W
         m.alloc_dev(m.tok_row_dev, (size_t) (T * KU), err, "tok_row_dev") &&
         m.alloc_dev(m.tok_w_dev, (size_t) (T * KU), err, "tok_w_dev") &&
         m.alloc_dev(m.ple_norm, (size_t) D, err, "ple_norm") &&
+        (!m.i8_enabled || m.alloc_dev(m.i8_rec, strata::prefill::i8grp::kRecBytes, err, "i8_rec")) &&
+        (!m.i8_enabled || m.alloc_dev(m.i8_ids_identity, (size_t) (T * KU), err, "i8_ids_identity")) &&
+        (!m.i8_enabled || m.alloc_dev(m.i8_xq, (size_t) T * (size_t) (N / 32) * 36u, err, "i8_xq")) &&
+        (!m.i8_enabled || m.alloc_dev(m.i8_gu_scratch, (size_t) (T * KU) * (size_t) m.i8_gu_row_floats, err, "i8_gu_scratch")) &&
         (m.stg_slots == 0 || m.alloc_dev(m.stg_dev, (size_t) m.stg_slots * (size_t) m.max_blob, err, "stg_dev")) &&
         m.alloc_host(m.h_tok, (size_t) T, err, "h_tok") &&
         m.alloc_host(m.h_steps, (size_t) (T * strata::kernels::kStepCount), err, "h_steps") &&
@@ -729,6 +757,22 @@ bool Tp2PrefillQ4::init(int rank, int device, core::Tp2Comm* comm, const core::W
     if (!ok) {
         release();
         return false;
+    }
+    if (m.i8_enabled) {
+        std::vector<int32_t> id_h((size_t) (T * KU));
+        std::iota(id_h.begin(), id_h.end(), 0);
+        if (cudaMemcpy(m.i8_ids_identity, id_h.data(), id_h.size() * sizeof(int32_t),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "tp2_prefill: upload i8_ids_identity failed";
+            release();
+            return false;
+        }
+        if (m.rank == 0) {
+            std::fprintf(stderr,
+                         "[strata-tp2] STRATA_TP2_PREFILL_I8=1: grouped INT8 DP4A GGUF prefill experts armed "
+                         "(scratch %.1f MiB/rank)\n",
+                         (double) (m.i8_gu_bytes + (size_t) T * (size_t) (N / 32) * 36u) / (1024.0 * 1024.0));
+        }
     }
     return true;
 }
@@ -848,6 +892,10 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
     const bool ple_on = ss.ple.ready();
     int64_t gdn_idx = 0;
     int64_t qsa_idx = 0;
+    int i8_layers = 0;
+    int i8_few_layers = 0;
+    int gguf_fp16_layers = 0;
+    int gguf_empty_layers = 0;
 
     // Reusable host buckets for routed experts
     std::vector<std::vector<std::pair<int32_t, int32_t>>> buckets((size_t) NE);
@@ -1276,11 +1324,206 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
             // GGUF / Native quant routed experts (IQ1_*..IQ4_*, Q2_0..Q8_0, Q2_K, MXFP4, NVFP4, Hadamard)
             const auto& fmt = lay.fmt[(size_t) l];
             constexpr int kNvfp4Tp2 = (int) strata::quant::Type::NVFP4;
+            bool fz_ok = false;
 #if defined(STRATA_PREFILL_FUSED)
-            const bool fz_ok = !fmt.had_gu && !fmt.had_d && !fmt.tail_off &&
-                               m.fz_xa != nullptr && m.fz_ha != nullptr && m.fz_scratch != nullptr &&
-                               m.fz_bounds_dev != nullptr && m.h_fz_bounds != nullptr &&
-                               fused::native_supported(fmt.gu_type, fmt.d_type);
+            fz_ok = !fmt.had_gu && !fmt.had_d && !fmt.tail_off &&
+                    m.fz_xa != nullptr && m.fz_ha != nullptr && m.fz_scratch != nullptr &&
+                    m.fz_bounds_dev != nullptr && m.h_fz_bounds != nullptr &&
+                    fused::native_supported(fmt.gu_type, fmt.d_type);
+#endif
+            bool use_i8 = false;
+            bool use_i8_few = false;
+            strata::kernels::NativeExpertLayout i8_L{};
+            std::vector<int32_t> i8_res_order;
+            std::vector<int32_t> i8_miss_order;
+            std::vector<int32_t> i8_off;
+            std::vector<int32_t> i8_cnt;
+            if (m.i8_enabled && strata::kernels::i8_order_allows(fz_ok, false) &&
+                lay.native && l < (int64_t) lay.fmt.size() &&
+                !fmt.had_gu && !fmt.had_d && !fmt.tail_off &&
+                fmt.n_embd == N && fmt.n_ff == FF_R &&
+                m.i8_rec && m.i8_ids_identity && m.i8_xq && m.i8_gu_scratch) {
+                i8_L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
+                const bool i8_same = (i8_L.up_off == fmt.up_off && i8_L.down_off == fmt.down_off && i8_L.bytes == fmt.bytes);
+                if (i8_same) {
+                    int64_t res_experts = 0;
+                    int64_t miss_experts = 0;
+                    int64_t active_rows = 0;
+                    for (int64_t e = 0; e < NE; ++e) {
+                        if (buckets[(size_t) e].empty()) continue;
+                        const int32_t slot = m.host_res ? m.host_res[l * NE + e] : -1;
+                        if (slot >= 0) ++res_experts;
+                        else ++miss_experts;
+                        active_rows += (int64_t) buckets[(size_t) e].size();
+                    }
+                    const int64_t active_experts = res_experts + miss_experts;
+                    if (active_experts > 0) {
+                        const int64_t miss_wave = std::max<int64_t>(
+                            1, std::min<int64_t>(m.stg_slots > 0 ? m.stg_slots : 1, strata::prefill::i8grp::kGroupMax));
+                        const int64_t res_groups =
+                            (res_experts + strata::prefill::i8grp::kGroupMax - 1) / strata::prefill::i8grp::kGroupMax;
+                        const int64_t miss_groups = (miss_experts + miss_wave - 1) / miss_wave;
+                        const int64_t i8_groups = res_groups + miss_groups;
+                        const int i8_fr = strata::kernels::native_expert_i8_few_rows_limit();
+                        use_i8 = strata::kernels::native_expert_i8_prompt(
+                            i8_L, i8_fr > 0 ? strata::kernels::kI8MinGroupEntries : active_rows / i8_groups);
+                        if (use_i8) {
+                            i8_res_order.reserve((size_t) active_experts);
+                            i8_miss_order.reserve((size_t) active_experts);
+                            i8_off.assign((size_t) NE, 0);
+                            i8_cnt.assign((size_t) NE, 0);
+                            int32_t cur_off = 0;
+                            for (int64_t e = 0; e < NE; ++e) {
+                                if (buckets[(size_t) e].empty()) continue;
+                                const int32_t slot = m.host_res ? m.host_res[l * NE + e] : -1;
+                                if (slot >= 0) {
+                                    i8_res_order.push_back((int32_t) e);
+                                    i8_off[(size_t) e] = cur_off;
+                                    i8_cnt[(size_t) e] = (int32_t) buckets[(size_t) e].size();
+                                    cur_off += i8_cnt[(size_t) e];
+                                }
+                            }
+                            for (int64_t e = 0; e < NE; ++e) {
+                                if (buckets[(size_t) e].empty()) continue;
+                                const int32_t slot = m.host_res ? m.host_res[l * NE + e] : -1;
+                                if (slot < 0) {
+                                    i8_miss_order.push_back((int32_t) e);
+                                    i8_off[(size_t) e] = cur_off;
+                                    i8_cnt[(size_t) e] = (int32_t) buckets[(size_t) e].size();
+                                    cur_off += i8_cnt[(size_t) e];
+                                }
+                            }
+                            if (i8_fr > 0 && strata::kernels::i8_fewrows_takes(i8_fr, active_rows, active_experts)) {
+                                int64_t max_rows = 0;
+                                auto scan_max = [&](const std::vector<int32_t>& ord) {
+                                    for (size_t j = 0; j < ord.size(); j += (size_t) strata::prefill::i8grp::kGroupMax) {
+                                        const size_t je = std::min(ord.size(), j + (size_t) strata::prefill::i8grp::kGroupMax) - 1;
+                                        max_rows = std::max<int64_t>(
+                                            max_rows, (int64_t) i8_off[(size_t) ord[je]] + i8_cnt[(size_t) ord[je]] -
+                                                      i8_off[(size_t) ord[j]]);
+                                    }
+                                };
+                                scan_max(i8_res_order);
+                                scan_max(i8_miss_order);
+                                if (strata::kernels::native_expert_supported(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff) &&
+                                    strata::kernels::native_expert_scratch_bytes(max_rows, FF_R) <= m.i8_gu_bytes) {
+                                    use_i8_few = true;
+                                } else {
+                                    use_i8 = strata::kernels::native_expert_i8_prompt(i8_L, active_rows / i8_groups);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (use_i8) {
+                ++i8_layers;
+                if (use_i8_few) ++i8_few_layers;
+                if (use_i8_few) {
+                    strata::kernels::quantize_q8_1_rows(m.mixed, T, N, m.i8_xq, m.cs);
+                } else {
+                    strata::kernels::native_expert_i8_quantize(m.mixed, T, N, m.i8_xq, m.cs);
+                }
+                auto put_rec = [&](const void* h, size_t bytes) {
+                    return strata::kernels::native_expert_i8_put_record(m.i8_rec, h, bytes, m.cs);
+                };
+
+                if (!i8_res_order.empty()) {
+                    int32_t res_entries = 0;
+                    for (int32_t e : i8_res_order) {
+                        ++stats_.experts_resident;
+                        for (const auto& pr : buckets[(size_t) e]) {
+                            m.h_ent_tok[res_entries] = pr.first;
+                            row_tok.push_back(pr.first);
+                            row_w.push_back(m.h_w[pr.first * KU + pr.second]);
+                            ++res_entries;
+                        }
+                    }
+                    if (cudaMemcpyAsync(m.ent_tok_dev, m.h_ent_tok, (size_t) res_entries * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                        err = "tp2_prefill: i8 resident ent_tok upload failed";
+                        return false;
+                    }
+                    strata::prefill::i8grp::Group g8;
+                    for (size_t j = 0; j < i8_res_order.size(); ++j) {
+                        const int32_t e = i8_res_order[j];
+                        const int32_t slot = m.host_res[l * NE + e];
+                        g8.add(j, m.cache->device_slot(slot));
+                        if (strata::prefill::i8grp::Group::last(j, i8_res_order.size())) {
+                            int64_t nr = 0;
+                            int ne_g = 0;
+                            if (!strata::prefill::i8grp::run(
+                                    i8_L, g8, i8_res_order.data(), i8_off.data(), i8_cnt.data(),
+                                    put_rec, m.i8_rec, m.i8_ids_identity, m.ent_tok_dev, m.i8_xq,
+                                    m.i8_gu_scratch, m.i8_gu_row_floats, m.Dm, N, m.cs, &nr, &ne_g,
+                                    use_i8_few, m.i8_gu_bytes)) {
+                                err = "tp2_prefill: i8 resident group launch failed";
+                                return false;
+                            }
+                            g8.reset();
+                        }
+                    }
+                    total_entries = res_entries;
+                }
+
+                if (!i8_miss_order.empty()) {
+                    if (!m.src || m.stg_slots <= 0) {
+                        err = "tp2_prefill: global miss GGUF expert with no ExpertSource";
+                        return false;
+                    }
+                    const size_t wave_cap = std::min<size_t>((size_t) m.stg_slots,
+                                                             (size_t) strata::prefill::i8grp::kGroupMax);
+                    for (size_t mi = 0; mi < i8_miss_order.size(); mi += wave_cap) {
+                        const size_t mb = std::min<size_t>(wave_cap, i8_miss_order.size() - mi);
+                        if (mi > 0 && cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                            err = "tp2_prefill: i8 miss wave sync failed";
+                            return false;
+                        }
+                        strata::prefill::i8grp::Group g8;
+                        int32_t wave_entries = 0;
+                        for (size_t j = 0; j < mb; ++j) {
+                            const int32_t e = i8_miss_order[mi + j];
+                            uint64_t bsz = 0;
+                            const uint8_t* dptr = stage_miss_blob(e, (int) j, bsz);
+                            if (!dptr) { err = "tp2_prefill: failed staging miss GGUF expert"; return false; }
+                            g8.add(j, dptr);
+                            for (const auto& pr : buckets[(size_t) e]) {
+                                m.h_ent_tok[total_entries + wave_entries] = pr.first;
+                                row_tok.push_back(pr.first);
+                                row_w.push_back(m.h_w[pr.first * KU + pr.second]);
+                                ++wave_entries;
+                            }
+                        }
+                        if (cudaMemcpyAsync(m.ent_tok_dev + total_entries, m.h_ent_tok + total_entries,
+                                            (size_t) wave_entries * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                            err = "tp2_prefill: i8 miss ent_tok upload failed";
+                            return false;
+                        }
+                        int64_t nr = 0;
+                        int ne_g = 0;
+                        if (!strata::prefill::i8grp::run(
+                                i8_L, g8, i8_miss_order.data() + mi, i8_off.data(), i8_cnt.data(),
+                                put_rec, m.i8_rec, m.i8_ids_identity, m.ent_tok_dev, m.i8_xq,
+                                m.i8_gu_scratch, m.i8_gu_row_floats, m.Dm, N, m.cs, &nr, &ne_g,
+                                use_i8_few, m.i8_gu_bytes)) {
+                            err = "tp2_prefill: i8 miss group launch failed";
+                            return false;
+                        }
+                        total_entries += wave_entries;
+                    }
+                }
+            } else {
+            if (m.i8_enabled) {
+                bool any_owned = false;
+                for (int64_t e = 0; e < NE; ++e) {
+                    if (!buckets[(size_t) e].empty()) { any_owned = true; break; }
+                }
+                if (any_owned) ++gguf_fp16_layers;
+                else ++gguf_empty_layers;
+            }
+#if defined(STRATA_PREFILL_FUSED)
             if (fz_ok) {
                 const fused::NativeGeom fz_geom{fmt.gu_type, fmt.d_type, fmt.gu_row, fmt.d_row, fmt.up_off, fmt.down_off};
                 fused::quantize_act_native(m.mixed, T, N, m.fz_xa, m.cs);
@@ -1441,6 +1684,7 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
                     total_entries += ne;
                 }
             }
+            }
         }
 
         // Deterministic atomic-free gather-add of all owned experts into bo
@@ -1505,6 +1749,11 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
     }
 
     if (m.rank == 0) {
+        if (m.i8_enabled && stats_.chunks == 0) {
+            std::fprintf(stderr,
+                         "[strata-tp2] STRATA_TP2_PREFILL_I8 first chunk (T=%lld): i8=%d (few=%d), fp16_fallback=%d, empty=%d\n",
+                         (long long) T, i8_layers, i8_few_layers, gguf_fp16_layers, gguf_empty_layers);
+        }
         if (tap_rows > 0 && on_taps && !on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
     }
 

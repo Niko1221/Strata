@@ -1295,7 +1295,7 @@ struct I8LastLaunch {
     int tile = 0, gu_err = 0, down_err = 0;
     size_t gu_bytes = 0, down_bytes = 0;
 };
-I8LastLaunch g_i8_last;
+thread_local I8LastLaunch g_i8_last;
 void i8_note_launch(bool gu, int tile, size_t bytes) {
     const int e = (int) cudaPeekAtLastError();
     g_i8_last.tile = tile;
