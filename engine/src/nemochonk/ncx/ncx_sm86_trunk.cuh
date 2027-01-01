@@ -193,6 +193,55 @@ __global__ void __launch_bounds__(256) k_gemv_q8dg(const int8_t* __restrict__ q,
     }
 }
 
+template <int KT, int MT, bool X16, typename OutT>
+__global__ void __launch_bounds__(128, 12) k_gemv_q8ds(const int8_t* __restrict__ q, const float* __restrict__ sc, const int8_t* __restrict__ xh, const int8_t* __restrict__ xl,
+                                                       const float* __restrict__ xsc, int M, int N, OutT* __restrict__ y) {
+    ncpdl::trigger();
+    ncpdl::wait();
+    constexpr int K = KT, NC = K / 512, NCH = K / 128;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+    const int8_t* qr = q + (size_t)row * K;
+    const float* sr = sc + (size_t)row * (K >> 6);
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.f;
+    #pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const int base = c * 512 + lane * 16;
+        const uint4 qq = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
+        const float ec = sr[base >> 6];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                const uint4 h4 = *reinterpret_cast<const uint4*>(xh + (size_t)m * K + base);
+                int sh = __dp4a((int)qq.x, (int)h4.x, 0x4B400000);
+                sh = __dp4a((int)qq.y, (int)h4.y, sh);
+                sh = __dp4a((int)qq.z, (int)h4.z, sh);
+                sh = __dp4a((int)qq.w, (int)h4.w, sh);
+                float fv = __uint_as_float((uint32_t)sh) - 12582912.0f;
+                if constexpr (X16) {
+                    const uint4 l4 = *reinterpret_cast<const uint4*>(xl + (size_t)m * K + base);
+                    int sl = __dp4a((int)qq.x, (int)l4.x, 0x4B400000);
+                    sl = __dp4a((int)qq.y, (int)l4.y, sl);
+                    sl = __dp4a((int)qq.z, (int)l4.z, sl);
+                    sl = __dp4a((int)qq.w, (int)l4.w, sl);
+                    fv = fmaf(fv, 256.0f, __uint_as_float((uint32_t)sl) - 12582912.0f);
+                }
+                acc[m] = fmaf(ec * xsc[m * NCH + (base >> 7)], fv, acc[m]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        float a = acc[m];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (lane == 0 && m < M) y[(size_t)m * N + row] = cvt_out<OutT>(a);
+    }
+}
+
 // Streaming general-K S8_K dp4a GEMV (handles K = 12288 dense FFN w2 without register pressure)
 template <int MT, bool X16, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_q8dg_gen(const int8_t* __restrict__ q, const float* __restrict__ sc,
@@ -286,11 +335,24 @@ static bool dm_slots_ready() {
     const int dev = dm_cur_dev();
     return g_dm_slot[dev][0].xh && g_dm_slot[dev][1].xh;
 }
+static bool trunk_stream_on() {
+    static const bool on = !std::getenv("NCX_TRUNK_STREAM") || std::atoi(std::getenv("NCX_TRUNK_STREAM")) != 0;
+    return on;
+}
+template <int KT, typename OutT>
+static void launch_ds(const DmSlot& s, const int8_t* q, const float* sc, int M, int N, OutT* y, cudaStream_t st) {
+    const dim3 grid((N + 3) / 4);
+    if (M == 1) ncpdl::launch(k_gemv_q8ds<KT, 1, true, OutT>, grid, dim3(128), 0, st, q, sc, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+    else if (M == 2) ncpdl::launch(k_gemv_q8ds<KT, 2, true, OutT>, grid, dim3(128), 0, st, q, sc, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+    else if (M == 3) ncpdl::launch(k_gemv_q8ds<KT, 3, true, OutT>, grid, dim3(128), 0, st, q, sc, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+    else ncpdl::launch(k_gemv_q8ds<KT, 4, true, OutT>, grid, dim3(128), 0, st, q, sc, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+}
 
 template <int KT, bool ACT, typename OutT>
 static void launch_dg_k(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {
     DmSlot& s = dm_slot_for(st);
     ncpdl::launch(k_dm_prep<ACT, true>, dim3(KT / 128, M), dim3(32), 0, st, x, KT, fwht ? 1 : 0, cs, s.xh, s.xl, s.xsc);
+    if (M <= 4 && trunk_stream_on()) { launch_ds<KT, OutT>(s, q, sc, M, N, y, st); return; }
     const dim3 grid((N + 7) / 8);
     if (M == 1) ncpdl::launch(k_gemv_q8dg<KT, 1, true, OutT>, grid, dim3(256), 0, st, q, sc, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
     else if (M == 2) ncpdl::launch(k_gemv_q8dg<KT, 2, true, OutT>, grid, dim3(256), 0, st, q, sc, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
@@ -305,6 +367,7 @@ template <bool ACT, typename OutT>
 static void launch_dg_gen(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     DmSlot& s = dm_slot_for(st);
     ncpdl::launch(k_dm_prep<ACT, true>, dim3(K / 128, M), dim3(32), 0, st, x, K, fwht ? 1 : 0, cs, s.xh, s.xl, s.xsc);
+    if (K == 12288 && M <= 4 && trunk_stream_on()) { launch_ds<12288, OutT>(s, q, sc, M, N, y, st); return; }
     const dim3 grid((N + 7) / 8);
     if (M == 1) ncpdl::launch(k_gemv_q8dg_gen<1, true, OutT>, grid, dim3(256), 0, st, q, sc, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
     else if (M == 2) ncpdl::launch(k_gemv_q8dg_gen<2, true, OutT>, grid, dim3(256), 0, st, q, sc, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
