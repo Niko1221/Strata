@@ -1,0 +1,76 @@
+arm,setting,prompt_tokens,prompt_tok_s,output_tokens,decode_tok_s
+B1,"one card, defaults",10,5.0,9,8.9
+B1,"one card, defaults",17,15.1,208,13.3
+B1,"one card, defaults",3241,220.9,256,13.4
+B1,"one card, defaults",13519,508.0,256,12.7
+B1,"one card, defaults",27566,656.3,220,13.7
+B2,"two cards, defaults",10,7.1,9,9.7
+B2,"two cards, defaults",17,18.1,234,15.0
+B2,"two cards, defaults",3241,273.8,256,16.6
+B2,"two cards, defaults",13519,439.6,238,17.0
+B2,"two cards, defaults",27566,548.1,256,18.8
+NOVIEW,"two cards, DS4_NO_VIEW=1",10,6.4,9,9.4
+NOVIEW,"two cards, DS4_NO_VIEW=1",17,19.6,229,16.5
+NOVIEW,"two cards, DS4_NO_VIEW=1",3241,281.0,256,19.4
+NOVIEW,"two cards, DS4_NO_VIEW=1",13519,453.3,256,20.9
+NOVIEW,"two cards, DS4_NO_VIEW=1",27566,569.2,256,20.5
+BORROW,"two cards, DS4_BORROW=1",10,8.2,9,11.1
+BORROW,"two cards, DS4_BORROW=1",17,20.8,212,16.0
+BORROW,"two cards, DS4_BORROW=1",3241,271.8,256,20.0
+BORROW,"two cards, DS4_BORROW=1",13519,447.0,248,20.2
+BORROW,"two cards, DS4_BORROW=1",27566,585.0,256,21.2
+R64,"two cards, --ssd-cache 64 (first run)",10,10.5,9,11.5
+R64,"two cards, --ssd-cache 64 (first run)",17,28.6,202,17.7
+R64,"two cards, --ssd-cache 64 (first run)",3241,316.6,256,21.7
+R64,"two cards, --ssd-cache 64 (first run)",13519,512.7,256,22.9
+R64,"two cards, --ssd-cache 64 (first run)",27566,634.2,256,26.0
+R90F3,"two cards, --ssd-cache 90, DS4_STORE_FLOOR_GB=3",10,3.3,9,7.6
+R90F3,"two cards, --ssd-cache 90, DS4_STORE_FLOOR_GB=3",17,6.7,230,10.6
+R90F3,"two cards, --ssd-cache 90, DS4_STORE_FLOOR_GB=3",3241,326.5,256,16.9
+R90F3,"two cards, --ssd-cache 90, DS4_STORE_FLOOR_GB=3",13519,587.5,256,17.4
+R90F3,"two cards, --ssd-cache 90, DS4_STORE_FLOOR_GB=3",27566,712.4,256,19.8
+S64-base,"two cards, --ssd-cache 64",10,9.5,9,4.3
+S64-base,"two cards, --ssd-cache 64",17,30.3,206,20.0
+S64-base,"two cards, --ssd-cache 64",3241,330.9,256,22.0
+S64-base,"two cards, --ssd-cache 64",13519,554.4,256,23.0
+S64-base,"two cards, --ssd-cache 64",27566,678.7,256,25.3
+S64-base-again,"two cards, --ssd-cache 64, repeat",10,10.6,9,5.8
+S64-base-again,"two cards, --ssd-cache 64, repeat",17,30.9,206,19.4
+S64-base-again,"two cards, --ssd-cache 64, repeat",3241,328.5,256,23.0
+S64-base-again,"two cards, --ssd-cache 64, repeat",13519,554.7,256,22.3
+S64-base-again,"two cards, --ssd-cache 64, repeat",27566,693.2,256,23.9
+S72,"two cards, --ssd-cache 72",10,11.6,9,14.5
+S72,"two cards, --ssd-cache 72",17,35.7,202,18.8
+S72,"two cards, --ssd-cache 72",3241,337.4,256,22.6
+S72,"two cards, --ssd-cache 72",13519,564.7,256,23.4
+S72,"two cards, --ssd-cache 72",27566,682.7,256,25.0
+S64-split24,"--ssd-cache 64, shard 5 on the slower NVMe",10,6.4,9,12.5
+S64-split24,"--ssd-cache 64, shard 5 on the slower NVMe",17,27.2,192,16.9
+S64-split24,"--ssd-cache 64, shard 5 on the slower NVMe",3241,307.2,256,21.9
+S64-split24,"--ssd-cache 64, shard 5 on the slower NVMe",13519,497.6,256,21.6
+S64-split24,"--ssd-cache 64, shard 5 on the slower NVMe",27566,610.6,256,24.4
+S64-buffers,"--ssd-cache 64, DS4_BORROW=1, DS4_RING_MB=192",10,9.9,9,14.1
+S64-buffers,"--ssd-cache 64, DS4_BORROW=1, DS4_RING_MB=192",17,30.9,205,19.0
+S64-buffers,"--ssd-cache 64, DS4_BORROW=1, DS4_RING_MB=192",3241,292.7,256,24.1
+S64-buffers,"--ssd-cache 64, DS4_BORROW=1, DS4_RING_MB=192",13519,520.4,256,25.0
+S64-buffers,"--ssd-cache 64, DS4_BORROW=1, DS4_RING_MB=192",27566,647.8,256,27.9
+S64-buffers-again,"--ssd-cache 64, DS4_BORROW=1, DS4_RING_MB=192, repeat",10,10.8,9,13.6
+S64-buffers-again,"--ssd-cache 64, DS4_BORROW=1, DS4_RING_MB=192, repeat",17,31.5,171,18.9
+S64-buffers-again,"--ssd-cache 64, DS4_BORROW=1, DS4_RING_MB=192, repeat",3241,290.6,256,24.6
+S64-buffers-again,"--ssd-cache 64, DS4_BORROW=1, DS4_RING_MB=192, repeat",13519,523.4,256,25.9
+S64-buffers-again,"--ssd-cache 64, DS4_BORROW=1, DS4_RING_MB=192, repeat",27566,645.9,256,28.8
+S64-dspark,"--ssd-cache 64, DSpark on (experts on CPU)",10,9.7,9,8.4
+S64-dspark,"--ssd-cache 64, DSpark on (experts on CPU)",17,28.8,219,17.7
+S64-dspark,"--ssd-cache 64, DSpark on (experts on CPU)",3241,326.9,256,21.0
+S64-dspark,"--ssd-cache 64, DSpark on (experts on CPU)",13519,509.4,256,21.2
+S64-dspark,"--ssd-cache 64, DSpark on (experts on CPU)",27566,634.1,248,22.2
+S64-dspark-vram,"--ssd-cache 64, DSpark on, DS4_DSPARK_VRAM=1",10,8.6,9,7.8
+S64-dspark-vram,"--ssd-cache 64, DSpark on, DS4_DSPARK_VRAM=1",17,23.2,197,18.4
+S64-dspark-vram,"--ssd-cache 64, DSpark on, DS4_DSPARK_VRAM=1",3241,298.8,256,22.8
+S64-dspark-vram,"--ssd-cache 64, DSpark on, DS4_DSPARK_VRAM=1",13519,514.8,256,22.0
+S64-dspark-vram,"--ssd-cache 64, DSpark on, DS4_DSPARK_VRAM=1",27566,634.7,256,23.6
+S64-dspark-hot64,"--ssd-cache 64, DSpark on, DS4_DSPARK_HOT_EXP=64",10,8.7,8,5.5
+S64-dspark-hot64,"--ssd-cache 64, DSpark on, DS4_DSPARK_HOT_EXP=64",17,20.0,189,19.1
+S64-dspark-hot64,"--ssd-cache 64, DSpark on, DS4_DSPARK_HOT_EXP=64",3241,313.0,256,23.2
+S64-dspark-hot64,"--ssd-cache 64, DSpark on, DS4_DSPARK_HOT_EXP=64",13519,509.4,256,23.2
+S64-dspark-hot64,"--ssd-cache 64, DSpark on, DS4_DSPARK_HOT_EXP=64",27566,622.0,230,25.2

@@ -1,0 +1,42 @@
+{
+  "exe": "<strata-components>\\shapes\\dsv41\\engine\\0.1.93-windows-x86_64-cuda-cuda13\\strata-dsv41.exe",
+  "args": [
+    "--model",
+    "<models-nvme-1>\\DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf",
+    "--engram",
+    "<models-nvme-2>\\DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+    "--gpus",
+    "0,1",
+    "--experts",
+    "6",
+    "--max-context",
+    "131072",
+    "--prefill-chunk",
+    "4096",
+    "--ssd-cache",
+    "64",
+    "--expert-profile",
+    "<data>\\ds1214-profile.bin",
+    "--dspark",
+    "none",
+    "--eos",
+    "1",
+    "--verbose"
+  ],
+  "cwd": "<strata>\\terminal",
+  "tokenizer": "<models-nvme-1>\\tokenizer",
+  "model_name": "deepseek-v4.1-flash-1214",
+  "arch": "deepseek41",
+  "log": "<logs>\\strata-deepseek-2gpu-1214.log",
+  "lib_dirs": [],
+  "port": 8090,
+  "shape_title": "DeepSeek-V4.1-Flash-1214",
+  "reasoning_effort": "high",
+  "ui_vision_enabled": false,
+  "conversation_cache_gb": 0,
+  "api_monitor": true,
+  "env": {
+    "DS4_BORROW": "1",
+    "DS4_RING_MB": "192"
+  }
+}
