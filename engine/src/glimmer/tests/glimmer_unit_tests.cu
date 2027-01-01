@@ -6374,6 +6374,30 @@ static void test_host_pool_physical_pinning() {
 #endif
 }
 
+static void test_host_ram_budget_cgroup_v2() {
+    const auto ram = strata::glimmer::probe_host_ram_budget();
+    CHECK_TRUE(ram.total_physical_bytes > 0, "probe_host_ram_budget reports positive total_physical_bytes");
+    CHECK_TRUE(ram.usable_budget_bytes <= ram.available_physical_bytes,
+               "usable_budget_bytes must not exceed available_physical_bytes");
+#if defined(__linux__)
+    const std::string cg_dir = strata::glimmer::host_pool_detail::read_cgroup_v2_dir();
+    CHECK_TRUE(cg_dir.rfind("/sys/fs/cgroup", 0) == 0,
+               "read_cgroup_v2_dir must resolve under /sys/fs/cgroup");
+    if (ram.cgroup_constrained) {
+        CHECK_TRUE(ram.cgroup_limit_bytes > 0, "cgroup_limit_bytes positive when cgroup_constrained");
+        CHECK_TRUE(ram.usable_budget_bytes <= ram.cgroup_limit_bytes,
+                   "usable_budget_bytes must not exceed cgroup_limit_bytes");
+    }
+    std::printf("[PASS] test_host_ram_budget_cgroup_v2 (dir=%s, usable=%.2f GiB, cg=%d, limit=%.2f GiB)\n",
+                cg_dir.c_str(),
+                static_cast<double>(ram.usable_budget_bytes) / (1024.0 * 1024.0 * 1024.0),
+                ram.cgroup_constrained ? 1 : 0,
+                static_cast<double>(ram.cgroup_limit_bytes) / (1024.0 * 1024.0 * 1024.0));
+#else
+    std::printf("[PASS] test_host_ram_budget_cgroup_v2 (non-linux)\n");
+#endif
+}
+
 static void test_bellman_selector_parity_and_optimality() {
     namespace kern = strata::glimmer::kernels;
     constexpr int V = 128;
@@ -8381,6 +8405,7 @@ int main(int argc, char** argv) {
         };
         run_if("test_vmm_buffer_rounding", [&]() { test_vmm_buffer_rounding(); });
         run_if("test_host_pool_physical_pinning", [&]() { test_host_pool_physical_pinning(); });
+        run_if("test_host_ram_budget_cgroup_v2", [&]() { test_host_ram_budget_cgroup_v2(); });
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
         run_if("test_vision_tower_parity", [&]() { test_vision_tower_parity(); });
