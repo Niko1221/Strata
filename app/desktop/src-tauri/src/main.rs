@@ -44,6 +44,7 @@ mod desktoplog;
 mod identity;
 mod recovery;
 mod shell;
+mod win32_bridge;
 // Plain std, built on every platform so its decisions are tested everywhere; only the Linux window process uses it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod fontguard;
@@ -79,13 +80,49 @@ fn open_helper_window(app: &tauri::AppHandle, port: u16, session_id: &str, helpe
         .append_pair("sessionId", session_id)
         .append_pair("helperId", helper_id);
     let token = app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default();
-    WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .initialization_script(window_token_script(port, &token))
         .title(title)
         .inner_size(680.0, 760.0)
-        .min_inner_size(420.0, 360.0)
-        .build()
-        .map_err(|e| e.to_string())?;
+        .min_inner_size(420.0, 360.0);
+    #[cfg(target_os = "windows")]
+    let builder = {
+        let args = renderer_choice::webview2_all_browser_args(
+            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref(),
+            shell::read_prefs().window_drawing,
+        );
+        builder.additional_browser_args(&args)
+    };
+    builder.build().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Opens a reusable floating native window showing live Monitor metrics (#12338).
+fn open_monitor_window(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
+    const LABEL: &str = "monitor";
+    if let Some(window) = app.get_webview_window(LABEL) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    let mut url: tauri::Url = format!("http://127.0.0.1:{port}/").parse().map_err(|_| "The monitor window address is invalid.")?;
+    url.query_pairs_mut().append_pair("monitorWindow", "1");
+    let token = app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default();
+    let builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(url))
+        .initialization_script(window_token_script(port, &token))
+        .title("Strata Monitor")
+        .inner_size(560.0, 680.0)
+        .min_inner_size(380.0, 420.0);
+    #[cfg(target_os = "windows")]
+    let builder = {
+        let args = renderer_choice::webview2_all_browser_args(
+            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref(),
+            shell::read_prefs().window_drawing,
+        );
+        builder.additional_browser_args(&args)
+    };
+    builder.build().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -452,9 +489,9 @@ fn dev_node_candidate(res: &Path) -> PathBuf {
     let root = res.join("..").join("..").join("..").join("toolchain").join("node");
     if cfg!(windows) {
         // the Windows zip has node.exe at the top of the folder, not under bin/
-        root.join("node-v24.12.0-win-x64").join("node.exe")
+        root.join("node-v24.24.0-win-x64").join("node.exe")
     } else {
-        root.join("node-v24.12.0-darwin-arm64").join("bin").join("node")
+        root.join("node-v24.24.0-darwin-arm64").join("bin").join("node")
     }
 }
 
@@ -487,16 +524,12 @@ fn hide_console(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn hide_console(_cmd: &mut Command) {}
 
-/// Fast occupancy check (<0.1 ms) without sending a TCP SYN: if `bind` succeeds, nobody has bound the port yet, avoiding
-/// Windows' 500 ms loopback TCP SYN retransmission stall when `connect_timeout` hits an unbound socket.
+/// Non-binding occupancy probe (#12475): tests whether something is accepting TCP connections on
+/// `127.0.0.1:port` without ever calling `TcpListener::bind` (which previously raced with the Node App Host's
+/// `server.listen(port, '127.0.0.1')` on Windows and caused spurious `EADDRINUSE` startup crashes).
 fn port_is_bound(port: u16) -> bool {
-    match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(listener) => {
-            drop(listener);
-            false
-        }
-        Err(_) => true,
-    }
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
 }
 
 /// What a host that has ended means for the health wait (#8819): a failure ends the wait now; an exit with code 0 is the host that found another App Host on its port and
@@ -734,6 +767,7 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str, window_token: &str)
     }
     apply_runtime_policy(&mut cmd, res);
     apply_host_proxy_env(&mut cmd);
+    apply_win32_startup_env(&mut cmd);
     hide_console(&mut cmd);
     if let Some(notice) = PORT_NOTICE.lock().unwrap().clone() {
         cmd.env("STRATA_PORT_NOTICE", notice);
@@ -884,6 +918,68 @@ fn packaged_resource_dir(exe: &Path) -> Option<PathBuf> {
         .into_iter()
         .find(|p| p.join("host").join("server").join("index.mjs").exists())
 }
+
+/// Parse `--stop-install-dir <dir>` (or `--stop-install-dir=<dir>`) for NSIS native process cleanup (#12270).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stop_install_dir_arg(args: &[String]) -> Option<String> {
+    let mut iter = args.iter().skip(1);
+    while let Some(a) = iter.next() {
+        if a == "--stop-install-dir" {
+            return iter.next().cloned().filter(|v| !v.trim().is_empty());
+        }
+        if let Some(rest) = a.strip_prefix("--stop-install-dir=") {
+            if !rest.trim().is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse optional `--self-pid <pid>` (or `--self-pid=<pid>`) paired with `--stop-install-dir`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn self_pid_arg(args: &[String]) -> Option<u32> {
+    let mut iter = args.iter().skip(1);
+    while let Some(a) = iter.next() {
+        if a == "--self-pid" {
+            return iter.next().and_then(|v| v.trim().parse::<u32>().ok());
+        }
+        if let Some(rest) = a.strip_prefix("--self-pid=") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Windows: export native Known Folders, OEM/ANSI codepages, and present display PCI vendor IDs so the App Host
+/// resolves them synchronously at boot with zero PowerShell spawns (#12270).
+#[cfg(windows)]
+fn apply_win32_startup_env(cmd: &mut Command) {
+    let kf = win32_bridge::known_folders();
+    if let Some(docs) = kf.documents {
+        cmd.env("STRATA_KNOWN_DOCUMENTS", docs);
+    }
+    if let Some(app_data) = kf.app_data {
+        cmd.env("STRATA_KNOWN_APPDATA", app_data);
+    }
+    if let Some(local_app_data) = kf.local_app_data {
+        cmd.env("STRATA_KNOWN_LOCALAPPDATA", local_app_data);
+    }
+    let (oem_cp, acp) = win32_bridge::codepages();
+    if oem_cp > 0 {
+        cmd.env("STRATA_WIN32_OEMCP", oem_cp.to_string());
+    }
+    if acp > 0 {
+        cmd.env("STRATA_WIN32_ACP", acp.to_string());
+    }
+    let vendors = win32_bridge::present_display_vendors();
+    if !vendors.is_empty() {
+        cmd.env("STRATA_WIN32_DISPLAY_VENDORS", vendors.join(","));
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_win32_startup_env(_cmd: &mut Command) {}
 
 /// Parse `--self-test[=path]`; returns the report path when the flag is present.
 fn self_test_path(args: &[String]) -> Option<String> {
@@ -1125,6 +1221,12 @@ fn main() {
     // at the screen — the lesson from the Electron attempt, where a packaged app that never started
     // its host hung with no output at all.
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if let Some(dir) = stop_install_dir_arg(&args) {
+        let self_pid = self_pid_arg(&args);
+        let _ = win32_bridge::stop_install_dir(&dir, self_pid);
+        std::process::exit(0);
+    }
     // Windows and macOS: the run log and the panic hook come first, before anything that can fail. A start that goes wrong then leaves a
     // log, a crash file and a message box instead of a process that is gone with 0xc0000409 and nothing else (Linux: supervisor.rs).
     #[cfg(not(target_os = "linux"))]
@@ -1165,8 +1267,8 @@ fn main() {
         }
         if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
             let prefs = shell::read_prefs();
-            if renderer_choice::dmabuf_env_override_here(false, prefs.window_drawing, std::path::Path::new("/sys")) == Some(true) {
-                std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            for (k, v) in renderer_choice::webkit_env_vars_here(false, prefs.window_drawing, std::path::Path::new("/sys")) {
+                std::env::set_var(k, v);
             }
         }
         run_window_process();
@@ -1178,16 +1280,6 @@ fn main() {
 /// Windows and macOS: one process owns the host and the window.
 #[cfg(not(target_os = "linux"))]
 fn run_embedded() {
-    #[cfg(target_os = "windows")]
-    {
-        let prefs = shell::read_prefs();
-        if let Some(args) = renderer_choice::webview2_browser_args(
-            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref(),
-            prefs.window_drawing,
-        ) {
-            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
-        }
-    }
     let builder = tauri::Builder::default();
     // macOS: WKWebView ends the page's web content process under memory pressure and leaves a blank window; the page is loaded again (#5079).
     #[cfg(target_os = "macos")]
@@ -1227,16 +1319,28 @@ fn run_embedded() {
                 }
             };
             let shell_token = handle.state::<ShutdownToken>().0.lock().map(|t| t.clone().unwrap_or_default()).unwrap_or_default();
-            if let Err(e) = open_window(app, port, &shell_token) {
+            let prefs = shell::read_prefs();
+            let cli_args: Vec<String> = std::env::args().collect();
+            let start_min = shell::start_minimized_requested(&cli_args, &prefs);
+            if let Err(e) = open_window(app, port, &shell_token, start_min) {
                 kill_host(&handle);
                 desktoplog::startup_failed(&format!("the Strata window could not be opened: {e}"))
             }
             tray::setup(app.handle(), port);
+            if start_min {
+                shell::apply_start_minimized(app.handle(), prefs.minimize);
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
             tray::window_event(window, event);
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_))
+            {
+                shell::on_window_geometry_event(window);
+            }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+                shell::on_window_geometry_event(window);
                 if let Some(webview) = window.app_handle().get_webview_window("main") {
                     let _ = webview.eval(WINDOW_FOCUS_SCRIPT);
                 }
@@ -1282,16 +1386,23 @@ fn devtools_wanted(value: Option<&str>) -> bool {
 
 /// The one window, on the host's own origin so the page and its API share an origin exactly as the browser build does.
 #[cfg_attr(windows, allow(unused_variables))]
-fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn open_window(app: &tauri::App, port: u16, shell_token: &str, start_minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
     let origin = format!("http://127.0.0.1:{port}");
     let url = origin.parse().expect("a valid loopback URL");
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).title("Strata").inner_size(1440.0, 920.0).min_inner_size(900.0, 600.0)
+        .visible(!start_minimized)
         .devtools(devtools_wanted(std::env::var("STRATA_DEVTOOLS").ok().as_deref()))
         .initialization_script(window_token_script(port, &app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default()));
     // Integrated custom top window chrome on Windows (borderless with native shadow/Aero Snap) and macOS (overlay traffic lights);
     // Linux keeps native window-manager decorations so Wayland/X11 window controls and menus stay predictable.
     #[cfg(target_os = "windows")]
-    let builder = builder.decorations(false).shadow(true);
+    let builder = {
+        let args = renderer_choice::webview2_all_browser_args(
+            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref(),
+            shell::read_prefs().window_drawing,
+        );
+        builder.decorations(false).shadow(true).additional_browser_args(&args)
+    };
     #[cfg(target_os = "macos")]
     let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
     // Dropping pictures on the chat (QA report 1, item 4). Windows: the shell's own file-drop handler is off, because with it on the system hands
@@ -1314,6 +1425,7 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box
             log.line("shell", &format!("main document {:?}", load.event()));
         }
     }).build()?;
+    shell::init_window_geometry(&window, start_minimized);
     #[cfg(not(windows))]
     {
         let target = window.clone();
@@ -1608,11 +1720,7 @@ fn run_window_process() -> ! {
     tauri::Builder::default()
         // First, as the plugin requires: a second window process ends here after telling the open window to show itself.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = tauri::Manager::get_webview_window(app, "main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            shell::show_main(app);
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1631,15 +1739,31 @@ fn run_window_process() -> ! {
                     eprintln!("[strata] the app updater could not be registered with the host: {e}");
                 }
             }
-            open_window(app, port, &token)?;
+            let prefs = shell::read_prefs();
+            let start_min = prefs.start_minimized || std::env::var("STRATA_START_MINIMIZED").ok().as_deref() == Some("1");
+            open_window(app, port, &token, start_min)?;
             tray::setup(app.handle(), port);
+            if start_min {
+                shell::apply_start_minimized(app.handle(), prefs.minimize);
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
             tray::window_event(window, event);
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_))
+            {
+                shell::on_window_geometry_event(window);
+            }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+                shell::on_window_geometry_event(window);
                 if let Some(webview) = window.app_handle().get_webview_window("main") {
                     let _ = webview.eval(WINDOW_FOCUS_SCRIPT);
+                }
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && shell::read_prefs().tray && tray::hide(window.app_handle()) {
+                    api.prevent_close();
                 }
             }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
@@ -1925,5 +2049,29 @@ mod tests {
         assert!(port_is_bound(port));
         drop(held);
         assert!(!port_is_bound(port));
+    }
+
+    #[test]
+    fn port_is_bound_never_steals_port_from_concurrent_binder() {
+        // #12475: polling port_is_bound must never bind the port itself or race with the App Host's listen().
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let poller = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = port_is_bound(port);
+            }
+        });
+        for _ in 0..10 {
+            let listener = TcpListener::bind(("127.0.0.1", port))
+                .expect("port_is_bound must never race with TcpListener::bind");
+            assert!(port_is_bound(port));
+            drop(listener);
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let _ = poller.join();
     }
 }

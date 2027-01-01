@@ -112,5 +112,8 @@
  "uiRev2_36": "Verbinden Sie eine benutzerdefinierte oder lokale OpenAI-/Anthropic-Server-URL.",
  "uiRev3_01": "Beste Wahl",
  "uiRev3_02": "Für diesen Computer konnte kein kompatibles Engine-Paket heruntergeladen werden.",
- "uiRev3_03": "Engines können in der installierten Strata-App verwaltet werden."
+ "uiRev3_03": "Engines können in der installierten Strata-App verwaltet werden.",
+ "uiRev3_04": "Minimiert starten",
+ "uiRev3_05": "Startet Strata minimiert in der Taskleiste oder im Infobereich, ohne das Fenster zu öffnen.",
+ "uiRev3_06": "Auslagern"
 }

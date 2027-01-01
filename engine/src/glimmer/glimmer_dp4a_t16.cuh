@@ -13,7 +13,7 @@ namespace strata::glimmer::dp4a_sm61 {
 // For narrow projections, all four groups in a warp share one weight row
 // and divide tokens cyclically. Otherwise they compute four separate rows.
 template <int Tokens, bool Narrow>
-__global__ void __launch_bounds__(128, 4) k_dp4a_t16_q4k(
+__global__ void __launch_bounds__(128, 8) k_dp4a_t16_q4k(
     const uint4* __restrict__ weights, const int* __restrict__ x,
     float* __restrict__ y, int chunks, int N, int T) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
@@ -31,9 +31,10 @@ __global__ void __launch_bounds__(128, 4) k_dp4a_t16_q4k(
     const bool valid = row < N;
     const uint4* w = weights + static_cast<size_t>(valid ? row : 0) * chunks * 9;
 
-    // Alternate slots so that one barrier per chunk also protects readers
-    // from the previous use of that slot. At most 2 * 16 * 288 bytes.
-    __shared__ int tile[2][Tokens][words];
+    // One producer per Q8_1 block. Keep the eight sub-blocks adjacent
+    // so each group of eight lanes reads a contiguous 128-byte segment.
+    __shared__ int4 tile[2][2][Tokens][8];
+    __shared__ unsigned meta[2][Tokens][8];
     float sums[cols] = {};
 #pragma unroll 1
     for (int k = 0; k < chunks; ++k) {
@@ -45,16 +46,23 @@ __global__ void __launch_bounds__(128, 4) k_dp4a_t16_q4k(
         if (valid && (!Narrow || lane < 8)) packed = __ldg(w + 1 + sb);
         w += 9;
 
-        // Copy contiguous words, requiring only the native 4-byte Q8_1
-        // alignment. Each eight-lane segment reads 32 consecutive bytes.
-        constexpr int loaders = 128 / Tokens;
-        const int t = tid / loaders;
         const int slot = k & 1;
-        const size_t base = (static_cast<size_t>(t) * chunks + k) * words;
+        if (tid < Tokens * 8) {
+            const int t = tid / 8;
+            const size_t base = (static_cast<size_t>(t) * chunks + k) * words + sb * 9;
+            int v[8];
+            int qsum = 0;
 #pragma unroll
-        for (int offset = 0; offset < words; offset += loaders) {
-            const int i = offset + tid % loaders;
-            if (i < words) tile[slot][t][i] = t < T ? __ldg(x + base + i) : 0;
+            for (int i = 0; i < 8; ++i) {
+                v[i] = t < T ? __ldg(x + base + 1 + i) : 0;
+                qsum = __dp4a(0x01010101, v[i], qsum);
+            }
+            tile[0][slot][t][sb] = make_int4(v[0], v[1], v[2], v[3]);
+            tile[1][slot][t][sb] = make_int4(v[4], v[5], v[6], v[7]);
+            // The exact signed sum fits in 16 bits. Q8_1's stored half sum
+            // has already rounded, so pair the integer with the original scale.
+            const unsigned ds = t < T ? __ldg(x + base) : 0;
+            meta[slot][t][sb] = (ds & 0xffffu) | (static_cast<unsigned>(qsum) << 16);
         }
 
         const unsigned dm = __shfl_sync(mask, header.x, first);
@@ -80,18 +88,20 @@ __global__ void __launch_bounds__(128, 4) k_dp4a_t16_q4k(
 
 #pragma unroll
         for (int j = 0; j < cols; ++j) {
-            const int* act = &tile[slot][token + j * groups][sb * 9];
-            const unsigned ds = act[0];
+            const int t = token + j * groups;
+            const int4 lo = tile[0][slot][t][sb];
+            const int4 hi = tile[1][slot][t][sb];
+            const unsigned ds = meta[slot][t][sb];
             const float d8 = __half2float(__ushort_as_half(ds & 0xffffu));
-            // Reconstruct the quantized activation sum to match native_mmvq / tc16.
-            int dot = 0;
-            int dot_sum = 0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int a_val = act[i + 1];
-                dot = __dp4a(q[i], a_val, dot);
-                dot_sum = __dp4a(0x01010101, a_val, dot_sum);
-            }
+            const int dot_sum = static_cast<int>(ds) >> 16;
+            int dot = __dp4a(q[0], lo.x, 0);
+            dot = __dp4a(q[1], lo.y, dot);
+            dot = __dp4a(q[2], lo.z, dot);
+            dot = __dp4a(q[3], lo.w, dot);
+            dot = __dp4a(q[4], hi.x, dot);
+            dot = __dp4a(q[5], hi.y, dot);
+            dot = __dp4a(q[6], hi.z, dot);
+            dot = __dp4a(q[7], hi.w, dot);
             const float s8 = d8 * static_cast<float>(dot_sum);
             sums[j] = fmaf(scale * d8, static_cast<float>(dot), fmaf(bias, s8, sums[j]));
         }

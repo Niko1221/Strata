@@ -21,7 +21,8 @@ from strata_control import shape_engine as SE  # noqa: E402
 
 
 def pkg(version, backend="hip", variant="rx9070", archs=("gfx1201",)):
-    return SimpleNamespace(version=version, backend=backend, variant=variant, archs=tuple(archs), shape="q4_lite", size=10, installed_bytes=20, sha256="0" * 64, url="x", platform="windows-x86_64")
+    return SimpleNamespace(version=version, backend=backend, variant=variant, archs=tuple(archs), shape="q4_lite", size=10, installed_bytes=20,
+                           sha256="0" * 64, manifest_sha256="1" * 64, url="x", platform="windows-x86_64")
 
 
 def have(version, backend="hip", variant="rdna2", archs=("gfx1030", "gfx1031")):
@@ -84,6 +85,7 @@ class UpdateOne(NoFiles):
                 mock.patch.object(SE, "choose", return_value=(pkg("0.1.84"), [])), mock.patch.object(SE, "title_from_feed", return_value=None):
             row = SE.decide_one(SimpleNamespace(), self.ctx(), "q4_lite")
         self.assertEqual(row["status"], "available")
+        self.assertEqual(row["identity"], "1" * 64)
 
 
 if __name__ == "__main__":

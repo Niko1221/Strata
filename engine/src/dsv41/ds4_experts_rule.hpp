@@ -455,4 +455,13 @@ inline int sm86_fat_rows_default(uint64_t total_vram_bytes) {
     return total_vram_bytes >= (20ull << 30) ? 64 : 0;
 }
 
+// #11365: Lightweight CPU-vs-PCIe pre-probe decision before allocating streaming staging VRAM or
+// shrinking hot VRAM expert slots for recent landing slots when DS4_STREAM=1 is opted in.
+// Returns true when even a single PCIe H2D blob transfer takes longer than reading all `k_exp`
+// picks from host RAM (with 1.15x safety margin so borderline hosts proceed to full lane_setup()).
+inline bool stream_preprobe_loses(double pcie_h2d_ms, double cpu_ram_read_ms, int k_exp) noexcept {
+    if (pcie_h2d_ms <= 0.0 || cpu_ram_read_ms <= 0.0 || k_exp <= 0) return false;
+    return pcie_h2d_ms > (double) k_exp * cpu_ram_read_ms * 1.15;
+}
+
 }  // namespace strata::ds4

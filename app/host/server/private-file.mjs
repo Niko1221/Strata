@@ -16,21 +16,47 @@ export function currentUserSid() {
   return (userSid = match[0]);
 }
 
-export function makePrivate(path, { platform = process.platform } = {}) {
+let warnedAclBlock = false;
+function warnWindowsAclSkipped(tool, err) {
+  if (warnedAclBlock) return;
+  warnedAclBlock = true;
+  const detail = err?.code ?? err?.status ?? err?.message ?? 'blocked';
+  console.warn(`[strata] Warning: could not tighten Windows permissions via ${tool} (${detail}); continuing with default user-profile ACL.`);
+}
+
+export function makePrivate(path, { platform = process.platform, exec = execFileSync } = {}) {
   if (platform !== 'win32') { chmodSync(path, 0o600); return; }
-  // Grant first, then drop every inherited entry, so the file is never left without an owner entry.
-  execFileSync(system32('icacls.exe'), [path, '/grant:r', `*${currentUserSid()}:F`, '/inheritance:r'],
-    { stdio: 'ignore', timeout: 15000, windowsHide: true });
+  // #12518: third-party Windows HIPS (e.g. Huorong) may silently block icacls.exe / whoami.exe (status -1 / 4294967295).
+  // Degrade gracefully to the default per-user profile ACL instead of aborting startup.
+  let sid;
+  try { sid = currentUserSid(); }
+  catch (err) { warnWindowsAclSkipped('whoami.exe', err); return; }
+  try {
+    // Grant first, then drop every inherited entry, so the file is never left without an owner entry.
+    exec(system32('icacls.exe'), [path, '/grant:r', `*${sid}:F`, '/inheritance:r'],
+      { stdio: 'ignore', timeout: 15000, windowsHide: true });
+  } catch (err) {
+    warnWindowsAclSkipped('icacls.exe', err);
+    return;
+  }
   // The owner too, so a file an elevated run made is not left owned by Administrators (needs the right to; best effort).
-  try { execFileSync(system32('icacls.exe'), [path, '/setowner', `*${currentUserSid()}`], { stdio: 'ignore', timeout: 15000, windowsHide: true }); } catch { /* the explicit entry above already opens it to the user */ }
+  try { exec(system32('icacls.exe'), [path, '/setowner', `*${sid}`], { stdio: 'ignore', timeout: 15000, windowsHide: true }); } catch { /* the explicit entry above already opens it to the user */ }
 }
 
 /**
  * Owner-only folder. POSIX: mode 0700. Windows: a protected ACL naming only the current user that the files made inside inherit,
  * so a file written later (a chat saved every second) is private without a tool run per write.
  */
-export function makePrivateDir(path, { platform = process.platform } = {}) {
+export function makePrivateDir(path, { platform = process.platform, exec = execFileSync } = {}) {
   if (platform !== 'win32') { chmodSync(path, 0o700); return; }
-  execFileSync(system32('icacls.exe'), [path, '/grant:r', `*${currentUserSid()}:(OI)(CI)F`, '/inheritance:r'],
-    { stdio: 'ignore', timeout: 15000, windowsHide: true });
+  // #12518: graceful fallback when Windows HIPS blocks icacls.exe so opening the chat library never fails.
+  let sid;
+  try { sid = currentUserSid(); }
+  catch (err) { warnWindowsAclSkipped('whoami.exe', err); return; }
+  try {
+    exec(system32('icacls.exe'), [path, '/grant:r', `*${sid}:(OI)(CI)F`, '/inheritance:r'],
+      { stdio: 'ignore', timeout: 15000, windowsHide: true });
+  } catch (err) {
+    warnWindowsAclSkipped('icacls.exe', err);
+  }
 }

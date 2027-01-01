@@ -7,7 +7,7 @@
  * profile, a prompt or a log.
  */
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { standardPreset, goalPreset } from './preset.mjs';
 import { validMcpName } from '../mcp-names.mjs';
@@ -441,13 +441,20 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
     modelTimeoutS > 0 && s && typeof s === 'object' && (s.timeoutSec ?? s.timeout_s ?? s.timeout ?? s.toolCallTimeoutMs) == null ? { ...s, timeout_s: modelTimeoutS } : s]));
   const own = (kind, on, more) => on && tools.toolFile ? [serverRow(`strata-${kind}`, [CUSTOM_TOOLS_SCRIPT, kind, tools.toolFile], more)] : [];
   const hostRows = [...hostRow('strata-visual-browser', 'visual-browser-mcp.mjs', visualBrowser, env), ...hostRow('strata-memory', 'strata-memory-mcp.mjs', cognitiveMemory, env)];
+  const adminEnv = (() => {
+    if (!tools.runAsAdminEnabled || !process.env.STRATA_SHELL_BRIDGE || !process.env.STRATA_SHELL_TOKEN) return {};
+    env.STRATA_ADMIN_BRIDGE_URL = String(process.env.STRATA_SHELL_BRIDGE);
+    env.STRATA_ADMIN_BRIDGE_TOKEN = String(process.env.STRATA_SHELL_TOKEN);
+    return { env: { STRATA_SHELL_BRIDGE: fromEnv('STRATA_ADMIN_BRIDGE_URL'), STRATA_SHELL_TOKEN: fromEnv('STRATA_ADMIN_BRIDGE_TOKEN') } };
+  })();
   const ownRows = [...own('instructions', tools.hasInstructionTools), ...own('commands', tools.hasCommandTools, { toolCallTimeoutMs: 3_615_000 }),
     // Playwright's tool server on the person's own Chrome or Edge, in a separate empty profile.
     ...(tools.browserEnabled && tools.browserPath && tools.browserCli ? [serverRow('browser', ['--import', new URL('../safe-rm.mjs', import.meta.url).href, tools.browserCli, '--browser', 'chromium', '--isolated', ...(process.env.STRATA_BROWSER_HEADLESS === '1' ? ['--headless'] : []), '--executable-path', tools.browserPath])] : []),
     ...hostRows,
-    ...(tools.runAsAdminEnabled ? [serverRow('strata-admin', [ADMIN_TOOL_SCRIPT], { toolCallTimeoutMs: 135_000 })] : [])];
+    ...(tools.runAsAdminEnabled ? [serverRow('strata-admin', [ADMIN_TOOL_SCRIPT], { toolCallTimeoutMs: 135_000, ...adminEnv })] : [])];
   const mcp = mcpRows({ ...modelServers, ...(tools.servers ?? {}) }, mcpEnv, mcpSkipped, ownRows.map(r => r.id));
   Object.assign(env, mcpEnv);
+  if (process.platform === 'win32' && tools.agentShell && tools.agentShell !== 'auto') env.STRATA_AGENT_SHELL = tools.agentShell;
   // A keyed search service only with its key, never a half-set-up one.
   const searchOn = !tools.off.has('search');
   const keyed = ['exa', 'perplexity', 'deepseek'].includes(tools.search.provider) && tools.search.key ? tools.search.provider : null;
@@ -470,7 +477,7 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
     // This replaces the Harness's own three presets as well: a chat is always in one of ours.
     { id: 'permission', config: { presets: Object.fromEntries(Object.values(MODE_PRESETS).map(({ key, sandbox, approval, name, description }) => [key, { sandbox, approval, name, description }])), defaultPreset: MODE_PRESETS[DEFAULT_MODE].key } },
     { id: 'subagent', config: { maxActiveSubagents: helperLimit } },
-    ...(gate ? [{ insert: [plugin('strata-gate', { web: { provider: SEARCH_NAMES[keyed ?? 'builtin'], skipAsk: tools.webWithoutAsking === true }, blocked: tools.blockedFolders ?? [], ...(tools.toolFile ? { settings: tools.toolFile } : {}), ...(skillsDir ? { skillCopies: skillsDir } : {}) })] }] : []),
+    ...(gate ? [{ insert: [plugin('strata-gate', { web: { provider: SEARCH_NAMES[keyed ?? 'builtin'], skipAsk: tools.webWithoutAsking === true }, blocked: tools.blockedFolders ?? [], ...(tools.trustedFolders?.length ? { trusted: tools.trustedFolders } : {}), ...(tools.toolFile ? { settings: tools.toolFile, chatGrants: join(dirname(tools.toolFile), 'chat-grants.json') } : {}), ...(skillsDir ? { skillCopies: skillsDir } : {}) })] }] : []),
     { insert: [plugin('strata-log')] },
     { insert: [plugin('strata-results', { limits: compactionLimits }), plugin('strata-hold', holdMs ? { shortMs: holdMs } : {}), plugin('strata-skills')] },
     { id: 'repeat-tool-reminder', config: { exclude: ['job_output'] } },
@@ -488,13 +495,13 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
       routes: routes.filter(r => r.kind === 'local').map(r => ({ route: r.route, window: r.contextWindow, slots: r.slots })),
       batch: !tools.off.has('files'), skills: !tools.off.has('skills'),
     } }] }] : []),
-    { insert: [plugin('strata-context', { ...(contextOptimizer?.enabled ? { contextOptimizer } : {}), ...(ownServers.length ? { ownServers } : {}), replies })] },
+    { insert: [plugin('strata-context', { ...(contextOptimizer?.enabled ? { contextOptimizer } : {}), ...(ownServers.length ? { ownServers } : {}), ...(tools.toolFile ? { chatMcpTogglesFile: join(dirname(tools.toolFile), 'chat-mcp-toggles.json') } : {}), replies })] },
     ...(workingMemory ? [{ insert: [plugin('strata-working-memory'), plugin('strata-edit-recovery')] }] : []),
     ...(!tools.off.has('questions') ? [{ insert: [plugin('strata-questions', { goalWaitMs: Number(process.env.STRATA_GOAL_QUESTION_MS) || 600_000 })] }] : []),
     ...(subagentRoutes.length ? [{ id: 'subagent-model-selection-settings', config: { enabled: true, allowedModels: routes.flatMap(r => [r.route, ...Object.values(r.shaped ?? {})].map(provider => ({ provider, model: r.modelId }))) } },
       { insert: [plugin('strata-models', { routes: subagentRoutes, ...(tools.paidHelpers === true ? { paidHelpers: true, settings: tools.toolFile } : {}) })] }] : []),
     ...(hostRows.length ? [{ insert: [plugin('strata-session-context')] }] : []),
-    ...(mcp.length || ownRows.length ? [{ insert: [...mcp, ...ownRows] }] : []),
+    ...(mcp.length || ownRows.length ? [{ insert: [...mcp, ...ownRows, plugin('strata-mcp-telemetry')] }] : []),
     // Three tools for the resources of tool servers. The app's own servers have none.
     ...(mcp.length ? [] : [{ id: 'mcp-resources', disabled: true }]),
     ...webRows,
@@ -515,7 +522,7 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
   const gateEntry = entries.find(e => e.insert?.some(x => x.id === 'strata-gate')) ?? null;
   const ofModels = new Set(['modelPolicies', 'limits', 'maxBytes', 'maxConcurrentAgents']);
   const presetText = JSON.stringify(entries.find(e => e.id === 'preset-standard'), (key, value) => (ofModels.has(key) ? undefined : value));
-  const toolsSignature = digest(JSON.stringify([workspaceHook, efficiencyHook, mcp, ownRows, webRows, presetText, thresholdRatio(), headroomFraction(), gateEntry, tools.paidHelpers === true, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])]));
+  const toolsSignature = digest(JSON.stringify([workspaceHook, efficiencyHook, mcp, ownRows, webRows, presetText, thresholdRatio(), headroomFraction(), gateEntry, tools.paidHelpers === true, tools.agentShell ?? 'auto', env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])]));
   return { patch, env, routes, defaultRoute, signature, toolsSignature, shapeTargets, shapeTargetMeta, mcpSkipped, toolLimits: Object.fromEntries([...mcp, ...ownRows].filter(r => r.config.toolCallTimeoutMs).map(r => [`mcp__${r.config.serverName}__`, r.config.toolCallTimeoutMs])) };
 }
 

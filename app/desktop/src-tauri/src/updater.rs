@@ -790,6 +790,17 @@ fn open_helper_window_on_main_thread(app: &AppHandle, host_port: u16, session: &
         .map_err(|_| "the helper window did not open on the UI thread in time".to_string())?
 }
 
+fn open_monitor_window_on_main_thread(app: &AppHandle, host_port: u16) -> Result<(), String> {
+    let (sent, received) = mpsc::sync_channel(1);
+    let app_for_main = app.clone();
+    app.run_on_main_thread(move || {
+        let result = crate::open_monitor_window(&app_for_main, host_port);
+        let _ = sent.send(result);
+    }).map_err(|e| format!("could not schedule the monitor window: {e}"))?;
+    received.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "the monitor window did not open on the UI thread in time".to_string())?
+}
+
 /// Parse an allowed window-chrome command from `/shell/window?action=...`.
 pub(crate) fn parse_window_action(raw: &str) -> Option<&'static str> {
     match raw.trim() {
@@ -813,7 +824,10 @@ fn window_control_on_main_thread(app: &AppHandle, action: Option<&'static str>) 
                 match action {
                     None => {}
                     Some("drag") => { let _ = window.start_dragging(); }
-                    Some("minimize") => { let _ = window.minimize(); }
+                    Some("minimize") => {
+                        crate::shell::capture_before_minimize(&window);
+                        let _ = window.minimize();
+                    }
                     Some("toggle-maximize") => {
                         if window.is_maximized().unwrap_or(false) {
                             let _ = window.unmaximize();
@@ -844,6 +858,63 @@ fn window_control_on_main_thread(app: &AppHandle, action: Option<&'static str>) 
         .map_err(|_| "the window action did not finish on the UI thread in time".to_string())?
 }
 
+/// Resolve the main window's native HWND on Windows so Win32 dialogs open cleanly in front of Strata.
+#[cfg(windows)]
+fn main_window_hwnd(app: &AppHandle) -> isize {
+    use tauri::Manager;
+    app.get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+        .unwrap_or(0)
+}
+
+#[cfg(not(windows))]
+fn main_window_hwnd(_app: &AppHandle) -> isize {
+    0
+}
+
+fn read_http_request(stream: &mut TcpStream) -> (String, String, Vec<u8>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
+    while buf.len() < 16_384 {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos + 4);
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let Some(end) = header_end else {
+        return (String::new(), String::new(), Vec::new());
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+    let mut lines = head.lines();
+    let request = lines.next().unwrap_or_default().to_string();
+    let mut supplied = String::new();
+    let mut content_length: usize = 0;
+    for l in lines {
+        if let Some(v) = l.strip_prefix("authorization: ").or_else(|| l.strip_prefix("Authorization: ")) {
+            supplied = v.trim().trim_start_matches("Bearer ").to_string();
+        } else if let Some(v) = l.strip_prefix("content-length: ").or_else(|| l.strip_prefix("Content-Length: ")) {
+            content_length = v.trim().parse::<usize>().unwrap_or(0).min(2 * 1024 * 1024);
+        }
+    }
+    let mut body = buf[end..].to_vec();
+    while body.len() < content_length {
+        let want = (content_length - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    body.truncate(content_length);
+    (request, supplied, body)
+}
+
 fn handle(
     mut stream: TcpStream,
     app: &AppHandle,
@@ -852,25 +923,13 @@ fn handle(
     progress: &Arc<Mutex<Progress>>,
     staged: &Arc<Mutex<Option<StagedUpdate>>>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-        }
-    }
-    let head = String::from_utf8_lossy(&buf).to_string();
-    let mut lines = head.lines();
-    let request = lines.next().unwrap_or_default().to_string();
-    let supplied = lines
-        .find_map(|l| l.strip_prefix("authorization: ").or_else(|| l.strip_prefix("Authorization: ")))
-        .map(|v| v.trim().trim_start_matches("Bearer ").to_string())
-        .unwrap_or_default();
+    let (request, supplied, body) = read_http_request(&mut stream);
     if !same(&supplied, token) {
         return respond(&mut stream, "401 Unauthorized", &serde_json::json!({ "error": "not allowed" }));
     }
+    let body_json = || -> serde_json::Value {
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null)
+    };
     let mut parts = request.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     match (method, path) {
@@ -951,6 +1010,12 @@ fn handle(
                 Err(e) => respond(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })),
             }
         }
+        ("POST", p) if p == "/shell/monitor-window" || p.starts_with("/shell/monitor-window?") => {
+            match open_monitor_window_on_main_thread(app, host_port) {
+                Ok(()) => respond(&mut stream, "200 OK", &serde_json::json!({ "opened": true })),
+                Err(e) => respond(&mut stream, "500 Internal Server Error", &serde_json::json!({ "opened": false, "error": e })),
+            }
+        }
         ("POST", p) if p.starts_with("/shell/title") => {
             let title = crate::shell::clean_text(&crate::shell::query_value(p, "title").unwrap_or_default(), 120);
             let updated = if !title.is_empty() {
@@ -962,8 +1027,10 @@ fn handle(
         }
         ("POST", p) if p.starts_with("/shell/autostart") => {
             let enabled = matches!(crate::shell::query_value(p, "enabled").as_deref(), Some("1") | Some("true"));
-            let updated = crate::shell::apply_autostart(enabled).is_ok();
-            respond(&mut stream, "200 OK", &serde_json::json!({ "updated": updated, "enabled": enabled }))
+            match crate::shell::apply_autostart(enabled) {
+                Ok(()) => respond(&mut stream, "200 OK", &serde_json::json!({ "updated": true, "enabled": enabled })),
+                Err(e) => respond(&mut stream, "200 OK", &serde_json::json!({ "updated": false, "enabled": enabled, "error": e })),
+            }
         }
         // The host asks for a desktop notification (an approval is waiting): title and body are in the query, bounded and cleaned here.
         ("POST", p) if p.starts_with("/shell/notify") => {
@@ -974,6 +1041,54 @@ fn handle(
             #[cfg(target_os = "linux")]
             let shown = false;
             respond(&mut stream, "200 OK", &serde_json::json!({ "shown": shown }))
+        }
+        // Native Win32 bridge routes (#12270): replace host PowerShell spawns with direct Win32/COM APIs.
+        ("POST", "/shell/dialog/folder") => {
+            let v = body_json();
+            let prompt = v["prompt"].as_str().unwrap_or("");
+            let hwnd = main_window_hwnd(app);
+            match crate::win32_bridge::pick_folder(prompt, hwnd) {
+                Ok(Some(path)) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "path": path })),
+                Ok(None) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "cancelled": true })),
+                Err(e) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": false, "error": e })),
+            }
+        }
+        ("POST", "/shell/dialog/save") => {
+            let v = body_json();
+            let title = v["title"].as_str().unwrap_or("");
+            let filename = v["filename"].as_str().unwrap_or("");
+            let hwnd = main_window_hwnd(app);
+            match crate::win32_bridge::save_file(title, filename, hwnd) {
+                Ok(Some(path)) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "path": path })),
+                Ok(None) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "cancelled": true })),
+                Err(e) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": false, "error": e })),
+            }
+        }
+        ("GET", "/shell/win32/gpu-telemetry") => respond(&mut stream, "200 OK", &crate::win32_bridge::gpu_telemetry()),
+        ("GET", "/shell/win32/drive-temp") => respond(&mut stream, "200 OK", &crate::win32_bridge::drive_temp()),
+        ("GET", "/shell/win32/disk-counters") => respond(&mut stream, "200 OK", &crate::win32_bridge::disk_counters()),
+        ("GET", "/shell/win32/hardware") => respond(&mut stream, "200 OK", &crate::win32_bridge::hardware_info()),
+        ("GET", "/shell/win32/fonts") => respond(&mut stream, "200 OK", &crate::win32_bridge::system_fonts()),
+        ("GET", "/shell/win32/known-folders") => respond(&mut stream, "200 OK", &crate::win32_bridge::known_folders_json()),
+        ("GET", p) if p == "/shell/win32/process-info" || p.starts_with("/shell/win32/process-info?") => {
+            let pid = crate::shell::query_value(p, "pid").and_then(|s| s.parse::<u32>().ok());
+            let name = crate::shell::query_value(p, "name");
+            respond(&mut stream, "200 OK", &crate::win32_bridge::process_info(pid, name.as_deref()));
+        }
+        ("POST", "/shell/win32/decode-cp") => {
+            use base64::Engine;
+            let v = body_json();
+            let raw = v["base64"]
+                .as_str()
+                .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                .unwrap_or_default();
+            respond(&mut stream, "200 OK", &crate::win32_bridge::decode_codepage(&raw));
+        }
+        ("POST", "/shell/run-elevated") => {
+            let v = body_json();
+            let script = v["script"].as_str().unwrap_or("");
+            let timeout_ms = v["timeoutMs"].as_u64().unwrap_or(120_000);
+            respond(&mut stream, "200 OK", &crate::win32_bridge::run_elevated(script, timeout_ms));
         }
         _ => respond(&mut stream, "404 Not Found", &serde_json::json!({ "error": "unknown route" })),
     }
@@ -1020,7 +1135,13 @@ pub fn start(app: &AppHandle, token: String, host_port: u16) -> Option<Bridge> {
     std::thread::spawn(move || {
         let _ = sweep_stale_temp_updates(&std::env::temp_dir(), std::time::SystemTime::now(), STALE_TEMP_UPDATE_AGE);
         for stream in listener.incoming().flatten() {
-            handle(stream, &app, &secret, host_port, &progress, &staged);
+            let app = app.clone();
+            let secret = secret.clone();
+            let progress = progress.clone();
+            let staged = staged.clone();
+            std::thread::spawn(move || {
+                handle(stream, &app, &secret, host_port, &progress, &staged);
+            });
         }
     });
     Some(Bridge { url: format!("http://127.0.0.1:{port}"), token })

@@ -54,6 +54,19 @@ int main() {
     assert(strata::kernels::kv_stream_max_rows_per_chunk(4096, 2056, 4) == 7);   // 16384 cells
     assert(strata::kernels::kv_stream_max_rows_per_chunk(8192, 2056, 4) == 15);  // 32768 cells
     assert(strata::kernels::kv_stream_max_rows_per_chunk(16384, 2056, 4) == 31); // 65536 cells
+#ifdef STRATA_Q4_LITE
+    // E9: wide lossless suffix-copy verify up to 24-32 tokens on wide builds, clamping to 12 when experts spill
+    {
+        LookupDefaultIn w16 = wide; w16.max_verify_long_t = 16;
+        assert(default_lookup_max_t(w16) == 16);
+        LookupDefaultIn w24 = wide; w24.max_verify_long_t = 24;
+        assert(default_lookup_max_t(w24) == 24);
+        LookupDefaultIn w32 = wide; w32.max_verify_long_t = 64;
+        assert(default_lookup_max_t(w32) == 32);
+        w32.experts_spilling = true;
+        assert(default_lookup_max_t(w32) == 12);
+    }
+#endif
     std::cout << "lookup_default_test: ok\n";
     return 0;
 }

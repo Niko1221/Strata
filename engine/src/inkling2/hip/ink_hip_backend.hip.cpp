@@ -16,7 +16,9 @@
 #include "../ink_cold_store.hpp"
 #include "ink_vision.h"
 #include "ink_hip_ops.hip.h"
+#include "ink_hip_moe_pf.hip.h"
 #include "ink_hip_tree.hip.h"
+#include "ink_hip_gqa.hip.h"
 #include "ink_hip_moe_topup.hip.h"
 #include "ink_hip_blaslt.hpp"
 #include "ink_hip_hybrid.hpp"
@@ -38,6 +40,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -69,6 +72,88 @@ struct DeviceMemoryInfo {
     uint64_t reserve_bytes = 0;
 };
 
+// #12156: On Linux discrete amdgpu, hipMemGetInfo() does not reflect VRAM held by other processes
+// (desktop compositor, browser, other engines). Read the kernel's true VRAM counters from sysfs
+// (/sys/bus/pci/devices/<bus_id>/mem_info_vram_{total,used}) and take min(hip_free, sysfs_free).
+static bool query_linux_amdgpu_sysfs_vram(int dev, size_t& out_free, size_t& out_total) noexcept {
+#if defined(__linux__)
+    if (dev < 0) {
+        if (hipGetDevice(&dev) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+    }
+    char bus_id[64]{};
+    if (hipDeviceGetPCIBusId(bus_id, static_cast<int>(sizeof(bus_id)), dev) != hipSuccess || !bus_id[0]) {
+        (void)hipGetLastError();
+        return false;
+    }
+    for (char* p = bus_id; *p; ++p) {
+        if (*p >= 'A' && *p <= 'F') *p = static_cast<char>(*p - 'A' + 'a');
+    }
+    auto read_u64 = [](const char* path, uint64_t& val) -> bool {
+        std::FILE* f = std::fopen(path, "r");
+        if (!f) return false;
+        unsigned long long v = 0;
+        const bool ok = (std::fscanf(f, "%llu", &v) == 1);
+        std::fclose(f);
+        if (ok) val = static_cast<uint64_t>(v);
+        return ok;
+    };
+    char p_tot[160], p_used[160];
+    std::snprintf(p_tot, sizeof(p_tot), "/sys/bus/pci/devices/%s/mem_info_vram_total", bus_id);
+    std::snprintf(p_used, sizeof(p_used), "/sys/bus/pci/devices/%s/mem_info_vram_used", bus_id);
+    uint64_t stot = 0, sused = 0;
+    if (!read_u64(p_tot, stot) || !read_u64(p_used, sused) || stot == 0) return false;
+    out_total = static_cast<size_t>(stot);
+    out_free = (stot > sused) ? static_cast<size_t>(stot - sused) : 0u;
+    return true;
+#else
+    (void)dev; (void)out_free; (void)out_total;
+    return false;
+#endif
+}
+
+static bool query_hip_vram_info(int dev, bool is_uma, size_t& fr, size_t& tot) noexcept {
+    fr = 0;
+    tot = 0;
+    const bool hip_ok_flag = (hipMemGetInfo(&fr, &tot) == hipSuccess);
+    if (!hip_ok_flag) (void)hipGetLastError();
+#if defined(__linux__)
+    if (!is_uma) {
+        size_t sfr = 0, stot = 0;
+        if (query_linux_amdgpu_sysfs_vram(dev, sfr, stot)) {
+            if (!hip_ok_flag) {
+                fr = sfr;
+                tot = stot;
+                return true;
+            }
+            if (sfr < fr) fr = sfr;
+            if (tot == 0) tot = stot;
+            return true;
+        }
+    }
+#else
+    (void)dev; (void)is_uma;
+#endif
+    return hip_ok_flag;
+}
+
+static bool vram_guard_hip_driver_mem(void* ctx, size_t* free_b, size_t* total_b) noexcept {
+    if (!free_b || !total_b) return false;
+    const int want_dev = static_cast<int>(reinterpret_cast<intptr_t>(ctx));
+    int prev = -1;
+    (void)hipGetDevice(&prev);
+    const bool switched = (want_dev >= 0 && prev >= 0 && prev != want_dev && hipSetDevice(want_dev) == hipSuccess);
+    size_t fr = 0, tot = 0;
+    const bool ok = query_hip_vram_info(want_dev, false, fr, tot);
+    if (switched) (void)hipSetDevice(prev);
+    if (!ok) return false;
+    *free_b = fr;
+    *total_b = tot;
+    return true;
+}
+
 static DeviceMemoryInfo query_device_memory(int gpu_index) noexcept {
     DeviceMemoryInfo info{};
     hipDeviceProp_t dp{};
@@ -80,7 +165,7 @@ static DeviceMemoryInfo query_device_memory(int gpu_index) noexcept {
         info.is_uma = (dp.integrated != 0) || is_known_amd_igpu_arch(dp.gcnArchName);
     }
     size_t fr = 0, tot = 0;
-    if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
+    if (query_hip_vram_info(gpu_index, info.is_uma, fr, tot)) {
         info.carveout_free_bytes = fr;
         info.carveout_total_bytes = tot;
     }
@@ -471,7 +556,7 @@ struct VisitKvPool {
 
         int new_cap = std::min(max_total_pages, std::max(min_pages, std::max(16, cap_pages * 2)));
         size_t vfree = 0, vtot = 0;
-        const bool have_vinfo = (!is_uma && !host_offload && hipMemGetInfo(&vfree, &vtot) == hipSuccess);
+        const bool have_vinfo = (!is_uma && !host_offload && query_hip_vram_info(-1, is_uma, vfree, vtot));
         bool force_spill = false;
         if (have_vinfo) {
             // Avoid 3x doubling OOM spike on tight-VRAM 16 GB discrete GPUs (#6613 / #6621):
@@ -664,6 +749,7 @@ struct GpuPackedTensor {
 
 struct GpuVisionState {
     bool loaded = false;
+    bool borrowed_arena = false;
     VisionShardInfo info;
     std::unordered_map<std::string, GpuBuffer> w_bf16;
     std::unordered_map<std::string, GpuBuffer> w_f32;
@@ -672,11 +758,51 @@ struct GpuVisionState {
     std::vector<float> h_pos_emb;
 
     void release() {
-        for (auto& kv : w_bf16) free_gpu_buffer(kv.second);
-        for (auto& kv : w_f32) free_gpu_buffer(kv.second);
+        if (!borrowed_arena) {
+            for (auto& kv : w_bf16) free_gpu_buffer(kv.second);
+            for (auto& kv : w_f32) free_gpu_buffer(kv.second);
+        }
         w_bf16.clear();
         w_f32.clear();
         loaded = false;
+        borrowed_arena = false;
+    }
+};
+
+struct VisionArenaBump {
+    uint8_t* base = nullptr;
+    size_t cap = 0;
+    size_t used = 0;
+
+    bool active() const noexcept { return base != nullptr && cap > 0; }
+    uint8_t* alloc(size_t bytes) noexcept {
+        const size_t aligned_off = (used + 255u) & ~size_t(255u);
+        const size_t aligned_sz  = (bytes + 255u) & ~size_t(255u);
+        if (aligned_off + aligned_sz > cap) return nullptr;
+        uint8_t* p = base + aligned_off;
+        used = aligned_off + aligned_sz;
+        return p;
+    }
+    bool alloc_buf(GpuBuffer& b, size_t bytes, const char* ctx, std::string& err) noexcept {
+        uint8_t* p = alloc(bytes);
+        if (!p) {
+            err = std::string("[ink-hip] vision elastic arena bump overflow at ") + ctx;
+            return false;
+        }
+        b = GpuBuffer{};
+        b.dev_ptr = p;
+        b.bytes = bytes;
+        return true;
+    }
+    bool upload_buf(GpuBuffer& b, const void* src, size_t bytes, hipStream_t st, const char* ctx, std::string& err) noexcept {
+        if (!alloc_buf(b, bytes, ctx, err)) return false;
+        if (bytes == 0) return true;
+        const hipError_t e = hipMemcpyAsync(b.dev_ptr, src, bytes, hipMemcpyHostToDevice, st);
+        if (e != hipSuccess) {
+            err = std::string("[ink-hip] vision elastic arena H2D failed at ") + ctx + ": " + hipGetErrorString(e);
+            return false;
+        }
+        return true;
     }
 };
 
@@ -727,6 +853,31 @@ __global__ void __launch_bounds__(256) k_elastic_stage_copy(const ElasticColdEnt
 
 class HipBackend final : public InkBackend {
 public:
+    explicit HipBackend(const BackendOpts* opts = nullptr) {
+        if (opts) {
+            opts_ = *opts;
+            const int req_gpu = !opts_.gpu_ids.empty() ? opts_.gpu_ids[0] : opts_.gpu_index;
+#if defined(_WIN32)
+            // #10676: isolate Windows single-GPU --gpu N before the first HIP call (including --selfcheck without --native).
+            if (opts_.gpus == 1 && opts_.gpu_ids.size() <= 1 && req_gpu > 0) {
+                const char* hvd = std::getenv("HIP_VISIBLE_DEVICES");
+                const char* rvd = std::getenv("ROCR_VISIBLE_DEVICES");
+                if ((!hvd || !*hvd) && (!rvd || !*rvd)) {
+                    const std::string ord = std::to_string(req_gpu);
+                    if (_putenv_s("HIP_VISIBLE_DEVICES", ord.c_str()) == 0) {
+                        opts_.gpu_index = 0;
+                        if (!opts_.gpu_ids.empty()) opts_.gpu_ids[0] = 0;
+                        gpu0_id_ = 0;
+                        std::fprintf(stderr, "[ink-hip] Windows single-GPU --gpu %d: isolating device via HIP_VISIBLE_DEVICES=%d\n",
+                                     req_gpu, req_gpu);
+                        return;
+                    }
+                }
+            }
+#endif
+            gpu0_id_ = std::max(0, req_gpu);
+        }
+    }
     ~HipBackend() override { cleanup(); }
 
     const char* backend_name() const noexcept override { return ep2_active_ ? "hip-ep2" : "hip"; }
@@ -784,6 +935,12 @@ public:
             if (r9700_->cfg.async_ckpt) return 256;
         }
         return 0;
+    }
+
+    int min_prefill_tokens_per_slot() const noexcept override {
+        // #7021 / INK-14: Keep concurrent prompt bursts from fracturing into tiny slices per slot that fall off fast prefill kernels.
+        const int ec = effective_chunk();
+        return (ec > 0) ? std::min(ec, 512) : 512;
     }
 
     bool supports_bco_prewarm() const noexcept override {
@@ -909,12 +1066,32 @@ public:
             err = "[ink-hip] --kv k8v4/k8v8 is not supported on the HIP backend (allocates fp16-sized pages); use --kv fp8 or fp16";
             return false;
         }
+#if defined(_WIN32)
+        // #10676: On Windows ROCm, single-arch HIP builds register their fatbinary across all visible devices on
+        // first HIP init. When device 0 is an integrated Ryzen GPU absent from the fatbinary, selecting a discrete
+        // card via --gpu N (N > 0) without HIP_VISIBLE_DEVICES fails kernel launches with hipErrorInvalidDeviceFunction.
+        // Isolate the requested single GPU before the first HIP call.
+        if (opts.gpus == 1 && opts.gpu_ids.size() <= 1) {
+            const int req_gpu = !opts.gpu_ids.empty() ? opts.gpu_ids[0] : opts.gpu_index;
+            const char* hvd = std::getenv("HIP_VISIBLE_DEVICES");
+            const char* rvd = std::getenv("ROCR_VISIBLE_DEVICES");
+            if (req_gpu > 0 && (!hvd || !*hvd) && (!rvd || !*rvd)) {
+                const std::string ord = std::to_string(req_gpu);
+                if (_putenv_s("HIP_VISIBLE_DEVICES", ord.c_str()) == 0) {
+                    opts_.gpu_index = 0;
+                    if (!opts_.gpu_ids.empty()) opts_.gpu_ids[0] = 0;
+                    std::fprintf(stderr, "[ink-hip] Windows single-GPU --gpu %d: isolating device via HIP_VISIBLE_DEVICES=%d\n",
+                                 req_gpu, req_gpu);
+                }
+            }
+        }
+#endif
         int dev_count = 0;
         if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count < 1) {
             err = "[ink-hip] no HIP devices visible";
             return false;
         }
-        gpu0_id_ = (!opts.gpu_ids.empty()) ? opts.gpu_ids[0] : opts.gpu_index;
+        gpu0_id_ = (!opts_.gpu_ids.empty()) ? opts_.gpu_ids[0] : opts_.gpu_index;
         gpu0_id_ = std::max(0, std::min(gpu0_id_, dev_count - 1));
         gpu1_id_ = -1;
         ep2_active_ = false;
@@ -1091,14 +1268,17 @@ public:
                         const int cap_c = std::min(rcfg.prefill_chunk, r9700::detail::env_set("STRATA_INK_R9700_CHUNK") ? 16384 : 2048);
                         r9700_->cfg.prefill_chunk = cap_c;
                         guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, cap_c);
+                        if (!r9700_chunk_explicit && cap_c > 512) r9700_chunk_pending_ = cap_c;
                     }
                 } else if (rcfg.prefill_chunk > 0) {
                     const int cap_c = (opts.parallel > 1) ? std::min(rcfg.prefill_chunk, 2048) : rcfg.prefill_chunk;
                     r9700_->cfg.prefill_chunk = cap_c;
                     guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, cap_c);
+                    if (!r9700_chunk_explicit && cap_c > 512) r9700_chunk_pending_ = cap_c;
                 }
                 std::fprintf(stderr,
-                             "[ink-hip] R9700 opt-in active (mode=%s, q8_trunk=%d, gqa4=%d, kcoal=%d, q4_scr=%d, df2_fast=%d, fp8_moe=%d, chunk=%d)\n",
+                             "[ink-hip] RDNA4 (%s, %s) opt-in active (mode=%s, q8_trunk=%d, gqa4=%d, kcoal=%d, q4_scr=%d, df2_fast=%d, fp8_moe=%d, chunk=%d)\n",
+                             mem_info_.arch_name, r9700_->cfg.is_r9700_32g ? "R9700 32GB" : "discrete <=16GB",
                              r9700_->cfg.exact ? "EXACT" : (r9700_->cfg.v2 ? "FAST" : "DEFAULT (0.2.23 set)"),
                              (int)r9700_->cfg.q8_trunk, (int)r9700_->cfg.gqa4_attn, (int)r9700_->cfg.kcoal_moe,
                              (int)r9700_->cfg.q4_screen, (int)r9700_->cfg.df2_fast, (int)r9700_->cfg.fp8_moe,
@@ -1117,6 +1297,9 @@ public:
             if (hcfg.prefill_chunk > 0) guard_.max_prefill_chunk = hcfg.prefill_chunk;
             if (hcfg.wddm_flush_stride >= 0) guard_.visit_flush_stride = hcfg.wddm_flush_stride;
             if (hcfg.zen5_l3) pin_zen5_physical_core_high_qos(0);
+            if (hcfg.gfx11_fast)
+                std::fprintf(stderr, "[ink-halo] RDNA3 (%s, %s) fused SWA prefill attention active (fp16 WMMA flash kernel, prefill chunk=%d; STRATA_INK_GFX11_FAST=0 turns off)\n",
+                             mem_info_.device_name, mem_info_.arch_name, hcfg.prefill_chunk);
             if (!hcfg.default_set) std::fprintf(stderr,
                          "[ink-halo] Strix Halo gfx1151 %s mode ACTIVE (chunk=%d flush=%d slab=%d swa_fused=%d "
                          "pass0=%d(%d) tree16=%d sample=%d u4=%d pld=%d c64=%d | pf_i8=%d pf_iu4=%d q8_trunk=%d fp8_c64=%d turbo=%d | "
@@ -1160,6 +1343,23 @@ public:
                                                                       !opts.kv_dtype_auto, kv_why).c_str());
         max_slots_ = std::max(1, std::min(kMaxParallelSlots, opts.parallel));
         max_ctx_ = std::max(256, opts.max_ctx);
+        // #11483: Shared-K/V global attention promoted default-ON on gfx1100..gfx1103 (+8.4% @ 4K, +20.1% @ 16K, 64/64 parity).
+        // STRATA_INK_GQA_SHARED=0 turns it off cleanly.
+        {
+            const char* e = std::getenv("STRATA_INK_GQA_SHARED");
+            const bool explicit_off = (e != nullptr && e[0] == '0');
+            const bool explicit_on  = (e != nullptr && e[0] == '1' && e[1] == '\0');
+            const char* a = mem_info_.arch_name;
+            const bool gfx11 = std::strncmp(a, "gfx110", 6) == 0 && a[6] >= '0' && a[6] <= '3';
+            const bool halo_ok = (halo_ == nullptr || halo_->cfg.gfx11_fast);
+            gqa_shared_ = !explicit_off && gfx11 && r9700_ == nullptr && halo_ok && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
+            if (gqa_shared_) {
+                std::fprintf(stderr, "[ink-hip] RDNA3 (%s) shared-K/V global attention active (3 Q heads share 1 K/V load; STRATA_INK_GQA_SHARED=0 turns off)\n",
+                             mem_info_.arch_name);
+            } else if (explicit_on) {
+                std::fprintf(stderr, "[ink-hip] STRATA_INK_GQA_SHARED=1 is taken on the generic/gfx11-fast gfx1100..gfx1103 path with 24 q / 8 kv heads of 128 only: off\n");
+            }
+        }
         // SWA KV ring. forward_batch_chunk stores K/V of all B batch tokens before attention reads the ring, so a
         // ring of exactly swa_win positions lets a later token of the same batch overwrite a key that an earlier
         // query of that batch still needs (ring slot (p - swa_win + j) % swa_win == (p + j) % swa_win).
@@ -1215,18 +1415,38 @@ public:
         if (const char* ev = std::getenv("STRATA_HIPBLASLT_MIN_M")) {
             const int v = std::atoi(ev);
             if (v >= 1) blaslt_min_m_ = v;
+        } else if (blaslt_.is_rocblas()) {
+            blaslt_min_m_ = 64;   // RDNA2 rocBLAS: prompt chunks only; decode and verify keep the graph-captured native kernels
         }
         // Fused zero-DRAM-write 2-launch INT8/FP16 WMMA Grouped-MoE beats unpack-once on both R9700 & Strix Halo
         // (10x less memory traffic, 300x fewer launches!). Keep unpack-once env-tunable via STRATA_HIPBLASLT_MOE_MIN_B.
-        blaslt_moe_min_b_ = 999999;
+        blaslt_moe_min_b_ = blaslt_.is_rocblas() ? 64 : 999999;
+        moe_y_f16_ = blaslt_.is_rocblas() && !ep2_active_;   // RDNA2 has no grouped WMMA MoE: unpack-once + rocBLAS for prompt chunks
         if (const char* ev = std::getenv("STRATA_HIPBLASLT_MOE_MIN_B")) {
             const int v = std::atoi(ev);
             if (v >= 16) blaslt_moe_min_b_ = v;
+        }
+        if (mem_info_.gen == AmdGen::Rdna2) {
+            std::fprintf(stderr, "[ink-hip] RDNA2 (%s) prompt GEMMs: %s\n",
+                         mem_info_.arch_name,
+                         blaslt_.is_rocblas()
+                             ? "rocBLAS FP16-out active (M >= 64 dense & experts; STRATA_INK_ROCBLAS=0 keeps native kernels)"
+                             : "native kernels (librocblas/rocblas.dll not loaded or STRATA_INK_ROCBLAS=0)");
         }
         // RDNA4 (gfx120x) has true 2x-rate 16x16x32 iu8 WMMA; RDNA3/3.5 (gfx11xx) wins with double-buffered FP16 WMMA!
         use_i8_moe_wmma_ = (mem_info_.gen == AmdGen::Rdna4);
         if (const char* ev = std::getenv("STRATA_HIP_MOE_I8")) {
             use_i8_moe_wmma_ = (std::atoi(ev) != 0);
+        }
+        // #7291: Grouped-MoE prefill kernels v2 for the SF4 int8 layers (ink_hip_moe_pf.hip.h), bit-identical to the _128 kernels:
+        // STRATA_INK_PF_MOE = 64 (default, BM 64) | 32 (BM 32) | 0 (off: the _128 kernels). RDNA4 (gfx1200/gfx1201) only.
+        pf_moe_ = 64;
+        if (const char* ev = std::getenv("STRATA_INK_PF_MOE")) {
+            const int v = std::atoi(ev);
+            pf_moe_ = (v == 32 || v == 64) ? v : 0;
+        }
+        if (pf_moe_ != 0 && pf_moe_ok_shape()) {
+            std::fprintf(stderr, "[ink-hip] grouped-MoE prefill kernels v2 for SF4 int8 layers, BM %d (STRATA_INK_PF_MOE=0: the _128 kernels)\n", pf_moe_);
         }
         if (blaslt_.ready() && blaslt_moe_min_b_ < 999999) {
             const size_t w13_b = static_cast<size_t>(2 * c_.inter) * c_.hidden * sizeof(half_t);
@@ -1939,7 +2159,7 @@ public:
             // reporter's R9700 with 29 GB free), so the single arena allocation failed "out of memory" before any model line. What is free NOW (the trunk is
             // already in it) bounds the arena as well, like the CUDA backend's free-VRAM sizing.
             size_t fr_now = 0, tot_now = 0;
-            if (hipMemGetInfo(&fr_now, &tot_now) == hipSuccess) {
+            if (query_hip_vram_info(gpu0_id_, mem_info_.is_uma, fr_now, tot_now)) {
                 uint64_t eff_fr = fr_now, eff_tot = tot_now;
                 effective_uma_memory(mem_info_.is_uma, fr_now, tot_now, eff_fr, eff_tot);
                 // The OS / desktop reserve stays in (it was 0 for R9700 FAST at --parallel >= 16): on a card that other programs share, the arena must leave it free. The KV estimate
@@ -1988,7 +2208,13 @@ public:
         size_t static_vram_budget = vram_budget;
         if (total_all_exp_bytes > vram_budget && max_exp_bytes > 0) {
             const size_t stage2_b = 2u * max_exp_bytes;
-            if (static_vram_budget > stage2_b + 16u * max_exp_bytes) {
+            // #12288: Size the dynamic elastic VRAM expert cache to 25% of VRAM budget (up to 2 GiB,
+            // ~300-400 hot expert slots on 12-16 GB RDNA2/3 cards) instead of the old 256 MiB (~48-slot)
+            // cap that thrashed every single token on partial-VRAM builds like SQ-20.
+            if (static_vram_budget > stage2_b + 32u * max_exp_bytes) {
+                hybrid_cache_budget = std::min<size_t>(2048ULL << 20, std::max<size_t>(32u * max_exp_bytes, static_vram_budget / 4));
+                static_vram_budget -= (hybrid_cache_budget + stage2_b);
+            } else if (static_vram_budget > stage2_b + 16u * max_exp_bytes) {
                 hybrid_cache_budget = std::min<size_t>(256ULL << 20, std::max<size_t>(16u * max_exp_bytes, static_vram_budget / 10));
                 static_vram_budget -= (hybrid_cache_budget + stage2_b);
             } else if (static_vram_budget > stage2_b) {
@@ -2374,6 +2600,64 @@ public:
             }
         }
         ram_experts_loaded_ = ram_plan.size();
+        // INK-09: Pack RAM-resident experts into a single pinned host arena so async PCIe H2D DMAs
+        // (prefetch_async / stage_prefill_async) run zero-bounce on dma_stream_ at full PCIe bandwidth!
+        expert_ram_ptrs_.assign(n_dir, nullptr);
+        if (!ram_plan.empty()) {
+            size_t ram_tot_aligned = 0;
+            for (uint16_t idx : ram_plan) {
+                if (!expert_ram_bodies_[idx].empty()) {
+                    ram_tot_aligned += (expert_ram_bodies_[idx].size() + 63u) & ~size_t(63u);
+                }
+            }
+            const uint64_t host_avail = host_mem_available_bytes();
+#if defined(_WIN32)
+            const uint64_t pin_hard_cap = 16ULL << 30;
+#else
+            const uint64_t pin_hard_cap = 24ULL << 30;
+#endif
+            uint64_t pin_cap = std::min<uint64_t>(ram_tot_aligned, pin_hard_cap);
+            if (host_avail > 0) pin_cap = std::min<uint64_t>(pin_cap, host_avail / 2);
+            pin_cap = (pin_cap + 63u) & ~uint64_t(63u);
+            const char* no_pin_ev = std::getenv("STRATA_HIP_RAM_PIN");
+            const bool allow_pin = !(no_pin_ev && no_pin_ev[0] == '0');
+            void* pin_ptr = nullptr;
+            if (allow_pin && pin_cap >= (16ULL << 20)) {
+                size_t try_b = static_cast<size_t>(pin_cap);
+                while (try_b >= (16ULL << 20)) {
+                    if (hipHostMalloc(&pin_ptr, try_b, hipHostMallocDefault) == hipSuccess && pin_ptr != nullptr) {
+                        h_ram_pinned_arena_ = static_cast<uint8_t*>(pin_ptr);
+                        ram_pinned_bytes_ = try_b;
+                        break;
+                    }
+                    (void)hipGetLastError();
+                    pin_ptr = nullptr;
+                    try_b = (try_b / 2) & ~size_t(63u);
+                }
+            }
+            size_t pin_off = 0;
+            size_t n_pinned = 0;
+            for (uint16_t idx : ram_plan) {
+                auto& v = expert_ram_bodies_[idx];
+                if (v.empty()) continue;
+                const size_t aligned = (v.size() + 63u) & ~size_t(63u);
+                if (h_ram_pinned_arena_ != nullptr && pin_off + aligned <= ram_pinned_bytes_) {
+                    uint8_t* dst = h_ram_pinned_arena_ + pin_off;
+                    std::memcpy(dst, v.data(), v.size());
+                    expert_ram_ptrs_[idx] = dst;
+                    pin_off += aligned;
+                    ++n_pinned;
+                    v.clear();
+                    v.shrink_to_fit();
+                } else {
+                    expert_ram_ptrs_[idx] = v.data();
+                }
+            }
+            if (n_pinned > 0) {
+                std::fprintf(stderr, "[ink-hip] pinned RAM expert arena: %.2f GiB (%zu/%zu RAM experts pinned for zero-bounce async PCIe DMA)\n",
+                             static_cast<double>(pin_off) / 1073741824.0, n_pinned, ram_plan.size());
+            }
+        }
         if (model.kind == ModelSourceKind::Strata && vram_experts_loaded_ + ram_experts_loaded_ < n_dir && max_exp_bytes > 0) {
             std::vector<InkColdExpertDesc> cdescs(n_dir);
             const uint64_t sec4_off = model.rd.header().sections[4].file_offset;
@@ -2413,11 +2697,17 @@ public:
         layer_all_ep2_.assign(c_.n_phys, true);
         layer_gu_class_.assign(c_.n_phys, 3);
         layer_dn_class_.assign(c_.n_phys, 3);
+        layer_vram_gu_class_.assign(c_.n_phys, 3);
+        layer_vram_dn_class_.assign(c_.n_phys, 3);
+        layer_vram_count_.assign(c_.n_phys, 0);
         for (int il = 0; il < c_.n_phys; ++il) {
             std::vector<GpuExpertDesc> tbl(c_.n_experts);
             std::vector<GpuExpertDesc> peer_tbl(ep2_active_ ? c_.n_experts : 0);
             bool all_gu_sk = true, all_gu_sf4 = true, all_gu_mx8 = true;
             bool all_dn_sk = true, all_dn_sf4 = true, all_dn_mx8 = true;
+            bool vram_gu_sk = true, vram_gu_sf4 = true, vram_gu_mx8 = true;
+            bool vram_dn_sk = true, vram_dn_sf4 = true, vram_dn_mx8 = true;
+            int vram_cnt = 0;
             for (int e = 0; e < c_.n_experts; ++e) {
                 const int dir_idx = model.dir_index_of[il * c_.n_experts + e];
                 GpuExpertDesc d{};
@@ -2430,12 +2720,13 @@ public:
                     d.dn_offset = dir[dir_idx].dn_offset;
                     d.gu_code = dir[dir_idx].gu_code_id;
                     d.dn_code = dir[dir_idx].dn_code_id;
-                    if (d.gu_code != CODE_SF4) all_gu_sf4 = false;
-                    if (d.gu_code != CODE_MX8) all_gu_mx8 = false;
-                    if (d.gu_code == CODE_SF4 || d.gu_code == CODE_MX8 || d.gu_code == CODE_GGUF_RAW) all_gu_sk = false;
-                    if (d.dn_code != CODE_SF4) all_dn_sf4 = false;
-                    if (d.dn_code != CODE_MX8) all_dn_mx8 = false;
-                    if (d.dn_code == CODE_SF4 || d.dn_code == CODE_MX8 || d.dn_code == CODE_GGUF_RAW) all_dn_sk = false;
+                    ++vram_cnt;
+                    if (d.gu_code != CODE_SF4) { all_gu_sf4 = false; vram_gu_sf4 = false; }
+                    if (d.gu_code != CODE_MX8) { all_gu_mx8 = false; vram_gu_mx8 = false; }
+                    if (d.gu_code == CODE_SF4 || d.gu_code == CODE_MX8 || d.gu_code == CODE_GGUF_RAW) { all_gu_sk = false; vram_gu_sk = false; }
+                    if (d.dn_code != CODE_SF4) { all_dn_sf4 = false; vram_dn_sf4 = false; }
+                    if (d.dn_code != CODE_MX8) { all_dn_mx8 = false; vram_dn_mx8 = false; }
+                    if (d.dn_code == CODE_SF4 || d.dn_code == CODE_MX8 || d.dn_code == CODE_GGUF_RAW) { all_dn_sk = false; vram_dn_sk = false; }
                 } else if (ep2_active_ && dir_idx >= 0 && peer_expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) {
                     pd.body = peer_expert_gpu_arena_.dev_ptr + peer_expert_gpu_offset_[dir_idx];
                     pd.dn_offset = dir[dir_idx].dn_offset;
@@ -2453,6 +2744,9 @@ public:
             }
             layer_gu_class_[il] = all_gu_sk ? 0 : (all_gu_sf4 ? 1 : (all_gu_mx8 ? 2 : 3));
             layer_dn_class_[il] = all_dn_sk ? 0 : (all_dn_sf4 ? 1 : (all_dn_mx8 ? 2 : 3));
+            layer_vram_count_[il] = vram_cnt;
+            layer_vram_gu_class_[il] = (vram_cnt > 0) ? (vram_gu_sk ? 0 : (vram_gu_sf4 ? 1 : (vram_gu_mx8 ? 2 : 3))) : 3;
+            layer_vram_dn_class_[il] = (vram_cnt > 0) ? (vram_dn_sk ? 0 : (vram_dn_sf4 ? 1 : (vram_dn_mx8 ? 2 : 3))) : 3;
             h_layer_exps_[il] = tbl;
             if (!upload_raw(d_layer_exps_[il], tbl.data(), tbl.size() * sizeof(GpuExpertDesc), err)) return false;
             if (ep2_active_) {
@@ -2547,7 +2841,7 @@ public:
         // is tight (e.g. 16 GB RX 9070 XT running 14.35 GB SQ-15 at 32K or Windows RX 9060 XT 16 GB SQ-10 at 256K).
         if (!mem_info_.is_uma) {
             size_t post_free = 0, post_tot = 0;
-            if (hipMemGetInfo(&post_free, &post_tot) == hipSuccess) {
+            if (query_hip_vram_info(gpu0_id_, mem_info_.is_uma, post_free, post_tot)) {
                 const size_t fp16_page_kv_b = static_cast<size_t>(kKvPageTokens) * kv_dim * 2u * 2u;  // K + V in FP16
                 const size_t fp16_kv_need =
                     (static_cast<size_t>(c_.n_swa_visits) * max_slots_ * max_swa_pages +
@@ -2582,21 +2876,44 @@ public:
                                      tight_chunk, post_free / 1048576.0);
                     }
                 }
-                // R9700 default-set VRAM guard: the big prefill chunk needs more scratch than the 512 one (measured 5.66 GiB at chunk 8192, one slot, 32K prompt: peak 26.21 against 20.55 GiB;
-                // about 0.9 GiB at chunk 2048 and 4 slots). Keep it only when the free VRAM after start-up covers that extra scratch (5.7 GiB scaled by the extra tokens) plus 2 GiB.
+                // R9700 default-set and --fast-kernels VRAM guard (#7678/#7679): step down big prefill chunks
+                // (16384 -> 8192 -> 2048 -> 512) so scratch + KV reserve never pushes VRAM into OOM or amdgpu faults.
                 if (r9700_ && r9700_chunk_pending_ > 0) {
                     const int big = r9700_chunk_pending_;
                     r9700_chunk_pending_ = 0;
                     const double free_gib = static_cast<double>(post_free) / 1073741824.0;
-                    const double need_gib = 5.7 * static_cast<double>(big - 512) / (8192.0 - 512.0) + 2.0;
-                    if (free_gib < need_gib) {
-                        r9700_->cfg.prefill_chunk = 512;
-                        guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
-                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk 512 per step (VRAM guard: %.2f GiB free after start-up, the chunk of %d needs %.2f GiB; STRATA_INK_R9700_CHUNK=N written out overrides); %s\n",
-                                     free_gib, big, need_gib, r9700_cand_note_.c_str());
+                    const double kv_est_gib = (default_kv_dtype_ == KvDtype::FP8_E4M3 ? 0.55 : 1.0) *
+                                              static_cast<double>(fp16_kv_need + sconv_need) / 1073741824.0;
+                    auto chunk_need_gib = [&](int ch) -> double {
+#if defined(_WIN32)
+                        // Windows WDDM reserves desktop/driver working set and demotes weights over PCIe if total
+                        // committed VRAM nears physical VRAM; keep chunk <= 2048 unless >= 14+ GiB stays free.
+                        const double scratch_g = 7.5 * static_cast<double>(std::max(0, ch - 512)) / (8192.0 - 512.0);
+                        return scratch_g + 6.5 + std::min(kv_est_gib, 4.0);
+#else
+                        const double scratch_g = 5.7 * static_cast<double>(std::max(0, ch - 512)) / (8192.0 - 512.0);
+                        return scratch_g + 2.0 + (r9700_->cfg.v2 ? std::min(kv_est_gib, 4.0) : 0.0);
+#endif
+                    };
+                    int chosen = big;
+                    if (free_gib < chunk_need_gib(chosen)) {
+                        const int steps[3] = {8192, 2048, 512};
+                        chosen = 512;
+                        for (int st : steps) {
+                            if (st < big && free_gib >= chunk_need_gib(st)) {
+                                chosen = st;
+                                break;
+                            }
+                        }
+                    }
+                    if (chosen < big) {
+                        r9700_->cfg.prefill_chunk = chosen;
+                        guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, chosen);
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (VRAM guard: %.2f GiB free after start-up, chunk %d needs %.2f GiB; STRATA_INK_R9700_CHUNK=N overrides); %s\n",
+                                     chosen, free_gib, big, chunk_need_gib(big), r9700_cand_note_.c_str());
                     } else {
-                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule: %d parallel slot%s, %.2f GiB free after start-up, needs %.2f GiB); %s\n",
-                                     big, opts.parallel, opts.parallel == 1 ? "" : "s", free_gib, need_gib, r9700_cand_note_.c_str());
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (%s rule: %d parallel slot%s, %.2f GiB free after start-up, needs %.2f GiB); %s\n",
+                                     big, r9700_->cfg.v2 ? "fast-kernels" : "default", opts.parallel, opts.parallel == 1 ? "" : "s", free_gib, chunk_need_gib(big), r9700_cand_note_.c_str());
                     }
                 }
             }
@@ -2695,7 +3012,7 @@ public:
 
             // 2. Native FP8_E4M3FN dense trunk (legacy fallback only when Q8_g32 trunk is disabled)
             size_t free_now = 0, tot_now = 0;
-            (void)hipMemGetInfo(&free_now, &tot_now);
+            (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, free_now, tot_now);
             if (!r9700_->q8_trunk_ready && r9700_->cfg.fp8_trunk && free_now >= (1536ULL << 20)) {
                 if (r9700_->fp8_blaslt.init(stream_)) {
                     std::fprintf(stderr, "[ink-hip] R9700 FP8 hipBLASLt Tensile GEMM active (233 TFLOP/s gfx1201)\n");
@@ -2769,7 +3086,7 @@ public:
                     } else {
                         (void)hipGetLastError();
                     }
-                    (void)hipMemGetInfo(&free_now, &tot_now);
+                    (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, free_now, tot_now);
                     if (max_slots_ <= 16 && free_now >= (128ULL << 20)) {
                         (void)r9700_->ensure_pass_msgs(16);
                     } else if (max_slots_ > 16 && free_now >= (512ULL << 20)) {
@@ -2780,7 +3097,7 @@ public:
 
             // 4. WinPath16 buffers (used by both DSpark AND DFlash 2 on-GPU tree verify!)
             if (r9700_->cfg.spec_opt && (has_dspark_ || has_df2_)) {
-                (void)hipMemGetInfo(&free_now, &tot_now);
+                (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, free_now, tot_now);
                 const int V = c_.vocab_unpadded;
                 const int D = c_.hidden;
                 const char* scr_env = std::getenv("STRATA_INK_R9700_INT4_SCREEN");
@@ -2814,8 +3131,9 @@ public:
                 }
             }
             // 5. Pre-grow SWA & Global KV pools at init on single/low-concurrency R9700 so grow_pool NEVER stalls mid-prefill or mid-decode!
+            // #7678/#7679: Always reserve room for the active prefill chunk scratch + 2.5 GiB headroom so 256K never fills the card at init.
             if (r9700_v2() && max_slots_ <= 4 && !mem_info_.is_uma) {
-                (void)hipMemGetInfo(&free_now, &tot_now);
+                (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, free_now, tot_now);
                 const size_t elem_b = is_fp8 ? 1u : 2u;
                 const size_t sc_b   = is_fp8 ? (static_cast<size_t>(kKvPageTokens) * sizeof(float) * 2u) : 0u;
                 const size_t page_tot_b = static_cast<size_t>(kKvPageTokens) * kv_dim * elem_b * 2u + sc_b;
@@ -2823,7 +3141,9 @@ public:
                     static_cast<size_t>(c_.n_swa_visits) * max_slots_ * max_swa_pages +
                     static_cast<size_t>(c_.n_global_visits) * max_slots_ * max_glob_pages;
                 const size_t full_kv_b = tot_pages * page_tot_b;
-                if (free_now >= full_kv_b + (2560ULL << 20)) {
+                const int eff_ch = std::max(512, r9700_->cfg.prefill_chunk > 0 ? r9700_->cfg.prefill_chunk : guard_.max_prefill_chunk);
+                const size_t scratch_reserve = static_cast<size_t>(eff_ch) * (512ULL << 10);
+                if (free_now >= full_kv_b + scratch_reserve + (2560ULL << 20)) {
                     std::string gerr;
                     for (auto& p : swa_pools_)  (void)p.grow_pool(max_slots_ * max_swa_pages, stream_, gerr, 0);
                     for (auto& p : glob_pools_) (void)p.grow_pool(max_slots_ * max_glob_pages, stream_, gerr, 0);
@@ -3111,6 +3431,27 @@ public:
             }
             if (!hip_ok(hipStreamSynchronize(stream_), "halo init transcode sync", err)) return false;
         }
+        // Mandatory zero-env startup feature banner (proves active C++ defaults with 0 user env vars!)
+        {
+            const char* gen_s = (mem_info_.gen == AmdGen::Rdna4) ? "RDNA4"
+                              : (mem_info_.gen == AmdGen::Rdna35) ? "RDNA3.5"
+                              : (mem_info_.gen == AmdGen::Rdna3) ? "RDNA3"
+                              : (mem_info_.gen == AmdGen::Rdna2) ? "RDNA2" : "AMD";
+#if defined(__linux__)
+            const int sysfs_vram = !mem_info_.is_uma ? 1 : 0;
+#else
+            const int sysfs_vram = 0;
+#endif
+            std::fprintf(stderr,
+                         "[ink-hip] features: arch=%s gen=%s vmm=%d sysfs_vram=%d rocblas=%d pf_moe=%d r9700=%d rdna4_fast=%d "
+                         "gfx11_fast=%d gqa_shared=%d hybrid=%d ram_pin=%d shared_ckpt=1 park=1 elastic_vision=1\n",
+                         mem_info_.arch_name, gen_s,
+                         (int)(elastic_.active() || kv_vmm_on_), sysfs_vram,
+                         (int)blaslt_.is_rocblas(), (int)(pf_moe_ != 0 && pf_moe_ok_shape() ? pf_moe_ : 0),
+                         (int)(r9700_ != nullptr), (int)(r9700_v2() && mem_info_.gen == AmdGen::Rdna4),
+                         (int)(halo_ != nullptr && halo_->cfg.gfx11_fast),
+                         (int)gqa_shared_, (int)hybrid_.active(), (int)(h_ram_pinned_arena_ != nullptr));
+        }
         return true;
     }
 
@@ -3166,6 +3507,7 @@ public:
         for (auto& p : glob_pools_) p.free_slot_pages(slot);
         slots_[slot].release();
         if (slot < static_cast<int>(ckpts_.size())) ckpts_[slot].valid = false;  // its SWA pages are unmapped
+        if (slot < static_cast<int>(shared_ckpts_.size())) shared_ckpts_[slot].valid = false;
         if (r9700_) {
             if (slot < static_cast<int>(r9700_->pld.size())) r9700_->pld[slot].clear();
             if (slot < static_cast<int>(r9700_->slot_rec16.size())) r9700_->slot_rec16[slot].release();
@@ -3192,6 +3534,7 @@ public:
         sl.tree_cool_rem = 0;
         clear_slot_sconv(slot);
         if (slot < static_cast<int>(ckpts_.size())) ckpts_[slot].valid = false;  // as in the CPU and CUDA backends
+        if (slot < static_cast<int>(shared_ckpts_.size())) shared_ckpts_[slot].valid = false;
         if (r9700_) {
             if (slot < static_cast<int>(r9700_->pld.size())) r9700_->pld[slot].clear();
             if (slot < static_cast<int>(r9700_->pend_ckpt.size())) r9700_->pend_ckpt[slot].valid = false;
@@ -3205,24 +3548,49 @@ public:
         }
     }
 
+    bool ensure_slot_sconv_snap(GpuSlotMeta& sl) noexcept {
+        if (sl.sconv_snap_k.dev_ptr && sl.sconv_snap_v.dev_ptr &&
+            sl.sconv_snap_attn.dev_ptr && sl.sconv_snap_mlp.dev_ptr &&
+            sl.sconv_rec_k.dev_ptr && sl.sconv_rec_v.dev_ptr &&
+            sl.sconv_rec_attn.dev_ptr && sl.sconv_rec_mlp.dev_ptr) {
+            return true;
+        }
+        free_gpu_buffer(sl.sconv_snap_k); free_gpu_buffer(sl.sconv_snap_v);
+        free_gpu_buffer(sl.sconv_snap_attn); free_gpu_buffer(sl.sconv_snap_mlp);
+        free_gpu_buffer(sl.sconv_rec_k); free_gpu_buffer(sl.sconv_rec_v);
+        free_gpu_buffer(sl.sconv_rec_attn); free_gpu_buffer(sl.sconv_rec_mlp);
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const size_t kv_one = 3u * kv_dim * sizeof(uint16_t);
+        const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
+        const size_t kv_rec = 8u * kv_dim * sizeof(uint16_t);
+        const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
+        const bool ok =
+            alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma) == hipSuccess;
+        if (!ok) {
+            (void)hipGetLastError();
+            free_gpu_buffer(sl.sconv_snap_k); free_gpu_buffer(sl.sconv_snap_v);
+            free_gpu_buffer(sl.sconv_snap_attn); free_gpu_buffer(sl.sconv_snap_mlp);
+            free_gpu_buffer(sl.sconv_rec_k); free_gpu_buffer(sl.sconv_rec_v);
+            free_gpu_buffer(sl.sconv_rec_attn); free_gpu_buffer(sl.sconv_rec_mlp);
+            sl.has_snap = false;
+            sl.sconv_rec_n = 0;
+            return false;
+        }
+        return true;
+    }
+
     void snapshot_slot(int slot) override {
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return;
         auto& sl = slots_[slot];
         const int kv_dim = c_.n_kv * c_.head_dim;
-        const size_t kv_one = 3u * kv_dim * sizeof(uint16_t);
-        const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-        if (!sl.sconv_snap_k.dev_ptr) {
-            hip_ign(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma));
-            const size_t kv_rec = 8u * kv_dim * sizeof(uint16_t);
-            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-            hip_ign(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma));
-        }
+        if (!ensure_slot_sconv_snap(sl)) return;
         // 2 batched launches across all 48 visits instead of 192 hipMemcpyAsync calls!
         k_sconv_snapshot_pair<<<dim3((kv_dim + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
             reinterpret_cast<const uint16_t*>(d_sconv_k_all_.dev_ptr),
@@ -3321,14 +3689,36 @@ public:
     static constexpr int kPromptCkptMaxSlots = 8;  // bounds pinned host RAM; same slot limit as the CUDA backend
 
     bool save_prompt_checkpoint(int slot, int seq_len) override {
+        return save_ckpt_impl(slot, seq_len, false);
+    }
+
+    bool restore_prompt_checkpoint(int slot, int seq_len) override {
+        return restore_ckpt_impl(slot, seq_len, false);
+    }
+
+    bool supports_shared_checkpoint() const override {
+        return !swa_pools_.empty() && max_slots_ <= kPromptCkptMaxSlots;
+    }
+
+    bool save_shared_checkpoint(int slot, int seq_len) override {
+        ++n_shared_ckpt_hits_;
+        return save_ckpt_impl(slot, seq_len, true);
+    }
+
+    bool restore_shared_checkpoint(int slot, int seq_len) override {
+        return restore_ckpt_impl(slot, seq_len, true);
+    }
+
+    bool save_ckpt_impl(int slot, int seq_len, bool shared) {
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated || max_slots_ > kPromptCkptMaxSlots) return false;
         if (swa_pools_.empty() || seq_len <= 0) return false;
-        if (static_cast<int>(ckpts_.size()) < max_slots_) ckpts_.resize(max_slots_);
-        PromptCkpt& ck = ckpts_[slot];
+        auto& ckpts = shared ? shared_ckpts_ : ckpts_;
+        if (static_cast<int>(ckpts.size()) < max_slots_) ckpts.resize(max_slots_);
+        PromptCkpt& ck = ckpts[slot];
         ck.valid = false;
         // The SWA ring holds positions [seq_len - swa_win, seq_len) (and older ones up to the ring size) only when nothing past seq_len has been fed.
         // R9700 async_ckpt mode: prefill already ran through seq_len (prompt_len - 1) + 1 token while capturing exact ShortConv state at seq_len!
-        const bool use_async_r9700 = (r9700_ && r9700_->cfg.async_ckpt && r9700_->dma_stream != nullptr &&
+        const bool use_async_r9700 = (!shared && r9700_ && r9700_->cfg.async_ckpt && r9700_->dma_stream != nullptr &&
                                       slot < static_cast<int>(r9700_->pend_ckpt.size()) &&
                                       r9700_->pend_ckpt[slot].valid && r9700_->pend_ckpt[slot].seq_len == seq_len &&
                                       slots_[slot].seq_len == seq_len + 1);
@@ -3343,7 +3733,7 @@ public:
         }
         const size_t need_kvb = static_cast<size_t>(n_pools) * mpp * page_b;
         const size_t need_scb = fp8 ? static_cast<size_t>(n_pools) * mpp * sc_page_b : 0;
-        const bool try_vram_ckpt = (r9700_v2() && max_slots_ == 1 && !mem_info_.is_uma && !swa_pools_[0].host_offload);
+        const bool try_vram_ckpt = (!shared && r9700_v2() && max_slots_ == 1 && !mem_info_.is_uma && !swa_pools_[0].host_offload);
         if (!(try_vram_ckpt && ck.alloc_dev(need_kvb, need_scb)) && !ck.alloc_host(need_kvb, need_scb)) return false;
         const int kv_dim = c_.n_kv * c_.head_dim;
         const size_t kv_one = 3u * kv_dim * sizeof(uint16_t);
@@ -3426,11 +3816,12 @@ public:
         return true;
     }
 
-    bool restore_prompt_checkpoint(int slot, int seq_len) override {
-        if (slot < 0 || slot >= max_slots_ || slot >= static_cast<int>(ckpts_.size()) || !slots_[slot].allocated) return false;
-        PromptCkpt& ck = ckpts_[slot];
+    bool restore_ckpt_impl(int slot, int seq_len, bool shared) {
+        auto& ckpts = shared ? shared_ckpts_ : ckpts_;
+        if (slot < 0 || slot >= max_slots_ || slot >= static_cast<int>(ckpts.size()) || !slots_[slot].allocated) return false;
+        PromptCkpt& ck = ckpts[slot];
         if (!ck.valid || ck.seq_len != seq_len || swa_pools_.empty()) return false;
-        if (r9700_ && slot < static_cast<int>(r9700_->pend_ckpt.size()) && r9700_->pend_ckpt[slot].dma_inflight) {
+        if (!shared && r9700_ && slot < static_cast<int>(r9700_->pend_ckpt.size()) && r9700_->pend_ckpt[slot].dma_inflight) {
             (void)hipStreamWaitEvent(stream_, r9700_->pend_ckpt[slot].ev_dma_done, 0);
             r9700_->pend_ckpt[slot].dma_inflight = false;
         }
@@ -3508,6 +3899,364 @@ public:
         return true;
     }
 
+    // ---- INK-18 (#7233 / #7620): Host RAM conversation parking + conversation cache serialization on HIP ----
+    struct HipParked final : public ParkedState {
+        int seq_len = 0;
+        int dspark_len = 0;
+        int fp8 = 0;
+        int n_swa_visits = 0, swa_mpp = 0, n_glob_visits = 0, n_gpages = 0, n_visits = 0, kv_dim = 0, hidden = 0;
+        std::vector<uint8_t> swa_present;  // [n_swa_visits * swa_mpp], 1 if mapped
+        std::vector<uint8_t> swa_k, swa_v, swa_ks, swa_vs;
+        std::vector<uint8_t> glob_k, glob_v, glob_ks, glob_vs;
+        std::vector<uint8_t> sc_k, sc_v, sc_attn, sc_mlp;
+
+        size_t bytes() const override {
+            return swa_present.size() + swa_k.size() + swa_v.size() + swa_ks.size() + swa_vs.size() +
+                   glob_k.size() + glob_v.size() + glob_ks.size() + glob_vs.size() +
+                   sc_k.size() + sc_v.size() + sc_attn.size() + sc_mlp.size();
+        }
+
+        bool serialize(std::vector<uint8_t>& out) const override {
+            static constexpr char kMagic[8] = {'H','I','P','P','0','0','0','1'};
+            const int32_t hdr[10] = {seq_len, dspark_len, fp8, n_swa_visits, swa_mpp, n_glob_visits, n_gpages, n_visits, kv_dim, hidden};
+            const std::vector<uint8_t>* vecs[13] = {
+                &swa_present, &swa_k, &swa_v, &swa_ks, &swa_vs,
+                &glob_k, &glob_v, &glob_ks, &glob_vs,
+                &sc_k, &sc_v, &sc_attn, &sc_mlp
+            };
+            size_t total = 8 + sizeof(hdr) + 13 * sizeof(uint64_t);
+            for (const auto* v : vecs) total += v->size();
+            try { out.resize(total); } catch (const std::bad_alloc&) { return false; }
+            size_t off = 0;
+            std::memcpy(out.data() + off, kMagic, 8); off += 8;
+            std::memcpy(out.data() + off, hdr, sizeof(hdr)); off += sizeof(hdr);
+            for (const auto* v : vecs) {
+                const uint64_t sz = static_cast<uint64_t>(v->size());
+                std::memcpy(out.data() + off, &sz, sizeof(sz)); off += sizeof(sz);
+            }
+            for (const auto* v : vecs) {
+                if (!v->empty()) { std::memcpy(out.data() + off, v->data(), v->size()); off += v->size(); }
+            }
+            return true;
+        }
+
+        static std::unique_ptr<HipParked> from_bytes(const uint8_t* p, size_t n) {
+            static constexpr char kMagic[8] = {'H','I','P','P','0','0','0','1'};
+            constexpr size_t kMinHdr = 8 + 10 * sizeof(int32_t) + 13 * sizeof(uint64_t);
+            if (!p || n < kMinHdr || std::memcmp(p, kMagic, 8) != 0) return nullptr;
+            auto st = std::make_unique<HipParked>();
+            size_t off = 8;
+            int32_t hdr[10]{};
+            std::memcpy(hdr, p + off, sizeof(hdr)); off += sizeof(hdr);
+            st->seq_len = hdr[0]; st->dspark_len = hdr[1]; st->fp8 = hdr[2];
+            st->n_swa_visits = hdr[3]; st->swa_mpp = hdr[4]; st->n_glob_visits = hdr[5];
+            st->n_gpages = hdr[6]; st->n_visits = hdr[7]; st->kv_dim = hdr[8]; st->hidden = hdr[9];
+            if (st->seq_len <= 0 || st->n_swa_visits <= 0 || st->swa_mpp <= 0 ||
+                st->n_glob_visits <= 0 || st->n_gpages <= 0 || st->n_visits <= 0 ||
+                st->kv_dim <= 0 || st->hidden <= 0) return nullptr;
+            uint64_t szs[13]{};
+            std::memcpy(szs, p + off, sizeof(szs)); off += sizeof(szs);
+            uint64_t sum = 0;
+            for (int i = 0; i < 13; ++i) {
+                if (szs[i] > n - off || sum > n - off - szs[i]) return nullptr;
+                sum += szs[i];
+            }
+            if (off + sum != n) return nullptr;
+            std::vector<uint8_t>* vecs[13] = {
+                &st->swa_present, &st->swa_k, &st->swa_v, &st->swa_ks, &st->swa_vs,
+                &st->glob_k, &st->glob_v, &st->glob_ks, &st->glob_vs,
+                &st->sc_k, &st->sc_v, &st->sc_attn, &st->sc_mlp
+            };
+            try {
+                for (int i = 0; i < 13; ++i) {
+                    vecs[i]->resize(static_cast<size_t>(szs[i]));
+                    if (szs[i] > 0) {
+                        std::memcpy(vecs[i]->data(), p + off, static_cast<size_t>(szs[i]));
+                        off += static_cast<size_t>(szs[i]);
+                    }
+                }
+            } catch (const std::bad_alloc&) {
+                return nullptr;
+            }
+            return st;
+        }
+    };
+
+    bool can_park() const override {
+        return !ep2_active_ && !swa_pools_.empty() && !glob_pools_.empty() && max_slots_ <= kPromptCkptMaxSlots;
+    }
+
+    std::string conversation_identity() const override {
+        if (!can_park()) return std::string();
+        const uint16_t one = 1;
+        if (*reinterpret_cast<const uint8_t*>(&one) != 1) return std::string();
+        char b[256];
+        std::snprintf(b, sizeof(b), "hip;kvdtype=%d;swa_ring=%d;visits=%d;swa=%d;glob=%d;kvdim=%d;hidden=%d",
+                      static_cast<int>(default_kv_dtype_), swa_ring_, c_.n_visits, c_.n_swa_visits, c_.n_global_visits,
+                      c_.n_kv * c_.head_dim, c_.hidden);
+        return b;
+    }
+
+    std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) override {
+        ++n_park_hits_;
+        if (!can_park() || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= static_cast<int>(ckpts_.size())) return nullptr;
+        PromptCkpt& ck = ckpts_[slot];
+        if (!ck.valid || ck.seq_len != seq_len) return nullptr;
+        if (r9700_ && slot < static_cast<int>(r9700_->pend_ckpt.size()) && r9700_->pend_ckpt[slot].dma_inflight) {
+            (void)hipStreamWaitEvent(stream_, r9700_->pend_ckpt[slot].ev_dma_done, 0);
+            r9700_->pend_ckpt[slot].dma_inflight = false;
+        }
+        if (hipStreamSynchronize(stream_) != hipSuccess) { (void)hipGetLastError(); return nullptr; }
+        const int n_swa = static_cast<int>(swa_pools_.size());
+        const int swa_mpp = swa_pools_[0].max_pages_per_slot;
+        const int n_glob = static_cast<int>(glob_pools_.size());
+        const int glob_mpp = glob_pools_[0].max_pages_per_slot;
+        const int n_gpages = (seq_len + kKvPageTokens - 1) / kKvPageTokens;
+        if (n_gpages > glob_mpp) return nullptr;
+        const bool fp8 = swa_pools_[0].is_fp8;
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const size_t page_b = static_cast<size_t>(kKvPageTokens) * kv_dim * (fp8 ? 1u : 2u);
+        const size_t sc_page_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
+        const size_t swa_kv_tot = static_cast<size_t>(n_swa) * swa_mpp * page_b;
+        const size_t swa_sc_tot = fp8 ? static_cast<size_t>(n_swa) * swa_mpp * sc_page_b : 0u;
+        const size_t glob_kv_tot = static_cast<size_t>(n_glob) * n_gpages * page_b;
+        const size_t glob_sc_tot = fp8 ? static_cast<size_t>(n_glob) * n_gpages * sc_page_b : 0u;
+        const size_t sc_kv_b = static_cast<size_t>(c_.n_visits) * 3u * kv_dim * sizeof(uint16_t);
+        const size_t sc_h_b  = static_cast<size_t>(c_.n_visits) * 3u * c_.hidden * sizeof(uint16_t);
+        if (ck.phys.size() != static_cast<size_t>(n_swa) * swa_mpp) return nullptr;
+
+        auto parked = std::make_unique<HipParked>();
+        parked->seq_len = seq_len;
+        parked->dspark_len = ck.dspark_len;
+        parked->fp8 = fp8 ? 1 : 0;
+        parked->n_swa_visits = n_swa;
+        parked->swa_mpp = swa_mpp;
+        parked->n_glob_visits = n_glob;
+        parked->n_gpages = n_gpages;
+        parked->n_visits = c_.n_visits;
+        parked->kv_dim = kv_dim;
+        parked->hidden = c_.hidden;
+        try {
+            parked->swa_present.assign(ck.phys.size(), 0);
+            for (size_t i = 0; i < ck.phys.size(); ++i) parked->swa_present[i] = (ck.phys[i] >= 0) ? 1u : 0u;
+            parked->swa_k.resize(swa_kv_tot);
+            parked->swa_v.resize(swa_kv_tot);
+            if (fp8) { parked->swa_ks.resize(swa_sc_tot); parked->swa_vs.resize(swa_sc_tot); }
+            parked->glob_k.resize(glob_kv_tot);
+            parked->glob_v.resize(glob_kv_tot);
+            if (fp8) { parked->glob_ks.resize(glob_sc_tot); parked->glob_vs.resize(glob_sc_tot); }
+            parked->sc_k.resize(sc_kv_b); parked->sc_v.resize(sc_kv_b);
+            parked->sc_attn.resize(sc_h_b); parked->sc_mlp.resize(sc_h_b);
+        } catch (const std::bad_alloc&) {
+            return nullptr;
+        }
+        // Copy SWA checkpoint data
+        if (ck.on_dev) {
+            if (hipMemcpy(parked->swa_k.data(), ck.d_k.dev_ptr, swa_kv_tot, hipMemcpyDeviceToHost) != hipSuccess ||
+                hipMemcpy(parked->swa_v.data(), ck.d_v.dev_ptr, swa_kv_tot, hipMemcpyDeviceToHost) != hipSuccess ||
+                (fp8 && (hipMemcpy(parked->swa_ks.data(), ck.d_ks.dev_ptr, swa_sc_tot, hipMemcpyDeviceToHost) != hipSuccess ||
+                         hipMemcpy(parked->swa_vs.data(), ck.d_vs.dev_ptr, swa_sc_tot, hipMemcpyDeviceToHost) != hipSuccess))) {
+                (void)hipGetLastError(); return nullptr;
+            }
+        } else {
+            std::memcpy(parked->swa_k.data(), ck.h_k, swa_kv_tot);
+            std::memcpy(parked->swa_v.data(), ck.h_v, swa_kv_tot);
+            if (fp8) {
+                std::memcpy(parked->swa_ks.data(), ck.h_ks, swa_sc_tot);
+                std::memcpy(parked->swa_vs.data(), ck.h_vs, swa_sc_tot);
+            }
+        }
+        // Copy ShortConv checkpoint state D2H
+        if (hipMemcpy(parked->sc_k.data(), ck.sc_k.dev_ptr, sc_kv_b, hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(parked->sc_v.data(), ck.sc_v.dev_ptr, sc_kv_b, hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(parked->sc_attn.data(), ck.sc_attn.dev_ptr, sc_h_b, hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(parked->sc_mlp.data(), ck.sc_mlp.dev_ptr, sc_h_b, hipMemcpyDeviceToHost) != hipSuccess) {
+            (void)hipGetLastError(); return nullptr;
+        }
+        // Copy global KV pages [0, n_gpages) D2H
+        for (int i = 0; i < n_glob; ++i) {
+            const VisitKvPool& kvp = glob_pools_[i];
+            const int32_t* row = kvp.h_pt.data() + static_cast<size_t>(slot) * glob_mpp;
+            for (int lp = 0; lp < n_gpages; ++lp) {
+                const int32_t ph = row[lp];
+                if (ph < 0) return nullptr;
+                const size_t dst_idx = static_cast<size_t>(i) * n_gpages + lp;
+                if (hipMemcpy(parked->glob_k.data() + dst_idx * page_b,
+                              static_cast<const uint8_t*>(kvp.k_pool.dev_ptr) + static_cast<size_t>(ph) * page_b,
+                              page_b, hipMemcpyDefault) != hipSuccess ||
+                    hipMemcpy(parked->glob_v.data() + dst_idx * page_b,
+                              static_cast<const uint8_t*>(kvp.v_pool.dev_ptr) + static_cast<size_t>(ph) * page_b,
+                              page_b, hipMemcpyDefault) != hipSuccess) {
+                    (void)hipGetLastError(); return nullptr;
+                }
+                if (fp8) {
+                    if (hipMemcpy(parked->glob_ks.data() + dst_idx * sc_page_b,
+                                  static_cast<const uint8_t*>(kvp.k_scales.dev_ptr) + static_cast<size_t>(ph) * sc_page_b,
+                                  sc_page_b, hipMemcpyDefault) != hipSuccess ||
+                        hipMemcpy(parked->glob_vs.data() + dst_idx * sc_page_b,
+                                  static_cast<const uint8_t*>(kvp.v_scales.dev_ptr) + static_cast<size_t>(ph) * sc_page_b,
+                                  sc_page_b, hipMemcpyDefault) != hipSuccess) {
+                        (void)hipGetLastError(); return nullptr;
+                    }
+                }
+            }
+        }
+        ck.valid = false;
+        return parked;
+    }
+
+    std::unique_ptr<ParkedState> parked_from_bytes(const uint8_t* p, size_t n) override {
+        if (!can_park()) return nullptr;
+        auto hp = HipParked::from_bytes(p, n);
+        if (!hp) return nullptr;
+        const bool fp8 = swa_pools_[0].is_fp8;
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const int n_swa = static_cast<int>(swa_pools_.size());
+        const int swa_mpp = swa_pools_[0].max_pages_per_slot;
+        const int n_glob = static_cast<int>(glob_pools_.size());
+        const int n_gpages = (hp->seq_len + kKvPageTokens - 1) / kKvPageTokens;
+        if (hp->seq_len > max_ctx_ || (hp->fp8 != 0) != fp8 ||
+            hp->n_swa_visits != n_swa || hp->swa_mpp != swa_mpp ||
+            hp->n_glob_visits != n_glob || hp->n_gpages != n_gpages ||
+            hp->n_visits != c_.n_visits || hp->kv_dim != kv_dim || hp->hidden != c_.hidden) {
+            return nullptr;
+        }
+        const size_t page_b = static_cast<size_t>(kKvPageTokens) * kv_dim * (fp8 ? 1u : 2u);
+        const size_t sc_page_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
+        if (hp->swa_present.size() != static_cast<size_t>(n_swa) * swa_mpp ||
+            hp->swa_k.size() != static_cast<size_t>(n_swa) * swa_mpp * page_b ||
+            hp->swa_v.size() != hp->swa_k.size() ||
+            hp->glob_k.size() != static_cast<size_t>(n_glob) * n_gpages * page_b ||
+            hp->glob_v.size() != hp->glob_k.size() ||
+            hp->sc_k.size() != static_cast<size_t>(c_.n_visits) * 3u * kv_dim * sizeof(uint16_t) ||
+            hp->sc_v.size() != hp->sc_k.size() ||
+            hp->sc_attn.size() != static_cast<size_t>(c_.n_visits) * 3u * c_.hidden * sizeof(uint16_t) ||
+            hp->sc_mlp.size() != hp->sc_attn.size()) {
+            return nullptr;
+        }
+        if (fp8 && (hp->swa_ks.size() != static_cast<size_t>(n_swa) * swa_mpp * sc_page_b ||
+                    hp->swa_vs.size() != hp->swa_ks.size() ||
+                    hp->glob_ks.size() != static_cast<size_t>(n_glob) * n_gpages * sc_page_b ||
+                    hp->glob_vs.size() != hp->glob_ks.size())) {
+            return nullptr;
+        }
+        return hp;
+    }
+
+    bool unpark_slot(int slot, int seq_len, ParkedState& st) override {
+        if (!can_park() || slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return false;
+        auto* hp = dynamic_cast<HipParked*>(&st);
+        if (!hp || hp->seq_len != seq_len) return false;
+        const bool fp8 = swa_pools_[0].is_fp8;
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const int n_swa = static_cast<int>(swa_pools_.size());
+        const int swa_mpp = swa_pools_[0].max_pages_per_slot;
+        const int n_glob = static_cast<int>(glob_pools_.size());
+        const int n_gpages = (seq_len + kKvPageTokens - 1) / kKvPageTokens;
+        if ((hp->fp8 != 0) != fp8 || hp->n_swa_visits != n_swa || hp->swa_mpp != swa_mpp ||
+            hp->n_glob_visits != n_glob || hp->n_gpages != n_gpages || hp->kv_dim != kv_dim || hp->hidden != c_.hidden) {
+            return false;
+        }
+        const size_t kv_headroom = !mem_info_.is_uma ? (768ULL << 20) : 0u;
+        std::string gerr;
+        for (int i = 0; i < n_swa; ++i) {
+            for (int lp = 0; lp < swa_mpp; ++lp) {
+                if (hp->swa_present[static_cast<size_t>(i) * swa_mpp + lp]) {
+                    if (!swa_pools_[i].ensure_page(slot, lp, stream_, gerr, kv_headroom)) return false;
+                }
+            }
+            if (!swa_pools_[i].sync_pt(stream_, gerr)) return false;
+        }
+        for (int i = 0; i < n_glob; ++i) {
+            for (int lp = 0; lp < n_gpages; ++lp) {
+                if (!glob_pools_[i].ensure_page(slot, lp, stream_, gerr, kv_headroom)) return false;
+            }
+            if (!glob_pools_[i].sync_pt(stream_, gerr)) return false;
+        }
+        if (hipStreamSynchronize(stream_) != hipSuccess) { (void)hipGetLastError(); return false; }
+
+        const size_t page_b = static_cast<size_t>(kKvPageTokens) * kv_dim * (fp8 ? 1u : 2u);
+        const size_t sc_page_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
+        for (int i = 0; i < n_glob; ++i) {
+            VisitKvPool& kvp = glob_pools_[i];
+            const int32_t* row = kvp.h_pt.data() + static_cast<size_t>(slot) * kvp.max_pages_per_slot;
+            for (int lp = 0; lp < n_gpages; ++lp) {
+                const int32_t ph = row[lp];
+                if (ph < 0) return false;
+                const size_t src_idx = static_cast<size_t>(i) * n_gpages + lp;
+                if (hipMemcpy(static_cast<uint8_t*>(kvp.k_pool.dev_ptr) + static_cast<size_t>(ph) * page_b,
+                              hp->glob_k.data() + src_idx * page_b, page_b, hipMemcpyDefault) != hipSuccess ||
+                    hipMemcpy(static_cast<uint8_t*>(kvp.v_pool.dev_ptr) + static_cast<size_t>(ph) * page_b,
+                              hp->glob_v.data() + src_idx * page_b, page_b, hipMemcpyDefault) != hipSuccess) {
+                    (void)hipGetLastError(); return false;
+                }
+                if (fp8) {
+                    if (hipMemcpy(static_cast<uint8_t*>(kvp.k_scales.dev_ptr) + static_cast<size_t>(ph) * sc_page_b,
+                                  hp->glob_ks.data() + src_idx * sc_page_b, sc_page_b, hipMemcpyDefault) != hipSuccess ||
+                        hipMemcpy(static_cast<uint8_t*>(kvp.v_scales.dev_ptr) + static_cast<size_t>(ph) * sc_page_b,
+                                  hp->glob_vs.data() + src_idx * sc_page_b, sc_page_b, hipMemcpyDefault) != hipSuccess) {
+                        (void)hipGetLastError(); return false;
+                    }
+                }
+            }
+        }
+        // Populate ckpts_[slot] with the parked SWA & ShortConv state, mapped to the slot's current physical SWA pages
+        if (static_cast<int>(ckpts_.size()) < max_slots_) ckpts_.resize(max_slots_);
+        PromptCkpt& ck = ckpts_[slot];
+        ck.valid = false;
+        const size_t swa_kv_tot = hp->swa_k.size();
+        const size_t swa_sc_tot = fp8 ? hp->swa_ks.size() : 0u;
+        const bool try_vram_ckpt = (r9700_v2() && max_slots_ == 1 && !mem_info_.is_uma && !swa_pools_[0].host_offload);
+        if (!(try_vram_ckpt && ck.alloc_dev(swa_kv_tot, swa_sc_tot)) && !ck.alloc_host(swa_kv_tot, swa_sc_tot)) return false;
+        const size_t sc_kv_b = hp->sc_k.size();
+        const size_t sc_h_b  = hp->sc_attn.size();
+        if (!ck.sc_k.dev_ptr) {
+            if (alloc_gpu_buffer(ck.sc_k, sc_kv_b, mem_info_.is_uma) != hipSuccess ||
+                alloc_gpu_buffer(ck.sc_v, sc_kv_b, mem_info_.is_uma) != hipSuccess ||
+                alloc_gpu_buffer(ck.sc_attn, sc_h_b, mem_info_.is_uma) != hipSuccess ||
+                alloc_gpu_buffer(ck.sc_mlp, sc_h_b, mem_info_.is_uma) != hipSuccess) {
+                (void)hipGetLastError();
+                ck.release();
+                return false;
+            }
+        }
+        if (ck.on_dev) {
+            if (hipMemcpy(ck.d_k.dev_ptr, hp->swa_k.data(), swa_kv_tot, hipMemcpyHostToDevice) != hipSuccess ||
+                hipMemcpy(ck.d_v.dev_ptr, hp->swa_v.data(), swa_kv_tot, hipMemcpyHostToDevice) != hipSuccess ||
+                (fp8 && (hipMemcpy(ck.d_ks.dev_ptr, hp->swa_ks.data(), swa_sc_tot, hipMemcpyHostToDevice) != hipSuccess ||
+                         hipMemcpy(ck.d_vs.dev_ptr, hp->swa_vs.data(), swa_sc_tot, hipMemcpyHostToDevice) != hipSuccess))) {
+                (void)hipGetLastError(); return false;
+            }
+        } else {
+            std::memcpy(ck.h_k, hp->swa_k.data(), swa_kv_tot);
+            std::memcpy(ck.h_v, hp->swa_v.data(), swa_kv_tot);
+            if (fp8) {
+                std::memcpy(ck.h_ks, hp->swa_ks.data(), swa_sc_tot);
+                std::memcpy(ck.h_vs, hp->swa_vs.data(), swa_sc_tot);
+            }
+        }
+        if (hipMemcpy(ck.sc_k.dev_ptr, hp->sc_k.data(), sc_kv_b, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(ck.sc_v.dev_ptr, hp->sc_v.data(), sc_kv_b, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(ck.sc_attn.dev_ptr, hp->sc_attn.data(), sc_h_b, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(ck.sc_mlp.dev_ptr, hp->sc_mlp.data(), sc_h_b, hipMemcpyHostToDevice) != hipSuccess) {
+            (void)hipGetLastError(); return false;
+        }
+        ck.phys.assign(static_cast<size_t>(n_swa) * swa_mpp, -1);
+        for (int i = 0; i < n_swa; ++i) {
+            const int32_t* row = swa_pools_[i].h_pt.data() + static_cast<size_t>(slot) * swa_mpp;
+            for (int lp = 0; lp < swa_mpp; ++lp) {
+                if (hp->swa_present[static_cast<size_t>(i) * swa_mpp + lp]) {
+                    ck.phys[static_cast<size_t>(i) * swa_mpp + lp] = row[lp];
+                }
+            }
+        }
+        ck.seq_len = seq_len;
+        ck.dspark_len = hp->dspark_len;
+        ck.valid = true;
+        if (slot < static_cast<int>(shared_ckpts_.size())) shared_ckpts_[slot].valid = false;
+        return restore_ckpt_impl(slot, seq_len, false);
+    }
+
     // R9700: the new fast kernel paths (--fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1, or one of their switches set by hand) may run. False in EXACT and in the 0.2.23 default.
     bool r9700_v2() const noexcept { return r9700_ != nullptr && !r9700_->cfg.exact && r9700_->cfg.v2; }
     bool fast_kernel_set_active() const noexcept override { return r9700_v2(); }
@@ -3557,15 +4306,130 @@ public:
         return cap;
     }
 
+    // #7021 / INK-14: If a batch mixes 1-token decode slots with multi-token prefill slots (or multiple concurrent prefill slots),
+    // split decode rows into one pure decode sub-batch and each prefill slot into its own contiguous single-slot sub-batch so
+    // decode never enters prefill kernels and prefill never leaves fast contiguous FlashAttn/RDNA4 kernels.
+    bool split_mixed_batch(const StepBatch& batch, std::vector<std::vector<int>>& groups) const {
+        groups.clear();
+        const int B = batch.n_tokens;
+        if (B <= 1) return false;
+        std::vector<int> counts(max_slots_, 0);
+        int n_slots_present = 0;
+        for (int b = 0; b < B; ++b) {
+            const int s = batch.slot_ids[b];
+            if (s < 0 || s >= max_slots_) return false;
+            if (counts[s]++ == 0) ++n_slots_present;
+        }
+        if (n_slots_present <= 1) return false;
+        int n_dec = 0, n_pf_slots = 0;
+        for (int s = 0; s < max_slots_; ++s) {
+            if (counts[s] == 1) ++n_dec;
+            else if (counts[s] > 1) ++n_pf_slots;
+        }
+        if (n_pf_slots == 0) return false;  // pure multi-slot decode batch (all distinct 1-token rows)
+        if (n_dec > 0) {
+            std::vector<int> dec_idxs;
+            dec_idxs.reserve(n_dec);
+            for (int b = 0; b < B; ++b) {
+                if (counts[batch.slot_ids[b]] == 1) dec_idxs.push_back(b);
+            }
+            groups.push_back(std::move(dec_idxs));
+        }
+        std::vector<int> slot_to_grp(max_slots_, -1);
+        for (int b = 0; b < B; ++b) {
+            const int s = batch.slot_ids[b];
+            if (counts[s] > 1) {
+                if (slot_to_grp[s] < 0) {
+                    slot_to_grp[s] = static_cast<int>(groups.size());
+                    groups.emplace_back();
+                    groups.back().reserve(counts[s]);
+                }
+                groups[slot_to_grp[s]].push_back(b);
+            }
+        }
+        return groups.size() > 1;
+    }
+
+    static StepBatch slice_indexed_batch(const StepBatch& batch, const std::vector<int>& idxs) {
+        StepBatch sub;
+        const int n = static_cast<int>(idxs.size());
+        sub.n_tokens = n;
+        sub.slot_ids.resize(n);
+        sub.pos.resize(n);
+        sub.token_ids.resize(n);
+        sub.img_embed_idx.resize(n);
+        sub.want_logits.resize(n);
+        for (int i = 0; i < n; ++i) {
+            const int b = idxs[i];
+            sub.slot_ids[i] = batch.slot_ids[b];
+            sub.pos[i] = batch.pos[b];
+            sub.token_ids[i] = batch.token_ids[b];
+            sub.img_embed_idx[i] = batch.img_embed_idx[b];
+            sub.want_logits[i] = batch.want_logits[b];
+        }
+        sub.img_embeds = batch.img_embeds;
+        sub.capture_taps = batch.capture_taps;
+        sub.sampled_rows = batch.sampled_rows;
+        return sub;
+    }
+
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
         const int B_tot = batch.n_tokens;
         if (B_tot <= 0) return true;
-        // A prompt checkpoint is only valid while nothing below its seq_len is written again.
-        if (!ckpts_.empty()) {
+        std::vector<std::vector<int>> mixed_groups;
+        if (split_mixed_batch(batch, mixed_groups)) {
+            ++n_mixed_split_hits_;
+            const int V = c_.vocab_unpadded;
+            const int D = c_.hidden;
+            std::vector<int> orig_want(B_tot, -1);
+            int total_want = 0;
+            for (int b = 0; b < B_tot; ++b) if (batch.want_logits[b]) orig_want[b] = total_want++;
+            if (taps_out) {
+                for (int k = 0; k < 4; ++k) taps_out->taps[k].resize(static_cast<size_t>(B_tot) * D);
+            }
+            std::vector<float> sub_logits;
+            for (const auto& grp : mixed_groups) {
+                StepBatch sub = slice_indexed_batch(batch, grp);
+                const int sub_want = sub.count_logits();
+                if (logits_out && sub_want > 0) sub_logits.resize(static_cast<size_t>(sub_want) * V);
+                TapCapture sub_taps;
+                if (!forward_batch(sub, (logits_out && sub_want > 0) ? sub_logits.data() : nullptr,
+                                   taps_out ? &sub_taps : nullptr, err)) {
+                    return false;
+                }
+                if (logits_out && sub_want > 0) {
+                    int w = 0;
+                    for (size_t i = 0; i < grp.size(); ++i) {
+                        if (sub.want_logits[i]) {
+                            const int ow = orig_want[grp[i]];
+                            std::memcpy(logits_out + static_cast<size_t>(ow) * V,
+                                        sub_logits.data() + static_cast<size_t>(w) * V,
+                                        static_cast<size_t>(V) * sizeof(float));
+                            ++w;
+                        }
+                    }
+                }
+                if (taps_out) {
+                    for (int k = 0; k < 4; ++k) {
+                        for (size_t i = 0; i < grp.size(); ++i) {
+                            std::memcpy(taps_out->taps[k].data() + static_cast<size_t>(grp[i]) * D,
+                                        sub_taps.taps[k].data() + i * D,
+                                        static_cast<size_t>(D) * sizeof(float));
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        // A prompt/shared checkpoint is only valid while nothing below its seq_len is written again.
+        if (!ckpts_.empty() || !shared_ckpts_.empty()) {
             for (int b = 0; b < B_tot; ++b) {
                 const int s = batch.slot_ids[b];
                 if (s >= 0 && s < static_cast<int>(ckpts_.size()) && ckpts_[s].valid && batch.pos[b] < ckpts_[s].seq_len) {
                     ckpts_[s].valid = false;
+                }
+                if (s >= 0 && s < static_cast<int>(shared_ckpts_.size()) && shared_ckpts_[s].valid && batch.pos[b] < shared_ckpts_[s].seq_len) {
+                    shared_ckpts_[s].valid = false;
                 }
             }
         }
@@ -3627,11 +4491,46 @@ public:
         out.idx.clear();
         out.finite.clear();
         if (B_tot <= 0) return true;
-        if (!ckpts_.empty()) {
+        std::vector<std::vector<int>> mixed_groups;
+        if (split_mixed_batch(batch, mixed_groups)) {
+            ++n_mixed_split_hits_;
+            std::vector<int> orig_want(B_tot, -1);
+            int total_want = 0;
+            for (int b = 0; b < B_tot; ++b) if (batch.want_logits[b]) orig_want[b] = total_want++;
+            const int K = out.k;
+            out.rows = total_want;
+            out.val.assign(static_cast<size_t>(total_want) * K, -1e30f);
+            out.idx.assign(static_cast<size_t>(total_want) * K, 0);
+            out.finite.assign(total_want, 1);
+            for (const auto& grp : mixed_groups) {
+                StepBatch sub = slice_indexed_batch(batch, grp);
+                CandRows sub_out;
+                if (!forward_batch_cand(sub, sub_out, err)) return false;
+                int w = 0;
+                for (size_t i = 0; i < grp.size(); ++i) {
+                    if (sub.want_logits[i] && w < sub_out.rows) {
+                        const int ow = orig_want[grp[i]];
+                        std::memcpy(out.val.data() + static_cast<size_t>(ow) * K,
+                                    sub_out.val.data() + static_cast<size_t>(w) * K,
+                                    static_cast<size_t>(K) * sizeof(float));
+                        std::memcpy(out.idx.data() + static_cast<size_t>(ow) * K,
+                                    sub_out.idx.data() + static_cast<size_t>(w) * K,
+                                    static_cast<size_t>(K) * sizeof(int32_t));
+                        out.finite[ow] = sub_out.finite[w];
+                        ++w;
+                    }
+                }
+            }
+            return true;
+        }
+        if (!ckpts_.empty() || !shared_ckpts_.empty()) {
             for (int b = 0; b < B_tot; ++b) {
                 const int s = batch.slot_ids[b];
                 if (s >= 0 && s < static_cast<int>(ckpts_.size()) && ckpts_[s].valid && batch.pos[b] < ckpts_[s].seq_len) {
                     ckpts_[s].valid = false;
+                }
+                if (s >= 0 && s < static_cast<int>(shared_ckpts_.size()) && shared_ckpts_[s].valid && batch.pos[b] < shared_ckpts_[s].seq_len) {
+                    shared_ckpts_[s].valid = false;
                 }
             }
         }
@@ -3718,19 +4617,22 @@ public:
                                      (d_aq_rows != nullptr && d_as_rows != nullptr), d_aq_rows, d_as_rows);
             };
         }
+        d->h.vram_info = [this](size_t& vf, size_t& vt) -> bool {
+            return query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf, vt);
+        };
         if (const char* e = std::getenv("STRATA_INK_DFLASH2_RATIO"); e && *e && std::atof(e) > 0.0) { df2_ratio_ = std::atof(e); df2_ratio_set_ = true; }
         else if (opts.spec_cost > 0.0) { df2_ratio_ = opts.spec_cost; df2_ratio_set_ = true; }
         if (opts.spec_plain > 0.0) df2_plain_ = opts.spec_plain;
         if (const char* e = std::getenv("STRATA_INK_DFLASH2_PLAIN"); e && *e) df2_plain_ = std::atof(e);
         size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
-        (void)hipMemGetInfo(&f0, &t0);
+        (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, f0, t0);
         std::string e2;
         if (!d->load(path, e2)) {
             std::fprintf(stderr, "[ink-hip] DFlash 2 could not start (%s): no drafter\n", e2.c_str());
             d->free_all();
             return;
         }
-        (void)hipMemGetInfo(&f1, &t1);
+        (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, f1, t1);
         std::fprintf(stderr, "[ink-hip] DFlash 2 drafter: %s (weights %.0f MiB, scratch %.0f MiB, %.0f MiB of the card; block weights %s, codebooks %s, window ratio %.2f)\n", path.c_str(),
                      d->bytes_weights / 1048576.0, d->bytes_scratch / 1048576.0, (f0 > f1 ? f0 - f1 : 0) / 1048576.0,
                      d->L[0].kg == 3 ? "pre-quantized mix (Q8 attention, SF4 feed-forward)" : (d->L[0].kg == 0 ? "bf16" : (d->L[0].kg == 2 ? (d->L[0].kq == 2 ? "4-bit" : "Q8 attention, 4-bit feed-forward") : "Q8")), d->host_codebooks ? "host (mapped)" : "GPU", df2_ratio_);
@@ -3794,7 +4696,7 @@ public:
     // tokens, never over what the SWA ring allows), and later batches are cut that small from the start. False when the piece is already small or carries image rows.
     bool shrink_cuts_after_oom(const StepBatch& batch, const StepBatch& sub, int off, std::vector<int>& cuts, size_t ci) {
         const int sub_n = sub.n_tokens;
-        if (!scratch_oom_ || sub_n <= 256 || batch.img_embeds != nullptr || ci >= cuts.size()) return false;
+        if (!scratch_oom_ || sub_n <= 256 || ci >= cuts.size()) return false;
         const int cap2 = std::min(std::max(256, sub_n / 2), batch_token_cap(sub));
         if (cap2 >= sub_n) return false;
         scratch_cap_limit_ = cap2;
@@ -4181,20 +5083,10 @@ public:
                 for (double& v : df2_->pst) v = 0.0;
             }
             auto& sl = slots_[0];
-            if (!sl.sconv_snap_k.dev_ptr) {
-                const int trunk_kvd = c_.n_kv * c_.head_dim;
-                const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
-                const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-                const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
-                const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-                (void)alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma);
+            if (!ensure_slot_sconv_snap(sl)) {
+                reset_slot(0);
+                (void)hipStreamSynchronize(stream_);
+                return;
             }
             sl.seq_len = 1;
             uint64_t kv_gen_sum = ((1ULL + dspark_ptr_gen_) ^ (r9700_attn_tier(1) << 58)) ^ r9700_scratch_gen_mix();
@@ -4284,9 +5176,18 @@ public:
         if (need_q8 && !r9700_->ensure_q8_act(B_act)) { err = "[ink-hip] r9700 q8_act alloc failed"; return false; }
         if (need_gqa_part) {
             if (B_act <= 256) {
-                if (!r9700_->ensure_gqa_part(B_act, c_.n_head)) { err = "[ink-hip] r9700 gqa_part alloc failed"; return false; }
+                if (!r9700_->ensure_gqa_part(B_act, c_.n_head)) {
+                    // #7679: Gracefully fall back to standard attention instead of fatally aborting on tight VRAM!
+                    std::fprintf(stderr, "[ink-hip] R9700 gqa_part alloc failed for B=%d: disabling gqa4_attn and falling back to standard attention\n", B_act);
+                    r9700_->cfg.gqa4_attn = false;
+                    invalidate_graph();
+                }
             } else {
-                if (!r9700_->ensure_r_clip(B_act, c_.n_head)) { err = "[ink-hip] r9700 r_clip alloc failed"; return false; }
+                if (!r9700_->ensure_r_clip(B_act, c_.n_head)) {
+                    std::fprintf(stderr, "[ink-hip] R9700 r_clip alloc failed for B=%d: disabling gqa4_attn and falling back to standard attention\n", B_act);
+                    r9700_->cfg.gqa4_attn = false;
+                    invalidate_graph();
+                }
             }
         }
         if (n_scr_rows > 0 && r9700_->screen_q4_full_vocab > 0 && !r9700_->ensure_scr_cand(n_scr_rows)) {
@@ -5157,23 +6058,7 @@ public:
 
         if (!ensure_batch_scratch(kTreeMaxM, err)) return 0;
         if (!ensure_tree_scratch(err)) return 0;
-        if (!sl.sconv_snap_k.dev_ptr) {
-            const int trunk_kvd = c_.n_kv * c_.head_dim;
-            const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-            const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-            if (!hip_ok(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "df2 snap k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "df2 snap v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "df2 snap a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "df2 snap m", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "df2 rec k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "df2 rec v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "df2 rec a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "df2 rec m", err)) {
-                return 0;
-            }
-        }
+        if (!ensure_slot_sconv_snap(sl)) return 0;
 
         TreeMetaDev h_tmeta{};
         h_tmeta.base_pos = anchor_pos;
@@ -5452,23 +6337,7 @@ public:
         if (!ensure_tree_scratch(err)) return 0;
 
         // Ensure slot snapshot & record buffers exist so rollback_slot() stays 100% exact on early EOS!
-        if (!sl.sconv_snap_k.dev_ptr) {
-            const int trunk_kvd = c_.n_kv * c_.head_dim;
-            const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-            const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-            if (!hip_ok(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "tree snap k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "tree snap v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "tree snap a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "tree snap m", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "tree rec k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "tree rec v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "tree rec a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "tree rec m", err)) {
-                return 0;
-            }
-        }
+        if (!ensure_slot_sconv_snap(sl)) return 0;
 
         // Pre-ensure DSpark context capacity for anchor_pos + 8 before capturing/launching graphs!
         const int old_ds_cap = sl.dspark_cap;
@@ -6278,7 +7147,10 @@ public:
 
         // ---- STAGE 2: Snapshot all n_slots + ONE 48-Visit Batched Verify (B = n_slots * L) ----
         // Uses on-GPU k_logits_argmax_rows_halo (768 B D2H instead of 77.2 MB D2H + CPU argmax!)
-        for (int i = 0; i < n_slots; ++i) snapshot_slot(slots[i]);
+        for (int i = 0; i < n_slots; ++i) {
+            snapshot_slot(slots[i]);
+            if (!slots_[slots[i]].has_snap) return 0;
+        }
 
         StepBatch vbatch;
         vbatch.capture_taps = true;
@@ -6358,23 +7230,7 @@ public:
         if (!ensure_dspark_scratch(B_ds, D, q_dim, kv_dim, inter, err)) return 0;
         if (!ensure_batch_scratch(kTreeMaxM, err)) return 0;
         if (!ensure_tree_scratch(err)) return 0;
-        if (!sl.sconv_snap_k.dev_ptr) {
-            const int trunk_kvd = c_.n_kv * c_.head_dim;
-            const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-            const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-            if (!hip_ok(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, false), "st snap k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, false), "st snap v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, false), "st snap a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, false), "st snap m", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, false), "st rec k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, false), "st rec v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, false), "st rec a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, false), "st rec m", err)) {
-                return 0;
-            }
-        }
+        if (!ensure_slot_sconv_snap(sl)) return 0;
         const int old_ds_cap = sl.dspark_cap;
         if (!ensure_dspark_slot_cap(sl, anchor_pos + kTreeMaxM, err)) return 0;
         if (!d_ds_k_ptrs_[0].dev_ptr || sl.dspark_cap != old_ds_cap) {
@@ -6974,8 +7830,164 @@ public:
 
     bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
         if (opts_.vision_path.empty()) return false;
+        const auto t_vis0 = std::chrono::steady_clock::now();
+
+        // Probe Vision header/config upfront (< 1 ms) so we compute exact weight + per-image activation bytes!
+        VisionShardInfo probe_info;
+        if (vision_.loaded) {
+            probe_info = vision_.info;
+        } else if (!vision_probe(opts_.vision_path, probe_info, err)) {
+            return false;
+        }
+        const VitCfg& vc0 = probe_info.c;
+        const int merge0 = vc0.merge;
+        const int patch0 = vc0.patch;
+        const int n_tok0 = img.num_lm_tokens();
+        const int ph0 = img.grid_h * merge0;
+        const int pw0 = img.grid_w * merge0;
+        const int n_patches0 = ph0 * pw0;
+        const int S0 = n_patches0 + 1;
+        const int D0 = vc0.hidden;
+        const int hd0 = vc0.head_dim;
+        const int patch_in0 = 3 * patch0 * patch0;
+        const int merged_dim0 = merge0 * merge0 * D0;
+
+        size_t est_w_bytes = 0;
+        for (const auto& kv : probe_info.T) {
+            if (kv.first == "model.visual.backbone.embeddings.class_embedding" ||
+                kv.first == "model.visual.backbone.embeddings.cls_position_embedding" ||
+                kv.first == "model.visual.backbone.embeddings.position_embedding") {
+                continue;
+            }
+            size_t n = 1;
+            for (int64_t d : kv.second.shape) n *= static_cast<size_t>(d);
+            const bool is_bf16 = (kv.first == "model.visual.backbone.embeddings.patch_embedding.weight" ||
+                                  (kv.second.shape.size() >= 2 && kv.second.shape[0] >= 64 &&
+                                   (n / static_cast<size_t>(kv.second.shape[0])) >= 64));
+            const size_t tb = n * (is_bf16 ? 2u : 4u);
+            est_w_bytes += (tb + 255u) & ~size_t(255u);
+        }
+        const size_t vit_xbf_need = static_cast<size_t>(std::max(S0, n_tok0)) *
+                                    std::max({D0, vc0.inter, merged_dim0, vc0.proj_hidden}) * sizeof(uint16_t);
+        const size_t est_act_bytes =
+            ((static_cast<size_t>(n_patches0) * patch_in0 * 4u + 255u) & ~size_t(255u)) +
+            8u * ((static_cast<size_t>(S0) * D0 * 4u + 255u) & ~size_t(255u)) +
+            2u * ((static_cast<size_t>(S0) * hd0 * 4u + 255u) & ~size_t(255u)) +
+            ((static_cast<size_t>(S0) * vc0.inter * 4u + 255u) & ~size_t(255u)) +
+            ((static_cast<size_t>(n_tok0) * vc0.proj_hidden * 4u + 255u) & ~size_t(255u)) +
+            ((static_cast<size_t>(n_tok0) * vc0.out_hidden * 4u + 255u) & ~size_t(255u)) +
+            ((vit_xbf_need + 255u) & ~size_t(255u)) +
+            (16ULL << 20);
+
+        int64_t borrowed_chunks = 0;
+        size_t borrowed_vmm_bytes = 0;
+        bool tail_borrowed = false;
+        size_t tail_off = 0;
+        size_t tail_bytes = 0;
+        std::vector<uint8_t> tail_backup;
+        VisionArenaBump arena_bump;
+        bool xbf_borrowed = false;
+        GpuBuffer saved_xbf = sc_x_bf16_;
+
+        auto restore_borrowed = [&]() {
+            if (xbf_borrowed) {
+                sc_x_bf16_ = saved_xbf;
+                xbf_borrowed = false;
+            }
+            if (tail_borrowed) {
+                if (vision_.borrowed_arena) vision_.release();
+                (void)hipStreamSynchronize(stream_);
+                if (!tail_backup.empty() && expert_gpu_arena_.dev_ptr != nullptr) {
+                    (void)hipMemcpy(expert_gpu_arena_.dev_ptr + tail_off, tail_backup.data(), tail_bytes, hipMemcpyHostToDevice);
+                    (void)hipStreamSynchronize(stream_);
+                }
+                tail_backup.clear();
+                tail_backup.shrink_to_fit();
+                tail_borrowed = false;
+                tail_off = 0;
+                tail_bytes = 0;
+            }
+            if (borrowed_chunks > 0) {
+                (void)elastic_regrow(borrowed_chunks, /*allow_os=*/true);
+                borrowed_chunks = 0;
+            }
+        };
+
+        // If Vision was kept warm from a smaller picture and a larger picture needs more VRAM than free, release first so elastic borrow engages cleanly.
+        if (vision_.loaded && !mem_info_.is_uma) {
+            size_t vf = 0, vt = 0;
+            if (query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf, vt) && vf < est_act_bytes + (64ULL << 20)) {
+                vision_.release();
+            }
+        }
+
         if (!vision_.loaded) {
-            if (!load_vision_gpu(opts_.vision_path, err)) return false;
+            size_t vf = 0, vt = 0;
+            const bool have_vf = !mem_info_.is_uma && query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf, vt);
+            const size_t est_need = est_w_bytes + est_act_bytes + (128ULL << 20);
+
+            // Tier 1 Elastic Vision: VMM expert chunk borrow (Linux RDNA3/4 with VMM active)
+            if (have_vf && vf < est_need && elastic_.active() && !elastic_off_) {
+                const uint64_t gran = strata::core::vmm_granularity();
+                if (gran > 0) {
+                    const int64_t want = static_cast<int64_t>((est_need - vf + (64ULL << 20) + gran - 1) / gran);
+                    const int64_t got = shed_experts_for_chunks(want, stream_);
+                    for (int64_t i = 0; i < got; ++i) {
+                        const strata::core::VmmChunk h = elastic_.take_donated_chunk();
+                        if (h == 0) break;
+                        strata::core::vmm_chunk_free(h);
+                        ++borrowed_chunks;
+                    }
+                    borrowed_vmm_bytes = static_cast<size_t>(borrowed_chunks) * static_cast<size_t>(gran);
+                    (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf, vt);
+                }
+            }
+
+            // Tier 2 Elastic Vision (INK-12 / Gate #10): Universal In-Place Expert-Arena Tail Borrow!
+            // Works on ALL AMD GPUs (8-96 GB, RDNA2/3/3.5/4, Linux + Windows) even when VMM is OFF or hybrid!
+            // Temporarily D2H-backs up the tail slice of expert_gpu_arena_ to Host RAM, runs ViT inside that
+            // exact VRAM slice (0 OS allocs!), and restores the experts bit-for-bit immediately after encode!
+            const bool force_arena_borrow = [] {
+                const char* e = std::getenv("STRATA_INK_VISION_ARENA_BORROW");
+                return e && e[0] == '1';
+            }();
+            if (!mem_info_.is_uma && !elastic_.active() &&
+                !(halo_ && halo_->cfg.slab_arena) &&
+                expert_gpu_arena_.dev_ptr != nullptr &&
+                ((have_vf && vf < est_need) || force_arena_borrow)) {
+                const size_t tail_need = ((est_w_bytes + est_act_bytes + (32ULL << 20)) + 255u) & ~size_t(255u);
+                const uint64_t host_avail = host_mem_available_bytes();
+                if (tail_need <= expert_gpu_arena_.bytes &&
+                    (host_avail == 0 || host_avail > tail_need + (512ULL << 20))) {
+                    (void)hipStreamSynchronize(stream_);
+                    invalidate_graph();
+                    tail_off = (expert_gpu_arena_.bytes - tail_need) & ~size_t(255u);
+                    tail_bytes = expert_gpu_arena_.bytes - tail_off;
+                    try {
+                        tail_backup.resize(tail_bytes);
+                        if (hipMemcpy(tail_backup.data(), expert_gpu_arena_.dev_ptr + tail_off, tail_bytes, hipMemcpyDeviceToHost) == hipSuccess) {
+                            tail_borrowed = true;
+                            arena_bump.base = expert_gpu_arena_.dev_ptr + tail_off;
+                            arena_bump.cap = tail_bytes;
+                            arena_bump.used = 0;
+                        } else {
+                            (void)hipGetLastError();
+                            tail_backup.clear();
+                            tail_backup.shrink_to_fit();
+                        }
+                    } catch (...) {
+                        tail_backup.clear();
+                        tail_backup.shrink_to_fit();
+                    }
+                }
+            }
+
+            if (!load_vision_gpu(opts_.vision_path, err, tail_borrowed ? &arena_bump : nullptr)) {
+                vision_.release();
+                (void)hipGetLastError();
+                restore_borrowed();
+                return false;
+            }
         }
         const VitCfg& vc = vision_.info.c;
         const int merge = vc.merge;
@@ -7061,35 +8073,61 @@ public:
         // 2. Allocate temporary GPU buffers for this image & execute 23 ViT layers on GPU!
         GpuBuffer d_patch, d_cur, d_pos, d_norm, d_q, d_k, d_v, d_ao, d_proj, d_mlp, d_rc, d_rs, d_mid, d_out;
         auto cleanup_img = [&]() {
+            if (tail_borrowed) return;  // all buffers live inside borrowed expert_gpu_arena_ tail slice!
             free_gpu_buffer(d_patch); free_gpu_buffer(d_cur); free_gpu_buffer(d_pos);
             free_gpu_buffer(d_norm); free_gpu_buffer(d_q); free_gpu_buffer(d_k); free_gpu_buffer(d_v);
             free_gpu_buffer(d_ao); free_gpu_buffer(d_proj); free_gpu_buffer(d_mlp);
             free_gpu_buffer(d_rc); free_gpu_buffer(d_rs); free_gpu_buffer(d_mid); free_gpu_buffer(d_out);
         };
-        if (!upload_raw(d_patch, patch_buf.data(), patch_buf.size() * 4, err) ||
-            !upload_raw(d_pos, h_pos_add.data(), h_pos_add.size() * 4, err) ||
-            !upload_raw(d_rc, h_rc.data(), h_rc.size() * 4, err) ||
-            !upload_raw(d_rs, h_rs.data(), h_rs.size() * 4, err) ||
-            !hip_ok(alloc_gpu_buffer(d_cur, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit cur", err) ||
-            !hip_ok(alloc_gpu_buffer(d_norm, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit norm", err) ||
-            !hip_ok(alloc_gpu_buffer(d_q, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit q", err) ||
-            !hip_ok(alloc_gpu_buffer(d_k, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit k", err) ||
-            !hip_ok(alloc_gpu_buffer(d_v, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit v", err) ||
-            !hip_ok(alloc_gpu_buffer(d_ao, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit ao", err) ||
-            !hip_ok(alloc_gpu_buffer(d_proj, static_cast<size_t>(S) * D * 4, mem_info_.is_uma), "vit proj", err) ||
-            !hip_ok(alloc_gpu_buffer(d_mlp, static_cast<size_t>(S) * vc.inter * 4, mem_info_.is_uma), "vit mlp", err) ||
-            !hip_ok(alloc_gpu_buffer(d_mid, static_cast<size_t>(n_tok) * vc.proj_hidden * 4, mem_info_.is_uma), "vit mid", err) ||
-            !hip_ok(alloc_gpu_buffer(d_out, static_cast<size_t>(n_tok) * vc.out_hidden * 4, mem_info_.is_uma), "vit out", err)) {
+        auto alloc_img_buf = [&](GpuBuffer& b, size_t bytes, const char* ctx) -> bool {
+            if (tail_borrowed) return arena_bump.alloc_buf(b, bytes, ctx, err);
+            return hip_ok(alloc_gpu_buffer(b, bytes, mem_info_.is_uma), ctx, err);
+        };
+        auto upload_img_buf = [&](GpuBuffer& b, const void* src, size_t bytes, const char* ctx) -> bool {
+            if (tail_borrowed) return arena_bump.upload_buf(b, src, bytes, stream_, ctx, err);
+            return upload_raw(b, src, bytes, err);
+        };
+        if (!upload_img_buf(d_patch, patch_buf.data(), patch_buf.size() * 4, "vit patch") ||
+            !upload_img_buf(d_pos, h_pos_add.data(), h_pos_add.size() * 4, "vit pos") ||
+            !upload_img_buf(d_rc, h_rc.data(), h_rc.size() * 4, "vit rc") ||
+            !upload_img_buf(d_rs, h_rs.data(), h_rs.size() * 4, "vit rs") ||
+            !alloc_img_buf(d_cur, static_cast<size_t>(S) * D * 4, "vit cur") ||
+            !alloc_img_buf(d_norm, static_cast<size_t>(S) * D * 4, "vit norm") ||
+            !alloc_img_buf(d_q, static_cast<size_t>(S) * D * 4, "vit q") ||
+            !alloc_img_buf(d_k, static_cast<size_t>(S) * D * 4, "vit k") ||
+            !alloc_img_buf(d_v, static_cast<size_t>(S) * D * 4, "vit v") ||
+            !alloc_img_buf(d_ao, static_cast<size_t>(S) * D * 4, "vit ao") ||
+            !alloc_img_buf(d_proj, static_cast<size_t>(S) * D * 4, "vit proj") ||
+            !alloc_img_buf(d_mlp, static_cast<size_t>(S) * vc.inter * 4, "vit mlp") ||
+            !alloc_img_buf(d_mid, static_cast<size_t>(n_tok) * vc.proj_hidden * 4, "vit mid") ||
+            !alloc_img_buf(d_out, static_cast<size_t>(n_tok) * vc.out_hidden * 4, "vit out")) {
             cleanup_img();
+            vision_.release();
+            (void)hipGetLastError();
+            restore_borrowed();
             return false;
         }
 
         float* cur = reinterpret_cast<float*>(d_cur.dev_ptr);
         const int merged_dim = merge * merge * D;
-        const size_t vit_xbf_need = static_cast<size_t>(std::max(S, n_tok)) * std::max({D, vc.inter, merged_dim, vc.proj_hidden}) * sizeof(uint16_t);
         if (blaslt_.ready() && sc_x_bf16_.bytes < vit_xbf_need) {
-            free_gpu_buffer(sc_x_bf16_);
-            (void)alloc_gpu_buffer(sc_x_bf16_, vit_xbf_need, mem_info_.is_uma);
+            if (tail_borrowed) {
+                GpuBuffer tmp_xbf;
+                std::string xerr;
+                if (arena_bump.alloc_buf(tmp_xbf, vit_xbf_need, "vit xbf", xerr)) {
+                    saved_xbf = sc_x_bf16_;
+                    sc_x_bf16_ = tmp_xbf;
+                    xbf_borrowed = true;
+                }
+            } else {
+                // #8878: Sync stream and invalidate all captured graphs (incl. DFlash 2 g_draft!) before reallocating sc_x_bf16_.
+                (void)hipStreamSynchronize(stream_);
+                invalidate_graph();
+                free_gpu_buffer(sc_x_bf16_);
+                if (alloc_gpu_buffer(sc_x_bf16_, vit_xbf_need, mem_info_.is_uma) != hipSuccess) {
+                    (void)hipGetLastError();
+                }
+            }
         }
         (void)hipMemsetAsync(cur, 0, static_cast<size_t>(D) * 4, stream_);
         launch_bf16_opt(vit_bf16("model.visual.backbone.embeddings.patch_embedding.weight"),
@@ -7151,10 +8189,52 @@ public:
         const bool ok = hip_ok(hipMemcpyAsync(out_embeds.data(), d_out.dev_ptr, out_embeds.size() * 4, hipMemcpyDeviceToHost, stream_), "vit D2H", err)
                      && hip_ok(hipStreamSynchronize(stream_), "vit sync", err);
         cleanup_img();
+        size_t vis_bytes = 0;
+        for (const auto& kv : vision_.w_bf16) vis_bytes += kv.second.bytes;
+        for (const auto& kv : vision_.w_f32) vis_bytes += kv.second.bytes;
+        const bool did_borrow = (borrowed_chunks > 0) || tail_borrowed;
+        const char* vis_mode = tail_borrowed ? "gpu-arena-borrow"
+                             : (borrowed_chunks > 0 ? "gpu-vmm-borrow" : "gpu-direct");
+        const size_t borrow_b = tail_borrowed ? tail_bytes : borrowed_vmm_bytes;
+        size_t vf_post = 0, vt_post = 0;
+        const bool have_mem = query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf_post, vt_post);
+        const bool all_res = (vram_experts_loaded_ == adj_dir_.size()) && (elastic_n_evicted_ == 0);
+        const bool warm_keep = ok && !did_borrow &&
+                               (mem_info_.is_uma || (all_res && have_mem && vf_post >= vis_bytes + (1ull << 30)));
+        if (!ok || !warm_keep) {
+            vision_.release();
+            (void)hipGetLastError();
+            restore_borrowed();
+        }
+        if (ok) {
+            ++n_vision_gpu_hits_;
+            if (did_borrow) ++n_vision_borrow_hits_;
+            size_t vf_final = 0, vt_final = 0;
+            (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf_final, vt_final);
+            const double vis_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vis0).count();
+            std::fprintf(stderr,
+                         "[ink-hip] vision: %dx%d (%d patches) -> %d tok in %.1f ms (mode=%s, elastic_borrow=%.0f MiB, post_free=%.0f MiB, keep=%s)\n",
+                         pw * patch, ph * patch, n_patches, n_tok, vis_ms, vis_mode,
+                         static_cast<double>(borrow_b) / 1048576.0,
+                         static_cast<double>(vf_final) / 1048576.0,
+                         warm_keep ? "warm-keep" : "released (0 MiB idle)");
+        }
         return ok;
     }
 
     bool selfcheck(std::string& err) override {
+        // When --selfcheck runs without --native, init() has not populated mem_info_ or set the active device yet.
+        if (mem_info_.arch_name[0] == '\0') {
+            int dev_count = 0;
+            if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count < 1) {
+                err = "[ink-hip] no HIP devices visible";
+                return false;
+            }
+            const int dev = std::max(0, std::min(gpu0_id_, dev_count - 1));
+            if (!hip_ok(hipSetDevice(dev), "sc hipSetDevice", err)) return false;
+            gpu0_id_ = dev;
+            mem_info_ = query_device_memory(gpu0_id_);
+        }
         // Verify SF4 GPU GEMV & WMMA parity against exact CPU dequant on active GPU!
         const int M = 8, N = 64, K = 2304;
         std::vector<uint8_t> h_p(static_cast<size_t>(N) * (K / 2));
@@ -7169,12 +8249,17 @@ public:
         if (!upload_raw(dp, h_p.data(), h_p.size(), err) ||
             !upload_raw(ds, h_s.data(), h_s.size(), err) ||
             !upload_raw(dx, h_x.data(), h_x.size() * sizeof(half_t), err) ||
-            !hip_ok(alloc_gpu_buffer(dy, static_cast<size_t>(M) * N * 4, mem_info_.is_uma), "sc dy", err)) {
+            !hip_ok(alloc_gpu_buffer(dy, static_cast<size_t>(M) * N * 4, mem_info_.is_uma), "sc dy", err) ||
+            !hip_ok(hipMemsetAsync(dy.dev_ptr, 0, static_cast<size_t>(M) * N * 4, stream_), "sc memset", err)) {
             rel();
             return false;
         }
         launch_sf4_linear(dp.dev_ptr, ds.dev_ptr, 0.25f, reinterpret_cast<const half_t*>(dx.dev_ptr),
                           reinterpret_cast<float*>(dy.dev_ptr), M, N, K, mem_info_.gen, stream_, false);
+        if (!hip_ok(hipGetLastError(), "sc launch", err)) {
+            rel();
+            return false;
+        }
         std::vector<float> got(static_cast<size_t>(M) * N);
         if (!hip_ok(hipMemcpyAsync(got.data(), dy.dev_ptr, got.size() * 4, hipMemcpyDeviceToHost, stream_), "sc D2H", err) ||
             !hip_ok(hipStreamSynchronize(stream_), "sc sync", err)) {
@@ -7334,6 +8419,30 @@ private:
                 return;
             }
         }
+        // RDNA2 rocBLAS: BF16 GEMMs run ~6.7 TFLOPS there, FP16-in/FP16-out up to 40: widen W to FP16 per call (N*K*4 bytes of
+        // traffic), X straight from FP32 to FP16, one FP16 GEMM, widen Y (+ bias).
+        if (blaslt_.is_rocblas() && M >= blaslt_min_m_ && N >= 64 && K >= 64 && (static_cast<size_t>(N) * K) % 4 == 0) {
+            const size_t nw = static_cast<size_t>(N) * K, nx = static_cast<size_t>(M) * K, ny = static_cast<size_t>(M) * N;
+            auto grow = [&](GpuBuffer& b, size_t bytes) {
+                if (b.bytes < bytes) {
+                    free_gpu_buffer(b);
+                    if (alloc_gpu_buffer(b, bytes, mem_info_.is_uma) != hipSuccess) (void)hipGetLastError();
+                }
+                return b.bytes >= bytes;
+            };
+            if (grow(dense_w16_, nw * 2) && grow(dense_x16_, nx * 2) && grow(dense_y16_, ny * 2)) {
+                half_t* w16 = reinterpret_cast<half_t*>(dense_w16_.dev_ptr);
+                half_t* x16 = reinterpret_cast<half_t*>(dense_x16_.dev_ptr);
+                half_t* y16 = reinterpret_cast<half_t*>(dense_y16_.dev_ptr);
+                k_bf16_to_f16_vec4<<<static_cast<unsigned>((nw / 4 + 255) / 256), 256, 0, stream_>>>(W, w16, nw / 4);
+                k_f32_to_f16<<<static_cast<unsigned>((nx + 255) / 256), 256, 0, stream_>>>(X, x16, static_cast<int>(nx));
+                if (blaslt_.gemm_f16_f16(w16, x16, y16, M, N, K, stream_, 1.0f)) {
+                    ++n_rocblas_hits_;
+                    k_f16_to_f32_bias<<<static_cast<unsigned>((ny + 255) / 256), 256, 0, stream_>>>(y16, bias, Y, M, N);
+                    return;
+                }
+            }
+        }
         if (blaslt_.ready() && M >= blaslt_min_m_ && N >= 64 && K >= 64) {
             const size_t need = static_cast<size_t>(M) * K * sizeof(uint16_t);
             if (sc_x_bf16_.bytes >= need) {
@@ -7380,7 +8489,8 @@ private:
         const uint8_t* body_dev, uint8_t gu_code, uint8_t dn_code, uint32_t dn_offset,
         float sf4_w13_outer, float sf4_w2_outer,
         const half_t* x_in_f16, float* gu_buf, half_t* act_buf, float* y_out_f32,
-        int m_e, int max_gu_rows, int D, int inter) {
+        int m_e, int max_gu_rows, int D, int inter, half_t* y_out_f16 = nullptr) {
+        // y_out_f16 != nullptr (RDNA2 rocBLAS route): both GEMMs write FP16, SITU and the bucket reduce read FP16.
         half_t* w13_f16 = reinterpret_cast<half_t*>(d_exp_w13_f16_.dev_ptr);
         half_t* w2_f16  = reinterpret_cast<half_t*>(d_exp_w2_f16_.dev_ptr);
         const int n13 = 2 * inter;
@@ -7410,7 +8520,13 @@ private:
             const int cur_m = std::min(chunk_cap, m_e - off);
             const half_t* x_sub = x_in_f16 + static_cast<size_t>(off) * D;
             half_t* act_sub = act_buf + static_cast<size_t>(off) * inter;
-            if (!blaslt_.gemm_f16_f32(w13_f16, x_sub, gu_buf, cur_m, n13, D, stream_, alpha13)) {
+            if (y_out_f16 && blaslt_.gemm_f16_f16(w13_f16, x_sub, gu_buf, cur_m, n13, D, stream_, alpha13)) {
+                ++n_rocblas_hits_;
+                k_situ_interleaved_sq<half_t><<<(cur_m * inter + 255) / 256, 256, 0, stream_>>>(
+                    reinterpret_cast<const half_t*>(gu_buf), sq_dn, act_sub, cur_m, inter, c_.situ_beta, c_.situ_lb);
+                continue;
+            }
+            if (y_out_f16 || !blaslt_.gemm_f16_f32(w13_f16, x_sub, gu_buf, cur_m, n13, D, stream_, alpha13)) {
                 if (gu_code == CODE_SF4) {
                     const uint8_t* p = body_dev + 16;
                     launch_sf4_linear(p, p + static_cast<size_t>(n13) * (D >> 1), sf4_w13_outer, x_sub, gu_buf, cur_m, n13, D, mem_info_.gen, stream_, false);
@@ -7423,7 +8539,7 @@ private:
                 }
             }
             // 2. Fused SITU + optional S_K sq_xd_dn divide directly on FP32 gu_buf -> FP16 act_sub!
-            k_situ_interleaved_sq<<<(cur_m * inter + 255) / 256, 256, 0, stream_>>>(
+            k_situ_interleaved_sq<float><<<(cur_m * inter + 255) / 256, 256, 0, stream_>>>(
                 gu_buf, sq_dn, act_sub, cur_m, inter, c_.situ_beta, c_.situ_lb);
         }
 
@@ -7443,6 +8559,29 @@ private:
         } else {
             launch_unpack_sk_paired2_f16_dispatch(body_dev + dn_offset, dn_code, w2_f16, D, inter, stream_);
         }
+        if (y_out_f16) {
+            if (blaslt_.gemm_f16_f16(w2_f16, act_buf, y_out_f16, m_e, D, inter, stream_, alpha2)) {
+                ++n_rocblas_hits_;
+                return;
+            }
+            // rocBLAS refused: native FP32 kernels into gu_buf (2*inter >= D columns), narrowed into the FP16 buckets
+            for (int off = 0; off < m_e; off += chunk_cap) {
+                const int cur_m = std::min(chunk_cap, m_e - off);
+                const half_t* a_sub = act_buf + static_cast<size_t>(off) * inter;
+                if (dn_code == CODE_SF4) {
+                    const uint8_t* p = body_dev + dn_offset;
+                    launch_sf4_linear(p, p + static_cast<size_t>(D) * (inter >> 1), sf4_w2_outer, a_sub, gu_buf, cur_m, D, inter, mem_info_.gen, stream_, false);
+                } else if (dn_code == CODE_MX8) {
+                    launch_mx8_linear(body_dev + dn_offset, body_dev + dn_offset + static_cast<size_t>(D) * inter, a_sub, gu_buf, cur_m, D, inter, mem_info_.gen, stream_);
+                } else if (dn_code == CODE_GGUF_RAW) {
+                    launch_gguf_linear(body_dev, dn_offset, 0, a_sub, gu_buf, cur_m, D, inter, inter, stream_);
+                } else {
+                    launch_sk_paired2_linear(body_dev + dn_offset, dn_code, reinterpret_cast<const half_t*>(body_dev), a_sub, gu_buf, cur_m, D, inter, stream_);
+                }
+                k_f32_to_f16<<<(cur_m * D + 255) / 256, 256, 0, stream_>>>(gu_buf, y_out_f16 + static_cast<size_t>(off) * D, cur_m * D);
+            }
+            return;
+        }
         if (!blaslt_.gemm_f16_f32(w2_f16, act_buf, y_out_f32, m_e, D, inter, stream_, alpha2)) {
             if (dn_code == CODE_SF4) {
                 const uint8_t* p = body_dev + dn_offset;
@@ -7453,6 +8592,87 @@ private:
                 launch_gguf_linear(body_dev, dn_offset, 0, act_buf, y_out_f32, m_e, D, inter, inter, stream_);
             } else {
                 launch_sk_paired2_linear(body_dev + dn_offset, dn_code, reinterpret_cast<const half_t*>(body_dev), act_buf, y_out_f32, m_e, D, inter, stream_);
+            }
+        }
+    }
+
+    // RDNA2 rocBLAS prompt route: run the VRAM experts with 1..min_rows-1 rows in two grouped native launches (FP32 rows into
+    // sc_bucket_y32_), before the per-expert rocBLAS loop. Returns whether expert e was done here (host view of the same rule).
+    std::array<bool, 128> run_small_experts_grouped(int ip, const int32_t* h_off, int32_t* d_off, const int32_t* d_btk,
+                                                    const float* mlpin, half_t* d_act, int B) {
+        std::array<bool, 128> done{};
+        const int D = c_.hidden;
+        bool any = false;
+        for (int e = 0; e < c_.n_experts && e < 128; ++e) {
+            const int m = h_off[e + 1] - h_off[e];
+            done[e] = m > 0 && m < rocblas_min_rows_ && h_layer_exps_[ip][e].body != nullptr;
+            any = any || done[e];
+        }
+        auto* d_small = reinterpret_cast<GpuExpertDesc*>(sc_small_exps_.dev_ptr);
+        k_moe_small_descs<<<1, 128, 0, stream_>>>(reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr), d_off, d_small, rocblas_min_rows_);
+        if (!any) return done;
+        half_t* mlpf16 = reinterpret_cast<half_t*>(sc_mlp_f16_.dev_ptr);
+        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+        k_moe_grouped_w13_situ<<<dim3((c_.inter + 3) / 4, c_.n_experts), 256, 0, stream_>>>(
+            d_small, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+        k_moe_grouped_w2<<<dim3((D + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
+            d_small, d_off, d_act, reinterpret_cast<float*>(sc_bucket_y32_.dev_ptr), D, c_.inter);
+        return done;
+    }
+
+    void reduce_buckets_f16_route(const float* d_by, const int32_t* d_s2b, const int32_t* tk_i, const float* tk_w, float* moeout, int B) {
+        const int D = c_.hidden;
+        k_moe_reduce_buckets_mixed<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+            reinterpret_cast<const half_t*>(d_by), reinterpret_cast<const float*>(sc_bucket_y32_.dev_ptr),
+            reinterpret_cast<const GpuExpertDesc*>(sc_small_exps_.dev_ptr), tk_i, d_s2b, tk_w, moeout, B, c_.top_k, D);
+    }
+
+    // CSR expert buckets of a batch. RDNA2 rocBLAS route, B >= 16: the parallel count/prefix/scatter kernels; the serial single-block builder
+    // loops over all B * top_k pairs per thread. The order inside a bucket differs, the per-row results and the reduce do not.
+    void build_moe_buckets(const int32_t* tk_i, int32_t* d_off, int32_t* d_btk, int32_t* d_s2b, int B) {
+        const int tot_pairs = B * c_.top_k;
+        if (moe_y_f16_ && B >= 16) {
+            int32_t* d_cur = reinterpret_cast<int32_t*>(sc_exp_cur_.dev_ptr);
+            (void)hipMemsetAsync(d_off, 0, 129 * sizeof(int32_t), stream_);
+            k_moe_count_buckets<<<std::min(64, (tot_pairs + 255) / 256), 256, 0, stream_>>>(tk_i, d_off, tot_pairs);
+            k_moe_prefix_buckets<<<1, 128, 0, stream_>>>(d_off, d_off, d_cur);
+            k_moe_scatter_buckets<<<(tot_pairs + 255) / 256, 256, 0, stream_>>>(tk_i, d_cur, d_btk, d_s2b, tot_pairs, c_.top_k);
+        } else {
+            k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
+        }
+    }
+
+    // Per-expert native kernels (no FP16 unpack): the hybrid prompt route's path for experts with few rows. y_out is FP32 [m_e, D].
+    void run_single_expert_native(const uint8_t* body_dev, uint8_t gu_code, uint8_t dn_code, uint32_t dn_offset,
+                                  float sf4_w13, float sf4_w2, const half_t* x_slice, float* d_gu, half_t* d_act, float* y_slice, int m_e) {
+        const int D = c_.hidden;
+        // #6580: Chunk m_e by sc_moe_gu_cap_ so d_gu [sc_moe_gu_cap_, 2*inter] NEVER overflows when m_e > B!
+        for (int off = 0; off < m_e; off += sc_moe_gu_cap_) {
+            const int cur_m = std::min(sc_moe_gu_cap_, m_e - off);
+            const half_t* x_sub = x_slice + static_cast<size_t>(off) * D;
+            float* y_sub = y_slice + static_cast<size_t>(off) * D;
+            if (gu_code == CODE_SF4) {
+                const uint8_t* p = body_dev + 16;
+                launch_sf4_linear(p, p + static_cast<size_t>(2 * c_.inter) * (D >> 1), sf4_w13, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_, false);
+            } else if (gu_code == CODE_MX8) {
+                launch_mx8_linear(body_dev, body_dev + static_cast<size_t>(2 * c_.inter) * D, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
+            } else if (gu_code == CODE_GGUF_RAW) {
+                launch_gguf_linear(body_dev, 0, 1, x_sub, d_gu, cur_m, 2 * c_.inter, D, c_.inter, stream_);
+            } else {
+                launch_sk_linear(body_dev + static_cast<size_t>(c_.inter) * 2, gu_code, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
+            }
+            k_situ_interleaved<<<(cur_m * c_.inter + 255) / 256, 256, 0, stream_>>>(
+                d_gu, d_act, cur_m, c_.inter, c_.situ_beta, c_.situ_lb);
+            if (dn_code == CODE_SF4) {
+                const uint8_t* p = body_dev + dn_offset;
+                launch_sf4_linear(p, p + static_cast<size_t>(D) * (c_.inter >> 1), sf4_w2, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_, false);
+            } else if (dn_code == CODE_MX8) {
+                launch_mx8_linear(body_dev + dn_offset, body_dev + dn_offset + static_cast<size_t>(D) * c_.inter, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_);
+            } else if (dn_code == CODE_GGUF_RAW) {
+                launch_gguf_linear(body_dev, dn_offset, 0, d_act, y_sub, cur_m, D, c_.inter, c_.inter, stream_);
+            } else {
+                launch_sk_paired2_linear(body_dev + dn_offset, dn_code,
+                                         reinterpret_cast<const half_t*>(body_dev), d_act, y_sub, cur_m, D, c_.inter, stream_);
             }
         }
     }
@@ -7679,6 +8899,10 @@ private:
 
     bool ensure_batch_scratch_impl(int B, std::string& err) {
         if (B <= scratch_B_) return true;
+        // #8878/#7332: Captured graphs (target + DFlash 2 g_draft) embed raw scratch addresses (incl. sc_x_bf16_).
+        // Sync and destroy every captured graph BEFORE freeing any scratch buffer!
+        (void)hipStreamSynchronize(stream_);
+        invalidate_graph();
         if (r9700_v2()) {
             B = std::max(B, std::min(max_ctx_, 512));
         }
@@ -7720,7 +8944,8 @@ private:
             !re(sc_sinks_, static_cast<size_t>(B) * c_.n_head * 4) || !re(sc_gate_a_, static_cast<size_t>(B) * q_dim * 4) ||
             !re(sc_k_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) || !re(sc_v_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) ||
             !re(sc_attn_out_, static_cast<size_t>(B) * q_dim * 4) ||
-            !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 4 * 130 * 4) ||
+            !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 4 * 132 * 4) ||
+            (gqa_shared_ && !re(sc_gqa_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * (gqa::kSplits + 1) * gqa::kPartStride * 4)) ||
             !re(sc_o_proj_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_a_sconv_, static_cast<size_t>(B) * D * 4) || !re(sc_mlp_in_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_mlp_f16_, static_cast<size_t>(moe_gu_cap) * D * sizeof(half_t)) ||
@@ -7739,6 +8964,8 @@ private:
             !re(sc_slotk_bidx_, static_cast<size_t>(B) * c_.top_k * 4) ||
             !re(sc_bucket_x_f16_, static_cast<size_t>(b_bx16) * c_.top_k * D * sizeof(half_t)) ||
             !re(sc_bucket_y_, static_cast<size_t>(B) * c_.top_k * D * 4) ||
+            (moe_y_f16_ && !re(sc_bucket_y32_, static_cast<size_t>(B) * c_.top_k * D * 4)) ||
+            (moe_y_f16_ && !re(sc_small_exps_, 128 * sizeof(GpuExpertDesc))) ||
             !re(sc_moe_out_, static_cast<size_t>(B) * D * 4) || !re(sc_m_sconv_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_exp_tok_idx_, static_cast<size_t>(moe_gu_cap) * 4) || !re(sc_exp_tok_w_, static_cast<size_t>(moe_gu_cap) * 4) ||
             !re(sc_h_norm_, static_cast<size_t>(B) * D * 4) ||
@@ -7820,13 +9047,14 @@ private:
         return true;
     }
 
-    bool load_vision_gpu(const std::string& path, std::string& err) {
+    bool load_vision_gpu(const std::string& path, std::string& err, VisionArenaBump* bump = nullptr) {
         vision_.release();
         if (!vision_probe(path, vision_.info, err)) return false;
         strata::artifact::StrataFileReader rd;
         if (!rd.open(path, err)) return false;
         std::vector<uint8_t> s1;
         if (!rd.read_section(1, s1, err)) return false;
+        vision_.borrowed_arena = (bump != nullptr && bump->active());
 
         for (const auto& kv : vision_.info.T) {
             const auto& vt = kv.second;
@@ -7851,13 +9079,24 @@ private:
                      (vt.shape.size() >= 2 && vt.shape[0] >= 64 && (n / static_cast<size_t>(vt.shape[0])) >= 64)) {
                 auto bf = f32_vec_to_bf16(f32);
                 GpuBuffer b;
-                if (!upload_raw(b, bf.data(), bf.size() * 2, err)) return false;
+                if (vision_.borrowed_arena) {
+                    if (!bump->upload_buf(b, bf.data(), bf.size() * 2, stream_, kv.first.c_str(), err)) return false;
+                } else if (!upload_raw(b, bf.data(), bf.size() * 2, err)) {
+                    return false;
+                }
                 vision_.w_bf16[kv.first] = b;
             } else {
                 GpuBuffer b;
-                if (!upload_raw(b, f32.data(), f32.size() * 4, err)) return false;
+                if (vision_.borrowed_arena) {
+                    if (!bump->upload_buf(b, f32.data(), f32.size() * 4, stream_, kv.first.c_str(), err)) return false;
+                } else if (!upload_raw(b, f32.data(), f32.size() * 4, err)) {
+                    return false;
+                }
                 vision_.w_f32[kv.first] = b;
             }
+        }
+        if (vision_.borrowed_arena) {
+            if (!hip_ok(hipStreamSynchronize(stream_), "vit elastic weight upload sync", err)) return false;
         }
         vision_.loaded = true;
         return true;
@@ -7910,8 +9149,8 @@ private:
         }
 
         // Pre-ensure KV pages exist for all tokens in batch across all 40 SWA & 8 Global pools
-        // Keep >= 768 MiB free headroom on R9700 so amdgpu TTM never crosses the 31.8 GiB eviction cliff!
-        const size_t kv_headroom = r9700_ ? (768ULL << 20) : 0u;
+        // #6835: Keep >= 768 MiB free headroom on ALL discrete GPUs (not just R9700) so amdgpu TTM never crosses the eviction cliff!
+        const size_t kv_headroom = !mem_info_.is_uma ? (768ULL << 20) : 0u;
         if (elastic_.active() && max_slots_ == 1) elastic_guard_poll();   // other programs' memory: shed or take back experts (one clock read between samples)
         if (elastic_test_evict_mib_ > 0 && B == 1 && elastic_.active()) {
             // test hook (STRATA_INK_ELASTIC_TEST_EVICT_MIB=N): the first decode step gives N MiB of the coldest experts away, so decode runs on a layer table with cold experts
@@ -8013,8 +9252,12 @@ private:
                 }
             }
         }
-        // 0.2.23 default: the verify batches of the drafter (rec_slot >= 0) run with exact rows; only the fast kernel set drops that
-        const ExactRowsScope exact_scope(exact_rows_, exact_verify_enabled_ && rec_slot >= 0 && !r9700_v2());
+        // 0.2.23 default: the verify batches of the drafter (rec_slot >= 0) run with exact rows; only the fast kernel set drops that.
+        // #7086: Decode steps of 2..4 distinct slots (one row each) take the same exact-row kernels, so a slot that decodes next to
+        // other slots gets the bits it gets alone (the B = 2..8 GEMVs otherwise round X and W to FP16).
+        const bool exact_dec = all_distinct_slots && rec_slot < 0 && B >= 2 && B <= 4 && !r9700_v2();
+        if (exact_dec) ++n_exact_dec_hits_;
+        const ExactRowsScope exact_scope(exact_rows_, exact_verify_enabled_ && (rec_slot >= 0 || exact_dec) && !r9700_v2());
 
         bool is_contiguous_single_slot = (!all_distinct_slots && n_groups == 1 && B >= 16);
         for (int b = 1; b < B && is_contiguous_single_slot; ++b) {
@@ -8871,6 +10114,19 @@ private:
                                 q_dim, r_dim, kv_dim, tot_n, ns, D);
                         }
                         sink_done = sink_is_f32;
+                    } else if (exact_rows_ && exact_dec && D <= 4096 && (D & 7) == 0) {
+                        const int ns = sink_is_f32 ? c_.n_head : 0;
+                        const size_t lds = static_cast<size_t>(B) * D * sizeof(float);
+                        const float* wsk = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
+                        float* osk = sink_is_f32 ? sinks : nullptr;
+                        if (B == 2) {
+                            k_bf16_gemvm_qkvrg<2><<<(tot_n + ns + 7) / 8, 256, lds, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, k_raw, v_raw, wsk, osk, q_dim, r_dim, kv_dim, tot_n, ns, B, D);
+                        } else {
+                            k_bf16_gemvm_qkvrg<4><<<(tot_n + ns + 7) / 8, 256, lds, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, k_raw, v_raw, wsk, osk, q_dim, r_dim, kv_dim, tot_n, ns, B, D);
+                        }
+                        sink_done = sink_is_f32;
                     } else {
                         launch_bf16_opt(w_cat, q_in, nullptr, cat_out, B, tot_n, D);
                         k_split_qkvrg<<<dim3(((tot_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
@@ -8898,6 +10154,19 @@ private:
                                 sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
                                 sink_is_f32 ? sinks : nullptr,
                                 q_dim, r_dim, kv_dim, qrg_n, ns, D);
+                        }
+                        sink_done = sink_is_f32;
+                    } else if (exact_rows_ && exact_dec && D <= 4096 && (D & 7) == 0) {
+                        const int ns = sink_is_f32 ? c_.n_head : 0;
+                        const size_t lds = static_cast<size_t>(B) * D * sizeof(float);
+                        const float* wsk = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
+                        float* osk = sink_is_f32 ? sinks : nullptr;
+                        if (B == 2) {
+                            k_bf16_gemvm_qkvrg<2><<<(qrg_n + ns + 7) / 8, 256, lds, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, nullptr, nullptr, wsk, osk, q_dim, r_dim, kv_dim, qrg_n, ns, B, D);
+                        } else {
+                            k_bf16_gemvm_qkvrg<4><<<(qrg_n + ns + 7) / 8, 256, lds, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, nullptr, nullptr, wsk, osk, q_dim, r_dim, kv_dim, qrg_n, ns, B, D);
                         }
                         sink_done = sink_is_f32;
                     } else {
@@ -8988,6 +10257,7 @@ private:
                                               ip < static_cast<int>(halo_->rel_proj_f16.size()) &&
                                               halo_->rel_proj_f16[ip].dev_ptr != nullptr &&
                                               mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown);
+            if (use_halo_fused_attn && halo_->cfg.gfx11_fast) ++n_gfx11_fast_hits_;
             if (!use_r9700_chunk_attn && !use_r9700_gqa4_dec && !use_halo_fused_attn) {
                 const size_t rb_need = static_cast<size_t>(B) * c_.n_head * c_.rel_extent * sizeof(float);
                 if (sc_rel_bias_.bytes < rb_need) {
@@ -9714,6 +10984,25 @@ private:
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
                         aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 }
+            } else if (gqa_shared_ && !is_swa && B == 1 && !exact_rows_) {
+                ++n_gqa_shared_hits_;
+                // STRATA_INK_GQA_SHARED: one K/V read for the 3 query heads of a group; the split count follows the position on the device (graph-safe)
+                float* gpart = reinterpret_cast<float*>(sc_gqa_part_.dev_ptr);
+                if (is_fp8) {
+                    k3_gqa_shared_part<1, 1><<<dim3(c_.n_kv, 1, gqa::kSplits), 256, 0, stream_>>>(
+                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), nullptr, pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                        nullptr, nullptr, gpart, 1, c_.n_head, c_.n_kv, c_.rel_extent, gqa::kSplits, gqa::kChunk);
+                } else {
+                    k3_gqa_shared_part<0, 1><<<dim3(c_.n_kv, 1, gqa::kSplits), 256, 0, stream_>>>(
+                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), nullptr, pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                        nullptr, nullptr, gpart, 1, c_.n_head, c_.n_kv, c_.rel_extent, gqa::kSplits, gqa::kChunk);
+                }
+                k3_gqa_shared_reduce<<<dim3(c_.n_head, 1), 32, 0, stream_>>>(gpart, gatea, aout, pos_dev, nullptr, 1, c_.n_head, gqa::kSplits, gqa::kChunk);
             } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
                 float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
@@ -9802,6 +11091,23 @@ private:
                     reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
                     reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
                     cur, bsave, D, q_dim);
+            } else if (!use_r9700_q8_wo && !use_halo_sf4_wo && !use_halo_q8_wo && exact_rows_ && exact_dec && q_dim <= 4096 && (q_dim & 7) == 0 && trunk_bf16_.count(wo_key) > 0) {
+                const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
+                float* bsave = nullptr;
+                if (ip % c_.block_size == 0) {
+                    bsave = reinterpret_cast<float*>(sc_blocks_[n_blocks].dev_ptr);
+                    blk_ptrs.push_back(bsave);
+                    ++n_blocks;
+                }
+                const size_t lds = static_cast<size_t>(B) * q_dim * sizeof(float);
+                const float* sw = reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr);
+                uint16_t* hp = reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride);
+                const int32_t* sids = reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr);
+                if (B == 2) {
+                    k_bf16_gemvm_wo_sconv<2><<<(D + 7) / 8, 256, lds, stream_>>>(bf16_ptr(wo_key), aout, sw, sids, hp, cur, bsave, B, D, q_dim);
+                } else {
+                    k_bf16_gemvm_wo_sconv<4><<<(D + 7) / 8, 256, lds, stream_>>>(bf16_ptr(wo_key), aout, sw, sids, hp, cur, bsave, B, D, q_dim);
+                }
             } else {
                 if (use_r9700_q8_wo) {
                     launch_r9700_q8_wo(ip, B, aout, oproj, /*fuse_post=*/false, nullptr, nullptr, nullptr, nullptr, nullptr, r9700_any_quant_aout);
@@ -10327,7 +11633,7 @@ private:
                 half_t*  d_act = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
                 float*   d_by  = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
 
-                k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
+                build_moe_buckets(tk_i, d_off, d_btk, d_s2b, B);
                 k_gather_rows_f16<<<(B * c_.top_k * D + 255) / 256, 256, 0, stream_>>>(
                     mlpin, d_btk, d_bx, B * c_.top_k, D);
 
@@ -10337,6 +11643,8 @@ private:
                     return false;
                 }
                 const auto& dir = adj_dir_;
+                std::array<bool, 128> small_done{};
+                if (moe_y_f16_) small_done = run_small_experts_grouped(ip, h_off, d_off, d_btk, mlpin, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr), B);
                 for (int eid = 0; eid < c_.n_experts; ++eid) {
                     const int beg = h_off[eid];
                     const int m_e = h_off[eid + 1] - beg;
@@ -10353,16 +11661,22 @@ private:
                                                halo_->slab_arena.h_dev_ptrs[dir_idx] != nullptr)
                                                   ? halo_->slab_arena.h_dev_ptrs[dir_idx]
                                                   : (expert_gpu_arena_.dev_ptr + expert_gpu_offset_[dir_idx]);
+                    if (small_done[eid]) continue;
                     run_single_expert_blaslt(
                         body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset,
                         expert_sf4_outer_[dir_idx].first, expert_sf4_outer_[dir_idx].second,
                         d_bx + static_cast<size_t>(beg) * D,
                         d_gu, d_act, d_by + static_cast<size_t>(beg) * D,
-                        m_e, sc_moe_gu_cap_, D, c_.inter);
+                        m_e, sc_moe_gu_cap_, D, c_.inter,
+                        moe_y_f16_ ? reinterpret_cast<half_t*>(d_by) + static_cast<size_t>(beg) * D : nullptr);
                 }
 
-                k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                if (moe_y_f16_) {
+                    reduce_buckets_f16_route(d_by, d_s2b, tk_i, tk_w, moeout, B);
+                } else {
+                    k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                }
             } else if (lgpu) {
                 const GpuExpertDesc* d_exps0 = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
@@ -10743,13 +12057,17 @@ private:
                         } else if (use_i8_moe_wmma_ && layer_gu_class_[ip] == 1) {
                             const int nb16 = B * (D >> 4);
                             k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
-                            if (topup_moe_on(B)) {   // same arithmetic, 8 waves across the columns
+                            if (topup_moe_on(B)) {   // same arithmetic, 8 waves across the columns (opt-in, STRATA_INK_TOPUP_MOE=1)
                                 const dim3 g13t((2 * c_.inter + 127) / 128, c_.n_experts, moe_topup_ztiles(B));
                                 k_moe_grouped_w13_situ_wmma_sf4_i8_n8<<<g13t, 256, 0, stream_>>>(
                                     d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else if (pf_moe_on(B)) {   // #7291: same bits as the _128 kernel (ink_hip_moe_pf.hip.h)
+                                ++n_pf_moe_hits_;
+                                launch_moe_pf_sf4_i8(pf_moe_, B, c_.n_experts, D, c_.inter, c_.situ_beta, c_.situ_lb, d_exps, d_off, d_btk,
+                                                     xq, xd, d_act, true, nullptr, nullptr, nullptr, stream_);
                             } else {
-                            k_moe_grouped_w13_situ_wmma_sf4_i8_128<<<g13, 256, 0, stream_>>>(
-                                d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                k_moe_grouped_w13_situ_wmma_sf4_i8_128<<<g13, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
                             }
                         } else {
                             k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
@@ -10780,9 +12098,12 @@ private:
                                 const dim3 g2t((D + 127) / 128, c_.n_experts, moe_topup_ztiles(B));
                                 k_moe_grouped_w2_wmma_sf4_i8_n8<<<g2t, 256, 0, stream_>>>(
                                     d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            } else if (pf_moe_on(B)) {
+                                launch_moe_pf_sf4_i8(pf_moe_, B, c_.n_experts, D, c_.inter, 0.f, 0.f, d_exps, d_off, nullptr,
+                                                     nullptr, nullptr, nullptr, false, aq, ad, d_by, stream_);
                             } else {
-                            k_moe_grouped_w2_wmma_sf4_i8_128<<<g2, 256, 0, stream_>>>(
-                                d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                                k_moe_grouped_w2_wmma_sf4_i8_128<<<g2, 256, 0, stream_>>>(
+                                    d_exps, d_off, aq, ad, d_by, D, c_.inter);
                             }
                         } else {
                             if (layer_dn_class_[ip] == 0) {
@@ -10838,26 +12159,57 @@ private:
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                     d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
             } else if (hybrid_.active() && B <= 16) {
-                // Fast Path B1: Strata Predictive CPU/RAM Hybrid Decode!
-                // Coherent Host Doorbell + Spin-Wait AVX-512/AVX2 CPU Worker Pool overlapped with GPU VRAM + Elastic Cache + 3x-Loop Predictive Async DMA Prefetch!
+                // Fast Path B1 (INK-09): Zero-Bubble Async CPU/RAM Hybrid Decode!
+                // 1. Copy route/activation D2H on d2h_stream_ WHILE launching ALL VRAM-resident experts immediately
+                //    on stream_ (8x-parallel k_moe_direct_w2_par + k_moe_direct_reduce, ZERO pre-launch host stall!).
+                // 2. Host syncs ONLY ev_d2h_done (not GPU MoE!) -> dispatches CPU AVX-512/AVX2 pool + ElasticCache
+                //    + double-buffered MX8 DMA in true parallel with the running GPU VRAM experts!
                 const double hp_t0 = hyb_prof_.on ? HybProf::now() : 0.0;
                 if (!hybrid_.ensure_doorbell_cap(B, D, c_.top_k)) {
                     err = "hybrid doorbell resize failed";
                     return false;
                 }
-                if (!hip_ok(hipMemcpyAsync(hybrid_.h_ids(), tk_i, static_cast<size_t>(B) * c_.top_k * 4, hipMemcpyDeviceToHost, stream_), "hyb ids D2H", err) ||
-                    !hip_ok(hipMemcpyAsync(hybrid_.h_ws(),  tk_w, static_cast<size_t>(B) * c_.top_k * 4, hipMemcpyDeviceToHost, stream_), "hyb ws D2H", err) ||
-                    !hip_ok(hipMemcpyAsync(hybrid_.h_x(),   mlpin, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToHost, stream_), "hyb x D2H", err) ||
-                    !hip_ok(hipStreamSynchronize(stream_), "hyb route sync", err)) {
+                if (!hip_ok(hipEventRecord(hybrid_.ev_route_done(), stream_), "hyb ev_route", err) ||
+                    !hip_ok(hipStreamWaitEvent(hybrid_.d2h_stream(), hybrid_.ev_route_done(), 0), "hyb wait_route", err) ||
+                    !hip_ok(hipMemcpyAsync(hybrid_.h_ids(), tk_i, static_cast<size_t>(B) * c_.top_k * 4, hipMemcpyDeviceToHost, hybrid_.d2h_stream()), "hyb ids D2H", err) ||
+                    !hip_ok(hipMemcpyAsync(hybrid_.h_ws(),  tk_w, static_cast<size_t>(B) * c_.top_k * 4, hipMemcpyDeviceToHost, hybrid_.d2h_stream()), "hyb ws D2H", err) ||
+                    !hip_ok(hipMemcpyAsync(hybrid_.h_x(),   mlpin, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToHost, hybrid_.d2h_stream()), "hyb x D2H", err) ||
+                    !hip_ok(hipEventRecord(hybrid_.ev_d2h_done(), hybrid_.d2h_stream()), "hyb ev_d2h", err)) {
+                    return false;
+                }
+
+                // Launch GPU VRAM-resident experts IMMEDIATELY on stream_ (zero wait for host scan!)
+                float* y_part = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
+                bool mlpf16_ready = fused_router_f16;
+                if (layer_vram_count_[ip] > 0) {
+                    const GpuExpertDesc* d_vram_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+                    if (!mlpf16_ready) {
+                        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                        mlpf16_ready = true;
+                    }
+                    k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                        d_vram_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                        B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                        d_vram_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                        y_part, B, c_.top_k, D, c_.inter);
+                    k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        y_part, tk_w, moeout, B, c_.top_k, D);
+                } else {
+                    (void)hipMemsetAsync(moeout, 0, static_cast<size_t>(B) * D * 4, stream_);
+                }
+
+                // Wait ONLY on tiny route/activation D2H copy (GPU VRAM MoE keeps running concurrently!)
+                if (!hip_ok(hipEventSynchronize(hybrid_.ev_d2h_done()), "hyb d2h sync", err)) {
                     return false;
                 }
                 const double hp_t1 = hyb_prof_.on ? HybProf::now() : 0.0;
                 const auto& dir = adj_dir_;
                 const bool is_core_repeat_candidate = (ip >= c_.core_start && ip < c_.core_end && visit < (c_.core_start + 2 * (c_.core_end - c_.core_start)));
 
-                std::vector<GpuExpertDesc> step_exps = h_layer_exps_[ip];
-                bool any_gpu_exp = false;
-                bool any_cache_patch = false;
+                std::array<GpuExpertDesc, 128> cache_exps{};
+                std::vector<int> used_cache_dirs;
+                bool any_cache_hit = false;
                 std::vector<HybridCpuExpertPool::CpuJob> cpu_jobs;
                 std::vector<HybridCpuExpertPool::CpuJob> mx8_stream_jobs;
                 std::vector<std::vector<uint8_t>> disk_fallback_bufs;
@@ -10868,6 +12220,7 @@ private:
                 std::memset(eid_to_mx8, -1, sizeof(eid_to_mx8));
                 const int32_t* h_ids = hybrid_.h_ids();
                 const float*   h_ws  = hybrid_.h_ws();
+                const auto& vram_tbl = h_layer_exps_[ip];
 
                 for (int b = 0; b < B; ++b) {
                     for (int k = 0; k < c_.top_k; ++k) {
@@ -10876,28 +12229,24 @@ private:
                         const int dir_idx = model_->dir_index_of[ip * c_.n_experts + eid];
                         if (dir_idx < 0) continue;
                         if (ep2_active_ && peer_expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) continue;  // handled by GPU 1!
-                        if (step_exps[eid].body != nullptr) {
-                            any_gpu_exp = true;
-                            continue;
-                        }
-                        // Probe elastic VRAM cache ring first (zero stall!)
-                        const uint8_t* cached_dev = hybrid_.probe_ready(dir_idx);
+                        if (vram_tbl[eid].body != nullptr) continue;  // already executing on stream_!
+                        // Probe elastic VRAM cache ring first (non-blocking GPU-side event wait, zero CPU stall!)
+                        const uint8_t* cached_dev = hybrid_.probe_ready(dir_idx, stream_);
                         if (cached_dev != nullptr) {
-                            step_exps[eid].body = cached_dev;
-                            step_exps[eid].dn_offset = dir[dir_idx].dn_offset;
-                            step_exps[eid].gu_code = dir[dir_idx].gu_code_id;
-                            step_exps[eid].dn_code = dir[dir_idx].dn_code_id;
-                            any_gpu_exp = true;
-                            any_cache_patch = true;
+                            cache_exps[eid].body = cached_dev;
+                            cache_exps[eid].dn_offset = dir[dir_idx].dn_offset;
+                            cache_exps[eid].gu_code = dir[dir_idx].gu_code_id;
+                            cache_exps[eid].dn_code = dir[dir_idx].dn_code_id;
+                            any_cache_hit = true;
+                            used_cache_dirs.push_back(dir_idx);
                             continue;
                         }
                         // MX8 RAM experts stream to GPU via double-buffered PCIe DMA (15x faster than scalar CPU MX8!)
                         if (dir[dir_idx].gu_code_id == CODE_MX8 || dir[dir_idx].dn_code_id == CODE_MX8) {
                             int mi = eid_to_mx8[eid];
                             if (mi < 0) {
-                                const uint8_t* host_body = nullptr;
-                                if (!expert_ram_bodies_[dir_idx].empty()) {
-                                    host_body = expert_ram_bodies_[dir_idx].data();
+                                const uint8_t* host_body = host_body_of(dir_idx);
+                                if (host_body != nullptr) {
                                     hybrid_.prefetch_async(dir_idx, host_body, dir[dir_idx].body_bytes, false);
                                 } else if (cold_store_.is_open()) {
                                     int cslot = -1;
@@ -10929,9 +12278,8 @@ private:
                         // S_K / SF4 RAM expert -> dispatch to CPU AVX-512/AVX2 pool + trigger predictive async DMA prefetch!
                         int ji = eid_to_job[eid];
                         if (ji < 0) {
-                            const uint8_t* host_body = nullptr;
-                            if (!expert_ram_bodies_[dir_idx].empty()) {
-                                host_body = expert_ram_bodies_[dir_idx].data();
+                            const uint8_t* host_body = host_body_of(dir_idx);
+                            if (host_body != nullptr) {
                                 hybrid_.prefetch_async(dir_idx, host_body, dir[dir_idx].body_bytes, is_core_repeat_candidate);
                             } else if (cold_store_.is_open()) {
                                 int cslot = -1;
@@ -10961,29 +12309,35 @@ private:
                     }
                 }
 
-                // OVERLAPPED EXECUTION: CPU computes S_K/SF4 RAM experts in DDR5 WHILE GPU computes VRAM + ElasticCache + double-buffered MX8!
+                // OVERLAPPED EXECUTION: CPU computes S_K/SF4 RAM experts in DDR5 WHILE GPU finishes VRAM + ElasticCache + MX8!
+                int hy_slot = 0;
                 if (!cpu_jobs.empty()) {
-                    hybrid_.pool().launch_async(&cpu_jobs, hybrid_.h_x(), hybrid_.h_y(), B, D, c_.inter);
+                    hy_slot = hybrid_.next_hy_slot();
+                    hybrid_.pool().launch_async(&cpu_jobs, hybrid_.h_x(), hybrid_.h_y(hy_slot), B, D, c_.inter);
                 }
                 for (int p_i = 0; p_i < 2 && p_i < static_cast<int>(mx8_stream_jobs.size()); ++p_i) {
                     (void)hybrid_.stage_prefill_async(p_i, mx8_stream_jobs[p_i].body, dir[mx8_stream_jobs[p_i].dir_idx].body_bytes, false);
                 }
-                if (any_gpu_exp) {
-                    const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
-                    if (any_cache_patch) {
-                        (void)hipMemcpyAsync(hybrid_.d_step_exps(), step_exps.data(),
-                                             step_exps.size() * sizeof(GpuExpertDesc), hipMemcpyHostToDevice, stream_);
-                        d_exps = hybrid_.d_step_exps();
+                if (any_cache_hit) {
+                    const size_t nbytes = static_cast<size_t>(c_.n_experts) * sizeof(GpuExpertDesc);
+                    hybrid_.wait_step_exps_ready();
+                    std::memcpy(hybrid_.h_step_exps(), cache_exps.data(), nbytes);
+                    (void)hipMemcpyAsync(hybrid_.d_step_exps(), hybrid_.h_step_exps(), nbytes, hipMemcpyHostToDevice, stream_);
+                    hybrid_.mark_step_exps_copied(stream_);
+                    if (!mlpf16_ready) {
+                        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                        mlpf16_ready = true;
                     }
-                    k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                     k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                        hybrid_.d_step_exps(), tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
                         B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                    k_moe_direct_w2_reduce<<<dim3((D + 7) / 8, B), 256, 0, stream_>>>(
-                        d_exps, tk_i, tk_w, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
-                        moeout, B, c_.top_k, D, c_.inter);
-                } else {
-                    (void)hipMemsetAsync(moeout, 0, static_cast<size_t>(B) * D * 4, stream_);
+                    k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                        hybrid_.d_step_exps(), tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                        y_part, B, c_.top_k, D, c_.inter);
+                    k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        y_part, tk_w, hybrid_.d_cpu_y(), B, c_.top_k, D);
+                    k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(moeout, hybrid_.d_cpu_y(), moeout, B * D);
+                    for (int cd : used_cache_dirs) hybrid_.mark_cache_used(cd, stream_);
                 }
                 for (int mi = 0; mi < static_cast<int>(mx8_stream_jobs.size()); ++mi) {
                     const auto& mj = mx8_stream_jobs[mi];
@@ -11015,7 +12369,8 @@ private:
                 if (!cpu_jobs.empty()) {
                     hybrid_.pool().wait_and_reduce();
                     // Upload ONLY the tiny 9 KB/tok output vector (NOT 4.5 MB expert weights!) and accumulate!
-                    (void)hipMemcpyAsync(hybrid_.d_cpu_y(), hybrid_.h_y(), static_cast<size_t>(B) * D * 4, hipMemcpyHostToDevice, stream_);
+                    (void)hipMemcpyAsync(hybrid_.d_cpu_y(), hybrid_.h_y(hy_slot), static_cast<size_t>(B) * D * 4, hipMemcpyHostToDevice, stream_);
+                    hybrid_.mark_hy_copied(hy_slot, stream_);
                     k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(moeout, hybrid_.d_cpu_y(), moeout, B * D);
                 }
                 const double hp_t3 = hyb_prof_.on ? HybProf::now() : 0.0;
@@ -11023,6 +12378,7 @@ private:
                     (void)hipStreamSynchronize(hybrid_.dma_stream());
                     (void)hipStreamSynchronize(stream_);
                 }
+                ++n_hyb_async_hits_;
                 if (hyb_prof_.on) {
                     const double hp_t4 = HybProf::now();
                     hyb_prof_.route_sync += hp_t1 - hp_t0;
@@ -11034,8 +12390,9 @@ private:
                     hyb_prof_.report();
                 }
             } else {
-                // Fast Path B2: Chunked Double-Buffered GPU Matrix-Core Expert Streaming for Hybrid Prefill!
-                // Overlaps PCIe H2D of RAM expert i+1 on dma_stream_ with GPU hipBLASLt/WMMA compute of expert i!
+                // Fast Path B2 (INK-09): Grouped-WMMA VRAM Experts + Double-Buffered Pinned-DMA Streaming for Hybrid Prefill!
+                // Overlaps PCIe H2D of RAM expert i+1 on dma_stream_ with grouped WMMA over ALL VRAM experts (2 launches total!)
+                // instead of falling back to 127 sequential single-expert scalar launches when even 1 expert spills to RAM!
                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
                 int32_t* d_btk = reinterpret_cast<int32_t*>(sc_bucket_tok_.dev_ptr);
                 int32_t* d_s2b = reinterpret_cast<int32_t*>(sc_slotk_bidx_.dev_ptr);
@@ -11044,7 +12401,7 @@ private:
                 half_t*  d_act = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
                 float*   d_by  = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
 
-                k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
+                build_moe_buckets(tk_i, d_off, d_btk, d_s2b, B);
                 k_gather_rows_f16<<<(B * c_.top_k * D + 255) / 256, 256, 0, stream_>>>(
                     mlpin, d_btk, d_bx, B * c_.top_k, D);
 
@@ -11055,10 +12412,13 @@ private:
                 }
 
                 const auto& dir = adj_dir_;
+                std::array<bool, 128> small_done{};
+                if (moe_y_f16_) small_done = run_small_experts_grouped(ip, h_off, d_off, d_btk, mlpin, d_act, B);
                 struct ActiveExp {
                     int eid, dir_idx, beg, m_e;
                     const uint8_t* dev_ptr;
                     const uint8_t* host_ptr;
+                    bool from_cache;
                 };
                 std::vector<ActiveExp> gpu_exps, ram_exps;
                 std::vector<std::vector<uint8_t>> disk_bufs;
@@ -11071,17 +12431,19 @@ private:
                     if (dir_idx < 0) continue;
                     if (ep2_active_ && peer_expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) continue;  // handled by GPU 1!
                     const uint8_t* dev_p = nullptr;
+                    bool from_cache = false;
                     if (expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) {
                         dev_p = expert_gpu_arena_.dev_ptr + expert_gpu_offset_[dir_idx];
                     } else if (hybrid_.active()) {
-                        dev_p = hybrid_.probe_ready(dir_idx);
+                        dev_p = hybrid_.probe_ready(dir_idx, stream_);
+                        from_cache = (dev_p != nullptr);
                     }
                     if (dev_p != nullptr) {
-                        gpu_exps.push_back({eid, dir_idx, beg, m_e, dev_p, nullptr});
+                        gpu_exps.push_back({eid, dir_idx, beg, m_e, dev_p, nullptr, from_cache});
                     } else {
                         const uint8_t* hp = nullptr;
                         if (const uint8_t* hb = host_body_of(dir_idx)) {
-                            hp = hb;   // RAM tier, or the pinned copy of an expert that left the card
+                            hp = hb;   // Pinned RAM tier, or the pinned copy of an expert that left the card
                         } else if (cold_store_.is_open()) {
                             int cslot = -1;
                             const uint8_t* cp = cold_store_.demand_wait(dir_idx, ip, cold_gen_, cslot);
@@ -11095,7 +12457,7 @@ private:
                             if (!read_expert_for_hip(dir_idx, disk_bufs.back(), tmp_dn, tmp_gu, tmp_dnc, err)) return false;
                             hp = disk_bufs.back().data();
                         }
-                        ram_exps.push_back({eid, dir_idx, beg, m_e, nullptr, hp});
+                        ram_exps.push_back({eid, dir_idx, beg, m_e, nullptr, hp, false});
                     }
                 }
 
@@ -11117,39 +12479,21 @@ private:
                     }
                     const half_t* x_slice = d_bx + static_cast<size_t>(ae.beg) * D;
                     float* y_slice = d_by + static_cast<size_t>(ae.beg) * D;
-                    if (blaslt_.ready() && ae.m_e >= 8 && d_exp_w13_f16_.dev_ptr && d_exp_w2_f16_.dev_ptr) {
+                    if (blaslt_.ready() && ae.m_e >= (moe_y_f16_ ? rocblas_min_rows_ : 8) && d_exp_w13_f16_.dev_ptr && d_exp_w2_f16_.dev_ptr) {
                         run_single_expert_blaslt(body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset,
-                                                 sf4_w13, sf4_w2, x_slice, d_gu, d_act, y_slice, ae.m_e, sc_moe_gu_cap_, D, c_.inter);
+                                                 sf4_w13, sf4_w2, x_slice, d_gu, d_act, y_slice, ae.m_e, sc_moe_gu_cap_, D, c_.inter,
+                                                 moe_y_f16_ ? reinterpret_cast<half_t*>(d_by) + static_cast<size_t>(ae.beg) * D : nullptr);
+                    } else if (moe_y_f16_) {
+                        // few rows: the native kernels beat an FP16 unpack of the whole expert; FP32 into the unused upper half of
+                        // the FP16 bucket buffer, then narrowed into the expert's FP16 bucket rows
+                        float* scratch = d_by + static_cast<size_t>(B) * c_.top_k * D / 2;
+                        run_single_expert_native(body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset, sf4_w13, sf4_w2,
+                                                 x_slice, d_gu, d_act, scratch, ae.m_e);
+                        k_f32_to_f16<<<(ae.m_e * D + 255) / 256, 256, 0, stream_>>>(
+                            scratch, reinterpret_cast<half_t*>(d_by) + static_cast<size_t>(ae.beg) * D, ae.m_e * D);
                     } else {
-                        // #6580: Chunk m_e by sc_moe_gu_cap_ so d_gu [sc_moe_gu_cap_, 2*inter] NEVER overflows when m_e > B!
-                        for (int off = 0; off < ae.m_e; off += sc_moe_gu_cap_) {
-                            const int cur_m = std::min(sc_moe_gu_cap_, ae.m_e - off);
-                            const half_t* x_sub = x_slice + static_cast<size_t>(off) * D;
-                            float* y_sub = y_slice + static_cast<size_t>(off) * D;
-                            if (ent.gu_code_id == CODE_SF4) {
-                                const uint8_t* p = body_dev + 16;
-                                launch_sf4_linear(p, p + static_cast<size_t>(2 * c_.inter) * (D >> 1), sf4_w13, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_, false);
-                            } else if (ent.gu_code_id == CODE_MX8) {
-                                launch_mx8_linear(body_dev, body_dev + static_cast<size_t>(2 * c_.inter) * D, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
-                            } else if (ent.gu_code_id == CODE_GGUF_RAW) {
-                                launch_gguf_linear(body_dev, 0, 1, x_sub, d_gu, cur_m, 2 * c_.inter, D, c_.inter, stream_);
-                            } else {
-                                launch_sk_linear(body_dev + static_cast<size_t>(c_.inter) * 2, ent.gu_code_id, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
-                            }
-                            k_situ_interleaved<<<(cur_m * c_.inter + 255) / 256, 256, 0, stream_>>>(
-                                d_gu, d_act, cur_m, c_.inter, c_.situ_beta, c_.situ_lb);
-                            if (ent.dn_code_id == CODE_SF4) {
-                                const uint8_t* p = body_dev + ent.dn_offset;
-                                launch_sf4_linear(p, p + static_cast<size_t>(D) * (c_.inter >> 1), sf4_w2, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_, false);
-                            } else if (ent.dn_code_id == CODE_MX8) {
-                                launch_mx8_linear(body_dev + ent.dn_offset, body_dev + ent.dn_offset + static_cast<size_t>(D) * c_.inter, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_);
-                            } else if (ent.dn_code_id == CODE_GGUF_RAW) {
-                                launch_gguf_linear(body_dev, ent.dn_offset, 0, d_act, y_sub, cur_m, D, c_.inter, c_.inter, stream_);
-                            } else {
-                                launch_sk_paired2_linear(body_dev + ent.dn_offset, ent.dn_code_id,
-                                                         reinterpret_cast<const half_t*>(body_dev), d_act, y_sub, cur_m, D, c_.inter, stream_);
-                            }
-                        }
+                        run_single_expert_native(body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset, sf4_w13, sf4_w2,
+                                                 x_slice, d_gu, d_act, y_slice, ae.m_e);
                     }
                     return true;
                 };
@@ -11163,7 +12507,106 @@ private:
                 if (ep2_active_) {
                     (void)hipMemsetAsync(d_by, 0, static_cast<size_t>(B) * c_.top_k * D * sizeof(float), stream_);
                 }
+
+                // INK-09: Execute ALL VRAM-resident experts in 2 grouped WMMA/RDNA2 launches (d_layer_exps_[ip] has
+                // body == nullptr for non-VRAM experts, which every grouped kernel skips in 1 cycle!).
+                bool vram_grouped_done = false;
+                if (!moe_y_f16_ && layer_vram_count_[ip] > 0 && !gpu_exps.empty()) {
+                    const GpuExpertDesc* d_vram_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+                    const uint8_t v_gu = layer_vram_gu_class_[ip];
+                    const uint8_t v_dn = layer_vram_dn_class_[ip];
+                    const int tot_pairs_b2 = B * c_.top_k;
+                    if (mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+                        if (B >= 64) {
+                            const int m_tiles_128 = (B >= 1024) ? 8 : ((B >= 256) ? 4 : 2);
+                            const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, m_tiles_128);
+                            const dim3 g2((D + 127) / 128, c_.n_experts, m_tiles_128);
+                            int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                            float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                            int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                            float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                            if (use_i8_moe_wmma_ && v_gu == 0) {
+                                const int nb64 = B * (D >> 6);
+                                k_quant_f32_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(mlpin, xq, xd, nb64);
+                                k_moe_grouped_w13_situ_wmma_sk_i8_128<<<g13, 256, 0, stream_>>>(
+                                    d_vram_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else if (use_i8_moe_wmma_ && v_gu == 1) {
+                                const int nb16 = B * (D >> 4);
+                                k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
+                                if (pf_moe_on(B)) {
+                                    ++n_pf_moe_hits_;
+                                    launch_moe_pf_sf4_i8(pf_moe_, B, c_.n_experts, D, c_.inter, c_.situ_beta, c_.situ_lb,
+                                                         d_vram_exps, d_off, d_btk, xq, xd, d_act, true, nullptr, nullptr, nullptr, stream_);
+                                } else {
+                                    k_moe_grouped_w13_situ_wmma_sf4_i8_128<<<g13, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                }
+                            } else {
+                                k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                                if (v_gu == 0) {
+                                    k_moe_grouped_w13_situ_wmma_128_spec<0><<<g13, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                } else if (v_gu == 1) {
+                                    k_moe_grouped_w13_situ_wmma_128_spec<1><<<g13, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                } else if (v_gu == 2) {
+                                    k_moe_grouped_w13_situ_wmma_128_spec<2><<<g13, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                } else {
+                                    k_moe_grouped_w13_situ_wmma_128<<<g13, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                }
+                            }
+                            if (use_i8_moe_wmma_ && v_dn == 0) {
+                                const int nb64 = tot_pairs_b2 * (c_.inter >> 6);
+                                k_quant_f16_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(d_act, aq, ad, nb64);
+                                k_moe_grouped_w2_wmma_sk_i8_128<<<g2, 256, 0, stream_>>>(
+                                    d_vram_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            } else if (use_i8_moe_wmma_ && v_dn == 1) {
+                                const int nb16 = tot_pairs_b2 * (c_.inter >> 4);
+                                k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16);
+                                if (pf_moe_on(B)) {
+                                    launch_moe_pf_sf4_i8(pf_moe_, B, c_.n_experts, D, c_.inter, 0.f, 0.f,
+                                                         d_vram_exps, d_off, nullptr, nullptr, nullptr, nullptr, false, aq, ad, d_by, stream_);
+                                } else {
+                                    k_moe_grouped_w2_wmma_sf4_i8_128<<<g2, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, aq, ad, d_by, D, c_.inter);
+                                }
+                            } else {
+                                if (v_dn == 0) {
+                                    k_moe_grouped_w2_wmma_128_spec<0><<<g2, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_act, d_by, D, c_.inter);
+                                } else if (v_dn == 1) {
+                                    k_moe_grouped_w2_wmma_128_spec<1><<<g2, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_act, d_by, D, c_.inter);
+                                } else if (v_dn == 2) {
+                                    k_moe_grouped_w2_wmma_128_spec<2><<<g2, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_act, d_by, D, c_.inter);
+                                } else {
+                                    k_moe_grouped_w2_wmma_128<<<g2, 256, 0, stream_>>>(
+                                        d_vram_exps, d_off, d_act, d_by, D, c_.inter);
+                                }
+                            }
+                        } else {
+                            k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                            const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, 1);
+                            const dim3 g2((D + 127) / 128, c_.n_experts, 1);
+                            k_moe_grouped_w13_situ_wmma<<<g13, 256, 0, stream_>>>(
+                                d_vram_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            k_moe_grouped_w2_wmma<<<g2, 256, 0, stream_>>>(
+                                d_vram_exps, d_off, d_act, d_by, D, c_.inter);
+                        }
+                    } else {
+                        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                        launch_moe_w13_rdna2(d_vram_exps, d_off, d_btk, mlpf16, d_act, B, D, c_.inter, c_.n_experts, c_.situ_beta, c_.situ_lb, stream_);
+                        launch_moe_w2_rdna2(d_vram_exps, d_off, d_act, d_by, B, D, c_.inter, c_.n_experts, stream_);
+                    }
+                    vram_grouped_done = true;
+                    ++n_hyb_grouped_hits_;
+                }
                 for (const auto& ge : gpu_exps) {
+                    if (small_done[ge.eid]) continue;
+                    if (vram_grouped_done && !ge.from_cache) continue;
                     if (!exec_one(ge, ge.dev_ptr)) return false;
                 }
 
@@ -11190,8 +12633,12 @@ private:
                     (void)hipStreamSynchronize(stream_);
                 }
 
-                k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                if (moe_y_f16_) {
+                    reduce_buckets_f16_route(d_by, d_s2b, tk_i, tk_w, moeout, B);
+                } else {
+                    k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                }
             }
             if (ep2_active_ && !layer_all_ep2_[ip]) {
                 if (!finish_peer_moe_add(B, moeout, err)) return false;
@@ -11418,7 +12865,8 @@ private:
                                                 r9700_->screen_q4_full_vocab > 0 && logits_out == nullptr && !batch.sampled_rows);
                 const size_t lbytes = static_cast<size_t>(n_want) * V * sizeof(float);
                 if (!use_r9700_q4_head && sc_logits_.bytes < lbytes) {
-                    if (r9700_ || halo_) invalidate_graph();
+                    (void)hipStreamSynchronize(stream_);
+                    invalidate_graph();
                     free_gpu_buffer(sc_logits_);
                     hipError_t le = alloc_gpu_buffer(sc_logits_, lbytes, mem_info_.is_uma);
                     if (le != hipSuccess && r9700_) {
@@ -12412,7 +13860,27 @@ private:
                     B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, c_.rel_extent);
 
                 pm(3);
-                if (exact_rows_ && !is_fp8) {
+                if (gqa_shared_ && !is_swa && !exact_rows_ && B >= 2 && B <= gqa::kMaxRows) {
+                ++n_gqa_shared_hits_;
+                    // STRATA_INK_GQA_SHARED: up to 4 rows share a block; the window's own ancestors are the extra block (split index kSplits)
+                    float* gpart = reinterpret_cast<float*>(sc_gqa_part_.dev_ptr);
+                    const dim3 gg(c_.n_kv, (B + 3) / 4, gqa::kSplits + 1);
+                    if (is_fp8) {
+                        k3_gqa_shared_part<1, 4><<<gg, 256, 0, stream_>>>(
+                            q, rbias, sinks, nullptr, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                            tk_v, tv_v, gpart, B, c_.n_head, c_.n_kv, c_.rel_extent, gqa::kSplits, gqa::kChunk);
+                    } else {
+                        k3_gqa_shared_part<0, 4><<<gg, 256, 0, stream_>>>(
+                            q, rbias, sinks, nullptr, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            tk_v, tv_v, gpart, B, c_.n_head, c_.n_kv, c_.rel_extent, gqa::kSplits, gqa::kChunk);
+                    }
+                    k3_gqa_shared_reduce<<<dim3(c_.n_head, B), 32, 0, stream_>>>(gpart, gatea, aout, pos_dev, d_tm, B, c_.n_head, gqa::kSplits, gqa::kChunk);
+                } else if (exact_rows_ && !is_fp8) {
                     float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
                     k3_flash_tree_splitkv_part<<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
                         q, rbias, sinks, d_tm, pos_dev,
@@ -13344,23 +14812,7 @@ private:
         if (!ensure_batch_scratch(kTreeMaxM, err)) return 0;
         if (!ensure_tree_scratch(err)) return 0;
 
-        if (!sl.sconv_snap_k.dev_ptr) {
-            const int trunk_kvd = c_.n_kv * c_.head_dim;
-            const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-            const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-            if (!hip_ok(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "halo snap k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "halo snap v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "halo snap a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "halo snap m", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "halo rec k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "halo rec v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "halo rec a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "halo rec m", err)) {
-                return 0;
-            }
-        }
+        if (!ensure_slot_sconv_snap(sl)) return 0;
 
         const int old_ds_cap = sl.dspark_cap;
         if (!ensure_dspark_slot_cap(sl, anchor_pos + 8, err)) return 0;
@@ -14760,7 +16212,7 @@ private:
         int64_t need = n - static_cast<int64_t>(kv_spare_.size());
         const size_t floor_b = std::max(kv_free_floor_bytes(), headroom);
         size_t fr = 0, tot = 0;
-        if (hipMemGetInfo(&fr, &tot) == hipSuccess && fr > floor_b) {
+        if (query_hip_vram_info(gpu0_id_, mem_info_.is_uma, fr, tot) && fr > floor_b) {
             int64_t spare = static_cast<int64_t>((fr - floor_b) / gran);
             if (elastic_.active()) {
                 // the guard sees what the driver's number does not (other programs' memory on WDDM) and keeps its own low watermark
@@ -14818,7 +16270,7 @@ private:
             kv_have += static_cast<uint64_t>(p.cap_pages) * per_page;
         }
         size_t fr = 0, tot = 0;
-        (void)hipMemGetInfo(&fr, &tot);
+        (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, fr, tot);
         const uint64_t floor_b = kv_free_floor_bytes();
         const uint64_t free_above = fr > floor_b ? fr - floor_b : 0;
         const uint64_t deficit = kv_full > kv_have + free_above ? kv_full - kv_have - free_above : 0;
@@ -14931,6 +16383,9 @@ private:
                 (void)hipMemcpyAsync(h_elastic_arena_ + ao, arena + expert_gpu_offset_[key], bytes, hipMemcpyDeviceToHost, stream_);
                 expert_gpu_offset_[key] = static_cast<size_t>(-1);
                 elastic_evicted_[key] = 1;
+                if (h_layer_exps_[il][eid].body != nullptr && static_cast<size_t>(il) < layer_vram_count_.size() && layer_vram_count_[il] > 0) {
+                    --layer_vram_count_[il];
+                }
                 h_layer_exps_[il][eid].body = nullptr;   // dn_offset and the codes stay: the staged copy has the same layout
                 elastic_cold_ent_h_[il][eid] = ElasticColdEnt{d_elastic_arena_ + ao, static_cast<uint32_t>(bytes), 0u};
                 ++elastic_n_evicted_;
@@ -15003,6 +16458,9 @@ private:
                 const int eid = dir[key].expert_id;
                 expert_gpu_offset_[key] = static_cast<size_t>(rk.second);
                 elastic_evicted_[key] = 0;
+                if (h_layer_exps_[il][eid].body == nullptr && static_cast<size_t>(il) < layer_vram_count_.size()) {
+                    ++layer_vram_count_[il];
+                }
                 h_layer_exps_[il][eid].body = arena + rk.second;
                 elastic_cold_ent_h_[il][eid] = ElasticColdEnt{nullptr, 0u, 0u};
                 if (elastic_n_evicted_ > 0) --elastic_n_evicted_;
@@ -15026,7 +16484,10 @@ private:
     // back into chunks taken from the OS again. Polled once per batch (one clock read between samples).
     void elastic_guard_init() {
         if (!elastic_.active()) return;
-        strata::platform::VramGuardConfig c = strata::platform::make_hip_config(gpu0_id_ >= 0 ? gpu0_id_ : 0);
+        const int dev_id = gpu0_id_ >= 0 ? gpu0_id_ : 0;
+        strata::platform::VramGuardConfig c = strata::platform::make_hip_config(dev_id);
+        c.driver_mem = &vram_guard_hip_driver_mem;
+        c.driver_ctx = reinterpret_cast<void*>(static_cast<intptr_t>(dev_id));
         c.chunk_bytes = strata::core::vmm_granularity();
         if (vram_guard_.init(c)) {
             std::fprintf(stderr, "[ink-hip] VRAM guard on: %s (low %llu MiB, target %llu MiB, high %llu MiB)\n", vram_guard_.status(),
@@ -15094,6 +16555,29 @@ private:
     }
 
     void cleanup() {
+        if (n_pf_moe_hits_ || n_rocblas_hits_ || n_exact_dec_hits_ || n_mixed_split_hits_ ||
+            n_hyb_async_hits_ || n_hyb_grouped_hits_ || n_gfx11_fast_hits_ || n_gqa_shared_hits_ ||
+            n_vision_gpu_hits_ || n_vision_borrow_hits_ || n_shared_ckpt_hits_ || n_park_hits_) {
+            std::fprintf(stderr,
+                         "[ink-hip] dispatch-summary: pf_moe=%llu rocblas=%llu exact_dec=%llu mixed_split=%llu "
+                         "hyb_async=%llu hyb_grouped=%llu gfx11_fast=%llu gqa_shared=%llu vision_gpu=%llu "
+                         "vision_borrow=%llu shared_ckpt=%llu park=%llu\n",
+                         static_cast<unsigned long long>(n_pf_moe_hits_),
+                         static_cast<unsigned long long>(n_rocblas_hits_),
+                         static_cast<unsigned long long>(n_exact_dec_hits_),
+                         static_cast<unsigned long long>(n_mixed_split_hits_),
+                         static_cast<unsigned long long>(n_hyb_async_hits_),
+                         static_cast<unsigned long long>(n_hyb_grouped_hits_),
+                         static_cast<unsigned long long>(n_gfx11_fast_hits_),
+                         static_cast<unsigned long long>(n_gqa_shared_hits_),
+                         static_cast<unsigned long long>(n_vision_gpu_hits_),
+                         static_cast<unsigned long long>(n_vision_borrow_hits_),
+                         static_cast<unsigned long long>(n_shared_ckpt_hits_),
+                         static_cast<unsigned long long>(n_park_hits_));
+            n_pf_moe_hits_ = n_rocblas_hits_ = n_exact_dec_hits_ = n_mixed_split_hits_ = 0;
+            n_hyb_async_hits_ = n_hyb_grouped_hits_ = n_gfx11_fast_hits_ = n_gqa_shared_hits_ = 0;
+            n_vision_gpu_hits_ = n_vision_borrow_hits_ = n_shared_ckpt_hits_ = n_park_hits_ = 0;
+        }
         invalidate_graph();
         if (r9700_) {
             r9700_->release();
@@ -15141,6 +16625,8 @@ private:
         slots_.clear();
         for (auto& ck : ckpts_) ck.release();
         ckpts_.clear();
+        for (auto& ck : shared_ckpts_) ck.release();
+        shared_ckpts_.clear();
         for (auto& p : swa_pools_) p.release();
         for (auto& p : glob_pools_) p.release();
         swa_pools_.clear(); glob_pools_.clear();
@@ -15170,9 +16656,13 @@ private:
         elastic_cold_ent_d_.clear(); elastic_cold_ent_h_.clear();
         free_gpu_buffer(d_elastic_stage_); free_gpu_buffer(d_elastic_step_); free_gpu_buffer(d_elastic_plan_);
         if (h_elastic_arena_) { (void)hipHostFree(h_elastic_arena_); h_elastic_arena_ = nullptr; d_elastic_arena_ = nullptr; }
+        if (h_ram_pinned_arena_) { (void)hipHostFree(h_ram_pinned_arena_); h_ram_pinned_arena_ = nullptr; ram_pinned_bytes_ = 0; }
+        expert_ram_ptrs_.clear();
+        expert_ram_bodies_.clear();
         elastic_n_evicted_ = 0; elastic_small_ready_ = elastic_stage_ready_ = false;
         free_gpu_buffer(d_exp_stage_);
         free_gpu_buffer(d_exp_w13_f16_); free_gpu_buffer(d_exp_w2_f16_);
+        free_gpu_buffer(dense_w16_); free_gpu_buffer(dense_x16_); free_gpu_buffer(dense_y16_); free_gpu_buffer(sc_bucket_y32_); free_gpu_buffer(sc_small_exps_);
         free_gpu_buffer(d_dspark_state_); free_gpu_buffer(d_dspark_state2_); free_gpu_buffer(d_dspark_latent_);
         free_gpu_buffer(d_dspark_corr_); free_gpu_buffer(d_dspark_toks_);
         free_gpu_buffer(d_dspark_blk_v_); free_gpu_buffer(d_dspark_blk_i_);
@@ -15203,7 +16693,7 @@ private:
         free_gpu_buffer(sc_q_); free_gpu_buffer(sc_k_raw_); free_gpu_buffer(sc_v_raw_); free_gpu_buffer(sc_k_conv_);
         free_gpu_buffer(sc_v_conv_); free_gpu_buffer(sc_r_raw_); free_gpu_buffer(sc_rel_bias_);
         free_gpu_buffer(sc_sinks_); free_gpu_buffer(sc_gate_a_); free_gpu_buffer(sc_k_dyn_); free_gpu_buffer(sc_v_dyn_);
-        free_gpu_buffer(sc_attn_out_); free_gpu_buffer(sc_splitkv_part_); free_gpu_buffer(sc_o_proj_); free_gpu_buffer(sc_a_sconv_);
+        free_gpu_buffer(sc_attn_out_); free_gpu_buffer(sc_splitkv_part_); free_gpu_buffer(sc_gqa_part_); free_gpu_buffer(sc_o_proj_); free_gpu_buffer(sc_a_sconv_);
         free_gpu_buffer(sc_mlp_in_); free_gpu_buffer(sc_mlp_f16_); free_gpu_buffer(sc_r_logits_);
         free_gpu_buffer(sc_topk_ids_); free_gpu_buffer(sc_topk_w_); free_gpu_buffer(sc_moe_act_);
         free_gpu_buffer(sc_moe_gu_); free_gpu_buffer(sc_moe_ye_); free_gpu_buffer(sc_moe_out_); free_gpu_buffer(sc_m_sconv_);
@@ -15287,11 +16777,23 @@ private:
         ~ExactRowsScope() { f = old; }
     };
     int blaslt_moe_min_b_ = 999999;
+    bool gqa_shared_ = false;            // STRATA_INK_GQA_SHARED=1 (ink_hip_gqa.hip.h)
+    GpuBuffer sc_gqa_part_;
     // STRATA_INK_TOPUP_MOE / STRATA_INK_TOPUP_MAXB: 8-wave int8 grouped MoE for prefill chunks 64 <= B <= topup_maxb_
     bool topup_moe_ = false;
     int topup_maxb_ = 256;
     bool topup_moe_on(int B) const { return topup_moe_ && B >= 64 && B <= topup_maxb_; }
+    bool moe_y_f16_ = false;   // RDNA2 rocBLAS prompt route: expert GEMMs write FP16 buckets
+    GpuBuffer dense_w16_, dense_x16_, dense_y16_;   // RDNA2 rocBLAS dense route scratch
+    GpuBuffer sc_bucket_y32_, sc_small_exps_;   // grouped small experts of the RDNA2 rocBLAS route
+    static constexpr int rocblas_min_rows_ = 16;   // RDNA2 rocBLAS prompt route: experts with fewer rows stay on the native kernels
     bool use_i8_moe_wmma_ = true;
+    // #7291: v2 grouped-MoE prefill kernels for the SF4 int8 layers (BM 32 / 64, 0 = off), chunks of B >= 64 rows
+    int pf_moe_ = 64;
+    bool pf_moe_ok_shape() const {
+        return mem_info_.gen == AmdGen::Rdna4 && use_i8_moe_wmma_ && (c_.hidden % 64) == 0 && (c_.inter % 64) == 0;
+    }
+    bool pf_moe_on(int B) const { return pf_moe_ != 0 && B >= 64 && pf_moe_ok_shape(); }
     KvDtype default_kv_dtype_ = KvDtype::FP16;
     bool has_dspark_ = false;
     bool has_df2_ = false;                                   // DFlash 2 is the drafter (ink_hip_df2.hip.h)
@@ -15333,6 +16835,9 @@ private:
     std::vector<strata::artifact::StrataExpertEntry> adj_dir_;
     std::vector<uint8_t> expert_native_gguf_;
     std::vector<std::vector<uint8_t>> expert_ram_bodies_;
+    std::vector<const uint8_t*> expert_ram_ptrs_;
+    uint8_t* h_ram_pinned_arena_ = nullptr;
+    size_t ram_pinned_bytes_ = 0;
     InkColdStore cold_store_;
     uint64_t cold_gen_ = 1;
     std::vector<std::pair<float, float>> expert_sf4_outer_;
@@ -15341,6 +16846,21 @@ private:
     std::vector<bool> layer_all_gpu_;
     std::vector<uint8_t> layer_gu_class_;
     std::vector<uint8_t> layer_dn_class_;
+    std::vector<uint8_t> layer_vram_gu_class_;
+    std::vector<uint8_t> layer_vram_dn_class_;
+    std::vector<int> layer_vram_count_;
+    uint64_t n_hyb_async_hits_ = 0;
+    uint64_t n_hyb_grouped_hits_ = 0;
+    uint64_t n_pf_moe_hits_ = 0;
+    uint64_t n_rocblas_hits_ = 0;
+    uint64_t n_exact_dec_hits_ = 0;
+    uint64_t n_mixed_split_hits_ = 0;
+    uint64_t n_gfx11_fast_hits_ = 0;
+    uint64_t n_gqa_shared_hits_ = 0;
+    uint64_t n_vision_gpu_hits_ = 0;
+    uint64_t n_vision_borrow_hits_ = 0;
+    uint64_t n_shared_ckpt_hits_ = 0;
+    uint64_t n_park_hits_ = 0;
     size_t vram_experts_loaded_ = 0;
     size_t ram_experts_loaded_ = 0;
 
@@ -15384,9 +16904,10 @@ private:
     bool elastic_multi_off_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_MULTI"); return e && e[0] == '0'; }();   // test: cold layers of prompt batches take the host-copy path
     bool elastic_stage_off_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_STAGE"); return e && e[0] == '0'; }();   // test: no staging in the fast path (cold layers take the host-copy path)
 
-    // The host copy of an expert that is not on the card (RAM bodies of the hybrid tier, or the pinned copy of an expert that left); nullptr when none.
+    // The host copy of an expert that is not on the card (pinned/pageable RAM bodies of the hybrid tier, or the pinned copy of an expert that left); nullptr when none.
     const uint8_t* host_body_of(int dir_idx) const {
         if (dir_idx < 0) return nullptr;
+        if (static_cast<size_t>(dir_idx) < expert_ram_ptrs_.size() && expert_ram_ptrs_[dir_idx] != nullptr) return expert_ram_ptrs_[dir_idx];
         if (static_cast<size_t>(dir_idx) < expert_ram_bodies_.size() && !expert_ram_bodies_[dir_idx].empty()) return expert_ram_bodies_[dir_idx].data();
         if (static_cast<size_t>(dir_idx) < elastic_evicted_.size() && elastic_evicted_[dir_idx]) return h_elastic_arena_ + elastic_arena_off_[dir_idx];
         return nullptr;
@@ -15439,7 +16960,7 @@ private:
         bool alloc_dev(size_t kvb, size_t scb) noexcept {
             if (on_dev && kvb == kv_bytes && scb == sc_bytes && d_k.dev_ptr && d_v.dev_ptr) return true;
             size_t vfree = 0, vtot = 0;
-            if (hipMemGetInfo(&vfree, &vtot) != hipSuccess || vfree < kvb * 2u + scb * 2u + (1536ULL << 20)) return false;
+            if (!query_hip_vram_info(-1, false, vfree, vtot) || vfree < kvb * 2u + scb * 2u + (1536ULL << 20)) return false;
             host_free(h_k); host_free(h_v); host_free(h_ks); host_free(h_vs);
             free_gpu_buffer(d_k); free_gpu_buffer(d_v); free_gpu_buffer(d_ks); free_gpu_buffer(d_vs);
             on_dev = false;
@@ -15486,6 +17007,7 @@ private:
         }
     };
     std::vector<PromptCkpt> ckpts_;
+    std::vector<PromptCkpt> shared_ckpts_;
 
     int scratch_B_ = 0;
     int sc_moe_gu_cap_ = 0;
@@ -15543,8 +17065,8 @@ private:
 
 }  // namespace
 
-std::unique_ptr<InkBackend> make_hip_backend() {
-    return std::make_unique<HipBackend>();
+std::unique_ptr<InkBackend> make_hip_backend(const BackendOpts* opts) {
+    return std::make_unique<HipBackend>(opts);
 }
 
 }  // namespace ink2

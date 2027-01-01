@@ -223,8 +223,11 @@ struct EngramSupply::Table {
     int pool_slot = 0;
     hy4_flash::EngramHashParams p;
     hy4_flash::EngramRows reader;
-    Slot cur;
-    Slot next;
+    // An in-flight read owns its slot until join or cancellation. Adoption changes
+    // which slot is current without moving buffers or the worker's error string.
+    Slot slots[2];
+    Slot* cur = &slots[0];
+    Slot* next = &slots[1];
     double wait_us = 0;
 };
 
@@ -342,16 +345,16 @@ std::string EngramSupply::open(const Model& m, const std::string& pack_dir) {
 
 void EngramSupply::cancel_prefetch() {
     for (Table* t : tables_) {
-        if (t->next.running) {
+        if (t->next->running) {
             if (pool_) pool_->wait(t->pool_slot);
-            t->next.running = false;
+            t->next->running = false;
         }
-        t->next.armed = false;
-        t->next.joined = false;
-        t->next.p0_tag = -1;
-        t->next.n_tok_tag = 0;
-        t->next.token_hash = 0;
-        t->next.err.clear();
+        t->next->armed = false;
+        t->next->joined = false;
+        t->next->p0_tag = -1;
+        t->next->n_tok_tag = 0;
+        t->next->token_hash = 0;
+        t->next->err.clear();
     }
 }
 
@@ -375,35 +378,35 @@ std::string EngramSupply::prefetch_next(const int32_t* tokens, const int32_t* po
         for (int i = 0; i < n_tok; ++i)
             if ((int64_t) tokens[i] == t->p.pad_token) ple_zero[(size_t) i] = 1;
         if (!hy4_flash::engram_row_ids(t->p, tokens, pos, prev, ple_zero.data(), n_tok,
-                                       t->next.ids, t->next.valid, err)) {
+                                       t->next->ids, t->next->valid, err)) {
             cancel_prefetch();
             return "Engram prefetch block " + std::to_string(t->block_id) + ": " + err;
         }
-        t->next.rows.assign(t->next.ids.size() * (size_t) row_bytes_, 0);
-        t->next.err.clear();
-        t->next.joined = false;
-        t->next.running = true;
-        t->next.armed = true;
-        t->next.p0_tag = p0_tag;
-        t->next.n_tok_tag = n_tok;
-        t->next.token_hash = thash;
-        t->next.t_issue = now_us();
+        t->next->rows.assign(t->next->ids.size() * (size_t) row_bytes_, 0);
+        t->next->err.clear();
+        t->next->joined = false;
+        t->next->running = true;
+        t->next->armed = true;
+        t->next->p0_tag = p0_tag;
+        t->next->n_tok_tag = n_tok;
+        t->next->token_hash = thash;
+        t->next->t_issue = now_us();
         Table* raw = t;
-        pool_->submit(raw->pool_slot, [this, raw] {
+        pool_->submit(raw->pool_slot, [this, raw, slot = raw->next] {
             std::string e;
-            if (!raw->reader.gather(raw->next.ids.data(), raw->next.ids.size(), raw->next.rows.data(), e)) {
+            if (!raw->reader.gather(slot->ids.data(), slot->ids.size(), slot->rows.data(), e)) {
                 // X12: recover from transient PleReader failure cleanly (reopen + 1 retry)
                 std::string rerr;
                 if (reopen_table_reader(raw, rerr)) {
                     std::string e2;
-                    if (raw->reader.gather(raw->next.ids.data(), raw->next.ids.size(), raw->next.rows.data(), e2)) {
+                    if (raw->reader.gather(slot->ids.data(), slot->ids.size(), slot->rows.data(), e2)) {
                         ++recovered_errors_;
                         return;
                     }
                     e = e2;
                     reopen_table_reader(raw, rerr);   // leave healthy for subsequent requests
                 }
-                raw->next.err = e;
+                slot->err = e;
             }
         });
     }
@@ -417,8 +420,8 @@ std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const
         const uint64_t thash = hash_engram_tokens(tokens, n_tok, p0_tag);
         bool all_match = true;
         for (const Table* t : tables_) {
-            if (!t->next.armed || t->next.p0_tag != p0_tag || t->next.n_tok_tag != n_tok ||
-                t->next.token_hash != thash) {
+            if (!t->next->armed || t->next->p0_tag != p0_tag || t->next->n_tok_tag != n_tok ||
+                t->next->token_hash != thash) {
                 all_match = false;
                 break;
             }
@@ -426,18 +429,18 @@ std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const
         if (all_match) {
             // Ensure current slot isn't running (it must already be joined before prefetch_next ran)
             for (Table* t : tables_) {
-                if (t->cur.running) {
+                if (t->cur->running) {
                     pool_->wait(t->pool_slot);
-                    t->cur.running = false;
-                    t->cur.joined = true;
+                    t->cur->running = false;
+                    t->cur->joined = true;
                 }
                 std::swap(t->cur, t->next);
-                t->next.armed = false;
-                t->next.running = false;
-                t->next.joined = false;
-                t->next.p0_tag = -1;
-                t->next.n_tok_tag = 0;
-                t->next.token_hash = 0;
+                t->next->armed = false;
+                t->next->running = false;
+                t->next->joined = false;
+                t->next->p0_tag = -1;
+                t->next->n_tok_tag = 0;
+                t->next->token_hash = 0;
             }
             n_tok_ = n_tok;
             ++next_prefetch_hits_;
@@ -477,22 +480,22 @@ std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const
         // bit-exact (engram.hpp lists four ways to get it wrong), and keeping it here means the worker does
         // nothing but read.
         if (!hy4_flash::engram_row_ids(t->p, tokens, pos, prev, ple_zero.empty() ? nullptr : ple_zero.data(), n_tok,
-                                       t->cur.ids, t->cur.valid, err))
+                                       t->cur->ids, t->cur->valid, err))
             return "Engram block " + std::to_string(t->block_id) + ": " + err;
-        t->cur.rows.assign(t->cur.ids.size() * (size_t) row_bytes_, 0);
-        t->cur.err.clear();
-        t->cur.joined = false;
-        t->cur.running = true;
-        t->cur.armed = true;
-        t->cur.p0_tag = p0_tag;
-        t->cur.n_tok_tag = n_tok;
-        t->cur.t_issue = now_us();
+        t->cur->rows.assign(t->cur->ids.size() * (size_t) row_bytes_, 0);
+        t->cur->err.clear();
+        t->cur->joined = false;
+        t->cur->running = true;
+        t->cur->armed = true;
+        t->cur->p0_tag = p0_tag;
+        t->cur->n_tok_tag = n_tok;
+        t->cur->t_issue = now_us();
         Table* raw = t;
         const bool fire_fault = inject_fault_now && (raw->pool_slot == 0);
-        pool_->submit(raw->pool_slot, [this, raw, fire_fault] {
+        pool_->submit(raw->pool_slot, [this, raw, slot = raw->cur, fire_fault] {
             std::string e;
             bool ok = !fire_fault &&
-                      raw->reader.gather(raw->cur.ids.data(), raw->cur.ids.size(), raw->cur.rows.data(), e);
+                      raw->reader.gather(slot->ids.data(), slot->ids.size(), slot->rows.data(), e);
             if (!ok) {
                 if (fire_fault) e = "injected transient Engram read fault (STRATA_HY4_ENGRAM_FAULT_ONCE)";
                 // X12: PleReader permanently latches its error state and parks its worker on any read error.
@@ -503,14 +506,14 @@ std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const
                 std::string rerr;
                 if (reopen_table_reader(raw, rerr)) {
                     std::string e2;
-                    if (raw->reader.gather(raw->cur.ids.data(), raw->cur.ids.size(), raw->cur.rows.data(), e2)) {
+                    if (raw->reader.gather(slot->ids.data(), slot->ids.size(), slot->rows.data(), e2)) {
                         ++recovered_errors_;
                         return;
                     }
                     e = e2;
                     reopen_table_reader(raw, rerr);   // leave fresh open reader for the next request
                 }
-                raw->cur.err = e;
+                slot->err = e;
             }
         });
     }
@@ -522,22 +525,22 @@ std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const
 const uint8_t* EngramSupply::join(int block_id, std::string& err) {
     Table* t = find(block_id);
     if (t == nullptr) { err = "block " + std::to_string(block_id) + " has no Engram table"; return nullptr; }
-    if (t->cur.running) {
+    if (t->cur->running) {
         const double t0 = now_us();
         pool_->wait(t->pool_slot);
-        t->cur.running = false;
-        t->cur.joined = true;
+        t->cur->running = false;
+        t->cur->joined = true;
         t->wait_us = now_us() - t0;
         tm_.join_us += t->wait_us;
         ++tm_.joins;
     }
-    if (!t->cur.joined) { err = "the Engram rows of block " + std::to_string(block_id) + " were never issued"; return nullptr; }
-    if (!t->cur.err.empty()) {
-        err = t->cur.err;
-        t->cur.err.clear();
+    if (!t->cur->joined) { err = "the Engram rows of block " + std::to_string(block_id) + " were never issued"; return nullptr; }
+    if (!t->cur->err.empty()) {
+        err = t->cur->err;
+        t->cur->err.clear();
         return nullptr;
     }
-    return t->cur.rows.data();
+    return t->cur->rows.data();
 }
 
 const float* EngramSupply::valid(int block_id) const {
@@ -545,7 +548,7 @@ const float* EngramSupply::valid(int block_id) const {
     // Deliberately only after the join: a caller that reads the rows before `join` would get zeros, and a caller
     // that reads the mask before `join` would get the previous window's.  Both are silent wrong answers, so the
     // mask is gated on the same handshake as the rows (engram.h's wait-point contract).
-    return t != nullptr && t->cur.joined ? t->cur.valid.data() : nullptr;
+    return t != nullptr && t->cur->joined ? t->cur->valid.data() : nullptr;
 }
 
 EngramSupply::IoStats EngramSupply::io_stats() const {
@@ -584,11 +587,11 @@ double EngramSupply::wait_us(int block_id) const {
 // window at all.  Charging here as well would count the same microseconds twice.
 void EngramSupply::join_all() {
     for (Table* t : tables_)
-        if (t->cur.running) {
+        if (t->cur->running) {
             const double t0 = now_us();
             if (pool_) pool_->wait(t->pool_slot);
-            t->cur.running = false;
-            t->cur.joined = true;
+            t->cur->running = false;
+            t->cur->joined = true;
             t->wait_us = now_us() - t0;
         }
 }

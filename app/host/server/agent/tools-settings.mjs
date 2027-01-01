@@ -19,14 +19,55 @@ import { MAX_BLOCKED, blockedForms, checkFolder } from './blocked-folders.mjs';
 import { blockedFolderIn, closes, idOf, insideFolder } from './closed-places.mjs';
 
 export const SEARCH_PROVIDERS = ['builtin', 'exa', 'perplexity', 'deepseek'];
+export const AGENT_SHELLS = ['auto', 'git-bash', 'cmd'];
 const KINDS = ['instructions', 'command', 'server'];
 const NAME = /^[A-Za-z][A-Za-z0-9 _-]{0,39}$/;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const HEADER_NAME = /^[A-Za-z0-9-]+$/;
 const MAX_CUSTOM = 40;
+const MAX_KV = 50;
 
 export const COMMANDS_SERVER = 'strata-commands';
 
 const slug = value => String(value).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'tool';
 const clean = (value, max) => String(value ?? '').replace(/\0/g, '').slice(0, max);
+
+function cleanKvMap(raw, pattern) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (Object.keys(out).length >= MAX_KV) break;
+    const key = String(k ?? '').trim();
+    if (!pattern.test(key) || key.length > 128) continue;
+    const val = String(v ?? '').replace(/[\0\r\n]/g, '').slice(0, 4000);
+    out[key] = val;
+  }
+  return out;
+}
+
+function validateKvInput(input, before, { pattern, kindLabel, nameError }) {
+  if (input === undefined) return { ...(before ?? {}) };
+  const out = {};
+  const rows = Array.isArray(input)
+    ? input.map(r => ({ name: String(r?.name ?? '').trim(), value: r?.value === undefined ? '' : String(r.value), keep: r?.keep === true }))
+    : (input && typeof input === 'object'
+        ? Object.entries(input).map(([name, value]) => ({ name: String(name ?? '').trim(), value: String(value ?? ''), keep: false }))
+        : null);
+  if (!rows) throw new Error(`Invalid ${kindLabel}.`);
+  const nonEmpty = rows.filter(r => r.name || r.value);
+  if (nonEmpty.length > MAX_KV) throw new Error(`Use up to ${MAX_KV} ${kindLabel}.`);
+  for (const row of nonEmpty) {
+    if (!row.name || row.name.length > 128 || !pattern.test(row.name)) throw new Error(nameError);
+    if (/[\0\r\n]/.test(row.value)) throw new Error(`Put each ${kindLabel.slice(0, -1)} value on one line.`);
+    if (row.value.length > 4000) throw new Error(`Each ${kindLabel.slice(0, -1)} value can be at most 4,000 characters.`);
+    if (row.keep && row.value === '' && before && Object.prototype.hasOwnProperty.call(before, row.name)) {
+      out[row.name] = before[row.name];
+    } else {
+      out[row.name] = row.value;
+    }
+  }
+  return out;
+}
 
 function normalize(raw, platform = process.platform) {
   const r = raw && typeof raw === 'object' ? raw : {};
@@ -41,12 +82,20 @@ function normalize(raw, platform = process.platform) {
     paidHelpers: r.paidHelpers === true,
     // #5968: Run as administrator (Windows only). Off unless the person turned it on; Windows asks for every call anyway.
     runAsAdmin: r.runAsAdmin === true,
+    // #12270: Windows agent shell preference (auto = Direct-Exec/cmd.exe fast-path + PowerShell fallback, git-bash, or cmd).
+    agentShell: AGENT_SHELLS.includes(r.agentShell) ? r.agentShell : 'auto',
     // #5737: folders the assistant may not touch, in any mode (blocked-folders.mjs; the approval gate refuses calls that name them)
     blockedFolders: [...new Set((Array.isArray(r.blockedFolders) ? r.blockedFolders : []).map(f => checkFolder(f, platform).folder).filter(Boolean))].slice(0, MAX_BLOCKED),
+    // #7541 (G-21): folders where the assistant may write/edit files without asking in Ask first mode (shell commands still ask; blocked folders always win).
+    trustedFolders: [...new Set((Array.isArray(r.trustedFolders) ? r.trustedFolders : []).map(f => checkFolder(f, platform).folder).filter(Boolean))].slice(0, MAX_BLOCKED),
+    // #7935, #8924, #11206 (G-19): opt-in per-chat MCP tool toggles + token cost panel under Performance sidebar (OFF by default).
+    perChatMcpToggles: r.perChatMcpToggles === true,
     custom: (Array.isArray(r.custom) ? r.custom : []).filter(t => t && NAME.test(t.name ?? '') && KINDS.includes(t.kind)).slice(0, MAX_CUSTOM).map(t => ({
       id: String(t.id), name: String(t.name), about: clean(t.about, 300), kind: t.kind, enabled: t.enabled !== false,
       instructions: clean(t.instructions, 20000), command: clean(t.command, 2000), address: clean(t.address, 2000),
       args: (Array.isArray(t.args) ? t.args : []).slice(0, 50).map(a => clean(a, 1000)),
+      env: t.kind === 'server' ? cleanKvMap(t.env, ENV_NAME) : {},
+      headers: t.kind === 'server' ? cleanKvMap(t.headers, HEADER_NAME) : {},
       // a command tool's folder, shell and time allowed (custom-command-run.mjs); '' / 'auto' / 120 when not set
       cwd: clean(t.cwd, 1000).trim(), shell: SHELLS.includes(t.shell) ? t.shell : 'auto', timeoutSec: clampTimeoutSec(t.timeoutSec),
     })),
@@ -60,7 +109,7 @@ function validateCustom(body, existing) {
   if (!about) throw new Error('Say what the tool does, in a sentence. The assistant reads this to decide when to use it.');
   const kind = body?.kind;
   if (!KINDS.includes(kind)) throw new Error('Choose how the tool works.');
-  const out = { name, about, kind, instructions: '', command: '', address: '', args: [], cwd: '', shell: 'auto', timeoutSec: clampTimeoutSec(undefined) };
+  const out = { name, about, kind, instructions: '', command: '', address: '', args: [], env: {}, headers: {}, cwd: '', shell: 'auto', timeoutSec: clampTimeoutSec(undefined) };
   if (kind === 'instructions') {
     out.instructions = clean(body.instructions, 20000).trim();
     if (!out.instructions) throw new Error('Write the instructions the assistant should follow when it uses this tool.');
@@ -86,6 +135,16 @@ function validateCustom(body, existing) {
     }
     out.args = (Array.isArray(body.args) ? body.args : []).slice(0, 50).map(a => clean(a, 1000)).filter(Boolean);
     const before = existing.find(t => t.id === body.id && t.kind === 'server');
+    out.env = validateKvInput(body.env, before?.env, {
+      pattern: ENV_NAME,
+      kindLabel: 'environment variables',
+      nameError: 'Environment variable names must start with a letter or underscore and contain only letters, numbers and underscores.',
+    });
+    out.headers = validateKvInput(body.headers, before?.headers, {
+      pattern: HEADER_NAME,
+      kindLabel: 'HTTP headers',
+      nameError: 'HTTP header names can contain only letters, numbers and hyphens.',
+    });
     if (body.timeoutSec !== undefined && !(Number(body.timeoutSec) >= 1 && Number(body.timeoutSec) <= 3600)) throw new Error('Give the time allowed in seconds, from 1 to 3600.');
     out.timeoutSec = body.timeoutSec !== undefined ? clampTimeoutSec(body.timeoutSec) : before?.timeoutSec ?? clampTimeoutSec(undefined);
   }
@@ -101,7 +160,7 @@ const idFor = (name, existing) => {
 };
 
 /** The tool servers that are on, by the name the Harness knows them under. */
-function namedServers(custom) {
+export function namedServers(custom) {
   const servers = new Map();
   for (const t of custom.filter(t => t.enabled && t.kind === 'server')) {
     const base = `custom-${t.id.replace(/_/g, "-")}`;
@@ -131,7 +190,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       if (t.kind === 'instructions') instructions[key] = { description: t.about, text: t.instructions };
       else if (t.kind === 'command') commands[key] = { description: t.about, command: t.command, cwd: t.cwd, shell: t.shell, timeoutSec: t.timeoutSec };
     }
-    saveOrKeep(filePath, () => JSON.stringify({ instructions, commands, off: s.off, webWithoutAsking: s.webWithoutAsking, paidHelpers: s.paidHelpers, blocked: blockedForms(s.blockedFolders, { platform }) }, null, 1));
+    saveOrKeep(filePath, () => JSON.stringify({ instructions, commands, off: s.off, webWithoutAsking: s.webWithoutAsking, paidHelpers: s.paidHelpers, blocked: blockedForms(s.blockedFolders, { platform }), trusted: blockedForms(s.trustedFolders, { platform }) }, null, 1));
   }
 
   const save = s => { write(s); writeToolFile(s); };
@@ -146,13 +205,18 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       webWithoutAsking: s.webWithoutAsking,
       paidHelpers: s.paidHelpers,
       runAsAdmin: { enabled: s.runAsAdmin, available: platform === 'win32' },
+      agentShell: { value: s.agentShell, available: platform === 'win32' },
       blockedFolders: s.blockedFolders,
+      trustedFolders: s.trustedFolders,
+      perChatMcpToggles: s.perChatMcpToggles,
       // `found` means the browser tool can run: a browser on this computer AND the tool server in the agent component.
       browser: { enabled: s.browser.enabled, found: !!(probe.found && probe.cli), name: probe.name ?? null, ...(probe.found && !probe.cli ? { missing: 'component' } : {}) },
       custom: s.custom.map(t => ({
         id: t.id, name: t.name, about: t.about, kind: t.kind, enabled: t.enabled,
         summary: t.kind === 'instructions' ? t.instructions.slice(0, 80) : t.kind === 'command' ? t.command : t.address,
         instructions: t.instructions, command: t.command, address: t.address, args: t.args,
+        // Never send secret env/header values back to the browser — send only the saved names (#8933 / F-14).
+        ...(t.kind === 'server' ? { envNames: Object.keys(t.env ?? {}), headerNames: Object.keys(t.headers ?? {}) } : {}),
         ...(t.kind === 'command' || t.kind === 'server' ? { timeoutSec: t.timeoutSec } : {}),
         ...(t.kind === 'command' ? { cwd: t.cwd, shell: t.shell } : {}),
         ...(faults.has(t.id) ? { fault: faults.get(t.id) } : {}),
@@ -176,7 +240,9 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       const s = state();
       const custom = s.custom.filter(t => t.enabled);
       const servers = Object.fromEntries([...namedServers(s.custom)].map(([name, t]) => [name, {
-        ...(/^https?:\/\//i.test(t.address) ? { url: t.address } : { command: t.address, args: t.args }),
+        ...(/^https?:\/\//i.test(t.address)
+          ? { url: t.address, ...(t.headers && Object.keys(t.headers).length ? { headers: { ...t.headers } } : {}) }
+          : { command: t.address, args: t.args, ...(t.env && Object.keys(t.env).length ? { env: { ...t.env } } : {}) }),
         timeoutSec: t.timeoutSec,
       }]));
       return {
@@ -185,8 +251,11 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
         webWithoutAsking: s.webWithoutAsking,
         paidHelpers: s.paidHelpers,
         runAsAdminEnabled: s.runAsAdmin && platform === 'win32',
+        agentShell: platform === 'win32' ? s.agentShell : 'auto',
         // The files with saved keys are closed for every tool in every mode, beside the folders the person blocked.
         blockedFolders: [...blockedForms(s.blockedFolders, { platform }), ...keyFiles()],
+        trustedFolders: blockedForms(s.trustedFolders, { platform }),
+        perChatMcpToggles: s.perChatMcpToggles,
         browserEnabled: s.browser.enabled && !!(browser().found && browser().cli),
         browserPath: browser().path ?? null,
         browserCli: browser().cli ?? null,
@@ -218,7 +287,13 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       }
       if (typeof change?.webWithoutAsking === 'boolean') s.webWithoutAsking = change.webWithoutAsking;
       if (typeof change?.paidHelpers === 'boolean') s.paidHelpers = change.paidHelpers;
+      if (typeof change?.perChatMcpToggles === 'boolean') s.perChatMcpToggles = change.perChatMcpToggles;
       if (change?.runAsAdmin && typeof change.runAsAdmin.enabled === 'boolean') s.runAsAdmin = change.runAsAdmin.enabled;
+      if (change?.agentShell !== undefined) {
+        const shell = typeof change.agentShell === 'string' ? change.agentShell : change.agentShell?.value;
+        if (!AGENT_SHELLS.includes(shell)) throw new Error('Choose Automatic, Git Bash or Command Prompt.');
+        s.agentShell = shell;
+      }
       if (change?.blockedFolders?.add !== undefined) {
         const { folder, error } = checkFolder(change.blockedFolders.add, platform);
         if (error) throw new Error(error);
@@ -228,6 +303,15 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
         }
       }
       if (typeof change?.blockedFolders?.remove === 'string') s.blockedFolders = s.blockedFolders.filter(f => f !== change.blockedFolders.remove);
+      if (change?.trustedFolders?.add !== undefined) {
+        const { folder, error } = checkFolder(change.trustedFolders.add, platform);
+        if (error) throw new Error(error);
+        if (!s.trustedFolders.some(f => f.toLowerCase() === folder.toLowerCase())) {
+          if (s.trustedFolders.length >= MAX_BLOCKED) throw new Error(`You can trust up to ${MAX_BLOCKED} folders.`);
+          s.trustedFolders = [...s.trustedFolders, folder];
+        }
+      }
+      if (typeof change?.trustedFolders?.remove === 'string') s.trustedFolders = s.trustedFolders.filter(f => f !== change.trustedFolders.remove);
       if (change?.browser && typeof change.browser.enabled === 'boolean') s.browser = { enabled: change.browser.enabled };
       if (change?.custom) {
         for (const [id, on] of Object.entries(change.custom)) {

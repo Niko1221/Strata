@@ -262,7 +262,8 @@ class TestStart(unittest.TestCase):
 
     def test_other_shapes_have_no_extra_programs(self):
         self.assertEqual(shape_engine.extra_programs("q4_lite"), ("strata-q4-lite",))
-        for shape in ("hy4", "inkling2", "ling32", "q4_mid", None):
+        self.assertEqual(shape_engine.extra_programs("hy4"), ("strata-hy4-gguf",))
+        for shape in ("inkling2", "ling32", "q4_mid", None):
             self.assertEqual(shape_engine.extra_programs(shape), ())
         self.assertEqual(shape_engine.exe_name("q4_lite"), TS.EXE)                           # the manifest's program stays `strata`
 

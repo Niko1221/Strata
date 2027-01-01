@@ -269,11 +269,12 @@ def _check_member_within(destination: Path, member_name: str) -> Path:
     return target
 
 
-def safe_extract(archive: Path, destination: Path, *, fmt: str | None = None) -> list[str]:
+def safe_extract(archive: Path, destination: Path, *, fmt: str | None = None, on_progress=None) -> list[str]:
     """Unpack an archive into `destination`, or refuse without writing.
 
     Validated before any member is written: every member's name and resolved destination is checked
     first, so a refusal leaves the destination untouched rather than half-populated.
+    Optional `on_progress(done_bytes, total_bytes, member_name)` reports per-file extraction progress (#12397).
     """
     archive = Path(archive)
     destination = Path(destination)
@@ -296,7 +297,10 @@ def safe_extract(archive: Path, destination: Path, *, fmt: str | None = None) ->
     written: list[str] = []
     if fmt in ("tar.gz", "tar.xz", "tar.bz2", "tar"):
         with tarfile.open(archive, _tar_mode(fmt)) as tar:
-            for member in tar.getmembers():
+            all_members = tar.getmembers()
+            total_bytes = sum(max(0, int(m.size)) for m in all_members if m.isfile())
+            done_bytes = 0
+            for member in all_members:
                 target = _check_member_within(destination, member.name)
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
@@ -313,9 +317,15 @@ def safe_extract(archive: Path, destination: Path, *, fmt: str | None = None) ->
                 if mode:
                     target.chmod(mode | (stat.S_IXUSR if mode & 0o100 else 0))
                 written.append(member.name)
+                done_bytes += max(0, int(member.size))
+                if on_progress is not None:
+                    on_progress(done_bytes, total_bytes or 1, member.name)
     elif fmt == "zip":
         with zipfile.ZipFile(archive) as zf:
-            for info in zf.infolist():
+            infos = zf.infolist()
+            total_bytes = sum(max(0, int(info.file_size)) for info in infos if not info.is_dir())
+            done_bytes = 0
+            for info in infos:
                 target = _check_member_within(destination, info.filename)
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
@@ -324,6 +334,9 @@ def safe_extract(archive: Path, destination: Path, *, fmt: str | None = None) ->
                 with zf.open(info) as source, target.open("wb") as out:
                     shutil.copyfileobj(source, out)
                 written.append(info.filename)
+                done_bytes += max(0, int(info.file_size))
+                if on_progress is not None:
+                    on_progress(done_bytes, total_bytes or 1, info.filename)
     else:
         raise ComponentError(f"unsupported archive format {fmt!r}")
     return written
