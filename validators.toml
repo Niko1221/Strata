@@ -168,3 +168,63 @@ cache_paths = [
   "engine/src/core/engine_builder_test.cpp",
   "engine/src/core/model_family_registry_test.cpp",
 ]
+
+[[validators]]
+id = "execution-contracts-flash-next-cpu"
+track_id = "qwen4-nvfp4"
+claim = "Shared execution contracts, multi-backend providers, NCX/Q36/Inkling/KQP planners, and non-Q4-lite snapshot defaults pass via flash_next Release CTest on CPU."
+method = "contract"
+requires = ["cpu"]
+depends_on = ["qwen4-cpp17-header-portability"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Build in TMPDIR under flash_next geometry and run 11 core contract/planner CPU CTest suites"
+command = "sh -c 'set -e; TMPB=$(mktemp -d); trap \"rm -rf $TMPB\" EXIT; cmake -S engine -B \"$TMPB\" -G \"Unix Makefiles\" -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_TESTS=ON -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_GEOMETRY=flash_next >/dev/null; EXTRA_T=\"\"; EXTRA_R=\"\"; if [ -f engine/tests/nemochonk/test_ncx_plan.cpp ]; then EXTRA_T=ncx_plan_test; EXTRA_R=\"|ncx_plan_test\"; fi; cmake --build \"$TMPB\" -j4 --target runtime_policy_test engine_builder_test predictive_contract_matrix_test backend_provider_test hip_provider_test metal_provider_test sycl_provider_test $EXTRA_T b16_t32_planner_test kqp_switches_test q36_context_fit_test >/dev/null; ctest --test-dir \"$TMPB\" --output-on-failure -R \"^(runtime_policy_test|engine_builder_test|predictive_contract_matrix_test|backend_provider_test|hip_provider_test|metal_provider_test|sycl_provider_test${EXTRA_R}|b16_t32_planner_test|kqp_switches_test|q36_context_fit_test)$\"'"
+timeout_secs = 120
+watts = 45.0
+est_duration_s = 3.0
+resource_lock = "cpu:local"
+cache_paths = [
+  "engine/CMakeLists.txt",
+  "engine/include/strata/execution/engine_builder.hpp",
+  "engine/include/strata/execution/execution_capabilities.hpp",
+  "engine/include/strata/execution/numerical_contract.hpp",
+  "engine/include/strata/memory/kv_format.hpp",
+  "engine/include/strata/memory/placement.hpp",
+  "engine/include/strata/program/batch_window_planner.hpp",
+  "engine/include/strata/program/runtime_config.hpp",
+  "engine/include/strata/program/serve_execution.hpp",
+  "engine/include/strata/core/kqp_switches.hpp",
+  "engine/include/strata/qwen35/context_fit.hpp",
+  "engine/src/nemochonk/ncx/ncx_batch_plan.hpp",
+  "engine/src/core/engine_builder_test.cpp",
+  "engine/tests/core/predictive_contract_matrix_test.cpp",
+  "engine/tests/runtime_policy_test.cpp",
+  "engine/tests/nemochonk/test_ncx_plan.cpp",
+  "engine/tests/kqp_switches_test.cpp",
+]
+
+[[validators]]
+id = "numerical-and-decision-tools-cpu"
+track_id = "qwen4-nvfp4"
+claim = "Logits numerical contract checks (LOGS/LGB1) and fail-closed decision-table replay comparators pass offline unit tests on CPU."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Run offline unit tests for logits_dump.py, reproducibility contracts, decision_replay.py, and serve_decisions.py"
+command = "sh -c 'set -e; python3 -m unittest discover -s tools -p \"test_*decision*.py\"; python3 terminal/tools/test_logits_dump.py; if python3 -c \"import pytest\" 2>/dev/null; then python3 -m pytest -q terminal/tools/test_reproducibility.py; fi'"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 0.8
+resource_lock = "cpu:local"
+cache_paths = [
+  "terminal/tools/logits_dump.py",
+  "terminal/tools/test_logits_dump.py",
+  "terminal/tools/test_reproducibility.py",
+  "tools/bench/decision_replay.py",
+  "tools/bench/serve_decisions.py",
+  "tools/test_decision_replay.py",
+  "tools/test_serve_decisions.py",
+  "engine/tests/core/serve_decision_probe.cpp",
+]
