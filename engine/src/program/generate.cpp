@@ -17150,12 +17150,7 @@ int main(int argc, char** argv) {
         static std::mutex mu;
         static std::map<int, Lane> lanes;   // by device, kept for the process
         int dev = 0;
-#if defined(STRATA_Q4_LITE)
         if (multi_gpu && cudaGetDevice(&dev) == cudaSuccess) {
-#else
-        (void) multi_gpu;
-        if (cudaGetDevice(&dev) == cudaSuccess) {
-#endif
             const std::lock_guard<std::mutex> lock(mu);
             Lane& l = lanes[dev];
             const size_t n = host_res.size();
