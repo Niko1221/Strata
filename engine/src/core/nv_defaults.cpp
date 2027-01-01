@@ -606,7 +606,7 @@ static void apply_fill_set(NvArchClass ac, int sms) {
             {"STRATA_DRAFT_FUSE", "1"},
             {"STRATA_CHATS", "1"},
         };
-    else if (ac == NvArchClass::BwSmall && sms > 0 && sms <= 48)
+    else if (ac == NvArchClass::BwSmall && ((sms >= 36 && sms <= 48) || (explicit_on && sms > 0 && sms <= 48)))
         t = {
             {"STRATA_HC_FAST", "3"},
             {"STRATA_HC_WIDE", "2"},

@@ -119,6 +119,11 @@ export function createAppUi({ env = process.env, shutdown = () => {}, open = ope
       const shell = mode === 'window' ? bridge ?? originalBridge : null;
       return shell?.openMonitorWindow ? shell.openMonitorWindow() : { opened: false };
     },
+    async setAutoStart(enabled) {
+      const shell = mode === 'window' ? bridge ?? originalBridge : null;
+      if (!shell?.setAutoStart) return { available: false, updated: false, enabled: enabled === true };
+      return shell.setAutoStart(enabled === true);
+    },
     /** The window process hands over its updater bridge (a loopback address and a token). */
     setBridge({ url, token } = {}) {
       if (typeof url !== 'string' || !BRIDGE_URL.test(url) || typeof token !== 'string' || token.length < 16) throw new Error('That is not a bridge address.');

@@ -34,7 +34,11 @@ from array import array
 from collections import Counter
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+tools_dir = Path(__file__).resolve().parent
+if sys.platform == "darwin" and __name__ == "__main__" and tools_dir.match("*.app/Contents/Resources/control/tools"):
+    # A direct call with an external Python does not inherit the desktop host's environment.
+    sys.dont_write_bytecode = True
+sys.path.insert(0, str(tools_dir))
 import strata_tokenizer as ST  # noqa: E402
 
 SCRIPTS = {

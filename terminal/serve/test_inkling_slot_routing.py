@@ -317,6 +317,30 @@ class KeepChats(unittest.TestCase):
                 p1, p2, k2, lines = SlotRouting().wrapped_up_chat(2, extra=("--draft", draft))
                 self.assertGreaterEqual(k2, p1 - 90, f"turn 2: {k2} of {p2} reused after a wrap-up pass, drafter {draft}")
 
+    def test_solo_promotion_records_slot0_held_before_pick_slot_8524(self):
+        # #8524: when a lone Inkling request with drafting off is promoted to a batch slot because a second
+        # request arrived mid-leg, slot 0 must already hold the solo prompt+tokens so pick_slot() keeps slot 0
+        # instead of picking slot 1 and re-prefilling the entire prompt.
+        from serve.server import StrataEngine
+        eng = object.__new__(StrataEngine)
+        eng.inkling_engine = True
+        eng.batch = 2
+        eng.slot_order = [0, 1]
+        eng.slot_busy = [False, False]
+        eng.slot_held = [[], []]
+        eng.slot_prompt = [[], []]
+        eng.slot_used = [100.0, 50.0]   # slot 1 is older -> LRU would pick slot 1 if slot_held[0] were empty!
+        eng.slot_gs = 0
+        eng.slot_groups = 1
+        eng.slot_group = [0, 0]
+        eng.info = {"drafting": "off"}
+        prompt = list(range(10, 510))
+        # Before fix: slot_held[0] was [] during promotion so LRU picked slot 1
+        self.assertEqual(eng.pick_slot(prompt + [999]), 1)
+        # With #8524 fix: slot_held[0] is recorded as ids + out[:-1] before pick_slot() runs -> picks slot 0!
+        eng.slot_held[0] = list(prompt)
+        self.assertEqual(eng.pick_slot(prompt + [999]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,7 +43,7 @@
 
 namespace strata::ink::pdl {
 
-// On by default only on the RTX 5090 (cc 12.x with 160..192 SMs; measured: tokens identical, plain decode +5 %, nothing slower; PERF-STEP RESULTS.md).
+// On by default on measured cc 12.x cards: RTX 5090 (160..192 SMs) and RTX 5080 (80..88 SMs); tokens identical, plain decode +2-5%.
 // STRATA_INK_PDL=1 turns it on for any sm_90+ card, STRATA_INK_PDL=0 off everywhere.
 constexpr int kDefaultOnMajor = 12;
 
@@ -60,9 +60,9 @@ inline bool wanted() {
         return (e != nullptr && *e != '\0') ? (std::atoi(e) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env == 1;
-    int dev = 0, sms = 0;   // the measured card: the 5090 row (160..192 SMs); other cc 12.x cards (5060 Ti, ...) stay off until measured
+    int dev = 0, sms = 0;   // measured cards: RTX 5090 (160..192 SMs) and RTX 5080 (80..88 SMs); other cc 12.x cards stay off until measured
     if (device_major() != kDefaultOnMajor || cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    return sms >= 160 && sms <= 192;
+    return (sms >= 160 && sms <= 192) || (sms >= 80 && sms <= 88);
 }
 
 inline int port_mode() {

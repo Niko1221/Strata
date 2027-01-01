@@ -97,11 +97,35 @@ def _scan_balanced(s: str, open_ch: str) -> int:
     return -1
 
 
-def _read_args(raw: str, cut: bool, extra_brace: int | None = None) -> str | None:
+def _read_args(raw: str, cut: bool, extra_brace: int | None = None, bare_quotes: tuple[int, ...] = ()) -> str | None:
     """The arguments of a call that has ended, `raw` as the model wrote them (from the `{` on), as valid JSON; None when they are not.
     Remove a stray brace identified by the scanner only when the resulting object parses.
+    Escape bare unescaped quotes detected inside string values (#12779) only when the reply was not cut and the resulting object parses.
     A list left open at the end of its object can also be repaired, as in `{"items": ["a", "b"}`. The `]` can only belong before that `}`,
     except when the list ends with a list (`[[1, 2]}` is [[1, 2]] or [[1], 2]).  A reply that was `cut` off is not repaired: `{"list": ["a"}` may have been going on as `{"list": ["a"}, "op": 1}`."""
+    if bare_quotes:
+        if cut:
+            return None
+        parts: list[str] = []
+        prev = 0
+        ok = True
+        for pos in bare_quotes:
+            if pos < prev or pos >= len(raw) or raw[pos] != '"':
+                ok = False
+                break
+            parts.append(raw[prev:pos])
+            parts.append('\\"')
+            prev = pos + 1
+        if ok:
+            parts.append(raw[prev:])
+            fixed_q = "".join(parts)
+            try:
+                json.loads(fixed_q)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                LOGGER.warning("NemoChonk: escaped %d bare quote(s) inside a string argument of a tool call", len(bare_quotes))
+                return fixed_q
     if extra_brace is not None:
         if cut:
             return None
@@ -178,6 +202,10 @@ class NemochonkDialect:
         self._s_esc = False
         self._s_sent = 0
         self._s_extra_brace: int | None = None
+        self._s_expect_key = False
+        self._s_str_is_key = False
+        self._s_bare_quotes: list[int] = []
+        self._s_inner_q = False
         self._opened_by_prefill = False
 
     def open_thinking(self) -> None:
@@ -333,6 +361,10 @@ class NemochonkDialect:
     def _reset_stream(self) -> None:
         self._s_raw, self._s_open, self._s_mismatch, self._s_in_str, self._s_esc, self._s_sent = "", [], False, False, False, 0
         self._s_extra_brace = None
+        self._s_expect_key = False
+        self._s_str_is_key = False
+        self._s_bare_quotes = []
+        self._s_inner_q = False
 
     def _step_args(self, out: list, final: bool) -> bool:
         stripped = self.buf.lstrip()
@@ -399,15 +431,60 @@ class NemochonkDialect:
                     self._s_esc = False
                 elif c == "\\":
                     self._s_esc = True
+                elif c == "[" and self._s_bare_quotes and buf.startswith(_BLOCK_TAGS, k):
+                    # A broken bare-quote string must never swallow the next tool call or thinking block.
+                    end, ended = k, True
+                    break
                 elif c == '"':
-                    self._s_in_str = False
+                    if self._s_str_is_key or len(self._s_bare_quotes) >= 16:
+                        self._s_in_str = False
+                        self._s_inner_q = False
+                    else:
+                        # #12779: a bare unescaped `"` inside a string value (e.g. `limit": 350` or `limit": "20"`)
+                        # would close the string early and make a nested `}` terminate the tool call mid-code.
+                        # Peek past whitespace so `"` is never prematurely streamed or misclassified.
+                        lookahead = buf[k + 1:k + 2 + MAX_GAP_CHARS]
+                        tail = lookahead.lstrip()
+                        if not tail and not final and len(lookahead) <= MAX_GAP_CHARS:
+                            end, ended = k, False
+                            break
+                        if not tail or tail.startswith(_BLOCK_TAGS):
+                            self._s_in_str = False
+                            self._s_inner_q = False
+                        elif tail[0] not in ",}]":
+                            self._s_bare_quotes.append(len(self._s_raw) + k)
+                            self._s_mismatch = True
+                            self._s_inner_q = False if tail[0] == ":" else (not self._s_inner_q)
+                        elif self._s_inner_q:
+                            after = tail[1:].lstrip()
+                            if not after and not final and len(lookahead) <= MAX_GAP_CHARS:
+                                end, ended = k, False
+                                break
+                            if ((tail[0] == "}" and after and not after.startswith(_BLOCK_TAGS))
+                                    or (tail[0] == "," and after and not after.startswith(('"', *_BLOCK_TAGS)))):
+                                self._s_bare_quotes.append(len(self._s_raw) + k)
+                                self._s_mismatch = True
+                                self._s_inner_q = False
+                            else:
+                                self._s_in_str = False
+                                self._s_inner_q = False
+                        else:
+                            self._s_in_str = False
             elif c == '"':
                 self._s_in_str = True
+                self._s_str_is_key = self._s_expect_key
+                self._s_expect_key = False
+                self._s_inner_q = False
+            elif c == ",":
+                self._s_expect_key = bool(self._s_open and self._s_open[-1] == "{")
+            elif c == ":":
+                self._s_expect_key = False
             elif c in "{[":
                 if buf.startswith(_BLOCK_TAGS, k):                   # the next call or thinking block: this call never closed
                     end, ended = k, True
                     break
                 self._s_open.append(c)
+                self._s_expect_key = (c == "{")
             elif c in "}]":
                 if (c == "}" and self._s_open[-1] == "[" and not self._s_mismatch
                         and (buf[:k].rstrip() or self._s_raw.rstrip()).endswith("}")):
@@ -427,13 +504,14 @@ class NemochonkDialect:
                         break
                 if self._s_open.pop() + c not in ("{}", "[]"):
                     self._s_mismatch = True
+                self._s_expect_key = False
                 if not self._s_open:
                     end, ended = k + 1, True
                     break
         self._s_raw += buf[:end]
         self.buf = buf[end:]
         if ended or len(self._s_raw) > self.max_args_chars:
-            args = _read_args(self._s_raw, self._cut, self._s_extra_brace) if ended else None
+            args = _read_args(self._s_raw, self._cut, self._s_extra_brace, tuple(self._s_bare_quotes)) if ended else None
             if args is None:
                 if self.stream_args:
                     out.append(("call_abort", self._call_text + self._s_raw))

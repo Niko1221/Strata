@@ -74,6 +74,47 @@ class ChunkedBody(unittest.TestCase):
         status, body = self.chat(b"Content-Length: %d" % len(req) + CRLF, req)
         self.assertEqual(status, 200, body)
 
+    def test_a_byte_that_is_no_utf8_still_answers(self):
+        # Grok Build compacts a whole session into one body; a byte that is no UTF-8 used to fail the request with
+        # "'utf-8' codec can't decode byte ..." before the JSON was read. It must cost one character, not the request.
+        req = json.dumps({"messages": [{"role": "user", "content": "micro \u00b5"}], "max_tokens": 20},
+                         ensure_ascii=False).encode()        # the micro sign as its two UTF-8 bytes (c2 b5)
+        bad = req.replace("\u00b5".encode(), b"\xb5")         # a lone b5: the exact "invalid start byte" Grok sent
+        self.assertNotEqual(bad, req)
+        for extra, framed in ((b"Content-Length: %d" % len(bad) + CRLF, bad),
+                              (b"Transfer-Encoding: chunked" + CRLF, chunked(bad))):
+            with self.subTest(framing=extra):
+                status, body = self.chat(extra, framed)
+                self.assertEqual(status, 200, body)
+                self.assertIn("choices", body)
+
+    def test_a_zstd_request_body_is_decoded(self):
+        # Grok Build sends the compaction request body zstd-compressed (Content-Encoding: zstd); the raw bytes start
+        # with the frame magic 28 b5 2f fd, which used to fail json.loads.  A small size makes the compressed body
+        # larger than the raw one, so the magic bytes really are on the wire.
+        req = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}).encode()
+        for enc in ("gzip", "zstd", "deflate"):
+            try:
+                comp = {"gzip": lambda b: __import__("gzip").compress(b),
+                        "deflate": lambda b: __import__("zlib").compress(b),
+                        "zstd": lambda b: __import__("zstandard").ZstdCompressor().compress(b)}[enc](req)
+            except ImportError:
+                self.skipTest(f"no {enc} module")
+            with self.subTest(encoding=enc):
+                head = (b"Content-Type: application/json" + CRLF + b"Content-Encoding: " + enc.encode() + CRLF +
+                        b"Content-Length: %d" % len(comp) + CRLF)
+                status, body = self.chat(head, comp)
+                self.assertEqual(status, 200, body)
+                self.assertIn("choices", body)
+
+    def test_an_unreadable_content_encoding_is_a_415(self):
+        req = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}).encode()
+        head = (b"Content-Type: application/json" + CRLF + b"Content-Encoding: x-not-a-coding" + CRLF +
+                b"Content-Length: %d" % len(req) + CRLF)
+        status, body = self.chat(head, req)
+        self.assertEqual(status, 415, body)
+        self.assertIn("Content-Encoding", body["error"]["message"])
+
     def test_a_bad_chunk_size_is_a_400(self):
         status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, b"zz" + CRLF + b"{}" + CRLF + b"0" + CRLF + CRLF)
         self.assertEqual(status, 400, body)

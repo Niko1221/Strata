@@ -89,7 +89,8 @@ test('5: no separator under Read pictures', () => {
 
 test('6: the running-chat ring is before the name, an SVG circle, and turns with the existing keyframes', () => {
   const bar = src('src/app/Sidebar.tsx'), css = src('src/styles/liquid.css');
-  assert.ok(bar.indexOf('navsession__working') < bar.indexOf('navsession__title'));
+  const row = bar.slice(bar.indexOf('const SessionRow'));
+  assert.ok(row.indexOf('navsession__working') < row.indexOf('navsession__title'));
   assert.match(css, /\.navsession__arc \{[^}]*stroke-linecap: round;[^}]*stroke-dasharray/);
   assert.match(css, /shape-rendering: geometricPrecision/);
   assert.doesNotMatch(css, /\.navsession__working \{[^}]*position: absolute/, 'in the row\'s flow, not in the right gutter');
