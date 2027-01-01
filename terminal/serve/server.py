@@ -11036,13 +11036,13 @@ def retry_structured_chunks(first, make_second, cancel):
         if not original.retryable or cancel.is_set():
             raise
         try:
-            second = make_second()
+            second = make_second(original.usage)
         except ValueError:  # The extra format reminder may not fit the remaining context.
             raise original from None
     yield from second
 
 
-def structured_chunks(chunks, validator):
+def structured_chunks(chunks, validator, prior_usage=None):
     """Buffer structured streams so a client never receives unvalidated content.  A turn that calls a tool is not the
     final answer: from its first call on, what was held goes out as it is and the rest streams unchecked, as
     /v1/responses does."""
@@ -11077,7 +11077,11 @@ def structured_chunks(chunks, validator):
                 if chunk is not None:
                     yield chunk
             return
-        content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
+        try:
+            content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
+        except StructuredOutputError as error:
+            error.usage = result["usage"]
+            raise
         # logprobs: the entries spell what the model wrote, which this function replaces with the
         # canonical JSON.  `_structured_logprobs` gives back the form the tokens spell, or None.
         content, logprobs = _structured_logprobs(choice, content)
@@ -11090,6 +11094,16 @@ def structured_chunks(chunks, validator):
             piece["logprobs"] = logprobs
         yield {**buffered[0], "choices": [piece]}
         end = buffered[-1]
+        if prior_usage is not None:
+            usage = end["usage"]
+            # Count the original input once and the generated tokens from both attempts.
+            prompt_tokens = prior_usage["prompt_tokens"]
+            completion_tokens = prior_usage["completion_tokens"] + usage["completion_tokens"]
+            usage.update(prompt_tokens=prompt_tokens, prompt_tokens_details=prior_usage["prompt_tokens_details"],
+                         completion_tokens=completion_tokens, total_tokens=prompt_tokens + completion_tokens)
+            details = usage["completion_tokens_details"]
+            for name, count in prior_usage["completion_tokens_details"].items():
+                details[name] = details.get(name, 0) + count
         if end["choices"][0].get("logprobs"):
             # those entries went out in the piece above (or were dropped with it): the closing
             # chunk must not carry a second copy
@@ -12789,13 +12803,13 @@ def make_handler(svc: Service):
                 chunks = structured_chunks(chunks, validator)
                 if svc.structured_retry and not (tools or use_mcp or force or req.get("strata_mcp")
                                                  or req.get("tools") or req.get("functions")):
-                    def make_second():
+                    def make_second(prior_usage):
                         updated = retry_messages(messages)
                         ids2, thinking2, budget2 = svc.prepare(updated, prompt_tools, kw, max_req, force=force,
                                                                req=req, cancel=cancel)
                         regenerated = openai_chunks(svc, req, ids2, thinking2, None, budget2, cancel,
                                                     force=force, parse_tools=not no_tools)
-                        return structured_chunks(regenerated, validator)
+                        return structured_chunks(regenerated, validator, prior_usage)
 
                     chunks = retry_structured_chunks(chunks, make_second, cancel)
             chunks = self._capture(chunks, "openai")

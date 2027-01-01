@@ -14,6 +14,7 @@ class StructuredOutputError(RuntimeError):
     def __init__(self, message, *, retryable=False):
         super().__init__(message)
         self.retryable = retryable
+        self.usage = None
 
 
 class _ObjectOnly:

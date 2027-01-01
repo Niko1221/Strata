@@ -109,6 +109,42 @@ class Structured(unittest.TestCase):
             self.assertEqual(code, 502, reply)
             self.assertEqual(self.engine.turns, 1)
 
+    def test_structured_retry_usage_counts_both_generations(self):
+        self.svc.structured_retry = True
+        answer = json.dumps(STORY)
+        code, single = self.chat(answer)
+        self.assertEqual(code, 200, single)
+        original_usage = single["usage"]
+        rejected_answers = ("not json", "{}") if HAVE_JSONSCHEMA else ("not json",)
+        for rejected in rejected_answers:
+            rejected_tokens = len(self.tok.encode(rejected)) + 1  # includes MockEngine's end-of-turn token
+            expected = {
+                **original_usage,
+                "completion_tokens": original_usage["completion_tokens"] + rejected_tokens,
+                "total_tokens": original_usage["total_tokens"] + rejected_tokens,
+            }
+            for stream in (False, True):
+                with self.subTest(rejected=rejected, stream=stream):
+                    options = {"stream_options": {"include_usage": True}} if stream else {}
+                    code, reply = self.chat([rejected, answer], stream=stream, **options)
+                    self.assertEqual(code, 200, reply)
+                    self.assertEqual(self.engine.turns, 2)
+                    if stream:
+                        events = [line[6:] for line in reply.splitlines() if line.startswith("data: ")]
+                        self.assertEqual(events[-1], "[DONE]")
+                        chunks = [json.loads(event) for event in events[:-1]]
+                        usage_chunks = [chunk for chunk in chunks if "usage" in chunk]
+                        self.assertEqual(usage_chunks, [chunks[-1]])
+                        self.assertEqual(usage_chunks[0]["choices"], [])
+                        usage = usage_chunks[0]["usage"]
+                        content = "".join(choice["delta"].get("content", "")
+                                          for chunk in chunks for choice in chunk["choices"])
+                    else:
+                        usage = reply["usage"]
+                        content = reply["choices"][0]["message"]["content"]
+                    self.assertEqual(usage, expected)
+                    self.assertEqual(json.loads(content), STORY)
+
     def messages(self, script=None, **kwargs):
         """POST /v1/messages with the Anthropic native carrier output_config.format (what tool-eval-bench --format
         anthropic sends), the same schema as `chat`; `kwargs` adds or replaces request fields."""

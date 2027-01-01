@@ -777,6 +777,10 @@ when a complete answer contains invalid JSON or fails validation. This adds a sh
 the original token limit. Only the validated answer is sent. Requests with tools, requests that use MCP,
 cancelled requests, and incomplete generations do not get this retry.
 
+When the retry succeeds, `usage.completion_tokens` and its breakdown include both generations. `usage.prompt_tokens`
+and its cache count describe the original input once. `usage.total_tokens` adds that input to both generations.
+Chat responses and streams report the same usage. The timing fields describe the successful generation.
+
 Successful responses contain a validated JSON object. Malformed JSON,
 duplicate keys, non-finite numbers, schema violations and incomplete generations return **502** with
 `error.code: structured_output_failed`; invalid request schemas return **400**. While the masks are live the
