@@ -1,5 +1,5 @@
 """The two flag sets of NemoChonk, keyed by the kind of model file: `pack` = ncx (nc-cuda's runtime for OUR `.strata` packs: `--model PACK --ctx N [--vision V --vision-mode cpu|gpu] [--dmtp5 FILE]
-[--peer-device N]`; it plans tiers, KV and experts itself) and `gguf` = the PR #10138 engine (community GGUF / safetensors: --promote --elastic --kv --mtp* --mmproj ...).  A pack never gets the PR engine's
+[--peer-device N] [--peer-pool] [--kv FORMAT]`; it plans tiers, KV and experts itself) and `gguf` = the PR #10138 engine (community GGUF / safetensors: --promote --elastic --kv --mtp* --mmproj ...).  A pack never gets the PR engine's
 flags and a GGUF never gets ncx's."""
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ if str(ROOT) not in sys.path:
 from strata_control import nemochonk_family as F
 from strata_control import nemochonk_fit as N
 
-NCX = {"--model", "--ctx", "--vision", "--vision-mode", "--dmtp5", "--peer-device", "--peer-auto", "--vram-gib", "--vram-gib1", "--ram-gib", "--cpu-experts", "--prefix-cache", "--kv-resident", "--kv-grow", "--no-kv-grow"}      # ncx_main.cu: its serve options
-PR_ONLY = {"--promote", "--elastic", "--kv", "--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--gpus", "--gpu-ids", "--peer-direct", "--lookup", "--expert-profile",
+NCX = {"--model", "--ctx", "--kv", "--vision", "--vision-mode", "--dmtp5", "--peer-device", "--peer-auto", "--peer-pool", "--vram-gib", "--vram-gib1", "--ram-gib", "--cpu-experts", "--prefix-cache", "--kv-resident", "--kv-grow", "--no-kv-grow"}      # ncx_main.cu: its serve options
+PR_ONLY = {"--promote", "--elastic", "--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--gpus", "--gpu-ids", "--peer-direct", "--lookup", "--expert-profile",
            "--vram-reserve-gb", "--cpu-threads", "--tier", "--max-running", "--kv-host", "--ep", "--tokenizer", "--script-filter", "--max-context"}
 
 
@@ -51,7 +51,7 @@ class Sets(unittest.TestCase):
 class PackStarts(unittest.TestCase):
     def test_every_machine_ultra_and_compact(self):
         for build in ("Ultra", "Compact"):
-            for gb, ram, device in ((8.0, 32.0, "cpu"), (24.0, 64.0, "gpu"), (32.0, 64.0, "gpu"), (96.0, 128.0, "gpu")):
+            for gb, ram, device in ((8.0, 32.0, "gpu"), (24.0, 64.0, "gpu"), (32.0, 64.0, "gpu"), (96.0, 128.0, "gpu")):
                 for vision in (False, True):
                     for drafting in (False, True):
                         out = N.launch_plan(build, [draft_card(0, gb)], ram, dmtp5="on" if drafting else None, dmtp5_path="/m/D" if drafting else None, vision=vision, vision_path="/m/V" if vision else None)

@@ -356,29 +356,40 @@ def available_vram_gib(card: dict) -> float:
         eff_cap = max(capacity, unified_gb * 0.75) if unified_gb > 0 else capacity
         return max(0.0, eff_cap - 0.62)
     available = max(0.0, capacity - 0.62)
+    own_strata_gb = 0.0
+    try:
+        raw_own = card.get("own_strata_vram_gb")
+        if raw_own is not None and not isinstance(raw_own, bool):
+            own_strata_gb = max(0.0, float(raw_own))
+    except (TypeError, ValueError):
+        own_strata_gb = 0.0
     vendor = str(card.get("vendor") or "").strip().lower()
     if vendor == "intel":
         measured_free = _intel_free_vram_gib(card)
-        return min(available, measured_free) if measured_free is not None else available
+        return min(available, measured_free + own_strata_gb) if measured_free is not None else available
     if vendor == "amd":
         reported = _card_reported_free_vram_gib(card)
         if reported is not None:
-            return min(available, reported)
+            return min(available, reported + own_strata_gb)
         drm_free = _drm_free_vram_gib("0x1002", int(card.get("index") or 0))
-        return min(available, drm_free) if drm_free is not None else available
+        return min(available, drm_free + own_strata_gb) if drm_free is not None else available
     if not card.get("driver"):
         return available
     try:
         measured = subprocess.check_output(
             ["nvidia-smi", "-i", str(card["index"]), "--query-gpu=memory.free",
              "--format=csv,noheader,nounits"], text=True, stderr=subprocess.DEVNULL, timeout=3)
-        return min(available, int(measured.strip()) / 1024)
+        return min(available, int(measured.strip()) / 1024 + own_strata_gb)
     except (OSError, ValueError, subprocess.SubprocessError):
         return available
 
 
 def vision_shard(s) -> Path:
-    configured = s.extra.get("STRATA_HY4_FLASH_VISION_SHARD") or os.environ.get("STRATA_HY4_FLASH_VISION_SHARD")
+    configured = (
+        s.extra.get("STRATA_HY4_FLASH_VISION_SHARD")
+        or os.environ.get("STRATA_HY4_FLASH_VISION_SHARD")
+        or getattr(s, "_base_vision_shard", None)
+    )
     if configured:
         path = Path(configured).expanduser().absolute()
     elif s.model_path:
@@ -534,8 +545,18 @@ def defaults(s, computer, src: Path | None = None):
         raise ValueError("hy4-flash --draft-tokens must be 1..7")
     if s.kv not in (None, *KV_FORMATS):
         raise ValueError("hy4-flash keeps its latent KV cache as int8 (Q8_0) or fp16; use --kv int8 or --kv fp16.")
-    if s.tune != "skip" or s.split_engine not in (None, "off") or s.gpu_roles:
-        raise ValueError("hy4-flash does not use the Qwen tuner or GPU roles; use --gpu N --tune skip --split-engine off.")
+    # #12341: Accept `--gpu-roles` cleanly by converting Main-first roles (`main` + optional `helper`) into
+    # `s.gpus = [main, helper]`, and treat default `--split-engine auto` as a harmless no-op (only explicit
+    # `--split-engine on` or non-skip `--tune` is rejected).
+    if s.gpu_roles:
+        main_ids = [int(k) for k, r in s.gpu_roles.items() if str(r).lower() == "main"]
+        helper_ids = [int(k) for k, r in s.gpu_roles.items() if str(r).lower() == "helper"]
+        if len(main_ids) != 1 or len(helper_ids) > 1:
+            raise ValueError("hy4-flash --gpu-roles requires one main GPU and at most one helper GPU (e.g. 0=main,1=helper).")
+        s.gpus = main_ids + helper_ids
+        s.gpu_roles = None
+    if s.tune != "skip" or s.split_engine not in (None, "auto", "off"):
+        raise ValueError("hy4-flash does not use the Qwen tuner or split-engine; use --gpu N (or --gpu N,M) --tune skip --split-engine off.")
     if s.gpus and len(s.gpus) > 2:
         raise ValueError("hy4-flash supports one GPU or two NVIDIA/AMD GPUs (primary + peer); specify --gpu N or --gpu N,M.")
     if s.gpus and len(set(s.gpus)) != len(s.gpus):
@@ -778,21 +799,47 @@ def _metal_defaults(s, src: Path | None) -> None:
 
 def _source_builds(src: Path) -> list[Path]:
     """The engine programs a source checkout may hold (the names carry .exe on Windows, and a Visual Studio build sits in Release/)."""
-    names = ("strata-hy4.exe", "strata-hy4", "strata-hy4-sycl.exe", "strata-hy4-sycl", "strata.exe", "strata") if os.name == "nt" else ("strata-hy4", "strata-hy4-sycl", "strata")
+    # #12158: Prefer `strata-hy4-gguf` when both legacy SQ (`strata-hy4`) and GGUF-native (`strata-hy4-gguf`)
+    # targets exist side-by-side in the same build tree or component directory.
+    names = (
+        ("strata-hy4-gguf.exe", "strata-hy4-gguf", "strata-hy4.exe", "strata-hy4",
+         "strata-hy4-sycl.exe", "strata-hy4-sycl", "strata.exe", "strata")
+        if os.name == "nt"
+        else ("strata-hy4-gguf", "strata-hy4", "strata-hy4-sycl", "strata")
+    )
     folders = (src.parent / "engine/build", src.parent / "build", src / "build", src / "build/Release",
                src.parent / "engine/build/Release", src / "build-4090", src / "build-local-h20")
     return [folder / name for folder in folders for name in names]
 
 
+def gguf_sibling_of(exe: Path | str | None) -> Path | None:
+    """#12158 / #12611: Given a `strata-hy4[.exe]` binary in a dual-target package/build, return the sibling
+    `strata-hy4-gguf[.exe]` when it exists with GGUF support."""
+    if not exe:
+        return None
+    p = Path(exe)
+    if not p.is_file():
+        return None
+    sib_names = ("strata-hy4-gguf.exe", "strata-hy4-gguf") if os.name == "nt" else ("strata-hy4-gguf",)
+    if p.name.lower() in sib_names:
+        return None
+    for name in sib_names:
+        cand = p.with_name(name)
+        if cand.is_file() and os.access(cand, os.X_OK) and "gguf" in runtime_capabilities(str(cand)):
+            return cand.resolve()
+    return None
+
+
 def installed_engine() -> Path | None:
     """The installed Hy4.1-Flash engine program for this computer: prefers the dedicated `strata-hy4` shape engine
-    component (`shape_engine.HY4_SHAPE`) when installed, falling back to `strata-engine` (`strata.exe`/`strata`)
-    for local/unified builds. Never downloads."""
+    component (`shape_engine.HY4_SHAPE`, picking its `strata-hy4-gguf` sibling in dual SQ+GGUF packages) when
+    installed, falling back to `strata-engine` (`strata.exe`/`strata`) for local/unified builds. Never downloads."""
     try:
         from strata_control import shape_engine as se
         exe = se.find(se.HY4_SHAPE).exe
         if exe.is_file():
-            return exe
+            sib = gguf_sibling_of(exe)
+            return sib if sib is not None else exe
     except Exception:                                    # noqa: BLE001 - fall back to main engine component
         pass
     try:
@@ -1218,8 +1265,9 @@ PREFILL_2048_EXTRA_GIB = 3.5
 
 
 def preferred_prefill_chunk(available_gib: float) -> int:
-    # Match the 32 and 48 GiB tiers, allowing for driver reservations.
-    if 31 <= available_gib <= 32.0625 or 47 <= available_gib <= 48.0625:
+    # #12199: Keep 2048-token chunk strictly for >= 47 GiB cards (48 GB 4090 / 96 GB PRO 6000);
+    # 31-32 GiB cards (RTX 5090 / 4080 SUPER) stay at 1024 to avoid rope_norm OOM under large contexts.
+    if 47 <= available_gib <= 48.0625 or available_gib >= 64:
         return 2048
     return 512 if available_gib <= 16 else 1024
 

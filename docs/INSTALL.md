@@ -1,6 +1,6 @@
 # Install Strata
 
-This page is for anyone installing or updating Strata (version 0.2.46). Use the **desktop app** for a graphical
+This page is for anyone installing or updating Strata (version 0.2.49). Use the **desktop app** for a graphical
 interface, or the **Terminal** for `strata launch` and coding tools. Both use released engine packages. A normal
 install does not need a source checkout or a startup `.bat` file.
 
@@ -11,8 +11,22 @@ install does not need a source checkout or a startup `.bat` file.
 | A window with chat | Run `winget install Niko1221.Strata` on Windows, or download the installer from the [latest release](https://github.com/Niko1221/Strata/releases/latest) ([steps](#the-app)) |
 | The terminal, or my coding tool | Run the one-line install, then `strata launch` ([steps](#the-terminal)) |
 
-[Requirements](#what-you-need) · [Desktop app](#the-app) · [Terminal](#the-terminal) ·
+[Requirements](#what-you-need) · [Official download sources](#official-download-sources) · [Desktop app](#the-app) · [Terminal](#the-terminal) ·
 [Update](#updating) · [Files and folders](#where-things-are-stored) · [Build from source](SOURCE_INSTALL.md)
+
+## Official download sources
+
+Strata has **no standalone download website**. Obtain Strata installers, scripts, containers, and models **only** from
+these official sources:
+
+- **GitHub Releases (installers, Terminal scripts, engine packages):** [github.com/Niko1221/Strata/releases](https://github.com/Niko1221/Strata/releases/latest)
+- **Windows Package Manager (WinGet):** `winget install Niko1221.Strata`
+- **Official Docker images:** `ghcr.io/niko1221/strata` ([Docker guide](DOCKER.md))
+- **Model files:** [huggingface.co/strata-engine](https://huggingface.co/strata-engine) and the SHA-256-pinned Hugging Face and ModelScope repositories built into Strata ([Safety and privacy](SAFETY.md#how-downloads-are-checked))
+
+Third-party lookalike websites using Strata's name (such as `strata-ai[.]net`) are **not affiliated with Strata** and
+have been reported distributing malware. Verify the URL is `github.com/Niko1221/Strata` before downloading or running
+any installer.
 
 ## What you need
 
@@ -48,10 +62,10 @@ SmartScreen prompts. Update later with `winget upgrade Niko1221.Strata` or insid
 
 1. Open the [latest release](https://github.com/Niko1221/Strata/releases/latest).
 2. Download the one installer for your system. There is one per system, not one per graphics card:
-   - **Windows:** run `Strata-0.2.46-windows-x64-setup.exe`. It installs for your user and needs no administrator rights.
-   - **Linux:** make `Strata-0.2.46-linux-x86_64.AppImage` executable, then open it. If FUSE is unavailable, run the
+   - **Windows:** run `Strata-0.2.49-windows-x64-setup.exe`. It installs for your user and needs no administrator rights.
+   - **Linux:** make `Strata-0.2.49-linux-x86_64.AppImage` executable, then open it. If FUSE is unavailable, run the
      downloaded file with `--appimage-extract-and-run`. [Linux help](TROUBLESHOOTING.md).
-   - **Mac:** open `Strata-0.2.46-macos-arm64.dmg`, drag Strata into Applications, then open it. [Mac help](MAC.md).
+   - **Mac:** open `Strata-0.2.49-macos-arm64.dmg`, drag Strata into Applications, then open it. [Mac help](MAC.md).
 3. On Windows and Linux the installer has no engine inside. On first start the app shows the engine for your
    graphics card with its size and one **Download** button, with progress and resume. If you already downloaded the
    engine file, choose **I already have the file** and it installs without internet. The Mac file keeps its small
@@ -135,6 +149,8 @@ monitor and the start screen show one quiet line when a newer engine is availabl
 In a script nothing is asked: `--yes` alone never stops a model (exit 7, nothing changed); `--stop-model` lets the update stop it
 and `--start-again` starts it again afterwards (exit 8 if it did not start again). The next Terminal command uses the updated
 Control component. The app, Control and engine have separate version numbers, so they can differ.
+Engines for specific models, such as Qwen4, are separate components with their own versions. To see which engines
+are installed, open **Settings → Engine** or run `strata components engines`.
 
 Use `strata components rollback` to return to the previous engine. See [update details](../tools/packaging/UPDATES.md).
 Source checkouts have a [separate update workflow](SOURCE_INSTALL.md#updating).

@@ -1,0 +1,28 @@
+[strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+ready: http://127.0.0.1:18195/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 262144 tokens)
+--- engine log startup excerpt ---
+[strata] 2026-12-24 20:55:54 engine started: <strata>/ncx --serve --model <models>/NemoChonk-Nano-95B-A7B-Ultra.strata --prefix-cache 1 --max-ckpts 32 --conversation-cache-mib 10240 --conversation-cache-slots 12 --conversation-cache-min-tokens 1024 --spec 0 --ctx 262144 --ram-gib 42.2 --cpu-experts 14
+[ncx] elastic KV ON (granule 2.0 MiB, ctx=262144, kv=bf16)
+[ncx] routing prior: Section 2 strp_prior_f32
+[ncx] Section 1 (4.95 GiB) read sequentially in 2.8s
+[ncx] ARCH NVIDIA TITAN RTX: sm_75, 72 SMs, L2 6 MiB, VRAM 23.5 GiB (discrete) -> class Turing, table: RTX 2080 Ti 11 GB (Vast, PCIe 3.0) 12-18: tmax 1024 prefill +26% (decode -4%), int8 experts prefill +14% decode +4%; W1R/W2P/scratch flat; DMTP-5 x0.68 so off | w1 rows/warp 4, w2 passes 4, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default off, tmax 1024, experts int8 dp4a, 16-bit activations
+[ncx] PLAN: context 0.78 + trunk 4.33 + state 0.03 (kv_max 2.50 elastic) + scratch 0.74 + experts 17.21 (pool 5529) = 23.08 GiB of budget 23.46 GiB
+[ncx] trunk uploaded: 4.33 GiB in 4.3s
+[ncx] host link 11.1 GB/s (pinned H2D): CPU experts explicit (14 threads)
+[ncx] CPU experts: 14 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 3 misses
+[ncx] split miss policy: cpu_max_pinned=8 cpu_max_pageable=8 async_promo=on promo_budget=3 admit_margin=1.00
+[ncx] experts: POOL 5440 exact-size hot slots + 128 scratch x 3.19 MiB (17.29 GiB VRAM, elastic VMM), pinned RAM 42.20 GiB, pageable RAM 0.02 GiB, seeded 5440 hot experts in 38.0s
+[ncx] READY: trunk 4.33 GiB + experts 17.29 GiB (pool) + state 0.03 GiB; GPU used 23.17 GiB of 23.46 GiB (plan 23.08 GiB, delta 85 MiB); load 42.4s
+[ncx] serve: speculative decode off (experts in VRAM 38%)
+[ncx] serve: host-RAM conversation cache ON (10240 MiB, 12 slots, min 1024 tokens)
+[kv] pos 26: mapped 0.047 GiB of 2.50 GiB reserved; device used 23.21 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 23.17 GiB
+[kv] pos 264: mapped 0.047 GiB of 2.50 GiB reserved; device used 23.21 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 23.17 GiB
+[kv] pos 964: mapped 0.047 GiB of 2.50 GiB reserved; device used 23.21 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 23.17 GiB
+[kv] pos 1027: mapped 0.047 GiB of 2.50 GiB reserved; device used 23.21 GiB
+[ncx] conv-cache: parked 1036 tokens (3 ckpts, 91.4 MiB) in 51.8 ms; slots=1/12 used=91.4/10240 MiB evictions=0
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 23.17 GiB
+[kv] pos 37: mapped 0.047 GiB of 2.50 GiB reserved; device used 23.21 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 23.17 GiB

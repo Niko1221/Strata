@@ -338,6 +338,12 @@ class Validation(FakeRoot):
         self.assertEqual(res["summary"], "Stopped. What came in is kept.")
         self.strata.save_state("install-stopped", {"job": "another job"})                                         # a Stop of an earlier job does not rename this one
         self.assertEqual(self.strata.install_job()["result"], "ended unexpectedly (no exit code recorded)")
+        # Completed install must never say "the last install installed"
+        self.strata.save_state("install-result", {"job": "j1", "exit_code": 0})
+        res, err = self.call("strata_install", {})
+        self.assertFalse(err, res)
+        self.assertEqual(res["summary"], "Install finished.")
+        self.assertNotIn("install installed", res["summary"])
 
     def test_install_arguments(self):
         self.assertRejected("strata_install", {"model": "Q9_X"}, "model must be one of")
@@ -1048,7 +1054,7 @@ class MacCatalog(unittest.TestCase):
         hy4_128 = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] == "hy4-flash" for x in f["sizes"]}
         self.assertEqual(hy4_128, {
             "GSQ-RCO-IQ2_XXS": "fits", "GSQ-RCO-IQ2_S": "fits", "GSQ-RCO-Q2_K_XL": "fits", "GSQ-RCO-Q3_K_S": "fits",
-            "IQ2_CH": "fits", "IQ2_AH": "fits", "Q4_K_M": "fits",
+            "IQ2_CH": "fits", "IQ2_AH": "fits", "Q4_K_M": "may run slower",
             "IQ2_M": "fits", "IQ3_XXS": "fits", "IQ3_S": "fits", "IQ4_XS": "fits",
         })
         s, hw = self.hw(8)
@@ -1486,6 +1492,66 @@ class LocalFilesOnDiskTest(unittest.TestCase):
                 sq20_full = next(x for x in next(f for f in s.model_table(hw) if f["family"] == "inkling-2-mini")["sizes"] if x["model"] == "SQ-20")
                 self.assertTrue(sq20_full.get("files_on_disk"))
                 self.assertEqual(sq20_full.get("remaining_download_gb"), 0.0)
+
+
+class InklingDeleteCleanupTest(unittest.TestCase):
+    """P1 F-4: Deleting an Inkling-2-Mini install removes tokenizer.json, chat_template.jinja, and their .done markers (100% cleanup)."""
+
+    def test_inkling_remove_cleans_tokenizer_chat_template_and_prunes_dir(self):
+        from strata_control import inkling_family
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            install = d / "install"
+            data = d / "data"
+            ink_dir = data / "models" / "inkling-2-mini"
+            install.mkdir(parents=True)
+            ink_dir.mkdir(parents=True)
+            (d / "settings.json").write_text(json.dumps({"data_dir": str(data)}), encoding="utf-8")
+
+            sq10 = ink_dir / "Inkling-2-Mini-SQ-10.strata"
+            vis = ink_dir / inkling_family.VISION_FILE
+            df2 = ink_dir / inkling_family.DFLASH2_FILE
+            tok = ink_dir / inkling_family.TOKENIZER_FILE
+            tmpl = ink_dir / inkling_family.CHAT_TEMPLATE_FILE
+            for p, payload in ((sq10, b"model"), (vis, b"vision"), (df2, b"draft"), (tok, b"{}"), (tmpl, b"{{msg}}")):
+                p.write_bytes(payload)
+                p.with_name(p.name + ".done").write_text("done\n", encoding="utf-8")
+
+            cfg10 = install / "strata-inkling-2-mini-sq-10.json"
+            cfg10.write_text(json.dumps({
+                "exe": "component:strata-inkling",
+                "arch": "inkling2_loop",
+                "model_name": "inkling-2-mini-sq-10",
+                "args": ["--native", str(sq10), "--vision-shard", str(vis)],
+            }), encoding="utf-8")
+
+            # Add a second Inkling model sharing tokenizer.json + chat_template.jinja to confirm shared files are preserved while needed.
+            sq15 = ink_dir / "Inkling-2-Mini-SQ-15.strata"
+            sq15.write_bytes(b"model15")
+            sq15.with_name(sq15.name + ".done").write_text("done\n", encoding="utf-8")
+            cfg15 = install / "strata-inkling-2-mini-sq-15.json"
+            cfg15.write_text(json.dumps({
+                "exe": "component:strata-inkling",
+                "arch": "inkling2_loop",
+                "model_name": "inkling-2-mini-sq-15",
+                "args": ["--native", str(sq15), "--vision-shard", str(vis)],
+            }), encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"STRATA_SETTINGS_FILE": str(d / "settings.json")}):
+                s = M.Strata(install, src=HERE.parent)
+                tools = M.Tools(s)
+
+                # Removing SQ-10 must keep shared tokenizer.json / chat_template.jinja for SQ-15
+                res1 = tools.strata_remove("inkling-2-mini-sq-10", confirm=True)
+                self.assertEqual(res1["failed"], [])
+                self.assertFalse(sq10.exists())
+                self.assertTrue(tok.exists(), "shared tokenizer.json kept while SQ-15 remains installed")
+                self.assertTrue(tmpl.exists(), "shared chat_template.jinja kept while SQ-15 remains installed")
+
+                # Removing the last Inkling model (SQ-15) must remove 100% of files including tokenizer.json + .done and prune models/inkling-2-mini
+                res2 = tools.strata_remove("inkling-2-mini-sq-15", confirm=True)
+                self.assertEqual(res2["failed"], [])
+                self.assertFalse(ink_dir.exists(), f"expected empty inkling dir pruned; leftovers: {list(ink_dir.iterdir()) if ink_dir.exists() else []}")
 
 
 if __name__ == "__main__":

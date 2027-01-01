@@ -22,6 +22,143 @@ const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000
 const ctxfmt = (n) => (n && n % 1024 === 0 ? `${fmt(n / 1024)}K` : kfmt(n));
 const gb = (b, d = 1) => (b == null ? "–" : fmt(b / 1073741824, d));   // memory: binary GB, as Windows shows it
 
+// Interactive popover card for caller attribution and live queue inspection.
+const tipBox = document.createElement("div"); tipBox.id = "caller-pop"; tipBox.setAttribute("role", "tooltip"); tipBox.hidden = true; document.body.append(tipBox);
+let tipOn = null, tipX = -1, tipY = -1, tipHover = false, tipHideTimer = null, tipPlacement = null, tipPinned = false;
+let lastTipContent = null;
+let expandedTaskKey = null;
+const tipCards = new Map();
+const reqCallers = new Map();
+function resolveTipCardHtml(key) {
+  if (!key) return "";
+  if (tipCards.has(key)) return tipCards.get(key);
+  if (reqCallers.has(key)) return renderCallerCardHtml(reqCallers.get(key));
+  return "";
+}
+function tipHasContent(el) {
+  return Boolean(el && el.dataset.callerCard && (tipCards.has(el.dataset.callerCard) || reqCallers.has(el.dataset.callerCard)));
+}
+function cancelHideTip() {
+  if (tipHideTimer != null) { clearTimeout(tipHideTimer); tipHideTimer = null; }
+}
+function scheduleHideTip(ms = 180) {
+  if (tipPinned) return;
+  cancelHideTip();
+  tipHideTimer = setTimeout(() => { tipHideTimer = null; if (!tipHover && !tipPinned) hideTip(); }, ms);
+}
+function showTip(el, keepPlacement = false) {
+  cancelHideTip();
+  const sameEl = el === tipOn;
+  if (tipOn && tipOn !== el) tipOn.removeAttribute("aria-describedby");
+  tipOn = el;
+  el.setAttribute("aria-describedby", "caller-pop");
+  const cardHtml = resolveTipCardHtml(el.dataset.callerCard);
+  if (!cardHtml) { hideTip(); return; }
+  if (cardHtml !== lastTipContent) {
+    tipBox.innerHTML = cardHtml;
+    lastTipContent = cardHtml;
+  }
+  tipBox.hidden = false;
+  const r = el.getBoundingClientRect(), w = tipBox.offsetWidth, h = tipBox.offsetHeight;
+  const left = Math.max(8, Math.min(r.left + (r.width - w) / 2, innerWidth - w - 8));
+  let below;
+  if (keepPlacement && sameEl && tipPlacement) {
+    below = tipPlacement === "below";
+  } else {
+    below = r.top - h - 8 < 8;
+    tipPlacement = below ? "below" : "above";
+  }
+  let top = below ? r.bottom + 6 : r.top - h - 6;
+  top = Math.max(8, Math.min(top, innerHeight - h - 8));
+  tipBox.style.left = `${left}px`; tipBox.style.top = `${top}px`;
+}
+function refreshTip() {
+  if (!tipOn) return;
+  if (!tipOn.isConnected && !tipHover && tipX >= 0 && tipY >= 0) {
+    const under = document.elementFromPoint(tipX, tipY);
+    const next = under && under.closest ? under.closest("[data-caller-card]") : null;
+    if (tipHasContent(next)) { showTip(next, true); return; }
+  }
+  if (!tipOn.isConnected || !tipHasContent(tipOn)) { hideTip(); return; }
+  showTip(tipOn, true);
+}
+const hideTip = () => {
+  cancelHideTip();
+  if (tipOn) tipOn.removeAttribute("aria-describedby");
+  tipOn = null; tipHover = false; tipPlacement = null; tipPinned = false; expandedTaskKey = null;
+  lastTipContent = null;
+  tipBox.hidden = true;
+};
+tipBox.addEventListener("mouseenter", () => { tipHover = true; cancelHideTip(); });
+tipBox.addEventListener("mouseleave", () => { tipHover = false; scheduleHideTip(180); });
+tipBox.addEventListener("click", (e) => {
+  const row = e.target.closest && e.target.closest("[data-expand-key]");
+  if (!row) return;
+  e.stopPropagation();
+  const k = row.dataset.expandKey;
+  expandedTaskKey = expandedTaskKey === k ? null : k;
+  if (lastMetrics) render(lastMetrics);
+});
+const imeKey = StrataIme.watch(document);
+tipBox.addEventListener("keydown", (e) => {
+  if (imeKey(e)) return;
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const row = e.target.closest && e.target.closest("[data-expand-key]");
+  if (!row) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const k = row.dataset.expandKey;
+  expandedTaskKey = expandedTaskKey === k ? null : k;
+  if (lastMetrics) render(lastMetrics);
+});
+document.addEventListener("pointermove", (e) => { tipX = e.clientX; tipY = e.clientY; }, {passive: true});
+document.addEventListener("mouseover", (e) => {
+  tipX = e.clientX; tipY = e.clientY;
+  if (tipPinned) return;
+  if (e.target === tipBox || tipBox.contains(e.target)) {
+    tipHover = true; cancelHideTip(); return;
+  }
+  const el = e.target.closest && e.target.closest("[data-caller-card]");
+  if (!tipHasContent(el)) {
+    if (tipOn) scheduleHideTip(180);
+    return;
+  }
+  cancelHideTip();
+  if (el === tipOn) return;
+  expandedTaskKey = null;
+  showTip(el, false);
+});
+document.addEventListener("click", (e) => {
+  if (e.target === tipBox || tipBox.contains(e.target)) return;
+  const trigger = e.target.closest && e.target.closest("#pill[data-caller-card], #state-badges[data-caller-card]");
+  if (trigger && tipHasContent(trigger)) {
+    e.stopPropagation();
+    if (tipPinned && tipOn === trigger) { hideTip(); return; }
+    tipPinned = true;
+    showTip(trigger, false);
+    return;
+  }
+  if (tipPinned) hideTip();
+});
+document.addEventListener("keydown", (e) => {
+  if (imeKey(e)) return;
+  if (e.key === "Escape" && tipOn) { hideTip(); return; }
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const trigger = e.target && e.target.closest && e.target.closest("#pill[data-caller-card], #state-badges[data-caller-card]");
+  if (trigger && tipHasContent(trigger)) {
+    e.preventDefault();
+    if (tipPinned && tipOn === trigger) { hideTip(); return; }
+    tipPinned = true;
+    showTip(trigger, false);
+  }
+});
+document.addEventListener("mouseleave", () => { tipHover = false; if (!tipPinned) hideTip(); });
+addEventListener("scroll", (e) => {
+  if (e.target === tipBox || (e.target && tipBox.contains && tipBox.contains(e.target))) return;
+  if (!tipPinned) hideTip();
+}, true);
+addEventListener("blur", hideTip);
+
 const store = {
   get(k, d) { try { const v = localStorage.getItem("strata." + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem("strata." + k, JSON.stringify(v)); return true; } catch (e) { return false; } },
@@ -219,6 +356,12 @@ $("api-key").onkeydown = e => {
 
 const unknownModel = {model:"strata", family:null, images:false, image_generation:false, max_context:0};
 let health = unknownModel;
+// A successful Qwen health response has family:null. Keep the last open drawer's family across reconnects.
+let drawerFamily, drawerThinking;
+function lockThinking(locked) {
+  $("s-thinking").inert = locked;
+  $("s-reset").disabled = $("s-apply").disabled = locked;
+}
 function resetModelInfo() {
   // A queued follow-up was meant for the previous model and credentials.
   if (pending) { if (busy) busy.cutAfterTool = false; pending.mode = "manual"; renderPending(); }
@@ -227,6 +370,8 @@ function resetModelInfo() {
   clearTimeout(healthRetry);
   clearTimeout(mcpRetry);
   health = unknownModel;
+  lockThinking(true);
+  if (!$("scrim").hidden) outputs();
   mcpInfo = {};
   renderMcp();
   renderEmptyChat();
@@ -250,6 +395,10 @@ function hy4EffortsFromHealth(family = typeof health !== "undefined" && health ?
   const raw = typeof health !== "undefined" && health && Array.isArray(health.reasoning_efforts) ? health.reasoning_efforts : null;
   if (!raw || !raw.length) return null;
   return raw.map(e => e === "no_think" ? "none" : e);
+}
+function savedThinking(value) {
+  const v = typeof value === "string" ? value.trim() : "";
+  return ["none", "off", "no_think", "low", "medium", "high", "max", "xhigh"].includes(v) ? v : undefined;
 }
 function thinkingForFamily(v, family = typeof health !== "undefined" && health ? health.family : null) {
   const off = v === "none" || v === "no_think" || v === "off";
@@ -280,6 +429,17 @@ function thinkingForFamily(v, family = typeof health !== "undefined" && health ?
 function thinkingRadioValue(v, family = typeof health !== "undefined" && health ? health.family : null) {
   const eff = thinkingForFamily(v, family);
   return eff === "xhigh" ? "max" : eff;
+}
+function effortForFamily(s, shared = false) {
+  const family = typeof health !== "undefined" && health ? health.family : null;
+  const raw = family === "muse" ? s.museThinking : s.thinking;
+  return thinkingForFamily(raw, family);
+}
+function loadThinking(s) {
+  drawerFamily = health === unknownModel ? undefined : health.family ?? null;
+  drawerThinking = drawerFamily === "muse" ? s.museThinking : s.thinking;
+  const current = thinkingRadioValue(drawerThinking);
+  for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === current));
 }
 function syncThinkingUI() {
   const fam = typeof health !== "undefined" && health ? health.family : null;
@@ -312,16 +472,14 @@ async function loadHealth() {
     if (!r.ok) throw new Error("Health unavailable");
     const result = await r.json();
     if (request !== healthEpoch || authBlocked) return;
-    if (!result || typeof result !== "object" || result.error) throw new Error("No model information");
+    if (!result || typeof result !== "object" || Array.isArray(result) || result.error) throw new Error("No model information");
     health = {...result, model:result.model || "strata"};
-    // Inkling-2-Mini: a page that never saved a thinking level starts at the server's own default level (low), not at the Qwen default (high)
-    if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
     renderEmptyChat();
     syncThinkingUI();
+    lockThinking(false);
     if (!$("scrim").hidden) {
-      // A late family change can hide the previously checked radio. Keep a visible tab stop.
-      const current = thinkingRadioValue(segValue("s-thinking") || settings.thinking);
-      for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === current));
+      // Preserve an unsaved edit on reconnect, but never carry a clamped radio into another family.
+      if (drawerFamily !== (health.family ?? null)) loadThinking(settings);
       $("esp-row").hidden = !projectionLoaded();
       outputs();
     }
@@ -705,10 +863,24 @@ function render(m) {
   } else {
     setPill("idle", tr("pill.idle", "Idle"));
   }
+  const pillEl = $("pill");
+  const hasQueue = !metricsFailures && !modelOp && !localLoad && live.queued > 0;
+  const hasActive = !metricsFailures && !modelOp && !localLoad && !hasQueue
+    && (live.state === "reading" || live.state === "generating") && Boolean(live.caller);
+  const hasLastDone = !metricsFailures && !modelOp && !localLoad && !hasQueue && !hasActive
+    && live.state === "idle" && Boolean(last && last.caller);
+  setTipCard(
+    pillEl,
+    hasQueue ? "live:queue" : (hasActive ? "live:active" : (hasLastDone ? "live:last" : "")),
+    hasQueue ? renderQueueCardHtml(live) : (hasActive ? renderActiveCardHtml(live) : (hasLastDone ? renderLastDoneCardHtml(last) : ""))
+  );
+  setMarch(pillEl, hasQueue || hasActive);
+  pillEl.classList.toggle("st-solid-hi", hasLastDone);
   modelButton(live);
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
+  refreshTip();
 }
 
 // #596: the conversation cache - the prompt's state the engine keeps between requests (always), and the whole
@@ -960,8 +1132,12 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("state-detail").textContent = detail;
   $("state-bar").style.width = `${Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0}%`;
   prog.hidden = !(pct > 0 || (label === "Reading prompt" && pct === 0));
-  $("state-badges").hidden = !live.queued;
-  $("state-badges").textContent = live.queued > 0 ? `${live.queued} queued` : "";
+  const qBadge = $("state-badges");
+  const qCardHtml = !modelOp && live.queued > 0 ? renderQueueCardHtml(live) : "";
+  qBadge.hidden = !live.queued;
+  qBadge.textContent = live.queued > 0 ? tr("pill.queued", "{n} queued", {n: live.queued}) : "";
+  setTipCard(qBadge, qCardHtml ? "live:queue" : "", qCardHtml);
+  setMarch(qBadge, Boolean(qCardHtml));
 
   const {speed, prefill, speedLabel, prefillLabel} = monitorRates(live, totals, last);
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s", speedLabel);
@@ -1086,16 +1262,35 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
 
   // recent requests
   const body = $("req-body");
+  const filterEl = $("req-filter");
+  const activeFilter = typeof callerFilter !== "undefined" ? callerFilter : null;
+  if (filterEl) {
+    if (activeFilter) {
+      filterEl.hidden = false;
+      const filterText = tr("caller.filtered", "Filtered: {label}", {label: activeFilter.label});
+      const clearLabel = tr("caller.clearFilter", "Clear caller filter");
+      const filterSig = `${filterText}\0${clearLabel}`;
+      if (filterEl.dataset && filterEl.dataset.sig !== filterSig) {
+        filterEl.dataset.sig = filterSig;
+        filterEl.innerHTML = `${esc(filterText)} <button type="button" id="req-filter-clear" aria-label="${esc(clearLabel)}">&times;</button>`;
+      }
+    } else if (!filterEl.hidden) {
+      filterEl.hidden = true;
+      if (filterEl.dataset) delete filterEl.dataset.sig;
+      filterEl.textContent = "";
+    }
+  }
   // #5484: the VRAM hit rate column only when a request has one (a Mac and a model wholly in VRAM have no expert cache to hit)
-  const anyHit = (reqShowAll ? requests : requests.slice(0, 12)).some((r) => r.hit_rate != null);
+  const visible = reqShowAll ? requests : requests.slice(0, 12);
+  const anyHit = visible.some((r) => r.hit_rate != null);
   $("req-hit").hidden = !anyHit;
   // Retain focus, selections and scroll positions when a poll repeats the same rows.
-  const visible = reqShowAll ? requests : requests.slice(0, 12);
-  const tableKey = JSON.stringify([visible, anyHit]);
+  const tableKey = JSON.stringify([visible, anyHit, activeFilter ? activeFilter.key : "", typeof StrataI18n !== "undefined" ? StrataI18n.lang : "en"]);
   if (body._snapshot !== tableKey) {
     body._snapshot = tableKey;
+    if (typeof reqCallers !== "undefined") reqCallers.clear();
     if (!requests.length) {
-      body.innerHTML = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">No requests yet</td></tr>`;
+      body.innerHTML = `<tr><td colspan="${anyHit ? 10 : 9}" class="muted">No requests yet</td></tr>`;
     } else {
       const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
                      disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
@@ -1110,7 +1305,10 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
         // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
         const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
         const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
-        return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
+        const cKey = typeof callerKeyOf === "function" ? callerKeyOf(r.caller) : "";
+        const rowCls = activeFilter ? (cKey === activeFilter.key ? "row-hi" : "row-dim") : "";
+        const callerHtml = typeof renderCallerCell === "function" ? renderCallerCell(r.caller, r.id) : `<span class="muted">–</span>`;
+        return `<tr${rowCls ? ` class="${rowCls}"` : ""}><td>${esc(t)}</td><td>${callerHtml}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
           <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.output_tokens > 1 ? r.decode_tok_s : null, 1)}</td>
           ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
       }).join("");
@@ -1123,6 +1321,208 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
 }
+
+// Distinct thread-dot colors intentionally excluding error red / warning amber.
+const CALLER_PALETTE = ["#10b981", "#3b82f6", "#8b5cf6", "#06b6d4", "#6366f1", "#14b8a6", "#0ea5e9", "#84cc16"];
+// Shorten verbose third-party X-Title / X-Client-Name header values to fit the compact pill.
+const CALLER_SHORT_NAMES = {
+  "DeepSeek Harness": "DSH",
+  "Claude Code": "Claude",
+  "Codex CLI": "Codex",
+  "Kimi Code": "Kimi",
+  "Cherry Studio": "Cherry",
+};
+let callerFilter = null;
+function callerDisplayName(c) {
+  if (!c || !c.client) return "";
+  return CALLER_SHORT_NAMES[c.client] || c.client;
+}
+function callerKeyOf(c) {
+  const name = callerDisplayName(c);
+  return name ? `${name}|${c.thread || ""}` : "";
+}
+function callerColor(key) {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 16777619);
+  return CALLER_PALETTE[(h >>> 0) % CALLER_PALETTE.length];
+}
+function setMarch(el, on) {
+  if (!el) return;
+  const wasOn = el.classList.contains("st-march");
+  el.classList.toggle("st-march", Boolean(on));
+  if (!on) { delete el.dataset.marchKey; return; }
+  let svg = el.querySelector(":scope > .st-march-svg");
+  let created = false;
+  if (!svg) {
+    const ns = "http://www.w3.org/2000/svg";
+    svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "st-march-svg");
+    svg.setAttribute("aria-hidden", "true");
+    const rect = document.createElementNS(ns, "rect");
+    rect.setAttribute("class", "st-march-rect");
+    rect.setAttribute("x", "1");
+    rect.setAttribute("y", "1");
+    svg.append(rect);
+    el.append(svg);
+    created = true;
+  }
+  const key = el.textContent || "";
+  if (!created && wasOn && el.dataset.marchKey === key) return;
+  el.dataset.marchKey = key;
+  const rect = svg.firstChild;
+  const w = Math.max(4, Math.round(el.offsetWidth));
+  const h = Math.max(4, Math.round(el.offsetHeight));
+  if (w > 4 && h > 4) {
+    rect.setAttribute("width", String(w));
+    rect.setAttribute("height", String(h));
+    const r = String(Math.round(h / 2));
+    rect.setAttribute("rx", r);
+    rect.setAttribute("ry", r);
+  }
+}
+addEventListener("resize", () => {
+  for (const el of document.querySelectorAll(".st-march")) {
+    delete el.dataset.marchKey;
+    setMarch(el, true);
+  }
+}, {passive: true});
+function setTipCard(el, key, html) {
+  if (!el) return;
+  const prevKey = el.dataset.callerCard;
+  if (!("origRole" in el.dataset)) el.dataset.origRole = el.getAttribute("role") || "";
+  if (key && html) {
+    if (prevKey && prevKey !== key) tipCards.delete(prevKey);
+    tipCards.set(key, html);
+    el.dataset.callerCard = key;
+    if (el.dataset.origRole !== "status") el.setAttribute("role", "button");
+    el.setAttribute("tabindex", "0");
+    el.setAttribute("aria-haspopup", "true");
+  } else {
+    if (prevKey) tipCards.delete(prevKey);
+    if (key) tipCards.delete(key);
+    delete el.dataset.callerCard;
+    if (el.dataset.origRole) el.setAttribute("role", el.dataset.origRole);
+    else el.removeAttribute("role");
+    el.removeAttribute("tabindex");
+    el.removeAttribute("aria-haspopup");
+  }
+}
+function renderTaskRowHtml(c, opts = {}) {
+  const name = callerDisplayName(c) || tr("caller.unknown", "Unknown");
+  const key = callerKeyOf(c) || name;
+  const color = callerColor(key);
+  const cwd = c && c.cwd ? `<span class="tip-row__cwd">${esc(c.cwd)}</span>` : "";
+  const rawMsg = c ? (c.hint || c.topic || c.label || "") : "";
+  const msgText = rawMsg.trim() || (c && c.transport === "lan" && c.ip ? `${tr("caller.lan", "LAN")} ${c.ip}` : (c && c.pid ? `PID ${c.pid}` : ""));
+  const idxHtml = opts.idx != null ? `<span class="tip-row__idx">#${opts.idx}</span>` : "";
+  const waitHtml = opts.waitS != null ? `<span class="tip-row__wait">${esc(fmt(opts.waitS, 1))}s</span>` : "";
+  const ek = opts.expandKey && c ? opts.expandKey : "";
+  const isOpen = Boolean(ek && expandedTaskKey === ek);
+  const chevHtml = ek ? `<span class="tip-row__chev" aria-hidden="true">&#9656;</span>` : "";
+  const clickAttrs = ek ? ` data-expand-key="${esc(ek)}" role="button" tabindex="0" aria-expanded="${isOpen}"` : "";
+  const detailHtml = isOpen ? `<div class="tip-row__detail">${renderCallerCardHtml(c)}</div>` : "";
+  return `<div class="tip-item${opts.live ? " tip-item--live" : ""}${isOpen ? " is-open" : ""}"><div class="tip-row${ek ? " tip-row--clickable" : ""}"${clickAttrs}>${idxHtml}<span class="tip-row__src"><span class="caller-dot" style="background:${color}"></span>${esc(name)}</span>${cwd}<span class="tip-row__msg">${esc(msgText || "–")}</span>${waitHtml}${chevHtml}</div>${detailHtml}</div>`;
+}
+function renderQueueCardHtml(live) {
+  if (!live || !(live.queued > 0)) return "";
+  const sections = [];
+  if (live.caller) {
+    const stateLabel = live.state === "reading"
+      ? tr("caller.reading", "Reading")
+      : tr("caller.generating", "Generating");
+    const elapsed = live.elapsed_s != null ? ` · ${fmt(live.elapsed_s, 1)}s` : "";
+    const runningLabel = tr("caller.running", "Running");
+    sections.push(`<div class="tip-sec"><div class="tip-sec__head"><span class="tip-sec__title"><span class="caller-dot" style="background:var(--st-accent)"></span>${esc(runningLabel)}</span><span class="tip-sec__meta">${esc(stateLabel + elapsed)}</span></div>${renderTaskRowHtml(live.caller, {live: true, expandKey: "live:run"})}</div>`);
+  }
+  const items = Array.isArray(live.queue) ? live.queue : [];
+  const count = live.queued || items.length;
+  const rowsHtml = items.length
+    ? items.map((q, idx) => renderTaskRowHtml(q.caller, {idx: idx + 1, waitS: q.wait_s, expandKey: `live:q:${q.id || idx}`})).join("")
+    : `<div class="tip-item"><div class="tip-row"><span class="tip-row__msg">${esc(tr("caller.waitingSlot", "Waiting for slot…"))}</span></div></div>`;
+  sections.push(`<div class="tip-sec"><div class="tip-sec__head"><span class="tip-sec__title">${esc(tr("caller.queue", "Queue"))}</span><span class="tip-sec__count">${esc(count)}</span></div>${rowsHtml}</div>`);
+  return sections.join("");
+}
+function renderActiveCardHtml(live) {
+  if (!live || !live.caller) return "";
+  const title = live.state === "reading"
+    ? tr("caller.reading", "Reading")
+    : tr("caller.generating", "Generating");
+  const elapsed = live.elapsed_s != null ? `${fmt(live.elapsed_s, 1)}s` : "";
+  return `<div class="tip-sec"><div class="tip-sec__head"><span class="tip-sec__title"><span class="caller-dot" style="background:var(--st-accent)"></span>${esc(title)}</span>${elapsed ? `<span class="tip-sec__meta">${esc(elapsed)}</span>` : ""}</div>${renderTaskRowHtml(live.caller, {live: true, expandKey: "live:run"})}</div>`;
+}
+function renderLastDoneCardHtml(last) {
+  if (!last || !last.caller) return "";
+  const meta = [last.output_tokens != null ? `${fmt(last.output_tokens)} tok` : "", last.duration_s != null ? `${fmt(last.duration_s, 1)}s` : ""].filter(Boolean).join(" · ");
+  return `<div class="tip-sec"><div class="tip-sec__head"><span class="tip-sec__title">${esc(tr("caller.lastCompleted", "Last completed"))}</span>${meta ? `<span class="tip-sec__meta">${esc(meta)}</span>` : ""}</div>${renderTaskRowHtml(last.caller, {expandKey: "live:last"})}</div>`;
+}
+function callerSub(c) {
+  if (!c) return "";
+  const title = c.label || c.topic || c.hint || "";
+  if (c.cwd && title) return `${c.cwd} · ${title}`;
+  if (title) return title;
+  if (c.cwd) return c.cwd;
+  if (c.transport === "lan" && c.ip) return c.ip;
+  if (c.transport === "strata-web") return tr("caller.sameOrigin", "same-origin");
+  if (c.pid) return `PID ${c.pid}`;
+  return "";
+}
+function renderCallerCardHtml(c) {
+  if (!c) return "";
+  const name = callerDisplayName(c) || tr("caller.unknown", "Unknown");
+  const key = callerKeyOf(c) || name;
+  const localLabel = tr("caller.local", "local");
+  const lanLabel = tr("caller.lan", "LAN");
+  const rows = [];
+  if (c.cwd) rows.push([tr("caller.cwd", "Workspace"), c.cwd, true]);
+  if (c.topic) rows.push([tr("caller.topic", "Topic"), `"${c.topic}"`, false]);
+  if (c.hint && c.hint !== c.topic) rows.push([tr("caller.latest", "Latest"), `"${c.hint}"`, false]);
+  if (c.thread) rows.push([tr("caller.thread", "Thread"), `${c.thread}${c.thread_source ? ` (${c.thread_source})` : ""}`, true]);
+  if (c.transport === "lan") rows.push([tr("caller.source", "Source"), `${lanLabel} ${c.ip || ""}`.trim(), true]);
+  else if (c.transport === "strata-web") rows.push([tr("caller.source", "Source"), tr("caller.webUi", "Strata Web UI (same-origin)"), false]);
+  else if (c.pid) rows.push([tr("caller.source", "Source"), `${localLabel} ${c.ip || "127.0.0.1"} · ${c.proc || "process"} (PID ${c.pid})`, true]);
+  else if (c.ip) rows.push([tr("caller.source", "Source"), `${c.transport || localLabel} ${c.ip}`, true]);
+  if (c.parent) rows.push([tr("caller.parent", "Parent"), c.parent, true]);
+  if (c.dialect) rows.push([tr("caller.endpoint", "Endpoint"), `POST ${c.dialect}`, true]);
+  if (c.shape) rows.push([tr("caller.shape", "Shape"), c.shape, true]);
+  if (c.ua) rows.push([tr("caller.ua", "User-Agent"), c.ua, true]);
+  const head = `<div class="tip-head"><span class="caller-dot" style="background:${callerColor(key)}"></span><span>${esc(name)}</span>${c.thread ? `<span class="caller-thread">${esc(c.thread)}</span>` : ""}</div>`;
+  const grid = `<div class="tip-kv">${rows.map(([k, v, mono]) => `<span class="tip-kv__k">${esc(k)}</span><span class="tip-kv__v${mono ? " tip-kv__v--mono" : ""}">${esc(v)}</span>`).join("")}</div>`;
+  return head + grid;
+}
+function renderCallerCell(c, reqId) {
+  if (!c || !c.client) return `<span class="muted">–</span>`;
+  const name = callerDisplayName(c);
+  const key = callerKeyOf(c);
+  const label = c.thread ? `${name} ${c.thread}` : name;
+  const active = callerFilter && callerFilter.key === key ? " caller-pill--active" : "";
+  const sub = callerSub(c);
+  const cardKey = `req:${reqId || key}`;
+  reqCallers.set(cardKey, c);
+  return `<div class="caller-cell"><button type="button" class="caller-pill${active}" data-caller-key="${esc(key)}" data-caller-label="${esc(label)}" data-caller-card="${esc(cardKey)}"><span class="caller-dot" style="background:${callerColor(key)}"></span><span>${esc(name)}</span>${c.thread ? `<span class="caller-thread">${esc(c.thread)}</span>` : ""}</button>${sub ? `<span class="caller-cell__sub" data-caller-card="${esc(cardKey)}">${esc(sub)}</span>` : ""}</div>`;
+}
+$("req-body").addEventListener("click", (e) => {
+  const btn = e.target.closest && e.target.closest("[data-caller-key]");
+  if (!btn) return;
+  const key = btn.dataset.callerKey;
+  callerFilter = (callerFilter && callerFilter.key === key) ? null : {key, label: btn.dataset.callerLabel || key};
+  if (lastMetrics) render(lastMetrics);
+});
+$("req-body").addEventListener("focusin", (e) => {
+  if (tipPinned) return;
+  const el = e.target.closest && e.target.closest("[data-caller-card]");
+  if (tipHasContent(el)) showTip(el, false);
+});
+$("req-body").addEventListener("focusout", (e) => {
+  if (tipPinned) return;
+  if (e.relatedTarget && (e.relatedTarget === tipBox || tipBox.contains(e.relatedTarget))) return;
+  scheduleHideTip(120);
+});
+$("req-filter").addEventListener("click", (e) => {
+  if (e.target.closest && e.target.closest("#req-filter-clear")) {
+    callerFilter = null;
+    if (lastMetrics) render(lastMetrics);
+  }
+});
 
 function facts(el, rows) {
   const key = JSON.stringify(rows);
@@ -1391,7 +1791,7 @@ function definition(line) {
 function blocks(text, ctx, depth = 0) {
   const format = (s, row) => ctx.collect ? (row ? inline(s, true) : "") : inline(s, row, ctx.refs);
   const out = [], lines = text.split("\n");
-  let para = [];
+  let para = [], ones = 0;  // ones: the number shown for the last list item, when every item so far says "1." with a blank line between
   function flush() {
     if (para.length) out.push("<p>" + para.join("<br>") + "</p>");
     para = [];
@@ -1405,6 +1805,8 @@ function blocks(text, ctx, depth = 0) {
     const line = lines[i];
     let m;
     if (!line.trim()) { flush(); continue; }
+    const previous = ones;
+    ones = 0;
 
     // Only the same marker, at least as wide as the opener, can finish a code block.
     if ((m = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/)) && i + 1 < lines.length &&
@@ -1462,15 +1864,13 @@ function blocks(text, ctx, depth = 0) {
     }
     if ((m = line.match(item))) {
       flush();
-      const indent = m[1].length, start = m[2] == null ? null : Number(m[2]);
+      const indent = m[1].length, one = /^[ \t]*1\./.test(line), start = m[2] == null ? null : one ? previous + 1 : Number(m[2]);
       const tag = start == null ? "ul" : "ol";
       out.push("<" + tag + (start != null && start !== 1 ? ' start="' + start + '"' : "") + ">");
-      for (;;) {
-        out.push("<li>");
-        const leadingFence = /^(?:`{3,}[^`]*|~{3,}.*)$/.test(m[3]);
-        if (!leadingFence) out.push(format(m[3]));
+      for (let first = true; ; first = false) {
+        const leadingTilde = /^~{3,}.*$/.test(m[3]);
         // A blank line inside an indented snippet belongs to the item when its next line does.
-        const body = leadingFence ? [m[3]] : [], padding = m[0].length - m[3].length;
+        const body = leadingTilde ? [m[3]] : [], padding = m[0].length - m[3].length;
         for (let next = i + 1; next < lines.length; next++) {
           const offset = lines[next].search(/\S/);
           if (offset < 0) continue;
@@ -1484,8 +1884,18 @@ function blocks(text, ctx, depth = 0) {
           while (end < lines.length && !lines[end].trim()) end++;
           if (end === lines.length) while (i + 1 < end) body.push(lines[++i].slice(padding));
         }
+        // "1. Install: ```bash": a code block that starts on the item's own line and is closed inside the item (#11203).
+        const fence = !leadingTilde && m[3].match(/^(|.*[:：][*_]*[ \t]*)(```[^`\s]*)[ \t]*$/);
+        const close = fence && body.find(part => /^ {0,3}```/.test(part));
+        const boxed = Boolean(close && close.trim() === "```");
+        const streamingLeadingFence = Boolean(!boxed && !leadingTilde && ctx.streaming && /^`{3,}[^`]*$/.test(m[3]) && body.length);
+        if (boxed) body.unshift(" ".repeat(close.indexOf("`")) + fence[2]);
+        else if (streamingLeadingFence) body.unshift(m[3]);
+        out.push("<li>");
+        if (!leadingTilde && !streamingLeadingFence) out.push(format(boxed ? fence[1] : m[3]));
         if (body.length) out.push(nested(body));
         out.push("</li>");
+        ones = one && first ? start : 0;
         m = i + 1 < lines.length && lines[i + 1].match(item);
         if (!m || rule.test(lines[i + 1]) || m[1].length !== indent || (m[2] == null) !== (start == null)) break;
         i++;
@@ -1536,7 +1946,15 @@ function samplingUntouched(s) {
   const t = +s.temperature;
   return t === DEFAULTS.temperature && +s.top_p === DEFAULTS.top_p && +s.top_k === DEFAULTS.top_k;
 }
-let settings = {...DEFAULTS, ...store.get("sampling", {})};
+const rawSampling = store.get("sampling", {});
+const savedSampling = rawSampling && typeof rawSampling === "object" && !Array.isArray(rawSampling) ? rawSampling : {};
+const legacyThinking = savedThinking(savedSampling.thinking);
+let settings = {
+  ...DEFAULTS, ...savedSampling,
+  // An absent value stays absent on Muse Apply. Inkling defaults to low and Qwen to high, even in the same tab.
+  thinking: legacyThinking,
+  museThinking: thinkingRadioValue(savedThinking(savedSampling.museThinking) || legacyThinking, "muse"),
+};
 // Only unversioned settings can contain the old automatic 0.6 default.
 if (!settings.samplingVersion && +settings.temperature === OLD_DEFAULT_TEMPERATURE &&
     samplingUntouched({...settings, temperature:DEFAULTS.temperature})) settings.temperature = DEFAULTS.temperature;
@@ -1905,7 +2323,7 @@ function qwen4CacheKey(family, model, effort) {
 }
 function canReplayQwen4Reply(m) {
   const prev = qwen4CacheReplies.get(m);
-  const key = qwen4CacheKey(health && health.family, health && health.model, thinkingForFamily(settings.thinking));
+  const key = qwen4CacheKey(health && health.family, health && health.model, effortForFamily(settings));
   return !!prev && !!key && prev.key === key && prev.text === m.text && prev.reasoning === m.reasoning &&
          !m.stopped && !m.interrupted && !m.error && !m.fromThinking && !(m.tools || []).length;
 }
@@ -2092,11 +2510,15 @@ function syncSend() {
   if (pending) updatePendingAction();
   $("composer").setAttribute("aria-busy", String(reading));
   $("image-mode").disabled = chatsLoading || hasFileIssue() || !!panel || !!pending || !!busy || !!attachments.length;
-  $("send-btn").disabled = chatsLoading || !!busy?.settling || hasFileIssue() || (imageMode && !health.image_generation) || reading || !!panel || (!!busy && (busy.image || !!pending || !parksWhileBusy())) ||
+  $("send-btn").disabled = health === unknownModel || chatsLoading || !!busy?.settling || hasFileIssue() || (imageMode && !health.image_generation) || reading || !!panel || (!!busy && (busy.image || !!pending || !parksWhileBusy())) ||
     (!$("input").value.trim() && !attachments.length);
   syncFileAction();
 }
 async function send(payload) {
+  if (health === unknownModel) {
+    if (payload) returnToComposer(payload);
+    return;
+  }
   if (chatsLoading || busy?.image || (!payload && (readingFiles() || hasFileIssue())) || busy?.settling) return;
   if (!payload && imageMode) return generateImage();
   const own = !payload;
@@ -2127,7 +2549,7 @@ async function send(payload) {
 const canFinishFromThinking = (m) => StrataHistory.canFinishFromThinking(messages, m, !!busy);
 const finishMessages = (m) => [...apiMessages(), StrataHistory.finishTurn(m.reasoning)];
 function finishFromThinking(m) {
-  if (panel || pending || chatsLoading || !canFinishFromThinking(m)) return;
+  if (health === unknownModel || panel || pending || chatsLoading || !canFinishFromThinking(m)) return;
   clearUndo();
   return generateReply({into: m});
 }
@@ -2200,9 +2622,8 @@ async function generateReply(opts = {}) {
   if (staged) saveDraft();
 
   const body = {model: health.model, messages: finishing ? finishMessages(m) : apiMessages(), stream: true,
-                reasoning_effort: finishing ? "none" : settings.thinking};
+                reasoning_effort: finishing ? "none" : effortForFamily(settings)};
   body.strata_conversation_id = reasoningScope(messages);
-  if (!finishing) body.reasoning_effort = thinkingForFamily(settings.thinking);
   if (!(settings.temperature > 0)) {
     body.temperature = 0;
   } else if (!samplingUntouched(settings)) {
@@ -2241,6 +2662,7 @@ async function generateReply(opts = {}) {
     saveChat({interrupted:true});
   };
   const onHidden = () => { if (document.hidden) checkpoint(); };
+  window.addEventListener("beforeunload", checkpoint);   // pagehide is too late for the chat list: it reads before it writes
   window.addEventListener("pagehide", checkpoint);
   document.addEventListener("visibilitychange", onHidden);
   updateAssistant(el, m, true);
@@ -2353,6 +2775,7 @@ async function generateReply(opts = {}) {
     }
   } finally {
     clearTimeout(checkpointTimer);
+    window.removeEventListener("beforeunload", checkpoint);
     window.removeEventListener("pagehide", checkpoint);
     document.removeEventListener("visibilitychange", onHidden);
   }
@@ -2380,7 +2803,7 @@ async function generateReply(opts = {}) {
   if (frame) cancelAnimationFrame(frame);
   busy.settling = true;
   updateAssistant(el, m, false);
-  const committed = await saveChat();
+  const committed = (!finishing || !m.error || m.text.trim() || m.tools?.length) ? await saveChat() : true;
   busy.release?.();
   if (!committed && listOn && failures.get(chatId) === "conflict") await preserveConflict(true);
   busy = null;
@@ -2955,8 +3378,8 @@ const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
 function loadDrawer(s = settings) {
   syncThinkingUI();
-  const curThink = thinkingRadioValue(s.thinking);
-  for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === curThink));
+  lockThinking(health === unknownModel);
+  loadThinking(s);
   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
   $("s-max").value = s.max; $("s-seed").value = s.seed;
   $("s-math").setAttribute("aria-checked", String(!!s.math));
@@ -2987,14 +3410,9 @@ async function loadShared() {
 }
 function sharedDefaults(s) {
   const fam = typeof health !== "undefined" && health ? health.family : null;
-  const v = s.thinking, off = v === "none" || v === "no_think" || v === "off", max = v === "max" || v === "xhigh";
-  const eff = typeof thinkingForFamily === "function" ? thinkingForFamily(v, fam)
-    : fam === "hy4" ? (off ? "none" : max ? "max" : "high")
-    : (fam === "hy4-flash" || fam === "nemochonk") ? (off ? "none" : v === "low" ? "low" : max ? "max" : "high")
-    : fam === "deepseek41" ? (off ? "none" : max ? "max" : (v === "low" || v === "medium" ? v : "high"))
-    : fam === "qwen4" ? (off ? "none" : v === "low" ? "low" : max ? "xhigh" : "high")
-    : fam === "muse" ? (off || v === "low" ? "low" : v === "medium" ? "medium" : max ? "xhigh" : "high")
-    : (max ? "high" : (v || "high"));
+  const eff = typeof effortForFamily === "function" ? effortForFamily(s, true)
+    : typeof thinkingForFamily === "function" ? thinkingForFamily(fam === "muse" ? s.museThinking ?? s.thinking : s.thinking, fam)
+    : (s.thinking === "max" ? "high" : (s.thinking || "high"));
   const d = {reasoning_effort: eff};
   if (!(+s.temperature > 0)) d.temperature = 0;
   else if (!samplingUntouched(s)) Object.assign(d, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
@@ -3027,8 +3445,9 @@ function outputs() {
   $("o-topp").textContent = (+$("s-topp").value).toFixed(2);
   $("o-topk").textContent = $("s-topk").value;
   const sel = segValue("s-thinking");
-  $("o-thinking").textContent = sel ? {none: tr("drawer.thinkNone", "answers right away"), low: tr("drawer.thinkLow", "short"),
-    medium: tr("drawer.thinkMedium", "medium"), high: tr("drawer.thinkHigh", "thorough (default)"),
+  $("o-thinking").textContent = health === unknownModel ? tr("model.waiting", "Waiting for the server") : sel ? {none: tr("drawer.thinkNone", "answers right away"), low: tr("drawer.thinkLow", "short"),
+    medium: tr("drawer.thinkMedium", "medium"),
+    high: health.family === "inkling2" ? tr("drawer.high", "High") : tr("drawer.thinkHigh", "thorough (default)"),
     max: tr("drawer.thinkMax", "maximum")}[sel] : "";
   const busyMode = segValue("s-busy");
   $("o-busy").textContent = {wait: tr("drawer.busyWaitNote", "Send is off until the answer is done, as before."),
@@ -3042,6 +3461,7 @@ function outputs() {
 for (const group of [$("s-thinking"), $("s-busy")]) {
   group.onclick = e => {
     if (e.target.getAttribute("role") !== "radio") return;
+    if (group === $("s-thinking")) drawerThinking = e.target.dataset.v;
     for (const x of group.children) x.setAttribute("aria-checked", String(x === e.target));
     outputs();
   };
@@ -3064,13 +3484,20 @@ for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
 for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit"]) {
   $(id).onclick = () => $(id).setAttribute("aria-checked", String($(id).getAttribute("aria-checked") !== "true"));
 }
-$("s-reset").onclick = () => loadDrawer(DEFAULTS);
+$("s-reset").onclick = () => {
+  // Clearing the shared override restores each family's own default on subsequent switches.
+  if (health !== unknownModel) loadDrawer({...DEFAULTS, thinking: undefined, museThinking: DEFAULTS.thinking});
+};
 $("s-apply").onclick = async () => {
-  if (chatsLoading || !$("s-max").reportValidity() || !$("s-seed").reportValidity()) return;
+  if (health === unknownModel || chatsLoading || !$("s-max").reportValidity() || !$("s-seed").reportValidity()) return;
   const prev = settings;
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
-  settings = {thinking: segValue("s-thinking") || "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
+  const generation = healthEpoch;
+  const muse = health.family === "muse";
+  // Keep an unedited legacy effort even if this family's radio group can only display a lower level.
+  settings = {thinking: muse ? prev.thinking : drawerThinking, museThinking: muse ? drawerThinking : prev.museThinking,
+              temperature: +$("s-temp").value, top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
@@ -3101,9 +3528,8 @@ $("s-apply").onclick = async () => {
   }
   const share = checked("s-share");
   openDrawer(false);
-  if (!$("s-share").disabled && (share || sharedOn)) {
+  if (generation === healthEpoch && !$("s-share").disabled && (share || sharedOn)) {
     savingShared = true;
-    const generation = healthEpoch;
     try {
       const current = await saveShared(share, settings);
       if (authBlocked || generation !== healthEpoch) return;
@@ -3132,6 +3558,7 @@ const urlLang = new URLSearchParams(location.search).get("lang");
 $("lang").innerHTML = StrataI18n.LANGUAGES.map(([code, name]) => `<option value="${esc(code)}">${esc(name)}</option>`).join("");
 function showLanguage() {
   $("lang").value = StrataI18n.lang;
+  lastTipContent = null;
   renderEmptyChat();
   setImageMode(imageMode);
   setSidebar(sidebarOpen, false);

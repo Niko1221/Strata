@@ -74,6 +74,8 @@ template sycl::event moe3<RawIQ3_XXS, RawIQ3_XXS>(sycl::queue&, int, int, const 
 template sycl::event moe3<RawIQ3_S, RawIQ3_S>(sycl::queue&, int, int, const Moe3Layer*, const uint8_t*, const std::vector<sycl::event>&, int);
 template sycl::event moe3<RawIQ3_S, RawIQ4_NL_Q4>(sycl::queue&, int, int, const Moe3Layer*, const uint8_t*, const std::vector<sycl::event>&, int);
 template sycl::event moe3<RawIQ4_NL_Q4, RawIQ4_NL_Q4>(sycl::queue&, int, int, const Moe3Layer*, const uint8_t*, const std::vector<sycl::event>&, int);
+template sycl::event moe3<RawIQ4_XS_Q4, RawQ4_K>(sycl::queue&, int, int, const Moe3Layer*, const uint8_t*, const std::vector<sycl::event>&, int);
+template sycl::event moe3<RawIQ4_XS_Q4, RawIQ4_XS_Q4>(sycl::queue&, int, int, const Moe3Layer*, const uint8_t*, const std::vector<sycl::event>&, int);
 
 // Activation quantizers: Q4_K -> Act::Q8_K; Q4_0 -> Act::Q8_0.
 template sycl::event quantize2<Q4_K>(sycl::queue&, const ActArgs&, const int32_t*, const Deps&);

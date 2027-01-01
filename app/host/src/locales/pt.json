@@ -3507,8 +3507,8 @@
   "s9216": "Compartilhar na rede local",
   "s9217": "Alterne entre as versões instaladas do motor ou remova as que não estiver usando.",
   "s9218": "Há um modelo em execução. Descarregue-o primeiro em Modelos e tente novamente.",
-  "s9219": "Recomendado · 99,9% da qualidade base",
-  "s9220": "Quase sem perdas · 99,8% da qualidade base",
+  "s9219": "Modo peer NVLink",
+  "s9220": "Compartilhar especialistas, camadas densas e cabeça de saída diretamente entre as duas placas NVIDIA via NVLink P2P em vez de divisão por camadas.",
   "s9221": "Equilibrado · 98,7% de qualidade (~95% em 32 GB de VRAM)",
   "s9222": "Compacto · cabe em 32 GB de VRAM",
   "s9223": "Recomendado · 26,2 GiB, cabe com folga em 32 GB de VRAM",
@@ -3705,5 +3705,6 @@
   "s9010h": "Suas próprias regras são longas demais para este modelo. Ele lê os primeiros {0} de {1} caracteres e é informado de onde está o resto.",
   "s9010i": "As regras em {0} são longas demais para este modelo. Ele lê os primeiros {1} de {2} caracteres e é informado de onde está o resto.",
   "s9010j": "O sistema não permitiu que o Strata executasse ou acessasse os arquivos do motor.",
-  "s9010k": "Verifique as permissões de arquivo e as opções de montagem das suas pastas do Strata e de modelos e tente novamente."
+  "s9010k": "Verifique as permissões de arquivo e as opções de montagem das suas pastas do Strata e de modelos e tente novamente.",
+  "exportAsMarkdown": "Exportar como Markdown"
 }

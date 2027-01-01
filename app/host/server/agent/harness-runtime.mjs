@@ -10,12 +10,12 @@
  * route change while idle), never a way to implement Stop.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { identifyHarness, verifyComponent } from './strata-runtime.mjs';
 import { sameLine } from './plugins/strata-log.mjs';
 import { externalEnvironment } from '../external-env.mjs';
-import { utf8Script } from '../powershell-utf8.mjs';
+import { win32BridgeSync } from '../win32-bridge.mjs';
 
 const URL_PATTERN = /http:\/\/127\.0\.0\.1:(\d+)\/\?token=([A-Za-z0-9_-]+)/;
 
@@ -25,7 +25,7 @@ const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
  * Names the agent and its shell tools need to behave like a normal user process. The proxy names are the person's own door to the
  * internet: without them the agent's web fetch goes direct and fails where direct access is blocked (issue #6358).
  */
-const KEEP = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(\(X86\))?|PROGRAMW6432|COMMONPROGRAMFILES(\(X86\))?|USERNAME|USERDOMAIN|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL|TERM|SHELL|USER|LOGNAME|XDG_.*|SYSTEMDRIVE|PSMODULEPATH|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|NODE_USE_ENV_PROXY|PYTHONUTF8|PYTHONIOENCODING)$/i;
+const KEEP = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(\(X86\))?|PROGRAMW6432|COMMONPROGRAMFILES(\(X86\))?|USERNAME|USERDOMAIN|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL|TERM|SHELL|USER|LOGNAME|XDG_.*|SYSTEMDRIVE|PSMODULEPATH|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|NODE_USE_ENV_PROXY|PYTHONUTF8|PYTHONIOENCODING|STRATA_WIN32_OEMCP|STRATA_WIN32_ACP)$/i;
 
 /**
  * A proxy address with a user name or password in it (http://user:pass@host:port) is a credential. The agent's shell tools and the model it talks to
@@ -53,7 +53,8 @@ export function agentEnvironment(base = process.env, extra = {}) {
   if (hasProxy && !hasNodeUseEnvProxy) out.NODE_USE_ENV_PROXY = '1';
   // DSH_PERMISSION_MODE is the composition default for a session no chat mode has touched (a child agent, a
   // seeded session): the strictest sandbox, which matches the Manual preset, never the Harness's wider default.
-  const windows = process.platform === 'win32' ? { PSExecutionPolicyPreference: 'Bypass', PYTHONUTF8: '1' } : {};
+  // Never inject PSExecutionPolicyPreference=Bypass globally (#12270).
+  const windows = process.platform === 'win32' ? { PYTHONUTF8: '1' } : {};
   return { ...windows, ...out, DSH_TELEMETRY_DISABLED: '1', DSH_PERMISSION_MODE: 'read-only', NODE_USE_SYSTEM_CA: '1', ...extra };
 }
 
@@ -73,20 +74,34 @@ export function resolveHarness({ env = process.env, componentsDir = null, bundle
     : null;
   const candidates = [env.STRATA_HARNESS_DIR, bundledDir, componentsDir ? join(componentsDir, 'harness') : null, installedDir].filter(Boolean);
   if (!candidates.length) return { ok: false, reason: 'The agent component (DeepSeek Harness) is not installed.' };
+  let firstFailure = null;
   for (const dir of candidates.map(c => resolve(c))) {
     // A source checkout keeps the CLI in apps/cli; the installer's pruned production copy IS the CLI package.
     const nested = join(dir, 'apps', 'cli', 'lib', 'bin.js');
     const bin = existsSync(nested) ? nested : join(dir, 'lib', 'bin.js');
     if (!existsSync(bin)) continue;
-    if (!existsSync(join(dir, 'node_modules'))) return { ok: false, reason: `The agent component at ${dir} has no installed dependencies.` };
+    if (!existsSync(join(dir, 'node_modules'))) {
+      // Do not fail early if a subsequent candidate (e.g. bundledDir or installedDir) is intact (#12731).
+      firstFailure ??= { ok: false, reason: `The agent component at ${dir} has no installed dependencies.` };
+      continue;
+    }
     let version = null;
     try { version = JSON.parse(readFileSync(existsSync(nested) ? join(dir, 'apps', 'cli', 'package.json') : join(dir, 'package.json'), 'utf8')).version ?? null; } catch { /* version is informational */ }
     try {
       const strata = identifyHarness(dir);
       return { ok: true, dir, bin, version, ...(strata && { strata }) };
-    } catch { return { ok: false, reason: 'The agent component is damaged or incompatible. Install the matching Strata Harness.' }; }
+    } catch {
+      firstFailure ??= { ok: false, reason: 'The agent component is damaged or incompatible. Install the matching Strata Harness.' };
+      continue;
+    }
   }
-  return { ok: false, reason: `The agent component was not found at ${candidates.join(' or ')}. Install or repair it.` };
+  return firstFailure ?? { ok: false, reason: `The agent component was not found at ${candidates.join(' or ')}. Install or repair it.` };
+}
+
+// Windows Node 24.12.0 can leave non-ASCII paths behind after rmSync (Strata #7633 / #10121).
+// These records are files. A direct unlink tolerates only an already missing record.
+export function removeRecordFile(path) {
+  try { unlinkSync(path); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
 }
 
 export class HarnessProcess {
@@ -154,7 +169,7 @@ export class HarnessProcess {
       this.exited = { code, signal };
       if (this.pidFile) {
         try {
-          if (JSON.parse(readFileSync(this.pidFile, 'utf8')).pid === child.pid) rmSync(this.pidFile, { force: true });
+          if (JSON.parse(readFileSync(this.pidFile, 'utf8')).pid === child.pid) removeRecordFile(this.pidFile);
         } catch { /* No record, or replaced by another process. */ }
       }
       writeLog();
@@ -222,18 +237,18 @@ export function confirmedOffline(pidFile) {
     try { process.kill(pid, 0); return false; }
     catch (e) { if (e.code !== 'ESRCH') return false; }
     if (readFileSync(pidFile, 'utf8') !== record) return false;
-    rmSync(pidFile);
+    removeRecordFile(pidFile);
     return true;
   } catch { return false; }
 }
 
 /** The command line of a running process, or null. Used only to confirm a recorded PID is still our agent. */
-function commandLineOf(pid) {
+export function commandLineOf(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === 'win32') {
-    // by its place: without System32 on PATH the leftover Harness would stay, and its record would be gone
-    const r = spawnSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', utf8Script(`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`)], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
-    return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+    const info = win32BridgeSync(`/shell/win32/process-info?pid=${pid}`);
+    const cmd = info?.ok && Array.isArray(info.procs) ? String(info.procs[0]?.command ?? '').trim() : '';
+    return cmd || null;
   }
   const r = spawnSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' });
   return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null;
@@ -244,12 +259,12 @@ function commandLineOf(pid) {
  * writer locks, so the next start could not resume a chat. The agent records its PID; at the next start
  * a recorded PID is stopped only when it is still a `dsh` web launch (never a reused PID).
  */
-export function stopStaleAgent(pidFile) {
+export function stopStaleAgent(pidFile, { commandLine = commandLineOf } = {}) {
   if (!existsSync(pidFile)) return null;
   let pid = null;
   try { pid = Number(JSON.parse(readFileSync(pidFile, 'utf8')).pid); } catch { /* unreadable record */ }
-  rmSync(pidFile, { force: true });
-  const cmd = commandLineOf(pid);
+  removeRecordFile(pidFile);
+  const cmd = commandLine(pid);
   if (!cmd || !/lib[\\/]bin\.js/.test(cmd) || !/--profile web/.test(cmd)) return null;
   // Without a working taskkill at least the agent itself ends, as in stop().
   try { if (process.platform !== 'win32' || taskkillTree(pid).status !== 0) process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }

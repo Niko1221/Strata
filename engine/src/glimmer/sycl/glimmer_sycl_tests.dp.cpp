@@ -1517,6 +1517,183 @@ void test_w3_gemm2_jobs(sycl::queue& q) {
     sycl::free(d_x, q);
 }
 
+void test_w2_extra_prefill(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
+    if (!w2_prefill_active()) {
+        report("w2_extra_prefill_skip", true, "non-Xe2 or disabled");
+        return;
+    }
+    constexpr int M = 96, N = 128, K = 512;
+    std::mt19937 rng(20261231);
+    std::uniform_real_distribution<float> dist(-0.75f, 0.75f);
+    std::vector<float> hx(static_cast<size_t>(M) * K);
+    for (float& v : hx) v = dist(rng);
+
+    const size_t act_cap = w2_q8k_act2_bytes(M, K);
+    auto* d_x = sycl::aligned_alloc_device<float>(64, hx.size(), q);
+    auto* d_act = sycl::aligned_alloc_device<uint8_t>(64, act_cap, q);
+    auto* d_y = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(M) * N, q);
+    auto* d_scratch = sycl::aligned_alloc_device<uint8_t>(64, 4u * 1024u * 1024u, q);
+    q.memcpy(d_x, hx.data(), hx.size() * sizeof(float)).wait();
+    bool ok_q = launch_w2_quantize_q8k(q, d_x, d_act, act_cap, M, K);
+    q.wait();
+
+    struct Case { int qt; const char* name; float alpha; };
+    const Case cases[] = {
+        {8,  "w2_prefill_q8_0",   1.0f},
+        {11, "w2_prefill_q3_k",   1.0f},
+        {40, "w2_prefill_nvfp4",  0.73f},
+        {42, "w2_prefill_q2_0",   1.0f},
+    };
+    for (const auto& c : cases) {
+        std::vector<uint8_t> hw;
+        fill_random_quant_weights(c.qt, N, K, hw, 8800u + static_cast<uint32_t>(c.qt));
+        const size_t rb = row_byte_size(static_cast<uint32_t>(c.qt), K);
+        std::vector<float> w_ref(static_cast<size_t>(N) * K);
+        for (int r = 0; r < N; ++r) dequant_row(c.qt, hw.data() + static_cast<size_t>(r) * rb, w_ref.data() + static_cast<size_t>(r) * K, K);
+
+        auto* d_w = sycl::aligned_alloc_device<uint8_t>(256, hw.size(), q);
+        q.memcpy(d_w, hw.data(), hw.size()).wait();
+        bool ok = ok_q && launch_repack_soa16(q, c.qt, d_w, d_scratch, 4u * 1024u * 1024u, K, N);
+        ok &= launch_w2_kquant_prefill_soa16(q, c.qt, d_w, d_act, d_y, M, N, K, c.alpha);
+        q.wait_and_throw();
+
+        std::vector<float> got(static_cast<size_t>(M) * N);
+        q.memcpy(got.data(), d_y, got.size() * sizeof(float)).wait();
+
+        double num = 0.0, den = 0.0;
+        for (int t = 0; t < M; ++t) {
+            for (int r = 0; r < N; ++r) {
+                double ref = 0.0;
+                for (int k = 0; k < K; ++k) ref += static_cast<double>(w_ref[static_cast<size_t>(r) * K + k]) * hx[static_cast<size_t>(t) * K + k];
+                ref *= static_cast<double>(c.alpha);
+                const double g = static_cast<double>(got[static_cast<size_t>(t) * N + r]);
+                if (!std::isfinite(g)) { ok = false; break; }
+                num += (g - ref) * (g - ref);
+                den += ref * ref;
+            }
+        }
+        const double rel_l2 = std::sqrt(num / std::max(den, 1e-30));
+        char det[96];
+        std::snprintf(det, sizeof(det), "rel_l2=%.2e alpha=%.2f", rel_l2, c.alpha);
+        report(c.name, ok && rel_l2 < 1.5e-2, det);
+        sycl::free(d_w, q);
+    }
+    sycl::free(d_scratch, q);
+    sycl::free(d_y, q);
+    sycl::free(d_act, q);
+    sycl::free(d_x, q);
+    (void)tbl;
+}
+
+void test_paged_split_kv(sycl::queue& q) {
+    constexpr int B = 4, n_head = 32, n_kv = 2, head_dim = 128, page_size = 64, max_pages = 8, total_pages = 32;
+    constexpr int q_dim = n_head * head_dim, kv_dim = n_kv * head_dim;
+    std::mt19937 rng(11903);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+    std::vector<float> h_q(B * q_dim), h_gate(B * q_dim);
+    for (float& v : h_q) v = dist(rng);
+    for (float& v : h_gate) v = dist(rng);
+    std::vector<uint16_t> h_k(static_cast<size_t>(total_pages) * page_size * kv_dim);
+    std::vector<uint16_t> h_v(static_cast<size_t>(total_pages) * page_size * kv_dim);
+    for (auto& v : h_k) v = sycl::bit_cast<uint16_t>(sycl::half(dist(rng)));
+    for (auto& v : h_v) v = sycl::bit_cast<uint16_t>(sycl::half(dist(rng)));
+
+    std::vector<int32_t> h_sids = {0, 1, 2, 3};
+    std::vector<int32_t> h_spos = {65, 191, 319, 447};
+    std::vector<int32_t> h_pt(B * max_pages, 0);
+    for (int s = 0; s < B; ++s) {
+        for (int p = 0; p < max_pages; ++p) h_pt[s * max_pages + p] = (s * max_pages + p) % total_pages;
+    }
+
+    auto* d_q = sycl::aligned_alloc_device<float>(64, h_q.size(), q);
+    auto* d_gate = sycl::aligned_alloc_device<float>(64, h_gate.size(), q);
+    auto* d_k = sycl::aligned_alloc_device<uint16_t>(64, h_k.size(), q);
+    auto* d_v = sycl::aligned_alloc_device<uint16_t>(64, h_v.size(), q);
+    auto* d_sids = sycl::malloc_device<int32_t>(B, q);
+    auto* d_spos = sycl::malloc_device<int32_t>(B, q);
+    auto* d_pt = sycl::malloc_device<int32_t>(h_pt.size(), q);
+    auto* d_o1 = sycl::aligned_alloc_device<float>(64, h_q.size(), q);
+    auto* d_o4 = sycl::aligned_alloc_device<float>(64, h_q.size(), q);
+    auto* d_po = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(B) * n_head * 8u * head_dim, q);
+    auto* d_pm = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(B) * n_head * 8u, q);
+    auto* d_pl = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(B) * n_head * 8u, q);
+
+    q.memcpy(d_q, h_q.data(), h_q.size() * sizeof(float));
+    q.memcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float));
+    q.memcpy(d_k, h_k.data(), h_k.size() * sizeof(uint16_t));
+    q.memcpy(d_v, h_v.data(), h_v.size() * sizeof(uint16_t));
+    q.memcpy(d_sids, h_sids.data(), B * sizeof(int32_t));
+    q.memcpy(d_spos, h_spos.data(), B * sizeof(int32_t));
+    q.memcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t)).wait();
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    launch_gqa_paged_batched_decode(q, KvCacheFmt::Fp16, d_q, d_k, d_v, d_gate, d_o1,
+                                    d_sids, d_spos, d_pt, max_pages, page_size,
+                                    B, n_head, n_kv, head_dim, 0, 0, scale, nullptr, nullptr, nullptr, nullptr, 1);
+    launch_gqa_paged_batched_decode(q, KvCacheFmt::Fp16, d_q, d_k, d_v, d_gate, d_o4,
+                                    d_sids, d_spos, d_pt, max_pages, page_size,
+                                    B, n_head, n_kv, head_dim, 0, 0, scale, nullptr, d_po, d_pm, d_pl, 4);
+    q.wait_and_throw();
+
+    std::vector<float> o1(h_q.size()), o4(h_q.size());
+    q.memcpy(o1.data(), d_o1, o1.size() * sizeof(float));
+    q.memcpy(o4.data(), d_o4, o4.size() * sizeof(float)).wait();
+    float max_err = 0.0f;
+    for (size_t i = 0; i < o1.size(); ++i) {
+        if (!std::isfinite(o4[i])) { max_err = INFINITY; break; }
+        max_err = std::max(max_err, std::fabs(o1[i] - o4[i]));
+    }
+    for (auto* p : {d_q, d_gate, d_o1, d_o4, d_po, d_pm, d_pl}) sycl::free(p, q);
+    sycl::free(d_k, q); sycl::free(d_v, q);
+    sycl::free(d_sids, q); sycl::free(d_spos, q); sycl::free(d_pt, q);
+    char det[64];
+    std::snprintf(det, sizeof(det), "max_err=%.2e", max_err);
+    report("paged_split_kv_pr11903", max_err < 1e-4f, det);
+}
+
+void test_sampling_fast_parity() {
+    using namespace strata::glimmer::sycl_sampling;
+    std::mt19937 rng(20261231);
+    std::normal_distribution<float> norm(0.0f, 3.0f);
+    std::vector<float> lg(4096);
+    for (float& x : lg) x = norm(rng);
+    lg[1234] = 18.0f;
+    lg[42] = 17.5f;
+    lg[777] = 16.9f;
+    bool ok = true;
+    for (int top_k : {0, 20, 300}) {
+        for (float top_p : {0.95f, 1.0f}) {
+            for (float min_p : {0.0f, 0.05f}) {
+                std::vector<Candidate> fast;
+                filter_distribution_fast(lg.data(), static_cast<int>(lg.size()), 1.0f, top_k, top_p, min_p, fast);
+                auto ref = select_logits(lg.data(), static_cast<int>(lg.size()), top_k, 1.0f);
+                double sum = 0.0;
+                for (auto& c : ref) { c.p = std::exp(c.p); sum += c.p; }
+                for (auto& c : ref) c.p = static_cast<float>(c.p / sum);
+                if (min_p > 0.0f && !ref.empty()) {
+                    const float th = min_p * ref[0].p;
+                    size_t k = 1; while (k < ref.size() && ref[k].p >= th) ++k; ref.resize(k);
+                }
+                if (top_p < 1.0f && !ref.empty()) {
+                    double cum = 0.0; size_t k = 0;
+                    for (; k < ref.size(); ++k) { cum += ref[k].p; if (cum >= top_p) { ++k; break; } }
+                    ref.resize(std::max<size_t>(1, k));
+                }
+                double fsum = 0.0; for (const auto& c : ref) fsum += c.p;
+                for (auto& c : ref) c.p = static_cast<float>(c.p / fsum);
+                std::vector<float> pf(lg.size(), 0.0f), pr(lg.size(), 0.0f);
+                for (const auto& c : fast) pf[static_cast<size_t>(c.id)] = c.p;
+                for (const auto& c : ref)  pr[static_cast<size_t>(c.id)] = c.p;
+                for (size_t i = 0; i < lg.size(); ++i) {
+                    if (std::fabs(pf[i] - pr[i]) > 1e-5f) ok = false;
+                }
+            }
+        }
+    }
+    report("sampling_fast_202k_parity", ok);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1557,6 +1734,9 @@ int main(int argc, char** argv) {
     test_bmg_conversions(q);
     test_solo_attention(q);
     test_w3_gemm2_jobs(q);
+    test_w2_extra_prefill(q, tbl);
+    test_paged_split_kv(q);
+    test_sampling_fast_parity();
 
     if (do_spills) {
         const size_t total_spill = sycl_rt::audit_all_bundle_spills(0, true);
