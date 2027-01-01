@@ -17,12 +17,19 @@ test('each workspace row has a New chat button that starts a chat in that worksp
   assert.match(button[1], /setFolders\(f => \(\{ \.\.\.f, \[w\.id\]: true \}\)\)/, 'the workspace opens so the new chat shows');
 });
 
-test('three actions on a workspace row sit side by side, not on top of each other', () => {
-  const css = src('styles/liquid.css').replace(/\r\n/g, '\n');
-  const right = n => Number(new RegExp(`\\.ws__row > \\.st-btn--icon:nth-last-child\\(${n}\\) \\{\\n  right: (\\d+)px;`).exec(css)?.[1]);
-  const spots = [2, right(2), right(3)];            // Remove (last), Rename, New chat; a button is 28px wide
-  assert.deepEqual(spots, [2, 30, 58]);
-  assert.ok(spots[1] - spots[0] >= 28 && spots[2] - spots[1] >= 28, 'each button clears the next');
+test('workspace actions share a flex row on hover and keyboard focus', () => {
+  const actions = /<div className="ws__actions">([\s\S]*?)<\/div>/.exec(src('app/Sidebar.tsx'));
+  assert.ok(actions, 'workspace action group exists');
+  const icons = [...actions[1].matchAll(/<IconBtn name="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(icons, ['new-chat', 'pencil', 'x']);
+
+  const css = src('styles/liquid.css');
+  assert.doesNotMatch(css, /\.ws__actions\s*\{[^}]*flex-(?:direction|flow):\s*column/);
+  for (const state of ['hover', 'focus-within']) {
+    const selector = new RegExp(String.raw`\.ws__row:${state}\s+\.ws__actions\s*(?:,[^{]+)?\{([^}]*)\}`);
+    assert.match(selector.exec(css)?.[1] ?? '', /display:\s*flex\b/, state);
+  }
+  assert.match(css, /\.ws__actions\s*>\s*\.st-btn--icon\s*\{[^}]*flex-shrink:\s*0\b/);
 });
 
 test('the chat is started in the active workspace (the rule the button relies on)', () => {
