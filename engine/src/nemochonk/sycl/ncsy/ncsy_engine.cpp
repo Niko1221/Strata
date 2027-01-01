@@ -3330,16 +3330,21 @@ void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlo
     }
     const bool borrowed = (n >= 2048 && !all_cb) ? pp_borrow_begin(n) : false;
     int done = 0;
+    int last_n = 0;
     while (done < n) {
         const int c = std::min(CH, n - done);
         const bool last = (done + c == n);
+        last_n = c;
         prefill_chunk(ids + done, c, last, last ? std::min(nlog, std::min(c, 64)) : 0);
         done += c;
     }
     if (borrowed) pp_borrow_end();
     if (out) {
-        out->resize(static_cast<size_t>(std::min(nlog, 64)) * V);
-        q.memcpy(out->data(), logits, out->size() * 4).wait();
+        // Only the final chunk produces logits.  If it has fewer than nlog rows,
+        // the remaining rows in logits are stale and must not be exposed to callers.
+        const int rows = std::min(nlog, std::min(last_n, 64));
+        out->resize(static_cast<size_t>(rows) * V);
+        if (rows > 0) q.memcpy(out->data(), logits, out->size() * 4).wait();
     } else if (n > 8) q.wait();  // prefill chunks wait for honest PP timing; decode & verify T=1..8 immediately follow with argmax_rows + pinned readback!
 }
 

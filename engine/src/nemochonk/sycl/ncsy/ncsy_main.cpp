@@ -1308,19 +1308,20 @@ int main(int argc, char** argv) {
                 std::vector<float> lg;
                 const int nlog = std::min<int>(64, static_cast<int>(ids.size()));
                 E.forward(ids.data(), static_cast<int>(ids.size()), &lg, nlog);
+                const int logged = static_cast<int>(lg.size() / V);
                 t1 = now_s();
-                // the prompt positions: top-64 per logged position
+                // The final chunk may produce fewer rows than the requested cap.
                 if (df) {
-                    int32_t hdr[3] = {static_cast<int32_t>(name.size()), nlog, static_cast<int32_t>(ids.size())};
+                    int32_t hdr[3] = {static_cast<int32_t>(name.size()), logged, static_cast<int32_t>(ids.size())};
                     std::fwrite(hdr, 4, 3, df);
                     std::fwrite(name.data(), 1, name.size(), df);
-                    for (int r = 0; r < nlog; ++r) {
+                    for (int r = 0; r < logged; ++r) {
                         int32_t tid[64]; float tv[64], lse;
                         topk64(lg.data() + static_cast<size_t>(r) * V, V, tid, tv, &lse);
                         std::fwrite(tid, 4, 64, df); std::fwrite(tv, 4, 64, df); std::fwrite(&lse, 4, 1, df);
                     }
                 }
-                int32_t nxt = E.next_token_greedy_from(lg.data() + static_cast<size_t>(nlog - 1) * V);
+                int32_t nxt = E.next_token_greedy_from(lg.data() + static_cast<size_t>(logged - 1) * V);
                 gens.push_back(nxt);
                 t2 = now_s();
                 for (int g = 1; g < gen; ++g) {
