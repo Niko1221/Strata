@@ -1449,6 +1449,7 @@ void FileExpertSource::io_stop() {
     {
         std::lock_guard<std::mutex> lk(io_mu_);
         io_quit_ = true;
+        io_demand_q_.clear();
         io_q_.clear();
         io_jobs_.clear();
         io_q_bytes_ = 0;
@@ -1463,32 +1464,44 @@ void FileExpertSource::io_stop() {
     io_fds_.clear();
     io_pf_ = false;
     io_quit_ = false;
+    io_gen_ = 0;
+    io_cursor_.store(0, std::memory_order_relaxed);
 }
 
 void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
     {
         std::lock_guard<std::mutex> lk(io_mu_);
-        if (io_q_.size() >= 512) {   // the predictions run ahead of the reads: the oldest are the stalest
-            io_q_.pop_front();
-            io_pf_dropped_.fetch_add(1, std::memory_order_relaxed);
+        if (!ahead) {
+            io_demand_q_.emplace_back((int32_t) layer, (int32_t) expert);
+        } else {
+            if (io_q_.size() >= 512) {   // the predictions run ahead of the reads: the oldest are the stalest
+                io_q_.pop_front();
+                io_pf_dropped_.fetch_add(1, std::memory_order_relaxed);
+            }
+            const uint32_t gen = (uint32_t) (io_cursor_.load(std::memory_order_acquire) >> 32);
+            io_q_.push_back({(int32_t) layer, (int32_t) expert, gen});
         }
-        io_q_.emplace_back((int32_t) layer, (int32_t) expert | (ahead ? kIoAhead : 0));
     }
     io_cv_.notify_one();
 }
 
-// A read-ahead worker: takes a predicted (layer, expert), skips it when its pages are cached or it is already
+// A read-ahead worker: takes a demand or predicted (layer, expert), skips it when its pages are cached or it is already
 // staged, and otherwise reads the whole blob into a staging buffer (copy_from_files preads what is not cached).
 void FileExpertSource::io_worker() {
     strata::platform::name_this_thread("strata-io");
     for (;;) {
-        int32_t layer, expert;
+        int32_t layer = 0, expert = 0;
         bool ahead = true;   // a prediction (marked for the used / unused count), not a layer's own demand read
         {
             std::unique_lock<std::mutex> lk(io_mu_);
-            io_cv_.wait(lk, [&] { return io_quit_ || !io_q_.empty() || !io_jobs_.empty(); });
+            io_cv_.wait(lk, [&] { return io_quit_ || !io_demand_q_.empty() || !io_q_.empty() || !io_jobs_.empty(); });
             if (io_quit_) return;
-            if (io_sched_ && io_q_.empty() && !io_jobs_.empty()) {   // (the layers' own reads in io_q_ go first)
+            if (!io_demand_q_.empty()) {
+                layer = io_demand_q_.front().first;
+                expert = io_demand_q_.front().second;
+                ahead = false;
+                io_demand_q_.pop_front();
+            } else if (io_sched_ && !io_jobs_.empty()) {
                 // 149-prefetch: drop the jobs whose layer the decode has reached (its demand read covers them); then the
                 // earliest deadline, the surest guess first among equals
                 const uint64_t now = io_epoch_.load(std::memory_order_relaxed);
@@ -1515,11 +1528,24 @@ void FileExpertSource::io_worker() {
                 io_jobs_[best] = io_jobs_.back();
                 io_jobs_.pop_back();
             } else {
-                if (io_q_.empty()) continue;
-                layer = io_q_.back().first;   // the newest prediction first: it is the layer that comes next
-                expert = io_q_.back().second & ~kIoAhead;
-                ahead = (io_q_.back().second & kIoAhead) != 0;
-                io_q_.pop_back();
+                const uint64_t cur = io_cursor_.load(std::memory_order_acquire);
+                const uint32_t cur_gen = (uint32_t) (cur >> 32);
+                const int32_t cur_layer = (int32_t) (uint32_t) cur;
+                bool picked = false;
+                while (!io_q_.empty()) {
+                    const IoAheadItem it = io_q_.back();   // newest prediction first: it is the layer that comes next
+                    io_q_.pop_back();
+                    if (cur_gen != 0 && (it.gen < cur_gen || (it.gen == cur_gen && it.layer <= cur_layer))) {
+                        io_pf_late_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    layer = it.layer;
+                    expert = it.expert;
+                    ahead = true;
+                    picked = true;
+                    break;
+                }
+                if (!picked) continue;
             }
         }
         io_pf_jobs_.fetch_add(1, std::memory_order_relaxed);
@@ -4172,15 +4198,33 @@ void RouterLookahead::run() {
         const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
         std::vector<uint64_t> sm;
         if (stats_on_) sm.assign((size_t) (3 * words_), 0);
+        const int tail_rank = tail_skip_rank();
+        const int pred_n = (int) (nt * k_);
+        const bool prune_tail = tail_rank > 0 && tail_rank < k_ && pred_n > 0 && pred_n <= kTailSkipMaxEntries;
+        const float file_frac = (prune_tail && src_ != nullptr) ? src_->route_file_frac() : 0.0f;
+        int32_t pred_ids[kTailSkipMaxEntries];
+        float pred_w[kTailSkipMaxEntries];
+        uint8_t pred_tier[kTailSkipMaxEntries];
+        uint8_t pred_drop[kTailSkipMaxEntries];
         for (int64_t t = 0; t < nt; ++t) {
             const float* lt = logits.data() + (size_t) (t * n_expert_);
             for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
             std::partial_sort(order.begin(), order.begin() + kmax, order.end(),
                               [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
+            const float max_l = k_ > 0 ? lt[(size_t) order[0]] : 0.0f;
             for (int j = 0; j < kmax; ++j) {
                 const int64_t e = order[(size_t) j];
-                if (host_res != nullptr && host_res[(size_t) ((layer - layer0) * n_expert_ + e)] >= 0) continue;   // on the GPU
-                if (j < k_) {
+                const bool on_gpu = host_res != nullptr && host_res[(size_t) ((layer - layer0) * n_expert_ + e)] >= 0;
+                if (j < k_ && prune_tail) {
+                    const int idx = (int) (t * k_ + j);
+                    pred_ids[idx] = (int32_t) e;
+                    pred_w[idx] = std::exp(lt[(size_t) e] - max_l);
+                    pred_tier[idx] = on_gpu ? kTailTierGpu
+                                   : (file_frac > 0.0f && src_ != nullptr && src_->is_file_backed(layer, e)) ? kTailTierFile
+                                   : kTailTierRam;
+                }
+                if (on_gpu) continue;   // on the GPU
+                if (j < k_ && !prune_tail) {
                     const auto it = std::find(want.begin(), want.end(), e);
                     // confidence: 1 for a token's top pick down to 1/k_ for its k_-th, the best over the window's tokens,
                     // halved for every layer further ahead than the next (a deeper guess is less often right)
@@ -4196,6 +4240,25 @@ void RouterLookahead::run() {
                     for (int s = 0; s < 3; ++s)
                         if (j < ks[s]) sm[(size_t) (s * words_ + (e >> 6))] |= 1ull << (e & 63);
             }
+        }
+        if (prune_tail) {
+            compute_route_tail_skip(pred_ids, pred_w, pred_tier, pred_n, k_, tail_rank, file_frac, pred_drop);
+            int64_t pruned = 0;
+            for (int i = 0; i < pred_n; ++i) {
+                if (pred_tier[i] == kTailTierGpu) continue;
+                if (pred_drop[i] != 0) { ++pruned; continue; }
+                const int64_t e = pred_ids[i];
+                const int j = i % k_;
+                const auto it = std::find(want.begin(), want.end(), e);
+                const float c = (float) (k_ - j) / (float) k_ * (dj == 0 ? 1.0f : std::pow(0.5f, (float) dj));
+                if (it == want.end()) { want.push_back(e); wconf.push_back(c); wvote.push_back(64 - j); }
+                else {
+                    const size_t idx = (size_t) (it - want.begin());
+                    wvote[idx] += (64 - j);
+                    if (scored && c > wconf[idx]) wconf[idx] = c;
+                }
+            }
+            if (pruned > 0) tail_pruned_.fetch_add(pruned, std::memory_order_relaxed);
         }
         if (stats_on_ && dj == 0) {
             // votes: how many tokens put each non-resident expert in their top k_
@@ -4256,6 +4319,8 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
             new_window = layer < last_layer_;
             last_layer_ = layer;
             io_epoch_.store(epoch_, std::memory_order_relaxed);   // 149-prefetch: the workers' deadline clock
+            if (new_window || io_gen_ == 0) ++io_gen_;
+            io_cursor_.store(((uint64_t) io_gen_ << 32) | (uint32_t) layer, std::memory_order_release);
         }
     }
     if (new_window && io_sched_) io_window_tick();

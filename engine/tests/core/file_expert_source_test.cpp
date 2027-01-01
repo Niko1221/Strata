@@ -1472,6 +1472,44 @@ void test_wddm_split_complement() {
 }
 #endif
 
+void test_ssd_tail_prefetch() {
+    using namespace strata::core;
+    struct MockSsdSource final : ExpertSource {
+        std::mutex mu;
+        std::vector<int64_t> warmed;
+        std::atomic<int> calls{0};
+        const uint8_t* blob(int64_t, int64_t) override { return nullptr; }
+        bool warms() const override { return true; }
+        float route_file_frac() const override { return 0.80f; }
+        bool is_file_backed(int64_t, int64_t e) const override { return e >= 4; }
+        void warm(int64_t, const int64_t* ex, int64_t n) override {
+            std::lock_guard<std::mutex> lk(mu);
+            for (int64_t i = 0; i < n; ++i) warmed.push_back(ex[i]);
+            calls.fetch_add(1, std::memory_order_release);
+        }
+    } mock;
+    // 2 layers, 12 experts, n_embd=8, k=8, R=7: router gives expert e logit 4.0 - 0.5*e so rank 0..7 are 0..7.
+    std::vector<std::vector<uint16_t>> routers(2, std::vector<uint16_t>(12 * 8, 0));
+    auto f32_to_bf16 = [](float v) { uint32_t u = 0; std::memcpy(&u, &v, 4); return (uint16_t) (u >> 16); };
+    for (int e = 0; e < 12; ++e) routers[1][(size_t) e * 8] = f32_to_bf16(4.0f - 0.5f * (float) e);
+    RouterLookahead la;
+    std::string err;
+    require(la.start(std::move(routers), 8, 12, 8, &mock, err, true), "RouterLookahead start failed: " + err);
+    set_tail_skip_rank(7);
+    const float x[8] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    std::vector<int32_t> hres(2 * 12, -1);
+    la.submit(0, x, 1, hres.data());
+    for (int w = 0; w < 200 && mock.calls.load(std::memory_order_acquire) == 0; ++w)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    set_tail_skip_rank(0);
+    require(mock.calls.load() == 1, "RouterLookahead did not warm layer 1");
+    require(la.tail_pruned() > 0, "RouterLookahead did not prune doomed SSD tail experts");
+    std::lock_guard<std::mutex> lk(mock.mu);
+    require(std::find(mock.warmed.begin(), mock.warmed.end(), 0) != mock.warmed.end(), "rank-0 expert was not warmed");
+    require(std::find(mock.warmed.begin(), mock.warmed.end(), 7) == mock.warmed.end(), "doomed SSD tail expert 7 was still warmed");
+    std::cout << "ssd tail-pruned prefetch: pruned=" << la.tail_pruned() << " warmed=" << mock.warmed.size() << ": PASS\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1492,6 +1530,7 @@ int main(int argc, char** argv) {
         test_file_cache();
 #endif
         test_io_prefetch();
+        test_ssd_tail_prefetch();
 #if defined(STRATA_NATIVE_EXPERTS)
         test_native_variable_layout();
 #endif

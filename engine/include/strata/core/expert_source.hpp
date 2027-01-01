@@ -380,6 +380,7 @@ public:
     void stats_score(int64_t layer, const int32_t* ids, int64_t n, const int32_t* host_res, int pcie_num = 0);
     int64_t predicted() const { return predicted_.load(std::memory_order_relaxed); }
     int64_t skipped() const { return skipped_.load(std::memory_order_relaxed); }
+    int64_t tail_pruned() const { return tail_pruned_.load(std::memory_order_relaxed); }
     double busy_ms() const { return (double) busy_us_.load(std::memory_order_relaxed) / 1000.0; }
 
 private:
@@ -401,7 +402,7 @@ private:
     ForesightSwap* fs_ = nullptr;    ///< (under mu_)
     std::vector<float> x_;           ///< pending activation buffer (overwritten by submit() without dropping!)
     std::vector<float> work_x_;      ///< worker's active copy while busy_ == true
-    std::atomic<int64_t> predicted_{0}, skipped_{0};
+    std::atomic<int64_t> predicted_{0}, skipped_{0}, tail_pruned_{0};
     std::atomic<uint64_t> busy_us_{0};
     // STRATA_LOOKAHEAD_STATS
     bool stats_on_ = false;
@@ -1331,7 +1332,11 @@ private:
     std::vector<std::thread> io_workers_;
     std::mutex io_mu_;
     std::condition_variable io_cv_;
-    std::deque<std::pair<int32_t, int32_t>> io_q_;   ///< (layer, expert) to read ahead
+    struct IoAheadItem { int32_t layer, expert; uint32_t gen; };
+    std::deque<std::pair<int32_t, int32_t>> io_demand_q_; ///< (layer, expert) demand reads (always preempt speculative)
+    std::deque<IoAheadItem> io_q_;                        ///< speculative lookahead (layer, expert, gen) to read ahead
+    uint32_t io_gen_ = 0;                                 ///< (under stage_mu_) window generation incremented on layer wrap
+    std::atomic<uint64_t> io_cursor_{0};                  ///< (io_gen_ << 32) | (uint32_t)cur_layer, updated in begin_layer
     bool io_quit_ = false;
     // ---- 149-prefetch: the scheduled read-ahead (STRATA_IO_PF_SCHED=1)
     struct IoJob { int32_t layer, expert; float conf; uint64_t deadline; uint64_t bytes; };
@@ -1367,7 +1372,6 @@ private:
     uint64_t cached_bytes(int64_t layer, int64_t expert, uint64_t& total, bool exact = true) const;
     void io_worker();
     void io_enqueue(int64_t layer, int64_t expert, bool ahead = false);   ///< ahead: a prediction (warm), not a layer's demand
-    static constexpr int32_t kIoAhead = 1 << 30;      ///< io_q_: the expert field's flag for a prediction
     void io_stop();
     const uint8_t* io_blob(int64_t layer, int64_t expert);
     const uint8_t* base_ = nullptr;
