@@ -1038,7 +1038,8 @@ def _tui(run, *args, **kw) -> int:
 
 
 def running_launches() -> list[dict]:
-    """Launch profiles whose server is up now: [{name, profile, url, state}]."""
+    """Launch and Strata app profiles whose server is up now: [{name, profile, url, state}]."""
+    import urllib.parse
     from strata_cli.launch import access
     from strata_control import profiles, runtime
     out = []
@@ -1046,31 +1047,42 @@ def running_launches() -> list[dict]:
         listing = profiles.list_profiles()
     except Exception:                                          # noqa: BLE001
         return out
+    listing = sorted(listing, key=lambda item: (0 if str(item.get("id", "")).startswith("launch-") else 1, str(item.get("id", ""))))
     for p in listing:
-        if not p["id"].startswith("launch-"):
+        pid = p["id"]
+        if not pid.startswith(("launch-", "app-")):
             continue
         try:
-            st = runtime.status(p["id"])
+            st = runtime.status(pid)
         except Exception:                                      # noqa: BLE001
             continue
         if st.get("state") not in ("ready", "starting"):
             continue
         prof: dict = {}                                        # bound before the try: a damaged profile gets this row's defaults, never the row before it
         try:
-            prof, _rev = profiles.load(p["id"])
+            prof, _rev = profiles.load(pid)
             ov = prof.get("overrides") or {}
         except Exception:                                      # noqa: BLE001
             prof, ov = {}, {}
-        port = ov.get("port", S.DEFAULT_PORT)
-        row = {"name": p["id"][7:], "profile": p["id"], "state": st.get("state"), "port": port,
-               "url": access.host_url(ov.get("host"), port), "host": ov.get("host", "127.0.0.1"), "config": prof.get("source_config")}
+        cfg: dict = {}
         cfg_path = prof.get("source_config")
         if cfg_path:
             try:
                 cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
-                if cfg.get("arch") == "hy4-flash":
-                    from strata_control import hy4_flash
-                    row["speed_health"] = hy4_flash.speed_health(cfg, st.get("metrics") or st.get("telemetry"))
+            except Exception:  # noqa: BLE001 - status never fails on optional config read
+                cfg = {}
+        api_url = st.get("api_url") if isinstance(st.get("api_url"), str) else None
+        parsed = urllib.parse.urlsplit(api_url) if api_url else None
+        host = ov.get("host") or cfg.get("host") or (parsed.hostname if parsed and parsed.hostname else "127.0.0.1")
+        port = ov.get("port") or (parsed.port if parsed and parsed.port else None) or cfg.get("port") or S.DEFAULT_PORT
+        url = api_url if (api_url and host != "0.0.0.0") else access.host_url(host, port)
+        name = pid[7:] if pid.startswith("launch-") else pid
+        row = {"name": name, "profile": pid, "state": st.get("state"), "port": port,
+               "url": url, "host": host, "config": cfg_path}
+        if cfg.get("arch") == "hy4-flash":
+            try:
+                from strata_control import hy4_flash
+                row["speed_health"] = hy4_flash.speed_health(cfg, st.get("metrics") or st.get("telemetry"))
             except Exception:  # noqa: BLE001 - status never fails on optional health summary
                 pass
         out.append(row)
@@ -1094,7 +1106,7 @@ def launch_info(name: str | None = None) -> dict | None:
     running = running_launches()
     pick = None
     if name:
-        pick = next((r for r in running if r["name"] == S.slug(name)), None)
+        pick = next((r for r in running if r["name"] == S.slug(name) or r["profile"] == name), None)
     elif running:
         pick = running[0]
     cfg = {}
@@ -1112,7 +1124,9 @@ def launch_info(name: str | None = None) -> dict | None:
     urls = access.urls_for(S.LaunchSettings(access="lan", port=port)) if (pick or {}).get("host") == "0.0.0.0" else [url]
     return {"url": url, "urls": urls, "lan_url": urls[1] if len(urls) > 1 else None,
             "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
-            "model": cfg.get("model_name") or "strata", "context": _cfg_context(cfg), "running": bool(pick), "name": (pick or {}).get("name") or (preset.name if preset else None),
+            "model": cfg.get("model_name") or "strata", "context": _cfg_context(cfg), "running": bool(pick),
+            "name": (pick or {}).get("name") or (preset.name if preset else None),
+            "profile": (pick or {}).get("profile"),
             "port": port, "access": preset.access if preset else None}
 
 
