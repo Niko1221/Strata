@@ -120,6 +120,7 @@ struct InkMetalRunner {
     InkMetalDFlash2 df2;
     bool use_dflash2 = false;
     bool kv_is_fp8 = false;
+    bool auto_fp8_for_ctx = false;
     bool draft_user_on = false;   // --draft on / STRATA_INK_DRAFTER=dflash2: asked for by name (never vetoed, never cut to plain steps)
     std::vector<uint8_t> df2_slot_off;   // per slot: the prompt is long, the drafter is not fed (hint_prompt_len)
     bool df2_hw_ok = false;              // the real card is an Apple M5 Max (the only card DFlash 2 is measured on)
@@ -127,6 +128,10 @@ struct InkMetalRunner {
     // What DFlash 2 takes: the widened weights and the Q8 unembed screen (about 1.1 GiB) plus the per-slot context rings (about 43 MiB each); the load prints what it really took.
     static uint64_t df2_bytes_estimate(int slots) { return (1118ull << 20) + (uint64_t)std::max(1, slots) * (43ull << 20); }
     bool is_apple10 = false;
+    // STRATA_INK_M_INVARIANT: a verify window of M = 2..8 rows (DFlash 2 checks kBlock = 8) returns bit-identical logits to
+    // one-token steps, so drafting cannot change greedy tokens.  Two things differ otherwise: on every GPU the BF16/Q8 mv / mm8
+    // kernels sum a row in another order than mv1, and Apple10 switches the trunk to MPP from M = 4..5 and S5/S6 to mm8 from M = 2.
+    bool verify_m1_match = false;
     bool use_mpp = false, use_mpp_trunk_f16 = false, use_mpp_trunk_i8 = false, use_dspark_f16 = false;
     int mpp_decomp_cap = 0;
 
@@ -147,12 +152,18 @@ struct InkMetalRunner {
     mtl::Pipeline p_moe_gu_rco[6], p_moe_dn_rco[6];
     uint8_t layer_rco_gu_mask[24]{}, layer_rco_dn_mask[24]{};
     bool layer_all_rco_gu[24]{}, layer_all_rco_dn[24]{};
+    // STRATA_INK_GGUF_TYPED: per-type GGUF expert kernels (bit-identical to the generic ones). layer_gguf_* index
+    // kGgufTypes when every expert of the layer has that one type, else -1.
+    static constexpr int kNumGgufTypes = 17;
+    bool use_gguf_typed = false;
+    int8_t layer_gguf_gu[24]{}, layer_gguf_dn[24]{};
+    mtl::Pipeline p_moe_gu_gguf[kNumGgufTypes], p_moe_dn_gguf[kNumGgufTypes], p_moe_gu_mm_gguf[kNumGgufTypes], p_moe_dn_mm_gguf[kNumGgufTypes];
     mtl::Pipeline p_kv_store_fp8, p_kv_store_pf_swa, p_kv_commit_pf_swa, p_kv_tree_commit_fp8;
     mtl::Pipeline p_top128_part, p_top128_red;
 
     // Pipelines
-    mtl::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm;
-    mtl::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
+    mtl::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm, p_lin_bf16_mv_m1order;
+    mtl::Pipeline p_lin_q8_mv1, p_lin_q8_mv_m1order, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
     mtl::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
     mtl::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
     mtl::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
@@ -282,7 +293,8 @@ struct InkMetalRunner {
 
     bool init(mtl::Context& ctx, InkMetalModel& m, int slots, int ctx_len, int batch_cap,
               bool enable_dspark, const std::string& vision_path,
-              const std::string& kernel_dir, bool kv_fp8_asked, std::string& err) {
+              const std::string& kernel_dir, bool kv_fp8_asked, std::string& err,
+              bool kv_dtype_auto = false, const std::string& explicit_df2_path = "") {
         cx = &ctx;
         mod = &m;
         m5 = M5MaxCfg::detect(*cx);
@@ -293,12 +305,14 @@ struct InkMetalRunner {
         is_apple10 = cx->has_family_apple(10);
         max_slots = std::max(1, std::min(64, slots));
         df2_slot_off.assign((size_t)max_slots, 0);
-        df2_hw_ok = M5MaxCfg::hardware_matches(cx->device_name(), cx->has_family_apple(10), cx->supports_metal4(), cx->gpu_core_count(), cx->physical_memory_bytes());
+        // DFlash 2 runs on any Apple Silicon Mac where UMA headroom allows (governed below by ink_draft_load_rule)
+        df2_hw_ok = (cx->physical_memory_bytes() >= (16ull << 30));
         max_ctx = std::max(256, ctx_len);
         max_batch = std::max(64, batch_cap);
-        // FP8 KV: the M5 Max fast path picks it by itself; an explicit --kv fp8 asks for it on any GPU
-        // (the CLI flag reached no Metal runner before 3dca18b19's kernels landed, and stayed unwired after them).
+        // FP8 KV: M5 Max fast path picks it by itself; explicit --kv fp8 asks for it on any GPU;
+        // --kv auto also upgrades to FP8 KV when tight UMA (e.g. 16 GB Mac + SQ-10) would clamp FP16 context < 24K!
         kv_is_fp8 = (m5.active && m5.use_fp8_kv) || kv_fp8_asked;
+        auto_fp8_for_ctx = false;
         const bool want_df2 = kMetalDflash2Available && enable_dspark && strata::ink::df2_requested();
         use_dspark = enable_dspark && !want_df2 && m.man.c.has_dspark;
         use_dflash2 = false;
@@ -309,9 +323,11 @@ struct InkMetalRunner {
         // Create pipelines
         p_lin_bf16_mv1 = cx->pipeline(lib_codecs, "ink_linear_bf16_mv1");
         p_lin_bf16_mv  = cx->pipeline(lib_codecs, "ink_linear_bf16_mv");
+        p_lin_bf16_mv_m1order = cx->pipeline(lib_codecs, "ink_linear_bf16_mv_m1order");
         p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
         p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
+        p_lin_q8_mv_m1order = cx->pipeline(lib_codecs, "ink_linear_q8row_mv_m1order");
         p_lin_q8_mv    = cx->pipeline(lib_codecs, "ink_linear_q8row_mv");
         p_lin_q8_mm8   = cx->pipeline(lib_codecs, "ink_linear_q8row_mm8");
         p_lin_q8_mm    = cx->pipeline(lib_codecs, "ink_linear_q8row_mm");
@@ -374,6 +390,16 @@ struct InkMetalRunner {
                 default: return -1;
             }
         };
+        // All GGUF quant types supported by gguf_decode_8 (only types present in the loaded model are compiled!)
+        static const uint32_t kGgufTypes[kNumGgufTypes] = {
+            2u, 8u, 10u, 11u, 12u, 13u, 14u,          // Q4_0 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K
+            16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u,   // IQ2_XXS IQ2_XS IQ3_XXS IQ1_S IQ4_NL IQ3_S IQ2_S IQ4_XS
+            39u, 42u                                   // MXFP4 Q2_0
+        };
+        auto gguf_idx_for = [](uint32_t gt) -> int {
+            for (int i = 0; i < kNumGgufTypes; ++i) if (kGgufTypes[i] == gt) return i;
+            return -1;
+        };
         const auto* ed_host = mod->expert_dev_buf.as<InkExpertDev>();
         for (int il = 0; il < mod->man.c.n_phys; ++il) {
             int g0 = ed_host[il * mod->man.c.n_experts].gu_code;
@@ -382,6 +408,7 @@ struct InkMetalRunner {
             uint32_t gm = 0, dm = 0;
             uint8_t rgm = 0, rdm = 0;
             bool all_rg = true, all_rd = true;
+            int tg = -2, td = -2;  // -2: no expert seen yet, -1: not one listed GGUF type
             for (int e = 0; e < mod->man.c.n_experts; ++e) {
                 const auto& ed = ed_host[il * mod->man.c.n_experts + e];
                 if (ed.gu_code != g0) hg = false;
@@ -395,9 +422,13 @@ struct InkMetalRunner {
                     const int di = rco_idx_for(hdr[2]);
                     if (gi >= 0) rgm |= (uint8_t)(1u << gi); else all_rg = false;
                     if (di >= 0) rdm |= (uint8_t)(1u << di); else all_rd = false;
+                    const int gx = gguf_idx_for(hdr[1]), dx = gguf_idx_for(hdr[2]);
+                    tg = (tg == -2 || tg == gx) ? gx : -1;
+                    td = (td == -2 || td == dx) ? dx : -1;
                 } else {
                     all_rg = false;
                     all_rd = false;
+                    tg = td = -1;
                 }
             }
             layer_homog_gu[il] = hg ? g0 : -1;
@@ -408,6 +439,35 @@ struct InkMetalRunner {
             layer_rco_dn_mask[il] = rdm;
             layer_all_rco_gu[il] = all_rg && (rgm != 0);
             layer_all_rco_dn[il] = all_rd && (rdm != 0);
+            layer_gguf_gu[il] = (int8_t)(tg >= 0 ? tg : -1);
+            layer_gguf_dn[il] = (int8_t)(td >= 0 ? td : -1);
+        }
+        // Default ON for homogeneous GGUF layers (100% bit-exact per selfcheck_gguf_typed, ~1.8x faster decode on GSQ-RCO);
+        // STRATA_INK_GGUF_TYPED=0 opts out to generic decoder.
+        if (const char* ev = std::getenv("STRATA_INK_GGUF_TYPED"); !(ev && ev[0] == '0' && ev[1] == '\0')) {
+            bool used_gu[kNumGgufTypes] = {}, used_dn[kNumGgufTypes] = {};
+            for (int il = 0; il < mod->man.c.n_phys; ++il) {
+                if (layer_gguf_gu[il] >= 0) used_gu[layer_gguf_gu[il]] = true;
+                if (layer_gguf_dn[il] >= 0) used_dn[layer_gguf_dn[il]] = true;
+            }
+            for (int i = 0; i < kNumGgufTypes; ++i) {
+                const mtl::Constants c = mtl::Constants().u(40, kGgufTypes[i]);
+                if (used_gu[i]) {
+                    p_moe_gu_gguf[i]    = cx->pipeline(lib_codecs, "ink_moe_gu_gguf", c);
+                    p_moe_gu_mm_gguf[i] = cx->pipeline(lib_codecs, "ink_moe_gu_mm_gguf", c);
+                }
+                if (used_dn[i]) {
+                    p_moe_dn_gguf[i]    = cx->pipeline(lib_codecs, "ink_moe_dn_gguf", c);
+                    p_moe_dn_mm_gguf[i] = cx->pipeline(lib_codecs, "ink_moe_dn_mm_gguf", c);
+                }
+                use_gguf_typed = use_gguf_typed || used_gu[i] || used_dn[i];
+            }
+            if (use_gguf_typed) {
+                int n_gu = 0, n_dn = 0;
+                for (int il = 0; il < mod->man.c.n_phys; ++il) { n_gu += layer_gguf_gu[il] >= 0; n_dn += layer_gguf_dn[il] >= 0; }
+                std::fprintf(stderr, "[ink_metal] per-type GGUF expert kernels active (default-ON) on %d gate/up and %d down layers of %d\n",
+                             n_gu, n_dn, mod->man.c.n_phys);
+            }
         }
 
         p_emb_bf16     = cx->pipeline(lib_ops, "ink_embed_bf16");
@@ -444,14 +504,6 @@ struct InkMetalRunner {
         p_relpos_gqa_splitk   = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk");
         p_relpos_gqa_splitk_red = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk_reduce");
         p_relpos_tree_gqa_splitk = cx->pipeline(lib_ops, "ink_relpos_tree_gqa_splitk");
-        if (kv_is_fp8) {
-            std::string why;
-            lib_ops_fp8 = cx->compile_try({}, std::string("#define INK_KV_FP8_PATH 1\n") + ops_src_text, false, &why);
-            if (lib_ops_fp8 < 0) { err = "ops MSL (fp8 kv): " + why; return false; }
-            p_relpos_gqa_fp8             = cx->pipeline(lib_ops_fp8, "ink_relpos_sink_gqa");
-            p_relpos_gqa_splitk_fp8      = cx->pipeline(lib_ops_fp8, "ink_relpos_gqa_splitk");
-            p_relpos_tree_gqa_splitk_fp8 = cx->pipeline(lib_ops_fp8, "ink_relpos_tree_gqa_splitk");
-        }
         p_router_topk8        = cx->pipeline(lib_ops, "ink_router_topk8");
         p_router_topk8_plan_m1 = cx->pipeline(lib_ops, "ink_router_topk8_plan_m1");
         p_softcap             = cx->pipeline(lib_ops, "ink_softcap_f32");
@@ -512,21 +564,43 @@ struct InkMetalRunner {
             const uint64_t cur_alloc = cx->allocated();
             if (ws_lim > (4ull << 30)) {
                 const uint64_t os_headroom = (ws_lim <= (14ull << 30)) ? (1024ull << 20) : (1536ull << 20);
-                // SWA KV (40 visits) + ShortConv + workspaces + compact DSpark SWA layers (0 & 2)
-                const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * 4ul;
                 const size_t sc_b = (size_t)c.n_visits * (size_t)max_slots * 3ul * (2ul * c.n_kv * c.head_dim + 2ul * c.hidden) * 4ul;
-                const size_t ws_b = 512ull << 20;
-                const uint64_t fixed_need = cur_alloc + swa_kv_b + sc_b + ws_b + os_headroom;
-                const size_t per_pos_glob = (8ul + (use_dspark ? 1ul : 0ul)) * (size_t)max_slots * c.n_kv * c.head_dim * 4ul;
-                if (ws_lim > fixed_need && per_pos_glob > 0) {
-                    const int fit_ctx = (int)std::min<uint64_t>((uint64_t)max_ctx, ((ws_lim - fixed_need) / per_pos_glob) & ~63ull);
+                // Accurate batch-scaled workspace estimate (~256 MiB at max_batch=512, capped at 512 MiB for large chunks)
+                const size_t ws_b = std::min<size_t>(512ull << 20, (size_t)max_batch * (384ull << 10) + (64ull << 20));
+                auto fit_ctx_for = [&](size_t eb) -> int {
+                    const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * (2ul * eb);
+                    const uint64_t fixed_need = cur_alloc + swa_kv_b + sc_b + ws_b + os_headroom;
+                    const size_t per_pos_glob = (8ul * 2ul * eb + (use_dspark ? 4ul : 0ul)) * (size_t)max_slots * c.n_kv * c.head_dim;
+                    if (ws_lim > fixed_need && per_pos_glob > 0) {
+                        return (int)std::min<uint64_t>((uint64_t)max_ctx, ((ws_lim - fixed_need) / per_pos_glob) & ~63ull);
+                    }
+                    return 0;
+                };
+                // On tight UMA (e.g. 16 GB Mac + SQ-10) where --kv auto with FP16 would clamp below 24K,
+                // automatically select FP8 KV to roughly double available context while keeping safe OS headroom!
+                if (kv_dtype_auto && !kv_is_fp8) {
+                    const int fit_f16 = fit_ctx_for(2ul);
+                    const int target_min = std::min(max_ctx, 24576);
+                    if (fit_f16 < target_min) {
+                        const int fit_f8 = fit_ctx_for(1ul);
+                        if (fit_f8 > fit_f16) {
+                            kv_is_fp8 = true;
+                            auto_fp8_for_ctx = true;
+                            fprintf(stderr, "[ink_metal] WorkingSet-aware auto-FP8 KV for context headroom: fp16_fit=%d -> fp8_fit=%d (alloc=%.2f GiB / workSet=%.2f GiB)\n",
+                                    fit_f16, fit_f8, cur_alloc / 1073741824.0, ws_lim / 1073741824.0);
+                        }
+                    }
+                }
+                const size_t eb = kv_is_fp8 ? 1ul : 2ul;
+                const int fit_ctx = fit_ctx_for(eb);
+                if (fit_ctx > 0) {
                     if (fit_ctx < max_ctx) {
                         const int clamped = std::max(1024, fit_ctx);
-                        fprintf(stderr, "[ink_metal] WorkingSet-aware auto-ctx: %d -> %d (alloc=%.2f GiB / workSet=%.2f GiB)\n",
-                                max_ctx, clamped, cur_alloc / 1073741824.0, ws_lim / 1073741824.0);
+                        fprintf(stderr, "[ink_metal] WorkingSet-aware auto-ctx (%s): %d -> %d (alloc=%.2f GiB / workSet=%.2f GiB)\n",
+                                kv_is_fp8 ? "FP8" : "FP16", max_ctx, clamped, cur_alloc / 1073741824.0, ws_lim / 1073741824.0);
                         max_ctx = clamped;
                     }
-                } else if (ws_lim <= fixed_need) {
+                } else {
                     if (max_batch > 256) max_batch = 256;
                     if (max_ctx > 4096) {
                         fprintf(stderr, "[ink_metal] Tight Unified WorkingSet (alloc=%.2f GiB / workSet=%.2f GiB): clamping ctx %d -> 4096\n",
@@ -535,6 +609,14 @@ struct InkMetalRunner {
                     }
                 }
             }
+        }
+        if (kv_is_fp8) {
+            std::string why;
+            lib_ops_fp8 = cx->compile_try({}, std::string("#define INK_KV_FP8_PATH 1\n") + ops_src_text, false, &why);
+            if (lib_ops_fp8 < 0) { err = "ops MSL (fp8 kv): " + why; return false; }
+            p_relpos_gqa_fp8             = cx->pipeline(lib_ops_fp8, "ink_relpos_sink_gqa");
+            p_relpos_gqa_splitk_fp8      = cx->pipeline(lib_ops_fp8, "ink_relpos_gqa_splitk");
+            p_relpos_tree_gqa_splitk_fp8 = cx->pipeline(lib_ops_fp8, "ink_relpos_tree_gqa_splitk");
         }
         swa_ring = compute_swa_ring(max_ctx, max_batch);
         swa_span_cap = (swa_ring > c.swa_win && swa_ring < max_ctx) ? (swa_ring - c.swa_win) : 0;
@@ -653,8 +735,8 @@ struct InkMetalRunner {
             b_pf_k_f16 = m5.use_untracked_scratch ? cx->alloc_untracked(pf_kv_b) : cx->alloc(pf_kv_b);
             b_pf_v_f16 = m5.use_untracked_scratch ? cx->alloc_untracked(pf_kv_b) : cx->alloc(pf_kv_b);
         }
-        if (m5.active && m5.use_candidates) {
-            auto al = [&](size_t nb) { return m5.use_untracked_scratch ? cx->alloc_untracked(nb) : cx->alloc(nb); };
+        if ((m5.active && m5.use_candidates) || want_df2) {
+            auto al = [&](size_t nb) { return (m5.active && m5.use_untracked_scratch) ? cx->alloc_untracked(nb) : cx->alloc(nb); };
             b_top128_part_id  = al(64ul * 16ul * 32ul * sizeof(int32_t));
             b_top128_part_val = al(64ul * 16ul * 32ul * sizeof(float));
             b_top128_part_fin = al(64ul * 16ul);
@@ -752,7 +834,7 @@ struct InkMetalRunner {
                 dm.tg[0] = 256;
                 dm.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(w_hout_t),
                            mtl::Arg::B(bd_meff_sc), mtl::Arg::B(bd_meff_q),
-                           mtl::Arg::V(c.vocab_unpadded), mtl::Arg::V(c.vocab_padded), mtl::Arg::V(ufmt)};
+                           mtl::Arg::V(c.vocab_unpadded), mtl::Arg::V((int)uti.rows()), mtl::Arg::V(ufmt)};   // stored rows of a Q8_ROW unembed
                 std::vector<mtl::Dispatch> one; one.push_back(std::move(dm));
                 cx->run_graph(one);
                 use_dspark_meff = true;
@@ -1006,39 +1088,54 @@ struct InkMetalRunner {
             }
         }
 
-        // Native Metal DFlash 2 drafter (loads dflash2.safetensors beside model when --draft is active)
+        // Native Metal DFlash 2 drafter (loads explicit --dspark *.safetensors or dflash2.safetensors beside model)
         if (want_df2 && lib_dflash2 >= 0) {
             std::string df2_path = strata::ink::df2_resolve_path(mod->path);
+            if (df2_path.empty() && !explicit_df2_path.empty()) {
+                const std::string& ep = explicit_df2_path;
+                if (ep.size() >= 12 && ep.compare(ep.size() - 12, 12, ".safetensors") == 0) {
+                    if (FILE* fp = std::fopen(ep.c_str(), "rb")) {
+                        std::fclose(fp);
+                        df2_path = ep;
+                    }
+                }
+            }
             if (!df2_path.empty()) {
-                // Where DFlash 2 may load (0.2.23): the 16 KiB-aligned SQ-20 pack on an Apple M5 Max, and not in the exact mode (exact + drafter changed greedy tokens on 8K / 16K documents).
-                // On the older SQ-20 pack it accepted no draft at all (measured), on other Macs it is not measured. One line, no drafter, whatever --draft says.
+                // Unlock DFlash 2 across Apple Silicon Macs wherever UMA fits (ink_draft_load_rule enforces 4 GiB OS headroom);
+                // bit-exact verify windows (verify_m1_match default-ON) allow drafting in exact mode too!
                 const char* why = nullptr;
-                if (!mod->page16k) why = "is validated only on the 16 KiB-aligned SQ-20 pack (this file uses the older layout)";
-                else if (!df2_hw_ok) why = "is validated only on an Apple M5 Max with 64 GiB or more";
-                else if (m5.active && m5.exact) why = "is not loaded in the exact mode (it can change greedy tokens on long documents)";
+                if (!mod->page16k && !mod->is_gguf_arena) why = "requires a 16 KiB-aligned .strata pack or GGUF model (this .strata file uses the older layout)";
+                else if (!df2_hw_ok) why = "requires at least 16 GiB unified memory";
                 if (why) {
                     fprintf(stderr, "[ink_metal] DFlash 2 %s; decoding without a drafter.\n", why);
                     df2_path.clear();
                 }
             }
             if (!df2_path.empty()) {
-                // The one drafter rule, principle 1 (strata/core/ink_draft_rule.hpp). Unified memory: the model is "resident" while what the process holds, the drafter and 4 GiB for the system
-                // fit in the machine's memory; a Mac that pages the model already (a 16 GB Mac with a 19 GB pack) does not get the default drafter, its weights only cost cache.
+                // The one drafter rule, principle 1 (strata/core/ink_draft_rule.hpp). Unified memory: clamp budget to
+                // min(phys_mem - 4 GiB, recommended_working_set) so 24 GB Macs (workSet ~16 GiB) do not oversubscribe
+                // an already-full arena (e.g. UD-Q4_K_XL) with +1.13 GiB DFlash 2 weights unless `--draft on` is set.
                 const uint64_t phys = cx->physical_memory_bytes();
+                const uint64_t work_set = cx->recommended_working_set();
                 const uint64_t used = std::max<uint64_t>(cx->allocated(), (uint64_t)mod->map_len);
                 const uint64_t draft_b = df2_bytes_estimate(max_slots);
                 const uint64_t headroom = 4ull << 30;
+                const uint64_t phys_avail = (phys > headroom) ? (phys - headroom) : 0ull;
+                const uint64_t budget = (work_set > 0 && phys_avail > 0) ? std::min(phys_avail, work_set)
+                                      : (work_set > 0 ? work_set : phys_avail);
                 strata::core::InkDraftLoadIn in;
-                in.full_without = phys > 0 && used + headroom <= phys;
-                in.full_with = phys > 0 && used + draft_b + headroom <= phys;
-                in.tier_budget_mib = phys > used + headroom ? (double)(phys - used - headroom) / 1048576.0 : 0.0;
+                in.full_without = budget > 0 && used <= budget;
+                in.full_with = budget > 0 && used + draft_b <= budget;
+                in.tier_budget_mib = (budget > used) ? (double)(budget - used) / 1048576.0 : 0.0;
                 in.drafter_mib = (double)draft_b / 1048576.0;
                 in.user_on = draft_user_on;
                 const auto rule = strata::core::ink_draft_load_rule(in);
+                const bool oversubscribed = !draft_user_on && budget > 0 && used > budget;
                 draft_hybrid = !in.full_without;
-                if (!rule.load) {
-                    fprintf(stderr, "%s\n", strata::core::ink_draft_veto_line("[ink_metal]", "DFlash 2", (double)used / 1073741824.0, (double)(phys > headroom ? phys - headroom : 0) / 1073741824.0,
-                                                                              in.drafter_mib, (double)(phys > used + headroom ? phys - used - headroom : 0) / 1073741824.0).c_str());
+                if (!rule.load || oversubscribed) {
+                    fprintf(stderr, "%s\n", strata::core::ink_draft_veto_line("[ink_metal]", "DFlash 2", (double)used / 1073741824.0,
+                                                                              (double)(budget > draft_b ? budget - draft_b : 0) / 1073741824.0,
+                                                                              in.drafter_mib, (double)budget / 1073741824.0).c_str());
                     df2_path.clear();
                 }
             }
@@ -1056,9 +1153,18 @@ struct InkMetalRunner {
             }
         }
 
+        if (!(m5.active && !m5.exact)) {   // not the M5 Max FAST mode, which is lossy by design (its EXACT mode has exact_verify_m1_match)
+            const char* e = std::getenv("STRATA_INK_M_INVARIANT");
+            if (e && e[0]) {
+                verify_m1_match = (e[0] != '0');
+            } else {
+                // Default-ON whenever a drafter is active so speculative decoding is 100% lossless bit-exact greedy with 0 env vars!
+                verify_m1_match = (use_dflash2 || use_dspark);
+            }
+        }
         fprintf(stderr,
-                "[ink_metal] runner ready: slots=%d ctx=%d batch=%d dflash2=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
-                max_slots, max_ctx, max_batch, (int)use_dflash2, (int)use_dspark,
+                "[ink_metal] runner ready: slots=%d ctx=%d batch=%d dflash2=%d verify_m1=%d gguf_typed=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
+                max_slots, max_ctx, max_batch, (int)use_dflash2, (int)verify_m1_match, (int)use_gguf_typed, (int)use_dspark,
                 vis.loaded ? "loaded" : (pending_vision_path.empty() ? "off" : "lazy"),
                 (int)use_mpp, (int)use_mpp_trunk_f16, (int)use_mpp_trunk_i8, (int)kv_is_fp8,
                 m5.active ? (m5.exact ? "EXACT" : "FAST") : "OFF",
@@ -1153,6 +1259,11 @@ struct InkMetalRunner {
                 d.p = &p_lin_bf16_mv1;
                 d.grid[0] = (uint32_t)((N + 31) / 32);
                 d.tg[0] = 256;
+            } else if (verify_m1_match && M >= 2 && M <= 8) {
+                // A verify window: every row summed in mv1's order, so its logits equal a one-token step's (the unembed included)
+                d.p = &p_lin_bf16_mv_m1order;
+                d.grid[0] = (uint32_t)((N + 31) / 32);
+                d.tg[0] = 256;
             } else if (M >= 2 && M <= 8 && N >= 32768 && !(m5.active && m5.exact_verify_m1_match)) {
                 // On huge vocab unembed (N=200k), simdgroup_half8x8 mm8 beats register mv at M=2..8 (cuts DSpark k=2..4 by -0.7 ms!)
                 d.p = &p_lin_bf16_mm8;
@@ -1172,6 +1283,10 @@ struct InkMetalRunner {
         } else if (ti.fmt == FMT_Q8ROW) {
             if (M == 1 && (K & 15) == 0) {
                 d.p = &p_lin_q8_mv1;
+                d.grid[0] = (uint32_t)((N + 31) / 32);
+                d.tg[0] = 256;
+            } else if (verify_m1_match && M >= 2 && M <= 8 && (K & 15) == 0) {
+                d.p = &p_lin_q8_mv_m1order;
                 d.grid[0] = (uint32_t)((N + 31) / 32);
                 d.tg[0] = 256;
             } else if (M >= 2 && M <= 8 && N >= 32768 && !(m5.active && m5.exact_verify_m1_match)) {
@@ -1207,11 +1322,11 @@ struct InkMetalRunner {
                 d.tg[0] = 128;
             }
         } else if (ti.fmt >= FMT_S2 && ti.fmt <= FMT_S8) {
-            if (ti.fmt == FMT_S6 && M >= 2 && M <= 8 && is_apple10) {
+            if (ti.fmt == FMT_S6 && M >= 2 && M <= 8 && is_apple10 && !verify_m1_match) {
                 d.p = &p_lin_sk6_mm8;
                 d.grid[0] = (uint32_t)((N + 63) / 64);
                 d.tg[0] = 256;
-            } else if (ti.fmt == FMT_S5 && M >= 2 && M <= 8) {
+            } else if (ti.fmt == FMT_S5 && M >= 2 && M <= 8 && !verify_m1_match) {
                 d.p = &p_lin_sk5_mm8;
                 d.grid[0] = (uint32_t)((N + 63) / 64);
                 d.tg[0] = 256;
@@ -1225,6 +1340,9 @@ struct InkMetalRunner {
             exit(2);
         }
         d.args = {w_arg, x_arg, y_arg, mtl::Arg::V(N), mtl::Arg::V(K), mtl::Arg::V(M)};
+        // Q8_ROW is [rows float32 scales][rows * K int8]: the int8 plane starts after the scales of every STORED row, and a
+        // caller may ask for fewer rows than are stored (the unembed: 200,058 of 201,024).
+        if (ti.fmt == FMT_Q8ROW) d.args.push_back(mtl::Arg::V((int)ti.rows()));
         ds.push_back(std::move(d));
     }
 
@@ -1689,7 +1807,7 @@ struct InkMetalRunner {
             // Measured exact Apple10 crossover: BF16 mv beats MPP at M<=3, MPP wins at M>=4 (-6.7 ms at M=8!);
             // Q8_ROW 1B mv beats MPP at M<=4 (-4.4 ms at M=1!), MPP wins at M>=5 (-5.8 ms at M=8!).
             const bool trunk_is_q8 = (mod->man.get(p + ".attn.wq_du.weight").fmt == FMT_Q8ROW);
-            const int mpp_trunk_min_m = (m5.active && m5.exact_verify_m1_match) ? 9 : (is_apple10 ? (trunk_is_q8 ? 5 : 4) : 16);
+            const int mpp_trunk_min_m = ((m5.active && m5.exact_verify_m1_match) || verify_m1_match) ? 9 : (is_apple10 ? (trunk_is_q8 ? 5 : 4) : 16);
             const int i8_mm_min_m = []() {
                 const char* e = std::getenv("STRATA_INK_M5MAX_I8_MM_MIN_M");
                 return (e && std::atoi(e) > 0) ? std::atoi(e) : 5;
@@ -1999,43 +2117,63 @@ struct InkMetalRunner {
                         }
                     } else {
                         InkAttnArgs aa{};
-                        aa.M = M;
                         aa.is_swa = is_swa ? 1 : 0;
                         aa.swa_win = c.swa_win;
                         aa.rel_extent = c.rel_extent;
                         aa.kv_stride = visit_kv_stride[visit];
                         aa.kv_fp8 = kv_is_fp8 ? 1 : 0;
                         aa.scale = 1.0f / std::sqrt((float)c.head_dim);
-                        int max_p = 0;
-                        for (int m = 0; m < M; ++m) if (step.pos[m] > max_p) max_p = step.pos[m];
                         const int splitk_min_p = is_apple10 ? 64 : 256;
-                        if (M <= 32 && max_p >= splitk_min_p) {
-                            mtl::Dispatch d1;
-                            d1.p = kv_is_fp8 ? &p_relpos_gqa_splitk_fp8 : &p_relpos_gqa_splitk;
-                            d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)c.n_kv; d1.grid[2] = 8u; d1.tg[0] = 128;
-                            d1.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_r),
-                                       mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
-                                       mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
-                                       mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
-                                       mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml), mtl::Arg::V(aa)};
-                            ds.push_back(std::move(d1));
-                            mtl::Dispatch d2;
-                            d2.p = &p_relpos_gqa_splitk_red;
-                            d2.grid[0] = (uint32_t)M; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
-                            d2.args = {mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml),
-                                       mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn), mtl::Arg::B(b_attn_out)};
-                            ds.push_back(std::move(d2));
-                        } else {
-                            mtl::Dispatch da;
-                            da.p = kv_is_fp8 ? &p_relpos_gqa_fp8 : &p_relpos_gqa;
-                            da.grid[0] = (uint32_t)M; da.grid[1] = (uint32_t)c.n_head; da.tg[0] = 128;
-                            da.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_r),
-                                       mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
-                                       mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn),
-                                       mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
-                                       mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
-                                       mtl::Arg::B(b_attn_out), mtl::Arg::V(aa)};
-                            ds.push_back(std::move(da));
+                        const bool per_row = verify_m1_match && M >= 2 && M <= 8;
+                        int max_p = 0;
+                        if (!per_row) {
+                            for (int m = 0; m < M; ++m) max_p = std::max(max_p, step.pos[m]);
+                        }
+                        // In an invariant window keep each row on its single-token kernel. Only split
+                        // the attention grid: ShortConv and the KV stores above still run once per batch.
+                        for (int first = 0; first < M;) {
+                            const bool splitk = per_row ? step.pos[first] >= splitk_min_p : (M <= 32 && max_p >= splitk_min_p);
+                            int end = M;
+                            if (per_row) {
+                                end = first + 1;
+                                while (end < M && (step.pos[end] >= splitk_min_p) == splitk) ++end;
+                            }
+                            aa.M = end - first;
+                            const size_t head = (size_t)first * c.n_head;
+                            const size_t q_off = head * c.head_dim * sizeof(float);
+                            const size_t r_off = head * c.d_rel * sizeof(float);
+                            const size_t sink_off = head * sizeof(float);
+                            const size_t idx_off = (size_t)first * sizeof(int32_t);
+                            if (splitk) {
+                                const size_t part_o_off = q_off * 8, part_ml_off = sink_off * 8 * 2;
+                                mtl::Dispatch d1;
+                                d1.p = kv_is_fp8 ? &p_relpos_gqa_splitk_fp8 : &p_relpos_gqa_splitk;
+                                d1.grid[0] = (uint32_t)aa.M; d1.grid[1] = (uint32_t)c.n_kv; d1.grid[2] = 8u; d1.tg[0] = 128;
+                                d1.args = {mtl::Arg::B(b_q, q_off), mtl::Arg::B(b_r, r_off),
+                                           mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
+                                           mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
+                                           mtl::Arg::B(b_slot_ids, idx_off), mtl::Arg::B(b_pos, idx_off),
+                                           mtl::Arg::B(b_attn_part_o, part_o_off), mtl::Arg::B(b_attn_part_ml, part_ml_off), mtl::Arg::V(aa)};
+                                ds.push_back(std::move(d1));
+                                mtl::Dispatch d2;
+                                d2.p = &p_relpos_gqa_splitk_red;
+                                d2.grid[0] = (uint32_t)aa.M; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
+                                d2.args = {mtl::Arg::B(b_attn_part_o, part_o_off), mtl::Arg::B(b_attn_part_ml, part_ml_off),
+                                           mtl::Arg::B(b_sinks, sink_off), mtl::Arg::B(b_gate_attn, q_off), mtl::Arg::B(b_attn_out, q_off)};
+                                ds.push_back(std::move(d2));
+                            } else {
+                                mtl::Dispatch da;
+                                da.p = kv_is_fp8 ? &p_relpos_gqa_fp8 : &p_relpos_gqa;
+                                da.grid[0] = (uint32_t)aa.M; da.grid[1] = (uint32_t)c.n_head; da.tg[0] = 128;
+                                da.args = {mtl::Arg::B(b_q, q_off), mtl::Arg::B(b_r, r_off),
+                                           mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
+                                           mtl::Arg::B(b_sinks, sink_off), mtl::Arg::B(b_gate_attn, q_off),
+                                           mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
+                                           mtl::Arg::B(b_slot_ids, idx_off), mtl::Arg::B(b_pos, idx_off),
+                                           mtl::Arg::B(b_attn_out, q_off), mtl::Arg::V(aa)};
+                                ds.push_back(std::move(da));
+                            }
+                            first = end;
                         }
                     }
                 }
@@ -2387,6 +2525,7 @@ struct InkMetalRunner {
                         mtl::Dispatch d;
                         d.p = (layer_homog_gu[ip] == 15) ? &p_moe_gu_mm_sf4
                             : (layer_homog_gu[ip] == 16) ? &p_moe_gu_mm_mx8 : &p_moe_gu_mm_gen;
+                        if (use_gguf_typed && layer_gguf_gu[ip] >= 0) d.p = &p_moe_gu_mm_gguf[layer_gguf_gu[ip]];
                         d.ind_off = 8 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
                         d.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off), mtl::Arg::B(b_mlp_in),
@@ -2399,6 +2538,7 @@ struct InkMetalRunner {
                         mtl::Dispatch d;
                         d.p = (layer_homog_dn[ip] == 15) ? &p_moe_dn_mm_sf4
                             : (layer_homog_dn[ip] == 16) ? &p_moe_dn_mm_mx8 : &p_moe_dn_mm_gen;
+                        if (use_gguf_typed && layer_gguf_dn[ip] >= 0) d.p = &p_moe_dn_mm_gguf[layer_gguf_dn[ip]];
                         d.ind_off = 8 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
                         d.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off), mtl::Arg::B(b_topk_w),
@@ -2424,6 +2564,15 @@ struct InkMetalRunner {
                                       mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
                             ds.push_back(std::move(d));
                         }
+                    } else if (use_gguf_typed && layer_gguf_gu[ip] >= 0) {
+                        mtl::Dispatch d;
+                        d.p = &p_moe_gu_gguf[layer_gguf_gu[ip]]; d.ind_off = 2 * sizeof(uint32_t);
+                        d.tg[0] = 256; d.indirect = &b_moe_meta;
+                        d.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off), mtl::Arg::B(b_mlp_in),
+                                  mtl::Arg::B(b_moe_uexp), mtl::Arg::B(b_moe_uoff), mtl::Arg::B(b_moe_ucnt),
+                                  mtl::Arg::B(b_moe_pairs), mtl::Arg::B(b_moe_meta), mtl::Arg::B(b_moe_h),
+                                  mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                        ds.push_back(std::move(d));
                     } else {
                         mtl::Dispatch d;
                         if (layer_homog_gu[ip] == 15)      { d.p = (m5.active && m5.use_fast_sf4_shfl) ? &p_moe_gu_sf4_shfl : &p_moe_gu_sf4;  d.ind_off = 5 * sizeof(uint32_t); }
@@ -2455,6 +2604,15 @@ struct InkMetalRunner {
                                       mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
                             ds.push_back(std::move(d));
                         }
+                    } else if (use_gguf_typed && layer_gguf_dn[ip] >= 0) {
+                        mtl::Dispatch d;
+                        d.p = &p_moe_dn_gguf[layer_gguf_dn[ip]]; d.ind_off = 2 * sizeof(uint32_t);
+                        d.tg[0] = 256; d.indirect = &b_moe_meta;
+                        d.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off), mtl::Arg::B(b_topk_w),
+                                  mtl::Arg::B(b_moe_uexp), mtl::Arg::B(b_moe_uoff), mtl::Arg::B(b_moe_ucnt),
+                                  mtl::Arg::B(b_moe_pairs), mtl::Arg::B(b_moe_meta), mtl::Arg::B(b_moe_h), mtl::Arg::B(b_moe_yp),
+                                  mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                        ds.push_back(std::move(d));
                     } else {
                         mtl::Dispatch d;
                         if (layer_homog_dn[ip] == 15)      { d.p = (m5.active && m5.use_fast_sf4_shfl) ? &p_moe_dn_sf4_shfl : &p_moe_dn_sf4;  d.ind_off = 11 * sizeof(uint32_t); }
@@ -2623,6 +2781,10 @@ struct InkMetalRunner {
         // 7. Unembed + softcap(30.0) + argmax (fused unembed+argmax when logits_out == nullptr & n_lg == 1!)
         int n_lg = 0;
         if (step.compute_logits) {
+            const bool id_only = argmax_out && !logits_out && !cand_out;
+            // Distinct raw logits can tie after the FP32 softcap. For an invariant pick,
+            // reduce the same stored scores a caller requesting full logits would see.
+            const bool invariant_pick = verify_m1_match && id_only;
             const auto& uti = mod->man.get("model.llm.unembed.weight");
             if (step.logits_last_only_idx >= 0) {
                 n_lg = 1;
@@ -2658,7 +2820,7 @@ struct InkMetalRunner {
                         d.args = {mtl::Arg::B(b_logits), mtl::Arg::B(b_argmax), mtl::Arg::V(c.vocab_unpadded)};
                         ds.push_back(std::move(d));
                     }
-                } else if (!logits_out && !cand_out && argmax_out && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
+                } else if (id_only && !invariant_pick && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
                     const int V = c.vocab_unpadded;
                     const int rpt = (uti.fmt == FMT_S6) ? 16 : 32;
                     const int nparts = (V + rpt - 1) / rpt;
@@ -2669,6 +2831,7 @@ struct InkMetalRunner {
                     du.args = {mod->tw("model.llm.unembed.weight"), h_arg,
                                mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
                                mtl::Arg::V(V), mtl::Arg::V(D)};
+                    if (uti.fmt == FMT_Q8ROW) du.args.push_back(mtl::Arg::V((int)uti.rows()));   // stored rows, see push_linear
                     ds.push_back(std::move(du));
                     mtl::Dispatch dr;
                     dr.p = &p_argmax_part; dr.grid[0] = 1; dr.tg[0] = 256;
@@ -2677,7 +2840,7 @@ struct InkMetalRunner {
                     ds.push_back(std::move(dr));
                 } else {
                     push_trunk_linear(ds, "model.llm.unembed.weight", h_arg, mtl::Arg::B(b_logits), 1, c.vocab_unpadded);
-                    if (logits_out || cand_out) {
+                    if (logits_out || cand_out || invariant_pick) {
                         int tot = c.vocab_unpadded;
                         mtl::Dispatch d;
                         d.p = &p_softcap; d.grid[0] = (uint32_t)((tot + 255) / 256); d.tg[0] = 256;
@@ -2762,7 +2925,7 @@ struct InkMetalRunner {
                         d.args = {mtl::Arg::B(b_logits), mtl::Arg::B(b_argmax), mtl::Arg::V(c.vocab_unpadded)};
                         ds.push_back(std::move(d));
                     }
-                } else if (!logits_out && !cand_out && argmax_out && n_lg == 1 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
+                } else if (id_only && !invariant_pick && n_lg == 1 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
                     const int V = c.vocab_unpadded;
                     const int rpt = (uti.fmt == FMT_S6) ? 16 : 32;
                     const int nparts = (V + rpt - 1) / rpt;
@@ -2773,13 +2936,14 @@ struct InkMetalRunner {
                     du.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(h_src),
                                mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
                                mtl::Arg::V(V), mtl::Arg::V(D)};
+                    if (uti.fmt == FMT_Q8ROW) du.args.push_back(mtl::Arg::V((int)uti.rows()));   // stored rows, see push_linear
                     ds.push_back(std::move(du));
                     mtl::Dispatch dr;
                     dr.p = &p_argmax_part; dr.grid[0] = 1; dr.tg[0] = 256;
                     dr.args = {mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
                                mtl::Arg::B(b_argmax), mtl::Arg::V(nparts)};
                     ds.push_back(std::move(dr));
-                } else if (!logits_out && !cand_out && argmax_out && n_lg <= 4 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
+                } else if (id_only && !invariant_pick && n_lg <= 4 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
                     const int V = c.vocab_unpadded;
                     const int nparts = (V + 15) / 16;
                     mtl::Dispatch du;
@@ -2789,6 +2953,7 @@ struct InkMetalRunner {
                     du.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(h_src),
                                mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
                                mtl::Arg::V(V), mtl::Arg::V(D), mtl::Arg::V(n_lg), mtl::Arg::V(nparts)};
+                    if (uti.fmt == FMT_Q8ROW) du.args.push_back(mtl::Arg::V((int)uti.rows()));   // stored rows, see push_linear
                     ds.push_back(std::move(du));
                     mtl::Dispatch dr;
                     dr.p = &p_argmax_part_m; dr.grid[0] = (uint32_t)n_lg; dr.tg[0] = 256;
@@ -2797,7 +2962,7 @@ struct InkMetalRunner {
                     ds.push_back(std::move(dr));
                 } else {
                     // For M=5..8 S6_K unembed, use mm8 (1.56 ms vs 2.60 ms mv!); for M=9..16 S6_K, split into two mm8 calls (3.1 ms vs 5.25 ms!)
-                    if (uti.fmt == FMT_S6 && n_lg >= 5 && n_lg <= 16) {
+                    if (!verify_m1_match && uti.fmt == FMT_S6 && n_lg >= 5 && n_lg <= 16) {
                         for (int m0 = 0; m0 < n_lg; m0 += 8) {
                             const int mm = std::min(8, n_lg - m0);
                             mtl::Dispatch du;
@@ -2814,7 +2979,7 @@ struct InkMetalRunner {
                         push_trunk_linear(ds, "model.llm.unembed.weight", mtl::Arg::B(h_src), mtl::Arg::B(b_logits),
                                           n_lg, c.vocab_unpadded);
                     }
-                    if (logits_out || cand_out) {
+                    if (logits_out || cand_out || invariant_pick) {
                         int tot = n_lg * c.vocab_unpadded;
                         mtl::Dispatch d;
                         d.p = &p_softcap; d.grid[0] = (uint32_t)((tot + 255) / 256); d.tg[0] = 256;

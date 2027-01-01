@@ -532,15 +532,18 @@ def _hash_settled(path: Path, digest: str) -> str | None:
 _HASHED_OK: set = set()
 
 
-def verify(component: EngineComponent, *, full: bool = False, structure_only: bool = False) -> None:
+def verify(component: EngineComponent, *, full: bool = False, structure_only: bool = False, on_progress=None) -> None:
     """Raise IntegrityProblem unless the files are what the manifest says. `full` hashes every file; without it only
     the entrypoint is hashed (sizes are always checked), once per file as it is on disk (see _HASHED_OK).
     `structure_only` hashes nothing (every file is there, a regular file inside the folder, of the manifest's size; the entrypoint can run):
-    the first look `resolve(full=True)` takes at the copies before it hashes the one it picks (#7622)."""
+    the first look `resolve(full=True)` takes at the copies before it hashes the one it picks (#7622).
+    Optional `on_progress(done_bytes, total_bytes, rel_path)` reports per-file verification progress (#12397)."""
     # extended-length paths: under a long user name an AMD engine's files pass 259 characters, which Windows (long paths off)
     # reports as "missing" for an ordinary path
     folder = longpath.long_path(component.root)
     root = folder.resolve()
+    total_bytes = sum(max(0, int(sz)) for _r, _d, sz in component.files) if on_progress is not None else 0
+    done_bytes = 0
     for rel, digest, size in component.files:
         target = folder / rel
         try:
@@ -556,6 +559,9 @@ def verify(component: EngineComponent, *, full: bool = False, structure_only: bo
         if (full or rel == component.entrypoint) and not structure_only:
             seen = (str(target), info.st_size, info.st_mtime_ns, digest)
             if not full and seen in _HASHED_OK:
+                done_bytes += max(0, int(size))
+                if on_progress is not None:
+                    on_progress(done_bytes, total_bytes or 1, rel)
                 continue                           # the quick check a listing makes: this very file was read and matched a moment ago (#6278)
             actual = _hash_settled(target, digest)
             if actual != digest:
@@ -564,6 +570,9 @@ def verify(component: EngineComponent, *, full: bool = False, structure_only: bo
             if len(_HASHED_OK) >= 64:
                 _HASHED_OK.clear()
             _HASHED_OK.add(seen)
+        done_bytes += max(0, int(size))
+        if on_progress is not None:
+            on_progress(done_bytes, total_bytes or 1, rel)
     if os.name != "nt" and not os.access(component.exe, os.X_OK):
         raise IntegrityProblem(f"{component.entrypoint} is not executable")
 
@@ -629,9 +638,41 @@ def save_backend(value, environ=None) -> Path | None:
     return path
 
 
+_BACKEND_CACHE: dict = {}            # (env override, saved choice, platform, os, cache path) -> (backend, how): the probes run
+                                     # tools that cost ~17 ms each when warm and up to 8 s each when cold, and a launch
+                                     # asks for the backend hundreds of times (once per model row). The cards do not
+                                     # change inside one command, so the answer is kept for the process.
+_BACKEND_DISK_TTL_S = 86400          # the cards do not change between commands; a cold driver costs up to 8 s per probe
+
+
+def _backend_disk_file(environ) -> Path:
+    return components_dir(environ) / ".backend-cache.json"
+
+
+def _backend_disk_read(key, environ):
+    try:
+        data = json.loads(_backend_disk_file(environ).read_text(encoding="utf-8"))
+        if tuple(data.get("key") or ()) == key and time.time() - float(data.get("ts") or 0) < _BACKEND_DISK_TTL_S:
+            backend, how = data["result"]
+            return (backend, how) if isinstance(backend, (str, type(None))) and isinstance(how, str) else None
+    except Exception:                                    # noqa: BLE001 - no cache, no answer: probe as before
+        pass
+    return None
+
+
+def _backend_disk_write(key, result, environ) -> None:
+    try:
+        path = _backend_disk_file(environ)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"key": list(key), "result": list(result), "ts": time.time()}), encoding="utf-8")
+    except Exception:                                    # noqa: BLE001 - the cache is an optimisation, never a failure
+        pass
+
+
 def detect_backend(environ=None) -> tuple[str | None, str]:
     """(backend, how) for this machine: the engine family its GPU needs. Bounded, read-only probes of tools that are
     already installed; ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
+    use_cache = (environ is None or any(k in environ for k in (ENV_DIR, "LOCALAPPDATA", "XDG_DATA_HOME", "HOME", "USERPROFILE")))
     environ = os.environ if environ is None else environ
     forced = split_backend(environ.get(ENV_BACKEND, ""))[0]      # "hip-rdna2" starts the hip family (the package choice reads the variant)
     if forced:
@@ -643,6 +684,21 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
         return chosen, "saved choice"
     if host_platform().startswith("macos"):
         return "metal", "platform"
+    if not use_cache:
+        return _detect_backend_probes()
+    disk_key = (environ.get(ENV_BACKEND, ""), chosen, host_platform(), os.name)
+    mem_key = (*disk_key, str(_backend_disk_file(environ)))
+    if mem_key in _BACKEND_CACHE:
+        return _BACKEND_CACHE[mem_key]
+    result = _backend_disk_read(disk_key, environ)
+    if result is None:                                   # only a real probe writes the disk entry: a hit must not
+        result = _detect_backend_probes()                # slide the timestamp forward and keep the answer (even a
+        _backend_disk_write(disk_key, result, environ)   # transient "no GPU tool answered") alive indefinitely
+    _BACKEND_CACHE[mem_key] = result
+    return result
+
+
+def _detect_backend_probes() -> tuple[str | None, str]:
     # Windows: the display adapters are the machine's own statement about which cards it has, so they decide first. A leftover
     # nvidia-smi from a card that was taken out, or a toolkit installed for another card, must never outvote them: that is how an
     # AMD PC was given a CUDA engine (#3688). A tool is only asked about a make that has an adapter here.

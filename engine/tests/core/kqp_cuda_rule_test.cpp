@@ -58,6 +58,11 @@ int main() {
     assert(kqp_cuda_card_props_ok(8, 9, 0, 24ULL * kKqpCudaGiB, 128, 101376));  // RTX 4090
     assert(kqp_cuda_card_props_ok(12, 0, 0, 32ULL * kKqpCudaGiB, 170, 101376)); // RTX 5090
     assert(kqp_cuda_card_props_ok(8, 6, 0, 8ULL * kKqpCudaGiB, 28, 98304));     // min supported sm_86
+#ifdef STRATA_Q4_LITE
+    assert(kqp_cuda_card_props_ok(12, 0, 0, 8ULL * kKqpCudaGiB, 26, 101376));   // #12833: RTX 5060 Laptop (26 SMs)
+    assert(kqp_cuda_card_props_ok(12, 0, 0, 8ULL * kKqpCudaGiB, 20, 101376));   // RTX 5050 Laptop (20 SMs)
+    assert(!kqp_cuda_card_props_ok(12, 0, 0, 8ULL * kKqpCudaGiB, 18, 101376));  // <20 SMs still refused
+#endif
 
     // Unsupported architectures refused cleanly
     assert(!kqp_cuda_card_props_ok(7, 5, 0, 24ULL * kKqpCudaGiB, 72, 65536));   // Turing sm_75

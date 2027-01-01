@@ -198,6 +198,49 @@
 .perf-context-count { font-size:14px; color: var(--st-ink-muted); }
 .perf-context-count span:first-child { color:var(--st-ink-soft); }
 .perf-context .perf-row { padding-top:12px; gap:18px; }
+/* G-19 (#7935, #8924, #11206): Per-chat MCP tool toggles & token cost at bottom of Performance sidebar. */
+.perf-mcp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+.perf-mcp-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+}
+.perf-mcp-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.perf-mcp-info strong {
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.perf-mcp-info small {
+  font-size: 12.5px;
+  color: var(--st-ink-muted);
+}
+.perf-mcp-row:not([data-enabled]) .perf-mcp-info strong {
+  color: var(--st-ink-muted);
+}
+.perf-mcp-warn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--st-warn-text) !important;
+  font-size: 13px !important;
+}
+.perf-mcp-saved, .perf-mcp-note {
+  font-size: 12.5px !important;
+}
 .perf-context .perf-row strong { flex:none; }
 .perf-device-id {
   display:flex;

@@ -2,6 +2,7 @@ import { useId, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { localeTag, tr } from '../lib/i18n';
 import { nearestSample, referencePaths, sampleAxis, speedScale, type Series } from '../lib/monitor-chart';
 import { sampleRange } from '../lib/monitor-time';
+import { clientXInRectSpace } from '../lib/overlay-place';
 import type { MonitorSample } from '../lib/types';
 import { Icon, Select } from './ui';
 import '../styles/monitor-plots.css';
@@ -12,8 +13,10 @@ export function Gauge({ value, label }: { value?: number | null; label: string }
   return <div className="gauge">
     {level != null && <svg viewBox="0 0 96 96" aria-hidden="true">
       <circle cx="48" cy="48" r="42" stroke="var(--st-surface-2)" />
-      {level > 0 && <circle cx="48" cy="48" r="42" pathLength="100" stroke="var(--st-accent)"
-        strokeLinecap="round" strokeDasharray={`${level} 100`} transform="rotate(-90 48 48)" />}
+      {/* An open path, not a dashed circle: Chromium drops the leading round cap of the first
+         dash on a closed circle, leaving an unfilled notch where the arc starts at 12 o'clock (#12096). */}
+      {level > 0 && <path d="M 48 6 a 42 42 0 1 1 0 84 a 42 42 0 1 1 0 -84" pathLength="100" stroke="var(--st-accent)"
+        strokeLinecap="round" strokeDasharray={`${level} 100`} />}
     </svg>}
     <strong className="num">{label}</strong>
   </div>;
@@ -115,7 +118,7 @@ function Plots({ data, timestamps, label, unit, secondary, maximum, compact, det
   }
   function position(event: MouseEvent<HTMLDivElement>) {
     const bounds = event.currentTarget.getBoundingClientRect();
-    return nearestSample(axis.x, 100 * (event.clientX - bounds.left) / (bounds.width || 1));
+    return nearestSample(axis.x, 100 * (clientXInRectSpace(event.clientX) - bounds.left) / (bounds.width || 1));
   }
   const interaction = {
     onFocus: () => { if (expired) setPin(null); setHover(last); },

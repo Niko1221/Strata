@@ -1188,3 +1188,342 @@ kernel void k_dflash_selector_chain15(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// ============================================================================
+// 11. Universal Dynamic Elastic Metal GPU Vision Kernels (50-layer ViT + GL-05)
+// ============================================================================
+
+struct VisLnArgs {
+    uint N;
+    uint H;
+    float eps;
+    uint write_f16;
+};
+
+// LayerNorm: y_f32 (optional) + y_f16 (optional) from x_f32[N, H], w[H], b[H].
+// Grid: (N, 1, 1), TG: 256 threads (8 simdgroups).
+kernel void k_vis_layernorm(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* b [[buffer(2)]],
+    device float* y_f32 [[buffer(3)]],
+    device half* y_f16 [[buffer(4)]],
+    constant VisLnArgs& a [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+
+    if (row >= a.N) return;
+    device const float* xr = x + ulong(row) * ulong(a.H);
+    float sum = 0.0f;
+    for (uint i = uint(tid); i < a.H; i += 256u) sum += xr[i];
+    sum = simd_sum(sum);
+    threadgroup float sm[8];
+    if (lane == 0) sm[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float tot = (lane < 8u) ? sm[lane] : 0.0f;
+        tot = simd_sum(tot);
+        if (lane == 0) sm[0] = tot / float(a.H);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = sm[0];
+
+    float var = 0.0f;
+    for (uint i = uint(tid); i < a.H; i += 256u) {
+        const float d = xr[i] - mean;
+        var = fma(d, d, var);
+    }
+    var = simd_sum(var);
+    if (lane == 0) sm[sg] = var;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float tot = (lane < 8u) ? sm[lane] : 0.0f;
+        tot = simd_sum(tot);
+        if (lane == 0) sm[0] = rsqrt(tot / float(a.H) + a.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = sm[0];
+
+    device float* yr = y_f32 + ulong(row) * ulong(a.H);
+    device half* yh = y_f16 + ulong(row) * ulong(a.H);
+    for (uint i = uint(tid); i < a.H; i += 256u) {
+        const float v = (xr[i] - mean) * inv * w[i] + b[i];
+        yr[i] = v;
+        if (a.write_f16 != 0u) yh[i] = half(v);
+    }
+}
+
+struct VisBiasActArgs {
+    uint N;
+    uint C;
+    uint has_bias;
+    uint act_mode; // 0 = copy/bias only, 1 = exact erf GELU, 2 = residual add into y_f32
+    uint write_f16;
+    uint pad0;
+};
+
+static inline float vis_gelu_exact(float x) {
+    // Abramowitz & Stegun 7.1.26 erf(x / sqrt(2)) matching glimmer_vision.cpp to 1.5e-7
+    const float ax = fabs(x) * 0.70710678118654752440f;
+    const float t = 1.0f / (1.0f + 0.3275911f * ax);
+    const float poly = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    const float erfv = 1.0f - poly * exp(-ax * ax);
+    const float signed_erf = (x < 0.0f) ? -erfv : erfv;
+    return 0.5f * x * (1.0f + signed_erf);
+}
+
+// Elementwise bias + optional GELU or residual add + optional FP16 mirror (for MPS GEMM).
+kernel void k_vis_bias_act_f16(
+    device const float* src [[buffer(0)]],
+    device const float* bias [[buffer(1)]],
+    device float* dst_f32 [[buffer(2)]],
+    device half* dst_f16 [[buffer(3)]],
+    constant VisBiasActArgs& a [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+
+    const uint total = a.N * a.C;
+    if (gid >= total) return;
+    const uint c = gid % a.C;
+    float v = src[gid] + ((a.has_bias != 0u) ? bias[c] : 0.0f);
+    if (a.act_mode == 1u) {
+        v = vis_gelu_exact(v);
+    } else if (a.act_mode == 2u) {
+        v = dst_f32[gid] + v;
+    }
+    dst_f32[gid] = v;
+    if (a.write_f16 != 0u) dst_f16[gid] = half(v);
+}
+
+struct VisRopeArgs {
+    uint N;
+    uint H;
+    uint n_head;
+    uint head_dim;
+    uint grid_w;
+    uint use_win;
+};
+
+// 2D Vision RoPE on Q and K simultaneously (with optional win_to_raster index map for GL-05 32x32 windows!).
+// Grid: (n_head, N, 1), TG: qtr_d threads (head_dim / 4).
+kernel void k_vis_rope_2d(
+    device float* q [[buffer(0)]],
+    device float* k [[buffer(1)]],
+    device const float* rope_cos [[buffer(2)]],
+    device const float* rope_sin [[buffer(3)]],
+    device const int* win_to_raster [[buffer(4)]],
+    constant VisRopeArgs& a [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort i [[thread_index_in_threadgroup]]) {
+
+    const uint hd = tg.x;
+    const uint t = tg.y;
+    const uint half_d = a.head_dim >> 1;
+    const uint qtr_d = half_d >> 1;
+    if (t >= a.N || hd >= a.n_head || uint(i) >= qtr_d) return;
+
+    const uint r = (a.use_win != 0u) ? uint(win_to_raster[t]) : t;
+    const uint px = r % a.grid_w;
+    const uint py = r / a.grid_w;
+    const float cw = rope_cos[px * qtr_d + uint(i)];
+    const float sw = rope_sin[px * qtr_d + uint(i)];
+    const float ch = rope_cos[py * qtr_d + uint(i)];
+    const float sh = rope_sin[py * qtr_d + uint(i)];
+
+    const ulong base = ulong(t) * ulong(a.H) + ulong(hd) * ulong(a.head_dim);
+    device float* qp = q + base;
+    device float* kp = k + base;
+
+    const float qx0 = qp[2u * i], qx1 = qp[2u * i + 1u];
+    qp[2u * i]     = qx0 * cw - qx1 * sw;
+    qp[2u * i + 1u] = qx0 * sw + qx1 * cw;
+    const float qy0 = qp[half_d + 2u * i], qy1 = qp[half_d + 2u * i + 1u];
+    qp[half_d + 2u * i]     = qy0 * ch - qy1 * sh;
+    qp[half_d + 2u * i + 1u] = qy0 * sh + qy1 * ch;
+
+    const float kx0 = kp[2u * i], kx1 = kp[2u * i + 1u];
+    kp[2u * i]     = kx0 * cw - kx1 * sw;
+    kp[2u * i + 1u] = kx0 * sw + kx1 * cw;
+    const float ky0 = kp[half_d + 2u * i], ky1 = kp[half_d + 2u * i + 1u];
+    kp[half_d + 2u * i]     = ky0 * ch - ky1 * sh;
+    kp[half_d + 2u * i + 1u] = ky0 * sh + ky1 * ch;
+}
+
+struct VisAttnArgs {
+    uint woff;
+    uint wlen;
+    uint H;
+    uint n_head;
+    uint head_dim; // 96 for Muse-Glimmer ViT-G/14 (1536 / 16)
+    float scale;
+    uint pad0;
+    uint pad1;
+};
+
+// Exact FP32 Online-Softmax Multi-Head Self-Attention for a single window (or full image).
+// Grid: (n_head, wlen, 1), TG: 128 threads (4 simdgroups cooperatively scanning keys; 128 >= head_dim).
+// Supports arbitrary head_dim <= 128 (e.g., head_dim=96 -> 3 dims/lane across 32 lanes!).
+kernel void k_vis_mha_window(
+    device const float* Q [[buffer(0)]],
+    device const float* K [[buffer(1)]],
+    device const float* V [[buffer(2)]],
+    device half* O16 [[buffer(3)]],
+    constant VisAttnArgs& a [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+
+    const uint h = tg.x;
+    const uint qi = tg.y;
+    if (h >= a.n_head || qi >= a.wlen) return;
+
+    const uint q_row = a.woff + qi;
+    device const float* qr = Q + ulong(q_row) * ulong(a.H) + ulong(h) * ulong(a.head_dim);
+
+    // Up to 4 elements per lane (supports head_dim up to 128 cleanly!)
+    float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint e = 0; e < 4u; ++e) {
+        const uint d = uint(lane) + e * 32u;
+        if (d < a.head_dim) qv[e] = qr[d];
+    }
+
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    float o_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint ki = uint(sg); ki < a.wlen; ki += 4u) {
+        const uint k_row = a.woff + ki;
+        device const float* kr = K + ulong(k_row) * ulong(a.H) + ulong(h) * ulong(a.head_dim);
+        float dot = 0.0f;
+        for (uint e = 0; e < 4u; ++e) {
+            const uint d = uint(lane) + e * 32u;
+            if (d < a.head_dim) dot = fma(qv[e], kr[d], dot);
+        }
+        dot = simd_sum(dot);
+        const float s = dot * a.scale;
+        const float m_new = max(m_max, s);
+        const float alpha = (m_max == -INFINITY) ? 0.0f : exp(m_max - m_new);
+        const float p = exp(s - m_new);
+        l_sum = l_sum * alpha + p;
+        m_max = m_new;
+
+        device const float* vr = V + ulong(k_row) * ulong(a.H) + ulong(h) * ulong(a.head_dim);
+        for (uint e = 0; e < 4u; ++e) {
+            const uint d = uint(lane) + e * 32u;
+            if (d < a.head_dim) o_acc[e] = o_acc[e] * alpha + vr[d] * p;
+        }
+    }
+
+    threadgroup float sg_m[4];
+    threadgroup float sg_l[4];
+    threadgroup float sg_o[4 * 128];
+    if (lane == 0) {
+        sg_m[sg] = m_max;
+        sg_l[sg] = l_sum;
+    }
+    for (uint e = 0; e < 4u; ++e) {
+        const uint d = uint(lane) + e * 32u;
+        if (d < a.head_dim) sg_o[uint(sg) * 128u + d] = o_acc[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+        float gm = -INFINITY;
+        for (uint s = 0; s < 4u; ++s) gm = max(gm, sg_m[s]);
+        float gl = 0.0f;
+        float go[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint s = 0; s < 4u; ++s) {
+            if (sg_m[s] != -INFINITY) {
+                const float w = exp(sg_m[s] - gm);
+                gl += sg_l[s] * w;
+                for (uint e = 0; e < 4u; ++e) {
+                    const uint d = uint(lane) + e * 32u;
+                    if (d < a.head_dim) go[e] += sg_o[s * 128u + d] * w;
+                }
+            }
+        }
+        const float inv = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        device half* dst = O16 + ulong(q_row) * ulong(a.H) + ulong(h) * ulong(a.head_dim);
+        for (uint e = 0; e < 4u; ++e) {
+            const uint d = uint(lane) + e * 32u;
+            if (d < a.head_dim) dst[d] = half(go[e] * inv);
+        }
+    }
+}
+
+struct VisMergeArgs {
+    uint grid_w;
+    uint grid_h;
+    uint H;
+    uint M;
+    uint use_win;
+    uint pad0;
+};
+
+// Unpermute (if windowed) + 2x2 pixel-shuffle merge -> FP16 [nx*ny, H*M*M] (channel-outer: out[c*mm + s]).
+kernel void k_vis_merge_2x2(
+    device const float* x [[buffer(0)]],
+    device const int* raster_to_win [[buffer(1)]],
+    device half* merged_f16 [[buffer(2)]],
+    constant VisMergeArgs& a [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+
+    const uint nx = a.grid_w / a.M;
+    const uint ny = a.grid_h / a.M;
+    const uint n_tok = nx * ny;
+    const uint tok = gid.y;
+    const uint c = gid.x;
+    if (tok >= n_tok || c >= a.H) return;
+
+    const uint my = tok / nx;
+    const uint mx = tok - my * nx;
+    const uint mm = a.M * a.M;
+    const uint merged_dim = a.H * mm;
+    device half* dst = merged_f16 + ulong(tok) * ulong(merged_dim) + ulong(c) * ulong(mm);
+    uint s = 0u;
+    for (uint dy = 0; dy < a.M; ++dy) {
+        for (uint dx = 0; dx < a.M; ++dx) {
+            const uint raster_idx = (my * a.M + dy) * a.grid_w + (mx * a.M + dx);
+            const uint src_idx = (a.use_win != 0u) ? uint(raster_to_win[raster_idx]) : raster_idx;
+            dst[s++] = half(x[ulong(src_idx) * ulong(a.H) + ulong(c)]);
+        }
+    }
+}
+
+struct VisRmsArgs {
+    uint N;
+    uint D;
+    float eps;
+    uint pad0;
+};
+
+// Exact weight-less RMSNorm (perception_emb_norm, eps = 1e-5f). Grid: (N, 1, 1), TG: 256 threads.
+kernel void k_vis_rmsnorm_noweight(
+    device float* x [[buffer(0)]],
+    constant VisRmsArgs& a [[buffer(1)]],
+    uint row [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+
+    if (row >= a.N) return;
+    device float* xr = x + ulong(row) * ulong(a.D);
+    float sq = 0.0f;
+    for (uint i = uint(tid); i < a.D; i += 256u) {
+        const float v = xr[i];
+        sq = fma(v, v, sq);
+    }
+    sq = simd_sum(sq);
+    threadgroup float sm[8];
+    if (lane == 0) sm[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float tot = (lane < 8u) ? sm[lane] : 0.0f;
+        tot = simd_sum(tot);
+        if (lane == 0) sm[0] = rsqrt(tot / float(a.D) + a.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = sm[0];
+    for (uint i = uint(tid); i < a.D; i += 256u) xr[i] *= inv;
+}

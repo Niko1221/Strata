@@ -629,8 +629,10 @@ def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
     current = next((item for item in found if item.root.name == keep_name), None)
     if current is None:
         return []
-    same_variant = [item for item in found if item.backend == current.backend and item.platform == current.platform
-                    and (item.variant or "") == (current.variant or "")]
+    same_variant = [item for item in found
+                    if getattr(item, "backend", None) == getattr(current, "backend", None)
+                    and getattr(item, "platform", None) == getattr(current, "platform", None)
+                    and (getattr(item, "variant", None) or "") == (getattr(current, "variant", None) or "")]
     ordered = sorted(same_variant, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
     kept = {keep_name, ec.pinned_folder(shape_root), ec.previous_folder(shape_root)} - {None}
     removed = []
@@ -643,25 +645,45 @@ def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
 
 
 def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
-    """What an update would do for the engine of `shape`, from the feed alone (nothing is downloaded): ``status`` available, current or none-for-this-pc, with the
-    installed and the offered version, the title a person reads and the download size. The same choice ``update_one`` makes."""
+    """What an update would do for the engine of `shape`, from the feed alone (nothing is downloaded): ``status`` available,
+    failed-before, current or none-for-this-pc, with complete offer fields (`identity` 64-hex, `version`, `installed`, `shape`,
+    `backend`, `variant`, `size_bytes`, `download_bytes`, `url`, `sha256`) matching Manage Engines and `update_one`."""
     name = shown(shape, title or title_from_feed(feed, shape))
     pkg, reasons = choose(feed, shape, ctx.hardware, title=name if name != shape else None)
     backend = pkg.backend if pkg is not None else (ctx.hardware or {}).get("backend")
     have = newest_version(shape, ctx.components, backend=backend)
     row = {"shape": shape, "component": component_id(shape), "title": name, "installed": have, "backend": backend,
-           "offered": None, "status": "none-for-this-pc", "download_bytes": 0}
+           "offered": None, "version": None, "identity": "", "size_bytes": 0, "download_bytes": 0,
+           "url": "", "sha256": "", "status": "none-for-this-pc"}
     if pkg is None:
         row.update(note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return row
     have = _version_for_package(shape, ctx.components, pkg)
     if have is not None:
         row["installed"] = have
-    row["offered"] = pkg.version
+    row.update(
+        offered=pkg.version,
+        version=pkg.version,
+        identity=getattr(pkg, "manifest_sha256", "") or "",
+        manifest_sha256=getattr(pkg, "manifest_sha256", "") or "",
+        size_bytes=int(pkg.size or 0),
+        url=getattr(pkg, "url", "") or "",
+        sha256=getattr(pkg, "sha256", "") or "",
+        platform=getattr(pkg, "platform", "") or "",
+    )
+    if getattr(pkg, "variant", ""):
+        row["variant"] = pkg.variant
     if not newer_or_other_build(shape, ctx.components, pkg, have):
         row["status"] = "current"
         return row
-    row.update(status="available", download_bytes=pkg.size, identity=getattr(pkg, "manifest_sha256", ""))
+    if not getattr(ctx, "force", False) and pkg.version in failed_unproven_versions(shape, ctx.components):
+        row.update(
+            status="failed-before",
+            download_bytes=int(pkg.size or 0),
+            note=f"Engine for {name} {pkg.version} previously failed unproven startup and was rolled back; run `strata update --force` to try it again.",
+        )
+        return row
+    row.update(status="available", download_bytes=int(pkg.size or 0))
     return row
 
 
@@ -798,6 +820,7 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     # N8: if a version failed unproven promotion and was auto-rolled back, do not re-install that same version
     # (unless --force), while STILL allowing any strictly newer release to be tried.
     if not getattr(ctx, "force", False) and pkg.version in failed_unproven_versions(shape, ctx.components):
+        result["status"] = "failed-before"
         result["note"] = f"Engine for {name} {pkg.version} previously failed unproven startup and was rolled back; waiting for a newer version."
         return result
     # a launch (automatic) does not check the files: seconds of hashing at every start, and a download each time when a virus scanner keeps taking the same file
@@ -821,24 +844,32 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
             raise
         folder = stage_root / "engine" / updater.folder_name(pkg)
         target.parent.mkdir(parents=True, exist_ok=True)
+        ctx.emit({"event": "progress", "phase": "install", "component": comp, "label": f"the engine for {name} {pkg.version}",
+                  "done": 0, "total": 100, "percent": 0, "message": f"Installing engine for {name} {pkg.version}..."})
         if target.exists():
             not_in_use(target, name, pkg.version)                  # a model may have been started during the download
             old = stage_root / "replaced"
             try:
-                os.replace(target, old)                            # a plain rename: refused as a whole while a program holds one of the files
+                os.replace(target, old)                            # must atomically rename aside (never copytree over a locked folder)
             except OSError as exc:
-                raise updater.UpdateError(f"the damaged engine for {name} {pkg.version} could not be replaced, another program is using it ({longpath.describe_oserror(exc)}). "
+                raise updater.UpdateError(f"the damaged engine for {name} {pkg.version} could not be replaced, another program is using it ({exc}). "
                                           "Nothing was changed; run `strata update` again.", 6) from None
         try:
             updater._move_dir(folder, target)
             if os.name != "nt":
                 (target / exe_name(shape)).chmod(0o755)
-            ctx.say("test", f"Test-starting the engine for {name} {pkg.version}", component=comp)
+            ctx.emit({"event": "progress", "phase": "install", "component": comp, "label": f"the engine for {name} {pkg.version}",
+                      "done": 100, "total": 100, "percent": 100, "message": f"Installed engine for {name} {pkg.version}"})
+            ctx.say("test", f"Testing new engine for {name} {pkg.version}...", component=comp)
+            ctx.emit({"event": "progress", "phase": "test", "component": comp, "label": f"the engine for {name} {pkg.version}",
+                      "done": 25, "total": 100, "percent": 25, "stage": "probing", "message": f"Testing new engine for {name} {pkg.version}..."})
             ok, why = _test_start(target / exe_name(shape), shape=shape)
             if not ok:
                 refused = updater.UpdateError(WORDS["start_failed"].format(model=name, version=pkg.version, why=why), 6)
                 refused.refused_why = why                          # ensure() says the approved line as it is (never inside another line)
                 raise refused
+            ctx.emit({"event": "progress", "phase": "test", "component": comp, "label": f"the engine for {name} {pkg.version}",
+                      "done": 100, "total": 100, "percent": 100, "stage": "passed", "message": f"Engine for {name} {pkg.version} test passed"})
         except BaseException:
             shutil.rmtree(longpath.long_path(target), ignore_errors=True)         # (never an older one)
             if old is not None:
@@ -928,7 +959,7 @@ def refresh(shape: str, source: str, *, components: Path | None = None, hardware
     name = shown(shape, title)
 
     def on_event(event: dict) -> None:
-        if event.get("event") == "progress" and progress is not None:
+        if event.get("event") == "progress" and event.get("phase") in (None, "download") and progress is not None:
             progress(int(event.get("done") or 0), int(event.get("total") or 0))
         elif event.get("event") == "phase" and event.get("message") and event.get("phase") != "feed":
             emit(event["message"])
@@ -982,7 +1013,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     ctx = updater.Context(components=components, source=source, trusted=signing.load_trusted_keys(), hardware=hw, cancel=cancel,
                           feed_timeout=5.0 if have else 30.0,           # an installed engine: a launch must not wait long for a feed that is not there
                           automatic=bool(automatic and have),
-                          emit=lambda event: (progress(int(event.get("percent") or 0)) if progress is not None else None) if event.get("event") == "progress" else
+                          emit=lambda event: (progress(int(event.get("percent") or 0)) if progress is not None else None) if (event.get("event") == "progress" and event.get("phase") in (None, "download")) else
                           (emit(event["message"]) if event.get("event") == "phase" and event.get("message") and event.get("phase") != "feed" else None))
     try:
         deadline = time.monotonic() + (0.0 if automatic or acquisition.is_forbidden() else LOCK_WAIT_S)
