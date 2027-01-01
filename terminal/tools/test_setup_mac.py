@@ -164,6 +164,7 @@ class Vision(unittest.TestCase):
         self.assertIn("mmproj-Qwen3.8-Flash-Next-BF16.gguf", M.VISION_SHA256)
         src = (ROOT.parent / "engine" / "metal" / "setup_mac.py").read_text(encoding="utf-8")
         self.assertIn('"-DSTRATA_VISION_CUDA=OFF"', src)
+        self.assertIn('STRATA_METAL_VERSION={S.source_version()}-metal', src)
         self.assertIn('cfg["args"] += ["--vision"]', src)
 
 
