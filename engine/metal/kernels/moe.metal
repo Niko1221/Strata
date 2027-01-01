@@ -731,21 +731,44 @@ static inline void gu_body16(device const uchar* g0, device const uchar* u0, dev
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NE; ++t) ag[r][t] = au[r][t] = 0.0f;
     const int U = int(a.n_embd) / UNIT;
-    for (int u = li; u < U; u += LPR) {
-        half qg[NR][UNIT], qu[NR][UNIT];
-        float4 cg[NR], cu[NR];
-        for (int r = 0; r < NR; ++r) {
-            Dec16<F>::run(g0 + r * a.gu_row, u, qg[r], cg[r], tab);
-            Dec16<F>::run(u0 + r * a.gu_row, u, qu[r], cu[r], tab);
-        }
-        for (int t = 0; t < NE; ++t) {
-            const int tok = etok[t];
+    if (NE == 1) {
+        const int tok = etok[0];
+        device const half* xt = x + tok * int(a.n_embd);
+        device const float* st = xs16 + tok * int(a.n_embd / 16);
+        for (int u = li; u < U; u += LPR) {
             half xs[UNIT];
             float xsum[2];
-            X16<F>::load(x + tok * int(a.n_embd), xs16 + tok * int(a.n_embd / 16), u, xs, xsum);
+            X16<F>::load(xt, st, u, xs, xsum);
             for (int r = 0; r < NR; ++r) {
-                ag[r][t] += unit_combine16<UNIT>(qg[r], cg[r], xs, xsum);
-                au[r][t] += unit_combine16<UNIT>(qu[r], cu[r], xs, xsum);
+                half q[UNIT];
+                float4 cg, cu;
+                Dec16<F>::run(g0 + r * a.gu_row, u, q, cg, tab);
+                ag[r][0] += unit_combine16<UNIT>(q, cg, xs, xsum);
+                Dec16<F>::run(u0 + r * a.gu_row, u, q, cu, tab);
+                au[r][0] += unit_combine16<UNIT>(q, cu, xs, xsum);
+            }
+        }
+    } else {
+        for (int u = li; u < U; u += LPR) {
+            for (int r = 0; r < NR; ++r) {
+                half q[UNIT];
+                float4 cg, cu;
+                Dec16<F>::run(g0 + r * a.gu_row, u, q, cg, tab);
+                for (int t = 0; t < NE; ++t) {
+                    const int tok = etok[t];
+                    half xs[UNIT];
+                    float xsum[2];
+                    X16<F>::load(x + tok * int(a.n_embd), xs16 + tok * int(a.n_embd / 16), u, xs, xsum);
+                    ag[r][t] += unit_combine16<UNIT>(q, cg, xs, xsum);
+                }
+                Dec16<F>::run(u0 + r * a.gu_row, u, q, cu, tab);
+                for (int t = 0; t < NE; ++t) {
+                    const int tok = etok[t];
+                    half xs[UNIT];
+                    float xsum[2];
+                    X16<F>::load(x + tok * int(a.n_embd), xs16 + tok * int(a.n_embd / 16), u, xs, xsum);
+                    au[r][t] += unit_combine16<UNIT>(q, cu, xs, xsum);
+                }
             }
         }
     }
@@ -755,7 +778,7 @@ static inline void gu_body16(device const uchar* g0, device const uchar* u0, dev
             const float hv = gv / (1.0f + exp(-gv)) * uv;
             if (li == 0) {
                 h[(c + t) * int(a.n_ff) + row0 + r] = hv;
-                h16[(c + t) * int(a.n_ff) + row0 + r] = half(hv);
+                h16[(c + t) * int(a.n_ff) + row0 + r] = half(clamp(hv, -65504.0f, 65504.0f));
             }
         }
 }
@@ -808,15 +831,32 @@ static inline void dn_body16(device const uchar* d0, device const half* h16, dev
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NE; ++t) ac[r][t] = 0.0f;
     const int U = int(a.n_ff) / UNIT;
-    for (int u = li; u < U; u += LPR) {
-        half q[NR][UNIT];
-        float4 sc[NR];
-        for (int r = 0; r < NR; ++r) Dec16<F>::run(d0 + r * a.d_row, u, q[r], sc[r], tab);
-        for (int t = 0; t < NE; ++t) {
+    if (NE == 1) {
+        device const half* ht = h16 + c * int(a.n_ff);
+        for (int u = li; u < U; u += LPR) {
             half xs[UNIT];
             float xsum[2];
-            X16<F>::load(h16 + (c + t) * int(a.n_ff), nullptr, u, xs, xsum);
-            for (int r = 0; r < NR; ++r) ac[r][t] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum);
+            X16<F>::load(ht, nullptr, u, xs, xsum);
+            for (int r = 0; r < NR; ++r) {
+                half q[UNIT];
+                float4 sc;
+                Dec16<F>::run(d0 + r * a.d_row, u, q, sc, tab);
+                ac[r][0] += unit_combine16<UNIT>(q, sc, xs, xsum);
+            }
+        }
+    } else {
+        for (int u = li; u < U; u += LPR) {
+            for (int r = 0; r < NR; ++r) {
+                half q[UNIT];
+                float4 sc;
+                Dec16<F>::run(d0 + r * a.d_row, u, q, sc, tab);
+                for (int t = 0; t < NE; ++t) {
+                    half xs[UNIT];
+                    float xsum[2];
+                    X16<F>::load(h16 + (c + t) * int(a.n_ff), nullptr, u, xs, xsum);
+                    ac[r][t] += unit_combine16<UNIT>(q, sc, xs, xsum);
+                }
+            }
         }
     }
     for (int r = 0; r < NR; ++r)
@@ -1062,10 +1102,89 @@ kernel void moe_down16_q6k(device const uchar* W [[buffer(0)]], device const hal
     }
 }
 
+// Streaming direct-half Q4_K down dot: reads raw h16 directly (zero moe_hprep, zero 2^-8 scaling, zero hs16 buffer)
+static inline void q4k_dn_unit_h2(device const uchar* d_row, int u,
+                                  device const half* h16, int c, int n_ff, int ne,
+                                  thread float* ac_t) {
+    device const uchar* b = d_row + (u >> 3) * 144;
+    const int ci = (u >> 1) & 3, mi = u & 1;
+    const float d = rdh(b), dm = rdh(b + 2);
+    float s1, m1, s2, m2;
+    scale_min_k4(2 * ci, b + 4, s1, m1);
+    scale_min_k4(2 * ci + 1, b + 4, s2, m2);
+    const float d1 = d * s1, d2 = d * s2, dm1 = dm * m1, dm2 = dm * m2;
+    const int p0 = 256 * (u >> 3) + 64 * ci + 16 * mi;
+    device const uint* qp = (device const uint*)(b + 16 + 32 * ci + 16 * mi);
+
+    half2 a0[4], a1[4], sum0[4], sum1[4];
+    for (int t = 0; t < ne; ++t) { a0[t] = a1[t] = sum0[t] = sum1[t] = half2(0.0h); }
+
+    for (int w = 0; w < 4; ++w) {
+        const uint v = qp[w];
+        const half2 ql0 = half2(half(v & 0xFu), half((v >> 8) & 0xFu));
+        const half2 ql1 = half2(half((v >> 16) & 0xFu), half((v >> 24) & 0xFu));
+        const half2 qh0 = half2(half((v >> 4) & 0xFu), half((v >> 12) & 0xFu));
+        const half2 qh1 = half2(half((v >> 20) & 0xFu), half((v >> 28) & 0xFu));
+        for (int t = 0; t < ne; ++t) {
+            const half4 xl = *((device const half4*)(h16 + (c + t) * n_ff + p0 + 4 * w));
+            const half4 xh = *((device const half4*)(h16 + (c + t) * n_ff + p0 + 32 + 4 * w));
+            a0[t] = fma(ql0, xl.xy, a0[t]); a0[t] = fma(ql1, xl.zw, a0[t]);
+            a1[t] = fma(qh0, xh.xy, a1[t]); a1[t] = fma(qh1, xh.zw, a1[t]);
+            sum0[t] += xl.xy + xl.zw;
+            sum1[t] += xh.xy + xh.zw;
+        }
+    }
+    for (int t = 0; t < ne; ++t)
+        ac_t[t] += d1 * float(a0[t].x + a0[t].y) + d2 * float(a1[t].x + a1[t].y) -
+                   (dm1 * float(sum0[t].x + sum0[t].y) + dm2 * float(sum1[t].x + sum1[t].y));
+}
+
+template <int LPR, int NR, int NE>
+static inline void dn_body16_q4k(device const uchar* d0, device const half* h16, device float* ye, device const int* plan,
+                                 int c, int row0, int li, constant MoeArgs& a) {
+    float ac[NR][NE];
+    for (int r = 0; r < NR; ++r)
+        for (int t = 0; t < NE; ++t) ac[r][t] = 0.0f;
+    const int U = int(a.n_ff) / 32;
+    for (int u = li; u < U; u += LPR) {
+        for (int r = 0; r < NR; ++r)
+            q4k_dn_unit_h2(d0 + r * a.d_row, u, h16, c, int(a.n_ff), NE, ac[r]);
+    }
+    for (int r = 0; r < NR; ++r)
+        for (int t = 0; t < NE; ++t) {
+            const float v = lane_sum<LPR>(ac[r][t]);
+            if (li == 0) ye[(c + t) * int(a.n_embd) + row0 + r] = as_type<float>(plan[P_EW + c + t]) * v;
+        }
+}
+
+template <int LPR, int NR, int SG>
+kernel void moe_down16_q4k(device const uchar* W [[buffer(0)]], device const half* h16 [[buffer(1)]],
+                           device float* ye [[buffer(2)]], device const int* plan [[buffer(3)]],
+                           constant MoeArgs& a [[buffer(4)]],
+                           uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int RG = 32 / LPR;
+    const int g = int(tg.y);
+    if (g >= plan[P_NG]) return;
+    const int li = lane % LPR;
+    const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
+    const ulong ex = (ulong)plan[P_GEXP + g];
+    const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
+    device const uchar* d0 = W + a.down_off + ex * a.d_stride + (ulong)row0 * a.d_row;
+    for (int k = 0; k < ne; k += 4) {
+        const int m = min(4, ne - k);
+        if (m == 4) dn_body16_q4k<LPR, NR, 4>(d0, h16, ye, plan, c + k, row0, li, a);
+        else if (m == 3) dn_body16_q4k<LPR, NR, 3>(d0, h16, ye, plan, c + k, row0, li, a);
+        else if (m == 2) dn_body16_q4k<LPR, NR, 2>(d0, h16, ye, plan, c + k, row0, li, a);
+        else dn_body16_q4k<LPR, NR, 1>(d0, h16, ye, plan, c + k, row0, li, a);
+    }
+}
+
 #define GU16_(F, L, R, S) template [[host_name("moe_gu16_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_gu16<F, L, R, S>) moe_gu16<F, L, R, S>;
 #define DN16_(F, L, R, S) template [[host_name("moe_down16_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_down16<F, L, R, S>) moe_down16<F, L, R, S>;
 #define GU16Q6_(L, R, S) template [[host_name("moe_gu16_14_" #L "_" #R "_" #S)]] kernel decltype(moe_gu16_q6k<L, R, S>) moe_gu16_q6k<L, R, S>;
 #define DN16Q6_(L, R, S) template [[host_name("moe_down16_14_" #L "_" #R "_" #S)]] kernel decltype(moe_down16_q6k<L, R, S>) moe_down16_q6k<L, R, S>;
+#define DN16Q4K_(L, R, S) template [[host_name("moe_down16_12_" #L "_" #R "_" #S)]] kernel decltype(moe_down16_q4k<L, R, S>) moe_down16_q4k<L, R, S>;
 #define GU16(F, L, R, S) GU16_(F, L, R, S)   // F expanded to its number before the name is made
 #define DN16(F, L, R, S) DN16_(F, L, R, S)
 GU16(T_Q2_0, 32, 1, 4) GU16(T_Q2_0, 32, 2, 4) GU16(T_Q2_0, 32, 4, 4) GU16(T_Q2_0, 32, 2, 2) GU16(T_Q2_0, 32, 2, 8)
@@ -1076,12 +1195,11 @@ DN16(T_Q2_0R, 32, 1, 4) DN16(T_Q2_0R, 2, 2, 4)
 GU16Q6_(32, 1, 4) GU16Q6_(16, 1, 4) GU16Q6_(8, 1, 4) GU16Q6_(8, 1, 2) GU16Q6_(8, 2, 4) GU16Q6_(16, 2, 4) GU16Q6_(4, 1, 4) GU16Q6_(4, 2, 4)
 DN16Q6_(8, 1, 4) DN16Q6_(8, 2, 4) DN16Q6_(4, 1, 4) DN16Q6_(4, 2, 4) DN16Q6_(4, 1, 2) DN16Q6_(2, 1, 4) DN16Q6_(2, 2, 4) DN16Q6_(16, 1, 4)
 #if defined(STRATA_Q4_LITE)
-GU16(T_IQ2_XXS, 32, 1, 4) GU16(T_IQ2_XXS, 32, 2, 4) GU16(T_IQ2_XXS, 16, 1, 4) GU16(T_IQ2_XXS, 16, 2, 4)
-GU16(T_IQ2_XS,  32, 1, 4) GU16(T_IQ2_XS,  32, 2, 4) GU16(T_IQ2_XS,  16, 1, 4) GU16(T_IQ2_XS,  16, 2, 4)
-GU16(T_IQ2_S,   32, 1, 4) GU16(T_IQ2_S,   32, 2, 4) GU16(T_IQ2_S,   16, 1, 4) GU16(T_IQ2_S,   16, 2, 4)
-GU16(T_IQ3_XXS, 32, 1, 4) GU16(T_IQ3_XXS, 32, 2, 4) GU16(T_IQ3_XXS, 16, 1, 4) GU16(T_IQ3_XXS, 16, 2, 4)
-GU16(T_IQ3_S,   32, 1, 4) GU16(T_IQ3_S,   32, 2, 4) GU16(T_IQ3_S,   16, 1, 4) GU16(T_IQ3_S,   16, 2, 4)
-DN16(T_IQ4_NL,  4, 2, 4) DN16(T_IQ4_NL,  4, 1, 4) DN16(T_IQ4_NL,  8, 1, 4) DN16(T_IQ4_NL,  8, 2, 4)
+#define GU16_IQ(F) GU16(F, 32, 1, 4) GU16(F, 32, 2, 4) GU16(F, 16, 1, 4) GU16(F, 16, 2, 4) GU16(F, 8, 1, 4) GU16(F, 8, 2, 4)
+#define DN16_IQ(F) DN16(F, 4, 1, 4) DN16(F, 4, 2, 4) DN16(F, 8, 1, 4) DN16(F, 8, 2, 4) DN16(F, 16, 1, 4) DN16(F, 16, 2, 4)
+GU16_IQ(T_IQ2_XXS) GU16_IQ(T_IQ2_XS) GU16_IQ(T_IQ2_S) GU16_IQ(T_IQ3_XXS) GU16_IQ(T_IQ3_S) GU16_IQ(T_IQ4_XS)
+DN16_IQ(T_IQ4_NL) DN16_IQ(T_IQ4_XS) DN16_IQ(T_IQ3_S) DN16_IQ(T_IQ3_XXS) DN16_IQ(T_IQ2_XXS) DN16_IQ(T_IQ2_XS) DN16_IQ(T_IQ2_S)
+DN16Q4K_(4, 1, 4) DN16Q4K_(4, 2, 4) DN16Q4K_(8, 1, 4) DN16Q4K_(8, 2, 4) DN16Q4K_(16, 1, 4) DN16Q4K_(16, 2, 4)
 #endif
 #endif   // STRATA_METAL_F16
 // Gyro-Coder-L: the pair-trellis experts (TQP5 / TQP6 / TQP7), any of the three in a gate/up or down position

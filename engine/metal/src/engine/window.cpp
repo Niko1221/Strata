@@ -209,6 +209,7 @@ struct GlueArgs { uint32_t n, n_tok, n_embd, topk; };
 struct ArgArgs { uint32_t n_vocab, parts; };
 // the routed gate/up's i-quant grids from constant memory (QUANT_CTAB, function constant 23 of quant.metal): bitwise
 // the threadgroup copy's values, 3-7% faster on the M5 Max; STRATA_METAL_CTAB=0 turns it off
+bool g_apple7 = false;
 bool metal_ctab() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_METAL_CTAB");
@@ -1514,6 +1515,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         strata::gpu::set_oom_reclaimer(reclaim_cb, this);
     }
 #endif
+    g_apple7 = cx_->has_family_apple(7) && !cx_->has_family_apple(8);
     if (const auto it = f_.meta_str.find("qwen4exp.strata_experts"); it != f_.meta_str.end()) {
         sx_on_ = true;
         uint64_t dense_bytes = 0;
@@ -2920,6 +2922,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (m4 && tg_.type == ref::Q6_K) { gl = 16; gr = 1; gs = 4; }
         int dl = dq2 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
             dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1 || td.type == ref::Q5_0 || td.type == ref::Q6_K)) ? 1 : 2;
+        if (g_apple7 && !stream_ && !tq_) {
+            if (tg_.type == ref::IQ3_S || tg_.type == ref::IQ4_XS || tg_.type == ref::IQ2_XS || tg_.type == ref::IQ2_S ||
+                tg_.type == ref::IQ3_XXS || tg_.type == ref::IQ2_XXS) { gl = 8; gr = 1; gs = 4; }
+            if (td.type == ref::IQ4_XS || td.type == ref::Q4_K || td.type == ref::IQ3_S ||
+                td.type == ref::IQ2_S || td.type == ref::IQ3_XXS || td.type == ref::IQ2_XS || td.type == ref::IQ2_XXS) { dl = 4; dr = 2; ds_ = 4; }
+        }
         bool gu_user_ov = false, dn_user_ov = false;
         {   // STRATA_METAL_MOE_GU=L,R,S / STRATA_METAL_MOE_DN=L,R,S (tile screens: lanes per row, rows per lane, simdgroups; an instantiated moe_gu_ / moe_down_ combination)
             static const auto parse = [](const char* name, int* o) {
@@ -2939,12 +2947,24 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             const char* e = std::getenv("STRATA_METAL_MOE16_STREAM");
             return e && std::atoi(e) != 0;
         }();
-        const bool miq_gu_ok = (gl == 32 || gl == 16) && (gr == 1 || gr == 2) && gs == 4;
-        const bool miq_dn_ok = dq2 || (td.type == ref::IQ4_NL && (dl == 4 || dl == 8) && (dr == 1 || dr == 2) && ds_ == 4);
-        const bool miq = f16_enc_ && stream_ && moe16_stream_en && !had_gu(l) && !had_dn(l) &&
-                         (tg_.type == ref::IQ2_XXS || tg_.type == ref::IQ2_XS || tg_.type == ref::IQ2_S ||
-                          tg_.type == ref::IQ3_XXS || tg_.type == ref::IQ3_S) &&
-                         miq_gu_ok && miq_dn_ok;
+        static const int moe16_res_mode = [] {
+            const char* e = std::getenv("STRATA_METAL_MOE16");
+            return (!e || *e == '\0') ? -1 : (std::string(e) == "0" ? 0 : 1);
+        }();
+        const bool moe16_res_en = moe16_res_mode == 1 || (moe16_res_mode < 0 && g_apple7);
+        const bool miq_gu_ty = (tg_.type == ref::IQ2_XXS || tg_.type == ref::IQ2_XS || tg_.type == ref::IQ2_S ||
+                                tg_.type == ref::IQ3_XXS || tg_.type == ref::IQ3_S || tg_.type == ref::IQ4_XS);
+        const bool miq_gu_ok = (gl == 32 || gl == 16 || gl == 8) && (gr == 1 || gr == 2) && gs == 4;
+        const bool miq_dn_tile_ok = (dl == 4 || dl == 8 || dl == 16) && (dr == 1 || dr == 2) && ds_ == 4;
+        const bool miq_dn_stream_ok = dq2 || (td.type == ref::IQ4_NL && (dl == 4 || dl == 8) && (dr == 1 || dr == 2) && ds_ == 4);
+        const bool miq_dn_res_ok = dq2 || ((td.type == ref::IQ4_NL || td.type == ref::IQ4_XS || td.type == ref::Q4_K ||
+                                            td.type == ref::IQ3_S || td.type == ref::IQ3_XXS || td.type == ref::IQ2_XXS ||
+                                            td.type == ref::IQ2_XS || td.type == ref::IQ2_S) && miq_dn_tile_ok);
+        const bool miq_stream = f16_enc_ && stream_ && moe16_stream_en && !had_gu(l) && !had_dn(l) &&
+                                miq_gu_ty && tg_.type != ref::IQ4_XS && (gl == 32 || gl == 16) && miq_gu_ok && miq_dn_stream_ok;
+        const bool miq_res = f16_enc_ && !stream_ && moe16_res_en && !had_gu(l) && !had_dn(l) &&
+                             miq_gu_ty && miq_gu_ok && miq_dn_res_ok;
+        const bool miq = miq_stream || miq_res;
         const bool m16 = (f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l)) || mq6 || miq;
 #else
         constexpr bool miq = false;
