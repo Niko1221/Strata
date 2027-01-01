@@ -173,6 +173,7 @@ k_rmsnorm_up_fused_m(const __nv_bfloat16* __restrict__ in,
     const int warp = tid >> 5;
     const int lane = tid & 31;
     __shared__ float s_warp[8];
+    __shared__ float s_inv;  // not s_warp[0]: warp 0 writes its sum of the next m there while other warps may still read the scale of this m
     __shared__ __align__(16) __nv_bfloat16 s_n[M_CONST][H];
 
     float nw_r[3];
@@ -194,9 +195,9 @@ k_rmsnorm_up_fused_m(const __nv_bfloat16* __restrict__ in,
         __syncthreads();
         float tot = (tid < 8) ? s_warp[tid] : 0.0f;
         if (warp == 0) tot = warp_reduce_sum(tot);
-        if (tid == 0) s_warp[0] = rsqrtf(tot / (float)H + eps);
+        if (tid == 0) s_inv = rsqrtf(tot / (float)H + eps);
         __syncthreads();
-        const float inv_rms = s_warp[0];
+        const float inv_rms = s_inv;
         #pragma unroll
         for (int k = 0; k < 3; ++k) {
             s_n[m][tid + k * 256] = nc_f32_to_bf16_dev(xr[k] * inv_rms * nw_r[k]);
