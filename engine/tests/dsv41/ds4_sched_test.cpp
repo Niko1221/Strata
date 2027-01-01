@@ -229,6 +229,22 @@ void test_runaway_detector() {
               "excess 48x loop beyond prompt copies must still be caught");
     }
 
+    // Long prompts can contain more copies than the old output count could represent.
+    for (const int prompt_size : {32734, 32735, 90000}) {
+        const std::vector<int32_t> prompt(static_cast<size_t>(prompt_size), 7);
+        RunawayDetector det;
+        det.init(cfg, prompt.data(), prompt.size());
+        const int expected = prompt_size + cfg.max_reps;
+        int first_hit = 0;
+        for (int n = 1; n <= expected; ++n) {
+            if (det.on_token(7, prompt.data(), prompt.size())) {
+                first_hit = n;
+                break;
+            }
+        }
+        CHECK(first_hit == expected, "runaway must trigger after the exact long-prompt exemption");
+    }
+
     // 5. Short-prompt bloom fallback when prompt_ids is omitted in on_token()
     {
         RunawayDetector det;
