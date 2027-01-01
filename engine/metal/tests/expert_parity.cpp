@@ -166,7 +166,7 @@ void encode_layer(std::vector<mtl::Dispatch>& ds, const Kernels& K, const mtl::B
         d.args = {mtl::Arg::B(W, w_off), mtl::Arg::B(XPX, 4 * PLANE_X * xkind(g_gu_type)), mtl::Arg::B(h),
                   mtl::Arg::B(plan, plan_off), mtl::Arg::V(a), mtl::Arg::B(XPX, 4 * PLANE_X * 4)};
         if (g_f16) {
-            d.args[1] = mtl::Arg::B(XPX, 4 * (4 * PLANE_X + PLANE_X / 16) + 2 * PLANE_X);
+            d.args[1] = mtl::Arg::B(XPX, 4 * (4 * PLANE_X + PLANE_X / 16) + (g_gu_type == ref::Q2_0 ? 2 * PLANE_X : 0));
             d.args.push_back(mtl::Arg::B(*g_h16));
         }
         d.tg[0] = K.cgu.S * 32;
@@ -279,14 +279,18 @@ int main(int argc, char** argv) {
         dn = td_->type;
     }
     mtl::Context cx;
-    if (g_f16 && (gu != ref::Q2_0 || dn != ref::Q2_0 || g_dn_prep || !had_pack.empty())) {
-        std::fprintf(stderr, "EXPERT_F16: Q2_0 gate/up and down only, without --dn-prep and Hadamard\n");
+    const bool f16_ok_gu = gu == ref::Q2_0 || gu == ref::IQ2_XXS || gu == ref::IQ2_XS || gu == ref::IQ2_S ||
+                           gu == ref::IQ3_XXS || gu == ref::IQ3_S || gu == ref::IQ4_XS;
+    const bool f16_ok_dn = dn == ref::Q2_0 || dn == ref::IQ4_NL || dn == ref::IQ4_XS || dn == ref::Q4_K ||
+                           dn == ref::IQ3_S || dn == ref::IQ3_XXS || dn == ref::IQ2_XXS || dn == ref::IQ2_XS || dn == ref::IQ2_S;
+    if (g_f16 && (!f16_ok_gu || !f16_ok_dn || g_dn_prep || !had_pack.empty())) {
+        std::fprintf(stderr, "EXPERT_F16: unsupported type pair or flags\n");
         return 2;
     }
     // the host defines STRATA_KQ_DOWN only for a model whose downs are K-quant / IQ4_XS / IQ3_S (window.cpp kq_down_prelude)
     const bool kq_dn = dn == ref::Q2_K || dn == ref::Q3_K || dn == ref::Q4_K || dn == ref::Q5_K || dn == ref::Q6_K || dn == ref::IQ3_S || dn == ref::IQ4_XS;
     const int lib = cx.compile({"quant.metal", "units.metal", "moe.metal"},
-                               std::string(g_f16 ? "#define STRATA_METAL_F16 1\n" : "") + (kq_dn ? "#define STRATA_KQ_DOWN 1\n" : ""));
+                               std::string("#define STRATA_Q4_LITE 1\n") + (g_f16 ? "#define STRATA_METAL_F16 1\n" : "") + (kq_dn ? "#define STRATA_KQ_DOWN 1\n" : ""));
     const Layout L = layout(gu, dn);
     // Gyro: the pack's hadamard.txt (the signs of the widths 2560 and 640) -> the engine's CPU spec (the reference)
     mtl::Buffer hsx, hsh;

@@ -24,9 +24,9 @@ inline bool f16_auto_for(const std::string& path, bool streaming, bool is_m5) {
     if (is_m5) {
         return n.find("-IQ3_S-") != std::string::npos || n.find("-Q2_0-") != std::string::npos;
     }
-    // Resident M1-M4 (Apple7-Apple9): dual-issue FP16 ALU gives +19%..+30% decode speedup on K builds and IQ3_XXS.
+    // Resident M1-M4 (Apple7-Apple9): dual-issue FP16 ALU gives +19%..+45% decode speedup on K/IQ2/IQ3 builds.
     static constexpr const char* kM1M4ResTags[] = {
-        "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ3_XXS", "IQ3_S", "Q2_0",
+        "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_0",
     };
     for (const char* tag : kM1M4ResTags) {
         if (n.find(tag) != std::string::npos) return true;
@@ -35,16 +35,16 @@ inline bool f16_auto_for(const std::string& path, bool streaming, bool is_m5) {
 }
 
 // F16 (q4_lite): dtype-aware FP16 decode selection so renamed files like `trunk40.gguf` (UD-Q4_K_XL on Mac)
-// still get M1-M4 +10..19% FP16 decode instead of falling back to filename matching.
+// still get M1-M4 +10..45% FP16 decode instead of falling back to filename matching.
 // Expert tensor type codes match ggml/strata quant::Type: Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13, Q6_K=14,
-// IQ3_XXS=18, IQ3_S=21, IQ4_XS=23, Q2_0=29.
+// IQ2_XXS=16, IQ2_XS=17, IQ3_XXS=18, IQ3_S=21, IQ2_S=22, IQ4_XS=23, Q2_0=29.
 inline bool f16_auto_for_dtypes(const std::string& path, const std::vector<int>& expert_types,
                                 bool streaming, bool is_m5) {
     if (f16_auto_for(path, streaming, is_m5)) return true;
     if (expert_types.empty()) return false;
     size_t n_f16_k_iq3 = 0, n_iq4_xs = 0, n_iq3_s = 0, n_q2_0 = 0, n_q8_0 = 0;
     for (int t : expert_types) {
-        if (t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 18 || t == 21 || t == 29) ++n_f16_k_iq3;
+        if (t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29) ++n_f16_k_iq3;
         if (t == 23) ++n_iq4_xs;
         if (t == 21) ++n_iq3_s;
         if (t == 29) ++n_q2_0;
