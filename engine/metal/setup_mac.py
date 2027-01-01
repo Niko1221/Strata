@@ -106,12 +106,27 @@ def tool(name: str) -> str:
     return str(p) if p.exists() else (shutil.which(name) or name)
 
 
+def _metal_binary_version(exe: Path) -> str | None:
+    """The version string `strata --version` prints (e.g. '0.1.100-metal'), or None if unreadable."""
+    try:
+        out = subprocess.check_output([str(exe), "--version"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    first = out.strip().splitlines()[0] if out.strip() else ""
+    parts = first.split()
+    return parts[1] if len(parts) >= 2 and parts[0] == "strata" else None
+
+
 def engine_current() -> bool:
     try:
         meta = json.loads((BUILD_DIR / "BUILD.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return EXE.exists() and meta.get("version") == S.source_version() and meta.get("source") == source_digest()
+    if not (EXE.exists() and meta.get("version") == S.source_version() and meta.get("source") == source_digest()):
+        return False
+    # Reconfigure and rebuild if an earlier cached configure baked a stale version into the binary (#12965).
+    ver = _metal_binary_version(EXE)
+    return ver is None or ver == f"{S.source_version()}-metal"
 
 
 def source_digest() -> str:

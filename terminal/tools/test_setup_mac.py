@@ -167,6 +167,18 @@ class Vision(unittest.TestCase):
         self.assertIn('STRATA_METAL_VERSION={S.source_version()}-metal', src)
         self.assertIn('cfg["args"] += ["--vision"]', src)
 
+    def test_engine_current_rejects_stale_metal_binary_version(self):
+        import tempfile, json
+        d = Path(tempfile.mkdtemp())
+        exe = d / "strata"
+        exe.write_bytes(b"")
+        (d / "BUILD.json").write_text(json.dumps({"version": "0.1.100", "source": "abc"}), encoding="utf-8")
+        with mock.patch.object(M, "BUILD_DIR", d), mock.patch.object(M, "EXE", exe),                 mock.patch.object(M.S, "source_version", return_value="0.1.100"),                 mock.patch.object(M, "source_digest", return_value="abc"):
+            with mock.patch.object(M, "_metal_binary_version", return_value="0.1.81-metal"):
+                self.assertFalse(M.engine_current())
+            with mock.patch.object(M, "_metal_binary_version", return_value="0.1.100-metal"):
+                self.assertTrue(M.engine_current())
+
 
 class ExpertsFile(unittest.TestCase):
     """The streaming Mac's <model>.experts: written only with room on the disk, else a warning and the GGUF."""
