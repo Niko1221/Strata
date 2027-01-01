@@ -4,8 +4,10 @@
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 #include "strata/prefill/dispatch_plan.hpp"
+#include "strata/program/serve_execution.hpp"
 
 #include "backends/cuda/provider.hpp"
+#include "strata/models/ling32/descriptor.hpp"
 #include "strata/models/qwen4/descriptor.hpp"
 
 #include <cstdio>
@@ -81,10 +83,12 @@ CompiledEngine make_engine(const backends::ProviderContract& provider,
                            Slice<SettingKV> settings,
                            bool fp4_tc_runnable = true,
                            int verifier_rows = 24,
-                           std::optional<execution::ExecutionCapabilities> capabilities = {}) {
+                           std::optional<execution::ExecutionCapabilities> capabilities = {},
+                           backends::OperationMask required_ops = backends::kAllOperationMask) {
     EngineSpec spec{};
     spec.settings = settings;
     spec.capabilities = capabilities;
+    spec.required_ops = required_ops;
     spec.provider = &provider;
     spec.model = models::qwen4::kDescriptor;
     spec.layers = {layers.data(), layers.size()};
@@ -169,6 +173,20 @@ void test_compiled_window_budget() {
     CHECK(narrow.plan.effective_window_rows == 2);
     CHECK(prepare_decode_window(narrow, {2}).valid);
     CHECK(!prepare_decode_window(narrow, {3}).valid);
+
+    // Session placement can narrow a compiled engine after verification is set.
+    auto fitted = make_engine(provider, layers, {}, true, 4);
+    CHECK(fitted.ok() && prepare_decode_window(fitted, {3}).valid);
+    const auto fit = [&](int allocated) {
+        return program::serve_execution(fitted.plan, 4, allocated, 2, true, "fp16", "fp16");
+    };
+    CHECK(bool(fit(4)));
+    CHECK(fitted.plan.execution.sequences == 4 && fitted.plan.execution.decode_rows == 2);
+    CHECK(fitted.plan.verification.rows == 4);
+    CHECK(prepare_decode_window(fitted, {2}).valid);
+    CHECK(!prepare_decode_window(fitted, {3}).valid);
+    CHECK(!fit(3));
+    CHECK(fitted.plan.execution.sequences == 4 && fitted.plan.effective_window_rows == 2);
 }
 
 void test_gdn_double_stage_capability_thresholds() {
@@ -370,13 +388,66 @@ void test_required_qwen4_operations() {
     const auto layers = make_layers(false);
     const auto provider = cuda_contract(120, 170);
     CHECK(make_engine(provider, layers, {}).ok());
+    const auto moe_only = backends::operation_bit(backends::OperationKind::moe);
+    CHECK(make_engine(provider, layers, {}, true, 24, {}, moe_only).ok());
     for (const auto op : backends::kAllOperations) {
         auto missing = provider;
         missing.operations[static_cast<std::size_t>(op)].supported = false;
         CHECK(missing.consistent());
+        // A caller can narrow its own requirements, but Qwen4 still needs its full graph.
+        const auto narrowed = make_engine(missing, layers, {}, true, 24, {}, moe_only);
+        CHECK(!narrowed.ok() && narrowed.error == execution::BuildError::backend_mismatch);
         const auto compiled = make_engine(missing, layers, {});
         CHECK(!compiled.ok() && compiled.error == execution::BuildError::backend_mismatch);
     }
+
+    // Generalized provider validation (SV-2): non-Qwen4 families must also reject
+    // missing operations, insufficient quality, or unsupported hybrid residency.
+    auto make_non_qwen4_spec = [&](const backends::ProviderContract& prov, bool resident) {
+        EngineSpec spec{};
+        spec.provider = &prov;
+        spec.model = models::ling32::kDescriptor;
+        spec.layers = {layers.data(), layers.size()};
+        spec.native_pack = true;
+        spec.contract.numerical = NumericalContract::stock(prov.backend, resident);
+        spec.contract.acceptance.mode = Acceptance::greedy;
+        spec.contract.acceptance.max_verify_rows = 16;
+        spec.contract.acceptance.max_slots = 4;
+        spec.contract.acceptance.indexed_slots = true;
+        spec.contract.acceptance.residual_precision = Precision::fp32;
+        spec.contract.evidence_required = EvidenceKind::bitwise_parity;
+        spec.scheduler.placement_facts.native = resident;
+        spec.scheduler.placement_facts.slots = resident ? 1024 : 512;
+        spec.scheduler.placement_facts.total_slots = 1024;
+        spec.scheduler.placement_facts.batch = 1;
+        spec.scheduler.placement_facts.kv = memory::KvFormat::Fp16;
+        spec.scheduler.memory_policy.kv = memory::KvFormat::Fp16;
+        spec.scheduler.memory_policy.total_slots = 1024;
+        spec.scheduler.prepared.kv = memory::KvFormat::Fp16;
+        spec.scheduler.backend_caps = {prov.backend, 32, 8, true, true, 16};
+        spec.scheduler.budget = {24, 8ull << 30, 1ull << 30};
+        spec.scheduler.prefill.depth = 16;
+        spec.scheduler.reported_device_code = prov.profile.hardware_code;
+        return spec;
+    };
+
+    CHECK(execution::compile_engine(make_non_qwen4_spec(provider, true)).ok());
+
+    auto missing_op = provider;
+    missing_op.operations[static_cast<std::size_t>(backends::OperationKind::attention)].supported = false;
+    const auto r_missing = execution::compile_engine(make_non_qwen4_spec(missing_op, true));
+    CHECK(!r_missing.ok() && r_missing.error == execution::BuildError::backend_mismatch);
+
+    auto drift_only = provider;
+    drift_only.operations[static_cast<std::size_t>(backends::OperationKind::moe)].max_quality =
+        execution::Quality::bounded_drift;
+    const auto r_quality = execution::compile_engine(make_non_qwen4_spec(drift_only, true));
+    CHECK(!r_quality.ok() && r_quality.error == execution::BuildError::backend_mismatch);
+
+    auto no_hybrid = provider;
+    no_hybrid.operations[static_cast<std::size_t>(backends::OperationKind::moe)].supports_hybrid = false;
+    const auto r_hybrid = execution::compile_engine(make_non_qwen4_spec(no_hybrid, false));
+    CHECK(!r_hybrid.ok() && r_hybrid.error == execution::BuildError::backend_mismatch);
 }
 
 } // namespace

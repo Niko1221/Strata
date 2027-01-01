@@ -271,6 +271,77 @@ int main() {
             cuda_provider, make_bitwise_contract(Backend::cuda, true), true, backends::OptimizationTier::family));
         CHECK(!EngineBuilder::validate_against_provider(
             cuda_provider, make_bitwise_contract(Backend::hip, true), true, backends::OptimizationTier::portable));
+
+        // EngineBuilder::with_provider enforces operations, quality, tier, and residency
+        // generally across all model families.
+        auto sched = make_valid_scheduler(Backend::cuda, true);
+        auto ok_prov = EngineBuilder{}
+                           .with_provider(cuda_provider, backends::OptimizationTier::family)
+                           .with_contract(make_bitwise_contract(Backend::cuda, true))
+                           .with_scheduler(sched)
+                           .build();
+        CHECK(ok_prov.ok());
+
+        // Missing required operation rejected.
+        auto missing_op = cuda_provider;
+        missing_op.operations[static_cast<std::size_t>(backends::OperationKind::recurrence)].supported = false;
+        auto res_missing = EngineBuilder{}
+                               .with_provider(missing_op)
+                               .with_contract(make_bitwise_contract(Backend::cuda, true))
+                               .with_scheduler(sched)
+                               .build();
+        CHECK(!res_missing && res_missing.error == BuildError::backend_mismatch);
+
+        // Non-recurrent model requiring only non-recurrence ops passes when recurrence is absent.
+        const backends::OperationMask no_rec_mask = static_cast<backends::OperationMask>(
+            backends::kAllOperationMask & ~backends::operation_bit(backends::OperationKind::recurrence));
+        auto res_subset = EngineBuilder{}
+                              .with_provider(missing_op, backends::OptimizationTier::portable, no_rec_mask)
+                              .with_contract(make_bitwise_contract(Backend::cuda, true))
+                              .with_scheduler(sched)
+                              .build();
+        CHECK(res_subset.ok());
+
+        // Empty or unknown-bit operation masks fail closed.
+        CHECK(!EngineBuilder::validate_against_provider(
+            cuda_provider, make_bitwise_contract(Backend::cuda, true), true,
+            backends::OptimizationTier::portable, backends::OperationMask{0}));
+        CHECK(!EngineBuilder::validate_against_provider(
+            cuda_provider, make_bitwise_contract(Backend::cuda, true), true,
+            backends::OptimizationTier::portable, backends::OperationMask{0x40u}));
+
+        // Insufficient quality rejected.
+        auto low_qual = cuda_provider;
+        low_qual.operations[static_cast<std::size_t>(backends::OperationKind::attention)].max_quality =
+            Quality::bounded_drift;
+        auto res_qual = EngineBuilder{}
+                            .with_provider(low_qual)
+                            .with_contract(make_bitwise_contract(Backend::cuda, true))
+                            .with_scheduler(sched)
+                            .build();
+        CHECK(!res_qual && res_qual.error == BuildError::backend_mismatch);
+
+        // Insufficient optimization tier rejected.
+        auto portable_only = cuda_provider;
+        portable_only.operations[static_cast<std::size_t>(backends::OperationKind::norms_rope)].max_tier =
+            backends::OptimizationTier::portable;
+        auto res_tier = EngineBuilder{}
+                            .with_provider(portable_only, backends::OptimizationTier::device)
+                            .with_contract(make_bitwise_contract(Backend::cuda, true))
+                            .with_scheduler(sched)
+                            .build();
+        CHECK(!res_tier && res_tier.error == BuildError::backend_mismatch);
+
+        // Unsupported hybrid residency rejected.
+        auto no_hyb = cuda_provider;
+        no_hyb.operations[static_cast<std::size_t>(backends::OperationKind::moe)].supports_hybrid = false;
+        auto hyb_sched = make_valid_scheduler(Backend::cuda, false);
+        auto res_hyb = EngineBuilder{}
+                           .with_provider(no_hyb)
+                           .with_contract(make_bitwise_contract(Backend::cuda, false))
+                           .with_scheduler(hyb_sched)
+                           .build();
+        CHECK(!res_hyb && res_hyb.error == BuildError::backend_mismatch);
     }
 
     // Qwen4-35B-A3B NVFP4 planning & validation via EngineBuilder + ModelFamilyDescriptor + ProviderContract.
@@ -428,6 +499,42 @@ int main() {
             {"apple-m4", 10, 32000000000ull, 24000000000ull, 0, 32768, 1024, true, true, true});
         CHECK(!EngineBuilder::validate_nvfp4_against_provider(metal_m4, nv_w4a4));
         CHECK(!metal_m4.supports_nvfp4_routed_decode());
+
+        // C3 regression: EngineBuilder::build() with_provider() enforces NVFP4 provider support.
+        const auto c52 = cuda_provider::to_provider_contract(
+            cuda_provider::snapshot({Backend::cuda, 52, cuda_lim, false}, {false, 0}), "sm_52");
+        const auto res_sm52_nv = EngineBuilder{}
+                                     .with_provider(c52)
+                                     .with_contract(make_bitwise_contract(Backend::cuda, true))
+                                     .with_scheduler(make_qwen4_cfg(Backend::cuda, 52))
+                                     .with_model(models::qwen4::kDescriptor)
+                                     .with_moe(make_qwen4_nvfp4_moe(Backend::cuda, true))
+                                     .with_nvfp4(nv_w4a4)
+                                     .build();
+        CHECK(!res_sm52_nv && res_sm52_nv.error == BuildError::backend_unsupported_nvfp4);
+
+        const auto res_m4_nv = EngineBuilder{}
+                                   .with_provider(metal_m4)
+                                   .with_contract(make_bitwise_contract(Backend::metal, true))
+                                   .with_scheduler(make_qwen4_cfg(Backend::metal, 10))
+                                   .with_model(models::qwen4::kDescriptor)
+                                   .with_moe(make_qwen4_nvfp4_moe(Backend::metal, true))
+                                   .with_nvfp4(nv_w4a4)
+                                   .build();
+        CHECK(!res_m4_nv && res_m4_nv.error == BuildError::backend_unsupported_nvfp4);
+
+        // Provider supporting NVFP4 decode but not routed W4A8 prefill degrades prefill honestly.
+        const auto res_bmg_nv = EngineBuilder{}
+                                    .with_provider(sycl_bmg)
+                                    .with_contract(make_bitwise_contract(Backend::sycl, true))
+                                    .with_scheduler(make_qwen4_cfg(Backend::sycl, 20))
+                                    .with_model(models::qwen4::kDescriptor)
+                                    .with_moe(make_qwen4_nvfp4_moe(Backend::sycl, true))
+                                    .with_nvfp4(nv_w4a4)
+                                    .build();
+        CHECK(res_bmg_nv.ok());
+        CHECK(res_bmg_nv.plan.nvfp4.decode == Nvfp4DecodePath::w4a8_dp4a);
+        CHECK(res_bmg_nv.plan.nvfp4.prefill == Nvfp4PrefillPolicy::fp16_reference);
     }
 
     // Checkpoints II (post-allocation reconciliation) and III (runtime step boundary guard).
@@ -470,6 +577,7 @@ int main() {
         CHECK(built.plan.effective_window_rows == 4);
         CHECK(built.plan.min_expert_pool_slots == 1024);
 
+        // Checkpoint II: exact matching allocation succeeds.
         AllocationSnapshot good_alloc{};
         good_alloc.allocated_sequences = 4;
         good_alloc.allocated_decode_writers = 4;
@@ -483,58 +591,128 @@ int main() {
         good_alloc.expert_pool_slots = 2048;
         CHECK(reconcile_allocation(built.plan, good_alloc).ok());
 
+        // Silent fallback flag -> rejected.
         auto bad = good_alloc;
         bad.silent_fallback_occurred = true;
         CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::silent_fallback);
-        bad = good_alloc; bad.allocated_sequences = 3;
+
+        // SV-3: batch slot shrink below planned residency -> rejected.
+        bad = good_alloc;
+        bad.allocated_sequences = 3;
         CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::sequence_deficit);
-        bad = good_alloc; bad.allocated_decode_writers = 2;
+
+        // SV-4: decode writer shrink -> rejected.
+        bad = good_alloc;
+        bad.allocated_decode_writers = 2;
         CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::writer_deficit);
-        bad = good_alloc; bad.allocated_verify_rows = 15;
+
+        // Verify row deficit (< planned verify_rows = 16) -> rejected.
+        bad = good_alloc;
+        bad.allocated_verify_rows = 15;
         CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::verify_row_deficit);
+
+        // Unbuilt plan rejected fail-closed by both Checkpoint II and Checkpoint III.
         const BuiltExecutionPlan empty_plan{};
         CHECK(reconcile_allocation(empty_plan, good_alloc).error == ReconcileError::invalid_plan);
-        bad = good_alloc; bad.allocated_kv = std::nullopt;
+
+        // Omitted KV format rejected fail-closed (no nullopt bypass).
+        bad = good_alloc;
+        bad.allocated_kv = std::nullopt;
         CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::kv_format_mismatch);
-        bad = good_alloc; bad.all_resident_actual = false;
+
+        // Silent residency downgrade (all_gpu -> hybrid) -> rejected.
+        bad = good_alloc;
+        bad.all_resident_actual = false;
         CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::residency_downgrade);
-        bad = good_alloc; bad.allocated_kv = memory::KvFormat::Int8;
+
+        // SV-5: silent KV format downgrade -> rejected.
+        bad = good_alloc;
+        bad.allocated_kv = memory::KvFormat::Int8;
         CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::kv_format_mismatch);
-        bad = good_alloc; bad.kv_growing = false;
+
+        // Lost grow_kv -> rejected.
+        bad = good_alloc;
+        bad.kv_growing = false;
         CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::feature_downgrade);
-        bad = good_alloc; bad.drafter_loaded = DrafterKind::none;
+
+        // SV-6: drafter silently disabled or capped -> rejected.
+        bad = good_alloc;
+        bad.drafter_loaded = DrafterKind::none;
         CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::drafter_downgrade);
-        bad = good_alloc; bad.vision_mode = VisionMode::disabled;
+
+        // Vision mode downgraded -> rejected.
+        bad = good_alloc;
+        bad.vision_mode = VisionMode::disabled;
         CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::vision_downgrade);
-        bad = good_alloc; bad.expert_pool_slots = 512;
+
+        // SV-11: expert pool below minimum floor -> rejected.
+        bad = good_alloc;
+        bad.expert_pool_slots = 512;
         CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::expert_pool_below_floor);
 
-        RuntimeStepState good_step{4, 4, 8, 1, 2048, false, -1};
+        // Checkpoint III: valid runtime step passes.
+        RuntimeStepState good_step{};
+        good_step.active_sequences = 4;
+        good_step.staged_writers = 4;
+        good_step.step_verify_rows = 8;
+        good_step.draft_tokens_per_writer = 1;
+        good_step.current_expert_pool_slots = 2048;
+        good_step.split_window_used = false;
         CHECK(check_runtime_step(built.plan, good_step).ok());
-        CHECK(check_runtime_step(empty_plan, good_step).violation == RuntimeViolation::invalid_plan);
-        auto bad_step = good_step; bad_step.active_sequences = 5;
+
+        // Sequence limit exceeded -> rejected.
+        auto bad_step = good_step;
+        bad_step.active_sequences = 5;
         CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::sequence_limit_exceeded);
-        bad_step = good_step; bad_step.staged_writers = 5;
+
+        // SV-9: writer limit exceeded or writers exceeding active_sequences -> rejected.
+        CHECK(check_runtime_step(empty_plan, good_step).violation == RuntimeViolation::invalid_plan);
+        bad_step = good_step;
+        bad_step.staged_writers = 5;
         CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::writer_limit_exceeded);
-        bad_step = good_step; bad_step.active_sequences = 2; bad_step.staged_writers = 3;
+        bad_step = good_step;
+        bad_step.active_sequences = 2;
+        bad_step.staged_writers = 3;
         CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::writer_limit_exceeded);
-        bad_step = good_step; bad_step.draft_tokens_per_writer = 2;
+        bad_step = good_step;
+        bad_step.active_sequences = 0;
+        CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::sequence_limit_exceeded);
+
+        // Drafter budget exceeded -> rejected.
+        bad_step = good_step;
+        bad_step.draft_tokens_per_writer = 2;
         CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::drafter_budget_exceeded);
-        bad_step = good_step; bad_step.step_verify_rows = 4;
+
+        // Verify rows insufficient for staged_writers * (1 + draft_tokens) -> rejected.
+        bad_step = good_step;
+        bad_step.step_verify_rows = 4;
         CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::verify_row_limit_exceeded);
-        bad_step = good_step; bad_step.step_verify_rows = 17;
+
+        // Verify rows exceeding plan verify budget -> rejected.
+        bad_step = good_step;
+        bad_step.step_verify_rows = 17;
         CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::verify_row_limit_exceeded);
-        bad_step = good_step; bad_step.current_expert_pool_slots = 512;
+
+        // SV-11: runtime expert pool erosion below floor -> rejected.
+        bad_step = good_step;
+        bad_step.current_expert_pool_slots = 512;
         CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::expert_pool_below_floor);
 
+        // Unplanned window split rejected when split_windows = false.
         auto unsplit_caps = caps;
         unsplit_caps.split_windows = false;
-        const auto unsplit_built = EngineBuilder{}.with_capabilities(unsplit_caps).with_contract(c).with_scheduler(s).build();
+        const auto unsplit_built = EngineBuilder{}
+                                       .with_capabilities(unsplit_caps)
+                                       .with_contract(c)
+                                       .with_scheduler(s)
+                                       .build();
         CHECK(unsplit_built.ok());
-        bad_step = good_step; bad_step.split_window_used = true;
+        bad_step = good_step;
+        bad_step.split_window_used = true;
         CHECK(check_runtime_step(unsplit_built.plan, bad_step).violation == RuntimeViolation::unplanned_window_split);
 
-        // Legacy verify-row conservation & forged-plan rejection across Checkpoints I and II.
+        // C2 regression: EngineBuilder::build() without with_capabilities() still enforces
+        // writers * (1 + draft_tokens) <= verification.rows so Checkpoints I, II, and III agree.
         auto c2_contract = make_bitwise_contract(Backend::cuda, true);
         c2_contract.acceptance.max_slots = 4;
         c2_contract.acceptance.max_verify_rows = 4;
@@ -545,6 +723,7 @@ int main() {
         const auto c2_res = EngineBuilder{}.with_contract(c2_contract).with_scheduler(c2_sched).build();
         CHECK(!c2_res && c2_res.error == BuildError::invalid_window_budget);
 
+        // Even a corrupted plan with verify_rows < writers * (1 + draft_tokens) fails Checkpoint II.
         BuiltExecutionPlan forged = built.plan;
         forged.execution = ExecutionSchedule{};
         forged.verification.rows = 4;
@@ -557,12 +736,14 @@ int main() {
         forged_alloc.drafter_max_tokens = 3;
         CHECK(reconcile_allocation(forged, forged_alloc).error == ReconcileError::verify_row_deficit);
 
-        // Opportunistic spare-row reservation across Checkpoints I, II, and III.
+        // Opportunistic spare-row reservation: Checkpoints I, II, and III all agree
+        // across partial and full occupancy (anchors mandatory, proposals opportunistic).
         ExecutionCapabilities nospare_caps{};
         nospare_caps.backend = Backend::cuda;
         nospare_caps.max_sequences = 8;
         nospare_caps.max_decode_rows = 8;
         nospare_caps.max_verify_rows = 8;
+        nospare_caps.split_windows = false;
         nospare_caps.features.private_state = true;
         nospare_caps.features.cancel = true;
         nospare_caps.features.sampling = true;
@@ -577,8 +758,16 @@ int main() {
         nospare_s.budget.verifier_rows = 8;
         nospare_s.drafter.kind = DrafterKind::mtp;
         nospare_s.drafter.max_draft_tokens = 1;
-        const auto nospare_built = EngineBuilder{}.with_capabilities(nospare_caps).with_contract(nospare_c).with_scheduler(nospare_s).build();
-        CHECK(nospare_built.ok() && nospare_built.plan.execution.required_verify_rows() == 8);
+        const auto nospare_built = EngineBuilder{}
+                                       .with_capabilities(nospare_caps)
+                                       .with_contract(nospare_c)
+                                       .with_scheduler(nospare_s)
+                                       .build();
+        CHECK(nospare_built.ok());
+        CHECK(nospare_built.plan.execution.draft_reservation ==
+              SpeculationReservation::opportunistic_spare_rows);
+        CHECK(nospare_built.plan.execution.verify_rows == 8);
+        CHECK(nospare_built.plan.execution.required_verify_rows() == 8);
         AllocationSnapshot nospare_alloc{};
         nospare_alloc.allocated_sequences = 8;
         nospare_alloc.allocated_decode_writers = 8;
@@ -588,12 +777,54 @@ int main() {
         nospare_alloc.drafter_max_tokens = 1;
         nospare_alloc.all_resident_actual = true;
         CHECK(reconcile_allocation(nospare_built.plan, nospare_alloc).ok());
-        CHECK(check_runtime_step(nospare_built.plan, {5, 5, 8, 0, 0, false, 3}).ok());
-        CHECK(check_runtime_step(nospare_built.plan.execution, {5, 5, 9, 0, 0, false, 4}).violation == RuntimeViolation::drafter_budget_exceeded);
-        CHECK(check_runtime_step(nospare_built.plan, {8, 8, 8, 0, 0, false, 0}).ok());
-        CHECK(check_runtime_step(nospare_built.plan, {8, 8, 9, 0, 0, false, 1}).violation == RuntimeViolation::drafter_budget_exceeded);
+        CHECK(reconcile_allocation(nospare_built.plan.execution, nospare_alloc).ok());
 
-        // Solo-only-in-batch reservation across Checkpoints I, II, and III.
+        // Step with 5 active writers + 3 opportunistic proposals = 8 rows -> PASS.
+        RuntimeStepState opp_step{};
+        opp_step.active_sequences = 5;
+        opp_step.staged_writers = 5;
+        opp_step.step_verify_rows = 8;
+        opp_step.step_proposal_rows = 3;
+        CHECK(check_runtime_step(nospare_built.plan, opp_step).ok());
+        CHECK(check_runtime_step(nospare_built.plan.execution, opp_step).ok());
+        // Step with 5 active writers + 4 proposals -> exceeds spare rows (3) -> REJECT.
+        auto opp_over = opp_step;
+        opp_over.step_proposal_rows = 4;
+        opp_over.step_verify_rows = 9;
+        CHECK(check_runtime_step(nospare_built.plan.execution, opp_over).violation ==
+              RuntimeViolation::drafter_budget_exceeded);
+        // Step at full occupancy (8 writers, 0 proposals, 8 rows) -> PASS.
+        RuntimeStepState full_step{};
+        full_step.active_sequences = 8;
+        full_step.staged_writers = 8;
+        full_step.step_verify_rows = 8;
+        full_step.step_proposal_rows = 0;
+        CHECK(check_runtime_step(nospare_built.plan, full_step).ok());
+        auto full_short = full_step;
+        full_short.step_verify_rows = 7;
+        CHECK(check_runtime_step(nospare_built.plan, full_short).violation ==
+              RuntimeViolation::verify_row_limit_exceeded);
+        // Step at full occupancy attempting 1 proposal -> REJECT (both explicit and implicit proposal rows).
+        auto full_prop = full_step;
+        full_prop.step_proposal_rows = 1;
+        full_prop.step_verify_rows = 9;
+        CHECK(check_runtime_step(nospare_built.plan, full_prop).violation ==
+              RuntimeViolation::drafter_budget_exceeded);
+        RuntimeStepState full_implicit_draft{8, 8, 8, 1, 0, false, -1};
+        CHECK(check_runtime_step(nospare_built.plan.execution, full_implicit_draft).violation ==
+              RuntimeViolation::drafter_budget_exceeded);
+        // Partial occupancy (5/8) with implicit draft_tokens_per_writer > 0 requires >= staged_writers + 1 rows.
+        RuntimeStepState partial_no_room{5, 5, 5, 1, 0, false, -1};
+        CHECK(check_runtime_step(nospare_built.plan.execution, partial_no_room).violation ==
+              RuntimeViolation::verify_row_limit_exceeded);
+        RuntimeStepState partial_ok{5, 5, 6, 1, 0, false, -1};
+        CHECK(check_runtime_step(nospare_built.plan.execution, partial_ok).ok());
+        RuntimeStepState partial_over{5, 5, 9, 1, 0, false, -1};
+        CHECK(check_runtime_step(nospare_built.plan.execution, partial_over).violation ==
+              RuntimeViolation::verify_row_limit_exceeded);
+
+        // Solo-only-in-batch reservation (Glimmer): Checkpoints I/II/III allow solo proposals
+        // and reject any batched step attempting to emit draft tokens.
         ExecutionCapabilities solo_batch_caps{};
         solo_batch_caps.backend = Backend::cuda;
         solo_batch_caps.max_sequences = 4;
@@ -610,42 +841,61 @@ int main() {
         sb_req.draft_tokens = 15;
         const auto sb_sched = EngineBuilder{}.with_capabilities(solo_batch_caps).build_schedule(sb_req, 16);
         CHECK(sb_sched && sb_sched.decode_rows == 4 && sb_sched.verify_rows == 16);
-        CHECK(check_runtime_step(sb_sched, {1, 1, 16, 15, 0, false, 15}).ok());
-        CHECK(check_runtime_step(sb_sched, {4, 4, 4, 0, 0, false, 0}).ok());
-        CHECK(check_runtime_step(sb_sched, {4, 4, 8, 1, 0, false, 4}).violation == RuntimeViolation::drafter_budget_exceeded);
+        AllocationSnapshot sb_alloc{};
+        sb_alloc.allocated_sequences = 4;
+        sb_alloc.allocated_decode_writers = 4;
+        sb_alloc.allocated_verify_rows = 16;
+        sb_alloc.allocated_kv = memory::KvFormat::Fp16;
+        sb_alloc.drafter_loaded = DrafterKind::dfly2;
+        sb_alloc.drafter_max_tokens = 15;
+        CHECK(reconcile_allocation(sb_sched, sb_alloc).ok());
+        RuntimeStepState sb_solo{1, 1, 16, 15, 0, false, 15};
+        CHECK(check_runtime_step(sb_sched, sb_solo).ok());
+        RuntimeStepState sb_batch_plain{4, 4, 4, 0, 0, false, 0};
+        CHECK(check_runtime_step(sb_sched, sb_batch_plain).ok());
+        RuntimeStepState sb_batch_draft{4, 4, 8, 1, 0, false, 4};
+        CHECK(check_runtime_step(sb_sched, sb_batch_draft).violation ==
+              RuntimeViolation::drafter_budget_exceeded);
     }
 
     // Five distinct numerical guarantees: bitwise vs zero_ulp vs
     // greedy_token_parity vs speculative_parity vs bounded_drift (zero conflation).
     {
+        // 1. Bitwise vs zero_ulp asymmetry (signed-zero distinction).
         CHECK(quality_satisfies(Quality::bitwise, Quality::bitwise));
         CHECK(quality_satisfies(Quality::bitwise, Quality::zero_ulp));
         CHECK(!quality_satisfies(Quality::zero_ulp, Quality::bitwise));
         CHECK(quality_satisfies(Quality::zero_ulp, Quality::zero_ulp));
+
+        // 2. Greedy token parity NEVER satisfies bitwise, zero_ulp, speculative, or bounded_drift.
         CHECK(quality_satisfies(Quality::greedy_token_parity, Quality::greedy_token_parity));
         CHECK(!quality_satisfies(Quality::greedy_token_parity, Quality::bitwise));
         CHECK(!quality_satisfies(Quality::greedy_token_parity, Quality::zero_ulp));
         CHECK(!quality_satisfies(Quality::greedy_token_parity, Quality::speculative_parity));
         CHECK(!quality_satisfies(Quality::greedy_token_parity, Quality::bounded_drift));
+
+        // 3. Speculative parity is distinct from target-only bitwise and plain greedy.
         CHECK(!quality_satisfies(Quality::bitwise, Quality::speculative_parity));
         CHECK(quality_satisfies(Quality::speculative_parity, Quality::speculative_parity));
         CHECK(quality_satisfies(Quality::speculative_parity, Quality::greedy_token_parity));
         CHECK(!quality_satisfies(Quality::speculative_parity, Quality::zero_ulp));
 
+        // 4. ExecutionContract evidence_satisfied rejects weakened evidence for every guarantee.
         ExecutionContract c = make_bitwise_contract(Backend::cuda, true);
         c.evidence_required = EvidenceKind::zero_ulp_parity;
-        CHECK(!c.accepts(Backend::cuda, true));
+        CHECK(!c.accepts(Backend::cuda, true));  // zero-ULP evidence NEVER satisfies bitwise!
         c.numerical.quality = Quality::zero_ulp;
         CHECK(c.accepts(Backend::cuda, true));
         c.evidence_required = EvidenceKind::greedy_token_parity;
-        CHECK(!c.accepts(Backend::cuda, true));
+        CHECK(!c.accepts(Backend::cuda, true));  // greedy evidence NEVER satisfies zero-ULP!
         c.numerical.quality = Quality::greedy_token_parity;
         CHECK(c.accepts(Backend::cuda, true));
         c.numerical.quality = Quality::speculative_parity;
-        CHECK(!c.accepts(Backend::cuda, true));
+        CHECK(!c.accepts(Backend::cuda, true));  // plain greedy NEVER satisfies speculative parity!
         c.evidence_required = EvidenceKind::speculative_lossless_parity;
         CHECK(c.accepts(Backend::cuda, true));
 
+        // 6. OperationSupport::accepts & resolve_execution enforce quality_satisfies fail-closed.
         backends::OperationSupport sup{backends::OperationKind::moe, true,
                                        backends::OptimizationTier::device, Quality::zero_ulp, true};
         CHECK(sup.accepts(backends::OptimizationTier::device, Quality::zero_ulp, true));
