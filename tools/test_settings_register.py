@@ -65,6 +65,17 @@ class SettingsRegister(unittest.TestCase):
         bad = [e["name"] for e in self.entries if e.get("status") == "retired" and not e.get("retired_in")]
         self.assertEqual(bad, [], "retired entries need retired_in: " + ", ".join(bad))
 
+    def test_runtime_applicability_overrides_read_sites_in_docs(self):
+        rebuilt = sr.build(with_git=False)["settings"]
+        entries = {entry["name"]: entry for entry in rebuilt}
+        fast_kernels = entries["STRATA_INK_FAST_KERNELS"]
+        self.assertIn("cuda-hip", fast_kernels["backends"])
+        self.assertEqual(fast_kernels["applies_to"], "AMD Radeon AI PRO R9700 (HIP)")
+        self.assertNotIn("applies_to", entries["STRATA_INK_ELASTIC_HEAT"])
+        page = sr.render_page(rebuilt)
+        self.assertIn("| `STRATA_INK_FAST_KERNELS` | on / off | AMD Radeon AI PRO R9700 (HIP) |", page)
+        self.assertIn("| `STRATA_INK_ELASTIC_HEAT` | on / off | NVIDIA and AMD |", page)
+
     def test_the_kqp_parallel_switches_are_labelled_experimental(self):
         # 0.2.34 X4: a draining-batch drafter-graph crash (stale MtpDrafter prefill graph-exec handle) can stop the engine when many parallel chats finish together; X5 packages
         # marked kqp_fix carry the fix, so the NVIDIA names say where it is fixed and stay experimental on older packages

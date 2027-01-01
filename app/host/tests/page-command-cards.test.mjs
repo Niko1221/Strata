@@ -121,7 +121,7 @@ test('an open question is not drawn as a tool line, an answered one is; a comman
 test('every sentence of these cards is in all ten catalogs', () => {
   const dir = here('../src/locales/'), files = readdirSync(dir).filter(f => /^[a-z]{2}\.json$/.test(f)), words = [JOB_LOST.note, 'Running in the background', 'Uses a connected tool.', presentTool({ callId: 'q', name: 'ask_user_question', args: {} }).effect, ...['running', 'done', 'error'].map(s => toolVerb('ask_user_question', s))];
   const en = JSON.parse(readFileSync(join(dir, 'en.json'), 'utf8')), keyOf = Object.fromEntries(Object.entries(en).map(([k, v]) => [v, k]));
-  assert.equal(files.length, 10);
+  assert.equal(files.length, 13);
   for (const f of files) for (const w of words) { const x = JSON.parse(readFileSync(join(dir, f), 'utf8'))[keyOf[w]]; assert.ok(x && (f === 'en.json' || x !== w), `${f}: ${w}`); }
 });
 

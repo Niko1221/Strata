@@ -100,6 +100,7 @@ struct CpuMatrixView {
     int n_in = 0;
     int n_out = 0;
     size_t row_bytes = 0;
+    float nvfp4_scale = 1.0f;
 };
 
 // Callback barrier invoked between (gate/up + SiLU) and down phases in multi-worker calls.

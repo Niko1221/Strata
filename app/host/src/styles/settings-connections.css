@@ -118,6 +118,24 @@
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 172px), 1fr));
   gap: 12px 14px;
 }
+.mcp-kv-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mcp-kv-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mcp-kv-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  gap: 8px;
+  align-items: center;
+}
 .provider-dialog .provider-manual > .st-btn { grid-column: 1; margin-top: 2px; }
 
 .provider-choice__custom-wrap {
