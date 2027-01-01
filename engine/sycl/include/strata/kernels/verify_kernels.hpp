@@ -5,6 +5,16 @@
 
 #include "strata/kernels/window_limits.hpp"
 
+#ifdef STRATA_Q4_LITE
+#include <cstdint>
+
+namespace strata::kernels {
+
+// The Qwen4 verifier must use the same GDN output quantizer for
+// single-row state commits and for multi-row verification.
+bool b70_wave2_enabled();
+bool b70_esimd_quantize_q8_1(const float* x, void* x_q8_1, int n_total, void* stream);
+#else
 #include <cstdint>
 
 namespace strata::kernels {
@@ -14,6 +24,7 @@ namespace strata::kernels {
 // single-row state commits and for multi-row verification.
 bool b70_wave2_enabled();
 bool b70_esimd_quantize_q8_1(const float* x, void* x_q8_1, int n_total, void* stream);
+#endif
 #endif
 
 inline constexpr int kVerifyMaxT = kWindowMaxT;
@@ -80,7 +91,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+#ifdef STRATA_Q4_LITE
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream,
+                       bool defer_state = false);
+#else
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+#endif
 
 // SYCL-only: replay the accepted prefix and write recurrent state without output rows.
 void gdn_commit_state_multi(float*, const float*, int, const float*, const float*,
@@ -178,10 +194,40 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream);
 
+#ifdef STRATA_Q4_LITE
+/// Tile each head in place between Qwen4 verification calls.
+void gdn_qwen4_begin(float* state, int64_t stride, int layers, void* stream);
+/// Apply the last accepted rows and restore the session layout, even for an empty prefix.
+void gdn_qwen4_finish(float* state, int64_t stride, const GdnDeferredHead* records,
+                       int layers, int count, void* stream);
+
+// The verifier can supply the raw input for a read-only speculative
+// convolution. A one-row commit always advances its history separately.
+struct Qwen4GdnConv {
+    const float* history = nullptr;
+    const float* qkv = nullptr;
+    const float* weights = nullptr;
+};
+
+/// Qwen4 Battlemage verification. With history, apply the accepted prefix
+/// first and save this window's proposals. Only an accepted prefix or
+/// a one-token self-commit can update state. When xq_out is present, emit the
+/// selected standalone quantizer's Q8_1 image. The B70 Wave-2 variant requires
+/// the resident output panel. Returns false if the path is unavailable.
+bool gdn_try_qwen4_norm(float* state, const float* h, int conv_channels, const float* gate,
+#else
 /// Qwen4 Battlemage read-only verification. When xq_out is present, also emit the
 /// standalone quantizer's Q8_1 image. Returns false if the path is unavailable.
 bool gdn_try_qwen4_readonly_norm(const float* state, const float* h, int conv_channels, const float* gate,
+#endif
                                  const float* beta, const float* z, const float* gamma, float eps,
+#ifdef STRATA_Q4_LITE
+                                 float* y, int h_k, int h_v, int n_tok, void* stream, void* xq_out,
+                                 const uint8_t* output_codes = nullptr, bool wave2 = false, bool commit = false,
+                                 GdnDeferredHead* records = nullptr, const int32_t* previous = nullptr,
+                                 bool tiled_single = false, Qwen4GdnConv conv = {});
+#else
                                  float* y, int h_k, int h_v, int n_tok, void* stream, void* xq_out);
+#endif
 
 }  // namespace strata::kernels

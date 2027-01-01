@@ -9,11 +9,21 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/on_device.hpp"
+#ifdef STRATA_Q4_LITE
+#include "strata/core/weights.hpp"
+#include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/dflash2_prompt.hpp"
+#include "../qwen4_bmg.hpp"
+#include "../kernels/qwen4_draft_head.hpp"
+#include "strata/core/expert_cache.hpp"
+#include "strata/kqp_b70.hpp"
+#else
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
 #if defined(STRATA_XMX_SG16)
 #include "strata/kernels/dflash2_prompt.hpp"
 #include "../qwen4_bmg.hpp"
+#endif
 #endif
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -71,9 +81,16 @@ Dflash2Drafter::~Dflash2Drafter() {
         for (auto& e : exec_)
             if (e) delete e;
         auto fr = [&](void* p) { if (p) sycl::free(p, *cs_); };
+#ifdef STRATA_Q4_LITE
+        fr(block_panels_);
+#endif
         fr(blob_); fr(slab_);   // every work buffer, the rings and the rebuild scratch live in the slab
         if (dhead_) kernels::native_q6_k_unpack(dhead_);   // a planar draft head (#5286) is in the planar registry under its address
+#ifdef STRATA_Q4_LITE
+        fr(logits_); fr(dvocab_); fr(dhead_); fr(screen_);
+#else
         fr(logits_); fr(dvocab_); fr(dhead_);
+#endif
         if (h_logq_) sycl::free(h_logq_, *cs_);
         if (h_logd_) sycl::free(h_logd_, *cs_);
         if (h_meta_) strata::host_free_polled(h_meta_, *cs_);
@@ -215,8 +232,13 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     };
     const size_t B = kRows;
     q4s_prompt_ = q4s_prompt_ && causal_ && N_ == 2048 && NH_ == 16 && NKV_ == 2;
+#ifdef STRATA_Q4_LITE
+    // Plan the context input and K/V panels before admission. The
+    // single-slot resident drafter can reuse them during verification.
+#else
     // Repack only the context input and each layer's K/V matrices. Keep
     // decode and ring rebuilds on the existing Q4_0 weights and 8-row calls.
+#endif
     std::vector<Tensor*> prompt_mats;
 #if defined(STRATA_XMX_SG16)
     const char* variant = std::getenv("STRATA_DF2_GEMM4");
@@ -253,6 +275,9 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], ring_bytes) && dev(&vring_[l], ring_bytes);
         ok = ok && dev(&rb_q_, rb_cap * (size_t) N_) && dev(&rb_d_, rb_cap * (size_t) (N_ / 32)) && dev(&rb_pos_, rb_cap);
         for (auto* t : prompt_mats) ok = ok && dev(&t->prompt_panel, size_t(t->bytes));
+#ifdef STRATA_Q4_LITE
+        if (!prompt_mats.empty() && ring_bf16_) ok = ok && dev(&kv_layers_, L_);
+#endif
         return ok;
     };
     carve();
@@ -281,6 +306,24 @@ bool Dflash2Drafter::alloc(std::string& err) try {
         for (const auto* t : prompt_mats) {
             kernels::df2_q4_panel(blob_ + t->off, t->prompt_panel, int(t->cols), int(t->rows), cs_);
             bytes += size_t(t->bytes);
+#ifdef STRATA_Q4_LITE
+        }
+        // The five layers read the same committed hidden states. Their
+        // disjoint eight-row outputs fit inside each 64-row prompt buffer.
+        static_assert(5 * kRows <= kPanel);
+        if (kv_layers_) {
+            constexpr int width = 256, scale_offset = width * (2048 / 2);
+            kernels::Df2KvLayerDesc desc[5];
+            for (int i = 0; i < 5; ++i) {
+                const std::string p = "layers." + std::to_string(i) + ".self_attn.";
+                const auto* key = find(p + "k_proj.weight").prompt_panel;
+                const auto* value = find(p + "v_proj.weight").prompt_panel;
+                if (!key || !value) { kv_layers_ = nullptr; break; }
+                desc[i] = {key, key + scale_offset, value, value + scale_offset, f32(p + "k_norm.weight"),
+                           kring_[i], vring_[i], kc_ + i * kRows * width, vc_ + i * kRows * width};
+            }
+            if (kv_layers_) cs_->memcpy(kv_layers_, desc, sizeof(desc)).wait_and_throw();
+#endif
         }
         cs_->wait_and_throw();
         std::fprintf(stderr, "strata dflash2: %zu XMX prompt projections (%.2f MiB)\n",
@@ -446,7 +489,11 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
         ++n;
     }
 #if defined(STRATA_XMX_SG16)
+#ifdef STRATA_Q4_LITE
+    if ((ncols > kMaxCtxRows || (block_panels_ && ncols >= 4)) && panels[0] &&
+#else
     if (ncols > kMaxCtxRows && panels[0] &&
+#endif
         kernels::df2_q4_panel_gemm(mats, panels, n, xq, xd, n_in, ncols, cs_)) {
         if (timing_) {
             static thread_local unsigned seen = 0;
@@ -462,6 +509,15 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
 }
 
 void Dflash2Drafter::stage(int n_ctx, int64_t pos0, int block_n, int64_t block_s, int32_t anchor) {
+#ifdef STRATA_Q4_LITE
+    // The preceding draft block covers the accepted positions and the
+    // beginning of this block. Only reuse it when the positions agree,
+    // including after a prefix restore or a jump to another request.
+    const bool reuse = q4s_prompt_ && qwen4_bmg::resident() && block_n == kRows &&
+        n_ctx >= 1 && n_ctx <= kRows &&
+        pos0 >= 0 && block_s == pos0 + n_ctx && block_s <= INT32_MAX - kRows &&
+        h_meta_[kMaxCtxRows] == pos0 && h_meta_[kMaxCtxRows + kRows - 1] == pos0 + kRows - 1;
+#endif
     for (int i = 0; i < kMaxCtxRows; ++i)
         h_meta_[i] = (int32_t) (pos0 + std::min(i, std::max(n_ctx, 1) - 1));
     for (int i = 0; i < kRows; ++i)
@@ -471,8 +527,24 @@ void Dflash2Drafter::stage(int n_ctx, int64_t pos0, int block_n, int64_t block_s
     h_meta_[kEpochIdx] = epoch_;
     h_meta_[kBlockTokIdx] = anchor;
     for (int i = 1; i < kRows; ++i) h_meta_[kBlockTokIdx + i] = mask_token_;
+#ifdef STRATA_Q4_LITE
+    float* const ctx = reinterpret_cast<float*>(h_meta_ + kMetaInts);
+    if (reuse) {
+        constexpr size_t row = 128 * sizeof(float);
+        float* const block = ctx + kMaxCtxRows * 128;
+        std::memcpy(ctx, block, size_t(n_ctx) * row);
+        for (int r = n_ctx; r < kMaxCtxRows; ++r)
+            std::memcpy(ctx + 128 * r, ctx + 128 * (n_ctx - 1), row);
+        const int remaining = kRows - n_ctx;
+        std::memmove(block, block + 128 * n_ctx, size_t(remaining) * row);
+        kernels::df2_rope_table_cpu(h_meta_ + kMaxCtxRows + remaining, n_ctx, theta_, block + 128 * remaining);
+    } else {
+        kernels::df2_rope_table_cpu(h_meta_, kMaxCtxRows + kRows, theta_, ctx);
+    }
+#else
     (void) block_n;
     kernels::df2_rope_table_cpu(h_meta_, kMaxCtxRows + kRows, theta_, reinterpret_cast<float*>(h_meta_ + kMetaInts));
+#endif
     cs_->memcpy(d_meta_, h_meta_, kMetaBytes);
 }
 
@@ -498,6 +570,16 @@ bool Dflash2Drafter::record_context(const float* taps, int n, std::string& err,
 bool Dflash2Drafter::record_kv(int n, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err, const float* rope) {
     using namespace kernels;
     try {
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_XMX_SG16)
+        if (kv_layers_ && block_panels_ && pos == d_meta_ && n >= 1 && n <= kRows &&
+            qwen4_bmg::resident() && strata::kqp_b70::enabled(cs_->get_device())) {
+            df2_record_kv_all(kv_layers_, L_, NKV_, xq, xd, pos, rope ? rope : rt_ctx_, kRing, N_, n,
+                              eps_, true, ring_bf16_, cs_, tag_, d_meta_ + kEpochIdx);
+            return true;
+        }
+#endif
+#endif
         for (int l = 0; l < L_; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
@@ -520,6 +602,10 @@ bool Dflash2Drafter::record_block(std::string& err) {
         const int B = kRows;
         const int cstride = conv_stride();
         const int chalf = cstride / 2;
+#ifdef STRATA_Q4_LITE
+        const bool hint_mlp = block_panels_ && B == 8 && N_ == 2048 && I_ == 6144 && group_ == 16 &&
+                              qwen4_bmg::resident() && strata::kqp_b70::enabled(cs_->get_device());
+#endif
         embed_(d_meta_ + kBlockTokIdx, B, h_, cs_);
         df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs_);
         for (int l = 0; l < L_; ++l) {
@@ -542,23 +628,73 @@ bool Dflash2Drafter::record_block(std::string& err) {
             gemm({op.c_str()}, {o_}, B, xqp_, xdp_);
             df2_conv_rms_quant(o_, dyn_ + chalf, cstride, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_, xdp_, cs_);
             gemm({mkp.c_str()}, {dyn_}, B, xqp_, xdp_);
+#ifdef STRATA_Q4_LITE
+            // Only hint the Q4 panels actually packed for this single-slot block.
+            auto mlp_panel = [&](const std::string& name, int rows, int cols) -> const uint8_t* {
+                if (!hint_mlp) return nullptr;
+                const auto& t = find(name);
+                return t.rows == rows && t.cols == cols ? t.prompt_panel : nullptr;
+            };
+            const auto* gate_panel = mlp_panel(gp, I_, N_);
+            const auto* up_panel = mlp_panel(up, I_, N_);
+            const auto* down_panel = mlp_panel(dp, N_, I_);
+            if (gate_panel && up_panel)
+                df2_mlp_conv_quant(xn_, dyn_, base_m, gate_panel, up_panel, xqp_, xdp_, cs_);
+            else
+                df2_conv_quant(xn_, dyn_, cstride, base_m, B, N_, group_, xqp_, xdp_, cs_);
+#else
             df2_conv_quant(xn_, dyn_, cstride, base_m, B, N_, group_, xqp_, xdp_, cs_);
+#endif
             gemm({gp.c_str(), up.c_str()}, {gate_, up_}, B, xqp_, xdp_);
+#ifdef STRATA_Q4_LITE
+            if (down_panel)
+                df2_mlp_swiglu_quant(gate_, up_, down_panel, xqp_, xdp_, cs_);
+            else
+                df2_swiglu_quant(gate_, up_, B, I_, xqp_, xdp_, cs_);
+#else
             df2_swiglu_quant(gate_, up_, B, I_, xqp_, xdp_, cs_);
+#endif
             gemm({dp.c_str()}, {mlp_}, B, xqp_, xdp_);
             // the next layer's input norm, or after the last layer the final norm (-> fn_, the rows the head and the selector read)
             const std::string next_gamma = l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
             df2_conv_rms_quant(mlp_, dyn_ + chalf, cstride, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs_);
         }
         native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs_);   // rows 1..ndraft, the head's format
+#ifdef STRATA_Q4_LITE
+        // The last convolution already wrote all eight rows in the
+        // selector's planar Q8 format. Its first row is the anchor.
+        const bool reuse = hint_mlp && ndraft_ == kDrafts;
+        if (!reuse) df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs_);
+        gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_,
+             xqp_ + (reuse ? N_ : 0), xdp_ + (reuse ? N_ / 32 : 0));
+        // Approximate only the proposal shortlist. All accepted tokens are still
+        // checked by the target model, with its original Q6_K output weights.
+        static_assert(kDrafts == qwen4_draft_head::rows &&
+                      kDf2TopBlocks * kDf2TopK == qwen4_draft_head::finalists);
+        const bool screened = screen_ && ndraft_ == kDrafts &&
+            qwen4_draft_head::project(*cs_, head_w_, int(n_dvocab_), screen_, xq_, dvocab_, topscratch_, topval_, toptok_);
+        if (!screened) {
+            native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs_);
+            df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs_);
+        }
+        // The shortlist has consumed topscratch_. Reuse it for the scores
+        // of the anchor and all possible predecessor/candidate pairs.
+        static_assert((1 + (kDrafts - 1) * kDf2TopK) <= 2 * kDrafts * kDf2TopBlocks);
+        float* pairs = screened && !cb_q4_ ? reinterpret_cast<float*>(topscratch_) : nullptr;
+#else
         df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs_);   // and the selector projection's
         gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, xqp_, xdp_);
         native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs_);
         df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs_);
+#endif
         df2_select(hsel_, topval_, toptok_,
                    reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
                    reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off),
+#ifdef STRATA_Q4_LITE
+                   rank_, ndraft_, d_meta_ + kAnchorTokIdx, d_out_, reinterpret_cast<float*>(d_out_) + 16, cs_, cb_q4_, pairs);
+#else
                    rank_, ndraft_, d_meta_ + kAnchorTokIdx, d_out_, reinterpret_cast<float*>(d_out_) + 16, cs_, cb_q4_);
+#endif
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -585,9 +721,88 @@ void Dflash2Drafter::set_max_drafts(int n) {
     ndraft_ = n;
 }
 
+#ifdef STRATA_Q4_LITE
+// Pack once after expert placement. The context K/V panels are also
+// consumed by the three-projection query/key/value launch in each block.
+// A memory shortfall also disables the optional shortlist for this capture.
+bool Dflash2Drafter::prepare_block_panels() {
+#if defined(STRATA_XMX_SG16)
+    if (block_panels_ || !q4s_prompt_ || !qwen4_bmg::resident() || !cs_->is_in_order() ||
+        !qwen4_bmg::verify(cs_->get_device()) || !find("fc.weight").prompt_panel || I_ != 6144) return true;
+    std::vector<Tensor*> selected;
+    size_t bytes = 0;
+    for (auto& t : tensors_) {
+        if (t.prompt_panel || t.dtype != "q4_0" || t.rows <= 0 || t.rows > 6144 || t.rows % 16 ||
+            (t.cols != 2048 && t.cols != 6144) || t.bytes != uint64_t(t.cols * t.rows / 32) * 18 ||
+            !t.name.starts_with("layers.")) continue;
+        selected.push_back(&t);
+        bytes += size_t(t.bytes);
+    }
+    if (!bytes) return true;
+    if (!kernels::qwen4_draft_head::fits_bytes(device_free_bytes(), bytes)) return false;
+    try {
+        block_panels_ = static_cast<uint8_t*>(sycl::aligned_alloc_device(64, bytes, *cs_));
+    } catch (const std::bad_alloc&) {
+        return false;
+    } catch (const sycl::exception& e) {
+        if (e.code() == sycl::errc::memory_allocation) return false;
+        throw;
+    }
+    if (!block_panels_) return false;
+    uint8_t* next = block_panels_;
+    for (auto* t : selected) {
+        kernels::df2_q4_panel(blob_ + t->off, next, int(t->cols), int(t->rows), cs_);
+        t->prompt_panel = next;
+        next += t->bytes;
+    }
+    cs_->wait_and_throw();
+    vram_ += bytes;
+    std::fprintf(stderr, "strata dflash2: %zu XMX block projections (%.2f MiB)\n",
+                 selected.size(), double(bytes) / (1 << 20));
+#endif
+    return true;
+}
+
+void Dflash2Drafter::prepare_screen() {
+#if defined(STRATA_XMX_SG16)
+    namespace screen = kernels::qwen4_draft_head;
+    if (screen_ || !cs_ || !causal_ || !qwen4_bmg::resident() || !qwen4_bmg::verify(cs_->get_device()) ||
+        !strata::kqp_b70::enabled(cs_->get_device()) || cb_q4_ || rank_ != 256 || I_ != 6144 ||
+        NH_ != 16 || NKV_ != 2 || HD_ != 128 || L_ != 5 || taps_.size() != 5 ||
+        ndraft_ != screen::rows || !dhead_ || !dvocab_ || head_type_ != 14 || N_ != screen::width ||
+        !screen::supported(n_dvocab_) || !screen::fits(device_free_bytes(), n_dvocab_))
+        return;
+    const size_t bytes = screen::bytes(n_dvocab_);
+    uint8_t* storage = nullptr;
+    try {
+        storage = sycl::aligned_alloc_device<uint8_t>(128, bytes, *cs_);
+    } catch (const sycl::exception& e) {
+        if (e.code() != sycl::errc::memory_allocation) throw;
+    }
+    if (!storage) return;
+    try {
+        if (!screen::prepare(*cs_, head_w_, int(n_dvocab_), storage)) {
+            sycl::free(storage, *cs_);
+            return;
+        }
+    } catch (...) {
+        sycl::free(storage, *cs_);
+        throw;
+    }
+    screen_ = storage;
+    vram_ += bytes;
+    std::fprintf(stderr, "strata dflash2: Qwen4 two-bit draft screening, %d Q6_K finalists per row (%.1f MiB)\n",
+                 screen::finalists, double(bytes) / (1024 * 1024));
+#endif
+}
+
+#endif
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) try {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     const OnDevice on_device(device_);
+#ifdef STRATA_Q4_LITE
+    if (prepare_block_panels()) prepare_screen();
+#endif
     const Clock::time_point t0 = Clock::now();
     for (int n = 1; n <= kRows; ++n)
         if (!capture(n, taps, err)) return false;

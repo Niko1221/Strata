@@ -179,6 +179,16 @@ public:
     /// a free waits for the device, whose windows wait for the main thread's doorbell service (#31).
     bool reserve_prefill(int64_t n, std::string& err);
     cudaStream_t stream() const { return cs_; }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    /// Where draft i of the round now running (or the last one) puts its token / its probability: mapped host memory, readable by a kernel that follows
+    /// on stream() (or waits for an event recorded there) without the host.  -1: not drafted yet; -2: the chain ended before this draft (STRATA_DRAFT_CHAIN=1).
+    /// The host resets the entries to -1 when it stages the next round, so a reader must have run by then.
+    const int32_t* draft_token_dev(int i) const { return m_out_ + i; }
+    const float* draft_prob_dev(int i) const { return m_prob_ + i; }
+    /// STRATA_DRAFT_CHAIN: 0 = the host launches a step when it has seen the one before (default), 1 = the whole chain as one graph that ends by itself at the
+    /// threshold (conditional nodes), 2 = every step launched at once; the host reads the results and stops at the threshold, the steps behind it run for nothing.
+    static int draft_chain_mode();
+#endif
 
     /// Successful producer result, including a generated row that failed admission.
     /// budget is the actual producer max_steps; failure/entry resets both fields.
@@ -217,7 +227,24 @@ public:
         int keep = 1;                     ///< accepted rows in this verify window (1 or 2)
         int32_t* out_drafts = nullptr;    ///< host output buffer (at least slot->max_t() - 1 entries)
         float* out_prob = nullptr;        ///< optional host output for draft 0's probability
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        bool rows_only = false;           ///< draft_chats: all `keep` rows only fill the drafter's K/V (the chat's next drafts come from the lookup)
+#endif
     };
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    /// STRATA_CHATS_DRAFTS (mtp_chats.cpp): draft_slots() for up to kChatDrafts drafts a chat and up to 8 accepted rows.  The accepted rows go through the
+    /// layer's front in one pass, every step of the chain is a captured graph once its set of chats has come back, and after each step (from the
+    /// `sure`-th on) `more(done)` says whether another one is worth it, with the drafts and probabilities so far in the items' outputs.  `done`: the steps run.
+    static constexpr int kChatDrafts = 7;
+    bool can_draft_chats(const BatchSlotDraft* items, int n_items, int n_drafts) const;
+    bool draft_chats(const BatchSlotDraft* items, int n_items, int most, int sure, const std::function<bool(int)>& more, int& done, std::string& err);
+    /// STRATA_CHATS_CTX: this slot drafter's K/V takes the cells [max(from, upto - its ring), upto) of `main`, the drafter that read the prompt; returns the first
+    /// cell it then holds (`upto`: nothing copied, another format).  Between requests of the slot, on `main`'s stream.
+    int64_t take_context(MtpDrafter& main, int64_t from, int64_t upto);
+    /// The reverse, when the slot's conversation goes back to `main` at `upto`: the cells of the slot's ring that are left when the highest cell it wrote is
+    /// below `top`.
+    int64_t give_context(MtpDrafter& main, int64_t upto, int64_t top);
+#endif
     /// True when every item meets the preconditions for batched multi-slot drafting; false falls back cleanly to per-slot draft().
     bool can_draft_slots(const BatchSlotDraft* items, int n_items, int n_drafts = 1) const;
     /// Executes one batched multi-slot draft round (`n_drafts` in 1..3 drafts per slot) on this drafter's stream and workspace.
@@ -319,6 +346,39 @@ public:
     }
 
 private:
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    // ---- src/core/mtp_fuse.cpp: STRATA_DRAFT_FUSE, STRATA_DRAFT_LOADER, STRATA_DRAFT_DUMP
+    struct DraftFuse {
+        int state = 0;                       ///< 0 not looked at, 1 ready, -1 not for this model / card / setting
+        uint8_t* mem = nullptr;
+        uint8_t *xq_e = nullptr, *xq_h = nullptr, *sh_hq = nullptr;
+        float *sh_gate = nullptr, *sh_up = nullptr, *sh_g = nullptr;
+        unsigned* cnt = nullptr;
+        int loader_state = 0;
+        unsigned long long* list = nullptr;  ///< the loader's hints, for tier 0 and tier 1 of the draft head
+        int32_t* start = nullptr;
+        int* zero = nullptr;
+        cudaStream_t loader_cs = nullptr;
+        cudaEvent_t loader_ev = nullptr;
+    } df_;
+    struct DraftLoader {   ///< a loader kernel beside the graph being captured; joined at the end of the scope
+        DraftLoader(MtpDrafter& d, cudaStream_t cs, int tier);
+        ~DraftLoader();
+        DraftLoader(const DraftLoader&) = delete;
+        DraftLoader& operator=(const DraftLoader&) = delete;
+        MtpDrafter& d;
+        cudaStream_t cs;
+        bool open = false;
+    };
+    void draft_fuse_prepare();
+    void draft_fuse_release();
+    bool draft_loader_prepare();
+    bool draft_fuse_takes(int T, bool coupled) const;
+    bool record_round_fused(int T, cudaStream_t cs, std::string& err);
+    bool record_step_fused(int j, cudaStream_t cs, std::string& err);
+    bool record_layer_fused(int T, int row0, int rest_row, int j, cudaStream_t cs, std::string& err);
+    static void draft_dump(int64_t p, int a, int32_t token, const int32_t* drafts, const float* probs, int n, int tier);
+#endif
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
     /// False (with `err`) while the experts are lent to a prompt: the prompt path's ring is pointed at their bytes
     /// (STRATA_MTP_ROOM_MIN), so a decode pass would read the prompt's staged blobs as experts.  Every decode entry
@@ -571,6 +631,14 @@ private:
     std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
     std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    int64_t bm_head_rows_ = 0;                             ///< draft_chats: the draft head's rows of this chain (0: all)
+    std::map<std::vector<uintptr_t>, int> bm_seen_;        ///< draft_chats: how often a set of chats drafted before it gets its graphs
+    const float** h_bm_rows_ = nullptr;                    ///< draft_chats: where each row's residual lies (mapped), and the device's copy
+    const float** m_bm_rows_ = nullptr;
+    const float** bm_rows_ = nullptr;
+    bool can_draft_rows(const BatchSlotDraft* items, int n_items, int n_drafts, int most_drafts, int most_keep) const;
+#endif
 };
 
 }  // namespace strata::core

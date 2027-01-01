@@ -982,14 +982,35 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
         if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_USE_HIP)
+            // #12437 / #12569: on ROCm 7.x/10.x Linux gfx1100 (RX 7900 XTX / GRE), mapping thousands of 2 MiB
+            // hipMemCreate chunks can fail with hipErrorOutOfMemory despite plenty of free VRAM. Release any
+            // partial VMM reservation and fall back to a single contiguous hipMalloc so ExpertCache still fits
+            // (xcache.vmm_range() stays null, so --kv-grow cleanly grows from free VRAM without borrowing chunks).
+            r.reset();
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "ExpertCache: HIP VMM mapping %.2f GiB failed (out of memory) with %.2f GiB VRAM free; "
+                                 "falling back to contiguous VRAM allocation (#12437)\n",
+                         (double) want / 1073741824.0, (double) free_b / 1073741824.0);
+            if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
+                base_ = nullptr;
+                char buf[256];
+                std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed after HIP VMM fallback: %s",
+                              (double) want / 1073741824.0, cudaGetErrorString(cudaGetLastError()));
+                err = buf;
+                return false;
+            }
+#else
             char buf[256];
             std::snprintf(buf, sizeof buf, "ExpertCache: mapping %.2f GiB of VRAM failed: out of memory",
                           (double) want / 1073741824.0);
             err = buf;
             return false;
+#endif
+        } else {
+            base_ = r->base();
+            vmm_ = std::move(r);
         }
-        base_ = r->base();
-        vmm_ = std::move(r);
     } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
         base_ = nullptr;
         char buf[256];
@@ -1290,6 +1311,12 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = "ExpertCache::fill_slot_blocking: slot outside the arena";
         return false;
     }
+#if defined(STRATA_Q4_LITE)
+    if (!slot_mapped(slot)) {
+        err = "ExpertCache::fill_slot_blocking: slot is unmapped";
+        return false;
+    }
+#endif
     if (host_blob == nullptr) {
         err = "ExpertCache::fill_slot_blocking: the host blob is null";
         return false;
@@ -1327,6 +1354,12 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
+#if defined(STRATA_Q4_LITE)
+    if (!slot_mapped(slot)) {
+        err = "ExpertCache::fill_slot_queued: slot is unmapped";
+        return false;
+    }
+#endif
     cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
     if (e == cudaSuccess && n < cap) {
         e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), (cudaStream_t) 0);
@@ -1347,6 +1380,12 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         err = "ExpertCache::fill_slot_queued_parts: slot outside the arena or no pieces";
         return false;
     }
+#if defined(STRATA_Q4_LITE)
+    if (!slot_mapped(slot)) {
+        err = "ExpertCache::fill_slot_queued_parts: slot is unmapped";
+        return false;
+    }
+#endif
     uint64_t total = 0, max_end = 0;
     for (int i = 0; i < n; ++i) {
         total += parts[i].n;

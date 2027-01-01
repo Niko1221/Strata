@@ -163,6 +163,11 @@ void qwen4_xe2_w4_head_get_counts(uint64_t& argmax_hits, uint64_t& logits_hits) 
     logits_hits = g_w4_head_logits_hits.load(std::memory_order_relaxed);
 }
 
+bool qwen4_xe2_w4_head_is_active() noexcept {
+    std::lock_guard<std::mutex> lk(g_w4_head_mu);
+    return g_w4_head.ready;
+}
+
 bool qwen4_xe2_w4_head_enabled(void* stream) noexcept {
     return is_bmg_stream(stream) && env_flag("STRATA_B70_W4_HEAD", true);
 }

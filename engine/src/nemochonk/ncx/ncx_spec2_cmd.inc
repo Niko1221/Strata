@@ -13,7 +13,7 @@ static void spec2_prefill(Engine& e, const std::vector<int>& prompt, bool with_m
     for (int o = 0; o < Pn; o += e.Tmax) {
         const int T = std::min(e.Tmax, Pn - o);
         e.forward(prompt.data() + o, T);
-        if (with_mtp) mtp_prefill_chunk(e, prompt.data(), o, T, Pn, have_prev);
+        if (with_mtp) mtp_prefill_chunk(e, prompt.data(), o, T, Pn, have_prev, e.d_final_h);
         if (o + T == Pn) e.logits(T - 1, 1);
     }
 }
@@ -81,6 +81,8 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
         std::fprintf(stderr, "[ncx] spec2: concurrent CPU miss compute ON (set NCX_SPEC_CPU=0 for GPU-only bit-identity)\n");
     }
     gdp_hist_setup(e);
+    if (e.nxt) e.nxt_w->run([&] { gdp_hist_setup(*e.nxt); });
+    if (e.tp_peer) e.tp_w->run([&] { gdp_hist_setup(*e.tp_peer); });
     Spec2 S(e);
     S.cfg.use_mtp = !no_mtp && e.mtp.loaded;
     S.cfg.use_look = !no_look;

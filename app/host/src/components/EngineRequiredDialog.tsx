@@ -83,10 +83,10 @@ export function EngineRequiredDialog({
         const list = await api.get<EngineList>('/api/engines').catch(() => null);
         if (cancelled) return;
         const group = list?.families?.find(g => g.family === wantedFamily);
-        const offer: EngineOffer | undefined =
-          list?.offers?.find(o => o.family === wantedFamily)
-          ?? list?.offers?.find(o => o.family === 'qwen')
-          ?? list?.offers?.[0];
+        // #12583 / #12641: never substitute the generic `qwen` engine offer when a model requires a `shape:*` engine.
+        const offer: EngineOffer | undefined = wantedFamily === 'qwen'
+          ? (list?.offers?.find(o => o.family === 'qwen') ?? list?.offers?.[0])
+          : list?.offers?.find(o => o.family === wantedFamily);
         if (offer) {
           setCandidate({
             name: wantedFamily === 'qwen' ? tr('Strata engine') : tr('{0} engine', [modelName]),
@@ -101,24 +101,28 @@ export function EngineRequiredDialog({
           });
           return;
         }
-        const firstRun = await api.get<FirstRunInfo>('/api/engine/first-run').catch(() => null);
-        if (cancelled) return;
-        if (firstRun?.offer) {
-          setCandidate({
-            name: wantedFamily === 'qwen' ? tr('Strata engine') : tr('{0} engine', [modelName]),
-            version: firstRun.offer.version,
-            backend: firstRun.offer.backend || defaultBackend,
-            variant: firstRun.offer.variant,
-            bytes: firstRun.offer.bytes,
-            identity: firstRun.offer.identity,
-            firstRun: true,
-          });
-          return;
+        if (wantedFamily === 'qwen') {
+          const firstRun = await api.get<FirstRunInfo>('/api/engine/first-run').catch(() => null);
+          if (cancelled) return;
+          if (firstRun?.offer) {
+            setCandidate({
+              name: tr('Strata engine'),
+              version: firstRun.offer.version,
+              backend: firstRun.offer.backend || defaultBackend,
+              variant: firstRun.offer.variant,
+              bytes: firstRun.offer.bytes,
+              identity: firstRun.offer.identity,
+              family: 'qwen',
+              firstRun: true,
+            });
+            return;
+          }
         }
         setCandidate({
           name: wantedFamily === 'qwen' ? tr('Strata engine') : tr('{0} engine', [modelName]),
           version: '',
           backend: defaultBackend,
+          family: wantedFamily,
           firstRun: true,
         });
       } catch (e) {

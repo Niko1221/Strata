@@ -142,7 +142,11 @@ StreamImpl* make_stream() {
     { std::lock_guard<std::mutex> lk(g_all_streams_mu); g_all_streams.push_back(s); }
 #endif
     s->q = rt().dev->newCommandQueue();
+#if defined(STRATA_Q4_LITE)
+    if (rt().rs) s->q->addResidencySet(rt().rs);
+#else
     s->q->addResidencySet(rt().rs);
+#endif
     s->tl = rt().dev->newSharedEvent();
     s->tl->setSignaledValue(0);
     return s;
@@ -175,23 +179,50 @@ const Alloc* find(const void* p, size_t* off) {
     return nullptr;
 }
 
-#if defined(STRATA_DS4_RUNTIME)
+#if defined(STRATA_DS4_RUNTIME) || defined(STRATA_Q4_LITE)
 // The engine's host threads (the prompt path, the loader, the expert cache) have no autorelease pool, and metal-cpp's
 // commandBuffer() / computeCommandEncoder() / blitCommandEncoder() hand back autoreleased objects: with no pool that last reference was
 // never given back, so every command buffer and encoder stayed alive with the buffers it had named (~800 command buffers a
-// long prompt).  A pool around each creation (and, for the blits, around the whole encode) gives it back.
+// long prompt, hoarding IOGPU memory until kIOReturnNoMemory / kIOReturnNoResources — #12554).  A pool around each
+// creation (and, for the blits, around the whole encode) gives it back immediately.
 struct ScopedPool {
     NS::AutoreleasePool* p;
     ScopedPool() : p(NS::AutoreleasePool::alloc()->init()) {}
     ~ScopedPool() { p->release(); }
 };
 #endif
+#if defined(STRATA_Q4_LITE)
+using OomReclaimFn = uint64_t (*)(void* user, size_t need_bytes);
+std::atomic<OomReclaimFn> g_oom_reclaim_fn{nullptr};
+std::atomic<void*> g_oom_reclaim_user{nullptr};
+std::atomic<bool> g_oom_reclaim_busy{false};
+
+uint64_t try_reclaim_iogpu(size_t need_bytes) {
+    if (g_oom_reclaim_busy.exchange(true)) return 0;
+    uint64_t freed = 0;
+    if (OomReclaimFn fn = g_oom_reclaim_fn.load(std::memory_order_acquire)) {
+        freed += fn(g_oom_reclaim_user.load(std::memory_order_acquire), need_bytes);
+    }
+    if (freed > 0) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    g_oom_reclaim_busy.store(false);
+    return freed;
+}
+#endif
 MTL::CommandBuffer* open_cb(StreamImpl* s) {
     if (!s->cb) {
-#if defined(STRATA_DS4_RUNTIME)
+#if defined(STRATA_DS4_RUNTIME) || defined(STRATA_Q4_LITE)
         ScopedPool pool;
 #endif
         s->cb = s->q->commandBufferWithUnretainedReferences();
+#if defined(STRATA_Q4_LITE)
+        if (!s->cb && try_reclaim_iogpu(0) > 0) {
+            s->cb = s->q->commandBufferWithUnretainedReferences();
+        }
+        if (!s->cb) {
+            std::fprintf(stderr, "strata metal runtime: commandBuffer allocation failed under IOGPU pressure (#12554)\n");
+            return nullptr;
+        }
+#endif
         s->cb->retain();
         ++rt().stats.command_buffers;
     }
@@ -207,6 +238,8 @@ void end_encoder(StreamImpl* s) {
 #if defined(STRATA_DS4_RUNTIME)
     if (s->enc) { if (std::getenv("STRATA_GPU_TRACE")) std::fprintf(stderr, "[gpu] close compute enc %p\n", (void*) s->enc);
         s->enc->endEncoding(); s->enc->release(); s->enc = nullptr; }
+#elif defined(STRATA_Q4_LITE)
+    if (s->enc) { s->enc->endEncoding(); s->enc->release(); s->enc = nullptr; }
 #else
     if (s->enc) { s->enc->endEncoding(); s->enc = nullptr; }
 #endif
@@ -218,6 +251,15 @@ MTL::ComputeCommandEncoder* encoder(StreamImpl* s) {
         MTL::CommandBuffer* cb = open_cb(s);
         { ScopedPool pool; s->enc = cb->computeCommandEncoder(); s->enc->retain(); }   // (released in end_encoder)
         if (std::getenv("STRATA_GPU_TRACE")) std::fprintf(stderr, "[gpu] open compute enc %p (cb %p)\n", (void*) s->enc, (void*) s->cb); }   // serial dispatch: each dispatch sees the last
+#elif defined(STRATA_Q4_LITE)
+    if (!s->enc) {
+        MTL::CommandBuffer* cb = open_cb(s);
+        if (!cb) return nullptr;
+        ScopedPool pool;
+        s->enc = cb->computeCommandEncoder();
+        if (!s->enc) return nullptr;
+        s->enc->retain();   // (released in end_encoder)
+    }
 #else
     if (!s->enc) s->enc = open_cb(s)->computeCommandEncoder();   // serial dispatch: each dispatch sees the last
 #endif
@@ -258,14 +300,19 @@ Error wait_value(MTL::SharedEvent* ev, uint64_t v) {
     return kSuccess;
 }
 
-void check_purged(const Alloc* a, const char* what) {
+bool check_purged(const Alloc* a, const char* what) {
     if (a && a->purged) {
         std::fprintf(stderr, "strata metal runtime: a %s touches a device allocation of %.1f MB that was given back "
                              "(STRATA_METAL_KEEP_HOST_WEIGHTS=1 keeps it)\n", what, a->bytes / 1e6);
+#if defined(STRATA_Q4_LITE)
+        return true;   // #12554: return error cleanly instead of abort()
+#else
         void* fr[48];
         backtrace_symbols_fd(fr, backtrace(fr, 48), 2);   // which host code still reads it
         std::abort();
+#endif
     }
+    return false;
 }
 
 Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
@@ -275,14 +322,20 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
     size_t od = 0, os = 0;
     const Alloc* ad = find(dst, &od);
     const Alloc* as = find(src, &os);
-    check_purged(ad, "copy");
-    check_purged(as, "copy");
+    if (check_purged(ad, "copy") || check_purged(as, "copy")) return fail(kErrorInvalidValue);
     if (ad && as) {   // buffer to buffer: a blit, in stream order
         end_encoder(s);
-#if defined(STRATA_DS4_RUNTIME)
+#if defined(STRATA_DS4_RUNTIME) || defined(STRATA_Q4_LITE)
         ScopedPool pool;
 #endif
-        MTL::BlitCommandEncoder* b = open_cb(s)->blitCommandEncoder();
+        MTL::CommandBuffer* cb = open_cb(s);
+#if defined(STRATA_Q4_LITE)
+        if (!cb) return fail(kErrorMemoryAllocation);
+#endif
+        MTL::BlitCommandEncoder* b = cb->blitCommandEncoder();
+#if defined(STRATA_Q4_LITE)
+        if (!b) return fail(kErrorMemoryAllocation);
+#endif
 #if defined(STRATA_DS4_RUNTIME)
         if (std::getenv("STRATA_GPU_TRACE")) std::fprintf(stderr, "[gpu] blit copy %zu\n", n);
 #endif
@@ -308,12 +361,19 @@ Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
     size_t off = 0;
     const Alloc* a = find(p, &off);
     if (!a) return fail(kErrorInvalidValue);
-    check_purged(a, "fill");
+    if (check_purged(a, "fill")) return fail(kErrorInvalidValue);
     end_encoder(s);
-#if defined(STRATA_DS4_RUNTIME)
+#if defined(STRATA_DS4_RUNTIME) || defined(STRATA_Q4_LITE)
     ScopedPool pool;
 #endif
-    MTL::BlitCommandEncoder* b = open_cb(s)->blitCommandEncoder();
+    MTL::CommandBuffer* cb = open_cb(s);
+#if defined(STRATA_Q4_LITE)
+    if (!cb) return fail(kErrorMemoryAllocation);
+#endif
+    MTL::BlitCommandEncoder* b = cb->blitCommandEncoder();
+#if defined(STRATA_Q4_LITE)
+    if (!b) return fail(kErrorMemoryAllocation);
+#endif
     b->fillBuffer(a->buf, NS::Range::Make(off, n), (uint8_t) value);
     b->endEncoding();
     ++rt().stats.blits;
@@ -325,6 +385,9 @@ Error encode_dispatch(StreamImpl* s, const Op& o) {
     std::lock_guard<std::recursive_mutex> lk(g_stream_mu);
 #endif
     MTL::ComputeCommandEncoder* e = encoder(s);
+#if defined(STRATA_Q4_LITE)
+    if (!e) return fail(kErrorMemoryAllocation);
+#endif
     e->setComputePipelineState(o.pipe);
     if (o.big_args.empty()) e->setBytes(o.args, o.arg_bytes, 0);
     else e->setBytes(o.big_args.data(), o.big_args.size(), 0);
@@ -344,7 +407,11 @@ Error record_event(EventImpl* e, StreamImpl* s) {
 Error wait_event(StreamImpl* s, EventImpl* e) {
     if (!e || e->value == 0) return kSuccess;
     end_encoder(s);
-    open_cb(s)->encodeWait(e->ev, e->value);
+    MTL::CommandBuffer* cb = open_cb(s);
+#if defined(STRATA_Q4_LITE)
+    if (!cb) return fail(kErrorMemoryAllocation);
+#endif
+    cb->encodeWait(e->ev, e->value);
     return kSuccess;
 }
 
@@ -375,7 +442,18 @@ Error new_alloc(void** p, size_t bytes, bool host) {
 #else
     const size_t n = bytes ? bytes : 1;
 #endif
+#if defined(STRATA_Q4_LITE)
+    ScopedPool pool;
+#endif
     MTL::Buffer* b = r.dev->newBuffer(n, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked);
+#if defined(STRATA_Q4_LITE)
+    if (!b) {
+        // #12554: reclaim unused IOGPU memory (arena tiers / purged buffers) and retry before failing.
+        if (try_reclaim_iogpu(n) > 0) {
+            b = r.dev->newBuffer(n, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked);
+        }
+    }
+#endif
     if (!b) return fail(kErrorMemoryAllocation);
     Alloc a{b, b->gpuAddress(), (uint8_t*) b->contents(), n, host};
     alloc_log(host ? "host alloc" : "device alloc", n);
@@ -383,8 +461,15 @@ Error new_alloc(void** p, size_t bytes, bool host) {
         std::lock_guard<std::mutex> lk(r.mu);
         r.by_gpu[a.gpu] = a;
         r.by_cpu[(uintptr_t) a.cpu] = a.gpu;
+#if defined(STRATA_Q4_LITE)
+        if (r.rs) {
+            r.rs->addAllocation(b);
+            r.rs->commit();
+        }
+#else
         r.rs->addAllocation(b);
         r.rs->commit();
+#endif
     }
     *p = host ? (void*) a.cpu : (void*) (uintptr_t) a.gpu;
     return kSuccess;
@@ -405,8 +490,15 @@ Error free_alloc(void* p) {
     const uint64_t g = a->gpu;
     r.by_cpu.erase((uintptr_t) a->cpu);
     r.by_gpu.erase(g);
+#if defined(STRATA_Q4_LITE)
+    if (r.rs) {
+        r.rs->removeAllocation(b);
+        r.rs->commit();
+    }
+#else
     r.rs->removeAllocation(b);
     r.rs->commit();
+#endif
     b->release();
     return kSuccess;
 }
@@ -440,6 +532,13 @@ void* host_view(const void* p) {
 // the CUDA-shaped kernels (the pack's dense pool, the native head, ...) are never read on Metal.  On a small Mac their
 // memory is worth more as expert arena: every device (not host) allocation of min_bytes or more is made purgeable-empty
 // and dropped from the residency set.  Returns the bytes given back.
+#if defined(STRATA_Q4_LITE)
+void set_oom_reclaimer(uint64_t (*fn)(void*, size_t), void* user) {
+    g_oom_reclaim_user.store(user, std::memory_order_release);
+    g_oom_reclaim_fn.store(fn, std::memory_order_release);
+}
+#endif
+
 uint64_t purge_device_allocations(size_t min_bytes) {
     Runtime& r = rt();
     device_synchronize();
@@ -447,12 +546,20 @@ uint64_t purge_device_allocations(size_t min_bytes) {
     uint64_t n = 0;
     for (auto& [gpu, a] : r.by_gpu) {
         if (a.host || a.purged || a.bytes < min_bytes) continue;
+#if defined(STRATA_Q4_LITE)
+        if (r.rs) r.rs->removeAllocation(a.buf);
+#else
         r.rs->removeAllocation(a.buf);
+#endif
         a.buf->setPurgeableState(MTL::PurgeableStateEmpty);
         a.purged = true;
         n += a.bytes;
     }
+#if defined(STRATA_Q4_LITE)
+    if (r.rs) r.rs->commit();
+#else
     r.rs->commit();
+#endif
     return n;
 }
 
@@ -527,15 +634,30 @@ Error host_register(void* p, size_t bytes, unsigned) {
     if (((uintptr_t) p % pg) != 0) return fail(kErrorInvalidValue);
     Runtime& r = rt();
     const size_t n = (bytes + pg - 1) / pg * pg;
+#if defined(STRATA_Q4_LITE)
+    ScopedPool pool;
+#endif
     MTL::Buffer* b = r.dev->newBuffer(p, n, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked, nullptr);
+#if defined(STRATA_Q4_LITE)
+    if (!b && try_reclaim_iogpu(n) > 0) {
+        b = r.dev->newBuffer(p, n, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked, nullptr);
+    }
+#endif
     if (!b) return fail(kErrorMemoryAllocation);
     Alloc a{b, b->gpuAddress(), (uint8_t*) b->contents(), n, true};
     alloc_log("host register", n);
     std::lock_guard<std::mutex> lk(r.mu);
     r.by_gpu[a.gpu] = a;
     r.by_cpu[(uintptr_t) a.cpu] = a.gpu;
+#if defined(STRATA_Q4_LITE)
+    if (r.rs) {
+        r.rs->addAllocation(b);
+        r.rs->commit();
+    }
+#else
     r.rs->addAllocation(b);
     r.rs->commit();
+#endif
     return kSuccess;
 }
 Error host_unregister(void* p) { return free_alloc(p); }
@@ -769,6 +891,9 @@ namespace metal {
 MTL::Device* device() { return rt().dev; }
 
 MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function, std::string& err) {
+#if defined(STRATA_Q4_LITE)
+    ScopedPool pool;
+#endif
     Runtime& r = rt();
     const std::string key = std::string(source_name) + "::" + function;
     std::lock_guard<std::mutex> lk(r.mu);

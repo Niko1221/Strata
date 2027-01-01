@@ -385,7 +385,11 @@ def available_vram_gib(card: dict) -> float:
 
 
 def vision_shard(s) -> Path:
-    configured = s.extra.get("STRATA_HY4_FLASH_VISION_SHARD") or os.environ.get("STRATA_HY4_FLASH_VISION_SHARD")
+    configured = (
+        s.extra.get("STRATA_HY4_FLASH_VISION_SHARD")
+        or os.environ.get("STRATA_HY4_FLASH_VISION_SHARD")
+        or getattr(s, "_base_vision_shard", None)
+    )
     if configured:
         path = Path(configured).expanduser().absolute()
     elif s.model_path:
@@ -809,16 +813,16 @@ def _source_builds(src: Path) -> list[Path]:
 
 
 def gguf_sibling_of(exe: Path | str | None) -> Path | None:
-    """#12158: Given a `strata-hy4[.exe]` binary in a dual-target package/build, return the sibling
-    `strata-hy4-gguf[.exe]` if `exe` lacks GGUF support and the sibling exists with GGUF support."""
+    """#12158 / #12611: Given a `strata-hy4[.exe]` binary in a dual-target package/build, return the sibling
+    `strata-hy4-gguf[.exe]` when it exists with GGUF support."""
     if not exe:
         return None
     p = Path(exe)
     if not p.is_file():
         return None
-    if "gguf" in runtime_capabilities(str(p)):
-        return None
     sib_names = ("strata-hy4-gguf.exe", "strata-hy4-gguf") if os.name == "nt" else ("strata-hy4-gguf",)
+    if p.name.lower() in sib_names:
+        return None
     for name in sib_names:
         cand = p.with_name(name)
         if cand.is_file() and os.access(cand, os.X_OK) and "gguf" in runtime_capabilities(str(cand)):

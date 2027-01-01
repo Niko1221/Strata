@@ -562,6 +562,39 @@ def _check_start_candidate(name: str, expected_profile_revision: str | None,
     return plan, digest
 
 
+def _nonempty_api_key(path: Path):
+    """Return the non-empty manual api_key (or api_key_env ref) from a run config JSON, or None if unset/empty/'none' (#12528, #12675)."""
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    raw = cfg.get("api_key")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s and s.lower() != "none":
+            return raw
+    if isinstance(raw, list) and any(isinstance(x, str) and x.strip() for x in raw):
+        return list(raw)
+    env_ref = cfg.get("api_key_env")
+    if isinstance(env_ref, str) and env_ref.strip():
+        return ("env", env_ref.strip())
+    return None
+
+
+def _assert_api_key_intact(source_path: Path, expected_key) -> None:
+    """Fail closed if any pre-start config rewrite blanked or altered a non-empty manual api_key (#12528)."""
+    if expected_key is None:
+        return
+    current = _nonempty_api_key(source_path)
+    if current != expected_key:
+        raise ProfileError(
+            f"refusing to start: api_key in {source_path.name} was unexpectedly cleared or modified before start",
+            6,
+        )
+
+
 def _repair_config_paths(name: str) -> tuple[str | None, str | None]:
     """Before a start: every path of the saved run configs that names a version folder of Strata's own that an update removed (the Control bundle
     that ran setup: cwd, --expert-profile; an engine package: the picture reader, library folders) is pointed at the current
@@ -749,10 +782,22 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
             not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256)):
         raise ProfileError("expected source digest must be 64 lowercase hex characters")
     _refuse_deepseek(name)                             # before anything is written or started (strata_control/retired.py)
+    pre_source = None
+    pre_api_key = None
+    try:
+        _prof, _ = profiles.load(name)
+        pre_source = Path(_prof["source_config"])
+        pre_api_key = _nonempty_api_key(pre_source)
+    except Exception:                                  # noqa: BLE001 - validated below by _check_start_candidate
+        pass
     changed_from, changed_to = _repair_config_paths(name)
+    if pre_source is not None:
+        _assert_api_key_intact(pre_source, pre_api_key)
     if changed_from is not None and expected_source_sha256 == changed_from:
         expected_source_sha256 = changed_to              # (the caller planned on the file as it was; Strata rewrote it, the caller did not)
     plan, _ = _check_start_candidate(name, expected_profile_revision, expected_source_sha256)
+    if pre_source is not None:
+        _assert_api_key_intact(pre_source, pre_api_key)
     on_status = _progress(on_status, {"ok": True, "profile": name, "state": "starting", "phase": "checking_engine"})
     _engine_preflight(plan)                # hashes every engine file (1.4 GB or more): minutes on a slow disk, no owner exists yet
     _, _, log_path = _paths(name)
