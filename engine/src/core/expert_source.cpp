@@ -1846,6 +1846,7 @@ void FileExpertSource::close() {
     xstage_blob_ = 0;
     override_.clear();
     staged_.clear();
+    slot_mirrors_.reset();
     exchange_storage_.clear();
     exchanges_ = 0;
     file_reads_.store(0);
@@ -4521,9 +4522,13 @@ bool FileExpertSource::pin_cache_complement(
     }
 #endif
     const bool what_fits = budget_bytes == kResidentWhatFits;   // #467: the soft mode's second try
+    std::unique_ptr<ResidentSlotMirrors> mirrors;
     int64_t budget_lent = 0, budget_lendable = 0;   // the lend region's slots kept by a budget (below), and its size
 #ifdef STRATA_Q4_LITE
     bool wddm_pin_cap_set = false;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    bool mirror_device = false;
+#endif
     uint64_t wddm_pin_cap = 0;
 #endif
     uint64_t budget_physical = 0;   // #403: reuse the memory snapshot a budget was sized from
@@ -4570,8 +4575,12 @@ bool FileExpertSource::pin_cache_complement(
                 uint64_t seg_budget = 0, seg_usage = 0;
                 std::string seg_why;
                 if (cudaGetDeviceProperties(&prop, d) == cudaSuccess &&
-                    strata::platform::gpu_shared_memory_budget(prop.luid, seg_budget, seg_usage, seg_why))
+                    strata::platform::gpu_shared_memory_budget(prop.luid, seg_budget, seg_usage, seg_why)) {
                     left = std::min(left, seg_budget > seg_usage ? seg_budget - seg_usage : 0);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP)
+                    mirror_device = devices == 1 && prop.major == 8 && prop.minor == 9 && prop.multiProcessorCount == 66;
+#endif
+                }
             }
             (void) cudaGetLastError();
             if (left != std::numeric_limits<uint64_t>::max()) {
@@ -4702,6 +4711,46 @@ bool FileExpertSource::pin_cache_complement(
                          (long long) budget_lent, (long long) budget_lendable, (double) (at - at0) / 1073741824.0,
                          (double) (budget_bytes - at0) / 1073741824.0);
         }
+#if defined(_WIN32) && defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP)
+        // With the full complement and all loan copies in place, spare RAM
+        // can avoid a device-to-host copy when a cold cache slot is evicted.
+        // These copies never expand the set of slots prefill may borrow.
+        if (mirror_device && pin && !budget_automatic_ && !what_fits && !wddm_pin_cap_set &&
+            gguf_mode() && stage_lend_regions_.empty() && additional_gpu_pairs.empty() &&
+            lend_from_slot > 0 && budget_lent > 0 && budget_lent == budget_lendable &&
+            int64_t(primary_gpu_pairs.size()) == n_slots && held + n_slots == int64_t(ranked.size())) {
+            const char* setting = std::getenv("STRATA_SLOT_MIRROR_MIB");
+            MEMORYSTATUSEX m{};
+            m.dwLength = sizeof(m);
+            if (setting && *setting && GlobalMemoryStatusEx(&m)) {
+                const uint64_t available_now = std::min(m.ullAvailPhys, m.ullAvailPageFile);
+                uint64_t left = resident_mirror_room(setting, budget_bytes, at, available_now, headroom_bytes);
+                if (left) {
+                    std::vector<size_t> order;
+                    for (size_t i = 0; i < pair_slot.size(); ++i)
+                        if (pair_slot[i] >= 0 && pair_slot[i] < lend_from_slot) order.push_back(i);
+                    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pair_slot[a] > pair_slot[b]; });
+                    const uint64_t start = at;
+                    size_t copies = 0;
+                    for (size_t i : order) {
+                        const auto& pr = primary_gpu_pairs[i];
+                        const size_t idx = (size_t) pr.first * n_expert_ + pr.second;
+                        const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
+                        if (b > left) break;
+                        if (ranked[idx] != kNoComplement) continue;
+                        ranked[idx] = at;
+                        at += b;
+                        left -= b;
+                        if (!mirrors) mirrors = std::make_unique<ResidentSlotMirrors>((size_t) n_slots, ranked.size());
+                        mirrors->keep((size_t) pair_slot[i]);
+                        ++copies;
+                    }
+                    std::fprintf(stderr, "FileExpertSource: %zu extra RAM slot copies, %llu bytes within budget\n",
+                                 copies, (unsigned long long) (at - start));
+                }
+            }
+        }
+#endif
         offsets.swap(ranked);
         bytes = at;
         lend_from_slot = -1;
@@ -5556,6 +5605,7 @@ bool FileExpertSource::pin_cache_complement(
     complement_device_ = device;
     complement_bytes_ = bytes;
     complement_offsets_ = std::move(offsets);
+    slot_mirrors_ = std::move(mirrors);
     complement_pinned_ = (pinned_ok || partial_pin > 0) && bytes > 0;
     complement_pin_limit_ = pinned_ok ? bytes : partial_pin;
     complement_registered_ = !pinned_ok && partial_pin > 0;
@@ -5713,7 +5763,10 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
 }
 
 bool FileExpertSource::soft_commit_exchanges() {
-    if (staged_.empty()) return true;
+    if (staged_.empty()) {
+        if (slot_mirrors_) slot_mirrors_->publish();
+        return true;
+    }
     if (exchange_storage_.active() || !xstage_pinned_ || xstage_ == nullptr || !complement_pinned_ || complement_device_ == nullptr)
         return false;
     if (xstage_dev_ == nullptr) {
@@ -5723,6 +5776,7 @@ bool FileExpertSource::soft_commit_exchanges() {
     }
     if (soft_in_.empty()) soft_in_.assign((size_t) blobs_, SIZE_MAX);
     for (const Exchange& x : staged_) soft_in_[x.out] = x.in;
+    if (slot_mirrors_) slot_mirrors_->publish();
     return true;
 }
 
@@ -5765,6 +5819,7 @@ int64_t FileExpertSource::commit_exchanges() {
     }
     fs_hold_staged(false);
     staged_.clear();
+    if (slot_mirrors_) slot_mirrors_->publish();
     exchanges_ += n;
     return n;
 }
@@ -6015,6 +6070,7 @@ int64_t FileExpertSource::commit_flip() {
     }
     fs_hold_staged(false);
     staged_.clear();
+    if (slot_mirrors_) slot_mirrors_->publish();
     exchanges_ += n;
     return n;
 }
@@ -6103,6 +6159,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || !complement_pinned_ || complement_host_ == nullptr || layer < 0 || expert < 0 ||
         layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (slot_mirrors_ && slot_mirrors_->deferred(index)) return false;
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host != nullptr;
     // soft_commit_exchanges: a staged `out` is judged by the place it will take (`in`'s), as after the commit
     const size_t at_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;

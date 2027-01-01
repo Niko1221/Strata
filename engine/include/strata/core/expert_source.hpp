@@ -27,6 +27,7 @@
 #include "strata/core/q4s_header.hpp"
 #endif
 #include "strata/core/exchange_storage.hpp"
+#include "strata/core/resident_ram_copy.hpp"
 #include "strata/core/hit_hook.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
@@ -862,6 +863,10 @@ public:
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
+    bool has_slot_mirrors() const { return slot_mirrors_ != nullptr; }
+    void stage_slot_mirror(int64_t slot, size_t expert) {
+        if (slot_mirrors_) slot_mirrors_->stage(slot, expert);
+    }
 
     // ---- the resident RAM mode and the adaptive tier.  A swap puts `in` (held here) into a GPU slot and evicts
     // `out` (held only by that slot).  Before the slot is overwritten the caller copies it back into an exchange
@@ -1386,6 +1391,7 @@ private:
     bool complement_ready_ = false;
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
+    std::unique_ptr<ResidentSlotMirrors> slot_mirrors_;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
     bool budget_automatic_ = false;           ///< budget_is_automatic
     std::vector<const uint8_t*> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer

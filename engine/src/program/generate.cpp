@@ -1363,6 +1363,12 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
                 return false;
             }
     }
+    if (src.has_slot_mirrors()) {
+        for (const Swap& s : kept) {
+            const size_t out = (size_t) s.layer * (size_t) n_expert + (size_t) s.out;
+            if (src.has_resident(s.layer, s.out)) src.stage_slot_mirror(host_res[out], out);
+        }
+    }
     swaps.swap(kept);
     return true;
 }
@@ -25123,6 +25129,7 @@ int main(int argc, char** argv) {
                                          (int) w.layer, (int) w.in, (int) w.out);
                             return false;
                         }
+                        if (!a_arena && !w.exchange) src.stage_slot_mirror(w.slot, out);
                         host_res[out] = strata::core::kNotResident;   // the CPU computes it from the next window on
                         srcp->prefetch(w.layer, w.out);
                         aswaps[k++] = w;
