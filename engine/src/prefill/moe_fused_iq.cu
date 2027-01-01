@@ -3033,6 +3033,7 @@ struct DevInfo {
     int occ_kq8 = 1;
 #ifdef STRATA_Q4_LITE
     int occ_kq32_gu = 0, occ_kq32_down = 0;   // opt-in sm_89 32-row tiles, zero if setup declined
+    int occ_kq32_mixed = 0;
 #endif
     bool kqd = false;   // with kq: the Q5_K / Q6_K down kernels are set up too (kKqDownGeo only: Qwen4's UD-Q4_K_XL, STRATA_PF_FUSED_KQD)
     int occ_kqd5 = 1, occ_kqd6 = 1;   // their blocks per multiprocessor (the Q5_K and the Q6_K down's own)
@@ -3452,12 +3453,20 @@ const DevInfo& dev_info() {
                 d.dm16_q6k = setup_dm16<T_Q6_K>();
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_OPT) && !defined(STRATA_FUSED_GEO_N_EMBD)
                 const char* tile = std::getenv("STRATA_PF_FUSED_TILE");
-                if (major == 8 && minor == 9 && tile && std::strcmp(tile, "32") == 0) {
+                const bool mixed = d.sms == 66 && tile && std::strcmp(tile, "32-mixed") == 0;
+                if (major == 8 && minor == 9 && tile && (std::strcmp(tile, "32") == 0 || mixed)) {
                     int og = 1 << 20, od = 1 << 20;
                     if (setup_ww<T_Q4_K, true, 1, 128>(og) && setup_ww<T_Q5_K, true, 1, 128>(og) &&
                         setup_ww<T_Q5_K, false, 1, 128>(od) && setup_ww<T_Q6_K, false, 1, 128>(od)) {
                         d.occ_kq32_gu = og;
                         d.occ_kq32_down = od;
+                        // Retain the ordinary 32-row choices if either extra kernel cannot run.
+                        if (mixed && d.kq8) {
+                            int om = 1 << 20;
+                            if (setup_ww<T_Q5_1, false, 1, 128>(om) && setup_ww<T_Q8_0, false, 1, 128>(om))
+                                d.occ_kq32_mixed = om;
+                            else (void) cudaGetLastError();
+                        }
                     } else {
                         (void) cudaGetLastError();
                     }
@@ -3909,14 +3918,16 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
         }
     }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_FUSED_GEO_N_EMBD)
-    if constexpr (GU ? (T == T_Q4_K || T == T_Q5_K) : (T == T_Q5_K || T == T_Q6_K)) {
 #ifdef STRATA_Q4_LITE
+    if constexpr (GU ? (T == T_Q4_K || T == T_Q5_K) : (T == T_Q5_K || T == T_Q6_K || T == T_Q5_1 || T == T_Q8_0)) {
         if (ww == 1) {
             native_kernel<T, GU, 1, 128><<<grid, 128, smem_bytes(T, 1, host_astages(), 128, false, GU), s>>>(
                 b, g, tb, a, src, o, dm);
             return;
         }
+    }
 #endif
+    if constexpr (GU ? (T == T_Q4_K || T == T_Q5_K) : (T == T_Q5_K || T == T_Q6_K)) {
         const auto& schedule = cuda_provider::active_schedule;
         if (ww == 2 && schedule.routed_whole_stage) {
             // place_kernel has finished using fill. No consumer reads it after placement.
@@ -4734,13 +4745,15 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #if !defined(__HIPCC__)
     if constexpr (kKqDownGeo) {
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_OPT) && !defined(STRATA_FUSED_GEO_N_EMBD)
-        // A short K-quant tile needs the staged weight path and FP32 output. The
-        // ordinary tile and KQP dispatch still own every other format and size.
+        // Only the explicit mixed setting adds 32-value down blocks to the
+        // short tile. Keep both the gate and the down on their normal paths otherwise.
+        const bool mixed = d.occ_kq32_mixed && n >= int64_t(n_expert) * 8 &&
+            ((g.gu_type == T_Q4_K && g.d_type == T_Q5_1) || (g.gu_type == T_Q5_K && g.d_type == T_Q8_0));
         if (d.occ_kq32_gu && d.occ_kq32_down && !req_dm16 && !d.ws && !d.occ_nt &&
             !cuda_provider::active_schedule.routed_queue && !cuda_provider::active_schedule.routed_whole_stage &&
             n <= int64_t(n_expert) * 28 &&
             ((g.gu_type == T_Q4_K && (g.d_type == T_Q5_K || g.d_type == T_Q6_K)) ||
-             (g.gu_type == T_Q5_K && g.d_type == T_Q6_K))) {
+             (g.gu_type == T_Q5_K && g.d_type == T_Q6_K) || mixed)) {
             // The staged loads use the 16-byte window around each block.
             bool aligned = ((g.down_off + size_t(D_ROWS_N) * g.d_row) & 15u) == 0;
             for (int e = b.e0; aligned && e < b.e1; ++e)
@@ -4750,10 +4763,13 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 const auto tb = tables(const_cast<void*>(scratch), n_expert);
                 const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
                 const unsigned gu = (unsigned) std::min(tiles * (GU_ROWS_N / weight_rows(1)), int64_t(d.sms) * d.occ_kq32_gu);
-                const unsigned down = (unsigned) std::min(tiles * (D_ROWS_N / weight_rows(1)), int64_t(d.sms) * d.occ_kq32_down);
+                const int occ = mixed ? d.occ_kq32_mixed : d.occ_kq32_down;
+                const unsigned down = (unsigned) std::min(tiles * (D_ROWS_N / weight_rows(1)), int64_t(d.sms) * occ);
                 if (g.gu_type == T_Q4_K) launch<T_Q4_K, true>(1, gu, b, g, tb, xa, src, ha, nullptr, s);
                 else launch<T_Q5_K, true>(1, gu, b, g, tb, xa, src, ha, nullptr, s);
-                if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(1, down, b, g, tb, ha, src, nullptr, dm, s);
+                if (g.d_type == T_Q5_1) launch<T_Q5_1, false>(1, down, b, g, tb, ha, src, nullptr, dm, s);
+                else if (g.d_type == T_Q8_0) launch<T_Q8_0, false>(1, down, b, g, tb, ha, src, nullptr, dm, s);
+                else if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(1, down, b, g, tb, ha, src, nullptr, dm, s);
                 else launch<T_Q6_K, false>(1, down, b, g, tb, ha, src, nullptr, dm, s);
                 ck(cudaGetLastError(), "experts_native 32-row K-quant");
                 strata::dispatch::Stats::get().note("routed_kq32");
