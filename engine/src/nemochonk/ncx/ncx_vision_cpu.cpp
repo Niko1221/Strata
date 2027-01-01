@@ -262,7 +262,9 @@ NCXV_AVX2 static void deq_avx2(const int8_t* q, const float* s, int k0, int kc, 
     }
 }
 
-// AVX-512: 12 rows x 1 or 2 panels (16 or 32 columns), named zmm accumulators
+// AVX-512: 12 rows x 1 or 2 panels (16 or 32 columns), named zmm accumulators.
+// Internal linkage (anonymous namespace) so check_isa_guard recognizes the AVX-512 helper cleanly.
+namespace {
 #define NCXV_R12(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9) M(10) M(11)
 template <int NPAN>
 NCXV_AVX512 static void ukr512(const float* X, size_t ldx, const float* w0p, const float* w1p, int kc, float* C, size_t ldc, bool acc) {
@@ -314,6 +316,7 @@ static void ukr12(int mr, int np, const float* X, size_t ldx, const float* w0, c
     for (int i = 0; i < mr; ++i)
         for (int j = 0; j < nc; ++j) C[i * ldc + j] = ct[i * 32 + j];
 }
+}  // namespace
 #endif
 
 static void ukr(int mr,const float* X, size_t ldx, const float* wb, int kc, float* C, size_t ldc, bool acc) {

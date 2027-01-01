@@ -4,23 +4,26 @@ title: "[Benchmark] "
 labels: ["benchmark"]
 body:
   - type: markdown
-    value: |
-      The title must start with **[Benchmark]**. Keep it, and add the GPU and model after it.
+    attributes:
+      value: |
+        The title must start with **[Benchmark]**. Keep it, and add the GPU and model after it.
 
-      To share a full report, follow the [community benchmark guide](https://github.com/Niko1221/Strata/blob/main/docs/COMMUNITY_BENCHMARKS.md) and open a results-only pull request. The standard protocol is a [draft](https://github.com/Niko1221/Strata/blob/main/docs/BENCHMARK_PROTOCOL.md); existing tools do not implement it yet.
+        To share a full report, follow the [community benchmark guide](https://github.com/Niko1221/Strata/blob/main/docs/COMMUNITY_BENCHMARKS.md) and open a results-only pull request. The standard protocol is a [draft](https://github.com/Niko1221/Strata/blob/main/docs/BENCHMARK_PROTOCOL.md); existing tools do not implement it yet.
 
-      Report only real measurements you produced yourself, including both decode and prefill numbers, poor results, and failed requests. Unverified estimates or AI-generated benchmark claims will be closed.
+        Report only real measurements you produced yourself, including both decode and prefill numbers, poor results, and failed requests. Unverified estimates or AI-generated benchmark claims will be closed. Remove API keys, tokens, and private paths before attaching logs or configs.
   - type: dropdown
     id: model-family
     attributes:
       label: Model / Engine Family
       description: Select the model family or component you measured.
       options:
-        - NemoChonk-Nano-95B-A7B
+        - Meta Muse-Glimmer 1.5 30B
+        - Inkling 2 Mini
         - Qwen4-35B-A3B
+        - NemoChonk-Nano-95B-A7B
         - Qwen3.8-Flash-Next
         - Tencent Hy4-Flash
-        - Inkling 2 Mini
+        - DeepSeek-V4.1-Flash
         - Ling-3.2-Air
         - Qwen3.6 / Ornith-1.5
         - Desktop App / TUI

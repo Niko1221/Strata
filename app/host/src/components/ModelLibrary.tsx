@@ -3,7 +3,7 @@ import '../styles/model-library-states.css';
 import { localeTag, tr } from '../lib/i18n';
 import { sizeGb } from '../lib/format';
 import { libraryEntries, libraryAction, modelActionText, libraryUnavailable, inUse, type LibraryEntry, type InstalledModel } from '../lib/model-library';
-import { refreshNative, type ModelExtra, type NativeState } from '../lib/native';
+import { isTp2Active, refreshNative, type ModelExtra, type NativeState } from '../lib/native';
 import { catalogVersionLabel, displayModelTitle, type CatalogModel, type CatalogVersion } from '../lib/native-catalog';
 import { quantEligibility } from '../lib/quant-recommendations';
 import { gpuUnavailable, isModelPick } from '../lib/model-pick';
@@ -185,17 +185,20 @@ export function ModelLibrary({ native, families, pending, multiple, remoteChat, 
             !instance && action === 'unsupported' && !gpuUnavailable(native) && tr(libraryUnavailable(entry, native) ?? ''),
             !instance && saved?.update && tr('Update available'),
         ].filter(Boolean).join(' · ');
+        const diskPath = saved?.folderPath || saved?.ownGgufDir || saved?.runDataFolder || saved?.dataFolder || version?.local_files_path || '';
         return <li key={instance?.id ?? id} className="library-row" data-model={id} tabIndex={-1} data-working={!!(progress || changingDefault) || undefined}>
             <ModelLogo family={family?.family} title={title} size={38}/>
             <div className="library-row__info">
                 <div className="library-row__title">
                     <strong>{title}</strong>
                     {name !== title && <span className="library-quant">{name}</span>}
+                    {isTp2Active(instance) && <span className="version-tag version-tag--tp" title={tr('Tensor parallelism (TP=2)')}>TP=2</span>}
                     {pick && <span className="library-pick" title={native.catalog?.recommendation?.why}>
                         <Icon name="check" size={13}/>{tr('Recommended for this computer')}
                     </span>}
                 </div>
                 {detail && <span className="library-detail">{detail}</span>}
+                {diskPath && <span className="library-detail library-detail--path" title={diskPath}><bdi>{diskPath}</bdi></span>}
                 {instance?.status === 'ready' && !instanceReady(instance) && <span className="library-detail" role="status">{tr('Waiting for the local model to reconnect.')}</span>}
                 {instance?.held && <span className="library-detail" role="status">{plainFailureText(instance.error).message}</span>}
                 {instance && inUse(instance) && <span className="library-detail">{workNotice(instance)}</span>}
@@ -322,6 +325,7 @@ export function ManagedVersions({ native, families, currentId, busy, onUse, onDe
                         {loaded && <span className="version-tag version-tag--have">{tr('Loaded')}</span>}
                     </span>
                     {pillText && <span className="native-manage-pill">{pillText}</span>}
+                    {(m.folderPath || m.ownGgufDir || m.runDataFolder || m.dataFolder) && <span className="library-detail library-detail--path" title={m.folderPath || m.ownGgufDir || m.runDataFolder || m.dataFolder}><bdi>{m.folderPath || m.ownGgufDir || m.runDataFolder || m.dataFolder}</bdi></span>}
                 </span>
             </span>
             <span className="native-manage-actions">

@@ -46,6 +46,20 @@ from pathlib import Path
 
 from strata_control.childenv import quiet_crash_env
 
+
+def preload_png_deps() -> None:
+    """#8967: Windows: load numpy and Pillow before serve/owner_guard.py starts a blocking read on the stdin owner pipe.
+    A DLL whose CRT start-up inspects the standard handles (numpy's) otherwise waits in the loader under the GIL on the
+    first image job until the owner closes the pipe to stop the server."""
+    try:
+        import numpy as _numpy_preload  # noqa: F401
+    except ImportError:
+        pass
+    try:
+        from PIL import Image as _pil_preload  # noqa: F401
+    except ImportError:
+        pass
+
 # Qwen-Image-2.1-Turbo's own schedule (model_index.json "sample_sigmas") plus the terminal 0, as Unsloth's card passes
 # it to sd-cli; it is an 8-step schedule, so another step count leaves the schedule to sd.cpp
 TURBO_SIGMAS = "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0"

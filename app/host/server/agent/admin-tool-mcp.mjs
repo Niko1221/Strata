@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { win32BridgeRequest } from '../win32-bridge.mjs';
+import { formatProgressNotification, handleMcpHandshake } from './mcp-protocol.mjs';
 
 export const TOOL = 'run_as_administrator';
 export const TIMEOUT_MS = 120_000;
@@ -111,13 +112,15 @@ async function handle(line) {
   const { id, method, params } = msg;
   if (id === undefined) return;
   try {
-    if (method === 'initialize') {
-      return send({ id, result: { protocolVersion: params?.protocolVersion ?? '2024-11-05', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'strata-admin', version: '1.0.0' } } });
-    }
+    const handshake = handleMcpHandshake(msg, { serverInfo: { name: 'strata-admin', version: '2.0.0' }, capabilities: { tools: { listChanged: false } } });
+    if (handshake) return send({ id, result: handshake.result });
     if (method === 'ping') return send({ id, result: {} });
     if (method === 'tools/list') return send({ id, result: { tools: [{ name: TOOL, description: DESCRIPTION, inputSchema: SCHEMA, annotations: { destructiveHint: true } }] } });
     if (method === 'tools/call') {
       if (params?.name !== TOOL) return send({ id, result: { isError: true, content: [{ type: 'text', text: 'That tool is not known.' }] } });
+      const pt = params?._meta?.progressToken;
+      const startNote = formatProgressNotification(pt, 0, 1, 'Waiting for Windows administrator approval');
+      if (startNote) process.stdout.write(JSON.stringify(startNote) + '\n');
       const r = await runAsAdministrator(params?.arguments ?? {});
       return send({ id, result: { isError: !r.ok, content: [{ type: 'text', text: r.text }] } });
     }

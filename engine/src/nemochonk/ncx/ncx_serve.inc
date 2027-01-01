@@ -181,43 +181,44 @@ static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size
     return i;
 }
 
-// Uninitialized host buffer for parked DSA KV snapshots (#12645): avoids single-threaded zero-fill
-// page faults in std::vector<uint8_t>::resize() (up to ~130-200 ms on 16K prompts) and requests
-// 2 MiB Transparent Huge Pages on Linux for large snapshots.
+static NcxParkArena g_park_arena;  // reserved by run_serve_ncx with --conversation-cache-reserve
+
+// Uninitialized host buffer for parked DSA KV snapshots (#12645): a block of the arena above when it is on, else plain
+// malloc. Not madvise(MADV_HUGEPAGE)d (#12805): with Linux's default defrag=madvise every fault then compacts memory first,
+// and parking 60K-170K tokens stalled up to 83 s once the page cache had filled RAM.
 struct NcxRawBuf {
     uint8_t* ptr = nullptr;
     size_t len = 0;
+    bool in_arena = false;
     NcxRawBuf() = default;
     ~NcxRawBuf() { clear(); }
     NcxRawBuf(const NcxRawBuf&) = delete;
     NcxRawBuf& operator=(const NcxRawBuf&) = delete;
-    NcxRawBuf(NcxRawBuf&& o) noexcept : ptr(o.ptr), len(o.len) { o.ptr = nullptr; o.len = 0; }
+    NcxRawBuf(NcxRawBuf&& o) noexcept : ptr(o.ptr), len(o.len), in_arena(o.in_arena) {
+        o.ptr = nullptr; o.len = 0; o.in_arena = false;
+    }
     NcxRawBuf& operator=(NcxRawBuf&& o) noexcept {
-        if (this != &o) { clear(); ptr = o.ptr; len = o.len; o.ptr = nullptr; o.len = 0; }
+        if (this != &o) {
+            clear();
+            ptr = o.ptr; len = o.len; in_arena = o.in_arena;
+            o.ptr = nullptr; o.len = 0; o.in_arena = false;
+        }
         return *this;
     }
     void clear() noexcept {
-        if (ptr) { std::free(ptr); ptr = nullptr; }
+        if (ptr && in_arena) g_park_arena.give(ptr);
+        else if (ptr) std::free(ptr);
+        ptr = nullptr;
         len = 0;
+        in_arena = false;
     }
     void resize(size_t n) {
         if (n == len) return;
         clear();
         if (n == 0) return;
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-        if (n >= (4u << 20)) {
-            void* p = nullptr;
-            const size_t n_al = (n + 4095u) & ~size_t{4095u};
-            if (posix_memalign(&p, 2u << 20, n_al) == 0 && p != nullptr) {
-                ptr = static_cast<uint8_t*>(p);
-                (void)madvise(ptr, n_al, MADV_HUGEPAGE);
-                len = n;
-                return;
-            }
-        }
-#endif
-        ptr = static_cast<uint8_t*>(std::malloc(n));
-        if (!ptr) throw std::bad_alloc();
+        in_arena = g_park_arena.on();
+        ptr = in_arena ? g_park_arena.take(n) : static_cast<uint8_t*>(std::malloc(n));
+        if (!ptr) { in_arena = false; throw std::bad_alloc(); }
         len = n;
     }
     uint8_t* data() noexcept { return ptr; }
@@ -816,11 +817,12 @@ static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float 
 }
 
 // P20: Single-sync multi-row batched GPU logit filter for sampled speculative verify windows (R <= 8).
-// Copies cnt[0..R-1] + first FAST_CAND=256 candidates per row (~16 KiB total) before ONE cudaStreamSynchronize.
-// Any rare row with >256 surviving candidates falls back cleanly to exact ncx_sample_gpu_ptr (100% lossless bit-exact).
+// Copies cnt[0..R-1] + first FAST_CAND=256 candidates per row (~16 KiB total; WIDE_CAND with top_p) before ONE cudaStreamSynchronize.
+// Any rare row with more surviving candidates falls back cleanly to exact ncx_sample_gpu_ptr (100% lossless bit-exact).
 struct NcxBatchSampler {
     static constexpr int MAX_ROWS = 8;
     static constexpr int FAST_CAND = 256;
+    static constexpr int WIDE_CAND = 2048;  // with top_p
     float* d_max = nullptr;
     int32_t* d_cnt = nullptr;
     int32_t* h_cnt = nullptr;
@@ -830,6 +832,7 @@ struct NcxBatchSampler {
     float* d_cuts = nullptr;
     bool init_done = false, init_ok = false;
     int prepared_rows = 0;
+    int cap = FAST_CAND;  // candidates per prepared row
 
     bool ensure() {
         if (init_done) return init_ok;
@@ -837,13 +840,20 @@ struct NcxBatchSampler {
         if (cudaMalloc((void**)&d_max, MAX_ROWS * sizeof(float)) == cudaSuccess &&
             cudaMalloc((void**)&d_cnt, MAX_ROWS * sizeof(int32_t)) == cudaSuccess &&
             cudaMallocHost((void**)&h_cnt, MAX_ROWS * sizeof(int32_t)) == cudaSuccess &&
-            cudaMalloc((void**)&d_cands, (size_t)MAX_ROWS * FAST_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
-            cudaMallocHost((void**)&h_cands, (size_t)MAX_ROWS * FAST_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cands, (size_t)MAX_ROWS * WIDE_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMallocHost((void**)&h_cands, (size_t)MAX_ROWS * WIDE_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
             cudaMalloc((void**)&d_hists, (size_t)MAX_ROWS * 256u * sizeof(uint32_t)) == cudaSuccess &&
             cudaMalloc((void**)&d_cuts, MAX_ROWS * sizeof(float)) == cudaSuccess) {
             init_ok = true;
         } else {
             (void)cudaGetLastError();
+            if (d_max) { (void)cudaFree(d_max); d_max = nullptr; }
+            if (d_cnt) { (void)cudaFree(d_cnt); d_cnt = nullptr; }
+            if (h_cnt) { (void)cudaFreeHost(h_cnt); h_cnt = nullptr; }
+            if (d_cands) { (void)cudaFree(d_cands); d_cands = nullptr; }
+            if (h_cands) { (void)cudaFreeHost(h_cands); h_cands = nullptr; }
+            if (d_hists) { (void)cudaFree(d_hists); d_hists = nullptr; }
+            if (d_cuts) { (void)cudaFree(d_cuts); d_cuts = nullptr; }
         }
         return init_ok;
     }
@@ -852,15 +862,18 @@ struct NcxBatchSampler {
         static const bool batch_on = (!std::getenv("NCX_GPU_SAMPLE") || std::atoi(std::getenv("NCX_GPU_SAMPLE")) != 0) &&
                                      (!std::getenv("NCX_BATCH_SAMPLE") || std::atoi(std::getenv("NCX_BATCH_SAMPLE")) != 0);
         prepared_rows = 0;
-        if (!batch_on || n_rows <= 1 || n_rows > MAX_ROWS || !ensure()) return;
+        // top_p keeps 16 nats of candidates, often tens of thousands, and ncx_sample_cands reads the best 512: cut near the best 1024 (some may be placeholders)
+        const bool wide = top_k <= 0 && !(top_p >= 1.0f && min_p > 0.f);
+        if (!batch_on || n_rows < (wide ? 1 : 2) || n_rows > MAX_ROWS || !ensure()) return;
+        cap = wide ? WIDE_CAND : FAST_CAND;
         const float minp_off = (min_p > 0.f) ? (temp * std::log(min_p) - 1e-4f) : -1e30f;
         const float offset = (top_p >= 1.0f && min_p > 0.f)
             ? minp_off
             : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
-        ncx::launch_filter_logits_batch(e.d_logits, n_rows, VOCAB, offset, d_max, d_cnt, d_cands, FAST_CAND, e.st,
-                                        top_k, d_hists, d_cuts);
+        ncx::launch_filter_logits_batch(e.d_logits, n_rows, VOCAB, offset, d_max, d_cnt, d_cands, cap, e.st,
+                                        wide ? 1024 : top_k, d_hists, d_cuts);
         CK(cudaMemcpyAsync(h_cnt, d_cnt, (size_t)n_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)n_rows * FAST_CAND * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)n_rows * cap * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
         prepared_rows = n_rows;
     }
@@ -869,8 +882,8 @@ struct NcxBatchSampler {
         if (r >= 0 && r < prepared_rows) {
             const int cnt = (int)h_cnt[r];
             h_cnt[r] = -1;  // consume once; never allow stale reuse across cycles
-            if (cnt > 0 && cnt <= FAST_CAND) {
-                int picked = ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
+            if (cnt > 0 && cnt <= cap) {
+                int picked = ncx_sample_cands(h_cands + (size_t)r * cap, cnt, temp, top_p, min_p, top_k, rng);
                 if (picked >= 0) return picked;
                 // All surviving candidates were placeholders: fall back to the
                 // single-row path, which re-filters the full row.
@@ -892,7 +905,8 @@ static std::string ncx_pct_decode(const std::string& s) {
 #include "ncx_batch.inc"
 
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
-                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
+                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024,
+                         bool conv_reserve = false) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
     struct Q {
         std::mutex mu;
@@ -936,11 +950,36 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     const bool slot_cache = prefix_cache;
     if (batching) prefix_cache = false;  // per-slot prefixes replace the single-stream checkpoints
     const bool conv_on = slot_cache && conv_cache_mib > 0;
+    struct ParkArenaGuard {
+        ~ParkArenaGuard() {
+            if (g_park_arena.base) {
+                (void)cudaFreeHost(g_park_arena.base);
+                g_park_arena.base = nullptr;
+                g_park_arena.size = 0;
+                g_park_arena.used.clear();
+            }
+        }
+    } park_arena_guard;
     if (conv_on) {
         conv_cache_slots = std::max(1, conv_cache_slots);
         conv_min_tokens = std::max(16, conv_min_tokens);
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
+        if (conv_reserve) {
+            // 3/4 of the cache is reserved for the K/V, the rest is left to the checkpoints (~28 MiB each, still on the
+            // heap): that is their share at 16K-60K tokens.
+            const size_t want = (size_t)conv_cache_mib * 1048576ull / 4 * 3;
+            const double ta = now_s();
+            void* mem = nullptr;
+            if (cudaHostAlloc(&mem, want, cudaHostAllocDefault) == cudaSuccess && mem) {
+                g_park_arena.base = static_cast<uint8_t*>(mem);
+                g_park_arena.size = want;
+                std::fprintf(stderr, "[ncx] conv-cache: %zu MiB of pinned RAM reserved in %.1f s\n", want >> 20, now_s() - ta);
+            } else {
+                (void)cudaGetLastError();
+                std::fprintf(stderr, "[ncx] conv-cache: could not reserve %zu MiB of pinned RAM, allocating on demand\n", want >> 20);
+            }
+        }
     }
 #if defined(STRATA_USE_HIP)
     const char* backend = "hip";
@@ -1035,8 +1074,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
         }
         const size_t need = ncx_park_need_bytes(e, len_i, toks, cur_imgs, slot_cks);
-        if (need > conv_cache_bytes) return;
-        while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
+        size_t n_dsa = 0;
+        for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
+        const size_t kv_need = n_dsa * ncx_dsa_kv_layer_bytes(e, len_i);
+        if (need > conv_cache_bytes || (g_park_arena.on() && kv_need > g_park_arena.size)) return;
+        while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes || !g_park_arena.fits(kv_need)) {
             size_t victim = parked.size();
             for (size_t i = 0; i < parked.size(); ++i) {
                 const uint64_t pid = parked[i]->id;
@@ -1048,9 +1090,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             parked.erase(parked.begin() + (long)victim);
             ++park_evictions;
         }
+        if (!g_park_arena.fits(kv_need)) return;
         const double tp0 = now_s();
         std::shared_ptr<NcxParkedConv> p = std::make_shared<NcxParkedConv>();
-        if (!ncx_park_save(e, *p, toks, cur_imgs, slot_cks, consume_cks, len_i, slot, &park_staging)) return;
+        if (!ncx_park_save(e, *p, toks, cur_imgs, slot_cks, consume_cks, len_i, slot, g_park_arena.on() ? nullptr : &park_staging)) return;
         p->id = ++next_park_id;
         p->prompt_len = (prompt_len_hint > 0 && (size_t)prompt_len_hint <= len) ? prompt_len_hint : len_i;
         p->used = ++park_clock;
@@ -1140,7 +1183,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             const double tr0 = now_s();
             size_t h2d_bytes = 0;
             bool mtp_restored = false;
-            if (!ncx_park_restore(e, *target, *ck, h2d_bytes, mtp_restored, slot, false, &park_staging))
+            if (!ncx_park_restore(e, *target, *ck, h2d_bytes, mtp_restored, slot, false, g_park_arena.on() ? nullptr : &park_staging))
                 return -1;
             std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (slot %d, %.1f MiB H2D) in %.1f ms\n",
                          reused, slot, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
@@ -1443,7 +1486,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             bool mtp_restored = false;
             const double tr0 = now_s();
             size_t h2d_bytes = 0;
-            if (!ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes, mtp_restored, 0, true, &park_staging)) {
+            if (!ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes, mtp_restored, 0, true, g_park_arena.on() ? nullptr : &park_staging)) {
                 e.reset();
                 e.mtp.reset_ring(0);
                 live.clear();
@@ -1767,6 +1810,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const char* finish = "length";
         auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
         const double tg0 = now_s();
+        if (e.prof) {
+            e.pflush();
+            const int pfn = std::max(1, (int)(o - reused));
+            std::fprintf(stderr, "[prof] serve prefill %d tokens (per token):\n", (int)(o - reused));
+            e.pprint(pfn);
+            e.pacc.clear();
+        }
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
         unsigned long long wide_cycles = 0;

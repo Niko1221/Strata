@@ -11,6 +11,20 @@
 int main() {
     using namespace strata::program::telemetry;
 
+#ifdef STRATA_Q4_LITE
+    // Unequal sizes, slot zero and a GPU expert mirrored in RAM for the prompt loan.
+    {
+        const std::vector<int32_t> slots = {0, -1, 1, -1, -1, 2};
+        const auto bytes = [](int64_t layer, int64_t expert) { return uint64_t(10 * layer + expert + 1); };
+        const auto partial = [](int64_t layer, int64_t expert) { return layer == 0 && expert >= 1; };
+        CHECK(file_only_expert_bytes(slots, 3, partial, bytes) == 11 + 12);
+        const auto covered = [](int64_t layer, int64_t expert) { return layer == 1 || expert == 1; };
+        CHECK(file_only_expert_bytes(slots, 3, covered, bytes) == 0);
+        const auto no_ram = [](int64_t, int64_t) { return false; };
+        CHECK(file_only_expert_bytes(slots, 3, no_ram, bytes) == 2 + 11 + 12);
+    }
+#endif
+
     // 1. Clean healthy start summary -> zero warnings, all expected keys present.
     {
         StartSummary s;

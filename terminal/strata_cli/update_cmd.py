@@ -29,6 +29,7 @@ import os
 import subprocess
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 
 #: Where the feed is read when nothing else is set: the files of the latest GitHub release of Niko1221/Strata (the same folder the
@@ -130,7 +131,15 @@ _ENGINE_FAMILIES = _EngineFamilies(("qwen",))
 
 def _emit_factory(a, lines: list):
     machine = a.output in ("json", "jsonl")
-    state = {"pct": -10}
+    state = {"pct": -10, "phase": None}
+    phase_verbs = {
+        "download": "downloading",
+        "extract": "extracting",
+        "verify": "verifying",
+        "install": "installing",
+        "switch": "installing",
+        "test": "testing",
+    }
 
     def emit(event: dict) -> None:
         if a.output == "jsonl":
@@ -139,13 +148,25 @@ def _emit_factory(a, lines: list):
         if machine:
             return
         if event.get("event") == "progress":
+            phase = str(event.get("phase") or "download")
+            verb = phase_verbs.get(phase, phase)
             pct = event.get("percent", 0)
-            if sys.stdout.isatty():
-                print(f"\r  downloading {event.get('label', '')}: {pct}%  ({event['done'] // 1_000_000} of {event['total'] // 1_000_000} MB)   ",
-                      end="" if pct < 100 else "\n", flush=True)
-            elif pct >= state["pct"] + 10 or pct == 100:
-                state["pct"] = pct
-                print(f"  downloading {event.get('label', '')}: {pct}%", flush=True)
+            if phase != state["phase"]:
+                state["phase"], state["pct"] = phase, -10
+            label = event.get("message") or f"{verb} {event.get('label', '')}".strip()
+            if phase == "download" and event.get("total"):
+                if sys.stdout.isatty():
+                    print(f"\r  downloading {event.get('label', '')}: {pct}%  ({event['done'] // 1_000_000} of {event['total'] // 1_000_000} MB)   ",
+                          end="" if pct < 100 else "\n", flush=True)
+                elif pct >= state["pct"] + 10 or pct == 100:
+                    state["pct"] = pct
+                    print(f"  downloading {event.get('label', '')}: {pct}%", flush=True)
+            else:
+                if sys.stdout.isatty():
+                    print(f"\r  {label}: {pct}%   ", end="" if pct < 100 else "\n", flush=True)
+                elif pct >= state["pct"] + 25 or pct == 100:
+                    state["pct"] = pct
+                    print(f"  {label}: {pct}%", flush=True)
         elif event.get("event") == "phase" and event.get("phase") != "download":
             print(f"  {event['message']}", flush=True)
         elif event.get("event") == "waiting":
@@ -179,11 +200,34 @@ def _feed_source(a, root: Path) -> str:
     return feed_plan(a, root)[0]
 
 
+def _is_pinned_project_release_feed(source: str) -> bool:
+    """True when `source` points to a tag-specific upstream GitHub release feed URL
+    (e.g. `https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-feed.json`).
+    Reusing such a remembered URL in automatic mode locks future checks to that old release (#12388)."""
+    try:
+        parsed = urllib.parse.urlparse(source)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "github.com":
+        return False
+    parts = [p for p in parsed.path.split("/") if p]
+    return (
+        len(parts) >= 6
+        and parts[0].lower() == "niko1221"
+        and parts[1].lower() == "strata"
+        and parts[2].lower() == "releases"
+        and parts[3].lower() == "download"
+    )
+
+
 def _may_be_remembered(source) -> bool:
-    """Only an https address is carried over to later runs. A loopback address or a folder is what a test of an update feed uses; once
-    one such run had been made on a PC, every later check (the app's Settings included) tried that dead address and said "No internet
-    connection". Those runs name their feed again each time (--feed or STRATA_UPDATE_FEED)."""
-    return isinstance(source, str) and source.lower().startswith("https://")
+    """Only an https address that is NOT a version-specific official GitHub release feed (#12388) is carried over to
+    later runs. A loopback address or a folder is what a test of an update feed uses, and a version-pinned
+    `.../releases/download/v.../strata-feed*.json` would trap automatic checks on an older release forever."""
+    if not isinstance(source, str) or not source.lower().startswith("https://"):
+        return False
+    from tools import download_source as ds
+    return not (_is_pinned_project_release_feed(source) or ds.is_pinned_official_release_feed(source))
 
 
 def _source_version() -> str | None:
@@ -369,7 +413,7 @@ def _handoff_argv(a, raw_argv: list[str] | None = None) -> list[str]:
                 args.append(FLAG_AFTER_CONTROL_UPDATE)
             return args
     args = ["components", "update"] if getattr(a, "components_command", None) == "update" else ["update"]
-    for flag, attr in (("--feed", "feed"), ("--components-dir", "components_dir"), ("--backend", "backend"),
+    for flag, attr in (("--feed", "feed"), ("--mirror", "mirror"), ("--components-dir", "components_dir"), ("--backend", "backend"),
                        ("--model-config", "model_config"), ("--app-version", "app_version"), ("--channel", "channel")):
         val = getattr(a, attr, None)
         if val:

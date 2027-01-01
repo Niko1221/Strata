@@ -139,3 +139,56 @@ export function measureFrame(host: HTMLElement = document.body): Frame {
 export function measureScale(host: HTMLElement = document.body): number {
     return measureFrame(host).scale;
 }
+
+/**
+ * Convert a pointer coordinate (`event.clientX` / `event.clientY`, always in visual viewport pixels)
+ * into the coordinate space returned by `getBoundingClientRect()` (#12442).
+ *
+ * Under CSS `zoom` on `<html>`:
+ * - Standard engines (Chromium >= 128, WebKitGTK >= 2.52.6): `getBoundingClientRect()` scales with
+ *   `zoom` (`rectScale === cssZoom`), so `clientCoord` is already in rect space (`factor = 1`).
+ * - Legacy zoom engines (WebKitGTK 2.50.4 in AppImage, Chromium < 128): `getBoundingClientRect()`
+ *   stays in unscaled CSS pixels (`rectScale === 1`) while `clientX`/`clientY` stay in visual pixels,
+ *   so `rectCoord = clientCoord * (rectScale / cssZoom)`.
+ */
+export function pointerInRectSpace(clientCoord: number, cssZoom: number, rectScale: number): number {
+    const z = sane(cssZoom);
+    const s = sane(rectScale);
+    const factor = Math.abs(s - z) < 0.005 ? 1 : s / z;
+    return clientCoord * factor;
+}
+
+function parseZoom(raw: string | null | undefined): number {
+    const text = String(raw ?? '').trim();
+    if (!text || text === 'normal') return 1;
+    const value = text.endsWith('%') ? Number.parseFloat(text) / 100 : Number.parseFloat(text);
+    return sane(value);
+}
+
+let cachedZoomKey: string | null = null;
+let cachedPointerFactor = 1;
+
+export function resetPointerScaleCache(): void {
+    cachedZoomKey = null;
+    cachedPointerFactor = 1;
+}
+
+/** Convert `event.clientX` (visual viewport px) into `getBoundingClientRect()` horizontal px (#12442). */
+export function clientXInRectSpace(clientX: number, host: HTMLElement = document.body): number {
+    if (typeof document === 'undefined') return clientX;
+    const root = document.documentElement;
+    const inlineZoom = root?.style?.getPropertyValue('zoom') ?? '';
+    const zoomKey = inlineZoom || (typeof getComputedStyle === 'function' ? String(getComputedStyle(root).getPropertyValue('zoom') || '') : '');
+    if (zoomKey !== cachedZoomKey) {
+        const cssZoom = parseZoom(zoomKey);
+        if (Math.abs(cssZoom - 1) < 0.005) {
+            cachedPointerFactor = 1;
+        }
+        else {
+            const rectScale = measureScale(host);
+            cachedPointerFactor = Math.abs(rectScale - cssZoom) < 0.005 ? 1 : rectScale / cssZoom;
+        }
+        cachedZoomKey = zoomKey;
+    }
+    return clientX * cachedPointerFactor;
+}
