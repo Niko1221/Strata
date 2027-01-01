@@ -20,6 +20,9 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2027-01-01: NVIDIA RTX 3080 20 GB over OCuLink (PCIe Gen4 x4), Ryzen 7 8845HS, 64 GB RAM, Fedora 44](bench-results/2027-01-01-standard-rtx-3080-20gb-oculink-qwen4-35b-afde5787/README.md):
+  `strata bench run` standard-v1, `0.2.48` (engine `0.1.100`), `Qwen4-35B-A3B` GSQ-RCO IQ3_XXS at 131,072-token context, `--kv int8 --spec 4`, gpu-unlock kernel
+  module loaded: short / 4K / 16K decode 301.4 / 257.2 / 261.3 tok/s, 4K / 16K prompt 4,443.5 / 5,294.5 tok/s (TTFT 0.93 / 3.12 s), sanity 9 of 12.
 - [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
   Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
   `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s

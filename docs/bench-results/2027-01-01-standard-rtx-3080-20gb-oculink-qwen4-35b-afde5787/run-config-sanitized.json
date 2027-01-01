@@ -1,0 +1,50 @@
+{
+ "exe": "<engine>/strata",
+ "args": [
+  "--native",
+  "<bench>/ista/prep/trunk40.gguf",
+  "--ple-gguf",
+  "<bench>/ngram/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+  "--pack",
+  "<bench>/ista/prep/pack",
+  "--expert-cache",
+  "auto",
+  "--prefill",
+  "16384",
+  "--max-context",
+  "131072",
+  "--kv",
+  "int8",
+  "--vram-reserve-mib",
+  "400",
+  "--conversation-cache-mib",
+  "2048",
+  "--expert-profile",
+  "<bench>/ista/prep/prof.bin",
+  "--kv-resident",
+  "32768",
+  "--spec",
+  "4",
+  "--mtp",
+  "<bench>/ista/prep/mtp-rt-fr",
+  "--mtp-hnorm",
+  "stream",
+  "--mtp-q4",
+  "all"
+ ],
+ "cwd": "<engine>",
+ "tokenizer": "<bench>/ista/prep/pack/tokenizer",
+ "model_name": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+ "arch": "qwen4exp_q4_lite",
+ "backend": "cuda",
+ "gpu": 0,
+ "host": "127.0.0.1",
+ "port": 18099,
+ "open_browser": false,
+ "lib_dirs": [
+  "<engine>"
+ ],
+ "env": {
+  "STRATA_RTX30_Q4_EXACT": "1"
+ }
+}
