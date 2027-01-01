@@ -1643,6 +1643,158 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_hip(
 // 4. Deduplicated T = 2..8 Verify Routed Experts (1..4 pairs share weight loads & decode)
 //    100% BIT-IDENTICAL to single-pair k_expert_iq_w1_hip / k_expert_iq_w2_hip!
 // ============================================================================
+// Fast 256-row/block pre-quantized deduplicated W1 (cnt==1 fast path + unrolled cnt=2..4, all 8 warps active in epilogue, 100% bit-exact!)
+template <int CODE>
+__global__ void __launch_bounds__(256) k_expert_iq_w1_dedup_preq_hip(
+    const ExpDesc* __restrict__ tab, const int* __restrict__ it_exp, const int* __restrict__ it_cnt,
+    const int* __restrict__ it_p, const int* __restrict__ n_it,
+    const int8_t* __restrict__ zq, const float* __restrict__ zsc, int K10, float clamp_scale, float* __restrict__ hbuf) {
+    constexpr int COLS = 768;
+    constexpr int SBB = sb_bytes_const(CODE);
+    const int it = static_cast<int>(blockIdx.y);
+    if (it >= *n_it) return;
+    const ExpDesc d = tab[it_exp[it]];
+    if (d.base == nullptr) return;
+    const int cnt = it_cnt[it];
+
+    alignas(16) __shared__ int8_t s_xq[4][COLS];
+    __shared__ float s_xsc[4][24];
+    alignas(16) __shared__ float hs[4][8][32];
+    __shared__ IqLdsLut<CODE> s_lut;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int chunk = static_cast<int>(blockIdx.x);
+
+    auto run_epilogue = [&](int p, int q_idx) {
+        const float v = act_relu2(hs[q_idx][warp][lane], clamp_scale);
+        float m = fabsf(v);
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+        m = fmaxf(m, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(m), 0x161, 0xf, 0xf, false)));
+        m = fmaxf(m, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(m), 0x162, 0xf, 0xf, false)));
+        m = fmaxf(m, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(m), 0x164, 0xf, 0xf, false)));
+        m = fmaxf(m, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(m), 0x168, 0xf, 0xf, false)));
+        m = fmaxf(m, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(m), 0x76543210, 0xfedcba98, false, false)));
+#else
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+#endif
+        const float sc = (m > 0.0f) ? (m * (1.0f / 127.0f)) : 0.0f;
+        const float inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
+        int q = __float2int_rn(v * inv);
+        q = max(-127, min(127, q));
+        hbuf_aq_ptr(hbuf, p)[chunk * 256 + warp * 32 + lane] = static_cast<int8_t>(q);
+        if (lane == 0) hbuf_as_ptr(hbuf, p)[chunk * 8 + warp] = sc;
+    };
+
+    s_lut.load(tid);
+
+    if (cnt == 1) {
+        const int p0 = it_p[it * 4];
+        const int tok = p0 / K10;
+        if (tid < 48) {
+            *reinterpret_cast<uint4*>(&s_xq[0][tid * 16]) =
+                *reinterpret_cast<const uint4*>(zq + static_cast<size_t>(tok) * COLS + tid * 16);
+        }
+        if (tid < 24) s_xsc[0][tid] = zsc[static_cast<size_t>(tok) * 24u + tid];
+        __syncthreads();
+
+        int2 xq[3];
+        float xs[3];
+        #pragma unroll
+        for (int sbi = 0; sbi < 3; ++sbi) {
+            xq[sbi] = *reinterpret_cast<const int2*>(&s_xq[0][sbi * 256 + lane * 8]);
+            xs[sbi] = s_xsc[0][sbi * 8 + (lane >> 2)];
+        }
+        #pragma unroll 1
+        for (int g = 0; g < 16; ++g) {
+            const int r0 = chunk * 256 + warp * 32 + g * 2;
+            const uint8_t* row0 = d.base + static_cast<size_t>(r0) * static_cast<size_t>(3 * SBB);
+            const uint8_t* row1 = row0 + static_cast<size_t>(3 * SBB);
+            float a0 = 0.0f, a1 = 0.0f;
+            #pragma unroll
+            for (int sbi = 0; sbi < 3; ++sbi) {
+                int w0, w1;
+                float wsc, wmin;
+                dec8_i8_lds<CODE>(row0 + static_cast<size_t>(sbi * SBB), lane, s_lut, w0, w1, wsc, wmin);
+                a0 += dot8_dp4a<CODE>(w0, w1, wsc, wmin, xq[sbi], xs[sbi]);
+                dec8_i8_lds<CODE>(row1 + static_cast<size_t>(sbi * SBB), lane, s_lut, w0, w1, wsc, wmin);
+                a1 += dot8_dp4a<CODE>(w0, w1, wsc, wmin, xq[sbi], xs[sbi]);
+            }
+            const float v0 = wsum32(a0);
+            const float v1 = wsum32(a1);
+            if (lane == 0) {
+                hs[0][warp][g * 2 + 0] = v0;
+                hs[0][warp][g * 2 + 1] = v1;
+            }
+        }
+        run_epilogue(p0, 0);
+        return;
+    }
+
+    int ps[4];
+    int toks[4];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        ps[q] = (q < cnt) ? it_p[it * 4 + q] : 0;
+        toks[q] = ps[q] / K10;
+    }
+    if (tid < cnt * 48) {
+        const int q = tid / 48;
+        const int c16 = tid - q * 48;
+        *reinterpret_cast<uint4*>(&s_xq[q][c16 * 16]) =
+            *reinterpret_cast<const uint4*>(zq + static_cast<size_t>(toks[q]) * COLS + c16 * 16);
+    }
+    if (tid < cnt * 24) {
+        const int q = tid / 24;
+        const int c = tid - q * 24;
+        s_xsc[q][c] = zsc[static_cast<size_t>(toks[q]) * 24u + c];
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int g = 0; g < 16; ++g) {
+        const int r0 = chunk * 256 + warp * 32 + g * 2;
+        const uint8_t* row0 = d.base + static_cast<size_t>(r0) * static_cast<size_t>(3 * SBB);
+        const uint8_t* row1 = row0 + static_cast<size_t>(3 * SBB);
+        float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int sbi = 0; sbi < 3; ++sbi) {
+            int w00, w01, w10, w11;
+            float ws0, wm0, ws1, wm1;
+            dec8_i8_lds<CODE>(row0 + static_cast<size_t>(sbi * SBB), lane, s_lut, w00, w01, ws0, wm0);
+            dec8_i8_lds<CODE>(row1 + static_cast<size_t>(sbi * SBB), lane, s_lut, w10, w11, ws1, wm1);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (q >= cnt) break;
+                const int2 xq = *reinterpret_cast<const int2*>(&s_xq[q][sbi * 256 + lane * 8]);
+                const float xs = s_xsc[q][sbi * 8 + (lane >> 2)];
+                a0[q] += dot8_dp4a<CODE>(w00, w01, ws0, wm0, xq, xs);
+                a1[q] += dot8_dp4a<CODE>(w10, w11, ws1, wm1, xq, xs);
+            }
+        }
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            if (q >= cnt) break;
+            const float v0 = wsum32(a0[q]);
+            const float v1 = wsum32(a1[q]);
+            if (lane == 0) {
+                hs[q][warp][g * 2 + 0] = v0;
+                hs[q][warp][g * 2 + 1] = v1;
+            }
+        }
+    }
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        if (q >= cnt) break;
+        run_epilogue(ps[q], q);
+    }
+}
+
 template <int CODE>
 __global__ void __launch_bounds__(256) k_expert_iq_w1_dedup_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ it_exp, const int* __restrict__ it_cnt,
@@ -2339,6 +2491,14 @@ inline void launch_w2_one(const ExpDesc* tab, const int* ids, const int* pl, int
 }
 
 template <int CODE>
+inline void launch_w1_dedup_preq_one(const ExpDesc* tab, int np, const int8_t* zq, const float* zsc, int K10, float cs, float* hbuf, cudaStream_t st) {
+    hipdedup::VerifyScratch* vs = hipdedup::current_scratch();
+    if (!vs) return;
+    k_expert_iq_w1_dedup_preq_hip<CODE><<<dim3(4096 / 256, np), 256, 0, st>>>(
+        tab, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it, zq, zsc, K10, cs, hbuf);
+}
+
+template <int CODE>
 inline void launch_w1_dedup_one(const ExpDesc* tab, int np, const __nv_bfloat16* z, int K10, float cs, float* hbuf, cudaStream_t st) {
     hipdedup::VerifyScratch* vs = hipdedup::current_scratch();
     if (!vs) return;
@@ -2994,11 +3154,33 @@ inline bool try_launch_expert_pairs_iq_hip(
     (void)cudaGetDevice(&cur_dev);
     const bool colw2_on_dev = (g_iq_layer_colw2 != nullptr && cur_dev == g_iq_layer_colw2_dev && colw2::is_supported_code(c2));
 
+    // Path B3 (NCX_HIP_IQ_DEDUP=3, opt-in): 256-row pre-quantized deduplicated W1 (cnt==1 fast path) + existing deduplicated W2.
+    static const int dedup_env = std::getenv("NCX_HIP_IQ_DEDUP") ? std::atoi(std::getenv("NCX_HIP_IQ_DEDUP")) : -1;
+    const int dedup_mode = (dedup_env >= 0) ? dedup_env : (hip_grouped_arch_gen() == 10 ? 1 : 0);
+    hipdedup::VerifyScratch* vs = hipdedup::ensure_scratch();
+    auto& ab = cur_act_buf();
+    if (dedup_mode == 3 && cur_T >= 2 && cur_T <= 8 && np >= 2 && np <= hipdedup::MAX_VP && vs && ab.zbq && ab.zbsc) {
+        hipdedup::k_group_verify_hip<<<1, 128, 0, st>>>(
+            d_ids, d_pairs, np, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it);
+        if (mode != 2) {
+            k_quant_zb_hip<<<cur_T, 96, 0, st>>>(sc.z, cur_T, ab.zbq, ab.zbsc);
+            NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_dedup_preq_one, tab, np, ab.zbq, ab.zbsc, K10, clamp_scale, sc.h, st);
+        }
+        if (g_probe) g_probe("x_w1");
+        if (mode != 1) {
+            if (colw2_on_dev) {
+                colw2::launch_w2(c2, tab, g_iq_layer_colw2, d_ids, d_pairs, np, sc.h, sc.y, st);
+            } else {
+                NCX_HIPIQ_SWITCH_ALL(c2, launch_w2_dedup_one, tab, np, sc.h, sc.y, st);
+            }
+        }
+        if (g_probe) g_probe("x_w2");
+        return true;
+    }
+
     // Path B: Deduplicated T = 2..8 Verify (1..4 pairs sharing an expert decode weights ONCE; 100% bit-exact!)
     // Default ON on RDNA2 (gen == 10), OFF on RDNA3/3.5/4 (override via NCX_HIP_IQ_DEDUP=0|1).
-    static const int dedup_env = std::getenv("NCX_HIP_IQ_DEDUP") ? std::atoi(std::getenv("NCX_HIP_IQ_DEDUP")) : -1;
-    const bool dedup_on = (dedup_env >= 0) ? (dedup_env != 0) : (hip_grouped_arch_gen() == 10);
-    hipdedup::VerifyScratch* vs = hipdedup::ensure_scratch();
+    const bool dedup_on = (dedup_mode == 1);
     if (dedup_on && cur_T >= 2 && cur_T <= 8 && np >= 2 && np <= hipdedup::MAX_VP && vs) {
         hipdedup::k_group_verify_hip<<<1, 128, 0, st>>>(
             d_ids, d_pairs, np, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it);
@@ -3021,7 +3203,6 @@ inline bool try_launch_expert_pairs_iq_hip(
     // A/B measured: RDNA4 (R9700) wins with pre-quantized zb (-0.095 ms/tok); RDNA3.5 (Strix Halo) wins without (+0.063 ms/tok).
     static const int xpreq_env = std::getenv("NCX_HIP_XPREQ") ? std::atoi(std::getenv("NCX_HIP_XPREQ")) : -1;
     const bool xpreq_on = (xpreq_env >= 0) ? (xpreq_env != 0) : (hip_grouped_arch_gen() >= 12);
-    auto& ab = cur_act_buf();
     if (mode != 2) {
         if (xpreq_on && cur_T >= 1 && cur_T <= 8 && ab.zbq && ab.zbsc) {
             k_quant_zb_hip<<<cur_T, 96, 0, st>>>(sc.z, cur_T, ab.zbq, ab.zbsc);
