@@ -29,7 +29,7 @@ int main() {
         return 0;
     }
     std::printf("iq512_gather_parity: gather %d\n", (int) cpu::iq512_gather_on());
-    constexpr int n = 2560, rows = 96, ntmax = 4;
+    constexpr int n = 2560, rows = 96, ntmax = 8;
     const ggml_type_traits_cpu* t8 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
     uint32_t seed = 987654321u;
     auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
@@ -42,10 +42,11 @@ int main() {
         t8->from_float(x.data(), act[t].data(), n);
         ap[t] = act[t].data();
     }
-    for (int type : {18, 21, 22}) {
+    for (int type : {18, 21, 22, 23}) {
         const ggml_type_traits_cpu* tr = ggml_get_type_traits_cpu((ggml_type) type);
         CHECK(tr != nullptr && tr->vec_dot != nullptr);
-        CHECK(cpu::iq512x_supported(type) && cpu::iq512_supported(type));
+        const bool check_iq512 = cpu::iq512_supported(type);
+        CHECK(cpu::iq512x_supported(type) && (type == 23 || check_iq512));
         const size_t rb = ggml_row_size((ggml_type) type, n), nb = (size_t) n / 256, bb = rb / nb;
         std::vector<uint8_t> w((size_t) rows * rb);
         for (auto& b : w) b = (uint8_t) rnd();
@@ -55,18 +56,21 @@ int main() {
         for (int t = 0; t < ntmax; ++t)
             for (int r = 0; r < rows; ++r)
                 tr->vec_dot(n, &want[(size_t) t * rows + r], 0, w.data() + (size_t) r * rb, 0, act[t].data(), 0, 1);
-        for (int nt = 1; nt <= ntmax; ++nt) {
+        const int max_nt = (type == 23) ? ntmax : 4;
+        for (int nt = 1; nt <= max_nt; ++nt) {
             float* ox[ntmax];
             float* oe[ntmax];
             for (int t = 0; t < ntmax; ++t) { ox[t] = &gx[(size_t) t * rows]; oe[t] = &ge[(size_t) t * rows]; }
             cpu::iq512x_rows(type, w.data(), rb, n, ap, nt, ox, 0, rows);
-            cpu::iq512_rows(type, w.data(), rb, n, ap, nt, oe, 0, rows);
+            if (check_iq512) cpu::iq512_rows(type, w.data(), rb, n, ap, nt, oe, 0, rows);
             for (int t = 0; t < nt; ++t)
                 for (int r = 0; r < rows; ++r) {
                     const float want_v = want[(size_t) t * rows + r];
                     CHECK(std::memcmp(&gx[(size_t) t * rows + r], &want_v, 4) == 0);   // (a) bit for bit
-                    const float e = ge[(size_t) t * rows + r];
-                    CHECK(std::fabs(e - want_v) <= 1e-3f * std::fabs(want_v) + 1e-3f);   // (b) float-rounding agreement
+                    if (check_iq512) {
+                        const float e = ge[(size_t) t * rows + r];
+                        CHECK(std::fabs(e - want_v) <= 1e-3f * std::fabs(want_v) + 1e-3f);   // (b) float-rounding agreement
+                    }
                 }
         }
         std::printf("  type %d: ok\n", type);

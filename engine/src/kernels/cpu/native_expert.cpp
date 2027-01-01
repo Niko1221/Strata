@@ -612,7 +612,7 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
 #if defined(STRATA_OWN_CPU_QUANT)
-    if (f.gu_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
+    if (f.gu_act == (int) kTQ8_K && (strata::core::rdna23_cpu_active() || cpu_avx512_ok())) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(x, dst, f.n_embd); return; }
     }
 #endif
@@ -637,7 +637,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
 #if defined(STRATA_OWN_CPU_QUANT)
-    if (f.d_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
+    if (f.d_act == (int) kTQ8_K && (strata::core::rdna23_cpu_active() || cpu_avx512_ok())) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(h, dst, f.n_ff); return; }
     }
 #endif
@@ -789,9 +789,16 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     static const char* kq512_min_env = std::getenv("STRATA_KQ512_MIN");
     const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 1 : 8);
     static const bool kq512_gu_ok = kq512 && kq512_ok(12, false);   // (checked once: the check takes a mutex, and this runs on every pool thread for every row range)
+    static const bool kq512_q4k_gu_direct_ok = kq512 && kq512_ok(12, true);
     const bool kq512_rdna_gu_ok = rdna23_cpu && kq512 && f.tail_off == 0 &&
-        ((f.gu_type == 12 && kq512_ok(12, true)) || (f.gu_type == 13 && kq512_ok(13, true)) || (f.gu_type == 14 && kq512_ok(14, true)) ||
+        ((f.gu_type == 12 && kq512_q4k_gu_direct_ok) || (f.gu_type == 13 && kq512_ok(13, true)) || (f.gu_type == 14 && kq512_ok(14, true)) ||
          (f.gu_type == 8 && (int) f.n_embd <= 4096 && kq512_ok(8, true)));
+    const int kq512_q4k_min = kq512_min_env ? kq512_min : 2;
+    if (f.gu_type == 12 && !rdna23_cpu && f.tail_off == 0 && kq512_q4k_gu_direct_ok &&
+        nt >= kq512_q4k_min && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, /*direct=*/true);
+        return;
+    }
     if (((!rdna23_cpu && kq512_gu_ok && f.gu_type == 12) || kq512_rdna_gu_ok) &&
         nt >= kq512_min && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
         kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, rdna23_cpu);
@@ -987,10 +994,16 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     static const char* kq512_min_env = std::getenv("STRATA_KQ512_MIN");
     const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 1 : 8);
     static const bool kq512_q51_ok = kq512 && kq512_ok(7, false), kq512_q80_ok = kq512 && kq512_ok(8, false);   // (checked once, see native_gu_rows)
+    static const bool kq512_q4k_d_ok = kq512 && kq512_ok(12, true);
     const bool kq512_rdna_d_ok = rdna23_cpu && kq512 && f.tail_off == 0 &&
         ((f.d_type == 7 && kq512_ok(7, true)) || (f.d_type == 8 && kq512_ok(8, true)) ||
-         (f.d_type == 12 && (int) f.n_ff <= 4096 && kq512_ok(12, true)) ||
+         (f.d_type == 12 && (int) f.n_ff <= 4096 && kq512_q4k_d_ok) ||
          (f.d_type == 13 && kq512_ok(13, true)) || (f.d_type == 14 && kq512_ok(14, true)));
+    if (f.d_type == 12 && !rdna23_cpu && f.tail_off == 0 && (int) f.n_ff <= 4096 && kq512_q4k_d_ok &&
+        nt >= 2 && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, /*direct=*/true);
+        return;
+    }
     if (((!rdna23_cpu && ((f.d_type == 7 && kq512_q51_ok) || (f.d_type == 8 && kq512_q80_ok))) || kq512_rdna_d_ok) &&
         nt >= kq512_min && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
         kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, rdna23_cpu);
@@ -1058,8 +1071,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         const char* v = std::getenv("STRATA_IQ512_DOWN_MIN");
         return v ? std::atoi(v) : 2;
     }();
-    if (iq512_down_mode > 0 && f.tail_off == 0 && nt >= iq512_down_min && f.d_type > 0 && f.d_type < 32 &&
-        (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 21 || f.d_type == 22)) {
+    // On Zen 4, IQ3_S (21) 4-token AVX2 dot_mt_kernel beats iq512x_rows at nt=2..4 (111-139 vs 170-203 us); iq512x wins at nt>=5.
+    const int eff_iq512_min = (f.d_type == 21 && iq512_down_min < 5) ? 5 : iq512_down_min;
+    if (iq512_down_mode > 0 && f.tail_off == 0 && nt >= eff_iq512_min && f.d_type > 0 && f.d_type < 32 &&
+        (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 21 || f.d_type == 22 || f.d_type == 23)) {
         if (iq512_down_mode == 2 && Arithmetic == NativeArithmetic::Default && iq512_supported(f.d_type)) {
             iq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;
