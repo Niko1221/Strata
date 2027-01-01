@@ -40,11 +40,14 @@ _XPARAM = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.S)
 _ESC_ALL = """        | replace('<|', '< |')
         | replace('<image>', '< image>')
         | replace('<video>', '< video>') -}}"""
-# What the tokenizer reads as structure: the control tokens of the Muse vocabulary. Its other 2033 are <|reserved_special_token_N|>.
+# What the tokenizer reads as structure: the control tokens of the Muse vocabulary. Its other 2033 are <|reserved_special_token_N|>,
+# N a number: a placeholder such as <|reserved_special_token_{i}|> is ordinary text.
 CONTROL = tuple(f"<|{name}|>" for name in (
     "begin_of_text", "end_of_text", "eom", "eot", "start", "message", "finetune_right_pad", "image_start", "image_end",
-    "vid_start", "vid_end", "vid_frame_separator", "image", "video", "patch")) + ("<|reserved_special_token_",)
-_CONTROL_RE = re.compile("|".join(map(re.escape, CONTROL)))
+    "vid_start", "vid_end", "vid_frame_separator", "image", "video", "patch"))
+_RESERVED = "<|reserved_special_token_"
+_CONTROL_RE = re.compile("|".join(map(re.escape, CONTROL)) + "|" + re.escape(_RESERVED) + r"[0-9]+\|>")
+_RESERVED_START = re.compile(re.escape(_RESERVED) + r"[0-9]*\|?")
 
 
 def exact_text(value: str) -> str:
@@ -52,7 +55,7 @@ def exact_text(value: str) -> str:
     too: the template writes a message's text parts one after the other, and the next part could finish it."""
     text = _CONTROL_RE.sub(lambda m: "< " + m[0][1:], value)
     at = text.rfind("<")
-    if at >= 0 and any(t.startswith(text[at:]) for t in CONTROL):
+    if at >= 0 and (any(t.startswith(text[at:]) for t in (*CONTROL, _RESERVED)) or _RESERVED_START.fullmatch(text, at)):
         text = text[:at] + "< " + text[at + 1:]
     return text
 
