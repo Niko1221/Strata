@@ -143,6 +143,18 @@ class GuiLayout(unittest.TestCase):
         self.assertIn("No installed models found. Looked in:", out.getvalue())
         self.assertIn("--install-dir", out.getvalue())
 
+    def test_cli_list_has_headings_a_status_note_and_a_count(self):
+        out = io.StringIO()
+        from strata_cli.cli import main
+        with redirect_stdout(out):
+            code = main(["models", "list"])
+        self.assertEqual(code, 0)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[0], "ID  STATUS  MODEL")
+        self.assertIn("present", "\n".join(lines[1:]))
+        self.assertIn("1 model found.", lines)
+        self.assertIn("does not verify that the engine can load them", lines[-1])
+
     def test_an_explicit_install_dir_is_the_only_place(self):
         other = self.base / "other"
         other.mkdir()
