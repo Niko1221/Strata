@@ -1,5 +1,9 @@
 # Which serving decisions changed?
 
+Run the comparison on two existing TSV files, or generate them with the
+optional serving probe as shown below. That example requires the probe
+source and its adapter headers in the checkouts.
+
 Use two local checkouts that contain the same serving adapters. Build the same
 host fixture against both, so only the headers change. Run these commands from
 the candidate checkout. Set `BASE` to the other checkout first.
@@ -21,14 +25,10 @@ python3 tools/bench/serve_decisions.py "$run_dir/before.tsv" "$run_dir/after.tsv
 
 Each probe TSV starts with a versioned fail-closed header
 (`# schema=strata-decision-table-v1\tgit_tree=<sha>\tprofile=<multi|stock>\taxes=path,requested`).
-The default `--profile multi` exercises 31 production decision paths across all
-eight serving adapters, direct `EngineBuilder::build()` contracts (CUDA valid,
-KLD limit rejection, budget exhaustion), `compile_engine()` provider-op checks,
-and NCX synthetic `build_bf16_plan()` VRAM / expert-pool boundary fixtures
-(`ncx:pool7`, `ncx:full_fixed`, `ncx:synth_vram8g_131k`, not `ncx_main.cu`
-`Engine::plan()` or `sm120_idx_on`/`nscratch` accounting), plus KV mismatch, pipeline group width, Metal clamping,
-multi-GPU, drafter, and vision axes for `n = 1..65`. Pass `--profile stock` for
-the original eight-adapter sweep. It does not load weights or execute device kernels.
+The multi profile exercises the available adapters and builder checks.
+Use the stock profile to compare the basic serving paths. Compare matching
+sets of path names, request counts and profiles. The probe uses synthetic
+inputs without loading model weights or running GPU kernels.
 
 `serve_decisions.py` fails closed on missing or mismatched headers, mismatched
 axes/profiles, ragged rows, duplicate keys, or unaligned baseline/candidate
@@ -49,15 +49,28 @@ only to focus expensive follow-up GPU runs:
 
 ## Check PCIe eligibility on CPU
 
+Run this example from a clean checkout that contains the optional PCIe
+count test. Set `ROUTE_LOG` to a single-device `STRATA_ROUTE_DUMP` file.
+The test writes only the rows. Record the tree used to compile them so the
+replay tool can check the file format without accepting legacy inputs.
+
 ```sh
-c++ -std=c++20 -O2 -Iengine/include engine/tests/core/pcie_decision_test.cpp \
-  -o "$run_dir/pcie"
-"$run_dir/pcie" --dump > "$run_dir/counts"
-python3 tools/bench/decision_replay.py "$run_dir/counts" "$ROUTE_LOG"
+(
+  set -eu
+  : "${run_dir:?Create a temporary directory as shown above}"
+  : "${ROUTE_LOG:?Set ROUTE_LOG to the route log}"
+  test -z "$(git status --porcelain)" || { echo 'Use a clean checkout' >&2; exit 1; }
+  tree=$(git rev-parse 'HEAD^{tree}')
+  c++ -std=c++20 -O2 -Iengine/include engine/tests/core/pcie_decision_test.cpp \
+    -o "$run_dir/pcie"
+  "$run_dir/pcie" --dump > "$run_dir/rows"
+  printf '# schema=strata-pcie-counts-v1\tgit_tree=%s\n' "$tree" > "$run_dir/counts"
+  cat "$run_dir/rows" >> "$run_dir/counts"
+  python3 tools/bench/decision_replay.py "$run_dir/counts" "$ROUTE_LOG"
+)
 ```
 
-Set `ROUTE_LOG` to one single-device `STRATA_ROUTE_DUMP` file. The count
-test checks the fixed-share rule with and without the minimum-one option.
+The count test checks the fixed-share rule with and without the minimum-one option.
 It does not predict adaptive choices. Here the selector keeps every pair of
 settings with a different count on any observed input distinguishable.
 It rejects missing inputs and falls back to all inputs automatically if exact
