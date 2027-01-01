@@ -1527,6 +1527,24 @@ template <int F> struct W8 {
         b = W4<F>::run(row, k + 16, tab);
     }
 };
+// v6 TK=32 reads two four-weight runs at k and k+16. Both are in one
+// 128-weight block. Only the first step can wrap to byte 31.
+template <> struct W8<T_TQ2T> {
+    static inline half4 step(device const uchar* qs, uint t, float d) {
+        const uint state = (uint(qs[(t + 31) & 31]) << 8) | qs[t];
+        const uint x = (state & 0x7fffu) * 0x9e3779b1u;
+        const half2 lo = as_type<half2>(tq_lut_u[x >> 21]);
+        const half2 hi = as_type<half2>(tq_lut_u[(x >> 10) & 2047u]);
+        return half4(float4(half4(lo, hi)) * d);
+    }
+    static inline void run(device const uchar* row, int k, threadgroup const uint*, thread half4& v, thread half4& w) {
+        device const uchar* b = row + (k / 128) * fmt<T_TQ2T>::BB;
+        const float d = rdh(b);
+        const uint t = (k & 127) >> 2;
+        v = step(b + 2, t, d);
+        w = step(b + 2, t + 4, d);
+    }
+};
 template <> struct W8<T_IQ4_XS> {   // k and k+16 share the exact same 4 bytes of qs (low nibbles vs high nibbles) and scale!
     static inline void run(device const uchar* row, int k, threadgroup const uint* tab, thread half4& a, thread half4& b) {
         device const uchar* bl = row + (k >> 8) * 136;
@@ -2216,9 +2234,11 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
                    ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int TM = 16;
     threadgroup float ot[SG][TM * TN];
-    threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup uint tab[F == T_TQ2T ? 1 : fmt<F>::TAB];
+    if (F != T_TQ2T) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int2 tl = tiles[tg.y];
     const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = (int(tg.x) * SG + sg) * TN;
     device const uchar* E = W + ulong(e) * a.gu_stride;
@@ -2335,9 +2355,11 @@ kernel void mm_down6(device const uchar* W [[buffer(0)]], device const half* HS 
                      uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                      ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int TM = 16;
-    threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup uint tab[F == T_TQ2T ? 1 : fmt<F>::TAB];
+    if (F != T_TQ2T) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int2 tl = tiles[tg.y];
     const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = (int(tg.x) * SG + sg) * TN;
     device const uchar* w0 = W + ulong(e) * a.d_stride + a.down_off + ulong(n0) * a.d_row;
@@ -2414,6 +2436,7 @@ MM6_DN(T_Q5_1) MM6_DN(T_Q8_0)
 #define MM6_DN1(F) MMDN6(F, 4, 32, 32, 4)
 // Q6_K (for example Qwen4 UD-Q6_K_XL experts): larger groups, an expert's 65..128 rows in one tile (STRATA_PROMPT_V6=5..8)
 MMGU6(T_Q6_K, 2, 16, 32, 4) MMGU6(T_Q6_K, 5, 16, 32, 4) MMGU6(T_Q6_K, 6, 16, 32, 4) MMGU6(T_Q6_K, 8, 16, 32, 4)
+MM6_GU1(T_TQ2T) MM6_DN1(T_TQ2T)
 MM6_GU1(T_Q2_K) MM6_GU1(T_Q3_K) MM6_GU1(T_Q6_K) MM6_GU1(T_Q8_0) MM6_GU1(T_IQ3_XXS) MM6_GU1(T_IQ2_S) MM6_GU1(T_IQ4_XS) MM6_GU1(T_IQ3_S) MM6_GU1(T_IQ2_XS) MM6_GU1(T_IQ2_XXS) MM6_GU1(T_IQ1_M) MM6_GU1(T_NVFP4)
 MM6_GU1(T_Q2_0)   // the kquants' Q2_0 gate/up layers (GSQ-RCO-Q3_K / Q3_K_XXS): without it one such layer sent the whole prompt chain to the v3 tiles
 MM6_DN1(T_Q5_0) MM6_DN1(T_IQ4_NL) MM6_DN1(T_Q2_0) MM6_DN1(T_IQ3_XXS) MM6_DN1(T_NVFP4)
