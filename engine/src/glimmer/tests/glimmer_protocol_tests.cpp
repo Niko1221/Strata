@@ -585,7 +585,8 @@ static void test_format_lp_line() {
 }
 
 static void test_serve_schedule_validation() {
-    for (auto b : {GlimmerBackend::cuda, GlimmerBackend::hip, GlimmerBackend::sycl, GlimmerBackend::metal}) {
+    using strata::execution::Backend;
+    for (auto b : {Backend::cuda, Backend::hip, Backend::sycl, Backend::metal}) {
         CHECK(serve_schedule(b, 1, 1, 2, false, false, false).decode_rows == 1, "solo split");
         CHECK(!serve_schedule(b, 2, 2, 1, false, false, false), "requires paged slots");
         CHECK(!serve_schedule(b, 2, 2, 2, true, false, false), "no multi-GPU batching");
@@ -594,7 +595,79 @@ static void test_serve_schedule_validation() {
         CHECK(!serve_schedule(b, 1, 1, 1, false, false, true), "requested vision unavailable");
         const auto wide = serve_schedule(b, 64, 64, 1, true, true, true);
         CHECK(wide && !wide.split() && wide.decode_rows == 64, "full width");
+
+        // DFlash-2 runs solo in batch (solo_only_in_batch) and pauses during multi-request BGEN steps.
+        const auto par_df = serve_schedule(b, 4, 4, 1, true, false, false, true, true, 15,
+                                           strata::memory::KvFormat::Fp16);
+        CHECK(par_df && par_df.decode_rows == 4 && par_df.verify_rows == 16 &&
+              par_df.required_verify_rows() == 16 &&
+              par_df.max_step_proposals(1) == 15 && par_df.max_step_proposals(4) == 0,
+              "parallel 4 with loaded DFlash-2 reserves solo draft rows and runs plain batch decode");
+        CHECK(!serve_schedule(b, 4, 4, 1, true, false, false, false, true, 15),
+              "parallel 4 with dropped DFlash-2 fails closed");
+        CHECK(!serve_schedule(b, 1, 1, 1, false, false, false, false, true, 15),
+              "solo with requested but unloaded DFlash-2 fails closed");
+        const auto solo_df = serve_schedule(b, 1, 1, 1, false, false, false, true, true, 15);
+        CHECK(solo_df && solo_df.decode_rows == 1 && solo_df.verify_rows == 16 &&
+              solo_df.required_verify_rows() == 16 && solo_df.max_step_proposals(1) == 15,
+              "solo DFlash-2 verifies 1 + 15 rows");
+
+        // DFlash-2 cap (15) rejects unbounded/negative draft_k; explicit requested_kv mismatch fails closed.
+        CHECK(!serve_schedule(b, 1, 1, 1, false, false, false, true, true, 9999),
+              "unbounded draft_k=9999 fails closed");
+        CHECK(!serve_schedule(b, 1, 1, 1, false, false, false, true, true, 16),
+              "draft_k=16 above DFlash-2 cap (15) fails closed");
+        CHECK(!serve_schedule(b, 1, 1, 1, false, false, false, true, true, -1),
+              "negative draft_k fails closed");
+        CHECK(!serve_schedule(b, 4, 4, 1, true, false, false, true, true, 15,
+                              strata::memory::KvFormat::Fp16, strata::memory::KvFormat::Q8_0),
+              "explicit requested_kv mismatch fails closed");
+        CHECK(bool(serve_schedule(b, 4, 4, 1, true, false, false, true, true, 15,
+                                  strata::memory::KvFormat::Q8_0, strata::memory::KvFormat::Q8_0)),
+              "explicit requested_kv matching actual_kv succeeds");
+
+        // GPU limits: 1..8 on CUDA (v0.2.49 multi-GPU lanes), 1..2 on HIP/SYCL/Metal.
+        CHECK(!serve_schedule(b, 1, 1, 0, false, false, false),
+              "gpus=0 must fail closed");
+        CHECK(bool(serve_schedule(b, 1, 1, 3, false, false, false)) == (b == Backend::cuda),
+              "gpus=3 accepted only on CUDA (v0.2.49 3..8 GPU weight loading)");
+        CHECK(bool(serve_schedule(b, 1, 1, 8, false, false, false)) == (b == Backend::cuda),
+              "gpus=8 accepted only on CUDA");
+        CHECK(!serve_schedule(b, 1, 1, 9, false, false, false),
+              "gpus=9 exceeds Glimmer max GPU limit and must fail closed");
+
+        // Unsupported KV formats must never be accepted.
+        for (auto bad_kv : {strata::memory::KvFormat::Fp32, strata::memory::KvFormat::Fp8,
+                            strata::memory::KvFormat::K8V4, strata::memory::KvFormat::Bf16}) {
+            CHECK(!serve_schedule(b, 1, 1, 1, false, false, false, false, false, 0, bad_kv, bad_kv),
+                  "unsupported Glimmer KV format must fail closed");
+            CHECK(!serve_schedule(b, 1, 1, 1, false, false, false, false, false, 0, bad_kv, std::nullopt),
+                  "unsupported actual Glimmer KV format must fail closed");
+        }
+        // Native NVFP4 KV is Blackwell CUDA-only; HIP/SYCL/Metal must reject it fail-closed.
+        const auto nvfp4_sched = serve_schedule(b, 1, 1, 1, false, false, false, false, false, 0,
+                                                strata::memory::KvFormat::NvFp4,
+                                                strata::memory::KvFormat::NvFp4);
+        CHECK(bool(nvfp4_sched) == (b == Backend::cuda),
+              "NvFp4 KV accepted only on CUDA backend, rejected on HIP/SYCL/Metal");
+
+        // Checkpoint II & III agreement for solo-only-in-batch Glimmer.
+        strata::execution::AllocationSnapshot alloc{};
+        alloc.allocated_sequences = 4;
+        alloc.allocated_decode_writers = 4;
+        alloc.allocated_verify_rows = 16;
+        alloc.allocated_kv = strata::memory::KvFormat::Fp16;
+        alloc.drafter_loaded = strata::execution::DrafterKind::dfly2;
+        alloc.drafter_max_tokens = 15;
+        CHECK(strata::execution::reconcile_allocation(par_df, alloc).ok(), "Glimmer alloc reconciles");
+        CHECK(strata::execution::check_runtime_step(par_df, {4, 4, 4, 0, 0, false, 0}).ok(),
+              "Glimmer batched plain step passes Checkpoint III");
+        CHECK(!strata::execution::check_runtime_step(par_df, {4, 4, 8, 1, 0, false, 4}).ok(),
+              "Glimmer batched draft step fails Checkpoint III");
     }
+    CHECK(!serve_schedule(Backend::cpu, 1, 1, 1, false, false, false),
+          "Backend::cpu has no Glimmer serve backend and must fail closed");
+    CHECK(serve_backend() != strata::execution::Backend::cpu, "glimmer compiled backend maps to GPU");
     std::printf("[PASS] test_serve_schedule_validation\n");
 }
 
