@@ -53141,6 +53141,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KQP_CANONICAL_SLOTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/kqp_switches.hpp",
+     "line": 66,
+     "backend": "cuda-hip",
+     "fn": "kqp_env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-31",
+   "since": "unreleased",
+   "last_commit": "",
+   "last_date": "2026-12-31",
+   "status": "opt-in",
+   "owner": "serve",
+   "note": "Opt-in canonical slot-ID sorting of full-width KQP spill windows without changing cursor advance; off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KQP_COALESCE_BGEN",
    "backends": [
     "cuda-hip"

@@ -62,6 +62,19 @@ inline bool kqp_metal_active_for(const std::string& device_name) noexcept {
 }
 
 // ---- VRAM-constrained consumer spill / residency optimizations (8 GB / 16 GB tiers) ----
+inline bool kqp_canonical_slots_enabled() noexcept {
+    return kqp_env_on("STRATA_KQP_CANONICAL_SLOTS");
+}
+
+// Keep the fairness order beyond this window. Return the original cursor anchor.
+inline int kqp_canonicalize_window_prefix(std::vector<int>& order, int max_writers) noexcept {
+    if (order.empty() || max_writers <= 0) return -1;
+    const size_t k = (std::min)(order.size(), (size_t) max_writers);
+    const int pre_sort_last = order[k - 1];
+    std::sort(order.begin(), order.begin() + (std::ptrdiff_t) k);
+    return pre_sort_last;
+}
+
 inline bool kqp_spill_enabled() noexcept {
     return kqp_env_on("STRATA_KQP_SPILL");
 }
