@@ -27,7 +27,7 @@ cmake=${CMAKE:-cmake}
 
 case "$(uname -s)-$(uname -m)" in
   Linux-aarch64|Linux-arm64) ;;
-  *) echo "build_engine.sh: this builds on arm64 Linux (the DGX Spark)" >&2; exit 2 ;;
+  *) echo "build_engine.sh: this builds on arm64 Linux (a DGX Spark or a Jetson AGX Thor)" >&2; exit 2 ;;
 esac
 # DGX OS keeps the toolkit outside PATH for a plain user; the release build's toolkit is 13.0
 if ! command -v nvcc >/dev/null 2>&1 && [ -x /usr/local/cuda/bin/nvcc ]; then
@@ -106,6 +106,18 @@ targets=$(engine_targets "$cmake" "$build")
 
 if [ "${BUILD_VISION:-1}" = 1 ]; then
   # strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source
+  # The reader moved from tools/vision to terminal/tools/vision in the 0.2.16 layout move. A
+  # $vision_dir left behind by an older checkout carries a cache naming the old source, and cmake
+  # stops with "does not match the source used to generate cache" - which names no path the operator
+  # can guess at. Start that directory over instead of failing the whole engine package.  -F because $repo is
+  # a path and not a pattern: with a checkout under a name carrying regex metacharacters (~/Strata[thor] for
+  # instance) the pattern below never matches the cache the directory really has, and this would delete a good
+  # vision build on every single run.
+  if [ -f "$vision_dir/CMakeCache.txt" ] &&
+     ! grep -qxF "CMAKE_HOME_DIRECTORY:INTERNAL=$repo/terminal/tools/vision" "$vision_dir/CMakeCache.txt"; then
+    echo "build_engine.sh: $vision_dir holds a cache for a different source (the reader lives in terminal/tools/vision now); starting it over" >&2
+    rm -rf "$vision_dir"
+  fi
   "$cmake" -G Ninja -S terminal/tools/vision -B "$vision_dir" -DCMAKE_BUILD_TYPE=Release \
       -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON \
       "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $sym_cmake
