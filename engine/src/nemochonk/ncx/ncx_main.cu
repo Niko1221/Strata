@@ -74,6 +74,12 @@
 #endif
 #include <thread>
 #include <vector>
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using namespace strata::nemochonk;
 using bf16 = __nv_bfloat16;
@@ -468,6 +474,7 @@ struct Tier {
     std::vector<uint8_t*> pin_ptr;      // global expert -> host pointer in pin_slices (nullptr if not pinned)
     std::vector<uint8_t*> pin_dev;      // global expert -> device-mapped pointer in pin_slices (nullptr if unmapped/not pinned)
     bool direct_pin = false;            // true when 100% of experts reside in VRAM hot slots + device-mapped pinned RAM (unlocks hipGraph!)
+    uint8_t* shared_pin_base = nullptr; // optional cross-process memfd mapping registered with cudaHostRegister
     uint64_t pin_bytes = 0;
     inline bool is_pinned(int g) const {
         return !pin_ptr.empty() && pin_ptr[(size_t)g] != nullptr;
@@ -641,6 +648,61 @@ struct SplitWorker {
         if (th.joinable()) th.join();
     }
 };
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+// Opt-in cross-process shared pinned expert pool (NCX_SHARED_EXPERTS=<memfd_path>).
+// The launcher creates one size-sealed memfd holding a 7-word pack identity header in page 0
+// followed by Section 4 (routed expert weights), so multiple single-GPU replicas on a host share
+// one physical RAM copy instead of pinning duplicate private copies.
+static bool ncx_try_shared_pin_experts(const ncx::Pack& pack, Tier& tier, uint64_t budget, const char* path) {
+    if (!path || !*path || !pack.map || pack.is_gguf || !pack.parts.empty()) return false;
+    const long page = sysconf(_SC_PAGESIZE);
+    const uint64_t start = pack.sec_off[4];
+    const uint64_t size = pack.sec_len[4];
+    if (page <= 0 || size == 0 || size > budget || size > SIZE_MAX || size > (uint64_t)INT64_MAX - (uint64_t)page) return false;
+    int device = 0, supported = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&supported, cudaDevAttrHostRegisterSupported, device) != cudaSuccess || !supported) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    for (const auto& ex : pack.experts) {
+        if (ex.off < start || ex.bytes > size || ex.off - start > size - ex.bytes) return false;
+    }
+    const int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat src{}, dst{};
+    uint64_t meta[7]{};
+    const int seals = fcntl(fd, F_GET_SEALS);
+    const int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+    void* ptr = MAP_FAILED;
+    if (seals == required && !fstat(fd, &dst) && !fstat(pack.fd, &src) &&
+        S_ISREG(dst.st_mode) && dst.st_size == (off_t)((uint64_t)page + size) &&
+        pread(fd, meta, sizeof(meta), 0) == (ssize_t)sizeof(meta) &&
+        meta[0] == (uint64_t)src.st_dev && meta[1] == (uint64_t)src.st_ino && meta[2] == pack.size &&
+        meta[3] == (uint64_t)src.st_mtim.tv_sec && meta[4] == (uint64_t)src.st_mtim.tv_nsec &&
+        meta[5] == start && meta[6] == size) {
+        ptr = mmap(nullptr, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)page);
+    }
+    close(fd);
+    if (ptr == MAP_FAILED) return false;
+    uint8_t* base = static_cast<uint8_t*>(ptr);
+    const double t0 = now_s();
+    const cudaError_t rc = cudaHostRegister(base, (size_t)size, cudaHostRegisterDefault);
+    if (rc != cudaSuccess) {
+        munmap(base, (size_t)size);
+        std::fprintf(stderr, "[ncx] shared expert registration failed (%s); falling back to private pinned tier\n", cudaGetErrorString(rc));
+        (void)cudaGetLastError();
+        return false;
+    }
+    for (size_t i = 0; i < pack.experts.size(); ++i)
+        tier.pin_ptr[i] = base + (pack.experts[i].off - start);
+    tier.pin_bytes = size;
+    tier.shared_pin_base = base;
+    std::fprintf(stderr, "[ncx] shared expert memory registered (%.2f GiB in %.1f ms)\n",
+                 (double)size / 1073741824.0, (now_s() - t0) * 1000.0);
+    return true;
+}
+#endif
 
 struct Engine;
 static Engine* g_prof_engine = nullptr;
@@ -725,6 +787,13 @@ struct Engine {
         if (h_ycpu_m) { (void)cudaFreeHost(h_ycpu_m); h_ycpu_m = nullptr; d_ycpu_m = nullptr; }
         if (h_cpidx_m) { (void)cudaFreeHost(h_cpidx_m); h_cpidx_m = nullptr; d_cpidx_m = nullptr; }
         if (h_emb_raw) { (void)cudaFreeHost(h_emb_raw); h_emb_raw = nullptr; }
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+        if (tier.shared_pin_base) {
+            (void)cudaHostUnregister(tier.shared_pin_base);
+            munmap(tier.shared_pin_base, (size_t)tier.pin_bytes);
+            tier.shared_pin_base = nullptr;
+        }
+#endif
         tier.free_pin();
         if (tier.h_stage) { (void)cudaFreeHost(tier.h_stage); tier.h_stage = nullptr; }
     }
@@ -5307,6 +5376,13 @@ void Engine::setup_experts() {
             } else
 #endif
             {
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+            const char* shared_exp = std::getenv("NCX_SHARED_EXPERTS");
+            if (shared_exp && *shared_exp && ncx_try_shared_pin_experts(pack, tier, budget, shared_exp)) {
+                // Registered cross-process shared expert pool; skip duplicate private pinned allocation.
+            } else
+#endif
+            {
             // Sliced pinned allocation (#12078): pack experts into slices (default 512 MiB, NCX_PIN_SLICE_MIB) so Windows WDDM's
             // single-allocation cudaHostAlloc ceiling doesn't cap the pinned tier when ample host RAM is available.
             uint64_t slice_bytes = 512ull << 20;
@@ -5472,6 +5548,7 @@ void Engine::setup_experts() {
                                  tier.pin_bytes / 1073741824.0, tier.pin_slices.size(),
                                  slice_bytes / 1048576.0, mapped_slices);
                 }
+            }
             }
             }
         }
