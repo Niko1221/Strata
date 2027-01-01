@@ -35,6 +35,7 @@
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/context_fit.hpp"
+#include "strata/qwen35/serve_plan.hpp"
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
 #include "strata/qwen35/expert_info.hpp"
@@ -1575,6 +1576,7 @@ struct Engine {
     cudaStream_t st = nullptr;
     int ctx = 32768, tmax = 512;
     int kv_mode = KV_FP32;   // --kv: the K / V caches' width (fp32 default; fp16 / int8 / fp4 buy context)
+    strata::execution::ExecutionSchedule builder_plan{};   // populated when --engine-builder is active
     std::string dump_profile;   // --dump-expert-profile PATH: the routing counts as an STRP profile
     // --peer-device N: the second card's expert tier.  q36 keeps its own blob layout, so this is a direct loader - one
     // arena on the peer device and a slot table per layer - never strata::core::PeerExperts, whose ExpertSource
@@ -1637,7 +1639,7 @@ struct Engine {
     std::vector<float*> conv, S, kc, vc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
     std::vector<float*> ksc, vsc;          // --kv int8 / fp4 only: K / V scales per layer (else null)
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
-    static constexpr int kVerify = 8;
+    static constexpr int kVerify = strata::qwen35::verify_rows;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
@@ -4723,14 +4725,19 @@ struct Slot {
 /// window for every slot decoding, until BDONE).  BSTOP <slot> ends a slot at its next window; STOP the request on the
 /// control lines.
 struct Serve {
+    struct StdinState {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::string> lines;
+        bool eof = false;
+        std::atomic<bool> stop{false};
+    };
+
     Engine& E;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<std::string> lines;
-    bool eof = false;
-    std::atomic<bool> stop{false};
+    std::shared_ptr<StdinState> in = std::make_shared<StdinState>();
     std::vector<Slot> slots;
     int n_active = 0;
+    bool fatal_error = false;
     std::vector<float> lg;
     // decode windows of the other slots between two chunks of a prompt read: STRATA_Q36_READ_WINDOWS (default 1; a chunk
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
@@ -4740,16 +4747,32 @@ struct Serve {
         if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
     }
 
+    void abort_builder_violation(const char* reason) {
+        fatal_error = true;
+        in->stop.store(true);
+        std::fprintf(stderr, "strata-q36: EngineBuilder step guard: %s\n", reason);
+        for (int b = 0; b < E.n_sess; ++b) {
+            Slot& sl = slots[(size_t) b];
+            if (!sl.active) continue;
+            std::printf("BDONE %d %lld error %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
+            sl.active = false;
+            E.sess[(size_t) b].active = false;
+        }
+        n_active = 0;
+        std::printf("ERR EngineBuilder step guard: %s\n", reason);
+        std::fflush(stdout);
+    }
+
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
     void poll_control() {
-        std::lock_guard<std::mutex> lk(mu);
-        for (auto it = lines.begin(); it != lines.end();) {
+        std::lock_guard<std::mutex> lk(in->mu);
+        for (auto it = in->lines.begin(); it != in->lines.end();) {
             if (it->rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(it->c_str() + 6);
                 if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-                it = lines.erase(it);
+                it = in->lines.erase(it);
             } else if (it->rfind("BYIELD", 0) == 0) {   // (a read here does not give way: the server then goes on)
-                it = lines.erase(it);
+                it = in->lines.erase(it);
             } else {
                 ++it;
             }
@@ -4807,6 +4830,18 @@ struct Serve {
             gr[(size_t) i] = {act[(size_t) i], cand[(size_t) i] ? 2 : 1, {sl.x, sl.draft}};
             row0[(size_t) i] = T;
             T += gr[(size_t) i].n;
+        }
+        if (E.builder_plan) {
+            strata::execution::RuntimeStepState st{};
+            st.active_sequences = S;
+            st.staged_writers = S;
+            st.step_verify_rows = T;
+            st.step_proposal_rows = T - S;
+            const auto guard = strata::execution::check_runtime_step(E.builder_plan, st);
+            if (!guard) {
+                abort_builder_violation(guard.reason);
+                return;
+            }
         }
         E.run_rows(gr.data(), S, true);
         // the picks: emit, decide how many rows each slot keeps
@@ -4915,6 +4950,18 @@ struct Serve {
         for (int b = 0; b < E.n_sess; ++b)
             if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
         if (rows.empty()) return;
+        if (E.builder_plan) {
+            strata::execution::RuntimeStepState st{};
+            st.active_sequences = static_cast<int>(rows.size());
+            st.staged_writers = static_cast<int>(rows.size());
+            st.step_verify_rows = static_cast<int>(rows.size());
+            st.step_proposal_rows = 0;
+            const auto guard = strata::execution::check_runtime_step(E.builder_plan, st);
+            if (!guard) {
+                abort_builder_violation(guard.reason);
+                return;
+            }
+        }
         E.step_rows(rows.data(), (int) rows.size());
         const size_t Nb = (size_t) E.m->g.n_embd * 4;
         for (size_t r = 0; r < rows.size(); ++r) {
@@ -5088,7 +5135,7 @@ struct Serve {
             const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, ir);
             if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
         }
-        stop.store(false);
+        in->stop.store(false);
         // ---- the session: the held state continues when the request extends it (or resumes from a GDN checkpoint)
         const int s = adm ? slot : pick_session(ids, ir.imgs);
         Engine::Sess& ss = E.sess[(size_t) s];
@@ -5140,13 +5187,15 @@ struct Serve {
             if (n_active > 0 && done < fresh) {
                 poll_control();
                 // the slots decoding go on between a read's chunks (the last chunk's
-                for (int w = 0; w < read_windows && n_active > 0; ++w) window();   // logits must stay for the first token)
+                for (int w = 0; w < read_windows && n_active > 0 && !fatal_error; ++w) window();   // logits must stay for the first token)
             } else {
                 poll_control();
             }
-            if (stop.load() && done < fresh) { cancelled = true; return false; }
+            if (fatal_error) return false;
+            if (in->stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         });
+        if (fatal_error) return;
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;
@@ -5190,7 +5239,7 @@ struct Serve {
             std::printf("T %d\n", nx);
             ++produced;
             hist.push_back(nx);
-            const char* fin = is_eos(nx) ? "stop" : stop.load() ? "cancel" : max_new <= 1 ? "length"
+            const char* fin = is_eos(nx) ? "stop" : in->stop.load() ? "cancel" : max_new <= 1 ? "length"
                               : E.pos + 1 > E.ctx ? "length" : nullptr;
             const bool cont = fin == nullptr;
             std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
@@ -5230,13 +5279,16 @@ struct Serve {
                 hist.push_back(t);
                 if (is_eos(t)) { finish = "stop"; return false; }
                 if (produced >= max_new) return false;
-                if (stop.load()) { finish = "cancel"; return false; }
+                if (in->stop.load()) { finish = "cancel"; return false; }
                 return true;
             };
             if (!emit(nx)) break;
-            if (n_active > 0) window();
+            if (n_active > 0) {
+                window();
+                if (fatal_error) return;
+            }
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
+                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &in->stop);
                 offered += E.mtp_d;
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
@@ -5283,48 +5335,69 @@ struct Serve {
         if (E.expert_info.experts > 0) std::fputs(strata::qwen35::expert_info_line(E.expert_info).c_str(), stdout);   // #5012
         std::printf("READY %d stop\n", E.ctx);
         std::fflush(stdout);
-        std::thread reader([&] {
+        std::shared_ptr<StdinState> st = in;
+        std::thread reader([st] {
             std::string l;
             while (std::getline(std::cin, l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { stop.store(true); continue; }
-                std::lock_guard<std::mutex> lk(mu);
-                lines.push_back(l);
-                cv.notify_one();
+                if (l == "STOP") { st->stop.store(true); continue; }
+                if (l == "QUIT") {
+                    std::lock_guard<std::mutex> lk(st->mu);
+                    st->lines.push_back(l);
+                    st->eof = true;
+                    st->cv.notify_one();
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(st->mu);
+                st->lines.push_back(l);
+                st->cv.notify_one();
             }
-            std::lock_guard<std::mutex> lk(mu);
-            eof = true;
-            cv.notify_one();
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->eof = true;
+            st->cv.notify_one();
         });
         reader.detach();
         for (;;) {
+            if (fatal_error) return 2;
             std::string line;
             bool have = false;
             {
-                std::unique_lock<std::mutex> lk(mu);
-                if (n_active == 0) cv.wait(lk, [&] { return eof || !lines.empty(); });
-                if (!lines.empty()) {
-                    line = lines.front();
-                    lines.pop_front();
+                std::unique_lock<std::mutex> lk(in->mu);
+                if (n_active == 0) in->cv.wait(lk, [&] { return in->eof || !in->lines.empty(); });
+                if (!in->lines.empty()) {
+                    line = in->lines.front();
+                    in->lines.pop_front();
                     have = true;
                 } else if (n_active == 0) {
                     return 0;
                 }
             }
-            if (!have) { window(); continue; }
+            if (!have) {
+                window();
+                if (fatal_error) return 2;
+                continue;
+            }
             if (line.empty()) continue;
-            if (line.rfind("BSTOP ", 0) == 0) {
+            if (line == "QUIT") {
+                for (Slot& sl : slots)
+                    if (sl.active) sl.stop = true;
+                if (n_active == 0) return 0;
+            } else if (line.rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(line.c_str() + 6);
                 if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
             } else if (line.rfind("BYIELD", 0) == 0) {
                 // (a read that has ended)
             } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
                 request(line);
+                if (fatal_error) return 2;
             } else {
-                std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
+                std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...> | STOP | QUIT\n");
                 std::fflush(stdout);
             }
-            if (n_active > 0) window();
+            if (n_active > 0) {
+                window();
+                if (fatal_error) return 2;
+            }
         }
     }
 };
@@ -5343,6 +5416,7 @@ int strata::qwen35::run(int argc, char** argv) {
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
+    bool engine_builder = false;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8) or fp4 (q4_0, rotated)
     for (int i = 1; i < argc; ++i) {
@@ -5359,6 +5433,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--gpu") (void) next();   // applied by strata before the switch (CUDA/HIP_VISIBLE_DEVICES)
         else if (a == "--greedy") {}            // --tokens decodes greedily here anyway
         else if (a == "--serve") serve_mode = true;
+        else if (a == "--engine-builder") engine_builder = true;
         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
         else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 0 : std::atoi(v.c_str()); }
         else if (a == "--tokens") tokens = next();
@@ -5412,7 +5487,7 @@ int strata::qwen35::run(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
-                         "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
+                         "       (--serve [--engine-builder] | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
         }
@@ -5453,6 +5528,10 @@ int strata::qwen35::run(int argc, char** argv) {
 #endif
         }
     }
+    if (engine_builder && (!serve_mode || batch < 0 || batch > Engine::kVerify)) {
+        std::fprintf(stderr, "strata-q36: --engine-builder needs --serve with at most %d sessions\n", Engine::kVerify);
+        return 2;
+    }
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
     Model m;
@@ -5462,6 +5541,28 @@ int strata::qwen35::run(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
+    }
+    const auto q36_kv_format = [](int mode) -> strata::memory::KvFormat {
+        switch (mode) {
+        case KV_FP16: return strata::memory::KvFormat::Fp16;
+        case KV_INT8: return strata::memory::KvFormat::Int8;
+        case KV_Q4:   return strata::memory::KvFormat::Q4_0;
+        default:      return strata::memory::KvFormat::Fp32;
+        }
+    };
+    const bool want_batch_mtp = strata::qwen35::batch_mtp_requested(batch_mtp, std::getenv("STRATA_BATCH_MTP"));
+    strata::execution::ExecutionSchedule planned_exec{};
+    if (engine_builder) {
+        constexpr auto backend = strata::qwen35::serve_backend();
+        planned_exec = strata::qwen35::serve_plan(backend, std::max(1, batch), m.has_mtp, mtp_d,
+                                                  want_batch_mtp, q36_kv_format(kv_mode));
+        if (!planned_exec) {
+            std::fprintf(stderr, "strata-q36: EngineBuilder: %s\n", planned_exec.error);
+            return 2;
+        }
+        batch = planned_exec.sequences;
+        std::fprintf(stderr, "strata-q36: EngineBuilder: %d sessions, %d decode rows, %d verify rows\n",
+                     batch, planned_exec.decode_rows, planned_exec.verify_rows);
     }
     Engine E;
     E.kv_mode = kv_mode;
@@ -5556,8 +5657,25 @@ int strata::qwen35::run(int argc, char** argv) {
     E.mtp_d = m.has_mtp ? mtp_d : 0;
     if (draft_vocab < 0 && std::getenv("STRATA_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("STRATA_Q36_DRAFT_VOCAB"));
     E.draft_n = std::max(0, draft_vocab);
-    E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
+    E.bmtp = want_batch_mtp && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
+    if (engine_builder) {
+        strata::execution::AllocationSnapshot alloc{};
+        alloc.allocated_sequences = E.n_sess;
+        alloc.allocated_decode_writers = E.n_sess;
+        alloc.allocated_verify_rows = Engine::kVerify;
+        alloc.allocated_kv = q36_kv_format(E.kv_mode);
+        alloc.drafter_loaded = (E.mtp_d > 0 && (E.n_sess == 1 || E.bmtp))
+            ? strata::execution::DrafterKind::mtp
+            : strata::execution::DrafterKind::none;
+        alloc.drafter_max_tokens = E.n_sess > 1 ? (E.bmtp ? 1 : 0) : E.mtp_d;
+        const auto rec = strata::execution::reconcile_allocation(planned_exec, alloc);
+        if (!rec) {
+            std::fprintf(stderr, "strata-q36: EngineBuilder post-allocation check failed: %s\n", rec.reason);
+            return 2;
+        }
+        E.builder_plan = planned_exec;
+    }
     if (warm) E.warmup();
     if (serve_mode) return serve(E);
     if (bench_pp > 0 || bench_tg > 0) {
