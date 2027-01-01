@@ -208,5 +208,49 @@ class RestoreReasoningToolCall(unittest.TestCase):
         self.assertIn("<think>\nplan the call\n</think>", prompt)
 
 
+class RestoreReasoningInklingEffortEnd(unittest.TestCase):
+    """INK-32: Inkling-2-Mini with effort_position='end' appends a 90-char effort tail after the question,
+    yet prior turns' reasoning must still be restored across multi-turn chats."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.engine = MockEngine(
+            cls.tok,
+            "<|message_model|><|content_thinking|>deep inkling thought<|end_message|>"
+            "<|message_model|><|content_text|>inkling reply<|end_message|><|content_model_end_sampling|>",
+            max_context=16384,
+        )
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "tests/data/inkling/chat_template.jinja"))
+        cls.svc.inkling = True
+        cls.svc.effort_end = True
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def test_inkling_effort_end_restores_prior_thinking(self):
+        def post(messages):
+            req = urllib.request.Request(
+                self.base + "/v1/chat/completions",
+                data=json.dumps({"messages": messages, "reasoning_effort": "high"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
+                r.read()
+            return self.tok.decode(self.engine.last_prompt)
+
+        post([{"role": "user", "content": "q1"}])
+        prompt = post([
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "inkling reply"},
+            {"role": "user", "content": "q2"},
+        ])
+        self.assertIn("<|content_thinking|>deep inkling thought<|end_message|>", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

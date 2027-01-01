@@ -20,6 +20,20 @@ you trust can check it. Where Strata does less than you might hope, the page say
 - **In its default mode the coding agent asks before it changes anything**, and once per chat before its first web search or web page.
 - **The code is open.** Anyone can read it, and security problems go to [SECURITY.md](../.github/SECURITY.md).
 
+## Official download sources
+
+Strata has **no standalone website**. Official releases, installers, containers, and model packages are published **only**
+at:
+
+- **GitHub repository and releases:** [github.com/Niko1221/Strata/releases](https://github.com/Niko1221/Strata/releases) (installers, `install.sh`, `install.ps1`, signed update feeds, and engine packages)
+- **Windows WinGet:** `Niko1221.Strata`
+- **Container images (GHCR):** `ghcr.io/niko1221/strata`
+- **Model repositories:** [huggingface.co/strata-engine](https://huggingface.co/strata-engine) and the SHA-256-pinned Hugging Face and ModelScope repositories checked automatically by Strata
+
+Any lookalike website claiming to offer Strata downloads (such as `strata-ai[.]net`) is **unofficial and unaffiliated**;
+impersonation sites have been reported spreading malware. Never run shell or PowerShell commands copied from unofficial
+websites or unknown issue-tracker comments.
+
 ## Does Strata phone home?
 
 No. A search of the app, the Terminal, the engine server and the installers found no analytics library, no crash

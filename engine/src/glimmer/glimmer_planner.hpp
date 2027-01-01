@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -22,11 +23,13 @@ namespace strata::glimmer {
 
 inline constexpr int kGlimmerLayers = 52;
 inline constexpr int kGlimmerGlobalLayers = 13;
+inline constexpr int kGlimmerMaxGpus = 8;
 inline constexpr int kGlimmerSwaLayers = 39;
 inline constexpr int kGlimmerFfnGroups = 78;
 inline constexpr int kGlimmerKvHeads = 2;
 inline constexpr int kGlimmerHeadDim = 128;
 inline constexpr int kGlimmerSwaWindow = 2048;
+inline constexpr int kGlimmerSlotPiece = 1024;   // largest prompt piece with 2..15 concurrent slots (#11809)
 inline constexpr int kGlimmerGlobalPageTokens = 64;
 
 inline constexpr uint64_t kMiB = 1024ull * 1024ull;
@@ -190,14 +193,15 @@ inline bool glimmer_qtype_benefits_from_bitplane_head(int qtype) noexcept {
     }
 }
 
-// Compute workspace / activation scratch budget scaled consistently with prefill chunk size.
+// Compute workspace / activation scratch budget calibrated to actual engine allocations
+// (~110 MiB fixed + ~360 KiB/tok activation buffers + safety cushion; GL-04).
 inline uint64_t estimate_prefill_scratch_bytes(int prefill_chunk) noexcept {
-    if (prefill_chunk <= 64)   return 224ull * kMiB;
-    if (prefill_chunk <= 128)  return 320ull * kMiB;
-    if (prefill_chunk <= 256)  return 448ull * kMiB;
-    if (prefill_chunk <= 512)  return 576ull * kMiB;
-    if (prefill_chunk <= 1024) return 704ull * kMiB;
-    if (prefill_chunk <= 2048) return 1024ull * kMiB;
+    if (prefill_chunk <= 64)   return 160ull * kMiB;
+    if (prefill_chunk <= 128)  return 192ull * kMiB;
+    if (prefill_chunk <= 256)  return 256ull * kMiB;
+    if (prefill_chunk <= 512)  return 352ull * kMiB;
+    if (prefill_chunk <= 1024) return 544ull * kMiB;
+    if (prefill_chunk <= 2048) return 928ull * kMiB;
     return 1664ull * kMiB; // 4096-token chunk
 }
 
@@ -246,7 +250,7 @@ inline GlimmerArchClass classify_cuda_arch(int sm_major, int sm_minor, int sm_co
     if (sm >= 80)  return GlimmerArchClass::Ampere;
     if (sm >= 75)  return GlimmerArchClass::Turing;
     if (sm >= 70)  return GlimmerArchClass::Volta;
-    if (sm >= 61)  return GlimmerArchClass::Pascal;
+    if (sm >= 60)  return GlimmerArchClass::Pascal;
     return GlimmerArchClass::Unknown;
 }
 
@@ -280,6 +284,14 @@ inline double kv_bytes_per_token_per_layer(GlimmerKvFormat fmt) noexcept {
 // WDDM / Linux driver safety reserve for discrete GPUs.
 inline uint64_t glimmer_vram_safety_reserve(uint64_t vram_bytes, bool is_uma, bool is_windows = false) noexcept {
     if (is_uma) return 6ull * kGiB; // UMA uses MemAvailable - 6 GiB
+    // #11621: Optional GLIMMER_VRAM_RESERVE_MIB (>= 64, strict digits) overrides fixed reserve for headless cards.
+    if (const char* e = std::getenv("GLIMMER_VRAM_RESERVE_MIB"); e && *e) {
+        char* end = nullptr;
+        const long mib = std::strtol(e, &end, 10);
+        if (end != e && *end == '\0' && mib >= 64 && mib <= 131072) {
+            return static_cast<uint64_t>(mib) * kMiB;
+        }
+    }
     const double gib = static_cast<double>(vram_bytes) / static_cast<double>(kGiB);
     if (is_windows) {
         // Windows WDDM reserves DWM + VidMm + cuBLASLt/graph overhead; keeping extra headroom on
@@ -295,8 +307,18 @@ inline uint64_t glimmer_vram_safety_reserve(uint64_t vram_bytes, bool is_uma, bo
     return 1024ull * kMiB; // 16-32 GB+
 }
 
+// Effective VRAM reserve combining OS safety reserve with optional CLI work reserve (#12760)
+// or explicit headless override (#11621).
+inline uint64_t glimmer_effective_vram_reserve(uint64_t vram_bytes, bool is_uma, bool is_windows,
+                                               uint64_t override_bytes, bool is_floor = true) noexcept {
+    const uint64_t base = glimmer_vram_safety_reserve(vram_bytes, is_uma, is_windows);
+    if (override_bytes == 0ull) return base;
+    if (is_uma) return std::max(base, override_bytes);
+    return is_floor ? std::max(base, override_bytes) : override_bytes;
+}
+
 struct GlimmerPlacementRequest {
-    uint64_t vram_bytes[2] = {0, 0};
+    uint64_t vram_bytes[kGlimmerMaxGpus] = {};
     int n_gpus = 1;
     int sm_major = 12;
     int sm_minor = 0;
@@ -329,6 +351,12 @@ struct GlimmerPlacementRequest {
     bool has_vision = false;
     bool selective_cpu_split = false;  // when true, concentrate CPU FFN groups on fewer layers
     GlimmerArchClass arch_override = GlimmerArchClass::Unknown;
+    GlimmerKvFormat swa_kv_override = GlimmerKvFormat::Auto;
+    int swa_window = kGlimmerSwaWindow;
+    int effective_chunk = 0;           // 0 until backend resolves CLI/env/device limits (#12364)
+    bool reserve_rollback = false;     // #12364: include optional 2048-tok SWA rollback slack in budget
+    uint64_t vram_reserve_override_bytes = 0; // >0: CLI work reserve (#12760) or headless override (#11621)
+    bool vram_reserve_is_floor = true;        // true: max(safety, override) for --vram-reserve-mib; false: exact
 };
 
 struct GlimmerPlacementPlan {
@@ -343,7 +371,7 @@ struct GlimmerPlacementPlan {
     uint64_t vram_safety_reserve_bytes = 0;
     uint64_t pinned_soft_reserve_bytes = 640ull * kMiB;
     uint64_t pinned_hard_reserve_bytes = 160ull * kMiB;
-    uint64_t usable_vram_bytes[2] = {0, 0};
+    uint64_t usable_vram_bytes[kGlimmerMaxGpus] = {};
 
     // KV configuration.
     GlimmerKvFormat swa_kv_format = GlimmerKvFormat::Fp16;
@@ -357,6 +385,8 @@ struct GlimmerPlacementPlan {
     uint64_t global_kv_ssd_tier2_bytes = 0;
     int kv_resident_layers = kGlimmerGlobalLayers; // 0..13 global NoPE layers in VRAM; remainder in host-mapped RAM
     uint64_t pinned_kv_budget_bytes = 0;           // Max pinned host RAM for mapped global KV before pageable fallback
+    bool swa_rollback = false;                     // #12364: whether optional 2048-tok SWA rollback slack was budgeted
+    uint64_t chunk_1024_shortfall_bytes = 0;       // GL-04: missing VRAM bytes to reach chunk=1024 when chosen < 1024
 
     // Optional subsystems.
     bool draft_enabled = true;
@@ -376,6 +406,8 @@ struct GlimmerPlacementPlan {
 
     // Dual-GPU byte-balanced layer cut: GPU 0 holds [0, split_layer), GPU 1 holds [split_layer, 52).
     int split_layer = kGlimmerLayers;
+    // 3..8 cards: the card of each layer (consecutive layers, every card at least one).
+    std::array<int, kGlimmerLayers> layer_dev{};
 
     // Human-readable diagnostic summary.
     std::string note;
@@ -402,10 +434,17 @@ inline uint64_t estimate_swa_kv_bytes(int swa_ring_tokens, int parallel,
     return static_cast<uint64_t>(bytes + 0.5);
 }
 
+// What one request still allocates on a card after the weights: KV cache of its layers, scratch, and the drafter's buffers on the last card.
+inline uint64_t glimmer_card_work_bytes(const GlimmerPlacementPlan& plan, int n_layers, int chunk, bool last_card) noexcept {
+    return plan.global_kv_vram_bytes / kGlimmerGlobalLayers * static_cast<uint64_t>(std::min(n_layers, kGlimmerGlobalLayers)) +
+           plan.swa_kv_bytes / kGlimmerSwaLayers * static_cast<uint64_t>(n_layers) + estimate_prefill_scratch_bytes(chunk) +
+           (last_card ? 256ull * kMiB : 0ull);
+}
+
 // Computes the whole-PC placement plan without silently shrinking ctx or parallel.
 inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest& req) {
     GlimmerPlacementPlan plan;
-    const int n_gpus = std::clamp(req.n_gpus, 1, 2);
+    const int n_gpus = std::clamp(req.n_gpus, 1, kGlimmerMaxGpus);
     plan.ctx = std::clamp(req.requested_ctx, 4096, 1048576);
     plan.parallel = std::clamp(req.requested_parallel, 1, 64);
 
@@ -425,17 +464,21 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         const uint64_t base = (has_bios_carveout || req.host_ram_available_bytes == 0)
                                   ? req.vram_bytes[0]
                                   : req.host_ram_available_bytes;
-        plan.vram_safety_reserve_bytes = 6ull * kGiB;
+        plan.vram_safety_reserve_bytes = glimmer_effective_vram_reserve(
+            base, true, req.is_windows, req.vram_reserve_override_bytes, req.vram_reserve_is_floor);
         plan.usable_vram_bytes[0] =
             (base > plan.vram_safety_reserve_bytes) ? (base - plan.vram_safety_reserve_bytes) : 0;
     } else {
-        plan.vram_safety_reserve_bytes = glimmer_vram_safety_reserve(req.vram_bytes[0], false, req.is_windows);
+        plan.vram_safety_reserve_bytes = glimmer_effective_vram_reserve(
+            req.vram_bytes[0], false, req.is_windows, req.vram_reserve_override_bytes, req.vram_reserve_is_floor);
         for (int d = 0; d < n_gpus; ++d) {
-            const uint64_t res = glimmer_vram_safety_reserve(req.vram_bytes[d], false, req.is_windows);
+            const uint64_t res = glimmer_effective_vram_reserve(
+                req.vram_bytes[d], false, req.is_windows, req.vram_reserve_override_bytes, req.vram_reserve_is_floor);
             plan.usable_vram_bytes[d] = (req.vram_bytes[d] > res) ? (req.vram_bytes[d] - res) : 0;
         }
     }
-    const uint64_t total_usable_vram = plan.usable_vram_bytes[0] + plan.usable_vram_bytes[1];
+    uint64_t total_usable_vram = 0;
+    for (int d = 0; d < n_gpus; ++d) total_usable_vram += plan.usable_vram_bytes[d];
 
     // 2. Host Selector placement (<= 16 GB VRAM discrete).
     if (!req.is_uma && req.vram_bytes[0] > 0 && req.vram_bytes[0] <= 16ull * kGiB + 512ull * kMiB) {
@@ -490,7 +533,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         req.head_and_norms_bytes + sum_non_ffn +
         (plan.draft_enabled ? (req.draft_bytes + (plan.selector_on_host ? 0ull : req.selector_bytes)) : 0ull);
 
-    // 7. Compact SWA ring size (2048 + chunk) & auto SWA KV format.
+    // 7. Compact SWA ring size (swa_window + write_tokens) & auto SWA KV format (#12364).
     // Keep SWA KV in FP16 whenever parallel <= 32 AND total usable VRAM permits >= 3 GiB of
     // global KV pool after FP16 SWA (avoids Q8_0 1-ULP chunk rounding drift at C=32 on 32 GB GPUs).
     // Only drop SWA to Q8_0 when parallel > 32 or VRAM is tight.
@@ -502,7 +545,19 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         fixed_no_swa_scratch + sum_ffn + estimate_prefill_scratch_bytes(plan.prefill_chunk) > total_usable_vram) {
         plan.prefill_chunk = 128;
     }
-    plan.swa_ring_tokens = kGlimmerSwaWindow + plan.prefill_chunk; // base: 2304 (single) or 2064 (batch)
+    const int ctx = std::max(64, req.requested_ctx);
+    if (req.effective_chunk > 0) {
+        plan.prefill_chunk = std::min(ctx, std::clamp(req.effective_chunk, 64, 8192));
+    }
+    plan.swa_rollback = req.reserve_rollback && plan.parallel <= 4 &&
+                        plan.prefill_chunk >= 256 && std::min(ctx, req.swa_window) >= 256;
+    // Use the exact same geometry for SWA format selection, candidate chunks, and final placement (#12364/#11809).
+    const auto ring_tokens = [&](int chunk) {
+        int write = (plan.parallel >= 16) ? std::min(chunk, 64) : chunk;
+        if (plan.swa_rollback) write = std::max(write, 2048);
+        return (req.swa_window > 0 && req.swa_window < ctx - write) ? (req.swa_window + write) : ctx;
+    };
+    plan.swa_ring_tokens = ring_tokens(plan.prefill_chunk);
     const uint64_t swa_fp16_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, GlimmerKvFormat::Fp16);
     const uint64_t base_scratch_bytes = estimate_prefill_scratch_bytes(plan.prefill_chunk);
     const uint64_t need_with_fp16_swa = fixed_no_swa_scratch + sum_ffn + swa_fp16_bytes + base_scratch_bytes;
@@ -512,7 +567,9 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         (has_model_weights || (swa_fp16_bytes * 100ull <= total_usable_vram * 15ull));
     const bool use_swa_q8 = (plan.parallel > 32) ||
                             (plan.parallel > 1 && !fp16_swa_has_3gib_global_kv);
-    plan.swa_kv_format = use_swa_q8 ? GlimmerKvFormat::Q8_0 : GlimmerKvFormat::Fp16;
+    plan.swa_kv_format = (req.swa_kv_override != GlimmerKvFormat::Auto)
+                             ? req.swa_kv_override
+                             : (use_swa_q8 ? GlimmerKvFormat::Q8_0 : GlimmerKvFormat::Fp16);
     plan.swa_kv_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, plan.swa_kv_format);
     uint64_t fixed_vram = fixed_no_swa_scratch + plan.swa_kv_bytes + base_scratch_bytes;
 
@@ -540,39 +597,52 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     }
     plan.global_kv_total_bytes = estimate_global_kv_bytes(plan.ctx, plan.parallel, plan.global_kv_format);
 
-    // 8b. Dynamic single-sequence prefill chunk scaling based on real VRAM headroom.
-    // Cuts weight dequant passes by 4x-8x on 16-128 GB GPUs while keeping 8-12 GB cards at chunk=256.
-    if (plan.parallel == 1) {
-        const uint64_t base_need = fixed_vram + sum_ffn + plan.global_kv_total_bytes;
-        const uint64_t base_headroom = (total_usable_vram > base_need) ? (total_usable_vram - base_need) : 0ull;
+    // 8b. Unified monotonic prefill chunk planner based on calculated VRAM need + platform margin (GL-04/#11064/#11809).
+    // Eliminates inverted BwSmall walls and unlocks 512/1024/2048/4096 chunks on 16-128 GB GPUs (and up to 1024 for 2..15 slots).
+    if (plan.parallel < 16 && req.effective_chunk <= 0) {
+        const bool slots = (plan.parallel > 1);
         constexpr int kCandidates[5] = {4096, 2048, 1024, 512, 256};
         int wddm_chunk_cap = 4096;
+        if (plan.arch == GlimmerArchClass::BwSmall) {
+            // Measured on RTX 5060 Ti 16 GB (36 SMs, smaller L2 than BwBig 170+ SMs):
+            // chunk=2048 beats chunk=4096 by +4.7-5.7% at 4K/8K prefill while saving 736 MiB scratch VRAM!
+            wddm_chunk_cap = 2048;
+        }
         if (req.is_windows && glimmer_arch_is_hip(plan.arch)) {
             wddm_chunk_cap = (plan.arch == GlimmerArchClass::Rdna4) ? 1024
                            : (plan.arch == GlimmerArchClass::Rdna2) ? 256
                                                                     : 512;
+        } else if (plan.arch == GlimmerArchClass::Rdna2 && req.vram_bytes[0] > 0 &&
+                   req.vram_bytes[0] <= 13ull * kGiB) {
+            // 12 GB RDNA2 (e.g. RX 6700 XT): keep chunk<=512 so direct_iq_repack retains
+            // ~576 MiB of VRAM for repacked IQ matrices (wins BOTH 4K prefill and decode!).
+            wddm_chunk_cap = std::min(wddm_chunk_cap, 512);
         }
-        int chosen_chunk = 256;
+        int chosen_chunk = plan.prefill_chunk;
         for (int cand : kCandidates) {
-            if (cand > wddm_chunk_cap) continue;
-            const uint64_t min_headroom =
-                (cand == 4096) ? ((plan.arch == GlimmerArchClass::BwSmall) ? (2560ull * kMiB) :
-                                  (plan.arch == GlimmerArchClass::Ampere)  ? (6ull * kGiB) : (10ull * kGiB)) :
-                (cand == 2048) ? ((plan.arch == GlimmerArchClass::BwSmall) ? (1536ull * kMiB) : (6ull * kGiB)) :
-                (cand == 1024) ? (2560ull * kMiB) :
-                (cand == 512)  ? (1024ull * kMiB) : 0ull;
-            if (base_headroom < min_headroom) continue;
-            const uint64_t cand_swa = estimate_swa_kv_bytes(kGlimmerSwaWindow + cand, 1, plan.swa_kv_format);
+            if (cand > wddm_chunk_cap || (slots && (cand > kGlimmerSlotPiece || cand < 512))) continue;
+            const uint64_t post_margin = req.is_windows
+                ? ((cand >= 2048) ? (768ull * kMiB) :
+                   (cand >= 1024) ? (512ull * kMiB) :
+                   (cand >= 512)  ? (256ull * kMiB) : 0ull)
+                : ((cand >= 2048) ? (512ull * kMiB) :
+                   (cand >= 1024) ? (256ull * kMiB) :
+                   (cand >= 512)  ? (128ull * kMiB) : 0ull);
+            const uint64_t cand_swa = estimate_swa_kv_bytes(ring_tokens(cand), plan.parallel, plan.swa_kv_format);
             const uint64_t cand_scratch = estimate_prefill_scratch_bytes(cand);
             const uint64_t cand_need = fixed_no_swa_scratch + cand_swa + cand_scratch +
                                        sum_ffn + plan.global_kv_total_bytes;
-            if (total_usable_vram >= cand_need) {
+            if (cand == 1024 && total_usable_vram < cand_need + post_margin) {
+                plan.chunk_1024_shortfall_bytes = (cand_need + post_margin) - total_usable_vram;
+            }
+            if (total_usable_vram >= cand_need + post_margin) {
                 chosen_chunk = cand;
                 break;
             }
         }
+        if (chosen_chunk >= 1024) plan.chunk_1024_shortfall_bytes = 0;
         plan.prefill_chunk = chosen_chunk;
-        plan.swa_ring_tokens = kGlimmerSwaWindow + plan.prefill_chunk;
+        plan.swa_ring_tokens = ring_tokens(plan.prefill_chunk);
         plan.swa_kv_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, plan.swa_kv_format);
         fixed_vram = fixed_no_swa_scratch + plan.swa_kv_bytes +
                      estimate_prefill_scratch_bytes(plan.prefill_chunk);
@@ -641,7 +711,16 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         plan.kv_resident_layers = kGlimmerGlobalLayers;
         plan.global_kv_vram_bytes = plan.global_kv_total_bytes;
         plan.cpu_ffn_groups.fill(0);
-        const uint64_t free_after_all = vram_after_fixed - (sum_ffn + plan.global_kv_total_bytes);
+        uint64_t free_after_all = vram_after_fixed - (sum_ffn + plan.global_kv_total_bytes);
+        // Headroom-aware GPU selector promotion on <=16 GB cards (#12548): when all weights + KV fit
+        // with >= selector + 256 MiB spare VRAM, keep the DFlash-2 selector on GPU to unlock Tree-16
+        // and the zero-sync CUDA Conditional Graph speculative loop.
+        if (plan.selector_on_host && !glimmer_arch_is_hip(plan.arch) && plan.draft_enabled &&
+            req.selector_bytes > 0 && free_after_all >= req.selector_bytes + 256ull * kMiB) {
+            plan.selector_on_host = false;
+            fixed_vram += req.selector_bytes;
+            free_after_all -= req.selector_bytes;
+        }
         plan.enable_bitplane_head = supports_bp_head && bp_qtype_ok && (free_after_all >= 1536ull * kMiB);
     } else if (plan.parallel > 1) {
         // Multi-request paged KV batching (C2..C64): keep ALL FFN weights 100% GPU-resident whenever possible.
@@ -818,6 +897,61 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     } else {
         plan.split_layer = kGlimmerLayers;
     }
+    if (n_gpus > 2) {
+        // Equal layer counts keep the pipeline balanced; the tail also holds the head and the drafter, so it takes fewer when short.
+        const uint64_t tail_overhead = req.head_and_norms_bytes + (plan.draft_enabled ? req.draft_bytes : 0) + 1ull * kGiB;
+        double share[kGlimmerMaxGpus] = {}, total = 0.0;
+        uint64_t room[kGlimmerMaxGpus] = {};   // memory each card has for its layers
+        for (int d = 0; d < n_gpus; ++d) {
+            uint64_t u = plan.usable_vram_bytes[d];
+            if (d == n_gpus - 1) u = (u > tail_overhead) ? (u - tail_overhead) : 0ull;
+            room[d] = u;
+            share[d] = static_cast<double>(u);
+            total += share[d];
+        }
+        for (int pass = 0; pass < n_gpus; ++pass) {   // no card above the mean of the rest: spare memory does not make a card faster
+            const double mean = total / n_gpus;
+            total = 0.0;
+            for (int d = 0; d < n_gpus; ++d) { share[d] = std::min(share[d], mean); total += share[d]; }
+        }
+        int start = 0;
+        double acc = 0.0;
+        for (int d = 0; d < n_gpus; ++d) {
+            acc += share[d];
+            int end = (d == n_gpus - 1) ? kGlimmerLayers
+                                        : static_cast<int>(acc / std::max(1.0, total) * kGlimmerLayers + 0.5);
+            end = std::clamp(end, start + 1, kGlimmerLayers - (n_gpus - 1 - d));
+            for (int l = start; l < end; ++l) plan.layer_dev[static_cast<size_t>(l)] = d;
+            start = end;
+        }
+        // The even split above can give a small card next to big ones more layers than it holds: when the layers fit in
+        // all the cards together, move the boundaries so no card is over its room (forward, then backward for the tail).
+        uint64_t layer_b[kGlimmerLayers] = {}, need = 0, have = 0;
+        for (int l = 0; l < kGlimmerLayers; ++l) {
+            const uint64_t cpu_b = (ffn_b[l] * static_cast<uint64_t>(plan.cpu_ffn_groups[l])) / static_cast<uint64_t>(kGlimmerFfnGroups);
+            layer_b[l] = non_ffn_b[l] + (ffn_b[l] - cpu_b);
+            need += layer_b[l];
+        }
+        for (int d = 0; d < n_gpus; ++d) have += room[d];
+        if (need <= have) {
+            auto load = [&](int d) {
+                uint64_t b = 0;
+                for (int l = 0; l < kGlimmerLayers; ++l) if (plan.layer_dev[static_cast<size_t>(l)] == d) b += layer_b[l];
+                return b;
+            };
+            auto last_of = [&](int d) { int r = -1; for (int l = 0; l < kGlimmerLayers; ++l) if (plan.layer_dev[static_cast<size_t>(l)] == d) r = l; return r; };
+            auto first_of = [&](int d) { for (int l = 0; l < kGlimmerLayers; ++l) if (plan.layer_dev[static_cast<size_t>(l)] == d) return l; return -1; };
+            // forward: a card over its room hands its last layers to the next card (which may pass them on);
+            // backward: the same towards the previous cards, so layers pushed onto the tail can travel back to free room.
+            for (int d = 0; d + 1 < n_gpus; ++d)
+                while (load(d) > room[d] && first_of(d) != last_of(d)) plan.layer_dev[static_cast<size_t>(last_of(d))] = d + 1;
+            for (int d = n_gpus - 1; d > 0; --d)
+                while (load(d) > room[d] && first_of(d) != last_of(d)) plan.layer_dev[static_cast<size_t>(first_of(d))] = d - 1;
+            for (int d = 0; d + 1 < n_gpus; ++d)   // a last forward pass, only into cards with room left
+                while (load(d) > room[d] && first_of(d) != last_of(d) && load(d + 1) + layer_b[last_of(d)] <= room[d + 1])
+                    plan.layer_dev[static_cast<size_t>(last_of(d))] = d + 1;
+        }
+    }
 
     plan.note = std::string("arch=") + glimmer_arch_name(plan.arch) +
                 " swa_kv=" + glimmer_kv_format_name(plan.swa_kv_format) +
@@ -833,6 +967,29 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
                 " layer_outer=" + (plan.use_layer_outer_prefill ? "1" : "0") +
                 " split=" + std::to_string(plan.split_layer);
     return plan;
+}
+
+// #12364: Re-budget buffers with the finalized chunk size and KV formats.
+// Optional 2048-tok SWA rollback history must NEVER force an avoidable CPU FFN spill
+// or demote a resident global KV layer out of VRAM!
+inline GlimmerPlacementPlan plan_glimmer_buffers(GlimmerPlacementRequest req, int chunk,
+                                                 GlimmerKvFormat global, GlimmerKvFormat swa,
+                                                 bool rollback) {
+    req.effective_chunk = chunk;
+    req.kv_override = global;
+    req.swa_kv_override = swa;
+    req.reserve_rollback = false;
+    auto compact = plan_glimmer_placement(req);
+    if (!rollback || compact.total_cpu_ffn_bytes > 0) {
+        return compact;
+    }
+    req.reserve_rollback = true;
+    auto with_rb = plan_glimmer_placement(req);
+    if (with_rb.swa_rollback &&
+        (with_rb.total_cpu_ffn_bytes > 0 || with_rb.kv_resident_layers < compact.kv_resident_layers)) {
+        return compact;
+    }
+    return with_rb;
 }
 
 } // namespace strata::glimmer

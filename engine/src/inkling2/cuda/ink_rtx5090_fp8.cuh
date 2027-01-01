@@ -13,6 +13,7 @@
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include "ink_sm52_gaps.cuh"   // #12033: __hfma2 shim below sm_53; no-op on sm_53+
 #include <cstdint>
 #include <cstdio>
 #include <unordered_map>
@@ -1325,6 +1326,8 @@ struct Rtx5090Fp8Engine {
     cublasLtHandle_t lt = nullptr;
     bool lt_ok = false;
     bool cache_ready = false;
+    bool ctrl_router_ready = false;
+    bool router_only_ready = false;
 
     void*   d_ws = nullptr;
     size_t  ws_bytes = 32ull << 20;
@@ -1407,6 +1410,116 @@ struct Rtx5090Fp8Engine {
         const unsigned grid = (unsigned)std::min<size_t>(512, std::max<size_t>(1, (n / 4 + 255) / 256));
         k_fp8_absmax_f32<<<grid, 256, 0, st>>>(src, n, d_x_amax);
         k_fp8_quant_f32_padded<<<grid, 256, 0, st>>>(src, n, n, d_x_amax, d_sc, dst);
+    }
+
+    // #12546 (@cobra91): Controllers-only FP8 cache + FP16 router gates (40.5 MiB total) for GGUF / compact cards
+    // where attention weights are not BF16/Q8ROW or where the full 672 MiB attention cache does not fit.
+    // Uses existing hardware cvt.rn.f16x2.e4m3x2 kernels (sm_89+ / RTX 40 & 50). Default-ON; STRATA_INK_CTRL_ROUTER_FP8=0 disables.
+    template <typename ModelT>
+    void init_ctrl_router_only(const ModelT& m, cudaStream_t st, size_t later_bytes = 0) {
+        if (cache_ready || ctrl_router_ready || m.ls_active) return;
+        static const bool en = [] {
+            const char* e = std::getenv("STRATA_INK_CTRL_ROUTER_FP8");
+            return !(e && e[0] == '0');
+        }();
+        if (!en) return;
+        const int cur_cc = m.sm_cc;
+        if (cur_cc < 89) return;
+        const int n_core = m.man.c.core_end - m.man.c.core_start;
+        if (n_core <= 0) return;
+        constexpr size_t kCtrlDnBytes = (size_t)kInkGateRank * (2 * kInkHidden);
+        constexpr size_t kCtrlGfBytes = (size_t)(2 * kInkHidden) * kInkGateRank;
+        constexpr size_t kRPairs = (size_t)kInkExperts * (kInkHidden / 2);
+        const size_t total_w = (size_t)n_core * 4 * (kCtrlDnBytes + kCtrlGfBytes);
+        const size_t router_b = (size_t)m.man.c.n_phys * kRPairs * sizeof(__half2);
+        size_t vf = 0, vt = 0;
+        INK_CK(ink_cuda_mem_info(&vf, &vt, m.primary_gpu));
+        if (vf < total_w + router_b + (256ull << 20) + later_bytes) return;
+
+        static const char* kCN[4] = {"attn", "k", "v", "mlp"};
+        for (int ci = 0; ci < n_core && ci < 12; ++ci) {
+            const std::string p = "model.llm.layers." + std::to_string(m.man.c.core_start + ci);
+            for (int k = 0; k < 4; ++k) {
+                const std::string cp = p + ".controllers." + kCN[k];
+                if (m.tinfo(cp + ".down_weight").fmt != FMT_F32 ||
+                    m.tinfo(cp + ".gain_weight").fmt != FMT_F32 ||
+                    m.tinfo(cp + ".forget_weight").fmt != FMT_F32) return;
+            }
+        }
+        for (int ip = 0; ip < m.man.c.n_phys; ++ip) {
+            if (m.tinfo("model.llm.layers." + std::to_string(ip) + ".mlp.gate.weight").fmt != FMT_F32) return;
+        }
+
+        d_x_amax = dalloc<float>(1);
+        d_w_pool = dalloc<uint8_t>(total_w);
+        d_sc_pool = dalloc<float>(n_core * 8);
+        float* tmp_gf = dalloc<float>(kCtrlGfBytes);
+        size_t w_off = 0;
+        int sc_i = 0;
+        for (int ci = 0; ci < n_core && ci < 12; ++ci) {
+            const std::string p = "model.llm.layers." + std::to_string(m.man.c.core_start + ci);
+            for (int k = 0; k < 4; ++k) {
+                const std::string cp = p + ".controllers." + kCN[k];
+                w_ctrl_dn[ci][k]  = d_w_pool + w_off;
+                sc_ctrl_dn[ci][k] = d_sc_pool + sc_i++;
+                quant_f32_tensor(reinterpret_cast<const float*>(m.trunk_ptr(cp + ".down_weight")),
+                                 kCtrlDnBytes, w_ctrl_dn[ci][k], sc_ctrl_dn[ci][k], st);
+                w_off += kCtrlDnBytes;
+
+                const size_t half_gf = kCtrlGfBytes / 2;
+                INK_CK(cudaMemcpyAsync(tmp_gf,           m.trunk_ptr(cp + ".gain_weight"),   half_gf * 4, cudaMemcpyDeviceToDevice, st));
+                INK_CK(cudaMemcpyAsync(tmp_gf + half_gf, m.trunk_ptr(cp + ".forget_weight"), half_gf * 4, cudaMemcpyDeviceToDevice, st));
+                w_ctrl_gf[ci][k]  = d_w_pool + w_off;
+                sc_ctrl_gf[ci][k] = d_sc_pool + sc_i++;
+                quant_f32_tensor(tmp_gf, kCtrlGfBytes, w_ctrl_gf[ci][k], sc_ctrl_gf[ci][k], st);
+                w_off += kCtrlGfBytes;
+            }
+        }
+        INK_CK(cudaStreamSynchronize(st));
+        cudaFree(tmp_gf);
+
+        d_router_h2_pool = dalloc<__half2>((size_t)m.man.c.n_phys * kRPairs);
+        for (int ip = 0; ip < m.man.c.n_phys; ++ip) {
+            w_router_h2[ip] = d_router_h2_pool + (size_t)ip * kRPairs;
+            const float* gw = (const float*)m.trunk_ptr("model.llm.layers." + std::to_string(ip) + ".mlp.gate.weight");
+            k_ink_f32_to_h2<<<(kRPairs + 255) / 256, 256, 0, st>>>(gw, w_router_h2[ip], kRPairs);
+        }
+        INK_CK(cudaStreamSynchronize(st));
+        ctrl_router_ready = true;
+        std::fprintf(stderr, "[InkCUDA] FP8 ctrl + FP16 router fast cache ready (%.1f MiB, sm_%d)\n",
+                     (double)(total_w + router_b) / (1024.0 * 1024.0), cur_cc);
+    }
+
+    // Lightweight FP16 router gate cache (13.5 MiB) for Volta (sm_70), Turing (sm_75), and Ampere (sm_80/sm_86):
+    // Halves router weight bandwidth for M=1..16 while preserving exact FP32 accumulation (strictly skipped on sm_61!).
+    template <typename ModelT>
+    void init_router_h2_only(const ModelT& m, cudaStream_t st, size_t later_bytes = 0) {
+        if (cache_ready || ctrl_router_ready || router_only_ready || m.ls_active) return;
+        static const bool en = [] {
+            const char* e = std::getenv("STRATA_INK_ROUTER_FP16");
+            return !(e && e[0] == '0');
+        }();
+        if (!en) return;
+        const int cur_cc = m.sm_cc;
+        if (cur_cc < 70 || cur_cc >= 89) return;
+        constexpr size_t kRPairs = (size_t)kInkExperts * (kInkHidden / 2);
+        const size_t router_b = (size_t)m.man.c.n_phys * kRPairs * sizeof(__half2);
+        size_t vf = 0, vt = 0;
+        INK_CK(ink_cuda_mem_info(&vf, &vt, m.primary_gpu));
+        if (vf < router_b + (256ull << 20) + later_bytes) return;
+        for (int ip = 0; ip < m.man.c.n_phys; ++ip) {
+            if (m.tinfo("model.llm.layers." + std::to_string(ip) + ".mlp.gate.weight").fmt != FMT_F32) return;
+        }
+        d_router_h2_pool = dalloc<__half2>((size_t)m.man.c.n_phys * kRPairs);
+        for (int ip = 0; ip < m.man.c.n_phys; ++ip) {
+            w_router_h2[ip] = d_router_h2_pool + (size_t)ip * kRPairs;
+            const float* gw = (const float*)m.trunk_ptr("model.llm.layers." + std::to_string(ip) + ".mlp.gate.weight");
+            k_ink_f32_to_h2<<<(kRPairs + 255) / 256, 256, 0, st>>>(gw, w_router_h2[ip], kRPairs);
+        }
+        INK_CK(cudaStreamSynchronize(st));
+        router_only_ready = true;
+        std::fprintf(stderr, "[InkCUDA] FP16 router fast cache ready (%.1f MiB, sm_%d)\n",
+                     (double)router_b / (1024.0 * 1024.0), cur_cc);
     }
 
     template <typename ModelT>
@@ -1858,6 +1971,10 @@ struct Rtx5090Fp8Engine {
         fr(d_ws); fr(d_x_fp8); fr(d_cat3_fp8); fr(d_x_amax); fr(d_x_sc); fr(d_sc_inv8); fr(d_sc_one); fr(d_inp_amax); fr(d_y_bf16); fr(d_w_pool); fr(d_sc_pool); fr(d_router_h2_pool);
         lt_ok = false;
         cache_ready = false;
+        ctrl_router_ready = false;
+        router_only_ready = false;
+        for (int ci = 0; ci < 12; ++ci) for (int k = 0; k < 4; ++k) { w_ctrl_dn[ci][k] = nullptr; sc_ctrl_dn[ci][k] = nullptr; w_ctrl_gf[ci][k] = nullptr; sc_ctrl_gf[ci][k] = nullptr; }
+        for (int ip = 0; ip < 24; ++ip) w_router_h2[ip] = nullptr;
     }
 };
 
