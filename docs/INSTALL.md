@@ -59,8 +59,8 @@ Current app recommendations can differ; choose the model explicitly when you wan
 
 ### Mobile
 
-A phone is a good place to talk to a server that is already running. **[Strata Remote](https://github.com/Mosky87/strata-remote)**
-is a small Android client (sideloaded APK, Android 8.0+): it connects to a Strata server on the same LAN or a
+A phone is a good place to talk to a server that is already running. **[Strata Remote](https://github.com/Mosky87/strata-remote-community)**
+is a small Android client (Android 8.0+, currently in closed beta): it connects to a Strata server on the same LAN or a
 secure tunnel, streams answers, runs small tool calls on the phone and locks API-key sessions with biometrics.
 It is only a client — the engine, the terminal and the models stay on your computer.
 
