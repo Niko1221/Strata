@@ -29,6 +29,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/lora.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -321,12 +322,17 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
 #ifdef STRATA_WITH_LOOP
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse, int loop_pass,
-                         int64_t loop_layer) {
+                         int64_t loop_layer, int64_t lora_layer) {
     (void) loop_pass;
     (void) loop_layer;
 #else
-                         int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
+                         int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse, int, int64_t,
+                         int64_t lora_layer) {
 #endif
+    const strata::kernels::Lora& lr = lora();
+    const bool lora_g = lora_layer >= 0 && lr.covers(LoraTarget::kShGate, lora_layer);
+    const bool lora_u = lora_layer >= 0 && lr.covers(LoraTarget::kShUp, lora_layer);
+    const bool lora_d = lora_layer >= 0 && lr.covers(LoraTarget::kShDown, lora_layer);
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
     if (n_tok < 1 || n_tok > kWindowMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..kWindowMaxT tokens, native weights, scratch and a stream");
@@ -350,12 +356,14 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
+    if (lora_g) lora_apply(lr.slot(LoraTarget::kShGate, lora_layer), x, n_embd, n_tok, gate, n_ff, stream);
+    if (lora_u) lora_apply(lr.slot(LoraTarget::kShUp, lora_layer), x, n_embd, n_tok, up, n_ff, stream);
     static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    if (native_bf16 && !gate_deferred && (batch || n_tok == 1) && nw.down_type == 8 &&
+    if (!lora_d && native_bf16 && !gate_deferred && (batch || n_tok == 1) && nw.down_type == 8 &&
         fused_swiglu_q81_enabled() && native_qwen4_shared_down(nw.down_data, x, gate_inp_bf16, gate, up,
             nw.q8_1, g, out, n_embd, n_ff, n_tok, stream)) return;
     const int n = (int) (n_ff * n_tok);
-    if (fused_swiglu_q81_enabled()) {
+    if (fused_swiglu_q81_enabled() && !lora_d) {
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         {
@@ -375,6 +383,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     }
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (lora_d) lora_apply(lr.slot(LoraTarget::kShDown, lora_layer), gate, n_ff, n_tok, out, n_embd, stream);
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         /*
         DPCT1010: SYCL uses exceptions to report errors and does not use the
