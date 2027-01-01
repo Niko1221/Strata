@@ -921,6 +921,60 @@ void diag_active_verifier(std::FILE* f) {
 // #267: every live verifier (a layer split has one per stage), for the release before the engine ends
 constexpr int kLiveMax = 16;
 std::atomic<Verifier*> g_live[kLiveMax];
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && CUDART_VERSION >= 12030
+// The set-aside is context-wide. Save the driver's effective size and permit
+// only one single-device verifier to change it at a time.
+static std::atomic_flag gdn_l2_in_use = ATOMIC_FLAG_INIT;
+
+static size_t reserve_gdn_l2(int device, size_t window, size_t& previous, size_t& active) {
+    const char* raw = std::getenv("STRATA_GDN_L2_MIB");
+    if (!raw || !window) return 0;
+    char* end = nullptr;
+    const long mib = std::strtol(raw, &end, 10);
+    if (*end || mib <= 0 || mib > 32) return 0;
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, device) != cudaSuccess ||
+        p.major != 8 || p.minor != 9 || p.multiProcessorCount != 66 ||
+        !p.persistingL2CacheMaxSize || window > size_t(p.accessPolicyMaxWindowSize)) return 0;
+    const size_t bytes = std::min({size_t(mib) << 20, window, size_t(p.persistingL2CacheMaxSize)});
+    if (gdn_l2_in_use.test_and_set()) return 0;
+    if (cudaDeviceGetLimit(&previous, cudaLimitPersistingL2CacheSize) == cudaSuccess &&
+        cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, std::max(bytes, previous)) == cudaSuccess) {
+        // The driver can round the requested size to a hardware-supported value.
+        if (cudaDeviceGetLimit(&active, cudaLimitPersistingL2CacheSize) == cudaSuccess && active)
+            return std::min(active, bytes);
+        (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, previous);
+    }
+    (void) cudaGetLastError();
+    gdn_l2_in_use.clear();
+    return 0;
+}
+
+// Set the window on captured GDN nodes only. The graph can contain several streams.
+static size_t set_gdn_l2_window(cudaGraph_t graph, float* state, size_t window, size_t bytes) {
+    size_t n = 0, applied = 0;
+    if (cudaGraphGetNodes(graph, nullptr, &n) != cudaSuccess || !n) return 0;
+    std::vector<cudaGraphNode_t> nodes(n);
+    if (cudaGraphGetNodes(graph, nodes.data(), &n) != cudaSuccess) return 0;
+    cudaKernelNodeAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = state;
+    attr.accessPolicyWindow.num_bytes = window;
+    attr.accessPolicyWindow.hitRatio = float(bytes) / float(window);
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    for (auto node : nodes) {
+        cudaGraphNodeType type{};
+        cudaKernelNodeParams params{};
+        const char* name = nullptr;
+        if (cudaGraphNodeGetType(node, &type) != cudaSuccess || type != cudaGraphNodeTypeKernel ||
+            cudaGraphKernelNodeGetParams(node, &params) != cudaSuccess ||
+            cudaFuncGetName(&name, params.func) != cudaSuccess || !name || !std::strstr(name, "gdn")) continue;
+        if (cudaGraphKernelNodeSetAttribute(node, cudaKernelNodeAttributeAccessPolicyWindow, &attr) == cudaSuccess)
+            ++applied;
+    }
+    return applied;
+}
+#endif
 void release_live_verifiers(std::FILE* f) {
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
@@ -1186,6 +1240,17 @@ Verifier::~Verifier() {
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (slot_hist_h_) cudaFreeHost(slot_hist_h_);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && CUDART_VERSION >= 12030
+    if (gdn_l2_bytes_) {
+        const OnDevice on(device_);
+        size_t active = 0;
+        if (gdn_l2_active_ != gdn_l2_previous_ &&
+            cudaDeviceGetLimit(&active, cudaLimitPersistingL2CacheSize) == cudaSuccess && active == gdn_l2_active_) {
+            (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, gdn_l2_previous_);
+        }
+        gdn_l2_in_use.clear();
+    }
+#endif
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (pcie_cs_) cudaStreamDestroy(pcie_cs_);
@@ -2082,6 +2147,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && CUDART_VERSION >= 12030
+    if (!ext_stream_ && ss.gdn_state && ss.gdn_alloc > 0 && lb_ == 0 && le_ == g.n_layers) {
+        const size_t row = size_t(g.ssm_state_size) * g.ssm_v_heads * g.ssm_state_size +
+                           size_t(g.ssm_conv_channels) * (g.ssm_d_conv - 1);
+        gdn_l2_window_ = size_t(ss.gdn_alloc) * row * sizeof(float);
+        gdn_l2_bytes_ = reserve_gdn_l2(device_, gdn_l2_window_, gdn_l2_previous_, gdn_l2_active_);
+    }
+#endif
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -6904,6 +6977,13 @@ bool Verifier::capture(int T, std::string& err) {
             if (hipGraphNodeGetType(nd, &ty) == hipSuccess && ty == hipGraphNodeTypeKernel) ++nk;
         }
         std::fprintf(stderr, "strata tdr-probe: the %d-token window graph has %zu nodes, %zu of them kernels\n", T, nn, nk);
+    }
+#endif
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && CUDART_VERSION >= 12030
+    if (gdn_l2_bytes_ && !batch_rec_) {
+        const size_t applied = set_gdn_l2_window(graph, ss_->gdn_state, gdn_l2_window_, gdn_l2_bytes_);
+        std::fprintf(stderr, "strata verify: GDN L2 %zu of %zu bytes on %zu nodes, T=%d\n",
+                     gdn_l2_bytes_, gdn_l2_window_, applied, T);
     }
 #endif
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
