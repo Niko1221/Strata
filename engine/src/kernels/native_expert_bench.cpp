@@ -9,6 +9,12 @@
 // in L2); its entries read distinct tokens of an 8-token window.  The output must be bitwise equal to the
 // reference mode's: the verify window's text depends on it.
 //
+// Environment: BENCH_CAP=n sizes the launch for n possible groups, G of them real (the engine passes tokens x top-k);
+// BENCH_GRID=n makes a strided call over n block groups, as decode's calls are (the engine log's `grid 64 x 4 (cap 8
+// groups)`): with BENCH_CAP = 8 x T and BENCH_GRID = G the bench times what one decode token or verify window launches.
+// A strided call keeps layout 0 (and EXPDEC where it covers the format), so the mode arguments then only pick the
+// reference; give `-1 -1` and compare env settings across processes by the printed `hash` lines.
+//
 // --nibble (STRATA_EXPERT_NIBBLE, strata/core/expert_nibble.hpp): the layer's 512 experts as GGUF blobs (P, the
 // production kernels) and as 4-bit slots made by the engine's transcoder (N: native_expert_layout_nib); the verify
 // window's whole expert step (gate/up + SwiGLU/q8_1 + down) and its gate/up phase alone, per (T, sharing) over
@@ -136,9 +142,11 @@ int main(int argc, char** argv) {
         cudaMemcpy(ddst, dst.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dtok, tok.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
         K::quantize_q8_1_rows((const float*) dx, NTOK, H, dxq, s);
+        // BENCH_GRID=n: a strided call over n block groups (the engine's decode calls: log "grid 64 x 4 (cap 8 groups)"); 0 = full
+        const int64_t GRID = std::getenv("BENCH_GRID") ? std::atoi(std::getenv("BENCH_GRID")) : 0;
         auto run = [&](int m, int phase) {
             K::native_expert_set_mode(m, phase);
-            K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s);
+            K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s, GRID);
         };
         std::vector<float> ref((size_t) NE * H), got((size_t) NE * H);
         cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
