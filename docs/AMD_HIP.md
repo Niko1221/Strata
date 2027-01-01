@@ -49,7 +49,7 @@ off); both are unvalidated, neither has tuned defaults or a tuning table. RDNA1
 ## Ready-made packages
 
 The Terminal one-liner and `strata update` pick the package whose GPU code covers the card. The app installer
-(`Strata-0.2.48-windows-x64-setup.exe`, `Strata-0.2.48-linux-x86_64.AppImage`) has no engine inside: on its first start the app
+(`Strata-0.2.49-windows-x64-setup.exe`, `Strata-0.2.49-linux-x86_64.AppImage`) has no engine inside: on its first start the app
 downloads the matching package for the card. You can also press **Update engine** in Settings (or run `strata update`).
 
 | Package (variant) | OS | GPU code inside | ROCm |
@@ -131,7 +131,7 @@ reused. The Monitor shows the card's load, VRAM, temperature and power from Linu
 
 ## Windows
 
-Install the [app](INSTALL.md) (`Strata-0.2.48-windows-x64-setup.exe` from the
+Install the [app](INSTALL.md) (`Strata-0.2.49-windows-x64-setup.exe` from the
 [release page](https://github.com/Niko1221/Strata/releases/latest); it downloads the engine for the card), or
 install the [Terminal](INSTALL.md#the-terminal) and run `strata launch`. You need Windows 10 or 11 (64-bit), a supported card
 and a current AMD driver. No ROCm or HIP SDK, no compiler, no admin rights. `START-HERE.bat --backend hip` is a
@@ -681,6 +681,7 @@ The other switches act only when `STRATA_RDNA23=1` took the card (the older stan
 | `STRATA_RDNA23_FORCE_7900_SHARE=1` | strata | off | Arm that CPU share on the 7900 XT too |
 | `STRATA_RDNA23_NO_I8_CPU=1` | strata | on | No int8 CPU expert pairs in the CPU prompt share (under EXACT they run only for chunks of 1,536 tokens or more) |
 | `STRATA_RDNA23_KEEP_PCIE=1` | strata | `--pcie-frac 0` when not given | Keep the default `--pcie-frac` (missed experts may run on the GPU over PCIe); EXACT keeps it too |
+| `STRATA_VERIFY_DEVICE_HITS=1` | strata | on for the RX 7900 XT in Qwen4 (one GPU, no `--batch`, `--pcie-frac 0`), else 0; off under EXACT | The card plans the hits of its own experts, so a window does not wait for the host's plan. Needs `--pcie-frac 0`; 0 goes back |
 | `STRATA_RDNA23_SPEC=N` | strata | `--spec` | Draft length with `--mtp` (2 up to the verify width) |
 | `STRATA_RDNA23_MTP_SUB=1` | strata | on, off under EXACT | Take the drafter's reduced vocabulary under EXACT too |
 | `STRATA_RDNA23_NO_MTP_SUB=1` | strata | on | No reduced drafter vocabulary |

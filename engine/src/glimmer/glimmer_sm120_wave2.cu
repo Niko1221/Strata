@@ -328,10 +328,18 @@ bool Context::init(int device, int max_m, int max_k, int max_n, uint32_t feature
     release();
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
-    // Strict per-architecture separation: sm_120 ONLY (exclude sm_121 GB10 and pre-Blackwell).
-    if (prop.major != 12 || prop.minor != 0) return false;
+    // Strict per-architecture separation: sm_120 (BW_BIG/BW_SMALL) != sm_121 (DGX Spark GB10).
+    const bool is_sm120 = (prop.major == 12 && prop.minor == 0);
+    const bool is_sm121 = (prop.major == 12 && prop.minor == 1);
+    if (!is_sm120 && !is_sm121) return false;
 
-    if (const char* env = std::getenv("STRATA_GLIMMER_SM120_MASK"); env != nullptr && env[0] != '\0') {
+    if (is_sm121) {
+        // GB10 uses its own dedicated mask (strictly decoupled from sm_120 discrete cards).
+        feature_mask = 0u;
+        if (const char* env = std::getenv("STRATA_GLIMMER_GB10_W2_MASK"); env != nullptr && env[0] != '\0') {
+            feature_mask = static_cast<uint32_t>(std::strtoul(env, nullptr, 0));
+        }
+    } else if (const char* env = std::getenv("STRATA_GLIMMER_SM120_MASK"); env != nullptr && env[0] != '\0') {
         feature_mask = static_cast<uint32_t>(std::strtoul(env, nullptr, 0));
     }
     if (const char* hm_env = std::getenv("STRATA_GLIMMER_KV_HEADMAJOR");
@@ -408,15 +416,16 @@ bool Context::init(int device, int max_m, int max_k, int max_n, uint32_t feature
     }
 
     impl = st;
-    const char* tier_str = (st->card.tier == Tier::BW_BIG) ? "BW_BIG"
+    const char* tier_str = is_sm121 ? "GB10_UMA"
+                         : (st->card.tier == Tier::BW_BIG) ? "BW_BIG"
                          : (st->card.tier == Tier::BW_MID) ? "BW_MID" : "BW_SMALL";
     std::fprintf(stderr,
                  "[glimmer] sm120_wave2 ready: dev=%d sms=%d tier=%s v2_tables=%d mask=0x%x q8_mib=%.1f\n",
                  device, st->card.sm_count, tier_str, st->use_v2_tables ? 1 : 0, feature_mask,
                  static_cast<double>(q_bytes + meta_count * sizeof(Q81Meta)) / (1024.0 * 1024.0));
     std::fprintf(stderr,
-                 "[glimmer] ACTIVE_FEATURES arch=sm_120 tier=%s mask=0x%x q4k_m4=%d dense_m4=%d pdl_glue=%d gqa128_fp16=%d\n",
-                 tier_str, feature_mask,
+                 "[glimmer] ACTIVE_FEATURES arch=sm_%d%d tier=%s mask=0x%x q4k_m4=%d dense_m4=%d pdl_glue=%d gqa128_fp16=%d\n",
+                 prop.major, prop.minor, tier_str, feature_mask,
                  (feature_mask & kDecodeQ4K_M4) ? 1 : 0,
                  (feature_mask & kDecodeDense_M4) ? 1 : 0,
                  (feature_mask & kPdlGlue) ? 1 : 0,

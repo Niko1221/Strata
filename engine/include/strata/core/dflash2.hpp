@@ -19,6 +19,9 @@
 
 #include "strata/core/session.hpp"
 #include "strata/kernels/dflash2.hpp"
+#ifdef STRATA_Q4_LITE
+#include "strata/kernels/vhead_bitplane.hpp"
+#endif
 #include "strata/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
@@ -392,6 +395,9 @@ private:
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
+#ifdef STRATA_Q4_LITE
+    kernels::BitplaneHeadHandle* dhead_hi4_ = nullptr;   ///< #12732: dhead_'s 4-bit planes for Q6_K draft head
+#endif
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
 #if defined(STRATA_Q4_LITE)

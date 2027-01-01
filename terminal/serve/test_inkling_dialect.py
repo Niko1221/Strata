@@ -4,10 +4,13 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from unittest.mock import patch
 
 TERMINAL = Path(__file__).resolve().parents[1]
 if str(TERMINAL) not in sys.path:
@@ -17,6 +20,46 @@ from serve import frontend, inkling_dialect, inkling_kind, toolformat
 
 
 class TestInklingDialect(unittest.TestCase):
+    def test_slow_capability_probe_preserves_vision(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / ("strata-inkling.exe" if sys.platform == "win32" else "strata-inkling")
+            model = Path(td) / "model.gguf"
+            vision = Path(td) / "vision.strata"
+            exe.touch()
+            model.touch()
+            vision.touch()
+            cfg = {"args": ["--native", str(model), "--vision", str(vision)], "drafting": "off", "backend": "metal"}
+
+            def slow_probe(command, *, timeout, **_):
+                if timeout < 33:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                return subprocess.CompletedProcess(command, 0, stdout="arch=inkling2_loop images=1")
+
+            with patch.dict(inkling_kind._PROBES, {}, clear=True):
+                with patch("subprocess.run", side_effect=slow_probe) as run:
+                    result = inkling_kind.engine_args(cfg, str(exe), announce=False)
+            self.assertIn("--vision", result)
+            self.assertEqual(run.call_args.kwargs["timeout"], 120.0)
+
+    def test_timed_out_capability_probe_is_retried_instead_of_cached(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / ("strata-inkling.exe" if sys.platform == "win32" else "strata-inkling")
+            model = Path(td) / "model.gguf"
+            exe.touch()
+            model.touch()
+            args = ["--native", str(model), "--vision", "vision.strata"]
+            with patch.dict(inkling_kind._PROBES, {}, clear=True):
+                with patch("subprocess.run", side_effect=[
+                    subprocess.TimeoutExpired("probe", 120),
+                    subprocess.CompletedProcess("probe", 0, stdout="arch=inkling2_loop images=1"),
+                ]) as run:
+                    self.assertIsNone(inkling_kind.probe(str(exe), args))
+                    info = inkling_kind.probe(str(exe), args)
+                    self.assertEqual(inkling_kind.probe(str(exe), args), info)
+            self.assertEqual(info["images"], "1")
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [120.0, 120.0])
+
     @staticmethod
     def channels(raw, step=1):
         """(reasoning, content) the dialect streams for raw model output fed `step` characters at a time."""
@@ -312,24 +355,65 @@ class TestInklingDialect(unittest.TestCase):
                 self.assertIn('[strata] config "layer_split" is the first layer of each later GPU', str(stop.exception))
 
     def test_ram_experts_zero_from_a_full_vram_plan_is_dropped(self):
-        # strata-inkling reads --ram-experts-gb 0 as GPU + SSD only: setup's 0.00 for a plan with every expert on the card
-        # must not send the experts a --vram-experts-gb cap or a bigger context pushes off the card to the SSD
+        # INK-02 (#6998/#6877/#8852/#10868): single-GPU CUDA .strata 1-slot omits setup-written expert limits so the engine
+        # fills VRAM dynamically and keeps the RTX 50 compact fast path; broken --ram-experts-gb > 0 + --ssd-experts configs
+        # are repaired on ALL backends (#8852, #12692). Explicit user_args and pure GPU+SSD plans stay untouched.
         base = ["--native", "Inkling-2-Mini-SQ-20.strata", "--max-context", "65536", "--vram-experts-gb", "19.86"]
         got = inkling_kind.engine_args({"arch": "inkling2_loop", "backend": "cuda", "args": base + ["--ram-experts-gb", "0.00"]}, announce=False)
         self.assertNotIn("--ram-experts-gb", got)
-        self.assertEqual(got[got.index("--vram-experts-gb") + 1], "19.86")
+        self.assertNotIn("--vram-experts-gb", got)
 
-        # a RAM tier the plan asked for stays
         got_ram = inkling_kind.engine_args({"arch": "inkling2_loop", "backend": "cuda", "args": base + ["--ram-experts-gb", "4.63"]}, announce=False)
-        self.assertEqual(got_ram[got_ram.index("--ram-experts-gb") + 1], "4.63")
+        self.assertNotIn("--vram-experts-gb", got_ram)
+        self.assertNotIn("--ram-experts-gb", got_ram)
 
-        # GPU + SSD only, chosen by the plan (--ssd-experts) or by the person (user_args), stays
+        # #8852: RTX 3060 setup config with --vram-experts-gb 0.00 --ram-experts-gb 5.86 --ssd-experts drops all three
+        got_8852 = inkling_kind.engine_args(
+            {"arch": "inkling2_loop", "backend": "cuda",
+             "args": ["--native", "Inkling-2-Mini-SQ-10.strata", "--max-context", "32768", "--vram-experts-gb", "0.00", "--ram-experts-gb", "5.86", "--ssd-experts"]},
+            announce=False)
+        self.assertNotIn("--vram-experts-gb", got_8852)
+        self.assertNotIn("--ram-experts-gb", got_8852)
+        self.assertNotIn("--ssd-experts", got_8852)
+
+        # #12692: AMD HIP config with --ram-experts-gb > 0 and --ssd-experts keeps the caps and drops --ssd-experts
+        got_12692 = inkling_kind.engine_args(
+            {"arch": "inkling2_loop", "backend": "hip",
+             "args": ["--native", "Inkling-2-Mini-SQ-15.strata", "--max-context", "65536", "--vram-experts-gb", "9.11", "--ram-experts-gb", "2.33", "--ssd-experts"]},
+            announce=False)
+        self.assertEqual(got_12692[got_12692.index("--vram-experts-gb") + 1], "9.11")
+        self.assertEqual(got_12692[got_12692.index("--ram-experts-gb") + 1], "2.33")
+        self.assertNotIn("--ssd-experts", got_12692)
+
+        # HIP full-VRAM plan with setup --ram-experts-gb 0.00 still drops 0.00 and keeps --vram-experts-gb
+        got_hip_zero = inkling_kind.engine_args({"arch": "inkling2_loop", "backend": "hip", "args": base + ["--ram-experts-gb", "0.00"]}, announce=False)
+        self.assertNotIn("--ram-experts-gb", got_hip_zero)
+        self.assertEqual(got_hip_zero[got_hip_zero.index("--vram-experts-gb") + 1], "19.86")
+
+        # CUDA multi-slot and GGUF keep their setup caps (only single-GPU CUDA .strata 1-slot drops them)
+        got_multi_slot = inkling_kind.engine_args(
+            {"arch": "inkling2_loop", "backend": "cuda", "parallel": 4, "args": base + ["--ram-experts-gb", "4.63"]}, announce=False)
+        self.assertEqual(got_multi_slot[got_multi_slot.index("--vram-experts-gb") + 1], "19.86")
+        self.assertEqual(got_multi_slot[got_multi_slot.index("--ram-experts-gb") + 1], "4.63")
+
+        got_gguf = inkling_kind.engine_args(
+            {"arch": "inkling2_loop", "backend": "cuda",
+             "args": ["--native", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "--max-context", "32768", "--vram-experts-gb", "10.00", "--ram-experts-gb", "5.00"]},
+            announce=False)
+        self.assertEqual(got_gguf[got_gguf.index("--vram-experts-gb") + 1], "10.00")
+        self.assertEqual(got_gguf[got_gguf.index("--ram-experts-gb") + 1], "5.00")
+
+        # GPU + SSD only, chosen by the plan (--ssd-experts with --ram-experts-gb 0) or by the person (user_args), stays
         got_ssd = inkling_kind.engine_args(
             {"arch": "inkling2_loop", "backend": "cuda", "args": base + ["--ram-experts-gb", "0", "--ssd-experts"]}, announce=False)
         self.assertEqual(got_ssd[got_ssd.index("--ram-experts-gb") + 1], "0")
+        self.assertIn("--ssd-experts", got_ssd)
         got_user = inkling_kind.engine_args(
             {"arch": "inkling2_loop", "backend": "cuda", "args": list(base), "user_args": ["--ram-experts-gb", "0"]}, announce=False)
         self.assertEqual(got_user[got_user.index("--ram-experts-gb") + 1], "0")
+        got_user_vram = inkling_kind.engine_args(
+            {"arch": "inkling2_loop", "backend": "cuda", "args": list(base), "user_args": ["--vram-experts-gb", "8.00"]}, announce=False)
+        self.assertEqual(got_user_vram[got_user_vram.index("--vram-experts-gb") + 1], "8.00")
 
     def test_dspark_drafting_off_flag_and_drafting_info_6633(self):
         base = ["--native", "Inkling-2-Mini-SQ-20.strata", "--max-context", "32768"]
@@ -356,6 +440,8 @@ class TestInklingDialect(unittest.TestCase):
         one = ["--native", "m.strata", "--draft", "dspark"]
         self.assertEqual(inkling_kind.drafting_info(one, {"drafter": "dspark", "drafting": "dspark", "backend": "cuda"}),
                          {"drafting": "dflash2", "drafting_note": ""})
+        self.assertEqual(inkling_kind.drafting_info(one, {"drafter": "dflash2", "drafting": "dflash2", "backend": "cuda"}),
+                         {"drafting": "dflash2", "drafting_note": ""})
         self.assertEqual(inkling_kind.drafting_info(one, {"drafter": "none", "drafting": "off"}),
                          {"drafting": "off", "drafting_note": inkling_kind.DRAFTING_NO_DRAFTER_NOTE})
         self.assertEqual(inkling_kind.drafting_info(one, {"drafter": "dspark", "drafting": "off", "backend": "cuda"}),
@@ -363,6 +449,23 @@ class TestInklingDialect(unittest.TestCase):
         # asked off and off: no note
         self.assertEqual(inkling_kind.drafting_info(split[:-2] + ["--draft", "off"], {"drafter": "dspark", "drafting": "off"}),
                          {"drafting": "off", "drafting_note": ""})
+
+    def test_inkling_sampled_requests_get_random_seed_7497(self):
+        from serve.server import StrataEngine
+        # Greedy (temperature=0 or absent) emits no seed unless explicitly requested
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({"temperature": 0}, inkling=True))
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({}, inkling=True))
+        # Explicit seed is preserved verbatim
+        self.assertIn("seed=42", StrataEngine.sampling_keys({"temperature": 1.0, "seed": 42}, inkling=True))
+        # Sampled (temperature > 0) without a positive seed gets a fresh random positive seed
+        seeds = set()
+        for _ in range(4):
+            k = StrataEngine.sampling_keys({"temperature": 1.0}, inkling=True)
+            m = [p.split("=", 1)[1] for p in k.split() if p.startswith("seed=")]
+            self.assertEqual(len(m), 1, k)
+            self.assertGreater(int(m[0]), 0)
+            seeds.add(int(m[0]))
+        self.assertGreater(len(seeds), 1)
 
     def test_finish_prompt_skips_hidden_thinking_for_plain_and_tool_turns_6612_6627(self):
         base_prompt = (
@@ -532,6 +635,57 @@ class TestInklingDialect(unittest.TestCase):
             self.assertFalse(inkling_kind.wants_drafter({"drafting": val}), val)
             args = inkling_kind.engine_args({"arch": "inkling2_loop", "drafting": val, "args": list(base)}, announce=False)
             self.assertEqual(args[args.index("--draft") + 1], "off", val)
+
+    def test_special_tool_openers_after_missing_boundaries_10106(self):
+        d = inkling_dialect
+        body = '{"name":"shell","args":{"command":"ls"}}'
+        args = '{"args":{"command":"ls"}}'
+        tools = [{"name": "shell", "parameters": {"type": "object"}}]
+
+        cases = [
+            (["shell", d.CONTENT_TOOL_JSON, body, d.END_MSG], "", "shell"),
+            ([d.CONTENT_THINK, "plan", d.MSG_MODEL, "shell", d.CONTENT_TOOL_JSON, args, d.END_MSG], "plan", ""),
+            ([d.CONTENT_THINK, "plan", d.CONTENT_TOOL_JSON, body, d.END_MSG], "plan", ""),
+            ([d.CONTENT_THINK, "plan", d.END_MSG, "shell", d.CONTENT_TOOL_JSON, body, d.END_MSG], "plan", "shell"),
+            ([d.CONTENT_TEXT, "ok", d.CONTENT_TOOL_TEXT, body, d.END_MSG], "", "ok"),
+            ([d.CONTENT_THINK, "plan", d.CONTENT_XML, '<invoke name="shell"><param name="command">ls</param></invoke>', d.END_MSG], "plan", ""),
+        ]
+        for pieces, want_reasoning, want_content in cases:
+            with self.subTest(pieces=pieces):
+                p = frontend.InklingOutputParser(tools=tools)
+                events = [ev for piece in pieces for ev in p.feed_token(piece, is_special=piece in d.ALL_CHANNEL_TAGS)]
+                events.extend(p.finish("stop"))
+                self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), want_reasoning)
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), want_content)
+                self.assertEqual(
+                    [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call" and e.call],
+                    [("shell", {"command": "ls"})],
+                )
+
+        p_lit = frontend.InklingOutputParser(tools=tools)
+        lit = (
+            p_lit.feed_token(d.CONTENT_TEXT, is_special=True)
+            + p_lit.feed_token(d.CONTENT_TOOL_JSON, is_special=False)
+            + p_lit.feed_token(body, is_special=False)
+            + p_lit.feed_token(d.END_MSG, is_special=True)
+            + p_lit.finish("stop")
+        )
+        self.assertEqual("".join(e.text for e in lit if e.kind == "content"), d.CONTENT_TOOL_JSON + body)
+        self.assertFalse(any(e.kind == "tool_call" for e in lit))
+
+    def test_special_end_separator_keeps_reopened_thinking_clean_10106(self):
+        d = inkling_dialect
+        p = frontend.InklingOutputParser()
+        events = []
+        for piece in (d.CONTENT_THINK, "first", d.END_MSG, "\n", d.MSG_MODEL, d.CONTENT_THINK, "second"):
+            events.extend(p.feed_token(piece, is_special=piece in d.ALL_CHANNEL_TAGS))
+        self.assertTrue(p.reasoning_now)
+        self.assertTrue(p.clean)
+        for piece in (d.END_MSG, "\n", d.MSG_MODEL, d.CONTENT_TEXT, "answer", d.END_MSG):
+            events.extend(p.feed_token(piece, is_special=piece in d.ALL_CHANNEL_TAGS))
+        events.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "answer")
+        self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "firstsecond")
 
 
 # The rendering rules of Inkling-2-Mini's chat_template.jinja that decide prefix reuse, in a short form: a thinking turn

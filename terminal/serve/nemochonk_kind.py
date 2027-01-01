@@ -191,32 +191,33 @@ def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
     if not _is_ncx_model(model):
         return args
     drafter = cfg.get("nemochonk_dmtp5")
-    if str(cfg.get("backend") or "").lower() == "metal":          # the Mac engine: `--spec-pack FILE` for DMTP-5 and `--vision FILE` for CPU Pixtral vision (#11505, #12287)
+    is_metal = str(cfg.get("backend") or "").lower() == "metal"
+    if is_metal:                                                  # the Mac engine: `--spec-pack FILE` for DMTP-5 and `--vision FILE [--vision-mode cpu|gpu]` for Pixtral vision (#11505, #12287, #12663)
         if "--spec-pack" not in mine and "--dmtp5" not in mine:
             args = _drop(_drop(args, "--dmtp5"), "--spec-pack")
             if isinstance(drafter, str) and drafter:
                 args = [*args, "--spec-pack", drafter]
-        shard = cfg.get("nemochonk_vision")
-        if "--vision" not in mine:
-            args = _drop(args, "--vision")
-            if "--vision-mode" not in mine:
-                args = _drop(args, "--vision-mode")
-            if isinstance(shard, str) and shard:
-                args = [a for a in args if a != "--no-vision"]
-                args = [*args, "--vision", shard]
     else:
         if "--dmtp5" not in mine:
             args = _drop(args, "--dmtp5")
             if isinstance(drafter, str) and drafter:
                 args = [*args, "--dmtp5", drafter]
-        shard = cfg.get("nemochonk_vision")
-        if "--vision" not in mine:
-            args = _drop(args, "--vision")
-            if "--vision-mode" not in mine:
-                args = _drop(args, "--vision-mode")
-            if isinstance(shard, str) and shard:
-                device = _vision_device_cfg(cfg)
-                args = [*args, "--vision", shard, *(["--vision-mode", device] if ("--vision-mode" not in mine and device in ("cpu", "gpu")) else [])]
+    shard = cfg.get("nemochonk_vision")
+    if "--vision" not in mine:
+        args = _drop(args, "--vision")
+        if isinstance(shard, str) and shard:
+            if is_metal and "--no-vision" not in mine:
+                args = [a for a in args if a != "--no-vision"]
+            args = [*args, "--vision", shard]
+    elif is_metal and "--no-vision" not in mine:
+        args = [a for a in args if a != "--no-vision"]
+    if "--vision-mode" not in mine:
+        args = _drop(args, "--vision-mode")
+        active_vision = _flag_value(args, "--vision")
+        if active_vision and not active_vision.startswith("--") and "--no-vision" not in args:
+            device = _vision_device_cfg(cfg)
+            if device in ("cpu", "gpu"):
+                args = [*args, "--vision-mode", device]
     if "--kv-resident" not in mine and cfg.get("kv_resident") is not None:
         args = _drop(args, "--kv-resident")
         try:
@@ -479,6 +480,9 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                 ttm_gib = _linux_ttm_gib()
                 if ttm_gib is not None and ttm_gib > 0:
                     gib = round(min(gib, max(0.0, ttm_gib - 2.0)), 2)
+            budget = float(cfg.get("nemochonk_ram_budget_gib") or 0.0)
+            if budget > 0:
+                gib = min(gib, budget)
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
     hip_names = _hip_names_for(cfg, exe) if amd else None
@@ -545,20 +549,66 @@ ENGINE_FLAGS_GGUF_RESERVE = "--vram-reserve-gb"
 PARALLEL_MAX = 8
 
 
-def _peer_pool_args(args: list[str], cfg: dict) -> list[str]:
-    """Two-card AMD (HIP/ROCm) pack start (or explicit CUDA peer_pool): `--peer-device 1 --peer-pool`.
-    The device number is a logical index into the visible devices (serve sets CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES
-    from ordered_gpus, Main first for ncx), so 1 is the second card whatever its system index. Explicit --peer-device,
-    --peer-pool, or --layer-split stays as it is."""
+def _cuda_auto_peer_pool(cfg: dict, cards: list[int]) -> bool:
+    """L16B / #12887: on CUDA with >= 2 discrete GPUs and >= 36 GiB combined VRAM on a non-`vram` tier,
+    enable `--peer-pool` automatically even on migrated run-configs that do not yet carry `peer_pool: True`."""
+    if cfg.get("peer_pool") is False:
+        return False
+    if cfg.get("peer_pool") is True:
+        return True
+    if str(cfg.get("nemochonk_tier") or "").strip().lower() == "vram":
+        return False
+    try:
+        vrams = [v for idx in cards[:2] if (v := _card_gib(idx, False)) is not None]
+    except Exception:  # noqa: BLE001
+        return False
+    return len(vrams) >= 2 and sum(vrams) >= 36.0
+
+
+def _peer_pool_args(args: list[str], cfg: dict, overrides: list[str] | tuple[str, ...] = (), *, slots: int = 1) -> list[str]:
+    """Multi-GPU NemoChonk ncx peer flag reconciliation (#12841, #12880, #12887):
+    - Device number is ALWAYS a logical visible ordinal (serve sets CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES
+      from ordered_gpus with Main first), so 1 is the peer card regardless of physical nvidia-smi indices.
+    - On 1 GPU: drop stale non-override --peer-device / --peer-pool left from an earlier multi-GPU config.
+    - On 2+ discrete CUDA/HIP GPUs (single-slot): normalize any stale non-override physical --peer-device N -> 1,
+      or emit --peer-device 1 when absent and neither --peer-auto, --layer-split, nor --tp 2/auto is active.
+    - On 2+ CUDA GPUs with >= 36 GiB combined VRAM (non-`vram` tier, or explicit peer_pool=True) and on HIP:
+      also emit --peer-pool so migrated configs never leave GPU1 empty."""
     model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
-    if not _is_ncx_model(model) or "--peer-device" in args or "--peer-pool" in args or "--layer-split" in args:
+    if not _is_ncx_model(model):
         return args
     backend_l = str(cfg.get("backend") or "cuda").lower()
-    if cfg.get("unified") or len(_gpu_indices(cfg)) < 2:
+    if backend_l == "metal" or cfg.get("unified") or _amd_apu(cfg):
         return args
-    if backend_l in ("hip", "rocm") or (backend_l == "cuda" and cfg.get("peer_pool") is True):
-        return [*args, "--peer-device", "1", "--peer-pool"]
-    return args
+    override_flags = {str(a) for a in overrides if str(a).startswith("--")}
+    cards = _gpu_indices(cfg)
+    if len(cards) < 2:
+        out = list(args)
+        if "--peer-device" not in override_flags and "--peer-device" in out:
+            out = _drop(out, "--peer-device")
+        if "--peer-pool" not in override_flags and "--peer-pool" in out:
+            out = [a for a in out if a != "--peer-pool"]
+        return out
+    tp_val = (_flag_value(args, "--tp") or "").strip().lower()
+    out = list(args)
+    if "--peer-device" in out:
+        if "--peer-device" not in override_flags:
+            pi = out.index("--peer-device") + 1
+            if pi < len(out) and not out[pi].startswith("--") and out[pi] != "1":
+                out[pi] = "1"
+        if (slots == 1 and "--peer-pool" not in out and "--layer-split" not in out
+                and tp_val not in ("2", "auto", "on")
+                and (backend_l in ("hip", "rocm") or (backend_l == "cuda" and _cuda_auto_peer_pool(cfg, cards)))):
+            out.append("--peer-pool")
+        return out
+    if (slots > 1 or "--peer-auto" in out or "--peer-pool" in out or "--layer-split" in out
+            or tp_val in ("2", "auto", "on")):
+        return out
+    if backend_l in ("hip", "rocm") or (backend_l == "cuda" and _cuda_auto_peer_pool(cfg, cards)):
+        return [*out, "--peer-device", "1", "--peer-pool"]
+    if backend_l == "cuda":
+        return [*out, "--peer-device", "1"]
+    return out
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
@@ -588,7 +638,6 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--cpu-threads", pw_val]
     overrides = [str(a) for a in mine]
     args = _pack_keys(args, cfg, overrides)
-    args = _peer_pool_args(args, cfg)
     sycl = str(cfg.get("backend") or "").lower() == "sycl"
     if sycl:
         # ncsy uses tagged GEN requests, with its own limit and flag precedence.
@@ -635,6 +684,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             if announce:
                 print(f"[strata] NemoChonk runs up to {slots} text requests together. "
                       "Drafting is off. Conversation parking is off by default.", flush=True)
+        args = _peer_pool_args(args, cfg, overrides, slots=slots)
     out = memory_args(args, cfg, overrides, exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]

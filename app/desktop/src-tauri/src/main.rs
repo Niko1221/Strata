@@ -80,13 +80,20 @@ fn open_helper_window(app: &tauri::AppHandle, port: u16, session_id: &str, helpe
         .append_pair("sessionId", session_id)
         .append_pair("helperId", helper_id);
     let token = app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default();
-    WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .initialization_script(window_token_script(port, &token))
         .title(title)
         .inner_size(680.0, 760.0)
-        .min_inner_size(420.0, 360.0)
-        .build()
-        .map_err(|e| e.to_string())?;
+        .min_inner_size(420.0, 360.0);
+    #[cfg(target_os = "windows")]
+    let builder = {
+        let args = renderer_choice::webview2_all_browser_args(
+            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref(),
+            shell::read_prefs().window_drawing,
+        );
+        builder.additional_browser_args(&args)
+    };
+    builder.build().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -102,13 +109,20 @@ fn open_monitor_window(app: &tauri::AppHandle, port: u16) -> Result<(), String> 
     let mut url: tauri::Url = format!("http://127.0.0.1:{port}/").parse().map_err(|_| "The monitor window address is invalid.")?;
     url.query_pairs_mut().append_pair("monitorWindow", "1");
     let token = app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default();
-    WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(url))
+    let builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(url))
         .initialization_script(window_token_script(port, &token))
         .title("Strata Monitor")
         .inner_size(560.0, 680.0)
-        .min_inner_size(380.0, 420.0)
-        .build()
-        .map_err(|e| e.to_string())?;
+        .min_inner_size(380.0, 420.0);
+    #[cfg(target_os = "windows")]
+    let builder = {
+        let args = renderer_choice::webview2_all_browser_args(
+            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref(),
+            shell::read_prefs().window_drawing,
+        );
+        builder.additional_browser_args(&args)
+    };
+    builder.build().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -510,16 +524,12 @@ fn hide_console(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn hide_console(_cmd: &mut Command) {}
 
-/// Fast occupancy check (<0.1 ms) without sending a TCP SYN: if `bind` succeeds, nobody has bound the port yet, avoiding
-/// Windows' 500 ms loopback TCP SYN retransmission stall when `connect_timeout` hits an unbound socket.
+/// Non-binding occupancy probe (#12475): tests whether something is accepting TCP connections on
+/// `127.0.0.1:port` without ever calling `TcpListener::bind` (which previously raced with the Node App Host's
+/// `server.listen(port, '127.0.0.1')` on Windows and caused spurious `EADDRINUSE` startup crashes).
 fn port_is_bound(port: u16) -> bool {
-    match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(listener) => {
-            drop(listener);
-            false
-        }
-        Err(_) => true,
-    }
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
 }
 
 /// What a host that has ended means for the health wait (#8819): a failure ends the wait now; an exit with code 0 is the host that found another App Host on its port and
@@ -1257,8 +1267,8 @@ fn main() {
         }
         if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
             let prefs = shell::read_prefs();
-            if renderer_choice::dmabuf_env_override_here(false, prefs.window_drawing, std::path::Path::new("/sys")) == Some(true) {
-                std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            for (k, v) in renderer_choice::webkit_env_vars_here(false, prefs.window_drawing, std::path::Path::new("/sys")) {
+                std::env::set_var(k, v);
             }
         }
         run_window_process();
@@ -1270,16 +1280,6 @@ fn main() {
 /// Windows and macOS: one process owns the host and the window.
 #[cfg(not(target_os = "linux"))]
 fn run_embedded() {
-    #[cfg(target_os = "windows")]
-    {
-        let prefs = shell::read_prefs();
-        if let Some(args) = renderer_choice::webview2_browser_args(
-            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref(),
-            prefs.window_drawing,
-        ) {
-            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
-        }
-    }
     let builder = tauri::Builder::default();
     // macOS: WKWebView ends the page's web content process under memory pressure and leaves a blank window; the page is loaded again (#5079).
     #[cfg(target_os = "macos")]
@@ -1334,7 +1334,13 @@ fn run_embedded() {
         })
         .on_window_event(|window, event| {
             tray::window_event(window, event);
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_))
+            {
+                shell::on_window_geometry_event(window);
+            }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+                shell::on_window_geometry_event(window);
                 if let Some(webview) = window.app_handle().get_webview_window("main") {
                     let _ = webview.eval(WINDOW_FOCUS_SCRIPT);
                 }
@@ -1390,7 +1396,13 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str, start_minimized: 
     // Integrated custom top window chrome on Windows (borderless with native shadow/Aero Snap) and macOS (overlay traffic lights);
     // Linux keeps native window-manager decorations so Wayland/X11 window controls and menus stay predictable.
     #[cfg(target_os = "windows")]
-    let builder = builder.decorations(false).shadow(true);
+    let builder = {
+        let args = renderer_choice::webview2_all_browser_args(
+            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref(),
+            shell::read_prefs().window_drawing,
+        );
+        builder.decorations(false).shadow(true).additional_browser_args(&args)
+    };
     #[cfg(target_os = "macos")]
     let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
     // Dropping pictures on the chat (QA report 1, item 4). Windows: the shell's own file-drop handler is off, because with it on the system hands
@@ -1413,6 +1425,7 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str, start_minimized: 
             log.line("shell", &format!("main document {:?}", load.event()));
         }
     }).build()?;
+    shell::init_window_geometry(&window, start_minimized);
     #[cfg(not(windows))]
     {
         let target = window.clone();
@@ -1707,11 +1720,7 @@ fn run_window_process() -> ! {
     tauri::Builder::default()
         // First, as the plugin requires: a second window process ends here after telling the open window to show itself.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = tauri::Manager::get_webview_window(app, "main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            shell::show_main(app);
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1741,7 +1750,13 @@ fn run_window_process() -> ! {
         })
         .on_window_event(|window, event| {
             tray::window_event(window, event);
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_))
+            {
+                shell::on_window_geometry_event(window);
+            }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+                shell::on_window_geometry_event(window);
                 if let Some(webview) = window.app_handle().get_webview_window("main") {
                     let _ = webview.eval(WINDOW_FOCUS_SCRIPT);
                 }
@@ -2034,5 +2049,29 @@ mod tests {
         assert!(port_is_bound(port));
         drop(held);
         assert!(!port_is_bound(port));
+    }
+
+    #[test]
+    fn port_is_bound_never_steals_port_from_concurrent_binder() {
+        // #12475: polling port_is_bound must never bind the port itself or race with the App Host's listen().
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let poller = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = port_is_bound(port);
+            }
+        });
+        for _ in 0..10 {
+            let listener = TcpListener::bind(("127.0.0.1", port))
+                .expect("port_is_bound must never race with TcpListener::bind");
+            assert!(port_is_bound(port));
+            drop(listener);
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let _ = poller.join();
     }
 }
