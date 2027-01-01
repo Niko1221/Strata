@@ -56,13 +56,17 @@ class DsmlTranslator:
         self.buf = ""
         self.state = "text"        # text | calls (inside the block) | invoke | param (inside a value)
         self.tool = None
+        self._in_calls = False
+        self._layout = False
+        self._after_bare_invoke = False
+        self._pending_ws = ""
         self.on_param = on_param
         self.on_invoke = on_invoke
 
     @property
     def held(self) -> str:
         """Text held back because it may be the start of a tag."""
-        return self.buf
+        return self.buf + self._pending_ws
 
     def feed(self, delta: str) -> str:
         return "".join(self.parts(delta))
@@ -101,13 +105,28 @@ class DsmlTranslator:
             elif tag is None:                   # an ordinary '<'
                 self._text("<", out)
                 self.buf = self.buf[1:]
+        if final and self._pending_ws:
+            out.append(self._pending_ws)
+            self._pending_ws = ""
+            self._after_bare_invoke = False
         yield "".join(out)
 
     def _text(self, text: str, out: list[str]) -> None:
-        if self.state in ("calls", "invoke"):
-            if text.strip() == "":
+        if self.state == "text" and self._after_bare_invoke:
+            if not text.strip():
+                self._pending_ws += text
+                return
+            if self._pending_ws:
+                out.append(self._pending_ws)
+                self._pending_ws = ""
+            self._after_bare_invoke = False
+            out.append(text)
+            return
+        if self.state in ("calls", "invoke") and self._layout:
+            text = text.lstrip()
+            if not text:
                 return                          # the layout between tags
-            # stray text inside the block: it is shown as text, and the block goes on
+            self._layout = False                # stray prose started: keep its spaces and newlines across chunks
         out.append(text)
 
     def _tag(self, outl: list[str]):
@@ -125,6 +144,7 @@ class DsmlTranslator:
             if self.state == "param":
                 self.buf = s[gt + 1:]
                 self.state = "invoke"
+                self._layout = True
                 out("\n</parameter>\n")
                 return True
             return None
@@ -136,14 +156,21 @@ class DsmlTranslator:
                 self.state = "invoke"
             if closing_invoke and self.state == "invoke":
                 self.buf = s[gt + 1:]
-                self.state = "calls"
+                self.state = "calls" if self._in_calls else "text"
+                self._layout = self._in_calls
+                self._after_bare_invoke = not self._in_calls
+                self._pending_ws = ""
                 out("</function>\n</tool_call>\n")
                 return True
-            if not closing_invoke and self.state in ("calls", "invoke"):
+            if not closing_invoke and (self.state in ("calls", "invoke") or self._after_bare_invoke):
                 if self.state == "invoke":
                     out("</function>\n</tool_call>\n")
                 self.buf = s[gt + 1:]
                 self.state = "text"
+                self._in_calls = False
+                self._layout = False
+                self._after_bare_invoke = False
+                self._pending_ws = ""
                 return True
             return None
         if self.state == "param":
@@ -152,6 +179,10 @@ class DsmlTranslator:
         if m:
             self.buf = s[gt + 1:]
             self.state = "calls"
+            self._in_calls = True
+            self._layout = True
+            self._after_bare_invoke = False
+            self._pending_ws = ""
             return True
         m = _INVOKE.fullmatch(head)
         if m:
@@ -159,12 +190,16 @@ class DsmlTranslator:
                 out("</function>\n</tool_call>\n")
             self.buf = s[gt + 1:]
             self.state, self.tool = "invoke", m.group(1)
+            self._layout = True
+            self._after_bare_invoke = False
+            self._pending_ws = ""
             out("<tool_call>\n")
             return "invoke"
         m = _PARAM.fullmatch(head)
         if m and self.state in ("calls", "invoke"):
             self.buf = s[gt + 1:]
             self.state = "param"
+            self._layout = False
             if self.on_param is not None:
                 self.on_param(self.tool, m.group(1), m.group(2) != "false")
             out(f"<parameter={m.group(1)}>\n")

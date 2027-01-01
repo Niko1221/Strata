@@ -145,6 +145,63 @@ class Official1214TemplateAndDsml(unittest.TestCase):
                                 args = "".join(e.text for e in events if e.kind == "tool_args" and e.call.id == call.id)
                                 self.assertEqual(json.loads(args), call.arguments)
 
+    def test_bare_invoke_and_unclosed_calls_preserve_streamed_prose_whitespace(self):
+        tools = [{"name": "ping", "parameters": {"type": "object", "properties": {}}}]
+        # 1. Bare <｜DSML｜ invoke> (no outer <｜DSML｜ calls>) returns to "text" state on close
+        bare = '<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>Hello world\nNext line.'
+        want_bare = '<tool_call>\n<function=ping>\n</function>\n</tool_call>\nHello world\nNext line.'
+        for chunks in (
+            [bare],
+            [bare[i:i + 1] for i in range(len(bare))],
+            [bare[i:i + 3] for i in range(0, len(bare), 3)],
+            ['<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>', "Hello", " ", "world", "\n", "Next", " ", "line."],
+        ):
+            t = dsml.DsmlTranslator()
+            got = "".join(t.feed(c) for c in chunks) + t.flush()
+            self.assertEqual(got, want_bare, chunks)
+            self.assertEqual(t.state, "text")
+
+        # 2. Stray prose inside an unclosed <｜DSML｜ calls> block keeps its spaces and newlines identically across splits
+        unclosed = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>\nHello world\nLine 2.'
+        want_unclosed = '<tool_call>\n<function=ping>\n</function>\n</tool_call>\nHello world\nLine 2.'
+        for chunks in (
+            [unclosed],
+            [unclosed[i:i + 1] for i in range(len(unclosed))],
+            ['<｜DSML｜ calls>\n', '<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>', "\n", "Hello", " ", "world", "\n", "Line", " ", "2."],
+        ):
+            t = dsml.DsmlTranslator()
+            got = "".join(t.feed(c) for c in chunks) + t.flush()
+            self.assertEqual(got, want_unclosed, chunks)
+
+        # 3. End-to-end DsmlOutputParser: tool call + following streamed prose preserve spacing
+        parser = dsml.DsmlOutputParser(thinking=False, tools=tools)
+        events = []
+        for c in ['<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>', "Hello", " ", "world", "\n", "Next", " ", "line."]:
+            events.extend(parser.feed(c))
+        events.extend(parser.finish("stop"))
+        self.assertEqual([e.call.name for e in events if e.kind == "tool_call"], ["ping"])
+        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Hello world\nNext line.")
+
+        # 4. Bare <｜DSML｜ invoke> followed by a closing </｜DSML｜ calls> (missing opener) consumes the closer cleanly
+        for sep in ("\n", "  ", ""):
+            stray_close = f'<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>{sep}</｜DSML｜ calls>'
+            for size in (len(stray_close), 5, 1):
+                with self.subTest(sep=sep, size=size):
+                    parser = dsml.DsmlOutputParser(thinking=False, tools=tools)
+                    events = []
+                    for i in range(0, len(stray_close), size):
+                        events.extend(parser.feed(stray_close[i:i + size]))
+                    events.extend(parser.finish("stop"))
+                    self.assertEqual([e.call.name for e in events if e.kind == "tool_call"], ["ping"])
+                    self.assertEqual("".join(e.text for e in events if e.kind == "content"), "")
+
+        # 5. Once prose starts after a bare invoke, a later literal </｜DSML｜ calls> in prose stays literal text
+        prose_then_tag = '<｜DSML｜ invoke name="ping"></｜DSML｜ invoke> See </｜DSML｜ calls> docs.'
+        for size in (len(prose_then_tag), 5, 1):
+            t = dsml.DsmlTranslator()
+            got = "".join(t.feed(prose_then_tag[i:i + size]) for i in range(0, len(prose_then_tag), size)) + t.flush()
+            self.assertEqual(got, '<tool_call>\n<function=ping>\n</function>\n</tool_call>\n See </｜DSML｜ calls> docs.', size)
+
 
 class Dsv41SamplingKindAndVision(unittest.TestCase):
     def test_official_sampling_defaults(self):
