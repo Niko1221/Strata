@@ -1011,8 +1011,14 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         return;
     }
 #if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
-    // Two Q4_K blocks per down row. Reuse their decoded weights across the short window.
-    if (f.d_type == 12 && f.n_ff == 512 && f.tail_off == 0 && nt >= 2 && nt <= 4 &&
+    // A single token can reuse its two activation blocks across a row range.
+    // Require explicit Zen 3 selection for this case. Keep automatic dispatch at 2-4 tokens.
+    static const bool single_q4k = [] {
+        const char* v = std::getenv("STRATA_KQ256_ZEN3");
+        return v && v[0] == '1';
+    }();
+    const bool single = nt == 1 && single_q4k && r1 - r0 >= 8;
+    if (f.d_type == 12 && f.n_ff == 512 && f.tail_off == 0 && (single || (nt >= 2 && nt <= 4)) &&
         kq && cpu_avx2_ok() && kqd::kq256_zen3_enabled() &&
         (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
         kqd::q4k_rows_zen3(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);

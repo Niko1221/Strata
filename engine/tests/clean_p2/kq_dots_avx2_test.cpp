@@ -167,6 +167,22 @@ int main(int argc, char** argv) {
             else if (k.w == Type::Q6_K) kq::q6k_dot((const block_q6_K*)w.data(), nb, ap.data(), nt, res.data());
             else if (k.w == Type::Q5_1) kq::q5_1_dot_nt((const block_q5_1*)w.data(), nb, ap.data(), nt, res.data());
             else kq::q8_0_dot_nt((const block_q8_0*)w.data(), nb, ap.data(), nt, res.data());
+#ifdef STRATA_Q4_LITE
+            if (nt == 1 && nb == 2 && k.w == Type::Q4_K) {
+                // One worker range with padded rows and guards at either end.
+                const size_t stride = w.size() + 4;
+                std::vector<uint8_t> rows(10 * stride);
+                for (int r = 1; r <= 8; ++r) {
+                    std::memcpy(rows.data() + r * stride, w.data(), w.size());
+                    rows[r * stride + 16] ^= uint8_t(r);
+                }
+                float out[10] = {}, expected[10] = {};
+                float* ptr = out;
+                kq::q4k_rows_zen3(rows.data(), stride, n, ap.data(), nt, &ptr, 1, 9);
+                for (int r = 1; r <= 8; ++r) single->fn(n, expected + r, rows.data() + r * stride, ap[0]);
+                if (std::memcmp(out, expected, sizeof(out))) ++bad;
+            }
+#endif
             for (int t = 0; t < nt; ++t) {
                 float one = 0;
                 single->fn(n, &one, w.data(), ap[t]);
