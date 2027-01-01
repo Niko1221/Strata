@@ -28948,6 +28948,7 @@ int main(int argc, char** argv) {
                 }
             } else {
 #endif  // STRATA_RTX30_CUDA
+            int kqp_cursor_last = -1;
             const bool kqp_canon_order = strata::core::kqp_parallel_or_amd_batch() && nact_all <= max_writers;
             const size_t start_slot = nact_all > max_writers ? next_slot
                                     : kqp_canon_order ? 0 : strata::program::batch_groups::batch_start_slot(
@@ -28988,6 +28989,10 @@ int main(int argc, char** argv) {
                             return strata::core::kqp_spill_slot_key(kqp_wait[(size_t) b], bs[(size_t) b].p, anchor_bucket);
                         };
                         std::stable_sort(act.begin(), act.end(), [&](int a, int b) { return key(a) < key(b); });
+                        // Keep the original writer selection if draft rows could truncate the prefix.
+                        static const bool canonical = strata::core::kqp_canonical_slots_enabled();
+                        if (canonical && !kqp_ring_batch_mtp && !metal_spec_batch)
+                            kqp_cursor_last = strata::core::kqp_canonicalize_window_prefix(act, max_writers);
                         slot_order = std::move(act);
                     }
                 }
@@ -29003,7 +29008,10 @@ int main(int argc, char** argv) {
                     for (int b : slot_order) ++kqp_wait[(size_t) b];
                     for (int a = 0; a < A; ++a) kqp_wait[(size_t) active[a]] = 0;
                 }
-                if ((batch_mtp || bs.size() > (size_t) max_writers) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+                if ((batch_mtp || bs.size() > (size_t) max_writers) && A > 0) {
+                    const int last = (kqp_cursor_last >= 0 && A == max_writers) ? kqp_cursor_last : active[A - 1];
+                    next_slot = ((size_t) last + 1) % bs.size();
+                }
             }
 #ifdef STRATA_RTX30_CUDA
             }

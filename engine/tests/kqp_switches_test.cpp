@@ -108,6 +108,28 @@ int main() {
     assert(kqp_spill_fs_auto_depth(false) == 2);
     assert(kqp_spill_fs_auto_depth(true) == 4);
 
+    // Different permutations of the same spill window produce the same slot order.
+    {
+        std::vector<int> ord_a = {0, 7, 14, 21, 2, 12, 15, 16, 8, 9};
+        std::vector<int> ord_b = {12, 15, 2, 7, 14, 21, 0, 16, 8, 9};
+        assert(kqp_canonicalize_window_prefix(ord_a, 8) == 16);
+        assert(kqp_canonicalize_window_prefix(ord_b, 8) == 16);
+        assert(std::is_sorted(ord_a.begin(), ord_a.begin() + 8));
+        assert(std::equal(ord_a.begin(), ord_a.begin() + 8, ord_b.begin()));
+        // Remaining tail beyond win_cap stays untouched
+        assert(ord_a[8] == 8 && ord_a[9] == 9);
+    }
+
+    {
+        // Only the four selected writers count, even with room for eight rows.
+        constexpr int max_writers = 4;
+        std::vector<int> ord = {9, 3, 7, 1, 11, 5, 2, 8, 4, 6};
+        const int last_picked = kqp_canonicalize_window_prefix(ord, max_writers);
+        assert(last_picked == 1);
+        assert(ord[0] == 1 && ord[1] == 3 && ord[2] == 7 && ord[3] == 9);
+        assert(ord[4] == 11);  // tail beyond max_writers untouched
+    }
+
     std::printf("kqp_switches_test: ALL PASS\n");
     return 0;
 }
