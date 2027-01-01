@@ -412,6 +412,18 @@ void mx_rows_tier(int t, const uint8_t* w, size_t rb, int k, int r0, int r1, con
 
 void mx_rows(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* const* act, int n, float* const* y) {
     static const int pf = prefetch_bytes();
+#if defined(MX_X86)
+    if (exact_lane_enabled() && cpu().avx2 && k % 256 == 0) {
+        for (int i = 0; i < n; i += 3) {
+            switch (std::min(3,n-i)) {
+            case 1: mx_avx2::rows_n<1,true>(w,rb,k,r0,r1,act+i,y+i,e8().v,pf); break;
+            case 2: mx_avx2::rows_n<2,true>(w,rb,k,r0,r1,act+i,y+i,e8().v,pf); break;
+            case 3: mx_avx2::rows_n<3,true>(w,rb,k,r0,r1,act+i,y+i,e8().v,pf); break;
+            }
+        }
+        return;
+    }
+#endif
     mx_rows_tier(mx_tier(), w, rb, k, r0, r1, act, n, y, pf);
 }
 

@@ -413,6 +413,7 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
         "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${_dsv41_hip_extra_hdr}>"
       )
     else()
+      target_sources(${_dsv41_q10_gpu_test_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ds4_gguf_cpu.cpp")
       target_compile_options(${_dsv41_q10_gpu_test_name} PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
         $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>

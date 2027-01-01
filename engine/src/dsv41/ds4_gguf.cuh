@@ -31,6 +31,9 @@ constexpr int kFmtGG = 4;      // x3::Mat::fmt: ggml's low-bit block type m.K (d
                                // Q4_K), [n][k / 256]
 constexpr int kMxBlock = 32, kMxBytes = 17, kQ8Bytes = 34;
 constexpr int kTypeMXFP4 = 39;   // ggml's type id
+// cpu_flag is normally 0 (absent) or 1 (weighted subtotal). With this bit
+// set, cpu_part uses the GPU plan's layout and the low byte selects CPU picks.
+constexpr int kCpuPlan = 1 << 8;
 
 /// Bytes of an MXFP4 row of k values (k % 32 == 0), and of a matrix of n such rows.
 __host__ __device__ inline size_t mx_row_bytes(int64_t k) { return (size_t) (k / kMxBlock) * kMxBytes; }

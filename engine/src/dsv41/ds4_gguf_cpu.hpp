@@ -48,6 +48,9 @@ void tq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int
 
 /// ggml block types on the CPU lane through ggml-cpu's row dots (ds4_gg_cpu.cpp), for the IQ / K-quant experts.
 bool gg_cpu_type(int type);
+// DS4_EXACT_LANE=1: the optional AVX2 reduction that follows the CUDA expert kernels.
+bool exact_lane_enabled();
+bool exact_lane_type(int type);
 /// One row of a GGUF block type (Q4_K / Q5_K / Q6_K / Q8_0 / any type ggml has a to_float for) -> k values as BF16
 /// (round to nearest even), the host embedding's format.  False: ggml has no decode for this type.
 bool gg_row_to_bf16(int type, const uint8_t* row, int k, uint16_t* out);
