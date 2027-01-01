@@ -25,7 +25,7 @@ FILES = {  # patched file -> bytes of the patched version (a stand-in; the test 
 }
 IDS = ["strata-pi-ai-context-safety-v2", "strata-fs-search-partial-v8", "strata-mcp-session-reconnect-v5"]
 # The pinned order; stage-harness.mjs applies and records the patches in it.
-PINNED = IDS + ["strata-pwsh-command-v12", "strata-fs-line-ends-v5", "strata-fetch-pages-v4", "strata-fetch-script-page-v2", "strata-builtin-realm-v1",
+PINNED = IDS + ["strata-pwsh-command-v13", "strata-session-link-eperm-v1", "strata-fs-line-ends-v5", "strata-fetch-pages-v4", "strata-fetch-script-page-v2", "strata-builtin-realm-v1",
                 "strata-no-acl-skill-v1", "strata-subagent-end-v1", "strata-anthropic-cache-zero-v1", "strata-responses-cache-zero-whole-calls-v1",
                 "strata-pi-ai-cache-zero-v1", "strata-llm-cache-zero-v1"]
 PKGS = ["@earendil-works/pi-ai", "@deepseek-ai/dsh-tool-fs-search", "@deepseek-ai/dsh-mcp-client"]

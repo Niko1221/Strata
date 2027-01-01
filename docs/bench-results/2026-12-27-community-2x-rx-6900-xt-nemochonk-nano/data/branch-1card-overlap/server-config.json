@@ -1,0 +1,29 @@
+{
+ "args": [
+  "--model",
+  "MODELS/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+  "--ctx",
+  "131072",
+  "--dmtp5",
+  "MODELS/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+  "--kv",
+  "q8",
+  "--copy-window",
+  "256"
+ ],
+ "env": {
+  "NCX_SPEC_MTP": "1",
+  "NCX_SPEC_MTPGATE": "0",
+  "NCX_MQA_R2": "1",
+  "NCX_IDX_R2": "1",
+  "NCX_HIP_IQ_2D": "1",
+  "NCX_HIP_IQ_2D_COLWAVE": "1",
+  "NCX_ROCBLAS_TUNING": "BUILD/rocblas-tuning-gfx1030-5.6.0.txt",
+  "NCX_SPEC_SAMPLED": "1",
+  "NCX_OVERLAP": "1",
+  "NCX_SERVE_SUPER": "1"
+ },
+ "gpu": [
+  0
+ ]
+}

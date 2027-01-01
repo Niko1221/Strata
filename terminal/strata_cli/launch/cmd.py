@@ -178,6 +178,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--engine-path", metavar="FILE", help="hy4-flash: locally built Strata engine (default: build-local-h20/strata or build/strata)")
     g.add_argument("--pack-path", metavar="DIR", help="hy4-flash: prepared pack (default: pack beside the GGUF); missing packs are prepared locally")
     g.add_argument("--engram", dest="engram_path", metavar="GGUF", help="hy4-flash: separate Engram GGUF file (e.g. ngram.gguf; auto-discovered beside single-file trunks)")
+    g.add_argument("--engram-quant", choices=("bf16", "iq4_nl"), help="hy4-flash GSQ-RCO: Engram precision: bf16 (126.7 GB, default) or iq4_nl (35.6 GB / 33.2 GiB, saves ~91 GB)")
     g.add_argument("--expert-vram", type=float, metavar="GiB", help="hy4-flash: resident GPU expert budget")
     g.add_argument("--resident-experts", action=argparse.BooleanOptionalAction, default=None,
                    help="hy4-flash: split trunk experts across GPU and RAM (default: full host preload)")
@@ -374,7 +375,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             s.draft_tokens = None
     elif s.dfly_model and (a.drafting not in (None, "dfly") or (a.mtp == "on" and a.drafting is None)):
         s.dfly_model = s.drafting = s.draft_tokens = s.mtp = None
-    for key in ("engine_path", "pack_path", "engram_path", "expert_vram", "resident_experts", "draft_tokens", "dfly_model", "kv_resident", "kv_grow"):
+    for key in ("engine_path", "pack_path", "engram_path", "engram_quant", "expert_vram", "resident_experts", "draft_tokens", "dfly_model", "kv_resident", "kv_grow"):
         value = getattr(a, key, None)
         if value is not None:
             setattr(s, key, value)
@@ -493,17 +494,19 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.port = a.port
     if a.api_key:
         s.api_key = a.api_key
+        s.api_key_env = None
     if a.api_key_env:
         val = os.environ.get(a.api_key_env)
         if not val:
             raise ValueError(f"The environment variable {a.api_key_env} is empty or not set.")
         s.api_key = val
+        s.api_key_env = a.api_key_env
     if a.no_api_key:
         if a.api_key or a.api_key_env:
             notices.append(S.Notice("warn", "An API key was given as well as --no-api-key, so the key is kept.", ""))
         else:
-            s.api_key, s.no_key = None, True             # also drops a key a saved preset had
-    elif s.api_key:
+            s.api_key, s.api_key_env, s.no_key = None, None, True  # also drops a key a saved preset had
+    elif s.api_key or s.api_key_env:
         s.no_key = False
     if a.set:
         from strata_cli.launch import params as P
@@ -514,6 +517,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             if warning:
                 notices.append(S.Notice("warn", warning, ""))
         s.extra = {**s.extra, **pairs}
+        s.set_keys = tuple(dict.fromkeys([*s.set_keys, *pairs]))    # the names --set supplied: the launch checks them against the engine's own flag list (an unknown name is warned and dropped, never fabricated into an engine flag)
     # #11387: refuse --effort medium once the model family is known to be Qwen4 (Muse-Glimmer keeps medium).
     if getattr(s, "effort", None) == "medium" and str(s.family or a.family or "").lower() in ("qwen4-35b-a3b", "qwen4"):
         from strata_control import qwen4_family
@@ -719,7 +723,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices += S.check_cpu_isa()
     notices += S.check_access(s)
     vram = comp.main_vram_gb or None
-    notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
+    notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor, cards=comp.usable_gpus)
     notices += S.check_nemochonk(s, vram_gb=vram, ram_gb=comp.ram_gb, unified=S._cards_unified(comp.gpus, comp.engine_vendor), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_glimmer(s, vram_gb=vram, ram_gb=comp.ram_gb, unified=bool(comp.usable_gpus and (comp.usable_gpus[0].get("unified_gb") or comp.usable_gpus[0].get("uma"))), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor, cards=comp.gpus)

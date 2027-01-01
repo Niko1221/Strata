@@ -18,6 +18,10 @@
 #include <memory>
 #include <string>
 #include <vector>
+#ifdef STRATA_Q4_LITE
+
+namespace strata::kernels { struct Df2KvLayerDesc; }
+#endif
 
 namespace strata::core {
 
@@ -169,6 +173,15 @@ private:
     dpct::experimental::command_graph_exec_ptr exec_[kMaxCtxRows + 1] = {};
     const float* graph_taps_ = nullptr;
     bool q4s_prompt_ = false;
+#ifdef STRATA_Q4_LITE
+    // Additional panels cover the draft block. Keep the original DP4A
+    // tiles intact for unsupported shapes and short context updates.
+    uint8_t* block_panels_ = nullptr;
+    kernels::Df2KvLayerDesc* kv_layers_ = nullptr;  // inside the prompt slab
+    bool prepare_block_panels();
+    uint8_t* screen_ = nullptr;
+    void prepare_screen();
+#endif
     static constexpr int kPanel = 64;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;

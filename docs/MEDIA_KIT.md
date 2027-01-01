@@ -1,6 +1,6 @@
 # Strata media and video guide
 
-For people and AI tools creating an article, overview or video. Last reviewed: 7 November 2026, for Strata 0.2.46.
+For people and AI tools creating an article, overview or video. Last reviewed: 31 December 2026, for Strata 0.2.48.
 Use [AI_REFERENCE.md](AI_REFERENCE.md) for product facts and [README.md](../README.md) for the public introduction.
 
 ## Short description
@@ -14,7 +14,7 @@ Suggested opening: **“Run powerful AI on your own computer. Chat, code and wor
 
 1. **Show the desktop app.** A chat and a visible result explain the product quickly.
 2. **Show the choice of interfaces.** The desktop app for a visual workspace; the terminal app for keyboard-driven use.
-3. **Show the two model families.** Qwen3.8-Flash-Next and Qwen3.6-35B-A3B.
+3. **Show the flagship model families.** Start with **Qwen4-35B-A3B** and **Mistral 5 NemoChonk Nano**, alongside **Qwen3.8-Flash-Next**, **Tencent Hy4.1-Flash**, **DeepSeek-V4.1-Flash-1214**, **Meta Muse-Glimmer 1.5 30B**, **Ling 3.2 Air**, and **Inkling 2 Mini**.
    Explain the [availability limits](AI_REFERENCE.md#model-families).
 4. **Choose a model for the machine.** Prefer ISTA-DASLab, then Unsloth, Gyro and other providers where compatible.
    Gyro is a memory-saving option, currently slower. State the model, quantization and hardware used in any live demo.
