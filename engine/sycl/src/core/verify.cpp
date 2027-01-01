@@ -1156,6 +1156,8 @@ void Verifier::pack_qwen4_decode_weights(size_t reserve_bytes) {
 }
 #endif
 
+bool native_dense_q4k_rows(const std::string& name, uint64_t ne0, uint64_t ne1, std::vector<uint8_t>& out);   // native_dense.cpp
+
 void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
     using namespace strata::qwen4_bmg;
     if (!hc() || !verify(cs_->get_device()) || g_->hc_lr != hc_up_columns ||
@@ -1182,7 +1184,7 @@ void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
 #endif
     int source_q8_matrices = 0;
     constexpr size_t late_workspace = size_t{512} << 20;
-    enum class Format { Exponents, UpQ6, DownQ8 };
+    enum class Format { Exponents, UpQ6, UpQ4K, DownQ8 };
     auto upload = [&]<bool Striped>(std::initializer_list<Matrix> matrices, size_t stride,
                                     Format format = Format::Exponents) -> uint8_t* {
         const size_t bytes = size_t(2 * g_->n_layers) * stride;
@@ -1236,7 +1238,14 @@ void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
                             encoded = pack_hc_down_q8(bf16.data(), elements, w->hc_q8 ? raw_q8.data() : nullptr,
                                                      packed.data() + offset);
                             source_q8_matrices += int(w->hc_q8 != nullptr);
-                        } else if (format == Format::UpQ6)
+                        }
+#ifdef STRATA_Q4_LITE
+                        else if (format == Format::UpQ4K)
+                            encoded = native_dense_q4k_rows("blk." + std::to_string(l) + "." + (half == 0 ? matrix.attn : matrix.ffn),
+                                                            matrix.columns, matrix.rows, raw_q8) &&
+                                      pack_hc_up_q4k(raw_q8.data(), bf16.data(), packed.data() + offset);
+#endif
+                        else if (format == Format::UpQ6)
 #ifdef STRATA_Q4_LITE
                             encoded = pack_hc_up_q6(bf16.data(), elements, packed.data() + offset, column_tiles);
 #else
@@ -1247,7 +1256,7 @@ void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
                         if (!encoded)
                             throw std::runtime_error("HC weight cannot be packed losslessly");
 #ifdef STRATA_Q4_LITE
-                        offset += format == Format::DownQ8 ? hc_q8_bytes(elements) :
+                        offset += format == Format::DownQ8 ? hc_q8_bytes(elements) : format == Format::UpQ4K ? hc_up_q4k_bytes :
                             format == Format::UpQ6 ? (column_tiles ? hc_up_column_bytes : elements) :
                             hc_packed_bytes(elements, Striped ? hc_down_exponent_group : hc_exponent_group);
 #else
@@ -1283,10 +1292,18 @@ void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
             qwen4_hc_up_q6_ = qwen4_hc_up_ != nullptr;
 #ifdef STRATA_Q4_LITE
             qwen4_hc_columns_ = qwen4_hc_up_q6_ && column_tiles;
+            const char* q4k = std::getenv("STRATA_SYCL_QWEN4_HC_Q4K");   // a GGUF with Q4_K up matrices: 1.5 MiB each instead of 4
+            if (!qwen4_hc_up_ && (!q4k || q4k[0] != '0')) {
+                qwen4_hc_up_ = upload.template operator()<false>(up, hc_up_q4k_bytes, Format::UpQ4K);
+                qwen4_hc_up_q4k_ = qwen4_hc_up_ != nullptr;
+                if (qwen4_hc_up_q4k_)
+                    std::fprintf(stderr, "strata verify: Qwen4 lossless HC up weights (Q4_K rows), %.1f MiB on the GPU\n",
+                                 double(2 * g_->n_layers * hc_up_q4k_bytes) / (1024.0 * 1024.0));
+            }
 #endif
         }
         if (!qwen4_hc_up_) qwen4_hc_up_ = upload.template operator()<false>(up, hc_up_packed_bytes);
-        if (qwen4_hc_up_)
+        if (qwen4_hc_up_ && !qwen4_hc_up_q4k_)
             std::fprintf(stderr, "strata verify: Qwen4 lossless HC up weights%s, %.1f MiB on the GPU\n",
                          qwen4_hc_up_q6_ ? " (6-bit coefficients)" : "",
 #ifdef STRATA_Q4_LITE
@@ -2263,7 +2280,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
 #endif
 #ifdef STRATA_Q4_LITE
-            const size_t up_stride = qwen4_hc_columns_ ? qwen4_bmg::hc_up_column_bytes :
+            const size_t up_stride = qwen4_hc_up_q4k_ ? qwen4_bmg::hc_up_q4k_bytes : qwen4_hc_columns_ ? qwen4_bmg::hc_up_column_bytes :
                 qwen4_hc_up_q6_ ? qwen4_bmg::hc_up_elements : qwen4_bmg::hc_up_packed_bytes;
             const uint8_t* packed_up = qwen4_hc_up_ ? qwen4_hc_up_ + (2 * l + half) * up_stride : nullptr;
 #else
@@ -2278,6 +2295,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             HcUpLayout layout = HcUpLayout::Default;
             if (qwen4_hc_up_q6_)
                 layout = qwen4_hc_columns_ ? HcUpLayout::Q6Columns : HcUpLayout::Q6Rows;
+            if (qwen4_hc_up_q4k_) layout = HcUpLayout::Q4KRows;
             const uint8_t* next_weights = nullptr;
             if (qwen4_hc_columns_ && qwen4_hc_down_q8_ && !prof_on_ && !batch_rec_ &&
                 tb == 0 && n == T && n >= 1 && n <= 8 && N == 2048) {

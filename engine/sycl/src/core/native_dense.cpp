@@ -267,6 +267,23 @@ static uint64_t g_sycl_hc_scratch_elems[64] = {};
 // the shared header declares the static member (b60aab1b); this port only needs the env switch
 bool NativeDense::hc_q8_requested() { return hc_q8_env(); }
 
+// The GGUFs the dense weights were read from, for the verifier's packed copies.
+static std::vector<std::string>& dense_shards() { static std::vector<std::string> s; return s; }
+// The Q4_K blocks of a matrix as the GGUF holds them (one 256-value block a row); false when it has another type.
+bool native_dense_q4k_rows(const std::string& name, uint64_t ne0, uint64_t ne1, std::vector<uint8_t>& out) {
+    if (ne0 != 256) return false;
+    for (const auto& path : dense_shards()) {
+        strata::GgufFile gguf(path);
+        const auto* t = gguf.find(name);
+        if (!t) continue;
+        if (t->type != 12 || t->shape.size() != 2 || t->shape[0] != ne0 || t->shape[1] != ne1) return false;
+        const uint8_t* p = gguf.tensor_data(*t);
+        out.assign(p, p + ne1 * 144);
+        return true;
+    }
+    return false;
+}
+
 const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls) {
     if (w.data != nullptr) return static_cast<const uint16_t*>(w.data);
     if (w.hc_q8 == nullptr || slot < 0 || slot > 1 || cls < 0 || cls > 1) return nullptr;
@@ -343,6 +360,7 @@ bool NativeDense::load(const std::vector<std::string> &shards,
     };
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
+    dense_shards() = shards;
     try {
         std::vector<Pending> pending;
         std::set<std::string> seen;

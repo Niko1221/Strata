@@ -1977,6 +1977,47 @@ inline sycl::uint4 qwen4_hc_up_q6_words(const uint8_t* packed, size_t chunk) {
 #endif
 }
 
+#ifdef STRATA_Q4_LITE
+// One row of pack_hc_up_q4k: this lane's sixteen weights, each rounded to BF16 as the stored matrix is.
+inline void qwen4_hc_q4k_pair(const uint8_t* data, size_t row, sycl::sub_group sg, float (&first)[8], float (&second)[8]) {
+#pragma clang fp contract(off) reassociate(off)
+    using namespace sycl::ext::oneapi::experimental;
+    constexpr auto props = properties{data_placement_striped, contiguous_memory, full_group};
+    using Space = sycl::access::address_space;
+    constexpr auto decorated = sycl::access::decorated::yes;
+    const auto* w = reinterpret_cast<const uint32_t*>(data + row * strata::qwen4_bmg::hc_up_q4k_row_bytes);
+    sycl::uint2 codes;
+    uint32_t side;
+    group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(w), codes, props);
+    group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(w + 32), side, props);
+    uint32_t f = (side >> 24) << (8 * (sg.get_local_linear_id() & 3));
+    f |= sycl::permute_group_by_xor(sg, f, 1);
+    f |= sycl::permute_group_by_xor(sg, f, 2);
+    const auto factors = sycl::bit_cast<sycl::vec<sycl::half, 2>>(f);
+    const float d = factors[0], m = factors[1];
+    const float scale[2] = {d * float(side & 63u), d * float((side >> 12) & 63u)};
+    const float low[2] = {m * float((side >> 6) & 63u), m * float((side >> 18) & 63u)};
+    auto value = [](uint32_t code, float a, float b) {
+#pragma clang fp contract(off) reassociate(off)
+        const float scaled = float(code) * a;
+        const uint32_t bits = sycl::bit_cast<uint32_t>(float(scaled - b));
+        return sycl::bit_cast<float>((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
+    };
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        first[j] = value((codes[0] >> (4 * j)) & 15u, scale[0], low[0]);
+        second[j] = value((codes[1] >> (4 * j)) & 15u, scale[1], low[1]);
+    }
+}
+// dot8's sum over weights already unpacked
+__dpct_inline__ float dot8f(const float (&w)[8], const float* x) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc = sycl::fma(w[j], (float) x[j], acc);
+    return acc;
+}
+#endif
+
 template<int Tokens, bool Packed, bool Quant, int Q6 = 0, bool Strided = false>
 // The Qwen4 low-rank up dot has 32 groups of eight products. Pair the
 // groups from the first step of the existing reduction in a SIMD16 kernel.
@@ -2007,6 +2048,10 @@ void qwen4_gr_up(sycl::queue* q, const GrMulti& m, const uint8_t* packed_up) {
                 const int T = Tokens ? Tokens : a.tokens;
                 const int column = it.get_group_linear_id() * Columns;
                 for (int i = t; i < T * LR; i += Threads) {
+                    if (a.part == nullptr) {   // the tiled down read wrote the SiLU rows
+                        lo[i] = up_row(a, i / LR).lo[i % LR];
+                        continue;
+                    }
                     const float x = (0.f + a.part[i]) / float(HC);
                     const float y = x / (1.f + sycl::native::exp(-x));
                     lo[i] = y;
@@ -2020,6 +2065,11 @@ void qwen4_gr_up(sycl::queue* q, const GrMulti& m, const uint8_t* packed_up) {
                     const int i = stream * N + d;
                     const size_t row_base = size_t(i) * (LR / 8);
                     sycl::uint4 wa, wb;
+#ifdef STRATA_Q4_LITE
+                    float fa[8], fb[8];
+                    if constexpr (Q6 == 3) qwen4_hc_q4k_pair(static_cast<const uint8_t*>(a.weights), i, sg, fa, fb);
+                    else
+#endif
                     if constexpr (Q6) {
                         const auto* codes = static_cast<const uint8_t*>(a.weights);
 #ifdef STRATA_Q4_LITE
@@ -2040,8 +2090,17 @@ void qwen4_gr_up(sycl::queue* q, const GrMulti& m, const uint8_t* packed_up) {
                     for (int k = 0; k < Capacity; ++k) {
                         if (k >= T) break;
                         const auto* x = lo.get_multi_ptr<sycl::access::decorated::no>().get() + k * LR;
-                        float sum = dot8(wa, x + lane * 8);
-                        sum += dot8(wb, x + (lane + Width) * 8);
+                        float sum;
+#ifdef STRATA_Q4_LITE
+                        if constexpr (Q6 == 3) {
+                            sum = dot8f(fa, x + lane * 8);
+                            sum += dot8f(fb, x + (lane + Width) * 8);
+                        } else
+#endif
+                        {
+                            sum = dot8(wa, x + lane * 8);
+                            sum += dot8(wb, x + (lane + Width) * 8);
+                        }
 #pragma unroll
                         for (int offset = Width / 2; offset; offset /= 2)
                             sum += sycl::permute_group_by_xor(sg, sum, offset);
@@ -2585,7 +2644,7 @@ void up_columns(sycl::queue* q, const GrMulti& m, const uint8_t* packed, Qwen4Gd
 #endif
 #endif
 
-bool launch_qwen4_gr_up(sycl::queue* queue, const GrMulti& m, const uint8_t* packed_up, bool q6) {
+bool launch_qwen4_gr_up(sycl::queue* queue, const GrMulti& m, const uint8_t* packed_up, bool q6, bool q4k = false) {
     bool quant = true;
     for (int k = 0; k < m.T; ++k) quant = quant && m.a[k].q8_mixed;
     if (quant && N == 2048 && HC == 4 && LR == 256 && m.T >= 2 && m.T <= 8 &&
@@ -2601,7 +2660,8 @@ bool launch_qwen4_gr_up(sycl::queue* queue, const GrMulti& m, const uint8_t* pac
                     default: qwen4_gr_up<0,Packed,true,Encoding,true>(queue,m,packed_up); break;
                 }
             };
-            if(q6 && packed_up) {
+            if (q4k && packed_up) launch_rows.template operator()<true,3>();
+            else if(q6 && packed_up) {
 #ifdef STRATA_HAS_QWEN4_HC_NATIVE_BF16
                 launch_rows.template operator()<true,2>();
 #else
@@ -2610,6 +2670,10 @@ bool launch_qwen4_gr_up(sycl::queue* queue, const GrMulti& m, const uint8_t* pac
             } else launch_rows.template operator()<false,0>();
             return true;
         }
+    }
+    if (q4k && packed_up) {
+        if (quant && m.T == 1) { qwen4_gr_up<1, true, true, 3>(queue, m, packed_up); return true; }
+        packed_up = nullptr;   // as below
     }
     if (q6 && packed_up) {
         if (quant && m.T <= 4) {
@@ -6029,6 +6093,11 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     return fused_gr_read_multi_packed(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, nullptr);
 }
 
+static bool hc_tile_q4k() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_SYCL_QWEN4_HC_Q4K_TILE"); return !e || e[0] != '0'; }();
+    return on;
+}
+
 bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                 unsigned long long* stamp_buf, int stamp_i0, const uint8_t* packed_up,
 #ifdef STRATA_Q4_LITE
@@ -6317,7 +6386,7 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
         // validated weight packs and contiguous normalized and SiLU rows.
         if constexpr (N == 2048 && HC == 4 && LR == 256) {
             if (qwen4_read && !cached_norm && !m.a[0].apply && !gf_enabled(st, m) &&
-                packed_up && layout != HcUpLayout::Default && packed_down && q8_down && m.T <= 8 &&
+                packed_up && layout != HcUpLayout::Default && (layout != HcUpLayout::Q4KRows || hc_tile_q4k()) && packed_down && q8_down && m.T <= 8 &&
                 (m.T >= 2 || (m.T == 1 && columns && strata::kqp_b70::enabled(st->get_device()))) &&
                 reinterpret_cast<uintptr_t>(m.xn) % 64 == 0 && reinterpret_cast<uintptr_t>(m.a[0].lo) % 32 == 0 &&
                 reinterpret_cast<uintptr_t>(packed_up) % 16 == 0 && reinterpret_cast<uintptr_t>(packed_down) % 16 == 0 &&
@@ -6334,7 +6403,12 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
                         qwen4_hc_tile::down<Rows>(st, m, packed_down, columns);
                     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
                     if (!columns) {
-                        if constexpr (Rows > 1) qwen4_hc_tile::up<Rows>(st, m, packed_up);
+                        if constexpr (Rows > 1) {
+                            if (layout == HcUpLayout::Q4KRows) {
+                                m.part = nullptr;
+                                launch_qwen4_gr_up(st, m, packed_up, false, true);
+                            } else qwen4_hc_tile::up<Rows>(st, m, packed_up);
+                        }
                     } else {
                         auto up = [&]<bool Prepare>(Qwen4GdnQ5Input* buffer) {
                             if (next_weights && reinterpret_cast<uintptr_t>(next_weights) % 64 == 0 &&
@@ -6490,7 +6564,7 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
     } else if (gr_more_groups(st)) {
         if (qwen4_read && m.nsplit == 1) {
 #ifdef STRATA_Q4_LITE
-            quantized = launch_qwen4_gr_up(st, m, columns ? nullptr : packed_up, layout == HcUpLayout::Q6Rows);
+            quantized = launch_qwen4_gr_up(st, m, columns ? nullptr : packed_up, layout == HcUpLayout::Q6Rows, layout == HcUpLayout::Q4KRows);
 #else
             quantized = launch_qwen4_gr_up(st, m, packed_up, q6_up);
 #endif
