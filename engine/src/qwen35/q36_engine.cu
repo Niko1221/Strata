@@ -1576,6 +1576,7 @@ struct Engine {
     cudaStream_t st = nullptr;
     int ctx = 32768, tmax = 512;
     int kv_mode = KV_FP32;   // --kv: the K / V caches' width (fp32 default; fp16 / int8 / fp4 buy context)
+    strata::execution::ExecutionSchedule builder_plan{};   // populated when --engine-builder is active
     std::string dump_profile;   // --dump-expert-profile PATH: the routing counts as an STRP profile
     // --peer-device N: the second card's expert tier.  q36 keeps its own blob layout, so this is a direct loader - one
     // arena on the peer device and a slot table per layer - never strata::core::PeerExperts, whose ExpertSource
@@ -4736,6 +4737,7 @@ struct Serve {
     std::shared_ptr<StdinState> in = std::make_shared<StdinState>();
     std::vector<Slot> slots;
     int n_active = 0;
+    bool fatal_error = false;
     std::vector<float> lg;
     // decode windows of the other slots between two chunks of a prompt read: STRATA_Q36_READ_WINDOWS (default 1; a chunk
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
@@ -4743,6 +4745,22 @@ struct Serve {
 
     explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
         if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
+    }
+
+    void abort_builder_violation(const char* reason) {
+        fatal_error = true;
+        in->stop.store(true);
+        std::fprintf(stderr, "strata-q36: EngineBuilder step guard: %s\n", reason);
+        for (int b = 0; b < E.n_sess; ++b) {
+            Slot& sl = slots[(size_t) b];
+            if (!sl.active) continue;
+            std::printf("BDONE %d %lld error %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
+            sl.active = false;
+            E.sess[(size_t) b].active = false;
+        }
+        n_active = 0;
+        std::printf("ERR EngineBuilder step guard: %s\n", reason);
+        std::fflush(stdout);
     }
 
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
@@ -4812,6 +4830,18 @@ struct Serve {
             gr[(size_t) i] = {act[(size_t) i], cand[(size_t) i] ? 2 : 1, {sl.x, sl.draft}};
             row0[(size_t) i] = T;
             T += gr[(size_t) i].n;
+        }
+        if (E.builder_plan) {
+            strata::execution::RuntimeStepState st{};
+            st.active_sequences = S;
+            st.staged_writers = S;
+            st.step_verify_rows = T;
+            st.step_proposal_rows = T - S;
+            const auto guard = strata::execution::check_runtime_step(E.builder_plan, st);
+            if (!guard) {
+                abort_builder_violation(guard.reason);
+                return;
+            }
         }
         E.run_rows(gr.data(), S, true);
         // the picks: emit, decide how many rows each slot keeps
@@ -4920,6 +4950,18 @@ struct Serve {
         for (int b = 0; b < E.n_sess; ++b)
             if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
         if (rows.empty()) return;
+        if (E.builder_plan) {
+            strata::execution::RuntimeStepState st{};
+            st.active_sequences = static_cast<int>(rows.size());
+            st.staged_writers = static_cast<int>(rows.size());
+            st.step_verify_rows = static_cast<int>(rows.size());
+            st.step_proposal_rows = 0;
+            const auto guard = strata::execution::check_runtime_step(E.builder_plan, st);
+            if (!guard) {
+                abort_builder_violation(guard.reason);
+                return;
+            }
+        }
         E.step_rows(rows.data(), (int) rows.size());
         const size_t Nb = (size_t) E.m->g.n_embd * 4;
         for (size_t r = 0; r < rows.size(); ++r) {
@@ -5145,13 +5187,15 @@ struct Serve {
             if (n_active > 0 && done < fresh) {
                 poll_control();
                 // the slots decoding go on between a read's chunks (the last chunk's
-                for (int w = 0; w < read_windows && n_active > 0; ++w) window();   // logits must stay for the first token)
+                for (int w = 0; w < read_windows && n_active > 0 && !fatal_error; ++w) window();   // logits must stay for the first token)
             } else {
                 poll_control();
             }
+            if (fatal_error) return false;
             if (in->stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         });
+        if (fatal_error) return;
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;
@@ -5239,7 +5283,10 @@ struct Serve {
                 return true;
             };
             if (!emit(nx)) break;
-            if (n_active > 0) window();
+            if (n_active > 0) {
+                window();
+                if (fatal_error) return;
+            }
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
                 const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &in->stop);
                 offered += E.mtp_d;
@@ -5311,6 +5358,7 @@ struct Serve {
         });
         reader.detach();
         for (;;) {
+            if (fatal_error) return 2;
             std::string line;
             bool have = false;
             {
@@ -5324,7 +5372,11 @@ struct Serve {
                     return 0;
                 }
             }
-            if (!have) { window(); continue; }
+            if (!have) {
+                window();
+                if (fatal_error) return 2;
+                continue;
+            }
             if (line.empty()) continue;
             if (line == "QUIT") {
                 for (Slot& sl : slots)
@@ -5337,11 +5389,15 @@ struct Serve {
                 // (a read that has ended)
             } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
                 request(line);
+                if (fatal_error) return 2;
             } else {
                 std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...> | STOP | QUIT\n");
                 std::fflush(stdout);
             }
-            if (n_active > 0) window();
+            if (n_active > 0) {
+                window();
+                if (fatal_error) return 2;
+            }
         }
     }
 };
@@ -5486,20 +5542,27 @@ int strata::qwen35::run(int argc, char** argv) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
     }
+    const auto q36_kv_format = [](int mode) -> strata::memory::KvFormat {
+        switch (mode) {
+        case KV_FP16: return strata::memory::KvFormat::Fp16;
+        case KV_INT8: return strata::memory::KvFormat::Int8;
+        case KV_Q4:   return strata::memory::KvFormat::Q4_0;
+        default:      return strata::memory::KvFormat::Fp32;
+        }
+    };
     const bool want_batch_mtp = strata::qwen35::batch_mtp_requested(batch_mtp, std::getenv("STRATA_BATCH_MTP"));
+    strata::execution::ExecutionSchedule planned_exec{};
     if (engine_builder) {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
-        constexpr auto backend = strata::execution::Backend::hip;
-#else
-        constexpr auto backend = strata::execution::Backend::cuda;
-#endif
-        const auto plan = strata::qwen35::serve_plan(backend, std::max(1, batch), m.has_mtp, mtp_d, want_batch_mtp);
-        if (!plan) {
-            std::fprintf(stderr, "strata-q36: EngineBuilder: %s\n", plan.error);
+        constexpr auto backend = strata::qwen35::serve_backend();
+        planned_exec = strata::qwen35::serve_plan(backend, std::max(1, batch), m.has_mtp, mtp_d,
+                                                  want_batch_mtp, q36_kv_format(kv_mode));
+        if (!planned_exec) {
+            std::fprintf(stderr, "strata-q36: EngineBuilder: %s\n", planned_exec.error);
             return 2;
         }
-        batch = plan.sequences;
-        std::fprintf(stderr, "strata-q36: EngineBuilder: %d sessions, %d decode rows\n", batch, plan.decode_rows);
+        batch = planned_exec.sequences;
+        std::fprintf(stderr, "strata-q36: EngineBuilder: %d sessions, %d decode rows, %d verify rows\n",
+                     batch, planned_exec.decode_rows, planned_exec.verify_rows);
     }
     Engine E;
     E.kv_mode = kv_mode;
@@ -5596,6 +5659,23 @@ int strata::qwen35::run(int argc, char** argv) {
     E.draft_n = std::max(0, draft_vocab);
     E.bmtp = want_batch_mtp && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
+    if (engine_builder) {
+        strata::execution::AllocationSnapshot alloc{};
+        alloc.allocated_sequences = E.n_sess;
+        alloc.allocated_decode_writers = E.n_sess;
+        alloc.allocated_verify_rows = Engine::kVerify;
+        alloc.allocated_kv = q36_kv_format(E.kv_mode);
+        alloc.drafter_loaded = (E.mtp_d > 0 && (E.n_sess == 1 || E.bmtp))
+            ? strata::execution::DrafterKind::mtp
+            : strata::execution::DrafterKind::none;
+        alloc.drafter_max_tokens = E.n_sess > 1 ? (E.bmtp ? 1 : 0) : E.mtp_d;
+        const auto rec = strata::execution::reconcile_allocation(planned_exec, alloc);
+        if (!rec) {
+            std::fprintf(stderr, "strata-q36: EngineBuilder post-allocation check failed: %s\n", rec.reason);
+            return 2;
+        }
+        E.builder_plan = planned_exec;
+    }
     if (warm) E.warmup();
     if (serve_mode) return serve(E);
     if (bench_pp > 0 || bench_tg > 0) {

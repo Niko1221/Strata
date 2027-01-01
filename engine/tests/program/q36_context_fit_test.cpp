@@ -60,9 +60,46 @@ int main() {
         check(bool(serve_plan(device, 4, true, 3, false)), "solo MTP can coexist with plain batch decode");
         check(!serve_plan(device, 4, true, 8, true), "invalid GEN depth in batch mode");
         check(!serve_plan(device, 1, true, 8, false), "one row must verify the current token");
-        check(bool(serve_plan(device, 1, true, 7, false)), "seven proposals plus one current token");
-        check(bool(serve_plan(device, 8, true, 1, true)), "MTP may wait for a free row");
+        const auto solo = serve_plan(device, 1, true, 7, false);
+        check(solo && solo.required_verify_rows() == 8 && solo.max_step_proposals(1) == 7,
+              "solo MTP reserves seven proposal rows");
+        // Opportunistic batch MTP inside kVerify = 8: 2..8 active sessions reserve
+        // one anchor each and use spare rows (8 - active) for proposals; 9 rejects.
+        for (int active = 2; active <= 8; ++active) {
+            const auto batch = serve_plan(device, active, true, 1, true);
+            check(batch && !batch.split() && batch.decode_rows == active && batch.draft_tokens == 1,
+                  "batch MTP keeps all active writers and permits a proposal");
+            check(batch.verify_rows == 8 && batch.required_verify_rows() == active,
+                  "batch MTP may wait for a free row");
+            check(batch.max_step_proposals(active) == std::min(active, 8 - active),
+                  "batch MTP proposal bound tracks spare rows");
+        }
+        // Benchmark-matrix occupancy trace: 4 -> 5 -> 8 -> 7 -> max proposals 4 -> 3 -> 0 -> 1.
+        const auto b8 = serve_plan(device, 8, true, 1, true, strata::memory::KvFormat::Fp32);
+        check(b8 && b8.max_step_proposals(4) == 4 && b8.max_step_proposals(5) == 3 &&
+              b8.max_step_proposals(8) == 0 && b8.max_step_proposals(7) == 1,
+              "occupancy trace 4->5->8->7 matches 4->3->0->1 proposal budget");
+        check(!serve_plan(device, 9, true, 1, true), "9 sessions exceed kVerify=8");
+        // Checkpoint II + III agreement on Qwen3.6 batch MTP.
+        strata::execution::AllocationSnapshot alloc{};
+        alloc.allocated_sequences = 8;
+        alloc.allocated_decode_writers = 8;
+        alloc.allocated_verify_rows = 8;
+        alloc.allocated_kv = strata::memory::KvFormat::Fp32;
+        alloc.drafter_loaded = strata::execution::DrafterKind::mtp;
+        alloc.drafter_max_tokens = 1;
+        check(strata::execution::reconcile_allocation(b8, alloc).ok(), "Qwen3.6 allocation reconciles");
+        alloc.allocated_kv = strata::memory::KvFormat::Fp16;
+        check(!strata::execution::reconcile_allocation(b8, alloc).ok(), "KV mismatch fails reconciliation");
+        check(strata::execution::check_runtime_step(b8, {5, 5, 8, 0, 0, false, 3}).ok(),
+              "5 active writers + 3 spare proposals accepted");
+        check(strata::execution::check_runtime_step(b8, {8, 8, 8, 0, 0, false, 0}).ok(),
+              "8 active writers + 0 proposals plain decode accepted");
+        check(!strata::execution::check_runtime_step(b8, {5, 5, 9, 0, 0, false, 4}).ok(),
+              "5 active writers + 4 proposals exceeds kVerify=8");
     }
+    check(strata::qwen35::serve_backend() == Backend::cuda || strata::qwen35::serve_backend() == Backend::hip,
+          "qwen35 compiled backend resolves to cuda or hip");
     using strata::qwen35::one_session_fit;
     using strata::qwen35::one_session_fit_line;
     // 32K ran on that card: no refusal
