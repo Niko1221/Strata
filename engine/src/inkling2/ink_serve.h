@@ -629,18 +629,25 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     bool vision_gpu_failed_noted = false;
 
     int P = std::max(1, std::min(kMaxParallelSlots, cfg.bopts.parallel));
+    strata::execution::ExecutionSchedule planned_exec{};
+    const auto actual_kv = strata::memory::kv_format(kv_dtype_name(backend.stats().kv_dtype));
+    const std::optional<strata::memory::KvFormat> requested_kv =
+        cfg.bopts.kv_dtype_auto ? std::nullopt : strata::memory::kv_format(kv_dtype_name(cfg.bopts.kv_dtype));
+    const bool draft_forced = cfg.bopts.draft_forced || cfg.draft_mode == "dspark";
     if (cfg.engine_builder) {
-        const auto plan = strata::models::inkling2::serve_schedule(
+        planned_exec = strata::models::inkling2::serve_schedule(
             {backend.backend_name(), backend.stats().max_slots, backend.batched_dspark_prefill_first(),
              backend.supports_shared_checkpoint(), use_dspark,
-             spec_tree && backend.supports_batched_dspark(), backend.supports_sampled_spec()},
-            cfg.bopts.parallel, cfg.bopts.draft_forced || cfg.draft_mode == "dspark");
-        if (!plan) {
-            proto("ERR EngineBuilder: %s", plan.error);
+             spec_tree && backend.supports_batched_dspark(), backend.supports_sampled_spec(),
+             0, actual_kv},
+            cfg.bopts.parallel, draft_forced, 1, requested_kv);
+        if (!planned_exec) {
+            proto("ERR EngineBuilder: %s", planned_exec.error);
             return 2;
         }
-        P = plan.sequences;
-        fprintf(stderr, "[inkling] EngineBuilder: %d slots, %d decode rows\n", P, plan.decode_rows);
+        P = planned_exec.sequences;
+        fprintf(stderr, "[inkling] EngineBuilder: %d slots, %d decode rows, %d verify rows\n",
+                P, planned_exec.decode_rows, planned_exec.verify_rows);
     }
 
     // Allocate all P slots (lazy paged KV uses near-zero memory until populated!)
@@ -649,6 +656,27 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (!backend.alloc_slot(s, cfg.bopts.max_ctx, cfg.bopts.kv_dtype, aerr)) {
             proto("ERR alloc_slot %d: %s", s, aerr.c_str());
             return 1;
+        }
+    }
+    if (cfg.engine_builder) {
+        const int alloc_writers = std::min(P, backend.stats().max_slots);
+        const bool alloc_batched_dspark = use_dspark && spec_tree && backend.supports_batched_dspark();
+        const int alloc_verify_rows = !use_dspark
+            ? alloc_writers
+            : ((alloc_writers > 1 && !alloc_batched_dspark) ? alloc_writers : alloc_writers * 8);
+        strata::execution::AllocationSnapshot alloc{};
+        alloc.allocated_sequences = P;
+        alloc.allocated_decode_writers = alloc_writers;
+        alloc.allocated_verify_rows = alloc_verify_rows;
+        alloc.allocated_kv = strata::memory::kv_format(kv_dtype_name(backend.stats().kv_dtype));
+        alloc.drafter_loaded = (draft_forced && use_dspark)
+            ? strata::execution::DrafterKind::dspark
+            : strata::execution::DrafterKind::none;
+        alloc.drafter_max_tokens = alloc.drafter_loaded != strata::execution::DrafterKind::none ? 7 : 0;
+        const auto rec = strata::execution::reconcile_allocation(planned_exec, alloc);
+        if (!rec) {
+            proto("ERR EngineBuilder post-allocation check failed: %s", rec.reason);
+            return 2;
         }
     }
 
