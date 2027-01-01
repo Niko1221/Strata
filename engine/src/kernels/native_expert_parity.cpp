@@ -248,7 +248,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             std::printf("          %s %s rows: scalar kernel vs ggml vec_dot rel %.2e", ggml_type_name((ggml_type) type),
                         role == 0 ? "gate" : "down", rg);
             if (rg > 1e-5) ++failures;
-            for (cpu::TqIsa isa : {cpu::TqIsa::avx2, cpu::TqIsa::avx512}) {
+            for (cpu::TqIsa isa : {cpu::TqIsa::avx2, cpu::TqIsa::avxvnni, cpu::TqIsa::avx512}) {
                 if (!cpu::tq_isa_ok(isa)) continue;
                 cpu::tq_rows(isa, type, w, rb, n, acts, NT, gp, 0, rows);
                 const bool same = std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0;

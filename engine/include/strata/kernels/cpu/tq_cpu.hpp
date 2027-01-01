@@ -29,7 +29,7 @@
 
 namespace strata::kernels::cpu {
 
-enum class TqIsa : int { scalar = 0, avx2 = 1, avx512 = 2 };
+enum class TqIsa : int { scalar = 0, avx2 = 1, avxvnni = 2, avx512 = 3 };
 
 /// EXPERIMENTAL lower-rate versions of the TQK rule (tools/trellis/tqenc.hpp, version 1; Strata-internal ids, not ggml
 /// types, not in any GGUF): TQK5X = 22 bytes / 128 weights (1.375 bpw), TQK4X = 18 bytes (1.125 bpw).  Same hash,
@@ -100,6 +100,10 @@ void tq_rows_avx2_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const T
 /// The scalar reference of the pair layout (any CPU).
 void tq_rows_scalar_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                         float* const* out, int r0, int r1);
+void tq_rows_avxvnni(int kb, const int16_t* tab, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
+                     float* const* out, int r0, int r1);
+void tq_rows_avxvnni_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
+                         float* const* out, int r0, int r1);
 void tq_rows_avx512(int kb, const int16_t* tab, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                     float* const* out, int r0, int r1);
 }  // namespace tq_detail
