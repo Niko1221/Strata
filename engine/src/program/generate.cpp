@@ -130,6 +130,8 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #include "strata/core/tp2_comm.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/tp2_prefill_q4.hpp"
+#include "strata/kernels/i8_expert_rule.hpp"
+#include "strata/prefill/i8_group.hpp"
 #endif
 #if defined(STRATA_GPU_METAL)
 #include "../backends/metal/provider.hpp"
@@ -14676,6 +14678,7 @@ int main(int argc, char** argv) {
     int32_t* tp2_d_res1 = nullptr;
     int32_t* tp2_combined_d_res = nullptr;
     bool tp2_all_combined = false;
+    int64_t tp2_i8_keep_b = 0;
     if (tp2_active && native_pack && srcp != nullptr && !o.no_pool) {
         o.expert_cache_per_layer = false;
         std::vector<std::pair<int32_t, int32_t>> all_pairs;
@@ -14698,6 +14701,26 @@ int main(int argc, char** argv) {
         profile = std::move(p0);
         if (auto_cache && post_cache_extra_b < (512ll << 20)) post_cache_extra_b = (512ll << 20);
         if (o.expert_cache <= 0 && auto_cache) o.expert_cache = (int) profile.size();
+        // I8 scratch is allocated later in Tp2PrefillQ4::init. Reserve it now so auto cache
+        // sizing cannot fill the last 68.5 MiB/rank and OOM or drop experts on 12 GiB cards.
+        {
+            const char* i8v = std::getenv("STRATA_TP2_PREFILL_I8");
+            const bool i8_on = i8v != nullptr && i8v[0] != '\0' && i8v[0] != '0' &&
+                               strata::kernels::i8_switch_parse(std::getenv("STRATA_EXPERT_I8")) != 0;
+            if (i8_on && g.n_embd >= 32 && (g.n_embd % 32) == 0 && g.n_ff > 0 && (g.n_ff % 32) == 0 &&
+                g.n_expert_used > 0) {
+                int64_t T = o.prefill_chunk > 0 ? o.prefill_chunk : 2048;
+                if (T > 4096) T = 4096;
+                tp2_i8_keep_b = (int64_t) strata::prefill::i8grp::kRecBytes +
+                                T * g.n_expert_used * (int64_t) sizeof(int32_t) +
+                                T * (g.n_embd / 32) * 36 +
+                                T * g.n_expert_used * 2 * g.n_ff * (int64_t) sizeof(float);
+                if (auto_cache) post_cache_extra_b += tp2_i8_keep_b;
+                std::fprintf(stderr, "[strata-tp2] STRATA_TP2_PREFILL_I8: reserving %lld MiB/rank for I8 "
+                                     "scratch before expert-cache sizing\n",
+                             (long long) ((tp2_i8_keep_b + ((1ll << 20) - 1)) >> 20));
+            }
+        }
     }
 #endif
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
@@ -15676,7 +15699,7 @@ int main(int argc, char** argv) {
             const auto tp_fill_t0 = std::chrono::steady_clock::now();
             const auto& lay1 = strata::kernels::cpu::expert_layout();
             const size_t free1 = strata::core::device_free_bytes();
-            const size_t keep1 = ((size_t) std::max(o.vram_reserve_mib, 0) << 20) + (512ull << 20);
+            const size_t keep1 = ((size_t) std::max(o.vram_reserve_mib, 0) << 20) + (512ull << 20) + (size_t) tp2_i8_keep_b;
             const uint64_t room1 = free1 > keep1 ? (uint64_t) (free1 - keep1) : 0;
             std::vector<int64_t> slots1;
             uint64_t used1 = 0;
