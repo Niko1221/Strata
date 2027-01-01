@@ -56,6 +56,7 @@ struct CpuExpertTask {
 // Active CPU ISA name ("avx2-fma", "neon", or "scalar")
 const char* active_mxfp4_cpu_isa() noexcept;
 bool nc_cpu_has_avx2() noexcept;
+bool nc_cpu_has_avxvnni() noexcept;
 
 // Logical CPUs this process may run on: its affinity mask on Linux (a container cpuset, taskset, numactl),
 // std::thread::hardware_concurrency() elsewhere. Always >= 1.
@@ -176,6 +177,14 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
                                     int cnt, int K, float* out_m) noexcept;
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
+void nc_q4k_row_multi_tok_avxvnni_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                       int cnt, int K, float* out_m) noexcept;
+void nc_q6k_row_multi_tok_avxvnni_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                       int cnt, int K, float* out_m) noexcept;
+void nc_q5k_row_multi_tok_avxvnni_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                       int cnt, int K, float* out_m) noexcept;
+void nc_q8_0_row_multi_tok_avxvnni_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                        int cnt, int K, float* out_m) noexcept;
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept;
 #endif
 

@@ -62,7 +62,38 @@ bool nc_cpu_has_avx2() noexcept {
 #endif
 }
 
+bool nc_cpu_has_avxvnni() noexcept {
+#if defined(NC_HAVE_AVXVNNI_TU)
+    static const bool ok = [] {
+        if (!nc_cpu_has_avx2()) return false;
+        if (const char* f = std::getenv("STRATA_FORCE_ISA");
+            f != nullptr && (!std::strcmp(f, "avx2") || !std::strcmp(f, "avx") || !std::strcmp(f, "sse"))) {
+            return false;
+        }
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        int regs[4] = {0, 0, 0, 0};
+        __cpuidex(regs, 7, 0);
+        if (regs[0] < 1) return false;
+        __cpuidex(regs, 7, 1);
+        return (regs[0] & (1 << 4)) != 0;
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+        if (a < 1u) return false;
+        __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(1));
+        return (a & (1u << 4)) != 0;
+#else
+        return false;
+#endif
+    }();
+    return ok;
+#else
+    return false;
+#endif
+}
+
 const char* active_mxfp4_cpu_isa() noexcept {
+    if (nc_cpu_has_avxvnni()) return "avx2-fma-avxvnni";
     if (nc_cpu_has_avx2()) return "avx2-fma";
 #if defined(__aarch64__) || defined(_M_ARM64)
     return "neon";
@@ -529,6 +560,17 @@ void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept {
 
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept {
+#if defined(NC_HAVE_AVXVNNI_TU)
+    if (nc_cpu_has_avxvnni()) {
+        switch (qt) {
+            case NcQuantType::Q4_K: nc_q4k_row_multi_tok_avxvnni_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::Q6_K: nc_q6k_row_multi_tok_avxvnni_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::Q5_K: nc_q5k_row_multi_tok_avxvnni_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::Q8_0: nc_q8_0_row_multi_tok_avxvnni_impl(row, act_ptrs, cnt, K, out_m); return;
+            default: break;
+        }
+    }
+#endif
 #if defined(NC_HAVE_AVX2_TU)
     if (nc_cpu_has_avx2()) {
         switch (qt) {
