@@ -1038,10 +1038,16 @@ bool Pack::open_gguf(std::string& err) {
         tensors.push_back(std::move(t));
     };
     auto add_hc_mix_diag = [&](const std::string& dst_name, const RawT* r) -> bool {
-        if (!r || r->code != C_F32 || r->bytes < 36) { err = "bad hc_mix tensor for " + dst_name; return false; }
+        const bool bf16 = r && r->code == C_BF16;  // some converters store the 3 x 3 matrix as BF16
+        if (!r || (r->code != C_F32 && !bf16) || r->bytes < (bf16 ? 18u : 36u)) { err = "bad hc_mix tensor for " + dst_name; return false; }
         std::vector<uint8_t> buf(12);
-        const float* m = reinterpret_cast<const float*>(at(r->off));
-        float d3[3] = {m[0], m[4], m[8]};
+        float d3[3];
+        for (int i = 0; i < 3; ++i) {  // the diagonal: elements 0, 4 and 8
+            uint32_t w = 0;
+            if (bf16) std::memcpy(reinterpret_cast<uint8_t*>(&w) + 2, at(r->off) + 8 * i, 2);  // BF16 is the upper half of an FP32
+            else std::memcpy(&w, at(r->off) + 16 * i, 4);
+            std::memcpy(&d3[i], &w, 4);
+        }
         std::memcpy(buf.data(), d3, 12);
         add_synth(dst_name, C_F32, {3}, std::move(buf));
         return true;
