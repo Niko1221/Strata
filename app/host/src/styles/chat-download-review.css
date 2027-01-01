@@ -29,6 +29,26 @@
 .chat-download-folder { padding-block: 12px; border-bottom: 1px solid var(--ui-rule); flex-wrap: wrap; }
 .chat-download-folder > div { flex-basis: 145px; }
 .chat-download-folder strong { user-select: text; display: block; }
+.chat-download-folder__presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; width: 100%; }
+.chat-download-folder__chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: var(--st-r-item);
+    border: 1px solid var(--ui-rule);
+    background: var(--ui-soft);
+    color: var(--st-ink);
+    font-size: 12px;
+    cursor: pointer;
+    max-width: 100%;
+}
+.chat-download-folder__chip[aria-pressed='true'] {
+    border-color: var(--st-accent);
+    background: color-mix(in srgb, var(--st-accent) 12%, var(--ui-field));
+}
+.chat-download-folder__chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+.model-confirm-folder__bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
 .welcome-review .st-btn { min-height: 34px; height: auto; max-width: 100%; white-space: normal; }
 
 .welcome-review .download-options { display: grid; gap: 8px; padding-top: 12px; }

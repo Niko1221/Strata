@@ -57,20 +57,84 @@ class Which(unittest.TestCase):
             cat.strata.setup_module.return_value = mock.Mock(FAMILIES={"qwen": {}}, NEMOCHONK_FAMILIES={"nemochonk": {"title": "Mistral 5 Nano NemoChonk"}}, HY4_FAMILIES={}, INKLING_FAMILIES={}, LING32_FAMILIES={}, QWEN4_FAMILIES={})
             self.assertEqual(runner_for("nemochonk").model_title(), "Mistral 5 Nano NemoChonk")
 
-    def test_maximum_parallel_is_one_request(self):
-        self.assertEqual(S.max_parallel("nemochonk"), 1)
-        notes = S.check_parallel(S.LaunchSettings(family="nemochonk", parallel=4), vram_gb=24, ram_gb=64)
-        self.assertTrue(any("one request at a time" in n.text for n in notes))
+    def test_parallel_is_opt_in_for_ncx_on_one_cuda_card(self):
+        settings = S.LaunchSettings(family="nemochonk", parallel=4)
+        self.assertEqual(R.fit_parallel_for(None, settings, 48, "cuda"), 1)
+        self.assertEqual(S.max_parallel("nemochonk", "nvidia"), 4)
+        for vendor in ("amd", "apple", "intel"):
+            self.assertEqual(S.max_parallel("nemochonk", vendor), 1)
+        notes = S.check_parallel(settings, vram_gb=24, ram_gb=64, vendor="nvidia")
+        self.assertTrue(any("turn off drafting" in n.text for n in notes))
+
+    def test_concurrency_requires_a_known_discrete_cuda_card(self):
+        from strata_control import nemochonk_fit as fit
+        s = S.LaunchSettings(family="nemochonk", parallel=2)
+        self.assertEqual(S.max_parallel(s.family, None), 1)
+        card = {"index": 0, "vendor": "nvidia", "vram_gb": 24}
+        for cards in ([], [card, dict(card, index=1)], [dict(card, uma=True)]):
+            notes = S.check_parallel(s, vram_gb=24, vendor="nvidia", cards=cards)
+            self.assertIn("error", [n.level for n in notes])
+            plan = fit.plan("Ultra", [c["vram_gb"] for c in cards], 64, slots=2,
+                            unified=any(c.get("uma") for c in cards))
+            self.assertEqual(plan["slots"], 1)
+        s.gpus = [1]
+        self.assertNotIn("error", [n.level for n in S.check_parallel(
+            s, vram_gb=24, vendor="nvidia", cards=[card, dict(card, index=1)])])
+
+    def test_concurrent_slots_require_growing_gpu_kv(self):
+        from strata_control import nemochonk_fit as fit
+        for options in (dict(kv_grow=False), dict(kv_resident=16384)):
+            s = S.LaunchSettings(family="nemochonk", parallel=2, **options)
+            notes = S.check_parallel(s, vram_gb=12, vendor="nvidia")
+            self.assertTrue(any(n.level == "error" and "KV" in n.text for n in notes))
+        p = fit.plan("Ultra", [12], 96, slots=2, ctx=131072)
+        self.assertIsNone(p["kv_resident_auto"])
+        self.assertTrue(p["elastic"])
+
+    def test_concurrent_drafting_and_explicit_cache_format(self):
+        from strata_control import nemochonk_fit as fit
+        r = runner_for("nemochonk", parallel=4, mtp="on")
+        self.assertIn("off", r.drafting_plan_line())
+        p = fit.plan("Ultra", [48], 96, slots=4, vision=True, vision_device_choice="gpu", kv="Q8_0")
+        self.assertEqual((p["vram_hold_gib"], p["kv"]), (0, "q8_0"))
+        self.assertEqual(value(fit.pack_args(65536, kv="Q8_0"), "--kv"), "q8_0")
+        fp8 = fit.plan("Ultra", [48], 96, slots=2, ctx=65536, kv="e4m3")
+        self.assertEqual(fp8["kv"], "fp8")
+        self.assertEqual(fp8["kv_max_gib"], 2 * 8 * 65536 * 776 / 2**30)
+
+    def test_each_slot_needs_state_and_context_space(self):
+        from strata_control import nemochonk_fit as fit
+        one = fit.plan("Ultra", [24], 96, ctx=65536, vision=False, dmtp5="off")
+        four = fit.plan("Ultra", [24], 96, ctx=65536, vision=False, slots=4, dmtp5="on")
+        self.assertEqual((four["slots"], four["dmtp5"]), (4, False))
+        self.assertLess(four["experts_vram_gib"], one["experts_vram_gib"])
+        self.assertEqual(fit.plan("Ultra", [24], 96, slots=4, backend="hip")["slots"], 1)
+        self.assertEqual(fit.plan("Ultra", [24, 24], 96, slots=4)["slots"], 1)
 
 
 class ApplyChoices(unittest.TestCase):
-    def test_a_pack_takes_the_context_and_no_pr_engine_flag(self):
+    def test_a_pack_takes_the_context_kv_and_no_pr_engine_flag(self):
         out = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", context=262144, kv="q8_0"))
         a = out["args"]
         self.assertEqual(value(a, "--ctx"), "262144")
-        for bad in ("--kv", "--elastic", "--promote", "--gpus", "--mtp", "--mmproj"):
-            self.assertNotIn(bad, a)                                       # ncx plans the KV and the tiers itself
+        self.assertEqual(value(a, "--kv"), "q8_0")
+        for bad in ("--elastic", "--promote", "--gpus", "--mtp", "--mmproj"):
+            self.assertNotIn(bad, a)
+        for choice, expected in ((None, "q8_0"), ("bf16", "bf16")):
+            again = R.apply_choices(out, S.LaunchSettings(family="nemochonk", kv=choice))["args"]
+            self.assertEqual(again.count("--kv"), 1)
+            self.assertEqual(value(again, "--kv"), expected)
+        out_i8 = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", context=262144, kv="int8"))
+        self.assertEqual(value(out_i8["args"], "--kv"), "q8_0")            # #12280: int8 alias maps cleanly to q8_0
         self.assertEqual(BASE["args"][BASE["args"].index("--ctx") + 1], "131072")      # the input is not touched
+
+    def test_gsqrco_uses_the_pack_runtime_in_choices_and_drafting_notes(self):
+        model = "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf"
+        cfg = {"arch": "nemochonk", "backend": "cuda", "args": ["--model", model, "--ctx", "8192"]}
+        s = S.LaunchSettings(family="nemochonk", kv="Q8_0")
+        out = R.apply_choices(cfg, s)
+        self.assertEqual(value(out["args"], "--kv"), "q8_0")
+        self.assertEqual(R.dmtp5_default_note(cfg, out, s, True), F.DRAFT_NOT_DOWNLOADED_WORDS)
 
     def test_a_pack_config_of_an_earlier_build_loses_the_pr_engine_flags(self):
         old = {**BASE, "args": ["--model", PACK, "--gpus", "1", "--gpu-ids", "0", "--ctx", "131072", "--promote", "3", "--mtp", "1", "--mtp-depth", "2", "--mtp-dir", DM, "--elastic", "1", "--mmproj", VIS]}
@@ -94,7 +158,8 @@ class ApplyChoices(unittest.TestCase):
     def test_a_flag_the_engine_does_not_parse_is_never_written(self):
         out = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", context=65536, kv="q4_0", tier="C", parallel=4, mtp="on"))
         a = out["args"]
-        for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--max-context", "--tokenizer", "--script-filter", "--kv", "--mtp"):
+        self.assertEqual(value(a, "--kv"), "q4_0")
+        for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--max-context", "--tokenizer", "--script-filter", "--mtp"):
             self.assertNotIn(bad, a)
         self.assertEqual(out["nemochonk_tier"], "nvme")                  # asked for: kept as a key, the engine has no flag for it yet
 
@@ -125,7 +190,7 @@ class Vision(unittest.TestCase):
         self.assertNotIn(F.VISION_DEVICE_KEY, off)
 
     def test_the_rule_by_computer(self):
-        for gb, unified, want in ((8, False, "cpu"), (12, False, "cpu"), (16, False, "cpu"), (20, False, "cpu"), (22, False, "cpu"), (24, False, "gpu"), (32, False, "gpu"), (48, False, "gpu"), (96, False, "gpu"), (0, True, "gpu")):
+        for gb, unified, want in ((0, False, "cpu"), (8, False, "gpu"), (12, False, "gpu"), (16, False, "gpu"), (20, False, "gpu"), (22, False, "gpu"), (24, False, "gpu"), (32, False, "gpu"), (48, False, "gpu"), (96, False, "gpu"), (0, True, "gpu")):
             r = runner_for("nemochonk")
             comp = mock.Mock(main_vram_gb=gb, usable_gpus=[{"vram_gb": gb, "unified_gb": 64.0 if unified else None}], gpus=[])
             r._catalog = mock.Mock()
@@ -228,6 +293,20 @@ class AdoptAndModelFiles(unittest.TestCase):
         self.assertEqual((cfg[F.VISION_DEVICE_KEY], cfg[F.VISION_RAM_KEY]), ("gpu", 0.0))      # 24 GB discrete card: GPU vision (0 GiB RAM)
         self.assertEqual(cfg["tokenizer"], str(self.dir / F.SERVE_TOKENIZER_DIR))          # serve reads (and writes) its own folder; the download folder tokenizer/ keeps the Hugging Face files
         self.assertEqual(cfg["backend"], "cuda")
+
+    def test_adopt_preserves_automatic_and_explicit_kv(self):
+        self.sparse(F.MODEL_FILES["Ultra"])
+        self.tokenizer()
+        for kv in (None, "Q8_0", "bf16"):
+            with self.subTest(kv=kv):
+                cfg, problems = adopt.plan(family="nemochonk", model="Ultra", model_dir=self.dir, data_dir=self.dir / "data",
+                                           src=self.dir, context=32768, kv=kv, model_name="m", family_def={},
+                                           log=self.dir / "x.log", backend="cuda", vram_gb=16.0, ram_gb=64.0)
+                self.assertEqual(problems, [])
+                if kv is None:
+                    self.assertNotIn("--kv", cfg["args"])
+                else:
+                    self.assertEqual(value(cfg["args"], "--kv"), kv.lower())
 
     def test_adopt_names_a_missing_tokenizer_and_a_missing_pack(self):
         self.sparse(F.MODEL_FILES["Ultra"])
@@ -364,6 +443,21 @@ class DraftingDefaultAtLaunch(unittest.TestCase):
             r, patch = self.runner_on(gpus, vendor)
             with patch:
                 self.assertEqual(r.nemochonk_dmtp5_default(base), want, gpus[0]["name"])
+
+    def test_the_card_this_start_runs_on_decides(self):
+        """Two cards of one make: the drafting default and "drafts here" follow the card this start runs on (--gpu, else the installed config's "gpu"), not the biggest card of the
+        computer.  An RX 7900 XTX drafts by default with the HIP engine, an RX 6900 XT does not draft."""
+        xtx = {"index": 0, "name": "AMD Radeon RX 7900 XTX", "arch": "gfx1100", "vram_gb": 24.0}
+        r6900 = {"index": 1, "name": "AMD Radeon RX 6900 XT", "arch": "gfx1030", "vram_gb": 16.0}
+        for kw, base, want in (({}, {"backend": "hip"}, True), ({"gpus": [0]}, {"backend": "hip"}, True), ({"gpus": [1]}, {"backend": "hip"}, False),
+                               ({}, {"backend": "hip", "gpu": 1}, False), ({}, {"backend": "hip", "gpu": [0]}, True), ({"gpus": [0]}, {"backend": "hip", "gpu": 1}, True),
+                               ({"gpus": [1, 0]}, {"backend": "hip"}, True), ({}, {"backend": "hip", "gpu": [1, 0]}, True)):          # both cards, named or saved: the biggest of them, whichever is listed first
+            with self.subTest(kw=kw, base=base):
+                r, patch = self.runner_on([xtx, r6900], "amd")
+                r.s.gpus = kw.get("gpus")
+                with patch:
+                    self.assertIs(r.nemochonk_dmtp5_default(base), want)
+                    self.assertIs(r.nemochonk_drafts_here(base), want)
 
     def test_mtp_on_is_refused_where_the_card_does_not_draft(self):
         r, patch = self.runner_on([{"name": "NVIDIA GeForce RTX 2080 Ti", "arch": "75", "vram_gb": 11.0}], mtp="on")
@@ -578,6 +672,38 @@ class DraftingFlagAlias(unittest.TestCase):
         self.assertNotIn("does not fit", texts)
         self.assertNotIn("SSD", texts)
         self.assertTrue(S._cards_unified(strix, "amd"))
+
+    def test_keep_saved_off_does_not_drop_nemochonk_dmtp5_on_placeholder_off(self):
+        """#12332: placeholder 'drafting': 'off' beside nemochonk_dmtp5 / --dmtp5 must not disable DMTP-5 on recreate."""
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            ldir = Path(td) / "launch"
+            ldir.mkdir()
+            cat = mock.Mock()
+            cat.tag_of.return_value = "nemochonk-ultra"
+            cat.installed_config.return_value = None  # install config gone / recreated
+            r = runner_for("nemochonk", model="Ultra")
+            r._catalog = cat
+            # Legacy launch config written with placeholder "drafting": "off" while DMTP-5 was active
+            (ldir / f"{r.name}.json").write_text(json.dumps({
+                "arch": "nemochonk", "drafting": "off",
+                "args": ["--model", PACK, "--ctx", "131072", "--dmtp5", DM],
+                F.DMTP5_CONFIG_KEY: DM,
+            }), encoding="utf-8")
+            with mock.patch.object(R, "launch_dir", return_value=ldir):
+                r.keep_saved_off()
+            self.assertIsNone(r.s.drafting)
+
+            # Explicit off (no drafter shard/flag) is still preserved
+            r2 = runner_for("nemochonk", model="Ultra")
+            r2._catalog = cat
+            (ldir / f"{r2.name}.json").write_text(json.dumps({
+                "arch": "nemochonk", "drafting": "off", "mtp": False,
+                "args": ["--model", PACK, "--ctx", "131072"],
+            }), encoding="utf-8")
+            with mock.patch.object(R, "launch_dir", return_value=ldir):
+                r2.keep_saved_off()
+            self.assertEqual(r2.s.drafting, "off")
         # Discrete card beside an iGPU is not treated as UMA
         mixed = [
             {"index": 0, "name": "Ryzen iGPU", "vendor": "amd", "vram_gb": 0.5, "integrated": True, "usable": False},

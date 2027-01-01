@@ -17,7 +17,7 @@ import { instanceReady } from '../lib/no-model';
 import { navigate } from '../lib/router';
 import { inUse, modelActionText, type LibraryEntry } from '../lib/model-library';
 import { discoverFitStatus, discoverMemoryGb } from '../lib/native-fit';
-import { Btn, Icon, IconBtn, Select } from './ui';
+import { Btn, Icon, IconBtn, Seg, Select } from './ui';
 import '../styles/model-discover.css';
 
 export { discoverFitStatus, discoverMemoryGb };
@@ -30,6 +30,7 @@ type DiscoverProps = {
   families: CatalogModel[];
   pending: string;
   multiple: boolean;
+  queuedIds?: ReadonlySet<string>;
   onLoad: (entry: LibraryEntry) => void;
   onUnload: (id: string) => void;
   onDownload: (version: CatalogVersion) => void;
@@ -37,7 +38,7 @@ type DiscoverProps = {
   onImport?: () => void;
 };
 
-export function ModelDiscover({ native, families, pending, multiple, onLoad, onUnload, onDownload, onConfigure, onImport }: DiscoverProps) {
+export function ModelDiscover({ native, families, pending, multiple, queuedIds, onLoad, onUnload, onDownload, onConfigure, onImport }: DiscoverProps) {
   const search = useRef<HTMLInputElement>(null);
   const resultsId = useId();
   const root = useModelScroll<HTMLElement>('discover');
@@ -92,9 +93,11 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
     const amount = size ? formatGb(size).replace(' GB', '\u00a0GB') : null;
     const matches = active && (active.model === version.id ||
       (!version.custom && active.family === version.sourceFamily && active.model === version.model));
+    const isQueued = !!queuedIds?.has(version.id);
     const progress = instance && (pending === 'unload:' + instance.id || instance.status === 'unloading') ? tr('Unloading…') :
       instance && pending === 'default:' + instance.id ? tr('Updating…') :
       matches && active.kind === 'install' ? tr('Downloading…') :
+      isQueued ? tr('Queued') :
       (matches && active.kind === 'load') || instance?.status === 'loading' ? tr('Loading…') :
       pending === version.id ? (transfer ? tr('Checking…') : tr('Loading…')) : null;
     const label = action === 'unload' ? tr('Unload') : action === 'load' ? tr('Load') :
@@ -102,6 +105,7 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
       action === 'download' ? (amount ? tr('Download · {0}', [amount]) : tr('Review download')) :
       action === 'unsupported' ? tr('Review GPU settings') : tr(modelActionText(action));
     const blocked = instance ? inUse(instance) : action === 'load' && !multiple && working;
+    const transferBlocked = isQueued || !native.available || !!pending || (matches && active?.kind === 'install');
     const status = instance?.status === 'ready' ? tr(instanceReady(instance) ? 'Running' : 'Status unavailable') : action === 'load' ? tr(version.custom ? 'Local files' : 'Downloaded') :
       instance ? null :
       saved ? tr('Needs attention') : version.files_on_disk ? tr('On disk') : null;
@@ -112,7 +116,7 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
       <div className="model-discover__buttons">
         <Btn className="model-discover__action" size="sm" variant={recommended && action === 'load' ? 'primary' : 'secondary'}
           icon={progress ? 'clock' : action === 'load' ? 'play' : transfer ? 'download' : undefined}
-          aria-busy={!!progress} disabled={busy || blocked}
+          aria-busy={!!progress} disabled={transfer ? transferBlocked : (busy || blocked)}
           aria-description={blocked ? tr('Finish or cancel this model’s requests first.') : undefined}
           aria-label={[progress ?? label, name].join(' · ')}
           onClick={() => {
@@ -128,6 +132,8 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
     </>;
   }
   const ready = useMemo(() => quantReadyIds(native), [native]);
+  const loadedIds = useMemo(() => new Set(native.instances.filter(i => i.status === 'ready').map(i => i.model)), [native.instances]);
+  const loadingIds = useMemo(() => new Set(native.instances.filter(i => i.status === 'loading').map(i => i.model)), [native.instances]);
   const hardware = modelHardware(native);
   const alternative = useMemo(() => {
     const option = modelSuggestion(native, families)?.alternative;
@@ -165,7 +171,15 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
     const pick = versions.find(v => goals.get(v.id) === 'system');
     const fallback = versions.find(v => v.id === alternative?.id);
     return [{ family, cleanTitle, versions, pick, fallback, goals }];
-  }).sort((a, b) => discoverModelRank(a.family.family) - discoverModelRank(b.family.family));
+  }).sort((a, b) => {
+    const aRun = a.versions.some(v => running.some(i => i.model === v.id)) ? 1 : 0;
+    const bRun = b.versions.some(v => running.some(i => i.model === v.id)) ? 1 : 0;
+    if (aRun !== bRun) return bRun - aRun;
+    const aReady = a.versions.some(v => ready.has(v.id)) ? 1 : 0;
+    const bReady = b.versions.some(v => ready.has(v.id)) ? 1 : 0;
+    if (filter === 'downloaded' && aReady !== bReady) return bReady - aReady;
+    return discoverModelRank(a.family.family) - discoverModelRank(b.family.family);
+  });
   const visible = rows.slice(0, limit);
   const remaining = rows.length - visible.length;
   const noCatalog = !index.some(({ family }) => family.sizes.length || family.available === false);
@@ -212,6 +226,9 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
           {!!query && <IconBtn name="x" title={tr('Clear search')} size={16} onClick={() => clear()}/>}
         </div>
       </div>
+      <Seg<'all' | 'downloaded'> ariaLabel={tr('Show all or downloaded models')} value={filter === 'downloaded' ? 'downloaded' : 'all'}
+        options={[{ value: 'all', label: 'All' }, { value: 'downloaded', label: 'Downloaded only' }]}
+        onChange={value => { setFilter(value); setLimit(PAGE_SIZE); }}/>
       <Select<Filter> ariaLabel={tr('Filter available models')} value={filter} onChange={value => { setFilter(value); setLimit(PAGE_SIZE); }}
         options={[
           { value: 'all', label: tr('All models') },
@@ -256,7 +273,7 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
             </div>
           </div>
           {current && <VersionPicker familyId={family.family} familyTitle={cleanTitle} versions={versions} selectedId={current.id}
-            native={native} hardware={hardware} downloaded={ready} goals={goals} fullVersions={family.sizes}
+            native={native} hardware={hardware} downloaded={ready} loaded={loadedIds} loading={loadingIds} goals={goals} fullVersions={family.sizes}
             duplicateIds={repeated} unavailable={v => quantUnavailable(v, native)}
             onSelect={id => {
               const next = versions.find(v => v.id === id);

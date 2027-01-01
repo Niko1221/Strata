@@ -40,7 +40,8 @@ class Rows(unittest.TestCase):
         self.assertEqual(F.KQ_BUILDS, KQ)
         self.assertEqual(F.GGUF_BUILDS[-13:], KQ + F.ATOMIC_BUILDS + F.ABIRAY_BUILDS)
         self.assertEqual(F.GSQ_BUILDS[-5:], KQ + F.ABIRAY_BUILDS)
-        self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, F.GGUF_BUILDS)
+        self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES[:len(F.GGUF_BUILDS)], F.GGUF_BUILDS)
+        self.assertEqual(set(qwen4_fit.GGUF_QUANT_NAMES), set(F.GGUF_QUANTS))
         for b in KQ:
             self.assertTrue(F.is_gsq_build(b), b)
             self.assertIn(b, F.BUILD_ABOUT)

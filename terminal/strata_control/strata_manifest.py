@@ -149,7 +149,9 @@ def family_of_manifest(manifest: dict) -> str | None:
     """The setup family a manifest's own words name ("inkling-2-mini", "hy4-flash"), None when it names none Strata's engines run."""
     config = manifest.get("config") if isinstance(manifest.get("config"), dict) else {}
     text = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
-    words = " ".join(str(v).lower() for v in (manifest.get("arch"), manifest.get("strata_family"), manifest.get("model_type"), config.get("model_type"), text.get("model_type"),
+    # "architecture": the NemoChonk .strata v3.1 files (Compact / Ultra) name the model there ("nemochonk_mistral5_nano_95b_a7b"), not under "arch"
+    words = " ".join(str(v).lower() for v in (manifest.get("arch"), manifest.get("architecture"), manifest.get("strata_family"), manifest.get("model_type"),
+                                                  config.get("model_type"), text.get("model_type"),
                                                   *(config.get("architectures") or [] if isinstance(config.get("architectures"), list) else [])) if v)
     if _INKLING_WORDS.search(words):
         return INKLING

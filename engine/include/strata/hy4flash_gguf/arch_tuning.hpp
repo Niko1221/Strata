@@ -71,7 +71,7 @@ struct ArchTuning {
     bool use_pdl = false;                 // Programmatic Dependent Launch (sm_90+ only)
     bool resident_pdl_default = false;    // C5: auto-enable PDL in resident (slices.complete) decode/verify on sm_90+
     int cpu_miss_worker_cap = 12;         // C3: cap CPU workers to avoid DRAM saturation
-    double vision_gpu_min_vram_gib = 22.0;// discrete GPUs < 22 GiB default Vision to CPU (0 VRAM)
+    double vision_gpu_min_vram_gib = 0.0; // Universal ALL-GPU Elastic Vision (v0.2.47): 0 MiB idle VRAM on all GPUs, auto CPU fallback on OOM
     bool auto_mtp_q8 = true;              // quantize blk.42 BF16 -> Q8_0 on load when VRAM is limited
     int super_moe_max_tok = 4096;         // C1: Super-MoE batch ladder ceiling (up to 16384)
     int super_moe_cpu_tail_max = 0;       // C1: partial-VRAM non-resident tail-miss CPU offload threshold T_cpu
@@ -156,7 +156,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.use_pdl = true;
             t.resident_pdl_default = true;
             t.cpu_miss_worker_cap = 16;
-            t.vision_gpu_min_vram_gib = 22.0;
+            t.vision_gpu_min_vram_gib = 0.0;
             t.auto_mtp_q8 = vram_gib < 45.5;
             t.super_moe_max_tok = vram_gib >= 45.5 ? 16384 : 4096;  // P12: >=45.5 GiB (48 GB cards report 46-47.5 GiB) uses 16K; 32 GiB RTX 5090 uses 4096!
             t.super_moe_cpu_tail_max = 0;  // Rule-2: sequential CPU tail loop stalls GPU; opt-in via env only
@@ -191,7 +191,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.use_pdl = true;
             t.resident_pdl_default = true;
             t.cpu_miss_worker_cap = 14;
-            t.vision_gpu_min_vram_gib = 22.0;
+            t.vision_gpu_min_vram_gib = 0.0;
             t.auto_mtp_q8 = vram_gib < 40.0;
             t.super_moe_max_tok = vram_gib >= 20.0 ? 8192 : 4096;
             t.super_moe_cpu_tail_max = 0;  // Rule-2: sequential CPU tail loop stalls GPU; opt-in via env only
@@ -226,7 +226,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.use_pdl = true;
             t.resident_pdl_default = true;
             t.cpu_miss_worker_cap = 12;
-            t.vision_gpu_min_vram_gib = 22.0;
+            t.vision_gpu_min_vram_gib = 0.0;
             t.auto_mtp_q8 = true;
             t.super_moe_max_tok = 4096;
             t.super_moe_cpu_tail_max = 0;  // Rule-2: sequential CPU tail loop stalls GPU; opt-in via env only
@@ -263,7 +263,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.use_pdl = true;
         t.resident_pdl_default = true;
         t.cpu_miss_worker_cap = 16;
-        t.vision_gpu_min_vram_gib = 22.0;
+        t.vision_gpu_min_vram_gib = 0.0;
         t.auto_mtp_q8 = vram_gib < 45.5;
         t.super_moe_max_tok = vram_gib >= 45.5 ? 16384 : 4096;
         t.super_moe_cpu_tail_max = 0;
@@ -325,7 +325,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.resident_pdl_default = false;
-        t.vision_gpu_min_vram_gib = 22.0;
+        t.vision_gpu_min_vram_gib = 0.0;
         t.auto_mtp_q8 = vram_gib < 40.0;
         t.host_pin_token_embd = (vram_gib > 0.0 && vram_gib <= 32.5);
         t.quantize_output_q8_tight = false;
@@ -385,7 +385,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.resident_pdl_default = false;
-        t.vision_gpu_min_vram_gib = 22.0;
+        t.vision_gpu_min_vram_gib = 0.0;
         t.auto_mtp_q8 = vram_gib < 40.0;
         t.host_pin_token_embd = (vram_gib > 0.0 && vram_gib <= 32.5);
         t.quantize_output_q8_tight = false;
@@ -419,7 +419,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.use_pdl = false;
         t.resident_pdl_default = false;
         t.cpu_miss_worker_cap = 10;
-        t.vision_gpu_min_vram_gib = 22.0;
+        t.vision_gpu_min_vram_gib = 0.0;
         t.auto_mtp_q8 = true;
         t.super_moe_max_tok = 4096;
         t.super_moe_cpu_tail_max = 0;
@@ -456,7 +456,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.use_pdl = false;
         t.resident_pdl_default = false;
         t.cpu_miss_worker_cap = 12;
-        t.vision_gpu_min_vram_gib = 22.0;
+        t.vision_gpu_min_vram_gib = 0.0;
         t.auto_mtp_q8 = vram_gib < 32.0;
         t.super_moe_max_tok = 4096;
         t.super_moe_cpu_tail_max = 0;
@@ -495,7 +495,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.use_pdl = false;
         t.resident_pdl_default = false;
         t.cpu_miss_worker_cap = 8;
-        t.vision_gpu_min_vram_gib = 22.0;
+        t.vision_gpu_min_vram_gib = 0.0;
         t.auto_mtp_q8 = true;
         t.super_moe_max_tok = 4096;
         t.super_moe_cpu_tail_max = 0;
@@ -533,7 +533,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.use_pdl = false;
         t.resident_pdl_default = false;
         t.cpu_miss_worker_cap = 10;
-        t.vision_gpu_min_vram_gib = 22.0;
+        t.vision_gpu_min_vram_gib = 0.0;
         t.auto_mtp_q8 = true;
         t.super_moe_max_tok = 4096;
         t.super_moe_cpu_tail_max = 0;

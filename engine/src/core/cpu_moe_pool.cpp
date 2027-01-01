@@ -86,8 +86,8 @@ CpuMoeActivationPlan plan_cpu_moe_activation(const CpuMoeActivationInput& in) no
     }
 
     // 1. Zero-overhead dormant path: when 100% (or >= cpu_on_pool_frac) of experts fit in VRAM,
-    //    never activate CPU-miss execution or launch worker threads.
-    if (pool_frac >= in.thr.cpu_on_pool_frac) {
+    //    never activate CPU-miss execution or launch worker threads - unless --vram-elastic can take some of them out again.
+    if (pool_frac >= in.thr.cpu_on_pool_frac && !in.vram_elastic) {
         p.dormant = true;
         p.cpu_miss_enabled = false;
         p.self_calibrate = false;

@@ -16,8 +16,10 @@
 // So the default keeps activations and GEMMs in fp32 on both paths: token cos vs the fp32 reference >= 0.99998.
 // Faster GPU options: TF32 GEMMs (1.8x, token cos >= 0.999 at 96 tokens, 0.990 at 384) and bf16 (3.2x, reference
 // rounding points, noise as large as the reference's own).
-// Policy (owner): cards with < 24 GB VRAM run it on the CPU, >= 24 GB (and UMA devices) on the GPU; a flag overrides
-// (ncx_vision_pick_gpu).
+// Policy (v0.2.47+): Universal ALL-GPU Dynamic Elastic Vision — on ALL GPUs (6-96 GB + multi-GPU + UMA), Vision
+// loads on GPU on demand by elastically shedding expert-tail VRAM to Host RAM and immediately unloads + restores
+// experts once encoding finishes (0 idle VRAM, 0% decode regression; auto Warm-Keep only when 100% of experts fit
+// with >= ViT + 1 GiB free; automatic CPU fallback at 70% thread cap when ViT cannot fit or --vision-mode cpu).
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -44,13 +46,31 @@ struct NcxVision {
     bool allow_tf32 = false;
 
     bool load(const std::string& vision_pack, bool use_gpu, std::string& err);
+    // Universal ALL-GPU Dynamic Elastic Vision: open & validate the vision pack with 0 idle VRAM / 0 idle RAM,
+    // loading GpuVision on demand per image turn and immediately releasing weights + scratch on completion.
+    bool prepare_ondemand(const std::string& vision_pack, bool allow_gpu, std::string& err);
+    bool ensure_gpu_loaded(std::string& err);
+    void unload_gpu();  // immediately releases 100% of GPU Vision weights + scratch + cuBLAS + borrowed arena
+    // Optional borrowed in-place device arena (e.g. expert-pool tail) so tight GPUs (6-20 GB, CUDA & HIP)
+    // run GPU Vision with 0 VMM churn and 0 cudaMalloc OOM; cleared automatically by unload_gpu().
+    // When strict=true, allocations never spill to cudaMalloc outside the borrowed arena (#12592).
+    void set_borrow_arena(void* dev_ptr, size_t bytes, bool strict = false);
+    size_t arena_act_capacity() const;  // remaining activation bytes available inside the active borrow arena (0 if none)
+    bool encode_cpu_fallback(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h,
+                             int& grid_w, std::string& err, const std::function<bool()>& cancel_fn = {});
+    bool is_ondemand_gpu() const;
+    bool is_warm_keep() const;
+    void set_warm_keep(bool w);
+    size_t estimated_weight_bytes() const;
     // rgb_chw_normalized: [3, h, w] float, already normalised; h, w multiples of 28.
     // out_bf16: n_tokens*3072 bf16 bit patterns; grid_h = h/28, grid_w = w/28 (merged grid).
     // cancel_fn: optional callback polled at layer boundaries; returns true to abort promptly (#11394).
     bool encode(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h, int& grid_w,
                 std::string& err, const std::function<bool()>& cancel_fn = {});
     void release_scratch();
-    size_t vram_bytes() const;  // weights + scratch held on the GPU
+    size_t scratch_bytes_for(int h, int w) const;  // GPU activation scratch needed for h x w (0 on CPU or invalid size)
+    size_t scratch_bytes_held() const;             // GPU activation scratch currently allocated
+    size_t vram_bytes() const;  // weights + scratch currently held on the GPU
     size_t ram_bytes() const;   // weights + scratch held in host RAM
     bool on_gpu() const;
     // per-stage times (ms) of the last encode: [0] patch+ln_pre, [1] 30 layers, [2] merger+adapter, [3] total
@@ -59,9 +79,12 @@ struct NcxVision {
     std::unique_ptr<NcxVisionImpl> impl;
 };
 
-// Owner rule: GPU when the device has >= 24 GB (cards sold as 24 GB report ~23.5 GiB, so the cut is 22 GiB) or is an
-// integrated/UMA device; otherwise CPU. mode: "auto" (default), "gpu", "cpu".
+// Universal ALL-GPU Dynamic Elastic Vision policy (v0.2.47): "auto" and "gpu" pick GPU on all CUDA/HIP devices
+// (with elastic expert-tail borrow/shed + immediate unload and automatic 70%-capped CPU fallback on OOM); "cpu" forces CPU.
 bool ncx_vision_pick_gpu(const std::string& mode, int cuda_device, std::string* why = nullptr);
+
+// (tests) The one-kernel WMMA attention of RDNA3/RDNA4 against a plain loop on the CPU: false when it cannot run here (why), else the largest difference.
+bool ncx_vision_attention_check(int cuda_device, double* worst, std::string* why);
 
 // Load an image file (PNG/JPEG/BMP/... via stb_image), composite alpha on white, resize (bicubic, PIL-style
 // antialiased support when shrinking) to target_h x target_w and normalise with the Pixtral/CLIP mean/std.

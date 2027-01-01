@@ -1012,6 +1012,25 @@ void native_qsa_indexer_commit_groups(const float* raw, const float* gamma, floa
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+namespace {
+__global__ void restore_spare_kernel(QsaIndexerLayers layers, int row) {
+    const int i = blockIdx.x;
+    const int d = threadIdx.x;
+    layers.pooled[i][std::size_t(row) * D + d] = layers.dead[i][d];
+    if (d == 0) *layers.block_pos[i] = row > 0 ? (row - 1) * R : 0;
+}
+}
+
+void native_qsa_restore_spare(const QsaIndexerLayers& layers, int count, int64_t row, void* stream) {
+    if (!stream || count < 1 || count > QsaIndexerLayers::kMax || row < 0 || row > INT32_MAX / R)
+        throw std::invalid_argument("native QSA indexer: invalid spare row launch");
+    restore_spare_kernel<<<count, D, 0, static_cast<cudaStream_t>(stream)>>>(layers, int(row));
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+#endif
+
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& s,

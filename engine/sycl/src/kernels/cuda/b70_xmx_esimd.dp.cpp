@@ -16,12 +16,27 @@
 
 #include <cstdint>
 #include <cstdlib>
+#ifdef STRATA_Q4_LITE
+#include <cstring>
+#include <mutex>
+#include <type_traits>
+#include <unordered_map>
+#endif
 #include <utility>
 
 namespace strata::kernels {
 namespace {
 
 namespace es = sycl::ext::intel::esimd;
+#ifdef STRATA_Q4_LITE
+#define GGML_TABLE_BEGIN(type, name, size) static const type name[size] = {
+#define GGML_TABLE_END() };
+#include "../../prefill/iq_tables.inc"
+#include "../../prefill/iq2xxs_grid.inc"
+#undef GGML_TABLE_BEGIN
+#undef GGML_TABLE_END
+#include "../iq2xs_host_tables_gen.inc"
+#endif
 
 struct Q81BlockRaw {
     uint16_t ds[2];
@@ -1387,6 +1402,195 @@ B70W2_FN void st256_f32(float* p, es::simd<float, 256>& v) {
 }
 
 }  // namespace w2
+#ifdef STRATA_Q4_LITE
+// =========================================================================
+// 5. Grouped MoE for the grid formats: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ2_S (22), gate/up and down.
+//    Bit-exact to IqFast<TY> / Multi<TY> + lanes_sum<8>.  A thread takes 16 rows of one expert: the codes come in with
+//    gathers, the grid from SLM, and one DPAS multiplies the 32 signed weights of a part by up to 4 activation rows.
+// =========================================================================
+constexpr auto kS8 = es::xmx::dpas_argument_type::s8;
+template <int TY> constexpr int iq_words = TY == 16 ? 16 : TY == 17 ? 18 : TY == 22 ? 20 : 24;   // dwords of a block after its half scale
+template <int TY> constexpr int iq_grid_words = TY == 16 ? 512 : TY == 17 ? 1024 : TY == 22 ? 2048 : 256;
+template <int TY> constexpr int iq_sign_words = TY == 22 ? 512 : 256;   // sign code -> 8 bytes, 0xFF where the weight is negative
+
+SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<uint32_t, 16> iq_hi_lo(es::simd<uint32_t, 16> lo, es::simd<uint32_t, 16> hi) {   // lo >> 16 | hi << 16
+    return B70_COMBINE_HI_LO_16(lo, hi);
+}
+// ((v >> at) << 3) & mask: a code's byte offset in a table of 8-byte entries
+SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<uint32_t, 16> iq_field(es::simd<uint32_t, 16> v, int at, uint32_t mask) {
+    if (at == 0) return (v << 3) & mask;
+    return (v >> (at - 3)) & mask;
+}
+SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<int, 16> iq_div(es::simd<int, 16> v, int sh) {   // v / 2^sh towards zero, as the C division
+    return (v + ((v >> 31) & ((1 << sh) - 1))) >> sh;
+}
+SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<float, 16> iq_half(es::simd<uint32_t, 16> v) {
+    es::simd<uint16_t, 16> h = v;
+    es::simd<float, 16> f = h.template bit_cast_view<sycl::half>().read();
+    return f;
+}
+// `skip` is false for every row; a merge on it keeps the product and the sum apart, two roundings as in the SYCL kernels
+template <int TY, int E>
+SYCL_ESIMD_FUNCTION ESIMD_INLINE void iq_rows(const uint32_t* w, es::simd<uint32_t, 16> row, int nb, es::simd_mask<16> skip, const Q81BlockRaw* const* xs, es::simd<float, 16>* out) {
+#pragma clang fp contract(off)
+    constexpr int M = iq_words<TY>, N = 2 * M + 1, N8 = N / 8, REM = N - 8 * N8;
+    constexpr bool TWO = TY == 17 || TY == 22;   // a scale for each half of the 32 weights
+    es::simd<float, 16 * E> acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.f;
+    for (int p = 0; p < nb / 2; ++p) {   // two blocks: N whole dwords, the first block's words 2 bytes off, the second's aligned
+        es::simd<uint32_t, 16 * N> D;
+        const uint32_t at = (uint32_t) (p * N * 4);
+#pragma unroll
+        for (int i = 0; i < N8; ++i)
+            D.template select<128, 1>(128 * i) = es::gather<uint32_t, 128, 8>(w, row + (at + 32u * i), es::simd_mask<16>(1), es::simd<uint32_t, 128>(0));
+        if constexpr (REM >= 4) D.template select<64, 1>(128 * N8) = es::gather<uint32_t, 64, 4>(w, row + (at + 32u * N8), es::simd_mask<16>(1), es::simd<uint32_t, 64>(0));
+        D.template select<16, 1>(16 * (N - 1)) = es::gather<uint32_t, 16>(w, row + (at + 4u * (N - 1)));
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            es::simd<uint32_t, 16> d32 = h ? es::simd<uint32_t, 16>(D.template select<16, 1>(16 * M) >> 16) : es::simd<uint32_t, 16>(D.template select<16, 1>(0) & 0xFFFFu);
+            es::simd<float, 16> d = iq_half(d32);
+            es::simd<uint32_t, 16 * M> W;
+            if (h == 0) {
+#pragma unroll
+                for (int j = 0; j < M; ++j) W.template select<16, 1>(16 * j) = iq_hi_lo((D.template select<16, 1>(16 * j)), (D.template select<16, 1>(16 * j + 16)));
+            } else W = D.template select<16 * M, 1>(16 * (M + 1));
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                es::simd<uint32_t, 128> B;
+                es::simd<uint32_t, 16> q0 = W.template select<16, 1>(16 * (TY == 22 ? i : 2 * i)), q1 = W.template select<16, 1>(16 * (TY == 22 ? 8 + i : 2 * i + 1)), aux = 0u;
+                if constexpr (TY == 18) aux = W.template select<16, 1>(16 * (16 + i));
+                if constexpr (TY == 22) aux = (W.template select<16, 1>(16 * (16 + i / 4)) >> (8 * (i & 3))) & 0xFFu;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    es::simd<uint32_t, 32> g;
+                    es::simd<uint32_t, 16> sa;   // byte offsets: of the sign code
+                    if constexpr (TY == 18) {
+                        es::simd<uint32_t, 16> c = (k < 2 ? q0 : q1) >> (16 * (k & 1));
+                        es::simd<uint32_t, 16> a0 = (c & 0xFFu) << 2, a1 = (c >> 6) & 0x3FCu;
+                        g.template select<16, 1>(0) = es::slm_gather<uint32_t, 16>(a0);
+                        g.template select<16, 1>(16) = es::slm_gather<uint32_t, 16>(a1);
+                        sa = iq_field(aux, 7 * k, 0x3F8u);
+                    } else {
+                        es::simd<uint32_t, 16> a;
+                        if constexpr (TY == 16) {
+                            a = iq_field(q0, 8 * k, 0x7F8u);
+                            sa = iq_field(q1, 7 * k, 0x3F8u);
+                        } else if constexpr (TY == 17) {
+                            es::simd<uint32_t, 16> c = k < 2 ? q0 : q1;
+                            a = iq_field(c, 16 * (k & 1), 0xFF8u);
+                            sa = (c >> (16 * (k & 1) + 6)) & 0x3F8u;
+                        } else {
+                            a = iq_field(q0, 8 * k, 0x7F8u) | ((aux << (11 - 2 * k)) & 0x1800u);
+                            sa = iq_field(q1, 8 * k, 0x7F8u);
+                        }
+                        g = es::slm_gather<uint32_t, 32, 2>(a);
+                    }
+                    es::simd<uint32_t, 32> neg = es::slm_gather<uint32_t, 32, 2>(sa + (uint32_t) (iq_grid_words<TY> * 4));
+                    es::simd<uint32_t, 32> one = neg & 0x01010101u;
+                    B.template select<32, 1>(32 * k) = (g ^ neg) + one;
+                }
+                constexpr int R = TWO ? 2 * E : E;
+                es::simd<uint32_t, 8 * R> A = 0u;
+                es::simd<float, E> ds;
+#pragma unroll
+                for (int e = 0; e < E; ++e) {
+                    const uint32_t* y = reinterpret_cast<const uint32_t*>(xs[e] + (2 * p + h) * 8 + i);
+                    es::simd<uint32_t, 8> v = es::block_load<uint32_t, 8>(y + 1, es::properties{es::alignment<4>});
+                    if constexpr (TWO) {
+                        A.template select<4, 1>(16 * e) = v.template select<4, 1>(0);
+                        A.template select<4, 1>(16 * e + 12) = v.template select<4, 1>(4);
+                    } else A.template select<8, 1>(8 * e) = v;
+                    es::simd<uint16_t, 1> dh = (uint16_t) (y[0] & 0xFFFFu);
+                    es::simd<float, 1> df = dh.template bit_cast_view<sycl::half>().read();
+                    ds[e] = df[0];
+                }
+                es::simd<int, 16 * R> dot = es::xmx::dpas<8, R, int, int, int, int, kS8, kS8>(
+                    es::simd<int, 16 * R>(0), es::simd<int, 128>(B.template bit_cast_view<int>()), es::simd<int, 8 * R>(A.template bit_cast_view<int>()));
+                es::simd<int16_t, 16> a, b;
+                if constexpr (TY == 16) a = es::simd<uint32_t, 16>((q1 >> 27) | 1u);
+                else if constexpr (TY == 18) a = es::simd<uint32_t, 16>(aux >> 28);
+                else {
+                    es::simd<uint32_t, 16> sc = W.template select<16, 1>(16 * ((TY == 17 ? 16 : 18) + i / 4)) >> (8 * (i & 3));
+                    a = es::simd<uint32_t, 16>(sc & 15u);
+                    b = es::simd<uint32_t, 16>((sc >> 4) & 15u);
+                }
+#pragma unroll
+                for (int e = 0; e < E; ++e) {
+                    es::simd<int, 16> v;
+                    if constexpr (TWO) {
+                        es::simd<int, 16> s0 = dot.template select<16, 1>(32 * e), s1 = dot.template select<16, 1>(32 * e + 16);
+                        v = iq_div(s0 * a + s1 * b + iq_div(s0 + s1, 1), 2);
+                    } else {
+                        es::simd<int, 16> s = dot.template select<16, 1>(16 * e);
+                        if constexpr (TY == 16) v = iq_div(s * a, 3);
+                        else v = iq_div(s * a + iq_div(s, 1), 1);
+                    }
+                    const float de = ds[e];
+                    es::simd<float, 16> dd = d * de;
+                    es::simd<float, 16> term = dd * es::simd<float, 16>(v);
+                    term.merge(0.f, skip);
+                    acc[i].template select<16, 1>(16 * e) += term;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1)
+#pragma unroll
+        for (int i = 0; i < o; ++i) acc[i] += acc[i + o];
+#pragma unroll
+    for (int e = 0; e < E; ++e) out[e] = acc[0].template select<16, 1>(16 * e);
+}
+template <int TY, bool DOWN> class IqGroupedXmx;
+template <int TY, bool DOWN>
+void launch_iq_grouped(unsigned groups, sycl::queue* s, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                       const int32_t* ent, const Q81BlockRaw* xq, int64_t n_embd, int64_t n_ff, int64_t row_bytes, int64_t up_off, int64_t down_off,
+                       float* out0, float* out1, const uint32_t* grid, const uint32_t* signs) {
+    constexpr int WG = 16, GW = iq_grid_words<TY> / WG, SW = iq_sign_words<TY> / WG;
+    const int rows = (int) (DOWN ? n_embd : 2 * n_ff), n_in = (int) (DOWN ? n_ff : n_embd), nb = n_in / 256, xb = n_in / 32;
+    s->parallel_for<IqGroupedXmx<TY, DOWN>>(
+        sycl::nd_range<2>({(size_t) groups, (size_t) rows / 16}, {1, WG}),
+        w2::sx::properties{sycl::ext::intel::experimental::grf_size<256>},
+        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+            es::slm_init<(iq_grid_words<TY> + iq_sign_words<TY>) * 4>();
+            const int ng = *n_groups, g0 = (int) it.get_group(0);
+            if (g0 >= ng) return;
+            const int l = (int) it.get_local_id(1);
+            if constexpr (GW > 64) {
+                es::slm_block_store<uint32_t, 64>((uint32_t) l * GW * 4, es::block_load<uint32_t, 64>(grid + l * GW, es::properties{es::alignment<64>}));
+                es::slm_block_store<uint32_t, 64>((uint32_t) l * GW * 4 + 256, es::block_load<uint32_t, 64>(grid + l * GW + 64, es::properties{es::alignment<64>}));
+            } else es::slm_block_store<uint32_t, GW>((uint32_t) l * GW * 4, es::block_load<uint32_t, GW>(grid + l * GW, es::properties{es::alignment<64>}));
+            es::slm_block_store<uint32_t, SW>((uint32_t) (iq_grid_words<TY> + l * SW) * 4, es::block_load<uint32_t, SW>(signs + l * SW, es::properties{es::alignment<64>}));
+            es::barrier();
+            const int r0 = (int) it.get_global_id(1) * 16;
+            const bool is_up = !DOWN && r0 >= (int) n_ff;
+            const int r = is_up ? r0 - (int) n_ff : r0;
+            const size_t off = DOWN ? (size_t) down_off : is_up ? (size_t) up_off : 0;
+            float* dst = is_up ? out1 : out0;
+            es::simd<uint32_t, 16> row = es::simd<uint32_t, 16>((uint32_t) r, 1u) * (uint32_t) row_bytes;
+            const es::simd_mask<16> skip = es::simd<uint32_t, 16>((uint32_t) r0, 1u) >= (uint32_t) rows;
+            for (int g = g0; g < ng; g += (int) it.get_group_range(0)) {
+                const uint32_t* w = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(grp_ptr[g]) + off);
+                const int e1 = grp_start[g + 1];
+                for (int e = grp_start[g]; e < e1;) {
+                    const int n = e1 - e >= 4 ? 4 : e1 - e;
+                    const Q81BlockRaw* xs[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) xs[j] = xq + (size_t) (DOWN ? e + (j < n ? j : 0) : ent[e + (j < n ? j : 0)]) * xb;
+                    es::simd<float, 16> o[4];
+                    if (n == 1) iq_rows<TY, 1>(w, row, nb, skip, xs, o);
+                    else if (n == 2) iq_rows<TY, 2>(w, row, nb, skip, xs, o);
+                    else iq_rows<TY, 4>(w, row, nb, skip, xs, o);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        if (j < n) es::block_store<float, 16>(dst + (size_t) (DOWN ? ent[e + j] : e + j) * (size_t) (DOWN ? n_embd : n_ff) + r, o[j], es::properties{es::alignment<4>});
+                    e += n;
+                }
+            }
+        });
+}
+#endif
 }  // namespace
 
 bool b70_esimd_q4k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -1400,6 +1604,10 @@ bool b70_esimd_q5k_mmvq(const void* weights, const void* x_q8_1, float* y, int n
 bool b70_esimd_iq4xs_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     return w2::dispatch_w2_verify<23>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
+
+#ifdef STRATA_Q4_LITE
+bool b70_wave2_enabled() { return w2::enabled(); }
+#endif
 
 bool b70_esimd_quantize_q8_1(const float* x, void* x_q8_1, int n_total, void* stream) {
     if (!w2::enabled() || !x || !x_q8_1 || n_total < 4096 || (n_total & 31) != 0) return false;
@@ -1565,5 +1773,48 @@ bool b70_esimd_moe_dispatch(int ty, int ln, bool is_down, unsigned groups, void*
     }
     return false;
 }
+
+#ifdef STRATA_Q4_LITE
+bool esimd_iq_grouped(int ty, bool is_down, unsigned groups, void* stream, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                      const int32_t* n_groups, const int32_t* ent, const void* xq, int64_t n_embd, int64_t n_ff, int64_t gu_row, int64_t d_row,
+                      int64_t up_off, int64_t down_off, float* out0, float* out1) {
+    const int64_t row = is_down ? d_row : gu_row;
+    if ((ty != 16 && ty != 17 && ty != 18 && ty != 22) || (is_down ? n_ff : n_embd) % 512 != 0 || n_embd % 256 != 0 || n_ff % 128 != 0 ||
+        ((row | up_off | down_off) & 3) != 0) return false;
+    auto* q = strata::q_of(stream);
+    // the four grids, one after the other: 16, 17, 22, 18 (host memory written here: a launch may be inside a graph being recorded)
+    static std::mutex mu;
+    static std::unordered_map<sycl::context, uint32_t*> grids;
+    const uint32_t *grid, *signs;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        uint32_t*& t = grids[q->get_context()];
+        if (!t) {
+            t = sycl::aligned_alloc_host<uint32_t>(64, 512 + 1024 + 2048 + 256 + 256 + 512, *q);
+            if (!t) return false;
+            std::memcpy(t, iq2xxs_grid, 2048);
+            std::memcpy(t + 512, host_iq2xs_grid, 4096);
+            std::memcpy(t + 1536, iq2s_grid, 8192);
+            std::memcpy(t + 3584, iq3xxs_grid, 1024);
+            auto* sg = reinterpret_cast<uint8_t*>(t + 3840);   // the 7-bit codes (their eighth sign is the parity), then the 8-bit ones
+            for (int i = 0; i < 128; ++i) for (int j = 0; j < 8; ++j) sg[8 * i + j] = (host_ksigns_iq2xs[i] >> j) & 1 ? 0xFF : 0;
+            for (int i = 0; i < 256; ++i) for (int j = 0; j < 8; ++j) sg[1024 + 8 * i + j] = (i >> j) & 1 ? 0xFF : 0;
+        }
+        grid = t + (ty == 16 ? 0 : ty == 17 ? 512 : ty == 22 ? 1536 : 3584);
+        signs = t + (ty == 22 ? 4096 : 3840);
+    }
+    const auto* x = static_cast<const Q81BlockRaw*>(xq);
+    auto run = [&](auto t) {
+        constexpr int TY = decltype(t)::value;
+        if (is_down) launch_iq_grouped<TY, true>(groups, q, grp_ptr, grp_start, n_groups, ent, x, n_embd, n_ff, row, up_off, down_off, out0, out1, grid, signs);
+        else launch_iq_grouped<TY, false>(groups, q, grp_ptr, grp_start, n_groups, ent, x, n_embd, n_ff, row, up_off, down_off, out0, out1, grid, signs);
+    };
+    if (ty == 16) run(std::integral_constant<int, 16>{});
+    else if (ty == 17) run(std::integral_constant<int, 17>{});
+    else if (ty == 18) run(std::integral_constant<int, 18>{});
+    else run(std::integral_constant<int, 22>{});
+    return true;
+}
+#endif
 
 }  // namespace strata::kernels

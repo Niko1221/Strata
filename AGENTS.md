@@ -1,10 +1,13 @@
 # AGENTS.md
 
-Version 0.2.46, engine 0.1.98. Shipped public model families include
-NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Tencent Hy4-Flash,
-Qwen3.6-35B-A3B / Ornith-1.5, Inkling 2 Mini, and Ling-3.2-Air across NVIDIA
-(Pascal through Blackwell + DGX Spark), AMD (RDNA2/3/3.5/4 on Windows and Linux),
-Intel Arc B-Series (Windows and Linux), and Apple Silicon (Metal 4). Read
+Version 0.2.49, engine 0.1.101. Shipped public model families (in priority order)
+are **Qwen4-35B-A3B** (`q4_lite`), **Mistral 5 NemoChonk-Nano-95B-A7B** (`nemochonk`),
+**Qwen3.8-Flash-Next** (carried `strata-engine`), **Tencent Hy4.1-Flash** (`hy4`, dual-target
+`strata-hy4` + `strata-hy4-gguf`), **DeepSeek-V4.1-Flash-1214** (`dsv41`),
+**Meta Muse-Glimmer 1.5 30B** (`glimmer`), **Ling-3.2-Air** (`ling32`), and
+**Inkling 2 Mini** (`inkling2`), plus legacy catalog entries (`Qwen3.6-35B-A3B` / `Ornith-1.5`),
+across NVIDIA (Pascal through Blackwell + DGX Spark GB10), AMD (RDNA2/3/3.5/4 on Windows and
+Linux), Intel Arc (Windows and Linux), and Apple Silicon (Metal 3.2 / Metal 4). Read
 **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs,
 hardware limits and source-backed claims. Articles and videos should use
 **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
@@ -18,7 +21,7 @@ Strata has three parts:
 
 - **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
   not want a terminal. One installer per system ([latest release](https://github.com/Niko1221/Strata/releases/latest)):
-  `Strata-0.2.46-windows-x64-setup.exe`, `Strata-0.2.46-linux-x86_64.AppImage`, `Strata-0.2.46-macos-arm64.dmg`.
+  `Strata-0.2.49-windows-x64-setup.exe`, `Strata-0.2.49-linux-x86_64.AppImage`, `Strata-0.2.49-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
 - **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves
@@ -57,9 +60,9 @@ short version is:
 
    Useful flags (all of them: `strata launch --help`): `--family`, `--model-path` (files the user already has),
    `--data-dir`, `--context 32k|64k|128k`, `--vision off|on|gpu|cpu`, `--parallel N`, `--gpu 0,1`,
-   `--access local|lan|cloudflare|tailscale`, `--port`, `--api-key-env NAME`, `--new-key`, `--save-preset NAME`,
-   `--output json`. `strata launch --status` shows what is serving, `strata launch --stop` stops it, and
-   `strata launch --show-key` prints the API key.
+   `--access local|lan|cloudflare|tailscale`, `--port`, `--api-key-env NAME` (fail-closed env reference; avoids writing plaintext secrets to `launch/*.json`), `--new-key`, `--save-preset NAME`,
+   `--output json`. `strata launch --status` shows what is serving, `strata launch --stop` stops it,
+   `strata launch --show-key` prints the API key, and `strata update --want-shape SHAPE` installs or updates a specific model-shape engine (`q4_lite`, `nemochonk`, `hy4`, `dsv41`, `glimmer`, `ling32`, `inkling2`).
 4. Connect the user's apps: `strata connect` lists them, `strata connect <app> --check` sends one prompt and one tool
    call the way that app does.
 
@@ -67,6 +70,19 @@ Keep the server on `127.0.0.1` unless the user asks for more. Beyond it an API k
 documented in [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md). Those wrappers exist in a source checkout, not in the
 released app. Do not tell an app user to find a `.bat` file.
 Source setup does not make an unsupported model or backend compatible. Strata's MCP server ([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers the same steps as tools.
+
+## Key v0.2.48 (`0.1.100`) Architecture & Runtime Capabilities
+
+- **Shape-engine separation & `STRATA_Q4_LITE` fencing:** Model-specific engines ship as separate shape packages (`q4_lite`, `nemochonk`, `hy4`, `dsv41`, `glimmer`, `ling32`, `inkling2`), while mature `Qwen3.8-Flash-Next` (`strata-engine`) carries forward untouched. Shared `engine/include/strata/core/*` code uses `#ifdef STRATA_Q4_LITE` fencing so Qwen4 changes never alter `Qwen3.8-Flash-Next` builds.
+- **Automatic 2-GPU Tensor Parallelism (`E13` `TP=2`):** Enabled automatically on matched dual NVIDIA GPUs for **Qwen4-35B-A3B** and **NemoChonk-Nano-95B-A7B** (Windows & Linux), keeping both cards active simultaneously with automatic fallback on single-GPU or asymmetric rigs.
+- **Continuous Text Batching (`--parallel 1..4`) & `512K → 1M` Prefill:** Single-GPU CUDA **NemoChonk-Nano-95B** supports up to 4 concurrent text slots with chunk-boundary yielding and `512K → 1M` DSA long-context prefill.
+- **Blackwell (`sm_120`) Bit-Exact Qwen4 Speedup (`STRATA_SM120_FILL`):** `34_wide_steps` and class-tuned `sm_120` paths are default-ON in C++ (zero user env vars, 100% bit-exact, separate per-class profiles for `BW_BIG` vs `BW_SMALL` vs `GB10`).
+- **Universal ALL-GPU Dynamic Elastic Vision & Native Metal GPU Vision:** Across discrete GPUs (6 GB–96 GB), multi-GPU, and UMA, Vision borrows expert-tail VRAM on demand and releases immediately after image encoding (`0 MiB` idle VRAM, `--vision-mode auto|gpu|cpu`). On Apple Silicon, **NemoChonk** encodes Pixtral Vision natively on the Metal GPU (`--vision-mode auto|gpu|cpu`).
+- **Delta GGUF Updates, Constrained Grammar & Per-Request Output LoRA:**
+  - `STRATA_DELTA_UPDATE=1` enables opt-in byte-range delta updates for pinned GGUF files with full hash verification and atomic rollback.
+  - Optional `llguidance`-backed token masking (`terminal/serve/constrain.py`) enforces strict JSON schemas and tool calls while preserving speculative drafting.
+  - Per-request CUDA Output LoRA (`#12536`) lets NemoChonk load and blend lightweight output adapters per request with 0% inactive overhead.
+- **Security & Packaging Baseline:** Bundled Desktop/Host **Node.js `24.24.0`**, fail-closed `api_key_env` (`--api-key-env NAME`), loopback browser UI auth alongside native WebView2, and dual Unsloth Dynamic v3.5 + v2 `UD-Q8_K_XL` local pin acceptance.
 
 ## Working on the code
 

@@ -194,7 +194,10 @@ inline Kve3PlanResult plan_kv_expert_balance(const Kve3PlanInput& in, SessionByt
         return r;
     }
     if (in.n_kv_sessions < 1 || !in.auto_cache ||
-        in.kv_grow_on || in.vram_elastic ||
+        in.kv_grow_on ||
+#if !defined(STRATA_Q4_LITE)
+        in.vram_elastic ||
+#endif
         in.n_qsa_layers <= 0 || in.total_experts <= 0 || in.avg_expert_blob == 0) {
         r.reason = "ineligible";
         return r;

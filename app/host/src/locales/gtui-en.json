@@ -71,6 +71,7 @@
  "tr36": "Cloudflare tunnel URL",
  "tr37": "Request template",
  "tr38": "How scheduled tasks work",
+ "tr39": "Waiting for the next step",
  "hg01": "GGUF · NVIDIA",
  "hg02": "Full model",
  "hg03": "Less RAM",
@@ -401,5 +402,11 @@
  "hq06": "Smartest GGUF",
  "hq07": "Compact GSQ-RCO",
  "hq08": "Balanced GSQ-RCO",
- "hq09": "Smartest GSQ-RCO"
+ "hq09": "Smartest GSQ-RCO",
+ "nc07": "Use 2 to 4 for concurrent text requests. Each needs its own context. Drafting and conversation parking turn off. Images run alone.",
+ "nc08": "Recommended · 99.9% base quality",
+ "nc09": "Near-lossless · 99.8% base quality",
+ "nc10": "Balanced · 98.7% quality (~95% in 32 GB VRAM)",
+ "nc11": "Compact · fits 32 GB VRAM",
+ "nc12": "Recommended · 26.2 GiB, fits 32 GB VRAM easily"
 }

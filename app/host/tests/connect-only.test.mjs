@@ -70,7 +70,7 @@ test('retired wizard actions are absent from the source catalog', () => {
 test('the two sentences are in the gtui catalog in all ten languages', () => {
   const dir = new URL('src/locales/', here);
   const langs = readdirSync(fileURLToPath(dir)).filter(f => /^gtui-[a-z]{2}\.json$/.test(f));
-  assert.equal(langs.length, 10);
+  assert.equal(langs.length, 13);
   const en = JSON.parse(readFileSync(fileURLToPath(new URL('gtui-en.json', dir)), 'utf8'));
   const values = Object.values(en);
   for (const text of ['Connect an API','Review engine']) {
