@@ -1529,6 +1529,24 @@ __device__ __forceinline__ void gq_rope_pair(float x0, float x1, int pos, int i,
     o1 = x0 * sn + x1 * cs;
 }
 
+template <int MT>
+__device__ __forceinline__ void mla_q_dec_rope_tail(int tid, int h, int NH, int M,
+                                                   const float* __restrict__ q_b, __half* __restrict__ qa,
+                                                   int p0_use, float theta, int tp_n,
+                                                   const uint8_t (&tpd)[8],
+                                                   const uint8_t* __restrict__ tp_depth_dev) {
+    for (int idx = tid; idx < MT * 32; idx += 256) {
+        const int m = idx >> 5, i = idx & 31;
+        if (m >= M) continue;
+        const float* qp = q_b + ((size_t)m * NH + h) * 256 + 192 + 2 * i;
+        const int d_use = tp_depth_dev ? (int)tp_depth_dev[m & 7] : (int)tpd[m & 7];
+        const int rpos = (tp_n > 0) ? (p0_use + d_use) : (p0_use + m);
+        float o0, o1;
+        gq_rope_pair(qp[0], qp[1], rpos, i, theta, o0, o1);
+        *reinterpret_cast<__half2*>(qa + ((size_t)m * NH + h) * 576 + 512 + 2 * i) = __floats2half2_rn(o0, o1);
+    }
+}
+
 // Decode Q-absorb + RoPE reading GGUF attn_k_b ([NH][512][192]) directly (grid: (NH, 32), block: 256 -> 8 waves x 2 latent cols = 16 cols/block).
 template <int MT>
 __global__ void __launch_bounds__(256) k_mla_prep_q_dec_gguf(int fmt, const uint8_t* __restrict__ Wkb, const float* __restrict__ q_b,
@@ -1569,16 +1587,74 @@ __global__ void __launch_bounds__(256) k_mla_prep_q_dec_gguf(int fmt, const uint
     if (cb != 0) return;
     const int p0_use = p0_dev ? *p0_dev : p0;
     const uint8_t tpd[8] = {tp_d0, tp_d1, tp_d2, tp_d3, tp_d4, tp_d5, tp_d6, tp_d7};
-    for (int idx = tid; idx < MT * 32; idx += 256) {
-        const int m = idx >> 5, i = idx & 31;
-        if (m >= M) continue;
-        const float* qp = q_b + ((size_t)m * NH + h) * 256 + 192 + 2 * i;
-        const int d_use = tp_depth_dev ? (int)tp_depth_dev[m & 7] : (int)tpd[m & 7];
-        const int rpos = (tp_n > 0) ? (p0_use + d_use) : (p0_use + m);
-        float o0, o1;
-        gq_rope_pair(qp[0], qp[1], rpos, i, theta, o0, o1);
-        *reinterpret_cast<__half2*>(qa + ((size_t)m * NH + h) * 576 + 512 + 2 * i) = __floats2half2_rn(o0, o1);
+    mla_q_dec_rope_tail<MT>(tid, h, NH, M, q_b, qa, p0_use, theta, tp_n, tpd, tp_depth_dev);
+}
+
+// FMT-specialized decode Q-absorb + RoPE: stages the q_nope slice (192 floats = 48 uint4
+// per head/token; q_b rows are padded to 256 with 64 RoPE elements at [192..255]) into LDS
+// once per block, then unpacks 8 contiguous GGUF weights per lane (lane 0..23 covers K=192)
+// via decode_8_f32<FMT> instead of six scalar decode_elem_sw_fast calls per row. For all
+// specialized formats decode_8_f32<FMT>(rp, 0, lane) at lane<24 is bit-identical to
+// decode_elem<FMT>(rp, lane*8+j) with the same gguf_row_bytes(FMT, 192) row stride used
+// by the generic kernel (256-wide K-quant/IQ superblocks share sb_idx=0 across k<192).
+// IQ codebooks use compile-time LDS staging via IqLdsConst<FMT>.
+template <int FMT, int MT>
+__global__ void __launch_bounds__(256) k_mla_prep_q_dec_gguf_t(const uint8_t* __restrict__ Wkb, const float* __restrict__ q_b,
+                                                               __half* __restrict__ qa, int M, int NH, int p0, float theta,
+                                                               int tp_n, uint8_t tp_d0, uint8_t tp_d1, uint8_t tp_d2, uint8_t tp_d3,
+                                                               uint8_t tp_d4, uint8_t tp_d5, uint8_t tp_d6, uint8_t tp_d7,
+                                                               const int* __restrict__ p0_dev, const uint8_t* __restrict__ tp_depth_dev = nullptr) {
+    const int h = blockIdx.x, cb = blockIdx.y;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    __shared__ __align__(16) uint4 qs4[MT * 48];
+    __shared__ IqLdsConst<FMT> s_iq;
+    s_iq.load_and_sync();
+    for (int idx = tid; idx < MT * 48; idx += 256) {
+        const int m = idx / 48, c4 = idx - m * 48;
+        qs4[idx] = (m < M) ? *reinterpret_cast<const uint4*>(q_b + ((size_t)m * NH + h) * 256 + c4 * 4)
+                           : make_uint4(0u, 0u, 0u, 0u);
     }
+    hy4_sync_lds();
+    const uint64_t* iq2p = s_iq.p64();
+    const uint32_t* iq3p = s_iq.p32();
+    const size_t rb = gguf_row_bytes(FMT, 192);
+    const int c0 = cb * 16 + wave * 2;
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int c = c0 + rr;
+        const uint8_t* rp = Wkb + ((size_t)h * 512 + c) * rb;
+        float acc[MT];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) acc[m] = 0.f;
+        if (lane < 24) {
+            float w[8];
+            decode_8_f32<FMT>(rp, 0, lane, w, iq2p, iq3p);
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const uint4 x0 = qs4[m * 48 + lane * 2];
+                const uint4 x1 = qs4[m * 48 + lane * 2 + 1];
+                acc[m] = fmaf(w[0], __uint_as_float(x0.x), acc[m]);
+                acc[m] = fmaf(w[1], __uint_as_float(x0.y), acc[m]);
+                acc[m] = fmaf(w[2], __uint_as_float(x0.z), acc[m]);
+                acc[m] = fmaf(w[3], __uint_as_float(x0.w), acc[m]);
+                acc[m] = fmaf(w[4], __uint_as_float(x1.x), acc[m]);
+                acc[m] = fmaf(w[5], __uint_as_float(x1.y), acc[m]);
+                acc[m] = fmaf(w[6], __uint_as_float(x1.z), acc[m]);
+                acc[m] = fmaf(w[7], __uint_as_float(x1.w), acc[m]);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float v = acc[m];
+#pragma unroll
+            for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor(v, o);
+            if (lane == 0 && m < M) qa[((size_t)m * NH + h) * 576 + c] = __float2half(v);
+        }
+    }
+    if (cb != 0) return;
+    const int p0_use = p0_dev ? *p0_dev : p0;
+    const uint8_t tpd[8] = {tp_d0, tp_d1, tp_d2, tp_d3, tp_d4, tp_d5, tp_d6, tp_d7};
+    mla_q_dec_rope_tail<MT>(tid, h, NH, M, q_b, qa, p0_use, theta, tp_n, tpd, tp_depth_dev);
 }
 
 // Decode V-up + sigmoid(gate) reading GGUF attn_v_b ([NH][256][512]) directly (grid: (NH, 16), block: 256 -> 8 waves x 2 rows).
@@ -1627,12 +1703,45 @@ __global__ void __launch_bounds__(256) k_mla_vup_dec_gguf(int fmt, const uint8_t
     }
 }
 
+template <int FMT>
+inline void launch_mla_prep_q_dec_t(hipStream_t s, const void* Wkb, const float* q_b, __half* qa, int M, int NH, int p0, float theta,
+                                    int tp_n, uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3,
+                                    uint8_t d4, uint8_t d5, uint8_t d6, uint8_t d7,
+                                    const int* p0_dev, const uint8_t* tp_depth_dev) {
+    dim3 g(NH, 32);
+    if (M <= 1)      hipLaunchKernelGGL((k_mla_prep_q_dec_gguf_t<FMT, 1>), g, dim3(256), 0, s, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
+    else if (M <= 2) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf_t<FMT, 2>), g, dim3(256), 0, s, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
+    else if (M <= 4) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf_t<FMT, 4>), g, dim3(256), 0, s, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
+    else if (M <= 6) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf_t<FMT, 6>), g, dim3(256), 0, s, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
+    else             hipLaunchKernelGGL((k_mla_prep_q_dec_gguf_t<FMT, 8>), g, dim3(256), 0, s, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
+}
+
 inline void mla_prep_q_dec_gguf(hipStream_t s, int fmt, const void* Wkb, const float* q_b, __half* qa, int M, int NH, int p0, float theta,
                                  int tp_n = 0, const uint8_t* tp_d = nullptr, const int* p0_dev = nullptr, const uint8_t* tp_depth_dev = nullptr) {
     if (!is_gguf_fmt(fmt)) { fprintf(stderr, "mla_prep_q_dec_gguf: unsupported fmt %d\n", fmt); exit(2); }
     hip_turbo_stats().mla_fast_inline_hits.fetch_add(1, std::memory_order_relaxed);
     const uint8_t d0 = tp_d ? tp_d[0] : 0, d1 = tp_d ? tp_d[1] : 0, d2 = tp_d ? tp_d[2] : 0, d3 = tp_d ? tp_d[3] : 0;
     const uint8_t d4 = tp_d ? tp_d[4] : 0, d5 = tp_d ? tp_d[5] : 0, d6 = tp_d ? tp_d[6] : 0, d7 = tp_d ? tp_d[7] : 0;
+#define HY4_MLA_QDEC_T(F) launch_mla_prep_q_dec_t<F>(s, Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev)
+    switch (fmt) {
+        case FMT_G_Q8_0:    HY4_MLA_QDEC_T(FMT_G_Q8_0);    return;
+        case FMT_G_Q6_K:    HY4_MLA_QDEC_T(FMT_G_Q6_K);    return;
+        case FMT_G_Q5_K:    HY4_MLA_QDEC_T(FMT_G_Q5_K);    return;
+        case FMT_G_Q4_K:    HY4_MLA_QDEC_T(FMT_G_Q4_K);    return;
+        case FMT_G_IQ4_XS:  HY4_MLA_QDEC_T(FMT_G_IQ4_XS);  return;
+        case FMT_G_IQ4_NL:  HY4_MLA_QDEC_T(FMT_G_IQ4_NL);  return;
+        case FMT_G_IQ3_S:   HY4_MLA_QDEC_T(FMT_G_IQ3_S);   return;
+        case FMT_G_IQ3_XXS: HY4_MLA_QDEC_T(FMT_G_IQ3_XXS); return;
+        case FMT_G_Q3_K:    HY4_MLA_QDEC_T(FMT_G_Q3_K);    return;
+        case FMT_G_Q2_K:    HY4_MLA_QDEC_T(FMT_G_Q2_K);    return;
+        case FMT_G_IQ2_S:   HY4_MLA_QDEC_T(FMT_G_IQ2_S);   return;
+        case FMT_G_IQ2_XS:  HY4_MLA_QDEC_T(FMT_G_IQ2_XS);  return;
+        case FMT_G_IQ2_XXS: HY4_MLA_QDEC_T(FMT_G_IQ2_XXS); return;
+        case FMT_G_BF16:    HY4_MLA_QDEC_T(FMT_G_BF16);    return;
+        case FMT_G_F16:     HY4_MLA_QDEC_T(FMT_G_F16);     return;
+        default: break;  // FMT_G_Q1_0 and any other format: generic runtime-switched kernel
+    }
+#undef HY4_MLA_QDEC_T
     dim3 g(NH, 32);
     if (M <= 1)      hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<1>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
     else if (M <= 2) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<2>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
