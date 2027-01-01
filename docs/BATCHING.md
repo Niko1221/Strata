@@ -242,8 +242,11 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
 - **A long prompt gives way to a short one** (#656's cooperative preemption): when a request is waiting that has at
   most half as many tokens to read as the one being read, the server sends `BYIELD`; at its next chunk
   boundary the long read stops, the part read so far is copied into a slot, the short request is admitted, and the
-  long one then goes on from its slot with the same chunks. The next turn of a conversation that a free slot holds
-  counts with its new tokens only. The HTTP server allows two give-ways per request by default. To allow more, set
+  long one then goes on from its slot with the same chunks. During a solo read, the comparison uses the tokens
+  still unread. During batch admission, it usually uses the prompt length minus the prefix the chosen slot
+  is expected to reuse. NemoChonk uses the tokens still unread during batch admission too. A waiting follow-up
+  can count with just its new tokens if a slot can serve its prefix. The HTTP server allows two give-ways per
+  request by default. To allow more, set
   `STRATA_YIELDS_MAX` in the server process environment before startup. Use `0` to disable give-way;
   invalid or negative values use the default. A higher limit lets more short turns through but can
   delay a long read when short requests keep arriving.
@@ -284,7 +287,10 @@ not remove the prompt checkpoint or the state held by an active slot.
 If conversation parking is already enabled, keep its existing budget instead of setting it to zero: that budget is
 independent of the handoff configuration.
 
-This setting has RAM costs. The checkpoint and every slot's normal context state still consume memory, even with the
+Use `--prompt-cache 0 --conversation-cache-mib 0` to turn off prompt checkpoints and conversation parking.
+With the example above, a later request with a matching prefix may reuse checkpoint state.
+
+The checkpoint setting has RAM costs. The checkpoint and every slot's normal context state still consume memory, even with the
 conversation cache off. Check the engine's free-memory report and the slot count that it actually accepts before
 raising the context length or `"parallel"` value.
 
@@ -293,8 +299,11 @@ of four can mean four requests are in flight, not four slots decoding together. 
 progress while the next prompt is read, but long independent prompts can finish before enough admissions overlap to
 fill every configured slot.
 
-After changing the setting, send a long request alone and add a second request while it is decoding. In the engine
-log, the first request's `GEN` to `BGEN` transfer should report a large reused prefix and only the new token(s) read.
+To exercise the transfer after the first output token, send a long request alone and add an independent prompt
+of similar length during its read, or add the second request while the first is decoding. A peer that reads at
+most half the first request's unread tokens can take over during the read via `BYIELD`.
+Check the reused and newly read token counts in the engine log. A `BGEN` line carries the full token list,
+even when admission reuses a prefix.
 Then check `/metrics` for the slots that were actually reading or decoding, and `/v1/status` for the effective
 serving count. Treat this as handoff evidence only: it does not prove that every configured slot can stay resident or
 that cold prompts have concurrent prefill.
@@ -407,7 +416,7 @@ for `STRATA_BATCH_DECODE_SHARE` x the chunk's time. These variables give the pip
   overlapped inside it and only the piece's end drains the pipeline. Between two pieces the slot groups decode through
   the pipeline for `STRATA_BATCH_DECODE_SHARE` x the piece's time, at most `STRATA_PIPED_DECODE_MAX_MS` and at least
   `STRATA_PIPED_DECODE_MIN_MS`, and every group in flight finishes before the next piece, as before any prompt read.
-- At a piece's end the pipeline is drained, so a waiting request with a prompt under half as long can take over there
+- At a piece's end the pipeline is drained, so a waiting request that meets the give-way rule above can take over there
   (`BYIELD`, as between the chunks of a read off the pipeline): the part read waits in a slot and the read goes on from
   it after the short request is in. The pieces are also taken when no slot decodes, for this reason (off the pipeline
   the same read goes in `STRATA_BATCH_YIELD_CHUNKS` pieces then).
