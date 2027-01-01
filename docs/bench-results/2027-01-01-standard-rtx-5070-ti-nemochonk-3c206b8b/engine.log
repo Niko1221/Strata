@@ -6,7 +6,7 @@
 [ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 27.86 GiB packed experts, 1 file(s), routing prior: Strata 28x512)
 [ncx] Section 1 (0.00 GiB) read sequentially in 0.0s
 [ncx] BW experts (sm_120a block-scaled MXFP4 MMA): on
-[ncx] ARCH dev0 NVIDIA GeForce RTX 5070 Ti [pci=0000:01:00.0 uuid=GPU-38d512d3-d6fe-03bf-afd7-d9d48a1e3ae9]: sm_120, 70 SMs, L2 48 MiB, VRAM 15.9 GiB (discrete) -> class BW-small, table: RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; dp4a experts + adaptive MTP | w1 rows/warp 4, w2 passes 4, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, int8 activations
+[ncx] ARCH dev0 NVIDIA GeForce RTX 5070 Ti [pci=0000:01:00.0 uuid=<gpu-uuid>]: sm_120, 70 SMs, L2 48 MiB, VRAM 15.9 GiB (discrete) -> class BW-small, table: RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; dp4a experts + adaptive MTP | w1 rows/warp 4, w2 passes 4, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, int8 activations
 [ncx-sm120] ACTIVE_FEATURES arch=sm_120 planar_kv=off(q8_0) idx_fp16=off iq_single=off prefill=off
 [ncx] PLAN: context 0.78 + trunk 2.25 + state 0.03 (kv_max 0.78 elastic) + scratch 1.29 + experts 9.28 (pool 3897) = 13.62 GiB of budget 14.00 GiB
 [ncx] trunk uploaded: 2.68 GiB in 1.6s
