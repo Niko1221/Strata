@@ -78,7 +78,7 @@ void verify_x4_type(Type wt, Type at, int n) {
             uint8_t* rowp = w.data() + r * w_row;
             for (int i = 0; i < nb_w; ++i) {
                 uint8_t* bp = rowp + i * bs_w;
-                if (wt == Type::Q4_0 || wt == Type::IQ4_XS) {
+                if (wt == Type::Q4_0 || wt == Type::IQ4_XS || wt == Type::IQ3_S) {
                     make_small_half(bp);
                 } else if (wt == Type::Q2_K) {
                     make_small_half(bp + 80);
@@ -123,6 +123,7 @@ int main() {
     verify_x4_type(Type::Q3_K,   Type::Q8_K, 2048);
     verify_x4_type(Type::Q4_K,   Type::Q8_K, 2048);
     verify_x4_type(Type::IQ4_XS, Type::Q8_K, 2048);
+    verify_x4_type(Type::IQ3_S,  Type::Q8_K, 2048);
     std::printf("dot_x4_test: ALL SUITES PASSED\n");
     return 0;
 }

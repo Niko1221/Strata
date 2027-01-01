@@ -6,7 +6,7 @@
 //   2. Dedicated 512-bit ZMM AVX512BW + AVX512_VNNI dots for Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ3_XXS, and IQ3_S (`*_zmm`),
 //      using VPDPWSSD/VPDPBUSD, dual accumulators, precomputed 64B scale shuffles, and L1 prefetching while preserving
 //      the exact 8-lane int32 sums and float superblock accumulation order of dot_avx2.cpp (0 ULP diff, zero VBMI).
-//   3. 4-row shared-activation VPDPBUSD/VPDPWSSD (`dot_*_x4`) kernels for Q4_0, MXFP4, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ3_XXS.
+//   3. 4-row shared-activation VPDPBUSD/VPDPWSSD (`dot_*_x4`) kernels for Q4_0, MXFP4, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ3_XXS, IQ3_S.
 // Compiled with the AVX-512 flags of cmake/backends/quant.cmake; only ever called when caps() says AVX-512 F/DQ/BW/VL + VNNI (Isa::Avx512).
 #include "tier_common.hpp"
 
@@ -1046,6 +1046,80 @@ void dot_iq3_xxs_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base
     for (int r = 0; r < 4; ++r) out[r] = 0.25f * hsum_float_8(accumf[r]);
 }
 
+void dot_iq3_s_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_K == 0);
+    const int nb = n / QK_K;
+    const uint8_t* wb = (const uint8_t*) w_base;
+    const block_iq3_s* rows[4] = {
+        (const block_iq3_s*) (wb + 0 * row_bytes),
+        (const block_iq3_s*) (wb + 1 * row_bytes),
+        (const block_iq3_s*) (wb + 2 * row_bytes),
+        (const block_iq3_s*) (wb + 3 * row_bytes),
+    };
+    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
+    const __m512i zero = _mm512_setzero_si512();
+    __m256 accumf[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+
+    for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+        }
+        const float yd = y[i].d;
+        const int8_t* STRATA_RESTRICT q8 = y[i].qs;
+        const __m512i q8_0 = _mm512_loadu_si512((const __m512i*) (q8 +   0));
+        const __m512i q8_2 = _mm512_loadu_si512((const __m512i*) (q8 +  64));
+        const __m512i q8_4 = _mm512_loadu_si512((const __m512i*) (q8 + 128));
+        const __m512i q8_6 = _mm512_loadu_si512((const __m512i*) (q8 + 192));
+
+        for (int r = 0; r < 4; ++r) {
+            const block_iq3_s& bx = rows[r][i];
+            const float d = h2f(bx.d) * yd;
+            const uint8_t* STRATA_RESTRICT qs = bx.qs;
+            const uint8_t* STRATA_RESTRICT qh = bx.qh;
+            const uint8_t* STRATA_RESTRICT signs = bx.signs;
+            __m512i sumi0 = zero;
+            __m512i sumi1 = zero;
+
+#define IQ3S_X4_STEP(IB32, Q8_512, ACC) do { \
+                const uint8_t* ps = qs + 8 * (IB32); \
+                const uint32_t h0 = qh[(IB32) + 0]; \
+                const uint32_t h1 = qh[(IB32) + 1]; \
+                const __m256i q2_lo = _mm256_set_epi32( \
+                    (int) iq3s_grid[ps[ 7] | ((h0 << 1) & 256u)], (int) iq3s_grid[ps[ 6] | ((h0 << 2) & 256u)], \
+                    (int) iq3s_grid[ps[ 5] | ((h0 << 3) & 256u)], (int) iq3s_grid[ps[ 4] | ((h0 << 4) & 256u)], \
+                    (int) iq3s_grid[ps[ 3] | ((h0 << 5) & 256u)], (int) iq3s_grid[ps[ 2] | ((h0 << 6) & 256u)], \
+                    (int) iq3s_grid[ps[ 1] | ((h0 << 7) & 256u)], (int) iq3s_grid[ps[ 0] | ((h0 << 8) & 256u)]); \
+                const __m256i q2_hi = _mm256_set_epi32( \
+                    (int) iq3s_grid[ps[15] | ((h1 << 1) & 256u)], (int) iq3s_grid[ps[14] | ((h1 << 2) & 256u)], \
+                    (int) iq3s_grid[ps[13] | ((h1 << 3) & 256u)], (int) iq3s_grid[ps[12] | ((h1 << 4) & 256u)], \
+                    (int) iq3s_grid[ps[11] | ((h1 << 5) & 256u)], (int) iq3s_grid[ps[10] | ((h1 << 6) & 256u)], \
+                    (int) iq3s_grid[ps[ 9] | ((h1 << 7) & 256u)], (int) iq3s_grid[ps[ 8] | ((h1 << 8) & 256u)]); \
+                const __m512i q2_512 = _mm512_inserti64x4(_mm512_castsi256_si512(q2_lo), q2_hi, 1); \
+                uint64_t s64; \
+                std::memcpy(&s64, signs + 4 * (IB32), 8); \
+                const __m512i q8s_512 = _mm512_mask_sub_epi8((Q8_512), _cvtu64_mask64(s64), zero, (Q8_512)); \
+                const __m512i p16 = _mm512_maddubs_epi16(q2_512, q8s_512); \
+                const int16_t s1 = (int16_t) (2 * (bx.scales[(IB32) / 2] & 0xf) + 1); \
+                const int16_t s2 = (int16_t) (2 * (bx.scales[(IB32) / 2] >>  4) + 1); \
+                const __m512i sc16 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16(s1)), \
+                                                        _mm256_set1_epi16(s2), 1); \
+                (ACC) = _mm512_dpwssd_epi32((ACC), p16, sc16); \
+            } while (0)
+            IQ3S_X4_STEP(0, q8_0, sumi0);
+            IQ3S_X4_STEP(2, q8_2, sumi1);
+            IQ3S_X4_STEP(4, q8_4, sumi0);
+            IQ3S_X4_STEP(6, q8_6, sumi1);
+#undef IQ3S_X4_STEP
+
+            const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
+            const __m256i sum12 = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
+            accumf[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sum12), accumf[r]);
+        }
+    }
+    for (int r = 0; r < 4; ++r) out[r] = hsum_float_8(accumf[r]);
+}
+
 }  // namespace avx512
 
 namespace {
@@ -1068,6 +1142,7 @@ const DotX4Kernel kX4Table[] = {
     ENTRY_X4(Q6_K, Q8_K, q6_K_q8_K),
     ENTRY_X4(IQ4_XS, Q8_K, iq4_xs_q8_K),
     ENTRY_X4(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
+    ENTRY_X4(IQ3_S, Q8_K, iq3_s_q8_K),
 };
 #undef ENTRY_X4
 #undef ENTRY_ZMM
