@@ -49,6 +49,7 @@ bool cpu_gather_fast() { return false; }
 bool cpu_gather_fast_here() { return false; }
 bool cpu_zen5_desktop() { return false; }
 bool cpu_avxvnni_ok() { return false; }
+bool cpu_avxvnni_int8_ok() { return false; }
 bool cpu_vnni_ok() { return false; }
 std::string cpu_name() {
 #if defined(__APPLE__)
@@ -385,6 +386,17 @@ bool cpu_avxvnni_ok() {
         if (r[0] < 1) return false;            // no sub-leaf 1
         cpuid_regs(7, 1, r);
         return ((r[0] >> 4) & 1u) != 0;        // AVX-VNNI; VEX-encoded, so the OS state is AVX's (cpu_avx2_ok)
+    }();
+    return ok;
+}
+
+bool cpu_avxvnni_int8_ok() {
+    static const bool ok = [] {
+        if (const char* v = std::getenv("STRATA_NO_AVXVNNI_INT8"); v != nullptr && std::atoi(v) != 0) return false;
+        if (!cpu_avxvnni_ok()) return false;
+        unsigned r[4];
+        cpuid_regs(7, 1, r);
+        return ((r[3] >> 4) & 1u) != 0;        // AVX-VNNI-INT8 (EDX[4]); VEX-encoded, AVX OS state
     }();
     return ok;
 }

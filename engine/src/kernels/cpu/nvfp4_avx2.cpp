@@ -1,13 +1,16 @@
 // src/kernels/cpu/nvfp4_avx2.cpp - see include/strata/kernels/cpu/nvfp4_avx2.hpp.
 //
-// Per 64-value block, once: its E2M1 values in element order as two 32-byte registers (ggml's reordering: sub-block
-// s keeps value j in the low nibble of qs[8 s + j] and value j + 8 in the high one), their magnitudes, and the four
-// sub-block scales. Per token, as ggml_vec_dot_nvfp4_q8_0's AVX2 path: vpsignb moves the sign onto the activation,
-// vpmaddubsw + vpmaddwd give 8 int32 lanes (four per 16-value sub-block), one FMA per 32 values applies
-// ue4m3(d[s]) * d_q8, and hsum_float_8's order sums the lanes.
+// Per 64-value block, once: its E2M1 values in element order as two 32-byte registers via 256-bit vpshufb + vpermq
+// (ggml's reordering: sub-block s keeps value j in the low nibble of qs[8 s + j] and value j + 8 in the high one),
+// and the four sub-block scales.  Three runtime-dispatched tiers produce identical int32 sub-block sums and float
+// accumulation order (bit-equal to ggml_vec_dot_nvfp4_q8_0's AVX2 path):
+//   - AVX-VNNI-INT8 (cpu_avxvnni_int8_ok): signed vpdpbssd on kvalues_fp4 directly;
+//   - AVX-VNNI (cpu_avxvnni_ok): unsigned-x-signed vpdpbusd on biased (kvalues_fp4 + 12) with per-token -12*sum4(q);
+//   - AVX2 fallback: vpsignb + vpmaddubsw + vpmaddwd.
 //
 // Needs AVX2, FMA and F16C - what cpu_avx2_ok() checks before anything here is called.
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -18,6 +21,30 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+
+#if !defined(STRATA_AVXVNNI)
+#define STRATA_AVXVNNI 0
+#endif
+#if !defined(STRATA_AVXVNNI_INT8)
+#define STRATA_AVXVNNI_INT8 0
+#endif
+#if defined(_MSC_VER)
+#define STRATA_NVFP4_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define STRATA_NVFP4_NOINLINE __attribute__((noinline))
+#else
+#define STRATA_NVFP4_NOINLINE
+#endif
+#if STRATA_AVXVNNI && (defined(__GNUC__) || defined(__clang__))
+#define STRATA_AVXVNNI_FN __attribute__((target("avxvnni")))
+#else
+#define STRATA_AVXVNNI_FN
+#endif
+#if STRATA_AVXVNNI_INT8 && (defined(__GNUC__) || defined(__clang__))
+#define STRATA_AVXVNNI_INT8_FN __attribute__((target("avxvnniint8")))
+#else
+#define STRATA_AVXVNNI_INT8_FN
+#endif
 
 namespace strata::kernels::cpu {
 namespace {
@@ -56,15 +83,6 @@ inline int prefetch_distance() {
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 
-// sub-blocks 2 h and 2 h + 1 (16 bytes of qs) as their 32 signed doubled E2M1 values, in element order
-inline __m256i values32(const uint8_t* qs, const __m128i kv) {
-    const __m128i q = _mm_loadu_si128((const __m128i*) qs);
-    const __m128i m4 = _mm_set1_epi8(0x0F);
-    const __m128i lo = _mm_shuffle_epi8(kv, _mm_and_si128(q, m4));
-    const __m128i hi = _mm_shuffle_epi8(kv, _mm_and_si128(_mm_srli_epi16(q, 4), m4));
-    return _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi));
-}
-
 inline float hsum8(const __m256 x) {   // ggml's hsum_float_8
     __m128 res = _mm256_extractf128_ps(x, 1);
     res = _mm_add_ps(res, _mm256_castps256_ps128(x));
@@ -74,8 +92,6 @@ inline float hsum8(const __m256 x) {   // ggml's hsum_float_8
 }
 
 constexpr int kMaxBlocks = 64;   // rows of up to 4096 values (n_embd 2560)
-// tokens per pass: the pool's MAXT, so a window is one pass. Spilled accumulators cost less than another pass over
-// the weights: one expert's gate+up, 8 tokens, 0.415 ms in passes of 4 + 4, 0.352 in one of 8 (5 6 7 alike)
 constexpr int kMaxW = 8;
 
 struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once per call, reused by every row
@@ -90,59 +106,60 @@ struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once 
     }
 };
 
-template <int NT>
-inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
-    const __m128i kv = _mm_loadu_si128((const __m128i*) kvalues_fp4);
-    const __m256i ones = _mm256_set1_epi16(1);
-    __m256 acc[NT];
-    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
-    const block_nvfp4* x = (const block_nvfp4*) row;
-    const int prefetch_ahead = prefetch_distance();
-    for (int ib = 0; ib < a.nb; ++ib) {
-        if (prefetch_ahead > 0) _mm_prefetch((const char*) (x + ib) + prefetch_ahead, _MM_HINT_T0);
-        const __m256i v01 = values32(x[ib].qs, kv), v23 = values32(x[ib].qs + 16, kv);
-        const __m256i a01 = _mm256_sign_epi8(v01, v01), a23 = _mm256_sign_epi8(v23, v23);
-        // lanes 0-3 ue4m3(d[0]), 4-7 d[1] (and d[2], d[3]): times a broadcast d_q8, each lane is ggml's scalar
-        // ue4m3(d[s]) * d_q8, rounded the same
-        const __m256 u01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x[ib].d[0]]));
-        const __m256 u23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].d[3]]), _mm_set1_ps(kUe4m3.v[x[ib].d[2]]));
-        for (int t = 0; t < NT; ++t) {
-            const block_q8_0* yb = a.y[t] + 2 * ib;
-            const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb[0].qs);
-            const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb[1].qs);
-            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a01, _mm256_sign_epi8(q01, v01)), ones);
-            const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a23, _mm256_sign_epi8(q23, v23)), ones);
-            const float* dy = a.dy + (size_t) t * 2 * a.nb + 2 * ib;
-            const __m256 s01 = _mm256_mul_ps(u01, _mm256_broadcast_ss(dy));
-            const __m256 s23 = _mm256_mul_ps(u23, _mm256_broadcast_ss(dy + 1));
-            acc[t] = _mm256_fmadd_ps(s01, _mm256_cvtepi32_ps(p1), acc[t]);
-            acc[t] = _mm256_fmadd_ps(s23, _mm256_cvtepi32_ps(p2), acc[t]);
+struct ActsBias : Acts {   // AVX-VNNI (vpdpbusd) tier adds per-token -12 * sum4(q) bias without bloating other tiers' stack
+    alignas(32) int32_t bias[kMaxW * kMaxBlocks * 2 * 8];
+    ActsBias(const void* const* act, int nt_, int nb_) : Acts(act, nt_, nb_) {
+        const __m256i c12 = _mm256_set1_epi8(12);
+        const __m256i ones = _mm256_set1_epi16(1);
+        const __m256i zero = _mm256_setzero_si256();
+        for (int t = 0; t < nt; ++t) {
+            for (int ib = 0; ib < 2 * nb; ++ib) {
+                const size_t idx = (size_t) t * 2 * nb + ib;
+                const __m256i q = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                const __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(c12, q), ones);
+                _mm256_store_si256((__m256i*) (bias + idx * 8), _mm256_sub_epi32(zero, s));
+            }
         }
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(acc[t]);
-}
+};
 
-template <int NT>
-void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, float* const* ff, int r0, int r1,
-             float sg, float su) {
-    float g[NT], u[NT];
-    for (int r = r0; r < r1; ++r) {
-        row_dot<NT>(blob + (size_t) r * gu_row, a, g);
-        row_dot<NT>(blob + up_off + (size_t) r * gu_row, a, u);
-        for (int t = 0; t < NT; ++t) {   // native_gu_rows' ggml path, operation for operation
-            const float gs = g[t] * sg, us = u[t] * su;
-            ff[t][r] = (gs / (1.f + std::exp(-gs))) * us;
-        }
-    }
-}
+namespace plain {
+#define NVFP4_TIER 0
+#define STRATA_NVFP4_FN
+#include "nvfp4_avx2_rows.inl"
+#undef NVFP4_TIER
+#undef STRATA_NVFP4_FN
+}  // namespace plain
 
-template <int NT>
-void dot_rows(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* out, int r0, int r1, float scale) {
-    float res[NT];
-    for (int r = r0; r < r1; ++r) {
-        row_dot<NT>(w + (size_t) r * row_bytes, a, res);
-        for (int t = 0; t < NT; ++t) out[t][r] = res[t] * scale;
-    }
+#if STRATA_AVXVNNI
+namespace dpbusd {
+#define NVFP4_TIER 1
+#define STRATA_NVFP4_FN STRATA_AVXVNNI_FN
+#include "nvfp4_avx2_rows.inl"
+#undef NVFP4_TIER
+#undef STRATA_NVFP4_FN
+}  // namespace dpbusd
+#endif
+
+#if STRATA_AVXVNNI_INT8
+namespace vnni_int8 {
+#define NVFP4_TIER 2
+#define STRATA_NVFP4_FN STRATA_AVXVNNI_INT8_FN
+#include "nvfp4_avx2_rows.inl"
+#undef NVFP4_TIER
+#undef STRATA_NVFP4_FN
+}  // namespace vnni_int8
+#endif
+
+// 0 = AVX2, 1 = AVX-VNNI (vpdpbusd), 2 = AVX-VNNI-INT8 (vpdpbssd)
+inline int nvfp4_tier() {
+#if STRATA_AVXVNNI_INT8
+    if (cpu_avxvnni_int8_ok()) return 2;
+#endif
+#if STRATA_AVXVNNI
+    if (cpu_avxvnni_ok()) return 1;
+#endif
+    return 0;
 }
 
 // windows wider than kMaxW (not from the pool) run in balanced slices of at most kMaxW
@@ -162,37 +179,33 @@ bool nvfp4_256_fits(int n) { return n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlo
 
 void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                        float* const* ff, int r0, int r1, float s_gate, float s_up) {
+    const int tier = nvfp4_tier();
     slices(nt, [&](int t0, int w) {
-        const Acts a(act + t0, w, n / QK_NVFP4);
         float* const* f = ff + t0;
-        switch (w) {
-            case 1: gu_rows<1>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 2: gu_rows<2>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 3: gu_rows<3>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 4: gu_rows<4>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 5: gu_rows<5>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 6: gu_rows<6>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 7: gu_rows<7>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            default: gu_rows<8>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-        }
+#if STRATA_AVXVNNI_INT8
+        if (tier == 2) { const Acts a(act + t0, w, n / QK_NVFP4); vnni_int8::dispatch_gu(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); return; }
+#endif
+#if STRATA_AVXVNNI
+        if (tier == 1) { const ActsBias a(act + t0, w, n / QK_NVFP4); dpbusd::dispatch_gu(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); return; }
+#endif
+        const Acts a(act + t0, w, n / QK_NVFP4);
+        plain::dispatch_gu(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up);
     });
 }
 
 void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1, float scale) {
+    const int tier = nvfp4_tier();
     slices(nt, [&](int t0, int k) {
-        const Acts a(act + t0, k, n / QK_NVFP4);
         float* const* o = out + t0;
-        switch (k) {
-            case 1: dot_rows<1>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 2: dot_rows<2>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 3: dot_rows<3>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 4: dot_rows<4>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 5: dot_rows<5>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 6: dot_rows<6>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 7: dot_rows<7>(w, row_bytes, a, o, r0, r1, scale); break;
-            default: dot_rows<8>(w, row_bytes, a, o, r0, r1, scale); break;
-        }
+#if STRATA_AVXVNNI_INT8
+        if (tier == 2) { const Acts a(act + t0, k, n / QK_NVFP4); vnni_int8::dispatch_dot(w, row_bytes, a, o, r0, r1, scale); return; }
+#endif
+#if STRATA_AVXVNNI
+        if (tier == 1) { const ActsBias a(act + t0, k, n / QK_NVFP4); dpbusd::dispatch_dot(w, row_bytes, a, o, r0, r1, scale); return; }
+#endif
+        const Acts a(act + t0, k, n / QK_NVFP4);
+        plain::dispatch_dot(w, row_bytes, a, o, r0, r1, scale);
     });
 }
 
