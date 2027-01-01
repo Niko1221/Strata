@@ -50790,6 +50790,47 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_IQ_ESIMD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 6616,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 6616,
+     "backend": "sycl",
+     "fn": "env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:716"
+   ],
+   "first_commit": "bf84113b51",
+   "first_date": "2026-12-31",
+   "since": null,
+   "last_commit": "bf84113b51",
+   "last_date": "2026-12-31",
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "On by default for the Xe2 GPU in Lunar Lake (Arc 140V / 130V), off on other GPUs: ESIMD / DPAS kernels for grouped experts in IQ2_XXS, IQ2_XS, IQ3_XXS and IQ2_S, same bits as the current kernels; =0 goes back to them, =1 turns them on elsewhere (engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp, #12777).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IQ_GATHER",
    "backends": [
     "cpu"
