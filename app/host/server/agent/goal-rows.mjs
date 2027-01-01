@@ -63,7 +63,7 @@ export function openRows(root, { point = () => {}, log = () => {} } = {}) {
     let old, n = 0;
     try {
       rmSync(fresh, { force: true }); db = new DatabaseSync(fresh); db.exec(`${SAFE} PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE; ${TABLES} ${PICTURES} PRAGMA user_version=${VERSION};`);
-      try { old = new DatabaseSync(file, { readOnly: true }); old.exec('PRAGMA writable_schema=ON'); } catch { /* no database at all */ }      // the pragma: SQLite reads a file whose end is missing only with it
+      try { old = new DatabaseSync(file, { readOnly: true }); old.enableDefensive?.(false); old.exec('PRAGMA writable_schema=ON'); } catch { /* no database at all */ }      // the pragma: SQLite reads a file whose end is missing only with it, and ignores it in the defensive mode (on by default since Node 24.14)
       for (const t of ['run', 'goal', 'diff', 'ask', 'picture']) { let add; for (const x of left(old, t)) { const k = Object.keys(x); add ??= db.prepare(`INSERT INTO ${t}(${k}) VALUES(${k.map(() => '?')})`); try { n += Number(add.run(...Object.values(x)).changes); } catch (e) { if ((e.errcode & 255) !== 19) throw e; /* else it is there already, or its run or its goal is lost */ } } }
       db.exec(`${MEND} COMMIT;`); mend(); log(`goals · ${n} rows of the damaged file go on`); return n ? all('SELECT count(*) n FROM run WHERE open=1')[0].n : undefined;
     } catch (e) { shut(); rmSync(fresh, { force: true }); throw e; } finally { shut(); old?.close(); }

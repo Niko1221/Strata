@@ -35,7 +35,7 @@ test('an index that is damaged inside the file is built again by the search that
     assert.equal(find(), 'f7.js', 'damage from byte ' + from); assert.equal(find(), 'f7.js');
   }
   // Only the word index is damaged: the search must not go on without it for ever.
-  let db = new DatabaseSync(r.db()); db.exec('UPDATE chunks_fts_data SET block = zeroblob(9) WHERE id > 10'); db.close();
+  let db = new DatabaseSync(r.db()); db.enableDefensive?.(false);   /* on by default since Node 24.14: it refuses this write */ db.exec('UPDATE chunks_fts_data SET block = zeroblob(9) WHERE id > 10'); db.close();
   assert.equal(find(), 'f7.js');
   db = new DatabaseSync(r.db()); db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')"); db.close();
   // One page copied over another: SQLite reads it without an error, but the rows are those of another table.
