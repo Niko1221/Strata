@@ -14,8 +14,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import serve.server as server  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import (ByteTokenizer, ClientGone, KeyLimits, MockEngine, QueueWaitExpired,  # noqa: E402
                           Service, api_key_limits_of, key_matches, matched_key, serve)
@@ -268,6 +270,68 @@ class OverHttp(unittest.TestCase):
         finally:
             self.svc.queue_timeout_s = None
         self.assertEqual(self.status()["api_keys"]["keys"][0]["inflight"], 0)
+
+    def test_a_stream_waiting_at_its_limit_gets_keep_alives_then_its_answer(self):
+        # #1619 for this wait too: silence here made a client with a stream idle timeout abort a healthy request
+        self.svc.engine.delay = 0.0
+        said = [{"role": "user", "content": "hi"}]
+        for path, body in (("/v1/chat/completions", {"messages": said}), ("/v1/messages", {"messages": said}),
+                           ("/v1/responses", {"input": "hi"}), ("/v1/completions", {"prompt": "hi"})):
+            with self.subTest(path=path), mock.patch.object(server, "QUEUE_BEAT_S", 0.1):
+                self.svc.key_limits.acquire("hermes-key")      # another request of this key is inside
+                held = True
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                try:
+                    c.request("POST", path, json.dumps({"model": "m", "stream": True, "max_tokens": 64, **body}),
+                              {"Content-Type": "application/json", "Authorization": "Bearer hermes-key"})
+                    r = c.getresponse()
+                    self.assertEqual(r.status, 200)
+                    seen = b""
+                    while seen.count(b": keep-alive") < 2:
+                        line = r.readline()                    # (a silent stream ends this with the 5 s timeout)
+                        self.assertTrue(line, seen)
+                        seen += line
+                    self.assertEqual(self.svc.key_limits.held["hermes"], 1, "the waiting request was let in")
+                    self.svc.key_limits.release("hermes-key")
+                    held = False
+                    self.assertIn(b"ok", r.read())             # the answer ran once the key was free
+                finally:
+                    c.close()
+                    if held:
+                        self.svc.key_limits.release("hermes-key")
+
+    def test_keep_alives_do_not_extend_the_queue_timeout(self):
+        cancel = threading.Event()
+        cancel._strata_key = "hermes-key"
+        self.svc.key_limits.acquire("hermes-key")
+        self.svc.queue_timeout_s = 0.5
+        guard = threading.Timer(5, cancel.set)                 # (a wait that never expires ends as ClientGone)
+        guard.start()
+        try:
+            with mock.patch.object(server, "QUEUE_BEAT_S", 0.1), self.assertRaises(QueueWaitExpired):
+                for item in self.svc.run(self.svc.tok.encode("hi"), False, None, 8, {}, cancel):
+                    self.assertEqual(item, ("ping", None))
+        finally:
+            guard.cancel()
+            self.svc.queue_timeout_s = None
+            self.svc.key_limits.release("hermes-key")
+        self.assertEqual(self.svc.key_limits.held["hermes"], 0)
+
+    def test_a_request_closed_while_it_waits_at_its_limit_is_not_counted(self):
+        cancel = threading.Event()
+        cancel._strata_key = "hermes-key"
+        self.svc.key_limits.acquire("hermes-key")
+        with mock.patch.object(server, "QUEUE_BEAT_S", 0.1):
+            run = self.svc.run(self.svc.tok.encode("hi"), False, None, 8, {}, cancel)
+            got = []
+            t = threading.Thread(target=lambda: got.append(next(run)), daemon=True)
+            t.start()
+            t.join(5)
+            self.assertEqual(got, [("ping", None)])
+            run.close()                                        # the write of the keep-alive failed: the client is gone
+        self.assertEqual(self.svc.key_limits.held["hermes"], 1)      # still only the request that is inside
+        self.svc.key_limits.release("hermes-key")
+        self.assertEqual(self.svc.key_limits.held["hermes"], 0)
 
 
 if __name__ == "__main__":
