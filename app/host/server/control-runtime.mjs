@@ -446,7 +446,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       throw failure(result, 'The engine could not be deleted.');
     },
-    /** A passive Windows poll reuses the usable report. Each CLI process has a separate adapter cache. */
+    /** A passive status poll reuses a usable report (generic or shape engine). Each CLI process has a separate adapter cache. */
     async engine({ backend = null, passive = false } = {}) {
       const read = async () => {
         const result = await call(['components', 'engine', '--output', 'json', ...(backend ? ['--backend', backend] : [])], { timeoutMs: 30_000 });
@@ -463,7 +463,8 @@ export function createControl({ control = findControl(), env = process.env, run 
       passiveEngineSnapshot = null;
       if (passiveEnginePromise) return passiveEnginePromise;
       const pending = read().then(value => {
-        if (passiveEnginePromise === pending && value.usable) passiveEngineSnapshot = { value, at: now() };
+        const usable = Boolean(value?.usable) || (Array.isArray(value?.shapes) && value.shapes.some(s => s?.usable === true));
+        if (passiveEnginePromise === pending && usable) passiveEngineSnapshot = { value, at: now() };
         return value;
       }).finally(() => {
         if (passiveEnginePromise === pending) passiveEnginePromise = null;
