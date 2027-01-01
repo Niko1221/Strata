@@ -71,6 +71,8 @@ struct MongrelKvPolicy {
 
     // Wave 2 caching knobs (immutable_page_cache defaults false for TOCTOU safety on mutable dirs).
     bool immutable_page_cache = false;
+    bool strict_disk_reverify = false;
+    size_t path_meta_cache_max_entries = 1024u;
     size_t hydrated_cache_max_bytes = 2ull * 1024ull * 1024ull * 1024ull;
     size_t hydrated_cache_max_entries = 16u;
     size_t gpu_cache_max_bytes = 2ull * 1024ull * 1024ull * 1024ull;
@@ -369,11 +371,57 @@ struct MongrelKvVerifiedMeta {
     uint64_t isolation_tag = 0;
 };
 
+struct MongrelKvFileIdentity {
+    bool valid = false;
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    uint64_t size = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+    int64_t ctime_sec = 0;
+    int64_t ctime_nsec = 0;
+
+    bool operator==(const MongrelKvFileIdentity& o) const noexcept {
+        return valid && o.valid && dev == o.dev && ino == o.ino && size == o.size &&
+               mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec &&
+               ctime_sec == o.ctime_sec && ctime_nsec == o.ctime_nsec;
+    }
+    bool operator!=(const MongrelKvFileIdentity& o) const noexcept {
+        return !(*this == o);
+    }
+};
+
+struct MongrelKvBundleIdentity {
+    std::string matched_dir;
+    MongrelKvFileIdentity page;
+    bool has_manifest = false;
+    MongrelKvFileIdentity manifest;
+    bool has_raw_sidecar = false;
+    MongrelKvFileIdentity raw_sidecar;
+
+    bool operator==(const MongrelKvBundleIdentity& o) const noexcept {
+        if (matched_dir != o.matched_dir || page != o.page ||
+            has_manifest != o.has_manifest || has_raw_sidecar != o.has_raw_sidecar) {
+            return false;
+        }
+        if (has_manifest && manifest != o.manifest) return false;
+        if (has_raw_sidecar && raw_sidecar != o.raw_sidecar) return false;
+        return true;
+    }
+    bool operator!=(const MongrelKvBundleIdentity& o) const noexcept {
+        return !(*this == o);
+    }
+};
+
 struct MongrelKvCacheStats {
     uint64_t disk_digest_hits = 0;
     uint64_t disk_digest_misses = 0;
     uint64_t immutable_path_hits = 0;
     uint64_t immutable_path_misses = 0;
+    uint64_t stat_fast_path_hits = 0;
+    uint64_t stat_fast_path_misses = 0;
+    uint64_t stat_stale_evictions = 0;
+    uint64_t disk_reads = 0;
     uint64_t hydrated_hits = 0;
     uint64_t hydrated_misses = 0;
     uint64_t evictions = 0;
@@ -381,21 +429,23 @@ struct MongrelKvCacheStats {
     size_t hydrated_bytes = 0;
     size_t disk_digest_entries = 0;
     size_t immutable_path_entries = 0;
+    size_t path_meta_entries = 0;
     uint64_t immutable_generation = 0;
 };
 
-// Thread-safe bounded LRU cache for verified disk metadata (TOCTOU-safe digest-keyed by default,
-// plus opt-in immutable path caching when `policy.immutable_page_cache == true`) and hydrated
-// immutable `SavedConversation` snapshots.
+// Thread-safe bounded LRU cache for verified disk metadata (TOCTOU-safe stat-verified
+// hydrated-first fast path + digest cache by default, plus opt-in immutable path caching
+// when `policy.immutable_page_cache == true`) and hydrated immutable `SavedConversation` snapshots.
 class MongrelKvHydratedCache {
 public:
     explicit MongrelKvHydratedCache(size_t max_hydrated_bytes = 2ull * 1024ull * 1024ull * 1024ull,
                                     size_t max_hydrated_entries = 16u,
-                                    size_t max_meta_entries = 512u);
+                                    size_t max_meta_entries = 512u,
+                                    size_t max_path_meta_entries = 1024u);
 
     // Load, verify, and hydrate an MHSP page (or fail closed for MKKV/CHSP/security violations)
-    // using bounded TOCTOU-safe digest caching, opt-in immutable path caching, and hydrated
-    // `SavedConversation` reuse. Returns an immutable shared_ptr (zero cross-request aliasing).
+    // using bounded TOCTOU-safe stat-verified hydrated-first fast path, digest caching, opt-in
+    // immutable path caching, and hydrated `SavedConversation` reuse.
     MongrelKvStatus hydrate_mhsp_cached(const MongrelKvPolicy& policy,
                                         const MongrelKvLoadRequest& req,
                                         const strata::bridge::HybridGeometry& geom,
@@ -405,8 +455,17 @@ public:
                                         Qwen4MhspHydrationMeta& out_meta,
                                         std::string& err);
 
-    // Atomically bump generation and purge opt-in immutable path entries.
+    // Atomically bump generation and purge opt-in immutable path entries (and path-meta entries).
     uint64_t invalidate_immutable_path_cache();
+
+    // Atomically bump path-meta generation and purge all stat-verified path-metadata entries.
+    uint64_t invalidate_path_meta_cache();
+
+    // Evict path-meta, immutable-path, and hydrated entries for a single tenant.
+    void invalidate_tenant(const std::string& tenant_id);
+
+    // Evict path-meta and immutable-path entries for a specific tenant and page path.
+    void invalidate_path(const std::string& tenant_id, const std::string& page_path);
 
     // Atomically bump generation and purge all metadata and hydrated entries.
     uint64_t invalidate();
@@ -418,19 +477,33 @@ public:
 private:
     struct HydratedEntry {
         std::string key;
+        std::string tenant_id;
         std::shared_ptr<const SavedConversation> conv;
         Qwen4MhspHydrationMeta meta;
         size_t bytes = 0;
     };
     struct MetaEntry {
         std::string key;
+        std::string tenant_id;
+        std::string page_path;
+        MongrelKvVerifiedMeta meta;
+    };
+    struct PathMetaEntry {
+        std::string key;
+        std::string tenant_id;
+        std::string page_path;
+        MongrelKvBundleIdentity bundle_id;
         MongrelKvVerifiedMeta meta;
     };
 
     bool lookup_hydrated_locked(const std::string& key,
                                 std::shared_ptr<const SavedConversation>& out_conv,
                                 Qwen4MhspHydrationMeta& out_meta);
+    bool lookup_hydrated_hit_only_locked(const std::string& key,
+                                         std::shared_ptr<const SavedConversation>& out_conv,
+                                         Qwen4MhspHydrationMeta& out_meta);
     void insert_hydrated_locked(const std::string& key,
+                                const std::string& tenant_id,
                                 std::shared_ptr<const SavedConversation> conv,
                                 const Qwen4MhspHydrationMeta& meta);
     bool lookup_meta_locked(std::list<MetaEntry>& lru,
@@ -440,11 +513,19 @@ private:
     void insert_meta_locked(std::list<MetaEntry>& lru,
                             std::unordered_map<std::string, std::list<MetaEntry>::iterator>& idx,
                             const std::string& key,
+                            const std::string& tenant_id,
+                            const std::string& page_path,
                             const MongrelKvVerifiedMeta& meta);
+    void insert_path_meta_locked(const std::string& key,
+                                 const std::string& tenant_id,
+                                 const std::string& page_path,
+                                 const MongrelKvBundleIdentity& bundle_id,
+                                 const MongrelKvVerifiedMeta& meta);
 
     size_t max_hydrated_bytes_ = 0;
     size_t max_hydrated_entries_ = 0;
     size_t max_meta_entries_ = 512u;
+    size_t max_path_meta_entries_ = 1024u;
 
     mutable std::mutex mu_;
     std::list<HydratedEntry> hydrated_lru_;
@@ -457,11 +538,19 @@ private:
     std::list<MetaEntry> immutable_path_lru_;
     std::unordered_map<std::string, std::list<MetaEntry>::iterator> immutable_path_idx_;
 
+    std::list<PathMetaEntry> path_meta_lru_;
+    std::unordered_map<std::string, std::list<PathMetaEntry>::iterator> path_meta_idx_;
+
     uint64_t immutable_generation_ = 0;
+    uint64_t path_meta_generation_ = 0;
     uint64_t disk_digest_hits_ = 0;
     uint64_t disk_digest_misses_ = 0;
     uint64_t immutable_path_hits_ = 0;
     uint64_t immutable_path_misses_ = 0;
+    uint64_t stat_fast_path_hits_ = 0;
+    uint64_t stat_fast_path_misses_ = 0;
+    uint64_t stat_stale_evictions_ = 0;
+    uint64_t disk_reads_ = 0;
     uint64_t hydrated_hits_ = 0;
     uint64_t hydrated_misses_ = 0;
     uint64_t evictions_ = 0;

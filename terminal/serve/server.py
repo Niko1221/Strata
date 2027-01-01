@@ -14762,6 +14762,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="require hybrid envelope adapter_fingerprint to match HEX64")
     ap.add_argument("--mongrel-kv-immutable-page-cache", action="store_true",
                     help="opt-in immutable snapshot mode skipping disk re-read on warm page paths (disabled by default)")
+    ap.add_argument("--mongrel-kv-strict-disk-reverify", action="store_true",
+                    help="force full disk re-read and SHA-256/CRC32 re-verification on every MongrelKV request")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -14987,6 +14989,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         expected_tokenizer_fingerprint=a.mongrel_kv_tokenizer_fingerprint or cfg.get("mongrel_kv_tokenizer_fingerprint"),
         expected_adapter_fingerprint=a.mongrel_kv_adapter_fingerprint or cfg.get("mongrel_kv_adapter_fingerprint"),
         immutable_page_cache=bool(a.mongrel_kv_immutable_page_cache or cfg.get("mongrel_kv_immutable_page_cache") is True),
+        strict_disk_reverify=bool(a.mongrel_kv_strict_disk_reverify or cfg.get("mongrel_kv_strict_disk_reverify") is True),
     )
     if mk_policy.enabled:
         model_dir_cand = None

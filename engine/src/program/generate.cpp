@@ -5565,6 +5565,7 @@ int main(int argc, char** argv) {
         else if (a == "--mongrel-kv-tokenizer-fingerprint") o.mongrelkv.expected_tokenizer_fingerprint = next("--mongrel-kv-tokenizer-fingerprint");
         else if (a == "--mongrel-kv-adapter-fingerprint") o.mongrelkv.expected_adapter_fingerprint = next("--mongrel-kv-adapter-fingerprint");
         else if (a == "--mongrel-kv-immutable-page-cache") o.mongrelkv.immutable_page_cache = true;
+        else if (a == "--mongrel-kv-strict-disk-reverify") o.mongrelkv.strict_disk_reverify = true;
         else if (a == "--mongrel-kv-cache-max-bytes") {
             const long long v = std::atoll(next("--mongrel-kv-cache-max-bytes"));
             if (v < 0) { std::fprintf(stderr, "strata generate: --mongrel-kv-cache-max-bytes needs N >= 0\n"); return 2; }

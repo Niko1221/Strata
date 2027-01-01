@@ -1338,10 +1338,11 @@ class TestStrataMongrelKVServer(unittest.TestCase):
             self.assertEqual(rc_safe.stats()["digest_misses"], 1)
             self.assertEqual(rc_safe.stats()["digest_hits"], 0)
 
-            # Warm hit reuses verified digest summary without re-parsing wire/manifest/HMAC.
-            with mock.patch.object(mk_srv, "_validate_page_summary", side_effect=AssertionError("digest cache must skip re-parse")), \
-                 mock.patch.object(mk_srv, "_parse_strict_json_object", side_effect=AssertionError("digest cache must skip JSON parse")), \
-                 mock.patch.object(mk, "verify_manifest_hmac", side_effect=AssertionError("digest cache must skip HMAC")):
+            # Warm hit takes stat-verified fast path with ZERO blob read, ZERO re-parse, ZERO HMAC.
+            with mock.patch.object(mk_srv, "_read_confined_single_dir_with_id", side_effect=AssertionError("stat-verified hit must skip disk read")), \
+                 mock.patch.object(mk_srv, "_validate_page_summary", side_effect=AssertionError("stat-verified hit must skip re-parse")), \
+                 mock.patch.object(mk_srv, "_parse_strict_json_object", side_effect=AssertionError("stat-verified hit must skip JSON parse")), \
+                 mock.patch.object(mk, "verify_manifest_hmac", side_effect=AssertionError("stat-verified hit must skip HMAC")):
                 second_meta = mk_srv.validate_and_prepare_request(
                     {
                         "messages": base_msgs,
@@ -1354,7 +1355,7 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                     model_arch="muse", family="muse", is_mock=True, endpoint="chat",
                 )
                 self.assertEqual(second_meta, first_meta)
-                self.assertEqual(rc_safe.stats()["digest_hits"], 1)
+                self.assertEqual(rc_safe.stats()["stat_fast_path_hits"], 1)
 
                 # Per-request CRC32 / SHA-256 / system_prompt mismatch MUST still fail closed on digest cache hit!
                 with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
@@ -1382,11 +1383,17 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                     )
                 self.assertEqual(cm.exception.code, "security_violation")
 
-            # In-place same-size + backdated-mtime overwrite MUST immediately miss digest cache & fail closed!
+            # In-place same-size + backdated-mtime overwrite MUST immediately miss stat cache & fail closed!
+            import time
             st_before = page_dst.stat()
+            time.sleep(0.02)
             tampered = bytearray(orig_page)
             tampered[-1] ^= 0x01
-            page_dst.write_bytes(bytes(tampered))
+            wfd = os.open(str(page_dst), os.O_WRONLY)
+            try:
+                os.write(wfd, bytes(tampered))
+            finally:
+                os.close(wfd)
             os.utime(page_dst, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
             with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
                 mk_srv.validate_and_prepare_request(
@@ -1395,13 +1402,19 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                     model_arch="muse", family="muse", is_mock=True, endpoint="chat",
                 )
             self.assertEqual(cm.exception.code, "security_violation")
+            self.assertGreaterEqual(rc_safe.stats()["stat_stale_evictions"], 1)
             page_dst.write_bytes(orig_page)
 
-            # Same-size + backdated-mtime overwrite of .raw MUST also miss digest cache & fail closed!
+            # Same-size + backdated-mtime overwrite of .raw MUST also miss stat cache & fail closed!
             st_raw = raw_dst.stat()
+            time.sleep(0.02)
             tampered_raw = bytearray(orig_raw)
             tampered_raw[0] ^= 0x01
-            raw_dst.write_bytes(bytes(tampered_raw))
+            wfd_r = os.open(str(raw_dst), os.O_WRONLY)
+            try:
+                os.write(wfd_r, bytes(tampered_raw))
+            finally:
+                os.close(wfd_r)
             os.utime(raw_dst, ns=(st_raw.st_atime_ns, st_raw.st_mtime_ns))
             with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
                 mk_srv.validate_and_prepare_request(
@@ -1589,6 +1602,173 @@ class TestStrataMongrelKVServer(unittest.TestCase):
         self.assertEqual(disabled.hits, 0)
         self.assertEqual(disabled.misses, 1)
         self.assertEqual(disabled.evictions, 0)
+
+    def test_stat_verified_fast_path_strict_reverify_symlink_and_invalidation(self) -> None:
+        import hashlib
+        import time
+        from unittest import mock
+
+        conf = self._require_conf()
+        with tempfile.TemporaryDirectory(prefix="strata_mk_statfp_") as td:
+            allow_dir = Path(td)
+            hmac_key = b"mongrelkv-conformance-bundle-key"
+            bound_sys_prompt = "You are a concise, faithful assistant answering from memory."
+            base_msgs = [{"role": "system", "content": bound_sys_prompt}, {"role": "user", "content": "hi"}]
+            page_dst = allow_dir / "bound_page.mkkv"
+            raw_dst = allow_dir / "bound_page.raw"
+            mf_dst = allow_dir / "bound_page.manifest.json"
+            shutil.copy2(conf / "security/bound_page.mkkv", page_dst)
+            shutil.copy2(conf / "security/bound_page.raw", raw_dst)
+            shutil.copy2(conf / "security/bound_page.manifest.json", mf_dst)
+
+            orig_page = page_dst.read_bytes()
+            orig_crc = mk_srv.zlib.crc32(orig_page) & 0xFFFFFFFF
+            orig_sha = hashlib.sha256(orig_page).hexdigest()
+
+            pol = mk_srv.MongrelKVPolicy(
+                allowed_dirs=(str(allow_dir),),
+                hmac_key=hmac_key,
+                require_hmac=True,
+                immutable_page_cache=False,
+            )
+            self.assertFalse(pol.strict_disk_reverify)
+            self.assertNotIn("--mongrel-kv-strict-disk-reverify", pol.to_engine_args())
+            pol_strict = mk_srv.MongrelKVPolicy(
+                allowed_dirs=(str(allow_dir),),
+                hmac_key=hmac_key,
+                require_hmac=True,
+                immutable_page_cache=False,
+                strict_disk_reverify=True,
+            )
+            self.assertIn("--mongrel-kv-strict-disk-reverify", pol_strict.to_engine_args())
+
+            rc = mk_srv.MongrelKVRouteCache.from_policy(pol)
+            m1 = mk_srv.validate_and_prepare_request(
+                {
+                    "messages": base_msgs,
+                    "mongrel_kv_page_path": "bound_page.mkkv",
+                    "mongrel_kv_tenant": "alice",
+                    "mongrel_kv_crc32": f"{orig_crc:08x}",
+                    "mongrel_kv_sha256": orig_sha,
+                },
+                policy=pol, store=None, route_cache=rc,
+                model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+            )
+            self.assertEqual(rc.stats()["path_meta_entries"], 1)
+
+            # 1. Warm hit skips disk read completely under default immutable_page_cache=False!
+            read_calls = 0
+            orig_read = mk_srv._read_confined_single_dir_with_id
+
+            def _counting_read(*a, **kw):
+                nonlocal read_calls
+                read_calls += 1
+                return orig_read(*a, **kw)
+
+            with mock.patch.object(mk_srv, "_read_confined_single_dir_with_id", side_effect=_counting_read):
+                m2 = mk_srv.validate_and_prepare_request(
+                    {
+                        "messages": base_msgs,
+                        "mongrel_kv_page_path": "bound_page.mkkv",
+                        "mongrel_kv_tenant": "alice",
+                        "mongrel_kv_crc32": f"{orig_crc:08x}",
+                        "mongrel_kv_sha256": orig_sha,
+                    },
+                    policy=pol, store=None, route_cache=rc,
+                    model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                )
+                self.assertEqual(m2, m1)
+                self.assertEqual(read_calls, 0)
+                self.assertEqual(rc.stats()["stat_fast_path_hits"], 1)
+
+                # 2. strict_disk_reverify=True (and env var) forces full re-read!
+                m3 = mk_srv.validate_and_prepare_request(
+                    {
+                        "messages": base_msgs,
+                        "mongrel_kv_page_path": "bound_page.mkkv",
+                        "mongrel_kv_tenant": "alice",
+                        "mongrel_kv_crc32": f"{orig_crc:08x}",
+                        "mongrel_kv_sha256": orig_sha,
+                    },
+                    policy=pol_strict, store=None, route_cache=rc,
+                    model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                )
+                self.assertEqual(m3, m1)
+                self.assertGreaterEqual(read_calls, 1)
+
+                read_calls = 0
+                with mock.patch.dict(os.environ, {"STRATA_MONGREL_KV_STRICT_DISK_REVERIFY": "1"}):
+                    mk_srv.validate_and_prepare_request(
+                        {
+                            "messages": base_msgs,
+                            "mongrel_kv_page_path": "bound_page.mkkv",
+                            "mongrel_kv_tenant": "alice",
+                        },
+                        policy=pol, store=None, route_cache=rc,
+                        model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                    )
+                    self.assertGreaterEqual(read_calls, 1)
+
+            # 3. Symlink rejection in stat-verified fast path!
+            sym_p = allow_dir / "sym_page.mkkv"
+            os.symlink(page_dst, sym_p)
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"messages": base_msgs, "mongrel_kv_page_path": "sym_page.mkkv", "mongrel_kv_tenant": "alice"},
+                    policy=pol, store=None, route_cache=rc,
+                    model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+
+            # 4. Tenant invalidation clears bob without touching alice!
+            mk_srv.validate_and_prepare_request(
+                {"messages": base_msgs, "mongrel_kv_page_path": "bound_page.mkkv", "mongrel_kv_tenant": "bob"},
+                policy=pol, store=None, route_cache=rc,
+                model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+            )
+            self.assertEqual(rc.stats()["path_meta_entries"], 2)
+            rc.invalidate_tenant("bob")
+            self.assertEqual(rc.stats()["path_meta_entries"], 1)
+            read_calls = 0
+            with mock.patch.object(mk_srv, "_read_confined_single_dir_with_id", side_effect=_counting_read):
+                mk_srv.validate_and_prepare_request(
+                    {"messages": base_msgs, "mongrel_kv_page_path": "bound_page.mkkv", "mongrel_kv_tenant": "alice"},
+                    policy=pol, store=None, route_cache=rc,
+                    model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                )
+                self.assertEqual(read_calls, 0)
+
+            # 5. Same-size in-place overwrite + mtime restore changing ctime detects corruption fail-closed!
+            st_orig = os.stat(page_dst)
+            time.sleep(0.02)
+            corrupt = bytearray(orig_page)
+            corrupt[-1] ^= 0x01
+            wfd = os.open(str(page_dst), os.O_WRONLY)
+            try:
+                os.write(wfd, bytes(corrupt))
+            finally:
+                os.close(wfd)
+            os.utime(page_dst, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
+            st_after = os.stat(page_dst)
+            self.assertEqual(st_after.st_ino, st_orig.st_ino)
+            self.assertEqual(st_after.st_size, st_orig.st_size)
+            self.assertEqual(st_after.st_mtime_ns, st_orig.st_mtime_ns)
+            self.assertNotEqual(st_after.st_ctime_ns, st_orig.st_ctime_ns)
+
+            ev_before = rc.stats()["stat_stale_evictions"]
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {
+                        "messages": base_msgs,
+                        "mongrel_kv_page_path": "bound_page.mkkv",
+                        "mongrel_kv_tenant": "alice",
+                        "mongrel_kv_sha256": orig_sha,
+                    },
+                    policy=pol, store=None, route_cache=rc,
+                    model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+            self.assertEqual(rc.stats()["stat_stale_evictions"], ev_before + 1)
 
 
 if __name__ == "__main__":

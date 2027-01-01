@@ -12,6 +12,7 @@
 #include "glimmer_kv_pool.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,9 +22,11 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -2275,16 +2278,17 @@ void test_wave2_crc32_hex_warmup_and_hydrated_gpu_caches(const fs::path& conf) {
             T_CHECK(st.hydrated_entries == 1u && st.hydrated_bytes > 0u);
         }
 
-        // Second call: hits BOTH TOCTOU disk-digest cache AND hydrated SavedConversation cache (exact same shared_ptr!).
+        // Second call: stat-verified hydrated-first fast path hits with ZERO disk read (exact same shared_ptr!).
         T_CHECK_MSG(hcache.hydrate_mhsp_cached(pol, req, geom, opts, c2, v2, m2, err) == MongrelKvStatus::Ok, err);
         T_CHECK(c2.get() == c1.get());
         {
             const auto st = hcache.stats();
-            T_CHECK(st.disk_digest_hits == 1u && st.hydrated_hits == 1u);
+            T_CHECK(st.stat_fast_path_hits == 1u && st.hydrated_hits == 1u);
+            T_CHECK(st.disk_reads == 1u);
             T_CHECK(st.immutable_path_hits == 0u);
         }
 
-        // Per-request CRC32 / SHA-256 mismatch MUST still fail closed on warm cache!
+        // Per-request CRC32 / SHA-256 mismatch MUST still fail closed on warm stat-verified hit!
         {
             MongrelKvLoadRequest bad_crc = req;
             bad_crc.expected_crc32 = expected_crc ^ 1u;
@@ -2298,7 +2302,20 @@ void test_wave2_crc32_hex_warmup_and_hydrated_gpu_caches(const fs::path& conf) {
                     MongrelKvStatus::SecurityViolation);
         }
 
-        // Tenant isolation: different tenant gets distinct hydrated entry and distinct cache_salt!
+        // strict_disk_reverify=true forces full disk re-read + re-hash!
+        {
+            MongrelKvPolicy pol_strict = pol;
+            pol_strict.strict_disk_reverify = true;
+            const uint64_t reads_before = hcache.stats().disk_reads;
+            std::shared_ptr<const SavedConversation> c_strict;
+            T_CHECK_MSG(hcache.hydrate_mhsp_cached(pol_strict, req, geom, opts, c_strict, v2, m2, err) ==
+                            MongrelKvStatus::Ok,
+                        err);
+            T_CHECK(c_strict.get() == c1.get());
+            T_CHECK(hcache.stats().disk_reads == reads_before + 1u);
+        }
+
+        // Tenant isolation: different tenant misses hydrated cache, falls back to disk + digest cache, gets distinct cache_salt!
         {
             MongrelKvLoadRequest req_bob = req;
             req_bob.tenant_id = "bob";
@@ -2307,27 +2324,80 @@ void test_wave2_crc32_hex_warmup_and_hydrated_gpu_caches(const fs::path& conf) {
                         err);
             T_CHECK(c_bob != nullptr && c_bob.get() != c1.get());
             T_CHECK(c_bob->cache_salt != c1->cache_salt);
-            T_CHECK(hcache.stats().disk_digest_hits == 2u);
+            T_CHECK(hcache.stats().disk_digest_hits >= 1u);
             T_CHECK(hcache.stats().hydrated_misses == 2u);
         }
 
-        // TOCTOU in-place same-size + backdated-mtime overwrite of .mhsp MUST miss digest cache & fail closed!
+#if defined(__unix__) || defined(__APPLE__)
+        // Symlink rejection via O_NOFOLLOW / AT_SYMLINK_NOFOLLOW in stat-verified path!
         {
-            const auto mtime_before = fs::last_write_time(page_p);
+            const fs::path sym_p = dg.dir / "sym_cached.mhsp";
+            T_CHECK(::symlink(page_p.c_str(), sym_p.c_str()) == 0);
+            MongrelKvLoadRequest req_sym = req;
+            req_sym.page_path = "sym_cached.mhsp";
+            std::shared_ptr<const SavedConversation> ignored;
+            T_CHECK(hcache.hydrate_mhsp_cached(pol, req_sym, geom, opts, ignored, v2, m2, err) ==
+                    MongrelKvStatus::SecurityViolation);
+            fs::remove(sym_p);
+        }
+
+        // Same-size in-place O_WRONLY overwrite + utimensat() mtime restore -> ctime changes -> MUST detect corruption fail-closed!
+        {
+            struct stat st_orig{};
+            T_CHECK(::stat(page_p.c_str(), &st_orig) == 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
             std::vector<uint8_t> tampered = mhsp;
             tampered.back() ^= 0xFFu;
-            T_CHECK(write_raw_file(page_p, tampered.data(), tampered.size()));
-            fs::last_write_time(page_p, mtime_before);
-
+            const int wfd = ::open(page_p.c_str(), O_WRONLY);
+            T_CHECK(wfd >= 0);
+            size_t written = 0;
+            while (written < tampered.size()) {
+                const ssize_t nw = ::write(wfd, tampered.data() + written, tampered.size() - written);
+                T_CHECK(nw > 0);
+                written += static_cast<size_t>(nw);
+            }
+            ::close(wfd);
+            struct timespec orig_ts[2];
+#if defined(__APPLE__)
+            orig_ts[0] = st_orig.st_atimespec;
+            orig_ts[1] = st_orig.st_mtimespec;
+#else
+            orig_ts[0] = st_orig.st_atim;
+            orig_ts[1] = st_orig.st_mtim;
+#endif
+            T_CHECK(::utimensat(AT_FDCWD, page_p.c_str(), orig_ts, 0) == 0);
+            struct stat st_after{};
+            T_CHECK(::stat(page_p.c_str(), &st_after) == 0);
+            T_CHECK(st_after.st_ino == st_orig.st_ino && st_after.st_size == st_orig.st_size);
+#if defined(__APPLE__)
+            T_CHECK(st_after.st_mtimespec.tv_sec == st_orig.st_mtimespec.tv_sec &&
+                    st_after.st_mtimespec.tv_nsec == st_orig.st_mtimespec.tv_nsec);
+            T_CHECK(st_after.st_ctimespec.tv_sec != st_orig.st_ctimespec.tv_sec ||
+                    st_after.st_ctimespec.tv_nsec != st_orig.st_ctimespec.tv_nsec);
+#else
+            T_CHECK(st_after.st_mtim.tv_sec == st_orig.st_mtim.tv_sec &&
+                    st_after.st_mtim.tv_nsec == st_orig.st_mtim.tv_nsec);
+            T_CHECK(st_after.st_ctim.tv_sec != st_orig.st_ctim.tv_sec ||
+                    st_after.st_ctim.tv_nsec != st_orig.st_ctim.tv_nsec);
+#endif
+            const uint64_t ev_before = hcache.stats().stat_stale_evictions;
             MongrelKvLoadRequest req_no_pin;
             req_no_pin.page_path = "cached.mhsp";
             req_no_pin.tenant_id = "alice";
             std::shared_ptr<const SavedConversation> ignored;
             T_CHECK(hcache.hydrate_mhsp_cached(pol, req_no_pin, geom, opts, ignored, v2, m2, err) ==
                     MongrelKvStatus::SecurityViolation);
+            T_CHECK(hcache.stats().stat_stale_evictions == ev_before + 1u);
 
             T_CHECK(write_raw_file(page_p, mhsp.data(), mhsp.size()));
+            // Re-warm alice and test invalidate_tenant("bob") keeps alice warm with 0 disk reads!
+            T_CHECK_MSG(hcache.hydrate_mhsp_cached(pol, req, geom, opts, c2, v2, m2, err) == MongrelKvStatus::Ok, err);
+            hcache.invalidate_tenant("bob");
+            const uint64_t reads_pre = hcache.stats().disk_reads;
+            T_CHECK_MSG(hcache.hydrate_mhsp_cached(pol, req, geom, opts, c2, v2, m2, err) == MongrelKvStatus::Ok, err);
+            T_CHECK(hcache.stats().disk_reads == reads_pre);
         }
+#endif
 
         // Opt-in immutable_page_cache=true: hits without touching disk, enforces pins, and respects invalidation!
         {

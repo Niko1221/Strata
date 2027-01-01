@@ -298,15 +298,59 @@ def _parse_strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     return obj
 
 
-def _read_confined_single_dir(base_dir: str, req_path: str, max_bytes: int) -> bytes:
-    """Component-wise POSIX openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) + fstat(S_ISREG) confined read."""
+def _parse_bool_env(names: tuple[str, ...], default: bool = False) -> bool:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            continue
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+DEFAULT_PATH_META_CACHE_MAX_ENTRIES = 1024
+DEFAULT_PATH_META_CACHE_MAX_BYTES = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _FileStatIdentity:
+    """POSIX stat identity (dev, ino, size, mtime_ns, ctime_ns)."""
+
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+@dataclass(frozen=True)
+class _BundleStatIdentity:
+    """Stat identity across page blob and optional manifest / .raw sidecars."""
+
+    matched_dir: str
+    page: _FileStatIdentity
+    manifest: _FileStatIdentity | None = None
+    raw_sidecar: _FileStatIdentity | None = None
+
+
+def _stat_id_from_stat(st: os.stat_result) -> _FileStatIdentity:
+    return _FileStatIdentity(
+        dev=int(st.st_dev),
+        ino=int(st.st_ino),
+        size=int(st.st_size),
+        mtime_ns=int(st.st_mtime_ns),
+        ctime_ns=int(st.st_ctime_ns),
+    )
+
+
+def _open_confined_parent_dir(base_dir: str, req_path: str) -> tuple[int, str]:
     parts = _split_relative_components(req_path)
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    nonblock = getattr(os, "O_NONBLOCK", 0)
-    cloexec = getattr(os, "O_CLOEXEC", 0)
 
-    # Reject if base_dir itself is a symlink (strict fail-closed).
     try:
         bst = os.lstat(base_dir)
     except OSError as exc:
@@ -315,7 +359,6 @@ def _read_confined_single_dir(base_dir: str, req_path: str, max_bytes: int) -> b
         raise MongrelKVRequestError("allowed directory must be a real non-symlink directory", code="security_violation")
 
     dir_fd = -1
-    leaf_fd = -1
     try:
         dir_fd = os.open(base_dir, dir_flags | nofollow)
         for comp in parts[:-1]:
@@ -329,8 +372,47 @@ def _read_confined_single_dir(base_dir: str, req_path: str, max_bytes: int) -> b
                 ) from None
             os.close(dir_fd)
             dir_fd = next_fd
+        out_fd = dir_fd
+        dir_fd = -1
+        return out_fd, parts[-1]
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
 
-        leaf_name = parts[-1]
+
+def _stat_confined_single_dir(base_dir: str, req_path: str, max_bytes: int) -> _FileStatIdentity:
+    """Component-wise POSIX O_NOFOLLOW directory walk + follow_symlinks=False stat (S_ISREG, bounded size)."""
+    dir_fd, leaf_name = _open_confined_parent_dir(base_dir, req_path)
+    try:
+        try:
+            st = os.stat(leaf_name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise MongrelKVRequestError(
+                f"confined file stat rejected ({exc.strerror or exc})", code="security_violation"
+            ) from None
+        if stat.S_ISLNK(st.st_mode):
+            raise MongrelKVRequestError("refusing symlinked MongrelKV target", code="security_violation")
+        if not stat.S_ISREG(st.st_mode):
+            raise MongrelKVRequestError("MongrelKV target is not a regular file (FIFO/device/dir rejected)", code="security_violation")
+        if st.st_size > max_bytes:
+            raise MongrelKVRequestError(f"file exceeds maximum size ({max_bytes} bytes)", code="capacity_exceeded")
+        return _stat_id_from_stat(st)
+    finally:
+        os.close(dir_fd)
+
+
+def _read_confined_single_dir_with_id(
+    base_dir: str, req_path: str, max_bytes: int
+) -> tuple[bytes, _FileStatIdentity | None]:
+    """Component-wise POSIX openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) + pre/post fstat(S_ISREG)."""
+    dir_fd, leaf_name = _open_confined_parent_dir(base_dir, req_path)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    leaf_fd = -1
+    try:
         try:
             leaf_fd = os.open(leaf_name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=dir_fd)
         except FileNotFoundError:
@@ -340,15 +422,16 @@ def _read_confined_single_dir(base_dir: str, req_path: str, max_bytes: int) -> b
                 f"confined file open rejected ({exc.strerror or exc})", code="security_violation"
             ) from None
 
-        st = os.fstat(leaf_fd)
-        if not stat.S_ISREG(st.st_mode):
+        st_pre = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st_pre.st_mode):
             raise MongrelKVRequestError("MongrelKV target is not a regular file (FIFO/device/dir rejected)", code="security_violation")
-        if st.st_size > max_bytes:
+        if st_pre.st_size > max_bytes:
             raise MongrelKVRequestError(f"file exceeds maximum size ({max_bytes} bytes)", code="capacity_exceeded")
+        id_pre = _stat_id_from_stat(st_pre)
 
         chunks: list[bytes] = []
         total = 0
-        read_sz = max(64 * 1024, min(st.st_size if st.st_size > 0 else 1024 * 1024, 32 * 1024 * 1024))
+        read_sz = max(64 * 1024, min(st_pre.st_size if st_pre.st_size > 0 else 1024 * 1024, 32 * 1024 * 1024))
         while True:
             chunk = os.read(leaf_fd, min(read_sz, max_bytes - total + 1))
             if not chunk:
@@ -357,14 +440,25 @@ def _read_confined_single_dir(base_dir: str, req_path: str, max_bytes: int) -> b
             if total > max_bytes:
                 raise MongrelKVRequestError(f"file grew past maximum size ({max_bytes} bytes)", code="capacity_exceeded")
             chunks.append(chunk)
-        if not chunks:
-            return b""
-        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        data = b"" if not chunks else (chunks[0] if len(chunks) == 1 else b"".join(chunks))
+
+        file_id: _FileStatIdentity | None = None
+        st_post = os.fstat(leaf_fd)
+        if stat.S_ISREG(st_post.st_mode):
+            id_post = _stat_id_from_stat(st_post)
+            if id_pre == id_post and len(data) == id_post.size:
+                file_id = id_post
+        return data, file_id
     finally:
         if leaf_fd >= 0:
             os.close(leaf_fd)
-        if dir_fd >= 0:
-            os.close(dir_fd)
+        os.close(dir_fd)
+
+
+def _read_confined_single_dir(base_dir: str, req_path: str, max_bytes: int) -> bytes:
+    """Component-wise POSIX openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) + fstat(S_ISREG) confined read."""
+    data, _ = _read_confined_single_dir_with_id(base_dir, req_path, max_bytes)
+    return data
 
 
 def load_hmac_key_file(path: str | Path) -> bytes:
@@ -445,6 +539,9 @@ class MongrelKVPolicy:
     expected_tokenizer_fingerprint: str | None = None
     expected_adapter_fingerprint: str | None = None
     immutable_page_cache: bool = False
+    strict_disk_reverify: bool = False
+    path_meta_cache_max_entries: int = DEFAULT_PATH_META_CACHE_MAX_ENTRIES
+    path_meta_cache_max_bytes: int = DEFAULT_PATH_META_CACHE_MAX_BYTES
     immutable_page_cache_max_entries: int = 256
     immutable_page_cache_max_bytes: int = 64 * 1024 * 1024
     digest_cache_max_entries: int = 512
@@ -534,6 +631,8 @@ class MongrelKVPolicy:
             args.extend(["--mongrel-kv-adapter-fingerprint", self.expected_adapter_fingerprint])
         if self.immutable_page_cache:
             args.append("--mongrel-kv-immutable-page-cache")
+        if self.strict_disk_reverify:
+            args.append("--mongrel-kv-strict-disk-reverify")
         if self.hydrated_cache_max_bytes != 2 * 1024 * 1024 * 1024:
             args.extend(["--mongrel-kv-cache-max-bytes", str(max(0, int(self.hydrated_cache_max_bytes)))])
         if self.gpu_cache_max_bytes != 2 * 1024 * 1024 * 1024:
@@ -1165,6 +1264,23 @@ class _BoundedLruCache:
             self._total_bytes += sz
             return True
 
+    def delete(self, key: Any) -> bool:
+        with self._lock:
+            prev = self._entries.pop(key, None)
+            if prev is None:
+                return False
+            self._total_bytes -= prev[1]
+            return True
+
+    def delete_matching(self, predicate: Any) -> int:
+        with self._lock:
+            keys = [k for k in self._entries.keys() if predicate(k)]
+            for k in keys:
+                prev = self._entries.pop(k, None)
+                if prev is not None:
+                    self._total_bytes -= prev[1]
+            return len(keys)
+
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
@@ -1185,31 +1301,49 @@ class _VerifiedDiskBundle:
     approx_bytes: int
 
 
+@dataclass(frozen=True)
+class _RoutePathMetaEntry:
+    """Lightweight stat-verified route metadata entry (never retains raw page blobs)."""
+
+    bundle_id: _BundleStatIdentity
+    bundle: _VerifiedDiskBundle
+
+
 class MongrelKVRouteCache:
-    """Two-tier Python routing cache: TOCTOU-safe digest LRU + opt-in immutable path LRU."""
+    """Three-tier Python routing cache: TOCTOU-safe stat-verified path-meta LRU, digest LRU, and opt-in immutable path LRU."""
 
     def __init__(
         self,
         *,
         digest_max_entries: int = 512,
         digest_max_bytes: int = 64 * 1024 * 1024,
+        path_meta_max_entries: int = DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+        path_meta_max_bytes: int = DEFAULT_PATH_META_CACHE_MAX_BYTES,
         immutable_max_entries: int = 256,
         immutable_max_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         self._digest_cache = _BoundedLruCache(digest_max_entries, digest_max_bytes)
+        self._path_meta_cache = _BoundedLruCache(path_meta_max_entries, path_meta_max_bytes)
         self._immutable_path_cache = _BoundedLruCache(immutable_max_entries, immutable_max_bytes)
         self._state_lock = threading.Lock()
         self._immutable_generation = 0
+        self._path_meta_generation = 0
+        self._tenant_path_meta_generations: dict[str, int] = {}
         self._digest_hits = 0
         self._digest_misses = 0
         self._immutable_hits = 0
         self._immutable_misses = 0
+        self._stat_fast_path_hits = 0
+        self._stat_fast_path_misses = 0
+        self._stat_stale_evictions = 0
 
     @classmethod
     def from_policy(cls, policy: MongrelKVPolicy) -> MongrelKVRouteCache:
         return cls(
             digest_max_entries=policy.digest_cache_max_entries,
             digest_max_bytes=policy.digest_cache_max_bytes,
+            path_meta_max_entries=policy.path_meta_cache_max_entries,
+            path_meta_max_bytes=policy.path_meta_cache_max_bytes,
             immutable_max_entries=policy.immutable_page_cache_max_entries,
             immutable_max_bytes=policy.immutable_page_cache_max_bytes,
         )
@@ -1219,18 +1353,73 @@ class MongrelKVRouteCache:
         with self._state_lock:
             return self._immutable_generation
 
+    def _path_meta_epoch(self, tenant_id: str) -> tuple[int, int]:
+        with self._state_lock:
+            return (
+                self._path_meta_generation,
+                self._tenant_path_meta_generations.get(tenant_id, 0),
+            )
+
+    def invalidate_path_meta_cache(self) -> int:
+        with self._state_lock:
+            self._path_meta_generation += 1
+            gen = self._path_meta_generation
+            self._path_meta_cache.clear()
+            return gen
+
     def invalidate_immutable_page_cache(self) -> int:
-        """Atomically bump generation and purge all opt-in immutable path cache entries."""
+        """Atomically bump generation and purge opt-in immutable path and path-meta cache entries."""
         with self._state_lock:
             self._immutable_generation += 1
+            self._path_meta_generation += 1
             gen = self._immutable_generation
             self._immutable_path_cache.clear()
+            self._path_meta_cache.clear()
             return gen
+
+    def invalidate_tenant(self, tenant_id: str) -> None:
+        with self._state_lock:
+            self._tenant_path_meta_generations[tenant_id] = (
+                self._tenant_path_meta_generations.get(tenant_id, 0) + 1
+            )
+        self._path_meta_cache.delete_matching(
+            lambda k: isinstance(k, tuple) and len(k) > 0 and k[0] == tenant_id
+        )
+        self._immutable_path_cache.delete_matching(
+            lambda k: isinstance(k, tuple) and len(k) > 0 and k[0] == tenant_id
+        )
+
+    def invalidate_path(self, req_path: str, *, tenant_id: str | None = None) -> None:
+        with self._state_lock:
+            if tenant_id is None:
+                self._path_meta_generation += 1
+            else:
+                self._tenant_path_meta_generations[tenant_id] = (
+                    self._tenant_path_meta_generations.get(tenant_id, 0) + 1
+                )
+        self._path_meta_cache.delete_matching(
+            lambda k: (
+                isinstance(k, tuple)
+                and len(k) >= 3
+                and (tenant_id is None or k[0] == tenant_id)
+                and k[2] == req_path
+            )
+        )
+        self._immutable_path_cache.delete_matching(
+            lambda k: (
+                isinstance(k, tuple)
+                and len(k) >= 3
+                and (tenant_id is None or k[0] == tenant_id)
+                and k[2] == req_path
+            )
+        )
 
     def clear(self) -> None:
         with self._state_lock:
             self._immutable_generation += 1
+            self._path_meta_generation += 1
             self._immutable_path_cache.clear()
+            self._path_meta_cache.clear()
             self._digest_cache.clear()
 
     def get_digest(self, key: Any) -> Any | None:
@@ -1244,6 +1433,39 @@ class MongrelKVRouteCache:
 
     def put_digest(self, key: Any, value: Any, approx_bytes: int) -> bool:
         return self._digest_cache.put(key, value, approx_bytes)
+
+    def get_path_meta(self, key: Any) -> _RoutePathMetaEntry | None:
+        return self._path_meta_cache.get(key)
+
+    def evict_stale_path_meta(self, key: Any) -> None:
+        deleted = self._path_meta_cache.delete(key)
+        if deleted:
+            with self._state_lock:
+                self._stat_stale_evictions += 1
+
+    def record_stat_fast_path_hit(self) -> None:
+        with self._state_lock:
+            self._stat_fast_path_hits += 1
+
+    def record_stat_fast_path_miss(self) -> None:
+        with self._state_lock:
+            self._stat_fast_path_misses += 1
+
+    def put_path_meta(
+        self,
+        key: Any,
+        entry: _RoutePathMetaEntry,
+        *,
+        tenant_id: str,
+        expected_epoch: tuple[int, int],
+    ) -> bool:
+        with self._state_lock:
+            if (
+                self._path_meta_generation,
+                self._tenant_path_meta_generations.get(tenant_id, 0),
+            ) != expected_epoch:
+                return False
+            return self._path_meta_cache.put(key, entry, entry.bundle.approx_bytes)
 
     def get_immutable(self, key: Any) -> _VerifiedDiskBundle | None:
         hit = self._immutable_path_cache.get(key)
@@ -1274,6 +1496,11 @@ class MongrelKVRouteCache:
                 "immutable_entries": len(self._immutable_path_cache),
                 "immutable_bytes": self._immutable_path_cache.total_bytes,
                 "immutable_generation": self._immutable_generation,
+                "stat_fast_path_hits": self._stat_fast_path_hits,
+                "stat_fast_path_misses": self._stat_fast_path_misses,
+                "stat_stale_evictions": self._stat_stale_evictions,
+                "path_meta_entries": len(self._path_meta_cache),
+                "path_meta_evictions": self._path_meta_cache.evictions,
             }
 
 
@@ -1590,7 +1817,11 @@ def _load_and_verify_from_dir(
         )
     mk = _import_mongrelkv()
     policy_dig = policy.policy_digest()
-    use_immutable = bool(policy.immutable_page_cache and route_cache is not None)
+    strict_reverify = bool(
+        policy.strict_disk_reverify
+        or _parse_bool_env(("STRATA_MONGREL_KV_STRICT_DISK_REVERIFY", "MONGRELKV_STRICT_DISK_REVERIFY"), False)
+    )
+    use_immutable = bool(policy.immutable_page_cache and not strict_reverify and route_cache is not None)
     imm_gen = route_cache.immutable_generation if (use_immutable and route_cache is not None) else 0
     imm_key = (tenant_id, policy.allowed_dirs, req_path, policy_dig, imm_gen)
 
@@ -1618,12 +1849,84 @@ def _load_and_verify_from_dir(
                 imm_hit.observed_origin,
             )
 
+    if (
+        not policy.immutable_page_cache
+        and not strict_reverify
+        and route_cache is not None
+        and route_cache._path_meta_cache.enabled
+    ):
+        stat_dir = ""
+        page_stat_id: _FileStatIdentity | None = None
+        for d in policy.allowed_dirs:
+            try:
+                page_stat_id = _stat_confined_single_dir(d, req_path, MAX_PAGE_BYTES)
+                stat_dir = d
+                break
+            except FileNotFoundError:
+                continue
+            except MongrelKVRequestError:
+                raise
+        if page_stat_id is None:
+            raise MongrelKVRequestError(f"MongrelKV page not found in allowed directories: {req_path}", code="invalid_request")
+        mf_stat_id: _FileStatIdentity | None = None
+        for cand in (_strip_ext(req_path) + ".manifest.json", req_path + ".manifest.json"):
+            try:
+                mf_stat_id = _stat_confined_single_dir(stat_dir, cand, MAX_MANIFEST_BYTES)
+                break
+            except FileNotFoundError:
+                continue
+        raw_stat_id: _FileStatIdentity | None = None
+        if mf_stat_id is not None:
+            raw_path = _strip_ext(req_path) + ".raw"
+            try:
+                raw_stat_id = _stat_confined_single_dir(stat_dir, raw_path, MAX_PAGE_BYTES)
+            except FileNotFoundError:
+                raw_stat_id = None
+        cur_bundle_id = _BundleStatIdentity(
+            matched_dir=stat_dir,
+            page=page_stat_id,
+            manifest=mf_stat_id,
+            raw_sidecar=raw_stat_id,
+        )
+        pmeta_key = (tenant_id, stat_dir, req_path, policy_dig)
+        cached_pmeta = route_cache.get_path_meta(pmeta_key)
+        if cached_pmeta is not None:
+            if cached_pmeta.bundle_id != cur_bundle_id:
+                route_cache.evict_stale_path_meta(pmeta_key)
+                route_cache.record_stat_fast_path_miss()
+            else:
+                _verify_digests_and_policy(
+                    mk,
+                    cached_pmeta.bundle.summary,
+                    page_sha=cached_pmeta.bundle.page_sha,
+                    page_crc=cached_pmeta.bundle.page_crc,
+                    policy=None,
+                    manifest=None,
+                    expected_crc32=expected_crc32,
+                    expected_sha256=expected_sha256,
+                    digest_error_code="security_violation",
+                )
+                route_cache.record_stat_fast_path_hit()
+                return (
+                    cached_pmeta.bundle.matched_dir,
+                    cached_pmeta.bundle.summary,
+                    cached_pmeta.bundle.page_sha,
+                    cached_pmeta.bundle.page_crc,
+                    cached_pmeta.bundle.observed_sp,
+                    cached_pmeta.bundle.observed_bf,
+                    cached_pmeta.bundle.observed_origin,
+                )
+        else:
+            route_cache.record_stat_fast_path_miss()
+
+    pmeta_epoch_before = route_cache._path_meta_epoch(tenant_id) if route_cache is not None else (0, 0)
     matched_dir = ""
     blob: bytes | None = None
+    page_read_id: _FileStatIdentity | None = None
     last_err: MongrelKVRequestError | None = None
     for d in policy.allowed_dirs:
         try:
-            blob = _read_confined_single_dir(d, req_path, MAX_PAGE_BYTES)
+            blob, page_read_id = _read_confined_single_dir_with_id(d, req_path, MAX_PAGE_BYTES)
             matched_dir = d
             break
         except FileNotFoundError:
@@ -1639,9 +1942,10 @@ def _load_and_verify_from_dir(
     page_crc = zlib.crc32(blob) & 0xFFFFFFFF
 
     manifest_raw: bytes | None = None
+    mf_read_id: _FileStatIdentity | None = None
     for cand in (_strip_ext(req_path) + ".manifest.json", req_path + ".manifest.json"):
         try:
-            manifest_raw = _read_confined_single_dir(matched_dir, cand, MAX_MANIFEST_BYTES)
+            manifest_raw, mf_read_id = _read_confined_single_dir_with_id(matched_dir, cand, MAX_MANIFEST_BYTES)
             break
         except FileNotFoundError:
             continue
@@ -1653,14 +1957,29 @@ def _load_and_verify_from_dir(
         )
 
     raw_sidecar_bytes: bytes | None = None
+    raw_read_id: _FileStatIdentity | None = None
     raw_sidecar_probed = False
     if manifest_raw is not None:
         raw_sidecar_probed = True
         raw_path = _strip_ext(req_path) + ".raw"
         try:
-            raw_sidecar_bytes = _read_confined_single_dir(matched_dir, raw_path, MAX_PAGE_BYTES)
+            raw_sidecar_bytes, raw_read_id = _read_confined_single_dir_with_id(matched_dir, raw_path, MAX_PAGE_BYTES)
         except FileNotFoundError:
             raw_sidecar_bytes = None
+            raw_read_id = None
+
+    read_bundle_id: _BundleStatIdentity | None = None
+    if (
+        page_read_id is not None
+        and (manifest_raw is None or mf_read_id is not None)
+        and (raw_sidecar_bytes is None or raw_read_id is not None)
+    ):
+        read_bundle_id = _BundleStatIdentity(
+            matched_dir=matched_dir,
+            page=page_read_id,
+            manifest=mf_read_id,
+            raw_sidecar=raw_read_id,
+        )
 
     manifest_sha = hashlib.sha256(manifest_raw).hexdigest() if manifest_raw is not None else ""
     raw_sha = hashlib.sha256(raw_sidecar_bytes).hexdigest() if raw_sidecar_bytes is not None else ""
@@ -1682,6 +2001,13 @@ def _load_and_verify_from_dir(
             )
             if use_immutable:
                 route_cache.put_immutable(imm_key, cached_bundle, imm_gen)
+            if not strict_reverify and read_bundle_id is not None:
+                route_cache.put_path_meta(
+                    (tenant_id, matched_dir, req_path, policy_dig),
+                    _RoutePathMetaEntry(bundle_id=read_bundle_id, bundle=cached_bundle),
+                    tenant_id=tenant_id,
+                    expected_epoch=pmeta_epoch_before,
+                )
             return (
                 matched_dir,
                 cached_bundle.summary,
@@ -1829,6 +2155,13 @@ def _load_and_verify_from_dir(
         route_cache.put_digest(digest_key, bundle, approx_b)
         if use_immutable:
             route_cache.put_immutable(imm_key, bundle, imm_gen)
+        if not strict_reverify and read_bundle_id is not None:
+            route_cache.put_path_meta(
+                (tenant_id, matched_dir, req_path, policy_dig),
+                _RoutePathMetaEntry(bundle_id=read_bundle_id, bundle=bundle),
+                tenant_id=tenant_id,
+                expected_epoch=pmeta_epoch_before,
+            )
 
     return matched_dir, summary, page_sha, page_crc, observed_sp, observed_bf, observed_origin
 
