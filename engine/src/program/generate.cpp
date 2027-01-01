@@ -28544,7 +28544,10 @@ int main(int argc, char** argv) {
             int skv_retries = 0;
             bool allow_fixed = true;
             bool skv_no_drafts = false;
+            static std::vector<int> kqp_wait;
+            static strata::core::KqpCohortScheduler kqp_cohort;
         retry_batch_df2:
+            strata::core::KqpCohortScheduler::Plan kqp_cohort_plan{};
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
@@ -28968,10 +28971,9 @@ int main(int argc, char** argv) {
                 }
                 next_slot = plan.next_cursor;
             } else {
-                // STRATA_KQP_SPILL=1 ready-cohort grouping: when spilling experts with more active slots than max_writers,
-                // group slots by position/phase bucket (bounded fairness slack = 2 rounds) to increase per-window expert
-                // overlap without altering router outputs (100% bit-exact).
-                static std::vector<int> kqp_wait;
+                // STRATA_KQP_SPILL=1 groups nearby positions to reuse experts.
+                // After two waits, prioritize age so distant writers keep making progress.
+                static const bool kqp_cohort_on = strata::core::kqp_spill_cohort_enabled();
                 std::vector<int> slot_order;
                 if (kqp_spill_on && !all_experts_resident && !batch_mtp && !batch_df2 && bs.size() > (size_t) max_writers) {
                     if (kqp_wait.size() < bs.size()) kqp_wait.assign(bs.size(), 0);
@@ -28980,9 +28982,14 @@ int main(int argc, char** argv) {
                     for (size_t offset = 0; offset < bs.size(); ++offset) {
                         const int b = (int) ((start_slot + offset) % bs.size());
                         if (bs[(size_t) b].active) act.push_back(b);
-                        else kqp_wait[(size_t) b] = 0;
+                        else if (!kqp_cohort_on) kqp_wait[(size_t) b] = 0;
                     }
-                    if ((int) act.size() > max_writers) {
+                    if (kqp_cohort_on) {
+                        std::vector<int64_t> slot_pos(bs.size(), 0);
+                        for (int b : act) slot_pos[(size_t) b] = bs[(size_t) b].p;
+                        kqp_cohort_plan = kqp_cohort.plan(act, slot_pos, kqp_wait, max_writers);
+                        if (kqp_cohort_plan.oversubscribed) slot_order = std::move(kqp_cohort_plan.order);
+                    } else if ((int) act.size() > max_writers) {
                         const int64_t anchor_bucket = bs[(size_t) act[0]].p >> 7;
                         auto key = [&](int b) {
                             return strata::core::kqp_spill_slot_key(kqp_wait[(size_t) b], bs[(size_t) b].p, anchor_bucket);
@@ -28995,11 +29002,16 @@ int main(int argc, char** argv) {
                 for (size_t offset = 0; offset < n_iter && A < max_writers; ++offset) {
                     const int b = slot_order.empty() ? (int) ((start_slot + offset) % bs.size()) : slot_order[offset];
                     if (!bs[(size_t) b].active) continue;
-                    const int extra = slot_extra(b);
-                    if (S + 1 + extra > win_cap) break;
+                    const int want_extra = slot_extra(b);
+                    const int extra = strata::core::kqp_fit_slot_extra(S, want_extra, win_cap, kqp_cohort_plan.oversubscribed);
+                    if (extra < 0) break;
+                    if (extra == 0 && want_extra > 0 && b < 64) {
+                        used_sfx[b] = false;
+                        chosen_src[b] = 0;
+                    }
                     if (!stage_slot(b, extra)) return false;
                 }
-                if (!slot_order.empty()) {
+                if (!kqp_cohort_on && !slot_order.empty()) {
                     for (int b : slot_order) ++kqp_wait[(size_t) b];
                     for (int a = 0; a < A; ++a) kqp_wait[(size_t) active[a]] = 0;
                 }
@@ -29482,6 +29494,11 @@ int main(int argc, char** argv) {
                 return false;
             }
             const Clock::time_point w1 = Clock::now();
+            if (kqp_cohort_plan.valid) {
+                strata::core::kqp_spill_update_wait(kqp_wait, bs.size(), kqp_cohort_plan.next_active_sorted,
+                                                    active, A, kqp_cohort_plan.oversubscribed);
+                kqp_cohort.commit(kqp_cohort_plan, active, A);
+            }
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
             if (chats_step && !in_prompt_read && strata::core::Verifier::graphs_made() == batch_caps_before)
                 chats_rule.cost.observe(S, std::chrono::duration<double, std::milli>(w1 - w0).count());
