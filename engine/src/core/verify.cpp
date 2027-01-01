@@ -1223,7 +1223,7 @@ Verifier::~Verifier() {
     if (slot_off_d_) cudaFree(slot_off_d_);
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_ple_rows_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_dev_skip_, h_cd_omega_};
 #else
@@ -1622,6 +1622,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(kTreeCap * 4, (void**) &h_tree_anc_, (void**) &m_tree_anc_) &&
               mapped(64 * 4, (void**) &h_tree_commit_, (void**) &m_tree_commit_) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
+              mapped((size_t) T * strata::kernels::PLE_N_HEADS * 4, (void**) &h_ple_rows_, (void**) &m_ple_rows_) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
               mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
                      (void**) &m_nf_) &&
@@ -2992,7 +2993,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             if (grp == 0) {
                 if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
-                copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+                if (strata::kernels::ple_vram_active() && m_ple_rows_ != nullptr) {
+                    strata::kernels::ple_vram_gather_iq4nl(m_ple_rows_, (int64_t) T * strata::kernels::PLE_N_HEADS, ple_, cs);
+                } else {
+                    copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+                }
                 if (!batch_rec_ && !self_commit) copy_from_mapped(hist_snap_ + (size_t) max_t_ * HS, ss.ple.hist, HS, cs);   // drop_window
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
@@ -7608,7 +7613,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
                 ngram_rows(&tokens[u], prev, 1, ss.ple.consts, ple_rows + u * PLE_N_HEADS);
 #if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                if (tp2_rank_ != 1)
+                if (tp2_rank_ != 1 && !strata::kernels::ple_vram_active())
+#else
+                if (!strata::kernels::ple_vram_active())
 #endif
                 ss.ple.table->prefetch_rows(ple_rows + u * PLE_N_HEADS);
             }
@@ -7619,7 +7626,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 prev[0] = prev[1];
                 prev[1] = tokens[t];
 #if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                if (tp2_rank_ != 1)
+                if (tp2_rank_ != 1 && !strata::kernels::ple_vram_active())
+#else
+                if (!strata::kernels::ple_vram_active())
 #endif
                 ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
             }
@@ -7640,10 +7649,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool dev_pcie_run = device_pcie_fill_active(/*batch_rec=*/false, active_tree_ != nullptr, /*loop_on=*/false);
 #endif
     const bool layer_ar_ple = strata::core::layer_ar_pre_gather_ple(layer_ar_, ar_on(), do_ple);
+    auto gather_ple_to_mapped = [&](const uint32_t* rows_ptr, int count) -> bool {
+        if (strata::kernels::ple_vram_active() && h_ple_rows_ != nullptr) {
+            std::memcpy(h_ple_rows_, rows_ptr, (size_t) count * PLE_N_HEADS * sizeof(uint32_t));
+            return true;
+        }
+        return ss.ple.table->gather_batch(rows_ptr, (size_t) count, h_ple_, err);
+    };
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!gather_ple_to_mapped(ple_rows, T)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
@@ -7652,7 +7668,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         flag_raised = true;
     } else if (!pre && (peer_autonomous_ || dev_pcie_run || layer_ar_ple) && do_ple) {
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+        if (!gather_ple_to_mapped(ple_rows, T)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         ms_host += ms_since(tp);
@@ -7818,7 +7834,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // up before the launch (early_ple_flag_mode)
         } else if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+            if (!gather_ple_to_mapped(ple_rows, T)) {
                 (void) release_gpu_waits(5000);
                 return false;
             }
@@ -7977,7 +7993,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple && !dev_pcie_run && !layer_ar_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!gather_ple_to_mapped(ple_rows, T)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
@@ -10519,6 +10535,8 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             (peer_ == nullptr || !peer_->valid()) && !peer_autonomous_ && early_ple_flag_mode() == 0) {
             batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);
             batch_ple_pending_ = true;
+        } else if (strata::kernels::ple_vram_active() && h_ple_rows_ != nullptr) {
+            std::memcpy(h_ple_rows_, ple_rows, (size_t) S * PLE_N_HEADS * sizeof(uint32_t));
         } else if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
     }
     // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
@@ -10651,7 +10669,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
                 const Clock::time_point tp = Clock::now();
                 bool ok = false;
                 try {
-                    ok = ss_->ple.table->gather_batch(batch_ple_rows_.data(), (size_t) S, h_ple_, err);
+                    if (strata::kernels::ple_vram_active() && h_ple_rows_ != nullptr) {
+                        std::memcpy(h_ple_rows_, batch_ple_rows_.data(), (size_t) S * PLE_N_HEADS * sizeof(uint32_t));
+                        ok = true;
+                    } else {
+                        ok = ss_->ple.table->gather_batch(batch_ple_rows_.data(), (size_t) S, h_ple_, err);
+                    }
                 } catch (const std::exception& e) {
                     err = std::string("verify batch: PLE gather: ") + e.what();
                 } catch (...) {
@@ -11583,7 +11606,7 @@ void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, pl_ple_rows_.data() + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
+            if (!strata::kernels::ple_vram_active()) ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
         }
     }
     pl_prev_[0] = ple_prev[0];
@@ -11647,7 +11670,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     strata::dispatch::Stats::get().graph_launch(T, ar ? 0 : 1);
     const bool pl_pre_ple = strata::core::layer_ar_pre_gather_ple(layer_ar_, ar, fl_ple_);
     if ((peer_autonomous_ || pl_pre_ple) && fl_ple_) {
-        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+        if (strata::kernels::ple_vram_active() && h_ple_rows_ != nullptr)
+            std::memcpy(h_ple_rows_, pl_ple_rows_.data(), (size_t) T * strata::kernels::PLE_N_HEADS * sizeof(uint32_t));
+        else if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         fl_ple_ = false;
@@ -11696,7 +11721,9 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     auto gather_ple = [&]() -> bool {
         if (!fl_ple_) return true;
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+        if (strata::kernels::ple_vram_active() && h_ple_rows_ != nullptr)
+            std::memcpy(h_ple_rows_, pl_ple_rows_.data(), (size_t) T * strata::kernels::PLE_N_HEADS * sizeof(uint32_t));
+        else if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         ms_host += ms_since(tp);
