@@ -292,6 +292,20 @@ void Engine::load(const Opts& op) {
     const double t0 = now_s();
     xe2.init(q, CH, is_gguf);
     // S8_K and S4_K trunk matrices are repacked into C_S8R / C_S4R; GGUF IQ*/Q4_K/Q8_0 trunk matrices into Wave-3 Xe2 tiles or SOA-16 / lossless R4_SOA16
+    bool grid_bmg = false;
+    bmg = false;
+    try {
+        namespace ex = sycl::ext::oneapi::experimental;
+        const auto arch = q.get_device().get_info<ex::info::device::architecture>();
+        bmg = arch == ex::architecture::intel_gpu_bmg_g21 || arch == ex::architecture::intel_gpu_bmg_g31;
+        grid_bmg = bmg;
+    } catch (...) {
+        // Preserve the name fallback for the existing fixed expert layout only.
+        const std::string dn = q.get_device().get_info<sycl::info::device::name>();
+        grid_bmg = dn.find("B70") != std::string::npos || dn.find("B60") != std::string::npos ||
+              dn.find("B580") != std::string::npos || dn.find("B570") != std::string::npos ||
+              dn.find("Battlemage") != std::string::npos;
+    }
     const bool allow_s8r = !std::getenv("NCSY_NO_S8R");
     const bool allow_s4r = !std::getenv("NCSY_NO_S4R");
     const bool allow_r4_trunk = is_gguf && !std::getenv("NCSY_NO_R4") && !(o.vram_gib > 0.0 && o.vram_gib <= 14.0);
@@ -1206,18 +1220,7 @@ void Engine::load(const Opts& op) {
     // Only immutable device slots can change layout. In particular,
     // CPU workers, the promotion clock and the borrowed arena all read
     // the ordinary pack layout. Do not change any of their inputs.
-    bool bmg = false;
-    try {
-        const auto arch = q.get_device().get_info<sycl::ext::oneapi::experimental::info::device::architecture>();
-        bmg = arch == sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21 ||
-              arch == sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31;
-    } catch (...) {
-        const std::string dn = q.get_device().get_info<sycl::info::device::name>();
-        bmg = dn.find("B70") != std::string::npos || dn.find("B60") != std::string::npos ||
-              dn.find("B580") != std::string::npos || dn.find("B570") != std::string::npos ||
-              dn.find("Battlemage") != std::string::npos;
-    }
-    pinned_grid = bmg && i8pf && !no_xmx && uniform_flags && g_multi_lc && !ents.empty() &&
+    pinned_grid = grid_bmg && i8pf && !no_xmx && uniform_flags && g_multi_lc && !ents.empty() &&
                   !std::getenv("NCSY_SIMPLE_MOE") && !std::getenv("NCSY_LCR1") && !std::getenv("NCSY_LCR2") &&
                   !std::getenv("NCSY_FAKE_STAGE") && !std::getenv("NCSY_ABL") && !n_file && !n_page;
     if (pinned_grid) {
@@ -2180,13 +2183,13 @@ void Engine::gdp_layer(int lid, int Tn) {
                         iq_quant_x(q, xa, 1, t.cols, iq_qraw, nullptr, nullptr);
                         quantized = true;
                     }
-                    iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, 1, iq_qraw, nullptr, nullptr, dst, iq_tbl);
+                    iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, 1, iq_qraw, nullptr, nullptr, dst, iq_tbl, bmg);
                 } else {
                     if (!quantized) {
                         iq_quant_x(q, xa, Tn, t.cols, nullptr, iq_qt8, nullptr);
                         quantized = true;
                     }
-                    iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, Tn, nullptr, iq_qt8, nullptr, dst, iq_tbl);
+                    iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, Tn, nullptr, iq_qt8, nullptr, dst, iq_tbl, bmg);
                 }
             } else {
                 mm(t.code, t.dev, t.rows, t.cols, xa, dst, Tn);
@@ -2264,13 +2267,13 @@ void Engine::dsa_layer(int lid, int Tn) {
                     iq_quant_x(q, xa, 1, t.cols, iq_qraw, nullptr, nullptr);
                     xa_quantized = true;
                 }
-                iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, 1, iq_qraw, nullptr, nullptr, dst, iq_tbl);
+                iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, 1, iq_qraw, nullptr, nullptr, dst, iq_tbl, bmg);
             } else {
                 if (!xa_quantized) {
                     iq_quant_x(q, xa, Tn, t.cols, nullptr, iq_qt8, nullptr);
                     xa_quantized = true;
                 }
-                iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, Tn, nullptr, iq_qt8, nullptr, dst, iq_tbl);
+                iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, Tn, nullptr, iq_qt8, nullptr, dst, iq_tbl, bmg);
             }
         } else if (t.fwht) {
             q.memcpy(xt, xa, sizeof(float) * static_cast<size_t>(Tn) * D);
