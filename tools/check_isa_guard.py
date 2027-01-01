@@ -46,7 +46,7 @@ WIDE_PUBLIC = {
     "vnni_kernels",   # Hy4-Flash GGUF AVX-512 VNNI row kernels (own_rows_vnni.cpp: behind own_rows.cpp cpuid probe)
     "store_block", "store_block_hi", "rows_gemm", "rows_gemm_gguf",   # Hy4-Flash AVX-512 k512 kernels (hy4_cpu_k512.cpp: behind hy4_cpu_experts.cpp cpuid probe)
 }
-WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "tq_avx512.cpp",
+WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "nvfp4_avx2.cpp", "tq_avx512.cpp",
                 "q4_moe_cpu_rdna23_avx512.cpp",
                 "ncx_cpu_expert_avx512.cpp", "ncx_cpu_expert_avx512vnni.cpp", "ncx_cpu_expert_iq_avx512.cpp",
                 "own_rows_vnni.cpp", "hy4_cpu_k512.cpp", "hy4_cpu_experts.cpp")
@@ -55,7 +55,7 @@ WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq
 # built a table in a constructor, the compiler used AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an
 # illegal instruction before main, with nothing in the log).  The initialisers must not exist: constexpr tables, or
 # function-local statics read behind the CPU check.
-INIT_FREE_OBJECTS = WIDE_OBJECTS + ("nvfp4_avx2.cpp", "kq_avx1.cpp", "q2_avx1.cpp", "iq_avx1.cpp", "q4s_avx2.cpp",
+INIT_FREE_OBJECTS = WIDE_OBJECTS + ("kq_avx1.cpp", "q2_avx1.cpp", "iq_avx1.cpp", "q4s_avx2.cpp",
                                     "ncx_cpu_expert_avx2.cpp", "ncx_cpu_expert_avx2q.cpp", "ncx_cpu_expert_iq_avx2.cpp",
                                     "own_rows_avx2.cpp", "hy4s_cpuexp.cpp")
 

@@ -415,6 +415,28 @@ if(STRATA_HAVE_AVXVNNI_INTRINSICS)
 else()
   set(_strata_avxvnni STRATA_AVXVNNI=0)
 endif()
+if(MSVC)
+  set(CMAKE_REQUIRED_FLAGS "/arch:AVX2")
+else()
+  set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mf16c")
+endif()
+check_cxx_source_compiles([=[
+#include <immintrin.h>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avxvnniint8")))
+#endif
+static __m256i dots_i8(__m256i a, __m256i b) { return _mm256_dpbssd_epi32(a, a, b); }
+int main() {
+    volatile int x = 1;
+    return _mm256_extract_epi32(dots_i8(_mm256_set1_epi32(x), _mm256_set1_epi32(x)), 0) == 0;
+}
+]=] STRATA_HAVE_AVXVNNI_INT8_INTRINSICS)
+unset(CMAKE_REQUIRED_FLAGS)
+if(STRATA_HAVE_AVXVNNI_INT8_INTRINSICS)
+  set(_strata_avxvnni_int8 STRATA_AVXVNNI_INT8=1)
+else()
+  set(_strata_avxvnni_int8 STRATA_AVXVNNI_INT8=0)
+endif()
 set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni})
 # Qwen4-35B-A3B One-Engine Q4S CPU kernels & .strata container reader: linked into strata_kernels_cpu so both
 # ExpertPool (kNativeTypeQ4s = 150) and Q4sExpertSource (StrataFileReader) share one zstd + S_K + SIMD stack.
@@ -542,6 +564,7 @@ macro(strata_cpu_native_experts)
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_property(SOURCE src/kernels/cpu/nvfp4_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni} ${_strata_avxvnni_int8})
     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     if(STRATA_CPU_OPT_ZNVER3)
       if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
@@ -571,6 +594,7 @@ macro(strata_cpu_native_experts)
       set_property(SOURCE src/kernels/cpu/kq_dots_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=fast")
     endif()
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_property(SOURCE src/kernels/cpu/nvfp4_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni} ${_strata_avxvnni_int8})
     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
     # the trellis kernels: AVX2 + FMA, and AVX-512 F/BW/VL/VBMI/VNNI (exactly what cpu_avx512_ok() checks)

@@ -120,6 +120,9 @@ bool cpu_zen5_desktop();
 /// STRATA_FORCE_ISA, and not an older-CPU build (STRATA_ISA_FLOOR, which stays on its floor and AVX2).
 /// STRATA_NO_AVXVNNI=1 answers no.
 bool cpu_avxvnni_ok();
+/// Whether this CPU supports AVX-VNNI-INT8 (vpdpbssd / vpdpbuud: Arrow Lake, Lunar Lake, Sierra Forest and later):
+/// cpu_avxvnni_ok() and CPUID 7.1:EDX[4].  STRATA_NO_AVXVNNI=1 or STRATA_NO_AVXVNNI_INT8=1 answers no.
+bool cpu_avxvnni_int8_ok();
 /// Whether a native pack's layer of this ggml type runs on Strata's own Q2_0 kernels (AVX-512 / AVX2, and the AVX1
 /// rung of q2_rows_any / act_quant_any on a CPU with AVX but no AVX2: Sandy / Ivy Bridge).  Only a CPU without AVX
 /// (STRATA_ISA_FLOOR=none) takes ggml-cpu's own Q2_0 vec_dot, which on an i7-3770 took 0.98 ms per expert at one
