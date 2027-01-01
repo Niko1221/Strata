@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 204 folders and 3 loose files, 2767 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 205 folders and 3 loose files, 2773 files in all.
 
 
 ## 2026-09
@@ -217,6 +217,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-23-standard-4x-rtx-2080-ti-nemochonk-custom-13191e2f](2026-12-23-standard-4x-rtx-2080-ti-nemochonk-custom-13191e2f/) | Strata standard benchmark: NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti | 8 |
 | [2026-12-23-standard-4x-rtx-2080-ti-nemochonk-stock-bbafe541](2026-12-23-standard-4x-rtx-2080-ti-nemochonk-stock-bbafe541/) | Strata standard benchmark: NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti | 8 |
 | [2026-12-23-standard-rtx-2080-ti-30d5f04f](2026-12-23-standard-rtx-2080-ti-30d5f04f/) | Strata standard benchmark: NVIDIA GeForce RTX 2080 Ti | 9 |
+| [2026-12-24-community-arc-a750e-flash-next](2026-12-24-community-arc-a750e-flash-next/) | Intel Arc A750E 16 GB: Qwen3.8-Flash-Next UD-Q4_K_XL and GSQ-RCO Coder IQ1_M, Strata 0.2.41 (SYCL) | 6 |
 | [2026-12-24-community-titan-rtx-nemochonk-nano-95b-a7b-ultra](2026-12-24-community-titan-rtx-nemochonk-nano-95b-a7b-ultra/) | Community benchmark on NVIDIA TITAN RTX | 3 |
 | [2026-12-25-community-rtx-4060-ti-qwen4-ad-q4-k-m](2026-12-25-community-rtx-4060-ti-qwen4-ad-q4-k-m/) | Community benchmark on NVIDIA GeForce RTX 4060 Ti 16 GB — Qwen4-35B-A3B-Uncensored AD-Q4_K_M, DFlash2 | 4 |
 | [2026-12-26-community-2x-rtx-5060-ti-qwen4-ud-iq4-xs](2026-12-26-community-2x-rtx-5060-ti-qwen4-ud-iq4-xs/) | Community benchmark on 2x RTX 5060 Ti 16 GB — Qwen4-35B-A3B UD-IQ4_XS (Strata 0.2.44 / q4_lite 0.1.94 CUDA) | 27 |

@@ -1,0 +1,66 @@
+## ud-q4_k_xl
+strata generate: PCIe probe: 8.6 GB/s host->device (best of 8.5 8.6 8.5 8.6) -> pcie_frac 0.24 (default 0.55)
+strata mtp: draft layer loaded (Q2_0 S2), 835 MiB of VRAM (experts 675, dense 111), files read in 0.38 s (2063 MiB/s)
+strata generate: GPU 0: Intel(R) Arc(TM) A750E Graphics, compute capability 12.55
+strata generate: exact owned-prefill pricing: the prompt path's own buffers for a 8192-token chunk: 4828 MiB (the 0.1.39 rule: 5600 MiB)
+strata generate: expert cache auto: 9.40 GiB free, 300 MiB reserved (+110 MiB for the draft head) -> 1133 slots
+strata generate: expert cache 1448 slots, 4.21 GiB of VRAM; policy is
+strata generate: session is up (engine 0.1.93)
+FileExpertSource: mapped pinned cache complement ready: resident 67.52 GiB, pinned 67.52 GiB in 70 s; page-locked and mapped
+strata serve: the prompt path allocates its own buffers
+strata serve: prompt 75 tokens = 0 reused + 75 read in 16136 ms (4.6 tok/s), 128 generated in 14453 ms (8.9 tok/s), drafts accepted 77 of 118, 1 checkpoints
+strata serve: prompt 77 tokens = 0 reused + 77 read in 4227 ms (18.2 tok/s), 318 generated in 23438 ms (13.6 tok/s), drafts accepted 184 of 306, 1 checkpoints
+strata serve: prompt 4093 tokens = 0 reused + 4093 read in 16189 ms (252.8 tok/s), 512 generated in 39994 ms (12.8 tok/s), drafts accepted 248 of 368, 1 checkpoints
+strata serve: prompt 16387 tokens = 0 reused + 16387 read in 39215 ms (417.9 tok/s), 512 generated in 36702 ms (14.0 tok/s), drafts accepted 283 of 400, 1 checkpoints
+strata serve: prompt 77 tokens = 0 reused + 77 read in 4328 ms (17.8 tok/s), 330 generated in 22705 ms (14.5 tok/s), drafts accepted 193 of 291, 1 checkpoints
+strata serve: prompt 4093 tokens = 0 reused + 4093 read in 14645 ms (279.5 tok/s), 512 generated in 37145 ms (13.8 tok/s), drafts accepted 275 of 397, 1 checkpoints
+strata serve: prompt 16387 tokens = 0 reused + 16387 read in 39147 ms (418.6 tok/s), 512 generated in 41774 ms (12.3 tok/s), drafts accepted 228 of 360, 1 checkpoints
+strata serve: prompt 77 tokens = 0 reused + 77 read in 4303 ms (17.9 tok/s), 285 generated in 20471 ms (13.9 tok/s), drafts accepted 162 of 271, 1 checkpoints
+strata serve: prompt 4093 tokens = 0 reused + 4093 read in 14633 ms (279.7 tok/s), 512 generated in 41026 ms (12.5 tok/s), drafts accepted 232 of 359, 1 checkpoints
+strata serve: prompt 16387 tokens = 0 reused + 16387 read in 39128 ms (418.8 tok/s), 512 generated in 43027 ms (11.9 tok/s), drafts accepted 217 of 360, 1 checkpoints
+strata serve: prompt 82 tokens = 0 reused + 82 read in 4415 ms (18.6 tok/s), 63 generated in 3827 ms (16.5 tok/s), drafts accepted 42 of 56, 1 checkpoints
+strata serve: prompt 90 tokens = 0 reused + 90 read in 4650 ms (19.4 tok/s), 69 generated in 4185 ms (16.5 tok/s), drafts accepted 47 of 59, 1 checkpoints
+strata serve: prompt 85 tokens = 0 reused + 85 read in 4670 ms (18.2 tok/s), 89 generated in 4932 ms (18.0 tok/s), drafts accepted 64 of 70, 1 checkpoints
+strata serve: prompt 71 tokens = 0 reused + 71 read in 3983 ms (17.8 tok/s), 43 generated in 2543 ms (16.9 tok/s), drafts accepted 29 of 38, 1 checkpoints
+strata serve: prompt 4089 tokens = 0 reused + 4089 read in 14614 ms (279.8 tok/s), 81 generated in 5536 ms (14.6 tok/s), drafts accepted 47 of 63, 1 checkpoints
+strata serve: prompt 4089 tokens = 0 reused + 4089 read in 14569 ms (280.7 tok/s), 60 generated in 7773 ms (7.7 tok/s), drafts accepted 37 of 50, 1 checkpoints
+strata serve: prompt 16382 tokens = 0 reused + 16382 read in 39423 ms (415.5 tok/s), 69 generated in 5224 ms (13.2 tok/s), drafts accepted 39 of 56, 1 checkpoints
+strata serve: prompt 16390 tokens = 0 reused + 16390 read in 40357 ms (406.1 tok/s), 200 generated in 13833 ms (14.5 tok/s), drafts accepted 122 of 156, 2 checkpoints
+strata serve: prompt 325 tokens = 0 reused + 325 read in 8440 ms (38.5 tok/s), 65 generated in 3852 ms (16.9 tok/s), drafts accepted 47 of 53, 1 checkpoints
+strata serve: prompt 335 tokens = 0 reused + 335 read in 8734 ms (38.4 tok/s), 82 generated in 5204 ms (15.8 tok/s), drafts accepted 56 of 71, 1 checkpoints
+strata serve: prompt 352 tokens = 0 reused + 352 read in 8704 ms (40.4 tok/s), 85 generated in 4316 ms (19.7 tok/s), drafts accepted 62 of 66, 1 checkpoints
+strata serve: prompt 339 tokens = 0 reused + 339 read in 8690 ms (39.0 tok/s), 73 generated in 4087 ms (17.9 tok/s), drafts accepted 54 of 60, 1 checkpoints
+
+## coder-iq1_m
+strata generate: PCIe probe: 7.6 GB/s host->device (best of 7.4 7.6 7.5 7.6) -> pcie_frac 0.21 (default 0.55)
+strata mtp: draft layer loaded (Q2_0 S2), 835 MiB of VRAM (experts 675, dense 111), files read in 0.59 s (1324 MiB/s)
+strata generate: GPU 0: Intel(R) Arc(TM) A750E Graphics, compute capability 12.55
+strata generate: exact owned-prefill pricing: the prompt path's own buffers for a 8192-token chunk: 4332 MiB (the 0.1.39 rule: 5600 MiB)
+strata generate: expert cache auto: 10.49 GiB free, 300 MiB reserved (+86 MiB for the draft head) -> 2346 slots
+strata generate: expert cache 3042 slots, 5.82 GiB of VRAM; policy is
+strata generate: session is up (engine 0.1.93)
+FileExpertSource: mapped pinned cache complement ready: resident 17.60 GiB, pinned 17.60 GiB in 16 s; page-locked and mapped
+strata serve: the prompt path allocates its own buffers
+strata serve: prompt 75 tokens = 0 reused + 75 read in 13675 ms (5.5 tok/s), 128 generated in 14180 ms (9.0 tok/s), drafts accepted 79 of 120, 1 checkpoints
+strata serve: prompt 77 tokens = 0 reused + 77 read in 2386 ms (32.3 tok/s), 348 generated in 21231 ms (16.4 tok/s), drafts accepted 188 of 316, 1 checkpoints
+strata serve: prompt 4093 tokens = 0 reused + 4093 read in 10398 ms (393.6 tok/s), 512 generated in 33177 ms (15.4 tok/s), drafts accepted 256 of 420, 1 checkpoints
+strata serve: prompt 16387 tokens = 0 reused + 16387 read in 25079 ms (653.4 tok/s), 512 generated in 35133 ms (14.6 tok/s), drafts accepted 231 of 374, 1 checkpoints
+strata serve: prompt 77 tokens = 0 reused + 77 read in 2423 ms (31.8 tok/s), 512 generated in 29490 ms (17.4 tok/s), drafts accepted 291 of 448, 1 checkpoints
+strata serve: prompt 4093 tokens = 0 reused + 4093 read in 8489 ms (482.1 tok/s), 512 generated in 37272 ms (13.7 tok/s), drafts accepted 209 of 389, 1 checkpoints
+strata serve: prompt 16387 tokens = 0 reused + 16387 read in 25067 ms (653.7 tok/s), 512 generated in 30879 ms (16.6 tok/s), drafts accepted 277 of 397, 1 checkpoints
+strata serve: prompt 77 tokens = 0 reused + 77 read in 2461 ms (31.3 tok/s), 398 generated in 20674 ms (19.3 tok/s), drafts accepted 249 of 344, 1 checkpoints
+strata serve: prompt 4093 tokens = 0 reused + 4093 read in 8526 ms (480.1 tok/s), 512 generated in 33755 ms (15.2 tok/s), drafts accepted 236 of 339, 1 checkpoints
+strata serve: prompt 16387 tokens = 0 reused + 16387 read in 25092 ms (653.1 tok/s), 512 generated in 30200 ms (17.0 tok/s), drafts accepted 284 of 408, 1 checkpoints
+strata serve: prompt 82 tokens = 0 reused + 82 read in 2629 ms (31.2 tok/s), 59 generated in 2973 ms (19.8 tok/s), drafts accepted 40 of 54, 1 checkpoints
+strata serve: prompt 90 tokens = 0 reused + 90 read in 2626 ms (34.3 tok/s), 62 generated in 3238 ms (19.1 tok/s), drafts accepted 38 of 54, 1 checkpoints
+strata serve: prompt 85 tokens = 0 reused + 85 read in 2561 ms (33.2 tok/s), 95 generated in 4694 ms (20.2 tok/s), drafts accepted 63 of 89, 1 checkpoints
+strata serve: prompt 71 tokens = 0 reused + 71 read in 2228 ms (31.9 tok/s), 39 generated in 1917 ms (20.3 tok/s), drafts accepted 26 of 34, 1 checkpoints
+strata serve: prompt 4089 tokens = 0 reused + 4089 read in 8536 ms (479.0 tok/s), 96 generated in 5469 ms (17.6 tok/s), drafts accepted 56 of 77, 1 checkpoints
+strata serve: prompt 4089 tokens = 0 reused + 4089 read in 8509 ms (480.5 tok/s), 79 generated in 4039 ms (19.6 tok/s), drafts accepted 52 of 67, 1 checkpoints
+strata serve: prompt 16382 tokens = 0 reused + 16382 read in 25102 ms (652.6 tok/s), 67 generated in 3711 ms (18.1 tok/s), drafts accepted 42 of 56, 1 checkpoints
+strata serve: prompt 16390 tokens = 0 reused + 16390 read in 25899 ms (632.8 tok/s), 242 generated in 13797 ms (17.5 tok/s), drafts accepted 140 of 194, 2 checkpoints
+strata serve: prompt 325 tokens = 0 reused + 325 read in 3733 ms (87.1 tok/s), 71 generated in 3575 ms (19.9 tok/s), drafts accepted 49 of 66, 1 checkpoints
+strata serve: prompt 335 tokens = 0 reused + 335 read in 3779 ms (88.6 tok/s), 81 generated in 3709 ms (21.8 tok/s), drafts accepted 55 of 67, 1 checkpoints
+strata serve: prompt 352 tokens = 0 reused + 352 read in 3819 ms (92.2 tok/s), 87 generated in 3920 ms (22.2 tok/s), drafts accepted 59 of 71, 1 checkpoints
+strata serve: prompt 339 tokens = 0 reused + 339 read in 3797 ms (89.3 tok/s), 76 generated in 3461 ms (22.0 tok/s), drafts accepted 52 of 59, 1 checkpoints
+
