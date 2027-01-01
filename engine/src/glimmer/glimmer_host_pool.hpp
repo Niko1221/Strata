@@ -90,22 +90,48 @@ inline bool read_stat_key(const char* path, const char* target_key, uint64_t& ou
     return false;
 }
 
+inline std::string read_cgroup_v2_dir() {
+#if defined(__linux__)
+    std::ifstream f("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.size() >= 3 && line[0] == '0' && line[1] == ':' && line[2] == ':') {
+            std::string rel = line.substr(3);
+            while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+            while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n' || rel.back() == '/')) rel.pop_back();
+            if (!rel.empty()) return std::string("/sys/fs/cgroup/") + rel;
+            return "/sys/fs/cgroup";
+        }
+    }
+#endif
+    return "/sys/fs/cgroup";
+}
+
 inline int read_cgroup_cpu_quota() {
 #if defined(__linux__)
-    // cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>" or "max <period>"
+    // cgroup v2: walk from process cgroup dir up to /sys/fs/cgroup for cpu.max -> "<quota> <period>"
     {
-        std::ifstream f("/sys/fs/cgroup/cpu.max");
-        if (f) {
-            std::string q_str;
-            uint64_t period = 0;
-            if ((f >> q_str >> period) && q_str != "max" && period > 0) {
-                uint64_t quota = std::strtoull(q_str.c_str(), nullptr, 10);
-                if (quota > 0) {
-                    int cores = static_cast<int>((quota + period - 1) / period);
-                    if (cores >= 1) return cores;
+        std::string dir = read_cgroup_v2_dir();
+        int min_cores = 0;
+        for (int depth = 0; depth < 16; ++depth) {
+            std::ifstream f(dir + "/cpu.max");
+            if (f) {
+                std::string q_str;
+                uint64_t period = 0;
+                if ((f >> q_str >> period) && q_str != "max" && period > 0) {
+                    uint64_t quota = std::strtoull(q_str.c_str(), nullptr, 10);
+                    if (quota > 0) {
+                        int cores = static_cast<int>((quota + period - 1) / period);
+                        if (cores >= 1 && (min_cores == 0 || cores < min_cores)) min_cores = cores;
+                    }
                 }
             }
+            if (dir == "/sys/fs/cgroup" || dir.size() <= 14) break;
+            const auto slash = dir.rfind('/');
+            if (slash == std::string::npos || slash < 14) break;
+            dir.resize(slash);
         }
+        if (min_cores >= 1) return min_cores;
     }
     // cgroup v1: cpu.cfs_quota_us / cpu.cfs_period_us
     {
@@ -272,19 +298,48 @@ inline HostRamBudget probe_host_ram_budget() {
     b.commit_available_bytes = b.available_physical_bytes;
     b.usable_budget_bytes = b.available_physical_bytes;
 
-    // cgroup v2 memory limits (subtract reclaimable inactive_file from memory.stat)
+    // cgroup v2 memory limits: walk from process cgroup (/proc/self/cgroup) up to /sys/fs/cgroup
+    // so bare-metal systemd slices/units (MemoryHigh / MemoryMax) are respected, not just containers.
     uint64_t limit = 0, used = 0;
-    if (host_pool_detail::read_u64_file("/sys/fs/cgroup/memory.max", limit)) {
-        host_pool_detail::read_u64_file("/sys/fs/cgroup/memory.current", used);
-        uint64_t inactive_file = 0;
-        host_pool_detail::read_stat_key("/sys/fs/cgroup/memory.stat", "inactive_file", inactive_file);
-        const uint64_t eff_used = (used > inactive_file) ? (used - inactive_file) : 0ull;
-        b.cgroup_constrained = true;
-        b.cgroup_limit_bytes = limit;
-        b.cgroup_used_bytes = eff_used;
-        uint64_t cg_avail = (limit > eff_used) ? (limit - eff_used) : 0;
-        b.usable_budget_bytes = std::min(b.usable_budget_bytes, cg_avail);
-    } else if (host_pool_detail::read_u64_file(
+    {
+        std::string dir = host_pool_detail::read_cgroup_v2_dir();
+        uint64_t tightest_avail = UINT64_MAX;
+        uint64_t tightest_limit = 0;
+        uint64_t tightest_used = 0;
+        bool found_v2 = false;
+        for (int depth = 0; depth < 16; ++depth) {
+            uint64_t lim_max = 0, lim_high = 0, lim = 0;
+            const bool has_max = host_pool_detail::read_u64_file((dir + "/memory.max").c_str(), lim_max);
+            const bool has_high = host_pool_detail::read_u64_file((dir + "/memory.high").c_str(), lim_high);
+            if (has_max && has_high) lim = std::min(lim_max, lim_high);
+            else if (has_max) lim = lim_max;
+            else if (has_high) lim = lim_high;
+            if (lim > 0) {
+                uint64_t cur = 0, inact = 0;
+                host_pool_detail::read_u64_file((dir + "/memory.current").c_str(), cur);
+                host_pool_detail::read_stat_key((dir + "/memory.stat").c_str(), "inactive_file", inact);
+                const uint64_t eff = (cur > inact) ? (cur - inact) : 0ull;
+                const uint64_t avail = (lim > eff) ? (lim - eff) : 0ull;
+                if (!found_v2 || avail < tightest_avail) {
+                    found_v2 = true;
+                    tightest_avail = avail;
+                    tightest_limit = lim;
+                    tightest_used = eff;
+                }
+            }
+            if (dir == "/sys/fs/cgroup" || dir.size() <= 14) break;
+            const auto slash = dir.rfind('/');
+            if (slash == std::string::npos || slash < 14) break;
+            dir.resize(slash);
+        }
+        if (found_v2) {
+            b.cgroup_constrained = true;
+            b.cgroup_limit_bytes = tightest_limit;
+            b.cgroup_used_bytes = tightest_used;
+            b.usable_budget_bytes = std::min(b.usable_budget_bytes, tightest_avail);
+        }
+    }
+    if (!b.cgroup_constrained && host_pool_detail::read_u64_file(
                    "/sys/fs/cgroup/memory/memory.limit_in_bytes", limit)) {
         // Ignore sentinel values >= 2^60 used by unconstrained cgroup v1 hosts.
         if (limit < (uint64_t{1} << 60)) {
