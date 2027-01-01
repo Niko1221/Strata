@@ -154,11 +154,14 @@ class SecurityAndCliTests(unittest.TestCase):
         self.assertEqual(derived["effort"], "off")
         self.assertEqual(derived["thinking"], "off")
 
-    def test_qwen4_all_45_gguf_builds_synced_and_offered(self):
-        """GG-06 (#12678): all 15 C1 Unsloth Dynamic v3.5 builds are synced into GGUF_BUILDS and offered in menus."""
-        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 45)
+    def test_qwen4_all_42_gguf_builds_synced_and_offered(self):
+        """GG-06 (#12678/#11171): all 12 verified non-mixed C1 Unsloth Dynamic v3.5 builds are synced into GGUF_BUILDS (3 mixed builds excluded)."""
+        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 42)
         self.assertEqual(set(qwen4_family.GGUF_BUILDS), set(qwen4_family.GGUF_QUANTS))
-        for b in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
+        for excluded in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS"):
+            self.assertNotIn(excluded, qwen4_family.GGUF_BUILDS)
+            self.assertNotIn(excluded, qwen4_family.GGUF_QUANTS)
+        for b in ("UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
                   "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_NL", "UD-Q4_K_S",
                   "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q6_K", "Q8_0"):
             self.assertIn(b, qwen4_family.GGUF_QUANTS)

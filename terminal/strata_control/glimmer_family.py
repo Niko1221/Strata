@@ -378,7 +378,9 @@ DRAFT_CONFIG_KEY = "glimmer_draft"
 VISION_FILE = MMPROJ_FILE
 VISION_GIB = 1.91
 DFLASH_GIB = 1.53
-VISION_GPU_MIN_GIB = 23.5
+#: Universal ALL-GPU Dynamic Elastic Vision (v0.2.47+): defaults to GPU on ALL discrete GPUs and unified-memory PCs
+#: (0.00 GiB idle VRAM; borrows transiently on image turns and restores immediately). CPU only when `--vision-mode cpu` or no GPU.
+VISION_GPU_MIN_GIB = 0.0
 SHOW_ENV = "STRATA_GLIMMER_SHOW"
 SOURCE_ENV = "STRATA_GLIMMER_SOURCE"
 KV_FORMATS = ("auto", "fp16", "q8_0", "q5_0", "q4_1", "nvfp4", "q4_0")
@@ -571,7 +573,7 @@ def vision_device(vram_gb: float | None, *, unified: bool = False, choice: str |
         v = float(vram_gb) if vram_gb is not None else 0.0
     except (TypeError, ValueError):
         v = 0.0
-    return "gpu" if v >= VISION_GPU_MIN_GIB else "cpu"
+    return "gpu" if v > 0.0 and v >= VISION_GPU_MIN_GIB else "cpu"
 
 
 def hf_base(repo: str, revision: str) -> str:

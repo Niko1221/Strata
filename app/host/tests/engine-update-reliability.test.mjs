@@ -249,6 +249,51 @@ test('P0 #12695/#12748/#12587: stale update-engine errors & enginePending clear 
   assert.match(opsSrc, /operations\/\$\{j\.id\}\/dismiss/);
 });
 
+test('P2 F-5: shape-only feed (engine not-in-feed with current shape engines) sets confirmedCurrent while empty not-in-feed does not', async () => {
+  const { checkComponentUpdates } = await import('../server/updates.mjs');
+
+  const shapeOnly = await checkComponentUpdates({
+    appVersion: '0.2.49',
+    control: {
+      version: '0.1.101',
+      async updateCheck() {
+        return {
+          ok: true,
+          feed: { sequence: 175 },
+          engine: { status: 'not-in-feed' },
+          shape_engines: [
+            { shape: 'glimmer', title: 'Muse-Glimmer 1.5 30B', status: 'current', installed: '0.1.101', offered: '0.1.101' },
+            { shape: 'inkling2', title: 'Inkling-2-Mini', status: 'current', installed: '0.1.101', offered: '0.1.101' },
+          ],
+          control: { installed: '0.1.101', offered: '0.1.101', status: 'current' },
+          app: { status: 'not-in-feed' },
+        };
+      },
+    },
+  });
+  assert.equal(shapeOnly.engine.status, 'current');
+  assert.equal(shapeOnly.engine.confirmedCurrent, true);
+
+  const emptyFeed = await checkComponentUpdates({
+    appVersion: '0.2.49',
+    control: {
+      version: '0.1.101',
+      async updateCheck() {
+        return {
+          ok: true,
+          feed: { sequence: 175 },
+          engine: { status: 'not-in-feed' },
+          shape_engines: [],
+          control: { installed: '0.1.101', offered: '0.1.101', status: 'current' },
+          app: { status: 'not-in-feed' },
+        };
+      },
+    },
+  });
+  assert.equal(emptyFeed.engine.status, 'current');
+  assert.notEqual(emptyFeed.engine.confirmedCurrent, true);
+});
+
 test('P0 #12748: startup reconciliation against state.json clears stale update-engine error after CLI strata update', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'strata-12748-cli-'));
   try {

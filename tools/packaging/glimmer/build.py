@@ -488,7 +488,10 @@ def execute(plan: Plan, args) -> int:
                 root = os.environ["CUDA_PATH"]
                 search += ["--search", str(Path(root) / "bin"), "--search", str(Path(root) / "bin" / "x64")]
             elif backend == "hip":
-                search += ["--search", str(Path(os.environ["ROCM_PATH"]) / "bin")]
+                rocm_root = Path(os.environ["ROCM_PATH"])
+                search += ["--search", str(rocm_root / "bin")]
+                if (rocm_root / "lib" / "llvm" / "bin").is_dir():
+                    search += ["--search", str(rocm_root / "lib" / "llvm" / "bin")]
             elif backend == "sycl":
                 sbin = Path(args.oneapi) / "compiler" / "latest" / "bin"
                 search += ["--search", str(sbin), "--search", str(Path(args.oneapi) / "tcm" / "latest" / "bin")]

@@ -1646,6 +1646,7 @@ struct GlimmerEngine::Impl {
         const char* env_iq_off = std::getenv("GLIMMER_IQ_REPACK");
         const bool want_direct_repack = !(env_iq_off && env_iq_off[0] == '0') && opts.gpus == 1;
         size_t direct_repack_budget = 0;
+        size_t direct_repack_min_free = 512ull << 20;
         if (want_direct_repack) {
             size_t free0 = 0, tot0 = 0;
             if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free0, &tot0) == cudaSuccess) {
@@ -1653,16 +1654,24 @@ struct GlimmerEngine::Impl {
                 const int64_t ctx_pages = (max_ctx + 63) / 64;
                 const uint64_t kv_min_b = static_cast<uint64_t>(13) * 2ull * 64ull *
                                           static_cast<uint64_t>(global_row_b) * static_cast<uint64_t>(ctx_pages);
+                const uint64_t swa_kv_b = plan.swa_kv_bytes;
+                const uint64_t scratch_b = estimate_prefill_scratch_bytes(kMaxChunk);
+                const uint64_t pa_scratch_b =
+                    (plan.arch == GlimmerArchClass::Rdna2)
+                        ? static_cast<uint64_t>(hip_pa::scratch_bytes(std::max(kMaxChunk, kMaxDraft), 2))
+                        : 0ull;
 #ifdef _WIN32
-                const uint64_t min_res_b = paged_batch_active ? (3072ull << 20) : (2048ull << 20);
+                const uint64_t min_res_b = paged_batch_active ? (2048ull << 20) : (1280ull << 20);
 #else
-                const uint64_t min_res_b = 1280ull << 20;
+                const uint64_t min_res_b = 512ull << 20;
 #endif
                 const uint64_t reserve_b = std::max<uint64_t>(plan.vram_safety_reserve_bytes, min_res_b);
+                const uint64_t post_load_need = kv_min_b + swa_kv_b + scratch_b + pa_scratch_b;
                 const uint64_t base_need =
                     preq.total_active_bytes + preq.draft_bytes +
                     (load_opts.host_selector ? 0ull : preq.selector_bytes) +
-                    kv_min_b + reserve_b;
+                    post_load_need + reserve_b;
+                direct_repack_min_free = std::max<size_t>(512ull << 20, static_cast<size_t>(post_load_need + (256ull << 20)));
                 if (free0 > base_need) {
                     direct_repack_budget = free0 - static_cast<size_t>(base_need);
                 }
@@ -1690,7 +1699,7 @@ struct GlimmerEngine::Impl {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
                 size_t cur_free = 0, cur_tot = 0;
                 if (cudaMemGetInfo(&cur_free, &cur_tot) != cudaSuccess ||
-                    cur_free < new_b + (512ull << 20)) {
+                    cur_free < new_b + direct_repack_min_free) {
                     (void)cudaGetLastError();
                     return false;
                 }
@@ -3177,28 +3186,15 @@ struct GlimmerEngine::Impl {
         const size_t need_mid = static_cast<size_t>(T) * static_cast<size_t>(hf.cpu_ff);
         if (w.cpu_ffn_act_mid.size() < need_mid) w.cpu_ffn_act_mid.resize(need_mid);
 
-        // NVFP4 per-tensor scales on hybrid CPU FFN slice:
-        //   down_s * W_down * (silu(gate_s * W_gate * x) * (up_s * W_up * x))
-        // = (up_s * down_s / gate_s) * W_down * (silu(W_gate * (gate_s * x)) * (W_up * (gate_s * x)))
-        const float gs = hf.gate_nvfp4_scale;
-        const float us = hf.up_nvfp4_scale;
-        const float ds = hf.down_nvfp4_scale;
-        const bool need_nvfp4_cpu_scale = (gs != 1.0f || us != 1.0f || ds != 1.0f) && (gs > 0.0f);
-        if (need_nvfp4_cpu_scale && gs != 1.0f) {
-            float* hx = w.h_ffn_x[slot].get();
-            const size_t n_xe = static_cast<size_t>(T) * static_cast<size_t>(H);
-            for (size_t i = 0; i < n_xe; ++i) hx[i] *= gs;
-        }
-
         CpuFfnSliceParams p{};
         p.x_f32 = w.h_ffn_x[slot].get();
         p.T = T;
         p.n_embd = H;
         p.c_groups = hf.n_cpu_groups;
         p.group_dim = HostFfnLayer::kGroupSize;
-        p.gate = {hf.gate.data(), hf.gate_qtype, H, hf.cpu_ff, hf.gate_row_stride};
-        p.up   = {hf.up.data(),   hf.up_qtype,   H, hf.cpu_ff, hf.up_row_stride};
-        p.down = {hf.down.data(), hf.down_qtype, hf.cpu_ff, H, hf.down_row_stride};
+        p.gate = {hf.gate.data(), hf.gate_qtype, H, hf.cpu_ff, hf.gate_row_stride, hf.gate_nvfp4_scale};
+        p.up   = {hf.up.data(),   hf.up_qtype,   H, hf.cpu_ff, hf.up_row_stride,   hf.up_nvfp4_scale};
+        p.down = {hf.down.data(), hf.down_qtype, hf.cpu_ff, H, hf.down_row_stride, hf.down_nvfp4_scale};
         p.act_mid = w.cpu_ffn_act_mid.data();
         p.y_cpu   = w.h_ffn_y[slot].get();
         p.accumulate_y = false;
@@ -3216,14 +3212,6 @@ struct GlimmerEngine::Impl {
         host_ffn_pool->dispatch(tag, [&](int wid, int nw) {
             cpu_ffn_slice_worker(p, wid, nw);
         });
-        if (need_nvfp4_cpu_scale) {
-            const float y_scale = (us * ds) / gs;
-            if (y_scale != 1.0f) {
-                float* hy = w.h_ffn_y[slot].get();
-                const size_t n_ye = static_cast<size_t>(T) * static_cast<size_t>(H);
-                for (size_t i = 0; i < n_ye; ++i) hy[i] *= y_scale;
-            }
-        }
 
         // 4. Async H2D of Y_cpu into private d_y_cpu[slot] on copy_in_stream (after previous GPU read finished).
         if (w.slot_y_consumed_pending[slot]) {

@@ -85,7 +85,7 @@ class Table(unittest.TestCase):
     def test_the_family_matches_the_data(self):
         fam = setup.QWEN4_FAMILIES["qwen4-35b-a3b"]
         self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", *qwen4_family.GGUF_BUILDS])
-        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 45)
+        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 42)
         self.assertEqual((fam["arch"], fam["tag"], fam["name"], fam["title"]), (qwen4_family.ARCH, "qwen4-35b-a3b-", "qwen4-35b-a3b", "Qwen Qwen4-35B-A3B"))
         self.assertTrue(fam["qwen4"])
         for name, (size, sha) in qwen4_family.FILES.items():
@@ -945,8 +945,8 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(setup.qwen4_gguf_urls("shard1", quant)[-1], f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION}/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf")
 
     def test_the_quant_table_has_every_pin_filled(self):
-        self.assertEqual(set(qwen4_family.GGUF_BUILDS), set(qwen4_family.GGUF_QUANTS))  # GG-06 (#12678): all 45 builds synced
-        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 45)
+        self.assertEqual(set(qwen4_family.GGUF_BUILDS), set(qwen4_family.GGUF_QUANTS))  # GG-06 (#12678/#11171): all 42 verified builds synced
+        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 42)
         self.assertEqual(qwen4_family.GGUF_BUILD, qwen4_family.GGUF_BUILDS[0])                      # the default pick keeps the old name
         self.assertEqual(qwen4_family.GGUF_FILES["shard1"], qwen4_family.GGUF_QUANTS["UD-Q4_K_XL"]["shard1"])
         self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"))
@@ -964,7 +964,7 @@ class GgufBuild(unittest.TestCase):
             self.assertTrue(qwen4_family.is_gguf_build(b) and qwen4_family.is_qwen4_model_path(name))
             self.assertEqual(qwen4_family.gguf_files_of(True, build=b)[0], name)
         self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), len(qwen4_family.GGUF_QUANTS))
-        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 45)
+        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 42)
         self.assertEqual(qwen4_family.gguf_trunk_view("UD-Q4_K_XL"), qwen4_family.GGUF_TRUNK_VIEW)          # an earlier install is still found
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES[:len(qwen4_family.GGUF_BUILDS)], qwen4_family.GGUF_BUILDS)
         self.assertEqual(set(qwen4_fit.GGUF_QUANT_NAMES), set(qwen4_family.GGUF_QUANTS))

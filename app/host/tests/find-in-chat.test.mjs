@@ -95,3 +95,34 @@ test('G-22 (#9694): FindBar guards IME Enter and Ctrl+F + chat menu are wired', 
   assert.match(chat, /<FindBar/);
   assert.match(chat, /attributeFilter:\s*\['open',\s*'hidden'\]/);
 });
+
+test('P0 F-1 (React error #300): ChatScreen calls all FindBar hooks before early loading/unavailable returns', () => {
+  const chat = readFileSync(new URL('../src/screens/Chat.tsx', import.meta.url), 'utf8');
+  const start = chat.indexOf('export function ChatScreen(');
+  assert.ok(start >= 0, 'ChatScreen component export found');
+  // Scope strictly to the ChatScreen function body (before the next top-level declaration).
+  const rest = chat.slice(start);
+  const nextTop = rest.slice(1).search(/\n(?:export )?(?:function|interface|const) [A-Z]/);
+  const body = nextTop > 0 ? rest.slice(0, nextTop + 1) : rest;
+
+  const loadingReturn = body.indexOf('if (opening || (session?.summary && !failed && !offline)) return');
+  assert.ok(loadingReturn > 0, 'early loading return found in ChatScreen()');
+
+  const afterLoadingReturn = body.slice(loadingReturn);
+  const hookCallRe = /\buse(?:State|Effect|Callback|Memo|Ref|LayoutEffect|Context|Reducer|Id|Transition|DeferredValue|ImperativeHandle|SyncExternalStore)\s*\(/g;
+  const hooksAfterReturn = [...afterLoadingReturn.matchAll(hookCallRe)].map(m => m[0]);
+  assert.deepEqual(
+    hooksAfterReturn,
+    [],
+    `Found React hook calls after ChatScreen() early loading/unavailable return (causes React #300 when opening saved chats): ${hooksAfterReturn.join(', ')}`,
+  );
+
+  // Confirm the 6 G-22 FindBar hooks exist before the early return.
+  const beforeLoadingReturn = body.slice(0, loadingReturn);
+  assert.match(beforeLoadingReturn, /const scrollToFindMatch = useCallback\(/);
+  assert.match(beforeLoadingReturn, /const closeFind = useCallback\(/);
+  assert.match(beforeLoadingReturn, /const navigateFind = useCallback\(/);
+  assert.match(beforeLoadingReturn, /window\.addEventListener\(FIND_EVENT/);
+  assert.match(beforeLoadingReturn, /findChatMatches\(root, trimmed\)/);
+  assert.match(beforeLoadingReturn, /useEffect\(\(\) => \(\) => clearFindHighlights\(\), \[\]\)/);
+});

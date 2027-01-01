@@ -103,7 +103,7 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
     && !offers.length
     && !damaged.length
     && allShapesCurrent
-    && (engine.status === 'current' || (engine.status === 'not-used' && shapes.some(row => row.status === 'current')));
+    && (engine.status === 'current' || ((engine.status === 'not-used' || engine.status === 'not-in-feed') && shapes.some(row => row.status === 'current')));
   if (confirmedCurrent) engineView.confirmedCurrent = true;
   const control_ = report.control ?? {};
   const app = report.app ?? {};

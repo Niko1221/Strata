@@ -7048,6 +7048,7 @@ struct GlimmerEngine::Impl {
             mg.n_in = H;
             mg.n_out = cur_r;
             mg.bytes = g_bytes;
+            mg.nvfp4_scale = hf.gate_nvfp4_scale;
             mg.device = w.dev;
             mg.owns_mem = false;
 
@@ -7063,6 +7064,7 @@ struct GlimmerEngine::Impl {
             mu.n_in = H;
             mu.n_out = cur_r;
             mu.bytes = u_bytes;
+            mu.nvfp4_scale = hf.up_nvfp4_scale;
             mu.device = w.dev;
             mu.owns_mem = false;
 
@@ -7098,6 +7100,7 @@ struct GlimmerEngine::Impl {
             md.n_in = hf.cpu_ff;
             md.n_out = cur_r;
             md.bytes = d_bytes;
+            md.nvfp4_scale = hf.down_nvfp4_scale;
             md.device = w.dev;
             md.owns_mem = false;
 
@@ -7242,9 +7245,9 @@ struct GlimmerEngine::Impl {
         p.n_embd = H;
         p.c_groups = hf.n_cpu_groups;
         p.group_dim = HostFfnLayer::kGroupSize;
-        p.gate = {hf.gate.data(), hf.gate_qtype, H, hf.cpu_ff, hf.gate_row_stride};
-        p.up   = {hf.up.data(),   hf.up_qtype,   H, hf.cpu_ff, hf.up_row_stride};
-        p.down = {hf.down.data(), hf.down_qtype, hf.cpu_ff, H, hf.down_row_stride};
+        p.gate = {hf.gate.data(), hf.gate_qtype, H, hf.cpu_ff, hf.gate_row_stride, hf.gate_nvfp4_scale};
+        p.up   = {hf.up.data(),   hf.up_qtype,   H, hf.cpu_ff, hf.up_row_stride,   hf.up_nvfp4_scale};
+        p.down = {hf.down.data(), hf.down_qtype, hf.cpu_ff, H, hf.down_row_stride, hf.down_nvfp4_scale};
         p.act_mid = w.cpu_ffn_act_mid.data();
         p.y_cpu   = w.h_ffn_y[slot].get();
         p.accumulate_y = false;

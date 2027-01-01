@@ -104,7 +104,7 @@ def plan(
     if vision_mode in ("cpu", "gpu", "auto"):
         v_mode = vision_mode
     else:
-        v_mode = "gpu" if (is_uma or float(vram_gb) >= fam.VISION_GPU_MIN_GIB) else "cpu"
+        v_mode = fam.vision_device(vram_gb, unified=is_uma)
 
     if kv and kv != "auto":
         kv_global = kv
@@ -120,16 +120,17 @@ def plan(
     host_selector = "0" if (is_uma or float(vram_gb) > 16.5) else "1"
     use_suffix = True
 
+    vis_tag = "elastic GPU vision" if v_mode == "gpu" else "vision on CPU"
     if total_vram < 11.5 and not is_uma:
-        note = "hybrid CPU+GPU FFN + zero-VRAM suffix lookahead (vision on CPU)"
+        note = f"hybrid CPU+GPU FFN + zero-VRAM suffix lookahead ({vis_tag})"
     elif total_vram < 15.0 and not is_uma:
-        note = "12 GB tier: compact GSQ-RCO + host selector (vision on CPU)"
+        note = f"12 GB tier: compact GSQ-RCO + host selector ({vis_tag})"
     elif total_vram < 23.5 and not is_uma:
-        note = "16-20 GB tier: 100% GPU + DFlash-2 (vision on CPU)"
+        note = f"16-20 GB tier: 100% GPU + DFlash-2 ({vis_tag})"
     elif is_uma:
-        note = "unified memory pool: 100% GPU + DFlash-2 + lazy GPU vision"
+        note = f"unified memory pool: 100% GPU + DFlash-2 + {vis_tag}"
     else:
-        note = "24 GB+ tier: 100% GPU + DFlash-2 + lazy GPU vision"
+        note = f"24 GB+ tier: 100% GPU + DFlash-2 + {vis_tag}"
 
     return GlimmerPlan(
         build=chosen_build,
@@ -246,7 +247,8 @@ def fit_row(
     model_gib = fam.FILE_BYTES.get(fname, 0) / (1024 ** 3)
     draft_gib = fam.DFLASH_GIB if p.use_dflash else 0.0
     vis_dev = p.vision_mode if p.vision_mode in ("cpu", "gpu") else fam.vision_device(vram_gb, unified=is_uma)
-    vis_vram = fam.VISION_GIB if (vision and vis_dev == "gpu") else 0.0
+    # Universal ALL-GPU Dynamic Elastic Vision: GPU vision borrows transiently during image encode (0.00 GiB idle VRAM).
+    vis_vram = 0.0
     vis_ram = fam.VISION_GIB if (vision and vis_dev == "cpu") else 0.0
     total_vram = max(0.0, float(vram_gb)) * max(1, int(gpus))
     usable_vram = max(0.0, (float(ram_gb) - 6.0) if is_uma else (total_vram - 0.94))

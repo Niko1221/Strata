@@ -1619,8 +1619,8 @@ static inline device const uchar* ink_sec4_ptr(
 // ============================================================================
 struct InkGgufExpertHeader {
     uint magic;      // 0x47475546 ('GGUF')
-    uint gu_type;    // ggml_type for gate/up
-    uint dn_type;    // ggml_type for down
+    uint gu_type;    // quant_type for gate/up
+    uint dn_type;    // quant_type for down
     uint flags;      // bit 0: 1=interleaved, 0=split [gate 0..F-1, up F..2F-1]
     float gate_scale;
     float up_scale;

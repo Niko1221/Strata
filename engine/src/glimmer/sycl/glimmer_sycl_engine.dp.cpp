@@ -1796,9 +1796,9 @@ struct GlimmerEngine::Impl {
         p.n_embd = H;
         p.c_groups = hf.n_cpu_groups;
         p.group_dim = HostFfnLayer::kGroupSize;
-        p.gate = {hf.gate.data(), hf.gate_qtype, H, hf.cpu_ff, hf.gate_row_stride};
-        p.up   = {hf.up.data(),   hf.up_qtype,   H, hf.cpu_ff, hf.up_row_stride};
-        p.down = {hf.down.data(), hf.down_qtype, hf.cpu_ff, H, hf.down_row_stride};
+        p.gate = {hf.gate.data(), hf.gate_qtype, H, hf.cpu_ff, hf.gate_row_stride, hf.gate_nvfp4_scale};
+        p.up   = {hf.up.data(),   hf.up_qtype,   H, hf.cpu_ff, hf.up_row_stride,   hf.up_nvfp4_scale};
+        p.down = {hf.down.data(), hf.down_qtype, hf.cpu_ff, H, hf.down_row_stride, hf.down_nvfp4_scale};
         p.act_mid = w.cpu_ffn_act_mid.data();
         p.y_cpu   = w.h_ffn_y[slot].get();
         p.accumulate_y = false;

@@ -321,14 +321,14 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
 
 
 def _default_search(target: str) -> list[Path]:
-    """Where a Windows build finds the redistributable DLLs its engine imports: the CUDA/HIP toolkits and PATH."""
+    """Where a Windows build finds the redistributable DLLs its engine imports: the CUDA/HIP/ROCm toolkits (incl. ROCm LLVM libomp140.x86_64.dll) and PATH."""
     if not target.startswith("windows"):
         return []
     found: list[Path] = []
-    for var in ("CUDA_PATH", "HIP_PATH"):
+    for var in ("CUDA_PATH", "HIP_PATH", "ROCM_PATH"):
         root = os.environ.get(var)
         if root:
-            found += [Path(root) / "bin" / "x64", Path(root) / "bin"]
+            found += [Path(root) / "bin" / "x64", Path(root) / "bin", Path(root) / "lib" / "llvm" / "bin"]
     found += [Path(x) for x in os.environ.get("PATH", "").split(os.pathsep) if x]
     return [d for d in found if d.is_dir()]
 

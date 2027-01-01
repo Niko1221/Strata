@@ -1374,8 +1374,8 @@ kernel void ink_mpp_mv_i8(
 
 struct InkMppGgufHdr {
     uint magic;      // 0x47475546 ('GGUF')
-    uint gu_type;    // ggml_type for gate/up
-    uint dn_type;    // ggml_type for down
+    uint gu_type;    // quant_type for gate/up
+    uint dn_type;    // quant_type for down
     uint flags;      // bit 0: 1=interleaved, 0=split
     float gate_scale;
     float up_scale;

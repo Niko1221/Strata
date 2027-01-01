@@ -894,20 +894,6 @@ export function ChatScreen() {
             {previewContent}
         </Dialog>
         : previewContent;
-    if (opening || (session?.summary && !failed && !offline)) return <section className="chat-unavailable" role="status">{tr('Loading conversation…')}</section>;
-    if ((!session && chatParam) || session?.summary || session?.trashedAt) {
-        const problem = offline || failed, trashed = session?.trashedAt && !problem;
-        return <><header className="chat-toolbar"><div className="chat-toolbar__conversation">
-            <ChatNavigation title={tr('Chat history')}/></div></header>
-          <section className="chat-unavailable" aria-labelledby="unavailable-title">
-            <Icon name="chat" size={24}/>
-            <h2 id="unavailable-title" role="status">{tr(loading ? 'Loading conversation…' : problem ? 'Couldn’t load this conversation' : trashed ? 'Moved to Trash' : 'Conversation unavailable')}</h2>
-            {!trashed && <p>{tr(loading ? 'Waiting for chat history.' : problem ? 'Your other chats are still available.' : 'This link may be out of date, or the chat may have been deleted.')}</p>}
-            <div>{trashed ? <Btn onClick={() => void changeTrash(session.id, true)}>{tr('Restore')}</Btn> : <Btn icon="refresh" disabled={loading} onClick={() => session?.summary ? selectSession(session.id) : void retryChatHistory()}>{tr('Retry')}</Btn>}
-              <Btn icon="search" onClick={() => openChatHistory()}>{tr('Search chats')}</Btn>
-              <Btn icon="new-chat" onClick={() => go('chat', newSession().id)}>{tr('New chat')}</Btn></div>
-        </section></>;
-    }
     const scrollToFindMatch = useCallback((range: Range | undefined) => {
         if (!range) return;
         pinned.current = false;
@@ -990,6 +976,20 @@ export function ChatScreen() {
         };
     }, [findOpen, findQuery, session?.id, session?.messages.length, scrollToFindMatch]);
     useEffect(() => () => clearFindHighlights(), []);
+    if (opening || (session?.summary && !failed && !offline)) return <section className="chat-unavailable" role="status">{tr('Loading conversation…')}</section>;
+    if ((!session && chatParam) || session?.summary || session?.trashedAt) {
+        const problem = offline || failed, trashed = session?.trashedAt && !problem;
+        return <><header className="chat-toolbar"><div className="chat-toolbar__conversation">
+            <ChatNavigation title={tr('Chat history')}/></div></header>
+          <section className="chat-unavailable" aria-labelledby="unavailable-title">
+            <Icon name="chat" size={24}/>
+            <h2 id="unavailable-title" role="status">{tr(loading ? 'Loading conversation…' : problem ? 'Couldn’t load this conversation' : trashed ? 'Moved to Trash' : 'Conversation unavailable')}</h2>
+            {!trashed && <p>{tr(loading ? 'Waiting for chat history.' : problem ? 'Your other chats are still available.' : 'This link may be out of date, or the chat may have been deleted.')}</p>}
+            <div>{trashed ? <Btn onClick={() => void changeTrash(session.id, true)}>{tr('Restore')}</Btn> : <Btn icon="refresh" disabled={loading} onClick={() => session?.summary ? selectSession(session.id) : void retryChatHistory()}>{tr('Retry')}</Btn>}
+              <Btn icon="search" onClick={() => openChatHistory()}>{tr('Search chats')}</Btn>
+              <Btn icon="new-chat" onClick={() => go('chat', newSession().id)}>{tr('New chat')}</Btn></div>
+        </section></>;
+    }
     const toolbar = <ChatToolbar key="toolbar" languageChoice={blank && welcome} performance={performance} chooseChatFolder={chooseFolder} fileCount={files.length} fileSummary={fileSummary} onPauseForUpdate={pauseForUpdate} onResumeAfterUpdate={resumeAfterUpdate}
         previewWidth={paneWidth} extraTabs={extraTabs} session={session} items={previewTabs} onCloseTab={closeTab} selected={modelSheet ? null : resolvedPreview} onSelect={selectPreview} onClose={closePanel} inline={inlinePreview} expanded={expanded} onExpand={() => setExpanded(v => !v)}/>;
     const composer = <Composer key="composer" blank={blank} welcome={welcome} chooseFolder={chooseFolder} composerRef={composerRef} loaded={!!loaded} streaming={streaming} onSubmit={submit} session={session} onPreview={openPreview} textareaRef={textarea}/>;

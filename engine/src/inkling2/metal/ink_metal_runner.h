@@ -1112,23 +1112,30 @@ struct InkMetalRunner {
                 }
             }
             if (!df2_path.empty()) {
-                // The one drafter rule, principle 1 (strata/core/ink_draft_rule.hpp). Unified memory: the model is "resident" while what the process holds, the drafter and 4 GiB for the system
-                // fit in the machine's memory; a Mac that pages the model already (a 16 GB Mac with a 19 GB pack) does not get the default drafter, its weights only cost cache.
+                // The one drafter rule, principle 1 (strata/core/ink_draft_rule.hpp). Unified memory: clamp budget to
+                // min(phys_mem - 4 GiB, recommended_working_set) so 24 GB Macs (workSet ~16 GiB) do not oversubscribe
+                // an already-full arena (e.g. UD-Q4_K_XL) with +1.13 GiB DFlash 2 weights unless `--draft on` is set.
                 const uint64_t phys = cx->physical_memory_bytes();
+                const uint64_t work_set = cx->recommended_working_set();
                 const uint64_t used = std::max<uint64_t>(cx->allocated(), (uint64_t)mod->map_len);
                 const uint64_t draft_b = df2_bytes_estimate(max_slots);
                 const uint64_t headroom = 4ull << 30;
+                const uint64_t phys_avail = (phys > headroom) ? (phys - headroom) : 0ull;
+                const uint64_t budget = (work_set > 0 && phys_avail > 0) ? std::min(phys_avail, work_set)
+                                      : (work_set > 0 ? work_set : phys_avail);
                 strata::core::InkDraftLoadIn in;
-                in.full_without = phys > 0 && used + headroom <= phys;
-                in.full_with = phys > 0 && used + draft_b + headroom <= phys;
-                in.tier_budget_mib = phys > used + headroom ? (double)(phys - used - headroom) / 1048576.0 : 0.0;
+                in.full_without = budget > 0 && used <= budget;
+                in.full_with = budget > 0 && used + draft_b <= budget;
+                in.tier_budget_mib = (budget > used) ? (double)(budget - used) / 1048576.0 : 0.0;
                 in.drafter_mib = (double)draft_b / 1048576.0;
                 in.user_on = draft_user_on;
                 const auto rule = strata::core::ink_draft_load_rule(in);
+                const bool oversubscribed = !draft_user_on && budget > 0 && used > budget;
                 draft_hybrid = !in.full_without;
-                if (!rule.load) {
-                    fprintf(stderr, "%s\n", strata::core::ink_draft_veto_line("[ink_metal]", "DFlash 2", (double)used / 1073741824.0, (double)(phys > headroom ? phys - headroom : 0) / 1073741824.0,
-                                                                              in.drafter_mib, (double)(phys > used + headroom ? phys - used - headroom : 0) / 1073741824.0).c_str());
+                if (!rule.load || oversubscribed) {
+                    fprintf(stderr, "%s\n", strata::core::ink_draft_veto_line("[ink_metal]", "DFlash 2", (double)used / 1073741824.0,
+                                                                              (double)(budget > draft_b ? budget - draft_b : 0) / 1073741824.0,
+                                                                              in.drafter_mib, (double)budget / 1073741824.0).c_str());
                     df2_path.clear();
                 }
             }

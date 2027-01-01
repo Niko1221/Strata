@@ -612,6 +612,11 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             wddm_chunk_cap = (plan.arch == GlimmerArchClass::Rdna4) ? 1024
                            : (plan.arch == GlimmerArchClass::Rdna2) ? 256
                                                                     : 512;
+        } else if (plan.arch == GlimmerArchClass::Rdna2 && req.vram_bytes[0] > 0 &&
+                   req.vram_bytes[0] <= 13ull * kGiB) {
+            // 12 GB RDNA2 (e.g. RX 6700 XT): keep chunk<=512 so direct_iq_repack retains
+            // ~576 MiB of VRAM for repacked IQ matrices (wins BOTH 4K prefill and decode!).
+            wddm_chunk_cap = std::min(wddm_chunk_cap, 512);
         }
         int chosen_chunk = plan.prefill_chunk;
         for (int cand : kCandidates) {
@@ -710,8 +715,8 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         // Headroom-aware GPU selector promotion on <=16 GB cards (#12548): when all weights + KV fit
         // with >= selector + 256 MiB spare VRAM, keep the DFlash-2 selector on GPU to unlock Tree-16
         // and the zero-sync CUDA Conditional Graph speculative loop.
-        if (plan.selector_on_host && plan.draft_enabled && req.selector_bytes > 0 &&
-            free_after_all >= req.selector_bytes + 256ull * kMiB) {
+        if (plan.selector_on_host && !glimmer_arch_is_hip(plan.arch) && plan.draft_enabled &&
+            req.selector_bytes > 0 && free_after_all >= req.selector_bytes + 256ull * kMiB) {
             plan.selector_on_host = false;
             fixed_vram += req.selector_bytes;
             free_after_all -= req.selector_bytes;

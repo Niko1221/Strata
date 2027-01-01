@@ -1767,15 +1767,22 @@ class Strata:
                 except (ImportError, KeyError, ValueError):
                     pass
         if cfg.get("arch") == "inkling2_loop":
-            # Inkling's DFlash-2 drafter (dflash2.safetensors) sits beside the model file without an explicit CLI path flag.
+            # Inkling's DFlash-2 drafter (dflash2.safetensors), tokenizer.json, and chat_template.jinja
+            # sit beside the model file without an explicit CLI path flag.
             try:
                 from strata_control import inkling_family
-                dflash_name = inkling_family.DFLASH2_FILE
+                sidecars = (
+                    inkling_family.DFLASH2_FILE,
+                    inkling_family.TOKENIZER_FILE,
+                    inkling_family.CHAT_TEMPLATE_FILE,
+                )
             except (ImportError, AttributeError):
-                dflash_name = "dflash2.safetensors"
+                sidecars = ("dflash2.safetensors", "tokenizer.json", "chat_template.jinja")
             for i, x in enumerate(a[:-1]):
                 if x in ("--native", "--model") and not a[i + 1].startswith("--"):
-                    files.append(Path(a[i + 1]).parent / dflash_name)
+                    parent = Path(a[i + 1]).parent
+                    for name in sidecars:
+                        files.append(parent / name)
         tok_raw = cfg.get("tokenizer")
         if isinstance(tok_raw, str) and tok_raw:
             tok_dir = Path(tok_raw)
