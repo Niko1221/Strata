@@ -9572,6 +9572,15 @@ void Engine::forward(const int* ids, int T) {
     if (tp_on() && tp_rank == 0 && tp_peer) {
         tp_drain();
         tp_ids_buf.assign(ids, ids + T);
+        // TP2 + vision: rank 0 encodes the images; mirror the image-token embeddings to rank 1 before both forward.
+        if (img_active) {
+            tp_peer->img_emb = img_emb;
+            tp_peer->img_count = img_count;
+            tp_peer->img_next = img_next;
+            tp_peer->img_active = true;
+        } else {
+            tp_peer->img_active = false;
+        }
         const bool hist = record_hist;
         tp_job = tp_w->submit([this, T, hist] {
             tp_peer->forward_tp2_worker(tp_ids_buf.data(), T, hist);
@@ -10931,7 +10940,9 @@ static int ncx_main_impl(int argc, char** argv) {
         if (req_n == 1 && !tp_explicit) tp_arg = 1;  // --gpus 1 pins single-GPU execution
         if (req_n == 2 && peer_dev_arg == -1 && split_k == 0) {  // --layer-split picks the second card itself
             if (req_ids.size() == 2 && req_ids[0] == 0) tp_dev = req_ids[1];
-            if (tp_arg == 1 || !vision_pack.empty()) {
+            // An explicit --tp 2 with --vision is a TP=2 request (forward() mirrors the image embeddings to
+            // rank 1); otherwise keep the historical peer routing for vision.
+            if (tp_arg == 1 || (!vision_pack.empty() && tp_arg != 2)) {
                 if (req_ids.size() == 2 && req_ids[0] == 0) peer_dev_arg = req_ids[1];
                 else peer_dev_arg = -2;
             }
@@ -10950,7 +10961,9 @@ static int ncx_main_impl(int argc, char** argv) {
         const bool env_tp_off = std::getenv("NCX_TP_AUTO") && std::atoi(std::getenv("NCX_TP_AUTO")) == 0;
         const bool user_wants_multi = (tp_arg == 2) || (tp_explicit && tp_arg == -1) || (gpus_arg == 2);
         const bool peer_or_split_explicit = (peer_dev_arg >= 0) || peer_pool_arg || (split_k > 0);
-        if (cmd_tp_ok && slots <= 1 && !peer_or_split_explicit && vision_pack.empty() && tp_arg != 1 && (!env_tp_off || user_wants_multi)) {
+        // TP=2 + vision is supported, but only when --tp 2 is requested explicitly (auto selection keeps vision on peer).
+        const bool vision_tp_ok = vision_pack.empty() || tp_arg == 2;
+        if (cmd_tp_ok && slots <= 1 && !peer_or_split_explicit && vision_tp_ok && tp_arg != 1 && (!env_tp_off || user_wants_multi)) {
             int nd = 0;
             if (cudaGetDeviceCount(&nd) == cudaSuccess && nd >= 2 && tp_dev >= 0 && tp_dev < nd && tp_dev != 0) {
                 ncx::ArchInfo a0, a1;
