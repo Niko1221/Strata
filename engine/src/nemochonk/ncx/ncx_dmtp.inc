@@ -104,10 +104,18 @@ bool Engine::load_dmtp(const std::string& path) {
     d.wo = up_q(p + "attention.wo.weight", H, ATT_HEADS * ATT_HD);
     // Indexer-free MTP: skip all 7 attention.indexer.* tensors and full max_ctx BF16 kc/vc/ikc;
     // allocate bounded power-of-2 symmetric-INT8 NoPE KV ring instead (~4 MiB @ 8K, ~8 MiB @ 16K).
-    m.kc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
-    m.vc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
-    m.ks_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
-    m.vs_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+    const int n_mtp_slots = std::max(1, std::min(batch_slots, NCX_MAX_SLOTS));
+    for (int s = 0; s < n_mtp_slots; ++s) {
+        m.slot_st[s].kc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
+        m.slot_st[s].vc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
+        m.slot_st[s].ks_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+        m.slot_st[s].vs_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+    }
+    m.active_slot = 0;
+    m.kc_i8 = m.slot_st[0].kc_i8;
+    m.vc_i8 = m.slot_st[0].vc_i8;
+    m.ks_f32 = m.slot_st[0].ks_f32;
+    m.vs_f32 = m.slot_st[0].vs_f32;
     m.d_ring_meta = dalloc<ncx::MtpRingMeta>(1, &bytes_state);
     CK(cudaMallocHost(&m.h_ring_meta, sizeof(ncx::MtpRingMeta)));
     l.ffn_norm = up_bf16(p + "ffn_norm.weight", 1, H);
@@ -305,28 +313,48 @@ bool Engine::load_dmtp(const std::string& path) {
     m.u0 = dalloc<bf16>(T * H);
     m.u1 = dalloc<bf16>(T * H);
     m.out = dalloc<bf16>(T * H);
-    m.h_prev = dalloc<bf16>(H);
     m.out_b = dalloc<bf16>(H);
-    m.u0_anchor = dalloc<bf16>(H);
-    m.x_attn_anchor = dalloc<bf16>(H);
+    for (int s = 0; s < n_mtp_slots; ++s) {
+        m.slot_st[s].h_prev = dalloc<bf16>(H);
+        m.slot_st[s].u0_anchor = dalloc<bf16>(H);
+        m.slot_st[s].x_attn_anchor = dalloc<bf16>(H);
+    }
+    m.h_prev = m.slot_st[0].h_prev;
+    m.u0_anchor = m.slot_st[0].u0_anchor;
+    m.x_attn_anchor = m.slot_st[0].x_attn_anchor;
 #if defined(STRATA_USE_HIP)
     // On HIP, MTP hipGraphs are ON by default (cuts ~105 WDDM/ROCm launches per draft cycle); dual-stream remains opt-in until A/B-proven per gen.
     if (const char* mg = std::getenv("NCX_MTP_GRAPH")) m.mtp_graphs_on = (std::atoi(mg) != 0);
     else m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
     m.mtp_dual_stream = (st2 != nullptr) && (std::getenv("NCX_MTP_DUAL") && std::atoi(std::getenv("NCX_MTP_DUAL")) != 0);
 #else
-    m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
+    m.mtp_graphs_on = (use_graph || batch_slots > 1) && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
     m.mtp_dual_stream = (st2 != nullptr) && !(std::getenv("NCX_MTP_NO_DUAL") && std::atoi(std::getenv("NCX_MTP_NO_DUAL")) != 0);
 #endif
-    // Zero-history compact verify-input buffers + single-launch 2D-grid gdp_commit descriptors (saves ~208 MiB VRAM)
-    std::vector<ncx::GdpCommitDesc> cdesc;
+    // Zero-history compact verify-input buffers + per-(slot, row0) gdp_commit descriptors.
+    int ngdp_cnt = 0;
+    const size_t gf_stride = (size_t)gdp_fused();
     for (auto& L2 : L) {
         if (L2.mixer != 1) continue;
         Gdp& g = L2.gdp;
-        if (!g.ver_fused) g.ver_fused = dalloc<bf16>((size_t)HIST_SLOTS * (size_t)gdp_fused(), &bytes_state);
-        cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
+        if (!g.ver_fused) g.ver_fused = dalloc<bf16>((size_t)HIST_SLOTS * gf_stride, &bytes_state);
+        ++ngdp_cnt;
     }
-    m.n_gdp_commit = (int)cdesc.size();
+    m.n_gdp_commit = ngdp_cnt;
+    m.gdp_commit_slots = n_mtp_slots;
+    const int n_row0 = (n_mtp_slots > 1) ? HIST_SLOTS : 1;
+    std::vector<ncx::GdpCommitDesc> cdesc;
+    cdesc.reserve((size_t)n_mtp_slots * (size_t)n_row0 * (size_t)ngdp_cnt);
+    for (int s = 0; s < n_mtp_slots; ++s) {
+        for (int r0 = 0; r0 < n_row0; ++r0) {
+            for (auto& L2 : L) {
+                if (L2.mixer != 1) continue;
+                Gdp& g = L2.gdp;
+                const GdpState st_s = g.state(s);
+                cdesc.push_back({g.ver_fused + (size_t)r0 * gf_stride, st_s.q_conv, st_s.k_conv, st_s.v_conv, g.conv_w, g.A_log, g.dt_bias, st_s.ssm});
+            }
+        }
+    }
     m.d_gdp_commit = dalloc<ncx::GdpCommitDesc>(cdesc.size());
     CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(64); d_amax_val = dalloc<float>(64); }
