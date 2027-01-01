@@ -2061,13 +2061,24 @@ struct GlimmerEngine::Impl {
         bool used = false;
         CudaEventGuard ev_out;
         CudaEventGuard ev_in;
+        // Long chunks are copied in parts: the second copy starts when the first part is in host memory, not when the whole chunk is.
+        static constexpr int kParts = 4;
+        CudaEventGuard ev_part[kParts - 1];
+        static size_t part_at(size_t bytes, int i) { return i == kParts ? bytes : (bytes / kParts & ~size_t{255}) * static_cast<size_t>(i); }
         bool pending = false;
         void create(int src, int dst, size_t floats) {
             h.alloc(floats);
             ev_out.create(src, cudaEventDisableTiming);
             ev_in.create(dst, cudaEventDisableTiming);
+            for (auto& e : ev_part) e.create(src, cudaEventDisableTiming);
         }
-        void reset() { ev_out.reset(); ev_in.reset(); h.reset(); pending = false; }
+        void reset() {
+            for (auto& e : ev_part) e.reset();
+            ev_out.reset();
+            ev_in.reset();
+            h.reset();
+            pending = false;
+        }
     };
     static constexpr int kTapRing = 3;
     // The queue of each card, shared by all requests: a turn starts on the card when the one handed out before it is over.
@@ -2098,7 +2109,7 @@ struct GlimmerEngine::Impl {
         }
         ~Turn() { if (hold.owns_lock()) { (void)cudaSetDevice(dev); if (cudaEventRecord(im->ev_turn[dev][kind].get(), s) == cudaSuccess) im->queues->q[dev][kind].last = im->ev_turn[dev][kind].get(); } }
     };
-    static constexpr int kWaveDeep = 2;          // steps handed out ahead of the cards
+    static constexpr int kWaveDeep = 4;          // steps handed out ahead of the cards
     CudaEventGuard ev_stage[kMaxGpus][kWaveDeep];
     float* d_tap_out[kMaxGpus] = {};             // tap layer output (16 bits with hop16), on its own card
     float* d_tap_in = nullptr;                   // the same on the drafter's card
@@ -8245,14 +8256,22 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaEventRecord(hx.ev_filled.get(), sw.stream));
             GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(hx.cs_out, hx.ev_filled.get(), 0));
             if (hx.pending) GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(hx.cs_out, hx.ev_in.get(), 0));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(hx.h.get(), hx.d_out, bytes, cudaMemcpyDeviceToHost, hx.cs_out));
-            GLIMMER_CUDA_CHECK(cudaEventRecord(hx.ev_out.get(), hx.cs_out));
+            uint8_t* const host = reinterpret_cast<uint8_t*>(hx.h.get());
+            const auto part_done = [&](int i) { return i + 1 < StageXfer::kParts ? hx.ev_part[i].get() : hx.ev_out.get(); };
+            for (int i = 0; i < StageXfer::kParts; ++i) {
+                const size_t a = StageXfer::part_at(bytes, i), n = StageXfer::part_at(bytes, i + 1) - a;
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(host + a, reinterpret_cast<const uint8_t*>(hx.d_out) + a, n, cudaMemcpyDeviceToHost, hx.cs_out));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(part_done(i), hx.cs_out));
+            }
             GLIMMER_CUDA_CHECK(cudaEventRecord(hx.ev_sent.get(), hx.cs_out));
             hx.sent = true;
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
-            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(hx.cs_in, hx.ev_out.get(), 0));
             if (hx.used) GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(hx.cs_in, hx.ev_used.get(), 0));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(hx.d_in, hx.h.get(), bytes, cudaMemcpyHostToDevice, hx.cs_in));
+            for (int i = 0; i < StageXfer::kParts; ++i) {
+                const size_t a = StageXfer::part_at(bytes, i), n = StageXfer::part_at(bytes, i + 1) - a;
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(hx.cs_in, part_done(i), 0));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(hx.d_in) + a, host + a, n, cudaMemcpyHostToDevice, hx.cs_in));
+            }
             GLIMMER_CUDA_CHECK(cudaEventRecord(hx.ev_in.get(), hx.cs_in));
             GLIMMER_CUDA_CHECK(cudaEventRecord(hx.ev_arrived.get(), hx.cs_in));
             hx.pending = true;
