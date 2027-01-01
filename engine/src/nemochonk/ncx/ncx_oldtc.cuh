@@ -31,8 +31,38 @@ __global__ void k_dequant_q8_h(const int8_t* __restrict__ q, const float* __rest
         __syncthreads();
     }
 }
+template <int CPW>
+__global__ void __launch_bounds__(256) k_dequant_q8_hv(const int8_t* __restrict__ q, const float* __restrict__ sc, size_t nch, int fwht, __half* __restrict__ out) {
+    const int lane = threadIdx.x & 31;
+    const size_t c0 = (((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5) * CPW;
+    char4 qv[CPW];
+    float s[CPW];
+    #pragma unroll
+    for (int c = 0; c < CPW; ++c) {
+        if (c0 + c < nch) {
+            const size_t base = (c0 + c) * 128 + lane * 4;
+            qv[c] = __ldg(reinterpret_cast<const char4*>(q + base));
+            s[c] = __ldg(sc + (base >> 6));
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < CPW; ++c) {
+        if (c0 + c >= nch) break;
+        float v[4] = {__fmul_rn((float)qv[c].x, s[c]), __fmul_rn((float)qv[c].y, s[c]), __fmul_rn((float)qv[c].z, s[c]), __fmul_rn((float)qv[c].w, s[c])};
+        if (fwht) warp_fwht128(v, lane);
+        __half h[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) h[i] = __float2half_rn(fminf(fmaxf(v[i], -65504.f), 65504.f));
+        *reinterpret_cast<uint2*>(out + (c0 + c) * 128 + lane * 4) = *reinterpret_cast<const uint2*>(h);
+    }
+}
 void launch_dequant_q8_h(const int8_t* q, const float* sc, int N, int K, bool fwht, __half* out, cudaStream_t st) {
-    k_dequant_q8_h<<<N, 128, 0, st>>>(q, sc, K, fwht ? 1 : 0, out);
+    if ((K & 127) || (reinterpret_cast<uintptr_t>(q) & 3) || (reinterpret_cast<uintptr_t>(out) & 7)) {
+        k_dequant_q8_h<<<N, 128, 0, st>>>(q, sc, K, fwht ? 1 : 0, out);
+        return;
+    }
+    const size_t nch = (size_t)N * K / 128, warps = (nch + 3) / 4;
+    k_dequant_q8_hv<4><<<(unsigned)((warps + 7) / 8), 256, 0, st>>>(q, sc, nch, fwht ? 1 : 0, out);
 }
 
 // scalar fallback (any alignment / tail)

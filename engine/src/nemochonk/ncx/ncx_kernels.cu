@@ -885,7 +885,9 @@ int g_expert_i8 = 0;
 int g_trunk_dp = 0;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
 static thread_local int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
-#define NCX_GROUPED_MIN_T 32
+static int g_grouped_min_t = 32;
+void set_grouped_min_t(int t) { g_grouped_min_t = t > 0 ? t : 32; }
+#define NCX_GROUPED_MIN_T g_grouped_min_t
 static int g_grouped_dp4a = 0;
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
 static int g_bw_on = 0;       // sp-pp-bw: sm_120 block-scaled MXFP4 experts in the grouped prefill path (set_bw_experts; needs the sm_120a image)
