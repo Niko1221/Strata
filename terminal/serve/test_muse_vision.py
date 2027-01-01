@@ -434,6 +434,20 @@ class MuseGlimmerServingVision(unittest.TestCase):
             with self.subTest(w=w, h=h):
                 self.assertEqual(muse_kind.projected_rows(w, h), expected)
 
+    def test_projected_rows_matches_engine_grid_at_rounding_edges(self):
+        from serve import muse_kind
+
+        cases = [
+            (216, 256, 72),      # Relative ratio error selects 80 rows.
+            (256, 216, 72),      # The native score is symmetric on transpose.
+            (225, 226, 81),      # Log-score tie prefers the larger grid.
+            (1, 8192, 725),      # The minimum one-cell clamp still fits.
+            (1, 65536, 1024),    # All four corners exceed the cap.
+        ]
+        for width, height, rows in cases:
+            with self.subTest(width=width, height=height):
+                self.assertEqual(muse_kind.projected_rows(width, height), rows)
+
     def test_rectangular_images_do_not_overcount_budget_in_prepare(self):
         import base64
         from serve import server

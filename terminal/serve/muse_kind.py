@@ -434,40 +434,41 @@ def projected_rows(width: int | None, height: int | None, *,
                    image_size: int = DEFAULT_IMAGE_SIZE,
                    patch_size: int = DEFAULT_PATCH_SIZE,
                    merge_size: int = DEFAULT_MERGE_SIZE) -> int:
-    """Projected embedding rows emitted by GlimmerVision::encode_image_file() (#12542).
-
-    Matches the engine's aspect-ratio-preserving grid selection (4 surrounding
-    `(floor, ceil)` aligned grid corners bounded by `(image_size // align)^2`,
-    choosing minimal relative aspect-ratio error and tie-breaking by larger
-    token count), instead of assuming a square `max(w, h)^2` grid.
-    """
+    """Mirror the grid selection in GlimmerVision::encode_image_file()."""
     align = max(1, patch_size * merge_size)
-    max_side = (image_size // align) * align if image_size >= align else align
-    max_tokens = (max_side // align) ** 2
+    max_side = max(1, image_size // align)
+    max_rows = max_side ** 2
     if width is None or height is None or width <= 0 or height <= 0:
-        return max_tokens
-    min_side = min(max_side, align * 8)
-    min_pixels = min_side * min_side
-    max_pixels = max_side * max_side
-    pixels = float(width) * float(height)
-    scale = 1.0
-    if pixels > max_pixels:
-        scale = math.sqrt(max_pixels / pixels)
-    elif pixels < min_pixels:
-        scale = math.sqrt(min_pixels / pixels)
-    tw = (width * scale) / align
-    th = (height * scale) / align
-    ar_in = float(width) / float(height)
-    best = None
-    for nx in {max(1, math.floor(tw)), max(1, math.ceil(tw))}:
-        for ny in {max(1, math.floor(th)), max(1, math.ceil(th))}:
-            if nx * ny > max_tokens:
+        return max_rows
+    if width == height:
+        rounded = ((width + align - 1) // align) * align
+        side = max(min(image_size, align * 8), min(image_size, rounded))
+        return (side // align) ** 2
+
+    fw, fh = width / align, height / align
+    area = fw * fh
+    min_rows = min(max_side, 8) ** 2
+    if area > max_rows or area < min_rows:
+        scale = math.sqrt(min(max_rows, max(min_rows, area)) / area)
+        fw *= scale
+        fh *= scale
+    target_ratio = width / height
+    best_rows = 0
+    best_error = math.inf
+    floor_w = max(1, math.floor(fw))
+    floor_h = max(1, math.floor(fh))
+    for nx in (floor_w, max(1, math.ceil(fw))):
+        for ny in (floor_h, max(1, math.ceil(fh))):
+            rows = nx * ny
+            if rows > max_rows:
                 continue
-            ar_err = abs((nx / ny) - ar_in) / ar_in
-            key = (ar_err, -nx * ny)
-            if best is None or key < best[0]:
-                best = (key, nx * ny)
-    return best[1] if best is not None else max_tokens
+            error = abs(math.log((nx / ny) / target_ratio))
+            if (error < best_error - 1e-12 or
+                    (abs(error - best_error) <= 1e-12 and rows > best_rows)):
+                best_error = error
+                best_rows = rows
+    # If no corner fits, clamping one side to one cell left the other too long.
+    return best_rows or min(floor_w * floor_h, max_rows)
 
 
 def extra_prompt_tokens(paths: list[str], *, patch_count: int, info: dict | None = None) -> int:
