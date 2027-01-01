@@ -1219,7 +1219,13 @@ __global__ void k_xprep(const __nv_bfloat16* __restrict__ x, int K, int fwht, fl
     }
     xh[(size_t)m * K + cb + tid] = v;
 }
+#if !defined(STRATA_USE_HIP)
+#include "ncx_s60_trunk.cuh"  // 16-bit integer S8_K GEMV for sm_60 decode
+#endif
 void launch_xprep(const __nv_bfloat16* x, int M, int K, bool fwht, float* xh, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
+    if (s60t::takes(K)) { s60t::prep(x, M, K, fwht, false, 0.f, xh, st); return; }
+#endif
     k_xprep<<<dim3(K / 128, M), 128, 0, st>>>(x, K, fwht ? 1 : 0, xh);
 }
 // nc-fastmtp: the same with the clamped relu^2 applied in float before the transform, exactly as the fused single-row GEMV (k_gemv_q8f<ACT>) does,
@@ -1237,6 +1243,9 @@ __global__ void k_xprep_act(const __nv_bfloat16* __restrict__ x, int K, int fwht
     xh[(size_t)m * K + cb + tid] = v;
 }
 void launch_xprep_act(const __nv_bfloat16* x, int M, int K, bool fwht, float cs, float* xh, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
+    if (s60t::takes(K)) { s60t::prep(x, M, K, fwht, true, cs, xh, st); return; }
+#endif
     k_xprep_act<<<dim3(K / 128, M), 128, 0, st>>>(x, K, fwht ? 1 : 0, cs, xh);
 }
 
@@ -1372,9 +1381,15 @@ static void gemv_dispatch(const int8_t* q, const float* sc, const float* xh, int
 #undef NCX_GEMV_MT
 }
 void launch_gemv_q8_bf16(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
+    if (s60t::takes(K)) { s60t::gemv(q, sc, xh, M, N, K, y, st); return; }
+#endif
     gemv_dispatch<__nv_bfloat16>(q, sc, xh, M, N, K, y, st);
 }
 void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, float* y, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
+    if (s60t::takes(K)) { s60t::gemv(q, sc, xh, M, N, K, y, st); return; }
+#endif
     gemv_dispatch<float>(q, sc, xh, M, N, K, y, st);
 }
 
@@ -1565,6 +1580,9 @@ void launch_gemv_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, const
 }
 template <bool ACT, typename OutT>
 static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
+    if (s60t::fused<OutT>(q, sc, x, N, K, fwht, ACT, cs, y, nullptr, st)) return;
+#endif
     const dim3 grid((N + 7) / 8);
     if (g_trunk_dp) { sm86q::launch_dm<ACT, OutT>(q, sc, x, 1, N, K, fwht, cs, y, st); return; }
     switch (K) {
@@ -1588,6 +1606,9 @@ void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* 
 // sp-trunk: fused GEMV + residual write (x -> W x -> bf16 -> update of the wide streams); K = 1536 / 3072 / 4096 / 6144
 template <bool ACT>
 static void gemv_write_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, const WrArgs& wr, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
+    if (s60t::fused<__nv_bfloat16>(q, sc, x, N, K, fwht, ACT, cs, (__nv_bfloat16*)nullptr, &wr, st)) return;
+#endif
     const dim3 grid((N + 7) / 8);
     __nv_bfloat16* yn = nullptr;
     switch (K) {
@@ -1620,6 +1641,7 @@ void dm_init_slots(cudaStream_t second_st) {
     }
 #if !defined(STRATA_USE_HIP)
     iqtrunk::ensure_slots(second_st);
+    s60t::init_slots();
 #endif
 #if defined(STRATA_USE_HIP)
     (void)hipdedup::ensure_scratch();
