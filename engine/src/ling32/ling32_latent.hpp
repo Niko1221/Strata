@@ -7,6 +7,8 @@
 // The three planes of a Q8 layer cache live in one allocation: [ctx][512] int8, [ctx][16] fp16 scales, [ctx][64] fp16 k_pe.
 #pragma once
 
+#include "strata/memory/kv_format.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -16,14 +18,28 @@ namespace strata::ling32 {
 
 enum class LatentFmt : int { F32 = 0, F16 = 1, Q8 = 2, F16X2 = 3 };   // F16X2: fp32-class values as two fp16 planes (hi, lo / 2^-11), same bytes as F32, AMD WMMA kernel only
 
+inline constexpr memory::KvFormat latent_to_kv_format(LatentFmt f) noexcept {
+    switch (f) {
+    case LatentFmt::F32:   return memory::KvFormat::Fp32;
+    case LatentFmt::F16:   return memory::KvFormat::Fp16;
+    case LatentFmt::Q8:    return memory::KvFormat::Q8_0;
+    case LatentFmt::F16X2: return memory::KvFormat::F16X2;
+    }
+    return memory::KvFormat::Fp32;
+}
+
 inline const char* latent_name(LatentFmt f) { return f == LatentFmt::F32 ? "f32" : f == LatentFmt::F16 ? "f16" : f == LatentFmt::F16X2 ? "f16x2" : "q8"; }
 
 inline bool latent_parse(const std::string& s, LatentFmt* out) {
-    if (s == "f32" || s == "fp32") { *out = LatentFmt::F32; return true; }
-    if (s == "f16" || s == "fp16") { *out = LatentFmt::F16; return true; }
-    if (s == "q8" || s == "q8_0") { *out = LatentFmt::Q8; return true; }
-    if (s == "f16x2") { *out = LatentFmt::F16X2; return true; }
-    return false;
+    const auto fmt = memory::kv_format_from_alias(s);
+    if (!fmt) return false;
+    switch (*fmt) {
+    case memory::KvFormat::Fp32:  *out = LatentFmt::F32; return true;
+    case memory::KvFormat::Fp16:  *out = LatentFmt::F16; return true;
+    case memory::KvFormat::Q8_0:  *out = LatentFmt::Q8; return true;
+    case memory::KvFormat::F16X2: *out = LatentFmt::F16X2; return true;
+    default: return false;
+    }
 }
 
 // bytes of one cached position of one MLA layer

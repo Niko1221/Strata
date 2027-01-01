@@ -1,9 +1,11 @@
 // tests/hy4flash_gguf/dfly_policy_test.cpp - the confidence-gated Dfly window, host only (no device, no model).
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
+#include "strata/hy4flash_gguf/serve_execution.hpp"
 #include "strata/hy4flash_gguf/suffix_drafter.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,166 @@ void check(bool ok, const char* what) {
 
 int main() {
     using namespace strata::hy4_flash;
+
+    {
+        ServeState state{};
+        strata::execution::ExecutionRequest req{};
+        req.backend = serve_backend();
+        const auto plan = [&] { return serve_execution(state, req); };
+        check(plan().decode_rows == 1, "one active serial session");
+        req.sequences = 2;
+        check(!plan(), "conversation snapshots are not parallel sessions");
+        req.sequences = 1;
+        req.required.vision = strata::execution::VisionMode::exclusive;
+        check(!plan(), "missing image shard");
+        state.vision_shard = "vision";
+        check(bool(plan()), "exclusive image turn");
+        req.required.vision = strata::execution::VisionMode::disabled;
+        req.drafter = strata::execution::DrafterKind::dfly2;
+        req.draft_tokens = 1;
+        state.enable_suffix = true;
+        check(!plan(), "warmup dropped the explicit drafter even though suffix is enabled");
+        req.drafter = strata::execution::DrafterKind::mtp;
+        check(!plan(), "MTP requires a loaded sidecar");
+
+        // MX-1: truthful verify-row derivation (1 + draft_tokens) and explicit budget enforcement.
+        alignas(16) unsigned char mtp_tag[16] = {};
+        alignas(16) unsigned char dfly_tag[16] = {};
+        state.mtp = reinterpret_cast<Mtp*>(mtp_tag);
+        state.draft_tokens = 3;
+        req.drafter = strata::execution::DrafterKind::mtp;
+        req.draft_tokens = 3;
+        const auto mtp_ok = serve_execution(state, req);
+        check(mtp_ok && mtp_ok.decode_rows == 1 && mtp_ok.verify_rows == 4 &&
+              mtp_ok.draft_tokens == 3 && mtp_ok.required_verify_rows() == 4,
+              "loaded MTP derives truthful 1 + draft_tokens verify rows");
+        check(!serve_execution(state, req, 1), "MX-1: available_verify_rows=1 rejects draft_tokens=3");
+        check(!serve_execution(state, req, 3), "MX-1: available_verify_rows=3 rejects draft_tokens=3");
+        check(!serve_execution(state, req, -1), "MX-1: negative verify-row budget fails closed");
+        const auto mtp_exact = serve_execution(state, req, 4);
+        check(mtp_exact && mtp_exact.verify_rows == 4, "MX-1: exact verify-row budget succeeds");
+        req.draft_tokens = 4;
+        check(!serve_execution(state, req), "MTP draft request exceeding loaded capacity fails closed");
+
+        // Mutual exclusion: MTP and DFly cannot both be active (serve.hpp).
+        state.dfly = reinterpret_cast<DflyRuntime*>(dfly_tag);
+        req.draft_tokens = 3;
+        check(!serve_execution(state, req), "MTP and DFly active together fails closed");
+
+        // Loaded DFly2 and standalone suffix drafters enforce 1 + dfly_k_max verify rows.
+        state.mtp = nullptr;
+        const std::string dfly_path = "dfly.gguf";
+        state.dfly_model = &dfly_path;
+        state.dfly_k_max = 3;
+        req.drafter = strata::execution::DrafterKind::dfly2;
+        req.draft_tokens = 3;
+        const auto dfly_ok = serve_execution(state, req);
+        check(dfly_ok && dfly_ok.decode_rows == 1 && dfly_ok.verify_rows == 4 &&
+              dfly_ok.required_verify_rows() == 4,
+              "loaded DFly2 derives truthful 1 + dfly_k_max verify rows");
+        check(!serve_execution(state, req, 3), "MX-1: DFly2 fails closed under insufficient verify rows");
+
+        state.dfly_model = nullptr;
+        state.enable_suffix = true;
+        req.drafter = strata::execution::DrafterKind::suffix;
+        req.draft_tokens = 3;
+        const auto sfx_ok = serve_execution(state, req);
+        check(sfx_ok && sfx_ok.decode_rows == 1 && sfx_ok.verify_rows == 4,
+              "standalone suffix drafter derives truthful 1 + dfly_k_max verify rows");
+        check(!serve_execution(state, req, 2), "MX-1: suffix drafter fails closed under insufficient verify rows");
+
+        check(serve_backend() == strata::execution::Backend::cuda ||
+              serve_backend() == strata::execution::Backend::hip,
+              "hy4flash_gguf compiled backend resolves to cuda or hip");
+        // Concrete KvFormat mapping + Checkpoint II reconciliation.
+        check(serve_kv_format(kKvF32) == strata::memory::KvFormat::Fp32 &&
+              serve_kv_format(kKvF16) == strata::memory::KvFormat::Fp16 &&
+              serve_kv_format(kKvQ8) == strata::memory::KvFormat::Q8_0 &&
+              serve_kv_format(kKvQ5) == strata::memory::KvFormat::Q5_0 &&
+              serve_kv_format(kKvQ4) == strata::memory::KvFormat::Q4_0 &&
+              serve_kv_format(kKvNvfp4) == strata::memory::KvFormat::NvFp4 &&
+              serve_kv_format(kKvFp8) == strata::memory::KvFormat::Fp8,
+              "hy4flash_gguf maps all 7 KV formats 1-to-1 without aliasing");
+        strata::execution::AllocationSnapshot hy_alloc{};
+        hy_alloc.allocated_sequences = 1;
+        hy_alloc.allocated_decode_writers = 1;
+        hy_alloc.allocated_verify_rows = 4;
+        hy_alloc.drafter_loaded = strata::execution::DrafterKind::suffix;
+        hy_alloc.drafter_max_tokens = 3;
+        check(strata::execution::reconcile_allocation(sfx_ok, hy_alloc).ok(),
+              "hy4flash_gguf suffix allocation reconciles cleanly");
+        hy_alloc.drafter_max_tokens = 2;
+        check(!strata::execution::reconcile_allocation(sfx_ok, hy_alloc).ok(),
+              "hy4flash_gguf draft token shrink fails Checkpoint II");
+        // AC-3: explicit requested.kv mismatch against actual cache format fails closed;
+        // unset requested.kv accepts auto-selected cache format.
+        // Placement-new avoids linking GPU-only KvCache::~KvCache() in this host-only test
+        // (all default-constructed vector members hold zero heap allocations).
+        alignas(KvCache) unsigned char fake_cache_buf[sizeof(KvCache)] = {};
+        auto* fake_cache = new (fake_cache_buf) KvCache();
+        fake_cache->format = kKvQ8;
+        state.cache = fake_cache;
+        req.kv = strata::memory::KvFormat::Fp16;
+        check(!bool(serve_execution(state, req)),
+              "hy4flash_gguf explicit --kv f16 rejects actual Q8_0 cache mismatch");
+        req.kv = strata::memory::KvFormat::Q8_0;
+        const auto kv_exact = serve_execution(state, req);
+        check(bool(kv_exact) && kv_exact.kv == strata::memory::KvFormat::Q8_0,
+              "hy4flash_gguf explicit --kv q8_0 matches actual Q8_0 cache");
+        req.kv = std::nullopt;
+        const auto kv_auto = serve_execution(state, req);
+        check(bool(kv_auto) && kv_auto.kv == strata::memory::KvFormat::Q8_0,
+              "hy4flash_gguf auto kv records actual Q8_0 cache");
+
+        // 1) DFly2 and suffix loop both reject kKvF32 at runtime (dfly.cu:1595, dfly_loop.cpp:208);
+        //    EngineBuilder must reject kKvF32 + DFly/suffix before READY.
+        fake_cache->format = kKvF32;
+        state.mtp = nullptr;
+        state.dfly = reinterpret_cast<DflyRuntime*>(dfly_tag);
+        state.dfly_model = &dfly_path;
+        state.dfly_k_max = 3;
+        req.drafter = strata::execution::DrafterKind::dfly2;
+        req.draft_tokens = 3;
+        req.kv = strata::memory::KvFormat::Fp32;
+        check(!bool(serve_execution(state, req)),
+              "hy4flash_gguf kKvF32 + DFly2 must fail closed");
+        state.dfly_model = nullptr;
+        state.enable_suffix = true;
+        req.drafter = strata::execution::DrafterKind::suffix;
+        check(!bool(serve_execution(state, req)),
+              "hy4flash_gguf kKvF32 + suffix loop must fail closed");
+        // 2) Drafter width above hardware/journal caps (DFly kMaxK=7, MTP=7, suffix=32) must fail closed.
+        fake_cache->format = kKvQ8;
+        req.kv = strata::memory::KvFormat::Q8_0;
+        state.dfly_model = &dfly_path;
+        state.dfly_k_max = 8;
+        req.drafter = strata::execution::DrafterKind::dfly2;
+        req.draft_tokens = 8;
+        check(!bool(serve_execution(state, req)),
+              "hy4flash_gguf DFly2 draft_tokens=8 above kMaxK=7 must fail closed");
+        state.dfly_model = nullptr;
+        state.dfly_k_max = 33;
+        req.drafter = strata::execution::DrafterKind::suffix;
+        req.draft_tokens = 33;
+        check(!bool(serve_execution(state, req)),
+              "hy4flash_gguf suffix draft_tokens=33 above kMaxDraftTokens=32 must fail closed");
+        state.dfly = nullptr;
+        state.mtp = reinterpret_cast<Mtp*>(mtp_tag);
+        state.draft_tokens = 8;
+        req.drafter = strata::execution::DrafterKind::mtp;
+        req.draft_tokens = 8;
+        check(!bool(serve_execution(state, req)),
+              "hy4flash_gguf MTP draft_tokens=8 above max 7 must fail closed");
+        // 3) Invalid/corrupt cache format integer must not silently alias to Fp16.
+        state.mtp = nullptr;
+        req.drafter = strata::execution::DrafterKind::none;
+        req.draft_tokens = 0;
+        fake_cache->format = 99;
+        req.kv = strata::memory::KvFormat::Fp16;
+        check(!bool(serve_execution(state, req)),
+              "hy4flash_gguf unknown cache format=99 must fail closed instead of aliasing Fp16");
+        state.cache = nullptr;
+    }
 
     // --draft-window's names.
     {

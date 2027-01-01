@@ -236,7 +236,7 @@ add_executable(strata-dsv41
   "${_ds4_model_src}"
 )
 set_source_files_properties("${_ds4_src_root}/ds4_main.cpp"
-  PROPERTIES COMPILE_DEFINITIONS "DS4_BUILD_ID=\"${STRATA_BUILD_ID}\"")
+  PROPERTIES COMPILE_DEFINITIONS "DS4_BACKEND_SYCL=1;DS4_BUILD_ID=\"${STRATA_BUILD_ID}\"")
 target_include_directories(strata-dsv41 PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/compat"
   "${_ds4_src_root}"
