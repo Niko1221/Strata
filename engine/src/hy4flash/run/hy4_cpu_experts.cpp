@@ -1,4 +1,9 @@
 // hy4_cpu_experts.cpp - see hy4_cpu_experts.h
+#if defined(__x86_64__) || defined(_M_X64)
+#if !defined(HY4_NO_FAST) && ((defined(__clang__) && __clang_major__ >= 12) || (defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11) || (defined(_MSC_VER) && _MSC_VER >= 1930))
+#define HY4_GCPU_ENABLE_AVXVNNI 1
+#endif
+#endif
 #include "hy4_cpu_experts.h"
 #include "hy4_cpu_k512.h"
 
@@ -1892,6 +1897,12 @@ static inline void gguf_gemm_dispatch(int kern, int code, const uint8_t* W, int 
         hy4::k512::rows_gemm_gguf(code, W, nrows, X, m, out, g_pf_rows);
         return;
     }
+#if HY4_AVX_VNNI
+    if (kern == 4) {
+        hy4::gcpu::rows_gemm_avxvnni(code, W, nrows, X, m, out, g_pf_rows);
+        return;
+    }
+#endif
     if (kern == 1 || kern == 4) {
         hy4::gcpu::rows_gemm_avx2(code, W, nrows, X, m, out, g_pf_rows);
         return;
