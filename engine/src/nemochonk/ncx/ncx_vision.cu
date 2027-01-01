@@ -41,6 +41,12 @@ namespace {
 
 typedef __nv_bfloat16 bf16;
 
+struct DeviceRestore {
+    int prev = -1;
+    DeviceRestore() { if (cudaGetDevice(&prev) != cudaSuccess) prev = -1; }
+    ~DeviceRestore() { if (prev >= 0) cudaSetDevice(prev); }
+};
+
 #define VCK(x)                                                                                           \
     do {                                                                                                 \
         cudaError_t e_ = (x);                                                                            \
@@ -271,6 +277,7 @@ struct GpuVision {
     bool strict_arena = false;
 
     ~GpuVision() {
+        DeviceRestore keep;
         cudaSetDevice(dev);
         for (void* p : allocs) cudaFree(p);
         if (act && !act_from_arena) cudaFree(act);
@@ -925,6 +932,7 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
         impl->g->dev = cuda_device;
         impl->g->fp32 = fp32_activations;
         impl->g->tf32 = allow_tf32;
+        DeviceRestore keep;
         if (!impl->g->load(pk, err)) {
             (void)cudaGetLastError();
             impl.reset();
@@ -945,6 +953,7 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
 }
 
 void NcxVision::release_scratch() {
+    DeviceRestore keep;
     if (impl && impl->g) impl->g->release_act();
 }
 
@@ -964,6 +973,7 @@ bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         if (!impl->c) return encode_cpu_fallback(chw, h, w, out, grid_h, grid_w, err, cancel_fn);
         return impl->c->encode(chw, h, w, out, last_ms, err, cancel_fn);
     }
+    DeviceRestore keep;
     if (!impl->g) {
         if (!ensure_gpu_loaded(err)) {
             (void)cudaGetLastError();

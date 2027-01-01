@@ -236,6 +236,11 @@ endif()
 if(_nc_target_cuda_archs)
   set_target_properties(ncx PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()
+set(NCX_VISION_EXTRA_ARCH "" CACHE STRING "ncx: extra sm_XX (e.g. 60) for the vision encoder code, to run it with --vision-device on an older second GPU")
+if(NCX_VISION_EXTRA_ARCH)
+  set_source_files_properties(ncx/ncx_vision.cu ncx/ncx_kernels.cu PROPERTIES COMPILE_OPTIONS
+    "--generate-code=arch=compute_${NCX_VISION_EXTRA_ARCH},code=sm_${NCX_VISION_EXTRA_ARCH}")
+endif()
 
 # ---- ncx_vision: Pixtral vision encoder of the NemoChonk Vision pack (GPU via cuBLAS, CPU via AVX2 threads) ----
 add_library(ncx_vision STATIC ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)

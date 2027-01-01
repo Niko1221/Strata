@@ -6473,7 +6473,7 @@ void Engine::vision_restore_vram() {
 
 bool Engine::encode_image_elastic(NcxVision& vis, const float* chw, int h, int w, std::vector<uint16_t>& out, int& gh, int& gw,
                                   std::string& err, const std::function<bool()>& cancel_fn, VisionElasticScope* batch_scope) {
-    if (!vis.on_gpu()) {
+    if (!vis.on_gpu() || vis.cuda_device != 0) {
         return vis.encode(chw, h, w, out, gh, gw, err, cancel_fn);
     }
     VisionElasticScope local_scope(*this, vis);
@@ -10801,6 +10801,7 @@ static int ncx_main_impl(int argc, char** argv) {
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
+    int vision_dev_arg = 0;
     bool info_kv = false;
     bool vision_gpu = false;
     bool kv_arg_set = false;
@@ -10870,6 +10871,7 @@ static int ncx_main_impl(int argc, char** argv) {
             }
 #endif
         }
+        else if (a == "--vision-device") vision_dev_arg = std::atoi(nx().c_str());
         else if (a == "--image") image_path = nx();
         else if (a == "--ids-file") ids_file = nx();
         else if (a == "--taps") taps = nx();
@@ -11109,10 +11111,11 @@ static int ncx_main_impl(int argc, char** argv) {
         // elastic GPU after e.load() + load_dmtp() finish. --vision-mode cpu loads CPU vision capped at 70% threads.
         CK(cudaSetDevice(0));
         std::string vwhy;
-        vision_gpu = ncx_vision_pick_gpu(vision_mode, 0, &vwhy);
+        vision_gpu = vision_dev_arg > 0 || ncx_vision_pick_gpu(vision_mode, 0, &vwhy);
+        vision_enc.cuda_device = vision_dev_arg;
         if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
             std::string verr;
-            if (vision_gpu) {
+            if (vision_gpu && vision_dev_arg == 0) {
                 if (!vision_enc.prepare_ondemand(vision_pack, true, verr)) {
                     std::fprintf(stderr, "vision prepare: %s\n", verr.c_str());
                     return 1;
@@ -11124,16 +11127,22 @@ static int ncx_main_impl(int argc, char** argv) {
                     std::fprintf(stderr, "[ncx] vision encoder: %s (0.00 GiB idle VRAM, lazy elastic load)\n", vwhy.c_str());
             } else {
                 const double tl = now_s();
-                if (!vision_enc.load(vision_pack, false, verr)) {
+                if (!vision_enc.load(vision_pack, vision_gpu, verr)) {
                     std::fprintf(stderr, "vision load: %s\n", verr.c_str());
                     return 1;
                 }
                 vision_load_s = now_s() - tl;
-                e.vision_loaded_cpu = true;
-                e.vision_gib_plan = 0.0;
-                if (cmd == "serve")
-                    std::fprintf(stderr, "[ncx] vision encoder on CPU (70%% cap): VRAM 0.00 GiB, RAM %.2f GiB (%.1fs)\n",
-                                 vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
+                if (vision_enc.on_gpu()) {
+                    if (cmd == "serve")
+                        std::fprintf(stderr, "[ncx] vision encoder on GPU %d: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_dev_arg,
+                                     vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
+                } else {
+                    e.vision_loaded_cpu = true;
+                    e.vision_gib_plan = 0.0;
+                    if (cmd == "serve")
+                        std::fprintf(stderr, "[ncx] vision encoder on CPU (70%% cap): VRAM 0.00 GiB, RAM %.2f GiB (%.1fs)\n",
+                                     vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
+                }
             }
         }
     }
