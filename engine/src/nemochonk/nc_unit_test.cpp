@@ -11,6 +11,7 @@
 #include "ncx/ncx_gdp_halo_plan.hpp"
 #include "ncx/ncx_iq_codec.cuh"
 #include "ncx/ncx_prefill_clamp.hpp"
+#include "nc_test_checks.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -713,7 +714,9 @@ static bool test_kquant_cuda_and_cpu_parity() {
     std::mt19937 rng(202607);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     cublasHandle_t cublas = nullptr;
-    cublasCreate(&cublas);
+    if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) return false;
+#define NC_UT_GPU(call) do { const cudaError_t e_ = (call); if (e_ != cudaSuccess) { \
+    std::printf("[FAIL] %s: %s\n", #call, cudaGetErrorString(e_)); return false; } } while (0)
 
     const NcQuantType qts[15] = {
         NcQuantType::Q4_K, NcQuantType::Q6_K, NcQuantType::Q5_K, NcQuantType::Q3_K, NcQuantType::Q8_0,
@@ -739,28 +742,29 @@ static bool test_kquant_cuda_and_cpu_parity() {
         uint8_t *d_w = nullptr, *d_act = nullptr;
         __nv_bfloat16 *d_a = nullptr, *d_c_bf16 = nullptr, *d_deq = nullptr;
         float *d_c_f32 = nullptr;
-        cudaMalloc(&d_w, h_w.size());
-        cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
-        cudaMalloc(&d_a, 16 * K * 2);
-        cudaMalloc(&d_c_bf16, 16 * N * 2);
-        cudaMalloc(&d_c_f32, 16 * N * 4);
-        cudaMalloc(&d_deq, ((size_t)N * K + 16 * (K + N)) * 4);
-        cudaMalloc(&d_act, 6 * nc_act_img_col_bytes(K));
+        NC_UT_GPU(cudaMalloc(&d_w, h_w.size()));
+        NC_UT_GPU(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+        NC_UT_GPU(cudaMalloc(&d_a, 16 * K * 2));
+        NC_UT_GPU(cudaMalloc(&d_c_bf16, 16 * N * 2));
+        NC_UT_GPU(cudaMalloc(&d_c_f32, 16 * N * 4));
+        NC_UT_GPU(cudaMalloc(&d_deq, ((size_t)N * K + 16 * (K + N)) * 4));
+        NC_UT_GPU(cudaMalloc(&d_act, 6 * nc_act_img_col_bytes(K)));
 
         NcLinearWeight lw;
         lw.qtype = qt; lw.raw = d_w; lw.N = N; lw.K = K;
 
         double min_cos = 1.0;
+        bool ran_m16 = false;
         for (int M : M_list) {
-            if (M > 6 && qt != NcQuantType::Q4_K && qt != NcQuantType::Q6_K &&
-                qt != NcQuantType::Q5_K && qt != NcQuantType::Q3_K && qt != NcQuantType::Q8_0) continue;
+            if (!nc_test::run_dense_m(qt, M)) continue;
+            ran_m16 |= M == 16;
             std::vector<uint16_t> h_a((size_t)M * K);
             std::vector<float> a_f32((size_t)M * K);
             for (int i = 0; i < M * K; ++i) {
                 h_a[i] = f32_to_bf16(dist(rng));
                 a_f32[i] = bf16_to_f32(h_a[i]);
             }
-            cudaMemcpy(d_a, h_a.data(), (size_t)M * K * 2, cudaMemcpyHostToDevice);
+            NC_UT_GPU(cudaMemcpy(d_a, h_a.data(), (size_t)M * K * 2, cudaMemcpyHostToDevice));
 
             // FP32 reference C = A @ W^T
             std::vector<float> ref((size_t)M * N, 0.0f);
@@ -773,24 +777,30 @@ static bool test_kquant_cuda_and_cpu_parity() {
             }
 
             nc_linear(cublas, d_a, lw, d_c_bf16, M, d_deq, nullptr, nullptr, d_act);
+            NC_UT_GPU(cudaGetLastError());
             nc_linear_f32(cublas, d_a, lw, d_c_f32, M, d_deq, nullptr, nullptr, d_act);
-            cudaDeviceSynchronize();
+            NC_UT_GPU(cudaGetLastError());
+            NC_UT_GPU(cudaDeviceSynchronize());
 
             std::vector<uint16_t> g_bf16((size_t)M * N);
             std::vector<float> g_f32((size_t)M * N);
-            cudaMemcpy(g_bf16.data(), d_c_bf16, (size_t)M * N * 2, cudaMemcpyDeviceToHost);
-            cudaMemcpy(g_f32.data(), d_c_f32, (size_t)M * N * 4, cudaMemcpyDeviceToHost);
+            NC_UT_GPU(cudaMemcpy(g_bf16.data(), d_c_bf16, (size_t)M * N * 2, cudaMemcpyDeviceToHost));
+            NC_UT_GPU(cudaMemcpy(g_f32.data(), d_c_f32, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
 
             double dot1 = 0, na1 = 0, nb1 = 0, dot2 = 0, nb2 = 0;
             for (int i = 0; i < M * N; ++i) {
                 double r = ref[i], b = bf16_to_f32(g_bf16[i]), f = g_f32[i];
+                if (!std::isfinite(r) || !std::isfinite(b) || !std::isfinite(f)) ok = false;
                 dot1 += r * b; na1 += r * r; nb1 += b * b;
                 dot2 += r * f; nb2 += f * f;
             }
             double c1 = dot1 / (std::sqrt(na1 * nb1) + 1e-12);
             double c2 = dot2 / (std::sqrt(na1 * nb2) + 1e-12);
+            if (!nc_test::finite_cosine(dot1, na1, nb1, c1, 0.999) ||
+                !nc_test::finite_cosine(dot2, na1, nb2, c2, 0.999)) ok = false;
             min_cos = std::min(min_cos, std::min(c1, c2));
         }
+        if (nc_test::legacy_iq(qt) && !ran_m16) ok = false;
 
         // Also test Batched (T=1), Shared-Memory 8-Warp Grouped (T=5), and CPU AVX2 MoE on (qt, qt)!
         const int L = 768, I = 1024, T = 5;
@@ -821,51 +831,53 @@ static bool test_kquant_cuda_and_cpu_parity() {
         int32_t *d_tok = nullptr;
         GpuExpertGroup *d_grp = nullptr;
         const uint8_t **d_p1 = nullptr, **d_p2 = nullptr;
-        cudaMalloc(&dw1, w1b); cudaMalloc(&dw2, w2b);
-        cudaMemcpy(dw1, hw1.data(), w1b, cudaMemcpyHostToDevice);
-        cudaMemcpy(dw2, hw2.data(), w2b, cudaMemcpyHostToDevice);
-        cudaMalloc(&d_lat, (size_t)T * L * 2);
-        cudaMemcpy(d_lat, h_lat_bf16.data(), (size_t)T * L * 2, cudaMemcpyHostToDevice);
-        cudaMalloc(&d_inter, (size_t)T * I * 2);
-        cudaMalloc(&d_acc, (size_t)T * L * 4);
-        cudaMalloc(&d_lat_q8, (size_t)T * nc_act_img_col_bytes(L));
-        cudaMalloc(&d_glat_q8, (size_t)T * nc_act_img_col_bytes(L));
-        cudaMalloc(&d_inter_q8, (size_t)T * nc_act_img_col_bytes(I));
-        cudaMalloc(&d_tok, (size_t)T * 4);
-        cudaMalloc(&d_wt, (size_t)T * 4);
-        cudaMalloc(&d_grp, sizeof(GpuExpertGroup));
-        cudaMalloc(&d_p1, sizeof(void*)); cudaMalloc(&d_p2, sizeof(void*));
+        NC_UT_GPU(cudaMalloc(&dw1, w1b)); NC_UT_GPU(cudaMalloc(&dw2, w2b));
+        NC_UT_GPU(cudaMemcpy(dw1, hw1.data(), w1b, cudaMemcpyHostToDevice));
+        NC_UT_GPU(cudaMemcpy(dw2, hw2.data(), w2b, cudaMemcpyHostToDevice));
+        NC_UT_GPU(cudaMalloc(&d_lat, (size_t)T * L * 2));
+        NC_UT_GPU(cudaMemcpy(d_lat, h_lat_bf16.data(), (size_t)T * L * 2, cudaMemcpyHostToDevice));
+        NC_UT_GPU(cudaMalloc(&d_inter, (size_t)T * I * 2));
+        NC_UT_GPU(cudaMalloc(&d_acc, (size_t)T * L * 4));
+        NC_UT_GPU(cudaMalloc(&d_lat_q8, (size_t)T * nc_act_img_col_bytes(L)));
+        NC_UT_GPU(cudaMalloc(&d_glat_q8, (size_t)T * nc_act_img_col_bytes(L)));
+        NC_UT_GPU(cudaMalloc(&d_inter_q8, (size_t)T * nc_act_img_col_bytes(I)));
+        NC_UT_GPU(cudaMalloc(&d_tok, (size_t)T * 4));
+        NC_UT_GPU(cudaMalloc(&d_wt, (size_t)T * 4));
+        NC_UT_GPU(cudaMalloc(&d_grp, sizeof(GpuExpertGroup)));
+        NC_UT_GPU(cudaMalloc(&d_p1, sizeof(void*))); NC_UT_GPU(cudaMalloc(&d_p2, sizeof(void*)));
 
         // 1) Shared-memory 8-warp grouped MoE (T=5)
-        cudaMemset(d_acc, 0, (size_t)T * L * 4);
+        NC_UT_GPU(cudaMemset(d_acc, 0, (size_t)T * L * 4));
         GpuExpertGroup hgrp{dw1, nullptr, dw2, nullptr, 0, T};
-        cudaMemcpy(d_grp, &hgrp, sizeof(hgrp), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_tok, cg.token_idx, (size_t)T * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(d_wt, cg.weight, (size_t)T * 4, cudaMemcpyHostToDevice);
+        NC_UT_GPU(cudaMemcpy(d_grp, &hgrp, sizeof(hgrp), cudaMemcpyHostToDevice));
+        NC_UT_GPU(cudaMemcpy(d_tok, cg.token_idx, (size_t)T * 4, cudaMemcpyHostToDevice));
+        NC_UT_GPU(cudaMemcpy(d_wt, cg.weight, (size_t)T * 4, cudaMemcpyHostToDevice));
         nc_kquant_experts_gpu_grouped(qt, qt, d_lat, T, d_grp, 1, T, d_tok, d_wt,
                                       d_inter, d_lat_q8, d_glat_q8, d_inter_q8, d_acc, L, I, 16.0f, nullptr);
-        cudaDeviceSynchronize();
+        NC_UT_GPU(cudaGetLastError()); NC_UT_GPU(cudaDeviceSynchronize());
         std::vector<float> gpu_grp((size_t)T * L);
-        cudaMemcpy(gpu_grp.data(), d_acc, (size_t)T * L * 4, cudaMemcpyDeviceToHost);
+        NC_UT_GPU(cudaMemcpy(gpu_grp.data(), d_acc, (size_t)T * L * 4, cudaMemcpyDeviceToHost));
 
         // 2) Batched MoE (T=1, tok 0)
-        cudaMemset(d_acc, 0, (size_t)L * 4);
+        NC_UT_GPU(cudaMemset(d_acc, 0, (size_t)L * 4));
         const uint8_t* p1v = dw1; const uint8_t* p2v = dw2;
-        cudaMemcpy(d_p1, &p1v, sizeof(void*), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_p2, &p2v, sizeof(void*), cudaMemcpyHostToDevice);
+        NC_UT_GPU(cudaMemcpy(d_p1, &p1v, sizeof(void*), cudaMemcpyHostToDevice));
+        NC_UT_GPU(cudaMemcpy(d_p2, &p2v, sizeof(void*), cudaMemcpyHostToDevice));
         nc_kquant_experts_gpu_batched(qt, qt, d_lat, 1, d_p1, d_p2, d_tok, d_wt,
                                       d_inter, d_lat_q8, d_inter_q8, d_acc, 1, L, I, 16.0f, nullptr);
-        cudaDeviceSynchronize();
+        NC_UT_GPU(cudaGetLastError()); NC_UT_GPU(cudaDeviceSynchronize());
         std::vector<float> gpu_bat(L);
-        cudaMemcpy(gpu_bat.data(), d_acc, (size_t)L * 4, cudaMemcpyDeviceToHost);
+        NC_UT_GPU(cudaMemcpy(gpu_bat.data(), d_acc, (size_t)L * 4, cudaMemcpyDeviceToHost));
 
         double dg = 0, na = 0, nb = 0, db = 0, na0 = 0, nb0 = 0;
         for (int i = 0; i < T * L; ++i) {
+            if (!std::isfinite(cpu_out[i]) || !std::isfinite(gpu_grp[i])) ok = false;
             dg += (double)cpu_out[i] * (double)gpu_grp[i];
             na += (double)cpu_out[i] * (double)cpu_out[i];
             nb += (double)gpu_grp[i] * (double)gpu_grp[i];
         }
         for (int i = 0; i < L; ++i) {
+            if (!std::isfinite(cpu_out[i]) || !std::isfinite(gpu_bat[i])) ok = false;
             db += (double)cpu_out[i] * (double)gpu_bat[i];
             na0 += (double)cpu_out[i] * (double)cpu_out[i];
             nb0 += (double)gpu_bat[i] * (double)gpu_bat[i];
@@ -874,7 +886,9 @@ static bool test_kquant_cuda_and_cpu_parity() {
         double cos_bat = db / (std::sqrt(na0 * nb0) + 1e-12);
         std::printf("[PASS/CHECK] K-Quant %-4s CUDA(M=1/4/6/16) min_cos=%.7f | MoE batched=%.7f smem_grp5=%.7f\n",
                     nc_qtype_name(qt), min_cos, cos_bat, cos_grp);
-        if (min_cos < 0.999 || cos_bat < 0.999 || cos_grp < 0.999) ok = false;
+        if (!std::isfinite(min_cos) ||
+            !nc_test::finite_cosine(db, na0, nb0, cos_bat, 0.999) ||
+            !nc_test::finite_cosine(dg, na, nb, cos_grp, 0.999)) ok = false;
 
         cudaFree(d_w); cudaFree(d_a); cudaFree(d_c_bf16); cudaFree(d_c_f32); cudaFree(d_deq); cudaFree(d_act);
         cudaFree(dw1); cudaFree(dw2); cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc);
@@ -882,6 +896,7 @@ static bool test_kquant_cuda_and_cpu_parity() {
         cudaFree(d_grp); cudaFree(d_p1); cudaFree(d_p2);
     }
     cublasDestroy(cublas);
+#undef NC_UT_GPU
     return ok;
 }
 
