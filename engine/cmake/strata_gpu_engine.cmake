@@ -1355,7 +1355,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_steps_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_steps_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_steps_parity COMMAND kv_steps_parity)
-  if(STRATA_ENABLE_CUDA)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    # the QSA append/rewind parity test calls native_qsa_restore_spare, which is not compiled under hipcc;
+    # the gfx906 compat build sets STRATA_ENABLE_CUDA, so exclude it there like the kernel itself
     add_executable(qsa_append_groups_parity src/kernels/qsa_append_groups_parity.cpp)
     target_include_directories(qsa_append_groups_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(qsa_append_groups_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
