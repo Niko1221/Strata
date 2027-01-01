@@ -236,7 +236,25 @@ fn endpoint_override() -> Option<String> {
     }
 }
 
+/// True when the authority component of an `http://` or `https://` URL specifies an explicit numeric port.
+fn authority_has_explicit_port(candidate: &str) -> bool {
+    let Some((_, after_scheme)) = candidate.split_once("://") else {
+        return false;
+    };
+    let authority = after_scheme.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    let port = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split_once(']')
+            .and_then(|(_, after_bracket)| after_bracket.strip_prefix(':'))
+    } else {
+        hostport.rsplit_once(':').map(|(_, p)| p)
+    };
+    matches!(port, Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Normalize a raw proxy authority/URL (`127.0.0.1:7890` or `http://127.0.0.1:7890`) to an HTTP(S) proxy URL.
+/// Preserves an explicit default port (`:80` for `http`, `:443` for `https`) so Python `urllib` does not substitute
+/// the target URL's port when connecting to the proxy (#12974).
 /// Rejects `socks://` / `socks5://` / malformed values because `reqwest` is built without the `socks` feature.
 fn normalize_http_proxy_value(raw: &str) -> Option<String> {
     let s = raw.trim();
@@ -256,7 +274,18 @@ fn normalize_http_proxy_value(raw: &str) -> Option<String> {
     };
     let parsed: tauri::Url = candidate.parse().ok()?;
     if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
-        Some(parsed.to_string().trim_end_matches('/').to_string())
+        let mut out = parsed.to_string();
+        if parsed.port().is_none() && authority_has_explicit_port(&candidate) {
+            if let Some(default_port) = parsed.port_or_known_default() {
+                let scheme_end = parsed.scheme().len() + 3;
+                let auth_end = out[scheme_end..]
+                    .find(['/', '?', '#'])
+                    .map(|i| scheme_end + i)
+                    .unwrap_or(out.len());
+                out.insert_str(auth_end, &format!(":{default_port}"));
+            }
+        }
+        Some(out.trim_end_matches('/').to_string())
     } else {
         None
     }
@@ -1393,6 +1422,24 @@ mod tests {
         assert_eq!(parse_windows_proxy_server("socks=127.0.0.1:1080", "https"), None);
         assert_eq!(parse_windows_proxy_server("socks5://127.0.0.1:1080", "https"), None);
         assert_eq!(parse_windows_proxy_server("", "https"), None);
+    }
+
+    // #12974: url::Url drops default ports (:80 for http, :443 for https), causing Python urllib to dial the target port.
+    #[test]
+    fn windows_proxy_server_parser_preserves_explicit_default_ports() {
+        assert_eq!(parse_windows_proxy_server("127.0.0.1:80", "https").as_deref(), Some("http://127.0.0.1:80"));
+        assert_eq!(parse_windows_proxy_server("http://127.0.0.1:80", "http").as_deref(), Some("http://127.0.0.1:80"));
+        assert_eq!(parse_windows_proxy_server("https://127.0.0.1:443", "https").as_deref(), Some("https://127.0.0.1:443"));
+        assert_eq!(parse_windows_proxy_server("http=127.0.0.1:80;https=127.0.0.1:80", "http").as_deref(), Some("http://127.0.0.1:80"));
+        assert_eq!(parse_windows_proxy_server("http=127.0.0.1:80;https=127.0.0.1:80", "https").as_deref(), Some("http://127.0.0.1:80"));
+        assert_eq!(parse_windows_proxy_server("[::1]:80", "http").as_deref(), Some("http://[::1]:80"));
+        assert_eq!(parse_windows_proxy_server("https://[::1]:443", "https").as_deref(), Some("https://[::1]:443"));
+        assert_eq!(parse_windows_proxy_server("http://[::1]", "http").as_deref(), Some("http://[::1]"));
+        assert_eq!(parse_windows_proxy_server("http://127.0.0.1", "http").as_deref(), Some("http://127.0.0.1"));
+        assert_eq!(parse_windows_proxy_server("http://127.0.0.1/path:80", "http").as_deref(), Some("http://127.0.0.1/path:80"));
+        assert_eq!(parse_windows_proxy_server("http://user:80@127.0.0.1", "http").as_deref(), Some("http://user:80@127.0.0.1"));
+        assert_eq!(parse_windows_proxy_server("http://user:pass@127.0.0.1:80", "http").as_deref(), Some("http://user:pass@127.0.0.1:80"));
+        assert_eq!(parse_windows_proxy_server("127.0.0.1:7890", "https").as_deref(), Some("http://127.0.0.1:7890"));
     }
 
     #[test]
