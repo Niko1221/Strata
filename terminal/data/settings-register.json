@@ -90475,6 +90475,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q8_HOIST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2106,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "94fe0714bb",
+   "first_date": "2026-12-31",
+   "since": null,
+   "last_commit": "94fe0714bb",
+   "last_date": "2026-12-31",
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Opt-in (=1), off by default: Q8_0 kernel for 3 to 8 columns that loads the activations of each column once a block step, same bits (sm_80 or newer; engine/src/kernels/cuda/native_mmvq.cu, #12935).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q8_INPLACE",
    "backends": [
     "cuda-hip",
