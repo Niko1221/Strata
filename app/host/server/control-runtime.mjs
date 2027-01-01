@@ -353,22 +353,27 @@ export function createControl({ control = findControl(), env = process.env, run 
      * The explicit update step. These are the only calls that let Control reach the network: `acquire` removes
      * STRATA_NO_ACQUIRE for that one process. Starting, serving, listing and rolling back never do.
      */
-    async updateCheck({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, appVersion = env.STRATA_APP_VERSION ?? null, wantEngine = false } = {}) {
+    async updateCheck({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, appVersion = env.STRATA_APP_VERSION ?? null, wantEngine = false, wantShape = null } = {}) {
       /* One check at a time per question: Control's update lock lets one `update --check` in and refuses the rest ("another update is already running"). Two pages
          (the app window and a browser tab), the first-run card and Settings > About, or a press at the same moment as the first read each started their own
          check, and the one that lost the lock showed "couldn't read its download list" for good (0.2.16 N-A1, about 1 start in 8) or "another update is already
          running" (N-A3). A call that meets a check in flight takes its answer. */
-      const key = JSON.stringify([feed, appVersion, !!wantEngine]);
+      const shapeArg = typeof wantShape === 'string' && /^[a-z][a-z0-9_]{1,21}[a-z0-9]$/.test(wantShape) ? wantShape : null;
+      const key = JSON.stringify([feed, appVersion, !!wantEngine, shapeArg]);
       const running = checksInFlight.get(key);
       if (running) return running;
-      const args = ['update', '--check', '--output', 'json', ...feedArgs(feed), ...(wantEngine ? ['--want-engine'] : []), ...(appVersion ? ['--app-version', appVersion] : [])];
+      const args = ['update', '--check', '--output', 'json', ...feedArgs(feed), ...(wantEngine ? ['--want-engine'] : []), ...(shapeArg ? ['--want-shape', shapeArg] : []), ...(appVersion ? ['--app-version', appVersion] : [])];
       const before = lastCheck;      // a check about another question (the app's version differs) follows the one in flight, so the two never meet at the lock
       const attempt = (async () => {
         await before.catch(() => {});
         /* A check is short, so a lock held by someone else (a Terminal's `strata update`, the end of another check) is waited for, up to lockWaitMs, before it is an answer. */
         for (let tries = 0; ; tries++) {
           try {
-            const result = await callWantingEngine(args, { timeoutMs: 90_000, acquire: true });
+            let result = await callWantingEngine(args, { timeoutMs: 90_000, acquire: true });
+            if (shapeArg && result.code === 2 && /unrecognized arguments?:?[^\n]*--want-shape/i.test(`${result.stderr ?? ''}\n${result.text ?? ''}`)) {
+              const fallbackArgs = args.filter((a, i, arr) => a !== '--want-shape' && arr[i - 1] !== '--want-shape');
+              result = await callWantingEngine(fallbackArgs, { timeoutMs: 90_000, acquire: true });
+            }
             if (result.json?.ok) return result.json;
             throw failure(result, 'The update check failed.');
           } catch (error) {

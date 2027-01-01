@@ -31,7 +31,7 @@ function parseReleaseAsset(asset, publishedAt) {
   let family = 'qwen';
   if (/q4[-_]?lite/i.test(prefix)) family = 'shape:q4_lite';
   else if (/hy4/i.test(prefix)) family = 'shape:hy4';
-  else if (/inkling/i.test(prefix)) family = 'shape:inkling';
+  else if (/inkling/i.test(prefix)) family = 'shape:inkling2';
   else if (/ling32/i.test(prefix)) family = 'shape:ling32';
   else if (/nemochonk/i.test(prefix)) family = 'shape:nemochonk';
   else if (/glimmer/i.test(prefix)) family = 'shape:glimmer';
@@ -221,10 +221,16 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
     inFlight = p;
     return p;
   }
-  async function check() {
+  async function check(request = {}) {
     if (typeof control?.updateCheck !== 'function') return fail('Update Strata to check for engines.', 501);
+    const requestedShape = typeof request?.family === 'string' && request.family.startsWith('shape:')
+      ? request.family.slice('shape:'.length)
+      : null;
     try {
-      const [report, relMeta] = await Promise.all([control.updateCheck({ wantEngine: true }), fetchReleaseMeta(fetchReleases)]);
+      const [report, relMeta] = await Promise.all([
+        control.updateCheck({ wantEngine: true, ...(requestedShape ? { wantShape: requestedShape } : {}) }),
+        fetchReleaseMeta(fetchReleases),
+      ]);
       const feedDate = report.feed?.published_at || report.feed?.generated_at || report.app?.pub_date || undefined;
       const main = report.engine ?? {};
       const mainDamaged = Array.isArray(main.damaged) && main.damaged.length > 0 && !!main.offered?.version;
@@ -299,7 +305,7 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
       notice = 'Switch cancelled.';
       return reply({ ok: true });
     }
-    if (action === 'check') return check();
+    if (action === 'check') return check(request);
     if (reservation || (queued && !waiting)) return fail('Cancel the queued switch first.');
     const { family, identity, revision, policy, whenIdle } = request ?? {};
     if ((action === 'use' || action === 'remove') && identity == null) {

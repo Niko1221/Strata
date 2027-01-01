@@ -160,7 +160,7 @@ const idFor = (name, existing) => {
 };
 
 /** The tool servers that are on, by the name the Harness knows them under. */
-function namedServers(custom) {
+export function namedServers(custom) {
   const servers = new Map();
   for (const t of custom.filter(t => t.enabled && t.kind === 'server')) {
     const base = `custom-${t.id.replace(/_/g, "-")}`;

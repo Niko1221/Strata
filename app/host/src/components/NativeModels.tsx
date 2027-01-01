@@ -5,7 +5,7 @@ import { ModelConnections, ModelEngines, ModelTabs, type ModelView } from './Mod
 import { ModelsLoading, ModelsReadError, ModelActionError } from './ModelFeedback';
 import { ManagedVersions, ModelLibrary } from './ModelLibrary';
 import { contextLabel, validContext, instanceContext, workNotice } from '../lib/model-context';
-import { inUse, libraryEntries, localLoadOptions, reviewedInstances, savedLoad, type LibraryEntry, type InstalledModel } from '../lib/model-library';
+import { inUse, libraryEntries, localLoadOptions, refreshLibraryEntry, reviewedInstances, savedLoad, type LibraryEntry, type InstalledModel } from '../lib/model-library';
 import { gpuUnavailable } from '../lib/model-pick';
 import { quantFit, quantReadyIds, quantRecommendations, quantUnavailable } from '../lib/quant-recommendations';
 import { tr } from '../lib/i18n';
@@ -15,7 +15,7 @@ import { Screen } from './layout';
 import { VersionPicker, versionName, versionSummaryText } from './VersionPicker';
 import { FamilySwitch } from './FamilySwitch';
 import { PcComputer } from './PcComputer';
-import { cardRoomGb, cardMemoryGb, sharesMemory, contextCacheGb, fitOn, memoryNeeded, versionFit } from '../lib/native-fit';
+import { cardRoomGb, cardMemoryGb, sharesMemory, contextCacheGb, fitOn, memoryNeeded, vendorName, versionFit } from '../lib/native-fit';
 import { contextIsTight, DEFAULT_CONTEXT, openingContext, versionContext } from '../lib/default-context';
 import { GpuRoles } from './GpuRoles';
 import { fromLegacy, normalize as normalizeRoles, order as roleOrder, recommend as recommendRoles, rows as roleRows, sameRoles, rolesForConfig, savedSelection, layerSplitIssue, layerSplitExample, vramOn, type RoleCard, type Roles } from '../lib/gpu-roles';
@@ -375,7 +375,11 @@ export function NativeModels({ onOtherModels, onImport }: {
     const peerNotice = isNemoSelected ? nemochonkPeerFallbackNotice(selectedSize?.nemochonk, chosenCards.length) : null;
     const cardsGpus = roleCards.length > 1 || roles ? chosenCards : [];
     const nvlinkOffered = roleCards.length > 1 && cardsGpus.length >= 2 && engineVendor === 'nvidia' && (isQ4Selected || !isHy4Selected);
-    const tpOffered = roleCards.length > 1 && cardsGpus.length >= 2 && (isQ4Selected || isNemoSelected || isGlimmerSelected || isDsv41Selected || !isHy4Selected);
+    const tpVendor = vendorName(engineVendor || pcGpus[0]?.vendor || roleCards[0]?.vendor);
+    const tpOffered = roleCards.length > 1 && cardsGpus.length >= 2 && (
+        (tpVendor === 'nvidia' && (isQ4Selected || isNemoSelected || isGlimmerSelected || isDsv41Selected)) ||
+        (tpVendor === 'amd' && isDsv41Selected)
+    );
     const pcGpu = pcGpus.find(g => g.index === chosenCards.at(-1));
     const pcVram = cardRoomGb(pcGpu ? [pcGpu] : []);
     const splitValue = expert && !isHy4Selected && cardsGpus.length > 1 ? split.trim() || 'auto' : 'auto';
@@ -686,17 +690,23 @@ export function NativeModels({ onOtherModels, onImport }: {
         });
     }
     // A direct load uses only the saved settings for this exact version.
-    async function loadSaved(entry: LibraryEntry): Promise<string | null> {
-        if (!native || pending || active || listPending || native.error || !native.available || (!(expert && multiple) && running.some(inUse))) return null;
-        if (engineMissingFor(native, entry.family?.family ?? entry.version?.sourceFamily)) {
-            setEnginePrompt(entry);
+    async function loadSaved(entry: LibraryEntry, opts?: { skipEngineCheck?: boolean }): Promise<string | null> {
+        const current = nativeState() ?? native;
+        const currentActive = current?.jobs.find(j => j.state === 'running');
+        const currentRunning = current?.instances.filter(i => i.status === 'ready') ?? [];
+        const currentListPending = installedListPending(current);
+        if (!current || pending || currentActive || currentListPending || current.error || !current.available || (!(expert && multiple) && currentRunning.some(inUse))) return null;
+        const currentFamilies = nativeCatalogModels(current.catalog?.families ?? [], current.installed?.models);
+        const target = refreshLibraryEntry(entry, current, currentFamilies);
+        if (!opts?.skipEngineCheck && engineMissingFor(current, target.family?.family ?? target.version?.sourceFamily)) {
+            setEnginePrompt(target);
             return null;
         }
-        const request = savedLoad(entry, native, expert && multiple);
+        const request = savedLoad(target, current, expert && multiple, opts);
         const launched = followLaunch();
         if (!request) return null;
-        if (entry.family) { setFamily(entry.family.family); setSize(entry.id); }
-        setPendingId(entry.id);
+        if (target.family) { setFamily(target.family.family); setSize(target.id); }
+        setPendingId(target.id);
         let startedId: string | null = null;
         await perform(async () => {
             const result = await nativeAction<NativeJob>('operations', request);
@@ -1334,7 +1344,7 @@ export function NativeModels({ onOtherModels, onImport }: {
             </>}
           </>}
         </div>}
-        <EngineRequiredDialog entry={enginePrompt} native={native} onClose={() => setEnginePrompt(null)} onLoadedReady={entry => void loadSaved(entry)}/>
+        <EngineRequiredDialog entry={enginePrompt} native={native} onClose={() => setEnginePrompt(null)} onLoadedReady={entry => void loadSaved(entry, { skipEngineCheck: true })}/>
         <BenchmarkDialog target={benchmarkTarget} autoStart={!!benchmarkTarget?.instanceId} onClose={() => setBenchmarkTarget(null)} onLoadModel={loadSaved}/>
         <Dialog open={panel} closing={closing} onClosed={closePanel} className="model-config" title={<span className="model-config-title">
               <ModelLogo family={selectedFamily?.family} title={selectedFamily?.title} size={32}/>

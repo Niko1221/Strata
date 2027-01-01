@@ -2,7 +2,7 @@ import '../styles/engine-tab.css';
 import { useEffect, useRef, useState } from 'react';
 import { localeTag, tr } from '../lib/i18n';
 import { useNative, nativeAction, refreshNative, type NativeJob } from '../lib/native';
-import { currentEngineTabError } from '../lib/native-job-diagnostics';
+import { currentEngineTabError, dedupeEngineTabError } from '../lib/native-job-diagnostics';
 import { useInstalledVersions, useLastUpdateCheck } from '../lib/update-check';
 import {
   type EngineGroup,
@@ -147,7 +147,10 @@ export function SettingsEngine() {
     const tracked = activateAfter.jobId ? native?.jobs.find(j => j.id === activateAfter.jobId) : job;
     if (tracked?.state === 'running') return;
     if (tracked?.state === 'error') {
-      setError({ message: tracked.error || tracked.summary || tr('Engine download failed.'), detail: tracked.details });
+      const shownByBanner = currentEngineTabError(native?.jobs ?? [], lastCheck)?.id === tracked.id;
+      if (!shownByBanner) {
+        setError({ message: tracked.error || tracked.summary || tr('Engine download failed.'), detail: tracked.details });
+      }
       setActivateAfter(null);
       return;
     }
@@ -466,8 +469,13 @@ export function SettingsEngine() {
       <p className="small">{tr('Waiting to switch to {0}. Unload all models when ready.', [list.queued.version])}</p>
       <Btn size="sm" disabled={pending} onClick={() => void run('cancel')}>{tr('Cancel switch')}</Btn>
     </div>}
-    {bannerErrorJob && <ErrorNotice message={bannerErrorJob.error || bannerErrorJob.summary} detail={bannerErrorJob.details} onDismiss={() => void nativeAction(`operations/${bannerErrorJob.id}/dismiss`).catch(() => undefined)}/>}
-    {error && <ErrorNotice message={error.message} detail={error.detail} onDismiss={() => setError(null)}/>}
+    {(() => {
+      const visibleLocalError = dedupeEngineTabError(bannerErrorJob, error);
+      return <>
+        {bannerErrorJob && <ErrorNotice message={bannerErrorJob.error || bannerErrorJob.summary} detail={bannerErrorJob.details} onDismiss={() => void nativeAction(`operations/${bannerErrorJob.id}/dismiss`).catch(() => undefined)}/>}
+        {visibleLocalError && <ErrorNotice message={visibleLocalError.message} detail={visibleLocalError.detail} onDismiss={() => setError(null)}/>}
+      </>;
+    })()}
     <div role="status" className="small muted engine-message">{said || list?.notice || (job?.state === 'done' && tr(job.summary))}</div>
     {job?.result?.comparison && <Comparison report={job.result.comparison}/>}
     {list?.available && !count && !extraOffers.length && !checking && <p className="small muted">{tr('No engines are installed yet.')}</p>}

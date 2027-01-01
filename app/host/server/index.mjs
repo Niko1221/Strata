@@ -39,8 +39,8 @@ import { contextOptimizerSettings, probeContextOptimizer, savedContextOptimizer 
 import { agentWindowVerdict, agentWindowNote } from './agent/agent-window.mjs';
 import { skipAutoTitle } from './title-policy.mjs';
 import { ASSUMED_API_CONTEXT, chatModeOf, narrower, connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, compactionNumber, compactionThreshold, compactionView, localOutputBudget, MIN_THRESHOLD_RATIO } from './agent/profile.mjs';
-import { createAgentTools } from './agent/tools-settings.mjs';
-import { createChatMcpTogglesStore, summarizeChatMcpServers } from './agent/mcp-chat-toggles.mjs';
+import { createAgentTools, namedServers } from './agent/tools-settings.mjs';
+import { createChatMcpTogglesStore, createMcpToolsDiscovery, summarizeChatMcpServers } from './agent/mcp-chat-toggles.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
 import { createVisualBrowserManager } from './visual-browser.mjs';
@@ -308,8 +308,9 @@ const agentTools = createAgentTools({ read: () => store.get().agentTools, write:
 agentTools.ensureFile();
 const chatMcpToggles = createChatMcpTogglesStore({ filePath: join(store.DATA_DIR, 'agent', 'chat-mcp-toggles.json') });
 chatMcpToggles.setFeatureEnabled(store.get().agentTools?.perChatMcpToggles === true);
+const mcpToolsDiscovery = createMcpToolsDiscovery({ cacheFile: join(store.DATA_DIR, 'agent', 'mcp-tools-cache.json') });
 
-function collectChatMcpServers() {
+async function collectChatMcpServers() {
   const out = [];
   const seen = new Set();
   const nativeSnap = native.state();
@@ -322,39 +323,51 @@ function collectChatMcpServers() {
       const key = name.toLowerCase();
       if (!name || seen.has(key)) continue;
       seen.add(key);
+      const rawTools = Array.isArray(s.tools) && s.tools.length > 0
+        ? s.tools
+        : (mcpToolsDiscovery.cachedHarnessTools(name) ?? []);
       out.push({
         name,
         displayName: name,
         state: String(s.state ?? s.status ?? 'ready').toLowerCase(),
         transport: s.transport ? String(s.transport) : undefined,
-        tools: Array.isArray(s.tools) ? s.tools : [],
+        tools: rawTools,
       });
     }
   }
   const toolsView = agentTools.view();
-  for (const custom of toolsView.custom ?? []) {
-    if (custom.kind !== 'server' || !custom.enabled) continue;
-    const harnessName = `custom-${custom.id.replace(/_/g, '-')}`.slice(0, 32);
+  const profileServers = agentTools.profileView().servers ?? {};
+  const enabledCustom = (toolsView.custom ?? []).filter(c => c.kind === 'server' && c.enabled);
+  const customMap = namedServers(enabledCustom);
+  const customEntries = [];
+  for (const [harnessName, custom] of customMap.entries()) {
     const key = harnessName.toLowerCase();
     if (seen.has(key) || seen.has(custom.name.toLowerCase())) continue;
     seen.add(key);
+    customEntries.push({ harnessName, custom, spec: custom.fault ? null : (profileServers[harnessName] ?? null) });
+  }
+  const discoveredCustom = await Promise.all(
+    customEntries.map(async entry => ({
+      ...entry,
+      tools: entry.custom.fault ? [] : await mcpToolsDiscovery.toolsFor(entry.harnessName, entry.spec),
+    })),
+  );
+  for (const { harnessName, custom, tools } of discoveredCustom) {
     out.push({
       name: harnessName,
       displayName: custom.name,
       state: custom.fault ? 'failed' : 'ready',
       transport: /^https?:\/\//i.test(custom.address ?? '') ? 'http' : 'stdio',
-      tools: [],
-      toolCount: 0,
-      tokens: 0,
+      tools,
     });
   }
   return { servers: out, defaultContext: Number(primary?.metrics?.engine?.max_context ?? primary?.context ?? 0) || 0 };
 }
 
-function chatMcpToolsView(chatId, requestedContext = 0) {
+async function chatMcpToolsView(chatId, requestedContext = 0) {
   const sessionId = agent.sessionOf?.(chatId);
   if (sessionId) chatMcpToggles.bindSession(chatId, sessionId);
-  const { servers, defaultContext } = collectChatMcpServers();
+  const { servers, defaultContext } = await collectChatMcpServers();
   const disabled = chatMcpToggles.disabledForChat(chatId);
   const enabled = agentTools.view().perChatMcpToggles === true;
   const ctx = Number(requestedContext) > 0 ? Number(requestedContext) : defaultContext;
@@ -2930,7 +2943,7 @@ async function api(req, res, path, method, url) {
   const chatMcpRoute = /^\/api\/chat\/([^/]+)\/mcp-tools$/.exec(path);
   if (chatMcpRoute && method === 'GET') {
     const chatId = decodeURIComponent(chatMcpRoute[1]);
-    return send(chatMcpToolsView(chatId, Number(url.searchParams.get('context') || 0)));
+    return answer(() => chatMcpToolsView(chatId, Number(url.searchParams.get('context') || 0)));
   }
   if (chatMcpRoute && method === 'PUT') {
     const chatId = decodeURIComponent(chatMcpRoute[1]);
@@ -2940,13 +2953,13 @@ async function api(req, res, path, method, url) {
       if (Array.isArray(b.disabled)) chatMcpToggles.setChatDisabled(chatId, b.disabled, sessionId);
       else if (typeof b.server === 'string' && typeof b.enabled === 'boolean') chatMcpToggles.toggleServer(chatId, b.server, b.enabled, sessionId);
       else throw new Error('Specify server and enabled, or disabled list.');
-      return chatMcpToolsView(chatId, Number(b.context || 0));
+      return await chatMcpToolsView(chatId, Number(b.context || 0));
     });
   }
-  if (is('POST', '/api/agent/tools/custom')) return answer(async () => agentTools.addCustom(await readBody(req)));
+  if (is('POST', '/api/agent/tools/custom')) return answer(async () => { const out = agentTools.addCustom(await readBody(req)); mcpToolsDiscovery.clear(); return out; });
   const customToolRoute = /^\/api\/agent\/tools\/custom\/([A-Za-z0-9_-]+)$/.exec(path);
-  if (customToolRoute && method === 'PATCH') return answer(async () => agentTools.editCustom(customToolRoute[1], await readBody(req)));
-  if (customToolRoute && method === 'DELETE') return answer(() => agentTools.removeCustom(customToolRoute[1]), 400);
+  if (customToolRoute && method === 'PATCH') return answer(async () => { const out = agentTools.editCustom(customToolRoute[1], await readBody(req)); mcpToolsDiscovery.clear(); return out; });
+  if (customToolRoute && method === 'DELETE') return answer(() => { const out = agentTools.removeCustom(customToolRoute[1]); mcpToolsDiscovery.clear(); return out; }, 400);
   if (is('GET', '/api/agent/pending')) {
     const params = url.searchParams;
     // Without a chat: every chat that waits for a yes, for the task board.

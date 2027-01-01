@@ -8,11 +8,18 @@
  *   both chatId and Harness sessionId so `strata-context.mjs` filters `options.tools` per chat without
  *   affecting other chats or the default byte-identical prompt when OFF).
  */
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { CHARS_PER_TOKEN } from './context-budget.mjs';
+import { agentEnvironment } from './harness-runtime.mjs';
+import { negotiateMcpConnection } from './mcp-protocol.mjs';
 
 const BLOCK_OVERHEAD = 4;
+const MAX_CACHED_TOOLS_PER_SERVER = 200;
+const MAX_TOOL_DESCRIPTION_CHARS = 2000;
+const MAX_TOOL_SCHEMA_CHARS = 32768;
 
 /** Extract MCP server name from a Harness/Strata tool name (`mcp__<server>__<tool>`), or null for built-in tools. */
 export function serverNameFromTool(toolName) {
@@ -201,4 +208,355 @@ export function createChatMcpTogglesStore({ filePath }) {
     toggleServer,
     bindSession,
   };
+}
+
+function sanitizeMcpSchema(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  try {
+    const serialized = JSON.stringify(raw);
+    if (!serialized || serialized === '{}') return undefined;
+    if (serialized.length > MAX_TOOL_SCHEMA_CHARS) return { type: 'object' };
+    return JSON.parse(serialized);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Normalize one MCP or Harness tool definition into public, secret-free metadata (`name`, `description`, `inputSchema`). */
+export function sanitizeMcpTool(tool, serverPrefix = '') {
+  if (typeof tool === 'string') {
+    const raw = serverPrefix && tool.startsWith(serverPrefix) ? tool.slice(serverPrefix.length) : tool;
+    const name = raw.trim().slice(0, 128);
+    return name ? { name } : null;
+  }
+  if (!tool || typeof tool !== 'object') return null;
+  const rawName = String(tool.rawName ?? tool.name ?? tool.tool ?? '').trim();
+  if (!rawName) return null;
+  const name = (serverPrefix && rawName.startsWith(serverPrefix) ? rawName.slice(serverPrefix.length) : rawName).trim().slice(0, 128);
+  if (!name) return null;
+  const description = typeof tool.description === 'string' && tool.description.trim()
+    ? tool.description.trim().slice(0, MAX_TOOL_DESCRIPTION_CHARS)
+    : undefined;
+  const inputSchema = sanitizeMcpSchema(tool.inputSchema ?? tool.input_schema ?? tool.parameters);
+  return {
+    name,
+    ...(description ? { description } : {}),
+    ...(inputSchema ? { inputSchema } : {}),
+  };
+}
+
+/** Group Harness-registered `mcp__<server>__<tool>` definitions by server name with sanitized public schemas. */
+export function extractMcpServerTools(tools) {
+  const byServer = new Map();
+  for (const tool of tools ?? []) {
+    const fullName = typeof tool === 'string' ? tool : String(tool?.name ?? '');
+    const server = serverNameFromTool(fullName);
+    if (!server) continue;
+    const prefix = `mcp__${server}__`;
+    const clean = sanitizeMcpTool(tool, prefix);
+    if (!clean) continue;
+    let map = byServer.get(server);
+    if (!map) {
+      map = new Map();
+      byServer.set(server, map);
+    }
+    if (map.size < MAX_CACHED_TOOLS_PER_SERVER && !map.has(clean.name)) {
+      map.set(clean.name, clean);
+    }
+  }
+  return Object.fromEntries([...byServer.entries()].map(([server, map]) => [server, [...map.values()]]));
+}
+
+/** Read cached MCP tool definitions written by the Harness (`<dataDir>/agent/mcp-tools-cache.json`). */
+export function readMcpToolsCache(filePath) {
+  if (!filePath || !existsSync(filePath)) return { updatedAt: 0, servers: {} };
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    const rawServers = parsed?.servers && typeof parsed.servers === 'object' && !Array.isArray(parsed.servers) ? parsed.servers : {};
+    const servers = {};
+    for (const [name, list] of Object.entries(rawServers)) {
+      if (!name || !Array.isArray(list)) continue;
+      servers[name] = list.map(t => sanitizeMcpTool(t)).filter(Boolean).slice(0, MAX_CACHED_TOOLS_PER_SERVER);
+    }
+    return { updatedAt: Number(parsed?.updatedAt) || 0, servers };
+  } catch {
+    return { updatedAt: 0, servers: {} };
+  }
+}
+
+/** Atomically write sanitized MCP tool definitions discovered by the Harness (public schemas only, zero secrets). */
+export function writeMcpToolsCache(filePath, serversByName, { replace = false } = {}) {
+  if (!filePath) return;
+  try {
+    const existing = replace ? {} : readMcpToolsCache(filePath).servers;
+    const merged = { ...existing };
+    for (const [name, list] of Object.entries(serversByName ?? {})) {
+      if (!name || !Array.isArray(list)) continue;
+      merged[name] = list.map(t => sanitizeMcpTool(t)).filter(Boolean).slice(0, MAX_CACHED_TOOLS_PER_SERVER);
+    }
+    mkdirSync(dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ updatedAt: Date.now(), servers: merged }, null, 2), { mode: 0o600 });
+    renameSync(tmp, filePath);
+  } catch { /* best effort */ }
+}
+
+function parseJsonRpcHttpBody(text, contentType = '', expectedId = undefined) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return null;
+  if (!/text\/event-stream/i.test(contentType) && (raw.startsWith('{') || raw.startsWith('['))) {
+    try { return JSON.parse(raw); } catch { /* fall through to SSE scan */ }
+  }
+  const messages = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const m = /^data:\s*(.+)$/.exec(line.trim());
+    if (!m || m[1] === '[DONE]') continue;
+    try {
+      const parsed = JSON.parse(m[1]);
+      if (parsed && typeof parsed === 'object') messages.push(parsed);
+    } catch { /* skip non-JSON SSE event */ }
+  }
+  if (!messages.length) return null;
+  if (expectedId !== undefined) {
+    const exact = messages.find(msg => msg.id === expectedId);
+    if (exact) return exact;
+  }
+  return messages.find(msg => msg.result !== undefined || msg.error !== undefined) ?? messages[messages.length - 1];
+}
+
+async function listAllMcpTools(rpc) {
+  const tools = [];
+  const seen = new Set();
+  let cursor = undefined;
+  for (let page = 0; page < 5 && tools.length < MAX_CACHED_TOOLS_PER_SERVER; page++) {
+    const resp = await rpc.request('tools/list', cursor ? { cursor } : {});
+    for (const item of Array.isArray(resp?.tools) ? resp.tools : []) {
+      const clean = sanitizeMcpTool(item);
+      if (!clean || seen.has(clean.name)) continue;
+      seen.add(clean.name);
+      tools.push(clean);
+      if (tools.length >= MAX_CACHED_TOOLS_PER_SERVER) break;
+    }
+    const next = typeof resp?.nextCursor === 'string' && resp.nextCursor.trim() ? resp.nextCursor.trim() : undefined;
+    if (!next || next === cursor) break;
+    cursor = next;
+  }
+  return tools;
+}
+
+async function probeStdioMcpTools(spec, { timeoutMs = 2500 } = {}) {
+  const command = String(spec?.command ?? '').trim();
+  if (!command) return [];
+  const args = Array.isArray(spec.args) ? spec.args.map(String) : [];
+  const child = spawn(command, args, {
+    cwd: spec.cwd ? String(spec.cwd) : undefined,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'ignore'],
+    env: agentEnvironment(process.env, spec.env && typeof spec.env === 'object' ? spec.env : {}),
+  });
+  let rpcId = 0;
+  let buffer = '';
+  let closed = false;
+  const pending = new Map();
+  const rejectAll = err => {
+    if (closed) return;
+    closed = true;
+    for (const entry of pending.values()) entry.reject(err);
+    pending.clear();
+  };
+  const timer = setTimeout(() => rejectAll(new Error('MCP probe timed out.')), timeoutMs);
+  timer.unref?.();
+  child.once('error', err => rejectAll(err));
+  child.once('exit', () => rejectAll(new Error('MCP server exited before responding.')));
+  child.stdin?.on('error', () => { /* ignore EPIPE during teardown */ });
+  child.stdout?.on('data', chunk => {
+    buffer += chunk.toString('utf8');
+    if (buffer.length > 2 * 1024 * 1024) {
+      rejectAll(new Error('MCP server output exceeded probe limit.'));
+      return;
+    }
+    let nl;
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (!line.startsWith('{')) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg && msg.id !== undefined && pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) {
+          const e = new Error(String(msg.error.message ?? 'MCP error'));
+          e.code = msg.error.code;
+          entry.reject(e);
+        } else {
+          entry.resolve(msg.result);
+        }
+      }
+    }
+  });
+  const rpc = {
+    request(method, params = {}) {
+      if (closed || !child.stdin?.writable) return Promise.reject(new Error('MCP server closed.'));
+      const id = ++rpcId;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        try {
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+        } catch (err) {
+          pending.delete(id);
+          reject(err);
+        }
+      });
+    },
+    notify(method, params = {}) {
+      if (closed || !child.stdin?.writable) return;
+      try { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n'); } catch { /* ignore */ }
+    },
+  };
+  try {
+    await negotiateMcpConnection(rpc, { name: 'strata-mcp-probe', version: '1.0.0' }, { enableTasks: false });
+    return await listAllMcpTools(rpc);
+  } finally {
+    clearTimeout(timer);
+    rejectAll(new Error('MCP probe closed.'));
+    try { child.stdin?.end(); } catch { /* ignore */ }
+    try { if (!child.killed && child.exitCode === null) child.kill(); } catch { /* ignore */ }
+  }
+}
+
+async function probeHttpMcpTools(spec, { timeoutMs = 2500, fetcher = fetch } = {}) {
+  const url = String(spec?.url ?? '').trim();
+  if (!/^https?:\/\//i.test(url)) return [];
+  const baseHeaders = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+    ...(spec.headers && typeof spec.headers === 'object' ? spec.headers : {}),
+  };
+  let rpcId = 0;
+  let sessionId = null;
+  const deadline = Date.now() + timeoutMs;
+  const remaining = () => Math.max(100, deadline - Date.now());
+  const sendRpc = async (body, expectedId) => {
+    const res = await fetcher(url, {
+      method: 'POST',
+      headers: { ...baseHeaders, ...(sessionId ? { 'mcp-session-id': sessionId } : {}) },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(remaining()),
+    });
+    const sid = res.headers?.get?.('mcp-session-id');
+    if (sid) sessionId = sid;
+    if (res.status === 202 || res.status === 204) return null;
+    const text = await res.text();
+    if (!res.ok) {
+      const parsed = parseJsonRpcHttpBody(text, res.headers?.get?.('content-type') ?? '', expectedId);
+      const err = new Error(String(parsed?.error?.message ?? `HTTP ${res.status}`));
+      err.code = parsed?.error?.code;
+      throw err;
+    }
+    const parsed = parseJsonRpcHttpBody(text, res.headers?.get?.('content-type') ?? '', expectedId);
+    if (parsed?.error) {
+      const err = new Error(String(parsed.error.message ?? 'MCP HTTP error'));
+      err.code = parsed.error.code;
+      throw err;
+    }
+    return parsed?.result ?? null;
+  };
+  const rpc = {
+    async request(method, params = {}) {
+      const id = ++rpcId;
+      return sendRpc({ jsonrpc: '2.0', id, method, params }, id);
+    },
+    async notify(method, params = {}) {
+      try { await sendRpc({ jsonrpc: '2.0', method, params }, undefined); } catch { /* notification best-effort */ }
+    },
+  };
+  await negotiateMcpConnection(rpc, { name: 'strata-mcp-probe', version: '1.0.0' }, { enableTasks: false });
+  return await listAllMcpTools(rpc);
+}
+
+/**
+ * Bounded, secret-free MCP `tools/list` probe for one configured custom MCP server (stdio or Streamable HTTP).
+ * Uses MCP 2.0 `server/discover` with automatic MCP 1.x `initialize` fallback and returns sanitized public tool metadata.
+ */
+export async function probeMcpServerTools(spec, opts = {}) {
+  if (!spec || typeof spec !== 'object') return [];
+  if (spec.url) return probeHttpMcpTools(spec, opts);
+  if (spec.command) return probeStdioMcpTools(spec, opts);
+  return [];
+}
+
+/**
+ * Host-side MCP tool metadata resolver combining live Harness tool-cache entries (`mcp-tools-cache.json`)
+ * with cached, deduplicated on-demand MCP probes so the G-19 Performance sidebar displays real tool counts
+ * and token estimates for Harness-attached custom MCP servers without leaking any secrets.
+ */
+export function createMcpToolsDiscovery({
+  cacheFile = null,
+  probeImpl = probeMcpServerTools,
+  ttlMs = 60_000,
+  failTtlMs = 15_000,
+  probeTimeoutMs = 2500,
+  now = () => Date.now(),
+} = {}) {
+  const probeCache = new Map();
+  const inFlight = new Map();
+  let cacheClearedAt = 0;
+
+  function fingerprint(name, spec) {
+    return createHash('sha256').update(JSON.stringify([
+      String(name ?? ''),
+      String(spec?.command ?? ''),
+      Array.isArray(spec?.args) ? spec.args.map(String) : [],
+      String(spec?.cwd ?? ''),
+      String(spec?.url ?? ''),
+      Object.entries(spec?.env && typeof spec.env === 'object' ? spec.env : {}).sort(([a], [b]) => a.localeCompare(b)),
+      Object.entries(spec?.headers && typeof spec.headers === 'object' ? spec.headers : {}).sort(([a], [b]) => a.localeCompare(b)),
+    ])).digest('hex');
+  }
+
+  function cachedHarnessTools(name) {
+    if (!cacheFile || !name) return null;
+    const { updatedAt, servers } = readMcpToolsCache(cacheFile);
+    if (cacheClearedAt > 0 && updatedAt <= cacheClearedAt) return null;
+    if (Array.isArray(servers[name]) && servers[name].length > 0) return servers[name];
+    const lower = name.toLowerCase();
+    for (const [k, list] of Object.entries(servers)) {
+      if (k.toLowerCase() === lower && Array.isArray(list) && list.length > 0) return list;
+    }
+    return null;
+  }
+
+  async function toolsFor(name, spec = null) {
+    const fromHarness = cachedHarnessTools(name);
+    if (fromHarness) return fromHarness;
+    if (!spec || (!spec.command && !spec.url)) return [];
+    const key = fingerprint(name, spec);
+    const hit = probeCache.get(key);
+    if (hit && now() < hit.expiresAt) return hit.tools;
+    if (inFlight.has(key)) return inFlight.get(key);
+    const pending = Promise.resolve()
+      .then(() => probeImpl(spec, { timeoutMs: probeTimeoutMs }))
+      .then(raw => {
+        const tools = (Array.isArray(raw) ? raw : []).map(t => sanitizeMcpTool(t)).filter(Boolean).slice(0, MAX_CACHED_TOOLS_PER_SERVER);
+        probeCache.set(key, { tools, expiresAt: now() + (tools.length > 0 ? ttlMs : failTtlMs) });
+        return tools;
+      })
+      .catch(() => {
+        probeCache.set(key, { tools: [], expiresAt: now() + failTtlMs });
+        return [];
+      })
+      .finally(() => {
+        inFlight.delete(key);
+      });
+    inFlight.set(key, pending);
+    return pending;
+  }
+
+  function clear() {
+    probeCache.clear();
+    cacheClearedAt = now();
+  }
+
+  return { toolsFor, cachedHarnessTools, clear };
 }

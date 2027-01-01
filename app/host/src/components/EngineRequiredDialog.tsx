@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/client';
 import { localeTag, tr } from '../lib/i18n';
 import { refreshNative, type NativeJob, type NativeState } from '../lib/native';
@@ -23,11 +23,11 @@ interface EngineCandidate {
   firstRun?: boolean;
 }
 
-function targetEngineFamily(entry: LibraryEntry): string {
-  const f = entry.version?.sourceFamily || entry.family?.family || '';
+export function targetEngineFamily(entry: LibraryEntry): string {
+  const f = entry.version?.sourceFamily || entry.family?.family || entry.saved?.base_family || '';
   if (f === 'qwen4-35b-a3b') return 'shape:q4_lite';
   if (f === 'hy4-flash') return 'shape:hy4';
-  if (f === 'inkling-2-mini') return 'shape:inkling';
+  if (f === 'inkling-2-mini') return 'shape:inkling2';
   if (f === 'ling-3.2-air') return 'shape:ling32';
   if (f === 'nemochonk') return 'shape:nemochonk';
   if (f === 'glimmer') return 'shape:glimmer';
@@ -51,6 +51,7 @@ export function EngineRequiredDialog({
   const [downloading, setDownloading] = useState(false);
   const [downloadJobId, setDownloadJobId] = useState('');
   const [error, setError] = useState('');
+  const finishingJobRef = useRef('');
 
   const modelName = entry
     ? displayModelTitle(entry.family?.family, entry.family?.title || entry.saved?.model_name || entry.id)
@@ -74,19 +75,21 @@ export function EngineRequiredDialog({
     setLoadingInfo(true);
     setError('');
     setDownloadJobId('');
+    finishingJobRef.current = '';
     setCandidate(null);
     const wantedFamily = targetEngineFamily(entry);
     const defaultBackend = native?.hardware?.engine_vendor || native?.hardware?.gpus?.find(g => g.usable !== false)?.vendor || '';
     (async () => {
       try {
-        await api.post('/api/engines/check', {}).catch(() => undefined);
+        const checked = await api.post<{ offers?: EngineOffer[] }>('/api/engines/check', { family: wantedFamily }).catch(() => null);
         const list = await api.get<EngineList>('/api/engines').catch(() => null);
         if (cancelled) return;
         const group = list?.families?.find(g => g.family === wantedFamily);
+        const offersList = list?.offers?.length ? list.offers : (checked?.offers ?? []);
         // #12583 / #12641: never substitute the generic `qwen` engine offer when a model requires a `shape:*` engine.
         const offer: EngineOffer | undefined = wantedFamily === 'qwen'
-          ? (list?.offers?.find(o => o.family === 'qwen') ?? list?.offers?.[0])
-          : list?.offers?.find(o => o.family === wantedFamily);
+          ? (offersList.find(o => o.family === 'qwen') ?? offersList[0])
+          : offersList.find(o => o.family === wantedFamily);
         if (offer) {
           setCandidate({
             name: wantedFamily === 'qwen' ? tr('Strata engine') : tr('{0} engine', [modelName]),
@@ -144,10 +147,12 @@ export function EngineRequiredDialog({
       return;
     }
     if (finishedJob && !activeJob) {
-      setDownloading(false);
-      setDownloadJobId('');
-      void refreshNative(true).then(() => {
-        const target = entry;
+      if (finishingJobRef.current === finishedJob.id) return;
+      finishingJobRef.current = finishedJob.id;
+      const target = entry;
+      void refreshNative(true).finally(() => {
+        setDownloading(false);
+        setDownloadJobId('');
         onClose();
         onLoadedReady(target);
       });
