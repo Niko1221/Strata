@@ -29,14 +29,14 @@ def saved(backend="hip", exe="/c/engine/0.1.84-linux-x86_64-hip-rx7900/strata-vi
 
 
 class ReaderKind(unittest.TestCase):
-    def test_amd_follows_vram_and_uma_rule_and_others_are_unchanged(self):
-        self.assertEqual(F.main_reader_kind("hip"), "gpu")               # unknown VRAM: GPU default (matches vision_reader.default_mode)
-        self.assertEqual(F.main_reader_kind("HIP", vram_gb=32.0), "gpu") # R9700 32 GB: GPU vision (#10504)
-        self.assertEqual(F.main_reader_kind("hip", unified=True), "gpu") # Strix Halo UMA: GPU vision (#10504)
-        self.assertEqual(F.main_reader_kind("hip", vram_gb=20.0), "cpu") # RX 7900 XT 20 GB: CPU vision default
-        self.assertEqual(F.main_reader_kind("hip", vram_gb=12.0), "cpu") # RX 6700 XT 12 GB: CPU vision default
-        self.assertEqual(F.main_reader_kind("sycl"), "cpu")              # Intel, as before
-        self.assertEqual(F.main_reader_kind("cuda"), "gpu")              # NVIDIA, as before
+    def test_amd_follows_all_gpu_elastic_rule_and_others_are_consistent(self):
+        self.assertEqual(F.main_reader_kind("hip"), "gpu")
+        self.assertEqual(F.main_reader_kind("HIP", vram_gb=32.0), "gpu")
+        self.assertEqual(F.main_reader_kind("hip", unified=True), "gpu")
+        self.assertEqual(F.main_reader_kind("hip", vram_gb=20.0), "gpu") # v0.2.47 ALL-GPU Elastic Vision
+        self.assertEqual(F.main_reader_kind("hip", vram_gb=12.0), "gpu") # v0.2.47 ALL-GPU Elastic Vision
+        self.assertEqual(F.main_reader_kind("sycl"), "gpu")              # v0.2.47 ALL-GPU Elastic Vision
+        self.assertEqual(F.main_reader_kind("cuda"), "gpu")
         self.assertEqual(F.main_reader_kind(None), "gpu")
 
     def test_cpu_reader_of(self):
@@ -45,7 +45,7 @@ class ReaderKind(unittest.TestCase):
         self.assertEqual(F.cpu_reader_of("component:strata-q4-lite/strata-vision-hip"), "component:strata-q4-lite/strata-vision")
         self.assertEqual(F.cpu_reader_of(Path("/e/strata-vision-hip")), Path("/e/strata-vision"))
         self.assertEqual(F.cpu_reader_of("/e/strata-vision"), "/e/strata-vision")
-        self.assertEqual(F.cpu_reader_of("/e/strata-vision-sycl"), "/e/strata-vision-sycl")      # Intel's are left as they were
+        self.assertEqual(F.cpu_reader_of("/e/strata-vision-sycl"), "/e/strata-vision")
         self.assertIsNone(F.cpu_reader_of(None))
 
 
@@ -56,13 +56,16 @@ class NewConfig(unittest.TestCase):
         kind = F.main_reader_kind(backend, vram_gb=vram_gb, unified=unified)
         return F.main_vision_section(reader, MP, tokens, gpu=kind == "gpu", cpu_exe=cpu_exe)
 
-    def test_windows_and_linux_amd_under_24gb_get_the_cpu_reader(self):
-        for reader in (r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision.exe", "/c/engine/0.1.84-linux-x86_64-hip-rx6000/strata-vision"):
-            v = self.section("hip", reader, vram_gb=16.0)
-            self.assertIs(v["gpu"], False)
+    def test_windows_and_linux_amd_all_vram_get_elastic_gpu_reader(self):
+        for reader, cpu in (
+            (r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision-hip.exe", r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision.exe"),
+            ("/c/engine/0.1.84-linux-x86_64-hip-rx6000/strata-vision-hip", "/c/engine/0.1.84-linux-x86_64-hip-rx6000/strata-vision"),
+        ):
+            v = self.section("hip", reader, vram_gb=16.0, cpu_exe=cpu)
+            self.assertIs(v["gpu"], True)
             self.assertEqual(v["exe"], reader)
+            self.assertEqual(v["cpu_exe"], cpu)
             self.assertEqual(v["max_tokens"], 1024)
-            self.assertNotIn("cpu_exe", v)
 
     def test_amd_24gb_and_uma_get_gpu_hip_reader_with_cpu_fallback(self):
         v = self.section("hip", r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision-hip.exe", vram_gb=32.0,
@@ -70,15 +73,15 @@ class NewConfig(unittest.TestCase):
         self.assertEqual((v["exe"], v["gpu"]), (r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision-hip.exe", True))
         self.assertEqual(v["cpu_exe"], r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision.exe")
 
-    def test_a_moved_q4lite_config_on_small_card_gets_the_cpu_one(self):
-        v = self.section("hip", r"C:\c\engine\0.1.83-windows-x86_64-hip-rx9070\strata-vision-hip.exe", vram_gb=16.0)
+    def test_explicit_cpu_section_downgrades_hip_reader_to_cpu_reader(self):
+        v = F.main_vision_section(r"C:\c\engine\0.1.83-windows-x86_64-hip-rx9070\strata-vision-hip.exe", MP, 1024, gpu=False)
         self.assertEqual((v["exe"], v["gpu"]), (r"C:\c\engine\0.1.83-windows-x86_64-hip-rx9070\strata-vision.exe", False))
 
-    def test_cuda_and_sycl_sections_are_as_before(self):
+    def test_cuda_and_sycl_sections_use_gpu_reader(self):
         cuda = self.section("cuda", "/c/engine/strata-vision")
         self.assertEqual((cuda["exe"], cuda["gpu"]), ("/c/engine/strata-vision", True))
-        sycl = self.section("sycl", "/c/engine-sycl/strata-vision")
-        self.assertEqual((sycl["exe"], sycl["gpu"]), ("/c/engine-sycl/strata-vision", False))
+        sycl = self.section("sycl", "/c/engine-sycl/strata-vision-sycl", cpu_exe="/c/engine-sycl/strata-vision")
+        self.assertEqual((sycl["exe"], sycl["gpu"], sycl["cpu_exe"]), ("/c/engine-sycl/strata-vision-sycl", True, "/c/engine-sycl/strata-vision"))
 
     def test_the_budget_of_the_amd_cpu_reader_is_the_qwen4_default(self):
         import setup

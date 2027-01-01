@@ -181,6 +181,27 @@ int main() {
     check(packed.priced == packed.loaded, "packed arena price matches load (" + std::to_string(packed.priced) +
                                           " / " + std::to_string(packed.loaded) + ")");
 
+#ifdef STRATA_Q4_LITE
+    // The packed copy of a K-quant matrix is its own allocation, with the arena or without it.
+    std::printf("2. STRATA_Q6_PACKED=1 / STRATA_Q45_PACKED=1: the packed copies are priced too\n");
+    set_flag("STRATA_Q6_PACKED", "1");
+    set_flag("STRATA_Q45_PACKED", "1");
+    for (const char* arena : {"0", "1"})
+        for (const uint32_t type : {14u, 12u}) {   // Q6_K, Q4_K
+            set_flag("STRATA_NATIVE_DENSE_ARENA", arena);
+            std::ofstream(pack / "index.txt", std::ios::binary)
+                << "# align 256 pool 256 tensors 1\n"
+                << "blk.1.attn_qkv.weight 0 0 0 0 0 0 2048 2048 " << type << " 0 256 0 0 0 0 0 0 0\n";
+            fixture::write(shard, arch_keys(), {{"blk.1.attn_qkv.weight", {2048, 2048}, type, 1}});
+            const Stage k = run(pack, shard, 1, 2);
+            const std::string what = std::string(type == 14 ? "Q6_K" : "Q4_K") + ", arena " + arena;
+            check(k.ok, what + ": loads " + k.err);
+            check(k.loaded >= 2 * k.weights, what + ": the packed copy is counted");
+            check(k.priced == k.loaded, what + ": priced == allocated by load (" + std::to_string(k.priced) + " / " +
+                                            std::to_string(k.loaded) + ")");
+        }
+#endif
+
     std::printf(g_fail ? "native_dense_price_test: %d FAILED\n" : "native_dense_price_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

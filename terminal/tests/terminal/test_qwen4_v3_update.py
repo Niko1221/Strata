@@ -654,9 +654,9 @@ class UpdateBringsTheEngine(unittest.TestCase):
         self.engine = {"version": "0.1.77", "main": False}                  # what is installed: 0.2.29's q4-lite
         self.feed_pkg = mock.Mock(version="0.1.79", size=905_000_000)       # what the kept feed offers this PC (declares strata_on_main)
         patches = [
-            mock.patch("strata_control.shape_engine.newest_version", lambda shape, components=None: self.engine["version"]),
+            mock.patch("strata_control.shape_engine.newest_version", lambda shape, components=None, backend=None: self.engine["version"]),
             mock.patch("strata_control.shape_engine.planned_package", lambda shape, components=None, hardware=None: self.feed_pkg),
-            mock.patch.object(F, "engine_declares", lambda flag, components=None: bool(self.engine["main"]) if flag == "strata_on_main" else False),
+            mock.patch.object(F, "engine_declares", lambda flag, components=None, backend=None: bool(self.engine["main"]) if flag == "strata_on_main" else False),
             mock.patch.object(F, "planned_features", lambda components=None, backend=None: {"strata_on_main"}),
         ]
         for patch in patches:
