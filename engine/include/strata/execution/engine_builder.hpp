@@ -519,6 +519,16 @@ public:
         return *this;
     }
 
+    EngineBuilder& with_provider(
+        const backends::ProviderContract& provider,
+        backends::OptimizationTier required_tier = backends::OptimizationTier::portable,
+        backends::OperationMask required_ops = backends::kAllOperationMask) noexcept {
+        provider_.emplace(provider);
+        required_tier_ = required_tier;
+        required_ops_ = required_ops;
+        return *this;
+    }
+
     EngineBuilder& with_free_bytes(std::uint64_t free_bytes, std::uint64_t reserve_bytes = 0) noexcept {
         free_bytes_ = free_bytes;
         reserve_bytes_ = reserve_bytes;
@@ -533,12 +543,10 @@ public:
         const backends::ProviderContract& provider,
         const ExecutionContract& contract,
         bool all_resident,
-        backends::OptimizationTier tier = backends::OptimizationTier::portable) noexcept {
+        backends::OptimizationTier tier = backends::OptimizationTier::portable,
+        backends::OperationMask required_ops = backends::kAllOperationMask) noexcept {
         if (!provider.consistent() || !contract.accepts(provider.backend, all_resident)) return false;
-        for (const auto op : backends::kAllOperations) {
-            if (!provider.supports(op, tier, contract.numerical.quality, all_resident)) return false;
-        }
-        return true;
+        return provider.supports_mask(required_ops, tier, contract.numerical.quality, all_resident);
     }
 
     static constexpr bool validate_nvfp4_against_provider(
@@ -587,6 +595,15 @@ public:
         const bool all_resident = config_.placement_facts.eligible();
         if (!contract_.accepts(config_.backend_caps.backend, all_resident)) {
             return {BuildError::invalid_contract, "numerical contract rejected for backend/placement", {}};
+        }
+        if (provider_) {
+            if (provider_->backend != config_.backend_caps.backend ||
+                !validate_against_provider(*provider_, contract_, all_resident,
+                                           required_tier_, required_ops_)) {
+                return {BuildError::backend_mismatch,
+                        "backend provider does not satisfy required operations, tier, quality, or residency",
+                        {}};
+            }
         }
         if (!config_.drafter.valid()) {
             return {BuildError::invalid_drafter, "invalid drafter policy", {}};
@@ -668,11 +685,16 @@ public:
                 return {BuildError::invalid_nvfp4_contract,
                         "NVFP4 routed experts require 16-byte global scale tail", {}};
             }
+            if (provider_ && !validate_nvfp4_against_provider(*provider_, nvfp4_)) {
+                return {BuildError::backend_unsupported_nvfp4,
+                        "backend provider does not support NVFP4 routed decode", {}};
+            }
 
             const bool sm120_family = config_.backend_caps.backend == Backend::cuda &&
                                       (config_.reported_device_code == 120 || config_.reported_device_code == 121);
             const bool pair_nvfp4 = nvfp4_.gate_up_type == kNvfp4 && nvfp4_.down_type == kNvfp4;
-            const bool can_w4a4 = sm120_family && nvfp4_.fp4_tc_available && pair_nvfp4;
+            const bool provider_allows_w4a4 = !provider_ || provider_->supports_nvfp4_prefill_w4a4();
+            const bool can_w4a4 = sm120_family && nvfp4_.fp4_tc_available && pair_nvfp4 && provider_allows_w4a4;
             const char* req_env = "w4a8";
             if (nvfp4_.requested_prefill == Nvfp4PrefillPolicy::w4a4) {
                 req_env = "w4a4";
@@ -686,6 +708,10 @@ public:
             if (path == prefill::Nvfp4PrefillPath::FusedW4A4) {
                 resolved_prefill = Nvfp4PrefillPolicy::w4a4;
             } else if (path == prefill::Nvfp4PrefillPath::LegacyMmqOrF16) {
+                resolved_prefill = Nvfp4PrefillPolicy::fp16_reference;
+            }
+            if (resolved_prefill == Nvfp4PrefillPolicy::w4a8 &&
+                provider_ && !provider_->supports_nvfp4_prefill_w4a8()) {
                 resolved_prefill = Nvfp4PrefillPolicy::fp16_reference;
             }
             nvfp4_plan.enabled = true;
@@ -789,6 +815,9 @@ private:
     bool has_moe_ = false;
     bool has_model_ = false;
     bool has_nvfp4_ = false;
+    std::optional<backends::ProviderContract> provider_;
+    backends::OptimizationTier required_tier_ = backends::OptimizationTier::portable;
+    backends::OperationMask required_ops_ = backends::kAllOperationMask;
 };
 
 } // namespace strata::execution

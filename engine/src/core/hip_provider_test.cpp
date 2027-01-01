@@ -46,6 +46,8 @@ int main() {
     CHECK(xtx_c.profile.max_tier == OptimizationTier::device);
     CHECK(xtx_c.supported_count() == kOperationCount);
     CHECK(xtx_c.supports(OperationKind::moe, OptimizationTier::device, Quality::bitwise, true));
+    CHECK(xtx_c.supports(OperationKind::norms_rope, OptimizationTier::portable, Quality::bitwise, true));
+    CHECK(!xtx_c.supports(OperationKind::norms_rope, OptimizationTier::device, Quality::bitwise, true));
     CHECK(xtx_c.supports_nvfp4_routed_decode());
     CHECK(xtx_c.supports_nvfp4_prefill_w4a8());
     CHECK(!xtx_c.supports_nvfp4_prefill_w4a4());
@@ -85,16 +87,36 @@ int main() {
     CHECK(strix_c.profile.max_tier == OptimizationTier::family);
     CHECK(resolve_routing(strix).wmma && !resolve_routing(strix).r9700_q4_eligible);
 
-    // gfx906: wave64 compat, no WMMA, VMM default OFF.
+    // gfx906: wave64 compat, no WMMA, VMM default OFF, portable tier, no NVFP4 routed decode.
     const DeviceSnapshot vega{"gfx906:sramecc+:xnack-", "MI50", 60, 64, 32 * kGiB, false, true, 0, 6, 906};
     const auto vega_r = resolve_routing(vega);
     CHECK(vega_r.family == ArchFamily::gfx906 && vega_r.wave64_compat && !vega_r.wmma && !vega_r.vmm_default_on);
-    CHECK(to_provider_contract(vega).consistent());
+    const auto vega_c = to_provider_contract(vega);
+    CHECK(vega_c.consistent());
+    CHECK(vega_c.profile.max_tier == OptimizationTier::portable);
+    CHECK(!vega_c.supports_nvfp4_routed_decode());
+    CHECK(!vega_c.supports(OperationKind::moe, OptimizationTier::family, Quality::bitwise, true));
 
-    // Unsupported gfx target advertises zero operations.
+    // RDNA1 (gfx1010): portable tier only, no NVFP4 routed decode.
+    const DeviceSnapshot rdna1{"gfx1010", "AMD Radeon RX 5700 XT", 40, 32, 8 * kGiB, false, true, 0, 6, 1010};
+    const auto rdna1_c = to_provider_contract(rdna1);
+    CHECK(rdna1_c.consistent() && rdna1_c.profile.max_tier == OptimizationTier::portable);
+    CHECK(!rdna1_c.supports_nvfp4_routed_decode());
+
+    // Unified Strix Halo does not advertise discrete hybrid VRAM/RAM split.
+    CHECK(!strix_c.supports(OperationKind::moe, OptimizationTier::family, Quality::bitwise, false));
+    CHECK(strix_c.supports(OperationKind::moe, OptimizationTier::family, Quality::bitwise, true));
+
+    // Unsupported gfx target or zero-CU/zero-VRAM snapshot advertises zero operations.
     const DeviceSnapshot unk{"gfx1152", "Unknown", 16, 32, 8 * kGiB, true, true, 0, 7, 1152};
     const auto unk_c = to_provider_contract(unk);
     CHECK(unk_c.consistent() && unk_c.supported_count() == 0);
+    DeviceSnapshot zero_cu = xtx;
+    zero_cu.processors = 0;
+    CHECK(to_provider_contract(zero_cu).supported_count() == 0);
+    DeviceSnapshot zero_mem = xtx;
+    zero_mem.memory_bytes = 0;
+    CHECK(to_provider_contract(zero_mem).supported_count() == 0);
 
     std::printf("hip_provider_test: ok\n");
     return 0;

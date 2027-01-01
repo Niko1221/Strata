@@ -56,6 +56,21 @@ enum class OperationKind : std::uint8_t {
 
 inline constexpr std::size_t kOperationCount = 6;
 
+// Bitmask of required operation families for a given model architecture.
+using OperationMask = std::uint8_t;
+
+constexpr OperationMask operation_bit(OperationKind op) noexcept {
+    return static_cast<OperationMask>(std::uint8_t{1u} << static_cast<std::uint8_t>(op));
+}
+
+inline constexpr OperationMask kAllOperationMask = static_cast<OperationMask>(
+    operation_bit(OperationKind::moe) |
+    operation_bit(OperationKind::projection) |
+    operation_bit(OperationKind::recurrence) |
+    operation_bit(OperationKind::attention) |
+    operation_bit(OperationKind::lm_head) |
+    operation_bit(OperationKind::norms_rope));
+
 constexpr std::array<OperationKind, kOperationCount> kAllOperations{{
     OperationKind::moe,
     OperationKind::projection,
@@ -160,6 +175,20 @@ struct ProviderContract {
                             bool all_resident) const noexcept {
         if (tier > profile.max_tier) return false;
         return support_for(op).accepts(tier, quality, all_resident);
+    }
+
+    constexpr bool supports_mask(OperationMask required_ops,
+                                 OptimizationTier tier,
+                                 execution::Quality quality,
+                                 bool all_resident) const noexcept {
+        if (!consistent() || required_ops == 0 || (required_ops & ~kAllOperationMask) != 0) return false;
+        for (const auto op : kAllOperations) {
+            if ((required_ops & operation_bit(op)) != 0 &&
+                !supports(op, tier, quality, all_resident)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     constexpr bool supports_nvfp4_routed_decode() const noexcept {
