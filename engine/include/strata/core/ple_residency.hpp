@@ -29,6 +29,17 @@ inline bool ple_resident_admit(std::optional<uint64_t> available, uint64_t table
     return conversation_memory_admit(available, table_bytes + experts_ram_bytes, headroom_bytes);
 }
 
+/// Should the table the policy admits be a private copy (`PleIo::Anon`) instead of the locked mapping?  On FUSE, yes: the kernel drops a
+/// file's cached pages each time the file is opened, locked pages too, unless the FUSE server asks to keep them.  The engine opens the
+/// model files again after it has locked the table, so the lock is reported and the table is read from the disk again during decode.
+/// Docker Desktop mounts Windows folders through virtiofs, which is FUSE.  `fs_magic`: statfs f_type of the table's file, 0 when not known.
+/// A copy cannot be given back later as the lock can (ple_lock_blocks_cache), so it needs the policy's 8 GiB of headroom plus the 8 GiB
+/// the automatic conversation cache may take; with less room the locked mapping stays.
+inline bool ple_resident_copy(uint64_t fs_magic, std::optional<uint64_t> available, uint64_t table_bytes, uint64_t experts_ram_bytes) {
+    constexpr uint64_t kFuseSuperMagic = 0x65735546;
+    return fs_magic == kFuseSuperMagic && ple_resident_admit(available, table_bytes, experts_ram_bytes, 16ull << 30);
+}
+
 /// May the residency policy run at all?  STRATA_PLE_AUTO_RAM when it is set (0 off, anything else on: an explicit value wins), otherwise on
 /// except under STRATA_DEFAULTS=026 (`v026`: v0.2.6 had no such policy, the direct reads stayed).
 inline bool ple_auto_ram_allowed(const char* env_value, bool v026) {
