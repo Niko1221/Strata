@@ -2311,6 +2311,14 @@ def declared_type(prop, depth: int = 0):
     t = prop.get("type")
     if t is not None:
         return t
+    # JSON Schema enum/const can restrict a parameter to strings without an
+    # explicit type. The XML template writes strings verbatim, so treating a
+    # literal such as "true" or "1" as untyped would change it into a boolean
+    # or integer when the call is parsed. Mixed enums stay untyped.
+    values = prop.get("enum")
+    if isinstance(prop.get("const"), str) or (isinstance(values, list) and values
+                                             and all(isinstance(v, str) for v in values)):
+        return "string"
     for key in ("anyOf", "oneOf"):
         branches = prop.get(key)
         if isinstance(branches, list) and branches:
