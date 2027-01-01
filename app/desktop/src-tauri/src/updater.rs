@@ -824,7 +824,10 @@ fn window_control_on_main_thread(app: &AppHandle, action: Option<&'static str>) 
                 match action {
                     None => {}
                     Some("drag") => { let _ = window.start_dragging(); }
-                    Some("minimize") => { let _ = window.minimize(); }
+                    Some("minimize") => {
+                        crate::shell::capture_before_minimize(&window);
+                        let _ = window.minimize();
+                    }
                     Some("toggle-maximize") => {
                         if window.is_maximized().unwrap_or(false) {
                             let _ = window.unmaximize();
@@ -1024,8 +1027,10 @@ fn handle(
         }
         ("POST", p) if p.starts_with("/shell/autostart") => {
             let enabled = matches!(crate::shell::query_value(p, "enabled").as_deref(), Some("1") | Some("true"));
-            let updated = crate::shell::apply_autostart(enabled).is_ok();
-            respond(&mut stream, "200 OK", &serde_json::json!({ "updated": updated, "enabled": enabled }))
+            match crate::shell::apply_autostart(enabled) {
+                Ok(()) => respond(&mut stream, "200 OK", &serde_json::json!({ "updated": true, "enabled": enabled })),
+                Err(e) => respond(&mut stream, "200 OK", &serde_json::json!({ "updated": false, "enabled": enabled, "error": e })),
+            }
         }
         // The host asks for a desktop notification (an approval is waiting): title and body are in the query, bounded and cleaned here.
         ("POST", p) if p.starts_with("/shell/notify") => {

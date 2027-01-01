@@ -34,12 +34,15 @@ def picture(w, h, fmt="PNG", mode="RGB"):
 
 
 class Setting(unittest.TestCase):
-    def test_the_default_is_on_for_the_cpu_readers_only(self):
+    def test_the_default_is_on_for_cpu_igpu_and_discrete_gpu(self):
         self.assertEqual(K.image_cap_pixels({"backend": "cuda"}, {}), K.DEFAULT_MAX_PIXELS)
         self.assertEqual(K.image_cap_pixels({"backend": "cpu"}, {}), K.DEFAULT_MAX_PIXELS)
         self.assertEqual(K.image_cap_pixels({}, {}), K.DEFAULT_MAX_PIXELS)                       # no backend named: the CUDA default
         for gpu in ("hip", "sycl", "metal"):
-            self.assertEqual(K.image_cap_pixels({"backend": gpu}, {}), 0, gpu)
+            self.assertEqual(K.image_cap_pixels({"backend": gpu}, {}), K.DEFAULT_GPU_MAX_PIXELS, gpu)
+        # Integrated chips (e.g. Radeon 780M / gfx1103) stay capped at 0.8 MP (#7563)
+        self.assertEqual(K.image_cap_pixels({"backend": "hip", "gpu_arch": "gfx1103"}, {}), K.DEFAULT_MAX_PIXELS)
+        self.assertEqual(K.image_cap_pixels({"backend": "hip", "gpu_cards": {"0": "AMD Radeon 780M"}}, {}), K.DEFAULT_MAX_PIXELS)
 
     def test_the_setting_turns_it_off_or_changes_it_on_every_backend(self):
         self.assertEqual(K.image_cap_pixels({"backend": "cuda", "inkling_image_max_mp": 0}, {}), 0)

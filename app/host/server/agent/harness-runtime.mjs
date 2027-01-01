@@ -10,7 +10,7 @@
  * route change while idle), never a way to implement Stop.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { identifyHarness, verifyComponent } from './strata-runtime.mjs';
 import { sameLine } from './plugins/strata-log.mjs';
@@ -74,20 +74,34 @@ export function resolveHarness({ env = process.env, componentsDir = null, bundle
     : null;
   const candidates = [env.STRATA_HARNESS_DIR, bundledDir, componentsDir ? join(componentsDir, 'harness') : null, installedDir].filter(Boolean);
   if (!candidates.length) return { ok: false, reason: 'The agent component (DeepSeek Harness) is not installed.' };
+  let firstFailure = null;
   for (const dir of candidates.map(c => resolve(c))) {
     // A source checkout keeps the CLI in apps/cli; the installer's pruned production copy IS the CLI package.
     const nested = join(dir, 'apps', 'cli', 'lib', 'bin.js');
     const bin = existsSync(nested) ? nested : join(dir, 'lib', 'bin.js');
     if (!existsSync(bin)) continue;
-    if (!existsSync(join(dir, 'node_modules'))) return { ok: false, reason: `The agent component at ${dir} has no installed dependencies.` };
+    if (!existsSync(join(dir, 'node_modules'))) {
+      // Do not fail early if a subsequent candidate (e.g. bundledDir or installedDir) is intact (#12731).
+      firstFailure ??= { ok: false, reason: `The agent component at ${dir} has no installed dependencies.` };
+      continue;
+    }
     let version = null;
     try { version = JSON.parse(readFileSync(existsSync(nested) ? join(dir, 'apps', 'cli', 'package.json') : join(dir, 'package.json'), 'utf8')).version ?? null; } catch { /* version is informational */ }
     try {
       const strata = identifyHarness(dir);
       return { ok: true, dir, bin, version, ...(strata && { strata }) };
-    } catch { return { ok: false, reason: 'The agent component is damaged or incompatible. Install the matching Strata Harness.' }; }
+    } catch {
+      firstFailure ??= { ok: false, reason: 'The agent component is damaged or incompatible. Install the matching Strata Harness.' };
+      continue;
+    }
   }
-  return { ok: false, reason: `The agent component was not found at ${candidates.join(' or ')}. Install or repair it.` };
+  return firstFailure ?? { ok: false, reason: `The agent component was not found at ${candidates.join(' or ')}. Install or repair it.` };
+}
+
+// Windows Node 24.12.0 can leave non-ASCII paths behind after rmSync (Strata #7633 / #10121).
+// These records are files. A direct unlink tolerates only an already missing record.
+export function removeRecordFile(path) {
+  try { unlinkSync(path); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
 }
 
 export class HarnessProcess {
@@ -155,7 +169,7 @@ export class HarnessProcess {
       this.exited = { code, signal };
       if (this.pidFile) {
         try {
-          if (JSON.parse(readFileSync(this.pidFile, 'utf8')).pid === child.pid) rmSync(this.pidFile, { force: true });
+          if (JSON.parse(readFileSync(this.pidFile, 'utf8')).pid === child.pid) removeRecordFile(this.pidFile);
         } catch { /* No record, or replaced by another process. */ }
       }
       writeLog();
@@ -223,7 +237,7 @@ export function confirmedOffline(pidFile) {
     try { process.kill(pid, 0); return false; }
     catch (e) { if (e.code !== 'ESRCH') return false; }
     if (readFileSync(pidFile, 'utf8') !== record) return false;
-    rmSync(pidFile);
+    removeRecordFile(pidFile);
     return true;
   } catch { return false; }
 }
@@ -249,7 +263,7 @@ export function stopStaleAgent(pidFile, { commandLine = commandLineOf } = {}) {
   if (!existsSync(pidFile)) return null;
   let pid = null;
   try { pid = Number(JSON.parse(readFileSync(pidFile, 'utf8')).pid); } catch { /* unreadable record */ }
-  rmSync(pidFile, { force: true });
+  removeRecordFile(pidFile);
   const cmd = commandLine(pid);
   if (!cmd || !/lib[\\/]bin\.js/.test(cmd) || !/--profile web/.test(cmd)) return null;
   // Without a working taskkill at least the agent itself ends, as in stop().

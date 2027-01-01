@@ -3705,5 +3705,6 @@
   "s9010h": "Vos propres règles sont trop longues pour ce modèle. Il lit les {0} premiers caractères sur {1} et sait où se trouve le reste.",
   "s9010i": "Les règles de {0} sont trop longues pour ce modèle. Il lit les {1} premiers caractères sur {2} et sait où se trouve le reste.",
   "s9010j": "Le système n’a pas autorisé Strata à exécuter ou à accéder aux fichiers du moteur.",
-  "s9010k": "Vérifiez les permissions de fichiers et les options de montage de vos dossiers Strata et de modèles, puis réessayez."
+  "s9010k": "Vérifiez les permissions de fichiers et les options de montage de vos dossiers Strata et de modèles, puis réessayez.",
+  "exportAsMarkdown": "Exporter en Markdown"
 }
