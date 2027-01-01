@@ -1,5 +1,6 @@
 // src/core/cpu_moe_pool_test.cpp - Unit tests for universal concurrent CPU-miss MoE policy & calibrator.
 #include "strata/core/cpu_moe_pool.hpp"
+#include "strata/core/kqp_switches.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 
 #include <cmath>
@@ -453,10 +454,22 @@ int main() {
             CHECK(pool.updates() == 2 && near(pool.current_pcie_frac(), 0.30) && pool.calibrating());
         }
 
-        // 4) Resume eight-row windows. This exceeds the pure DMA limit (four rows)
-        //    and confirms the pending 0.35 share on the third update.
-        constexpr int active_rows = 8;
+        // 4) Resume oversubscribed wide-batch (#13100, 10 active slots, win_cap=8 > batch_dma_max_rows=4):
+        //    KQP cohort scheduler selects 8 rows/window without starving overdue slots, wide rows suppress
+        //    pure-DMA jump, and #12492 confirms the preserved pending 0.35 step cleanly on update 3.
+        KqpCohortScheduler cohort;
+        const std::vector<int> active_all{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        const std::vector<int64_t> positions{128, 130, 140, 150, 512, 520, 530, 540, 1024, 1030};
+        std::vector<int> wait(10, 0);
+        int max_wait_seen = 0;
         for (int w = 1; w <= 32; ++w) {
+            const auto cplan = cohort.plan(active_all, positions, wait, /*win_cap=*/8);
+            CHECK(cplan.valid && cplan.oversubscribed && (int) cplan.cohort_pool.size() == 8 && (int) cplan.order.size() == 10);
+            const int active_rows = 8;  // 8 > batch_dma_max_rows (4)
+            kqp_spill_update_wait(wait, 10, active_all, cplan.order.data(), active_rows, true);
+            cohort.commit(cplan, cplan.order.data(), active_rows);
+            for (int wt : wait) max_wait_seen = (std::max)(max_wait_seen, wt);
+
             jobs += 32 * active_rows;
             ms += 32 * active_rows * 2.0 / 32.2;  // confirms 0.35
             bool dma_won = false;
@@ -464,6 +477,7 @@ int main() {
             CHECK(!dma_won);
             if (nf >= 0.0) share = nf;
         }
+        CHECK(max_wait_seen <= 2);
         CHECK(pool.updates() == 3 && !pool.calibrating());
         CHECK(near(share, 0.35) && near(pool.current_pcie_frac(), 0.35));
 
