@@ -176,6 +176,42 @@ test('"Not now" forgets the offer; with nothing stopped there is nothing to star
   } finally { await f.native.close(); f.cleanup(); }
 });
 
+test('a model reported by Control with none loaded in the app cannot be unloaded in Models', async () => {
+  const reason = 'Qwen is running, and the update needs it stopped, so nothing was changed.';
+  const f = fixture({ updateScript: async () => { throw Object.assign(new Error(reason), { exitCode: 7 }); } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, f.native.operation('update-engine', {}).id);
+    assert.equal(job.state, 'error');
+    assert.match(job.error, /not started from this app/);
+    assert.equal(job.details, reason);
+    assert.deepEqual(f.calls.filter(c => c[0] === 'update'), [['update', true, false]]);
+    assert.equal(f.native.state().stoppedForUpdate, null);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('#12695 / #12748: startup reconciles stale update-engine errors and enginePending notices from Control state.json last_check', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-reconcile-'));
+  const data = join(root, 'data');
+  const statePath = join(root, 'state.json');
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, 'native-jobs.json'), JSON.stringify([
+    { id: 'err1', kind: 'update-engine', state: 'error', startedAt: '2026-12-31T05:14:06Z', summary: 'Interrupted operation', error: 'The host restarted before completion. Check diagnostics, then retry; completed files are kept.', result: null },
+    { id: 'str1', kind: 'update-strata', state: 'done', startedAt: '2026-12-31T07:01:56Z', summary: 'Control updated.', error: null, result: { enginePending: true } },
+  ]));
+  writeFileSync(statePath, JSON.stringify({
+    last_check: { at: '2026-12-31T08:00:00Z', engine: null, app: null, shapes: {}, control: '0.1.99', engine_installed: '0.1.99' },
+  }));
+  const control = { control: { dir: join(root, 'control') }, version: '0.1.99', async update() { return { ok: true, results: [] }; } };
+  const native = createNativeControl({ control, directory: data, updateStateFile: statePath, spawnProcess: spawnStatusClient, fetcher: async () => Response.json({}), requests: () => [] });
+  try {
+    const jobs = native.state().jobs;
+    assert.equal(jobs.length, 2, 'historical jobs are preserved for Diagnostics');
+    assert.equal(jobs.find(j => j.id === 'err1')?.resolvedAt, '2026-12-31T08:00:00Z');
+    assert.equal(jobs.find(j => j.id === 'str1')?.resolvedAt, '2026-12-31T08:00:00Z');
+  } finally { await native.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test('with no model loaded the update behaves as before: no stop flag, no offer', async () => {
   const f = fixture();
   try {

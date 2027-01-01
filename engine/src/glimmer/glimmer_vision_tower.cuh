@@ -88,7 +88,8 @@ bool encode_tower(const TowerView& tw, const float* x_host, float* emb_host,
     const int n_tok = P / (M * M);
     if (D > 128 || (D & 3) != 0) return false;
     std::lock_guard<std::mutex> lock(g_vis_mu);
-    (void)cudaSetDevice(0);
+    const int target_dev = (tw.device >= 0) ? tw.device : 0;
+    (void)cudaSetDevice(target_dev);
 
     // Layer vectors and the RoPE table of this picture, sent once.
     std::vector<float> vecs;

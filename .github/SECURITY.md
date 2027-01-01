@@ -14,6 +14,16 @@ review like our own code.
 
 Supported: the latest release. Fixes go into the next release, not into older ones.
 
+## Official download sources and tracker safety
+
+- **Official sources only:** Strata has no standalone download website. Download installers and Terminal scripts only
+  from [github.com/Niko1221/Strata/releases](https://github.com/Niko1221/Strata/releases), WinGet (`Niko1221.Strata`),
+  or official Docker images at `ghcr.io/niko1221/strata`. Unofficial lookalike websites (such as `strata-ai[.]net`)
+  are not affiliated with Strata and have been reported distributing malware.
+- **Do not run commands from untrusted comments:** Never execute `irm ... | iex`, `curl ... | sh`, encoded PowerShell,
+  or scripts pointing to third-party domains or repositories posted in issue comments. Report malicious comments
+  immediately via GitHub abuse reporting or the private Security tab above.
+
 ## What the server exposes
 
 Strata runs a model on your PC and serves it over HTTP (`terminal/serve/server.py`). Out of the box it is reachable from
