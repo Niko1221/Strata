@@ -300,6 +300,8 @@ public:
     int64_t tmask_words_ = 0;
     int tmask_rows_ = 0;              // mask rows held at tmask_ (1 for the old 2-arg call, 0 when off)
     std::vector<float> tmask_row_;    // the masked head logits staged host side: tmask_rows_ rows of n_vocab_
+    uint32_t* d_tmask_ = nullptr;     // STRATA_MASK_GPU: the window's mask rows on the device (run() uploads them)
+    size_t d_tmask_cap_ = 0;          // its capacity in words
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that

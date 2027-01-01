@@ -1167,6 +1167,9 @@ Verifier::~Verifier() {
     if (h_commitd_) cudaFreeHost(h_commitd_);
     if (qcnt_) cudaFree(qcnt_);
     if (d_spec_) cudaFree(d_spec_);
+#if !defined(STRATA_GPU_METAL)
+    if (d_tmask_) cudaFree(d_tmask_);
+#endif
     if (tap_file_) std::fclose(tap_file_);
 #if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
     if (tap_dev_) cudaFree(tap_dev_);
@@ -8142,11 +8145,52 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // mask's rows, set the outside tokens to kMaskedLogit, H2D them back - the row-0 dance of mask=1 widened.
     // tmask_ holds tmask_rows_ rows of tmask_words_ words (the MKN layout); row t is words + t * n_words.
     const int tmask_rows = tmask_on ? std::min(tmask_rows_ > 0 ? tmask_rows_ : 1, T) : 0;   // 2-arg call: 1 row
+    // STRATA_MASK_GPU (default on, CUDA): the rows are masked where they are.  The window's mask words go up
+    // (rows * ceil(n_vocab / 32) * 4 bytes, 31 KB a row for 248,320 tokens) and a kernel writes kMaskedLogit over
+    // the tokens outside them, instead of 2 * rows * n_vocab * 4 bytes of logits over the bus (0.99 MB a row each
+    // way - on a narrow link, PCIe 1.1 x1 at ~220 MB/s, that was ~9 ms a row).  The device rows hold the values
+    // the host dance leaves (an allowed logit is not touched, the others are the same constant), so every pick
+    // is the same.  The host copy of a row is only read by mask_argmax below, and is fetched there when needed.
+    // STRATA_MASK_GPU=0, or a failed allocation/launch: the host dance as before.
+    bool tmask_dev = false;
     if (tmask_on) {
         ensure_full_logits(T, false);
         ensure_head_logits(T, false);
         const size_t row_bytes = (size_t) n_vocab_ * sizeof(float);
         const size_t bytes = (size_t) tmask_rows * row_bytes;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        static const bool tmask_gpu = [] {
+            const char* e = std::getenv("STRATA_MASK_GPU");
+            return !e || e[0] != '0';
+        }();
+        if (tmask_gpu && tmask_words_ > 0 && tmask_words_ <= (int64_t) INT32_MAX && n_vocab_ <= (int64_t) INT32_MAX) {
+            for (int t = 0; t < tmask_rows; ++t)   // the host path's check, from the words (mask_apply_row's count != 0)
+                if (!mask_allows_any(tmask_ + (int64_t) t * tmask_words_, tmask_words_, n_vocab_)) {
+                    err = "verify: the token mask allows no token (row " + std::to_string(t) + ")";
+                    return false;
+                }
+            const size_t need = (size_t) tmask_rows * (size_t) tmask_words_;
+            if (d_tmask_cap_ < need) {   // sized for a whole window once, so a wider window does not regrow it
+                const size_t cap = std::max(need, (size_t) kVerifyMaxT * (size_t) tmask_words_);
+                if (d_tmask_ != nullptr) (void) cudaFree(d_tmask_);
+                d_tmask_ = nullptr;
+                d_tmask_cap_ = 0;
+                if (cudaMalloc((void**) &d_tmask_, cap * sizeof(uint32_t)) == cudaSuccess) d_tmask_cap_ = cap;
+                else {
+                    (void) cudaGetLastError();
+                    d_tmask_ = nullptr;
+                }
+            }
+            if (d_tmask_ != nullptr) {
+                if (cudaMemcpyAsync(d_tmask_, tmask_, need * sizeof(uint32_t), cudaMemcpyHostToDevice, cs_) == cudaSuccess &&
+                    strata::kernels::mask_logits_rows(head_logits_, tmask_rows, (int) n_vocab_, d_tmask_,
+                                                      (int) tmask_words_, kMaskedLogit, cs_))
+                    tmask_dev = true;
+                else (void) cudaGetLastError();   // nothing was written to the logits: the host dance below
+            }
+        }
+#endif
+        if (!tmask_dev) {
         tmask_row_.resize((size_t) tmask_rows * n_vocab_);
         if (cudaMemcpyAsync(tmask_row_.data(), head_logits_, bytes, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
             cudaStreamSynchronize(cs_) != cudaSuccess) {
@@ -8162,6 +8206,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (cudaMemcpyAsync(head_logits_, tmask_row_.data(), bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
             err = "verify: writing the masked head logits failed";
             return false;
+        }
         }
     }
     if (!sampler_chained && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
@@ -8248,6 +8293,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             volatile int32_t* o = (volatile int32_t*) h_out_;
             for (int t = 0; t < tmask_rows; ++t) {
                 if (mask_allows(tmask_ + (int64_t) t * tmask_words_, tmask_words_, o[t])) continue;
+                if (tmask_dev) {   // STRATA_MASK_GPU: the masked row was never on the host; the samplers only read it
+                    tmask_row_.resize((size_t) tmask_rows * n_vocab_);
+                    if (cudaMemcpyAsync(tmask_row_.data() + (size_t) t * n_vocab_, head_logits_ + (size_t) t * n_vocab_,
+                                        (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
+                        cudaStreamSynchronize(cs_) != cudaSuccess) {
+                        err = "verify: reading the masked head logits for the mask's argmax failed";
+                        return false;
+                    }
+                }
                 const int32_t best = mask_argmax(tmask_row_.data() + (size_t) t * n_vocab_, n_vocab_,
                                                  tmask_ + (int64_t) t * tmask_words_, tmask_words_);
                 static bool said = false;
