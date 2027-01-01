@@ -149,6 +149,57 @@ void rows_fast(const uint8_t* W, int nsb, int r0, int r1, const float* xT, float
         out[r] = lane[0];
     }
 }
+
+// S8_K (code 8): same arithmetic and FMA order as rows_exact<8>, unpacking 8 lanes x 8 int8 weights in registers
+// without the 256-step scalar unpack_q<8> + stack qT[256] round-trip. Integer -> float is exact, so bit-identical.
+void rows_fast_s8(const uint8_t* W, int nsb, int r0, int r1, const float* xT, float* out) {
+    constexpr int kBytes = cpu_sk_bytes(8);
+    const __m256i perm = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* rowp = W + static_cast<size_t>(r) * nsb * kBytes;
+        __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* blk = rowp + static_cast<size_t>(sb) * kBytes;
+            if (sb + 2 < nsb) _mm_prefetch(reinterpret_cast<const char*>(blk + 2 * kBytes), _MM_HINT_T0);
+            const float D = _cvtsh_ss(static_cast<unsigned short>(blk[0] | (blk[1] << 8)));
+            const uint8_t* pl = blk + 6;
+            const float* x = xT + static_cast<size_t>(sb) * 256;
+            __m256i dlo[4], dhi[4];
+            for (int v = 0; v < 4; ++v) {
+                const __m256 r0 = _mm256_loadu_ps(reinterpret_cast<const float*>(pl + v * 64));
+                const __m256 r1 = _mm256_loadu_ps(reinterpret_cast<const float*>(pl + v * 64 + 32));
+                const __m256i tlo = _mm256_castps_si256(_mm256_shuffle_ps(r0, r1, _MM_SHUFFLE(2, 0, 2, 0)));
+                const __m256i thi = _mm256_castps_si256(_mm256_shuffle_ps(r0, r1, _MM_SHUFFLE(3, 1, 3, 1)));
+                dlo[v] = _mm256_permutevar8x32_epi32(tlo, perm);
+                dhi[v] = _mm256_permutevar8x32_epi32(thi, perm);
+            }
+            __m256 s[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+#define L32_S8_STEP(DREG, J, SH)                                                                                  \
+    for (int v = 0; v < 4; ++v) {                                                                                 \
+        const __m256i qi = _mm256_srai_epi32(_mm256_slli_epi32(DREG[v], (SH)), 24);                               \
+        s[v] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(qi), _mm256_loadu_ps(x + (J) * 32 + v * 8), s[v]);              \
+    }
+            L32_S8_STEP(dlo, 0, 24)
+            L32_S8_STEP(dlo, 1, 16)
+            L32_S8_STEP(dlo, 2, 8)
+            L32_S8_STEP(dlo, 3, 0)
+            L32_S8_STEP(dhi, 4, 24)
+            L32_S8_STEP(dhi, 5, 16)
+            L32_S8_STEP(dhi, 6, 8)
+            L32_S8_STEP(dhi, 7, 0)
+#undef L32_S8_STEP
+            for (int v = 0; v < 4; ++v) {
+                const float eff = D * (static_cast<float>(blk[2 + v]) / 255.0f);
+                acc[v] = _mm256_fmadd_ps(_mm256_set1_ps(eff), s[v], acc[v]);
+            }
+        }
+        alignas(32) float lane[32];
+        for (int v = 0; v < 4; ++v) _mm256_store_ps(lane + v * 8, acc[v]);
+        for (int o = 16; o >= 1; o >>= 1)
+            for (int l = 0; l < o; ++l) lane[l] = lane[l] + lane[l + o];
+        out[r] = lane[0];
+    }
+}
 #endif
 
 }  // namespace
@@ -167,6 +218,7 @@ void sk_rows_exact(const uint8_t* W, int code, int nsb, int r0, int r1, const fl
         case 4: rows_fast<4>(W, nsb, r0, r1, xT, out); return;
         case 5: rows_fast<5>(W, nsb, r0, r1, xT, out); return;
         case 6: rows_fast<6>(W, nsb, r0, r1, xT, out); return;
+        case 8: rows_fast_s8(W, nsb, r0, r1, xT, out); return;
         default: break;
         }
     }
