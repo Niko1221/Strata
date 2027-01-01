@@ -27,14 +27,14 @@ void iq_quant_moe_tiles(sycl::queue& q, const float* X, const int32_t* gather_ro
 // Bit-exact across M=1 and M=2..8 verify; Wave-2 NT=16/32 prefill v2 for M >= 9!
 bool iq_esimd_dense(sycl::queue& q, int code, const uint8_t* W, int N, int K, int M,
                     const Q81Blk* q_raw, const Q81Tile8* q_tile8, const Q81Tile8Split* q_split8,
-                    float* Y, const IqTables& tbl);
+                    float* Y, const IqTables& tbl, bool bmg = false);
 
 // Single-launch ESIMD GRF128 F32/BF16 GEMM/GEMV for C_F32 (gate) & C_BF16 (wdecay N=24, wbeta N=72) trunk matrices (K % 64 == 0).
 // Bit-exact across M=1 and M=2..8 verify; Xe2 XMX DPAS (tf32/bf16) for M >= 9 prefill!
 bool f32_esimd_dense(sycl::queue& q, const float* W, int N, int K, int M,
                      const float* X, float* Y);
 bool bf16_esimd_dense(sycl::queue& q, const uint16_t* W, int N, int K, int M,
-                      const float* X, float* Y);
+                      const float* X, float* Y, bool native_bmg);
 
 // T=1 MoE decode: all `nitems` experts (same `code`, SOA-16 or R4_SOA16) in ONE launch.
 bool iq_esimd_moe_multi(sycl::queue& q, int code, const MultiItem* items_d, int nitems, int N, int K,

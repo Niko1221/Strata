@@ -165,9 +165,11 @@ void mtp_step_body(Engine& E, const float* h_in, float* h_out, MtpProxyResult* d
     if (m.down.fwht) fwht128(E.q, m.x_sc, static_cast<size_t>(D / 128));
     gemv(E.q, m.down.code, m.down.dev, 768, D, m.x_sc, m.zin, 1, E.e8p);
     mtp_prep_items(E.q, m.idx_d, m.d_exp, m.items_d, m.zin, m.h_exp, m.eo, m.topk);
-    gemv_multi(E.q, m.items_d, m.topk, 4096, 768, E.e8p);
+    if (m.bmg_mx4) mx4_experts<4096, 2>(E.q, m.items_d, m.topk);
+    else gemv_multi(E.q, m.items_d, m.topk, 4096, 768, E.e8p);
     relu2(E.q, m.h_exp, static_cast<size_t>(m.topk) * 4096);
-    gemv_multi(E.q, m.items_d + m.topk, m.topk, 768, 4096, E.e8p);
+    if (m.bmg_mx4) mx4_experts<768, 4>(E.q, m.items_d + m.topk, m.topk);
+    else gemv_multi(E.q, m.items_d + m.topk, m.topk, 768, 4096, E.e8p);
     mtp_combine_rms(E.q, m.eo, m.wts, m.zn, 1, m.topk, 1e-5f);
     if (m.up.fwht) fwht128(E.q, m.zn, 768 / 128);
     gemv(E.q, m.up.code, m.up.dev, D, 768, m.zn, m.routed_out, 1, E.e8p);
@@ -297,6 +299,9 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
         for (size_t k = 0; k < keep.size(); ++k) {
             const int e = keep[k];
             const ncx::Expert& x = pk.experts[static_cast<size_t>(e)];
+            constexpr size_t matrix = 4096u * 768u / 32u * 17u;
+            if ((x.w2off & 7u) || x.w2off < matrix || x.w2off > x.bytes || x.bytes - x.w2off < matrix)
+                m.bmg_mx4 = false;
             hb.resize(x.bytes);
             if (!pk.pread_all(hb.data(), x.off, x.bytes)) { std::fprintf(stderr, "[ncsy] dmtp5 hot expert read failed\n"); return false; }
             E.q.memcpy(m.d_sec4 + offs[k], hb.data(), x.bytes).wait();
@@ -304,6 +309,7 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
             h_mask[static_cast<size_t>(e)] = 1;
         }
         n_loaded_exp = static_cast<int>(keep.size());
+        if (n_loaded_exp < m.topk) m.bmg_mx4 = false;
         m.d_res_mask = E.dalloc<uint8_t>(512);
         m.d_exp = E.dalloc<ExpDev>(512);
         E.q.memcpy(m.d_res_mask, h_mask.data(), 512);
@@ -664,6 +670,15 @@ static double best_look_k(const MtpState& m, double q, int avail, int kmax, int&
     return best;
 }
 
+static void reset_verify_costs(MtpState& m) {
+    for (int t = 1; t <= MtpState::HIST_SLOTS; ++t) {
+        m.cw[t] = 0.0;
+        m.cn[t] = m.seen[t] = 0;
+        m.last_t[t] = 0;
+    }
+    m.cal_plain_left = 3;  // one cold step and two measured single-row steps
+}
+
 void mtp_begin_request(Engine& E, const int32_t* prompt, int n) {
     MtpState& m = E.mtp;
     if (!m.loaded) return;
@@ -673,8 +688,7 @@ void mtp_begin_request(Engine& E, const int32_t* prompt, int n) {
     m.since_mtp = 0;
     if (m.last_req_ctx < 0 || std::abs(n - m.last_req_ctx) > 2048) {
         m.cost_tick += 128;
-        for (int t = 1; t <= MtpState::HIST_SLOTS; ++t) { m.cn[t] = 0; m.seen[t] = 0; }
-        m.cal_plain_left = 3;  // 1 cold + 2 measured plain steps to anchor exact c1 at this context depth
+        reset_verify_costs(m);
     } else if (!cost_fresh(m, 1)) {
         m.cal_plain_left = 2;
     } else {
@@ -756,16 +770,17 @@ void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N
     int done = 0;
     while (done < N) {
         const int c = std::min(m.scratch_rows, N - done);
+        sycl::event uploaded;
         if (te.dev) {
             std::memcpy(m.tok_h, tok + done, static_cast<size_t>(c) * sizeof(int32_t));
-            E.q.memcpy(m.tok_d, m.tok_h, static_cast<size_t>(c) * sizeof(int32_t));
+            uploaded = E.q.memcpy(m.tok_d, m.tok_h, static_cast<size_t>(c) * sizeof(int32_t));
             embed_rows(E.q, te.code, te.dev, m.tok_d, m.emb, c, D, E.e8p);
         } else {
             for (int i = 0; i < c; ++i) {
                 std::memcpy(m.emb_raw_h + static_cast<size_t>(i) * E.emb_row_bytes,
                             te.host + static_cast<size_t>(tok[done + i]) * E.emb_row_bytes, E.emb_row_bytes);
             }
-            E.q.memcpy(m.emb_raw_d, m.emb_raw_h, static_cast<size_t>(c) * E.emb_row_bytes);
+            uploaded = E.q.memcpy(m.emb_raw_d, m.emb_raw_h, static_cast<size_t>(c) * E.emb_row_bytes);
             embed_rows(E.q, te.code, m.emb_raw_d, nullptr, m.emb, c, D, E.e8p);
         }
         if (te.fwht) fwht128(E.q, m.emb, static_cast<size_t>(c) * (D / 128));
@@ -786,7 +801,10 @@ void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N
             m.mpos_lo = std::max(m.mpos_lo, m.mpos - m.W_mtp);
         }
         done += c;
-        if (done < N) E.q.wait();  // protect m.tok_h before next chunk overwrite
+        // LOOK can submit the next batch immediately. Both host buffers
+        // are also reused by the next draft step, even across calls.
+        if (done < N) E.q.wait();
+        else uploaded.wait();
     }
 }
 
@@ -911,6 +929,13 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     MtpState& m = E.mtp;
     constexpr int32_t EOS = 2;
     const bool sampled = static_cast<bool>(sample_row);
+    const bool ordered = E.is_gguf && !peer0 && !sampled;
+    // Ordered verification can stop at the first rejection. Its timings
+    // cannot price a batch of the same proposed width, or vice versa.
+    if (m.ordered_costs != ordered) {
+        reset_verify_costs(m);
+        m.ordered_costs = ordered;
+    }
     emitted.clear();
     stop = false;
     ++m.cycles;
@@ -1077,14 +1102,31 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     const double tv0 = now_s();
     m.t_draft += tv0 - td0;
 
-    // Batched lossless trunk verification: [y_cur, chain[0..K-1]]
+    // Target inputs: [y_cur, chain[0..K-1]].
     int32_t vt[MtpState::HIST_SLOTS];
     vt[0] = y_cur;
     for (int i = 0; i < K; ++i) vt[i + 1] = chain[i];
     const int T = K + 1;
     const int pos0 = E.past;
 
-    if (peer0 && h_stage) {
+    int32_t am[MtpState::HIST_SLOTS];
+    int n_acc = 0;
+    if (ordered) {
+        // GGUF misses use different arithmetic on the CPU and GPU. Even a
+        // fully accepted batch delays expert promotions between its rows.
+        // Use the greedy entry for every row, including K == 0: forward()
+        // grows KV before the post-prompt expert exchange.
+        for (int r = 0; r < T; ++r) {
+            // Consume the preceding hidden state before forward overwrites
+            // it. The draft step has already appended y_cur when it ran.
+            if (r > 0 || !mtp_cell_done)
+                mtp_forward_batch(E, vt + r, r == 0 ? m.h_prev : E.hfin_raw, 1, true);
+            E.forward(vt + r, 1, nullptr, 1);
+            am[r] = E.next_token_greedy();
+            if (r == K || am[r] != chain[r] || chain[r] == EOS) break;
+            ++n_acc;
+        }
+    } else if (peer0 && h_stage) {
         peer0->record_hist = (K > 0);
         peer0->forward_stage0(vt, T, h_stage);
         peer0->record_hist = false;
@@ -1097,8 +1139,6 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
         E.record_hist = false;
     }
 
-    int32_t am[MtpState::HIST_SLOTS];
-    int n_acc = 0;
     if (sampled) {
         if (prep_sampler) prep_sampler(T);
         for (int r = 0; r <= K; ++r) {
@@ -1109,7 +1149,7 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
                 break;
             }
         }
-    } else {
+    } else if (!ordered) {
         argmax_rows(E.q, E.logits, E.V, E.am_d, T);
         E.q.memcpy(E.am_h, E.am_d, static_cast<size_t>(T) * sizeof(int32_t)).wait();
         for (int r = 0; r < T; ++r) am[r] = E.am_h[r];
@@ -1125,7 +1165,7 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     cost_measured(m, T, dt_ver * 1e3);
 
     // 1-launch GPU rollback of owned GDP layers to post-token slot n_acc (skipped on 100% accept!) + rewind DSA KV position!
-    if (K > 0 && n_acc < K) {
+    if (!ordered && K > 0 && n_acc < K) {
         if (m.rb_ready && m.n_rb > 0) {
             gdp_rollback_all(E.q, m.rb_for_slot(E.bound_slot), m.n_rb, n_acc, m.rb_max);
         }
@@ -1178,12 +1218,12 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     // Update LOOK history + dynamic context arena + sync MTP 8K KV ring + save h_prev
     if (n_acc > 0) mtp_note_tokens(E, chain, n_acc);
     mtp_note_tokens(E, &bonus, 1);
-    if (!mtp_cell_done) {
-        // When LOOK, calibrating, or paused OFF skipped mtp_draft_step(y_cur), append (y_cur, h_prev) to keep m.mpos 100% synced!
-        mtp_forward_batch(E, &y_cur, m.h_prev, 1, true);
+    if (!ordered) {
+        if (!mtp_cell_done) mtp_forward_batch(E, &y_cur, m.h_prev, 1, true);
+        if (n_acc > 0) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);
     }
-    if (n_acc > 0) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);
-    E.q.memcpy(m.h_prev, E.hfin_raw + static_cast<size_t>(n_acc) * E.D, static_cast<size_t>(E.D) * 4);
+    const int last_row = ordered ? 0 : n_acc;
+    E.q.memcpy(m.h_prev, E.hfin_raw + static_cast<size_t>(last_row) * E.D, static_cast<size_t>(E.D) * 4);
     m.t_post += now_s() - tp0;
     return static_cast<int>(emitted.size());
 }

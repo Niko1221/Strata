@@ -83,7 +83,7 @@ struct Tensor {
     int code = -1, rows = 0, cols = 0;
     uint64_t off = 0, bytes = 0;  // off: relative to section 1 start
     bool fwht = false;
-    bool repack = false;  // S8_K repacked at load into C_S8R (t.code / t.bytes already describe the device layout)
+    bool repack = false;  // S8_K repacked at load into C_S8R/C_S8T (t.code / t.bytes already describe the device layout)
     const uint8_t* host = nullptr;
     uint8_t* dev = nullptr;
 };
@@ -230,7 +230,13 @@ public:
     MappedFile mf;
     std::unique_ptr<ncx::Pack> gpack;   // kept alive for GGUF (owns mmap + synth_bufs + split expert pread)
     bool is_gguf = false;
+    bool bmg = false;
+    bool native_bmg = false;
+    bool bmg_mx4 = false;
     bool has_e8p = false;
+    // Staged GGUF can share the pinned layout with CPU miss workers
+    // while keeping explicit transfers and the original route selection.
+    bool gguf_dma_soa = false;
     bool exp_host_soa = false;          // true when GGUF Tier-1 pinned exp_host slabs are pre-transposed to SOA-16
     IqTables iq_tbl{};                  // 33 KB device USM GGUF IQ* codebook tables
     Xe2State xe2{};                     // Wave-3 Intel Arc Pro B70/B580 ESIMD adapters (strictly A/B-gated)
@@ -269,11 +275,6 @@ public:
     sycl::event pf_ring_ev[kPfring];
     bool pf_ring_used[kPfring] = {};
     int pf_ring_idx = 0;
-    struct StageCopy {
-        const uint8_t* src;
-        uint8_t* dst;
-        size_t bytes;
-    };
     bool pinned_grid = false;
     StageCopy* stage_list = nullptr;
     StageCopy* stage_host = nullptr;
@@ -285,6 +286,11 @@ public:
     float *y1 = nullptr, *xall = nullptr;
     sycl::half *xh = nullptr, *xall_h = nullptr, *y1_h = nullptr;
     // matrix product Y[M][N] = X[M][K] . W[N][K]^T: Wave-3 Xe2 IQX/IQA, Wave-2 ESIMD Xe2 INT8 XMX, XMX (int8/fp16 DPAS), vectorized GEMV
+    void read_state(const float* st, float a0, float a1, float a2, const float* w, float* out, int rows, int width, float eps) {
+        if (native_bmg && width == 3072 && w)
+            return compact_read(q, st, a0, a1, a2, w, out, rows, eps);
+        wide_read_rms(q, st, a0, a1, a2, w, out, rows, width, eps);
+    }
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
         if (is_xe2_iq(code)) {
             if (xe2.iq_gemm(q, code, W, X, Y, M, N, K)) return;
@@ -293,10 +299,10 @@ public:
         if (is_r4_soa(code) || is_native_soa(code)) {
             if (M == 1) {
                 iq_quant_x(q, X, 1, K, iq_qraw, nullptr, nullptr);
-                if (iq_esimd_dense(q, code, W, N, K, 1, iq_qraw, nullptr, nullptr, Y, iq_tbl)) return;
+                if (iq_esimd_dense(q, code, W, N, K, 1, iq_qraw, nullptr, nullptr, Y, iq_tbl, bmg)) return;
             } else {
                 iq_quant_x(q, X, M, K, nullptr, iq_qt8, nullptr);
-                if (iq_esimd_dense(q, code, W, N, K, M, nullptr, iq_qt8, nullptr, Y, iq_tbl)) return;
+                if (iq_esimd_dense(q, code, W, N, K, M, nullptr, iq_qt8, nullptr, Y, iq_tbl, bmg)) return;
             }
             throw std::runtime_error("iq_esimd_dense failed for code " + std::to_string(code));
         }
@@ -304,8 +310,30 @@ public:
             if (f32_esimd_dense(q, reinterpret_cast<const float*>(W), N, K, M, X, Y)) return;
         }
         if (code == C_BF16 && N >= 1 && (K & 63) == 0) {
-            if (bf16_esimd_dense(q, reinterpret_cast<const uint16_t*>(W), N, K, M, X, Y)) return;
+#ifndef NCSY_DG2
+            // The native mixer and router projections use at most 4096 input
+            // channels. Both workspaces are private to this in-order queue.
+            if (native_bmg && !no_xmx && i8pf && xh && xq8 && M >= 512 && M <= CH &&
+                M % 32 == 0 && N % 128 == 0 && K > 0 && K <= 4096 &&
+                size_t(N) * K * sizeof(BfWord) <= (size_t(CH) + 64) * 12288) {
+                auto* weights = reinterpret_cast<BfWord*>(xq8);
+                auto* input = reinterpret_cast<BfWord*>(xh);
+                compact_bf_weights(q, reinterpret_cast<const uint16_t*>(W), weights, N, K);
+                compact_bf_input(q, X, input, size_t(M) * K);
+                return compact_bf_product<4, 2>(q, weights, N, K, input, Y, M);
+            }
+#endif
+            if (bf16_esimd_dense(q, reinterpret_cast<const uint16_t*>(W), N, K, M, X, Y, native_bmg)) return;
         }
+#ifndef NCSY_DG2
+        // Only a native S8_K trunk projection with 16-row panels and
+        // 256-aligned K can carry this internal code. The pack is unchanged.
+        if (code == C_S8T) {
+            if (M < 32) return gemv_s8t(q, W, N, K, X, Y, M);
+            quant_rows64<true>(q, X, xq8, sx8, M, K);
+            return gemm_s8t(q, W, N, K, xq8, sx8, Y, M);
+        }
+#endif
         if (M >= 32 && !no_xmx && N % 16 == 0 && K % 32 == 0 && code != C_F32 && code != C_S2K) {
             if ((code == C_S8R || code == C_S4R) && i8pf && xq8 && K % 64 == 0 && K <= 12288) {
                 quant_rows64(q, X, xq8, sx8, M, K);
@@ -316,7 +344,32 @@ public:
             to_half(q, X, xh, static_cast<size_t>(M) * K);
             if (gemm_xmx(q, code, W, N, K, xh, Y, M, e8p)) return;
         }
+        // DMTP5 reads the linear output matrix directly. Keep its layout,
+        // but share each input load across four outputs in wide verification.
+        if (native_bmg && code == C_S8R && N == V && N % 4 == 0 && K == D && K % 256 == 0) {
+            switch (M) {
+                case 5: return gemv_s8r_mb_launch<5, 4>(q, W, N, K, X, Y, 0, M);
+                case 6: return gemv_s8r_mb_launch<6, 4>(q, W, N, K, X, Y, 0, M);
+                case 7: return gemv_s8r_mb_launch<7, 4>(q, W, N, K, X, Y, 0, M);
+                case 8: return gemv_s8r_mb_launch<8, 4>(q, W, N, K, X, Y, 0, M);
+            }
+        }
         gemv(q, code, W, N, K, X, Y, M, e8p);
+    }
+    // Fuse the projection input transform with the existing INT8
+    // quantization. The caller never reuses the transformed FP32 input.
+    void project_trunk(const Tensor& t, float* x, float* y, int rows, bool activate = false) {
+        // Preserve the rounding of the clipped ReLU square before FWHT.
+        if (activate) relu2(q, x, static_cast<size_t>(rows) * t.cols);
+#ifndef NCSY_DG2
+        if (t.fwht && rows >= 32 && t.code == C_S8T) {
+            trunk_quant(q, x, xq8, sx8, rows, t.cols);
+            gemm_s8t(q, t.dev, t.rows, t.cols, xq8, sx8, y, rows);
+            return;
+        }
+#endif
+        if (t.fwht) fwht128(q, x, static_cast<size_t>(rows) * (t.cols / 128));
+        mm(t.code, t.dev, t.rows, t.cols, x, y, rows);
     }
     bool no_xmx = false;
     bool i8pf = false;           // int8 XMX prefill GEMMs for the S8R trunk (NCSY_I8PF)
@@ -619,6 +672,10 @@ public:
             return;
         }
         mm(tg.code, tg.dev, tg.rows, tg.cols, x_in, glog, Tn);
+        if (native_bmg && tg.rows == 512) {
+            if (Tn <= 8) return compact_route<256>(q, glog, bias_d, idx_d, wts, Tn, 3.16f);
+            return compact_route<64>(q, glog, bias_d, idx_d, wts, Tn, 3.16f);
+        }
         moe_route(q, glog, bias_d, idx_d, wts, Tn, 3.16f);
     }
 
