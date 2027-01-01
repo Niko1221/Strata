@@ -883,6 +883,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q4_ARCH_EXACT` | on / off | NVIDIA and AMD, Intel Arc | - |
 | `STRATA_Q6_PLANAR` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_Q8_GATHER_WIDE` | on / off | NVIDIA | [NVIDIA_V100.md](NVIDIA_V100.md) |
+| `STRATA_Q8_HOIST` | on / off | NVIDIA | - |
 | `STRATA_Q8_INPLACE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [NVIDIA_V100.md](NVIDIA_V100.md), [README.md](bench-results/2026-12-29-community-rx-6800xt-qwen4-35b-a3b-balanced/README.md) |
 | `STRATA_Q8_INPLACE_MIN_OUT` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_Q8_PACKED_FORCE` | on / off | NVIDIA and AMD | - |
