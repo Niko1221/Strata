@@ -206,6 +206,7 @@ bool test_fused_gu_cpu_parity() {
 
     std::vector<rows::Tier> tiers_to_test;
     if (rows::available(rows::Tier::Avx2)) tiers_to_test.push_back(rows::Tier::Avx2);
+    if (rows::available(rows::Tier::AvxVnni)) tiers_to_test.push_back(rows::Tier::AvxVnni);
     if (rows::available(rows::Tier::Vnni)) tiers_to_test.push_back(rows::Tier::Vnni);
 #if defined(__x86_64__) || defined(_M_X64)
     CHECK(!tiers_to_test.empty(), "expected at least AVX2 on x86_64 host");
@@ -365,11 +366,47 @@ bool test_fused_gu_cpu_parity() {
         for (int i = 0; i < 64; ++i) CHECK(float_bit_eq(r_gu_sc[i], r_gu_auto[i]), "fused_gu_swiglu_rows mismatch");
     }
 
+    // 1D. Edge-case parity for all active tiers: small/tail k, single-row & odd-row slices, extreme -128 Q8_0 weights
+    for (rows::Tier tier : tiers_to_test) {
+        for (int tp : {rows::kTypeQ8_0, rows::kTypeIQ4_NL}) {
+            for (int64_t k_edge : {int64_t(32), int64_t(96), int64_t(288)}) {
+                const int n_rows = 5;
+                std::vector<uint8_t> w_edge;
+                fill_quant_weights(tp, w_edge, n_rows, k_edge, rng);
+                if (tp == rows::kTypeQ8_0) {
+                    // Stress -128 signed weight bytes in Q8_0 blocks against extreme [-127, 127] activations
+                    for (size_t b = 0; b + 34 <= w_edge.size(); b += 34) {
+                        w_edge[b + 2] = static_cast<uint8_t>(static_cast<int8_t>(-128));
+                        w_edge[b + 3] = static_cast<uint8_t>(static_cast<int8_t>(-128));
+                    }
+                }
+                const std::size_t rb_e = rows::row_bytes(tp, k_edge);
+                std::vector<ActBlock> act_e;
+                fill_activations(act_e, k_edge, rng);
+                if (!act_e.empty()) { act_e[0].q[0] = -127; act_e[0].q[1] = 127; }
+                const void* ap_e = act_e.data();
+                for (auto slice : std::vector<std::pair<int,int>>{{0, 1}, {1, 2}, {0, 5}, {1, 4}}) {
+                    std::vector<float> ref_e(n_rows, -9.0f), got_e(n_rows, -9.0f);
+                    float *rp = ref_e.data(), *gp = got_e.data();
+                    rows::scalar_kernels().for_type(tp)(w_edge.data(), rb_e, k_edge, &ap_e, 1, slice.first, slice.second, &rp);
+                    fv2::dot_rows_v2(tp, w_edge.data(), rb_e, k_edge, &ap_e, 1, slice.first, slice.second, &gp, static_cast<int>(tier));
+                    for (int r = 0; r < n_rows; ++r) {
+                        CHECK(float_bit_eq(ref_e[r], got_e[r]),
+                              "edge dot_rows_v2 %s tier=%d k=%lld [%d,%d) r=%d mismatch",
+                              type_name(tp), static_cast<int>(tier), static_cast<long long>(k_edge),
+                              slice.first, slice.second, r);
+                    }
+                }
+            }
+        }
+    }
+
     const auto snap = fv2::dispatch_stats_snapshot();
     std::printf("  PASS: 0-ULP bit-exact across ALL 12 formats + mixed GU + tails! active_tier=%s "
                 "(vnni_hits=%llu, avx2_hits=%llu, iq4_nl_simd=%llu, swiglu_blocks=%llu, expert_evals=%llu)\n",
                 fv2::active_tier() == rows::Tier::Vnni ? "VNNI" :
-                (fv2::active_tier() == rows::Tier::Avx2 ? "AVX2" : "SCALAR"),
+                (fv2::active_tier() == rows::Tier::AvxVnni ? "AVXVNNI" :
+                (fv2::active_tier() == rows::Tier::Avx2 ? "AVX2" : "SCALAR")),
                 static_cast<unsigned long long>(snap.fused_gu_vnni_hits),
                 static_cast<unsigned long long>(snap.fused_gu_avx2_hits),
                 static_cast<unsigned long long>(snap.iq4_nl_simd_hits),
@@ -409,6 +446,7 @@ bool bench_fused_gu_cpu() {
 
     const rows::Tier best_tier = fv2::active_tier();
     const rows::Kernels& old_best = (best_tier == rows::Tier::Vnni) ? rows::kernels(rows::Tier::Vnni)
+                                  : (best_tier == rows::Tier::AvxVnni) ? rows::kernels(rows::Tier::AvxVnni)
                                   : (best_tier == rows::Tier::Avx2) ? rows::kernels(rows::Tier::Avx2)
                                                                     : rows::scalar_kernels();
     const rows::Kernels& old_avx2 = rows::available(rows::Tier::Avx2) ? rows::kernels(rows::Tier::Avx2)

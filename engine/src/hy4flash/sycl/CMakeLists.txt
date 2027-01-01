@@ -203,6 +203,7 @@ if(STRATA_CPU_X86)
   list(APPEND _hy4_fused_cpu_srcs
     "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avx2.cpp"
     "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avxvnni.cpp"
+    "${_hy4_engine_root}/src/hy4flash_gguf/cpu/fused_gu_cpu_avxvnni.cpp"
     "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_vnni.cpp"
   )
 endif()
@@ -235,6 +236,7 @@ if(STRATA_CPU_X86)
       PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:precise;/clang:-ffp-contract=off")
     set_source_files_properties(
       "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avxvnni.cpp"
+      "${_hy4_engine_root}/src/hy4flash_gguf/cpu/fused_gu_cpu_avxvnni.cpp"
       PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni;/fp:precise;/clang:-ffp-contract=off")
     set_source_files_properties(
       "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_vnni.cpp"
@@ -249,6 +251,7 @@ if(STRATA_CPU_X86)
       PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
     set_source_files_properties(
       "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avxvnni.cpp"
+      "${_hy4_engine_root}/src/hy4flash_gguf/cpu/fused_gu_cpu_avxvnni.cpp"
       PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni;-ffp-contract=off")
     set_source_files_properties(
       "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_vnni.cpp"
