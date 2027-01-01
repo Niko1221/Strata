@@ -6433,12 +6433,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
         const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
-        int m = pcie_ok ? d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8) : 0;
         // STRATA_PCIE_MIN1 (opt-in): the share rounds to 0 for 1-2 misses per layer, so the PCIe lane idles on the typical
         // decode step; with >= 2 misses give it at least one (the last in routing order).  It only flies if its blob is
         // pinned (the fetch below checks), else it stays a CPU miss exactly as before.  Read once.
         static const bool pcie_min1 = [] { const char* v = std::getenv("STRATA_PCIE_MIN1"); return v && std::atoi(v) != 0; }();
-        if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
+        const int m = d.pcie_model.route_count(nmiss, d.pcie_num, pcie_ok, pcie_min1);
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
@@ -6676,6 +6675,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
+    }
+    // Opt-in diagnostic only. Unlike STRATA_ROUTE_DUMP this records lane
+    // selection after pinning, staging limits and helper fallback. Do not time it.
+    static std::FILE* const dispatch_dump = []() -> std::FILE* {
+        const char* path = std::getenv("STRATA_DISPATCH_DUMP");
+        if (!path || !*path) return nullptr;
+        auto* file = std::fopen(path, "a");
+        if (!file) std::perror("STRATA_DISPATCH_DUMP");
+        return file;
+    }();
+    if (dispatch_dump) {
+        const auto line = detail::dispatch_line(d.layers, n_tok, k, ids, kind);
+        if (std::fputs(line.c_str(), dispatch_dump) == EOF) std::perror("STRATA_DISPATCH_DUMP");
+        std::fflush(dispatch_dump);
     }
     if (d.dres_check != nullptr) {   // STRATA_ADAPT_CHECKRES
         // generate.cpp disables fetch_admit on --spec-split, --batch, --pipeline-windows, and layer splits;
