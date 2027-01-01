@@ -127,17 +127,35 @@ void usage() {
 
 // stdin lines on a thread, so a request can see STOP while it decodes.  read(2), not std::cin - glibc's exit()
 // flushes stdio and waits on stdin's lock, which getline holds while it waits for input (the GLM serve's pattern)
-struct Lines {
+struct Lines : std::enable_shared_from_this<Lines> {
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::string> q;
+    std::deque<std::pair<std::string, uint64_t>> q;
     bool eof = false;
     std::atomic<bool> stop{false};
-    // --parallel: `STOP <rid>` ends that request alone (stop_rids), a bare STOP, QUIT or the input's end all of them
+    // --parallel: `STOP <rid>` ends that request alone (stop_rids); a bare STOP cancels requests up to
+    // stop_all_seq without poisoning later GEN requests; QUIT / EOF sets stop_all_seq = UINT64_MAX.
     std::vector<long long> stop_rids;
     std::atomic<bool> stop_all{false};
-    bool stopped(long long rid) {
-        if (stop_all.load()) return true;
+    uint64_t line_seq = 0;
+    std::atomic<uint64_t> stop_all_seq{0};
+    std::atomic<uint64_t> stop_single_seq{0};
+    std::function<void(const std::string&)> on_stop_cb;
+    void set_on_stop(std::function<void(const std::string&)> cb) {
+        std::lock_guard<std::mutex> lk(mu);
+        on_stop_cb = std::move(cb);
+    }
+    bool is_eof() {
+        std::lock_guard<std::mutex> lk(mu);
+        return eof;
+    }
+    void clear_stop_all() { stop_all.store(false, std::memory_order_release); }
+    bool single_stopped(uint64_t req_seq) const {
+        return req_seq > 0 && req_seq <= stop_single_seq.load(std::memory_order_acquire);
+    }
+    bool stopped(long long rid, uint64_t req_seq = 0) {
+        if (stop_all.load(std::memory_order_acquire)) return true;
+        if (req_seq > 0 && req_seq <= stop_all_seq.load(std::memory_order_acquire)) return true;
         std::lock_guard<std::mutex> lk(mu);
         return std::find(stop_rids.begin(), stop_rids.end(), rid) != stop_rids.end();
     }
@@ -150,12 +168,13 @@ struct Lines {
         std::lock_guard<std::mutex> lk(mu);
         end = q.empty() && eof;
         if (q.empty()) return false;
-        l = q.front();
+        l = q.front().first;
         q.pop_front();
         return true;
     }
     void start() {
-        std::thread([this] {
+        auto self = shared_from_this();
+        std::thread([self] {
             std::string l, buf;
             char chunk[4096];
             auto getline_fd = [&](std::string& out) -> bool {
@@ -183,30 +202,51 @@ struct Lines {
             };
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
-                std::lock_guard<std::mutex> lk(mu);
-                if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
-                    stop.store(true);
-                    if (l == "STOP") stop_all.store(true);
-                    else stop_rids.push_back(std::atoll(l.c_str() + 5));
-                    cv.notify_all();
-                    continue;
+                std::function<void(const std::string&)> cb;
+                {
+                    std::lock_guard<std::mutex> lk(self->mu);
+                    if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
+                        self->stop.store(true, std::memory_order_release);
+                        const uint64_t cur_s = self->stop_single_seq.load(std::memory_order_relaxed);
+                        if (self->line_seq > cur_s) self->stop_single_seq.store(self->line_seq, std::memory_order_release);
+                        if (l == "STOP") {
+                            self->stop_all_seq.store(self->line_seq, std::memory_order_release);
+                            if (!self->on_stop_cb) self->stop_all.store(true, std::memory_order_release);
+                        } else {
+                            self->stop_rids.push_back(std::atoll(l.c_str() + 5));
+                        }
+                        cb = self->on_stop_cb;
+                        self->cv.notify_all();
+                    } else {
+                        const uint64_t seq = ++self->line_seq;
+                        if (l == "QUIT") {
+                            self->stop.store(true, std::memory_order_release);
+                            self->stop_all.store(true, std::memory_order_release);
+                            self->stop_all_seq.store(UINT64_MAX, std::memory_order_release);
+                            self->stop_single_seq.store(UINT64_MAX, std::memory_order_release);
+                        }
+                        self->q.push_back({l, seq});
+                        self->cv.notify_all();
+                        continue;
+                    }
                 }
-                if (l == "QUIT") stop.store(true), stop_all.store(true);
-                q.push_back(l);
-                cv.notify_all();
+                if (cb) cb(l);
             }
-            std::lock_guard<std::mutex> lk(mu);
-            eof = true;
-            stop.store(true);
-            stop_all.store(true);
-            cv.notify_all();
+            std::lock_guard<std::mutex> lk(self->mu);
+            self->eof = true;
+            self->stop.store(true, std::memory_order_release);
+            self->stop_all.store(true, std::memory_order_release);
+            self->stop_all_seq.store(UINT64_MAX, std::memory_order_release);
+            self->stop_single_seq.store(UINT64_MAX, std::memory_order_release);
+            self->cv.notify_all();
         }).detach();
     }
-    bool next(std::string& l) {
+    bool next(std::string& l, uint64_t* out_seq = nullptr) {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [&] { return !q.empty() || eof; });
         if (q.empty()) return false;
-        l = q.front();
+        l = q.front().first;
+        if (out_seq) *out_seq = q.front().second;
         q.pop_front();
         return true;
     }
@@ -336,6 +376,393 @@ struct SuffixDrafter {
     }
 } g_suffix;
 
+// Clean-room O(1) Blumer Suffix Automaton + 2-Tier 4-Way Set-Associative SpecMem + Closed-Form Draft-Width Guard
+// + Exact Maximal Coupling (via Model::verify for T>=0, KL=0 exact target distribution) + Rejection Feedback.
+// Gated by DS4_SAM_SPEC=1 (0 bytes VRAM, <1 us lookup across up to 128K tokens per conversation).
+struct BlumerSam {
+    static constexpr int kInline = 4;
+    static constexpr size_t kMaxWindow = 131072;
+    struct State {
+        int len = 0;
+        int link = -1;
+        int endpos = -1;
+        uint8_t n_in = 0;
+        int32_t tk[kInline] = {};
+        int32_t to[kInline] = {};
+        std::vector<std::pair<int32_t, int32_t>> extra;
+
+        int find(int32_t c) const {
+            for (uint8_t i = 0; i < n_in; ++i)
+                if (tk[i] == c) return to[i];
+            for (const auto& kv : extra)
+                if (kv.first == c) return kv.second;
+            return -1;
+        }
+        void set(int32_t c, int32_t dst) {
+            for (uint8_t i = 0; i < n_in; ++i) {
+                if (tk[i] == c) { to[i] = dst; return; }
+            }
+            if (n_in < kInline) {
+                tk[n_in] = c;
+                to[n_in] = dst;
+                ++n_in;
+                return;
+            }
+            for (auto& kv : extra) {
+                if (kv.first == c) { kv.second = dst; return; }
+            }
+            extra.emplace_back(c, dst);
+        }
+    };
+
+    std::vector<State> st;
+    int last = 0;
+    size_t base_off = 0;
+    size_t synced_len = 0;
+    int32_t last_tok = -1;
+    int32_t first_tok = -1;
+
+    void reset(size_t new_base) {
+        st.clear();
+        st.reserve(4096);
+        st.push_back(State{});
+        last = 0;
+        base_off = new_base;
+        synced_len = new_base;
+        last_tok = -1;
+        first_tok = -1;
+    }
+
+    void extend(int32_t c, int pos_rel) {
+        const int cur = (int) st.size();
+        st.push_back(State{});
+        st[(size_t) cur].len = st[(size_t) last].len + 1;
+        st[(size_t) cur].endpos = pos_rel;
+        int p = last;
+        while (p != -1 && st[(size_t) p].find(c) == -1) {
+            st[(size_t) p].set(c, cur);
+            p = st[(size_t) p].link;
+        }
+        if (p == -1) {
+            st[(size_t) cur].link = 0;
+        } else {
+            const int q = st[(size_t) p].find(c);
+            if (st[(size_t) p].len + 1 == st[(size_t) q].len) {
+                st[(size_t) cur].link = q;
+            } else {
+                const int clone = (int) st.size();
+                st.push_back(st[(size_t) q]);
+                st[(size_t) clone].len = st[(size_t) p].len + 1;
+                while (p != -1 && st[(size_t) p].find(c) == q) {
+                    st[(size_t) p].set(c, clone);
+                    p = st[(size_t) p].link;
+                }
+                st[(size_t) q].link = st[(size_t) cur].link = clone;
+            }
+        }
+        // Propagate newest endpos up a bounded suffix-link chain so lookup prefers recent matches
+        int u = st[(size_t) cur].link;
+        for (int hops = 0; u > 0 && hops < 16; ++hops) {
+            if (st[(size_t) u].endpos >= pos_rel) break;
+            st[(size_t) u].endpos = pos_rel;
+            u = st[(size_t) u].link;
+        }
+        last = cur;
+    }
+
+    void sync(const std::vector<int32_t>& hist) {
+        const size_t n = hist.size();
+        if (n == 0) { reset(0); return; }
+        const size_t want_base = n > kMaxWindow ? (n - kMaxWindow) : 0;
+        const bool diverged = st.empty() || n < synced_len ||
+                              (synced_len > base_off && hist[synced_len - 1] != last_tok) ||
+                              (synced_len > base_off && hist[base_off] != first_tok) ||
+                              (n - base_off > kMaxWindow + 16384);
+        if (diverged) {
+            reset(want_base);
+            first_tok = hist[want_base];
+            for (size_t i = want_base; i < n; ++i) extend(hist[i], (int) (i - base_off));
+            synced_len = n;
+            last_tok = hist[n - 1];
+            return;
+        }
+        if (synced_len == base_off && n > base_off) first_tok = hist[base_off];
+        for (size_t i = synced_len; i < n; ++i) extend(hist[i], (int) (i - base_off));
+        synced_len = n;
+        last_tok = hist[n - 1];
+    }
+
+    // Find exact longest matching suffix of (hist[n-W..n-1] + tok) strictly before n-1
+    bool query(const std::vector<int32_t>& hist, int tok, int min_len, int max_k,
+               std::vector<int>& out, int& match_len) {
+        out.clear();
+        match_len = 0;
+        const size_t n = hist.size();
+        if (n < (size_t) min_len + 2) return false;
+        sync(hist);
+        const size_t W = std::min<size_t>(32, n);
+        int v = 0, l = 0;
+        for (size_t i = n - W; i < n; ++i) {
+            const int32_t c = hist[i];
+            while (v > 0 && st[(size_t) v].find(c) == -1) {
+                v = st[(size_t) v].link;
+                l = st[(size_t) v].len;
+            }
+            const int nxt = st[(size_t) v].find(c);
+            if (nxt != -1) { v = nxt; ++l; }
+        }
+        // Step with current token `tok`
+        while (v > 0 && st[(size_t) v].find(tok) == -1) {
+            v = st[(size_t) v].link;
+            l = st[(size_t) v].len;
+        }
+        const int nxt = st[(size_t) v].find(tok);
+        if (nxt == -1) return false;
+        v = nxt;
+        ++l;
+        // Walk suffix links if endpos points to the very end of hist (no continuation available)
+        while (v > 0 && l >= min_len) {
+            const size_t ep = base_off + (size_t) st[(size_t) v].endpos;
+            if (ep + 2 < n) {
+                const int avail = std::min<int>(max_k, (int) (n - 1 - ep));
+                if (avail >= 2) {
+                    for (int j = 0; j < avail; ++j) out.push_back(hist[ep + 1 + (size_t) j]);
+                    match_len = l;
+                    return true;
+                }
+            }
+            v = st[(size_t) v].link;
+            l = v > 0 ? st[(size_t) v].len : 0;
+        }
+        return false;
+    }
+
+    // Walk hist[n-W..n-1] + tok + drafts[0..keep-1] on the existing automaton without mutating hist,
+    // returning up to max_k continuation tokens from an exact historical occurrence strictly before n-1.
+    bool query_tail(const std::vector<int32_t>& hist, int tok, const std::vector<int>& drafts,
+                    int min_len, int max_k, std::vector<int>& out, int& match_len) {
+        out.clear();
+        match_len = 0;
+        if (max_k <= 0) return false;
+        const size_t n = hist.size();
+        if (n < (size_t) min_len + 2) return false;
+        sync(hist);
+        const size_t W = std::min<size_t>(32, n);
+        int v = 0, l = 0;
+        auto advance = [&](int32_t c) {
+            while (v > 0 && st[(size_t) v].find(c) == -1) {
+                v = st[(size_t) v].link;
+                l = st[(size_t) v].len;
+            }
+            const int nxt = st[(size_t) v].find(c);
+            if (nxt != -1) {
+                v = nxt;
+                ++l;
+            } else {
+                v = 0;
+                l = 0;
+            }
+        };
+        for (size_t i = n - W; i < n; ++i) advance(hist[i]);
+        advance(tok);
+        for (int d : drafts) advance(d);
+        while (v > 0 && l >= min_len) {
+            const size_t ep = base_off + (size_t) st[(size_t) v].endpos;
+            if (ep + 2 < n) {
+                const int avail = std::min<int>(max_k, (int) (n - 1 - ep));
+                if (avail >= 1) {
+                    for (int j = 0; j < avail; ++j) out.push_back(hist[ep + 1 + (size_t) j]);
+                    match_len = l;
+                    return true;
+                }
+            }
+            v = st[(size_t) v].link;
+            l = v > 0 ? st[(size_t) v].len : 0;
+        }
+        return false;
+    }
+};
+
+struct SpecMem4Way {
+    static constexpr size_t kSets = 16384;   // 16384 * 4 ways = 65536 patterns (~2 MB RAM, 0 VRAM)
+    static constexpr int kWays = 4;
+    static constexpr int kDraftN = 4;
+    struct Way {
+        uint64_t tag = 0;
+        int32_t seq[kDraftN] = {};
+        uint8_t len = 0;
+        uint8_t hits = 0;
+        uint8_t fails = 0;
+        uint8_t age = 0;
+    };
+    std::vector<Way> tab;
+
+    static uint64_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](int32_t x) {
+            uint64_t u = (uint64_t) (uint32_t) x;
+            h ^= u;
+            h *= 1099511628211ull;
+            h ^= h >> 33;
+        };
+        mix(a); mix(b); mix(c); mix(d);
+        return h ? h : 1ull;
+    }
+
+    void ensure_init() {
+        if (tab.empty()) tab.resize(kSets * kWays);
+    }
+
+    void learn(const std::vector<int32_t>& hist, int tok, const std::vector<int>& emitted) {
+        if (hist.size() < 3 || emitted.empty()) return;
+        ensure_init();
+        const size_t n = hist.size();
+        const uint64_t h = hash4(hist[n - 3], hist[n - 2], hist[n - 1], tok);
+        Way* set = tab.data() + (h & (kSets - 1)) * kWays;
+        const int take = std::min<int>(kDraftN, (int) emitted.size());
+        int victim = 0;
+        for (int w = 0; w < kWays; ++w) {
+            if (set[w].tag == h) {
+                bool same = set[w].len >= take;
+                for (int j = 0; same && j < take; ++j) same = (set[w].seq[j] == emitted[(size_t) j]);
+                if (same) {
+                    if (set[w].hits < 250) ++set[w].hits;
+                    if (set[w].fails > 0) --set[w].fails;
+                } else {
+                    for (int j = 0; j < take; ++j) set[w].seq[j] = emitted[(size_t) j];
+                    set[w].len = (uint8_t) take;
+                    set[w].hits = 1;
+                    set[w].fails = 0;
+                }
+                set[w].age = 0;
+                return;
+            }
+            if (set[w].tag == 0) { victim = w; break; }
+            if (set[w].age > set[victim].age || (set[w].hits < set[victim].hits && set[w].age >= set[victim].age))
+                victim = w;
+        }
+        for (int w = 0; w < kWays; ++w) if (set[w].age < 255) ++set[w].age;
+        Way& dst = set[victim];
+        dst.tag = h;
+        dst.len = (uint8_t) take;
+        for (int j = 0; j < take; ++j) dst.seq[j] = emitted[(size_t) j];
+        dst.hits = 1;
+        dst.fails = 0;
+        dst.age = 0;
+    }
+
+    bool lookup(const std::vector<int32_t>& hist, int tok, int max_k, std::vector<int>& out) {
+        out.clear();
+        if (hist.size() < 3 || tab.empty() || max_k < 2) return false;
+        const size_t n = hist.size();
+        const uint64_t h = hash4(hist[n - 3], hist[n - 2], hist[n - 1], tok);
+        const Way* set = tab.data() + (h & (kSets - 1)) * kWays;
+        for (int w = 0; w < kWays; ++w) {
+            if (set[w].tag == h && set[w].hits >= 2 && set[w].fails == 0 && set[w].len >= 2) {
+                const int k = std::min<int>(max_k, (int) set[w].len);
+                for (int j = 0; j < k; ++j) out.push_back(set[w].seq[j]);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void feedback_reject(const std::vector<int32_t>& hist, int tok, int acc, int true_next) {
+        if (hist.size() < 3 || tab.empty()) return;
+        const size_t n = hist.size();
+        const uint64_t h = hash4(hist[n - 3], hist[n - 2], hist[n - 1], tok);
+        Way* set = tab.data() + (h & (kSets - 1)) * kWays;
+        for (int w = 0; w < kWays; ++w) {
+            if (set[w].tag == h) {
+                if (acc < kDraftN) {
+                    set[w].seq[acc] = true_next;
+                    set[w].len = (uint8_t) std::max<int>(acc + 1, std::min<int>(kDraftN, (int) set[w].len));
+                }
+                if (set[w].fails < 250) ++set[w].fails;
+                if (set[w].hits > 0) --set[w].hits;
+                return;
+            }
+        }
+    }
+};
+
+struct SamSpecController {
+    bool enabled = false;
+    int override_len = 6;
+    int fallback_len = 4;
+    int max_drafts = 7;
+    BlumerSam sam;
+    SpecMem4Way mem;
+    float accept_ema = 0.80f;
+    int cooldown = 0;
+    long long override_rounds = 0, fallback_rounds = 0, offered = 0, accepted = 0;
+
+    void init_from_env() {
+        static bool done = false;
+        if (done) return;
+        done = true;
+        const char* ev = std::getenv("DS4_SAM_SPEC");
+        enabled = (ev != nullptr && std::atoi(ev) != 0);
+        if (const char* ov = std::getenv("DS4_SAM_OVERRIDE_LEN")) override_len = std::max(3, std::atoi(ov));
+        if (const char* fb = std::getenv("DS4_SAM_FALLBACK_LEN")) fallback_len = std::max(2, std::atoi(fb));
+        if (const char* md = std::getenv("DS4_SAM_MAX_DRAFTS")) max_drafts = std::clamp(std::atoi(md), 2, 7);
+    }
+
+    // Closed-form draft width guard: widens K on high-match / high-EMA, narrows/cools down on prose misses
+    int draft_width(int match_len, int room) const {
+        if (accept_ema < 0.50f) return 0;
+        int base_k = match_len >= 12 ? 7 : match_len >= 8 ? 6 : match_len >= 6 ? 5 : 4;
+        if (accept_ema < 0.70f) base_k = std::min(base_k, 3);
+        else if (accept_ema < 0.82f) base_k = std::min(base_k, 5);
+        return std::min({base_k, max_drafts, room - 1});
+    }
+
+    bool propose_override(const std::vector<int32_t>& hist, int tok, int room, std::vector<int>& out) {
+        init_from_env();
+        if (!enabled || room <= 2) return false;
+        if (cooldown > 0) { --cooldown; return false; }
+        int mlen = 0;
+        const int cap = std::min(max_drafts, room - 1);
+        if (!sam.query(hist, tok, override_len, cap, out, mlen)) return false;
+        const int k = draft_width(mlen, room);
+        if (k < 2) return false;
+        if ((int) out.size() > k) out.resize((size_t) k);
+        return true;
+    }
+
+    bool propose_fallback(const std::vector<int32_t>& hist, int tok, int room, std::vector<int>& out, bool& from_mem) {
+        init_from_env();
+        from_mem = false;
+        if (!enabled || room <= 2) return false;
+        if (cooldown > 0) return false;
+        int mlen = 0;
+        const int cap = std::min(max_drafts, room - 1);
+        if (sam.query(hist, tok, fallback_len, cap, out, mlen)) {
+            const int k = draft_width(mlen, room);
+            if (k >= 2) {
+                if ((int) out.size() > k) out.resize((size_t) k);
+                return true;
+            }
+        }
+        if (mem.lookup(hist, tok, std::min(4, cap), out)) {
+            from_mem = true;
+            return true;
+        }
+        return false;
+    }
+
+    void record(bool is_override, int off, int acc, bool from_mem, const std::vector<int32_t>& hist, int tok, int true_next) {
+        if (is_override) ++override_rounds;
+        else ++fallback_rounds;
+        offered += off;
+        accepted += acc;
+        const float rate = off > 0 ? (float) acc / (float) off : 0.0f;
+        accept_ema = 0.75f * accept_ema + 0.25f * rate;
+        if (acc == 0 && accept_ema < 0.55f) cooldown = 16;
+        if (from_mem && acc < off) mem.feedback_reject(hist, tok, acc, true_next);
+    }
+} g_sam_spec;
+
 // Adaptive backoff for DSpark on tight-VRAM cards (<=16 GiB): compares rolling ms/tok of speculative rounds
 // vs plain steps and backs off temporarily when drafting loses on the current workload.
 struct DsparkAdaptive {
@@ -381,9 +808,37 @@ static bool g_suffix_cli_set = false;
 
 bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
-           int& accepted, std::string& err, float cum_min = -1.0f) {
+           int& accepted, std::string& err, float cum_min = -1.0f, const std::vector<int>* eos = nullptr) {
     out.clear();
     offered = accepted = 0;
+    auto is_eos_tok = [&](int t) -> bool {
+        if (eos != nullptr && !eos->empty()) {
+            for (int e : *eos) if (t == e) return true;
+            return false;
+        }
+        return t <= 2;
+    };
+    // Tier 1 (DS4_SAM_SPEC=1): Zero-VRAM O(1) Blumer Suffix Automaton override on strong exact matches (>=6 tokens)
+    // Skips the ~2.3ms DSpark GPU forward pass; verified losslessly via Model::verify() (greedy or EMC T>0, KL=0).
+    if (spec && room > 2) {
+        std::vector<int> sam_drafts;
+        if (g_sam_spec.propose_override(m.tokens(), tok, room, sam_drafts)) {
+            int acc = 0, next = -1;
+            const double rt1 = rt_now();
+            if (!m.verify(tok, sam_drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+            g_rt.verify += rt_now() - rt1;
+            ++g_rt.spec_rounds;
+            ++g_rt.rounds;
+            g_sam_spec.record(true, (int) sam_drafts.size(), acc, false, m.tokens(), tok, next);
+            counter += (unsigned long long) acc + 1;
+            for (int i = 0; i < acc; ++i) out.push_back(sam_drafts[(size_t) i]);
+            out.push_back(next);
+            g_sam_spec.mem.learn(m.tokens(), tok, out);
+            offered = (int) sam_drafts.size();
+            accepted = acc;
+            return true;
+        }
+    }
     const bool try_dspark = spec && room > 1 && m.draft_block() > 0 && g_dspark_adapt.should_draft();
     if (try_dspark) {
         std::vector<int> drafts;
@@ -408,6 +863,64 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             ++keep;
         if (keep > 0) {
             drafts.resize((size_t) keep);
+            g_round_conf.resize((size_t) keep);
+            static float g_c1_acc_ema = 2.0f;
+            static const bool chain2_on =
+                std::getenv("DS4_CHAIN2") == nullptr || std::atoi(std::getenv("DS4_CHAIN2")) != 0;
+            static const float chain2_thresh_env =
+                std::getenv("DS4_CHAIN2_THRESH") != nullptr ? (float) std::atof(std::getenv("DS4_CHAIN2_THRESH")) : -1.0f;
+            const int dblk = m.draft_block();
+            if (chain2_on && keep == dblk && keep >= 5 && g_c1_acc_ema >= 2.0f &&
+                keep + dblk <= std::min(15, room - 1)) {
+                const int last_tok = drafts.back();
+                if (!is_eos_tok(last_tok)) {
+                    float surv = 1.0f;
+                    for (int i = 0; i < keep; ++i) surv *= conf[(size_t) i];
+                    const float thresh = (chain2_thresh_env >= 0.0f)
+                        ? chain2_thresh_env
+                        : (temperature <= 0.0f ? 0.36f : (temperature <= 0.35f ? 0.50f : 0.62f));
+                    if (surv >= thresh) {
+                        std::vector<int> d2;
+                        std::vector<float> c2;
+                        tl_gate(true);
+                        const double rt_c2 = rt_now();
+                        const unsigned long long rs_c2 = rt_seq();
+                        const bool ok_c2 = m.draft_chain2(last_tok, keep, d2, c2, err, temperature, top_p, top_k,
+                                                          min_p, seed, counter);
+                        g_rt.draft += rt_now() - rt_c2;
+                        tl_gate(false);
+                        g_rt.draft_d += rt_seq() - rs_c2;
+                        if (!ok_c2) return false;
+                        const int cap_c2 = std::min({15, room - 1, g_spec_depth});
+                        float cum_c2 = surv;
+                        for (int j = 0; j < (int) d2.size() && keep < cap_c2; ++j) {
+                            const float cj = c2[(size_t) j] * 0.98f;
+                            if (cj < conf_min) break;
+                            cum_c2 *= cj;
+                            if (cum_c2 < cum_min) break;
+                            drafts.push_back(d2[(size_t) j]);
+                            g_round_conf.push_back(cj);
+                            ++keep;
+                        }
+                    }
+                }
+            }
+            static const bool suffix_tail_ext =
+                std::getenv("DS4_SUFFIX_TAIL_EXT") == nullptr || std::atoi(std::getenv("DS4_SUFFIX_TAIL_EXT")) != 0;
+            if (suffix_tail_ext && temperature <= 0.0f && keep >= 3 && keep < 14 && room > keep + 1) {
+                const int max_k = std::min(6, std::min(15 - keep, room - 1 - keep));
+                std::vector<int> tail;
+                int mlen = 0;
+                if (max_k > 0 && g_sam_spec.sam.query_tail(m.tokens(), tok, drafts, 4, max_k, tail, mlen)) {
+                    const float p_ext = mlen >= 8 ? 0.94f : 0.88f;
+                    for (int t : tail) {
+                        if (is_eos_tok(t)) break;
+                        drafts.push_back(t);
+                        g_round_conf.push_back(p_ext);
+                        ++keep;
+                    }
+                }
+            }
             int acc = 0, next = -1;
             const double rt1 = rt_now();
             const unsigned long long rs1 = rt_seq();
@@ -415,16 +928,41 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             g_rt.verify += rt_now() - rt1;
             g_rt.verify_d += rt_seq() - rs1;
             ++g_rt.spec_rounds;
+            g_c1_acc_ema = 0.8f * g_c1_acc_ema + 0.2f * (float) acc;
+            if (g_sam_spec.enabled && acc < keep) g_sam_spec.mem.feedback_reject(m.tokens(), tok, acc, next);
             if (g_round_log != nullptr) {   // DS4_ROUND_LOG: tag, drafts offered, accepted, the confidences
                 std::fprintf(g_round_log, "%s\t%d\t%d", g_round_tag.c_str(), keep, acc);
-                for (int i = 0; i < keep; ++i) std::fprintf(g_round_log, "\t%.4f", g_round_conf[(size_t) i]);
+                for (int i = 0; i < keep && i < (int) g_round_conf.size(); ++i)
+                    std::fprintf(g_round_log, "\t%.4f", g_round_conf[(size_t) i]);
                 std::fprintf(g_round_log, "\n");
             }
             counter += (unsigned long long) acc + 1;
             for (int i = 0; i < acc; ++i) out.push_back(drafts[(size_t) i]);
             out.push_back(next);
+            if (g_sam_spec.enabled && acc >= keep) g_sam_spec.mem.learn(m.tokens(), tok, out);
             g_dspark_adapt.on_spec(rt_now() - rt0, acc + 1);
             offered = keep;
+            accepted = acc;
+            return true;
+        }
+    }
+    // Tier 3 (DS4_SAM_SPEC=1): Blumer SAM + 4-way SpecMem fallback when DSpark declines (works for T>=0 via EMC!)
+    if (spec && room > 2) {
+        std::vector<int> sam_drafts;
+        bool from_mem = false;
+        if (g_sam_spec.propose_fallback(m.tokens(), tok, room, sam_drafts, from_mem)) {
+            int acc = 0, next = -1;
+            const double rt1 = rt_now();
+            if (!m.verify(tok, sam_drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+            g_rt.verify += rt_now() - rt1;
+            ++g_rt.spec_rounds;
+            ++g_rt.rounds;
+            g_sam_spec.record(false, (int) sam_drafts.size(), acc, from_mem, m.tokens(), tok, next);
+            counter += (unsigned long long) acc + 1;
+            for (int i = 0; i < acc; ++i) out.push_back(sam_drafts[(size_t) i]);
+            out.push_back(next);
+            g_sam_spec.mem.learn(m.tokens(), tok, out);
+            offered = (int) sam_drafts.size();
             accepted = acc;
             return true;
         }
@@ -578,7 +1116,7 @@ struct SpanCache {
         auto rows = std::make_shared<std::vector<uint16_t>>();
         if (!m.encode_image(p.rgb.data(), p.width, p.height, *rows, err)) return nullptr;
         q.emplace_front(p.hash, rows);
-        if (q.size() > 8) q.pop_back();
+        if (q.size() > 32) q.pop_back();
         return rows;
     }
 };
@@ -643,11 +1181,20 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::printf("READY %lld stop\n", (long long) m.max_context());
     std::fflush(stdout);
     std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT\n");
-    Lines in;
+    auto in_ptr = std::make_shared<Lines>();
+    Lines& in = *in_ptr;
     in.start();
     std::string line;
     unsigned long long counter = 0;
     std::vector<Pic> held;   // the pictures the state holds (start, hash, span)
+    std::vector<std::vector<Pic>> held_of((size_t) std::max(1, m.seq_count()));   // per-seq pictures in --parallel
+    bool in_slot_load = false;
+    struct InSlotLoadGuard {
+        bool& flag;
+        bool prev;
+        explicit InSlotLoadGuard(bool& f) : flag(f), prev(f) { flag = true; }
+        ~InSlotLoadGuard() { flag = prev; }
+    };
     // (DS4_SERVE_DUMP=<prefix>, tests: request i's logits - the prompt's last row, then every decode step's rows - into
     //  <prefix>.<i>.f32, to compare a request's logits byte for byte across processes and histories)
     const char* dump_prefix = std::getenv("DS4_SERVE_DUMP");
@@ -692,6 +1239,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     namespace fs = std::filesystem;
     std::filesystem::path slot_dir;
     struct Slot {
+        uint64_t id = 0;
         std::vector<int32_t> tokens;
         std::string path;                            // empty: the state is in data (RAM)
         uint64_t bytes = 0, used = 0;
@@ -706,7 +1254,19 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         return out;
     };
     std::vector<Slot> slots;
-    uint64_t slot_clock = 0, slot_seq = 0;
+    uint64_t slot_clock = 0, slot_seq = 0, slot_id_seq = 0;
+    const auto emit_slot_info = [&]() {
+        uint64_t tot_bytes = 0;
+        for (const Slot& s : slots) tot_bytes += s.data ? (uint64_t) s.data->size() : s.bytes;
+        std::printf("INFO conversation_cache_mib=%.1f conversation_cache_slots=%zu\n",
+                    (double) tot_bytes / (1024.0 * 1024.0), slots.size());
+        std::fflush(stdout);
+    };
+    const auto find_slot_by_id = [&](uint64_t sid) -> size_t {
+        for (size_t i = 0; i < slots.size(); ++i)
+            if (slots[i].id == sid) return i;
+        return SIZE_MAX;
+    };
     const std::string slot_identity = m.slot_identity();
     const auto note = [&](const std::string& msg) {
         std::fprintf(stderr, "ds4 slots: %s\n", msg.c_str());
@@ -855,7 +1415,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), t.begin()) &&
                 pics_prefix_match(slots[i].pics, cur_pics, slots[i].tokens.size()))
                 slot_drop(i);
-        slots.push_back({t, "", bytes, ++slot_clock, nullptr, m.check_positions(), cur_pics});
+        slots.push_back({++slot_id_seq, t, "", bytes, ++slot_clock, nullptr, m.check_positions(), cur_pics});
         slots.back().data = buf;
         while (true) {   // past the cap: the least recently used conversation in RAM to the folder, or gone
             int ram = 0, disk = 0;
@@ -875,6 +1435,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), ram, disk,
                       slot_dir.string().c_str());
         note(msg);
+        emit_slot_info();
     };
     // the kept conversation this prompt shares the most of - past `floor` tokens, what the model itself can go back
     // to - back in the model: the tokens it covers (0: none).  A conversation the prompt continues whole comes back
@@ -892,14 +1453,19 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         size_t len = 0;
         const size_t best = strata::ds4::slotmeta::pick(cands, prompt, floor, &len, wp);
         if (best == SIZE_MAX) return 0;
+        const uint64_t best_id = slots[best].id;
         const size_t whole_len = slots[best].tokens.size();
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ram = slots[best].data != nullptr;
+        std::shared_ptr<std::vector<uint8_t>> pinned_data = slots[best].data;
+        const auto best_pics = slots[best].pics;
+        const std::string best_path = slots[best].path;
+        const bool ram = pinned_data != nullptr;
+        InSlotLoadGuard sl_guard(in_slot_load);
         std::string e;
         bool back = false;
-        if (ram) back = m.slot_load(slots[best].data->data(), slots[best].data->size(), (int64_t) whole_len, e);
+        if (ram) back = m.slot_load(pinned_data->data(), pinned_data->size(), (int64_t) whole_len, e);
         else {
-            std::ifstream f(slots[best].path, std::ios::binary);
+            std::ifstream f(best_path, std::ios::binary);
             std::vector<uint8_t> file;
             if (f) {
                 f.seekg(0, std::ios::end);
@@ -909,14 +1475,18 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     file.resize((size_t) n);
                     if (f.read((char*) file.data(), n))
                         back = m.slot_load(file.data(), file.size(), (int64_t) whole_len, e);
-                    else e = "reading " + slots[best].path + " failed";
-                } else e = slots[best].path + " is empty";
-            } else e = "cannot read " + slots[best].path;
+                    else e = "reading " + best_path + " failed";
+                } else e = best_path + " is empty";
+            } else e = "cannot read " + best_path;
         }
+        const size_t cur_idx = find_slot_by_id(best_id);
         if (!back) {
             note("taking a conversation back failed (" + (e.empty() ? std::string("it did not load") : e) +
                  ") - reading its prompt again");
-            slot_drop(best);
+            if (e.find("DS4_VMM_KV") == std::string::npos && cur_idx != SIZE_MAX) {
+                slot_drop(cur_idx);
+                emit_slot_info();
+            }
             return 0;
         }
         if (len < whole_len && !(m.restore((int64_t) len) && (size_t) m.pos() == len)) {
@@ -925,7 +1495,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             return 0;
         }
         whole = len == whole_len;
-        for (const auto& sp : slots[best].pics) {
+        for (const auto& sp : best_pics) {
             if (sp.start >= 0 && (size_t) sp.start + (size_t) sp.len <= len) {
                 Pic p;
                 p.start = sp.start;
@@ -934,10 +1504,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 restored_pics.push_back(std::move(p));
             }
         }
-        slots[best].used = ++slot_clock;
-        if (!ram) {   // its age counts from its last use (a file slot's only)
-            std::error_code ec;
-            fs::last_write_time(meta_of(slots[best].path), fs::file_time_type::clock::now(), ec);
+        if (cur_idx != SIZE_MAX) {
+            slots[cur_idx].used = ++slot_clock;
+            if (!ram && !slots[cur_idx].path.empty()) {   // its age counts from its last use (a file slot's only)
+                std::error_code ec;
+                fs::last_write_time(meta_of(slots[cur_idx].path), fs::file_time_type::clock::now(), ec);
+            }
         }
         char msg[256];
         std::string part;
@@ -947,6 +1519,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                       prompt.size() - len);
         note(msg);
+        emit_slot_info();
         return len;
     };
     // SHARED STARTS (#607): the state at the end of a system prompt and its tools (the shared start of a prompt read from
@@ -1018,6 +1591,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     };
     // kept start i back in the model (false: it did not load - the state is reset, and the start is dropped)
     const auto prefix_take = [&](int i) -> bool {
+        InSlotLoadGuard sl_guard(in_slot_load);
         Prefix& p = prefixes[(size_t) i];
         const auto t0 = std::chrono::steady_clock::now();
         std::string e;
@@ -1084,13 +1658,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             uint64_t total = 0;
             for (auto& fd : found) {
                 total += fd.bytes;
-                slots.push_back({std::move(fd.toks), fd.bin, fd.bytes, ++slot_clock, nullptr, std::move(fd.cks), std::move(fd.pics)});
+                slots.push_back({++slot_id_seq, std::move(fd.toks), fd.bin, fd.bytes, ++slot_clock, nullptr, std::move(fd.cks), std::move(fd.pics)});
             }
             std::string msg = "folder " + slot_dir.string() + ": " + std::to_string(slots.size()) +
                               " conversation(s) kept from earlier runs (" + gb(total) + ")";
             if (refused) msg += ", " + std::to_string(refused) + " not this model's or incomplete - removed";
             note(msg);
             slot_trim("");   // (the folder over STRATA_DS4_SLOT_GB: the least recently used conversation goes first)
+            emit_slot_info();
         }
     }
     if (slot_max > 0) {
@@ -1186,6 +1761,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
         const double t0 = now_ms();
         P.t0 = t0;
+        if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
+            std::printf("ERR%s the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", tag.c_str(),
+                        r.ids.size(), r.max_new, (long long) m.max_context());
+            std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), r.ids.size());
+            std::fflush(stdout);
+            return false;
+        }
         std::vector<Pic>& pics = P.pics;
         pics.clear();
         {
@@ -1206,6 +1788,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             m.reset();
             held.clear();
         }
+        if (m.tokens().size() != (size_t) std::max<int64_t>(0, m.pos())) {
+            m.reset();
+            held.clear();
+        }
         const auto& st = m.tokens();
         const size_t n_state = st.size();
         size_t c = 0;
@@ -1222,10 +1808,38 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if ((size_t) q.start < c && !same(pics, q)) c = (size_t) q.start;
         size_t from = 0;
         bool took = false, continued = false;   // (continued: the conversation goes on - its anchor stays)
+        static const bool vmm_cow_on = std::getenv("DS4_VMM_COW") != nullptr && std::atoi(std::getenv("DS4_VMM_COW")) != 0;
+        static const int64_t vmm_cow_min = std::getenv("DS4_VMM_COW_MIN") ? std::max<int64_t>(1024, std::atoll(std::getenv("DS4_VMM_COW_MIN"))) : 4096;
+        int fork_src = -1;
+        int64_t fork_pos = 0;
+        if (reuse && vmm_cow_on && m.vmm_kv_enabled() && pics.empty() && m.seq_count() > 1) {
+            const int cur_b = m.seq_bound();
+            const int cow_nseq = m.seq_count();
+            for (int s = 0; s < cow_nseq; ++s) {
+                if (s == cur_b) continue;
+                const bool src_has_pics = (size_t) s < held_of.size() && !held_of[(size_t) s].empty();
+                if (src_has_pics) continue;
+                const auto& st_s = m.seq_tokens(s);
+                if ((int64_t) st_s.size() < vmm_cow_min) continue;
+                size_t cs = 0;
+                const size_t max_c = std::min(st_s.size(), r.ids.size() > 0 ? r.ids.size() - 1 : 0);
+                while (cs < max_c && st_s[cs] == r.ids[cs]) ++cs;
+                if ((int64_t) cs < vmm_cow_min) continue;
+                const int64_t fp = m.seq_restorable(s, (int64_t) cs);
+                if (fp >= vmm_cow_min && fp > fork_pos) {
+                    fork_pos = fp;
+                    fork_src = s;
+                }
+            }
+        }
         // the conversation continues, reused in place - a conversation has to be in the model first: a fresh engine
         // (the start of a run, so every restart) holds 0 tokens, and every prompt "continues" that to token 0; taken
-        // as a continuation, the take below would never run for the folder's conversations, the case they are for
-        if ((n_state > 0 || slot_max <= 0) && c == n_state && n_state < r.ids.size()) {   // (slots off: as before)
+        // as a continuation, the take below would never run for the folder's conversations, the case they are for.
+        // Likewise, if another sequence holds a longer CoW-forkable mark (e.g. an active coalescing leader) or a
+        // kept shared prefix applies to an empty slot, take the fork/prefix path instead of starting at n_state.
+        if (c == n_state && n_state < r.ids.size() &&
+            (n_state > 0 || (slot_max <= 0 && fork_src < 0 && prefixes.empty())) &&
+            (int64_t) n_state >= fork_pos) {
             from = n_state;
             continued = true;
         }
@@ -1240,9 +1854,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::vector<Pic> restored_pics;
             // (a kept shared start, when it covers more than the state itself can go back to; a kept conversation only
             //  when it covers more than either)
-            const int pi = prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0);
+            const size_t base_best = std::max<size_t>(rs > 0 ? (size_t) rs : 0, fork_pos > 0 ? (size_t) fork_pos : 0);
+            const int pi = prefix_find(r.ids, pics, base_best);
             const size_t plen = pi >= 0 ? prefixes[(size_t) pi].tokens.size() : 0;
-            const size_t back = slot_take(r.ids, pics, std::max(rs > 0 ? (size_t) rs : 0, plen), whole, restored_pics);
+            const size_t back = slot_take(r.ids, pics, std::max(base_best, plen), whole, restored_pics);
             if (back > 0) {
                 from = back;
                 took = true;
@@ -1252,6 +1867,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 from = plen;
                 took = true;   // (a shared start holds no pictures)
                 held.clear();
+            } else if (fork_src >= 0 && fork_pos > rs && [&] {
+                std::string ferr;
+                const bool forked = m.vmm_fork_prefix(m.seq_bound(), fork_src, fork_pos, ferr);
+                if (!forked) std::fprintf(stderr, "ds4: DS4_VMM_COW fork skipped (%s)\n", ferr.c_str());
+                return forked;
+            }()) {
+                from = (size_t) fork_pos;
+                took = true;
+                held.clear();   // (a fork source holds no pictures)
             } else if (rs >= 0 && m.restore(limit)) {
                 from = (size_t) m.pos();
                 held.erase(std::remove_if(held.begin(), held.end(),
@@ -1263,12 +1887,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
         }
         if (from == 0) held.clear();
-        if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
-            std::printf("ERR%s the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", tag.c_str(),
-                        r.ids.size(), r.max_new, (long long) m.max_context());
-            std::fflush(stdout);
-            return false;
-        }
         std::string err;
         bool ok = true;
         // the pictures whose spans the prompt reads (the rest the state holds): encoded (or the cache's), checked
@@ -1349,10 +1967,37 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
             }
             const long long shared = r.shared >= 0 ? r.shared : (r.pin >= 256 ? r.pin : -1);
-            if (!asked.empty() || shared >= 0) {
+            static const bool cow_auto = std::getenv("DS4_VMM_COW") != nullptr && std::atoi(std::getenv("DS4_VMM_COW")) != 0;
+            long long auto_shared = shared;
+            if (cow_auto && pics.empty() && total >= 8192) {
+                static std::deque<std::vector<int32_t>> recent_p;
+                size_t best_lcp = 0;
+                for (const auto& prev : recent_p) {
+                    size_t c2 = 0;
+                    const size_t lim2 = std::min(prev.size(), total - 1);
+                    while (c2 < lim2 && prev[c2] == r.ids[c2]) ++c2;
+                    if (c2 > best_lcp) best_lcp = c2;
+                }
+                if (best_lcp >= 4096 && best_lcp > from && best_lcp < total - 1) {
+                    asked.push_back((int64_t) best_lcp);
+                    if (auto_shared < 0) auto_shared = (long long) best_lcp;
+                }
+                if (recent_p.size() >= 16) recent_p.pop_front();
+                recent_p.push_back(r.ids);
+            }
+            if (!asked.empty() || auto_shared >= 0) {
                 std::vector<std::pair<int64_t, int64_t>> spans;
                 for (const Pic& q : pics) spans.push_back({q.start, (int64_t) q.len});
-                cuts = strata::ds4::mark_plan(asked, shared, (int64_t) from, (int64_t) total, m.marks_cap(), 16, spans);
+                cuts = strata::ds4::mark_plan(asked, auto_shared, (int64_t) from, (int64_t) total, m.marks_cap(), 16, spans);
+            }
+            if (tail_at >= 0) {
+                bool found_tail = false;
+                for (const auto& mc : cuts)
+                    if (mc.pos == tail_at) {
+                        found_tail = true;
+                        break;
+                    }
+                if (!found_tail) tail_at = -1;
             }
         }
         // a STOP while the prompt is read ends it there (the engine's run of chunks at a layer or chunk, windows between
@@ -1404,6 +2049,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 stopped = true;
                 break;
             }
+            while (next_cut < cuts.size() && (size_t) cuts[next_cut].pos <= done) ++next_cut;
             if (done - start >= piece) break;
             size_t n = std::min<size_t>({(size_t) m.feed_unit(), total - done, piece - (done - start)});
             if (next_cut < cuts.size() && (size_t) cuts[next_cut].pos < done + n) n = (size_t) cuts[next_cut].pos - done;
@@ -1420,7 +2066,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                     cuts[0].shared && (size_t) cuts[0].pos >= prefix_min;
             const bool keep_start = !start_stop && prefix_max > 0 && from == 0 && next_cut == 0 && next_cut < cuts.size() &&
                                     cuts[0].shared && (size_t) cuts[0].pos >= prefix_min;
-            if (next_cut < cuts.size() && !last_window && !start_kept && piece >= rest && rest <= (size_t) m.feed_unit()) {
+            if (!yield_fn && next_cut < cuts.size() && !last_window && !start_kept && piece >= rest && rest <= (size_t) m.feed_unit()) {
                 std::vector<int64_t> rel;
                 for (size_t j = next_cut; j < cuts.size(); ++j) rel.push_back(cuts[j].pos - (int64_t) done);
                 if (m.marks_inside((int) rest, rel))
@@ -1448,8 +2094,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     ok = ok && m.feed(r.ids.data() + done + n - 1, 1, 1, err);
                 }
             } else {
+                const size_t next_target = next_cut < cuts.size() ? (size_t) cuts[next_cut].pos : total;
+                const int after_toks = (!fin && next_target > done + n) ? (int) std::min<size_t>(next_target - (done + n), (size_t) INT_MAX) : 0;
                 ok = fin ? m.feed_mark(r.ids.data() + done, (int) n, 1, 1, err)
-                         : m.feed(r.ids.data() + done, (int) n, 0, err);
+                         : m.feed(r.ids.data() + done, (int) n, 0, err, after_toks);
                 if (ok) took = (size_t) m.fed();
             }
             m.set_yield(nullptr);
@@ -1533,7 +2181,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const bool multi = m.seq_count() > 1;
     while (!multi) {   // one conversation: a request at a time
         settle_start();   // (nothing in flight: this is the idle)
-        const bool have_line = in.next(line);
+        uint64_t req_seq = 0;
+        const bool have_line = in.next(line, &req_seq);
         settle_stop();    // (a line arrived, or the input closed)
         if (!have_line) break;
         if (line == "QUIT") break;
@@ -1543,7 +2192,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::fflush(stdout);
             continue;
         }
-        in.stop.store(false);
         Req r;
         if (!parse_gen(line, r, geni)) {
             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
@@ -1552,7 +2200,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
         Prompt P;
-        if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, P)) continue;
+        if (!prompt_in(r, geni, "", [&in, req_seq] { return in.single_stopped(req_seq); }, P)) continue;
         const double t0 = P.t0;
         const size_t from = P.from;
         std::string err;
@@ -1591,7 +2239,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         static long served = 0;
         const bool test_nan = test_nan_at > 0 && ++served == test_nan_at;
         for (;;) {
-            if (in.stop.load()) {
+            if (in.single_stopped(req_seq)) {
                 finish = "cancel";
                 break;
             }
@@ -1633,7 +2281,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum)) {
+                           off, acc, err, r.cum, &eos)) {
                     if (gpu_fatal_text(err)) die_gpu_fatal(err);
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     finish = "cancel";
@@ -1688,25 +2336,38 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         struct Act {
             Req r;
             Prompt P;
+            uint64_t req_seq = 0;
             int seq = 0;
             double t1 = 0;
+            double last_progress_ms = 0;
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
             const char* finish = "length";
             bool cool = false, done = false;
             bool reading = false;   // its prompt is being read, a piece a turn
             bool ended = false;     // it ended while its prompt was read (its DONE written)
+            bool short_bypass = false;  // admitted via bounded short-request VMM bypass past an aged whale
             unsigned long long counter = 0;   // (its own: its picks the same alone or beside others)
             int tok = -1;                     // written next, not fed yet
             std::vector<int> got;             // a round's tokens still to write, the last first
             strata::ds4::sched::RunawayDetector runaway;   // stack-resident <= 2 KiB loop guard
         };
+        struct WaitingReq {
+            Req r;
+            uint64_t req_seq = 0;
+            bool geni = false;
+            long long rid = -1;
+            size_t total_toks = 0;
+            double enqueue_ms = 0;
+            double last_beat_ms = 0;
+            double last_defer_log_ms = 0;
+        };
         const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
         std::vector<uint64_t> seq_used((size_t) nseq, 0);    // (the least recently used goes first)
-        std::vector<std::vector<Pic>> held_of((size_t) nseq);   // the pictures each one holds (`held`: the bound one's)
+        held_of.assign((size_t) nseq, {});   // the pictures each one holds (`held`: the bound one's)
         uint64_t use_clock = 0;
         std::vector<std::unique_ptr<Act>> acts;
-        std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
+        std::deque<WaitingReq> waiting;    // GEN requests deferred (busy slots, CoW coalesce, or VMM backpressure)
         std::deque<Act*> read_line;        // the prompts being read, in turn: a piece each, then to the back
         strata::ds4::sched::InterleaveState interleave;
         std::deque<std::string> deferred_vision;   // GENI lines deferred across yielded prefill boundaries
@@ -1718,6 +2379,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             return false;
         };
+        bool quit = false;
         // STRATA_DS4_READ_PIECES=1 (Project Maya #587, default off): the prompts being read take turns, a piece each (a chunk
         // per pipeline stage: the split's stages all busy), and every running request writes a token between two
         // pieces - a long prompt no longer holds every answer, and a prompt whole in one piece goes ahead of the longer
@@ -1729,11 +2391,104 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const int x = v != nullptr ? std::atoi(v) : 0;
             return x > 0 ? x : dflt;
         };
-        const bool read_pieces = env_count("STRATA_DS4_READ_PIECES", 0) > 0 && m.prompt_chunk() > 0;
-        const size_t read_piece = m.prompt_chunk() > 0 ? (size_t) m.prompt_chunk() * (size_t) m.pipeline_stages() *
-                                                             (size_t) env_count("STRATA_DS4_READ_PIECE", 1)
-                                                       : (size_t) m.feed_unit();
-        const int read_rounds = env_count("STRATA_DS4_READ_ROUNDS", 1);
+        const bool preempt_sched = env_count("DS4_PREEMPT_SCHED", 0) > 0;
+        const bool read_pieces = (env_count("STRATA_DS4_READ_PIECES", 0) > 0 || preempt_sched) && m.prompt_chunk() > 0;
+        const int piece_toks_env = env_count("STRATA_DS4_READ_PIECE_TOKS", 0);
+        const size_t read_piece = piece_toks_env > 0 ? (size_t) piece_toks_env
+            : (preempt_sched && m.prompt_chunk() > 0 ? (size_t) m.prompt_chunk()
+            : (m.prompt_chunk() > 0 ? (size_t) m.prompt_chunk() * (size_t) m.pipeline_stages() *
+                                          (size_t) env_count("STRATA_DS4_READ_PIECE", 1)
+                                    : (size_t) m.feed_unit()));
+        const int read_rounds = env_count("STRATA_DS4_READ_ROUNDS", preempt_sched ? 8 : 1);
+        const double preempt_decode_ms = (double) env_count("DS4_PREEMPT_DECODE_MS", preempt_sched ? 250 : 0);
+        const double preempt_max_wait_ms = (double) env_count("DS4_PREEMPT_MAX_WAIT_MS", preempt_sched ? 4000 : 0);
+        const size_t big_prefill_toks = (size_t) env_count("DS4_BIG_PREFILL_TOKS", preempt_sched ? 65536 : 0);
+        const size_t short_prefill_toks = (size_t) env_count("DS4_SHORT_PREFILL_TOKS", std::max<int>((int) read_piece, 8192));
+        const size_t big_piece_default = m.prompt_chunk() > 0 ? (size_t) m.prompt_chunk() * 2u : 4096u;
+        const size_t big_piece_toks = preempt_sched
+            ? (size_t) env_count("DS4_BIG_PIECE_TOKS", (int) std::max<size_t>(read_piece, big_piece_default))
+            : read_piece;
+        const size_t cow_coalesce_max_toks = (size_t) env_count(
+            "DS4_COW_COALESCE_MAX_TOKS", (int) std::min<int64_t>(m.max_context(), (int64_t) INT_MAX));
+        const int vmm_short_bypass_max = [] {
+            const char* v = std::getenv("DS4_VMM_SHORT_BYPASS_MAX");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 4;
+        }();
+        const double wait_heartbeat_ms = (double) env_count("DS4_WAIT_HEARTBEAT_MS", 15000);
+        if (preempt_sched) {
+            std::fprintf(stderr,
+                         "ds4: DS4_PREEMPT_SCHED=1 active (piece=%zu tok, big_piece=%zu tok, decode_rounds=%d, "
+                         "ring_burst=%.0f ms, max_wait=%.0f ms, short<=%zu, big>%zu, cow_coalesce<=%zu, "
+                         "short_bypass<=%d, wait_hb=%.0f ms)\n",
+                         read_piece, big_piece_toks, read_rounds, preempt_decode_ms, preempt_max_wait_ms,
+                         short_prefill_toks, big_prefill_toks, cow_coalesce_max_toks, vmm_short_bypass_max,
+                         wait_heartbeat_ms);
+        }
+        const auto rem_toks = [&](const Act* a) -> size_t {
+            return a->r.ids.size() > a->P.done ? (a->r.ids.size() - a->P.done) : 0;
+        };
+        const auto one_piece = [&](const Act* a) { const size_t rem = rem_toks(a); return rem <= (preempt_sched ? short_prefill_toks : read_piece) || interleave.cfg.is_short_prompt(rem); };
+        const auto is_active_short = [&](const Act* a) -> bool {
+            return a->short_bypass || a->r.ids.size() <= short_prefill_toks;
+        };
+        const auto is_big_prefill = [&](const Act* a) { return big_prefill_toks > 0 && rem_toks(a) > big_prefill_toks; };
+        const auto is_aged = [&](const Act* a, double now) -> bool {
+            return preempt_sched && preempt_max_wait_ms > 0.0 && (now - a->last_progress_ms) >= preempt_max_wait_ms;
+        };
+        const auto reader_before = [&](const Act* a, const Act* b, double now) -> bool {
+            const bool aa = is_aged(a, now);
+            const bool ab = is_aged(b, now);
+            if (aa != ab) return aa;
+            if (aa && ab) {
+                if (a->last_progress_ms != b->last_progress_ms) return a->last_progress_ms < b->last_progress_ms;
+                return a->r.rid < b->r.rid;
+            }
+            const bool ba = is_big_prefill(a);
+            const bool bb = is_big_prefill(b);
+            if (ba != bb) return !ba;
+            if (ba && bb) {
+                const bool sa = a->P.done > a->P.from;
+                const bool sb = b->P.done > b->P.from;
+                if (sa != sb) return sa;
+                return a->last_progress_ms < b->last_progress_ms;
+            }
+            const size_t ra = rem_toks(a), rb = rem_toks(b);
+            if (ra != rb) return ra < rb;
+            return a->last_progress_ms < b->last_progress_ms;
+        };
+        const auto sort_read_line = [&](double now) {
+            if (!preempt_sched || read_line.size() <= 1) return;
+            std::stable_sort(read_line.begin(), read_line.end(),
+                             [&](const Act* x, const Act* y) { return reader_before(x, y, now); });
+        };
+        const auto emit_waiting_heartbeats = [&] {
+            if (waiting.empty() || wait_heartbeat_ms <= 0.0) return;
+            const double now = now_ms();
+            bool flushed = false;
+            for (WaitingReq& w : waiting) {
+                if (w.rid >= 0 && now - w.last_beat_ms >= wait_heartbeat_ms) {
+                    std::printf("PP %lld 0 %zu %.1f 0.0 0\n", w.rid, w.total_toks, now - w.enqueue_ms);
+                    w.last_beat_ms = now;
+                    flushed = true;
+                }
+            }
+            if (flushed) std::fflush(stdout);
+        };
+        const auto prune_stopped_waiting = [&] {
+            bool flushed = false;
+            for (auto it = waiting.begin(); it != waiting.end();) {
+                if (quit || in.stopped(it->rid, it->req_seq)) {
+                    const double ms = now_ms() - it->enqueue_ms;
+                    std::printf("DONE %lld 0 %zu %.1f 0.0 cancel 0 0 0 0 0\n", it->rid, it->total_toks, ms);
+                    in.forget(it->rid);
+                    it = waiting.erase(it);
+                    flushed = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (flushed) std::fflush(stdout);
+        };
         // the reader's lines posted and taken: one waiting, a prompt read alone yields to it
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;
@@ -1763,6 +2518,47 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             seq_used[(size_t) a.seq] = ++use_clock;
             in.forget(a.r.rid);
         };
+        bool in_ring = false;
+        m.set_vmm_evict_cb([&](int active_seq, int dev_id) -> bool {
+            const int pinned = m.vmm_pinned_seq();
+            std::vector<int> idle_seqs;
+            idle_seqs.reserve((size_t) nseq);
+            for (int s = 0; s < nseq; ++s) {
+                if (s == active_seq || s == pinned || seq_rid[(size_t) s] >= 0) continue;
+                idle_seqs.push_back(s);
+            }
+            int victim = -1;
+            // Pass 1: evict LRU idle sequence holding private slabs (refcnt == 1)
+            for (int s : idle_seqs) {
+                if (m.vmm_seq_slabs(s, dev_id) == 0) continue;
+                if (victim < 0 || seq_used[(size_t) s] < seq_used[(size_t) victim]) victim = s;
+            }
+            // Pass 2: evict LRU idle sequence holding CoW slabs shared ONLY among idle sequences
+            bool shared_pass = false;
+            if (victim < 0) {
+                for (int s : idle_seqs) {
+                    if (!m.vmm_seq_has_reclaimable_shared(s, dev_id, idle_seqs)) continue;
+                    if (victim < 0 || seq_used[(size_t) s] < seq_used[(size_t) victim]) victim = s;
+                }
+                shared_pass = victim >= 0;
+            }
+            if (victim < 0) return false;
+            const size_t freed = m.vmm_seq_slabs(victim, dev_id);
+            const int cur_b = m.seq_bound();
+            const bool victim_no_pics = (victim == cur_b) ? held.empty() : held_of[(size_t) victim].empty();
+            if (!in_ring && !in_slot_load && slot_max > 0 && victim_no_pics && m.seq_tokens(victim).size() >= slot_min) {
+                const int saved_b = cur_b;
+                bind(victim);
+                slot_put(" (vmm-evict)");
+                bind(saved_b);
+            }
+            m.reset_idle_seq(victim, true);
+            if (victim == m.seq_bound()) held.clear();
+            else held_of[(size_t) victim].clear();
+            std::fprintf(stderr, "ds4: DS4_VMM_KV evicted LRU idle slot %d (%s, freed %zu private slabs on CUDA%d)\n",
+                         victim, shared_pass ? "shared-pass" : "private-pass", freed, dev_id);
+            return true;
+        });
         const auto finish_act = [&](Act& a) {
             const double t2 = now_ms();
             std::printf("DONE %lld %lld %zu %.1f %.1f %s %lld %lld %zu 0 0\n", a.r.rid, a.produced, a.r.ids.size(),
@@ -1794,7 +2590,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (a.reading) continue;
             ++n_answer;
             for (;;) {
-                if (in.stopped(a.r.rid)) {
+                if (in.stopped(a.r.rid, a.req_seq)) {
+                    a.finish = "cancel";
+                    a.done = true;
+                    break;
+                }
+                if (a.tok < 0) {
                     a.finish = "cancel";
                     a.done = true;
                     break;
@@ -1802,6 +2603,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::printf("T %lld %d\n", a.r.rid, a.tok);
                 ++a.produced;
                 ++busy_n;
+                if ((a.produced == 1 || a.produced % 8 == 0) && m.router_nonfinite()) {
+                    std::fprintf(stderr, "ds4: router met non-finite scores on rid=%lld\n", a.r.rid);
+                    a.finish = "cancel";
+                    a.done = true;
+                    break;
+                }
                 bool eos_tok = false;
                 for (int e : eos) eos_tok = eos_tok || a.tok == e;
                 if (eos_tok) {
@@ -1911,7 +2718,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             int off = 0, acc = 0;
             const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
             if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
-                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum)) {
+                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum, &eos)) {
+                if (gpu_fatal_text(err)) die_gpu_fatal(err);
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 a.finish = "cancel";
                 a.done = true;
@@ -1952,6 +2760,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             const int spec_share_b = strata::ds4::sched::mixed_spec_share(vmax_all, nn, n_spec_b, spec_iso.enabled);
             const auto cancel_all = [&] {
+                if (gpu_fatal_text(err)) die_gpu_fatal(err);
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 for (Act* a : need) {
                     a->finish = "cancel";
@@ -1978,21 +2787,29 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             // their drafts: in one drafter pass where they fit one (Model::draft_multi), else one after another (the
             // drafter's argmax either way: verify_multi takes each draft as a point)
+            static const bool pipe_tm = std::getenv("DS4_PIPE_TIMING") != nullptr && std::atoi(std::getenv("DS4_PIPE_TIMING")) != 0;
+            const auto t_d0 = std::chrono::steady_clock::now();
             const int nd = (int) dsv.size();
-            if (nd > 1 && m.can_draft_multi(dsv.data(), nd)) {
-                std::vector<std::vector<int>> dd;
-                std::vector<std::vector<float>> cc;
-                failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err);
-                for (int j = 0; j < nd && !failed; ++j) {
-                    drafts[(size_t) dix[(size_t) j]] = std::move(dd[(size_t) j]);
-                    confs[(size_t) dix[(size_t) j]] = std::move(cc[(size_t) j]);
-                }
-            } else
-                for (int j = 0; j < nd && !failed; ++j) {
+            for (int j = 0; j < nd && !failed; ) {
+                int chunk = nd - j;
+                while (chunk > 1 && !m.can_draft_multi(dsv.data() + j, chunk)) --chunk;
+                if (chunk > 1) {
+                    std::vector<std::vector<int>> dd;
+                    std::vector<std::vector<float>> cc;
+                    failed = !m.draft_multi(dsv.data() + j, dys.data() + j, chunk, dd, cc, err);
+                    for (int u = 0; u < chunk && !failed; ++u) {
+                        drafts[(size_t) dix[(size_t) (j + u)]] = std::move(dd[(size_t) u]);
+                        confs[(size_t) dix[(size_t) (j + u)]] = std::move(cc[(size_t) u]);
+                    }
+                    j += chunk;
+                } else {
                     bind(dsv[(size_t) j]);
                     failed = !m.draft(dys[(size_t) j], drafts[(size_t) dix[(size_t) j]], confs[(size_t) dix[(size_t) j]],
                                       err);
+                    ++j;
                 }
+            }
+            const auto t_d1 = std::chrono::steady_clock::now();
             for (int i = 0; i < nn && !failed; ++i) {
                 if (!tried[(size_t) i]) continue;
                 Act& a = *need[(size_t) i];
@@ -2016,15 +2833,40 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     sv.push_back(a->seq);
                     tv.push_back(a->tok);
                 }
+                const auto t_s0 = std::chrono::steady_clock::now();
                 if (!m.step_multi(sv.data(), tv.data(), nn, err)) cancel_all();
-                else
+                else {
+                    const auto t_s1 = std::chrono::steady_clock::now();
                     for (int i = 0; i < nn; ++i) {
                         Act& a = *need[(size_t) i];
                         penalties(a.r);
                         a.tok = m.sample_multi(i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
                                                a.counter++);
+                        if (a.tok < 0) {
+                            a.finish = "cancel";
+                            a.done = true;
+                        }
                         a.cool = tried[(size_t) i] != 0;   // (its drafter tried and kept none: rests a round)
                     }
+                    if (m.router_nonfinite()) {
+                        std::fprintf(stderr, "ds4: router met non-finite scores in step_multi\n");
+                        for (Act* a : need) {
+                            a->finish = "cancel";
+                            a->done = true;
+                        }
+                    }
+                    if (pipe_tm) {
+                        const auto t_v1 = std::chrono::steady_clock::now();
+                        static int pcnt1 = 0;
+                        if (++pcnt1 % 8 == 1) {
+                            const double dm = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+                            const double sm = std::chrono::duration<double, std::milli>(t_s1 - t_s0).count();
+                            const double vm = std::chrono::duration<double, std::milli>(t_v1 - t_s1).count();
+                            std::fprintf(stderr, "ds4 pipe_tm(1t): nn=%d draft=%.1fms step=%.1fms sample=%.1fms tok=%d (%.1f tok/s)\n",
+                                         nn, dm, sm, vm, nn, nn * 1000.0 / std::max(0.1, dm + sm + vm));
+                        }
+                    }
+                }
             } else {
                 std::vector<std::vector<int>> rows((size_t) nn);
                 std::vector<const int*> tp((size_t) nn);
@@ -2036,8 +2878,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     lens[(size_t) i] = (int) rows[(size_t) i].size();
                     sv[(size_t) i] = need[(size_t) i]->seq;
                 }
+                const auto t_s0 = std::chrono::steady_clock::now();
                 if (!m.step_multi_spec(sv.data(), tp.data(), lens.data(), nn, err)) cancel_all();
-                else
+                else {
+                    const auto t_s1 = std::chrono::steady_clock::now();
+                    int tot_acc = 0, tot_off = 0;
                     for (int i = 0; i < nn; ++i) {
                         Act& a = *need[(size_t) i];
                         const std::vector<int>& d = drafts[(size_t) i];
@@ -2048,6 +2893,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             cancel_all();
                             break;
                         }
+                        if (next < 0) {
+                            a.finish = "cancel";
+                            a.done = true;
+                            continue;
+                        }
+                        tot_acc += acc + 1;
+                        tot_off += (int) d.size();
                         a.counter += (unsigned long long) acc + 1;
                         a.d_off += (long long) d.size();
                         a.d_acc += acc;
@@ -2058,6 +2910,25 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         a.tok = a.got.back();
                         a.got.pop_back();
                     }
+                    if (m.router_nonfinite()) {
+                        std::fprintf(stderr, "ds4: router met non-finite scores in step_multi_spec\n");
+                        for (Act* a : need) {
+                            a->finish = "cancel";
+                            a->done = true;
+                        }
+                    }
+                    if (pipe_tm) {
+                        const auto t_v1 = std::chrono::steady_clock::now();
+                        static int pcnt = 0;
+                        if (++pcnt % 8 == 1) {
+                            const double dm = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+                            const double sm = std::chrono::duration<double, std::milli>(t_s1 - t_s0).count();
+                            const double vm = std::chrono::duration<double, std::milli>(t_v1 - t_s1).count();
+                            std::fprintf(stderr, "ds4 pipe_tm: nn=%d draft=%.1fms step=%.1fms verify=%.1fms tok=%d off=%d (%.1f tok/s)\n",
+                                         nn, dm, sm, vm, tot_acc, tot_off, tot_acc * 1000.0 / std::max(0.1, dm + sm + vm));
+                        }
+                    }
+                }
             }
             }
         }
@@ -2077,58 +2948,107 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const auto read_turn = [&](Act& a, size_t piece, bool yield) {
             bind(a.seq);
             const long long rid = a.r.rid;
+            const uint64_t rseq = a.req_seq;
+            const size_t prev_done = a.P.done;
             std::function<bool()> y;
             if (yield) y = [&] { return lines_posted.load(std::memory_order_acquire) != lines_taken; };
-            const bool read = prompt_piece(a.r, " " + std::to_string(rid), [&in, rid] { return in.stopped(rid); }, a.P,
+            const bool read = prompt_piece(a.r, " " + std::to_string(rid), [&in, rid, rseq] { return in.stopped(rid, rseq); }, a.P,
                                            piece, y);
+            prune_stopped_waiting();
+            emit_waiting_heartbeats();
             if (!read) {
                 a.ended = a.done = true;
                 return;
             }
-            if (a.P.done == a.r.ids.size()) start_answer(a);
-        };
-        // a prompt whole in one piece (or short interactive <= short_prompt_max) joins ahead of longer reads
-        const auto one_piece = [&](const Act* a) {
-            const size_t rem = a->r.ids.size() > a->P.done ? a->r.ids.size() - a->P.done : 0u;
-            return rem <= read_piece || interleave.cfg.is_short_prompt(rem);
+            if (a.P.done > prev_done) a.last_progress_ms = now_ms();
+            if (a.P.done >= a.r.ids.size()) start_answer(a);
         };
         const auto join_read = [&](Act* a) {
-            if (!one_piece(a)) {
-                read_line.push_back(a);
+            if (!preempt_sched) {
+                if (!one_piece(a)) {
+                    read_line.push_back(a);
+                    return;
+                }
+                auto at = read_line.begin();
+                while (at != read_line.end() && one_piece(*at)) ++at;
+                read_line.insert(at, a);
                 return;
             }
-            auto at = read_line.begin();
-            while (at != read_line.end() && one_piece(*at)) ++at;
-            read_line.insert(at, a);
+            read_line.push_back(a);
+            sort_read_line(now_ms());
         };
-        // a GEN line into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
-        const auto admit = [&](const std::string& ln) {
-            const bool geni = ln.rfind("GENI ", 0) == 0;
-            auto a = std::make_unique<Act>();
-            Req& r = a->r;
-            if (!parse_gen(ln, r, geni)) {
-                std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
-                std::fflush(stdout);
-                return;
-            }
-            if (r.rid < 0) {
-                std::printf("ERR this engine runs several conversations: GEN needs rid=<id>\n");
-                std::fflush(stdout);
-                return;
+        const double vmm_wait_reserve_ms = (double) env_count("DS4_VMM_WAIT_RESERVE_MS", 4000);
+        const int max_short_burst = env_count("DS4_MAX_SHORT_BURST", 2);
+        struct AdmitVmmInfo {
+            size_t need_slabs = 0;
+            size_t avail_slabs = 0;
+            int lim_dev = -1;
+            int64_t need_toks = 0;
+            int64_t pending_toks = 0;
+            bool whale_blocked_by_nonshort = false;
+        };
+        // a GEN request into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
+        // Returns: 1 admitted, 0 deferred (busy/CoW), -1 deferred specifically by VMM pool backpressure
+        const auto admit = [&](WaitingReq&& w, bool short_bypass_mode = false, int64_t extra_margin_toks = 0,
+                               AdmitVmmInfo* vmm_info = nullptr) -> int {
+            static const bool cow_coalesce = std::getenv("DS4_VMM_COW") != nullptr && std::atoi(std::getenv("DS4_VMM_COW")) != 0;
+            static const int64_t vmm_cow_min = std::getenv("DS4_VMM_COW_MIN")
+                ? std::max<int64_t>(1024, std::atoll(std::getenv("DS4_VMM_COW_MIN")))
+                : 4096;
+            if (reuse && cow_coalesce && !w.geni && m.vmm_kv_enabled() && m.marks_cap() > 0 &&
+                (int64_t) w.r.ids.size() >= vmm_cow_min) {
+                const int yoco_keep = m.yoco_keep_tokens();
+                const int cur_b = m.seq_bound();
+                for (Act* ra : read_line) {
+                    const bool ra_has_pics = (ra->seq == cur_b) ? !held.empty() : !held_of[(size_t) ra->seq].empty();
+                    if (!ra->reading || ra->done || !ra->P.pics.empty() || ra_has_pics) continue;
+                    size_t lcp = 0;
+                    const size_t lim_lcp = std::min({ra->r.ids.size() >= 2 ? ra->r.ids.size() - 2 : 0,
+                                                     w.r.ids.size() >= 2 ? w.r.ids.size() - 2 : 0});
+                    while (lcp < lim_lcp && ra->r.ids[lcp] == w.r.ids[lcp]) ++lcp;
+                    const bool yoco_ok = (yoco_keep <= 0 || ra->P.done == 0 || (int64_t) (lcp - ra->P.done) >= (int64_t) yoco_keep);
+                    if ((int64_t) lcp >= vmm_cow_min && ra->P.done < lcp && (lcp - ra->P.done) <= cow_coalesce_max_toks && yoco_ok) {
+                        bool has_cut = false;
+                        for (auto& mc_cut : ra->P.cuts) {
+                            if ((size_t) mc_cut.pos == lcp) {
+                                mc_cut.shared = true;
+                                has_cut = true;
+                                break;
+                            }
+                        }
+                        if (!has_cut) {
+                            ra->P.cuts.push_back({(int64_t) lcp, true});
+                            std::sort(ra->P.cuts.begin() + (long) ra->P.next_cut, ra->P.cuts.end(),
+                                      [](const strata::ds4::MarkAt& x, const strata::ds4::MarkAt& y) { return x.pos < y.pos; });
+                            std::fprintf(stderr,
+                                         "ds4: DS4_VMM_COW coalescing rid=%lld behind active reader rid=%lld (auto-mark at %zu, remaining=%zu)\n",
+                                         w.r.rid, ra->r.rid, lcp, lcp - ra->P.done);
+                        }
+                        waiting.push_back(std::move(w));
+                        return 0;
+                    }
+                }
             }
             // the conversation: the idle one the prompt reuses the most of (its whole state continued, else a
             // checkpoint it can go back to), else an empty one, else the least recently used
             int best = -1;
             int64_t best_u = -1;
+            int active_count = 0;
+            std::vector<int> idle_seqs;
+            idle_seqs.reserve((size_t) nseq);
             for (int s = 0; s < nseq; ++s) {
-                if (seq_rid[(size_t) s] >= 0) continue;
+                if (seq_rid[(size_t) s] >= 0) {
+                    ++active_count;
+                    continue;
+                }
+                idle_seqs.push_back(s);
                 bind(s);
                 const auto& st = m.tokens();
                 size_t c = 0;
-                while (c < st.size() && c < r.ids.size() && st[c] == r.ids[c]) ++c;
+                while (c < st.size() && c < w.r.ids.size() && st[c] == w.r.ids[c]) ++c;
                 int64_t u = 0;
-                if (!st.empty() && c == st.size() && st.size() < r.ids.size()) u = (int64_t) st.size();
-                else if (c > 0) u = std::max<int64_t>(0, m.restorable((int64_t) std::min(c, r.ids.size() - 1)));
+                if (!st.empty() && c == st.size() && st.size() < w.r.ids.size()) u = (int64_t) st.size();
+                else if (c > 0) u = std::max<int64_t>(0, m.restorable((int64_t) std::min(c, w.r.ids.size() - 1)));
                 const bool better = best < 0 || u > best_u ||
                                     (u == best_u && (st.empty() != m.seq_tokens(best).empty()
                                                          ? st.empty()
@@ -2136,16 +3056,101 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 if (better) best = s, best_u = u;
             }
             if (best < 0) {   // (the server gives each conversation one request: a request over that waits)
-                waiting.push_front(ln);
-                return;
+                waiting.push_front(std::move(w));
+                return 0;
             }
+            if (active_count > 0 && m.vmm_kv_enabled()) {
+                int64_t pending_toks = 0;
+                for (const Act* ra : read_line) {
+                    if (ra->reading && !ra->done && ra->r.ids.size() > ra->P.done)
+                        pending_toks += (int64_t) (ra->r.ids.size() - ra->P.done);
+                }
+                // Account for active-seq CoW prefix savings when DS4_VMM_COW is enabled
+                int64_t cow_reuse = std::max<int64_t>(0, best_u);
+                if (reuse && cow_coalesce && !w.geni && nseq > 1) {
+                    const int cur_b = m.seq_bound();
+                    for (int s = 0; s < nseq; ++s) {
+                        if (seq_rid[(size_t) s] < 0) continue;
+                        const bool has_pics = (s == cur_b) ? !held.empty() : !held_of[(size_t) s].empty();
+                        if (has_pics) continue;
+                        const auto& st_s = m.seq_tokens(s);
+                        if ((int64_t) st_s.size() < vmm_cow_min) continue;
+                        size_t cs = 0;
+                        const size_t lim_c = std::min(st_s.size(), w.r.ids.size() > 0 ? w.r.ids.size() - 1 : 0);
+                        while (cs < lim_c && st_s[cs] == w.r.ids[cs]) ++cs;
+                        if ((int64_t) cs >= vmm_cow_min) {
+                            const int64_t fp = m.seq_restorable(s, (int64_t) cs);
+                            if (fp >= vmm_cow_min && fp > cow_reuse) cow_reuse = fp;
+                        }
+                    }
+                }
+                std::vector<int> evict_seqs;
+                evict_seqs.reserve(idle_seqs.size());
+                for (int s : idle_seqs) {
+                    if (best_u > 0 && cow_reuse <= best_u && s == best) continue;
+                    evict_seqs.push_back(s);
+                }
+                const int64_t dec_headroom = std::min<int64_t>(w.r.max_new > 0 ? w.r.max_new : 4096, 4096);
+                const int64_t need_toks = std::max<int64_t>(0, (int64_t) w.r.ids.size() - cow_reuse) + dec_headroom;
+                size_t need_slabs = 0, avail_slabs = 0;
+                int lim_dev = -1;
+                if (!m.vmm_can_admit(need_toks, evict_seqs, active_count, pending_toks + extra_margin_toks,
+                                     &need_slabs, &avail_slabs, &lim_dev)) {
+                    if (vmm_info != nullptr) {
+                        int active_nonshort_count = 0;
+                        size_t active_short_slabs = 0;
+                        std::vector<int> evict_plus_shorts = evict_seqs;
+                        int64_t pending_nonshort_toks = 0;
+                        for (const auto& ap : acts) {
+                            const Act* act = ap.get();
+                            if (act->done) continue;
+                            if (is_active_short(act)) {
+                                active_short_slabs += m.vmm_seq_slabs(act->seq, lim_dev);
+                                evict_plus_shorts.push_back(act->seq);
+                            } else {
+                                ++active_nonshort_count;
+                                if (act->reading && act->r.ids.size() > act->P.done)
+                                    pending_nonshort_toks += (int64_t) (act->r.ids.size() - act->P.done);
+                            }
+                        }
+                        const bool blocked_without_shorts =
+                            active_nonshort_count > 0 &&
+                            (avail_slabs + active_short_slabs < need_slabs) &&
+                            !m.vmm_can_admit(need_toks, evict_plus_shorts, active_nonshort_count,
+                                             pending_nonshort_toks);
+                        vmm_info->need_slabs = need_slabs;
+                        vmm_info->avail_slabs = avail_slabs;
+                        vmm_info->lim_dev = lim_dev;
+                        vmm_info->need_toks = need_toks;
+                        vmm_info->pending_toks = pending_toks;
+                        vmm_info->whale_blocked_by_nonshort = blocked_without_shorts;
+                    }
+                    const double now = now_ms();
+                    if (w.last_defer_log_ms == 0.0 || now - w.last_defer_log_ms >= 10000.0) {
+                        std::fprintf(stderr,
+                                     "ds4: DS4_VMM_KV admission deferred rid=%lld need=%zu avail=%zu (CUDA%d, active=%d, prompt=%zu, reuse=%lld)\n",
+                                     w.rid, need_slabs, avail_slabs, lim_dev, active_count, w.total_toks,
+                                     (long long) cow_reuse);
+                        w.last_defer_log_ms = now;
+                    }
+                    waiting.push_back(std::move(w));
+                    return -1;
+                }
+            }
+            auto a = std::make_unique<Act>();
+            const bool geni = w.geni;
+            a->req_seq = w.req_seq;
+            a->r = std::move(w.r);
+            a->last_progress_ms = now_ms();
+            a->short_bypass = short_bypass_mode;
+            Req& r = a->r;
             bind(best);
             seq_used[(size_t) best] = ++use_clock;
             if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
             const long long rid = r.rid;
             if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
                 in.forget(rid);
-                return;
+                return 1;
             }
             a->seq = best;
             a->reading = true;
@@ -2157,7 +3162,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 read_turn(*a, r.ids.size(), false);
                 if (a->ended) {
                     in.forget(rid);
-                    return;
+                    return 1;
                 }
             }
             seq_rid[(size_t) best] = rid;
@@ -2169,6 +3174,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             if (a->reading) join_read(a.get());
             acts.push_back(std::move(a));
+            return 1;
         };
         // the loop's events (ds4_evt.hpp, Project Maya #587), run one at a time on this thread: the reader's lines, then the
         // turns - a token of every answer running (a round), or the next prompt's piece, in turn.  A line outranks a
@@ -2176,20 +3182,113 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // the engine waits for a line
         enum : int { kTurn = 1, kLine = 2 };
         strata::ds4::evt::Engine eng;
-        bool quit = false;
         bool turn_queued = false;   // (one turn in the queue at a time: each queues the next as it ends)
         int rounds = 0;             // (the rounds since the last piece)
-        const auto admit_waiting = [&] {
-            while (!quit && !waiting.empty() && std::find(seq_rid.begin(), seq_rid.end(), -1LL) != seq_rid.end()) {
-                const std::string g = waiting.front();
+        int short_burst = 0;        // consecutive short_front preemptions while answering
+        bool admit_dirty = true;
+        double last_admit_probe_ms = 0.0;
+        const auto admit_waiting = [&](bool force = false) {
+            prune_stopped_waiting();
+            if (waiting.empty() || quit) return;
+            const double now = now_ms();
+            if (!force && !admit_dirty && (now - last_admit_probe_ms) < 50.0) return;
+            last_admit_probe_ms = now;
+            admit_dirty = false;
+            size_t budget = waiting.size();
+            while (budget-- > 0 && !quit && !waiting.empty() && std::find(seq_rid.begin(), seq_rid.end(), -1LL) != seq_rid.end()) {
+                WaitingReq w = std::move(waiting.front());
                 waiting.pop_front();
-                admit(g);
+                if (in.stopped(w.rid, w.req_seq)) {
+                    const double ms = now_ms() - w.enqueue_ms;
+                    std::printf("DONE %lld 0 %zu %.1f 0.0 cancel 0 0 0 0 0\n", w.rid, w.total_toks, ms);
+                    std::fflush(stdout);
+                    in.forget(w.rid);
+                    continue;
+                }
+                const bool hol_aged = (vmm_wait_reserve_ms > 0.0) && ((now_ms() - w.enqueue_ms) >= vmm_wait_reserve_ms);
+                const size_t w_total_toks = w.total_toks;
+                const long long w_rid = w.rid;
+                AdmitVmmInfo vmm_info;
+                const int rc_admit = admit(std::move(w), false, 0, &vmm_info);
+                if (rc_admit == -1 && hol_aged) {
+                    // Preserve HoL aged request at the front and block younger non-short requests from starving its VMM pool
+                    if (!waiting.empty()) {
+                        WaitingReq aged_w = std::move(waiting.back());
+                        waiting.pop_back();
+                        waiting.push_front(std::move(aged_w));
+                    }
+                    // Starvation-free bounded short-request bypass: allow short requests (<= short_prefill_toks)
+                    // behind an aged non-short whale only while active non-short requests block the whale even if
+                    // all active shorts vanished, capped at DS4_VMM_SHORT_BYPASS_MAX with >= 4 extra slabs margin.
+                    if (vmm_short_bypass_max > 0 && w_total_toks > short_prefill_toks &&
+                        vmm_info.whale_blocked_by_nonshort && waiting.size() > 1) {
+                        int active_short_count = 0;
+                        for (const auto& ap : acts)
+                            if (!ap->done && is_active_short(ap.get())) ++active_short_count;
+                        const size_t whale_demand_slabs = vmm_info.need_slabs > 8 ? (vmm_info.need_slabs - 8) : 1;
+                        const int64_t whale_demand_toks =
+                            std::max<int64_t>(1, vmm_info.need_toks + vmm_info.pending_toks);
+                        const int64_t toks_per_slab =
+                            std::clamp<int64_t>(whale_demand_toks / (int64_t) whale_demand_slabs, 4096, 32768);
+                        const int64_t bypass_margin_toks = 4 * toks_per_slab;
+                        size_t idx = 1;
+                        size_t scan = waiting.size() - 1;
+                        while (scan-- > 0 && idx < waiting.size() && !quit &&
+                               active_short_count < vmm_short_bypass_max &&
+                               std::find(seq_rid.begin(), seq_rid.end(), -1LL) != seq_rid.end()) {
+                            if (in.stopped(waiting[idx].rid, waiting[idx].req_seq)) {
+                                const double ms = now_ms() - waiting[idx].enqueue_ms;
+                                std::printf("DONE %lld 0 %zu %.1f 0.0 cancel 0 0 0 0 0\n",
+                                            waiting[idx].rid, waiting[idx].total_toks, ms);
+                                std::fflush(stdout);
+                                in.forget(waiting[idx].rid);
+                                waiting.erase(waiting.begin() + (long) idx);
+                                continue;
+                            }
+                            if (waiting[idx].total_toks > short_prefill_toks) {
+                                ++idx;
+                                continue;
+                            }
+                            WaitingReq sw = std::move(waiting[idx]);
+                            waiting.erase(waiting.begin() + (long) idx);
+                            const long long sw_rid = sw.rid;
+                            const size_t sw_toks = sw.total_toks;
+                            const int rc_s = admit(std::move(sw), /*short_bypass_mode=*/true, bypass_margin_toks, nullptr);
+                            if (rc_s == 1) {
+                                ++active_short_count;
+                                std::fprintf(stderr,
+                                             "ds4: DS4_VMM_KV short-bypass admitted rid=%lld (prompt=%zu) past HoL rid=%lld "
+                                             "(active_short=%d/%d, whale_need=%zu, whale_avail=%zu)\n",
+                                             sw_rid, sw_toks, w_rid, active_short_count, vmm_short_bypass_max,
+                                             vmm_info.need_slabs, vmm_info.avail_slabs);
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         };
         // the next prompt in line reads a piece (its first token picked once it is all read), then goes to the back.
         // Alone - no other prompt read, no answer running - the rest of it in one run, the pipeline full throughout,
         // until a line comes (a request: the run ends at the next chunk all stages reach, and pieces again)
         const auto read_turn_next = [&](bool answering) {
+            if (preempt_sched) {
+            Act* a = read_line.front();
+            read_line.pop_front();
+            const bool alone = read_line.empty() && !answering && waiting.empty();
+            const bool fast_short = preempt_sched && one_piece(a);
+            const size_t base_piece = (preempt_sched && is_big_prefill(a)) ? big_piece_toks : read_piece;
+            const size_t piece_n = (alone || fast_short) ? a->r.ids.size() : base_piece;
+            if (!a->done) read_turn(*a, piece_n, alone || (preempt_sched && !fast_short));
+            if (a->reading && !a->done) {
+                if (preempt_sched) join_read(a);
+                else read_line.push_back(a);
+            }
+            if (!waiting.empty()) {
+                admit_dirty = true;
+                admit_waiting(false);
+            }
+            } else {
             Act* a = nullptr;
             int short_pick = -1;
             if (interleave.cfg.enabled() && read_line.size() > 1) {
@@ -2210,6 +3309,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const bool alone = read_line.empty() && !answering;
             if (!a->done) read_turn(*a, alone ? a->r.ids.size() : read_piece, alone);
             if (a->reading && !a->done) read_line.push_back(a);
+            }
         };
         std::function<void()> settle;
         // the next turn: a piece once the rounds since the last one are due while a prompt is being read, else a round
@@ -2219,8 +3319,30 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             turn_queued = true;
             eng.add([&] {
                 turn_queued = false;
+                if (preempt_sched && !read_line.empty()) sort_read_line(now_ms());
                 const bool answering = std::any_of(acts.begin(), acts.end(),
                                                    [](const std::unique_ptr<Act>& a) { return !a->reading; });
+                if (preempt_sched) {
+                if (read_line.empty() && !answering && !acts.empty()) {
+                    for (auto& ap : acts) {
+                        if (ap->reading && !ap->done) join_read(ap.get());
+                    }
+                }
+                const bool short_front_raw = preempt_sched && !read_line.empty() && one_piece(read_line.front());
+                const bool short_front = short_front_raw && (!answering || short_burst < max_short_burst);
+                if (!read_line.empty() && (!answering || short_front || rounds >= read_rounds)) {
+                    read_turn_next(answering);
+                    if (answering && short_front) ++short_burst;
+                    if (!short_front) {
+                        rounds = 0;
+                        short_burst = 0;
+                    }
+                } else if (answering) {
+                    round_turn();
+                    ++rounds;
+                    short_burst = 0;
+                }
+                } else {
                 bool has_long_r = false, has_short_r = false;
                 if (interleave.cfg.enabled()) {
                     for (const Act* cand : read_line) {
@@ -2237,6 +3359,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 } else if (turn_choice == strata::ds4::sched::TurnChoice::kDecode) {
                     round_turn();
                     ++rounds;
+                    short_burst = 0;
+                }
                 }
                 settle();
             }, kTurn);
@@ -2244,8 +3368,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // after every event: a STOP of a prompt waiting for its turn (ended now, the conversation before it kept), the
         // requests ended (their conversations to the requests waiting), then the next turn - or, none running, idle
         settle = [&] {
+            prune_stopped_waiting();
             for (auto& ap : acts)
-                if (ap->reading && !ap->done && in.stopped(ap->r.rid)) read_turn(*ap, 0, false);
+                if (ap->reading && !ap->done && in.stopped(ap->r.rid, ap->req_seq)) read_turn(*ap, 0, false);
             bool freed = false;
             for (size_t i = 0; i < acts.size();) {
                 if (!acts[i]->done) {
@@ -2282,17 +3407,31 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         }
                     } else {
                         for (auto it = vbatch.rbegin(); it != vbatch.rend(); ++it) {
-                            waiting.push_front(std::move(*it));
+                            WaitingReq w;
+                            w.geni = true;
+                            if (!parse_gen(*it, w.r, true)) {
+                                std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
+                                std::fflush(stdout);
+                            } else {
+                                w.rid = w.r.rid;
+                                w.total_toks = w.r.ids.size();
+                                w.enqueue_ms = now_ms();
+                                w.last_beat_ms = w.enqueue_ms;
+                                waiting.push_front(std::move(w));
+                            }
                         }
                         woke_deferred = true;
                     }
                 }
             }
-            if (freed || woke_deferred) admit_waiting();
+            if (freed) admit_dirty = true;
+            if (freed || woke_deferred || !waiting.empty()) admit_waiting(freed);
+            emit_waiting_heartbeats();
             if (!acts.empty()) {
                 queue_turn();
                 return;
             }
+            if (!quit && !in.is_eof()) in.clear_stop_all();
             if (quit) {
                 eng.stop();
                 return;
@@ -2304,23 +3443,41 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         };
         // a line: a request (admitted when a conversation is free), QUIT (every request stopped, the engine's end once
         // they are), anything else answered at once (STOP <rid> is the reader's)
-        const auto on_line = [&](const std::string& ln) {
+        const auto on_line = [&](const std::string& ln, uint64_t lseq) {
             ++lines_taken;
             if (ln == "QUIT") {
-                in.stop_all.store(true);
                 if (interleave.should_defer_quit(has_yielded_prefill())) {
                     interleave.quit_deferred = true;
                 } else {
                     quit = true;
                 }
+                in.stop_all.store(true, std::memory_order_release);
+                in.stop_all_seq.store(UINT64_MAX, std::memory_order_release);
             } else if (ln.rfind("GEN ", 0) == 0 || ln.rfind("GENI ", 0) == 0) {
                 settle_stop();   // (a request: the idle ends)
                 const bool is_vision = ln.rfind("GENI ", 0) == 0;
                 if (is_vision && interleave.should_defer_vision(has_yielded_prefill())) {
                     deferred_vision.push_back(ln);
                 } else {
-                    waiting.push_back(ln);
-                    admit_waiting();
+                    WaitingReq w;
+                    w.req_seq = lseq;
+                    w.geni = is_vision;
+                    if (!parse_gen(ln, w.r, w.geni)) {
+                        std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
+                        std::fflush(stdout);
+                    } else if (w.r.rid < 0) {
+                        std::printf("ERR this engine runs several conversations: GEN needs rid=<id>\n");
+                        std::fflush(stdout);
+                    } else {
+                        const double now = now_ms();
+                        w.rid = w.r.rid;
+                        w.total_toks = w.r.ids.size();
+                        w.enqueue_ms = now;
+                        w.last_beat_ms = now;
+                        waiting.push_back(std::move(w));
+                        admit_dirty = true;
+                        admit_waiting(true);
+                    }
                 }
             } else {
                 std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n",
@@ -2329,28 +3486,59 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             settle();
         };
+        in.set_on_stop([&](const std::string&) {
+            eng.add([&] {
+                admit_dirty = true;
+                settle();
+            }, kLine);
+        });
         settle_start();   // (nothing in flight: this is the idle)
         std::thread reader([&] {   // (the reader's lines into the loop; the input's end is a QUIT)
             std::string l;
+            uint64_t lseq = 0;
             bool quit_seen = false;
-            while (!quit_seen && in.next(l)) {
+            while (!quit_seen && in.next(l, &lseq)) {
                 quit_seen = l == "QUIT";
+                eng.add([&, l, lseq] { on_line(l, lseq); }, kLine);
                 lines_posted.fetch_add(1, std::memory_order_release);
-                eng.add([&, l] { on_line(l); }, kLine);
             }
             if (!quit_seen) {
+                eng.add([&] { on_line("QUIT", UINT64_MAX); }, kLine);
                 lines_posted.fetch_add(1, std::memory_order_release);
-                eng.add([&] { on_line("QUIT"); }, kLine);
             }
         });
         eng.run();
+        in.set_on_stop(nullptr);
         reader.join();
         settle_stop();
+        m.set_vmm_evict_cb(nullptr);
     }
     // the engine ends (QUIT or the end of its input): the conversation in the model is set aside, and every one in
     // RAM is written to the folder, so the next run reads on from them
     if (slot_max > 0) {
-        slot_put(" as the engine ended");
+        if (m.seq_count() > 1) {
+            const int orig_bound = m.seq_bound();
+            const auto bind_end = [&](int s) {
+                const int b = m.seq_bound();
+                if (s == b) return;
+                if ((size_t) b < held_of.size()) held_of[(size_t) b] = std::move(held);
+                m.seq_bind(s);
+                if ((size_t) s < held_of.size()) {
+                    held = std::move(held_of[(size_t) s]);
+                    held_of[(size_t) s].clear();
+                } else {
+                    held.clear();
+                }
+            };
+            for (int s = 0; s < m.seq_count(); ++s) {
+                if (m.seq_pos(s) <= 0) continue;
+                bind_end(s);
+                slot_put(" as the engine ended");
+            }
+            bind_end(orig_bound);
+        } else {
+            slot_put(" as the engine ended");
+        }
         size_t written = 0;
         while (true) {   // (a write can take the folder's least recently used conversation away: the list is asked again)
             size_t i = SIZE_MAX;
@@ -2974,8 +4162,8 @@ int main(int argc, char** argv) {
         else if (a == "--serve") serve_mode = true;
         else if (a == "--parallel") {   // (--serve: conversations at once)
             o.seqs = std::atoi(val("--parallel").c_str());
-            if (o.seqs < 1 || o.seqs > 8) {
-                std::fprintf(stderr, "--parallel takes 1 to 8\n");
+            if (o.seqs < 1 || o.seqs > 32) {
+                std::fprintf(stderr, "--parallel takes 1 to 32\n");
                 return 2;
             }
         }
@@ -3003,7 +4191,7 @@ int main(int argc, char** argv) {
         return strata::ds4::pack_info(o.pack, stdout);
     }
     if (multi_check && (o.seqs < 2 || ids_s.empty())) {
-        std::fprintf(stderr, "--multi-check needs --parallel 2..8 and --ids\n");
+        std::fprintf(stderr, "--multi-check needs --parallel 2..16 and --ids\n");
         return 2;
     }
     if ((o.pack.empty() && o.model.empty()) || (!serve_mode && ids_s.empty() && enc_rgb.empty() && score_ids.empty() && prof_ids.empty() && spec_ids.empty())) {
@@ -3190,6 +4378,10 @@ int main(int argc, char** argv) {
     const double t2 = now_ms();
     const auto& s = m.stats();
     const double nt = std::max<double>(1.0, (double) (s.tokens - s0.tokens));
+    if (g_sam_spec.override_rounds + g_sam_spec.fallback_rounds > 0)
+        std::fprintf(stderr, "sam+specmem (0-VRAM): %lld override + %lld fallback rounds, %lld/%lld accepted (%.1f%%)\n",
+                     g_sam_spec.override_rounds, g_sam_spec.fallback_rounds, g_sam_spec.accepted, g_sam_spec.offered,
+                     g_sam_spec.offered > 0 ? 100.0 * (double) g_sam_spec.accepted / (double) g_sam_spec.offered : 0.0);
     if (g_suffix.rounds > 0)
         std::fprintf(stderr, "suffix lookahead (0-VRAM): %lld rounds, %lld drafts offered, %lld accepted (%.1f%%)\n",
                      g_suffix.rounds, g_suffix.offered, g_suffix.accepted,

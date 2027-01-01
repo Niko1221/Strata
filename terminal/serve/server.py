@@ -1127,6 +1127,16 @@ class ConvCacheLog:
     NCX_ON = re.compile(r"\[(?:ncx|metal)\] serve: host-RAM conversation cache ON \((\d+) MiB, (\d+) slots")
     NCX_PARK = re.compile(r"\[(?:ncx|metal)\] conv-cache: parked (\d+) tokens .*?slots=(\d+)/(\d+)\s+used=([\d.]+)/(\d+)\s+MiB(?:\s+evictions=(\d+))?")
     NCX_RESTORE = re.compile(r"\[(?:ncx|metal)\] conv-cache: restored (\d+) tokens")
+    # strata-dsv41 conversation slot cache log lines (ds4_main.cpp: "ds4 slots: ...")
+    DS4_SAVED = re.compile(
+        r"ds4 slots: saved a (\d+)-token conversation.*?\(([\d.]+) GB in RAM in [\d.]+ s\);\s*(\d+) in RAM,\s*(\d+) in ")
+    DS4_TOOK = re.compile(
+        r"ds4 slots: took back a (\d+)-token conversation(?: at token \d+ of \d+)? from (RAM|the folder)")
+    DS4_FOLDER = re.compile(
+        r"ds4 slots: folder .+?: (\d+) conversation\(s\) kept from earlier runs \(([\d.]+) GB\)")
+    DS4_TRIM = re.compile(
+        r"ds4 slots: the folder held [\d.]+ GB \(over STRATA_DS4_SLOT_GB, ([\d.]+) GB\): (\d+) least recently used "
+        r"conversation\(s\) removed, ([\d.]+) GB left")
 
     def __init__(self):
         self.key, self.pos = None, 0
@@ -1225,6 +1235,54 @@ class ConvCacheLog:
             st["restores"] += 1
             st["last_event"], st["last_tokens"], st["last_at"] = "restored", int(m.group(1)), now
 
+    def _ds4_line(self, line: str, now: float) -> None:
+        """One `ds4 slots:` line from strata-dsv41's serve loop (ds4_main.cpp)."""
+        st = self.state
+        m = self.DS4_SAVED.search(line)
+        if m:
+            toks, gb, ram, disk = int(m.group(1)), float(m.group(2)), int(m.group(3)), int(m.group(4))
+            b = int(round(gb * 1e9))
+            st["parked"] = ram
+            st["bytes"] = b if ram <= 1 else (st["bytes"] + b)
+            st["parks"] += 1
+            st["last_event"], st["last_tokens"], st["last_at"] = "parked", toks, now
+            if disk > 0:
+                st["disk_on"], st["disk_files"] = True, disk
+            mib = max(1, int(round(st["bytes"] / 1048576))) if st["bytes"] > 0 else 0
+            if mib > 0:
+                self._log_budget_mib = max(self._log_budget_mib or 0, mib)
+            if ram + disk > 0:
+                self._log_slots = max(self._log_slots or 0, ram + disk)
+            return
+        m = self.DS4_TOOK.search(line)
+        if m:
+            toks, src = int(m.group(1)), m.group(2)
+            st["restores"] += 1
+            if src == "the folder":
+                st["disk_on"] = True
+                st["disk_reads"] += 1
+            st["last_event"], st["last_tokens"], st["last_at"] = "restored", toks, now
+            return
+        m = self.DS4_FOLDER.search(line)
+        if m:
+            cnt, gb = int(m.group(1)), float(m.group(2))
+            mib = round(gb * 1e9 / 1048576, 1)
+            st["disk_on"], st["disk_files"], st["disk_mib"] = True, cnt, mib
+            if mib > 0 and self._log_budget_mib is None:
+                self._log_budget_mib = max(1, int(round(mib)))
+            if cnt > 0 and self._log_slots is None:
+                self._log_slots = cnt
+            return
+        m = self.DS4_TRIM.search(line)
+        if m:
+            cap_gb, ev, left_gb = float(m.group(1)), int(m.group(2)), float(m.group(3))
+            st["disk_on"] = True
+            st["evictions"] += ev
+            st["disk_cap_mib"] = round(cap_gb * 1e9 / 1048576, 1)
+            st["disk_mib"] = round(left_gb * 1e9 / 1048576, 1)
+            if st["disk_cap_mib"] > 0:
+                self._log_budget_mib = max(1, int(round(st["disk_cap_mib"])))
+
     def _poll(self, path, start) -> dict:
         if not path or start is None:
             return dict(self.state)
@@ -1251,6 +1309,9 @@ class ConvCacheLog:
                 continue
             if "[ncx] " in line or "[metal] conv-cache:" in line or "[metal] serve: host-RAM conversation cache" in line:
                 self._ncx_line(line, now)
+                continue
+            if "ds4 slots:" in line:
+                self._ds4_line(line, now)
                 continue
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
@@ -1692,6 +1753,7 @@ class StrataEngine:
         self.slot_prompt: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
+        self.slot_progress: list[dict | None] = [None] * self.batch   # per-slot prompt progress (avoids cross-request race)
         self._dsv41_rids: dict[int, int] = {}            # --parallel: request id (rid) -> server slot, for _pump's routing
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
@@ -1725,7 +1787,15 @@ class StrataEngine:
         fields = {}
         for kv in line.split()[1:]:
             k, _, v = kv.partition("=")
-            fields[k] = int(v) if v.lstrip("-").isdigit() else v
+            if v.lstrip("-").isdigit():
+                fields[k] = int(v)
+            elif k == "conversation_cache_mib":
+                try:
+                    fields[k] = int(round(float(v)))
+                except ValueError:
+                    fields[k] = v
+            else:
+                fields[k] = v
         self.info.update(fields)
 
     def _route_dsv41_multi(self, line, slot_q, slot_busy, rids) -> bool:
@@ -4152,10 +4222,9 @@ class StrataEngine:
         refuse_for_split(self, sampling or {})
         born = self.gen
         slot = rid = q = rid_map = None
-        busy = claims = live_slots = used = held_slots = None
+        busy = claims = live_slots = used = held_slots = slot_prog = None
         done = sent = False
         self.last = {}
-        self.progress, self.progress_ms, self.reused, self.prefill_tok_s_mean = None, 0, 0, None
         self.stat = {}
         deadline = getattr(cancel, "_strata_queue_deadline", None)
         beat = time.monotonic()
@@ -4175,6 +4244,7 @@ class StrataEngine:
                         busy, claims, live_slots, used, held_slots = (self.slot_busy, self.slot_claims,
                                                                       self.slot_live, self.slot_used,
                                                                       self.slot_held)
+                        slot_prog = self.slot_progress
                         break
                 if slot is None:
                     left = deadline - time.monotonic() if deadline is not None else 0.5
@@ -4204,9 +4274,12 @@ class StrataEngine:
             live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                     "state": "reading", "prompt_tokens": len(ids), "prompt_read": 0, "generated": 0,
                     "started": now, "first_token": None}
+            prog = {"prompt_read": 0, "prompt_total": len(ids), "prefill_rate": None, "reused": 0}
             with self.slot_cv:
                 if slot < len(live_slots):
                     live_slots[slot] = live
+                if slot_prog is not None and slot < len(slot_prog):
+                    slot_prog[slot] = prog
                 if slot < len(held_slots):
                     held_slots[slot] = []
                 used[slot] = now
@@ -4215,6 +4288,9 @@ class StrataEngine:
             started = getattr(cancel, "_strata_queue_started", None)
             if started is not None:
                 started()
+            progress_cb = getattr(cancel, "_strata_progress_cb", None)
+            if progress_cb is not None:
+                progress_cb(0, len(ids), 0.0, 0)
             silence = float(self.silence_s or 0)
             pp_floor = float(getattr(self, "pp_floor_tok_s", PP_FLOOR_TOK_S) or PP_FLOOR_TOK_S)
             allow = silence + min(len(ids), PP_CHUNK_MAX) / pp_floor if silence > 0 else 0.0
@@ -4275,13 +4351,20 @@ class StrataEngine:
                     if len(f) >= 5 and f[1] == str(rid):
                         try:
                             done_i, total = int(f[2]), int(f[3])
-                            self.progress, self.progress_ms = (done_i, total), float(f[4])
-                            if len(f) >= 6:
-                                self.prefill_tok_s_mean = float(f[5])
-                            if len(f) >= 7 and f[6].lstrip("-").isdigit():
-                                self.reused = int(f[6])
-                            live["prompt_read"] = max(live.get("prompt_read") or 0, done_i)
-                            rate = self.prefill_tok_s_mean or 0.0
+                            rate_val = float(f[5]) if len(f) >= 6 else None
+                            reused_val = int(f[6]) if len(f) >= 7 and f[6].lstrip("-").isdigit() else 0
+                            is_wait_hb = (done_i == 0 and (rate_val is None or rate_val == 0.0))
+                            prog["prompt_total"] = total
+                            if not is_wait_hb:
+                                prog["prompt_read"] = max(prog["prompt_read"], done_i)
+                                if rate_val is not None and rate_val > 0.0:
+                                    prog["prefill_rate"] = rate_val
+                                if reused_val > 0:
+                                    prog["reused"] = reused_val
+                                live["prompt_read"] = max(live.get("prompt_read") or 0, done_i)
+                            if progress_cb is not None:
+                                progress_cb(done_i, total, rate_val, reused_val)
+                            rate = rate_val or 0.0
                             chunk = done_i - read_to
                             read_to = done_i
                             if silence > 0 and rate > 0 and chunk > 0:
@@ -4335,7 +4418,6 @@ class StrataEngine:
                                 continue
                             if line is None:
                                 break
-                            end = time.monotonic() + wait_s
                             if line.startswith("DONE "):
                                 f = line.split()
                                 if len(f) >= 8 and f[1] == str(rid):
@@ -4354,6 +4436,8 @@ class StrataEngine:
                 with self.slot_cv:
                     if slot < len(live_slots):
                         live_slots[slot] = None
+                    if slot_prog is not None and slot < len(slot_prog):
+                        slot_prog[slot] = None
                     if slot < len(busy):
                         busy[slot] = False
                     claims.discard(slot)
@@ -8612,6 +8696,9 @@ class Service:
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
         with self.status_lock:
             reading = self.status.get("busy") and self.status.get("first_token") is None
+            for st_r, _ in reversed(list(self.live_reqs.values())):
+                if st_r.get("busy") and st_r.get("first_token") is None and st_r.get("prefill_rate") is not None:
+                    return st_r["prefill_rate"]
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
     @staticmethod
@@ -8709,9 +8796,11 @@ class Service:
                 "elapsed_s": round(now - s["started"], 1) if s.get("busy") and s.get("started") else None,
                 "tok_s": round(self._tok_s(), 1) if state == "generating" or writing else None,
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
-                "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
+                "prefill_tok_s_mean": (s.get("prefill_rate") if s.get("prefill_rate") is not None
+                                       else getattr(self.engine, "prefill_tok_s_mean", None)) if s.get("busy") else None,
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
-                "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
+                "reused": (int(s.get("reused") or 0) if "reused" in s
+                           else int(getattr(self.engine, "reused", 0) or 0)) if s.get("busy") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" or writing else None,
                 "caller": s.get("caller") if s.get("busy") else None,
                 "queue": [{"id": q["id"], "wait_s": round(max(0.0, now - q["queued_at"]), 1),
@@ -8719,8 +8808,11 @@ class Service:
                           for q in q_reqs[:50]]}
         if len(q_reqs) > 50:
             live["queue_omitted"] = len(q_reqs) - 50
-        if state == "reading" and progress:
-            live["prompt_read"], live["prompt_total"] = progress
+        if state == "reading":
+            if s.get("prompt_total") and (s.get("prompt_read") or 0) > 0:
+                live["prompt_read"], live["prompt_total"] = int(s["prompt_read"]), int(s["prompt_total"])
+            elif s.get("prompt_total") is None and progress:
+                live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:
@@ -8760,6 +8852,10 @@ class Service:
             engine["reasoning_efforts"] = list(self.template.hy4_efforts)
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        if not engine.get("conversation_cache_mib") and isinstance(parked.get("_log_budget_mib"), int) and parked["_log_budget_mib"] > 0:
+            engine["conversation_cache_mib"] = parked["_log_budget_mib"]
+        if engine.get("conversation_cache_slots") is None and isinstance(parked.get("_log_slots"), int):
+            engine["conversation_cache_slots"] = parked["_log_slots"]
         return {"instance_id": getattr(self, "instance_id", None),
                 "engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
@@ -9579,8 +9675,11 @@ class Service:
             s = dict(self.status if st is None else st)
         el = now - s.get("started", now)
         if s.get("first_token") is None:
-            pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
-            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
+            if s.get("prompt_total"):
+                done = f"{int(s.get('prompt_read') or 0):,} of {int(s['prompt_total']):,}"
+            else:
+                pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
+                done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
             print(f"[strata] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
             rate = s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
@@ -10007,13 +10106,33 @@ class Service:
         deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
         if deadline is not None:
             setattr(cancel, "_strata_queue_deadline", deadline)
+        queued_counted = False
+        dsv41_multi_mode = getattr(self.engine, "dsv41_multi", 0) > 1
         def queue_started():
+            nonlocal queued_counted
             with self.status_lock:
+                if queued_counted:
+                    self.status["queued"] = max(0, self.status["queued"] - 1)
+                    queued_counted = False
+                    self.queued_reqs.pop(request_id, None)
                 row = self.terminal_requests.get(request_id)
                 if row is not None and row["state"] != "reading":
                     row["state"] = "reading"
                     self._terminal_event_locked(request_id, "reading")
         setattr(cancel, "_strata_queue_started", queue_started)
+        def progress_cb(done_i: int, total_i: int, rate_f: float | None, reused_i: int) -> None:
+            with self.status_lock:
+                is_wait_hb = (done_i == 0 and (rate_f is None or rate_f == 0.0))
+                st["prompt_total"] = total_i
+                if not is_wait_hb:
+                    st["prompt_read"] = max(int(st.get("prompt_read") or 0), done_i)
+                    if rate_f is not None and rate_f > 0.0:
+                        st["prefill_rate"] = rate_f
+                    if reused_i > 0:
+                        st["reused"] = reused_i
+                elif "prompt_read" not in st:
+                    st["prompt_read"] = 0
+        setattr(cancel, "_strata_progress_cb", progress_cb)
         def replica_selected(index: int) -> None:
             with self.status_lock:
                 row = self.terminal_requests.get(request_id)
@@ -10084,9 +10203,10 @@ class Service:
                             self.ensure_loaded()
                     with self.status_lock:
                         if par:
-                            self.status["queued"] -= 1
-                            queued_counted = False
-                            self.queued_reqs.pop(request_id, None)
+                            if not dsv41_multi_mode and queued_counted:   # (multi: queue_started does it)
+                                self.status["queued"] = max(0, self.status["queued"] - 1)
+                                queued_counted = False
+                                self.queued_reqs.pop(request_id, None)
                             self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
                             self._terminal_event_locked(request_id, "admitted")
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),

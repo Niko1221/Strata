@@ -81,7 +81,7 @@ struct Options {
     // for a picture turn only, out of what --reserve-mib keeps free (it stays on the card when the reserve is too small for it)
     bool vision_lazy = false;
     bool verbose = false;
-    // --parallel: conversations held at once (1-8), each its own state - its position, tokens, checkpoints, window rings,
+    // --parallel: conversations held at once (1-32), each its own state - its position, tokens, checkpoints, window rings,
     // the compressors' partial groups, the compressed KV and the index keys (a full context's each); 1: as before
     int seqs = 1;
 };
@@ -174,6 +174,9 @@ public:
     bool gpus_are_gfx12() const;
     bool draft(int y, std::vector<int>& drafts, std::vector<float>& conf, std::string& err, float temperature = 0.0f,
                float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0);
+    bool draft_chain2(int last_draft, int pos_off, std::vector<int>& out, std::vector<float>& conf, std::string& err,
+                      float temperature = 0.0f, float top_p = 1.0f, int top_k = 0, float min_p = 0.0f,
+                      uint64_t seed = 0, uint64_t counter = 0);
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                 uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
 
@@ -238,6 +241,18 @@ public:
     int verify_max() const;   // the rows a window or a multi step takes at most
 
     void reset();
+    void reset_idle_seq(int seq, bool keep_vmm_slabs = false);
+    size_t vmm_seq_slabs(int seq, int dev_id = -1) const;
+    bool vmm_seq_has_reclaimable_shared(int seq, int dev_id, const std::vector<int>& idle_seqs) const;
+    int vmm_pinned_seq() const;
+    int yoco_keep_tokens() const;
+    void set_vmm_evict_cb(std::function<bool(int, int)> cb);
+    int64_t seq_restorable(int seq, int64_t limit) const;
+    bool vmm_fork_prefix(int dst_seq, int src_seq, int64_t prefix_pos, std::string& err);
+    bool vmm_kv_enabled() const;
+    bool vmm_can_admit(int64_t prompt_toks, const std::vector<int>& idle_seqs, int active_count,
+                       int64_t pending_toks = 0, size_t* out_need = nullptr, size_t* out_avail = nullptr,
+                       int* out_dev = nullptr) const;
     /// The post-prompt cache settle run on a thread of its own while the server waits for its next request (WP-8's option 1):
     /// the swap rounds of cache_settle without the store preload, stopped early when `cancel` goes true.  `done` is set when
     /// the thread has nothing left to do.  Only one such run at a time; the caller joins the thread after setting cancel.

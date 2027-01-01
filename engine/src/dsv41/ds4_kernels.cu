@@ -902,14 +902,379 @@ __global__ void block_max_kernel(const float* __restrict__ score, long long stri
     rows_at(r, t, n, k_);
     const int nb = (n + blk - 1) / blk;
     if (b >= nb) return;
-    float m = -INFINITY;
-    for (int j = 0; j < blk; ++j) {
-        const int p = b * blk + j;
-        if (p < n) m = fmaxf(m, score[(long long) t * stride + p]);
+    if (b == (n - 1) / blk) {
+        bm[(long long) t * bm_stride + b] = INFINITY;
+        return;
     }
-    if (b == (n - 1) / blk) m = INFINITY;   // the newest position's block is pinned in
+    const float* row = score + (long long) t * stride;
+    const int p0 = b * blk;
+    float m = -INFINITY;
+    if (blk == 8 && p0 + 8 <= n && (((uintptr_t) row & 15u) == 0u)) {
+        const float4 a = *(const float4*) (row + p0);
+        const float4 c = *(const float4*) (row + p0 + 4);
+        m = fmaxf(fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)), fmaxf(fmaxf(c.x, c.y), fmaxf(c.z, c.w)));
+    } else {
+        for (int j = 0; j < blk; ++j) {
+            const int p = p0 + j;
+            if (p < n) m = fmaxf(m, row[p]);
+        }
+    }
     bm[(long long) t * bm_stride + b] = m;
 }
+
+// ---------------------------------------------------------------- 100% bit-exact ORDER-IDENTICAL multi-block parallel TopK (DS4_TOPK_PAR=1)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+constexpr int kTopkParMaxT = 8;
+constexpr int kTopkParP = 64;
+constexpr int kTopkParGtCap = 4096;
+constexpr int kTopkParEqCap = 32768;
+
+struct TopkParWs {
+    uint32_t* hist = nullptr;    // [kTopkParMaxT][4096]
+    int* meta = nullptr;         // [kTopkParMaxT][4] = {b_thr, n_gt_hi, rem, overflow}
+    int* cnt = nullptr;          // [kTopkParMaxT][2] = {gt_cnt, eq_cnt}
+    int* gt_idx = nullptr;       // [kTopkParMaxT][kTopkParGtCap]
+    int* eq_idx = nullptr;       // [kTopkParMaxT][kTopkParEqCap]
+    uint32_t* eq_key = nullptr;  // [kTopkParMaxT][kTopkParEqCap]
+    bool ready = false;
+};
+static TopkParWs g_topk_ws[64];
+
+__device__ __forceinline__ void bitonic_sort_asc_1024(int* arr, int n, int pow2) {
+    for (int i = threadIdx.x; i < pow2; i += blockDim.x) {
+        if (i >= n) arr[i] = 0x7fffffff;
+    }
+    __syncthreads();
+    for (int size = 2; size <= pow2; size <<= 1) {
+        for (int step = size >> 1; step > 0; step >>= 1) {
+            for (int tid = threadIdx.x; tid < (pow2 >> 1); tid += blockDim.x) {
+                const int pos = (tid << 1) - (tid & (step - 1));
+                const int partner = pos ^ step;
+                const bool asc = ((pos & size) == 0);
+                const int a = arr[pos], b = arr[partner];
+                if ((a > b) == asc) {
+                    arr[pos] = b;
+                    arr[partner] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) topk_par_zero_kernel(uint32_t* __restrict__ hist, int* __restrict__ meta,
+                                                            int* __restrict__ cnt) {
+    const int t = blockIdx.x;
+    uint32_t* h = hist + (size_t) t * 4096;
+    for (int i = threadIdx.x; i < 4096; i += 256) h[i] = 0u;
+    if (threadIdx.x < 4) meta[t * 4 + threadIdx.x] = 0;
+    if (threadIdx.x < 2) cnt[t * 2 + threadIdx.x] = 0;
+}
+
+__global__ void __launch_bounds__(256) topk_par_hist12_kernel(const float* __restrict__ vals, long long stride, Rows r,
+                                                              uint32_t* __restrict__ hist) {
+    __shared__ uint32_t sh[4096];
+    const int t = blockIdx.y;
+    int n, k;
+    rows_at(r, t, n, k);
+    if (n <= 0 || k >= n) return;
+    for (int i = threadIdx.x; i < 4096; i += 256) sh[i] = 0u;
+    __syncthreads();
+    const float* v = vals + (long long) t * stride;
+    const int n_pages = (n + 127) >> 7;
+    const int p_chunk = (n_pages + kTopkParP - 1) / kTopkParP;
+    const int i0 = (blockIdx.x * p_chunk) << 7;
+    const int i1 = min(n, min(n_pages, (blockIdx.x + 1) * p_chunk) << 7);
+    for (int i = i0 + threadIdx.x; i < i1; i += 256) {
+        const uint32_t u = ord_key(v[i]);
+        atomicAdd(&sh[u >> 20], 1u);
+    }
+    __syncthreads();
+    uint32_t* gh = hist + (size_t) t * 4096;
+    for (int i = threadIdx.x; i < 4096; i += 256) {
+        const uint32_t c = sh[i];
+        if (c != 0u) atomicAdd(&gh[i], c);
+    }
+}
+
+__global__ void __launch_bounds__(256) topk_par_scan12_kernel(Rows r, const uint32_t* __restrict__ hist,
+                                                              int* __restrict__ meta) {
+    __shared__ uint32_t gsum[256];
+    const int t = blockIdx.x;
+    int n, k;
+    rows_at(r, t, n, k);
+    if (n <= 0 || k >= n) return;
+    const uint32_t* gh = hist + (size_t) t * 4096;
+    const int tid = threadIdx.x;
+    const int b_hi = 4095 - (tid << 4);
+    uint32_t s = 0u;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) s += gh[b_hi - j];
+    gsum[tid] = s;
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t cum = 0u;
+        bool found = false;
+        for (int g = 0; g < 256; ++g) {
+            const uint32_t gs = gsum[g];
+            if (cum + gs >= (uint32_t) k) {
+                const int hi = 4095 - (g << 4);
+                for (int j = 0; j < 16; ++j) {
+                    const int b = hi - j;
+                    const uint32_t c = gh[b];
+                    if (cum + c >= (uint32_t) k) {
+                        meta[t * 4 + 0] = b;
+                        meta[t * 4 + 1] = (int) cum;
+                        meta[t * 4 + 2] = k - (int) cum;
+                        meta[t * 4 + 3] = 0;
+                        found = true;
+                        break;
+                    }
+                    cum += c;
+                }
+                break;
+            }
+            cum += gs;
+        }
+        if (!found) meta[t * 4 + 3] = 1;
+    }
+}
+
+__global__ void __launch_bounds__(256) topk_par_collect_kernel(const float* __restrict__ vals, long long stride, Rows r,
+                                                               const int* __restrict__ meta, int* __restrict__ cnt,
+                                                               int* __restrict__ gt_idx, int* __restrict__ eq_idx,
+                                                               uint32_t* __restrict__ eq_key) {
+    const int t = blockIdx.y;
+    int n, k;
+    rows_at(r, t, n, k);
+    if (n <= 0 || k >= n) return;
+    if (meta[t * 4 + 3] != 0) return;
+    const uint32_t b_thr = (uint32_t) meta[t * 4 + 0];
+    const float* v = vals + (long long) t * stride;
+    int* gt_out = gt_idx + (size_t) t * kTopkParGtCap;
+    int* eq_out = eq_idx + (size_t) t * kTopkParEqCap;
+    uint32_t* ek_out = eq_key + (size_t) t * kTopkParEqCap;
+    int* c_gt = cnt + t * 2;
+    int* c_eq = cnt + t * 2 + 1;
+    const int n_pages = (n + 127) >> 7;
+    const int p_chunk = (n_pages + kTopkParP - 1) / kTopkParP;
+    const int i0 = (blockIdx.x * p_chunk) << 7;
+    const int i1 = min(n, min(n_pages, (blockIdx.x + 1) * p_chunk) << 7);
+    for (int i = i0 + threadIdx.x; i < i1; i += 256) {
+        const uint32_t u = ord_key(v[i]);
+        const uint32_t hi = u >> 20;
+        if (hi > b_thr) {
+            const int pos = atomicAdd(c_gt, 1);
+            if (pos < kTopkParGtCap) gt_out[pos] = i;
+        } else if (hi == b_thr) {
+            const int pos = atomicAdd(c_eq, 1);
+            if (pos < kTopkParEqCap) {
+                eq_out[pos] = i;
+                ek_out[pos] = u;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(1024) topk_par_finalize_kernel(const float* __restrict__ vals, long long stride, Rows r,
+                                                                 const int* __restrict__ cand, int cand_stride, int blk,
+                                                                 const int* __restrict__ meta, const int* __restrict__ cnt,
+                                                                 const int* __restrict__ gt_idx, const int* __restrict__ eq_idx,
+                                                                 const uint32_t* __restrict__ eq_key,
+                                                                 int* __restrict__ out, int out_stride) {
+    __shared__ unsigned hist[256];
+    __shared__ int s_out[2048];
+    __shared__ int s_ties[2048];
+    __shared__ uint32_t prefix_s, mask_s;
+    __shared__ int remaining_s, s_gt_cnt, s_tie_cnt, cnt_gt, cnt_eq;
+    __shared__ int wgt[32], weq[32];
+
+    const int t = blockIdx.x;
+    int n, k;
+    rows_at(r, t, n, k);
+    vals += (long long) t * stride;
+    out += (size_t) t * out_stride;
+    const int* cd = cand != nullptr ? cand + (size_t) t * cand_stride : nullptr;
+    if (n <= 0) return;
+    if (k >= n) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = cd != nullptr ? cd[i / blk] * blk + i % blk : i;
+        return;
+    }
+
+    const int overflow_m = meta[t * 4 + 3];
+    const int b_thr = meta[t * 4 + 0];
+    const int rem0 = meta[t * 4 + 2];
+    const int n_gt_hi = cnt[t * 2 + 0];
+    const int m_eq = cnt[t * 2 + 1];
+
+    bool fast_ok = (overflow_m == 0 && k <= 2048 && n_gt_hi < k && m_eq <= kTopkParEqCap && m_eq >= rem0);
+    if (fast_ok) {
+        const int* gti = gt_idx + (size_t) t * kTopkParGtCap;
+        const int* eqi = eq_idx + (size_t) t * kTopkParEqCap;
+        const uint32_t* eqk = eq_key + (size_t) t * kTopkParEqCap;
+
+        if (threadIdx.x == 0) {
+            prefix_s = ((uint32_t) b_thr) << 20;
+            mask_s = 0xfff00000u;
+            remaining_s = rem0;
+        }
+        __syncthreads();
+        const int shifts[3] = {12, 4, 0};
+        const uint32_t bmasks[3] = {0xffu, 0xffu, 0x0fu};
+        const int nbins[3] = {256, 256, 16};
+        for (int p = 0; p < 3; ++p) {
+            const int nb = nbins[p];
+            const int sh = shifts[p];
+            const uint32_t bm = bmasks[p];
+            for (int i = threadIdx.x; i < nb; i += blockDim.x) hist[i] = 0u;
+            __syncthreads();
+            const uint32_t prefix = prefix_s, mask = mask_s;
+            for (int j = threadIdx.x; j < m_eq; j += blockDim.x) {
+                const uint32_t u = eqk[j];
+                if ((u & mask) == prefix) atomicAdd(&hist[(u >> sh) & bm], 1u);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                const int rem = remaining_s;
+                int cum = 0;
+                for (int d = nb - 1; d >= 0; --d) {
+                    const int h = (int) hist[d];
+                    if (cum + h >= rem) {
+                        prefix_s = prefix | ((uint32_t) d << sh);
+                        mask_s = mask | (bm << sh);
+                        remaining_s = rem - cum;
+                        break;
+                    }
+                    cum += h;
+                }
+            }
+            __syncthreads();
+        }
+        const uint32_t thr = prefix_s;
+        for (int i = threadIdx.x; i < n_gt_hi; i += blockDim.x) s_out[i] = gti[i];
+        if (threadIdx.x == 0) {
+            s_gt_cnt = n_gt_hi;
+            s_tie_cnt = 0;
+        }
+        __syncthreads();
+        for (int j = threadIdx.x; j < m_eq; j += blockDim.x) {
+            const uint32_t u = eqk[j];
+            if (u > thr) {
+                const int pos = atomicAdd(&s_gt_cnt, 1);
+                if (pos < 2048) s_out[pos] = eqi[j];
+            } else if (u == thr) {
+                const int pos = atomicAdd(&s_tie_cnt, 1);
+                if (pos < 2048) s_ties[pos] = eqi[j];
+            }
+        }
+        __syncthreads();
+        const int ng = s_gt_cnt;
+        const int nt = s_tie_cnt;
+        const int need_ties = k - ng;
+        if (ng <= k && need_ties >= 0 && nt >= need_ties && (need_ties == 0 || nt <= 2048)) {
+            // Match topk_kernel element-for-element order:
+            // out[0..ng-1] = strict u > thr sorted ascending; out[ng..k-1] = lowest-index u == thr ties sorted ascending.
+            if (ng > 1) {
+                int p2 = 1;
+                while (p2 < ng) p2 <<= 1;
+                bitonic_sort_asc_1024(s_out, ng, p2);
+            }
+            if (need_ties > 0) {
+                if (nt > 1) {
+                    int p2 = 1;
+                    while (p2 < nt) p2 <<= 1;
+                    bitonic_sort_asc_1024(s_ties, nt, p2);
+                }
+                for (int i = threadIdx.x; i < need_ties; i += blockDim.x) s_out[ng + i] = s_ties[i];
+                __syncthreads();
+            }
+            for (int i = threadIdx.x; i < k; i += blockDim.x) {
+                const int p = s_out[i];
+                out[i] = cd != nullptr ? cd[p / blk] * blk + p % blk : p;
+            }
+            return;
+        }
+    }
+
+    // Exact bit-identical fallback (handles all-equal arrays / k > 2048 / > 2048 ties)
+    if (threadIdx.x == 0) {
+        prefix_s = 0u;
+        mask_s = 0u;
+        remaining_s = k;
+        cnt_gt = 0;
+        cnt_eq = 0;
+    }
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0u;
+        __syncthreads();
+        const uint32_t prefix = prefix_s, mask = mask_s;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const uint32_t u = ord_key(vals[i]);
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 0xffu], 1u);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const int rem = remaining_s;
+            int cum = 0;
+            for (int d = 255; d >= 0; --d) {
+                const int h = (int) hist[d];
+                if (cum + h >= rem) {
+                    prefix_s = prefix | ((uint32_t) d << shift);
+                    mask_s = mask | (0xffu << shift);
+                    remaining_s = rem - cum;
+                    break;
+                }
+                cum += h;
+            }
+        }
+        __syncthreads();
+    }
+    const uint32_t thr = prefix_s;
+    const int remaining = remaining_s;
+    const int n_gt = k - remaining;
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const unsigned below = (1u << lane) - 1u;
+    for (int i0 = 0; i0 < n; i0 += blockDim.x) {
+        const int i = i0 + threadIdx.x;
+        const uint32_t u = i < n ? ord_key(vals[i]) : 0u;
+        const bool gt = i < n && u > thr, eq = i < n && u == thr;
+        const unsigned bg = __ballot_sync(0xffffffffu, gt), be = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) {
+            wgt[wid] = __popc(bg);
+            weq[wid] = __popc(be);
+        }
+        __syncthreads();
+        if (wid == 0) {
+            const int g0 = lane < nw ? wgt[lane] : 0, e0 = lane < nw ? weq[lane] : 0;
+            int gs = g0, es = e0;
+            for (int o = 1; o < 32; o <<= 1) {
+                const int a = __shfl_up_sync(0xffffffffu, gs, o), b = __shfl_up_sync(0xffffffffu, es, o);
+                if (lane >= o) { gs += a; es += b; }
+            }
+            if (lane < nw) {
+                wgt[lane] = cnt_gt + gs - g0;
+                weq[lane] = cnt_eq + es - e0;
+            }
+            __syncwarp();
+            if (lane == 31) {
+                cnt_gt += gs;
+                cnt_eq += es;
+            }
+        }
+        __syncthreads();
+        int slot = -1;
+        if (gt) slot = wgt[wid] + __popc(bg & below);
+        else if (eq) {
+            const int e = weq[wid] + __popc(be & below);
+            if (e < remaining) slot = n_gt + e;
+        }
+        if (slot >= 0) out[slot] = cd != nullptr ? cd[i / blk] * blk + i % blk : i;
+        __syncthreads();
+    }
+}
+#endif
+
 
 // ---------------------------------------------------------------- sparse attention, a block a (head, query)
 constexpr int kAttTile = 64;
@@ -2186,23 +2551,29 @@ __global__ void __launch_bounds__(kThreads) xfer_put_kernel(const Xfer x, unsign
     }
 }
 
-__device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq) {
+__device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq, const unsigned* abort_flag = nullptr) {
     while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
+        if (abort_flag != nullptr && *(volatile const unsigned*) abort_flag != 0u) break;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(100);
 #endif
     }
 }
 
-__global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const unsigned* flag, unsigned seq) {
-    if (threadIdx.x == 0) wait_at_least(flag, seq);
+__global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const unsigned* flag, unsigned seq,
+                                                            const unsigned* abort_flag) {
+    if (threadIdx.x == 0) wait_at_least(flag, seq, abort_flag);
     __syncthreads();
+    if (abort_flag != nullptr && *(volatile const unsigned*) abort_flag != 0u) return;
     xfer_copy(x, true);
 }
 
-__global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq) {
+__global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq, const unsigned* abort_flag) {
     if (threadIdx.x != 0) return;
-    for (int i = 0; i < n; ++i) wait_at_least(flags + (size_t) i * stride, seq);
+    for (int i = 0; i < n; ++i) {
+        wait_at_least(flags + (size_t) i * stride, seq, abort_flag);
+        if (abort_flag != nullptr && *(volatile const unsigned*) abort_flag != 0u) return;
+    }
     __threadfence_system();
 }
 // a batch of table entries: *pairs[2i] = pairs[2i + 1] (the expert cache's recent slots, between windows;
@@ -2942,11 +3313,64 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
                                                                        cand_stride, blk, lim, out, out_stride);
 }
 
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+static bool topk_par_enabled() {
+    static const bool on = std::getenv("DS4_TOPK_PAR") != nullptr && std::atoi(std::getenv("DS4_TOPK_PAR")) != 0;
+    return on;
+}
+void topk_par_init(int dev) {
+    if (!topk_par_enabled() || dev < 0 || dev >= 64) return;
+    TopkParWs& ws = g_topk_ws[dev];
+    if (ws.ready) return;
+    cudaSetDevice(dev);
+    auto ok = [](cudaError_t e) { return e == cudaSuccess; };
+    if (ok(cudaMalloc(&ws.hist, (size_t) kTopkParMaxT * 4096 * sizeof(uint32_t))) &&
+        ok(cudaMalloc(&ws.meta, (size_t) kTopkParMaxT * 4 * sizeof(int))) &&
+        ok(cudaMalloc(&ws.cnt, (size_t) kTopkParMaxT * 2 * sizeof(int))) &&
+        ok(cudaMalloc(&ws.gt_idx, (size_t) kTopkParMaxT * kTopkParGtCap * sizeof(int))) &&
+        ok(cudaMalloc(&ws.eq_idx, (size_t) kTopkParMaxT * kTopkParEqCap * sizeof(int))) &&
+        ok(cudaMalloc(&ws.eq_key, (size_t) kTopkParMaxT * kTopkParEqCap * sizeof(uint32_t)))) {
+        ws.ready = true;
+        std::fprintf(stderr, "ds4: CUDA%d multi-block parallel TopK ready (DS4_TOPK_PAR=1, P=%d, 2.25 MiB)\n", dev, kTopkParP);
+    }
+}
+static int rows_nmax_host(const Rows& r, int T) {
+    if (r.gen == 0) {
+        int nm = 0;
+        for (int t = 0; t < T && t < kWin; ++t) nm = r.n[t] > nm ? r.n[t] : nm;
+        return nm;
+    }
+    if (r.gen == 1 || r.gen == 2) return (int) ((r.p0 + T) / r.R);
+    if (r.gen == 3) return r.ccap * r.blk;
+    return cdiv((int) ((r.p0 + T) / r.R), r.blk);
+}
+#else
+void topk_par_init(int) {}
+#endif
+
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
           int* out, int out_stride, cudaStream_t s) {
 #if defined(STRATA_METAL)
     // topk_kernel on the Metal dispatch; the launch below is the fallback
     if (strata::dsv41::metal_host::topk(vals, stride, T, &r, cand, cand_stride, blk, out, out_stride)) return;
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    static const int par_min_n = std::getenv("DS4_TOPK_PAR_MIN_N") != nullptr ? std::atoi(std::getenv("DS4_TOPK_PAR_MIN_N")) : 4096;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (topk_par_enabled() && dev >= 0 && dev < 64 && g_topk_ws[dev].ready &&
+        T >= 1 && T <= kTopkParMaxT && rows_nmax_host(r, T) >= par_min_n) {
+        const TopkParWs& ws = g_topk_ws[dev];
+        strata_ds4_launch(topk_par_zero_kernel, T, 256, 0, s, ws.hist, ws.meta, ws.cnt);
+        strata_ds4_launch(topk_par_hist12_kernel, dim3(kTopkParP, T), 256, 0, s, vals, stride, r, ws.hist);
+        strata_ds4_launch(topk_par_scan12_kernel, T, 256, 0, s, r, ws.hist, ws.meta);
+        strata_ds4_launch(topk_par_collect_kernel, dim3(kTopkParP, T), 256, 0, s, vals, stride, r,
+                          ws.meta, ws.cnt, ws.gt_idx, ws.eq_idx, ws.eq_key);
+        strata_ds4_launch(topk_par_finalize_kernel, T, 1024, 0, s, vals, stride, r, cand, cand_stride, blk,
+                          ws.meta, ws.cnt, ws.gt_idx, ws.eq_idx, ws.eq_key, out, out_stride);
+        return;
+    }
 #endif
     strata_ds4_launch(topk_kernel, T, 1024, 0, s, vals, stride, r, cand, cand_stride, blk, out, out_stride);
 }
@@ -3219,14 +3643,14 @@ void win_submit(cudaStream_t s) {
     (void) s;
 #endif
 }
-void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
+void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s, const unsigned* abort_flag) {
     size_t total = 0;
     for (int i = 0; i < x.n; ++i) total += x.bytes[i] / 16;
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
-    strata_ds4_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq);
+    strata_ds4_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq, abort_flag);
 }
-void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s) {
-    if (n > 0) strata_ds4_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq);
+void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s, const unsigned* abort_flag) {
+    if (n > 0) strata_ds4_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq, abort_flag);
 }
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s) {
     if (n > 0) strata_ds4_launch(tab_set_kernel, (n + 127) / 128, 128, 0, s, pairs, n);
