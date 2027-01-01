@@ -40362,6 +40362,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_DEC_FUSE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 1364,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:339"
+   ],
+   "status": "opt-in",
+   "owner": "inkling2/hip",
+   "note": "Inkling-2-Mini on gfx11: bit set 0..3 (3 = all) of fused launches in a decode step of one token: 1 QKV projection, 2 ShortConv of K / V inside the K/V store. Written to give the same bits.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_DEC_PCIE_SHARE",
    "backends": [
     "cuda-hip"
