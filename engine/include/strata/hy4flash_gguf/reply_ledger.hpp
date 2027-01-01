@@ -388,6 +388,9 @@ public:
     /// Canonicalize re-tokenized assistant replies inside `ids` (never touching image spans).
     /// When `max_prompt_tokens > 0`, any splice that would grow `ids.size()` past `max_prompt_tokens`
     /// is skipped so canonicalization can never overflow the engine's reserved context window.
+    /// When called before `encode_pictures` (`images.empty()`), only spans strictly preceding
+    /// the first image placeholder token (120120) are spliced, so any trailing image spans
+    /// shift uniformly by `ids.size() - pre_canon_len`.
     /// Returns the number of reply spans spliced back to their exact original generated tokens.
     int canonicalize(std::vector<int32_t>& ids, const Hy4VocabTable& vocab,
                      const std::vector<ImageSpanHash>& images = {},
@@ -395,6 +398,10 @@ public:
                      std::size_t max_prompt_tokens = 0) const {
         if (out_replaced_tokens) *out_replaced_tokens = 0;
         if (!vocab.ready() || recs_.empty() || ids.empty() || !images.empty()) return 0;
+
+        const auto first_img_it = std::find(ids.begin(), ids.end(), 120120);
+        std::size_t img_limit = static_cast<std::size_t>(first_img_it - ids.begin());
+        if (img_limit == 0) return 0;
 
         int splices = 0;
         int replaced_toks = 0;
@@ -407,7 +414,7 @@ public:
             for (std::size_t i = 0; i < recs_.size(); ++i) {
                 const Record& rec = recs_[i];
                 const std::size_t plen = rec.prompt_ids.size();
-                if (plen <= min_prompt_len || plen >= ids.size() || plen >= best_plen) continue;
+                if (plen <= min_prompt_len || plen >= img_limit || plen >= best_plen) continue;
                 if (std::equal(rec.prompt_ids.begin(), rec.prompt_ids.end(), ids.begin())) {
                     best_plen = plen;
                     best_idx = static_cast<int>(i);
@@ -420,7 +427,7 @@ public:
             min_prompt_len = pos;
 
             const std::size_t rlen = rec.reply_ids.size();
-            if (pos + rlen <= ids.size() &&
+            if (pos + rlen <= img_limit &&
                 std::equal(rec.reply_ids.begin(), rec.reply_ids.end(), ids.begin() + static_cast<long>(pos))) {
                 continue;
             }
@@ -429,7 +436,7 @@ public:
             decoded.reserve(rec.reply_text.size() + 32);
             std::size_t j = pos;
             bool aborted = false;
-            while (j < ids.size() && decoded.size() < rec.reply_text.size()) {
+            while (j < img_limit && decoded.size() < rec.reply_text.size()) {
                 const int32_t tid = ids[j];
                 if (tid < 0 || tid >= vsz || tid == 120120) {
                     aborted = true;
@@ -445,6 +452,7 @@ public:
                 }
                 ids.erase(ids.begin() + static_cast<long>(pos), ids.begin() + static_cast<long>(j));
                 ids.insert(ids.begin() + static_cast<long>(pos), rec.reply_ids.begin(), rec.reply_ids.end());
+                img_limit = img_limit - old_span + rlen;
                 ++splices;
                 replaced_toks += static_cast<int>(old_span);
                 min_prompt_len = pos + rlen;

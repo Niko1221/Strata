@@ -378,7 +378,7 @@ template <class T> T read(std::istream& in) {
     return value;
 }
 
-std::vector<Picture> pictures(const std::string& path, const std::vector<int32_t>& ids) {
+std::vector<Picture> pictures(const std::string& path, const std::vector<int32_t>& ids, int64_t id_shift = 0) {
     std::ifstream in(path, std::ios::binary);
     char magic[4];
     if (!in.read(magic, 4) || std::memcmp(magic, "DSI1", 4))
@@ -388,9 +388,10 @@ std::vector<Picture> pictures(const std::string& path, const std::vector<int32_t
         throw std::runtime_error("invalid picture count");
     std::vector<Picture> result;
     for (int i = 0; i < count; ++i) {
-        auto start = read<int64_t>(in);
+        const auto raw_start = read<int64_t>(in);
+        const auto start = raw_start + id_shift;
         int width = read<int32_t>(in), height = read<int32_t>(in);
-        if (start < end || start >= int64_t(ids.size()) || width < 32 || height < 32 || width % 32 ||
+        if (raw_start < 0 || start < end || start >= int64_t(ids.size()) || width < 32 || height < 32 || width % 32 ||
             height % 32 || int64_t(width) * height > 4194304)
             throw std::runtime_error("invalid picture dimensions or position");
         Picture p{int(start), width, height, {}};
@@ -436,9 +437,10 @@ bool probe_vision(const std::string& path, std::string& error) {
 
 std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const std::string& path,
                                               const std::vector<int32_t>& ids, std::string& error,
-                                              VisionMode mode, const VisionLendHooks& lend) {
+                                              VisionMode mode, const VisionLendHooks& lend,
+                                              std::int64_t id_shift) {
     try {
-        auto images = pictures(path, ids);
+        auto images = pictures(path, ids, id_shift);
         int total = 0, n = static_cast<int>(ids.size());
         for (auto& image : images) {
             image.content_hash = hash_image_content(shard, image.width, image.height, image.rgb);

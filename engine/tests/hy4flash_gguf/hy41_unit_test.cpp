@@ -1539,6 +1539,46 @@ int main(int argc, char** argv) {
         check(sp == 1 && replaced == 4 && p2 == expected_p2,
               "C4: Hy4ReplyLedger canonicalizes re-tokenized assistant reply back to exact resident token IDs");
 
+        // Pre-image canonicalization: expansion (+1) and contraction (-1) before trailing 120120 spans.
+        {
+            std::vector<int32_t> p2_img = {3, 4, 3, 4, 5, 6, 4, 120120, 120120, 7};
+            const std::size_t before = p2_img.size();
+            int repl_img = 0;
+            const int sp_img = ledger.canonicalize(p2_img, vt, {}, &repl_img);
+            const std::int64_t shift = static_cast<std::int64_t>(p2_img.size()) - static_cast<std::int64_t>(before);
+            const std::vector<int32_t> expected_img = {3, 4, 1, 2, 4, 5, 6, 4, 120120, 120120, 7};
+            check(sp_img == 1 && repl_img == 4 && shift == 1 && p2_img == expected_img &&
+                      p2_img[7 + static_cast<std::size_t>(shift)] == 120120 &&
+                      p2_img[8 + static_cast<std::size_t>(shift)] == 120120,
+                  "C4: pre-image canonicalize expands reply (+1 shift) without touching trailing 120120 placeholders");
+
+            Hy4ReplyLedger shrink_ledger;
+            shrink_ledger.record({3, 4}, {3, 4, 5, 6}, {}, vt);
+            std::vector<int32_t> p2_shrink = {3, 4, 1, 2, 4, 5, 6, 4, 120120, 120120, 7};
+            const std::size_t before_s = p2_shrink.size();
+            int repl_s = 0;
+            const int sp_s = shrink_ledger.canonicalize(p2_shrink, vt, {}, &repl_s);
+            const std::int64_t shift_s = static_cast<std::int64_t>(p2_shrink.size()) - static_cast<std::int64_t>(before_s);
+            const std::vector<int32_t> expected_shrink = {3, 4, 3, 4, 5, 6, 4, 120120, 120120, 7};
+            check(sp_s == 1 && repl_s == 5 && shift_s == -1 && p2_shrink == expected_shrink &&
+                      p2_shrink[8 + static_cast<std::size_t>(shift_s)] == 120120 &&
+                      p2_shrink[9 + static_cast<std::size_t>(shift_s)] == 120120,
+                  "C4: pre-image canonicalize contracts reply (-1 shift) without touching trailing 120120 placeholders");
+
+            // Safety: never splice across or after 120120, and non-empty images remains a no-op.
+            std::vector<int32_t> p_cross = {3, 4, 3, 120120, 4, 5, 6};
+            const std::vector<int32_t> p_cross_orig = p_cross;
+            check(ledger.canonicalize(p_cross, vt, {}) == 0 && p_cross == p_cross_orig,
+                  "C4: canonicalize never splices across image placeholder token 120120");
+            std::vector<int32_t> p_after_img = {120120, 3, 4, 3, 4, 5, 6};
+            check(ledger.canonicalize(p_after_img, vt, {}) == 0,
+                  "C4: canonicalize stops at leading image placeholder token 120120");
+            const std::vector<ImageSpanHash> non_empty_imgs = {ImageSpanHash{7, 2, 1234ull}};
+            std::vector<int32_t> p_nonempty = {3, 4, 3, 4, 5, 6, 4, 120120, 120120};
+            check(ledger.canonicalize(p_nonempty, vt, non_empty_imgs) == 0,
+                  "C4: canonicalize remains a no-op when post-encode images vector is non-empty");
+        }
+
         // P2 + M4: SsdExpertStore guarantees min RAM allocation even when floor_bytes is huge,
         // and SsdPrefillReadAhead::read_group skips experts already resident in RAM!
         namespace fs = std::filesystem;
