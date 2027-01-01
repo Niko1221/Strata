@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { componentsDirectory } from './control-runtime.mjs';
 
 export const DEFAULT_PORT = 47831;
-export const LANGUAGES = ['en', 'zh', 'ja', 'de', 'fr', 'es', 'ru', 'pt', 'ko', 'he'];
+export const LANGUAGES = ['en', 'zh', 'ja', 'de', 'fr', 'es', 'it', 'sv', 'ru', 'pt', 'ko', 'he', 'ar'];
 export const WINDOW_DRAWING_MODES = ['auto', 'gpu', 'cpu'];
 export const DEFAULTS = Object.freeze({ port: 0, tray: false, language: 'en', windowDrawing: 'auto' });
 
@@ -134,7 +134,11 @@ export function createShellNotifier({ env = process.env, fetcher = fetch } = {})
       const response = await fetcher(`${base}/shell/autostart?enabled=${flag}`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000) });
       let reply = null;
       try { reply = await response.json(); } catch { /* no body */ }
-      return { updated: response.ok && reply?.updated === true, enabled: enabled === true };
+      return {
+        updated: response.ok && reply?.updated === true,
+        enabled: enabled === true,
+        ...(typeof reply?.error === 'string' && reply.error ? { error: reply.error } : {}),
+      };
     },
   };
 }

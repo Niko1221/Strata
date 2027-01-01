@@ -261,6 +261,48 @@ kernel void ink_linear_bf16_mv1(
     if (h3) { const float v3 = simd_sum(a3); if (lane == 0) Y[row0 + 3] = v3; }
 }
 
+// M = 2..8 rows with ink_linear_bf16_mv1's exact summation order for every row: the same lane-to-k assignment (8 weights per
+// step as two float4 dots added before the accumulate), the same K & 4 tail on lane 0, the same simd_sum.  A verify window
+// then returns the logits a one-token step would, so speculative decoding cannot change greedy tokens.  Grid (N + 31) / 32, 256 threads.
+kernel void ink_linear_bf16_mv_m1order(
+    device const ushort* W [[buffer(0)]],
+    device const float* X  [[buffer(1)]],
+    device float* Y        [[buffer(2)]],
+    constant int& N        [[buffer(3)]],
+    constant int& K        [[buffer(4)]],
+    constant int& M        [[buffer(5)]],
+    uint tg   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int row0 = int(tg) * 32 + int(sg) * 4;
+    if (row0 >= N) return;
+    const int mm = min(M, 8);
+    for (int r = 0; r < 4; ++r) {
+        const int row = row0 + r;
+        if (row >= N) return;
+        device const ushort4* wp = (device const ushort4*)(W + (size_t)row * K);
+        const int K8 = K >> 3;
+        float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int k = int(lane); k < K8; k += 32) {
+            const int k2 = k * 2;
+            const float4 w0 = bf16x4_to_f32(wp[k2]), w1 = bf16x4_to_f32(wp[k2 + 1]);
+            for (int i = 0; i < mm; ++i) {
+                device const float4* xp = (device const float4*)(X + (size_t)i * K);
+                a[i] += dot(w0, xp[k2]) + dot(w1, xp[k2 + 1]);
+            }
+        }
+        if ((K & 4) != 0 && lane == 0) {
+            const int k2 = K8 * 2;
+            const float4 w0 = bf16x4_to_f32(wp[k2]);
+            for (int i = 0; i < mm; ++i) a[i] += dot(w0, ((device const float4*)(X + (size_t)i * K))[k2]);
+        }
+        for (int i = 0; i < mm; ++i) {
+            const float v = simd_sum(a[i]);
+            if (lane == 0) Y[(size_t)i * N + row] = v;
+        }
+    }
+}
+
 // --- BF16 simdgroup_matrix 8x64 GEMM for M=2..8 (ZERO M-waste for DSpark M=8 verify & draft!)
 kernel void ink_linear_bf16_mm8(
     device const ushort* W [[buffer(0)]],
@@ -473,6 +515,7 @@ kernel void ink_linear_q8row_mv1(
     constant int& N       [[buffer(3)]],
     constant int& K       [[buffer(4)]],
     constant int& M       [[buffer(5)]],
+    constant int& Ns      [[buffer(6)]],   // rows the tensor stores (its scale plane); N <= Ns rows are computed
     uint tg   [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     (void)M;
@@ -483,7 +526,7 @@ kernel void ink_linear_q8row_mv1(
     device const float* scales = (device const float*)W;
     const float sc0 = scales[row0], sc1 = h1 ? scales[row0 + 1] : 0.0f;
     const float sc2 = h2 ? scales[row0 + 2] : 0.0f, sc3 = h3 ? scales[row0 + 3] : 0.0f;
-    device const uchar* qbase = W + (size_t)N * 4;
+    device const uchar* qbase = W + (size_t)Ns * 4;
     device const char4* q0p = (device const char4*)(qbase + (size_t)row0 * K);
     device const char4* q1p = (device const char4*)(qbase + (size_t)(row0 + (h1 ? 1 : 0)) * K);
     device const char4* q2p = (device const char4*)(qbase + (size_t)(row0 + (h2 ? 2 : 0)) * K);
@@ -505,6 +548,41 @@ kernel void ink_linear_q8row_mv1(
     if (h3) { const float v3 = simd_sum(a3) * sc3; if (lane == 0) Y[row0 + 3] = v3; }
 }
 
+// M=2..8, K divisible by 16: share weights across batch rows, but keep
+// mv1's lane ownership and FP32 dot/reduction order for each output.
+kernel void ink_linear_q8row_mv_m1order(
+    device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]], constant int& N [[buffer(3)]],
+    constant int& K [[buffer(4)]], constant int& M [[buffer(5)]],
+    constant int& Ns [[buffer(6)]],   // rows the tensor stores (its scale plane); N <= Ns rows are computed
+    uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int lane = int(tid & 31u);
+    const int row0 = int(tg) * 32 + int(tid >> 5) * 4;
+    const int mm = min(M, 8);
+    device const float* scales = (device const float*)W;
+    device const uchar* codes = W + (size_t)Ns * 4;
+    for (int r = 0; r < 4; ++r) {
+        const int row = row0 + r;
+        if (row >= N) return;
+        device const char4* q = (device const char4*)(codes + (size_t)row * K);
+        float acc[8] = {};
+        for (int k = lane; k < (K >> 4); k += 32) {
+            const int k4 = k * 4;
+            const float4 w0 = float4(q[k4]), w1 = float4(q[k4 + 1]);
+            const float4 w2 = float4(q[k4 + 2]), w3 = float4(q[k4 + 3]);
+            for (int m = 0; m < mm; ++m) {
+                device const float4* x = (device const float4*)(X + (size_t)m * K);
+                acc[m] += dot(w0, x[k4]) + dot(w1, x[k4+1]) + dot(w2, x[k4+2]) + dot(w3, x[k4+3]);
+            }
+        }
+        const float scale = scales[row];
+        for (int m = 0; m < mm; ++m) {
+            const float v = simd_sum(acc[m]) * scale;
+            if (lane == 0) Y[(size_t)m * N + row] = v;
+        }
+    }
+}
+
 // --- Q8_ROW simdgroup_matrix 8x64 GEMM for M=2..8
 kernel void ink_linear_q8row_mm8(
     device const uchar* W [[buffer(0)]],
@@ -513,6 +591,7 @@ kernel void ink_linear_q8row_mm8(
     constant int& N       [[buffer(3)]],
     constant int& K       [[buffer(4)]],
     constant int& M       [[buffer(5)]],
+    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
     uint tg   [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
@@ -522,7 +601,7 @@ kernel void ink_linear_q8row_mm8(
     const int n0 = int(tg) * 64;
     if (n0 >= N) return;
     device const float* scales = (device const float*)W;
-    device const char* qw = (device const char*)(W + (size_t)N * 4);
+    device const char* qw = (device const char*)(W + (size_t)Ns * 4);
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (int k0 = 0; k0 < K; k0 += 32) {
         const int ar = int(tid >> 5), ac = int(tid & 31u);
@@ -560,6 +639,7 @@ kernel void ink_unembed_argmax_q8row(
     device int* part_i    [[buffer(3)]],
     constant int& N       [[buffer(4)]],
     constant int& K       [[buffer(5)]],
+    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
     uint tg   [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     threadgroup float sh_v[8];
@@ -570,7 +650,7 @@ kernel void ink_unembed_argmax_q8row(
     if (row0 < N) {
         const bool h1 = (row0 + 1) < N, h2 = (row0 + 2) < N, h3 = (row0 + 3) < N;
         device const float* scales = (device const float*)W;
-        device const uchar* qbase = W + (size_t)N * 4;
+        device const uchar* qbase = W + (size_t)Ns * 4;
         device const char4* q0p = (device const char4*)(qbase + (size_t)row0 * K);
         device const char4* q1p = (device const char4*)(qbase + (size_t)(row0 + (h1 ? 1 : 0)) * K);
         device const char4* q2p = (device const char4*)(qbase + (size_t)(row0 + (h2 ? 2 : 0)) * K);
@@ -798,6 +878,7 @@ kernel void ink_unembed_argmax_m_q8row(
     constant int& K       [[buffer(5)]],
     constant int& M       [[buffer(6)]],
     constant int& nparts  [[buffer(7)]],
+    constant int& Ns      [[buffer(8)]],   // stored rows (see ink_linear_q8row_mv1)
     uint tg   [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     threadgroup float sh_v[8 * 8];
@@ -808,7 +889,7 @@ kernel void ink_unembed_argmax_m_q8row(
     device const float* scales = (device const float*)W;
     const float sc0 = h0 ? scales[row0] : 0.0f;
     const float sc1 = h1 ? scales[row0 + 1] : 0.0f;
-    device const uchar* qbase = W + (size_t)N * 4;
+    device const uchar* qbase = W + (size_t)Ns * 4;
     device const char4* q0p = (device const char4*)(qbase + (size_t)(h0 ? row0 : 0) * K);
     device const char4* q1p = (device const char4*)(qbase + (size_t)(h1 ? (row0 + 1) : 0) * K);
     const int K4 = K >> 2;
@@ -959,6 +1040,7 @@ kernel void ink_linear_q8row_mv(
     constant int& N       [[buffer(3)]],
     constant int& K       [[buffer(4)]],
     constant int& M       [[buffer(5)]],
+    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
     uint tg   [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     const uint sg = tid >> 5, lane = tid & 31;
@@ -968,8 +1050,8 @@ kernel void ink_linear_q8row_mv(
     device const float* scales = (device const float*)W;
     const float sc0 = scales[row0];
     const float sc1 = has1 ? scales[row0 + 1] : 0.0f;
-    device const char4* q0p = (device const char4*)(W + (size_t)N * 4 + (size_t)row0 * K);
-    device const char4* q1p = (device const char4*)(W + (size_t)N * 4 + (size_t)(row0 + (has1 ? 1 : 0)) * K);
+    device const char4* q0p = (device const char4*)(W + (size_t)Ns * 4 + (size_t)row0 * K);
+    device const char4* q1p = (device const char4*)(W + (size_t)Ns * 4 + (size_t)(row0 + (has1 ? 1 : 0)) * K);
     const int K4 = K >> 2;
 
     if (M == 1) {
@@ -1042,6 +1124,7 @@ kernel void ink_linear_q8row_mm(
     constant int& N       [[buffer(3)]],
     constant int& K       [[buffer(4)]],
     constant int& M       [[buffer(5)]],
+    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
@@ -1051,7 +1134,7 @@ kernel void ink_linear_q8row_mm(
     const int m0 = int(tgp.y) * 32, n0 = int(tgp.x) * 64;
     if (m0 >= M || n0 >= N) return;
     device const float* scales = (device const float*)W;
-    device const char* qw = (device const char*)(W + (size_t)N * 4);
+    device const char* qw = (device const char*)(W + (size_t)Ns * 4);
     const int sgm = int(sg >> 2), sgn = int(sg & 3u);
     simdgroup_float8x8 acc[2][2];
     for (int i = 0; i < 2; ++i)
@@ -1536,8 +1619,8 @@ static inline device const uchar* ink_sec4_ptr(
 // ============================================================================
 struct InkGgufExpertHeader {
     uint magic;      // 0x47475546 ('GGUF')
-    uint gu_type;    // ggml_type for gate/up
-    uint dn_type;    // ggml_type for down
+    uint gu_type;    // quant_type for gate/up
+    uint dn_type;    // quant_type for down
     uint flags;      // bit 0: 1=interleaved, 0=split [gate 0..F-1, up F..2F-1]
     float gate_scale;
     float up_scale;
@@ -1830,18 +1913,14 @@ static inline void gguf_decode_8(uint t, device const uchar* row, int col, threa
     }
 }
 
-// Vectorized activation-reusing GGUF_RAW w13 dot (32 lanes/row, 288*8 = 2304 exact -> 9 iters/lane, ZERO IDLE LANES!)
-static inline void gguf_w13_chunk(
-    device const uchar* body, int r, device const float* x_in,
-    thread const uint* tk, int mm, int lane, thread float* ag, thread float* au) {
-    device const InkGgufExpertHeader* hdr = (device const InkGgufExpertHeader*)body;
-    const uint t = hdr->gu_type;
-    const size_t rb = gguf_row_bytes_m(t, 2304);
-    const bool interlv = (hdr->flags & 1u) != 0u;
-    device const uchar* base = body + 32;
-    device const uchar* rg = base + (size_t)(interlv ? (2 * r) : r) * rb;
-    device const uchar* ru = base + (size_t)(interlv ? (2 * r + 1) : (1152 + r)) * rb;
-    const float gs = hdr->gate_scale, us = hdr->up_scale;
+// STRATA_INK_GGUF_TYPED: the GGUF type of the per-type expert pipelines (ink_moe_*_gguf, ink_moe_*_mm_gguf), set at
+// pipeline creation. The generic GGUF dots (gguf_w13_chunk / gguf_w2_pair) and the per-type kernels share these loops,
+// so both sum in the same order; with the type a constant, the loop body is that type's straight-line decoder.
+constant uint INK_GGUF_T [[function_constant(40)]];
+
+static inline void gguf_w13_loop(uint t, device const uchar* rg, device const uchar* ru, float gs, float us,
+                                 device const float* x_in, thread const uint* tk, int mm, int lane,
+                                 thread float* ag, thread float* au) {
     for (int u = lane; u < 288; u += 32) {
         const int col = u << 3;
         float4 wg0, wg1, wu0, wu1;
@@ -1856,17 +1935,8 @@ static inline void gguf_w13_chunk(
     }
 }
 
-// Vectorized activation-reusing GGUF_RAW w2 pair dot (32 lanes/pair, 144*8 = 1152)
-static inline void gguf_w2_pair(
-    device const uchar* body, uint dn_off, int rp, device const float* h_act,
-    thread const uint* pid, int mm, int lane, thread float* a0, thread float* a1) {
-    device const InkGgufExpertHeader* hdr = (device const InkGgufExpertHeader*)body;
-    const uint t = hdr->dn_type;
-    const size_t rb = gguf_row_bytes_m(t, 1152);
-    device const uchar* base = body + dn_off;
-    device const uchar* r0 = base + (size_t)(2 * rp) * rb;
-    device const uchar* r1 = r0 + rb;
-    const float ds = hdr->dn_scale;
+static inline void gguf_w2_loop(uint t, device const uchar* r0, device const uchar* r1, float ds, device const float* h_act,
+                                thread const uint* pid, int mm, int lane, thread float* a0, thread float* a1) {
     for (int u = lane; u < 144; u += 32) {
         const int col = u << 3;
         float4 u0, u1, v0, v1;
@@ -1879,6 +1949,35 @@ static inline void gguf_w2_pair(
             a1[i] = fma(ds, dot(v0, x0) + dot(v1, x1), a1[i]);
         }
     }
+}
+
+// Vectorized activation-reusing GGUF_RAW w13 dot (32 lanes/row, 288*8 = 2304 exact -> 9 iters/lane, ZERO IDLE LANES!)
+static inline void gguf_w13_chunk(
+    device const uchar* body, int r, device const float* x_in,
+    thread const uint* tk, int mm, int lane, thread float* ag, thread float* au) {
+    device const InkGgufExpertHeader* hdr = (device const InkGgufExpertHeader*)body;
+    const uint t = hdr->gu_type;
+    const size_t rb = gguf_row_bytes_m(t, 2304);
+    const bool interlv = (hdr->flags & 1u) != 0u;
+    device const uchar* base = body + 32;
+    device const uchar* rg = base + (size_t)(interlv ? (2 * r) : r) * rb;
+    device const uchar* ru = base + (size_t)(interlv ? (2 * r + 1) : (1152 + r)) * rb;
+    const float gs = hdr->gate_scale, us = hdr->up_scale;
+    gguf_w13_loop(t, rg, ru, gs, us, x_in, tk, mm, lane, ag, au);
+}
+
+// Vectorized activation-reusing GGUF_RAW w2 pair dot (32 lanes/pair, 144*8 = 1152)
+static inline void gguf_w2_pair(
+    device const uchar* body, uint dn_off, int rp, device const float* h_act,
+    thread const uint* pid, int mm, int lane, thread float* a0, thread float* a1) {
+    device const InkGgufExpertHeader* hdr = (device const InkGgufExpertHeader*)body;
+    const uint t = hdr->dn_type;
+    const size_t rb = gguf_row_bytes_m(t, 1152);
+    device const uchar* base = body + dn_off;
+    device const uchar* r0 = base + (size_t)(2 * rp) * rb;
+    device const uchar* r1 = r0 + rb;
+    const float ds = hdr->dn_scale;
+    gguf_w2_loop(t, r0, r1, ds, h_act, pid, mm, lane, a0, a1);
 }
 
 static inline void decode_sb_gguf_16(device const uchar* row_ptr, uint t, float sc, int col, threadgroup half* dst) {
@@ -1903,11 +2002,18 @@ kernel void ink_moe_plan(
     uint e    [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint tg_cnt[128];
     threadgroup int sg_u[4];
     threadgroup int sg_p[4];
     threadgroup int sg_t[4];
-    int c = 0;
-    for (int i = 0; i < P; ++i) if (topk_idx[i] == int(e)) ++c;
+    atomic_store_explicit(&tg_cnt[e], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(e); i < P; i += 128) {
+        const uint ex = uint(topk_idx[i]);
+        if (ex < 128u) atomic_fetch_add_explicit(&tg_cnt[ex], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int c = int(atomic_load_explicit(&tg_cnt[e], memory_order_relaxed));
     const int has = c > 0 ? 1 : 0;
     const int nt = (c + 31) >> 5;
     const int ex_u = simd_prefix_exclusive_sum(has);
@@ -1918,13 +2024,20 @@ kernel void ink_moe_plan(
     int base_u = 0, base_p = 0, base_t = 0;
     for (uint w = 0; w < sg; ++w) { base_u += sg_u[w]; base_p += sg_p[w]; base_t += sg_t[w]; }
     const int pos_u = base_u + ex_u, pos_p = base_p + ex_p, pos_t = base_t + ex_t;
+    atomic_store_explicit(&tg_cnt[e], uint(pos_p), memory_order_relaxed);
     if (has) {
         uexp[pos_u] = int(e); uoff[pos_u] = pos_p; ucnt[pos_u] = c;
-        int k = 0;
-        for (int i = 0; i < P; ++i) if (topk_idx[i] == int(e)) pair_list[pos_p + k++] = i;
         for (int ti = 0; ti < nt; ++ti) {
             const int rem = min(32, c - ti * 32);
             tiles[pos_t + ti] = uint2((e << 16) | uint(rem), uint(pos_p + ti * 32));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(e); i < P; i += 128) {
+        const uint ex = uint(topk_idx[i]);
+        if (ex < 128u) {
+            const uint dst = atomic_fetch_add_explicit(&tg_cnt[ex], 1u, memory_order_relaxed);
+            pair_list[dst] = i;
         }
     }
     if (e == 127) {
@@ -3247,7 +3360,8 @@ kernel void ink_moe_dn_mm_mx8(
 
 
 // Flattened Parallel (expert, m_tile) simdgroup_matrix w13 + fused SITU (General: SF4 + MX8 + S2_K..S8_K, BM=32 BN=64 BK=64!)
-kernel void ink_moe_gu_mm_gen(
+template <bool TYPED>
+kernel void ink_moe_gu_mm_gen_t(
     device const uchar* sec4        [[buffer(0)]],
     device const InkExpertDev* ex   [[buffer(1)]],
     device const float* x_in        [[buffer(2)]],
@@ -3275,11 +3389,15 @@ kernel void ink_moe_gu_mm_gen(
     const int n0 = int(tgp.x) * 64;
     const InkExpertDev ed = ex[e];
     device const uchar* body = ink_sec4_ptr(ed.chunk_idx, sec4, sec4_1, sec4_2, sec4_3) + ed.body_off;
-    const int gcode = int(ed.gu_code);
+    if constexpr (TYPED) {
+        if (ed.gu_code != 20 || ((device const InkGgufExpertHeader*)body)->gu_type != INK_GGUF_T) return;
+    }
+    const int gcode = TYPED ? 20 : int(ed.gu_code);
     const bool is_sk_dn = (ed.dn_code != 15 && ed.dn_code != 16 && ed.dn_code != 20);
     const float sf4_outer = (gcode == 15) ? (((device const float*)body)[0] / ((device const float*)body)[1]) : 0.0f;
     const size_t sk_rowb = (gcode != 15 && gcode != 16 && gcode != 20) ? (9ul * size_t(sk_sb_bytes(gcode))) : 0ul;
-    const uint gguf_t = (gcode == 20) ? ((device const InkGgufExpertHeader*)body)->gu_type : 0u;
+    uint gguf_t = (gcode == 20) ? ((device const InkGgufExpertHeader*)body)->gu_type : 0u;
+    if constexpr (TYPED) gguf_t = INK_GGUF_T;
     const size_t gguf_rb = (gcode == 20) ? gguf_row_bytes_m(gguf_t, 2304) : 0ul;
     const uint gguf_fl = (gcode == 20) ? ((device const InkGgufExpertHeader*)body)->flags : 0u;
     const float gguf_gs = (gcode == 20) ? ((device const InkGgufExpertHeader*)body)->gate_scale : 1.0f;
@@ -3367,7 +3485,8 @@ kernel void ink_moe_gu_mm_gen(
 }
 
 // Flattened Parallel (expert, m_tile) simdgroup_matrix w2 (General: SF4 + MX8 + Paired-2-Row S2_K..S8_K, BM=32 BN=64 BK=64!)
-kernel void ink_moe_dn_mm_gen(
+template <bool TYPED>
+kernel void ink_moe_dn_mm_gen_t(
     device const uchar* sec4        [[buffer(0)]],
     device const InkExpertDev* ex   [[buffer(1)]],
     device const float* topk_w      [[buffer(2)]],
@@ -3396,10 +3515,14 @@ kernel void ink_moe_dn_mm_gen(
     const int n0 = int(tgp.x) * 64;
     const InkExpertDev ed = ex[e];
     device const uchar* body = ink_sec4_ptr(ed.chunk_idx, sec4, sec4_1, sec4_2, sec4_3) + ed.body_off;
-    const int dcode = int(ed.dn_code);
+    if constexpr (TYPED) {
+        if (ed.dn_code != 20 || ((device const InkGgufExpertHeader*)body)->dn_type != INK_GGUF_T) return;
+    }
+    const int dcode = TYPED ? 20 : int(ed.dn_code);
     const float sf4_outer = (dcode == 15) ? (((device const float*)body)[2] / ((device const float*)body)[3]) : 0.0f;
     const size_t sk_pairb = (dcode != 15 && dcode != 16 && dcode != 20) ? (9ul * size_t(sk_sb_bytes(dcode))) : 0ul;
-    const uint gguf_t = (dcode == 20) ? ((device const InkGgufExpertHeader*)body)->dn_type : 0u;
+    uint gguf_t = (dcode == 20) ? ((device const InkGgufExpertHeader*)body)->dn_type : 0u;
+    if constexpr (TYPED) gguf_t = INK_GGUF_T;
     const size_t gguf_rb = (dcode == 20) ? gguf_row_bytes_m(gguf_t, 1152) : 0ul;
     const float gguf_ds = (dcode == 20) ? ((device const InkGgufExpertHeader*)body)->dn_scale : 1.0f;
     const int sgm = int(sg >> 2), sgn = int(sg & 3u);
@@ -3484,6 +3607,12 @@ kernel void ink_moe_dn_mm_gen(
         y_pairs[(size_t)pid_m * 2304 + gn0 + 9] = acc11.thread_elements()[1] * rw;
     }
 }
+
+// ink_moe_*_mm_gen: the generic kernels as before; ink_moe_*_mm_gguf: one GGUF type, set by INK_GGUF_T.
+template [[host_name("ink_moe_gu_mm_gen")]]  kernel decltype(ink_moe_gu_mm_gen_t<false>) ink_moe_gu_mm_gen_t<false>;
+template [[host_name("ink_moe_dn_mm_gen")]]  kernel decltype(ink_moe_dn_mm_gen_t<false>) ink_moe_dn_mm_gen_t<false>;
+template [[host_name("ink_moe_gu_mm_gguf")]] kernel decltype(ink_moe_gu_mm_gen_t<true>)  ink_moe_gu_mm_gen_t<true>;
+template [[host_name("ink_moe_dn_mm_gguf")]] kernel decltype(ink_moe_dn_mm_gen_t<true>)  ink_moe_dn_mm_gen_t<true>;
 
 // ============================================================================
 // 6. M5 Max Opt-In: 1-Cycle simd_shuffle Register-LUT SF4 MoE + GGUF Row-Dot Unit Test
@@ -3876,3 +4005,103 @@ INK_MOE_RCO_INST("iq1_s",   19u)
 INK_MOE_RCO_INST("iq3_s",   21u)
 INK_MOE_RCO_INST("iq2_s",   22u)
 INK_MOE_RCO_INST("q2_0",    42u)
+
+// Per-type GGUF expert kernels for decode: the GGUF branch of ink_moe_gu_situ / ink_moe_dn with the same layout (32 lanes
+// per row, 8 rows per threadgroup) and summation order, for one type set by INK_GGUF_T.
+kernel void ink_moe_gu_gguf(
+    device const uchar* sec4        [[buffer(0)]],
+    device const InkExpertDev* ex   [[buffer(1)]],
+    device const float* x_in        [[buffer(2)]],
+    device const int* uexp          [[buffer(3)]],
+    device const int* uoff          [[buffer(4)]],
+    device const int* ucnt          [[buffer(5)]],
+    device const int* pair_list     [[buffer(6)]],
+    device const uint* meta         [[buffer(7)]],
+    device float* h_act             [[buffer(8)]],
+    device const uchar* sec4_1      [[buffer(9)]],
+    device const uchar* sec4_2      [[buffer(10)]],
+    device const uchar* sec4_3      [[buffer(11)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    const int y = int(tgp.y);
+    if (y >= int(meta[0])) return;
+    const int e = uexp[y];
+    const InkExpertDev ed = ex[e];
+    if (ed.gu_code != 20) return;
+    device const uchar* body = ink_sec4_ptr(ed.chunk_idx, sec4, sec4_1, sec4_2, sec4_3) + ed.body_off;
+    device const InkGgufExpertHeader* hdr = (device const InkGgufExpertHeader*)body;
+    if (hdr->gu_type != INK_GGUF_T) return;
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int r = int(tgp.x) * 8 + int(sg);
+    if (r >= 1152) return;
+    const int off = uoff[y], n = ucnt[y];
+    const size_t rb = gguf_row_bytes_m(INK_GGUF_T, 2304);
+    const bool interlv = (hdr->flags & 1u) != 0u;
+    device const uchar* base = body + 32;
+    device const uchar* rg = base + (size_t)(interlv ? (2 * r) : r) * rb;
+    device const uchar* ru = base + (size_t)(interlv ? (2 * r + 1) : (1152 + r)) * rb;
+    const float gs = hdr->gate_scale, us = hdr->up_scale;
+    for (int t0 = 0; t0 < n; t0 += 4) {
+        const int mm = min(4, n - t0);
+        uint pid[4], tk[4];
+        for (int i = 0; i < mm; ++i) { const uint p = uint(pair_list[off + t0 + i]); pid[i] = p; tk[i] = p >> 3u; }
+        float ag[4] = {0,0,0,0}, au[4] = {0,0,0,0};
+        gguf_w13_loop(INK_GGUF_T, rg, ru, gs, us, x_in, tk, mm, int(lane), ag, au);
+        for (int i = 0; i < mm; ++i) {
+            const float g = simd_sum(ag[i]);
+            const float u = simd_sum(au[i]);
+            if (lane == 0) h_act[ulong(pid[i]) * 1152ul + uint(r)] = situ_act(g, u);
+        }
+    }
+}
+
+kernel void ink_moe_dn_gguf(
+    device const uchar* sec4        [[buffer(0)]],
+    device const InkExpertDev* ex   [[buffer(1)]],
+    device const float* topk_w      [[buffer(2)]],
+    device const int* uexp          [[buffer(3)]],
+    device const int* uoff          [[buffer(4)]],
+    device const int* ucnt          [[buffer(5)]],
+    device const int* pair_list     [[buffer(6)]],
+    device const uint* meta         [[buffer(7)]],
+    device const float* h_act       [[buffer(8)]],
+    device float* y_pairs           [[buffer(9)]],
+    device const uchar* sec4_1      [[buffer(10)]],
+    device const uchar* sec4_2      [[buffer(11)]],
+    device const uchar* sec4_3      [[buffer(12)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    const int yy = int(tgp.y);
+    if (yy >= int(meta[0])) return;
+    const int e = uexp[yy];
+    const InkExpertDev ed = ex[e];
+    if (ed.dn_code != 20) return;
+    device const uchar* body = ink_sec4_ptr(ed.chunk_idx, sec4, sec4_1, sec4_2, sec4_3) + ed.body_off;
+    device const InkGgufExpertHeader* hdr = (device const InkGgufExpertHeader*)body;
+    if (hdr->dn_type != INK_GGUF_T) return;
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int rp = int(tgp.x) * 8 + int(sg);
+    if (rp >= 1152) return;
+    const int off = uoff[yy], n = ucnt[yy];
+    const size_t rb = gguf_row_bytes_m(INK_GGUF_T, 1152);
+    device const uchar* r0 = body + ed.dn_off + (size_t)(2 * rp) * rb;
+    device const uchar* r1 = r0 + rb;
+    const float ds = hdr->dn_scale;
+    for (int t0 = 0; t0 < n; t0 += 4) {
+        const int mm = min(4, n - t0);
+        uint pid[4];
+        for (int i = 0; i < mm; ++i) pid[i] = uint(pair_list[off + t0 + i]);
+        float a0[4] = {0,0,0,0}, a1[4] = {0,0,0,0};
+        gguf_w2_loop(INK_GGUF_T, r0, r1, ds, h_act, pid, mm, int(lane), a0, a1);
+        for (int i = 0; i < mm; ++i) {
+            const float v0 = simd_sum(a0[i]);
+            const float v1 = simd_sum(a1[i]);
+            if (lane == 0) {
+                const float rw = topk_w[pid[i]];
+                const ulong yb = ulong(pid[i]) * 2304ul + uint(2 * rp);
+                y_pairs[yb]     = v0 * rw;
+                y_pairs[yb + 1] = v1 * rw;
+            }
+        }
+    }
+}

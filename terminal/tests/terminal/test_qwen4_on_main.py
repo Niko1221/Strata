@@ -444,35 +444,46 @@ class TestFitOnMainAndStopgap(unittest.TestCase):
         # 24 GB card: Compact fits resident
         self.assertEqual(FIT.mode_of("Compact", 24.0, 32.0, "Q4", backend="cuda", on_main=True), "resident")
 
-        rec = FIT.recommend_build(16.0, 32.0, backend="cuda", on_main=True)
-        self.assertTrue(rec["on_main"])
-        self.assertEqual(rec["build"], "Compact")
-        self.assertIn(rec["mode"], ("resident", "hybrid"))
+        rec_hip = FIT.recommend_build(16.0, 32.0, backend="hip", on_main=True)
+        self.assertTrue(rec_hip["on_main"])
+        self.assertEqual(rec_hip["build"], "Compact")
+        self.assertIn(rec_hip["mode"], ("resident", "hybrid"))
+
+        rec_cuda = FIT.recommend_build(16.0, 32.0, backend="cuda", on_main=True)
+        self.assertTrue(rec_cuda["on_main"])
+        self.assertEqual(rec_cuda["build"], "UD-IQ3_XXS")  # GG-08 / B1: NVIDIA defaults to memory-matched Unsloth v3.5 GGUF
+        self.assertIn(rec_cuda["mode"], ("resident", "hybrid"))
 
         adv_main = FIT.advise(16.0, 32.0, backend="cuda", on_main=True)
         for backend in ("cuda", "hip", "sycl"):          # every backend follows the main route by default (owner 2026-12-14; AMD 2026-12-16)
             self.assertEqual(FIT.advise(16.0, 32.0, backend=backend)["download_gb"], adv_main["download_gb"], backend)
 
     def test_stopgap_spill_gguf_flag(self):
-        # Unset -> unchanged (.strata)
-        self.assertEqual(FIT.recommend_build(12.0, 32.0, backend="cuda", env={})["build"], "Compact")
-        # Enabled -> 12-16 GB cards spilling .strata recommend UD-Q4_K_XL (RAM >= 32) or GSQ-RCO-IQ3_S (tighter RAM)
+        # GG-08 / B1: NVIDIA defaults directly to memory-matched Unsloth v3.5 GGUF (even without stopgap flag)
+        self.assertEqual(FIT.recommend_build(12.0, 32.0, backend="cuda", env={})["build"], "UD-IQ3_XXS")
+        self.assertEqual(FIT.recommend_build(24.0, 32.0, backend="cuda", env={})["build"], "UD-Q4_K_S")
+        self.assertEqual(FIT.recommend_build(32.0, 64.0, backend="cuda", env={})["build"], "UD-Q5_K_XL")
+        # AMD (.strata default) unset -> unchanged (.strata)
+        self.assertEqual(FIT.recommend_build(12.0, 32.0, backend="hip", env={})["build"], "Compact")
+        # Enabled -> 12-16 GB AMD cards spilling .strata recommend UD-Q4_K_XL (RAM >= 32) or GSQ-RCO-IQ3_S (tighter RAM)
         stop_env = {FIT.STRATA_SPILL_GGUF_ENV: "1"}
-        r12_32 = FIT.recommend_build(12.0, 32.0, backend="cuda", env=stop_env)
+        r12_32 = FIT.recommend_build(12.0, 32.0, backend="hip", env=stop_env)
         self.assertEqual(r12_32["build"], "UD-Q4_K_XL")
         self.assertTrue(r12_32.get("stopgap"))
-        r12_24 = FIT.recommend_build(12.0, 24.0, backend="cuda", env=stop_env)
+        r12_24 = FIT.recommend_build(12.0, 24.0, backend="hip", env=stop_env)
         self.assertEqual(r12_24["build"], "GSQ-RCO-IQ3_S")
         self.assertTrue(r12_24.get("stopgap"))
         # 16 GB card at 512K where Compact spills triggers stopgap; with the v3 Compact file (14.2 GiB) a 16 GB card spills at 128K too
-        r16_512k = FIT.recommend_build(16.0, 24.0, ctx=524288, backend="cuda", env=stop_env)
+        r16_512k = FIT.recommend_build(16.0, 24.0, ctx=524288, backend="hip", env=stop_env)
         self.assertEqual(r16_512k["build"], "GSQ-RCO-IQ3_S")
         self.assertTrue(r16_512k.get("stopgap"))
-        self.assertEqual(FIT.recommend_build(16.0, 24.0, ctx=131072, backend="cuda", env=stop_env)["build"], "GSQ-RCO-IQ3_S")
-        self.assertEqual(FIT.recommend_build(24.0, 24.0, ctx=131072, backend="cuda", env=stop_env)["build"], "Balanced")
+        self.assertEqual(FIT.recommend_build(16.0, 24.0, ctx=131072, backend="hip", env=stop_env)["build"], "GSQ-RCO-IQ3_S")
+        self.assertEqual(FIT.recommend_build(24.0, 24.0, ctx=131072, backend="hip", env=stop_env)["build"], "Balanced")
         # 24 GB / 32 GB cards where .strata fits keep .strata!
-        self.assertEqual(FIT.recommend_build(24.0, 32.0, backend="cuda", env=stop_env)["build"], "Balanced")
-        self.assertEqual(FIT.recommend_build(32.0, 64.0, backend="cuda", env=stop_env)["build"], "Ultra")
+        self.assertEqual(FIT.recommend_build(24.0, 32.0, backend="hip", env=stop_env)["build"], "Balanced")
+        self.assertEqual(FIT.recommend_build(32.0, 64.0, backend="hip", env=stop_env)["build"], "Ultra")
+        # Stopgap env never crashes on CUDA GGUF recommendations either
+        self.assertEqual(FIT.recommend_build(12.0, 32.0, backend="cuda", env=stop_env)["build"], "UD-IQ3_XXS")
 
 
 class TestModelPathMainDataDir(unittest.TestCase):

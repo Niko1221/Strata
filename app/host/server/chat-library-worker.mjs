@@ -147,6 +147,11 @@ async function run(method, args) {
     case 'search': return { value: await search(...args) };
     case 'save': {
       const update = await save(...args);
+      const options = args[2];
+      if (db && options?.durable !== false && !update.tail?.streaming) {
+        // Flush completed turns from the WAL into library.sqlite without blocking readers (#12823).
+        try { db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch { /* another reader holds a lock */ }
+      }
       const { id, rev, bytes } = update.entry;
       return { value: { id, rev, bytes, conflict: false,
         ...(update.preservedCheckpoint ? { preservedCheckpoint: true } : {}) }, update };

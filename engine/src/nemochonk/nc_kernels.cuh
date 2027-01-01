@@ -205,7 +205,8 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
-                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
+                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false,
+                       bool force_block = false);
 
 // sp-mega: conv1d+SiLU + recurrence + gated o-norm of one decode token (T = 1) in one launch (bit-identical to the three launches)
 struct NcGdpRows {

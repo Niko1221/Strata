@@ -15,6 +15,9 @@
 #pragma once
 
 #include "strata/kernels/window_limits.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include <cuda_runtime_api.h>   // cudaEvent_t for gdn_norm_waits_for
+#endif
 
 #include <cstdint>
 
