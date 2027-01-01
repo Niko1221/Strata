@@ -1,8 +1,10 @@
 // src/core/cpu_moe_pool_test.cpp - Unit tests for universal concurrent CPU-miss MoE policy & calibrator.
 #include "strata/core/cpu_moe_pool.hpp"
+#include "strata/core/pcie_share_rule.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 namespace {
 
@@ -187,9 +189,8 @@ int main() {
                        /*discrete=*/true, /*defaults_026=*/false, /*k_rule_on=*/true, /*force_cpu_on=*/false);
         double tc = 0.0, rate = 0.0;
         bool dma_won = false;
-        double nf = -1.0;
         for (int w = 1; w <= 8; ++w) {
-            nf = pool.on_window(w * 80 * 0.140, w * 80, pool.current_pcie_frac(), &tc, &rate, &dma_won, 16);
+            (void) pool.on_window(w * 80 * 0.140, w * 80, pool.current_pcie_frac(), &tc, &rate, &dma_won, 16);
         }
         CHECK(!dma_won);
         CHECK(pool.current_pcie_frac() <= 0.95);
@@ -374,6 +375,117 @@ int main() {
         for (int w = 1; w <= 12; ++w)
             pool.on_window(1800.0 + w * 2.0, 36 + w * 42, pool.current_pcie_frac(), nullptr, nullptr);
         CHECK(near(pool.current_pcie_frac(), 0.25));
+    }
+
+    // A pinned request must leave the automatic calibrator's pending step intact
+    // on failed admission, cancellation and normal completion.
+    {
+        CpuMoeActivationInput in;
+        in.pool_frac = 0.40;
+        in.link_gbs = 28.8;
+        in.cpu_workers = 16;
+        in.batch_slots = 8;
+        const auto plan = plan_cpu_moe_activation(in);
+        CHECK(near(plan.initial_pcie_frac, 0.20));
+
+        constexpr int staging_cap = 64;
+        CpuMoePolicyThresholds thr;
+        thr.confirm_hybrid_step = strata::pcie_confirm_hybrid_step("confirm");
+        CHECK(thr.confirm_hybrid_step);
+
+        CpuMoeMissPool pool;
+        pool.configure(plan, in.link_gbs, 2.0e6, /*batch_slots=*/8, staging_cap,
+                       /*discrete=*/true, /*defaults_026=*/false, /*k_rule_on=*/true, /*force_cpu_on=*/false, thr);
+
+        double ms = 0.0, share = plan.initial_pcie_frac;
+        int64_t jobs = 0;
+        // 1) Warmup (8 windows at 37.6 GB/s) -> settles at 0.30 (updates == 1).
+        for (int w = 1; w <= 8; ++w) {
+            jobs += 32 * 4;
+            ms += 32 * 4 * 2.0 / 37.6;
+            const double nf = pool.on_window(ms, jobs, share, nullptr, nullptr, nullptr, 4, false);
+            if (nf >= 0.0) share = nf;
+        }
+        CHECK(pool.updates() == 1 && near(share, 0.30) && near(pool.current_pcie_frac(), 0.30));
+
+        // 2) Second reading (32 windows at 31.0 GB/s -> 0.35 candidate) latches pending_hybrid_frac_=0.35
+        //    under #12492 confirm_hybrid_step while holding share at 0.30.
+        for (int w = 1; w <= 32; ++w) {
+            jobs += 32 * 4;
+            ms += 32 * 4 * 2.0 / 31.0;
+            const double nf = pool.on_window(ms, jobs, share, nullptr, nullptr, nullptr, 4, false);
+            if (nf >= 0.0) share = nf;
+        }
+        CHECK(pool.updates() == 2 && near(share, 0.30) && pool.calibrating());
+
+        // 3) Interleave explicit request_override (#12494 ScopedPcieOverride) with cancellation,
+        //    failed admission, and normal exit. Track both the route and the calibration counters.
+        bool request_override = false;
+        int primary = pool.current_pcie_num();  // 77 (0.30)
+        std::vector<int> stages{primary, 115}, pipeline{primary, 90};
+        const int saved_primary = primary;
+
+        enum class ReqOutcome { CancelMidFlight, FailAdmission, Complete };
+        auto run_pinned_request = [&](ReqOutcome outcome) {
+            strata::ScopedPcieOverride scope(request_override, primary, stages, pipeline);
+            CHECK(request_override);
+            if (outcome == ReqOutcome::FailAdmission) return;
+            primary = 256;
+            stages.assign(2, 256);
+            pipeline.assign(2, 256);
+            const int n_win = (outcome == ReqOutcome::CancelMidFlight) ? 12 : 6;
+            for (int w = 0; w < n_win; ++w) {
+                jobs += 34;
+                ms += 500.0;  // severe synthetic stall during override must not pollute automatic calibration
+                bool dma_won = false;
+                CHECK(pool.on_window(ms, jobs, share, nullptr, nullptr, &dma_won, 1, request_override) < 0.0);
+                CHECK(!dma_won);
+            }
+            if (outcome == ReqOutcome::CancelMidFlight) return;
+        };
+
+        for (ReqOutcome oc : {ReqOutcome::FailAdmission, ReqOutcome::CancelMidFlight, ReqOutcome::Complete}) {
+            run_pinned_request(oc);
+            CHECK(!request_override);
+            CHECK(primary == saved_primary);
+            CHECK(stages.size() == 2 && stages[0] == saved_primary && stages[1] == 115);
+            CHECK(pipeline.size() == 2 && pipeline[0] == saved_primary && pipeline[1] == 90);
+            CHECK(pool.updates() == 2 && near(pool.current_pcie_frac(), 0.30) && pool.calibrating());
+        }
+
+        // 4) Resume eight-row windows. This exceeds the pure DMA limit (four rows)
+        //    and confirms the pending 0.35 share on the third update.
+        constexpr int active_rows = 8;
+        for (int w = 1; w <= 32; ++w) {
+            jobs += 32 * active_rows;
+            ms += 32 * active_rows * 2.0 / 32.2;  // confirms 0.35
+            bool dma_won = false;
+            const double nf = pool.on_window(ms, jobs, share, nullptr, nullptr, &dma_won, active_rows, request_override);
+            CHECK(!dma_won);
+            if (nf >= 0.0) share = nf;
+        }
+        CHECK(pool.updates() == 3 && !pool.calibrating());
+        CHECK(near(share, 0.35) && near(pool.current_pcie_frac(), 0.35));
+
+        // 5) #11311 dma_reprobe_wait_ countdown immunity to cancelled #12494 request_override windows.
+        CpuMoeMissPool reprobe_pool;
+        reprobe_pool.configure(plan, in.link_gbs, 2.0e6, 4, 16, true, false, true, false, thr);
+        for (int w = 1; w <= 3; ++w)
+            reprobe_pool.on_window(600.0 * w, 12 * w, reprobe_pool.current_pcie_frac(), nullptr, nullptr);
+        CHECK(near(reprobe_pool.current_pcie_frac(), 1.0));
+        double rms = 1800.0;
+        int64_t rjobs = 36;
+        for (int w = 0; w < 20; ++w) {
+            strata::ScopedPcieOverride scope(request_override, primary, stages, pipeline);
+            rms += 250.0;
+            rjobs += 20;
+            CHECK(reprobe_pool.on_window(rms, rjobs, 1.0, nullptr, nullptr, nullptr, 1, request_override) < 0.0);
+        }
+        CHECK(!request_override && near(reprobe_pool.current_pcie_frac(), 1.0));
+        for (int w = 1; w <= 255; ++w)
+            CHECK(reprobe_pool.on_window(rms, rjobs, 1.0, nullptr, nullptr, nullptr, 1, false) < 0.0);
+        CHECK(near(reprobe_pool.current_pcie_frac(), 1.0));
+        CHECK(near(reprobe_pool.on_window(rms, rjobs, 1.0, nullptr, nullptr, nullptr, 1, false), 0.20));
     }
 
     if (fails == 0) std::printf("cpu_moe_pool_test: ok\n");
