@@ -111,6 +111,16 @@ class VisualDetailTests(unittest.TestCase):
         self.assertNotIn("70%", stale_hardware)
         self.assertIn("--/--G", stale_hardware)
 
+    def test_a_server_without_a_queue_limit_draws_no_unknown_bar(self):
+        sample = snapshot()
+        self.assertIn("1/8", self.render(sample, "serving"))
+        sample["work"].update(max_queue=None, admission_rejected=0)
+        shown = self.render(sample, "serving")
+        self.assertIn("no queue limit", shown)
+        self.assertNotIn("[????", shown)
+        del sample["work"]["admission_rejected"]           # an older server: the limit is unknown, not absent
+        self.assertNotIn("no queue limit", self.render(sample, "serving"))
+
     def test_replica_batch_windows_remain_separate(self):
         sample = snapshot()
         sample["topology"]["mode"] = "replicas (configured)"

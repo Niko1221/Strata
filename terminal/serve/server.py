@@ -11709,7 +11709,11 @@ def make_handler(svc: Service):
                         if type(i) is int and 0 <= i < len(replica_by_slot):
                             slot["replica"] = replica_by_slot[i]
                         if type(i) is int and 0 <= i < len(live_slots) and live_slots[i]:
-                            slot["request_id"] = live_slots[i].get("request_id")
+                            live = live_slots[i]
+                            slot["request_id"] = live.get("request_id")
+                            # /metrics reports held tokens only for idle slots; a busy one holds what it has read and written.
+                            slot["held_tokens"] = (live.get("prompt_read") if live.get("state") == "reading" else
+                                                   (live.get("prompt_tokens") or 0) + (live.get("generated") or 0))
                     slot_by_id = {slot.get("request_id"): slot for slot in snapshot["work"]["slots"]
                                   if slot.get("request_id")}
                     with svc.status_lock:
