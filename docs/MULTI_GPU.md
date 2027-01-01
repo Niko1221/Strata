@@ -141,6 +141,49 @@ that stays flat from 4K to 16K tokens is the sign of an idle card. On an unequal
 4K-only benchmark cannot see it. On x16 plus x4 rigs the link-miss scaling can move `auto` off the balanced placement;
 `STRATA_SPLIT_UNIFORM=1` (with `"gpu_order": "as_given"`) prices every link the same.
 
+## Park split conversations on SSD
+
+For a local layer split, set a dedicated, private spill directory in the
+Terminal model config. Add these options to `user_args`.
+
+```json
+{
+  "user_args": ["--conversation-cache-mib", "4096", "--conversation-spill-mib", "32768",
+                "--conversation-spill-dir", "/path/to/private/cache", "--conversation-spill-persist"]
+}
+```
+
+The Python server supplies the tokenizer and template identity to the engine.
+When running the engine directly, pass the same 64-character lowercase hex
+digest via `STRATA_SPILL_FRONTEND_SHA256` (see `terminal/serve/spill_identity.py`).
+If the digest is missing or malformed, a split stays RAM-only. Do not reuse a
+digest after changing the frontend. Do not share the directory with another
+model or application. Startup can remove unrelated files from the cache
+namespace. Snapshots contain private data.
+With a pack in `<data>/packs/<tag>`, the default is `<data>/conversation-spill`.
+For other locations, set the directory explicitly. Set the spill budget to
+zero to stop new writes. Only parked conversations can survive a restart.
+Save active work separately.
+
+The split reader checks the layers and GPU architecture of every stage before
+restoring. If `auto` chooses another split or changes how much KV stays in
+VRAM, the previous layout is not used. With persistence it still counts toward
+the same disk cap and can be used again if the layout returns before eviction.
+Changing the tokenizer, template, weights or KV format can invalidate files.
+On the Qwen4 main engine, keep the Loop adapter, its JSON file (if present)
+and the external MTP weights with the model. Changing the Loop coda or the
+DFlash2 tap also changes which snapshots the engine can read.
+
+Single-stage files keep their original format. Automatic split snapshots use
+the v3 stage layout with a separate configuration fingerprint. DFlash2 also
+stores a bounded history at the end of the payload. Without its ring log,
+a DFlash2 split stays RAM-only. Caches from the earlier experimental v2
+format cannot be restored.
+
+Manual session files follow the engine's usual rules. The Qwen4 main engine
+can save and restore a layer split in v3 with one request slot and prompt
+caching enabled. Manual saves work independently of the SSD tier.
+
 ## Tuning options
 
 These are engine flags and environment variables. Put flags in the config's `"args"` and variables in its `"env"` object, then
