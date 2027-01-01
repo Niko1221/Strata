@@ -1559,7 +1559,7 @@ class TestStrataMongrelKVServer(unittest.TestCase):
     def test_hydrated_cache_2gib_default_and_lru_stats(self) -> None:
         two_gib = 2 * 1024 * 1024 * 1024
         pol = mk_srv.MongrelKVPolicy(allowed_dirs=("/tmp",))
-        self.assertEqual(mk_srv.MAX_PAGE_BYTES, 256 * 1024 * 1024)
+        self.assertEqual(mk_srv.MAX_PAGE_BYTES, 1024 * 1024 * 1024)
         self.assertEqual(pol.hydrated_cache_max_bytes, two_gib)
         self.assertEqual(pol.gpu_cache_max_bytes, two_gib)
         self.assertNotIn("--mongrel-kv-cache-max-bytes", pol.to_engine_args())

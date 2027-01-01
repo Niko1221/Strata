@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-MAX_PAGE_BYTES = 256 * 1024 * 1024
+MAX_PAGE_BYTES = 1024 * 1024 * 1024
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_HMAC_KEY_FILE_BYTES = 4096
 DEFAULT_STORE_BYTES = 512 * 1024 * 1024
@@ -723,8 +723,15 @@ def _validate_mkkv_summary(
     if mv.ndim != 1 or mv.format != "B":
         mv = mv.cast("B")
     total_len = len(mv)
-    if total_len > mk.MAX_MONGREL_KV_BLOB_BYTES:
-        raise ValueError(f"MKKV blob length {total_len} exceeds {mk.MAX_MONGREL_KV_BLOB_BYTES} bytes")
+    resolve_blob = getattr(mk, "resolve_max_blob_bytes", None)
+    max_blob = int(resolve_blob()) if callable(resolve_blob) else int(mk.MAX_MONGREL_KV_BLOB_BYTES)
+    resolve_decoded = getattr(mk, "resolve_max_decoded_bytes", None)
+    max_decoded = int(resolve_decoded()) if callable(resolve_decoded) else int(mk.MAX_DECODED_BYTES)
+    if total_len > max_blob:
+        raise ValueError(
+            f"MKKV blob length {total_len} exceeds {max_blob} bytes "
+            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
+        )
     if total_len < mk.MKKV_HEADER_BYTES:
         raise ValueError(f"MKKV blob truncated: {total_len} < {mk.MKKV_HEADER_BYTES}-byte header")
 
@@ -895,8 +902,11 @@ def _validate_mkkv_summary(
         if pos + need > total_len:
             raise ValueError(f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}")
         total_decoded_bytes += n_el * 8
-        if total_decoded_bytes > mk.MAX_DECODED_BYTES:
-            raise ValueError(f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {mk.MAX_DECODED_BYTES} bytes")
+        if total_decoded_bytes > max_decoded:
+            raise ValueError(
+                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes "
+                f"(set MONGRELKV_MAX_DECODED_BYTES to override)"
+            )
 
         k_start = pos
         v_start = k_start + k_len

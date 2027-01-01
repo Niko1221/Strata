@@ -143,7 +143,20 @@ mk_status_t mk_mkkv_parse_compat(const uint8_t* data,
         data[6u] != kMkScopeGenericGlobal) {
         return mk_mkkv_parse(data, len, strict_bolt_geometry, out);
     }
-    if (len > MK_MAX_PAGE_BYTES) return MK_ERR_SIZE_LIMIT;
+    size_t max_blob_bytes = static_cast<size_t>(1024ull * 1024ull * 1024ull);
+    uint64_t max_decoded_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+#ifdef MK_MAX_DECODED_BYTES
+    {
+        size_t mb = 0u, md = 0u;
+        mk_status_t lst = mk_resolve_max_page_bytes(&mb);
+        if (lst != MK_OK) return lst;
+        lst = mk_resolve_max_decoded_bytes(&md);
+        if (lst != MK_OK) return lst;
+        max_blob_bytes = mb;
+        max_decoded_bytes = static_cast<uint64_t>(md);
+    }
+#endif
+    if (len > max_blob_bytes) return MK_ERR_SIZE_LIMIT;
     if (strict_bolt_geometry != 0) return MK_ERR_BAD_HEADER;
 
     const auto rd16 = [](const uint8_t* p) noexcept -> uint16_t {
@@ -252,12 +265,12 @@ mk_status_t mk_mkkv_parse_compat(const uint8_t* data,
         }
 
         const uint64_t n_el64 = static_cast<uint64_t>(n_tokens) * n_kv_heads * head_dim;
-        if (n_el64 == 0u || n_el64 > MK_MAX_PAGE_BYTES / 8u) {
+        if (n_el64 == 0u || n_el64 > max_decoded_bytes / 8u) {
             std::free(layers);
             return MK_ERR_SIZE_LIMIT;
         }
         const uint64_t layer_fp32 = n_el64 * 8u;
-        if (layer_fp32 > MK_MAX_PAGE_BYTES - expanded_fp32_bytes) {
+        if (layer_fp32 > max_decoded_bytes - expanded_fp32_bytes) {
             std::free(layers);
             return MK_ERR_SIZE_LIMIT;
         }
@@ -2233,7 +2246,14 @@ MongrelKvStatus mongrelkv_load_and_verify(const MongrelKvPolicy& policy,
         return MongrelKvStatus::InvalidRequest;
     }
 
-    const size_t max_page = std::min<size_t>(policy.max_page_bytes, MK_MAX_PAGE_BYTES);
+    size_t runtime_max_blob = MK_MAX_PAGE_BYTES;
+#ifdef MK_MAX_DECODED_BYTES
+    if (mk_resolve_max_page_bytes(&runtime_max_blob) != MK_OK) {
+        err = "invalid MONGRELKV_MAX_BLOB_BYTES environment override";
+        return MongrelKvStatus::InvalidRequest;
+    }
+#endif
+    const size_t max_page = std::min<size_t>(policy.max_page_bytes, runtime_max_blob);
     const size_t max_inline = std::min<size_t>(policy.max_inline_bytes, max_page);
     const bool manifest_req = policy.manifest_required();
 
@@ -5272,7 +5292,14 @@ MongrelKvStatus MongrelKvHydratedCache::hydrate_mhsp_cached(const MongrelKvPolic
     }
 
     const bool strict_reverify = policy.strict_disk_reverify || env_strict_disk_reverify();
-    const size_t max_page = std::min<size_t>(policy.max_page_bytes, MK_MAX_PAGE_BYTES);
+    size_t runtime_max_blob = MK_MAX_PAGE_BYTES;
+#ifdef MK_MAX_DECODED_BYTES
+    if (mk_resolve_max_page_bytes(&runtime_max_blob) != MK_OK) {
+        err = "invalid MONGRELKV_MAX_BLOB_BYTES environment override";
+        return MongrelKvStatus::InvalidRequest;
+    }
+#endif
+    const size_t max_page = std::min<size_t>(policy.max_page_bytes, runtime_max_blob);
     uint64_t imm_gen = 0u;
     std::string imm_key;
     if (policy.immutable_page_cache && !strict_reverify) {

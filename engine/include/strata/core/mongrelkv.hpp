@@ -50,8 +50,8 @@ enum class MongrelKvFormat : int {
 struct MongrelKvPolicy {
     std::vector<std::string> allowed_dirs;
     bool allow_inline_pages = false;
-    size_t max_inline_bytes = 256u * 1024u * 1024u;
-    size_t max_page_bytes = 256u * 1024u * 1024u;
+    size_t max_inline_bytes = 1024ull * 1024ull * 1024ull;
+    size_t max_page_bytes = 1024ull * 1024ull * 1024ull;
 
     std::string hmac_key;
     bool require_hmac = false;
