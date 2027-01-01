@@ -25,11 +25,8 @@ from safetensors import safe_open
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from _paths import add_gguf_py, converter_dir, gguf_lib  # noqa: E402  (the vendored converter, third_party/strata-gguf-py)
-add_gguf_py()                                           # llama.cpp's converter imports gguf-py itself
-sys.path.insert(0, converter_dir())
 _gguf = gguf_lib()                                      # the dequantizer under test: tools/strata_quants.py
 Q, quants = _gguf.GGMLQuantizationType, _gguf.quants
-from conversion.base import ModelBase  # noqa: E402
 
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
 
@@ -77,6 +74,10 @@ def check_scales(model: pathlib.Path) -> int:
 
 
 def check_experts(model: pathlib.Path, n: int) -> int:
+    add_gguf_py()
+    sys.path.insert(0, converter_dir())
+    from conversion.base import ModelBase
+
     index = json.loads((model / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
     picks = [name for name in sorted(index)
              if ".experts." in name and name.endswith(".weight") and ".mtp." not in name
