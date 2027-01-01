@@ -59,6 +59,25 @@ bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_
                                          const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
                                          uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
                                          uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false, bool dm16 = false, bool r16 = false);
+/// CUDA/HIP: steered (cvec) variants of gr_write_norm_rs_inject and gr_combine_f32_write_norm_rs[_inject].
+bool gr_write_cvec_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld,
+                                  const float* v_l, const float* s_l, const int* on, int mode,
+                                  const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                  uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
+                                  uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
+bool gr_combine_f32_write_cvec_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w,
+                                       const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                       const float* v_l, const float* s_l, const int* on, int mode,
+                                       const float* w_norm_next, float eps, float* rs, uint16_t* xn16,
+                                       int64_t T, void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0,
+                                       bool f16img = false, bool dm16 = false);
+bool gr_combine_f32_write_cvec_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
+                                              const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                              const float* v_l, const float* s_l, const int* on, int mode,
+                                              const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                              uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
+                                              uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false,
+                                              bool dm16 = false);
 /// CUDA (STRATA_PF_DM16): fused FP16-Dm moe_combine + gr_write_norm_rs [+ next-half HC inject].
 bool gr_combine_f16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
