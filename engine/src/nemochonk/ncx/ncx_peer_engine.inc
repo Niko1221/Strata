@@ -117,25 +117,26 @@ void Engine::setup_experts_peer() {
     auto try_init_peer_head = [&]() {};
     const size_t head_est = 0;
 #endif
+    // #12512: plan the peer pool with its FULL capacity first; only reserve room for the 50/50
+    // split LM head when that plan leaves head_est + 128 MiB unused on the peer (never evict
+    // experts for the head: pool mode exists because the experts do not fit). A failed
+    // head-reserved re-plan keeps the full plan. Shared by the explicit --peer-pool path and
+    // the automatic EP-2 -> POOL fallback below.
+    auto plan_pool_prefer_experts = [&](uint64_t cap1) -> bool {
+        if (!ncx::peer_plan_pool(pack, cap1, pp, err)) return false;
+        if (head_est > 0 && pp.bytes[1] <= cap1 && cap1 - pp.bytes[1] >= (uint64_t)head_est + (128ull << 20)) {
+            ncx::PeerPlan pp_head;
+            std::string herr;
+            if (ncx::peer_plan_pool(pack, cap1 - head_est, pp_head, herr)) pp = pp_head;
+        }
+        return true;
+    };
     if (peer_pool) {
-        // #12512: plan the peer pool with its FULL capacity first; only reserve room for the
-        // 50/50 split LM head when that plan leaves head_est + 128 MiB unused on the peer
-        // (never evict experts for the head: pool mode exists because the experts do not fit).
-        uint64_t cap1_exp = cap[1];
-        if (!ncx::peer_plan_pool(pack, cap1_exp, pp, err)) {
+        if (!plan_pool_prefer_experts(cap[1])) {
             std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
             if (strict) std::exit(6);
             one_card("no expert fits in the peer VRAM budget");
             return;
-        }
-        if (head_est > 0 && pp.bytes[1] <= cap[1] && cap[1] - pp.bytes[1] >= head_est + (128ull << 20)) {
-            cap1_exp = cap[1] - head_est;
-            if (!ncx::peer_plan_pool(pack, cap1_exp, pp, err)) {
-                std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
-                if (strict) std::exit(6);
-                one_card("no expert fits in the peer VRAM budget");
-                return;
-            }
         }
         if (!peer->load_peer_only(pack, pp, err)) { std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str()); std::exit(8); }
         peer_own1.swap(pp.owner);
@@ -157,11 +158,14 @@ void Engine::setup_experts_peer() {
         if (!no_auto_pool && cap[1] >= (256ull << 20)) {
             peer.reset();
             peer.reset(new ncx::PeerExperts());
-            uint64_t cap1_pool = (head_est > 0 && cap[1] > head_est + (2ull << 30)) ? (cap[1] - head_est) : cap[1];
             if (peer->init(pack, 0, peer_dev, Tmax, peer_staged, err, /*pool=*/true) &&
-                ncx::peer_plan_pool(pack, cap1_pool, pp, err) &&
+                plan_pool_prefer_experts(cap[1]) &&
                 peer->load_peer_only(pack, pp, err)) {
                 peer_pool = true;
+                // #12860: pool mode is only known here (after the main() default ran with
+                // peer_pool false), so apply the same prefill-chunk default now, keeping an
+                // explicit NCX_PP_CHUNK.
+                if (!std::getenv("NCX_PP_CHUNK")) pp_max = 0;
                 peer_own1.swap(pp.owner);
                 peer_expert_count = (int)std::count(peer_own1.begin(), peer_own1.end(), 1);
                 std::fprintf(stderr, "[ncx] peer: full EP-2 did not fit; auto-switched to PEER-POOL (GPU%d holds %d experts, %.2f GiB; GPU0 builds pool+RAM)\n",
