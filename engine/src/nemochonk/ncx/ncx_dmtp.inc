@@ -232,9 +232,9 @@ bool Engine::load_dmtp(const std::string& path) {
             if (!pack.pread_all(m.ids32k.data(), oi, 32768 * 4)) return false;
         } else if (pack.is_gguf) {
             // Tekken v15 vocabulary ids are frequency-ordered (0..999 control, 1000+ BPE by rank):
-            // 0..32767 provides the exact top-32K base draft vocabulary for GGUF models.
-            m.ids32k.resize(32768);
-            for (int32_t i = 0; i < 32768; ++i) m.ids32k[(size_t)i] = i;
+            // 0..PROXY_BASE-1 provides the exact top-64K base draft vocabulary for GGUF models.
+            m.ids32k.resize((size_t)Mtp::PROXY_BASE);
+            for (int32_t i = 0; i < Mtp::PROXY_BASE; ++i) m.ids32k[(size_t)i] = i;
         } else {
             std::fprintf(stderr, "trunk pack has no draft32k_ids_i32\n");
             return false;
@@ -242,7 +242,7 @@ bool Engine::load_dmtp(const std::string& path) {
 
         int req_ctx = 512;
         if (const char* penv = std::getenv("NCX_MTP_PROXY_CTX")) req_ctx = std::atoi(penv);
-        req_ctx = std::max(512, std::min(65536 - Mtp::PROXY_BASE, ((req_ctx + 31) / 32) * 32));
+        req_ctx = std::max(512, std::min(2048, ((req_ctx + 31) / 32) * 32));
         int rep_ring = 128;
         while ((rep_ring << 1) <= (req_ctx >> 2)) rep_ring <<= 1;
         m.proxy_ctx = req_ctx;

@@ -806,11 +806,11 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
     __shared__ int32_t s_best_tok;
     __shared__ int32_t s_best_row;
 
-    // Each lane holds up to 16 strided candidates from the warp's stripe (up to 2048 tiles = 65536 rows)
-    float lv[16];
-    int32_t lr[16];
+    // Each lane holds up to 18 strided candidates from the warp's stripe (up to 2112 tiles = 67584 rows)
+    float lv[18];
+    int32_t lr[18];
     int nloc = 0;
-    for (int idx = tid; idx < total_cands && nloc < 16; idx += 512) {
+    for (int idx = tid; idx < total_cands && nloc < 18; idx += 512) {
         lv[nloc] = cand_val[idx];
         lr[nloc] = cand_row[idx];
         ++nloc;

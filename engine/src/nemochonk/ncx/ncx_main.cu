@@ -2985,8 +2985,8 @@ struct Engine {
         float *ks_f32 = nullptr, *vs_f32 = nullptr;
         ncx::MtpRingMeta* d_ring_meta = nullptr;
         ncx::MtpRingMeta* h_ring_meta = nullptr;
-        // 2-Bit Unshrunk Proxy Draft Head (32,768 base + configurable dynamic context, default 512 = 384 prompt + 128 reply)
-        static constexpr int PROXY_BASE = 32768;
+        // 2-Bit Unshrunk Proxy Draft Head (65,536 base + configurable dynamic context, default 512 = 384 prompt + 128 reply)
+        static constexpr int PROXY_BASE = 65536;
         int proxy_ctx = 512;
         int proxy_prompt = 384;
         int proxy_rows = PROXY_BASE + 512;
