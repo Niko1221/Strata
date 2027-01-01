@@ -187,7 +187,7 @@ LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads
 LOOP_CHAIN_WORDS = 300           # #10001: consecutive words with no sentence punctuation and no line break
 
 
-_CHAIN_BREAK = re.compile(r"[\n.!?;:()\[\]{}]")
+_CHAIN_BREAK = re.compile(r"[\n.!?;:。！？；：()\[\]{}]")
 
 
 def reasoning_word_chain(text: str, min_words: int = LOOP_CHAIN_WORDS) -> bool:
