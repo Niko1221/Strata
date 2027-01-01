@@ -89,6 +89,11 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K);
 
 #ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+/// True only for the explicit mode 2 prompt shapes with compiled Ada staging support.
+bool dense_i8_ada_prefill(int type, const void* weights, int64_t t, int64_t n, int64_t k);
+#endif
+
 /// Explicit status separating pre-launch unsupport from CUDA launch failures (never mask launch errors as fallback).
 enum class DenseI8PrefillStatus : int {
     Unsupported = 0,

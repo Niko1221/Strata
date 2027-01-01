@@ -416,6 +416,12 @@ void test_prefill_qwen4_and_edges(bool bench, cudaStream_t s) {
         {"q4_kv_q8",    2048,  512, 8},
         {"q4_shdn_q8",   512, 2048, 8},
         {"q4_qkv_q4k",  2048, 8192, 12},
+        {"q4_gate_q5k", 2048, 4096, 13},
+        {"q4_gate_q2k", 2048, 4096, 10},
+        {"q4_gate_iq3s",2048, 4096, 21},
+        {"q4_kv_iq3",   2048,  512, 18},
+        {"q4_kv_iq4nl", 2048,  512, 20},
+        {"q4_kv_iq4xs", 2048,  512, 23},
         {"q4_out_q6k",  4096, 2048, 14},
         {"q4_head_q6k", 2048, 32768, 14},
     };

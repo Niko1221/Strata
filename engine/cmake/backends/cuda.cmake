@@ -335,6 +335,11 @@ macro(strata_cuda_prompt_tests)
       target_link_libraries(dense_i8_tc_test PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
       add_test(NAME dense_i8_tc_test COMMAND dense_i8_tc_test)
       set_tests_properties(dense_i8_tc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      if(STRATA_GEOMETRY STREQUAL "q4_lite")
+        add_test(NAME dense_i8_tc_ada_prefill COMMAND dense_i8_tc_test)
+        set_tests_properties(dense_i8_tc_ada_prefill PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+                             ENVIRONMENT "STRATA_PREFILL_DENSE_I8_TC=2")
+      endif()
       add_test(NAME dense_i8_tc_inplace_q8 COMMAND dense_i8_tc_test --inplace-q8)
       set_tests_properties(dense_i8_tc_inplace_q8 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
         ENVIRONMENT "STRATA_Q8_INPLACE=1;STRATA_Q8_INPLACE_MIN_OUT=640;STRATA_DENSE_I8_TC=1;STRATA_DENSE_I8_TC_MIN_T=1")
