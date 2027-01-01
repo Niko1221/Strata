@@ -5,6 +5,7 @@
 //   * Q4_K: min lanes (sub-block pairs) accumulated the same way with dm = float(dmin) * d_a, and the result is the sum minus their tree (k0+k2)+(k1+k3);
 //   * Q5_1: the min part sum_b m_w * s_a (sequential float), added to the lane sum; Q8_0: the sign of a weight moves onto the activation (-128 wraps).
 #include "kq_dots_avx2.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <immintrin.h>
 
@@ -16,6 +17,22 @@
 #include <atomic>
 #include <cstdio>
 #include <type_traits>
+#endif
+
+#if !defined(STRATA_AVXVNNI)
+#define STRATA_AVXVNNI 0
+#endif
+#if defined(_MSC_VER)
+#define STRATA_KQ_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define STRATA_KQ_NOINLINE __attribute__((noinline))
+#else
+#define STRATA_KQ_NOINLINE
+#endif
+#if STRATA_AVXVNNI && (defined(__GNUC__) || defined(__clang__))
+#define STRATA_KQ_AVXVNNI_FN __attribute__((target("avxvnni")))
+#else
+#define STRATA_KQ_AVXVNNI_FN
 #endif
 
 namespace strata::kernels::cpu::kqd {
@@ -83,6 +100,8 @@ inline float tree4_even(__m256 v) {
 inline __m256i madd_group(__m256i u8, __m256i s8, __m256i scale16) { return _mm256_madd_epi16(_mm256_maddubs_epi16(u8, s8), scale16); }
 inline __m256 acc_step(__m256 acc, float D, __m256i lanes) { return _mm256_fmadd_ps(_mm256_set1_ps(D), _mm256_cvtepi32_ps(lanes), acc); }
 
+#include "kq_dots_avx2_vnni.inl"
+
 }  // namespace
 
 // Opt-in Zen 3 (STRATA_KQ256_ZEN3=1) register-aware multi-token templates (NT=1..8):
@@ -94,6 +113,9 @@ namespace {
 #ifdef STRATA_Q4_LITE
 template<int NT>
 inline void q2k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
+#if STRATA_AVXVNNI
+    if (strata::kernels::cpu::cpu_avxvnni_ok()) { vnni::q2k_dot_t<NT>(xr, nb, act, res); return; }
+#endif
     const __m256i m3 = _mm256_set1_epi8(3);
     const __m128i m4 = _mm_set1_epi8(0x0f);
     const __m256i pick = _mm256_set_epi8(3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2,
@@ -168,6 +190,9 @@ inline void q2k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, fl
 
 template<int NT>
 inline void q3k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
+#if STRATA_AVXVNNI
+    if (strata::kernels::cpu::cpu_avxvnni_ok()) { vnni::q3k_dot_t<NT>(xr, nb, act, res); return; }
+#endif
     const __m256i m3 = _mm256_set1_epi8(3);
     const __m128i m32 = _mm_set1_epi8(32);
     const uint32_t kmask1 = 0x03030303u;
@@ -269,6 +294,9 @@ inline void q3k_rows_chunk_zen3(const uint8_t* w, size_t row_bytes, int nb, cons
 
 template<int NT>
 inline void q4k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
+#if STRATA_AVXVNNI
+    if (strata::kernels::cpu::cpu_avxvnni_ok()) { vnni::q4k_dot_t<NT>(xr, nb, act, res); return; }
+#endif
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
     alignas(32) __m256 acc[NT];
     alignas(32) __m256 accm[NT];
@@ -321,6 +349,9 @@ inline void q4k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, fl
 
 template<int NT>
 inline void q6k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
+#if STRATA_AVXVNNI
+    if (strata::kernels::cpu::cpu_avxvnni_ok()) { vnni::q6k_dot_t<NT>(xr, nb, act, res); return; }
+#endif
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
     const __m256i hmask = _mm256_set1_epi8(0x30);
     const __m256i pick = _mm256_set_epi8(3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2,
@@ -408,6 +439,9 @@ inline __m256i q5_1_codes_zen3(const uint8_t* xb) {
 
 template<int NT>
 inline void q5_1_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
+#if STRATA_AVXVNNI
+    if (strata::kernels::cpu::cpu_avxvnni_ok()) { vnni::q5_1_dot_t<NT>(xr, nb, act, res); return; }
+#endif
 #ifndef STRATA_Q4_LITE
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
     const __m256i bitsel = _mm256_set1_epi64x((long long)0x8040201008040201ull);
@@ -469,8 +503,55 @@ struct alignas(32) Zen3Q4KStrip {
     }
 };
 
+#if STRATA_AVXVNNI
+template<int NT>
+STRATA_KQ_NOINLINE STRATA_KQ_AVXVNNI_FN void q4k_strip_dot_vnni(const uint8_t* xr, int nb, const Zen3Q4KStrip<NT>& y, float* result) {
+    __m256 acc[NT] = {};
+    __m128 corr[NT] = {};
+    const auto lowmask = _mm256_set1_epi8(15);
+    for (int i = 0; i < nb; ++i) {
+        const auto* xb = xr + size_t(i) * sizeof(block_q4_K);
+        const auto h = _mm_loadu_si128((const __m128i*)(xb + offsetof(block_q4_K, scales)));
+        const auto n = _mm_unpackhi_epi32(h, _mm_srli_epi16(h, 4));
+        const auto hi = _mm_or_si128(_mm_and_si128(n, _mm_set1_epi8(15)),
+                                    _mm_and_si128(_mm_srli_epi16(h, 2), _mm_set1_epi8(48)));
+        const auto sm = _mm_unpacklo_epi32(_mm_and_si128(h, _mm_set1_epi8(63)), hi);
+        const auto sc = _mm256_broadcastsi128_si256(sm);
+        const auto mm = _mm_cvtepu8_epi16(_mm_srli_si128(sm, 8));
+        const auto dm = _mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(ld32(xb))));
+        const float dw = _mm_cvtss_f32(dm), dmin = _mm_cvtss_f32(_mm_movehdup_ps(dm));
+        __m256i s[NT] = {};
+        for (int g = 0; g < 4; ++g) {
+            const auto raw = ld256(xb + offsetof(block_q4_K, qs) + 32 * g);
+            const auto w0 = _mm256_and_si256(raw, lowmask);
+            const auto w1 = _mm256_and_si256(_mm256_srli_epi16(raw, 4), lowmask);
+            const auto s0 = _mm256_shuffle_epi8(sc, _mm256_set1_epi16(short(0x8000 + g * 2)));
+            const auto s1 = _mm256_shuffle_epi8(sc, _mm256_set1_epi16(short(0x8001 + g * 2)));
+            for (int t = 0; t < NT; ++t) {
+                s[t] = vnni::dp_group(s[t], w0, y.codes[i][2 * g][t], s0);
+                s[t] = vnni::dp_group(s[t], w1, y.codes[i][2 * g + 1][t], s1);
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float da = y.da[i][t];
+            acc[t] = acc_step(acc[t], dw * da, s[t]);
+            const auto p = _mm_madd_epi16(y.pairs[i][t], mm);
+            corr[t] = _mm_fmadd_ps(_mm_set1_ps(dmin * da), _mm_cvtepi32_ps(p), corr[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        const auto m = _mm_add_ps(corr[t], _mm_movehl_ps(corr[t], corr[t]));
+        const float minimum = _mm_cvtss_f32(_mm_add_ss(m, _mm_movehdup_ps(m)));
+        result[t] = tree8(acc[t]) - minimum;
+    }
+}
+#endif
+
 template<int NT>
 inline void q4k_strip_dot_zen3(const uint8_t* xr, int nb, const Zen3Q4KStrip<NT>& y, float* result) {
+#if STRATA_AVXVNNI
+    if (strata::kernels::cpu::cpu_avxvnni_ok()) { q4k_strip_dot_vnni<NT>(xr, nb, y, result); return; }
+#endif
     __m256 acc[NT] = {};
     __m128 corr[NT] = {};
     const auto lowmask = _mm256_set1_epi8(15);
@@ -578,7 +659,7 @@ inline void q6k_rows_chunk_zen3(const uint8_t* w, size_t row_bytes, int nb, cons
 // Q4_K x Q8_K
 // ============================================================================================================================================
 void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float* res) {
-    if (kq256_zen3_enabled()) {
+    if (kq256_zen3_enabled() || strata::kernels::cpu::cpu_avxvnni_ok()) {
         const uint8_t* xr = (const uint8_t*)x;
         switch (nt) {
             case 1: q4k_dot_zen3_t<1>(xr, nb, act, res); return;
@@ -638,7 +719,7 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
 // Q6_K x Q8_K : 210-byte blocks (ql[128], qh[64], scales[16] int8, d half), bit-identical to dot_q6_K_q8_K_opt
 // ============================================================================================================================================
 void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float* res) {
-    if (kq256_zen3_enabled()) {
+    if (kq256_zen3_enabled() || strata::kernels::cpu::cpu_avxvnni_ok()) {
         const uint8_t* xr = (const uint8_t*)x;
         switch (nt) {
             case 1: q6k_dot_zen3_t<1>(xr, nb, act, res); return;
@@ -707,7 +788,7 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float*
 // Q5_1 x Q8_1 : 24-byte weight blocks (d, m, qh[4], qs[16]) against 36-byte activation blocks (d, s, qs[32])
 // ============================================================================================================================================
 void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, float* res) {
-    if (kq256_zen3_enabled()) {
+    if (kq256_zen3_enabled() || strata::kernels::cpu::cpu_avxvnni_ok()) {
         const uint8_t* xr = (const uint8_t*)x;
         for (int t0 = 0; t0 < nt; t0 += 8) {
             const int n = (nt - t0) < 8 ? (nt - t0) : 8;
@@ -1050,8 +1131,56 @@ struct alignas(32) Q5KInputs {
     }
 };
 
+#if STRATA_AVXVNNI
+template<int NT, int NB>
+STRATA_KQ_NOINLINE STRATA_KQ_AVXVNNI_FN void q5k_dot_vnni(const uint8_t* row, const Q5KInputs<NT, NB>& y, float* result) {
+    static_assert(sizeof(block_q5_K) == 176);
+    __m256 acc[NT] = {};
+    float minimum[NT] = {};
+    const auto low = _mm256_set1_epi8(15), fifth = _mm256_set1_epi8(16);
+    for (int i = 0; i < NB; ++i) {
+        const auto* xb = row + size_t(i) * sizeof(block_q5_K);
+        const auto h = _mm_loadu_si128((const __m128i*)(xb + offsetof(block_q5_K, scales)));
+        const auto n = _mm_unpackhi_epi32(h, _mm_srli_epi16(h, 4));
+        const auto hi = _mm_or_si128(_mm_and_si128(n, _mm_set1_epi8(15)),
+                                    _mm_and_si128(_mm_srli_epi16(h, 2), _mm_set1_epi8(48)));
+        const auto sm = _mm_unpacklo_epi32(_mm_and_si128(h, _mm_set1_epi8(63)), hi);
+        const auto sc = _mm256_broadcastsi128_si256(sm);
+        const auto mm = _mm_cvtepu8_epi16(_mm_srli_si128(sm, 8));
+        const float dw = h2f(ld16(xb)), dmin = h2f(ld16(xb + 2));
+        __m256i s[NT] = {};
+        auto high = ld256(xb + offsetof(block_q5_K, qh));
+        for (int g = 0; g < 4; ++g) {
+            const auto q = ld256(xb + offsetof(block_q5_K, qs) + 32 * g);
+            const auto w0 = _mm256_or_si256(_mm256_and_si256(q, low), _mm256_and_si256(_mm256_slli_epi16(high, 4), fifth));
+            const auto w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 4), low),
+                                            _mm256_and_si256(_mm256_slli_epi16(high, 3), fifth));
+            high = _mm256_srli_epi16(high, 2);
+            const auto s0 = _mm256_shuffle_epi8(sc, _mm256_set1_epi16(short(0x8000 + g * 2)));
+            const auto s1 = _mm256_shuffle_epi8(sc, _mm256_set1_epi16(short(0x8001 + g * 2)));
+            for (int t = 0; t < NT; ++t) {
+                s[t] = vnni::dp_group(s[t], w0, y.code(i, 2 * g, t), s0);
+                s[t] = vnni::dp_group(s[t], w1, y.code(i, 2 * g + 1, t), s1);
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float da = y.scale[i][t];
+            acc[t] = acc_step(acc[t], dw * da, s[t]);
+            const auto p = _mm_madd_epi16(y.pairs[i][t], mm);
+            const auto v = _mm_add_epi32(p, _mm_shuffle_epi32(p, 0x4e));
+            const int sum = _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32(v, 0xb1)));
+            minimum[t] += (dmin * da) * float(sum);
+        }
+    }
+    for (int t = 0; t < NT; ++t) result[t] = tree8(acc[t]) - minimum[t];
+}
+#endif
+
 template<int NT, int NB>
 inline void q5k_dot_zen3(const uint8_t* row, const Q5KInputs<NT, NB>& y, float* result) {
+#if STRATA_AVXVNNI
+    if (strata::kernels::cpu::cpu_avxvnni_ok()) { q5k_dot_vnni<NT, NB>(row, y, result); return; }
+#endif
     static_assert(sizeof(block_q5_K) == 176);
     __m256 acc[NT] = {};
     float minimum[NT] = {};
