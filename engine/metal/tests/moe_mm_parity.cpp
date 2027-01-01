@@ -137,11 +137,16 @@ int main(int argc, char** argv) {
     if (m8_tail) probe.b(27, true);
     const bool k4 = coop_k4(cx);
     if (v3) std::printf("right-input layout: %s\n", k4 ? "runs of 4 k" : "other (per-element decode)");
+    const bool v6_m3 = v6 && !k4 && !V7GU && !V7DN;
     if (v6) {   // the ragged-tile kernels: names carry MS, TN, TK, SG (TM is the plan's 16-row padding)
+        if (v6_m3 && !tile_given) {
+            TN = 32; TK = 64; SG = 4;
+            DTN = 64; DTK = 64; DSG = 4;
+        }
         const std::string tl6 = std::to_string(MS) + "_" + std::to_string(TN) + "_" + std::to_string(TK) + "_" + std::to_string(SG);
         const std::string dtl6 = std::to_string(MS) + "_" + std::to_string(DTN) + "_" + std::to_string(DTK) + "_" + std::to_string(DSG);
-        v6_gu = "mm_gu6_" + std::to_string(gu) + "_" + tl6;
-        v6_dn = "mm_down6_" + std::to_string(dn) + "_" + dtl6;
+        v6_gu = (v6_m3 ? "mm_gu6_m3_" : "mm_gu6_") + std::to_string(gu) + "_" + tl6;
+        v6_dn = (v6_m3 ? "mm_down6_m3_" : "mm_down6_") + std::to_string(dn) + "_" + dtl6;
         // v7: MM_V7GU / MM_V7DN = TN -> the row-split kernels, MS simdgroups, grid x = N / TN
         if (V7GU) v6_gu = "mm_gu7_" + std::to_string(gu) + "_" + std::to_string(MS) + "_" + std::to_string(V7GU);
         if (V7DN) v6_dn = "mm_down7_" + std::to_string(dn) + "_" + std::to_string(MS) + "_" + std::to_string(V7DN);
@@ -157,8 +162,8 @@ int main(int argc, char** argv) {
                   pgat = cx.pipeline(lib, "mm_gather");
     // the two grids mm_scan publishes for the GEMMs of one layer: the tile's TN (and, for v3, its SG) decides them
     MmPlanArgs pa{(uint32_t)nent, TOPK, (uint32_t)NE, (uint32_t)(v6 ? MS : TM), (uint32_t)nblk,
-                  (uint32_t)(N_FF / (v3 ? TN * SG : TN)),
-                  (uint32_t)(N_EMBD / (v3 ? DTN * DSG : v2 ? DTN : TN))};
+                  (uint32_t)(N_FF / ((v3 && !v6_m3) ? TN * SG : TN)),
+                  (uint32_t)(N_EMBD / ((v3 && !v6_m3) ? DTN * DSG : v2 ? DTN : TN))};
     auto encode = [&](int layer, std::vector<mtl::Dispatch>& ds, bool plan, bool gemm) {
         if (plan) {
             const uint32_t nclr = maxrows;
@@ -179,11 +184,11 @@ int main(int argc, char** argv) {
             mtl::Dispatch g; g.p = &pgu;
             if (v2 || v3) g.args = {mtl::Arg::B(W), mtl::Arg::B(XS), mtl::Arg::B(HS), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
             else g.args = {mtl::Arg::B(W), mtl::Arg::B(x), mtl::Arg::B(H), mtl::Arg::B(stok), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
-            g.grid[0] = N_FF / (v3 ? TN * SG : TN); g.grid[1] = meta.as<uint32_t>()[0]; g.tg[0] = 32 * SG;
+            g.grid[0] = N_FF / ((v3 && !v6_m3) ? TN * SG : TN); g.grid[1] = meta.as<uint32_t>()[0]; g.tg[0] = 32 * SG;
             if (v6 && V7GU) { g.grid[0] = N_FF / V7GU; g.tg[0] = 32 * MS; }
             ds.push_back(g);
             mtl::Dispatch d; d.p = &pdn; d.args = {mtl::Arg::B(W), mtl::Arg::B(v2 || v3 ? HS : H), mtl::Arg::B(YE), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
-            d.grid[0] = N_EMBD / (v3 ? DTN * DSG : v2 ? DTN : TN); d.grid[1] = meta.as<uint32_t>()[0]; d.tg[0] = 32 * ((v2 || v3) ? DSG : SG);
+            d.grid[0] = N_EMBD / ((v3 && !v6_m3) ? DTN * DSG : v2 ? DTN : TN); d.grid[1] = meta.as<uint32_t>()[0]; d.tg[0] = 32 * ((v2 || v3) ? DSG : SG);
             if (v6 && V7DN) { d.grid[0] = N_EMBD / V7DN; d.tg[0] = 32 * MS; }
             ds.push_back(d);
             const uint32_t ca[4] = {(uint32_t)T, (uint32_t)N_EMBD, TOPK, 0};

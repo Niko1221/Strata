@@ -32,14 +32,16 @@ inline MoeTile dn2_tile(int t) {
     return {t == ref::IQ4_NL || t == ref::Q5_1 || t == ref::Q5_0 || t == ref::Q8_0 ? "_16_64_32_2" : "_16_64_16_2", 64};
 }
 
-// M1-M4 (!COOP_K4) ragged-tile v6 (mm_scan6 + mm_gu6_m3_F_4_32_64_4 / mm_down6_m3_F_4_64_64_4): contiguous formats with TAB==1
+// M1-M4 (!COOP_K4) ragged-tile v6 (mm_scan6 + mm_gu6_m3_F_4_32_64_4 / mm_down6_m3_F_4_64_64_4)
 inline bool gu6_m3_ok(int t) {
     return t == ref::Q3_K || t == ref::Q2_K || t == ref::Q2_0 || t == ref::IQ4_XS || t == ref::Q8_0 ||
-           t == ref::NVFP4 || t == ref::Q4_K || t == ref::Q5_K;
+           t == ref::NVFP4 || t == ref::Q4_K || t == ref::Q5_K ||
+           t == ref::IQ3_S || t == ref::IQ3_XXS || t == ref::IQ2_XS || t == ref::IQ2_S || t == ref::IQ2_XXS;
 }
 inline bool dn6_m3_ok(int t) {
     return t == ref::Q3_K || t == ref::Q2_K || t == ref::Q2_0 || t == ref::IQ4_XS || t == ref::Q8_0 ||
-           t == ref::IQ4_NL || t == ref::Q5_0 || t == ref::Q5_1 || t == ref::NVFP4 || t == ref::Q4_K;
+           t == ref::IQ4_NL || t == ref::Q5_0 || t == ref::Q5_1 || t == ref::NVFP4 || t == ref::Q4_K ||
+           t == ref::IQ3_S || t == ref::IQ3_XXS || t == ref::IQ2_XS || t == ref::IQ2_S || t == ref::IQ2_XXS;
 }
 
 // the v3 (M5, COOP_K4) tiles: the gate/up GEMM covers SG simdgroups per threadgroup on top of TN columns, the down
