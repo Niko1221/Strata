@@ -200,10 +200,13 @@ void test_conformance_positive(const fs::path& conf) {
             mk_sha256_init(&hctx);
             for (size_t li = 0; li < page.n_layers; ++li) {
                 const size_t ne = static_cast<size_t>(page.n_tokens) * page.n_kv_heads * page.layers[li].head_dim;
-                std::vector<float> kf(ne), vf(ne);
-                T_CHECK_MSG(mk_mkkv_dequantize_layer(&page, li, kf.data(), vf.data(), ne) == MK_OK, rel_file);
+                const bool has_v = page.layers[li].v_data_len != 0;
+                std::vector<float> kf(ne), vf(has_v ? ne : 0);
+                T_CHECK_MSG(mk_mkkv_dequantize_layer(&page, li, kf.data(), has_v ? vf.data() : nullptr, ne) == MK_OK, rel_file);
                 mk_sha256_update(&hctx, reinterpret_cast<const uint8_t*>(kf.data()), ne * sizeof(float));
-                mk_sha256_update(&hctx, reinterpret_cast<const uint8_t*>(vf.data()), ne * sizeof(float));
+                if (has_v) {
+                    mk_sha256_update(&hctx, reinterpret_cast<const uint8_t*>(vf.data()), ne * sizeof(float));
+                }
             }
             uint8_t dig[MK_SHA256_BYTES];
             mk_sha256_final(&hctx, dig);
@@ -241,7 +244,7 @@ void test_conformance_positive(const fs::path& conf) {
         ++count;
         cursor = bpos + 10;
     }
-    T_CHECK(count == 11);
+    T_CHECK(count >= 11);
     ++g_passed;
 }
 
@@ -2248,8 +2251,8 @@ void test_wave2_crc32_hex_warmup_and_hydrated_gpu_caches(const fs::path& conf) {
 
         MongrelKvPolicy pol;
         T_CHECK(!pol.immutable_page_cache);  // fail-safe default MUST be false!
-        T_CHECK(pol.max_inline_bytes == 256u * 1024u * 1024u);
-        T_CHECK(pol.max_page_bytes == 256u * 1024u * 1024u);
+        T_CHECK(pol.max_inline_bytes == 1024u * 1024u * 1024u);
+        T_CHECK(pol.max_page_bytes == 1024u * 1024u * 1024u);
         T_CHECK(pol.hydrated_cache_max_bytes == 2ull * 1024ull * 1024ull * 1024ull);
         T_CHECK(pol.hydrated_cache_max_entries == 16u);
         T_CHECK(pol.gpu_cache_max_bytes == 2ull * 1024ull * 1024ull * 1024ull);

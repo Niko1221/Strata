@@ -23481,7 +23481,8 @@ int main(int argc, char** argv) {
             ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
 #endif
                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
-                           draft_stage_kv(n_st ? n_st - 1 : 0, n_st, mtp_first, use_mtp, mtp.kv_state()), true, "", false, live_cache_salt};
+                           draft_stage_kv(n_st ? n_st - 1 : 0, n_st, mtp_first, use_mtp, mtp.kv_state()), true, "", false};
+            src.cache_salt = live_cache_salt;
             for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
 #ifdef STRATA_Q4_TP2
             if (tp2_active) src.stage_sessions.push_back(&ss1);
@@ -23502,7 +23503,7 @@ int main(int argc, char** argv) {
         // held in place (side_preserve) comes back and overwrites it.  Its next turn then continues from here instead of
         // reading the whole prompt from token 0.
         auto park_aside = [&] {
-            if (!conversations.enabled() || !live_ok || live.empty()) return;   // no cache, or no valid state to park
+            if (!conversations.enabled() || !live_ok || live.empty() || live_mongrel_kv_isolated) return;   // no cache, or no valid state to park
             // What to park: the session as it stands.  with_reuse is false because the K/V retained from the last park
             // belongs to the long conversation: it must be neither used for this image nor replaced by it.
 #ifdef STRATA_WITH_LOOP
@@ -23512,6 +23513,7 @@ int main(int argc, char** argv) {
 #endif
                            use_mtp ? &mtp.kv_state() : nullptr, nullptr, /*with_reuse=*/false, " (a side request)",
                            /*to_disk=*/false, /*aside=*/true};
+            src.cache_salt = live_cache_salt;
             // Best effort: a failure costs this conversation's reuse and nothing else.  It is logged, and `err` is cleared so
             // that nothing after this takes it for an error of its own.
             std::string why;
@@ -28264,7 +28266,8 @@ int main(int argc, char** argv) {
 #endif
                            (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
                            batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
-                           " from slot " + std::to_string(b), false, sl.cache_salt};
+                           " from slot " + std::to_string(b), false};
+            src.cache_salt = sl.cache_salt;
             for (size_t k = 1; k < bslot_ss.size(); ++k) src.stage_sessions.push_back(bslot_ss[k][(size_t) b].get());
             try {
                 if (park_source(src, 0)) return;
