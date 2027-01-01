@@ -199,6 +199,56 @@ class ServeParityTest(unittest.TestCase):
         self.assertIn("penalty_present=1.2", keys)
         self.assertIn("penalty_last_n=64", keys)
 
+    def test_cache_prompt_false_and_ignore_eos_reach_the_engine(self):
+        from serve import server
+        keys = lambda sampling: server.StrataEngine.sampling_keys(sampling, muse=True)
+        self.assertEqual(keys({"cache_prompt": False}), " cache_prompt=0")
+        for sampling in ({}, {"cache_prompt": True}, {"cache_prompt": None}):
+            self.assertEqual(keys(sampling), "")
+        self.assertIn("ignore_eos=1", keys({"ignore_eos": True}))
+        self.assertNotIn("ignore_eos=1", keys({"ignore_eos": False}))
+
+    def test_logprobs_allowed_when_engine_advertises_support(self):
+        from serve.server import StrataEngine
+        engine = type("E", (), {"muse_engine": True, "info": {"logprobs": "1"}})()
+        K.refuse(engine, {"logprobs": True, "top_logprobs": 5})
+        K.refuse(engine, {"logprobs": 20})
+        with self.assertRaises(ValueError):
+            K.refuse(engine, {"logit_bias": {"1": 2}})
+        keys = StrataEngine.sampling_keys({"logprobs": 5, "allowed_token_ids": [10, 20]}, muse=True)
+        self.assertIn("logprobs=5", keys)
+        self.assertIn("allowed=10,20", keys)
+
+    def test_vram_reserve_profile_and_binary_probe_12760(self):
+        """#12760: ui_resource_profile='work' and explicit vram_reserve_mib forward --vram-reserve-mib when supported."""
+        import tempfile
+        from strata_control import glimmer_family as gf
+        self.assertEqual(gf.vram_reserve_mib("work", 16.0), 1536)
+        self.assertEqual(gf.vram_reserve_mib("work", 24.0), 1024)
+        self.assertEqual(gf.vram_reserve_mib("work", 16.0, headless=True), 0)
+        self.assertEqual(gf.vram_reserve_mib("work", 16.0, unified=True), 0)
+        self.assertEqual(gf.vram_reserve_mib("performance", 16.0, display_floor=True), 512)
+        self.assertEqual(gf.vram_reserve_mib("work", 16.0, user_mib=2048), 2048)
+        self.assertEqual(gf.vram_reserve_mib("work", 16.0, user_mib=0), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            new_exe = Path(td) / "strata-glimmer-new"
+            old_exe = Path(td) / "strata-glimmer-old"
+            new_exe.write_bytes(b"ELF\x00--vram-reserve-mib\x00--slot-cache-mib\x00")
+            old_exe.write_bytes(b"ELF\x00--slot-cache-mib\x00")
+
+            cfg_work = {"arch": "muse-glimmer", "args": ["--model", "m.gguf"], "ui_resource_profile": "work"}
+            got_new = K.engine_args(cfg_work, exe=str(new_exe), announce=False)
+            self.assertEqual(got_new[-2:], ["--vram-reserve-mib", "1536"])
+            got_old = K.engine_args(cfg_work, exe=str(old_exe), announce=False)
+            self.assertNotIn("--vram-reserve-mib", got_old)
+
+            cfg_user = {"arch": "muse-glimmer", "args": ["--model", "m.gguf"], "vram_reserve_mib": 2048}
+            self.assertEqual(K.engine_args(cfg_user, exe=str(new_exe), announce=False)[-2:], ["--vram-reserve-mib", "2048"])
+            cfg_zero = {"arch": "muse-glimmer", "args": ["--model", "m.gguf"], "ui_resource_profile": "work",
+                        "user_args": ["--vram-reserve-mib", "0"]}
+            self.assertEqual(K.engine_args(cfg_zero, exe=str(new_exe), announce=False)[-2:], ["--vram-reserve-mib", "0"])
+
     def test_executable_only_muse_config_sets_arch_and_avoids_qwen_defaults(self):
         from serve import server
         from serve.server_parts import http_api
@@ -317,6 +367,57 @@ class ServeParityTest(unittest.TestCase):
                     os.environ.pop("TEMP", None)
                 else:
                     os.environ["TEMP"] = old_temp
+
+
+class CachePromptLineTest(unittest.TestCase):
+    """#11537: cache_prompt from the HTTP request to the GEN line the engine process reads."""
+    ENGINE = (
+        "import sys\n"
+        "log = open(sys.argv[sys.argv.index('--record') + 1], 'a', encoding='utf-8')\n"
+        "print('READY 4096 stop', flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    if line.strip() == 'QUIT':\n"
+        "        break\n"
+        "    if line.startswith('GEN '):\n"
+        "        print(line.strip(), file=log, flush=True)\n"
+        "        print('T 120', flush=True)\n"
+        "        print('DONE 1 5 1 1 stop 0 0 0', flush=True)\n")
+
+    def test_only_false_is_sent(self):
+        import json
+        import tempfile
+        import urllib.request
+        from unittest import mock
+        from serve import server
+        from serve.frontend import ChatTemplate
+        with tempfile.TemporaryDirectory() as tmp:
+            script, record = Path(tmp) / "engine.py", Path(tmp) / "gen.txt"
+            script.write_text(self.ENGINE, encoding="utf-8")
+            real = server.subprocess.Popen
+            with mock.patch.object(server.subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+                engine = server.StrataEngine("strata-glimmer", ["--record", str(record)], muse=True)
+            try:
+                svc = server.Service(engine, server.ByteTokenizer(), ChatTemplate(TERMINAL / "serve/chat_template.jinja"))
+                httpd = server.serve(svc, port=0)
+                try:
+                    for path in ("/v1/chat/completions", "/v1/messages"):
+                        for extra, sent in (({}, 0), ({"cache_prompt": True}, 0), ({"cache_prompt": False}, 1)):
+                            with self.subTest(path=path, extra=extra):
+                                record.write_text("", encoding="utf-8")
+                                body = {"model": "x", "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}], **extra}
+                                req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}{path}", json.dumps(body).encode(),
+                                                             {"Content-Type": "application/json"})
+                                with urllib.request.urlopen(req, timeout=30) as r:
+                                    r.read()
+                                lines = record.read_text(encoding="utf-8").splitlines()
+                                self.assertEqual(len(lines), 1)
+                                self.assertEqual(lines[0].split().count("cache_prompt=0"), sent)
+                                self.assertEqual(lines[0].count("cache_prompt"), sent)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                engine.close()
 
 if __name__ == "__main__":
     unittest.main()

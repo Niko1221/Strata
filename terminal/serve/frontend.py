@@ -110,6 +110,8 @@ class ChatTemplate:
             from serve import muse_dialect
             # Muse emits {{ bos_token }} itself; its tokenizer does not auto-prepend it.
             env.globals["bos_token"] = "<|begin_of_text|>"
+            env.filters["muse_exact_text"] = muse_dialect.exact_text
+            self.source = muse_dialect.exact_text_template(self.source)
             flat = muse_dialect.flat_tool_template(self.source)
             if flat is not None:
                 self._muse_flat = env.from_string(flat)
@@ -635,10 +637,12 @@ VISION_TAGS = {"<|vision_start|>": "\U000F0E03", "<|image_pad|>": "\U000F0E04", 
 # one handed the model the real call / tool-result marker in the same way (found by 47Hunter47 in #2026).  The template
 # writes the tool-result markers around a tool message itself; only the text inside a message is marked.
 TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", "<tool_response>": "\U000F0E09",
-                     "</tool_response>": "\U000F0E0A"}
+                     "</tool_response>": "\U000F0E0A", "｜DSML｜": "\U000F0E0B",
+                     "<dsml:": "\U000F0E0C", "</dsml:": "\U000F0E0D"}
 LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
 CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
+_LITERAL_ESC = "\U000F0E00"  # escapes any pre-existing sentinel PUA char in message text before marking
 
 
 def literal_tags(controls) -> dict[str, str]:
@@ -652,19 +656,38 @@ def literal_tags(controls) -> dict[str, str]:
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
-def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
+def _escape_sentinels(text: str, sentinels: frozenset[str]) -> str:
+    """Prefix pre-existing sentinel PUA characters in user/tool text with `_LITERAL_ESC` so `unmark_think_literals`
+    restores them verbatim instead of expanding them into a literal tag."""
+    if not text or text.isascii():
+        return text
+    if _LITERAL_ESC in text:
+        text = text.replace(_LITERAL_ESC, _LITERAL_ESC + _LITERAL_ESC)
+    if any(ch in text for ch in sentinels):
+        out = []
+        for ch in text:
+            if ch in sentinels:
+                out.append(_LITERAL_ESC)
+            out.append(ch)
+        return "".join(out)
+    return text
+
+
+def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS, sentinels: frozenset[str] | None = None) -> str:
+    if sentinels:
+        text = _escape_sentinels(text, sentinels)
     for tag, mark in tags.items():
         text = text.replace(tag, mark)
     return text
 
 
-def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
+def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS, sentinels: frozenset[str] | None = None):
     if isinstance(v, str):
-        return _mark(v, tags)
+        return _mark(v, tags, sentinels)
     if isinstance(v, dict):
-        return {k: _mark_deep(x, tags) for k, x in v.items()}
+        return {k: _mark_deep(x, tags, sentinels) for k, x in v.items()}
     if isinstance(v, list):
-        return [_mark_deep(x, tags) for x in v]
+        return [_mark_deep(x, tags, sentinels) for x in v]
     return v
 
 
@@ -689,7 +712,7 @@ def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
 
 
-def _keep_tool_result_wrap(content, tags: dict[str, str]):
+def _keep_tool_result_wrap(content, tags: dict[str, str], sentinels: frozenset[str] | None = None):
     """A user message whose whole text is <tool_response>...</tool_response> (a client that formats a tool result the way
     the template does for a tool message) keeps that outer pair as the markers - the template tells such a turn from a
     real question by exactly that pair - and only the text inside is marked.  None: not such a message."""
@@ -698,9 +721,9 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     def wrap(text: str, first: bool, last: bool) -> str:
         i = text.index(o) + len(o) if first else 0
         j = text.rindex(c) if last else len(text)
-        head = _mark(text[:i - len(o)], tags) + o if first else ""
-        tail = c + _mark(text[j + len(c):], tags) if last else ""
-        return head + _mark(text[i:j], tags) + tail
+        head = _mark(text[:i - len(o)], tags, sentinels) + o if first else ""
+        tail = c + _mark(text[j + len(c):], tags, sentinels) if last else ""
+        return head + _mark(text[i:j], tags, sentinels) + tail
 
     if isinstance(content, str):
         body = content.strip()
@@ -720,13 +743,15 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     if len(content) == 1:
         return [{**content[0], "text": wrap(texts[0], True, True)}]
     return ([{**content[0], "text": wrap(texts[0], True, False)}] +
-            [_mark_deep(x, tags) for x in content[1:-1]] +
+            [_mark_deep(x, tags, sentinels) for x in content[1:-1]] +
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 
-def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
+def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS, *, force: bool = False):
     """(value, changed): a JSON structure (a tool list, a response schema) with every literal control tag marked in its string VALUES and in its dict KEYS.  mark_think_literals marks
     values only; a property named like a control token would still become the control token when the prompt is encoded with the literals parsed."""
+    sentinels = frozenset(tags.values())
+
     def has(v):
         if isinstance(v, str):
             return any(tag in v for tag in tags)
@@ -738,25 +763,27 @@ def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
 
     def mark(v):
         if isinstance(v, str):
-            return _mark(v, tags)
+            return _mark(v, tags, sentinels)
         if isinstance(v, dict):
             return {mark(k): mark(x) for k, x in v.items()}
         if isinstance(v, list):
             return [mark(x) for x in v]
         return v
-    return (mark(value), True) if has(value) else (value, False)
+    return (mark(value), True) if (force or has(value)) else (value, False)
 
 
-def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
+def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS,
+                        *, force: bool = False):
     """#537: (messages, tools) with every literal <think> / </think> (#554: and vision marker) in their text swapped for
     LITERAL_TAGS' marks (or `tags`': literal_tags() adds the control tokens' texts), and
     whether there was one (None: no change, the same objects back - a prompt without them renders as it always did).
     An assistant message whose content opens with a whole <think>...</think> block (clients that send the reasoning
     inline) keeps that one block as the model's markers, as before. An assistant's thinking is a field a client reads
     back as text, so its tool tags are marked like any other role's."""
-    if not _has_tag(messages, tags) and not _has_tag(tools, tags):
+    if not force and not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
+    sentinels = frozenset(tags.values())
     own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
     for m in messages:
         m = dict(m)
@@ -767,18 +794,20 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
             if k == "role":
                 continue
             # (its thinking is private text: a tag in it is what the model wrote about, never markup)
-            m[k] = _mark_deep(v, tags if assistant and k == "reasoning_content" else mine)
+            m[k] = _mark_deep(v, tags if assistant and k == "reasoning_content" else mine, sentinels)
         if m.get("role") == "user":
-            kept = _keep_tool_result_wrap(content, tags)
+            kept = _keep_tool_result_wrap(content, tags, sentinels)
             if kept is not None:
                 m["content"] = kept
         if m.get("role") == "assistant" and isinstance(content, str) and content.lstrip().startswith("<think>") \
                 and "</think>" in content:
             i, j = content.index("<think>") + len("<think>"), content.index("</think>")
-            m["content"] = (content[:i] + _mark(content[i:j], own) + "</think>" +
-                            _mark(content[j + len("</think>"):], own))
+            # Inside inline <think>...</think> apply the full `tags` map (matching `reasoning_content`);
+            # keep `own` after `</think>` so raw tool-call replay stays intact.
+            m["content"] = (_escape_sentinels(content[:i], sentinels) + _mark(content[i:j], tags, sentinels)
+                            + "</think>" + _mark(content[j + len("</think>"):], own, sentinels))
         out.append(m)
-    return out, _mark_deep(tools, tags), True
+    return out, _mark_deep(tools, tags, sentinels), True
 
 
 _THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
@@ -788,15 +817,24 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
     marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
+    if _LITERAL_ESC in prompt:
+        mark_pat = re.escape(_LITERAL_ESC) + "(.)|" + "|".join(map(re.escape, marks))
+        mark_re = re.compile(mark_pat, re.S)
+    else:
+        mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
     out, spans, pos, n = [], [], 0, 0
     for m in mark_re.finditer(prompt):
         out.append(prompt[pos:m.start()])
         n += m.start() - pos
-        tag = marks[m.group(0)]
-        out.append(tag)
-        spans.append((n, n + len(tag)))
-        n += len(tag)
+        esc = m.group(1) if m.lastindex else None
+        if esc is not None:
+            out.append(esc)
+            n += len(esc)
+        else:
+            tag = marks[m.group(0)]
+            out.append(tag)
+            spans.append((n, n + len(tag)))
+            n += len(tag)
         pos = m.end()
     out.append(prompt[pos:])
     return "".join(out), spans
@@ -2130,6 +2168,18 @@ def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
     return ToolCall(name=obj["name"], arguments=args) if isinstance(args, dict) else None
 
 
+def _finite(text: str) -> float:
+    n = float(text)
+    if not math.isfinite(n):
+        raise ValueError("not a JSON number")
+    return n
+
+
+def strict_json(text: str):
+    """json.loads, but ValueError for NaN, Infinity and 1e999 at any depth: written back they are not JSON (#11144)."""
+    return json.loads(text, parse_float=_finite, parse_constant=_finite)
+
+
 LENIENT_MAX = 1 << 20           # the longest value lenient_json will try (it is a python loop)
 
 
@@ -2202,7 +2252,7 @@ class _Lenient:
         self.i = m.end()
         if m.group() in self._WORDS:
             return self._WORDS[m.group()]
-        return json.loads(m.group())            # a number, or ValueError
+        return (json.loads if self.cut_ok else strict_json)(m.group())            # a number, or ValueError
 
     def obj(self, depth: int):
         self.i += 1
@@ -2366,7 +2416,7 @@ def coerce_value(value: str, declared, notes: list | None = None):
     if declared is not None and not _declares(declared, "string") and (not s or s.lower() in ("null", "none")):
         return None if _declares(declared, "null") else _SKIP
     try:
-        v = json.loads(value)
+        v = strict_json(value)
     except ValueError:
         if not _declares(declared, "string"):
             # Python-form numbers JSON refuses (+10, 010, .5) are the declared integer / number
@@ -2391,7 +2441,7 @@ def coerce_value(value: str, declared, notes: list | None = None):
         v = sanitize_json_value(v)
     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
         try:
-            return sanitize_json_value(json.loads(v))
+            return sanitize_json_value(strict_json(v))
         except ValueError:
             return coerce_value(v, declared, notes)
     return v
@@ -2818,6 +2868,8 @@ class OutputParser:
             if isinstance(name, str) and name:
                 for prefix in ("tools.", "functions.", "default_api."):
                     aliases.setdefault(prefix + name, set()).add(name)
+                # Muse-Glimmer sometimes writes the tool's name as its own namespace: `to=run`, then `invoke name="run.run"`.
+                aliases.setdefault(f"{name}.{name}", set()).add(name)
         # A client that declares MCP tools as `mcp__server__tool` next to plain tools (`web_fetch`, `memory`): Qwen carries
         # the prefix over to a plain tool (`mcp__web_fetch`), drops it from an MCP tool (`server__tool`), or keeps it and
         # drops the server (`mcp__tool`, the #5281 last segment with its prefix).  Spellings of a declared name, under the
@@ -3733,10 +3785,16 @@ class OutputParser:
         close reasoning directly without running the text-quoting heuristic on that token."""
         if not is_special or THINK_END not in piece:
             return self.feed(piece)
+        # #12756: flush any buffered _prefixed() tail before a real special </think> token and skip _prefixed()
+        # re-holding on this call so the special </think> is never tucked back into _held with is_special stripped.
+        if self._held:
+            self.buf += self._held
+            self._held = ""
+        self.buf += piece
         prev = self._special_think_tail
         self._special_think_tail = len(piece) - piece.index(THINK_END)
         try:
-            return self.feed(piece)
+            return self._feed()
         finally:
             self._special_think_tail = prev
 
@@ -4644,15 +4702,19 @@ class MuseOutputParser(JsonOutputParser):
     the base parser reads in recovery mode."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 recover: bool = True, declared_only: bool = False, deferred: bool = False,
                  parse_tools: bool = True):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import muse_dialect
-        self._dialect = muse_dialect.MuseDialect(tools if parse_tools else None, parse_tools=parse_tools)
+        self._dialect = muse_dialect.MuseDialect(tools if parse_tools else None, parse_tools=parse_tools,
+                                                 stream_args=stream_tools and parse_tools,
+                                                 aliases=self.aliases if parse_tools else None,
+                                                 recover=recover)
+        self._reset_live()
         self.wrap_up = muse_dialect.WRAP_UP                 # close to=self and open to=user at the budget
         self.wrap_up_short = muse_dialect.WRAP_UP_SHORT
-        self.wrap_up_for_force = muse_dialect.EOM           # a forced call opens its own recipient instead of to=user
+        self.wrap_up_for_force = muse_dialect.EOM + muse_dialect._START  # reopen assistant header before forced ` to=NAME` (#11555)
 
     @classmethod
     def tool_call_openers(cls) -> tuple[str, ...]:               # the dialect's own call wrappers
@@ -4675,39 +4737,125 @@ class MuseOutputParser(JsonOutputParser):
         return self._dialect.state in ("reasoning", "content")
 
     @property
+    def unread_tool_channel_chars(self) -> int:
+        return self._dialect.unread_tool_channel_chars
+
+    @property
     def clean(self) -> bool:
         """A safe place to close the reasoning channel: nothing held, and either between channels or inside
         `to=self` with no partial tag/value waiting."""
-        return super().clean and not self._dialect.buf and self._dialect.state in ("lead", "reasoning")
+        return super().clean and self._live_call is None and not self._dialect.buf and self._dialect.state in ("lead", "reasoning")
 
     @property
     def force_open(self) -> bool:
         """A forced call opens here: any channel boundary, the answer channel included (the base parser's own state
         stays "content", so `clean` alone never allows it there).  Never in the middle of a call."""
-        return super().clean and not self._dialect.buf and self._dialect.state in ("lead", "reasoning", "content")
+        return super().clean and self._live_call is None and not self._dialect.buf and self._dialect.state in ("lead", "reasoning", "content")
 
-    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+    def _reset_live(self) -> None:
+        self._live_call: ToolCall | None = None
+        self._live_in_code = self._live_skip = False
+        self._live_first, self._live_emitted = True, set()
+
+    def _flush_buf(self, out: list[Event]) -> None:
+        if self.state == "content" and (self.buf or self._held):
+            out.append(Event("content", self._track(self.buf + self._held)))
+            self.buf = self._held = ""
+
+    def _buf_in_code(self) -> bool:
+        snap = self._snap()
+        if self.state == "content" and (self.buf or self._held):
+            self._track(self.buf + self._held)
+        in_code = self._in_code()
+        self._restore(snap)
+        return in_code
+
+    def _open_live_call(self, raw_name: str, out: list[Event]) -> None:
+        raw_name = raw_name.strip()
+        name, in_code = self.aliases.get(raw_name, raw_name), self._buf_in_code()
+        self._reset_live()
+        self._live_in_code = in_code
+        if self.state == "content" and not in_code and "<" not in raw_name and (self._callable(raw_name) or self._callable(name)):
+            if (pending := self.buf + self._held).strip():
+                out.append(Event("content", self._track(pending.rstrip("\n"))))
+            self.buf, self._held, self._live_call = "", "", ToolCall(name=name, arguments={})
+            out.extend((Event("tool_start", call=self._live_call), Event("tool_args", "{", call=self._live_call)))
+
+    def _stream_live_str(self, kind: str, chunk, out: list[Event]) -> None:
+        if self._live_call is None:
+            return
+        if kind == "call_str_start":
+            self._live_skip = bool(self.display_filter and self.display_filter.is_display_field(chunk))
+            if not self._live_skip:
+                out.append(Event("tool_args", ("" if self._live_first else ",") + json.dumps(chunk, ensure_ascii=False) + ':"', call=self._live_call))
+                self._live_first = False
+                self._live_emitted.add(chunk)
+            return
+        if self._live_skip:
+            self._live_skip = kind != "call_str_end"
+            return
+        if tail := (json.dumps(chunk, ensure_ascii=False)[1:-1] if kind == "call_str_chunk" else '"'):
+            out.append(Event("tool_args", tail, call=self._live_call))
+
+    def _finish_live_call(self, calls: list[str], raw_block: str, streamed: dict[str, str], out: list[Event]) -> None:
+        in_code, first, live, emitted = self._live_in_code, self._live_first, self._live_call, self._live_emitted
+        self._reset_live()
+        if live is None:
+            if self.state == "content" and (in_code or self._buf_in_code()):
+                self._flush_buf(out)
+                out.append(Event("content", self._track(raw_block)))
+            else:
+                for c in calls:
+                    out.extend(super().feed(c))
+            return
+        self.scall = live
+        body = calls[0].strip().removeprefix(CALL_START).removesuffix(CALL_END)
+        ev = self._finish_call(body)[0]
+        if ev.kind == "tool_call" and emitted <= ev.call.arguments.keys():
+            tail = "".join(("" if first and not i else ",") + json.dumps(k, ensure_ascii=False) + ":" + safe_json_dumps(v, ensure_ascii=False)
+                           for i, (k, v) in enumerate((k, v) for k, v in ev.call.arguments.items() if k not in emitted or streamed[k] != v))
+            out.extend((Event("tool_args", tail + "}", call=live), ev))
+        for extra in calls[1:]:
+            out.extend(super().feed(extra))
+
+    def _dispatch(self, chunks: list[tuple[str, object]]) -> list[Event]:
         out: list[Event] = []
         saw = False
         for kind, chunk in chunks:
+            if kind not in ("reasoning", "literal", "boundary"):
+                saw = True
             if kind == "reasoning":
                 out.append(Event("reasoning", chunk))
             elif kind == "literal":
-                if self.state == "content" and self.buf:
-                    out.append(Event("content", self._track(self.buf)))
-                    self.buf = ""
+                self._flush_buf(out)
                 out.append(Event("content", chunk))                  # rejected/quoted/fenced block: bypass recover=True
             elif kind == "boundary":
+                self._reset_live()
                 self._reset_track()                                  # clear markdown fence state at EOM/EOT
+            elif kind == "call_open":
+                self._open_live_call(str(chunk), out)
+            elif kind in ("call_str_start", "call_str_chunk", "call_str_end"):
+                self._stream_live_str(kind, chunk, out)
+            elif kind == "call_done":
+                calls, raw_block, streamed = chunk
+                self._finish_live_call(calls, raw_block, streamed, out)
+            elif kind == "call_abort":
+                in_code, live = self._live_in_code, self._live_call
+                self._reset_live()
+                if live is None and chunk:
+                    self._flush_buf(out)
+                    out.append(Event("content", self._track(chunk) if in_code else chunk))
             else:
-                saw = True
                 out.extend(super().feed(chunk))
-        if not saw:
+        if not saw and self._live_call is None:
             out.extend(super().feed(""))                             # a held call / tag of the base parser is looked at on every feed
         return out
 
     def feed(self, delta: str) -> list[Event]:
         return self._dispatch(self._dialect.feed_events(delta))
+
+    def feed_token(self, piece: str, *, is_special: bool) -> list[Event]:
+        return self._dispatch(self._dialect.feed_token(piece, is_special=is_special))
 
     def finish(self, reason: str | None = None) -> list[Event]:
         out = self._dispatch(self._dialect.feed_events("", final=True, reason=reason))

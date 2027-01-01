@@ -67,6 +67,15 @@ int main() {
         p = plan_cpu_moe_activation(in);
         CHECK(p.dormant);
         CHECK(!p.cpu_miss_enabled);
+
+        // --vram-elastic can take experts out of VRAM later: a full cache is planned like a spill, so that the misses get a measured share
+        in.pool_frac = 1.0;
+        in.vram_elastic = true;
+        p = plan_cpu_moe_activation(in);
+        CHECK(!p.dormant);
+        CHECK(p.cpu_miss_enabled);
+        CHECK(p.self_calibrate);
+        CHECK(p.initial_pcie_frac >= 0.10 && p.initial_pcie_frac <= 0.95);
     }
 
     // 3. 24-32 GB card spilling (e.g. RTX 5090 / 4090 / 3090 under UD-Q8_K_XL or C8/C32)

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Version 0.2.48, engine 0.1.100. Shipped public model families (in priority order)
+Version 0.2.49, engine 0.1.101. Shipped public model families (in priority order)
 are **Qwen4-35B-A3B** (`q4_lite`), **Mistral 5 NemoChonk-Nano-95B-A7B** (`nemochonk`),
 **Qwen3.8-Flash-Next** (carried `strata-engine`), **Tencent Hy4.1-Flash** (`hy4`, dual-target
 `strata-hy4` + `strata-hy4-gguf`), **DeepSeek-V4.1-Flash-1214** (`dsv41`),
@@ -21,7 +21,7 @@ Strata has three parts:
 
 - **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
   not want a terminal. One installer per system ([latest release](https://github.com/Niko1221/Strata/releases/latest)):
-  `Strata-0.2.48-windows-x64-setup.exe`, `Strata-0.2.48-linux-x86_64.AppImage`, `Strata-0.2.48-macos-arm64.dmg`.
+  `Strata-0.2.49-windows-x64-setup.exe`, `Strata-0.2.49-linux-x86_64.AppImage`, `Strata-0.2.49-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
 - **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves

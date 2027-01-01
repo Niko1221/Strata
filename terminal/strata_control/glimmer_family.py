@@ -108,6 +108,13 @@ UNSLOTH_FILES = {
     "Muse-Glimmer-1.5-30B-UD-IQ2_M.gguf": (12_251_578_656, "83973dd66f8775abfddc37c5cf19c84be5e5834fd07ae50c1cfbe0dcfacd5043"),
     "Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf": (11_508_309_792, "156983ef904295d7f4d729ea319eb59c305b182d9c58dd7659a256675c2b8909"),
     "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf": (10_740_580_128, "e47bd96abd79f277b86a73869b8cdcd29236b8a3a292940aff608cf5ea921339"),
+    "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf": (1_883_987_232, "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9"),
+    "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf": (1_664_293_824, "117d56155de6e58119cc05d29ec1a7a9870c27430ec519648c3323bd3179a629"),
+}
+#: Alternate SHA-256 digests from Unsloth's repo for companion files that share the same filename and byte size as ISTA-DASLab's pins (#11060).
+COMPANION_ALT_SHAS = {
+    "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf": ("c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48",),
+    "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf": ("96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057",),
 }
 UNSLOTH_FILE_BYTES = {k: v[0] for k, v in UNSLOTH_FILES.items()}
 #: Friendly aliases (bpw shorthand 2.5/2.75/3.0/3.25, legacy GSQ-RCO-2.5..3.25, short IQ IDs, and Unsloth aliases)
@@ -371,7 +378,9 @@ DRAFT_CONFIG_KEY = "glimmer_draft"
 VISION_FILE = MMPROJ_FILE
 VISION_GIB = 1.91
 DFLASH_GIB = 1.53
-VISION_GPU_MIN_GIB = 23.5
+#: Universal ALL-GPU Dynamic Elastic Vision (v0.2.47+): defaults to GPU on ALL discrete GPUs and unified-memory PCs
+#: (0.00 GiB idle VRAM; borrows transiently on image turns and restores immediately). CPU only when `--vision-mode cpu` or no GPU.
+VISION_GPU_MIN_GIB = 0.0
 SHOW_ENV = "STRATA_GLIMMER_SHOW"
 SOURCE_ENV = "STRATA_GLIMMER_SOURCE"
 KV_FORMATS = ("auto", "fp16", "q8_0", "q5_0", "q4_1", "nvfp4", "q4_0")
@@ -455,6 +464,60 @@ def build_of_file(path: Path | str | None) -> str | None:
     return LEGACY_GSQ_FILENAMES.get(low)
 
 
+def is_glimmer_model_path(path: Path | str | None) -> bool:
+    """True when `path` names a Muse-Glimmer GGUF model file (excluding dflash-/mmproj- companions)."""
+    if not path:
+        return False
+    low = str(path).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if not low.endswith(".gguf") or is_companion_path(low):
+        return False
+    return "glimmer" in low
+
+
+def local_layout_build(path: Path | str | None, size_bytes: int | None = None) -> str:
+    """Layout-only sizing profile for a user-supplied local Muse-Glimmer GGUF (GG-01 Ora Computing 3.1bpw/2.5bpw,
+    GG-02 uep1up JA-EN Abliterated, and general community abliterated/uncensored Glimmer GGUFs).
+
+    Maps local files to the closest existing catalog sizing profile without adding any download catalog rows.
+    """
+    exact = build_of_file(path)
+    if exact:
+        return exact
+    low = str(path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    # Compact <=11.2 GiB local quants (Ora 2.5bpw 8.88 GB / 3.1bpw 10.74 GB, JA-EN IQ2_M 10.20 GB / IQ2_XS 10.99 GB)
+    if any(tok in low for tok in ("2.5bpw", "3.1bpw", "iq2_xs", "iq2_m", "iq2_xxs")):
+        return "GSQ-RCO-IQ2_XS"
+    if "iq2_s" in low:
+        return "GSQ-RCO-IQ2_S"
+    if "iq3_xxs" in low:
+        return "GSQ-RCO-IQ3_XXS"
+    if "iq3_s" in low or "q3_k" in low:
+        return "GSQ-RCO-IQ3_S"
+    if "nvfp4" in low:
+        return "NVFP4"
+    if "iq4_xs" in low:
+        return "UD-IQ4_XS"
+    if "int4-q4_k" in low or "qat-q4_k" in low:
+        return "INT4-Q4_K"
+    if "q4_k" in low:
+        return "UD-Q4_K_XL"
+    if "q5_k" in low:
+        return "UD-Q5_K_XL"
+    if "q6_k" in low:
+        return "UD-Q6_K_XL"
+    if "q8_0" in low:
+        return "Q8_0"
+    if "bf16" in low:
+        return "BF16"
+    if size_bytes is not None and int(size_bytes) > 0:
+        sz = int(size_bytes)
+        if sz <= 11_300_000_000:
+            return "GSQ-RCO-IQ2_XS"
+        base_builds = GSQ_BUILDS + UNSLOTH_BUILDS + META_BUILDS
+        return min(base_builds, key=lambda b: abs(FILE_BYTES.get(MODEL_FILES[b], 0) - sz))
+    return DEFAULT_BUILD
+
+
 def size_of(name: str) -> int | None:
     return FILE_BYTES.get(name)
 
@@ -510,7 +573,7 @@ def vision_device(vram_gb: float | None, *, unified: bool = False, choice: str |
         v = float(vram_gb) if vram_gb is not None else 0.0
     except (TypeError, ValueError):
         v = 0.0
-    return "gpu" if v >= VISION_GPU_MIN_GIB else "cpu"
+    return "gpu" if v > 0.0 and v >= VISION_GPU_MIN_GIB else "cpu"
 
 
 def hf_base(repo: str, revision: str) -> str:
@@ -706,3 +769,39 @@ def mmproj_sidecar(model_path: Path | str | None, data_dir: Path | str | None = 
 def is_companion_path(name: str) -> bool:
     low = str(name or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
     return low.startswith(("dflash-", "mmproj-"))
+
+
+# ---- #12760: Resource profile & display-aware VRAM reserve (mirrors nemochonk_family) ----
+RESOURCE_PROFILE_KEY = "ui_resource_profile"
+RAM_PROFILES = ("performance", "work")
+DEFAULT_RESOURCE_PROFILE = "performance"
+VRAM_RESERVE_WORK_MIB = 1536
+VRAM_RESERVE_WORK_LARGE_MIB = 1024
+VRAM_RESERVE_PERF_DISPLAY_MIB = 512
+
+
+def resource_profile(value) -> str:
+    """'performance' or 'work' from a run config; defaults to DEFAULT_RESOURCE_PROFILE."""
+    w = str(value or "").strip().lower()
+    return w if w in RAM_PROFILES else DEFAULT_RESOURCE_PROFILE
+
+
+def vram_reserve_mib(profile=None, vram_gib: float | None = None, user_mib: float | None = None, *,
+                     headless: bool = False, unified: bool = False, display_floor: bool = False) -> int:
+    """Display-aware VRAM reserve (MiB) for Muse-Glimmer (#12760): explicit user_mib wins (including 0);
+    'work' reserves 1536 MiB on <= 16.5 GiB display cards (1024 MiB above); 'performance' reserves 512 MiB
+    when display_floor=True on non-headless discrete GPUs, else 0."""
+    if user_mib is not None:
+        try:
+            u = float(user_mib)
+            if u >= 0:
+                return int(round(u))
+        except (TypeError, ValueError):
+            pass
+    if headless or unified:
+        return 0
+    if resource_profile(profile) != "work":
+        return VRAM_RESERVE_PERF_DISPLAY_MIB if display_floor else 0
+    if vram_gib is not None and float(vram_gib) > 16.5:
+        return VRAM_RESERVE_WORK_LARGE_MIB
+    return VRAM_RESERVE_WORK_MIB

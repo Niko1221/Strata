@@ -81,19 +81,37 @@ type PickerProps = {
   selectedPle?: string;
   onSelect: (id: string) => void;
   onOwnGguf?: () => void;
-  native: NativeState | null | undefined;
+  native?: NativeState | null;
   hardware: FitHardware | null | undefined;
   cache?: CacheChoice | null;
   downloaded?: ReadonlySet<string>;
+  loaded?: ReadonlySet<string>;
+  loading?: ReadonlySet<string>;
   goals?: ReadonlyMap<string, QuantGoal>;
-  unavailable: (v: CatalogVersion) => string | null;
+  unavailable?: (v: CatalogVersion) => string | null;
   showRecommended?: boolean;
   moreLabel?: string;
   details?: boolean;
 };
 
+function VersionStatusTag({ id, custom, filesOnDisk, loaded, loading, downloaded }: {
+  id: string;
+  custom?: boolean;
+  filesOnDisk?: boolean;
+  loaded?: ReadonlySet<string>;
+  loading?: ReadonlySet<string>;
+  downloaded?: ReadonlySet<string>;
+}) {
+  if (loaded?.has(id)) return <span className="version-tag version-tag--loaded"><span className="version-tag__dot" aria-hidden="true"/>{tr('Loaded')}</span>;
+  if (loading?.has(id)) return <span className="version-tag version-tag--loading"><span className="version-tag__dot" aria-hidden="true"/>{tr('Loading')}</span>;
+  if (custom) return <span className="version-tag version-tag--have">{tr('Custom')}</span>;
+  if (downloaded?.has(id)) return <span className="version-tag version-tag--have">{tr('Downloaded')}</span>;
+  if (filesOnDisk) return <span className="version-tag version-tag--have">{tr('On disk')}</span>;
+  return null;
+}
+
 export function VersionPicker(props: PickerProps) {
-  const { versions, selectedId, familyTitle, downloaded, fullVersions = versions, duplicateIds, moreLabel, details = false } = props;
+  const { versions, selectedId, familyTitle, downloaded, loaded, loading, fullVersions = versions, duplicateIds, moreLabel, details = false } = props;
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const initialQuery = useRef('');
@@ -120,9 +138,7 @@ export function VersionPicker(props: PickerProps) {
       }}>
       <strong dir="auto">{label}</strong>
       {selected && <>
-        {selected.custom ? <span className="version-tag">{tr('Custom')}</span> :
-          downloaded?.has(selected.id) ? <span className="version-tag">{tr('Downloaded')}</span> :
-          selected.files_on_disk ? <span className="version-tag">{tr('On disk')}</span> : null}
+        <VersionStatusTag id={selected.id} custom={selected.custom} filesOnDisk={selected.files_on_disk} loaded={loaded} loading={loading} downloaded={downloaded}/>
         <span className="version-trigger__need muted">{memory(selected, ple, props.hardware, selected.qwen4 && quantFit(selected, props.native, props.cache, props.hardware))}</span>
       </>}
       <Icon name="chevron" size={14} className="version-trigger__chev"/>
@@ -155,8 +171,8 @@ function RankIcon({ rank }: { rank: 1 | 2 | 3 }) {
 
 /** The menu mounts only while open. Recommendation membership comes from the
  * complete family. Typing or entering a group only changes the visible set. */
-function VersionChoices({ versions, familyId, selectedId, selectedPle, native, hardware, cache, onSelect, downloaded,
-  repeated, goals, showRecommended = true, unavailable, initialQuery, expanded, toggle, close }: ChoicesProps) {
+function VersionChoices({ versions, familyId, selectedId, selectedPle, native, hardware, cache, onSelect, downloaded, loaded, loading,
+  repeated, goals, showRecommended = true, unavailable = () => null, initialQuery, expanded, toggle, close }: ChoicesProps) {
   const [query, setQuery] = useState(initialQuery);
   const [section, setSection] = useState<string | null>(null);
   const search = useRef<HTMLInputElement>(null);
@@ -182,7 +198,9 @@ function VersionChoices({ versions, familyId, selectedId, selectedPle, native, h
     const job = jobs.find(j => j.model === v.id || (j.family === v.sourceFamily && j.model === v.model && !v.custom));
     const progress = job?.kind === 'install' ? tr('Downloading…') : job?.kind === 'load' || instance?.status === 'loading' ? tr('Loading…')
       : instance?.status === 'unloading' ? tr('Unloading…') : instance?.status === 'ready' ? tr('Running') : '';
-    return { v, reason, ready, goal, attribution, progress };
+    const isLoaded = !!loaded?.has(v.id) || instance?.status === 'ready';
+    const isLoading = !isLoaded && (!!loading?.has(v.id) || instance?.status === 'loading' || job?.kind === 'load');
+    return { v, reason, ready, goal, attribution, progress, isLoaded, isLoading };
   });
   type Entry = typeof entries[number];
   const curated = showRecommended ? curatedTopPicks(entries, familyId) : [];
@@ -290,7 +308,7 @@ function VersionChoices({ versions, familyId, selectedId, selectedPle, native, h
   }
 
   function row(entry: Entry, priority = false, groupedReason?: string) {
-    const { v, ready, goal, attribution, progress, reason } = entry;
+    const { v, ready, goal, attribution, progress, reason, isLoaded, isLoading } = entry;
     const selected = v.id === selectedId;
     const rank = !searching && section === null ? rankById.get(v.id) : undefined;
     const have = ready && !v.custom;
@@ -324,14 +342,18 @@ function VersionChoices({ versions, familyId, selectedId, selectedPle, native, h
       : v.sourceFamily === 'hy4-flash' ? hy4VersionBadge(v.model) : null;
     const tech = expanded && [...new Set([v.format, groupLabel(versionSource(v)), v.id].filter(Boolean))].join(' · ');
     const cacheNote = expanded && cache ? [tr('Conversation context'), cache.context, cache.kv, cache.drafter].filter(Boolean).join(' · ') : '';
+    const diskPath = local?.folderPath || local?.ownGgufDir || local?.runDataFolder || local?.dataFolder || v.local_files_path || '';
+    const rowStatus = isLoaded ? 'loaded' : isLoading ? 'loading' : undefined;
     return <button key={v.id} type="button" className={cx('version-row', selected && 'is-on')}
-      data-id={v.id} data-goal={goal} data-rank={rank} aria-pressed={selected} disabled={!!reason} aria-disabled={!!reason}
+      data-id={v.id} data-goal={goal} data-rank={rank} data-status={rowStatus} title={diskPath || undefined} aria-pressed={selected} disabled={!!reason} aria-disabled={!!reason}
       aria-describedby={groupedReason} onClick={() => choose(v)}>
       <span className="version-row__lead">{rank ? <RankIcon rank={rank}/> : priority ? <Icon name={goal ? goalIcon[goal] : ready ? 'disk' : 'layers'} size={17}/> : null}</span>
       <span className="version-row__body">
         <span className="version-row__title">
           <strong dir="auto">{highlight(rank ? name : priority && goal ? goalLabel : name, words)}</strong>
           {rank === 1 && <span className="version-tag version-tag--pick">{tr('Top pick')}</span>}
+          {isLoaded ? <span className="version-tag version-tag--loaded"><span className="version-tag__dot" aria-hidden="true"/>{tr('Loaded')}</span>
+            : isLoading ? <span className="version-tag version-tag--loading"><span className="version-tag__dot" aria-hidden="true"/>{tr('Loading')}</span> : null}
         </span>
         {subtitle.some(Boolean) && <span className="version-row__hint">{highlight(subtitle.filter(Boolean).join(' · '), words)}</span>}
         {badge && <span className="version-tag">{tr(badge)}</span>}
@@ -341,6 +363,7 @@ function VersionChoices({ versions, familyId, selectedId, selectedPle, native, h
         {have && v.update_available && <span className="version-tag">{tr("Update available")}</span>}
         {expanded && <span className="version-row__tech">
           {disk && disk > 0 ? <span>{tr('On disk') + ' · ' + amount(disk)}</span> : null}
+          {diskPath ? <span title={diskPath}><bdi>{diskPath}</bdi></span> : null}
           {goal && <span>{goal === 'speed' ? tr('Catalog speed pick for GSQ-RCO. Speed varies by device.')
             : goal === 'quality' ? tr('Higher precision within this group uses more memory.')
             : tr('Recommended for this computer')}</span>}

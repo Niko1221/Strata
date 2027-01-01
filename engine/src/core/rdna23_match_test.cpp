@@ -60,6 +60,20 @@ static Rdna23Props navi21(const char* name, uint16_t pci, int cus = 40, unsigned
     return p;
 }
 
+#ifdef STRATA_Q4_LITE
+static Rdna23Props navi23(const char* name, uint16_t pci, int cus = 32, unsigned long long gib = 8) {
+    Rdna23Props p{};
+    p.integrated = 0;
+    p.warpSize = 32;
+    p.gcnArchName = "gfx1032";
+    p.multiProcessorCount = cus;
+    p.totalGlobalMem = gib << 30;
+    p.name = name;
+    p.pci_device_id = pci;
+    return p;
+}
+#endif
+
 int main() {
     // Navi 22, PCI 0x73DF: the desktop cards (6700 XT, 6750 XT, 6700), not the laptop ones
     CHECK(rdna23_match_props(navi22("AMD Radeon RX 6700 XT", 0x73df)) == Rdna23Card::Rx6700Xt);
@@ -154,6 +168,23 @@ int main() {
     CHECK(rdna23_match_props(q) == Rdna23Card::None);                                             // the name on the wrong arch
     q.gcnArchName = "gfx1030:xnack-";
     CHECK(rdna23_match_props(q) == Rdna23Card::Rx6700Xt);                                         // arch with a feature suffix
+#ifdef STRATA_Q4_LITE
+    // Navi 23, PCI 0x73EF: the RX 6650 XT (32 CUs, 8 GB) takes the RX 6700 XT's RDNA2 path, by name only: 0x73EF is
+    // also the RX 6700S / 6800S laptop parts, so a generic name cannot be told from them and stays refused.
+    CHECK(rdna23_match_props(navi23("AMD Radeon RX 6650 XT", 0x73ef)) == Rdna23Card::Rx6700Xt);
+    CHECK(rdna23_match_props(navi23("AMD Radeon RX 6650 XT", 0x73ef, 16)) == Rdna23Card::Rx6700Xt);   // HIP's halved count
+    Rdna23Props m6 = navi23("AMD Radeon RX 6650 XT", 0x73ef);
+    m6.totalGlobalMem = 8176ull << 20;                                                                // the 8176 MiB reported
+    CHECK(rdna23_match_props(m6) == Rdna23Card::Rx6700Xt);
+    CHECK(rdna23_match_props(navi23("AMD Radeon RX 6600", 0x73ef)) == Rdna23Card::None);             // not the 6650 XT
+    CHECK(rdna23_match_props(navi23("AMD Radeon RX 6700S", 0x73ef)) == Rdna23Card::None);            // the laptop part sharing the ID
+    CHECK(rdna23_match_props(navi23("AMD Radeon", 0x73ef)) == Rdna23Card::None);                    // generic name: refused
+    CHECK(rdna23_match_props(navi23("AMD Radeon RX 6650 XT", 0x73ef, 24)) == Rdna23Card::None);      // wrong counts
+    CHECK(rdna23_match_props(navi23("AMD Radeon RX 6650 XT", 0x73ef, 32, 12)) == Rdna23Card::None);  // the wrong memory
+    Rdna23Props m7 = navi23("AMD Radeon RX 6650 XT", 0x73ef);
+    m7.gcnArchName = "gfx1031";
+    CHECK(rdna23_match_props(m7) == Rdna23Card::None);                                              // the name on the wrong arch
+#endif
     // integrated, wave64, other arch: never
     Rdna23Props p = navi22("AMD Radeon RX 6700 XT", 0x73df);
     p.integrated = 1;
