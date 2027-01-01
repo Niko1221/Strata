@@ -429,7 +429,8 @@ def person_vram_reserve_mib(cfg: dict, mine: list[str]) -> float | None:
 
 def args_vram_reserve_mib(args: list[str], cfg: dict) -> float:
     """A `--vram-reserve-mib N` that stands in the run config's own "args" (a hand-edited config, no `user_args`), 0 for none or the number the app itself wrote."""
-    val = _flag_value(args, "--vram-reserve-mib")
+    # ncx assigns the reserve on each occurrence, so the last value wins.
+    val = next((str(args[i + 1]) for i in reversed(range(len(args) - 1)) if args[i] == "--vram-reserve-mib"), None)
     if val is None or str(val) == str(cfg.get("ui_reserve_applied")):
         return 0.0
     try:

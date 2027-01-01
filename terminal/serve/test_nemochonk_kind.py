@@ -334,6 +334,15 @@ class DraftingDefaultNote(unittest.TestCase):
         self.assertNotIn("--vram-gib", plain)                                              # no cap needed: the engine gets the reserve itself
         self.assertEqual(plain[plain.index("--vram-reserve-mib") + 1], "1500")
 
+    def test_repeated_args_reserve_uses_last_value_like_ncx(self):
+        for first, last in (("512", "1500"), ("1500", "512"), ("1500", "0")):
+            with self.subTest(first=first, last=last):
+                cfg = {"args": list(self.PACK_ARGS), "gpu": [0, 1], "headless": True, "nemochonk_dmtp5": "C:/m/D.strata"}
+                flag = "--vram-reserve-mib"
+                expected, _ = self.args({**cfg, "args": [*self.PACK_ARGS, flag, last]}, self.RTX5090, 31.4)
+                got, _ = self.args({**cfg, "args": [*self.PACK_ARGS, flag, first, flag, last]}, self.RTX5090, 31.4)
+                self.assertEqual(got, expected)
+
     def test_an_old_opt_in_on_a_card_that_does_not_draft_is_not_loaded(self):
         from strata_control import nemochonk_family as F
         got, said = self.args({"args": list(self.PACK_ARGS), "nemochonk_dmtp5": "C:/m/D.strata"}, self.RTX2080, 11.0)
