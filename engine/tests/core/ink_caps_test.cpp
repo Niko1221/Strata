@@ -1,6 +1,7 @@
 // Per-device capability answers (strata/core/ink_caps.hpp, #6796 #6808): on a mixed split the second card must get its own answer, not
 // the first card's. No second card needed: two capability sets are fed through the same cache the CUDA code uses.
 #include "strata/core/ink_caps.hpp"
+#include "strata/models/inkling2/execution.hpp"
 
 #include <cstdio>
 
@@ -29,6 +30,56 @@ struct OldProbe {
 }  // namespace
 
 int main() {
+    {
+        using namespace strata::models::inkling2;
+        ServeCapabilities facts{"cuda-ls", 4, false, true, false, false, false};
+        const auto mixed = capabilities(facts);
+        CHECK(mixed && mixed->features.prefill_sequences == 4 && mixed->features.mixed_step);
+        CHECK(mixed->features.shared_prefix);
+        CHECK(serve_schedule(facts, 4, false).decode_rows == 4);
+        CHECK(!serve_schedule(facts, 5, false));
+        facts.slots = 2;  // The selected backend fitted fewer slots than requested.
+        CHECK(!serve_schedule(facts, 4, false));
+        facts.slots = 4;
+        CHECK(!serve_schedule(facts, 0, false));
+        CHECK(!serve_schedule(facts, 1, true));
+        facts.dspark = true;
+        CHECK(serve_schedule(facts, 1, true));
+        CHECK(!serve_schedule(facts, 4, true));
+        CHECK(serve_schedule(facts, 4, false));
+        facts.backend = "hip-ep2";
+        facts.batched_dspark = facts.prefill_first = true;
+        const auto grouped = capabilities(facts);
+        CHECK(grouped && !grouped->features.mixed_step && !grouped->draft.sampled);
+        CHECK(grouped->max_verify_rows == 32);
+        const auto batched_ok = serve_schedule(facts, 4, true);
+        CHECK(batched_ok && batched_ok.decode_rows == 4 && batched_ok.verify_rows == 32);
+        // MX-1: tightening verify rows below 4 * (1 + 1) = 8 rejects batched drafting fail-closed.
+        auto tight = facts;
+        tight.max_verify_rows = 4;
+        CHECK(!serve_schedule(tight, 4, true));
+        // Solo 7-token DSpark requires 8 verify rows.
+        ServeCapabilities solo{"cuda", 1, false, true, true, false, true, 0, strata::memory::KvFormat::K8V4};
+        const auto solo_ok = serve_schedule(solo, 1, true, 7);
+        CHECK(solo_ok && solo_ok.verify_rows == 8 && solo_ok.required_verify_rows() == 8);
+        strata::execution::AllocationSnapshot ink_alloc{};
+        ink_alloc.allocated_sequences = 1;
+        ink_alloc.allocated_decode_writers = 1;
+        ink_alloc.allocated_verify_rows = 8;
+        ink_alloc.allocated_kv = strata::memory::KvFormat::K8V4;
+        ink_alloc.drafter_loaded = strata::execution::DrafterKind::dspark;
+        ink_alloc.drafter_max_tokens = 7;
+        CHECK(strata::execution::reconcile_allocation(solo_ok, ink_alloc).ok());
+        ink_alloc.allocated_kv = strata::memory::KvFormat::Fp16;
+        CHECK(!strata::execution::reconcile_allocation(solo_ok, ink_alloc).ok());
+        // Explicit user-requested KV mismatch fails closed (non-tautological AC-3 check).
+        CHECK(!serve_schedule(solo, 1, true, 7, strata::memory::KvFormat::Fp16));
+        CHECK(bool(serve_schedule(solo, 1, true, 7, strata::memory::KvFormat::K8V4)));
+        solo.max_verify_rows = 4;
+        CHECK(!serve_schedule(solo, 1, true, 7));
+        facts.backend = "unknown";
+        CHECK(!serve_schedule(facts, 1, false));
+    }
     const Cc sm120{12, 0}, sm86{8, 6}, sm60{6, 0}, sm70{7, 0}, sm75{7, 5};
 
     // rules
