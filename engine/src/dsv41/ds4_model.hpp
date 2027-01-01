@@ -231,8 +231,9 @@ public:
     /// together.  can_draft_multi: whether these conversations fit one pass (their blocks in a window, each its
     /// block's room in its context); else each drafts alone with draft().
     bool can_draft_multi(const int* seqs, int n) const;
+    bool window_streaming() const;
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
-                     std::vector<std::vector<float>>& conf, std::string& err);
+                     std::vector<std::vector<float>>& conf, std::string& err, int needed = 0);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
     int verify_max() const;   // the rows a window or a multi step takes at most
