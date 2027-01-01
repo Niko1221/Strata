@@ -252,8 +252,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // ---- the prompt, chunked EXACTLY as the caller's plain path does, so the cache and the first row are the
     // same: whole chunks while more than a chunk is left, then the rest with logits and the tail capture.
     const auto t_pf = std::chrono::steady_clock::now();
-    // #521 P0 Vision OOM cap: picture prompts bypass layer-major prefill so cap chunk <= 512 tokens.
-    const int chunk = req.picture != nullptr ? std::min(prefill_compute_chunk(), 512) : prefill_chunk_max();
+    // Picture prompts use layer-major prefill when eligible; forward_prefill_impl still caps non-layer-major
+    // picture calls at <= 512 tokens (#521).
+    const int chunk = prefill_chunk_max();
     int done = reuse;
     // C1: Optional system-prompt SWA ring checkpoint split so new chats sharing the same system prompt
     // resume directly without re-prefilling it.
@@ -285,7 +286,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     }
     // P10: Absorb a tiny tail (<= 256 tokens beyond a >= 4096 superchunk) into the superchunk
     // instead of triggering a whole second 41-layer weight streaming pass!
-    const int tail_merge_pad = (req.picture == nullptr && chunk >= 4096) ? 256 : 0;
+    const int tail_merge_pad = (chunk >= 4096) ? 256 : 0;
     while (N - done > chunk + tail_merge_pad) {
         if (req.should_stop && req.should_stop()) return DflyFinish::cancel;   // the cache holds [0, done)
         const std::vector<int32_t> part(prompt.begin() + done, prompt.begin() + done + chunk);
