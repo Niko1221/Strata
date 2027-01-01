@@ -60,6 +60,13 @@ inline int device_pcie_fill_max_m_env(const char* env, int per) {
     return m < per ? m : per;
 }
 
+// A split verification window gives each group half the allocated staging slots.
+// Apply the user's cap to each capacity independently.
+struct DevicePcieFillLimits { int single, split; };
+inline DevicePcieFillLimits device_pcie_fill_limits(const char* env, int slots) {
+    return {device_pcie_fill_max_m_env(env, slots), device_pcie_fill_max_m_env(env, slots / 2)};
+}
+
 /// Strict eligibility predicate for `STRATA_DEVICE_PCIE_FILL=1` / `STRATA_BATCH_U70=1` (fixed-placement pinned
 /// PCIe-only miss groups, `pcie_mode == 2`, single-stage full model, zero adaptive fetch/eviction, zero CPU-mixed
 /// share, no peer/remote GPU). Defaults (`batch_u70_on = false`, `solo_env_on = true`) keep 19-arg callers identical.

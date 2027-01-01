@@ -1490,6 +1490,10 @@ int Verifier::select_graph(int64_t pos0, int T, bool trace) const {
     return split;
 }
 
+int64_t Verifier::configured_staging_blobs() {
+    return (strata::core::kqp_spill_enabled() && strata::core::kqp_spill_exact()) ? 64 : kStagingBlobs;
+}
+
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
@@ -1747,7 +1751,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     // | pad | dst2(staging_blobs_ u64)
     {
-        staging_blobs_ = (strata::core::kqp_spill_enabled() && strata::core::kqp_spill_exact()) ? 64 : kStagingBlobs;
+        staging_blobs_ = configured_staging_blobs();
         const int64_t cap = (int64_t) (T * K);
         const int64_t i32 = 4 + (cap + 1) + cap + cap;
         const int64_t ptr_off = (i32 + 1) & ~1ll;

@@ -4961,10 +4961,10 @@ int main(int argc, char** argv) {
             // Activate 64 GPU overflow staging slots in verify.cpp without altering generate.cpp's kqp_spill_on flag.
             set_env_var("STRATA_KQP_SPILL", "1", false);
             set_env_var("STRATA_KQP_SPILL_EXACT", "1", false);
-            std::fprintf(stderr, "strata: deterministic mode ON (%s): 64 GPU overflow slots, windows <= 8 rows, "
+            std::fprintf(stderr, "strata: deterministic mode ON (%s): %lld GPU overflow slots, windows <= 8 rows, "
                                  "no clock swaps, STRATA_PREFILL_GROUP_GATHER=0, %s, --pcie-frac 1 unless given (#9547)\n",
                          det && rep ? "--deterministic + STRATA_REPEATABLE=1" : det ? "--deterministic" : "STRATA_REPEATABLE=1",
-                         share_note.c_str());
+                         (long long) strata::core::Verifier::configured_staging_blobs(), share_note.c_str());
         }
     }
     // Dispatch models with dedicated engines before entering the Flash-Next path.
@@ -6923,14 +6923,14 @@ int main(int argc, char** argv) {
     }
 #endif
     if (g_deterministic) {
-        // N5 (#9547): cap verify windows to <= 8 rows so worst-case missed experts stay inside the 64 GPU overflow slots.
+        // N5 (#9547): eight rows fit the usual 64-slot deterministic configuration.
         if (o.lookup_max_t > 8) {
-            std::fprintf(stderr, "strata: deterministic mode: clamping --lookup-max-t %d -> 8 (<=8 rows for 64 GPU overflow slots)\n", o.lookup_max_t);
+            std::fprintf(stderr, "strata: deterministic mode: clamping --lookup-max-t %d -> 8\n", o.lookup_max_t);
             o.lookup_max_t = 8;
         }
         if (o.mtp_max_t > 8) o.mtp_max_t = 8;
         if (o.spec > 8) {
-            std::fprintf(stderr, "strata: deterministic mode: clamping --spec %d -> 8 (<=8 rows for 64 GPU overflow slots)\n", o.spec);
+            std::fprintf(stderr, "strata: deterministic mode: clamping --spec %d -> 8\n", o.spec);
             o.spec = 8;
         }
     }
@@ -24020,13 +24020,13 @@ int main(int argc, char** argv) {
                         const bool solo_act = ver.device_pcie_fill_active(/*batch_rec=*/false, /*tree_rec=*/false, pcie_fill_loop);
                         const bool batch_act = o.batch > 0 && ver.device_pcie_fill_active(/*batch_rec=*/true, /*tree_rec=*/false, pcie_fill_loop);
                         if (solo_act || batch_act) {
-                            const int max_m_log = strata::core::device_pcie_fill_max_m_env(
-                                ::strata::program::RuntimeConfig::value("STRATA_DEVICE_PCIE_FILL_MAX_M"), (int) strata::core::Verifier::kStagingBlobs);
+                            const auto limits = ver.pcie_fill_limits(
+                                ::strata::program::RuntimeConfig::value("STRATA_DEVICE_PCIE_FILL_MAX_M"));
                             std::fprintf(stderr, "strata serve: %s: device-side lookup+fill active "
-                                                 "(%s, pcie_mode=2, fixed placement, max_m=%d)\n",
+                                                 "(%s, pcie_mode=2, fixed placement, max_m=%d, split_max_m=%d)\n",
                                          pcie_fill_tag,
                                          (solo_act && batch_act) ? "solo+batch" : (batch_act ? "batch" : "solo"),
-                                         max_m_log);
+                                         limits.single, limits.split);
                         }
                     }
                 }
@@ -43506,10 +43506,10 @@ int main(int argc, char** argv) {
                 } else {
                     ver.set_pcie_only_share(true);
                     if (ver.device_pcie_fill_active(/*batch_rec=*/false, /*tree_rec=*/false, pcie_fill_loop)) {
-                        const int max_m_log = strata::core::device_pcie_fill_max_m_env(
-                            ::strata::program::RuntimeConfig::value("STRATA_DEVICE_PCIE_FILL_MAX_M"), (int) strata::core::Verifier::kStagingBlobs);
+                        const auto limits = ver.pcie_fill_limits(
+                            ::strata::program::RuntimeConfig::value("STRATA_DEVICE_PCIE_FILL_MAX_M"));
                         std::fprintf(stderr, "strata generate: STRATA_DEVICE_PCIE_FILL=1: device-side lookup+fill active "
-                                             "(pcie_mode=2, fixed placement, max_m=%d)\n", max_m_log);
+                                             "(pcie_mode=2, fixed placement, max_m=%d, split_max_m=%d)\n", limits.single, limits.split);
                     }
                 }
             }
