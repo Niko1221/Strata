@@ -1521,7 +1521,7 @@ def run_connect(a: argparse.Namespace) -> int:
     model = model or "strata"
     raw_ctx = (health or {}).get("max_context")
     health_ctx = raw_ctx if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0 else None
-    if not context and health_ctx and (not health_model or health_model == model):
+    if not context and health_ctx and health_model == model:
         context = health_ctx
     context = context or 32768
     vision = h.id == "opencode" and bool(health and health_model == model and health.get("images") is True)

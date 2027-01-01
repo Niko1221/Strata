@@ -1512,6 +1512,7 @@ class ConnectCommand(unittest.TestCase):
         for reply in (
             {"service": "other", "model": "foreign", "max_context": 131072, "images": True},
             {"service": "strata", "model": "", "max_context": 0, "images": True},
+            {"service": "strata", "model": "", "max_context": 131072, "images": True},
             {"service": "strata", "model": "  ", "max_context": True, "images": True},
         ):
             with self.subTest(reply=reply):
@@ -1524,13 +1525,17 @@ class ConnectCommand(unittest.TestCase):
                 self.assertEqual(model["limit"]["context"], 32768)
                 self.assertEqual(model["capabilities"]["input"], ["text"])
 
-        other = {"service": "strata", "model": "other", "max_context": 131072, "images": True}
-        with mock.patch.object(Endpoint, "get", autospec=True, return_value=other):
-            code, out, err = run_cli(["connect", "opencode", "--output", "json", "--url", "http://127.0.0.1:18080", "--model", "m1"])
-        self.assertEqual(code, 0, err)
-        model = json.loads(json.loads(out)["files"][0]["text"])["providers"]["strata"]["models"]["m1"]
-        self.assertEqual(model["limit"]["context"], 32768)
-        self.assertEqual(model["capabilities"]["input"], ["text"])
+        for reply in (
+            {"service": "strata", "model": "other", "max_context": 131072, "images": True},
+            {"service": "strata", "model": "", "max_context": 131072, "images": True},
+        ):
+            with self.subTest(explicit_model_reply=reply):
+                with mock.patch.object(Endpoint, "get", autospec=True, return_value=reply):
+                    code, out, err = run_cli(["connect", "opencode", "--output", "json", "--url", "http://127.0.0.1:18080", "--model", "m1"])
+                self.assertEqual(code, 0, err)
+                model = json.loads(json.loads(out)["files"][0]["text"])["providers"]["strata"]["models"]["m1"]
+                self.assertEqual(model["limit"]["context"], 32768)
+                self.assertEqual(model["capabilities"]["input"], ["text"])
 
         qwen4 = {"service": "strata", "model": "qwen4-35b-a3b-compact", "max_context": 131072, "images": False}
         with mock.patch.object(Endpoint, "get", autospec=True, return_value=qwen4):
