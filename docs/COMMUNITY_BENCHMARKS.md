@@ -30,6 +30,11 @@ and their limits. Report what you actually measured and label estimates separate
 - [2026-12-28: NVIDIA RTX 3090 24 GB (sm_86), Ryzen 9 5950X, 96 GB RAM, Windows 11](bench-results/2026-12-28-community-rtx-3090-nemochonk-iq3s/README.md):
   `NemoChonk-Nano-95B-A7B` GSQ-RCO IQ3_S at 1M context: stock `main` (`464a7bde8`) and a custom source build that combines antchonk and open pull requests
   (not stock, not a release), three starts each.
+- [2026-12-27: AMD Radeon 780M (gfx1103), Ryzen 7 7840U laptop, 32 GB RAM, Arch Linux](bench-results/2026-12-27-community-780m-qwen4-35b-a3b-ud-iq3-xxs/README.md):
+  source build of `464a7bde8` (engine `0.1.96`, `gfx1103-qwen4-gguf` Dockerfile), `Qwen4-35B-A3B` `UD-IQ3_XXS` at 65,536-token context,
+  `--kv int8`, GTT limit 15.3 GiB not raised, 6,712 of 10,240 experts on the GPU; `tools/strata_bench.py`: chat decode 25.6 tok/s,
+  4K / 16K prefill 458.7 / 458.4 tok/s (TTFT 8.83 / 35.10 s), agent decode 26.8 tok/s with a 71.2 % conversation-cache hit.
+  Speed only: no correctness run.
 - [2026-12-27: AMD Radeon RX 7700 XT 12 GB (gfx1101), Ryzen 7 5800X, 64 GB RAM, Windows 10](bench-results/2026-12-27-community-rx7700xt-qwen4-compact/README.md):
   Strata desktop with `strata-q4-lite` `0.1.94-windows-x86_64-hip`, `Qwen4-35B-A3B` Compact at 262,144-token context (`--kv int8 --kv-grow --spec 2 --vram-reserve-mib 1536`);
   live serving logs: decode 60–74 tok/s (~68 average over 15 requests), cold prefill ~1,136 tok/s, MTP draft acceptance ~79%, expert-cache hit 84–91%, engine ~8.6 GB working set.
