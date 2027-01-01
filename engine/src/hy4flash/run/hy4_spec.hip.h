@@ -117,19 +117,13 @@ public:
     double tver(int m) const {
         return spec_tver_estimate(m, tp, tv, tv_step, total_steps(), r.hyb);
     }
-    // Reset transient per-request backoff state in --serve while preserving calibrated confidence buckets;
-    // clear verify latency table if the request switched between host-mapped KV and resident VRAM KV.
+    // Preserve escalated backoff (P, plain_left) across same-tier --serve turns so persistently slow verify stays
+    // amortized, while clearing tv[] and backoff state if the request switched between host KV and resident VRAM KV.
     void begin_request(bool kv_tier_is_host) {
-        const int kh = kv_tier_is_host ? 1 : 0;
-        if (last_kv_host >= 0 && last_kv_host != kh) {
-            for (int m = 2; m <= 8; ++m) { tv[m] = 0.0; tv_step[m] = 0; tv_cnt[m] = 0; }
+        if (spec_begin_request_state(kv_tier_is_host, last_kv_host, tv, tv_step, tv_cnt,
+                                     P, plain_left, zero_k_streak, probing)) {
+            win.clear();
         }
-        last_kv_host = kh;
-        win.clear();
-        probing = false;
-        zero_k_streak = 0;
-        P = std::min(P, 16);
-        if (plain_left > 2) plain_left = 2;
     }
     int choose_k(int K) const {
         if (!cfg.adaptive) return K;
@@ -236,7 +230,7 @@ public:
             ++S.backoffs;
             plain_left = P;
             S.P_final = P;
-            P = std::min(P * 2, r.hyb ? 64 : 256);
+            P = spec_backoff_next_p(P);
             win.clear();
             probing = false;
         } else if (n >= 8 && ratio < 0.9 * tp) {
@@ -366,7 +360,7 @@ public:
                     ++S.backoffs;
                     plain_left = P;
                     S.P_final = P;
-                    P = std::min(P * 2, r.hyb ? 64 : 256);
+                    P = spec_backoff_next_p(P);
                     win.clear();
                     probing = false;
                     zero_k_streak = 0;
