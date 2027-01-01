@@ -26459,7 +26459,7 @@ int main(int argc, char** argv) {
             for (const PfPart& p : pf_parts)
                 if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
 #if defined(STRATA_Q4_LITE)
-            if (banked_pf_borrow && !banked_lent.empty()) {
+            if (banked_pf_borrow && (banked_pre_lend_bytes > 0 || !banked_lent.empty())) {
                 vram_evicted.insert(vram_evicted.end(), banked_lent.begin(), banked_lent.end());
                 banked_lent.clear();
                 banked_pre_lend_bytes = 0;
@@ -35113,14 +35113,14 @@ int main(int argc, char** argv) {
             static const bool refill_serial = ::strata::program::RuntimeConfig::value("STRATA_REFILL_SERIAL") != nullptr;
             auto refill = [&](std::string& e) -> bool {
 #if defined(STRATA_Q4_LITE)
-                if (banked_pf_borrow && (!banked_lent.empty() || sp.chunk() > 0)) {
+                if (banked_pf_borrow && (banked_pre_lend_bytes > 0 || !banked_lent.empty() || sp.chunk() > 0)) {
                     const auto t_rf = Clock::now();
                     if (sp.chunk() > 0) {
                         if (!sp.idle(e)) return false;
                         sp.reset();
                         (void) cudaGetLastError();
                     }
-                    if (!banked_lent.empty()) {
+                    if (banked_pre_lend_bytes > 0 || !banked_lent.empty()) {
                         std::string gerr;
                         const int64_t target_bytes = banked_pre_lend_bytes > 0 ? banked_pre_lend_bytes : xcache.full_bytes();
                         const bool grew = xcache.grow(target_bytes, gerr);
@@ -35156,8 +35156,9 @@ int main(int argc, char** argv) {
                         res_upload();
                         ver.refresh_slot_offsets(xcache.device_slot_offsets(), xcache.full_slots());
                         banked_lent.swap(keep_out);
-                        if (banked_lent.empty()) banked_pre_lend_bytes = 0;
-                        if (!grew || !banked_lent.empty()) {
+                        const bool fully_mapped = xcache.mapped_bytes() >= target_bytes;
+                        if (banked_lent.empty() && fully_mapped) banked_pre_lend_bytes = 0;
+                        if (!grew || !banked_lent.empty() || !fully_mapped) {
                             std::fprintf(stderr, "strata serve: WARNING: banked prefill refill could not regrow all slabs (%zu pending retry): %s\n",
                                          banked_lent.size(), gerr.c_str());
                         }
@@ -35239,7 +35240,7 @@ int main(int argc, char** argv) {
                         seg_lend = sp.chunk();
                         return true;
                     }
-                    if (sp.chunk() > 0 || !banked_lent.empty()) {
+                    if (sp.chunk() > 0 || banked_pre_lend_bytes > 0 || !banked_lent.empty()) {
                         if (!refill(e)) return false;
                     }
                     static constexpr int64_t kBankedStep[] = {16384, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 512, 256};
