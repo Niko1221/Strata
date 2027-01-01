@@ -1370,6 +1370,10 @@ void Engine::alloc_state() {
     s0.kc = kc;
     s0.vc = vc;
     s0.ikc = ikc;
+    s0.kv_cap_cells = kv_cap_cells;
+    s0.kv_k_cap = kv_k_cap;
+    s0.kv_v_cap = kv_v_cap;
+    s0.kv_ik_cap = kv_ik_cap;
     slots.push_back(std::move(s0));
     num_slots = 1;
     bound_slot = 0;
@@ -1456,8 +1460,9 @@ void Engine::alloc_extra_slots() {
     trunk_graph_on = false;
     const size_t gi = slots[0].gdp_S.size();
     const size_t di = slots[0].kc.size();
+    const int slot_init_c = kv_grow_on ? std::min(o.max_ctx, kv_grow_init_cells) : o.max_ctx;
     const size_t gdp_bytes = gi * (24ull * 64ull * 128ull + 3ull * 16896ull) * sizeof(float);
-    const size_t kv_bytes = di * static_cast<size_t>(o.max_ctx) * (256ull + 256ull + 128ull) * sizeof(uint16_t);
+    const size_t kv_bytes = di * static_cast<size_t>(slot_init_c) * (256ull + 256ull + 128ull) * sizeof(uint16_t);
     const size_t per_slot_bytes = gdp_bytes + kv_bytes;
     const double per_slot_gib = static_cast<double>(per_slot_bytes) / 1073741824.0;
     const size_t tracked0 = tracked_bytes;
@@ -1485,13 +1490,18 @@ void Engine::alloc_extra_slots() {
             st.vc.reserve(di);
             st.ikc.reserve(di);
             for (size_t i = 0; i < di; ++i) {
-                st.kc.push_back(dalloc<uint16_t>(static_cast<size_t>(o.max_ctx) * 256));
-                st.vc.push_back(dalloc<uint16_t>(static_cast<size_t>(o.max_ctx) * 256));
-                st.ikc.push_back(dalloc<uint16_t>(static_cast<size_t>(o.max_ctx) * 128));
+                st.kc.push_back(dalloc<uint16_t>(static_cast<size_t>(slot_init_c) * 256));
+                st.vc.push_back(dalloc<uint16_t>(static_cast<size_t>(slot_init_c) * 256));
+                st.ikc.push_back(dalloc<uint16_t>(static_cast<size_t>(slot_init_c) * 128));
             }
+            st.kv_cap_cells = slot_init_c;
+            st.kv_k_cap.assign(di, slot_init_c);
+            st.kv_v_cap.assign(di, slot_init_c);
+            st.kv_ik_cap.assign(di, slot_init_c);
             for (auto p : st.gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
             for (auto p : st.gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
             q.wait();
+            kv_vram_bytes += kv_bytes;
             slots.push_back(std::move(st));
             ++built;
         } catch (const std::exception& ex) {
@@ -1529,16 +1539,24 @@ void Engine::bind_slot(int s) {
     kc = st.kc;
     vc = st.vc;
     ikc = st.ikc;
+    kv_cap_cells = st.kv_cap_cells;
+    kv_k_cap = st.kv_k_cap;
+    kv_v_cap = st.kv_v_cap;
+    kv_ik_cap = st.kv_ik_cap;
 }
 
 void Engine::reset_slot(int s) {
     if (slots.empty() || s < 0 || s >= static_cast<int>(slots.size())) return;
+    complete_active_promos();
+    pending_promos.clear();
     SlotState& st = slots[static_cast<size_t>(s)];
     st.past = 0;
     if (s == bound_slot) past = 0;
     for (auto p : st.gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
     for (auto p : st.gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
     q.wait();
+    qc.wait();
+    if (kv_grow_on) kv_grow_shrink_slot(s);
 }
 
 bool Engine::trim_one_expert_chunk() {
@@ -1714,10 +1732,20 @@ void Engine::restore_trimmed_expert_chunks() {
 }
 
 bool Engine::kv_ensure_capacity(int need_cells) {
+    return kv_ensure_slot_capacity(bound_slot, need_cells);
+}
+
+bool Engine::kv_ensure_slot_capacity(int s, int need_cells) {
     if (need_cells <= 0) return true;
     if (need_cells > o.max_ctx) return false;
     if (kv_stream_on) return kv_stream_ensure_host(need_cells);
-    if (kv_grow_on) return kv_grow_ensure(need_cells);
+    if (kv_grow_on) return kv_grow_ensure_slot(s, need_cells);
+    if (!slots.empty() && s >= 0 && s < static_cast<int>(slots.size())) {
+        const SlotState& st = slots[static_cast<size_t>(s)];
+        if (st.kc.empty()) return true;
+        return need_cells <= st.kv_cap_cells;
+    }
+    if (kc.empty()) return true;
     return need_cells <= kv_cap_cells;
 }
 
@@ -1771,16 +1799,31 @@ bool Engine::kv_stream_ensure_host(int need_cells) {
 }
 
 bool Engine::kv_grow_ensure(int need_cells) {
-    if (!kv_grow_on || kc.empty()) return need_cells <= kv_cap_cells;
-    if (need_cells <= kv_cap_cells) return true;
-    if (need_cells > o.max_ctx) return false;
+    return kv_grow_ensure_slot(bound_slot, need_cells);
+}
 
-    int target = std::max(kv_cap_cells, kKvGrowMinCells);
+bool Engine::kv_grow_ensure_slot(int s, int need_cells) {
+    if (need_cells > o.max_ctx) return false;
+    const bool has_slot = !slots.empty() && s >= 0 && s < static_cast<int>(slots.size());
+    auto& s_kc = has_slot ? slots[static_cast<size_t>(s)].kc : kc;
+    auto& s_vc = has_slot ? slots[static_cast<size_t>(s)].vc : vc;
+    auto& s_ikc = has_slot ? slots[static_cast<size_t>(s)].ikc : ikc;
+    int& s_cap = has_slot ? slots[static_cast<size_t>(s)].kv_cap_cells : kv_cap_cells;
+    auto& s_k_cap = has_slot ? slots[static_cast<size_t>(s)].kv_k_cap : kv_k_cap;
+    auto& s_v_cap = has_slot ? slots[static_cast<size_t>(s)].kv_v_cap : kv_v_cap;
+    auto& s_ik_cap = has_slot ? slots[static_cast<size_t>(s)].kv_ik_cap : kv_ik_cap;
+
+    if (s_kc.empty()) return true;
+    if (!kv_grow_on) return need_cells <= s_cap;
+    if (need_cells <= s_cap) return true;
+
+    int target = std::max(s_cap, kKvGrowMinCells);
     while (target < need_cells && target < o.max_ctx) {
         target = (target <= o.max_ctx / 2) ? (target * 2) : o.max_ctx;
     }
     target = std::min(o.max_ctx, std::max(target, (need_cells + 255) & ~255));
-    const int old_cap = kv_cap_cells;
+    const int old_cap = s_cap;
+    const int slot_past = (!has_slot || s == bound_slot) ? past : slots[static_cast<size_t>(s)].past;
 
     complete_active_promos();
     pending_promos.clear();
@@ -1809,8 +1852,8 @@ bool Engine::kv_grow_ensure(int need_cells) {
         const size_t old_b = static_cast<size_t>(cap_cur) * row_b;
         uint16_t* np = alloc_dev_arr(new_b);
         if (!np) return false;
-        if (past > 0 && ptr) {
-            const int cp = std::min(past, cap_cur);
+        if (slot_past > 0 && ptr) {
+            const int cp = std::min(slot_past, cap_cur);
             q.memcpy(np, ptr, static_cast<size_t>(cp) * row_b).wait();
         }
         if (ptr) {
@@ -1824,37 +1867,66 @@ bool Engine::kv_grow_ensure(int need_cells) {
         return true;
     };
 
-    for (size_t i = 0; i < kc.size(); ++i) {
-        if (!grow_one(kc[i], kv_k_cap[i], 256) ||
-            !grow_one(vc[i], kv_v_cap[i], 256) ||
-            !grow_one(ikc[i], kv_ik_cap[i], 128)) {
+    auto sync_bound = [&]() {
+        if (has_slot && s == bound_slot) {
+            kc = s_kc;
+            vc = s_vc;
+            ikc = s_ikc;
+            kv_cap_cells = s_cap;
+            kv_k_cap = s_k_cap;
+            kv_v_cap = s_v_cap;
+            kv_ik_cap = s_ik_cap;
+        }
+    };
+
+    for (size_t i = 0; i < s_kc.size(); ++i) {
+        if (!grow_one(s_kc[i], s_k_cap[i], 256) ||
+            !grow_one(s_vc[i], s_v_cap[i], 256) ||
+            !grow_one(s_ikc[i], s_ik_cap[i], 128)) {
+            sync_bound();
             std::fprintf(stderr, "[ncsy] [kv-grow] VRAM OOM growing KV %d -> %d cells at layer %zu\n", old_cap, target, i);
             return false;
         }
     }
-    kv_cap_cells = target;
-    if (!slots.empty() && bound_slot >= 0 && bound_slot < static_cast<int>(slots.size())) {
-        slots[static_cast<size_t>(bound_slot)].kc = kc;
-        slots[static_cast<size_t>(bound_slot)].vc = vc;
-        slots[static_cast<size_t>(bound_slot)].ikc = ikc;
+    s_cap = target;
+    sync_bound();
+    if (slots.size() > 1) {
+        std::fprintf(stderr, "[ncsy] [kv-grow] expanded VRAM DSA KV (slot %d) %d -> %d cells (%.1f MiB KV, tracked %.2f GiB)\n",
+                     s, old_cap, s_cap, kv_vram_bytes / 1048576.0, tracked_bytes / 1073741824.0);
+    } else {
+        std::fprintf(stderr, "[ncsy] [kv-grow] expanded VRAM DSA KV %d -> %d cells (%.1f MiB KV, tracked %.2f GiB)\n",
+                     old_cap, s_cap, kv_vram_bytes / 1048576.0, tracked_bytes / 1073741824.0);
     }
-    std::fprintf(stderr, "[ncsy] [kv-grow] expanded VRAM DSA KV %d -> %d cells (%.1f MiB KV, tracked %.2f GiB)\n",
-                 old_cap, kv_cap_cells, kv_vram_bytes / 1048576.0, tracked_bytes / 1073741824.0);
     return true;
 }
 
 void Engine::kv_grow_shrink_reset() {
-    if (!kv_grow_on || kc.empty()) return;
+    kv_grow_shrink_slot(bound_slot);
+}
+
+void Engine::kv_grow_shrink_slot(int s) {
+    const bool has_slot = !slots.empty() && s >= 0 && s < static_cast<int>(slots.size());
+    auto& s_kc = has_slot ? slots[static_cast<size_t>(s)].kc : kc;
+    auto& s_vc = has_slot ? slots[static_cast<size_t>(s)].vc : vc;
+    auto& s_ikc = has_slot ? slots[static_cast<size_t>(s)].ikc : ikc;
+    int& s_cap = has_slot ? slots[static_cast<size_t>(s)].kv_cap_cells : kv_cap_cells;
+    auto& s_k_cap = has_slot ? slots[static_cast<size_t>(s)].kv_k_cap : kv_k_cap;
+    auto& s_v_cap = has_slot ? slots[static_cast<size_t>(s)].kv_v_cap : kv_v_cap;
+    auto& s_ik_cap = has_slot ? slots[static_cast<size_t>(s)].kv_ik_cap : kv_ik_cap;
+
+    if (!kv_grow_on || s_kc.empty()) return;
     const int init_c = std::min(o.max_ctx, kv_grow_init_cells);
     bool need_shrink = false;
-    for (size_t i = 0; i < kc.size(); ++i) {
-        if (kv_k_cap[i] > init_c || kv_v_cap[i] > init_c || kv_ik_cap[i] > init_c) { need_shrink = true; break; }
+    for (size_t i = 0; i < s_kc.size(); ++i) {
+        if (s_k_cap[i] > init_c || s_v_cap[i] > init_c || s_ik_cap[i] > init_c) { need_shrink = true; break; }
     }
     if (!need_shrink) {
         restore_trimmed_expert_chunks();
         return;
     }
-    const int old_cap = kv_cap_cells;
+    const int old_cap = s_cap;
+    complete_active_promos();
+    pending_promos.clear();
     q.wait();
     qc.wait();
     auto shrink_one = [&](uint16_t*& ptr, int& cap_cur, int dim) {
@@ -1880,19 +1952,28 @@ void Engine::kv_grow_shrink_reset() {
         tracked_bytes += new_b;
         kv_vram_bytes += new_b;
     };
-    for (size_t i = 0; i < kc.size(); ++i) {
-        shrink_one(kc[i], kv_k_cap[i], 256);
-        shrink_one(vc[i], kv_v_cap[i], 256);
-        shrink_one(ikc[i], kv_ik_cap[i], 128);
+    for (size_t i = 0; i < s_kc.size(); ++i) {
+        shrink_one(s_kc[i], s_k_cap[i], 256);
+        shrink_one(s_vc[i], s_v_cap[i], 256);
+        shrink_one(s_ikc[i], s_ik_cap[i], 128);
     }
-    kv_cap_cells = init_c;
-    if (!slots.empty() && bound_slot >= 0 && bound_slot < static_cast<int>(slots.size())) {
-        slots[static_cast<size_t>(bound_slot)].kc = kc;
-        slots[static_cast<size_t>(bound_slot)].vc = vc;
-        slots[static_cast<size_t>(bound_slot)].ikc = ikc;
+    s_cap = init_c;
+    if (has_slot && s == bound_slot) {
+        kc = s_kc;
+        vc = s_vc;
+        ikc = s_ikc;
+        kv_cap_cells = s_cap;
+        kv_k_cap = s_k_cap;
+        kv_v_cap = s_v_cap;
+        kv_ik_cap = s_ik_cap;
     }
-    std::fprintf(stderr, "[ncsy] [kv-grow] shrunk VRAM DSA KV %d -> %d cells on reset (%.1f MiB KV)\n",
-                 old_cap, kv_cap_cells, kv_vram_bytes / 1048576.0);
+    if (slots.size() > 1) {
+        std::fprintf(stderr, "[ncsy] [kv-grow] shrunk VRAM DSA KV (slot %d) %d -> %d cells on reset (%.1f MiB KV)\n",
+                     s, old_cap, s_cap, kv_vram_bytes / 1048576.0);
+    } else {
+        std::fprintf(stderr, "[ncsy] [kv-grow] shrunk VRAM DSA KV %d -> %d cells on reset (%.1f MiB KV)\n",
+                     old_cap, s_cap, kv_vram_bytes / 1048576.0);
+    }
     restore_trimmed_expert_chunks();
 }
 
@@ -3206,6 +3287,11 @@ void Engine::forward_prompt_mtp(const int32_t* ids, int n) {
 }
 
 void Engine::forward_stage0(const int32_t* ids, int n, float* host_cur_out) {
+    complete_active_promos();
+    if (kv_stream_on && past < kv_stream_high) kv_stream_rewind(past);
+    if (!kv_ensure_capacity(past + n)) {
+        throw std::runtime_error("KV capacity growth failed (need " + std::to_string(past + n) + " cells, ctx=" + std::to_string(o.max_ctx) + ")");
+    }
     cur = st_a;
     alt = st_b;
     st_m = st_m_base;
@@ -3217,10 +3303,16 @@ void Engine::forward_stage0(const int32_t* ids, int n, float* host_cur_out) {
     }
     past += n;
     if (!slots.empty()) slots[static_cast<size_t>(bound_slot)].past = past;
+    if (kv_stream_on && past > kv_stream_high) kv_stream_high = past;
     q.memcpy(host_cur_out, cur, static_cast<size_t>(n) * 3 * D * sizeof(float)).wait();
 }
 
 void Engine::forward_stage1(const float* host_cur_in, int n, std::vector<float>* out, int nlog, bool want_logits) {
+    complete_active_promos();
+    if (kv_stream_on && past < kv_stream_high) kv_stream_rewind(past);
+    if (!kv_ensure_capacity(past + n)) {
+        throw std::runtime_error("KV capacity growth failed (need " + std::to_string(past + n) + " cells, ctx=" + std::to_string(o.max_ctx) + ")");
+    }
     cur = st_a;
     alt = st_b;
     st_m = st_m_base;
@@ -3231,6 +3323,7 @@ void Engine::forward_stage1(const float* host_cur_in, int n, std::vector<float>*
     }
     past += n;
     if (!slots.empty()) slots[static_cast<size_t>(bound_slot)].past = past;
+    if (kv_stream_on && past > kv_stream_high) kv_stream_high = past;
     if (n <= 8) launch_pending_promos();
     if (want_logits) {
         run_readout_logits(n, std::min(nlog, std::min(n, 64)));
@@ -3245,13 +3338,21 @@ void Engine::forward_stage1(const float* host_cur_in, int n, std::vector<float>*
 
 void Engine::forward_multi(const int* slot_ids, const int32_t* ids, int B) {
     if (B <= 0) return;
+    complete_active_promos();
+    for (int b = 0; b < B; ++b) {
+        const int s = slot_ids[b];
+        const int need = slots[static_cast<size_t>(s)].past + 1;
+        if (!kv_ensure_slot_capacity(s, need)) {
+            throw std::runtime_error("KV capacity growth failed for slot " + std::to_string(s) +
+                                     " (need " + std::to_string(need) + " cells, ctx=" + std::to_string(o.max_ctx) + ")");
+        }
+    }
     struct Guard {
         Engine& e;
         ~Guard() { e.multi_slots = nullptr; e.multi_B = 0; }
     } guard{*this};
     multi_slots = slot_ids;
     multi_B = B;
-    complete_active_promos();
     ++cache_tick;
     cur = st_a;
     alt = st_b;
@@ -3272,13 +3373,21 @@ void Engine::forward_multi(const int* slot_ids, const int32_t* ids, int B) {
 
 void Engine::forward_stage0_multi(const int* slot_ids, const int32_t* ids, int B, float* host_cur_out) {
     if (B <= 0) return;
+    complete_active_promos();
+    for (int b = 0; b < B; ++b) {
+        const int s = slot_ids[b];
+        const int need = slots[static_cast<size_t>(s)].past + 1;
+        if (!kv_ensure_slot_capacity(s, need)) {
+            throw std::runtime_error("KV capacity growth failed for slot " + std::to_string(s) +
+                                     " (need " + std::to_string(need) + " cells, ctx=" + std::to_string(o.max_ctx) + ")");
+        }
+    }
     struct Guard {
         Engine& e;
         ~Guard() { e.multi_slots = nullptr; e.multi_B = 0; }
     } guard{*this};
     multi_slots = slot_ids;
     multi_B = B;
-    complete_active_promos();
     ++cache_tick;
     cur = st_a;
     alt = st_b;
@@ -3299,13 +3408,21 @@ void Engine::forward_stage0_multi(const int* slot_ids, const int32_t* ids, int B
 
 void Engine::forward_stage1_multi(const int* slot_ids, const float* host_cur_in, int B) {
     if (B <= 0) return;
+    complete_active_promos();
+    for (int b = 0; b < B; ++b) {
+        const int s = slot_ids[b];
+        const int need = slots[static_cast<size_t>(s)].past + 1;
+        if (!kv_ensure_slot_capacity(s, need)) {
+            throw std::runtime_error("KV capacity growth failed for slot " + std::to_string(s) +
+                                     " (need " + std::to_string(need) + " cells, ctx=" + std::to_string(o.max_ctx) + ")");
+        }
+    }
     struct Guard {
         Engine& e;
         ~Guard() { e.multi_slots = nullptr; e.multi_B = 0; }
     } guard{*this};
     multi_slots = slot_ids;
     multi_B = B;
-    complete_active_promos();
     ++cache_tick;
     cur = st_a;
     alt = st_b;

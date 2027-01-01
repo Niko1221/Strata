@@ -507,6 +507,8 @@ public:
         std::vector<float*> gdp_S;
         std::vector<float*> gdp_prev;
         std::vector<uint16_t*> kc, vc, ikc;
+        int kv_cap_cells = 0;
+        std::vector<int> kv_k_cap, kv_v_cap, kv_ik_cap;
     };
     int past = 0;
     std::vector<float*> gdp_S, gdp_prev;
@@ -539,9 +541,12 @@ public:
     std::vector<int> kv_k_cap, kv_v_cap, kv_ik_cap;
 
     bool kv_ensure_capacity(int need_cells);
+    bool kv_ensure_slot_capacity(int s, int need_cells);
     bool kv_stream_ensure_host(int need_cells);
     bool kv_grow_ensure(int need_cells);
+    bool kv_grow_ensure_slot(int s, int need_cells);
     void kv_grow_shrink_reset();
+    void kv_grow_shrink_slot(int s);
     void kv_stream_rewind(int new_past);
 
     // Fast Partial-MTP (DMTP-5) state & unrotated final hidden buffer
