@@ -926,7 +926,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_RESIDENT_PLAN_FAST` | on / off | NVIDIA and AMD | - |
 | `STRATA_ROCBLAS_TUNING` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md), [README.md](bench-results/2026-10-06-community-2x-rx-6900xt-0.1.40.1/README.md) |
 | `STRATA_ROCBLAS_VERBOSE` | text | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md) |
-| `STRATA_ROOT_CKPT_EXACT` | on / off | NVIDIA and AMD | Take an eligible system checkpoint on the first read even when experts stream. With it off, Flash-Next waits for a repeat before splitting a system prefix shorter than one prefill chunk. Longer prefixes keep their chunk-aligned checkpoint. |
+| `STRATA_ROOT_CKPT_EXACT` | `1` / `0` | NVIDIA and AMD | With `1`, take an exact checkpoint on the first read of an eligible system prefix, even when experts stream. This can move a longer root off its chunk boundary and split one-off reads. With `0` or unset, streamed Flash-Next uses a chunk-aligned root for longer prefixes and waits for a repeat before splitting an eligible shorter prefix. Later reuse requires matching prefix tokens and a retained checkpoint. |
 | `STRATA_ROPE_TABLE_SKIP` | on / off | NVIDIA and AMD | - |
 | `STRATA_ROUTER_FUSED` | number | NVIDIA and AMD | - |
 | `STRATA_ROUTER_WIDE` | on / off | NVIDIA and AMD | - |
