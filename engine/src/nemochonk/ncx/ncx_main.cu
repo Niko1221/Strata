@@ -736,7 +736,10 @@ struct Engine {
     int batch_slots = 1, prefill_slot = 0;
     std::function<bool(int)> reclaim_idle;  // installed only during continuous serving
     bool batch_decode = false;
+    bool batch_verify = false;
+    int batch_nsegs = 0;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{};
+    int seg_slot[NCX_MAX_SLOTS]{}, seg_pos[NCX_MAX_SLOTS]{}, seg_row0[NCX_MAX_SLOTS]{}, seg_len[NCX_MAX_SLOTS]{};
     ncx::KvArena extra_kv[NCX_MAX_SLOTS - 1];
     ncx::KvArena& slot_kv(int slot) { return slot ? extra_kv[slot - 1] : kv_arena; }
     bool tmax_explicit = false;
@@ -3011,6 +3014,32 @@ struct Engine {
         size_t rb_max = 0;
         ncx::GdpCommitDesc* d_gdp_commit = nullptr;
         int n_gdp_commit = 0;
+        int gdp_commit_slots = 1;
+        struct SlotState {
+            int8_t *kc_i8 = nullptr, *vc_i8 = nullptr;
+            float *ks_f32 = nullptr, *vs_f32 = nullptr;
+            bf16 *h_prev = nullptr, *u0_anchor = nullptr, *x_attn_anchor = nullptr;
+            cudaGraphExec_t g_step0 = nullptr, g_reuse = nullptr, g_chain_ab = nullptr, g_chain_ba = nullptr;
+            int mpos = 0, mpos_lo = 0, ring_max_written = 0;
+            bool anchor_ready = false;
+        };
+        SlotState slot_st[NCX_MAX_SLOTS];
+        int active_slot = 0;
+        void select_slot(int s) {
+            if (!loaded || s < 0 || s >= NCX_MAX_SLOTS || s == active_slot) return;
+            SlotState& cur = slot_st[active_slot];
+            cur.mpos = mpos; cur.mpos_lo = mpos_lo; cur.ring_max_written = ring_max_written; cur.anchor_ready = anchor_ready;
+            cur.g_step0 = g_step0; cur.g_reuse = g_reuse; cur.g_chain_ab = g_chain_ab; cur.g_chain_ba = g_chain_ba;
+            active_slot = s;
+            SlotState& nxt = slot_st[s];
+            kc_i8 = nxt.kc_i8; vc_i8 = nxt.vc_i8; ks_f32 = nxt.ks_f32; vs_f32 = nxt.vs_f32;
+            h_prev = nxt.h_prev; u0_anchor = nxt.u0_anchor; x_attn_anchor = nxt.x_attn_anchor;
+            mpos = nxt.mpos; mpos_lo = nxt.mpos_lo; ring_max_written = nxt.ring_max_written; anchor_ready = nxt.anchor_ready;
+            g_step0 = nxt.g_step0; g_reuse = nxt.g_reuse; g_chain_ab = nxt.g_chain_ab; g_chain_ba = nxt.g_chain_ba;
+        }
+        const ncx::GdpCommitDesc* gdp_commit_for(int slot, int row0) const {
+            return d_gdp_commit + ((size_t)slot * (size_t)HIST_SLOTS + (size_t)row0) * (size_t)n_gdp_commit;
+        }
         void reset_ring(int p0 = 0) { mpos = p0; mpos_lo = p0; ring_max_written = p0; anchor_ready = false; }
     } mtp;
     bool load_dmtp(const std::string& path);
@@ -8855,6 +8884,25 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool x_prequant, bool* wo_pr
             qlin(g.w_in, d_normed, T, dst, x_prequant);
         }
     };
+    if (batch_verify) {
+        if (!g.ver_fused || T > HIST_SLOTS || GDP_QK != 128 || GDP_V != 64 || GDP_HH != 3) std::abort();
+        run_in(g.ver_fused);
+        pmark("g_in");
+        for (int k = 0; k < batch_nsegs; ++k) {
+            const GdpState st_k = g.state(seg_slot[k]);
+            const size_t r0 = (size_t)seg_row0[k];
+            ncx::GdpCommitDesc desc{g.ver_fused + r0 * (size_t)gf_l, st_k.q_conv, st_k.k_conv, st_k.v_conv,
+                                    g.conv_w, g.A_log, g.dt_bias, st_k.ssm};
+            ncx::launch_gdp_verify_ro(desc, g.o_norm,
+                                      d_gdp_o + r0 * (size_t)gh_l * GDP_V,
+                                      d_gdp_onorm + r0 * (size_t)gh_l * GDP_V,
+                                      seg_len[k], gh_l, -1e30f, EPS, st, nullptr, nullptr);
+        }
+        pmark("g_ver_ro");
+        if (skip_wo) return;
+        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        return;
+    }
     const bool rec_commit = record_hist && T <= HIST_SLOTS && g.ver_fused != nullptr && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
     if (rec_commit) {
         run_in(g.ver_fused);
@@ -8985,7 +9033,9 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo, bool x_prequant) {
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     // The indexer projections depend only on the input row. Project the compact
     // batch once if any sequence needs sparse attention, ignoring dense rows below.
-    const bool sparse = batch_decode
+    const bool sparse = batch_verify
+        ? [&]() { for (int k = 0; k < batch_nsegs; ++k) if (seg_pos[k] + seg_len[k] > DSA_TOPK) return true; return false; }()
+        : batch_decode
         ? std::any_of(row_pos, row_pos + T, [](int pos) { return pos >= DSA_TOPK; })
         : p0 + T > DSA_TOPK;
     if (sparse) {
@@ -8993,7 +9043,10 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo, bool x_prequant) {
         nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
         bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
     }
-    if (batch_decode) {
+    if (batch_verify) {
+        for (int k = 0; k < batch_nsegs; ++k)
+            attend(d, d.cache(seg_slot[k]), seg_pos[k], seg_len[k], seg_row0[k]);
+    } else if (batch_decode) {
         for (int r = 0; r < T; ++r) attend(d, d.cache(row_slot[r]), row_pos[r], 1, r);
     } else {
         attend(d, d.cache(prefill_slot), p0, T, 0);
@@ -9405,7 +9458,7 @@ void Engine::forward(const int* ids, int T) {
     static const bool fwd_time = std::getenv("NCX_FWD_TIME") != nullptr;
     static cudaEvent_t ea = nullptr, eb = nullptr;
     if (fwd_time && T == 1) { if (!ea) { cudaEventCreate(&ea); cudaEventCreate(&eb); } cudaEventRecord(ea, st); }
-    if (kv_elastic && !batch_decode) {
+    if (kv_elastic && !batch_decode && !batch_verify) {
         if (!ensure_kv_for(pos + T)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + T); std::exit(5); }
     }
     if (kv_stream_on) ensure_kv_host_for(pos + T);
@@ -10824,10 +10877,18 @@ static int ncx_main_impl(int argc, char** argv) {
             return 2;
         }
         kv_grow_cli = 1;
-        std::fprintf(stderr, "[ncx] %d request slots, drafting off%s\n", slots,
-                     conv_cache_mib_arg > 0 ? "" : ", conversation parking off");
-        dmtp_path.clear();
-        spec_arg = 0;
+        const char* batch_dmtp_env = std::getenv("NCX_BATCH_DMTP5");
+        const bool batch_dmtp_on = batch_dmtp_env && *batch_dmtp_env && std::strcmp(batch_dmtp_env, "0") != 0;
+        if (batch_dmtp_on && dmtp_path.empty() && std::strcmp(batch_dmtp_env, "1") != 0) dmtp_path = batch_dmtp_env;
+        if (batch_dmtp_on && !dmtp_path.empty() && spec_arg != 0) {
+            std::fprintf(stderr, "[ncx] %d request slots, multi-slot DMTP-5 enabled%s\n", slots,
+                         conv_cache_mib_arg > 0 ? "" : ", conversation parking off");
+        } else {
+            std::fprintf(stderr, "[ncx] %d request slots, drafting off%s\n", slots,
+                         conv_cache_mib_arg > 0 ? "" : ", conversation parking off");
+            dmtp_path.clear();
+            spec_arg = 0;
+        }
         if (conv_cache_mib_arg < 0) conv_cache_mib_arg = 0;
     }
     if (cmd == "s5check") return cmd_s5check(model);
