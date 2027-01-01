@@ -109,7 +109,9 @@ using CudaVisionStatePtr = std::unique_ptr<CudaVisionState, CudaVisionStateDelet
 bool cuda_vision_available() noexcept;
 bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid_w, int grid_h,
                         VisionGpuMode mode, bool capture_trace,
-                        CudaVisionStatePtr& state, GpuResult& out, std::string& err);
+                        CudaVisionStatePtr& state, GpuResult& out, std::string& err,
+                        int device = -1,
+                        const std::function<bool()>* should_cancel = nullptr);
 
 } // namespace vision_detail
 
@@ -121,11 +123,16 @@ public:
     bool load(const std::string& mmproj_gguf, std::string& err);
     void set_use_gpu(bool enable);
     bool use_gpu() const { return use_gpu_; }
+    void set_gpu_device(int device) { gpu_device_ = device; }
+    int gpu_device() const { return gpu_device_; }
     void set_gpu_mode(VisionGpuMode mode);
     void set_gpu_options(bool enabled, bool resident = false);
+    void set_gpu_auto_resident(bool allow_resident) { auto_resident_ = allow_resident; }
+    void set_cpu_thread_cap_pct(int pct) { cpu_thread_cap_pct_ = pct; }
     VisionGpuMode gpu_mode() const { return gpu_mode_; }
     bool gpu_enabled() const { return gpu_mode_ != VisionGpuMode::Off; }
     bool gpu_resident() const { return gpu_mode_ == VisionGpuMode::Resident; }
+    size_t estimated_resident_bytes() const noexcept;
     void release_gpu_cache();
     bool loaded() const { return loaded_; }
     int proj_dim() const { return proj_dim_; }
@@ -159,6 +166,9 @@ private:
     bool loaded_ = false;
     bool use_gpu_ = false;
     bool gpu_opt_explicit_ = false;
+    bool auto_resident_ = false;
+    int gpu_device_ = 0;
+    int cpu_thread_cap_pct_ = 70;
     VisionGpuMode gpu_mode_ = VisionGpuMode::Off;
     int proj_dim_ = 0;
     int image_size_ = 896;
