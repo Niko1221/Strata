@@ -14,9 +14,10 @@
 //   MXFP4(39), NVFP4(40), Q2_0(42).
 //
 // Strict per-TU SIMD isolation:
-//   - glimmer_cpu_ffn_base.cpp   : baseline scalar + runtime CPUID dispatch (NO SIMD headers)
-//   - glimmer_cpu_ffn_avx2.cpp   : AVX2 + FMA + F16C kernels only
-//   - glimmer_cpu_ffn_avx512.cpp : AVX-512F/BW/VL/DQ + VNNI kernels only
+//   - glimmer_cpu_ffn_base.cpp    : baseline scalar + runtime CPUID dispatch (NO SIMD headers)
+//   - glimmer_cpu_ffn_avx2.cpp    : AVX2 + FMA + F16C kernels only
+//   - glimmer_cpu_ffn_avxvnni.cpp : AVX2 + FMA + F16C + 256-bit VEX AVX-VNNI kernels only
+//   - glimmer_cpu_ffn_avx512.cpp  : AVX-512F/BW/VL/DQ + VNNI kernels only
 
 #include <cstddef>
 #include <cstdint>
@@ -58,7 +59,8 @@ enum class CpuSimdLevel : int {
     Auto       = -1,
     Base       = 0,
     Avx2       = 1,
-    Avx512Vnni = 2,
+    AvxVnni    = 2,
+    Avx512Vnni = 3,
 };
 
 // Multi-token tiling width: weights are read once from RAM across up to kCpuFfnTileT tokens.
@@ -200,6 +202,11 @@ bool dot_rows_tile_avx2(int qtype, const void* w_data, size_t w_row_bytes,
                         int n_in, int r0, int r1,
                         const CpuFfnActBuf& act, int t0, int nt,
                         float* out, int out_stride);
+
+bool dot_rows_tile_avxvnni(int qtype, const void* w_data, size_t w_row_bytes,
+                           int n_in, int r0, int r1,
+                           const CpuFfnActBuf& act, int t0, int nt,
+                           float* out, int out_stride);
 
 bool quantize_acts_avx512(const float* x_f32, int T, int K,
                           bool need_q80, bool need_q8k, CpuFfnActBuf& out);

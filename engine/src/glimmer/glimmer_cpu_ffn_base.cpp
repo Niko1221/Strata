@@ -191,6 +191,13 @@ CpuSimdLevel detect_x86_simd() noexcept {
     if (os_zmm && has_avx512f && has_avx512dq && has_avx512bw && has_avx512vl && has_avx512vnni) {
         return CpuSimdLevel::Avx512Vnni;
     }
+    const uint32_t max_subleaf7 = r[0];
+    if (max_subleaf7 >= 1) {
+        query_cpuid(7, 1, r);
+        if ((r[0] & (1u << 4)) != 0) {
+            return CpuSimdLevel::AvxVnni;
+        }
+    }
     return CpuSimdLevel::Avx2;
 }
 #endif
@@ -1048,6 +1055,7 @@ CpuSimdLevel cpu_ffn_detect_simd() noexcept {
 const char* cpu_ffn_simd_name(CpuSimdLevel level) noexcept {
     switch (level) {
         case CpuSimdLevel::Avx512Vnni: return "avx512vnni";
+        case CpuSimdLevel::AvxVnni:    return "avxvnni";
         case CpuSimdLevel::Avx2:       return "avx2";
         case CpuSimdLevel::Base:       return "base";
         default:                       return "auto";
@@ -1172,6 +1180,10 @@ void cpu_ffn_dot_rows_tile(int qtype, const void* w_data, size_t w_row_bytes,
     const CpuSimdLevel level = resolve_simd(simd_override);
     if (level == CpuSimdLevel::Avx512Vnni &&
         detail::dot_rows_tile_avx512(qtype, w_data, w_row_bytes, n_in, r0, r1, act, t0, nt, out, out_stride)) {
+        return;
+    }
+    if (level >= CpuSimdLevel::AvxVnni &&
+        detail::dot_rows_tile_avxvnni(qtype, w_data, w_row_bytes, n_in, r0, r1, act, t0, nt, out, out_stride)) {
         return;
     }
     if (level >= CpuSimdLevel::Avx2 &&

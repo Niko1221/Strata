@@ -122,25 +122,54 @@ inline int32_t hsum_i32_128(__m128i s) noexcept {
     return _mm_cvtsi128_si32(s);
 }
 
+#if defined(GLIMMER_CPU_FFN_AVXVNNI_TU) && (defined(__AVXVNNI__) || defined(_MSC_VER))
+#define GLIMMER_FFN_USE_AVXVNNI 1
+#else
+#define GLIMMER_FFN_USE_AVXVNNI 0
+#endif
+
+// 8 x int32 dot of 32 unsigned bytes x 32 signed bytes.
+inline __m256i dpbusd_vec(__m256i u, __m256i s) noexcept {
+#if GLIMMER_FFN_USE_AVXVNNI
+    return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s);
+#else
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1));
+#endif
+}
+
+// 4 x int32 dot of 16 unsigned bytes x 16 signed bytes.
+inline __m128i dpbusd_vec128(__m128i u, __m128i s) noexcept {
+#if GLIMMER_FFN_USE_AVXVNNI
+    return _mm_dpbusd_avx_epi32(_mm_setzero_si128(), u, s);
+#else
+    return _mm_madd_epi16(_mm_maddubs_epi16(u, s), _mm_set1_epi16(1));
+#endif
+}
+
+// acc + madd_epi16(p16, sc)
+inline __m256i dpwssd_acc(__m256i acc, __m256i p16, __m256i sc) noexcept {
+#if GLIMMER_FFN_USE_AVXVNNI
+    return _mm256_dpwssd_avx_epi32(acc, p16, sc);
+#else
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(p16, sc));
+#endif
+}
+
 // Signed int8 x int8 dot over 32 bytes -> int32 sum (safe for activations in [-127, 127]).
 inline int32_t dot_i8x32_avx2(__m256i w, __m256i a) noexcept {
     const __m256i abs_w = _mm256_sign_epi8(w, w);
     const __m256i sgn_a = _mm256_sign_epi8(a, w);
-    const __m256i prod = _mm256_maddubs_epi16(abs_w, sgn_a);
-    const __m256i ones = _mm256_set1_epi16(1);
-    return hsum_i32_avx2(_mm256_madd_epi16(prod, ones));
+    return hsum_i32_avx2(dpbusd_vec(abs_w, sgn_a));
 }
 
 // Unsigned uint8 x signed int8 dot over 32 bytes -> int32 sum (safe when u*a pairs fit in int16).
 inline int32_t dot_u8_i8x32_avx2(__m256i u, __m256i a) noexcept {
-    const __m256i prod = _mm256_maddubs_epi16(u, a);
-    return hsum_i32_avx2(_mm256_madd_epi16(prod, _mm256_set1_epi16(1)));
+    return hsum_i32_avx2(dpbusd_vec(u, a));
 }
 
 // Unsigned uint8 x signed int8 dot over 16 bytes -> int32 sum.
 inline int32_t dot_u8_i8x16_sse(__m128i u, __m128i a) noexcept {
-    const __m128i prod = _mm_maddubs_epi16(u, a);
-    return hsum_i32_128(_mm_madd_epi16(prod, _mm_set1_epi16(1)));
+    return hsum_i32_128(dpbusd_vec128(u, a));
 }
 
 // Unpack 16 bytes of 2-bit Q2_0 values (4 elements per byte, LSB-first) into two __m256i of uint8 in [0..3].
@@ -260,8 +289,7 @@ inline void dot_row_q8_0_t(const uint8_t* w, int nb, const CpuFfnActBuf& act, in
         for (int t = 0; t < NT; ++t) {
             const ActQ8_0Block& ab = act.q80[static_cast<size_t>(t0 + t) * nb + b];
             const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs));
-            const __m256i prod = _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(aq, wq));
-            const int32_t isum = hsum_i32_avx2(_mm256_madd_epi16(prod, _mm256_set1_epi16(1)));
+            const int32_t isum = hsum_i32_avx2(dpbusd_vec(abs_w, _mm256_sign_epi8(aq, wq)));
             acc[t] += d * ab.d * static_cast<float>(isum);
         }
     }
@@ -445,8 +473,7 @@ inline void dot_row_mxfp4_t(const uint8_t* w, int nb, const CpuFfnActBuf& act, i
         for (int t = 0; t < NT; ++t) {
             const ActQ8_0Block& ab = act.q80[static_cast<size_t>(t0 + t) * nb + b];
             const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs));
-            const __m256i prod = _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(aq, wq));
-            const int32_t isum = hsum_i32_avx2(_mm256_madd_epi16(prod, _mm256_set1_epi16(1)));
+            const int32_t isum = hsum_i32_avx2(dpbusd_vec(abs_w, _mm256_sign_epi8(aq, wq)));
             acc[t] += d * ab.d * static_cast<float>(isum);
         }
     }
@@ -516,8 +543,7 @@ inline void dot_row_iq4_nl_t(const uint8_t* w, int nb, const CpuFfnActBuf& act, 
             const ActQ8_0Block& ab = act.q80[static_cast<size_t>(t0 + t) * nb + b];
             const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs));
             // abs_w in [1,127], |aq| in [0,127]: max pair sum = 2*127*127 = 32258 < 32767 (no saturation).
-            const __m256i prod = _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(aq, wq));
-            const int32_t isum = hsum_i32_avx2(_mm256_madd_epi16(prod, _mm256_set1_epi16(1)));
+            const int32_t isum = hsum_i32_avx2(dpbusd_vec(abs_w, _mm256_sign_epi8(aq, wq)));
             acc[t] += d * ab.d * static_cast<float>(isum);
         }
     }
@@ -550,7 +576,7 @@ inline void dot_row_q2_K_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act, i
                 const uint8_t sc0 = scales[k * 2 + 0];
                 const uint8_t sc1 = scales[k * 2 + 1];
                 const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + k * 32));
-                const __m256i prod = _mm256_madd_epi16(_mm256_maddubs_epi16(wu[k], aq), _mm256_set1_epi16(1));
+                const __m256i prod = dpbusd_vec(wu[k], aq);
                 const int32_t i0 = hsum_i32_128(_mm256_castsi256_si128(prod));
                 const int32_t i1 = hsum_i32_128(_mm256_extracti128_si256(prod, 1));
                 sum_ds += static_cast<int32_t>(sc0 & 0xFu) * i0 + static_cast<int32_t>(sc1 & 0xFu) * i1;
@@ -604,7 +630,7 @@ inline void dot_row_q3_K_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act, i
             int32_t sum_i = 0;
             for (int k = 0; k < 8; ++k) {
                 const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + k * 32));
-                const __m256i prod = _mm256_madd_epi16(_mm256_maddubs_epi16(wu[k], aq), _mm256_set1_epi16(1));
+                const __m256i prod = dpbusd_vec(wu[k], aq);
                 const int32_t i0 = hsum_i32_128(_mm256_castsi256_si128(prod)) - 4 * ab.bsums[k * 2 + 0];
                 const int32_t i1 = hsum_i32_128(_mm256_extracti128_si256(prod, 1)) - 4 * ab.bsums[k * 2 + 1];
                 sum_i += (static_cast<int32_t>(scales[k * 2 + 0]) - 32) * i0 +
@@ -642,8 +668,7 @@ inline void dot_row_q4_K_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act, i
             for (int is = 0; is < 8; ++is) {
                 const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + is * 32));
                 const __m256i prod = _mm256_maddubs_epi16(wu[is], aq);
-                sum_ds_v = _mm256_add_epi32(
-                    sum_ds_v, _mm256_madd_epi16(prod, _mm256_set1_epi16(static_cast<int16_t>(sv[is]))));
+                sum_ds_v = dpwssd_acc(sum_ds_v, prod, _mm256_set1_epi16(static_cast<int16_t>(sv[is])));
                 sum_ms += static_cast<int32_t>(mv[is]) * (ab.bsums[is * 2 + 0] + ab.bsums[is * 2 + 1]);
             }
             const int32_t sum_ds = hsum_i32_avx2(sum_ds_v);
@@ -690,8 +715,7 @@ inline void dot_row_q5_K_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act, i
             for (int is = 0; is < 8; ++is) {
                 const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + is * 32));
                 const __m256i prod = _mm256_maddubs_epi16(wu[is], aq);
-                sum_ds_v = _mm256_add_epi32(
-                    sum_ds_v, _mm256_madd_epi16(prod, _mm256_set1_epi16(static_cast<int16_t>(sv[is]))));
+                sum_ds_v = dpwssd_acc(sum_ds_v, prod, _mm256_set1_epi16(static_cast<int16_t>(sv[is])));
                 sum_ms += static_cast<int32_t>(mv[is]) * (ab.bsums[is * 2 + 0] + ab.bsums[is * 2 + 1]);
             }
             const int32_t sum_ds = hsum_i32_avx2(sum_ds_v);
@@ -732,7 +756,7 @@ inline void dot_row_q6_K_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act, i
             int32_t sum_i = 0;
             for (int k = 0; k < 8; ++k) {
                 const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + k * 32));
-                const __m256i prod = _mm256_madd_epi16(_mm256_maddubs_epi16(wu[k], aq), _mm256_set1_epi16(1));
+                const __m256i prod = dpbusd_vec(wu[k], aq);
                 const int32_t i0 = hsum_i32_128(_mm256_castsi256_si128(prod)) - 32 * ab.bsums[k * 2 + 0];
                 const int32_t i1 = hsum_i32_128(_mm256_extracti128_si256(prod, 1)) - 32 * ab.bsums[k * 2 + 1];
                 sum_i += static_cast<int32_t>(sc[k * 2 + 0]) * i0 + static_cast<int32_t>(sc[k * 2 + 1]) * i1;
@@ -771,8 +795,7 @@ inline void dot_row_iq4_xs_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act,
             int32_t sum_i = 0;
             for (int ib = 0; ib < 8; ++ib) {
                 const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + ib * 32));
-                const __m256i prod = _mm256_maddubs_epi16(abs_w[ib], _mm256_sign_epi8(aq, wq[ib]));
-                sum_i += ls[ib] * hsum_i32_avx2(_mm256_madd_epi16(prod, _mm256_set1_epi16(1)));
+                sum_i += ls[ib] * hsum_i32_avx2(dpbusd_vec(abs_w[ib], _mm256_sign_epi8(aq, wq[ib])));
             }
             acc[t] += ab.d * d * static_cast<float>(sum_i);
         }
@@ -856,7 +879,7 @@ inline void dot_row_iq2_xs_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act,
                 const ActQ8_KBlock& ab = act.q8k[static_cast<size_t>(t0 + t) * nsb + sb];
                 const __m256i aq = _mm256_sign_epi8(
                     _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + ib * 32)), mult);
-                const __m256i prod = _mm256_madd_epi16(_mm256_maddubs_epi16(gu, aq), _mm256_set1_epi16(1));
+                const __m256i prod = dpbusd_vec(gu, aq);
                 const int32_t i0 = hsum_i32_128(_mm256_castsi256_si128(prod));
                 const int32_t i1 = hsum_i32_128(_mm256_extracti128_si256(prod, 1));
                 acc[t] += ab.d * (db0 * static_cast<float>(i0) + db1 * static_cast<float>(i1));
@@ -900,7 +923,7 @@ inline void dot_row_iq2_s_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act, 
                 const ActQ8_KBlock& ab = act.q8k[static_cast<size_t>(t0 + t) * nsb + sb];
                 const __m256i aq = _mm256_sign_epi8(
                     _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + ib * 32)), mult);
-                const __m256i prod = _mm256_madd_epi16(_mm256_maddubs_epi16(gu, aq), _mm256_set1_epi16(1));
+                const __m256i prod = dpbusd_vec(gu, aq);
                 const int32_t i0 = hsum_i32_128(_mm256_castsi256_si128(prod));
                 const int32_t i1 = hsum_i32_128(_mm256_extracti128_si256(prod, 1));
                 acc[t] += ab.d * (db0 * static_cast<float>(i0) + db1 * static_cast<float>(i1));
@@ -1016,8 +1039,7 @@ inline void dot_row_iq1_s_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act, 
             for (int t = 0; t < NT; ++t) {
                 const ActQ8_KBlock& ab = act.q8k[static_cast<size_t>(t0 + t) * nsb + sb];
                 const __m256i aq = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + ib * 32));
-                const __m256i prod = _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(aq, gw));
-                const int32_t isum = hsum_i32_avx2(_mm256_madd_epi16(prod, _mm256_set1_epi16(1)));
+                const int32_t isum = hsum_i32_avx2(dpbusd_vec(abs_w, _mm256_sign_epi8(aq, gw)));
                 const int32_t asum = ab.bsums[ib * 2 + 0] + ab.bsums[ib * 2 + 1];
                 acc[t] += ab.d * dl * (static_cast<float>(isum) + delta * static_cast<float>(asum));
             }
@@ -1059,13 +1081,11 @@ inline void dot_row_iq1_m_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act, 
             for (int t = 0; t < NT; ++t) {
                 const ActQ8_KBlock& ab = act.q8k[static_cast<size_t>(t0 + t) * nsb + sb];
                 const __m256i aq_raw = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + ib * 32));
-                const __m256i prod = _mm256_madd_epi16(
-                    _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(aq_raw, gw)), _mm256_set1_epi16(1));
+                const __m256i prod = dpbusd_vec(abs_w, _mm256_sign_epi8(aq_raw, gw));
                 const int32_t i0 = hsum_i32_128(_mm256_castsi256_si128(prod));
                 const int32_t i1 = hsum_i32_128(_mm256_extracti128_si256(prod, 1));
                 const __m256i ones8 = _mm256_set1_epi8(1);
-                const __m256i ones16 = _mm256_set1_epi16(1);
-                const __m256i q4 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, aq_raw), ones16);
+                const __m256i q4 = dpbusd_vec(ones8, aq_raw);
                 const __m256i q8 = _mm256_hadd_epi32(q4, q4);
                 const __m128i lo8 = _mm256_castsi256_si128(q8);
                 const __m128i hi8 = _mm256_extracti128_si256(q8, 1);
@@ -1130,6 +1150,7 @@ inline float hmax_f32_avx2(__m256 v) noexcept {
 
 } // namespace
 
+#if !defined(GLIMMER_CPU_FFN_AVXVNNI_TU)
 bool quantize_acts_avx2(const float* x_f32, int T, int K,
                         bool need_q80, bool need_q8k, CpuFfnActBuf& out) {
     out.T = T;
@@ -1219,11 +1240,23 @@ bool quantize_acts_avx2(const float* x_f32, int T, int K,
     }
     return true;
 }
+#endif  // !GLIMMER_CPU_FFN_AVXVNNI_TU
 
-bool dot_rows_tile_avx2(int qtype, const void* w_data, size_t w_row_bytes,
-                        int n_in, int r0, int r1,
-                        const CpuFfnActBuf& act, int t0, int nt,
-                        float* out, int out_stride) {
+#if defined(GLIMMER_CPU_FFN_AVXVNNI_TU) && !GLIMMER_FFN_USE_AVXVNNI
+bool dot_rows_tile_avxvnni(int, const void*, size_t, int, int, int,
+                           const CpuFfnActBuf&, int, int, float*, int) {
+    return false;
+}
+#else
+#if defined(GLIMMER_CPU_FFN_AVXVNNI_TU)
+bool dot_rows_tile_avxvnni(
+#else
+bool dot_rows_tile_avx2(
+#endif
+    int qtype, const void* w_data, size_t w_row_bytes,
+    int n_in, int r0, int r1,
+    const CpuFfnActBuf& act, int t0, int nt,
+    float* out, int out_stride) {
     if (!cpu_ffn_supported_qtype(qtype)) return false;
     const auto* wb = static_cast<const uint8_t*>(w_data);
     int ti = 0;
@@ -1246,6 +1279,7 @@ bool dot_rows_tile_avx2(int qtype, const void* w_data, size_t w_row_bytes,
     }
     return true;
 }
+#endif  // !(GLIMMER_CPU_FFN_AVXVNNI_TU && !GLIMMER_FFN_USE_AVXVNNI)
 
 } // namespace strata::glimmer::detail
 
@@ -1253,9 +1287,14 @@ bool dot_rows_tile_avx2(int qtype, const void* w_data, size_t w_row_bytes,
 
 namespace strata::glimmer::detail {
 
+#if defined(GLIMMER_CPU_FFN_AVXVNNI_TU)
+bool dot_rows_tile_avxvnni(int, const void*, size_t, int, int, int,
+                           const CpuFfnActBuf&, int, int, float*, int) { return false; }
+#else
 bool quantize_acts_avx2(const float*, int, int, bool, bool, CpuFfnActBuf&) { return false; }
 bool dot_rows_tile_avx2(int, const void*, size_t, int, int, int,
                         const CpuFfnActBuf&, int, int, float*, int) { return false; }
+#endif
 
 } // namespace strata::glimmer::detail
 

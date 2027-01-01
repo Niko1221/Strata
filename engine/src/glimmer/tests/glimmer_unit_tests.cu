@@ -3758,6 +3758,9 @@ static void test_cpu_ffn_and_shared_kv_pool(const TempDir& tmp) {
         if (static_cast<int>(detected) >= static_cast<int>(CpuSimdLevel::Avx2)) {
             levels.push_back(CpuSimdLevel::Avx2);
         }
+        if (static_cast<int>(detected) >= static_cast<int>(CpuSimdLevel::AvxVnni)) {
+            levels.push_back(CpuSimdLevel::AvxVnni);
+        }
         if (static_cast<int>(detected) >= static_cast<int>(CpuSimdLevel::Avx512Vnni)) {
             levels.push_back(CpuSimdLevel::Avx512Vnni);
         }
