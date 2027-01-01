@@ -653,6 +653,10 @@ public:
     /// Opt-in `STRATA_DEVICE_PCIE_FILL=1`: upload fixed-placement `[n_layers * n_expert]` device-visible pinned
     /// host-alias pointers (0 if unpinned) and enable device-side PCIe-only miss planning before the first `run`.
     static constexpr int64_t kStagingBlobs = 16;
+    static int64_t configured_staging_blobs();
+    DevicePcieFillLimits pcie_fill_limits(const char* env) const {
+        return strata::core::device_pcie_fill_limits(env, (int) staging_blobs_);
+    }
     bool set_device_pcie_aliases(const uint64_t* host_aliases, int64_t count, std::string& err);
     void set_pcie_only_share(bool on) { pcie_only_share_ = on; }
     bool device_pcie_fill_active(bool batch_rec = false, bool tree_rec = false, bool loop_on = false) const {

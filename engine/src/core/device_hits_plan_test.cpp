@@ -22,6 +22,15 @@ int main() {
     CHECK(!device_hits_env_on("0"));
     CHECK(device_hits_env_on("1"));
 
+    const auto normal = device_pcie_fill_limits(nullptr, 16);
+    CHECK(normal.single == 16 && normal.split == 8);
+    const auto exact = device_pcie_fill_limits(nullptr, 64);
+    CHECK(exact.single == 64 && exact.split == 32);
+    const auto capped = device_pcie_fill_limits("40", 64);
+    CHECK(capped.single == 40 && capped.split == 32);
+    const auto small = device_pcie_fill_limits("5", 16);
+    CHECK(small.single == 5 && small.split == 5);
+
     CHECK(!route_tail_renorm_env_on(nullptr));
     CHECK(!route_tail_renorm_env_on("0"));
     CHECK(route_tail_renorm_env_on("1"));
