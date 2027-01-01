@@ -20481,6 +20481,69 @@ int main(int argc, char** argv) {
                     (void) cudaGetLastError();
                     return tp2_chunk > 512 ? 2 : 1;
                 }
+                if (tp2_chunk > 512) {
+                    // Post-init headroom check for opt-in chunks > 512 in --serve: ver.init, drafter bind/prepare/
+                    // prompt taps (MTP/DFlash2), and first-request verify CUDA graph instantiation all allocate
+                    // after init_prompt_paths(). Step down cleanly here instead of starting READY with near-zero
+                    // free VRAM and failing OOM on the first request.
+                    int64_t draft_after0 = 0;
+                    if (use_mtp && !prefill_head_alias_bound && native_head.loaded())
+                        draft_after0 += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (use_df2 && native_head.loaded())
+                        draft_after0 += (prefill_head_alias_df2_bound ? 0 : df2_head_bytes()) +
+                                        (strata::program::stage_reserve::df2_after_mib(true) << 20);
+#endif
+                    const bool wddm_now = under_wddm() && spill_discrete_gpu();
+                    int64_t late0_mib = strata::core::wddm_late_alloc_mib(wddm_now, false, strata::core::kLateAllocMib);
+                    int64_t late1_mib = strata::core::wddm_late_alloc_mib(
+                        wddm_now, false, 2 * strata::program::stage_reserve::kWindowMib);
+#ifdef STRATA_RTX30_CUDA
+                    late0_mib += strata::core::rtx30_lazy_module_headroom_mib(primary_device, rtx30_lazy_mod);
+                    late1_mib += strata::core::rtx30_lazy_module_headroom_mib(tp2_dev1, rtx30_lazy_mod);
+#endif
+                    const int64_t need0 = draft_after0 + (late0_mib << 20);
+                    const int64_t need1 = late1_mib << 20;
+                    size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
+                    bool low0 = false, low1 = false;
+                    {
+                        const strata::core::OnDevice on0(primary_device);
+                        if (cudaMemGetInfo(&free0, &tot0) == cudaSuccess) {
+                            const size_t df0 = strata::core::device_free_bytes();
+                            if (df0 > 0) free0 = std::min(free0, df0);
+                            low0 = (int64_t) free0 < need0;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                    }
+                    {
+                        const strata::core::OnDevice on1(tp2_dev1);
+                        if (cudaMemGetInfo(&free1, &tot1) == cudaSuccess) {
+                            const size_t df1 = strata::core::device_free_bytes();
+                            if (df1 > 0) free1 = std::min(free1, df1);
+                            low1 = (int64_t) free1 < need1;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                    }
+                    if (low0 || low1) {
+                        const int bad_dev = low0 ? primary_device : tp2_dev1;
+                        const int64_t bad_free_mib = (int64_t) ((low0 ? free0 : free1) >> 20);
+                        const int64_t bad_need_mib = (low0 ? need0 : need1) >> 20;
+                        tp2_pf0.release();
+                        tp2_pf1.release();
+                        {
+                            const strata::core::OnDevice on1(tp2_dev1);
+                            (void) cudaGetLastError();
+                        }
+                        (void) cudaGetLastError();
+                        err = "[strata-tp2] chunk=" + std::to_string(tp2_chunk) + " leaves " +
+                              std::to_string(bad_free_mib) + " MiB free on CUDA" + std::to_string(bad_dev) +
+                              " (need >= " + std::to_string(bad_need_mib) +
+                              " MiB for verifier/drafter/graph headroom)";
+                        return 2;
+                    }
+                }
                 std::fprintf(stderr, "[strata-tp2] serve prefill ready (chunk=%lld, rank0=CUDA%d, rank1=CUDA%d)\n",
                              (long long) tp2_chunk, primary_device, tp2_dev1);
                 return 0;
