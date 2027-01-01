@@ -246,6 +246,8 @@ struct GlimmerRuntimeFlags {
     static constexpr int kDefaultTiles70Warps = 8;
     static constexpr int kMaxNcDeqMib = 16384;
     static constexpr double kMinVramGibCap = 4.0;
+    static constexpr int kMinRepackReserveMib = 128;
+    static constexpr int kMaxRepackReserveMib = 8192;
 
     // ---- v0.2.38 glimmer_engine.cu flags ----
     bool kv_split = true;                 // GLIMMER_KV_SPLIT
@@ -273,6 +275,7 @@ struct GlimmerRuntimeFlags {
     int tap_pinned_override = -1;             // GLIMMER_TAP_PINNED (-1=auto, 0=off, 1=on)
     bool disable_iq_repack = false;           // GLIMMER_DISABLE_IQ_REPACK
     bool disable_sm86_tiled = false;          // GLIMMER_DISABLE_SM86_TILED
+    bool disable_sm86_iq_tiled = false;       // GLIMMER_DISABLE_SM86_IQ_TILED
     bool fuse_q8_epi = true;                  // GLIMMER_FUSE_Q8_EPI
     bool pf_q8tile = true;                    // GLIMMER_PF_Q8TILE
     int nc_deq_mib = -1;                      // GLIMMER_NC_DEQ_MIB (-1=auto, 0=full, >0 MiB)
@@ -292,6 +295,8 @@ struct GlimmerRuntimeFlags {
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
+    int repack_reserve_mib = -1;          // GLIMMER_REPACK_RESERVE_MIB (-1=auto, else 128..8192 MiB)
+    bool iq_repack_inplace_all = false;   // GLIMMER_IQ_REPACK_INPLACE_ALL (allow Pass 1 in-place R4Tiled for all IQ* when !elastic)
 
     // ---- Volta sm_70 packing flags ----
     bool pack_q4k = true;                       // GLIMMER_PACK_Q4K
@@ -362,6 +367,12 @@ struct GlimmerRuntimeFlags {
         if (tiles70_warps != 4 && tiles70_warps != 8 && tiles70_warps != 16) {
             tiles70_warps = kDefaultTiles70Warps;
         }
+        if (repack_reserve_mib < -1) {
+            repack_reserve_mib = -1;
+        } else if (repack_reserve_mib >= 0) {
+            repack_reserve_mib = std::max(kMinRepackReserveMib,
+                                          std::min(kMaxRepackReserveMib, repack_reserve_mib));
+        }
     }
 
     template <typename Lookup>
@@ -405,6 +416,7 @@ struct GlimmerRuntimeFlags {
         f.tap_pinned_override = parse_env_tristate(lookup("GLIMMER_TAP_PINNED"));
         f.disable_iq_repack = parse_env_bool(lookup("GLIMMER_DISABLE_IQ_REPACK"), false);
         f.disable_sm86_tiled = parse_env_bool(lookup("GLIMMER_DISABLE_SM86_TILED"), false);
+        f.disable_sm86_iq_tiled = parse_env_bool(lookup("GLIMMER_DISABLE_SM86_IQ_TILED"), false);
         f.fuse_q8_epi = parse_env_bool(lookup("GLIMMER_FUSE_Q8_EPI"), true);
         f.pf_q8tile = parse_env_bool(lookup("GLIMMER_PF_Q8TILE"), true);
         f.nc_deq_mib = parse_env_int(lookup("GLIMMER_NC_DEQ_MIB"), 0, kMaxNcDeqMib, -1);
@@ -430,6 +442,12 @@ struct GlimmerRuntimeFlags {
         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
         f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
         f.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
+        int rres = 0;
+        if (parse_env_int_clamped_opt(lookup("GLIMMER_REPACK_RESERVE_MIB"),
+                                      kMinRepackReserveMib, kMaxRepackReserveMib, rres)) {
+            f.repack_reserve_mib = rres;
+        }
+        f.iq_repack_inplace_all = parse_env_bool(lookup("GLIMMER_IQ_REPACK_INPLACE_ALL"), false);
 
         // Volta sm_70 packing flags
         f.pack_q4k = parse_env_bool(lookup("GLIMMER_PACK_Q4K"), true);
