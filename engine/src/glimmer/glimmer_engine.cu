@@ -2129,6 +2129,56 @@ struct GlimmerEngine::Impl {
     static constexpr int kAsyncHopTokens = 128;
     StageXfer hop[kMaxGpus];
     StageXfer tapx[kMaxGpus][kTapRing];
+    // Staggered prefill: what the drafter needs of a chunk waits in host memory, per tapped layer, until the chunk is through the last GPU.
+    // A layer on GPU d has num_gpus - d chunks waiting at most.
+    struct TapHold { PinnedBuf<float> h; CudaEventGuard ev_out, ev_in; bool used = false; };
+    std::vector<std::vector<TapHold>> tap_hold;
+    int tap_hold_rows = 0;
+    bool tap_hold_off = false;   // no pinned memory for it
+    static constexpr size_t kTapHoldMax = 1ull << 30;
+    int hold_chunk = -1;   // >= 0: forward_target_body leaves the drafter's data of this chunk there
+    bool init_tap_hold(int T) {
+        const auto& tl = model.df_cfg.target_layers;
+        if (!tap_pinned || tap_hold_off || !model.df_cfg.enabled || tl.empty()) return false;
+        if (T <= tap_hold_rows) return true;
+        const auto waiting = [&](size_t i) { return static_cast<size_t>(model.draft_device - model.layers[static_cast<size_t>(tl[i] - 1)].device); };
+        size_t n = 0;
+        for (size_t i = 0; i < tl.size(); ++i) n += waiting(i) ? waiting(i) + 1 : 0;
+        if (n * hop_bytes(T, model.cfg.n_embd) > kTapHoldMax) return false;
+        try {
+            tap_hold = std::vector<std::vector<TapHold>>(tl.size());
+            for (size_t i = 0; i < tl.size(); ++i) {
+                if (!waiting(i)) continue;
+                tap_hold[i] = std::vector<TapHold>(waiting(i) + 1);
+                for (auto& x : tap_hold[i]) {
+                    x.h.alloc((hop_bytes(T, model.cfg.n_embd) + sizeof(float) - 1) / sizeof(float));
+                    x.ev_out.create(model.layers[static_cast<size_t>(tl[i] - 1)].device, cudaEventDisableTiming);
+                    x.ev_in.create(model.draft_device, cudaEventDisableTiming);
+                }
+            }
+        } catch (const std::exception&) {
+            tap_hold.clear();
+            tap_hold_rows = 0;
+            tap_hold_off = true;
+            return false;
+        }
+        tap_hold_rows = T;
+        return true;
+    }
+    void load_tap_hold(int chunk, int T) {
+        const int H = model.cfg.n_embd;
+        auto& tw = ws[model.draft_device];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+        for (size_t i = 0; i < tap_hold.size(); ++i) {
+            if (tap_hold[i].empty()) continue;   // the layer is on the drafter's card
+            auto& x = tap_hold[i][static_cast<size_t>(chunk) % tap_hold[i].size()];
+            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, x.ev_out.get(), 0));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_tap_in, x.h.get(), hop_bytes(T, H), cudaMemcpyHostToDevice, tw.stream));
+            hop_unpack(d_tap_in, tw.taps + i * static_cast<size_t>(H), T, H, 5 * H, tw.stream);
+            GLIMMER_CUDA_CHECK(cudaEventRecord(x.ev_in.get(), tw.stream));
+            x.used = true;
+        }
+    }
     int tapx_next[kMaxGpus] = {};
     bool p2p_ok = false;
     bool tp_active = false;
@@ -8332,6 +8382,8 @@ struct GlimmerEngine::Impl {
         }
 
         int tap_idx = 0;
+        if (only_layer >= 0)   // handed out layer by layer: the tapped layers before this one were counted in earlier calls
+            for (const int t : model.df_cfg.target_layers) tap_idx += t < only_layer + 1;
         for (int l = 0; l < cfg.n_layers; ++l) {
             const auto& lw = model.layers[l];
             const int d = lw.device;
@@ -8808,6 +8860,14 @@ struct GlimmerEngine::Impl {
                         w.res, static_cast<size_t>(H) * sizeof(float),
                         static_cast<size_t>(H) * sizeof(float), static_cast<size_t>(T),
                         cudaMemcpyDeviceToDevice, w.stream));
+                } else if (hold_chunk >= 0) {
+                    auto& ring = tap_hold[static_cast<size_t>(tap_idx)];
+                    auto& x = ring[static_cast<size_t>(hold_chunk) % ring.size()];
+                    if (x.used) GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, x.ev_in.get(), 0));
+                    x.used = false;
+                    hop_pack(w.res, d_tap_out[d], T, H, w.stream);
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(x.h.get(), d_tap_out[d], hop_bytes(T, H), cudaMemcpyDeviceToHost, w.stream));
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(x.ev_out.get(), w.stream));
                 } else if (tap_pinned) {
                     // Host bounce between the streams of the two cards, no host wait.
                     const size_t t_bytes = hop_bytes(T, H);
@@ -9086,12 +9146,20 @@ struct GlimmerEngine::Impl {
             w.taps, stride_floats, w.df_tree_compact);
     }
 
-    // One step of a long read: card d gets chunk s - d (no logits, no drafter data). The layers are handed out in turn, one per
-    // card: a card takes about a thousand waiting jobs and then blocks the caller, which must not leave the other cards without work.
-    void forward_step(const int32_t* tokens, int T, int pos0, int s, int n_chunks) {
-        const int n_cards = model.num_gpus, hi = std::min(n_cards - 1, s), lo = std::max(0, s - n_chunks + 1);
-        const auto pos_of = [&](int d) { return pos0 + (s - d) * T; };
-        for (int d = hi; d >= std::max(lo, 1); --d) hop_to_card(d, T);
+    // One step of a long read: card d gets chunk s - d.  The layers are handed out in turn, one per card: a card takes about a thousand
+    // waiting jobs and then blocks the caller, which must not leave the other cards without work.
+    struct StaggeredRead {
+        const int32_t* tokens;
+        int T, pos0, n_chunks;   // every chunk has T tokens but the last one
+        int T_last;
+        LogitMode last_mode;     // what the last layer gives for the last chunk
+        int tap_from;            // the first chunk that feeds the drafter
+    };
+    void forward_step(const StaggeredRead& r, int s) {
+        const int T = r.T, n_cards = model.num_gpus, hi = std::min(n_cards - 1, s), lo = std::max(0, s - r.n_chunks + 1);
+        const auto pos_of = [&](int d) { return r.pos0 + (s - d) * T; };
+        const auto len_of = [&](int d) { return s - d == r.n_chunks - 1 ? r.T_last : T; };
+        for (int d = hi; d >= std::max(lo, 1); --d) hop_to_card(d, len_of(d));
         Turn turn[kMaxGpus];
         int next[kMaxGpus], end[kMaxGpus];
         for (int d = lo; d <= hi; ++d) {
@@ -9101,28 +9169,36 @@ struct GlimmerEngine::Impl {
             for (end[d] = next[d]; end[d] < model.cfg.n_layers && model.layers[static_cast<size_t>(end[d])].device == d;) ++end[d];
             if (d == 0) {
                 wait_h_tok();
-                std::memcpy(h_tok_ids.get(), tokens + s * T, static_cast<size_t>(T) * sizeof(int32_t));
+                std::memcpy(h_tok_ids.get(), r.tokens + s * T, static_cast<size_t>(len_of(0)) * sizeof(int32_t));
             }
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, pos_of(d));
             if (d == 0) {
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(len_of(0)) * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
                 GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
                 h_tok_busy = true;
-                note_target_kv_write(pos_of(0), T);
-                gather_embed_gpu(w, w.d_tok_ids, w.res, T, /*rms_norm=*/true);
+                note_target_kv_write(pos_of(0), len_of(0));
+                gather_embed_gpu(w, w.d_tok_ids, w.res, len_of(0), /*rms_norm=*/true);
             }
-            first_norm(d, next[d], T);
+            first_norm(d, next[d], len_of(d));
         }
         for (bool more = true; more;) {
             more = false;
             for (int d = hi; d >= lo; --d) {
                 if (next[d] == end[d]) continue;
+                const int c = s - d, l = next[d]++;
                 cur_pos0 = pos_of(d);
-                cur_hm_len = std::min(max_ctx, cur_pos0 + T);
-                forward_target_body(T, LogitMode::None, /*capture_taps=*/false, next[d]++);
+                cur_hm_len = std::min(max_ctx, cur_pos0 + len_of(d));
+                hold_chunk = c >= r.tap_from ? c : -1;
+                forward_target_body(len_of(d), c == r.n_chunks - 1 && l == model.cfg.n_layers - 1 ? r.last_mode : LogitMode::None,
+                                    /*capture_taps=*/c >= r.tap_from, l);
+                hold_chunk = -1;
                 more = more || next[d] < end[d];
             }
+        }
+        if (const int c = s - hi; hi == n_cards - 1 && c >= r.tap_from) {
+            load_tap_hold(c, len_of(hi));
+            ingest_draft_taps(len_of(hi), pos_of(hi));
         }
         for (int d = lo; d <= hi; ++d) turn[d].give();
     }
@@ -12494,18 +12570,26 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     if (n_cards >= 2 && !impl_->tp_active && !impl_->paged_batch_active && !prof && impl_->model.draft_device == n_cards - 1 &&
         !impl_->has_cpu_ffn && !impl_->prof_ops_active && impl_->can_gpu_embed()) {
         // Staggered: in step s card d gets chunk s - d, and no step is handed out before every card has finished the
-        // one kWaveDeep steps earlier.  Chunks that feed the drafter or give the first word stay with the loop below.
-        int n_wave = 0;
-        while (pp_off + (n_wave + 1) * chunk_cap < n_prompt && (!use_dflash || pos + (n_wave + 1) * chunk_cap <= tap_start_pos)) ++n_wave;
+        // one kWaveDeep steps earlier.  If the drafter's data can wait in host memory, the chunks that feed it and the last chunk go the
+        // same way; otherwise they stay with the loop below.
+        const int n_full = (n_prompt - pp_off - 1) / chunk_cap;   // full chunks in front of the last one
+        int n_plain = 0;                                          // those that do not feed the drafter
+        while (n_plain < n_full && (!use_dflash || pos + (n_plain + 1) * chunk_cap <= tap_start_pos)) ++n_plain;
+        const bool whole = n_full >= 1 && n_cards > 2 && on_prefill && (!use_dflash || impl_->init_tap_hold(chunk_cap));
+        const int n_wave = whole ? n_full + 1 : n_plain;
         if (n_wave >= 2) {
             const int off0 = pp_off, base = pos, steps = n_wave + n_cards - 1;
+            const int last_len = whole ? n_prompt - pp_off - n_full * chunk_cap : chunk_cap;
+            const Impl::StaggeredRead read{prompt_ids.data() + off0, chunk_cap, base, n_wave, last_len,
+                                           !whole ? LogitMode::None : greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw,
+                                           whole && use_dflash ? n_plain : INT32_MAX};
             for (int s = 0; s < steps; ++s) {
                 const int e = s % Impl::kWaveDeep;
                 for (int d = 0; s >= Impl::kWaveDeep && d < n_cards; ++d) {
                     const int c = s - Impl::kWaveDeep - d;
                     if (c >= 0 && c < n_wave) GLIMMER_CUDA_CHECK(cudaEventSynchronize(impl_->ev_stage[d][e].get()));
                 }
-                impl_->forward_step(prompt_ids.data() + off0, chunk_cap, base, s, n_wave);
+                impl_->forward_step(read, s);
                 for (int d = std::max(0, s - n_wave + 1); d <= std::min(n_cards - 1, s); ++d) {
                     GLIMMER_CUDA_CHECK(cudaSetDevice(d));
                     GLIMMER_CUDA_CHECK(cudaEventRecord(impl_->ev_stage[d][e].get(), impl_->ws[d].stream));
@@ -12521,9 +12605,21 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                     return {};
                 }
             }
-            pp_off += n_wave * chunk_cap;
-            pos += n_wave * chunk_cap;
-            if (use_dflash) impl_->draft_kv_valid_from = std::max(impl_->draft_kv_valid_from, static_cast<int64_t>(pos));
+            if (use_dflash) impl_->draft_kv_valid_from = std::max(impl_->draft_kv_valid_from, static_cast<int64_t>(base) + static_cast<int64_t>(n_plain) * chunk_cap);
+            pp_off += (n_wave - 1) * chunk_cap + last_len;
+            pos += (n_wave - 1) * chunk_cap + last_len;
+            if (whole) {
+                const int td = impl_->tail_device();
+                GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+                if (greedy_fast) GLIMMER_CUDA_CHECK(cudaMemcpyAsync(impl_->h_out_ids.get(), impl_->ws[td].argmax_ids, sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->ws[td].stream));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+                if (greedy_fast) { prefill_argmax_tok = impl_->h_out_ids.get()[0]; prefill_argmax_ready = true; }
+                if (!on_prefill(n_prompt, n_prompt, (now_sec() - t_setup_done) * 1000.0)) {
+                    stats.pp_s = now_sec() - t_setup_done;
+                    stats.wall_s = now_sec() - t_start;
+                    return {};
+                }
+            }
         }
     }
     for (int off = pp_off; off < n_prompt; off += chunk_cap) {
