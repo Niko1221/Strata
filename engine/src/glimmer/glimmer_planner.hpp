@@ -465,10 +465,28 @@ inline uint64_t estimate_swa_kv_bytes(int swa_ring_tokens, int parallel,
 }
 
 // What one request still allocates on a card after the weights: KV cache of its layers, scratch, and the drafter's buffers on the last card.
-inline uint64_t glimmer_card_work_bytes(const GlimmerPlacementPlan& plan, int n_layers, int chunk, bool last_card) noexcept {
-    return plan.global_kv_vram_bytes / kGlimmerGlobalLayers * static_cast<uint64_t>(std::min(n_layers, kGlimmerGlobalLayers)) +
-           plan.swa_kv_bytes / kGlimmerSwaLayers * static_cast<uint64_t>(n_layers) + estimate_prefill_scratch_bytes(chunk) +
-           (last_card ? 256ull * kMiB : 0ull);
+inline uint64_t glimmer_card_work_bytes(const GlimmerPlacementPlan& plan, int n_global, int n_swa, int chunk, bool last_card,
+                                        uint64_t swa_layer_bytes = 0) noexcept {
+    // What one request needs on a card after its weights: KV of the global and SWA layers placed there (resolved formats; global
+    // layers counted only up to the number kept in VRAM), prefill scratch at this chunk, drafter buffers on the last card.
+    // swa_layer_bytes: K+V of one SWA layer as the engine allocates it (ring incl. rollback slack, resolved row size); 0 = planner estimate.
+    const int res = std::max(0, plan.kv_resident_layers);
+    const uint64_t g_layer = res > 0 ? plan.global_kv_vram_bytes / static_cast<uint64_t>(res) : 0ull;
+    return g_layer * static_cast<uint64_t>(std::min(std::max(0, n_global), res)) +
+           (swa_layer_bytes ? swa_layer_bytes : plan.swa_kv_bytes / kGlimmerSwaLayers) * static_cast<uint64_t>(std::max(0, n_swa)) +
+           estimate_prefill_scratch_bytes(chunk) + (last_card ? 256ull * kMiB : 0ull);
+}
+
+// sm_86 tile unpack pool of a card. 1-2 cards: the large pool with 3 GiB free, or the user work reserve + pool + 512 MiB if
+// larger (unchanged). 3+ cards: only when the card's budget covers it for every lane
+// (need_for_large = lanes * (work + large) + reserve); the 3 GiB rule alone no longer decides there.
+inline uint64_t glimmer_sm86_pool_bytes(int num_gpus, uint64_t free_bytes, uint64_t need_for_large, uint64_t current,
+                                        uint64_t large, uint64_t user_reserve = 0) noexcept {
+    const uint64_t min_free_large = std::max<uint64_t>(3072ull * kMiB, user_reserve + large + 512ull * kMiB);
+    const bool big = num_gpus > 2 ? (free_bytes >= need_for_large) : (free_bytes >= min_free_large);
+    if (big && current < large) return large;
+    if (free_bytes >= std::max<uint64_t>(1024ull * kMiB, user_reserve + 256ull * kMiB) && current < 64ull * kMiB) return 64ull * kMiB;
+    return current;
 }
 
 // Computes the whole-PC placement plan without silently shrinking ctx or parallel.

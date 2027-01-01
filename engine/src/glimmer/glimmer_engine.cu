@@ -3584,19 +3584,18 @@ struct GlimmerEngine::Impl {
                     // 3..8 cards: the last one also holds the drafter and easily misses the 3 GiB.  A 64 MiB pool there cuts every product
                     // into four times as many jobs and holds up all the cards, so give it the large one whenever the rest still fits.
                     const uint64_t n_req = static_cast<uint64_t>(std::max(1, options.lanes));
-                    int n_layers = 0;
-                    for (const auto& lw : model.layers) n_layers += (lw.device == d);
-                    const uint64_t work = glimmer_card_work_bytes(plan, n_layers, kMaxChunk, d == model.num_gpus - 1);
-                    const uint64_t reserve_eff = std::max<uint64_t>(plan.vram_safety_reserve_bytes, user_reserve_b);
-                    const bool fits = model.num_gpus > 2 &&
-                                      free_amp >= n_req * (work + target_pool) + reserve_eff;
-                    const size_t min_free_amp = std::max<size_t>(3072ull * kMiB, user_reserve_b + target_pool + 512ull * kMiB);
-                    if ((free_amp >= min_free_amp || fits) && w.tile_deq_pool_bytes < target_pool) {
-                        w.tile_deq_pool_bytes = target_pool;
-                    } else if (free_amp >= std::max<size_t>(1024ull * kMiB, user_reserve_b + 256ull * kMiB) &&
-                               w.tile_deq_pool_bytes < 64ull * kMiB) {
-                        w.tile_deq_pool_bytes = 64ull * kMiB;
+                    int n_global = 0, n_swa = 0;
+                    for (int l = 0; l < cfg.n_layers; ++l) {
+                        if (model.layers[static_cast<size_t>(l)].device != d) continue;
+                        (cfg.sw_pattern[l] == 0 ? n_global : n_swa) += 1;
                     }
+                    // SWA as allocated below (non-paged: K and V rings of target_swa_alloc_cap rows each), not the planner's estimate.
+                    const uint64_t swa_layer = 2ull * static_cast<uint64_t>(target_swa_alloc_cap) *
+                                               kv_row_bytes_for_mode(swa_kv_mode, local_n_kv(), cfg.head_dim);
+                    const uint64_t work = glimmer_card_work_bytes(plan, n_global, n_swa, kMaxChunk, d == model.num_gpus - 1, swa_layer);
+                    const uint64_t reserve_eff = std::max<uint64_t>(plan.vram_safety_reserve_bytes, user_reserve_b);
+                    w.tile_deq_pool_bytes = glimmer_sm86_pool_bytes(model.num_gpus, free_amp, n_req * (work + target_pool) + reserve_eff,
+                                                                    w.tile_deq_pool_bytes, target_pool, user_reserve_b);
                 }
             }
             // Expand tile dequant pool on Turing (sm_75), Volta (sm_70), and Pascal (sm_6x) when VRAM

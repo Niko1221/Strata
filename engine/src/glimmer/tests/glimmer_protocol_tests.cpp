@@ -671,6 +671,42 @@ void test_staggered_prefill_gate() {
 }
 
 #ifndef _WIN32
+void test_sm86_pool_choice() {
+    const uint64_t M = 1024ull * 1024ull, large = 256 * M;
+    // 3+ cards: the budget decides; 3 GiB free alone no longer promotes the pool (review table: 3071/3072/3073 MiB).
+    for (uint64_t f : {3071ull, 3072ull, 3073ull})
+        CHECK(glimmer_sm86_pool_bytes(3, f * M, 4000 * M, 32 * M, large) == 64 * M, "pool: 3 cards, budget short -> 64 MiB");
+    CHECK(glimmer_sm86_pool_bytes(3, 5000 * M, 4000 * M, 32 * M, large) == large, "pool: 3 cards, budget fits -> 256 MiB");
+    CHECK(glimmer_sm86_pool_bytes(8, 900 * M, 4000 * M, 32 * M, large) == 32 * M, "pool: little free -> unchanged");
+    // 1-2 cards keep the 3 GiB rule.
+    CHECK(glimmer_sm86_pool_bytes(2, 3072 * M, ~0ull, 32 * M, large) == large, "pool: 2 cards, 3 GiB -> 256 MiB");
+    CHECK(glimmer_sm86_pool_bytes(2, 3071 * M, 0, 32 * M, large) == 64 * M, "pool: 2 cards, under 3 GiB -> 64 MiB");
+    // Work estimate counts only the layers placed on the card.
+    GlimmerPlacementPlan pl;
+    pl.kv_resident_layers = 13;
+    pl.global_kv_vram_bytes = 13 * 100 * M;
+    pl.swa_kv_bytes = static_cast<uint64_t>(kGlimmerSwaLayers) * 10 * M;
+    const uint64_t a = glimmer_card_work_bytes(pl, 4, 12, 1024, false), b = glimmer_card_work_bytes(pl, 3, 13, 1024, false);
+    CHECK(a - b == 90 * M, "work: one global layer more, one SWA layer less = +90 MiB");
+    CHECK(glimmer_card_work_bytes(pl, 4, 12, 1024, true) - a == 256 * M, "work: the last card adds the drafter buffers");
+    // Review case: 4 global + 14 SWA layers; the planner budgets 3 MiB per SWA layer (3,072 positions), the engine allocates
+    // 4 MiB (4,096 with rollback slack). At the boundary the planner estimate picks the large pool, the allocated size does not.
+    {
+        GlimmerPlacementPlan p2 = pl;
+        p2.swa_kv_bytes = static_cast<uint64_t>(kGlimmerSwaLayers) * 3 * M;
+        const uint64_t est = glimmer_card_work_bytes(p2, 4, 14, 1024, false);
+        const uint64_t alloc = glimmer_card_work_bytes(p2, 4, 14, 1024, false, 4 * M);
+        CHECK(alloc - est == 14 * M, "work: allocated SWA ring adds 14 MiB over the estimate");
+        const uint64_t reserve = 512 * M, free_b = est + large + reserve + 5 * M;
+        CHECK(glimmer_sm86_pool_bytes(3, free_b, est + large + reserve, 32 * M, large) == large, "pool: estimate alone would pick 256 MiB");
+        CHECK(glimmer_sm86_pool_bytes(3, free_b, alloc + large + reserve, 32 * M, large) == 64 * M, "pool: allocated SWA picks 64 MiB");
+    }
+    // 1-2 cards: the user work reserve still raises the bar (reserve + pool + 512 MiB when above 3 GiB), as on main.
+    CHECK(glimmer_sm86_pool_bytes(2, 3500 * M, 0, 32 * M, large, 3072 * M) == 64 * M, "pool: 2 cards, user reserve 3 GiB -> 64 MiB");
+    CHECK(glimmer_sm86_pool_bytes(2, 3840 * M, 0, 32 * M, large, 3072 * M) == large, "pool: 2 cards, reserve + pool + 512 MiB -> 256 MiB");
+    std::printf("[PASS] test_sm86_pool_choice\n");
+}
+
 // ---- Request lanes: same-slot reuse right after a lane frees its slot (host stub engine) ----
 struct LaneStubStats { int cached_tokens = 0; double pp_s = 0.0; int drafts_accepted = 0; int drafts_offered = 0; };
 struct LaneStubFatal : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -801,6 +837,7 @@ int main() {
     test_staggered_prefill_gate();
 #ifndef _WIN32
     test_lane_same_slot_reuse();
+    test_sm86_pool_choice();
 #endif
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
