@@ -126,7 +126,7 @@ using DnFn = void (*)(const kc::NativeFmt&, const uint8_t*, const void* const*, 
 
 // one pass over rows [0, kFF) (gate/up) and [0, kH) (down) in `chunks` pieces taken by `threads` threads; the outputs are the flat [t][row] arrays
 void run_pass(const Case& c, const Acts& ac, int nt, GuFn gu, DnFn dn, int threads, const std::vector<int>& cuts_gu, const std::vector<int>& cuts_dn, float init,
-              std::vector<float>& ff, std::vector<float>& out) {
+              std::vector<float>& ff, std::vector<float>& out, bool use_pool_dispatch = false) {
     ff.assign((size_t) nt * kFF, init);
     out.assign((size_t) nt * kH, init);
     std::vector<float*> fp(nt), op(nt);
@@ -141,7 +141,14 @@ void run_pass(const Case& c, const Acts& ac, int nt, GuFn gu, DnFn dn, int threa
         for (;;) {
             const int i = next_dn.fetch_add(1);
             if (i + 1 >= (int) cuts_dn.size()) break;
-            dn(c.f, c.blob.data(), ac.hp.data(), nt, op.data(), cuts_dn[i], cuts_dn[i + 1]);
+            if (use_pool_dispatch) {
+                const auto mode = dn == kc::native_down_rows ? kc::NativeArithmetic::Default
+                                                             : kc::NativeArithmetic::WindowInvariant;
+                kc::native_pool_down_rows(c.f, c.blob.data(), ac.hp.data(), nt, op.data(),
+                                          cuts_dn[i], cuts_dn[i + 1], mode, threads);
+            } else {
+                dn(c.f, c.blob.data(), ac.hp.data(), nt, op.data(), cuts_dn[i], cuts_dn[i + 1]);
+            }
         }
     };
     if (threads <= 1) {
@@ -219,7 +226,7 @@ void test_pair(int gt, int dt, int reps, uint64_t seed) {
                 const int threads = (int) (std::vector<int>{1, 2, 4, 8, 16})[(size_t) (rep % 5)];
                 const bool rnd = rep % 2 == 0;
                 run_pass(c, rep % 3 ? a0 : a1, nt, m.gu, m.dn, threads, split(kFF, 1 + (int) (rng() % 12), rng, rnd), split(kH, 1 + (int) (rng() % 24), rng, rnd),
-                         rep % 4 == 0 ? std::nanf("") : 0.f, ff, out);
+                         rep % 4 == 0 ? std::nanf("") : 0.f, ff, out, true);
                 ++g_checks;
                 if (!same_bits(ref_ff, ff) || !same_bits(ref_out, out)) {
                     fail(std::string(tag) + " " + m.name + " nt=" + std::to_string(nt) + " rep " + std::to_string(rep) + " threads " + std::to_string(threads) +

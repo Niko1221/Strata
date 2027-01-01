@@ -94,6 +94,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
 
+/// The pool knows how many threads can read weights in this phase, including a participating host.
+void native_pool_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
+                           int r0, int r1, NativeArithmetic arithmetic, int threads);
+
 /// Same per-token result as the corresponding legacy nt=1 call on this build and CPU.
 /// Kernels that already satisfy this contract retain their grouped execution.
 void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,

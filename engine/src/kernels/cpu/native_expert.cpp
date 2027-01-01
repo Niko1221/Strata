@@ -952,7 +952,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 
 template <NativeArithmetic Arithmetic>
 void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
-                      int r0, int r1) {
+                      int r0, int r1, [[maybe_unused]] int threads = 0) {
 #if defined(STRATA_HAVE_Q4S)
     if (f.d_type == strata::core::kNativeTypeQ4s) {
         strata::core::Q4sBlobHeader hdr{};
@@ -997,9 +997,22 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         return;
     }
 #if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
-    if (kq && f.d_type == 13 && f.tail_off == 0 && cpu_avx2_ok() &&
+    // Never extend automatic selection to one-token down projections.
+    static const bool explicit_zen3 = [] {
+        const char* v = std::getenv("STRATA_KQ256_ZEN3");
+        return v && v[0] == '1';
+    }();
+    const bool single = nt == 1 && explicit_zen3 && f.n_ff == 512 && r1 - r0 >= 8 &&
+                        kqd::zen3_single_down(f.d_type, threads);
+    if (kq && f.d_type == 13 && (nt != 1 || single) && f.tail_off == 0 && cpu_avx2_ok() &&
         (Arithmetic == NativeArithmetic::Default || flavour_avx2()) && kqd::kq256_zen3_enabled() &&
         kqd::q5k_rows_zen3(blob + f.down_off, f.d_row, 0, (int) f.n_ff, hq, nt, out, r0, r1)) return;
+    const bool q4_window = f.d_type == 12 && f.n_ff == 512 && nt >= 2 && nt <= 4;
+    if ((q4_window || (single && f.d_type != 13)) && !f.tail_off && kq && cpu_avx2_ok() &&
+        kqd::kq256_zen3_enabled() && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
 #endif
     if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8 || f.d_type == 14
 #if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
@@ -1010,15 +1023,6 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-#if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
-    // Two Q4_K blocks per down row. Reuse their decoded weights across the short window.
-    if (f.d_type == 12 && f.n_ff == 512 && f.tail_off == 0 && nt >= 2 && nt <= 4 &&
-        kq && cpu_avx2_ok() && kqd::kq256_zen3_enabled() &&
-        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
-        kqd::q4k_rows_zen3(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
-        return;
-    }
-#endif
     // 0.2.12: Q5_0 down rows (ggml-cpu's dot, once a token) in 512-bit lanes, the same bits (q50_512_ok checks that on first use): the weights
     // of a block pair are decoded once for all the tokens.  STRATA_NO_Q50_512=1 keeps ggml's dot; STRATA_Q50_512_MIN=N: from N tokens on (default 2).
     static const bool q50_512 = cpu_vnni_ok() && std::getenv("STRATA_NO_Q50_512") == nullptr;
@@ -1166,6 +1170,14 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
                       float* const* out, int r0, int r1) {
     native_down_rows_impl<NativeArithmetic::Default>(f, blob, hq, nt, out, r0, r1);
+}
+
+void native_pool_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
+                           int r0, int r1, NativeArithmetic arithmetic, int threads) {
+    if (arithmetic == NativeArithmetic::WindowInvariant)
+        native_down_rows_impl<NativeArithmetic::WindowInvariant>(f, blob, hq, nt, out, r0, r1, threads);
+    else
+        native_down_rows_impl<NativeArithmetic::Default>(f, blob, hq, nt, out, r0, r1, threads);
 }
 
 void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
