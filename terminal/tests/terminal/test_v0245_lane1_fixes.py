@@ -154,18 +154,21 @@ class SecurityAndCliTests(unittest.TestCase):
         self.assertEqual(derived["effort"], "off")
         self.assertEqual(derived["thinking"], "off")
 
-    def test_qwen4_c1_missing_unsloth_builds_are_known_but_hidden_from_menu(self):
-        """C1/C5: UD-Q2_K_XL and UD-IQ2_XS are promoted to menu=True after C5 Golden-36; the other 13 C1 Unsloth builds remain menu=False."""
-        for b in ("UD-Q2_K_XL", "UD-IQ2_XS"):
-            self.assertIn(b, qwen4_family.GGUF_QUANTS)
-            self.assertIs(qwen4_family.GGUF_QUANTS[b].get("menu"), True)
-            self.assertIsNotNone(qwen4_family.GGUF_QUANTS[b].get("kl"))
-        for b in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_S", "UD-IQ2_M",
+    def test_qwen4_all_42_gguf_builds_synced_and_offered(self):
+        """GG-06 (#12678/#11171): all 12 verified non-mixed C1 Unsloth Dynamic v3.5 builds are synced into GGUF_BUILDS (3 mixed builds excluded)."""
+        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 42)
+        self.assertEqual(set(qwen4_family.GGUF_BUILDS), set(qwen4_family.GGUF_QUANTS))
+        for excluded in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS"):
+            self.assertNotIn(excluded, qwen4_family.GGUF_BUILDS)
+            self.assertNotIn(excluded, qwen4_family.GGUF_QUANTS)
+        for b in ("UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
                   "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_NL", "UD-Q4_K_S",
                   "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q6_K", "Q8_0"):
             self.assertIn(b, qwen4_family.GGUF_QUANTS)
-            self.assertIs(qwen4_family.GGUF_QUANTS[b].get("menu"), False)
-            self.assertNotIn(b, qwen4_family.offered_builds("cuda"))
+            self.assertIn(b, qwen4_family.GGUF_BUILDS)
+            self.assertIn(b, qwen4_family.BUILD_ABOUT)
+            self.assertIs(qwen4_family.GGUF_QUANTS[b].get("menu"), True)
+            self.assertIn(b, qwen4_family.offered_builds("cuda"))
 
 
 class Qwen4Wave1Tests(unittest.TestCase):

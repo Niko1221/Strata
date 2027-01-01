@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from strata_control import qwen4_family as F, qwen4_fit  # noqa: E402
 
 TIERS = tuple(F.BUILDS)
-UD = tuple(g for g in F.GGUF_BUILDS if g.startswith("UD-"))
+UD = tuple(g for g in F.GGUF_BUILDS if g.startswith("UD-") or g == "Q8_0")
 ALL_GGUFS = tuple(g for g in F.GGUF_BUILDS if g not in F.KQ_BUILDS + F.ATOMIC_BUILDS + F.ABIRAY_BUILDS)          # the GGUF rows before the kquants (these are offered from engine 0.1.81: ggufs_for)
 FLAG = F.ENGINE_CAPABILITY_FLAGS["sycl_tiers"]
 
@@ -71,7 +71,7 @@ class Offer(unittest.TestCase):
             for kw in ({"declares": True}, {"declares": False}):
                 offered, default = self.offered(backend=backend, **kw)
                 self.assertEqual(offered, TIERS + UD + (F.ATOMIC_BUILDS if backend == "cuda" else ()), (backend, kw))
-                self.assertEqual(default, "Compact", (backend, kw))
+                self.assertEqual(default, "UD-IQ3_XXS" if backend == "cuda" else "Compact", (backend, kw))
 
 
 class Declaration(unittest.TestCase):
@@ -102,12 +102,14 @@ class Recommendation(unittest.TestCase):
         rows = qwen4_fit.rows(16.0, 32.0, backend="sycl")
         self.assertTrue(rows)
         self.assertFalse([r for r in rows if r["recommended"]], "no tier is recommended on Intel")
-        self.assertTrue([r for r in qwen4_fit.rows(16.0, 32.0, backend="cuda") if r["recommended"]], "other backends keep theirs")
+        self.assertTrue([r for r in qwen4_fit.rows(16.0, 32.0, backend="hip") if r["recommended"]], "AMD keeps its .strata tier recommendation")
         adv = qwen4_fit.advise(16.0, 32.0, backend="sycl", build="Compact")
         self.assertEqual(adv["recommended"]["build"], "UD-Q4_K_XL")
         self.assertEqual(adv["build"], "Compact")                              # the person's choice is respected
-        adv = qwen4_fit.advise(16.0, 32.0, backend="cuda")
-        self.assertIn(adv["recommended"]["build"], TIERS)
+        adv_hip = qwen4_fit.advise(16.0, 32.0, backend="hip")
+        self.assertIn(adv_hip["recommended"]["build"], TIERS)
+        adv_cuda = qwen4_fit.advise(16.0, 32.0, backend="cuda")
+        self.assertEqual(adv_cuda["recommended"]["build"], "UD-IQ3_XXS")       # GG-08 / B1: NVIDIA defaults to memory-matched Unsloth v3.5 GGUF
 
 
 class Features(unittest.TestCase):

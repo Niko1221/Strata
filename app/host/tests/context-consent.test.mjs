@@ -63,6 +63,28 @@ test('legacy auto and tool rules are review-only after restart and exact replace
   assert.equal(store.recallForFirstTurn({ workspacePath, message: 'FINAL-42' }).block, '');
 });
 
+test('#12350 / #12749: pre-upgrade schema v0 databases migrate legacy tool and auto rules to confirmed visibility on open', t => {
+  const { store, workspacePath } = profile(t);
+  const scope = { source: 'user', workspacePath, kind: 'convention' };
+  const r1 = store.remember({ ...scope, content: 'PRE-UPGRADE-TOOL-RULE' }).memory;
+  const r2 = store.remember({ ...scope, content: 'PRE-UPGRADE-AUTO-RULE' }).memory;
+  store.close();
+
+  // Simulate a pre-0.2.45 database: PRAGMA user_version = 0 with legacy 'tool' and 'auto' rows.
+  const db = new DatabaseSync(store.dbPath);
+  db.prepare('UPDATE memories SET source = ? WHERE id = ?').run('tool', r1.id);
+  db.prepare('UPDATE memories SET source = ? WHERE id = ?').run('auto', r2.id);
+  db.exec('PRAGMA user_version = 0');
+  db.close();
+
+  const listed = store.list({ workspacePath });
+  assert.equal(listed.length, 2, 'legacy pre-upgrade rules must be restored on open');
+  assert.deepEqual(listed.map(m => m.source), ['approved-tool', 'approved-tool']);
+  assert.equal(store.recall({ workspacePath, query: 'PRE-UPGRADE-TOOL-RULE' }).length >= 1, true);
+  assert.match(store.recallForFirstTurn({ workspacePath, message: 'hello' }).block, /PRE-UPGRADE-TOOL-RULE/);
+  assert.match(store.recallForFirstTurn({ workspacePath, message: 'hello' }).block, /PRE-UPGRADE-AUTO-RULE/);
+});
+
 test('handoff preserves instructions, late corrections and mixed photo text, excludes unsent pairs, and declares omissions', () => {
   const history = Array.from({ length: 14 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'Line ' + i }));
   history[0].content = 'ORIGINAL_SCOPE';

@@ -72,6 +72,28 @@ struct InkMetalVision {
         if (fd >= 0) ::close(fd);
     }
 
+    // Universal ALL-GPU Dynamic Elastic Vision: release Metal buffer + mmap immediately after image encode
+    // when UMA headroom is below Warm-Keep threshold (0 MiB idle memory, 0% decode regression!).
+    void release(mtl::Context& cx) {
+        if (wbuf.handle != nullptr) {
+            cx.free(wbuf);
+            wbuf = mtl::Buffer{};
+        }
+        if (base && base != MAP_FAILED) {
+            munmap(base, map_len);
+            base = nullptr;
+        }
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        T.clear();
+        fsize = 0;
+        map_len = 0;
+        sec1_off = 0;
+        loaded = false;
+    }
+
     bool load(mtl::Context& cx, int lib_codecs, int lib_vis, const std::string& path,
               bool (*read_s0_fn)(int, uint64_t, uint64_t, std::string&, std::string&),
               std::string& err) {

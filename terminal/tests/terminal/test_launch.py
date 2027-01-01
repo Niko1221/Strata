@@ -148,12 +148,14 @@ class CatalogRules(unittest.TestCase):
             rows = {r.model: r for r in cat.rows()}
             from strata_control import dsv41_family, glimmer_family, ling32_family, nemochonk_family, qwen4_family
             kq = set(qwen4_family.KQ_BUILDS) if qwen4_family.KQ_PUBLIC else set()          # ISTA-DASLab's kquants, once their repo is public (they run on a Mac too)
-            # Keep the expected Mac catalog synced with current offered families (no hidden C1 builds should appear).
-            for hidden_c1 in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M",
-                              "UD-Q2_K_XL", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_NL", "UD-Q4_K_S",
-                              "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q6_K", "Q8_0"):
-                if hidden_c1 in rows:
-                    self.assertNotEqual(rows[hidden_c1].family, "qwen4-35b-a3b")
+            # GG-06 (#12678/#11171): all 12 verified non-mixed extra Unsloth Dynamic v3.5 Qwen4 builds are offered (UD-IQ1_S/UD-IQ1_M/UD-IQ2_XXS excluded).
+            q4_models = {r.model for r in cat.rows() if r.family == "qwen4-35b-a3b"}
+            for promoted in ("UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M",
+                             "UD-Q2_K_XL", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_NL", "UD-Q4_K_S",
+                             "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q6_K", "Q8_0"):
+                self.assertIn(promoted, q4_models)
+            for excluded in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS"):
+                self.assertNotIn(excluded, q4_models)
             for core in ("Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "Compact", "Balanced", "Ultra", "UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q4_K_M"):
                 self.assertIn(core, rows)
             self.assertLessEqual(kq, set(rows))
@@ -1511,6 +1513,122 @@ class ConnectCommand(unittest.TestCase):
                 self.assertIsNone(endpoint.credential)
                 model = json.loads(json.loads(out)["files"][0]["text"])["providers"]["strata"]["models"]["m1"]
                 self.assertEqual(model["capabilities"]["input"], expected)
+
+    def test_connect_discovers_model_context_and_vision_from_health(self):
+        from strata_cli.client import Endpoint
+
+        health = {"service": "strata", "model": "qwen4-35b-a3b-compact", "max_context": 131072, "images": True}
+        with mock.patch.object(Endpoint, "get", autospec=True, return_value=health) as get:
+            code, out, err = run_cli(["connect", "opencode", "--output", "json", "--url", "http://127.0.0.1:18080/v1"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(get.call_count, 1)
+        endpoint, path = get.call_args.args
+        self.assertEqual((endpoint.base_url, path), ("http://127.0.0.1:18080", "/health"))
+        self.assertIsNone(endpoint.credential)
+        cfg = json.loads(json.loads(out)["files"][0]["text"])
+        self.assertEqual(cfg["model"], "strata/qwen4-35b-a3b-compact")
+        model = cfg["providers"]["strata"]["models"]["qwen4-35b-a3b-compact"]
+        self.assertEqual(model["name"], "Qwen4-35B-A3B (Strata, local)")
+        self.assertEqual(model["limit"]["context"], 131072)
+        self.assertEqual(model["capabilities"]["input"], ["text", "image"])
+
+        with mock.patch.object(Endpoint, "get", autospec=True, return_value=health):
+            code, out, err = run_cli(["connect", "claude-code", "--output", "json", "--url", "http://127.0.0.1:18080"])
+        self.assertEqual(code, 0, err)
+        env = json.loads(out)["env"]
+        self.assertEqual(env["ANTHROPIC_MODEL"], "qwen4-35b-a3b-compact")
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "131072")
+
+    def test_connect_ignores_non_strata_health_and_respects_explicit_flags(self):
+        from strata_cli.client import Endpoint
+
+        for reply in (
+            {"service": "other", "model": "foreign", "max_context": 131072, "images": True},
+            {"service": "strata", "model": "", "max_context": 0, "images": True},
+            {"service": "strata", "model": "  ", "max_context": True, "images": True},
+        ):
+            with self.subTest(reply=reply):
+                with mock.patch.object(Endpoint, "get", autospec=True, return_value=reply):
+                    code, out, err = run_cli(["connect", "opencode", "--output", "json", "--url", "http://127.0.0.1:18080"])
+                self.assertEqual(code, 0, err)
+                cfg = json.loads(json.loads(out)["files"][0]["text"])
+                self.assertEqual(cfg["model"], "strata/strata")
+                model = cfg["providers"]["strata"]["models"]["strata"]
+                self.assertEqual(model["limit"]["context"], 32768)
+                self.assertEqual(model["capabilities"]["input"], ["text"])
+
+        other = {"service": "strata", "model": "other", "max_context": 131072, "images": True}
+        with mock.patch.object(Endpoint, "get", autospec=True, return_value=other):
+            code, out, err = run_cli(["connect", "opencode", "--output", "json", "--url", "http://127.0.0.1:18080", "--model", "m1"])
+        self.assertEqual(code, 0, err)
+        model = json.loads(json.loads(out)["files"][0]["text"])["providers"]["strata"]["models"]["m1"]
+        self.assertEqual(model["limit"]["context"], 32768)
+        self.assertEqual(model["capabilities"]["input"], ["text"])
+
+        qwen4 = {"service": "strata", "model": "qwen4-35b-a3b-compact", "max_context": 131072, "images": False}
+        with mock.patch.object(Endpoint, "get", autospec=True, return_value=qwen4):
+            code, out, err = run_cli(["connect", "opencode", "--output", "json", "--url", "http://127.0.0.1:18080", "--context", "64k"])
+        self.assertEqual(code, 0, err)
+        cfg = json.loads(json.loads(out)["files"][0]["text"])
+        self.assertEqual(cfg["model"], "strata/qwen4-35b-a3b-compact")
+        self.assertEqual(cfg["providers"]["strata"]["models"]["qwen4-35b-a3b-compact"]["limit"]["context"], 65536)
+
+    def test_connect_with_different_url_does_not_inherit_unrelated_running_launch(self):
+        from strata_cli.client import Endpoint
+        from strata_cli.launch import cmd
+
+        running_8080 = {
+            "url": "http://127.0.0.1:8080",
+            "urls": ["http://127.0.0.1:8080"],
+            "key": "sk-launch-8080-secret",
+            "model": "qwen3.8-flash-next-q2_0",
+            "context": 131072,
+            "running": True,
+        }
+        health_18080 = {"service": "strata", "model": "qwen4-35b-a3b-compact", "max_context": 32768, "images": False}
+        with mock.patch.object(cmd, "launch_info", return_value=running_8080), \
+                mock.patch.object(Endpoint, "get", autospec=True, return_value=health_18080):
+            code, out, err = run_cli(["connect", "opencode", "--url", "http://127.0.0.1:18080", "--show-key", "--output", "json"])
+        self.assertEqual(code, 0, err)
+        cfg = json.loads(json.loads(out)["files"][0]["text"])
+        self.assertEqual(cfg["model"], "strata/qwen4-35b-a3b-compact")
+        self.assertEqual(cfg["providers"]["strata"]["settings"]["apiKey"], "strata-local")
+        self.assertNotIn("sk-launch-8080-secret", out)
+        self.assertEqual(cfg["providers"]["strata"]["models"]["qwen4-35b-a3b-compact"]["limit"]["context"], 32768)
+
+        # Matching the running launch's URL (even with /v1) still inherits its key, model, and context.
+        masked = harness.mask("sk-launch-8080-secret", "sk-launch-8080-secret")
+        with mock.patch.object(cmd, "launch_info", return_value=running_8080), \
+                mock.patch.object(Endpoint, "get", autospec=True, return_value={"service": "strata", "model": "qwen3.8-flash-next-q2_0", "images": False}):
+            code, out, err = run_cli(["connect", "opencode", "--url", "http://127.0.0.1:8080/v1", "--output", "json"])
+        self.assertEqual(code, 0, err)
+        cfg = json.loads(json.loads(out)["files"][0]["text"])
+        self.assertEqual(cfg["model"], "strata/qwen3.8-flash-next-q2_0")
+        self.assertEqual(cfg["providers"]["strata"]["settings"]["apiKey"], masked)
+        self.assertEqual(cfg["providers"]["strata"]["models"]["qwen3.8-flash-next-q2_0"]["limit"]["context"], 131072)
+
+        # Explicit --preset keeps the preset's metadata even when --url overrides the address.
+        with mock.patch.object(cmd, "launch_info", return_value=running_8080), \
+                mock.patch.object(Endpoint, "get", autospec=True, return_value={"service": "strata", "model": "qwen3.8-flash-next-q2_0", "images": False}):
+            code, out, err = run_cli(["connect", "opencode", "--preset", "Office", "--url", "https://tunnel.example.com", "--output", "json"])
+        self.assertEqual(code, 0, err)
+        cfg = json.loads(json.loads(out)["files"][0]["text"])
+        self.assertEqual(cfg["providers"]["strata"]["settings"]["baseURL"], "https://tunnel.example.com/v1")
+        self.assertEqual(cfg["providers"]["strata"]["settings"]["apiKey"], masked)
+        self.assertEqual(cfg["model"], "strata/qwen3.8-flash-next-q2_0")
+
+    def test_connect_default_url_uses_health_without_no_server_warning(self):
+        from strata_cli.client import Endpoint
+        from strata_cli.launch import cmd
+
+        health = {"service": "strata", "model": "qwen4-35b-a3b-compact", "max_context": 65536, "images": False}
+        with mock.patch.object(cmd, "launch_info", return_value=None), \
+                mock.patch.object(Endpoint, "get", autospec=True, return_value=health):
+            code, out, err = run_cli(["connect", "opencode"])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("No running Strata server was found", out)
+        self.assertIn("Qwen4-35B-A3B (Strata, local)", out)
+        self.assertIn("65536", out)
 
     def test_claude_code_uses_the_anthropic_variables_without_a_login(self):
         code, out, _ = run_cli(["connect", "claude-code", "--url", "http://127.0.0.1:8080", "--key", "sk-x1234567890abc", "--show-key"])
