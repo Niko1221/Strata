@@ -49,6 +49,7 @@ void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_i
 /// `w[o*n_in+i]` is BF16 bits; x/y are F32. n_in must be positive and even, n_out positive, both <= INT_MAX.
 /// x must be 8-byte aligned, w 4-byte aligned, and y 4-byte aligned. Throws on invalid geometry/pointers.
 /// The device buffers must not overlap; allocation bounds remain the caller's responsibility.
+/// CUDA STRATA_MMVF_ROWS=2 pairs single-token output rows for 2048 inputs and 128 or 512 outputs.
 /// No allocations or synchronization, including when stream is null (the CUDA default stream).
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
                          int64_t n_in, int64_t n_out, void* stream);
@@ -67,7 +68,10 @@ bool bf16_gemv_pair_r97(const float* x, int64_t ldx,
                         int64_t n_in, int n_tok, void* stream);
 /// S26 STRATA_LFUSE: bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, n_tok) plus the 1-row
 /// bf16_gemv_fp32_mmvf_multi(x, ldx, w_aux, y_aux, ldy_aux, n_in, 1, n_tok) in ONE launch, every output bitwise the
-/// two calls'. Returns false (nothing launched) unless the rows path applies (STRATA_MMVF_ROWS=1, n_out >= 64, 2-8 rows).
+/// two calls'. Returns false without launching if the shape cannot be fused.
+/// STRATA_MMVF_ROWS=1 selects the rows kernel. Q4 Lite CUDA mode 2 preserves the default
+/// auxiliary dispatch and only pairs rows of eligible non-auxiliary projections.
+/// Disabling Q4 optimizations or enabling the diagnostic check keeps the default kernels in mode 2.
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream);
