@@ -116621,6 +116621,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VHEAD_STAGE2_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/vhead_bitplane.cu",
+     "line": 1227,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7b0dd91556",
+   "first_date": "2026-12-30",
+   "since": null,
+   "last_commit": "7b0dd91556",
+   "last_date": "2026-12-30",
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Opt-in (=1), off by default: a narrow window gives each token more blocks in the second stage of the verify head (engine/src/kernels/cuda/vhead_bitplane.cu, #12707).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VISION_ONDEMAND",
    "backends": [
     "metal"
