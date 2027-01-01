@@ -22,7 +22,7 @@ class DamagedEngine(tu.UpdaterCase):
         return target
 
     def damage(self, target: Path) -> str:
-        library = next(p for p in target.iterdir() if p.name.startswith(("cudart", "libcudart", "libggml")))
+        library = target / self.family["library"]
         body = bytearray(library.read_bytes())
         body[5] ^= 0xFF                                    # same size, one byte changed: only the hash can tell
         library.write_bytes(bytes(body))
