@@ -161,6 +161,9 @@ and their limits. Report what you actually measured and label estimates separate
   profile, so not standard results): sanity 8-11 of 12, every failure a correct value inside a JSON fence. With MTP from
   the files' own draft layer (`qwen4_mtp_rt.py --experts native`, `--spec 3`): IQ2_S 128.9 short-chat / 134.2 agent decode
   tok/s (85.9 / 85.7 without), IQ3_XXS 120.5 / 124.6, at +0.7 GB of VRAM; same text at temperature 0 with MTP on and off.
+- [2027-01-01: 2x RTX PRO 4500 Blackwell 32 GB, Threadripper 7960X, 61 GB RAM](bench-results/2027-01-01-community-2x-rtx-pro-4500-qwen4-ultra/README.md):
+  Strata 0.2.48, Qwen4-35B-A3B Ultra, draft protocol runner (custom track): TP=2 (`--parallel 1`) vs layer split (`--parallel 4`),
+  decode 295 / 239 / 257 vs 232 / 215 / 201 tok/s (short / 4K / 16K), 16K prompt 5,232 vs 10,380 tok/s; one run per setting.
 
 ## Run the standard benchmark
 
