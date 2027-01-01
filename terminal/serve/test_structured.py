@@ -79,6 +79,72 @@ class Structured(unittest.TestCase):
                "response_format": FORMAT, "reasoning_effort": "none", **kwargs}
         return self.request("/v1/chat/completions", req)
 
+    def test_structured_retry_is_opt_in(self):
+        self.assertFalse(self.svc.structured_retry)
+        code, _ = self.chat(["first answer is not JSON", json.dumps(STORY)])
+        self.assertEqual(code, 502)
+        self.assertEqual(self.engine.turns, 1)
+        self.svc.structured_retry = True
+        code, reply = self.chat(["first answer is not JSON", json.dumps(STORY)])
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(json.loads(reply["choices"][0]["message"]["content"]), STORY)
+        self.assertEqual(self.engine.turns, 2)
+
+    def test_structured_retry_is_buffered_and_bounded(self):
+        self.svc.structured_retry = True
+        code, stream = self.chat(["discard this text", json.dumps(STORY)], stream=True)
+        self.assertEqual(code, 200)
+        self.assertNotIn("discard this text", stream)
+        self.assertIn("Photobooth", stream)
+        self.assertEqual(self.engine.turns, 2)
+        code, reply = self.chat(["first invalid answer", "second invalid answer", json.dumps(STORY)])
+        self.assertEqual(code, 502, reply)
+        self.assertEqual(reply["error"]["code"], "structured_output_failed")
+        self.assertEqual(self.engine.turns, 2)
+
+    def test_structured_retry_skips_incomplete_answers_and_tools(self):
+        self.svc.structured_retry = True
+        for request in ({"max_tokens": 1}, {"tools": TOOLS, "tool_choice": "none"}):
+            code, reply = self.chat(["not JSON", json.dumps(STORY)], **request)
+            self.assertEqual(code, 502, reply)
+            self.assertEqual(self.engine.turns, 1)
+
+    def test_structured_retry_usage_counts_both_generations(self):
+        self.svc.structured_retry = True
+        answer = json.dumps(STORY)
+        code, single = self.chat(answer)
+        self.assertEqual(code, 200, single)
+        original_usage = single["usage"]
+        rejected_answers = ("not json", "{}") if HAVE_JSONSCHEMA else ("not json",)
+        for rejected in rejected_answers:
+            rejected_tokens = len(self.tok.encode(rejected)) + 1  # includes MockEngine's end-of-turn token
+            expected = {
+                **original_usage,
+                "completion_tokens": original_usage["completion_tokens"] + rejected_tokens,
+                "total_tokens": original_usage["total_tokens"] + rejected_tokens,
+            }
+            for stream in (False, True):
+                with self.subTest(rejected=rejected, stream=stream):
+                    options = {"stream_options": {"include_usage": True}} if stream else {}
+                    code, reply = self.chat([rejected, answer], stream=stream, **options)
+                    self.assertEqual(code, 200, reply)
+                    self.assertEqual(self.engine.turns, 2)
+                    if stream:
+                        events = [line[6:] for line in reply.splitlines() if line.startswith("data: ")]
+                        self.assertEqual(events[-1], "[DONE]")
+                        chunks = [json.loads(event) for event in events[:-1]]
+                        usage_chunks = [chunk for chunk in chunks if "usage" in chunk]
+                        self.assertEqual(usage_chunks, [chunks[-1]])
+                        self.assertEqual(usage_chunks[0]["choices"], [])
+                        usage = usage_chunks[0]["usage"]
+                        content = "".join(choice["delta"].get("content", "")
+                                          for chunk in chunks for choice in chunk["choices"])
+                    else:
+                        usage = reply["usage"]
+                        content = reply["choices"][0]["message"]["content"]
+                    self.assertEqual(usage, expected)
+                    self.assertEqual(json.loads(content), STORY)
+
     def messages(self, script=None, **kwargs):
         """POST /v1/messages with the Anthropic native carrier output_config.format (what tool-eval-bench --format
         anthropic sends), the same schema as `chat`; `kwargs` adds or replaces request fields."""

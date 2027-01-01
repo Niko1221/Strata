@@ -1,7 +1,4 @@
-"""JSON response formats at the HTTP boundary: prompt once, validate before delivery.
-
-The native engine has no grammar decoder. Failed generations are errors, never
-silently retried or returned as successful structured output.
+"""JSON response formats at the HTTP boundary: prompt and validate before delivery.
 
 `jsonschema` is optional (no new hard dependency of the server): json_object needs only the standard library, and
 json_schema is checked against its schema when the package is installed - without it, only that the answer is one
@@ -14,7 +11,10 @@ from urllib.parse import unquote
 
 
 class StructuredOutputError(RuntimeError):
-    pass
+    def __init__(self, message, *, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
+        self.usage = None
 
 
 class _ObjectOnly:
@@ -248,6 +248,20 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
     return messages, validator
 
 
+def retry_messages(messages):
+    """Reinforce the format in the last user turn without changing the supplied history."""
+    note = ("Return only one JSON object matching the required format. "
+            "Include every required field. Do not add Markdown or text outside the object.")
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        if message.get("role") == "user":
+            content = message.get("content") or ""
+            content = (content + [{"type": "text", "text": note}] if isinstance(content, list)
+                       else content + "\n\n" + note)
+            return [*messages[:i], {**message, "content": content}, *messages[i + 1:]]
+    return [*messages, {"role": "user", "content": note}]
+
+
 def extract_json(text: str) -> str:
     """The first JSON object in `text`: a ```-fenced block's inside when there is one, else the text
     from its first `{`.  Empty when there is nothing to take.  The server's json_schema logprobs
@@ -329,12 +343,12 @@ def validated_json(text, validator, finish):
             except (ValueError, TypeError):
                 value = None
         if value is None:
-            raise StructuredOutputError(f"model did not return valid JSON: {exc}") from exc
+            raise StructuredOutputError(f"model did not return valid JSON: {exc}", retryable=True) from exc
     try:
         error = next(validator.iter_errors(value), None)
     except Exception as exc:
         raise StructuredOutputError(f"could not validate structured output: {exc}") from exc
     if error is not None:
         path = "/" + "/".join(str(part) for part in error.absolute_path)
-        raise StructuredOutputError(f"model output failed the JSON Schema at {path}: {error.message}")
+        raise StructuredOutputError(f"model output failed the JSON Schema at {path}: {error.message}", retryable=True)
     return canonical

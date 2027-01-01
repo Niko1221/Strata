@@ -670,8 +670,8 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
   must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
   work and remote ones are refused. This is schema prompting followed by server validation on the ordinary path, or
-  grammar-constrained decoding when the engine takes token masks and `llguidance` is installed (below); one generation
-  per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
+  grammar-constrained decoding when the engine takes token masks and `llguidance` is installed (below).
+  `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
   without it the answer is only checked to be one JSON object. Malformed output returns **502** with
   `error.code: structured_output_failed`, an invalid schema **400**. Combined with `tools` the pair answers too
   (#782: a tool-call turn passes through, the schema binds the final answer); with `strata_mcp` the token masks
@@ -771,8 +771,17 @@ advances the schema; a turn that opens a tool call leaves the grammar. On a batc
 the masks work too: a constrained request runs on the engine's solo path only, never inside a batch slot and never
 with a mask on a `BGEN` line, and it waits for the slots to empty while other requests decode; constrained requests
 run one at a time, the ordinary batch of unconstrained requests is untouched. Without the engine support or the package
-the server says so once and validation after the turn is all there is. Either way one generation is made per
-request, with no hidden retry. Successful responses contain a validated JSON object. Malformed JSON,
+the server says so once and validates after the turn. By default each request makes one generation.
+Set `STRATA_STRUCTURED_RETRY=1` on the server to allow one more generation on `/v1/chat/completions`
+when a complete answer contains invalid JSON or fails validation. This adds a short format reminder and keeps
+the original token limit. Only the validated answer is sent. Requests with tools, requests that use MCP,
+cancelled requests, and incomplete generations do not get this retry.
+
+When the retry succeeds, `usage.completion_tokens` and its breakdown include both generations. `usage.prompt_tokens`
+and its cache count describe the original input once. `usage.total_tokens` adds that input to both generations.
+Chat responses and streams report the same usage. The timing fields describe the successful generation.
+
+Successful responses contain a validated JSON object. Malformed JSON,
 duplicate keys, non-finite numbers, schema violations and incomplete generations return **502** with
 `error.code: structured_output_failed`; invalid request schemas return **400**. While the masks are live the
 chat route also takes `tools` (and `strata_mcp: true`) together with a JSON format: the grammar has two
