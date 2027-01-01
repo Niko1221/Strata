@@ -107,7 +107,7 @@ def _is_inkling(t: Target) -> bool:
 
 
 def _display_name(t: Target) -> str:
-    m = (t.model or "").lower()
+    m = (t.model or "").strip().lower()
     if m.startswith("hy4-flash"):
         return "Tencent Hy4-Flash (Strata, local)"
     if m.startswith("inkling-2-mini"):
@@ -120,6 +120,8 @@ def _display_name(t: Target) -> str:
         return "NemoChonk-Nano-95B-A7B (Strata, local)"
     if m.startswith(("muse-glimmer", "glimmer")):
         return "Meta Muse-Glimmer 1.5 30B (Strata, local)"
+    if m.startswith(("deepseek-v4.1-flash", "deepseek41", "dsv41")):
+        return "DeepSeek-V4.1-Flash-1214 (Strata, local)"
     if m.startswith("qwen3.6") or m.startswith("qwen36"):
         return "Qwen3.6-35B-A3B (Strata, local)"
     if m.startswith("ornith-1.5"):
