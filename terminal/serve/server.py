@@ -6955,7 +6955,8 @@ class Service:
             # T3a opt-in (default off): STRATA_TOOL_NAME_ENUM=1 enumerates the request's declared tool names
             # in the grammar.  The names come from the very tools array this request rendered (the same
             # template_tools()/openai_tools() result the route built) - never from a later routes() call.
-            names = constrain.safe_tool_names(tools) if os.environ.get("STRATA_TOOL_NAME_ENUM") == "1" else []
+            names = (constrain.safe_tool_names(tools, require_all=fmt.get("type") == "bare")
+                     if os.environ.get("STRATA_TOOL_NAME_ENUM") == "1" else [])
             # Use the declared native XML envelope, not a family guess. A non-XML card or a
             # tokenizer without the exact special opener keeps the existing grammar path.
             from serve import toolformat

@@ -347,6 +347,25 @@ class Portable(unittest.TestCase):
         self.assertFalse(C.Constraint.allowed(c.mask(), self.ids(".")[0]))
         self.assertTrue(any(C.Constraint.allowed(c.mask(), t) for t in self.stop))
 
+    def test_bare_mixed_declared_names_fall_back_to_free_body(self):
+        # The existing parser accepts a declared dotted name; enumerating only the
+        # safe subset would make a legitimate tool unreachable before it could parse.
+        t = {"name": "functions.exec", "parameters": {"type": "object", "properties": {"input": {"type": "string"}}}}
+        mixed = TOOLS + [t]
+        native = "<tool_call>\n<function=functions.exec>\n<parameter=input>\nx\n</parameter>\n</function>\n</tool_call>"
+        parser = FE.OutputParser(thinking=False, tools=mixed, declared_only=True)
+        events = parser.feed(native) + parser.finish("stop")
+        self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call" and e.call],
+                         [("functions.exec", {"input":"x"})])
+        c = self.arm(tools=mixed)[C.KEY]
+        self.assertFalse(c.name_enum)
+        self.advance(c, "<tool_call>")
+        self.assertEqual(c.failed, "tool call")
+        self.assertEqual(C.safe_tool_names(mixed), NAMES) # old explicit schema path unchanged
+        self.assertEqual(C.safe_tool_names(mixed, require_all=True), [])
+        self.assertEqual(C.safe_tool_names(TOOLS + [TOOLS[0]], require_all=True), NAMES)
+
+
 
 @unittest.skipUnless(os.environ.get("STRATA_TEST_QWEN_TOKENIZER"),
                      "actual tokenizer directory not configured")

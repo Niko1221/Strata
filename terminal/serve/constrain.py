@@ -182,20 +182,26 @@ def format_of(sampling: dict):
 _NAME_SAFE = re.compile(r"[A-Za-z0-9_-]+")    # a tool name safe to put in a grammar regex literal
 
 
-def safe_tool_names(tools) -> list[str]:
+def safe_tool_names(tools, require_all=False) -> list[str]:
     """The declared tool names a grammar can enumerate: the request's tools array (template form {name, ...} or
     OpenAI form {type: function, function: {name, ...}} - the same array the route built from its own
     template_tools()/openai_tools() call), filtered to [A-Za-z0-9_-]+.  A name outside that set is left out and
-    falls back to the free REST branch (a grammar regex literal must not carry stray regex syntax)."""
+    falls back to the free REST branch (a grammar regex literal must not carry stray regex syntax).
+    require_all preserves bare-path compatibility: if any declaration is not safe, do not partially enum."""
     out = []
     for t in tools or []:
         if not isinstance(t, dict):
+            if require_all:
+                return []
             continue
         name = t.get("name")
         if name is None and isinstance(t.get("function"), dict):
             name = t["function"].get("name")
-        if isinstance(name, str) and _NAME_SAFE.fullmatch(name) and name not in out:
-            out.append(name)
+        if isinstance(name, str) and _NAME_SAFE.fullmatch(name):
+            if name not in out:
+                out.append(name)
+        elif require_all:
+            return []
     return out
 
 
