@@ -25,6 +25,27 @@ void check(bool ok, const char* what) {
 
 int main() {
     std::printf("rtx30_serving_policy_test\n");
+    {
+        const std::vector<WriterSlotDemand> slots{
+            {0, true, 100., 3}, {1, true, 101., 3}, {2, true, 98., 3}, {3, true, 99., 3}};
+        const auto plan = plan_rtx30_writer_window(slots, 8, 102., 35., false, 0.65, 2);
+        check(plan.picks.size() == 2 && plan.picks[0].slot == 2 && plan.picks[1].slot == 3 &&
+              plan.total_rows == 8, "oldest two writers can use all eight verifier rows");
+    }
+    // Q4-1: max_writers=4 < win_cap=8 with 6 active writers wanting +2 extra rows each:
+    // reserves 4 base rows for the 4 oldest writers (canonical slot order) and shares 4 spare rows evenly.
+    {
+        const std::vector<WriterSlotDemand> slots{
+            {0, true, 95., 2}, {1, true, 100., 2}, {2, true, 90., 2},
+            {3, true, 99., 2}, {4, true, 91., 2},  {5, true, 92., 2}};
+        const auto plan = plan_rtx30_writer_window(slots, /*win_cap=*/8, /*now_ms=*/102., 35., false, 0.65, /*max_writers=*/4);
+        check(plan.picks.size() == 4 && plan.total_rows == 8 && !plan.spec_throttled,
+              "Q4-1: max_writers=4 < win_cap=8 admits 4 oldest writers using all 8 verify rows");
+        check(plan.picks[0].slot == 0 && plan.picks[1].slot == 2 && plan.picks[2].slot == 4 && plan.picks[3].slot == 5 &&
+              plan.picks[0].extra_rows == 1 && plan.picks[1].extra_rows == 1 &&
+              plan.picks[2].extra_rows == 1 && plan.picks[3].extra_rows == 1,
+              "Q4-1: 4 oldest writers sorted canonically with 1 spare draft row each");
+    }
 
     // 1. PR 14: Decode-first admission reserves 1 row per active writer BEFORE any speculative drafts.
     {
