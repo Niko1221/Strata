@@ -226,9 +226,7 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #include "strata/program/prefill_plan.hpp"
 #include "strata/program/draft_kv_plan.hpp"
 #include "strata/program/message_boundary.hpp"
-#ifdef STRATA_Q4_LITE
 #include "strata/program/root_boundary.hpp"
-#endif
 #include "strata/program/reply_branch.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
@@ -21685,8 +21683,8 @@ int main(int argc, char** argv) {
         // checkpoint frees nothing at the next prune, so every save would fault in fresh pages (17 -> 40-60 ms)
         CheckpointPool ckpt_pool(ckpt_pool_env() || slot_ckpt_move_env(), ckpt_pool_cap_env());
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
-#ifdef STRATA_Q4_LITE
         strata::program::SeenPrefixes seen_systems;   // the system prompts of earlier requests (root_boundary.hpp)
+#ifdef STRATA_Q4_LITE
         int64_t system_len = -1;   // the request's system prompt after a template header ends here: that checkpoint stays (-1: none)
 #endif
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
@@ -32470,9 +32468,7 @@ int main(int argc, char** argv) {
             // conversation and every idle batch slot go, and this prompt is read from token 0 (resume == 0 below)
             if (nan_flush) {
                 nan_flush = false;
-#ifdef STRATA_Q4_LITE
                 seen_systems = {};   // the request that is sent again was counted already
-#endif
                 if (nf_prompt_windows) {
                     nf_prompt_windows = false;
                     short_read_off_once = o.short_read > 0;
@@ -37219,7 +37215,11 @@ int main(int argc, char** argv) {
             }
 #else
             int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0)) {
+            const bool from_root = read_from == 0 || resumed_from0;
+            const bool streamed_flash = !all_experts_resident && o.prefill_chunk > 0 &&
+                std::strcmp(strata::core::kGeometryName, "flash_next") == 0;
+            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 &&
+                (from_root || (streamed_flash && read_from < o.prefill_chunk))) {
                 // S2 (#9729, #7919, #11531): walk consecutive system turns (e.g. Qwen4 template turn 1 tools +
                 // turn 2 client system prompt) and checkpoint at the end of the LAST system turn.
                 const int64_t sys_role = (ids[0] == o.turn_token && n > 1) ? ids[1] : -1;
@@ -37237,8 +37237,13 @@ int main(int argc, char** argv) {
                     }();
                     if (!all_experts_resident && o.prefill_chunk > 0 && !root_exact) {
                         const int64_t aligned = (last_sys_end / o.prefill_chunk) * o.prefill_chunk;
-                        if (aligned >= o.prompt_cache_root) root_at = aligned;
-                    } else {
+                        if (streamed_flash && last_sys_end < o.prefill_chunk && reread_to <= 0) {
+                            root_at = strata::program::short_streamed_root(
+                                seen_systems, ids, last_sys_end, read_from, resumed_from0);
+                        } else if (from_root && aligned >= o.prompt_cache_root) {
+                            root_at = aligned;
+                        }
+                    } else if (from_root) {
                         root_at = last_sys_end;
                     }
                 }

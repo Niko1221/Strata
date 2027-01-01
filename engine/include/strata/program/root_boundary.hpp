@@ -111,4 +111,13 @@ private:
     std::vector<Entry> seen_;
 };
 
+/// A streamed Flash-Next prompt shorter than a chunk has no aligned root. Avoid
+/// splitting a one-off read, then take an exact checkpoint when the prefix recurs.
+inline int64_t short_streamed_root(SeenPrefixes& seen, const std::vector<int64_t>& ids,
+                                   int64_t end, int64_t read_from, bool resumed) {
+    if (read_from == end) seen.used(ids, end);
+    if (read_from >= end || (read_from > 0 && !resumed)) return -1;
+    return seen.split(ids, end, resumed) ? end : -1;
+}
+
 } // namespace strata::program
