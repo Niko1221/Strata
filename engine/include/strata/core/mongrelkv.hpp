@@ -71,9 +71,9 @@ struct MongrelKvPolicy {
 
     // Wave 2 caching knobs (immutable_page_cache defaults false for TOCTOU safety on mutable dirs).
     bool immutable_page_cache = false;
-    size_t hydrated_cache_max_bytes = 256u * 1024u * 1024u;
+    size_t hydrated_cache_max_bytes = 2ull * 1024ull * 1024ull * 1024ull;
     size_t hydrated_cache_max_entries = 16u;
-    size_t gpu_cache_max_bytes = 256u * 1024u * 1024u;
+    size_t gpu_cache_max_bytes = 2ull * 1024ull * 1024ull * 1024ull;
     size_t gpu_cache_max_entries = 8u;
 
     bool enabled() const noexcept {
@@ -389,7 +389,7 @@ struct MongrelKvCacheStats {
 // immutable `SavedConversation` snapshots.
 class MongrelKvHydratedCache {
 public:
-    explicit MongrelKvHydratedCache(size_t max_hydrated_bytes = 256u * 1024u * 1024u,
+    explicit MongrelKvHydratedCache(size_t max_hydrated_bytes = 2ull * 1024ull * 1024ull * 1024ull,
                                     size_t max_hydrated_entries = 16u,
                                     size_t max_meta_entries = 512u);
 
@@ -497,7 +497,7 @@ struct MongrelKvGpuCacheStats {
 class MongrelKvGpuHydratedCache {
 public:
     explicit MongrelKvGpuHydratedCache(MongrelKvDeviceOps ops = {},
-                                       size_t max_bytes = 256u * 1024u * 1024u,
+                                       size_t max_bytes = 2ull * 1024ull * 1024ull * 1024ull,
                                        size_t max_entries = 8u,
                                        size_t min_free_headroom_bytes = 512u * 1024u * 1024u);
     ~MongrelKvGpuHydratedCache();

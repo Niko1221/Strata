@@ -1543,6 +1543,53 @@ class TestStrataMongrelKVServer(unittest.TestCase):
         self.assertEqual(store.b64_cache_bytes, 0)
         self.assertEqual(store.cur_bytes, 0)
 
+    def test_hydrated_cache_2gib_default_and_lru_stats(self) -> None:
+        two_gib = 2 * 1024 * 1024 * 1024
+        pol = mk_srv.MongrelKVPolicy(allowed_dirs=("/tmp",))
+        self.assertEqual(mk_srv.MAX_PAGE_BYTES, 256 * 1024 * 1024)
+        self.assertEqual(pol.hydrated_cache_max_bytes, two_gib)
+        self.assertEqual(pol.gpu_cache_max_bytes, two_gib)
+        self.assertNotIn("--mongrel-kv-cache-max-bytes", pol.to_engine_args())
+        self.assertNotIn("--mongrel-kv-gpu-cache-max-bytes", pol.to_engine_args())
+
+        custom = mk_srv.MongrelKVPolicy(
+            allowed_dirs=("/tmp",),
+            hydrated_cache_max_bytes=512 * 1024 * 1024,
+            gpu_cache_max_bytes=128 * 1024 * 1024,
+        )
+        cargs = custom.to_engine_args()
+        self.assertIn("--mongrel-kv-cache-max-bytes", cargs)
+        self.assertIn(str(512 * 1024 * 1024), cargs)
+        self.assertIn("--mongrel-kv-gpu-cache-max-bytes", cargs)
+        self.assertIn(str(128 * 1024 * 1024), cargs)
+
+        cache = mk_srv._BoundedLruCache(max_entries=2, max_bytes=100)
+        self.assertIsNone(cache.get("a"))
+        self.assertTrue(cache.put("a", "va", 60))
+        self.assertEqual(cache.get("a"), "va")
+        self.assertTrue(cache.put("b", "vb", 60))
+        self.assertIsNone(cache.get("a"))
+        self.assertEqual(cache.get("b"), "vb")
+        self.assertEqual(
+            cache.stats(),
+            {
+                "entries": 1,
+                "resident_bytes": 60,
+                "max_entries": 2,
+                "max_bytes": 100,
+                "hits": 2,
+                "misses": 2,
+                "evictions": 1,
+            },
+        )
+
+        disabled = mk_srv._BoundedLruCache(max_entries=0, max_bytes=0)
+        self.assertIsNone(disabled.get("x"))
+        self.assertFalse(disabled.put("x", "vx", 10))
+        self.assertEqual(disabled.hits, 0)
+        self.assertEqual(disabled.misses, 1)
+        self.assertEqual(disabled.evictions, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

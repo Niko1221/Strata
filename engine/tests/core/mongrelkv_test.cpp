@@ -2245,6 +2245,11 @@ void test_wave2_crc32_hex_warmup_and_hydrated_gpu_caches(const fs::path& conf) {
 
         MongrelKvPolicy pol;
         T_CHECK(!pol.immutable_page_cache);  // fail-safe default MUST be false!
+        T_CHECK(pol.max_inline_bytes == 256u * 1024u * 1024u);
+        T_CHECK(pol.max_page_bytes == 256u * 1024u * 1024u);
+        T_CHECK(pol.hydrated_cache_max_bytes == 2ull * 1024ull * 1024ull * 1024ull);
+        T_CHECK(pol.hydrated_cache_max_entries == 16u);
+        T_CHECK(pol.gpu_cache_max_bytes == 2ull * 1024ull * 1024ull * 1024ull);
         pol.allowed_dirs = {dg.dir.string()};
 
         MongrelKvHydratedCache hcache(64u << 20, 8u);

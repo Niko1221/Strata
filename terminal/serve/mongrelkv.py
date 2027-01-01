@@ -449,8 +449,8 @@ class MongrelKVPolicy:
     immutable_page_cache_max_bytes: int = 64 * 1024 * 1024
     digest_cache_max_entries: int = 512
     digest_cache_max_bytes: int = 64 * 1024 * 1024
-    hydrated_cache_max_bytes: int = 256 * 1024 * 1024
-    gpu_cache_max_bytes: int = 256 * 1024 * 1024
+    hydrated_cache_max_bytes: int = 2 * 1024 * 1024 * 1024
+    gpu_cache_max_bytes: int = 2 * 1024 * 1024 * 1024
 
     @property
     def enabled(self) -> bool:
@@ -534,9 +534,9 @@ class MongrelKVPolicy:
             args.extend(["--mongrel-kv-adapter-fingerprint", self.expected_adapter_fingerprint])
         if self.immutable_page_cache:
             args.append("--mongrel-kv-immutable-page-cache")
-        if self.hydrated_cache_max_bytes != 256 * 1024 * 1024:
+        if self.hydrated_cache_max_bytes != 2 * 1024 * 1024 * 1024:
             args.extend(["--mongrel-kv-cache-max-bytes", str(max(0, int(self.hydrated_cache_max_bytes)))])
-        if self.gpu_cache_max_bytes != 256 * 1024 * 1024:
+        if self.gpu_cache_max_bytes != 2 * 1024 * 1024 * 1024:
             args.extend(["--mongrel-kv-gpu-cache-max-bytes", str(max(0, int(self.gpu_cache_max_bytes)))])
         return args
 
@@ -1086,6 +1086,9 @@ class _BoundedLruCache:
         self._lock = threading.Lock()
         self._entries: collections.OrderedDict[Any, tuple[Any, int]] = collections.OrderedDict()
         self._total_bytes = 0
+        self._hits = 0
+        self._misses = 0
+        self._evictions = 0
 
     @property
     def enabled(self) -> bool:
@@ -1100,13 +1103,44 @@ class _BoundedLruCache:
         with self._lock:
             return self._total_bytes
 
+    @property
+    def hits(self) -> int:
+        with self._lock:
+            return self._hits
+
+    @property
+    def misses(self) -> int:
+        with self._lock:
+            return self._misses
+
+    @property
+    def evictions(self) -> int:
+        with self._lock:
+            return self._evictions
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._entries),
+                "resident_bytes": self._total_bytes,
+                "max_entries": self._max_entries,
+                "max_bytes": self._max_bytes,
+                "hits": self._hits,
+                "misses": self._misses,
+                "evictions": self._evictions,
+            }
+
     def get(self, key: Any) -> Any | None:
         if not self.enabled:
+            with self._lock:
+                self._misses += 1
             return None
         with self._lock:
             hit = self._entries.get(key)
             if hit is None:
+                self._misses += 1
                 return None
+            self._hits += 1
             self._entries.move_to_end(key)
             return hit[0]
 
@@ -1126,6 +1160,7 @@ class _BoundedLruCache:
             ):
                 _, (_, old_sz) = self._entries.popitem(last=False)
                 self._total_bytes -= old_sz
+                self._evictions += 1
             self._entries[key] = (value, sz)
             self._total_bytes += sz
             return True
@@ -1230,10 +1265,12 @@ class MongrelKVRouteCache:
             return {
                 "digest_hits": self._digest_hits,
                 "digest_misses": self._digest_misses,
+                "digest_evictions": self._digest_cache.evictions,
                 "digest_entries": len(self._digest_cache),
                 "digest_bytes": self._digest_cache.total_bytes,
                 "immutable_hits": self._immutable_hits,
                 "immutable_misses": self._immutable_misses,
+                "immutable_evictions": self._immutable_path_cache.evictions,
                 "immutable_entries": len(self._immutable_path_cache),
                 "immutable_bytes": self._immutable_path_cache.total_bytes,
                 "immutable_generation": self._immutable_generation,
