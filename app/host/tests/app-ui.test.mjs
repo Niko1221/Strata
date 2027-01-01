@@ -150,3 +150,27 @@ test('window-mode host over HTTP: Quit is refused; the shell (with its secret) r
     assert.equal((await (await fetch(`${base}/api/app/mode`)).json()).reason, 'window-failed');
   } finally { await stopAndRemove(host, home); }
 });
+
+test('#12754: setAutoStart routes through dynamically registered window shell bridge and propagates failures', async () => {
+  const calls = [];
+  const ui = createAppUi({
+    env: { STRATA_UI_MODE: 'window' },
+    createUpdater: ({ env }) => env.STRATA_SHELL_BRIDGE ? {
+      check: async () => ({ available: false }),
+      install: async () => {},
+      setAutoStart: async enabled => {
+        calls.push({ bridge: env.STRATA_SHELL_BRIDGE, enabled });
+        return { updated: enabled, enabled, ...(enabled ? {} : { error: 'disk read-only' }) };
+      },
+    } : null,
+  });
+  // Before setBridge, setAutoStart reports unavailable rather than silently claiming success.
+  assert.deepEqual(await ui.setAutoStart(true), { available: false, updated: false, enabled: true });
+  ui.setBridge({ url: 'http://127.0.0.1:6123', token: 'f'.repeat(32) });
+  assert.deepEqual(await ui.setAutoStart(true), { updated: true, enabled: true });
+  assert.deepEqual(await ui.setAutoStart(false), { updated: false, enabled: false, error: 'disk read-only' });
+  assert.deepEqual(calls, [
+    { bridge: 'http://127.0.0.1:6123', enabled: true },
+    { bridge: 'http://127.0.0.1:6123', enabled: false },
+  ]);
+});

@@ -7,7 +7,30 @@ import { nowIso, round, sameSecret, uid } from './util.mjs';
 const requests = [];
 const MAX_REQUESTS = 60;
 const cancellations = new Map();
+/** Per-API-key usage counters (#7067 / V-10), keyed strictly by masked display label — NEVER raw secrets. */
+const apiKeyStats = new Map();
 let revision = Date.now();
+
+function touchApiKey(label, delta = {}) {
+  if (!label || typeof label !== 'string') return;
+  const existing = apiKeyStats.get(label) ?? { name: label, requests: 0, active: 0, tokensIn: 0, tokensOut: 0, lastUsedAt: null };
+  if (delta.started) {
+    existing.requests += 1;
+    existing.active += 1;
+    existing.lastUsedAt = nowIso();
+  }
+  if (delta.finished) {
+    existing.active = Math.max(0, existing.active - 1);
+    existing.lastUsedAt = nowIso();
+  }
+  if (typeof delta.tokensIn === 'number' && Number.isFinite(delta.tokensIn) && delta.tokensIn > 0) {
+    existing.tokensIn += Math.round(delta.tokensIn);
+  }
+  if (typeof delta.tokensOut === 'number' && Number.isFinite(delta.tokensOut) && delta.tokensOut > 0) {
+    existing.tokensOut += Math.round(delta.tokensOut);
+  }
+  apiKeyStats.set(label, existing);
+}
 
 let hubRef = null;
 let tunnel = { status: 'idle', mode: null, url: null, error: null, installed: false, originUrl: null };
@@ -62,7 +85,13 @@ export function state() {
       tokensOut: requests.reduce((sum, r) => sum + (r.tokensOut || 0), 0),
     },
     requests: [...requests].reverse(),
+    apiKeyUsage: [...apiKeyStats.values()].sort((a, b) => b.requests - a.requests || b.tokensOut - a.tokensOut),
     pauseServing: !!s.serving?.pauseServing,
+    /** G-37 (#6332, #6931, #7078, #7914): opt-in multi-model hot-switch on the unified API endpoint (OFF by default). */
+    hotSwitchModels: s.serving?.hotSwitchModels === true,
+    hotSwitchTimeoutMs: Number.isFinite(Number(s.serving?.hotSwitchTimeoutMs))
+      ? Math.max(10_000, Math.min(600_000, Math.round(Number(s.serving.hotSwitchTimeoutMs))))
+      : 120_000,
     mcpTools: Array.isArray(s.serving?.mcpTools) ? [...s.serving.mcpTools] : [],
     trustedOrigins: Array.isArray(s.serving?.trustedOrigins) ? [...s.serving.trustedOrigins] : [],
   };
@@ -82,6 +111,12 @@ export function patch(body) {
   else if (typeof body.apiKey === 'string' && body.apiKey.trim()) serving.apiKey = body.apiKey.trim();
   else if (body.generateKey) serving.apiKey = `sk-strata-${randomBytes(12).toString('hex')}`;
   if (typeof body.pauseServing === 'boolean') serving.pauseServing = body.pauseServing;
+  if (typeof body.hotSwitchModels === 'boolean') serving.hotSwitchModels = body.hotSwitchModels;
+  if (body.hotSwitchTimeoutMs !== undefined) {
+    const ms = Number(body.hotSwitchTimeoutMs);
+    if (!Number.isFinite(ms) || ms < 10_000 || ms > 600_000) throw new Error('Model switch timeout must be between 10 and 600 seconds.');
+    serving.hotSwitchTimeoutMs = Math.round(ms);
+  }
   // The origins of pages that may use /v1 without an API key besides this app's own (as strata serve's trusted_origins): exact
   // http(s) origins, at most 32. No UI; set through PATCH /api/serving.
   if (Array.isArray(body.trustedOrigins)) serving.trustedOrigins = [...new Set(body.trustedOrigins.map(trustedOrigin).filter(Boolean))].slice(0, 32);
@@ -94,6 +129,15 @@ export function patch(body) {
   update({ serving });
   emit();
   return state();
+}
+
+export function readApiKey() {
+  const key = getStore().serving?.apiKey;
+  return typeof key === 'string' && key.trim() ? key.trim() : null;
+}
+
+export function isLoopbackAddress(remoteAddress) {
+  return LOOPBACK.test(String(remoteAddress ?? ''));
 }
 
 export function authorized(req) {
@@ -156,7 +200,7 @@ export function v1OriginRefused(req, via = 'app') {
   return !(Array.isArray(trusted) && trusted.includes(`${url.protocol}//${url.host}`));
 }
 
-export function open({ client, endpoint, tokensIn = null, model, instanceId, gpuIds, cancel }) {
+export function open({ client, endpoint, tokensIn = null, model, instanceId, gpuIds, cancel, apiKeyLabel = null }) {
   const entry = {
     id: uid('req'),
     at: nowIso(),
@@ -168,10 +212,14 @@ export function open({ client, endpoint, tokensIn = null, model, instanceId, gpu
     durationMs: 0,
     model: model ?? 'local',
     instanceId, gpuIds,
+    apiKeyLabel: typeof apiKeyLabel === 'string' && apiKeyLabel ? apiKeyLabel : null,
+    _countedIn: 0,
+    _countedOut: 0,
     cancellable: typeof cancel === 'function',
     cancelRequested: false,
     usageSource: 'unavailable',
   };
+  if (entry.apiKeyLabel) touchApiKey(entry.apiKeyLabel, { started: true });
   if (entry.cancellable) cancellations.set(entry.id, cancel);
   requests.push(entry);
   if (requests.length > MAX_REQUESTS) {
@@ -194,6 +242,15 @@ export function mark(id, patchObj) {
   const entry = requests.find((r) => r.id === id);
   if (!entry) return;
   Object.assign(entry, patchObj);
+  if (entry.apiKeyLabel) {
+    const addIn = typeof entry.tokensIn === 'number' && entry.tokensIn > entry._countedIn ? entry.tokensIn - entry._countedIn : 0;
+    const addOut = typeof entry.tokensOut === 'number' && entry.tokensOut > entry._countedOut ? entry.tokensOut - entry._countedOut : 0;
+    if (addIn || addOut) {
+      entry._countedIn += addIn;
+      entry._countedOut += addOut;
+      touchApiKey(entry.apiKeyLabel, { tokensIn: addIn, tokensOut: addOut });
+    }
+  }
   emit();
   return entry;
 }
@@ -201,12 +258,18 @@ export function mark(id, patchObj) {
 export function finish(id, { tokensOut, durationMs, error }) {
   const entry = requests.find((r) => r.id === id);
   if (!entry) return;
+  const wasActive = entry.state === 'queued' || entry.state === 'generating';
   entry.state = error ? 'error' : 'done';
   entry.tokensOut = tokensOut ?? entry.tokensOut;
   entry.durationMs = durationMs ?? entry.durationMs;
   if (error) entry.error = error;
   entry.cancellable = false;
   cancellations.delete(id);
+  if (entry.apiKeyLabel && wasActive) {
+    const addOut = typeof entry.tokensOut === 'number' && entry.tokensOut > entry._countedOut ? entry.tokensOut - entry._countedOut : 0;
+    entry._countedOut += addOut;
+    touchApiKey(entry.apiKeyLabel, { finished: true, tokensOut: addOut });
+  }
   emit();
 }
 

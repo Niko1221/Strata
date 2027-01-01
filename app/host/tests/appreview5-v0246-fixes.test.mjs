@@ -343,7 +343,7 @@ test('Problem 5: No duplicate live tok/s in chat StatusLine, boilerplate activit
   assert.doesNotMatch(chatSrc, /\bfinishedWork\b/);
   assert.doesNotMatch(chatSrc, /<WorkingFiles\b/);
   assert.match(chatSrc, /const hasStage = !!stageSummary && !planCard && !m\.timeSkipId;/);
-  assert.match(chatSrc, /const stagePriorBlocks = hasStage && grouped \? \(finalBlock >= 0 \? m\.blocks!\.slice\(0, finalBlock\) : m\.blocks!\) : \[\];/);
+  assert.match(chatSrc, /const \{ stage: stagePriorBlocks, answer: stageAnswerBlocks \} = grouped \? partitionStageBlocks\(m, hasStage\) : \{ stage: \[\], answer: \[\] \};/);
   assert.match(chatSrc, /hasStageChecklist=\{hasStage\}/);
 });
 

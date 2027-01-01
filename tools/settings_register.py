@@ -15,6 +15,7 @@ Automatic fields (rebuilt on every run): backends, reads, parse, code_default, d
 doc_mentions, first/last commit and the first release that has the name.
 
 Hand-kept fields (copied over from the old file on every run, never written by the scan): status, owner, note, retire_after, retired_in.
+The optional applies_to field describes runtime support when a read site also checks an unsupported backend.
 
 Beside ``settings`` the register has ``launch_settings``: the options of a model family that are NOT an engine environment variable (command-line flags of
 `strata launch` / setup.py, the engine flags the launcher passes, and the environment variables only Python reads), kept by hand.  Each entry names where it is defined
@@ -542,6 +543,8 @@ _BACKEND_WORDS = {"cuda-hip": "NVIDIA and AMD", "cuda": "NVIDIA", "hip": "AMD", 
 
 
 def _where(e):
+    if e.get("applies_to"):
+        return e["applies_to"].replace("|", r"\|")
     have = set(e["backends"])
     if "cuda-hip" in have:
         have -= {"cuda", "hip"}
@@ -704,8 +707,11 @@ def build(with_git=True):
             for k in ("first_commit", "first_date", "since", "last_commit", "last_date"):
                 if k in old[nm]:
                     e[k] = old[nm][k]
+        previous = old.get(nm, {})
         for k in HAND_FIELDS:
-            e[k] = old.get(nm, {}).get(k, "")
+            e[k] = previous.get(k, "")
+        if previous.get("applies_to"):
+            e["applies_to"] = previous["applies_to"]
         entries.append(e)
     # entries that the engine no longer reads but were retired on purpose stay (status "retired" with retired_in)
     for nm, o in sorted(old.items()):

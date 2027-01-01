@@ -1,6 +1,6 @@
 # Strata media and video guide
 
-For people and AI tools creating an article, overview or video. Last reviewed: 31 December 2026, for Strata 0.2.48.
+For people and AI tools creating an article, overview or video. Last reviewed: 31 December 2026, for Strata 0.2.49.
 Use [AI_REFERENCE.md](AI_REFERENCE.md) for product facts and [README.md](../README.md) for the public introduction.
 
 ## Short description
