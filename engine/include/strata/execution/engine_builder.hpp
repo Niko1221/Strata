@@ -317,6 +317,10 @@ public:
                           contract_.acceptance.fixed_chunk)) {
             return {BuildError::invalid_runtime_policy, "runtime policy failed contract validation", {}};
         }
+        if (contract_.numerical.quality == Quality::bounded_drift &&
+            policy.prepared.contract.max_kld > contract_.drift_limits.max_kld) {
+            return {BuildError::invalid_runtime_policy, "prepared prefill exceeds the requested KLD limit", {}};
+        }
 
         int moe_groups = 0;
         if (has_moe_) {
