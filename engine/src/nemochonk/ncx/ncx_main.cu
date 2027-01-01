@@ -3393,6 +3393,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         ncx::set_expert_shapes(acfg.w1_rows_per_warp, 2, acfg.expert_int8 ? 1 : 0);
     }
     if (split_on()) {
+#if !defined(STRATA_USE_HIP)
+        if (pack.is_gguf) { std::fprintf(stderr, "--layer-split does not support GGUF files; use a .strata pack\n"); return false; }  // verified on the HIP build only so far
+#endif
         const int nb = (int)pack.layer_ids.size();
         if (stage_lb >= nb || stage_le >= nb) { std::fprintf(stderr, "--layer-split must be 1..%d for this model\n", nb - 1); return false; }
         std::fprintf(stderr, "[ncx] layer split: GPU %d runs blocks %d..%d of %d\n", dev, stage_lb, (stage_le < 0 ? nb : stage_le) - 1, nb);
