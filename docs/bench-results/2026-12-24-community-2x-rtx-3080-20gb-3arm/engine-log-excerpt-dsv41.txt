@@ -1,0 +1,15 @@
+[strata] 2026-12-23 15:10:02 engine started: <engine>/strata-dsv41 --serve --model <model-dir>/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf --max-context 131072 --eos 1 --gpus 0,1 --engram <model-dir>/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf --dspark-gguf <model-dir>/dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf --mmproj <model-dir>/mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf --vision-mode cpu --prompt-cache-spread
+[strata] 2026-12-23 15:54:42 engine started: <engine>/strata-dsv41 --serve --model <model-dir>/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf --max-context 131072 --eos 1 --gpus 0,1 --engram <model-dir>/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf --dspark-gguf <model-dir>/dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf --mmproj <model-dir>/mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf --vision-mode cpu
+ds4: tensor parallel 2 -> 1: the experts' 256-value blocks split n_ff 2304 no other way (each GPU its own layers)
+ds4: prompts in chunks of 4096 tokens (the experts are copied into RAM, 19 GiB of graphics memory; --prefill-chunk N changes it)
+ds4: the one-GPU decode path (in-place pulls, windows streamed, landings): off (v1.1.27's path: not NVIDIA + one GPU)
+ds4: vision tower (32 blocks) on CPU: 0 MiB (0 VRAM), up to 9189 patches, 1.1 s
+ds4: the experts VRAM leaves over (~77.4 GB) are read in place from the model's files (--mmap-experts off copies them into RAM) (121.6 GB of RAM free to keep them: the most-routed 77.4 GB read ahead; prompts in chunks of 4096)
+ds4: DSpark experts (7.22 GB) kept on CPU/RAM so main trunk keeps 100% of VRAM (13.40 GB; DS4_DSPARK_VRAM=1 forces VRAM)
+ds4: --mmap-experts auto: the CPU lane's experts (78.2 GB) fit the RAM this process can get (113.2 GB beside 9 GB for the rest): copied in at load, no demand store (--mmap-experts on keeps them in place)
+ds4: 11462 of the CPU lane's 11462 experts copied into RAM (77.7 GB, 1 NUMA part) in 20.5 s
+ds4: CPU lane: cores, 8 threads (measured, 4 experts of one token a call: cores 1.48 ms, smt 1.66 ms)
+ds4: prompt path: the chunked pass from 96 tokens, windows of 16 below
+ds4: CUDA0 layers [0, 42]: weights 3.84 GB, experts 13.39 GB (2097 of 7680 in VRAM), caches 0.07 GB, 580 MiB free
+ds4: CUDA1 layers [19, 39] + head: weights 3.28 GB, experts 14.08 GB (2185 of 8064 in VRAM), caches 0.07 GB, 572 MiB free
+ds4: 11462 routed experts on the CPU lane (77.7 GB): 11462 copied into RAM (1 NUMA parts), the rest in place in the model's files; 8 threads
