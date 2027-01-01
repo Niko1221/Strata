@@ -4,10 +4,10 @@ import { Btn, Icon } from './ui';
 import { api } from '../lib/client';
 import { useStore } from '../lib/store';
 import type { SoftwareUpdate, UpdateCheckResult } from '../lib/types';
-import { useNative } from '../lib/native';
+import { refreshNative, useNative } from '../lib/native';
 import { NativeProgress } from './NativeProgress';
 import { navigate } from '../lib/router';
-import { currentUpdateFailure, jobErrorText, updateFinishedAfter } from '../lib/native-job-diagnostics';
+import { currentUpdateFailure, jobErrorText, pendingEngineNotice, updateFinishedAfter } from '../lib/native-job-diagnostics';
 import { appVersionLabel, releaseVersionBadge } from '../lib/app-version';
 import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpdateCheck } from '../lib/update-check';
 import { openUpdateReview } from '../lib/start-update';
@@ -89,11 +89,8 @@ export function SettingsUpdates() {
         </div>;
     }
     const modelEngines = native?.engine?.shapes?.map(s => s.version ? `${s.shape} ${s.version}` : s.shape).join(' · ');
-    const failure = currentUpdateFailure(native?.jobs ?? []);
-    const pendingEngineAfterControl = native?.jobs
-        ?.slice()
-        .reverse()
-        .find(j => j.kind === 'update-strata' && j.state === 'done' && (j.result?.enginePending === true || j.result?.result?.enginePending === true));
+    const failure = currentUpdateFailure(native?.jobs ?? [], result);
+    const pendingEngineAfterControl = pendingEngineNotice(native?.jobs ?? [], result);
     const rawFailureText = failure ? jobErrorText(failure, native?.jobs ?? []) : '';
     const failureText = /^A model is running, so nothing was changed\. Unload the model in Models, then press Update (?:Strata|engine) in Settings\.$/.test(rawFailureText)
         ? 'A model is running. Unload it in Models first, then try again.'
@@ -111,8 +108,8 @@ export function SettingsUpdates() {
             <><span className="sr-only">{tr(result.strata.message)} {tr(result.engine.message)} </span>{tr('Checked at ')}{checkedLabel(result.checkedAt)}</> : null}
         </div>
       </div>
-      {tr(pendingEngineAfterControl && !active ? <div role="status" className="settings-update-notice"><Icon name="info" size={14}/><span>{tr('Control updated. Engine update is still pending — install it in Models → Engines to finish.')}</span><Btn size="sm" variant="ghost" onClick={() => navigate('models', undefined, { view: 'engines' })}>{tr('Manage engines')}</Btn></div> : null)}
-      {tr(failure ? <div role="alert" key={failure.id} className="settings-update-notice"><Icon name="info" size={14}/><span>{tr(failureText)}</span></div> : null)}
+      {tr(pendingEngineAfterControl && !active ? <div role="status" className="settings-update-notice"><Icon name="info" size={14}/><span>{tr('Control updated. Engine update is still pending — install it in Models → Engines to finish.')}</span><Btn size="sm" variant="ghost" onClick={() => navigate('models', undefined, { view: 'engines' })}>{tr('Manage engines')}</Btn><Btn size="sm" variant="ghost" onClick={() => void api.post(`/api/native/operations/${pendingEngineAfterControl.id}/dismiss`, {}).then(() => refreshNative(true)).catch(() => undefined)}>{tr('Dismiss')}</Btn></div> : null)}
+      {tr(failure ? <div role="alert" key={failure.id} className="settings-update-notice"><Icon name="info" size={14}/><span>{tr(failureText)}</span><Btn size="sm" variant="ghost" onClick={() => void api.post(`/api/native/operations/${failure.id}/dismiss`, {}).then(() => refreshNative(true)).catch(() => undefined)}>{tr('Dismiss')}</Btn></div> : null)}
     </div>
     {tr(active ? <NativeProgress job={active}/> : null)}
   </>;

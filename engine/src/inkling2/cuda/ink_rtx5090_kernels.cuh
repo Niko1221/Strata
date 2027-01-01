@@ -12,6 +12,7 @@
 #include "ink_kernels.cuh"
 #include "ink_moe_cuda.cuh"
 #include "ink_rtx5090_cfg.cuh"
+#include "ink_sm52_gaps.cuh"   // #12033: __hfma2 shim below sm_53; no-op on sm_53+
 
 namespace strata::ink::rtx5090 {
 
@@ -3856,6 +3857,7 @@ inline void launch_ink_moe_rtx5090(
     }
 
     // 1. Router (FP16 fast path for M<=16 under !EXACT; exact F32 baseline otherwise!)
+    bool fused_bin_m1 = false;
     if (M <= 16 && w_router_h2 != nullptr && !rtx5090::exact_mode_on()) {
         if (M == 1)      k_ink_router_gemv_fp16<1><<<kInkExperts, 128, 0, st>>>(x_f32, w_router_h2, ws.r_logits, M);
         else if (M <= 4) k_ink_router_gemv_fp16<4><<<kInkExperts, 128, 0, st>>>(x_f32, w_router_h2, ws.r_logits, M);
@@ -3865,6 +3867,11 @@ inline void launch_ink_moe_rtx5090(
             const int fused_tr = use_grp_reg ? 8 : pre_sel.tile_rows;
             k_ink_router_topk8_bin_fused<<<2, 256, 0, st>>>(
                 experts, sec4_base, ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, fused_tr, ws.tb);
+        } else if (M == 1 && !ink_tail_cfg().on && !ink_tail_cfg().stats && !ink_heat_cfg().dev &&
+                   !(!m1_tc_on && d_scratch_h2 != nullptr && !info.has_sk && !info.has_gguf && (info.has_sf4 || info.has_mx8))) {
+            k_ink_router_select_topk8_bin_m1<<<1, 32, 0, st>>>(ws.r_logits, gate_b, experts, ws.topk_idx, ws.topk_w, ws.tb, route_scale);
+            ink_diag_fused_bin_m1_hits().fetch_add(1, std::memory_order_relaxed);
+            fused_bin_m1 = true;
         } else {
             k_ink_router_select_topk8<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, InkTailArgs{});   // tail skip (opt-in, f-tailskip) is not wired into the 5090 fast router path
         }
@@ -3939,7 +3946,7 @@ inline void launch_ink_moe_rtx5090(
         }
         if (do_atomic) return;
     } else {
-        launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, M, ws, force_exact_dec, false);
+        launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, M, ws, force_exact_dec, false, fused_bin_m1);
     }
     }
 
