@@ -5,10 +5,14 @@ with CPU (0 VRAM) default on < 22 GB discrete cards, GPU default on >= 24 GB / U
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import struct
+import sys
 import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from strata_control import dsv41_family as fam
@@ -18,6 +22,8 @@ PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "AVIF")
 PATCH = 14
 MERGE = 3
 MAX_TOKENS = 1024
+CACHE_BYTES = 512 << 20     # resized pictures kept between turns (about 165 full-screen screenshots), least recently used out
+_ENTRY_OVERHEAD_BYTES = 256  # OrderedDict node + key/value tuple overhead per cached picture
 MIN_PIXELS = 0
 OFF_WORDS = ("off", "no", "false", "0")
 
@@ -91,6 +97,9 @@ class DsPictures:
         self.min_pixels = int(min_pixels)
         self.patch, self.merge = int(patch), int(merge)
         self.dir = Path(tmp_dir) if tmp_dir else Path(tempfile.gettempdir())
+        self._prepared: OrderedDict[tuple[int, bytes], tuple[int, int, bytes]] = OrderedDict()
+        self._prepared_bytes = 0
+        self._prepared_lock = threading.Lock()
 
     @classmethod
     def from_config(cls, cfg: dict, tmp_dir=None, image_token: int | None = None):
@@ -123,11 +132,16 @@ class DsPictures:
     def restart(self) -> None:
         pass
 
+    def clear_cache(self) -> None:
+        with self._prepared_lock:
+            self._prepared.clear()
+            self._prepared_bytes = 0
+
     def unload(self) -> None:
-        pass
+        self.clear_cache()
 
     def stop(self) -> None:
-        pass
+        self.clear_cache()
 
     @staticmethod
     def decode(data: bytes):
@@ -152,14 +166,58 @@ class DsPictures:
     def _fitted_size(self, im) -> tuple[int, int]:
         return fit_size(im.width, im.height, self.max_tokens, self.min_pixels, self.patch, self.merge)
 
+    @staticmethod
+    def _key(data: bytes) -> tuple[int, bytes]:
+        return len(data), hashlib.blake2b(data, digest_size=16).digest()
+
+    def _cached(self, key: tuple[int, bytes]) -> tuple[int, int, bytes] | None:
+        with self._prepared_lock:
+            hit = self._prepared.get(key)
+            if hit is not None:
+                self._prepared.move_to_end(key)
+            return hit
+
+    @staticmethod
+    def _entry_bytes(key: tuple[int, bytes], picture: tuple[int, int, bytes]) -> int:
+        # Account for decoded RGB payload + Python object headers (bytes, tuple, key digest, dict slot).
+        return (
+            sys.getsizeof(picture[2])
+            + sys.getsizeof(picture)
+            + sys.getsizeof(key)
+            + sys.getsizeof(key[1])
+            + _ENTRY_OVERHEAD_BYTES
+        )
+
+    def _remember(self, key: tuple[int, bytes], picture: tuple[int, int, bytes]) -> None:
+        size = self._entry_bytes(key, picture)
+        if size > CACHE_BYTES:
+            return
+        with self._prepared_lock:
+            if key in self._prepared:
+                self._prepared.move_to_end(key)
+                return
+            self._prepared[key] = picture
+            self._prepared_bytes += size
+            while self._prepared_bytes > CACHE_BYTES:
+                old_key, old = self._prepared.popitem(last=False)
+                self._prepared_bytes -= self._entry_bytes(old_key, old)
+
     def prepare(self, data: bytes) -> tuple[int, int, bytes]:
-        """-> (width, height, RGB bytes) of the picture at the size the tower takes."""
+        """-> (width, height, RGB bytes) of the picture at the size the tower takes.  A client sends every picture of
+        the conversation again on each turn, so the result is kept by the picture's bytes: each is decoded and resized
+        once, not once a turn."""
+        key = self._key(data)
+        hit = self._cached(key)
+        if hit is not None:
+            return hit
         im = self.decode(data)
         w, h = self._fitted_size(im)
         if (w, h) != im.size:
             from PIL import Image
             im = im.resize((w, h), Image.LANCZOS)
-        return w, h, im.tobytes()
+        picture = (w, h, im.tobytes())
+        self._remember(key, picture)
+        return picture
 
     def encode(self, source) -> None:
         data = source if isinstance(source, bytes) else None
@@ -179,7 +237,8 @@ class DsPictures:
         for pos, data in zip(marks, pictures):
             out += ids[last:pos]
             if count_only:
-                w, h = self._fitted_size(self.decode(data))
+                hit = self._cached(self._key(data))
+                w, h = hit[:2] if hit is not None else self._fitted_size(self.decode(data))
             else:
                 w, h, rgb = self.prepare(data)
                 entries.append((len(out), w, h, rgb))
