@@ -15,6 +15,9 @@
 #endif
 #include <fstream>
 #include <sstream>
+#if defined(__APPLE__) && (defined(__x86_64__) || defined(__i386__))
+#include <sys/sysctl.h>
+#endif
 
 namespace strata::kernels::cpu {
 namespace {
@@ -78,6 +81,23 @@ bool cpu_isa_free() {                                    // STRATA_FORCE_AVX2 an
     return cpu_isa_cap() >= 3;
 }
 
+bool os_saves_avx512_state(unsigned long long xcr0) {
+#if defined(__APPLE__) && (defined(__x86_64__) || defined(__i386__))
+    (void) xcr0;
+    static const bool ok = [] {
+        for (const char* name : {"hw.optional.avx512f", "hw.optional.avx512bw", "hw.optional.avx512vl", "hw.optional.avx512dq"}) {
+            int v = 0;
+            size_t n = sizeof v;
+            if (sysctlbyname(name, &v, &n, nullptr, 0) != 0 || v != 1) return false;
+        }
+        return true;
+    }();
+    return ok;
+#else
+    return (xcr0 & 0xE6) == 0xE6;
+#endif
+}
+
 bool cpu_avx512_ok() {
     static const bool ok = [] {
         if (!cpu_isa_free()) return false;
@@ -104,7 +124,7 @@ bool cpu_avx512_ok() {
 #endif
         const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
 #endif
-        if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
+        if (!os_saves_avx512_state(xcr0)) return false;   // the OS saves the AVX-512 state
         cpuid(7, 0);
         const unsigned ebx = r[1], ecx = r[2];
         return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u);
@@ -138,7 +158,7 @@ bool cpu_avx512bw_ok() {
 #endif
         const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
 #endif
-        if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
+        if (!os_saves_avx512_state(xcr0)) return false;   // the OS saves the AVX-512 state
         cpuid(7, 0);
         const unsigned ebx = r[1];
         return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u);
@@ -168,7 +188,7 @@ static void isa_probe(unsigned& ebx, unsigned& ecx) {
     __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
     const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
 #endif
-    if ((xcr0 & 0xE6) != 0xE6) return;                    // the OS saves the AVX-512 state
+    if (!os_saves_avx512_state(xcr0)) return;             // the OS saves the AVX-512 state
     cpuid(7, 0);
     ebx = (unsigned) r[1];
     ecx = (unsigned) r[2];

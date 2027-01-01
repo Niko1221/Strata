@@ -43,9 +43,9 @@ bool qsa_two_pass_stats(unsigned long long*, bool, void*) { return false; }
 
 namespace cpu {
 
-bool iq256x_supported(int) noexcept { return false; }
-void iq256x_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {}
-void iq256x_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+__attribute__((weak)) bool iq256x_supported(int) noexcept { return false; }
+__attribute__((weak)) void iq256x_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {}
+__attribute__((weak)) void iq256x_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 
 }  // namespace cpu
 }  // namespace strata::kernels
