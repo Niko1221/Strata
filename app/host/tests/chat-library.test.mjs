@@ -250,7 +250,8 @@ const migration = new URL('../server/chat-migration.mjs', import.meta.url).href;
 const library = new URL('../server/chat-library.mjs', import.meta.url).href;
 function killAt(dir, action) {
   const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
-    import { mkdirSync } from 'node:fs';
+    import fs, { mkdirSync } from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
     import { activate, lockProfile } from '` + migration + `';
     import { libraryPaths, openChatStore } from '` + library + `';
     const dir = process.argv[1];
@@ -261,6 +262,68 @@ function killAt(dir, action) {
   // Windows has no signals: a process that kills itself ends with code 1.
   assert.ok(child.signal === 'SIGKILL' || (process.platform === 'win32' && child.status === 1), child.stderr);
 }
+
+test('a refused Windows directory move can recover empty and populated profiles', { skip: process.platform !== 'win32' }, async t => {
+  for (const [name, populated, phase] of [
+    ['fresh', false, 'published'],
+    ['existing before copying files', true, 'backup'],
+    ['existing during file copy', true, 'copy-files'],
+    ['existing after publication', true, 'published'],
+  ]) {
+    await t.test(name, async t => {
+      const { dir, open, paths } = profile(t);
+      const original = sample('kept');
+      if (populated) {
+        await createChatStore({ dir }).save(original.id, json(original));
+        writeFileSync(join(paths.legacy, 'bad.json'), '{"v":1');
+        writeFileSync(join(paths.legacy, 'keep.reply.jsonl'), 'journal');
+      }
+      const action = `
+        const rename = fs.renameSync;
+        const mkdir = fs.mkdirSync;
+        let refused = 0;
+        fs.renameSync = (from, to) => {
+          if (from === paths.legacy && to === paths.root) {
+            refused++;
+            throw Object.assign(new Error('simulated directory move refusal'), { code: '${populated ? "EPERM" : "EACCES"}' });
+          }
+          rename(from, to);
+          if ('${phase}' === 'backup' && from === paths.legacy && refused === 1) stop();
+        };
+        fs.mkdirSync = (path, options) => {
+          mkdir(path, options);
+          if ('${phase}' === 'copy-files' && path === paths.root && refused === 1) stop();
+        };
+        syncBuiltinESMExports();
+        const owner = lockProfile(paths.home);
+        try {
+          await activate(paths, 'sqlite', event => {
+            if (event.phase === '${phase}' && refused === 1) stop();
+          });
+        } catch (error) {
+          console.error(error);
+          process.exitCode = 2;
+        } finally { owner.close(); }
+      `;
+      killAt(dir, action);
+      assert.equal(existsSync(paths.mode), phase === 'published');
+      assert.ok(existsSync(paths.legacy + '.migration-backup'));
+      const store = await open();
+      assert.equal(store.list().chats.length, populated ? 1 : 0);
+      if (populated) {
+        assert.equal(store.rev(original.id), 1);
+        assert.deepEqual((await readCommittedChat(dir, original.id)).session, original);
+        assert.deepEqual(store.list().damaged, ['bad']);
+        assert.equal(readFileSync(join(paths.root, 'keep.reply.jsonl'), 'utf8'), 'journal');
+      }
+      assert.equal(existsSync(paths.legacy + '.migration-backup'), false);
+      assert.equal(existsSync(join(paths.home, 'legacy-copy')), false);
+      assert.throws(() => createChatStore({ dir }), 'the old host remains fenced off');
+      await store.close();
+      assert.deepEqual((await open()).list().chats, store.list().chats);
+    });
+  }
+});
 
 test('SIGKILL during copy, publication, rollback and re-upgrade chooses exactly one authority', async t => {
   const { dir, open, paths } = profile(t);
