@@ -285,6 +285,33 @@ class TheLaunchUsesTheSameRule(unittest.TestCase):
             self.assertEqual(s.family, "inkling-2-mini")
             self.assertEqual(Path(s.model_path).name, "custom-inkling.strata")
 
+    def test_inkling_uses_main_memory_kind_and_only_dedicated_helper_vram(self):
+        import argparse
+        from unittest import mock
+        from strata_cli.launch import cmd as C
+
+        parser = argparse.ArgumentParser()
+        C.add_parsers(parser.add_subparsers(dest="cmd"))
+        with Home():
+            for roles, unified, vram in (("0=helper,1=main", False, 24.0), ("0=main,1=helper", True, None)):
+                for ram in (8.0, 16.0):
+                    with self.subTest(roles=roles, ram=ram):
+                        hw = {"ram_gb": ram, "os": "Linux", "disk_free_gb": 500.0, "cpu": {"avx2": True, "name": "test cpu"},
+                              "gpus": [{"index": 0, "name": "AMD UMA", "vram_gb": 0.5, "unified_memory": True, "usable": True, "vendor": "amd"},
+                                       {"index": 1, "name": "AMD discrete", "vram_gb": 24.0, "usable": True, "vendor": "amd"}]}
+                        cat = catalog(hw)
+                        args = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu-roles", roles, "--plan"])
+                        s, _ = C.settings_from_args(args, cat)
+                        with mock.patch.object(F, "recommend", wraps=F.recommend) as rec, \
+                                mock.patch.object(F, "default_context", wraps=F.default_context) as ctx:
+                            s, _ = C.apply_defaults(s, cat)
+                        self.assertEqual(rec.call_args_list[0].args[:3], (vram, ram, unified))
+                        self.assertEqual(rec.call_args_list[0].kwargs["extra_vram_gib"], 0.0)
+                        self.assertEqual(ctx.call_args_list[0].args[1:4], (None if unified else 23.25, ram, unified))
+                        self.assertEqual(ctx.call_args_list[0].kwargs.get("extra_vram_gib", 0.0), 0.0)
+                        if not unified:
+                            self.assertEqual(s.model, "SQ-20")
+
     def test_family_only_inkling_honors_gpu_roles(self):
         import argparse
         from unittest import mock
