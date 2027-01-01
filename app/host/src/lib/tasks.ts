@@ -10,6 +10,8 @@ export interface Task {
   timeZone: string;
   mode?: 'plan' | 'manual' | 'bypass';
   enabled: boolean;
+  /** Optional per-task run limit in milliseconds (null/omitted = Settings default, 0 = no limit). */
+  timeoutMs?: number | null;
   archived?: boolean;
   nextRunAt?: string;
   lastRunAt?: string;
@@ -41,7 +43,8 @@ export function taskReviewCurrent(reviewed: Task, latest: Task | undefined) {
     reviewed.status === latest.status && reviewed.enabled === latest.enabled &&
     reviewed.mode === latest.mode && reviewed.prompt === latest.prompt &&
     reviewed.title === latest.title && reviewed.frequency === latest.frequency &&
-    reviewed.at === latest.at && reviewed.weekday === latest.weekday && reviewed.timeZone === latest.timeZone;
+    reviewed.at === latest.at && reviewed.weekday === latest.weekday && reviewed.timeZone === latest.timeZone &&
+    (reviewed.timeoutMs ?? null) === (latest.timeoutMs ?? null);
 }
 
 /** An edit may survive a run. A decision about a specific attempt must not apply to a later one. */
@@ -60,8 +63,33 @@ export const blankTask = (): Task => ({
 export const taskFrequencies = ['hourly', 'daily', 'weekdays', 'weekly'] as const;
 export const taskTitleLimit = 120;
 export const taskPromptLimit = 12000;
+export const TASK_DEFAULT_TIMEOUT_MS = 15 * 60_000;
+export const TASK_TIMEOUT_CHOICES = [15 * 60_000, 30 * 60_000, 60 * 60_000, 2 * 60 * 60_000, 4 * 60 * 60_000, 8 * 60 * 60_000, 0] as const;
 export const validTaskTime = (at: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(at);
-export type TaskFields = Required<Pick<Task, 'title' | 'prompt' | 'frequency' | 'at' | 'weekday' | 'timeZone' | 'mode' | 'enabled'>>;
+export type TaskFields = Required<Pick<Task, 'title' | 'prompt' | 'frequency' | 'at' | 'weekday' | 'timeZone' | 'mode' | 'enabled'>> & { timeoutMs?: number | null };
+
+export function normalizeTaskTimeout(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return n === 0 ? 0 : Math.round(n);
+}
+
+export function taskTimeoutLabel(ms: number | null | undefined): string {
+  if (ms === 0) return 'No limit';
+  if (ms === 15 * 60_000) return '15 minutes';
+  if (ms === 30 * 60_000) return '30 minutes';
+  if (ms === 60 * 60_000) return '1 hour';
+  if (ms === 2 * 60 * 60_000) return '2 hours';
+  if (ms === 4 * 60 * 60_000) return '4 hours';
+  if (ms === 8 * 60 * 60_000) return '8 hours';
+  if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) {
+    const mins = Math.max(1, Math.round(ms / 60_000));
+    const h = Math.floor(mins / 60), m = mins % 60;
+    return h && m ? `${h}h ${m}m` : h ? `${h}h` : `${mins} min`;
+  }
+  return 'Default';
+}
 
 /** One ID per editor, including on LAN pages where crypto.randomUUID is unavailable. */
 export function newTaskRequestId() {
@@ -70,7 +98,9 @@ export function newTaskRequestId() {
 
 export function matchesTaskFields(saved: Task, fields: TaskFields) {
   return typeof saved?.id === 'string' && !!saved.id &&
-    (Object.keys(fields) as (keyof TaskFields)[]).every(key => saved[key] === fields[key]);
+    (saved.timeoutMs ?? null) === (fields.timeoutMs ?? null) &&
+    (Object.keys(fields) as (keyof TaskFields)[]).every(key =>
+      key === 'timeoutMs' ? (saved.timeoutMs ?? null) === (fields.timeoutMs ?? null) : saved[key] === fields[key]);
 }
 
 export function confirmedCreation(tasks: Task[], requestId: string, fields: TaskFields) {
@@ -80,10 +110,12 @@ export function confirmedCreation(tasks: Task[], requestId: string, fields: Task
 /** Only send editable fields back. In particular a save must never dismiss a newer run. */
 export function taskFields(task: Task): TaskFields {
   const { title, prompt, frequency, at, weekday, timeZone } = task;
+  const timeoutMs = normalizeTaskTimeout(task.timeoutMs);
   return {
     title, prompt, frequency, at, weekday, timeZone,
     mode: task.id ? task.mode ?? 'plan' : 'plan',
     enabled: !!task.id && task.enabled,
+    ...(timeoutMs !== null ? { timeoutMs } : {}),
   };
 }
 

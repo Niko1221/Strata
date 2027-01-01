@@ -257,13 +257,38 @@ export function extractReasoningSteps(text: string | undefined, maxSteps = 12): 
   };
 }
 
+const cleanLastReasoningLine = (trimmed: string): string => trimmed
+  .replace(/^[\s>*#\-•\d.]+/, '')
+  .replace(/[*_`]/g, '')
+  .replace(/([a-z])\.([A-Z])/g, '$1. $2')
+  .trim();
+
 /** The newest human-readable line of the model's reasoning, trimmed for one compact row. */
 export function lastReasoningLine(text: string | undefined, max = 110): string {
-  const rawLines = String(text ?? '').split(/\r?\n/);
+  const src = String(text ?? '');
+  if (!src) return '';
+  // Fast reverse scan when there are no code fences: avoids O(length) split/regex work on every streaming flush (#11893).
+  if (!src.includes('```') && !src.includes('~~~')) {
+    let end = src.length;
+    while (end > 0) {
+      const nl = src.lastIndexOf('\n', end - 1);
+      let candidate = src.slice(nl + 1, end);
+      if (candidate.endsWith('\r')) candidate = candidate.slice(0, -1);
+      const trimmed = candidate.trim();
+      if (trimmed) {
+        const cleaned = cleanLastReasoningLine(trimmed);
+        if (cleaned && !isCodeLikeReasoningLine(trimmed) && !isCodeLikeReasoningLine(cleaned)) {
+          return cleaned.length > max ? `${cleaned.slice(0, max - 1)}…` : cleaned;
+        }
+      }
+      if (nl < 0) break;
+      end = nl;
+    }
+    return '';
+  }
+  const rawLines = src.split(/\r?\n/);
   let inFence = false;
-  const cleanNonCode: string[] = [];
-  const allCleaned: string[] = [];
-
+  let lastClean = '';
   for (const raw of rawLines) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
@@ -272,20 +297,13 @@ export function lastReasoningLine(text: string | undefined, max = 110): string {
       continue;
     }
     if (inFence) continue;
-    const cleaned = trimmed
-      .replace(/^[\s>*#\-•\d.]+/, '')
-      .replace(/[*_`]/g, '')
-      .replace(/([a-z])\.([A-Z])/g, '$1. $2')
-      .trim();
+    const cleaned = cleanLastReasoningLine(trimmed);
     if (!cleaned) continue;
-    allCleaned.push(cleaned);
     if (!isCodeLikeReasoningLine(trimmed) && !isCodeLikeReasoningLine(cleaned)) {
-      cleanNonCode.push(cleaned);
+      lastClean = cleaned;
     }
   }
-
-  const line = cleanNonCode.at(-1) ?? (cleanNonCode.length === 0 && allCleaned.length > 0 && !isCodeLikeReasoningLine(allCleaned.at(-1)) ? allCleaned.at(-1)! : '');
-  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+  return lastClean.length > max ? `${lastClean.slice(0, max - 1)}…` : lastClean;
 }
 
 /** "38s", "1m 04s": how long the model reasoned. null when it is too short to be worth saying. */

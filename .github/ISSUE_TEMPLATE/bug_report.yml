@@ -4,14 +4,17 @@ title: "[Area] "
 labels: ["bug"]
 body:
   - type: markdown
-    value: |
-      Thanks for the report. Please read [CONTRIBUTING.md](https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md) first.
+    attributes:
+      value: |
+        Thanks for the report. Please read [CONTRIBUTING.md](https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md) first.
 
-      Search the [open and closed issues](https://github.com/Niko1221/Strata/issues?q=is%3Aissue) first: this may already be tracked, and new evidence belongs in that thread.
+        Search the [open and closed issues](https://github.com/Niko1221/Strata/issues?q=is%3Aissue) first: this may already be tracked, and new evidence belongs in that thread.
 
-      Write only what you observed yourself. Do not guess at steps, errors, hardware, or severity, and do not file batch issue dumps from automated static-analysis scans.
+        Write only what you observed yourself. Do not guess at steps, errors, hardware, or severity, and do not file batch issue dumps from automated static-analysis scans.
 
-      **The title must start with its area:** [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other]. Choose the same one below.
+        **Safety notice:** Download Strata only from [official GitHub Releases](https://github.com/Niko1221/Strata/releases) or WinGet (`Niko1221.Strata`). **Never copy-paste or run shell/PowerShell commands** (such as `irm ... | iex`, `curl ... | sh`, or encoded scripts) posted by unknown commenters or pointing to third-party domains/repositories.
+
+        **The title must start with its area:** [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other]. Choose the same one below.
   - type: dropdown
     id: area
     attributes:
@@ -32,11 +35,13 @@ body:
       label: Model / Engine Family
       description: Select the affected model family or component.
       options:
-        - NemoChonk-Nano-95B-A7B
+        - Meta Muse-Glimmer 1.5 30B
+        - Inkling 2 Mini
         - Qwen4-35B-A3B
+        - NemoChonk-Nano-95B-A7B
         - Qwen3.8-Flash-Next
         - Tencent Hy4-Flash
-        - Inkling 2 Mini
+        - DeepSeek-V4.1-Flash
         - Ling-3.2-Air
         - Qwen3.6 / Ornith-1.5
         - Desktop App / TUI
@@ -113,7 +118,9 @@ body:
     validations:
       required: false
   - type: markdown
-    value: |
-      A couple of extras that help a lot:
+    attributes:
+      value: |
+        A couple of extras that help a lot:
 
-      - Check the [troubleshooting page](https://github.com/Niko1221/Strata/blob/main/docs/TROUBLESHOOTING.md) first, many reports are already solved there.
+        - Check the [troubleshooting page](https://github.com/Niko1221/Strata/blob/main/docs/TROUBLESHOOTING.md) first, many reports are already solved there.
+        - Remove any API keys, bearer tokens, passwords, and private local paths from logs before attaching them.

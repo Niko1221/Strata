@@ -2075,9 +2075,9 @@ public:
             int prev = 0;
             const bool switched = (cudaGetDevice(&prev) == cudaSuccess && prev != dev_);
             if (switched) (void)cudaSetDevice(dev_);
-            if (hi_tiled_)    cudaFree(hi_tiled_);
-            if (d_tiled_)     cudaFree(d_tiled_);
-            if (rho_sb_)      cudaFree(rho_sb_);
+            if (hi_tiled_ && !shared_) cudaFree(hi_tiled_);
+            if (d_tiled_ && !shared_)  cudaFree(d_tiled_);
+            if (rho_sb_ && !shared_)   cudaFree(rho_sb_);
             if (d_x_norm_)    cudaFree(d_x_norm_);
             if (d_x_norm_sb_) cudaFree(d_x_norm_sb_);
             if (d_max_lo_)    cudaFree(d_max_lo_);
@@ -2111,6 +2111,7 @@ public:
         dev_ = -1;
         any_alloc_ = false;
         ready_ = false;
+        shared_ = false;
     }
 
     bool build(int qtype, const void* d_raw_w, int n_in, int n_out,
@@ -2220,6 +2221,40 @@ public:
         }
 
         total_bytes_ = need_bytes;
+        ready_ = true;
+        return true;
+    }
+
+    // The planes of `o` (which must outlive this one) with work buffers of its own: for a second engine on the same weights.
+    bool share(const BitplaneHead& o) {
+        reset();
+        if (!o.ready_ || cudaSetDevice(o.dev_) != cudaSuccess) return false;
+        dev_ = o.dev_;
+        any_alloc_ = true;
+        shared_ = true;
+        qtype_ = o.qtype_;
+        n_in_ = o.n_in_;
+        n_out_ = o.n_out_;
+        n_tiles_ = o.n_tiles_;
+        nb32_ = o.nb32_;
+        nvfp4_scale_ = o.nvfp4_scale_;
+        hi_tiled_ = o.hi_tiled_;
+        d_tiled_ = o.d_tiled_;
+        rho_sb_ = o.rho_sb_;
+        auto get = [&](auto*& p, size_t n) {
+            total_bytes_ += n * sizeof(*p);
+            return cudaMalloc(&p, n * sizeof(*p)) == cudaSuccess;
+        };
+        const size_t t = static_cast<size_t>(kMaxT);
+        const bool ok = get(d_x_norm_, t) && get(d_x_norm_sb_, t * kRhoGroups) && get(d_max_lo_, t) &&
+                        get(d_tile_hi_, t * n_tiles_) && get(d_seed_best_, t) && get(d_best_, t) && get(d_x_q8_1_, t * nb32_) &&
+                        get(d_topk_part_, static_cast<size_t>(kMaxDraftT) * kDraftSplits * 16u) &&
+                        get(d_topk_cnt_, static_cast<size_t>(kMaxDraftT) * kDraftSplits);
+        if (!ok) {
+            (void)cudaGetLastError();
+            reset();
+            return false;
+        }
         ready_ = true;
         return true;
     }
@@ -2399,6 +2434,7 @@ private:
     int dev_ = -1;
     bool any_alloc_ = false;
     bool ready_ = false;
+    bool shared_ = false;
     int qtype_ = 0;
     int n_in_ = 0;
     int n_out_ = 0;

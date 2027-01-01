@@ -1950,7 +1950,7 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_fused_norm_halo(
     FPtr3 norm_w,
     MutFPtr3 dst_ptrs,
     int M, int D, int rank, float rms_eps) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1100__) && !defined(__gfx1101__) && !defined(__gfx1102__) && !defined(__gfx1103__)
     return;
 #endif
 

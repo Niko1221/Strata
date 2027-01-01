@@ -35,6 +35,9 @@ namespace strata::kernels {
 void native_expert_set_kq_split(bool on);
 // SYCL port only: the STRATA_IQ_DECODE_FAST expert kernels on (1) or off (0) whatever the environment says, -1 the environment's
 void native_expert_set_iq_decode_fast(int on);
+#ifdef STRATA_Q4_LITE
+void native_expert_set_iq_esimd(int on);   // #12777 parity override
+#endif
 }
 namespace k = strata::kernels;
 
@@ -531,18 +534,18 @@ void check_kq(int gu, int dt, int64_t H, int64_t FF, dpct::queue_ptr s, std::mt1
 // bitwise: every IQ gate/up format with both IQ down formats, groups of 1..6 entries (the chunks of 4 and 2 and the
 // single tail), entries from 0 and from past 0, scattered destinations, stale scratch; the rows the call must not
 // write included (both start from the same NaN pattern).  The fast kernels take 8 lanes a row (the default split).
-void check_iq(int gu, int dt, int64_t H, int64_t FF, dpct::queue_ptr s, std::mt19937& rng) {
+void check_iq(int gu, int dt, int64_t H, int64_t FF, dpct::queue_ptr s, std::mt19937& rng, void (*set)(int) = k::native_expert_set_iq_decode_fast) {
     Setup S(gu, dt, H, FF, 6, 4, 9, rng, s);   // 6 tokens x 4 experts: cap 24 entries
     int calls = 0, bad = 0;
     size_t written = 0;
     for (const int base : {0, 7})
         for (const int groups : {1, 2, 3, 5, 8, 24}) {
             const int ng = S.plan(groups, base, rng);
-            k::native_expert_set_iq_decode_fast(0);
+            set(0);
             const auto a = S.result(false, 0, 0x00, s);
-            k::native_expert_set_iq_decode_fast(1);
+            set(1);
             const auto b = S.result(false, 0, 0x7F, s);
-            k::native_expert_set_iq_decode_fast(-1);
+            set(-1);
             ++calls;
             size_t diff = 0;
             for (size_t i = 0; i < a.size(); ++i) { diff += a[i] != b[i]; written += a[i] != 0xFFFFFFFFu; }
@@ -853,6 +856,16 @@ int main(int argc, char** argv) {
         dpct::get_current_device().destroy_queue(s);
         return g_fail ? 1 : 0;
     }
+#ifdef STRATA_Q4_LITE
+    if (argc > 1 && std::string(argv[1]) == "--iq-esimd") {   // #12777 ESIMD / DPAS grouped IQ kernels against stock
+        if (!s->get_device().has(sycl::aspect::ext_intel_matrix)) { std::printf("native_grouped_parity --iq-esimd: SKIP (no XMX)\n"); return 77; }
+        for (int gu : {16, 17, 18, 22})
+            for (int dt : {16, 17, 18, 22}) check_iq(gu, dt, 2048, 512, s, rng, k::native_expert_set_iq_esimd);
+        std::printf("native_grouped_parity --iq-esimd: %d failures\n", g_fail);
+        dpct::get_current_device().destroy_queue(s);
+        return g_fail ? 1 : 0;
+    }
+#endif
     // Q4-KQ: the K-quant downs of a UD file at expert widths divisible by 256 (Qwen3.6's UD-Q4_K_XL: Q4_K / Q5_K gate/up, Q5_K / Q6_K
     // down, 2048 x 512), split vs per-entry bitwise and the GPU against the CPU reference, at the widths 512 and 1024
     auto kq_down = [&] {

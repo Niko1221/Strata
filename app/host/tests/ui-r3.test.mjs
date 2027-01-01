@@ -104,7 +104,7 @@ test('13: Load model has no pop-up: the size and the warnings are in the page, a
   const load = models.slice(models.indexOf('async function load()'), models.indexOf('/* Unload / Use in chat'));
   assert.match(load, /api\.post<DownloadPlan>\('\/api\/native\/plan', \{ \.\.\.prepareValues, reviewDownload: true \}\)/);
   assert.match(load, /if \(planned\.plan\.disk_short\) \{\s*setPlan\(planned\);\s*return;\s*\}/, 'safety: not enough disk, nothing starts');
-  assert.match(load, /kind: 'install', args: \{ \.\.\.prepareValues, \.\.\.preflight,\s*reviewDownload: true, reviewKey: planned\.review\?\.key, loadAfter: reviewed\.loadAfter \}/, 'installation carries the preflight approvals and the reviewed plan key');
+  assert.match(load, /(?:kind: 'install', args: \{ \.\.\.prepareValues, \.\.\.preflight,\s*reviewDownload: true, reviewKey: planned\.review\?\.key, loadAfter: reviewed\.loadAfter \}|const installArgs = \{ \.\.\.prepareValues, \.\.\.preflight,\s*reviewDownload: true, reviewKey: planned\.review\?\.key, loadAfter: reviewed\.loadAfter \};[\s\S]*kind: 'install', args: installArgs)/, 'installation carries the preflight approvals and the reviewed plan key');
   assert.match(models, /\{tr\(plan\?\.plan\?\.disk_short \? <ModelActionError message=\{plan\.plan\.disk_short\} action=\{tr\('Storage settings'\)\} onRetry=\{storage\}\/> : null\)\}/, 'the disk message is in the page');
   // 0.2.33 (QA 0232): a Qwen4 build's drafterGb is the DFlash2 drafter's, so its hint shows only when DFlash2 is the choice (it read "Choosing MTP downloads its drafter: about 0.79 GB")
   assert.match(models, /\{tr\(\(!isQ4Selected \|\| \(q4Dflash2Ready && lingMtp === 'dflash2'\)\) && active && drafterGb \?/);
@@ -117,12 +117,13 @@ test('13: Load model has no pop-up: the size and the warnings are in the page, a
 
 test('9: a chat that is working shows it on its sidebar row, and the model chip counts work and decisions elsewhere', () => {
   const bar = read('src/app/Sidebar.tsx'), css = read('src/styles/liquid.css');
+  const row = bar.slice(bar.indexOf('const SessionRow'));
   assert.match(bar, /const working = new Set\(liveCount \? liveChatIds\(\) : \[\]\)/, 'the same list of running turns the board reads');
-  assert.match(bar, /data-working=\{working\.has\(s\.id\) \|\| undefined\}/);
-  assert.match(bar, /working\.has\(s\.id\) \? <span className="navsession__working" role="img" aria-label=\{tr\("Working"\)\}/, 'a labelled cue, not only colour');
-  assert.match(bar, /!working\.has\(s\.id\) && isUnread\(s, visibleChat\) \? <span className="navsession__unread"/, 'a working chat is not also shown as unread');
+  assert.match(row, /data-working=\{working \|\| undefined\}/);
+  assert.match(row, /working \? <span className="navsession__working" role="img" aria-label=\{tr\("Working"\)\}/, 'a labelled cue, not only colour');
+  assert.match(row, /!working && isUnread\(s, visibleChat\) \? <span className="navsession__unread"/, 'a working chat is not also shown as unread');
   // GUI-FB2 item 6: the ring comes BEFORE the chat's name
-  assert.ok(bar.indexOf('navsession__working') < bar.indexOf('<span className="navsession__title">'), 'the ring is left of the name');
+  assert.ok(row.indexOf('navsession__working') < row.indexOf('<span className="navsession__title">'), 'the ring is left of the name');
   assert.match(bar, /\{workingLine \?\? modelQuant\}/, 'the model chip shows background activity');
   assert.match(bar, /const visibleChat = location\.route === 'chat' && \(!location\.param \|\| location\.param === activeSession\) \? activeSession : null/, 'only a visible active thread suppresses unread and background work');
   assert.match(bar, /const awayChats = \[\.\.\.working\]\.filter\(id => id !== visibleChat\)/, 'exclude the visible chat from background counts');

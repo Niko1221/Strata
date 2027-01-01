@@ -16,6 +16,9 @@
 #include <cstring>
 #include <vector>
 #include "ncx_hip_dpp.cuh"  // RDNA2: register-file lane exchanges (bit-identical)
+#if !defined(STRATA_USE_HIP)
+#include <cublas_v2.h>
+#endif
 
 
 namespace ncx {
@@ -932,6 +935,9 @@ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaSt
 }
 static int g_gguf_iq_experts = 0;
 void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
+// host copy of the current MoE layer's expert codes: selects the sm_75 IMMA prefill path (iqexp)
+static thread_local int g_iq_host_c1 = 0, g_iq_host_c2 = 0;
+void set_iq_host_codes(int c1, int c2) { g_iq_host_c1 = (c1 >= 32 && c1 <= 46) ? c1 : 0; g_iq_host_c2 = (c2 >= 32 && c2 <= 46) ? c2 : 0; }
 
 #if defined(STRATA_USE_HIP)
 #include "ncx_hip_iq_repack.cuh"
@@ -2456,6 +2462,97 @@ bool launch_mqa_prefill_whole_row_q8(const __nv_bfloat16* q, const uint8_t* k_ca
 #endif
 }
 
+
+// build38: dense causal attention over the whole key range for all query rows that can use it:
+//   S = Q K^T (fp16 -> fp32), softmax (+ optional per-token sparse mask from the indexer top-k), O = P V.
+// All GEMMs run on the fp16 tensor cores via cuBLAS (fp32 accumulate); Q is scaled by 1/16 = 1/sqrt(256)
+// exactly like the scalar kernel (0.0625f is a power of two, so bf16 -> fp16 conversion stays exact for
+// normal-range values). Returns the number of leading tokens processed (0 = not applicable).
+// Only for batched-prefill tokens with sparse_idx != nullptr (DSA top-k mask); kv must be BF16.
+int launch_mqa_prefill_dense(void* cublas_handle, const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                             const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                             int pos_start, int T, int n_heads, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    (void)cublas_handle; (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk; (void)out;
+    (void)pos_start; (void)T; (void)n_heads; (void)st;
+    return 0;
+#else
+    static const int dense_on = []() { const char* e = std::getenv("NCX_MQA_DENSE"); return !e || std::atoi(e) != 0; }();
+    if (!dense_on || n_heads != 16 || T < 16 || !cublas_handle || sparse_idx == nullptr) return 0;
+    static int maxkv = -1, chunk = -1;
+    if (maxkv < 0) {
+        maxkv = 4096;
+        if (const char* e = std::getenv("NCX_MQA_DENSE_MAXKV")) maxkv = std::atoi(e);
+        if (maxkv > 4096) maxkv = 4096;
+        if (maxkv < 64) maxkv = 64;
+    }
+    if (chunk < 0) {
+        chunk = 64;
+        if (const char* e = std::getenv("NCX_MQA_DENSE_CHUNK")) chunk = std::atoi(e);
+        if (chunk < 8) chunk = 8;
+        if (chunk > 128) chunk = 128;
+    }
+    int dense_t = T;
+    if (pos_start + T > maxkv) dense_t = maxkv - pos_start;
+    if (dense_t < 16) return 0;
+    if (dense_t < T && T - dense_t <= 8) dense_t = T - 9;  // keep a >8-token remainder for launch_mqa_prefill_whole_row
+    if (dense_t < 16) return 0;
+
+    const int kv_alloc = std::min(maxkv, pos_start + dense_t);
+    const int Mmax = chunk * n_heads;
+    static __half *s_q16 = nullptr, *s_k16 = nullptr, *s_v16 = nullptr, *s_p16 = nullptr;
+    static float *s_s32 = nullptr, *s_o32 = nullptr;
+    static uint8_t* s_mask = nullptr;
+    static size_t c_q = 0, c_k = 0, c_s = 0, c_p = 0, c_o = 0, c_m = 0;
+    const size_t nq = (size_t)Mmax * 256 * sizeof(__half);
+    const size_t nk = (size_t)kv_alloc * 256 * sizeof(__half);
+    const size_t ns = (size_t)Mmax * kv_alloc * sizeof(float);
+    const size_t np = (size_t)Mmax * kv_alloc * sizeof(__half);
+    const size_t no = (size_t)Mmax * 256 * sizeof(float);
+    const size_t nm = (size_t)chunk * kv_alloc;
+    if (c_q < nq) { if (s_q16) cudaFree(s_q16); if (cudaMalloc(&s_q16, nq) != cudaSuccess) { s_q16 = nullptr; return 0; } c_q = nq; }
+    if (c_k < nk) {
+        if (s_k16) cudaFree(s_k16); if (s_v16) cudaFree(s_v16); s_k16 = s_v16 = nullptr;
+        if (cudaMalloc(&s_k16, nk) != cudaSuccess) return 0;
+        if (cudaMalloc(&s_v16, nk) != cudaSuccess) { cudaFree(s_k16); s_k16 = nullptr; return 0; }
+        c_k = nk;
+    }
+    if (c_s < ns) { if (s_s32) cudaFree(s_s32); if (cudaMalloc(&s_s32, ns) != cudaSuccess) { s_s32 = nullptr; return 0; } c_s = ns; }
+    if (c_p < np) { if (s_p16) cudaFree(s_p16); if (cudaMalloc(&s_p16, np) != cudaSuccess) { s_p16 = nullptr; return 0; } c_p = np; }
+    if (c_o < no) { if (s_o32) cudaFree(s_o32); if (cudaMalloc(&s_o32, no) != cudaSuccess) { s_o32 = nullptr; return 0; } c_o = no; }
+    if (c_m < nm) { if (s_mask) cudaFree(s_mask); if (cudaMalloc(&s_mask, nm) != cudaSuccess) { s_mask = nullptr; return 0; } c_m = nm; }
+    if (!s_q16 || !s_k16 || !s_v16 || !s_s32 || !s_p16 || !s_o32 || !s_mask) return 0;
+
+    const int nkv = kv_alloc * 256;
+    dsapp::k_mqa_dense_kv_conv<<<(nkv + 255) / 256, 256, 0, st>>>(k_cache, v_cache, s_k16, s_v16, nkv);
+
+    cublasHandle_t cb = reinterpret_cast<cublasHandle_t>(cublas_handle);
+    cublasSetStream(cb, st);
+    const float one = 1.0f, zero = 0.0f;
+    for (int t0 = 0; t0 < dense_t; t0 += chunk) {
+        const int nc = std::min(chunk, dense_t - t0);
+        const int M = nc * n_heads;
+        const int kv = std::min(kv_alloc, pos_start + t0 + nc);
+        const int nq_chunk = M * 256;
+        dsapp::k_mqa_dense_q_half<<<(nq_chunk + 255) / 256, 256, 0, st>>>(q + (size_t)t0 * n_heads * 256, s_q16, nq_chunk);
+        cudaMemsetAsync(s_mask, 0, (size_t)nc * kv, st);
+        const int tot = nc * topk;
+        dsapp::k_mqa_dense_mask_scatter<<<(tot + 255) / 256, 256, 0, st>>>(sparse_idx, t0, nc, topk, kv, s_mask);
+        cublasStatus_t rs = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, kv, M, 256, &one, s_k16, CUDA_R_16F, 256,
+                                         s_q16, CUDA_R_16F, 256, &zero, s_s32, CUDA_R_32F, kv,
+                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (rs != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] dense mqa QK gemm failed (%d) kv=%d M=%d\n", (int)rs, kv, M); return 0; }
+        dsapp::k_mqa_dense_softmax<<<M, 256, 0, st>>>(s_s32, kv, s_mask, t0, pos_start, n_heads, s_p16);
+        rs = cublasGemmEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 256, M, kv, &one, s_v16, CUDA_R_16F, 256,
+                          s_p16, CUDA_R_16F, kv, &zero, s_o32, CUDA_R_32F, 256,
+                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (rs != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] dense mqa PV gemm failed (%d) kv=%d M=%d\n", (int)rs, kv, M); return 0; }
+        dsapp::k_mqa_dense_out_bf16<<<(nq_chunk + 255) / 256, 256, 0, st>>>(s_o32, out + (size_t)t0 * n_heads * 256, nq_chunk);
+    }
+    return dense_t;
+#endif
+}
+
 __global__ void k_logit_hist_topk(const float* __restrict__ logits, int vocab, const float* __restrict__ d_max_val,
                                   uint32_t* __restrict__ d_hist) {
     __shared__ uint32_t sh[256];
@@ -2767,7 +2864,6 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
     k_pack_6_bf16<<<dim3((tot + 255) / 256, T), 256, 0, st>>>(a0, n0, a1, n1, a2, n2, a3, n3, a4, n4, a5, n5, dst, T);
 }
 
-// ============================================================================
 // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
 // ============================================================================
 struct KvHotCacheMeta {
@@ -2988,4 +3084,200 @@ void launch_kv_hot_scatter_staged(const void* d_stg_k, const void* d_stg_v,
     const int blocks = (n_rows < 128) ? n_rows : 128;
     k_kv_hot_scatter_staged<<<blocks, 128, 0, st>>>(d_stg_k, d_stg_v, d_res_kc, d_res_vc, d_miss_slot, n_rows, kv_rb);
 }
+// build39: GDP prefill recurrence v2.
+//   prep: one warp per (t,h): normalized k_hat (3x128) & q_hat (128) as fp32, beta_f, decay_f, cross products.
+//   scan: 16 lanes per dv row (8 dk floats/lane), 2 dv rows per warp, 4 warps = 8 dv rows per block.
+//         Same grid (n_heads, dv/8) as the original kernel, but 4x fewer warp-shuffle reductions per token.
+// ================================================================================================
+#if !defined(STRATA_USE_HIP)
+namespace gdpr2 {
+// build40: scratch layout in fp16 halves (528 halves = 1056 B per (t,h) row, half of fp32's 2080 B):
+//   [0..383]   k_hat (3 x 128)
+//   [384..511] q_hat (128)
+//   [512..527] 7 fp32 scalars: beta0..2, c01,c02,c12, decay (stored as floats at byte 1024)
+constexpr int GS16 = 528;
+constexpr int OFF_KH = 0;
+constexpr int OFF_QH = 384;
+constexpr int OFF_SC = 512;  // in halves -> 7 floats
+
+__device__ __forceinline__ float bf2f(__nv_bfloat16 x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __bfloat162float(x);
+#else
+    uint16_t raw;
+    memcpy(&raw, &x, 2);
+    return __uint_as_float(static_cast<uint32_t>(raw) << 16);
+#endif
+}
+__device__ __forceinline__ float2 bf2f2(uint32_t pair) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __nv_bfloat162 b2;
+    memcpy(&b2, &pair, 4);
+    return __bfloat1622float2(b2);
+#else
+    float2 r;
+    r.x = __uint_as_float((pair & 0xFFFFu) << 16);
+    r.y = __uint_as_float(pair & 0xFFFF0000u);
+    return r;
+#endif
+}
+__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float softp(float x) { return (x <= 20.0f) ? log1pf(expf(x)) : x; }
+__device__ __forceinline__ float red32(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float red16(float v) {
+    #pragma unroll
+    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 16);
+    return v;
+}
+__device__ __forceinline__ void ld8h(const __half* p, float* o) {
+    const uint4 v = *reinterpret_cast<const uint4*>(p);
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+    o[0] = f0.x; o[1] = f0.y; o[2] = f1.x; o[3] = f1.y;
+    o[4] = f2.x; o[5] = f2.y; o[6] = f3.x; o[7] = f3.y;
+}
+
+__global__ void __launch_bounds__(128) k_gdp_rec2_prep(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ decay_raw, const __nv_bfloat16* __restrict__ beta_raw,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    __half* __restrict__ scr, int T, int n_heads, float decay_lb, bool prebaked) {
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + wid;
+    if (row >= T * n_heads) return;
+    const int h = row % n_heads;
+    const float neg_exp_a = prebaked ? A_log[h] : -expf(A_log[h]);
+    const float bias_h = dt_bias[h];
+    const float q_scale = rsqrtf(128.0f);
+    __half* hb = scr + (size_t)row * GS16;
+    float kh[3][4];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const uint2 kb = reinterpret_cast<const uint2*>(k + (((size_t)row * 3 + i) * 128))[lane];
+        const float2 a = bf2f2(kb.x), b = bf2f2(kb.y);
+        const float ksq = red32(a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y);
+        const float kinv = rsqrtf(ksq + 1e-6f);
+        kh[i][0] = a.x * kinv; kh[i][1] = a.y * kinv; kh[i][2] = b.x * kinv; kh[i][3] = b.y * kinv;
+        __half2* dst = reinterpret_cast<__half2*>(hb + OFF_KH + i * 128 + lane * 4);
+        dst[0] = __floats2half2_rn(kh[i][0], kh[i][1]);
+        dst[1] = __floats2half2_rn(kh[i][2], kh[i][3]);
+    }
+    const float c01 = red32(kh[0][0] * kh[1][0] + kh[0][1] * kh[1][1] + kh[0][2] * kh[1][2] + kh[0][3] * kh[1][3]);
+    const float c02 = red32(kh[0][0] * kh[2][0] + kh[0][1] * kh[2][1] + kh[0][2] * kh[2][2] + kh[0][3] * kh[2][3]);
+    const float c12 = red32(kh[1][0] * kh[2][0] + kh[1][1] * kh[2][1] + kh[1][2] * kh[2][2] + kh[1][3] * kh[2][3]);
+    {
+        const uint2 qb = reinterpret_cast<const uint2*>(q + (size_t)row * 128)[lane];
+        const float2 a = bf2f2(qb.x), b = bf2f2(qb.y);
+        const float qsq = red32(a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y);
+        const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
+        __half2* dst = reinterpret_cast<__half2*>(hb + OFF_QH + lane * 4);
+        dst[0] = __floats2half2_rn(a.x * qinv, a.y * qinv);
+        dst[1] = __floats2half2_rn(b.x * qinv, b.y * qinv);
+    }
+    if (lane == 0) {
+        float* fl = reinterpret_cast<float*>(hb + OFF_SC);
+        fl[0] = sigm(bf2f(beta_raw[(size_t)row * 3 + 0]));
+        fl[1] = sigm(bf2f(beta_raw[(size_t)row * 3 + 1]));
+        fl[2] = sigm(bf2f(beta_raw[(size_t)row * 3 + 2]));
+        fl[3] = c01; fl[4] = c02; fl[5] = c12;
+        const float d_in = bf2f(decay_raw[row]) + bias_h;
+        fl[6] = expf(fmaxf(neg_exp_a * softp(d_in), decay_lb));
+    }
+}
+
+__global__ void __launch_bounds__(128) k_gdp_rec2_scan(
+    const __nv_bfloat16* __restrict__ v, const __half* __restrict__ scr,
+    float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
+    int T, int n_heads, int dv) {
+    const int h = blockIdx.x;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int grp = lane >> 4;
+    const int sub = lane & 15;
+    const int dv0 = blockIdx.y * 8 + wid * 2 + grp;
+    float* st_row = ssm_state + ((size_t)h * dv + dv0) * 128 + sub * 8;
+    const float4 sa = *reinterpret_cast<const float4*>(st_row);
+    const float4 sb = *reinterpret_cast<const float4*>(st_row + 4);
+    float s[8] = {sa.x, sa.y, sa.z, sa.w, sb.x, sb.y, sb.z, sb.w};
+    for (int t = 0; t < T; ++t) {
+        const __half* hb = scr + ((size_t)t * n_heads + h) * GS16;
+        const float* fl = reinterpret_cast<const float*>(hb + OFF_SC);
+        const float decay_f = fl[6];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] *= decay_f;
+        float kh[3][8];
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) ld8h(hb + OFF_KH + i * 128 + sub * 8, kh[i]);
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            d0 = fmaf(s[j], kh[0][j], d0);
+            d1 = fmaf(s[j], kh[1][j], d1);
+            d2 = fmaf(s[j], kh[2][j], d2);
+        }
+        const float a0 = red16(d0), a1 = red16(d1), a2 = red16(d2);
+        const float b0 = fl[0], b1 = fl[1], b2 = fl[2];
+        const float c01 = fl[3], c02 = fl[4], c12 = fl[5];
+        const size_t vbase = (((size_t)t * n_heads + h) * 3) * (size_t)dv + dv0;
+        const float v0 = bf2f(v[vbase]);
+        const float v1 = bf2f(v[vbase + dv]);
+        const float v2 = bf2f(v[vbase + 2 * dv]);
+        const float u0 = (v0 - a0) * b0;
+        const float u1 = (v1 - a1 - u0 * c01) * b1;
+        const float u2 = (v2 - a2 - u0 * c02 - u1 * c12) * b2;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] += u0 * kh[0][j] + u1 * kh[1][j] + u2 * kh[2][j];
+        float q[8];
+        ld8h(hb + OFF_QH + sub * 8, q);
+        float o = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) o = fmaf(s[j], q[j], o);
+        o = red16(o);
+        if (sub == 0) out[((size_t)t * n_heads + h) * dv + dv0] = __float2bfloat16_rn(o);
+    }
+    *reinterpret_cast<float4*>(st_row) = make_float4(s[0], s[1], s[2], s[3]);
+    *reinterpret_cast<float4*>(st_row + 4) = make_float4(s[4], s[5], s[6], s[7]);
+}
+}  // namespace gdpr2
+#endif  // !STRATA_USE_HIP
+
+void launch_gdp_rec2_prep(const __nv_bfloat16* q, const __nv_bfloat16* k,
+                          const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                          const float* A_log, const float* dt_bias, float* scr,
+                          int T, int n_heads, float decay_lb, bool prebaked, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
+    const int rows = T * n_heads;
+    gdpr2::k_gdp_rec2_prep<<<(rows + 3) / 4, 128, 0, st>>>(q, k, decay_raw, beta_raw, A_log, dt_bias,
+        reinterpret_cast<__half*>(scr), T, n_heads, decay_lb, prebaked);
+#else
+    (void)q; (void)k; (void)decay_raw; (void)beta_raw; (void)A_log; (void)dt_bias; (void)scr;
+    (void)T; (void)n_heads; (void)decay_lb; (void)prebaked; (void)st;
+#endif
+}
+
+void launch_gdp_rec2_scan(const __nv_bfloat16* v, const float* scr, float* ssm_state, __nv_bfloat16* out,
+                          int T, int n_heads, int dv, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
+    dim3 grid(n_heads, dv / 8);
+    gdpr2::k_gdp_rec2_scan<<<grid, 128, 0, st>>>(v, reinterpret_cast<const __half*>(scr), ssm_state, out, T, n_heads, dv);
+#else
+    (void)v; (void)scr; (void)ssm_state; (void)out; (void)T; (void)n_heads; (void)dv; (void)st;
+#endif
+}
+
+void launch_gdp_rec2(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                     const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                     const float* A_log, const float* dt_bias, float* ssm_state, __nv_bfloat16* out,
+                     float* scr, int T, int n_heads, int dv, float decay_lb, bool prebaked, cudaStream_t st) {
+    if ((dv & 7) != 0) return;
+    launch_gdp_rec2_prep(q, k, decay_raw, beta_raw, A_log, dt_bias, scr, T, n_heads, decay_lb, prebaked, st);
+    launch_gdp_rec2_scan(v, scr, ssm_state, out, T, n_heads, dv, st);
+}
+
 }  // namespace ncx

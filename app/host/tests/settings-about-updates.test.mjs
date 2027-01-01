@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const out = await build({ entryPoints: [fileURLToPath(new URL('../src/lib/native-job-diagnostics.ts', import.meta.url))], bundle: true, format: 'esm', platform: 'node', write: false, logLevel: 'silent' });
-const { currentUpdateFailure, updateFinishedAfter } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`);
+const { currentUpdateFailure, pendingEngineNotice, currentEngineTabError, updateFinishedAfter } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`);
 
 const job = (id, kind, state, startedAt, extra = {}) => ({ id, kind, state, startedAt, summary: state, error: state === 'error' ? 'A model is running, so nothing was changed. Unload the model in Models, then press Continue.' : null, result: null, ...extra });
 
@@ -56,8 +56,41 @@ test('an update that finished after the check shown asks for one new check; none
 
 test('Settings > About uses both: the failure line and the check again, once per finished update', () => {
   const src = readFileSync(fileURLToPath(new URL('../src/components/SettingsUpdates.tsx', import.meta.url)), 'utf8');
-  assert.match(src, /currentUpdateFailure\(native\?\.jobs \?\? \[\]\)/);
+  assert.match(src, /currentUpdateFailure\(native\?\.jobs \?\? \[\], result\)/);
+  assert.match(src, /pendingEngineNotice\(native\?\.jobs \?\? \[\], result\)/);
   assert.doesNotMatch(src, /j\.state === 'error' && \['update-strata', 'update-engine'\]\.includes\(j\.kind\)\)\.slice\(-1\)/);
   assert.match(src, /updateFinishedAfter\(native\?\.jobs \?\? \[\], result\?\.checkedAt\)/);
   assert.match(src, /rechecked\.current !== finished\) \{ rechecked\.current = finished; void check\(\); \}/);
+});
+
+test('#12695 / #12748: confirmed-current update checks and reconciliation clear stale update-engine error and enginePending banners while keeping new failures visible', () => {
+  const staleErr = job('e1', 'update-engine', 'error', '2026-12-31T05:14:06Z', { error: 'Couldn\'t reach the update server' });
+  const stalePending = job('s1', 'update-strata', 'done', '2026-12-31T07:01:56Z', { result: { enginePending: true } });
+  const jobs = [staleErr, stalePending];
+
+  // Before a newer confirmed-current check, both banners remain visible.
+  assert.equal(currentUpdateFailure(jobs, null)?.id, 'e1');
+  assert.equal(pendingEngineNotice(jobs, null)?.id, 's1');
+  assert.equal(currentEngineTabError(jobs)?.id, 'e1');
+
+  // A skipped or not-in-feed check (confirmedCurrent absent/false) keeps both banners visible.
+  const skippedCheck = { checkedAt: '2026-12-31T08:00:00Z', strata: { status: 'current' }, engine: { status: 'current' } };
+  assert.equal(currentUpdateFailure(jobs, skippedCheck)?.id, 'e1');
+  assert.equal(pendingEngineNotice(jobs, skippedCheck)?.id, 's1');
+
+  // A newer confirmed-current check clears both banners without deleting job history.
+  const cleanCheck = { checkedAt: '2026-12-31T08:00:00Z', strata: { status: 'current' }, engine: { status: 'current', confirmedCurrent: true } };
+  assert.equal(currentUpdateFailure(jobs, cleanCheck), undefined);
+  assert.equal(pendingEngineNotice(jobs, cleanCheck), undefined);
+
+  // Reconciled jobs (resolvedAt stamped by host on startup or check) clear banners everywhere, including Models -> Engines.
+  const reconciled = jobs.map(j => ({ ...j, resolvedAt: '2026-12-31T08:00:00Z' }));
+  assert.equal(currentUpdateFailure(reconciled), undefined);
+  assert.equal(pendingEngineNotice(reconciled), undefined);
+  assert.equal(currentEngineTabError(reconciled), undefined);
+
+  // A newer failure after the confirmed check still shows up.
+  const newerErr = job('e2', 'update-engine', 'error', '2026-12-31T09:00:00Z', { error: 'Network error' });
+  assert.equal(currentUpdateFailure([...reconciled, newerErr], cleanCheck)?.id, 'e2');
+  assert.equal(currentEngineTabError([...reconciled, newerErr])?.id, 'e2');
 });

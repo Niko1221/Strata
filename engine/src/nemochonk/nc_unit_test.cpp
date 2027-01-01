@@ -3390,8 +3390,9 @@ static bool test_gdp_recurrence_block_11642() {
             cudaMemcpy(ddt, hdt.data(), hdt.size() * 4, cudaMemcpyHostToDevice);
             cudaMemcpy(dS, hS0.data(), hS0.size() * 4, cudaMemcpyHostToDevice);
 
+            // GPU blocked recurrence (explicit force_block=true since k_gdp_recurrence_block is opt-in per #12786)
             nc_gdp_recurrence(dq, dk, dv, ddec, dbet, dA, ddt, dS, dout,
-                              T, H, DK, DV, NHH, -1e30f, 0, nullptr, prebaked, hh_outer);
+                              T, H, DK, DV, NHH, -1e30f, 0, nullptr, prebaked, hh_outer, /*force_block=*/true);
             cudaDeviceSynchronize();
 
             std::vector<uint16_t> got_Ob(ref_O.size());
