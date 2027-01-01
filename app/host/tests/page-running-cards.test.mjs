@@ -23,6 +23,30 @@ async function reply(commands, frame, working) {
 }
 const BUILD = ['npm run build', 'started background job pwsh-1'];
 
+test('opening a tool card translates its output without translating hidden output on chat open', async t => {
+  location.hash = '';
+  const p = await profile(t);
+  const id = 'tool-history';
+  const now = new Date().toISOString();
+  await p.store.save(id, JSON.stringify({ id, title: 'Tool history', createdAt: now, updatedAt: now,
+    messages: [{ id: 'reply', role: 'assistant', content: 'Finished.', at: now,
+      tools: [{ id: 'tool', name: 'pwsh', state: 'done', args: {}, preview: 'command', effect: 'Output',
+        scope: 'shell', result: 'First &amp; last row' }] }],
+  }));
+  const page = await p.open();
+  page.selectSession(id);
+  await until(() => page.getState().activeSession === id, 'the tool history is shown');
+  const screen = mount(page.ChatScreen);
+  t.after(() => screen.close());
+  const card = () => screen.find('details').find(node => node.props.className === 'disclosure tool-summary');
+  const output = () => card().kids.find(node => node.tag === 'div').kids.find(node => node.tag === 'p').props.children;
+  assert.equal(output(), 'First &amp; last row');
+  card().props.onToggle({ currentTarget: { open: true } });
+  assert.equal(output(), 'First & last row');
+  card().props.onToggle({ currentTarget: { open: false } });
+  assert.equal(output(), 'First &amp; last row');
+});
+
 /** `say(message)`: the commands of the reply. `jobs` is what the host knows of the background commands. */
 async function rig(t, say) {
   const host = { jobs: { 'pwsh-1': null }, asked: [], get: path => path.startsWith('/api/agent/pending?') ? { pending: [], jobs: host.jobs, lost: JOB_LOST } : null,

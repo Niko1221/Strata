@@ -1813,6 +1813,14 @@ function SentQuotes({ quotes, numbered, sources, exists }: { quotes: string[]; n
 }
 /** A tool call that runs, has ended or was refused. */
 function ToolCard({ tool: t }: { tool: ToolCall }) {
+    const [open, setOpen] = useState(false);
     const running = t.state === 'running' || !!t.background;
-    return <details className="disclosure tool-summary" data-running={running || undefined}><summary><Icon name="chevron" size={14}/>{tr(t.verb ?? t.name)}{t.target ? <><span>·</span><span className="tool-summary__target" title={t.target}>{t.target}</span></> : null}<span>·</span>{running ? <span className="tool-summary__run" role="status">{tr("Running\u2026")}</span> : <><Icon name={t.state === 'denied' || t.state === 'error' ? 'x' : 'check'} size={14}/>{tr(t.state === 'denied' ? 'Denied' : t.unsure ? 'Unconfirmed' : t.state === 'error' ? 'Failed' : t.live && t.state === 'done' && t.approved ? 'Approved' : 'Done')}</>}</summary><div><code>{t.preview}</code><p className="small muted">{tr(t.result ?? t.effect)}</p></div></details>;
+    // Keep raw output searchable while closed. Template matching arbitrary tool
+    // output in a translated UI can block opening a chat with many tool cards.
+    const result = !open && t.result != null ? t.result : tr(t.result ?? t.effect);
+    return <details className="disclosure tool-summary" data-running={running || undefined}
+        onToggle={event => setOpen(event.currentTarget.open)}>
+        <summary><Icon name="chevron" size={14}/>{tr(t.verb ?? t.name)}{t.target ? <><span>·</span><span className="tool-summary__target" title={t.target}>{t.target}</span></> : null}<span>·</span>{running ? <span className="tool-summary__run" role="status">{tr("Running\u2026")}</span> : <><Icon name={t.state === 'denied' || t.state === 'error' ? 'x' : 'check'} size={14}/>{tr(t.state === 'denied' ? 'Denied' : t.unsure ? 'Unconfirmed' : t.state === 'error' ? 'Failed' : t.live && t.state === 'done' && t.approved ? 'Approved' : 'Done')}</>}</summary>
+        <div><code>{t.preview}</code><p className="small muted">{result}</p></div>
+    </details>;
 }
