@@ -285,9 +285,68 @@ void test_runaway_detector() {
     }
 }
 
+static void test_serve_schedule() {
+    using strata::ds4::sched::serve_schedule;
+    using strata::execution::Backend;
+    for (auto backend : {Backend::cuda, Backend::hip, Backend::metal, Backend::sycl}) {
+        CHECK(!serve_schedule(backend, 4, 1, 8), "a load-time clamp cannot satisfy --parallel 4");
+        CHECK(!serve_schedule(backend, 4, 3, 8), "partially allocated state");
+        CHECK(!serve_schedule(backend, 9, 9, 8), "protocol limit");
+        CHECK(!serve_schedule(backend, 2, 2, 0), "missing verifier");
+        const auto one = serve_schedule(backend, 1, 1, 8);
+        CHECK(one && one.decode_rows == 1 && !one.split(), "a wide verifier does not add requests");
+        for (int n = 2; n <= 8; ++n) {
+            for (int width = 1; width <= 8; ++width) {
+                const auto plan = serve_schedule(backend, n, n, width);
+                CHECK(plan && plan.sequences == n, "all IDs stay live across windows");
+                CHECK(plan.decode_rows == std::min(n, width), "bound each step");
+                CHECK(plan.split() == (n > width), "split only when needed");
+            }
+        }
+        // 1) DeepSeek-V4.1-Flash compressed KV is kKvFp4 (ds4_kernels.cuh:25, ds4_model.cu:17320 INFO kv=fp4;
+        //    local sliding window ring win is kKvFp8). schedule.kv must carry KvFormat::CompressedLatentFp4 so
+        //    Checkpoint II reconciliation catches KV format drift (including Fp8/Fp16/missing).
+        const auto p2 = serve_schedule(backend, 2, 2, 8);
+        CHECK(p2 && p2.kv.has_value() && *p2.kv == strata::memory::KvFormat::CompressedLatentFp4,
+              "DeepSeek schedule must record concrete KvFormat::CompressedLatentFp4");
+        strata::execution::AllocationSnapshot alloc{};
+        alloc.allocated_sequences = 2;
+        alloc.allocated_decode_writers = 2;
+        alloc.allocated_verify_rows = 8;
+        alloc.allocated_kv = strata::memory::KvFormat::CompressedLatentFp4;
+        CHECK(strata::execution::reconcile_allocation(p2, alloc).ok(),
+              "DeepSeek CompressedLatentFp4 allocation reconciles cleanly");
+        alloc.allocated_kv = strata::memory::KvFormat::Fp8;
+        CHECK(!strata::execution::reconcile_allocation(p2, alloc).ok(),
+              "DeepSeek wrong KV format (Fp8 window-only format) must fail Checkpoint II reconciliation");
+        alloc.allocated_kv = strata::memory::KvFormat::Fp16;
+        CHECK(!strata::execution::reconcile_allocation(p2, alloc).ok(),
+              "DeepSeek wrong KV format (Fp16) must fail Checkpoint II reconciliation");
+        alloc.allocated_kv = std::nullopt;
+        CHECK(!strata::execution::reconcile_allocation(p2, alloc).ok(),
+              "DeepSeek missing KV format must fail Checkpoint II reconciliation");
+        // Non-tautological pre-load -> post-load clamp check: pre-load planned 4 sequences,
+        // actual m.load() clamped to 2 under tight VRAM -> Checkpoint II catches sequence_deficit.
+        const auto preload4 = serve_schedule(backend, 4, strata::ds4::sched::max_conversations, 16);
+        strata::execution::AllocationSnapshot clamped{};
+        clamped.allocated_sequences = 2;
+        clamped.allocated_decode_writers = 2;
+        clamped.allocated_verify_rows = 16;
+        clamped.allocated_kv = strata::memory::KvFormat::CompressedLatentFp4;
+        CHECK(preload4 &&
+                  strata::execution::reconcile_allocation(preload4, clamped).error ==
+                      strata::execution::ReconcileError::sequence_deficit,
+              "Pre-load 4-sequence plan must fail Checkpoint II when post-load clamps to 2");
+    }
+    // 2) DeepSeek-V4.1-Flash has no CPU serve backend; Backend::cpu must fail closed.
+    CHECK(!serve_schedule(Backend::cpu, 1, 1, 8),
+          "Backend::cpu has no DeepSeek serve backend and must fail closed");
+}
+
 }   // namespace
 
 int main() {
+    test_serve_schedule();
     test_prefill_decode_interleave();
     test_mixed_spec_isolation();
     test_runaway_detector();
