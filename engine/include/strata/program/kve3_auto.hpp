@@ -11,6 +11,14 @@
 // Header-only, no CUDA dependency: tests/core/kve3_auto_test.cpp.
 #pragma once
 
+#pragma push_macro("min")
+#undef min
+#pragma push_macro("max")
+#undef max
+
+#include "strata/program/build_policy_defaults.hpp"
+#include "strata/program/runtime_config.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -25,8 +33,7 @@ inline bool parse_env(const char* v) noexcept {
 }
 
 inline bool enabled() noexcept {
-    const char* v = std::getenv("STRATA_KV_EXPERT_BALANCE");
-    return v && v[0] == '1' && v[1] == '\0';
+    return parse_env(RuntimeConfig::value("STRATA_KV_EXPERT_BALANCE"));
 }
 
 inline uint64_t saturating_add(uint64_t a, uint64_t b) noexcept {
@@ -126,6 +133,7 @@ struct Kve3PlanInput {
     bool auto_cache = false;
     bool kv_grow_on = false;
     bool vram_elastic = false;
+    bool allow_vram_elastic_balance = kBuildPolicyDefaults.allow_vram_elastic_balance; ///< Typed opt-in allowing balance alongside --vram-elastic
     int batch = 0;
     int n_kv_sessions = 0;       ///< Number of full-KV sessions allocated (1 + batch stock; batch with direct-slot)
     bool batch_mtp = false;
@@ -195,9 +203,7 @@ inline Kve3PlanResult plan_kv_expert_balance(const Kve3PlanInput& in, SessionByt
     }
     if (in.n_kv_sessions < 1 || !in.auto_cache ||
         in.kv_grow_on ||
-#if !defined(STRATA_Q4_LITE)
-        in.vram_elastic ||
-#endif
+        (in.vram_elastic && !in.allow_vram_elastic_balance) ||
         in.n_qsa_layers <= 0 || in.total_experts <= 0 || in.avg_expert_blob == 0) {
         r.reason = "ineligible";
         return r;
@@ -295,3 +301,6 @@ inline Kve3PlanResult plan_kv_expert_balance(const Kve3PlanInput& in, SessionByt
 }
 
 }  // namespace strata::program::kve3_auto
+
+#pragma pop_macro("max")
+#pragma pop_macro("min")
