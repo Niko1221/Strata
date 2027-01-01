@@ -266,6 +266,101 @@ void test_router_lookahead_v2() {
     std::printf("ssd_stream_test: router_lookahead_v2 PASS\n");
 }
 
+void test_inflight_same_slot_promotion_preserves_proj_ready() {
+    constexpr size_t kBlob = 1536 * 1024;  // gate+up = 1 MiB, down = 512 KiB
+    constexpr size_t kDnOff = 1024 * 1024;
+    std::vector<uint8_t> disk(kBlob);
+    for (size_t i = 0; i < kBlob; ++i) disk[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFFu);
+    std::vector<uint8_t> slot_mem(kBlob, 0);
+
+    std::atomic<bool> in_down{false};
+    std::atomic<bool> release_down{false};
+    std::atomic<size_t> total_bytes{0};
+
+    TwoPriorityExpertScheduler sched;
+    sched.start(
+        1, 1,
+        [&](int /*file_idx*/, uint64_t off, uint8_t* dst, size_t len) -> bool {
+            if (off >= kDnOff) {
+                in_down.store(true, std::memory_order_release);
+                while (!release_down.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+            }
+            std::memcpy(dst, disk.data() + off, len);
+            total_bytes.fetch_add(len, std::memory_order_relaxed);
+            return true;
+        });
+
+    auto pf = StreamExpertReq::make_contiguous_split(77, 1, 1, 0, slot_mem.data(), 0, 0, kBlob, kDnOff);
+    CHECK(sched.enqueue_prefetch(pf));
+    while (!in_down.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    // Span 0 (gate+up) is already ready while span 2 (down) is in flight; promoting the same (key, slot)
+    // via enqueue_demand must NOT wipe proj_ready[0..1] back to kProjPending (which deadlocked wait_gate_up).
+    CHECK(sched.slot_state(0)->wait_gate_up());
+    auto dm = StreamExpertReq::make_contiguous_split(77, 1, 1, 0, slot_mem.data(), 0, 0, kBlob, kDnOff);
+    CHECK(!sched.enqueue_demand(dm));
+    CHECK(sched.slot_state(0)->proj_ready[0].load(std::memory_order_acquire) == kProjReady);
+    CHECK(sched.slot_state(0)->wait_gate_up());
+
+    release_down.store(true, std::memory_order_release);
+    CHECK(sched.slot_state(0)->wait_down());
+    sched.wait_all();
+    CHECK(total_bytes.load() == kBlob);
+    CHECK(std::memcmp(slot_mem.data(), disk.data(), kBlob) == 0);
+    sched.stop();
+    std::printf("ssd_stream_test: in-flight same-slot promotion preserves proj_ready PASS\n");
+}
+
+void test_preempted_prefetch_promotion_resumes_without_reread() {
+    constexpr size_t kBlob = 3 * kPrefetchChunkBytes;  // 1.5 MiB = 3 chunks of 512 KiB
+    std::vector<uint8_t> disk(2 * kBlob);
+    for (size_t i = 0; i < disk.size(); ++i) disk[i] = static_cast<uint8_t>((i * 53 + 11) & 0xFFu);
+    std::vector<uint8_t> slot_mem(2 * kBlob, 0);
+
+    std::atomic<bool> chunk0_started{false};
+    std::atomic<bool> release_chunk0{false};
+    std::atomic<size_t> key0_bytes{0};
+
+    TwoPriorityExpertScheduler sched;
+    sched.start(
+        1, 2,
+        [&](int /*file_idx*/, uint64_t off, uint8_t* dst, size_t len) -> bool {
+            if (off == 0) {
+                chunk0_started.store(true, std::memory_order_release);
+                while (!release_chunk0.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+            }
+            if (off < kBlob) key0_bytes.fetch_add(len, std::memory_order_relaxed);
+            std::memcpy(dst, disk.data() + off, len);
+            return true;
+        });
+
+    auto pf = StreamExpertReq::make_contiguous_split(90, 2, 1, 0, slot_mem.data(), 0, 0, kBlob, 0);
+    CHECK(sched.enqueue_prefetch(pf));
+    while (!chunk0_started.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    // Enqueue an unrelated demand read on slot 1 so the prefetch preempts after chunk 0 and re-queues with span_off=512 KiB.
+    auto other = StreamExpertReq::make_contiguous_split(91, 2, 1, 1, slot_mem.data() + kBlob, 0, kBlob, kBlob, 0);
+    CHECK(sched.enqueue_demand(other));
+    release_chunk0.store(true, std::memory_order_release);
+    CHECK(sched.slot_state(1)->wait_all());
+
+    // Now promote key 90 on the exact same slot 0: must resume from offset 512 KiB without re-reading chunk 0.
+    auto dm = StreamExpertReq::make_contiguous_split(90, 2, 1, 0, slot_mem.data(), 0, 0, kBlob, 0);
+    sched.enqueue_demand(dm);
+    CHECK(sched.slot_state(0)->wait_all());
+    sched.wait_all();
+    CHECK(key0_bytes.load() == kBlob);
+    CHECK(std::memcmp(slot_mem.data(), disk.data(), kBlob) == 0);
+    sched.stop();
+    std::printf("ssd_stream_test: preempted prefetch promotion resumes without re-read PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -277,6 +372,8 @@ int main() {
     test_moe_wave_plan_pe128();
     test_copyback_and_idle_preloader();
     test_router_lookahead_v2();
-    std::printf("ssd_stream_test: ALL 6 SUITES PASSED\n");
+    test_inflight_same_slot_promotion_preserves_proj_ready();
+    test_preempted_prefetch_promotion_resumes_without_reread();
+    std::printf("ssd_stream_test: ALL 8 SUITES PASSED\n");
     return 0;
 }
