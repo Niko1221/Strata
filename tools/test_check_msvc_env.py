@@ -44,7 +44,7 @@ class MsvcEnvTests(unittest.TestCase):
             return r"C:\vc\bin\cl.exe" if name == "cl" else None
 
         def fake_exists(p):
-            return p.endswith("vswhere.exe") or p == bat
+            return p.endswith("vswhere.exe") or p.replace("/", "\\") == bat
 
         def fake_run(cmd, **kw):
             if isinstance(cmd, list):

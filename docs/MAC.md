@@ -18,7 +18,10 @@ There are two ways in:
 - **From source: `./setup.sh`.** It sets things up the way `START-HERE.bat` does on Windows and builds the engine on your Mac
   (about 1 to 15 minutes).
 
-Pictures are on by default in the app, the Terminal and the source build ([Limits](#limits-this-version)). The NVIDIA, AMD and
+Pictures are on by default in the app, the Terminal and the source build ([Limits](#limits-this-version)). On Apple Silicon
+in Strata 0.2.48 (`0.1.100`), **Mistral 5 NemoChonk Nano** encodes Pixtral Vision natively on the Metal GPU (`--vision-mode auto|gpu|cpu`,
+`0 MiB` idle memory in on-demand mode) and 24 GB Macs can stream 53 GB 2-part MXFP4 `UD-Q4_K_XL` NemoChonk models cleanly
+with `--kv q8_0` (`-46.9%` KV memory), alongside Metal 3.2 / Metal 4 support for **Qwen4-35B-A3B**. The NVIDIA, AMD and
 Intel engines are unchanged.
 
 **Status:** new. It was measured on three Macs: an M5 Max with 128 GB, where the model stays in memory, and an M4 Mac mini with

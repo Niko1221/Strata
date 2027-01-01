@@ -140,9 +140,21 @@ bool dfly_gate_config_parse(const std::string& spec, DflyGateConfig& c, std::str
 DflyConfidenceGate::DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts* verify_costs)
     : c_(c), costs_(verify_costs) {}
 
+void DflyConfidenceGate::set_sampling_temp(float temp) noexcept {
+    const float clamped = (temp > 0.0f) ? temp : 0.0f;
+    sampling_temp_ = clamped;
+    if (clamped > 0.0f && !sampled_inited_) {
+        // W2-6: Mild T>0 survival prior (0.85*T scaled) so online calibration adapts quickly
+        // without causing premature kv=0 stalls on sampled generation.
+        const double t_eff = std::clamp(0.85 * static_cast<double>(clamped), 0.10, 1.50);
+        bias_sampled_ = -0.12 * t_eff;
+        sampled_inited_ = true;
+    }
+}
+
 double DflyConfidenceGate::p(int slot, float conf) const {
     const double x = std::clamp((double) conf, 1e-6, 1.0 - 1e-6);
-    const double active_bias = in_think_ ? bias_think_ : bias_answer_;
+    const double active_bias = (sampling_temp_ > 0.0f) ? bias_sampled_ : (in_think_ ? bias_think_ : bias_answer_);
     const double z = c_.a[(std::size_t) slot] * std::log(x / (1.0 - x)) + c_.b[(std::size_t) slot] + active_bias;
     return 1.0 / (1.0 + std::exp(-z));
 }
@@ -170,13 +182,16 @@ int DflyConfidenceGate::choose(const float* conf, int k) {
 
 void DflyConfidenceGate::observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms) {
     const int compared = std::min(kv, m);   // slot i was compared iff row i was picked
-    double& active_bias = in_think_ ? bias_think_ : bias_answer_;
+    const bool is_sampled = (sampling_temp_ > 0.0f);
+    double& active_bias = is_sampled ? bias_sampled_ : (in_think_ ? bias_think_ : bias_answer_);
+    const double step_eta = is_sampled ? std::max(c_.eta, 0.12) : c_.eta;
     for (int i = 0; i < compared; ++i) {
         const double y = i < r ? 1.0 : 0.0;
-        active_bias = std::clamp(active_bias + c_.eta * (y - p(i, conf[i])), -c_.bias_limit, c_.bias_limit);
+        active_bias = std::clamp(active_bias + step_eta * (y - p(i, conf[i])), -c_.bias_limit, c_.bias_limit);
     }
     if (compared > 0) {
-        if (in_think_) ++think_updates_;
+        if (is_sampled) ++sampled_updates_;
+        else if (in_think_) ++think_updates_;
         else ++answer_updates_;
     }
     tok_ = c_.rate_decay * tok_ + (double) m;

@@ -341,7 +341,8 @@ __global__ void __launch_bounds__(256) k_hip_gdp_fused(
     const __nv_bfloat16* __restrict__ onw, __nv_bfloat16* __restrict__ out,
     int H, float decay_lower_bound, float eps,
     __nv_bfloat16* __restrict__ q_hist, __nv_bfloat16* __restrict__ k_hist,
-    __nv_bfloat16* __restrict__ v_hist, float* __restrict__ ssm_hist) {
+    __nv_bfloat16* __restrict__ v_hist, float* __restrict__ ssm_hist,
+    int8_t* __restrict__ xq_out, float* __restrict__ xsc_out) {
     constexpr int DV = 64, NHH = 3, NW = 8, RPW = DV / NW;
     constexpr int NQ = 128, NK = NHH * 128, NV = NHH * DV, NCH = NQ + NK + NV;
     __shared__ __align__(16) __nv_bfloat16 s_q[128];
@@ -444,12 +445,12 @@ __global__ void __launch_bounds__(256) k_hip_gdp_fused(
             const uint2 kb = reinterpret_cast<const uint2*>(s_k + hh * 128)[lane];
             const float2 k01 = hip_bf162_f32x2(kb.x);
             const float2 k23 = hip_bf162_f32x2(kb.y);
-            const float ksq = hip_gdp_wsum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y);
+            const float ksq = hip_gdp_wsum(fmaf(k23.y, k23.y, fmaf(k23.x, k23.x, fmaf(k01.y, k01.y, k01.x * k01.x))));
             const float kinv = rsqrtf(ksq + 1e-6f);
             const float kx = k01.x * kinv, ky = k01.y * kinv, kz = k23.x * kinv, kw = k23.y * kinv;
             float kv[RPW];
             #pragma unroll
-            for (int r = 0; r < RPW; ++r) kv[r] = s[r].x * kx + s[r].y * ky + s[r].z * kz + s[r].w * kw;
+            for (int r = 0; r < RPW; ++r) kv[r] = fmaf(s[r].w, kw, fmaf(s[r].z, kz, fmaf(s[r].y, ky, s[r].x * kx)));
             hip_gdp_reduce8(kv);
             const float beta_f = hip_gdp_sigmoid(beta_raw_f[hh]);
             #pragma unroll
@@ -465,12 +466,12 @@ __global__ void __launch_bounds__(256) k_hip_gdp_fused(
         const uint2 qb = reinterpret_cast<const uint2*>(s_q)[lane];
         const float2 q01 = hip_bf162_f32x2(qb.x);
         const float2 q23 = hip_bf162_f32x2(qb.y);
-        const float qsq = hip_gdp_wsum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y);
+        const float qsq = hip_gdp_wsum(fmaf(q23.y, q23.y, fmaf(q23.x, q23.x, fmaf(q01.y, q01.y, q01.x * q01.x))));
         const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
         const float qx = q01.x * qinv, qy = q01.y * qinv, qz = q23.x * qinv, qw = q23.y * qinv;
         float o[RPW];
         #pragma unroll
-        for (int r = 0; r < RPW; ++r) o[r] = s[r].x * qx + s[r].y * qy + s[r].z * qz + s[r].w * qw;
+        for (int r = 0; r < RPW; ++r) o[r] = fmaf(s[r].w, qw, fmaf(s[r].z, qz, fmaf(s[r].y, qy, s[r].x * qx)));
         hip_gdp_reduce8(o);
         if (lane == 0) {
             #pragma unroll
@@ -490,8 +491,20 @@ __global__ void __launch_bounds__(256) k_hip_gdp_fused(
         }
         __syncthreads();
         if (tid < DV) {
-            const float inv_rms = rsqrtf((s_w[0] + s_w[1]) / (float)DV + eps);
-            out[(int64_t)t * dg + (int64_t)h * DV + tid] = __float2bfloat16_rn(g * inv_rms * onw_t);
+            const float inv_rms = rsqrtf(fmaf(s_w[0] + s_w[1], 1.0f / (float)DV, eps));
+            const __nv_bfloat16 bf = __float2bfloat16_rn(g * inv_rms * onw_t);
+            out[(int64_t)t * dg + (int64_t)h * DV + tid] = bf;
+            if (xq_out && xsc_out) {
+                const float fv = __bfloat162float(bf);
+                float m = fabsf(fv);
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+                const float sc = (m > 0.0f) ? (m * (1.0f / 127.0f)) : 0.0f;
+                const float inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
+                const int q = max(-127, min(127, __float2int_rn(fv * inv)));
+                xq_out[(int64_t)t * dg + (int64_t)h * DV + tid] = static_cast<int8_t>(q);
+                if ((tid & 31) == 0) xsc_out[(int64_t)t * (dg >> 5) + (int64_t)h * 2 + (tid >> 5)] = sc;
+            }
         }
         if (t + 1 < T) __syncthreads();
     }
@@ -527,16 +540,18 @@ void launch_gdp_fused(const __nv_bfloat16* fused_in, int T,
                       const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
                       int n_heads, float decay_lower_bound, float eps,
                       __nv_bfloat16* q_hist, __nv_bfloat16* k_hist,
-                      __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st) {
+                      __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st,
+                      int8_t* xq_out, float* xsc_out) {
 #if defined(STRATA_USE_HIP)
     hipq::k_hip_gdp_fused<<<dim3(n_heads), dim3(256), 0, st>>>(
         fused_in, T, q_st, q_w, k_st, k_w, v_st, v_w, A_log, dt_bias,
         ssm_state, o_norm_w, out, n_heads, decay_lower_bound, eps,
-        q_hist, k_hist, v_hist, ssm_hist);
+        q_hist, k_hist, v_hist, ssm_hist, xq_out, xsc_out);
 #else
     (void)fused_in; (void)T; (void)q_st; (void)q_w; (void)k_st; (void)k_w;
     (void)v_st; (void)v_w; (void)A_log; (void)dt_bias; (void)ssm_state;
     (void)o_norm_w; (void)out; (void)n_heads; (void)decay_lower_bound; (void)eps;
     (void)q_hist; (void)k_hist; (void)v_hist; (void)ssm_hist; (void)st;
+    (void)xq_out; (void)xsc_out;
 #endif
 }

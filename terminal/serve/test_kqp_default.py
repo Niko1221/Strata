@@ -75,6 +75,110 @@ class CleanEnv(unittest.TestCase):
         self.addCleanup(patcher.stop)
         for name in sum((list(v) for v in kd.FAMILY_NAMES.values()), []) + ["STRATA_BATCH_MTP", "STRATA_KQP_B70_BURST_ADMIT", "STRATA_LOOKUP_MAX_T"]:
             os.environ.pop(name, None)
+        # the engine installed on this computer must not decide: the tests below describe packages before 0.1.99, which get --lookup-max-t 12 from the Control
+        old = mock.patch.object(kd, "engine_decides_lookup", return_value=False)
+        old.start()
+        self.addCleanup(old.stop)
+        rule = mock.patch.object(kd, "engine_has_spec_rule", return_value=False)          # nor its draft rule
+        rule.start()
+        self.addCleanup(rule.stop)
+
+
+class TestDraftRuleOfTheEngine(unittest.TestCase):
+    """STRATA_SPEC_FIT=6 tells engine 0.1.99 and later that nobody chose the draft threshold or depth of a single GGUF chat on an RTX 50 card.  The command line keeps its 0.5 in every case."""
+
+    RT = "D:/m/mtp-rt"
+    ARGS = ["--native", "m.gguf", "--mtp", RT, "--spec", "4", "--spec-min-p", "0.5"]
+
+    def fit(self, version="0.1.99", *, cards=(RTX5090,), env=None, **kw):
+        """STRATA_SPEC_FIT of the engine's environment (None: not set) for one start."""
+        with tempfile.TemporaryDirectory() as d:
+            build = {"verify_max_t": 128, "kqp_fix": 1, **({} if version is None else {"version": version})}
+            (Path(d) / "BUILD.json").write_text(json.dumps(build), encoding="utf-8")
+            cfg = cfg_cuda(exe=str(Path(d) / "strata"), **kw)
+            return kd.with_spec_fit_env(cfg, list(cfg.get("args") or []), dict(env or {}), cards=list(cards)).get("STRATA_SPEC_FIT")
+
+    def test_nobody_chose_anything(self):
+        for version in ("0.1.99", "0.1.100", "0.2.0"):
+            self.assertEqual(self.fit(version), "6", version)
+        self.assertEqual(self.fit(cards=({"arch": "sm_120", "mib": 12227, "name": "NVIDIA GeForce RTX 5070"},)), "6")   # the engine keeps the threshold there if experts are in RAM
+        self.assertEqual(self.fit(env={"STRATA_SM120_PERF": "1"}), "6")       # the table named and not switched off
+        self.assertEqual(self.fit(qwen4_mtp_spec=4), "6")                     # setup's own depth for this card
+        self.assertEqual(self.fit(env={"STRATA_SPEC_FIT": "0"}), "0")         # a value of the person's wins
+
+    def test_older_or_unnamed_engines(self):
+        for version in ("0.1.98", "0.1.79", None, "", "dev"):
+            self.assertIsNone(self.fit(version), version)
+
+    def test_a_chosen_threshold_or_depth_wins(self):
+        hand = ["--native", "m.gguf", "--spec", "4"]
+        for name, kw in (("threshold in the user args", {"user_args": ["--spec-min-p", "0.5"]}),
+                         ("threshold changed by hand", {"args": hand + ["--spec-min-p", "0.5"], "args_written": hand}),
+                         ("threshold calibrated", {"calibrated": {"settings": {"--spec-min-p": "0.50"}}}),
+                         ("threshold calibrated, a list", {"calibrated": {"settings": ["--spec-min-p", "0.50"]}}),
+                         ("threshold in the config", {"qwen4_mtp_min_p": 0.5}),
+                         ("depth in the user args", {"user_args": ["--spec", "4"]}), ("another depth in the config", {"qwen4_mtp_spec": 3}),
+                         ("depth calibrated", {"calibrated": {"settings": {"--spec": "4"}}})):
+            self.assertIsNone(self.fit(**kw), name)
+
+    def test_other_starts_stay_as_they_are(self):
+        for name, kw in (("several chats", {"parallel": 4}),
+                         ("layer split", {"layer_split": "auto"}), ("two cards named", {"gpu": [0, 1], "cards": (RTX5090, RTX5090)}),
+                         ("two cards, none named", {"cards": (RTX5090, RTX5090)}), ("no card read", {"cards": ()}),
+                         ("dflash2", {"drafting": "dflash2"}), ("a .strata tier", {"model_name": "qwen4-35b-a3b-compact"}),
+                         ("AMD", {"backend": "hip"}), ("Intel", {"backend": "sycl"}), ("Mac", {"backend": "metal"}),
+                         ("RTX 30", {"cards": (RTX3090,)}), ("RTX 40", {"cards": (RTX4090,)}),              # in the engine's table, but not measured with this
+                         ("DGX Spark", {"cards": ({"arch": "sm_121", "mib": 122000, "name": "NVIDIA DGX Spark"},)}),
+                         ("an older card", {"cards": ({"arch": "sm_75", "mib": 24576, "name": "NVIDIA TITAN RTX"},)})):
+            self.assertIsNone(self.fit(**kw), name)
+        self.assertIsNone(self.fit(args=[*self.ARGS, "--batch", "4"]))
+        for env in ({"STRATA_SPEC_COST": "0"}, {"STRATA_SPEC_COST": "1"}, {"STRATA_SM120_PERF": "0"}, {"STRATA_DEFAULTS": "026"}, {"STRATA_DEFAULTS": "v0.2.6"}):
+            self.assertIsNone(self.fit(env=env), env)
+
+    def test_a_whole_start(self):
+        """The way the server builds it: the threshold and --spec 4 are on the command line as before, the environment says that nobody chose them; with four chats it does not."""
+        with tempfile.TemporaryDirectory() as d:
+            rt = Path(d) / "mtp-rt-blk40"
+            rt.mkdir()
+            (Path(d) / "BUILD.json").write_text(json.dumps({"verify_max_t": 128, "kqp_fix": 1, "version": "0.1.99"}), encoding="utf-8")
+            args = ["--pack", d, "--native", "trunk40-GSQ-RCO-Q4_K_S.gguf", "--kv", "int8", "--max-context", "131072", "--spec", "2"]
+            base = cfg_cuda(exe=str(Path(d) / "strata"), args=args, args_written=list(args), drafting="off", qwen4_mtp=str(rt), qwen4_mtp_mode="auto", qwen4_mtp_spec=4)
+            clean = {k: v for k, v in os.environ.items() if not k.startswith("STRATA_")}
+            from strata_control import engine_component as ec
+            with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(ec, "cuda_cards_present", return_value=[RTX5090]), pc([RTX5090]), \
+                    mock.patch("serve.qwen4_kind.probe", return_value=None), mock.patch("strata_control.qwen4_family.mtp_files_missing", return_value=False), \
+                    mock.patch("serve.server.drafting_vram_mib", return_value=32 * 1024), contextlib.redirect_stdout(io.StringIO()):
+                one, one_env = server.engine_args(base, announce=False), server.child_env(base)
+                four_env = server.child_env({**base, "parallel": 4})
+                own, own_env = (f({**base, "user_args": ["--spec-min-p", "0.35"]}) for f in (lambda c: server.engine_args(c, announce=False), server.child_env))
+        self.assertEqual((one[one.index("--spec") + 1], one[one.index("--spec-min-p") + 1]), ("4", "0.5"))
+        self.assertEqual(one_env.get("STRATA_SPEC_FIT"), "6")
+        self.assertNotIn("STRATA_SPEC_FIT", four_env)
+        self.assertEqual(own[own.index("--spec-min-p") + 1], "0.35")
+        self.assertNotIn("STRATA_SPEC_FIT", own_env)
+
+
+class TestLookupChosenByTheEngine(unittest.TestCase):
+    """Engine 0.1.99 and later choose the lookup window themselves (32 tokens, 12 when the experts spill), but only without --lookup-max-t: a K-quant GGUF tier gets no flag there."""
+
+    def look(self, version, model="qwen4-35b-a3b-gsq-rco-q4_k_s"):
+        with tempfile.TemporaryDirectory() as d:
+            build = {"verify_max_t": 128, "kqp_fix": 1, **({} if version is None else {"version": version})}
+            (Path(d) / "BUILD.json").write_text(json.dumps(build), encoding="utf-8")
+            cfg = cfg_cuda(exe=str(Path(d) / "strata"), model_name=model)
+            with pc([RTX5090]), contextlib.redirect_stdout(io.StringIO()):
+                return kd.lookup_args(cfg, ["--kv", "int8", "--spec", "2"], {}, announce=False)
+
+    def test_a_new_engine_gets_no_flag(self):
+        for version in ("0.1.99", "0.1.100", "0.2.0"):
+            self.assertEqual(self.look(version), [], version)
+
+    def test_an_older_or_unnamed_engine_keeps_the_12(self):
+        for version in ("0.1.98", "0.1.79", None, "", "dev"):
+            self.assertEqual(self.look(version), ["--lookup-max-t", "12"], version)
+
+    def test_a_strata_tier_keeps_the_12(self):
+        self.assertEqual(self.look("0.1.99", "qwen4-35b-a3b-compact"), ["--lookup-max-t", "12"])
 
 
 class TestNvidia(CleanEnv):

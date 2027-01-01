@@ -41,6 +41,9 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -155,23 +158,288 @@ inline uint64_t kv_host_pin_ceiling_bytes() {
     return avail;
 }
 
+/// Switch for E12 DSA-indexed cold-KV SSD spill tier (NCX_KV_SSD_SPILL=1|0; default ON).
+inline bool kv_ssd_spill_enabled_env() {
+    const char* v = std::getenv("NCX_KV_SSD_SPILL");
+    if (v != nullptr && v[0] == '0') return false;
+    return true;
+}
+
+/// Optional host-RAM cap override in MiB for deterministic E12 SSD spill testing (NCX_KV_SSD_SPILL_CAP_MIB).
+inline uint64_t kv_ssd_spill_cap_override_bytes() {
+    const char* v = std::getenv("NCX_KV_SSD_SPILL_CAP_MIB");
+    if (!v || !v[0]) return 0;
+    const long long mib = std::atoll(v);
+    return (mib > 0) ? (uint64_t)mib * 1048576ull : 0;
+}
+
+/// Cross-platform auto-cleaned temporary file backing E12 cold KV rows [ram_cells, max_ctx) on SSD.
+/// Layout: cold K rows at [0, cold_cells * kv_rb), cold V rows at [cold_cells * kv_rb, 2 * cold_cells * kv_rb).
+/// Sparse on disk (zero blocks allocated until cold rows are actually written); unlinked/DELETE_ON_CLOSE immediately.
+struct KvSsdSpillFile {
+#if defined(_WIN32)
+    HANDLE fh = INVALID_HANDLE_VALUE;
+#else
+    int fd = -1;
+#endif
+    int cold_cells = 0;
+    size_t kv_rb = 0;
+    uint64_t cold_k_bytes = 0;
+
+    bool is_open() const {
+#if defined(_WIN32)
+        return fh != INVALID_HANDLE_VALUE;
+#else
+        return fd >= 0;
+#endif
+    }
+
+    static std::string resolve_dir() {
+        if (const char* d = std::getenv("STRATA_KV_SPILL_DIR"); d && d[0]) return d;
+#if defined(_WIN32)
+        char buf[MAX_PATH] = {};
+        DWORD n = GetTempPathA(MAX_PATH, buf);
+        if (n > 0 && n < MAX_PATH) return std::string(buf, n);
+        return ".";
+#else
+        if (const char* d = std::getenv("TMPDIR"); d && d[0]) return d;
+        return "/tmp";
+#endif
+    }
+
+    bool open(int n_cold_cells, size_t row_bytes) {
+        close();
+        if (n_cold_cells <= 0 || row_bytes == 0) return false;
+        cold_cells = n_cold_cells;
+        kv_rb = row_bytes;
+        cold_k_bytes = (uint64_t)cold_cells * (uint64_t)kv_rb;
+        const std::string dir = resolve_dir();
+#if defined(_WIN32)
+        char tmp_path[MAX_PATH] = {};
+        if (GetTempFileNameA(dir.c_str(), "nck", 0, tmp_path) == 0) return false;
+        fh = CreateFileA(tmp_path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (fh == INVALID_HANDLE_VALUE) {
+            (void)DeleteFileA(tmp_path);
+            return false;
+        }
+        return true;
+#else
+        std::string tmpl = dir;
+        if (!tmpl.empty() && tmpl.back() != '/') tmpl.push_back('/');
+        tmpl += "strata_ncx_kv_XXXXXX";
+        std::vector<char> path(tmpl.begin(), tmpl.end());
+        path.push_back('\0');
+        fd = ::mkstemp(path.data());
+        if (fd < 0) return false;
+        (void)::unlink(path.data());  // auto-cleaned by kernel even on SIGKILL
+        return true;
+#endif
+    }
+
+    void close() {
+#if defined(_WIN32)
+        if (fh != INVALID_HANDLE_VALUE) {
+            (void)CloseHandle(fh);
+            fh = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd >= 0) {
+            (void)::close(fd);
+            fd = -1;
+        }
+#endif
+        cold_cells = 0;
+        kv_rb = 0;
+        cold_k_bytes = 0;
+    }
+
+    bool pwrite_exact(uint64_t off, const void* src, size_t bytes) const {
+        if (!is_open() || bytes == 0) return is_open();
+        const uint8_t* p = static_cast<const uint8_t*>(src);
+        size_t done = 0;
+        while (done < bytes) {
+            const size_t rem = bytes - done;
+#if defined(_WIN32)
+            OVERLAPPED ov{};
+            const uint64_t cur = off + (uint64_t)done;
+            ov.Offset = (DWORD)(cur & 0xFFFFFFFFull);
+            ov.OffsetHigh = (DWORD)(cur >> 32);
+            const DWORD chunk = (DWORD)std::min<size_t>(rem, 1u << 30);
+            DWORD nw = 0;
+            if (!WriteFile(fh, p + done, chunk, &nw, &ov) || nw == 0) return false;
+            done += (size_t)nw;
+#else
+            const ssize_t nw = ::pwrite(fd, p + done, rem, (off_t)(off + (uint64_t)done));
+            if (nw < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (nw == 0) return false;
+            done += (size_t)nw;
+#endif
+        }
+        return true;
+    }
+
+    bool pread_exact(uint64_t off, void* dst, size_t bytes) const {
+        if (!is_open() || bytes == 0) return is_open();
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < bytes) {
+            const size_t rem = bytes - done;
+#if defined(_WIN32)
+            OVERLAPPED ov{};
+            const uint64_t cur = off + (uint64_t)done;
+            ov.Offset = (DWORD)(cur & 0xFFFFFFFFull);
+            ov.OffsetHigh = (DWORD)(cur >> 32);
+            const DWORD chunk = (DWORD)std::min<size_t>(rem, 1u << 30);
+            DWORD nr = 0;
+            if (!ReadFile(fh, p + done, chunk, &nr, &ov) || nr == 0) return false;
+            done += (size_t)nr;
+#else
+            const ssize_t nr = ::pread(fd, p + done, rem, (off_t)(off + (uint64_t)done));
+            if (nr < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (nr == 0) return false;
+            done += (size_t)nr;
+#endif
+        }
+        return true;
+    }
+
+    bool write_rows(int cold_idx, int count, const void* src_k, const void* src_v) const {
+        if (count <= 0) return true;
+        if (cold_idx < 0 || cold_idx + count > cold_cells) return false;
+        const uint64_t k_off = (uint64_t)cold_idx * (uint64_t)kv_rb;
+        const size_t nb = (size_t)count * kv_rb;
+        if (src_k && !pwrite_exact(k_off, src_k, nb)) return false;
+        if (src_v && !pwrite_exact(cold_k_bytes + k_off, src_v, nb)) return false;
+        return true;
+    }
+
+    bool read_rows(int cold_idx, int count, void* dst_k, void* dst_v) const {
+        if (count <= 0) return true;
+        if (cold_idx < 0 || cold_idx + count > cold_cells) return false;
+        const uint64_t k_off = (uint64_t)cold_idx * (uint64_t)kv_rb;
+        const size_t nb = (size_t)count * kv_rb;
+        if (dst_k && !pread_exact(k_off, dst_k, nb)) return false;
+        if (dst_v && !pread_exact(cold_k_bytes + k_off, dst_v, nb)) return false;
+        return true;
+    }
+};
+
+/// Shared one-layer E12 staging pool (~2 MiB VRAM + ~2 MiB pinned host RAM total across all 8 DSA layers)
+/// for spilling cold KV writes to SSD and coalescing selective DSA top-K SSD miss fetches into VRAM.
+struct KvSsdStage {
+    static constexpr int kMaxMissBatch = 8 * 2048;
+    static constexpr int kRunCapRows = 256;
+    uint8_t* h_k = nullptr;
+    uint8_t* h_v = nullptr;
+    void* d_k = nullptr;
+    void* d_v = nullptr;
+    int32_t* h_miss_tok = nullptr;
+    int32_t* h_n_misses = nullptr;
+    std::vector<uint8_t> run_k;
+    std::vector<uint8_t> run_v;
+    std::vector<std::pair<int32_t, int32_t>> ssd_work;
+    size_t kv_rb = 0;
+    int cap_rows = 0;
+
+    bool init(int rows, size_t row_bytes, size_t* vram_acct, size_t* host_acct) {
+        release();
+        if (rows <= 0 || row_bytes == 0) return false;
+        cap_rows = rows;
+        kv_rb = row_bytes;
+        const size_t buf_b = (size_t)rows * kv_rb;
+        if (cudaHostAlloc(&h_k, buf_b, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_v, buf_b, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_miss_tok, (size_t)kMaxMissBatch * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_n_misses, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc(&d_k, buf_b) != cudaSuccess ||
+            cudaMalloc(&d_v, buf_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            release();
+            return false;
+        }
+        run_k.resize((size_t)kRunCapRows * kv_rb);
+        run_v.resize((size_t)kRunCapRows * kv_rb);
+        ssd_work.reserve((size_t)rows);
+        if (vram_acct) *vram_acct += 2u * buf_b;
+        if (host_acct) *host_acct += 2u * buf_b + (size_t)kMaxMissBatch * sizeof(int32_t) + sizeof(int32_t);
+        return true;
+    }
+
+    bool valid() const { return h_k != nullptr && h_v != nullptr && d_k != nullptr && d_v != nullptr && cap_rows > 0; }
+
+    void release() {
+        if (h_k) { cudaFreeHost(h_k); h_k = nullptr; }
+        if (h_v) { cudaFreeHost(h_v); h_v = nullptr; }
+        if (h_miss_tok) { cudaFreeHost(h_miss_tok); h_miss_tok = nullptr; }
+        if (h_n_misses) { cudaFreeHost(h_n_misses); h_n_misses = nullptr; }
+        if (d_k) { cudaFree(d_k); d_k = nullptr; }
+        if (d_v) { cudaFree(d_v); d_v = nullptr; }
+        run_k.clear();
+        run_v.clear();
+        ssd_work.clear();
+        cap_rows = 0;
+        kv_rb = 0;
+    }
+};
+
 struct KvStreamDecision {
     bool enabled = false;
+    bool ssd_spill = false;       // E12: cold KV rows [ram_cells, max_ctx) spill to SSD; only DSA top-K misses read back
     int resident_cells = 0;
+    int ram_cells = 0;            // K/V cells backed by pinned Host RAM (== max_ctx when !ssd_spill; < max_ctx when ssd_spill)
     uint64_t full_host_bytes = 0;
+    uint64_t ram_host_bytes = 0;
+    uint64_t ssd_max_bytes = 0;
     uint64_t vram_res_bytes = 0;
     const char* reason = "off";
 };
 
-/// Pure planner deciding whether --kv-resident streamed host-pinned DSA KV activates (explicit or OOTB auto).
+/// Pure planner deciding whether --kv-resident streamed host-pinned DSA KV (and E12 cold-KV SSD spill) activates.
 /// cli_kv_resident: -1 = auto, 0 = force off, >0 = requested VRAM resident cells.
 /// cli_kv_grow: -1 = auto, 0 = force off, 1 = force elastic VMM KV (disables auto kv-resident unless explicit).
 inline KvStreamDecision kv_stream_plan(double budget_gib, int max_ctx, size_t kv_row_bytes, int n_dsa_layers,
                                        bool integrated, uint64_t host_pin_cap, int cli_kv_resident, int cli_kv_grow) {
     KvStreamDecision d;
     if (max_ctx <= kKvResidentMinCells || n_dsa_layers <= 0 || kv_row_bytes == 0) return d;
-    const uint64_t row_tot = (uint64_t)kv_row_bytes * 2ull + 256ull;  // K + V + indexer key (128 bf16 = 256 B)
+    const uint64_t kv_pair_b = (uint64_t)kv_row_bytes * 2ull;
+    const uint64_t row_tot = kv_pair_b + 256ull;  // K + V + indexer key (128 bf16 = 256 B)
     d.full_host_bytes = (uint64_t)n_dsa_layers * (uint64_t)max_ctx * row_tot;
+    const uint64_t ikc_tot_bytes = (uint64_t)n_dsa_layers * (uint64_t)max_ctx * 256ull;
+    const uint64_t per_cell_kv_all = (uint64_t)n_dsa_layers * kv_pair_b;
+
+    auto plan_ssd_spill = [&](int cells, const char* why) -> KvStreamDecision {
+        KvStreamDecision s;
+        if (!kv_ssd_spill_enabled_env() || host_pin_cap == 0 || per_cell_kv_all == 0) {
+            s.full_host_bytes = d.full_host_bytes;
+            s.reason = why;
+            return s;
+        }
+        // Keep 70% of available host pin ceiling for K/V rows (reserve 30% + indexer keys for OS/staging).
+        const uint64_t kv_budget = (host_pin_cap > ikc_tot_bytes)
+            ? (uint64_t)((double)(host_pin_cap - ikc_tot_bytes) * 0.70)
+            : 0ull;
+        int fit_ram = (int)(kv_budget / per_cell_kv_all);
+        fit_ram = (fit_ram / 256) * 256;
+        if (fit_ram >= max_ctx) fit_ram = std::max(0, max_ctx - 256);
+        if (fit_ram < 0) fit_ram = 0;
+        s.enabled = true;
+        s.ssd_spill = true;
+        s.resident_cells = cells;
+        s.ram_cells = fit_ram;
+        s.full_host_bytes = d.full_host_bytes;
+        s.ram_host_bytes = (uint64_t)fit_ram * per_cell_kv_all + ikc_tot_bytes;
+        s.ssd_max_bytes = (uint64_t)(max_ctx - fit_ram) * per_cell_kv_all;
+        s.vram_res_bytes = (uint64_t)n_dsa_layers * (uint64_t)cells * row_tot;
+        s.reason = why;
+        return s;
+    };
 
     if (cli_kv_resident == 0) {
         d.reason = "disabled (--kv-resident 0)";
@@ -184,11 +452,16 @@ inline KvStreamDecision kv_stream_plan(double budget_gib, int max_ctx, size_t kv
             return d;
         }
         if (host_pin_cap > 0 && d.full_host_bytes > host_pin_cap) {
+            if (kv_ssd_spill_enabled_env()) {
+                return plan_ssd_spill(cells, "explicit + E12 cold-KV SSD spill");
+            }
             d.reason = "host pin ceiling too tight";
             return d;
         }
         d.enabled = true;
         d.resident_cells = cells;
+        d.ram_cells = max_ctx;
+        d.ram_host_bytes = d.full_host_bytes;
         d.vram_res_bytes = (uint64_t)n_dsa_layers * (uint64_t)cells * row_tot;
         d.reason = "explicit (--kv-resident)";
         return d;
@@ -205,15 +478,20 @@ inline KvStreamDecision kv_stream_plan(double budget_gib, int max_ctx, size_t kv
     // speed via --kv-grow elastic VMM; 512K-1M on 24 GB (21-42%) and 256K-1M on 12 GB (21-85%) still auto-engage.
     const bool vram_tight = (full_kv_gib >= 0.18 * budget_gib) || (budget_gib <= 8.5 && full_kv_gib >= 1.25);
     if (!vram_tight) return d;
-    // Require comfortable host pinned headroom (full KV + 2 GiB safety margin)
+    const int cells = (budget_gib <= 12.5) ? 8192 : 16384;
+    if (cells >= max_ctx) return d;
+    // Require comfortable host pinned headroom (full KV + 2 GiB safety margin); otherwise engage E12 cold-KV SSD spill!
     if (host_pin_cap < d.full_host_bytes + (2ull << 30)) {
+        if (kv_ssd_spill_enabled_env() && host_pin_cap > 0) {
+            return plan_ssd_spill(cells, "auto (tight VRAM+RAM -> E12 cold-KV SSD spill)");
+        }
         d.reason = "auto skipped (host pin ceiling)";
         return d;
     }
-    const int cells = (budget_gib <= 12.5) ? 8192 : 16384;
-    if (cells >= max_ctx) return d;
     d.enabled = true;
     d.resident_cells = cells;
+    d.ram_cells = max_ctx;
+    d.ram_host_bytes = d.full_host_bytes;
     d.vram_res_bytes = (uint64_t)n_dsa_layers * (uint64_t)cells * row_tot;
     d.reason = "auto (tight VRAM long-ctx)";
     return d;
@@ -256,10 +534,18 @@ struct KvStreamLayer {
     size_t va_ikc_bytes = 0;
     int max_ctx = 0;
     int res_cells = 0;
+    int idx_cells = 0;  // rows of d_res_ikc: res_cells, or the whole context when idx_vram_on()
+    int ram_cells = 0;  // E12: K/V cells in pinned Host RAM (== max_ctx when !ssd_spill; < max_ctx when ssd_spill)
     int pinned_cells = 0;
     int base_pinned_cells = 0;
     int prefix_written = 0;
     bool lazy_host = false;
+    bool ssd_spill = false;
+    KvSsdSpillFile ssd_file;
+    mutable uint64_t ssd_write_rows_cnt = 0;
+    mutable uint64_t ssd_read_rows_cnt = 0;
+    mutable uint64_t ssd_read_calls_cnt = 0;
+    mutable uint64_t ssd_full_scan_rows_equiv = 0;
     bool hot_cache_ready = false;
     bool hot_cache_engaged = false;
     size_t unreg_hi_chunks_ = 0;
@@ -276,6 +562,19 @@ struct KvStreamLayer {
         int cells_end;
     };
     std::vector<LazyChunk> lazy_chunks;
+
+    /// The DSA indexer reads every index row at each step, so past res_cells a host index is read whole over PCIe.
+    /// Keeping all indexer keys (256 B/cell/layer) in VRAM eliminates host PCIe indexer scans while K/V rows stay streamed.
+    /// Default ON unless NCX_KV_IDX_VRAM=0 (zero-env promotion of #12312).
+    static bool idx_vram_on() {
+        static const bool on = !std::getenv("NCX_KV_IDX_VRAM") || std::atoi(std::getenv("NCX_KV_IDX_VRAM")) != 0;
+        return on;
+    }
+    /// How many of the index rows [p0, p0 + T) also go to d_res_ikc.
+    int idx_rows_to_vram(int p0, int T) const {
+        if (idx_cells <= res_cells && hot_cache_engaged) return 0;
+        return std::max(0, std::min(T, idx_cells - p0));
+    }
 
     static size_t page_align(size_t n) {
         const size_t pg = 4096u;
@@ -303,6 +602,10 @@ struct KvStreamLayer {
         return VirtualAlloc(p, len, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 #else
         if (mprotect(p, len, PROT_READ | PROT_WRITE) != 0) return false;
+#if defined(MADV_NOHUGEPAGE)
+        // Re-assert MADV_NOHUGEPAGE on every newly committed slice so THP=always never promotes split VMAs (#12387).
+        (void)madvise(p, len, MADV_NOHUGEPAGE);
+#endif
         // Fault every 4 KiB page into CPU page tables before cudaHostRegister/hipHostRegister so AMDKFD userptr /
         // hmm_range_fault never binds unfaulted pte_none / zero-page entries after mprotect(RW) or MADV_DONTNEED (#12264).
         volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
@@ -460,8 +763,59 @@ struct KvStreamLayer {
         return true;
     }
 
-    size_t reset_host_tail() {
+    size_t reset_host_tail(bool* rotated_out = nullptr) {
+        if (rotated_out) *rotated_out = false;
         if (!lazy_host) return 0;
+        if (lazy_chunks.size() <= 1) {
+            flush_pending_ = false;
+            return 0;
+        }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        // Issue #12387: on Linux AMDKFD (especially THP=always / kernel 7.x), unregistering + MADV_DONTNEED +
+        // mprotect(PROT_NONE) on chunks 1..N and later re-registering the exact same VA inside the same mmap VMA
+        // triggers deterministic SDMA1 RW page faults (Page not present) on the first long prompt after reset().
+        // Mirror kv_arena.rotate_vas(): reserve brand-new non-overlapping host VAs BEFORE munmap()ing the old VAs
+        // (full VMA teardown via kernel mmu_notifier, zero in-place VMA reuse), then re-pin only chunk 0.
+        size_t freed_rot = 0;
+        for (size_t i = 1; i < lazy_chunks.size(); ++i) {
+            freed_rot += 2 * lazy_chunks[i].kc_len + lazy_chunks[i].ikc_len;
+        }
+        void* new_kc = va_reserve(va_kc_bytes);
+        void* new_vc = new_kc ? va_reserve(va_kc_bytes) : nullptr;
+        void* new_ikc = new_vc ? va_reserve(va_ikc_bytes) : nullptr;
+        if (new_kc && new_vc && new_ikc) {
+            for (const auto& c : lazy_chunks) {
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_kc) + c.kc_off);
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_vc) + c.kc_off);
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_ikc) + c.ikc_off);
+            }
+            lazy_chunks.clear();
+            va_free(h_kc, va_kc_bytes);
+            va_free(h_vc, va_kc_bytes);
+            va_free(h_ikc, va_ikc_bytes);
+            h_kc = new_kc;
+            h_vc = new_vc;
+            h_ikc = new_ikc;
+            d_kc_host = h_kc;
+            d_vc_host = h_vc;
+            d_ikc_host = h_ikc;
+            pinned_cells = 0;
+            unreg_hi_chunks_ = 0;
+            flush_pending_ = false;
+            const int init_cells = std::min(max_ctx, kKvLazyChunkCells);
+            bool defer_flush = false;
+            if (!ensure_host_pinned(init_cells, /*verify_uva=*/true, &defer_flush)) {
+                std::fprintf(stderr, "[kv] FATAL: failed to re-pin rotated lazy host KV chunk 0 after reset()\n");
+                std::exit(5);
+            }
+            base_pinned_cells = pinned_cells;
+            if (rotated_out) *rotated_out = true;
+            return freed_rot;
+        }
+        if (new_kc) va_free(new_kc, va_kc_bytes);
+        if (new_vc) va_free(new_vc, va_kc_bytes);
+        if (new_ikc) va_free(new_ikc, va_ikc_bytes);
+#endif
         if (lazy_chunks.size() > 1 && lazy_chunks.size() > unreg_hi_chunks_) {
             unreg_hi_chunks_ = lazy_chunks.size();
         }
@@ -483,22 +837,34 @@ struct KvStreamLayer {
     }
 
     size_t pinned_host_bytes() const {
-        return (size_t)pinned_cells * (2u * kv_rb + 256u);
+        return (size_t)(ssd_spill ? ram_cells : pinned_cells) * (2u * kv_rb) + (size_t)pinned_cells * 256u;
     }
 
-    /// Chunk-boundary-safe async H2D copy from authoritative pinned host [cell0, cell0 + count) to contiguous device buffers.
-    /// Splits at kKvLazyChunkCells boundaries when lazy_host is active so every DMA stays within one registered region.
-    void copy_host_to_dev(int cell0, int count, void* d_k, void* d_v, void* d_ik, cudaStream_t st) const {
+    /// Chunk-boundary-safe async H2D copy from authoritative pinned host + E12 SSD cold tier [cell0, cell0 + count)
+    /// to contiguous device buffers.
+    void copy_host_to_dev(int cell0, int count, void* d_k, void* d_v, void* d_ik, cudaStream_t st,
+                          KvSsdStage* ssd_stg = nullptr) const {
         if (count <= 0 || cell0 < 0 || cell0 >= max_ctx) return;
         const int end = std::min(max_ctx, cell0 + count);
+        if (d_ik) {
+            int cur = cell0;
+            while (cur < end) {
+                const int chunk_end = lazy_host ? (((cur / kKvLazyChunkCells) + 1) * kKvLazyChunkCells) : end;
+                const int n = std::min(end, chunk_end) - cur;
+                cudaMemcpyAsync(static_cast<uint8_t*>(d_ik) + (size_t)(cur - cell0) * 256u,
+                                static_cast<const uint8_t*>(h_ikc) + (size_t)cur * 256u,
+                                (size_t)n * 256u, cudaMemcpyHostToDevice, st);
+                cur += n;
+            }
+        }
+        if (!d_k && !d_v) return;
+        const int ram_end = std::min(end, ssd_spill ? ram_cells : max_ctx);
         int cur = cell0;
-        while (cur < end) {
-            const int chunk_end = lazy_host ? (((cur / kKvLazyChunkCells) + 1) * kKvLazyChunkCells) : end;
-            const int n = std::min(end, chunk_end) - cur;
+        while (cur < ram_end) {
+            const int chunk_end = lazy_host ? (((cur / kKvLazyChunkCells) + 1) * kKvLazyChunkCells) : ram_end;
+            const int n = std::min(ram_end, chunk_end) - cur;
             const size_t h_koff = (size_t)cur * kv_rb;
-            const size_t h_ikoff = (size_t)cur * 256u;
             const size_t d_koff = (size_t)(cur - cell0) * kv_rb;
-            const size_t d_ikoff = (size_t)(cur - cell0) * 256u;
             if (d_k) {
                 cudaMemcpyAsync(static_cast<uint8_t*>(d_k) + d_koff,
                                 static_cast<const uint8_t*>(h_kc) + h_koff,
@@ -509,27 +875,50 @@ struct KvStreamLayer {
                                 static_cast<const uint8_t*>(h_vc) + h_koff,
                                 (size_t)n * kv_rb, cudaMemcpyHostToDevice, st);
             }
-            if (d_ik) {
-                cudaMemcpyAsync(static_cast<uint8_t*>(d_ik) + d_ikoff,
-                                static_cast<const uint8_t*>(h_ikc) + h_ikoff,
-                                (size_t)n * 256u, cudaMemcpyHostToDevice, st);
-            }
             cur += n;
+        }
+        if (ssd_spill && cur < end && ssd_stg && ssd_stg->valid()) {
+            while (cur < end) {
+                const int n = std::min(ssd_stg->cap_rows, end - cur);
+                if (!ssd_file.read_rows(cur - ram_cells, n, d_k ? ssd_stg->h_k : nullptr, d_v ? ssd_stg->h_v : nullptr)) {
+                    std::fprintf(stderr, "[kv] FATAL: E12 SSD read failed at cell=%d count=%d\n", cur, n);
+                    std::exit(5);
+                }
+                const size_t d_koff = (size_t)(cur - cell0) * kv_rb;
+                if (d_k) cudaMemcpyAsync(static_cast<uint8_t*>(d_k) + d_koff, ssd_stg->h_k, (size_t)n * kv_rb, cudaMemcpyHostToDevice, st);
+                if (d_v) cudaMemcpyAsync(static_cast<uint8_t*>(d_v) + d_koff, ssd_stg->h_v, (size_t)n * kv_rb, cudaMemcpyHostToDevice, st);
+                (void)cudaStreamSynchronize(st);
+                ssd_read_rows_cnt += (uint64_t)n;
+                ssd_read_calls_cnt += (uint64_t)((d_k ? 1 : 0) + (d_v ? 1 : 0));
+                cur += n;
+            }
         }
     }
 
-    /// Chunk-boundary-safe async D2H copy from contiguous device buffers to authoritative pinned host [cell0, cell0 + count).
-    void copy_dev_to_host(int cell0, int count, const void* d_k, const void* d_v, const void* d_ik, cudaStream_t st) const {
+    /// Chunk-boundary-safe async D2H copy from contiguous device buffers to authoritative pinned host + E12 SSD cold tier.
+    void copy_dev_to_host(int cell0, int count, const void* d_k, const void* d_v, const void* d_ik, cudaStream_t st,
+                          KvSsdStage* ssd_stg = nullptr) const {
         if (count <= 0 || cell0 < 0 || cell0 >= max_ctx) return;
         const int end = std::min(max_ctx, cell0 + count);
+        if (d_ik) {
+            int cur = cell0;
+            while (cur < end) {
+                const int chunk_end = lazy_host ? (((cur / kKvLazyChunkCells) + 1) * kKvLazyChunkCells) : end;
+                const int n = std::min(end, chunk_end) - cur;
+                cudaMemcpyAsync(static_cast<uint8_t*>(h_ikc) + (size_t)cur * 256u,
+                                static_cast<const uint8_t*>(d_ik) + (size_t)(cur - cell0) * 256u,
+                                (size_t)n * 256u, cudaMemcpyDeviceToHost, st);
+                cur += n;
+            }
+        }
+        if (!d_k && !d_v) return;
+        const int ram_end = std::min(end, ssd_spill ? ram_cells : max_ctx);
         int cur = cell0;
-        while (cur < end) {
-            const int chunk_end = lazy_host ? (((cur / kKvLazyChunkCells) + 1) * kKvLazyChunkCells) : end;
-            const int n = std::min(end, chunk_end) - cur;
+        while (cur < ram_end) {
+            const int chunk_end = lazy_host ? (((cur / kKvLazyChunkCells) + 1) * kKvLazyChunkCells) : ram_end;
+            const int n = std::min(ram_end, chunk_end) - cur;
             const size_t h_koff = (size_t)cur * kv_rb;
-            const size_t h_ikoff = (size_t)cur * 256u;
             const size_t d_koff = (size_t)(cur - cell0) * kv_rb;
-            const size_t d_ikoff = (size_t)(cur - cell0) * 256u;
             if (d_k) {
                 cudaMemcpyAsync(static_cast<uint8_t*>(h_kc) + h_koff,
                                 static_cast<const uint8_t*>(d_k) + d_koff,
@@ -540,25 +929,98 @@ struct KvStreamLayer {
                                 static_cast<const uint8_t*>(d_v) + d_koff,
                                 (size_t)n * kv_rb, cudaMemcpyDeviceToHost, st);
             }
-            if (d_ik) {
-                cudaMemcpyAsync(static_cast<uint8_t*>(h_ikc) + h_ikoff,
-                                static_cast<const uint8_t*>(d_ik) + d_ikoff,
-                                (size_t)n * 256u, cudaMemcpyDeviceToHost, st);
-            }
             cur += n;
+        }
+        if (ssd_spill && cur < end && ssd_stg && ssd_stg->valid()) {
+            while (cur < end) {
+                const int n = std::min(ssd_stg->cap_rows, end - cur);
+                const size_t d_koff = (size_t)(cur - cell0) * kv_rb;
+                if (d_k) cudaMemcpyAsync(ssd_stg->h_k, static_cast<const uint8_t*>(d_k) + d_koff, (size_t)n * kv_rb, cudaMemcpyDeviceToHost, st);
+                if (d_v) cudaMemcpyAsync(ssd_stg->h_v, static_cast<const uint8_t*>(d_v) + d_koff, (size_t)n * kv_rb, cudaMemcpyDeviceToHost, st);
+                (void)cudaStreamSynchronize(st);
+                if (!ssd_file.write_rows(cur - ram_cells, n, d_k ? ssd_stg->h_k : nullptr, d_v ? ssd_stg->h_v : nullptr)) {
+                    std::fprintf(stderr, "[kv] FATAL: E12 SSD write failed at cell=%d count=%d\n", cur, n);
+                    std::exit(5);
+                }
+                ssd_write_rows_cnt += (uint64_t)n;
+                cur += n;
+            }
         }
     }
 
-    bool init(int ctx, int resident_cells, size_t kv_row_bytes, size_t* vram_acct, size_t* host_acct) {
+    /// E12 selective top-K miss gather: fills stg.h_k[0..n) and stg.h_v[0..n) for the missed token IDs `miss_toks[0..n)`,
+    /// serving [0, ram_cells) directly from Host RAM and coalescing contiguous cold runs [ram_cells, max_ctx) from SSD!
+    bool gather_misses_into_stage(const int32_t* miss_toks, int n, KvSsdStage& stg) const {
+        if (n <= 0) return true;
+        if (n > stg.cap_rows || !stg.valid()) return false;
+        stg.ssd_work.clear();
+        const uint8_t* rk = static_cast<const uint8_t*>(h_kc);
+        const uint8_t* rv = static_cast<const uint8_t*>(h_vc);
+        for (int i = 0; i < n; ++i) {
+            const int32_t tok = miss_toks[i];
+            if (tok < 0 || tok >= max_ctx) return false;
+            if (!ssd_spill || tok < ram_cells) {
+                std::memcpy(stg.h_k + (size_t)i * kv_rb, rk + (size_t)tok * kv_rb, kv_rb);
+                std::memcpy(stg.h_v + (size_t)i * kv_rb, rv + (size_t)tok * kv_rb, kv_rb);
+            } else {
+                stg.ssd_work.emplace_back(tok, i);
+            }
+        }
+        if (stg.ssd_work.empty()) return true;
+        std::sort(stg.ssd_work.begin(), stg.ssd_work.end(),
+                  [](const std::pair<int32_t, int32_t>& a, const std::pair<int32_t, int32_t>& b) {
+                      return a.first < b.first;
+                  });
+        const size_t nw = stg.ssd_work.size();
+        size_t p = 0;
+        while (p < nw) {
+            const int32_t tok0 = stg.ssd_work[p].first;
+            size_t q = p + 1;
+            while (q < nw) {
+                const int32_t tok_q = stg.ssd_work[q].first;
+                const int32_t prev_tok = stg.ssd_work[q - 1].first;
+                if (tok_q > prev_tok + 1) break;  // only coalesce contiguous (or duplicate) tokens
+                if ((tok_q - tok0) + 1 > KvSsdStage::kRunCapRows) break;
+                ++q;
+            }
+            const int run_len = (stg.ssd_work[q - 1].first - tok0) + 1;
+            if (!ssd_file.read_rows(tok0 - ram_cells, run_len, stg.run_k.data(), stg.run_v.data())) {
+                return false;
+            }
+            ssd_read_calls_cnt += 2ull;
+            for (size_t j = p; j < q; ++j) {
+                const int off_in_run = stg.ssd_work[j].first - tok0;
+                const int dst_slot = stg.ssd_work[j].second;
+                std::memcpy(stg.h_k + (size_t)dst_slot * kv_rb, stg.run_k.data() + (size_t)off_in_run * kv_rb, kv_rb);
+                std::memcpy(stg.h_v + (size_t)dst_slot * kv_rb, stg.run_v.data() + (size_t)off_in_run * kv_rb, kv_rb);
+            }
+            ssd_read_rows_cnt += (uint64_t)(q - p);
+            p = q;
+        }
+        return true;
+    }
+
+    bool init(int ctx, int resident_cells, size_t kv_row_bytes, size_t* vram_acct, size_t* host_acct,
+              int host_ram_cells = -1) {
         release();
         max_ctx = ctx;
         res_cells = resident_cells;
+        idx_cells = idx_vram_on() ? ctx : resident_cells;
         kv_rb = kv_row_bytes;
-        const size_t kc_b = (size_t)ctx * kv_rb;
+        const bool want_ssd = (host_ram_cells >= 0 && host_ram_cells < ctx);
+        ram_cells = want_ssd ? host_ram_cells : ctx;
+        ssd_spill = want_ssd;
+        if (ssd_spill) {
+            if (!ssd_file.open(ctx - ram_cells, kv_rb)) {
+                release();
+                return false;
+            }
+        }
+        const size_t kc_b = (size_t)std::max(1, ram_cells) * kv_rb;
         const size_t ikc_b = (size_t)ctx * 256u;
 
         bool host_ok = false;
-        if (kv_host_lazy_on() && ctx > kKvLazyChunkCells) {
+        if (!ssd_spill && kv_host_lazy_on() && ctx > kKvLazyChunkCells) {
             host_ok = init_lazy_host(ctx, kv_row_bytes);
         }
         if (!host_ok) {
@@ -579,13 +1041,27 @@ struct KvStreamLayer {
         }
 
         const size_t r_kc_b = (size_t)res_cells * kv_rb;
-        const size_t r_ikc_b = (size_t)res_cells * 256u;
+        size_t r_ikc_b = (size_t)idx_cells * 256u;
         if (cudaMalloc(&d_res_kc, r_kc_b) != cudaSuccess ||
-            cudaMalloc(&d_res_vc, r_kc_b) != cudaSuccess ||
-            cudaMalloc(&d_res_ikc, r_ikc_b) != cudaSuccess) {
+            cudaMalloc(&d_res_vc, r_kc_b) != cudaSuccess) {
             (void)cudaGetLastError();
             release();
             return false;
+        }
+        if (cudaMalloc(&d_res_ikc, r_ikc_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (idx_cells > res_cells) {
+                idx_cells = res_cells;
+                r_ikc_b = (size_t)idx_cells * 256u;
+                if (cudaMalloc(&d_res_ikc, r_ikc_b) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    release();
+                    return false;
+                }
+            } else {
+                release();
+                return false;
+            }
         }
         size_t hot_meta_bytes = 0;
         const size_t tts_b = (size_t)ctx * sizeof(int32_t);
@@ -680,8 +1156,11 @@ struct KvStreamLayer {
         if (d_res_kc) { cudaFree(d_res_kc); d_res_kc = nullptr; }
         if (d_res_vc) { cudaFree(d_res_vc); d_res_vc = nullptr; }
         if (d_res_ikc) { cudaFree(d_res_ikc); d_res_ikc = nullptr; }
+        ssd_file.close();
+        ssd_spill = false;
+        ram_cells = 0;
         release_host_only();
-        max_ctx = res_cells = prefix_written = 0;
+        max_ctx = res_cells = idx_cells = prefix_written = 0;
         kv_rb = 0;
     }
 };
@@ -721,13 +1200,12 @@ struct KvStreamStage {
         if (!dst.hot_cache_engaged && p0 < dst.res_cells) {
             const int rT = std::min(T, dst.res_cells - p0);
             const size_t off_k = (size_t)p0 * kv_rb;
-            const size_t off_ik = (size_t)p0 * 256u;
             const size_t rkb = (size_t)rT * kv_rb;
-            const size_t rikb = (size_t)rT * 256u;
             cudaMemcpyAsync(static_cast<uint8_t*>(dst.d_res_kc) + off_k, d_kc, rkb, cudaMemcpyDeviceToDevice, st);
             cudaMemcpyAsync(static_cast<uint8_t*>(dst.d_res_vc) + off_k, d_vc, rkb, cudaMemcpyDeviceToDevice, st);
-            cudaMemcpyAsync(static_cast<uint8_t*>(dst.d_res_ikc) + off_ik, d_ikc, rikb, cudaMemcpyDeviceToDevice, st);
         }
+        if (const int iT = dst.idx_rows_to_vram(p0, T); iT > 0)
+            cudaMemcpyAsync(static_cast<uint8_t*>(dst.d_res_ikc) + (size_t)p0 * 256u, d_ikc, (size_t)iT * 256u, cudaMemcpyDeviceToDevice, st);
     }
 
     void release() {

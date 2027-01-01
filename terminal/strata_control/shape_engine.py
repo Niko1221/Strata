@@ -180,11 +180,10 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
 
 
 #: Programs a shape's component holds besides its own `exe_name` (the manifest's exe): q4_lite carries `strata` (the qwen4exp engine at the q4_lite geometry: the Unsloth GGUF builds) and
-#: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata run config that names it is refused
-#: with missing_program_words (the newest packages no longer ship it).
-EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
+#: `strata-q4-lite` (the standalone host of the owner's .strata builds); hy4 carries `strata-hy4` (legacy SQ `.strata` packs) and `strata-hy4-gguf` (Hy4.1-Flash GGUF-native engine, #12158).
+EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",), HY4_SHAPE: ("strata-hy4-gguf",)}
 #: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs; NemoChonk has its own name here too, so no list or line shows the geometry key).
-PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B", DSV41_SHAPE: "DeepSeek-V4.1-Flash-1214"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
+PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", HY4_SHAPE: "Tencent Hy4.1-Flash", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B", DSV41_SHAPE: "DeepSeek-V4.1-Flash-1214"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
 NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
                "the Strata engine and your other models are not changed.")
 
@@ -238,12 +237,18 @@ def installed_shapes(components: Path | None = None) -> list[str]:
 
 
 def newest_version(shape: str, components: Path | None = None, *, backend: str | None = None, variant: str | None = None) -> str | None:
+    """The highest installed version, optionally only for one backend (and variant).
+
+    A shape can have packages for several graphics cards.  Update decisions must compare the offered package with the same backend, not with a newer
+    package installed for another card.
+    """
     found = installed(shape, components)
-    if backend is not None:
-        found = [item for item in found if item.backend == backend]
+    if backend:
+        family, _variant = ec.split_backend(backend)
+        found = [item for item in found if item.backend == family]
     if variant is not None:
         found = [item for item in found if item.variant == variant]
-    return found[-1].version if found else None
+    return max((item.version for item in found), key=ec._version_key, default=None)
 
 
 def _version_for_package(shape: str, components: Path, package) -> str | None:
@@ -640,11 +645,12 @@ def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
 def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
     """What an update would do for the engine of `shape`, from the feed alone (nothing is downloaded): ``status`` available, current or none-for-this-pc, with the
     installed and the offered version, the title a person reads and the download size. The same choice ``update_one`` makes."""
-    from strata_control import feed as feedmod
     name = shown(shape, title or title_from_feed(feed, shape))
-    have = newest_version(shape, ctx.components, backend=ctx.hardware.get("backend") or "cpu")
-    row = {"shape": shape, "component": component_id(shape), "title": name, "installed": have, "offered": None, "status": "none-for-this-pc", "download_bytes": 0}
     pkg, reasons = choose(feed, shape, ctx.hardware, title=name if name != shape else None)
+    backend = pkg.backend if pkg is not None else (ctx.hardware or {}).get("backend")
+    have = newest_version(shape, ctx.components, backend=backend)
+    row = {"shape": shape, "component": component_id(shape), "title": name, "installed": have, "backend": backend,
+           "offered": None, "status": "none-for-this-pc", "download_bytes": 0}
     if pkg is None:
         row.update(note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return row
@@ -655,7 +661,7 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
     if not newer_or_other_build(shape, ctx.components, pkg, have):
         row["status"] = "current"
         return row
-    row.update(status="available", download_bytes=pkg.size)
+    row.update(status="available", download_bytes=pkg.size, identity=getattr(pkg, "manifest_sha256", ""))
     return row
 
 
@@ -736,7 +742,7 @@ def same_build_installed(shape: str, components: Path | None, pkg, *, check_file
     want = feedmod.version_key(pkg.version)
     for item in installed(shape, components):
         if (feedmod.version_key(item.version) == want and item.backend == pkg.backend and (item.variant or "") == (pkg.variant or "")
-                and set(item.archs) == set(pkg.archs)):
+                and getattr(item, "platform", pkg.platform) == pkg.platform and set(item.archs) == set(pkg.archs)):
             if check_files:
                 try:
                     ec.verify(item, full=True)        # the check a start makes: every file's size and hash
@@ -747,10 +753,16 @@ def same_build_installed(shape: str, components: Path | None, pkg, *, check_file
 
 
 def newer_or_other_build(shape: str, components: Path | None, pkg, have: str | None, *, check_files: bool = True) -> bool:
-    """The feed's package is to be installed when nothing is installed, when it is newer, or when it is the same version but another build (card family) than any installed one."""
+    """Whether the feed's package is to be installed.  Compare it with the newest package of the SAME backend and platform: ``have`` may be the newest
+    version across all backends, and a newer HIP package must not make an older CUDA package look current."""
     from strata_control import feed as feedmod
     if not have:
         return True
+    mine = [item for item in installed(shape, components)
+            if item.backend == pkg.backend and getattr(item, "platform", pkg.platform) == pkg.platform]
+    if not mine:
+        return True
+    have = max((item.version for item in mine), key=feedmod.version_key)
     if feedmod.version_key(pkg.version) > feedmod.version_key(have):
         return True
     if feedmod.version_key(pkg.version) < feedmod.version_key(have):
@@ -773,9 +785,9 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     from strata_control import feed as feedmod, longpath, updater
     comp = component_id(shape)
     name = shown(shape, title or title_from_feed(feed, shape))                   # what a person reads; `shape` and `comp` stay the keys
-    have = newest_version(shape, ctx.components, backend=ctx.hardware.get("backend") or "cpu")
-    result = {"component": comp, "shape": shape, "title": name, "status": "current" if have else "none-installed", "changed": False, "installed_before": have}
-    if not have and not install_missing:
+    any_installed = newest_version(shape, ctx.components)
+    result = {"component": comp, "shape": shape, "title": name, "status": "current" if any_installed else "none-installed", "changed": False, "installed_before": any_installed}
+    if not any_installed and not install_missing:
         return result
     pkg, reasons = choose(feed, shape, ctx.hardware, title=name if name != shape else None)
     if pkg is None:
@@ -789,7 +801,7 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
         result["note"] = f"Engine for {name} {pkg.version} previously failed unproven startup and was rolled back; waiting for a newer version."
         return result
     # a launch (automatic) does not check the files: seconds of hashing at every start, and a download each time when a virus scanner keeps taking the same file
-    if not newer_or_other_build(shape, ctx.components, pkg, have, check_files=not ctx.automatic):
+    if not newer_or_other_build(shape, ctx.components, pkg, have, check_files=not getattr(ctx, "automatic", False)):
         result["note"] = WORDS["current"].format(model=name)
         return result
     place = root(shape, ctx.components)
@@ -911,7 +923,8 @@ def refresh(shape: str, source: str, *, components: Path | None = None, hardware
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
     hw = hardware or updater.detect_hardware()
-    have = newest_version(shape, components)
+    backend = hw.get("backend")
+    have = newest_version(shape, components, backend=backend)
     name = shown(shape, title)
 
     def on_event(event: dict) -> None:
@@ -935,7 +948,7 @@ def refresh(shape: str, source: str, *, components: Path | None = None, hardware
         return {"ok": False, "changed": False, "status": "failed", "version": have, "note": WORDS["newer_failed"].format(model=name, why=why, have=have) if have else WORDS["fetch_failed"].format(model=name, why=why)}
     status = result.get("status")
     ok = status in ("installed", "updated", "current") or (status == "none-for-this-pc" and bool(have))
-    return {"ok": ok, "changed": bool(result.get("changed")), "status": status, "version": newest_version(shape, components), "note": result.get("note") or ""}
+    return {"ok": ok, "changed": bool(result.get("changed")), "status": status, "version": newest_version(shape, components, backend=backend), "note": result.get("note") or ""}
 
 
 def ensure(shape: str, source: str, *, components: Path | None = None, hardware: dict | None = None, emit: Callable[[str], None] = print, cancel=None,
@@ -948,7 +961,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
     hw = hardware or updater.detect_hardware()
-    backend = hw.get("backend") or "cpu"
+    backend = hw.get("backend")
     have = newest_version(shape, components, backend=backend)
     name = shown(shape, title)
     no_auto_raw = os.environ.get("STRATA_NO_AUTO_UPDATE")
