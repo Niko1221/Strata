@@ -28,6 +28,7 @@
 #include "ink_batch.h"
 #include "ink_conv_disk.h"
 #include "ink_gov.h"
+#include "ink_serve_plan.h"
 #include "ink_manifest.h"
 #include "ink_pic_reuse.h"
 #include "ink_vision.h"
@@ -258,12 +259,14 @@ inline int32_t verify_draft_logits(
     return last_valid;
 }
 
-// Anti-loop repetition detector: detects pathological n-gram stalling while avoiding false positives on structured YAML/JSON (#6620)
+// Anti-loop repetition detector (#8178 / INK-05): raised thresholds (256 repeats for 1..4-token periods,
+// 64 repeats for 5..32-token periods) so legitimate long runs of repeated characters, tables, or zero grids
+// are never falsely truncated while genuine infinite repetition loops still terminate cleanly.
 inline bool detect_repetition_loop(const std::vector<int32_t>& gen_ids) noexcept {
     const size_t n = gen_ids.size();
-    if (n < 96) return false;
+    if (n < 256) return false;
     for (size_t period = 1; period <= 32; ++period) {
-        const size_t need_reps = (period <= 4) ? 24 : 10;
+        const size_t need_reps = (period <= 4) ? 256 : 64;
         if (n < period * need_reps) continue;
         bool match = true;
         for (size_t k = 0; k < period * (need_reps - 1); ++k) {
@@ -513,6 +516,7 @@ struct ActiveReq {
 };
 
 struct ServeConfig {
+    bool engine_builder = false;
     std::string model_path;
     std::string vision_path;
     BackendOpts bopts;
@@ -531,7 +535,7 @@ struct ServeConfig {
     // and read back by the first request that continues it, also after a restart. Files of another model, engine build or K/V layout are ignored and removed; the folder is capped (LRU).
     std::string conv_cache_dir;
     int64_t conv_cache_bytes = 0;
-    std::string version = "0.1.83";
+    std::string version = "0.1.101";
 };
 
 /// Where the prompt checkpoint of `ids` goes: prompt_len - 1 (the end of the prompt; the default), or with tail_role_token >= 0 and a system turn
@@ -550,7 +554,6 @@ inline int prompt_ckpt_position(const std::vector<int32_t>& ids, int64_t tail_ro
 inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& backend) {
     const InkCfg& c = mf.m.c;
     const int V = c.vocab_unpadded;
-    const int P = std::max(1, std::min(kMaxParallelSlots, cfg.bopts.parallel));
     const int chunk_sz = std::max(1, backend.effective_chunk() > 0 ? backend.effective_chunk() : cfg.bopts.chunk);
     // STRATA_INK_PREFILL_CAP=N: tokens of prompt read per step while another slot decodes (default 0 = no cap, as before).
     // It only moves time between the request that reads and the ones that decode (measured on an RTX 5090, 4096-token prompt read
@@ -627,6 +630,21 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     }
     bool vision_gpu_failed_noted = false;
 
+    int P = std::max(1, std::min(kMaxParallelSlots, cfg.bopts.parallel));
+    if (cfg.engine_builder) {
+        const auto plan = resolve_serve_plan(
+            {backend.backend_name(), backend.stats().max_slots, backend.batched_dspark_prefill_first(),
+             backend.supports_shared_checkpoint(), use_dspark,
+             spec_tree && backend.supports_batched_dspark(), backend.supports_sampled_spec()},
+            cfg.bopts.parallel, cfg.bopts.draft_forced || cfg.draft_mode == "dspark" || cfg.draft_mode == "dflash2");
+        if (!plan) {
+            proto("ERR EngineBuilder: %s", plan.error);
+            return 2;
+        }
+        P = plan.sequences;
+        fprintf(stderr, "[inkling] EngineBuilder: %d slots, %d decode rows\n", P, plan.decode_rows);
+    }
+
     // Allocate all P slots (lazy paged KV uses near-zero memory until populated!)
     for (int s = 0; s < P; ++s) {
         std::string aerr;
@@ -655,12 +673,19 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (kd == KvDtype::K8V4)     return "k8v4";
         return "fp16";
     }();
-    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d",
+    const BackendStats bstats0 = backend.stats();
+    const char* drafter_nm = backend.drafter_name();
+    const char* info_drafter = (drafter_nm && std::strcmp(drafter_nm, "none") != 0) ? drafter_nm
+                             : (mf.m.dspark.present ? "dflash2" : "none");
+    const char* info_drafting = use_dspark ? info_drafter : "off";
+    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d vram_experts=%zu ram_experts=%zu total_experts=%zu hold_clear=1",
           cfg.version.c_str(), backend.backend_name(), base.c_str(), c.n_phys, c.n_visits, V, chunk_sz,
           P, backend.supports_shared_checkpoint() ? 1 : 0, kv_str,
-          (mf.m.dspark.present || backend.dspark_ready()) ? "dspark" : "none",
-          use_dspark ? "dspark" : "off",
-          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576));
+          info_drafter,
+          info_drafting,
+          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off",
+          static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576),
+          bstats0.vram_experts_loaded, bstats0.ram_experts_loaded, bstats0.total_experts);
     proto("READY %d stop hold holdb", eff_max_ctx);
 
     std::vector<ActiveReq> reqs(P);
@@ -718,11 +743,143 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                               conv_disk.count(), conv_disk.total_bytes() / 1048576.0, conv_disk.cap() / 1048576.0, conv_disk.dropped());
         }
     }
-    // The conversation goes to a file only when it leaves memory: the RAM park cache drops it, it does not fit that cache, or the engine stops (with no RAM park cache: when its slot is
-    // overwritten). While the engine runs the RAM park is enough (REPROC's e2e: a write per title or summary request cost 0.5 s and 770 MiB at 43K tokens). A conversation that is already
-    // in a file, or is a prefix of a longer file of the same chat, is not written again; a longer turn written later removes the shorter files (ConvDisk::save).
+    // 0.2.25 item 1 + #12666: background writer for evicted/oversized conversations (offloads serialize + O_DIRECT NVMe write off the serving thread).
+    struct BgDiskJob {
+        std::vector<int32_t> prefix;
+        std::vector<PicSpan> pics;
+        std::unique_ptr<InkBackend::ParkedState> st;
+        int slot = -1;
+        std::string why;
+    };
+    struct BgDiskWorker {
+        ConvDisk& disk;
+        std::mutex disk_mu;
+        std::mutex q_mu;
+        std::condition_variable q_cv;
+        std::deque<BgDiskJob> queue;
+        bool active = false;
+        std::vector<int32_t> active_prefix;
+        std::vector<PicSpan> active_pics;
+        bool stop = false;
+        std::thread thr;
+
+        explicit BgDiskWorker(ConvDisk& d) : disk(d) {}
+        ~BgDiskWorker() { shutdown(); }
+
+        void start() {
+            if (thr.joinable()) return;
+            thr = std::thread([this] { loop(); });
+        }
+        void shutdown() {
+            if (!thr.joinable()) return;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                stop = true;
+            }
+            q_cv.notify_all();
+            thr.join();
+        }
+        void drain() {
+            if (!thr.joinable()) return;
+            std::unique_lock<std::mutex> lk(q_mu);
+            q_cv.wait(lk, [&] { return queue.empty() && !active; });
+        }
+        void enqueue(BgDiskJob&& job) {
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                queue.push_back(std::move(job));
+            }
+            q_cv.notify_all();
+        }
+        bool steal_queued_best(const std::vector<int32_t>& ids, const std::vector<PicSpan>& pics,
+                               int min_prefix, ParkedConv& out) {
+            std::lock_guard<std::mutex> lk(q_mu);
+            int bi = -1, bl = min_prefix;
+            for (size_t i = 0; i < queue.size(); ++i) {
+                const int n = static_cast<int>(queue[i].prefix.size());
+                if (n > bl && n < static_cast<int>(ids.size()) &&
+                    std::equal(queue[i].prefix.begin(), queue[i].prefix.end(), ids.begin()) &&
+                    pics_match(queue[i].pics, n, pics) && pics_match(pics, n, queue[i].pics)) {
+                    bi = static_cast<int>(i); bl = n;
+                }
+            }
+            if (bi < 0) return false;
+            BgDiskJob stolen = std::move(queue[static_cast<size_t>(bi)]);
+            queue.erase(queue.begin() + bi);
+            out.prefix = std::move(stolen.prefix);
+            out.pics = std::move(stolen.pics);
+            out.bytes = stolen.st ? stolen.st->bytes() : 0;
+            out.st = std::move(stolen.st);
+            return out.st != nullptr;
+        }
+        void wait_if_active_matches(const std::vector<int32_t>& ids, const std::vector<PicSpan>& pics, int min_prefix) {
+            std::unique_lock<std::mutex> lk(q_mu);
+            auto matches = [&]() {
+                if (!active) return false;
+                const int n = static_cast<int>(active_prefix.size());
+                return n > min_prefix && n < static_cast<int>(ids.size()) &&
+                       std::equal(active_prefix.begin(), active_prefix.end(), ids.begin()) &&
+                       pics_match(active_pics, n, pics) && pics_match(pics, n, active_pics);
+            };
+            q_cv.wait(lk, [&] { return !matches(); });
+        }
+        void loop() {
+            for (;;) {
+                BgDiskJob job;
+                {
+                    std::unique_lock<std::mutex> lk(q_mu);
+                    q_cv.wait(lk, [&] { return stop || !queue.empty(); });
+                    if (queue.empty()) { if (stop) return; continue; }
+                    job = std::move(queue.front());
+                    queue.pop_front();
+                    active = true;
+                    active_prefix = job.prefix;
+                    active_pics = job.pics;
+                }
+                const double t0 = now_s();
+                std::vector<uint8_t> bytes;
+                std::string derr;
+                char who[24] = "";
+                if (job.slot >= 0) std::snprintf(who, sizeof who, "slot %d: ", job.slot);
+                bool covered = false;
+                {
+                    std::lock_guard<std::mutex> dlk(disk_mu);
+                    covered = disk.covered(job.prefix, job.pics);
+                }
+                if (!covered && job.st && job.st->serialize(bytes)) {
+                    ConvDisk::SavePlan plan;
+                    {
+                        std::lock_guard<std::mutex> dlk(disk_mu);
+                        plan = disk.prepare_save(job.prefix, job.pics, bytes.size(), derr);
+                    }
+                    if (plan.ok && ConvDisk::write_planned_unlocked(plan, job.prefix, job.pics, bytes.data(), bytes.size(), derr)) {
+                        std::lock_guard<std::mutex> dlk(disk_mu);
+                        disk.commit_save(plan, job.prefix, job.pics);
+                        std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens written to the conversation cache (%s; %.0f MiB, %.2f s; %zu file(s), %.0f of %.0f MiB)\n",
+                                     who, job.prefix.size(), job.why.c_str(), bytes.size() / 1048576.0, now_s() - t0,
+                                     disk.count(), disk.total_bytes() / 1048576.0, disk.cap() / 1048576.0);
+                    } else {
+                        std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens not written to the conversation cache (%s)%s%s\n",
+                                     who, job.prefix.size(), job.why.c_str(), derr.empty() ? "" : ": ", derr.c_str());
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(q_mu);
+                    active = false;
+                    active_prefix.clear();
+                    active_pics.clear();
+                }
+                q_cv.notify_all();
+            }
+        }
+    };
+    BgDiskWorker bg_disk(conv_disk);
+    if (disk_on) bg_disk.start();
+
     auto disk_write = [&](const std::vector<int32_t>& prefix, const std::vector<PicSpan>& pics, const InkBackend::ParkedState& st, int slot, const char* why) {
-        if (!disk_on || conv_disk.covered(prefix, pics)) return;
+        if (!disk_on) return;
+        std::lock_guard<std::mutex> dlk(bg_disk.disk_mu);
+        if (conv_disk.covered(prefix, pics)) return;
         const double t0 = now_s();
         std::vector<uint8_t> bytes;
         std::string derr;
@@ -734,13 +891,25 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         else
             std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens not written to the conversation cache (%s)%s%s\n", who, prefix.size(), why, derr.empty() ? "" : ": ", derr.c_str());
     };
+    auto disk_write_async = [&](std::vector<int32_t> prefix, std::vector<PicSpan> pics, std::unique_ptr<InkBackend::ParkedState> st, int slot, const char* why) {
+        if (!disk_on || !st) return;
+        if (st->bytes() < (4u << 20)) {
+            disk_write(prefix, pics, *st, slot, why);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> dlk(bg_disk.disk_mu);
+            if (conv_disk.covered(prefix, pics)) return;
+        }
+        bg_disk.enqueue(BgDiskJob{std::move(prefix), std::move(pics), std::move(st), slot, why});
+    };
     auto park_forget = [&](size_t i) { parked_bytes -= parked[i].bytes; parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i)); };
     auto park_make_room = [&](size_t need) {
         while (!parked.empty() && parked_bytes + need > park_budget) {
             size_t lru = 0;
             for (size_t i = 1; i < parked.size(); ++i) if (parked[i].used < parked[lru].used) lru = i;
             std::fprintf(stderr, "[ink-serve] parked conversation of %zu tokens dropped (the budget is full)\n", parked[lru].prefix.size());
-            if (parked[lru].st) disk_write(parked[lru].prefix, parked[lru].pics, *parked[lru].st, -1, "dropped from the RAM park cache");
+            if (parked[lru].st) disk_write_async(std::move(parked[lru].prefix), std::move(parked[lru].pics), std::move(parked[lru].st), -1, "dropped from the RAM park cache");
             park_forget(lru);
         }
     };
@@ -749,17 +918,20 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         const int n = static_cast<int>(rq.prompt_ckpt_prefix.size());
         if ((park_budget == 0 && !disk_on) || n < kParkMinTokens) return false;
         for (auto& p : parked) if (p.prefix == rq.prompt_ckpt_prefix && pics_match(p.pics, n, rq.ckpt_pics) && pics_match(rq.ckpt_pics, n, p.pics)) { p.used = now_s(); return false; }   // already parked
-        if (park_budget == 0 && conv_disk.covered(rq.prompt_ckpt_prefix, rq.ckpt_pics)) return false;                              // disk only: already in a file
+        if (park_budget == 0) {
+            std::lock_guard<std::mutex> dlk(bg_disk.disk_mu);
+            if (conv_disk.covered(rq.prompt_ckpt_prefix, rq.ckpt_pics)) return false;
+        }
         auto st = backend.park_slot(rq.slot, n);
         if (!st) return false;
-        if (park_budget == 0) {      // disk only (no RAM park cache): the file is the only place the conversation can go before its slot is overwritten
-            disk_write(rq.prompt_ckpt_prefix, rq.ckpt_pics, *st, rq.slot, "slot overwritten");
+        if (park_budget == 0) {      // disk only (no RAM park cache): offload write to background writer
+            disk_write_async(rq.prompt_ckpt_prefix, rq.ckpt_pics, std::move(st), rq.slot, "slot overwritten");
             return true;
         }
         const size_t b = st->bytes();
         if (b > park_budget) {
             std::fprintf(stderr, "[ink-serve] a conversation of %d tokens (%.0f MiB) does not fit the %.0f MiB slot cache: not parked\n", n, b / 1048576.0, park_budget / 1048576.0);
-            disk_write(rq.prompt_ckpt_prefix, rq.ckpt_pics, *st, rq.slot, "does not fit the RAM park cache");
+            disk_write_async(rq.prompt_ckpt_prefix, rq.ckpt_pics, std::move(st), rq.slot, "does not fit the RAM park cache");
             return false;
         }
         park_make_room(b);
@@ -849,7 +1021,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             // The digest of each picture's exact encoder input (ink_pic_reuse.h): the key of the encoded-picture cache and of the prefix test
             std::vector<PicDigest> digs;
             if (pic_reuse) for (const auto& rc : recs) digs.push_back(picture_digest(rc));
-            // Encode images (try GPU backend first, fallback to CPU ViT); a picture seen lately comes from the cache
+            // Encode images (try GPU backend first, fallback to 70%-capped CPU ViT); a picture seen lately comes from the cache
+            auto is_cancelled = [&]() -> bool { return rq.cancelled; };
             for (size_t k = 0; k < recs.size(); ++k) {
                 std::vector<float> emb;
                 std::string verr;
@@ -857,13 +1030,18 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (hit) {
                     emb = *hit;
                 } else {
-                    if (!(vision_gpu && backend.encode_image(recs[k], emb, verr))) {
+                    if (!(vision_gpu && backend.encode_image_cancellable(recs[k], emb, is_cancelled, verr))) {
+                        if (verr == "cancelled" || rq.cancelled) {
+                            err = "cancelled";
+                            rq.active = false;
+                            return false;
+                        }
                         if (vision_gpu && !verr.empty() && !vision_gpu_failed_noted) {
                             vision_gpu_failed_noted = true;
                             fprintf(stderr, "[inkling2-vision] the GPU reader could not read this picture (%s): reading it on the CPU\n", verr.c_str());
                         }
                         if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { rq.active = false; return false; }
-                        if (!cpu_vit.encode(recs[k], emb, err)) { rq.active = false; return false; }
+                        if (!cpu_vit.encode(recs[k], emb, err, is_cancelled)) { rq.active = false; return false; }
                     }
                     if (pic_reuse) pic_cache.put(digs[k], emb);
                 }
@@ -931,29 +1109,41 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         std::equal(parked[i].prefix.begin(), parked[i].prefix.end(), rq.prompt_ids.begin()) &&
                         pics_match(parked[i].pics, n, rq.prompt_pics) && pics_match(rq.prompt_pics, n, parked[i].pics)) { pi = static_cast<int>(i); pl = n; }
                 }
-                // 0.2.25 item 1: nothing in memory is better than what the slot has: a conversation file may be (the first turn after a restart)
+                // 0.2.25 item 1 + #12666: first try rescuing a queued background eviction from DRAM (0 disk I/O), else read from disk.
                 ParkedConv from_file;
                 bool have_file = false;
                 if (pi < 0 && disk_on) {
-                    std::vector<uint8_t> payload;
-                    std::string fnote;
-                    int fn = 0;
-                    const double t0 = now_s();
-                    if (conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, std::max(best_here, pl))) {
-                        auto st = backend.parked_from_bytes(payload.data(), payload.size());
-                        if (st && static_cast<int>(rq.prompt_ids.size()) > fn) {
-                            from_file.prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + fn);
-                            for (const PicSpan& ps : rq.prompt_pics) if (ps.start < fn) from_file.pics.push_back(ps);
-                            from_file.bytes = payload.size();
-                            from_file.st = std::move(st);
-                            have_file = true;
-                            pl = fn;
-                            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens read from the conversation cache (%.0f MiB, %.2f s)\n", rq.slot, fn, payload.size() / 1048576.0, now_s() - t0);
-                        } else {
-                            std::fprintf(stderr, "[ink-serve] slot %d: the conversation file of %d tokens does not fit this engine's layout: not used\n", rq.slot, fn);
+                    const int min_p = std::max(best_here, pl);
+                    if (bg_disk.steal_queued_best(rq.prompt_ids, rq.prompt_pics, min_p, from_file)) {
+                        have_file = true;
+                        pl = static_cast<int>(from_file.prefix.size());
+                    } else {
+                        bg_disk.wait_if_active_matches(rq.prompt_ids, rq.prompt_pics, min_p);
+                        std::vector<uint8_t> payload;
+                        std::string fnote;
+                        int fn = 0;
+                        const double t0 = now_s();
+                        bool loaded = false;
+                        {
+                            std::lock_guard<std::mutex> dlk(bg_disk.disk_mu);
+                            loaded = conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, min_p);
                         }
-                    } else if (!fnote.empty()) {
-                        std::fprintf(stderr, "[ink-serve] %s\n", fnote.c_str());
+                        if (loaded) {
+                            auto st = backend.parked_from_bytes(payload.data(), payload.size());
+                            if (st && static_cast<int>(rq.prompt_ids.size()) > fn) {
+                                from_file.prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + fn);
+                                for (const PicSpan& ps : rq.prompt_pics) if (ps.start < fn) from_file.pics.push_back(ps);
+                                from_file.bytes = payload.size();
+                                from_file.st = std::move(st);
+                                have_file = true;
+                                pl = fn;
+                                std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens read from the conversation cache (%.0f MiB, %.2f s)\n", rq.slot, fn, payload.size() / 1048576.0, now_s() - t0);
+                            } else {
+                                std::fprintf(stderr, "[ink-serve] slot %d: the conversation file of %d tokens does not fit this engine's layout: not used\n", rq.slot, fn);
+                            }
+                        } else if (!fnote.empty()) {
+                            std::fprintf(stderr, "[ink-serve] %s\n", fnote.c_str());
+                        }
                     }
                 }
                 if (pi >= 0 || have_file) {
@@ -1201,9 +1391,26 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             continue;
         }
 
+        // The thinking budget's hold (GEN hold=N:ID) ends a pass the way the plain step below does (#10691 / #12294 / #7225):
+        // at the first token past N that is not ID. A drafting step emits at most up to N, so the pass ends with the session
+        // at the exact tokens emitted and the wrap-up continues seamlessly. Once ID is written, hold_budget clears to 0.
+        auto holds = [](const ActiveReq& r) { return r.s.hold_budget > 0 && !r.is_ext_gen; };
+        auto spec_cap = [&](const ActiveReq& r) { return std::min(r.max_new, holds(r) ? r.s.hold_budget : r.max_new) - r.generated; };
+        auto hit_hold_tok = [&](ActiveReq& r, int32_t t) {
+            if (!holds(r)) return false;
+            if (t == r.s.hold_token_id) { r.s.hold_budget = 0; return false; }
+            return r.generated >= r.s.hold_budget;
+        };
+        auto check_repeat = [&](const ActiveReq& r) -> bool {
+            if (!cfg.anti_loop || !detect_repetition_loop(r.gen_ids)) return false;
+            fprintf(stderr, "[ink-serve] slot %d: repetition loop guard triggered at %d generated tokens (use --no-anti-loop to disable)\n",
+                    r.slot, r.generated);
+            return true;
+        };
+
         // 2. Fast-path: Single-stream DSpark Adaptive Beam Tree (greedy) / Block-8 Rejection Sampling (temperature >= 0) (#6633)!
         if (use_dspark && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
-            reqs[sole_slot].generated + 2 <= reqs[sole_slot].max_new &&
+            spec_cap(reqs[sole_slot]) >= 2 &&
             reqs[sole_slot].cur_pos + 8 < eff_max_ctx &&
             !backend.draft_plain_now(reqs[sole_slot].cur_pos) &&   // the one drafter rule: a plain step skips the whole block (the tree step AND the dspark_draft path below)
             !(spec_adapt && (reqs[sole_slot].gov_plain_left > 0 || reqs[sole_slot].gov_calib_left > 0))) {
@@ -1213,7 +1420,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 int32_t emitted[32]{};
                 int drafted = 0;
                 std::string serr;
-                const int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 2));
+                const int max_emit = std::min(spec_cap(rq), std::max(1, eff_max_ctx - rq.cur_pos - 2));
                 const double gov_t0 = now_s();
                 const int n_emit = backend.dspark_spec_step_greedy(
                     rq.slot, rq.next_tok, rq.cur_pos, max_emit, emitted, &drafted, serr);
@@ -1241,7 +1448,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                         if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                         if (rq.generated >= rq.max_new) { fin = "length"; done = true; break; }
-                        if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                        if (hit_hold_tok(rq, tok)) { fin = "hold"; done = true; break; }
+                        if (check_repeat(rq)) { fin = "repeat"; done = true; break; }
                     }
                     if (!done) {
                         rq.next_tok = emitted[n_emit - 1];
@@ -1261,7 +1469,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 int32_t emitted[16]{};
                 int drafted = 0;
                 std::string serr;
-                const int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 1));
+                const int max_emit = std::min(spec_cap(rq), std::max(1, eff_max_ctx - rq.cur_pos - 1));
                 const double gov_t0 = now_s();
                 const uint64_t rng_seed = rq.s.seed ? rq.s.seed : rq.rng();
                 const uint64_t rng_off = static_cast<uint64_t>(rq.cur_pos) * 65537ULL + static_cast<uint64_t>(rq.generated) * 131ULL;
@@ -1293,7 +1501,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                         if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                         if (rq.generated >= rq.max_new) { fin = "length"; done = true; break; }
-                        if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                        if (hit_hold_tok(rq, tok)) { fin = "hold"; done = true; break; }
+                        if (check_repeat(rq)) { fin = "repeat"; done = true; break; }
                     }
                     if (!done) {
                         rq.next_tok = emitted[n_emit - 1];
@@ -1310,7 +1519,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
             int32_t draft_ids[8]{};
             std::string derr;
-            const int max_d = std::min(7, rq.max_new - rq.generated - 1);
+            const int max_d = std::min(7, spec_cap(rq) - 1);
             const double gov_b0 = now_s();
             int nd = backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
             if (nd > 0) {
@@ -1357,7 +1566,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                     if (is_stop_tok(tok)) { fin = "stop"; done = true; ++accepted; break; }
                     if (rq.generated >= rq.max_new) { fin = "length"; done = true; ++accepted; break; }
-                    if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; ++accepted; break; }
+                    if (hit_hold_tok(rq, tok)) { fin = "hold"; done = true; ++accepted; break; }
+                    if (check_repeat(rq)) { fin = "repeat"; done = true; ++accepted; break; }
                     if (i < nd && draft_ok) {
                         ++accepted;
                         ++rq.drafts_accepted;
@@ -1375,6 +1585,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.cur_pos += accepted;
                     if (spec_adapt) gov_step(rq, accepted, (now_s() - gov_b0) * 1000.0);
                 } else if (fin) {
+                    // #12294: take the slot back to the rows it kept when ending inside the window
+                    if (accepted <= nd) backend.rollback_slot(rq.slot, rq.cur_pos + accepted);
+                    rq.cur_pos += accepted;
                     finish_req(rq, fin);
                 }
                 continue;
@@ -1435,7 +1648,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                             if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                             if (rq.generated >= rq.max_new || rq.cur_pos + kept + 1 >= eff_max_ctx) { fin = "length"; done = true; break; }
-                            if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                            if (check_repeat(rq)) { fin = "repeat"; done = true; break; }
                         }
                         if (!done) {
                             rq.next_tok = bs_emit[static_cast<size_t>(b) * 8 + (ne - 1)];
@@ -1683,8 +1896,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
             const bool stop = is_stop_tok(tok);
             const bool hit_len = (rq.generated >= rq.max_new) || (rq.cur_pos + 1 >= eff_max_ctx);
+            // #10691: the hold covers reasoning only; once the model writes its end token (ID), clear hold_budget.
+            if (rq.s.hold_budget > 0 && tok == rq.s.hold_token_id) rq.s.hold_budget = 0;
             const bool hit_hold = (rq.s.hold_budget > 0 && rq.generated >= rq.s.hold_budget && tok != rq.s.hold_token_id);
-            const bool hit_loop = cfg.anti_loop && detect_repetition_loop(rq.gen_ids);
+            const bool hit_loop = check_repeat(rq);
 
             if (rq.is_solo) {
                 if (just_finished_prefill) rq.decode_t0 = now_s();
@@ -1692,11 +1907,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (stop) finish_req(rq, "stop");
                 else if (hit_hold) finish_req(rq, "hold");
                 else if (hit_len) finish_req(rq, "length");
-                else if (hit_loop) finish_req(rq, "stop");
+                else if (hit_loop) finish_req(rq, "repeat");
             } else if (rq.is_ext_gen) {
                 if (just_finished_prefill) rq.decode_t0 = now_s();
                 proto("T %s %d", rq.req_id.c_str(), tok);
-                if (stop || hit_loop) finish_req(rq, "stop");
+                if (stop) finish_req(rq, "stop");
+                else if (hit_loop) finish_req(rq, "repeat");
                 else if (hit_len) finish_req(rq, "length");
             } else {
                 // Native Strata BGEN slot protocol: first token goes on control lines (T + DONE + BADM <slot> <cont>),
@@ -1705,7 +1921,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.decode_t0 = now_s();
                     const bool cont = !(stop || hit_len || hit_hold || hit_loop);
                     if (!rq.slot_read) proto("T %d", tok);
-                    const char* fin = stop ? "stop" : hit_hold ? "hold" : hit_len ? "length" : hit_loop ? "stop" : "admit";
+                    const char* fin = stop ? "stop" : hit_hold ? "hold" : hit_len ? "length" : hit_loop ? "repeat" : "admit";
                     proto("DONE %d %d %.1f 0.0 %s 0 0 %d", rq.slot_read ? 0 : 1, rq.prompt_len, rq.prompt_ms, fin, rq.reused_tokens);
                     proto("BADM %d %d", rq.slot, cont ? 1 : 0);
                     if (rq.slot_read) proto("BT %d %d", rq.slot, tok);
@@ -1720,7 +1936,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (stop) finish_req(rq, "stop");
                     else if (hit_hold) finish_req(rq, "hold");
                     else if (hit_len) finish_req(rq, "length");
-                    else if (hit_loop) finish_req(rq, "stop");
+                    else if (hit_loop) finish_req(rq, "repeat");
                 }
             }
         }
@@ -1750,10 +1966,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     // it back instead of the prompt. (A hard kill leaves nothing new: the files written at a park stay.)
     // At most one cap's worth is written in this pass: with many slots the later files would only evict the earlier ones (a 128K conversation is about 2.4 GB).
     if (disk_on) {
+        bg_disk.drain();
         const uint64_t w0 = conv_disk.written_bytes();
         for (int s = 0; s < P && conv_disk.written_bytes() - w0 < conv_disk.cap(); ++s) {
             if (!reqs[s].active) park_current(reqs[s]);          // with a RAM park cache this parks it; without one it writes the file
         }
+        bg_disk.drain();
         // what the RAM park cache holds goes to files now (most recently used first)
         std::vector<size_t> order(parked.size());
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
@@ -1762,6 +1980,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             if (conv_disk.written_bytes() - w0 >= conv_disk.cap()) break;
             if (parked[i].st) disk_write(parked[i].prefix, parked[i].pics, *parked[i].st, -1, "engine stopping");
         }
+        bg_disk.shutdown();
     }
     return 0;
 }

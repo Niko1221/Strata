@@ -54,3 +54,32 @@ require('module').syncBuiltinESMExports();\n`);
   assert.ok(asked(), 'the search was under way');
   assert.ok(up, 'the host answers');
 });
+
+test('#12475: host retries listen() on transient EADDRINUSE instead of exiting 1 during startup port race', { timeout: 60_000 }, async t => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'strata-race-12475-')));
+  const port = await freePort();
+  // Hold the port transiently with a non-Strata TCP server that rejects/closes HTTP probes, then release after 350 ms.
+  const blocker = net.createServer(sock => sock.destroy());
+  await new Promise(resolve => blocker.listen(port, '127.0.0.1', resolve));
+  const release = setTimeout(() => blocker.close(), 350);
+  t.after(() => { clearTimeout(release); try { blocker.close(); } catch {} });
+
+  const env = {
+    ...process.env,
+    STRATA_HOME: home,
+    STRATA_PORT: String(port),
+    STRATA_MODELS_DIR: join(home, 'm'),
+    STRATA_NO_ACQUIRE: '1',
+    STRATA_NO_BUNDLED_ENGINE: '1',
+  };
+  delete env.STRATA_SHARE_PORT; delete env.STRATA_TUNNEL_PORT; delete env.STRATA_BIND;
+  const child = spawn(process.execPath, ['server/index.mjs'], { cwd, env, windowsHide: true });
+  let err = ''; child.stderr.on('data', d => { err += d; });
+  t.after(() => stopAndRemove(child, home));
+
+  let up = false;
+  for (const end = Date.now() + 40_000; !up && Date.now() < end; await new Promise(r => setTimeout(r, 100))) {
+    try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { /* retrying */ }
+  }
+  assert.ok(up, 'host recovered from transient EADDRINUSE and came up healthy: ' + err.slice(-400));
+});

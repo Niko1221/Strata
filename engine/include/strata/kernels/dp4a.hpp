@@ -50,7 +50,11 @@ __device__ __forceinline__ int strata_bytesum2(int a, int b) {
 
 // Yield the thread while a flag is polled.  Below compute capability 7.0 there is no sleep instruction and a plain spin is correct.
 __device__ __forceinline__ void strata_spin_pause() {
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700))
+#if defined(STRATA_Q4_LITE) && defined(__HIPCC__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    // #12814: give Linux RDNA4 MES and display compositor rings clean preemption headroom (~512 clocks, <250 ns)
+    // while polling host doorbell flags during partial-VRAM miss windows.
+    __builtin_amdgcn_s_sleep(8);
+#elif !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700))
     __nanosleep(100);   // every target but CUDA below 7.0 (HIP's compat layer has __nanosleep too)
 #endif
 }
