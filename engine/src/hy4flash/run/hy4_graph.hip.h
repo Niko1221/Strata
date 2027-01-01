@@ -4237,7 +4237,29 @@ public:
                         if (pf_bounce) {
                             pf_pool.wait();
                             if (ev_pf_done_set[b]) HCK(hipStreamWaitEvent(st2, ev_pf_done[b], 0));
-                            HCK(hipMemcpyAsync(d_scratch[b], h_bounce[b], gbatches[bi].total_bytes, hipMemcpyHostToDevice, st2));
+                            if (!pf_pin_lo) {
+                                HCK(hipMemcpyAsync(d_scratch[b], h_bounce[b], gbatches[bi].total_bytes, hipMemcpyHostToDevice, st2));
+                            } else {
+                                // PfPackPool skips r.pinned runs; DMA pinned runs directly from r.host and unpinned runs from h_bounce[b].
+                                size_t ub_off = 0, ub_len = 0;
+                                for (const PfRun& r : gbatches[bi].runs) {
+                                    if (r.pinned) {
+                                        if (ub_len > 0) {
+                                            HCK(hipMemcpyAsync(d_scratch[b] + ub_off, h_bounce[b] + ub_off, ub_len, hipMemcpyHostToDevice, st2));
+                                            ub_len = 0;
+                                        }
+                                        HCK(hipMemcpyAsync(d_scratch[b] + r.dev_off, r.host, r.bytes, hipMemcpyHostToDevice, st2));
+                                    } else {
+                                        if (ub_len == 0) { ub_off = r.dev_off; ub_len = r.bytes; }
+                                        else if (ub_off + ub_len == r.dev_off) { ub_len += r.bytes; }
+                                        else {
+                                            HCK(hipMemcpyAsync(d_scratch[b] + ub_off, h_bounce[b] + ub_off, ub_len, hipMemcpyHostToDevice, st2));
+                                            ub_off = r.dev_off; ub_len = r.bytes;
+                                        }
+                                    }
+                                }
+                                if (ub_len > 0) HCK(hipMemcpyAsync(d_scratch[b] + ub_off, h_bounce[b] + ub_off, ub_len, hipMemcpyHostToDevice, st2));
+                            }
                             HCK(hipEventRecord(ev_pf_copy[b], st2));
                             ev_pf_copy_set[b] = true;
                         }
