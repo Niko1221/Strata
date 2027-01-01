@@ -1026,6 +1026,13 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(attn_pre75_pipe_test PRIVATE include)
   add_test(NAME attn_pre75_pipe_test COMMAND attn_pre75_pipe_test)
 
+  # Keep the two CPU simulations at the same rounding boundaries as their
+  # references. Explicit std::fma calls still fuse where the model requires it.
+  if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND NOT MSVC)
+    target_compile_options(t32_dense_exact_test PRIVATE -ffp-contract=off)
+    target_compile_options(attn_pre75_pipe_test PRIVATE -ffp-contract=off)
+  endif()
+
   # #4431: a per-card answer (the arch of each stage of a mixed gfx11 + gfx12 split) is asked once per card (header-only, no GPU); --legacy is the process-wide form and must fail
   add_executable(per_device_flag_test tests/core/per_device_flag_test.cpp)
   target_include_directories(per_device_flag_test PRIVATE include)
