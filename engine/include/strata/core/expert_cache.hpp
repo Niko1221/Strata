@@ -150,6 +150,32 @@ public:
 #if defined(STRATA_Q4_LITE)
     bool banked() const { return arena_mode_ == ArenaMode::BankedSlabs; }
     bool vmm_unified() const { return arena_mode_ == ArenaMode::VmmUnified; }
+    /// BankedSlabs: total bytes in live tail slabs that can be freed while keeping at least `min_keep_slots`
+    /// (and always keeping slab 0). Returns 0 when not in BankedSlabs mode.
+    int64_t banked_shrinkable_bytes(int64_t min_keep_slots) const {
+        if (arena_mode_ != ArenaMode::BankedSlabs || live_slabs_ <= 1) return 0;
+        int64_t keep = 1;
+        while (keep < live_slabs_ && slab_end_slot_[(size_t) (keep - 1)] < min_keep_slots) ++keep;
+        int64_t freeable = 0;
+        for (int64_t k = keep; k < live_slabs_; ++k) freeable += slab_bytes_[(size_t) k];
+        return freeable;
+    }
+    /// BankedSlabs: minimum `keep_bytes` for `shrink()` to release at least `need_free_bytes` from the live tail,
+    /// while never freeing slab 0 or shrinking below `min_keep_slots`.
+    int64_t banked_keep_bytes_for_free(int64_t need_free_bytes, int64_t min_keep_slots) const {
+        if (arena_mode_ != ArenaMode::BankedSlabs || live_slabs_ <= 1 || need_free_bytes <= 0) return mapped_bytes();
+        int64_t min_keep_slabs = 1;
+        while (min_keep_slabs < live_slabs_ && slab_end_slot_[(size_t) (min_keep_slabs - 1)] < min_keep_slots) ++min_keep_slabs;
+        int64_t freed = 0;
+        int64_t keep = live_slabs_;
+        while (keep > min_keep_slabs && freed < need_free_bytes) {
+            --keep;
+            freed += slab_bytes_[(size_t) keep];
+        }
+        int64_t keep_b = 0;
+        for (int64_t k = 0; k < keep; ++k) keep_b += slab_bytes_[(size_t) k];
+        return keep_b;
+    }
     bool vmm_chunk_shrunk(int64_t chunk) const {
         return chunk >= 0 && (size_t) chunk < vmm_shrunk_.size() && vmm_shrunk_[(size_t) chunk] != 0;
     }

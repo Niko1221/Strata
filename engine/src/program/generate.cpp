@@ -19726,6 +19726,32 @@ int main(int argc, char** argv) {
         // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
         // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
 #if defined(STRATA_Q4_LITE)
+        bool banked_pf_borrow = false;
+        int64_t banked_pf_min_keep = 128;
+        std::vector<std::pair<int32_t, int32_t>> banked_lent;
+        if (pf_borrow && d_res != nullptr && xcache.slots() > 0 && xcache.banked() &&
+            !multi_gpu && stages.empty() && !o.prefill_head_alias && !peer.valid() && !nib::any_on()) {
+            banked_pf_min_keep = std::max<int64_t>(g_lend_keep, xcache.slots() * (100 - kAutoLendPct) / 100);
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); fb = 0; }
+            const int64_t avail = (int64_t) fb + xcache.banked_shrinkable_bytes(banked_pf_min_keep);
+            const int64_t max_c = o.prefill_auto ? auto_ceiling : o.prefill_chunk;
+            static constexpr int64_t kBankedAutoChunks[] = {32768, 16384, 8192, 6144, 4096, 3072, 2048, 1024, 512};
+            int64_t picked = 0;
+            for (const int64_t c : kBankedAutoChunks) {
+                if (c > max_c || c > o.max_context) continue;
+                const int64_t kHeadroom = (c <= 512 ? 128ll : 512ll) << 20;
+                const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr);
+                if (need + kHeadroom <= avail) { picked = c; break; }
+            }
+            if (picked > 0) {
+                banked_pf_borrow = true;
+                o.prefill_chunk = picked;
+                std::fprintf(stderr, "strata serve: banked expert cache (%lld slots, %.2f GiB): prompt path shrinks tail slabs "
+                                     "on demand for up to %lld-token chunks (0 MiB idle prompt buffers)\n",
+                             (long long) xcache.slots(), (double) xcache.bytes() / 1073741824.0, (long long) picked);
+            }
+        }
         if (pf_borrow && d_res != nullptr && xcache.slots() > 0 && !xcache.banked()) {
 #else
         if (pf_borrow && d_res != nullptr && xcache.slots() > 0) {
@@ -20308,7 +20334,17 @@ int main(int argc, char** argv) {
                                  (long long) (borrowed - kept), (long long) borrowed);
             }
         } else if (!resident_slab) {
+#if defined(STRATA_Q4_LITE)
+            if (banked_pf_borrow) {
+                // Logged above: prompt buffers are allocated on demand after shrinking banked tail slabs.
+            } else if (xcache.banked()) {
+                std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (expert cache uses banked slabs)\n");
+            } else {
+                std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
+            }
+#else
             std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
+#endif
         }
         // A GPU that shares the system RAM (cudaDevAttrIntegrated: the DGX Spark's GB10) with every expert in its cache: the
         // pages the start read from the GGUF are a second copy of the cache's bytes, and CUDA there counts only the RAM the
@@ -20449,6 +20485,9 @@ int main(int argc, char** argv) {
             return 0;
         };
         static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
+#if defined(STRATA_Q4_LITE)
+        if (!banked_pf_borrow) {
+#endif
         {
             // First by arithmetic: a prompt path without a loan allocates its buffers, so the chunk must leave
             // headroom on that device (a chunk that fits to the last MiB left hipBLAS nothing: its GEMMs then
@@ -20553,6 +20592,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata: %d requests at once do not fit in this PC's memory: start with --batch %d\n", o.batch, o.batch - 1);
             return 1;
         }
+#if defined(STRATA_Q4_LITE)
+        }
+#endif
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
         // The peer's streaming and a split's helpers live INSIDE the layout (`set_peer` / `set_stage_helper` build
         // them in the path's own Impl), so a path that is laid out again - the prompt room, below - has to be armed
@@ -35062,6 +35104,55 @@ int main(int argc, char** argv) {
             // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = ::strata::program::RuntimeConfig::value("STRATA_REFILL_SERIAL") != nullptr;
             auto refill = [&](std::string& e) -> bool {
+#if defined(STRATA_Q4_LITE)
+                if (banked_pf_borrow && (!banked_lent.empty() || sp.chunk() > 0)) {
+                    const auto t_rf = Clock::now();
+                    if (sp.chunk() > 0) {
+                        if (!sp.idle(e)) return false;
+                        sp.reset();
+                        (void) cudaGetLastError();
+                    }
+                    if (!banked_lent.empty()) {
+                        std::string gerr;
+                        const bool grew = xcache.grow(xcache.full_bytes(), gerr);
+                        const int64_t live = xcache.slots();
+                        for (const auto& [i, slot] : banked_lent) {
+                            if (slot < 0 || slot >= live) continue;
+                            const int64_t ll = (int64_t) i / g.n_expert, ee = (int64_t) i % g.n_expert;
+                            const uint8_t* b = srcp->blob_stable(ll, ee);
+#if defined(STRATA_HAVE_Q4S)
+                            const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(ll, ee);
+#else
+                            const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(ll);
+#endif
+                            if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, e, nb)
+                                                                    : xcache.fill_slot_queued(slot, b, e, nb)))
+                                return false;
+                            if (!refill_blocking()) srcp->note_async_read(b, nullptr);
+                            host_res[(size_t) i] = slot;
+                        }
+                        if (!xcache.sync_queued(e)) return false;
+#if defined(_WIN32)
+                        for (const auto& [i, slot] : banked_lent)
+                            srcp->release(i / g.n_expert, i % g.n_expert);
+#endif
+                        drive.d.cache_slot_off = xcache.device_slot_offsets();
+                        res_upload();
+                        ver.refresh_slot_offsets(xcache.device_slot_offsets(), xcache.full_slots());
+                        if (!grew) {
+                            std::fprintf(stderr, "strata serve: WARNING: banked prefill refill could not regrow all slabs: %s\n", gerr.c_str());
+                        }
+                        if (trace) {
+                            std::fprintf(stderr, "strata trace: banked refilled %zu slots in %.1f ms\n",
+                                         banked_lent.size(),
+                                         std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
+                            std::fflush(stderr);
+                        }
+                        banked_lent.clear();
+                    }
+                    return true;
+                }
+#endif
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
@@ -35118,6 +35209,73 @@ int main(int argc, char** argv) {
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact, int64_t kv_stage_end = 0) -> bool {
                 seg_lend = 0;
                 itl_lent_capped = false;
+#if defined(STRATA_Q4_LITE)
+                if (banked_pf_borrow) {
+                    if (!pending.empty()) adapt_quiesce();
+                    int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk) : std::min(o.prefill_chunk, std::max<int64_t>(256, ((tokens + 255) / 256) * 256));
+                    if (want <= 0) {
+                        e = "prefill: cannot lend buffers for an empty request segment";
+                        return false;
+                    }
+                    if (sp.chunk() >= want) {
+                        seg_lend = sp.chunk();
+                        return true;
+                    }
+                    if (sp.chunk() > 0 || !banked_lent.empty()) {
+                        if (!refill(e)) return false;
+                    }
+                    static constexpr int64_t kBankedStep[] = {16384, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 512, 256};
+                    auto shrink_and_init = [&](int64_t c, bool& oom_out) -> bool {
+                        oom_out = false;
+                        const int64_t kHeadroom = (c <= 512 ? 128ll : 512ll) << 20;
+                        const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) + kHeadroom;
+                        size_t fb = 0, tb = 0;
+                        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); fb = 0; }
+                        if ((int64_t) fb < need) {
+                            const int64_t need_free = need - (int64_t) fb;
+                            const int64_t keep_b = xcache.banked_keep_bytes_for_free(need_free, banked_pf_min_keep);
+                            if (keep_b < xcache.mapped_bytes()) {
+                                if (!xcache.shrink(keep_b, e)) return false;
+                                const int64_t live = xcache.slots();
+                                for (int64_t l = 0; l < g.n_layers; ++l) {
+                                    for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                                        const size_t i = (size_t) (l * g.n_expert + ex);
+                                        if (host_res[i] >= live) {
+                                            banked_lent.emplace_back((int32_t) i, host_res[i]);
+                                            host_res[i] = strata::core::kNotResident;
+                                        }
+                                    }
+                                }
+                                res_upload();
+                                ver.refresh_slot_offsets(xcache.device_slot_offsets(), xcache.full_slots());
+                            }
+                        }
+                        if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), c, main_cs, e, nullptr, 0, false, 0)) {
+                            if (e.find("do not fit") != std::string::npos || e.find("out of memory") != std::string::npos) {
+                                oom_out = true;
+                                sp.reset();
+                                (void) cudaGetLastError();
+                                return false;
+                            }
+                            return false;
+                        }
+                        seg_lend = c;
+                        return true;
+                    };
+                    bool oom = false;
+                    if (shrink_and_init(want, oom)) return true;
+                    if (!oom) return false;
+                    for (const int64_t c : kBankedStep) {
+                        if (c >= want) continue;
+                        std::fprintf(stderr, "strata serve: banked prefill chunk %lld did not fit (%s): trying %lld\n",
+                                     (long long) want, e.c_str(), (long long) c);
+                        e.clear();
+                        if (shrink_and_init(c, oom)) return true;
+                        if (!oom) return false;
+                    }
+                    return false;
+                }
+#endif
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 if (!pending.empty()) adapt_quiesce();                 // zero-stall safety: never lend slots while async promo copies are in flight
                 const auto t_ln = Clock::now();
