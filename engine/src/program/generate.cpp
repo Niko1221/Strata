@@ -8584,6 +8584,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
             return 2;
         }
+#ifdef STRATA_Q4_TP2
+        // Both ranks apply the vector during graph capture and replay.
+        if (tp2_active) {
+            const strata::core::OnDevice on1(tp2_dev1);
+            if (!strata::kernels::cvec_replicate(ce)) {
+                std::fprintf(stderr, "strata generate: [strata-tp2] CUDA%d control vector: %s\n", tp2_dev1, ce.c_str());
+                return 1;
+            }
+        }
+#endif
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
