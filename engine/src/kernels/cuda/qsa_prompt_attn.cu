@@ -4879,17 +4879,18 @@ __device__ __forceinline__ void mma884(float* c, uint32_t a0, uint32_t a1, uint3
 template <int KV_MODE>
 struct Smem70 {
     using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
-    using VElem = typename std::conditional<KV_MODE == 1, int8_t, __half>::type;
+    using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4, int8_t, __half>::type;
     static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;
-    static constexpr int VROW = KV_MODE == 1 ? HD + 16 : HD + 8;
+    static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4) ? HD + 16 : HD + 8;
+    static constexpr int SCALE_GROUPS = KV_MODE == 4 ? HD / QK4_0 : 4;
     __half qh[16][QS];
     __half ql[16][QS];
-    union {                      // #5523: K is consumed by scores before V is written -> <=47 KiB (2 blocks/SM on Volta for fp16 & k8v4)
-        KElem k[CH][KROW];
-        VElem v[CH][VROW];
-    };
-    float ks[CH][4];
-    float vs[CH][4];
+    // Q4_0 gathers K and V together. The other modes reuse one buffer after the score tile (#5523).
+    struct Rows { KElem k[CH][KROW]; VElem v[CH][VROW]; };
+    struct SharedRows { union { KElem k[CH][KROW]; VElem v[CH][VROW]; }; };
+    alignas(16) typename std::conditional<KV_MODE == 4, Rows, SharedRows>::type kv;
+    float ks[CH][SCALE_GROUPS];
+    float vs[CH][SCALE_GROUPS];
     float part[4][16][CH + 4];   // q.k per dim group (scaled by the cell's K scale)
     float s[16][CH + 4];         // the chunk's probabilities
     float qmax[THREADS / 32];
@@ -4966,7 +4967,39 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
-        {
+        if constexpr (KV_MODE == 4) {
+            // q4_0 K and V: one (K or V, cell, block) per item - the block's 16 code bytes (2-byte aligned: eight
+            // 16-bit loads) become 32 exact int8 codes (element j in the low nibble of byte j, j + 16 in the high
+            // one), its fp16 scale goes to ks/vs
+            constexpr int BLKS = HD / QK4_0;
+            constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
+            for (int i = t; i < 2 * CH * BLKS; i += THREADS) {
+                const int kv = i / (CH * BLKS), rem = i % (CH * BLKS), c = rem / BLKS, b = rem % BLKS;
+                const long long r = S.row[rbuf][c];
+                uint4 lo = make_uint4(0, 0, 0, 0), hi = make_uint4(0, 0, 0, 0);
+                float d = 0.0f;
+                if (r >= 0) {
+                    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((kv == 0 ? p.k_q4 : p.v_q4) + r * BYTES) + b;
+                    d = __half2float(__ushort_as_half(__ldg(&blk->d)));
+                    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs);
+                    uint32_t w[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        w[j] = (uint32_t) __ldg(q16 + 2 * j) | ((uint32_t) __ldg(q16 + 2 * j + 1) << 16);
+                    // per byte: the low nibble minus 8 is element j, the high one minus 8 element j + 16
+                    lo = make_uint4(__vsub4(w[0] & 0x0F0F0F0Fu, 0x08080808u), __vsub4(w[1] & 0x0F0F0F0Fu, 0x08080808u),
+                                    __vsub4(w[2] & 0x0F0F0F0Fu, 0x08080808u), __vsub4(w[3] & 0x0F0F0F0Fu, 0x08080808u));
+                    hi = make_uint4(__vsub4((w[0] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
+                                    __vsub4((w[1] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
+                                    __vsub4((w[2] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
+                                    __vsub4((w[3] >> 4) & 0x0F0F0F0Fu, 0x08080808u));
+                }
+                int8_t* dst = kv == 0 ? &S.kv.k[c][b * QK4_0] : &S.kv.v[c][b * QK4_0];
+                reinterpret_cast<uint4*>(dst)[0] = lo;
+                reinterpret_cast<uint4*>(dst)[1] = hi;
+                (kv == 0 ? S.ks : S.vs)[c][b] = d;
+            }
+        } else {
             constexpr int KPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::KElem) / 16;   // per K row
             constexpr int KPT = (CH * KPIECES + THREADS - 1) / THREADS;
             static_assert((CH * KPIECES) % THREADS == 0, "the staging pieces divide evenly");
@@ -4989,7 +5022,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             }
 #pragma unroll
             for (int s = 0; s < KPT; ++s)
-                *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.k[kc[s]][0]) + kp[s] * 16) = kx[s];
+                *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.kv.k[kc[s]][0]) + kp[s] * 16) = kx[s];
             for (int i = t; i < CH * 4; i += THREADS) {
                 const int c = i / 4, g = i % 4;
                 const long long r = S.row[rbuf][c];
@@ -5015,41 +5048,47 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         // accumulate, and in one chain behind the hi products most of the lo half was lost (error vs FP64 at 32K
         // 5.1e-6 -> 2.3e-6, the FP32 kernel's level). The same for p.v below.
         {
-            float tg[2][8], tgl[2][8];
+            constexpr int groups_per_warp = KV_MODE == 4 ? 2 : 1;
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb)
+            for (int group = 0; group < groups_per_warp; ++group) {
+                float tg[2][8], tgl[2][8];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) tg[rb][i] = tgl[rb][i] = 0.0f;
-            const int cell_b = qp * 8 + jj;
+                for (int rb = 0; rb < 2; ++rb)
 #pragma unroll
-            for (int ks = 0; ks < 16; ++ks) {
-                const int d0 = warp * 64 + ks * 4;
-                uint32_t b0, b1;
-                if constexpr (KV_MODE != 0) {   // modes 1 and 3: the K side is INT8 codes, exact in FP16
-                    const uint32_t raw = *reinterpret_cast<const uint32_t*>(&S.k[cell_b][d0]);
-                    b0 = i8x2_to_h2(raw & 0xffffu);
-                    b1 = i8x2_to_h2(raw >> 16);
-                } else {
-                    const uint2 raw = *reinterpret_cast<const uint2*>(&S.k[cell_b][d0]);
-                    b0 = raw.x;
-                    b1 = raw.y;
+                    for (int i = 0; i < 8; ++i) tg[rb][i] = tgl[rb][i] = 0.0f;
+                const int cell_b = qp * 8 + jj;
+#pragma unroll
+                for (int step = 0; step < 16 / groups_per_warp; ++step) {
+                    const int d0 = warp * 64 + group * (64 / groups_per_warp) + step * 4;
+                    uint32_t b0, b1;
+                    if constexpr (KV_MODE != 0) {   // quantized K codes are exact in FP16
+                        const uint32_t raw = *reinterpret_cast<const uint32_t*>(&S.kv.k[cell_b][d0]);
+                        b0 = i8x2_to_h2(raw & 0xffffu);
+                        b1 = i8x2_to_h2(raw >> 16);
+                    } else {
+                        const uint2 raw = *reinterpret_cast<const uint2*>(&S.kv.k[cell_b][d0]);
+                        b0 = raw.x;
+                        b1 = raw.y;
+                    }
+#pragma unroll
+                    for (int rb = 0; rb < 2; ++rb) {
+                        const uint2 ah = *reinterpret_cast<const uint2*>(&S.qh[rb * 8 + jj][d0]);
+                        const uint2 al = *reinterpret_cast<const uint2*>(&S.ql[rb * 8 + jj][d0]);
+                        mma884(tg[rb], ah.x, ah.y, b0, b1);
+                        mma884(tgl[rb], al.x, al.y, b0, b1);
+                    }
                 }
 #pragma unroll
-                for (int rb = 0; rb < 2; ++rb) {
-                    const uint2 ah = *reinterpret_cast<const uint2*>(&S.qh[rb * 8 + jj][d0]);
-                    const uint2 al = *reinterpret_cast<const uint2*>(&S.ql[rb * 8 + jj][d0]);
-                    mma884(tg[rb], ah.x, ah.y, b0, b1);
-                    mma884(tgl[rb], al.x, al.y, b0, b1);
-                }
+                for (int rb = 0; rb < 2; ++rb)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int row = rb * 8 + crow + 2 * ((i >> 1) & 1);
+                        const int cell = qp * 8 + ccol + 4 * (i >> 2) + (i & 1);
+                        const float part = (tg[rb][i] + tgl[rb][i]) * S.ks[cell][warp * groups_per_warp + group];
+                        if (group == 0) S.part[warp][row][cell] = part;
+                        else S.part[warp][row][cell] += part;
+                    }
             }
-#pragma unroll
-            for (int rb = 0; rb < 2; ++rb)
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int row = rb * 8 + crow + 2 * ((i >> 1) & 1);
-                    const int cell = qp * 8 + ccol + 4 * (i >> 2) + (i & 1);
-                    S.part[warp][row][cell] = (tg[rb][i] + tgl[rb][i]) * S.ks[cell][warp];
-                }
         }
         __syncthreads();
         // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp)
@@ -5061,7 +5100,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             for (int j = 0; j < PER; ++j) {
                 const int c = sub * PER + j;
                 const float sum4 = ((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c];
-                x[j] = c < nh ? sum4 * qdown : -INFINITY;
+                const bool valid = c < nh && (KV_MODE != 4 || S.row[rbuf][c] >= 0);
+                x[j] = valid ? sum4 * qdown : -INFINITY;
                 mx = fmaxf(mx, x[j]);
             }
 #pragma unroll
@@ -5093,19 +5133,19 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 const int c = i / BLKS, b = i % BLKS;
                 const long long r = S.row[rbuf][c];
 #pragma unroll
-                for (int j = 0; j < QK4_0; ++j) S.v[c][b * QK4_0 + j] = __half(0);
+                for (int j = 0; j < QK4_0; ++j) S.kv.v[c][b * QK4_0 + j] = __half(0);
                 if (r >= 0) {
                     const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + r * BYTES) + b;
                     const float d = __half2float(__ushort_as_half(blk->d));
 #pragma unroll
                     for (int j = 0; j < QK4_0 / 2; ++j) {
-                        S.v[c][b * QK4_0 + j] = __float2half_rn((float) ((int)(blk->qs[j] & 0x0F) - 8) * d);
-                        S.v[c][b * QK4_0 + j + QK4_0 / 2] =
+                        S.kv.v[c][b * QK4_0 + j] = __float2half_rn((float) ((int)(blk->qs[j] & 0x0F) - 8) * d);
+                        S.kv.v[c][b * QK4_0 + j + QK4_0 / 2] =
                             __float2half_rn((float) ((int)(blk->qs[j] >> 4) - 8) * d);
                     }
                 }
             }
-        } else {
+        } else if constexpr (KV_MODE != 4) {
             constexpr int VPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::VElem) / 16;   // per V row
             constexpr int VPT = (CH * VPIECES + THREADS - 1) / THREADS;
             static_assert((CH * VPIECES) % THREADS == 0, "the staging pieces divide evenly");
@@ -5126,7 +5166,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             }
 #pragma unroll
             for (int s = 0; s < VPT; ++s)
-                *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.v[vc[s]][0]) + vp[s] * 16) = vx[s];
+                *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.kv.v[vc[s]][0]) + vp[s] * 16) = vx[s];
         }
         __syncthreads();
         // p.v: warp w owns dims [64w, 64w+64) (int8 scale group w), QP q its 16 dims 64w+16q..; the V scale is folded
@@ -5134,7 +5174,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         {
             float vmax = 0.0f;
 #pragma unroll
-            for (int c = lane; c < CH; c += 32) vmax = fmaxf(vmax, S.vs[c][warp]);
+            for (int c = lane; c < CH; c += 32) {
+                if constexpr (KV_MODE == 4)
+                    vmax = fmaxf(vmax, fmaxf(fabsf(S.vs[c][2 * warp]), fabsf(S.vs[c][2 * warp + 1])));
+                else
+                    vmax = fmaxf(vmax, S.vs[c][warp]);
+            }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
             const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
@@ -5150,7 +5195,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 const int c0 = ks * 4;
                 float w[4];
 #pragma unroll
-                for (int e = 0; e < 4; ++e) w[e] = S.vs[c0 + e][warp] * vup;
+                // A quad-pair's 16 output dimensions use one of the two Q4_0 scales in the warp.
+                for (int e = 0; e < 4; ++e) w[e] = S.vs[c0 + e][KV_MODE == 4 ? 2 * warp + qp / 2 : warp] * vup;
                 uint2 ah[2], al[2];
 #pragma unroll
                 for (int rb = 0; rb < 2; ++rb) {
@@ -5167,14 +5213,14 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 for (int nt = 0; nt < 2; ++nt) {
                     const int d = warp * 64 + qp * 16 + nt * 8 + jj;
                     uint32_t b0, b1;
-                    if constexpr (KV_MODE == 1) {
-                        const uint32_t x0 = (uint8_t) S.v[c0][d] | ((uint32_t) (uint8_t) S.v[c0 + 1][d] << 8);
-                        const uint32_t x1 = (uint8_t) S.v[c0 + 2][d] | ((uint32_t) (uint8_t) S.v[c0 + 3][d] << 8);
+                    if constexpr (KV_MODE == 1 || KV_MODE == 4) {
+                        const uint32_t x0 = (uint8_t) S.kv.v[c0][d] | ((uint32_t) (uint8_t) S.kv.v[c0 + 1][d] << 8);
+                        const uint32_t x1 = (uint8_t) S.kv.v[c0 + 2][d] | ((uint32_t) (uint8_t) S.kv.v[c0 + 3][d] << 8);
                         b0 = i8x2_to_h2(x0);
                         b1 = i8x2_to_h2(x1);
                     } else {
-                        const __half2 h0 = __halves2half2(S.v[c0][d], S.v[c0 + 1][d]);
-                        const __half2 h1 = __halves2half2(S.v[c0 + 2][d], S.v[c0 + 3][d]);
+                        const __half2 h0 = __halves2half2(S.kv.v[c0][d], S.kv.v[c0 + 1][d]);
+                        const __half2 h1 = __halves2half2(S.kv.v[c0 + 2][d], S.kv.v[c0 + 3][d]);
                         b0 = *reinterpret_cast<const uint32_t*>(&h0);
                         b1 = *reinterpret_cast<const uint32_t*>(&h1);
                     }
@@ -5240,6 +5286,15 @@ bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     const int bytes = (int) sizeof(Smem70<KV_MODE>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
+        if constexpr (KV_MODE == 4) {
+            int major = 0, minor = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            if (major != 7 || minor != 0) return false;
+        }
         if (cudaFuncSetAttribute(prompt_attn_v70_kernel<KV_MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
@@ -8070,7 +8125,24 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4_TC");
             return v != nullptr && v[0] == '1';
         }();
-        if (q4_off || volta || (turing && !q4_tc) || pools.v_q4 == nullptr) return false;
+        if (q4_off || pools.v_q4 == nullptr) return false;
+        if (volta) {
+#if defined(STRATA_PA_VOLTA_BUILD) && !defined(__HIPCC__)
+            static const bool volta_q4 = [] {
+                const char* v = std::getenv("STRATA_PROMPT_ATTN_VOLTA_Q4");
+                return std::strcmp(strata::core::kGeometryName, "flash_next") == 0 &&
+                       v != nullptr && std::strcmp(v, "1") == 0;
+            }();
+            if (volta_q4 && launch70<4>(q, pools, ids, steps, cap, s, attn, n_q, st)) {
+                static std::atomic<bool> reported{false};
+                if (!reported.exchange(true, std::memory_order_relaxed))
+                    std::fprintf(stderr, "strata qsa: Volta Q4 prompt Tensor Core path dispatched\n");
+                return true;
+            }
+#endif
+            return false;
+        }
+        if (turing && !q4_tc) return false;
 #if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
         if (!turing && q4_i8v3_enabled()) {
             if (launch_i8v3_q4(q, pools, ids, steps, cap, s, attn, n_q, st)) return true;
