@@ -645,12 +645,19 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
-__device__ __forceinline__ float swiglu(float gv, float uv, float limit) {   // (ds4_gguf.cu's)
+__device__ __forceinline__ float swiglu(float gv, float uv, float limit, bool match = false) {
     if (limit > 0.0f) {
         gv = fminf(gv, limit);
         uv = fminf(fmaxf(uv, -limit), limit);
     }
-    return __fmul_rn(__fdiv_rn(gv, __fadd_rn(1.0f, expf(-gv))), uv);
+    // Reduce the rounding difference between host expf and the device's expf.
+    // Double exp rounded to float is still library-dependent near a midpoint.
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+    const float ex = match ? (float)exp(-(double)gv) : expf(-gv);
+#else
+    const float ex = expf(-gv);
+#endif
+    return __fmul_rn(__fdiv_rn(gv, __fadd_rn(1.0f, ex)), uv);
 }
 __device__ __forceinline__ bool group(const Args& a, int grp, const uint8_t*& blob, int& m0, int& m1) {
     if (a.grp_ptr == nullptr) {
@@ -735,7 +742,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
             for (int i = 0; i < NE; ++i)
                 if (i < ne) {
                     const float gv = lanes_sum<RW>(ag[i]), uv = lanes_sum<RW>(au[i]);
-                    if (lane == 0) a.h[(size_t) es[i] * a.n_ff + row] = swiglu(gv, uv, a.limit);
+                    if (lane == 0) a.h[(size_t) es[i] * a.n_ff + row] = swiglu(gv, uv, a.limit, a.match_exp);
                 }
         }
     }
@@ -4404,7 +4411,10 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
 #endif
     if (is_tq(a.tg)) return tq::gate_up(a, groups, ne_max, s);
     if (a.n_embd % 256 != 0 || a.n_ff % (kWarps * kGuRW) != 0) return false;
-#define GU_(T) gu_ne<T>(a, groups, ne_max, s)
+    static const bool match = std::getenv("DS4_EXACT_LANE") && std::atoi(std::getenv("DS4_EXACT_LANE")) != 0;
+    Args args = a;
+    args.match_exp = match;
+#define GU_(T) gu_ne<T>(args, groups, ne_max, s)
     DS4_IQ_SWITCH(a.tg, GU_)
 #undef GU_
     return true;

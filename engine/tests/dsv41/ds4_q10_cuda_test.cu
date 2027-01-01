@@ -4,6 +4,7 @@
 //   2. CUDA engram_dequant & engram_dequant_tok for all 3 formats: BF16 (fmt=4), Q8_0 (fmt=5), IQ4_NL (fmt=2)
 
 #include "ds4_gguf.cuh"
+#include "ds4_gguf_cpu.hpp"
 #include "ds4_iq.cuh"
 #include "ds4_kernels.cuh"
 #include "ds4_q10_cpu.hpp"
@@ -924,6 +925,141 @@ void test_sparse_attn_partial_tile_finite() {
     std::printf("  [PASS] sparse_attn partial-tile finiteness & accuracy (#11671)\n");
 }
 
+#if !defined(STRATA_USE_HIP)
+// Exercise a pair and an odd tail in 32-row jobs, including nonzero offsets.
+// Call each CUDA projection separately so this also runs on homogeneous packs.
+void test_exact_lane(int gate) {
+    namespace gg = strata::ds4::gguf;
+    namespace iq = strata::ds4::gguf::iq;
+    constexpr int D = 512, F = 256, T = 3;
+    gg::IqCpu fmt;
+    std::string why;
+    if (!gg::iq_cpu_fmt(gate, gate, D, F, fmt, why)) {
+        CHECK(false, "CPU gate format: %s", why.c_str());
+        return;
+    }
+    const size_t gu = F * fmt.gu_row, bytes = 2 * gu + gg::mx_bytes(D, F);
+    uint8_t* blob;
+    unsigned long long* plan;
+    float *x, *h, *out, *weight;
+    CK(cudaMallocManaged(&blob, bytes));
+    CK(cudaMallocManaged(&plan, 8 * sizeof(*plan)));
+    CK(cudaMallocManaged(&weight, 8 * sizeof(float)));
+    CK(cudaMallocManaged(&x, T * D * sizeof(float)));
+    CK(cudaMallocManaged(&h, T * F * sizeof(float)));
+    CK(cudaMallocManaged(&out, T * D * sizeof(float)));
+    std::mt19937 rng(1214 + gate);
+    for (size_t i = 0; i < bytes; ++i) blob[i] = uint8_t(rng());
+    const int block = iq::block_bytes(gate);
+    const uint16_t scale = strata::kernels::f16_from_f32(0.0009765625f);
+    for (size_t i = 0; i < 2 * gu; i += block)
+        std::memcpy(blob + i + (gate == iq::kQ3_K ? block - 2 : 0), &scale, 2);
+    for (size_t i = 2 * gu; i < bytes; i += gg::kMxBytes) blob[i] = uint8_t(119 + rng() % 4);
+    for (int i = 0; i < T * D; ++i) x[i] = float(int(rng() % 201) - 100) / 128;
+    plan[0] = reinterpret_cast<unsigned long long>(blob);
+    weight[0] = 1.0f;
+    gg::x3::MoeArgs a{};
+    a.k = 1; a.n_embd = D; a.n_ff = F; a.plan_ptr = plan; a.plan_w = weight;
+    a.lay.fmt = gg::kFmtMXFP4;
+    a.lay.trellis[1] = gu;
+    a.lay.trellis[2] = 2 * gu;
+    const int errors = gg::launch_errors();
+    for (int t = 0; t < T; ++t) {
+        a.lay.K[0] = a.lay.K[1] = a.lay.K[2] = gate;
+        gg::moe_gate_up(a, x + t * D, h + t * F, nullptr);
+        a.lay.K[0] = a.lay.K[1] = a.lay.K[2] = gg::kTypeMXFP4;
+        gg::moe_down(a, h + t * F, nullptr, out + t * D, nullptr);
+    }
+    CK(cudaDeviceSynchronize());
+    CHECK(gg::launch_errors() == errors, "launch errors: %s", iq::name(gate));
+    std::vector<uint8_t> q(T * fmt.act_bytes), act(T * gg::mx_act_bytes(F));
+    std::vector<float> ff(T * F), cpu(T * D);
+    const void *xq[T], *hq[T];
+    float *rows[T], *yp[T];
+    for (int i = 0; i < T; ++i) {
+        gg::iq_cpu_quant(fmt.gu_act, x + i * D, D, q.data() + i * fmt.act_bytes);
+        xq[i] = q.data() + i * fmt.act_bytes;
+        rows[i] = ff.data() + i * F;
+    }
+    for (int r = 0; r < F; r += 32)
+        gg::iq_cpu_gate_up(fmt, blob, blob + gu, xq, T, rows, r, r + 32, 0.f);
+    CHECK(!std::memcmp(ff.data(), h, T * F * sizeof(float)), "CPU/CUDA gate: %s", iq::name(gate));
+    for (int i = 0; i < T; ++i) {
+        uint8_t* dst = act.data() + i * gg::mx_act_bytes(F);
+        gg::mx_quant(h + i * F, F, dst);
+        hq[i] = dst;
+    }
+    for (int r = 0; r < D; r += 32) {
+        for (int i = 0; i < T; ++i) yp[i] = cpu.data() + i * D + r;
+        gg::mx_rows(blob + 2 * gu, gg::mx_row_bytes(F), F, r, r + 32, hq, T, yp);
+    }
+    CHECK(!std::memcmp(cpu.data(), out, T * D * sizeof(float)), "CPU/CUDA down: %s", iq::name(gate));
+    CK(cudaFree(blob)); CK(cudaFree(plan)); CK(cudaFree(weight));
+    CK(cudaFree(x)); CK(cudaFree(h)); CK(cudaFree(out));
+}
+
+// Feed the same expert vectors to the final reduction with all 256 CPU masks.
+// Unused parts are poison. A subtotal for picks 0 and 2 would turn 2^24 + 1
+// - 2^24 into 1. Also check the old CPU subtotal and an absent CPU row.
+void test_plan_sum() {
+    namespace gg = strata::ds4::gguf;
+    constexpr int D = 256, T = 16, S = 8;
+    unsigned long long* plan;
+    float *gpu, *cpu, *out, *weights, *shared;
+    int* flags;
+    CK(cudaMallocManaged(&plan, T * S * sizeof(*plan)));
+    CK(cudaMallocManaged(&weights, T * S * sizeof(float)));
+    CK(cudaMallocManaged(&gpu, T * S * D * sizeof(float)));
+    CK(cudaMallocManaged(&cpu, T * S * D * sizeof(float)));
+    CK(cudaMallocManaged(&shared, T * D * sizeof(float)));
+    CK(cudaMallocManaged(&flags, T * sizeof(int)));
+    CK(cudaMallocManaged(&out, T * D * sizeof(float)));
+    gg::x3::WinArgs a{};
+    a.T = T; a.k = S; a.n_embd = D; a.part = gpu; a.cpu_part = cpu;
+    a.cpu_flag = flags; a.plan_ptr = plan; a.plan_w = weights;
+    a.sh_out = shared; a.out = out; a.out_stride = D; a.cpu_stride = D;
+    const float v[S] = {16777216.f, 1.f, -16777216.f, 2.25f, -1.f, 3.f, -.75f, 1.125f};
+    for (int base = 0; base < 256; base += T) {
+        for (int t = 0; t < T; ++t) {
+            const int mask = base + t;
+            flags[t] = mask ? gg::kCpuPlan | mask : 0;
+            for (int i = 0; i < S; ++i) {
+                const int e = t * S + i;
+                const bool on_cpu = mask & (1 << i);
+                plan[e] = on_cpu ? 0 : reinterpret_cast<unsigned long long>(gpu + e * D);
+                weights[e] = i < 3 ? 1.f : (i + t + 1) / 11.f;
+                for (int r = 0; r < D; ++r) {
+                    shared[t * D + r] = r / 1024.f;
+                    gpu[e * D + r] = on_cpu ? NAN : v[i];
+                    cpu[e * D + r] = on_cpu ? v[i] : NAN;
+                }
+            }
+        }
+        gg::win_experts_finish(a, nullptr);
+        CK(cudaDeviceSynchronize());
+        for (int t = 0; t < T; ++t) {
+            float sum = 0;
+            for (int i = 0; i < S; ++i) sum = std::fma(weights[t * S + i], v[i], sum);
+            for (int r = 0; r < D; ++r)
+                CHECK(out[t * D + r] == sum + shared[t * D + r], "plan mask %d row %d", base + t, r);
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        flags[t] = t % 2;
+        for (int i = 0; i < S; ++i) plan[t * S + i] = 0;
+        for (int r = 0; r < D; ++r) cpu[t * D + r] = t + 1.f;
+    }
+    gg::win_experts_finish(a, nullptr);
+    CK(cudaDeviceSynchronize());
+    for (int t = 0; t < T; ++t)
+        for (int r = 0; r < D; ++r)
+            CHECK(out[t * D + r] == (flags[t] ? t + 1.f : 0.f) + shared[t * D + r], "subtotal row %d", t);
+    CK(cudaFree(plan)); CK(cudaFree(weights)); CK(cudaFree(gpu)); CK(cudaFree(cpu));
+    CK(cudaFree(shared)); CK(cudaFree(flags)); CK(cudaFree(out));
+    std::printf("checked 256 CPU pick masks and legacy subtotals\n");
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -940,6 +1076,14 @@ int main(int argc, char** argv) {
     test_cuda_engram_3formats();
     test_cuda_q5k_and_wmma();
     test_sparse_attn_partial_tile_finite();
+#if !defined(STRATA_USE_HIP)
+    test_plan_sum();
+    if (strata::ds4::gguf::exact_lane_enabled()) {
+        namespace iq = strata::ds4::gguf::iq;
+        for (int gate : {iq::kIQ2_XS, iq::kIQ2_XXS, iq::kIQ2_S, iq::kIQ3_XXS, iq::kIQ3_S, iq::kQ3_K})
+            test_exact_lane(gate);
+    }
+#endif
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
         return 1;

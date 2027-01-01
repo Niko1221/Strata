@@ -1633,6 +1633,12 @@ struct Model::Impl {
     // answers in resps with the CPU lane's part, and the device waits for the answer only before the expert sum
     Req* reqs = nullptr;
     Resp* resps = nullptr;
+    // The response's sequence protects this slot too. Only read entries
+    // whose bit is set for this response; unused rows may contain old data.
+    float* plan_parts = nullptr;
+    float* plan_slot(unsigned slot) const {
+        return plan_parts + (size_t)slot * kWin * kPicks * g.dim;
+    }
     unsigned seq_issued = 0;
     std::atomic<int> layer_of[kRing];
     std::thread service;
@@ -3108,6 +3114,8 @@ struct Model::Impl {
     // ---- loading
     bool load(const Options& opt, std::string& err) {
         o = opt;
+        const bool exact = env_tri("DS4_EXACT_LANE") == 1;
+        const bool ordered = env_tri("DS4_PLAN_SUM") == 1;
         const double t0 = now_ms();
         if (!o.model.empty()) {
             if (!pk.load_direct(o, err)) return false;
@@ -3115,6 +3123,22 @@ struct Model::Impl {
             if (!pk.load(o.pack, err)) return false;
         }
         g.from(pk);
+        if (exact || ordered) {
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+            if (!pk.gguf || sync_decode || !moe_token_path || o.gpu_mode == "peer" || std::getenv("DS4_LANE_SKIP")) {
+                err = "DS4_EXACT_LANE / DS4_PLAN_SUM require asynchronous GGUF decode without peer experts or lane skipping";
+                return false;
+            }
+            if (exact && (env_tri("DS4_IQ_Q8K") != 1 || !gg::exact_lane_enabled() || !gg::mx_tier_ok(gg::kMxAvx2) ||
+                          g.dim % 256 || g.ff % 256)) {
+                err = "DS4_EXACT_LANE requires DS4_IQ_Q8K=1, GCC x86-64 with AVX2/FMA/F16C and whole 256-value blocks";
+                return false;
+            }
+#else
+            err = "DS4_EXACT_LANE / DS4_PLAN_SUM are only implemented for CUDA";
+            return false;
+#endif
+        }
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
             err = (!o.model.empty() ? o.model : (o.pack + "/ds4.txt")) + ": incomplete geometry";
             return false;
@@ -3189,6 +3213,14 @@ struct Model::Impl {
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
             d.id = ids[i];
+            if (exact) {
+                cudaDeviceProp prop{};
+                CK(cudaGetDeviceProperties(&prop, d.id));
+                if (prop.major != 8 || prop.minor != 9) {
+                    err = "DS4_EXACT_LANE currently covers SM89 only";
+                    return false;
+                }
+            }
             CK(cudaSetDevice(d.id));
             CK(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
@@ -4222,6 +4254,22 @@ struct Model::Impl {
             c_accd.resize((size_t) NH * S * DQ * (E / NH));
             c_yd.resize(S * E);
         }
+        if (exact || ordered) {
+            for (const Layer& l : L) {
+                if (l.nm != 1 || l.lay.fmt != gg::kFmtMXFP4) {
+                    err = l.name + "DS4_EXACT_LANE / DS4_PLAN_SUM require a single GPU per GGUF layer";
+                    return false;
+                }
+                // The MXFP4 drafter proposes tokens; this check covers the verifying model.
+                if (!exact || (l.mtp && gg::mx_experts(l.lay))) continue;
+                const int down = gg::expert_type(l.lay, 2);
+                if (!gg::exact_lane_type(gg::expert_type(l.lay, 0)) ||
+                    !(down == gg::kTypeMXFP4 || gg::exact_lane_type(down))) {
+                    err = l.name + "DS4_EXACT_LANE supports IQ2_XXS/XS/S, IQ3_XXS/S, Q3_K and MXFP4 down";
+                    return false;
+                }
+            }
+        }
         // #11365: When DS4_STREAM=1 is opted in on a first run, probe CPU-RAM vs PCIe H2D before
         // reserving streaming staging VRAM or shrinking hot VRAM expert slots for recent_n.
         probe_stream_before_place();
@@ -4229,6 +4277,10 @@ struct Model::Impl {
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
         if (!load_experts(err)) return false;
+        if (exact && NH != 1) {
+            err = "DS4_EXACT_LANE requires unsplit CPU experts (DS4_COPY_NUMA=1)";
+            return false;
+        }
         if (pk.gguf) make_pools();
         if (chunk > 0) {
             // the CPU lane's parts pinned (the chunks stream them to the GPUs by DMA), each layer's virtual slots
@@ -4351,6 +4403,17 @@ struct Model::Impl {
             }
             host_allocs.push_back(m);
             resps = (Resp*) m;
+            if (ordered) {
+                static_assert((1 << kPicks) == gg::kCpuPlan);
+                const size_t bytes = (size_t)kRing * kWin * kPicks * g.dim * sizeof(float);
+                if (cudaHostAlloc(&m, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                    err = "host-mapped memory for GGUF expert outputs in plan order";
+                    return false;
+                }
+                host_allocs.push_back(m);
+                plan_parts = (float*)m;
+                std::fprintf(stderr,"ds4: plan-order CPU contributions: %zu bytes\n",bytes);
+            }
             std::memset((void*) reqs, 0, sizeof(Req) * kRing);
             std::memset((void*) resps, 0, sizeof(Resp) * kRing);
             for (auto& x : layer_of) x.store(-1);
@@ -11102,6 +11165,7 @@ struct Model::Impl {
                 // the window's CPU-lane picks by expert (up to 8 tokens an entry), their weights by entry row
                 float wv[kWin * kPicks];
                 int tok_of[kWin * kPicks];
+                int pick_of[kWin * kPicks];
                 int nslots = 0;
                 std::vector<std::pair<int, int>> picks;   // (expert, t * kPicks + i), CPU-lane only
                 if (trace_f != nullptr && !l.mtp) {   // DS4_TRACE=file: one record a route request: u8 layer, u8 T, T x k int16 expert ids
@@ -11224,6 +11288,7 @@ struct Model::Impl {
                         const int t = picks[a].second / kPicks, i = picks[a].second % kPicks;
                         en.tok[en.n++] = t;
                         tok_of[nslots] = t;
+                        pick_of[nslots] = i;
                         wv[nslots] = r.w[t][i];
                         ++nslots;
                         ++a;
@@ -11254,7 +11319,15 @@ struct Model::Impl {
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
                     const int D = g.dim;
-                    for (int t = 0; t < T; ++t) {
+                    if (plan_parts) {
+                        float* base = plan_slot(next % kRing);
+                        for (int sl = 0; sl < nslots; ++sl) {
+                            const int t = tok_of[sl], i = pick_of[sl];
+                            std::memcpy(base + (size_t)(t * kPicks + i) * D,
+                                        c_yd.data() + (size_t)sl * D, D * sizeof(float));
+                            rp.cpu[t] |= gg::kCpuPlan | (1 << i);
+                        }
+                    } else for (int t = 0; t < T; ++t) {
                         bool any = false;
                         for (int sl = 0; sl < nslots; ++sl) any = any || tok_of[sl] == t;
                         if (!any) continue;
@@ -16487,6 +16560,7 @@ struct Model::Impl {
                 ma.plan_ptr = d.plan_ptr;
                 ma.plan_w = d.rw;
                 ma.cpu_part = lead ? resps[slot].part[0] : nullptr;
+                if (lead && plan_parts) ma.cpu_part = plan_slot(slot);
                 ma.cpu_flag = lead ? &resps[slot].cpu[0] : nullptr;
                 ma.lay = lay;
                 ma.k = l.k_exp;
@@ -16552,6 +16626,7 @@ struct Model::Impl {
                 wa.plan_ptr = d.plan_ptr;
                 wa.plan_w = d.rw;
                 wa.cpu_part = lead ? &resps[slot].part[0][0] : nullptr;
+                if (lead && plan_parts) wa.cpu_part = plan_slot(slot);
                 wa.cpu_stride = kMaxDim;
                 wa.cpu_flag = lead ? resps[slot].cpu : nullptr;
                 wa.wait_ptr = lead ? &resps[slot].seq : nullptr;

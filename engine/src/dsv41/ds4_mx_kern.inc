@@ -52,7 +52,7 @@ MXK_ATTR inline __m256i pair_dot(__m256i a1, __m256i a2, __m256i x1, __m256i x2)
 #endif
 }
 
-template <int N>
+template <int N, bool Warp = false>
 MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* const* act, float* const* y,
                             const float* e8, int pf) {
     const __m256i lut = _mm256_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,   //
@@ -70,8 +70,7 @@ MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, 
     }
     for (int r = r0; r < r1; ++r) {
         const uint8_t* p = w + (size_t) r * rb;
-        __m256 acc[N];
-        for (int i = 0; i < N; ++i) acc[i] = _mm256_setzero_ps();
+        __m256 acc[Warp ? 4 : 1][N] = {};
         for (int G = 0; G < ng; ++G, p += 8 * kBlockBytes) {
             if (pf > 0) _mm_prefetch((const char*) p + pf, _MM_HINT_T0);
             const __m256 dw = group_dw(p, e8);
@@ -99,10 +98,20 @@ MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, 
                                             _mm256_loadu_si256((const __m256i*) (x + 224)));
                 const __m256i u = _mm256_hadd_epi32(_mm256_hadd_epi32(s0, s1), _mm256_hadd_epi32(s2, s3));
                 const __m256i tot = _mm256_add_epi32(u, _mm256_loadu_si256((const __m256i*) (xc[i] + 8 * G)));
-                acc[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot), _mm256_mul_ps(dw, _mm256_loadu_ps(xd[i] + 8 * G)), acc[i]);
+                __m256& a = acc[Warp ? G & 3 : 0][i];
+                a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot), _mm256_mul_ps(dw, _mm256_loadu_ps(xd[i] + 8 * G)), a);
             }
         }
-        for (int i = 0; i < N; ++i) y[i][r - r0] = hsum256(acc[i]);
+        for (int i = 0; i < N; ++i) {
+            __m256 a = acc[0][i];
+            if constexpr (Warp) {
+                // CUDA sums 32 lanes at offsets 16, 8, 4, 2, 1. Undo the
+                // even/odd block permutation before the last three stages.
+                a = _mm256_add_ps(_mm256_add_ps(a, acc[2][i]), _mm256_add_ps(acc[1][i], acc[3][i]));
+                a = _mm256_permutevar8x32_ps(a, _mm256_setr_epi32(0,4,1,5,2,6,3,7));
+            }
+            y[i][r - r0] = hsum256(a);
+        }
     }
 }
 

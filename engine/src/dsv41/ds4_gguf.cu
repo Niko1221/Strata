@@ -1128,12 +1128,16 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
     if (r >= a.n_embd) return;
     float m = 0.0f;
     const int base = t * 8;
+    const int cpu = a.cpu_flag != nullptr ? a.cpu_flag[t] : 0;
     for (int i = 0; i < a.k; ++i) {
         const int e = base + i;
-        const float pi = a.plan_ptr[e] != 0ull ? a.part[(size_t) e * a.n_embd + r] : 0.0f;
+        const size_t pos = (size_t)e * a.n_embd + r;
+        float pi = 0.0f;
+        if (a.plan_ptr[e] != 0ull) pi = a.part[pos];
+        else if ((cpu & kCpuPlan) && (cpu & (1 << i))) pi = a.cpu_part[pos];
         m = __fmaf_rn(a.plan_w[e], pi, m);
     }
-    if (a.cpu_flag != nullptr && a.cpu_flag[t]) m = __fadd_rn(m, a.cpu_part[(size_t) t * a.cpu_stride + r]);
+    if (cpu && !(cpu & kCpuPlan)) m = __fadd_rn(m, a.cpu_part[(size_t) t * a.cpu_stride + r]);
     const float sh = a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f;
     a.out[(size_t) t * a.out_stride + r] = __fadd_rn(m, sh);
 }
