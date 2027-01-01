@@ -143,13 +143,15 @@ inline uint64_t resolve_slot_host_kv_bytes(bool direct_slot_on, uint64_t allocat
 }
 
 #ifdef STRATA_Q4_LITE
-/// The RAM the engine still takes after the slots are carved.  Where the arena, the --conversation-cache-mib budget and
-/// the reserve all fit, both are counted.  On a tighter box the arena alone is, as long as the available RAM covers
-/// `arena_need`, what its load asks for (UINT64_MAX: no arena is loaded).  The cache then parks within the RAM left.
+/// The RAM the engine still takes after the slots are carved. The cache budget is counted when the arena estimate,
+/// cache and reserve fit. On a tighter box the cache parks within the RAM left, and the arena is counted only if its
+/// load fits within the available RAM. An `arena_need` of UINT64_MAX means the engine will load no RAM arena.
 inline uint64_t slot_ram_later_bytes(uint64_t available, uint64_t arena, uint64_t conversation_cache, uint64_t reserve,
                                      uint64_t arena_need) noexcept {
-    if (available >= arena + conversation_cache + reserve) return arena + conversation_cache;
-    return available >= arena_need ? arena : 0;
+    const bool arena_loads = arena_need != UINT64_MAX;
+    if (available >= arena + conversation_cache + reserve)
+        return (arena_loads ? arena : 0) + conversation_cache;
+    return arena_loads && available >= arena_need ? arena : 0;
 }
 #endif
 
