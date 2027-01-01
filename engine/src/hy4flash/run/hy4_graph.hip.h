@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <fstream>
@@ -12,7 +14,17 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define HY4_HOST_SPIN_PAUSE() _mm_pause()
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define HY4_HOST_SPIN_PAUSE() __asm__ __volatile__("yield" ::: "memory")
+#else
+#define HY4_HOST_SPIN_PAUSE() std::this_thread::yield()
+#endif
 
 #include "hy4_cpu_experts.h"
 #include "hy4_engram.h"
@@ -27,6 +39,7 @@
 #if !HY4_CUDA
 #include "hy4_wmma_indexer.hip.h"
 #include "hy4_flash_mla_unabs.hip.h"
+#include "strata/kernels/rdna3_wddm_guard.hpp"
 #endif
 #ifdef STRATA_HY4_DISTRIBUTED
 #include "hy4_remote_experts.hip.h"
@@ -116,6 +129,147 @@ __global__ void k_split_kvb(const uint8_t* __restrict__ W, __half* __restrict__ 
     __half* dst = j < 192 ? wk + ((size_t)h * 192 + j) * 512 : wv + ((size_t)h * 256 + (j - 192)) * 512;
     for (int k = threadIdx.x; k < 512; k += blockDim.x) dst[k] = __float2half(skd::sk_weight<FMT>(rp + (size_t)(k >> 8) * SB, k & 255));
 }
+
+// Compute-queue D2D copy for dfly_capture inside HIP/CUDA Graphs (avoids SDMA memcpy nodes splitting WDDM graph submissions).
+__global__ void __launch_bounds__(256) k_dfly_cap_copy(
+    int32_t* __restrict__ dst_keys, const int32_t* __restrict__ src_keys, int n_key_elems,
+    int32_t* __restrict__ dst_nk, const int32_t* __restrict__ src_nk, int nr) {
+    const int idx = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    for (int i = idx; i < n_key_elems; i += (int)gridDim.x * 256) dst_keys[i] = src_keys[i];
+    if (idx < nr) dst_nk[idx] = src_nk[idx];
+}
+
+#if !HY4_CUDA && HY4_HAS_GRAPHS
+// Zero-Doorbell Monolithic 42-Layer Hybrid HIP Graph shared state (0 SDMA memcpy nodes, 0 mid-step hipEventSynchronize).
+struct alignas(64) HybDoorbellShared {
+    alignas(64) volatile uint32_t req_seq, seg_done_seq;
+    volatile int32_t cur_ml, cur_T;
+    alignas(64) volatile uint32_t ack_seq, stall_flag;
+    alignas(64) uint8_t use_mask[8 * 16];
+    alignas(64) float z_in[8 * 1536], z_cpu[8 * 1536];
+    alignas(64) int32_t layer_idx[41][8 * 16];
+    alignas(64) float layer_w[41][8 * 16];
+};
+
+struct HybDoorbellDevState {
+    uint32_t seq_counter, seg_counter, layer_req_seq[41];
+};
+
+__device__ __forceinline__ void hy4_doorbell_nap() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_s_sleep(1);
+#endif
+}
+
+// Classify routed experts for layer `ml` inside the captured HIP Graph; skips z_in write & doorbell when n_cpu == 0.
+__global__ void __launch_bounds__(256) k_hyb_doorbell_plan_and_ring(
+    int ml, int T, int tail_skip, const ExpertDev* __restrict__ base_ex, const uint8_t* __restrict__ tier_ge2,
+    const int32_t* __restrict__ moe_idx, const float* __restrict__ moe_w, const float* __restrict__ z_f,
+    HybDoorbellShared* __restrict__ bell, HybDoorbellDevState* __restrict__ st_dev) {
+    __shared__ int32_t s_idx[128];
+    __shared__ uint8_t s_miss[128];
+    __shared__ int s_has_cpu;
+    const int tid = (int)threadIdx.x, P = T * 16;
+    int32_t eid = -1;
+    uint8_t miss = 0;
+    if (tid < P) {
+        eid = moe_idx[tid];
+        bell->layer_idx[ml][tid] = eid;
+        bell->layer_w[ml][tid] = moe_w[tid];
+        if (eid >= 0 && eid < 512 && base_ex[eid].pad != 0 && tier_ge2[eid] != 0) miss = 1;
+        s_idx[tid] = eid; s_miss[tid] = miss;
+    }
+    if (tid == 0) s_has_cpu = 0;
+    __syncthreads();
+    if (tail_skip > 0 && tid < P && s_miss[tid]) {
+        int minr = 99;
+        for (int j = 0; j < P; ++j) if (s_idx[j] == eid && (j & 15) < minr) minr = j & 15;
+        if (minr >= tail_skip) s_miss[tid] = 0;
+    }
+    if (tid < P) {
+        const uint8_t m = s_miss[tid];
+        bell->use_mask[tid] = m;
+        if (m) s_has_cpu = 1;
+    }
+    __syncthreads();
+    if (s_has_cpu) {
+        const int n4 = (T * 1536) >> 2;
+        const float4* src = reinterpret_cast<const float4*>(z_f);
+        float4* dst = reinterpret_cast<float4*>(bell->z_in);
+        for (int i = tid; i < n4; i += 256) dst[i] = src[i];
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            bell->cur_ml = ml; bell->cur_T = T;
+            __threadfence_system();
+            const uint32_t req = st_dev->seq_counter + 1u;
+            st_dev->seq_counter = req; st_dev->layer_req_seq[ml] = req;
+            *(volatile uint32_t*)&bell->req_seq = req;
+            __threadfence_system();
+        }
+    } else if (tid == 0) {
+        st_dev->layer_req_seq[ml] = 0u;
+    }
+}
+
+// Single-CTA WDDM-safe wait + fused zout_f += z_cpu + fp16 conversion -> z_h (0 SDMA memcpy nodes).
+__global__ void __launch_bounds__(256) k_hyb_doorbell_wait_add_f2h(
+    int ml, int T, float* __restrict__ zout_f, __half* __restrict__ z_h,
+    HybDoorbellShared* __restrict__ bell, const HybDoorbellDevState* __restrict__ st_dev) {
+    __shared__ uint32_t s_want;
+    __shared__ int s_stalled;
+    const int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        const uint32_t want = st_dev->layer_req_seq[ml];
+        s_want = want;
+        int stalled = 0;
+        if (want != 0u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            const uint64_t t0 = (uint64_t)wall_clock64();
+            uint32_t iter = 0;
+            while ((int32_t)(*(const volatile uint32_t*)&bell->ack_seq - want) < 0) {
+                hy4_doorbell_nap();
+                if (strata::kernels::rdna3_spin_expired(t0, iter, (unsigned*)&bell->stall_flag, (unsigned)(ml + 1))) {
+                    stalled = 1; break;
+                }
+            }
+#endif
+            __threadfence_system();
+        }
+        s_stalled = stalled;
+    }
+    __syncthreads();
+    const int n4 = (T * 1536) >> 2;
+    float4* zf4 = reinterpret_cast<float4*>(zout_f);
+    uint2* zh2 = reinterpret_cast<uint2*>(z_h);
+    const bool add_cpu = (s_want != 0u && !s_stalled);
+    const volatile float* zc = bell->z_cpu;
+    for (int i = tid; i < n4; i += 256) {
+        float4 g = zf4[i];
+        if (add_cpu) {
+            const int b = i << 2;
+            g.x += zc[b + 0]; g.y += zc[b + 1]; g.z += zc[b + 2]; g.w += zc[b + 3];
+        } else {
+            g.x += 0.0f; g.y += 0.0f; g.z += 0.0f; g.w += 0.0f;
+        }
+        zf4[i] = g;
+        const __half2 h0 = __halves2half2(__float2half(g.x), __float2half(g.y));
+        const __half2 h1 = __halves2half2(__float2half(g.z), __float2half(g.w));
+        zh2[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    }
+}
+
+__global__ void __launch_bounds__(32) k_hyb_doorbell_seg_done(
+    HybDoorbellShared* __restrict__ bell, HybDoorbellDevState* __restrict__ st_dev) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const uint32_t s = st_dev->seg_counter + 1u;
+        st_dev->seg_counter = s;
+        *(volatile uint32_t*)&bell->seg_done_seq = s;
+        __threadfence_system();
+    }
+}
+#endif
 
 static void save_npy_f32(const std::string& path, const float* d, const std::vector<int64_t>& shape) {
     std::string sh = "(";
@@ -317,8 +471,14 @@ public:
         cap_rows = nr;
         cap_list[d] = use_list;
         if (use_list) {
-            HCK(hipMemcpyAsync(dkeys[d], keys + (size_t)r0 * index_topk, (size_t)nr * index_topk * 4, hipMemcpyDeviceToDevice, st));
-            HCK(hipMemcpyAsync(dnkc[d], nkeys + r0, (size_t)nr * 4, hipMemcpyDeviceToDevice, st));
+            if (capturing) {
+                const int n_el = nr * index_topk;
+                hipLaunchKernelGGL(k_dfly_cap_copy, dim3((n_el + 255) / 256), dim3(256), 0, st,
+                                   dkeys[d], keys + (size_t)r0 * index_topk, n_el, dnkc[d], nkeys + r0, nr);
+            } else {
+                HCK(hipMemcpyAsync(dkeys[d], keys + (size_t)r0 * index_topk, (size_t)nr * index_topk * 4, hipMemcpyDeviceToDevice, st));
+                HCK(hipMemcpyAsync(dnkc[d], nkeys + r0, (size_t)nr * 4, hipMemcpyDeviceToDevice, st));
+            }
         }
     }
 
@@ -2123,9 +2283,59 @@ public:
 #if HY4_HAS_GRAPHS
     struct CgKey {
         int T, is_tree, use_list, s_causal, s_swa, score_grid, dfly_cap, route_now, nof, kv_is_host, kv_q8, slots_sparse, engram_ready, hyb, n_peers;
-        int lin_gemv_max, moe_dec_max, int8_mma, dp4a, mla_ws_gen;
+        int lin_gemv_max, moe_dec_max, int8_mma, dp4a, mla_ws_gen, doorbell_hyb, tail_skip;
         bool operator==(const CgKey& o) const { return std::memcmp(this, &o, sizeof(CgKey)) == 0; }
     };
+#if !HY4_CUDA
+    HybDoorbellShared* h_hyb_bell = nullptr;
+    HybDoorbellShared* d_hyb_bell = nullptr;
+    HybDoorbellDevState* d_hyb_bell_state = nullptr;
+    uint8_t* d_hyb_tier_ge2 = nullptr;
+    std::vector<float> hyb_db_zin_wb;
+    std::vector<float> hyb_db_zcpu_wb;
+    uint32_t hyb_db_served_seq = 0;
+    uint32_t hyb_db_want_seg = 0;
+    int hyb_db_max_T = 1;
+    bool hyb_doorbell_ready = false;
+    bool hyb_doorbell_disabled = false;
+
+    bool hyb_doorbell_active(int T = 1) const {
+        return hyb_doorbell_ready && !hyb_doorbell_disabled && hyb && !has_cold && peer_runs.empty() && T >= 1 && T <= hyb_db_max_T;
+    }
+    void hyb_doorbell_destroy() {
+        if (h_hyb_bell) { (void)hipHostFree(h_hyb_bell); h_hyb_bell = nullptr; d_hyb_bell = nullptr; }
+        if (d_hyb_bell_state) { (void)hipFree(d_hyb_bell_state); d_hyb_bell_state = nullptr; }
+        if (d_hyb_tier_ge2) { (void)hipFree(d_hyb_tier_ge2); d_hyb_tier_ge2 = nullptr; }
+        hyb_db_zin_wb.clear(); hyb_db_zcpu_wb.clear(); hyb_doorbell_ready = false;
+    }
+    void hyb_doorbell_init() {
+        hyb_doorbell_destroy();
+        if (!hyb || has_cold || !peer_runs.empty() || !cuda_graph_on) return;
+        if (const char* db_env = getenv("HY4_HIP_DOORBELL"); db_env && atoi(db_env) == 0) return;
+        const char* mt_env = getenv("HY4_HIP_DOORBELL_MAX_T");
+        hyb_db_max_T = mt_env ? std::max(1, std::min(8, atoi(mt_env))) : 1;
+        void *hp = nullptr, *dp = nullptr;
+        if (hipHostMalloc(&hp, sizeof(HybDoorbellShared), hipHostMallocMapped) != hipSuccess || !hp) { (void)hipGetLastError(); return; }
+        std::memset(hp, 0, sizeof(HybDoorbellShared));
+        if (hipHostGetDevicePointer(&dp, hp, 0) != hipSuccess || !dp) { (void)hipGetLastError(); (void)hipHostFree(hp); return; }
+        h_hyb_bell = reinterpret_cast<HybDoorbellShared*>(hp);
+        d_hyb_bell = reinterpret_cast<HybDoorbellShared*>(dp);
+        if (hipMalloc((void**)&d_hyb_bell_state, sizeof(HybDoorbellDevState)) != hipSuccess || !d_hyb_bell_state) {
+            (void)hipGetLastError(); hyb_doorbell_destroy(); return;
+        }
+        HCK(hipMemset(d_hyb_bell_state, 0, sizeof(HybDoorbellDevState)));
+        std::vector<uint8_t> h_t2(41 * 512, 0);
+        for (size_t i = 0; i < 41 * 512 && i < g.experts.size(); ++i) h_t2[i] = (g.experts[i].tier >= 2) ? 1 : 0;
+        if (hipMalloc((void**)&d_hyb_tier_ge2, 41 * 512) != hipSuccess || !d_hyb_tier_ge2) {
+            (void)hipGetLastError(); hyb_doorbell_destroy(); return;
+        }
+        HCK(hipMemcpy(d_hyb_tier_ge2, h_t2.data(), 41 * 512, hipMemcpyHostToDevice));
+        hyb_db_zin_wb.assign((size_t)hyb_db_max_T * 1536, 0.0f);
+        hyb_db_zcpu_wb.assign((size_t)hyb_db_max_T * 1536, 0.0f);
+        hyb_db_served_seq = 0; hyb_db_want_seg = 0; hyb_doorbell_ready = true;
+        fprintf(stderr, "[hybrid] HIP zero-doorbell monolithic graph ready (max_T=%d)\n", hyb_db_max_T);
+    }
+#endif
     struct CgEntry {
         CgKey key;
         hipGraphExec_t g_l0 = nullptr;       // embed + L0 (or all 42 layers when !engram_ready && !hyb && n_peers==0)
@@ -2150,6 +2360,9 @@ public:
     }
     void cleanup_extra_host_() {
         sc_free();
+#if !HY4_CUDA
+        hyb_doorbell_destroy();
+#endif
         if (d_pf_gpu_masks) { (void)hipFree(d_pf_gpu_masks); d_pf_gpu_masks = nullptr; }
         for (const auto& rg : pf_pinned_regs) {
             if (rg.first) { (void)hipHostUnregister(rg.first); (void)hipGetLastError(); }
@@ -3170,6 +3383,9 @@ public:
         }
 #if HY4_CUDA && HY4_MMA
         if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)Tc * 16384, skd::lin_int8_mma() >= 2);
+#endif
+#if !HY4_CUDA
+        hyb_doorbell_init();
 #endif
         if (cuda_graph_on) fprintf(stderr, "[runner] %s Graph capture/replay enabled\n", HY4_CUDA ? "CUDA" : "HIP");
 #endif
@@ -5137,6 +5353,150 @@ public:
 #endif
         HCK(hipGraphLaunch(ex, s));
     }
+#if !HY4_CUDA
+    void cg_emit_layer_doorbell_hyb(int il, int p0, int T, const TreeSpec* tree = nullptr) {
+        const int ml = il - 1;
+        const size_t nz = (size_t)T * 1536;
+        int mo = -1;
+        for (int j = 0; j < 4; ++j) if (emeta.layers[j] == il) mo = j;
+        if (mo >= 0 && engram_ready) engram_layer(mo, il, T);
+        attention_layer(il, p0, T, tree);
+
+        const std::string pm = L(il) + ".mlp";
+        const float* hfn = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_fn");
+        const float* hsc = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_scale");
+        const float* hbs = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_base");
+        hc_pre(x, hfn, hsc, hbs, (const float*)tw(L(il) + ".post_attention_layernorm.weight"), 8, T, cur_h, cur_f);
+
+        const bool xq_cur_ready = g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur != nullptr;
+        if (xq_cur_ready) hipv2::sdot4::quantize_q8_1(st, cur_h, d_xq_cur, HID, T);
+
+        const float* rw = (const float*)tw(pm + ".gate.weight");
+        if (T <= 1) hipLaunchKernelGGL((k_f32_gemv_t<1>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
+        else if (T <= 2) hipLaunchKernelGGL((k_f32_gemv_t<2>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
+        else if (T <= 4) hipLaunchKernelGGL((k_f32_gemv_t<4>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
+        else if (T <= 6) hipLaunchKernelGGL((k_f32_gemv_t<6>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
+        else hipLaunchKernelGGL((k_f32_gemv_t<8>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
+
+        const float* rb = (const float*)tw(pm + ".gate.e_score_correction_bias");
+        const ExpertDev* base_ex = d_experts + (size_t)ml * 512;
+        const uint4* ex_res = (const uint4*)base_ex;
+        if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr, route_prior, ex_res);
+        else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr, route_prior, ex_res);
+
+        if (xq_cur_ready) lin_xq(pm + ".routed_expert_down_proj.weight", d_xq_cur, cur_h, z_f, T);
+        else lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T);
+
+        hipLaunchKernelGGL(k_hyb_doorbell_plan_and_ring, dim3(1), dim3(256), 0, st,
+                           ml, T, tail_skip, base_ex, d_hyb_tier_ge2 + (size_t)ml * 512,
+                           moe_idx, moe_w, z_f, d_hyb_bell, d_hyb_bell_state);
+
+        void* mws = T <= 8 ? moe_ws_dec : moe_ws;
+        hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz);
+        moe_experts(st, g.d_sec4, base_ex, z_h, moe_idx, moe_w, zout_f, T, mws);
+
+        if (g.is_gguf && T == 1 && sdot4_dense_on() && linmulti_m1_on() && d_xq_cur && ml < (int)lm_gguf_sh.size() && lm_gguf_sh[ml].n_jobs > 0) {
+            hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[ml], d_xq_cur, 1);
+        } else if (lm_ok_m(T) && ml < (int)lm_sh.size() && lm_sh[ml].d_jobs) {
+            linear_h_multi(st, lm_sh[ml], cur_h, T);
+        } else if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur) {
+            lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
+            lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3_dec, T);
+        } else {
+            lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);
+            lin(pm + ".shared_experts.up_proj.weight", cur_h, F3_dec, T);
+        }
+        hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3_dec, H1, nz);
+        lin(pm + ".shared_experts.down_proj.weight", H1, F3_dec, T);
+
+        hipLaunchKernelGGL(k_hyb_doorbell_wait_add_f2h, dim3(1), dim3(256), 0, st,
+                           ml, T, zout_f, z_h, d_hyb_bell, d_hyb_bell_state);
+        lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T);
+        hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F2, (const float*)F3_dec,
+                           (const float*)tw(pm + ".combine_output_norm.weight"), x, post, c.rms_eps);
+    }
+
+    // Service in-graph CPU miss doorbells until segment `want_seg` completes; returns false if WDDM spin guard tripped.
+    bool hyb_doorbell_service_segment(uint32_t want_seg) {
+        (void)hipStreamQuery(st);  // Immediate non-blocking WDDM command-buffer flush
+        const double t_seg0 = now_s();
+        auto last_flush = std::chrono::steady_clock::now();
+        uint32_t spins = 0;
+        for (;;) {
+            const uint32_t req = h_hyb_bell->req_seq;
+            if (req != hyb_db_served_seq) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const int ml = (int)h_hyb_bell->cur_ml;
+                const int Tm = (int)h_hyb_bell->cur_T;
+                if (ml >= 0 && ml < 41 && Tm >= 1 && Tm <= 8) {
+                    const size_t nz = (size_t)Tm * 1536;
+                    const size_t np = (size_t)Tm * 16;
+                    std::memcpy(hyb_db_zin_wb.data(), (const void*)h_hyb_bell->z_in, nz * sizeof(float));
+                    uint8_t use_local[128];
+                    int32_t idx_local[128];
+                    float w_local[128];
+                    std::memcpy(use_local, (const void*)h_hyb_bell->use_mask, np);
+                    std::memcpy(idx_local, (const void*)h_hyb_bell->layer_idx[ml], np * sizeof(int32_t));
+                    std::memcpy(w_local, (const void*)h_hyb_bell->layer_w[ml], np * sizeof(float));
+
+                    cpu.submit(ml, Tm, hyb_db_zin_wb.data(), idx_local, w_local, use_local, hyb_db_zcpu_wb.data());
+                    cpu.wait();
+                    std::memcpy((void*)h_hyb_bell->z_cpu, hyb_db_zcpu_wb.data(), nz * sizeof(float));
+
+                    // Record unique CPU misses and warm 9800X3D L3 V-Cache for layer ml+1 during next layer's attention
+                    int pn = 0;
+                    uint8_t seen[512] = {};
+                    for (size_t i = 0; i < np && pn < 64; ++i) {
+                        if (!use_local[i]) continue;
+                        const int e = idx_local[i];
+                        if (e >= 0 && e < 512 && !seen[e]) {
+                            seen[e] = 1;
+                            prev_cpu_miss[ml][pn++] = e;
+                        }
+                    }
+                    prev_cpu_miss_n[ml] = pn;
+                    if (ml + 1 < 41 && prev_cpu_miss_n[ml + 1] > 0) {
+                        cpu.prefetch_experts(ml + 1, prev_cpu_miss[ml + 1], prev_cpu_miss_n[ml + 1]);
+                    }
+                    hipv2::hip_v2_stats().hyb_doorbell_rings.fetch_add(1, std::memory_order_relaxed);
+                }
+                hyb_db_served_seq = req;
+                std::atomic_thread_fence(std::memory_order_release);
+                h_hyb_bell->ack_seq = req;
+                spins = 0;
+                continue;
+            }
+            if ((int32_t)(h_hyb_bell->seg_done_seq - want_seg) >= 0) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (h_hyb_bell->req_seq != hyb_db_served_seq) continue;
+                break;
+            }
+            if (h_hyb_bell->stall_flag != 0u) {
+                const uint32_t sf = h_hyb_bell->stall_flag;
+                (void)hipStreamSynchronize(st);
+                h_hyb_bell->stall_flag = 0u;
+                hyb_doorbell_disabled = true;
+                fprintf(stderr, "[hybrid] HIP doorbell WDDM spin guard tripped at MoE layer %u; falling back cleanly to segmented hybrid graphs\n", sf);
+                return false;
+            }
+            HY4_HOST_SPIN_PAUSE();
+            if ((++spins & 1023u) == 0u) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last_flush > std::chrono::milliseconds(2)) {
+                    last_flush = now;
+                    const hipError_t q = hipStreamQuery(st);
+                    if (q == hipSuccess && (int32_t)(h_hyb_bell->seg_done_seq - want_seg) < 0 && h_hyb_bell->req_seq == hyb_db_served_seq) {
+                        hyb_doorbell_disabled = true;
+                        fprintf(stderr, "[hybrid] HIP doorbell stream idle before seg_done; falling back cleanly to segmented hybrid graphs\n");
+                        return false;
+                    }
+                }
+            }
+        }
+        t_cpu_wait += now_s() - t_seg0;
+        return true;
+    }
+#endif
     void emit_embed_hc(int T) {
         const TInfo& te = ti("model.embed_tokens.weight");
         if (is_gguf_fmt(te.fmt)) gq::embed_hc_gguf(st, te.fmt, tw("model.embed_tokens.weight"), d_ids, x, T);
@@ -5199,6 +5559,15 @@ public:
         key.int8_mma = skd::int8_wmma_mode();
 #endif
         key.mla_ws_gen = mla_ws_gen;
+#if !HY4_CUDA
+        const bool use_doorbell_hyb = hyb_doorbell_active(T) && !split_experts;
+        key.doorbell_hyb = use_doorbell_hyb ? 1 : 0;
+        key.tail_skip = tail_skip;
+#else
+        const bool use_doorbell_hyb = false;
+        key.doorbell_hyb = 0;
+        key.tail_skip = tail_skip;
+#endif
         CgEntry* ent = nullptr;
         for (auto& e : cg_cache) if (e.key == key) { ent = &e; break; }
         if (!ent) {
@@ -5285,6 +5654,40 @@ public:
                     if (!peer_runs.empty()) HCK(hipSetDevice(g.primary_gpu));
                 }
                 ent->g_tail_last = cg_capture_one([&] { cg_emit_layer_tail_mgpu(c.n_layers - 1, T); });
+#if !HY4_CUDA
+            } else if (use_doorbell_hyb) {
+                // Zero-doorbell monolithic 42-layer HIP hybrid graphs (1 graph without Engram, 3 segments with Engram, 0 hipEventSynchronize!)
+                if (!engram_ready) {
+                    ent->g_l0 = cg_capture_one([&] {
+                        emit_embed_hc(T);
+                        attention_layer(0, p0, T, tree);
+                        mlp_layer(0, T);
+                        for (int il = 1; il < c.n_layers; ++il) {
+                            cg_emit_layer_doorbell_hyb(il, p0, T, tree);
+                        }
+                        hipLaunchKernelGGL(k_hyb_doorbell_seg_done, dim3(1), dim3(32), 0, st, d_hyb_bell, d_hyb_bell_state);
+                    });
+                } else {
+                    const int l_mid = emeta.layers[1];
+                    ent->g_l0 = cg_capture_one([&] {
+                        emit_embed_hc(T);
+                        attention_layer(0, p0, T, tree);
+                        mlp_layer(0, T);
+                    });
+                    ent->g_l1_10 = cg_capture_one([&] {
+                        for (int il = 1; il < l_mid; ++il) {
+                            cg_emit_layer_doorbell_hyb(il, p0, T, tree);
+                        }
+                        hipLaunchKernelGGL(k_hyb_doorbell_seg_done, dim3(1), dim3(32), 0, st, d_hyb_bell, d_hyb_bell_state);
+                    });
+                    ent->g_l11_41 = cg_capture_one([&] {
+                        for (int il = l_mid; il < c.n_layers; ++il) {
+                            cg_emit_layer_doorbell_hyb(il, p0, T, tree);
+                        }
+                        hipLaunchKernelGGL(k_hyb_doorbell_seg_done, dim3(1), dim3(32), 0, st, d_hyb_bell, d_hyb_bell_state);
+                    });
+                }
+#endif
             } else {
                 // Hybrid segmented graphs (works for both single-GPU hybrid AND multi-GPU hybrid!)
                 ent->g_l0 = cg_capture_one([&] {
@@ -5413,6 +5816,39 @@ public:
 #endif
             }
             cg_launch(ent->g_tail_last, st);
+#if !HY4_CUDA
+        } else if (use_doorbell_hyb) {
+            if (!engram_ready) {
+                cg_launch(ent->g_l0, st);
+                if (!hyb_doorbell_service_segment(++hyb_db_want_seg)) {
+                    return forward_chunk(tok_all, p0, T, err, tree);
+                }
+            } else {
+                cg_launch(ent->g_l0, st);
+                (void)hipStreamQuery(st);
+                double tq = now_s();
+                if (!engram_prep(tok_all, p0, T, err, tree)) return false;
+                t_eng_prep += now_s() - tq; ++n_eng_dec;
+                cg_launch(ent->g_l1_10, st);
+                if (!hyb_doorbell_service_segment(++hyb_db_want_seg)) {
+                    return forward_chunk(tok_all, p0, T, err, tree);
+                }
+                if (!engram_prep_rest(err)) return false;
+                cg_launch(ent->g_l11_41, st);
+                if (!hyb_doorbell_service_segment(++hyb_db_want_seg)) {
+                    return forward_chunk(tok_all, p0, T, err, tree);
+                }
+            }
+            hipv2::hip_v2_stats().hyb_doorbell_steps.fetch_add(1, std::memory_order_relaxed);
+            if (total_vcache_nslots() > 0) {
+                for (int ml = 0; ml < 41; ++ml) {
+                    vcache_note_decode(ml, T,
+                                       (const int32_t*)h_hyb_bell->layer_idx[ml],
+                                       nullptr, nullptr,
+                                       (const float*)h_hyb_bell->layer_w[ml]);
+                }
+            }
+#endif
         } else {
             const size_t nz = (size_t)T * 1536;
             const int l_mid = engram_ready ? emeta.layers[1] : -1;
@@ -5954,7 +6390,7 @@ inline void emit_hy4_active_features(const Runner& r, int k_max) {
             "fast_quant_inline=%d iq_lds=%d iq_lds_bytes=%d moe_dec_max_m=%d split_dec=%d q8_kv_auto=%d "
             "q8_kv_tiled=%d kv_q8=%d k_max=%d trunk_q8=%d slot_guard=%d "
             "f32_pf_tiled=%d unabs_flash_mla=%d dense_f16_predeq=%d dense_preq8_wmma=%d moe_preq8_wmma=%d pf_vram_split=%d pf_partial_pin=%d superchunk_lm=%d pf_ssd_stream=%d "
-            "pf_cpu_frac=%.2f linux_pin_chunks=%zu profile_ranked=%d gpu_sample_topk=1 dfly_prob_dev_chain=%d vc_reclaim_ready=%d",
+            "pf_cpu_frac=%.2f linux_pin_chunks=%zu profile_ranked=%d gpu_sample_topk=1 dfly_prob_dev_chain=%d vc_reclaim_ready=%d hyb_doorbell=%d",
             HY4_CUDA ? "cuda" : "hip",
             gq::hip_arch_label(arch),
             gpu_is_uma(r.g.primary_gpu) ? 1 : 0,
@@ -6001,7 +6437,13 @@ inline void emit_hy4_active_features(const Runner& r, int k_max) {
             r.pf_pinned_regs.size(),
             r.g.expert_rank_by_profile ? 1 : 0,
             dev_chain_on,
-            (r.vcache_target_nslots > 0) ? 1 : 0);
+            (r.vcache_target_nslots > 0) ? 1 : 0,
+#if !HY4_CUDA && HY4_HAS_GRAPHS
+            r.hyb_doorbell_active() ? 1 : 0
+#else
+            0
+#endif
+            );
     if (r.route_prior > 0.0f) fprintf(stderr, " route_prior=%.3f", r.route_prior);
     fprintf(stderr, "\n");
 }
@@ -6019,6 +6461,7 @@ inline void emit_hy4_dispatch_stats() {
             " wmma128_dense=%llu wmma128_dense_predeq=%llu wmma128_dense_i8=%llu wmma128_moe=%llu wmma128_moe_i8=%llu rdna2_sdot4_pf=%llu wmma_idx=%llu mla_q8_v2=%llu"
             " ksplit_gemv=%llu bf16_lds_gemv=%llu sdot4_moe_solo=%llu sdot4_moe_multi=%llu"
             " hip_graph_replays=%llu suffix_sam=%llu dfly_dev_chain=%llu dfly_prob_dev_chain=%llu gpu_sample_topk=%llu vc_promotes=%llu vc_reclaims=%llu"
+            " hyb_doorbell_steps=%llu hyb_doorbell_rings=%llu"
 #endif
             "\n",
             (unsigned long long)st.compact_wl_launches.load(std::memory_order_relaxed),
@@ -6052,7 +6495,9 @@ inline void emit_hy4_dispatch_stats() {
             (unsigned long long)v2.dfly_prob_dev_chain.load(std::memory_order_relaxed),
             (unsigned long long)v2.gpu_sample_topk.load(std::memory_order_relaxed),
             (unsigned long long)v2.async_promo_swaps.load(std::memory_order_relaxed),
-            (unsigned long long)v2.vc_reclaims.load(std::memory_order_relaxed)
+            (unsigned long long)v2.vc_reclaims.load(std::memory_order_relaxed),
+            (unsigned long long)v2.hyb_doorbell_steps.load(std::memory_order_relaxed),
+            (unsigned long long)v2.hyb_doorbell_rings.load(std::memory_order_relaxed)
 #endif
             );
 }

@@ -87,6 +87,8 @@
 #define hipGetLastError cudaGetLastError
 #define hipHostUnregister cudaHostUnregister
 #define hipStreamWaitEvent cudaStreamWaitEvent
+#define hipStreamQuery cudaStreamQuery
+#define hipErrorNotReady cudaErrorNotReady
 #define hipHostGetDevicePointer cudaHostGetDevicePointer
 #define hipDeviceSynchronize cudaDeviceSynchronize
 #define hipDeviceCanAccessPeer cudaDeviceCanAccessPeer
