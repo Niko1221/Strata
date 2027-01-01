@@ -1029,6 +1029,50 @@ class JsonFormatWithTools(Server):
         self.assertEqual(final["output"][-1]["type"], "message")
         self.assertEqual(final["output"][-1]["status"], "incomplete")
 
+    def test_http_and_sse_multi_tool_turn_with_json_formats(self):
+        prefix = ("</think>\n\nBefore call 1.\n\n"
+                  "<tool_call>\n<function=exec_command>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>\n\n"
+                  "Between calls.\n\n"
+                  "<tool_call>\n<function=exec_command>\n<parameter=cmd>\npwd\n</parameter>\n</function>\n</tool_call>\n\n")
+        trailing = "After call 2."
+        cut_limit = len(self.tok.encode(prefix + "After", parse_special=True))
+        for fmt in ({"type": "json_object"}, self.FMT):
+            for cut in (False, True):
+                script = prefix + trailing + ("" if cut else "<|im_end|>")
+                extra = {"text": {"format": fmt}}
+                if cut:
+                    extra["max_output_tokens"] = cut_limit
+                for stream in (False, True):
+                    with self.subTest(fmt=fmt["type"], cut=cut, stream=stream):
+                        self.script_with(script)
+                        code, r = self.post(self.request(stream=stream, **extra))
+                        self.assertEqual(code, 200, r)
+                        final = r[-1]["response"] if stream else r
+                        self.assertEqual(final["status"], "incomplete" if cut else "completed")
+                        out = final["output"]
+                        self.assertEqual([o["type"] for o in out],
+                                         ["message", "function_call", "message", "function_call", "message"])
+                        self.assertEqual(out[0]["content"][0]["text"].strip(), "Before call 1.")
+                        self.assertEqual(json.loads(out[1]["arguments"]), {"cmd": "ls"})
+                        self.assertEqual(out[2]["content"][0]["text"].strip(), "Between calls.")
+                        self.assertEqual(json.loads(out[3]["arguments"]), {"cmd": "pwd"})
+                        self.assertEqual(out[4]["content"][0]["text"].strip(), "After" if cut else trailing)
+                        self.assertEqual([o["status"] for o in out],
+                                         ["completed", "completed", "completed", "completed",
+                                          "incomplete" if cut else "completed"])
+                        if stream:
+                            done_items = [e["item"] for e in r if e["type"] == "response.output_item.done"]
+                            self.assertEqual([(it["type"], it["status"]) for it in done_items],
+                                             [(o["type"], o["status"]) for o in out])
+                            by_idx = {}
+                            for e in r:
+                                if e["type"] == "response.output_text.delta":
+                                    by_idx[e["output_index"]] = by_idx.get(e["output_index"], "") + e["delta"]
+                            self.assertEqual(sorted(by_idx), [0, 2, 4])
+                            self.assertEqual(by_idx[0].strip(), "Before call 1.")
+                            self.assertEqual(by_idx[2].strip(), "Between calls.")
+                            self.assertEqual(by_idx[4].strip(), "After" if cut else trailing)
+
 
 class ForcingEngine(MockEngine):
     """Thinks, then answers in text - unless its prompt already opens a call (a forced tool_choice): then it finishes
