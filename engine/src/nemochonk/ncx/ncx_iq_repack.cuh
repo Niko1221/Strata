@@ -154,6 +154,26 @@ __global__ void __launch_bounds__(256) k_repack_iq_to_r4(
                 q[l * 8 + j] = static_cast<uint8_t>(enc_iq2(mag, (sb & (1u << j)) != 0u));
             }
         }
+    } else if constexpr (SRC_CODE == DC_IQ1_S) {
+        const uint8_t* blk = src + b_idx * 50;
+        const float d = iq_fp16(iq_rd16(blk));
+        const uint8_t* qs = blk + 2 + ib * 4;
+        const uint16_t hw = iq_rd16(blk + 34 + ib * 2);
+        if (ib == 0) { out.d_super = d * 0.125f; out.reserved = 0u; }
+        out.sc[ib] = static_cast<uint8_t>(1u + 2u * ((hw >> 12) & 7u));
+        const bool neg_d = (hw & 0x8000u) != 0u;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = static_cast<uint32_t>(qs[l]) | (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+            const uint2 gv2 = iq_load_iq1s_u2(idx);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int8_t v0 = static_cast<int8_t>((gv2.x >> (8 * j)) & 0xFFu);
+                const int8_t v1 = static_cast<int8_t>((gv2.y >> (8 * j)) & 0xFFu);
+                q[l * 8 + j]     = static_cast<uint8_t>(enc_iq1(v0, neg_d));
+                q[l * 8 + j + 4] = static_cast<uint8_t>(enc_iq1(v1, neg_d));
+            }
+        }
     } else if constexpr (SRC_CODE == DC_IQ1_M) {
         const uint8_t* blk = src + b_idx * 56;
         const uint8_t* qs = blk + ib * 4;
@@ -211,6 +231,7 @@ inline bool launch_repack_iq_to_r4_impl(int src_code, const uint8_t* src, uint8_
         case DC_IQ2_XXS: r4detail::k_repack_iq_to_r4<DC_IQ2_XXS><<<grid, 256, 0, st>>>(src, out, total_blocks); return true;
         case DC_IQ2_XS:  r4detail::k_repack_iq_to_r4<DC_IQ2_XS><<<grid, 256, 0, st>>>(src, out, total_blocks); return true;
         case DC_IQ2_S:   r4detail::k_repack_iq_to_r4<DC_IQ2_S><<<grid, 256, 0, st>>>(src, out, total_blocks); return true;
+        case DC_IQ1_S:   r4detail::k_repack_iq_to_r4<DC_IQ1_S><<<grid, 256, 0, st>>>(src, out, total_blocks); return true;
         case DC_IQ1_M:   r4detail::k_repack_iq_to_r4<DC_IQ1_M><<<grid, 256, 0, st>>>(src, out, total_blocks); return true;
         default:         return false;
     }

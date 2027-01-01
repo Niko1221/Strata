@@ -127,4 +127,4 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .st-toast--success .st-icon{color:var(--st-accent)}
 .st-toast--warn .st-icon{color:var(--st-warn)}
 .st-toast--error .st-icon{color:var(--st-danger)}
-.st-toasts{position:fixed;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));max-width:calc(100% - 24px);max-height:50%;overflow:auto;pointer-events:none;display:flex;flex-direction:column;gap:10px;z-index:50}
+.st-toasts{position:fixed;inset-inline-end:12px;bottom:calc(12px + env(safe-area-inset-bottom));max-width:calc(100% - 24px);max-height:50%;overflow:auto;pointer-events:none;display:flex;flex-direction:column;gap:10px;z-index:50}

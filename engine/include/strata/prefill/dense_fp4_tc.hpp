@@ -17,9 +17,13 @@ bool available();
 /// True when enabled (default on for sm_120 / sm_121; STRATA_PF_DENSE_FP4=0 disables) and available().
 bool enabled();
 
-/// Dense GEMM: Y[T, N] = beta * Y + X[T, K] @ W[N, K]^T where X is FP16 row-major and W is ggml block_nvfp4 (type 40).
+/// Override STRATA_PF_DENSE_FP4: -1 = read env, 0 = off, 1 = on (still gated by available()).
+void set_enabled_override(int mode);
+
+/// Dense GEMM: Y[T, N] = beta * Y + weight_scale_2 * (X[T, K] @ W[N, K]^T) where X is FP16 row-major and W is
+/// block_nvfp4 (type 40).  `weight_scale_2` must be finite and > 0.0f.
 /// Returns true if executed on hardware mxf4nvf4 tensor cores, false to fall back to FP16 dequant + cuBLAS.
 bool gemm_f16_nvfp4(const uint16_t* X_f16, const void* W_nvfp4, float* Y, int64_t T, int64_t N, int64_t K,
-                    int64_t ldy, float beta, void* stream);
+                    int64_t ldy, float beta, void* stream, float weight_scale_2 = 1.0f);
 
 }  // namespace strata::prefill::dense_fp4_tc

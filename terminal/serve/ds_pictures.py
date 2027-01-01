@@ -149,10 +149,13 @@ class DsPictures:
             return bg
         return im if im.mode == "RGB" else im.convert("RGB")
 
+    def _fitted_size(self, im) -> tuple[int, int]:
+        return fit_size(im.width, im.height, self.max_tokens, self.min_pixels, self.patch, self.merge)
+
     def prepare(self, data: bytes) -> tuple[int, int, bytes]:
         """-> (width, height, RGB bytes) of the picture at the size the tower takes."""
         im = self.decode(data)
-        w, h = fit_size(im.width, im.height, self.max_tokens, self.min_pixels, self.patch, self.merge)
+        w, h = self._fitted_size(im)
         if (w, h) != im.size:
             from PIL import Image
             im = im.resize((w, h), Image.LANCZOS)
@@ -165,8 +168,8 @@ class DsPictures:
             data = Vision.load(source)
         self.prepare(data)
 
-    def build(self, ids: list[int], pictures: list[bytes]) -> tuple[list[int], str]:
-        """Expand each image placeholder to its span and write the DSI1 binary file for GENI."""
+    def build(self, ids: list[int], pictures: list[bytes], *, count_only: bool = False) -> tuple[list[int], str | None]:
+        """Expand each placeholder to its span. Only generation needs the pixels in a DSI1 file."""
         marks = [i for i, t in enumerate(ids) if t == self.image_token]
         if len(marks) != len(pictures):
             raise ValueError("the prompt and its images do not match")
@@ -174,12 +177,17 @@ class DsPictures:
         entries = []
         last = 0
         for pos, data in zip(marks, pictures):
-            w, h, rgb = self.prepare(data)
             out += ids[last:pos]
-            entries.append((len(out), w, h, rgb))
+            if count_only:
+                w, h = self._fitted_size(self.decode(data))
+            else:
+                w, h, rgb = self.prepare(data)
+                entries.append((len(out), w, h, rgb))
             out += [self.image_token] * span_length(w, h, self.patch, self.merge)
             last = pos + 1
         out += ids[last:]
+        if count_only:
+            return out, None
         self.dir.mkdir(parents=True, exist_ok=True)
         fd, path = tempfile.mkstemp(prefix="strata-ds-pics-", suffix=".dsi", dir=str(self.dir))
         try:

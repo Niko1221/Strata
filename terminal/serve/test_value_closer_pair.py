@@ -20,6 +20,13 @@ S = {"type": "string"}
 TOOLS = [tool("read", path=S), tool("write", path=S, content=S)]
 XML = ('<catalog>\n  <function name="esc_case">\n    <parameter name="path" type="str">C:\\tmp\\a.xml</parameter>\n  </function>\n'
        '  <function name="next">\n    <call id="c-5">noop</call>\n  </function>\n</catalog>')
+# elements whose `</parameter>` is followed by what may also follow a damaged end of the value (#6032)
+ELEMENTS = ('<service>\n  <parameter name="a">1</parameter>\n  <parameter name="b">2</parameter>\n</service>',
+            '<configuration>\n  <parameter name="a">1</parameter>\n</configuration>',
+            '<c><parameter>x</parameter></c>',
+            '<example>\n<parameter=k>\nv\n</parameter>\n</example>',
+            '<parameter name="a">1</parameter>',
+            '<c>\n<parameter name="a">1</parameter>\n</c>\n' + 2 * '<tool_call>\n<function=read>\n<parameter=path>\nx\n</parameter>\n</function>\n</tool_call>\n' + "end")
 READ = "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>"
 READ_OPEN = "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n"      # its </tool_call> left out
 
@@ -42,14 +49,23 @@ def run(text, piece=None, recover=False, stream_tools=False):
 
 class ValueCloserPair(unittest.TestCase):
     def test_the_whole_file_stays_in_the_value(self):
-        for order in (("content", XML), ("path", "s.xml")), (("path", "s.xml"), ("content", XML)):
-            for recover in (False, True):
-                for stream_tools in (False, True):
-                    for piece in (1, 7, None):
-                        with self.subTest(first=order[0][0], recover=recover, stream=stream_tools, piece=piece):
-                            calls, answer = run(write(*order), piece, recover, stream_tools)
-                            self.assertEqual(calls, [("write", {"path": "s.xml", "content": XML})])
-                            self.assertEqual(answer.strip(), "")
+        for xml in (XML, *ELEMENTS):
+            for order in (("content", xml), ("path", "s.xml")), (("path", "s.xml"), ("content", xml)):
+                for recover in (False, True):
+                    for stream_tools in (False, True):
+                        for piece in (1, 7, None):
+                            with self.subTest(xml=xml, first=order[0][0], recover=recover, stream=stream_tools, piece=piece):
+                                calls, answer = run(write(*order), piece, recover, stream_tools)
+                                self.assertEqual(calls, [("write", {"path": "s.xml", "content": xml})])
+                                self.assertEqual(answer.strip(), "")
+
+    def test_a_value_that_names_the_tag_and_a_damaged_end_still_end_before_the_next_call(self):
+        first = "<tool_call>\n<function=write>\n<parameter=content>\n<parameter> tags\n</parameter>\n</invoke>\n</function>\n</tool_call>\n"
+        for recover in (False, True):
+            for piece in (1, 7, None):
+                with self.subTest(recover=recover, piece=piece):
+                    calls, _ = run(first + write(("path", "p"), ("content", "c")), piece, recover)
+                    self.assertEqual(calls, [("write", {"content": "<parameter> tags"}), ("write", {"path": "p", "content": "c"})])
 
     def test_a_call_whose_wrapper_close_is_left_out_still_ends_before_the_next_call(self):
         for piece in (1, 7, None):

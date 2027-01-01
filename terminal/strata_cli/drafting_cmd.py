@@ -26,6 +26,8 @@ def add_parser(sp) -> None:
         one.add_argument("--config", metavar="FILE", help="a model's run config: its data folder, model and drafting choice decide what is needed")
         one.add_argument("--family", metavar="NAME", help="the model family when there is no run config yet (qwen, gyro, coder, ...)")
         one.add_argument("--model", metavar="NAME", help="the model (size) when there is no run config yet, with --family: so the plan names the drafter this model will really use and its size")
+        if name == "plan":
+            one.add_argument("--options", action="store_true", help="also say of each drafter whether it is ready, would be downloaded or cannot be used (with --config)")
         one.add_argument("--mode", choices=drafting.MODES, help="the choice to decide for (default: the run config's own)")
         one.add_argument("--no-split", action="store_true",
                          help="decide without the all-cards split engine, as if it will not take the start (a person's choice; the app asks this only after the draft layer for the split could not be downloaded, so the plan is DFlash2's again)")
@@ -218,32 +220,48 @@ def _inputs(a) -> dict:
     args = cfg.get("args") or []
     model_name = cfg.get("model_name") or _planned_model_name(a)
     mode = a.mode if a.mode else cfg.get("drafting")
-    if cfg.get("mtp") is False and drafting.normalize(mode) == "auto":
+    if cfg.get("mtp") is False and drafting.normalize(mode) == "auto" and not (getattr(a, "options", False) and a.mode):
         mode = "off"                                         # the Draft layer switch is off and no drafter was chosen since
     elif drafting.normalize(mode) in ("auto", "mtp") and not getattr(a, "no_split", False) and _split_expected({**cfg, "drafting": mode}, args, bool(getattr(a, "engines_unloading", False))):
         a._split = True                                      # the plan says so (the app's Models screen and its load read it); asked with the choice in hand, as the Terminal does
         mode = "mtp"                                         # the all-cards split engine runs the MTP draft layer: the app fetches that, not DFlash2's drafter
     parallel = cfg.get("parallel") if isinstance(cfg.get("parallel"), int) else 0
+    env = drafting.merged_env(cfg)
     slot_drafts = False
     if str(backend or "").lower() == "cuda" and drafting.request_count(args, parallel) in drafting.SLOT_DRAFT_REQUESTS:     # (the card is only read for a start that could be in the class)
         sig = _signals(a, {"backend": backend, "archs": archs})
-        slot_drafts = drafting.slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=sig.get("vram_mib"), args=sig.get("args"), slots=parallel)   # the drafter is fetched before the start
+        slot_drafts = drafting.slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=sig.get("vram_mib"), args=sig.get("args"), slots=parallel, env=env)   # the drafter is fetched before the start
     is_q4 = drafting.is_qwen4_model(model_name, a.family, args=args, cfg=cfg)
     if is_q4:
-        mtp_here = True if cfg.get("qwen4_mtp") else (False if cfg else None)
+        from strata_control import qwen4_family, qwen4_mtp_repair
+        if qwen4_mtp_repair.route_of(cfg):
+            mtp_here = qwen4_mtp_repair.layer_present(cfg)
+        else:                                                # a path in the run config is no proof: the folder may be gone
+            layer = cfg.get(qwen4_family.MTP_CONFIG_KEY)
+            # a Mac reads a GGUF build's draft layer as the runtime folder plus the converted GGUF beside it, like its tiers
+            # (serve/qwen4_kind.py): check it the same way there, not by the CUDA route's `rt/dense.bin` (the picker said
+            # "the MTP drafter isn't downloaded yet" for a whole layer and disabled MTP)
+            metal = str(backend or "").strip().lower() == "metal"
+            mtp_here = (bool(layer) and qwen4_family.mtp_files_missing(layer, gguf=True, metal=metal) is None) if cfg else None
         blocked = drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend)
         eng = drafting.installed_qwen4_engine_exe(model_name, backend)
     else:
         mtp_here = drafting.mtp_ready(args) if cfg else None
         blocked = drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts)
         eng = None
+    merged = drafting.merged_args(cfg)
+    try:
+        from serve.server_parts.engines import gpu_list
+        gpus = gpu_list(cfg)
+    except (TypeError, ValueError):
+        gpus = []
+    stages = len(gpus) if len(gpus) > 1 and "--peer-device" not in merged else 1
     return {"mode": mode, "klass": drafting.card_class(archs), "model_name": model_name, "family": a.family, "data_dir": data,
             "backend": backend, "archs": archs, "mtp_here": mtp_here,
             "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
             "blocked": blocked, "engine": eng,
-            "slots_none": False if is_q4 else drafting.slots_draft_nothing(drafting.merged_args(cfg), parallel),      # (False when the request count is not in the config: today's line)
-            "mtp_dropped": False if is_q4 else drafting.batch_mtp_dropped(drafting.merged_args(cfg), parallel,
-                                                                          len(cfg["gpu"]) if isinstance(cfg.get("gpu"), list) and "--peer-device" not in args else 1)}
+            "slots_none": False if is_q4 else drafting.slots_draft_nothing(merged, parallel, env=env),      # (False when the request count is not in the config: today's line)
+            "mtp_dropped": False if is_q4 else drafting.batch_mtp_dropped(merged, parallel, stages, env=env)}
 
 
 def _signals(a, want: dict) -> dict:
@@ -265,6 +283,8 @@ def _qwen4_mtp_repair(a, sig: dict) -> bool:
         from strata_control import qwen4_mtp_repair
         cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else None
         vram = sig.get("vram_mib")
+        if getattr(a, "mode", None) == "mtp" and cfg and qwen4_mtp_repair.route_of(cfg):      # asked for by name: also when Auto would not use it
+            return not qwen4_mtp_repair.own_files(cfg) and not qwen4_mtp_repair.layer_present(cfg)
         return qwen4_mtp_repair.needed(cfg, vram_gib=(float(vram) / 1024.0) if vram else None)
     except Exception:                                        # noqa: BLE001 - an early question is never a reason to stop
         return False
@@ -386,6 +406,40 @@ def _is_hy4_drafting(a) -> bool:
     return False
 
 
+def _options(a, want: dict, sig: dict, result: dict, qwen4: bool) -> list[dict]:
+    """Each drafter for the app's picker: ready, to download, or unavailable with the reason. Reads only: no feed, no download, no change."""
+    cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig"))
+    slots, args = cfg.get("parallel") or 0, sig.get("args") or []
+    mtp, mtp_gb = want["mtp_here"] is True, MTP_FETCH_GB
+    can_prepare = not (cfg.get("custom") or cfg.get("own_gguf_dir"))
+    if qwen4:
+        from strata_control import qwen4_mtp_repair as repair
+        if repair.route_of(cfg):
+            mtp, mtp_gb = repair.layer_present(cfg), round(repair.download_gb(cfg), 2)
+            can_prepare = can_prepare and not repair.own_files(cfg)
+        else:
+            can_prepare = False                              # a GGUF build has no separate layer to download
+    rows = []
+    for mode in ("mtp", "dflash2"):
+        params = dict(want, mode=mode, mtp_here=mtp)
+        if mode == "dflash2":
+            params["blocked"] = drafting.blocked_by(args, slots=slots, named=True, backend=want["backend"])
+        decision = drafting.decide(**params, **sig)
+        if decision.drafter == mode:
+            rows.append({"id": mode, "state": "ready"})
+            continue
+        if mode == "mtp":
+            missing = not mtp and can_prepare and drafting.decide(**dict(params, mtp_here=True), **sig).drafter == mode
+            gb = mtp_gb
+        else:
+            missing = (not params["blocked"] and not params["slots_none"] and result["serves"]
+                       and (drafting.needs_pack(**params, **sig) or drafting.needs_tuned(**params, **sig)))
+            gb = result.get("gb")
+        rows.append({"id": mode, "state": "download", "gb": gb} if missing else
+                    {"id": mode, "state": "unavailable", "reason": decision.note or "Unavailable with this model and its current run settings."})
+    return rows
+
+
 def run(a) -> int:
     from strata_control import drafting_fetch      # here, not at the top: it pulls in the network code, which a started engine's command line must not load
     machine = a.output in ("json", "jsonl")
@@ -446,6 +500,8 @@ def run(a) -> int:
                   "serves": drafting.ENGINE_SERVES_DFLASH2 and support.can_run, "drafter": decision.drafter,
                   "choice": drafting.choice_of(want["mode"], model_name=want["model_name"], family=want["family"], backend=want["backend"], archs=want["archs"], engine=want.get("engine"), **sig),
                   "split": bool(getattr(a, "_split", False)), "note": decision.note, "line": drafting.summary_line(decision), "support": support.level, "support_line": support.line}
+        if getattr(a, "options", False) and a.config:
+            result["options"] = _options(a, want, sig, result, is_q4)
         if result["split"]:                                # the Terminal's words for the same plan (runner.drafting_plan_line)
             from strata_control import split_engine as SE
             result["line"] = SE.split_plan_line(result["mtp_gb"] or None)

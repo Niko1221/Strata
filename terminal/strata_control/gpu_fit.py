@@ -423,58 +423,126 @@ def unsloth_kv_default(vram_gb: float, ctx: int, uma: bool = False, explicit_kv:
     return "int8" if int(ctx) > 8192 else "fp16"
 
 
-def unsloth_kv_resident_default(vram_gb: float, ram_gb: float, ctx: int, kv: str = "int8", uma: bool = False,
-                                explicit_kv_resident: int | None = None, parallel: int = 1) -> int | None:
-    """#6354 + universal multi-slot KV-spill protection: elastic --kv-resident token window on discrete GPUs.
+#: #10908 (A7.4): minimum physical RAM (GiB) that allows host KV streaming without oscillating on 16 GB laptops
+#: (16 GB Windows/Linux hosts often report 15.0-15.9 GiB usable RAM), plus hysteresis band to prevent transient
+#: free-RAM fluctuations (~0.6 GiB) from flipping KV streaming OFF and losing 500+ hot expert slots.
+KV_STREAM_MIN_RAM_GIB = 14.5
+KV_STREAM_HYSTERESIS_GIB = 2.0
 
-    Streams older KV pages to pinned host RAM so VRAM stays free for the hot MoE expert cache:
+
+def kv_streaming_flip_guard(
+    vram_gb: float,
+    ram_gb: float,
+    ctx: int,
+    proposed: int | None,
+    *,
+    prev_kv_resident: int | None = None,
+    prev_ram_gb: float | None = None,
+    uma: bool = False,
+    parallel: int = 1,
+) -> int | None:
+    """#10908 (A7.4): guard against small RAM-free changes flipping KV streaming OFF where it is needed.
+
+    Invariants:
+      1. More free/total RAM MUST NEVER turn KV streaming off on a discrete card that needs it (`<= 16.5 GB` C1,
+         or multi-slot).
+      2. When `prev_kv_resident` was active on a card that benefits from streaming, a small RAM delta within
+         `KV_STREAM_HYSTERESIS_GIB` (or a RAM increase) preserves streaming instead of oscillating and dropping
+         500+ expert slots.
+    """
+    if uma or float(vram_gb or 0.0) <= 0.0 or int(ctx) <= 4096:
+        return proposed
+    if proposed is not None:
+        return proposed
+    if prev_kv_resident is None or int(prev_kv_resident) <= 0 or int(prev_kv_resident) >= int(ctx):
+        return proposed
+    vram = float(vram_gb)
+    ram = float(ram_gb or 0.0)
+    p = max(1, int(parallel or 1))
+    # Only guard cards where streaming actually protects hot experts (<= 16.5 GB single-chat or multi-slot).
+    if p <= 1 and vram > 16.5:
+        return proposed
+    if prev_ram_gb is not None:
+        prev_r = float(prev_ram_gb)
+        # More RAM must NEVER turn streaming off; small dips within hysteresis keep prior window stable.
+        if ram >= prev_r or (prev_r - ram) <= KV_STREAM_HYSTERESIS_GIB and ram >= (KV_STREAM_MIN_RAM_GIB - KV_STREAM_HYSTERESIS_GIB):
+            return int(prev_kv_resident)
+    elif ram >= (KV_STREAM_MIN_RAM_GIB - KV_STREAM_HYSTERESIS_GIB):
+        return int(prev_kv_resident)
+    return proposed
+
+
+def unsloth_kv_resident_default(vram_gb: float, ram_gb: float, ctx: int, kv: str = "int8", uma: bool = False,
+                                explicit_kv_resident: int | None = None, parallel: int = 1,
+                                prev_kv_resident: int | None = None, prev_ram_gb: float | None = None,
+                                gpu_count: int = 1, per_card_vram_gb: float | None = None) -> int | None:
+    """#6354 + A7.4 (#10908) + A7.5 (#11370) + #12406: elastic --kv-resident token window on discrete GPUs.
+
+    Streams older KV pages to pinned host RAM so VRAM stays free for the hot MoE expert cache (checking PER-CARD VRAM,
+    never summed multi-GPU aggregate VRAM, so 2x16 GB 1M setups keep --kv-resident 32768):
       - C1 (parallel <= 1):
         - <= 4.5 GB: 4096 when ctx > 4096
         - <= 6.5 GB: 8192 when ctx > 8192
         - <= 12.5 GB: 16384 when ctx > 16384
         - <= 16.5 GB: 16384 at 32K, 32768 at >= 64K
-        - <= 24.5 GB: 32768 at >= 64K
-        - > 24.5 GB: 32768 at >= 128K
+        - < 23.0 GB (e.g. 20 GB): 32768 at >= 128K
+        - >= 23.0 GB (24 GB / 32 GB / 48 GB+ per card single-chat, #11370 A7.5): None — never force --kv-resident 32768
+          when full KV fits or the engine's own kv_auto_spill can decide.
       - Multi-slot (parallel >= 2, e.g. C8/C16/C32): protects a healthy hot-MoE-expert VRAM floor by
         computing total_kv_demand = (1 + parallel) * ctx * kv_bytes_per_token and capping resident KV
         to the largest safe window in (32768, 16384, 8192) when demand exceeds 30% of post-trunk VRAM.
-    Disabled on UMA (shared memory gains nothing from copying RAM->RAM) and on < 16 GB RAM hosts.
+    Disabled on UMA (shared memory gains nothing from copying RAM->RAM) and below KV_STREAM_MIN_RAM_GIB (14.5 GiB).
     """
     if explicit_kv_resident is not None:
         return int(explicit_kv_resident) if int(explicit_kv_resident) > 0 else None
     vram = float(vram_gb or 0.0)
+    cards_n = max(1, int(gpu_count or 1))
+    card_vram = float(per_card_vram_gb) if per_card_vram_gb is not None else (vram / float(cards_n) if cards_n > 1 else vram)
     ram = float(ram_gb or 0.0)
     c = int(ctx)
     p = max(1, int(parallel or 1))
-    if uma or vram <= 0.0 or ram < 16.0:
+    if uma or card_vram <= 0.0:
         return None
+    if ram < KV_STREAM_MIN_RAM_GIB:
+        return kv_streaming_flip_guard(
+            card_vram, ram, c, None,
+            prev_kv_resident=prev_kv_resident, prev_ram_gb=prev_ram_gb, uma=uma, parallel=p,
+        )
+    proposed: int | None = None
     if p >= 2 and c > 8192:
         # 10 QSA layers (Qwen4-35B-A3B): fp16=20480, int8/fp8=10560, k8v4=8160, q4_0=5760 B/tok
         bpt = {"fp16": 20480, "int8": 10560, "fp8": 10560, "k8v4": 8160, "q4_0": 5760}.get(str(kv or "int8").lower(), 10560)
         sessions = 1 + p
         total_kv_gib = sessions * c * bpt / float(1 << 30)
-        post_trunk_gib = max(1.0, vram - 5.0)
+        post_trunk_gib = max(1.0, card_vram - 5.0)
         safe_kv_gib = post_trunk_gib * 0.30
         if total_kv_gib > safe_kv_gib:
             for win in (32768, 16384, 8192):
                 if win < c and (sessions * win * bpt / float(1 << 30)) <= safe_kv_gib:
                     return win
             return 8192 if c > 8192 else None
-    if vram <= 4.5:
-        return 4096 if c > 4096 else None
-    if vram <= 6.5:
-        return 8192 if c > 8192 else None
-    if vram <= 12.5:
-        return 16384 if c > 16384 else None
-    if vram <= 16.5:
+    if card_vram <= 4.5:
+        proposed = 4096 if c > 4096 else None
+    elif card_vram <= 6.5:
+        proposed = 8192 if c > 8192 else None
+    elif card_vram <= 12.5:
+        proposed = 16384 if c > 16384 else None
+    elif card_vram <= 16.5:
         if c >= 65536:
-            return 32768
-        if c > 16384:
-            return 16384
-        return None
-    if vram <= 24.5:
-        return 32768 if c >= 65536 else None
-    return 32768 if c >= 131072 else None
+            proposed = 32768
+        elif c > 16384:
+            proposed = 16384
+        else:
+            proposed = None
+    elif card_vram < 23.0:
+        proposed = 32768 if c >= 131072 else None
+    else:
+        # A7.5 (#11370): >= 24 GB per-card single-chat cards do NOT force --kv-resident 32768.
+        proposed = None
+    return kv_streaming_flip_guard(
+        card_vram, ram, c, proposed,
+        prev_kv_resident=prev_kv_resident, prev_ram_gb=prev_ram_gb, uma=uma, parallel=p,
+    )
 
 
 def adaptive_cache_defaults(live_slots: int, total_pairs: int = UNSLOTH_TOTAL_EXPERT_PAIRS,

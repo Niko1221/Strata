@@ -97,7 +97,7 @@ struct NcImageDiskCache {
         uint64_t count;      // tokens * dim BF16 values
         uint64_t checksum;   // nc_bytes_hash of the data
     };
-    static constexpr uint32_t kVersion = 1;
+    static constexpr uint32_t kVersion = 2;
     static constexpr const char* kOwnerSubdir = "strata-glimmer-imgcache-v1";
     static constexpr const char* kOwnerMarker = ".strata-glimmer-imgcache-v1";
     static constexpr int32_t kMaxTokens = 1 << 20;

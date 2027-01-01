@@ -816,6 +816,251 @@ void test_adversarial_and_isolation() {
         check(sexp.dc_hits >= 3 && sexp.dc_acc >= 12,
               "JSON scientific exponents (1e5/-2.5E-3/3.14e+2) & \\r/\\t/] delimiters copy cleanly");
     }
+
+    // 4l) propose_on_tail across committed '}' (csv_row_done_ == true) and >= 2 CSV rows
+    {
+        const std::string p_csv =
+            "Convert CSV to JSON:\n"
+            "id,region,sales\n"
+            "101,north,420\n"
+            "102,south,515\n"
+            "103,east,310\n"
+            "104,west,690\n";
+        const std::string r_done = "[{\"id\": 101, \"region\": \"north\", \"sales\": 420}, ";
+        const auto pt = codec.encode(p_csv);
+        const auto rt = codec.encode(r_done);
+        std::vector<int32_t> hist = pt;
+        hist.insert(hist.end(), rt.begin(), rt.end());
+        const size_t plen = pt.size();
+        const size_t clen = hist.size();
+
+        DraftCopyEngine dc;
+        int32_t out[32]{};
+        int src = 0, match = 0;
+        // Sync committed state through the closed '}' (sets csv_row_cursor_ = 1, csv_row_done_ = true).
+        (void) dc.propose(hist, plen, clen, codec.api(), 16, out, src, match);
+
+        // Speculative tail crosses row 102 and row 103 ('}' x 2) and opens row 104.
+        const auto tail_2rows = codec.encode(
+            "{\"id\": 102, \"region\": \"south\", \"sales\": 515}, "
+            "{\"id\": 103, \"region\": \"east\", \"sales\": 310}, "
+            "{\"id\": 104, \"region\": \"");
+        std::vector<int32_t> spec_hist = hist;
+        spec_hist.insert(spec_hist.end(), tail_2rows.begin(), tail_2rows.end());
+        const int kt = dc.propose_on_tail(spec_hist, plen, clen, codec.api(), 16, out, src, match);
+        std::string dec;
+        if (kt > 0) codec.api().decode(codec.api().ctx, out, (size_t) kt, dec);
+        check(kt >= 3 && (src == strata::spec::kSourceDraftCopySchema || src == strata::spec::kSourceDraftCopySource) &&
+              dec.find("west") != std::string::npos && dec.find("690") != std::string::npos &&
+              dec.find("south") == std::string::npos && dec.find("east") == std::string::npos,
+              "propose_on_tail tracks multi-row '}' rolls past committed '}' (row 104 -> west/690)");
+
+        // Committed CSV cursor remains unchanged at row 102 after speculative multi-row probe.
+        const auto tail_1row = codec.encode("{\"id\": 102, \"region\": \"");
+        std::vector<int32_t> spec_hist2 = hist;
+        spec_hist2.insert(spec_hist2.end(), tail_1row.begin(), tail_1row.end());
+        int32_t out2[32]{};
+        int src2 = 0, match2 = 0;
+        const int kt2 = dc.propose_on_tail(spec_hist2, plen, clen, codec.api(), 16, out2, src2, match2);
+        std::string dec2;
+        if (kt2 > 0) codec.api().decode(codec.api().ctx, out2, (size_t) kt2, dec2);
+        check(kt2 >= 3 && dec2.find("south") != std::string::npos && dec2.find("515") != std::string::npos,
+              "propose_on_tail leaves committed csv_row_cursor_ untouched at row 102");
+    }
+
+    // 4m) SilenceState::on_json_cue() wakes immediately when new committed JSON cues arrive
+    {
+        const std::string prompt =
+            "{\"properties\": {\"alpha\": {\"type\": \"string\"}, \"beta\": {\"type\": \"string\"}, "
+            "\"gamma\": {\"type\": \"string\"}}}\n";
+        const auto pt = codec.encode(prompt);
+        const auto r0 = codec.encode("{\"alpha\": \"ok\"");
+        std::vector<int32_t> hist = pt;
+        hist.insert(hist.end(), r0.begin(), r0.end());
+
+        DraftCopyEngine dc;
+        int32_t out[32]{};
+        int src = 0, match = 0;
+        int fired = 0;
+        for (int miss = 0; miss < 3; ++miss) {
+            const int k = dc.propose(hist, pt.size(), hist.size(), codec.api(), 16, out, src, match);
+            if (k > 0) {
+                ++fired;
+                dc.observe(k, 0);
+            }
+        }
+        check(fired == 3 && dc.is_silenced(), "3 zero-accept misses silence DraftCopy");
+        // Without new committed tokens, propose() stays silenced.
+        const int k_still = dc.propose(hist, pt.size(), hist.size(), codec.api(), 16, out, src, match);
+        check(k_still == 0 && dc.is_silenced(), "silenced DraftCopy stays silent when no new JSON cue is committed");
+
+        // Committing new JSON structural tokens ('"' and ':' outside string) wakes SilenceState via on_json_cue().
+        const auto r1 = codec.encode(", \"beta\": \"ok\"");
+        hist.insert(hist.end(), r1.begin(), r1.end());
+        const int k_wake = dc.propose(hist, pt.size(), hist.size(), codec.api(), 16, out, src, match);
+        std::string dec;
+        if (k_wake > 0) codec.api().decode(codec.api().ctx, out, (size_t) k_wake, dec);
+        check(!dc.is_silenced() && k_wake > 0 && dec.find("gamma") != std::string::npos,
+              "SilenceState::on_json_cue() wakes immediately on newly committed JSON cues");
+    }
+}
+
+void test_json_v2() {
+    std::printf("5. opt-in STRATA_DRAFT_COPY_JSON_V2\n");
+    TestBpeCodec codec;
+
+    // 5a) Default-off invariance
+    {
+        SuffixDrafter sfx;
+        check(!sfx.draft_copy_json_v2_enabled(), "default SuffixDrafter has draft_copy_json_v2_enabled() == false");
+    }
+
+    // 5b) JSON-v2 nested object close '}' -> parent next key + first key on nested '{' + 'null' primitive
+    {
+        const std::string prompt =
+            "Return JSON matching schema:\n"
+            "{\"type\": \"object\", \"properties\": {"
+            "\"meta\": {\"type\": \"object\", \"properties\": {\"host\": {\"type\": \"string\"}, \"err\": {\"type\": \"null\"}}}, "
+            "\"status\": {\"type\": \"string\"}, \"code\": {\"type\": \"integer\"}}}\n";
+        const auto pt = codec.encode(prompt);
+        // Right after `"meta": {`: json_v2 proposes first nested key `"host": "`!
+        const auto r_open_nested = codec.encode("{\"meta\": {");
+        SuffixDrafter sfx(3, 64, 4096);
+        sfx.set_shadow_codec(codec.api());
+        sfx.set_draft_copy(true);
+        sfx.set_draft_copy_json_v2(true);
+        sfx.append(pt.data(), pt.size());
+        sfx.set_prompt_len(pt.size());
+        sfx.append(r_open_nested.data(), r_open_nested.size());
+        int32_t out[32]{};
+        const int k1 = sfx.propose(16, out);
+        std::string d1;
+        if (k1 > 0) codec.api().decode(codec.api().ctx, out, (size_t) k1, d1);
+        check(k1 >= 2 && (sfx.last_source() == 6 || sfx.last_source() == 7) &&
+              d1.find("\"host\"") != std::string::npos,
+              "JSON-v2 recursive schema proposes first key on nested '{'");
+
+        // Right after `"err": null`: json_v2 closes nested '}' AND chains into parent's `, "status": "`!
+        const auto r_nested_end = codec.encode("\"host\": \"srv1\", \"err\": null");
+        sfx.append(r_nested_end.data(), r_nested_end.size());
+        const int k2 = sfx.propose(16, out);
+        std::string d2;
+        if (k2 > 0) codec.api().decode(codec.api().ctx, out, (size_t) k2, d2);
+        check(k2 >= 3 && d2.find("}, \"status\": \"") != std::string::npos,
+              "JSON-v2 closes nested object '}' after null and chains parent's next key");
+    }
+
+    // 5c) JSON-v2 prompt example JSON (no formal "properties" schema) arms Record #1
+    {
+        const std::string prompt =
+            "Output a JSON object following this example:\n"
+            "{\"service\": \"auth\", \"region\": \"us-east\", \"healthy\": true}\n";
+        const std::string reply = "{\"service\": \"billing\", \"region\": \"eu-west\", \"healthy\": false}";
+        const auto pt = codec.encode(prompt);
+        const auto rt = codec.encode(reply);
+        SuffixDrafter sfx_off(3, 64, 4096);
+        sfx_off.set_shadow_codec(codec.api());
+        sfx_off.set_draft_copy(true);
+        sfx_off.set_draft_copy_json_v2(false);
+        const HostSim s_off = run_host_replay(sfx_off, pt, rt);
+
+        SuffixDrafter sfx_v2(3, 64, 4096);
+        sfx_v2.set_shadow_codec(codec.api());
+        sfx_v2.set_draft_copy(true);
+        sfx_v2.set_draft_copy_json_v2(true);
+        const HostSim s_v2 = run_host_replay(sfx_v2, pt, rt);
+        check(s_off.dc_hits == 0 && s_v2.dc_hits >= 2 && s_v2.dc_acc >= 6,
+              "JSON-v2 learns example JSON schema from prompt on Record #1 (off stays 0)");
+    }
+
+    // 5d) JSON-v2 repeated constant-value field learner + instant invalidation on mismatch + reset isolation
+    {
+        const std::string prompt = "Generate 5 event records as JSON array.\n";
+        const std::string reply =
+            "[{\"id\": 1, \"currency\": \"USD\", \"verified\": true, \"err\": null, \"note\": \"a\"}, "
+            "{\"id\": 2, \"currency\": \"USD\", \"verified\": true, \"err\": null, \"note\": \"b\"}, "
+            "{\"id\": 3, \"currency\": \"USD\", \"verified\": true, \"err\": null, \"note\": \"c\"}, "
+            "{\"id\": 4, \"currency\": \"USD\", \"verified\": true, \"err\": null, \"note\": \"d\"}, "
+            "{\"id\": 5, \"currency\": \"EUR\", \"verified\": true, \"err\": null, \"note\": \"e\"}]";
+        const auto pt = codec.encode(prompt);
+        const auto rt = codec.encode(reply);
+
+        SuffixDrafter sfx_v1(3, 64, 4096);
+        sfx_v1.set_shadow_codec(codec.api());
+        sfx_v1.set_draft_copy(true);
+        sfx_v1.set_draft_copy_json_v2(false);
+        const HostSim sim1 = run_host_replay(sfx_v1, pt, rt);
+
+        SuffixDrafter sfx_v2(3, 64, 4096);
+        sfx_v2.set_shadow_codec(codec.api());
+        sfx_v2.set_draft_copy(true);
+        sfx_v2.set_draft_copy_json_v2(true);
+        const HostSim sim2 = run_host_replay(sfx_v2, pt, rt);
+        std::printf("    [const-vals] v1 dc_acc=%lld rounds=%lld | v2 dc_acc=%lld rounds=%lld\n",
+                    (long long) sim1.dc_acc, (long long) sim1.rounds,
+                    (long long) sim2.dc_acc, (long long) sim2.rounds);
+        check(sim2.dc_acc > sim1.dc_acc + 10 && sim2.rounds < sim1.rounds,
+              "JSON-v2 repeated constant-value learner chains currency/verified/err across records");
+
+        // After currency changes to EUR, constant learner invalidates currency while keeping verified/err.
+        const auto after_eur = codec.encode(
+            "[{\"id\": 1, \"currency\": \"USD\", \"verified\": true}, "
+            "{\"id\": 2, \"currency\": \"USD\", \"verified\": true}, "
+            "{\"id\": 3, \"currency\": \"EUR\", \"verified\": true}, "
+            "{\"id\": 4, \"currency\": \"");
+        sfx_v2.reset();
+        sfx_v2.append(pt.data(), pt.size());
+        sfx_v2.set_prompt_len(pt.size());
+        sfx_v2.append(after_eur.data(), after_eur.size());
+        int32_t out[32]{};
+        const int k_inv = sfx_v2.propose(16, out);
+        std::string dinv;
+        if (k_inv > 0) codec.api().decode(codec.api().ctx, out, (size_t) k_inv, dinv);
+        check(dinv.find("USD") == std::string::npos,
+              "JSON-v2 constant-value learner invalidates immediately on value mismatch (no stale USD)");
+
+        // 5e) Constant-value learner invalidates already-tracked key even when new value > 48B or table has 64 keys.
+        {
+            const std::string long_val(60, 'Z');
+            const auto after_long = codec.encode(
+                "[{\"id\": 1, \"tag\": \"OK\"}, "
+                "{\"id\": 2, \"tag\": \"OK\"}, "
+                "{\"id\": 3, \"tag\": \"" + long_val + "\"}, "
+                "{\"id\": 4, \"tag\": \"");
+            sfx_v2.reset();
+            sfx_v2.append(pt.data(), pt.size());
+            sfx_v2.set_prompt_len(pt.size());
+            sfx_v2.append(after_long.data(), after_long.size());
+            const int kl = sfx_v2.propose(16, out);
+            std::string dlong;
+            if (kl > 0) codec.api().decode(codec.api().ctx, out, (size_t) kl, dlong);
+            check(dlong.find("OK") == std::string::npos,
+                  "JSON-v2 constant-value learner invalidates tracked key when new value exceeds 48B");
+
+            // Fill 64 distinct constant keys, then mutate key k0 -> k0 must still invalidate!
+            std::string fill64 = "[{";
+            for (int i = 0; i < 64; ++i) {
+                if (i > 0) fill64 += ", ";
+                fill64 += "\"k" + std::to_string(i) + "\": \"C" + std::to_string(i) + "\"";
+            }
+            fill64 += "}, {";
+            for (int i = 0; i < 64; ++i) {
+                if (i > 0) fill64 += ", ";
+                fill64 += "\"k" + std::to_string(i) + "\": \"C" + std::to_string(i) + "\"";
+            }
+            fill64 += "}, {\"k0\": \"CHANGED\"}, {\"k0\": \"";
+            const auto full64_ids = codec.encode(fill64);
+            sfx_v2.reset();
+            sfx_v2.append(pt.data(), pt.size());
+            sfx_v2.set_prompt_len(pt.size());
+            sfx_v2.append(full64_ids.data(), full64_ids.size());
+            const int k64 = sfx_v2.propose(16, out);
+            std::string d64;
+            if (k64 > 0) codec.api().decode(codec.api().ctx, out, (size_t) k64, d64);
+            check(d64.find("C0") == std::string::npos,
+                  "JSON-v2 constant-value learner invalidates tracked key even when 64 keys are full");
+        }
+    }
 }
 
 // Optional end-to-end replay over suite_18_traces.txt using the REAL SuffixDrafter + DraftPolicy + veto bypass.
@@ -999,6 +1244,7 @@ int main(int argc, char** argv) {
     test_default_off_invariance_and_prose_guard();
     test_positive_controls();
     test_adversarial_and_isolation();
+    test_json_v2();
     std::printf("draft_copy_test: %s (%d failures)\n", g_fail ? "FAILED" : "OK", g_fail);
     return g_fail ? 1 : 0;
 }

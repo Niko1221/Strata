@@ -8,7 +8,7 @@ import { nativeFixture, finishJob } from './helpers/native-fixture.mjs';
 
 const configOf = f => join(f.repo, 'strata-iq2_xs.json');
 
-for (const validFirst of [true, false]) test(`a load ${validFirst ? 'uses a valid' : 'refuses an invalid'} captured config even if the file changes after reading`, async t => {
+for (const validFirst of [true, false]) test(`a load refuses a ${validFirst ? 'valid' : 'malformed'} config replaced during launch`, async t => {
   const f = nativeFixture();
   try {
     await f.control.refresh(true);
@@ -35,15 +35,10 @@ for (const validFirst of [true, false]) test(`a load ${validFirst ? 'uses a vali
     });
     syncBuiltinESMExports();
     const done = await finishJob(f.control, f.control.operation('load', { model: 'iq2_xs' }).id);
-    assert.equal(done.state, validFirst ? 'done' : 'error', done.error);
-    if (validFirst) {
-      const instance = f.control.resolveInstance(done.result.instanceId);
-      assert.equal(JSON.parse(read(instance.configPath, 'utf8')).parallel, 2);
-    } else {
-      assert.match(done.error, /"parallel" must be a whole number/);
-      assert.equal(f.control.state().instances.length, 0);
-      assert.equal(f.calls.some(c => c.args.some(a => /serve[/\\]server\.py$/.test(String(a)))), false);
-    }
+    assert.equal(done.state, 'error');
+    assert.match(done.error, validFirst ? /changed/ : /"parallel" must be a whole number/);
+    assert.equal(f.control.state().instances.length, 0);
+    assert.equal(f.calls.some(c => c.args.some(a => /serve[/\\]server\.py$/.test(String(a)))), false);
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();

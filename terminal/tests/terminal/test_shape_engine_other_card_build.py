@@ -21,14 +21,22 @@ from strata_control import shape_engine as SE  # noqa: E402
 
 
 def pkg(version, backend="hip", variant="rx9070", archs=("gfx1201",)):
-    return SimpleNamespace(version=version, backend=backend, variant=variant, archs=tuple(archs), shape="q4_lite", size=10, installed_bytes=20, sha256="0" * 64, url="x", platform="windows-x86_64")
+    return SimpleNamespace(version=version, backend=backend, variant=variant, archs=tuple(archs), shape="q4_lite", size=10, installed_bytes=20,
+                           sha256="0" * 64, manifest_sha256="1" * 64, url="x", platform="windows-x86_64")
 
 
 def have(version, backend="hip", variant="rdna2", archs=("gfx1030", "gfx1031")):
     return SimpleNamespace(version=version, backend=backend, variant=variant, archs=tuple(archs), root=Path("/x") / f"{version}-{variant}")
 
 
-class Rule(unittest.TestCase):
+class NoFiles(unittest.TestCase):
+    def setUp(self):                # the packages here have no files; which build is installed is what is asked, not whether it is whole
+        patch = mock.patch.object(SE.ec, "verify")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+class Rule(NoFiles):
     def test_same_version_other_card_family_is_installed(self):
         with mock.patch.object(SE, "installed", return_value=[have("0.1.84")]):
             self.assertTrue(SE.newer_or_other_build("q4_lite", None, pkg("0.1.84"), "0.1.84"))
@@ -50,9 +58,9 @@ class Rule(unittest.TestCase):
         self.assertTrue(SE.newer_or_other_build("q4_lite", None, pkg("0.1.84"), None))
 
 
-class UpdateOne(unittest.TestCase):
+class UpdateOne(NoFiles):
     def ctx(self):
-        return SimpleNamespace(components=None, hardware={}, say=lambda *a, **k: None)
+        return SimpleNamespace(components=None, hardware={}, automatic=False, say=lambda *a, **k: None)
 
     def test_update_one_goes_on_to_fetch_the_other_build(self):
         from strata_control import updater
@@ -77,6 +85,7 @@ class UpdateOne(unittest.TestCase):
                 mock.patch.object(SE, "choose", return_value=(pkg("0.1.84"), [])), mock.patch.object(SE, "title_from_feed", return_value=None):
             row = SE.decide_one(SimpleNamespace(), self.ctx(), "q4_lite")
         self.assertEqual(row["status"], "available")
+        self.assertEqual(row["identity"], "1" * 64)
 
 
 if __name__ == "__main__":

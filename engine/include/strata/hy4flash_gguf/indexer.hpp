@@ -1,5 +1,8 @@
 #pragma once
 #include "strata/hy4flash_gguf/vision.hpp"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#include "strata/hy4flash_gguf/indexer_hmma_legacy.hpp"
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -26,6 +29,16 @@ struct IndexerWeights {
     const float* ape = nullptr;            ///< [key_dim, kpool]
 };
 
+/// Exact 132-byte certified INT8 pooled key (3.88x smaller than 512 B FP32 pooled key).
+/// Stores symmetric int8[128] + FP16 scale + outward-rounded FP16 L2 error radius `rho` so
+/// Cauchy-Schwarz bounds [L_p, U_p] guarantee 100.000% exact top-K parity with zero false negatives.
+struct alignas(4) IdxPool132 {
+    int8_t q[128];
+    uint16_t scale_f16;
+    uint16_t rho_f16;
+};
+static_assert(sizeof(IdxPool132) == 132, "IdxPool132 must be exact 132 B/pool");
+
 /// Cache completed pooled keys and the rows of the incomplete group.
 struct IndexerCache {
     int n_layers = 0, key_dim = 0, kpool = 0, max_pool = 0;
@@ -35,13 +48,23 @@ struct IndexerCache {
     int valid_pos = 0;
     /// Keep carry and pooled-key count on device for CUDA graph replay.
     void* counters = nullptr;   ///< device int2, {carry, n_pool}
-    std::vector<void*> pooled;  ///< per layer, device [key_dim, max_pool] f32
+    std::vector<void*> pooled;  ///< per layer, device-accessible [key_dim, max_pool] f32 (VRAM or mapped pinned RAM when cert132_host_exact)
+    std::vector<void*> pooled_host; ///< pinned host backing when `cert132_host_exact` is true (frees 3.88x Indexer VRAM!)
+    std::vector<void*> pooled_132;  ///< per layer, VRAM [max_pool] IdxPool132 (132 B/pool, 3.88x smaller than FP32!)
+    bool cert132_enabled = false;
+    bool cert132_host_exact = false;
     std::vector<void*> vg;      ///< per layer, device [2 * key_dim, kpool] f32, value then gate
     // Last speculative window's unpooled rows, including its incoming carry.
     // Small per-layer buffers make any accepted prefix reversible across pool boundaries.
     std::vector<void*> verify_vg;
     int verify_capacity = 0, verify_base = -1, verify_tokens = 0;
     std::vector<int32_t> ids;   ///< layer index by block id, -1 when the block has no indexer
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    /// Phase B (46-6): Volta (sm_70) & Turing (sm_75) bounding-envelope + L2 norm cache per sparse layer.
+    std::vector<void*> legacy_env_buf;
+    std::vector<own::IndexerEnvelopeLegacy> legacy_env;
+    bool legacy_hmma_enabled = false;
+#endif
 
     ~IndexerCache();
     IndexerCache() = default;
@@ -50,7 +73,7 @@ struct IndexerCache {
 };
 
 bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_indexer, int key_dim,
-                        int kpool, int max_tokens, std::string& err);
+                        int kpool, int max_tokens, std::string& err, bool host_exact_keys = false);
 
 /// Restore the indexer to the requested sequence position.
 bool indexer_cache_rewind(IndexerCache& c, int pos);
@@ -89,8 +112,26 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
 bool indexer_restore_window(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,
                             int new_len, std::string& err);
 
+/// C5: Single-kernel async batched restore of all sparse layers' carry + device counters (zero device_sync!).
+bool indexer_restore_window_async(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,
+                                  int new_len, void* stream, std::string& err);
+
 /// Zero the device pair and the host mirror unconditionally. Unlike `indexer_cache_rewind(0)`, never
 /// returns early because the host already says 0.
 bool indexer_force_reset(IndexerCache& c, std::string& err);
+
+struct IndexerStats {
+    uint64_t fast_select_hits = 0;
+    uint64_t tc_score_hits = 0;
+    uint64_t fast_pool1_hits = 0;
+    uint64_t cert132_hits = 0;
+    uint64_t cert132_pools_scanned = 0;
+    uint64_t cert132_survivors = 0;
+};
+IndexerStats indexer_stats();
+
+/// Standalone test helper: quantize `n_pools` FP32 [n_pools, 128] keys into IdxPool132 and run
+/// the Certified 132B screen + exact FP32 rerank vs full FP32 reference, returning max survivor count.
+bool indexer_cert132_selftest(int n_pools, int n_keep, int* out_mismatches, int* out_survivors, std::string& err);
 
 }  // namespace strata::hy4_flash

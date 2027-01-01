@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from serve import server
+from serve.fifo_lock import FifoLock
 from serve.frontend import ChatTemplate
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,7 +52,7 @@ class EncoderPipe:
 class TrackedLock:
     """Report the second request's lock attempt without changing Lock's acquisition/release behavior."""
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = FifoLock()
         self.attempted = threading.Event()
 
     def acquire(self, *args, **kwargs):
@@ -248,7 +249,7 @@ class VisionCacheLifetime(unittest.TestCase):
                 if case == "encode":
                     pipe.fail_at = 66
                 elif case == "markers":
-                    stack.enter_context(mock.patch.object(svc, "encode_prompt", return_value=[42]))
+                    stack.enter_context(mock.patch.object(svc, "_encode_prompt", return_value=([42], False)))
                 elif case == "starting":
                     svc.engine.max_context, svc.engine.starting = 0, True
                     error = server.EngineStarting

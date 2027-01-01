@@ -9,7 +9,7 @@ test('direct chat forwards only non-default response settings', async () => {
   let body;
   globalThis.fetch = async (_url, options) => {
     body = JSON.parse(options.body);
-    return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    return new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
   };
   try {
     get().expert = {};

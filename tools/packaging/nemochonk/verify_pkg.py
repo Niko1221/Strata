@@ -38,6 +38,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(PACK.parents[1] / "terminal"))
 
 import binary_deps  # noqa: E402
+import hip_runtime_check  # noqa: E402
 import lib_notices  # noqa: E402
 import elf_check  # noqa: E402
 import engine_version  # noqa: E402
@@ -154,7 +155,8 @@ def allow_missing_doctor(out) -> bool:
     return out.returncode == 2 or any(w in text for w in ("unknown", "usage", "unrecognized", "no command", "not supported", "invalid option"))
 
 
-def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes: list[str] | None = None, allow_sim: bool = False) -> list[str]:
+def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes: list[str] | None = None,
+          allow_sim: bool = False, hip_probe: bool = False, require_gpu: bool = False) -> list[str]:
     """The problems found (empty: the package is fine).  `notes` collects what was seen so a pass can say it."""
     problems: list[str] = []
     notes = notes if notes is not None else []
@@ -192,6 +194,15 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
         for p in sorted(folder.rglob("*")):
             if p.is_file():
                 problems += elf_check.problems(p)
+        if component.backend == "hip":
+            problems += hip_runtime_check.check_folder(folder)
+            if hip_probe:
+                probe_bad, probe_info = hip_runtime_check.probe_folder(folder, require_gpu=require_gpu)
+                problems += probe_bad
+                if probe_info.get("ok"):
+                    notes.append(f"--hip-probe: ok (devices={probe_info.get('device_count')}, rocr={probe_info.get('rocr_build_id', 'unknown')})")
+                elif probe_info.get("skipped_no_kfd") and not probe_bad:
+                    notes.append("--hip-probe: skipped (/dev/kfd absent)")
     problems += [f"notice: {m}" for m in lib_notices.missing(folder, component.entrypoint)]     # every bundled library has its licence text in licenses/
     if component.backend == "sycl":
         plat = "windows" if component.platform.startswith("windows") else "linux"
@@ -206,6 +217,13 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
             problems.append(f"notice: licenses/{lib_notices.INTEL_NOTICE} is missing from the SYCL package")
     if component.platform.startswith("macos") and not list(folder.glob("*.metal")):
         problems.append("a macOS package holds the *.metal kernel sources beside the program: none found")
+    if component.platform.startswith("windows") and component.backend == "hip":
+        # #11488: rocblas.dll/libhipblaslt.dll resolve ../.kpack from rocm/bin/; never flatten them into package root.
+        for flat in ("rocblas.dll", "libhipblaslt.dll"):
+            if (folder / flat).is_file():
+                problems.append(f"Windows HIP package must keep {flat} under rocm/bin/, not package root (#11488)")
+        if (folder / "rocm" / "bin" / "rocblas.dll").is_file() and not (folder / "rocm" / ".kpack").is_dir():
+            problems.append("Windows HIP package has rocm/bin/rocblas.dll without rocm/.kpack/ (#11488)")
     problems += build_id_problems(folder, component)
     if not run:
         problems += version_problems(folder, component, None, source_version())
@@ -213,6 +231,12 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
         env = dict(os.environ)
         if os.name != "nt":
             env["LD_LIBRARY_PATH"] = str(folder) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+        else:
+            lib_dirs = ec.package_lib_dirs(folder)
+            rocm_bin = folder / "rocm" / "bin"
+            if rocm_bin.is_dir() and str(rocm_bin) not in lib_dirs:
+                lib_dirs.append(str(rocm_bin))
+            env["PATH"] = os.pathsep.join(lib_dirs + ([env["PATH"]] if env.get("PATH") else []))
 
         def call(*argv, timeout=120):
             return subprocess.run([str(exe), *argv], capture_output=True, text=True, timeout=timeout, env=env, cwd=folder, errors="replace")
@@ -297,10 +321,17 @@ def main(argv=None) -> int:
     ap.add_argument("--no-run", action="store_true", help="do not start the program (a package of another platform or backend)")
     ap.add_argument("--fixture", type=Path, default=None, help="a small .strata file: `--verify-pack --model FILE --json` must be ok")
     ap.add_argument("--allow-sim", action="store_true", help="accept the CPU-simulated build (backend_mode sim_gpu): the test of this script on a PC without the GPU runtime")
+    ap.add_argument("--hip-probe", action="store_true", help="on a Linux HIP package/archive: run isolated env -i hsa_init() + hipGetDeviceCount() probe")
+    ap.add_argument("--require-gpu", action="store_true", help="with --hip-probe: fail if /dev/kfd is absent or hipGetDeviceCount() < 1")
     a = ap.parse_args(argv)
     if a.archive is not None:
         exe = f"{PROGRAM}.exe" if "windows" in a.archive.name else PROGRAM
         bad = [] if "windows" in a.archive.name else elf_check.archive_problems(a.archive, exe)
+        if "linux" in a.archive.name and "-hip" in a.archive.name:
+            bad += hip_runtime_check.check_archive(a.archive)
+            if a.hip_probe and not bad:
+                probe_bad, _ = hip_runtime_check.probe_archive(a.archive, require_gpu=a.require_gpu)
+                bad += probe_bad
         sv = source_version()
         if sv is not None and not a.archive.name.startswith(f"{PROGRAM}-{sv}-"):
             bad.append(f"the archive is named {a.archive.name!r}, the engine version is {sv} ({PROGRAM}-{sv}-<platform>-<backend>.tar.gz)")
@@ -312,7 +343,8 @@ def main(argv=None) -> int:
     if a.folder is None:
         ap.error("a package folder or --archive FILE is required")
     notes: list[str] = []
-    problems = check(a.folder, run=not a.no_run, fixture=a.fixture, notes=notes, allow_sim=a.allow_sim)
+    problems = check(a.folder, run=not a.no_run, fixture=a.fixture, notes=notes, allow_sim=a.allow_sim,
+                     hip_probe=a.hip_probe, require_gpu=a.require_gpu)
     for n in notes:
         print(f"{a.folder}: {n}")
     if problems:

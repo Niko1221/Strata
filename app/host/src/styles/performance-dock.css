@@ -1,0 +1,43 @@
+/* The floating chat toolbar and the message column share the same end edge.
+   Reserve the space in one layout pass so the transcript only reflows once. */
+.main:has(> .chatsplit[data-performance='inline']) {
+    --performance-width: 386px;
+}
+.main > .chat-toolbar[data-performance] {
+    width: calc(100% - var(--performance-width));
+    inset-inline-start: 0;
+    inset-inline-end: auto;
+}
+.main > .chatsplit[data-performance='inline'] {
+    grid-template-columns: minmax(0, 1fr) var(--performance-width);
+    transition: none;
+}
+.performance-dock {
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    border-inline-start: 1px solid var(--st-line);
+}
+/* Keep a suspended preview's state (including table search and file scroll).
+   Its controls must leave the focus order and its resize handle is unmounted. */
+.chatsplit[data-performance] > :not(.chatcol, .performance-dock) {
+    display: none;
+}
+.chatcol .st-msg--assistant .response-stats[aria-expanded='true'] {
+    opacity: 1;
+}
+.dialog-layer > .dialog-surface.performance-sheet {
+    width: min(430px, 100%);
+    height: min(960px, 100%);
+    max-height: 100%;
+}
+.performance-sheet > .dialog-head {
+    display: none;
+}
+.performance-sheet > .dialog-body {
+    flex: 1;
+    min-height: 0;
+    padding: 0;
+    overflow: hidden;
+    scrollbar-gutter: auto;
+}

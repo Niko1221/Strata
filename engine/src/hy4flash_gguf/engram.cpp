@@ -137,4 +137,119 @@ bool engram_token_map_load(const std::string& pack_dir, std::vector<int32_t>& ou
     return true;
 }
 
+namespace {
+
+bool read_exact(std::FILE* f, void* dst, std::size_t n) {
+    return n == 0 || std::fread(dst, 1, n, f) == n;
+}
+
+template <class T>
+bool read_pod(std::FILE* f, T& v) {
+    return read_exact(f, &v, sizeof(T));
+}
+
+bool skip_bytes(std::FILE* f, uint64_t n) {
+#ifdef _WIN32
+    return _fseeki64(f, (long long) n, SEEK_CUR) == 0;
+#else
+    return fseeko(f, (off_t) n, SEEK_CUR) == 0;
+#endif
+}
+
+bool skip_gguf_value(std::FILE* f, uint32_t vtype, int depth) {
+    if (depth > 3) return false;
+    switch (vtype) {
+        case 0: case 1: case 7: return skip_bytes(f, 1);
+        case 2: case 3: return skip_bytes(f, 2);
+        case 4: case 5: case 6: return skip_bytes(f, 4);
+        case 10: case 11: case 12: return skip_bytes(f, 8);
+        case 8: {
+            uint64_t len = 0;
+            return read_pod(f, len) && skip_bytes(f, len);
+        }
+        case 9: {
+            uint32_t et = 0;
+            uint64_t cnt = 0;
+            if (!read_pod(f, et) || !read_pod(f, cnt)) return false;
+            if (et == 0 || et == 1 || et == 7) return skip_bytes(f, cnt);
+            if (et == 2 || et == 3) return skip_bytes(f, cnt * 2);
+            if (et == 4 || et == 5 || et == 6) return skip_bytes(f, cnt * 4);
+            if (et == 10 || et == 11 || et == 12) return skip_bytes(f, cnt * 8);
+            for (uint64_t i = 0; i < cnt; ++i)
+                if (!skip_gguf_value(f, et, depth + 1)) return false;
+            return true;
+        }
+        default: return false;
+    }
+}
+
+bool load_token_map_from_gguf(const std::string& gguf_path, std::vector<int32_t>& out, std::string& err) {
+    std::FILE* f = std::fopen(gguf_path.c_str(), "rb");
+    if (!f) {
+        err = "engram: cannot open GGUF " + gguf_path;
+        return false;
+    }
+    uint32_t magic = 0, version = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!read_pod(f, magic) || !read_pod(f, version) || !read_pod(f, n_tensors) || !read_pod(f, n_kv) ||
+        magic != 0x46554747u) {
+        std::fclose(f);
+        err = "engram: invalid GGUF header in " + gguf_path;
+        return false;
+    }
+    for (uint64_t k = 0; k < n_kv; ++k) {
+        uint64_t klen = 0;
+        if (!read_pod(f, klen) || klen > 4096) { std::fclose(f); err = "engram: corrupt GGUF key"; return false; }
+        std::string key((std::size_t) klen, '\0');
+        if (!read_exact(f, key.data(), (std::size_t) klen)) { std::fclose(f); err = "engram: truncated GGUF key"; return false; }
+        uint32_t vtype = 0;
+        if (!read_pod(f, vtype)) { std::fclose(f); err = "engram: truncated GGUF type"; return false; }
+        const bool is_tmap = (key == "hy_v4_flash.engram.token_map" || key == "hy_v4_flash.ple.token_map" ||
+                              key == "hy_v4_flash.engram_token_map");
+        if (is_tmap && vtype == 9) {
+            uint32_t et = 0;
+            uint64_t cnt = 0;
+            if (!read_pod(f, et) || !read_pod(f, cnt) || cnt == 0 || cnt > (1u << 22)) {
+                std::fclose(f);
+                err = "engram: invalid token_map array in GGUF";
+                return false;
+            }
+            out.resize((std::size_t) cnt);
+            bool ok = false;
+            if (et == 4 || et == 5) {
+                ok = read_exact(f, out.data(), (std::size_t) cnt * sizeof(int32_t));
+            } else if (et == 10 || et == 11) {
+                std::vector<int64_t> tmp((std::size_t) cnt);
+                ok = read_exact(f, tmp.data(), (std::size_t) cnt * sizeof(int64_t));
+                if (ok) for (std::size_t i = 0; i < (std::size_t) cnt; ++i) out[i] = (int32_t) tmp[i];
+            }
+            std::fclose(f);
+            if (!ok) { out.clear(); err = "engram: short read on GGUF token_map"; return false; }
+            return true;
+        }
+        if (!skip_gguf_value(f, vtype, 0)) {
+            std::fclose(f);
+            err = "engram: failed skipping GGUF metadata key " + key;
+            return false;
+        }
+    }
+    std::fclose(f);
+    err = "engram: no token_map metadata found in " + gguf_path;
+    return false;
+}
+
+}  // namespace
+
+bool engram_token_map_load_or_gguf(const std::string& pack_dir, const std::string& gguf_path,
+                                   std::vector<int32_t>& out, std::string& err) {
+    if (!pack_dir.empty()) {
+        std::string e1;
+        if (engram_token_map_load(pack_dir, out, e1)) return true;
+        if (!gguf_path.empty() && load_token_map_from_gguf(gguf_path, out, err)) return true;
+        err = e1;
+        return false;
+    }
+    return load_token_map_from_gguf(gguf_path, out, err);
+}
+
 }  // namespace strata::hy4_flash

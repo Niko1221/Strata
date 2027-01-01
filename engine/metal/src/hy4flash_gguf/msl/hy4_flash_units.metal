@@ -101,6 +101,31 @@ kernel void xprep(device const float* x [[buffer(0)]], device float* xp [[buffer
     xp[4 * plane + t * per + i] = s0 + s1;
 }
 
+// xprep_strided: same as xprep but reads token rows at arbitrary float stride `x_stride` (for DenseGemvF32 on Q3_K/Q4_K/Q6_K).
+kernel void xprep_strided(device const float* x [[buffer(0)]], device float* xp [[buffer(1)]],
+                          constant uint& n [[buffer(2)]], constant uint& n_tok [[buffer(3)]],
+                          constant uint& x_stride [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    const uint per = n / 16;
+    if (gid >= per * n_tok) return;
+    const uint t = gid / per, i = gid % per;
+    device const float* src = x + (ulong)t * x_stride + 16 * i;
+    const uint plane = n_tok * n;
+    device float* raw = xp + t * n + 16 * i;
+    float v[16];
+    for (int j = 0; j < 16; ++j) v[j] = src[j];
+    float s0 = 0, s1 = 0;
+    for (int j = 0; j < 16; j += 2) { s0 += v[j]; s1 += v[j + 1]; }
+    const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f, 0.00006103515625f};
+    const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+    for (int j = 0; j < 16; ++j) {
+        raw[j] = v[j];
+        raw[plane + j] = v[j] * q2s[j & 7];
+        raw[2 * plane + j] = v[j] * p4s[j & 3];
+        raw[3 * plane + j] = (j & 1) ? v[j] * 0.00390625f : v[j];
+    }
+    xp[4 * plane + t * per + i] = s0 + s1;
+}
+
 // ---- decoders: Dec<F>::run(row, u, q, sc) decodes unit u of a row into q[UNIT] and sc = (d1, d2, m1, m2), so that
 // for any token: dot = d1 * sum_{j < UNIT/2} q[j] xs[j] + d2 * sum_{j >= UNIT/2} q[j] xs[j] - (m1 xsum0 + m2 xsum1)
 // with xs, xsum from X<F>::load.  A unit's weights are decoded once per row and applied to every token.
@@ -210,6 +235,53 @@ template <> struct Dec<T_F32> {   // 16 floats a unit
         for (int k = 0; k < 4; ++k) {
             const float4 v = p[k];
             q[4 * k] = v.x; q[4 * k + 1] = v.y; q[4 * k + 2] = v.z; q[4 * k + 3] = v.w;
+        }
+        sc = float4(1.0f, 1.0f, 0.0f, 0.0f);
+    }
+};
+
+template <> struct Dec<T_F16> {   // 16 binary16 a unit
+    static inline void run(device const uchar* row, int u, thread float* q, thread float4& sc, threadgroup const uint*) {
+        device const half* p = (device const half*)(row + 32 * u);
+        for (int k = 0; k < 16; ++k) q[k] = float(p[k]);
+        sc = float4(1.0f, 1.0f, 0.0f, 0.0f);
+    }
+};
+
+// Q2_K (type 10): raw x, exact float32 weight decode per 32-element unit u (two 16-element sub-blocks)
+template <> struct Dec<T_Q2_K> {
+    static inline void run(device const uchar* row, int u, thread float* q, thread float4& sc, threadgroup const uint*) {
+        device const uchar* b = row + (u >> 3) * 84;
+        const int ib = u & 7;
+        const float d = rdh(b + 80), dm = rdh(b + 82);
+        const uchar s0 = b[2 * ib], s1 = b[2 * ib + 1];
+        const float d0 = d * float(s0 & 15u), m0 = dm * float(s0 >> 4);
+        const float d1 = d * float(s1 & 15u), m1 = dm * float(s1 >> 4);
+        device const uchar* qs = b + 16 + 32 * (ib >> 2);
+        const uint sh = 2u * uint(ib & 3);
+        for (int l = 0; l < 16; ++l) {
+            q[l] = d0 * float((qs[l] >> sh) & 3u) - m0;
+            q[16 + l] = d1 * float((qs[16 + l] >> sh) & 3u) - m1;
+        }
+        sc = float4(1.0f, 1.0f, 0.0f, 0.0f);
+    }
+};
+
+// Q5_K (type 13): raw x, exact float32 weight decode per 32-element sub-block j = u & 7
+template <> struct Dec<T_Q5_K> {
+    static inline void run(device const uchar* row, int u, thread float* q, thread float4& sc, threadgroup const uint*) {
+        device const uchar* b = row + (u >> 3) * 176;
+        const int j = u & 7;
+        float sv, mv;
+        q4k_scale_min(j, b + 4, sv, mv);
+        const float dl = rdh(b) * sv, ml = rdh(b + 2) * mv;
+        device const uchar* qh = b + 16;
+        device const uchar* qs = b + 48 + 32 * (j >> 1);
+        const uint qsh = (j & 1) ? 4u : 0u;
+        for (int l = 0; l < 32; ++l) {
+            const uint lo = (qs[l] >> qsh) & 15u;
+            const uint hi = ((qh[l] >> j) & 1u) << 4;
+            q[l] = dl * float(lo | hi) - ml;
         }
         sc = float4(1.0f, 1.0f, 0.0f, 0.0f);
     }

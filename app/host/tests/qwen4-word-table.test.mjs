@@ -47,10 +47,12 @@ test('a chosen table on the disk takes the own table out of the download, never 
 
 test('the Models card uses the adjusted figures for the download line and the memory line', () => {
   const page = readFileSync(join(root, 'src/components/NativeModels.tsx'), 'utf8');
-  assert.match(page, /const q4Figures = withWordTable\(\{ downloadGb: selectedSize\?\.download_gb \?\? null, remainingGb: selectedSize\?\.remaining_download_gb \?\? null, fit: selectedSize \? fitOn\(selectedSize, labelHardware, true, \{ context, kv \}\) : null \}, q4PleOptions, q4Ple\);/);
+  assert.match(page, /const q4Figures = withWordTable\(\{ downloadGb: selectedSize\?\.download_gb \?\? null, remainingGb: selectedSize\?\.remaining_download_gb \?\? null, fit: configuring && selectedSize && !isQ4Selected \? fitOn\(selectedSize, labelHardware, true, \{ context, kv: q4Kv \}\) : null \}, q4PleOptions, q4Ple\);/);
   assert.match(page, /sizeGb\(q4Figures\.downloadGb \?\? selectedSize\.download_gb\)/);
   assert.match(page, /sizeGb\(q4Figures\.remainingGb!\)/);
-  assert.match(page, /fit=\{q4Figures\.fit \?\? null\}/);
+  assert.match(page, /profileMemory\(selectedSize, q4Ple\)/);
+  assert.match(page, /budget=\{unavailable \|\| deviceError \? null : q4Budget\}/);
+  assert.match(page, /fit=\{unavailable \|\| deviceError \? null : q4Figures\.fit \?\? null\}/);
 });
 
 test('the option says the same extra the total moves by (the coordinator: "+41 GB" beside 39 -> 59 GB read as a contradiction)', () => {

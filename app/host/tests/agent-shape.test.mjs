@@ -49,6 +49,17 @@ test('only native agent calls delegate a minimum completion to the server tokeni
   assert.deepEqual(shapeBody(wide, { nativeAgent: true }), { ...wide, strata_min_completion_tokens: 1024 });
 });
 
+test('every picture that the assistant read reaches the model; only older views of the browser are left out, with a word in their place', () => {
+  const pic = x => ({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + x } });
+  const step = (id, name, x) => [{ role: 'assistant', content: '', tool_calls: [{ id, type: 'function', function: { name, arguments: '{}' } }] }, { role: 'tool', tool_call_id: id, content: 'ok' }, { role: 'user', content: [{ type: 'text', text: 'Attached image(s) from tool result:' }, pic(x)] }];
+  const send = (...steps) => JSON.stringify(shapeBody({ model: 'm', tools: [{}], messages: [{ role: 'system', content: 's' }, { role: 'user', content: 'go' }, ...steps.flat()] }, { nativeAgent: true }).messages);
+  const read = send(step('a', 'read_image', 'MOCK'), step('b', 'read_image', 'RESULT'), step('c', 'mcp__own__chart', 'CHART'));
+  for (const x of ['MOCK', 'RESULT', 'CHART']) assert.ok(read.includes(x), x);
+  const views = send(step('a', 'mcp__strata-visual-browser__browser_inspect_design', 'VIEW1'), step('b', 'read_image', 'MOCK'), step('c', 'mcp__strata-visual-browser__browser_inspect_design', 'VIEW2'));
+  assert.deepEqual(['VIEW1', 'MOCK', 'VIEW2'].map(x => views.includes(x)), [false, true, true]);
+  assert.match(views, /Earlier screenshot omitted/);
+});
+
 test('the profile adds a response-settings copy of each shapeable route (local, or an OpenAI-style server on this network) and never of a cloud route', () => {
   const profile = buildProfile({
     local: [{ id: 'a', modelId: 'm', baseUrl: 'http://127.0.0.1:9001', context: 65536 }],
@@ -71,7 +82,7 @@ test('the profile adds a response-settings copy of each shapeable route (local, 
   assert.equal(providers['api-cloud'].compat?.thinkingFormat, undefined, 'a cloud service does not');   // (it may say "no store" field: #5903)
   const small = buildProfile({ local: [], connections: [{ id: 'own', name: 'Own', baseUrl: 'http://127.0.0.1:18798/v1', protocol: 'openai-chat', apiKey: '', models: [{ id: 'm', contextMax: 32768 }] }] });
   const own = JSON.parse(small.patch.slice(small.patch.indexOf('['))).find(e => e.id === 'llm-pi-ai').config.providers['api-own'];
-  assert.equal(own.models[0].maxTokens, 9830, 'a server on this network keeps 30 percent of its window for the reply so long tasks can be compacted (it was 28672 of 32768: no room, no compaction)');
+  assert.equal(own.models[0].maxTokens, 8192, 'a server on this network keeps a quarter of a small window for the reply so long tasks can be compacted (it was 28672 of 32768: no room, no compaction)');
   assert.match(profile.patch, /"baseURL": "http:\/\/127\.0\.0\.1:8791\/api\/internal\/agent-llm\/strata-local~s8192\/v1"/);
   assert.match(profile.patch, /"x-strata-budget": "8192"/);
   assert.match(profile.patch, /"provider": "strata-local~s8192"/, 'compaction keeps its timing on the copy too');
@@ -161,4 +172,32 @@ test('a model server on this network gets picture input unless its own model lis
   assert.equal(await createVisionProbe({ fetcher: async () => { throw new Error('down'); } }).check(conn, 'm'), null, 'unreachable is unknown: pictures stay on by default');
   const build = vision => JSON.parse(buildProfile({ local: [], connections: [{ id: 'own', name: 'Own', baseUrl: 'http://127.0.0.1:18798/v1', protocol: 'openai-chat', apiKey: '', models: [{ id: 'm', contextMax: 32768, vision }] }] }).patch.slice(buildProfile({ local: [], connections: [] }).patch.indexOf('['))).find(e => e.id === 'llm-pi-ai').config.providers['api-own'].models[0].input;
   assert.deepEqual(build(true), ['text', 'image']); assert.deepEqual(build(false), ['text']); assert.deepEqual(build(undefined), ['text', 'image'], 'pictures are on by default');
+});
+
+test('a cached local profile cannot redirect a pending turn or helper to a new worker', async () => {
+  const { activeLocalTarget } = await import('../server/agent/agent-bridge.mjs');
+  const one = {id:'one',baseUrl:'http://127.0.0.1:9011/v1',modelId:'first',key:'key-1'};
+  const two = {id:'two',baseUrl:'http://127.0.0.1:9012/v1',modelId:'second',key:'key-2'};
+  const profile = buildProfile({guardLocal:true, local:[one,two], connections:[], proxyBase:'http://127.0.0.1:9050/local'});
+  assert.ok(profile.patch.includes('http://127.0.0.1:9050/local/strata-local/v1'));
+  for (const [i,route] of profile.routes.entries()) {
+    const original = [one,two][i];
+    for (const key of [route.route,...Object.values(route.shaped)]) {
+      assert.equal(activeLocalTarget(profile,key,[two,one]),original.baseUrl);
+      assert.equal(activeLocalTarget(profile,key,[]),null);
+      for (const change of [{key:'changed'},{modelId:'third'},{id:'other'},{baseUrl:one.baseUrl+'/new'}])
+        assert.equal(activeLocalTarget(profile,key,[{...original,...change}]),null);
+    }
+  }
+});
+
+test('a forwarder refuses a route withdrawn during the request body', async t => {
+  let lookups=0;
+  const proxy = createLlmProxy({targetOf:()=>++lookups===1?'http://127.0.0.1:9/v1':null,samplingNow:()=>null});
+  const server = http.createServer((req,res)=>proxy(req,res,'strata-local~s0','/v1/chat/completions'));
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const r=await fetch('http://127.0.0.1:'+server.address().port,{method:'POST',body:'{}'});
+  assert.equal(r.status,409);
+  assert.equal(lookups,2);
 });

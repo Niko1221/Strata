@@ -19,19 +19,28 @@ struct VerifyScratch {
     int* n_it = nullptr;    // [1]
     bool ready = false;
 };
-static VerifyScratch g_vs;
+static VerifyScratch g_vs[16];
 
-inline bool ensure_scratch() {
-    if (g_vs.ready) return true;
-    if (cudaMalloc(&g_vs.it_exp, MAX_VP * sizeof(int)) != cudaSuccess ||
-        cudaMalloc(&g_vs.it_cnt, MAX_VP * sizeof(int)) != cudaSuccess ||
-        cudaMalloc(&g_vs.it_p, MAX_VP * 4 * sizeof(int)) != cudaSuccess ||
-        cudaMalloc(&g_vs.n_it, sizeof(int)) != cudaSuccess) {
+inline VerifyScratch* ensure_scratch() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { (void)cudaGetLastError(); return nullptr; }
+    VerifyScratch& v = g_vs[dev];
+    if (v.ready) return &v;
+    if (cudaMalloc(&v.it_exp, MAX_VP * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&v.it_cnt, MAX_VP * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&v.it_p, MAX_VP * 4 * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&v.n_it, sizeof(int)) != cudaSuccess) {
         (void)cudaGetLastError();
-        return false;
+        return nullptr;
     }
-    g_vs.ready = true;
-    return true;
+    v.ready = true;
+    return &v;
+}
+
+inline VerifyScratch* current_scratch() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { (void)cudaGetLastError(); return nullptr; }
+    return g_vs[dev].ready ? &g_vs[dev] : nullptr;
 }
 
 // Carry-free SWAR unpack of 4 S3_K weights -> 4 packed signed int8 (2q - 7); zero LDS LUT required.
@@ -68,35 +77,46 @@ __device__ __forceinline__ float sk_unit_val(const SbRaw& r, int2 xh, int2 xlo) 
 }
 
 // Deterministic single-block grouping of np <= 80 pairs into work items of up to 4 pairs sharing an expert.
-__global__ void __launch_bounds__(32) k_group_verify_hip(
+__global__ void __launch_bounds__(128) k_group_verify_hip(
     const int* __restrict__ ids, const int* __restrict__ pl, int np,
     int* __restrict__ it_exp, int* __restrict__ it_cnt, int* __restrict__ it_p, int* __restrict__ n_it) {
-    __shared__ int exp_l[MAX_VP];
-    __shared__ int cnt_l[MAX_VP];
-    __shared__ int p_l[MAX_VP][4];
-    if (threadIdx.x != 0) return;
-    int n = 0;
-    for (int i = 0; i < np; ++i) {
-        const int p = pl ? pl[i] : i;
-        const int e = ids[p];
-        int found = -1;
-        for (int k = 0; k < n; ++k) {
-            if (exp_l[k] == e && cnt_l[k] < 4) { found = k; break; }
-        }
-        if (found >= 0) {
-            p_l[found][cnt_l[found]++] = p;
-        } else {
-            exp_l[n] = e;
-            cnt_l[n] = 1;
-            p_l[n][0] = p;
-            ++n;
-        }
+    __shared__ int s_e[MAX_VP], s_p[MAX_VP], s_rank[MAX_VP], s_grp[MAX_VP];
+    __shared__ int s_n;
+    const int tid = threadIdx.x;
+    if (tid < np) {
+        const int p = pl ? pl[tid] : tid;
+        s_p[tid] = p;
+        s_e[tid] = ids[p];
     }
-    *n_it = n;
-    for (int k = 0; k < n; ++k) {
-        it_exp[k] = exp_l[k];
-        it_cnt[k] = cnt_l[k];
-        for (int q = 0; q < cnt_l[k]; ++q) it_p[k * 4 + q] = p_l[k][q];
+    if (tid == 0) s_n = 0;
+    __syncthreads();
+    if (tid < np) {
+        const int e = s_e[tid];
+        int occ = 0;
+        for (int j = 0; j < tid; ++j) if (s_e[j] == e) ++occ;
+        s_rank[tid] = occ;
+        if ((occ & 3) == 0) s_grp[tid] = atomicAdd(&s_n, 1);
+        else s_grp[tid] = -1;
+    }
+    __syncthreads();
+    const int n = s_n;
+    if (tid == 0) *n_it = n;
+    if (tid < n) it_cnt[tid] = 0;
+    __syncthreads();
+    if (tid < np) {
+        const int e = s_e[tid];
+        const int occ = s_rank[tid];
+        const int lead_occ = occ & ~3;
+        int g = s_grp[tid];
+        if (g < 0) {
+            for (int j = 0; j < tid; ++j) {
+                if (s_e[j] == e && s_rank[j] == lead_occ) { g = s_grp[j]; break; }
+            }
+        }
+        const int slot = occ & 3;
+        if (slot == 0) it_exp[g] = e;
+        it_p[g * 4 + slot] = s_p[tid];
+        atomicMax(&it_cnt[g], slot + 1);
     }
 }
 
@@ -390,16 +410,17 @@ inline bool try_launch_dedup(
     // Default (-1): auto-enable for pl==nullptr only; NCX_HIP_DEDUP=1 forces on, NCX_HIP_DEDUP=0 forces off.
     static const int env_on = std::getenv("NCX_HIP_DEDUP") ? std::atoi(std::getenv("NCX_HIP_DEDUP")) : -1;
     if (env_on == 0 || (env_on < 0 && pl != nullptr)) return false;
-    if (np < 2 || np > MAX_VP || !ensure_scratch()) return false;
-    k_group_verify_hip<<<1, 32, 0, st>>>(ids, pl, np, g_vs.it_exp, g_vs.it_cnt, g_vs.it_p, g_vs.n_it);
+    VerifyScratch* vs = ensure_scratch();
+    if (np < 2 || np > MAX_VP || !vs) return false;
+    k_group_verify_hip<<<1, 128, 0, st>>>(ids, pl, np, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it);
     if (mode != 2) {
-        if (i8 >= 2) k_w1q_dedup<true><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, g_vs.it_exp, g_vs.it_cnt, g_vs.it_p, g_vs.n_it, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
-        else k_w1q_dedup<false><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, g_vs.it_exp, g_vs.it_cnt, g_vs.it_p, g_vs.n_it, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
+        if (i8 >= 2) k_w1q_dedup<true><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
+        else k_w1q_dedup<false><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
     }
     if (g_probe) g_probe("x_w1");
     if (mode != 1) {
-        if (i8 >= 2) k_w2q_dedup<true><<<dim3(768 / 16, np), 256, 0, st>>>(tab, g_vs.it_exp, g_vs.it_cnt, g_vs.it_p, g_vs.n_it, sc.aq, sc.as, e8p, sc.y);
-        else k_w2q_dedup<false><<<dim3(768 / 16, np), 256, 0, st>>>(tab, g_vs.it_exp, g_vs.it_cnt, g_vs.it_p, g_vs.n_it, sc.aq, sc.as, e8p, sc.y);
+        if (i8 >= 2) k_w2q_dedup<true><<<dim3(768 / 16, np), 256, 0, st>>>(tab, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it, sc.aq, sc.as, e8p, sc.y);
+        else k_w2q_dedup<false><<<dim3(768 / 16, np), 256, 0, st>>>(tab, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it, sc.aq, sc.as, e8p, sc.y);
     }
     return true;
 }

@@ -245,6 +245,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 32;
         bytes = 17;
         return true;
+    case 41:   // Q1_0: 128 1-bit values + fp16 scale = 18 B (Hy4.1 GSQ-RCO experts)
+        elems = 128;
+        bytes = 18;
+        return true;
     case 42:
         elems = 64;
         bytes = 18;
@@ -558,8 +562,18 @@ private:
             tensors_.push_back(std::move(t));
         }
         uint64_t align = 32;
-        if (const MetaValue* a = get("general.alignment"))
-            if (a->u) align = a->u;
+        if (const MetaValue* a = get("general.alignment")) {
+            // The file's value, and it feeds the round-up below: near 2^64 the sum wraps and data_start_ lands inside
+            // the header; a value that is not a power of two puts every tensor off its boundary.  gguf-py and the app
+            // host's importer (app/host/server/gguf.mjs) refuse both.  No power of two wraps the round-up, and one that
+            // puts the data start past the end meets the check below.  No 4096 cap here: metal_repack.py writes 16384.
+            if (!a->is_num() || a->type == MetaType::F32 || a->type == MetaType::F64)
+                throw std::runtime_error("GGUF: general.alignment is not an integer in " + path_);
+            if (a->u == 0 || (a->u & (a->u - 1)) != 0)
+                throw std::runtime_error("GGUF: general.alignment " + std::to_string(a->u) + " is not a power of two in " +
+                                         path_);
+            align = a->u;
+        }
         alignment_ = align;
         data_start_ = (c.pos() + align - 1) / align * align;
         if (data_start_ > size_) {
@@ -750,11 +764,12 @@ private:
             const GgufFile& g = *shards_[i];
             const MetaValue* count = g.get("split.count");
             const MetaValue* no = g.get("split.no");
-            const MetaValue* tc = g.get("split.tensors.count");
-            if (!count || !no || count->u != n || no->u != i || (total && (!tc || tc->u != total->u)))
+            // #12271: a replacement shard (e.g. Unsloth's BF16 engram shard updated by set_split.py) may
+            // carry a stale per-shard split.tensors.count while its split.count/split.no and the summed
+            // tensor count across all shards still match shard 0's split.tensors.count.
+            if (!count || !no || count->u != n || no->u != i)
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
-                                         " of " + std::to_string(n) + " of this model (split.count / split.no / "
-                                         "split.tensors.count)");
+                                         " of " + std::to_string(n) + " of this model (split.count / split.no)");
             tensors += g.listed_tensors();
         }
         if (total && tensors != total->u)
@@ -870,7 +885,7 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
         "hy_v4_flash.leading_dense_block_count", "hy_v4_flash.expert_count", "hy_v4_flash.expert_used_count",
         "hy_v4_flash.expert_latent_length", "hy_v4_flash.expert_feed_forward_length",
         "hy_v4_flash.expert_shared_count", "hy_v4_flash.expert_gating_func",
-        "hy_v4_flash.rope.dimension_count", "hy_v4_flash.nextn_predict_layers",
+        "hy_v4_flash.rope.dimension_count",
         "hy_v4_flash.embedding_length_per_layer_input", "hy_v4_flash.ple.ngram_size",
         "hy_v4_flash.ple.heads_per_ngram",
     };
@@ -896,7 +911,9 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
 
     // One attention head count per layer, including the draft block where present.
     const uint64_t blocks = g.get("hy_v4_flash.block_count")->u;
-    const uint64_t mtp = g.get("hy_v4_flash.nextn_predict_layers")->u;
+    const MetaValue* mtp_v = g.get("hy_v4_flash.nextn_predict_layers");
+    if (mtp_v && !mtp_v->is_num()) return "hy_v4_flash.nextn_predict_layers is not a number";
+    const uint64_t mtp = mtp_v ? mtp_v->u : 0;
     if (mtp >= blocks) return "hy_v4_flash.nextn_predict_layers is not smaller than hy_v4_flash.block_count";
     const uint64_t columns = (g.get("hy_v4_flash.ple.ngram_size")->u - 1) *
                              g.get("hy_v4_flash.ple.heads_per_ngram")->u;

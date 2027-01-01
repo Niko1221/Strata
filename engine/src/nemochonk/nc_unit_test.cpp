@@ -4,10 +4,13 @@
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
 #include "nc_kernels.cuh"
+#include "ncx/ncx_kv_stream.hpp"
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "ncx/ncx_gdp_halo_plan.hpp"
+#include "ncx/ncx_iq_codec.cuh"
+#include "ncx/ncx_prefill_clamp.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -106,6 +109,60 @@ static bool test_mxfp4_cpu_gpu_parity() {
     cudaFree(d_tok); cudaFree(d_wt); cudaFree(d_out);
     return cos_sim > 0.99999;
 }
+
+#if !defined(STRATA_USE_HIP)
+static bool test_gdp_batch_slots() {
+    // Compare compact rows against separate convolution, recurrence and normalization
+    // launches. Slot 1 is idle. Slot 3 supplies the first row, not the last.
+    constexpr int H = 4, Q = H * 128, K = Q * 3, V = H * 64 * 3, G = H * 64;
+    constexpr int C = Q + K + V, stride = C + G + 4 * H, state = G * 128;
+    const NcGdpRows rows{3, stride, {3, 0, 2}};
+    constexpr int conv = 4 * C * 3, outputs = 4 * G, ssm = 4 * state;
+    std::mt19937 rng(943);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+    std::vector<uint16_t> data(conv + outputs + 3 * stride + 4 * C + G);
+    std::vector<float> recurrent(ssm + 2 * H);
+    for (auto& x : data) x = f32_to_bf16(dist(rng));
+    for (auto& x : recurrent) x = dist(rng);
+
+    __nv_bfloat16* buf = nullptr;
+    float* mem = nullptr;
+    if (cudaMalloc(&buf, (data.size() + C + G) * 2) != cudaSuccess) return false;
+    if (cudaMalloc(&mem, recurrent.size() * sizeof(float)) != cudaSuccess) { cudaFree(buf); return false; }
+    auto qs = buf, ks = qs + 4 * Q * 3, vs = ks + 4 * K * 3, out = buf + conv;
+    auto x = out + outputs, w = x + 3 * stride, norm = w + 4 * C, tmp = norm + G;
+    auto a = mem + ssm, bias = a + H;
+    std::vector<uint16_t> reference(conv + outputs), actual(conv + outputs);
+    std::vector<float> ref_state(ssm), got_state(ssm);
+    auto run = [&](bool batch, std::vector<uint16_t>& y, std::vector<float>& s) {
+        if (cudaMemcpy(buf, data.data(), data.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(mem, recurrent.data(), recurrent.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        if (batch) {
+            nc_gdp_t1_fused(x, qs, w, x + Q, ks, w + 4 * Q, x + Q + K, vs, w + 4 * (Q + K),
+                            x + C + G, x + C + G + H, a, bias, mem, x + C, norm, out, H, -1e30f, 1e-5f, nullptr, rows);
+        } else {
+            for (int r = 0; r < rows.count; ++r) {
+                const int i = rows.slot[r];
+                auto p = x + r * stride;
+                nc_gdp_conv1d_silu_qkv(p, tmp, qs + i * Q * 3, w, Q,
+                                       p + Q, tmp + Q, ks + i * K * 3, w + 4 * Q, K,
+                                       p + Q + K, tmp + Q + K, vs + i * V * 3, w + 4 * (Q + K), V, 1, nullptr);
+                nc_gdp_recurrence(tmp, tmp + Q, tmp + Q + K, p + C + G, p + C + G + H, a, bias, mem + i * state,
+                                  tmp + C, 1, H, 128, 64, 3, -1e30f, nullptr);
+                nc_gdp_o_norm_gated(tmp + C, p + C, norm, out + r * G, 1, H, 64, 1e-5f, nullptr);
+            }
+        }
+        return cudaMemcpy(y.data(), buf, y.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess &&
+               cudaMemcpy(s.data(), mem, s.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
+    bool ok = run(false, reference, ref_state) && run(true, actual, got_state);
+    cudaFree(mem);
+    cudaFree(buf);
+    ok = ok && reference == actual && ref_state == got_state;
+    std::printf("[%s] GDP compact rows vs independent slots (output, convolution and recurrent state)\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+#endif
 
 static bool test_gdp_recurrence_parity() {
     // Compare GPU k_gdp_recurrence_128x16 against exact FP32 CPU reference on T=5, H=24, dk=128, dv=64, hh=3
@@ -1887,6 +1944,71 @@ static bool test_mmproj_gguf() {
     return pass;
 }
 
+#if !defined(STRATA_USE_HIP)
+// Test the score-only interface directly. A single nonzero BF16 component
+// per head gives an independent reference, including negative dot products.
+static bool test_dsa_score_tiles() {
+    if (!nc_device_has_bf16_tc(0)) return true;
+    constexpr int H = 4, D = 128, rows = 32, depth = 65537;
+    const float scale = 1.0f / std::sqrt(float(H * D));
+    std::vector<uint16_t> q(rows * H * D), w(rows * H), k(depth * D);
+    std::vector<float> scores(rows * depth);
+    for (int r = 0; r < rows; ++r) {
+        for (int h = 0; h < H; ++h) {
+            const int d = (r * 13 + h * 37) % D;
+            q[(r * H + h) * D + d] = f32_to_bf16(float((r + h) % 4 + 1));
+            w[r * H + h] = f32_to_bf16(float(h + 1) * (r % 2 ? -0.5f : 0.25f));
+        }
+    }
+    for (int c = 0; c < depth; ++c)
+        for (int d = 0; d < D; ++d)
+            k[c * D + d] = f32_to_bf16(float((c * 19 + d * 17) % 31 - 15) / 8.0f);
+
+    __nv_bfloat16 *dq = nullptr, *dw = nullptr, *dk = nullptr;
+    float* ds = nullptr;
+    bool ok = cudaMalloc(&dq, 2 * q.size()) == cudaSuccess &&
+              cudaMalloc(&dw, 2 * w.size()) == cudaSuccess &&
+              cudaMalloc(&dk, 2 * k.size()) == cudaSuccess &&
+              cudaMalloc(&ds, sizeof(float) * scores.size()) == cudaSuccess &&
+              cudaMemcpy(dq, q.data(), 2 * q.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(dw, w.data(), 2 * w.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(dk, k.data(), 2 * k.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+    // Both sides of the grid-order boundary, plus partial query and key tiles.
+    const int cases[][2] = {{16, 16}, {17, 83}, {31, 4095}, {32, 65536}, {32, 65537}};
+    for (const auto& shape : cases) {
+        const int t = shape[0], ld = shape[1], start = ld - t;
+        const size_t bytes = size_t(t) * ld * sizeof(float);
+        if (!ok || cudaMemset(ds, 0xff, bytes) != cudaSuccess) { ok = false; break; }
+        nc_dsa_indexer_topk(dq, dw, dk, ds, nullptr, start, t, H, D, 2048,
+                            nullptr, nullptr, true, true);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpy(scores.data(), ds, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        for (int r = 0; ok && r < t; ++r) {
+            for (int c = 0; c < ld; ++c) {
+                const float v = scores[size_t(r) * ld + c];
+                float expected = 0.0f;
+                for (int h = 0; h < H; ++h) {
+                    const int d = (r * 13 + h * 37) % D;
+                    const float dot = bf16_to_f32(q[(r * H + h) * D + d]) * bf16_to_f32(k[c * D + d]);
+                    expected = std::fma(bf16_to_f32(w[r * H + h]) * scale, std::max(dot, 0.0f), expected);
+                }
+                if (c > start + r ? !std::isnan(v) : (!std::isfinite(v) || std::abs(v - expected) > 3e-6f)) {
+                    std::fprintf(stderr, "DSA scores: T=%d ld=%d r=%d c=%d got=%g expected=%g\n", t, ld, r, c, v, expected);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    cudaFree(ds); cudaFree(dk); cudaFree(dw); cudaFree(dq);
+    std::printf("[%s] DSA score-only BF16 reference and causal mask\n", ok ? "PASS/CHECK" : "FAIL");
+    return ok;
+}
+#endif
+
 static bool test_dsa_indexer_tc_parity() {
     int cc_major = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
@@ -3015,6 +3137,369 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+static bool test_serve_hold_bounds() {
+    bool ok = true;
+    int hn = -1, hid = -1;
+    ok &= nc_parse_serve_hold("49152:35", hn, hid) && hn == 49152 && hid == 35;
+    ok &= nc_parse_serve_hold("1:0", hn, hid) && hn == 1 && hid == 0;
+    hn = 7; hid = 9;
+    ok &= !nc_parse_serve_hold("0:35", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("-5:35", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10:-1", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold(":35", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10:", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10:abc", hn, hid) && hn == 7 && hid == 9;
+
+    // Draft cap near hold / max_new: guarantees gen_cnt + k + 1 <= cap and cur_pos == prompt + cap - 1.
+    ok &= (nc_serve_max_drafts(10, 10) == 0);
+    ok &= (nc_serve_max_drafts(9, 10) == 0);   // 1 token left -> plain 1-token step, no draft
+    ok &= (nc_serve_max_drafts(8, 10) == 1);   // 2 tokens left -> at most 1 draft (+ 1 bonus = 2)
+    ok &= (nc_serve_max_drafts(7, 10) == 2);
+    ok &= (nc_serve_max_drafts(4, 10) == 5);
+    ok &= (nc_serve_max_drafts(0, 100) == 5);
+
+    // Simulate hold lifecycle with SlotHold: stops at hold_n unless hold_id (35 = [/THINK]) is emitted first.
+    auto h = strata::core::slot_hold_from(5, 35, true);
+    ok &= (strata::core::slot_cap(64, h) == 5);
+    ok &= !strata::core::slot_hold_reached(h, 4, 64);
+    ok &= strata::core::slot_hold_reached(h, 5, 64);
+    strata::core::slot_hold_emitted(h, 35);
+    ok &= !h.on && (strata::core::slot_cap(64, h) == 64);
+    ok &= !strata::core::slot_hold_reached(h, 5, 64);
+
+    std::printf("[%s] Serve GEN hold=N:ID parse and draft cap: %s\n", ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "BAD");
+    return ok;
+}
+
+static bool test_random_default_seed() {
+    std::vector<uint64_t> seeds(64);
+    for (uint64_t& s : seeds) s = nc_random_seed();
+    std::sort(seeds.begin(), seeds.end());
+    const size_t uniq = (size_t)(std::unique(seeds.begin(), seeds.end()) - seeds.begin());
+    bool ok = (uniq == seeds.size());
+    std::printf("[%s] Random default seed per serve/HTTP request (64 consecutive draws): unique=%zu/%zu\n",
+                ok ? "PASS/CHECK" : "FAIL", uniq, seeds.size());
+    return ok;
+}
+
+static bool test_ncx_tmax_clamp_11238() {
+    bool ok = true;
+    // Engine::load() clamped Tmax 512 -> 256 at 128K on tight VRAM; callers holding stale 512 must clamp to 256.
+    ok &= (ncx::clamp_prefill_tmax(512, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(1024, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(128, 256) == 128);
+    ok &= (ncx::clamp_prefill_tmax(0, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(-1, 256) == 256);
+
+    // Cold prompts (reused = 0) across all #11238 failure lengths when pp_on = false and Tmax was clamped 512 -> 256.
+    const int lens[] = {19, 62, 256, 282, 371, 512, 720, 4096, 4099, 35022};
+    for (int n : lens) {
+        int o = 0;
+        const int pre_tail = (n >= 20) ? (n - 2) : -1;
+        while (o < n) {
+            // Even if caller mistakenly passed stale ppc=512, hard_cap=engine_tmax=256 clamps every chunk.
+            const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, 512, 256, false, 0, 256);
+            ok &= (T >= 1 && T <= 256 && o + T <= n);
+            o += T;
+        }
+        ok &= (o == n);
+    }
+
+    // Borrowed pool active (pp_on = true, pp_cap = 1024): allows chunks up to 1024 and avoids T <= 8 mid-prefill.
+    {
+        int o = 0;
+        const int n = 4100;
+        while (o < n) {
+            const int T = ncx::next_serve_prefill_chunk(o, n, -1, 1024, 256, true, 1024, 256);
+            ok &= (T >= 1 && T <= 1024 && o + T <= n);
+            o += T;
+        }
+        ok &= (o == n);
+    }
+
+    // Single-pass 5K prompt when borrowed pool cap >= n: must not split at 4096 (avoids double PCIe expert upload).
+    {
+        const int T = ncx::next_serve_prefill_chunk(0, 5051, -1, 8192, 512, true, 8192, 512);
+        ok &= (T == 5051);
+        // Agent turn crossing 4096 boundary within one chunk also stays single-pass.
+        const int T2 = ncx::next_serve_prefill_chunk(3600, 4600, -1, 4096, 512, true, 4096, 512);
+        ok &= (T2 == 1000);
+        // Long prompt exceeding one chunk still aligns intermediate checkpoints to ckpt_stride (8192).
+        const int T3 = ncx::next_serve_prefill_chunk(0, 16384, -1, 8192, 512, true, 8192, 512);
+        ok &= (T3 == 8192);
+    }
+
+    std::printf("[%s] ncx clamped Tmax prefill chunking (#11238): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool test_iq1s_codec_parity() {
+    bool ok = true;
+    ok &= ncx::is_gguf_iq_code(ncx::DC_IQ1_S);
+    ok &= (ncx::iq_sb_bytes(ncx::DC_IQ1_S) == 50);
+    ok &= (ncx::iq_sb_bytes(ncx::DC_R4_IQ1_32) == 144);
+#if !defined(__CUDACC__) && !defined(__HIP__)
+    std::mt19937 rng(0x191919u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    double max_err = 0.0;
+    for (int trial = 0; trial < 32; ++trial) {
+        uint8_t sb[50];
+        for (int i = 0; i < 50; ++i) sb[i] = static_cast<uint8_t>(rng() & 0xFFu);
+        // Valid finite FP16 super-scale (0x3400 = 0.25f)
+        sb[0] = 0x00; sb[1] = 0x34;
+        // Exercise all 8 scale levels & both delta signs across the 8 sub-blocks
+        for (int ib = 0; ib < 8; ++ib) {
+            uint16_t hw = static_cast<uint16_t>((rng() & 0x0FFFu) | ((ib & 7) << 12) | ((ib & 1) ? 0x8000u : 0u));
+            sb[34 + ib * 2 + 0] = static_cast<uint8_t>(hw & 0xFFu);
+            sb[34 + ib * 2 + 1] = static_cast<uint8_t>(hw >> 8);
+        }
+        float x[256];
+        for (int i = 0; i < 256; ++i) x[i] = dist(rng);
+
+        // Independent bit-exact reference per GGUF IQ1_S (type 19) spec
+        const double d = 0.25;
+        double ref = 0.0;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint16_t hw = static_cast<uint16_t>(sb[34 + ib * 2]) | (static_cast<uint16_t>(sb[35 + ib * 2]) << 8);
+            const double dl = d * static_cast<double>(2 * ((hw >> 12) & 7u) + 1);
+            const double delta = (hw & 0x8000u) ? -0.125 : 0.125;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) | (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+                const uint64_t gv = ncx::iqtab::iq1s_grid[idx];
+                const auto* b = reinterpret_cast<const int8_t*>(&gv);
+                for (int j = 0; j < 8; ++j)
+                    ref += dl * (static_cast<double>(b[j]) + delta) * static_cast<double>(x[ib * 32 + l * 8 + j]);
+            }
+        }
+        const float got = ncx::iq_dot_sb_host(ncx::DC_IQ1_S, sb, x);
+        max_err = std::max(max_err, std::fabs(static_cast<double>(got) - ref));
+    }
+    ok &= (max_err < 1e-4);
+    std::printf("[%s] IQ1_S (type 19) host dequant+dot parity: max_err=%.3g\n",
+                ok ? "PASS/CHECK" : "FAIL", max_err);
+#else
+    std::printf("[%s] IQ1_S (type 19) codec metadata check: %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+#endif
+    return ok;
+}
+
+static bool test_gdp_recurrence_block_11642() {
+    // Issue #11642: verify cleanroom 8-token blocked Gram-coupled k_gdp_recurrence_block
+    // against exact sequential CPU reference across T=8, 13, 64 and all (hh_outer, prebaked) modes.
+    std::mt19937 rng(11642u);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::uniform_real_distribution<float> ud(-1.5f, 0.5f);
+    const int H = 4, DK = 128, DV = 64, NHH = 3;
+    const int Ts[3] = {8, 13, 64};
+    bool ok = true;
+    double worst_o_err = 0.0, worst_s_err = 0.0;
+
+    for (int ti = 0; ti < 3; ++ti) {
+        const int T = Ts[ti];
+        for (int mode = 0; mode < 4; ++mode) {
+            const bool hh_outer = (mode & 1) != 0;
+            const bool prebaked = (mode & 2) != 0;
+
+            std::vector<uint16_t> hq((size_t)T * H * DK), hk((size_t)T * H * NHH * DK), hv((size_t)T * H * NHH * DV);
+            std::vector<uint16_t> hdec((size_t)T * H), hbet((size_t)T * H * NHH);
+            std::vector<float> hA((size_t)H), hdt((size_t)H), hS0((size_t)H * DV * DK);
+            for (auto& x : hq)   x = f32_to_bf16(nd(rng));
+            for (auto& x : hk)   x = f32_to_bf16(nd(rng));
+            for (auto& x : hv)   x = f32_to_bf16(nd(rng));
+            for (auto& x : hdec) x = f32_to_bf16(ud(rng));
+            for (auto& x : hbet) x = f32_to_bf16(ud(rng));
+            for (int h = 0; h < H; ++h) {
+                hA[h] = prebaked ? -std::exp(ud(rng) * 0.5f) : (ud(rng) * 0.5f);
+                hdt[h] = ud(rng) * 0.25f;
+            }
+            for (auto& x : hS0) x = nd(rng) * 0.2f;
+
+            // Exact sequential CPU reference
+            std::vector<float> ref_S = hS0;
+            std::vector<float> ref_O((size_t)T * H * DV, 0.0f);
+            for (int t = 0; t < T; ++t) {
+                for (int h = 0; h < H; ++h) {
+                    const float neg_ea = prebaked ? hA[h] : -std::exp(hA[h]);
+                    const float x_d = bf16_to_f32(hdec[(size_t)t * H + h]) + hdt[h];
+                    const float sp = (x_d > 20.0f) ? x_d : std::log1p(std::exp(x_d));
+                    const float d_log = std::max(neg_ea * sp, -1e30f);
+                    const float decay = std::exp(d_log);
+                    float* Sh = ref_S.data() + (size_t)h * DV * DK;
+                    for (int i = 0; i < DV * DK; ++i) Sh[i] *= decay;
+                    for (int p = 0; p < NHH; ++p) {
+                        const float b_in = bf16_to_f32(hbet[(size_t)t * H * NHH + (hh_outer ? (p * H + h) : (h * NHH + p))]);
+                        const float beta = 1.0f / (1.0f + std::exp(-b_in));
+                        const uint16_t* kptr = hk.data() + ((size_t)t * H * NHH + (hh_outer ? (p * H + h) : (h * NHH + p))) * DK;
+                        const uint16_t* vptr = hv.data() + ((size_t)t * H * NHH + (hh_outer ? (p * H + h) : (h * NHH + p))) * DV;
+                        double kn2 = 0.0;
+                        float k_norm[DK];
+                        for (int j = 0; j < DK; ++j) {
+                            const float kf = bf16_to_f32(kptr[j]);
+                            k_norm[j] = kf;
+                            kn2 += (double)kf * (double)kf;
+                        }
+                        const float kinv = 1.0f / std::sqrt((float)kn2 + 1e-6f);
+                        for (int j = 0; j < DK; ++j) k_norm[j] *= kinv;
+                        for (int v = 0; v < DV; ++v) {
+                            double sk = 0.0;
+                            for (int j = 0; j < DK; ++j) sk += (double)Sh[v * DK + j] * (double)k_norm[j];
+                            const float diff = bf16_to_f32(vptr[v]) - (float)sk;
+                            const float upd = beta * diff;
+                            for (int j = 0; j < DK; ++j) Sh[v * DK + j] += upd * k_norm[j];
+                        }
+                    }
+                    const uint16_t* qptr = hq.data() + ((size_t)t * H + h) * DK;
+                    double qn2 = 0.0;
+                    float q_norm[DK];
+                    for (int j = 0; j < DK; ++j) {
+                        const float qf = bf16_to_f32(qptr[j]);
+                        q_norm[j] = qf;
+                        qn2 += (double)qf * (double)qf;
+                    }
+                    const float qinv = (1.0f / std::sqrt((float)qn2 + 1e-6f)) * (1.0f / std::sqrt((float)DK));
+                    for (int j = 0; j < DK; ++j) q_norm[j] *= qinv;
+                    for (int v = 0; v < DV; ++v) {
+                        double acc = 0.0;
+                        for (int j = 0; j < DK; ++j) acc += (double)Sh[v * DK + j] * (double)q_norm[j];
+                        ref_O[((size_t)t * H + h) * DV + v] = bf16_to_f32(f32_to_bf16((float)acc));
+                    }
+                }
+            }
+
+            // GPU blocked recurrence (k_gdp_recurrence_block dispatched by nc_gdp_recurrence for T >= 8)
+            __nv_bfloat16 *dq, *dk, *dv, *ddec, *dbet, *dout;
+            float *dA, *ddt, *dS;
+            cudaMalloc(&dq, hq.size() * 2);
+            cudaMalloc(&dk, hk.size() * 2);
+            cudaMalloc(&dv, hv.size() * 2);
+            cudaMalloc(&ddec, hdec.size() * 2);
+            cudaMalloc(&dbet, hbet.size() * 2);
+            cudaMalloc(&dA, hA.size() * 4);
+            cudaMalloc(&ddt, hdt.size() * 4);
+            cudaMalloc(&dS, hS0.size() * 4);
+            cudaMalloc(&dout, ref_O.size() * 2);
+            cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(ddec, hdec.data(), hdec.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dbet, hbet.data(), hbet.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dA, hA.data(), hA.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ddt, hdt.data(), hdt.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dS, hS0.data(), hS0.size() * 4, cudaMemcpyHostToDevice);
+
+            nc_gdp_recurrence(dq, dk, dv, ddec, dbet, dA, ddt, dS, dout,
+                              T, H, DK, DV, NHH, -1e30f, 0, nullptr, prebaked, hh_outer);
+            cudaDeviceSynchronize();
+
+            std::vector<uint16_t> got_Ob(ref_O.size());
+            std::vector<float> got_S(hS0.size());
+            cudaMemcpy(got_Ob.data(), dout, got_Ob.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(got_S.data(), dS, got_S.size() * 4, cudaMemcpyDeviceToHost);
+
+            cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(ddec); cudaFree(dbet);
+            cudaFree(dA); cudaFree(ddt); cudaFree(dS); cudaFree(dout);
+
+            for (size_t i = 0; i < ref_O.size(); ++i)
+                worst_o_err = std::max(worst_o_err, std::fabs((double)bf16_to_f32(got_Ob[i]) - (double)ref_O[i]));
+            for (size_t i = 0; i < ref_S.size(); ++i)
+                worst_s_err = std::max(worst_s_err, std::fabs((double)got_S[i] - (double)ref_S[i]));
+        }
+    }
+    ok &= (worst_o_err < 2e-2 && worst_s_err < 2e-3);
+    std::printf("[%s] k_gdp_recurrence_block (#11642) 8-tok Gram parity (T=8,13,64 x 4 modes): max_o=%.3e max_s=%.3e\n",
+                ok ? "PASS/CHECK" : "FAIL", worst_o_err, worst_s_err);
+    return ok;
+}
+
+// E12: DSA-indexed cold-KV SSD spill planner + auto-cleaned spill file + coalesced selective top-K gather parity.
+static bool test_kv_ssd_spill_e12() {
+    bool ok = true;
+    // 1) Planner: 8 GB VRAM + 16 GB RAM PC (~4.5 GiB host pin cap) at 512K BF16 (5.0 GiB KV) -> auto-engages E12 SSD spill!
+    {
+        const ncx::KvStreamDecision d = ncx::kv_stream_plan(
+            /*budget_gib=*/7.8, /*max_ctx=*/524288, /*kv_row_bytes=*/512, /*n_dsa_layers=*/8,
+            /*integrated=*/false, /*host_pin_cap=*/(uint64_t)(4.5 * 1073741824.0),
+            /*cli_kv_resident=*/-1, /*cli_kv_grow=*/-1);
+        ok &= d.enabled && d.ssd_spill && d.resident_cells == 8192 && d.ram_cells > 0 && d.ram_cells < 524288 &&
+              d.ssd_max_bytes > 0 && d.ram_host_bytes <= (uint64_t)(4.5 * 1073741824.0);
+    }
+    // 2) Planner: ample RAM (64 GiB pin cap) at 512K BF16 -> RAM streaming only (ssd_spill=false)
+    {
+        const ncx::KvStreamDecision d = ncx::kv_stream_plan(
+            /*budget_gib=*/7.8, /*max_ctx=*/524288, /*kv_row_bytes=*/512, /*n_dsa_layers=*/8,
+            /*integrated=*/false, /*host_pin_cap=*/(uint64_t)(64.0 * 1073741824.0),
+            /*cli_kv_resident=*/-1, /*cli_kv_grow=*/-1);
+        ok &= d.enabled && !d.ssd_spill && d.ram_cells == 524288 && d.ssd_max_bytes == 0;
+    }
+    // 3) Planner: explicit --kv-resident 4096 with tight 16 MiB host pin cap @ 16K ctx -> E12 SSD spill
+    {
+        const ncx::KvStreamDecision d = ncx::kv_stream_plan(
+            /*budget_gib=*/16.0, /*max_ctx=*/16384, /*kv_row_bytes=*/512, /*n_dsa_layers=*/8,
+            /*integrated=*/false, /*host_pin_cap=*/(uint64_t)(16u << 20),
+            /*cli_kv_resident=*/4096, /*cli_kv_grow=*/-1);
+        ok &= d.enabled && d.ssd_spill && d.resident_cells == 4096 && d.ram_cells < 16384;
+    }
+    // 4) Live KvStreamLayer + KvSsdStage + KvSsdSpillFile round-trip: mixed RAM [0..1024) + SSD [1024..8192)
+    //    Verifies 0-byte diff AND coalesced selective reads (pread_calls << row count).
+    const int ctx = 8192, res = 4096, ram = 1024;
+    const size_t kv_rb = 272;  // Q8_0 row bytes
+    ncx::KvStreamLayer lay;
+    ncx::KvSsdStage stg;
+    size_t vram_b = 0, host_b = 0;
+    ok &= lay.init(ctx, res, kv_rb, &vram_b, &host_b, ram);
+    ok &= stg.init(2048, kv_rb, &vram_b, &host_b);
+    if (ok) {
+        std::vector<uint8_t> ref_k((size_t)ctx * kv_rb), ref_v((size_t)ctx * kv_rb);
+        for (int r = 0; r < ctx; ++r) {
+            for (size_t b = 0; b < kv_rb; ++b) {
+                ref_k[(size_t)r * kv_rb + b] = (uint8_t)((r * 131u + b * 17u + 3u) & 0xFFu);
+                ref_v[(size_t)r * kv_rb + b] = (uint8_t)((r * 197u + b * 29u + 7u) & 0xFFu);
+            }
+        }
+        // Upload to device and spill through copy_dev_to_host (straddling ram_cells=1024!)
+        void *dk = nullptr, *dv = nullptr;
+        cudaMalloc(&dk, ref_k.size());
+        cudaMalloc(&dv, ref_v.size());
+        cudaMemcpy(dk, ref_k.data(), ref_k.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dv, ref_v.data(), ref_v.size(), cudaMemcpyHostToDevice);
+        lay.copy_dev_to_host(0, ctx, dk, dv, nullptr, nullptr, &stg);
+        cudaDeviceSynchronize();
+        cudaFree(dk);
+        cudaFree(dv);
+        ok &= (lay.ssd_write_rows_cnt == (uint64_t)(ctx - ram));
+
+        // Build 128 selective top-K misses: 32 RAM tokens + 3 contiguous SSD spans (32+32+32 = 96 SSD rows) in shuffled order
+        std::vector<int32_t> miss;
+        for (int i = 0; i < 32; ++i) miss.push_back(i * 17);              // RAM [0..527]
+        for (int i = 0; i < 32; ++i) miss.push_back(2000 + i);            // SSD span 1
+        for (int i = 0; i < 32; ++i) miss.push_back(5120 + i);            // SSD span 2
+        for (int i = 0; i < 32; ++i) miss.push_back(7900 + i);            // SSD span 3
+        std::mt19937 rng(121212);
+        std::shuffle(miss.begin(), miss.end(), rng);
+
+        ok &= lay.gather_misses_into_stage(miss.data(), (int)miss.size(), stg);
+        int bad_bytes = 0;
+        for (size_t i = 0; i < miss.size(); ++i) {
+            const int tok = miss[i];
+            if (std::memcmp(stg.h_k + i * kv_rb, ref_k.data() + (size_t)tok * kv_rb, kv_rb) != 0) ++bad_bytes;
+            if (std::memcmp(stg.h_v + i * kv_rb, ref_v.data() + (size_t)tok * kv_rb, kv_rb) != 0) ++bad_bytes;
+        }
+        // 3 contiguous spans -> 6 pread calls (2 per span: K + V) instead of 192!
+        ok &= (bad_bytes == 0 && lay.ssd_read_rows_cnt == 96 && lay.ssd_read_calls_cnt == 6);
+        std::printf("[%s] E12 DSA cold-KV SSD spill (ram=%d ssd=%d): bad=%d writes=%llu reads=%llu pread_runs=%llu (16x coalesced)\n",
+                    ok ? "PASS/CHECK" : "FAIL", ram, ctx - ram, bad_bytes,
+                    (unsigned long long)lay.ssd_write_rows_cnt,
+                    (unsigned long long)lay.ssd_read_rows_cnt,
+                    (unsigned long long)lay.ssd_read_calls_cnt);
+    }
+    stg.release();
+    lay.release();
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3024,6 +3509,9 @@ int main() {
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
+#if !defined(STRATA_USE_HIP)
+    ok &= test_gdp_batch_slots();
+#endif
     ok &= test_gdp_wy_prefill_parity();
     ok &= test_dsa_radix_topk_and_mqa();
     ok &= test_fp8_block32_linear();
@@ -3045,6 +3533,9 @@ int main() {
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
+#if !defined(STRATA_USE_HIP)
+    ok &= test_dsa_score_tiles();
+#endif
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
@@ -3061,6 +3552,12 @@ int main() {
     ok &= test_gdp_halo_plan_11047();
     ok &= test_decode_serve_path();
     ok &= test_peer_direct_signal_mxfp4();
+    ok &= test_serve_hold_bounds();
+    ok &= test_random_default_seed();
+    ok &= test_ncx_tmax_clamp_11238();
+    ok &= test_iq1s_codec_parity();
+    ok &= test_gdp_recurrence_block_11642();
+    ok &= test_kv_ssd_spill_e12();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

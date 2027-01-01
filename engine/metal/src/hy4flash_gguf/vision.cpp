@@ -188,7 +188,7 @@ std::string check_picture_size(const VisionGeometry& g, int32_t h, int32_t w, in
 }
 
 std::string open_vision(VisionShard& out, mtl::Context& cx, const std::string& mmproj_path,
-                        const std::string& trunk_shard1, int32_t trunk_hidden) {
+                        const std::string& trunk_shard1, int32_t trunk_hidden, bool map_gpu) {
     std::string err;
     if (!out.tensors.open(mmproj_path, err)) return "vision shard: " + err;
     const gguf::File& f = out.tensors;
@@ -303,9 +303,12 @@ std::string open_vision(VisionShard& out, mtl::Context& cx, const std::string& m
         return std::string("the trunk shard could not be read for the image-token check: ") + e.what();
     }
 
-    // One no-copy wrap of the mapping gguf::File already made: page-aligned and rounded up by `open`.
-    out.weights = cx.wrap(f.map, f.map_bytes);
-    if (out.weights.handle == nullptr) return "the vision shard could not be wrapped as a Metal buffer";
+    out.cpu_only = !map_gpu;
+    if (map_gpu) {
+        // One no-copy wrap of the mapping gguf::File already made: page-aligned and rounded up by `open`.
+        out.weights = cx.wrap(f.map, f.map_bytes);
+        if (out.weights.handle == nullptr) return "the vision shard could not be wrapped as a Metal buffer";
+    }
     return {};
 }
 

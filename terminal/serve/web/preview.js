@@ -64,6 +64,22 @@
     return (/^svg\b/i.test(lang) && /^<svg[\s>]/i.test(s)) || (/^html?$/i.test(lang) && /^<[/a-z!]/i.test(s));
   };
 
+  // A blocked frame navigation can still replace the preview with a browser
+  // error page. Leave link text in place and the original code untouched.
+  // This is a presentation safeguard. The sandbox and page CSP still apply
+  // to the entire frame, including links created by an opted-in script.
+  function withoutNavigation(doc, env) {
+    if (!/<(?:a|area)\b/i.test(doc)) return doc;
+    const inert = env.document.implementation.createHTMLDocument("");
+    inert.documentElement.innerHTML = doc;
+    for (const link of inert.querySelectorAll("a, area")) {
+      link.removeAttribute("href");
+      link.removeAttributeNS("http://www.w3.org/1999/xlink", "href");
+      link.removeAttribute("ping");
+    }
+    return "<!doctype html>" + inert.documentElement.outerHTML;
+  }
+
   // a new frame holding the document (the sandbox attribute only counts when a frame is created, so a frame is never reused)
   function makeFrame(doc, {scripts = false, title = "", lang = ""} = {}, env = root) {
     const f = env.document.createElement("iframe");
@@ -71,7 +87,7 @@
     f.setAttribute("referrerpolicy", "no-referrer");
     f.setAttribute("allow", "");
     f.title = title; f.dataset.lang = lang;
-    if (doc) { f.dataset.opened = "1"; if (scripts) f.dataset.scripts = "1"; f.srcdoc = doc; }
+    if (doc) { f.dataset.opened = "1"; if (scripts) f.dataset.scripts = "1"; f.srcdoc = withoutNavigation(doc, env); }
     return f;
   }
 

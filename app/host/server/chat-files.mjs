@@ -9,9 +9,10 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, realpathSync } from 'node:fs';
+import { statSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { jsonFile } from './atomic-file.mjs';
 import { externalEnvironment } from './external-env.mjs';
 
 /** A folder no chat may use as its project: the top of a drive, or the system's own folders. */
@@ -31,18 +32,17 @@ export const isInside = (root, target) => {
   return rel === '' || (!!rel && !rel.startsWith('..') && !isAbsolute(rel));
 };
 
-/** The chat -> folder table, kept in one small file. */
+/** The chat -> folder table, kept in one small file. While another program holds the file at the start, every call throws: a chat must not work in the default folder instead of its own. */
 export function createChatFolders({ file }) {
-  let table = {};
-  try { const parsed = JSON.parse(readFileSync(file, 'utf8')); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) table = parsed; } catch { /* first run */ }
-  const save = () => {
-    try { mkdirSync(dirname(file), { recursive: true }); const tmp = file + '.tmp'; writeFileSync(tmp, JSON.stringify(table, null, 2)); renameSync(tmp, file); } catch { /* kept in memory */ }
-  };
+  const table = jsonFile(file, {
+    empty: () => ({}), valid: v => v !== null && typeof v === 'object' && !Array.isArray(v),
+    held: 'Another program is using the list of chat folders, so Strata does not know where this chat works. Wait a moment, then try again.',
+  });
   const alive = p => { try { return statSync(p).isDirectory(); } catch { return false; } };
   return {
     /** The folder of a chat, or null (none chosen, or it was deleted: then the chat falls back to the default). */
-    get(chatId) { const p = table[chatId]; return typeof p === 'string' && alive(p) ? p : null; },
-    info(chatId) { const p = table[chatId]; return p ? { path: p, name: basename(p) || p, exists: alive(p) } : null; },
+    get(chatId) { const p = table.get()[chatId]; return typeof p === 'string' && alive(p) ? p : null; },
+    info(chatId) { const p = table.get()[chatId]; return p ? { path: p, name: basename(p) || p, exists: alive(p) } : null; },
     set(chatId, dir) {
       const target = resolve(String(dir ?? '').trim());
       if (!String(dir ?? '').trim() || !isAbsolute(target)) throw Object.assign(new Error('Choose a folder first.'), { code: 'folder-missing' });
@@ -50,10 +50,10 @@ export function createChatFolders({ file }) {
       if (!st.isDirectory()) throw Object.assign(new Error("That's a file, not a folder."), { code: 'folder-missing' });
       const why = refusedFolder(target);
       if (why) throw Object.assign(new Error(why), { code: 'folder-refused' });
-      table[chatId] = target; save();
+      table.set({ ...table.get(), [chatId]: target });
       return { path: target, name: basename(target) || target, exists: true };
     },
-    clear(chatId) { delete table[chatId]; save(); },
+    clear(chatId) { const { [chatId]: had, ...rest } = table.get(); if (had !== undefined) table.set(rest); },
   };
 }
 
@@ -129,6 +129,7 @@ import { fileType } from './agent/deliverables.mjs';
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon', pdf: 'application/pdf' };
 export const mimeOf = file => MIME[String(file).split('.').pop().toLowerCase()] ?? 'application/octet-stream';
 const MAX_PREVIEW_TEXT = 1_000_000;
+const BINARY_PREVIEW_EXT = /\.(?:zip|tar|gz|tgz|bz2|xz|7z|rar|exe|dll|so|dylib|wasm|bin|dat|o|obj|a|lib|pdb|gguf|strata|safetensors|onnx|pt|pth|ckpt|mp4|webm|mov|mkv|avi|mp3|wav|m4a|ogg|flac|docx?|xlsx?|pptx?|sqlite|db|dmg|iso|msi|appimage|deb|rpm|whl|jar|class|pyc)$/i;
 
 /** A small CSV/TSV reader for the table preview: quotes, doubled quotes, commas/tabs inside quotes. */
 export function parseCsv(text, delimiter = ',', maxRows = 500) {
@@ -156,11 +157,12 @@ export function previewFile(root, rawPath, sessionId) {
   const base = { kind, name: basename(file), path: file, size: st.size, mtime: Math.round(st.mtimeMs), url: pathToFileURL(file).href };
   const raw = `/api/files/raw?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(file)}`;
   if (kind === 'image' || kind === 'pdf') return { ...base, rawUrl: raw, mime: mimeOf(file) };
-  if (kind === 'other') return { ...base, note: 'This kind of file has no preview. Open it in its own app.' };
-  if (st.size > MAX_PREVIEW_TEXT) return { ...base, note: 'This file is too big to show here. Open it in its own app.' };
+  if (kind === 'other' && BINARY_PREVIEW_EXT.test(file)) return { ...base, note: 'This kind of file has no preview. Open it in its own app.' };
+  if (st.size > MAX_PREVIEW_TEXT) return { ...base, note: kind === 'other' ? 'This kind of file has no preview. Open it in its own app.' : 'This file is too big to show here. Open it in its own app.' };
   const buf = readBytes(file);
   if (buf.subarray(0, 2048).includes(0)) return { ...base, kind: 'other', note: 'This file is not text, so it has no preview.' };
   const text = buf.toString('utf8');
+  if (kind === 'other') return { ...base, kind: 'text', text };
   if (kind === 'csv') {
     const limit = 500;
     const rows = parseCsv(text, file.toLowerCase().endsWith('.tsv') ? '\t' : ',', limit + 1);
@@ -191,6 +193,20 @@ export function rawFile(root, rawPath) {
   const mime = mimeOf(file);
   if (mime === 'application/octet-stream') throw Object.assign(new Error('Only pictures and PDFs are served this way.'), { code: 'bad-type' });
   return { bytes: readBytes(file), mime };
+}
+
+/** Only the PDFs explicitly included in this turn. Resolve filenames inside
+ * the chat folder on the host, never absolute paths supplied by the page. */
+export function stagedPdfs(root, names) {
+  if (names == null) return [];
+  const invalid = () => new Error('An attached PDF is unavailable. Attach it again in this chat.');
+  if (!Array.isArray(names) || names.length > 64) throw invalid();
+  return [...new Set(names)].map(name => {
+    if (typeof name !== 'string' || /[\\/:*?"<>|\x00-\x1f]/.test(name) || !/\.pdf$/i.test(name)) throw invalid();
+    const file = resolveChatFile(root, '.strata/attachments/' + name);
+    if (!statSync(file).isFile() || !/\.pdf$/i.test(file)) throw invalid();
+    return file;
+  });
 }
 
 /** Files the person attached from a deliverable; the next message to the chat names them (@path), so the assistant reads them again. */
