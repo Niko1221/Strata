@@ -74,7 +74,7 @@ Engine::~Engine() {
 static double sigm(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
 // S8_K superblocks [fp16 D][4 x u8 group scale][256 x int8] -> int8 [N][K] followed by fp16 group scales [N][K/64] (D * scale / 255)
-static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
+static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst, bool tiled) {
     const int nsb = K >> 8;
     int8_t* wq = reinterpret_cast<int8_t*>(dst);
     uint16_t* sc = reinterpret_cast<uint16_t*>(dst + static_cast<size_t>(N) * K);
@@ -82,14 +82,20 @@ static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
     std::vector<std::thread> th;
     for (int ti = 0; ti < nth; ++ti) {
         th.emplace_back([=]() {
-            for (int n = ti; n < N; n += nth) {
+            for (int n = ti * N / nth; n < (ti + 1) * N / nth; ++n) {
                 for (int i = 0; i < nsb; ++i) {
                     const uint8_t* bp = src + (static_cast<size_t>(n) * nsb + i) * 262;
                     const float D = rd_half(bp);
-                    std::memcpy(wq + static_cast<size_t>(n) * K + static_cast<size_t>(i) * 256, bp + 6, 256);
+                    if (tiled) {
+                        for (int z = 0; z < 2; ++z)
+                            std::memcpy(wq + S8Panel::weight(n, i * 256 + z * 128, K), bp + 6 + z * 128, 128);
+                    } else {
+                        std::memcpy(wq + static_cast<size_t>(n) * K + static_cast<size_t>(i) * 256, bp + 6, 256);
+                    }
                     for (int g = 0; g < 4; ++g) {
                         const float eff = D * (div255(bp[2 + g]));
-                        sc[static_cast<size_t>(n) * (K >> 6) + i * 4 + g] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(eff));
+                        const size_t pos = tiled ? S8Panel::scale(n, i * 4 + g, K) : static_cast<size_t>(n) * (K >> 6) + i * 4 + g;
+                        sc[pos] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(eff));
                     }
                 }
             }
@@ -292,6 +298,23 @@ void Engine::load(const Opts& op) {
     const double t0 = now_s();
     xe2.init(q, CH, is_gguf);
     // S8_K and S4_K trunk matrices are repacked into C_S8R / C_S4R; GGUF IQ*/Q4_K/Q8_0 trunk matrices into Wave-3 Xe2 tiles or SOA-16 / lossless R4_SOA16
+    no_xmx = std::getenv("NCSY_NO_XMX") != nullptr;
+    i8pf = std::getenv("NCSY_NO_I8PF") == nullptr;
+    bool grid_bmg = false;
+    bmg = false;
+    try {
+        namespace ex = sycl::ext::oneapi::experimental;
+        const auto arch = q.get_device().get_info<ex::info::device::architecture>();
+        bmg = arch == ex::architecture::intel_gpu_bmg_g21 || arch == ex::architecture::intel_gpu_bmg_g31;
+        grid_bmg = bmg;
+    } catch (...) {
+        // Preserve the name fallback for the existing fixed expert layout only.
+        const std::string dn = q.get_device().get_info<sycl::info::device::name>();
+        grid_bmg = dn.find("B70") != std::string::npos || dn.find("B60") != std::string::npos ||
+              dn.find("B580") != std::string::npos || dn.find("B570") != std::string::npos ||
+              dn.find("Battlemage") != std::string::npos;
+    }
+    native_bmg = XMX_N == 16 && bmg && !is_gguf;
     const bool allow_s8r = !std::getenv("NCSY_NO_S8R");
     const bool allow_s4r = !std::getenv("NCSY_NO_S4R");
     const bool allow_r4_trunk = is_gguf && !std::getenv("NCSY_NO_R4") && !(o.vram_gib > 0.0 && o.vram_gib <= 14.0);
@@ -333,7 +356,10 @@ void Engine::load(const Opts& op) {
         if (kv.first == "tok_embeddings.weight" || t.rows <= 0 || (t.cols % 256) != 0) continue;
         if (allow_s8r && t.code == C_S8K) {
             t.repack = true;
-            t.code = C_S8R;
+            // The proxy sampler reads the linear output matrix directly.
+            const bool panel = native_bmg && !no_xmx && i8pf && kv.first != "output.weight" &&
+                               t.rows % 16 == 0 && t.cols > 0 && t.cols <= 12288;
+            t.code = panel ? C_S8T : C_S8R;
             t.bytes = mat_bytes(C_S8R, static_cast<size_t>(t.rows), static_cast<size_t>(t.cols));
         } else if (allow_s4r && t.code == C_S4K) {
             t.repack = true;
@@ -389,7 +415,7 @@ void Engine::load(const Opts& op) {
         const uint8_t* srcp = t.host;
         if (t.repack) {
             tmp.resize(t.bytes);
-            if (t.code == C_S8R) repack_s8k(t.host, t.rows, t.cols, tmp.data());
+            if (t.code == C_S8R || t.code == C_S8T) repack_s8k(t.host, t.rows, t.cols, tmp.data(), t.code == C_S8T);
             else if (t.code == C_S4R) repack_s4k(t.host, t.rows, t.cols, tmp.data());
             else if (is_xe2_iq(t.code)) xe2.iq_pack_weights(t.code, t.host, tmp.data(), t.rows, t.cols, nth_repack);
             else if (is_r4_soa(t.code)) iq_repack_mat_r4_soa16(wire_codes.at(kv.first), t.host, t.rows, t.cols, tmp.data(), nth_repack);
@@ -418,8 +444,6 @@ void Engine::load(const Opts& op) {
                      total / 1073741824.0, now_s() - t0, tens.size(), n_s4r);
     }
 
-    no_xmx = std::getenv("NCSY_NO_XMX") != nullptr;
-    i8pf = std::getenv("NCSY_NO_I8PF") == nullptr;
 
     // Plan DSA KV residency (--kv-resident <cells> & --kv-grow / --no-kv-grow) BEFORE chunk auto-sizing & alloc_state()
     int n_dsa = 0;
@@ -1206,18 +1230,7 @@ void Engine::load(const Opts& op) {
     // Only immutable device slots can change layout. In particular,
     // CPU workers, the promotion clock and the borrowed arena all read
     // the ordinary pack layout. Do not change any of their inputs.
-    bool bmg = false;
-    try {
-        const auto arch = q.get_device().get_info<sycl::ext::oneapi::experimental::info::device::architecture>();
-        bmg = arch == sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21 ||
-              arch == sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31;
-    } catch (...) {
-        const std::string dn = q.get_device().get_info<sycl::info::device::name>();
-        bmg = dn.find("B70") != std::string::npos || dn.find("B60") != std::string::npos ||
-              dn.find("B580") != std::string::npos || dn.find("B570") != std::string::npos ||
-              dn.find("Battlemage") != std::string::npos;
-    }
-    pinned_grid = bmg && i8pf && !no_xmx && uniform_flags && g_multi_lc && !ents.empty() &&
+    pinned_grid = grid_bmg && i8pf && !no_xmx && uniform_flags && g_multi_lc && !ents.empty() &&
                   !std::getenv("NCSY_SIMPLE_MOE") && !std::getenv("NCSY_LCR1") && !std::getenv("NCSY_LCR2") &&
                   !std::getenv("NCSY_FAKE_STAGE") && !std::getenv("NCSY_ABL") && !n_file && !n_page;
     if (pinned_grid) {
@@ -2108,13 +2121,6 @@ static void coeffs(const Engine& E, const std::string& pf_read, const std::strin
 }
 
 // GEMV on a trunk tensor, with the FWHT of the activations (done in place on X) when the tensor stores rotated weights
-#define GEMV_T(tn, X, Y, M)                                                                         \
-    do {                                                                                            \
-        const Tensor& _t = T(tn);                                                                   \
-        if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128));                       \
-        mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                   \
-    } while (0)
-
 static const int g_abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;  // timing experiments only (wrong output)
 
 void Engine::gdp_layer(int lid, int Tn) {
@@ -2122,7 +2128,7 @@ void Engine::gdp_layer(int lid, int Tn) {
     const int gi = gdp_idx.at(lid);
     double tt = now_s();
     if (has(pf + "w_gdp_in.weight")) {
-        GEMV_T(pf + "w_gdp_in.weight", xa, proj, Tn);
+        project_trunk(T(pf + "w_gdp_in.weight"), xa, proj, Tn);
     } else {
         // Split GGUF GDP input projections: wq(3072), wk(9216), wv(4608), wgate(1536), wdecay(24), wbeta(72) = 18528
         // Quantize xa ONCE and share across all IQ/R4/SOA/Xe2 projections; when gemm2_jobs is enabled, run same-format groups in 1 launch!
@@ -2228,9 +2234,15 @@ void Engine::gdp_layer(int lid, int Tn) {
                 gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
                 gdp_scan_hist_esimd(q, gdp_S[gi], mtp.gdp_S_hist[gi], qn, kn, co, beta, decay, gout, Tn);
             } else {
-                if (wc.code == C_F32) gdp_conv_f32(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
-                else gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
-                gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+                if (native_bmg && wc.code == C_BF16 && Tn >= 512 && Tn % 2 == 0) {
+                    compact_conv_prep(q, proj, gdp_prev[gi], reinterpret_cast<const uint16_t*>(wc.dev), co,
+                                      reinterpret_cast<const float*>(T(pf + "decay.A_log").dev),
+                                      reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+                } else {
+                    if (wc.code == C_F32) gdp_conv_f32(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
+                    else gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
+                    gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+                }
                 tick("gdp_conv_prep", tt); tt = now_s();
                 gdp_scan_esimd(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
                 tick("gdp_scan", tt); tt = now_s();
@@ -2238,7 +2250,7 @@ void Engine::gdp_layer(int lid, int Tn) {
         }
         gdp_post(q, gout, proj, 18528, reinterpret_cast<const float*>(T(pf + "o_norm.weight").dev), gu, Tn);
     }
-    GEMV_T(pf + "wo.weight", gu, um, Tn);
+    project_trunk(T(pf + "wo.weight"), gu, um, Tn);
     tick("gdp_wo", tt);
 }
 
@@ -2361,7 +2373,7 @@ void Engine::dsa_layer(int lid, int Tn) {
             }
         }
         tick("dsa_attn", tt); tt = now_s();
-        GEMV_T(pf + "wo.weight", ato, um, Tn);
+        project_trunk(T(pf + "wo.weight"), ato, um, Tn);
         tick("dsa_wo", tt);
         return;
     }
@@ -2456,17 +2468,18 @@ void Engine::dsa_layer(int lid, int Tn) {
         dsa_attn_verify2(q, qd, flat_k, flat_v, sel, 2048, ato, past, Tn, dsc, dpart);
     }
     else if (Tn == 1) dsa_attn_decode(q, qd, flat_k, flat_v, sel, 2048, ato, past, dpart);
+    else if (native_bmg && Tn >= 512)
+        dsa_flat_groups<2, 1>(q, qd, flat_k, flat_v, sel, ato, Tn, past);
     else dsa_attn(q, qd, flat_k, flat_v, sel, 2048, ato, Tn, past);
     tick("dsa_attn", tt); tt = now_s();
-    GEMV_T(pf + "wo.weight", ato, um, Tn);
+    project_trunk(T(pf + "wo.weight"), ato, um, Tn);
     tick("dsa_wo", tt);
 }
 
 void Engine::dense_ffn(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".ffn.ffn.";
-    GEMV_T(pf + "w1.weight", xb, hbuf, Tn);
-    relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "w1.weight").rows);
-    GEMV_T(pf + "w2.weight", hbuf, uf, Tn);
+    project_trunk(T(pf + "w1.weight"), xb, hbuf, Tn);
+    project_trunk(T(pf + "w2.weight"), hbuf, uf, Tn, true);
 }
 
 void Engine::moe_layer_simple(int lid, int Tn) {
@@ -2537,9 +2550,8 @@ void Engine::moe_layer_simple(int lid, int Tn) {
     moe_combine(q, eo, wts, zr, Tn);
     rms_rows(q, zr, has(pf + "routed_expert_norm.weight") ? reinterpret_cast<const float*>(T(pf + "routed_expert_norm.weight").dev) : nullptr, zn, Tn, 768, 1e-5f);
     { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, Tn); }
-    GEMV_T(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
-    relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "shared_experts.w1.weight").rows);
-    GEMV_T(pf + "shared_experts.w2.weight", hbuf, us, Tn);
+    project_trunk(T(pf + "shared_experts.w1.weight"), xb, hbuf, Tn);
+    project_trunk(T(pf + "shared_experts.w2.weight"), hbuf, us, Tn, true);
     add_inplace(q, ur, us, static_cast<size_t>(Tn) * D);
     q.memcpy(uf, ur, sizeof(float) * static_cast<size_t>(Tn) * D);
     tick("moe_shared", t0);
@@ -2886,14 +2898,14 @@ void Engine::run_block(int bi, int Tn, int) {
         // ShortcutMoE reads `pre` (pre-mixer state): route early BEFORE mixer runs on GPU (zero q.wait()!).
         float sa[3];
         for (int s = 0; s < 3; ++s) sa[s] = hc_read(pf + "shortcut_moe_reader.read_logit", s);
-        wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xsc, Tn, D, 1e-5f);
+        read_state(pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xsc, Tn, D, 1e-5f);
         moe_early_start(lid, Tn);
     } else if (do_early_pf) {
         // Prefill early ShortcutMoE routing: compute gate + route + down_proj + async idx_h D2H BEFORE mixer overwrites xa!
         const double tr0 = now_s();
         float sa[3];
         for (int s = 0; s < 3; ++s) sa[s] = hc_read(pf + "shortcut_moe_reader.read_logit", s);
-        wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn, D, 1e-5f);
+        read_state(pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn, D, 1e-5f);
         route_moe(pf, xa, Tn);
         { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
         ev_pf_route = q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t));
@@ -2905,7 +2917,7 @@ void Engine::run_block(int bi, int Tn, int) {
         float a[3], w[3], g[3];
         coeffs(*this, pf + "attention_connection.reader.read_logit", pf + "attention_connection.writer.write_logit", pf + "attention_connection.writer.discount.retention_logit", a, w, g);
         t0 = now_s();
-        if (!(Tn == 1 && (g_abl & 32))) wide_read_rms(q, pre, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "attention_norm.weight").dev), xa, Tn, D, 1e-5f);
+        if (!(Tn == 1 && (g_abl & 32))) read_state(pre, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "attention_norm.weight").dev), xa, Tn, D, 1e-5f);
         if (is_gdp_layer(lid)) { gdp_layer(lid, Tn); tick("gdp", t0); }
         else { dsa_layer(lid, Tn); tick("dsa", t0); }
         if (!(Tn == 1 && (g_abl & 32))) wide_write(q, pre, um, st_m, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
@@ -2915,7 +2927,7 @@ void Engine::run_block(int bi, int Tn, int) {
         float a[3], w[3], g[3];
         coeffs(*this, pf + "ffn_connection.reader.read_logit", pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", a, w, g);
         t0 = now_s();
-        if (!(Tn == 1 && (g_abl & 32))) wide_read_rms(q, mid, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "ffn_norm.weight").dev), xb, Tn, D, 1e-5f);
+        if (!(Tn == 1 && (g_abl & 32))) read_state(mid, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "ffn_norm.weight").dev), xb, Tn, D, 1e-5f);
         if (!has_moe) {
             dense_ffn(lid, Tn);
             tick("dense", t0);
@@ -2927,7 +2939,7 @@ void Engine::run_block(int bi, int Tn, int) {
             float sa[3], sw[3], sg[3];
             for (int s = 0; s < 3; ++s) sa[s] = hc_read(pf + "shortcut_moe_reader.read_logit", s);
             (void)sw; (void)sg;
-            if (!(Tn == 1 && (g_abl & 32))) wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn, D, 1e-5f);
+            if (!(Tn == 1 && (g_abl & 32))) read_state(pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn, D, 1e-5f);
             moe_layer(lid, Tn);
         }
         if (mid == cur) {  // dense-only block: write into the other buffer
@@ -2995,7 +3007,7 @@ void Engine::run_block_pre_dsa(int bi, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".";
     float a[3], w[3], g[3];
     coeffs(*this, pf + "attention_connection.reader.read_logit", pf + "attention_connection.writer.write_logit", pf + "attention_connection.writer.discount.retention_logit", a, w, g);
-    wide_read_rms(q, cur, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "attention_norm.weight").dev), xa, Tn, D, 1e-5f);
+    read_state(cur, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "attention_norm.weight").dev), xa, Tn, D, 1e-5f);
 }
 
 void Engine::run_block_post_dsa(int bi, int Tn) {
@@ -3010,13 +3022,13 @@ void Engine::run_block_post_dsa(int bi, int Tn) {
     const bool has_moe = has_ffn && !has(pf + "ffn.ffn.w1.weight");
     if (has_ffn) {
         coeffs(*this, pf + "ffn_connection.reader.read_logit", pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", a, w, g);
-        wide_read_rms(q, mid, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "ffn_norm.weight").dev), xb, Tn, D, 1e-5f);
+        read_state(mid, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "ffn_norm.weight").dev), xb, Tn, D, 1e-5f);
         if (!has_moe) {
             dense_ffn(lid, Tn);
         } else {
             float sa[3];
             for (int s = 0; s < 3; ++s) sa[s] = hc_read(pf + "shortcut_moe_reader.read_logit", s);
-            wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn, D, 1e-5f);
+            read_state(pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn, D, 1e-5f);
             moe_layer(lid, Tn);
         }
         wide_write(q, mid, uf, cur, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
@@ -3030,10 +3042,10 @@ void Engine::run_readout_logits(int n, int nlog) {
     for (int s = 0; s < 3; ++s) a[s] = hc_read("wide_residual_readout.read_logit", s);
     const int r0 = n - nlog;
     if (mtp.loaded && hfin_raw) {
-        wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin_raw, nlog, D, 1e-5f);
+        read_state(cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin_raw, nlog, D, 1e-5f);
         q.memcpy(hfin, hfin_raw, static_cast<size_t>(nlog) * D * 4);
     } else {
-        wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nlog, D, 1e-5f);
+        read_state(cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nlog, D, 1e-5f);
     }
     const Tensor& to = T("output.weight");
     if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nlog) * (D / 128));
@@ -3163,7 +3175,7 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
         std::vector<float> host(static_cast<size_t>(32) * V);
         for (int r0 = 0; r0 < n; r0 += 32) {
             const int nr = std::min(32, n - r0);
-            wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nr, D, 1e-5f);
+            read_state(cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nr, D, 1e-5f);
             if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nr) * (D / 128));
             mm(to.code, to.dev, to.rows, to.cols, hfin, logits, nr);
             q.memcpy(host.data(), logits, static_cast<size_t>(nr) * V * 4).wait();
@@ -3195,7 +3207,7 @@ void Engine::forward_prompt_mtp(const int32_t* ids, int n) {
         const bool last = (done + c == n);
         prefill_chunk(ids + done, c, last, last ? 1 : 0);
         if (done + c > first_cell || last) {
-            wide_read_rms(q, cur, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin_raw, c, D, 1e-5f);
+            read_state(cur, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin_raw, c, D, 1e-5f);
             mtp_prefill_tail(*this, ids, n, hfin_raw, done, c, have_prev);
         }
         done += c;

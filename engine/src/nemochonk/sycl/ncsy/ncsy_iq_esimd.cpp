@@ -1325,6 +1325,45 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<float, 64> bf16x64_to_f32(es::simd<uin
     return u.template bit_cast_view<float>();
 }
 
+// For K=3072, keep four independent 768-column parts in the same
+// reduction order as the general ESIMD path. K=768 has just one part.
+template <int Parts, int Rows>
+void compact_bf_decode(sycl::queue& q, const uint16_t* w, int N, const float* x, float* y) {
+    static_assert(Parts == 1 || Parts == 4);
+    constexpr int size = Parts * Rows;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(N) * Parts, size),
+#if NCSY_HAVE_GRF_PROPS
+                       sx::properties{sycl::ext::intel::experimental::grf_size<128>},
+#endif
+                       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            if constexpr (Parts == 4) es::slm_init<4 * size>();
+            const int g = it.get_global_id(0);
+            const int row = g / Parts;
+            const int part = g % Parts;
+            es::simd<float, 64> acc(0.f);
+#pragma unroll 4
+            for (int i = 0; i < 12; ++i) {
+                const auto a = ld_cached<float, 64, 16>(x + part * 768 + i * 64);
+                const auto t = ld_past<uint16_t, 64, 16>(w + g * 768 + i * 64);
+                acc = mul_add<64>(bf16x64_to_f32(t), a, acc);
+            }
+            const float sum = hsum64(acc);
+            if constexpr (Parts == 4) {
+                const uint32_t offset = it.get_local_id(0) * 4;
+                es::slm_scalar_store<float>(offset, sum);
+                es::barrier();
+                if (part == 0) {
+                    auto v = es::slm_block_load<float, 4>(offset);
+                    y[row] = ((sum + static_cast<float>(v[1])) + static_cast<float>(v[2])) + static_cast<float>(v[3]);
+                }
+            } else {
+                y[row] = sum;
+            }
+        });
+    });
+}
+
 template <bool IS_BF16, int NT, bool K_SPLIT>
 void launch_esimd_raw_decode(sycl::queue& q, const void* W_ptr, int N, int K, int M,
                              const float* X, float* Y, int S_in) {
@@ -1815,7 +1854,17 @@ bool f32_esimd_dense(sycl::queue& q, const float* W, int N, int K, int M,
 }
 
 bool bf16_esimd_dense(sycl::queue& q, const uint16_t* W, int N, int K, int M,
-                      const float* X, float* Y) {
+                      const float* X, float* Y, bool native_bmg) {
+    if (native_bmg && M == 1) {
+        if (K == 3072 && (N == 128 || N == 256 || N == 512 || N == 768)) {
+            compact_bf_decode<4, 1>(q, W, N, X, Y);
+            return true;
+        }
+        if (K == 768 && (N == 3072)) {
+            compact_bf_decode<1, 4>(q, W, N, X, Y);
+            return true;
+        }
+    }
     if (N <= 0 || (K & 63) != 0 || M <= 0) return false;
     if (M <= 8) {
         const int nk64 = K >> 6;
