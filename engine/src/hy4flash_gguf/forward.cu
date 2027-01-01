@@ -13989,7 +13989,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     opt.on_routing_top32(il, tr.ids32, tr.scores32, opt.user);
                 }
                 // Plan 3 Y2: feed ranks 17..32 near-misses into ExpertHeat / SsdExpertStore!
-                if (mw.want_top32 && tr.ids32 != nullptr && nt == 1 && (slices.hot_cache || slices.ssd_active)) {
+                // Not on the async expert path: async_decode keeps the compute stream parked in
+                // expert_wait_miss_* until async_loop publishes miss_ready, and async_loop cannot get
+                // there while its host-side cudaStreamSynchronize(copy) waits for the supply copies that
+                // this spinning compute stream is holding back. Waiting for the compute stream from the
+                // host here deadlocks the pass instead of reading anything.
+                if (mw.want_top32 && tr.ids32 != nullptr && nt == 1 && (slices.hot_cache || slices.ssd_active) &&
+                    !async_decode) {
                     int32_t h32[32] = {};
                     if (cudaMemcpyAsync(h32, tr.ids32, 32 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
                         cudaStreamSynchronize(stream) == cudaSuccess) {
