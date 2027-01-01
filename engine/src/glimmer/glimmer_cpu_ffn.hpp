@@ -156,6 +156,7 @@ bool cpu_ffn_uses_q8k(int qtype) noexcept;
 const char* cpu_ffn_qtype_name(int qtype) noexcept;
 
 CpuSimdLevel cpu_ffn_detect_simd() noexcept;
+bool cpu_ffn_has_simd(CpuSimdLevel level) noexcept;
 const char* cpu_ffn_simd_name(CpuSimdLevel level) noexcept;
 
 // --- Activation quantization & tiled matvec/matmul dispatch ---

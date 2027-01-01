@@ -3755,13 +3755,13 @@ static void test_cpu_ffn_and_shared_kv_pool(const TempDir& tmp) {
         };
         const CpuSimdLevel detected = cpu_ffn_detect_simd();
         std::vector<CpuSimdLevel> levels = {CpuSimdLevel::Base};
-        if (static_cast<int>(detected) >= static_cast<int>(CpuSimdLevel::Avx2)) {
+        if (cpu_ffn_has_simd(CpuSimdLevel::Avx2)) {
             levels.push_back(CpuSimdLevel::Avx2);
         }
-        if (static_cast<int>(detected) >= static_cast<int>(CpuSimdLevel::AvxVnni)) {
+        if (cpu_ffn_has_simd(CpuSimdLevel::AvxVnni)) {
             levels.push_back(CpuSimdLevel::AvxVnni);
         }
-        if (static_cast<int>(detected) >= static_cast<int>(CpuSimdLevel::Avx512Vnni)) {
+        if (cpu_ffn_has_simd(CpuSimdLevel::Avx512Vnni)) {
             levels.push_back(CpuSimdLevel::Avx512Vnni);
         }
 
