@@ -37,6 +37,14 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
     // runs it): the community switch, cmake -DSTRATA_AMD_COMMUNITY_TUNING=OFF, defines STRATA_AMD_COMMUNITY_DOT_OFF and
     // gfx1010 gets the portable loop again (strata/core/amd_community.hpp).
     // same modulo-2^32 accumulation contract as the other branches (hip_compat/dp4a_rdna1.hpp, no dot instruction).
+#if defined(__gfx1010__)
+    if (__builtin_constant_p(a) && a == 0x01010101) {
+        return static_cast<int>(__builtin_amdgcn_sad_u8(static_cast<uint32_t>(b) ^ 0x80808080u, 0u, static_cast<uint32_t>(c)) - 512u);
+    }
+    if (__builtin_constant_p(b) && b == 0x01010101) {
+        return static_cast<int>(__builtin_amdgcn_sad_u8(static_cast<uint32_t>(a) ^ 0x80808080u, 0u, static_cast<uint32_t>(c)) - 512u);
+    }
+#endif
     return strata::hip_compat::dp4a_rdna1(a, b, c);
 #else
     const uint32_t ua = static_cast<uint32_t>(a);
@@ -111,6 +119,31 @@ __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask, int width = 32) {
     require_full_wave_mask(mask);
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__))
+    if constexpr (sizeof(T) == 4) {
+        if (__builtin_constant_p(lane_mask) && __builtin_constant_p(width)) {
+            int bits;
+            __builtin_memcpy(&bits, &value, 4);
+            int res;
+            if (lane_mask == 1 && width >= 2) {
+                res = __builtin_amdgcn_update_dpp(0, bits, 0x161, 0xf, 0xf, false);
+                T out; __builtin_memcpy(&out, &res, 4); return out;
+            } else if (lane_mask == 2 && width >= 4) {
+                res = __builtin_amdgcn_update_dpp(0, bits, 0x162, 0xf, 0xf, false);
+                T out; __builtin_memcpy(&out, &res, 4); return out;
+            } else if (lane_mask == 4 && width >= 8) {
+                res = __builtin_amdgcn_update_dpp(0, bits, 0x164, 0xf, 0xf, false);
+                T out; __builtin_memcpy(&out, &res, 4); return out;
+            } else if (lane_mask == 8 && width >= 16) {
+                res = __builtin_amdgcn_update_dpp(0, bits, 0x168, 0xf, 0xf, false);
+                T out; __builtin_memcpy(&out, &res, 4); return out;
+            } else if (lane_mask == 16 && width == 32) {
+                res = __builtin_amdgcn_permlanex16(0, bits, 0x76543210, 0xfedcba98, false, false);
+                T out; __builtin_memcpy(&out, &res, 4); return out;
+            }
+        }
+    }
+#endif
     return __shfl_xor(value, lane_mask, width);
 }
 
