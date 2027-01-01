@@ -56,6 +56,8 @@ FORBIDDEN_TREES = ("engine/third_party/strata-llama", "engine/third_party/llama.
 MARKER = re.compile(r"\b(adapted|transcribed|transcription|specialized|ported|derived|copied|verbatim|translated|lifted)\b[^.\n]{0,80}"
                     r"(llama\.cpp|ggml|vecdotq|ggml-common|ggml-quants)|(llama\.cpp|ggml)\b[^.\n]{0,60}\b(transcribed|verbatim|adapted|ported)\b"
                     r"|The ggml authors|Georgi Gerganov", re.I)
+# Every alternation in MARKER requires one of these lowercase ASCII substrings on the same line (none cross '\n' or fold from non-ASCII).
+_MARKER_NEEDLES = (b"ggml", b"llama.cpp", b"vecdotq", b"gerganov")
 
 
 def load_allowed(path):
@@ -155,16 +157,41 @@ def tracked(root):
     return sorted(p for p in out if os.path.splitext(p)[1].lower() in CODE_EXT and not p.startswith(SKIP) and not any(s in p for s in ("/node_modules/",)))
 
 
+def _has_marker(raw):
+    """True when MARKER matches raw. Prefilters in C on lowercase ASCII needles and decodes only matching lines."""
+    low = raw.lower()
+    seen = None
+    n = len(raw)
+    for needle in _MARKER_NEEDLES:
+        pos = low.find(needle)
+        while pos != -1:
+            ls = low.rfind(b"\n", 0, pos) + 1
+            le = low.find(b"\n", pos)
+            if le == -1:
+                le = n
+            if seen is None or ls not in seen:
+                if MARKER.search(raw[ls:le].decode("utf-8", "replace")):
+                    return True
+                if seen is None:
+                    seen = {ls}
+                else:
+                    seen.add(ls)
+            if le >= n:
+                break
+            pos = low.find(needle, le + 1)
+    return False
+
+
 def marked_files(root):
     found = []
     for p in tracked(root):
         full = os.path.join(root, p)
         try:
             with open(full, "rb") as fh:
-                text = fh.read().decode("utf-8", "replace")
+                raw = fh.read()
         except OSError:
             continue
-        if MARKER.search(text):
+        if _has_marker(raw):
             found.append(p)
     return found
 
