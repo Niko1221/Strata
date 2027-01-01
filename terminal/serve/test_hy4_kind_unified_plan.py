@@ -92,7 +92,7 @@ def test_f8_amd_session_cache_off_always_forwarded_by_control_and_serve(tmp_path
     hip_conv_only.write_bytes(b"\0arch=hy4flash format=gguf\0backend=hip\0--conversation-cache-dir\0")
     hip_conv_only.chmod(0o755)
     amd = Computer(ram_gb=64, engine_vendor="amd", gpus=[
-        {"index": 0, "vendor": "amd", "name": "RX 9070 XT", "vram_gb": 16, "usable": True}])
+        {"index": 0, "vendor": "amd", "name": "RX 9070 XT", "vram_gb": 16, "free_vram_gb": 16, "usable": True}])
 
     # 1. Control (`hy4_flash.config`) forwards explicit `off` + env opt-out
     for exe, want_flag in ((hip_both, "--session-cache-dir"), (hip_conv_only, "--conversation-cache-dir")):
@@ -176,7 +176,7 @@ def test_f11_pool_workers_routes_cleanly_per_backend_without_amd_threads_crash(t
         ("intel", "sycl", sycl_exe, None, True),
     ):
         comp = Computer(ram_gb=64, engine_vendor=vendor, gpus=[
-            {"index": 0, "vendor": vendor, "name": f"GPU {backend}", "vram_gb": 24, "usable": True}])
+            {"index": 0, "vendor": vendor, "name": f"GPU {backend}", "vram_gb": 24, "free_vram_gb": 24, "usable": True}])
         s = S.LaunchSettings(family="hy4-flash", model="IQ2_CH", model_path=str(m1), pack_path=str(pack),
                              engine_path=str(exe), extra={"--pool-workers": "8"})
         with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
@@ -205,7 +205,7 @@ def test_f13_drafting_off_emits_explicit_draft_off_on_all_4_backends(tmp_path, v
     dfly.write_bytes(gguf_fixture(architecture="hy_v4_next_dfly", expert_type=8))
     exe = _make_exe(tmp_path, backend)
     gpu = {"index": 0, "vendor": vendor, "name": f"Test {backend}", "vram_gb": 0.0 if uma else 24.0,
-           "usable": True, "uma": uma, **({"unified_gb": 128.0} if uma else {})}
+           "usable": True, "uma": uma, **({"unified_gb": 128.0} if uma else {"free_vram_gb": 24.0})}
     comp = Computer(ram_gb=128, engine_vendor=vendor, gpus=[gpu])
     s = S.LaunchSettings(family="hy4-flash", model="IQ2_CH", model_path=str(m1), pack_path=str(pack),
                          engine_path=str(exe), drafting="off")
@@ -243,7 +243,7 @@ def test_wave11_omits_auto_expert_vram_and_kv_resident_lets_engines_plan(tmp_pat
     m1, pack = _make_model_and_pack(tmp_path, "IQ2_CH")
     exe = _make_exe(tmp_path, backend)
     gpu = {"index": 0, "vendor": vendor, "name": f"Test {vendor} {vram}G", "vram_gb": vram,
-           "usable": True, "uma": uma, **({"unified_gb": unified_gb} if unified_gb else {})}
+           "free_vram_gb": vram, "usable": True, "uma": uma, **({"unified_gb": unified_gb} if unified_gb else {})}
     comp = Computer(ram_gb=128, engine_vendor=vendor, gpus=[gpu])
     s = S.LaunchSettings(family="hy4-flash", model="IQ2_CH", model_path=str(m1), pack_path=str(pack),
                          engine_path=str(exe))
@@ -371,7 +371,7 @@ def test_v0246_p01_arch18_c4_dfly_cli_contracts_preserved(tmp_path):
     ):
         exe = _make_exe(tmp_path, backend)
         gpu = {"index": 0, "vendor": vendor, "name": f"GPU {backend}", "vram_gb": 0.0 if uma else 32.0,
-               "usable": True, "uma": uma, **({"unified_gb": 128.0} if uma else {})}
+               "usable": True, "uma": uma, **({"unified_gb": 128.0} if uma else {"free_vram_gb": 32.0})}
         comp = Computer(ram_gb=128, engine_vendor=vendor, gpus=[gpu])
         s = S.LaunchSettings(family="hy4-flash", model="IQ2_CH", model_path=str(m1), pack_path=str(pack),
                              engine_path=str(exe))
