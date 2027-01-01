@@ -561,6 +561,15 @@ __device__ __forceinline__ float iq_lane_dot_q8(const IqLaneW& w, const int8_t* 
     }
 }
 
+template <int CODE>
+__device__ __forceinline__ float iq_lane_dot_q8_parts(const IqLaneW& w, const int8_t* __restrict__ xq_sb,
+                                                       float xd, int lane) {
+    const int2 x01 = *reinterpret_cast<const int2*>(xq_sb + lane * 8);
+    int s = __dp4a(w.w0, x01.x, 0x4B400000);
+    s = __dp4a(w.w1, x01.y, s);
+    return (__uint_as_float(static_cast<uint32_t>(s)) - 12582912.0f) * (w.s0 * xd);
+}
+
 // Warp-cooperative dot product: lane l (0..31) owns 8 elements [8*l .. 8*l+7] of one 256-weight GGUF block!
 // Matches ncx's exact 32-lane x 8-weight/lane superblock convention (works on CUDA and AMD HIP Wave32).
 __device__ __forceinline__ float iq_lane_dot_sb_f32(int code, const uint8_t* sb, const float (&xv)[8], int lane) {
@@ -765,6 +774,60 @@ inline float iq_fp16_h(uint16_t h) noexcept {
 inline void iq_k4_sc_min_h(int j, const uint8_t* sc12, uint8_t& sc, uint8_t& mn) noexcept {
     if (j < 4) { sc = sc12[j] & 63u; mn = sc12[j + 4] & 63u; }
     else { sc = (sc12[j + 4] & 0x0Fu) | ((sc12[j - 4] >> 6) << 4); mn = (sc12[j + 4] >> 4) | ((sc12[j] >> 6) << 4); }
+}
+
+inline bool iq_dequant_sb_host(int code, const uint8_t* sb, float* out) noexcept {
+    const float d = iq_fp16_h(iq_rd16_h(sb));
+    for (int ib = 0; ib < 8; ++ib) {
+        for (int l = 0; l < 4; ++l) {
+            const int base = ib * 32 + l * 8;
+            if (code == DC_IQ1_S) {
+                const uint16_t hw = iq_rd16_h(sb + 34 + ib * 2);
+                const float dl = d * static_cast<float>(2 * ((hw >> 12) & 7u) + 1);
+                const float delta = (hw & 0x8000u) ? -0.125f : 0.125f;
+                const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                                     (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+                const uint64_t gv = iqtab::iq1s_grid[idx];
+                const auto* v = reinterpret_cast<const int8_t*>(&gv);
+                for (int j = 0; j < 8; ++j) out[base + j] = dl * (static_cast<float>(v[j]) + delta);
+            } else if (code == DC_IQ2_XXS) {
+                const uint8_t* gidx = sb + 2 + ib * 8;
+                const uint32_t aux = iq_rd32_h(gidx + 4);
+                const float dl = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
+                const uint64_t gv = iqtab::iq2xxs_grid[gidx[l]];
+                const auto* v = reinterpret_cast<const uint8_t*>(&gv);
+                const uint8_t sign = iqtab::ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                for (int j = 0; j < 8; ++j) out[base + j] = dl * v[j] * ((sign >> j & 1u) ? -1.0f : 1.0f);
+            } else if (code == DC_IQ2_XS) {
+                const uint8_t sc = sb[66 + ib];
+                const float dl = d * (0.5f + static_cast<float>(l < 2 ? sc & 15u : sc >> 4)) * 0.25f;
+                const uint16_t qw = iq_rd16_h(sb + 2 + (ib * 4 + l) * 2);
+                const uint64_t gv = iqtab::iq2xs_grid[qw & 511u];
+                const auto* v = reinterpret_cast<const uint8_t*>(&gv);
+                const uint8_t sign = iqtab::ksigns_iq2xs[qw >> 9];
+                for (int j = 0; j < 8; ++j) out[base + j] = dl * v[j] * ((sign >> j & 1u) ? -1.0f : 1.0f);
+            } else if (code == DC_IQ2_S) {
+                const uint8_t sc = sb[74 + ib];
+                const float dl = d * (0.5f + static_cast<float>(l < 2 ? sc & 15u : sc >> 4)) * 0.25f;
+                const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                                     ((static_cast<uint32_t>(sb[66 + ib]) << (8 - 2 * l)) & 0x300u);
+                const uint64_t gv = iqtab::iq2s_grid[idx];
+                const auto* v = reinterpret_cast<const uint8_t*>(&gv);
+                const uint8_t sign = sb[34 + ib * 4 + l];
+                for (int j = 0; j < 8; ++j) out[base + j] = dl * v[j] * ((sign >> j & 1u) ? -1.0f : 1.0f);
+            } else if (code == DC_IQ4_XS) {
+                const uint16_t sch = iq_rd16_h(sb + 2);
+                const uint8_t scl = sb[4 + (ib >> 1)];
+                const int ls = static_cast<int>(((scl >> (4 * (ib & 1))) & 15u) | (((sch >> (2 * ib)) & 3u) << 4));
+                const float dl = d * static_cast<float>(ls - 32);
+                const uint8_t* qs = sb + 8 + ib * 16 + (l & 1) * 8;
+                for (int j = 0; j < 8; ++j) out[base + j] = dl * iqtab::kvalues_iq4nl[l < 2 ? qs[j] & 15u : qs[j] >> 4];
+            } else {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 inline float iq_dot_sb_host(int code, const uint8_t* sb, const float* x) noexcept {

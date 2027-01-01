@@ -34,7 +34,7 @@ endif()
 set(_nc_cu ${_nc_dir}/nc_kernels.cu ${_nc_dir}/nc_kquant_kernels.cu ${_nc_dir}/nc_engine.cu)
 set_source_files_properties(${_nc_cu} PROPERTIES LANGUAGE HIP)
 
-set(_nc_cpp ${_nc_dir}/nc_cpu_mxfp4.cpp ${_engine_root}/src/spec/suffix_drafter.cpp)
+set(_nc_cpp ${_nc_dir}/nc_cpu_mxfp4.cpp ${_nc_dir}/nc_iq_host.cpp ${_engine_root}/src/spec/suffix_drafter.cpp)
 set(_nc_is_x86 OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|i686)$")
   set(_nc_is_x86 ON)
@@ -88,6 +88,8 @@ endif()
 
 add_executable(nc_unit_test ${_nc_dir}/nc_unit_test.cpp)
 target_link_libraries(nc_unit_test PRIVATE nemochonk_core)
+add_executable(nc_iq_legacy_host_test ${_nc_dir}/nc_iq_legacy_host_test.cpp)
+target_link_libraries(nc_iq_legacy_host_test PRIVATE nemochonk_core)
 
 add_executable(nc_dbg ${CMAKE_CURRENT_SOURCE_DIR}/nc_dbg.cpp)
 target_link_libraries(nc_dbg PRIVATE nemochonk_core)
@@ -115,6 +117,7 @@ if(WIN32)
 endif()
 
 enable_testing()
+add_test(NAME nc_iq_legacy_host_test COMMAND nc_iq_legacy_host_test)
 
 # the register lane exchanges of ncx_hip_dpp.cuh against HIP's own shuffle (77 = no GPU)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ncx_hip_dpp_test.cu PROPERTIES LANGUAGE HIP)

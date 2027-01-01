@@ -253,7 +253,19 @@ inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
                                         const NcCpuActQ8_1* const* act_ptrs, int cnt, int K,
                                         float* out_m) noexcept {
     float acc[8] = {};
-    if (qt == NcQuantType::Q4_K) {
+    if (qt == NcQuantType::IQ2_XXS || qt == NcQuantType::IQ2_XS || qt == NcQuantType::IQ1_S ||
+        qt == NcQuantType::IQ2_S || qt == NcQuantType::IQ4_XS) {
+        const size_t sbytes = nc_qtype_block_bytes(qt);
+        for (int sb = 0; sb < K / 256; ++sb) {
+            for (int m = 0; m < cnt; ++m) {
+                float x[256];
+                const NcCpuActQ8_1* a = act_ptrs[m] + 8 * sb;
+                for (int b = 0; b < 8; ++b)
+                    for (int j = 0; j < 32; ++j) x[32 * b + j] = a[b].d * static_cast<float>(a[b].qs[j]);
+                acc[m] += nc_iq_dot_sb_f32(qt, row + static_cast<size_t>(sb) * sbytes, x);
+            }
+        }
+    } else if (qt == NcQuantType::Q4_K) {
         const int nsb = K >> 8;
         for (int sb = 0; sb < nsb; ++sb) {
             const uint8_t* p = row + (size_t)sb * 144u;
