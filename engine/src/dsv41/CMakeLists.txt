@@ -114,12 +114,19 @@ if(NOT TARGET strata_quant)
       "${_sq}/src/quant/x86/dot_avx.cpp" "${_sq}/src/quant/x86/act_avx.cpp"
       "${_sq}/src/quant/x86/dot_avx512.cpp" "${_sq}/src/quant/x86/act_avx512.cpp"
       "${_sq}/src/quant/sk_dispatch.cpp" "${_sq}/src/quant/sk_codecs_base.cpp"
-      "${_sq}/src/quant/x86/sk_codecs_avx2.cpp" "${_sq}/src/quant/x86/sk_codecs_avx512.cpp"
+      "${_sq}/src/quant/x86/sk_codecs_avx2.cpp" "${_sq}/src/quant/x86/sk_codecs_avxvnni.cpp" "${_sq}/src/quant/x86/sk_codecs_avx512.cpp"
     )
     target_compile_definitions(strata_quant PRIVATE STRATA_QUANT_X86_TIERS=1 STRATA_SK_X86_TIERS=1)
     if(MSVC)
       set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avx2.cpp" "${_sq}/src/quant/x86/dot_avx2.cpp" "${_sq}/src/quant/x86/act_avx2.cpp"
         PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avxvnni.cpp"
+          PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni;/clang:-ffp-contract=off")
+      else()
+        set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avxvnni.cpp"
+          PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      endif()
       set_source_files_properties("${_sq}/src/quant/x86/dot_avx.cpp" "${_sq}/src/quant/x86/act_avx.cpp"
         PROPERTIES COMPILE_OPTIONS "/arch:AVX")
       set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avx512.cpp" "${_sq}/src/quant/x86/dot_avx512.cpp" "${_sq}/src/quant/x86/act_avx512.cpp"
@@ -129,6 +136,8 @@ if(NOT TARGET strata_quant)
         PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
       set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avx2.cpp"
         PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+      set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avxvnni.cpp"
+        PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni;-ffp-contract=off")
       set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avx512.cpp"
         PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
       set_source_files_properties("${_sq}/src/quant/x86/dot_avx2.cpp" "${_sq}/src/quant/x86/act_avx2.cpp"

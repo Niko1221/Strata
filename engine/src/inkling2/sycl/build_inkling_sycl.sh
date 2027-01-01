@@ -68,9 +68,11 @@ if [ "$(uname -m)" = "x86_64" ]; then
     -c "${ENG_ROOT}/src/quant/sk_codecs_base.cpp" -o "${OUT_DIR}/q_sk_base.o"
   "${ICPX}" -std=c++20 -O3 -mavx2 -mfma -mf16c -ffp-contract=off "${QUANT_DEFS[@]}" "${QUANT_INC[@]}" \
     -c "${ENG_ROOT}/src/quant/x86/sk_codecs_avx2.cpp" -o "${OUT_DIR}/q_sk_avx2.o"
+  "${ICPX}" -std=c++20 -O3 -mavx2 -mfma -mf16c -mavxvnni -ffp-contract=off "${QUANT_DEFS[@]}" "${QUANT_INC[@]}" \
+    -c "${ENG_ROOT}/src/quant/x86/sk_codecs_avxvnni.cpp" -o "${OUT_DIR}/q_sk_avxvnni.o"
   "${ICPX}" -std=c++20 -O3 -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vnni -mavx2 -mfma -mf16c -ffp-contract=off "${QUANT_DEFS[@]}" "${QUANT_INC[@]}" \
     -c "${ENG_ROOT}/src/quant/x86/sk_codecs_avx512.cpp" -o "${OUT_DIR}/q_sk_avx512.o"
-  OBJS+=("${OUT_DIR}/q_sk_dispatch.o" "${OUT_DIR}/q_sk_base.o" "${OUT_DIR}/q_sk_avx2.o" "${OUT_DIR}/q_sk_avx512.o")
+  OBJS+=("${OUT_DIR}/q_sk_dispatch.o" "${OUT_DIR}/q_sk_base.o" "${OUT_DIR}/q_sk_avx2.o" "${OUT_DIR}/q_sk_avxvnni.o" "${OUT_DIR}/q_sk_avx512.o")
   for xkind in dot act; do
     "${ICPX}" -std=c++20 -O3 -mavx -mno-avx2 -mno-fma -mno-f16c -ffp-contract=fast "${QUANT_DEFS[@]}" "${QUANT_INC[@]}" \
       -c "${ENG_ROOT}/src/quant/x86/${xkind}_avx.cpp" -o "${OUT_DIR}/q_${xkind}_avx.o"

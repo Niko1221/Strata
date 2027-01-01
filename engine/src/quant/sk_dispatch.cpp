@@ -36,6 +36,7 @@ const Table& table() noexcept {
     static const Table t = []() {
         const auto& c = strata::quant::caps();
         if (c.avx512 && c.avx512_vnni) return STRATA_SK_TABLE(avx512, "avx512-vnni");
+        if (c.avx_vnni) return STRATA_SK_TABLE(avxvnni, "avx-vnni");
         if (c.avx2) return STRATA_SK_TABLE(avx2, "avx2");
         return STRATA_SK_TABLE(base, "scalar");
     }();
