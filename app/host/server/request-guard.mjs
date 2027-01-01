@@ -71,7 +71,9 @@ export function createRequestGuard({ port, bind, env = process.env, token = env.
   // program, and the page never carries it. The paths of ownSecret below have a secret of their own.
   // #12310: STRATA_ALLOW_LOCAL_SCRIPTS=1 is an explicit owner opt-in allowing non-browser loopback scripts to mutate /api
   // without x-strata-token while keeping browsers, cross-site requests, non-loopback peers, and goal checks blocked.
-  let strict = !!env.STRATA_WINDOW_TOKEN;
+  // #12632: STRATA_BROWSER_UI=1 is an explicit owner opt-in for accessing the web UI via a non-HTTPS reverse proxy
+  // (e.g. Tailscale/LAN proxy) where browsers may omit Sec-Fetch-* metadata, while keeping Host/Origin/CSRF checks intact.
+  let strict = !!env.STRATA_WINDOW_TOKEN && env.STRATA_BROWSER_UI !== '1';
   const allowLocalScripts = env.STRATA_ALLOW_LOCAL_SCRIPTS === '1';
   const loopbackOnly = isLoopbackBind(bind);
   const allowDockerHost = env.STRATA_ALLOW_DOCKER_HOST === '1';
@@ -154,12 +156,22 @@ export function createRequestGuard({ port, bind, env = process.env, token = env.
       if (path.startsWith('/api/') && origin !== undefined && originKind(origin, req)) return { 'access-control-allow-origin': String(origin), vary: 'Origin', 'access-control-allow-headers': `content-type, x-strata-client, x-strata-window, x-strata-base-rev, x-strata-save-mode, x-strata-library, x-strata-delta, x-strata-operation-id, x-strata-channel, x-strata-stream, ${TOKEN_HEADER}`, 'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS' };
       return {};
     },
-    /** May this static request be given the token? Only the page's own origin, or a navigation with no Origin. */
+    /** May this static request be given the token? Only the page's own origin, or a navigation with no Origin.
+     *  #12622: In desktop window (`strict`) mode, genuine top-level browser document navigations from loopback
+     *  (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`, `Sec-Fetch-Site: none|same-origin`, no `Origin`)
+     *  also receive the token so opening `http://127.0.0.1:<port>/` in a local browser works without 403 bad-token,
+     *  while cross-site/other-port pages, JS fetch(), iframes, remote peers, and plain scripts without Fetch Metadata
+     *  remain blocked. */
     mayHaveToken(req) {
-      if (strict) return false;
       const origin = req.headers?.origin;
       const site = String(req.headers?.['sec-fetch-site'] ?? '').toLowerCase();
       if (site === 'cross-site' || site === 'same-site') return false;
+      if (strict) {
+        if (checking || origin !== undefined || !isLoopbackPeer(req)) return false;
+        const mode = String(req.headers?.['sec-fetch-mode'] ?? '').toLowerCase();
+        const dest = String(req.headers?.['sec-fetch-dest'] ?? '').toLowerCase();
+        return mode === 'navigate' && dest === 'document' && (site === 'none' || site === 'same-origin');
+      }
       return origin === undefined || originKind(origin, req) !== null;
     },
     /** The page with this launch's token in it (and the same-origin framing rule). */

@@ -216,7 +216,14 @@ __global__ void quantize_f16_to_q8_1_kernel(const uint16_t* __restrict__ x_f16, 
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
             sum += __shfl_xor_sync(0xffffffffu, sum, o);
         }
+#if defined(STRATA_Q4_LITE)
+        // The block stores d in FP16. Below its smallest positive value, dividing
+        // by the unstorable scale can erase a nonzero block or inflate its peak.
+        // These inputs are integer multiples of 2^-24 and already fit in int8.
+        const float d = isfinite(amax) && amax > 0.0f ? fmaxf(amax / 127.0f, 0x1p-24f) : 0.0f;
+#else
         const float d = isfinite(amax) ? (amax / 127.0f) : 0.0f;
+#endif
         const int q = (d > 0.0f && isfinite(d)) ? __float2int_rn(v / d) : 0;
         const int qc = max(-127, min(127, q));
         out[b].qs[lane] = (int8_t) qc;

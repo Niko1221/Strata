@@ -16,8 +16,10 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #define NCXV_X86 1
 #include <immintrin.h>
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_MSC_VER)
 #include <intrin.h>
+#endif
+#if defined(_MSC_VER) && !defined(__clang__)
 #define NCXV_AVX2
 #define NCXV_AVX512
 #else
@@ -91,7 +93,7 @@ void Pool::run(int ntasks, const std::function<void(int, int)>& f) {
 // ------------------------------------------------------------------------------------------------
 bool avx2_available() {
 #if NCXV_X86
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_MSC_VER)
     int r[4];
     __cpuid(r, 0);
     if (r[0] < 7) return false;
@@ -116,7 +118,7 @@ static bool avx512_available() {
     if (const char* e = std::getenv("NCXV_NO_AVX512"))
         if (e[0] == '1') return false;
 #if NCXV_X86
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_MSC_VER)
     int r[4];
     __cpuidex(r, 7, 0);
     if (!((r[1] >> 16) & 1)) return false;          // avx512f

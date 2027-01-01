@@ -1,5 +1,77 @@
 # Mistral 5 NemoChonk (`strata-nemochonk`)
 
+## Concurrent text requests on one NVIDIA GPU
+
+Use matching versions of the server and CUDA ncx engine that support concurrent requests. The default is one request.
+To let four clients generate at once, choose **Concurrent requests** in the app or use
+`--parallel 4` with an installed NemoChonk pack. The other choices are 1, 2 and 3.
+With an Ultra pack installed and a compatible engine selected, run
+
+```sh
+strata launch --family nemochonk --model Ultra --parallel 4
+```
+
+Each slot has its own context and sampling state. Allow more GPU memory for longer contexts.
+Concurrent requests grow their key and value cache on the GPU. Use one request if you need
+`--no-kv-grow` or a positive `--kv-resident` setting.
+When a read crosses a 4,096-token checkpoint while other replies are decoding, active replies
+normally advance between chunks of up to 512 tokens. Solo reads with no other active decoder
+can borrow space from the expert cache to advance in checkpoint windows of up to 4,096 tokens,
+and shorter turns can use the same prefill window as a single request.
+If a slot is free, a waiting prompt can start at a chunk boundary when it needs at most half
+as much reading as the current prompt has left. A cached conversation counts only its new tokens.
+The long prompt resumes where it stopped. It can give way twice before it finishes reading.
+Picture requests wait for all text slots to finish and run alone.
+
+Each active reply normally gets one step between chunks. To try two or four steps, set
+`NCX_BATCH_BURST=2` or `NCX_BATCH_BURST=4`. This can delay the long prompt. The engine checks
+for a yield or cancellation between steps and starts no extra step after 32 ms.
+
+With multiple slots and vision off, the engine normally reserves workspace for up to 512 rows.
+Loading a vision pack keeps the card's usual size because picture requests use that workspace
+directly. An explicit `--tmax` or `NCX_TMAX` still sets the size, subject to memory limits.
+For a turn that fits up to the next checkpoint, or for a long read with no active decoder, the
+engine can borrow space from the expert cache to read in windows of up to 4,096 tokens. This
+avoids extra splits that can change the generated text and keeps solo prompts fast. While other
+slots are decoding, long reads drop back to 512-token chunks. Set `NCX_PP_CHUNK=512` to limit
+those pauses or `NCX_PP_CHUNK=4096` to allow larger windows on concurrent long reads too. A
+larger window can delay other requests. The engine returns the space before it runs another
+slot. Different memory limits and prefill boundaries can still produce different replies.
+
+When comparing the same prefix in prompts of different lengths, set
+`NCX_PREFILL_NO_SPLIT_K=1` on an NVIDIA Ampere or newer GPU. Set it for both runs.
+This keeps each cuBLASLt dot product in a single reduction during BF16 prefill.
+Splitting the sum can change rounding when the prompt length changes. The option applies
+to single and concurrent requests and to `ncx golden`. Kernels for eight or fewer rows
+stay the same.
+The option is off by default. It can change the generated text and does not guarantee
+identical results across different chunk boundaries, GPU models or CUDA versions.
+
+With two or more slots, ncx disables speculative decoding and defaults conversation parking to off.
+Pass `--conversation-cache-mib N` to opt into a shared host-RAM conversation cache behind the
+independent slots. When a slot is evicted or replaced by another prompt, ncx parks its KV and
+checkpoint state in host RAM and restores it onto any slot over PCIe on a later match.
+A slot can reuse its own previous prefix, even when the next turn omits an empty thinking block.
+That checkpoint uses about 27 MiB of system memory per slot on Nano.
+Choose one slot to keep drafting and automatic parking available.
+The setting applies to ncx packs on a single CUDA GPU with virtual memory support.
+Other NemoChonk backends and multi-GPU runs still use one request.
+
+On CUDA and HIP, use `--kv bf16`, `--kv q8_0` or `--kv q4_0` to choose a cache format. Leave it out
+to let the engine choose. The memory plan includes the indexer keys in every format.
+On CUDA with virtual memory support, the card maps memory in blocks as the prompt grows.
+Cancelling a read releases its blocks. Under pressure the engine first lends tail hot experts
+down to a 75% floor so cached contexts stay in memory, then releases the least-recently-used
+idle slot if more space is needed, and restores surplus freed memory back to the hot expert
+pool. It keeps active and paused requests.
+
+To diagnose sampling, set `NCX_BATCH_SAMPLE=0` before launch to select sampled tokens
+one request at a time. Greedy decoding still selects tokens together. `NCX_GDP_FUSE=0`
+controls the single-stream recurrence. Batched CUDA decode always uses the fused
+recurrence so each row updates the state of its own slot.
+
+## Engine overview
+
 Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading both Hugging Face sharded safetensors (`params.json`, `tekken.json`, `consolidated-*.safetensors`) and multi-shard native GGUF across all 19 quant formats (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, plus `MXFP4`, `F16`, `BF16`, `F32`) directly with zero external runtime dependencies.
 
 Supports both preview scales natively from `params.json` or GGUF metadata:
@@ -116,6 +188,8 @@ Or integrated into the main Strata engine build (`-DSTRATA_BUILD_NEMOCHONK=ON`).
   --gpus 1 --peer-device 1 --peer-direct 1 --ctx 32768 --elastic 1 --promote 3 \
   --port 8081 --host 127.0.0.1 --served-model-name nemochonk-nano-95b-q4km
 ```
+
+For JSON mode, use Strata's Python server (`strata serve`). The standalone `--port` endpoint accepts tool calls but returns HTTP 400 for `response_format` types `json_object` and `json_schema`. The Python server validates the generated output; this is not constrained decoding.
 
 In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://127.0.0.1:8081/v1` (or launch via Strata TUI / `strata serve`, which speaks the native `--serve` stdin/stdout protocol wired in `terminal/serve/nemochonk_kind.py`).
 

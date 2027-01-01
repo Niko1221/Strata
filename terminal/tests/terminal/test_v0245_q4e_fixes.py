@@ -181,7 +181,7 @@ class TestLoopDetectorAndPenalty(unittest.TestCase):
 
     def test_qwen4_does_not_raise_presence_penalty_on_loop_recovery(self):
         src = Path(server.__file__).read_text(encoding="utf-8")
-        self.assertIn('getattr(self, "family", None) != "qwen4"', src)
+        self.assertIn('want_pres = cur_pres if getattr(self, "family", None) == "qwen4" else max(1.5, cur_pres)', src)
         self.assertIn("reasoning_word_chain", src)
 
 
