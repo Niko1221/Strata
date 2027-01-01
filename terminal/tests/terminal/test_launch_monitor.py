@@ -91,6 +91,9 @@ class Connect(unittest.TestCase):
     def test_lan_address_remains_visible_in_the_compact_monitor(self):
         async def case(app, pilot):
             self.assertIn("LAN " + INFO["urls"][1], text_of(app))
+            top = text_of(app).splitlines()[0]
+            self.assertIn("http://192.168.1", top, "the compact Overview heading starts with the LAN address, not the loopback one")
+            self.assertNotIn(INFO["url"], top)
             await pilot.press("7")
             await pilot.pause(0.2)
             self.assertIn(INFO["urls"][1] + "/v1", text_of(app))
@@ -98,6 +101,17 @@ class Connect(unittest.TestCase):
 
         with Home():
             self.run_app(case, {**INFO, "lan_url": INFO["urls"][1]}, size=(60, 20))
+
+    def test_overview_heading_shows_the_lan_url(self):
+        async def case(app, pilot):
+            top = text_of(app).splitlines()[0]
+            self.assertIn(INFO["urls"][1], top)
+            self.assertNotIn(INFO["url"], top)
+            await pilot.press("7")
+            await pilot.pause(0.2)
+            self.assertIn("STRATA  Connect   " + INFO["url"], text_of(app))
+
+        self.run_app(case, {**INFO, "lan_url": INFO["urls"][1]})
 
     def test_choosing_an_app_shows_its_limits_in_words(self):
         async def case(app, pilot):
