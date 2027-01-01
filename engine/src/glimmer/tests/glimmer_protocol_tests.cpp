@@ -438,6 +438,16 @@ void test_e9_wide24_wide32_suffix_burst() {
     std::printf("[PASS] test_e9_wide24_wide32_suffix_burst\n");
 }
 
+void test_layer_split_parse() {
+    std::vector<int> v;
+    CHECK(glimmer_parse_layer_counts("18,18,16", v).empty() && v == std::vector<int>({18, 18, 16}), "parse: 18,18,16");
+    CHECK(glimmer_parse_layer_counts("52", v).empty() && v == std::vector<int>({52}), "parse: 52");
+    CHECK(glimmer_parse_layer_counts("0,0,0", v).empty(), "parse: zeros parse (rejected later by the range check)");
+    for (const char* bad : {"18x,18,16", "18,18,16.5", "18,18,16,", ",18,18,16", "18,,16", "", "+18,18,16", "-1,26,27", " 18,18,16", "1000,1,1"})
+        CHECK(!glimmer_parse_layer_counts(bad, v).empty(), (std::string("parse: rejects '") + bad + "'").c_str());
+    std::printf("[PASS] test_layer_split_parse\n");
+}
+
 void test_ncard_layer_split_and_placement() {
     std::vector<int> dev;
     // --layer-split: positive counts, one per card, exactly kGlimmerLayers in total (checked before any allocation).
@@ -631,6 +641,7 @@ int main() {
     test_host_slot_cache();
     test_e12_tier2_ssd_kv_spill();
     test_e9_wide24_wide32_suffix_burst();
+    test_layer_split_parse();
     test_ncard_layer_split_and_placement();
     test_staggered_prefill_gate();
     test_sm86_pool_choice();
