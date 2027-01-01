@@ -32,6 +32,11 @@ RX6000 = build("rx6000", ("gfx1030", "gfx1031", "gfx1032"))
 
 
 class StartFollowsTheConfigCard(unittest.TestCase):
+    def setUp(self):
+        # Changing the mocked package list leaves the real directory unchanged.
+        ec.clear_resolve_cache()
+        self.addCleanup(ec.clear_resolve_cache)
+
     def pick(self, cuda_devices=None, env=None, found=(RX7900, RX6000)):
         clean = {k: v for k, v in os.environ.items() if k not in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")}
         clean.update(env or {})
