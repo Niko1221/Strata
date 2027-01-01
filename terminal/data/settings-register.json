@@ -107806,6 +107806,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SPILL_NOWAIT_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 22440,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:979"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "With the SSD tier of the conversation cache: a request does not wait for another conversation's SSD write while the unwritten ones hold at most N MiB and the free RAM keeps its floor; a conversation wanted back leaves the writer at once. Same bits. 0 or unset: off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SPILL_OFF",
    "backends": [
     "cuda-hip"

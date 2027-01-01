@@ -602,6 +602,80 @@ int main() {
             g5.release();
             check(w.wait_idle_until(std::chrono::steady_clock::now() + 5s) && w.idle(), "wait_idle_until succeeds once idle");
         }
+        {   // STRATA_SPILL_NOWAIT_MIB: push_now() and take_best() do not wait for an unrelated write
+            Gate g6;
+            BackgroundWriter<int> w([&](const int& v) -> uint64_t { g6.enter(); return (uint64_t) v; });
+            check(w.can_push(), "an idle writer has room");
+            w.push(10);
+            g6.wait_entered(1);
+            w.push(20);
+            check(!w.can_push(), "one in flight and one queued: push() would wait");
+            w.push_now(30);
+            w.push_now(40);   // (on this thread, with the write held: it returns)
+            int held = 0;
+            w.for_each_held([&](const int&) { ++held; });
+            check(held == 4, "every image the writer holds is counted");
+            check(w.take_best([](const int&) -> int64_t { return 0; }).empty(), "no image scores: none is taken");
+            auto got = w.take_best([](const int& v) -> int64_t { return v == 30 ? 5 : v == 40 ? 3 : 0; });
+            check(got.size() == 1 && got[0].item == 30 && got[0].serial == 0 && !w.cancelling() && !w.idle(),
+                  "the best queued one comes back unwritten while another is being written");
+            g6.release();
+            w.wait_idle();
+            auto done = w.take_best([](const int& v) -> int64_t { return v; });
+            check(done.size() == 1 && done[0].item == 40 && done[0].serial == 40, "a written one comes back with its serial");
+            check(w.take_done().size() == 2, "the others stay until they are collected");
+        }
+        {   // the one in flight is wanted back: its write stops, and the next one is written in full
+            Gate g7;
+            BackgroundWriter<int>* self = nullptr;
+            std::atomic<int> stopped{0};
+            BackgroundWriter<int> w([&](const int& v) -> uint64_t {
+                if (v == 2) return self->cancelling() ? 0 : 2;
+                g7.enter();
+                for (int k = 0; k < 5000; ++k) {
+                    if (self->cancelling()) { ++stopped; return 0; }
+                    std::this_thread::sleep_for(1ms);
+                }
+                return 1;
+            });
+            self = &w;
+            g7.open = true;
+            w.push(1);
+            g7.wait_entered(1);
+            w.push(2);
+            auto got = w.take_best([](const int& v) -> int64_t { return v == 1 ? 1 : 0; });
+            check(got.size() == 1 && got[0].item == 1 && got[0].serial == 0 && stopped == 1, "the write in flight stops and its image comes back");
+            w.wait_idle();
+            auto done = w.take_done();
+            check(done.size() == 1 && done[0].item == 2 && done[0].serial == 2 && !w.cancelling(), "the stop does not reach the next write");
+        }
+        {   // a stopped write leaves no file and no reservation, and the image is whole
+            const fs::path dc = fs::temp_directory_path() / ("strata-spill-cancel-" + std::to_string(std::random_device{}()));
+            const SessionFileIdentity idc{5, 6};
+            ConversationSpill t;
+            std::string e;
+            check(t.open(dc, uint64_t(256) << 20, e), "cancel: a tier");
+            SavedConversation s;
+            s.live.ids = {1, 2, 3};
+            s.live.gdn.assign(size_t(40) << 20, 9);   // two full blocks and the rest
+            for (int after = 0; after < 3; ++after) {   // before the first block, before the second, before the flush
+                int asked = 0;
+                SessionWriteOptions wo;
+                wo.cancel = [&] { return asked++ == after; };
+                uint64_t serial = 7;
+                e.clear();
+                check(!t.put(s, idc, e, &serial, wo) && !e.empty() && t.size() == 0 && t.budget().reserved == 0 && t.bytes() == 0,
+                      "cancel: the write fails, nothing is listed or reserved");
+                size_t files = 0;
+                for (const auto& f : fs::directory_iterator(t.dir())) files += f.path().filename() != ".lock" && f.is_regular_file() ? 1 : 0;
+                check(files == 0, "cancel: no file is left");
+            }
+            check(s.live.gdn.size() == size_t(40) << 20 && s.live.gdn.back() == 9 && t.put(s, idc, e) && t.size() == 1,
+                  "cancel: the image is whole and can be written later");
+            t.close();
+            std::error_code ecc;
+            fs::remove_all(dc, ecc);
+        }
         // a SavedConversation through the real SSD tier, while the serve thread matches and takes by serial
         auto img = [](std::vector<int32_t> ids, uint8_t fill) {
             SavedConversation s;

@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <cstdint>
@@ -1224,9 +1225,9 @@ std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, c
 }
 
 /// P2 step 2c: writes parked conversations to the SSD tier on its own thread, so a request's park does not wait for the disk.
-/// At most one image is being written and one is queued.  push() waits for queue space.  Completed images (including
-/// failed writes) also stay in RAM until the caller collects them with take_done(), even after wait_idle().  Count all
-/// three groups with for_each_held() when sizing memory.  The caller owns the cache's allocators and frees or reuses the
+/// At most one image is being written and one is queued (more with push_now()).  push() waits for queue space.  Completed
+/// images (including failed writes) also stay in RAM until the caller collects them with take_done(), even after wait_idle().
+/// Count all three groups with for_each_held() when sizing memory.  The caller owns the cache's allocators and frees or reuses the
 /// returned images.  `write` runs on the writer thread and returns the SSD serial (0: failed).
 template <class Item>
 class BackgroundWriter {
@@ -1257,6 +1258,46 @@ public:
         queue_.push_back(std::move(it));
         cv_.notify_all();
     }
+    /// the queue has room: push() returns at once
+    bool can_push() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() || stop_; }
+    /// STRATA_SPILL_NOWAIT_MIB: push() without its wait, behind whatever is queued.  The caller bounds what is held (for_each_held).
+    void push_now(Item&& it) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_) return;
+        queue_.push_back(std::move(it));
+        cv_.notify_all();
+    }
+    /// STRATA_SPILL_NOWAIT_MIB: takes the image with the highest `score` (above 0) back; empty: none.  A written or a queued one comes
+    /// at once, whatever is being written.  For the one in flight the write is asked to stop (`write` polls cancelling()) and the
+    /// caller waits until it has let go of the image; serial 0, unless the write was complete by then.
+    template <class F>
+    std::vector<Done> take_best(F score) {
+        std::unique_lock<std::mutex> lk(mu_);
+        std::vector<Done> out;
+        int64_t best = 0;
+        size_t d = SIZE_MAX, q = SIZE_MAX;
+        for (size_t i = 0; i < done_.size(); ++i)
+            if (const int64_t s = score(done_[i].item); s > best) { best = s; d = i; }
+        for (size_t i = 0; i < queue_.size(); ++i)
+            if (const int64_t s = score(queue_[i]); s > best) { best = s; d = SIZE_MAX; q = i; }
+        if (inflight_ && score(*inflight_) > best) {
+            d = done_.size();   // (only this thread takes from done_, so the image comes back in this place)
+            q = SIZE_MAX;
+            cancel_.store(true, std::memory_order_release);
+            cv_.wait(lk, [&] { return done_.size() > d; });
+        }
+        if (q != SIZE_MAX) {
+            out.push_back(Done{std::move(queue_[q]), 0});
+            queue_.erase(queue_.begin() + (std::ptrdiff_t) q);
+            cv_.notify_all();
+        } else if (d != SIZE_MAX) {
+            out.push_back(std::move(done_[d]));
+            done_.erase(done_.begin() + (std::ptrdiff_t) d);
+        }
+        return out;
+    }
+    /// read by `write` on the writer thread: the image is wanted back, so the write can stop
+    bool cancelling() const { return cancel_.load(std::memory_order_acquire); }
     void wait_idle() {
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [&] { return (queue_.empty() && !busy_) || stop_; });
@@ -1319,6 +1360,7 @@ private:
             done_.push_back(Done{std::move(*inflight_), serial});
             inflight_.reset();
             busy_ = false;
+            cancel_.store(false, std::memory_order_release);   // (it was for this write)
             cv_.notify_all();
         }
     }
@@ -1330,6 +1372,7 @@ private:
     std::optional<Item> inflight_;
     std::vector<Done> done_;
     bool busy_ = false, stop_ = false;
+    std::atomic<bool> cancel_{false};
     std::thread th_;   // (last: it starts once the rest exists)
 };
 
