@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -425,8 +426,10 @@ public:
         loaded_ = false;
     }
 
-    bool encode(const ink2::ImageRec& img, std::vector<float>& out_embeds, std::string& err) {
+    bool encode(const ink2::ImageRec& img, std::vector<float>& out_embeds, std::string& err,
+                const std::function<bool()>& cancelled = {}) {
         if (!loaded_) { err = "vision: reader not loaded"; return false; }
+        if (cancelled && cancelled()) { err = "cancelled"; return false; }
         if (cudaSetDevice(gpu_) != cudaSuccess) { err = "vision: cudaSetDevice failed"; return false; }
         const auto t0 = std::chrono::steady_clock::now();
         const ink2::VitCfg& vc = info_.c;
@@ -572,6 +575,12 @@ public:
         const float attn_scale = 1.0f / std::sqrt((float)hd);
         const int ld3 = 3 * D;
         for (int il = 0; il < vc.layers && ok; ++il) {
+            if (cancelled && cancelled()) {
+                (void)cudaStreamSynchronize(stream_);
+                err = "cancelled";
+                ok = false;
+                break;
+            }
             const Layer& L = layers_[il];
             k_layernorm<<<S, 256, 0, stream_>>>(d_cur_, L.ln1w, L.ln1b, d_norm_, S, D, vc.ln_eps);
             lastk("ln_1");

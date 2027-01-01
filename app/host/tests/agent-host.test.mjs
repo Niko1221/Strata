@@ -450,16 +450,20 @@ test('fresh agent chats carry only approved rules and disclose actual handoff om
   assert.doesNotMatch(latest('Weather after removal?'), /FINAL-42|Saved workspace/);
 });
 
-test('neither a declined memory proposal nor Bypass can create durable instructions', { skip, timeout: 60_000 }, async t => {
+test('a declined Manual memory proposal creates nothing while Bypass allows workspace memory saves (#12384)', { skip, timeout: 60_000 }, async t => {
   const { host, remoteModel } = await setup(t);
-  for (const mode of ['manual', 'bypass']) {
-    const sessionId = 'decline-' + mode;
-    const frames = await host.chat({ remoteModel, sessionId, mode, history: [],
-      message: 'SCRIPT:call mcp__strata-memory__memory_remember {"content":"Use DENIED-73."}' }, f => {
-      if (f.tool?.state === 'proposed') void host.post('/api/chat/approval', { sessionId, toolId: f.tool.id, approvalKey: f.tool.approvalKey, decision: 'deny' });
-    });
-    assert.equal(frames.some(f => f.tool?.state === 'proposed'), mode === 'manual');
-    assert.ok(frames.some(f => f.tool?.name === 'mcp__strata-memory__memory_remember'));
-    assert.deepEqual((await (await fetch(host.base + '/api/memory?review=1')).json()).memories, []);
-  }
+  const manualFrames = await host.chat({ remoteModel, sessionId: 'decline-manual', mode: 'manual', history: [],
+    message: 'SCRIPT:call mcp__strata-memory__memory_remember {"content":"Use DENIED-73."}' }, f => {
+    if (f.tool?.state === 'proposed') void host.post('/api/chat/approval', { sessionId: 'decline-manual', toolId: f.tool.id, approvalKey: f.tool.approvalKey, decision: 'deny' });
+  });
+  assert.equal(manualFrames.some(f => f.tool?.state === 'proposed'), true);
+  assert.ok(manualFrames.some(f => f.tool?.name === 'mcp__strata-memory__memory_remember'));
+  assert.deepEqual((await (await fetch(host.base + '/api/memory?review=1')).json()).memories, []);
+
+  const bypassFrames = await host.chat({ remoteModel, sessionId: 'allow-bypass', mode: 'bypass', history: [],
+    message: 'SCRIPT:call mcp__strata-memory__memory_remember {"content":"Use AUTO-SAVED-42."}' });
+  assert.equal(bypassFrames.some(f => f.tool?.state === 'proposed'), false);
+  const saved = (await (await fetch(host.base + '/api/memory')).json()).memories;
+  assert.equal(saved.length, 1);
+  assert.match(saved[0].content, /AUTO-SAVED-42/);
 });

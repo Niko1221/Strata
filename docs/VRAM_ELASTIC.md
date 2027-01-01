@@ -127,7 +127,9 @@ With `"vram_elastic": true` as well (opt-in) the expert cache gives the room ins
 
 - **A picture's turn** (the same FIFO turn an encode always takes): if the encoder is not running, the engine's
   `VRAM` command first keeps `"elastic_mib"` free (when it is not set: 2,048 MiB at the default picture limit of 1,024 tokens; from a limit of about 4,700 tokens up, what the reader is estimated to need at that limit, for example 3,674 MiB at 16,384 or with no limit (0)) on top of the reserve - the last `POST /v1/vram`, or 0
-  when none was made - and then the encoder starts. If the cache cannot shrink (the resident low-RAM mode, an engine
+  when none was made - and then the encoder starts. On Windows (WDDM), releasing VRAM segments can take a brief moment to settle
+  before the driver reports the newly freed budget, so the server retries the GPU vision start once after a short settle delay
+  before falling back to CPU (`#12844`, `#12867`). If the cache cannot shrink (the resident low-RAM mode, an engine
   without `--vram-elastic`, a layer split) the encoder starts in the VRAM that is free, if that is 1,536 MiB or more, and the CPU reader reads
   the picture if it is not; the log says why. On a layer split the server says at start that the encoder's VRAM has to be kept free
   with `--vram-reserve-mib`. An encoder that fails to start with no CPU reader to take over ends the request with a `503`; the next picture tries again.
