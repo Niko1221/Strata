@@ -3306,7 +3306,6 @@ __global__ void __launch_bounds__(256) k_ada_tc_iq3_k512(
 
     __shared__ alignas(16) uint8_t sw[2][BM][STRIDE];
     __shared__ alignas(16) uint32_t s_grid[GRID_U32];
-    __shared__ alignas(16) uint8_t s_ksigns[128];
     __shared__ uint8_t s_row_off[BM];
     __shared__ union {
         struct {
@@ -3315,12 +3314,11 @@ __global__ void __launch_bounds__(256) k_ada_tc_iq3_k512(
         } act;
         float red[8][BN][17];
     } u;
-    static_assert(sizeof(sw) + sizeof(s_grid) + sizeof(s_ksigns) + sizeof(s_row_off) + sizeof(u) <= 49152u, "k_ada_tc_iq3_k512 SMEM <= 48 KiB");
+    static_assert(sizeof(sw) + sizeof(s_grid) + sizeof(s_row_off) + sizeof(u) <= 49152u, "k_ada_tc_iq3_k512 SMEM <= 48 KiB");
 
     const int w_row0 = tid >> 4, w_seg = tid & 15;
     if constexpr (QTYPE == 18) {
         s_grid[tid] = __ldg(&strata::nemochonk::iq::c_iq3xxs_grid[tid]);
-        if (tid < 128) s_ksigns[tid] = __ldg(&strata::nemochonk::iq::c_ksigns_iq2xs[tid]);
     } else {
         s_grid[tid] = __ldg(&strata::nemochonk::iq::c_iq3s_grid[tid]);
         s_grid[tid + 256] = __ldg(&strata::nemochonk::iq::c_iq3s_grid[tid + 256]);
@@ -3350,6 +3348,21 @@ __global__ void __launch_bounds__(256) k_ada_tc_iq3_k512(
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
             const int b_act = hf * 8 + b;
+            constexpr int HOIST_N = (RM > 1) ? NTILES : 1;
+            uint32_t b0_h[HOIST_N], b1_h[HOIST_N];
+            float dx0_h[HOIST_N], dx1_h[HOIST_N];
+            if constexpr (RM > 1) {
+#pragma unroll
+                for (int nt = 0; nt < NTILES; ++nt) {
+                    const int tg = nt * 8 + g;
+                    b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + tig * 4]);
+                    b1_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + 16 + tig * 4]);
+                    const int t0 = nt * 8 + 2 * tig;
+                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[b_act][t0]);
+                    dx0_h[nt] = __low2float(hdx);
+                    dx1_h[nt] = __high2float(hdx);
+                }
+            }
 #pragma unroll
             for (int rm = 0; rm < RM; ++rm) {
                 const int r0 = m0 + rm * 16 + g, r1 = r0 + 8;
@@ -3368,13 +3381,13 @@ __global__ void __launch_bounds__(256) k_ada_tc_iq3_k512(
                     dw0 = v0 ? (d0_all * static_cast<float>(2u * (aux0 >> 28) + 1u)) : 0.0f;
                     dw1 = v1 ? (d1_all * static_cast<float>(2u * (aux1 >> 28) + 1u)) : 0.0f;
                     a0 = v0 ? apply_sign_nib4(s_grid[blk0[2 + 8 * b + tig]],
-                                              s_ksigns[(aux0 >> (7 * p_lo)) & 127u] >> s_sh) : 0u;
+                                              strata::glimmer::tc16::ksigns_iq2xs((aux0 >> (7 * p_lo)) & 127u) >> s_sh) : 0u;
                     a2 = v0 ? apply_sign_nib4(s_grid[blk0[2 + 8 * b + 4 + tig]],
-                                              s_ksigns[(aux0 >> (7 * (2 + p_lo))) & 127u] >> s_sh) : 0u;
+                                              strata::glimmer::tc16::ksigns_iq2xs((aux0 >> (7 * (2 + p_lo))) & 127u) >> s_sh) : 0u;
                     a1 = v1 ? apply_sign_nib4(s_grid[blk1[2 + 8 * b + tig]],
-                                              s_ksigns[(aux1 >> (7 * p_lo)) & 127u] >> s_sh) : 0u;
+                                              strata::glimmer::tc16::ksigns_iq2xs((aux1 >> (7 * p_lo)) & 127u) >> s_sh) : 0u;
                     a3 = v1 ? apply_sign_nib4(s_grid[blk1[2 + 8 * b + 4 + tig]],
-                                              s_ksigns[(aux1 >> (7 * (2 + p_lo))) & 127u] >> s_sh) : 0u;
+                                              strata::glimmer::tc16::ksigns_iq2xs((aux1 >> (7 * (2 + p_lo))) & 127u) >> s_sh) : 0u;
                 } else {
                     const float d0_all = v0 ? smem_f16_a2(blk0) : 0.0f;
                     const float d1_all = v1 ? smem_f16_a2(blk1) : 0.0f;
@@ -3395,12 +3408,19 @@ __global__ void __launch_bounds__(256) k_ada_tc_iq3_k512(
                 }
 #pragma unroll
                 for (int nt = 0; nt < NTILES; ++nt) {
-                    const int tg = nt * 8 + g;
-                    const uint32_t b0_v = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + tig * 4]);
-                    const uint32_t b1_v = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + 16 + tig * 4]);
-                    const int t0 = nt * 8 + 2 * tig;
-                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[b_act][t0]);
-                    const float dx0_v = __low2float(hdx), dx1_v = __high2float(hdx);
+                    uint32_t b0_v, b1_v;
+                    float dx0_v, dx1_v;
+                    if constexpr (RM > 1) {
+                        b0_v = b0_h[nt]; b1_v = b1_h[nt];
+                        dx0_v = dx0_h[nt]; dx1_v = dx1_h[nt];
+                    } else {
+                        const int tg = nt * 8 + g;
+                        b0_v = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + tig * 4]);
+                        b1_v = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + 16 + tig * 4]);
+                        const int t0 = nt * 8 + 2 * tig;
+                        const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[b_act][t0]);
+                        dx0_v = __low2float(hdx); dx1_v = __high2float(hdx);
+                    }
                     int32_t d[4] = {0, 0, 0, 0};
                     mma_s8_m16n8k32(d, a0, a1, a2, a3, b0_v, b1_v);
                     acc[rm][nt][0] = fmaf(dw0 * dx0_v, static_cast<float>(d[0]), acc[rm][nt][0]);
@@ -3455,7 +3475,6 @@ __global__ void __launch_bounds__(256) k_ada_tc_iq2xxs_k512(
 
     __shared__ alignas(16) uint8_t sw[2][BM][STRIDE];
     __shared__ alignas(16) uint32_t s_grid[2][256];
-    __shared__ alignas(16) uint8_t s_ksigns[128];
     __shared__ union {
         struct {
             alignas(16) int8_t xq[BN][528];
@@ -3463,11 +3482,10 @@ __global__ void __launch_bounds__(256) k_ada_tc_iq2xxs_k512(
         } act;
         float red[8][BN][17];
     } u;
-    static_assert(sizeof(sw) + sizeof(s_grid) + sizeof(s_ksigns) + sizeof(u) <= 49152u, "k_ada_tc_iq2xxs_k512 SMEM <= 48 KiB");
+    static_assert(sizeof(sw) + sizeof(s_grid) + sizeof(u) <= 49152u, "k_ada_tc_iq2xxs_k512 SMEM <= 48 KiB");
 
     const int w_row0 = tid >> 4, w_seg = tid & 15;
     ada_stage_grid_u64<256>(s_grid, strata::nemochonk::iq::c_iq2xxs_grid, tid);
-    if (tid < 128) s_ksigns[tid] = __ldg(&strata::nemochonk::iq::c_ksigns_iq2xs[tid]);
 
     const bool tile_has_edge = ((m0 == 0) && ((w_lo & 15u) != 0u)) || (m0 + BM >= n_out);
     uint8_t row_off0[RM], row_off1[RM];
@@ -3497,6 +3515,21 @@ __global__ void __launch_bounds__(256) k_ada_tc_iq2xxs_k512(
 #pragma unroll 1
         for (int hf = 0; hf < 2; ++hf) {
             const int b_act = hf * 8 + b;
+            constexpr int HOIST_N = (RM > 1) ? NTILES : 1;
+            uint32_t b0_h[HOIST_N], b1_h[HOIST_N];
+            float dx0_h[HOIST_N], dx1_h[HOIST_N];
+            if constexpr (RM > 1) {
+#pragma unroll
+                for (int nt = 0; nt < NTILES; ++nt) {
+                    const int tg = nt * 8 + g;
+                    b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + tig * 4]);
+                    b1_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + 16 + tig * 4]);
+                    const int t0 = nt * 8 + 2 * tig;
+                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[b_act][t0]);
+                    dx0_h[nt] = __low2float(hdx);
+                    dx1_h[nt] = __high2float(hdx);
+                }
+            }
 #pragma unroll
             for (int rm = 0; rm < RM; ++rm) {
                 const int r0 = m0 + rm * 16 + g, r1 = r0 + 8;
@@ -3507,32 +3540,39 @@ __global__ void __launch_bounds__(256) k_ada_tc_iq2xxs_k512(
                 const uint8_t* blk1 = sw[slot][rm * 16 + g + 8] + off1 + hf * CHUNK_BYTES;
                 const float d0_all = v0 ? (smem_f16_a2(blk0) * 0.25f) : 0.0f;
                 const float d1_all = v1 ? (smem_f16_a2(blk1) * 0.25f) : 0.0f;
-                const uint32_t aux0_0 = v0 ? smem_u32_a2(blk0 + 2 + b * 8) : 0u;
-                const uint32_t aux1_0 = v0 ? smem_u32_a2(blk0 + 6 + b * 8) : 0u;
-                const uint32_t aux0_1 = v1 ? smem_u32_a2(blk1 + 2 + b * 8) : 0u;
-                const uint32_t aux1_1 = v1 ? smem_u32_a2(blk1 + 6 + b * 8) : 0u;
+                const uint32_t aux0_0 = v0 ? strata::glimmer::tc16::smem_u32_m2(blk0 + 2 + b * 8) : 0u;
+                const uint32_t aux1_0 = v0 ? strata::glimmer::tc16::smem_u32_m2(blk0 + 6 + b * 8) : 0u;
+                const uint32_t aux0_1 = v1 ? strata::glimmer::tc16::smem_u32_m2(blk1 + 2 + b * 8) : 0u;
+                const uint32_t aux1_1 = v1 ? strata::glimmer::tc16::smem_u32_m2(blk1 + 6 + b * 8) : 0u;
                 const float dw0 = v0 ? (d0_all * (0.5f + static_cast<float>(aux1_0 >> 28))) : 0.0f;
                 const float dw1 = v1 ? (d1_all * (0.5f + static_cast<float>(aux1_1 >> 28))) : 0.0f;
                 const uint32_t g0l = v0 ? my_grid[(aux0_0 >> (8 * l_lo)) & 0xFFu] : 0u;
                 const uint32_t g0h = v0 ? my_grid[(aux0_0 >> (8 * l_hi)) & 0xFFu] : 0u;
                 const uint32_t g1l = v1 ? my_grid[(aux0_1 >> (8 * l_lo)) & 0xFFu] : 0u;
                 const uint32_t g1h = v1 ? my_grid[(aux0_1 >> (8 * l_hi)) & 0xFFu] : 0u;
-                const uint8_t s0l = v0 ? s_ksigns[(aux1_0 >> (7 * l_lo)) & 127u] : 0u;
-                const uint8_t s0h = v0 ? s_ksigns[(aux1_0 >> (7 * l_hi)) & 127u] : 0u;
-                const uint8_t s1l = v1 ? s_ksigns[(aux1_1 >> (7 * l_lo)) & 127u] : 0u;
-                const uint8_t s1h = v1 ? s_ksigns[(aux1_1 >> (7 * l_hi)) & 127u] : 0u;
+                const uint8_t s0l = v0 ? strata::glimmer::tc16::ksigns_iq2xs((aux1_0 >> (7 * l_lo)) & 127u) : 0u;
+                const uint8_t s0h = v0 ? strata::glimmer::tc16::ksigns_iq2xs((aux1_0 >> (7 * l_hi)) & 127u) : 0u;
+                const uint8_t s1l = v1 ? strata::glimmer::tc16::ksigns_iq2xs((aux1_1 >> (7 * l_lo)) & 127u) : 0u;
+                const uint8_t s1h = v1 ? strata::glimmer::tc16::ksigns_iq2xs((aux1_1 >> (7 * l_hi)) & 127u) : 0u;
                 const uint32_t a0 = v0 ? apply_sign_nib4(g0l, half_w ? (s0l >> 4) : (s0l & 0xFu)) : 0u;
                 const uint32_t a2 = v0 ? apply_sign_nib4(g0h, half_w ? (s0h >> 4) : (s0h & 0xFu)) : 0u;
                 const uint32_t a1 = v1 ? apply_sign_nib4(g1l, half_w ? (s1l >> 4) : (s1l & 0xFu)) : 0u;
                 const uint32_t a3 = v1 ? apply_sign_nib4(g1h, half_w ? (s1h >> 4) : (s1h & 0xFu)) : 0u;
 #pragma unroll
                 for (int nt = 0; nt < NTILES; ++nt) {
-                    const int tg = nt * 8 + g;
-                    const uint32_t b0_v = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + tig * 4]);
-                    const uint32_t b1_v = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + 16 + tig * 4]);
-                    const int t0 = nt * 8 + 2 * tig;
-                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[b_act][t0]);
-                    const float dx0_v = __low2float(hdx), dx1_v = __high2float(hdx);
+                    uint32_t b0_v, b1_v;
+                    float dx0_v, dx1_v;
+                    if constexpr (RM > 1) {
+                        b0_v = b0_h[nt]; b1_v = b1_h[nt];
+                        dx0_v = dx0_h[nt]; dx1_v = dx1_h[nt];
+                    } else {
+                        const int tg = nt * 8 + g;
+                        b0_v = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + tig * 4]);
+                        b1_v = *reinterpret_cast<const uint32_t*>(&u.act.xq[tg][b_act * 32 + 16 + tig * 4]);
+                        const int t0 = nt * 8 + 2 * tig;
+                        const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[b_act][t0]);
+                        dx0_v = __low2float(hdx); dx1_v = __high2float(hdx);
+                    }
                     int32_t d[4] = {0, 0, 0, 0};
                     mma_s8_m16n8k32(d, a0, a1, a2, a3, b0_v, b1_v);
                     acc[rm][nt][0] = fmaf(dw0 * dx0_v, static_cast<float>(d[0]), acc[rm][nt][0]);
