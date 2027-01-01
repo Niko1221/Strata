@@ -1,0 +1,11 @@
+# release-0.2.42 (strata-glimmer 0.1.94 release engine)
+[strata] 2026-12-24 23:58:34 engine started: <components>/glimmer/engine/0.1.94-linux-x86_64-cuda-cuda13/strata-glimmer --serve --model <models>/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --ctx 131072 --parallel 1 --kv fp16 --gpus 2 --draft <models>/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+[glimmer] ready: arch=ampere kv_global=fp16(res=13/13,host_mib=0.0) kv_swa=fp16 ctx=131072 parallel=1 chunk=1024 swa_ring=4096 draft=1(host_sel=1,ring=4096) suffix=1 fp8_pf=0 nvfp4_pf=0 tile_mib=256 bp_head=0 gpu_emb=1 cpu_ffn=0/0 paged_pages=0
+rank 0 device bytes 9814161420 (9.14 GiB)
+rank 1 device bytes 10138711895 (9.44 GiB)
+
+# pr11456-build (source build 6f8caaed4)
+[strata] 2026-12-25 23:50:24 engine started: <build>/strata-glimmer --serve --model <models>/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --ctx 131072 --parallel 1 --kv fp16 --gpus 2 --draft <models>/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+[glimmer] ready: arch=ampere kv_global=fp16(res=13/13,host_mib=0.0) kv_swa=fp16 ctx=131072 parallel=1 chunk=1024 swa_ring=3072 draft=1(host_sel=1,ring=2080) suffix=1 fp8_pf=0 nvfp4_pf=0 tile_mib=256 bp_head=0 gpu_emb=1 cpu_ffn=0/0 paged_pages=0
+rank 0 device bytes 9790044172 (9.12 GiB)
+rank 1 device bytes 10080646995 (9.39 GiB)
