@@ -317,7 +317,7 @@ void test_low_ram_and_negative_controls() {
         else if (k == 4) in.batch = 1;
         else if (k == 5) in.auto_cache = false;
         else if (k == 6) in.kv_grow_on = true;
-        else if (k == 7) in.vram_elastic = true;
+        else if (k == 7) { in.vram_elastic = true; in.allow_vram_elastic_balance = false; }
         else if (k == 8) in.max_context = 8192;
         const auto r = kve3::plan_kv_expert_balance(in, [&](int64_t w) { return mock_q4lite_session_bytes(in.max_context, w); });
         CHECK(!r.auto_enabled && r.chosen_kv_resident == 0);
@@ -353,6 +353,30 @@ void test_process_env_gate() {
     const char* env = std::getenv("STRATA_KV_EXPERT_BALANCE");
     const bool expect = (env != nullptr && std::strcmp(env, "1") == 0);
     CHECK(kve3::enabled() == expect);
+
+    // Explicit typed opt-in allows vram_elastic balance without build-time geometry macros.
+    {
+        auto in = make_q4lite_base(32, 131072, 8, 96);
+        in.vram_elastic = true;
+        in.allow_vram_elastic_balance = true;
+        const auto r = kve3::plan_kv_expert_balance(in, [&](int64_t w) { return mock_q4lite_session_bytes(131072, w); });
+        CHECK(r.auto_enabled && r.hits_all_resident);
+    }
+
+    // kve3::enabled() honors RuntimeConfig::Lease isolation instead of bypassing to raw getenv.
+    using C = strata::program::RuntimeConfig;
+    C cfg_on(nullptr, {{"STRATA_KV_EXPERT_BALANCE", "1"}});
+    C cfg_off(nullptr, {{"STRATA_KV_EXPERT_BALANCE", "0"}});
+    {
+        C::Lease lease(cfg_on);
+        CHECK(static_cast<bool>(lease));
+        CHECK(kve3::enabled());
+    }
+    {
+        C::Lease lease(cfg_off);
+        CHECK(static_cast<bool>(lease));
+        CHECK(!kve3::enabled());
+    }
 }
 
 }  // namespace
