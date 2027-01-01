@@ -71,8 +71,24 @@ endif()
 if(STRATA_CPU_X86)
   target_compile_definitions(strata_hy4_flash_cpu PUBLIC STRATA_OWN_ROWS_X86=1)
   target_sources(strata_hy4_flash_cpu PRIVATE src/hy4flash_gguf/cpu/own_rows_avx2.cpp src/hy4flash_gguf/cpu/own_rows_vnni.cpp)
+  if(STRATA_HAVE_AVXVNNI_INTRINSICS)
+    target_compile_definitions(strata_hy4_flash_cpu PUBLIC STRATA_OWN_ROWS_AVXVNNI=1)
+    target_sources(strata_hy4_flash_cpu PRIVATE src/hy4flash_gguf/cpu/own_rows_avxvnni.cpp
+                                                src/hy4flash_gguf/cpu/fused_gu_cpu_avxvnni.cpp)
+  endif()
   if(MSVC)
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    if(STRATA_HAVE_AVXVNNI_INTRINSICS)
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avxvnni.cpp
+                                    src/hy4flash_gguf/cpu/fused_gu_cpu_avxvnni.cpp
+                                    PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni")
+      else()
+        set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avxvnni.cpp
+                                    src/hy4flash_gguf/cpu/fused_gu_cpu_avxvnni.cpp
+                                    PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      endif()
+    endif()
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     if(NOT STRATA_ISA_FLOOR)
       # D15: enable VEX/AVX2/FMA codegen for fused_gu_cpu.cpp on Windows MSVC (eliminates AVX-SSE transition stalls).
@@ -81,6 +97,11 @@ if(STRATA_CPU_X86)
   else()
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avx2.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx2;-mf16c;-mfma;-ffp-contract=off")
+    if(STRATA_HAVE_AVXVNNI_INTRINSICS)
+      set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avxvnni.cpp
+                                  src/hy4flash_gguf/cpu/fused_gu_cpu_avxvnni.cpp
+                                  PROPERTIES COMPILE_OPTIONS "-mavx2;-mf16c;-mfma;-mavxvnni;-ffp-contract=off")
+    endif()
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_vnni.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx2;-mf16c;-mfma;-mavx512f;-mavx512vl;-mavx512bw;-mavx512dq;-mavx512vnni;-ffp-contract=off")
   endif()

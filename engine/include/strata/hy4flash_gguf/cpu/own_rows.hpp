@@ -48,7 +48,7 @@ int block_elems(int type);
 std::size_t block_bytes(int type);
 std::size_t row_bytes(int type, std::int64_t k);
 
-enum class Tier { Scalar = 0, Avx2 = 1, Vnni = 2, Neon = 3 };
+enum class Tier { Scalar = 0, Avx2 = 1, Vnni = 2, Neon = 3, AvxVnni = 4 };
 
 /// out[t][r] = (weight row r) . (activation row act[t]) for r in [r0, r1), t in [0, nt).  `w` is the first row of the
 /// matrix, row r starts at w + r * row_bytes.  `k` is a multiple of `block_elems(type)` (256 for K-/IQ-quants, 64 for
@@ -115,7 +115,7 @@ bool iq_simd_enabled() noexcept;
 bool available(Tier tier);
 /// The exact tier; throws std::runtime_error when it is not available.
 const Kernels& kernels(Tier tier);
-/// The fastest available tier, or the one STRATA_HY4_FLASH_CPU_TIER names (scalar | avx2 | vnni) when it is available.
+/// The fastest available tier, or the one STRATA_HY4_FLASH_CPU_TIER names (scalar | avx2 | avxvnni | vnni) when it is available.
 const Kernels& best();
 
 /// Read-only accessors to the canonical GGUF quant codebooks defined once in own_rows.cpp.
@@ -133,10 +133,13 @@ const std::int8_t* kvalues_fp4() noexcept;
 /// binary16 -> binary32, exact (subnormals included).
 float half_to_float(std::uint16_t h);
 
-// Tier entry points (own_rows.cpp, own_rows_avx2.cpp, own_rows_vnni.cpp); tests may call them directly.
+// Tier entry points (own_rows.cpp, own_rows_avx2.cpp, own_rows_avxvnni.cpp, own_rows_vnni.cpp); tests may call them directly.
 const Kernels& scalar_kernels();
 #if defined(STRATA_OWN_ROWS_X86)   // set by cmake/hy4_flash_gguf.cmake for x86-64 builds
 const Kernels& avx2_kernels();
+#if defined(STRATA_OWN_ROWS_AVXVNNI)
+const Kernels& avxvnni_kernels();
+#endif
 const Kernels& vnni_kernels();
 #endif
 #if defined(STRATA_OWN_ROWS_ARM64)   // set by cmake/hy4_flash_gguf.cmake for aarch64 builds

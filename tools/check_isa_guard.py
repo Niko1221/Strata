@@ -43,13 +43,14 @@ WIDE_PUBLIC = {
     "r23_avx512_transpose_vec", "r23_avx512_dot_rows", "r23_avx512_fwht128_transpose",   # q4lite's STRATA_RDNA23 CPU pool (q4_moe_cpu_rdna23.cpp: behind rdna23_avx512_supported)
     "rows_dot_iq_avx512", "rows_dot_iq_m_avx512",
     "rows_dot_avx512", "rows_dot_m_avx512", "post128_avx512", "rows_dot_q_avx512vnni",  # ncx_cpu_expert.cpp, after CPU dispatch
-    "vnni_kernels",   # Hy4-Flash GGUF AVX-512 VNNI row kernels (own_rows_vnni.cpp: behind own_rows.cpp cpuid probe)
+    "avxvnni_kernels", "vnni_kernels",   # Hy4-Flash GGUF AVX-VNNI and AVX-512 VNNI row kernels (own_rows_avxvnni.cpp, own_rows_vnni.cpp: behind own_rows.cpp cpuid probe)
+    "dot_rows_avxvnni_dispatch", "fused_gu_avxvnni_dispatch",   # Hy4-Flash GGUF fused AVX-VNNI kernels (fused_gu_cpu_avxvnni.cpp: behind own_rows::available)
     "store_block", "store_block_hi", "rows_gemm", "rows_gemm_gguf",   # Hy4-Flash AVX-512 k512 kernels (hy4_cpu_k512.cpp: behind hy4_cpu_experts.cpp cpuid probe)
 }
 WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "tq_avx512.cpp",
                 "q4_moe_cpu_rdna23_avx512.cpp",
                 "ncx_cpu_expert_avx512.cpp", "ncx_cpu_expert_avx512vnni.cpp", "ncx_cpu_expert_iq_avx512.cpp",
-                "own_rows_vnni.cpp", "hy4_cpu_k512.cpp", "hy4_cpu_experts.cpp")
+                "own_rows_avxvnni.cpp", "fused_gu_cpu_avxvnni.cpp", "own_rows_vnni.cpp", "hy4_cpu_k512.cpp", "hy4_cpu_experts.cpp")
 # Also compiled above the baseline (AVX2/FMA for nvfp4_avx2, AVX for the older CPUs' rows) and reached only behind a CPU
 # check.  STATIC INITIALISERS in any of these run on EVERY CPU at program start (#2324: nvfp4_avx2.cpp / nvfp4_avx512.cpp
 # built a table in a constructor, the compiler used AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an

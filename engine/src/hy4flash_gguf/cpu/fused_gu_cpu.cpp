@@ -34,7 +34,20 @@
 #define STRATA_FUSED_X86 0
 #endif
 
+#if defined(STRATA_FUSED_AVXVNNI_TU)
 #if defined(_MSC_VER)
+#define FUSED_INLINE __forceinline
+#define FUSED_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define FUSED_INLINE __attribute__((always_inline)) inline
+#define FUSED_NOINLINE __attribute__((noinline))
+#else
+#define FUSED_INLINE inline
+#define FUSED_NOINLINE
+#endif
+#define FUSED_AVX2_ATTR
+#define FUSED_VNNI_ATTR
+#elif defined(_MSC_VER)
 #define FUSED_INLINE __forceinline
 #define FUSED_NOINLINE __declspec(noinline)
 #define FUSED_AVX2_ATTR
@@ -55,6 +68,19 @@ namespace strata::hy4_flash::cpu::fused_v2 {
 
 using own::ActBlock;
 namespace rows = own_rows;
+
+#if !defined(STRATA_FUSED_AVXVNNI_TU)
+#if STRATA_FUSED_X86 && defined(STRATA_OWN_ROWS_AVXVNNI)
+namespace avxvnni_detail {
+void dot_rows_avxvnni_dispatch(int type, const std::uint8_t* w, std::size_t rb, std::int64_t k,
+                               const void* const* act, int nt, int r0, int r1, float* const* out) noexcept;
+void fused_gu_avxvnni_dispatch(int gate_type, const std::uint8_t* gate_w, std::size_t gate_rb,
+                               int up_type, const std::uint8_t* up_w, std::size_t up_rb,
+                               std::int64_t k, float swiglu_clamp,
+                               const void* const* act, int nt, int r0, int r1,
+                               void* const* hq_out, float* const* ff_out) noexcept;
+}  // namespace avxvnni_detail
+#endif
 
 void DispatchStats::reset() noexcept {
     fused_gu_calls.store(0, std::memory_order_relaxed);
@@ -112,11 +138,16 @@ bool has_fused_simd(int type) noexcept {
 
 rows::Tier active_tier() noexcept {
 #if STRATA_FUSED_X86
-    if (rows::available(rows::Tier::Vnni)) return rows::Tier::Vnni;
-    if (rows::available(rows::Tier::Avx2)) return rows::Tier::Avx2;
+    const rows::Tier t = rows::best().tier;
+    if (t == rows::Tier::Vnni && rows::available(rows::Tier::Vnni)) return rows::Tier::Vnni;
+#if defined(STRATA_OWN_ROWS_AVXVNNI)
+    if (t == rows::Tier::AvxVnni && rows::available(rows::Tier::AvxVnni)) return rows::Tier::AvxVnni;
+#endif
+    if (t == rows::Tier::Avx2 && rows::available(rows::Tier::Avx2)) return rows::Tier::Avx2;
 #endif
     return rows::Tier::Scalar;
 }
+#endif  // !STRATA_FUSED_AVXVNNI_TU
 
 namespace {
 
@@ -146,15 +177,20 @@ inline bool type_needs_act_s(int type) noexcept {
     return type == rows::kTypeQ4_K || type == rows::kTypeQ5_K;
 }
 
+#if !defined(STRATA_FUSED_AVXVNNI_TU)
 inline rows::Tier resolve_tier(int tier_override) noexcept {
     if (tier_override < 0) return active_tier();
 #if STRATA_FUSED_X86
     const auto t = static_cast<rows::Tier>(tier_override);
     if (t == rows::Tier::Vnni && rows::available(rows::Tier::Vnni)) return rows::Tier::Vnni;
+#if defined(STRATA_OWN_ROWS_AVXVNNI)
+    if (t == rows::Tier::AvxVnni && rows::available(rows::Tier::AvxVnni)) return rows::Tier::AvxVnni;
+#endif
     if (t == rows::Tier::Avx2 && rows::available(rows::Tier::Avx2)) return rows::Tier::Avx2;
 #endif
     return rows::Tier::Scalar;
 }
+#endif  // !STRATA_FUSED_AVXVNNI_TU
 
 inline float swiglu_scalar(float g, float u, float c) noexcept {
     if (c > 0.0f) {
@@ -166,6 +202,7 @@ inline float swiglu_scalar(float g, float u, float c) noexcept {
     return h;
 }
 
+#if !defined(STRATA_FUSED_AVXVNNI_TU)
 inline void swiglu_quant_tile32_scalar(const float g[32], const float u[32], float clamp,
                                        ActBlock* hq_out, float* h_opt) noexcept {
     alignas(16) float h[32];
@@ -175,6 +212,7 @@ inline void swiglu_quant_tile32_scalar(const float g[32], const float u[32], flo
     }
     if (hq_out) own::quantize_act_block(h, hq_out);
 }
+#endif  // !STRATA_FUSED_AVXVNNI_TU
 
 #if STRATA_FUSED_X86
 
@@ -251,7 +289,11 @@ FUSED_AVX2_ATTR FUSED_INLINE __m256i load256(const void* p) noexcept {
     return _mm256_loadu_si256(static_cast<const __m256i*>(p));
 }
 FUSED_AVX2_ATTR FUSED_INLINE __m256i dot_u8s8(__m256i u, __m256i s) noexcept {
+#if defined(STRATA_FUSED_AVXVNNI_TU)
+    return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s);
+#else
     return _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1));
+#endif
 }
 FUSED_AVX2_ATTR FUSED_INLINE __m256i sum4x4_256(__m256i a, __m256i b, __m256i c, __m256i d) noexcept {
     const __m256i t0 = _mm256_unpacklo_epi32(a, b);
@@ -1395,7 +1437,11 @@ FUSED_AVX2_ATTR void dot_rows_avx2_dispatch(int type, const std::uint8_t* w, std
         }
         return;
     }
+#if defined(STRATA_FUSED_AVXVNNI_TU)
+    const rows::DotRowsFn fn = rows::avxvnni_kernels().for_type(type);
+#else
     const rows::DotRowsFn fn = rows::avx2_kernels().for_type(type);
+#endif
     if (fn) fn(w, rb, k, act, nt, r0, r1, out);
 }
 
@@ -1472,6 +1518,7 @@ FUSED_AVX2_ATTR void fused_gu_avx2_dispatch(int gate_type, const std::uint8_t* g
 
 }  // namespace avx2_ns
 
+#if !defined(STRATA_FUSED_AVXVNNI_TU)
 // ============================================================================================================
 // AVX-512 VNNI TIER (tile-hoisted 2-row explicit-register accumulators, zero array spills, software prefetch)
 // ============================================================================================================
@@ -2520,9 +2567,11 @@ FUSED_VNNI_ATTR void fused_gu_vnni_dispatch(int gate_type, const std::uint8_t* g
 }
 
 }  // namespace vnni_ns
+#endif  // !STRATA_FUSED_AVXVNNI_TU
 
 #endif  // STRATA_FUSED_X86
 
+#if !defined(STRATA_FUSED_AVXVNNI_TU)
 void fused_gu_scalar_dispatch(int gate_type, const std::uint8_t* gate_w, std::size_t gate_rb,
                               int up_type, const std::uint8_t* up_w, std::size_t up_rb,
                               std::int64_t k, float swiglu_clamp,
@@ -2591,11 +2640,18 @@ void iq4_nl_rows_vnni(const std::uint8_t* w, std::size_t rb, std::int64_t k,
 void iq4_nl_rows_x86(const std::uint8_t* w, std::size_t rb, std::int64_t k,
                      const void* const* act, int nt, int r0, int r1, float* const* out) {
 #if STRATA_FUSED_X86
-    if (rows::available(rows::Tier::Vnni)) {
+    const rows::Tier tier = active_tier();
+    if (tier == rows::Tier::Vnni) {
         vnni_ns::dot_rows_vnni_dispatch(rows::kTypeIQ4_NL, w, rb, k, act, nt, r0, r1, out);
         return;
     }
-    if (rows::available(rows::Tier::Avx2)) {
+#if defined(STRATA_OWN_ROWS_AVXVNNI)
+    if (tier == rows::Tier::AvxVnni) {
+        avxvnni_detail::dot_rows_avxvnni_dispatch(rows::kTypeIQ4_NL, w, rb, k, act, nt, r0, r1, out);
+        return;
+    }
+#endif
+    if (tier == rows::Tier::Avx2) {
         avx2_ns::dot_rows_avx2_dispatch(rows::kTypeIQ4_NL, w, rb, k, act, nt, r0, r1, out);
         return;
     }
@@ -2611,6 +2667,9 @@ void dot_rows_v2(int type, const std::uint8_t* w, std::size_t rb, std::int64_t k
     (void)tier;
 #if STRATA_FUSED_X86
     if (tier == rows::Tier::Vnni) { vnni_ns::dot_rows_vnni_dispatch(type, w, rb, k, act, nt, r0, r1, out); return; }
+#if defined(STRATA_OWN_ROWS_AVXVNNI)
+    if (tier == rows::Tier::AvxVnni) { avxvnni_detail::dot_rows_avxvnni_dispatch(type, w, rb, k, act, nt, r0, r1, out); return; }
+#endif
     if (tier == rows::Tier::Avx2) { avx2_ns::dot_rows_avx2_dispatch(type, w, rb, k, act, nt, r0, r1, out); return; }
 #endif
     const rows::DotRowsFn fn = rows::scalar_kernels().for_type(type);
@@ -2622,7 +2681,7 @@ void swiglu_quant_tile32(const float g[32], const float u[32], float clamp,
     const rows::Tier tier = resolve_tier(tier_override);
     (void)tier;
 #if STRATA_FUSED_X86
-    if (tier == rows::Tier::Vnni || tier == rows::Tier::Avx2) {
+    if (tier == rows::Tier::Vnni || tier == rows::Tier::AvxVnni || tier == rows::Tier::Avx2) {
         avx2_ns::swiglu_quant_tile32_avx2(g, u, clamp, hq_out, h_opt);
         dispatch_stats().simd_swiglu_blocks.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -2647,6 +2706,15 @@ void fused_gu_swiglu_rows(int gate_type, const std::uint8_t* gate_w, std::size_t
                                         k, swiglu_clamp, act, nt, r0, r1, nullptr, ff_out);
         return;
     }
+#if defined(STRATA_OWN_ROWS_AVXVNNI)
+    if (tier == rows::Tier::AvxVnni) {
+        // Count 256-bit SIMD hits (AVX2 + AVX-VNNI) under fused_gu_avx2_hits for telemetry compatibility.
+        dispatch_stats().fused_gu_avx2_hits.fetch_add(1, std::memory_order_relaxed);
+        avxvnni_detail::fused_gu_avxvnni_dispatch(gate_type, gate_w, gate_rb, up_type, up_w, up_rb,
+                                                  k, swiglu_clamp, act, nt, r0, r1, nullptr, ff_out);
+        return;
+    }
+#endif
     if (tier == rows::Tier::Avx2) {
         dispatch_stats().fused_gu_avx2_hits.fetch_add(1, std::memory_order_relaxed);
         avx2_ns::fused_gu_avx2_dispatch(gate_type, gate_w, gate_rb, up_type, up_w, up_rb,
@@ -2676,6 +2744,14 @@ void fused_gu_swiglu_quant_rows(int gate_type, const std::uint8_t* gate_w, std::
                                         k, swiglu_clamp, act, nt, r0, r1, hq_out, ff_out_opt);
         return;
     }
+#if defined(STRATA_OWN_ROWS_AVXVNNI)
+    if (tier == rows::Tier::AvxVnni) {
+        dispatch_stats().fused_gu_avx2_hits.fetch_add(1, std::memory_order_relaxed);
+        avxvnni_detail::fused_gu_avxvnni_dispatch(gate_type, gate_w, gate_rb, up_type, up_w, up_rb,
+                                                  k, swiglu_clamp, act, nt, r0, r1, hq_out, ff_out_opt);
+        return;
+    }
+#endif
     if (tier == rows::Tier::Avx2) {
         dispatch_stats().fused_gu_avx2_hits.fetch_add(1, std::memory_order_relaxed);
         avx2_ns::fused_gu_avx2_dispatch(gate_type, gate_w, gate_rb, up_type, up_w, up_rb,
@@ -2744,5 +2820,33 @@ void fused_expert_eval(int gate_type, const std::uint8_t* gate_w, std::size_t ga
         }
     }
 }
+#else  // STRATA_FUSED_AVXVNNI_TU
+}  // namespace
+
+namespace avxvnni_detail {
+void dot_rows_avxvnni_dispatch(int type, const std::uint8_t* w, std::size_t rb, std::int64_t k,
+                               const void* const* act, int nt, int r0, int r1, float* const* out) noexcept {
+#if STRATA_FUSED_X86
+    avx2_ns::dot_rows_avx2_dispatch(type, w, rb, k, act, nt, r0, r1, out);
+#else
+    (void)type; (void)w; (void)rb; (void)k; (void)act; (void)nt; (void)r0; (void)r1; (void)out;
+#endif
+}
+
+void fused_gu_avxvnni_dispatch(int gate_type, const std::uint8_t* gate_w, std::size_t gate_rb,
+                               int up_type, const std::uint8_t* up_w, std::size_t up_rb,
+                               std::int64_t k, float swiglu_clamp,
+                               const void* const* act, int nt, int r0, int r1,
+                               void* const* hq_out, float* const* ff_out) noexcept {
+#if STRATA_FUSED_X86
+    avx2_ns::fused_gu_avx2_dispatch(gate_type, gate_w, gate_rb, up_type, up_w, up_rb,
+                                    k, swiglu_clamp, act, nt, r0, r1, hq_out, ff_out);
+#else
+    (void)gate_type; (void)gate_w; (void)gate_rb; (void)up_type; (void)up_w; (void)up_rb;
+    (void)k; (void)swiglu_clamp; (void)act; (void)nt; (void)r0; (void)r1; (void)hq_out; (void)ff_out;
+#endif
+}
+}  // namespace avxvnni_detail
+#endif  // !STRATA_FUSED_AVXVNNI_TU
 
 }  // namespace strata::hy4_flash::cpu::fused_v2
