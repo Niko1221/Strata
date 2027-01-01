@@ -2560,7 +2560,7 @@ struct Model::Impl {
     // columns (outputs: a range of its rows) or of its rows (inputs: a range of each row, whole Q8_0 blocks) - a
     // standalone [n][k] matrix
     bool mat_bf16(Dev& d, const std::string& pre, const Tensor& t, x3::Mat& m, std::string& err, size_t* acct, int part,
-                  int np, bool cols) {
+                  int np, bool cols, uint8_t* dp = nullptr) {
         const bool q8 = t.dtype == "Q8_0";
         // a ggml K-quant dense matrix (Q4_K / Q5_K / Q6_K: 256 values a block; the GEMV path of ds4_iq)
         const int ggt = (t.dtype == "Q4_K" || t.dtype == "Q5_K" || t.dtype == "Q6_K") ? gg_type_of(t.dtype) : -1;
@@ -2598,8 +2598,7 @@ struct Model::Impl {
             }
             w.swap(p);
         }
-        uint8_t* dp = nullptr;
-        if (!dalloc(d, dp, w.size(), err, acct)) return false;
+        if (!dp && !dalloc(d, dp, w.size(), err, acct)) return false;
         cudaSetDevice(d.id);
         CK(cudaMemcpy(dp, w.data(), w.size(), cudaMemcpyHostToDevice));
         m = x3::Mat{};
@@ -5997,6 +5996,41 @@ struct Model::Impl {
         return true;
     }
 
+    // DS4_PACK_WOA=1: the 8 Q8_0 output groups are 4.25 MiB each on 1214. Share one allocation
+    // per layer to avoid paying the driver's allocation granularity on every slice.
+    bool load_wo_a(Dev& d, Layer& l, const std::string& prefix, std::string& err) {
+        auto name = [&](int i) { return prefix + std::to_string(l.og0 + i); };
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+        if (l.ogn == 8 && l.nm == 1 && !l.mtp && env_tri("DS4_PACK_WOA") == 1) {
+            const size_t stride = 1024 * gg::q8_row_bytes(4096);
+            std::array<const Tensor*, 8> slices{};
+            bool pack = true;
+            for (int i = 0; pack && i < l.ogn; ++i) {
+                const Tensor* t = slices[i] = pk.get(name(i) + ".weight");
+                pack = t && t->dtype == "Q8_0" && t->shape.size() == 2 && t->shape[0] == 1024 &&
+                       t->shape[1] == 4096 && t->bytes == stride;
+            }
+            if (pack) {
+                uint8_t* base = nullptr;
+                if (dalloc(d, base, stride * slices.size(), err, &d.weights)) {
+                    // Only the base is owned by d.allocs. Each slice starts at a 256-byte boundary.
+                    for (int i = 0; i < l.ogn; ++i)
+                        if (!mat_bf16(d, name(i), *slices[i], l.wo_a[i], err, &d.weights, 0, 1, true, base + stride * i))
+                            return false;
+                    if (std::getenv("DS4_PLACE_HASH"))
+                        std::fprintf(stderr, "ds4: packed wo_a layer %d on CUDA%d\n", l.il, d.id);
+                    return true;
+                }
+                // A fragmented device may still fit the individual slices.
+                if (cudaGetLastError() != cudaErrorMemoryAllocation) return false;
+                err.clear();
+            }
+        }
+#endif
+        for (int i = 0; i < l.ogn; ++i)
+            if (!mat(d, name(i), l.wo_a[i], err, &d.weights)) return false;
+        return true;
+    }
     bool load_dense(int di, std::string& err) {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
@@ -6032,8 +6066,7 @@ struct Model::Impl {
                       mat(d, P + "ffn.shared_experts.w3", l.s3, err, acct, mi, nm, true, l.il % nm);
             if (!ok) return false;
             l.sink += (size_t) l.ah0;
-            for (int gi = 0; gi < l.ogn; ++gi)
-                if (!mat(d, A + "wo_a.slice." + std::to_string(l.og0 + gi), l.wo_a[gi], err, acct)) return false;
+            if (!load_wo_a(d, l, A + "wo_a.slice.", err)) return false;
             if (l.kv_src) {
                 const std::string C = A + "compressor.";
                 if (!mat(d, C + "wkv", l.c_wkv, err, acct) || !f32(d, C + "norm.weight", l.c_norm, err, acct)) return false;
