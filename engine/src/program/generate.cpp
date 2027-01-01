@@ -34298,9 +34298,16 @@ int main(int argc, char** argv) {
                                     rebase_tier_snap();
                                 } else {
                                     int tfail = 0;
-#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#if defined(STRATA_USE_HIP)
+                                    // Opt in on HIP only. Reuse the same exchange buffer and coverage checks as CUDA.
+                                    const char* exchange = ::strata::program::RuntimeConfig::value("STRATA_HIP_RESET_EXCHANGE");
+                                    const bool try_exchange = exchange && std::strcmp(exchange, "1") == 0;
+#else
+                                    constexpr bool try_exchange = true;
+#endif
                                     std::vector<strata::core::ResidentResetSwap> moves;
-                                    if (all_ready && srcp == &src && src.gguf_mode() && src.complement_ready() &&
+                                    if (try_exchange && all_ready && srcp == &src && src.gguf_mode() && src.complement_ready() &&
                                         src.exchange_capacity() > 0 && !tlay.sk && !nib::any_on() && !fs_swap &&
                                         strata::core::resident_reset_plan(host_res, tier_res0, g.n_expert, cur_slots,
                                             [&](int64_t l, int64_t e) { return src.has_resident(l, e); }, moves)) {
