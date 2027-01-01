@@ -58,6 +58,11 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
 bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& session, const ModelGeometry& g,
                                       const QsaState* draft, uint64_t max_tokens, uint64_t max_checkpoints,
                                       std::string& error);
+// One stage's read limits from its carve (its layer range, running-state bounds, per-K/V-layer bounds).  A layer
+// split builds SessionReadLimits.stage_limits by calling this per later stage (draft == nullptr for a later stage).
+bool conversation_stage_read_limits(SessionReadLimits::SessionStageLimits& stage_limits, const SessionState& session,
+                                    const ModelGeometry& g, const QsaState* draft, uint64_t max_tokens,
+                                    std::string& error);
 
 struct ConversationStateSizes {
     size_t gdn = 0, ple = 0, tail = 0, dead = 0, block_pos = 0;
@@ -105,6 +110,15 @@ void conversation_park_slot_release(uint64_t tag);
 /// VRAM pressure: joins the background copy, then frees every slot and the stage.  Returns the bytes freed (0, and
 /// nothing is touched, while STRATA_PARK_VRAM_MIB is unset).
 size_t conversation_park_vram_release_all();
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+/// STRATA_START_PARK: what a short side request overwrites of a long chat that stays in the session - the first `upto` tokens of every main
+/// layer and the draft layer's `draft_cells` - copied inside the card (a slot as for a park, or the stage) and to RAM behind it, or straight to
+/// RAM when the card has no room.  Restored with conversation_kv_restore_prefix_inplace / conversation_kv_restore.  Caller synchronized the
+/// device.  False: `error` says why, and nothing of it is in flight.
+bool conversation_hold_save(std::vector<ConversationKv>& main_kv, ConversationKv* draft_kv, const SessionState& session,
+                            const ModelGeometry& g, const QsaState* draft, int64_t upto, int64_t draft_cells, size_t& saved_bytes,
+                            std::string& error);
+#endif
 /// conversation_park_join, unless every K/V layer of `image` has its slot (the restore then reads no host buffer
 /// the background copy could still be filling; a layer that falls back to the host joins for itself).
 void conversation_park_join_for(const SavedConversation& image);
@@ -145,6 +159,8 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& session,
                                    const ModelGeometry& g, const QsaState& draft, std::string& error);
+// The same with `draft == nullptr`: sources for a layer split's later stage (the session's own QSA layers only, no
+// draft ring).  `sources` then holds one source per owned QSA layer.
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& session,
                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
@@ -221,6 +237,35 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
 // only).  A layer split's later stages park this way; the draft ring is saved once, with the first stage's image.
 // An image is validated and restored with the same kind of call it was saved with (a K/V layer count mismatch is
 // rejected as invalid).
+#ifdef STRATA_Q4_LITE
+bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session, const ModelGeometry& g,
+                                 const QsaState* draft, size_t& bytes, std::string& error,
+                                 const ModelGeometry* draft_g = nullptr);
+bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,
+                                         const SessionState& session, const ModelGeometry& g, const QsaState* draft,
+                                         size_t& bytes, std::string& error,
+                                         const ModelGeometry* draft_g = nullptr);
+// `storage` (optional, STRATA_CKPT_POOL): dropped checkpoints whose vectors the image's running state and checkpoint
+// copies go into (their pages are in: no fresh pages to fault); the ones not used are left in it.
+// `moved` (optional): checkpoints the caller drops after this, moved into the image after the copies of the view's
+// (the image holds the same checkpoints as with all of them in the view; nothing is copied for these)
+bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view, const SessionState& session,
+                                const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr,
+                                std::vector<ConversationCheckpoint>* storage = nullptr,
+                                std::vector<ConversationCheckpoint>* moved = nullptr,
+                                const ModelGeometry* draft_g = nullptr);
+bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
+                                    const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                    const ModelGeometry* draft_g = nullptr);
+ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
+                                                   const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                                   const ModelGeometry* draft_g = nullptr);
+ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
+                                                          SessionState& session, const ModelGeometry& g,
+                                                          const QsaState* draft, std::string& error,
+                                                          const ModelGeometry* draft_g = nullptr);
+#else
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session, const ModelGeometry& g,
                                  const QsaState* draft, size_t& bytes, std::string& error);
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,
@@ -242,5 +287,6 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
                                                           SessionState& session, const ModelGeometry& g,
                                                           const QsaState* draft, std::string& error);
+#endif
 
 } // namespace strata::core

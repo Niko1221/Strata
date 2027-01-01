@@ -12,6 +12,7 @@
 #include "ncsy_xmx_i8.hpp"
 #include "ncsy_cpu_moe.hpp"
 #include "ncsy_mtp.hpp"
+#include "../../ncx/ncx_vision_cpu.hpp"  // ncxv::CpuVision: CPU Pixtral encoder shared with ncx (host-only)
 
 #include <atomic>
 #include <chrono>
@@ -129,7 +130,8 @@ struct MappedFile {
 };
 
 struct Opts {
-    std::string pack, idx, dmtp5;
+    std::string pack, idx, dmtp5, vision;
+    bool vision_gpu = false;    // --vision-mode gpu requested (ncsy implements CPU vision only; falls back with a warning)
     int max_ctx = 32768;
     int chunk = 1024;
     double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: auto)
@@ -138,6 +140,7 @@ struct Opts {
     double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
     bool spec = false;            // speculative decoding with Fast Partial-MTP (auto-enabled when --dmtp5 is given unless --spec 0)
+    bool alloc_rb = false;        // allocate GDP rollback history without loading drafter weights (GPU 0 in dual-GPU MTP)
     int mtp_depth = 0;            // chained MTP depth 1..3 (0 = default 3)
     float dcut = -1.f;            // confidence threshold for chaining depth 2..3 (<0 = default 0.45)
     int dev_idx = 0;              // Level Zero GPU index (single-GPU or pipeline stage)
@@ -266,6 +269,14 @@ public:
     sycl::event pf_ring_ev[kPfring];
     bool pf_ring_used[kPfring] = {};
     int pf_ring_idx = 0;
+    struct StageCopy {
+        const uint8_t* src;
+        uint8_t* dst;
+        size_t bytes;
+    };
+    bool pinned_grid = false;
+    StageCopy* stage_list = nullptr;
+    StageCopy* stage_host = nullptr;
     sycl::event pf_bank_q_ev[2];
     sycl::event pf_bank_qc_ev[2];
     bool pf_bank_used[2] = {};
@@ -340,6 +351,8 @@ public:
     int n_resident = 0;
 
     // Dynamic size-class LRU/freq VRAM cache + async promotion overlapped with lm_head
+    // Replacement scans only the suffix after these stable slots.
+    static size_t fixed_slots(size_t count) { return count * 3 / 4; }
     struct VramSlot {
         uint8_t* ptr = nullptr;
         int owner = -1;
@@ -541,6 +554,16 @@ public:
     uint8_t* emb_raw_d = nullptr;
     uint8_t* emb_raw_h = nullptr;  // pinned [CH * emb_row_bytes]
     void gather_embed(const int32_t* ids, int n, float* dst_emb);
+
+    // CPU Pixtral vision (optional, --vision PACK): encoder + per-request embedding splice state.
+    // img_rows are consumed in order by gather_embed at [IMG] (token 10) positions of the prompt
+    // being forwarded; serve sets them per image request and disables prefix-cache reuse and
+    // speculative decode for such requests (v1 semantics, mirrors ncx).
+    std::unique_ptr<ncxv::CpuVision> vis;
+    const uint16_t* img_rows = nullptr;
+    size_t img_total = 0, img_next = 0;
+    std::vector<float> img_stage;  // persistent staging for the splice copies (async memcpy sources must outlive the queue work)
+    bool has_vision() const { return vis != nullptr; }
 
     // activation buffers
     int CH = 1024;

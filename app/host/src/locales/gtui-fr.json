@@ -71,6 +71,7 @@
  "tr36": "URL du tunnel Cloudflare",
  "tr37": "Modèle de requête",
  "tr38": "Fonctionnement des tâches planifiées",
+ "tr39": "En attente de l’étape suivante",
  "hg01": "GGUF · NVIDIA",
  "hg02": "Modèle complet",
  "hg03": "Moins de RAM",
@@ -401,5 +402,11 @@
  "hq06": "Meilleure qualité GGUF",
  "hq07": "GSQ-RCO compact",
  "hq08": "GSQ-RCO équilibré",
- "hq09": "Meilleure qualité GSQ-RCO"
+ "hq09": "Meilleure qualité GSQ-RCO",
+ "nc07": "Choisissez 2 à 4 requêtes de texte simultanées. Chacune a son propre contexte. La génération de brouillons et la mise en cache des conversations sont désactivées. Les images sont traitées séparément.",
+ "nc08": "Recommandé · 99,9 % de la qualité initiale",
+ "nc09": "Quasi sans perte · 99,8 % de la qualité initiale",
+ "nc10": "Équilibré · 98,7 % de qualité (environ 95 % dans 32 Go de VRAM)",
+ "nc11": "Compact · tient dans 32 Go de VRAM",
+ "nc12": "Recommandé · 26,2 Gio, tient facilement dans 32 Go de VRAM"
 }

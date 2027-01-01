@@ -427,14 +427,21 @@ kernel void ink_mpp_moe_plan(
     uint e    [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint tg_cnt[128];
     threadgroup int sg_r[4];
     threadgroup int sg_128[4];
     threadgroup int sg_64[4];
     threadgroup int sg_32[4];
     threadgroup int sg_16[4];
 
-    int c = 0;
-    for (int i = 0; i < P; ++i) if (topk_idx[i] == int(e)) ++c;
+    atomic_store_explicit(&tg_cnt[e], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(e); i < P; i += 128) {
+        const uint ex = uint(topk_idx[i]);
+        if (ex < 128u) atomic_fetch_add_explicit(&tg_cnt[ex], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int c = int(atomic_load_explicit(&tg_cnt[e], memory_order_relaxed));
 
     // Exact 4-bucket binary tile decomposition (128 / 64 / 32 / 16): <= 15 wasted rows/expert (<4.5% waste at P=1024!)
     int n128 = 0, n64 = 0, n32 = 0, n16 = 0;
@@ -506,15 +513,15 @@ kernel void ink_mpp_moe_plan(
         cur_r += 16; rem_c -= v;
     }
 
-    for (int r = 0; r < rows; ++r) srt_pair[roff + r] = -1;
-    if (c > 0) {
-        int k = 0;
-        for (int i = 0; i < P; ++i) {
-            if (topk_idx[i] == int(e)) {
-                const int row = roff + k++;
-                srt_pair[row] = i;
-                pair_pos[i] = row;
-            }
+    atomic_store_explicit(&tg_cnt[e], uint(roff), memory_order_relaxed);
+    for (int r = c; r < rows; ++r) srt_pair[roff + r] = -1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(e); i < P; i += 128) {
+        const uint ex = uint(topk_idx[i]);
+        if (ex < 128u) {
+            const uint row = atomic_fetch_add_explicit(&tg_cnt[ex], 1u, memory_order_relaxed);
+            srt_pair[row] = i;
+            pair_pos[i] = int(row);
         }
     }
     if (e == 127) {
@@ -1367,8 +1374,8 @@ kernel void ink_mpp_mv_i8(
 
 struct InkMppGgufHdr {
     uint magic;      // 0x47475546 ('GGUF')
-    uint gu_type;    // ggml_type for gate/up
-    uint dn_type;    // ggml_type for down
+    uint gu_type;    // quant_type for gate/up
+    uint dn_type;    // quant_type for down
     uint flags;      // bit 0: 1=interleaved, 0=split
     float gate_scale;
     float up_scale;
@@ -1716,10 +1723,17 @@ kernel void ink_mpp_moe_plan_v2(
     uint e    [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint tg_cnt[128];
     threadgroup int sg_r[4], sg_128[4], sg_64[4], sg_32[4], sg_16[4], sg_8[4];
 
-    int c = 0;
-    for (int i = 0; i < P; ++i) if (topk_idx[i] == int(e)) ++c;
+    atomic_store_explicit(&tg_cnt[e], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(e); i < P; i += 128) {
+        const uint ex = uint(topk_idx[i]);
+        if (ex < 128u) atomic_fetch_add_explicit(&tg_cnt[ex], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int c = int(atomic_load_explicit(&tg_cnt[e], memory_order_relaxed));
 
     int n128 = 0, n64 = 0, n32 = 0, n16 = 0, n8 = 0;
     if (c > 0) {
@@ -1765,10 +1779,16 @@ kernel void ink_mpp_moe_plan_v2(
     for (int j = 0; j < n16;  ++j) { const int v = min(16, rem_c);  tiles_16[o16 + j]   = int4(int(e), cur_r, v, 0); cur_r += 16;  rem_c -= v; }
     for (int j = 0; j < n8;   ++j) { const int v = min(8, rem_c);   tiles_8[o8 + j]     = int4(int(e), cur_r, v, 0); cur_r += 8;   rem_c -= v; }
 
-    for (int r = 0; r < rows; ++r) srt_pair[roff + r] = -1;
-    if (c > 0) {
-        int k = 0;
-        for (int i = 0; i < P; ++i) if (topk_idx[i] == int(e)) { const int row = roff + k++; srt_pair[row] = i; pair_pos[i] = row; }
+    atomic_store_explicit(&tg_cnt[e], uint(roff), memory_order_relaxed);
+    for (int r = c; r < rows; ++r) srt_pair[roff + r] = -1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(e); i < P; i += 128) {
+        const uint ex = uint(topk_idx[i]);
+        if (ex < 128u) {
+            const uint row = atomic_fetch_add_explicit(&tg_cnt[ex], 1u, memory_order_relaxed);
+            srt_pair[row] = i;
+            pair_pos[i] = int(row);
+        }
     }
     if (e == 127u) {
         const uint t128 = uint(o128 + n128), t64 = uint(o64 + n64), t32 = uint(o32 + n32);

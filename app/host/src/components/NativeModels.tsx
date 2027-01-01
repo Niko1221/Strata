@@ -5,7 +5,7 @@ import { ModelConnections, ModelEngines, ModelTabs, type ModelView } from './Mod
 import { ModelsLoading, ModelsReadError, ModelActionError } from './ModelFeedback';
 import { ManagedVersions, ModelLibrary } from './ModelLibrary';
 import { contextLabel, validContext, instanceContext, workNotice } from '../lib/model-context';
-import { inUse, libraryEntries, localLoadOptions, reviewedInstances, savedLoad, type LibraryEntry, type InstalledModel } from '../lib/model-library';
+import { inUse, libraryEntries, localLoadOptions, refreshLibraryEntry, reviewedInstances, savedLoad, type LibraryEntry, type InstalledModel } from '../lib/model-library';
 import { gpuUnavailable } from '../lib/model-pick';
 import { quantFit, quantReadyIds, quantRecommendations, quantUnavailable } from '../lib/quant-recommendations';
 import { tr } from '../lib/i18n';
@@ -15,13 +15,15 @@ import { Screen } from './layout';
 import { VersionPicker, versionName, versionSummaryText } from './VersionPicker';
 import { FamilySwitch } from './FamilySwitch';
 import { PcComputer } from './PcComputer';
-import { cardRoomGb, cardMemoryGb, sharesMemory, contextCacheGb, fitOn, memoryNeeded, versionFit } from '../lib/native-fit';
+import { cardRoomGb, cardMemoryGb, sharesMemory, contextCacheGb, fitOn, memoryNeeded, vendorName, versionFit } from '../lib/native-fit';
 import { contextIsTight, DEFAULT_CONTEXT, openingContext, versionContext } from '../lib/default-context';
 import { GpuRoles } from './GpuRoles';
-import { fromLegacy, normalize as normalizeRoles, order as roleOrder, recommend as recommendRoles, rows as roleRows, sameRoles, rolesForConfig, layerSplitIssue, layerSplitExample, vramOn, type RoleCard, type Roles } from '../lib/gpu-roles';
+import { fromLegacy, normalize as normalizeRoles, order as roleOrder, recommend as recommendRoles, rows as roleRows, sameRoles, rolesForConfig, savedSelection, layerSplitIssue, layerSplitExample, vramOn, type RoleCard, type Roles } from '../lib/gpu-roles';
 import { Btn, Dialog, ErrorNotice, Icon, Select } from './ui';
 import { DownloadReview } from './ChatDownloadReview';
 import { DownloadGuard, LoadAfterChoice } from './DownloadConfirmation';
+import { enqueueCatalogDownload, isActive as isActiveDownload, useDownloads } from '../lib/files';
+import { postWithFolderFallback } from '../lib/folder-pick';
 import { NativeProgress } from './NativeProgress';
 import { useKept } from '../lib/kept-state';
 import { ModelLogo } from './ModelLogo';
@@ -39,11 +41,11 @@ import { api } from '../lib/client';
 import { go, getState, setSettingsSection, selectRemoteModel, pushToast } from '../lib/store';
 import { openChatHistory } from '../lib/chat-history';
 import { guardRoute, navigate, useLocation } from '../lib/router';
-import { versionForParam } from '../lib/models-param';
+import { initialModelSelection, versionForParam } from '../lib/models-param';
 import { onboardingError } from '../lib/onboarding-download';
 import { modelSuggestion, planMatches, planStorage, plannedGb, type ModelOption, type DownloadPlan } from '../lib/discover-actions';
 import { instanceReady } from '../lib/no-model';
-import { applyNativeEvent, installedListPending, nativeState, nativeAction, refreshNative, useNative, type ModelExtra, type NativeJob, type NativeState } from '../lib/native';
+import { applyNativeEvent, installedListPending, isTp2Active, nativeState, nativeAction, refreshNative, useNative, type ModelExtra, type NativeJob, type NativeState } from '../lib/native';
 import { tuneEffective } from '../lib/native-tune';
 import { tunedFields } from '../lib/tune-values';
 import { shownVision, steadyNoReader } from '../lib/pictures-choice';
@@ -64,7 +66,7 @@ import { GLIMMER_KV_CHOICES, glimmerNotOfferedNote } from '../lib/glimmer-catalo
 import { dsv41NotOfferedNote } from '../lib/dsv41-catalog';
 import { nemochonkPeerFallbackNotice, nemochonkNotOfferedNote, nemochonkDraftingWanted, nemochonkDraftFitHardware, nemochonkKeepFitHardware, nemochonkRamKeepGib } from '../lib/nemochonk-catalog';
 import { nemochonkPicturesDevice, nemochonkFitHardware, nemochonkPicturesNote } from '../lib/nemochonk-pictures';
-import { QWEN4_KV_LABELS, qwen4KvChoices, QWEN4_FAMILY, qwen4Contexts, qwen4LoopReady, qwen4MtpReady, qwen4KvPick, isQwen4GgufBuild, qwen4RamReserveHint, withWordTable, wordTableShownExtra } from '../lib/qwen4';
+import { QWEN4_KV_LABELS, qwen4KvChoices, QWEN4_FAMILY, qwen4Contexts, qwen4LoopReady, qwen4MtpReady, qwen4KvPick, isQwen4GgufBuild, isQwen4CatalogGgufBuild, qwen4RamReserveHint, withWordTable, wordTableShownExtra } from '../lib/qwen4';
 import { VersionMemoryTooltip } from './VersionMemoryTooltip';
 
 // Keep the tuning and advanced editor chunks off the library's initial path.
@@ -78,11 +80,11 @@ type ReviewedTransfer = Pick<ReturnType<typeof planStorage>, 'folder' | 'require
 };
 
 /** Use the running instance for the first line. Only a valid draft may appear on the second. */
-export function RunningContext({ version, current, next, notice }: { version: string; current?: number; next?: number; notice?: string }) {
+export function RunningContext({ version, current, next, notice, tp2 }: { version: string; current?: number; next?: number; notice?: string; tp2?: boolean }) {
     return <div className="model-context-status" role="status">
       <strong>{validContext(current)
         ? tr('Running · {0} · {1} context', [version, contextLabel(current)])
-        : `${tr('Running')} · ${version} · ${tr('Current context')} ${tr('unknown')}`}</strong>
+        : `${tr('Running')} · ${version} · ${tr('Current context')} ${tr('unknown')}`}{tp2 ? <span className="version-tag version-tag--tp">TP=2</span> : null}</strong>
       {validContext(next) && next !== current && <span className="muted">{tr('{0} selected for this session.', [contextLabel(next)])}</span>}
       {notice && <span className="muted">{notice}</span>}
     </div>;
@@ -94,7 +96,9 @@ export function NativeModels({ onOtherModels, onImport }: {
 }) {
     const streaming = useStore(s => s.streaming);
     const remoteChat = useStore(s => !!s.remoteModel);
-    const native = useNative(), imageLibrary = useStore(s => s.imageModels), hardware = useStore(s => s.hardware);
+    const native = useNative(), downloads = useDownloads(), imageLibrary = useStore(s => s.imageModels), hardware = useStore(s => s.hardware);
+    const queuedCatalogIds = useMemo(() => new Set(downloads.items.filter(isActiveDownload).map(i => i.catalogId).filter((id): id is string => typeof id === 'string' && !!id)), [downloads.items]);
+    const [downloadDir, setDownloadDir] = useState<string | undefined>(undefined);
     // The choices are kept while the page is closed (Models -> Monitor -> Models used to start them over and a person lost track of what was downloading).
     const [family, setFamily] = useKept('models.family', ''), [size, setSize] = useKept('models.size', ''), [context, setContext] = useKept('models.context', DEFAULT_CONTEXT), [contextPicked, setContextPicked] = useKept('models.contextPicked', false), [vision, setVision] = useKept('models.vision', 'yes');
     const location = useLocation(), openedFor = useRef('');
@@ -147,7 +151,7 @@ export function NativeModels({ onOtherModels, onImport }: {
     useEffect(() => { if (view === 'engines') setPanel(false); }, [view]);
     const configuring = panel || tuningPage;
     const manual = useStore(s => s.setup?.choices?.onboarding?.manual ?? false);
-    const [expert, setExpert] = useKept('models.expert', manual || location.route === 'tuning'), [multiple, setMultiple] = useKept('models.multiple', false), [roles, setRoles] = useKept<Roles | null>('models.roles', null), [kv, setKv] = useKept('models.kv', 'int8'), [lowRam, setLowRam] = useKept('models.lowRam', 'auto'), [split, setSplit] = useKept('models.split', 'auto');
+    const [expert, setExpert] = useKept('models.expert', manual || location.route === 'tuning'), [multiple, setMultiple] = useKept('models.multiple', false), [roles, setRoles] = useKept<Roles | null>('models.roles', null), [kv, setKv] = useKept('models.kv', 'int8'), [lowRam, setLowRam] = useKept('models.lowRam', 'auto'), [split, setSplit] = useKept('models.split', 'auto'), [nvlink, setNvlink] = useKept('models.nvlink', false), [tpMode, setTpMode] = useKept<'auto' | 'on' | 'off'>('models.tpMode', 'auto');
     const [resourceProfileAny, setResourceProfileAny] = useKept<'work' | 'performance'>('models.profile', 'work'), [nemoProfile, setNemoProfile] = useKept<'work' | 'performance'>('models.profile.nemochonk', 'performance');
     // Keep both Drafting controls alive as long as the applied settings signature.
     const [drafting, setDrafting] = useKept('models.drafting', 'auto'), [preferredLayer, setLingMtp] = useKept('models.lingMtp', 'auto');
@@ -194,7 +198,7 @@ export function NativeModels({ onOtherModels, onImport }: {
             comparisons.current.set(selectedSize.id, currentDraft);
         setTarget({group, version, saved: native?.installed?.models.find(s => s.model === id)});
         setFamily(group.family); setSize(id);
-        setError(''); setLoadedError(''); setOffer(null);
+        setError(''); setLoadedError(''); setOffer(null); setDownloadDir(undefined);
         return true;
     }
     function configure(version: CatalogVersion) {
@@ -202,7 +206,7 @@ export function NativeModels({ onOtherModels, onImport }: {
     }
     function closePanel() {
         comparisons.current.clear();
-        setClosing(false); setPanel(false); setOffer(null); setPlan(null);
+        setClosing(false); setPanel(false); setOffer(null); setPlan(null); setDownloadDir(undefined);
         setTarget(null);
         if (location.query.get('from') === 'chat' && location.param !== 'local-import') {
             go('chat', getState().activeSession ?? undefined);
@@ -250,9 +254,10 @@ export function NativeModels({ onOtherModels, onImport }: {
     const isQ4Selected = selectedFamily?.family === QWEN4_FAMILY, q4 = isQ4Selected ? selectedSize?.qwen4 ?? null : null, q4Own = isQ4Selected && !selectedSize?.custom, q4LoopReady = q4Own && qwen4LoopReady(selectedSize?.model, q4?.backend), q4Kv = isQ4Selected ? qwen4KvPick(selectedSize?.model, q4?.backend, kv, q4?.kv_choices, q4?.kv) : kv;        // Qwen4-35B-A3B: Loop (2 steps) is for Strata's own quantization only
     const q4NoEngine = !!q4 && q4.engine_exists === false;
     // The word table (PLE) choice of a kquants build or GSQ-RCO-IQ3_S (Control's ple_options; none elsewhere): Standard (the default) or Full precision (BF16). A change goes through setup, which downloads only the missing table.
-    const q4PleOptions = q4Own && isQwen4GgufBuild(selectedSize?.model) ? q4?.ple_options ?? [] : [];
+    const q4IsGguf = isQwen4GgufBuild(selectedSize?.model) || isQwen4CatalogGgufBuild(selectedSize?.model);
+    const q4PleOptions = q4Own && q4IsGguf ? q4?.ple_options ?? [] : [];
     // Drafting for Qwen4 and Ling: their draft layer (MTP). Qwen4: off while the engine has none for this build, or while Loop (2 steps) is on (qwen4_family.loop_drops_mtp: a Mac tier keeps it)
-    const q4MtpReady = !!q4 && qwen4MtpReady(selectedSize?.model, undefined, q4.backend), q4MtpPaused = q4MtpReady && q4Own && q4LoopReady && q4Loop === 'on' && (isQwen4GgufBuild(selectedSize?.model) || q4?.backend !== 'metal');
+    const q4MtpReady = !!q4 && qwen4MtpReady(selectedSize?.model, undefined, q4.backend), q4MtpPaused = q4MtpReady && q4Own && q4LoopReady && q4Loop === 'on' && (q4IsGguf || q4?.backend !== 'metal');
     const draftLayerShown = (!!q4 && q4.engine_exists !== false) || (!!ling && ling.engine_exists !== false && !ling.mac), draftLayerLocked = !!q4 && (!q4MtpReady || q4MtpPaused);
     // 0.2.33 (owner: "make sure everyone can select DFlash2 if they want"): every Qwen4 build lists DFlash2; where this PC cannot run it the entry is disabled with Control's one line why (q4.dflash2_note), never hidden
     const q4Dflash2Ready = !!q4 && q4.dflash2_ready === true, draftLayerChoices = q4 ? ['auto', 'on', 'dflash2', 'off'] : ['auto', 'on', 'off'];
@@ -318,6 +323,8 @@ export function NativeModels({ onOtherModels, onImport }: {
         return version ? [group?.title, versionName(version)].filter(Boolean).join(' · ') : '';
     };
     const running = native?.instances.filter(i => i.status === 'ready') ?? [];
+    const loadedIds = useMemo(() => new Set(running.map(i => i.model)), [native?.instances]);
+    const loadingIds = useMemo(() => new Set((native?.instances ?? []).filter(i => i.status === 'loading').map(i => i.model)), [native?.instances]);
     const loadedSelected = running.find(i => i.model === selectedSize?.id && i.id === native?.defaultId)
         ?? running.find(i => i.model === selectedSize?.id);
     const loadedCommit = commitWarning(loadedSelected?.metrics?.engine);   // #1607: the engine says the Windows commit limit is close
@@ -358,6 +365,8 @@ export function NativeModels({ onOtherModels, onImport }: {
     // #6117: the cards the model was last started with (its run config's gpu_roles) are what a Load keeps while the page asks for the recommendation, so the box shows
     // them: it said "Recommended" and the Load ran on one card. Back to recommended, and a pick equal to the recommendation, are then sent as a choice that replaces them.
     const {roles: savedRoles, invalid: invalidSaved} = rolesForConfig(installed, roleCards);
+    const saved = savedSelection(installed?.gpuRoles, roleCards, installed?.gpu, installed?.gpuOrder);
+    const savedConflict = !!saved?.conflict && !roles && (!loadedRoles || sameRoles(loadedRoles, saved.roles));
     const effectiveRoles: Roles = roles ? normalizeRoles(roles, roleCards) : loadedRoles ?? savedRoles ?? recommended.roles;
     const customRoles = !sameRoles(effectiveRoles, recommended.roles);
     const changeRoles = (next: Roles) => setRoles(next);
@@ -365,6 +374,12 @@ export function NativeModels({ onOtherModels, onImport }: {
     const chosenCards = roleOrder(effectiveRoles, roleCards);
     const peerNotice = isNemoSelected ? nemochonkPeerFallbackNotice(selectedSize?.nemochonk, chosenCards.length) : null;
     const cardsGpus = roleCards.length > 1 || roles ? chosenCards : [];
+    const nvlinkOffered = roleCards.length > 1 && cardsGpus.length >= 2 && engineVendor === 'nvidia' && (isQ4Selected || !isHy4Selected);
+    const tpVendor = vendorName(engineVendor || pcGpus[0]?.vendor || roleCards[0]?.vendor);
+    const tpOffered = roleCards.length > 1 && cardsGpus.length >= 2 && (
+        (tpVendor === 'nvidia' && (isQ4Selected || isNemoSelected || isGlimmerSelected || isDsv41Selected)) ||
+        (tpVendor === 'amd' && isDsv41Selected)
+    );
     const pcGpu = pcGpus.find(g => g.index === chosenCards.at(-1));
     const pcVram = cardRoomGb(pcGpu ? [pcGpu] : []);
     const splitValue = expert && !isHy4Selected && cardsGpus.length > 1 ? split.trim() || 'auto' : 'auto';
@@ -379,10 +394,10 @@ export function NativeModels({ onOtherModels, onImport }: {
         vram_gb: Math.max(0, (chosenCards.length > 1 ? vramOn(effectiveRoles, roleCards) : pcVram) - keptVramOn(chosenCards))};
     const labelHardware0 = fitHardware;
     const nemoPictures = isNemoSelected && !!selectedSize?.images && !noReader && vision !== 'no' ? nemochonkPicturesDevice(pcGpu, vision, pcGpu ? sharesMemory(pcGpu) : selectedSize?.nemochonk?.unified, selectionExplicit ? undefined : selectedSize?.nemochonk?.vision_device) : null;
-    // the DMTP5 shard (1.00 GiB) is counted only while drafting is on: it is off by default (0.2.35), Auto is off
+    // Fast Partial-MTP uses 0.35 GiB when drafting is on. Auto follows the hardware default.
     // Full performance keeps 2 GiB of RAM free, Leave room for my work 20 % (5 to 8 GiB): the only memory held back from the fit (the card is the experts' whole); the reader and the draft shard count at their real sizes
     const labelHardwareKept = isNemoSelected ? nemochonkKeepFitHardware(labelHardware0, nemochonkRamKeepGib(resourceProfile, pcRam, null)) : labelHardware0;
-    const labelHardware = isNemoSelected ? nemochonkDraftFitHardware(nemoPictures ? nemochonkFitHardware(labelHardwareKept, nemoPictures) : labelHardwareKept, nemochonkDraftingWanted(lingMtp)) : labelHardware0;
+    const labelHardware = isNemoSelected ? nemochonkDraftFitHardware(nemoPictures ? nemochonkFitHardware(labelHardwareKept, nemoPictures) : labelHardwareKept, nemochonkDraftingWanted(lingMtp, selectedSize?.nemochonk?.dmtp5)) : labelHardware0;
     // the card's download total and memory line follow the chosen word table (lib/qwen4.ts withWordTable: Control's figures, the same plan as setup)
     const q4Figures = withWordTable({ downloadGb: selectedSize?.download_gb ?? null, remainingGb: selectedSize?.remaining_download_gb ?? null, fit: configuring && selectedSize && !isQ4Selected ? fitOn(selectedSize, labelHardware, true, { context, kv: q4Kv }) : null }, q4PleOptions, q4Ple);
     // Qwen4 supplies its own memory plan. Only show figures for the context and cache it planned.
@@ -435,7 +450,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         ...(splitValue !== 'auto' ? {layerSplit: splitValue} : {}),
         loadAfter: false, multiple: expert && multiple,
     };
-    const downloadValues = { ...values, ...(draftingChoices ? { drafting } : {}), ...((isLingSelected || (isQ4Selected && qwen4MtpReady(selectedSize?.model, undefined, selectedSize?.qwen4?.backend))) && lingMtp !== 'auto' ? (isQ4Selected && q4Dflash2Ready && lingMtp === 'dflash2' ? { drafting: 'dflash2' } : { mtp: lingMtp }) : {}), ...(q4LoopReady && q4Loop === 'on' ? { loop: 'on' } : {}), ...(q4PleOptions.length ? { ple: q4Ple } : {}), ...(isLingSelected && lingSkip === 'medium' ? { ling_skip: lingSkip } : {}), vision: selectedSize?.images && vision !== 'no' ? 'yes' : 'no', loadVision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked ? { contextChosen: true } : {}) };
+    const downloadValues = { ...values, ...(downloadDir ? { data_dir: downloadDir } : {}), ...(draftingChoices ? { drafting } : {}), ...((isLingSelected || (isQ4Selected && qwen4MtpReady(selectedSize?.model, undefined, selectedSize?.qwen4?.backend))) && lingMtp !== 'auto' ? (isQ4Selected && q4Dflash2Ready && lingMtp === 'dflash2' ? { drafting: 'dflash2' } : { mtp: lingMtp }) : {}), ...(q4LoopReady && q4Loop === 'on' ? { loop: 'on' } : {}), ...(q4PleOptions.length ? { ple: q4Ple } : {}), ...(isLingSelected && lingSkip === 'medium' ? { ling_skip: lingSkip } : {}), vision: selectedSize?.images && vision !== 'no' ? 'yes' : 'no', loadVision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked ? { contextChosen: true } : {}), ...(nvlinkOffered && nvlink ? { nvlink: true } : {}), ...(tpOffered && tpMode !== 'auto' ? { tp: tpMode } : {}) };
     function openingVersion(groups: typeof families) {
         if (!native) return;
         const versions = groups.flatMap(group => group.sizes);
@@ -447,6 +462,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         }).find(Boolean);
         const alt = modelSuggestion(native, groups)?.alternative;
         return versions.find(v => v.id === current?.model)
+            ?? versions.find(v => v.id === native.lastLoadedModel)
             ?? (pick && readyIds.has(pick.id) ? pick : available.find(v => readyIds.has(v.id)))
             ?? pick
             ?? available.find(v => v.files_on_disk)
@@ -456,15 +472,28 @@ export function NativeModels({ onOtherModels, onImport }: {
     }
     useEffect(() => {
         if (!native?.catalog || listPending || family || openedFor.current) return;
+        const wanted = location.route === 'models' ? versionForParam(families, location.param) : null;
+        if (wanted) return;
+        const current = native.instances.find(i => i.id === native.defaultId && i.status !== 'error');
+        const pick = initialModelSelection(families, {
+            currentModel: current?.model ?? null,
+            lastLoadedModel: native.lastLoadedModel,
+            readyIds,
+            recommendation: native.catalog.recommendation,
+        });
+        if (pick) {
+            setFamily(pick.family);
+            setSize(pick.sizeId);
+            return;
+        }
         const first = openingVersion(families);
         if (!first) return;
         const group = families.find(f => f.sizes.includes(first));
         if (group) {
             setFamily(group.family);
             setSize(first.id);
-            // Hydrate the version's saved context (or its own default) below.
         }
-    }, [native?.catalog, listPending]);
+    }, [native?.catalog, listPending, native?.lastLoadedModel, location.route, location.param]);
     // The version that is selected: a model already on this PC shows the settings it was prepared with (so loading it never asks to download);
     // a model that is not yet downloaded starts with Read pictures ON (owner rule: pictures on by default). This runs when the SELECTION or the
     // installed settings change, not when the page opens again: coming back from another tab keeps what was chosen.
@@ -604,18 +633,34 @@ export function NativeModels({ onOtherModels, onImport }: {
     } }
     function downloadVersion(version: CatalogVersion) {
         const family = families.find(f => f.sizes.some(v => v.id === version.id));
-        if (family && !pending && !active && !listPending) setConfirmation({version, id: version.id, family});
+        if (family && !pending && !listPending && !queuedCatalogIds.has(version.id)) setConfirmation({version, id: version.id, family});
     }
     function trackInstall(operation: NativeJob, version: CatalogVersion) {
         const label = profileLabel(version, undefined) || versionName(version);
         setDownloadJob({ id: operation.id, version: version.id, label });
         setJobId(operation.id);
     }
-    async function downloadReviewed(version: CatalogVersion, args: object) {
+    async function downloadReviewed(version: CatalogVersion, args: Record<string, unknown>, folder?: string) {
         setConfirmation(null);
         setPendingId(version.id);
         await perform(async () => {
-            await nativeAction<NativeJob>('operations', {kind: 'install', args}, job => trackInstall(job, version));
+            const { estimatedBytes, ...installArgs } = args;
+            if (installArgs.loadAfter !== true) {
+                const familyTitle = families.find(f => f.sizes.some(v => v.id === version.id))?.title;
+                const label = [familyTitle, profileLabel(version, undefined) || versionName(version)].filter(Boolean).join(' · ');
+                await enqueueCatalogDownload({
+                    title: label,
+                    catalogId: version.id,
+                    family: version.sourceFamily,
+                    model: version.model,
+                    folder,
+                    totalBytes: typeof estimatedBytes === 'number' ? estimatedBytes : Math.round((version.download_gb || 0) * 1e9),
+                    args: installArgs,
+                });
+                pushToast('info', tr('Queued for download'), label);
+            } else {
+                await nativeAction<NativeJob>('operations', {kind: 'install', args: installArgs}, job => trackInstall(job, version));
+            }
         });
         setPendingId('');
     }
@@ -645,17 +690,23 @@ export function NativeModels({ onOtherModels, onImport }: {
         });
     }
     // A direct load uses only the saved settings for this exact version.
-    async function loadSaved(entry: LibraryEntry): Promise<string | null> {
-        if (!native || pending || active || listPending || native.error || !native.available || (!(expert && multiple) && running.some(inUse))) return null;
-        if (engineMissingFor(native, entry.family?.family ?? entry.version?.sourceFamily)) {
-            setEnginePrompt(entry);
+    async function loadSaved(entry: LibraryEntry, opts?: { skipEngineCheck?: boolean }): Promise<string | null> {
+        const current = nativeState() ?? native;
+        const currentActive = current?.jobs.find(j => j.state === 'running');
+        const currentRunning = current?.instances.filter(i => i.status === 'ready') ?? [];
+        const currentListPending = installedListPending(current);
+        if (!current || pending || currentActive || currentListPending || current.error || !current.available || (!(expert && multiple) && currentRunning.some(inUse))) return null;
+        const currentFamilies = nativeCatalogModels(current.catalog?.families ?? [], current.installed?.models);
+        const target = refreshLibraryEntry(entry, current, currentFamilies);
+        if (!opts?.skipEngineCheck && engineMissingFor(current, target.family?.family ?? target.version?.sourceFamily)) {
+            setEnginePrompt(target);
             return null;
         }
-        const request = savedLoad(entry, native, expert && multiple);
+        const request = savedLoad(target, current, expert && multiple, opts);
         const launched = followLaunch();
         if (!request) return null;
-        if (entry.family) { setFamily(entry.family.family); setSize(entry.id); }
-        setPendingId(entry.id);
+        if (target.family) { setFamily(target.family.family); setSize(target.id); }
+        setPendingId(target.id);
         let startedId: string | null = null;
         await perform(async () => {
             const result = await nativeAction<NativeJob>('operations', request);
@@ -747,6 +798,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         (expert && cardsGpus.length > 1 && splitValue !== (installed.layerSplit || 'auto'))
     );
     const visionEdited = !!installed && !!selectedSize?.images && vision !== runningVision;
+    const tpEdited = !!installed && tpOffered && tpMode !== (installed.tpMode ?? 'auto');
     const runDirty = !!installed && !lostTarget && !!selectedSize && (
         context !== savedContext ||
         resourceProfile !== runningProfile ||
@@ -758,7 +810,8 @@ export function NativeModels({ onOtherModels, onImport }: {
         (q4PleOptions.length > 0 && q4Ple !== (installed.q4Ple ?? 'default')) ||
         kvEdited ||
         lowRamEdited ||
-        gpuEdited
+        gpuEdited ||
+        tpEdited
     );
     const changed = !!loadedSelected && !!installed && (
         reloadPending || !localApply || picturesNeeded || runDirty ||
@@ -782,6 +835,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         if (q4PleOptions.length && q4Ple !== (installed.q4Ple ?? 'default')) differences.push(tr('Word table'));
         if (kvEdited || lowRamEdited) differences.push(tr('Memory'));
         if (gpuEdited) differences.push(tr('GPU selection'));
+        if (tpEdited) differences.push(tr('Tensor parallelism'));
     }
     function revertDraft() {
         if (!installed || !selectedSize || pending || savingRun || active || lostTarget) return;
@@ -816,6 +870,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         setLingSkip(installed.lingSkip ?? 'off');
         setQ4Loop(installed.q4Loop === 'on' ? 'on' : 'off');
         setQ4Ple(installed.q4Ple === 'bf16' ? 'bf16' : 'default');
+        setTpMode(installed.tpMode ?? 'auto');
     }
     editingEngineRef.current = editingEngine;
     runEditStateRef.current = () => (savingRun ? 'saving' : runDirty ? 'dirty' : 'clean');
@@ -844,6 +899,7 @@ export function NativeModels({ onOtherModels, onImport }: {
             payload.gpuRoles = effectiveRoles;
             if (!isHy4Selected) payload.layerSplit = splitValue;
         }
+        if (tpOffered) payload.tp = tpMode;
         return payload;
     }
     async function persistRunSettings(targetInstalled: InstalledModel): Promise<InstalledModel> {
@@ -898,7 +954,27 @@ export function NativeModels({ onOtherModels, onImport }: {
             draftInventory.retry();
         });
     }
-    async function load() { if (draftBlocked || !selectedSize || !native?.available || native.error || inventoryFailed || deviceError || unavailable || listPending || pending || active || loadBusy)
+    const selectedQueued = !!selectedSize && queuedCatalogIds.has(selectedSize.id);
+    const canQueueDownload = !localApply && !convert && !getDraft && !selectedQueued;
+    async function pickDownloadFolder(nextFolder?: string) {
+        if (pending || !selectedSize) return;
+        setError('');
+        try {
+            let picked = nextFolder;
+            if (picked === undefined) {
+                const res = await postWithFolderFallback<{ path: string }>('/api/workspaces/pick');
+                if ('cancelled' in res) return;
+                if (!res.path?.trim()) throw new Error(tr('Choose a model folder.'));
+                picked = res.path.trim();
+            }
+            const def = native?.downloadDirectory || native?.installed?.data_folder;
+            setDownloadDir(picked === def ? undefined : picked);
+            setOffer(null);
+        } catch (e) {
+            setError(e instanceof Error ? e.message : String(e));
+        }
+    }
+    async function load() { if (draftBlocked || selectedQueued || !selectedSize || !native?.available || native.error || inventoryFailed || deviceError || unavailable || listPending || pending || (active && !canQueueDownload) || loadBusy)
         return;
         if (getDraft && installed) {
             setConfirmDraft({model:installed.model, revision:readiness?.revision, option:getDraft, cards:cardsGpus.join()});
@@ -913,17 +989,17 @@ export function NativeModels({ onOtherModels, onImport }: {
         setPlan(null); setDrafterGb(null); await perform(async () => { if (selectedSize.custom === true && !installed)
         throw new Error("This custom model is not in the installed list right now, so Strata did not start anything (it would have downloaded the official model). Wait a moment and try again, or add the files again with Use local model files.");
     if (installed && directLoad) {
-        const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { ...localLoadOptions(installed), model: selectedSize.id, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked && !installed.contextChosen ? { contextChosen: true } : {}), multiple: !!keepOthers, ...(hyDraft || inkDraft ? {values:{drafting}} : companionDraft ? {values:{ling_mtp:lingMtp}} : {}), ...(draftingChoices ? { values: { drafting } } : isLingSelected && (lingMtp !== (installed?.lingMtp ?? 'auto') || lingSkip !== (installed?.lingSkip ?? 'off')) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { ling_mtp: lingMtp } : {}), ...(lingSkip !== (installed?.lingSkip ?? 'off') ? { ling_skip: lingSkip } : {}) } } : isQ4Selected && (lingMtp !== (installed?.lingMtp ?? 'auto') || (q4Own && q4Loop !== (installed?.q4Loop ?? 'off'))) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { q4_mtp: lingMtp } : {}), ...(q4LoopReady && q4Loop !== (installed?.q4Loop ?? 'off') ? { q4_loop: q4Loop } : {}) } } : {}), ...(cardsGpus.length ? {
+        const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { ...localLoadOptions(installed), model: selectedSize.id, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked && !installed.contextChosen ? { contextChosen: true } : {}), multiple: !!keepOthers, ...(nvlinkOffered ? { nvlink } : {}), ...(tpOffered ? { tp: tpMode } : {}), ...(hyDraft || inkDraft ? {values:{drafting}} : companionDraft ? {values:{ling_mtp:lingMtp}} : {}), ...(draftingChoices ? { values: { drafting } } : isLingSelected && (lingMtp !== (installed?.lingMtp ?? 'auto') || lingSkip !== (installed?.lingSkip ?? 'off')) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { ling_mtp: lingMtp } : {}), ...(lingSkip !== (installed?.lingSkip ?? 'off') ? { ling_skip: lingSkip } : {}) } } : isQ4Selected && (lingMtp !== (installed?.lingMtp ?? 'auto') || (q4Own && q4Loop !== (installed?.q4Loop ?? 'off'))) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { q4_mtp: lingMtp } : {}), ...(q4LoopReady && q4Loop !== (installed?.q4Loop ?? 'off') ? { q4_loop: q4Loop } : {}) } } : {}), ...(cardsGpus.length ? {
             ...(selectionExplicit ? {gpuRoles: effectiveRoles} : {gpus: cardsGpus, gpusFromRecommendation: true}),
-            ...(!isHy4Selected ? {layerSplit: splitValue} : {}),
+            ...(!(nvlinkOffered && nvlink) && !isHy4Selected ? {layerSplit: splitValue} : {}),
         } : {}), confirmedUnloads: approved } });
         launched(result.id);
     }
     else if (installed && runtimeConfigOnly) {
         const updated = await persistRunSettings(installed);
-        const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { ...localLoadOptions(updated), model: selectedSize.id, context, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), contextChosen: true, multiple: !!keepOthers, ...(hyDraft || inkDraft ? {values:{drafting}} : companionDraft ? {values:{ling_mtp:lingMtp}} : {}), ...(draftingChoices ? { values: { drafting } } : isLingSelected ? { values: { ling_mtp: lingMtp, ling_skip: lingSkip } } : isQ4Selected ? { values: { q4_mtp: lingMtp, ...(q4LoopReady ? { q4_loop: q4Loop } : {}) } } : {}), ...(cardsGpus.length ? {
+        const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { ...localLoadOptions(updated), model: selectedSize.id, context, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), contextChosen: true, multiple: !!keepOthers, ...(nvlinkOffered ? { nvlink } : {}), ...(tpOffered ? { tp: tpMode } : {}), ...(hyDraft || inkDraft ? {values:{drafting}} : companionDraft ? {values:{ling_mtp:lingMtp}} : {}), ...(draftingChoices ? { values: { drafting } } : isLingSelected ? { values: { ling_mtp: lingMtp, ling_skip: lingSkip } } : isQ4Selected ? { values: { q4_mtp: lingMtp, ...(q4LoopReady ? { q4_loop: q4Loop } : {}) } } : {}), ...(cardsGpus.length ? {
             ...(selectionExplicit ? {gpuRoles: effectiveRoles} : {gpus: cardsGpus, gpusFromRecommendation: true}),
-            ...(!isHy4Selected ? {layerSplit: splitValue} : {}),
+            ...(!(nvlinkOffered && nvlink) && !isHy4Selected ? {layerSplit: splitValue} : {}),
         } : {}), confirmedUnloads: approved } });
         launched(result.id);
     }
@@ -936,7 +1012,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         const planned = await api.post<DownloadPlan>('/api/native/plan', { ...prepareValues, reviewDownload: true });
         const latest = nativeState();
         if (currentSetup.current !== setupKey || !latest || latest.error || latest.checking || quantUnavailable(selectedSize, latest) ||
-            latest.jobs.some(j => j.state === 'running') ||
+            (reviewed?.loadAfter && latest.jobs.some(j => j.state === 'running')) ||
             (installed && !latest.installed?.models.some(m => m.model === installed.model && m.config === installed.config && m.readiness?.revision === readiness?.revision)))
             throw new Error(tr('This version changed. Refresh the model list and try again.'));
         if (!planned?.plan) throw new Error(tr('Could not check the download. Try again.'));
@@ -945,12 +1021,12 @@ export function NativeModels({ onOtherModels, onImport }: {
             setPlan(planned);
             return;
         }
-        const latestFolder = latest.downloadDirectory || latest.installed?.data_folder;
-        if (latestFolder !== (native.downloadDirectory || native.installed?.data_folder))
+        const latestFolder = downloadDir || latest.downloadDirectory || latest.installed?.data_folder;
+        if (!downloadDir && latestFolder !== (native.downloadDirectory || native.installed?.data_folder))
             throw new Error(tr('The download folder changed. Review it before continuing.'));
         const amount = plannedGb(planned, null);
         if (amount === null) throw new Error(tr('Download size unavailable'));
-        const { folder, free, required, key, issue, redirected } = planStorage(planned, amount, latestFolder, latest.downloadFreeBytes);
+        const { folder, free, required, key, issue, redirected } = planStorage(planned, amount, latestFolder, downloadDir ? null : latest.downloadFreeBytes);
         if (issue) throw new Error(tr(issue));
         if (!reviewed || reviewed.planKey !== key) {
             setOffer({ key: setupKey, gb: amount, planKey: key, folder, free, required, revised: !!reviewed || redirected,
@@ -959,8 +1035,23 @@ export function NativeModels({ onOtherModels, onImport }: {
         }
         setOffer(null);
         setDrafterGb(planned.drafting?.needed ? planned.drafting.gb ?? null : null);
-        const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: { ...prepareValues, ...preflight,
-            reviewDownload: true, reviewKey: planned.review?.key, loadAfter: reviewed.loadAfter } });
+        const installArgs = { ...prepareValues, ...preflight,
+            reviewDownload: true, reviewKey: planned.review?.key, loadAfter: reviewed.loadAfter };
+        if (reviewed.loadAfter !== true) {
+            const label = [selectedFamily?.title, profileLabel(selectedSize, q4Ple) || versionName(selectedSize)].filter(Boolean).join(' · ');
+            await enqueueCatalogDownload({
+                title: label,
+                catalogId: selectedSize.id,
+                family: selectedSize.sourceFamily,
+                model: selectedSize.model,
+                folder: folder || downloadDir || latestFolder,
+                totalBytes: Math.round(amount * 1e9),
+                args: installArgs,
+            });
+            pushToast('info', tr('Queued for download'), label);
+            return;
+        }
+        const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: installArgs });
         trackInstall(result, selectedSize);
     } }); }
     /* Unload / Use in chat: a refusal (a chat is still using the model) is said here, beside the button, not far below the page. */
@@ -996,6 +1087,11 @@ export function NativeModels({ onOtherModels, onImport }: {
             setPending(false); setPendingId('');
         }
     }
+    useEffect(() => {
+        if (!selectedSize) return;
+        setNvlink(installed?.nvlink === true);
+        setTpMode(installed?.tpMode ?? 'auto');
+    }, [selectedSize?.id, installed?.nvlink, installed?.tpMode]);
     // The drafter note belongs to the download that is running; the not-enough-disk message belongs to the version it was said for.
     useEffect(() => { if (!active) setDrafterGb(null); }, [!!active]);
     useEffect(() => { setPlan(null); }, [selectedSize?.id]);
@@ -1030,19 +1126,34 @@ export function NativeModels({ onOtherModels, onImport }: {
        <strong>{reviewed.gb ? tr('{0} left to download', [gb(reviewed.gb, 2)]) : tr('Already on this computer')}</strong>
        {reviewed.required !== undefined && <> · {tr('Storage needed')} {gb(reviewed.required, 2)}</>}
        {reviewed.free !== undefined && <> · {tr('{0} free', [gb(reviewed.free)])}</>}
-       {reviewed.folder && <p>{tr('Download to')} <bdi>{reviewed.folder}</bdi></p>}
+       <div className="model-confirm-folder__bar">
+         {reviewed.folder && <span>{tr('Download to')} <bdi>{reviewed.folder}</bdi></span>}
+         <Btn size="sm" variant="ghost" disabled={pending} onClick={() => void pickDownloadFolder()}>{tr('Change folder')}</Btn>
+       </div>
+       {(native?.knownFolders?.length ?? 0) > 1 && <div className="chat-download-folder__presets" role="group" aria-label={tr('Known folders')}>
+         {(native?.knownFolders ?? []).map(entry => {
+           const currentTarget = downloadDir ?? (native?.downloadDirectory || native?.installed?.data_folder);
+           return <button key={entry.path} type="button" className="chat-download-folder__chip" aria-pressed={currentTarget === entry.path}
+             disabled={pending} onClick={() => void pickDownloadFolder(entry.path)}>
+             <span title={entry.path}>{entry.path}</span>
+             {entry.freeBytes !== null && <small>{tr('{0} free', [gb(entry.freeBytes / 1e9)])}</small>}
+           </button>;
+         })}
+       </div>}
        {!!reviewed.names?.length && <details><summary>{tr('File details')}</summary>
            {reviewed.names.map(name => <p key={name}><bdi>{name}</bdi></p>)}</details>}
        <LoadAfterChoice value={reviewed.loadAfter} disabled={pending || !!active}
            onChange={loadAfter => setOffer({...reviewed, loadAfter})}/>
+       {!reviewed.loadAfter && running.length > 0 && <p className="muted">{tr('Downloads in the background while your current model keeps running.')}</p>}
      </div>}
+     {selectedQueued && <p className="small muted" role="status">{tr('Already queued for download')}</p>}
      {loadedSelected && !localApply && !getDraft && <p className="small muted" role="status">{tr('Unload this model before replacing its files. Other chats can keep running.')}</p>}
      {readiness?.reason && !bypassDraft && <p className="small muted" role="status">{tr(readiness.reason)}</p>}
      {extraGb === undefined && picturesNeeded && <p className="small muted">{tr('Review the missing picture files before downloading.')}</p>}
      {willReplace && (!loadedSelected || affected.length > 1) && <p className="model-load-impact" role="status">{tr('Loading will replace {0}.', [affected.map(i => i.label).join(', ')])} {loadBusy && tr('Finish or cancel native requests before switching models.')}</p>}
      <div className="native-model-actions">
        {loadBusy && activeChats}
-       {loadedSelected && selectedSize && <RunningContext version={versionName(selectedSize)} current={instanceContext(loadedSelected)} next={nextContext} notice={!expert && inUse(loadedSelected) ? workNotice(loadedSelected) : undefined}/>}
+       {loadedSelected && selectedSize && <RunningContext version={versionName(selectedSize)} current={instanceContext(loadedSelected)} next={nextContext} tp2={isTp2Active(loadedSelected)} notice={!expert && inUse(loadedSelected) ? workNotice(loadedSelected) : undefined}/>}
        {extraGb === undefined && tr(!loadedSelected && !listPending && !installed?.ready && selectedSize?.files_on_disk && !active ? <span className="native-download-size small muted">{(q4Figures.remainingGb ?? 0) > 0 ? tr("Model files on disk · {0} extra download", [sizeGb(q4Figures.remainingGb!)]) : tr("Model files on disk")}</span> : !loadedSelected && !listPending && !installed?.ready && selectedSize?.download_gb && !active ? <span className="native-download-size small muted">{tr("{0} download", [sizeGb(q4Figures.downloadGb ?? selectedSize.download_gb)])}</span> : null)}
        {loadedSelected && !expert && <Btn disabled={pending || savingRun || !!active || inUse(loadedSelected)}
            onClick={() => void loadedAction('instances/' + loadedSelected.id + '/unload')}>{tr(pendingId === 'unload:' + loadedSelected.id ? 'Unloading…' : 'Unload')}</Btn>}
@@ -1064,7 +1175,7 @@ export function NativeModels({ onOtherModels, onImport }: {
            {readiness?.action === 'engine' ? <Btn onClick={() => navigate('models', undefined, {view:'engines'})}>{tr('Review engine')}</Btn> :
             readiness?.action === 'locate' ? <Btn icon="folder" onClick={installed?.canRelink ? () => navigate('models','local-import',{relink:installed.model}) : onImport ?? onOtherModels}>{tr('Locate files')}</Btn> :
             runtimeConfigOnly && !getDraft ? <Btn variant="primary" icon="play" disabled={pending || listPending || savingRun || draftBlocked || loadBusy || inventoryFailed || !!native?.error || !native?.available || !!active || !selectedSize || !!selectedSize.needsNewerEngine || !!deviceError || !!unavailable || !!notOffered || lingNoEngine || q4NoEngine} onClick={() => void load()}>{actionLabel}</Btn> :
-           <DownloadGuard><Btn variant="primary" icon={directLoad ? 'play' : 'download'} disabled={pending || listPending || savingRun || draftBlocked || loadBusy || inventoryFailed || !!native?.error || !native?.available || !!active || !selectedSize || !!selectedSize.needsNewerEngine || !!deviceError || !!unavailable || !!notOffered || lingNoEngine || q4NoEngine} onClick={() => void load()}>{getDraft ? (getDraft.gb === 0 ? tr('Prepare locally') : tr('Download {0}', [getDraft.label])) : actionLabel}</Btn></DownloadGuard>}
+           <DownloadGuard><Btn variant="primary" icon={directLoad ? 'play' : 'download'} disabled={pending || listPending || savingRun || draftBlocked || loadBusy || selectedQueued || inventoryFailed || !!native?.error || !native?.available || (!!active && !canQueueDownload) || !selectedSize || !!selectedSize.needsNewerEngine || !!deviceError || !!unavailable || !!notOffered || lingNoEngine || q4NoEngine} onClick={() => void load()}>{selectedQueued ? tr('Queued') : getDraft ? (getDraft.gb === 0 ? tr('Prepare locally') : tr('Download {0}', [getDraft.label])) : actionLabel}</Btn></DownloadGuard>}
          </>}
      </div>
     </div>;
@@ -1072,12 +1183,12 @@ export function NativeModels({ onOtherModels, onImport }: {
   <div className="native-model-layout native-model-layout--fit" inert={lostTarget}>
    <div className="stack">
     {tuningPage && retired}
-    {tr(native?.instances.length && expert ? <section className="st-card native-running"><h2 className="h4">{tr(native.instances.length === 1 ? 'Loaded model' : 'Loaded models')}</h2>{tr(native.instances.map(i => <div key={i.id}><span><strong>{tr(i.label)}</strong><small>{tr(i.gpus.length ? i.gpus.map((g, n) => `GPU ${g + 1}${i.gpus.length > 1 && n === i.gpus.length - 1 ? ' (Main)' : ''}`).join(' + ') : 'Automatic GPU')} · {tr(i.status === 'ready' ? i.phase : i.status)}{i.status === 'ready' && <> · {validContext(instanceContext(i)) ? contextLabel(instanceContext(i)!) : tr("unknown")}</>}{tr(native.defaultId === i.id ? ' · Chat default' : '')}</small>
+    {tr(native?.instances.length && expert ? <section className="st-card native-running"><h2 className="h4">{tr(native.instances.length === 1 ? 'Loaded model' : 'Loaded models')}</h2>{tr(native.instances.map(i => <div key={i.id}><span><strong>{tr(i.label)}{isTp2Active(i) ? <span className="version-tag version-tag--tp">TP=2</span> : null}</strong><small>{tr(i.gpus.length ? i.gpus.map((g, n) => `GPU ${g + 1}${i.gpus.length > 1 && n === i.gpus.length - 1 ? ' (Main)' : ''}`).join(' + ') : 'Automatic GPU')} · {tr(i.status === 'ready' ? i.phase : i.status)}{i.status === 'ready' && <> · {validContext(instanceContext(i)) ? contextLabel(instanceContext(i)!) : tr("unknown")}</>}{tr(native.defaultId === i.id ? ' · Chat default' : '')}</small>
       {i.status === 'ready' && !instanceReady(i)
           ? <small className="muted" role="status">{tr('Waiting for the local model to reconnect.')}</small>
           : multiple && native.defaultId !== i.id && streaming && <small className="muted">{tr('Finish or stop the current reply to switch.')}</small>}
       {inUse(i) && <small className="muted">{workNotice(i)}</small>}{tr(i.error ? <small className="inline-error">{tr(plainFailureText(i.error).message)}</small> : null)}</span>{tr(expert && multiple && native.defaultId !== i.id ? <Btn size="sm" variant="ghost" disabled={pending || !!active || streaming || !instanceReady(i)} onClick={() => void loadedAction(`instances/${i.id}/default`)}>{tr("Use in chat")}</Btn> : null)}<Btn size="sm" disabled={pending || !!active || inUse(i)} onClick={() => void loadedAction(`instances/${i.id}/unload`)}>{tr("Unload")}</Btn></div>))}{tr(loadedError ? <ErrorNotice message={loadedError} next={tr("Stop or answer the chat that is still using this model, then try again.")} onDismiss={() => setLoadedError('')}/> : null)}</section> : null)}
-    <section className="st-card native-choice">{tr(tuningPage && families.length ? <div className="native-family-block"><div className="native-choice__head"><span className="native-choice__label">{tr("Model")}</span></div><FamilySwitch families={families} selected={selectedFamily?.family} onPick={f => {
+    <section className="st-card native-choice">{tr(tuningPage && families.length ? <div className="native-family-block"><div className="native-choice__head"><span className="native-choice__label">{tr("Model")}</span></div><FamilySwitch families={families} selected={selectedFamily?.family} downloaded={readyIds} loaded={loadedIds} loading={loadingIds} onPick={f => {
         const first = openingVersion([f]);
         if (!first) { setError(tr(f.unavailable_reason || quantUnavailable(f.sizes[0], native) || 'This version is no longer available.')); return; }
         setFamily(f.family); setSize(first.id); setVision('yes'); setError(''); setLoadedError('');
@@ -1109,7 +1220,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         const pickerVersions = scopedForInstalled ? localVersions : allFamilyVersions;
         return <VersionPicker native={native} versions={pickerVersions} fullVersions={allFamilyVersions}
           showRecommended={!scopedForInstalled}
-          familyId={selectedFamily?.family} familyTitle={selectedFamily?.title} selectedId={selectedSize.id} selectedPle={q4Ple} details={expert} downloaded={readyIds}
+          familyId={selectedFamily?.family} familyTitle={selectedFamily?.title} selectedId={selectedSize.id} selectedPle={q4Ple} details={expert} downloaded={readyIds} loaded={loadedIds} loading={loadingIds}
           hardware={labelHardware} cache={{ context, kv: q4Kv, drafter: fitDrafter, ple:q4Ple, pleModel:selectedSize.id }}
           goals={quantRecommendations(pickerVersions, native, { context, kv: q4Kv, drafter: fitDrafter, ple:q4Ple, pleModel:selectedSize.id }, deviceError ? null : labelHardware)}
           unavailable={v => quantUnavailable(v, native)}
@@ -1140,7 +1251,9 @@ export function NativeModels({ onOtherModels, onImport }: {
       {tr(loadedCommit ? <div className="native-commit-note" role="status"><p className="small"><Icon name="warning" size={16}/>{tr("Windows is close to its memory limit (memory plus page file). Strata may stop without a message. Make the Windows page file larger, or choose a shorter context.")}</p><p className="small muted">{tr("{0} GB of {1} GB are left.", [loadedCommit.left, loadedCommit.limit])}</p></div> : null)}
       {savedDeviceMissing && <div className="models-gpu-reset" role="status"><span>{tr(deviceError!)}</span>
         <Btn size="sm" onClick={backToRecommended}>{tr('Use recommended GPU')}</Btn></div>}
-      {roleCards.length > 1 ? <GpuRoles cards={roleCards} roles={effectiveRoles} custom={customRoles} recommendedRoles={recommended.roles} vendor={engineVendor} disabled={!!active} onChange={changeRoles} onBack={backToRecommended} memoryGb={selectedSize ? memoryNeeded(selectedSize) || null : null} ramGb={fitHardware.ram_gb} vramGb={fitHardware.vram_gb} spillGb={selectedSize ? fitOn(selectedSize, fitHardware).spillGb : 0} usedBy={i => usedBy([i])}/> : null}
+      {roleCards.length > 1 ? <GpuRoles cards={roleCards} roles={effectiveRoles} custom={customRoles} savedConflict={savedConflict} recommendedRoles={recommended.roles} vendor={engineVendor} disabled={!!active} onChange={changeRoles} onBack={backToRecommended} memoryGb={selectedSize ? memoryNeeded(selectedSize) || null : null} ramGb={fitHardware.ram_gb} vramGb={fitHardware.vram_gb} spillGb={selectedSize ? fitOn(selectedSize, fitHardware).spillGb : 0} usedBy={i => usedBy([i])}/> : null}
+      {nvlinkOffered ? <label className="native-toggle native-nvlink-toggle"><span><strong>{tr("NVLink peer mode")}</strong><small>{tr("Share experts, dense layers, and output head directly across both NVIDIA cards over NVLink P2P instead of layer split.")}</small></span><button type="button" className="st-toggle" role="switch" aria-label={tr("NVLink peer mode")} aria-checked={nvlink} disabled={!!active} onClick={() => setNvlink(v => !v)}/></label> : null}
+      {tpOffered ? <div className="native-toggle native-tp-row"><span><strong className="native-tp-row__title">{tr("Tensor parallelism (TP=2)")}{isTp2Active(loadedSelected) ? <span className="version-tag version-tag--tp">TP=2</span> : null}</strong><small>{tr("Split dense layers across two GPUs with tensor parallelism.")}</small></span><Select<'auto' | 'on' | 'off'> ariaLabel={tr("Tensor parallelism (TP=2)")} value={tpMode} disabled={!!active} options={[{ value: 'auto', label: tr('Auto (recommended)') }, { value: 'on', label: tr('On (TP=2)') }, { value: 'off', label: tr('Off') }]} onChange={setTpMode}/></div> : null}
       {peerNotice && <p className="small muted native-cards__note" role="status"><Icon name="warning" size={16}/>{tr(peerNotice)}</p>}
       {tr(roleCards.length > 1 && (native?.hardware?.gpus ?? []).length > roleCards.length ? <p className="small muted native-cards__note">{tr('Not used: {0} (another make of graphics card than this engine drives).', [(native?.hardware?.gpus ?? []).filter(g => !roleCards.some(r => r.index === g.index && r.vendor === g.vendor)).map(g => g.name).join(', ')])}</p> : null)}
       {tr(selectedSize?.images || noReader ? <><div className="native-image-reading"><label title={noReader ? tr("Needs an engine update") : undefined}><input type="checkbox" checked={!noReader && vision !== 'no'} disabled={noReader || !!active} onChange={e => pickVision(e.target.checked ? 'yes' : 'no')}/><span><strong>{tr("Read pictures")}</strong></span></label>{tr(expert && (!isHy4Selected || isNemoSelected || isGgufSelected || isGlimmerSelected || isDsv41Selected) && vision !== 'no' ? <Select ariaLabel={tr("Image encoder device")} value={vision === 'yes' ? 'yes' : vision} options={[{ value: 'yes', label: 'Automatic' }, { value: 'gpu', label: 'GPU' }, { value: 'cpu', label: 'CPU' }]} onChange={pickVision}/> : null)}{tr(expert && isGgufSelected && vision !== 'no' ? <Select ariaLabel={tr("Image encoder device")} value={vision === 'yes' ? 'yes' : vision} options={[{ value: 'yes', label: 'Automatic' }, { value: 'gpu', label: 'GPU' }, { value: 'cpu', label: 'CPU' }]} onChange={pickVision}/> : null)}{tr(expert && isGlimmerSelected && vision !== 'no' ? <Select ariaLabel={tr("Image encoder device")} value={vision === 'yes' ? 'yes' : vision} options={[{ value: 'yes', label: 'Automatic' }, { value: 'gpu', label: 'GPU' }, { value: 'cpu', label: 'CPU' }]} onChange={pickVision}/> : null)}</div>{tr(notOffered ? <p className="small muted native-vision-note" role="status">{tr(notOffered)}</p> : null)}{tr(nemoPictures ? <p className="small muted native-vision-note" role="status">{tr(vision === 'yes' && !selectionExplicit && selectedSize?.nemochonk?.vision_words ? selectedSize.nemochonk.vision_words : nemochonkPicturesNote(nemoPictures))}</p> : null)}{tr(vision !== 'no' && !noReader && !active && loadedSelected?.picturesNote ? <p className="small muted native-vision-note" role="status">{tr(loadedSelected.picturesNote)}</p> : null)}</> : null)}
@@ -1222,7 +1335,7 @@ export function NativeModels({ onOtherModels, onImport }: {
             </section> : view === 'library' && readyIds.size > 0 ? <EngineWarning native={native} family={libraryWarningFamily ?? selectedFamily?.family} onReview={() => setView('engines')}/> : null}
             {!panel && engineUpdate}
             {view === 'discover' ? <Suspense fallback={<ModelsLoading label={tr('Loading…')}/>}><ModelDiscover native={native} families={families}
-                  pending={pendingRow} multiple={expert && multiple}
+                  pending={pendingRow} multiple={expert && multiple} queuedIds={queuedCatalogIds}
                   onLoad={row => void loadSaved(row)} onUnload={id => void loadedAction('instances/' + id + '/unload')}
                   onDownload={version => void downloadVersion(version)} onConfigure={configure} onImport={onImport ?? onOtherModels}/></Suspense> :
               <ModelLibrary native={native} families={families} activeChats={!panel && activeChats} remoteChat={remoteChat} streaming={streaming} pending={pendingRow} multiple={expert && multiple}
@@ -1231,7 +1344,7 @@ export function NativeModels({ onOtherModels, onImport }: {
             </>}
           </>}
         </div>}
-        <EngineRequiredDialog entry={enginePrompt} native={native} onClose={() => setEnginePrompt(null)} onLoadedReady={entry => void loadSaved(entry)}/>
+        <EngineRequiredDialog entry={enginePrompt} native={native} onClose={() => setEnginePrompt(null)} onLoadedReady={entry => void loadSaved(entry, { skipEngineCheck: true })}/>
         <BenchmarkDialog target={benchmarkTarget} autoStart={!!benchmarkTarget?.instanceId} onClose={() => setBenchmarkTarget(null)} onLoadModel={loadSaved}/>
         <Dialog open={panel} closing={closing} onClosed={closePanel} className="model-config" title={<span className="model-config-title">
               <ModelLogo family={selectedFamily?.family} title={selectedFamily?.title} size={32}/>
@@ -1287,7 +1400,7 @@ export function NativeModels({ onOtherModels, onImport }: {
             {extra.entry.saved?.runDataFolder && <p className="model-confirm-folder"><bdi>{extra.entry.saved.runDataFolder}</bdi></p>}
         </Dialog>}
         {confirmation && <DownloadReview discover offer={confirmation} onClose={() => setConfirmation(null)}
-            onInstall={args => void downloadReviewed(confirmation.version, args)}/>}
+            onInstall={(args, folder) => void downloadReviewed(confirmation.version, args as Record<string, unknown>, folder)}/>}
       </>}
   <EngineUpdateDialog open={false} onClose={() => {}}/>
   {deleting && <NativeDeleteDialog id={deleting} onClose={() => setDeleting(null)}/>}

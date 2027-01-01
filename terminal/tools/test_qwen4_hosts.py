@@ -217,6 +217,26 @@ class Order(Fake):
         self.assertNotIn(urls[0], mirrors)
         self.assertEqual(len(mirrors), 3)
 
+    def test_mirrors_are_measured_only_after_all_custom_urls_fail(self):
+        self.setting("auto")
+        custom = ["https://first.example/file", "https://second.example/file"]
+        self.servers(*self.srv, extra=[{"files": {NAME: custom}}])
+        self.pace(huggingface=10 * MB, ai=30 * MB, cn=3 * MB)
+        attempts = []
+
+        def fetch(url, dst, label, **kw):
+            attempts.append(url)
+            if url in custom:
+                self.assertEqual(self.measured, [])
+                raise OSError("unreachable")
+            self.assertEqual(len(self.measured), 3)
+            self.assertCountEqual(kw["mirrors"], self.measured)
+            self.assertEqual(kw["switch_below"], 3 * MB)
+
+        with mock.patch.object(setup, "download", fetch):
+            setup.qwen4_download(NAME, Path(NAME), size=BIG)
+        self.assertEqual(attempts, custom + [self.measured[1]])     # the faster ModelScope site
+
     def test_the_modelscope_endpoint_replaces_the_two_shipped_modelscope_sites(self):
         self.setting("modelscope")
         os.environ["MODELSCOPE_ENDPOINT"] = "https://ms.example"
@@ -250,6 +270,17 @@ class Downloads(Fake):
 
     def hits(self):
         return [len([g for g in s.gets if g != (0, 0)]) for s in self.srv]
+
+    def test_a_working_custom_source_needs_no_public_probes(self):
+        self.setting("auto")
+        with base.Server() as mine, base.Server() as a, base.Server() as b, base.Server() as c:
+            self.servers(a, b, c, extra=[{"base": mine.url.rsplit("/", 1)[0]}])
+            self.pace(huggingface=10 * MB, ai=30 * MB, cn=3 * MB)
+            self.get()
+            self.assertEqual(self.dst.read_bytes(), base.DATA)
+            self.assertTrue(mine.gets)
+            self.assertEqual(self.measured, [])
+            self.assertFalse(any(s.heads or s.gets for s in self.srv))
 
     def test_each_setting_fetches_from_its_first_host_only_and_checks_the_pin(self):
         for word, rates, first in (("huggingface", {}, 0), ("modelscope", dict(ai=5 * MB, cn=20 * MB), 2), ("modelscope", dict(ai=20 * MB, cn=5 * MB), 1), ("auto", dict(huggingface=10 * MB, ai=40 * MB, cn=3 * MB), 1),
