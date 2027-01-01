@@ -35,6 +35,39 @@ public:
         left_ -= bytes;
         return true;
     }
+    // A second, independently checked descriptor in the reserved padding.
+    // Call on a copy taken before the primary codec, preserving its identity binding.
+    static constexpr size_t recovery_footer = 16;
+    template<class Codec>
+    bool recovery(std::streampos end, Codec codec) {
+        if (left_ < recovery_footer || end < std::streampos(left_)) return false;
+        const auto footer = end - std::streamoff(recovery_footer);
+        uint64_t bytes = 0, sum = 0;
+        if (reading()) {
+            input_->clear();
+            input_->seekg(footer);
+            if (!input_->read(reinterpret_cast<char*>(&bytes), 8) ||
+                !input_->read(reinterpret_cast<char*>(&sum), 8) ||
+                !bytes || bytes > left_ - recovery_footer) return false;
+            input_->seekg(footer - std::streamoff(bytes));
+            mix(&bytes, sizeof(bytes));
+            left_ = bytes;
+            return codec(*this) && checksum() == sum;
+        }
+        const auto start = output_->tellp();
+        if (start < 0 || start >= footer) return false;
+        bytes = uint64_t(footer - start); // includes padding up to the footer
+        mix(&bytes, sizeof(bytes));
+        left_ = size_t(bytes);
+        if (!codec(*this)) return false;
+        sum = checksum();
+        output_->seekp(footer);
+        return bool(output_->write(reinterpret_cast<const char*>(&bytes), 8)
+                            .write(reinterpret_cast<const char*>(&sum), 8));
+    }
+    std::streampos end_position() const {
+        return (reading() ? input_->tellg() : output_->tellp()) + std::streamoff(left_);
+    }
     template<class T> bool number(T& value) {
         static_assert(std::is_integral_v<T> && (sizeof(T) == 4 || sizeof(T) == 8));
         return transfer(&value, sizeof(T));
