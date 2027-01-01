@@ -25,7 +25,7 @@ export function versionSource(v: CatalogVersion) {
         if (v.model.startsWith('AD-Uncensored-')) return 'AtomicChat';
         if (v.model === 'GSQ-RCO-Q4_K_S-abliterated') return 'Abiray';
         if (v.model.startsWith('UkisAI-')) return 'UkisAI';
-        if (v.model.startsWith('UD-')) return 'Unsloth';
+        if (v.model.startsWith('UD-') || v.model === 'Q8_0') return 'Unsloth';
         if (v.model.startsWith('GSQ-RCO-')) return v.model.endsWith('-abliterated') ? 'SC117' : 'ISTA-DASLab';
         return 'Strata';
     }
@@ -45,7 +45,7 @@ export function versionSource(v: CatalogVersion) {
 export function versionGroup(v: CatalogVersion) {
     if (v.custom) return 'Local files';
     if (v.sourceFamily === 'qwen' || /^(UkisAI-)?GSQ-RCO-/i.test(v.model)) return 'GSQ-RCO';
-    if (v.sourceFamily === 'unsloth' || v.sourceFamily === 'qwen36' || /^UD-/i.test(v.model)) return 'Unsloth';
+    if (v.sourceFamily === 'unsloth' || v.sourceFamily === 'qwen36' || /^UD-/i.test(v.model) || (v.sourceFamily === 'qwen4-35b-a3b' && v.model === 'Q8_0')) return 'Unsloth';
     switch (v.sourceFamily) {
         case 'nvfp4': return 'NVFP4';
         case 'swift': return v.edition || 'Swift 1.5';

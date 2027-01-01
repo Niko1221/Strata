@@ -314,7 +314,7 @@ struct InkMetalDFlash2 {
                 d.args = {mtl::Arg::B(m.sec1_buf, ui.off), mtl::Arg::B(unemb_q), mtl::Arg::B(unemb_s),
                           mtl::Arg::V(V), mtl::Arg::V(kHidden)};
             } else if (ui.fmt == FMT_Q8ROW) {
-                const int Vp = m.man.c.vocab_padded;
+                const int Vp = (int)ui.rows();
                 d.p = &p_copy_q8_unemb;
                 d.args = {mtl::Arg::B(m.sec1_buf, ui.off), mtl::Arg::B(unemb_q), mtl::Arg::B(unemb_s),
                           mtl::Arg::V(V), mtl::Arg::V(Vp), mtl::Arg::V(kHidden)};
@@ -349,7 +349,7 @@ struct InkMetalDFlash2 {
             } else if (ei.fmt == FMT_Q8ROW) {
                 const uint8_t* eb = m.base + m.sec1_off + ei.off;
                 const float sc = reinterpret_cast<const float*>(eb)[mid];
-                const int8_t* row = reinterpret_cast<const int8_t*>(eb + (size_t)m.man.c.vocab_padded * 4) + (size_t)mid * kHidden;
+                const int8_t* row = reinterpret_cast<const int8_t*>(eb + (size_t)ei.rows() * 4) + (size_t)mid * kHidden;
                 for (int i = 0; i < kHidden; ++i) {
                     float v = (float)row[i] * sc;
                     dst[i] = v; ss += (double)v * v;
@@ -536,7 +536,7 @@ struct InkMetalDFlash2 {
                         {mtl::Arg::B(mod->sec1_buf, ei.off), mtl::Arg::B(mod->sec1_buf, en.off),
                          mtl::Arg::B(mask_row), mtl::Arg::B(b_x), mtl::Arg::V(anchor_tok)}, true);
             } else {
-                const int Vp = mod->man.c.vocab_padded;
+                const int Vp = (int)ei.rows();
                 push_fn(p_init_q8, 8, 1, 1, 256,
                         {mtl::Arg::B(mod->sec1_buf, ei.off), mtl::Arg::B(mod->sec1_buf, en.off),
                          mtl::Arg::B(mask_row), mtl::Arg::B(b_x), mtl::Arg::V(anchor_tok), mtl::Arg::V(Vp)}, true);
