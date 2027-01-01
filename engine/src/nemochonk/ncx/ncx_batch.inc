@@ -235,6 +235,7 @@ struct NcxBatch {
         e.prefill_slot = i;
         e.pos = reused;
         uint64_t hits = 0, misses = 0;
+        static const bool solo_super = !std::getenv("NCX_BATCH_SOLO_SUPER") || std::atoi(std::getenv("NCX_BATCH_SOLO_SUPER")) != 0;
         while (e.pos < n && !stopped()) {
             // Borrow scratch for one GEN window, never its multi-window super-batch.
             // Check KV first so exhaustion rejects this request before pp_begin.
@@ -248,10 +249,51 @@ struct NcxBatch {
                 std::fflush(stdout);
                 return;
             }
-            const int chunk = window > quantum ? e.pp_begin(window, quantum) : window;
+            const int main_end = pre_tail > e.pos ? pre_tail : n;
             // Exclude any other slots decoded between chunks.
             const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
-            e.forward(ids.data() + e.pos, chunk);
+            int chunk = 0;
+            bool have_logits = false;
+            if (solo_super && !running && borrow_limit < 0 && main_end - e.pos > window && e.ensure_kv_for(main_end, i)) {
+                const int ppc = e.pp_begin(main_end - e.pos, quantum, true);
+                if (e.pp_on) {
+                    std::vector<Engine::SuperChunk> rc;
+                    int tot = 0;
+                    if (e.pp_lm_on && e.pp_super_T > e.pp_T) {
+                        for (int cur = e.pos; cur < main_end;) {
+                            const int Tc = ncx::next_serve_prefill_chunk(cur, n, pre_tail, ppc, quantum, e.pp_on, e.Tcap, e.Tmax);
+                            if (Tc <= 0 || tot + Tc > e.pp_super_T || cur + Tc > main_end) break;
+                            rc.push_back(Engine::SuperChunk{tot, Tc, false});
+                            tot += Tc;
+                            cur += Tc;
+                        }
+                    }
+                    if (rc.size() >= 2) {
+                        const int p0 = e.pos;
+                        double last_pp = now_s();
+                        have_logits = limit && p0 + tot == n;
+                        e.prefill_super_chunks(ids.data() + p0, rc, have_logits, nullptr, [&](int done, int all) {
+                            if (stopped()) return false;
+                            const double t = now_s();
+                            if (t - last_pp > 0.25) {
+                                const int est = p0 + (int)((int64_t)tot * done / std::max(1, all));
+                                std::printf("PP %d %d %.2f %.2f\n", est, n, (t - start) * 1000., (est - reused) / std::max(1.e-9, t - start));
+                                std::fflush(stdout);
+                                last_pp = t;
+                            }
+                            return true;
+                        });
+                        chunk = rc.back().len;
+                    } else {
+                        chunk = ncx::next_serve_prefill_chunk(e.pos, n, pre_tail, ppc, quantum, e.pp_on, e.Tcap, e.Tmax);
+                        e.forward(ids.data() + e.pos, chunk);
+                    }
+                }
+            }
+            if (!chunk) {
+                chunk = window > quantum ? e.pp_begin(window, quantum) : window;
+                e.forward(ids.data() + e.pos, chunk);
+            }
             hits += e.tier.hits - h0;
             misses += e.tier.misses - m0;
             if (e.pos == pre_tail && !stopped()) {
@@ -261,7 +303,7 @@ struct NcxBatch {
             std::printf("PP %d %d %.2f %.2f\n", e.pos, n, (now_s() - start) * 1000.,
                         (e.pos - reused) / std::max(1.e-9, now_s() - start));
             std::fflush(stdout);
-            if (e.pos == n && limit) e.logits(chunk - 1, 1);
+            if (e.pos == n && limit && !have_logits) e.logits(chunk - 1, 1);
             if (e.pp_on) e.pp_end();  // restore the decode workspace before stepping another slot or yielding
             if (e.pos < n) {
                 // Give every live decoder one turn. Extra steps share a soft 32 ms
