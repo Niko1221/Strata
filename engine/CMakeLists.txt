@@ -45,6 +45,12 @@ if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT STRATA_KEEP_SYMBOLS)   #
   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
 endif()
 
+# GCC 15 assumes by default that operator new and delete leave the program's own memory alone, and drops stores in front of
+# them. At -O3 that broke the undo of a container push whose allocation throws (conversation_cache_publication_test).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-assume-sane-operators-new-delete>)
+endif()
+
 # The prebuilt release (setup.py downloads it, so users need no compiler): ggml's CPU backend for any AVX2 CPU
 # instead of this machine's (Strata's own AVX-512 kernels are per-file and chosen at run time either way), and
 # the MSVC runtime linked in, so no Visual C++ redistributable is needed.
