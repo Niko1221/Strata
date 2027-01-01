@@ -296,6 +296,7 @@ class TestFirstStartRollbackAllShapes(unittest.TestCase):
                         mock.patch.object(shape_engine, "unproven_info", return_value={"folder": new_pkg.name, "version": "0.1.97"}), \
                         mock.patch.object(shape_engine, "rollback_unproven", return_value=rb_info) as rb_mock, \
                         mock.patch.object(ec, "expand", return_value=str(old_exe)), \
+                        mock.patch.object(ec, "expand_with_backend", return_value=(str(old_exe), "hip")), \
                         mock.patch.object(ec, "package_lib_dirs", return_value=[str(old_pkg)]):
                     eng = server.start_engine_or_fallback(cfg, str(new_exe), None, base_env, False, None)
                 self.assertIsNotNone(eng)
@@ -331,6 +332,7 @@ class TestFirstStartRollbackAllShapes(unittest.TestCase):
                     mock.patch.object(shape_engine, "unproven_info", return_value={"folder": new_pkg.name, "version": "0.1.97"}), \
                     mock.patch.object(shape_engine, "rollback_unproven", return_value=rb_info) as rb_mock, \
                     mock.patch.object(ec, "expand", return_value=str(old_pkg / ("strata" + ext))), \
+                    mock.patch.object(ec, "expand_with_backend", return_value=(str(old_pkg / ("strata" + ext)), "hip")), \
                     mock.patch.object(ec, "package_lib_dirs", return_value=[str(old_pkg)]):
                 with self.assertRaises(server.EngineDied):
                     server.start_engine_or_fallback(cfg, cfg["exe"], None, {}, False, None)
@@ -519,6 +521,42 @@ class TestGgufSplitHeaderMismatch(unittest.TestCase):
             self.assertIn("--direct-native", ran[0])
 
 
+    def test_numbered_single_file_bundle_uses_trunk_converter(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            shards = []
+            for index, tensor_count in enumerate((15, 95, 802)):
+                shards.append(_write_minimal_gguf(
+                    folder / f"ThinkingCap-Qwen4-35B-A3B-IQ4_XS-{index + 1:05d}-of-00003.gguf",
+                    tensor_count=tensor_count, split_no=index, split_count=3, split_tensors_count=912,
+                ))
+            self.assertTrue(F.split_shards_complete(shards[0]))
+
+            pack = folder / "pack"
+            ran: list[list[str]] = []
+
+            def fake_run(cmd, *a, **kw):
+                c = [str(x) for x in cmd]
+                ran.append(c)
+                if "qwen4_split_gguf.py" in c[1]:
+                    out = Path(c[c.index("--out") + 1])
+                    _write_minimal_gguf(out, tensor_count=882)
+                elif "iq_pack.py" in c[1]:
+                    out = Path(c[c.index("--out") + 1])
+                    (out / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+                    (out / "native_experts.txt").write_text("ok\n", encoding="utf-8")
+
+            with mock.patch.object(F, "validate_gguf_header_before_copy", return_value={"ok": True, "single_file_bundle": True}), \
+                    mock.patch.object(setup, "run", side_effect=fake_run), \
+                    mock.patch.object(setup, "say", lambda *a: None):
+                result = setup.qwen4_gguf_prepare(folder, shards[0], pack, "UD-IQ4_XS", backend="cuda", direct_native=True)
+
+            self.assertEqual(result, folder / F.gguf_trunk_view("UD-IQ4_XS"))
+            self.assertEqual([Path(c[1]).name for c in ran], ["qwen4_split_gguf.py", "iq_pack.py"])
+            self.assertNotIn("--direct-native", ran[1])
+
+
 class TestGlimmerDrafterEnabledByDefault(unittest.TestCase):
     """#12263: Muse-Glimmer drafter must NOT be disabled by hardcoded 'drafting': 'off'."""
 
@@ -652,9 +690,8 @@ class TestUnslothDynamicV35Pins(unittest.TestCase):
     def test_v35_primary_pins_and_ud_q8_k_xl_download_guard(self):
         self.assertEqual(F.GGUF_REVISION, "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda")
         self.assertEqual(F.gguf_source("UD-Q4_K_XL", "shard1"), (F.GGUF_REPO, "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda"))
-        # UD-Q8_K_XL keeps 252c8a4e download revision until CUDA supports BF16 output.weight (#12236),
-        # while still accepting v3.5 locally via GGUF_SHARD1_ALT.
-        self.assertEqual(F.gguf_source("UD-Q8_K_XL", "shard1"), (F.GGUF_REPO, "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c"))
+        # F22: UD-Q8_K_XL uses Dynamic v3.5 (e1bd2361) for downloads while keeping v2 (252c8a4e) in GGUF_SHARD1_ALT.
+        self.assertEqual(F.gguf_source("UD-Q8_K_XL", "shard1"), (F.GGUF_REPO, "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda"))
         self.assertIsNotNone(F.gguf_pin_for_size("UD-Q8_K_XL", "shard1", 41_651_081_312))
         self.assertIsNotNone(F.gguf_pin_for_size("UD-Q8_K_XL", "shard1", 40_530_169_952))
 

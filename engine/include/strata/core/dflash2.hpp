@@ -286,6 +286,14 @@ public:
 #else
     void last_fork_2nd(Fork2nd& out) const;
 #endif
+#ifdef STRATA_Q4_LITE
+    /// Opt-in calibrated multi-CTA lattice Tree-16 selector (call before prepare()).
+    void set_tree16_calibrated(bool on, strata::spec::Df2Tree16CalParams cal = {}) {
+        tree16_cal_ = on;
+        tree16_cal_params_ = cal;
+    }
+    bool tree16_calibrated() const { return tree16_cal_; }
+#endif
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -354,7 +362,11 @@ private:
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
-    TapRing dpend_;        ///< pinned host (or bounded-pool pageable fallback on STRATA_RTX30_CUDA): deferred taps, row = position % kRing2048
+    TapRing dpend_;        ///< pinned host (with pageable fallback under Q4-Lite): deferred taps, row = position % kRing2048
+#if defined(STRATA_Q4_LITE)
+    uint32_t dpend_pinned_mask_ = 0;   ///< bit i = 1 iff TapRing slot i was allocated via cudaHostAlloc (0 = std::malloc)
+    bool dpend_pageable_logged_ = false;
+#endif
 #ifdef STRATA_RTX30_CUDA
     size_t dpend_bytes_ = 0;
     bool dpend_pinned_ = true;
@@ -382,6 +394,9 @@ private:
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
+#if defined(STRATA_Q4_LITE)
+    int64_t dhead_planar_q4_rows_ = 0;   ///< >0 when dhead_ is packed in df2_gemm planar Q4_0 layout (padded to 16 rows, #10819)
+#endif
     bool bound_ = false;
 
     // device buffers
@@ -453,6 +468,11 @@ private:
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
     bool tree16_mode_ = false;
+#ifdef STRATA_Q4_LITE
+    bool tree16_cal_ = false;
+    strata::spec::Df2Tree16CalParams tree16_cal_params_{};
+    float* tree_lattice_ = nullptr;
+#endif
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)

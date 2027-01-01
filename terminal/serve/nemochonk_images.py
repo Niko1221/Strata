@@ -22,8 +22,10 @@ MAX_PIXELS = 64 * 1000 * 1000  # the engine refuses a file above 64 MP before de
 
 
 def expands_in_serve(info) -> bool:
-    """True for the ncx (CUDA/HIP) and ncsy (Intel SYCL) engines of our .strata packs: they want every grid cell's [IMG] in the prompt."""
-    return str((info or {}).get("engine") or "").startswith(("ncx", "ncsy"))
+    """True for ncx (CUDA/HIP), ncsy (Intel SYCL), and Metal (Apple Silicon) pack engines: they want every grid cell's [IMG] in the prompt.
+    False for legacy CUDA community engine (`engine=strata-nemochonk-serve-0` with non-metal backend)."""
+    d = info or {}
+    return str(d.get("engine") or "").startswith(("ncx", "ncsy")) or str(d.get("backend") or "").lower() == "metal"
 
 
 def image_size(data: bytes) -> tuple[int, int]:

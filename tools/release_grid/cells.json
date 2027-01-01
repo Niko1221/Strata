@@ -340,6 +340,12 @@
     "qwen-pack-q2": {
      "fetch": true,
      "tier": "full"
+    },
+    "qwen4-q4ks": {
+     "fetch": true
+    },
+    "qwen4-ud-q4kxl": {
+     "fetch": true
     }
    }
   },
@@ -398,6 +404,9 @@
      "fetch": true
     },
     "ink-sq20": {
+     "fetch": true
+    },
+    "qwen4-q4ks": {
      "fetch": true
     }
    }
@@ -469,6 +478,12 @@
     "qwen-pack-q2": {
      "fetch": true,
      "tier": "full"
+    },
+    "qwen4-q4ks": {
+     "fetch": true
+    },
+    "qwen4-q3k": {
+     "fetch": true
     }
    }
   },
@@ -660,6 +675,12 @@
     },
     "hy4-sq64": {
      "fetch": true
+    },
+    "qwen4-q4ks": {
+     "fetch": true
+    },
+    "qwen4-ud-q4kxl": {
+     "fetch": true
     }
    }
   },
@@ -720,6 +741,12 @@
     },
     "qwen-pack-q2": {
      "skip": "boxia's disk is 32 GiB with about 7 GB free (2026-11-23): a 66 GB pack cannot be stored; no shared copy under /models"
+    },
+    "qwen4-q4ks": {
+     "fetch": true
+    },
+    "qwen4-q3k": {
+     "fetch": true
     }
    }
   },
@@ -753,6 +780,12 @@
      "files": [
       "~/grid0221/models/ink-sq10/Inkling-2-Mini-SQ-10.strata"
      ]
+    },
+    "qwen4-iq3xxs": {
+     "fetch": true
+    },
+    "qwen4-q3k": {
+     "fetch": true
     }
    }
   },
@@ -831,6 +864,9 @@
    "models": {
     "ink-sq10": {
      "fetch": true
+    },
+    "qwen4-q4ks": {
+     "fetch": true
     }
    }
   },
@@ -867,6 +903,9 @@
       "~/strata-m5/models/inkling/Inkling-2-Mini-SQ-10.strata"
      ],
      "skip": "Mac cell: waits for the SQ-10 download on m1002 (about 1 MB/s) and for the owner's word on more downloads; runs under lockrun.py (both locks)"
+    },
+    "qwen4-q4ks": {
+     "fetch": true
     }
    }
   },
@@ -957,6 +996,12 @@
     "qwen-pack-q2": {
      "fetch": true,
      "tier": "full"
+    },
+    "qwen4-iq3xxs": {
+     "fetch": true
+    },
+    "qwen4-q3k": {
+     "fetch": true
     }
    }
   },

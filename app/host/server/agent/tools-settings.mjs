@@ -19,6 +19,7 @@ import { MAX_BLOCKED, blockedForms, checkFolder } from './blocked-folders.mjs';
 import { blockedFolderIn, closes, idOf, insideFolder } from './closed-places.mjs';
 
 export const SEARCH_PROVIDERS = ['builtin', 'exa', 'perplexity', 'deepseek'];
+export const AGENT_SHELLS = ['auto', 'git-bash', 'cmd'];
 const KINDS = ['instructions', 'command', 'server'];
 const NAME = /^[A-Za-z][A-Za-z0-9 _-]{0,39}$/;
 const MAX_CUSTOM = 40;
@@ -41,6 +42,8 @@ function normalize(raw, platform = process.platform) {
     paidHelpers: r.paidHelpers === true,
     // #5968: Run as administrator (Windows only). Off unless the person turned it on; Windows asks for every call anyway.
     runAsAdmin: r.runAsAdmin === true,
+    // #12270: Windows agent shell preference (auto = Direct-Exec/cmd.exe fast-path + PowerShell fallback, git-bash, or cmd).
+    agentShell: AGENT_SHELLS.includes(r.agentShell) ? r.agentShell : 'auto',
     // #5737: folders the assistant may not touch, in any mode (blocked-folders.mjs; the approval gate refuses calls that name them)
     blockedFolders: [...new Set((Array.isArray(r.blockedFolders) ? r.blockedFolders : []).map(f => checkFolder(f, platform).folder).filter(Boolean))].slice(0, MAX_BLOCKED),
     custom: (Array.isArray(r.custom) ? r.custom : []).filter(t => t && NAME.test(t.name ?? '') && KINDS.includes(t.kind)).slice(0, MAX_CUSTOM).map(t => ({
@@ -146,6 +149,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       webWithoutAsking: s.webWithoutAsking,
       paidHelpers: s.paidHelpers,
       runAsAdmin: { enabled: s.runAsAdmin, available: platform === 'win32' },
+      agentShell: { value: s.agentShell, available: platform === 'win32' },
       blockedFolders: s.blockedFolders,
       // `found` means the browser tool can run: a browser on this computer AND the tool server in the agent component.
       browser: { enabled: s.browser.enabled, found: !!(probe.found && probe.cli), name: probe.name ?? null, ...(probe.found && !probe.cli ? { missing: 'component' } : {}) },
@@ -185,6 +189,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
         webWithoutAsking: s.webWithoutAsking,
         paidHelpers: s.paidHelpers,
         runAsAdminEnabled: s.runAsAdmin && platform === 'win32',
+        agentShell: platform === 'win32' ? s.agentShell : 'auto',
         // The files with saved keys are closed for every tool in every mode, beside the folders the person blocked.
         blockedFolders: [...blockedForms(s.blockedFolders, { platform }), ...keyFiles()],
         browserEnabled: s.browser.enabled && !!(browser().found && browser().cli),
@@ -219,6 +224,11 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       if (typeof change?.webWithoutAsking === 'boolean') s.webWithoutAsking = change.webWithoutAsking;
       if (typeof change?.paidHelpers === 'boolean') s.paidHelpers = change.paidHelpers;
       if (change?.runAsAdmin && typeof change.runAsAdmin.enabled === 'boolean') s.runAsAdmin = change.runAsAdmin.enabled;
+      if (change?.agentShell !== undefined) {
+        const shell = typeof change.agentShell === 'string' ? change.agentShell : change.agentShell?.value;
+        if (!AGENT_SHELLS.includes(shell)) throw new Error('Choose Automatic, Git Bash or Command Prompt.');
+        s.agentShell = shell;
+      }
       if (change?.blockedFolders?.add !== undefined) {
         const { folder, error } = checkFolder(change.blockedFolders.add, platform);
         if (error) throw new Error(error);
