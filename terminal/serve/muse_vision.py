@@ -55,7 +55,9 @@ def rgb(data, *, force=False):
     from PIL import Image, ImageOps
     try:
         with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "WEBP")) as im:
-            if max(im.size) > 8192 or im.width * im.height > 16_000_000 or getattr(im, "is_animated", False):
+            fmt = (im.format or "").upper()
+            # #11880: MPO phone JPEGs embed a second gain-map/depth frame (is_animated=True); read primary frame 0.
+            if max(im.size) > 8192 or im.width * im.height > 16_000_000 or (fmt != "MPO" and getattr(im, "is_animated", False)):
                 raise ValueError("Muse needs a still image up to 16 MP and 8192 pixels per side")
             pixels = ImageOps.exif_transpose(im).convert("RGB")
             return struct.pack("<II", *pixels.size) + pixels.tobytes()

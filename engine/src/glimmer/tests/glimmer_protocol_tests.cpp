@@ -2,8 +2,12 @@
 // Pure host unit tests for Muse-Glimmer wire protocol, BYIELD handling, multimodal prefix cache
 // planning/clamping, and SWA/DFlash rollback prefix reuse (#11186, #10996).
 
+#include "glimmer_execution.hpp"
+#include "glimmer_kv_pool.hpp"
+#include "glimmer_lines.hpp"
 #include "glimmer_protocol.hpp"
 #include "glimmer_slot_cache.hpp"
+#include "glimmer_suffix.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -205,6 +209,51 @@ void test_dflash_rollback_and_swa_ring_policy() {
               "Task C must still hit 18,000 via retained base SWA checkpoint");
     }
 
+    // Stale rollback invalidation & seam trimming (no dead-branch SWA rows may ever be restored):
+    {
+        SwaCheckpointRange ck{16398, 16398 - (kTargetSw + 1024)}; // [13326..16398)
+        CHECK(ck.trim_to(15800, kTargetSw), "seam trim inside slack stays valid");
+        CHECK(ck.anchor_pos == 15800 && ck.covers(15800, kTargetSw), "trimmed anchor still covers 15800");
+        CHECK(!ck.covers(16000, kTargetSw), "overwritten tail > 15800 must not be covered");
+        CHECK(!ck.trim_to(14502, kTargetSw) && !ck.valid(),
+              "rollback past slack must invalidate stale checkpoint");
+        CHECK(!ck.covers(14502, kTargetSw), "invalidated checkpoint must not cover anything");
+    }
+
+    // Growing-depth promotion (16k -> 24k -> 24k+5.5k wrap -> 24k) and short-warmup slot0 fill:
+    {
+        SwaCheckpointRange slot0{}, slot1{};
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 500, kTargetSw) == SwaCheckpointSaveSlot::None,
+              "short warmup < sw_win saves nothing");
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 16000, kTargetSw) == SwaCheckpointSaveSlot::Slot0,
+              "first >= sw_win turn must fill empty slot0 even with cached > 0");
+        slot0 = SwaCheckpointRange{16000, 16000 - (kTargetSw + 1024)};
+
+        CHECK(!should_promote_swa_checkpoint(slot0, slot1, 16000, kTargetSw), "no promotion at 16k");
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 24000, kTargetSw) == SwaCheckpointSaveSlot::Slot1,
+              "24k saves into slot1");
+        slot1 = SwaCheckpointRange{24000, 24000 - (kTargetSw + 1024)};
+
+        CHECK(should_promote_swa_checkpoint(slot0, slot1, 24000, kTargetSw),
+              "branching from 24k must promote slot1 -> slot0");
+        slot0 = slot1;
+        slot1 = {};
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 29500, kTargetSw) == SwaCheckpointSaveSlot::Slot1,
+              "sibling 1 end saves into slot1");
+        slot1 = SwaCheckpointRange{29500, 29500 - (kTargetSw + 1024)};
+
+        CHECK(slot0.covers(24000, kTargetSw), "sibling 2 must hit promoted 24k anchor in slot0");
+        CHECK(!slot1.trim_to(24000, kTargetSw) && !slot1.valid(),
+              "trim(24000) must clear overwritten 29.5k slot1");
+
+        CHECK(!slot0.covers(24006, kTargetSw), "exact covers() stays strict for raw > anchor_pos");
+        CHECK(slot0.best_match(24006, kTargetSw) == 24000,
+              "best_match must clamp raw > anchor_pos to anchor_pos (24000)");
+        SwaCheckpointRange trimmed = slot0;
+        CHECK(trimmed.trim_to(23500, kTargetSw) && trimmed.best_match(24006, kTargetSw) == 23500,
+              "trimmed checkpoint best_match must stop at trimmed anchor_pos");
+    }
+
     // Continuation validation checks
     CHECK(validate_explicit_continuation(100, 120, 1000, true, 100, 2048, 4096, 0) != nullptr,
           "corrupted KV must reject pos0 > 0");
@@ -217,30 +266,29 @@ void test_dflash_rollback_and_swa_ring_policy() {
 }
 
 void test_host_slot_cache() {
-    auto make_entry = [](std::vector<int32_t> toks, int swa_old, size_t payload_bytes, uint8_t tag, bool hm = false) {
-        ParkedSlotEntry e{};
-        e.tokens = std::move(toks);
-        e.key = ParkedSlotKey{0, 0, 2048, hm, false, 13, 39, 32768, 2};
-        e.kv_len = static_cast<int>(e.tokens.size());
-        e.swa_oldest = swa_old;
-        e.swa_rows = e.kv_len - swa_old;
-        e.global_row_bytes = 512;
-        e.swa_row_bytes = 512;
+    const ParkedSlotKey k{0, 0, 2048, false, false, 13, 39, 32768, 2};
+    auto park = [&](HostSlotCache& sc, const std::vector<int32_t>& toks, int swa_old, size_t payload_bytes,
+                    uint8_t tag, const ParkedSlotEntry* restoring = nullptr) {
         const size_t q = payload_bytes / 4u;
-        e.global_k.assign(q, tag);
-        e.global_v.assign(q, static_cast<uint8_t>(tag ^ 0x5Au));
-        e.swa_k.assign(q, static_cast<uint8_t>(tag + 1u));
-        e.swa_v.assign(payload_bytes - 3u * q, static_cast<uint8_t>(tag + 2u));
-        return e;
+        return sc.park(k, toks, q, q, restoring, [&](ParkedSlotEntry& e) {
+            CHECK(sc.used_bytes() + e.bytes() <= sc.budget_bytes(), "Evict before taking the snapshot");
+            e.swa_oldest = swa_old;
+            e.swa_rows = e.kv_len - swa_old;
+            e.global_row_bytes = 512;
+            e.swa_row_bytes = 512;
+            std::fill(e.global_k.begin(), e.global_k.end(), tag);
+            std::fill(e.global_v.begin(), e.global_v.end(), static_cast<uint8_t>(tag ^ 0x5Au));
+            std::fill(e.swa_k.begin(), e.swa_k.end(), static_cast<uint8_t>(tag + 1u));
+            std::fill(e.swa_v.begin(), e.swa_v.end(), static_cast<uint8_t>(tag + 2u));
+        });
     };
 
     // 1. Disabled cache (budget 0) ignores park & returns miss.
     {
         HostSlotCache sc(0);
         CHECK(!sc.enabled(), "budget 0 must disable slot cache");
-        CHECK(!sc.park(make_entry({1, 2, 3, 4}, 0, 1024, 0x11)), "disabled cache rejects park");
+        CHECK(!park(sc, {1, 2, 3, 4}, 0, 1024, 0x11), "disabled cache rejects park");
         int m = 0;
-        ParkedSlotKey k{0, 0, 2048, false, false, 13, 39, 32768, 2};
         CHECK(sc.find_best_match({1, 2, 3, 4, 5}, k, 2048, &m) == nullptr && m == 0, "disabled cache returns miss");
     }
 
@@ -248,15 +296,14 @@ void test_host_slot_cache() {
     {
         HostSlotCache sc(10000); // 10,000 bytes budget
         CHECK(sc.enabled(), "positive budget enables slot cache");
-        const ParkedSlotKey k{0, 0, 2048, false, false, 13, 39, 32768, 2};
-
         std::vector<int32_t> chatA = {10, 20, 30, 40, 50};
         std::vector<int32_t> chatB = {99, 98, 97, 96, 95};
         std::vector<int32_t> chatC = {77, 78, 79, 80, 81};
 
-        CHECK(sc.park(make_entry(chatA, 0, 4000, 0xAA)), "park Chat A");
-        CHECK(sc.park(make_entry(chatB, 0, 4000, 0xBB)), "park Chat B");
-        CHECK(sc.entry_count() == 2 && sc.used_bytes() == 8000, "2 entries using 8000 B");
+        const size_t pair_bytes = 8000 + 2 * (sizeof(ParkedSlotEntry) + 5 * sizeof(int32_t));
+        CHECK(park(sc, chatA, 0, 4000, 0xAA), "park Chat A");
+        CHECK(park(sc, chatB, 0, 4000, 0xBB), "park Chat B");
+        CHECK(sc.entry_count() == 2 && sc.used_bytes() == pair_bytes, "Charge KV, token IDs and entries");
 
         // Touch Chat A via find_best_match -> Chat A becomes MRU, Chat B becomes LRU!
         int matched = 0;
@@ -265,21 +312,24 @@ void test_host_slot_cache() {
         CHECK(hitA != nullptr && matched == 5 && hitA->global_k[0] == 0xAA, "Chat A hit exact 5 tokens + payload");
 
         // Park Chat C (4000 B) -> must evict LRU (Chat B), NOT Chat A!
-        CHECK(sc.park(make_entry(chatC, 0, 4000, 0xCC)), "park Chat C triggers LRU eviction");
-        CHECK(sc.entry_count() == 2 && sc.used_bytes() == 8000 && sc.stats().evictions == 1, "evicted 1 LRU entry");
+        CHECK(park(sc, chatC, 0, 4000, 0xCC, hitA), "park Chat C triggers LRU eviction");
+        CHECK(sc.entry_count() == 2 && sc.used_bytes() == pair_bytes && sc.stats().evictions == 1, "evicted 1 LRU entry");
+        CHECK(hitA && hitA->global_k[0] == 0xAA, "Pending restore survives LRU eviction");
         CHECK(sc.find_best_match({99, 98, 97, 96, 95, 94}, k, 2048, &matched) == nullptr, "Chat B was evicted");
         CHECK(sc.find_best_match(chatA_turn2, k, 2048, &matched) != nullptr && matched == 5, "Chat A survived LRU eviction");
 
         // Prefix-upgrade dedup: parking Chat A Turn 2 replaces Chat A Turn 1 in place (no duplicate bytes!).
-        CHECK(sc.park(make_entry(chatA_turn2, 0, 4400, 0xAD)), "park Chat A Turn 2 replaces Turn 1");
-        CHECK(sc.entry_count() == 2 && sc.used_bytes() == 8400, "prefix upgrade deduped Turn 1");
+        CHECK(park(sc, chatA_turn2, 0, 4400, 0xAD), "park Chat A Turn 2 replaces Turn 1");
+        CHECK(sc.entry_count() == 2 && sc.used_bytes() == pair_bytes + 400 + 2 * sizeof(int32_t),
+              "prefix upgrade deduped Turn 1");
         const auto* hitA2 = sc.find_best_match({10, 20, 30, 40, 50, 60, 70, 80}, k, 2048, &matched);
         CHECK(hitA2 != nullptr && matched == 7 && hitA2->global_k[0] == 0xAD, "Chat A Turn 2 restored with 7 tokens");
 
         // SWA coverage guard: entry whose swa_oldest > max(0, matched + 1 - sw_win) must be rejected!
         std::vector<int32_t> long_toks(5000, 1);
-        HostSlotCache sc2(20000);
-        CHECK(sc2.park(make_entry(long_toks, 4000, 4000, 0xEE)), "park entry with swa_oldest=4000");
+        const size_t long_bytes = sizeof(ParkedSlotEntry) + long_toks.size() * sizeof(int32_t) + 4000;
+        HostSlotCache sc2(long_bytes);
+        CHECK(park(sc2, long_toks, 4000, 4000, 0xEE), "park entry with swa_oldest=4000");
         std::vector<int32_t> probe_short(3000, 1);
         probe_short.push_back(2); // diverges at 3000 -> earliest needed = 3000+1-2048 = 953 < 4000 -> MUST REJECT!
         CHECK(sc2.find_best_match(probe_short, k, 2048, &matched) == nullptr && matched == 0,
@@ -287,8 +337,8 @@ void test_host_slot_cache() {
         std::vector<int32_t> probe_ok(4999, 1);
         probe_ok.push_back(2); // diverges at 4999 -> earliest needed = 2952 < 4000 -> wait 4000 > 2952 still rejects!
         CHECK(sc2.find_best_match(probe_ok, k, 2048, &matched) == nullptr, "swa_oldest=4000 cannot cover 4999-2048");
-        HostSlotCache sc3(20000);
-        CHECK(sc3.park(make_entry(long_toks, 2900, 4000, 0xEF)), "park entry with swa_oldest=2900");
+        HostSlotCache sc3(long_bytes);
+        CHECK(park(sc3, long_toks, 2900, 4000, 0xEF), "park entry with swa_oldest=2900");
         CHECK(sc3.find_best_match(probe_ok, k, 2048, &matched) != nullptr && matched == 4999,
               "swa_oldest=2900 covers matched=4999 with sw_win=2048");
 
@@ -297,17 +347,270 @@ void test_host_slot_cache() {
         CHECK(sc3.find_best_match(probe_ok, k_hm, 2048, &matched) == nullptr,
               "key mismatch rejects incompatible KV layout");
     }
+
+    // A prefix upgrade must not erase a pending restore.
+    {
+        const std::vector<int32_t> a{1, 2, 3}, b{1, 2, 3, 4};
+        const size_t a_bytes = sizeof(ParkedSlotEntry) + a.size() * sizeof(int32_t) + 4000;
+        const size_t b_bytes = sizeof(ParkedSlotEntry) + b.size() * sizeof(int32_t) + 4000;
+        HostSlotCache sc(a_bytes + b_bytes - 1);
+        CHECK(park(sc, a, 0, 4000, 0xAA), "A fits by itself");
+        const auto* restoring = sc.find_best_match(b, k, 2048);
+        bool copied = false;
+        CHECK(!sc.park(k, b, 1000, 1000, restoring, [&](ParkedSlotEntry&) { copied = true; }),
+              "Reject outgoing B when one byte short");
+        CHECK(!copied && sc.used_bytes() == a_bytes && sc.entry_count() == 1, "Skip B before copying anything");
+        CHECK(restoring && restoring->global_k[0] == 0xAA, "Rejected park preserves A");
+
+        sc.set_budget_bytes(a_bytes + b_bytes);
+        CHECK(park(sc, a, 0, 4000, 0xAA), "Repark A");
+        restoring = sc.find_best_match(b, k, 2048);
+        CHECK(park(sc, b, 0, 4000, 0xBB, restoring), "Exact fit permits both snapshots");
+        CHECK(sc.used_bytes() == sc.budget_bytes() && restoring && restoring->global_k[0] == 0xAA,
+              "Prefix deduplication must preserve the restore source");
+
+        // Tensor parallelism stores both ranks. A failed save must not evict
+        // the sole pending restore or leave a phantom charge.
+        auto tp = k;
+        tp.tp_active = true;
+        sc.set_budget_bytes(a_bytes + b_bytes);
+        CHECK(park(sc, a, 0, 4000, 0xAA), "A fits before failed save");
+        restoring = sc.find_best_match(b, k, 2048);
+        CHECK(!sc.park(tp, b, 500, 501, restoring, [](ParkedSlotEntry&) {}),
+              "Both ranks count against the budget");
+        CHECK(!sc.park(tp, b, 500, 500, restoring, [](ParkedSlotEntry&) { throw std::bad_alloc(); }),
+              "Allocation failure skips the save");
+        CHECK(sc.used_bytes() == a_bytes && restoring && restoring->global_k[0] == 0xAA,
+              "Allocation failure preserves incoming snapshot");
+        CHECK(sc.park(tp, b, 500, 500, restoring, [](ParkedSlotEntry& e) {
+            CHECK(e.tp1_global_k.size() == 500 && e.tp1_swa_v.size() == 500, "Allocate rank 1 buffers");
+        }), "Both ranks fit exactly");
+    }
+
+    // #12314: Multimodal clamp_fn support in HostSlotCache::find_best_match prevents splitting image spans.
+    {
+        HostSlotCache sc(32768);
+        // Simulate expanded multimodal IDs: [10, 11, -100, -100, -100, 20, 21]
+        std::vector<int32_t> mm_t1 = {10, 11, -100, -100, -100, 20, 21};
+        std::vector<int32_t> mm_t2 = {10, 11, -100, -100, -100, 20, 21, 22, 23};
+        CHECK(park(sc, mm_t1, 0, 4000, 0x77), "#12314 park multimodal conversation");
+        int matched = 0;
+        const auto* hit = sc.find_best_match(mm_t2, k, 2048, &matched, [](int m) {
+            // Clamp if inside image span [2..5)
+            return (m > 2 && m < 5) ? 2 : m;
+        });
+        CHECK(hit != nullptr && matched == 7 && hit->global_k[0] == 0x77,
+              "#12314 multimodal full prefix hit through slot_cache");
+        std::vector<int32_t> mm_diff_img = {10, 11, -100, -200, -200, 20, 21};
+        const auto* hit2 = sc.find_best_match(mm_diff_img, k, 2048, &matched, [](int m) {
+            return (m > 2 && m < 5) ? 2 : m;
+        });
+        CHECK(hit2 != nullptr && matched == 2, "#12314 clamp_fn stops cleanly before diverged image span");
+    }
     std::printf("[PASS] test_host_slot_cache\n");
+}
+
+void test_e12_tier2_ssd_kv_spill() {
+    // Tight-RAM PC (16 GiB RAM) auto-enables Tier-2 SSD spill dir with 0 user flags.
+    const std::string tight_dir = resolve_default_kv_spill_dir("", 16ull << 30, 0, 0);
+    CHECK(!tight_dir.empty(), "E12: 16 GiB RAM host must auto-enable default KV spill dir");
+    // Plentiful RAM (64 GiB) with 0 Tier-2 overflow keeps SSD spill off by default.
+    const std::string big_dir = resolve_default_kv_spill_dir("", 64ull << 30, 0, 0);
+    CHECK(big_dir.empty(), "E12: 64 GiB RAM host with 0 overflow leaves SSD spill off");
+    // Explicit "off" disables even on tight RAM.
+    CHECK(resolve_default_kv_spill_dir("off", 16ull << 30, 1ull << 30, 0).empty(),
+          "E12: explicit --kv-spill-dir off disables SSD spill");
+
+    // Round-trip 16 KiB-aligned slab spill + atomic manifest + CRC32 verification.
+    std::error_code ec;
+    const auto dir = std::filesystem::temp_directory_path(ec) / "glimmer_e12_test";
+    std::filesystem::create_directories(dir, ec);
+    const std::string manifest = (dir / "glimmer_kv_manifest.bin").string();
+    TieredKvTracker tr;
+    tr.configure(0, 0, 1ull << 20, manifest);
+    CHECK(tr.ssd_spill_active(), "E12: TieredKvTracker reports active when configured with manifest");
+    std::vector<uint8_t> payload(20000);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFFu);
+    KvPageHashKey key{0x123456789ABCDEF0ull, 0x0FEDCBA987654321ull};
+    KvSsdSlabRecord rec{};
+    CHECK(tr.spill_slab_to_disk(key, 0, 4096, payload.data(), payload.size(), 1, rec),
+          "E12: spill_slab_to_disk succeeds");
+    CHECK(rec.aligned_bytes == 32768, "E12: 20000 B payload aligns up to 32768 B (16 KiB multiples)");
+
+    TieredKvTracker tr2;
+    tr2.configure(0, 0, 1ull << 20, manifest);
+    CHECK(tr2.load_manifest(), "E12: load_manifest reloads persisted slabs");
+    const auto* found = tr2.find_ssd_slab(key);
+    CHECK(found != nullptr && found->crc32 == rec.crc32, "E12: find_ssd_slab locates spilled slab");
+    std::vector<uint8_t> loaded;
+    CHECK(tr2.load_slab_from_disk(*found, loaded) && loaded == payload,
+          "E12: load_slab_from_disk returns exact payload with valid CRC32");
+    KvSsdSlabRecord bad = *found;
+    bad.crc32 ^= 1u;
+    CHECK(!tr2.load_slab_from_disk(bad, loaded), "E12: load_slab_from_disk rejects CRC32 mismatch");
+    std::filesystem::remove_all(dir, ec);
+    std::printf("[PASS] test_e12_tier2_ssd_kv_spill\n");
+}
+
+void test_e9_wide24_wide32_suffix_burst() {
+    SuffixDrafter sd;
+    // Prompt containing a 20-token structured JSON pattern repeated.
+    std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 99, 100};
+    sd.reset(prompt, 1);
+    std::vector<int32_t> prefix = {2, 3, 4, 5};
+    sd.commit(static_cast<int>(prefix.size()), prefix.data(), -1);
+    const auto sp32 = sd.peek_result(5, 32);
+    CHECK(sp32.has_draft() && sp32.can_wide24() && sp32.can_wide32() && sp32.width == 32,
+          "E9: 20+ token copy match recommends Wide-32 verify burst");
+    const auto sp24 = sd.peek_result(5, 24);
+    CHECK(sp24.has_draft() && sp24.can_wide24() && sp24.width == 24,
+          "E9: max_width=24 recommends Wide-24 verify burst");
+    // 16-token copy match -> Wide-24 (not clamped to 16!)
+    std::vector<int32_t> prompt16 = {50, 51, 52, 53, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74};
+    sd.reset(prompt16, 50);
+    std::vector<int32_t> p16 = {51, 52, 53};
+    sd.commit(static_cast<int>(p16.size()), p16.data(), -1);
+    const auto sp16 = sd.peek_result(53, 32);
+    CHECK(sp16.has_draft() && sp16.can_wide24() && !sp16.can_wide32() && sp16.width == 24,
+          "E9: 15-token copy match triggers Wide-24 instead of clamping to W=16");
+    std::printf("[PASS] test_e9_wide24_wide32_suffix_burst\n");
+}
+
+static void test_stop_targets() {
+    const auto send = [](Lines& in, const std::string& line) {
+        in.take(line);
+        std::string got;
+        uint64_t seq = 0;
+        bool eof = false;
+        CHECK(in.try_next(got, seq, eof) && got == line, "a request is queued");
+        return seq;
+    };
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3");
+        in.over(send(in, "BGEN 0 64 4,5,6"));
+        in.take("BSTOP 0");
+        CHECK(in.ended(first), "BSTOP reaches the running request after a refusal");
+    }
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3");
+        const auto second = send(in, "BGEN 0 64 4,5,6"), third = send(in, "BGEN 0 64 7,8,9");
+        in.over(second);
+        in.over(third);
+        in.take("BSTOP 0");
+        CHECK(in.ended(first), "BSTOP reaches the running request after two refusals");
+        CHECK(!in.ended(second) && !in.ended(third), "a refused request is not told to stop");
+    }
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3"), second = send(in, "BGEN 0 64 4,5,6");
+        in.take("BSTOP 0");
+        CHECK(in.ended(second) && !in.ended(first), "a stop acts on the latest request of the slot");
+        in.over(second);
+        CHECK(!in.ended(first), "and not on the one before it when that is refused");
+    }
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3"), second = send(in, "BGEN 0 64 4,5,6");
+        in.over(first);
+        in.over(second);
+        in.take("BSTOP 0");
+        const auto next = send(in, "BGEN 0 64 7,8,9");
+        CHECK(!in.ended(first) && !in.ended(second) && !in.ended(next), "a late stop does not reach the next request");
+    }
+    for (const char* ids : {"both", "first", "second"}) {
+        const bool a = std::string(ids) != "second", b = std::string(ids) != "first";
+        Lines in;
+        const auto first = send(in, a ? "BGEN 0 64 rid=1 1,2,3" : "BGEN 0 64 1,2,3");
+        in.over(send(in, b ? "BGEN 0 64 rid=2 4,5,6" : "BGEN 0 64 4,5,6"));
+        in.take("BSTOP 0");
+        CHECK(!in.ended(first), "a stop for an ended or refused request does nothing to the running one with ids");
+    }
+    {
+        Lines in;
+        const auto zero = send(in, "BGEN 0 64 1,2,3"), one = send(in, "BGEN 1 64 1,2,3");
+        in.over(send(in, "BGEN 0 64 4,5,6"));
+        in.take("BSTOP 1");
+        CHECK(in.ended(one) && !in.ended(zero), "BSTOP of another slot");
+        in.take("BSTOP 0");
+        CHECK(in.ended(zero), "and then of the first");
+        in.take("BSTOP 2");
+    }
+    std::printf("[PASS] test_stop_targets\n");
+}
+
+static void test_format_lp_line() {
+    std::vector<int32_t> ord;
+    // Uniform 4-token logits -> exact log(1/4) = -1.386294
+    const float unif[4] = {2.0f, 2.0f, 2.0f, 2.0f};
+    const std::string lu = format_lp_line(unif, 4, 1, 2, {}, ord);
+    CHECK(lu.rfind("LP -1.386294 ", 0) == 0, "uniform chosen logprob must be -ln(4)");
+
+    // Distinct logits: token 2 highest (4.0), token 0 second (2.0), token 3 third (1.0), token 1 lowest (0.0).
+    const float logits[4] = {2.0f, 0.0f, 4.0f, 1.0f};
+    const std::string ltop = format_lp_line(logits, 4, 2, 2, {}, ord);
+    CHECK(ltop.find(" 2:") != std::string::npos && ltop.find(" 0:") != std::string::npos,
+          "top-2 must include ids 2 and 0");
+    CHECK(ltop.find(" 2:") < ltop.find(" 0:"), "top-K must be sorted descending");
+    CHECK(ltop.find(" 3:") == std::string::npos && ltop.find(" 1:") == std::string::npos,
+          "top-2 must omit lower-ranked ids");
+
+    // allowed list: excludes chosen token (2), ignores out-of-vocab id (99), preserves requested ids (1, 3).
+    const std::string lallow = format_lp_line(logits, 4, 2, 2, {2, 1, 99, 3}, ord);
+    CHECK(lallow.find(" 2:") == std::string::npos, "allowed must not repeat chosen token");
+    CHECK(lallow.find(" 1:") != std::string::npos && lallow.find(" 3:") != std::string::npos,
+          "allowed must include valid requested ids");
+    CHECK(lallow.find(" 99:") == std::string::npos, "allowed must skip out-of-vocab ids");
+
+    // Out-of-range chosen token -> LP nan.
+    CHECK(format_lp_line(logits, 4, -1, 2, {}, ord) == "LP nan", "negative token -> LP nan");
+    CHECK(format_lp_line(logits, 4, 4, 2, {}, ord) == "LP nan", "oob token -> LP nan");
+
+    // GEN logprobs & allowed parsing validation.
+    GenCommand g;
+    std::string err;
+    CHECK(parse_gen_command("GEN 8 logprobs=5 allowed=1,42,7 10,20", g, err), "parse logprobs+allowed");
+    CHECK(g.smp.logprobs_k == 5, "logprobs_k == 5");
+    CHECK(g.smp.allowed_token_ids == (std::vector<int32_t>{1, 42, 7}), "allowed_token_ids == {1,42,7}");
+    CHECK(parse_gen_command("GEN 4 logprobs=0 10,20", g, err) && g.smp.logprobs_k == 0, "logprobs=0 valid");
+    CHECK(parse_gen_command("GEN 4 logprobs=20 10,20", g, err) && g.smp.logprobs_k == 20, "logprobs=20 valid");
+    CHECK(!parse_gen_command("GEN 4 logprobs=-1 10,20", g, err), "logprobs=-1 rejected");
+    CHECK(!parse_gen_command("GEN 4 logprobs=21 10,20", g, err), "logprobs=21 rejected");
+    CHECK(!parse_gen_command("GEN 4 logprobs=abc 10,20", g, err), "logprobs=abc rejected");
+    CHECK(!parse_gen_command("GEN 4 allowed= 10,20", g, err), "empty allowed rejected");
+    CHECK(!parse_gen_command("GEN 4 allowed=1,-2 10,20", g, err), "negative allowed rejected");
+
+    std::printf("[PASS] test_format_lp_line\n");
+}
+
+static void test_serve_schedule_validation() {
+    for (auto b : {GlimmerBackend::cuda, GlimmerBackend::hip, GlimmerBackend::sycl, GlimmerBackend::metal}) {
+        CHECK(serve_schedule(b, 1, 1, 2, false, false, false).decode_rows == 1, "solo split");
+        CHECK(!serve_schedule(b, 2, 2, 1, false, false, false), "requires paged slots");
+        CHECK(!serve_schedule(b, 2, 2, 2, true, false, false), "no multi-GPU batching");
+        CHECK(!serve_schedule(b, 8, 4, 1, true, false, false), "actual capacity");
+        CHECK(!serve_schedule(b, 65, 65, 1, true, false, false), "protocol limit");
+        CHECK(!serve_schedule(b, 1, 1, 1, false, false, true), "requested vision unavailable");
+        const auto wide = serve_schedule(b, 64, 64, 1, true, true, true);
+        CHECK(wide && !wide.split() && wide.decode_rows == 64, "full width");
+    }
+    std::printf("[PASS] test_serve_schedule_validation\n");
 }
 
 } // namespace
 
 int main() {
     test_byield_command();
+    test_stop_targets();
     test_image_hash_and_bf16();
     test_multimodal_plan_and_prefix_reuse();
     test_dflash_rollback_and_swa_ring_policy();
     test_host_slot_cache();
+    test_e12_tier2_ssd_kv_spill();
+    test_e9_wide24_wide32_suffix_burst();
+    test_format_lp_line();
+    test_serve_schedule_validation();
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;

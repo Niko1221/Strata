@@ -200,6 +200,7 @@ class ComponentStart(unittest.TestCase):
         folder = install_fake_engine(self.components)
         cfg = server.with_component_engine({"exe": "component:strata-engine", "backend": FAMILY, "lib_dirs": ["/other"]})
         self.assertEqual(Path(cfg["exe"]).parent.resolve(), folder.resolve())
+        self.assertEqual(cfg["backend"], FAMILY)
         self.assertEqual(cfg["lib_dirs"][0], str(folder / ("engine.cmd" if WINDOWS else "engine")).rsplit(os.sep, 1)[0])
         self.assertEqual(cfg["lib_dirs"][1:], ["/other"])
         env = server.child_env(cfg)
@@ -212,6 +213,56 @@ class ComponentStart(unittest.TestCase):
                 entry.unlink(missing_ok=True)
             server.with_component_engine({"exe": "component:strata-engine", "backend": FAMILY})
         self.assertEqual(caught.exception.code, 5)
+
+    def test_nemochonk_component_uses_hip_memory_readings_without_a_backend_in_the_config(self):
+        from serve import nemochonk_kind, server
+        from strata_control import nemochonk_family
+
+        platform = "windows-x86_64"
+        folder = self.components / "shapes" / "nemochonk" / "engine" / f"0.1.96-{platform}-hip"
+        folder.mkdir(parents=True)
+        exe = folder / "strata-nemochonk.exe"
+        body = b"test engine"
+        exe.write_bytes(body)
+        if not WINDOWS:
+            exe.chmod(0o755)
+        (folder / ec.MANIFEST).write_text(json.dumps({
+            "schema_version": 1, "id": "strata-nemochonk", "shape": "nemochonk", "version": "0.1.96",
+            "platform": platform, "backend": "hip", "entrypoint": exe.name, "archs": ["gfx1100"],
+            "files": [{"path": exe.name, "sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body)}],
+        }), encoding="utf-8")
+        cfg = {
+            "exe": "component:strata-nemochonk",
+            "args": ["--model", "NemoChonk-Nano-95B-A7B-Compact.strata", "--ctx", "131072"],
+            "nemochonk_vision": "NemoChonk-Nano-95B-A7B-Vision.strata",
+            "nemochonk_vision_device": "gpu",
+            nemochonk_family.RESOURCE_PROFILE_KEY: "work",
+            "vram_reserve_mib": 1536,
+            "env": {nemochonk_family.RAM_KEEP_ENV: ""},
+        }
+        with (mock.patch.object(ec, "host_platform", return_value=platform),
+              mock.patch.object(ec, "detect_backend", return_value=("hip", "test hardware")),
+              mock.patch.object(ec, "hip_archs_present", return_value=["gfx1100"]),
+              mock.patch.object(nemochonk_kind, "_hip_names_for", return_value=None),
+              mock.patch.object(nemochonk_kind, "_amd_apu", return_value=False),
+              mock.patch.object(nemochonk_kind, "_ram_now", return_value=(64.0, 60.0)),
+              mock.patch.object(nemochonk_kind, "_card_gib", side_effect=lambda index, amd: None if amd else 8.0) as read_card):
+            resolved = server.with_component_engine(cfg)
+            args = server.engine_args(resolved, resolved["exe"], announce=False)
+            self.assertNotIn("--vram-gib", args, args)
+            self.assertEqual(args[args.index("--vision-mode") + 1], "gpu")
+            self.assertEqual(args[args.index("--ram-gib") + 1], "30.72")
+            self.assertEqual(resolved["backend"], "hip")
+            self.assertEqual(Path(resolved["exe"]), exe)
+            self.assertNotIn("backend", cfg)
+
+            read_card.side_effect = lambda index, amd: 24.0 if amd else 8.0
+            args = server.engine_args(resolved, resolved["exe"], announce=False)
+            self.assertEqual(args[args.index("--vram-gib") + 1], "22.5")
+
+            manual = server.engine_args({**resolved, "user_args": ["--vram-gib", "15"]}, resolved["exe"], announce=False)
+            self.assertEqual(manual.count("--vram-gib"), 1)
+            self.assertEqual(manual[manual.index("--vram-gib") + 1], "15")
 
     def test_a_picture_reader_path_from_an_older_engine_folder_follows_the_installed_package(self):
         """After an engine update the folder name changes; the run config's absolute vision exe must not stop the server."""

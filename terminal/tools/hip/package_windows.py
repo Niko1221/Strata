@@ -272,9 +272,20 @@ def main() -> int:
         print(f"no hipBLASLt table for {arch} with hipBLASLt {meta['hipblaslt_version']} (the repo has: {', '.join(map(str, have)) or 'none'}): plain hipBLAS there")
     print("hipBLASLt tuning tables:", ", ".join(tables) or "none")
 
+    # Stage matching rocBLAS tuning tables alongside hipBLASLt tables (L8: zero-env auto-discovery in <engine>/tuning/).
+    roc_dir = ROOT / "tools" / "hip"
+    if roc_dir.is_dir():
+        (stage / ht.TABLE_DIR).mkdir(parents=True, exist_ok=True)
+        for arch in archs:
+            for src_tbl in sorted(roc_dir.glob(f"{arch}-rocblas-*.txt")):
+                shutil.copy2(src_tbl, stage / ht.TABLE_DIR / src_tbl.name)
+    # Stage calibrated Qwen4 STRP expert profile next to strata.exe (L7: zero-env auto-discovery).
+    strp_src = ROOT / "data" / "qwen4_strp_ranks.bin"
+    if strp_src.is_file():
+        shutil.copy2(strp_src, stage / strp_src.name)
     z = a.out / ASSET
     z.unlink(missing_ok=True)
-    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as f:
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as f:
         for p in sorted(stage.rglob("*")):
             if p.is_file():
                 f.write(p, p.relative_to(stage).as_posix())

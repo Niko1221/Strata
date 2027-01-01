@@ -154,18 +154,21 @@ class SecurityAndCliTests(unittest.TestCase):
         self.assertEqual(derived["effort"], "off")
         self.assertEqual(derived["thinking"], "off")
 
-    def test_qwen4_c1_missing_unsloth_builds_are_known_but_hidden_from_menu(self):
-        """C1/C5: UD-Q2_K_XL and UD-IQ2_XS are promoted to menu=True after C5 Golden-36; the other 13 C1 Unsloth builds remain menu=False."""
-        for b in ("UD-Q2_K_XL", "UD-IQ2_XS"):
-            self.assertIn(b, qwen4_family.GGUF_QUANTS)
-            self.assertIs(qwen4_family.GGUF_QUANTS[b].get("menu"), True)
-            self.assertIsNotNone(qwen4_family.GGUF_QUANTS[b].get("kl"))
-        for b in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_S", "UD-IQ2_M",
+    def test_qwen4_all_42_gguf_builds_synced_and_offered(self):
+        """GG-06 (#12678/#11171): all 12 verified non-mixed C1 Unsloth Dynamic v3.5 builds are synced into GGUF_BUILDS (3 mixed builds excluded)."""
+        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 42)
+        self.assertEqual(set(qwen4_family.GGUF_BUILDS), set(qwen4_family.GGUF_QUANTS))
+        for excluded in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS"):
+            self.assertNotIn(excluded, qwen4_family.GGUF_BUILDS)
+            self.assertNotIn(excluded, qwen4_family.GGUF_QUANTS)
+        for b in ("UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
                   "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_NL", "UD-Q4_K_S",
                   "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q6_K", "Q8_0"):
             self.assertIn(b, qwen4_family.GGUF_QUANTS)
-            self.assertIs(qwen4_family.GGUF_QUANTS[b].get("menu"), False)
-            self.assertNotIn(b, qwen4_family.offered_builds("cuda"))
+            self.assertIn(b, qwen4_family.GGUF_BUILDS)
+            self.assertIn(b, qwen4_family.BUILD_ABOUT)
+            self.assertIs(qwen4_family.GGUF_QUANTS[b].get("menu"), True)
+            self.assertIn(b, qwen4_family.offered_builds("cuda"))
 
 
 class Qwen4Wave1Tests(unittest.TestCase):
@@ -180,12 +183,13 @@ class Qwen4Wave1Tests(unittest.TestCase):
         self.assertNotIn("STRATA_SH_STREAM", rx6000_override)
         self.assertEqual(rx6000_override["STRATA_SIDE_MIXER"], "0")
 
+        # F15: a12 (R9700 selectors) and a17 (multi-Arc SOA) stopgaps are retired in v0.2.47+.
         r9700 = qwen4_card_env.safe_card_env({"backend": "hip"}, existing_env={}, platform="linux", archs=["gfx1201"])
-        self.assertEqual(r9700["STRATA_R9700_Q4_PF_SEL_H16"], "0")
-        self.assertEqual(r9700["STRATA_R9700_Q4_PF_SEL_F16"], "0")
+        self.assertNotIn("STRATA_R9700_Q4_PF_SEL_H16", r9700)
+        self.assertNotIn("STRATA_R9700_Q4_PF_SEL_F16", r9700)
 
         multi_arc = qwen4_card_env.safe_card_env({"backend": "sycl", "gpus": [0, 1]}, existing_env={}, platform="win32")
-        self.assertEqual(multi_arc["STRATA_PRIVATE_MTP_Q8_SOA"], "0")
+        self.assertNotIn("STRATA_PRIVATE_MTP_Q8_SOA", multi_arc)
 
         nv_small = qwen4_card_env.safe_card_env({"backend": "cuda", "args": ["--max-context", "32768"]},
                                                 existing_env={}, platform="linux", vram_gib=8.0, ram_gib=64.0)
@@ -194,7 +198,8 @@ class Qwen4Wave1Tests(unittest.TestCase):
 
     def test_a2_prefill_default_rules(self):
         cfg_cuda = {"arch": qwen4_family.ARCH, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "backend": "cuda",
-                    "args": ["--native", "m.gguf", "--prefill", "4096"]}
+                    "args": ["--native", "m.gguf", "--prefill", "4096"],
+                    "args_written": ["--native", "m.gguf", "--prefill", "4096"]}
         out = qwen4_kind._with_a2_prefill_default(cfg_cuda, list(cfg_cuda["args"]), engine_version="0.1.94", vram_gib=16.0, announce=False)
         self.assertEqual(out[out.index("--prefill") + 1], "auto")
         # Old engine keeps 4096.
@@ -205,7 +210,8 @@ class Qwen4Wave1Tests(unittest.TestCase):
         self.assertEqual(small[small.index("--prefill") + 1], "4096")
         # Windows RX 7000 uses 7168.
         cfg_hip = {"arch": qwen4_family.ARCH, "model_name": "qwen4-35b-a3b-gsq-rco-q3_k", "backend": "hip",
-                   "args": ["--native", "m.gguf", "--prefill", "4096"]}
+                   "args": ["--native", "m.gguf", "--prefill", "4096"],
+                   "args_written": ["--native", "m.gguf", "--prefill", "4096"]}
         win_hip = qwen4_kind._with_a2_prefill_default(cfg_hip, list(cfg_hip["args"]), engine_version="0.1.94", platform="win32", archs=["gfx1100"], announce=False)
         self.assertEqual(win_hip[win_hip.index("--prefill") + 1], "7168")
 

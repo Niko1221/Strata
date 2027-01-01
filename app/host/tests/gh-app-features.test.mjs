@@ -31,19 +31,22 @@ test('Linux hwmon folders are read through the injected file functions', async (
   assert.deepEqual(await readLinuxTemperatures({ base: '/missing', read, list }), { cpuTempC: null, ssdTempC: null });
 });
 
-test('the Windows SSD loop gives a value only for a plausible line and goes stale', () => {
+test('the Windows SSD reader gives a value only for a plausible temperature and goes stale', async () => {
   assert.equal(parseSsdLine('ssd 53'), 53);
   assert.equal(parseSsdLine('ssd -'), null);
   assert.equal(parseSsdLine('ssd 400'), null);
   assert.equal(parseSsdLine('something else'), undefined);
   let clock = 1000;
-  const child = Object.assign(new EventEmitter(), { stdout: Object.assign(new EventEmitter(), { unref() {} }), unref() {}, kill() {} });
-  const reader = createWindowsSsdReader({ spawnFn: () => child, now: () => clock });
-  assert.equal(reader.read(), null, 'no line yet');
-  child.stdout.emit('data', 'ssd 47\r\n');
-  assert.equal(reader.read(), 47);
-  clock += 10 * 60 * 1000;
-  assert.equal(reader.read(), null, 'an old value is not shown');
+  let resolveTemp;
+  const reader = createWindowsSsdReader({ fetchTemp: () => new Promise(r => { resolveTemp = r; }), now: () => clock });
+  try {
+    assert.equal(reader.read(), null, 'no reading yet');
+    resolveTemp({ ok: true, ssdTempC: 47 });
+    await new Promise(r => setImmediate(r));
+    assert.equal(reader.read(), 47);
+    clock += 10 * 60 * 1000;
+    assert.equal(reader.read(), null, 'an old value is not shown');
+  } finally { reader.stop(); }
 });
 
 test('GPU energy adds up the held power over the time between ticks, at most 5 s of a gap', () => {

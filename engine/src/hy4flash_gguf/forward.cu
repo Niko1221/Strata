@@ -63,6 +63,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "own/peer_experts.cuh"
 #include "own/peer_tier.hpp"
 #include "own/sm120_backend.hpp"
+#include "own/sm120_v3_backend.hpp"
 #include "own/dense_packed_hc_v2.cuh"
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
 #include "strata/hy4flash_gguf/layer_major_8k_pipe.hpp"
@@ -1981,7 +1982,7 @@ struct ExpertSlices {
         return cudaSuccess;
     }
 
-    bool register_ram_pool(size_t total) {
+    bool register_ram_pool(size_t total, size_t max_pin_bytes = std::numeric_limits<size_t>::max()) {
 #ifndef _WIN32
         const long page = ::sysconf(_SC_PAGESIZE);
         if (page <= 0 || total == 0) return false;
@@ -1992,18 +1993,21 @@ struct ExpertSlices {
             return false;
         ram_pool.reset(new uint8_t[aligned_total + static_cast<size_t>(page)]);
         const uintptr_t base = (reinterpret_cast<uintptr_t>(ram_pool.get()) + pmask) & ~static_cast<uintptr_t>(pmask);
+        const size_t pin_cap = std::min(aligned_total, max_pin_bytes & ~pmask);
         // Plan 3 R4: stepped page-lock probing (512 MiB -> 256 MiB -> 64 MiB -> 32 MiB).
         // Keep whatever prefix locked cleanly so partial page-locking still works under tight ulimit!
         size_t step = 512u << 20;
         size_t off = 0;
+        bool hit_limit = false;
         std::vector<std::pair<uintptr_t, uintptr_t>> done;
-        while (off < aligned_total) {
-            const size_t n = std::min(step, aligned_total - off);
+        while (off < pin_cap) {
+            const size_t n = std::min(step, pin_cap - off);
             const auto st = cudaHostRegister(reinterpret_cast<void*>(base + off), n, cudaHostRegisterPortable);
             if (st == cudaSuccess) {
                 done.emplace_back(base + off, base + off + n);
                 off += n;
             } else {
+                hit_limit = true;
                 (void) cudaGetLastError();
                 if (step > (32u << 20)) {
                     step >>= 1;
@@ -2012,6 +2016,20 @@ struct ExpertSlices {
                                  off >> 20, aligned_total >> 20, cudaGetErrorString(st));
                     break;
                 }
+            }
+        }
+        // If we bumped against the OS pin limit, release up to 1.5 GiB of tail chunks so host-pinned
+        // token_embd (~740 MiB), exchange staging, and CUDA graphs always have guaranteed pin headroom.
+        if (hit_limit) {
+            size_t released = 0;
+            constexpr size_t kReservePinBytes = 1536u << 20;
+            while (!done.empty() && released < kReservePinBytes) {
+                const auto back = done.back();
+                (void) cudaHostUnregister(reinterpret_cast<void*>(back.first));
+                const size_t len = static_cast<size_t>(back.second - back.first);
+                off = off >= len ? (off - len) : 0;
+                released += len;
+                done.pop_back();
             }
         }
         if (done.empty()) {
@@ -2024,23 +2042,40 @@ struct ExpertSlices {
         ram_total_bytes = aligned_total;
         return true;
 #else
-        // Plan 3 R4 Windows: stepped VirtualLock/cudaHostRegister probe (2 GiB -> 512 MiB -> 128 MiB).
+        // Plan 3 R4 Windows: stepped VirtualLock/cudaHostRegister probe (2 GiB -> 512 MiB -> 128 MiB),
+        // bounded by `max_pin_bytes` and reserving >= 1.5 GiB pinned headroom when WDDM pin limit is hit
+        // so host-pinned token_embd (~740 MiB) and exchange staging never fail dense arena init.
         if (total == 0) return false;
         ram_pool.reset(new uint8_t[total + 4096]);
         const uintptr_t base = (reinterpret_cast<uintptr_t>(ram_pool.get()) + 4095u) & ~uintptr_t(4095u);
+        const size_t pin_cap = std::min(total, max_pin_bytes & ~size_t(4095u));
         size_t step = 2048u << 20;
         size_t off = 0;
+        bool hit_limit = false;
         std::vector<std::pair<uintptr_t, uintptr_t>> done;
-        while (off < total) {
-            const size_t n = std::min(step, total - off);
+        while (off < pin_cap) {
+            const size_t n = std::min(step, pin_cap - off);
             const auto st = cudaHostRegister(reinterpret_cast<void*>(base + off), n, cudaHostRegisterPortable);
             if (st == cudaSuccess) {
                 done.emplace_back(base + off, base + off + n);
                 off += n;
             } else {
+                hit_limit = true;
                 (void) cudaGetLastError();
                 if (step > (128u << 20)) step >>= 1;
                 else break;
+            }
+        }
+        if (hit_limit) {
+            size_t released = 0;
+            constexpr size_t kReservePinBytes = 1536u << 20;
+            while (!done.empty() && released < kReservePinBytes) {
+                const auto back = done.back();
+                (void) cudaHostUnregister(reinterpret_cast<void*>(back.first));
+                const size_t len = static_cast<size_t>(back.second - back.first);
+                off = off >= len ? (off - len) : 0;
+                released += len;
+                done.pop_back();
             }
         }
         if (done.empty()) {
@@ -4298,6 +4333,7 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
         // Ask for what is there rather than what was asked for; `room_for` keeps the pass its scratch.
         // Step down by a tenth, not by half: the full tier for this model is 85.5 GiB on a 95.6 GiB card,
         // so halving on the first refusal throws away 42 GiB that was there.
+        const std::size_t orig_reserve = reserve_bytes;
         reserve_bytes = std::min(reserve_bytes, want);
         bool restored_exact = false;
         if (reuse.p && exact_pools != nullptr && (int) exact_pools->size() == n_pools) {
@@ -4308,7 +4344,10 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                 if (en < pools[p].overflow || en > full[(std::size_t) p]) { ok_exact = false; break; }
                 exact_total += (std::size_t) en * pools[p].slot_bytes;
             }
-            if (ok_exact && exact_total <= reserve_bytes) {
+            // #12199: When restoring into the existing arena `reuse`, compare against `std::max(reserve_bytes, orig_reserve)`
+            // so rounding/clamping never discards an exact pool layout that already fits in `reuse`.
+            const std::size_t arena_cap = std::max(reserve_bytes, orig_reserve);
+            if (ok_exact && exact_total <= arena_cap) {
                 for (int p = 0; p < n_pools; ++p) pools[p].n = (*exact_pools)[(std::size_t) p].n;
                 restored_exact = true;
             }
@@ -6315,7 +6354,8 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             Buf arena=std::move(wk.slices.tier);
             wk.borrow_failed=true; // a failed refill must never submit logits on the next call
             wk.slices.~ExpertSlices();new (&wk.slices) ExpertSlices();
-            wk.slices.open_tier(phase ? (reserve - need) : std::min(opt.expert_vram_bytes, reserve),
+            const std::size_t restore_budget = (!phase && !wk.decode_pools.empty()) ? reserve : std::min(opt.expert_vram_bytes, reserve);
+            wk.slices.open_tier(phase ? (reserve - need) : restore_budget,
                                 n_blocks, experts, g.top_k, sizes, reserve, std::move(arena), 0,
                                 (!phase && !wk.decode_pools.empty()) ? &wk.decode_pools : nullptr);
             if(!phase && !wk.decode_pools.empty()){
@@ -7197,13 +7237,25 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                   std::to_string(memory.available) + " bytes available; increase --expert-vram or provide more RAM";
             return false;
         }
+#ifdef _WIN32
+        // Respect Windows WDDM/working-set pin ceiling: keep >= 12 GiB free RAM and cap pinned expert
+        // pool at <= 50% of available physical RAM so OS + host-pinned token_embd (~740 MiB) stay healthy.
+        const size_t pin_budget = (have_mem && memory.available > (12ull << 30))
+            ? std::min<size_t>(static_cast<size_t>(memory.available / 2),
+                               static_cast<size_t>(memory.available - (12ull << 30)))
+            : std::size_t(0);
+#else
+        const size_t pin_budget = std::numeric_limits<size_t>::max();
+#endif
         if (spare_bytes) {
             size_t total = ram_bytes;
             for (int i = 0; i < s.n_pools; ++i) {
                 s.pools[i].ram_spare = total;
                 total += s.pools[i].slot_bytes;
             }
-            const auto status = cudaHostAlloc((void**)&s.pinned_ram, total, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault));
+            const auto status = (total <= pin_budget)
+                ? cudaHostAlloc((void**)&s.pinned_ram, total, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault))
+                : cudaErrorMemoryAllocation;
             if (status == cudaSuccess) {
                 const bool overlap = [] {
                     if (const char* v3 = std::getenv("STRATA_HY4_FLASH_3STREAM_DMA"))
@@ -7225,15 +7277,16 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=direct pinned_bytes=%zu spare_bytes=%zu\n",
                              total, total - ram_bytes);
             } else {
-                std::fprintf(stderr, "HY4_FLASH_RESIDENT host pin failed: %s; using pageable pool\n",
-                             cudaGetErrorString(status));
+                std::fprintf(stderr, "HY4_FLASH_RESIDENT host pin %s; using pageable pool (pin_budget=%zu MiB)\n",
+                             (total <= pin_budget) ? cudaGetErrorString(status) : "capped by Windows pin budget",
+                             pin_budget >> 20);
                 cudaGetLastError();
             }
         }
         if (!s.pinned_ram) {
-            if (ExpertSlices::direct_swap_enabled() && s.register_ram_pool(ram_bytes + spare_bytes)) {
-                std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=registered pageable_bytes=%zu spare_bytes=%zu\n",
-                             ram_bytes, spare_bytes);
+            if (ExpertSlices::direct_swap_enabled() && s.register_ram_pool(ram_bytes + spare_bytes, pin_budget)) {
+                std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=registered pageable_bytes=%zu pinned_bytes=%zu spare_bytes=%zu\n",
+                             ram_bytes, s.ram_pinned_bytes, spare_bytes);
             } else {
                 s.ram_pool.reset(new uint8_t[ram_bytes]);
                 std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=staged pageable_bytes=%zu\n", ram_bytes);
@@ -11658,15 +11711,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             return false;
                         }
                     }
-                    // Plan 3 S7: defer per-layer Engram waits (1->11->21->31) both on plain passes AND on
-                    // eager async/verify passes (only pre-wait all 4 tables when a whole-token CUDA graph will replay!).
-                    const bool will_replay_graph = graphs_enabled() && wk.warm &&
-                        ((async_option && wk.token_graph != nullptr) ||
+                    // Plan 3 S7: defer per-layer Engram waits (1->11->21->31) on plain/eager passes,
+                    // but ALWAYS pre-wait and pre-upload before whole-pass CUDA graph capture or replay
+                    // so no graph captures a cudaMemcpyAsync from stack-local engram_rows[il].data().
+                    const bool next_idx_engaged =
+                        wk.idx != nullptr && opt.cache != nullptr &&
+                        indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, base_pos, nt).engaged;
+                    const bool idx_will_flip =
+                        wk.idx != nullptr && !g_layer_major && next_idx_engaged != wk.idx_engaged;
+                    const bool will_use_graph = graphs_enabled() && wk.warm && !g_layer_major &&
+                        ((!idx_will_flip && async_option && (wk.token_graph != nullptr || wk.token_warm)) ||
                          (verify_prepare && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
-                          wk.verify_graphs[(std::size_t)(nt - 1) * 2 + (wk.idx_engaged ? 1 : 0)].exec != nullptr) ||
-                         (opt.speculative && opt.decode_equivalent && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
-                          wk.window_graph[nt].exec != nullptr));
-                    if (!will_replay_graph) {
+                          (wk.verify_graphs[(std::size_t)(nt - 1) * 2 + (next_idx_engaged ? 1 : 0)].exec != nullptr ||
+                           wk.verify_graphs[(std::size_t)(nt - 1) * 2 + (next_idx_engaged ? 1 : 0)].warm)) ||
+                         (!idx_will_flip && opt.speculative && opt.decode_equivalent &&
+                          nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
+                          (wk.window_graph[nt].exec != nullptr || wk.window_graph[nt].warm)));
+                    if (!will_use_graph) {
                         engram_deferred_wait = true;
                         read = true;
                     } else {
@@ -11840,7 +11901,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         for (int bi = 0; bi < n_blocks; ++bi)
             has[(std::size_t) bi] = g.layers[(std::size_t) bi].attention == Attention::Sliding ? 0 : 1;
         auto c = std::make_unique<IndexerCache>();
-        if (!indexer_cache_init(*c, has, g.idx_key_dim, g.idx_kpool, (int) kv_stride, err)) return false;
+        if (!indexer_cache_init(*c, has, g.idx_key_dim, g.idx_kpool, (int) kv_stride, err,
+                                /*host_exact_keys=*/opt.cache->resident_streaming)) return false;
         wk.idx = std::move(c);
     }
     // ---- THE OPT-IN SPECULATIVE-VERIFY CONTRACT (`ForwardOptions::dfly`, `exact_columns`). Everything is
@@ -12038,18 +12100,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // D9: Full-resident single-GPU cards (`wk.slices.complete`) need zero async mailboxes and enable
     // whole-token CUDA graph capture/replay automatically whenever --decode-graphs is on!
     const bool peer_tier_active = (wk.peer != nullptr && wk.peer->active());
-    const bool resident_token_graph_eligible = wk.slices.complete && !peer_active &&
+    const bool ssd_kv_active = (opt.cache != nullptr && opt.cache->ssd_spill);
+    const bool resident_token_graph_eligible = wk.slices.complete && !peer_active && !ssd_kv_active &&
         !g_layer_major && nt == 1 && base_pos > 0 && !opt.picture && opt.rope_delta == 0 &&
         !opt.speculative && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr &&
         opt.want_logits && wk.warm && !engram_deferred_wait &&
         opt.on_routing == nullptr && opt.on_routing_top32 == nullptr && opt.on_early_routing == nullptr &&
         opt.on_block == nullptr && opt.teacher_state == nullptr && pt == nullptr && !opt.poison_scratch &&
         opt.decode_graphs && (token_graph_env != 0);
-    const bool token_graph_option = (!peer_active || peer_tier_active) && (token_graph_env > 0);
-    const bool window_graph_option = !peer_active && (window_graph_env >= 0 ? (window_graph_env != 0) : opt.decode_graphs);
+    const bool token_graph_option = (!peer_active || peer_tier_active) && !ssd_kv_active && (token_graph_env > 0);
+    const bool window_graph_option = !peer_active && !ssd_kv_active && (window_graph_env >= 0 ? (window_graph_env != 0) : opt.decode_graphs);
     // The fallback attention loop bakes each query's host length. Capture only geometries that
     // use the merged, device-length implementation in every block.
-    bool verify_geometry = verify_prepare;
+    bool verify_geometry = verify_prepare && !ssd_kv_active;
     if (verify_geometry && nt > 1) {
         for (int il = 0; il < n_blocks; ++il) {
             const auto* kb = gg.info(blk(il) + "attn_k_b.weight");
@@ -12235,7 +12298,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool verify_replay = verify_entry && verify_entry->exec;
     const bool verify_capturing = verify_entry && verify_entry->warm && !verify_replay;
     const bool token_replay = (token_path && pass_graph != nullptr) || verify_replay;
-    const bool token_capturing = (token_path && pass_warm && !token_replay) || verify_capturing;
+    const bool engram_inline_h2d = use_engram && (engram_deferred_wait || (!async_option && !verify_prepare));
+    const bool token_capturing = !engram_inline_h2d && ((token_path && pass_warm && !token_replay) || verify_capturing);
     struct TokenCaptureGuard {
         cudaStream_t stream;
         bool active = false;
@@ -12786,6 +12850,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             err = "forward_prefill: cannot begin graph capture at block " + std::to_string(il);
             return false;
         }
+        bool hc_trans_done = false;
+        W hc_ffn_pfn{};
+        S hc_ffn_q8{};
         if (!replay) {
         S cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
         hc_pre_norm_q8(state.as<float>(), hcfn.p, hcs.as<float>(), hcb.as<float>(), anorm.as<float>(),
@@ -13021,6 +13088,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // Update the sparse index even before selection becomes necessary.
         const int32_t* sel = nullptr;
         int n_sel = 0;
+        bool sel_is_slots = false;
+        MlaPerQuery pq_use = pq_meta;
         if (!sliding && ix_k.p != nullptr && opt.cache != nullptr && wk.idx != nullptr) {
             const int ilayer = wk.idx->ids[(std::size_t) il];
             probe("before the indexer");
@@ -13079,6 +13148,51 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                      "hy4_flash indexer: ENGAGED at position %d - %d of %d visible pools kept, "
                                      "%d cells a token\n",
                                      base_pos, plan.n_top, (base_pos + nt) / g.idx_kpool, plan.n_sel);
+                    }
+                    // W2-2 + E12: When --kv-resident overflows VRAM (> resident_cells), coalesce the top-512
+                    // DSA-selected pages across L0 VRAM + L1 VRAM ring + pinned host RAM / E12 SSD into a
+                    // contiguous VRAM slab (and persistent 6.8 MiB DFly slab for layers {25,29,33,37,41}!)
+                    // so all 32 attention heads read 100% from VRAM across BOTH AR (nt=1) AND DFly verify (nt=2..8)!
+                    if (opt.cache != nullptr && opt.cache->resident_streaming && !swa_ring &&
+                        (base_pos + nt) > opt.cache->resident_cells && n_sel > 0) {
+                        if (nt == 1 && n_sel <= opt.cache->gather_cap) {
+                            const void* g_lat = nullptr;
+                            const void* g_pe = nullptr;
+                            const int32_t* g_pos = nullptr;
+                            int g_n_kv = 0;
+                            if (kv_cache_3zone_gather(*opt.cache, il, sel, n_sel, base_pos + nt,
+                                                      g_lat, g_pe, g_pos, g_n_kv, stream, base_pos)) {
+                                keys = g_lat;
+                                keys_pe = g_pe;
+                                kv_pos = g_pos;
+                                block_n_kv = g_n_kv;
+                                block_kv_stride = g_n_kv;
+                                block_d_n_kv = nullptr;
+                                sel = nullptr;
+                                n_sel = 0;
+                            }
+                        } else if (nt >= 2 && nt <= 8 && (pq_merged || opt.cache->ssd_spill) && max_sel > 0 &&
+                                   n_sel <= KvCache::kGatherCap && n_sel * nt <= opt.cache->gather_cap) {
+                            const void* g_lat = nullptr;
+                            const void* g_pe = nullptr;
+                            const int32_t* g_pos = nullptr;
+                            const int32_t* g_sel_local = nullptr;
+                            const int32_t* g_pq_n_kv = nullptr;
+                            int g_stride = 0;
+                            if (kv_cache_3zone_gather_batch(*opt.cache, il, sel, n_sel, nt, base_pos + nt,
+                                                            base_pos + nt - 1, g_lat, g_pe, g_pos,
+                                                            g_sel_local, g_pq_n_kv, g_stride, stream)) {
+                                keys = g_lat;
+                                keys_pe = g_pe;
+                                kv_pos = g_pos;
+                                sel = g_sel_local;
+                                sel_is_slots = true;
+                                block_n_kv = g_stride;
+                                block_kv_stride = g_stride;
+                                block_d_n_kv = nullptr;
+                                if (pq_merged) pq_use.n_kv = const_cast<int32_t*>(g_pq_n_kv);
+                            }
+                        }
                     }
                 } else if (sparse_compact && attn_kv < block_kv_stride) {
                     // Before indexer engagement, live keys are strictly <= idx_top_k <= attn_kv;
@@ -13145,12 +13259,67 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 mla_absorb(pj.q, kb.p, kb.type, qk_head, nope, kv_lora, n_head, nt, absorbed.as<float>(), a_sc.p,
                            stream);
             }
-            if (pq_merged) {
-                // Every query's own count comes from pq_meta; n_kv is the largest of them.
+            const bool e12_ssd_prefill_chunked =
+                !pq_merged && !per_query && nt > 8 && opt.cache != nullptr && opt.cache->ssd_spill &&
+                !swa_ring && sel != nullptr && n_sel > 0 && n_sel <= KvCache::kGatherCap &&
+                (base_pos + nt) > opt.cache->ssd_ram_cells;
+            if (e12_ssd_prefill_chunked) {
+                // E12: When cold KV overflows the compact host RAM ring to SSD during long prefill (nt > 8),
+                // stream sub-batches of up to 8 tokens through kv_cache_3zone_gather_batch so mla_attention
+                // reads ONLY top-512 selected DSA pages from VRAM/SSD with zero OOB reads & exact parity!
+                const std::size_t sub_abs_bytes = (std::size_t) kv_lora * 8u * (std::size_t) n_head * sizeof(float);
+                Buf sub_abs(sub_abs_bytes);
+                if (!sub_abs.p) {
+                    err = "forward_prefill: E12 SSD prefill sub-batch scratch allocation failed";
+                    return false;
+                }
+                for (int t0 = 0; t0 < nt; t0 += 8) {
+                    const int sub_nt = std::min(8, nt - t0);
+                    const std::size_t width_b = (std::size_t) sub_nt * (std::size_t) kv_lora * sizeof(float);
+                    const std::size_t spitch_b = (std::size_t) nt * (std::size_t) kv_lora * sizeof(float);
+                    if (cudaMemcpy2DAsync(sub_abs.p, width_b,
+                                          absorbed.as<float>() + (std::size_t) t0 * kv_lora, spitch_b,
+                                          width_b, (std::size_t) n_head, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                        err = "forward_prefill: E12 SSD prefill absorbed slice copy failed";
+                        return false;
+                    }
+                    const void* g_lat = nullptr;
+                    const void* g_pe = nullptr;
+                    const int32_t* g_pos = nullptr;
+                    const int32_t* g_sel_local = nullptr;
+                    const int32_t* g_pq_n_kv = nullptr;
+                    int g_n_kv = 0;
+                    bool g_ok = false;
+                    if (sub_nt == 1) {
+                        g_ok = kv_cache_3zone_gather(*opt.cache, il, sel + (std::size_t) t0 * n_sel, n_sel,
+                                                     base_pos + t0 + 1, g_lat, g_pe, g_pos, g_n_kv, stream, -1);
+                    } else {
+                        g_ok = kv_cache_3zone_gather_batch(*opt.cache, il, sel + (std::size_t) t0 * n_sel, n_sel,
+                                                           sub_nt, base_pos + t0 + sub_nt, -1,
+                                                           g_lat, g_pe, g_pos, g_sel_local, g_pq_n_kv, g_n_kv, stream);
+                    }
+                    if (!g_ok) {
+                        err = "forward_prefill: E12 SSD prefill 3-zone gather failed at block " + std::to_string(il);
+                        return false;
+                    }
+                    mla_attention(sub_abs.as<float>(),
+                                  pj.q_pe + (std::size_t) t0 * n_head * n_rot,
+                                  g_lat, g_pe, keys_format, sinks.as<float>(), vb.p, vb.type,
+                                  kv_lora, n_rot, v_head, n_head, sub_nt, g_n_kv,
+                                  d_pos.as<int32_t>() + t0, g_pos, window, 1.0f / std::sqrt((float) qk_head),
+                                  kqv.as<float>() + (std::size_t) t0 * n_head * v_head,
+                                  at_sc.p, stream, g_n_kv, nullptr,
+                                  sub_nt == 1 ? nullptr : g_sel_local, sub_nt == 1 ? 0 : n_sel, max_sel,
+                                  nullptr, nullptr, sub_nt > 1);
+                }
+            } else if (pq_merged) {
+                // Every query's own count comes from pq_use; n_kv is the largest of them.
                 mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p,
-                              vb.type, kv_lora, n_rot, v_head, n_head, nt, std::min(base_pos + nt, block_kv_stride),
+                              vb.type, kv_lora, n_rot, v_head, n_head, nt,
+                              sel_is_slots ? block_kv_stride : std::min(base_pos + nt, block_kv_stride),
                               d_pos.as<int32_t>(), kv_pos, window, 1.0f / std::sqrt((float) qk_head), kqv.as<float>(),
-                              at_sc.p, stream, block_kv_stride, nullptr, sel, n_sel, max_sel, &pq_meta, sm120_q8_ptr);
+                              at_sc.p, stream, block_kv_stride, nullptr, sel, n_sel, max_sel, &pq_use, sm120_q8_ptr,
+                              sel_is_slots);
             } else if (per_query) {
                 // Query j as the decode step at base_pos + j: the host n_kv is what that step's device count
                 // holds (len + 1), so passing it with no device count gives the kernel the same partition.
@@ -13167,7 +13336,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p, vb.type, kv_lora,
                               n_rot, v_head, n_head, nt, block_n_kv, d_pos.as<int32_t>(), kv_pos, window,
                               1.0f / std::sqrt((float) qk_head), kqv.as<float>(), at_sc.p, stream, block_kv_stride,
-                              block_d_n_kv, sel, n_sel, max_sel, nullptr, sm120_q8_ptr);
+                              block_d_n_kv, sel, n_sel, max_sel, nullptr, sm120_q8_ptr, sel_is_slots);
             }
         }
         if (swa_staged && !kv_cache_swa_commit_prefill(*opt.cache, il, base_pos, nt, err, stream))
@@ -13298,14 +13467,48 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                        fuse_att_post ? nullptr : pan.as<float>(), n_embd,
                        v_head * n_head, nt, rms_eps, attn_out.as<float>(), o_sc.p, stream, cur_in, gate_join);
             probe("mla_output");
-            // The residual is the state the block RECEIVED - after Engram, where there is one.
-            if (fuse_att_post)
-                hc_post_rms(attn_out.as<float>(), pan.as<float>(), state.as<float>(), post.as<float>(),
-                            n_embd, hc, nt, rms_eps, next.as<float>(), stream);
-            else
-                hc_post(attn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
-                        stream);
-            probe("hc_post (end of the attention half)");
+            // W2-4: HC transition fusion — EXPLICITLY REJECTED (Rule 2 silicon evidence on RTX PRO 6000):
+            // 1-CTA version regressed -5.2% (75.40 vs 79.52 t/s) and 32-CTA parallel version regressed -1.7%
+            // (78.14 vs 79.49 t/s) vs separate hc_post_rms_v2 + hc_pre_norm_q8_v2 due to register pressure
+            // reducing occupancy on 384 KiB hc_ffn_fn reads. Default OFF (opt-in diagnostic only).
+            static const bool hc_trans_v2_on = [] {
+                const char* e = std::getenv("STRATA_HY4_FLASH_HC_TRANSITION_V2");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
+            const bool can_hc_trans = hc_trans_v2_on && fuse_att_post && !partial_attn_graph &&
+                                      !g_layer_major && opt.on_early_routing == nullptr &&
+                                      nt >= 1 && nt <= 8 && hc == 4 && n_embd <= 4096;
+            if (can_hc_trans) {
+                W hcffn_t = take(gg, rs, budget, blk(il) + "hc_ffn_fn.weight");
+                W hcfs_t  = take(gg, rs, budget, blk(il) + "hc_ffn_scale.weight");
+                W hcfb_t  = take(gg, rs, budget, blk(il) + "hc_ffn_base.weight");
+                W fnorm_t = take(gg, rs, budget, blk(il) + "ffn_norm.weight");
+                W pfn_t   = take(gg, rs, budget, blk(il) + "post_ffw_norm.weight");
+                S fq8_t   = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
+                if (hcffn_t.p && hcfs_t.p && hcfb_t.p && fnorm_t.p && fq8_t.p &&
+                    (hcffn_t.type == own::kTypeF32 || hcffn_t.type == own::kTypeBF16) &&
+                    own::hc_transition_fused_v2(
+                        attn_out.as<float>(), pan.as<float>(), state.as<float>(), post.as<float>(),
+                        hcffn_t.p, hcffn_t.type, hcfs_t.as<float>(), hcfb_t.as<float>(), fnorm_t.as<float>(),
+                        n_embd, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p,
+                        next.as<float>(), mixes.as<float>(), post.as<float>(), reduced.as<float>(),
+                        fq8_t.p, stream)) {
+                    hc_trans_done = true;
+                    hc_ffn_pfn = std::move(pfn_t);
+                    hc_ffn_q8 = std::move(fq8_t);
+                    probe("hc_transition_fused_v2 (attn_post + ffn_pre)");
+                }
+            }
+            if (!hc_trans_done) {
+                // The residual is the state the block RECEIVED - after Engram, where there is one.
+                if (fuse_att_post)
+                    hc_post_rms(attn_out.as<float>(), pan.as<float>(), state.as<float>(), post.as<float>(),
+                                n_embd, hc, nt, rms_eps, next.as<float>(), stream);
+                else
+                    hc_post(attn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
+                            stream);
+                probe("hc_post (end of the attention half)");
+            }
         }
         }  // !replay
         // Partial residency: only the pure-GPU attention half is captured. Host expert planning and
@@ -13387,16 +13590,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // Capture the FFN with attention when expert execution supports it.
         const auto t_fw = std::chrono::steady_clock::now();
         if (!replay || partial_attn_graph) {
-        W hcffn = take(gg, rs, budget, blk(il) + "hc_ffn_fn.weight");
-        W hcfs = take(gg, rs, budget, blk(il) + "hc_ffn_scale.weight");
-        W hcfb = take(gg, rs, budget, blk(il) + "hc_ffn_base.weight");
-        W fnorm = take(gg, rs, budget, blk(il) + "ffn_norm.weight");
-        W pfn = take(gg, rs, budget, blk(il) + "post_ffw_norm.weight");
-        S f_cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
-        hc_pre_norm_q8(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), fnorm.as<float>(),
-                       n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p,
-                       mixes.as<float>(), pre.as<float>(), post.as<float>(), reduced.as<float>(),
-                       f_cur_q8.p, stream, mc, hcffn.type);
+        W pfn{};
+        S f_cur_q8{};
+        if (hc_trans_done) {
+            pfn = std::move(hc_ffn_pfn);
+            f_cur_q8 = std::move(hc_ffn_q8);
+        } else {
+            W hcffn = take(gg, rs, budget, blk(il) + "hc_ffn_fn.weight");
+            W hcfs = take(gg, rs, budget, blk(il) + "hc_ffn_scale.weight");
+            W hcfb = take(gg, rs, budget, blk(il) + "hc_ffn_base.weight");
+            W fnorm = take(gg, rs, budget, blk(il) + "ffn_norm.weight");
+            pfn = take(gg, rs, budget, blk(il) + "post_ffw_norm.weight");
+            f_cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
+            hc_pre_norm_q8(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), fnorm.as<float>(),
+                           n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p,
+                           mixes.as<float>(), pre.as<float>(), post.as<float>(), reduced.as<float>(),
+                           f_cur_q8.p, stream, mc, hcffn.type);
+        }
         // The pair this half's projections read `reduced` through - the router, the shared expert and the
         // experts' down-projection all take it.
         const MatIn f_cur_in = mat_staged(mc, reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
@@ -13532,8 +13742,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // The resident stripes for every verify window, MTP's and Dfly's: the same per-entry arithmetic
             // as the token loop, one launch a stage. An explicit DFLY_MOE_WINDOW/WIDE request keeps the loop
             // it asks for; STRATA_HY4_FLASH_RESIDENT_STRIPES=0 turns the stripes off for both.
-            mw.verify_exact = (opt.decode_equivalent || (opt.exact_columns && !moe_window && !moe_wide)) &&
-                              nt <= (opt.wide_verify ? own::kWideMaxTokens : 8);
+            mw.verify_exact = ((opt.decode_equivalent || (opt.exact_columns && !moe_window && !moe_wide)) &&
+                               nt <= (opt.wide_verify ? own::kWideMaxTokens : 8)) ||
+                              (nt == 1 && opt.dfly != nullptr);
             mw.context_n_tok = opt.exact_columns ? 1 : 0;
             mw.exact_window = moe_window;
             mw.exact_wide = moe_wide;
@@ -13843,6 +14054,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                              nt, n_blocks, nodes, partial_attn_graph ? 0 : 1);
             }
             cudaGraphDestroy(g);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+            // Pre-upload async mailbox graphs while host service workers are idle so the first
+            // cudaGraphLaunch does not run cuGraphUpload under the CUDA context SRWLock while
+            // async_loop calls cuMemcpyHtoDAsync_v2 (Windows WDDM AB-BA deadlock).
+            if (async_decode) {
+                (void) cudaGraphUpload(graph, stream);
+                (void) cudaStreamSynchronize(stream);
+            }
+#endif
             wk.attn_graph[(std::size_t) il] = graph;
         }
         // Capture RECORDS rather than runs, so the launch is what executes this block - on the pass that
@@ -13890,9 +14110,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         indexer_advance(*wk.idx, nt, stream);
 
     // Drain the last asynchronous layer before the head consumes its output.
-    if (!token_capturing && async_last_layer >= 0 && !slices.wait_async_layer(async_last_layer, async_last_expected)) {
-        err = "forward_prefill: the async expert service did not complete its last layer";
-        return false;
+    // Flush WDDM user-mode batch queues after warm per-layer graph replay so the GPU begins
+    // executing before the host spins on the final async mailbox.
+    if (!token_capturing && async_last_layer >= 0) {
+        (void)cudaStreamQuery(stream);
+        if (!slices.wait_async_layer(async_last_layer, async_last_expected)) {
+            if (!slices.async_error()) slices.async_fail(9, "async last-layer wait failed");
+            cudaStreamSynchronize(stream);
+            err = "forward_prefill: the async expert service did not complete its last layer";
+            return false;
+        }
     }
     if (!token_capturing && !slices.drain_async()) {
         err = "forward_prefill: the async expert service could not be drained";
@@ -14052,6 +14279,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             err = "forward_prefill: token graph instantiate failed";
             return false;
         }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+        // Pre-upload whole-pass mailbox graphs before launching so the first cudaGraphLaunch
+        // does not invoke cuGraphUpload under the CUDA context SRWLock while window_loop /
+        // async_loop issues cuMemcpyHtoDAsync_v2 (Windows WDDM AB-BA deadlock).
+        if (window_graph_path || (token_path && async_decode)) {
+            (void) cudaGraphUpload(*destination, stream);
+            (void) cudaStreamSynchronize(stream);
+        }
+#endif
         if (verify_capturing || (token_path && !window_graph_path))
         std::fprintf(stderr, "%s captured T=%d carry=%d nodes=%zu scratch_generation=%llu capture_ms=%.3f instantiate_ms=%.3f\n",
                      window_graph_path?"HY4_FLASH_WINDOW_GRAPH":"HY4_FLASH_TOKEN_GRAPH",nt,base_pos%4,nodes,(unsigned long long)sc_pool.generation,
@@ -14074,12 +14310,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             verify_entry->replay_reported = true;
         }
         if(window_graph_path) {
+            (void)cudaStreamQuery(stream);
             if(window_last<0 || !slices.wait_window_layer(window_last,window_epoch,window_epoch_b) || !slices.drain_window()) {
                 slices.window_fail("graph completion");cudaStreamSynchronize(stream);
                 err="window graph expert service failed";return false;
             }
-        } else if (token_path && async_decode && (async_last_layer < 0 || !slices.wait_async_layer(async_last_layer, async_last_expected) ||
-            !slices.drain_async() || slices.async_error())) {
+        } else if (token_path && async_decode) {
+            (void)cudaStreamQuery(stream);
+            if (async_last_layer < 0 || !slices.wait_async_layer(async_last_layer, async_last_expected) ||
+                !slices.drain_async() || slices.async_error()) {
             // Release every layer's wait even if completion itself timed out, then finish all
             // already submitted readers before caller teardown or a possible retry. Destroying a
             // CUDA stream alone is asynchronous and is not a lifetime barrier.
@@ -14088,6 +14327,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             err = "forward_prefill: token graph expert service failed; output not committed";
             logits_out.clear();
             return false;
+            }
         }
     }
     if(window_graph_path && opt.dfly == nullptr && opt.hidden_out &&
@@ -14290,6 +14530,7 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
                      const ForwardOptions& opt) {
     own::prepare_decode_mv_device();
     own::sm120_prepare_device();
+    own::sm120_v3_prepare_device();
     struct MatMode {
         bool previous=mat_decode_equivalent();
         ~MatMode(){mat_set_decode_equivalent(previous);}

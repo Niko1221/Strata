@@ -71,8 +71,12 @@ BASE_GENERIC_MIB = 2448
 # 8 GB (7800 MiB left, the same engine): --batch 2 has 0.83 GiB free after the two slot sessions, the MTP layer takes 835 and the head upload dies "out of memory
 # (7 MiB free)"; --batch 4 fits three sessions and the MTP layer's dense weights die "out of memory (99 MiB free)".  The formula says -1765 MiB for the first (the engine's own
 # figures say -1757), so both are refused by the plan and given a context or fewer requests that fit.
-BASE_SLOTTED_MIB = {("intel", "flash-next"): 4500, ("cuda", "flash-next"): 4990,
-                    ("hip", "flash-next"): 3900}      # (vendor, model family): the A750, the CUDA engine, and a discrete AMD card (R9700, see the HIP lines below)
+BASE_SLOTTED_MIB = {
+    ("intel", "flash-next"): 4500, ("cuda", "flash-next"): 4990, ("hip", "flash-next"): 3900,
+    # L2: Qwen4-35B-A3B measured base footprint (40L H=2048 dense trunk + LM head + MTP + runtime context) on CUDA, HIP, and Intel Arc.
+    # Enables start-plan VRAM fit (--kv-resident step-down) on tight 6-12 GB NVIDIA and Radeon cards instead of returning unchanged.
+    ("intel", "qwen4"): 4000, ("cuda", "qwen4"): 4400, ("hip", "qwen4"): 3500,
+}      # (vendor, model family): the A750, the CUDA engine, and a discrete AMD card (R9700, see the HIP lines below)
 SLOT_SLOTTED_MIB = 2.22
 # CUDA, 8 GB mimic (7942 MiB left), 2 requests at 4K: a start the plan counted 177 MiB over the one-slot limit loaded, sized a 336-slot cache with the reserve lowered
 # to 424 MiB ("a working cache needs 263"), had 59 MiB free, and aborted at its first request ("ggml-cuda (strata mmq): out of memory").  The threshold for request
@@ -107,7 +111,7 @@ def base_mib(model: str) -> int:
 
 
 def slotted_base_mib(model: str, vendor: str = "intel", drafter: str = "mtp") -> int | None:
-    """The measured Flash-Next base for this vendor's cards with this drafter, None where none was measured."""
+    """The measured base footprint for this vendor's cards with this drafter (Flash-Next and Qwen4-35B-A3B, L2), None where none was measured."""
     low = str(model or "").lower().replace("_", "-")
     for (v, key), mib in BASE_SLOTTED_MIB.items():
         if v == str(vendor or "").lower() and key in low:

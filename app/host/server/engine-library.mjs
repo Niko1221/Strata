@@ -31,7 +31,7 @@ function parseReleaseAsset(asset, publishedAt) {
   let family = 'qwen';
   if (/q4[-_]?lite/i.test(prefix)) family = 'shape:q4_lite';
   else if (/hy4/i.test(prefix)) family = 'shape:hy4';
-  else if (/inkling/i.test(prefix)) family = 'shape:inkling';
+  else if (/inkling/i.test(prefix)) family = 'shape:inkling2';
   else if (/ling32/i.test(prefix)) family = 'shape:ling32';
   else if (/nemochonk/i.test(prefix)) family = 'shape:nemochonk';
   else if (/glimmer/i.test(prefix)) family = 'shape:glimmer';
@@ -143,7 +143,7 @@ export async function changeEngine(control, action, body, { modelsRunning = () =
  * and expires on host restart. Idle is checked again by Control under its update lock. */
 export function createEngineLibrary({ control, native, otherWork = () => false, pollMs = 3000, fetchReleases } = {}) {
   let queued = null, timer = null, checking = false, notice = '', offers = [];
-  let reservation = null, closed = false;
+  let reservation = null, closed = false, inFlight = null;
   const fail = (error, status = 409) => ({ status, body: { error } });
   const reply = body => ({ status: 200, body });
   const idle = state => !state.instances.some(i => i.status !== 'error') &&
@@ -157,7 +157,7 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
     if (v === 'apple' || v === 'metal') return 'metal';
     return '';
   }
-  async function inventory() {
+  async function loadInventory() {
     const [response, relMeta] = await Promise.all([listEngines(control), fetchReleaseMeta(fetchReleases)]);
     const list = response.body;
     if (!list.available) return response;
@@ -215,44 +215,78 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
     }));
     return reply({ ...list, busy: !idle(state) || running(list), queued, notice, offers: enrichedOffers });
   }
-  async function check() {
+  function inventory() {
+    if (inFlight) return inFlight;
+    const p = loadInventory().finally(() => { if (inFlight === p) inFlight = null; });
+    inFlight = p;
+    return p;
+  }
+  async function check(request = {}) {
     if (typeof control?.updateCheck !== 'function') return fail('Update Strata to check for engines.', 501);
+    const requestedShape = typeof request?.family === 'string' && request.family.startsWith('shape:')
+      ? request.family.slice('shape:'.length)
+      : null;
     try {
-      const [report, relMeta] = await Promise.all([control.updateCheck({ wantEngine: true }), fetchReleaseMeta(fetchReleases)]);
+      const [report, relMeta] = await Promise.all([
+        control.updateCheck({ wantEngine: true, ...(requestedShape ? { wantShape: requestedShape } : {}) }),
+        fetchReleaseMeta(fetchReleases),
+      ]);
       const feedDate = report.feed?.published_at || report.feed?.generated_at || report.app?.pub_date || undefined;
       const main = report.engine ?? {};
-      offers = [{
+      const mainDamaged = Array.isArray(main.damaged) && main.damaged.length > 0 && !!main.offered?.version;
+      const mainId = main.offered?.manifest_sha256 || main.identity || main.manifest_sha256 || '';
+      const rawCandidates = [{
           ...main,
           family: 'qwen',
-          identity: main.offered?.manifest_sha256,
+          identity: typeof mainId === 'string' ? mainId : '',
           version: main.offered?.version,
+          repair: mainDamaged,
           backend: main.offered?.backend || main.backend,
           variant: main.offered?.variant || main.variant,
           released_at: main.offered?.released_at || main.offered?.published_at || relMeta?.dateByVersion?.get(normalizeVersion(main.offered?.version)) || feedDate,
         },
         ...(report.shape_engines ?? []).map(row => {
           const ver = typeof row.offered === 'string' ? row.offered : row.offered?.version;
+          const shapeId = row.identity || row.offered?.manifest_sha256 || row.offered?.identity || row.manifest_sha256 || '';
+          const shapeDamaged = Array.isArray(row.damaged) && row.damaged.length > 0 && !!ver;
           return {
             ...row,
             family: 'shape:' + row.shape,
+            identity: typeof shapeId === 'string' ? shapeId : '',
             version: ver,
+            repair: shapeDamaged,
             backend: row.offered?.backend || row.backend,
             variant: row.offered?.variant || row.variant,
             released_at: row.offered?.released_at || row.offered?.published_at || relMeta?.dateByVersion?.get(normalizeVersion(ver)) || feedDate,
           };
-        })]
-        .filter(row => ['install', 'available', 'failed-before', 'skipped'].includes(row.status) &&
-          !row.installed_locally && /^[a-f0-9]{64}$/.test(row.identity))
+        })];
+      offers = rawCandidates
+        .filter(row => {
+          const eligibleStatus = ['install', 'available', 'failed-before', 'skipped'].includes(row.status) || row.repair === true;
+          if (!eligibleStatus) return false;
+          if (row.installed_locally && !row.repair) return false;
+          return /^[a-f0-9]{64}$/.test(row.identity) || (typeof row.version === 'string' && row.version.trim().length > 0);
+        })
         .map(row => ({
           family: row.family,
           version: row.version,
-          identity: row.identity,
-          bytes: row.download_bytes,
+          identity: /^[a-f0-9]{64}$/.test(row.identity) ? row.identity : '',
+          bytes: row.download_bytes || row.offered?.size || 0,
           retry: row.status === 'failed-before',
+          ...(row.repair ? { repair: true } : {}),
           ...(row.backend ? { backend: row.backend } : {}),
           ...(row.variant ? { variant: row.variant } : {}),
           ...(row.released_at ? { released_at: row.released_at } : {}),
         }));
+      const installedShapes = Array.isArray(report.shape_engines) ? report.shape_engines.filter(row => row?.shape && row.installed) : [];
+      const shapesCurrent = installedShapes.every(row => ['current', 'none-for-this-pc', 'not-in-feed'].includes(row.status));
+      const engineCurrent = offers.length === 0
+        && !mainDamaged
+        && shapesCurrent
+        && (main.status === 'current' || main.status === 'not-in-feed' || (main.status === 'not-used' && installedShapes.some(r => r.status === 'current')));
+      if (engineCurrent) {
+        native.reconcileEngineJobs?.({ checkedAt: new Date().toISOString(), engineCurrent: true });
+      }
       return reply({ offers });
     } catch { return fail('Could not check the signed engine feed. Try again later.', 503); }
   }
@@ -271,7 +305,7 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
       notice = 'Switch cancelled.';
       return reply({ ok: true });
     }
-    if (action === 'check') return check();
+    if (action === 'check') return check(request);
     if (reservation || (queued && !waiting)) return fail('Cancel the queued switch first.');
     const { family, identity, revision, policy, whenIdle } = request ?? {};
     if ((action === 'use' || action === 'remove') && identity == null) {
@@ -285,27 +319,45 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
     }
     if (action === 'stage') {
       const hasIdentity = typeof identity === 'string' && /^[a-f0-9]{64}$/.test(identity);
+      const reqVersion = typeof request?.version === 'string' ? request.version.trim() : '';
+      const stopModel = request?.stopModel === true;
       const response = await inventory();
       if (closed) return fail('Strata is closing.');
       if (reservation || (queued && !waiting)) return fail('Cancel the queued switch first.');
-      const list = response.body;
+      let list = response.body;
       if (response.status !== 200) return response;
       if (!list.available) return fail('Engines can be managed in the installed Strata app.', 501);
       const group = list.families.find(group => group.family === family);
+      const matchedOffer = hasIdentity
+        ? offers.find(offer => offer.family === family && offer.identity === identity)
+        : offers.find(offer => offer.family === family && (!reqVersion || offer.version === reqVersion));
       if (list.policy_version === 1) {
-        if (!hasIdentity) return fail('Choose an engine from the list.', 400);
-        if (group && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
-        if (!offers.some(offer => offer.family === family && offer.identity === identity)) return fail('Check for engine updates again.');
-        if (list.busy || !idle(native.state())) return fail('Unload models and wait for active work to finish first.');
-        return reply({ job: await native.operation('update-engine', { stageEngine: identity }) });
+        if (!hasIdentity && !matchedOffer) return fail('Choose an engine from the list.', 400);
+        if (group && revision && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
+        if (!matchedOffer) return fail('Check for engine updates again.');
+      } else {
+        if (group && revision && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
+        if (hasIdentity && offers.length > 0 && !matchedOffer) return fail('Check for engine updates again.');
       }
-      // Control without policy_version (e.g. schema_version: 1): still installs offered engines via `strata update --want-engine`.
-      if (group && revision && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
-      if (hasIdentity && offers.length > 0 && !offers.some(offer => offer.family === family && offer.identity === identity)) {
-        return fail('Check for engine updates again.');
+      // If a model is loaded in this app and the user confirmed unloading before updating, cleanly unload idle instances first so Control never rejects with ModelGate.
+      const stNow = native.state();
+      const loadedInstances = stNow.instances.filter(i => i.status !== 'error');
+      const hasRunningJobs = stNow.jobs.some(job => job.state === 'running');
+      if (stopModel && loadedInstances.length > 0 && !hasRunningJobs && !native.hasActiveWork?.() && !otherWork() && typeof native.unload === 'function') {
+        for (const inst of loadedInstances) {
+          await native.unload(inst.id, false);
+        }
+        const refreshed = await inventory();
+        if (refreshed.status === 200) list = refreshed.body;
+      } else if (stopModel && (hasRunningJobs || native.hasActiveWork?.() || otherWork())) {
+        return fail('Finish or stop the active reply before updating the engine.');
       }
       if (list.busy || !idle(native.state())) return fail('Unload models and wait for active work to finish first.');
-      return reply({ job: await native.operation('update-engine', { wantEngine: true, family: family || 'qwen', ...(hasIdentity ? { expectedIdentity: identity } : {}) }) });
+      const targetFamily = family || 'qwen';
+      if (list.policy_version === 1 && hasIdentity && !matchedOffer?.repair) {
+        return reply({ job: await native.operation('update-engine', { stageEngine: identity, ...(targetFamily !== 'qwen' ? { family: targetFamily } : {}) }) });
+      }
+      return reply({ job: await native.operation('update-engine', { wantEngine: targetFamily === 'qwen', family: targetFamily, ...(hasIdentity ? { expectedIdentity: identity } : {}) }) });
     }
     if (!['use', 'remove', 'compare'].includes(action) || !/^[a-f0-9]{64}$/.test(identity)) return fail('Choose an engine from the list.', 400);
     const response = await inventory();

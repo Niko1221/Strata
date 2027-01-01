@@ -2400,14 +2400,24 @@ struct InkDSpark {
         draft_block8_at(anchor_tok, apos, apos, out_ids_7, out_conf_7);
     }
 
-    // DFlash 2 drafts one linear chain, so its "tree" is a path of the anchor and up to 7 drafts. The node count follows the same expected-tokens-per-cost rule
-    // as the beam tree below (adaptive_moe_ratio > 0), with the chain's cumulative confidences as the prefix probabilities.
-    // Cost of one more verify row, in plain steps, at context position apos: 0 where the K/V is in VRAM (a 24 GB card or more), else about 2.2e-5 per context token
-    // (RTX 5060 Ti: 32K -> 0.7, 128K -> 1.3 measured). A step at or above 0.5 (about 25K tokens) is a plain step.
+    // INK-07 (#7388): Cost of one more verify row in plain steps at context position apos.
+    // Charge host-KV verify cost ONLY when global K/V actually lives in host RAM (r.kv_host_ctx > 0), NOT based on
+    // df2->host_codebooks (which misclassified 24 GB cards like RTX 3090 reporting ~23.6 GiB as small cards!).
     double df2_ctx_cost(int apos) const {
-        return (df2 && df2->host_codebooks) ? std::min(3.0, 2.2e-5 * (double)std::max(0, apos - 2048)) : 0.0;
+        if (!df2 || r.kv_host_ctx <= 0) return 0.0;
+        const int host_toks = std::max(0, apos - std::max(2048, r.kv_dev_ctx));
+        return std::min(3.0, 2.2e-5 * (double)host_toks);
     }
-    bool df2_plain_ctx(int apos) const { return df2_ctx_cost(apos) >= 0.5; }
+    mutable bool df2_plain_logged = false;
+    bool df2_plain_ctx(int apos) const {
+        const bool plain = df2_ctx_cost(apos) >= 0.5;
+        if (plain && !df2_plain_logged) {
+            df2_plain_logged = true;
+            std::fprintf(stderr, "[InkDFlash2] context %d reaches host KV (%d VRAM + %d host tokens): switching verify steps to plain decode\n",
+                         apos, r.kv_dev_ctx, r.kv_host_ctx);
+        }
+        return plain;
+    }
 
     void draft_chain_tree_df2(int32_t anchor_tok, int apos, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio, float plain_margin) {
         max_nodes = std::max(2, std::min(r.tree_cap, max_nodes));

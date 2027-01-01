@@ -328,9 +328,9 @@ struct BwBigScratch {
     int* lists = nullptr;  // bl_e | bl_s | bl_c | sl_e | sl_s | sl_c, each cap2 ints; then nb, ns
     int cap2 = 0;
 };
-static BwBigScratch g_bwb[16];
+static thread_local BwBigScratch g_bwb[16];
 static int g_bw_big_env = -1;  // NCX_BW_BIG: 0 off (default on)
-static bool g_bw_big_attr[16] = {};
+static thread_local bool g_bw_big_attr[16] = {};
 
 template <bool X2>
 static void bw_big_set_attr() {

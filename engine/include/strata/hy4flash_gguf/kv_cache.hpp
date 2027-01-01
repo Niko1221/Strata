@@ -19,6 +19,7 @@ struct KvCache {
     int n_blocks = 0, kv_lora = 0, n_rot = 0, max_tokens = 0;
     int len = 0;                      ///< logical tokens appended so far
     int swa_window = 0;               ///< sliding window size when ring mode is active (512 for Hy4.1)
+    int ring_valid_lo = 0;            ///< #12174: monotonic surviving physical SWA ring floor across consecutive rewinds
     /// Storage format (KvFormat: kKvF32..kKvNvfp4).
     int format = 1;
     /// In F16/quantized mode rotary keys use half precision.
@@ -30,13 +31,40 @@ struct KvCache {
     /// True when sparse full-history blocks live in pinned device-mapped host RAM with a hot
     /// VRAM resident window of `resident_cells` tokens (--kv-resident <cells>).
     bool resident_streaming = false;
-    int resident_cells = 0;           ///< VRAM resident prefix capacity when `resident_streaming` is true
+    int resident_cells = 0;           ///< VRAM resident capacity (`res_l0_cells + res_l1_cells`)
+    int res_l0_cells = 0;             ///< W2-2: Zone L0 permanent prefix VRAM slots [0..L0)
+    int res_l1_cells = 0;             ///< W2-2: Zone L1 circular recent-token VRAM ring [L0..L0+L1)
+    bool ssd_spill = false;           ///< E12: DSA-indexed cold-KV SSD spill tier active (<=16-24 GB RAM)
+    int ssd_ram_cells = 0;            ///< E12: compact pinned host RAM ring when `ssd_spill` is true
+    static constexpr int kGatherCap = 2080;         ///< W2-2: 2048 DSA selected + 32 verify/draft slots (DFly slab cap)
+    static constexpr int kGatherBatchCap = 16384;   ///< W2-2: shared batch gather slab for nt=1..8 verify (0 overflow!)
+    static constexpr int kGatherHashSize = 32768;   ///< W2-2: L2-resident power-of-2 dedup hash table (256 KiB)
+    static constexpr int kDflySlabLayers = 5;       ///< W2-2: 5 DFly2.1 shared sparse layers {25,29,33,37,41}
+    static constexpr int kDflySlabBlocks[5] = {25, 29, 33, 37, 41};
     std::vector<void*> kv_cmpr;       ///< per block, authoritative device-accessible [kv_lora, block_cap[b]] in `format`
     std::vector<void*> k_pe;          ///< per block, authoritative device-accessible [n_rot, block_cap[b]] (or float[cap] scales for kKvFp8)
     std::vector<void*> host_kv_cmpr;  ///< pinned host backing when `resident_streaming` is true
     std::vector<void*> host_k_pe;     ///< pinned host backing when `resident_streaming` is true
-    std::vector<void*> res_kv_cmpr;   ///< compact VRAM resident window [0..resident_cells) per sparse block
-    std::vector<void*> res_k_pe;      ///< compact VRAM resident window [0..resident_cells) per sparse block
+    std::vector<void*> res_kv_cmpr;   ///< compact VRAM resident window (L0 prefix + L1 ring) per sparse block
+    std::vector<void*> res_k_pe;      ///< compact VRAM resident window (L0 prefix + L1 ring) per sparse block
+    std::vector<int32_t*> res_l1_pos; ///< W2-2: per sparse block device [res_l1_cells] logical position tags for L1 ring
+    void* gather_lat = nullptr;       ///< W2-2: shared VRAM coalesced gather slab for sparse layers
+    void* gather_pe = nullptr;
+    int32_t* gather_pos = nullptr;
+    int gather_cap = 0;
+    int32_t* gather_ht_key = nullptr;    ///< W2-2: device [kGatherHashSize] dedup hash keys
+    int32_t* gather_ht_val = nullptr;    ///< W2-2: device [kGatherHashSize] dedup hash slot indices
+    int32_t* gather_unique = nullptr;    ///< W2-2: device [kGatherBatchCap] unique logical positions
+    int32_t* gather_sel_local = nullptr; ///< W2-2: device [8 * kGatherCap] local slot indices in gather slab
+    int32_t* gather_n_unique = nullptr;  ///< W2-2: device [1] count of unique gathered rows
+    int32_t* gather_pq_n_kv = nullptr;   ///< W2-2: device [8] = {gather_cap, ...} for pq_merged gathered slab
+    void* dfly_slab_lat[kDflySlabLayers] = {};      ///< W2-2: 6.8 MiB DFly-paired VRAM slabs (0 PCIe bytes for DFly2.1!)
+    void* dfly_slab_pe[kDflySlabLayers] = {};
+    int32_t* dfly_slab_pos[kDflySlabLayers] = {};
+    int dfly_slab_n[kDflySlabLayers] = {};
+    int dfly_slab_anchor_pos[kDflySlabLayers] = {-1, -1, -1, -1, -1};
+    struct SsdSpillState;
+    SsdSpillState* ssd = nullptr;     ///< E12: non-null iff `ssd_spill` is active
     void* res_stage_lat = nullptr;    ///< shared one-layer VRAM stage for bulk prompt DMA unstage
     void* res_stage_pe = nullptr;
     int res_stage_cap = 0;
@@ -130,11 +158,55 @@ uint64_t kv_host_pin_ceiling_bytes();
 /// Pure planner for `--kv-resident <cells>` (explicit or auto OOTB on tight discrete cards at 128K-1M context).
 struct KvResidentDecision {
     bool enabled = false;
+    bool ssd_spill = false;
     int resident_cells = 0;
     uint64_t full_host_bytes = 0;
     uint64_t vram_res_bytes = 0;
     const char* reason = "off";
 };
+
+/// Zero-env telemetry for W2-2 (3-Zone Tiered --kv-resident + 6.8 MiB DFly VRAM slab) & E12 (DSA Cold-KV SSD Spill).
+struct KvResident3ZoneStats {
+    uint64_t gather_calls = 0;
+    uint64_t dfly_slab_hits = 0;
+    uint64_t l0_l1_vram_rows = 0;
+    uint64_t pcie_gather_rows = 0;
+    uint64_t ssd_pages_written = 0;
+    uint64_t ssd_pages_fetched = 0;
+    uint64_t ssd_bytes_read = 0;
+};
+KvResident3ZoneStats kv_resident_3zone_stats();
+
+/// Return DFly slab index [0..4] for block id in {25, 29, 33, 37, 41}, or -1 otherwise.
+inline int kv_dfly_slab_index(int block) noexcept {
+    for (int i = 0; i < KvCache::kDflySlabLayers; ++i)
+        if (KvCache::kDflySlabBlocks[i] == block) return i;
+    return -1;
+}
+
+/// W2-2 + E12: Coalesced uint4 3-zone gather (L0 VRAM prefix + L1 VRAM ring + pinned RAM / E12 SSD pages)
+/// into a compact VRAM slab (or persistent 6.8 MiB DFly-paired VRAM slab for layers {25,29,33,37,41}).
+bool kv_cache_3zone_gather(KvCache& c, int block, const int32_t* sel_slots, int n_sel, int active_len,
+                           const void*& out_lat, const void*& out_pe, const int32_t*& out_pos, int& out_n_kv,
+                           void* stream, int dfly_anchor_pos = -1);
+
+/// W2-2 + E12: Deduplicated batch 3-zone gather for `n_tok = 2..8` verify windows (zero host sync on
+/// pinned RAM; also refreshes the 6.8 MiB DFly VRAM slab for token `n_tok - 1` on layers {25,29,33,37,41}!).
+bool kv_cache_3zone_gather_batch(KvCache& c, int block, const int32_t* sel_slots, int n_sel, int n_tok,
+                                 int active_len, int dfly_anchor_pos,
+                                 const void*& out_lat, const void*& out_pe, const int32_t*& out_pos,
+                                 const int32_t*& out_sel_local, const int32_t*& out_pq_n_kv, int& out_stride,
+                                 void* stream);
+
+/// W2-2: Bind DFly2.1 directly to the 6.8 MiB VRAM slab for draft layer `dfly_idx` (0 PCIe bytes at 512K-1M!),
+/// appending the `w` newly projected draft KV rows from VRAM into slots [n_ctx .. n_ctx + w).
+bool kv_cache_dfly_slab_bind(KvCache& c, int block, int dfly_idx, int source_pos, int a, int w,
+                             const int32_t* ctx_sel, int n_ctx,
+                             const void*& out_lat, const void*& out_pe, const int32_t*& out_pos, int& out_n_kv,
+                             void* stream);
+
+/// Standalone unit/parity self-test for W2-2 3-Zone Gather + E12 DSA Cold-KV SSD Spill.
+bool kv_ssd_spill_selftest(std::string& err);
 
 KvResidentDecision kv_resident_plan(double vram_total_gib, double vram_free_gib, int max_tokens,
                                     int n_sparse_blocks, int kv_lora, int n_rot, int format,
@@ -164,11 +236,13 @@ bool kv_cache_init(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max_tok
                    bool elastic = false, int resident_cells = 0);
 
 /// Allocate with 30x512 SWA ring buffers on sliding layers (`sliding_mask[b] != 0`) and full history on sparse layers.
-/// When `resident_cells > 0 && resident_cells < max_tokens`, sparse blocks live in pinned device-mapped host RAM
-/// with a hot VRAM resident window of `resident_cells` cells (100% bit-exact with full-VRAM KV).
+/// When `resident_cells > 0 && resident_cells < max_tokens`, sparse blocks use the W2-2 3-zone tiered
+/// resident architecture (L0 prefix + L1 ring + coalesced VRAM gather + 6.8 MiB DFly slab), backed by
+/// pinned host RAM or (when `ssd_spill` is true) the E12 DSA-indexed cold-KV SSD spill tier.
 bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max_tokens, int format,
                        const std::vector<uint8_t>& sliding_mask, int sliding_window, std::string& err,
-                       bool elastic = false, int resident_cells = 0);
+                       bool elastic = false, int resident_cells = 0,
+                       bool ssd_spill = false, const std::string& ssd_dir = {});
 
 /// Ensure physical VRAM chunks are mapped for at least `needed_tokens` when `c.elastic` is true (no-op otherwise).
 bool kv_cache_ensure_mapped(KvCache& c, int needed_tokens, std::string& err);

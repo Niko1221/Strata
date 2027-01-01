@@ -15,6 +15,7 @@
 import { readFileSync, watchFile } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { runCommand } from './custom-command-run.mjs';
+import { formatProgressNotification, handleMcpHandshake } from './mcp-protocol.mjs';
 
 const [mode, file] = process.argv.slice(2);
 if (!['instructions', 'commands'].includes(mode) || !file) { console.error('usage: custom-tools-mcp.mjs instructions|commands <tools.json>'); process.exit(2); }
@@ -51,14 +52,20 @@ async function handle(line) {
   if (method === 'notifications/cancelled') return running.get(params?.requestId)?.abort();
   if (id === undefined) return;                                  // other notifications need no answer
   try {
-    if (method === 'initialize') {
-      return send({ id, result: { protocolVersion: params?.protocolVersion ?? '2024-11-05', capabilities: { tools: { listChanged: true } }, serverInfo: { name: `strata-${mode}`, version: '1.0.0' } } });
-    }
+    const handshake = handleMcpHandshake(msg, { serverInfo: { name: `strata-${mode}`, version: '2.0.0' }, capabilities: { tools: { listChanged: true } } });
+    if (handshake) return send({ id, result: handshake.result });
     if (method === 'ping') return send({ id, result: {} });
     if (method === 'tools/list') return send({ id, result: { tools: listTools() } });
     if (method === 'tools/call') {
       const control = new AbortController(); running.set(id, control);
-      try { const result = await call(String(params?.name ?? ''), params?.arguments ?? {}, control.signal); return control.signal.aborted ? undefined : send({ id, result }); }
+      const progressToken = params?._meta?.progressToken;
+      const emitProgress = (p, total, message) => { const n = formatProgressNotification(progressToken, p, total, message); if (n) process.stdout.write(JSON.stringify(n) + '\n'); };
+      try {
+        emitProgress(0, 1, `Running ${String(params?.name ?? '')}`);
+        const result = await call(String(params?.name ?? ''), params?.arguments ?? {}, control.signal);
+        if (!control.signal.aborted) emitProgress(1, 1, 'Completed');
+        return control.signal.aborted ? undefined : send({ id, result });
+      }
       finally { running.delete(id); }
     }
     return send({ id, error: { code: -32601, message: `Method not found: ${method}` } });

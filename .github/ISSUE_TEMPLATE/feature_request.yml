@@ -4,12 +4,13 @@ title: "[Area] "
 labels: ["enhancement"]
 body:
   - type: markdown
-    value: |
-      Explain what you want in plain language. For a large feature, a new backend, a change to a default, or a refactor (>15 files or >600 lines), agree the scope here before opening a PR. Read [CONTRIBUTING.md](https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md).
+    attributes:
+      value: |
+        Explain what you want in plain language. For a large feature, a new backend, a change to a default, or a refactor (>15 files or >600 lines), agree the scope here before opening a PR. Read [CONTRIBUTING.md](https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md).
 
-      Search open and closed issues first, and do not file speculative batch proposals generated from automated repository scans.
+        Search open and closed issues first, and do not file speculative batch proposals generated from automated repository scans.
 
-      **The title must start with its area:** [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other]. Choose the same one below.
+        **The title must start with its area:** [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other]. Choose the same one below.
   - type: dropdown
     id: area
     attributes:
@@ -30,11 +31,13 @@ body:
       label: Model / Engine Family
       description: Optional. Select the model family or component this request applies to.
       options:
-        - NemoChonk-Nano-95B-A7B
+        - Meta Muse-Glimmer 1.5 30B
+        - Inkling 2 Mini
         - Qwen4-35B-A3B
+        - NemoChonk-Nano-95B-A7B
         - Qwen3.8-Flash-Next
         - Tencent Hy4-Flash
-        - Inkling 2 Mini
+        - DeepSeek-V4.1-Flash
         - Ling-3.2-Air
         - Qwen3.6 / Ornith-1.5
         - Desktop App / TUI
@@ -56,5 +59,6 @@ body:
     validations:
       required: false
   - type: markdown
-    value: |
-      All of this counts: model and architecture support, the server and API, the app and the Terminal, multi-GPU and layer split, images and vision, MCP servers, setup and installation, and performance.
+    attributes:
+      value: |
+        All of this counts: model and architecture support, the server and API, the app and the Terminal, multi-GPU and layer split, images and vision, MCP servers, setup and installation, and performance.

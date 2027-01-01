@@ -218,5 +218,10 @@ bool iq_old_kernels();
 /// `grp_ptr[g] == 0` entries safely intercepted (zeroed instead of faulting with GPU IMA) on the
 /// current device since the last call.
 uint32_t native_expert_null_hits_take() noexcept;
+#ifdef STRATA_Q4_LITE
+/// F3: return a shared per-device zero-copy mapped host counter updated atomically whenever a decode
+/// null-expert guard triggers on `device`, enabling O(1) zero-CUDA-call per-window detection in Verifier.
+volatile uint32_t* native_expert_null_hits_mapped(int device) noexcept;
+#endif
 
 }  // namespace strata::kernels

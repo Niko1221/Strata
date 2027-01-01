@@ -33,6 +33,18 @@ namespace strata::kernels {
 
 void qwen4_xe2_w3_gdn_release_internal() noexcept;
 void qwen4_xe2_w3_gdn_get_counts(uint64_t& dec_hits, uint64_t& pf_hits, uint64_t& commit_hits) noexcept;
+void qwen4_xe2_w4_head_release_internal() noexcept;
+void qwen4_xe2_w4_head_get_counts(uint64_t& argmax_hits, uint64_t& logits_hits) noexcept;
+#ifdef STRATA_Q4_LITE
+bool qwen4_xe2_w4_head_is_active() noexcept;
+#endif
+#ifdef STRATA_Q4_LITE
+void qwen4_xe2_w4_moep_release_internal() noexcept;
+void qwen4_xe2_w4_moep_get_counts(uint64_t& hits, uint64_t& gave_up) noexcept;
+void qwen4_xe2_w4_stream_release_internal() noexcept;
+void qwen4_xe2_w4_stream_get_counts(uint64_t& layer_hits, uint64_t& vram_hits,
+                                    uint64_t& pcie_reads, uint64_t& swaps) noexcept;
+#endif
 
 namespace {
 
@@ -140,6 +152,51 @@ struct RopeTableCache {
     size_t coarse_at = 0;
 };
 
+#ifdef STRATA_Q4_LITE
+struct DeviceRopeCache {
+    sycl::device dev;
+    sycl::context ctx;
+    std::unique_ptr<sycl::queue> own_q;
+    int n_rot = 0;
+    double rope_base = 0.0;
+    int max_ctx = 0;
+    float* d_data = nullptr;
+    size_t coarse_at = 0;
+};
+
+struct DeviceW3Aux {
+    sycl::device dev;
+    sycl::context ctx;
+    std::unique_ptr<sycl::queue> own_q;
+    IqTables tables;
+    uint8_t* d_iq_act = nullptr;
+    size_t d_iq_act_bytes = 0;
+    float* d_iq_xf32 = nullptr;
+    size_t d_iq_xf32_elems = 0;
+    uint8_t* d_jobs_act = nullptr;
+    size_t d_jobs_act_bytes = 0;
+    std::vector<Gemm2JobsEntry> jobs_cache;
+
+    void release() {
+        if (own_q) {
+            for (auto& e : jobs_cache) {
+                if (e.d_jobs) sycl::free(e.d_jobs, *own_q);
+                if (e.d_place) sycl::free(e.d_place, *own_q);
+            }
+            jobs_cache.clear();
+            if (d_jobs_act) { sycl::free(d_jobs_act, *own_q); d_jobs_act = nullptr; }
+            d_jobs_act_bytes = 0;
+            if (d_iq_act) { sycl::free(d_iq_act, *own_q); d_iq_act = nullptr; }
+            d_iq_act_bytes = 0;
+            if (d_iq_xf32) { sycl::free(d_iq_xf32, *own_q); d_iq_xf32 = nullptr; }
+            d_iq_xf32_elems = 0;
+            tables.release(*own_q);
+            own_q.reset();
+        }
+    }
+};
+#endif
+
 struct MoeW3Context {
     sycl::queue* q = nullptr;
     sycl::queue* iq_q = nullptr;
@@ -172,11 +229,32 @@ struct MoeW3Context {
     uint8_t* d_jobs_act = nullptr;
     size_t d_jobs_act_bytes = 0;
     std::vector<Gemm2JobsEntry> jobs_cache;
+#ifdef STRATA_Q4_LITE
+    std::vector<DeviceRopeCache> rope_caches;
+    std::vector<DeviceW3Aux> aux_caches;
+#else
     RopeTableCache rope_cache;
+#endif
 
     std::vector<Qwen4W3MoeLayerDesc> layer_descs;
     std::vector<int32_t> h_res_snap;
     std::vector<MoeW3LayerCache> layers;
+
+#ifdef STRATA_Q4_LITE
+    DeviceW3Aux& aux_for(sycl::queue& ref) {
+        const sycl::device dev = ref.get_device();
+        const sycl::context ctx = ref.get_context();
+        for (auto& a : aux_caches) {
+            if (a.dev == dev && a.ctx == ctx && a.own_q) return a;
+        }
+        DeviceW3Aux fresh;
+        fresh.dev = dev;
+        fresh.ctx = ctx;
+        fresh.own_q = std::make_unique<sycl::queue>(ctx, dev, sycl::property::queue::in_order{});
+        aux_caches.push_back(std::move(fresh));
+        return aux_caches.back();
+    }
+#endif
 
     sycl::queue& helper_queue(sycl::queue& ref) {
         if (!setup_q || setup_q->get_device() != ref.get_device() || setup_q->get_context() != ref.get_context()) {
@@ -195,15 +273,21 @@ struct MoeW3Context {
             jobs_cache.clear();
             if (d_jobs_act) { sycl::free(d_jobs_act, *setup_q); d_jobs_act = nullptr; }
             d_jobs_act_bytes = 0;
+#ifndef STRATA_Q4_LITE
             if (rope_cache.d_data) { sycl::free(rope_cache.d_data, *setup_q); rope_cache.d_data = nullptr; }
             rope_cache = {};
+#endif
             tables.release(*setup_q);
             setup_q.reset();
         }
     }
 
     void release() {
+#ifdef STRATA_Q4_LITE
+        if (!q && !iq_q && !setup_q && rope_caches.empty() && aux_caches.empty()) return;
+#else
         if (!q && !iq_q && !setup_q) return;
+#endif
         if (q) {
             for (auto& lc : layers) {
                 if (lc.dexperts) sycl::free(lc.dexperts, *q);
@@ -230,6 +314,17 @@ struct MoeW3Context {
             iq_q = nullptr;
         }
         release_aux();
+#ifdef STRATA_Q4_LITE
+        for (auto& rc : rope_caches) {
+            if (rc.d_data && rc.own_q) {
+                sycl::free(rc.d_data, *rc.own_q);
+                rc.d_data = nullptr;
+            }
+        }
+        rope_caches.clear();
+        for (auto& a : aux_caches) a.release();
+        aux_caches.clear();
+#endif
         d_act_bytes = d_h_bytes = d_state_bytes = d_plan_bytes = d_y_elems = d_iq_act_bytes = d_iq_xf32_elems = 0;
         ready = false;
     }
@@ -355,8 +450,9 @@ bool qwen4_xe2_w3_l0_replay_enabled(void* stream) noexcept {
 
 void qwen4_xe2_w3_print_startup_features(void* stream) noexcept {
     const bool bmg = is_bmg_stream(stream);
+#ifdef STRATA_Q4_LITE
     std::fprintf(stderr,
-                 "QWEN4_SYCL_ACTIVE_FEATURES bmg=%d w3_moe=%d w3_gdn_dec=%d w3_gdn_pf=%d w3_iq_dpas=%d w3_norm3=%d w3_kvpack=%d w3_jobs=%d w3_l0_replay=%d\n",
+                 "QWEN4_SYCL_ACTIVE_FEATURES bmg=%d w3_moe=%d w3_gdn_dec=%d w3_gdn_pf=%d w3_iq_dpas=%d w3_norm3=%d w3_kvpack=%d w3_jobs=%d w3_l0_replay=%d w4_head=%d w4_moep=%d w4_stream=%d\n",
                  bmg ? 1 : 0,
                  qwen4_xe2_w3_moe_enabled(stream) ? 1 : 0,
                  qwen4_xe2_w3_gdn_decode_enabled(stream) ? 1 : 0,
@@ -365,14 +461,38 @@ void qwen4_xe2_w3_print_startup_features(void* stream) noexcept {
                  qwen4_xe2_w3_rmsnorm_q81_enabled(stream) ? 1 : 0,
                  qwen4_xe2_w3_kvpack_enabled(stream) ? 1 : 0,
                  qwen4_xe2_w3_gemm_jobs_enabled(stream) ? 1 : 0,
-                 qwen4_xe2_w3_l0_replay_enabled(stream) ? 1 : 0);
+                 qwen4_xe2_w3_l0_replay_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w4_head_is_active() ? 1 : 0,
+                 qwen4_xe2_w4_moep_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w4_stream_enabled(stream) ? 1 : 0);
+#else
+    std::fprintf(stderr,
+                 "QWEN4_SYCL_ACTIVE_FEATURES bmg=%d w3_moe=%d w3_gdn_dec=%d w3_gdn_pf=%d w3_iq_dpas=%d w3_norm3=%d w3_kvpack=%d w3_jobs=%d w3_l0_replay=%d w4_head=%d\n",
+                 bmg ? 1 : 0,
+                 qwen4_xe2_w3_moe_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_gdn_decode_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_gdn_prefill_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_iq_dpas_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_rmsnorm_q81_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_kvpack_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_gemm_jobs_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_l0_replay_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w4_head_enabled(stream) ? 1 : 0);
+#endif
 }
 
 void qwen4_xe2_w3_print_dispatch_stats() noexcept {
     uint64_t gdn_dec = 0, gdn_pf = 0, gdn_com = 0;
     qwen4_xe2_w3_gdn_get_counts(gdn_dec, gdn_pf, gdn_com);
+    uint64_t w4_head = 0, w4_head_lg = 0;
+    qwen4_xe2_w4_head_get_counts(w4_head, w4_head_lg);
+#ifdef STRATA_Q4_LITE
+    uint64_t w4_moep = 0, w4_moep_gu = 0;
+    qwen4_xe2_w4_moep_get_counts(w4_moep, w4_moep_gu);
+    uint64_t w4_st = 0, w4_st_vram = 0, w4_st_pcie = 0, w4_st_swaps = 0;
+    qwen4_xe2_w4_stream_get_counts(w4_st, w4_st_vram, w4_st_pcie, w4_st_swaps);
     std::fprintf(stderr,
-                 "QWEN4_SYCL_W3_DISPATCH_STATS w3_moe=%llu w3_gdn_dec=%llu w3_gdn_pf=%llu w3_gdn_commit=%llu w3_iq_dpas=%llu w3_norm3=%llu w3_kvpack=%llu w3_jobs=%llu\n",
+                 "QWEN4_SYCL_W3_DISPATCH_STATS w3_moe=%llu w3_gdn_dec=%llu w3_gdn_pf=%llu w3_gdn_commit=%llu w3_iq_dpas=%llu w3_norm3=%llu w3_kvpack=%llu w3_jobs=%llu w4_head=%llu w4_head_logits=%llu w4_moep=%llu w4_moep_gave_up=%llu w4_stream=%llu w4_stream_vram=%llu w4_stream_pcie=%llu w4_stream_swaps=%llu\n",
                  (unsigned long long) g_w3_moe_hits.load(std::memory_order_relaxed),
                  (unsigned long long) gdn_dec,
                  (unsigned long long) gdn_pf,
@@ -380,7 +500,29 @@ void qwen4_xe2_w3_print_dispatch_stats() noexcept {
                  (unsigned long long) g_w3_iq_dpas_hits.load(std::memory_order_relaxed),
                  (unsigned long long) g_w3_norm3_hits.load(std::memory_order_relaxed),
                  (unsigned long long) g_w3_kvpack_hits.load(std::memory_order_relaxed),
-                 (unsigned long long) g_w3_jobs_hits.load(std::memory_order_relaxed));
+                 (unsigned long long) g_w3_jobs_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) w4_head,
+                 (unsigned long long) w4_head_lg,
+                 (unsigned long long) w4_moep,
+                 (unsigned long long) w4_moep_gu,
+                 (unsigned long long) w4_st,
+                 (unsigned long long) w4_st_vram,
+                 (unsigned long long) w4_st_pcie,
+                 (unsigned long long) w4_st_swaps);
+#else
+    std::fprintf(stderr,
+                 "QWEN4_SYCL_W3_DISPATCH_STATS w3_moe=%llu w3_gdn_dec=%llu w3_gdn_pf=%llu w3_gdn_commit=%llu w3_iq_dpas=%llu w3_norm3=%llu w3_kvpack=%llu w3_jobs=%llu w4_head=%llu w4_head_logits=%llu\n",
+                 (unsigned long long) g_w3_moe_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) gdn_dec,
+                 (unsigned long long) gdn_pf,
+                 (unsigned long long) gdn_com,
+                 (unsigned long long) g_w3_iq_dpas_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) g_w3_norm3_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) g_w3_kvpack_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) g_w3_jobs_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) w4_head,
+                 (unsigned long long) w4_head_lg);
+#endif
 }
 
 bool qwen4_xe2_w3_moe_pair_supported(int gu_type, int d_type) noexcept {
@@ -464,8 +606,14 @@ bool qwen4_xe2_w3_prewarm_moe(int n_layers, int n_expert, int top_k, int n_embd,
             }
             if (!all_ok) continue;
 
+#ifdef STRATA_Q4_LITE
+            DeviceW3Aux& aux = g_w3.aux_for(*q);
+            const uint8_t* tbl_gu = aux.tables.table_for(*aux.own_q, ld.gu_type);
+            const uint8_t* tbl_d = aux.tables.table_for(*aux.own_q, ld.d_type);
+#else
             const uint8_t* tbl_gu = g_w3.tables.table_for(g_w3.helper_queue(*q), ld.gu_type);
             const uint8_t* tbl_d = g_w3.tables.table_for(g_w3.helper_queue(*q), ld.d_type);
+#endif
 
             auto& lc = g_w3.layers[(size_t) l];
             lc.gu_type = ld.gu_type;
@@ -508,12 +656,14 @@ bool qwen4_xe2_w3_prewarm_moe(int n_layers, int n_expert, int top_k, int n_embd,
 }
 
 void qwen4_xe2_w3_refresh_moe_slots(const int32_t* h_res, const uint8_t* cache_base,
-                                    const uint64_t* slot_off, int64_t blob_stride, void* stream) noexcept {
+                                    const uint64_t* slot_off, int64_t blob_stride, void* stream,
+                                    bool force) noexcept {
     if (!h_res || !cache_base || !stream) return;
     std::lock_guard<std::mutex> lk(g_w3_mu);
     if (!g_w3.ready || !g_w3.q || g_w3.q != strata::q_of(stream)) return;
     const size_t total = (size_t) g_w3.n_layers * (size_t) g_w3.n_expert;
-    if (g_w3.h_res_snap.size() == total && std::memcmp(g_w3.h_res_snap.data(), h_res, total * sizeof(int32_t)) == 0)
+    if (!force && g_w3.h_res_snap.size() == total &&
+        std::memcmp(g_w3.h_res_snap.data(), h_res, total * sizeof(int32_t)) == 0)
         return;
     try {
         std::vector<Moe3Expert> hexp((size_t) g_w3.n_expert);
@@ -561,6 +711,11 @@ void qwen4_xe2_w3_release() noexcept {
         g_w3.release();
     }
     qwen4_xe2_w3_gdn_release_internal();
+    qwen4_xe2_w4_head_release_internal();
+#ifdef STRATA_Q4_LITE
+    qwen4_xe2_w4_moep_release_internal();
+    qwen4_xe2_w4_stream_release_internal();
+#endif
 }
 
 bool qwen4_xe2_w3_try_moe_layer(int layer, int gu_type, int d_type, int n_tok, int n_embd, int n_ff,
@@ -629,6 +784,19 @@ bool qwen4_xe2_w3_try_iq_gemm(int quant_type, const uint8_t* w_raw, const float*
         sycl::queue& q = *strata::q_of(stream);
         const int cores = std::max(1, (int) q.get_device().get_info<sycl::info::device::max_compute_units>() / 8);
         const size_t need = act2_bytes(Act::Q8_K, M, K);
+#ifdef STRATA_Q4_LITE
+        DeviceW3Aux& aux = g_w3.aux_for(q);
+        if (!aux.d_iq_act || aux.d_iq_act_bytes < need) {
+            if (aux.d_iq_act) { q.wait(); sycl::free(aux.d_iq_act, *aux.own_q); aux.d_iq_act = nullptr; }
+            aux.d_iq_act = sycl::aligned_alloc_device<uint8_t>(64, need, *aux.own_q);
+            if (!aux.d_iq_act) return false;
+            aux.d_iq_act_bytes = need;
+        }
+        const uint8_t* tbl = aux.tables.table_for(*aux.own_q, quant_type);
+        if (!tbl) return false;
+        quantize2<Q4_K>(q, ActArgs{x_f32, aux.d_iq_act, M, K});
+        const IqArgs args{w_raw, aux.d_iq_act, y_f32, M, N, K, tbl};
+#else
         if (!g_w3.d_iq_act || g_w3.d_iq_act_bytes < need || (g_w3.iq_q && g_w3.iq_q != &q)) {
             if (g_w3.d_iq_act && g_w3.iq_q) sycl::free(g_w3.d_iq_act, *g_w3.iq_q);
             g_w3.d_iq_act = sycl::aligned_alloc_device<uint8_t>(64, need, q);
@@ -640,6 +808,7 @@ bool qwen4_xe2_w3_try_iq_gemm(int quant_type, const uint8_t* w_raw, const float*
         if (!tbl) return false;
         quantize2<Q4_K>(q, ActArgs{x_f32, g_w3.d_iq_act, M, K});
         const IqArgs args{w_raw, g_w3.d_iq_act, y_f32, M, N, K, tbl};
+#endif
         switch (quant_type) {
             case kQtIQ2XS:  iq_gemm<RawIQ2_XS>(q, plan_iq<RawIQ2_XS>(M, N, K, cores), args); g_w3_iq_dpas_hits.fetch_add(1, std::memory_order_relaxed); return true;
             case kQtIQ3XXS: iq_gemm<RawIQ3_XXS>(q, plan_iq<RawIQ3_XXS>(M, N, K, cores), args); g_w3_iq_dpas_hits.fetch_add(1, std::memory_order_relaxed); return true;
@@ -668,6 +837,16 @@ bool qwen4_xe2_w3_try_iq_gemm_f16(int quant_type, const uint8_t* w_raw, const ui
         try {
             sycl::queue& q = *strata::q_of(stream);
             const size_t elems = (size_t) M * (size_t) K;
+#ifdef STRATA_Q4_LITE
+            DeviceW3Aux& aux = g_w3.aux_for(q);
+            if (!aux.d_iq_xf32 || aux.d_iq_xf32_elems < elems) {
+                if (aux.d_iq_xf32) { q.wait(); sycl::free(aux.d_iq_xf32, *aux.own_q); aux.d_iq_xf32 = nullptr; }
+                aux.d_iq_xf32 = sycl::aligned_alloc_device<float>(64, elems, *aux.own_q);
+                if (!aux.d_iq_xf32) return false;
+                aux.d_iq_xf32_elems = elems;
+            }
+            xf32 = aux.d_iq_xf32;
+#else
             if (!g_w3.d_iq_xf32 || g_w3.d_iq_xf32_elems < elems || (g_w3.iq_q && g_w3.iq_q != &q)) {
                 if (g_w3.d_iq_xf32 && g_w3.iq_q) sycl::free(g_w3.d_iq_xf32, *g_w3.iq_q);
                 g_w3.d_iq_xf32 = sycl::aligned_alloc_device<float>(64, elems, q);
@@ -676,6 +855,7 @@ bool qwen4_xe2_w3_try_iq_gemm_f16(int quant_type, const uint8_t* w_raw, const ui
                 g_w3.iq_q = &q;
             }
             xf32 = g_w3.d_iq_xf32;
+#endif
             const size_t local = 256;
             const size_t global = ((elems + local - 1) / local) * local;
             q.parallel_for(sycl::nd_range<1>(global, local), WidenF16ToF32Kernel{x_f16, xf32, elems});
@@ -760,32 +940,45 @@ bool qwen4_xe2_w3_try_gemm_jobs(int quant_type, const Qwen4W3GemmJob* jobs, int 
     std::lock_guard<std::mutex> lk(g_w3_mu);
     try {
         sycl::queue& q = *strata::q_of(stream);
+#ifdef STRATA_Q4_LITE
+        DeviceW3Aux& aux = g_w3.aux_for(q);
+        sycl::queue& hq = *aux.own_q;
+        auto& d_jobs_act = aux.d_jobs_act;
+        auto& d_jobs_act_bytes = aux.d_jobs_act_bytes;
+        auto& jobs_cache = aux.jobs_cache;
+        auto& tables = aux.tables;
+#else
         sycl::queue& hq = g_w3.helper_queue(q);
+        auto& d_jobs_act = g_w3.d_jobs_act;
+        auto& d_jobs_act_bytes = g_w3.d_jobs_act_bytes;
+        auto& jobs_cache = g_w3.jobs_cache;
+        auto& tables = g_w3.tables;
+#endif
         const Act act_t = gemm_jobs_act_of(quant_type);
         const size_t need_act = act2_bytes(act_t, 32, std::max(K, 8192));
-        if (!g_w3.d_jobs_act || g_w3.d_jobs_act_bytes < need_act) {
-            if (g_w3.d_jobs_act) {
-                for (auto& e : g_w3.jobs_cache) {
+        if (!d_jobs_act || d_jobs_act_bytes < need_act) {
+            if (d_jobs_act) {
+                for (auto& e : jobs_cache) {
                     if (e.d_jobs) sycl::free(e.d_jobs, hq);
                     if (e.d_place) sycl::free(e.d_place, hq);
                 }
-                g_w3.jobs_cache.clear();
-                sycl::free(g_w3.d_jobs_act, hq);
-                g_w3.d_jobs_act = nullptr;
+                jobs_cache.clear();
+                sycl::free(d_jobs_act, hq);
+                d_jobs_act = nullptr;
             }
-            g_w3.d_jobs_act = sycl::aligned_alloc_device<uint8_t>(64, need_act, hq);
-            if (!g_w3.d_jobs_act) return false;
-            g_w3.d_jobs_act_bytes = need_act;
+            d_jobs_act = sycl::aligned_alloc_device<uint8_t>(64, need_act, hq);
+            if (!d_jobs_act) return false;
+            d_jobs_act_bytes = need_act;
         }
-        const uint8_t* tbl = g_w3.tables.table_for(hq, quant_type);
+        const uint8_t* tbl = tables.table_for(hq, quant_type);
         const bool need_tbl = (quant_type == kQtIQ2XS || quant_type == kQtIQ3XXS || quant_type == kQtIQ3S ||
                                quant_type == kQtIQ2S || quant_type == kQtIQ2XXS);
         if (need_tbl && !tbl) return false;
 
         Gemm2JobsEntry* hit = nullptr;
-        for (auto& e : g_w3.jobs_cache) {
+        for (auto& e : jobs_cache) {
             if (e.quant_type == quant_type && e.M == M && e.K == K && e.n_jobs == n_jobs &&
-                e.act_ptr == g_w3.d_jobs_act) {
+                e.act_ptr == d_jobs_act) {
                 bool same = true;
                 for (int i = 0; i < n_jobs; ++i) {
                     if (e.w[i] != jobs[i].w_raw || e.y[i] != jobs[i].y_f32 || e.N[i] != jobs[i].N) {
@@ -797,11 +990,11 @@ bool qwen4_xe2_w3_try_gemm_jobs(int quant_type, const Qwen4W3GemmJob* jobs, int 
             }
         }
         if (!hit) {
-            if (g_w3.jobs_cache.size() >= 256) return false;
+            if (jobs_cache.size() >= 256) return false;
             const int cores = std::max(1, (int) q.get_device().get_info<sycl::info::device::max_compute_units>() / 8);
             std::vector<Gemm2Job> hj((size_t) n_jobs);
             for (int i = 0; i < n_jobs; ++i) {
-                hj[(size_t) i] = Gemm2Job{jobs[i].w_raw, g_w3.d_jobs_act, jobs[i].y_f32, M, jobs[i].N, K, 1, 1, {}};
+                hj[(size_t) i] = Gemm2Job{jobs[i].w_raw, d_jobs_act, jobs[i].y_f32, M, jobs[i].N, K, 1, 1, {}};
             }
             JobPlan2 plan = plan_jobs2(hj.data(), n_jobs, cores);
             const int groups = gemm2_place(hj.data(), n_jobs, plan.tokens, nullptr);
@@ -825,7 +1018,7 @@ bool qwen4_xe2_w3_try_gemm_jobs(int quant_type, const Qwen4W3GemmJob* jobs, int 
             ne.M = M;
             ne.K = K;
             ne.n_jobs = n_jobs;
-            ne.act_ptr = g_w3.d_jobs_act;
+            ne.act_ptr = d_jobs_act;
             for (int i = 0; i < n_jobs; ++i) {
                 ne.w[i] = jobs[i].w_raw;
                 ne.y[i] = jobs[i].y_f32;
@@ -835,12 +1028,12 @@ bool qwen4_xe2_w3_try_gemm_jobs(int quant_type, const Qwen4W3GemmJob* jobs, int 
             ne.groups = groups;
             ne.d_jobs = dj;
             ne.d_place = dp;
-            g_w3.jobs_cache.push_back(ne);
-            hit = &g_w3.jobs_cache.back();
+            jobs_cache.push_back(ne);
+            hit = &jobs_cache.back();
         }
 
-        if (act_t == Act::Q8_0) quantize2<Q4_0>(q, ActArgs{x_f32, g_w3.d_jobs_act, M, K});
-        else quantize2<Q4_K>(q, ActArgs{x_f32, g_w3.d_jobs_act, M, K});
+        if (act_t == Act::Q8_0) quantize2<Q4_0>(q, ActArgs{x_f32, d_jobs_act, M, K});
+        else quantize2<Q4_K>(q, ActArgs{x_f32, d_jobs_act, M, K});
 
         const Gemm2Jobs desc{hit->d_jobs, hit->d_place, tbl};
         const bool ok = launch_gemm2_jobs_qt(q, quant_type, hit->plan, desc, hit->groups);
@@ -857,8 +1050,43 @@ bool qwen4_xe2_w3_prewarm_kvpack(int n_rot, double rope_base, int max_ctx, void*
     std::lock_guard<std::mutex> lk(g_w3_mu);
     try {
         sycl::queue& q = *strata::q_of(stream);
-        sycl::queue& hq = g_w3.helper_queue(q);
         const int want_ctx = std::max(max_ctx, 262144);
+#ifdef STRATA_Q4_LITE
+        const sycl::device dev = q.get_device();
+        const sycl::context ctx = q.get_context();
+        DeviceRopeCache* hit = nullptr;
+        for (auto& rc : g_w3.rope_caches) {
+            if (rc.dev == dev && rc.ctx == ctx) { hit = &rc; break; }
+        }
+        if (hit && hit->d_data && hit->n_rot == n_rot &&
+            hit->rope_base == rope_base && hit->max_ctx >= want_ctx)
+            return true;
+        if (!hit) {
+            DeviceRopeCache fresh{dev, ctx,
+                                  std::make_unique<sycl::queue>(ctx, dev, sycl::property::queue::in_order{}),
+                                  0, 0.0, 0, nullptr, 0};
+            g_w3.rope_caches.push_back(std::move(fresh));
+            hit = &g_w3.rope_caches.back();
+        }
+        sycl::queue& rq = *hit->own_q;
+        if (hit->d_data) {
+            sycl::free(hit->d_data, rq);
+            hit->d_data = nullptr;
+            hit->max_ctx = 0;
+        }
+        const auto freqs = rope_freqs(n_rot, rope_base);
+        const RopeTables rt = rope_tables(freqs, want_ctx);
+        float* d_data = sycl::aligned_alloc_device<float>(64, rt.data.size(), rq);
+        if (!d_data) return false;
+        rq.memcpy(d_data, rt.data.data(), rt.data.size() * sizeof(float)).wait();
+        hit->n_rot = n_rot;
+        hit->rope_base = rope_base;
+        hit->max_ctx = want_ctx;
+        hit->d_data = d_data;
+        hit->coarse_at = rt.coarse_at;
+        return true;
+#else
+        sycl::queue& hq = g_w3.helper_queue(q);
         if (g_w3.rope_cache.d_data && g_w3.rope_cache.n_rot == n_rot &&
             g_w3.rope_cache.rope_base == rope_base && g_w3.rope_cache.max_ctx >= want_ctx)
             return true;
@@ -873,6 +1101,7 @@ bool qwen4_xe2_w3_prewarm_kvpack(int n_rot, double rope_base, int max_ctx, void*
         hq.memcpy(d_data, rt.data.data(), rt.data.size() * sizeof(float)).wait();
         g_w3.rope_cache = RopeTableCache{n_rot, rope_base, want_ctx, d_data, rt.coarse_at};
         return true;
+#endif
     } catch (...) {
         return false;
     }
@@ -886,9 +1115,23 @@ bool qwen4_xe2_w3_try_kvpack_q(const float* q_in, int q_tok, int q_head, const f
         Dk < 32 || Dk > 512 || (Dk % 32) != 0 || n_rot < 32 || (n_rot % 32) != 0 || n_rot > Dk)
         return false;
     std::lock_guard<std::mutex> lk(g_w3_mu);
-    if (!g_w3.rope_cache.d_data || g_w3.rope_cache.n_rot != n_rot) return false;
     try {
         sycl::queue& q = *strata::q_of(stream);
+#ifdef STRATA_Q4_LITE
+        const sycl::device dev = q.get_device();
+        const sycl::context ctx = q.get_context();
+        const DeviceRopeCache* rc = nullptr;
+        for (const auto& e : g_w3.rope_caches) {
+            if (e.dev == dev && e.ctx == ctx) { rc = &e; break; }
+        }
+        if (!rc || !rc->d_data || rc->n_rot != n_rot) return false;
+        const float* fine_ptr = rc->d_data;
+        const float* coarse_ptr = rc->d_data + rc->coarse_at;
+#else
+        if (!g_w3.rope_cache.d_data || g_w3.rope_cache.n_rot != n_rot) return false;
+        const float* fine_ptr = g_w3.rope_cache.d_data;
+        const float* coarse_ptr = g_w3.rope_cache.d_data + g_w3.rope_cache.coarse_at;
+#endif
         KvPackArgs a{};
         a.q = q_in;
         a.q_tok = q_tok;
@@ -904,8 +1147,8 @@ bool qwen4_xe2_w3_try_kvpack_q(const float* q_in, int q_tok, int q_head, const f
         a.rope = Rope::Neox;
         a.rot_at = 0;
         a.n_rot = n_rot;
-        a.fine = g_w3.rope_cache.d_data;
-        a.coarse = g_w3.rope_cache.d_data + g_w3.rope_cache.coarse_at;
+        a.fine = fine_ptr;
+        a.coarse = coarse_ptr;
         a.pos0 = 0;
         a.pos = pos_dev;
         a.qo = q_out;
