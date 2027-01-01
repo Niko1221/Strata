@@ -361,6 +361,142 @@ void test_preempted_prefetch_promotion_resumes_without_reread() {
     std::printf("ssd_stream_test: preempted prefetch promotion resumes without re-read PASS\n");
 }
 
+void test_preempted_prefetch_error_restarts_from_span0() {
+    constexpr size_t kBlob = 1536 * 1024;   // gate+up = 1 MiB (2 chunks), down = 512 KiB (1 chunk)
+    constexpr size_t kDnOff = 1024 * 1024;
+    std::vector<uint8_t> disk(2 * kBlob);
+    for (size_t i = 0; i < disk.size(); ++i) disk[i] = static_cast<uint8_t>((i * 41 + 19) & 0xFFu);
+
+    // Sub-cases:
+    //  0: transient span-0 error -> preempted before span 2 -> promoted via enqueue_demand
+    //  1: transient span-0 error -> preempted before span 2 -> promoted via promote_to_demand
+    //  2: permanent span-0 error -> preempted before span 2 -> promoted via enqueue_demand
+    //  3: permanent span-0 error -> preempted before span 2 -> promoted via promote_to_demand
+    //  4: transient span-0 error -> preempted before span 2 -> resumed as unpromoted prefetch
+    for (int mode = 0; mode < 5; ++mode) {
+        const bool permanent = (mode == 2 || mode == 3);
+        std::vector<uint8_t> slot_mem(2 * kBlob, 0);
+        std::atomic<int> off0_calls{0};
+        std::atomic<bool> fail_done{false};
+        std::atomic<bool> release_other{false};
+        std::atomic<int> key_done{0};
+        std::atomic<bool> key_ok{false};
+        std::atomic<bool> other_started{false};
+
+        TwoPriorityExpertScheduler sched;
+        sched.start(
+            1, 2,
+            [&](int /*file_idx*/, uint64_t off, uint8_t* dst, size_t len) -> bool {
+                if (off == 0) {
+                    const int n = off0_calls.fetch_add(1, std::memory_order_acq_rel);
+                    if (n == 0 || permanent) {
+                        if (n == 0) {
+                            fail_done.store(true, std::memory_order_release);
+                            while (!release_other.load(std::memory_order_acquire)) {
+                                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                            }
+                        }
+                        return false;
+                    }
+                }
+                if (off >= kBlob) {
+                    other_started.store(true, std::memory_order_release);
+                }
+                std::memcpy(dst, disk.data() + off, len);
+                return true;
+            },
+            nullptr,
+            [&](const StreamExpertReq& req, bool ok, bool /*was_prefetch*/) {
+                if (req.key == 100 + mode) {
+                    key_ok.store(ok, std::memory_order_release);
+                    key_done.fetch_add(1, std::memory_order_release);
+                }
+            });
+
+        auto pf = StreamExpertReq::make_contiguous_split(100 + mode, 3, 1, 0, slot_mem.data(), 0, 0, kBlob, kDnOff);
+        CHECK(sched.enqueue_prefetch(pf));
+        while (!fail_done.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        // Enqueue an unrelated demand read on slot 1 BEFORE releasing the failed span-0 read so that
+        // when run_prefetch advances to span 2 (down), it immediately preempts with all_ok == false.
+        auto other = StreamExpertReq::make_contiguous_split(200 + mode, 3, 1, 1, slot_mem.data() + kBlob, 0, kBlob, kBlob, 0);
+        CHECK(sched.enqueue_demand(other));
+        release_other.store(true, std::memory_order_release);
+        while (!other_started.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        if (mode == 0 || mode == 2) {
+            auto dm = StreamExpertReq::make_contiguous_split(100 + mode, 3, 1, 0, slot_mem.data(), 0, 0, kBlob, kDnOff);
+            sched.enqueue_demand(dm);
+        } else if (mode == 1 || mode == 3) {
+            sched.promote_to_demand(100 + mode, 0, slot_mem.data());
+        }
+        CHECK(sched.slot_state(1)->wait_all());
+        const bool slot0_ok = sched.slot_state(0)->wait_all();
+        sched.wait_all();
+        CHECK(key_done.load(std::memory_order_acquire) == 1);
+        CHECK(off0_calls.load(std::memory_order_acquire) >= 2);
+        if (permanent) {
+            CHECK(!slot0_ok);
+            CHECK(!key_ok.load(std::memory_order_acquire));
+        } else {
+            CHECK(slot0_ok);
+            CHECK(key_ok.load(std::memory_order_acquire));
+            CHECK(std::memcmp(slot_mem.data(), disk.data(), kBlob) == 0);
+        }
+        sched.stop();
+    }
+
+    // Different-slot enqueue_demand colliding with a preempted bound prefetch in q_prefetch_
+    // must notify/drop the old bound slot and read cleanly into the new slot.
+    {
+        std::vector<uint8_t> slot_mem(3 * kBlob, 0);
+        std::atomic<bool> chunk0_hit{false};
+        std::atomic<bool> release_c0{false};
+        std::atomic<bool> old_slot_dropped{false};
+        std::atomic<bool> new_slot_ok{false};
+
+        TwoPriorityExpertScheduler sched;
+        sched.start(
+            1, 3,
+            [&](int /*file_idx*/, uint64_t off, uint8_t* dst, size_t len) -> bool {
+                if (off == 0 && !chunk0_hit.exchange(true, std::memory_order_acq_rel)) {
+                    while (!release_c0.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    }
+                }
+                std::memcpy(dst, disk.data() + (off % kBlob), len);
+                return true;
+            },
+            nullptr,
+            [&](const StreamExpertReq& req, bool ok, bool was_prefetch) {
+                if (req.key == 300 && req.slot == 0 && was_prefetch && !ok) old_slot_dropped.store(true);
+                if (req.key == 300 && req.slot == 2 && !was_prefetch && ok) new_slot_ok.store(true);
+            });
+
+        auto pf = StreamExpertReq::make_contiguous_split(300, 4, 1, 0, slot_mem.data(), 0, 0, kBlob, 0);
+        CHECK(sched.enqueue_prefetch(pf));
+        while (!chunk0_hit.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        auto other = StreamExpertReq::make_contiguous_split(301, 4, 1, 1, slot_mem.data() + kBlob, 0, kBlob, kBlob, 0);
+        CHECK(sched.enqueue_demand(other));
+        release_c0.store(true, std::memory_order_release);
+        CHECK(sched.slot_state(1)->wait_all());
+        // Demand key 300 on a DIFFERENT slot (slot 2): old bound slot 0 is dropped, slot 2 reads from 0.
+        auto dm = StreamExpertReq::make_contiguous_split(300, 4, 1, 2, slot_mem.data() + 2 * kBlob, 0, 0, kBlob, 0);
+        CHECK(sched.enqueue_demand(dm));
+        CHECK(sched.slot_state(2)->wait_all());
+        sched.wait_all();
+        CHECK(old_slot_dropped.load());
+        CHECK(new_slot_ok.load());
+        CHECK(std::memcmp(slot_mem.data() + 2 * kBlob, disk.data(), kBlob) == 0);
+        sched.stop();
+    }
+    std::printf("ssd_stream_test: preempted prefetch error restarts from span 0 + cross-slot collision PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -374,6 +510,7 @@ int main() {
     test_router_lookahead_v2();
     test_inflight_same_slot_promotion_preserves_proj_ready();
     test_preempted_prefetch_promotion_resumes_without_reread();
-    std::printf("ssd_stream_test: ALL 8 SUITES PASSED\n");
+    test_preempted_prefetch_error_restarts_from_span0();
+    std::printf("ssd_stream_test: ALL 9 SUITES PASSED\n");
     return 0;
 }

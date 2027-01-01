@@ -657,10 +657,15 @@ private:
                 if (preempt) {
                     // Yield immediately: re-queue remaining chunks at the FRONT of q_prefetch so already-bound
                     // slots always finish before binding new slots (bounds in-flight bound prefetches <= n_readers)!
-                    item.span_idx = s;
-                    item.span_off = off;
+                    // If an earlier span failed, restart from (0, 0) and reset slot readiness so a subsequent
+                    // promotion or unpromoted prefetch resume never reports ok=true on an incomplete slot.
+                    item.span_idx = all_ok ? s : 0;
+                    item.span_off = all_ok ? off : 0;
                     {
                         std::lock_guard<std::mutex> lk(mu_);
+                        if (!all_ok && item.req.slot >= 0 && item.req.slot < n_slots_) {
+                            slots_[item.req.slot].reset_for_load(item.req.key);
+                        }
                         inflight_.erase(item.req.key);
                         stats_.prefetch_preempted++;
                         stats_.prefetch_chunks += chunks;
