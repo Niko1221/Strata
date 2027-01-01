@@ -6865,6 +6865,16 @@ int main(int argc, char** argv) {
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
     }
+#ifdef STRATA_Q4_TP2
+    {
+        const int capped = strata::core::tp2_lookup_cap(tp2_active, o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
+        if (capped != o.lookup_max_t) {
+            std::fprintf(stderr, "strata generate: TP2 uses one verify group, clamping --lookup-max-t %d to %d\n",
+                         o.lookup_max_t, capped);
+            o.lookup_max_t = capped;
+        }
+    }
+#endif
     // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
     // kVerifyMaxT: the 12-token default of the 8-row build ended the engine on the first request.  Drop the table's switch, or (a user's own
     // STRATA_GDN_SPLIT=1) clamp the lookup window; never exit.
