@@ -57,17 +57,31 @@ inline float e8m0_to_f32_avx2(uint8_t e) noexcept {
     return f;
 }
 
+#if defined(NC_CPU_MXFP4_AVXVNNI_TU) && (defined(__AVXVNNI__) || defined(_MSC_VER))
+#define NC_CPU_USE_VNNI 1
+#else
+#define NC_CPU_USE_VNNI 0
+#endif
+
 // Returns [sum_lo16, sum_hi16] exact int32 dot products of 32 unsigned bytes u and 32 signed bytes s
 inline void dot_u8s8_halves_avx2(__m256i u, __m256i s, int& lo16, int& hi16) noexcept {
+#if NC_CPU_USE_VNNI
+    __m256i p32 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s);
+#else
     __m256i p16 = _mm256_maddubs_epi16(u, s);
     __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+#endif
     lo16 = hsum128_epi32_avx2(_mm256_castsi256_si128(p32));
     hi16 = hsum128_epi32_avx2(_mm256_extracti128_si256(p32, 1));
 }
 
 inline int dot_u8s8_sum32_avx2(__m256i u, __m256i s) noexcept {
+#if NC_CPU_USE_VNNI
+    __m256i p32 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s);
+#else
     __m256i p16 = _mm256_maddubs_epi16(u, s);
     __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+#endif
     return hsum256_epi32_avx2(p32);
 }
 
@@ -78,6 +92,7 @@ inline void k4_scale_min_avx2(int j, const uint8_t* s, uint8_t& sc, uint8_t& mn)
 }  // namespace
 #endif
 
+#if !defined(NC_CPU_MXFP4_AVXVNNI_TU)
 float nc_mxfp4_dot_f32_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                  const float* x, int K) noexcept {
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
@@ -252,8 +267,15 @@ void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) no
 #endif
 }
 
+#endif  // !NC_CPU_MXFP4_AVXVNNI_TU
+
+#if defined(NC_CPU_MXFP4_AVXVNNI_TU)
+void nc_q4k_row_multi_tok_avxvnni_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                       int cnt, int K, float* out_m) noexcept {
+#else
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept {
+#endif
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     const int nsb = K >> 8;
     const __m256i m4 = _mm256_set1_epi8(0x0F);
@@ -294,8 +316,13 @@ void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 #endif
 }
 
+#if defined(NC_CPU_MXFP4_AVXVNNI_TU)
+void nc_q5k_row_multi_tok_avxvnni_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                       int cnt, int K, float* out_m) noexcept {
+#else
 void nc_q5k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept {
+#endif
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     const int nsb = K >> 8;
     const __m256i m4 = _mm256_set1_epi8(0x0F);
@@ -340,8 +367,13 @@ void nc_q5k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 #endif
 }
 
+#if defined(NC_CPU_MXFP4_AVXVNNI_TU)
+void nc_q6k_row_multi_tok_avxvnni_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                       int cnt, int K, float* out_m) noexcept {
+#else
 void nc_q6k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept {
+#endif
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     const int nsb = K >> 8;
     const __m256i m4 = _mm256_set1_epi8(0x0F);
@@ -388,6 +420,7 @@ void nc_q6k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 #endif
 }
 
+#if !defined(NC_CPU_MXFP4_AVXVNNI_TU)
 void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept {
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
@@ -442,8 +475,15 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 #endif
 }
 
+#endif  // !NC_CPU_MXFP4_AVXVNNI_TU
+
+#if defined(NC_CPU_MXFP4_AVXVNNI_TU)
+void nc_q8_0_row_multi_tok_avxvnni_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                        int cnt, int K, float* out_m) noexcept {
+#else
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept {
+#endif
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     const int nb = K >> 5;
     float acc[8] = {};
@@ -466,6 +506,7 @@ void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* con
 #endif
 }
 
+#if !defined(NC_CPU_MXFP4_AVXVNNI_TU)
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept {
     size_t i = 0;
     const __m256i v_abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
@@ -496,5 +537,6 @@ void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcep
         }
     }
 }
+#endif  // !NC_CPU_MXFP4_AVXVNNI_TU
 
 }  // namespace strata::nemochonk

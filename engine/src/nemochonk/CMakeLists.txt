@@ -105,6 +105,7 @@ if(_nc_is_x86)
   # Isolate AVX2+FMA+F16C strictly to runtime-dispatched x86 TUs (never compile baseline TUs or sk_codecs.cpp unconditionally with AVX2)
   list(APPEND _nc_core_srcs
     nc_cpu_mxfp4_avx2.cpp
+    nc_cpu_mxfp4_avxvnni.cpp
     nc_sk_dispatch.cpp
     ${_engine_root}/src/quant/sk_codecs_base.cpp
     ${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp
@@ -143,10 +144,29 @@ endif()
 if(_nc_is_x86)
   target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 STRATA_SK_X86_TIERS=1)
   if(MSVC)
+    target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVXVNNI_TU=1)
     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+      set_source_files_properties(nc_cpu_mxfp4_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni")
+    else()
+      set_source_files_properties(nc_cpu_mxfp4_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    endif()
     set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   else()
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_FLAGS "-mavx2 -mavxvnni")
+    check_cxx_source_compiles([=[
+#include <immintrin.h>
+int main() { __m256i z = _mm256_setzero_si256(); return _mm256_extract_epi32(_mm256_dpbusd_avx_epi32(z, z, z), 0); }
+]=] NC_HAVE_AVXVNNI_INTRINSICS)
+    unset(CMAKE_REQUIRED_FLAGS)
     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
+    if(NC_HAVE_AVXVNNI_INTRINSICS)
+      target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVXVNNI_TU=1)
+      set_source_files_properties(nc_cpu_mxfp4_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-mavxvnni")
+    else()
+      set_source_files_properties(nc_cpu_mxfp4_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
+    endif()
     set_source_files_properties(${_engine_root}/src/quant/sk_codecs_base.cpp PROPERTIES
                                 COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
     set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES
