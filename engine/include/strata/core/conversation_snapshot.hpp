@@ -39,9 +39,17 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
                                     int64_t captured, int64_t upto, bool include_index, std::string& error);
 // Diagnostic read-back after a synchronized restore. Uses 64 KiB of stack
 // workspace, compares authoritative bytes and resident draft-ring pages, and
-// fingerprints the authoritative payload only. Never changes model state.
+// fingerprints the authoritative payload only. Never changes model state. After a checkpoint
+// restore the moving spare index row has been rebuilt from that checkpoint's dead key;
+// pass it here to verify the reconstructed row as well as all immutable pooled rows.
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                            int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error);
+                            int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error,
+                            const uint8_t* restored_dead = nullptr);
+// Test-only synchronized readback of one restored carve, including its recurrent state.
+bool conversation_checkpoint_verify(const ConversationCheckpoint& saved, const SessionState& session,
+                                    const ModelGeometry& g, uint64_t& fingerprint, std::string& error);
+bool conversation_stage_verify(const SavedConversation& image, const SessionState& session, const ModelGeometry& g,
+                               const QsaState* draft, uint64_t& fingerprint, std::string& error);
 // Disk save without a host copy: the layer's authoritative K/V as a streamed source (same bytes and metadata as
 // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,
@@ -95,7 +103,7 @@ bool conversation_park_join();
 /// begin: false when it is off (the saves then copy as before); `need` is the K/V bytes the saves will copy.
 bool conversation_park_async_begin(size_t need);
 /// The recorded copies start (the device copies into the stage have landed when it returns); false: a copy failed.
-bool conversation_park_async_launch(std::string& error);
+bool conversation_park_async_launch(std::string& error, bool* stage_copy_failed = nullptr);
 /// Abandons a begun park that was not launched (the error paths): nothing was queued to the background.
 void conversation_park_async_abandon();
 /// STRATA_PARK_VRAM_MIB=N (with STRATA_PARK_ASYNC): a park also keeps the whole K/V of its image in VRAM, in a slot
@@ -246,11 +254,14 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
 // copies go into (their pages are in: no fresh pages to fault); the ones not used are left in it.
 // `moved` (optional): checkpoints the caller drops after this, moved into the image after the copies of the view's
 // (the image holds the same checkpoints as with all of them in the view; nothing is copied for these)
+// A split park destined for the SSD tier passes stage_copy_failed: finish this stage's background
+// copies before returning. Report a failed transfer separately so the caller can skip just the park.
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view, const SessionState& session,
                                 const ModelGeometry& g, const QsaState* draft, std::string& error,
                                 ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr,
                                 std::vector<ConversationCheckpoint>* storage = nullptr,
-                                std::vector<ConversationCheckpoint>* moved = nullptr);
+                                std::vector<ConversationCheckpoint>* moved = nullptr,
+                                bool* stage_copy_failed = nullptr);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState* draft, std::string& error);
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,

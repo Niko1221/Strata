@@ -333,7 +333,8 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
 }
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                            int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
+                            int64_t upto, bool index, uint64_t& fingerprint, std::string& error,
+                            const uint8_t* restored_dead) {
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
@@ -352,10 +353,21 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     };
     const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto authoritative = pools(st);
-    for (size_t i = 0; i < saved.size(); ++i)
-        if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+    for (size_t i = 0; i < saved.size(); ++i) {
+        // A speculative window can have written past the committed prefix. Checkpoint restore
+        // explicitly replaces pooled[floor(upto / idx_block)] with the checkpoint's idx_dead.
+        // Compare that row too, but against the authoritative checkpoint, not the speculative row.
+        const size_t spare = i == 4 && index && upto > 0 && restored_dead ? size_t(g.idx_key_dim) * sizeof(float) : 0;
+        if (spare > saved[i]->size()) { error = "conversation snapshot: missing spare row"; return false; }
+        const size_t bytes = saved[i]->size() - spare;
+        if (!saved[i]->visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                 return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
-            })) return false;
+            })) { error += " part=" + std::to_string(i); return false; }
+        if (spare && !compare(static_cast<const uint8_t*>(authoritative[i]) + bytes, restored_dead, spare, true)) {
+            error += " spare row";
+            return false;
+        }
+    }
     if (st.kv_mode == 2 && image.cells > 0) {
         const auto resident = pools(st, true);
         const int64_t end = image.cells / image.page_size;

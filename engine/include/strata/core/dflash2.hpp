@@ -19,6 +19,7 @@
 
 #include "strata/core/session.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/core/draft_history.hpp"
 #include "strata/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
@@ -135,6 +136,10 @@ public:
     /// `*cold` is also set when some of the window's rows could not be rebuilt (never logged).
     bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold,
                        const ImageKey* imgs = nullptr, size_t n_imgs = 0);
+    bool export_history(const std::vector<int32_t>& ids, const std::vector<ImageKey>& imgs,
+                        DraftHistory& out, std::string& err);
+    bool import_history(const std::vector<int32_t>& ids, std::vector<ImageKey> imgs,
+                        const DraftHistory& saved, std::string& err);
     /// RING LOG (STRATA_DF2_RING_LOG=0 turns it off, which restores the pre-log behaviour for A/Bs).  Every context update copies the activation rows the K/V of all
     /// layers are computed from (the int8 codes and block scales after hidden_norm)
     /// into a host log of the lineage; a rebuild runs the layers' K/V projections, norms, rope and ring writes over the logged rows, with the same kernels, so the

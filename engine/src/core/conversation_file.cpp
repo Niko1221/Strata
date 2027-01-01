@@ -1,4 +1,5 @@
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/snapshot_publish.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -49,6 +50,11 @@ constexpr char kEnd[8] = {'S', 'T', 'R', 'S', 'E', 'N', 'D', '\x01'};
 constexpr uint32_t kVersion = 1;
 constexpr uint32_t kVersionStages = 3;   // a file that carries stage_images (a multi-GPU split); v2 is reserved for #2247's state codec
 constexpr size_t kHeader = 64, kTrailer = 16;
+constexpr size_t kArchBytes = 128;
+constexpr uint64_t kDraftHistory = 0x31474f4c324644ull; // "DF2LOG1"
+#ifdef STRATA_WITH_LOOP
+constexpr uint64_t kLoopKeyMagic = 0x4c4f4f504b455931ull;   // "LOOPKEY1"
+#endif
 
 // Progress for a transfer: one report after every block that was handed to (or read from) the OS, whatever its size
 // - the last, partial block included - so a small file reports too, and each report follows real movement.
@@ -291,7 +297,8 @@ public:
     bool create_temp(RawFile& f, std::string& error) {
         for (int attempt = 0; attempt < 8; ++attempt) {
             std::wstring name;
-            wide(temp_name(leaf_), name);
+            temp_leaf_ = temp_name(leaf_);
+            wide(temp_leaf_, name);
             temp_ = prefix_ + name;
             if (f.create_new(temp_)) { own_ = true; return true; }
             if (GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS) break;
@@ -299,9 +306,10 @@ public:
         error = f.error();
         return false;
     }
-    bool publish(std::string& error, bool, SessionStatus& st, const std::function<int(const char*)>* fault) {
+    bool publish(std::string& error, bool, bool new_entry, SessionStatus& st, const std::function<int(const char*)>* fault) {
         if (const int e = injected(fault, "rename")) { error = std::strerror(e); st.error = errno_kind(e); return false; }
-        if (MoveFileExW(temp_.c_str(), final_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD flags = MOVEFILE_WRITE_THROUGH | (new_entry ? 0 : MOVEFILE_REPLACE_EXISTING);
+        if (MoveFileExW(temp_.c_str(), final_.c_str(), flags)) {
             own_ = false;
             st.published = true;
             // Windows has no folder flush; a test can still make this step fail after the move
@@ -318,8 +326,14 @@ public:
         return false;
     }
     SessionError kind() const { return SessionError::io; }
-    ~Publisher() { if (own_) DeleteFileW(temp_.c_str()); }   // only the temporary file this call created
+    explicit Publisher(SessionStatus& status) : status_(status) {}
+    ~Publisher() {
+        if (own_ && !DeleteFileW(temp_.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            status_.unremoved_temp = std::move(temp_leaf_);
+    }
 private:
+    SessionStatus& status_;
+    std::string temp_leaf_;
     std::wstring prefix_, final_, temp_;
     std::string leaf_;
     bool own_ = false;
@@ -503,10 +517,13 @@ public:
         error = f.error();
         return false;
     }
-    bool publish(std::string& error, bool durable, SessionStatus& st, const std::function<int(const char*)>* fault) {
+    bool publish(std::string& error, bool durable, bool new_entry, SessionStatus& st, const std::function<int(const char*)>* fault) {
         int e = injected(fault, "rename");
-        if (e || ::renameat(dirfd_, temp_.c_str(), dirfd_, leaf_.c_str()) != 0) {
-            if (!e) e = errno;
+        if (!e) {
+            if (new_entry) e = snapshot_publish_new(dirfd_, temp_.c_str(), leaf_.c_str(), st.published);
+            else if (::renameat(dirfd_, temp_.c_str(), dirfd_, leaf_.c_str()) != 0) e = errno;
+        }
+        if (e) {
             error = std::strerror(e);
             st.error = errno_kind(e);
             return false;
@@ -525,11 +542,14 @@ public:
         return true;
     }
     SessionError kind() const { return kind_; }
+    explicit Publisher(SessionStatus& status) : status_(status) {}
     ~Publisher() {
-        if (own_) ::unlinkat(dirfd_, temp_.c_str(), 0);   // only the temporary file this call created
+        if (own_ && ::unlinkat(dirfd_, temp_.c_str(), 0) < 0 && errno != ENOENT)
+            status_.unremoved_temp = std::move(temp_);
         if (dirfd_ >= 0) ::close(dirfd_);
     }
 private:
+    SessionStatus& status_;
     int dirfd_ = -1;
     std::string leaf_, temp_;
     bool own_ = false;
@@ -571,6 +591,7 @@ public:
     // last block padded to the alignment for direct I/O, then the file cut back to its exact size and flushed
     bool finish(bool durable) {
         if (!f_.is_open()) return false;
+        if (!fault_ && used_ && write_fault) fail_with(write_fault);
         if (fault_) { f_.close(); return false; }
         const size_t padded = f_.direct() ? (used_ + kAlign - 1) / kAlign * kAlign : used_;
         std::memset(buf_.get() + used_, 0, padded - used_);
@@ -713,9 +734,6 @@ void put_stage(Out& o, const SavedConversation& s, const std::vector<SessionKvSo
     put_checkpoint(o, s.live);
     o.u64(s.checkpoints.size());
     for (const auto& c : s.checkpoints) put_checkpoint(o, c);
-#ifdef STRATA_WITH_LOOP
-    constexpr uint64_t kLoopKeyMagic = 0x4c4f4f504b455931ull;   // "LOOPKEY1"
-#endif
     if (sources) {
         o.u64(sources->size());
         for (const auto& k : *sources) {
@@ -747,6 +765,16 @@ void put_payload(Out& o, const SavedConversation& s,
     o.u64(s.stage_images.size());
     for (size_t k = 0; k < s.stage_images.size(); ++k)
         put_stage(o, s.stage_images[k], kv_stages ? &(*kv_stages)[k + 1] : nullptr);
+    // Automatic DFlash2 alone needs its committed log after the v3 stage section.
+    // Count and hash it in the same pass. Manual saves have no log.
+    const auto& d = s.draft_history;
+    if (d.width) {
+        o.u64(kDraftHistory);
+        o.u64(d.width);
+        o.vec(d.positions);
+        o.vec(d.codes);
+        o.vec(d.scales);
+    }
 }
 
 // ---- parsing: every count is checked against the bytes left and the caller's limits before anything is allocated
@@ -758,6 +786,12 @@ struct In {
     const SessionReadLimits& limits;
     SessionError kind = SessionError::invalid;
     size_t kv_layer = 0;
+    uint64_t max_tokens = limits.max_tokens;
+#ifdef STRATA_WITH_LOOP
+    // The optional Loop key precedes a stage count, geometry or log tag. Keep
+    // one word of lookahead across file blocks without seeking or hashing twice.
+    std::optional<uint64_t> lookahead{};
+#endif
     // active stage's running-state and per-K/V-layer bounds; null means stage 0's (the top-level limits).  A later
     // stage sets these to its SessionStageLimits before reading its block.
     const std::array<uint64_t, 5>* state_bytes = nullptr;
@@ -765,6 +799,15 @@ struct In {
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
+#ifdef STRATA_WITH_LOOP
+        if (lookahead) {
+            if (c != sizeof(uint64_t)) return fail("invalid stage boundary");
+            std::memcpy(p, &*lookahead, c);
+            lookahead.reset();
+            left -= c;
+            return true;
+        }
+#endif
         if (c && !f->read(p, c)) { kind = f->kind(); return fail("read error: " + f->error()); }
         hash.update(p, c);
         left -= c;
@@ -804,9 +847,9 @@ struct In {
 };
 
 bool get_checkpoint(In& in, ConversationCheckpoint& c) {
-    if (!in.vec(c.ids, in.limits.max_tokens)) return false;
+    if (!in.vec(c.ids, in.max_tokens)) return false;
     uint64_t n = 0;
-    if (!in.count(n, 16, in.limits.max_tokens)) return false;
+    if (!in.count(n, 16, in.max_tokens)) return false;
     c.imgs.resize((size_t) n);
     for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
     const auto& m = in.state_bytes ? *in.state_bytes : in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
@@ -850,32 +893,34 @@ bool get_stage(In& in, SavedConversation& s, const std::pair<int64_t, int64_t>* 
     }
 #ifdef STRATA_WITH_LOOP
     s.loop_key = 0;
-    if (in.left == 16) {
-        uint64_t magic = 0, lk = 0;
-        if (!in.u64(magic) || !in.u64(lk)) return false;
-        if (magic != 0x4c4f4f504b455931ull) return in.fail("invalid trailing payload bytes");
-        s.loop_key = lk;
+    if (in.left >= 16) {
+        uint64_t magic = 0;
+        if (!in.u64(magic)) return false;
+        if (magic == kLoopKeyMagic) {
+            if (!in.u64(s.loop_key)) return false;
+        } else {
+            in.lookahead = magic;
+            in.left += sizeof(magic);
+        }
     }
 #endif
     return true;
 }
 
-bool get_payload(In& in, SavedConversation& s, uint32_t version) {
+bool get_payload(In& in, SavedConversation& s, uint32_t version, bool automatic) {
     // stage 0 is bounded by the top-level limits
     const auto* want0 = in.limits.layer_range ? &*in.limits.layer_range : nullptr;
     if (!get_stage(in, s, want0, in.limits.max_kv_layers)) return false;
     if (version < kVersionStages) return true;   // format v1: no stage section, stage_images stays empty
     uint64_t n = 0;
-    // a stage block is at least 18*8 geometry + 3*8 range/cvec + a live checkpoint + 8 empty checkpoint list + 8
-    // empty K/V list.  The live checkpoint is 64 bytes empty, +4 per id, +16 per image: a saved stage always carries
-    // the conversation's ids, but its image list may be empty, so the true floor is below 256.  The 256 is a
-    // conservative bound that over-counts such a block: it can refuse a file the writer produced, never admit a
-    // short one (a real engine stage is far larger).
-    if (!in.count(n, 256, in.limits.max_stages)) return false;
+    // Geometry, range/cvec, empty live state and two counts.
+    if (!in.count(n, 18 * 8 + 3 * 8 + 64 + 16, in.limits.max_stages)) return false;
+    if (automatic && n != in.limits.stage_limits.size()) return in.fail("wrong stage count");
     s.stage_images.resize((size_t) n);
     for (size_t k = 0; k < (size_t) n; ++k) {
         const bool bounded = k < in.limits.stage_limits.size();
         const SessionReadLimits::SessionStageLimits* sl = bounded ? &in.limits.stage_limits[k] : nullptr;
+        in.max_tokens = sl ? std::min(in.limits.max_tokens, sl->max_tokens) : in.limits.max_tokens;
         in.state_bytes = sl ? &sl->max_state_bytes : nullptr;
         in.kv_bytes = sl ? &sl->max_kv_bytes : nullptr;
         const uint64_t kv_layers = sl ? sl->max_kv_bytes.size() : UINT64_MAX;
@@ -893,6 +938,15 @@ bool has_stage_parts(const SavedConversation& s) {
     return false;
 }
 
+// Bind each ordered architecture to the file as well as the persistent index.
+// The native v1 and manual v3 header and all stage bytes stay unchanged.
+uint64_t file_config(const SessionFileIdentity& id) {
+    if (id.stage_arch.empty()) return id.config;
+    SessionIdentityBuilder b(id.config);
+    for (const auto& arch : id.stage_arch) b.str("stage", arch);
+    return b.digest();
+}
+
 // header v1/v3, little-endian: magic[8] version:u32 header_size:u32 model:u64 config:u64 payload:u64 reserved:u64[2]
 // header_hash:u64 (session_hash64 of bytes 0..55, seed 0)
 void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload, uint32_t version) {
@@ -902,7 +956,8 @@ void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload, u
     std::memcpy(h + 8, &version, 4);
     std::memcpy(h + 12, &size, 4);
     std::memcpy(h + 16, &id.model, 8);
-    std::memcpy(h + 24, &id.config, 8);
+    const uint64_t config = file_config(id);
+    std::memcpy(h + 24, &config, 8);
     std::memcpy(h + 32, &payload, 8);
     const uint64_t hh = session_hash64(h, 56, 0);
     std::memcpy(h + 56, &hh, 8);
@@ -917,6 +972,7 @@ void SessionHasher::block(const uint8_t* p) {
 }
 
 void SessionHasher::update(const void* data, size_t n) {
+    if (n == 0) return;  // An empty buffer may have a null data pointer.
     const uint8_t* p = static_cast<const uint8_t*>(data);
     total_ += n;
     if (npending_) {
@@ -1030,6 +1086,15 @@ std::vector<SessionModelFile> session_model_inputs(const SessionInputs& in) {
     // nothing is listed here (a directory without dense.bin is an rt directory, not a missing pack file)
     if (!in.pack.empty()) f.push_back({"pack native_experts.txt", in.pack + "/native_experts.txt", true});
     for (const auto& [role, path] : in.experts) f.push_back({role, path});
+    if (!in.mtp_external_experts.empty()) f.push_back({"mtp external experts", in.mtp_external_experts});
+    if (!in.loop_adapter.empty()) {
+        // One adapter may contain two different sets of coda weights.
+        f.push_back({"loop adapter:" + in.loop_coda, in.loop_adapter});
+        constexpr size_t suffix = sizeof(".safetensors") - 1;
+        const auto dot = in.loop_adapter.rfind(".safetensors");
+        if (dot != std::string::npos && dot + suffix == in.loop_adapter.size())
+            f.push_back({"loop metadata", in.loop_adapter.substr(0, dot) + ".json", true});
+    }
     return f;
 }
 
@@ -1163,6 +1228,9 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
         n = sat_add(n, 7 * 8);
         for (uint64_t b : l.max_kv_bytes[(size_t) i]) n = sat_add(n, sat_add(8, b));
     }
+#ifdef STRATA_WITH_LOOP
+    n = sat_add(n, 16);
+#endif
     // The stage section (format v3) is bounded only when the caller bounds it: max_stages closed and a complete,
     // closed SessionStageLimits for each stage.  Without them the bound covers a v1 file only; a v3 file read under
     // such limits is refused by the size check (fail closed) - the engine supplies stage_limits for a multi-GPU read.
@@ -1170,6 +1238,9 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
         n = sat_add(n, 8);   // the stage count itself
         for (uint64_t k = 0; k < l.max_stages; ++k) {
             const auto& sl = l.stage_limits[(size_t) k];
+#ifdef STRATA_WITH_LOOP
+            n = sat_add(n, 16);
+#endif
             for (uint64_t b : sl.max_state_bytes) if (b == open) return l.max_file_bytes;
             uint64_t scp = sat_add(16, sat_mul(l.max_tokens, 4 + 16));   // same token/image bound as stage 0
             for (uint64_t b : sl.max_state_bytes) scp = sat_add(scp, sat_add(8, b));
@@ -1184,6 +1255,7 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
             }
         }
     }
+    n = sat_add(n, DraftHistory::bound(l.draft_width));
     return std::min(n, l.max_file_bytes);
 }
 
@@ -1194,6 +1266,51 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes) {
 }
 
 namespace {
+bool stages_agree(const SavedConversation& root) {
+    if (root.stage_images.empty() || root.stage_images.size() >= kMaxSessionStages || root.layer_lo != 0 ||
+        root.layer_hi <= 0 || root.pending || root.live_pending || has_stage_parts(root) ||
+        !root.draft_history.valid(root.live.ids.size())) return false;
+    const auto same_prefix = [](const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
+        return a.ids == b.ids && a.imgs == b.imgs;
+    };
+    int64_t hi = root.layer_hi;
+    for (const auto& p : root.stage_images) {
+        if (!p.stage_images.empty() || p.draft_history.width || !p.draft_history.valid(0) || p.pending || p.live_pending ||
+            p.geometry != root.geometry || p.layer_lo != hi || p.layer_hi <= hi ||
+            p.cvec != root.cvec || !same_prefix(p.live, root.live) ||
+            p.checkpoints.size() != root.checkpoints.size()) return false;
+#ifdef STRATA_WITH_LOOP
+        if (p.loop_key != root.loop_key) return false;
+#endif
+        for (size_t k = 0; k < p.checkpoints.size(); ++k)
+            if (!same_prefix(p.checkpoints[k], root.checkpoints[k])) return false;
+        hi = p.layer_hi;
+    }
+    return hi == root.geometry[1];  // n_layers in geometry_key
+}
+
+bool valid_arches(const SessionFileIdentity& id, size_t count) {
+    return id.stage_arch.size() == count &&
+           std::all_of(id.stage_arch.begin(), id.stage_arch.end(), [](const std::string& s) {
+               return !s.empty() && s.size() < kArchBytes && s.find('\0') == std::string::npos;
+           });
+}
+
+bool get_draft_history(In& in, SavedConversation& root) {
+    if (!in.left && in.limits.draft_width) return in.fail("missing draft history");
+    if (in.left) {
+        auto& d = root.draft_history;
+        uint64_t magic = 0;
+        if (!in.u64(magic) || magic != kDraftHistory || !in.u64(d.width) || !d.width ||
+            d.width != in.limits.draft_width || d.width > DraftHistory::max_width || d.width % 32 ||
+            !in.vec(d.positions, DraftHistory::max_rows) ||
+            !in.vec(d.codes, d.positions.size() * d.width) ||
+            !in.vec(d.scales, d.positions.size() * (d.width / 32)) ||
+            !d.valid(root.live.ids.size())) return in.fail("invalid draft history");
+    }
+    return true;
+}
+
 bool write_impl(const std::string& path, const SavedConversation& image,
                 const std::vector<std::vector<SessionKvSource>>* kv_stages,
                 const SessionFileIdentity& id, size_t& bytes, std::string& error, const SessionWriteOptions& opt,
@@ -1201,6 +1318,15 @@ bool write_impl(const std::string& path, const SavedConversation& image,
     st = {};
     st.error = SessionError::invalid;   // refusals before any disk access
     if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
+    const bool automatic = !id.stage_arch.empty() || (opt.new_entry && !image.stage_images.empty());
+    if (automatic && (!valid_arches(id, 1 + image.stage_images.size()) || !stages_agree(image))) {
+        error = "session file: incomplete or inconsistent stages";
+        return false;
+    }
+    if (!automatic && (image.draft_history.width || !image.draft_history.valid(0))) {
+        error = "session file: invalid draft history";
+        return false;
+    }
     // A split image must be given K/V for every stage (stage 0 plus each later stage), never fewer: a shorter list
     // would silently drop a stage's K/V.  This is the last line of defence against silent truncation.
     if (kv_stages && kv_stages->size() != image.stage_images.size() + 1) {
@@ -1241,7 +1367,7 @@ bool write_impl(const std::string& path, const SavedConversation& image,
         }
     }
 #endif
-    Publisher pub;
+    Publisher pub(st);
     if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
     RawFile raw;
     if (!pub.create_temp(raw, error)) {
@@ -1279,7 +1405,7 @@ bool write_impl(const std::string& path, const SavedConversation& image,
         st.error = out.read_failed ? SessionError::io : f.kind();
     } else {
         if (opt.phase) opt.phase("publish", total);
-        if (pub.publish(why, opt.durable, st, fault)) {
+        if (pub.publish(why, opt.durable, opt.new_entry, st, fault)) {
             st.error = SessionError::none;
             bytes = (size_t) total;
             return true;
@@ -1303,7 +1429,7 @@ bool write_guarded(const std::string& path, const SavedConversation& image,
         st.error = SessionError::memory;
         ok = false;
     }
-    if (status) *status = st;
+    if (status) *status = std::move(st);
     return ok;
 }
 } // namespace
@@ -1385,6 +1511,55 @@ bool session_file_write(const std::string& path, const SavedConversation& meta,
     return write_guarded(path, meta, &kv_stages, id, bytes, error, options, status);
 }
 
+bool session_split_identity(SessionFileIdentity& id, SessionConfig config,
+                            std::vector<std::string> architectures, const std::vector<int64_t>& layer_ends,
+                            const char* frontend, std::string& error) {
+    if (!valid_split_frontend(frontend)) {
+        error = "missing tokenizer/template fingerprint for split spill";
+        return false;
+    }
+    SessionFileIdentity split;
+    split.model = id.model;
+    split.stage_arch = std::move(architectures);
+    if (layer_ends.size() < 2 || layer_ends.size() > kMaxSessionStages || !valid_arches(split, layer_ends.size())) {
+        error = "missing split device architecture";
+        return false;
+    }
+    config.engine_version += std::string("/split-session-v3-arch/") + frontend;
+    const auto resident = config.kv_resident;
+    config.kv_resident = 0;
+    split.layout_family = session_config_fingerprint(config);
+    config.kv_resident = resident;
+    for (size_t i = 0; i < layer_ends.size(); ++i) {
+        if (layer_ends[i] <= (i ? layer_ends[i - 1] : 0)) {
+            error = "invalid split layer ranges";
+            return false;
+        }
+        config.switches.emplace_back("layer_end/" + split.stage_arch[i], layer_ends[i]);
+    }
+    split.config = session_config_fingerprint(config);
+    id = std::move(split);
+    return true;
+}
+
+uint64_t session_file_size(const SavedConversation& image) {
+    // Spill admission can evict a valid entry before the writer runs.
+    // Refuse a split the encoder already knows it cannot publish.
+    if (image.stage_images.empty() ? (image.draft_history.width || !image.draft_history.valid(0) || has_stage_parts(image))
+                                   : !stages_agree(image)) return UINT64_MAX;
+    Out out;
+    put_payload(out, image);
+    return out.overflow ? UINT64_MAX : sat_add(out.n, kHeader + kTrailer);
+}
+
+uint64_t session_file_size(const SavedConversation& meta, const std::vector<SessionKvSource>& kv) {
+    if (!meta.stage_images.empty() || !meta.kv.empty() || has_stage_parts(meta) ||
+        meta.draft_history.width || !meta.draft_history.valid(0)) return UINT64_MAX;
+    Out out;
+    put_stage(out, meta, &kv);
+    return out.overflow ? UINT64_MAX : sat_add(out.n, kHeader + kTrailer);
+}
+
 bool session_file_write(const std::string& path, const SavedConversation& image, const SessionFileIdentity& id,
                         size_t& bytes, std::string& error, const SessionWriteOptions& options, SessionStatus* status) {
     return write_guarded(path, image, nullptr, id, bytes, error, options, status);
@@ -1430,7 +1605,14 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }
     if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
-    if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
+    const bool automatic = !id.stage_arch.empty();
+    if (automatic && (version != kVersionStages || limits.stage_limits.empty() ||
+                      limits.stage_limits.size() >= kMaxSessionStages || !limits.geometry || !limits.layer_range ||
+                      !valid_arches(id, 1 + limits.stage_limits.size()))) {
+        error = "session file: incompatible version or split device layout";
+        return false;
+    }
+    if (config != file_config(id)) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
     if (payload > size || size - kHeader - kTrailer != payload) {
         error = "session file: size " + std::to_string(size) + " does not match the header (" +
                 std::to_string(kHeader + payload + kTrailer) + ")";
@@ -1446,7 +1628,11 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
-    if (!get_payload(in, parsed, version)) { st.error = in.kind; return false; }
+    if (!get_payload(in, parsed, version, automatic) || (automatic && !get_draft_history(in, parsed))) {
+        st.error = in.kind;
+        return false;
+    }
+    if (automatic && !stages_agree(parsed)) return in.fail("inconsistent stages");
     if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
     uint8_t t[kTrailer];
     if (!f.read(t, kTrailer)) { st.error = f.kind(); error = "session file: trailer read error: " + f.error(); return false; }

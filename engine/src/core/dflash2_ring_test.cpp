@@ -267,6 +267,19 @@ int main(int argc, char** argv) {
         int wt = 0;
         const int bad = count_bad(d, ref, N - 2047, P, &wt);
         check(!cold && d.last_swapped && bad == 0, "returning to image A swaps in image A's exact stashed ring");
+
+        // A split snapshot stores image keys with its live prefix. They must
+        // also identify the draft rows on both sides of the disk round trip.
+        const std::vector<int32_t> prefix(same_ids.begin(), same_ids.begin() + P);
+        strata::core::DraftHistory saved, other;
+        if (!d.export_history(prefix, {imgA[0]}, saved, err) ||
+            !d.export_history(prefix, {imgB[0]}, other, err)) return 2;
+        check(saved.width && saved.valid(prefix.size()), "matching image exports the draft window");
+        check(other.positions.empty(), "no rows after a changed image before the saved window");
+        if (!d.import_history(prefix, {imgA[0]}, saved, err)) return 2;
+        d.begin_request(same_ids.data(), N, P, &cold, imgA, 1);
+        check(!cold && !d.last_swapped && d.last_rebuilt > 0 && count_bad(d, ref, N - 2047, P, &wt) == 0,
+              "imported image history rebuilds the exact ring without borrowing from the stash");
     }
     std::printf(g_fail == 0 ? "dflash2_ring_test: ok\n" : "dflash2_ring_test: FAILED\n");
     return g_fail == 0 ? 0 : 1;

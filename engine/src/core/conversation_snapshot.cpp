@@ -1569,7 +1569,8 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
 }
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                            int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
+                            int64_t upto, bool index, uint64_t& fingerprint, std::string& error,
+                            const uint8_t* restored_dead) {
     conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     std::array<uint8_t, 65536> buffer;
@@ -1589,10 +1590,21 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     };
     const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto authoritative = pools(st);
-    for (size_t i = 0; i < saved.size(); ++i)
-        if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+    for (size_t i = 0; i < saved.size(); ++i) {
+        // A speculative window can have written past the committed prefix. Checkpoint restore
+        // explicitly replaces pooled[floor(upto / idx_block)] with the checkpoint's idx_dead.
+        // Compare that row too, but against the authoritative checkpoint, not the speculative row.
+        const size_t spare = i == 4 && index && upto > 0 && restored_dead ? size_t(g.idx_key_dim) * sizeof(float) : 0;
+        if (spare > saved[i]->size()) { error = "conversation snapshot: missing spare row"; return false; }
+        const size_t bytes = saved[i]->size() - spare;
+        if (!saved[i]->visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                 return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
-            })) return false;
+            })) { error += " part=" + std::to_string(i); return false; }
+        if (spare && !compare(static_cast<const uint8_t*>(authoritative[i]) + bytes, restored_dead, spare, true)) {
+            error += " spare row";
+            return false;
+        }
+    }
     if (st.kv_mode == 2 && image.cells > 0) {
         const auto resident = pools(st, true);
         const int64_t end = image.cells / image.page_size;
@@ -1721,7 +1733,7 @@ void conversation_park_async_abandon() {
     if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
 }
 
-bool conversation_park_async_launch(std::string& error) {
+bool conversation_park_async_launch(std::string& error, bool* stage_copy_failed) {
     ParkAsync& a = park_async();
     if (!a.active) return true;
     a.active = false;
@@ -1794,6 +1806,16 @@ bool conversation_park_async_launch(std::string& error) {
         for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
         return e;
     });
+    // A split writer must see this result before the next stage or a token deleter can take it.
+    if (stage_copy_failed) {
+        const auto result = a.pending.get();
+        if (result != cudaSuccess) {
+            *stage_copy_failed = true;
+            conversation_park_slot_release(a.slot_tag);
+            error = std::string("split snapshot K/V copy failed: ") + cudaGetErrorString(result);
+            return false;
+        }
+    }
     return true;
 }
 
