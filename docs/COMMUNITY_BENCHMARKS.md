@@ -20,6 +20,12 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2027-01-01: NVIDIA RTX 2080 Ti 11 GB (sm_75), Xeon W-2145, 128 GiB RAM, Windows 11 / WSL2](bench-results/2027-01-01-community-rtx-2080ti-qwen4-0100-tier-reset/README.md):
+  Terminal `0.2.48` (engine `0.1.100`) against engine `0.1.99` the same day, `Qwen4-35B-A3B` `Q4_K_M` at 131,072-token
+  context, `--kv int8`, `--lookup-max-t 4`, one RTX 2080 Ti; 4K / 16K warm decode 87.6 / 89.0 tok/s on 0.1.100 against
+  121.7 / 122.9 on 0.1.99 (×0.72), decode expert-cache hit rate median 43.4 % against 78.0 %, traced to the per-request
+  `q4 tier reset` of #12532; `STRATA_Q4_TIER_RESET=0` on the same 0.1.100 engine measures 116.7 / 126.8 tok/s and 76.7 %.
+  Not the standard protocol: custom scripts, 3 runs per row, 10/10 gate answers in every row.
 - [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
   Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
   `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s

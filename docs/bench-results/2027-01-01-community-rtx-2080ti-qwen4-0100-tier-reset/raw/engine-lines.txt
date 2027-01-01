@@ -1,0 +1,60 @@
+Engine log lines, verbatim, from /root/.local/state/strata/launch/qwen4-128k-int8.engine.log on the
+measuring host (one engine session per row; the file is appended across restarts).
+Rows A/B/B2/C match results.json. B2 is the repeat run of row B.
+
+=== A — 0.1.99, serve, 17:47:11
+[strata] 2027-01-01 17:47:11 engine started: /root/.local/share/strata/components/shapes/q4_lite/engine/0.1.99-linux-x86_64-cuda-cuda13/strata --serve --pack /root/models/qwen4/pack-trunk40 --native /root/models/qwen4/trunk40.gguf --native-dense-gguf /root/models/qwen4/trunk40.gguf --ple-gguf /root/models/qwen4/Qwen4-35B-A3B-Q4_K_M.gguf --expert-profile /root/models/qwen4/expert-profile-40x256.bin
+strata serve: the prompt path borrows 1208 CUDA0 cache slots (2.14 GiB)
+strata serve: #4870 mid-coverage expert cache (2435 of 10240 slots, 23.8%): adaptive defaults every 4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92
+strata verify: window up to 4 tokens, 48.5 MiB of device buffers
+tier reset lines in this session: 0
+
+=== B — 0.1.100, serve, 17:52:14
+[strata] 2027-01-01 17:52:14 engine started: /root/.local/share/strata/components/shapes/q4_lite/engine/0.1.100-linux-x86_64-cuda-cuda13/strata --serve --pack /root/models/qwen4/pack-trunk40 --native /root/models/qwen4/trunk40.gguf --native-dense-gguf /root/models/qwen4/trunk40.gguf --ple-gguf /root/models/qwen4/Qwen4-35B-A3B-Q4_K_M.gguf --expert-profile /root/models/qwen4/expert-profile-40x256.bi
+strata serve: the prompt path borrows 1208 CUDA0 cache slots (2.14 GiB)
+strata serve: #4870 mid-coverage expert cache (2434 of 10240 slots, 23.8%): adaptive defaults every 4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92
+strata verify: window up to 4 tokens, 48.5 MiB of device buffers
+strata serve: q4 tier reset: 192 slots refilled to the first request's residency (0 failed)
+strata serve: q4 tier reset: 192 slots refilled to the first request's residency (0 failed)
+strata serve: q4 tier reset: 192 slots refilled to the first request's residency (0 failed)
+strata serve: q4 tier reset: 384 slots refilled to the first request's residency (0 failed)
+tier reset lines in this session: 25
+
+=== C — 0.1.100 with STRATA_Q4_TIER_RESET=0, serve, 18:49:25
+[strata] 2027-01-01 18:49:25 engine started: /root/.local/share/strata/components/shapes/q4_lite/engine/0.1.100-linux-x86_64-cuda-cuda13/strata --serve --pack /root/models/qwen4/pack-trunk40 --native /root/models/qwen4/trunk40.gguf --native-dense-gguf /root/models/qwen4/trunk40.gguf --ple-gguf /root/models/qwen4/Qwen4-35B-A3B-Q4_K_M.gguf --expert-profile /root/models/qwen4/expert-profile-40x256.bi
+strata serve: the prompt path borrows 1208 CUDA0 cache slots (2.14 GiB)
+strata serve: #4870 mid-coverage expert cache (2434 of 10240 slots, 23.8%): adaptive defaults every 4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92
+strata verify: window up to 4 tokens, 48.5 MiB of device buffers
+tier reset lines in this session: 0
+
+=== A — a 4K warm request and the request before it (reuse 4414 of 4418)
+strata serve: prompt 4418 tokens = 0 reused + 4418 read in 2157 ms (2048.5 tok/s), 1 generated in 14 ms (72.5 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 4418 tokens = 4414 reused + 4 read in 31 ms (127.0 tok/s), 37 generated in 395 ms (93.6 tok/s), drafts accepted 18 of 20, 1 checkpoints
+strata serve: prompt 4418 tokens = 0 reused + 4418 read in 2215 ms (1994.4 tok/s), 1 generated in 13 ms (78.4 tok/s), drafts accepted 0 of 0, 1 checkpoints
+
+=== B — the same pair (reuse 4414, then 0)
+strata serve: prompt 4418 tokens = 0 reused + 4418 read in 2249 ms (1964.3 tok/s), 1 generated in 20 ms (49.5 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 4418 tokens = 4414 reused + 4 read in 46 ms (87.6 tok/s), 34 generated in 375 ms (90.7 tok/s), drafts accepted 17 of 18, 1 checkpoints
+strata serve: prompt 4418 tokens = 0 reused + 4418 read in 2452 ms (1802.0 tok/s), 1 generated in 20 ms (50.5 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 4418 tokens = 0 reused + 4418 read in 2308 ms (1914.5 tok/s), 34 generated in 407 ms (83.6 tok/s), drafts accepted 17 of 18, 1 checkpoints
+
+=== B — the first five hit-rate lines
+strata serve: decode expert cache hit rate: 25.0% (226 hits / 904 lookups); 56 more read by the GPU over PCIe or from another GPU (5.8% of all 960 routed)
+strata serve: decode expert cache hit rate: 23.7% (213 hits / 900 lookups); 60 more read by the GPU over PCIe or from another GPU (6.2% of all 960 routed)
+strata serve: decode expert cache hit rate: 23.3% (349 hits / 1501 lookups); 99 more read by the GPU over PCIe or from another GPU (6.2% of all 1600 routed)
+strata serve: decode expert cache hit rate: 31.1% (1043 hits / 3351 lookups); 169 more read by the GPU over PCIe or from another GPU (4.8% of all 3520 routed)
+strata serve: decode expert cache hit rate: 23.2% (358 hits / 1541 lookups); 59 more read by the GPU over PCIe or from another GPU (3.7% of all 1600 routed)
+
+=== A — the first five hit-rate lines
+strata serve: decode expert cache hit rate: 25.0% (226 hits / 904 lookups); 56 more read by the GPU over PCIe or from another GPU (5.8% of all 960 routed)
+strata serve: decode expert cache hit rate: 45.9% (423 hits / 922 lookups); 38 more read by the GPU over PCIe or from another GPU (4.0% of all 960 routed)
+strata serve: decode expert cache hit rate: 58.5% (912 hits / 1558 lookups); 42 more read by the GPU over PCIe or from another GPU (2.6% of all 1600 routed)
+strata serve: decode expert cache hit rate: 49.3% (1680 hits / 3409 lookups); 111 more read by the GPU over PCIe or from another GPU (3.2% of all 3520 routed)
+strata serve: decode expert cache hit rate: 72.5% (1158 hits / 1598 lookups); 2 more read by the GPU over PCIe or from another GPU (0.1% of all 1600 routed)
+
+=== C — the first five hit-rate lines
+strata serve: decode expert cache hit rate: 25.0% (226 hits / 904 lookups); 56 more read by the GPU over PCIe or from another GPU (5.8% of all 960 routed)
+strata serve: decode expert cache hit rate: 45.9% (423 hits / 922 lookups); 38 more read by the GPU over PCIe or from another GPU (4.0% of all 960 routed)
+strata serve: decode expert cache hit rate: 58.5% (912 hits / 1558 lookups); 42 more read by the GPU over PCIe or from another GPU (2.6% of all 1600 routed)
+strata serve: decode expert cache hit rate: 49.3% (1680 hits / 3409 lookups); 111 more read by the GPU over PCIe or from another GPU (3.2% of all 3520 routed)
+strata serve: decode expert cache hit rate: 72.5% (1158 hits / 1598 lookups); 2 more read by the GPU over PCIe or from another GPU (0.1% of all 1600 routed)

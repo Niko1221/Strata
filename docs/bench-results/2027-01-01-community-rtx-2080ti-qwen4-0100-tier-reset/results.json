@@ -1,0 +1,310 @@
+{
+ "schema": "community-tier-reset-report-1",
+ "date": "2027-01-01",
+ "units": {
+  "tok_s": "completion_tokens / wall_seconds (includes ttft)",
+  "warm_decode_tok_s": "completion_tokens / (wall_seconds - ttft_seconds), the B_sicak_200 request of q4-uzun.py",
+  "prefill_tok_s": "prompt_tokens / wall_seconds, cold 1-token request (A_cold_1tok)",
+  "expert_cache_hit_rate": "decode expert cache hit rate, the engine's own per-request log line"
+ },
+ "rig": {
+  "gpu_engine": "NVIDIA GeForce RTX 2080 Ti, 11264 MiB (device 1)",
+  "gpu_other": "NVIDIA GeForce RTX 3050, 6144 MiB (device 0, not used by the engine)",
+  "driver": "610.88",
+  "cpu": "Intel(R) Xeon(R) W-2145 CPU @ 3.70GHz",
+  "threads": 16,
+  "ram_gib_host": 128,
+  "ram_gib_wsl": 62,
+  "os": "Windows 11 Pro for Workstations, WSL2 (Ubuntu 24.04 LTS, kernel 6.18.58.1-microsoft-standard-WSL2)"
+ },
+ "model": {
+  "name": "qwen4-35b-a3b-q4km",
+  "quant": "Q4_K_M",
+  "context": 131072,
+  "parallel": 1,
+  "kv": "int8, 16384 of 131072 cells resident (--kv-resident auto)",
+  "lookup_max_t": 4,
+  "expert_cache_slots": 2434,
+  "expert_cache_slots_of": 10240,
+  "expert_profile": "expert-profile-40x256.bin (built 2026-12-04, not rewritten by the 0.1.100 update)",
+  "adaptive_tier": "#4870 mid-coverage: every 4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92 (same line in A, B, C logs)"
+ },
+ "rows": {
+  "A": {
+   "engine": "0.1.99",
+   "terminal": "0.2.47",
+   "settings": "default",
+   "engine_start": "2027-01-01 17:47:11",
+   "gate_10_questions": {
+    "correct": 10,
+    "of": 10,
+    "cjk_chars": 0,
+    "tool_call_ok": true,
+    "image_ok": true,
+    "median_tok_s": 85.73,
+    "long_run_tok_s": [
+     78.34,
+     93.12
+    ]
+   },
+   "prefill": {
+    "4k": [
+     1991.0,
+     1941.1,
+     1924.2
+    ],
+    "4k_median": 1941.1,
+    "16k": [
+     2652.3,
+     2611.2,
+     2581.1
+    ],
+    "16k_median": 2611.2
+   },
+   "warm_decode": {
+    "4k": [
+     96.6,
+     123.2,
+     121.7
+    ],
+    "4k_median": 121.7,
+    "16k": [
+     124.1,
+     112.4,
+     122.9
+    ],
+    "16k_median": 122.9,
+    "4k_ttft_s": [
+     0.068,
+     0.084,
+     0.085
+    ],
+    "16k_ttft_s": [
+     0.068,
+     0.086,
+     0.081
+    ]
+   },
+   "expert_cache_hit_rate_pct": {
+    "per_request_median": 78.0,
+    "weighted": 77.5,
+    "first_six_requests": [
+     25.0,
+     45.9,
+     58.5,
+     49.3,
+     72.5,
+     78.1
+    ]
+   },
+   "tier_reset_lines_in_log": 0
+  },
+  "B": {
+   "engine": "0.1.100",
+   "terminal": "0.2.48",
+   "settings": "default",
+   "engine_start": "2027-01-01 17:52:14",
+   "gate_10_questions": {
+    "correct": 10,
+    "of": 10,
+    "cjk_chars": 0,
+    "tool_call_ok": true,
+    "image_ok": true,
+    "median_tok_s": 79.37,
+    "long_run_tok_s": [
+     68.78,
+     89.96
+    ]
+   },
+   "prefill": {
+    "4k": [
+     1906.8,
+     1753.9,
+     1635.1
+    ],
+    "4k_median": 1753.9,
+    "16k": [
+     2511.5,
+     2446.2,
+     2432.6
+    ],
+    "16k_median": 2446.2
+   },
+   "warm_decode": {
+    "4k": [
+     95.0,
+     87.6,
+     85.6
+    ],
+    "4k_median": 87.6,
+    "16k": [
+     89.0,
+     87.9,
+     90.7
+    ],
+    "16k_median": 89.0,
+    "4k_ttft_s": [
+     0.088,
+     2.373,
+     2.374
+    ],
+    "16k_ttft_s": [
+     0.103,
+     0.091,
+     0.09
+    ]
+   },
+   "expert_cache_hit_rate_pct": {
+    "per_request_median": 43.4,
+    "weighted": 64.7,
+    "first_six_requests": [
+     25.0,
+     23.7,
+     23.3,
+     31.1,
+     23.2,
+     73.3
+    ]
+   },
+   "tier_reset_lines_in_log": 25
+  },
+  "B2": {
+   "engine": "0.1.100",
+   "terminal": "0.2.48",
+   "settings": "default (repeat of B, same process profile)",
+   "engine_start": "2027-01-01 18:26:42",
+   "gate_10_questions": {
+    "correct": 10,
+    "of": 10,
+    "cjk_chars": 0,
+    "tool_call_ok": true,
+    "image_ok": true,
+    "median_tok_s": 79.4,
+    "long_run_tok_s": [
+     70.59,
+     88.21
+    ]
+   },
+   "prefill": {
+    "4k": [
+     1906.0,
+     1704.6,
+     1723.9
+    ],
+    "4k_median": 1723.9,
+    "16k": [
+     2501.4,
+     2444.4,
+     2448.2
+    ],
+    "16k_median": 2448.2
+   },
+   "warm_decode": {
+    "4k": [
+     95.0,
+     93.5,
+     93.8
+    ],
+    "4k_median": 93.8,
+    "16k": [
+     84.9,
+     86.2,
+     90.1
+    ],
+    "16k_median": 86.2,
+    "4k_ttft_s": [
+     0.092,
+     2.36,
+     2.309
+    ],
+    "16k_ttft_s": [
+     0.121,
+     0.1,
+     0.115
+    ]
+   },
+   "expert_cache_hit_rate_pct": {
+    "per_request_median": 40.2,
+    "weighted": 64.0,
+    "first_six_requests": [
+     27.9,
+     22.5,
+     25.0,
+     23.7,
+     23.3,
+     31.3
+    ]
+   },
+   "tier_reset_lines_in_log": 27
+  },
+  "C": {
+   "engine": "0.1.100",
+   "terminal": "0.2.48",
+   "settings": "STRATA_Q4_TIER_RESET=0",
+   "engine_start": "2027-01-01 18:49:25",
+   "gate_10_questions": {
+    "correct": 10,
+    "of": 10,
+    "cjk_chars": 0,
+    "tool_call_ok": true,
+    "image_ok": true,
+    "median_tok_s": 91.97,
+    "long_run_tok_s": [
+     81.74,
+     102.21
+    ]
+   },
+   "prefill": {
+    "4k": [
+     1982.9,
+     1970.6,
+     1947.1
+    ],
+    "4k_median": 1970.6,
+    "16k": [
+     2652.7,
+     2574.3,
+     2570.1
+    ],
+    "16k_median": 2574.3
+   },
+   "warm_decode": {
+    "4k": [
+     105.7,
+     116.7,
+     128.3
+    ],
+    "4k_median": 116.7,
+    "16k": [
+     127.2,
+     121.2,
+     126.8
+    ],
+    "16k_median": 126.8,
+    "4k_ttft_s": [
+     0.101,
+     2.233,
+     2.19
+    ],
+    "16k_ttft_s": [
+     0.097,
+     0.098,
+     0.093
+    ]
+   },
+   "expert_cache_hit_rate_pct": {
+    "per_request_median": 76.7,
+    "weighted": 78.1,
+    "first_six_requests": [
+     25.0,
+     45.9,
+     58.5,
+     49.3,
+     72.5,
+     77.8
+    ]
+   },
+   "tier_reset_lines_in_log": 0
+  }
+ }
+}
