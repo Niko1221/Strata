@@ -42,10 +42,20 @@ enum TiledKind : int {
     kQ2K   = 4, // in-place d_ptr (1344 B / 16x256, 0 B overhead)
     kIQ4XS = 5, // in-place d_ptr (2176 B / 16x256, 0 B overhead)
     kR4    = 6, // evictable d_repack shadow (2240 B / 16x256, 2.8% smaller than row-major R4)
+    kIQ1M  = 7, // in-place d_ptr (896 B / 16x256, 0 B overhead)
+    kIQ2XXS= 8, // in-place d_ptr (1056 B / 16x256, 0 B overhead)
+    kIQ2XS = 9, // in-place d_ptr (1184 B / 16x256, 0 B overhead)
+    kIQ2S  = 10,// in-place d_ptr (1312 B / 16x256, 0 B overhead)
+    kIQ3XXS= 11,// in-place d_ptr (1568 B / 16x256, 0 B overhead)
+    kIQ3S  = 12,// in-place d_ptr (1760 B / 16x256, 0 B overhead)
 };
 
+inline bool is_iq_tiled(int kind) noexcept {
+    return kind >= kIQ1M && kind <= kIQ3S;
+}
+
 inline bool is_inplace_tiled(int kind) noexcept {
-    return kind >= kQ4K && kind <= kIQ4XS;
+    return (kind >= kQ4K && kind <= kIQ4XS) || is_iq_tiled(kind);
 }
 
 inline int tiled_kind_for_qtype(int qtype) noexcept {
@@ -55,6 +65,12 @@ inline int tiled_kind_for_qtype(int qtype) noexcept {
     case 11: return kQ3K;
     case 10: return kQ2K;
     case 23: return kIQ4XS;
+    case 29: return kIQ1M;
+    case 16: return kIQ2XXS;
+    case 17: return kIQ2XS;
+    case 22: return kIQ2S;
+    case 18: return kIQ3XXS;
+    case 21: return kIQ3S;
     default: return kNone;
     }
 }
@@ -113,6 +129,12 @@ inline size_t tiled_chunk_bytes(int kind) noexcept {
     case kQ2K:   return sizeof(Q2KTiledChunk);
     case kIQ4XS: return sizeof(IQ4XSTiledChunk);
     case kR4:    return sizeof(R4TiledChunk);
+    case kIQ1M:   return 896u;
+    case kIQ2XXS: return 1056u;
+    case kIQ2XS:  return 1184u;
+    case kIQ2S:   return 1312u;
+    case kIQ3XXS: return 1568u;
+    case kIQ3S:   return 1760u;
     default:     return 0u;
     }
 }
@@ -120,6 +142,7 @@ inline size_t tiled_chunk_bytes(int kind) noexcept {
 namespace detail {
 
 using strata::glimmer::tc16::Q81Block;
+using strata::glimmer::tc16::apply_sign_nib4;
 using strata::glimmer::tc16::mma_s8_m16n8k16;
 using strata::glimmer::tc16::mma_s8_m16n8k32;
 using strata::glimmer::tc16::tc16_dp4a;
@@ -1845,6 +1868,14 @@ __device__ __forceinline__ void q2k_tiled_chunk_mma(
 #endif
 }
 
+} // namespace detail
+
+#define GLIMMER_TILED_SM86_INCLUDED_IQ
+#include "glimmer_tiled_iq_sm86.cuh"
+#undef GLIMMER_TILED_SM86_INCLUDED_IQ
+
+namespace detail {
+
 // ============================================================================
 // 11. Stage 2 Unified Direct / Split-K / Intra-CTA Split-K / FFN_GU TC Kernels
 // ============================================================================
@@ -1917,6 +1948,18 @@ __global__ void __launch_bounds__(NWARPS * 32) k_gen_tiled_tc(
                 q3k_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, acc, lane, g, tig);
             } else if constexpr (KIND == kQ2K) {
                 q2k_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, sxs16, acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ1M) {
+                iq1m_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ2XXS) {
+                iq2xxs_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ2XS) {
+                iq2xs_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ2S) {
+                iq2s_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ3XXS) {
+                iq3xxs_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ3S) {
+                iq3s_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, acc, lane, g, tig);
             }
         }
         __syncthreads();
@@ -2004,6 +2047,18 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_gen_tiled_intra_sk(
                 q3k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
             } else if constexpr (KIND == kQ2K) {
                 q2k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], u.act.sxs16[wk], acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ1M) {
+                iq1m_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ2XXS) {
+                iq2xxs_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ2XS) {
+                iq2xs_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ2S) {
+                iq2s_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ3XXS) {
+                iq3xxs_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ3S) {
+                iq3s_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
             }
         }
         __syncthreads();
@@ -2922,6 +2977,24 @@ inline bool launch_repack_to_tiled(
     case kIQ4XS:
         detail::k_repack_iq4xs_to_tiled<<<g, 32, 0, s>>>(static_cast<const uint8_t*>(src), static_cast<IQ4XSTiledChunk*>(dst), K, N);
         return cudaGetLastError() == cudaSuccess;
+    case kIQ1M:
+        detail::k_repack_iq1m_to_tiled<<<g, 32, 0, s>>>(static_cast<const uint8_t*>(src), static_cast<IQ1MTiledChunk*>(dst), K, N);
+        return cudaGetLastError() == cudaSuccess;
+    case kIQ2XXS:
+        detail::k_repack_iq2xxs_to_tiled<<<g, 32, 0, s>>>(static_cast<const uint8_t*>(src), static_cast<IQ2XXSTiledChunk*>(dst), K, N);
+        return cudaGetLastError() == cudaSuccess;
+    case kIQ2XS:
+        detail::k_repack_iq2xs_to_tiled<<<g, 32, 0, s>>>(static_cast<const uint8_t*>(src), static_cast<IQ2XSTiledChunk*>(dst), K, N);
+        return cudaGetLastError() == cudaSuccess;
+    case kIQ2S:
+        detail::k_repack_iq2s_to_tiled<<<g, 32, 0, s>>>(static_cast<const uint8_t*>(src), static_cast<IQ2STiledChunk*>(dst), K, N);
+        return cudaGetLastError() == cudaSuccess;
+    case kIQ3XXS:
+        detail::k_repack_iq3xxs_to_tiled<<<g, 32, 0, s>>>(static_cast<const uint8_t*>(src), static_cast<IQ3XXSTiledChunk*>(dst), K, N);
+        return cudaGetLastError() == cudaSuccess;
+    case kIQ3S:
+        detail::k_repack_iq3s_to_tiled<<<g, 32, 0, s>>>(static_cast<const uint8_t*>(src), static_cast<IQ3STiledChunk*>(dst), K, N);
+        return cudaGetLastError() == cudaSuccess;
     default: return false;
     }
 }
@@ -2948,7 +3021,7 @@ inline bool launch_gen_tiled_tc_impl(
     const int chunks = K >> 8;
 
     if (N <= 8192 && chunks >= 12 && part_buf != nullptr && (N & 3) == 0) {
-        int sk = (chunks >= 48) ? 5 : ((N <= 5120) ? 4 : 3);
+        int sk = (N <= 512 && chunks >= 16) ? 7 : ((chunks >= 48) ? 5 : ((N <= 5120) ? 4 : 3));
         while (sk > 1 && part_floats < static_cast<size_t>(sk) * static_cast<size_t>(T) * static_cast<size_t>(N)) --sk;
         if (sk > 1) {
             if (T <= 8) {
@@ -3026,6 +3099,27 @@ inline bool launch_gen_tiled_ffn_gu_impl(
     return cudaGetLastError() == cudaSuccess;
 }
 
+template <int KIND, int MODE, typename ChunkT>
+inline bool launch_iq_tiled_gemv_impl(
+    const void* W, const void* X_q8_1, float* Y, int K, int N, int T, cudaStream_t s) {
+    (void)MODE;
+    if (!W || !X_q8_1 || !Y || K <= 0 || N <= 0 || T <= 0 || (K & 255) != 0 || (N & 15) != 0) return false;
+    const auto* wt = static_cast<const ChunkT*>(W);
+    const auto* xq = static_cast<const detail::Q81Block*>(X_q8_1);
+    const int nb32 = K >> 5;
+    const unsigned n_tiles = static_cast<unsigned>(N >> 4);
+    for (int t = 0; t < T; ++t) {
+        const auto* xt = xq + static_cast<size_t>(t) * nb32;
+        float* yt = Y + static_cast<size_t>(t) * N;
+        if (N >= 32768) {
+            detail::k_iq_tiled_gemv_t1<KIND, ChunkT, 2><<<n_tiles, 64, 0, s>>>(wt, xt, yt, K, N);
+        } else {
+            detail::k_iq_tiled_gemv_t1<KIND, ChunkT, 4><<<n_tiles, 128, 0, s>>>(wt, xt, yt, K, N);
+        }
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 inline bool launch_tiled_tc(
     int kind, const void* W, const void* X_q8_1, float* Y,
     float* part_buf, size_t part_floats,
@@ -3036,6 +3130,12 @@ inline bool launch_tiled_tc(
     case kQ3K:   return launch_gen_tiled_tc_impl<kQ3K, 0, Q3KTiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
     case kQ2K:   return launch_gen_tiled_tc_impl<kQ2K, 0, Q2KTiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
     case kIQ4XS: return launch_gen_tiled_tc_impl<kIQ4XS, 0, IQ4XSTiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
+    case kIQ1M:   return launch_gen_tiled_tc_impl<kIQ1M, 0, IQ1MTiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
+    case kIQ2XXS: return launch_gen_tiled_tc_impl<kIQ2XXS, 0, IQ2XXSTiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
+    case kIQ2XS:  return launch_gen_tiled_tc_impl<kIQ2XS, 0, IQ2XSTiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
+    case kIQ2S:   return launch_gen_tiled_tc_impl<kIQ2S, 0, IQ2STiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
+    case kIQ3XXS: return launch_gen_tiled_tc_impl<kIQ3XXS, 0, IQ3XXSTiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
+    case kIQ3S:   return launch_gen_tiled_tc_impl<kIQ3S, 0, IQ3STiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
     default:     return false;
     }
 }
@@ -3048,6 +3148,12 @@ inline bool launch_tiled_gemv(
     case kQ3K:   return launch_gen_tiled_gemv_impl<kQ3K, 0, Q3KTiledChunk>(W, X_q8_1, Y, K, N, T, s);
     case kQ2K:   return launch_gen_tiled_gemv_impl<kQ2K, 0, Q2KTiledChunk>(W, X_q8_1, Y, K, N, T, s);
     case kIQ4XS: return launch_gen_tiled_gemv_impl<kIQ4XS, 0, IQ4XSTiledChunk>(W, X_q8_1, Y, K, N, T, s);
+    case kIQ1M:   return launch_iq_tiled_gemv_impl<kIQ1M, 0, IQ1MTiledChunk>(W, X_q8_1, Y, K, N, T, s);
+    case kIQ2XXS: return launch_iq_tiled_gemv_impl<kIQ2XXS, 0, IQ2XXSTiledChunk>(W, X_q8_1, Y, K, N, T, s);
+    case kIQ2XS:  return launch_iq_tiled_gemv_impl<kIQ2XS, 0, IQ2XSTiledChunk>(W, X_q8_1, Y, K, N, T, s);
+    case kIQ2S:   return launch_iq_tiled_gemv_impl<kIQ2S, 0, IQ2STiledChunk>(W, X_q8_1, Y, K, N, T, s);
+    case kIQ3XXS: return launch_iq_tiled_gemv_impl<kIQ3XXS, 0, IQ3XXSTiledChunk>(W, X_q8_1, Y, K, N, T, s);
+    case kIQ3S:   return launch_iq_tiled_gemv_impl<kIQ3S, 0, IQ3STiledChunk>(W, X_q8_1, Y, K, N, T, s);
     default:     return false;
     }
 }
@@ -3175,6 +3281,24 @@ inline bool launch_dequant_tiled_any(
         return cudaGetLastError() == cudaSuccess;
     case kIQ4XS:
         detail::k_dequant_gen_tiled<kIQ4XS, 0, IQ4XSTiledChunk, DstT><<<blocks, 128, 0, s>>>(static_cast<const IQ4XSTiledChunk*>(W), dst, row0, tile_n, K);
+        return cudaGetLastError() == cudaSuccess;
+    case kIQ1M:
+        detail::k_dequant_iq_tiled<kIQ1M, IQ1MTiledChunk, DstT><<<blocks, 128, 0, s>>>(static_cast<const IQ1MTiledChunk*>(W), dst, row0, tile_n, K);
+        return cudaGetLastError() == cudaSuccess;
+    case kIQ2XXS:
+        detail::k_dequant_iq_tiled<kIQ2XXS, IQ2XXSTiledChunk, DstT><<<blocks, 128, 0, s>>>(static_cast<const IQ2XXSTiledChunk*>(W), dst, row0, tile_n, K);
+        return cudaGetLastError() == cudaSuccess;
+    case kIQ2XS:
+        detail::k_dequant_iq_tiled<kIQ2XS, IQ2XSTiledChunk, DstT><<<blocks, 128, 0, s>>>(static_cast<const IQ2XSTiledChunk*>(W), dst, row0, tile_n, K);
+        return cudaGetLastError() == cudaSuccess;
+    case kIQ2S:
+        detail::k_dequant_iq_tiled<kIQ2S, IQ2STiledChunk, DstT><<<blocks, 128, 0, s>>>(static_cast<const IQ2STiledChunk*>(W), dst, row0, tile_n, K);
+        return cudaGetLastError() == cudaSuccess;
+    case kIQ3XXS:
+        detail::k_dequant_iq_tiled<kIQ3XXS, IQ3XXSTiledChunk, DstT><<<blocks, 128, 0, s>>>(static_cast<const IQ3XXSTiledChunk*>(W), dst, row0, tile_n, K);
+        return cudaGetLastError() == cudaSuccess;
+    case kIQ3S:
+        detail::k_dequant_iq_tiled<kIQ3S, IQ3STiledChunk, DstT><<<blocks, 128, 0, s>>>(static_cast<const IQ3STiledChunk*>(W), dst, row0, tile_n, K);
         return cudaGetLastError() == cudaSuccess;
     default: return false;
     }

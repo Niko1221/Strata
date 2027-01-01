@@ -172,6 +172,9 @@ void test_defaults() {
     assert(f.tap_pinned_override == -1);
     assert(!f.disable_iq_repack);
     assert(!f.disable_sm86_tiled);
+    assert(!f.disable_sm86_iq_tiled);
+    assert(f.repack_reserve_mib == -1);
+    assert(!f.iq_repack_inplace_all);
     assert(f.fuse_q8_epi);
     assert(f.pf_q8tile);
     assert(f.nc_deq_mib == -1);
@@ -429,6 +432,51 @@ void test_sm86_tristate_and_int8_prefill() {
     assert(!fb.sm86_int8_prefill);
 }
 
+void test_sm86_iq_tiled_and_repack_flags() {
+    const EnvEntry env_on[] = {
+        {"GLIMMER_DISABLE_SM86_IQ_TILED", "1"},
+        {"GLIMMER_IQ_REPACK_INPLACE_ALL", "true"},
+        {"GLIMMER_REPACK_RESERVE_MIB", "512"},
+    };
+    const GlimmerRuntimeFlags f1 = GlimmerRuntimeFlags::from_env(make_lookup(env_on));
+    assert(f1.disable_sm86_iq_tiled);
+    assert(f1.iq_repack_inplace_all);
+    assert(f1.repack_reserve_mib == 512);
+
+    const EnvEntry env_off[] = {
+        {"GLIMMER_DISABLE_SM86_IQ_TILED", "0"},
+        {"GLIMMER_IQ_REPACK_INPLACE_ALL", "false"},
+        {"GLIMMER_REPACK_RESERVE_MIB", "64"},
+    };
+    const GlimmerRuntimeFlags f0 = GlimmerRuntimeFlags::from_env(make_lookup(env_off));
+    assert(!f0.disable_sm86_iq_tiled);
+    assert(!f0.iq_repack_inplace_all);
+    assert(f0.repack_reserve_mib == GlimmerRuntimeFlags::kMinRepackReserveMib);
+
+    const EnvEntry env_hi[] = {
+        {"GLIMMER_DISABLE_SM86_IQ_TILED", "maybe"},
+        {"GLIMMER_REPACK_RESERVE_MIB", "16384"},
+    };
+    const GlimmerRuntimeFlags fh = GlimmerRuntimeFlags::from_env(make_lookup(env_hi));
+    assert(!fh.disable_sm86_iq_tiled);
+    assert(fh.repack_reserve_mib == GlimmerRuntimeFlags::kMaxRepackReserveMib);
+
+    const EnvEntry env_bad[] = {{"GLIMMER_REPACK_RESERVE_MIB", "bad"}};
+    const GlimmerRuntimeFlags fb = GlimmerRuntimeFlags::from_env(make_lookup(env_bad));
+    assert(fb.repack_reserve_mib == -1);
+
+    GlimmerRuntimeFlags fn;
+    fn.repack_reserve_mib = -5;
+    fn.normalize();
+    assert(fn.repack_reserve_mib == -1);
+    fn.repack_reserve_mib = 0;
+    fn.normalize();
+    assert(fn.repack_reserve_mib == GlimmerRuntimeFlags::kMinRepackReserveMib);
+    fn.repack_reserve_mib = 99999;
+    fn.normalize();
+    assert(fn.repack_reserve_mib == GlimmerRuntimeFlags::kMaxRepackReserveMib);
+}
+
 void test_from_process_env_smoke() {
     const GlimmerRuntimeFlags f = GlimmerRuntimeFlags::from_process_env();
     assert(f.kv_splits_t1 >= 1 && f.kv_splits_t1 <= GlimmerRuntimeFlags::kMaxKvSplits);
@@ -448,6 +496,7 @@ int main() {
     test_legacy_presence_flags();
     test_prefill_mxfp8_tristate();
     test_sm86_tristate_and_int8_prefill();
+    test_sm86_iq_tiled_and_repack_flags();
     test_from_process_env_smoke();
     std::puts("glimmer_runtime_flags_test passed");
     return 0;
