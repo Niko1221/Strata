@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -73,6 +74,11 @@ inline bool kqp_spill_fast() noexcept {
     return kqp_spill_enabled() && !kqp_spill_exact();
 }
 
+// Opt in to bucket-local rotation for oversubscribed spill windows.
+inline bool kqp_spill_cohort_enabled() noexcept {
+    return kqp_env_on("STRATA_KQP_SPILL_COHORT");
+}
+
 /// Match discrete GPUs with finite VRAM (refuse cleanly on integrated/UMA or unknown 0-byte devices).
 /// Active whenever experts actually spill (live_gpu_slots < total_expert_pairs) on a discrete GPU,
 /// especially targeting 8 GB / 12 GB / 16 GB consumer cards.
@@ -85,6 +91,201 @@ inline bool kqp_spill_device_ok(bool discrete, uint64_t total_vram_bytes) noexce
 inline std::pair<int, int64_t> kqp_spill_slot_key(int waited, int64_t position, int64_t anchor_bucket) noexcept {
     return {waited >= 2 ? -waited : 0, std::llabs((position >> 7) - anchor_bucket)};
 }
+
+// The normal scheduler stops if a full proposal does not fit, including the first slot.
+// Only an oversubscribed cohort may shorten a draft to use the remaining rows.
+inline int kqp_fit_slot_extra(int cur_rows, int want_extra, int win_cap, bool cohort) noexcept {
+    if (cur_rows >= win_cap) return -1;
+    const int room = win_cap - cur_rows - 1;
+    return want_extra <= room ? want_extra : (cohort ? room : -1);
+}
+
+inline void kqp_spill_update_wait(std::vector<int>& wait, size_t n_slots,
+                                  const std::vector<int>& active_all,
+                                  const int* staged, int n_staged,
+                                  bool oversubscribed) {
+    if (wait.size() < n_slots) wait.assign(n_slots, 0);
+    if (!oversubscribed) {
+        for (size_t b = 0; b < n_slots; ++b) wait[b] = 0;
+        return;
+    }
+    std::vector<uint8_t> is_active(n_slots, 0);
+    for (int b : active_all) {
+        if (b >= 0 && (size_t) b < n_slots) {
+            is_active[(size_t) b] = 1;
+            ++wait[(size_t) b];
+        }
+    }
+    for (size_t b = 0; b < n_slots; ++b) {
+        if (!is_active[b]) wait[b] = 0;
+    }
+    for (int i = 0; i < n_staged; ++i) {
+        const int b = staged[i];
+        if (b >= 0 && (size_t) b < n_slots) wait[(size_t) b] = 0;
+    }
+}
+
+// Rotate groups of nearby slots. Keep an unfinished group across speculative windows.
+// Changes take effect in commit() only after the window has executed successfully.
+struct KqpCohortScheduler {
+    std::vector<std::vector<int>> cohorts;
+    std::vector<int> last_active_sorted;
+    std::vector<int> pending;
+    std::vector<uint64_t> unserved;
+    size_t next_cohort = 0;
+
+    struct Plan {
+        std::vector<int> order;
+        std::vector<std::vector<int>> next_cohorts;
+        std::vector<int> next_active_sorted;
+        std::vector<int> cohort_pool;
+        size_t pick_ci = 0;
+        bool oversubscribed = false;
+        bool valid = false;
+    };
+
+    void reset() {
+        cohorts.clear();
+        last_active_sorted.clear();
+        pending.clear();
+        unserved.clear();
+        next_cohort = 0;
+    }
+
+    Plan plan(const std::vector<int>& active_slots, const std::vector<int64_t>& positions,
+              const std::vector<int>& /*wait*/, int win_cap) const {
+        Plan out;
+        if (win_cap <= 0 || active_slots.empty()) return out;
+        std::vector<int> active_sorted = active_slots;
+        std::sort(active_sorted.begin(), active_sorted.end());
+        out.valid = true;
+        if ((int) active_sorted.size() <= win_cap) {
+            out.order = std::move(active_sorted);
+            out.oversubscribed = false;
+            return out;
+        }
+        out.oversubscribed = true;
+        const bool rebuilt = (active_sorted != last_active_sorted) || cohorts.empty();
+        if (rebuilt) {
+            std::vector<int> ordered = active_sorted;
+            std::stable_sort(ordered.begin(), ordered.end(), [&](int a, int b) {
+                const int64_t ba = (a >= 0 && (size_t) a < positions.size()) ? (positions[(size_t) a] >> 7) : 0;
+                const int64_t bb = (b >= 0 && (size_t) b < positions.size()) ? (positions[(size_t) b] >> 7) : 0;
+                return ba != bb ? ba < bb : a < b;
+            });
+            const size_t m = ordered.size();
+            const size_t w = (size_t) win_cap;
+            const size_t g = m / w;
+            const size_t r = m % w;
+            std::vector<std::vector<int>> base;
+            base.reserve(g);
+            for (size_t k = 0; k < g; ++k) {
+                base.emplace_back(ordered.begin() + (std::ptrdiff_t) (k * w),
+                                  ordered.begin() + (std::ptrdiff_t) ((k + 1) * w));
+            }
+            if (r == 0) {
+                out.next_cohorts.reserve(g);
+                for (size_t k = 0; k < g; ++k) {
+                    auto c = base[k];
+                    std::sort(c.begin(), c.end());
+                    out.next_cohorts.push_back(std::move(c));
+                }
+            } else {
+                const size_t need = w - r;
+                std::vector<int> rem(ordered.begin() + (std::ptrdiff_t) (g * w), ordered.end());
+                out.next_cohorts.reserve(g * (g + 1));
+                for (size_t d = 0; d < g; ++d) {
+                    for (size_t k = 0; k < g; ++k) {
+                        auto c = base[k];
+                        std::sort(c.begin(), c.end());
+                        out.next_cohorts.push_back(std::move(c));
+                    }
+                    std::vector<int> tail = rem;
+                    tail.insert(tail.end(), base[d].end() - (std::ptrdiff_t) need, base[d].end());
+                    std::sort(tail.begin(), tail.end());
+                    out.next_cohorts.push_back(std::move(tail));
+                }
+            }
+            // Pick starting cohort maximizing (max_unserved, count_at_max, sum_unserved, -ci).
+            size_t best_ci = 0;
+            uint64_t best_max_u = 0;
+            size_t best_cnt_max = 0;
+            uint64_t best_sum_u = 0;
+            bool have_best = false;
+            for (size_t ci = 0; ci < out.next_cohorts.size(); ++ci) {
+                uint64_t mu = 0, su = 0;
+                for (int b : out.next_cohorts[ci]) {
+                    const uint64_t ub = (b >= 0 && (size_t) b < unserved.size()) ? unserved[(size_t) b] : 0;
+                    if (ub > mu) mu = ub;
+                    su += ub;
+                }
+                size_t cnt_max = 0;
+                for (int b : out.next_cohorts[ci]) {
+                    const uint64_t ub = (b >= 0 && (size_t) b < unserved.size()) ? unserved[(size_t) b] : 0;
+                    if (ub == mu) ++cnt_max;
+                }
+                if (!have_best || mu > best_max_u ||
+                    (mu == best_max_u && (cnt_max > best_cnt_max || (cnt_max == best_cnt_max && su > best_sum_u)))) {
+                    have_best = true;
+                    best_max_u = mu;
+                    best_cnt_max = cnt_max;
+                    best_sum_u = su;
+                    best_ci = ci;
+                }
+            }
+            out.pick_ci = best_ci;
+            out.cohort_pool = out.next_cohorts[best_ci];
+        } else {
+            out.next_cohorts = cohorts;
+            out.pick_ci = next_cohort % cohorts.size();
+            out.cohort_pool = !pending.empty() ? pending : cohorts[out.pick_ci];
+        }
+        out.next_active_sorted = active_sorted;
+        out.order.reserve(active_sorted.size());
+        out.order.insert(out.order.end(), out.cohort_pool.begin(), out.cohort_pool.end());
+        for (int b : active_sorted) {
+            if (!std::binary_search(out.cohort_pool.begin(), out.cohort_pool.end(), b)) out.order.push_back(b);
+        }
+        return out;
+    }
+
+    void commit(const Plan& p, const int* staged, int n_staged) {
+        if (!p.valid) return;
+        if (!p.oversubscribed) {
+            reset();
+            return;
+        }
+        int max_slot = -1;
+        for (int b : p.next_active_sorted) if (b > max_slot) max_slot = b;
+        if (max_slot >= 0 && (size_t) (max_slot + 1) > unserved.size()) {
+            unserved.resize((size_t) (max_slot + 1), 0);
+        }
+        std::vector<int> staged_sorted;
+        staged_sorted.reserve(n_staged > 0 ? (size_t) n_staged : 0u);
+        for (int i = 0; i < n_staged; ++i) staged_sorted.push_back(staged[i]);
+        std::sort(staged_sorted.begin(), staged_sorted.end());
+        for (int b : p.next_active_sorted) {
+            if (b < 0 || (size_t) b >= unserved.size()) continue;
+            if (std::binary_search(staged_sorted.begin(), staged_sorted.end(), b)) unserved[(size_t) b] = 0;
+            else ++unserved[(size_t) b];
+        }
+        cohorts = p.next_cohorts;
+        last_active_sorted = p.next_active_sorted;
+        std::vector<int> rem_in_cohort;
+        if (n_staged > 0) {
+            for (int b : p.cohort_pool) {
+                if (!std::binary_search(staged_sorted.begin(), staged_sorted.end(), b)) rem_in_cohort.push_back(b);
+            }
+        }
+        if (!rem_in_cohort.empty()) {
+            pending = std::move(rem_in_cohort);
+            next_cohort = p.pick_ci % cohorts.size();
+        } else {
+            pending.clear();
+            next_cohort = (p.pick_ci + 1) % cohorts.size();
+        }
+    }
+};
 
 /// True when `profile` is empty or matches the synthetic uniform placeholder written by setup/adopt
 /// (expert-major `(i % n_layers, i / n_layers)` or layer-major `(i / n_expert, i % n_expert)`).

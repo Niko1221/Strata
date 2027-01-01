@@ -53935,6 +53935,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KQP_SPILL_COHORT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/kqp_switches.hpp",
+     "line": 79,
+     "backend": "cuda-hip",
+     "fn": "kqp_env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-31",
+   "since": "unreleased",
+   "last_commit": "",
+   "last_date": "2026-12-31",
+   "status": "opt-in",
+   "owner": "serve",
+   "note": "Opt-in bucket-local cohort rotation in canonical slot-ID order for oversubscribed KQP spill windows; off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KQP_SPILL_EXACT",
    "backends": [
     "cuda-hip"
