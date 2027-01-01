@@ -90546,7 +90546,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "cuda-hip",
-   "note": "Default ON (=1) resets Q4 expert tier placement cleanly on conversation reset; =0 disables.",
+   "note": "Q4 tier reset follows STRATA_SPEC_FIXED when unset. 0 disables it and 1 requests a reset. Both the default and 1 skip resets with a RAM complement. Literal 2 also requests a same-layer exchange on single-device CUDA Q4 Lite with complete pinned coverage. If ineligible the complement reset stays skipped.",
    "retire_after": "",
    "retired_in": ""
   },

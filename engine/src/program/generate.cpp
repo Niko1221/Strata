@@ -34764,10 +34764,19 @@ int main(int argc, char** argv) {
                 if (!multi_gpu && xcache.slots() > 0 && !drive.d.usage.empty() &&
 #endif
                     host_res.size() == (size_t) (g.n_layers * g.n_expert)) {
+                    const char* reset_policy =
+                        ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_RESET");
                     const bool tier_reset_on = strata::core::tier_reset_wanted(
-                        ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_RESET"),
-                        ::strata::program::RuntimeConfig::value("STRATA_SPEC_FIXED"));
-                    if (tier_reset_on && srcp == &src && src.complement_ready()) {
+                        reset_policy, ::strata::program::RuntimeConfig::value("STRATA_SPEC_FIXED"));
+                    const bool needs_ram = tier_reset_on && srcp == &src && src.complement_ready();
+                    bool exchange_reset = false;
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    // Keep the #12835 bypass by default, including the existing explicit mode 1.
+                    exchange_reset = needs_ram && strata::core::resident_reset_requested(reset_policy) &&
+                                     src.gguf_mode() && src.complement_pinned() && src.exchange_capacity() > 0 &&
+                                     !strata::kernels::cpu::expert_layout().sk && !nib::any_on() && !fs_swap;
+#endif
+                    if (needs_ram && !exchange_reset) {
                         // #12835 / #12818: in resident-RAM complement mode (fs_swap), overwriting VRAM slots
                         // without exchanging displaced experts back into FileExpertSource's RAM complement
                         // orphans those experts from both VRAM and RAM, causing thousands of disk reads.
@@ -34826,6 +34835,14 @@ int main(int argc, char** argv) {
                                         break;
                                     }
                                 }
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                                std::vector<strata::core::ResidentResetSwap> moves;
+                                // A refused plan must never fall through to a file-backed refill.
+                                if (exchange_reset && all_ready) {
+                                    all_ready = strata::core::resident_reset_plan(host_res, tier_res0, g.n_expert, cur_slots,
+                                        [&](int64_t l, int64_t e) { return src.has_resident(l, e); }, moves);
+                                }
+#endif
                                 if (any_unmapped) {
                                     rebase_tier_snap();
                                 } else {
@@ -34842,7 +34859,36 @@ int main(int argc, char** argv) {
                                             return tb && xcache.fill_slot_blocking(f.slot, tb, terr, tbytes);
                                         };
                                         using strata::core::TierResetResult;
-                                        const auto result = strata::core::tier_reset_refill(tf, host_res, g.n_expert, copy);
+                                        const auto result = [&]() -> TierResetResult {
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                                            if (exchange_reset) {
+                                                // With full coverage, a GPU-only victim must replace the
+                                                // promoted expert in RAM before the next request can miss.
+                                                for (const auto& m : moves) {
+                                                    const size_t bytes = tlay.blob_bytes(m.layer, m.incoming);
+                                                    const bool ok = strata::core::resident_reset_swap(m, src,
+                                                        [&](int32_t slot, uint8_t* p) {
+                                                            return cudaMemcpy(p, xcache.device_slot(slot), bytes,
+                                                                              cudaMemcpyDeviceToHost) == cudaSuccess;
+                                                        },
+                                                        [&](int32_t slot, const uint8_t* p) {
+                                                            return xcache.fill_slot_blocking(slot, p, terr, bytes);
+                                                        },
+                                                        [&](int32_t dst, int32_t from) {
+                                                            return cudaMemcpy(xcache.device_slot(dst), xcache.device_slot(from),
+                                                                              bytes, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                                                        });
+                                                    if (!ok) {
+                                                        std::fprintf(stderr, "strata serve: resident tier reset failed at layer %d slot %d\n",
+                                                                     m.layer, m.dst);
+                                                        return TierResetResult::unrecoverable;
+                                                    }
+                                                }
+                                                return TierResetResult::complete;
+                                            }
+#endif
+                                            return strata::core::tier_reset_refill(tf, host_res, g.n_expert, copy);
+                                        }();
                                         if (result == TierResetResult::unrecoverable) {
                                             std::printf("ERR q4 tier reset: cannot restore expert weights after a failed refill\n");
                                             std::fflush(stdout);
