@@ -1,16 +1,17 @@
-// dp4a for RDNA1 (gfx1010 / gfx1012): the signed four-lane byte dot product, c + sum_k (signed byte k of a) * (signed byte k of b),
-// accumulated modulo 2^32, with the same semantics as STRATA_DP4A in kernels/dp4a.hpp.  These chips have no dot instruction.
+// dp4a for RDNA1 (gfx1010 / gfx1011 / gfx1012): the signed four-lane byte dot product, c + sum_k (signed byte k of a) * (signed byte k of b),
+// accumulated modulo 2^32, with the same semantics as STRATA_DP4A in kernels/dp4a.hpp.  gfx1010 has no dot instruction (gfx1011 /
+// gfx1012 reach this only with -DSTRATA_GFX1012_SDWA_DOT or without the sdot4 builtin; intrinsics.hpp).
 //
 // The body is plain integer C++ (plus empty asm statements as fusion barriers).  The AMDGPU back end turns the byte extractions into
 // sub-dword (SDWA) operand selects of the 24-bit integer multiply and adds the products with three-input adds; a and b may be the
-// same register and c is only an input.  No dot instruction is used.  The function exists only when compiling for gfx1010 or gfx1012.
+// same register and c is only an input.  No dot instruction is used.  The function exists only when compiling for gfx1010, gfx1011 or gfx1012.
 //
 // intrinsics.hpp calls this from its gfx1010 / gfx1012 branch.
 #pragma once
 
 #include <cstdint>
 
-#if defined(__gfx1010__) || defined(__gfx1012__)
+#if defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__)
 
 namespace strata::hip_compat {
 
