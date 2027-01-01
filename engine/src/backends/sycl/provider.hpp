@@ -144,9 +144,10 @@ constexpr DispatchPolicy resolve_policy(const DeviceSnapshot& d) noexcept {
 
 constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noexcept {
     const auto policy = resolve_policy(d);
-    const bool ready = policy.family != DeviceFamily::unsupported && d.xe_cores > 0;
-    const auto max_tier = !ready ? backends::OptimizationTier::portable :
-        (policy.tla_bmg_eligible || policy.esimd_i8_eligible)
+    const bool ready = policy.family != DeviceFamily::unsupported && d.xe_cores > 0 && d.memory_bytes > 0;
+    const auto max_tier = (!ready || policy.family == DeviceFamily::igpu_legacy)
+        ? backends::OptimizationTier::portable
+        : (policy.tla_bmg_eligible || policy.esimd_i8_eligible)
             ? backends::OptimizationTier::device
             : backends::OptimizationTier::family;
     const execution::DeviceLimits limits{
@@ -164,7 +165,10 @@ constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noe
         limits,
         d.integrated || policy.family == DeviceFamily::igpu_xe2 || policy.family == DeviceFamily::igpu_legacy,
     };
-    const backends::Nvfp4Capabilities nvfp4{ready, false, false, ready, false};
+    const bool nvfp4_ok = ready && (policy.family == DeviceFamily::battlemage ||
+                                    policy.family == DeviceFamily::igpu_xe2 ||
+                                    policy.family == DeviceFamily::alchemist);
+    const backends::Nvfp4Capabilities nvfp4{nvfp4_ok, false, false, nvfp4_ok, false};
     return {
         caps,
         d.target_name,
@@ -181,13 +185,22 @@ constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noe
 constexpr backends::ProviderContract to_provider_contract(const DeviceSnapshot& d) noexcept {
     const auto profile = snapshot_profile(d);
     const auto policy = resolve_policy(d);
-    const bool ready = policy.family != DeviceFamily::unsupported && d.xe_cores > 0;
-    return {
-        backends::BackendKind::sycl,
-        profile,
-        backends::make_operations(ready, ready, ready, ready, ready, ready,
-                                  profile.max_tier, execution::Quality::bitwise, ready),
-    };
+    const bool ready = policy.family != DeviceFamily::unsupported && d.xe_cores > 0 && d.memory_bytes > 0;
+    const bool hybrid_ok = ready && !policy.igpu_conservative_chunks;
+    const auto fam_cap = profile.max_tier == backends::OptimizationTier::portable
+                             ? backends::OptimizationTier::portable
+                             : backends::OptimizationTier::family;
+    const auto esimd_tier = policy.esimd_i8_eligible ? profile.max_tier : fam_cap;
+    const auto quality = ready ? execution::Quality::bitwise : execution::Quality::unchecked;
+    const std::array<backends::OperationSupport, backends::kOperationCount> ops{{
+        {backends::OperationKind::moe,        ready, profile.max_tier, quality, hybrid_ok},
+        {backends::OperationKind::projection, ready, esimd_tier,       quality, hybrid_ok},
+        {backends::OperationKind::recurrence, ready, backends::OptimizationTier::portable, quality, hybrid_ok},
+        {backends::OperationKind::attention,  ready, fam_cap,          quality, hybrid_ok},
+        {backends::OperationKind::lm_head,    ready, esimd_tier,       quality, hybrid_ok},
+        {backends::OperationKind::norms_rope, ready, backends::OptimizationTier::portable, quality, hybrid_ok},
+    }};
+    return {backends::BackendKind::sycl, profile, ops};
 }
 
 } // namespace strata::sycl_provider
