@@ -1159,6 +1159,30 @@ class ConvCacheLog:
         st["refused_total"] += 1
         st["last_refused"] = reason
 
+    # Glimmer logs a rounded usage snapshot on park; a restore only reports matching tokens.
+    GLIMMER_PARK = re.compile(
+        r"\[glimmer\] slot_cache parked ([0-9]{1,10}) tokens \(([0-9]{1,10}(?:\.[0-9]{1,6})?) MiB used / "
+        r"([0-9]{1,10}(?:\.[0-9]{1,6})?) MiB budget, entries=([0-9]{1,10})\)")
+    GLIMMER_RESTORE = re.compile(
+        r"\[glimmer\] slot_cache restored ([0-9]{1,10})/([0-9]{1,10}) tokens from host RAM \(swa_oldest=-?[0-9]{1,12}\)")
+
+    def _glimmer_line(self, line: str, now: float) -> None:
+        st = self.state
+        m = self.GLIMMER_PARK.fullmatch(line)
+        if m:
+            tokens, used, budget, entries = int(m[1]), float(m[2]), float(m[3]), int(m[4])
+            if tokens <= 0 or entries <= 0 or not (0 <= used <= budget) or budget < 1:
+                return
+            st["parks"] += 1
+            st["parked"], st["bytes"] = entries, round(used * 1048576)
+            self._log_budget_mib = round(budget)
+            st["last_event"], st["last_tokens"], st["last_at"] = "parked", tokens, now
+            return
+        m = self.GLIMMER_RESTORE.fullmatch(line)
+        if m and 0 < int(m[1]) <= int(m[2]):
+            st["restores"] += 1
+            st["last_event"], st["last_tokens"], st["last_at"] = "restored", int(m[1]), now
+
     def _ink_line(self, line: str, now: float) -> None:
         """One line of strata-inkling's serve loop (see INK_*): the same card, the same counters."""
         st = self.state
@@ -1246,6 +1270,9 @@ class ConvCacheLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
+            if line.startswith("[glimmer] slot_cache "):
+                self._glimmer_line(line, now)
+                continue
             if "[ink-serve]" in line:
                 self._ink_line(line, now)
                 continue

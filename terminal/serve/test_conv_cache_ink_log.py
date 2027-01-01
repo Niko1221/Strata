@@ -103,5 +103,44 @@ class NemochonkCard(unittest.TestCase):
                 self.assertEqual((st["last_event"], st["last_tokens"]), ("restored", 30772))
 
 
+class GlimmerCard(unittest.TestCase):
+    """#12931: Glimmer reports occupancy on park and matched/saved tokens on restore."""
+    PARK_A = "[glimmer] slot_cache parked 8276 tokens (265.5 MiB used / 8192.0 MiB budget, entries=1)\n"
+    PARK_B = "[glimmer] slot_cache parked 8302 tokens (531.1 MiB used / 8192.0 MiB budget, entries=2)\n"
+    RESTORE = "[glimmer] slot_cache restored 8276/8276 tokens from host RAM (swa_oldest=6229)\n"
+
+    def test_glimmer_events_reach_the_metrics_view(self):
+        st = poll(self.PARK_A, self.PARK_B, self.RESTORE)
+        view = conversation_cache_view({"slot_cache_mib": 8192}, [], {}, st)
+        self.assertEqual((view["parks"], view["restores"], view["parked"]), (2, 1, 2))
+        self.assertTrue(view["enabled"])
+        self.assertEqual((view["last_event"], view["last_tokens"]), ("restored", 8276))
+        self.assertEqual((view["budget_mib"], view["bytes"]), (8192, round(531.1 * 1048576)))
+        self.assertIsNone(view["slots"])  # entries is current occupancy, not capacity
+        self.assertEqual(conversation_cache_view({}, [], {}, st)["budget_mib"], 8192)
+        self.assertEqual(conversation_cache_view({"slot_cache_mib": 4096}, [], {}, st)["budget_mib"], 4096)
+
+    def test_split_restore_counts_the_matched_prefix_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text(self.PARK_A + self.PARK_B, encoding="utf-8")
+            reader = ConvCacheLog()
+            before = reader.poll(str(log), 0)
+            with log.open("a", encoding="utf-8") as f:
+                f.write("[glimmer] slot_cache restored 6732/8276 tokens from host RAM (swa_oldest=")
+            self.assertEqual(reader.poll(str(log), 0), before)
+            with log.open("a", encoding="utf-8") as f:
+                f.write("6229)\n")
+            after = reader.poll(str(log), 0)
+            self.assertEqual((after["parks"], after["restores"], after["last_tokens"]), (2, 1, 6732))
+            self.assertEqual((after["parked"], after["bytes"]), (2, before["bytes"]))
+            self.assertEqual(reader.poll(str(log), 0), after)
+
+    def test_invalid_glimmer_records_are_ignored(self):
+        st = poll(self.PARK_A.replace("265.5", "8192.1"), self.PARK_B.replace("entries=2", "entries=0"),
+                  self.RESTORE.replace("8276/8276", "8277/8276"), self.RESTORE.replace("8276/8276", "0/8276"))
+        self.assertEqual(st, poll())
+
+
 if __name__ == "__main__":
     unittest.main()
