@@ -4,7 +4,7 @@ import { tr, localeTag } from '../lib/i18n';
 import { requestStatus, completed } from '../lib/monitor-display';
 import { hasReading } from '../lib/monitor-hardware';
 import { requestSummary } from '../lib/monitor-summary';
-import type { MonitorState, ServeRequest } from '../lib/types';
+import type { ApiKeyMetrics, MonitorState, QueueEntry, ServeRequest } from '../lib/types';
 import { Bar, Btn, Icon, Select } from './ui';
 
 const number = (n?: number | null, digits = 0) =>
@@ -34,10 +34,12 @@ export function MonitorRequests({
     : 0;
   const rows = filtered.slice(offset, offset + limit);
   const hit = rows.some((r) => hasReading(r.hitRate) || hasReading(r.pcieShare));
+  const hasClients = rows.some((r) => !!r.client && r.client !== 'Native engine');
   const options = ['Error', 'Stopped', 'Max tokens'].filter((status) => filter === status || requests.some((r) => requestStatus(r) === status));
   const cols = [
     'Time',
     'Status',
+    ...(hasClients ? ['Client'] : []),
     ...(multiple ? ['Model'] : []),
     'Prompt',
     'Reused',
@@ -97,6 +99,7 @@ export function MonitorRequests({
                 <span className="request-status" data-status={status}>
                   {tr(status)}
                 </span>,
+                ...(hasClients ? [r.client || '—'] : []),
                 ...(multiple ? [r.model] : []),
                 number(r.tokensIn),
                 number(r.cachedTokens),
@@ -301,5 +304,121 @@ export function MonitorCaches({ data }: { data: MonitorState }) {
         </details>
       )}
     </>
+  );
+}
+
+/** G-33 (#10258, #11627, #11634): Active client & waiting request queue table in arrival order. */
+export function MonitorQueue({
+  entries,
+  omitted = 0,
+  multiple = false,
+}: {
+  entries: QueueEntry[];
+  omitted?: number;
+  multiple?: boolean;
+}) {
+  if (!entries.length && omitted <= 0) return null;
+  const waitingCount = entries.filter((e) => e.state === 'queued').length + omitted;
+  return (
+    <section className="st-card monitor-queue" aria-label={tr('Active clients and waiting queue')}>
+      <div className="mon-row">
+        <h2>
+          <Icon name="layers" />
+          {tr('Active clients and waiting queue')}
+        </h2>
+        <span className="small muted">
+          {waitingCount > 0 ? tr('{0} waiting', [number(waitingCount)]) : tr('{0} active', [number(entries.length)])}
+        </span>
+      </div>
+      {entries.length > 0 && (
+        <table className="monitor-queue__table">
+          <thead>
+            <tr>
+              <th scope="col">#</th>
+              <th scope="col">{tr('Client')}</th>
+              {multiple && <th scope="col">{tr('Model')}</th>}
+              <th scope="col">{tr('State')}</th>
+              <th scope="col">{tr('Wait')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {entries.map((entry, idx) => (
+              <tr key={entry.id}>
+                <td className="num">{idx + 1}</td>
+                <td>{entry.client}</td>
+                {multiple && <td>{entry.model || '—'}</td>}
+                <td>
+                  <span className="request-status" data-status={entry.state === 'generating' ? 'Generating' : 'Waiting'}>
+                    {tr(entry.state === 'generating' ? 'Generating' : 'Waiting')}
+                  </span>
+                </td>
+                <td className="num">{hasReading(entry.waitMs) && (entry.waitMs ?? 0) >= 0 ? duration(entry.waitMs!) : '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {omitted > 0 && <p className="small muted">{tr('+{0} more waiting', [number(omitted)])}</p>}
+    </section>
+  );
+}
+
+/** G-34 (#7067 / V-10): Read-only per-API-key usage & slot limits card (display names / masked hints only, never raw keys). */
+export function MonitorApiKeys({ apiKeys }: { apiKeys: ApiKeyMetrics }) {
+  const { slots, entries, unlisted } = apiKeys;
+  if (!entries.length && !unlisted) return null;
+  const showSlots = hasReading(slots) || entries.some((e) => hasReading(e.limit) || hasReading(e.reserved));
+  const showTotals = entries.some((e) => hasReading(e.requests) || hasReading(e.tokensIn) || hasReading(e.tokensOut));
+  return (
+    <section className="st-card monitor-api-keys" aria-label={tr('API key usage')}>
+      <div className="mon-row">
+        <h2>
+          <Icon name="shield" />
+          {tr('API key usage')}
+        </h2>
+        {hasReading(slots) && <span className="small muted">{tr('{0} slots total', [number(slots)])}</span>}
+      </div>
+      <table className="monitor-api-keys__table">
+        <thead>
+          <tr>
+            <th scope="col">{tr('Key')}</th>
+            <th scope="col">{tr('Active')}</th>
+            {showSlots && <th scope="col">{tr('Limit')}</th>}
+            {showTotals && <th scope="col">{tr('Requests')}</th>}
+            {showTotals && <th scope="col">{tr('Prompt')}</th>}
+            {showTotals && <th scope="col">{tr('Output')}</th>}
+          </tr>
+        </thead>
+        <tbody>
+          {entries.map((entry) => (
+            <tr key={entry.name}>
+              <td>{entry.name}</td>
+              <td className="num">{number(entry.active)}</td>
+              {showSlots && (
+                <td className="num">
+                  {hasReading(entry.limit) ? number(entry.limit) : '—'}
+                  {hasReading(entry.reserved) && (entry.reserved ?? 0) > 0 && (
+                    <small className="muted"> · {tr('{0} reserved', [number(entry.reserved)])}</small>
+                  )}
+                </td>
+              )}
+              {showTotals && <td className="num">{number(entry.requests)}</td>}
+              {showTotals && <td className="num">{number(entry.tokensIn)}</td>}
+              {showTotals && <td className="num">{number(entry.tokensOut)}</td>}
+            </tr>
+          ))}
+          {unlisted && (
+            <tr>
+              <td className="muted">{tr('(other keys)')}</td>
+              <td className="num">{number(unlisted.active)}</td>
+              {showSlots && <td className="num">{hasReading(unlisted.limit) ? number(unlisted.limit) : '—'}</td>}
+              {showTotals && <td className="num">—</td>}
+              {showTotals && <td className="num">—</td>}
+              {showTotals && <td className="num">—</td>}
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </section>
   );
 }

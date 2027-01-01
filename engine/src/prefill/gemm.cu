@@ -2687,7 +2687,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             if (wi8_cached == nullptr && f16_bytes <= scr_bytes) {
                 const size_t entry_bytes = wi8_bytes + wsc_bytes;
                 size_t free_vram = 0, total_vram = 0;
+#if defined(STRATA_Q4_LITE) && defined(_WIN32)
+                // #12836: keep 4 GiB headroom on Windows WDDM so persistent W8A8 weight cache never pushes WDDM into paging mid-prefill.
+                const int64_t reserve = std::max<int64_t>(4ll << 30, (int64_t) vram_reserve_bytes());
+#else
                 const int64_t reserve = std::max<int64_t>(3ll << 30, (int64_t) vram_reserve_bytes());
+#endif
                 if (w8a8_used_ + (int64_t) entry_bytes <= w8a8_budget_ &&
                     cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
                     free_vram > entry_bytes + (size_t) reserve) {
@@ -2738,6 +2743,22 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 x_sc_ptr = reinterpret_cast<float*>(static_cast<uint8_t*>(w8a8_x_buf_) + x_i8_bytes);
             } else if (cur_epoch != 0) {
                 if (x_need > w8a8_x_cap_) {
+#ifdef STRATA_Q4_LITE
+                    // #12836: never call cudaStreamSynchronize + cudaFree + cudaMalloc mid-prefill once w8a8_x_buf_ is allocated
+                    // (can deadlock/stall Windows WDDM when m.copy & side_stream_ are active). Pre-size initial alloc to >= 16 MiB
+                    // (covers T<=4096, K<=4096) with VRAM headroom check; larger rare shapes fall back cleanly to scratch_.
+                    if (w8a8_x_buf_ == nullptr) {
+                        const size_t alloc = std::max<size_t>((x_need + 65535u) & ~size_t(65535u), (16ull << 20) + 65536u);
+                        size_t xf = 0, xt = 0;
+                        const size_t x_res = std::max<size_t>(2ull << 30, (size_t) vram_reserve_bytes());
+                        if (cudaMemGetInfo(&xf, &xt) == cudaSuccess && xf > alloc + x_res &&
+                            cudaMalloc(&w8a8_x_buf_, alloc) == cudaSuccess) {
+                            w8a8_x_cap_ = alloc;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                    }
+#else
                     if (w8a8_x_buf_) {
                         (void) cudaStreamSynchronize((cudaStream_t) stream_);
                         (void) cudaFree(w8a8_x_buf_);
@@ -2750,6 +2771,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     } else {
                         (void) cudaGetLastError();
                     }
+#endif
                 }
                 if (w8a8_x_buf_ != nullptr && w8a8_x_cap_ >= x_need) {
                     x_i8_ptr = static_cast<int8_t*>(w8a8_x_buf_);

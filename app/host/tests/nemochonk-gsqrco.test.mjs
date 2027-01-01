@@ -81,11 +81,11 @@ test('GSQ-RCO GGUFs use unified ncx pack-style flags (--vision / --vision-mode),
     assert.deepEqual(nemochonkPictureArgs(cfg, V, 'cpu'), ['--vision', V, '--vision-mode', 'cpu']);
     assert.deepEqual(nemochonkPictureArgs(cfg, V, 'gpu'), ['--vision', V, '--vision-mode', 'gpu']);
 
-    const syncedCpu = nemochonkVisionSync({ ...cfg, args: [...cfg.args, '--vision', V] }, card(16));
+    const syncedCpu = nemochonkVisionSync({ ...cfg, nemochonk_vision_device: 'cpu', args: [...cfg.args, '--vision', V] }, card(16));
     assert.equal(syncedCpu.nemochonk_vision_device, 'cpu');
     assert.deepEqual(syncedCpu.args.slice(4), ['--vision', V, '--vision-mode', 'cpu']);
 
-    const syncedGpu = nemochonkVisionSync({ ...cfg, args: [...cfg.args, '--vision', V] }, card(24));
+    const syncedGpu = nemochonkVisionSync({ ...cfg, args: [...cfg.args, '--vision', V] }, card(16));
     assert.equal(syncedGpu.nemochonk_vision_device, 'gpu');
     assert.deepEqual(syncedGpu.args.slice(4), ['--vision', V, '--vision-mode', 'gpu']);
   }

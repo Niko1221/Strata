@@ -62,9 +62,13 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   if (!paused && !updateWaiting && !runningJob && !stage) return null;
 
   const busy = !!runningJob;
-  const pct = typeof runningJob?.result?.install?.download?.percent === 'number'
-    ? Math.max(0, Math.min(100, Math.round(runningJob.result.install.download.percent)))
-    : null;
+  const phase = typeof runningJob?.progress?.phase === 'string' ? runningJob.progress.phase : '';
+  const postDownloadPhase = !!phase && phase !== 'download';
+  const pct = typeof runningJob?.progress?.percent === 'number'
+    ? Math.max(0, Math.min(100, Math.round(runningJob.progress.percent)))
+    : typeof runningJob?.result?.install?.download?.percent === 'number'
+      ? Math.max(0, Math.min(100, Math.round(runningJob.result.install.download.percent)))
+      : null;
   const applying = runningJob?.step === 'applying' || /pausing|applying|reloading|restart/i.test(runningJob?.summary ?? '');
 
   const handleResume = async () => {
@@ -78,7 +82,7 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
 
   const isResumeOnly = paused && !busy && !updateWaiting && !stage;
   const label = busy
-    ? (applying ? tr('Applying update…') : tr('Downloading…'))
+    ? (applying ? tr('Applying update…') : postDownloadPhase && runningJob?.summary ? tr(runningJob.summary) : tr('Downloading…'))
     : stage || tr(isResumeOnly ? 'Resume agents' : 'Update available');
   const title = isResumeOnly
     ? tr('Let the paused agents work again')

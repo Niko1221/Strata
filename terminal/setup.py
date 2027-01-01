@@ -1462,15 +1462,26 @@ def out(cmd):
         return ""
 
 
-def _kept_mark(path: Path) -> Path | None:
-    """Where the finish mark of a file in a folder Strata cannot write to is kept instead: marks/<hash>.done under Strata's own folder.  The hash is of
-    the file's full path, size and modification time, so a file that changed (or a different file at the same place) has no mark."""
+def _marks_root() -> Path:
+    """Persistent marks folder outside versioned `components/control/<version>/` so Control upgrades do not force re-hashing (#12792)."""
+    try:
+        from strata_control import paths
+        return paths.state_base() / "marks"
+    except Exception:                                        # noqa: BLE001
+        return ROOT / "marks"
+
+
+def _kept_mark(path: Path, *, legacy: bool = False) -> Path | None:
+    """Where the finish mark of a file in a folder Strata cannot write to is kept instead: marks/<hash>.done in Strata's state folder
+    (with legacy fallback to ROOT/marks). The hash is of the file's full path, size and modification time, so a file that changed (or a
+    different file at the same place) has no mark."""
     try:
         st = path.stat()
         key = f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}"
     except OSError:
         return None
-    return ROOT / "marks" / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done")
+    base = (ROOT / "marks") if legacy else _marks_root()
+    return base / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done")
 
 
 def _change_time_ns(path: Path, st: os.stat_result) -> int:
@@ -1518,7 +1529,12 @@ def _alt_reader_mark(path: Path) -> Path | None:
         key = f"alt-reader|{real}|{st.st_size}|{st.st_mtime_ns}|{_change_time_ns(real, st)}"
     except OSError:
         return None
-    return ROOT / "marks" / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done")
+    name = hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done"
+    primary = _marks_root() / name
+    if primary.exists():
+        return primary
+    legacy = ROOT / "marks" / name
+    return legacy if legacy.exists() else primary
 
 
 _OWN_DIRS: list = []                                   # --gguf-dir: folders of the person's own model files (a Hugging Face cache, a share)
@@ -1545,8 +1561,8 @@ def _is_own_file(path: Path) -> bool:
 
 
 def mark_text(path: Path) -> str | None:
-    """The text of the finish mark of `path` (beside it, else the kept one), or None when it has none."""
-    for m in (path.with_name(path.name + ".done"), _kept_mark(path)):
+    """The text of the finish mark of `path` (beside it, else the kept one in state_base/marks or legacy ROOT/marks), or None when it has none."""
+    for m in (path.with_name(path.name + ".done"), _kept_mark(path), _kept_mark(path, legacy=True)):
         try:
             if m is not None and m.exists():
                 return m.read_text(encoding="utf-8", errors="replace")
@@ -1561,8 +1577,8 @@ def done(path: Path) -> bool:
 
 
 def unmark(path: Path) -> None:
-    """Take the finish mark of `path` away (beside it and the kept one), so the step is done again."""
-    for m in (path.with_name(path.name + ".done"), _kept_mark(path)):
+    """Take the finish mark of `path` away (beside it and the kept ones), so the step is done again."""
+    for m in (path.with_name(path.name + ".done"), _kept_mark(path), _kept_mark(path, legacy=True)):
         try:
             if m is not None:
                 m.unlink(missing_ok=True)
@@ -9487,6 +9503,12 @@ def carry_over(old: dict, cfg: dict, explicit: list[str] | None = None) -> list[
         if k not in SETUP_KEYS and k not in cfg:
             cfg[k] = v
             kept.append(k)
+    # #11697: Muse-Glimmer / DeepSeek-V4.1: serve drops the picture reader while the app's Read pictures box is off
+    # (ui_vision_enabled false). When setup wrote --mmproj, pictures were asked for: clear the stale false.
+    if cfg.get("ui_vision_enabled") is False and cfg.get("arch") in ("muse-glimmer", "deepseek41") and "--mmproj" in (cfg.get("args") or []):
+        del cfg["ui_vision_enabled"]
+        if "ui_vision_enabled" in kept:
+            kept.remove("ui_vision_enabled")
     # #12528: NEVER silently blank or drop a non-empty manual api_key during setup/refresh unless explicitly overridden.
     old_key = old.get("api_key")
     old_key_nonempty = (
@@ -12129,8 +12151,24 @@ def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool) -> list:
                                *toolkit_root_defs(nvcc)])
 
 
+def shape_engine_hip_archs(gpu: dict) -> list[str]:
+    """AMD gfx architectures for local `--build` of shape engines (#9064, INK-24): mirrors the main engine's
+    HIP target list so an RX 9070 XT (gfx1201) is not compiled for CMake's default gfx1100."""
+    from strata_control import vision_reader as VR
+    out: list[str] = []
+    raw = list(gpu.get("archs") or ([gpu["arch"]] if gpu.get("arch") else []))
+    for c in gpus():
+        if isinstance(c, dict) and c.get("arch"):
+            raw.append(c["arch"])
+    for item in raw:
+        gfx = VR.gfx_of(item)
+        if gfx and gfx not in out:
+            out.append(gfx)
+    return out
+
+
 def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
-    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
+    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`, `ling32` -> `strata-ling32`) locally from `engine/` when `--build` is passed (#6588, #9064).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
     if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
@@ -12149,21 +12187,31 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     cfg_cmd = [cmake, "-S", str(src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
     if ninja:
         cfg_cmd += ["-G", "Ninja"]
+    hip_archs = shape_engine_hip_archs(gpu) if hip else []
+    hip_arch_defs = [f"-DCMAKE_HIP_ARCHITECTURES={';'.join(hip_archs)}"] if hip_archs else []
+    built_archs: list = list(hip_archs) if hip else ([] if sys.platform == "darwin" else [str(x) for x in local_build_archs(gpu.get("archs", [gpu["arch"]]), gpus())])
     if shape == shape_engine.HY4_SHAPE:
-        cfg_cmd += ["-DSTRATA_BUILD_HY4=ON", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
-            cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
+            cfg_cmd += ["-DSTRATA_BUILD_HY4=ON", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF",
+                        "-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", *hip_arch_defs]
         else:
-            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
+            # INK-24 step 4: on CUDA, STRATA_BUILD_HY4_FLASH=ON with STRATA_BUILD_HY4=OFF builds the released `strata-hy4` binary.
+            cfg_cmd += ["-DSTRATA_BUILD_HY4_FLASH=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF",
+                        "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
         target = "strata-hy4"
     elif shape == shape_engine.LING32_SHAPE:
         cfg_cmd += ["-DSTRATA_BUILD_LING32=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
-        cfg_cmd += ["-DLING32_CUDA=ON", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF"]       # NVIDIA only for now (P4 brings the other backends)
+        if hip:
+            cfg_cmd += ["-DLING32_HIP=ON", "-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", *hip_arch_defs]
+            if hip_archs:
+                cfg_cmd += [f"-DLING32_HIP_ARCH={';'.join(hip_archs)}"]
+        else:
+            cfg_cmd += ["-DLING32_CUDA=ON", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
         target = "strata-ling32"
     else:
         cfg_cmd += ["-DSTRATA_BUILD_INKLING=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
-            cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
+            cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", *hip_arch_defs]
         elif sys.platform == "darwin":
             cfg_cmd += ["-DSTRATA_ENABLE_METAL=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
         else:
@@ -12186,7 +12234,8 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     if not WIN:
         dst.chmod(dst.stat().st_mode | 0o755)
     meta = {"version": "local", "backend": "hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"),
-            "source": "local", "shape": shape, "entrypoint": exe_name}
+            "source": "local", "shape": shape, "entrypoint": exe_name,
+            **({"archs": built_archs} if built_archs else {})}
     (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     ok(f"built {target} locally: {dst}")
     return out_dir
@@ -13684,7 +13733,7 @@ def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = F
 
 
 def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vision: bool = True, mtp: bool = True, loop: bool = False, disk_free_gb=None, kv: str | None = None, build: str | None = None,
-                      ple: str | None = None, mac: bool = False, ple_locked: bool = False) -> dict:
+                      ple: str | None = None, mac: bool = False, ple_locked: bool = False, backend: str | None = None) -> dict:
     """Where a GGUF build (default UD-Q4_K_XL) lives on this PC, the same answer as qwen4_fit.advise gives for the other builds (the rule never recommends these builds): the trunk on the card, what does not fit
     in RAM, the PLE table (shard 2) in RAM or in the one pool.  Estimates (qwen4_fit.GGUF_*) where a file has no pin."""
     F = qwen4_fit
@@ -13718,7 +13767,7 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
     if choice != "default":
         files[1] = qwen4_family.gguf_files(build)[qwen4_family.gguf_ple_role(build, choice)][0]
     return {"build": build, "ple": None, "ple_choice": choice, "ple_note": ple_note, "mode": mode, "mode_words": F.MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2),
-            "download_gb": round(dl, 2), "files": files, "warnings": warnings, "recommended": F.recommend(vram_gib, ram_gib, unified=unified, ctx=ctx), "backend": None}
+            "download_gb": round(dl, 2), "files": files, "warnings": warnings, "recommended": F.recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend), "backend": backend}
 
 
 _QWEN4_MS_REPOS = frozenset({
@@ -13971,8 +14020,21 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
                 names = list(dict.fromkeys([f"Qwen4-35B-A3B-GSQ-RCO-{core}-00002-of-00002.gguf", f"Qwen4-35B-A3B-{build}-00002-of-00002.gguf", beside,
                                             "Qwen4-35B-A3B-ngram-Q8_0.gguf"] + [n for n, _b, _s in qwen4_family.gguf_ple_files_of(build)]))
                 gsq = [p for n in names for d in (Path(folder), Path(folder) / "ngram") for p in [d / n] if p.is_file()]
-                return (gsq or found or [None])[0]
-            return (own_first or found or [None])[0]
+                if gsq:
+                    return gsq[0]
+            if own_first:
+                return own_first[0]
+            if found:
+                return found[0]
+            # #12872: local Qwen4-35B-A3B fine-tunes (e.g. ThinkingCap-Qwen4-35B-A3B-IQ4_XS-00002-of-00002.gguf);
+            # require a paired -00001-of-00002.gguf and never hijack an unrelated GSQ-RCO build's shard 2.
+            custom_s2 = sorted(
+                p for p in Path(folder).glob("*-00002-of-00002.gguf")
+                if p.is_file()
+                and not p.name.lower().startswith(("mmproj", "qwen4-35b-a3b-gsq-rco-"))
+                and p.with_name(p.name.replace("-00002-of-00002.gguf", "-00001-of-00002.gguf")).is_file()
+            )
+            return custom_s2[0] if custom_s2 else None
         if role == "mmproj":
             found = sorted(p for p in Path(folder).glob("mmproj-*.gguf") if p.is_file())
             alt = [p for p in found if p.name == qwen4_family.KQ_MMPROJ_ALT[0]]          # the kquants' own copy (tensor-identical to the pinned one) before any other picture file
@@ -13996,6 +14058,12 @@ def own_file_map(a) -> dict:
             and Path(own_dir).resolve() == _OWN_FIRST.parent.resolve()):
         out["shard1"] = _OWN_FIRST
         own_files_in(_OWN_FIRST)
+    s1 = out.get("shard1")
+    if s1 is not None and "shard2" not in out and s1.name.endswith("-00001-of-00002.gguf"):
+        sib = s1.with_name(s1.name.replace("-00001-of-00002.gguf", "-00002-of-00002.gguf"))
+        if sib.is_file():
+            out["shard2"] = sib
+            own_files_in(sib)
     return out
 
 
@@ -17245,8 +17313,8 @@ def inkling_expert_flags(placed, ram_free_gib=None, backend=None) -> list:
     # out, so experts that do not fit after all (a bigger context, a --vram-experts-gb cap) go to RAM, not the SSD (#6752)
     if placed["ram_gb"] > 0.05 or placed.get("ssd_gb", 0.0) > 0.05:
         ram_slack = 0.0
-        if backend == "hip" and placed["ram_gb"] > 0.05 and placed.get("ssd_gb", 0.0) <= 0.05 and not placed.get("full_vram"):
-            # card + RAM, no SSD tier, no room: give the RAM cap room (see RAM_TIER_SLACK_GIB), never more than the free RAM allows
+        if backend in ("hip", "cuda") and placed["ram_gb"] > 0.05 and placed.get("ssd_gb", 0.0) <= 0.05 and not placed.get("full_vram"):
+            # card + RAM, no SSD tier, no room: give the RAM cap room (see RAM_TIER_SLACK_GIB), never more than the free RAM allows (#7145)
             total_gib = (placed["vram_gb"] + placed["ram_gb"]) / inkling_fit.GIB_TO_GB
             ram_slack = max(RAM_TIER_SLACK_GIB, RAM_TIER_SLACK_FRAC * total_gib)
             if ram_free_gib is not None:
@@ -17690,8 +17758,14 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     if mgpu_flags:
         args += mgpu_flags
     if not unified and len(ink_gpus) < 2:
-        args += inkling_expert_flags(placed, ram_free_gib=plan_extra.get("ram_free_gib"), backend=ink_backend)
-        if placed.get("ssd_gb", 0.0) > 0.05:
+        # #6998 / #6877 / #8852 / #10868 (INK-02): on a single NVIDIA card with a .strata pack and 1 slot,
+        # omit fixed expert caps so the engine fills VRAM dynamically and keeps the RTX 50 compact fast path.
+        # Pure GPU+SSD plans, multi-slot, GGUF, HIP, and SYCL keep planner caps; --ssd-experts is only written
+        # when the RAM share is 0 (#8852, #12692: strata-inkling treats --ssd-experts as "no RAM tier at all").
+        pure_ssd = placed.get("ram_gb", 0.0) <= 0.05 and placed.get("ssd_gb", 0.0) > 0.05
+        if not (ink_backend == "cuda" and not is_gguf and par == 1 and not pure_ssd):
+            args += inkling_expert_flags(placed, ram_free_gib=plan_extra.get("ram_free_gib"), backend=ink_backend)
+        if pure_ssd:
             args += ["--ssd-experts"]
     cfg = {
         "exe": engine_exe(eng),
@@ -17707,6 +17781,8 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             inkling_family.DEFAULT_DRAFTER if drafter_asked in ("dflash2", "dspark") else inkling_family.default_drafting(ink_backend)),    # the choice, not today's missing file
         "parallel": par if par > 1 else inkling_family.DEFAULT_PARALLEL,
     }
+    if not vision:
+        cfg["ui_vision_enabled"] = False
     if use_ink_ls:
         cfg["layer_split"] = "auto"
     if hip:
@@ -18721,7 +18797,17 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     local = glimmer_family.local_model_in(a.gguf_dir, a.model) if own else None
     if own and local is None:
         fail(f"no Muse-Glimmer GGUF file was found in {a.gguf_dir}", "name the target .gguf file or folder")
-    resolved_model = (glimmer_family.build_of_file(local) if local is not None else None) or glimmer_family.resolve_build(a.model)
+    local_bytes = None
+    if local is not None:
+        try:
+            local_bytes = local.stat().st_size
+        except OSError:
+            local_bytes = None
+    resolved_model = (
+        (glimmer_family.build_of_file(local) if local is not None else None)
+        or glimmer_family.resolve_build(a.model)
+        or (glimmer_family.local_layout_build(local, local_bytes) if local is not None else None)
+    )
     if a.model and resolved_model is None:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(glimmer_family.BUILDS))
     rec_model = glimmer_fit.recommend(vram_gb, ram_gib, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus)
@@ -18770,7 +18856,7 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     else:
         draft_choice = True if mtp_arg == "on" else False if mtp_arg == "off" else None
     pl = glimmer_fit.plan(vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
-                          draft=draft_choice, vision_mode=vis_choice, kv=kv_word)
+                          draft=draft_choice, vision_mode=vis_choice, kv=kv_word, model_bytes=local_bytes)
     say(f"  memory plan: {pl.note}")
 
     step(3, "Python packages")
@@ -18811,7 +18897,7 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     args = glimmer_fit.launch_plan(
         path, vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
         draft_path=draft_path, mmproj_path=vis_path, draft=bool(draft_path), vision_mode=vis_choice or pl.vision_mode, kv=kv_word, data_dir=data,
-        vision=vision,
+        vision=vision, model_bytes=local_bytes,
     )
     glimmer_drafting = ("dflash2" if drafting_arg in ("dflash2", "mtp", "on") else "auto") if (draft_path is not None and "--draft" in args) else "off"
     cfg = {
@@ -18827,6 +18913,10 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
         cfg[glimmer_family.VISION_DEVICE_KEY] = pl.vision_mode
     if draft_path is not None:
         cfg[glimmer_family.DRAFT_CONFIG_KEY] = str(draft_path)
+    if own:
+        cfg["own_gguf_dir"] = str(folder)
+    if getattr(a, "vram_reserve_mib", None) is not None:
+        cfg["vram_reserve_mib"] = int(a.vram_reserve_mib)
     effort = getattr(a, "effort", None)
     if effort:
         cfg["reasoning_effort"] = glimmer_family.reasoning_level(effort)
@@ -19198,7 +19288,15 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
             own_strata_check(local)
     resolved_req = req_build
     rec_fn = nemochonk_fit.recommend_gsqrco if nemochonk_family.gsqrco_released() else nemochonk_fit.recommend
-    model = (nemochonk_family.build_of_file(local) if local is not None else None) or (resolved_req if resolved_req in nemochonk_family.ALL_BUILDS else None) or (
+    local_nc_bytes = None
+    if local is not None:
+        try:
+            local_nc_bytes = local.stat().st_size if local.is_file() else None
+        except OSError:
+            local_nc_bytes = None
+    model = (nemochonk_family.build_of_file(local) if local is not None else None) or (
+        nemochonk_family.local_gsqrco_build(local, local_nc_bytes) if local is not None and nemochonk_family.is_gsqrco_path(local) else None
+    ) or (resolved_req if resolved_req in nemochonk_family.ALL_BUILDS else None) or (
         nemochonk_family.community_size(local) if local is not None else None) or rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail)
     if a.model and resolved_req not in nemochonk_family.ALL_BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(nemochonk_family.ALL_BUILDS))
@@ -19355,6 +19453,19 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
             roles = {int(c["index"]): roles.get(int(c["index"]), "off") for c in rcards}
         cfg.update(GR.mirror(roles, rcards))
         cfg["gpus_asked"] = True
+        # #12841 / #12880: serve exposes only cfg["gpu"] via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES with Main at
+        # visible ordinal 0 and the first Helper at ordinal 1. Rewrite any physical --peer-device index to "1" when
+        # 2+ cards are active, or strip stale peer flags when only 1 card is active.
+        if pack and "--peer-device" in args:
+            pi = args.index("--peer-device") + 1
+            active_gpus = cfg.get("gpu")
+            if isinstance(active_gpus, list) and len(active_gpus) >= 2:
+                if pi < len(args):
+                    args[pi] = "1"
+            else:
+                del args[pi - 1:pi + (1 if pi < len(args) and not str(args[pi]).startswith("--") else 0)]
+                while "--peer-pool" in args:
+                    args.remove("--peer-pool")
     elif "--peer-device" in args and len(cards) >= 2:
         pi = args.index("--peer-device") + 1
         if backend in ("hip", "rocm") and "--peer-pool" in args:
@@ -19362,12 +19473,16 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
             # planner's physical order: --gpus 1,3 and --gpus 3,1 must not both be saved as [3, 1].
             cfg["gpu"] = [int(c["index"]) for c in cards]
         else:
-            peer_idx = int(args[pi])
-            lead_idx = next((int(c["index"]) for c in cards if int(c["index"]) != peer_idx), int(gpu.get("index", 0)))
-            cfg["gpu"] = [lead_idx, peer_idx]
+            peer_idx = plan.get("peer_gpu_index")
+            if peer_idx is None:
+                peer_idx = int(args[pi])
+            lead_idx = plan.get("lead_gpu_index")
+            if lead_idx is None or lead_idx == peer_idx:
+                lead_idx = next((int(c["index"]) for c in cards if int(c["index"]) != peer_idx), int(gpu.get("index", 0)))
+            cfg["gpu"] = [int(lead_idx), int(peer_idx)]
         cfg["gpus_asked"] = True
-        # #10732: serve exposes only cfg["gpu"] with lead first; ncx interprets --peer-device as a visible CUDA ordinal (1),
-        # even for non-contiguous physical indices like [0, 2].
+        # #10732 / #12841: serve exposes only cfg["gpu"] with lead first; ncx interprets --peer-device as a visible CUDA ordinal (1),
+        # even for non-contiguous physical indices like [2, 1] or [0, 2].
         if pack:
             args[pi] = "1"
     elif gpu.get("count", 1) > 1 or a.gpu is not None or len(cards) > 1:
@@ -19742,6 +19857,9 @@ def main() -> int:
         pulled = update_pull(sys.argv[1:])
         if pulled is not None:
             return pulled
+    if a.effort and qwen4_family.effort_of(a.effort) is None and (a.family in QWEN4_FAMILIES or (not a.family and a.model in qwen4_family.BUILDS)):
+        # --effort is shared with other families (medium, max): a level Qwen4 does not have is refused, not replaced by the default
+        ap.error(f"--effort {a.effort} is not a Qwen4-35B-A3B level: use one of {'|'.join(qwen4_family.EFFORTS)}")
     if getattr(a, "custom_label", None):
         if not getattr(a, "gguf_dir", None):
             ap.error("--custom-label names your own model files: use it with --gguf-dir FILE_OR_FOLDER")

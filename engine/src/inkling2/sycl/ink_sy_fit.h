@@ -59,7 +59,11 @@ inline size_t ink_sy_runner_reserve(const InkSyFitGeom& g, int par, int ctx, int
     const size_t sc = g.visit_is_swa.size() * p * 3ull * (2048ull + 2ull * (size_t)g.hidden) * sc_mult;
     const size_t act = (size_t)batch_cap * 512ull * 1024ull + (128ull << 20);
     const size_t vis = g.vision ? (700ull << 20) : 0ull;
-    const size_t hyb_xmx = g.intelarc_active ? (64ull << 20) : (320ull << 20);  // zero global sc.w_f16 under STRATA_INK_INTELARC!
+#ifdef INK_SYCL_USE_ONEMKL
+    const size_t hyb_xmx = g.intelarc_active ? (64ull << 20) : (256ull << 20);  // zero global sc.w_f16 under STRATA_INK_INTELARC!
+#else
+    const size_t hyb_xmx = (64ull << 20);  // zero-oneMKL build never allocates sc.w_f16 XMX scratch!
+#endif
     return kv + dsp + df2 + sc + act + vis + hyb_xmx;
 }
 

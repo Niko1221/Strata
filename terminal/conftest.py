@@ -21,6 +21,23 @@ def _fresh_host_memory():
     yield
     forget()
 
+
+@_pytest.fixture(autouse=True)
+def _fresh_backend_cache():
+    """#12714: isolate engine_component's in-process and on-disk backend probe cache between tests."""
+    def clear():
+        try:
+            from strata_control import engine_component
+            engine_component._BACKEND_CACHE.clear()
+            path = engine_component._backend_disk_file(os.environ)
+            if path.is_file():
+                path.unlink()
+        except Exception:
+            pass
+    clear()
+    yield
+    clear()
+
 @_pytest.fixture(autouse=True)
 def _launch_keeps_no_feed_in_tests(request):
     """`strata launch` on an Intel PC reads and keeps the signed feed once (strata_control/feed_models.keep_feed): a test that simulates an Intel PC must not reach the network. The tests of keep_feed itself (test_feed_models.py) call the real one."""

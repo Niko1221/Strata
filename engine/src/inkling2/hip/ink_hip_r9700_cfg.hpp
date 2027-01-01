@@ -51,6 +51,7 @@ struct Config {
     int  bspec_k = 2;            // Batched C64 lookahead K in {1, 2}
     bool fast_kernels = false;   // The opt-in fast kernel set was asked for (--fast-kernels / STRATA_INK_FAST_KERNELS=1, or STRATA_INK_R9700=1 as its older name): the six switches below default to ON
     bool v2 = false;             // The new fast code paths (ink_hip_r9700_v2.hip.h) may run: fast_kernels, or one of Q8_TRUNK / GQA4 / KCOAL_MOE / Q4_SCREEN / DF2_FAST / CODA_SF4 set to 1 by hand
+    bool is_r9700_32g = false;   // True on verified 32 GB R9700; false on 8-16 GB discrete RDNA4 (RX 9060 / RX 9070 / RX 9070 XT)
 };
 
 namespace detail {
@@ -120,13 +121,15 @@ inline bool master_requested() noexcept {
     return detail::master_env_on();
 }
 
-// Strict per-ordinal real-card check for AMD Radeon AI PRO R9700 32GB (gfx1201, discrete, >= 28 GiB, >= 28 WGPs/CUs, name contains "R9700").
-// Explicitly rejects RX 9070 / RX 9070 XT (16 GB gfx1201), RX 9060 XT (gfx1200), RDNA3/3.5, and RDNA2 with a 1-line warning once per ordinal.
-inline bool device_is_verified_r9700(int dev) noexcept {
-    if (!detail::master_env_on()) return false;
-    if (dev < 0 || dev >= 16) return false;
+// Per-ordinal hardware verification for discrete RDNA4 (gfx1200/gfx1201):
+//   returns 2 = verified 32 GB R9700 (gfx1201, >= 28 GiB, >= 28 WGPs/CUs, name contains "R9700")
+//   returns 1 = verified discrete RDNA4 (gfx1200 RX 9060 / gfx1201 RX 9070 / RX 9070 XT, >= 7 GiB)
+//   returns 0 = not eligible (RDNA3/3.5/2 or integrated)
+inline int classify_rdna4_device(int dev) noexcept {
+    if (!detail::master_env_on()) return 0;
+    if (dev < 0 || dev >= 16) return 0;
     int8_t s = detail::ordinal_state(dev).load(std::memory_order_acquire);
-    if (s != 0) return s > 0;
+    if (s != 0) return s > 0 ? static_cast<int>(s) : 0;
 
     hipDeviceProp_t dp{};
     if (hipGetDeviceProperties(&dp, dev) != hipSuccess) {
@@ -135,34 +138,42 @@ inline bool device_is_verified_r9700(int dev) noexcept {
         if (detail::master_explicit() && detail::ordinal_warned(dev).exchange(1, std::memory_order_acq_rel) == 0) {
             std::fprintf(stderr, "[ink-hip] STRATA_INK_R9700=1 ignored on GPU %d: hipGetDeviceProperties failed; running baseline\n", dev);
         }
-        return false;
+        return 0;
     }
 
-    const bool arch_ok = strata::hip_uma::arch_is_exact(dp.gcnArchName, "gfx1201");
+    const bool is_gfx1201 = strata::hip_uma::arch_is_exact(dp.gcnArchName, "gfx1201");
+    const bool is_gfx1200 = strata::hip_uma::arch_is_exact(dp.gcnArchName, "gfx1200");
+    const bool arch_ok = is_gfx1201 || is_gfx1200;
     const bool discrete_ok = (dp.integrated == 0);
-    // ROCm reports WGP count (32 on 64-CU R9700) or CU count (64); require >= 28 to cover both while excluding smaller parts.
-    const bool cu_ok = (dp.multiProcessorCount >= 28);
-    // Explicitly require >= 28 GiB total VRAM so 16 GB RX 9070 / RX 9070 XT (also gfx1201!) are cleanly excluded.
-    const bool mem_ok = (static_cast<uint64_t>(dp.totalGlobalMem) >= (28ULL << 30));
-    const bool name_ok = (std::strstr(dp.name, "R9700") != nullptr);
+    // ROCm reports WGP count (16..32 on RDNA4) or CU count (32..64).
+    const bool r9700_32g = is_gfx1201 && discrete_ok && (dp.multiProcessorCount >= 28) &&
+                           (static_cast<uint64_t>(dp.totalGlobalMem) >= (28ULL << 30)) &&
+                           (std::strstr(dp.name, "R9700") != nullptr);
+    const bool rdna4_discrete = arch_ok && discrete_ok && (dp.multiProcessorCount >= 14) &&
+                                (static_cast<uint64_t>(dp.totalGlobalMem) >= (7ULL << 30));
 
-    const bool ok = arch_ok && discrete_ok && cu_ok && mem_ok && name_ok;
-    detail::ordinal_state(dev).store(ok ? 1 : -1, std::memory_order_release);
-    if (!ok && detail::master_explicit() && detail::ordinal_warned(dev).exchange(1, std::memory_order_acq_rel) == 0) {
+    const int8_t cls = r9700_32g ? 2 : (rdna4_discrete ? 1 : -1);
+    detail::ordinal_state(dev).store(cls, std::memory_order_release);
+    if (cls < 0 && detail::master_explicit() && detail::ordinal_warned(dev).exchange(1, std::memory_order_acq_rel) == 0) {
         std::fprintf(stderr,
                      "[ink-hip] STRATA_INK_R9700=1 ignored on GPU %d (%s, arch=%s, mp=%d, mem=%.1f GiB): "
-                     "requires AMD Radeon AI PRO R9700 (gfx1201, discrete, >=28 WGPs/CUs, >=28 GiB); running baseline\n",
+                     "requires discrete RDNA4 (gfx1200/gfx1201); running baseline\n",
                      dev, dp.name, dp.gcnArchName, dp.multiProcessorCount,
                      static_cast<double>(dp.totalGlobalMem) / 1073741824.0);
     }
-    return ok;
+    return cls > 0 ? static_cast<int>(cls) : 0;
+}
+
+inline bool device_is_verified_r9700(int dev) noexcept {
+    return classify_rdna4_device(dev) > 0;
 }
 
 inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
     Config cfg{};
     if (!detail::master_env_on()) return cfg;
-    if (!device_is_verified_r9700(dev)) return cfg;
-    if (ep2_active && !device_is_verified_r9700(peer_dev)) {
+    const int cls = classify_rdna4_device(dev);
+    if (cls <= 0) return cfg;
+    if (ep2_active && classify_rdna4_device(peer_dev) <= 0) {
         if (detail::master_explicit() && detail::ordinal_warned(dev).exchange(1, std::memory_order_acq_rel) == 0) {
             std::fprintf(stderr, "[ink-hip] STRATA_INK_R9700=1 ignored under heterogeneous EP2 (GPU %d + GPU %d); running baseline\n",
                          dev, peer_dev);
@@ -171,6 +182,7 @@ inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
     }
 
     cfg.enabled = true;
+    cfg.is_r9700_32g = (cls == 2);
     cfg.exact = detail::exact_env_on();
     cfg.fast_kernels = !cfg.exact && detail::fast_kernels_env_on();
     const bool F = cfg.fast_kernels;   // default of the six new-kernel switches below
@@ -213,7 +225,10 @@ inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
         cfg.kcoal_moe      = detail::parse_env_truthy("STRATA_INK_R9700_KCOAL_MOE", F);
         cfg.q4_screen      = detail::parse_env_truthy("STRATA_INK_R9700_Q4_SCREEN", F);
         cfg.df2_fast       = detail::parse_env_truthy("STRATA_INK_R9700_DF2_FAST", F);
-        cfg.prefill_chunk  = detail::parse_env_int("STRATA_INK_R9700_CHUNK", F ? 16384 : 8192);   // 8192: what 0.2.23 ran by default
+        // On 8-16 GB RDNA4 (RX 9060 / RX 9070 / RX 9070 XT), cap default chunk to 2048 so scratch stays memory-safe
+        // (post-load VRAM guard steps further down to 512 if needed); verified 32 GB R9700 keeps 8192 / 16384!
+        const int def_chunk = cfg.is_r9700_32g ? (F ? 16384 : 8192) : 2048;
+        cfg.prefill_chunk  = detail::parse_env_int("STRATA_INK_R9700_CHUNK", def_chunk);
         if (cfg.prefill_chunk < 512) cfg.prefill_chunk = 512;
         if (cfg.prefill_chunk > 16384) cfg.prefill_chunk = 16384;
         cfg.v2 = F || cfg.q8_trunk || cfg.gqa4_attn || cfg.kcoal_moe || cfg.q4_screen || cfg.df2_fast || cfg.coda_sf4;
