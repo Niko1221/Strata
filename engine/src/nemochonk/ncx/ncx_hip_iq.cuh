@@ -2308,11 +2308,19 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r2_hip(
 static thread_local int g_iq_layer_c1 = 0;
 static thread_local int g_iq_layer_c2 = 0;
 static thread_local const uint8_t* const* g_iq_layer_colw2 = nullptr;
+static thread_local int g_iq_layer_colw2_dev = -1;
 
 inline void set_layer_codes(int c1, int c2, const uint8_t* const* colw2_ptrs = nullptr) {
     g_iq_layer_c1 = c1;
     g_iq_layer_c2 = c2;
     g_iq_layer_colw2 = colw2_ptrs;
+    if (colw2_ptrs != nullptr) {
+        int dev = 0;
+        (void)cudaGetDevice(&dev);
+        g_iq_layer_colw2_dev = dev;
+    } else {
+        g_iq_layer_colw2_dev = -1;
+    }
 }
 
 template <int CODE>
@@ -2982,6 +2990,10 @@ inline bool try_launch_expert_pairs_iq_hip(
         }
     }
 
+    int cur_dev = 0;
+    (void)cudaGetDevice(&cur_dev);
+    const bool colw2_on_dev = (g_iq_layer_colw2 != nullptr && cur_dev == g_iq_layer_colw2_dev && colw2::is_supported_code(c2));
+
     // Path B: Deduplicated T = 2..8 Verify (1..4 pairs sharing an expert decode weights ONCE; 100% bit-exact!)
     // Default ON on RDNA2 (gen == 10), OFF on RDNA3/3.5/4 (override via NCX_HIP_IQ_DEDUP=0|1).
     static const int dedup_env = std::getenv("NCX_HIP_IQ_DEDUP") ? std::atoi(std::getenv("NCX_HIP_IQ_DEDUP")) : -1;
@@ -2995,7 +3007,7 @@ inline bool try_launch_expert_pairs_iq_hip(
         }
         if (g_probe) g_probe("x_w1");
         if (mode != 1) {
-            if (g_iq_layer_colw2 != nullptr && colw2::is_supported_code(c2)) {
+            if (colw2_on_dev) {
                 colw2::launch_w2(c2, tab, g_iq_layer_colw2, d_ids, d_pairs, np, sc.h, sc.y, st);
             } else {
                 NCX_HIPIQ_SWITCH_ALL(c2, launch_w2_dedup_one, tab, np, sc.h, sc.y, st);
@@ -3021,7 +3033,7 @@ inline bool try_launch_expert_pairs_iq_hip(
     if (g_probe) g_probe("x_w1");
     if (mode != 1) {
         if (ab.w2_zstat && np > 0) k_w2_zstat_hip<<<np, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, ab.w2_zstat);
-        if (g_iq_layer_colw2 != nullptr && cur_T <= 8 && colw2::is_supported_code(c2)) {
+        if (colw2_on_dev && cur_T <= 8) {
             colw2::launch_w2(c2, tab, g_iq_layer_colw2, d_ids, d_pairs, np, sc.h, sc.y, st);
         } else {
             NCX_HIPIQ_SWITCH_ALL(c2, launch_w2_one, tab, d_ids, d_pairs, np, sc.h, sc.y, st);

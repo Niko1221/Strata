@@ -57,7 +57,7 @@ class QueueKeepAlive(unittest.TestCase):
         ids = self.svc.tok.encode("hi")
         run = self.svc.run(ids, False, None, 8, {}, cancel)
         first = next(run)
-        self.assertEqual(first, ("ping", None))
+        self.assertEqual(first, ("ping", "queued"))
         self.assertEqual(self.svc.status["queued"], 1)
         cancel.set()
         rest = list(run)

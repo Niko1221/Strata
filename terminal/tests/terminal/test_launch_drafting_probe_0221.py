@@ -11,7 +11,7 @@ from unittest import mock
 
 from serve import inkling_kind
 from strata_cli.launch import settings as S
-from strata_cli.launch.runner import Runner
+from strata_cli.launch.runner import Runner, derive_config
 from strata_control import inkling_family, inkling_probe as P
 from tests.terminal.launch_support import HW_12, Home, catalog
 from tests.terminal.test_inkling_probe import FakeEngine
@@ -76,6 +76,38 @@ class ProbeWiring(unittest.TestCase):
     def test_a_card_where_drafting_loses_is_saved_as_off(self):
         self.run_probe(self.runner(), {"off": {"code": 11.0, "chat": 11.0}, "on": {"code": 9.5, "chat": 6.3}})
         self.assertEqual(self.saved()["drafting_probe"]["decision"], "off")
+
+    def test_a_rebuilt_launch_only_reprobes_when_the_placement_changes(self):
+        settings = S.LaunchSettings(family="inkling-2-mini", model="SQ-10", context=32768)
+        first = derive_config(CFG, settings, bool_flags=frozenset())
+        self.run_probe(self.runner(first))
+        saved = self.saved()
+
+        rebuilt = derive_config(CFG, settings, bool_flags=frozenset(), prev=saved)
+        self.assertEqual(rebuilt.get("drafting_probe"), saved["drafting_probe"])
+        self.started.clear()
+        self.run_probe(self.runner(rebuilt))
+        self.assertEqual(self.started, [])
+
+        explicit = S.LaunchSettings(family="inkling-2-mini", model="SQ-10", context=32768, drafting="off")
+        self.assertNotIn("drafting_probe", derive_config(CFG, explicit, bool_flags=frozenset(), prev=saved))
+
+        wider = dict(CFG, args=["--native", "m.strata", "--max-context", "65536"])
+        changed = derive_config(wider, settings, bool_flags=frozenset(), prev=saved)
+        self.assertNotIn("drafting_probe", changed)
+        self.run_probe(self.runner(changed))
+        self.assertEqual(len(self.started), 2)
+
+    def test_probe_persists_to_installed_config_with_matching_placement_7594(self):
+        with tempfile.TemporaryDirectory(prefix="strata-inst-") as td:
+            inst = Path(td) / "strata-inkling-2-mini-sq-10.json"
+            inst.write_text(json.dumps(CFG), encoding="utf-8")
+            r = self.runner()
+            with mock.patch.object(r.catalog, "installed_config", return_value=inst):
+                self.run_probe(r)
+            saved_launch = self.saved()
+            saved_inst = json.loads(inst.read_text(encoding="utf-8"))
+            self.assertEqual(saved_inst.get("drafting_probe"), saved_launch["drafting_probe"])
 
     def test_another_placement_is_measured_again(self):
         r = self.runner()

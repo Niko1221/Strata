@@ -43,19 +43,21 @@ class Reader(unittest.TestCase):
         self.assertIsNone(K.picture_reader(cfg()))
 
     def test_the_cap_follows_the_reader(self):
-        # an NVIDIA card with the GPU reader: no cap and no allowance
+        # discrete GPU reader: 1.5 MP cap (#7548), 0.8 MP on CPU / integrated chips (#7043, #7563)
         self.assertFalse(K.cpu_picture_reader(cfg("cuda", ["--vision-reader", "gpu"])))
-        self.assertEqual(K.image_cap_pixels(cfg("cuda", ["--vision-reader", "gpu"]), {}), 0)
-        # a small AMD or Intel card that reads on the CPU: capped
+        self.assertEqual(K.image_cap_pixels(cfg("cuda", ["--vision-reader", "gpu"]), {}), K.DEFAULT_GPU_MAX_PIXELS)
+        self.assertEqual(K.image_cap_pixels(cfg("hip", ["--vision-reader", "gpu"], integrated=True), {}), K.DEFAULT_MAX_PIXELS)
+        # a small AMD or Intel card that reads on the CPU: capped at 0.8 MP
         for backend in ("hip", "sycl"):
             c = cfg(backend, ["--vision-reader", "cpu"])
             self.assertTrue(K.cpu_picture_reader(c), backend)
             self.assertEqual(K.image_cap_pixels(c, {}), K.DEFAULT_MAX_PIXELS, backend)
         # the engine's own word counts when the config says nothing (auto)
         self.assertEqual(K.image_cap_pixels(cfg("hip"), {}, {"vision_reader": "cpu"}), K.DEFAULT_MAX_PIXELS)
-        self.assertEqual(K.image_cap_pixels(cfg("cuda"), {}, {"vision_reader": "gpu"}), 0)
+        self.assertEqual(K.image_cap_pixels(cfg("cuda"), {}, {"vision_reader": "gpu"}), K.DEFAULT_GPU_MAX_PIXELS)
         # the person's setting still wins, on either reader
         self.assertEqual(K.image_cap_pixels(cfg("cuda", ["--vision-reader", "gpu"], inkling_image_max_mp=2), {}), 2_000_000)
+        self.assertEqual(K.image_cap_pixels(cfg("cuda", ["--vision-reader", "gpu"], inkling_image_max_mp=0), {}), 0)
         self.assertEqual(K.image_cap_pixels(cfg("hip", ["--vision-reader", "cpu"], inkling_image_max_mp=0), {}), 0)
 
     def test_nothing_said_keeps_the_old_backend_rule(self):
@@ -64,11 +66,12 @@ class Reader(unittest.TestCase):
         for gpu in ("hip", "sycl", "metal"):
             self.assertFalse(K.cpu_picture_reader(cfg(gpu)), gpu)
         self.assertEqual(K.image_cap_pixels(cfg("cuda"), {}), K.DEFAULT_MAX_PIXELS)
-        self.assertEqual(K.image_cap_pixels(cfg("metal"), {}), 0)
+        self.assertEqual(K.image_cap_pixels(cfg("metal"), {}), K.DEFAULT_GPU_MAX_PIXELS)
 
 
 class EngineArgs(unittest.TestCase):
     def test_the_flag_goes_only_to_an_engine_that_knows_it(self):
+        import tempfile
         got = run_args(cfg(extra=["--vision-reader", "cpu"]), NEW)
         self.assertEqual(got[got.index("--vision-reader") + 1], "cpu")
         got = run_args(cfg(extra=["--vision-reader", "cpu"]), OLD)               # an older engine refuses unknown options (exit 2)
@@ -76,6 +79,13 @@ class EngineArgs(unittest.TestCase):
         self.assertIn("--vision", got)
         got = run_args(cfg(extra=["--vision-reader", "gpu"]), None)
         self.assertNotIn("--vision-reader", got)
+        self.assertIn("--vision", got)                                           # #7618: unknown/timed-out probe keeps --vision
+        # INK-12/INK-33: a 0.1.83 binary whose --info lacks vision_reader=1 still gets --vision-reader when the binary carries the option
+        with tempfile.TemporaryDirectory() as td:
+            fake_exe = Path(td) / "strata-inkling"
+            fake_exe.write_bytes(b"\x00--vision-reader\x00")
+            got_bin = run_args(cfg(extra=["--vision-reader", "gpu"]), OLD, exe=str(fake_exe))
+            self.assertEqual(got_bin[got_bin.index("--vision-reader") + 1], "gpu")
 
     def test_the_flag_goes_with_the_vision_file_or_not_at_all(self):
         got = run_args(cfg(extra=["--vision-reader", "cpu"]), {**NEW, "images": "0"})        # an engine that reads no images: no --vision, no reader flag

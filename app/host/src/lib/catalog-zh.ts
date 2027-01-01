@@ -22,4 +22,5 @@ import files from '../locales/files-zh.json';
 import hist from '../locales/hist-zh.json';
 import live from '../locales/live-zh.json';
 import words from '../locales/words-zh.json';
-export default { ...base, ...tune, ...tools, ...fix, ...gh, ...ui, ...engine, ...pick, ...df2, ...upd, ...r3, ...pic, ...gui, ...sav, ...net, ...dmg, ...guic, ...fixa, ...gtui, ...files, ...hist, ...live, ...words } as Record<string, string>;
+import addons2 from '../locales/addons2-zh.json';
+export default { ...base, ...tune, ...tools, ...fix, ...gh, ...ui, ...engine, ...pick, ...df2, ...upd, ...r3, ...pic, ...gui, ...sav, ...net, ...dmg, ...guic, ...fixa, ...gtui, ...files, ...hist, ...live, ...words, ...addons2 } as Record<string, string>;

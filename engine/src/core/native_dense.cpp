@@ -13,6 +13,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #ifdef STRATA_Q4_LITE
+#include "strata/artifact/dequant.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #endif
 #include "strata/platform/memory.hpp"
@@ -441,6 +442,31 @@ bool qwen4_split_tensor_to_bf16(const strata::GgufFile& gguf, const strata::Tens
             for (uint64_t k = 0; k < 32u; ++k) out[(size_t) (b * 32u + k)] = f32_to_bf16_rne(d * (float) qs[k]);
         }
         return true;
+    }
+    // #12744: support quantized K-quant / IQ / legacy block types (e.g. Q5_K type 13, Q6_K type 14)
+    // in split Qwen4 dense tensors (hc_*_down_inject, ssm_beta_alpha, and HC residency fallback).
+    {
+        auto dequant_blocks = [&](uint64_t blk_elems, uint64_t blk_bytes, auto fn) -> bool {
+            if ((n % blk_elems) != 0u) return false;
+            const uint8_t* p = static_cast<const uint8_t*>(src);
+            const uint64_t nb = n / blk_elems;
+            float tmp[256];
+            for (uint64_t b = 0; b < nb; ++b) {
+                fn(p + b * blk_bytes, tmp);
+                for (uint64_t k = 0; k < blk_elems; ++k)
+                    out[(size_t) (b * blk_elems + k)] = f32_to_bf16_rne(tmp[k]);
+            }
+            return true;
+        };
+        if (tensor.type == 2  && dequant_blocks(32u,  18u, strata::dequantize_q4_0))   return true;  // Q4_0
+        if (tensor.type == 6  && dequant_blocks(32u,  22u, strata::dequantize_q5_0))   return true;  // Q5_0
+        if (tensor.type == 7  && dequant_blocks(32u,  24u, strata::dequantize_q5_1))   return true;  // Q5_1
+        if (tensor.type == 11 && dequant_blocks(256u, 110u, strata::dequantize_q3_K))  return true;  // Q3_K
+        if (tensor.type == 12 && dequant_blocks(256u, 144u, strata::dequantize_q4_K))  return true;  // Q4_K
+        if (tensor.type == 13 && dequant_blocks(256u, 176u, strata::dequantize_q5_K))  return true;  // Q5_K
+        if (tensor.type == 14 && dequant_blocks(256u, 210u, strata::dequantize_q6_K))  return true;  // Q6_K
+        if (tensor.type == 20 && dequant_blocks(32u,  18u, strata::dequantize_iq4_nl)) return true;  // IQ4_NL
+        if (tensor.type == 23 && dequant_blocks(256u, 136u, strata::dequantize_iq4_xs)) return true; // IQ4_XS
     }
     err = "native dense: unsupported GGUF type " + std::to_string(tensor.type) + " for split tensor " + tensor.name;
     return false;
@@ -1420,6 +1446,76 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
             }
         }
+#ifdef STRATA_Q4_LITE
+        // #12720/#12725/#12743/#12747: guarantee every in-range blk.*.hc_{attn,ffn}_{down,up}.weight
+        // is pinned in VRAM (BF16 ref.data or Q8_0 ref.hc_q8 with allocated scratch) BEFORE ExpertCache
+        // auto-fill so tight-VRAM starts (8/12/16/24 GB) can never leave HC weights unallocated.
+        {
+            std::vector<std::string> missing_hc;
+            for (const auto& [name, ref] : table.table_) {
+                if (name.rfind("blk.", 0) != 0 || !in_range(name) || !hc_q8_name(name)) continue;
+                if (!(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
+                if (ref.data == nullptr && ref.hc_q8 == nullptr) missing_hc.push_back(name);
+            }
+            if (!missing_hc.empty()) {
+                const std::set<std::string> need_hc(missing_hc.begin(), missing_hc.end());
+                for (const auto& path : shards) {
+                    strata::GgufFile gguf(path);
+                    for (const auto& tensor : gguf.tensors()) {
+                        if (!need_hc.count(tensor.name)) continue;
+                        auto it = table.table_.find(tensor.name);
+                        if (it == table.table_.end() || it->second.data != nullptr || it->second.hc_q8 != nullptr) continue;
+                        std::vector<uint16_t> bf16;
+                        if (!qwen4_split_tensor_to_bf16(gguf, tensor, bf16, err)) return false;
+                        const uint64_t hb = (uint64_t) bf16.size() * sizeof(uint16_t);
+                        void* raw = nullptr;
+                        auto st = cudaMalloc(&raw, hb);
+                        DevicePtr hown(raw);
+                        if (st == cudaSuccess) st = cudaMemcpy(raw, bf16.data(), hb, cudaMemcpyHostToDevice);
+                        if (st != cudaSuccess) {
+                            err = "native dense: HC residency recovery upload " + tensor.name + ": " + cudaGetErrorString(st);
+                            return false;
+                        }
+                        void* dev = hown.release();
+                        it->second.data = dev;
+                        it->second.resident = true;
+                        it->second.bytes = hb;
+                        weights_.push_back(dev);
+                        total += hb;
+                        separate += alloc_bytes(hb);
+                    }
+                }
+                for (const auto& name : missing_hc) {
+                    auto it = table.table_.find(name);
+                    if (it != table.table_.end() && it->second.data == nullptr && it->second.hc_q8 == nullptr) {
+                        std::vector<uint16_t> host;
+                        if (!table.read_bf16_host(name, host, err)) {
+                            err = "native dense: HC weight " + name + " has neither BF16 nor Q8_0 residency (" + err + ")";
+                            return false;
+                        }
+                        const uint64_t hb = (uint64_t) host.size() * sizeof(uint16_t);
+                        void* raw = nullptr;
+                        auto st = cudaMalloc(&raw, hb);
+                        DevicePtr hown(raw);
+                        if (st == cudaSuccess) st = cudaMemcpy(raw, host.data(), hb, cudaMemcpyHostToDevice);
+                        if (st != cudaSuccess) {
+                            err = "native dense: HC pack recovery upload " + name + ": " + cudaGetErrorString(st);
+                            return false;
+                        }
+                        void* dev = hown.release();
+                        it->second.data = dev;
+                        it->second.resident = true;
+                        it->second.bytes = hb;
+                        weights_.push_back(dev);
+                        total += hb;
+                        separate += alloc_bytes(hb);
+                    }
+                }
+                std::fprintf(stderr, "native dense: HC residency guard pinned %zu skipped HC weight(s) to VRAM before expert cache\n",
+                             missing_hc.size());
+            }
+        }
+#endif
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
