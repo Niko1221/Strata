@@ -3,6 +3,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/native_dense.hpp"
+#include "strata/core/sycl_hc_q8.hpp"
 #include <cstdlib>
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -258,8 +259,27 @@ bool dense_slab_trim(std::vector<Pending>& pending) {
 }
 }
 
+// STRATA_HC_Q8=1 without a BF16 copy: per-device BF16 dequantization scratches (slot 0 = down, slot 1 = up;
+// cls 0 = prefill, cls 1 = single-token layer/lm_head), allocated once at load time.
+static void* g_sycl_hc_scratch[64][2][2] = {};
+static uint64_t g_sycl_hc_scratch_elems[64] = {};
+
 // the shared header declares the static member (b60aab1b); this port only needs the env switch
 bool NativeDense::hc_q8_requested() { return hc_q8_env(); }
+
+const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls) {
+    if (w.data != nullptr) return static_cast<const uint16_t*>(w.data);
+    if (w.hc_q8 == nullptr || slot < 0 || slot > 1 || cls < 0 || cls > 1) return nullptr;
+    const int dev = dpct::get_current_device_id();
+    if (dev < 0 || dev >= 64) return nullptr;
+    void* buf = g_sycl_hc_scratch[dev][cls][slot];
+    if (buf == nullptr || static_cast<uint64_t>(w.elements) > g_sycl_hc_scratch_elems[dev]) return nullptr;
+    strata::kernels::fused_gr_dequant_q8_0_split(static_cast<const uint8_t*>(w.hc_q8),
+                                                 static_cast<uint16_t*>(buf), w.elements, stream);
+    return static_cast<const uint16_t*>(buf);
+}
+
+void NativeDense::hc_bf16_release(void*, int, int) {}
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
@@ -306,10 +326,16 @@ NativeDense::~NativeDense() {
     dense_slab_free_blocks();
 }
 
+void NativeDense::materialize_packed_decode(bool, uint64_t) {
+    // SYCL repacks trunk Q8_0 matrices in-place via b60_build_dense_q8_caches() (+0 duplicate VRAM).
+    deferred_packs_.clear();
+}
+
 bool NativeDense::load(const std::vector<std::string> &shards,
                        WeightTable &table, std::string &err,
                        bool include_ple_key, int64_t layer_lo,
-                       int64_t layer_hi) try {
+                       int64_t layer_hi, bool defer_packed) try {
+    (void) defer_packed;
     auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
         if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
@@ -320,8 +346,13 @@ bool NativeDense::load(const std::vector<std::string> &shards,
     try {
         std::vector<Pending> pending;
         std::set<std::string> seen;
+        std::set<std::string> hc_dual;
+        if (hc_q8_requested()) {
+            if (!sycl_hc_q8_dual_names(shards, hc_dual, err)) return false;
+        }
         int max_in = 0;
-        uint64_t total = 0, hc_q8_bytes = 0;
+        uint64_t total = 0, hc_q8_bytes = 0, hc_bf16_skipped_bytes = 0;
+        size_t hc_q8_count = 0;
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
@@ -501,16 +532,14 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                 }
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed)});
             }
-            // STRATA_HC_Q8=1: the hyper-connection down / up projections (the layers' and the final mixer's) as Q8_0 for
-            // fused_gr_read_multi's Q8_0 read: the GGUF's own Q8_0 blocks (type 8, the Unsloth files), or Q8_0 of the
-            // GGUF's BF16 values (type 30, the ISTA files; ggml's reference rounding, on the host).  Uploaded in the
-            // read's split layout (fused_gr_q8_0_split_host).  The inject rows are not copied: the read takes the
-            // pack's BF16 ones, so STRATA_HC_Q8_INJECT has no effect here.  The BF16 copies stay in the arena (the
-            // prompt path's GEMMs read them): the Q8_0 copies are extra VRAM on this port, not a replacement.
-            if (hc_q8_requested())
+            // X1-Arc (STRATA_HC_Q8=1): upload ONLY hyper-connection pairs where BOTH down and up matrices are native
+            // Q8_0 (type 8) in the GGUF (strict dual-Q8 guard via hc_dual). Non-Q8_0 matrices (BF16, Q4_K, Q6_K, etc.)
+            // are never re-quantized. When the canonical BF16 copy was skipped in WeightTable::load, prefill and
+            // single-token fallback paths dequantize on the fly via NativeDense::hc_bf16_view().
+            if (hc_q8_requested() && !hc_dual.empty())
                 for (const auto& tensor : gguf.tensors()) {
-                    if ((tensor.type != 8 && tensor.type != 30) || !hc_q8_name(tensor.name) || tensor.shape.size() != 2 ||
-                        tensor.name.ends_with("_inject.weight") || outside(tensor.name) || !in_range(tensor.name)) continue;
+                    if (tensor.type != 8 || !hc_dual.count(tensor.name) || tensor.shape.size() != 2 ||
+                        outside(tensor.name) || !in_range(tensor.name)) continue;
                     auto found = table.table_.find(tensor.name);
                     if (found == table.table_.end() || found->second.hc_q8 != nullptr) continue;
                     auto& ref = found->second;
@@ -524,15 +553,7 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                         return false;
                     }
                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1, bytes = n / 32 * 34;
-                    std::vector<uint8_t> q8;
                     const uint8_t* blocks = (const uint8_t*) gguf.tensor_data(tensor);
-                    if (tensor.type == 30) {
-                        const uint16_t* src = (const uint16_t*) blocks;
-                        std::vector<float> f((size_t) n);
-                        for (uint64_t i = 0; i < n; ++i) { const uint32_t u = (uint32_t) src[i] << 16; std::memcpy(&f[i], &u, 4); }
-                        q8 = q8_0_of(f.data(), n);
-                        blocks = q8.data();
-                    }
                     std::vector<uint8_t> split((size_t) bytes);
                     strata::kernels::fused_gr_q8_0_split_host(blocks, split.data(), ref.ne1, ref.ne0);
                     void* p = nullptr;
@@ -545,7 +566,33 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                     ref.hc_q8 = p;
                     weights_.push_back(p);
                     hc_q8_bytes += bytes;
+                    ++hc_q8_count;
+                    if (ref.data == nullptr) hc_bf16_skipped_bytes += n * 2;
                 }
+        }
+        if (hc_q8_requested()) {
+            uint64_t max_elems = 0;
+            for (const auto& [name, ref] : table.table_)
+                if (ref.hc_q8 != nullptr && ref.data == nullptr)
+                    max_elems = (std::max)(max_elems, (uint64_t) ref.elements);
+            const int dev = dpct::get_current_device_id();
+            if (max_elems > 0 && dev >= 0 && dev < 64 && max_elems > g_sycl_hc_scratch_elems[dev]) {
+                for (int c = 0; c < 2; ++c)
+                    for (int s = 0; s < 2; ++s) {
+                        if (g_sycl_hc_scratch[dev][c][s]) {
+                            sycl::free(g_sycl_hc_scratch[dev][c][s], dpct::get_in_order_queue());
+                            g_sycl_hc_scratch[dev][c][s] = nullptr;
+                        }
+                        void* b = strata::malloc_device_guarded((size_t) max_elems * 2, dpct::get_in_order_queue(),
+                                                                "hc_bf16_view scratch");
+                        if (!b) {
+                            err = "native dense (STRATA_HC_Q8): scratch allocation failed";
+                            return false;
+                        }
+                        g_sycl_hc_scratch[dev][c][s] = b;
+                    }
+                g_sycl_hc_scratch_elems[dev] = max_elems;
+            }
         }
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
         void* allocation = nullptr;
@@ -599,9 +646,15 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                          packed_count, packed_bytes / 1048576.0);
         scratch_ = scratch.release();
         bytes_ = total + hc_q8_bytes;
-        if (hc_q8_requested())
-            std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
-                         (double) hc_q8_bytes / 1073741824.0);
+        if (hc_q8_requested()) {
+            const double q8_mib = (double) hc_q8_bytes / 1048576.0;
+            const double skipped_mib = (double) hc_bf16_skipped_bytes / 1048576.0;
+            if (hc_q8_count > 0)
+                std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %zu dual-Q8_0 HC projections (%.1f MiB Q8_0, %.1f MiB BF16 skipped, net %+.1f MiB VRAM)\n",
+                             hc_q8_count, q8_mib, skipped_mib, q8_mib - skipped_mib);
+            else
+                std::fprintf(stderr, "strata: STRATA_HC_Q8=1: 0 dual-Q8_0 HC pairs in GGUF (strict dual-Q8 guard kept BF16)\n");
+        }
         return true;
     } catch (const std::exception& error) {
         err = std::string("native dense: ") + error.what();

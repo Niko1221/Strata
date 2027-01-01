@@ -15,6 +15,7 @@
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/qwen4_xe2_w3.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -197,6 +198,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     }
     // every owned GDN layer's recurrence and conv history
     cs->memset(s.gdn_state, 0, (size_t)s.gdn_alloc * gdn_state_floats(g) * 4);
+    strata::kernels::qwen4_xe2_w3_gdn_invalidate();
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would

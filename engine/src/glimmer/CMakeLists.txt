@@ -309,6 +309,9 @@ if(STRATA_ENABLE_SYCL)
     sycl/glimmer_sycl_kquant.dp.cpp
     sycl/glimmer_sycl_xmx_esimd.dp.cpp
     sycl/glimmer_sycl_bitplane_esimd.dp.cpp
+    sycl/w3/xe2_kv_q4_0_attn.dp.cpp
+    sycl/w3/xe2_kvpack.dp.cpp
+    sycl/glimmer_sycl_w3_bridge.dp.cpp
     sycl/glimmer_sycl_engine.dp.cpp
   )
   set_source_files_properties(${_glimmer_sycl_srcs} PROPERTIES
@@ -317,6 +320,7 @@ if(STRATA_ENABLE_SYCL)
 
   set(_glimmer_sycl_includes
     ${CMAKE_CURRENT_SOURCE_DIR}/sycl
+    ${CMAKE_CURRENT_SOURCE_DIR}/sycl/w3
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${_glimmer_engine_root}/third_party/stb
     ${_glimmer_engine_root}/include
@@ -366,6 +370,9 @@ if(STRATA_ENABLE_SYCL)
       sycl/glimmer_sycl_kquant.dp.cpp
       sycl/glimmer_sycl_xmx_esimd.dp.cpp
       sycl/glimmer_sycl_bitplane_esimd.dp.cpp
+      sycl/w3/xe2_kv_q4_0_attn.dp.cpp
+      sycl/w3/xe2_kvpack.dp.cpp
+      sycl/glimmer_sycl_w3_bridge.dp.cpp
     )
     set_source_files_properties(sycl/glimmer_sycl_tests.dp.cpp PROPERTIES
       COMPILE_OPTIONS "${_glimmer_sycl_compile};${_glimmer_sycl_fp};-Wno-unused-parameter;-Wno-unused-variable;-Wno-deprecated-declarations"
@@ -431,6 +438,34 @@ else()
     glimmer_vision_cuda.cu
     ${_glimmer_volta_srcs}
   )
+
+  # Blackwell sm_120a Wave-2 kernel bridge: compiled strictly for 120a ONLY so sm_70..sm_90 / sm_121a
+  # never compile sm_120a PTX (TMA / PDL / block-scaled MMA).
+  set(_glimmer_has_sm120_wave2 OFF)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+    string(JOIN ";" _glimmer_arch_str ${CMAKE_CUDA_ARCHITECTURES})
+    if(_glimmer_arch_str MATCHES "(^|;)120a?($|;)")
+      set(_glimmer_has_sm120_wave2 ON)
+    endif()
+  endif()
+  if(_glimmer_has_sm120_wave2)
+    add_library(glimmer_sm120_wave2_obj OBJECT glimmer_sm120_wave2.cu)
+    set_target_properties(glimmer_sm120_wave2_obj PROPERTIES
+      CUDA_ARCHITECTURES "120a"
+      CUDA_STANDARD 20
+      CUDA_STANDARD_REQUIRED ON
+    )
+    target_include_directories(glimmer_sm120_wave2_obj PRIVATE ${_glimmer_includes})
+    target_compile_definitions(glimmer_sm120_wave2_obj PRIVATE STRATA_GLIMMER_HAS_SM120_WAVE2=1)
+    target_compile_options(glimmer_sm120_wave2_obj PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>
+    )
+    if(WIN32 AND MSVC)
+      set_target_properties(glimmer_sm120_wave2_obj PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+    endif()
+    list(APPEND _glimmer_gpu_srcs $<TARGET_OBJECTS:glimmer_sm120_wave2_obj>)
+    message(STATUS "strata-glimmer: enabled Blackwell Wave-2 sm_120a kernel bridge")
+  endif()
 endif()
 if(UNIX AND NOT APPLE)
   list(APPEND _glimmer_libs ${CMAKE_DL_LIBS})
@@ -474,7 +509,10 @@ if(STRATA_ENABLE_HIP)
     list(APPEND _glimmer_libs dxgi)
   endif()
 else()
-  target_compile_definitions(strata-glimmer PRIVATE STRATA_VISION_CUDA=1)
+  target_compile_definitions(strata-glimmer PRIVATE
+    STRATA_VISION_CUDA=1
+    $<$<BOOL:${_glimmer_has_sm120_wave2}>:STRATA_GLIMMER_HAS_SM120_WAVE2=1>
+  )
   target_compile_options(strata-glimmer PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-ffp-contract=off>
@@ -513,7 +551,7 @@ if(STRATA_BUILD_TESTS)
 endif()
 
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
-  add_executable(glimmer_unit_tests
+  set(_glimmer_unit_test_srcs
     tests/glimmer_unit_tests.cu
     glimmer_vision.cpp
     glimmer_vision_cuda.cu
@@ -521,6 +559,10 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
     ${_glimmer_volta_srcs}
     ${_glimmer_cpu_ffn_srcs}
   )
+  if(_glimmer_has_sm120_wave2)
+    list(APPEND _glimmer_unit_test_srcs $<TARGET_OBJECTS:glimmer_sm120_wave2_obj>)
+  endif()
+  add_executable(glimmer_unit_tests ${_glimmer_unit_test_srcs})
   if(COMMAND strata_utf8_manifest)
     strata_utf8_manifest(glimmer_unit_tests)
   endif()
@@ -531,6 +573,7 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   target_compile_definitions(glimmer_unit_tests PRIVATE
     GLIMMER_VERSION="${GLIMMER_VERSION}"
     STRATA_VISION_CUDA=1
+    $<$<BOOL:${_glimmer_has_sm120_wave2}>:STRATA_GLIMMER_HAS_SM120_WAVE2=1>
   )
   target_compile_options(glimmer_unit_tests PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>

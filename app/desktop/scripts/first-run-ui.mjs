@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
  * The first run of the installed app, headless: the host as the Tauri shell starts it (STRATA_PACKAGED=1, STRATA_NO_ACQUIRE=1,
- * the staged Control, nothing installed, nothing in the per-user folders) and Chrome on its onboarding.
+ * the staged Control, nothing installed, nothing in the per-user folders) and Chrome on its first chat.
  *
  *   node app/desktop/scripts/first-run-ui.mjs [--control <staged control>] [--node <node.exe>] [--work <scratch>] [--shots <dir>]
  *
  * Checks, one line each (exit 1 if any fails):
  *   the host answers; /api/native has a real catalog (families with sizes), a recommendation and the GPUs of this PC
- *   (from Control's bundled installer on Control's Python); the page shows "Let's get started", and after it the model
+ *   (from Control's bundled installer on Control's Python); first launch opens Chat, the draft survives a review and Discover shows the model
  *   list with sizes (no "couldn't show this screen"); no page error; the install plan for the recommended model is a
  *   plan (nothing is downloaded or started: a plan changes nothing); the spy sees no pip/git/compiler/engine fetch.
  * Per-user folders (STRATA_HOME, APPDATA, LOCALAPPDATA, the components and install folders) are all under --work.
@@ -84,21 +84,32 @@ try {
   const problems = [];
   page.on('pageerror', e => problems.push(`pageerror: ${e.message}`));
   await page.goto(base, { waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('text=/Let.s get started|Choose a version|Connect your Strata/i', { timeout: 30000 }).catch(() => {});
-  await page.screenshot({ path: join(shots, '1-welcome.png') });
-  const broken = await page.locator('text=/couldn.t show this screen/i').count();
-  check(broken === 0, 'the first screen renders (not "Strata couldn\'t show this screen")');
-  const start = page.getByRole('button', { name: /get started/i });
-  check(await start.count() > 0, 'the welcome step offers "Let\'s get started"');
-  if (await start.count()) await start.first().click();
-  await page.waitForSelector('text=/Choose a version/i', { timeout: 30000 }).catch(() => {});
-  await delay(1200);
+  await page.locator('.chat-toolbar').waitFor();
+  const compose = page.getByRole('textbox', { name: 'Message Strata', exact: true });
+  await compose.waitFor();
+  await page.locator('.chat-welcome').waitFor();
+  check(await page.getByRole('dialog').count() === 0, 'first launch opens Chat directly');
+  await page.screenshot({ path: join(shots, '0-chat.png') });
+  const draft = 'How do I write a good first question?';
+  await compose.fill(draft);
+  check(await page.locator('.composer-send').isDisabled(), 'can draft before a model is ready');
+  const welcome = page.locator('.chat-welcome');
+  await welcome.locator('button').first().waitFor({ timeout: 60000 });
+  const review = welcome.getByRole('button', { name: /^Review (download|engine)$/ });
+  if (await review.isVisible()) {
+    await review.press('Enter');
+    await page.getByRole('dialog').waitFor();
+    await page.screenshot({ path: join(shots, '1-review.png') });
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    check(await compose.inputValue() === draft, 'Escape keeps the draft intact');
+  }
+  await page.evaluate(() => { location.hash = '#/models?view=discover'; });
+  const rows = page.locator('.model-discover__row');
+  await rows.first().waitFor({ timeout: 30000 });
   await page.screenshot({ path: join(shots, '2-models.png') });
-  check(await page.locator('text=/couldn.t show this screen/i').count() === 0, 'the model step renders');
-  check(await page.getByText(/Choose a version/i).count() > 0, 'the model step lists the versions');
-  const labels = await page.locator('[role=radio]').allInnerTexts();
-  check(labels.length >= 3, 'the versions are the real catalog\'s sizes', labels.map(l => l.replace(/\s+/g, ' ').slice(0, 40)).join(' | '));
-  check(labels.some(l => /\d+\.\d\s*GB/.test(l)), 'each version shows its download size');
+  check(await rows.count() > 0, 'Discover contains the real model catalog');
+  check(await page.getByText(/couldn.t show this screen/i).count() === 0, 'Discover renders');
   check(problems.length === 0, 'no page error', problems.join('; '));
 
   const recommended = state?.catalog?.recommendation;

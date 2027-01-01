@@ -1,25 +1,32 @@
-# Run hy4-flash on a single NVIDIA GPU
+# Run Hy4.1-Flash GGUF across CUDA, HIP, Metal, and SYCL
 
 [简体中文](README.zh-CN.md) · [Apple Silicon (Metal)](README_MAC-Metal.md)
 
-## Models
+## Models (`AngelSlim/Hy4.1-flash-GGUF`)
 
-Keep both GGUF shards in the same directory. Pass the directory or the first shard as `MODEL`.
+Keep both GGUF shards in the same directory (Shard 2 is identical across all Hy4.1 quants and automatically deduplicated on disk to save 59 GiB per extra quant; legacy Hy4.0 Shard 2 files are rejected by full SHA-256 verification). Pass the directory or the first shard as `MODEL`.
 
-| Model | GGUF files | Description |
-|---|---|---|
-| `Hy4-flash-Q4_K_M_MTP_Q8_0` | `Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf`, `Hy4-flash-Q4_K_M_MTP_Q8_0-00002-of-00002.gguf` | Full expert set with built-in MTP. |
-| `Hy4-flash-Q4_K_M_MTP_Q8_0_Prune25` | `Hy4-flash-Q4_K_M_MTP_Q8_0_Prune25-00001-of-00002.gguf`, `Hy4-flash-Q4_K_M_MTP_Q8_0_Prune25-00002-of-00002.gguf` | 25% of the experts pruned, reducing host RAM requirements. |
+| Model | GGUF files | Routed bank | Recommended hardware |
+|---|---|---:|---|
+| `IQ2_CH` | `Hy4.1-flash-IQ2_CH-00001-of-00002.gguf`, `Hy4.1-flash-IQ2_CH-00002-of-00002.gguf` | `41.44 GiB` | 12–24 GB VRAM + 64 GB RAM, Arc Pro B70, 64 GB unified rigs |
+| `IQ2_AH` | `Hy4.1-flash-IQ2_AH-00001-of-00002.gguf`, `Hy4.1-flash-IQ2_AH-00002-of-00002.gguf` | `49.73 GiB` | 64–96 GB Macs, 24–32 GB VRAM + 80–128 GB RAM |
+| `Q4_K_M` | `Hy4.1-flash-Q4_K_M-00001-of-00002.gguf`, `Hy4.1-flash-Q4_K_M-00002-of-00002.gguf` | `83.35 GiB` | 128 GB+ RAM / unified memory, 32–96 GB VRAM |
+
+Companion assets (optional, auto-attached when present):
+- **DFly2.1 Drafter:** `Hy4.1-flash-DFly2.1-Q8_0.gguf` (`907,787,200` B), `dfly-Q8_0.gguf`, or `dfly-BF16.gguf` (default ON with adaptive backoff, up to 7 lossless draft tokens/step)
+- **SigLIP2 Vision:** `mmproj-Hy4.1-flash-bf16.gguf` (`971,849,088` B, CPU default with 0 VRAM on `< 22 GB` discrete GPUs, GPU on `>= 24 GB` / UMA, override with `--vision-mode cpu|gpu`)
+
+### Local / Own-File Single-File Trunks (`GSQ-RCO` + `ngram.gguf`)
+
+Strata also recognizes local single-file `hy_v4_flash` GGUF trunks (`2.25.gguf`, `2.75.gguf`, `3.0.gguf`, `3.5.gguf`, or any custom `hy_v4_flash` GGUF) paired with a separate Engram GGUF (`ngram.gguf` in `BF16`, `IQ4_NL`, `Q8_0`, `F16`, or verified Hy4.1 `F8_E4M3`). Put the trunk and `ngram.gguf` in the same folder (or pass `--engram /path/to/ngram.gguf`); Strata automatically validates the Engram table (rejecting legacy Hy4.0 Shard 2 files) and passes `--engram <path>` cleanly across **CUDA (`strata-hy4`), HIP (`strata-hy4`), SYCL (`strata-hy4-sycl`), and Metal (`strata-hy4`)**.
 
 ## Hardware and memory
 
-This guide uses Linux x86_64, CUDA Toolkit 12.8, CMake 3.24+, Ninja, a C++20 compiler and Python 3.10+.
+Supported across **NVIDIA CUDA, AMD HIP, Apple Silicon Metal, and Intel Arc SYCL** (Windows, Linux, macOS).
 
-**We recommend a GPU with at least 16 GiB of VRAM.** With the full model, a 64K context limit and Q8_0 KV, the launcher budgets about 12 GiB for resident weights, the KV cache and workspace before allocating the GPU expert pool. On a 16 GiB card, start with `CTX=32768` and try [DFly](#speculative-decoding) for generation (about 5% faster for prose and 27% faster for code than the default with drafting off in the test below).
+With **30×512 SWA ring KV compaction**, 128K context requires only **`1.70 GiB` FP16** (or **`< 1.0 GiB` Q8_0**) instead of `5.91 GiB`, lifting Apple Silicon Metal's context limit to `128K–256K+`.
 
-Use `--plan` on the target card to check the GPU expert pool, especially after changing the context limit or enabling a drafter. The Engram table in the second shard is read on demand. Accessed pages can remain in the OS page cache.
-
-By default, RAM holds a complete copy of the trunk experts (about 83.4 GiB for the full model), and VRAM caches active experts. Allow at least 128 GiB of available host RAM for this configuration. If RAM is tight, use `--resident-experts` to split the experts between VRAM and RAM. For the full model, subtract the GPU expert pool size shown by `--plan` from 83.4 GiB to estimate the expert weights in RAM. Allow additional RAM for swap slots, transfer buffers and other process memory.
+Use `--plan` on the target card to inspect the GPU expert pool and SWA KV budget. The 59.01 GiB FP8 E4M3 Engram table in Shard 2 streams asynchronously from NVMe/SSD on demand. Existing local Hy4.0 `.strata` packs remain discoverable and runnable read-only.
 
 ## Build
 
@@ -89,7 +96,8 @@ Passing `--dfly-model` selects DFly. The default is three draft tokens per verif
 | `EXPERT_VRAM` | Automatic | GPU trunk expert budget in GiB. See `--plan` for the selected context and drafter. |
 | `MTP=on/off` or `--mtp on/off` | Automatic | Enable or disable built-in MTP. |
 | `DRAFTING` or `--drafting` | `auto` | `auto`, `mtp`, `dfly` or `off`. |
-| `DFLY_MODEL` or `--dfly-model PATH` | Unset | External Q8_0 DFly GGUF. |
+| `DFLY_MODEL` or `--dfly-model PATH` | Unset | External Q8_0 / BF16 DFly GGUF (auto-discovered when `Hy4.1-flash-DFly2.1-Q8_0.gguf`, `dfly-Q8_0.gguf`, or `dfly-BF16.gguf` sits beside the model). |
+| `--engram PATH` | Auto-discovered | Separate Hy4.1 Engram GGUF (e.g. `ngram.gguf` in BF16 or IQ4_NL) paired with a single-file trunk; passed to CUDA, HIP, SYCL, and Metal engines. |
 | `DRAFT_TOKENS=N` or `--draft-tokens N` | MTP automatic, DFly `3` | MTP accepts 1–7, DFly 1–5. When MTP is enabled, the full model typically drafts three and Prune25 drafts one. |
 | `KV` | `int8` | Latent KV precision, `int8` (Q8_0) or `fp16`. |
 | `CPU_MISS_MAX` | `16` | Maximum cache misses computed on the CPU per layer. Zero disables CPU expert execution. |
@@ -104,7 +112,7 @@ Use `--set KEY=VAL` to override the launcher's settings.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `STRATA_HY4_FLASH_CPU_WORKERS` | `32` | CPU expert worker threads. |
+| `STRATA_HY4_FLASH_CPU_WORKERS` | `0` (auto) | CPU expert worker threads (`0` selects physical core count automatically). |
 | `STRATA_HY4_FLASH_CPU_TIER` | best available | CPU expert row kernels: `scalar`, `avx2` or (default on CPUs with AVX-512 VNNI) the VNNI tier. All tiers give the same bits; this only caps the speed tier, for tests and diagnosis. |
 | `STRATA_HY4_FLASH_PREFILL_CHUNK` | Hardware-dependent | Tokens per prefill chunk, for example `512`, `1024`, `2048`, `4096` or `auto`. |
 | `STRATA_HY4_FLASH_PREFILL_BORROW` | Selected by the launcher | `1` allows prefill to borrow VRAM from the trunk expert pool. Use `0` to disable it. Split residency (`--resident-experts`) skips borrowing. |

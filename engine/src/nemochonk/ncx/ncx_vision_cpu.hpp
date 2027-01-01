@@ -81,14 +81,17 @@ void attention_gemm(Pool& pool, const float* Q, const float* K, const float* V, 
 bool avx2_available();
 
 // Positive caller settings take precedence. Zero on return means an invalid NCXV_THREADS limit.
-int cpu_vision_threads(int requested, const char* limit, unsigned hardware);
+// When cap_70 is true and no explicit thread count or NCXV_THREADS is set, cap at 70% of logical cores.
+int cpu_vision_threads(int requested, const char* limit, unsigned hardware, bool cap_70 = false);
 
 struct CpuVision {
     int threads = 0;
+    bool cap_70_default = false;
     bool round_bf16 = true;  // round activations to bf16 where the reference stores bf16 (false: fp32 throughout)
     int attn_gemm_min_n = 1024;  // patches from which attention runs through the packed GEMM (env NCXV_ATTN_GEMM_MIN)
     bool load(const ncx::Pack& pk, std::string& err);
-    bool encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err);
+    bool encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err,
+                const std::function<bool()>& cancel_fn = {});
     size_t ram_bytes() const;
 
     std::unique_ptr<Pool> pool;

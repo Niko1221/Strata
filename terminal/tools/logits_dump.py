@@ -10,8 +10,16 @@ the position, the top-5 (id, logit), the number of non-finite and non-zero value
 
     python3 tools/logits_dump.py dump.bin            # one line per record (its first row)
     python3 tools/logits_dump.py dump.bin --rows     # every row of every record
-Standard library only (struct, array)."""
+    python3 tools/logits_dump.py one.bin --compare repeat.bin
+
+Compare matching verify windows from the same inputs and settings. The dump lacks request IDs
+and emitted tokens. It cannot identify batch lanes or establish token parity. The report separates
+FP32 bits from steps between representable finite values (+0 and -0 are zero steps apart).
+A mismatch is a measurement. Invalid or unaligned data is an error."""
+import argparse
 import array
+import itertools
+import json
 import math
 import struct
 import sys
@@ -57,13 +65,57 @@ def row_stats(row):
             "max_abs": max((abs(v) for v, _ in finite), default=float("nan")), "top5": [(i, round(v, 4)) for v, i in top]}
 
 
+def _rank(bits):
+    # Fold the two signs onto the same origin and reverse the negative half.
+    return 0x80000000 - bits if bits & 0x80000000 else bits
+
+
+def compare(left, right):
+    """Compare the stored FP32 representations without converting through Python floats."""
+    if struct.calcsize("@I") != 4 or array.array("f").itemsize != 4:
+        raise ValueError("comparison requires 32-bit native float and unsigned int")
+    rows = values = changed = largest = 0
+    first = None
+    for index, (a, b) in enumerate(itertools.zip_longest(records(left), records(right))):
+        if a is None or b is None or a[:4] != b[:4] or a[0] != index:
+            raise ValueError(f"unaligned record {index}")
+        for k, (x, y) in enumerate(zip(a[4], b[4])):
+            rows += 1
+            values += len(x)
+            for token, (u, v) in enumerate(zip(memoryview(x).cast("B").cast("I"),
+                                               memoryview(y).cast("B").cast("I"))):
+                if (u & 0x7fffffff) >= 0x7f800000 or (v & 0x7fffffff) >= 0x7f800000:
+                    raise ValueError(f"non-finite logit at record {index}, row {k}, token {token}")
+                if u != v:
+                    if first is None:
+                        first = {"record": index, "row": k, "position": a[3] + k, "token": token}
+                    largest = max(largest, abs(_rank(u) - _rank(v)))
+                    changed += 1
+    if not rows:
+        raise ValueError("no logit rows")
+    return {"rows": rows, "values": values, "bit_exact": changed == 0, "bit_mismatched_values": changed,
+            "max_ulp": largest, "first_difference": first}
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 0 if argv else 2
-    every = "--rows" in argv
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rows", action="store_true")
+    mode.add_argument("--compare", metavar="FILE")
+    args = parser.parse_args(argv)
+    if args.compare is not None:
+        try:
+            print(json.dumps(compare(args.path, args.compare)))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return 0
+    every = args.rows
     n = 0
-    for rec, t, n_vocab, pos, rows in records(argv[0]):
+    for rec, t, n_vocab, pos, rows in records(args.path):
         for k, row in enumerate(rows if every else rows[:1]):
             s = row_stats(row)
             print(f"record {rec} T={t} n_vocab={n_vocab} position {pos + k}: top5 {s['top5']} max|x| {s['max_abs']:.4g} "

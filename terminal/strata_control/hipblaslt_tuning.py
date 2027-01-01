@@ -34,15 +34,17 @@ SWITCH = "STRATA_HIPBLASLT_TABLE"            # on | auto | off
 AUTO_USES_TABLE = False
 #: The owner's decision (2026-10-19): "auto" uses the table on these architectures only. gfx1151 (Strix Halo): a community A/B measured
 #: 251 -> 529 prompt tok/s (2.11x) with the table; on gfx1201 the gain was ~1% and decode lost ~2% (notes-021-hip.md), so it stays opt-in there.
-AUTO_ARCHS = ("gfx1151", "gfx1150", "gfx1103")
+AUTO_ARCHS = ("gfx1151", "gfx1150", "gfx1103", "gfx1100", "gfx1101", "gfx1200", "gfx1201")
 ENGINE_VAR = "STRATA_HIPBLASLT_TUNING"       # what the engine reads: the path of one table
 TABLE_DIR = "tuning"                         # inside an engine package
 HEADER = "STRATA_HIPBLASLT_TUNING_V1"
 HEADER_V2 = "STRATA_HIPBLASLT_TUNING_V2"
+ROCBLAS_HEADER = "STRATA_ROCBLAS_TUNING_V1"
 MIN_V2_VERSION = 100500                      # ROCm 10.2.0 (hipBLASLt 1.5.0): getAlgoName() kernel names are stable across >= 100500
 OFF_WORDS = ("off", "0", "no", "false", "none", "disable", "disabled")
 ON_WORDS = ("on", "1", "yes", "true", "force", "enable", "enabled")
 _NAME = re.compile(r"^(gfx[0-9a-f]+)-hipblaslt-(\d+)\.txt$")
+_ROCBLAS_NAME = re.compile(r"^(gfx[0-9a-f]+)-rocblas-([0-9A-Za-z._-]+)\.txt$")
 
 
 def table_name(arch: str, version: int) -> str:
@@ -83,6 +85,30 @@ def header_ok(path: Path, arch: str, version: int) -> bool:
     return header_format_version(path, arch, version) is not None
 
 
+def count_tuning_rows(path: Path | str) -> tuple[int, int]:
+    """Return (total_data_rows, qwen4_2048_rows) in a hipBLASLt tuning table (0, 0 on I/O error)."""
+    path = Path(path)
+    total = 0
+    qwen4 = 0
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line or line.startswith("STRATA_HIPBLASLT_TUNING"):
+                continue
+            parts = line.split()
+            if len(parts) >= 6 and parts[0] in ("f16", "bf16"):
+                total += 1
+                try:
+                    n, k = int(parts[1]), int(parts[2])
+                    if n == 2048 or k == 2048 or (n == 8192 and k in (256, 2048)) or (k == 8192 and n in (4, 256)):
+                        qwen4 += 1
+                except ValueError:
+                    pass
+    except OSError:
+        return (0, 0)
+    return (total, qwen4)
+
+
 def tables_in(folder) -> dict[tuple[str, int], Path]:
     """{(arch, version): path} for every table file in a folder."""
     found = {}
@@ -114,6 +140,9 @@ def stage_tables(stage, archs, version: int | None, source) -> list[str]:
             continue
         if not header_ok(path, arch, version):
             raise SystemExit(f"{path}: the second line does not say '{HEADER} {arch} {version}'")
+        total_rows, _ = count_tuning_rows(path)
+        if total_rows <= 0:
+            raise SystemExit(f"{path}: tuning table has 0 data rows (packaging gate)")
         (stage / TABLE_DIR).mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, stage / TABLE_DIR / path.name)
         copied.append(path.name)
@@ -126,9 +155,42 @@ def missing_report(archs, version: int | None, source) -> dict[str, list[int]]:
     return {a: sorted(v for (arch, v) in have if arch == a) for a in archs if version is None or (a, version) not in have}
 
 
+def rocblas_header_ok(path: Path, arch: str, ver: str) -> bool:
+    """True when a `<arch>-rocblas-<ver>.txt` file declares `STRATA_ROCBLAS_TUNING_V1 <arch> <ver...>`."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="ignore").splitlines()[:24]
+    except OSError:
+        return False
+    prefix = f"{ROCBLAS_HEADER} {arch} "
+    ver_clean = ver.rstrip(".")
+    for raw in lines:
+        s = raw.strip()
+        if s.startswith(prefix):
+            got_ver = s[len(prefix):].strip().split()[0].rstrip(".")
+            if got_ver == ver_clean or got_ver.startswith(ver_clean) or ver_clean.startswith(got_ver):
+                return True
+    return False
+
+
+def count_rocblas_rows(path: Path | str) -> int:
+    """Count non-comment data rows in a rocBLAS tuning table (0 on I/O error)."""
+    total = 0
+    try:
+        for raw in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line or line.startswith(ROCBLAS_HEADER):
+                continue
+            if len(line.split()) >= 5:
+                total += 1
+    except OSError:
+        return 0
+    return total
+
+
 def check_stage(stage, archs) -> list[str]:
     """What is wrong with the tuning of a staged HIP package (empty list: fine): BUILD.json must say which hipBLASLt it carries, and every
-    table in tuning/ must be named <arch>-hipblaslt-<that version>.txt for an architecture of the package with a header that says the same."""
+    table in tuning/ must be named <arch>-hipblaslt-<that version>.txt or <arch>-rocblas-<version>.txt for an architecture of the package
+    with a matching header and at least one data row."""
     stage, problems = Path(stage), []
     version = package_version(stage)
     if version is None:
@@ -137,14 +199,26 @@ def check_stage(stage, archs) -> list[str]:
     if folder.is_dir():
         for path in sorted(folder.iterdir()):
             m = _NAME.match(path.name)
-            if not m:
-                problems.append(f"tuning/{path.name} is not named <arch>-hipblaslt-<version>.txt")
-            elif m.group(1) not in archs:
-                problems.append(f"tuning/{path.name} is for {m.group(1)}, which this package has no code for")
-            elif version is not None and int(m.group(2)) != version:
-                problems.append(f"tuning/{path.name} is for hipBLASLt {m.group(2)}, this package carries {version}")
-            elif not header_ok(path, m.group(1), int(m.group(2))):
-                problems.append(f"tuning/{path.name}: the header line does not say '{HEADER} {m.group(1)} {m.group(2)}'")
+            if m:
+                if m.group(1) not in archs:
+                    problems.append(f"tuning/{path.name} is for {m.group(1)}, which this package has no code for")
+                elif version is not None and int(m.group(2)) != version:
+                    problems.append(f"tuning/{path.name} is for hipBLASLt {m.group(2)}, this package carries {version}")
+                elif not header_ok(path, m.group(1), int(m.group(2))):
+                    problems.append(f"tuning/{path.name}: the header line does not say '{HEADER} {m.group(1)} {m.group(2)}'")
+                elif count_tuning_rows(path)[0] <= 0:
+                    problems.append(f"tuning/{path.name}: tuning table has 0 data rows")
+                continue
+            mr = _ROCBLAS_NAME.match(path.name)
+            if mr:
+                if mr.group(1) not in archs:
+                    problems.append(f"tuning/{path.name} is for {mr.group(1)}, which this package has no code for")
+                elif not rocblas_header_ok(path, mr.group(1), mr.group(2)):
+                    problems.append(f"tuning/{path.name}: the header line does not say '{ROCBLAS_HEADER} {mr.group(1)} {mr.group(2)}'")
+                elif count_rocblas_rows(path) <= 0:
+                    problems.append(f"tuning/{path.name}: tuning table has 0 data rows")
+                continue
+            problems.append(f"tuning/{path.name} is not named <arch>-hipblaslt-<version>.txt or <arch>-rocblas-<version>.txt")
     return problems
 
 

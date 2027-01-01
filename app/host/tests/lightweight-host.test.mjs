@@ -245,6 +245,7 @@ test('two-phase workspace_search hydrates winning snippets, caps openDbs LRU, an
     assert.equal(indexMgr._openCount(), 4, 'openDbs capped at LRU 4 handles');
 
     memStore.remember({
+      source: 'user',
       title: 'Workspace 5 note',
       content: 'Proj 5 uses custom telemetry rank',
       kind: 'architecture',
@@ -274,13 +275,15 @@ test('two-phase workspace_search hydrates winning snippets, caps openDbs LRU, an
 test('chatStore.remove(id) deletes matching conflicts/<id>.rev*.json files without touching other chats', async () => {
   const root = mkdtempSync(join(tmpdir(), 'strata-lw-chats-'));
   try {
-    const store = createChatStore({ dir: root });
-    await store.save('chat-alpha', JSON.stringify({ id: 'chat-alpha', title: 'Alpha', messages: ['v1'] }));
-    await store.save('chat-alpha', JSON.stringify({ id: 'chat-alpha', title: 'Alpha', messages: ['v2'] }), { baseRev: 0 });
-    await store.save('chat-alpha.rev9', JSON.stringify({ id: 'chat-alpha.rev9', title: 'Other', messages: ['v1'] }));
-    await store.save('chat-alpha.rev9', JSON.stringify({ id: 'chat-alpha.rev9', title: 'Other', messages: ['v2'] }), { baseRev: 0 });
-
     const conflictsDir = join(root, 'chats', 'conflicts');
+    mkdirSync(conflictsDir, { recursive: true });
+    // Older versions displaced the canonical revision. Seed their files directly now that stale saves are rejected.
+    for (const id of ['chat-alpha', 'chat-alpha.rev9']) {
+      writeFileSync(join(conflictsDir, id + '.rev1.json'), JSON.stringify({ v: 1, rev: 1, session: { id, messages: ['v1'] } }));
+    }
+    const store = createChatStore({ dir: root });
+    await store.save('chat-alpha', JSON.stringify({ id: 'chat-alpha', title: 'Alpha', messages: ['v2'] }));
+    await store.save('chat-alpha.rev9', JSON.stringify({ id: 'chat-alpha.rev9', title: 'Other', messages: ['v2'] }));
     assert.ok(existsSync(join(conflictsDir, 'chat-alpha.rev1.json')));
     assert.ok(existsSync(join(conflictsDir, 'chat-alpha.rev9.rev1.json')));
 
@@ -353,6 +356,7 @@ test('sweepPreviews, sweepIncomingEngines, cloneOrCopyFile, archiveSkillFolder b
     const ws = join(root, 'ws');
     mkdirSync(ws, { recursive: true });
     writeFileSync(join(ws, 'app.txt'), 'v0');
+    utimesSync(join(ws, 'app.txt'), oldDate, oldDate);   // from before the run: the person changed nothing since
 
     const orphanDir = join(tsDir, 'orphan1');
     mkdirSync(join(orphanDir, 'A'), { recursive: true });
@@ -377,15 +381,20 @@ test('sweepPreviews, sweepIncomingEngines, cloneOrCopyFile, archiveSkillFolder b
     }));
 
     const forkTs = createForkTimeskip({ agent: {}, dir: tsDir });
-    assert.equal(existsSync(orphanDir), false, 'dead-session orphan run swept on startup');
+    assert.equal(existsSync(join(orphanDir, 'A')), false, 'the copies of a run that was cut off are swept on startup');
+    assert.equal(forkTs.status('orphan1').phase, 'failed', 'and the run says that it was cut off');
     assert.equal(forkTs.has('done1'), true, 'completed recent run reloaded on startup');
 
     const applied = forkTs.apply({ id: 'done1', which: 'b' });
     assert.equal(applied.applied, 'b');
-    assert.equal(existsSync(join(completedDir, 'A')), false, 'A/ copy deleted after apply()');
-    assert.equal(existsSync(join(completedDir, 'B')), false, 'B/ copy deleted after apply()');
+    assert.equal(existsSync(join(completedDir, 'A')) && existsSync(join(completedDir, 'B')), true, 'both copies stay while the original can be put back');
     assert.equal(existsSync(join(completedDir, 'rollback')), true, 'rollback preserved after apply()');
+    writeFileSync(join(ws, 'app.txt'), 'my own words');
+    assert.throws(() => forkTs.apply({ id: 'done1', restore: true }), /app\.txt changed after this version was kept/);
+    writeFileSync(join(ws, 'app.txt'), 'vB');
     assert.deepEqual(forkTs.apply({ id: 'done1', restore: true }), { restored: true });
+    writeFileSync(join(ws, 'app.txt'), 'my own words');
+    assert.throws(() => forkTs.apply({ id: 'done1', which: 'a' }), /app\.txt changed after this run started/, 'a file the person saved since is never overwritten');
 
     // 5. findBrowser caches lookup for 60s when cache: true
     clearBrowserCache();
@@ -414,81 +423,53 @@ test('sweepPreviews, sweepIncomingEngines, cloneOrCopyFile, archiveSkillFolder b
   }
 });
 
-test('remember() and memoryToolResult() report truncation correctly on both new and updated memories', () => {
+test('remember() keeps a rule word for word or refuses it, and says when only the title was shortened', () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'strata-lw-memtrunc-'));
   const memStore = createCognitiveMemoryStore({ dataDir });
+  const remember = rule => memStore.remember({ source: 'user', scope: 'global', kind: 'fact', ...rule });
   try {
-    const titleFits = memStore.remember({ title: 'A'.repeat(160), content: 'unused test content 1', kind: 'fact' });
-    assert.equal(titleFits.memory.title.length, 160);
-    assert.deepEqual(titleFits.discarded, undefined);
-    assert.equal(memoryToolResult(titleFits).text, `Saved memory [${titleFits.memory.id}] (fact, global): ${'A'.repeat(160)}`);
+    assert.throws(() => memStore.remember({ scope: 'global', title: 'Unasked', content: 'never approved' }), /Review and approve/);
 
-    const titleOverLimit = memStore.remember({ title: 'B'.repeat(200), content: 'unused test content 2', kind: 'fact' });
-    assert.equal(titleOverLimit.memory.title.length, 160);
-    assert.deepEqual(titleOverLimit.discarded, [{ field: 'title', limit: 160, dropped: 40 }]);
-    assert.equal(memoryToolResult(titleOverLimit).text, `Saved memory [${titleOverLimit.memory.id}] (fact, global): ${'B'.repeat(160)}\nMemory title exceeded char limit (160), 40 chars dropped.`);
+    const fits = remember({ title: 'A'.repeat(160), content: 'x'.repeat(4000) });
+    assert.equal(fits.memory.content.length, 4000);
+    assert.equal(fits.discarded, undefined);
+    assert.equal(memoryToolResult(fits).text, `Saved memory [${fits.memory.id}] (fact, global): ${'A'.repeat(160)}`);
 
-    memStore.remember({ title: 'Short title 1', content: 'unchanged body 1', kind: 'fact' });
-    const titleChangeFits = memStore.remember({ title: 'C'.repeat(160), content: 'unchanged body 1', kind: 'fact' });
-    assert.equal(titleChangeFits.memory.title.length, 160);
-    assert.deepEqual(titleChangeFits.discarded, undefined);
-    assert.equal(memoryToolResult(titleChangeFits).text, `Updated memory [${titleChangeFits.memory.id}] (fact, global): ${'C'.repeat(160)}`);
+    // A rule cut in the middle can say the opposite of what was meant: it is refused, not shortened.
+    assert.throws(() => remember({ title: 'Too long', content: 'x'.repeat(4001) }), /1 to 4,000 characters/);
+    assert.throws(() => remember({ title: 'Empty', content: '  ' }), /1 to 4,000 characters/);
 
-    memStore.remember({ title: 'Short title 2', content: 'unchanged body 2', kind: 'fact' });
-    const titleChangeOverLimit = memStore.remember({ title: 'D'.repeat(200), content: 'unchanged body 2', kind: 'fact' });
-    assert.equal(titleChangeOverLimit.memory.title.length, 160);
-    assert.deepEqual(titleChangeOverLimit.discarded, [{ field: 'title', limit: 160, dropped: 40 }]);
-    assert.equal(memoryToolResult(titleChangeOverLimit).text, `Updated memory [${titleChangeOverLimit.memory.id}] (fact, global): ${'D'.repeat(160)}\nMemory title exceeded char limit (160), 40 chars dropped.`);
+    const longTitle = remember({ title: 'B'.repeat(200), content: 'body 2' });
+    assert.deepEqual(longTitle.discarded, [{ field: 'title', limit: 160, dropped: 40 }]);
+    assert.equal(memoryToolResult(longTitle).text, `Saved memory [${longTitle.memory.id}] (fact, global): ${'B'.repeat(160)}\nMemory title exceeded char limit (160), 40 chars dropped.`);
 
-    const contentFits = memStore.remember({ title: 'Unused title 1', content: 'A'.repeat(4000), kind: 'fact' });
-    assert.equal(contentFits.memory.content.length, 4000);
-    assert.deepEqual(contentFits.discarded, undefined);
-
-    const contentOverLimit = memStore.remember({ title: 'Unused title 2', content: 'B'.repeat(5000), kind: 'fact' });
-    assert.equal(contentOverLimit.memory.content.length, 4000);
-    assert.deepEqual(contentOverLimit.discarded, [{ field: 'content', limit: 4000, dropped: 1000 }]);
-    assert.equal(memoryToolResult(contentOverLimit).text, `Saved memory [${contentOverLimit.memory.id}] (fact, global): Unused title 2\nMemory content exceeded char limit (4000), 1000 chars dropped.`);
-
-    memStore.remember({ title: 'Unchanged title 2', content: 'Short body 2', kind: 'fact' });
-    const contentChangeOverLimit = memStore.remember({ title: 'Unchanged title 2', content: 'D'.repeat(5000), kind: 'fact' });
-    assert.equal(contentChangeOverLimit.memory.content.length, 4000);
-    assert.deepEqual(contentChangeOverLimit.discarded, [{ field: 'content', limit: 4000, dropped: 1000 }]);
-    assert.equal(memoryToolResult(contentChangeOverLimit).text, `Updated memory [${contentChangeOverLimit.memory.id}] (fact, global): Unchanged title 2\nMemory content exceeded char limit (4000), 1000 chars dropped.`);
+    const edited = remember({ replaceId: longTitle.memory.id, expectedUpdate: longTitle.memory.updatedAt, title: 'D'.repeat(161), content: 'body 2b' });
+    assert.equal(edited.action, 'updated');
+    assert.equal(memoryToolResult(edited).text, `Updated memory [${edited.memory.id}] (fact, global): ${'D'.repeat(160)}\nMemory title exceeded char limit (160), 1 chars dropped.`);
+    assert.equal(memStore.list({ includeAllWorkspaces: true }).length, 2);
   } finally {
     memStore.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
 
-test('remember() refuses to overwrite a different memory when truncation would collide titles or content', () => {
+test('remember() never changes another rule: equal or similar titles stay side by side, and an edit needs the version that was read', () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'strata-lw-memcollide-'));
   const memStore = createCognitiveMemoryStore({ dataDir });
+  const remember = rule => memStore.remember({ source: 'user', scope: 'global', kind: 'fact', ...rule });
   try {
     const A160 = 'A'.repeat(160);
-    memStore.remember({ title: `${A160}X`, content: 'body 1', kind: 'fact' });
+    const first = remember({ title: `${A160}X`, content: 'body 1' });
+    assert.equal(remember({ title: `${A160}Y`, content: 'body 2' }).action, 'created');
+    assert.equal(remember({ title: A160, content: 'body 3' }).action, 'created');
+    assert.equal(remember({ title: 'Another title', content: 'body 1' }).action, 'unchanged', 'the same rule is not saved twice');
+    const all = () => memStore.list({ includeAllWorkspaces: true }).map(m => m.content).sort();
+    assert.deepEqual(all(), ['body 1', 'body 2', 'body 3']);
 
-    assert.throws(
-      () => memStore.remember({ title: `${A160}Y`, content: 'body 2', kind: 'fact' }),
-      /only after truncating to 160 characters/
-    );
-    const afterTitle = memStore.list({ includeAllWorkspaces: true });
-    assert.equal(afterTitle.length, 1);
-    assert.equal(afterTitle[0].content, 'body 1');
-
-    const sameContent = memStore.remember({ title: `${A160}Y`, content: 'body 1', kind: 'fact' });
-    assert.equal(sameContent.action, 'updated');
-
-    const exactTitle = memStore.remember({ title: A160, content: 'body 3', kind: 'fact' });
-    assert.equal(exactTitle.action, 'updated');
-
-    memStore.remember({ title: 'Content one', content: `${'C'.repeat(4000)}tail-one`, kind: 'fact' });
-    assert.throws(
-      () => memStore.remember({ title: 'Content two', content: `${'C'.repeat(4000)}tail-two`, kind: 'fact' }),
-      /in the first 4000 characters only/
-    );
-    const afterContent = memStore.list({ includeAllWorkspaces: true });
-    assert.equal(afterContent.length, 2);
-    assert.equal(afterContent.find(m => m.title === 'Content one').content, 'C'.repeat(4000));
+    const edit = { replaceId: first.memory.id, expectedUpdate: first.memory.updatedAt, title: 'One', content: 'body 1b' };
+    assert.equal(remember(edit).action, 'updated');
+    assert.throws(() => remember({ ...edit, content: 'from an old window' }), /changed/);
+    assert.deepEqual(all(), ['body 1b', 'body 2', 'body 3']);
   } finally {
     memStore.close();
     rmSync(dataDir, { recursive: true, force: true });

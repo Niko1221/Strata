@@ -1,3 +1,5 @@
+import { useSettingLoad } from './SettingLoad';
+import { useSettingsDraft } from '../lib/settings-drafts';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
@@ -19,19 +21,20 @@ export function ModelPortSetting() {
   const [problem, setProblem] = useState('');
   const ime = useImeKeys();
 
+  const { attempt, setFailed, error: loadError } = useSettingLoad();
   useEffect(() => {
     let active = true;
     api.get<ModelPortState>('/api/native/model-port').then(value => {
       if (!active) return;
       setState(value);
       setText(value.port ? String(value.port) : '');
-    }).catch(e => {
-      if (active) setProblem(e instanceof Error ? e.message : String(e));
-    });
+    }).catch(() => { if (active) setFailed(true); });
     return () => { active = false; };
-  }, []);
+  }, [attempt, setFailed]);
 
   const savedText = state?.port ? String(state.port) : '';
+  useSettingsDraft(!!state && text !== savedText, pending, !!problem);
+  if (loadError) return loadError;
   async function commit() {
     if (!state || pending) return;
     const trimmed = text.trim();
@@ -60,6 +63,7 @@ export function ModelPortSetting() {
     }
   }
 
+  if (!state) return <span className="xs muted" role="status">{tr('Loading…')}</span>;
   return <span className="stack stack--sm">
     <span className="row">
       <input
@@ -71,14 +75,13 @@ export function ModelPortSetting() {
         value={text}
         disabled={!state || pending}
         onChange={e => { setText(e.target.value.replace(/[^0-9]/g, '').slice(0, 5)); setNotice(false); setProblem(''); }}
-        onBlur={() => void commit()}
         {...ime.events}
         onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter') void commit(); }}
       />
       <Btn size="sm" disabled={!state || pending || text.trim() === savedText} onClick={() => void commit()}>{tr('Save')}</Btn>
-      {notice && <span className="xs muted" role="status">{tr('Saved')}</span>}
+      {notice && <span className="xs muted" role="status">{tr('Saved for next model load')}</span>}
     </span>
     {state?.activePorts?.length ? <span className="xs muted">{tr('Active model port: {0}.', [state.activePorts.join(', ')])}</span> : null}
-    {problem ? <span className="xs inline-error" role="alert">{problem}</span> : null}
+    {problem ? <span className="xs inline-error" role="alert">{tr(problem)}</span> : null}
   </span>;
 }

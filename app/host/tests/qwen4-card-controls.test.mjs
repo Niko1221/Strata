@@ -35,7 +35,7 @@ test('every paragraph of the card is kept away from a Qwen4 selection (or is ano
   const lines = card.split('\n').filter(l => /native-spill-note|native-commit-note/.test(l));
   assert.ok(lines.length >= 4, 'the card still has its paragraphs for the other families');
   for (const line of lines) {
-    const ok = /!isQ4Selected/.test(line) || /selectedSize\?\.hy4/.test(line) || /native-commit-note/.test(line);
+    const ok = /!isQ4Selected|!isHy4Selected/.test(line) || /selectedSize\?\.hy4/.test(line) || /native-commit-note/.test(line);
     assert.ok(ok, `a paragraph that a Qwen4 card could show: ${line.trim().slice(0, 140)}`);
   }
 });

@@ -81,6 +81,33 @@ inline bool linux_iommu_is_strict(bool has_iommu_group, bool has_type_file,
     return !cmdline_has_iommu_pt(proc_cmdline);
 }
 
+/// Pure helper (directly unit-tested, #11669): decides whether direct GPU-to-GPU P2P
+/// (`cudaDeviceEnablePeerAccess` / `cudaMemcpyPeer*`) is safe to enable for a device pair.
+/// - Honors explicit `STRATA_PEER_NO_P2P`: non-zero forces host-staged fallback; `"0"` allows
+///   direct P2P only when hardware reports bidirectional peer access (`can01 && can10`).
+/// - Always requires bidirectional `can01 && can10`.
+/// - Disables direct P2P on Pascal GP102/GP104/GP106 (`sm_61`, e.g. P106-090 / GTX 10xx mining
+///   and consumer cards lacking NVLink/hardware P2P atomics) when `native_atomic == false`:
+///   those boards frequently stall or corrupt BAR1 peer DMA over PCIe bridges/risers even when
+///   `cudaDeviceCanAccessPeer` returns 1.
+/// - Disables direct P2P on non-atomic pairs when PCIe/IOMMU topology is unsafe (`!topology_safe`).
+inline bool p2p_device_pair_allowed(int cc0_major, int cc0_minor,
+                                    int cc1_major, int cc1_minor,
+                                    bool can01, bool can10,
+                                    bool native_atomic,
+                                    bool topology_safe,
+                                    const char* env_no_p2p) noexcept {
+    if (!can01 || !can10) return false;
+    if (env_no_p2p != nullptr && env_no_p2p[0] != '\0') {
+        return std::atoi(env_no_p2p) == 0;
+    }
+    if (native_atomic) return true;
+    const bool pascal_pcie_0 = (cc0_major == 6 && cc0_minor >= 1);
+    const bool pascal_pcie_1 = (cc1_major == 6 && cc1_minor >= 1);
+    if (pascal_pcie_0 || pascal_pcie_1) return false;
+    return topology_safe;
+}
+
 #if defined(__linux__)
 inline bool linux_bdf_strict_iommu(const std::string& bdf_lower,
                                    const std::string& sysfs_pci_root = "/sys/bus/pci/devices",
@@ -118,6 +145,31 @@ inline bool p2p_topology_safe(int dev0, int dev1) {
         return true;   // NVLink or true hardware P2P switch with native atomics
     }
     (void) cudaGetLastError();
+    int can01 = 0, can10 = 0;
+    const bool peer_ok =
+        cudaDeviceCanAccessPeer(&can01, dev0, dev1) == cudaSuccess &&
+        cudaDeviceCanAccessPeer(&can10, dev1, dev0) == cudaSuccess &&
+        can01 != 0 && can10 != 0;
+    if (!peer_ok) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int mj0 = 0, mn0 = 0, mj1 = 0, mn1 = 0;
+    if (cudaDeviceGetAttribute(&mj0, cudaDevAttrComputeCapabilityMajor, dev0) != cudaSuccess ||
+        cudaDeviceGetAttribute(&mn0, cudaDevAttrComputeCapabilityMinor, dev0) != cudaSuccess ||
+        cudaDeviceGetAttribute(&mj1, cudaDevAttrComputeCapabilityMajor, dev1) != cudaSuccess ||
+        cudaDeviceGetAttribute(&mn1, cudaDevAttrComputeCapabilityMinor, dev1) != cudaSuccess) {
+        (void) cudaGetLastError();
+    } else if (!detail::p2p_device_pair_allowed(mj0, mn0, mj1, mn1, true, true, false, true, nullptr)) {
+        static std::atomic<bool> pascal_logged{false};
+        if (!pascal_logged.exchange(true)) {
+            std::fprintf(stderr,
+                         "strata p2p: disabling non-atomic PCIe P2P involving Pascal sm_%d%d/sm_%d%d GPU (%d<->%d); "
+                         "using pinned host-staged copies (#11669; set STRATA_PEER_NO_P2P=0 to override)\n",
+                         mj0, mn0, mj1, mn1, dev0, dev1);
+        }
+        return false;
+    }
 #if defined(__linux__)
     auto bdf_of = [](int d) -> std::string {
         char bdf[64] = {};

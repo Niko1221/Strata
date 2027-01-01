@@ -1,10 +1,8 @@
 #!/usr/bin/env node
 /**
  * "Run as administrator" (#5968, Windows only, off unless the person turns it on in Settings -> Tools): the app's own tool server with
- * one tool, `run_as_administrator`. Bypass mode skips Strata's own approval card; it never gave Windows administrator rights, and the
- * agent had no way to ask for them. This tool asks Windows: every call shows the Windows consent prompt (UAC) for that one command,
- * nothing keeps the rights afterwards, and choosing No there means nothing ran. In Manual mode Strata's Approve/Deny card comes first
- * (plugins/strata-gate.mjs); Plan mode refuses the tool.
+ * one tool, `run_as_administrator`. Every call asks Windows natively via the desktop shell's Win32 `ShellExecuteExW("runas")` bridge
+ * (`/shell/run-elevated`, zero outer PowerShell launcher and zero `-ExecutionPolicy Bypass`, #12270).
  *
  *   node admin-tool-mcp.mjs      MCP over stdio (newline-delimited JSON-RPC), like custom-tools-mcp.mjs
  *
@@ -12,12 +10,13 @@
  * the elevated PowerShell runs. Its output and whether it reported errors (PowerShell's non-terminating errors included, so a refused
  * write is not reported as done) come back through two files in that folder. 2 minutes per call; 20,000 characters of output.
  */
-import { spawn } from 'node:child_process';
+import '../safe-rm.mjs';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { win32BridgeRequest } from '../win32-bridge.mjs';
 
 export const TOOL = 'run_as_administrator';
 export const TIMEOUT_MS = 120_000;
@@ -55,28 +54,9 @@ export function innerScript(command, outFile, statusFile) {
   ].join('\r\n');
 }
 
-/** The script that asks Windows for the rights (Start-Process -Verb RunAs) and waits; exit CANCELLED when the person chose No. */
-export function launcherScript(innerFile) {
-  const ps = '$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-  return [
-    '$ErrorActionPreference = \'Stop\'',
-    'try {',
-    `  $p = Start-Process -FilePath "${ps}" -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ${psQuote(`"${innerFile}"`)}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru`,
-    '  exit $p.ExitCode',
-    '} catch {',
-    '  $e = $_.Exception',
-    '  while ($e -and -not ($e -is [System.ComponentModel.Win32Exception])) { $e = $e.InnerException }',
-    `  if ($e -and $e.NativeErrorCode -eq ${CANCELLED}) { exit ${CANCELLED} }`,
-    '  [Console]::Error.WriteLine($_.Exception.Message)',
-    `  exit ${NOT_STARTED}`,
-    '}',
-    '',
-  ].join('\r\n');
-}
-
 const clip = text => text.length > MAX_OUTPUT ? `${text.slice(0, MAX_OUTPUT)}\n[cut at ${MAX_OUTPUT} characters]` : text;
 
-/** What the model reads, from how the launcher ended and what the elevated command wrote. */
+/** What the model reads, from how the native UAC elevation ended and what the elevated command wrote. */
 export function resultText({ code, timedOut = false, stderr = '', output = '', status = null }) {
   if (timedOut) return { ok: false, text: 'Still running after 2 minutes, so Strata stopped waiting. The command may still finish on its own.' };
   if (code === CANCELLED) return { ok: false, text: `${REFUSED} Do not try again unless the person asks for it.` };
@@ -86,35 +66,41 @@ export function resultText({ code, timedOut = false, stderr = '', output = '', s
   return { ok: true, text: `Ran as administrator (exit code 0).${body ? `\n${body}` : ''}` };
 }
 
-/** One call: write the two scripts, ask Windows, wait at most TIMEOUT_MS, read the result. `run` is replaceable in tests. */
-export async function runAsAdministrator(args, { platform = process.platform, run = runLauncher, timeoutMs = TIMEOUT_MS } = {}) {
+/** Ask the Tauri desktop shell's Win32 bridge (`ShellExecuteExW("runas")`) to elevate `scriptPath` and wait up to `timeoutMs`. */
+export async function runElevated(scriptPath, timeoutMs, { env = process.env, fetcher = fetch } = {}) {
+  const res = await win32BridgeRequest('/shell/run-elevated', {
+    method: 'POST',
+    body: { script: scriptPath, timeoutMs },
+    timeoutMs: timeoutMs + 10_000,
+    env,
+    fetcher,
+  });
+  if (!res) {
+    return { code: NOT_STARTED, timedOut: false, stderr: 'Run as administrator requires the Strata desktop app on Windows.' };
+  }
+  return {
+    code: res.code ?? null,
+    timedOut: Boolean(res.timedOut),
+    stderr: String(res.stderr ?? ''),
+  };
+}
+
+/** One call: write `command.ps1`, ask Windows via native ShellExecuteExW("runas"), wait at most TIMEOUT_MS, read the result. `run` is replaceable in tests. */
+export async function runAsAdministrator(args, { platform = process.platform, run = runElevated, timeoutMs = TIMEOUT_MS } = {}) {
   const command = String(args?.command ?? '').trim();
   if (platform !== 'win32') return { ok: false, text: 'Run as administrator works on Windows only.' };
   if (!command) return { ok: false, text: 'Give the PowerShell command to run.' };
   const dir = mkdtempSync(join(tmpdir(), 'strata-admin-'));
-  const inner = join(dir, 'command.ps1'), launcher = join(dir, 'ask.ps1'), out = join(dir, 'output.txt'), statusFile = join(dir, 'status.json');
+  const inner = join(dir, 'command.ps1'), out = join(dir, 'output.txt'), statusFile = join(dir, 'status.json');
   // a byte-order mark, so Windows PowerShell 5.1 reads the command's own non-ASCII text as UTF-8
-  writeFileSync(inner, '﻿' + innerScript(command, out, statusFile), 'utf8');
-  writeFileSync(launcher, '﻿' + launcherScript(inner), 'utf8');
-  const ended = await run(launcher, timeoutMs);
-  const read = f => { try { return readFileSync(f, 'utf8').replace(/^﻿/, ''); } catch { return null; } };
+  writeFileSync(inner, '\ufeff' + innerScript(command, out, statusFile), 'utf8');
+  const ended = await run(inner, timeoutMs);
+  const read = f => { try { return readFileSync(f, 'utf8').replace(/^\ufeff/, ''); } catch { return null; } };
   let status = null;
   try { status = JSON.parse(read(statusFile) ?? 'null'); } catch { status = null; }
   const result = resultText({ ...ended, output: read(out) ?? '', status });
   if (!ended.timedOut) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* the elevated side may still hold a file */ } }
   return result;
-}
-
-/** Start the launcher (not elevated itself) and wait for it, at most `timeoutMs`. */
-export function runLauncher(launcher, timeoutMs) {
-  return new Promise(resolve => {
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', launcher], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '', done = false;
-    child.stderr.on('data', d => { stderr += d; });
-    const timer = setTimeout(() => { if (done) return; done = true; child.kill(); resolve({ code: null, timedOut: true, stderr }); }, timeoutMs);
-    child.on('error', e => { if (done) return; done = true; clearTimeout(timer); resolve({ code: NOT_STARTED, stderr: String(e.message) }); });
-    child.on('close', code => { if (done) return; done = true; clearTimeout(timer); resolve({ code, stderr }); });
-  });
 }
 
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');

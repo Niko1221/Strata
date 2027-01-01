@@ -34,19 +34,20 @@ export function updateAgent(agents: SessionAgent[], frame: unknown, now = Date.n
   const next = frame as Record<string, unknown>;
   if (typeof next.id !== 'string' || !next.id.trim()) return agents;
   const previous = agents.find(a => a.id === next.id);
-  const at = metric(next.updatedAt, now);
+  const at = metric(next.updatedAt, now), told = repliesOf(next.replies).replies;
   if (previous?.updatedAt && at < previous.updatedAt) return agents;
   const previousDuration = (previous?.durationMs ?? 0) + (previous?.status === 'working' && previous.updatedAt ? Math.max(0, at - previous.updatedAt) : 0);
   const agent: SessionAgent = {
     id: next.id,
-    name: typeof next.name === 'string' ? next.name : previous?.name ?? 'Subagent',
+    // The host knows the name and the replies only of a helper of the last reply.
+    name: previous?.name ?? (typeof next.name === 'string' ? next.name : 'Subagent'),
     description: typeof next.description === 'string' ? next.description : previous?.description ?? '',
     status: statuses.has(String(next.status)) ? next.status as SessionAgent['status'] : previous?.status ?? 'queued',
     durationMs: metric(next.durationMs, previousDuration),
     tokens: metric(next.tokens, previous?.tokens),
     updatedAt: at,
     ...stepsOf(next.steps ?? previous?.steps),
-    ...repliesOf(next.replies ?? previous?.replies),
+    ...repliesOf([...(previous?.replies ?? []).filter(r => !told || r.at < told[0].at), ...(told ?? [])]),
   };
   return previous ? agents.map(a => a.id === agent.id ? agent : a) : [...agents, agent];
 }
@@ -66,8 +67,7 @@ export function agentCounts(agents: SessionAgent[]) {
   };
 }
 
-/** A page that was closed or reloaded holds no live helper: a saved row still "working" is shown as stopped until a newer frame says otherwise
- *  (updateAgent takes any frame newer than the row's own time, so a helper that really runs comes back by itself). #4218. */
+/** Rows of helpers that do not work: in a copy of a chat, and when the host says so (askCardEnds in store.ts). #4218. */
 export const settleAgents = (agents: SessionAgent[] | undefined): SessionAgent[] | undefined =>
   agents?.some(a => a.status === 'working' || a.status === 'queued')
     ? agents.map(a => a.status === 'working' || a.status === 'queued'

@@ -73,5 +73,9 @@
   "fxec1": "A newer engine is available for this computer. Your models and settings stay as they are.",
   "fxec2": "Unload your running models first.",
   "fx86": "Summarize the older messages so the chat is faster and has room again",
-  "fx87": "Chat only mode does not summarize older messages. Start a new chat or switch to an assistant mode."
+  "fx87": "Chat only mode does not summarize older messages. Start a new chat or switch to an assistant mode.",
+  "fx88": "Window drawing",
+  "fx89": "Graphics card",
+  "fx90": "Processor",
+  "fx91": "How the app window is drawn. Automatic chooses the safest option for this computer. Applies the next time Strata starts."
 }

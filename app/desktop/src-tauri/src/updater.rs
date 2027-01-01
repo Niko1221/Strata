@@ -4,7 +4,7 @@
 //! The shell therefore opens one loopback listener, protected by a random token it hands only to the host it started
 //! (`STRATA_SHELL_BRIDGE`, `STRATA_SHELL_TOKEN`), and the host's `app-updater.mjs` talks to it:
 //!
-//!   GET  /app-update/check    -> { available, version, current, notes }   (signature-verified metadata from the feed)
+//!   GET  /app-update/check    -> { available, version, current, notes }   (only strata_review has its own signature)
 //!   POST /app-update/install  -> starts download + install in the background
 //!   GET  /app-update/status   -> { state: idle|downloading|installing|done|error, downloaded, total, version, error }
 //!
@@ -20,6 +20,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use tauri::AppHandle;
+use crate::update_recovery;
 use tauri_plugin_updater::UpdaterExt;
 
 /// Where an endpoint other than the one in `tauri.conf.json` may come from: a local test feed. Only loopback or https.
@@ -141,7 +142,7 @@ fn registered_install_dir() -> Option<PathBuf> {
             value: *const u16,
             flags: u32,
             pdw_type: *mut u32,
-            pv_data: *mut u16,
+            pv_data: *mut std::ffi::c_void,
             pcb_data: *mut u32,
         ) -> i32;
     }
@@ -158,7 +159,7 @@ fn registered_install_dir() -> Option<PathBuf> {
             return None;
         }
         let mut buf = vec![0u16; (bytes as usize + 1) / 2];
-        let rc2 = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn_ptr, flags, std::ptr::null_mut(), buf.as_mut_ptr(), &mut bytes) };
+        let rc2 = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn_ptr, flags, std::ptr::null_mut(), buf.as_mut_ptr() as *mut std::ffi::c_void, &mut bytes) };
         if rc2 != 0 {
             return None;
         }
@@ -202,6 +203,7 @@ struct Progress {
     downloaded: u64,
     total: u64,
     version: Option<String>,
+    package: Option<String>,
     error: Option<String>,
 }
 
@@ -214,7 +216,7 @@ impl Progress {
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "state": if self.state.is_empty() { "idle" } else { self.state },
-            "downloaded": self.downloaded, "total": self.total, "version": self.version, "error": self.error,
+            "downloaded": self.downloaded, "total": self.total, "version": self.version, "package":self.package, "error": self.error,
         })
     }
 }
@@ -234,21 +236,257 @@ fn endpoint_override() -> Option<String> {
     }
 }
 
-fn updater_for(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
-    match endpoint_override() {
-        Some(url) => {
-            let url: tauri::Url = url.parse().map_err(|e| format!("bad update endpoint: {e}"))?;
-            app.updater_builder().endpoints(vec![url]).map_err(|e| e.to_string())?.build().map_err(|e| e.to_string())
-        }
-        None => app.updater().map_err(|e| e.to_string()),
+/// Normalize a raw proxy authority/URL (`127.0.0.1:7890` or `http://127.0.0.1:7890`) to an HTTP(S) proxy URL.
+/// Rejects `socks://` / `socks5://` / malformed values because `reqwest` is built without the `socks` feature.
+fn normalize_http_proxy_value(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return None;
     }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("socks") || lower.starts_with("ftp://") {
+        return None;
+    }
+    let candidate = if lower.starts_with("http://") || lower.starts_with("https://") {
+        s.to_string()
+    } else if s.contains("://") {
+        return None;
+    } else {
+        format!("http://{s}")
+    };
+    let parsed: tauri::Url = candidate.parse().ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+        Some(parsed.to_string().trim_end_matches('/').to_string())
+    } else {
+        None
+    }
+}
+
+/// Parse Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings\ProxyServer` (#11589).
+/// Supports both plain (`127.0.0.1:7890`) and Windows per-protocol (`http=127.0.0.1:7890;https=127.0.0.1:7890;socks=...`) syntax,
+/// which `hyper-util` drops silently when passed straight to `http::Uri::parse()`.
+pub(crate) fn parse_windows_proxy_server(raw: &str, scheme: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') && !trimmed.contains(';') {
+        return normalize_http_proxy_value(trimmed);
+    }
+    let want = scheme.to_ascii_lowercase();
+    let mut https_val: Option<String> = None;
+    let mut http_val: Option<String> = None;
+    for entry in trimmed.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        if let Some((proto, addr)) = entry.split_once('=') {
+            let p = proto.trim().to_ascii_lowercase();
+            let val = normalize_http_proxy_value(addr);
+            if p == "https" && https_val.is_none() {
+                https_val = val;
+            } else if p == "http" && http_val.is_none() {
+                http_val = val;
+            }
+        } else if http_val.is_none() {
+            http_val = normalize_http_proxy_value(entry);
+        }
+    }
+    if want == "https" {
+        https_val.or(http_val)
+    } else {
+        http_val.or(https_val)
+    }
+}
+
+/// True when `host` is a loopback address or matches an entry in a Windows `ProxyOverride` or `NO_PROXY` list.
+pub(crate) fn proxy_bypassed(host: &str, bypass_list: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h == "127.0.0.1" || h == "::1" || h.starts_with("127.") {
+        return true;
+    }
+    for raw in bypass_list.split([',', ';']) {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "*" {
+            return true;
+        }
+        if pat == "<local>" {
+            if !h.contains('.') {
+                return true;
+            }
+            continue;
+        }
+        let pat_host = pat.split_once(':').map(|(a, _)| a).unwrap_or(&pat);
+        if h == pat_host {
+            return true;
+        }
+        if let Some(suffix) = pat_host.strip_prefix("*.") {
+            if !suffix.is_empty() && (h == suffix || h.ends_with(&format!(".{suffix}"))) {
+                return true;
+            }
+        } else if let Some(suffix) = pat_host.strip_prefix('.') {
+            if !suffix.is_empty() && (h == suffix || h.ends_with(&format!(".{suffix}"))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Convert Windows `ProxyOverride` entries into `NO_PROXY`-compatible tokens (skipping `<local>`).
+pub(crate) fn windows_override_to_no_proxy(override_list: &str) -> Vec<String> {
+    override_list
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("<local>"))
+        .map(|e| e.strip_prefix("*.").map(|s| format!(".{s}")).unwrap_or_else(|| e.to_string()))
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_system_proxy_raw() -> Option<(String, String)> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut std::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let sk = wide(SUBKEY);
+
+    let vn_en = wide("ProxyEnable");
+    let mut enabled: u32 = 0;
+    let mut en_len: u32 = std::mem::size_of::<u32>() as u32;
+    let rc_en = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sk.as_ptr(),
+            vn_en.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut enabled as *mut u32 as *mut std::ffi::c_void,
+            &mut en_len,
+        )
+    };
+    if rc_en != 0 || enabled == 0 {
+        return None;
+    }
+
+    let read_str = |name: &str| -> Option<String> {
+        let vn = wide(name);
+        let mut bytes: u32 = 0;
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let rc = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn.as_ptr(), flags, std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes) };
+        if rc != 0 || bytes < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let rc2 = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn.as_ptr(), flags, std::ptr::null_mut(), buf.as_mut_ptr() as *mut std::ffi::c_void, &mut bytes) };
+        if rc2 != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = OsString::from_wide(&buf[..len]).to_string_lossy().trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    };
+
+    let server = read_str("ProxyServer")?;
+    let bypass = read_str("ProxyOverride").unwrap_or_default();
+    Some((server, bypass))
+}
+
+#[cfg(not(windows))]
+fn windows_system_proxy_raw() -> Option<(String, String)> {
+    None
+}
+
+/// Windows system proxy translated for child process environment (`(https_proxy, http_proxy, no_proxy_entries)`).
+/// Returns `None` when disabled, non-Windows, or no HTTP/HTTPS proxy is configured.
+pub(crate) fn windows_system_proxy_for_env() -> Option<(Option<String>, Option<String>, Vec<String>)> {
+    let (server, bypass) = windows_system_proxy_raw()?;
+    let https_p = parse_windows_proxy_server(&server, "https");
+    let http_p = parse_windows_proxy_server(&server, "http");
+    if https_p.is_none() && http_p.is_none() {
+        return None;
+    }
+    Some((https_p, http_p, windows_override_to_no_proxy(&bypass)))
+}
+
+fn has_env_proxy(scheme: &str) -> bool {
+    let names: &[&str] = if scheme.eq_ignore_ascii_case("https") {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    names.iter().any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+}
+
+fn resolved_windows_updater_proxy(target_url: &str) -> Option<tauri::Url> {
+    let parsed: tauri::Url = target_url.parse().ok()?;
+    let host = parsed.host_str()?;
+    let scheme = parsed.scheme();
+    if has_env_proxy(scheme) {
+        return None;
+    }
+    let env_no_proxy = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("no_proxy").ok())
+        .unwrap_or_default();
+    if proxy_bypassed(host, &env_no_proxy) {
+        return None;
+    }
+    let (server, bypass) = windows_system_proxy_raw()?;
+    if proxy_bypassed(host, &bypass) {
+        return None;
+    }
+    parse_windows_proxy_server(&server, scheme)?.parse().ok()
+}
+
+fn updater_for(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    let override_url = endpoint_override();
+    let target = override_url.as_deref().unwrap_or("https://github.com");
+    let target_is_loopback = target
+        .parse::<tauri::Url>()
+        .ok()
+        .and_then(|u| u.host_str().map(|h| proxy_bypassed(h, "")))
+        .unwrap_or(false);
+    let mut builder = app.updater_builder();
+    if let Some(ref url) = override_url {
+        let url: tauri::Url = url.parse().map_err(|e| format!("bad update endpoint: {e}"))?;
+        builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
+    }
+    if target_is_loopback {
+        builder = builder.no_proxy();
+    } else if let Some(proxy_url) = resolved_windows_updater_proxy(target) {
+        builder = builder.proxy(proxy_url);
+    }
+    builder.build().map_err(|e| e.to_string())
 }
 
 async fn check(app: &AppHandle) -> Result<serde_json::Value, String> {
     let updater = updater_for(app)?;
     let mut out = match updater.check().await.map_err(|e| e.to_string())? {
         Some(update) => serde_json::json!({
-            "available": true, "version": update.version, "current": update.current_version, "notes": update.body,
+            "available": true, "version": update.version, "current": update.current_version, "package":update_recovery::identity(&update),
+            "review":update_recovery::summary(&update.raw_json,&update.version,&update.signature)?,
+            "notes":update.body.as_deref().map(|n| n.chars().take(16384).collect::<String>()),
         }),
         None => serde_json::json!({ "available": false, "current": app.package_info().version.to_string() }),
     };
@@ -264,9 +502,14 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
         Some(update) => update,
         None => return Err("There is no newer version of the Strata app.".into()),
     };
+    let signed = update_recovery::summary(&update.raw_json,&update.version,&update.signature)?;
+    let package = update_recovery::identity(&update);
     {
         let mut p = progress.lock().unwrap();
-        *p = Progress { state: "downloading", version: Some(update.version.clone()), ..Default::default() };
+        if p.package.as_ref().is_some_and(|expected| *expected != package) {
+            return Err("The release changed. Review the new version before downloading.".into());
+        }
+        *p = Progress { state: "downloading", package:Some(package), version: Some(update.version.clone()), ..Default::default() };
     }
     let on_chunk = {
         let progress = progress.clone();
@@ -277,6 +520,9 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
         }
     };
     let bytes = update.download(on_chunk, || {}).await.map_err(|e| e.to_string())?;
+    if signed.as_ref().and_then(|s| s["bytes"].as_u64()).is_some_and(|n| n != bytes.len() as u64) {
+        return Err("The update size differs from the signed review.".into());
+    }
     Ok(StagedUpdate { update, bytes })
 }
 
@@ -291,6 +537,9 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
         p.state = "error";
         p.error = Some(message);
     };
+    if let Err(e) = update_recovery::retain(&staged_update.update, &staged_update.bytes) {
+        return fail(format!("Could not save the verified installer for recovery. Check free disk space. {e}"));
+    }
     lock_progress(&progress).state = "installing";
     update_log(&format!("the verified installer for {} is in memory ({} bytes); stopping the App Host first", staged_update.update.version, staged_update.bytes.len()));
     #[cfg(windows)]
@@ -449,7 +698,7 @@ mod errormode {
 /// Passes `/D=<running_install_dir>` as the final unquoted NSIS argument (#6573) so a manually relocated installation
 /// updates in place and refreshes Windows's registered install path instead of updating a stale old folder.
 #[cfg(windows)]
-fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -541,6 +790,128 @@ fn open_helper_window_on_main_thread(app: &AppHandle, host_port: u16, session: &
         .map_err(|_| "the helper window did not open on the UI thread in time".to_string())?
 }
 
+fn open_monitor_window_on_main_thread(app: &AppHandle, host_port: u16) -> Result<(), String> {
+    let (sent, received) = mpsc::sync_channel(1);
+    let app_for_main = app.clone();
+    app.run_on_main_thread(move || {
+        let result = crate::open_monitor_window(&app_for_main, host_port);
+        let _ = sent.send(result);
+    }).map_err(|e| format!("could not schedule the monitor window: {e}"))?;
+    received.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "the monitor window did not open on the UI thread in time".to_string())?
+}
+
+/// Parse an allowed window-chrome command from `/shell/window?action=...`.
+pub(crate) fn parse_window_action(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "drag" => Some("drag"),
+        "minimize" => Some("minimize"),
+        "toggle-maximize" => Some("toggle-maximize"),
+        "close" => Some("close"),
+        _ => None,
+    }
+}
+
+/// Read or control the main desktop window on Tauri's UI thread (required by WebView2 and AppKit).
+fn window_control_on_main_thread(app: &AppHandle, action: Option<&'static str>) -> Result<serde_json::Value, String> {
+    let (sent, received) = mpsc::sync_channel(1);
+    let app_for_main = app.clone();
+    app.run_on_main_thread(move || {
+        use tauri::Manager;
+        let result = match app_for_main.get_webview_window("main") {
+            None => Err("main window is unavailable".to_string()),
+            Some(window) => {
+                match action {
+                    None => {}
+                    Some("drag") => { let _ = window.start_dragging(); }
+                    Some("minimize") => { let _ = window.minimize(); }
+                    Some("toggle-maximize") => {
+                        if window.is_maximized().unwrap_or(false) {
+                            let _ = window.unmaximize();
+                        } else {
+                            let _ = window.maximize();
+                        }
+                    }
+                    Some("close") => {
+                        if !(crate::shell::read_prefs().tray && crate::tray::hide(&app_for_main)) {
+                            let _ = window.close();
+                        }
+                    }
+                    Some(_) => {}
+                }
+                let maximized = window.is_maximized().unwrap_or(false);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "available": true,
+                    "maximized": maximized,
+                    "customChrome": cfg!(any(target_os = "windows", target_os = "macos")),
+                    "platform": std::env::consts::OS,
+                }))
+            }
+        };
+        let _ = sent.send(result);
+    }).map_err(|e| format!("could not schedule window action: {e}"))?;
+    received.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "the window action did not finish on the UI thread in time".to_string())?
+}
+
+/// Resolve the main window's native HWND on Windows so Win32 dialogs open cleanly in front of Strata.
+#[cfg(windows)]
+fn main_window_hwnd(app: &AppHandle) -> isize {
+    use tauri::Manager;
+    app.get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+        .unwrap_or(0)
+}
+
+#[cfg(not(windows))]
+fn main_window_hwnd(_app: &AppHandle) -> isize {
+    0
+}
+
+fn read_http_request(stream: &mut TcpStream) -> (String, String, Vec<u8>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
+    while buf.len() < 16_384 {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos + 4);
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let Some(end) = header_end else {
+        return (String::new(), String::new(), Vec::new());
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+    let mut lines = head.lines();
+    let request = lines.next().unwrap_or_default().to_string();
+    let mut supplied = String::new();
+    let mut content_length: usize = 0;
+    for l in lines {
+        if let Some(v) = l.strip_prefix("authorization: ").or_else(|| l.strip_prefix("Authorization: ")) {
+            supplied = v.trim().trim_start_matches("Bearer ").to_string();
+        } else if let Some(v) = l.strip_prefix("content-length: ").or_else(|| l.strip_prefix("Content-Length: ")) {
+            content_length = v.trim().parse::<usize>().unwrap_or(0).min(2 * 1024 * 1024);
+        }
+    }
+    let mut body = buf[end..].to_vec();
+    while body.len() < content_length {
+        let want = (content_length - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    body.truncate(content_length);
+    (request, supplied, body)
+}
+
 fn handle(
     mut stream: TcpStream,
     app: &AppHandle,
@@ -549,25 +920,13 @@ fn handle(
     progress: &Arc<Mutex<Progress>>,
     staged: &Arc<Mutex<Option<StagedUpdate>>>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-        }
-    }
-    let head = String::from_utf8_lossy(&buf).to_string();
-    let mut lines = head.lines();
-    let request = lines.next().unwrap_or_default().to_string();
-    let supplied = lines
-        .find_map(|l| l.strip_prefix("authorization: ").or_else(|| l.strip_prefix("Authorization: ")))
-        .map(|v| v.trim().trim_start_matches("Bearer ").to_string())
-        .unwrap_or_default();
+    let (request, supplied, body) = read_http_request(&mut stream);
     if !same(&supplied, token) {
         return respond(&mut stream, "401 Unauthorized", &serde_json::json!({ "error": "not allowed" }));
     }
+    let body_json = || -> serde_json::Value {
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null)
+    };
     let mut parts = request.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     match (method, path) {
@@ -575,25 +934,30 @@ fn handle(
             Ok(value) => respond(&mut stream, "200 OK", &value),
             Err(e) => respond(&mut stream, "502 Bad Gateway", &serde_json::json!({ "error": e })),
         },
-        ("POST", "/app-update/download") => {
+        ("POST", route) if route == "/app-update/download" || route.starts_with("/app-update/download?") => {
+            let package = crate::shell::query_value(path,"package");
             {
                 let mut p = progress.lock().unwrap();
                 if p.state == "downloading" || p.state == "installing" {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
                 }
-                if p.state == "staged" && staged.lock().unwrap().is_some() {
+                if p.state == "staged" && p.package == package && staged.lock().unwrap().is_some() {
                     return respond(&mut stream, "200 OK", &p.json());
                 }
-                *p = Progress { state: "downloading", ..Default::default() };
+                *staged.lock().unwrap() = None;
+                *p = Progress { state: "downloading", package, ..Default::default() };
             }
             spawn_watched(progress, download_only(app.clone(), progress.clone(), staged.clone()));
             respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
         }
-        ("POST", "/app-update/apply") => {
+        ("POST", route) if route == "/app-update/apply" || route.starts_with("/app-update/apply?") => {
             let ready = {
                 let mut p = progress.lock().unwrap();
                 if p.state == "downloading" || p.state == "installing" {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
+                }
+                if crate::shell::query_value(path,"package").is_some_and(|id| p.package.as_ref() != Some(&id)) {
+                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "The staged package changed. Review the update again." }));
                 }
                 let taken = staged.lock().unwrap().take();
                 if taken.is_none() {
@@ -618,6 +982,22 @@ fn handle(
             respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
         }
         ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &progress.lock().unwrap().json()),
+        ("GET", "/shell/tray") => respond(&mut stream, "200 OK", &serde_json::json!({"available": crate::tray::available(app)})),
+        ("POST", p) if p.starts_with("/shell/tray?") => respond(&mut stream, "200 OK", &crate::tray::sync(app,p)),
+        ("GET", "/shell/window") => match window_control_on_main_thread(app, None) {
+            Ok(value) => respond(&mut stream, "200 OK", &value),
+            Err(e) => respond(&mut stream, "503 Service Unavailable", &serde_json::json!({ "available": false, "error": e })),
+        },
+        ("POST", p) if p.starts_with("/shell/window") => {
+            let raw = crate::shell::query_value(p, "action").unwrap_or_default();
+            match parse_window_action(&raw) {
+                None => respond(&mut stream, "400 Bad Request", &serde_json::json!({ "error": "unsupported window action" })),
+                Some(action) => match window_control_on_main_thread(app, Some(action)) {
+                    Ok(value) => respond(&mut stream, "200 OK", &value),
+                    Err(e) => respond(&mut stream, "503 Service Unavailable", &serde_json::json!({ "ok": false, "error": e })),
+                },
+            }
+        }
         ("POST", p) if p.starts_with("/shell/helper?") => {
             let session = crate::shell::query_value(p, "sessionId").unwrap_or_default();
             let helper = crate::shell::query_value(p, "helperId").unwrap_or_default();
@@ -625,6 +1005,12 @@ fn handle(
             match open_helper_window_on_main_thread(app, host_port, &session, &helper, &name) {
                 Ok(()) => respond(&mut stream, "200 OK", &serde_json::json!({ "opened": true })),
                 Err(e) => respond(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })),
+            }
+        }
+        ("POST", p) if p == "/shell/monitor-window" || p.starts_with("/shell/monitor-window?") => {
+            match open_monitor_window_on_main_thread(app, host_port) {
+                Ok(()) => respond(&mut stream, "200 OK", &serde_json::json!({ "opened": true })),
+                Err(e) => respond(&mut stream, "500 Internal Server Error", &serde_json::json!({ "opened": false, "error": e })),
             }
         }
         ("POST", p) if p.starts_with("/shell/title") => {
@@ -650,6 +1036,54 @@ fn handle(
             #[cfg(target_os = "linux")]
             let shown = false;
             respond(&mut stream, "200 OK", &serde_json::json!({ "shown": shown }))
+        }
+        // Native Win32 bridge routes (#12270): replace host PowerShell spawns with direct Win32/COM APIs.
+        ("POST", "/shell/dialog/folder") => {
+            let v = body_json();
+            let prompt = v["prompt"].as_str().unwrap_or("");
+            let hwnd = main_window_hwnd(app);
+            match crate::win32_bridge::pick_folder(prompt, hwnd) {
+                Ok(Some(path)) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "path": path })),
+                Ok(None) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "cancelled": true })),
+                Err(e) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": false, "error": e })),
+            }
+        }
+        ("POST", "/shell/dialog/save") => {
+            let v = body_json();
+            let title = v["title"].as_str().unwrap_or("");
+            let filename = v["filename"].as_str().unwrap_or("");
+            let hwnd = main_window_hwnd(app);
+            match crate::win32_bridge::save_file(title, filename, hwnd) {
+                Ok(Some(path)) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "path": path })),
+                Ok(None) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "cancelled": true })),
+                Err(e) => respond(&mut stream, "200 OK", &serde_json::json!({ "ok": false, "error": e })),
+            }
+        }
+        ("GET", "/shell/win32/gpu-telemetry") => respond(&mut stream, "200 OK", &crate::win32_bridge::gpu_telemetry()),
+        ("GET", "/shell/win32/drive-temp") => respond(&mut stream, "200 OK", &crate::win32_bridge::drive_temp()),
+        ("GET", "/shell/win32/disk-counters") => respond(&mut stream, "200 OK", &crate::win32_bridge::disk_counters()),
+        ("GET", "/shell/win32/hardware") => respond(&mut stream, "200 OK", &crate::win32_bridge::hardware_info()),
+        ("GET", "/shell/win32/fonts") => respond(&mut stream, "200 OK", &crate::win32_bridge::system_fonts()),
+        ("GET", "/shell/win32/known-folders") => respond(&mut stream, "200 OK", &crate::win32_bridge::known_folders_json()),
+        ("GET", p) if p == "/shell/win32/process-info" || p.starts_with("/shell/win32/process-info?") => {
+            let pid = crate::shell::query_value(p, "pid").and_then(|s| s.parse::<u32>().ok());
+            let name = crate::shell::query_value(p, "name");
+            respond(&mut stream, "200 OK", &crate::win32_bridge::process_info(pid, name.as_deref()));
+        }
+        ("POST", "/shell/win32/decode-cp") => {
+            use base64::Engine;
+            let v = body_json();
+            let raw = v["base64"]
+                .as_str()
+                .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                .unwrap_or_default();
+            respond(&mut stream, "200 OK", &crate::win32_bridge::decode_codepage(&raw));
+        }
+        ("POST", "/shell/run-elevated") => {
+            let v = body_json();
+            let script = v["script"].as_str().unwrap_or("");
+            let timeout_ms = v["timeoutMs"].as_u64().unwrap_or(120_000);
+            respond(&mut stream, "200 OK", &crate::win32_bridge::run_elevated(script, timeout_ms));
         }
         _ => respond(&mut stream, "404 Not Found", &serde_json::json!({ "error": "unknown route" })),
     }
@@ -696,7 +1130,13 @@ pub fn start(app: &AppHandle, token: String, host_port: u16) -> Option<Bridge> {
     std::thread::spawn(move || {
         let _ = sweep_stale_temp_updates(&std::env::temp_dir(), std::time::SystemTime::now(), STALE_TEMP_UPDATE_AGE);
         for stream in listener.incoming().flatten() {
-            handle(stream, &app, &secret, host_port, &progress, &staged);
+            let app = app.clone();
+            let secret = secret.clone();
+            let progress = progress.clone();
+            let staged = staged.clone();
+            std::thread::spawn(move || {
+                handle(stream, &app, &secret, host_port, &progress, &staged);
+            });
         }
     });
     Some(Bridge { url: format!("http://127.0.0.1:{port}"), token })
@@ -763,10 +1203,20 @@ mod tests {
     }
 
     #[test]
+    fn window_action_accepts_only_known_chrome_commands() {
+        for ok in ["drag", "minimize", "toggle-maximize", "close", " drag "] {
+            assert!(parse_window_action(ok).is_some(), "{ok}");
+        }
+        for bad in ["", "maximize", "eval", "quit", "destroy", "drag;close"] {
+            assert!(parse_window_action(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn progress_reports_idle_until_something_starts() {
         let idle = Progress::default().json();
         assert_eq!(idle["state"], "idle");
-        let p = Progress { state: "downloading", downloaded: 10, total: 100, version: Some("0.2.0".into()), error: None };
+        let p = Progress { state: "downloading", downloaded: 10, total: 100, version: Some("0.2.0".into()), package:None, error: None };
         assert_eq!(p.json()["downloaded"], 10);
         assert_eq!(p.json()["version"], "0.2.0");
     }
@@ -923,5 +1373,41 @@ mod tests {
         assert_eq!((value["from"].as_str(), value["to"].as_str()), (Some("0.2.33"), Some("0.2.34")));
         assert!(value["reason"].as_str().unwrap().contains("4551") && value["at"].as_u64().unwrap() > 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_proxy_server_parser_handles_plain_and_per_protocol_entries() {
+        assert_eq!(parse_windows_proxy_server("127.0.0.1:7890", "https").as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080", "https").as_deref(),
+            Some("http://127.0.0.1:8443")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443", "http").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890", "https").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(parse_windows_proxy_server("socks=127.0.0.1:1080", "https"), None);
+        assert_eq!(parse_windows_proxy_server("socks5://127.0.0.1:1080", "https"), None);
+        assert_eq!(parse_windows_proxy_server("", "https"), None);
+    }
+
+    #[test]
+    fn proxy_bypass_honors_loopback_local_and_wildcards() {
+        assert!(proxy_bypassed("127.0.0.1", ""));
+        assert!(proxy_bypassed("localhost", ""));
+        assert!(proxy_bypassed("::1", ""));
+        assert!(proxy_bypassed("intranet", "<local>"));
+        assert!(!proxy_bypassed("github.com", "<local>"));
+        assert!(proxy_bypassed("api.github.com", "*.github.com;*.internal"));
+        assert!(proxy_bypassed("github.com", ".github.com"));
+        assert!(!proxy_bypassed("huggingface.co", "*.github.com;<local>"));
+        assert_eq!(
+            windows_override_to_no_proxy("localhost;127.0.0.1;*.corp.local;<local>"),
+            vec!["localhost", "127.0.0.1", ".corp.local"]
+        );
     }
 }

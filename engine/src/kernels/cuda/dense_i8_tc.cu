@@ -216,7 +216,14 @@ __global__ void quantize_f16_to_q8_1_kernel(const uint16_t* __restrict__ x_f16, 
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
             sum += __shfl_xor_sync(0xffffffffu, sum, o);
         }
+#if defined(STRATA_Q4_LITE)
+        // The block stores d in FP16. Below its smallest positive value, dividing
+        // by the unstorable scale can erase a nonzero block or inflate its peak.
+        // These inputs are integer multiples of 2^-24 and already fit in int8.
+        const float d = isfinite(amax) && amax > 0.0f ? fmaxf(amax / 127.0f, 0x1p-24f) : 0.0f;
+#else
         const float d = isfinite(amax) ? (amax / 127.0f) : 0.0f;
+#endif
         const int q = (d > 0.0f && isfinite(d)) ? __float2int_rn(v / d) : 0;
         const int qc = max(-127, min(127, q));
         out[b].qs[lane] = (int8_t) qc;
@@ -7401,6 +7408,9 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
 bool dense_i8_tc_mmvq_exact_r97(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                                 int n_in, int n_out, int T, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#ifdef STRATA_Q4_LITE
+    if (ggml_type == kTypeQ8_0 && native_q8_0_is_inplace(weights)) return false;
+#endif
     if (strata::core::kqp_amd_wmma_dense()) {
         if (r97_dense::launch_kqp_exact_hip(ggml_type, weights, x_q8_1, y, n_in, n_out, T, static_cast<cudaStream_t>(stream)))
             return true;
@@ -7444,6 +7454,9 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
     for (int i = 0; i < n_segs; ++i) {
         if (!dense_i8_tc_type_ok(segs[i].ggml_type) || segs[i].weights == nullptr ||
             segs[i].out == nullptr || segs[i].n_out < 16) return false;
+#ifdef STRATA_Q4_LITE
+        if (segs[i].ggml_type == kTypeQ8_0 && native_q8_0_is_inplace(segs[i].weights)) return false;
+#endif
         p.type[i] = segs[i].ggml_type;
         p.w[i] = reinterpret_cast<const uint8_t*>(segs[i].weights);
         p.out[i] = segs[i].out;
@@ -7502,6 +7515,9 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
 bool dense_i8_tc_mmvq_pair_exact_r97(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
                                      float* y1, float* y2, int n_in, int n_out, int T, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#ifdef STRATA_Q4_LITE
+    if (ggml_type == kTypeQ8_0 && (native_q8_0_is_inplace(w1) || native_q8_0_is_inplace(w2))) return false;
+#endif
     if (strata::core::kqp_amd_wmma_dense()) {
         if (r97_dense::launch_kqp_pair_exact_hip(ggml_type, w1, w2, x_q8_1, y1, y2, n_in, n_out, T, static_cast<cudaStream_t>(stream)))
             return true;
@@ -7528,7 +7544,7 @@ bool dense_i8_tc_q8_multi_mmvq(
         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
     }();
-    const int lo_t = strata::core::kqp_cuda_active() ? 9 : 17;
+    constexpr int lo_t = 17;
     if (T < lo_t || T > 64 || T < min_t || n_in <= 0 || (n_in % 256) != 0 || x_q8_1 == nullptr) return false;
     if (w0 == nullptr || y0 == nullptr || n_out0 <= 0 || w1 == nullptr || y1 == nullptr || n_out1 <= 0) return false;
     const bool has2 = (w2 != nullptr);

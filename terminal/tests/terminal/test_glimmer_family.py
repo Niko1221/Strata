@@ -154,6 +154,11 @@ def test_primary_unsloth_quants_and_vision_device_rule():
     assert fam.vision_device(32, choice="cpu") == "cpu"
 
 
+def test_glimmer_kind_extra_prompt_tokens_forwards_patch_count_and_info():
+    from serve import glimmer_kind, muse_kind
+    assert glimmer_kind.extra_prompt_tokens([], patch_count=3, info=None) == muse_kind.extra_prompt_tokens([], patch_count=3, info=None)
+
+
 def test_mcp_catalog_pictures_and_cli_integration(tmp_path, monkeypatch):
     import importlib.util
     from strata_control import pictures
@@ -285,3 +290,35 @@ def test_install_glimmer_multi_gpu_writes_gpu_list_matching_gpus_2(tmp_path, mon
     assert "--gpus" not in cfg1["args"]
     assert cfg1["gpu"] == 2
     assert engines.gpu_list(cfg1) == [2]
+
+
+def test_glimmer_slot_cache_mib_forwarding(tmp_path):
+    exe_with = tmp_path / "strata-glimmer"
+    exe_with.write_bytes(b"\x7fELF ... --slot-cache-mib ... end")
+    exe_without = tmp_path / "strata-glimmer-old"
+    exe_without.write_bytes(b"\x7fELF ... old binary ... end")
+
+    cfg = {"arch": fam.ARCH, "slot_cache_mib": 2048, "args": ["--model", "m.gguf"]}
+    # Supported binary receives --slot-cache-mib 2048
+    out = glimmer_kind.engine_args(cfg, str(exe_with), announce=False)
+    assert out == ["--model", "m.gguf", "--slot-cache-mib", "2048"]
+    # Older binary without flag is untouched
+    assert glimmer_kind.engine_args(cfg, str(exe_without), announce=False) == ["--model", "m.gguf"]
+    # Explicit CLI arg wins over runconfig key
+    cfg_exp = {"arch": fam.ARCH, "slot_cache_mib": 2048, "args": ["--model", "m.gguf", "--slot-cache-mib", "512"]}
+    assert glimmer_kind.engine_args(cfg_exp, str(exe_with), announce=False) == [
+        "--model", "m.gguf", "--slot-cache-mib", "512"
+    ]
+    # Zero / bool / non-int ignored
+    for bad in (0, -1, True, "1024", None):
+        c = {"arch": fam.ARCH, "args": ["--model", "m.gguf"]}
+        if bad is not None:
+            c["slot_cache_mib"] = bad
+        assert glimmer_kind.engine_args(c, str(exe_with), announce=False) == ["--model", "m.gguf"]
+    # glimmer_fit.launch_plan forwards slot_cache_mib when > 0
+    m = tmp_path / "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"
+    m.write_bytes(b"GGUF")
+    lp = fit.launch_plan(m, 24.0, 64.0, slot_cache_mib=4096, vision=False)
+    assert lp[lp.index("--slot-cache-mib") + 1] == "4096"
+    lp_off = fit.launch_plan(m, 24.0, 64.0, slot_cache_mib=0, vision=False)
+    assert "--slot-cache-mib" not in lp_off

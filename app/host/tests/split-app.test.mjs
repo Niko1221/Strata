@@ -1,3 +1,4 @@
+// Acquisition scenarios use the separate explicit preparation operation. Ordinary Load is covered by local-launch tests.
 /**
  * 0.2.10.1: the desktop app's Auto load uses the all-cards split engine wherever the Terminal does. The decision is Control's (strata_control/split_engine.py, `strata drafting plan`,
  * `strata split-engine apply`; tests/terminal/test_split_parallel.py); this file drives the host's load with a fake Control and checks what the host asks and starts:
@@ -88,7 +89,7 @@ function fixture({ plan, split = null, installFails = false, startFails = 0, met
     cleanup: () => { if (earlier === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlier; rmSync(root, { recursive: true, force: true }); } };
 }
 const finish = async (native, id) => { for (let i = 0; i < 1500; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
-const load = (f, args = {}) => f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true, ...args });
+const load = (f, args = {}) => f.native.operation('prepare-load', { model: 'ud_q4_k_xl', downloadDrafter: true, ...args });
 
 /** The split engine's answer: the layer config with the split's engine and a lane count (Control's split_config, in miniature), written where the host asked. */
 const splitAnswer = (options) => {
@@ -261,7 +262,7 @@ test('a plain Auto restart with no draft layer on disk does not download it and 
   const f = fixture({ plan: { ...SPLIT_PLAN, mtp_needed: true, mtp_gb: 5.2 }, config: { drafting: 'mtp' } });
   try {
     await f.native.refresh(true);
-    const job = await finish(f.native, load(f).id);
+    const job = await finish(f.native, f.native.operation('load', {model:'ud_q4_k_xl'}).id);
     assert.equal(job.state, 'done', job.error);
     assert.equal(f.state.rpc.filter(p => p.name === 'strata_install').length, 0, 'a restart never downloads');
     assert.equal(f.state.saved.length, 1);

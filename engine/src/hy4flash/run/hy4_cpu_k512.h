@@ -8,6 +8,8 @@
 
 namespace hy4 {
 
+struct GgufActRow;
+
 // Activation row (K = 1536 = 6 super-blocks of 256) in transposed 4-plane layout for fast S_K dot kernels.
 // Optional high-precision mode (hi): x = da*qa + db*qb, residual stored in xjb/xdb; xs4 holds 0.25*(s_a + s_b).
 struct alignas(64) ActRow {
@@ -25,6 +27,7 @@ namespace k512 {
 void store_block(ActRow* a, int b, const strata::quant::sk::BlockQ8_1_G64& blk);
 void store_block_hi(ActRow* a, int b, const strata::quant::sk::BlockQ8_1_G64& blk, const strata::quant::sk::BlockQ8_1_G64& blk2);
 void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi, int pf_rows);
+void rows_gemm_gguf(int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, int pf_rows);
 
 }  // namespace k512
 #endif

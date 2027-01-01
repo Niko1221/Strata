@@ -37,6 +37,8 @@ pub struct Options {
     pub window_child: bool,
     /// `--save-logs`: collect the logs into one file in Downloads and leave.
     pub save_logs: bool,
+    /// `--minimized` / `--start-minimized`: launch minimized to tray or taskbar (#12318).
+    pub minimized: bool,
     pub help: bool,
 }
 
@@ -48,6 +50,7 @@ pub fn parse_args(args: &[String], ui_env: Option<&str>) -> Options {
             "--quit" => o.quit = true,
             "--window-child" => o.window_child = true,
             "--save-logs" => o.save_logs = true,
+            "--minimized" | "--start-minimized" => o.minimized = true,
             "--help" | "-h" => o.help = true,
             _ => {}
         }
@@ -57,6 +60,7 @@ pub fn parse_args(args: &[String], ui_env: Option<&str>) -> Options {
 
 pub const HELP: &str = "Strata\n\
   (no option)  open the Strata app window\n\
+  --minimized  start Strata minimized to the tray or taskbar\n\
   --browser    open Strata in your default browser instead of the app window (same as STRATA_UI=browser)\n\
   --quit       stop a running Strata (its engine too) and leave\n\
   --save-logs  put the logs (including the log of an app window crash) into one file in your Downloads folder, to send to us\n\
@@ -361,7 +365,7 @@ pub fn restart_after_update() -> i32 {
             cmd.env_clear().envs(vars);
         }
         None => {
-            for k in ["STRATA_WINDOW_PORT", "STRATA_SHUTDOWN_TOKEN", SHELL_PID_ENV] {
+            for k in ["STRATA_WINDOW_PORT", "STRATA_SHUTDOWN_TOKEN", "STRATA_WINDOW_TOKEN", SHELL_PID_ENV] {
                 cmd.env_remove(k);
             }
         }
@@ -513,7 +517,9 @@ pub fn run(opts: &Options) -> i32 {
     };
     let token = crate::random_token();
     let mode = if opts.browser { "browser" } else { "window" };
-    let mut cmd = match crate::host_command(&res, port, &token) {
+    // An ordinary browser cannot be handed the secret of the windows: then the page of the host carries this launch's token, as before.
+    let window_token = if opts.browser { String::new() } else { crate::random_token() };
+    let mut cmd = match crate::host_command(&res, port, &token, &window_token) {
         Ok(c) => c,
         Err(e) => {
             say(&log, &e);
@@ -545,16 +551,39 @@ pub fn run(opts: &Options) -> i32 {
     write_session(&Session { pid: me, port, token: token.clone(), mode: mode.into() });
 
     let mut window: Option<Child> = None;
+    let user_dmabuf_env = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").ok();
+    let prefs = crate::shell::read_prefs();
+    let sys_path = std::path::Path::new("/sys");
+    let mut using_gpu = crate::renderer_choice::effective_uses_gpu_here(user_dmabuf_env.as_deref(), prefs.window_drawing, sys_path);
+    let mut retried_with_cpu = false;
+    let mut window_started_at = Instant::now();
+
+    let spawn_window_child = |force_cpu: bool| -> std::io::Result<Child> {
+        let exe = std::env::current_exe()?;
+        let mut c = Command::new(exe);
+        c.arg("--window-child")
+            .env("STRATA_WINDOW_PORT", port.to_string())
+            .env("STRATA_SHUTDOWN_TOKEN", &token)
+            .env("STRATA_WINDOW_TOKEN", &window_token)
+            .env(SHELL_PID_ENV, me.to_string())
+            .stdin(Stdio::null());
+        if opts.minimized || prefs.start_minimized {
+            c.env("STRATA_START_MINIMIZED", "1");
+        }
+        if force_cpu {
+            c.env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        } else if crate::renderer_choice::dmabuf_env_override_here(user_dmabuf_env.is_some(), prefs.window_drawing, sys_path) == Some(true) {
+            c.env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+        spawn_logged(&mut c, "window", &window_ring, &log)
+    };
+
     if opts.browser {
         say(&log, &browser_chosen_line(port));
         switch_host_to_browser(port, &token, "chosen", "");
     } else {
-        let started = std::env::current_exe().and_then(|exe| {
-            let mut c = Command::new(exe);
-            c.arg("--window-child").env("STRATA_WINDOW_PORT", port.to_string()).env("STRATA_SHUTDOWN_TOKEN", &token).env(SHELL_PID_ENV, me.to_string()).stdin(Stdio::null());
-            spawn_logged(&mut c, "window", &window_ring, &log)
-        });
-        match started {
+        window_started_at = Instant::now();
+        match spawn_window_child(false) {
             Ok(c) => window = Some(c),
             Err(e) => {
                 window_failed(&format!("it could not be started: {e}"), 0, &window_ring, &host_ring, &log, port, &token);
@@ -587,6 +616,29 @@ pub fn run(opts: &Options) -> i32 {
             log.line("shell", "the window was closed: stopping the host");
             crate::stop_host_child(&mut host, Some(port), Some(&token));
             break 0;
+        }
+        // Safe crash-fallback (#11733, #5245): if a GPU-drawn window crashed shortly after startup, retry once with CPU
+        // drawing and persist that fallback instead of immediately kicking the user to the browser.
+        if crate::renderer_choice::should_retry_with_cpu(using_gpu, retried_with_cpu, window_started_at.elapsed()) {
+            let why = describe_exit(&status);
+            say(&log, &format!("The app window crashed shortly after startup ({why}); retrying once with processor drawing."));
+            retried_with_cpu = true;
+            using_gpu = false;
+            if user_dmabuf_env.is_none() {
+                crate::shell::persist_window_drawing_fallback();
+            }
+            window_started_at = Instant::now();
+            match spawn_window_child(true) {
+                Ok(c) => {
+                    window = Some(c);
+                    continue;
+                }
+                Err(e) => {
+                    window_failed(&format!("processor fallback could not be started: {e}"), window_pid, &window_ring, &host_ring, &log, port, &token);
+                    write_session(&Session { pid: me, port, token: token.clone(), mode: "browser".into() });
+                    continue;
+                }
+            }
         }
         // The window stopped without being closed: keep Strata running and move to the browser.
         window_failed(&describe_exit(&status), window_pid, &window_ring, &host_ring, &log, port, &token);

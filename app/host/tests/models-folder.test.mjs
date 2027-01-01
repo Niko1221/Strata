@@ -223,3 +223,15 @@ test('the models folder strings exist in all 9 languages with the same placehold
     assert.ok(source.includes(text) && values.has(text), text);
   }
 });
+
+test('folder changes and resumed moves refuse consent for an outdated model set', async t => {
+  const f = fixture(t, { unfinished: { from: 'old', to: 'new' } });
+  const consent = { stopRunning: true, expectedInstances: ['was-loaded'] };
+  await assert.rejects(f.native.startModelsFolder({ ...consent, folder: f.newFolder, choice: 'move' }), /loaded models changed/);
+  await assert.rejects(f.native.finishInterruptedMove(consent), /loaded models changed/);
+  assert.ok(!f.calls.some(([kind]) => kind === 'move' || kind === 'resume'));
+  const { sameInstances } = await import('../server/storage-check.mjs');
+  assert.equal(sameInstances(['a','b'], ['b','a']), true);
+  assert.equal(sameInstances(['a','b'], ['c','a']), false);
+  assert.equal(sameInstances(['a','a'], ['a','b']), false);
+});

@@ -122,3 +122,35 @@ test('a turn that ended while the page was away is still replayed once (the earl
   assert.equal(B.text(), SLOW_TEXT);
   assert.equal(B.frames.at(-1).type, 'done');
 });
+
+/** A page on an event stream that can break for a moment (server/chat-channel.mjs). */
+const breaks = p => { p.gone = false; p.told = 0; Object.assign(p.onFrame, { away: () => p.gone, taken: () => { p.told++; } }); return p; };
+const owned = p => p.types().filter(x => x === 'turn-owner').length;
+
+test('the page that owns the turn is away: the next page that opens owns it, and one that already looks on owns it at the end', async t => {
+  const r = await rig(t);
+  {
+    const A = breaks(r.page()), B = breaks(r.page()), turn = r.start('chat-1', A);
+    await r.until(() => A.frames.some(f => f.type === 'delta'));
+    A.gone = true; assert.equal(r.bridge.runningTurns()[0].attached, false);
+    r.bridge.attach({ chatId: 'chat-1', onFrame: B.onFrame });
+    assert.equal(B.frames[0].follower, false); assert.equal(A.told, 1, 'the first page must not save the chat any more');
+    A.gone = false; await turn;
+    assert.equal(A.text(), SLOW_TEXT, 'it still gets every frame'); assert.deepEqual([owned(A), A.told, B.told], [0, 1, 0]);
+  }
+  {
+    const A = breaks(r.page()), B = breaks(r.page()), turn = r.start('chat-2', A);
+    await r.until(() => A.frames.some(f => f.type === 'delta'));
+    r.bridge.attach({ chatId: 'chat-2', onFrame: B.onFrame }); assert.equal(B.frames[0].follower, true);
+    A.gone = true; const seen = B.frames.length; await r.until(() => B.frames.length > seen + 1); assert.equal(owned(B), 0, 'a short break changes nothing');
+    await turn;
+    assert.deepEqual([A.told, owned(B)], [1, 1]); assert.deepEqual(B.types().slice(-2), ['turn-owner', 'done'], 'before the last frame: this page saves the answer');
+  }
+});
+
+test('the turn ended while its page was away and another page took it: the first one is told', async t => {
+  const r = await rig(t), A = breaks(r.page()), B = r.page(), turn = r.start('chat-1', A, { requestId: 'req-away' });
+  await r.until(() => A.frames.some(f => f.type === 'delta')); A.gone = true; await turn;
+  assert.equal(A.told, 0); assert.ok(r.bridge.attach({ chatId: 'chat-1', requestId: 'req-away', onFrame: B.onFrame }));
+  assert.equal(B.text(), SLOW_TEXT); assert.equal(A.told, 1);
+});

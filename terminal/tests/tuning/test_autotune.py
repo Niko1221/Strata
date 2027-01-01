@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import unittest
+from unittest.mock import patch
 
 from strata_control import autotune, tune_knobs
 from strata_control.tune_session import StartFailed
@@ -94,6 +95,44 @@ class RulesTest(unittest.TestCase):
         short.context_tokens = 32768
         short.base_args = ["--max-context", "32768"]
         self.assertNotIn("kv_resident_64k", [p.arm.id for p in tune_knobs.plan_arms(short, mode="quick")[0]])
+
+    def test_kv_resident_tune_leaves_a_larger_shared_pool_alone(self):
+        opts = autotune.Options(mode="thorough")
+        for backend, arch, base_cap, expected in (
+            ("hip", "gfx1151:sramecc+:xnack-", None, False),
+            ("hip", "gfx1150", 0, False),
+            ("hip", "gfx1103", 131072, False),
+            ("hip", "gfx1151", 32768, True),
+            ("hip", "gfx1151", 65536, False),
+            ("hip", "gfx1201", None, True),
+            ("hip", None, None, True),
+            ("cuda", None, None, True),
+        ):
+            with self.subTest(backend=backend, arch=arch, base_cap=base_cap):
+                ctx = make_ctx(arch=arch)
+                ctx.backend = backend
+                ctx.context_tokens = 262144
+                ctx.base_args = ["--max-context", "262144"]
+                if base_cap is not None:
+                    ctx.base_args.extend(["--kv-resident", str(base_cap)])
+                plan = autotune.preview(ctx, opts)
+                self.assertEqual(any(p["id"] == "kv_resident_64k" for p in plan["try"]), expected)
+                if not expected:
+                    reason = next(p["reason"] for p in plan["left_out"] if p["id"] == "kv_resident_64k")
+                    if base_cap == 65536:
+                        self.assertEqual(reason, "already the current setting")
+                    else:
+                        self.assertIn("shared memory", reason)
+
+    def test_kv_resident_tune_needs_an_unambiguous_hip_arch(self):
+        opts = autotune.Options(mode="thorough")
+        cfg = {"gpu": 1, "args": ["--max-context", "262144"]}
+        system = {"gpus": [{"index": 0, "vram_total_mib": 1984}, {"index": 1, "vram_total_mib": 32768}]}
+        for archs, expected in ((["gfx1151", "gfx1201"], True), (["gfx1151", "gfx1151:xnack-"], False)):
+            with self.subTest(archs=archs), patch.object(autotune.engine_component, "hip_archs_present", return_value=archs):
+                ctx = autotune.context_from_config(cfg, engine_backend="hip", opts=opts, system=system)
+                plan = autotune.preview(ctx, opts)
+                self.assertEqual(any(p["id"] == "kv_resident_64k" for p in plan["try"]), expected)
 
     def test_the_larger_chunk_is_not_tried_on_an_apu(self):
         # round0212: on a Strix Halo the prompt buffers share the pool with the expert cache; a 32768 chunk on UD-Q4_K_XL ends the engine at the start

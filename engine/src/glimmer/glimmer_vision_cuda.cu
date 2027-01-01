@@ -278,27 +278,16 @@ void free_scratch_locked() {
     free_attn_scratch_locked();
 }
 
-} // namespace
-
-bool has_cached_weight(const void* cache_key) {
-    if (!cache_key) return false;
-    std::lock_guard<std::mutex> lock(g_vis_mu);
-    return g_wcache.find(cache_key) != g_wcache.end();
-}
-
-bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
-                 int n_in, int n_out, const float* x_host, float* y_host,
-                 int T, bool x_staged) {
-    if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
-    std::lock_guard<std::mutex> lock(g_vis_mu);
-    (void)cudaSetDevice(0);
-
+// The matrix on the card: kept there while memory allows, else sent into the one reused buffer. nullptr on failure.
+template <class HostRows>
+const uint16_t* card_weight_locked(const void* key, int n_in, int n_out, HostRows&& host_rows) {
     const uint16_t* d_w = nullptr;
-    auto wit = g_wcache.find(cache_key);
+    auto wit = g_wcache.find(key);
     if (wit != g_wcache.end()) {
         d_w = wit->second;
     } else {
-        if (!w_bf16_host) return false;
+        const uint16_t* w_bf16_host = host_rows();
+        if (!w_bf16_host) return nullptr;
         const size_t wn = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
         const size_t wbytes = wn * sizeof(uint16_t);
         const size_t free_b = query_free_vram();
@@ -306,7 +295,7 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             uint16_t* d = nullptr;
             if (cudaMalloc(&d, wbytes) == cudaSuccess) {
                 if (cudaMemcpy(d, w_bf16_host, wbytes, cudaMemcpyHostToDevice) == cudaSuccess) {
-                    wit = g_wcache.emplace(cache_key, d).first;
+                    wit = g_wcache.emplace(key, d).first;
                     d_w = wit->second;
                 } else {
                     (void)cudaFree(d);
@@ -322,16 +311,36 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
                 free_attn_scratch_locked();
                 if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
-                    return false;
+                    return nullptr;
                 }
             }
             if (cudaMemcpy(g_w_stream, w_bf16_host, wbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                 (void)cudaGetLastError();
-                return false;
+                return nullptr;
             }
             d_w = g_w_stream;
         }
     }
+    return d_w;
+}
+
+} // namespace
+
+bool has_cached_weight(const void* cache_key) {
+    if (!cache_key) return false;
+    std::lock_guard<std::mutex> lock(g_vis_mu);
+    return g_wcache.find(cache_key) != g_wcache.end();
+}
+
+bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
+                 int n_in, int n_out, const float* x_host, float* y_host,
+                 int T, bool x_staged) {
+    if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
+    std::lock_guard<std::mutex> lock(g_vis_mu);
+    (void)cudaSetDevice(0);
+
+    const uint16_t* d_w = card_weight_locked(cache_key, n_in, n_out, [&] { return w_bf16_host; });
+    if (!d_w) return false;
 
     // Choose T_chunk so X + Y staging fits safely within available VRAM headroom.
     int t_chunk = T;
@@ -502,6 +511,78 @@ bool attention_heads(const float* q_host, const float* k_host,
     return true;
 }
 
+namespace {
+
+cublasHandle_t g_blas = nullptr;
+
+__global__ void bf16_to_f32(const uint16_t* w, float* out, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = bf16_u16_to_f32(w[i]);
+}
+
+// y[t][o] = sum_k x[t][k] * w[o][k] in FP32, with `f32` for the expanded matrix; without it the kernel above.
+bool tower_multiply(const uint16_t* w, float* f32, const float* x, float* y, int K, int N, int T) {
+    if (!f32 || (!g_blas && cublasCreate(&g_blas) != CUBLAS_STATUS_SUCCESS)) {
+        bf16_gemm_tiled<<<dim3(static_cast<unsigned>((T + 63) / 64), static_cast<unsigned>((N + 63) / 64)), 256>>>(w, x, y, K, N, T);
+        return true;
+    }
+    const size_t n = static_cast<size_t>(K) * static_cast<size_t>(N);
+    const float one = 1.0f, zero = 0.0f;
+    bf16_to_f32<<<static_cast<unsigned>((n + 255) / 256), 256>>>(w, f32, n);
+    return cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, f32, K, x, K, &zero, y, N) == CUBLAS_STATUS_SUCCESS;
+}
+constexpr bool kTowerExpands = true;
+
+// One row of scores per block -> its probabilities.
+__global__ void __launch_bounds__(256) tower_softmax(float* scores, int n) {
+    float* row = scores + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(n);
+    __shared__ float red[256];
+    const int tid = static_cast<int>(threadIdx.x);
+    float v = -INFINITY;
+    for (int i = tid; i < n; i += 256) v = fmaxf(v, row[i]);
+    for (const bool sum : {false, true}) {
+        red[tid] = v;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) red[tid] = sum ? red[tid] + red[tid + s] : fmaxf(red[tid], red[tid + s]);
+            __syncthreads();
+        }
+        const float r = red[0];
+        __syncthreads();
+        v = 0.0f;
+        for (int i = tid; i < n; i += 256) {
+            row[i] = sum ? row[i] / r : expf(row[i] - r);
+            v += row[i];
+        }
+    }
+}
+
+// Every head of [P, H] rows, as many queries at a time as `room` floats hold scores for.
+bool tower_attention(const float* q, const float* k, const float* v, float* o, float* scores, size_t room,
+                     int P, int H, int D, int heads, float scale) {
+    const int step = static_cast<int>(std::min<size_t>(static_cast<size_t>(P), room / (static_cast<size_t>(heads) * static_cast<size_t>(P))));
+    if (step < std::min(P, 32) || !g_blas) {
+        attn_heads_kernel<<<dim3(static_cast<unsigned>((P + 31) / 32), static_cast<unsigned>(heads)), 256>>>(q, k, v, o, P, H, D, scale);
+        return true;
+    }
+    const float one = 1.0f, zero = 0.0f;
+    for (int t = 0; t < P; t += step) {
+        const int T = std::min(step, P - t);
+        const size_t at = static_cast<size_t>(t) * static_cast<size_t>(H);
+        const long long each = static_cast<long long>(P) * T;
+        if (cublasSgemmStridedBatched(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, P, T, D, &scale, k, H, D, q + at, H, D,
+                                      &zero, scores, P, each, heads) != CUBLAS_STATUS_SUCCESS) return false;
+        tower_softmax<<<static_cast<unsigned>(heads * T), 256>>>(scores, P);
+        if (cublasSgemmStridedBatched(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, D, T, P, &one, v, H, D, scores, P, each,
+                                      &zero, o + at, H, D, heads) != CUBLAS_STATUS_SUCCESS) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+#include "glimmer_vision_tower.cuh"
+
 void end_image_encode() {
     std::lock_guard<std::mutex> lock(g_vis_mu);
     if (g_used_streaming) {
@@ -519,6 +600,7 @@ void clear_cache() {
         if (kv.second) (void)cudaFree(kv.second);
     }
     g_wcache.clear();
+    if (g_blas) { (void)cublasDestroy(g_blas); g_blas = nullptr; }
     free_scratch_locked();
     g_used_streaming = false;
 }

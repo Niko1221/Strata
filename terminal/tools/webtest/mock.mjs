@@ -19,8 +19,11 @@ export const WEB = path.resolve(here, "..", "..", "serve", "web");
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml", ".json": "application/json; charset=utf-8", ".woff2": "font/woff2" };
 
-// the one header the real server puts on the page (serve/server.py, PAGE_CSP): read from the source so the two cannot drift
-const PAGE_CSP = (/^PAGE_CSP = "(.*)"$/m.exec(fs.readFileSync(path.join(here, "..", "..", "serve", "server.py"), "utf8")) || [])[1] || "";
+// Keep the mock in sync with the serving module. If the definition moves,
+// stop here instead of silently serving every test with no frame policy.
+const policySource = path.resolve(WEB, "../server_parts/engines.py");
+const PAGE_CSP = /^PAGE_CSP\s*=\s*"([^"]+)"\s*$/m.exec(fs.readFileSync(policySource, "utf8"))?.[1];
+if (!PAGE_CSP) throw new Error(`Cannot read PAGE_CSP from ${policySource}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const lastUser = (messages) => {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -46,7 +49,7 @@ export async function startMock({ port = 0, root = WEB, loaded = true, csp = tru
     state.calls.push(`${req.method} ${p}`);
     const json = (code, body) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.method === "GET") {
-      if (p === "") return file(res, path.join(root, "index.html"), undefined, csp && PAGE_CSP ? { "Content-Security-Policy": PAGE_CSP } : {});
+      if (p === "") return file(res, path.join(root, "index.html"), undefined, csp ? { "Content-Security-Policy": PAGE_CSP } : {});
       if (p.startsWith("/web/")) return file(res, path.join(root, p.slice(5)), root);
       if (p.startsWith("/fonts/")) return file(res, path.join(root, "fonts", p.slice(7)), root);
       if (p === "/health") return json(200, { status: "ok", max_context: 32768, model: "Mock-Model", images: true, image_generation: false, loaded: state.loaded, service: "strata" });

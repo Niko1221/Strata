@@ -88,6 +88,7 @@ struct Context::Impl {
     // STRATA_METAL_KEEPALIVE_WINDOW_S (default 120) set it.
     std::atomic<double> last_commit{0.0};
     std::atomic<bool> ka_stop{false};
+    std::atomic<bool> ka_paused{false};
     std::thread ka;
     std::mutex ka_mu;    // held across in-flight keepalive command buffer (acquired before all_mu)
     std::mutex all_mu;
@@ -96,7 +97,10 @@ struct Context::Impl {
     id residency_set = nil;   // id<MTLResidencySet> when enable_residency_set() is opted in (macOS 15+)
     bool residency_dirty = false;
     static double up_s() { return (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
-    void touch() { last_commit.store(up_s(), std::memory_order_relaxed); }
+    void touch() {
+        ka_paused.store(false, std::memory_order_release);
+        last_commit.store(up_s(), std::memory_order_relaxed);
+    }
     void track(id<MTLBuffer> b) {
         if (b == nil) return;
         std::lock_guard<std::mutex> lk(all_mu);
@@ -156,11 +160,13 @@ struct Context::Impl {
             while (!ka_stop.load()) {
                 std::this_thread::sleep_for(std::chrono::microseconds((long long) (ms * 1000)));
                 if (ka_stop.load()) break;
+                if (ka_paused.load(std::memory_order_acquire)) continue;
                 const double idle = up_s() - last_commit.load(std::memory_order_relaxed);
                 if (idle * 1000.0 < ms || idle > win || under_pressure()) continue;
                 @autoreleasepool {
                     std::lock_guard<std::mutex> lk_ka(ka_mu);
                     if (ka_stop.load()) break;
+                    if (ka_paused.load(std::memory_order_acquire)) continue;
                     // a retained command buffer: a buffer freed while it is in flight stays alive until it completes
                     id<MTLCommandBuffer> cb = [qq commandBuffer];
                     id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
@@ -508,27 +514,89 @@ void Context::enable_residency_set() {
     }
 }
 Buffer Context::alloc_untracked(size_t bytes) {
+    Buffer r = try_alloc(bytes, false);
+    if (r.handle == nullptr) {
+        std::fprintf(stderr, "mtl: alloc_untracked %zu failed\n", bytes);
+        std::exit(4);
+    }
+    return r;
+}
+
+Buffer Context::try_alloc(size_t bytes, bool tracked) {
     Buffer r;
+    const size_t req = bytes == 0 ? 1 : bytes;
     @autoreleasepool {
-        const MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
-        id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:opts];
-        if (!b) {
-            std::fprintf(stderr, "mtl: alloc_untracked %zu failed\n", bytes);
-            std::exit(4);
+        const MTLResourceOptions opts =
+            tracked ? MTLResourceStorageModeShared
+                    : (MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
+        id<MTLBuffer> b = [impl_->dev newBufferWithLength:req options:opts];
+#if defined(STRATA_Q4_LITE)
+        for (int attempt = 0; !b && attempt < 2; ++attempt) {
+            if (reclaim_iogpu_memory(req) == 0) break;
+            b = [impl_->dev newBufferWithLength:req options:opts];
         }
-        std::memset([b contents], 0, bytes);
+#endif
+        if (!b) return r;
+        std::memset([b contents], 0, req);
 #if !defined(STRATA_DS4_RUNTIME)
         impl_->track(b);
 #endif
         r.handle = (__bridge_retained void*)b;
         r.ptr = [b contents];
     }
-    allocated_ += bytes;
-    r.bytes = bytes;
+    allocated_ += req;
+    r.bytes = req;
     return r;
 }
 uint64_t Context::recommended_working_set() const { return [impl_->dev recommendedMaxWorkingSetSize]; }
 uint64_t Context::max_buffer_length() const { return [impl_->dev maxBufferLength]; }
+
+#if defined(STRATA_Q4_LITE)
+uint64_t Context::device_allocated_bytes() const { return [impl_->dev currentAllocatedSize]; }
+
+void Context::set_oom_reclaimer(OomReclaimer fn, void* user) {
+    oom_reclaimer_ = fn;
+    oom_reclaimer_user_ = user;
+}
+
+static bool is_iogpu_oom_error(NSError* err) {
+    if (!err) return false;
+    // MTLCommandBufferErrorOutOfMemory == 5; IOReturn kIOReturnNoMemory == 0xE00002BD, kIOReturnNoResources == 0xE00002BE.
+    if (err.code == (NSInteger) MTLCommandBufferErrorOutOfMemory ||
+        err.code == (NSInteger) (int32_t) 0xE00002BDu ||
+        err.code == (NSInteger) (int32_t) 0xE00002BEu) return true;
+    NSError* underlying = err.userInfo[NSUnderlyingErrorKey];
+    if (underlying && is_iogpu_oom_error(underlying)) return true;
+    NSString* desc = [err localizedDescription];
+    if (desc) {
+        NSString* low = [desc lowercaseString];
+        if ([low containsString:@"out of memory"] || [low containsString:@"insufficient memory"] ||
+            [low containsString:@"nomemory"] || [low containsString:@"noresources"] ||
+            [low containsString:@"e00002bd"] || [low containsString:@"e00002be"]) return true;
+    }
+    return false;
+}
+
+uint64_t Context::reclaim_iogpu_memory(size_t need_bytes) {
+    if (oom_reclaim_busy_) return 0;
+    oom_reclaim_busy_ = true;
+    set_keepalive_paused(true);
+    uint64_t freed = 0;
+    if (oom_reclaimer_) freed = oom_reclaimer_(oom_reclaimer_user_, need_bytes);
+    if (freed > 0) {
+        ++oom_recoveries_;
+        std::fprintf(stderr,
+                     "strata metal: #12554 IOGPU memory pressure — reclaimed %.2f GB of unused Metal buffers "
+                     "(device allocated %.2f / %.2f GB working set; recovery #%llu)\n",
+                     freed / 1e9, (double) [impl_->dev currentAllocatedSize] / 1e9,
+                     (double) [impl_->dev recommendedMaxWorkingSetSize] / 1e9,
+                     (unsigned long long) oom_recoveries_);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    oom_reclaim_busy_ = false;
+    return freed;
+}
+#endif
 
 // See mtl_rt.h: the switches a deterministic engine must not inherit.
 const char* deterministic_env_violation() {
@@ -563,6 +631,9 @@ int Context::compile(const std::vector<std::string>& files, const std::string& p
 
 // The same, and a failure is returned (-1, the compiler's message in *why) instead of ending the process: for a library that has a fallback.
 int Context::compile_try(const std::vector<std::string>& files, const std::string& prelude, bool fast_math, std::string* why) {
+#if defined(STRATA_Q4_LITE)
+    @autoreleasepool {
+#endif
     std::string src = prelude + "\n#include <metal_stdlib>\nusing namespace metal;\n";
 #if defined(STRATA_DS4_RUNTIME)
     if (!ggml_common_path.empty() && prelude.find("NO_QUANT_COMMON") == std::string::npos) {
@@ -616,6 +687,11 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
     } else {
         o.fastMathEnabled = fast_math;
     }
+#if defined(STRATA_Q4_LITE)
+    if (!supports_metal4()) {
+        if (@available(macOS 15.0, *)) o.languageVersion = MTLLanguageVersion3_2;
+    }
+#endif
     NSError* err = nil;
     id<MTLLibrary> lib = [impl_->dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:o error:&err];
     if (!lib) {
@@ -658,6 +734,18 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
     }
     impl_->archs.push_back(std::move(la));
     return (int)impl_->libs.size() - 1;
+#if defined(STRATA_Q4_LITE)
+    }
+#endif
+}
+
+void Context::set_keepalive_paused(bool paused) {
+    if (!impl_) return;
+    impl_->ka_paused.store(paused, std::memory_order_release);
+    if (paused) {
+        // Wait for any in-flight keep-alive command buffer to finish before the caller releases/madvises buffers.
+        std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);
+    }
 }
 
 #if defined(STRATA_DS4_RUNTIME)
@@ -872,8 +960,16 @@ Buffer Context::alloc(size_t bytes) {
     Buffer r;
     @autoreleasepool {
         id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+#if defined(STRATA_Q4_LITE)
+        for (int attempt = 0; !b && attempt < 2; ++attempt) {
+            if (reclaim_iogpu_memory(bytes) == 0) break;
+            b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        }
+#endif
         if (!b) {
-            std::fprintf(stderr, "mtl: alloc %zu failed\n", bytes);
+            std::fprintf(stderr, "mtl: alloc %zu failed (device allocated %.2f / %.2f GB working set)\n", bytes,
+                         (double) [impl_->dev currentAllocatedSize] / 1e9,
+                         (double) [impl_->dev recommendedMaxWorkingSetSize] / 1e9);
             std::exit(4);
         }
         std::memset([b contents], 0, bytes);
@@ -1071,6 +1167,7 @@ void Context::free(Buffer& b) {
     if (b.chunks) {
         for (void* h : *b.chunks) { id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)h; impl_->untrack(x); x = nil; }
         std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);   // wait out any in-flight keepalive CB before caller munmaps backing
+        if (allocated_ >= b.bytes) allocated_ -= b.bytes;
         b = Buffer{};
         return;
     }
@@ -1079,7 +1176,10 @@ void Context::free(Buffer& b) {
         id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
         if (tracked) impl_->untrack(x);   // (a view onto part of an allocation is not the allocation's own entry)
         x = nil;
-        if (tracked) std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);
+        if (tracked) {
+            std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);
+            if (allocated_ >= b.bytes) allocated_ -= b.bytes;
+        }
     }
     b = Buffer{};
 }
@@ -1417,8 +1517,15 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     // a window (M5 Max, Q2_0 decode: +5% tok/s, same tokens).  STRATA_METAL_SPIN=0: the blocking wait.
     static const bool spin = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");
     impl_->commit_residency_if_dirty();
+#if defined(STRATA_Q4_LITE)
+    for (int attempt = 0; attempt < 2; ++attempt) {
+#endif
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+#if defined(STRATA_Q4_LITE)
+        if (!cb && attempt == 0 && reclaim_iogpu_memory(0) > 0) continue;
+        if (!cb) { std::fprintf(stderr, "mtl: command buffer allocation failed under IOGPU pressure\n"); std::exit(5); }
+#endif
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         mark_arena(impl_->arena, enc);
         const size_t nd = std::min(count, ds.size());
@@ -1436,11 +1543,22 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         }
         if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) {
+#if defined(STRATA_Q4_LITE)
+            if (attempt == 0 && is_iogpu_oom_error(cb.error) && reclaim_iogpu_memory(0) > 0) {
+                std::fprintf(stderr, "mtl: retrying command buffer after IOGPU OOM reclaim (%s)\n",
+                             cb.error ? [[cb.error localizedDescription] UTF8String] : "?");
+                continue;
+            }
+#endif
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
         }
         return cb.GPUEndTime - cb.GPUStartTime;
     }
+#if defined(STRATA_Q4_LITE)
+    }
+    return 0.0;
+#endif
 }
 
 void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
@@ -1760,11 +1878,18 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
     }
     const int fill = fill_ == nullptr ? 0 : fill_->armed.load(std::memory_order_acquire);
     if (fill == 2) fill_->last_ns.store(fill_now_ns(), std::memory_order_relaxed);
+#if defined(STRATA_Q4_LITE)
+    for (int attempt = 0; attempt < 2; ++attempt) {
+#endif
     @autoreleasepool {
         if (impl_->ev == nil) impl_->ev = [impl_->dev newSharedEvent];
         id<MTLSharedEvent> ev = impl_->ev;
         const uint64_t base = impl_->ev_v;
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+#if defined(STRATA_Q4_LITE)
+        if (!cb && attempt == 0 && reclaim_iogpu_memory(0) > 0) continue;
+        if (!cb) { std::fprintf(stderr, "mtl: segmented command buffer allocation failed under IOGPU pressure\n"); std::exit(5); }
+#endif
         const double t_enc0 = now_s();
         size_t i = 0;
         auto encoder = [&](size_t end) {
@@ -1860,6 +1985,13 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
         [cb waitUntilCompleted];
         seg_tm_.wait_ms += (now_s() - t_wait0) * 1e3;
         if (cb.status != MTLCommandBufferStatusCompleted) {
+#if defined(STRATA_Q4_LITE)
+            if (attempt == 0 && is_iogpu_oom_error(cb.error) && reclaim_iogpu_memory(0) > 0) {
+                std::fprintf(stderr, "mtl: retrying segmented command buffer after IOGPU OOM reclaim (%s)\n",
+                             cb.error ? [[cb.error localizedDescription] UTF8String] : "?");
+                continue;
+            }
+#endif
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
         }
@@ -1867,6 +1999,10 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
         seg_tm_.gpu_ms += gpu * 1e3;
         return gpu;
     }
+#if defined(STRATA_Q4_LITE)
+    }
+    return 0.0;
+#endif
 }
 
 double Context::run_wall(const std::vector<Dispatch>& ds, int reps, double* gpu_seconds) {

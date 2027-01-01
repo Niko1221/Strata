@@ -39,6 +39,9 @@
 #include "model.h"
 #include "mtl_rt.h"
 #include "prefill_snap.h"
+#include "resident_uma_v2.h"
+#include "strata/hy4flash_gguf/expert_mask.hpp"
+#include "strata/hy4flash_gguf/expert_stats.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -134,12 +137,15 @@ public:
 
     /// Forgets the caches and the positions.  Call before a new sequence.
     ///
-    /// ROLLBACK.  There is no separate truncate: `window` / `prefill` at p0 treat every
-    /// position >= p0 as gone.  The MLA and indexer rows are rewritten by the window that reruns them, and the
-    /// one piece of state that is NOT per position - how many kpool groups have their pooled key - is clamped to
-    /// p0 / kpool at the start of the run, so a group that a rejected draft completed is pooled again from the
-    /// rewritten rows.  A speculative verify that is rejected at p is therefore undone by the next window at p.
+    /// ROLLBACK.  Sparse layers use linear KV + indexer caches; sliding layers use 30 x (window + 16) ring buffers.
+    /// `window(..., T > 1)` automatically snapshots the overwritten ring slots into a lightweight host journal
+    /// (~270 KiB).  After a speculative verify that accepts fewer than T tokens, call `rollback_swa(keep_len)` so
+    /// rejected ring slots are restored bit-for-bit and `pools_done` / `snap_used` are clamped to `keep_len`.
     void reset();
+    void save_swa_journal(int p0, int T);
+    void rollback_swa(int keep_len);
+    uint32_t swa_ring_len() const;
+    size_t kv_cache_bytes() const;
 
     /// Runs the whole trunk and the head for the T tokens at positions [p0, p0 + T), with T <= kMaxWindow.
     /// `all_tokens` is the sequence from position 0 (the Engram hash needs two predecessors).  With `dump`, every
@@ -160,7 +166,10 @@ public:
 
     /// Runs the trunk for the T positions at [p0, p0 + T) in one go, T <= the chunk size `open` was given.
     /// `prefill_chunk()` is that size, 0 when prefill was not configured.
-    std::string prefill(const int32_t* all_tokens, int p0, int T, const PrefillSink& sink, Dump* dump = nullptr);
+    /// Optional `next_p0` / `next_T` enable X5 async next-chunk Engram prefetch overlapped with blocks 1..41!
+    /// Optional `cancelled` enables X12 mid-prefill STOP cancellation.
+    std::string prefill(const int32_t* all_tokens, int p0, int T, const PrefillSink& sink, Dump* dump = nullptr,
+                        int next_p0 = -1, int next_T = 0, const std::function<bool()>& cancelled = {});
     int prefill_chunk() const;
 
     /// After the arena is built and before the first prompt: puts the prompt's scratch into a region of the arena
@@ -169,7 +178,54 @@ public:
 
     /// Runs the whole prompt in chunks: prefill() over [0, n), the last chunk's last position included.  After it
     /// `last_logits()` / `last_token()` are that position's.
-    std::string prompt(const int32_t* tokens, int n, const PrefillSink& sink, Dump* dump = nullptr);
+    std::string prompt(const int32_t* tokens, int n, const PrefillSink& sink, Dump* dump = nullptr,
+                       const std::function<bool()>& cancelled = {});
+    /// Resumes prefill from `start_pos` (reusing cached [0, start_pos) from live KV or a restored PrefixState).
+    std::string prompt_from(const int32_t* tokens, int n, int start_pos, const PrefillSink& sink, Dump* dump = nullptr,
+                            const std::function<bool()>& cancelled = {});
+
+    static constexpr const char* kCancelled = "cancelled";
+    static bool is_cancelled(const std::string& err) { return err.rfind(kCancelled, 0) == 0; }
+    static constexpr const char* kMetalOom = "Metal OOM";
+    static bool is_oom(const std::string& err) { return err.rfind(kMetalOom, 0) == 0; }
+
+    /// Lightweight ~18.25 MB SWA-ring-only checkpoint (X3): keeps ONLY the 30x528 sliding-window rings + tiny
+    /// metadata so follow-up turns on the SAME live conversation reuse live UMA sparse KV + indexer cache in ~2 ms
+    /// without copying 200-1000 MB of sparse KV or blocking on SSD writes!
+    struct SwaRingCheckpoint {
+        int32_t used = 0;
+        uint32_t bad_reported = 0;
+        int32_t mrope_delta = 0;
+        std::vector<int32_t> pools_done;
+        std::vector<uint16_t> swa_kv;
+        std::vector<int32_t> keys;
+        size_t bytes() const {
+            return pools_done.size() * 4 + swa_kv.size() * 2 + keys.size() * 4;
+        }
+    };
+    bool checkpoint_save_swa_ring(SwaRingCheckpoint& out, int32_t n_pos) const;
+    bool checkpoint_restore_swa_ring(const SwaRingCheckpoint& in);
+
+    /// Compact host-RAM checkpoint of the active prefix [0, used) for multi-turn LRU prefix reuse (#11148).
+    /// Sparse layers store only [0, used); sliding layers store their compact 528-row ring verbatim (~18 MB total).
+    struct PrefixState {
+        int32_t used = 0;
+        int32_t last_tok = -1;
+        uint32_t bad_reported = 0;
+        std::vector<int32_t> pools_done;
+        std::vector<float> last_log;
+        std::vector<float> last_hid;
+        std::vector<uint16_t> sparse_kv;
+        std::vector<uint16_t> swa_kv;
+        std::vector<uint16_t> idxc;
+        std::vector<uint16_t> dense_pooled;
+        size_t bytes() const {
+            return pools_done.size() * 4 + last_log.size() * 4 + last_hid.size() * 4 + sparse_kv.size() * 2 +
+                   swa_kv.size() * 2 + idxc.size() * 2 + dense_pooled.size() * 2;
+        }
+    };
+    bool checkpoint_save(PrefixState& out, int32_t n_pos) const;
+    bool checkpoint_restore(const PrefixState& in);
 
     /// Runs ONLY block L for the T positions at [p0, p0 + T) from the injected HC state (--block-test).
     std::string block_window(int L, const int32_t* all_tokens, int p0, int T, const Inject& inj, Dump* dump);
@@ -206,16 +262,52 @@ public:
     int32_t snapshot_used() const;
 
     const float* logits() const;                ///< [T][vocab] of the last window
-    /// [T][n_embd] of the last window: the trunk's `result_norm`, which is the MTP block's `h` input
+    /// [T][n_embd] of the last window: the trunk's `result_norm`, which is the MTP / DFly block's `h` input
     const float* result_norm() const;
+    /// [n_embd] trunk `result_norm` of the last position (persisted across prompt / window for DFly2.1)
+    const float* last_hidden() const;
+    /// Shared target KV & sparse selection view for DFly2.1 (layers [25, 29, 33, 37, 41]).
+    struct DflyTargetView {
+        const mtl::Buffer* kv = nullptr;
+        uint64_t kv_off[5] = {0, 0, 0, 0, 0};
+        uint32_t kv_stride = 0;
+        const mtl::Buffer* sel = nullptr;      ///< [5][kMaxWindow][kSelCap] int32
+        const mtl::Buffer* nsel = nullptr;     ///< [5][kMaxWindow] int32
+        int last_sel_slot = 0;                 ///< slot in [0..kMaxWindow-1] holding the last position's selection
+    };
+    void enable_dfly_capture(const int layers[5]);
+    DflyTargetView dfly_target_view() const;
     /// The compiled hy4-flash library, for a module that shares the kernels (the MTP block)
     int library() const;
+    const V2DenseScratch* v2_dense_scratch() const;
+    int32_t mrope_delta() const;
+    bool resident_uma() const;
+    uint32_t idxc_cols() const;
+    int32_t idx_top_k() const;
+    int32_t idx_kpool() const;
     const int32_t* argmax() const;              ///< [T] of the last window
     /// The last position the head ran for, whichever path ran it: the token a greedy continuation appends.
     int32_t last_token() const;
     const float* last_logits() const;           ///< [vocab] of that position
     const Timing& timing() const;
     int32_t vocab() const;
+    /// Mandatory Rule-2 zero-env startup feature banner and kernel dispatch-hit proof (stderr).
+    void print_active_features(int dfly_rv = 0) const;
+    void print_dispatch_stats(uint64_t dfly_topn_hits = 0, uint64_t dfly_cand_hits = 0,
+                              uint64_t dfly_mla_batched_hits = 0, uint64_t dfly_v2_gemv16_hits = 0,
+                              uint64_t nosort_samples = 0, uint64_t dfly_k0_skips = 0) const;
+    void record_swa_ring_ckpt(bool is_restore) const;
+    bool using_mpp() const;
+    const v2::AppleArchProfile& arch_profile() const;
+    int recommended_draft_k() const;
+    /// Opt-in non-destructive MoE expert mask (default OFF -> 0-ULP stock path).
+    std::string set_expert_mask(const ExpertMask& mask);
+    bool expert_mask_active() const;
+    /// Opt-in Prefill/Decode MoE router profiler (default OFF -> 0 overhead).
+    void enable_expert_stats(bool on);
+    void reset_expert_stats();
+    bool expert_stats_enabled() const;
+    const ExpertStats& expert_stats() const;
     /// 0 when no non-finite value ever reached an f16 cache, else how many did, over the whole run.
     /// The per-window check is `is_nonfinite()` on what the window returned; this is the running total.
     uint32_t cache_nonfinite() const;

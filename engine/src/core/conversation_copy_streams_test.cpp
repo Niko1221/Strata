@@ -82,6 +82,15 @@ int main(int argc, char** argv) {
         probe.join();
         check(!fresh_ready, "before any copy no thread has a stream for the card (copy_stream_ready is false)");
         cudaDeviceSynchronize();
+#if defined(STRATA_USE_HIP)
+        // Warm the HIP runtime's one-time copy/blit pool (on ROCm 7.x Linux the first memcpy allocates ~146 MiB lazily,
+        // already paid during model load in the real engine) and the pooled pinned bounce buffer (#10402 / #11313) on a
+        // thread that then ends, so neither is charged to the first private copy stream + event.
+        check(cudaMemcpy(d, h.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess, "warmup copy");
+        cudaDeviceSynchronize();
+        std::thread bounce_probe([&] { void* b = nullptr; (void) hip_bounce_buffer(b); });
+        bounce_probe.join();
+#endif
         size_t free0 = 0, free1 = 0, tot = 0;
         check(cudaMemGetInfo(&free0, &tot) == cudaSuccess, "free memory before the first stream");
         bool ok = false, ready_after = false;
@@ -96,7 +105,13 @@ int main(int argc, char** argv) {
         std::printf("conversation_copy_streams_test: the first copy stream + event of the card took %lld KiB of device memory\n",
                     used / 1024);
         // the restore's guard (program/conv_cache.hpp kRestoreFirstUseMib = 64) is 4x this bound
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        // HIP's first stream is a hardware queue with its own buffers (~36 MiB on Radeon 780M / Windows, #11313);
+        // still under the restore guard (64 MiB).
+        check(used <= (48ll << 20), "a card's first copy stream and event take under 48 MiB (HIP)");
+#else
         check(used <= (16ll << 20), "a card's first copy stream and event take under 16 MiB");
+#endif
         bool pooled = false;
         std::thread t2([&] { pooled = copy_stream_ready(0); });
         t2.join();

@@ -192,9 +192,15 @@ class RamKept(unittest.TestCase):
         self.assertEqual(off, {})
 
     def test_the_conversation_cache_keeps_the_same_ram(self):
+        # Q4-41 / Q4-73: Windows conversation-cache floor is 1024 MiB on 32 GB hosts and 4096 MiB on >= 48 GB hosts,
+        # so parked chats are not evicted by the larger STRATA_RAM_KEEP_GIB weight reserve.
         out = K.ram_floor_args(gguf_cfg(), list(ISSUE_ARGS), ram_gib=31.1, windows=True, discrete=True)
-        self.assertEqual(value(out, F.RAM_KEEP_FLOOR_FLAG), str(7 * 1024))
+        self.assertEqual(value(out, F.RAM_KEEP_FLOOR_FLAG), "1024")
         self.assertEqual(out[:len(ISSUE_ARGS)], ISSUE_ARGS)
+        out64 = K.ram_floor_args(gguf_cfg(), list(ISSUE_ARGS), ram_gib=63.2, windows=True, discrete=True)
+        self.assertEqual(value(out64, F.RAM_KEEP_FLOOR_FLAG), "4096")
+        out48 = K.ram_floor_args(gguf_cfg(), list(ISSUE_ARGS), ram_gib=47.2, windows=True, discrete=True)
+        self.assertEqual(value(out48, F.RAM_KEEP_FLOOR_FLAG), "4096")
         mine = [*ISSUE_ARGS, F.RAM_KEEP_FLOOR_FLAG, "4096"]
         self.assertEqual(K.ram_floor_args(gguf_cfg(), list(mine), ram_gib=31.1, windows=True, discrete=True), mine)
         self.assertEqual(K.ram_floor_args(gguf_cfg(), list(ISSUE_ARGS), takes_flag=lambda f: False, ram_gib=31.1, windows=True, discrete=True), ISSUE_ARGS)
@@ -240,7 +246,7 @@ class ServerStart(unittest.TestCase):
             except Exception as e:                                           # noqa: BLE001 - the generic start needs files of a real install in places; the unit tests above hold the rule
                 self.skipTest(f"the generic start needs an install here: {type(e).__name__}")
         self.assertEqual(value(args, "--vram-reserve-mib"), "1280")
-        self.assertEqual(value(args, F.RAM_KEEP_FLOOR_FLAG), str(7 * 1024))
+        self.assertEqual(value(args, F.RAM_KEEP_FLOOR_FLAG), "1024")
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux KFD GPU ordinals")

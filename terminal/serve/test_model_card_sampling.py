@@ -75,6 +75,9 @@ class ModelCardSampling(unittest.TestCase):
         self.assertEqual(model_card_sampling("qwen35moe", True)["presence_penalty"], 1.5)
         self.assertEqual(model_card_sampling("hy4flash", True), {"temperature": 0.9, "top_p": 1.0})
         self.assertEqual(model_card_sampling("hy4flash", False), {"temperature": 0.9, "top_p": 1.0})
+        for arch in ("hy4-flash", "hy_v4_flash"):
+            self.assertEqual(model_card_sampling(arch, True), {"temperature": 0.9, "top_p": 1.0, "top_k": -1}, arch)
+            self.assertEqual(model_card_sampling(arch, False), {"temperature": 0.9, "top_p": 1.0, "top_k": -1}, arch)
         self.assertEqual(model_card_sampling(None, True), {})
         self.assertEqual(model_card_sampling("unknown", False), {})
 
