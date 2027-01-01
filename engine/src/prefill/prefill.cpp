@@ -5907,6 +5907,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
     int prev_l39_state = -1;
 #endif
+    // A request may extend only the prefix it has just written, layer by
+    // layer. A resume, a different run, or a gap in the writes starts cold.
+    std::vector<int64_t> seeded_end;
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (pos0 == 0 && m.stage.present() && n > C && C > 0 && C % 4 == 0 && LB == 0 && LE == g.n_layers &&
+        !twin_first && !hand_in_ && !kva_run && ss.qsa_states && ss.qsa_ord0 == 0 && ss.qsa_alloc > 0 &&
+#ifdef STRATA_WITH_LOOP
+        !loop_on &&
+#endif
+        strata::kernels::kv_stream_prime_enabled())
+        seeded_end.assign(size_t(ss.qsa_alloc), 0);
+#endif
     for (int64_t c0 = 0; c0 < n; c0 += C) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
@@ -6371,6 +6383,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         int64_t kv_pending = -1;
+        auto extends_prefix = [&](int64_t ordinal) {
+            return p0 > 0 && size_t(ordinal) < seeded_end.size() && seeded_end[size_t(ordinal)] == p0;
+        };
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
 #ifdef STRATA_WITH_LOOP
             if (!kv_prefetch || p0 <= 0 || loop_on) return true;
@@ -6385,6 +6400,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!core::is_qsa_layer(g, l)) continue;
                 const core::QsaState& state = ss.qsa_states[ordinal];
                 if (state.kv_mode != 1) { ++ordinal; continue; }
+                // This layer will read its own slots. Do not get ahead of it:
+                // it still uses the staging pool to publish new rows to the host.
+                if (extends_prefix(ordinal)) return true;
                 // Reuse one KV pool only after its last attention reader completes. The next layer's
                 // [0, p0) host prefix is immutable throughout this chunk; its new rows are appended later.
                 if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
@@ -7661,6 +7679,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool staged = st.kv_mode == 1;
                     constexpr bool direct_kv_stream = false;
 #endif
+                    const bool extend = staged && extends_prefix(qsa_index);
                     bool kv_cat_done = false;
 #if defined(STRATA_USE_HIP)
                     if (!m.f16_io && m.mixed_bf && qsa_fuse_nr() && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
@@ -7736,7 +7755,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-                    if (staged) {
+                    if (staged && !extend) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
                             if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
@@ -7785,11 +7804,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         }
+                        // Extend only an aligned in-run prefix. Append each new row
+                        // to its identity slot, retaining the authoritative host copy.
+                        const int64_t end = extend ? p0 + T : T;
+                        const int64_t pages = end / s.page_size;
+                        const int64_t written = pages + (end % s.page_size != 0);
+                        const bool prime = staged && (p0 == 0 || extend) && s.page_size == 4 && pages > 0 &&
+                            st.kv_int8 && !st.kv_q4 && !st.kv_rot && !st.shared_kv && st.storage == memory::KvFormat::Int8 && m.ident_table &&
+                            written <= m.kv_stage_pages && written <= st.n_slots && written <= st.n_pages &&
+                            st.n_slots == st.map.n_slots && st.n_pages == st.map.n_blocks &&
+                            st.page_table && st.map.page_table == st.page_table && st.map.slot_block &&
+                            st.map.slot_stamp && st.map.slot_ref && st.map.ctl && st.k_q && st.v_q &&
+                            st.k_scale && st.v_scale && st.host.present() && m.stage.present() &&
+                            strata::kernels::kv_stream_prime_enabled();
                         if (st.kv_q4)
                             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                                           host_w, staged ? &m.stage : nullptr);
                         else
-                            kv_append(m.Kc, kv_cat_done ? (m.Kc + kKvW) : m.Vc, T, p0, st.page_table, s.page_size,
+                            kv_append(m.Kc, kv_cat_done ? (m.Kc + kKvW) : m.Vc, T, p0,
+                                      prime ? m.ident_table : st.page_table, s.page_size,
                                       st.kv_int8 ? nullptr : st.k_pool, st.kv_int8 ? nullptr : st.v_pool,
                                       st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                                       host_w, staged ? &m.stage : nullptr, kv_cat_done ? 2 * kKvW : 0, st.storage);
@@ -7797,6 +7830,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
+                        if (prime) {
+                            strata::kernels::kv_stream_publish_prefix(st.map, pages, m.cs);
+                            // Only advertise continuity if the entire run fits, even its partial last page.
+                            const int64_t total = n / 4 + (n % 4 != 0);
+                            if (size_t(qsa_index) < seeded_end.size() && total <= st.n_slots &&
+                                total <= st.n_pages && total <= m.kv_stage_pages)
+                                seeded_end[size_t(qsa_index)] = end;
+                            auto& stats = strata::dispatch::Stats::get();
+                            stats.note("kv_primed_pages", uint64_t(pages - p0 / 4));
+                            if (extend) stats.note("kv_reused_prefix_pages", uint64_t(p0 / 4));
+                        }
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
                     if (!(prune_all && l == prune_layer)) {
@@ -8213,8 +8257,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.storage)
-                                                                       : core::qsa_attn_pools(st);
+                    auto pools = staged && !extend ? pools_of(m.stage, m.ident_table, st.storage)
+                                                   : core::qsa_attn_pools(st);
+                    // Attention in this chunk can read the last partial slot.
+                    // Only complete pages were published to subsequent resolves.
+                    if (extend) pools.page_table = m.ident_table;
                     pt.mark(kPfQsaAttn, cs);
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
 #ifdef STRATA_Q4_LITE
