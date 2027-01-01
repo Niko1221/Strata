@@ -1,0 +1,100 @@
+[strata] 2027-01-01 09:29:34 engine started: <test-root>\strata-runtime-0.1.100\strata-nemochonk.exe --serve --model <test-root>\NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf --ctx 131072 --gpus 1 --kv q8_0 --kv-resident 0 --kv-grow --spec 0 --no-mtp --no-look --no-pred --conversation-cache-mib 0 --vram-gib 14 --ram-gib 3
+[ncx-sm120] Blackwell sm_120a Wave-2 ready (tier=BW_MID, SM=70, VRAM=16 GB, v2_tables=ON w1_hit=1 zs_hit=1, zeroskip=1/1/1/1, single=1, prefill_mask=0x1d)
+[ncx-sm120-v3] Blackwell sm_120a Wave-3 Decode READY (SM=70, VRAM=16 GB, laptop=0, act=ActQ81, exact_warps=0, xl IQ1_S..IQ4_XS, fleet_table: measured on this card, in use)
+[ncx-sm120-v3] ACTIVE_FEATURES routed=ON trunk=off
+[ncx] elastic KV (--kv-grow) ON (granule 2.0 MiB, ctx=131072, kv=q8_0 from --kv)
+[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 27.86 GiB packed experts, 1 file(s), routing prior: Strata 28x512)
+[ncx] Section 1 (0.00 GiB) read sequentially in 0.0s
+[ncx] BW experts (sm_120a block-scaled MXFP4 MMA): on
+[ncx] ARCH dev0 NVIDIA GeForce RTX 5070 Ti [pci=0000:01:00.0 uuid=GPU-38d512d3-d6fe-03bf-afd7-d9d48a1e3ae9]: sm_120, 70 SMs, L2 48 MiB, VRAM 15.9 GiB (discrete) -> class BW-small, table: RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; dp4a experts + adaptive MTP | w1 rows/warp 4, w2 passes 4, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, int8 activations
+[ncx-sm120] ACTIVE_FEATURES arch=sm_120 planar_kv=off(q8_0) idx_fp16=off iq_single=off prefill=off
+[ncx] PLAN: context 0.78 + trunk 2.25 + state 0.03 (kv_max 0.78 elastic) + scratch 1.29 + experts 9.28 (pool 3897) = 13.62 GiB of budget 14.00 GiB
+[ncx] trunk uploaded: 2.68 GiB in 1.6s
+[ncx] host link 28.6 GB/s (pinned H2D): CPU experts off (off at >= 18 GB/s)
+[ncx] pinned RAM tier: 3.00 GiB in 7 slice(s) (512 MiB target, 7 mapped)
+[ncx] experts: POOL 4266 exact-size hot slots + 128 scratch x 2.44 MiB (8.31 GiB VRAM, elastic VMM), pinned RAM 3.00 GiB, pageable RAM 0.00 GiB, seeded 4266 hot experts in 9.7s
+[ncx] READY: trunk 2.68 GiB + experts 8.31 GiB (pool) + state 0.03 GiB; GPU used 14.39 GiB of 15.92 GiB (plan 13.62 GiB, delta 788 MiB); load 11.3s
+[ncx] serve: speculative decode off (experts in VRAM 30%, expected hit mass 69%)
+[kv] pos 36: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.37 GiB
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 39: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.37 GiB
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 2999: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.37 GiB
+[pp-pool] prefill chunk 2999 (super 2999, S=1, decode 2048): 0.72 GiB borrowed from 456 hot slots (456 evicted, 11%), 123 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.15 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 456 experts (0 reused untouched, zero copy), 1030 ms issue (prefill 10.88s since begin)
+[pp-pool] PCIe during the prefill: 14.21 GiB of expert slabs uploaded in 9.85s = 1.44 GiB/s (1.55 GB/s) average, 7182 expert copies
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 12057: mapped 0.094 GiB of 0.78 GiB reserved; device used 14.42 GiB
+[pp-pool] prefill chunk 8192 (super 12057, S=2, decode 2048): 2.41 GiB borrowed from 1358 hot slots (1358 evicted, 32%), 133 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.15 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 1358 experts (0 reused untouched, zero copy), 1114 ms issue (prefill 16.67s since begin)
+[pp-pool] PCIe during the prefill: 22.52 GiB of expert slabs uploaded in 15.56s = 1.45 GiB/s (1.55 GB/s) average, 11428 expert copies
+[kv] slot 0: unmapped 0.094 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 39: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.31 GiB
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 2999: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.36 GiB
+[pp-pool] prefill chunk 2999 (super 2999, S=1, decode 2048): 0.72 GiB borrowed from 456 hot slots (456 evicted, 11%), 123 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.15 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 456 experts (0 reused untouched, zero copy), 256 ms issue (prefill 8.04s since begin)
+[pp-pool] PCIe during the prefill: 14.38 GiB of expert slabs uploaded in 7.79s = 1.85 GiB/s (1.98 GB/s) average, 7263 expert copies
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 12057: mapped 0.094 GiB of 0.78 GiB reserved; device used 14.40 GiB
+[pp-pool] prefill chunk 8192 (super 12057, S=2, decode 2048): 2.41 GiB borrowed from 1358 hot slots (1358 evicted, 32%), 133 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.15 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 1358 experts (0 reused untouched, zero copy), 1038 ms issue (prefill 19.69s since begin)
+[pp-pool] PCIe during the prefill: 22.52 GiB of expert slabs uploaded in 18.66s = 1.21 GiB/s (1.30 GB/s) average, 11428 expert copies
+[kv] slot 0: unmapped 0.094 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 39: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.32 GiB
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 2999: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.31 GiB
+[pp-pool] prefill chunk 2999 (super 2999, S=1, decode 2048): 0.72 GiB borrowed from 456 hot slots (456 evicted, 11%), 124 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.15 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 456 experts (0 reused untouched, zero copy), 227 ms issue (prefill 7.76s since begin)
+[pp-pool] PCIe during the prefill: 14.26 GiB of expert slabs uploaded in 7.53s = 1.89 GiB/s (2.03 GB/s) average, 7200 expert copies
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 12057: mapped 0.094 GiB of 0.78 GiB reserved; device used 14.40 GiB
+[pp-pool] prefill chunk 8192 (super 12057, S=2, decode 2048): 2.41 GiB borrowed from 1358 hot slots (1358 evicted, 32%), 132 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.15 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 1358 experts (0 reused untouched, zero copy), 1048 ms issue (prefill 23.40s since begin)
+[pp-pool] PCIe during the prefill: 22.52 GiB of expert slabs uploaded in 22.35s = 1.01 GiB/s (1.08 GB/s) average, 11428 expert copies
+[kv] slot 0: unmapped 0.094 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 45: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.26 GiB
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 53: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.26 GiB
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 47: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.26 GiB
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 35: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.26 GiB
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 2995: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.26 GiB
+[pp-pool] prefill chunk 2995 (super 2995, S=1, decode 2048): 0.72 GiB borrowed from 456 hot slots (456 evicted, 11%), 125 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.15 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 455 experts (1 reused untouched, zero copy), 109 ms issue (prefill 6.34s since begin)
+[pp-pool] PCIe during the prefill: 13.46 GiB of expert slabs uploaded in 6.24s = 2.16 GiB/s (2.32 GB/s) average, 6796 expert copies
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 2995: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.26 GiB
+[pp-pool] prefill chunk 2995 (super 2995, S=1, decode 2048): 0.72 GiB borrowed from 456 hot slots (456 evicted, 11%), 124 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.15 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 455 experts (1 reused untouched, zero copy), 91 ms issue (prefill 8.30s since begin)
+[pp-pool] PCIe during the prefill: 13.59 GiB of expert slabs uploaded in 8.21s = 1.66 GiB/s (1.78 GB/s) average, 6855 expert copies
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 12053: mapped 0.094 GiB of 0.78 GiB reserved; device used 14.31 GiB
+[pp-pool] prefill chunk 8192 (super 12053, S=2, decode 2048): 2.41 GiB borrowed from 1358 hot slots (1358 evicted, 32%), 132 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.15 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 1358 experts (0 reused untouched, zero copy), 1051 ms issue (prefill 17.06s since begin)
+[pp-pool] PCIe during the prefill: 22.53 GiB of expert slabs uploaded in 16.01s = 1.41 GiB/s (1.51 GB/s) average, 11428 expert copies
+[kv] slot 0: unmapped 0.094 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 12061: mapped 0.094 GiB of 0.78 GiB reserved; device used 14.33 GiB
+[pp-pool] prefill chunk 8192 (super 12061, S=2, decode 2048): 2.41 GiB borrowed from 1358 hot slots (1358 evicted, 32%), 132 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.15 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 1358 experts (0 reused untouched, zero copy), 1010 ms issue (prefill 23.63s since begin)
+[pp-pool] PCIe during the prefill: 22.52 GiB of expert slabs uploaded in 22.62s = 1.00 GiB/s (1.07 GB/s) average, 11428 expert copies
+[kv] slot 0: unmapped 0.094 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 102: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.31 GiB
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 114: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.31 GiB
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 130: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.31 GiB
+[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266
+[kv] pos 116: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.33 GiB

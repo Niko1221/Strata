@@ -1,0 +1,53 @@
+{
+  "exe": "D:\\AI\\NemoChonk-95B-test\\strata-runtime-0.1.100\\strata-nemochonk.exe",
+  "args": [
+    "--model",
+    "D:\\AI\\NemoChonk-95B-test\\NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+    "--ctx",
+    "131072",
+    "--gpus",
+    "1",
+    "--vram-gib",
+    "14",
+    "--ram-gib",
+    "3",
+    "--kv",
+    "q8_0",
+    "--kv-resident",
+    "0",
+    "--kv-grow",
+    "--spec",
+    "0",
+    "--no-mtp",
+    "--no-look",
+    "--no-pred",
+    "--conversation-cache-mib",
+    "0"
+  ],
+  "cwd": "D:\\AI\\NemoChonk-95B-test\\strata-upstream-review-20270101\\terminal",
+  "tokenizer": "D:\\AI\\NemoChonk-95B-test\\hermes-session\\tokenizer-serve",
+  "model_name": "nemochonk-nano-95b-iq2s",
+  "arch": "nemochonk",
+  "family": "nemochonk",
+  "log": "D:\\AI\\NemoChonk-95B-test\\hermes-session\\native-engine.log",
+  "lib_dirs": [
+    "D:\\AI\\NemoChonk-95B-test\\strata-runtime-0.1.100"
+  ],
+  "host": "127.0.0.1",
+  "port": 8094,
+  "vision": false,
+  "drafting": "off",
+  "reasoning_effort": "low",
+  "sampling": {
+    "temperature": 1,
+    "top_p": 1,
+    "min_p": 0.005
+  },
+  "parallel": 1,
+  "user_args": [
+    "--vram-gib",
+    "14",
+    "--ram-gib",
+    "3"
+  ]
+}
