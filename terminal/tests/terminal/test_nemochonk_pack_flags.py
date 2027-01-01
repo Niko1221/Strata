@@ -1,5 +1,5 @@
 """The two flag sets of NemoChonk, keyed by the kind of model file: `pack` = ncx (nc-cuda's runtime for OUR `.strata` packs: `--model PACK --ctx N [--vision V --vision-mode cpu|gpu] [--dmtp5 FILE]
-[--peer-device N] [--peer-pool]`; it plans tiers, KV and experts itself) and `gguf` = the PR #10138 engine (community GGUF / safetensors: --promote --elastic --kv --mtp* --mmproj ...).  A pack never gets the PR engine's
+[--peer-device N] [--peer-pool] [--kv FORMAT]`; it plans tiers, KV and experts itself) and `gguf` = the PR #10138 engine (community GGUF / safetensors: --promote --elastic --kv --mtp* --mmproj ...).  A pack never gets the PR engine's
 flags and a GGUF never gets ncx's."""
 
 from __future__ import annotations

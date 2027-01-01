@@ -133,6 +133,46 @@ def general_name(path: Path) -> str | None:
     return None
 
 
+def arch_geometry(path: Path) -> dict:
+    """Bounded header-only read of `general.architecture`, `<arch>.block_count`, and `<arch>.expert_count`.
+
+    Used to distinguish 40/41-block 256-expert Qwen4-35B-A3B fine-tunes (#12451) from 48/49-block
+    512-expert Qwen3.8-Flash-Next fine-tunes (#11873) without modifying `inspect_metadata`'s schema.
+    Never raises.
+    """
+    out: dict = {"architecture": None, "block_count": None, "expert_count": None}
+    try:
+        target = real_model_file(Path(path))
+        with open(target, "rb") as stream:
+            reader = _Reader(stream, os.fstat(stream.fileno()).st_size)
+            if reader.take(4) != b"GGUF":
+                return out
+            _version, _tensors, keys = reader.u32(), reader.u64(), reader.u64()
+            if keys > MAX_METADATA_KEYS:
+                return out
+            raw_ints: dict[str, int] = {}
+            for _ in range(keys):
+                key = reader.string(capture=True)
+                kind = reader.u32()
+                if key == "general.architecture" and kind == 8:
+                    val = reader.value(kind, capture=True)
+                    if isinstance(val, str):
+                        out["architecture"] = val
+                elif key and key.endswith((".block_count", ".expert_count")) and kind in (4, 10):
+                    val = reader.value(kind, capture=True)
+                    if isinstance(val, int):
+                        raw_ints[key] = val
+                else:
+                    reader.value(kind)
+            arch = out["architecture"]
+            if arch:
+                out["block_count"] = raw_ints.get(f"{arch}.block_count")
+                out["expert_count"] = raw_ints.get(f"{arch}.expert_count")
+    except (ProfileError, OSError, struct.error):
+        return out
+    return out
+
+
 def tensor_types(path: Path) -> dict[str, int]:
     """name -> GGML type of every tensor in one GGUF v3 shard's directory (a link to one is followed), read within the same bounds as
     inspect_metadata; the metadata values are skipped. For the Qwen3.6 loader check (strata_control/q36_types.py)."""
@@ -279,7 +319,7 @@ def inspect_metadata(path: Path) -> dict:
                 required_payload_bytes = max(required_payload_bytes, needed)
                 extents.append((offset, needed))
                 tensor_types[type_name] = tensor_types.get(type_name, 0) + 1
-                if "_exps" in name or ".experts." in name:
+                if ("_exps" in name or ".experts." in name) and not name.endswith((".scale", ".input_scale")):
                     expert_types[type_name] = expert_types.get(type_name, 0) + 1
             data_start = (reader.used + alignment - 1) // alignment * alignment
             extents.sort()

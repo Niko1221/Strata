@@ -1,0 +1,4 @@
+{"trial": 0, "prompt_tokens": 50198, "prompt_s": 6623.5, "decode_s": 123.8, "latency_ms": 7822, "needle_ok": true}
+{"trial": 1, "prompt_tokens": 50198, "prompt_s": 176.2, "decode_s": 136.9, "latency_ms": 217, "needle_ok": true}
+{"trial": 2, "prompt_tokens": 50198, "prompt_s": 177.0, "decode_s": 145.9, "latency_ms": 205, "needle_ok": true}
+{"summary": "P-LONG-REPEAT", "n": 3, "median": 177.0, "min": 176.2, "max": 6623.5}

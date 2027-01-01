@@ -6,7 +6,7 @@ import {
   blockedReason, hasTaskResult, outcomeLabel, permissionLabel, scheduleText, stoppedLine,
   taskAnswer, taskFiles, taskOutcome, when, type TaskOutcome,
 } from '../lib/task-outcome';
-import type { Task } from '../lib/tasks';
+import { taskTimeoutLabel, type Task } from '../lib/tasks';
 import { CopyBtn } from './CopyBtn';
 import { Markdown } from './Markdown';
 import { Icon, type IconName } from './ui';
@@ -109,6 +109,7 @@ export function TaskDetail({ task }: { task: Task }) {
         </summary>
         <dl>
           {task.id && <><dt>{tr('Task ID')}</dt><dd><bdi>{task.id}</bdi></dd></>}
+          <dt>{tr('Run limit')}</dt><dd>{tr(taskTimeoutLabel(task.timeoutMs))}</dd>
           {start && <><dt>{tr('Started')}</dt><dd>{start} · <bdi>{zone}</bdi></dd></>}
           {end && <><dt>{tr('Ended')}</dt><dd>{end} · <bdi>{zone}</bdi></dd></>}
           {outcome !== 'never' && <>

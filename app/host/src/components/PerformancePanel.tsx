@@ -15,6 +15,7 @@ import { engineTime } from '../lib/monitor-activity';
 import { isStale, staleMs } from '../lib/monitor-display';
 import { replyPerformance } from '../lib/reply-performance';
 import { replyComparison, replyTimeline } from '../lib/performance-insights';
+import { fetchChatMcpTools, toggleChatMcpServer, usePerChatMcpEnabled, type ChatMcpToolsView } from '../lib/mcp-chat-toggles';
 import type { LivePrefillInfo } from '../lib/live-prefill';
 import type { ChatMessage, MonitorState, Session } from '../lib/types';
 import '../styles/performance.css';
@@ -267,6 +268,98 @@ export function displayInputTokens(
   return reply.inputTokens;
 }
 
+/** G-19 (#7935, #8924, #11206, PR #11207): Opt-in per-chat MCP server toggles + context token cost at bottom of Performance sidebar. */
+function PerformanceMcpTools({ session, maxContext }: { session: Session | null; maxContext: number | null }) {
+  const featureOn = usePerChatMcpEnabled();
+  const [view, setView] = useState<ChatMcpToolsView | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [changedMidChat, setChangedMidChat] = useState(false);
+
+  useEffect(() => {
+    setChangedMidChat(false);
+    if (!featureOn || !session?.id) {
+      setView(null);
+      return;
+    }
+    const controller = new AbortController();
+    fetchChatMcpTools(session.id, maxContext, controller.signal)
+      .then(res => { if (!controller.signal.aborted) setView(res); })
+      .catch(() => { if (!controller.signal.aborted) setView(null); });
+    return () => controller.abort();
+  }, [featureOn, session?.id, maxContext]);
+
+  if (!featureOn || !session?.id) return null;
+
+  const servers = view?.servers ?? [];
+  async function onToggle(serverName: string, nextEnabled: boolean) {
+    if (!session?.id || busy) return;
+    setBusy(serverName);
+    try {
+      const updated = await toggleChatMcpServer(session.id, serverName, nextEnabled, maxContext);
+      setView(updated);
+      if ((session.messages?.length ?? 0) > 0) setChangedMidChat(true);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section className="perf-mcp-tools" aria-label={tr('MCP tools in this chat')}>
+      <div className="perf-heading">
+        <h3>{tr('MCP tools')}</h3>
+        {view && (
+          <span>
+            {tr('{0} tools', [count(view.activeTools)])} · ~{count(view.activeTokens)} {tr('tok')}
+          </span>
+        )}
+      </div>
+      {view?.overQuarterContext && (
+        <p className="perf-mcp-warn" role="status">
+          <Icon name="warning" size={14} />
+          {tr('MCP tools use more than 25% of this model’s context window.')}
+        </p>
+      )}
+      {view && view.savedTokens > 0 && (
+        <p className="perf-mcp-saved">
+          {tr('Saving ~{0} tokens per prompt in this chat', [count(view.savedTokens)])}
+        </p>
+      )}
+      {servers.length === 0 ? (
+        <p>{tr('No connected MCP servers.')}</p>
+      ) : (
+        <div className="perf-mcp-list">
+          {servers.map(s => (
+            <div key={s.name} className="perf-mcp-row" data-enabled={s.enabled || undefined}>
+              <div className="perf-mcp-info">
+                <strong dir="auto">{s.displayName}</strong>
+                <small>
+                  {tr('{0} tools', [count(s.toolCount)])}
+                  {s.tokens > 0 ? ` · ~${count(s.tokens)} ${tr('tok')}` : ''}
+                  {s.state !== 'ready' ? ` · ${tr(s.state)}` : ''}
+                </small>
+              </div>
+              <button
+                type="button"
+                className="st-toggle"
+                role="switch"
+                aria-checked={s.enabled}
+                aria-label={tr('Toggle {0} tools in this chat', [s.displayName])}
+                disabled={busy !== null}
+                onClick={() => void onToggle(s.name, !s.enabled)}
+              />
+            </div>
+          ))}
+        </div>
+      )}
+      {changedMidChat && (
+        <p className="perf-mcp-note" role="status">
+          {tr('Changing tools in an active chat makes the model re-read the prompt once.')}
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function PerformancePanel({session, replyId, inline, pinned, onPin, onLatest, onClose}: Props) {
   const {last, status, m, attributed, remote, ready, now, prefill} = useChatReadout(session);
   const selected = replyId ? session?.messages.find(r => r.id === replyId && r.role === 'assistant') : undefined;
@@ -349,6 +442,7 @@ export function PerformancePanel({session, replyId, inline, pinned, onPin, onLat
         <ReplyDetails reply={reply} info={info} now={now} messages={session.messages}/>
       </section>}
       {!apiModel && <Device/>}
+      <PerformanceMcpTools session={session} maxContext={max}/>
     </div>
     <footer><button type="button" className="menu__item" onClick={() => go('monitor')}><Icon name="gauge" size={19}/>
       {tr('Open Monitor')}<Icon name="chevron" size={15}/>

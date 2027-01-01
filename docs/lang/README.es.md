@@ -28,67 +28,36 @@
 ## Modelos
 
 <details>
-<summary><img src="../media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+<summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
 
 | Proveedor | Opciones |
 | --- | --- |
-| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
+| **Strata** | Compact (11.49 GB · tarjeta 12 GiB), Balanced (22.64 GB · tarjeta 24 GiB), Ultra (28.08 GB · tarjeta 32 GiB) |
+| **ISTA-DASLab · GSQ-RCO (GGUF recomendado)** | Q3\_K\_XXS (14.46 GB), Q3\_K (16.61 GB), Q3\_K\_XL (18.77 GB), Q4\_K\_S (20.92 GB), más IQ2\_S, Q2\_K\_XL, IQ3\_XXS, IQ3\_S |
+| **Unsloth · Dynamic v3.5 (y v2)** | UD-IQ2\_XS, UD-Q2\_K\_XL, UD-IQ3\_XXS, UD-IQ4\_XS, UD-Q4\_K\_M, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, UD-Q8\_K\_XL (v3.5 + v2), más catálogo ampliado UD/Q8 |
 
-Archivos integrados: **borrador MoE DSpark-3** (7.92 GiB, activado de forma adaptativa por defecto), **tabla Engram** (IQ4\_NL GGUF 103.0 GiB, Q8\_0 GGUF o safetensors MXFP8 oficiales 1214 de 189.1 GiB) y **Vision** (`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB).
+Archivos integrados: **borrador MTP / DFlash-2** (activado por defecto), **Vision** (visión GPU elástica dinámica en todos los tamaños de VRAM) y adaptador opcional **Loop (2 pasos)**.
 
-Se ejecuta directamente desde GGUF en **tarjetas gráficas de 12 GiB o más** en NVIDIA, AMD, Intel Arc y Apple Silicon con desbordamiento automático a RAM y un pool de expertos calientes en VRAM.
+Todos los paquetes arrancan con una tarjeta gráfica de 6 GiB o un Mac con 16 GiB, admiten paralelismo de tensores automático en 2 GPU (`TP=2`) en tarjetas NVIDIA emparejadas y funcionan más rápido con más memoria.
 
-[Ficha del modelo DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
-
-</details>
-
-<details>
-<summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
-
-| Proveedor | Opciones |
-| --- | --- |
-| **ISTA-DASLab · recomendado** | GSQ-RCO IQ2\_XS (10.23 GiB), IQ2\_S (10.99 GiB), IQ3\_XXS (11.76 GiB), IQ3\_S (12.52 GiB) |
-| **Unsloth** | NVFP4 (15.24 GiB), UD-Q4\_K\_XL (14.61 GiB), UD-IQ4\_XS, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0, BF16 |
-| **Meta** | INT4-Q4\_K (14.61 GiB) |
-
-Archivos integrados: **borrador DFlash-2** (1.53 GiB) y **Vision** (1.91 GiB).
-
-Encaja en tarjetas gráficas de 11–32 GiB en NVIDIA, AMD, Intel Arc y Apple Silicon, y arranca en tarjetas más pequeñas con desbordamiento a RAM.
-
-[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+[Paquetes de Strata en Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [Guía del modelo](../QWEN4_35B.md)
 
 </details>
 
 <details>
 <summary><img src="../media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
 
-| Paquete | Tamaño | Pensado para |
-| --- | --- | --- |
-| **Strata Ultra** | 47.22 GiB | Máxima calidad (47 GiB VRAM + RAM) |
-| **Strata Compact** | 35.53 GiB | Equipos más pequeños (40 GiB VRAM + RAM) |
+| Proveedor | Opciones |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO (GGUF recomendado)** | IQ2\_XXS (26.21 GiB), IQ2\_XS (28.95 GiB), IQ2\_S (31.71 GiB), IQ3\_XXS (34.47 GiB), IQ3\_S (37.22 GiB) |
+| **Strata** | Ultra (47.22 GiB · MXFP4 completo de 4.25 bits), Compact (35.53 GiB), más Kujirachan CHiPS-Abliterated Ultra y Compact |
+| **GGUF / Safetensors de la comunidad** | Unsloth UD-Q4\_K\_XL (49.72 GiB MXFP4 nativo, funciona en streaming incluso en Mac de 24 GB), Q4\_K\_M, MXFP4\_MOE, Q8\_0, BF16 + MXFP4 oficiales |
 
-Archivos opcionales: **borrador DMTP-5** (1.00 GiB) y **Vision** (1.62 GiB).
+Archivos opcionales: **borrador DMTP-5** (1.00 GiB, activado por defecto en GPUs compatibles) y **Pixtral Vision** (1.62 GiB, GPU nativa en NVIDIA, AMD y Apple Silicon).
 
-Arranca desde una tarjeta gráfica de 8 GiB con desbordamiento a RAM o SSD, y funciona más rápido con más memoria.
+Arranca desde una tarjeta gráfica de 8 GiB con desbordamiento a RAM o SSD, admite paralelismo de tensores automático en 2 GPU (`TP=2`), procesamiento por lotes continuo (`--parallel 1..4` en CUDA) y hasta 1M de contexto.
 
-[Paquetes de Strata en Hugging Face](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [Guía del motor](../NEMOCHONK.md)
-
-</details>
-
-<details>
-<summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
-
-| Paquete | Tamaño | Pensado para |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | Tarjeta gráfica de 12 GiB |
-| **Strata Balanced** | 22.64 GB | Tarjeta gráfica de 24 GiB |
-| **Strata Ultra** | 28.08 GB | Tarjeta gráfica de 32 GiB |
-
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
-
-Todos los paquetes arrancan con una tarjeta gráfica de 6 GiB o un Mac con 16 GiB, y funcionan más rápido con más memoria.
-
-[Paquetes de Strata en Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) · [Paquetes de Strata en Hugging Face](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [Guía del motor](../NEMOCHONK.md)
 
 </details>
 
@@ -107,17 +76,51 @@ Todos los paquetes arrancan con una tarjeta gráfica de 6 GiB o un Mac con 16 Gi
 </details>
 
 <details>
-<summary><img src="../media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+<summary><img src="../media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4.1-Flash</b></summary>
 
-| Paquete | Tu RAM | Tarjeta gráfica |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 o 16 GiB |
-| **SQ-96** | 96 GiB | 8 o 12 GiB |
-| **SQ-128** | 128 GiB | 8 o 12 GiB |
+| Proveedor | Opciones |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO (GGUF recomendado)** | IQ2\_XXS (41.36 GiB), IQ2\_S (50.38 GiB), Q2\_K\_XL (54.88 GiB), Q3\_K\_S (63.95 GiB) + Engram BF16 compartido (118.0 GiB) o IQ4\_NL compacto (33.19 GiB) |
+| **AngelSlim GGUF** | IQ2\_CH (58.43 GiB), IQ2\_AH (66.72 GiB), Q4\_K\_M (97.78 GiB) + Engram FP8 compartido (59.01 GiB) |
+| **Xylolabs GGUF** | IQ2\_M (52.40 GiB), IQ3\_XXS (60.43 GiB), IQ3\_S (67.28 GiB), IQ4\_XS (80.97 GiB) + Engram IQ4\_NL compartido (33.19 GiB) |
+| **Hy4.0 `.strata` heredados** | Los paquetes locales SQ-64, SQ-96 y SQ-128 siguen siendo compatibles |
 
-El número del nombre indica la memoria RAM para la que está pensado el paquete.
+Archivos integrados: **borrador DFly2.1** (`Q8_0`, activado por defecto) y **Vision** (`mmproj-Q8_0`, 748 MiB). Funciona en NVIDIA, AMD, Intel Arc y Apple Silicon con hasta 1M de contexto.
 
-[Paquetes de Hy4-Flash en Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF) · [AngelSlim GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) · [Xylolabs GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF)
+
+</details>
+
+<details>
+<summary><img src="../media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+
+| Proveedor | Opciones |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
+
+Archivos integrados: **borrador MoE DSpark-3** (7.92 GiB, activado de forma adaptativa por defecto), **tabla Engram** (IQ4\_NL GGUF 103.0 GiB, Q8\_0 GGUF o safetensors MXFP8 oficiales 1214 de 189.1 GiB) y **Vision** (`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB).
+
+Se ejecuta directamente desde GGUF en **tarjetas gráficas de 12 GiB o más** en NVIDIA, AMD, Intel Arc (Windows) y Apple Silicon con desbordamiento automático a RAM y un pool de expertos calientes en VRAM.
+
+[Ficha del modelo DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) · [Guía del modelo](../DEEPSEEK41.md)
+
+</details>
+
+<details>
+<summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
+
+| Proveedor | Opciones |
+| --- | --- |
+| **ISTA-DASLab · recomendado** | GSQ-RCO IQ2\_XS (10.23 GiB), IQ2\_S (10.99 GiB), IQ3\_XXS (11.76 GiB), IQ3\_S (12.52 GiB) |
+| **Unsloth** | NVFP4 (15.24 GiB), UD-Q4\_K\_XL (14.61 GiB), UD-IQ4\_XS (14.60 GiB), UD-Q5\_K\_XL (20.28 GiB), UD-Q6\_K\_XL (24.44 GiB), Q8\_0 (27.58 GiB), BF16 (51.90 GiB), más catálogo ampliado UD |
+| **Meta** | INT4-Q4\_K (14.61 GiB) |
+| **Kujirachan** | Variantes CHiPS-Abliterated GSQ-RCO y Unsloth |
+
+Archivos integrados: **borrador DFlash-2** (1.53 GiB) y **Vision** (`mmproj-Q8_0`, 1.91 GiB).
+
+Encaja en tarjetas gráficas de 11–32 GiB en NVIDIA, AMD, Intel Arc y Apple Silicon, y arranca en tarjetas más pequeñas con desbordamiento a RAM.
+
+[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
 
 </details>
 
@@ -126,7 +129,7 @@ El número del nombre indica la memoria RAM para la que está pensado el paquete
 
 | Paquete | Tamaño | Pensado para |
 | --- | --- | --- |
-| **SQ-96** | 80.88 GiB | 96 GiB+ de RAM o 128 GiB de memoria unificada |
+| **Strata SQ-96** | 80.88 GiB | 96 GiB+ de RAM o 128 GiB de memoria unificada |
 
 Archivos opcionales: **borrador MTP** (0.92 GiB) y **Vision** (0.81 GiB).
 
@@ -137,28 +140,19 @@ Un solo paquete funciona en cualquier ordenador compatible, repartiendo los expe
 </details>
 
 <details>
-<summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
-
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. Son los paquetes documentados actualmente para este modelo.
-
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. La misma arquitectura y la misma ruta del motor que Qwen3.6-35B-A3B. Entrada del catálogo a partir del parche de eSPiYa.
-
-[Guía del modelo y compatibilidad](../QWEN36.md) · [Ornith: tamaños y configuración](../MODELS.md#ornith-15-35b-a3b)
-
-</details>
-
-<details>
 <summary><picture><source media="(prefers-color-scheme: dark)" srcset="../media/models/thinking-machines-white.png"><img src="../media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
 
 | Proveedor | Opciones |
 | --- | --- |
 | **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
+| **ISTA-DASLab · GSQ-RCO** | IQ3\_S (11.43 GB) |
 | **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
+
+Archivos integrados: **borrador DFlash-2** (0.55 GB) y **Vision** (0.64 GB).
 
 SQ-20 está pensado para una tarjeta gráfica de 24 GiB, SQ-15 para 16 GiB y SQ-10 para 12 GiB. Con una tarjeta de 4 GiB basta para empezar.
 
-[Paquetes de Strata en Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [Archivos GGUF de Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
+[Paquetes de Strata en Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Archivos GGUF de Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
 
 </details>
 
@@ -182,7 +176,7 @@ Instala la aplicación, elige un modelo y empieza a chatear. Hay un instalador p
 winget install Niko1221.Strata
 ```
 
-<sub>Archivos: `Strata-0.2.47-windows-x64-setup.exe` · `Strata-0.2.47-linux-x86_64.AppImage` · `Strata-0.2.47-macos-arm64.dmg`</sub>
+<sub>Archivos: `Strata-0.2.49-windows-x64-setup.exe` · `Strata-0.2.49-linux-x86_64.AppImage` · `Strata-0.2.49-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Aplicación de escritorio de Strata con un chat y una vista previa del código en vivo, una junto a otra">
@@ -319,6 +313,13 @@ Gracias a todas las personas que apoyan Strata.
 <a href="https://github.com/deepthinker2001"><img src="https://images.weserv.nl/?url=github.com/deepthinker2001.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="deepthinker2001" title="deepthinker2001"></a>
 <a href="https://github.com/Baztan64"><img src="https://images.weserv.nl/?url=github.com/Baztan64.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Baztan64" title="Baztan64"></a>
 <a href="https://github.com/GillesN-68"><img src="https://images.weserv.nl/?url=github.com/GillesN-68.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="GillesN-68" title="GillesN-68"></a>
+<a href="https://github.com/wengzhiwen"><img src="https://images.weserv.nl/?url=github.com/wengzhiwen.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="wengzhiwen" title="wengzhiwen"></a>
+<a href="https://github.com/philosopherkk"><img src="https://images.weserv.nl/?url=github.com/philosopherkk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="philosopherkk" title="philosopherkk"></a>
+<a href="https://github.com/hassanhabib"><img src="https://images.weserv.nl/?url=github.com/hassanhabib.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hassanhabib" title="hassanhabib"></a>
+<a href="https://github.com/tori3ama"><img src="https://images.weserv.nl/?url=github.com/tori3ama.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="tori3ama" title="tori3ama"></a>
+<a href="https://github.com/ChihweiLHBird"><img src="https://images.weserv.nl/?url=github.com/ChihweiLHBird.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ChihweiLHBird" title="ChihweiLHBird"></a>
+<a href="https://github.com/tinokahnefend"><img src="https://images.weserv.nl/?url=github.com/tinokahnefend.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="tinokahnefend" title="tinokahnefend"></a>
+<a href="https://github.com/Sabatha781"><img src="https://images.weserv.nl/?url=github.com/Sabatha781.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Sabatha781" title="Sabatha781"></a>
 <!-- supporters:end -->
 
 Todas las personas que apoyan Strata y cómo apoyar el proyecto: [SUPPORTERS.md](../../SUPPORTERS.md)

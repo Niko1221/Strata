@@ -11,6 +11,10 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/sm120_fill_stats.hpp"
+#include "strata/kernels/hc_read.hpp"   // STRATA_HC_FAST / STRATA_HC_WIDE: the read in one or two launches
+#endif
 #include "../../backends/cuda/dense.hpp"
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -9326,11 +9330,22 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     }
     // S26 STRATA_QFUSE: every token needs its q8_1 destination; gr_up_q32_kernel / gr_up_q8_q32_kernel own whole 32-col
     // groups and need no atomic counter buffer (q8_cnt is only used when STRATA_QFUSE_HC_LOCAL=0 or STRATA_HC_REQ8)
+#if defined(STRATA_Q4_LITE)
+    const bool rdna_q8_nocnt = a[0].q8_down != nullptr && a[0].q8_up != nullptr && rdna_gr_q8_no_cnt();
+#if !STRATA_GR_FAST_BUILD
+    const bool q32_no_cnt = qfuse_hc_local() &&
+                            ((a[0].s_down == nullptr && !rdna_gr_enabled()) ||
+                             (rdna_gr_enabled() && rdna_q8_nocnt));
+#else
+    const bool q32_no_cnt = false;
+#endif
+#else
 #if !STRATA_GR_FAST_BUILD
     const bool q32_no_cnt = qfuse_hc_local() && a[0].s_down == nullptr &&
                             (!rdna_gr_enabled() || (a[0].q8_down != nullptr && a[0].q8_up != nullptr && rdna_gr_q8_no_cnt()));
 #else
     const bool q32_no_cnt = false;
+#endif
 #endif
     bool q8 = a[0].q8_cnt != nullptr || q32_no_cnt;
     for (int t = 0; t < n_tok; ++t) q8 = q8 && a[t].q8_mixed != nullptr;
@@ -9339,7 +9354,9 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
+#if !defined(STRATA_Q4_LITE)
     const bool rdna_q8_nocnt = a[0].q8_down != nullptr && a[0].q8_up != nullptr && rdna_gr_q8_no_cnt();
+#endif
     if (rdna_gr_enabled() && (!(q8 && a[0].q8_cnt == nullptr) || rdna_q8_nocnt)) {
         rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
         const cudaError_t er = cudaGetLastError();
@@ -14057,6 +14074,16 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs* a,int n_tok,
                           float* xn_scratch,void* stream,unsigned long long* stamp_buf,int stamp_i0) {
     (void)schedule;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    // the same bits in fewer launches (hc_read.cu); off unless STRATA_HC_FAST / STRATA_HC_WIDE is set, and not under the stage profiler
+    if (stamp_buf == nullptr && a != nullptr) {
+        bool q8_hc = false;
+        if (a[0].q8_down != nullptr && hc_q8_tc_mode() == 1 && !fused_gr_hc_soa128_enabled() && hc_read_q8(a, n_tok, xn_scratch, stream, &q8_hc)) {
+            strata::core::sm120_fill::hit(n_tok <= 8 ? strata::core::sm120_fill::kHcFast : strata::core::sm120_fill::kHcWide);
+            return q8_hc;
+        }
+    }
+#endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= kFusedGrWideT && a != nullptr && xn_scratch != nullptr &&
         (strata::core::r9700_q4_hc_wmma() || strata::core::r9700_q4_hc_fp16x2())) {

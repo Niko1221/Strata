@@ -196,8 +196,8 @@ void test_native_variable_layout() {
     using namespace strata::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
-    constexpr int64_t embedding = 2560;
-    constexpr int64_t feed_forward = 640;
+    constexpr int64_t embedding = H;
+    constexpr int64_t feed_forward = FF;
     TempDirectory dir;
 
     NativeFmt first_fmt, second_fmt;
@@ -659,6 +659,136 @@ void test_unbuffered_reads() {
     require(source.direct_fallbacks() == 0, "an unbuffered read fell back to the mapping");
     source.close();
 }
+
+#if defined(STRATA_Q4_LITE)
+// STRATA_FILE_CACHE_MIB: the fixed pageable file-tier cache.  Off by default (the counters stay zero and the read
+// path is the old one); on, a repeat read is served from the cache and the cache stays bounded - a slot is
+// overwritten by the next blob that maps to it, never grown.
+void test_file_cache() {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+    constexpr int64_t layers = 2;
+    constexpr int64_t experts = 3;
+    const uint64_t mib_one = std::max<uint64_t>(1, (2 * BLOB - 1) >> 20);
+    const uint64_t n_slots_one = (mib_one * (1ull << 20)) / BLOB;
+    require(n_slots_one == 1, "the file-cache test needs a cache size that yields exactly one slot");
+    const uint64_t layer_bytes = (uint64_t) experts * BLOB;
+    const uint64_t total = (uint64_t) layers * layer_bytes;
+    TempDirectory dir(fs::current_path());
+    std::string err;
+    require(expert_layout_load(dir.path.string(), layers, experts, err), "could not load canonical layout: " + err);
+    std::vector<uint8_t> bytes((size_t) total);
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    for (uint8_t& b : bytes) {
+        x = x * 6364136223846793005ull + 1442695040888963407ull;
+        b = (uint8_t) (x >> 56);
+    }
+    {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary | std::ios::trunc);
+        out.write((const char*) bytes.data(), (std::streamsize) bytes.size());
+        require((bool) out, "could not write the synthetic experts.bin");
+    }
+    auto expect_blob = [&](FileExpertSource& source, int64_t l, int64_t e) {
+        std::vector<uint8_t> copy((size_t) BLOB);
+        require(source.copy_blob(l, e, copy.data()), "copy_blob failed");
+        require(std::memcmp(copy.data(), bytes.data() + (size_t) (l * (int64_t) layer_bytes + e * (int64_t) BLOB),
+                            (size_t) BLOB) == 0,
+                "a cached blob differs from the file");
+    };
+    {
+        set_env("STRATA_FILE_CACHE_MIB", nullptr);
+        FileExpertSource source;
+        require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
+        expect_blob(source, 0, 0);
+        expect_blob(source, 0, 0);
+        const auto c = source.file_cache_counters();
+        require(c.first == 0 && c.second == 0, "the file-tier cache ran while STRATA_FILE_CACHE_MIB was unset");
+        source.close();
+    }
+    {
+        const char* const bad[] = {"abc", "12abc", "0", "1048577"};
+        for (const char* const v : bad) {
+            set_env("STRATA_FILE_CACHE_MIB", v);
+            FileExpertSource source;
+            require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
+            expect_blob(source, 0, 0);
+            const auto c = source.file_cache_counters();
+            require(c.first == 0 && c.second == 0,
+                    std::string("STRATA_FILE_CACHE_MIB=\"") + v + "\" ran the file-tier cache");
+            set_env("STRATA_FILE_CACHE_MIB", nullptr);
+            source.close();
+        }
+    }
+    {
+        const std::string mib = std::to_string(mib_one);
+        set_env("STRATA_FILE_CACHE_MIB", mib.c_str());
+        FileExpertSource source;
+        require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
+        expect_blob(source, 0, 0);
+        auto c = source.file_cache_counters();
+        require(c.first == 0 && c.second == 1, "a first read was not a cache put");
+        expect_blob(source, 0, 1);
+        expect_blob(source, 0, 0);
+        c = source.file_cache_counters();
+        require(c.first == 0 && c.second == 3, "the one-slot cache did not evict and refill");
+        set_env("STRATA_FILE_CACHE_MIB", nullptr);
+        source.close();
+    }
+    {
+        set_env("STRATA_FILE_CACHE_MIB", "64");
+        FileExpertSource source;
+        require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
+        for (int64_t l = 0; l < layers; ++l)
+            for (int64_t e = 0; e < experts; ++e) expect_blob(source, l, e);
+        auto c = source.file_cache_counters();
+        require(c.first == 0 && c.second == (uint64_t) layers * experts, "the first pass was not all puts");
+        const uint64_t read_bytes_after_first = source.file_read_bytes();
+        for (int64_t l = 0; l < layers; ++l)
+            for (int64_t e = 0; e < experts; ++e) expect_blob(source, l, e);
+        c = source.file_cache_counters();
+        require(c.first == (uint64_t) layers * experts && c.second == (uint64_t) layers * experts,
+                "the second pass was not all hits");
+        require(source.file_read_bytes() == read_bytes_after_first,
+                "the all-hit pass counted cache hits as file reads");
+        set_env("STRATA_FILE_CACHE_MIB", nullptr);
+        source.close();
+    }
+    {
+        set_env("STRATA_FILE_CACHE_MIB", "64");
+        FileExpertSource source;
+        require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
+        set_env("STRATA_UNBUFFERED_LOAD", "1");
+        std::string why;
+        const bool unbuffered = source.set_unbuffered(0, why);
+        set_env("STRATA_UNBUFFERED_LOAD", nullptr);
+        set_env("STRATA_FILE_CACHE_MIB", nullptr);
+        if (!unbuffered) {
+            std::cout << "file_expert_source_test: file-cache batch skipped (" << why << ")\n";
+            source.close();
+            return;
+        }
+        const int32_t bl[experts] = {0, 0, 0};
+        const int32_t be[experts] = {0, 1, 2};
+        std::vector<uint8_t> b0((size_t) BLOB), b1((size_t) BLOB), b2((size_t) BLOB);
+        uint8_t* const dst[experts] = {b0.data(), b1.data(), b2.data()};
+        require(source.copy_blobs(bl, be, dst, experts), "the unbuffered copy_blobs batch failed");
+        require(std::memcmp(b0.data(), bytes.data(), (size_t) BLOB) == 0 &&
+                    std::memcmp(b1.data(), bytes.data() + (size_t) BLOB, (size_t) BLOB) == 0 &&
+                    std::memcmp(b2.data(), bytes.data() + (size_t) 2 * BLOB, (size_t) BLOB) == 0,
+                "a batched blob differs from the file");
+        auto c = source.file_cache_counters();
+        require(c.second == (uint64_t) experts,
+                "the batch did not put its misses (hits=" + std::to_string(c.first) + ", puts=" +
+                    std::to_string(c.second) + ")");
+        require(source.copy_blobs(bl, be, dst, experts), "the second unbuffered batch failed");
+        c = source.file_cache_counters();
+        require(c.first == (uint64_t) experts && c.second == (uint64_t) experts,
+                "the second batch was not served from the cache");
+        source.close();
+    }
+    std::cout << "file_cache: PASS\n";
+}
+#endif
 
 // #633: the host RAM probe with fake /proc and cgroup trees: v2 (a limit, "max", a missing or malformed limit), v1
 // (a limit, unlimited), and no cgroup line at all.  Elsewhere than Linux it reads the machine's RAM.
@@ -1358,6 +1488,9 @@ int main(int argc, char** argv) {
         test_host_memory();
         test_canonical_layout();
         test_unbuffered_reads();
+#if defined(STRATA_Q4_LITE)
+        test_file_cache();
+#endif
         test_io_prefetch();
 #if defined(STRATA_NATIVE_EXPERTS)
         test_native_variable_layout();

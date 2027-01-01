@@ -155,6 +155,12 @@ class KindTest(unittest.TestCase):
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5, "x"]}, nemochonk=True))
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5]}, ling32=True))
 
+    def test_strata_prefix_reaches_the_engine_as_pin(self):
+        from serve.server import StrataEngine
+        self.assertIn(" pin=25855", StrataEngine.sampling_keys({"strata_prefix": {"tokens": 25855}}, nemochonk=True))
+        for unresolved in ({}, {"tokens": 0}, {"tokens": True}, None):
+            self.assertNotIn("pin=", StrataEngine.sampling_keys({"strata_prefix": unresolved}, nemochonk=True))
+
     def test_sampled_nemochonk_gets_fresh_random_seed_when_omitted(self):
         from serve.server import StrataEngine
         # Greedy requests (temperature omitted or 0) stay untouched (no random seed added).
@@ -342,6 +348,27 @@ class DraftingDefaultNote(unittest.TestCase):
         got_m = K.engine_args(metal_cfg, announce=False)
         self.assertEqual(got_m[got_m.index("--vision") + 1], "C:/m/V.strata")
         self.assertNotIn("--vision-mode", got_m)
+        for dev in ("gpu", "cpu"):
+            got_md = K.engine_args({**metal_cfg, "nemochonk_vision_device": dev}, announce=False)
+            self.assertEqual(got_md[got_md.index("--vision-mode") + 1], dev)
+        # user_args --vision path override does not skip nemochonk_vision_device; explicit user_args --vision-mode still wins
+        for extra in ({"backend": "metal"}, {}):
+            got_path_ua, _ = self.args({"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"],
+                                        "nemochonk_vision_device": "cpu", "user_args": ["--vision", "C:/m/manual.strata"], **extra},
+                                       self.RTX5090, 31.4)
+            self.assertEqual(got_path_ua[got_path_ua.index("--vision") + 1], "C:/m/manual.strata")
+            self.assertEqual(got_path_ua[got_path_ua.index("--vision-mode") + 1], "cpu")
+            got_path_auto, _ = self.args({"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"],
+                                          "user_args": ["--vision", "C:/m/manual.strata"], **extra},
+                                         self.RTX5090, 31.4)
+            self.assertEqual(got_path_auto[got_path_auto.index("--vision") + 1], "C:/m/manual.strata")
+            self.assertNotIn("--vision-mode", got_path_auto)
+            got_both_ua, _ = self.args({"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata"],
+                                        "nemochonk_vision_device": "cpu",
+                                        "user_args": ["--vision", "C:/m/manual.strata", "--vision-mode", "gpu"], **extra},
+                                       self.RTX5090, 31.4)
+            self.assertEqual(got_both_ua[got_both_ua.index("--vision") + 1], "C:/m/manual.strata")
+            self.assertEqual(got_both_ua[got_both_ua.index("--vision-mode") + 1], "gpu")
         self.assertEqual(got_m[got_m.index("--kv-resident") + 1], "0")
         self.assertIn("--no-kv-grow", got_m)
         # Metal with no nemochonk_vision strips any stale --vision / --vision-mode cleanly

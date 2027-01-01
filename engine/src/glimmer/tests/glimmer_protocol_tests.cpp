@@ -2,7 +2,9 @@
 // Pure host unit tests for Muse-Glimmer wire protocol, BYIELD handling, multimodal prefix cache
 // planning/clamping, and SWA/DFlash rollback prefix reuse (#11186, #10996).
 
+#include "glimmer_execution.hpp"
 #include "glimmer_kv_pool.hpp"
+#include "glimmer_lines.hpp"
 #include "glimmer_protocol.hpp"
 #include "glimmer_slot_cache.hpp"
 #include "glimmer_suffix.hpp"
@@ -205,6 +207,51 @@ void test_dflash_rollback_and_swa_ring_policy() {
         const int rawC = match_target_prefix_raw(pA, pC, true, nullptr);
         CHECK(rawC == kPrefix && ckpt0.covers(rawC, kTargetSw),
               "Task C must still hit 18,000 via retained base SWA checkpoint");
+    }
+
+    // Stale rollback invalidation & seam trimming (no dead-branch SWA rows may ever be restored):
+    {
+        SwaCheckpointRange ck{16398, 16398 - (kTargetSw + 1024)}; // [13326..16398)
+        CHECK(ck.trim_to(15800, kTargetSw), "seam trim inside slack stays valid");
+        CHECK(ck.anchor_pos == 15800 && ck.covers(15800, kTargetSw), "trimmed anchor still covers 15800");
+        CHECK(!ck.covers(16000, kTargetSw), "overwritten tail > 15800 must not be covered");
+        CHECK(!ck.trim_to(14502, kTargetSw) && !ck.valid(),
+              "rollback past slack must invalidate stale checkpoint");
+        CHECK(!ck.covers(14502, kTargetSw), "invalidated checkpoint must not cover anything");
+    }
+
+    // Growing-depth promotion (16k -> 24k -> 24k+5.5k wrap -> 24k) and short-warmup slot0 fill:
+    {
+        SwaCheckpointRange slot0{}, slot1{};
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 500, kTargetSw) == SwaCheckpointSaveSlot::None,
+              "short warmup < sw_win saves nothing");
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 16000, kTargetSw) == SwaCheckpointSaveSlot::Slot0,
+              "first >= sw_win turn must fill empty slot0 even with cached > 0");
+        slot0 = SwaCheckpointRange{16000, 16000 - (kTargetSw + 1024)};
+
+        CHECK(!should_promote_swa_checkpoint(slot0, slot1, 16000, kTargetSw), "no promotion at 16k");
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 24000, kTargetSw) == SwaCheckpointSaveSlot::Slot1,
+              "24k saves into slot1");
+        slot1 = SwaCheckpointRange{24000, 24000 - (kTargetSw + 1024)};
+
+        CHECK(should_promote_swa_checkpoint(slot0, slot1, 24000, kTargetSw),
+              "branching from 24k must promote slot1 -> slot0");
+        slot0 = slot1;
+        slot1 = {};
+        CHECK(pick_swa_checkpoint_save_slot(slot0, 29500, kTargetSw) == SwaCheckpointSaveSlot::Slot1,
+              "sibling 1 end saves into slot1");
+        slot1 = SwaCheckpointRange{29500, 29500 - (kTargetSw + 1024)};
+
+        CHECK(slot0.covers(24000, kTargetSw), "sibling 2 must hit promoted 24k anchor in slot0");
+        CHECK(!slot1.trim_to(24000, kTargetSw) && !slot1.valid(),
+              "trim(24000) must clear overwritten 29.5k slot1");
+
+        CHECK(!slot0.covers(24006, kTargetSw), "exact covers() stays strict for raw > anchor_pos");
+        CHECK(slot0.best_match(24006, kTargetSw) == 24000,
+              "best_match must clamp raw > anchor_pos to anchor_pos (24000)");
+        SwaCheckpointRange trimmed = slot0;
+        CHECK(trimmed.trim_to(23500, kTargetSw) && trimmed.best_match(24006, kTargetSw) == 23500,
+              "trimmed checkpoint best_match must stop at trimmed anchor_pos");
     }
 
     // Continuation validation checks
@@ -429,16 +476,141 @@ void test_e9_wide24_wide32_suffix_burst() {
     std::printf("[PASS] test_e9_wide24_wide32_suffix_burst\n");
 }
 
+static void test_stop_targets() {
+    const auto send = [](Lines& in, const std::string& line) {
+        in.take(line);
+        std::string got;
+        uint64_t seq = 0;
+        bool eof = false;
+        CHECK(in.try_next(got, seq, eof) && got == line, "a request is queued");
+        return seq;
+    };
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3");
+        in.over(send(in, "BGEN 0 64 4,5,6"));
+        in.take("BSTOP 0");
+        CHECK(in.ended(first), "BSTOP reaches the running request after a refusal");
+    }
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3");
+        const auto second = send(in, "BGEN 0 64 4,5,6"), third = send(in, "BGEN 0 64 7,8,9");
+        in.over(second);
+        in.over(third);
+        in.take("BSTOP 0");
+        CHECK(in.ended(first), "BSTOP reaches the running request after two refusals");
+        CHECK(!in.ended(second) && !in.ended(third), "a refused request is not told to stop");
+    }
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3"), second = send(in, "BGEN 0 64 4,5,6");
+        in.take("BSTOP 0");
+        CHECK(in.ended(second) && !in.ended(first), "a stop acts on the latest request of the slot");
+        in.over(second);
+        CHECK(!in.ended(first), "and not on the one before it when that is refused");
+    }
+    {
+        Lines in;
+        const auto first = send(in, "BGEN 0 64 1,2,3"), second = send(in, "BGEN 0 64 4,5,6");
+        in.over(first);
+        in.over(second);
+        in.take("BSTOP 0");
+        const auto next = send(in, "BGEN 0 64 7,8,9");
+        CHECK(!in.ended(first) && !in.ended(second) && !in.ended(next), "a late stop does not reach the next request");
+    }
+    for (const char* ids : {"both", "first", "second"}) {
+        const bool a = std::string(ids) != "second", b = std::string(ids) != "first";
+        Lines in;
+        const auto first = send(in, a ? "BGEN 0 64 rid=1 1,2,3" : "BGEN 0 64 1,2,3");
+        in.over(send(in, b ? "BGEN 0 64 rid=2 4,5,6" : "BGEN 0 64 4,5,6"));
+        in.take("BSTOP 0");
+        CHECK(!in.ended(first), "a stop for an ended or refused request does nothing to the running one with ids");
+    }
+    {
+        Lines in;
+        const auto zero = send(in, "BGEN 0 64 1,2,3"), one = send(in, "BGEN 1 64 1,2,3");
+        in.over(send(in, "BGEN 0 64 4,5,6"));
+        in.take("BSTOP 1");
+        CHECK(in.ended(one) && !in.ended(zero), "BSTOP of another slot");
+        in.take("BSTOP 0");
+        CHECK(in.ended(zero), "and then of the first");
+        in.take("BSTOP 2");
+    }
+    std::printf("[PASS] test_stop_targets\n");
+}
+
+static void test_format_lp_line() {
+    std::vector<int32_t> ord;
+    // Uniform 4-token logits -> exact log(1/4) = -1.386294
+    const float unif[4] = {2.0f, 2.0f, 2.0f, 2.0f};
+    const std::string lu = format_lp_line(unif, 4, 1, 2, {}, ord);
+    CHECK(lu.rfind("LP -1.386294 ", 0) == 0, "uniform chosen logprob must be -ln(4)");
+
+    // Distinct logits: token 2 highest (4.0), token 0 second (2.0), token 3 third (1.0), token 1 lowest (0.0).
+    const float logits[4] = {2.0f, 0.0f, 4.0f, 1.0f};
+    const std::string ltop = format_lp_line(logits, 4, 2, 2, {}, ord);
+    CHECK(ltop.find(" 2:") != std::string::npos && ltop.find(" 0:") != std::string::npos,
+          "top-2 must include ids 2 and 0");
+    CHECK(ltop.find(" 2:") < ltop.find(" 0:"), "top-K must be sorted descending");
+    CHECK(ltop.find(" 3:") == std::string::npos && ltop.find(" 1:") == std::string::npos,
+          "top-2 must omit lower-ranked ids");
+
+    // allowed list: excludes chosen token (2), ignores out-of-vocab id (99), preserves requested ids (1, 3).
+    const std::string lallow = format_lp_line(logits, 4, 2, 2, {2, 1, 99, 3}, ord);
+    CHECK(lallow.find(" 2:") == std::string::npos, "allowed must not repeat chosen token");
+    CHECK(lallow.find(" 1:") != std::string::npos && lallow.find(" 3:") != std::string::npos,
+          "allowed must include valid requested ids");
+    CHECK(lallow.find(" 99:") == std::string::npos, "allowed must skip out-of-vocab ids");
+
+    // Out-of-range chosen token -> LP nan.
+    CHECK(format_lp_line(logits, 4, -1, 2, {}, ord) == "LP nan", "negative token -> LP nan");
+    CHECK(format_lp_line(logits, 4, 4, 2, {}, ord) == "LP nan", "oob token -> LP nan");
+
+    // GEN logprobs & allowed parsing validation.
+    GenCommand g;
+    std::string err;
+    CHECK(parse_gen_command("GEN 8 logprobs=5 allowed=1,42,7 10,20", g, err), "parse logprobs+allowed");
+    CHECK(g.smp.logprobs_k == 5, "logprobs_k == 5");
+    CHECK(g.smp.allowed_token_ids == (std::vector<int32_t>{1, 42, 7}), "allowed_token_ids == {1,42,7}");
+    CHECK(parse_gen_command("GEN 4 logprobs=0 10,20", g, err) && g.smp.logprobs_k == 0, "logprobs=0 valid");
+    CHECK(parse_gen_command("GEN 4 logprobs=20 10,20", g, err) && g.smp.logprobs_k == 20, "logprobs=20 valid");
+    CHECK(!parse_gen_command("GEN 4 logprobs=-1 10,20", g, err), "logprobs=-1 rejected");
+    CHECK(!parse_gen_command("GEN 4 logprobs=21 10,20", g, err), "logprobs=21 rejected");
+    CHECK(!parse_gen_command("GEN 4 logprobs=abc 10,20", g, err), "logprobs=abc rejected");
+    CHECK(!parse_gen_command("GEN 4 allowed= 10,20", g, err), "empty allowed rejected");
+    CHECK(!parse_gen_command("GEN 4 allowed=1,-2 10,20", g, err), "negative allowed rejected");
+
+    std::printf("[PASS] test_format_lp_line\n");
+}
+
+static void test_serve_schedule_validation() {
+    for (auto b : {GlimmerBackend::cuda, GlimmerBackend::hip, GlimmerBackend::sycl, GlimmerBackend::metal}) {
+        CHECK(serve_schedule(b, 1, 1, 2, false, false, false).decode_rows == 1, "solo split");
+        CHECK(!serve_schedule(b, 2, 2, 1, false, false, false), "requires paged slots");
+        CHECK(!serve_schedule(b, 2, 2, 2, true, false, false), "no multi-GPU batching");
+        CHECK(!serve_schedule(b, 8, 4, 1, true, false, false), "actual capacity");
+        CHECK(!serve_schedule(b, 65, 65, 1, true, false, false), "protocol limit");
+        CHECK(!serve_schedule(b, 1, 1, 1, false, false, true), "requested vision unavailable");
+        const auto wide = serve_schedule(b, 64, 64, 1, true, true, true);
+        CHECK(wide && !wide.split() && wide.decode_rows == 64, "full width");
+    }
+    std::printf("[PASS] test_serve_schedule_validation\n");
+}
+
 } // namespace
 
 int main() {
     test_byield_command();
+    test_stop_targets();
     test_image_hash_and_bf16();
     test_multimodal_plan_and_prefix_reuse();
     test_dflash_rollback_and_swa_ring_policy();
     test_host_slot_cache();
     test_e12_tier2_ssd_kv_spill();
     test_e9_wide24_wide32_suffix_burst();
+    test_format_lp_line();
+    test_serve_schedule_validation();
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;

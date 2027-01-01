@@ -116,6 +116,16 @@ inline cudaError_t pin_unregister(void* p) {
     return cudaHostUnregister(p);
 }
 
+#if defined(STRATA_Q4_LITE)
+/// Total soft+hard pinned-memory reserve (bytes) that `pin_reserve_take()` requests.
+inline uint64_t pin_reserve_total_bytes() {
+    const uint64_t soft_mib = pin_detail::soft_reserve_default_mib();
+    if (soft_mib == 0) return 0;
+    const uint64_t hard_mib = soft_mib / 4 > 64 ? soft_mib / 4 : 64;
+    return (soft_mib + hard_mib) << 20;
+}
+#endif
+
 /// Take the reserves (call before the expert arena pins).  Never fails.
 inline void pin_reserve_take() {
     auto& s = pin_detail::st();

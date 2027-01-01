@@ -13,7 +13,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { stateRoot } from './platform-paths.mjs';
@@ -146,6 +146,8 @@ export function controlEnvironment(control, { env = process.env, components = co
     STRATA_INKLING_SHARED_PREFIX: '1',
     ...next,
     PYTHONNOUSERSITE: '1', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8',
+    // A Python import must not add __pycache__ to the signed macOS app's resources (#10848).
+    ...(control?.dir?.endsWith(`.app${sep}${join('Contents', 'Resources', 'control')}`) ? { PYTHONDONTWRITEBYTECODE: '1' } : {}),
     STRATA_NO_ACQUIRE: '1', STRATA_COMPONENTS_DIR: components,
     // The app's own settings file, beside its components: Control and the installer never read or write the file an older
     // command-line Strata keeps in %APPDATA% / ~/.config (its list of Strata folders), so an old install is never adopted.
@@ -351,22 +353,27 @@ export function createControl({ control = findControl(), env = process.env, run 
      * The explicit update step. These are the only calls that let Control reach the network: `acquire` removes
      * STRATA_NO_ACQUIRE for that one process. Starting, serving, listing and rolling back never do.
      */
-    async updateCheck({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, appVersion = env.STRATA_APP_VERSION ?? null, wantEngine = false } = {}) {
+    async updateCheck({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, appVersion = env.STRATA_APP_VERSION ?? null, wantEngine = false, wantShape = null } = {}) {
       /* One check at a time per question: Control's update lock lets one `update --check` in and refuses the rest ("another update is already running"). Two pages
          (the app window and a browser tab), the first-run card and Settings > About, or a press at the same moment as the first read each started their own
          check, and the one that lost the lock showed "couldn't read its download list" for good (0.2.16 N-A1, about 1 start in 8) or "another update is already
          running" (N-A3). A call that meets a check in flight takes its answer. */
-      const key = JSON.stringify([feed, appVersion, !!wantEngine]);
+      const shapeArg = typeof wantShape === 'string' && /^[a-z][a-z0-9_]{1,21}[a-z0-9]$/.test(wantShape) ? wantShape : null;
+      const key = JSON.stringify([feed, appVersion, !!wantEngine, shapeArg]);
       const running = checksInFlight.get(key);
       if (running) return running;
-      const args = ['update', '--check', '--output', 'json', ...feedArgs(feed), ...(wantEngine ? ['--want-engine'] : []), ...(appVersion ? ['--app-version', appVersion] : [])];
+      const args = ['update', '--check', '--output', 'json', ...feedArgs(feed), ...(wantEngine ? ['--want-engine'] : []), ...(shapeArg ? ['--want-shape', shapeArg] : []), ...(appVersion ? ['--app-version', appVersion] : [])];
       const before = lastCheck;      // a check about another question (the app's version differs) follows the one in flight, so the two never meet at the lock
       const attempt = (async () => {
         await before.catch(() => {});
         /* A check is short, so a lock held by someone else (a Terminal's `strata update`, the end of another check) is waited for, up to lockWaitMs, before it is an answer. */
         for (let tries = 0; ; tries++) {
           try {
-            const result = await callWantingEngine(args, { timeoutMs: 90_000, acquire: true });
+            let result = await callWantingEngine(args, { timeoutMs: 90_000, acquire: true });
+            if (shapeArg && result.code === 2 && /unrecognized arguments?:?[^\n]*--want-shape/i.test(`${result.stderr ?? ''}\n${result.text ?? ''}`)) {
+              const fallbackArgs = args.filter((a, i, arr) => a !== '--want-shape' && arr[i - 1] !== '--want-shape');
+              result = await callWantingEngine(fallbackArgs, { timeoutMs: 90_000, acquire: true });
+            }
             if (result.json?.ok) return result.json;
             throw failure(result, 'The update check failed.');
           } catch (error) {
@@ -379,20 +386,25 @@ export function createControl({ control = findControl(), env = process.env, run 
       lastCheck = attempt;
       return attempt;
     },
-    async update({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, engine = true, control: withControl = true, appVersion = env.STRATA_APP_VERSION ?? null, force = false, stopModel = false, wantEngine = false, stageEngine = null, stageControl = null, expectedControl = null, onEvent = null, signal = null } = {}) {
+    async update({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, engine = true, control: withControl = true, appVersion = env.STRATA_APP_VERSION ?? null, force = false, stopModel = false, wantEngine = false, wantShape = null, stageEngine = null, stageControl = null, expectedControl = null, onEvent = null, signal = null } = {}) {
       if (stageControl !== null || expectedControl !== null) {
         const identity = stageControl ?? expectedControl;
         if (engine || !withControl || stageEngine || stopModel || (stageControl !== null && expectedControl !== null) ||
             typeof identity !== 'string' || !/^[a-f0-9]{64}$/.test(identity)) throw new Error('Review the Control offer again.');
       }
-      const args = ['update', '--output', 'jsonl', ...feedArgs(feed), ...(engine ? (wantEngine ? ['--want-engine'] : []) : ['--no-engine']), ...(withControl ? [] : ['--no-control']),
+      const shapeArg = typeof wantShape === 'string' && /^[a-z][a-z0-9_]{1,21}[a-z0-9]$/.test(wantShape) ? wantShape : null;
+      const args = ['update', '--output', 'jsonl', ...feedArgs(feed), ...(engine ? (wantEngine ? ['--want-engine'] : []) : ['--no-engine']), ...(engine && shapeArg ? ['--want-shape', shapeArg] : []), ...(withControl ? [] : ['--no-control']),
         ...(stageControl ? ['--stage-control', stageControl] : []), ...(expectedControl ? ['--expected-control', expectedControl] : []),
         ...(appVersion ? ['--app-version', appVersion] : []), ...(stageEngine ? ['--stage-engine', stageEngine] : []), ...(force ? ['--force'] : []), ...(stopModel ? ['--stop-model'] : [])];
       let result = await callWantingEngine(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
       if (stageEngine && result.code === 2 && /unrecognized arguments?:?[^\n]*--stage-engine/i.test(`${result.stderr ?? ''}\n${result.text ?? ''}`)) {
         const fallbackArgs = args.filter((a, i, arr) => a !== '--stage-engine' && arr[i - 1] !== '--stage-engine');
-        if (engine && !fallbackArgs.includes('--want-engine')) fallbackArgs.push('--want-engine');
+        if (engine && !shapeArg && !fallbackArgs.includes('--want-engine')) fallbackArgs.push('--want-engine');
         if (!fallbackArgs.includes('--force')) fallbackArgs.push('--force');
+        result = await callWantingEngine(fallbackArgs, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      }
+      if (shapeArg && result.code === 2 && /unrecognized arguments?:?[^\n]*--want-shape/i.test(`${result.stderr ?? ''}\n${result.text ?? ''}`)) {
+        const fallbackArgs = args.filter((a, i, arr) => a !== '--want-shape' && arr[i - 1] !== '--want-shape');
         result = await callWantingEngine(fallbackArgs, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
       }
       if (result.json?.ok) { invalidateEngineStatus(); return result.json; }

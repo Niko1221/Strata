@@ -39,7 +39,9 @@ class CanDownload(unittest.TestCase):
             self.assertTrue(lin(fam, pack), (fam, pack))                                # Linux: every GGUF size
         self.assertFalse(lin("qwen4", "IQ2_XS", {"feed": True}))                        # a model of the signed feed has no source here
         self.assertTrue(win("ling-3.2-air", "SQ-96") and win("inkling-2-mini", "Q4") and lin("hy4-flash", "x"))      # their own installs download
-        self.assertFalse(intel_app.can_download("hy4-flash", "x", platform="win32"))      # (no Windows Intel Hy4 engine: nothing to download for)
+        self.assertTrue(win("hy4-flash", "x"))                                          # Hy4.1-Flash has a Windows Intel route
+        with mock.patch.object(intel_app, "HY4_SYCL_WINDOWS_SHIPPED", False):
+            self.assertFalse(win("hy4-flash", "x"))                                     # no Windows Intel Hy4 engine: nothing to download for
         with mock.patch.object(intel_app, "QWEN_SYCL_WINDOWS_SHIPPED", False):
             self.assertFalse(win("coder", "IQ1_M"))
         self.assertFalse(intel_app.can_download("qwen", "IQ2_XS", platform="darwin"))
