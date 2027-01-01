@@ -21,8 +21,9 @@ If you moved Documents, create the folder you want to use, for example
 named `STRATA_WORKSPACE` whose value is the full path to that folder. Fully quit Strata and reopen it from a session that
 has picked up the variable. If needed, sign out of Windows and sign back in before reopening Strata.
 
-The app uses this folder as its default workspace. Files and workspaces you already saved stay at their existing paths.
-To use the relocated folder in an existing workspace list, choose **Add a workspace folder** in the sidebar.
+The app uses this folder as its default when there is no saved workspace list. If the list already points to your old
+Documents folder, it keeps that path. To work in the relocated folder with a saved list, choose **Add a workspace folder** in the sidebar,
+then select the folder you added. Existing files stay at their current paths.
 
 **I cannot find `START-HERE.bat` or `SETUP.bat`.**
 Open the installed Strata app, or run `strata launch`. Those wrappers are in the source repository and are not the
