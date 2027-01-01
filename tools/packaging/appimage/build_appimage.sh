@@ -157,7 +157,7 @@ stage_chroot_pkgs() {
   cp /etc/resolv.conf $J/etc/resolv.conf
   local try
   for try in 1 2; do
-    ch /bin/bash -c 'apt-get update -y >/dev/null && apt-get install -y --no-install-recommends build-essential git python3 python3-pip python3-venv patchelf wget curl ca-certificates gnupg gpg-agent pkg-config libzstd-dev zlib1g-dev libnuma-dev unzip xz-utils file rsync libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libssl-dev libxdo-dev xdg-utils squashfs-tools desktop-file-utils libfuse2 binutils jq cpio' > "$STATE/log/apt-chroot.$try.log" 2>&1 && { echo "chroot packages installed"; return 0; }
+    ch /bin/bash -c 'apt-get update -y >/dev/null && apt-get install -y --no-install-recommends build-essential git python3 python3-pip python3-venv patchelf wget curl ca-certificates gnupg gpg-agent pkg-config libzstd-dev zlib1g-dev libnuma-dev unzip xz-utils file rsync libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libssl-dev libxdo-dev xdg-utils squashfs-tools desktop-file-utils libfuse2 binutils jq cpio fcitx5-frontend-gtk3' > "$STATE/log/apt-chroot.$try.log" 2>&1 && { echo "chroot packages installed"; return 0; }
     tail -5 "$STATE/log/apt-chroot.$try.log"; sleep 10
   done
   die "chroot packages"
@@ -335,6 +335,30 @@ stage_build2() {
   local B=$W/target/release/bundle/appimage
   [ -d $B/Strata.AppDir ] || { tail -25 "$STATE/log/tauri-2.out"; die "no Strata.AppDir after build 2"; }
   ls $B/Strata.AppDir/usr/lib/*/control/VERSION > /dev/null 2>&1 || die "the AppDir carries no Control"
+  # Bundle GTK3 fcitx5 input method module and regenerate immodules.cache (#12787) so CJK/Japanese
+  # preedit renders inline in WebKitGTK instead of falling back to XIM.
+  ch /bin/bash -euc '
+    APPDIR=/work/appimg/target/release/bundle/appimage/Strata.AppDir
+    IMDIR="$APPDIR/usr/lib/gtk-3.0/3.0.0/immodules"
+    IMCACHE="$APPDIR/usr/lib/gtk-3.0/3.0.0/immodules.cache"
+    SRC=/usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules/im-fcitx5.so
+    [ -f "$SRC" ] || { echo "missing $SRC (install fcitx5-frontend-gtk3)" >&2; exit 1; }
+    mkdir -p "$IMDIR" "$APPDIR/usr/lib"
+    cp -L "$SRC" "$IMDIR/im-fcitx5.so"
+    for lib in $(ldd "$SRC" | awk "/=> \// {print \$3}"); do
+      base=$(basename "$lib")
+      case "$base" in
+        libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|ld-linux*.so.*|libstdc++.so.*|libgcc_s.so.*) continue ;;
+      esac
+      [ -e "$APPDIR/usr/lib/$base" ] || cp -L "$lib" "$APPDIR/usr/lib/$base"
+    done
+    QBIN=$(command -v gtk-query-immodules-3.0 || find /usr/lib -name gtk-query-immodules-3.0 -type f 2>/dev/null | head -1)
+    [ -x "$QBIN" ] || { echo "gtk-query-immodules-3.0 not found" >&2; exit 1; }
+    LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$QBIN" "$IMDIR"/*.so \
+      | sed -E "s|^\"/.*/([^/]+\.so)\"$|\"\1\"|" > "$IMCACHE"
+    grep -q "\"im-fcitx5.so\"" "$IMCACHE" || { echo "im-fcitx5.so missing from regenerated immodules.cache" >&2; exit 1; }
+    echo "bundled fcitx5 GTK3 immodule and regenerated immodules.cache"
+  '
 }
 
 stage_pack() {

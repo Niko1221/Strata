@@ -15,7 +15,7 @@ import { resolvePython } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { createLocalShare } from './local-share.mjs';
 import { workspaceBases } from './model-directory-default.mjs';
-import { createTaskService, nextRun, validateTask } from './tasks.mjs';
+import { createTaskService, nextRun, normalizeDefaultTaskTimeout, TASK_DEFAULT_LIMIT_CHOICES_MS, TASK_LIMIT_MS, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { askModel, createGoalRunner } from './agent/goal-turn.mjs';
 import { sameGoal } from './agent/goal-view.mjs';
@@ -39,7 +39,8 @@ import { contextOptimizerSettings, probeContextOptimizer, savedContextOptimizer 
 import { agentWindowVerdict, agentWindowNote } from './agent/agent-window.mjs';
 import { skipAutoTitle } from './title-policy.mjs';
 import { ASSUMED_API_CONTEXT, chatModeOf, narrower, connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, compactionNumber, compactionThreshold, compactionView, localOutputBudget, MIN_THRESHOLD_RATIO } from './agent/profile.mjs';
-import { createAgentTools } from './agent/tools-settings.mjs';
+import { createAgentTools, namedServers } from './agent/tools-settings.mjs';
+import { createChatMcpTogglesStore, createMcpToolsDiscovery, summarizeChatMcpServers } from './agent/mcp-chat-toggles.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
 import { createVisualBrowserManager } from './visual-browser.mjs';
@@ -102,6 +103,7 @@ import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
 import { createUpdateReview, updateBusy } from './update-review.mjs';
 import { createDownloads } from './downloads.mjs';
+import { createCatalogDownloadQueue } from './catalog-download-queue.mjs';
 import { nativeUnloadPlan, sameInstances, instancesChanged } from './storage-check.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
 import { systemLocale } from './region.mjs';
@@ -111,7 +113,8 @@ import { createEngineLibrary } from './engine-library.mjs';
 import { forbidden as acquisitionForbidden } from './acquisition.mjs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { nativeGateway } from './native-gateway.mjs';
-import { nativeModelEntries, lazyModelEntries } from './native-models.mjs';
+import { nativeModelEntries, lazyModelEntries, installedModelEntries } from './native-models.mjs';
+import { createHotSwitcher, readyInstalledModels } from './hot-switch.mjs';
 import { apiPath } from './api-paths.mjs';
 import { appHostAnswers, findFreePort, listenProblem } from './ports.mjs';
 import { validateChatImages } from './chat-images.mjs';
@@ -179,21 +182,36 @@ const resolveWorkspaceId = ws => {
 };
 onFileNotice(notice => { hub.send('file-notice', notice); return hub.size > 0; });   // no page is open yet: the first one asks (/api/file-notices)
 const server = http.createServer();
+let listenRetries = 0;
+const MAX_LISTEN_RETRIES = 8;
 server.on('error', error => {
   if (server.listening) { console.error(`[strata] ${error.message}`); return; }
-  console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
   if (error?.code === 'EADDRINUSE') {
     // A host that an earlier session left behind answers on this port: leave it running and exit with 0, then the shell attaches to it (desktop start_host).
+    // If no Strata host answers, retry listen briefly to ride out transient OS socket/probe races (#12475).
     void appHostAnswers(PORT, HOST).then(answers => {
       if (answers === 'own-window' && guard.strict) {   // its window has another secret, so a second window could change nothing
         console.error(`[strata] Strata is still running from before on port ${PORT}. Wait until it has stopped, or end it, then start Strata again.`);
         process.exit(1);
       }
-      if (answers) console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
-      process.exit(answers ? 0 : 1);
+      if (answers) {
+        console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
+        console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
+        process.exit(0);
+      }
+      if (listenRetries < MAX_LISTEN_RETRIES) {
+        listenRetries += 1;
+        const delayMs = 20 + Math.floor(Math.random() * 40) + listenRetries * 20;
+        console.warn(`[strata] Port ${PORT} transiently busy (attempt ${listenRetries}/${MAX_LISTEN_RETRIES}); retrying in ${delayMs}ms.`);
+        setTimeout(() => { if (!server.listening) server.listen(PORT, HOST); }, delayMs);
+        return;
+      }
+      console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
+      process.exit(1);
     });
     return;
   }
+  console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
   process.exit(1);
 });
 const startup = libraryStartup(server, { port: PORT, host: HOST, packaged: process.env.STRATA_PACKAGED === '1' });
@@ -278,13 +296,83 @@ if (control) {
   };
 }
 const fileDownloads=createDownloads({control});
-const native=createNativeControl({control,apiKey:()=>store.get().serving?.apiKey??null,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>hub.send('native',value)});
+let catalogDownloads=null;
+const native=createNativeControl({control,apiKey:()=>store.get().serving?.apiKey??null,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>{catalogDownloads?.syncFromNative();hub.send('native',value);}});
+catalogDownloads=createCatalogDownloadQueue({directory:store.DATA_DIR,native,log:msg=>{try{console.log(msg);}catch{}}});
+const hotSwitcher = createHotSwitcher({ control: native, serving, log: msg => { try { console.log(msg); } catch {} } });
 const engineLibrary = createEngineLibrary({ control, native, otherWork: () =>
   agent.runningTurns().length > 0 || serving.state().requests.some(r => ['queued', 'generating'].includes(r.state)) });
 /* The Harness is a component of its own (STRATA_HARNESS_DIR). When it is missing the chat goes the direct way and says so, never to another model. */
 const llmProxy = createLlmProxy({ targetOf: key => agent.llmTarget(key), samplingNow: () => samplingFromExpert(store.get().expert), onMarker: marker => agent.noteToolMarker(marker), onBytes: key => agent.noteModelBytes(key), onRefused: (key, text) => native.noteRefusal(agent.llmTarget(key), text) });
 const agentTools = createAgentTools({ read: () => store.get().agentTools, write: value => store.update({ agentTools: value }), dataDir: store.DATA_DIR, browser: () => ({ ...findBrowser(), cli: findPlaywrightMcp(agent.harnessDir()) }), serverFaults: () => agent.toolServerFaults() });
 agentTools.ensureFile();
+const chatMcpToggles = createChatMcpTogglesStore({ filePath: join(store.DATA_DIR, 'agent', 'chat-mcp-toggles.json') });
+chatMcpToggles.setFeatureEnabled(store.get().agentTools?.perChatMcpToggles === true);
+const mcpToolsDiscovery = createMcpToolsDiscovery({ cacheFile: join(store.DATA_DIR, 'agent', 'mcp-tools-cache.json') });
+
+async function collectChatMcpServers() {
+  const out = [];
+  const seen = new Set();
+  const nativeSnap = native.state();
+  const primary = nativeSnap.instances.find(i => i.id === nativeSnap.defaultId) ?? nativeSnap.instances[0];
+  const engineMcp = primary?.metrics?.mcp;
+  if (engineMcp && Array.isArray(engineMcp.servers)) {
+    for (const s of engineMcp.servers) {
+      if (!s || typeof s !== 'object' || !s.name) continue;
+      const name = String(s.name).trim();
+      const key = name.toLowerCase();
+      if (!name || seen.has(key)) continue;
+      seen.add(key);
+      const rawTools = Array.isArray(s.tools) && s.tools.length > 0
+        ? s.tools
+        : (mcpToolsDiscovery.cachedHarnessTools(name) ?? []);
+      out.push({
+        name,
+        displayName: name,
+        state: String(s.state ?? s.status ?? 'ready').toLowerCase(),
+        transport: s.transport ? String(s.transport) : undefined,
+        tools: rawTools,
+      });
+    }
+  }
+  const toolsView = agentTools.view();
+  const profileServers = agentTools.profileView().servers ?? {};
+  const enabledCustom = (toolsView.custom ?? []).filter(c => c.kind === 'server' && c.enabled);
+  const customMap = namedServers(enabledCustom);
+  const customEntries = [];
+  for (const [harnessName, custom] of customMap.entries()) {
+    const key = harnessName.toLowerCase();
+    if (seen.has(key) || seen.has(custom.name.toLowerCase())) continue;
+    seen.add(key);
+    customEntries.push({ harnessName, custom, spec: custom.fault ? null : (profileServers[harnessName] ?? null) });
+  }
+  const discoveredCustom = await Promise.all(
+    customEntries.map(async entry => ({
+      ...entry,
+      tools: entry.custom.fault ? [] : await mcpToolsDiscovery.toolsFor(entry.harnessName, entry.spec),
+    })),
+  );
+  for (const { harnessName, custom, tools } of discoveredCustom) {
+    out.push({
+      name: harnessName,
+      displayName: custom.name,
+      state: custom.fault ? 'failed' : 'ready',
+      transport: /^https?:\/\//i.test(custom.address ?? '') ? 'http' : 'stdio',
+      tools,
+    });
+  }
+  return { servers: out, defaultContext: Number(primary?.metrics?.engine?.max_context ?? primary?.context ?? 0) || 0 };
+}
+
+async function chatMcpToolsView(chatId, requestedContext = 0) {
+  const sessionId = agent.sessionOf?.(chatId);
+  if (sessionId) chatMcpToggles.bindSession(chatId, sessionId);
+  const { servers, defaultContext } = await collectChatMcpServers();
+  const disabled = chatMcpToggles.disabledForChat(chatId);
+  const enabled = agentTools.view().perChatMcpToggles === true;
+  const ctx = Number(requestedContext) > 0 ? Number(requestedContext) : defaultContext;
+  return { enabled, ...summarizeChatMcpServers(servers, disabled, ctx) };
+}
 const visionProbe = createVisionProbe();
 /** The loaded model of this id, else the one that is chosen. Throws when there is none. */
 const localModel = id => native.resolveInstance(id ?? native.state().defaultId);
@@ -1268,10 +1356,12 @@ const runAgentTask = createAgentTaskRunner({
     return connectionId && rest.length ? { connectionId, modelId: rest.join(':') } : null;
   },
 });
+const defaultTaskTimeoutMs = () => normalizeDefaultTaskTimeout(store.get().tasksDefaultTimeoutMs);
 const tasks = createTaskService({
   read: () => store.get().tasks ?? [],
   write: records => store.update({ tasks: records }),
   notify: notice => hub.send('task', notice),
+  defaultTimeoutMs: defaultTaskTimeoutMs,
   run: async (task, signal) => {
     if (agent.status().state !== 'unavailable') { const agentResult = await runAgentTask(task, signal); if (agentResult) return agentResult; }
     let text = '', failure = null, demo = !models.REAL, modelLabel = null;
@@ -1780,6 +1870,9 @@ async function api(req, res, path, method, url) {
     // path is not a public shortcut around the download confirmation.
     if (body.kind === 'prepare-load' || (body.kind === 'update-engine' && body.args?.stageEngine))
       return error(res,409,'Review this action in Models first.');
+    if (body.kind === 'install' && body.args?.backgroundQueue !== true &&
+        catalogDownloads?.hasActiveFor(body.args?.catalogId, body.args?.family, body.args?.model))
+      return error(res,409,'This model is already in the download queue.');
     if (body.kind === 'install' && body.args?.loadAfter && !body.args?.moveOnly &&
         !body.args?.chatDownload && !body.args?.reviewDownload)
       return error(res,409,'Review the download before choosing Load when finished.');
@@ -1817,13 +1910,19 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/files/verify'&&method==='POST')return json(res,202,fileDownloads.startVerify((await readBody(req)).path));
   if(path.startsWith('/api/native/files/verify/')&&method==='GET')return json(res,200,fileDownloads.verifyStatus(decodeURIComponent(path.slice('/api/native/files/verify/'.length))));
   if(path.startsWith('/api/native/files/verify/')&&method==='DELETE')return json(res,200,fileDownloads.cancelVerify(decodeURIComponent(path.slice('/api/native/files/verify/'.length))));
-  if(path==='/api/native/downloads'&&method==='GET')return json(res,200,await fileDownloads.list());
+  if(path==='/api/native/downloads'&&method==='GET'){
+   let base={items:[],active:0,worker:false};
+   try{base=await fileDownloads.list();}catch(err){if(!catalogDownloads?.list().length)throw err;}
+   const cat=catalogDownloads?.list()??[];
+   const activeCat=cat.filter(i=>['queued','running','verifying'].includes(i.state)).length;
+   return json(res,200,{items:[...cat,...(Array.isArray(base.items)?base.items:[])],active:(Number(base.active)||0)+activeCat,worker:Boolean(base.worker||activeCat>0)});}
+  if(path==='/api/native/downloads/catalog'&&method==='POST')return json(res,202,{item:catalogDownloads.enqueue(await readBody(req))});
   if(path==='/api/native/downloads'&&method==='POST')return json(res,202,{item:await fileDownloads.add(await readBody(req))});
-  if(path==='/api/native/downloads/clear'&&method==='POST')return json(res,200,await fileDownloads.clear());
+  if(path==='/api/native/downloads/clear'&&method==='POST'){catalogDownloads?.clear();try{return json(res,200,await fileDownloads.clear());}catch{return json(res,200,{ok:true});}}
   {const match=/^\/api\/native\/downloads\/([\w.-]+)\/locate$/.exec(path);
    if(match&&method==='POST')return json(res,200,await fileDownloads.locate(match[1],await readBody(req)));}
   {const m=/^\/api\/native\/downloads\/([\w.-]+)\/(pause|resume|cancel|source)$/.exec(path);
-   if(m&&method==='POST'){const body=await readBody(req).catch(()=>({}));return json(res,200,{item:await fileDownloads[m[2]](m[1],m[2]==='source'?body?.source:body?.discard===true)});}}
+   if(m&&method==='POST'){const body=await readBody(req).catch(()=>({}));if(m[1].startsWith('catdl-')){if(m[2]==='source')return error(res,400,'Change source in Settings → Local models.');return json(res,200,{item:await catalogDownloads[m[2]](m[1])});}return json(res,200,{item:await fileDownloads[m[2]](m[1],m[2]==='source'?body?.source:body?.discard===true)});}}
   if(path==='/api/native/benchmark'&&method==='GET')return json(res,200,native.benchmarkReport());
   if(path==='/api/native/benchmark/status'&&method==='GET')return json(res,200,{rendererAvailable:!!findCardsBinary()});
   if(path==='/api/native/benchmark/render'&&method==='POST'){
@@ -2054,6 +2153,17 @@ async function api(req, res, path, method, url) {
     return send({ apply: result.apply });
   }
   if (is('GET', '/api/tasks')) return send({ tasks: tasks.list() });
+  if (is('GET', '/api/tasks/limit')) return send({ defaultTimeoutMs: defaultTaskTimeoutMs() });
+  if (is('POST', '/api/tasks/limit')) {
+    const body = await readBody(req);
+    const raw = body?.defaultTimeoutMs;
+    const next = raw === null || raw === undefined ? TASK_LIMIT_MS : Number(raw);
+    if (!TASK_DEFAULT_LIMIT_CHOICES_MS.includes(next)) {
+      return error(res, 400, 'defaultTimeoutMs must be 0 (no limit) or one of the supported minute/hour durations.');
+    }
+    store.update({ tasksDefaultTimeoutMs: next });
+    return send({ defaultTimeoutMs: next });
+  }
   // With the time zone rules of a saved schedule.
   if (is('GET', '/api/tasks/next')) {
     return answer(() => ({ nextRunAt: nextRun(validateTask({ title: 'Preview', prompt: 'Preview', ...Object.fromEntries(['frequency', 'at', 'weekday', 'timeZone'].map(k => [k, param(k)])) })) }), 400);
@@ -2202,7 +2312,13 @@ async function api(req, res, path, method, url) {
       throw err;
     }
   }
-  if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) return json(res, 200, updateReviews.register(await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null })));
+  if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) {
+    const report = updateReviews.register(await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null }));
+    if (report?.engine?.confirmedCurrent === true) {
+      native.reconcileEngineJobs?.({ checkedAt: report.checkedAt, engineCurrent: true });
+    }
+    return json(res, 200, report);
+  }
   if (path === '/api/updates/blocker' && method === 'GET') return json(res,200,{ reason: await updateBlocker() });
   if (path === '/api/updates/status' && method === 'GET') return json(res,200,await updateReviews.status());
   if (path === '/api/updates/stage' && method === 'POST') {
@@ -2384,6 +2500,15 @@ async function api(req, res, path, method, url) {
   }
   if (is('GET', '/api/serving')) return send(serving.state());
   if (is('PATCH', '/api/serving')) return send(serving.patch(await readBody(req)));
+  // #12197: Return the saved API key ONLY on explicit loopback click (never in GET /api/serving or /api/state).
+  if (is('POST', '/api/serving/key')) {
+    if (!serving.isLoopbackAddress(req.socket?.remoteAddress) || serving.foreignOrigin(req.headers?.origin)) {
+      return error(res, 403, 'API key copy is only available from this computer.');
+    }
+    const apiKey = serving.readApiKey();
+    if (!apiKey) return error(res, 404, 'No API key is set.');
+    return send({ apiKey });
+  }
   const cancelMatch = /^\/api\/serving\/requests\/([^/]+)\/cancel$/.exec(path);
   if (cancelMatch && method === 'POST') return send(serving.cancel(cancelMatch[1]));
 
@@ -2814,11 +2939,27 @@ async function api(req, res, path, method, url) {
     return answer(() => agent.cancelQueued({ chatId: String(body.sessionId ?? ''), id: String(body.id ?? '') }), byCode({ 'queue-gone': 409 }));
   }
   if (is('GET', '/api/agent/tools')) return send(agentTools.view());
-  if (is('PUT', '/api/agent/tools')) return answer(async () => { const set = agentTools.update(await readBody(req)); void goals?.tick(); return set; });
-  if (is('POST', '/api/agent/tools/custom')) return answer(async () => agentTools.addCustom(await readBody(req)));
+  if (is('PUT', '/api/agent/tools')) return answer(async () => { const set = agentTools.update(await readBody(req)); chatMcpToggles.setFeatureEnabled(set.perChatMcpToggles === true); void goals?.tick(); return set; });
+  const chatMcpRoute = /^\/api\/chat\/([^/]+)\/mcp-tools$/.exec(path);
+  if (chatMcpRoute && method === 'GET') {
+    const chatId = decodeURIComponent(chatMcpRoute[1]);
+    return answer(() => chatMcpToolsView(chatId, Number(url.searchParams.get('context') || 0)));
+  }
+  if (chatMcpRoute && method === 'PUT') {
+    const chatId = decodeURIComponent(chatMcpRoute[1]);
+    return answer(async () => {
+      const b = await readBody(req);
+      const sessionId = agent.sessionOf?.(chatId);
+      if (Array.isArray(b.disabled)) chatMcpToggles.setChatDisabled(chatId, b.disabled, sessionId);
+      else if (typeof b.server === 'string' && typeof b.enabled === 'boolean') chatMcpToggles.toggleServer(chatId, b.server, b.enabled, sessionId);
+      else throw new Error('Specify server and enabled, or disabled list.');
+      return await chatMcpToolsView(chatId, Number(b.context || 0));
+    });
+  }
+  if (is('POST', '/api/agent/tools/custom')) return answer(async () => { const out = agentTools.addCustom(await readBody(req)); mcpToolsDiscovery.clear(); return out; });
   const customToolRoute = /^\/api\/agent\/tools\/custom\/([A-Za-z0-9_-]+)$/.exec(path);
-  if (customToolRoute && method === 'PATCH') return answer(async () => agentTools.editCustom(customToolRoute[1], await readBody(req)));
-  if (customToolRoute && method === 'DELETE') return answer(() => agentTools.removeCustom(customToolRoute[1]), 400);
+  if (customToolRoute && method === 'PATCH') return answer(async () => { const out = agentTools.editCustom(customToolRoute[1], await readBody(req)); mcpToolsDiscovery.clear(); return out; });
+  if (customToolRoute && method === 'DELETE') return answer(() => { const out = agentTools.removeCustom(customToolRoute[1]); mcpToolsDiscovery.clear(); return out; }, 400);
   if (is('GET', '/api/agent/pending')) {
     const params = url.searchParams;
     // Without a chat: every chat that waits for a yes, for the task board.
@@ -2838,7 +2979,13 @@ async function api(req, res, path, method, url) {
         if (goal ? b.expectedFolder && resolve(b.expectedFolder) !== resolve(goal) : (b.expectedFolder && resolve(b.expectedFolder) !== resolve(chatRoot(b.sessionId))) || (cwd && resolve(cwd) !== resolve(chatRoot(b.sessionId)))) return error(res, 409, 'This folder changed. Review the action again.');
       } catch (e) { return error(res, 409, e.message); }
     }
-    return answer(() => agent.approve({ chatId: b.sessionId, requestId: b.requestId, callId: b.toolId, decision: b.decision, approvalKey: b.approvalKey, requestedAt: b.requestedAt, forGoals: b.forGoals === true }), byCode({ 'approval-gone': 409 }));
+    return answer(() => agent.approve({ chatId: b.sessionId, requestId: b.requestId, callId: b.toolId, decision: b.decision, approvalKey: b.approvalKey, requestedAt: b.requestedAt, forGoals: b.forGoals === true, allowInChat: b.allowInChat === true }), byCode({ 'approval-gone': 409 }));
+  }
+  /* G-39 (#12470): Cancel an active MCP 2.0 Task (`tasks/cancel`). */
+  if (is('POST', '/api/chat/mcp-task/cancel')) {
+    const b = await readBody(req);
+    if (typeof b.sessionId !== 'string' || (!b.taskId && !b.toolId)) return error(res, 400, 'sessionId and taskId or toolId are required');
+    return answer(() => agent.cancelMcpTask({ chatId: b.sessionId, callId: b.toolId, taskId: b.taskId }));
   }
   /* The desktop shell's own choices (#3402, #3477): the port it asks for, the tray, and a desktop notification through the shell. */
   if (path === '/api/locale' && method === 'GET') return json(res, 200, systemLocale());
@@ -2846,9 +2993,16 @@ async function api(req, res, path, method, url) {
   if (is('POST', '/api/file-notices')) return send({ notices: takeFileNotices() });
   if (path === '/api/shell/tray' && method === 'POST') {
     const b = await readBody(req);
+    const engineState = ['stopped', 'loading', 'running', 'error'].includes(b.engineState) ? b.engineState : 'stopped';
+    const rawModel = typeof b.engineModel === 'string' ? b.engineModel.trim() : '';
+    const engineModel = rawModel && !/[\\/]|\.\.|:\/\//.test(rawModel) ? rawModel.replace(/[\r\n\t\x00-\x1f]/g, '').slice(0, 48).trim() : '';
     const flags = typeof b.quit === 'string' ? { quit: b.quit.slice(0, 128) } : {
       latest: typeof b.latest === 'string' ? b.latest.slice(0, 200) : '',
       update: b.update === true ? '1' : '0', downloads: b.downloads === true ? '1' : '0',
+      engine_state: engineState,
+      engine_model: engineModel,
+      can_load_last: b.canLoadLast === true ? '1' : '0',
+      can_unload: b.canUnload === true ? '1' : '0',
     };
     const result = await appUi.tray(flags);
     if (result.action?.[0] === 'latest') {
@@ -2860,8 +3014,33 @@ async function api(req, res, path, method, url) {
   }
   if (path === '/api/shell/prefs' && method === 'POST') {
     const b = await readBody(req);
-    try { writeShellPrefs(b); } catch (e) { return error(res, 400, e.message); }
-    if ('autoStart' in (b ?? {}) && shellNotifier) void shellNotifier.setAutoStart(b.autoStart === true).catch(() => {});
+    const wantsAutoStart = Boolean(b && typeof b === 'object' && 'autoStart' in b);
+    const prevPrefs = wantsAutoStart ? readShellPrefs() : null;
+    if (wantsAutoStart) {
+      // Route login autostart through the active shell bridge (including dynamically registered Linux AppImage window bridge)
+      // and verify registration succeeded before persisting autoStart in shell-prefs.json (#12754).
+      const want = b.autoStart === true;
+      if (appUi.mode === 'window') {
+        let reg;
+        try { reg = await appUi.setAutoStart(want); }
+        catch (e) { return error(res, 500, e?.message || 'Could not update the login startup setting.'); }
+        if (reg?.available === false && shellNotifier) {
+          try { reg = await shellNotifier.setAutoStart(want); }
+          catch (e) { return error(res, 500, e?.message || 'Could not update the login startup setting.'); }
+        }
+        if (reg?.available === false) return error(res, 503, 'The desktop shell bridge is not ready yet. Try again in a moment.');
+        if (reg && reg.updated === false) return error(res, 500, reg.error || 'Could not update the login startup setting.');
+      } else if (shellNotifier) {
+        try {
+          const reg = await shellNotifier.setAutoStart(want);
+          if (reg && reg.updated === false) return error(res, 500, reg.error || 'Could not update the login startup setting.');
+        } catch (e) { return error(res, 500, e?.message || 'Could not update the login startup setting.'); }
+      }
+    }
+    try { writeShellPrefs(b); } catch (e) {
+      if (wantsAutoStart && prevPrefs && appUi.mode === 'window') void appUi.setAutoStart(prevPrefs.autoStart === true).catch(() => {});
+      return error(res, 400, e.message);
+    }
     return json(res, 200, await shellState());
   }
   if (is('POST', '/api/shell/notify')) {
@@ -3075,6 +3254,9 @@ async function api(req, res, path, method, url) {
         res.end();
         return;
       }
+      // Always notify when the Agent Harness is unavailable — even if the standalone visual browser
+      // handles a web prompt — so shell/hardware turns never appear silently bypassed (#12731).
+      res.write(`${JSON.stringify({ type: 'notice', code: 'agent-unavailable', message: `${capability.reason}`, ...(capability.detail ? { details: capability.detail } : {}) })}\n`);
       let priorArtifactHtml = null;
       try { priorArtifactHtml = ((await savedChat(chatId))?.messages ?? []).flatMap(m => m?.artifacts ?? []).findLast(a => a?.kind === 'website' && typeof a.content === 'string' && a.content.trim())?.content ?? null; } catch { /* none */ }
       const wantsVisual = visualBrowser.available().found && shouldUseVisualBrowser({
@@ -3159,7 +3341,6 @@ async function api(req, res, path, method, url) {
           return;
         }
       }
-      res.write(`${JSON.stringify({ type: 'notice', code: 'agent-unavailable', message: `${capability.reason}`, ...(capability.detail ? { details: capability.detail } : {}) })}\n`);
     } else if (agentSkip && chatId && body.agent !== false && body.tools !== false && !chatOnlyMode && process.env.STRATA_AGENT !== 'off') {
       res.write(`${JSON.stringify({ type: 'notice', code: 'agent-skipped', message: agentSkip })}\n`);
     }
@@ -3210,25 +3391,51 @@ async function openai(req, res, path, method, via) {
 async function routeInference(req, res, path, method, via) {
   const maxBody = inferenceBodyLimit();
   const lazyList = typeof native.lazyModels === 'function' ? native.lazyModels() : [];
+  const servingSnap = serving.state();
+  const hotSwitchOn = servingSnap.hotSwitchModels === true;
+  const hotSwitchFn = hotSwitchOn
+    ? (asked, signal) => hotSwitcher.switchTo(asked, { signal, timeoutMs: servingSnap.hotSwitchTimeoutMs })
+    : null;
   if(native.state().instances.length){
-    if(path==='/v1/models'&&method==='GET'&&lazyList.length){const liveRows=nativeModelEntries(native.readyInstances());return json(res,200,{object:'list',data:[...liveRows,...lazyModelEntries(lazyList,new Set(liveRows.map(r=>r.id)))]});}
+    if(path==='/v1/models'&&method==='GET'&&(lazyList.length||hotSwitchOn)){
+      const liveRows=nativeModelEntries(native.readyInstances());
+      const seenIds=new Set(liveRows.map(r=>r.id));
+      const extraLazy=lazyList.length?lazyModelEntries(lazyList,seenIds):[];
+      for(const r of extraLazy)seenIds.add(r.id);
+      const extraInstalled=hotSwitchOn?installedModelEntries(readyInstalledModels(native),seenIds):[];
+      return json(res,200,{object:'list',data:[...liveRows,...extraLazy,...extraInstalled]});
+    }
     if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.readyInstances())});
-    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
-  } else if (lazyList.length) {
-    // #12568: when no instance is running yet but installed model(s) have `lazy_load: true`,
-    // keep them discoverable on /v1/models and auto-load on the first API request instead of 409.
+    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');if(hotSwitchFn)return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model),hotSwitch:hotSwitchFn});return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
+  } else if (hotSwitchOn || lazyList.length) {
+    const installedList = hotSwitchOn ? readyInstalledModels(native) : [];
+    // #12568 (lazy_load) & G-37 (opt-in hot-switch): expose unloaded installed models on /v1/models and load on demand.
     if (path === '/v1/models' && method === 'GET') {
-      return json(res, 200, { object: 'list', data: lazyModelEntries(lazyList) });
+      const lazyRows = lazyModelEntries(lazyList);
+      const seenIds = new Set(lazyRows.map(r => r.id));
+      const installedRows = hotSwitchOn ? installedModelEntries(installedList, seenIds) : [];
+      return json(res, 200, { object: 'list', data: [...lazyRows, ...installedRows] });
     }
     if (method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/responses'].includes(path)) {
       if (store.get().serving?.pauseServing) return error(res, 503, 'New API requests are paused.');
       const body = await readBody(req, maxBody);
-      if (typeof native.ensureLazyLoaded === 'function') {
+      if (hotSwitchFn && body?.model) {
+        try {
+          await hotSwitchFn(body.model, undefined);
+        } catch (switchErr) {
+          const status = Number.isInteger(switchErr?.status) && switchErr.status >= 400 && switchErr.status < 600 ? switchErr.status : 503;
+          return json(res, status, { error: { message: String(switchErr?.message ?? switchErr), type: 'server_error', param: 'model', code: switchErr?.code ?? 'model_switch_failed' } });
+        }
+      }
+      if (!native.state().instances.length && lazyList.length && typeof native.ensureLazyLoaded === 'function') {
         await native.ensureLazyLoaded(body?.model);
       }
       if (native.state().instances.length) {
         if (path === '/v1/responses' && !native.state().capabilities.responses) return error(res, 501, 'Update the native Strata installation to use the Responses API.');
-        return nativeGateway({ req, res, path, body, control: native, serving, mcpAllowed: model => serving.mcpToolsAllowed(req, via, model) });
+        return nativeGateway({ req, res, path, body, control: native, serving, mcpAllowed: model => serving.mcpToolsAllowed(req, via, model), hotSwitch: hotSwitchFn });
+      }
+      if (hotSwitchOn && body?.model) {
+        return json(res, 404, { error: { message: `The model "${String(body.model).slice(0, 80)}" is not installed on this computer.`, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } });
       }
     }
   }
@@ -3455,6 +3662,7 @@ const shutdown = async () => {
   await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
   server.closeAllConnections?.();
   await engineLibrary.close();
+  catalogDownloads?.close();
   await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.closeRuntime(true),visualBrowser.close()]);
   await lifecycle.close();
   await agent.close();

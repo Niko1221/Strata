@@ -5,6 +5,7 @@ it on its own."""
 import contextlib
 import io
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -55,6 +56,7 @@ class Elastic(unittest.TestCase):
         self.addCleanup(self.drop_embeddings)
 
     def drop_embeddings(self):
+        self.svc._cancel_vision_settle()
         path = getattr(getattr(self.svc, "embeddings", None), "path", None)
         if path is not None:
             path.unlink(missing_ok=True)
@@ -596,6 +598,134 @@ class V0247AllGpuElastic(unittest.TestCase):
         self.assertEqual(engine.calls[-1], 4096)            # restores to CLI reserve, not 0
         svc.vram(1024)                                      # explicit POST /v1/vram overrides CLI reserve
         self.assertEqual(svc._engine_reserve(), 1024)
+        svc._cancel_vision_settle()
+
+
+class SharedCard(VramEngine):
+    """An engine on a card it shares with the image encoder: 7,500 MiB, a cache of up to 6,000.  `late` MiB of the free VRAM are not in
+    the figure it reads yet: Windows, right after the encoder has left the card."""
+    def __init__(self, tok):
+        super().__init__(tok)
+        self.loaded, self.cache, self.free, self.late = True, 6000, 1500, 0
+
+    def vram(self, reserve_mib, timeout=120.0, device=None):
+        self.calls.append(reserve_mib)
+        step = max(500 - self.cache, min(6000 - self.cache, self.free - self.late - reserve_mib))
+        self.cache, self.free = self.cache + step, self.free - step
+        return {"expert_cache_mib": self.cache, "expert_cache_full_mib": 6000, "vram_free_mib": self.free - self.late}
+
+
+class CacheComesBackWhole(unittest.TestCase):
+    """#12844: after a picture under Windows the cache is asked for again until the engine's figure is right."""
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.engine = SharedCard(tok)
+        self.engine.spawn = ("strata", ["--serve", "--vram-reserve-mib", "1280"], None, None, None, False, None)
+        self.vision = v = ElasticVision(tempfile.mkdtemp())
+        v.immediate_release, v.gpu_unloaded, self.late = True, False, 900
+
+        def encoder(mib):
+            self.engine.free += mib
+            v.gpu_unloaded, self.engine.late = mib > 0, self.late if mib > 0 else 0
+            return True
+        restart = v.restart
+        v.restart = lambda: (restart(), encoder(-1300))
+        v.unload_gpu, v.reload_gpu = lambda: encoder(1300), lambda: encoder(-1300)
+        self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+        self.svc.free_vram_mib = lambda: None               # (not this PC's card)
+        timer = mock.patch("serve.server.threading.Timer")
+        self.timer = timer.start()
+        self.addCleanup(timer.stop)
+        settle = mock.patch("serve.server.VRAM_SETTLE_S", (2.0, 3.0))
+        settle.start()
+        self.addCleanup(settle.stop)
+
+    def picture(self):
+        self.engine.calls.clear()
+        self.timer.reset_mock()
+        self.svc.prepare([{"role": "user", "content": [{"type": "text", "text": "hi"}, IMAGE]}], None, {})
+
+    def later(self, wait=2.0, late=0):
+        """`wait` seconds later: what was put off runs, and the figure is right (or still `late` MiB too low)."""
+        self.engine.late = late
+        (delay, settle, args), _ = self.timer.call_args
+        self.assertEqual(delay, wait)
+        self.engine.calls.clear()
+        self.timer.reset_mock()
+        settle(*args)
+
+    def test_a_short_cache_is_asked_for_again(self):
+        for _ in range(3):
+            self.picture()
+            self.assertEqual(self.engine.calls, [1280 + 2048, 1280])
+            self.assertLess(self.engine.cache, 6000)
+            self.later()
+            self.assertEqual(self.engine.calls, [1280])     # the same command: the reserve holds by the engine's own figure
+            self.assertEqual(self.engine.cache, 6000)
+            self.timer.assert_not_called()                  # whole: that was all
+        self.assertFalse(self.svc.vram_reserve_asked)       # nobody asked for a reserve
+
+    def test_and_again_while_the_figure_is_late_but_not_for_ever(self):
+        self.picture()
+        self.later(2.0, late=900)
+        self.assertLess(self.engine.cache, 6000)
+        self.later(3.0)
+        self.assertEqual(self.engine.cache, 6000)
+        self.picture()
+        self.later(2.0, late=900)
+        self.later(3.0, late=900)                           # another program has the VRAM: it keeps it
+        self.assertLess(self.engine.cache, 6000)
+        self.timer.assert_not_called()
+
+    def test_a_whole_cache_is_not(self):
+        self.late = 0
+        self.picture()
+        self.assertEqual(self.engine.cache, 6000)
+        self.timer.assert_not_called()
+
+    def test_other_systems_ask_once(self):
+        with mock.patch("serve.server.VRAM_SETTLE_S", ()):
+            self.picture()
+        self.assertLess(self.engine.cache, 6000)
+        self.timer.assert_not_called()
+
+    def test_a_reserve_asked_for_meanwhile_counts(self):
+        self.picture()
+        self.svc.vram(3000)                                 # a person makes room for a game
+        self.later()
+        self.assertEqual(self.engine.calls, [3000])
+        self.assertGreaterEqual(self.engine.free, 3000)
+
+    def test_not_while_an_encoder_is_up_or_without_an_engine(self):
+        for state in ({"vision_held": True}, {"loaded": lambda: False}):
+            self.picture()
+            with mock.patch.multiple(self.svc, **state):
+                self.later()
+            self.assertEqual(self.engine.calls, [])
+            self.timer.assert_not_called()
+
+    def test_it_waits_for_the_running_request(self):
+        self.picture()
+        self.engine.late = 0
+        (_, settle, args), _ = self.timer.call_args
+        self.engine.calls.clear()
+        with self.svc.fifo:                                 # a request that writes its answer
+            t = threading.Thread(target=settle, args=args, daemon=True)
+            t.start()
+            t.join(0.2)
+            self.assertEqual(self.engine.calls, [])
+        t.join(10)
+        self.assertEqual(self.engine.calls, [1280])
+
+    def test_the_idle_stop_asks_again_too(self):
+        self.vision.immediate_release = False               # the encoder stays up after the picture
+        self.vision.unload = lambda: (setattr(self.vision, "up", False), self.vision.unload_gpu())
+        self.picture()
+        self.svc.last_image_at = 0
+        self.assertEqual(self.svc._vision_idle_down(), "down")
+        self.assertLess(self.engine.cache, 6000)
+        self.later()
+        self.assertEqual(self.engine.cache, 6000)
 
 
 if __name__ == "__main__":

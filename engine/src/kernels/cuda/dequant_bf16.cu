@@ -17,6 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef STRATA_Q4_LITE
+#include <type_traits>
+#endif
 
 namespace strata::kernels {
 namespace {
@@ -382,10 +385,59 @@ __global__ void __launch_bounds__(256) dequant_iq4xs_warp_kernel(const uint8_t* 
 }
 int g_dequant_fast = -1;                          // dequant_set_fast (the parity test); -1 = STRATA_DQ_FAST
 std::atomic<uint64_t> g_dequant_fast_runs{0};     // launches of the two kernels above (dequant_fast_launches)
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
+int dq_fast() {
+    static const int env = [] {
+        const char* e = std::getenv("STRATA_DQ_FAST");
+        if (e && e[0] == '2' && !e[1]) return 2;
+        return e && e[0] == '1' ? 2 : 0;   // #12480: promote Q8_0->FP16 pair dequant under default STRATA_DQ_FAST=1
+    }();
+    return g_dequant_fast >= 0 ? g_dequant_fast : env;
+}
+
+// #12480: Four threads per contiguous 34-byte Q8_0 block. XOR maps signed bytes to [0,255].
+// Prefix each with 0x64 to get exact halves in [1024,1279], then subtract 1152.
+// A finite half times an int8 needs at most 18 significant bits, so the old FP32
+// product was exact before rounding to FP16. Keep multiply and subtract separate.
+__global__ void q8_fp16_contiguous(const uint16_t* __restrict__ blocks, unsigned pieces,
+                                   uint4* __restrict__ dst) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pieces) return;
+    const auto* base = blocks + size_t(i / 4) * 17;
+    const auto* q = base + 1 + (i & 3) * 4;
+    const __half2 scale = __half2half2(__ushort_as_half(base[0]));
+    const __half2 bias = __float2half2_rn(1152.0f);
+    uint32_t packed[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const unsigned u = __byte_perm(unsigned(q[k]) ^ 0x8080u, 0x64646464u, 0x4140);
+        __half2 v;
+        memcpy(&v, &u, sizeof(v));
+        const __half2 r = __hmul2_rn(__hsub2_rn(v, bias), scale);
+        memcpy(&packed[k], &r, sizeof(r));
+    }
+    dst[i] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+#else
+    (void) blocks; (void) pieces; (void) dst;
+#endif
+}
+
+bool dq_fp16x2_fast_arch() {
+    static const bool ok = [] {
+        int dev = 0, maj = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        return maj >= 7;   // Pascal sm_61 has 1/64-rate FP16x2; Volta+ (sm_70+) has native fast FP16x2
+    }();
+    return ok;
+}
+#else
 bool dq_fast() {
     static const bool env = [] { const char* e = std::getenv("STRATA_DQ_FAST"); return e != nullptr && e[0] == '1'; }();
     return g_dequant_fast >= 0 ? g_dequant_fast != 0 : env;
 }
+#endif
 
 // Q8_0 with four threads per block, 8 values each: the warp reads 8 consecutive blocks and writes 512 consecutive
 // bytes (a thread per block wrote 2-byte values 64 bytes apart: ~110 GB/s, a quarter of a prompt projection's time)
@@ -500,7 +552,33 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     }
     if (type == 8 && ld == cols && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
         (reinterpret_cast<uintptr_t>(out) & 15) == 0) {   // contiguous rows only (the kernel writes out + g * 32)
-        dequant_q8_0_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
+        const unsigned qgrid = (unsigned) ((4 * total + 255) / 256);
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
+        bool used_q8_pairs = false;
+        if constexpr (std::is_same_v<T, H16>) {
+            if (dq_fast() == 2 && dq_fp16x2_fast_arch() && row0 >= 0 && total > 0 && total < (1ll << 29)) {
+                static std::atomic<uint64_t> g_q8_fp16_pair_hits{0};
+                static const bool reg = [] {
+                    std::atexit([] {
+                        const uint64_t n = g_q8_fp16_pair_hits.load(std::memory_order_relaxed);
+                        if (n > 0) std::fprintf(stderr, "strata q4-dispatch: dq_q8_fp16_pairs=%llu\n", (unsigned long long) n);
+                    });
+                    return true;
+                }();
+                (void) reg;
+                g_q8_fp16_pair_hits.fetch_add(1, std::memory_order_relaxed);
+                q8_fp16_contiguous<<<qgrid, 256, 0, st>>>(
+                    reinterpret_cast<const uint16_t*>(p + row0 * row_bytes), unsigned(4 * total),
+                    reinterpret_cast<uint4*>(out));
+                g_dequant_fast_runs.fetch_add(1, std::memory_order_relaxed);
+                used_q8_pairs = true;
+            }
+        }
+        if (!used_q8_pairs)
+#endif
+        {
+            dequant_q8_0_kernel<T><<<qgrid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
+        }
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;

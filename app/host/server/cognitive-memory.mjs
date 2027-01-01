@@ -219,6 +219,8 @@ export function createCognitiveMemoryStore({ dataDir }) {
     untilWritable(dbPath);
     db = new DatabaseSync(dbPath);
     db.function('workspace_path_key', normalizeWorkspaceKey);
+    const existed = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories'").get());
+    const schemaVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
     db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -247,6 +249,16 @@ export function createCognitiveMemoryStore({ dataDir }) {
         kind
       );
     `);
+    // One-time upgrade migration (#12350, #12749): databases created before schema v1 stored
+    // assistant-saved rules with source = 'tool' or 'auto'. Promote those pre-upgrade rows to
+    // 'approved-tool' so existing user rules remain visible after upgrading, while brand-new
+    // schema v1 databases still treat manually unconfirmed rows as review-only.
+    if (schemaVersion < 1) {
+      if (existed) {
+        db.exec("UPDATE memories SET source = 'approved-tool' WHERE source IN ('tool', 'auto')");
+      }
+      db.exec('PRAGMA user_version = 1');
+    }
     stmts = {
       stmtInsert: db.prepare(`
         INSERT INTO memories (id, scope, workspace_key, workspace_path, kind, title, content, tags_json, citations_json, source, embedding, use_count, created_at, updated_at)

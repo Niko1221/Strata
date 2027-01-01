@@ -329,7 +329,8 @@ struct InkMetalModel {
     uint64_t sec1_off = 0, sec1_bytes = 0;
     uint64_t sec4_off = 0, sec4_bytes = 0;
     uint8_t format_minor = 0;
-    bool page16k = false;                  // the 16 KiB-aligned .strata layout (SQ-20 v2 and later): the only pack DFlash 2 is validated on (strata_layout.hpp)
+    bool page16k = false;                  // the 16 KiB-aligned .strata layout (SQ-20 v2 and later)
+    bool is_gguf_arena = false;            // true when loaded from GGUF/safetensors via load_from_model_file()
     static constexpr size_t kMaxSec4Chunks = 4;
     mtl::Buffer sec1_buf;                  // zero-copy wrap over Section 1 (trunk + DSpark)
     uint64_t sec1_map_off = 0;
@@ -708,6 +709,7 @@ struct InkMetalModel {
             return false;
         }
         base = static_cast<uint8_t*>(m);
+        is_gguf_arena = true;
         if (!sec1.empty()) {
             std::memcpy(base + sec1_off, sec1.data(), sec1.size());
         }

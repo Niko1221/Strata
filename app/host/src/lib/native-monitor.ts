@@ -1,5 +1,5 @@
 import type { NativeInstance, NativeState } from './native';
-import type { Hardware, MonitorState, MonitorSample, GpuReading, ServeRequest } from './types';
+import type { ApiKeyMetrics, CallerInfo, GpuReading, Hardware, MonitorSample, MonitorState, QueueEntry, ServeRequest } from './types';
 import { gpuId, gpuCapacity, hasReading } from './monitor-hardware';
 import { aggregatePhase, engineTime, latestCompleted, nativeActivity, phaseLabel } from './monitor-activity';
 
@@ -12,6 +12,78 @@ const bytes = (n: unknown) => hasReading(n) ? n / 1024 ** 3 : null;
 const reading = (n: unknown) => value(n) ?? NaN;
 const total = (list: (number | null)[]) => list.length && list.every(hasReading) ? list.reduce((sum,n) => sum + n, 0) : NaN;
 const iso = (ms?: number) => hasReading(ms) ? new Date(ms).toISOString() : '';
+
+/**
+ * Project safe header-based caller info only (#10258 / #11627 / F-10).
+ * Explicitly strips OS process inspection fields (`pid`, `proc`, `parent`, `script`, `exe`, `cmdline`)
+ * so local process details stay strictly opt-in / off by default.
+ */
+export function sanitizeCaller(raw: unknown): CallerInfo | null {
+  if (typeof raw === 'string') {
+    const label = raw.trim().slice(0, 80);
+    return label ? { label } : null;
+  }
+  if (!fields(raw)) return null;
+  const label = (text(raw.label) ?? text(raw.name) ?? text(raw.client) ?? text(raw.kind) ?? '').trim().slice(0, 80);
+  if (!label) return null;
+  const kind = text(raw.kind)?.trim().slice(0, 40);
+  const transport = text(raw.transport)?.trim().slice(0, 40);
+  return { label, ...(kind ? { kind } : {}), ...(transport ? { transport } : {}) };
+}
+
+/** Parse engine `live.queue` entries in arrival order (#10258 / #11627 / #11634). */
+function parseQueueEntries(live: Fields | undefined, modelLabel: string): QueueEntry[] {
+  if (!live) return [];
+  return list(live.queue).filter(fields).map((item, idx) => {
+    const caller = sanitizeCaller(item.caller ?? item.client);
+    const waitS = value(item.wait_s ?? item.wait_sec);
+    const waitMs = waitS !== null ? Math.max(0, Math.round(waitS * 1000))
+      : value(item.wait_ms) !== null ? Math.max(0, Math.round(Number(item.wait_ms))) : null;
+    return {
+      id: text(item.id) ?? `q-${idx}`,
+      client: caller?.label ?? 'API client',
+      model: text(item.model) ?? modelLabel,
+      endpoint: text(item.endpoint),
+      waitMs,
+      state: item.state === 'generating' || item.state === 'running' ? 'generating' : 'queued',
+      threadId: text(item.thread_id) ?? text(item.thread) ?? null,
+    };
+  });
+}
+
+/** Parse engine `metrics.api_keys` snapshot (#7067 / V-10). Uses display names/hints only — never raw keys. */
+export function parseApiKeyMetrics(raw: unknown): ApiKeyMetrics | null {
+  if (!fields(raw)) return null;
+  const rawEntries = Array.isArray(raw.entries) ? raw.entries
+    : Array.isArray(raw.keys) ? raw.keys
+    : fields(raw.keys) ? Object.entries(raw.keys).map(([name, v]) => (fields(v) ? { name, ...v } : { name })) : [];
+  const entries = rawEntries.filter(fields).map(e => {
+    const name = (text(e.name) ?? text(e.label) ?? text(e.hint) ?? '').trim().slice(0, 80);
+    if (!name) return null;
+    return {
+      name,
+      active: Math.max(0, Math.round(value(e.active ?? e.in_flight) ?? 0)),
+      limit: value(e.limit ?? e.max_slots ?? e.ceiling),
+      reserved: value(e.reserved ?? e.reserve),
+      requests: value(e.requests ?? e.total_requests),
+      tokensIn: value(e.tokens_in ?? e.prompt_tokens),
+      tokensOut: value(e.tokens_out ?? e.output_tokens),
+      lastUsedAt: text(e.last_used_at) ?? null,
+    };
+  }).filter((e): e is NonNullable<typeof e> => e !== null);
+  const unlistedRaw = fields(raw.unlisted) ? raw.unlisted : null;
+  const unlisted = unlistedRaw ? {
+    active: Math.max(0, Math.round(value(unlistedRaw.active) ?? 0)),
+    limit: value(unlistedRaw.limit ?? unlistedRaw.max_slots),
+  } : null;
+  if (!entries.length && !unlisted) return null;
+  return {
+    slots: value(raw.slots ?? raw.total_slots),
+    reservedTotal: value(raw.reserved_total ?? raw.reserved),
+    entries,
+    unlisted,
+  };
+}
 
 function requestLog(instance: NativeInstance): ServeRequest[] {
   const occurrences = new Map<string, number>();
@@ -28,10 +100,12 @@ function requestLog(instance: NativeInstance): ServeRequest[] {
       hasReading(r.reused) && r.reused >= 0 && r.reused <= r.prompt_tokens
         ? (r.prompt_tokens - r.reused) / (r.prompt_ms / 1000)
         : null;
+    const caller = sanitizeCaller(r.caller);
     return {
       id: occurrence ? `${key}:${occurrence}` : key,
-      instanceId: instance.id, at: iso(engineTime(r.time)), client: 'Native engine',
-      endpoint: '/v1/chat/completions', state: failed ? 'error' : 'done',
+      instanceId: instance.id, at: iso(engineTime(r.time)), client: caller?.label ?? 'Native engine',
+      ...(caller ? { caller } : {}),
+      endpoint: text(r.endpoint) ?? '/v1/chat/completions', state: failed ? 'error' : 'done',
       tokensIn: value(r.prompt_tokens), tokensOut: value(r.output_tokens), cachedTokens: value(r.reused),
       hitRate: value(r.hit_rate), pcieShare: value(r.pcie_share), durationMs: reading(r.duration_s) * 1000,
       model: instance.label, tps: value(r.decode_tok_s), promptTps, usageSource: 'reported',
@@ -188,6 +262,10 @@ export function nativeMonitorData(native: NativeState, inventory: Hardware | nul
   const cache = selected?.metrics?.conversation_cache;
   const tokensIn = tokenTotal('prompt_tokens'), cachedTokens = tokenTotal('reused');
   const promptMs = tokenTotal('prompt_ms'), decodeMs = tokenTotal('decode_ms');
+  const activeCaller = sanitizeCaller(live?.caller);
+  const queueEntries = scoped.flatMap(inst => parseQueueEntries(inst.metrics?.live, inst.label));
+  const queueOmitted = scoped.reduce((sum, inst) => sum + Math.max(0, Math.round(value(inst.metrics?.live?.queue_omitted) ?? 0)), 0);
+  const apiKeys = parseApiKeyMetrics(raw?.api_keys);
   return {
     phase, phaseLabel: selected?.status === 'unloading' ? 'Unloading model'
       : selected?.held ? 'The engine stopped several times, so it is not started again for now.'
@@ -195,6 +273,7 @@ export function nativeMonitorData(native: NativeState, inventory: Hardware | nul
       : phase === 'error' && selected?.error ? selected.error
       : phaseLabel[phase],
     variantId: selected?.model ?? null, sampledAt, latestByModel, history, requests,
+    activeCaller, queueEntries, queueOmitted, apiKeys,
     telemetry: {
       throughput: raw ? 'engine' : 'unavailable', thermals: hasHardware ? 'sensor' : 'unavailable',
       memory: hasHardware ? 'sensor' : 'unavailable', context: selected && hasReading(used) ? 'reported' : 'unavailable',

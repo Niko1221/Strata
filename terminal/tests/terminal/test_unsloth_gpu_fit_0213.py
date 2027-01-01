@@ -53,7 +53,10 @@ class TheTerminalMenu(unittest.TestCase):
                 # Hy4-Flash uses its own rank-cut placement rule (strata_control/hy4_fit.py, pinned by test_hy4_fit.py), which reserves OS/Engram/KV room.
                 self.assertIn((r.verdict, r.words), ((FITS, "fits"), (SLOWER, "may run slower")), (family, model))
                 continue
-            want = FITS if r.fit_gb <= 63.0 else SLOWER
+            if family == "glimmer":                           # its own placement rule too (glimmer_fit.py): a file bigger than the 32 GB card spills to the CPU
+                want = FITS if r.fit_gb <= 32.0 else SLOWER
+            else:
+                want = FITS if r.fit_gb <= 63.0 else SLOWER
             self.assertEqual((r.verdict, r.words), (want, "fits" if want == FITS else "may run slower"), (family, model, r.fit_gb))
         if ("hy4-flash", "SQ-64") in rows:
             self.assertEqual(rows[("hy4-flash", "SQ-64")].words, "fits")            # elastic 16K KV keeps SQ-64 near-resident (<= 5 GB cold tail on SSD)

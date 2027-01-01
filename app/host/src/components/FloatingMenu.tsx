@@ -45,16 +45,24 @@ export function FloatingMenu({ anchor, title, onClose, children, width = 232, si
             onClose();
         } };
         document.addEventListener('pointerdown', outside, true);
-        window.addEventListener('resize', place);
+        // Coalesce resize/scroll repositioning to one layout measurement per animation frame (#11893).
+        let frame = 0;
+        const schedule = () => {
+            if (frame)
+                return;
+            frame = requestAnimationFrame(() => { frame = 0; place(); });
+        };
+        window.addEventListener('resize', schedule);
         const reposition = (event: Event) => {
-            if (!ref.current?.contains(event.target as Node)) place();
+            if (!ref.current?.contains(event.target as Node)) schedule();
         };
         window.addEventListener('scroll', reposition, true);
         return () => {
             resize.disconnect();
             document.removeEventListener('pointerdown', outside, true);
-            window.removeEventListener('resize', place);
+            window.removeEventListener('resize', schedule);
             window.removeEventListener('scroll', reposition, true);
+            if (frame) cancelAnimationFrame(frame);
             if (restoreFocus.current && anchor?.isConnected)
                 anchor.focus({ preventScroll: true });
         };
