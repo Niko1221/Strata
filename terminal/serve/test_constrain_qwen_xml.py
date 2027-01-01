@@ -34,6 +34,9 @@ OPENER = "<tool_call>\n<function="
 REASON = "Plan a synthetic read.</think>"
 
 
+CAPTURED_PLAN = '**Plan:** Update `fee` to return 25 when cents ≥ 1000, else 0; update `invoice_total` to add fee to cents; preserve KEEP constants and signatures; then report example_total for 1750 cents as bare JSON (fee(1750)=25, invoice_total(1750,25)=1775). No scripts, no network.\n\nCalculation check: 1750 ≥ 1000 → fee = 25; 1750 + 25 = 1775. ✓ (1775 is the expected example_total.)\n\n**Act:** Two independent edits: two edits.\n\n**Act:** Two independent edits:\n\n\n'
+
+
 class TagTokenizer(ByteTokenizer):
     SPECIALS = ByteTokenizer.SPECIALS + ["<tool_call>"]
 
@@ -285,6 +288,64 @@ class Portable(unittest.TestCase):
         with patch.object(self.vocab, "single", return_value=next(iter(self.stop))):
             self.assertNotIn(C.KEY, self.arm())
 
+    def test_bare_prose_prefix_native_tool_and_parser(self):
+        # Exact prefix before pseudo-editor JSON in synthetic Cline code_pricing trace c53685bf3cc0.
+        prefix = CAPTURED_PLAN
+        for enum in (True, False):
+            with self.subTest(enum=enum):
+                c = self.arm(enum=enum)[C.KEY]
+                self.advance(c, prefix)
+                opener = self.ids("<tool_call>")[0]
+                self.assertTrue(C.Constraint.allowed(c.mask(), opener))
+                # Test actual lookahead through the engine MQ protocol. The special opener
+                # is a cut id, so row 0 still must permit it even if no draft is accepted.
+                label, rows = self.rows(c, self.ids(OPENER + "read_file>")[:3])
+                self.assertIn(label, ("MK", "MKN"))
+                self.assertTrue(C.Constraint.allowed(rows[0], opener))
+                self.advance(c, OPENER + "read_file>" if enum else "<tool_call>")
+                self.assertEqual(c.failed, "tool call")
+                self.assertIsNone(c.mask())
+                self.exercise_parser(prefix + CALL, ("read_file", {"path":"x.txt"}))
+
+    def test_bare_prose_prefix_names_remain_constrained(self):
+        for prefix in ("", "Ordinary plan: first read it.\n\n", CAPTURED_PLAN):
+            for bad in (OPENER + "unknown>", "<tool_call>\n<parameter=path>",
+                        "<tool_call>\nread_file>", OPENER + "read_file_invalid>"):
+                with self.subTest(prefix=prefix[:10], bad=bad):
+                    c = self.arm()[C.KEY]
+                    self.advance(c, prefix)
+                    for t in self.ids(bad):
+                        if not C.Constraint.allowed(c.mask(), t):
+                            break
+                        c.feed(t)
+                        self.assertIsNone(c.failed)
+                    else:
+                        self.fail("malformed or undeclared function header accepted")
+            c = self.arm()[C.KEY]
+            self.advance(c, prefix)
+            tokens = self.ids(OPENER + "read_file_extra>")
+            for t in tokens[:-1]:
+                self.assertIsNotNone(c.mask())
+                self.assertTrue(C.Constraint.allowed(c.mask(), t))
+                c.feed(t)
+                self.assertIsNone(c.failed)
+            self.assertTrue(C.Constraint.allowed(c.mask(), tokens[-1]))
+            c.feed(tokens[-1])
+            self.assertEqual(c.failed, "tool call")
+
+    def test_bare_prose_only_and_strict_schema_preservation(self):
+        c = self.arm()[C.KEY]
+        self.advance(c, "Ordinary answer, with <literal> text and no tool.")
+        self.assertTrue(any(C.Constraint.allowed(c.mask(), t) for t in self.stop))
+        self.assertTrue(c.active())
+        self.assertNotIn(C.KEY, self.arm(force="<tool_call>"))
+        self.assertNotIn(C.KEY, self.arm(enabled=False))
+        self.assertNotIn(C.KEY, self.arm(tools=[]))
+        c = self.arm(FMT)[C.KEY]
+        self.assertFalse(C.Constraint.allowed(c.mask(), self.ids("Plan")[0]))
+        self.advance(c, '{"n":3}')
+        self.assertFalse(C.Constraint.allowed(c.mask(), self.ids(".")[0]))
+        self.assertTrue(any(C.Constraint.allowed(c.mask(), t) for t in self.stop))
 
 
 @unittest.skipUnless(os.environ.get("STRATA_TEST_QWEN_TOKENIZER"),

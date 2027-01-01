@@ -249,7 +249,8 @@ def grammar(rf: dict | None, with_tools: bool, vocab: Vocab, tool_names=None, xm
     """The Lark grammar: optional whitespace, then the schema's JSON - or, with tools, a tool call.
     With no format but tools and STRATA_TOOL_MASK=1 (the bare-call grammar), the choice is the call or
     PROSE: prose cannot START with '<' (a tag or '<tool_call' text must go through the calls branch, where
-    the name sits behind the enum) but a '<' later in the text stays free (measured: masked=0, EOS ok).
+    the name sits behind the enum). With an exact special opener, a native call may also follow prose;
+    a literal '<' later in the text stays free.
     `tool_names` (opt-in, T3a): when a non-empty list is given, the call's name sits behind a literal
     single-choice regex (only these names, with a maximal-munch lookahead) instead of being free; the body
     after the name stays the free REST, as always (the server's tool-call parser reads it, v3 lesson)."""
@@ -259,7 +260,9 @@ def grammar(rf: dict | None, with_tools: bool, vocab: Vocab, tool_names=None, xm
         names = [n for n in (tool_names or []) if _NAME_SAFE.fullmatch(n)]
         lines = ["start: WS? answer",
                  "WS: /[ \\t\\r\\n]+/",
-                 "answer: calls | PROSE",
+                 # The native special opener may follow ordinary prose. The existing output parser
+                 # supports it; legacy text-openers retain the prior lexical alternation.
+                 "answer: calls | PROSE calls?" if vocab.exact_special(TOOL_CALL) is not None else "answer: calls | PROSE",
                  "PROSE: /[^<][\\s\\S]*/"]
         if names:
             alt = "|".join(sorted(names, key=lambda n: (-len(n), n)))
