@@ -72,6 +72,32 @@ def _ids(rows, key="id"):
     return {r[key] for r in rows}
 
 
+class TestNvDefaultsParser(unittest.TestCase):
+    def test_later_fill_helper_cannot_replace_arch_defaults(self):
+        classifier = "if (mj == 12 && mn == 0) return NvArchClass::BwSmall;"
+        src = """\
+Table nv_default_env() { return nv_default_env(84); }
+Table nv_default_env(int sms) {
+    const NvArchClass ac = classify_nv_arch(12, 0, sms);
+    if (ac == NvArchClass::BwSmall) {
+        if (off("STRATA_SM120_PERF") || defaults026) return t;
+        t = {{"STRATA_PREFILL_NVFP4", "w4a4"}};
+    }
+    return t;
+}
+void apply_fill_set(NvArchClass ac) {
+    if (ac == NvArchClass::BwSmall) {
+        t = {{"STRATA_HC_FAST", "3"}};
+    }
+}
+void apply_nv_defaults() {}
+"""
+        table = gate.parse_nv_defaults(src, classifier)["sm_120"]
+        self.assertEqual(table["gate"], "STRATA_SM120_PERF")
+        self.assertTrue(table["respects_defaults026"])
+        self.assertEqual(table["entries"], [{"key": "STRATA_PREFILL_NVFP4", "value": "w4a4", "line": 6}])
+
+
 class TestLiveRepo(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

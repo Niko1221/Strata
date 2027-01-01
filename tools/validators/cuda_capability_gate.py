@@ -138,8 +138,8 @@ def _driver_ptx_floor(cuda: tuple[int, int, int | None]) -> int | None:
     return floor
 
 
-def _parse_function_body(src: str, func_name: str) -> tuple[str, int]:
-    """Return (function_body_text, 1_based_start_line) for the definition of func_name.
+def _parse_function_body(src: str, func_name: str, *, containing: str = "") -> tuple[str, int]:
+    """Return (function_body_text, 1_based_start_line) for the first matching overload.
 
     Same extraction pattern as tools/validators/hc_soa128_contract_gate.py: balance the
     parameter parentheses, require '{' after ')', then balance braces."""
@@ -174,7 +174,9 @@ def _parse_function_body(src: str, func_name: str) -> tuple[str, int]:
                 if depth == 0:
                     end = i + 1
                     break
-        return src[m.start():end], src.count("\n", 0, m.start()) + 1
+        body = src[m.start():end]
+        if depth == 0 and containing in body:
+            return body, src.count("\n", 0, m.start()) + 1
     return "", 0
 
 
@@ -196,13 +198,12 @@ def parse_nv_defaults(src: str, classifier: str) -> dict[str, Any]:
             classes[label] = (int(major), minors)
 
     tables: dict[str, Any] = {}
-    start = src.find("const NvArchClass ac = classify_nv_arch(")
-    end = src.find("apply_nv_defaults(", start + 1)
-    if start < 0 or end < 0:
+    # Skip forwarding overloads. Later helpers such as apply_fill_set have
+    # their own SM-specific switches and must not overwrite this table.
+    body, base_line = _parse_function_body(src, "nv_default_env", containing="classify_nv_arch(")
+    if not body:
         return tables
-    body = src[start:end]
     body_lines = _lines(body)
-    base_line = src.count("\n", 0, start) + 1
 
     branches: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
