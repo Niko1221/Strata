@@ -1,5 +1,10 @@
 #include "strata/backends/provider.hpp"
+#include "strata/execution/compiled_backend.hpp"
+#include "strata/execution/engine_builder.hpp"
+#include "strata/execution/qwen4_engine.hpp"
+#include "strata/models/qwen4/descriptor.hpp"
 #include "backends/cuda/provider.hpp"
+#include "backends/metal/provider.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -88,9 +93,45 @@ int main() {
     CHECK(!emu_contract.supports_nvfp4_prefill_w4a4());
     const auto sm100_contract = strata::cuda_provider::to_provider_contract(
         strata::cuda_provider::snapshot({Backend::cuda, 100, limits, false}, {false, 0}), "sm_100");
+    CHECK(sm100_contract.consistent());
+    CHECK(sm100_contract.profile.max_tier == OptimizationTier::family);
+    CHECK(sm100_contract.supports(OperationKind::moe, OptimizationTier::family, Quality::bitwise, true));
+    CHECK(!sm100_contract.supports(OperationKind::norms_rope, OptimizationTier::family, Quality::bitwise, true));
+    CHECK(sm100_contract.supports(OperationKind::norms_rope, OptimizationTier::portable, Quality::bitwise, true));
     CHECK(sm100_contract.supports_nvfp4_routed_decode());
     CHECK(sm100_contract.supports_nvfp4_prefill_w4a8());
     CHECK(!sm100_contract.supports_nvfp4_prefill_w4a4());
+
+    // Maxwell (sm_52) and Pascal sm_60 lack DP4A: portable tier only and no NVFP4 routed decode.
+    const auto sm52_contract = strata::cuda_provider::to_provider_contract(
+        strata::cuda_provider::snapshot({Backend::cuda, 52, limits, false}, {false, 0}), "sm_52");
+    CHECK(sm52_contract.consistent());
+    CHECK(sm52_contract.profile.max_tier == OptimizationTier::portable);
+    CHECK(!sm52_contract.supports_nvfp4_routed_decode());
+    CHECK(!sm52_contract.supports_nvfp4_prefill_w4a8());
+    const auto sm60_contract = strata::cuda_provider::to_provider_contract(
+        strata::cuda_provider::snapshot({Backend::cuda, 60, limits, false}, {false, 0}), "sm_60");
+    CHECK(sm60_contract.consistent());
+    CHECK(sm60_contract.profile.max_tier == OptimizationTier::portable);
+    CHECK(!sm60_contract.supports_nvfp4_routed_decode());
+
+    // C5: zero-SM or zero-VRAM CUDA snapshots fail closed (0 supported ops), and
+    // unified-memory sm_121 (DGX Spark) does not advertise discrete hybrid VRAM/RAM split.
+    DeviceLimits zero_sm = limits;
+    zero_sm.processors = 0;
+    const auto sm89_zero_sm = strata::cuda_provider::to_provider_contract(
+        strata::cuda_provider::snapshot({Backend::cuda, 89, zero_sm, false}, {false, 0}), "sm_89");
+    CHECK(sm89_zero_sm.consistent() && sm89_zero_sm.supported_count() == 0);
+    DeviceLimits zero_vram = limits;
+    zero_vram.memory_bytes = 0;
+    const auto sm120_zero_vram = strata::cuda_provider::to_provider_contract(
+        strata::cuda_provider::snapshot({Backend::cuda, 120, zero_vram, false}, {false, 0}), "sm_120");
+    CHECK(sm120_zero_vram.consistent() && sm120_zero_vram.supported_count() == 0);
+    const auto spark_uma = strata::cuda_provider::to_provider_contract(
+        strata::cuda_provider::snapshot({Backend::cuda, 121, limits, true}, {false, 0}), "sm_121");
+    CHECK(spark_uma.consistent() && spark_uma.profile.unified_memory());
+    CHECK(spark_uma.supports(OperationKind::moe, OptimizationTier::device, Quality::bitwise, true));
+    CHECK(!spark_uma.supports(OperationKind::moe, OptimizationTier::portable, Quality::bitwise, false));
 
     // Non-CUDA device rejected by CUDA adapter reports zero supported operations.
     const auto wrong = strata::cuda_provider::snapshot({Backend::hip, 1100, limits, false}, {});
@@ -136,6 +177,116 @@ int main() {
     CHECK(!strata::cuda_provider::qualify_schedule(req, {120, 170, 12080, true, false, false, 101376}).any());
     CHECK(!strata::cuda_provider::qualify_schedule(req, {120, 170, 13000, true, true, false, 101376}).any());
     CHECK(!strata::cuda_provider::qualify_schedule(req, {120, 170, 13000, false, false, false, 101376}).any());
+
+    // Canonical compiled_backend() contract consistency.
+    constexpr Backend cb = strata::execution::compiled_backend();
+    static_assert(strata::execution::compiled_for(cb));
+    static_assert(strata::execution::compiled_has_gpu() == (cb != Backend::cpu));
+    CHECK(!strata::execution::compiled_backend_name().empty() &&
+          strata::execution::compiled_backend_name() != "unknown");
+
+    // EngineBuilder::with_provider() and qwen4_engine::compile_engine() enforce
+    // OperationMask, optimization tier, quality, residency, and NVFP4 provider contracts.
+    {
+        using namespace strata::execution;
+        ExecutionContract ec{};
+        ec.numerical = NumericalContract::stock(Backend::cuda, true);
+        ec.acceptance.max_verify_rows = 16;
+        ec.acceptance.max_slots = 4;
+        ec.acceptance.indexed_slots = true;
+        ec.evidence_required = EvidenceKind::bitwise_parity;
+
+        SchedulerConfig sched{};
+        sched.backend_caps = {Backend::cuda, 32, 8, true, true, 16};
+        sched.budget = {16, 24ull << 30, 1ull << 30};
+        sched.placement_facts.native = true;
+        sched.placement_facts.slots = 256;
+        sched.placement_facts.total_slots = 256;
+        sched.placement_facts.batch = 4;
+        sched.placement_facts.kv = strata::memory::KvFormat::Fp16;
+        sched.memory_policy.kv = strata::memory::KvFormat::Fp16;
+        sched.memory_policy.total_slots = 256;
+        sched.prepared.kv = strata::memory::KvFormat::Fp16;
+        sched.prefill.depth = 16;
+        sched.reported_device_code = 120;
+
+        CHECK(EngineBuilder{}.with_provider(contract, OptimizationTier::family)
+                             .with_contract(ec).with_scheduler(sched).build().ok());
+
+        auto missing_rec = contract;
+        missing_rec.operations[static_cast<std::size_t>(OperationKind::recurrence)].supported = false;
+        CHECK(EngineBuilder{}.with_provider(missing_rec).with_contract(ec).with_scheduler(sched).build().error ==
+              BuildError::backend_mismatch);
+
+        const OperationMask no_rec = static_cast<OperationMask>(
+            kAllOperationMask & ~operation_bit(OperationKind::recurrence));
+        CHECK(EngineBuilder{}.with_provider(missing_rec, OptimizationTier::portable, no_rec)
+                             .with_contract(ec).with_scheduler(sched).build().ok());
+
+        // Empty or unknown-bit operation masks fail closed.
+        CHECK(!EngineBuilder::validate_against_provider(contract, ec, true, OptimizationTier::portable, OperationMask{0}));
+        CHECK(!EngineBuilder::validate_against_provider(contract, ec, true, OptimizationTier::portable, OperationMask{0x40u}));
+
+        // Tier, quality, and hybrid residency mismatches rejected.
+        auto low_tier = contract;
+        low_tier.operations[static_cast<std::size_t>(OperationKind::norms_rope)].max_tier = OptimizationTier::portable;
+        CHECK(EngineBuilder{}.with_provider(low_tier, OptimizationTier::device)
+                             .with_contract(ec).with_scheduler(sched).build().error == BuildError::backend_mismatch);
+        auto low_qual = contract;
+        low_qual.operations[static_cast<std::size_t>(OperationKind::attention)].max_quality = Quality::bounded_drift;
+        CHECK(EngineBuilder{}.with_provider(low_qual)
+                             .with_contract(ec).with_scheduler(sched).build().error == BuildError::backend_mismatch);
+
+        auto no_hyb = contract;
+        no_hyb.operations[static_cast<std::size_t>(OperationKind::moe)].supports_hybrid = false;
+        auto hyb_ec = ec;
+        hyb_ec.numerical = NumericalContract::stock(Backend::cuda, false);
+        auto hyb_sched = sched;
+        hyb_sched.placement_facts.slots = 64;
+        CHECK(EngineBuilder{}.with_provider(no_hyb)
+                             .with_contract(hyb_ec).with_scheduler(hyb_sched).build().error == BuildError::backend_mismatch);
+
+        // NVFP4 provider enforcement through EngineBuilder::build() (sm_52 / Metal rejected).
+        Nvfp4WeightConfig nv{};
+        nv.enabled = true;
+        nv.gate_up_type = static_cast<int>(strata::quant::Type::NVFP4);
+        nv.down_type = static_cast<int>(strata::quant::Type::NVFP4);
+        nv.has_scale_tail = true;
+        nv.has_input_scale = true;
+        nv.input_scale_valid = true;
+        nv.fp4_tc_available = true;
+        nv.requested_prefill = Nvfp4PrefillPolicy::w4a4;
+
+        auto sm52_sched = sched; sm52_sched.reported_device_code = 52;
+        CHECK(EngineBuilder{}.with_provider(sm52_contract).with_contract(ec).with_scheduler(sm52_sched)
+                             .with_model(strata::models::qwen4::kDescriptor).with_nvfp4(nv).build().error ==
+              BuildError::backend_unsupported_nvfp4);
+
+        const auto metal_m4 = strata::metal_provider::to_provider_contract(
+            {"apple-m4", 10, 32000000000ull, 24000000000ull, 0, 32768, 1024, true, true, true});
+        auto m4_ec = ec; m4_ec.numerical = NumericalContract::stock(Backend::metal, true);
+        auto m4_sched = sched; m4_sched.backend_caps.backend = Backend::metal; m4_sched.reported_device_code = 10;
+        CHECK(EngineBuilder{}.with_provider(metal_m4).with_contract(m4_ec).with_scheduler(m4_sched)
+                             .with_model(strata::models::qwen4::kDescriptor).with_nvfp4(nv).build().error ==
+              BuildError::backend_unsupported_nvfp4);
+
+        // qwen4_engine::compile_engine() forwards required_tier and required_ops into with_provider().
+        EngineSpec sp{};
+        sp.provider = &missing_rec;
+        sp.model = strata::models::qwen4::kDescriptor;
+        sp.contract = ec;
+        sp.scheduler = sched;
+        CHECK(compile_engine(sp).error == BuildError::backend_mismatch);
+        // Non-Qwen4 model requiring only non-recurrence ops passes when recurrence is absent.
+        sp.model = strata::models::ModelFamilyDescriptor{};
+        sp.required_ops = no_rec;
+        CHECK(compile_engine(sp).ok());
+        sp.model = strata::models::qwen4::kDescriptor;
+        sp.provider = &low_tier;
+        sp.required_ops = kAllOperationMask;
+        sp.required_tier = OptimizationTier::device;
+        CHECK(compile_engine(sp).error == BuildError::backend_mismatch);
+    }
 
     std::printf("backend_provider_test: ok\n");
     return 0;
