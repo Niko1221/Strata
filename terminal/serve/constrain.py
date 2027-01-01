@@ -445,7 +445,12 @@ class Constraint:
         for this window, sent only by an engine that said token_mask=2; empty or None keeps the one-row answer."""
         if drafts and self.armed and self.failed is None and not self.m.is_error():
             try:
-                masks = masks_for_window(self.m, drafts, self.vocab.cut_ids)
+                cut_ids = self.vocab.cut_ids
+                if self.await_name and self.xml_names and not self.custom_calls:
+                    # feed() releases the name mask after the header close. Never tentatively mask
+                    # body tokens beyond that boundary in the same speculative verification window.
+                    cut_ids = cut_ids + [d for d in drafts if d != self.tool_call and b">" in self.vocab.bytes_of(d)]
+                masks = masks_for_window(self.m, drafts, cut_ids)
             except Exception as e:                        # 1-5: rollback or matcher failure - drop the mask, log it
                 self.failed = str(e).splitlines()[0][:160] or "mask lookahead failed"
                 note_once(f"constrained decoding: gave the mask up in a turn ({self.failed}); "

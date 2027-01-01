@@ -182,6 +182,22 @@ class Portable(unittest.TestCase):
             self.assertIsNone(self.vocab.exact_special(C.TOOL_CALL))
 
 
+    def test_mtp_window_stops_at_function_header_release(self):
+        c = self.arm(FMT)[C.KEY]
+        self.advance(c, OPENER + "read_file")
+        drafts = self.ids(">\nbody text")[:4]
+        self.assertIn(b">", self.vocab.bytes_of(drafts[0]))
+        before = c.mask()
+        label, rows = self.rows(c, drafts)
+        self.assertEqual(label, "MK", "do not mask body tokens beyond name release")
+        self.assertEqual(rows[0], before)
+        self.assertEqual(c.mask(), before, "lookahead must not mutate matcher")
+        self.assertTrue(C.Constraint.allowed(rows[0], drafts[0]))
+        c.feed(drafts[0])
+        self.assertEqual(c.failed, "tool call")
+        self.assertEqual(self.rows(c)[0], "MF")
+
+
 
 @unittest.skipUnless(os.environ.get("STRATA_TEST_QWEN_TOKENIZER"),
                      "actual tokenizer directory not configured")
