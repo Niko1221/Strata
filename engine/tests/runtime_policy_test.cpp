@@ -42,6 +42,49 @@ static void check_snapshots() {
     assert(rebound && std::string_view(rebound) == "0");
 }
 
+static void check_lease_epoch_transitions() {
+    using C = strata::program::RuntimeConfig;
+    const std::uint64_t ep0 = C::epoch();
+    assert(ep0 >= 1);
+    C cfg1(nullptr, {{"STRATA_BATCH_WINDOW_PLANNER", "1"}});
+    C cfg2(nullptr, {{"STRATA_BATCH_WINDOW_PLANNER", "2"}});
+    std::uint64_t ep_in = 0;
+    {
+        C::Lease lease(cfg1);
+        assert(lease);
+        ep_in = C::epoch();
+        assert(ep_in > ep0);
+
+        // Denied concurrent lease must not advance epoch.
+        C::Lease denied(cfg2);
+        assert(!denied);
+        assert(C::epoch() == ep_in);
+
+        // Setting an already-present key or untracked key must not advance epoch.
+        C::set_default("STRATA_BATCH_WINDOW_PLANNER", "0");
+        assert(C::epoch() == ep_in);
+        C::set_default("UNRELATED_KEY", "1");
+        assert(C::epoch() == ep_in);
+
+        // First new tracked default advances epoch; duplicate write does not.
+        C::set_default("STRATA_BATCH_WINDOW_CAP", "24");
+        const std::uint64_t ep_def = C::epoch();
+        assert(ep_def > ep_in);
+        C::set_default("STRATA_BATCH_WINDOW_CAP", "16");
+        assert(C::epoch() == ep_def);
+        assert(std::string_view(C::value("STRATA_BATCH_WINDOW_CAP")) == "24");
+
+        // Worker thread observes the updated epoch and lease default.
+        std::thread worker([&] {
+            assert(C::epoch() == ep_def);
+            assert(std::string_view(C::value("STRATA_BATCH_WINDOW_CAP")) == "24");
+        });
+        worker.join();
+    }
+    const std::uint64_t ep_out = C::epoch();
+    assert(ep_out > ep_in + 1);
+}
+
 static void check_builder_matrix() {
     using namespace strata;
     using namespace strata::execution;
@@ -87,6 +130,7 @@ static void check_builder_matrix() {
 
 int main() {
     check_snapshots();
+    check_lease_epoch_transitions();
     check_builder_matrix();
     using namespace strata;
     using C=program::RuntimeConfig;

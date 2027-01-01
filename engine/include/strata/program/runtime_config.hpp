@@ -1,8 +1,16 @@
 #pragma once
+
+#pragma push_macro("min")
+#undef min
+#pragma push_macro("max")
+#undef max
+
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/prefill/routed_stream.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
+#include <atomic>
+#include <cstdint>
 #include <map>
 #include <initializer_list>
 #include <string>
@@ -28,8 +36,11 @@ class RuntimeConfig {
     mutable Settings legacy_defaults_;
     inline static std::mutex binding_mutex_;
     inline static const RuntimeConfig* bound_ = nullptr;
+    // Monotonic epoch bumped on every Lease enter/exit and set_default() write
+    // so hot-loop readers (such as batch_window_planner) can cache lock-free.
+    inline static std::atomic<std::uint64_t> lease_epoch_{1};
     static bool tracked(std::string_view k){
-        return k.starts_with("STRATA_") || k=="CUDA_LAUNCH_BLOCKING" ||
+        return (k.size() >= 7 && k.substr(0, 7) == "STRATA_") || k=="CUDA_LAUNCH_BLOCKING" ||
                k=="HIP_VISIBLE_DEVICES" || k=="ROCR_VISIBLE_DEVICES" || k=="CUDA_VISIBLE_DEVICES" ||
                k=="DEBUG_HIP_DYNAMIC_QUEUES" || k=="GPU_MAX_HW_QUEUES" ||
                k=="GPU_PINNED_MIN_XFER_SIZE";
@@ -158,6 +169,7 @@ public:
             if (!bound_) {
                 bound_ = &cfg;
                 installed = true;
+                lease_epoch_.fetch_add(1, std::memory_order_release);
             }
         }
         Lease(const RuntimeConfig&&)=delete;
@@ -167,11 +179,15 @@ public:
             if (installed) {
                 std::lock_guard<std::mutex> lock(binding_mutex_);
                 bound_ = nullptr;
+                lease_epoch_.fetch_add(1, std::memory_order_release);
             }
         }
         explicit operator bool() const noexcept {return installed;}
     };
     const char* get(const char* name) const { return lookup(name); }
+    static std::uint64_t epoch() noexcept {
+        return lease_epoch_.load(std::memory_order_acquire);
+    }
     static const char* value(const char* name) {
         if (!name || !*name) return nullptr;
         std::lock_guard<std::mutex> lock(binding_mutex_);
@@ -183,7 +199,14 @@ public:
     static void set_default(const char* key,const char* val) {
         if (!key || !val || !tracked(key)) return;
         std::lock_guard<std::mutex> lock(binding_mutex_);
-        if (bound_ && !bound_->lookup(key)) bound_->legacy_defaults_.emplace(key, val);
+        if (bound_ && !bound_->lookup(key)) {
+            if (bound_->legacy_defaults_.emplace(key, val).second) {
+                lease_epoch_.fetch_add(1, std::memory_order_release);
+            }
+        }
     }
 };
-}
+} // namespace strata::program
+
+#pragma pop_macro("max")
+#pragma pop_macro("min")
