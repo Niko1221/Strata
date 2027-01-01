@@ -193,6 +193,8 @@ For JSON mode, use Strata's Python server (`strata serve`). The standalone `--po
 
 In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://127.0.0.1:8081/v1` (or launch via Strata TUI / `strata serve`, which speaks the native `--serve` stdin/stdout protocol wired in `terminal/serve/nemochonk_kind.py`).
 
+**Pictures that use less context:** `"nemochonk_image_max_side": 1024` in the Strata run config shrinks the longer side of a picture before it is encoded. A 1920x1080 picture then takes 777 tokens instead of 1,705. Off by default (`0`). Small text in a screenshot can become unreadable.
+
 ### 3. Choosing the primary GPU in Peer-Direct
 
 In Peer-Direct the primary card runs every dense layer, holds the KV cache, takes the LRU promotions and pays the per-layer routing reads, while the peer only holds a static expert tier. When the two cards sit on host links of different speed (an M.2 or x16 slot next to a Thunderbolt / USB4 eGPU or an x4 riser), the card on the faster link should be the primary. `--peer-auto 1` measures both links at start (pinned 64 MiB H2D, 4 KiB D2H round trip) and swaps the two when the peer's link is clearly faster (>= 1.4x the bandwidth, latency at most 10% higher, twice in a row) and both cards have the same SM and VRAM within 5%. Without it the order given is used.
