@@ -33,6 +33,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <map>
+#include <vector>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -229,6 +231,7 @@ struct RuntimeState {
     std::vector<std::unique_ptr<DevState>> devs;
     std::mutex alloc_mu;
     std::unordered_map<void*, int> ptr_dev_map;
+    std::map<uintptr_t, std::pair<size_t, int>> dev_alloc_ranges;
     bool initialized = false;
 
     void init() {
@@ -858,7 +861,9 @@ cudaError_t malloc_device(void** ptr, size_t bytes) noexcept {
         if (!p) return (tl_last_err = cudaErrorMemoryAllocation);
         {
             std::lock_guard<std::mutex> lk(rt().alloc_mu);
+            const size_t sz = std::max<size_t>(bytes, 256u);
             rt().ptr_dev_map[p] = d;
+            rt().dev_alloc_ranges[reinterpret_cast<uintptr_t>(p)] = {sz, d};
         }
         *ptr = p;
         return cudaSuccess;
@@ -878,6 +883,7 @@ cudaError_t free_device(void* ptr) noexcept {
             if (it != rt().ptr_dev_map.end()) {
                 d = it->second;
                 rt().ptr_dev_map.erase(it);
+                rt().dev_alloc_ranges.erase(reinterpret_cast<uintptr_t>(ptr));
             }
         }
         sycl::free(ptr, queue_of(d));
@@ -922,11 +928,35 @@ cudaError_t host_unregister(void* /*ptr*/) noexcept {
     return cudaSuccess;
 }
 
+namespace {
+int device_of_ptr(const void* ptr) noexcept {
+    if (!ptr) return -1;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    std::lock_guard<std::mutex> lk(rt().alloc_mu);
+    auto it = rt().dev_alloc_ranges.upper_bound(addr);
+    if (it == rt().dev_alloc_ranges.begin()) return -1;
+    --it;
+    if (addr < it->first + it->second.first) {
+        return it->second.second;
+    }
+    return -1;
+}
+}  // namespace
+
 cudaError_t memcpy_sync(void* dst, const void* src, size_t bytes, cudaMemcpyKind /*kind*/) noexcept {
     if (bytes == 0) return cudaSuccess;
     if (!dst || !src) return cudaErrorInvalidValue;
     try {
-        queue_of(current_device()).memcpy(dst, src, bytes).wait();
+        const int d_dst = device_of_ptr(dst);
+        const int d_src = device_of_ptr(src);
+        if (d_dst >= 0 && d_src >= 0 && d_dst != d_src) {
+            std::vector<uint8_t> tmp(bytes);
+            queue_of(d_src).memcpy(tmp.data(), src, bytes).wait();
+            queue_of(d_dst).memcpy(dst, tmp.data(), bytes).wait();
+            return cudaSuccess;
+        }
+        const int d = (d_dst >= 0) ? d_dst : ((d_src >= 0) ? d_src : current_device());
+        queue_of(d).memcpy(dst, src, bytes).wait();
         return cudaSuccess;
     } catch (...) {
         return (tl_last_err = cudaErrorInvalidValue);
@@ -937,7 +967,26 @@ cudaError_t memcpy_async(void* dst, const void* src, size_t bytes, cudaMemcpyKin
     if (bytes == 0) return cudaSuccess;
     if (!dst || !src) return cudaErrorInvalidValue;
     try {
-        queue_from_stream(stream).memcpy(dst, src, bytes);
+        const int d_dst = device_of_ptr(dst);
+        const int d_src = device_of_ptr(src);
+        if (d_dst >= 0 && d_src >= 0 && d_dst != d_src) {
+            auto& q_s = (stream && reinterpret_cast<StreamObj*>(stream)->dev == d_src)
+                            ? queue_from_stream(stream)
+                            : queue_of(d_src);
+            auto& q_d = (stream && reinterpret_cast<StreamObj*>(stream)->dev == d_dst)
+                            ? queue_from_stream(stream)
+                            : queue_of(d_dst);
+            std::vector<uint8_t> tmp(bytes);
+            q_s.memcpy(tmp.data(), src, bytes).wait();
+            q_d.memcpy(dst, tmp.data(), bytes).wait();
+            return cudaSuccess;
+        }
+        const int d = (d_dst >= 0) ? d_dst : ((d_src >= 0) ? d_src : -1);
+        if (d >= 0 && (!stream || reinterpret_cast<StreamObj*>(stream)->dev != d)) {
+            queue_of(d).memcpy(dst, src, bytes);
+        } else {
+            queue_from_stream(stream).memcpy(dst, src, bytes);
+        }
         return cudaSuccess;
     } catch (...) {
         return (tl_last_err = cudaErrorInvalidValue);
@@ -952,31 +1001,27 @@ cudaError_t memcpy_2d(void* dst, size_t dpitch, const void* src, size_t spitch, 
 }
 
 cudaError_t memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
-                            cudaMemcpyKind /*kind*/, cudaStream_t stream) noexcept {
+                            cudaMemcpyKind kind, cudaStream_t stream) noexcept {
     if (width == 0 || height == 0) return cudaSuccess;
     if (!dst || !src) return cudaErrorInvalidValue;
-    try {
-        auto& q = queue_from_stream(stream);
-        if (dpitch == width && spitch == width) {
-            q.memcpy(dst, src, width * height);
-        } else {
-            auto* d = static_cast<uint8_t*>(dst);
-            const auto* s = static_cast<const uint8_t*>(src);
-            for (size_t r = 0; r < height; ++r) {
-                q.memcpy(d + r * dpitch, s + r * spitch, width);
-            }
-        }
-        return cudaSuccess;
-    } catch (...) {
-        return (tl_last_err = cudaErrorInvalidValue);
+    if (dpitch == width && spitch == width) {
+        return memcpy_async(dst, src, width * height, kind, stream);
     }
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t r = 0; r < height; ++r) {
+        const cudaError_t e = memcpy_async(d + r * dpitch, s + r * spitch, width, kind, stream);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
 }
 
 cudaError_t memset_sync(void* dst, int value, size_t bytes) noexcept {
     if (bytes == 0) return cudaSuccess;
     if (!dst) return cudaErrorInvalidValue;
     try {
-        auto& q = queue_of(current_device());
+        const int d = device_of_ptr(dst);
+        auto& q = queue_of(d >= 0 ? d : current_device());
         if (value == 0 && bytes >= (64u << 20)) {
             big_fill_zero(q, dst, bytes);
         } else {
@@ -992,7 +1037,10 @@ cudaError_t memset_async(void* dst, int value, size_t bytes, cudaStream_t stream
     if (bytes == 0) return cudaSuccess;
     if (!dst) return cudaErrorInvalidValue;
     try {
-        auto& q = queue_from_stream(stream);
+        const int d = device_of_ptr(dst);
+        auto& q = (d >= 0 && device_from_stream(stream) != d)
+                      ? queue_of(d)
+                      : queue_from_stream(stream);
         if (value == 0 && bytes >= (64u << 20)) {
             big_fill_zero(q, dst, bytes);
         } else {
@@ -1049,7 +1097,11 @@ cudaError_t stream_wait_event(cudaStream_t stream, cudaEvent_t event, unsigned i
     try {
         auto* eo = static_cast<EventObj*>(event);
         if (!eo->recorded) return cudaSuccess;
-        queue_from_stream(stream).ext_oneapi_submit_barrier({eo->ev});
+        if (device_from_stream(stream) != eo->dev) {
+            eo->ev.wait();
+        } else {
+            queue_from_stream(stream).ext_oneapi_submit_barrier({eo->ev});
+        }
         return cudaSuccess;
     } catch (...) {
         return (tl_last_err = cudaErrorInvalidValue);
