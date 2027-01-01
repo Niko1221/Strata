@@ -95,12 +95,27 @@ def _cells(side: int) -> int:
 
 
 def cap_side(data: bytes, side: int) -> bytes:
-    """The picture with its longer side shrunk to `side` pixels (the run config's nemochonk_image_max_side); unchanged when smaller or 0."""
-    w, h = image_size(data) if side else (0, 0)
-    if max(w, h) <= side:
+    """The picture with its longer side shrunk to `side` pixels (the run config's nemochonk_image_max_side), a JPEG as JPEG
+    and anything else as PNG.  Unchanged when it already fits, when `side` is 0 or less, without Pillow, and when Pillow cannot read it."""
+    if side <= 0 or max(image_size(data)) <= side:
         return data
-    from serve import inkling_kind
-    return inkling_kind.cap_picture(data, max(1, round(w * side / max(w, h))) * max(1, round(h * side / max(w, h))))[0]
+    try:
+        import io
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(data)) as im:
+            im.load()
+            small = ImageOps.exif_transpose(im)
+            w, h = small.size
+            scale = side / max(w, h)   # from the side itself: a scale taken from an area can leave a narrow picture over the cap
+            small = small.resize((min(side, max(1, round(w * scale))), min(side, max(1, round(h * scale)))), Image.LANCZOS)
+            out = io.BytesIO()
+            if data[:3] == b"\xff\xd8\xff":
+                small.convert("RGB").save(out, format="JPEG", quality=95)
+            else:
+                small.save(out, format="PNG")
+            return out.getvalue()
+    except Exception:  # noqa: BLE001 - the engine says what it thinks of a picture Pillow cannot read
+        return data
 
 
 def grid(width: int, height: int, max_side: int = MAX_SIDE) -> tuple[int, int]:
