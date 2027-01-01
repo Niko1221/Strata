@@ -462,6 +462,13 @@ private:
                   uint64_t* serial_out, const SessionWriteOptions& write_opts,
                   SessionError* kind, uint64_t keep) {
         if (kind) *kind = SessionError::none;
+        if (image.mongrel_kv_isolated || !image.cache_salt.empty()) {
+            error = image.mongrel_kv_isolated
+                        ? "MongrelKV-isolated conversations are never spilled to SSD"
+                        : "Salted conversations are never spilled to SSD";
+            if (kind) *kind = SessionError::invalid;
+            return false;
+        }
         const States st_img = states(image);
         uint64_t beside = 0;
         uint64_t serial = 0;
@@ -527,6 +534,12 @@ public:
 #else
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
              uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {}) {
+        if (image.mongrel_kv_isolated || !image.cache_salt.empty()) {
+            error = image.mongrel_kv_isolated
+                        ? "MongrelKV-isolated conversations are never spilled to SSD"
+                        : "Salted conversations are never spilled to SSD";
+            return false;
+        }
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
         uint64_t serial = 0;
         std::filesystem::path f;

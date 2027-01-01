@@ -430,6 +430,7 @@ from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import muse_vision
 from serve import images as images_api  # noqa: E402
+from serve import mongrelkv as mongrelkv_srv  # noqa: E402
 
 
 class DraftDowngradeError(RuntimeError):
@@ -2450,7 +2451,12 @@ class StrataEngine:
         predict = sampling.get("strata_predict")
         if isinstance(predict, list) and predict and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in predict):
             keys += " prediction=" + ",".join(str(t) for t in predict)
-        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+        return (
+            keys
+            + StrataEngine.projection_key(sampling)
+            + bias_api.engine_key(sampling.get("logit_bias"))
+            + ("" if split else mongrelkv_srv.engine_gen_keys(sampling))
+        )
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -6833,6 +6839,10 @@ class Service:
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = FifoLock()                        # the engine's single turn, in arrival order
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
+        self.mongrelkv_policy = mongrelkv_srv.MongrelKVPolicy()
+        self.mongrelkv_store = mongrelkv_srv.MongrelKVPageStore()
+        self.mongrelkv_route_cache = mongrelkv_srv.MongrelKVRouteCache()
+        self._last_request_mongrelkv = False
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.key_limits = None                         # #5004 (the config's "api_keys"): KeyLimits when some keys
@@ -7306,6 +7316,8 @@ class Service:
                 with self.status_lock:
                     self.status["queued"] -= 1
                 waiting = False
+                if action == "save" and self._last_request_mongrelkv:
+                    return error(400, "MongrelKV-isolated conversations cannot be saved to slot session files")
                 if not self.loaded():
                     return error(503, "the model is not loaded")
                 with self.status_lock:
@@ -8853,6 +8865,7 @@ class Service:
             "dialects": ["/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
+            **({"supports_mongrel_kv_v2": True} if self.mongrelkv_policy.enabled else {}),
             "activity": {"requests": totals["requests"] + running,
                          "in_flight": running + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
@@ -9339,7 +9352,13 @@ class Service:
                 ctx = getattr(self.engine, "known_ctx", 0)
                 if ctx <= 0:
                     raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-            eff_prompt_len = len(ids) + extra_img_tokens
+            mk_meta = req.get("_mongrel_kv") if isinstance(req, dict) else None
+            mk_prefix_tokens = (
+                int(mk_meta.get("pos_offset") or 0) + int(mk_meta.get("n_tokens") or 0)
+                if isinstance(mk_meta, dict) and mk_meta.get("format") == "mkkv"
+                else 0
+            )
+            eff_prompt_len = len(ids) + extra_img_tokens + mk_prefix_tokens
             room = ctx - CTX_SLACK - eff_prompt_len
             hy4_canon_pad = (
                 min(max(64, eff_prompt_len // 20), max(0, room - 1))
@@ -9768,6 +9787,25 @@ class Service:
             if ka is not None:
                 ka.release()
 
+    def invalidate_mongrelkv_immutable_cache(self) -> int:
+        return self.mongrelkv_route_cache.invalidate_immutable_page_cache()
+
+    def validate_mongrelkv_request(self, req: dict, *, endpoint: str | None = None) -> dict | None:
+        """Fail-closed validation for MongrelKV request options (zero overhead when absent)."""
+        if not isinstance(req, dict):
+            return None
+        return mongrelkv_srv.validate_and_prepare_request(
+            req,
+            policy=self.mongrelkv_policy,
+            store=self.mongrelkv_store,
+            route_cache=self.mongrelkv_route_cache,
+            model_arch=self.model_arch,
+            family=getattr(self, "family", None),
+            is_mock=isinstance(self.engine, MockEngine),
+            endpoint=endpoint,
+            batch_mode=bool(getattr(self.engine, "batch", 0)),
+        )
+
     def validate_loop_request(self, req: dict) -> None:
         """Check per-request ``loop_passes`` against the loaded engine's ``INFO loop_passes`` before sending a request."""
         if not isinstance(req, dict):
@@ -9793,6 +9831,7 @@ class Service:
         raw_budget = (self.reasoning_budget(sampling) if raw and thinking and any(
             (sampling or {}).get(k) is not None for k in
             ("reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens")) else None)
+        req_is_mongrelkv = bool(isinstance(sampling, dict) and sampling.get("_mongrel_kv"))
         req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
@@ -10078,6 +10117,7 @@ class Service:
                     # waiting here for the fifo (an image encode, a /v1/vram resize) left it neither - and one on a
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
+                        self._last_request_mongrelkv = req_is_mongrelkv
                         self.ensure_loaded()
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
@@ -12247,8 +12287,106 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path == "/v1/mongrelkv/pages":
+                if self._authorized():
+                    if not svc.mongrelkv_policy.enabled:
+                        self._json(400, {"error": {"type": "invalid_request_error", "code": "security_violation",
+                                                   "message": "MongrelKV is disabled; start Strata with --enable-mongrel-kv-dir"}})
+                    else:
+                        qs = parse_qs(urlsplit(self.path).query)
+                        tenant = (qs.get("tenant_id") or qs.get("tenant") or [self.headers.get("X-MongrelKV-Tenant") or "default"])[0]
+                        self._json(200, {"tenant_id": tenant, "pages": svc.mongrelkv_store.list_for_tenant(tenant)})
             else:
                 self._json(404, {"error": {"message": "not found"}})
+
+        def do_PUT(self):
+            if not self._authorized():
+                return
+            path = self.path.split("?")[0].rstrip("/")
+            if path.startswith("/v1/") and self._foreign_page():
+                return
+            if path == "/v1/mongrelkv/pages":
+                if not svc.mongrelkv_policy.enabled or not svc.mongrelkv_policy.allow_inline_pages:
+                    self._json(400, {"error": {"type": "invalid_request_error", "code": "security_violation",
+                                               "message": "MongrelKV page uploads are disabled; start Strata with --enable-mongrel-kv-dir and --mongrel-kv-allow-inline"}})
+                    return
+                if svc.mongrelkv_policy.manifest_required:
+                    self._json(400, {"error": {"type": "invalid_request_error", "code": "security_violation",
+                                               "message": "MongrelKV page uploads lack verified sidecar manifest provenance required by security policy"}})
+                    return
+                try:
+                    cap = min(svc.mongrelkv_policy.max_inline_bytes, mongrelkv_srv.MAX_PAGE_BYTES)
+                    raw_ = self._body()
+                    qs = parse_qs(urlsplit(self.path).query)
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    if "application/json" in ctype:
+                        payload = json.loads(raw_ or b"{}")
+                        if not isinstance(payload, dict):
+                            raise mongrelkv_srv.MongrelKVRequestError("JSON body must be an object")
+                        tenant = payload.get("tenant_id", "default")
+                        handle = payload.get("handle", "")
+                        b64_s = payload.get("blob_b64") or payload.get("page_b64") or ""
+                        if not isinstance(b64_s, str) or not b64_s:
+                            raise mongrelkv_srv.MongrelKVRequestError("blob_b64 must be a non-empty base64 string")
+                        if (len(b64_s) // 4) * 3 > cap + 3:
+                            raise mongrelkv_srv.MongrelKVRequestError(
+                                "blob_b64 exceeds maximum inline byte limit", code="capacity_exceeded"
+                            )
+                        try:
+                            blob = base64.b64decode(b64_s, validate=True)
+                        except Exception:
+                            raise mongrelkv_srv.MongrelKVRequestError("invalid base64 in blob_b64") from None
+                        exp_crc = payload.get("crc32")
+                        exp_sha = payload.get("sha256")
+                    else:
+                        tenant = (qs.get("tenant_id") or qs.get("tenant") or [self.headers.get("X-MongrelKV-Tenant") or "default"])[0]
+                        handle = (qs.get("handle") or [self.headers.get("X-MongrelKV-Handle") or ""])[0]
+                        exp_crc = (qs.get("crc32") or [None])[0]
+                        exp_sha = (qs.get("sha256") or [None])[0]
+                        blob = raw_
+                    if not blob or len(blob) > cap:
+                        raise mongrelkv_srv.MongrelKVRequestError(
+                            f"page blob empty or exceeds maximum inline byte limit ({cap} bytes)",
+                            code="capacity_exceeded",
+                        )
+                    status_code, stored = svc.mongrelkv_store.put(
+                        tenant_id=tenant, handle=handle, blob=blob,
+                        expected_crc32=exp_crc, expected_sha256=exp_sha,
+                        max_page_bytes=cap,
+                    )
+                    self._json(status_code, {
+                        "handle": stored.handle, "tenant_id": stored.tenant_id,
+                        "format": stored.page_format, "sha256": stored.sha256,
+                        "crc32": f"{stored.crc32:08x}", "bytes": len(stored.blob),
+                        "n_tokens": stored.n_tokens, "n_layers": stored.n_layers,
+                    })
+                except mongrelkv_srv.MongrelKVRequestError as e:
+                    self._json(e.status, {"error": {"type": "invalid_request_error", "code": e.code, "message": str(e)}})
+                except (BadBody, ValueError) as e:
+                    self._json(getattr(e, "status", 400), {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(404, {"error": {"message": "not found"}})
+
+        def do_DELETE(self):
+            if not self._authorized():
+                return
+            path = self.path.split("?")[0].rstrip("/")
+            if path.startswith("/v1/") and self._foreign_page(body=False):
+                return
+            if path.startswith("/v1/mongrelkv/pages/"):
+                if not svc.mongrelkv_policy.enabled:
+                    self._json(400, {"error": {"type": "invalid_request_error", "code": "security_violation",
+                                               "message": "MongrelKV is disabled; start Strata with --enable-mongrel-kv-dir"}})
+                    return
+                qs = parse_qs(urlsplit(self.path).query)
+                tenant = (qs.get("tenant_id") or qs.get("tenant") or [self.headers.get("X-MongrelKV-Tenant") or "default"])[0]
+                handle = unquote(path.removeprefix("/v1/mongrelkv/pages/"))
+                if svc.mongrelkv_store.erase(tenant, handle):
+                    self._json(200, {"deleted": True, "handle": handle})
+                else:
+                    self._json(404, {"error": {"message": "page handle not found"}})
+                return
+            self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
             try:
@@ -12421,6 +12559,12 @@ def make_handler(svc: Service):
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": str(e)}})
+            except mongrelkv_srv.MongrelKVRequestError as e:
+                print(f"[strata] {e.status} mongrelkv ({e.code}): {e}", flush=True)
+                if path == "/v1/responses":
+                    self._json(e.status, responses_error_body(str(e), code=e.code))
+                else:
+                    self._json(e.status, {"error": {"type": "invalid_request_error", "code": e.code, "message": str(e)}})
             except ValueError as e:
                 print(f"[strata] 400 invalid request: {e}", flush=True)
                 if path == "/v1/responses":
@@ -12562,6 +12706,8 @@ def make_handler(svc: Service):
                         telem[k] = src_map[k]
             if telem:
                 props["telemetry"] = telem
+            if svc.mongrelkv_policy.enabled:
+                props["supports_mongrel_kv_v2"] = True
             self._json(200, props)
 
         def _control_body(self) -> bool:
@@ -12846,6 +12992,9 @@ def make_handler(svc: Service):
             check_request_sampling(req)
             cancel = threading.Event()
             self._watch_client(cancel)
+            mk_req = svc.validate_mongrelkv_request(req, endpoint="completions")
+            if mk_req is not None:
+                thinking = False
             svc.validate_loop_request(req)
             svc.load()
             if "lora" in req:
@@ -12858,7 +13007,12 @@ def make_handler(svc: Service):
                 ctx = getattr(svc.engine, "known_ctx", 0)
             if ctx <= 0:
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-            room = ctx - CTX_SLACK - len(ids)
+            mk_prefix_tokens = (
+                int(mk_req.get("pos_offset") or 0) + int(mk_req.get("n_tokens") or 0)
+                if isinstance(mk_req, dict) and mk_req.get("format") == "mkkv"
+                else 0
+            )
+            room = ctx - CTX_SLACK - len(ids) - mk_prefix_tokens
             if room < 1:
                 raise ValueError("request exceeds the context window: prompt leaves no room to answer")
             if max_new is None:
@@ -13009,6 +13163,8 @@ def make_handler(svc: Service):
                 predict = nemochonk_kind.predict_ids(svc.tok, req)
                 if predict:
                     req = {**req, "strata_predict": predict}
+            if svc.validate_mongrelkv_request(req, endpoint="chat") is not None:
+                kw["enable_thinking"] = False
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
@@ -13274,6 +13430,8 @@ def make_handler(svc: Service):
                         req = {**req, "strata_predict": predict}
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
+            if svc.validate_mongrelkv_request(req, endpoint="responses") is not None:
+                kw["enable_thinking"] = False
             svc.load()
             if "lora" in req:
                 try:
@@ -13443,6 +13601,8 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            if svc.validate_mongrelkv_request(req, endpoint="anthropic") is not None:
+                kw["enable_thinking"] = False
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
@@ -14573,6 +14733,37 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="looped adapter (opt-in): automatically run non-thinking requests (enable_thinking=false) with "
                          "stock single-pass (loop_passes=1) unless the request explicitly sets loop_passes "
                          "(also \"loop_direct_t1\": true in the config)")
+    ap.add_argument("--enable-mongrel-kv-dir", action="append", default=[], metavar="DIR",
+                    help="enable Mindfall MongrelKV page loading confined strictly to DIR (repeatable; disabled by default)")
+    ap.add_argument("--mongrel-kv-allow-inline", action="store_true",
+                    help="allow inline base64 MongrelKV payloads and PUT /v1/mongrelkv/pages uploads (disabled by default)")
+    ap.add_argument("--mongrel-kv-max-inline-bytes", type=int, default=mongrelkv_srv.MAX_PAGE_BYTES, metavar="N",
+                    help="maximum inline/upload MongrelKV page size in bytes (default: 256 MiB)")
+    ap.add_argument("--mongrel-kv-hmac-key", default=None, help="manifest HMAC-SHA256 verification key")
+    ap.add_argument("--mongrel-kv-hmac-key-file", default=None, metavar="FILE",
+                    help="read manifest HMAC-SHA256 verification key from FILE")
+    ap.add_argument("--mongrel-kv-require-hmac", action="store_true",
+                    help="require verified HMAC-SHA256 sidecar manifest for all MongrelKV pages")
+    ap.add_argument("--mongrel-kv-system-prompt-sha256", default=None, metavar="HEX64",
+                    help="require sidecar manifest system_prompt_sha256 to match HEX64")
+    ap.add_argument("--mongrel-kv-require-system-prompt-sha256", action="store_true",
+                    help="require sidecar manifest to include a valid system_prompt_sha256")
+    ap.add_argument("--mongrel-kv-base-fingerprint", default=None, metavar="HEX64",
+                    help="require sidecar manifest base_fingerprint.vo_basis_sha256 to match HEX64")
+    ap.add_argument("--mongrel-kv-require-base-fingerprint", action="store_true",
+                    help="require sidecar manifest to include base_fingerprint.vo_basis_sha256")
+    ap.add_argument("--mongrel-kv-expected-oscar-rv-folded", choices=["true", "false"], default=None,
+                    help="require sidecar manifest base_fingerprint.is_oscar_rv_folded boolean to match")
+    ap.add_argument("--mongrel-kv-model-fingerprint", default=None, metavar="HEX64",
+                    help="require hybrid envelope / manifest model_fingerprint to match HEX64")
+    ap.add_argument("--mongrel-kv-tokenizer-fingerprint", default=None, metavar="HEX64",
+                    help="require hybrid envelope tokenizer_fingerprint to match HEX64")
+    ap.add_argument("--mongrel-kv-adapter-fingerprint", default=None, metavar="HEX64",
+                    help="require hybrid envelope adapter_fingerprint to match HEX64")
+    ap.add_argument("--mongrel-kv-immutable-page-cache", action="store_true",
+                    help="opt-in immutable snapshot mode skipping disk re-read on warm page paths (disabled by default)")
+    ap.add_argument("--mongrel-kv-strict-disk-reverify", action="store_true",
+                    help="force full disk re-read and SHA-256/CRC32 re-verification on every MongrelKV request")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -14769,6 +14960,52 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             blocked = []
         if blocked:
             ap.error("--offline cannot be strict for this profile: " + "; ".join(blocked))
+    mk_hmac: bytes | None = None
+    if a.mongrel_kv_hmac_key is not None:
+        mk_hmac = a.mongrel_kv_hmac_key.encode("utf-8")
+    elif a.mongrel_kv_hmac_key_file:
+        try:
+            mk_hmac = mongrelkv_srv.load_hmac_key_file(a.mongrel_kv_hmac_key_file)
+        except mongrelkv_srv.MongrelKVRequestError as exc:
+            raise SystemExit(f"[strata] MongrelKV HMAC key file error: {exc}") from None
+    elif isinstance(cfg.get("mongrel_kv_hmac_key"), str) and cfg["mongrel_kv_hmac_key"]:
+        mk_hmac = cfg["mongrel_kv_hmac_key"].encode("utf-8")
+    mk_dirs = tuple(a.enable_mongrel_kv_dir or cfg.get("mongrel_kv_dirs") or ())
+    mk_fold = (None if a.mongrel_kv_expected_oscar_rv_folded is None
+               else a.mongrel_kv_expected_oscar_rv_folded == "true")
+    mk_policy = mongrelkv_srv.MongrelKVPolicy(
+        allowed_dirs=mk_dirs,
+        allow_inline_pages=bool(a.mongrel_kv_allow_inline or cfg.get("mongrel_kv_allow_inline") is True),
+        max_inline_bytes=max(1, min(int(a.mongrel_kv_max_inline_bytes), mongrelkv_srv.MAX_PAGE_BYTES)),
+        hmac_key=mk_hmac,
+        hmac_key_file=a.mongrel_kv_hmac_key_file or None,
+        require_hmac=bool(a.mongrel_kv_require_hmac or cfg.get("mongrel_kv_require_hmac") is True),
+        expected_system_prompt_sha256=a.mongrel_kv_system_prompt_sha256 or cfg.get("mongrel_kv_system_prompt_sha256"),
+        require_system_prompt_sha256=bool(a.mongrel_kv_require_system_prompt_sha256 or cfg.get("mongrel_kv_require_system_prompt_sha256") is True),
+        expected_base_fingerprint=a.mongrel_kv_base_fingerprint or cfg.get("mongrel_kv_base_fingerprint"),
+        require_base_fingerprint=bool(a.mongrel_kv_require_base_fingerprint or cfg.get("mongrel_kv_require_base_fingerprint") is True),
+        expected_is_oscar_rv_folded=mk_fold,
+        expected_model_fingerprint=a.mongrel_kv_model_fingerprint or cfg.get("mongrel_kv_model_fingerprint"),
+        expected_tokenizer_fingerprint=a.mongrel_kv_tokenizer_fingerprint or cfg.get("mongrel_kv_tokenizer_fingerprint"),
+        expected_adapter_fingerprint=a.mongrel_kv_adapter_fingerprint or cfg.get("mongrel_kv_adapter_fingerprint"),
+        immutable_page_cache=bool(a.mongrel_kv_immutable_page_cache or cfg.get("mongrel_kv_immutable_page_cache") is True),
+        strict_disk_reverify=bool(a.mongrel_kv_strict_disk_reverify or cfg.get("mongrel_kv_strict_disk_reverify") is True),
+    )
+    if mk_policy.enabled:
+        model_dir_cand = None
+        args_list = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+        for idx, tok_arg in enumerate(args_list):
+            if tok_arg == "--pack" and idx + 1 < len(args_list):
+                raw_p = str(args_list[idx + 1])
+                model_dir_cand = raw_p if os.path.isabs(raw_p) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", raw_p))
+                break
+        if not model_dir_cand and isinstance(cfg.get("model_dir"), str) and cfg["model_dir"]:
+            raw_p = cfg["model_dir"]
+            model_dir_cand = raw_p if os.path.isabs(raw_p) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", raw_p))
+        try:
+            mongrelkv_srv.apply_model_dir_base_fingerprint(model_dir_cand, mk_policy)
+        except mongrelkv_srv.MongrelKVRequestError as exc:
+            raise SystemExit(f"[strata] MongrelKV base fingerprint policy error: {exc}") from None
     lazy = False
     if a.engine == "strata":
         if not cfg:
@@ -14894,13 +15131,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except split_mod.SplitConfigError as e:
             raise SystemExit(f"[strata] config {e}")
         refresh_qwen4_gguf_profile(cfg, env)
-        extra_args = [*(effort_end or []), *loop_think]
+        _is_strata_main = not (
+            bool(split) or hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg)
+            or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg) or dsv41_kind.is_dsv41(cfg)
+        )
+        mk_engine_args = mk_policy.to_engine_args() if (_is_strata_main and mk_policy.enabled) else []
+        extra_args = [*(effort_end or []), *loop_think, *mk_engine_args]
         if groups:
             engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)
         elif split:
             engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline)
         else:
-            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            engine = start_engine_or_fallback(cfg, exe, [*(effort_end or []), *mk_engine_args], env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         # #12278: if first-start N8 rollback switched away from a broken engine version, switch any vision reader
         # that came from the rolled-back-from folder over to the rolled-back package too.
         _rb_info = getattr(engine, "_unproven_rollback", None)
@@ -14959,6 +15201,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata" and hy4_backend not in ("hip", "sycl"):
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
     svc.offline = a.offline
+    svc.mongrelkv_policy = mk_policy
+    svc.mongrelkv_route_cache = mongrelkv_srv.MongrelKVRouteCache.from_policy(mk_policy)
     # Opt-in OpenCC Simplified<->Traditional output & tool-display filter: --opencc / config "opencc" / $STRATA_OPENCC / opencc.txt.
     cfg_opencc = cfg.get("opencc")
     opencc_spec = (

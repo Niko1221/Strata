@@ -70,6 +70,10 @@
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
+#ifdef STRATA_HAVE_MONGRELKV
+#include "strata/core/mongrelkv.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
+#endif
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/lookup_default.hpp"
@@ -1876,6 +1880,9 @@ struct Options {
     bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+#endif
+#ifdef STRATA_HAVE_MONGRELKV
+    strata::core::MongrelKvPolicy mongrelkv;   ///< Mindfall MongrelKV fail-closed security policy (disabled by default)
 #endif
 };
 
@@ -5522,6 +5529,64 @@ int main(int argc, char** argv) {
         else if (a == "--no-publish-kernel") o.no_publish_kernel = true;
         else if (a == "--no-fused-gdn") o.no_fused_gdn = true;
         else if (a == "--no-fast-select") o.no_fast_select = true;
+#ifdef STRATA_HAVE_MONGRELKV
+        else if (a == "--enable-mongrel-kv-dir") o.mongrelkv.allowed_dirs.push_back(next("--enable-mongrel-kv-dir"));
+        else if (a == "--mongrel-kv-allow-inline") o.mongrelkv.allow_inline_pages = true;
+        else if (a == "--mongrel-kv-max-inline-bytes") {
+            const long long v = std::atoll(next("--mongrel-kv-max-inline-bytes"));
+            if (v <= 0) { std::fprintf(stderr, "strata generate: --mongrel-kv-max-inline-bytes needs N > 0\n"); return 2; }
+            o.mongrelkv.max_inline_bytes = (size_t) std::min<unsigned long long>((unsigned long long) v, 256ull * 1024ull * 1024ull);
+        }
+        else if (a == "--mongrel-kv-hmac-key") {
+            o.mongrelkv.hmac_key = next("--mongrel-kv-hmac-key");
+            o.mongrelkv.require_hmac = true;
+        }
+        else if (a == "--mongrel-kv-hmac-key-file") {
+            const std::string p = next("--mongrel-kv-hmac-key-file");
+            std::string raw, kf_err;
+            if (strata::core::mongrelkv_read_hmac_key_file(p, raw, kf_err) != strata::core::MongrelKvStatus::Ok) {
+                std::fprintf(stderr, "strata generate: %s\n", kf_err.c_str());
+                return 2;
+            }
+            o.mongrelkv.hmac_key = std::move(raw);
+        }
+        else if (a == "--mongrel-kv-require-hmac") o.mongrelkv.require_hmac = true;
+        else if (a == "--mongrel-kv-system-prompt-sha256") o.mongrelkv.expected_system_prompt_sha256 = next("--mongrel-kv-system-prompt-sha256");
+        else if (a == "--mongrel-kv-require-system-prompt-sha256") o.mongrelkv.require_system_prompt_sha256 = true;
+        else if (a == "--mongrel-kv-base-fingerprint") o.mongrelkv.expected_base_fingerprint = next("--mongrel-kv-base-fingerprint");
+        else if (a == "--mongrel-kv-require-base-fingerprint") o.mongrelkv.require_base_fingerprint = true;
+        else if (a == "--mongrel-kv-expected-oscar-rv-folded") {
+            const std::string v = next("--mongrel-kv-expected-oscar-rv-folded");
+            if (v != "true" && v != "false") { std::fprintf(stderr, "strata generate: --mongrel-kv-expected-oscar-rv-folded takes true or false\n"); return 2; }
+            o.mongrelkv.check_is_oscar_rv_folded = true;
+            o.mongrelkv.expected_is_oscar_rv_folded = (v == "true");
+        }
+        else if (a == "--mongrel-kv-model-fingerprint") o.mongrelkv.expected_model_fingerprint = next("--mongrel-kv-model-fingerprint");
+        else if (a == "--mongrel-kv-tokenizer-fingerprint") o.mongrelkv.expected_tokenizer_fingerprint = next("--mongrel-kv-tokenizer-fingerprint");
+        else if (a == "--mongrel-kv-adapter-fingerprint") o.mongrelkv.expected_adapter_fingerprint = next("--mongrel-kv-adapter-fingerprint");
+        else if (a == "--mongrel-kv-immutable-page-cache") o.mongrelkv.immutable_page_cache = true;
+        else if (a == "--mongrel-kv-strict-disk-reverify") o.mongrelkv.strict_disk_reverify = true;
+        else if (a == "--mongrel-kv-cache-max-bytes") {
+            const long long v = std::atoll(next("--mongrel-kv-cache-max-bytes"));
+            if (v < 0) { std::fprintf(stderr, "strata generate: --mongrel-kv-cache-max-bytes needs N >= 0\n"); return 2; }
+            o.mongrelkv.hydrated_cache_max_bytes = (size_t) v;
+        }
+        else if (a == "--mongrel-kv-cache-max-entries") {
+            const long long v = std::atoll(next("--mongrel-kv-cache-max-entries"));
+            if (v < 0) { std::fprintf(stderr, "strata generate: --mongrel-kv-cache-max-entries needs N >= 0\n"); return 2; }
+            o.mongrelkv.hydrated_cache_max_entries = (size_t) v;
+        }
+        else if (a == "--mongrel-kv-gpu-cache-max-bytes") {
+            const long long v = std::atoll(next("--mongrel-kv-gpu-cache-max-bytes"));
+            if (v < 0) { std::fprintf(stderr, "strata generate: --mongrel-kv-gpu-cache-max-bytes needs N >= 0\n"); return 2; }
+            o.mongrelkv.gpu_cache_max_bytes = (size_t) v;
+        }
+        else if (a == "--mongrel-kv-gpu-cache-max-entries") {
+            const long long v = std::atoll(next("--mongrel-kv-gpu-cache-max-entries"));
+            if (v < 0) { std::fprintf(stderr, "strata generate: --mongrel-kv-gpu-cache-max-entries needs N >= 0\n"); return 2; }
+            o.mongrelkv.gpu_cache_max_entries = (size_t) v;
+        }
+#endif
         else {
             // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
             // tokens would look like a working run.
@@ -5531,6 +5596,16 @@ int main(int argc, char** argv) {
         }
         }
     }
+#ifdef STRATA_HAVE_MONGRELKV
+    if (o.mongrelkv.enabled() && !o.pack.empty()) {
+        std::string mk_fp_err;
+        if (strata::core::mongrelkv_apply_model_dir_base_fingerprint(o.pack, o.mongrelkv, mk_fp_err) !=
+            strata::core::MongrelKvStatus::Ok) {
+            std::fprintf(stderr, "strata generate: %s\n", mk_fp_err.c_str());
+            return 2;
+        }
+    }
+#endif
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
         // STRATA_RESIDENT_HEADROOM_GIB is set (that value wins).
@@ -21898,6 +21973,8 @@ int main(int argc, char** argv) {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+        bool live_mongrel_kv_isolated = false;
+        std::string live_cache_salt;
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
@@ -22568,6 +22645,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_Q4_LITE
             bool aside = false;                           ///< a side request's conversation: parked only where it costs no long one its place
 #endif
+            std::string cache_salt;                       ///< per-tenant/request prefix-cache partition (empty: default)
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -22809,9 +22887,9 @@ int main(int argc, char** argv) {
                                  src.ids.size(), src.checks.size(), conversations.size(),
                                  conversations.debug_supersede(src.ids, src.imgs, src.checks, src.cvec).c_str());
 #ifdef STRATA_WITH_LOOP
-                older.take(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key);
+                older.take(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key, src.cache_salt);
 #else
-                older.take(src.ids, src.imgs, src.checks, src.cvec, &gone);
+                older.take(src.ids, src.imgs, src.checks, src.cvec, &gone, 0, src.cache_salt);
 #endif
                 // With an SSD tier the copies in RAM wait until the new snapshot is safe (without one they go now)
                 if (!spill_direct) drop_older(older.release());
@@ -22824,9 +22902,9 @@ int main(int argc, char** argv) {
                                  conversations.debug_supersede(src.ids, src.imgs, src.checks, src.cvec).c_str());
                 std::vector<size_t> gone;
 #ifdef STRATA_WITH_LOOP
-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key);
+                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key, src.cache_salt);
 #else
-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone);
+                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.cache_salt);
 #endif
                 if (dropped)
                     std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
@@ -22882,9 +22960,9 @@ int main(int argc, char** argv) {
             // a batch slot's image carries no retained K/V (it describes the main session's conversation), and the
             // main session's stays retained for its own park
 #ifdef STRATA_WITH_LOOP
-            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.loop_key)   // never another conversation's K/V
+            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.loop_key, src.cache_salt)   // never another conversation's K/V
 #else
-            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids)   // never another conversation's K/V
+            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.cache_salt)   // never another conversation's K/V
 #endif
                                         : strata::core::ConversationKvReuse{};
             if (retained_n > 0 && reuse.unchanged_tokens < retained_n)
@@ -23259,6 +23337,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_Q4_LITE
                 image.aside = src.aside;   // put() and later evictions go by this mark
 #endif
+                image.cache_salt = src.cache_salt;
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     const strata::core::OnDevice on(extra_dev(k));
@@ -23272,6 +23351,7 @@ int main(int argc, char** argv) {
                     if (!strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], snap_g, draft_of(k), err,
                             std::move(stage_reuse[k]), &reused_bytes))
                         return false;
+                    part.cache_salt = src.cache_salt;
                     image.stage_images.push_back(std::move(part));
                 }
                 auto mem_after = strata::core::sample_host_memory();
@@ -23393,7 +23473,7 @@ int main(int argc, char** argv) {
         };
         auto park_current_body = [&](size_t held) -> bool {
             if (batch_direct_slot) return true;   // slot sessions are parked via park_slot(direct_slot) before overwrite
-            if ((!conversations.enabled() && !spill_direct) || !live_ok || live.empty()) return true;
+            if ((!conversations.enabled() && !spill_direct) || !live_ok || live.empty() || live_mongrel_kv_isolated) return true;
             const size_t n_st = stages.size();
 #ifdef STRATA_WITH_LOOP
             ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
@@ -23401,7 +23481,8 @@ int main(int argc, char** argv) {
             ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
 #endif
                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
-                           draft_stage_kv(n_st ? n_st - 1 : 0, n_st, mtp_first, use_mtp, mtp.kv_state()), true, ""};
+                           draft_stage_kv(n_st ? n_st - 1 : 0, n_st, mtp_first, use_mtp, mtp.kv_state()), true, "", false};
+            src.cache_salt = live_cache_salt;
             for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
 #ifdef STRATA_Q4_TP2
             if (tp2_active) src.stage_sessions.push_back(&ss1);
@@ -23422,7 +23503,7 @@ int main(int argc, char** argv) {
         // held in place (side_preserve) comes back and overwrites it.  Its next turn then continues from here instead of
         // reading the whole prompt from token 0.
         auto park_aside = [&] {
-            if (!conversations.enabled() || !live_ok || live.empty()) return;   // no cache, or no valid state to park
+            if (!conversations.enabled() || !live_ok || live.empty() || live_mongrel_kv_isolated) return;   // no cache, or no valid state to park
             // What to park: the session as it stands.  with_reuse is false because the K/V retained from the last park
             // belongs to the long conversation: it must be neither used for this image nor replaced by it.
 #ifdef STRATA_WITH_LOOP
@@ -23432,6 +23513,7 @@ int main(int argc, char** argv) {
 #endif
                            use_mtp ? &mtp.kv_state() : nullptr, nullptr, /*with_reuse=*/false, " (a side request)",
                            /*to_disk=*/false, /*aside=*/true};
+            src.cache_salt = live_cache_salt;
             // Best effort: a failure costs this conversation's reuse and nothing else.  It is logged, and `err` is cleared so
             // that nothing after this takes it for an error of its own.
             std::string why;
@@ -23453,7 +23535,8 @@ int main(int argc, char** argv) {
                 spill_live_key = 0;
 #endif
                 if (deadline && Clock::now() >= *deadline) return false;
-                if ((!conversations.enabled() && !spill_direct) || !live_ok || live.empty() || !conversations.wants((int64_t) live.size())) return false;
+                if ((!conversations.enabled() && !spill_direct) || !live_ok || live.empty() || live_mongrel_kv_isolated ||
+                    !live_cache_salt.empty() || !conversations.wants((int64_t) live.size())) return false;
 #ifdef STRATA_WITH_LOOP
                 const uint64_t key = spill_key_of(live, live_imgs, cvec_cached, loop_key_cached);
 #else
@@ -26514,8 +26597,62 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         hip_win_check_shared_spillover("after load", true, true);
 #endif
+#ifdef STRATA_HAVE_MONGRELKV
+        if (o.mongrelkv.enabled()) {
+            strata::core::mongrelkv_warmup();
+            std::printf("READY %lld stop hold holdb mongrel_kv\n", (long long) o.max_context);
+        } else
+#endif
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
+#ifdef STRATA_HAVE_MONGRELKV
+        strata::core::MongrelKvHydratedCache mk_hydrated_cache(
+            o.mongrelkv.hydrated_cache_max_bytes,
+            o.mongrelkv.hydrated_cache_max_entries);
+        struct MkGpuOpsCtx {
+            cudaStream_t stream = nullptr;
+        } mk_gpu_ctx{main_stream};
+        strata::core::MongrelKvDeviceOps mk_gpu_ops{};
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+        if (o.mongrelkv.enabled() && o.mongrelkv.gpu_cache_max_bytes > 0u && o.mongrelkv.gpu_cache_max_entries > 0u) {
+            mk_gpu_ops.user = &mk_gpu_ctx;
+            mk_gpu_ops.alloc_fn = [](size_t bytes, void*) -> void* {
+                void* ptr = nullptr;
+                if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return nullptr;
+                }
+                return ptr;
+            };
+            mk_gpu_ops.free_fn = [](void* ptr, size_t, void*) noexcept {
+                if (ptr != nullptr) {
+                    (void) cudaFree(ptr);
+                    (void) cudaGetLastError();
+                }
+            };
+            mk_gpu_ops.copy_d2d_fn = [](void* dst, const void* src, size_t bytes, void* user) -> bool {
+                const auto* ctx = static_cast<const MkGpuOpsCtx*>(user);
+                if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, ctx->stream) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                return true;
+            };
+            mk_gpu_ops.free_mem_fn = [](void*) -> size_t {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return 0;
+                }
+                return fb;
+            };
+        }
+#endif
+        strata::core::MongrelKvGpuHydratedCache mk_gpu_cache(
+            mk_gpu_ops,
+            o.mongrelkv.gpu_cache_max_bytes,
+            o.mongrelkv.gpu_cache_max_entries);
+#endif
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
@@ -27078,6 +27215,7 @@ int main(int argc, char** argv) {
             int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
             Clock::time_point co_until_time{};
             bool cvec = true;              ///< the control vector setting `ids` were read with
+            std::string cache_salt;        ///< prefix-cache partition salt `ids` were read with
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
@@ -28065,16 +28203,28 @@ int main(int argc, char** argv) {
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
-            const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
+            const bool in_main = live_ok && cvec_cached == sl.cvec && live_cache_salt == sl.cache_salt && prefix_of(live) &&
                                  imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
-            if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
+#ifdef STRATA_WITH_LOOP
+            if (in_main || conversations.holds(sl.ids, {}, sl.cvec, 0, sl.cache_salt)) return;
+#else
+            if (in_main || conversations.holds(sl.ids, {}, sl.cvec, sl.cache_salt)) return;
+#endif
             if (o.conversation_cache_park_gain > 0 && !sl.partial) {
-                const size_t park_held = conversations.parked_prefix_tokens(sl.ids, {}, sl.checks, sl.cvec);
+#ifdef STRATA_WITH_LOOP
+                const size_t park_held = conversations.parked_prefix_tokens(sl.ids, {}, sl.checks, sl.cvec, 0, sl.cache_salt);
+#else
+                const size_t park_held = conversations.parked_prefix_tokens(sl.ids, {}, sl.checks, sl.cvec, sl.cache_salt);
+#endif
                 if (strata::program::conv_cache::park_gain_skip((int64_t) sl.ids.size(), park_held,
                                                                 o.conversation_cache_park_gain, sl.partial))
                     return;
             }
-            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
+#ifdef STRATA_WITH_LOOP
+            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec, 0, sl.cache_salt)) {
+#else
+            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec, sl.cache_salt)) {
+#endif
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
@@ -28116,7 +28266,8 @@ int main(int argc, char** argv) {
 #endif
                            (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
                            batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
-                           " from slot " + std::to_string(b)};
+                           " from slot " + std::to_string(b), false};
+            src.cache_salt = sl.cache_salt;
             for (size_t k = 1; k < bslot_ss.size(); ++k) src.stage_sessions.push_back(bslot_ss[k][(size_t) b].get());
             try {
                 if (park_source(src, 0)) return;
@@ -31995,6 +32146,7 @@ int main(int argc, char** argv) {
                 const strata::core::QsaState* draft0 = (use_mtp && (n_st == 0 || mtp_first)) ? &mtp.kv_state() : nullptr;
                 auto draft_of = [&](size_t k) -> const strata::core::QsaState* { return draft_stage_kv(k, n_st, mtp_first, use_mtp, mtp.kv_state()); };
                 if (save) {
+                    if (live_mongrel_kv_isolated) { refuse("MongrelKV-isolated sessions cannot be saved to disk"); continue; }
                     if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
                     size_t bytes = 0, kept = 0;
                     double capture_ms = 0;
@@ -32284,6 +32436,8 @@ int main(int argc, char** argv) {
                     loop_key_cached = image.loop_key;
 #endif
                     live_ok = true;
+                    live_mongrel_kv_isolated = false;
+                    live_cache_salt.clear();
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
                         const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
@@ -32378,6 +32532,14 @@ int main(int argc, char** argv) {
             // slot_read=1 (BGEN): the server takes DONE and BADM without a token, so the turn may be read in its slot
             // (STRATA_SLOT_READ, below).  Absent = the admission's first token on the main sessions, as before.
             bool req_slot_read = false;
+            // Mindfall MongrelKV per-request GEN keys (fail-closed when present; zero cost when absent).
+            bool req_mk_any = false;
+            std::string req_mk_path, req_mk_b64, req_mk_tenant = "default", req_mk_sha256, req_cache_salt;
+            long long req_mk_pos_offset = 0;
+            bool req_mk_has_crc32 = false;
+            uint32_t req_mk_crc32 = 0;
+            bool req_mk_parse_err = false;
+            std::string req_mk_parse_msg;
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -32450,6 +32612,52 @@ int main(int argc, char** argv) {
                             if (*qe != ',' && *qe != '\0') { req_img_keys.clear(); break; }
                         }
                     }
+                    else if (key == "mongrel_kv_path") { req_mk_any = true; req_mk_path = tok.substr(eq + 1); }
+                    else if (key == "mongrel_kv_b64") { req_mk_any = true; req_mk_b64 = tok.substr(eq + 1); }
+                    else if (key == "mongrel_kv_pos_offset") {
+                        req_mk_any = true;
+                        char* pe2 = nullptr;
+                        req_mk_pos_offset = std::strtoll(tok.c_str() + eq + 1, &pe2, 10);
+                        if (pe2 == tok.c_str() + eq + 1 || *pe2 != '\0' || req_mk_pos_offset < 0) {
+                            req_mk_parse_err = true;
+                            req_mk_parse_msg = "invalid mongrel_kv_pos_offset";
+                        }
+                    }
+                    else if (key == "mongrel_kv_tenant") { req_mk_any = true; req_mk_tenant = tok.substr(eq + 1); }
+                    else if (key == "mongrel_kv_crc32") {
+                        req_mk_any = true;
+                        const std::string v = tok.substr(eq + 1);
+                        uint32_t parsed_crc = 0u;
+#ifdef STRATA_HAVE_MONGRELKV
+                        const bool crc_ok = strata::core::mongrelkv_parse_crc32_hex(v, parsed_crc);
+#else
+                        bool crc_ok = false;
+                        if (!v.empty()) {
+                            std::string_view sv(v);
+                            if (sv.size() >= 2u && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X')) sv.remove_prefix(2u);
+                            if (!sv.empty() && sv.size() <= 8u) {
+                                crc_ok = true;
+                                for (char c : sv) {
+                                    uint32_t nib = 0u;
+                                    if (c >= '0' && c <= '9') nib = (uint32_t) (c - '0');
+                                    else if (c >= 'a' && c <= 'f') nib = (uint32_t) (c - 'a' + 10);
+                                    else if (c >= 'A' && c <= 'F') nib = (uint32_t) (c - 'A' + 10);
+                                    else { crc_ok = false; break; }
+                                    parsed_crc = (parsed_crc << 4u) | nib;
+                                }
+                            }
+                        }
+#endif
+                        if (!crc_ok) {
+                            req_mk_parse_err = true;
+                            req_mk_parse_msg = "invalid mongrel_kv_crc32";
+                        } else {
+                            req_mk_has_crc32 = true;
+                            req_mk_crc32 = parsed_crc;
+                        }
+                    }
+                    else if (key == "mongrel_kv_sha256") { req_mk_any = true; req_mk_sha256 = tok.substr(eq + 1); }
+                    else if (key == "cache_salt") { req_cache_salt = tok.substr(eq + 1); }
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
@@ -32522,6 +32730,158 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            std::shared_ptr<const strata::core::SavedConversation> req_mk_conv;
+            std::string req_mk_gpu_key;
+            if (req_mk_any) {
+                req_ckpt = 0;   // MongrelKV-injected sessions are never checkpointed or parked
+#ifndef STRATA_HAVE_MONGRELKV
+                (void) req_mk_parse_err; (void) req_mk_parse_msg; (void) req_mk_pos_offset;
+                (void) req_mk_has_crc32; (void) req_mk_crc32; (void) req_mk_gpu_key;
+                std::printf("ERR mongrel_kv:unsupported_architecture: this strata binary was built without MongrelKV support\n");
+                std::fflush(stdout);
+                continue;
+#else
+                if (req_mk_parse_err) {
+                    std::printf("ERR mongrel_kv:invalid_request: %s\n", req_mk_parse_msg.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (!o.mongrelkv.enabled()) {
+                    std::printf("ERR mongrel_kv:disabled: MongrelKV is disabled; start strata with --enable-mongrel-kv-dir\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (geni || !stages.empty() || multi_gpu || admit_slot >= 0 || o.batch > 0) {
+                    std::printf("ERR mongrel_kv:unsupported_architecture: MongrelKV hydration requires single-device non-batch text GEN mode\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (req_mk_path.empty() == req_mk_b64.empty()) {
+                    std::printf("ERR mongrel_kv:invalid_request: specify exactly one of mongrel_kv_path or mongrel_kv_b64\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (ss.qsa_alloc <= 0 || !ss.qsa_states) {
+                    std::printf("ERR mongrel_kv:unsupported_architecture: active Strata session has no QSA state\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                const auto& qst0 = ss.qsa_states[(size_t) ss.qsa_ord0];
+#if defined(STRATA_KV_FP8)
+                const bool kv_fp8_on = qst0.kv_int8 && strata::kernels::kv_fp8_enabled();
+#else
+                const bool kv_fp8_on = false;
+#endif
+                if (qst0.kv_hybrid || qst0.kv_q4 || qst0.kv_rot || qst0.idx_pooled_f16 ||
+                    qst0.kv_ring_cells > 0 || kv_fp8_on || strata::memory::snapshot_tag(qst0.storage) != 0) {
+                    std::printf("ERR mongrel_kv:unsupported_architecture: Strata MongrelKV MHSP requires --kv fp16 or non-rotated --kv int8\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (use_mtp) {
+                    const auto& mqst = mtp.kv_state();
+#if defined(STRATA_KV_FP8)
+                    const bool mtp_kv_fp8_on = mqst.kv_int8 && strata::kernels::kv_fp8_enabled();
+#else
+                    const bool mtp_kv_fp8_on = false;
+#endif
+                    if (mqst.kv_hybrid || mqst.kv_q4 || mqst.kv_rot || mqst.idx_pooled_f16 ||
+                        mqst.kv_ring_cells > 0 || mtp_kv_fp8_on ||
+                        strata::memory::snapshot_tag(mqst.storage) != 0 || mqst.kv_int8 != qst0.kv_int8) {
+                        std::printf("ERR mongrel_kv:unsupported_architecture: Strata MongrelKV MHSP requires MTP KV format matching --kv fp16 or non-rotated --kv int8\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                }
+                strata::core::MongrelKvLoadRequest mk_req;
+                mk_req.is_inline = !req_mk_b64.empty();
+                mk_req.page_path = req_mk_path;
+                mk_req.pos_offset = req_mk_pos_offset;
+                mk_req.tenant_id = req_mk_tenant;
+                mk_req.check_crc32 = req_mk_has_crc32;
+                mk_req.expected_crc32 = req_mk_crc32;
+                mk_req.expected_sha256 = req_mk_sha256;
+                std::string mk_err;
+                if (mk_req.is_inline) {
+                    if (!strata::core::mongrelkv_base64_decode(req_mk_b64, o.mongrelkv.max_inline_bytes,
+                                                               mk_req.inline_bytes, mk_err)) {
+                        std::printf("ERR mongrel_kv:invalid_request: %s\n", mk_err.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                }
+
+                strata::bridge::HybridGeometry hgeom{};
+                hgeom.n_layers = (uint32_t) g.n_layers;
+                hgeom.n_gdn = (uint32_t) g.n_gdn_layers();
+                hgeom.n_qsa = (uint32_t) g.n_qsa_layers();
+                hgeom.gdn_hk = (uint32_t) g.ssm_k_heads;
+                hgeom.gdn_hv = (uint32_t) g.ssm_v_heads;
+                hgeom.gdn_dk = (uint32_t) g.ssm_state_size;
+                hgeom.gdn_dv = (uint32_t) g.ssm_state_size;
+                hgeom.conv_channels = (uint32_t) g.ssm_conv_channels;
+                hgeom.conv_hist = (uint32_t) (g.ssm_d_conv > 0 ? g.ssm_d_conv - 1 : 3);
+                hgeom.qsa_kv_heads = (uint32_t) g.n_head_kv;
+                hgeom.qsa_head_dim = (uint32_t) g.head_dim;
+                hgeom.rope_dims = (uint32_t) g.n_rot;
+                hgeom.idx_dim = (uint32_t) g.idx_key_dim;
+                hgeom.idx_block = (uint32_t) g.idx_block;
+                hgeom.d_embed = (uint32_t) g.n_embd;
+                hgeom.vocab = (uint32_t) n_vocab;
+                hgeom.ple_hist = (uint32_t) strata::kernels::NG_HIST;
+                hgeom.qsa_interval = (uint32_t) g.qsa_interval;
+
+                strata::core::Qwen4MhspOptions mhsp_opts;
+                mhsp_opts.gdn_state_row_head_col = true;
+#if defined(STRATA_GDN_PAIR_GROUPED)
+                mhsp_opts.gdn_pairing_tiled = false;
+#else
+                mhsp_opts.gdn_pairing_tiled = true;
+#endif
+                mhsp_opts.ple_hc_dim = (uint32_t) strata::kernels::NG_HC_DIM;
+                mhsp_opts.ple_conv_k = (uint32_t) strata::kernels::PLE_CONV_KERNEL;
+                mhsp_opts.ple_ngram = (uint32_t) strata::kernels::NGRAM_SIZE;
+                mhsp_opts.expect_ple_state = (ss.ple_hist != nullptr);
+                mhsp_opts.has_mtp = use_mtp;
+                mhsp_opts.verify_prefix_token_sha256 = true;
+                mhsp_opts.kv_page_size = strata::kernels::qsa_real_shapes().page_size;
+                mhsp_opts.target_kv_format = qst0.kv_int8 ? 1 : 0;
+                mhsp_opts.has_model_geometry_key = true;
+                mhsp_opts.model_geometry_key = {
+                    g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_k_heads,
+                    g.ssm_v_heads, g.ssm_d_conv, g.ssm_conv_channels, g.ssm_value_dim,
+                    g.n_head, g.n_head_kv, g.head_dim, g.idx_q_heads, g.idx_key_dim,
+                    g.hc, g.hc_lr, g.n_expert, g.n_ff};
+
+                std::shared_ptr<const strata::core::SavedConversation> mk_conv_ptr;
+                strata::core::MongrelKvVerifiedMeta mk_verified;
+                strata::core::Qwen4MhspHydrationMeta mk_meta;
+                const auto hst = mk_hydrated_cache.hydrate_mhsp_cached(
+                    o.mongrelkv, mk_req, hgeom, mhsp_opts,
+                    mk_conv_ptr, mk_verified, mk_meta, mk_err);
+                if (hst != strata::core::MongrelKvStatus::Ok || !mk_conv_ptr) {
+                    std::printf("ERR mongrel_kv:%s: %s\n", strata::core::mongrelkv_status_name(hst), mk_err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if ((int64_t) mk_conv_ptr->live.ids.size() >= n ||
+                    !std::equal(mk_conv_ptr->live.ids.begin(), mk_conv_ptr->live.ids.end(), ids.begin(),
+                                [](int32_t a, int64_t b) { return (int64_t) a == b; })) {
+                    std::printf("ERR mongrel_kv:invalid_request: prompt tokens must begin with the MHSP prefix plus >= 1 suffix token\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                char mk_crc_buf[16];
+                std::snprintf(mk_crc_buf, sizeof(mk_crc_buf), "%08x", mk_verified.crc32);
+                req_mk_gpu_key = req_mk_tenant + "|" + mk_verified.sha256_hex + "|" + mk_crc_buf + "|" +
+                                 strata::core::mongrelkv_policy_digest(o.mongrelkv) + "|fmt=" +
+                                 std::to_string(mhsp_opts.target_kv_format) + "|mtp=" +
+                                 std::to_string(use_mtp ? 1 : 0) + "|upto=" +
+                                 std::to_string(mk_conv_ptr->live.ids.size());
+                // Snapshot geometry/capacity is validated against active_ss(0) after kvg_ensure() below.
+                req_mk_conv = std::move(mk_conv_ptr);
+#endif
+            }
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -32951,12 +33311,24 @@ int main(int argc, char** argv) {
                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
             }
+            // Any prior MongrelKV-isolated live session MUST be dropped before cache lookup/parking
+            // so standard requests never reuse, park, or alias a single cell of isolated state.
+            if (live_mongrel_kv_isolated) {
+                live_ok = false;
+                live.clear();
+                live_imgs.clear();
+                checks.clear();
+                live_mongrel_kv_isolated = false;
+                live_cache_salt.clear();
+            }
             int64_t resume = 0;
             bool from_live = false;
 #ifdef STRATA_WITH_LOOP
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
+            if (!req_mk_conv && o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached &&
+                req_cache_salt == live_cache_salt) {
 #else
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
+            if (!req_mk_conv && o.prompt_cache > 0 && want_cvec == cvec_cached &&
+                req_cache_salt == live_cache_salt) {
 #endif
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks)
@@ -32972,12 +33344,14 @@ int main(int argc, char** argv) {
             int lent_slot = -1;
             int64_t moved_in = -1;
 #ifdef STRATA_WITH_LOOP
-            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached && live_ok)
+            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached &&
+                req_cache_salt == live_cache_salt && live_ok)
 #else
-            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && live_ok)
+            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached &&
+                req_cache_salt == live_cache_salt && live_ok)
 #endif
                 for (int b = 0; b < (int) bs.size(); ++b) {
-                    if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].tainted) continue;   // (#879)
+                    if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].cache_salt != req_cache_salt || bs[(size_t) b].tainted) continue;   // (#879)
                     for (const ConvCheckpoint& c : bs[(size_t) b].checks) {
                         const int64_t L = (int64_t) c.ids.size();
                         if (L > resume && L <= (int64_t) live.size() && starts_with(c.ids, c.imgs) &&
@@ -33004,7 +33378,7 @@ int main(int argc, char** argv) {
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
-            if (o.prompt_cache > 0 && req_imgs.empty())
+            if (!req_mk_conv && o.prompt_cache > 0 && req_imgs.empty())
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
                     const bool idle_source = !sl.active && sl.cached;
@@ -33012,7 +33386,7 @@ int main(int argc, char** argv) {
                     // takes the main layers' cells, so the main drafter would keep another conversation's below it)
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
-                    if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
+                    if (sl.cvec != want_cvec || sl.cache_salt != req_cache_salt || !(idle_source || active_source)) continue;
                     if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
                         slot_source = b;
                         slot_tokens = (int64_t) sl.ids.size();
@@ -33060,9 +33434,9 @@ int main(int argc, char** argv) {
                 }
             }
 #ifdef STRATA_WITH_LOOP
-            auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);   // (found again when the SSD read evicts)
+            auto parked = req_mk_conv ? strata::core::ConversationCache::Match{} : conversations.best(ids, req_imgs, want_cvec, want_loop_key, req_cache_salt);   // (found again when the SSD read evicts)
 #else
-            auto parked = conversations.best(ids, req_imgs, want_cvec);   // (found again when the SSD read evicts)
+            auto parked = req_mk_conv ? strata::core::ConversationCache::Match{} : conversations.best(ids, req_imgs, want_cvec, req_cache_salt);   // (found again when the SSD read evicts)
 #endif
             // STRATA_SLOT_READ (opt-in, requested with slot_read=1; the server takes DONE and BADM without
             // a token): the next turn of an idle slot's conversation is read IN that slot, in ordinary batch MTP
@@ -33148,11 +33522,13 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> held = std::move(sl.ids);
                     held.resize((size_t) rd_from);
                     const bool held_cvec = sl.cvec;
+                    const std::string held_salt = std::move(sl.cache_salt);
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
+                    sl.cache_salt = held_salt;
                     sl.active = true;
                     sl.cached_tick = ++slot_cache_clock;
                     sl.req_gen = next_batch_gen++;
@@ -33235,7 +33611,7 @@ int main(int argc, char** argv) {
                 o.prompt_cache > 0 && admit_max_new >= 1) {
                 const int b = admit_slot;
                 const BSlot& csl = bs[(size_t) b];
-                if (!csl.active && csl.cached && !csl.partial && csl.cvec == want_cvec &&
+                if (!csl.active && csl.cached && !csl.partial && csl.cvec == want_cvec && csl.cache_salt == req_cache_salt &&
                     (int64_t) csl.ids.size() == n - 1 && starts_with(csl.ids, {})) {
                     BSlot& sl = bs[(size_t) b];
                     const strata::kernels::SamplerParams rd_sp = request_sampling();
@@ -33248,11 +33624,13 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> held = std::move(sl.ids);
                     std::vector<ConvCheckpoint> kept = std::move(sl.checks);
                     const bool held_cvec = sl.cvec;
+                    const std::string held_salt = std::move(sl.cache_salt);
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
+                    sl.cache_salt = held_salt;
                     sl.active = true;
                     sl.cached_tick = ++slot_cache_clock;
                     sl.req_gen = next_batch_gen++;
@@ -33331,19 +33709,15 @@ int main(int argc, char** argv) {
                 if (!fits) continue;
             }
             std::optional<strata::core::SavedConversation> incoming;
-            // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
-            // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
-            // own next turn (ConversationCache::borrows).  Everything else is taken whole, as before.
-            // (a layer split restores whole stage images only, so it never borrows; a batch slot that holds a longer
-            // start of this prompt wins as before)
-            // The SSD tier (P2): a spilled conversation that gives this prompt a longer start than the session, a batch slot and
-            // every RAM entry is read back (the session RESTORE's limits and RAM check); one that does not read back is dropped
-            // and the RAM tier's choice stands.  Never borrowed from (it comes back whole).
             bool from_ssd = false;
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
+            if (req_mk_conv) {
+                taken = strata::core::ConversationCache::Match{SIZE_MAX, (int64_t) req_mk_conv->live.ids.size(), true, 0};
+                from_ssd = true;   // Bypass RAM/SSD/slot lookup, borrow, and swap exchange (zero host copy!)
+            }
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
-            if (spill_writer && stages.empty()) {
+            if (!from_ssd && spill_writer && stages.empty()) {
                 const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
                 int64_t held = 0;
                 spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
@@ -33420,7 +33794,7 @@ int main(int argc, char** argv) {
 #else
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
 #endif
-            if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
+            if (!from_ssd && !req_mk_any && req_cache_salt.empty() && spill.enabled() && spill.size() > 0 && stages.empty()) {
 #ifdef STRATA_WITH_LOOP
                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
 #else
@@ -33600,17 +33974,21 @@ int main(int argc, char** argv) {
 #endif
             if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
-            if (incoming || borrow) slot_source = -1;
+            auto has_any_incoming = [&]() noexcept -> bool { return req_mk_conv != nullptr || incoming.has_value(); };
+            auto any_incoming_ptr = [&]() noexcept -> const strata::core::SavedConversation* {
+                return req_mk_conv ? req_mk_conv.get() : (incoming ? &*incoming : nullptr);
+            };
+            if (has_any_incoming() || borrow) slot_source = -1;
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
             // STRATA_START_PRE: the n-gram rows of the first chunk depend on the token ids alone: gathered from now on, beside the saving and
             // restoring below.  A guess of where the read starts is enough: rows that do not fit it are gathered again as before.
 #ifdef STRATA_Q4_TP2
-            if (strata::core::start_pre_on() && o.batch == 0 && stages.empty() && !multi_gpu && !tp2_active && pf_parts.empty() && !geni && slot_source < 0 &&
+            if (strata::core::start_pre_on() && !req_mk_any && o.batch == 0 && stages.empty() && !multi_gpu && !tp2_active && pf_parts.empty() && !geni && slot_source < 0 &&
 #else
-            if (strata::core::start_pre_on() && o.batch == 0 && stages.empty() && !multi_gpu && pf_parts.empty() && !geni && slot_source < 0 &&
+            if (strata::core::start_pre_on() && !req_mk_any && o.batch == 0 && stages.empty() && !multi_gpu && pf_parts.empty() && !geni && slot_source < 0 &&
 #endif
                 !o.prefill_head_alias) {
-                const int64_t from = incoming || borrow ? taken.tokens : resume;
+                const int64_t from = has_any_incoming() || borrow ? taken.tokens : resume;
                 if (n - 1 - from > o.short_read)
                     sp.prestart_ngram(ids.data() + from, n - 1 - from, from >= 2 ? (int32_t) ids[(size_t) from - 2] : -1,
                                       from >= 1 ? (int32_t) ids[(size_t) from - 1] : -1);
@@ -33650,12 +34028,21 @@ int main(int argc, char** argv) {
                 }
             }
 #ifdef STRATA_Q4_TP2
-            if (incoming && !strata::core::conversation_snapshot_validate(*incoming, active_ss(0), in_snap_g,
+            if (const auto* inc_p = any_incoming_ptr();
+                inc_p && !strata::core::conversation_snapshot_validate(*inc_p, active_ss(0), in_snap_g,
                     use_mtp && (stages.empty() || mtp_first) ? &active_mtp().kv_state() : nullptr, err, in_draft_g)) {
 #else
-            if (incoming && !strata::core::conversation_snapshot_validate(*incoming, active_ss(0), g,
+            if (const auto* inc_p = any_incoming_ptr();
+                inc_p && !strata::core::conversation_snapshot_validate(*inc_p, active_ss(0), g,
                     use_mtp && (stages.empty() || mtp_first) ? &active_mtp().kv_state() : nullptr, err)) {
 #endif
+                if (req_mk_any) {
+                    std::printf("ERR mongrel_kv:invalid_request: %s\n", err.c_str());
+                    std::fflush(stdout);
+                    req_mk_conv.reset();
+                    err.clear();
+                    continue;
+                }
                 std::fprintf(stderr, "strata serve: conversation cache: discard invalid snapshot (%s)\n", err.c_str());
                 incoming.reset();
                 err.clear();
@@ -33665,7 +34052,7 @@ int main(int argc, char** argv) {
             // for the process (a failed restore must not be decoded from). So a card that would have to create one and
             // has less than kRestoreFirstUseMib free gets no restore: the snapshot goes back to the cache and this
             // prompt is read again. A card that already has its stream is never refused, however full it is.
-            if (incoming) {
+            if (has_any_incoming()) {
                 std::vector<int> restore_devs{-1};
                 for (const auto& stp : stages) restore_devs.push_back(stp->dev);
 #ifdef STRATA_Q4_TP2
@@ -33715,6 +34102,14 @@ int main(int argc, char** argv) {
                     !strata::program::conv_cache::restore_fits(restore_free.data(), restore_ready.data(), restore_free.size(),
                                                                strata::program::conv_cache::kRestoreFirstUseMib << 20)) {
 #endif
+                    if (req_mk_any) {
+                        std::printf("ERR mongrel_kv:capacity_exceeded: insufficient free VRAM to restore MongrelKV snapshot\n");
+                        std::fflush(stdout);
+                        req_mk_conv.reset();
+                        incoming.reset();
+                        err.clear();
+                        continue;
+                    }
                     for (size_t k = 0; k < restore_free.size(); ++k)
                         if (!restore_ready[k] && restore_free[k] < (strata::program::conv_cache::kRestoreFirstUseMib << 20)) tight = (int) k;
                     std::fprintf(stderr, "strata serve: conversation cache: skip restore (%s has %lld MiB free and no copy stream "
@@ -33747,7 +34142,7 @@ int main(int argc, char** argv) {
             // dozen tokens, cheaper to read than the prefix's whole K/V is to copy to the host - so it is not parked:
             // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
             bool pin_sibling = false;
-            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
+            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !has_any_incoming() && slot_source < 0 &&
                 resume == req_pin && live_ok)
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
@@ -33758,11 +34153,11 @@ int main(int argc, char** argv) {
             // this request's path that the next park drops as superseded (reply_branch.hpp).  A real switch (another
             // conversation, a parked one coming back, a batch slot, a borrow, another cvec) parks as before.
             bool reply_replaced = false;
-            if (!from_live && !incoming && !borrow && slot_source < 0 && lent_slot < 0 && live_ok && !pin_sibling &&
+            if (!from_live && !has_any_incoming() && !borrow && slot_source < 0 && lent_slot < 0 && live_ok && !pin_sibling &&
 #ifdef STRATA_WITH_LOOP
-                want_cvec == cvec_cached && want_loop_key == loop_key_cached && resume > 0) {
+                want_cvec == cvec_cached && want_loop_key == loop_key_cached && req_cache_salt == live_cache_salt && resume > 0) {
 #else
-                want_cvec == cvec_cached && resume > 0) {
+                want_cvec == cvec_cached && req_cache_salt == live_cache_salt && resume > 0) {
 #endif
                 std::vector<int64_t> live_pictures;
                 for (const ImgKey& k : live_imgs) live_pictures.push_back((int64_t) k.start);
@@ -33783,9 +34178,9 @@ int main(int argc, char** argv) {
             // turn to drop it again.  0 (the default) parks every turn, as before.
             const size_t park_held = o.conversation_cache_park_gain > 0
 #ifdef STRATA_WITH_LOOP
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached)
+                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached, live_cache_salt)
 #else
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
+                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, live_cache_salt)
 #endif
                                          : 0;
             const bool park_worth = o.conversation_cache_park_gain <= 0 || park_held == 0 ||
@@ -33798,7 +34193,7 @@ int main(int argc, char** argv) {
             // reads every stage's image and the rewind below restores each stage's checkpoint either way, as for
             // pin_sibling (4.6 s at 900K on two RTX 3090s).
             const bool rewind_skip =
-                o.conversation_cache_rewind_keep > 0 && !from_live && resume > 0 && live_ok && !incoming && !borrow &&
+                o.conversation_cache_rewind_keep > 0 && !from_live && resume > 0 && live_ok && !has_any_incoming() && !borrow &&
                 slot_source < 0 && lent_slot < 0 && req_imgs.empty() &&
                 strata::program::conv_cache::rewind_keep(live.data(), (int64_t) live.size(), ids.data(), resume,
                                                          o.conversation_cache_rewind_keep);
@@ -33808,9 +34203,9 @@ int main(int argc, char** argv) {
             bool slot_holds_live = false;
             const bool kqp_slot_live_ok = strata::core::kqp_parallel_or_amd_batch() && !multi_gpu && stages.empty() && admit_slot >= 0;
             if (((ss.shared_kv && strata::core::prefix_cow_enabled()) || kqp_slot_live_ok) && live_ok && !live.empty() && !from_live &&
-                !incoming && !borrow && req_imgs.empty() && want_cvec == cvec_cached) {
+                !has_any_incoming() && !borrow && req_imgs.empty() && want_cvec == cvec_cached && req_cache_salt == live_cache_salt) {
                 for (const BSlot& bsl : bs) {
-                    if ((bsl.active || bsl.cached) && !bsl.tainted && bsl.cvec == cvec_cached &&
+                    if ((bsl.active || bsl.cached) && !bsl.tainted && bsl.cvec == cvec_cached && bsl.cache_salt == live_cache_salt &&
                         bsl.ids.size() >= live.size() && std::equal(live.begin(), live.end(), bsl.ids.begin())) {
                         slot_holds_live = true;
                         break;
@@ -33836,10 +34231,11 @@ int main(int argc, char** argv) {
             } park_drops_reset{park_drops};
             if (park_async_env()) {
 #ifdef STRATA_WITH_LOOP
-                const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached ||
-                                       want_loop_key != loop_key_cached;
+                const bool drops_all = has_any_incoming() || borrow || slot_source >= 0 || want_cvec != cvec_cached ||
+                                       want_loop_key != loop_key_cached || req_cache_salt != live_cache_salt;
 #else
-                const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached;
+                const bool drops_all = has_any_incoming() || borrow || slot_source >= 0 || want_cvec != cvec_cached ||
+                                       req_cache_salt != live_cache_salt;
 #endif
                 park_drops = [&, drops_all](const ConvCheckpoint& c) {
                     return drops_all || (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
@@ -33854,9 +34250,9 @@ int main(int argc, char** argv) {
                 taken.tokens == (int64_t) incoming->live.ids.size() &&
                 !borrow && !keep_branch && !reply_replaced && park_worth && live_ok && !live.empty() &&
 #ifdef STRATA_WITH_LOOP
-                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live, loop_key_cached) &&
+                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live, loop_key_cached, live_cache_salt) &&
 #else
-                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live) &&
+                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live, live_cache_salt) &&
 #endif
 #ifdef STRATA_Q4_TP2
                 stages.empty() && !tp2_active && o.batch == 0 && !kvg.on &&
@@ -33921,6 +34317,7 @@ int main(int argc, char** argv) {
                             }
                             if (result == strata::core::ConversationSwap::swapped) {
                                 swapped_parked = true;
+                                outgoing.cache_salt = live_cache_salt;
                                 const size_t snapshot_bytes = outgoing.bytes();
                                 bool stored = false;
                                 try {
@@ -33958,6 +34355,7 @@ int main(int argc, char** argv) {
                 std::vector<ImgKey> long_imgs;
                 std::vector<ConvCheckpoint> long_checks;
                 bool long_cvec = false;
+                std::string long_cache_salt;
 #ifdef STRATA_WITH_LOOP
                 uint64_t long_loop_key = 0;
 #endif
@@ -34002,10 +34400,10 @@ int main(int argc, char** argv) {
                 req_imgs.empty() && live_imgs.empty() && live_ok && (int64_t) live.size() >= 4096 &&
 #ifdef STRATA_Q4_LITE
                 !from_live && resume == 0 && !swapped_parked && slot_source < 0 && !ss.shared_kv &&
-                max_new > 0 && want_cvec == cvec_cached
+                max_new > 0 && want_cvec == cvec_cached && req_cache_salt == live_cache_salt
 #else
                 !from_live && resume == 0 && !incoming && !borrow && slot_source < 0 && !ss.shared_kv &&
-                n < 4096 && want_cvec == cvec_cached
+                n < 4096 && want_cvec == cvec_cached && req_cache_salt == live_cache_salt
 #endif
 #ifdef STRATA_WITH_LOOP
                 && want_loop_key == loop_key_cached
@@ -34095,6 +34493,7 @@ int main(int argc, char** argv) {
                     side_preserve.long_checks = std::move(checks);
                     checks.clear();
                     side_preserve.long_cvec = cvec_cached;
+                    side_preserve.long_cache_salt = live_cache_salt;
 #ifdef STRATA_WITH_LOOP
                     side_preserve.long_loop_key = loop_key_cached;
 #endif
@@ -34144,7 +34543,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-            } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
+            } else if ((!from_live || has_any_incoming() || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
                        !swapped_parked && !park_current(incoming ? incoming->bytes() : 0)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -34164,7 +34563,7 @@ int main(int argc, char** argv) {
                 iin.slots = sv.data();
                 iin.slot_source = slot_source;
                 iin.slot_has_checkpoint = slot_ck != nullptr;
-                iin.has_incoming_parked = incoming.has_value();
+                iin.has_incoming_parked = has_any_incoming();
                 iin.has_borrow_parked = borrow;
                 const auto iplan = strata::program::batch_direct_slot::plan_ingress(iin);
                 if (iplan.action == strata::program::batch_direct_slot::IngressAction::Invalid) {
@@ -34224,6 +34623,7 @@ int main(int argc, char** argv) {
                     live = dsl.ids;
                     live_imgs.clear();
                     cvec_cached = dsl.cvec;
+                    live_cache_salt = dsl.cache_salt;
                     dsl.cached = false;
                     resume = slot_tokens;
                     from_live = true;
@@ -34246,6 +34646,7 @@ int main(int argc, char** argv) {
                     }
                     dsl.checks.clear();
                     cvec_cached = dsl.cvec;
+                    live_cache_salt = dsl.cache_salt;
                     dsl.cached = false;
                     live = copied_back;
                     live_imgs.clear();
@@ -34284,6 +34685,7 @@ int main(int argc, char** argv) {
                         live = copied_back;
                         live_imgs.clear();
                         cvec_cached = bs[(size_t) slot_source].cvec;
+                        live_cache_salt = bs[(size_t) slot_source].cache_salt;
                         resume = slot_tokens;
                         from_live = true;
                         std::fprintf(stderr, "strata batch: direct slot transfer %d -> %d (%lld tokens, %s) in %.1f ms\n",
@@ -34430,12 +34832,17 @@ int main(int argc, char** argv) {
             }
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
             // (STRATA_PARK_VRAM_MIB: the parked K/V copies in VRAM go first, then one more try)
-            if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce) &&
-                (strata::core::conversation_park_vram_release_all() == 0 ||
-                 !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce))) {
-                std::printf("ERR the K/V cannot grow to the parked conversation: %s\n",
-                            kvg.on ? "no VRAM is left" : "no pinned RAM is left");
-                return 1;
+            if (const auto* inc_grow = any_incoming_ptr();
+                inc_grow && !kvg_ensure((int64_t) inc_grow->live.ids.size() + 256, kv_quiesce)) {
+#ifdef STRATA_HAVE_MONGRELKV
+                mk_gpu_cache.clear();
+#endif
+                if ((strata::core::conversation_park_vram_release_all() == 0 && !req_mk_conv) ||
+                    !kvg_ensure((int64_t) inc_grow->live.ids.size() + 256, kv_quiesce)) {
+                    std::printf("ERR the K/V cannot grow to the parked conversation: %s\n",
+                                kvg.on ? "no VRAM is left" : "no pinned RAM is left");
+                    return 1;
+                }
             }
             // Bank any pre-reset KV streaming counts before borrow / incoming restore / session_zero / reread.
             if (o.batch > 1 && !bslot_ss.empty()) (void) sample_batch_kv_stream();
@@ -34512,6 +34919,7 @@ int main(int argc, char** argv) {
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
                 cvec_cached = donor->cvec;
+                live_cache_salt = donor->cache_salt;
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = donor->loop_key;
 #endif
@@ -34525,7 +34933,145 @@ int main(int argc, char** argv) {
                 }
                 }
             }
-            if (incoming) {
+            if (req_mk_conv) {
+#ifdef STRATA_HAVE_MONGRELKV
+                struct MkRestoreStage {
+                    MkRestoreStage() { strata::core::progress_at("request: restoring MongrelKV snapshot"); strata::core::progress_beat(); }
+                    ~MkRestoreStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
+                } mk_restore_stage;
+                const auto t0 = Clock::now();
+                auto& dst_ss = active_ss(0);
+                const strata::core::QsaState* draft_qst = use_mtp ? &active_mtp().kv_state() : nullptr;
+                const size_t n_qsa_owned = (size_t) std::max<int64_t>(dst_ss.qsa_alloc, 0);
+                bool gpu_cache_eligible =
+                    mk_gpu_cache.enabled() && stages.empty() && !any_shared_kv() &&
+                    dst_ss.gdn_defer == nullptr && n_qsa_owned > 0u &&
+                    (draft_qst == nullptr ||
+                     (!draft_qst->kv_q4 && !draft_qst->kv_hybrid && draft_qst->kv_mode == 0 &&
+                      draft_qst->kv_ring_cells == 0));
+                if (gpu_cache_eligible) {
+                    for (size_t j = 0; j < n_qsa_owned; ++j) {
+                        const auto& qst = dst_ss.qsa_states[(size_t) dst_ss.qsa_ord0 + j];
+                        if (qst.kv_mode != 0 || qst.kv_q4 || qst.kv_hybrid ||
+                            qst.idx_pooled_q8 != nullptr || qst.idx_pooled_shared || qst.kv_ring_cells != 0) {
+                            gpu_cache_eligible = false;
+                            break;
+                        }
+                    }
+                }
+
+                std::vector<strata::core::MongrelKvGpuBufferSpan> gpu_spans;
+                if (gpu_cache_eligible) {
+                    strata::core::ConversationStateSizes sz{};
+                    std::string sz_err;
+                    if (strata::core::conversation_session_sizes(g, dst_ss, sz, sz_err)) {
+                        gpu_spans.push_back({dst_ss.gdn_state, sz.gdn});
+                        if (dst_ss.ple_hist != nullptr && sz.ple > 0u) {
+                            gpu_spans.push_back({dst_ss.ple_hist, sz.ple});
+                        }
+                        for (size_t j = 0; j < n_qsa_owned && j < req_mk_conv->kv.size(); ++j) {
+                            const auto& qst = dst_ss.qsa_states[(size_t) dst_ss.qsa_ord0 + j];
+                            const auto& kv = req_mk_conv->kv[j];
+                            gpu_spans.push_back({qst.idx_tail, sz.tail});
+                            gpu_spans.push_back({qst.idx_dead, sz.dead});
+                            gpu_spans.push_back({qst.idx_block_pos, sz.block_pos});
+                            if (qst.kv_int8) {
+                                gpu_spans.push_back({qst.k_q, kv.k.size()});
+                                gpu_spans.push_back({qst.v_q, kv.v.size()});
+                                gpu_spans.push_back({qst.k_scale, kv.k_scale.size()});
+                                gpu_spans.push_back({qst.v_scale, kv.v_scale.size()});
+                            } else {
+                                gpu_spans.push_back({qst.k_pool, kv.k.size()});
+                                gpu_spans.push_back({qst.v_pool, kv.v.size()});
+                            }
+                            if (kv.pooled.size() > 0u) {
+                                gpu_spans.push_back({qst.idx_pooled, kv.pooled.size()});
+                            }
+                        }
+                        if (draft_qst != nullptr && req_mk_conv->kv.size() == n_qsa_owned + 1u) {
+                            const auto& dkv = req_mk_conv->kv.back();
+                            if (draft_qst->kv_int8) {
+                                gpu_spans.push_back({draft_qst->k_q, dkv.k.size()});
+                                gpu_spans.push_back({draft_qst->v_q, dkv.v.size()});
+                                gpu_spans.push_back({draft_qst->k_scale, dkv.k_scale.size()});
+                                gpu_spans.push_back({draft_qst->v_scale, dkv.v_scale.size()});
+                            } else {
+                                gpu_spans.push_back({draft_qst->k_pool, dkv.k.size()});
+                                gpu_spans.push_back({draft_qst->v_pool, dkv.v.size()});
+                            }
+                        }
+                    }
+                }
+
+                bool restored_from_gpu_cache = false;
+                if (gpu_cache_eligible && !gpu_spans.empty() && !req_mk_gpu_key.empty()) {
+                    std::vector<int32_t> cached_ids;
+                    std::string gpu_err;
+                    if (cudaDeviceSynchronize() == cudaSuccess &&
+                        mk_gpu_cache.lookup_and_restore(req_mk_gpu_key, gpu_spans, cached_ids, gpu_err) &&
+                        cached_ids == req_mk_conv->live.ids &&
+                        cudaStreamSynchronize(main_stream) == cudaSuccess) {
+                        const size_t toks = cached_ids.size();
+                        dst_ss.ple_prev[0] = toks >= 2u ? cached_ids[toks - 2u] : -1;
+                        dst_ss.ple_prev[1] = toks >= 1u ? cached_ids[toks - 1u] : -1;
+                        restored_from_gpu_cache = true;
+                    }
+                }
+
+                if (!restored_from_gpu_cache) {
+                    if (any_shared_kv() && !req_mk_conv->live.ids.empty()) {
+                        truncate_main_shared_kv(0, nullptr);
+                        const int64_t ps = shared_kv_page_size();
+                        const int64_t need_p = ((int64_t) req_mk_conv->live.ids.size() + ps - 1) / ps;
+                        if (!evict_idle_shared_kv(need_p, slot_source, admit_slot, /*ignore_in_main=*/true, /*allow_evict_main=*/false)) {
+                            req_mk_conv.reset();
+                            release_main_shared_kv();
+                            const std::string oom = shared_kv_format_oom(need_p);
+                            std::fprintf(stderr, "strata serve: %s\n", oom.c_str());
+                            std::printf("ERR %s\n", oom.c_str());
+                            std::fflush(stdout);
+                            continue;
+                        }
+                    }
+                    if (strata::core::conversation_snapshot_restore(*req_mk_conv, dst_ss, g, draft_qst, err) !=
+                        strata::core::ConversationRestore::restored) {
+                        if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
+                            req_mk_conv.reset();
+                            release_main_shared_kv();
+                            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+                            std::printf("ERR %s\n", err.c_str());
+                            std::fflush(stdout);
+                            continue;
+                        }
+                        std::printf("ERR restoring MongrelKV snapshot: %s\n", err.c_str());
+                        return 1;
+                    }
+                    if (gpu_cache_eligible && !gpu_spans.empty() && !req_mk_gpu_key.empty()) {
+                        std::string cap_err;
+                        if (mk_gpu_cache.capture(req_mk_gpu_key, gpu_spans, req_mk_conv->live.ids, cap_err)) {
+                            (void) cudaStreamSynchronize(main_stream);
+                        }
+                    }
+                }
+
+                live = req_mk_conv->live.ids;
+                live_imgs = req_mk_conv->live.imgs;
+                checks.clear();
+                cvec_cached = req_mk_conv->cvec;
+                live_cache_salt = !req_cache_salt.empty() ? req_cache_salt : req_mk_conv->cache_salt;
+#ifdef STRATA_WITH_LOOP
+                loop_key_cached = req_mk_conv->loop_key;
+#endif
+                resume = taken.tokens;
+                from_live = taken.live;
+                live_mongrel_kv_isolated = true;
+                req_mk_conv.reset();
+                lent_slot = -1;
+                std::fprintf(stderr, "strata serve: mongrelkv: restored %lld tokens (%s) in %.1f ms\n",
+                             (long long) resume, restored_from_gpu_cache ? "gpu-d2d-cache" : "hydrated-host",
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+#endif
+            } else if (incoming) {
                 struct RestoreStage {
                     RestoreStage() { strata::core::progress_at("request: restoring parked conversation"); strata::core::progress_beat(); }
                     ~RestoreStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
@@ -34650,26 +35196,31 @@ int main(int argc, char** argv) {
                     if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
                 }
                 cvec_cached = incoming->cvec;
+                live_cache_salt = incoming->cache_salt;
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = incoming->loop_key;
 #endif
                 resume = taken.tokens;   // (parked.tokens unless the image came from the SSD tier)
                 from_live = taken.live;
+                if (req_mk_any) {
+                    live_mongrel_kv_isolated = true;
+                }
 #ifdef STRATA_Q4_LITE
                 // The restored image's K/V is retained so that the next park copies only what changed.  Not while a long
                 // conversation is held in place: the retained K/V is the long one's, and it is the one that comes back.
-                if (!swapped_parked && !side_preserve.active &&
+                if (!req_mk_any && !swapped_parked && !side_preserve.active &&
                     ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
 #else
-                if (!swapped_parked && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                if (!req_mk_any && !swapped_parked && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
 #endif
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
 #ifdef STRATA_WITH_LOOP
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live,
-                                         loop_key_cached);
+                                         loop_key_cached, live_cache_salt);
 #else
-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
+                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live,
+                                         live_cache_salt);
 #endif
                 }
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
@@ -34686,13 +35237,14 @@ int main(int argc, char** argv) {
                              conversations.size(), conversations.bytes());
             }
 #ifdef STRATA_WITH_LOOP
-            if (want_cvec != cvec_cached || want_loop_key != loop_key_cached) {
+            if (want_cvec != cvec_cached || want_loop_key != loop_key_cached || req_cache_salt != live_cache_salt) {
 #else
-            if (want_cvec != cvec_cached) {
+            if (want_cvec != cvec_cached || req_cache_salt != live_cache_salt) {
 #endif
                 live_ok = false;
                 checks.clear();
                 cvec_cached = want_cvec;
+                live_cache_salt = req_cache_salt;
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = want_loop_key;
 #endif
@@ -36138,7 +36690,8 @@ int main(int argc, char** argv) {
                         const CoReq& c = *follower;
                         const BSlot& sl = bs[(size_t) c.slot];
                         strata::prefill::SuffixSlotCandidate cand;
-                        cand.usable = !sl.active && sl.cached && !sl.partial && !sl.tainted && !sl.co_pending && sl.cvec == want_cvec;
+                        cand.usable = !sl.active && sl.cached && !sl.partial && !sl.tainted && !sl.co_pending &&
+                                      sl.cvec == want_cvec && sl.cache_salt.empty();
                         if (cand.usable) {
                             cand.live_ids = sl.ids.data();
                             cand.live_len = (int64_t) sl.ids.size();
@@ -36794,7 +37347,7 @@ int main(int argc, char** argv) {
                     const int64_t min_remain = single_unplanned ? o.short_read : std::max<int64_t>(C_read, o.short_read);
                     const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
-                                     b0 - q > min_remain;
+                                     !req_mk_any && !live_mongrel_kv_isolated && b0 - q > min_remain;
                     std::string ye;
                     const auto ty = Clock::now();
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
@@ -36833,6 +37386,7 @@ int main(int argc, char** argv) {
 #endif
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
+                        sl.cache_salt = live_cache_salt;
                         for (ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
                             if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
                                     [](int32_t x, int64_t y) { return (int64_t) x == y; })) {
@@ -42193,7 +42747,7 @@ int main(int argc, char** argv) {
                 // (the checkpoints taken while reading it are still good)
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
-                live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
+                live_ok = o.prompt_cache > 0 && req_ckpt && !req_mk_any;   // ckpt=0 / MongrelKV: nothing to continue or park (#830)
                 if (nf_hit || solo_mtp_oom_skip) live_ok = false;   // #879 / incomplete draft KV after pool pressure
                 if (live_ok) {
                     if (auto* mb = mtp_shared_binding()) {
@@ -42202,7 +42756,7 @@ int main(int argc, char** argv) {
                             live_ok = false;
                     }
                 }
-            } else if (partial_draft_ok && !nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
+            } else if (partial_draft_ok && !nf_hit && !req_mk_any && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
                        pp_reached <= (int64_t) cur.size()) {
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at
                 // pp_reached, so it stays the live conversation - the next request continues from it or parks it.
@@ -42471,6 +43025,7 @@ int main(int argc, char** argv) {
                         live_imgs = std::move(side_preserve.long_imgs);
                         checks = std::move(side_preserve.long_checks);
                         cvec_cached = side_preserve.long_cvec;
+                        live_cache_salt = side_preserve.long_cache_salt;
 #ifdef STRATA_WITH_LOOP
                         loop_key_cached = side_preserve.long_loop_key;
 #endif
@@ -42685,6 +43240,7 @@ int main(int argc, char** argv) {
                         sl.rounds = 0;
                     }
                     sl.cvec = cvec_cached;
+                    sl.cache_salt = live_cache_salt;
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
                     ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
@@ -42816,6 +43372,7 @@ int main(int argc, char** argv) {
                             dsl.ids = live;
                             dsl.cached = true;
                             dsl.cvec = cvec_cached;
+                            dsl.cache_salt = live_cache_salt;
                             dsl.img = false;
                             for (ConvCheckpoint& c : checks)
                                 if (c.ids.size() < dsl.ids.size() && std::equal(c.ids.begin(), c.ids.end(), dsl.ids.begin()))
@@ -42861,6 +43418,7 @@ int main(int argc, char** argv) {
                         dsl.ids = live;
                         dsl.cached = true;
                         dsl.cvec = cvec_cached;
+                        dsl.cache_salt = live_cache_salt;
                         dsl.img = false;
                         for (ConvCheckpoint& c : checks)
                             if (c.ids.size() < dsl.ids.size() && std::equal(c.ids.begin(), c.ids.end(), dsl.ids.begin()))
