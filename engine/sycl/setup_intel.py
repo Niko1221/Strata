@@ -221,12 +221,12 @@ B_SERIES_LINE = ("This Intel Arc B-series card is new to Strata and we have not 
 READER_DIR = ROOT / "engine-sycl"    # the folder setup treats as the engine's: BUILD.json and, for pictures, the CPU reader strata-vision
 
 
-def intel_vision(asked, vram_gb: float = 0.0) -> str:
+def intel_vision(asked, vram_gb: float = 0.0, *, flash_next: bool = True) -> str:
     """The picture reader wanted on an Intel Arc, by strata_control/vision_reader.py's rule: "none" when switched off, "cpu" by default (under 24 GB
     of VRAM the CPU reader is the rule, and an Arc of 24 GB or more keeps it too until the SYCL reader has run on such a card), "gpu" only when
     asked for.  Takes setup.hip_vision's arguments."""
     from strata_control import vision_reader as VR
-    return VR.wanted(asked, vram_gb, "intel")
+    return VR.wanted(asked, vram_gb, "intel", flash_next=flash_next)
 
 
 def oneapi_compiler():

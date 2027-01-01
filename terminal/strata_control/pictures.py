@@ -324,7 +324,10 @@ def reader_section(engine_dir: Path, mmproj: Path, gguf: Path, asked: str, hardw
     make = str(hw.get("make") or "").lower()
     mac = make == "apple" or sys.platform == "darwin"
     windows = os.name == "nt"
-    wanted = vision_reader.wanted(asked, hw.get("vram_gb"), make, unified=mac)
+    is_qwen4 = (str(family or "").strip().lower() in ("qwen4", "qwen4-35b-a3b")
+                or "qwen4" in str(mmproj.name).lower() or "qwen4" in str(gguf.name).lower())
+    # the other families that reach here are Qwen3.8-Flash-Next's (PROJECTOR_BY_FAMILY): they keep its 23 GiB / Intel-CPU reader rule, as in setup and the server
+    wanted = vision_reader.wanted(asked, hw.get("vram_gb"), make, unified=mac, flash_next=not is_qwen4)
     if wanted == "none":
         return None, ""
     have = vision_reader.find(engine_dir, windows, mac=mac)
@@ -351,8 +354,6 @@ def reader_section(engine_dir: Path, mmproj: Path, gguf: Path, asked: str, hardw
         return None, reader.note or WORDS["no_reader"]
     earlier = (previous or {}).get("max_tokens")
     same_device = bool((previous or {}).get("gpu")) == (reader.mode == "gpu")
-    is_qwen4 = (str(family or "").strip().lower() in ("qwen4", "qwen4-35b-a3b")
-                or "qwen4" in str(mmproj.name).lower() or "qwen4" in str(gguf.name).lower())
     default_tokens = QWEN4_MAX_TOKENS if is_qwen4 else MAX_TOKENS[reader.mode]
     if is_qwen4 and earlier == 300:
         tokens = QWEN4_MAX_TOKENS                                # A22 (#7947): upgrade setup's old 300-token Qwen4 GGUF default once
@@ -834,7 +835,7 @@ def _fetch_qwen4(config: Path, cfg: dict, foot: "discovery.Footprint", *, engine
                 except OSError:
                     pass
                 found, fetched = out, True
-            vision_sec, note = (reader_section(Path(engine_dir), found, gguf, asked, hardware, section or None)
+            vision_sec, note = (reader_section(Path(engine_dir), found, gguf, asked, hardware, section or None, family="qwen4-35b-a3b")
                                 if (engine_dir is not None and gguf is not None) else (None, ""))
             report("The picture files are ready.", projector.size, projector.size)
             return {"mmproj": str(found), "vision": vision_sec, "fetched": fetched, "note": note,
