@@ -10,6 +10,26 @@ static bool near(double a, double b) { return std::fabs(a - b) < 1e-9; }
 
 int main() {
     using namespace strata;
+    // A pinned request, even an interrupted one, must not leave its split on other active slots.
+    {
+        bool pinned = false;
+        int primary = 64;
+        std::vector<int> stages{64, 115}, pipeline{64, 90};
+        auto request = [&](bool cancel) {
+            ScopedPcieOverride scope(pinned, primary, stages, pipeline);
+            CHECK(pinned);
+            primary = 128;
+            stages.assign(2, primary);
+            if (cancel) return;
+            pipeline = stages;
+        };
+        for (bool cancel : {true, false}) {
+            request(cancel);
+            CHECK(!pinned && primary == 64);
+            CHECK(stages[0] == 64 && stages[1] == 115);
+            CHECK(pipeline[0] == 64 && pipeline[1] == 90);
+        }
+    }
     // k: the shipped 1.85 from 30 GB/s up and whenever the rule is off; 0.8 at 12 and below; linear between
     CHECK(near(pcie_pool_k(30.0, true), 1.85));
     CHECK(near(pcie_pool_k(65.0, true), 1.85));

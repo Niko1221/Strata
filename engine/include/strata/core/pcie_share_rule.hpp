@@ -8,10 +8,39 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "strata/kernels/gfx_arch.hpp"
 
 namespace strata {
+
+/// A tuning request temporarily overrides the shared drive. Restore the primary share and
+/// both sets of stage shares on every exit, including cancellation and failed admission.
+class ScopedPcieOverride {
+public:
+    ScopedPcieOverride(bool& active, int& primary, std::vector<int>& stages, std::vector<int>& pipeline)
+        : active_(active), primary_(primary), stages_(stages), pipeline_(pipeline),
+          was_active_(active), saved_primary_(primary), saved_stages_(stages), saved_pipeline_(pipeline) {
+        active_ = true;
+    }
+    ScopedPcieOverride(const ScopedPcieOverride&) = delete;
+    ScopedPcieOverride& operator=(const ScopedPcieOverride&) = delete;
+    ~ScopedPcieOverride() {
+        active_ = was_active_;
+        primary_ = saved_primary_;
+        stages_.swap(saved_stages_);
+        pipeline_.swap(saved_pipeline_);
+    }
+
+private:
+    bool& active_;
+    int& primary_;
+    std::vector<int>& stages_;
+    std::vector<int>& pipeline_;
+    bool was_active_;
+    int saved_primary_;
+    std::vector<int> saved_stages_, saved_pipeline_;
+};
 
 /// The shipped ceiling and the 0.95 of the rule that follows the pool.
 inline constexpr double kPcieCeilingShipped = 0.60;
