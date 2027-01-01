@@ -244,7 +244,7 @@ test('#4722 paragraphs, lists and quotes share one measure; tables and code bloc
   assert.doesNotMatch(css, /\.st-bubble[^{]*(table|\.md-table|\.st-code)[^{]*\{[^}]*max-width: var\(--st-measure\)/);
   // The renderer really emits bare lists, which is what the rule now targets.
   const md = src('components/Markdown.tsx');
-  assert.match(md, /ordered \? <ol key=\{key\}>\{tr\(items\)\}<\/ol> : <ul key=\{key\}>/);
+  assert.match(md, /ordered\s*\?\s*<ol key=\{key\}(?: start=\{[^}]+\})?>\{tr\(items\)\}<\/ol>\s*:\s*<ul key=\{key\}>/);
   assert.doesNotMatch(md, /className="md-li"/);
 });
 
@@ -254,9 +254,12 @@ test('#3723 a first start opens in the first of the computer\'s languages that S
   assert.equal(detectLanguage(['zh-CN', 'en']), 'zh');
   assert.equal(detectLanguage(['zh-TW']), 'zh');
   assert.equal(detectLanguage(['pt-BR']), 'pt');
-  assert.equal(detectLanguage(['sv-SE', 'de-DE', 'en']), 'de', 'the first one that is offered, not the first one');
+  assert.equal(detectLanguage(['fi-FI', 'de-DE', 'en']), 'de', 'the first one that is offered, not the first one');
+  assert.equal(detectLanguage(['sv-SE', 'de-DE']), 'sv');
+  assert.equal(detectLanguage(['it-IT', 'en']), 'it');
+  assert.equal(detectLanguage(['ar-SA', 'en']), 'ar');
   assert.equal(detectLanguage(['ja']), 'ja');
-  assert.equal(detectLanguage(['sv-SE', 'fi']), null);
+  assert.equal(detectLanguage(['nl-NL', 'fi']), null);
   assert.equal(detectLanguage([]), null);
   assert.equal(detectLanguage(undefined), null);
   assert.equal(detectLanguage(['KO_kr']), 'ko');
@@ -435,8 +438,11 @@ test('#4785 a quoted message carries the quotes in one fixed form and reads back
 
 test('#4785 quoting is wired: the menu, the selection, the box above the composer, the sending and the sent bubble', () => {
   const chat = src('screens/Chat.tsx');
-  assert.equal((chat.match(/addQuote\(activeSession, (displayText|answerText), m\.id, '(user|assistant)'\)/g) ?? []).length, 2, 'a Quote item in the menu of both kinds of message');
-  assert.match(chat, /document\.addEventListener\('selectionchange', read\)/);
+  // #6334: both menus still carry a Quote item; the call goes through one handler that keeps addQuote for the default (card) path.
+  assert.equal((chat.match(/onQuote\((displayText|answerText), m\.id, '(user|assistant)'\)/g) ?? []).length, 2, 'a Quote item in the menu of both kinds of message');
+  assert.match(chat, /if \(!inlineQuotes\) \{ addQuote\(id, text, messageId, role\); return; \}/, 'the card path still calls addQuote unchanged');
+  assert.match(chat, /document\.addEventListener\('selectionchange', onSelectionChange\)/);
+  assert.match(chat, /frame = requestAnimationFrame\(\(\) => \{ frame = 0; read\(\); \}\)/, 'the selection read is coalesced to one per frame');
   assert.match(chat, /data-message-id=\{m\.id\}/);
   assert.match(chat, /if \(!quotes\.length \|\| text\.startsWith\('\/'\)\) return text;/, 'a command goes out as typed');
   assert.match(chat, /if \(!numbered\) return composeQuoted\(quotes\.map\(q => q\.text\), text\);/, '#5993: with "Number quotes" off the form is the one of #4785');

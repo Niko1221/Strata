@@ -485,6 +485,16 @@ __device__ __forceinline__ int2 fp4_lut16(uint32_t q4) {
     return vperm_lut16(q4, 0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu);
 }
 
+// Half-width NVFP4 LUT (4 nibbles -> int8x4, 3 v_perm_b32 instead of 6):
+// hi==0 unpacks even/low nibbles; hi==1 unpacks odd/high nibbles (for RDNA4 gfx12 Wave32 WMMA).
+__device__ __forceinline__ int fp4_lut8_half(uint32_t q4, int hi) {
+    const uint32_t q   = hi ? (q4 >> 4) : q4;
+    const uint32_t sel = q & 0x07070707u;
+    const uint32_t lo  = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, sel);
+    const uint32_t hi4 = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, sel);
+    return static_cast<int>(__builtin_amdgcn_perm(hi4, lo, 0x03020100u | ((q & 0x08080808u) >> 1)));
+}
+
 // Lossless repacked IQ3_XXS halved codebook: {+2,+6,+10,+14, +18,+22,+26,+31, -2,-6,-10,-14, -18,-22,-26,-31}
 __device__ __forceinline__ int2 iq3xxs_lut16(uint32_t q4) {
     return vperm_lut16(q4, 0x0E0A0602u, 0x1F1A1612u, 0xF2F6FAFEu, 0xE1E6EAEEu);
@@ -555,7 +565,11 @@ __device__ __forceinline__ float wsum32(float v) {
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+#if defined(_WIN32) && GLIMMER_HIP_IS_GFX103
+    v += __shfl_xor(v, 16, 32);
+#else
     v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#endif
     return v;
 #else
 #pragma unroll
@@ -570,7 +584,11 @@ __device__ __forceinline__ float wmax32(float v) {
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false)));
+#if defined(_WIN32) && GLIMMER_HIP_IS_GFX103
+    v = fmaxf(v, __shfl_xor(v, 16, 32));
+#else
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false)));
+#endif
     return v;
 #else
 #pragma unroll
