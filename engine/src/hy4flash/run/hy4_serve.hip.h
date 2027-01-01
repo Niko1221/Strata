@@ -801,7 +801,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 proto("ERR spec: %s", e2.c_str());
                 return 1;
             }
-            finish = fin == "stop" ? "stop" : fin == "cancel" ? "cancel" : "length";
+            finish = fin == "stop" ? "stop" : fin == "cancel" ? "cancel" : fin == "nonfinite" ? "nonfinite" : "length";
+            if (fin == "nonfinite") nonfinite = true;
             spec->report(stderr, (now_s() - t1) * 1000.0);
         }
         while (!spec_path && made < limit) {

@@ -1463,7 +1463,9 @@ template <int STREAMS>
 __global__ void k_embed_gguf(int fmt, const uint8_t* __restrict__ W, int K, const int32_t* __restrict__ ids, float* __restrict__ out, int T) {
     const int t = blockIdx.x;
     if (t >= T) return;
-    const int64_t id = ids[t];
+    const int64_t raw_id = ids[t];
+    // k_argmax writes -1 when a logits row is non-finite; drafting must not read row -1 (GPU memory fault).
+    const int64_t id = raw_id < 0 ? 0 : raw_id;
     const size_t rb = gguf_row_bytes(fmt, K);
     const uint8_t* rp = W + (size_t)id * rb;
     for (int d = threadIdx.x; d < K; d += blockDim.x) {

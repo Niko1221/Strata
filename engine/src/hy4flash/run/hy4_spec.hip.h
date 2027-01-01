@@ -8,6 +8,7 @@
 // Controller: (1) per step K' = argmax_k (1 + E_k) / t_verify(k+1) against plain decode, E_k from calibrated confidences; (2) outer back-off on the measured ms/token of the last
 // iterations against plain decode: the loop falls back to plain steps for P steps (P doubles up to 256 on repeated failures) and then probes again.
 #pragma once
+#include <cmath>
 #include <deque>
 #include <functional>
 
@@ -206,12 +207,15 @@ public:
         int32_t pen_ids[256], pen_cnt[256];
         const int n_pen = build_penalty_table(*samp, hist, 256, pen_ids, pen_cnt);
         if (n_pen >= 0 && r.fetch_logits_topk_gpu(1, K, r.logits, V, n_pen, pen_ids, pen_cnt, samp->rep, samp->freq, samp->pres)) {
+            if (r.h_topk_nf[0] != 0) return -1;
             SparseDist dist;
             compute_dist_from_topk(r.h_topk_ids, r.h_topk_vals, K, *samp, dist);
             return sample_from_dist(dist, *rng);
         }
         if ((int)h_vlogits.size() < V) h_vlogits.resize((size_t)V);
         HCK(hipMemcpy(h_vlogits.data(), r.logits, (size_t)V * 4, hipMemcpyDeviceToHost));
+        for (int i = 0; i < V; ++i)
+            if (!std::isfinite(h_vlogits[i])) return -1;
         SparseDist dist;
         compute_dist_full(h_vlogits.data(), V, *samp, hist, dist);
         return sample_from_dist(dist, *rng);
@@ -264,6 +268,7 @@ public:
         if (prob_mode && !rng) rng = &local_rng;
         int fwd = (int)tok.size();
         auto push_emit = [&](int t) -> bool {
+            if (t < 0 || t >= V) { finish = "nonfinite"; return false; }
             tok.push_back(t);
             ++made;
             ++S.tokens;
@@ -437,10 +442,17 @@ public:
                     r.fetch_logits_topk_gpu(T, K_samp, r.logits, V, n_pen, pen_ids, pen_cnt, samp->rep, samp->freq, samp->pres,
                                             (n_pen > 0 || samp->penalties()) ? extra_ids : nullptr,
                                             (n_pen > 0 || samp->penalties()) ? extra_n : nullptr);
-                if (!gpu_topk_ok) {
+                if (gpu_topk_ok) {
+                    for (int row = 0; row < T; ++row)
+                        if (r.h_topk_nf[row]) { finish = "nonfinite"; break; }
+                    if (finish == "nonfinite") break;
+                } else {
                     if ((int)h_vlogits.size() < T * V) h_vlogits.resize((size_t)T * V);
                     HCK(hipMemcpyAsync(h_vlogits.data(), r.logits, (size_t)T * V * 4, hipMemcpyDeviceToHost, r.st));
                     HCK(hipStreamSynchronize(r.st));
+                    for (size_t i = 0; i < (size_t)T * V; ++i)
+                        if (!std::isfinite(h_vlogits[i])) { finish = "nonfinite"; break; }
+                    if (finish == "nonfinite") break;
                 }
                 tver_ms = (now_s() - tv0) * 1000.0;
                 std::vector<int32_t> cur_hist;
