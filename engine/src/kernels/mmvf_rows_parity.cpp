@@ -126,9 +126,35 @@ int main() {
         ck(cudaMemset(got,0xff,count*4));
         const bool fused = k::bf16_gemv_fp32_mmvf_multi_aux(dx,ldx,dw,got,ldy,ni,no,nt,
                                                           dw+(size_t)no*ni,aux,3,s);
-        if (fused) { ck(cudaStreamSynchronize(s)); compare(ref,got,count); compare(aref,aux,(size_t)nt*3); }
-        const bool expect_fused = (nt >= 2 || strata::core::q4_opt_enabled()) && no >= 64;
-        if (fused != expect_fused) { std::printf("FAIL eligibility\n"); ++mismatches; }
+        if (pairs && !fused) {
+            // Check the two calls the caller makes when the auxiliary projection declines.
+            k::bf16_gemv_fp32_mmvf_multi(dx,ldx,dw,got,ldy,ni,no,nt,s);
+            k::bf16_gemv_fp32_mmvf_multi(dx,ldx,dw+(size_t)no*ni,aux,3,ni,1,nt,s);
+        }
+        if (fused || pairs) { ck(cudaStreamSynchronize(s)); compare(ref,got,count); compare(aref,aux,(size_t)nt*3); }
+        bool expect_fused = (nt >= 2 || strata::core::q4_opt_enabled()) && no >= 64;
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        if (pairs && nt >= 2) {
+            // Equal output alone cannot catch mode 2 accidentally choosing the mode 1 rows kernel.
+            cudaGraphNode_t node{};
+            size_t nodes = 0;
+            ck(cudaGraphGetNodes(graph, nullptr, &nodes));
+            if (nodes != 1) { std::printf("FAIL graph size %zu\n", nodes); return 1; }
+            ck(cudaGraphGetNodes(graph, &node, &nodes));
+            cudaKernelNodeParams params{};
+            ck(cudaGraphKernelNodeGetParams(node, &params));
+            const char* check = std::getenv("STRATA_MMVF_CHECK");
+            const bool paired = strata::core::q4_opt_enabled() && ni == 2048 && no >= 128 &&
+                                no % 2 == 0 && !(check && check[0] == '1');
+            if (params.gridDim.x != unsigned(paired ? no / 2 : no)) {
+                std::printf("FAIL dispatch ni=%d no=%d nt=%d blocks=%u\n", ni, no, nt, params.gridDim.x);
+                ++mismatches;
+            }
+            // For this short window the stock fused auxiliary CTA requires a 256-thread dot.
+            expect_fused = strata::core::q4_opt_enabled() && no >= 64 && params.blockDim.x == 256;
+        }
+#endif
+        if (fused != expect_fused) { std::printf("FAIL eligibility ni=%d no=%d nt=%d\n",ni,no,nt); ++mismatches; }
         ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph));
         ck(cudaFree(dx)); ck(cudaFree(dw)); ck(cudaFree(ref)); ck(cudaFree(got)); ck(cudaFree(aux)); ck(cudaFree(aref));
         ++cases;

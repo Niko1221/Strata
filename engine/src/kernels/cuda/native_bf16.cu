@@ -380,14 +380,14 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
                     if (k < n_tok) y[(size_t) k * ldy + o0 + r] = acc[r][k];
 }
 
-// Mode 2 keeps the existing rows path for auxiliary projections and unsupported shapes.
+// Mode 2 selects only the Qwen4 pair kernels. Leave other projections on the default path.
 int mmvf_rows_mode() {
     static const int mode = [] {
         const char* v = std::getenv("STRATA_MMVF_ROWS");
-#if !defined(__HIPCC__)
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
         if (v && v[0] == '2' && !v[1]) {
             const char* check = std::getenv("STRATA_MMVF_CHECK");
-            return check && check[0] == '1' ? 1 : 2;
+            return strata::core::q4_opt_enabled() && !(check && check[0] == '1') ? 2 : 0;
         }
 #endif
         return v && v[0] == '1' ? 1 : 0;
@@ -395,7 +395,7 @@ int mmvf_rows_mode() {
     return mode;
 }
 
-#if !defined(__HIPCC__)
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
 // Qwen4 K=2048 preserves the 256-thread pair order. Each CTA processes two rows
 // so both reuse the activation vector, with one inter-warp barrier. A group
 // of 8 lanes recovers the second XOR butterfly (the other 24 inputs are 0).
@@ -443,19 +443,6 @@ bf16_mmvf_2048_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint1
 template <int B>
 void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok,
                  cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0) {
-#if !defined(__HIPCC__)
-    if constexpr (B == 256) {
-        if (!w_aux && n_in == 2048 && n_out >= 128 && (n_out & 1) == 0 && n_tok >= 2 && n_tok <= 8 &&
-            ldx >= n_in && ldy >= n_out && (reinterpret_cast<uintptr_t>(w) & 3u) == 0 && mmvf_rows_mode() == 2) {
-#define STRATA_MMVF_PAIR(T) case T: bf16_mmvf_2048_pair_kernel<T><<<n_out / 2, 256, 0, st>>>(x, ldx, w, y, ldy); return
-            switch (n_tok) {
-                STRATA_MMVF_PAIR(2); STRATA_MMVF_PAIR(3); STRATA_MMVF_PAIR(4); STRATA_MMVF_PAIR(5);
-                STRATA_MMVF_PAIR(6); STRATA_MMVF_PAIR(7); STRATA_MMVF_PAIR(8);
-            }
-#undef STRATA_MMVF_PAIR
-        }
-    }
-#endif
     constexpr int RPB = 4;
     const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
     static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
@@ -1572,7 +1559,8 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         return true;
     }
 #endif
-    const bool rows = mmvf_rows_mode() != 0;
+    // Preserve the one-CTA-per-row auxiliary kernel when mode 2 is requested.
+    const bool rows = mmvf_rows_mode() == 1;
 #ifdef STRATA_Q4_OPT
     const int aux_max_t =
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
@@ -2419,9 +2407,22 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         return;
     }
     const cudaStream_t st = (cudaStream_t) stream;
-    const bool rows = mmvf_rows_mode() != 0;
-    if (rows && n_out >= 64 && n_tok <= 8) {   // (the opt-in rows kernels hold 8 columns: a wider window takes the switch below)
+    const int mode = mmvf_rows_mode();
+    const bool pair = mode == 2 && n_in == 2048 && n_out >= 128 && (n_out & 1) == 0 &&
+                      n_tok >= 2 && n_tok <= 8 && ldx >= n_in && ldy >= n_out &&
+                      (reinterpret_cast<uintptr_t>(w) & 3u) == 0;
+    if (pair || (mode == 1 && n_out >= 64 && n_tok <= 8)) {
         const int ni = (int) n_in, no = (int) n_out;
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
+        if (pair) {
+#define STRATA_MMVF_PAIR(T) case T: bf16_mmvf_2048_pair_kernel<T><<<no / 2, 256, 0, st>>>(x, ldx, w, y, ldy); break
+            switch (n_tok) {
+                STRATA_MMVF_PAIR(2); STRATA_MMVF_PAIR(3); STRATA_MMVF_PAIR(4); STRATA_MMVF_PAIR(5);
+                STRATA_MMVF_PAIR(6); STRATA_MMVF_PAIR(7); STRATA_MMVF_PAIR(8);
+            }
+#undef STRATA_MMVF_PAIR
+        } else
+#endif
         switch (mmvf_block_size(n_in)) {
             case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
             case 64: launch_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
@@ -2491,7 +2492,7 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
 #define STRATA_MMVF_CASE(N) case N: \
     bf16_f32_mmvf_kernel<N><<<grid_pad(unsigned(n_out), N), N, 0, st>>>( \
         x, w, y, (int) n_in, mmvf_fast(), (int) n_out); break
-#if !defined(__HIPCC__)
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
     // The Qwen4 indexer's key and query projections share this single-token geometry.
     if (n_in == 2048 && (n_out == 128 || n_out == 512) && mmvf_rows_mode() == 2) {
         bf16_mmvf_2048_pair_kernel<1><<<unsigned(n_out / 2), 256, 0, st>>>(x, n_in, w, y, n_out);
