@@ -26,6 +26,12 @@
 #elif defined(STRATA_SK_TIER_AVX512)
 #include <immintrin.h>
 #define STRATA_SK_AVX512_VNNI 1
+#elif defined(STRATA_SK_TIER_AVXVNNI)
+#include <immintrin.h>
+#define STRATA_SK_AVX2 1
+#if defined(__AVXVNNI__) || defined(_MSC_VER)
+#define STRATA_SK_AVXVNNI 1
+#endif
 #elif defined(STRATA_SK_TIER_AVX2)
 #include <immintrin.h>
 #define STRATA_SK_AVX2 1
@@ -156,10 +162,14 @@ inline int32_t dot_u8_i8_64(const uint8_t* w, const int8_t* x) noexcept {
     __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 32));
     __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));
     __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + 32));
+#if defined(STRATA_SK_AVXVNNI)
+    __m256i s = _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w0, x0), w1, x1);
+#else
     __m256i p0 = _mm256_maddubs_epi16(w0, x0);
     __m256i p1 = _mm256_maddubs_epi16(w1, x1);
     __m256i ones = _mm256_set1_epi16(1);
     __m256i s = _mm256_add_epi32(_mm256_madd_epi16(p0, ones), _mm256_madd_epi16(p1, ones));
+#endif
     __m128i lo = _mm256_castsi256_si128(s);
     __m128i hi = _mm256_extracti128_si256(s, 1);
     __m128i a = _mm_add_epi32(lo, hi);
@@ -194,10 +204,16 @@ inline int32_t dot_i8_i8_64(const int8_t* w, const int8_t* x) noexcept {
     const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 32));
     const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));
     const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + 32));
+#if defined(STRATA_SK_AVXVNNI)
+    const __m256i s = _mm256_dpbusd_avx_epi32(
+        _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), _mm256_abs_epi8(w0), _mm256_sign_epi8(x0, w0)),
+        _mm256_abs_epi8(w1), _mm256_sign_epi8(x1, w1));
+#else
     const __m256i p0 = _mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(x0, w0));
     const __m256i p1 = _mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(x1, w1));
     const __m256i ones = _mm256_set1_epi16(1);
     const __m256i s = _mm256_add_epi32(_mm256_madd_epi16(p0, ones), _mm256_madd_epi16(p1, ones));
+#endif
     __m128i a = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
     a = _mm_hadd_epi32(a, a);
     a = _mm_hadd_epi32(a, a);

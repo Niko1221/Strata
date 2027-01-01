@@ -29,7 +29,8 @@
 namespace strata::quant::sk {
 
 namespace base   { STRATA_SK_TIER_API }   // plain C++ (aarch64 builds do not use the tiers: NEON is the one compile-time tier there)
-namespace avx2   { STRATA_SK_TIER_API }   // -mavx2 -mfma -mf16c
-namespace avx512 { STRATA_SK_TIER_API }   // -mavx512f/bw/vl/dq/vnni + avx2: needs caps().avx512 && caps().avx512_vnni
+namespace avx2    { STRATA_SK_TIER_API }   // -mavx2 -mfma -mf16c
+namespace avxvnni { STRATA_SK_TIER_API }   // -mavx2 -mfma -mf16c -mavxvnni: needs caps().avx_vnni
+namespace avx512  { STRATA_SK_TIER_API }   // -mavx512f/bw/vl/dq/vnni + avx2: needs caps().avx512 && caps().avx512_vnni
 
 }  // namespace strata::quant::sk
