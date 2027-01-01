@@ -21,6 +21,22 @@
 namespace strata::kernels::cpu::tq_detail {
 namespace {
 
+#if defined(STRATA_TQ_AVXVNNI) && defined(STRATA_AVXVNNI) && STRATA_AVXVNNI
+#define STRATA_TQ_USE_VNNI 1
+#else
+#define STRATA_TQ_USE_VNNI 0
+#endif
+
+// Exact int32 sum of two int16x16 dot products: activations q are sign-extended int8 (|q| <= 128) and weights are
+// |w| < 2^15, so -32768 * -32768 never occurs and vpdpwssd is bit-exact against vpmaddwd + vpaddd.
+inline __m256i madd2_i16(__m256i w0, __m256i q0, __m256i w1, __m256i q1) {
+#if STRATA_TQ_USE_VNNI
+    return _mm256_dpwssd_avx_epi32(_mm256_madd_epi16(w0, q0), w1, q1);
+#else
+    return _mm256_add_epi32(_mm256_madd_epi16(w0, q0), _mm256_madd_epi16(w1, q1));
+#endif
+}
+
 // four state-table rows (8 bytes each) into one YMM: a load and three broadcast loads blended in.  Broadcast loads
 // and VPBLENDD avoid the shuffle port that VPINSRQ / VINSERTI128 need (the two measure the same on Zen 5).
 inline __m256i rows4(const long long* tab, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
@@ -54,14 +70,10 @@ void rows_t(const int16_t* table, const uint8_t* w, size_t row_bytes, int n, con
             const __m128 dx = _mm_set1_ps(tq_half_to_float(tq_ld16(blk)));
             for (int t = 0; t < nt; ++t) {
                 const __m256i* q = (const __m256i*) (a[t]->q + 128 * i);
-                const __m256i p0 = _mm256_add_epi32(_mm256_madd_epi16(wv[0], _mm256_load_si256(q + 0)),
-                                                    _mm256_madd_epi16(wv[1], _mm256_load_si256(q + 1)));
-                const __m256i p1 = _mm256_add_epi32(_mm256_madd_epi16(wv[2], _mm256_load_si256(q + 2)),
-                                                    _mm256_madd_epi16(wv[3], _mm256_load_si256(q + 3)));
-                const __m256i p2 = _mm256_add_epi32(_mm256_madd_epi16(wv[4], _mm256_load_si256(q + 4)),
-                                                    _mm256_madd_epi16(wv[5], _mm256_load_si256(q + 5)));
-                const __m256i p3 = _mm256_add_epi32(_mm256_madd_epi16(wv[6], _mm256_load_si256(q + 6)),
-                                                    _mm256_madd_epi16(wv[7], _mm256_load_si256(q + 7)));
+                const __m256i p0 = madd2_i16(wv[0], _mm256_load_si256(q + 0), wv[1], _mm256_load_si256(q + 1));
+                const __m256i p1 = madd2_i16(wv[2], _mm256_load_si256(q + 2), wv[3], _mm256_load_si256(q + 3));
+                const __m256i p2 = madd2_i16(wv[4], _mm256_load_si256(q + 4), wv[5], _mm256_load_si256(q + 5));
+                const __m256i p3 = madd2_i16(wv[6], _mm256_load_si256(q + 6), wv[7], _mm256_load_si256(q + 7));
                 // per 128-bit lane [p0, p1, p2, p3] partial sums, then the two lanes added: S[0..3], exact
                 const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3));
                 const __m128i s = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
@@ -121,8 +133,8 @@ void rows_tqp_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a
                 int32_t sum[4];
 #pragma GCC unroll 4
                 for (int g = 0; g < 4; ++g) {
-                    const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wv[2 * g], _mm256_load_si256(q + 2 * g)),
-                                                       _mm256_madd_epi16(wv[2 * g + 1], _mm256_load_si256(q + 2 * g + 1)));
+                    const __m256i p = madd2_i16(wv[2 * g], _mm256_load_si256(q + 2 * g),
+                                                wv[2 * g + 1], _mm256_load_si256(q + 2 * g + 1));
                     __m128i s = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
                     s = _mm_hadd_epi32(s, s);
                     s = _mm_hadd_epi32(s, s);
@@ -169,8 +181,8 @@ void rows_tqp_fast_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* con
                 const __m256i* q = (const __m256i*) (a[t]->q + 128 * i);
                 __m256i p[4];
                 for (int g = 0; g < 4; ++g)
-                    p[g] = _mm256_add_epi32(_mm256_madd_epi16(wv[2 * g], _mm256_load_si256(q + 2 * g)),
-                                            _mm256_madd_epi16(wv[2 * g + 1], _mm256_load_si256(q + 2 * g + 1)));
+                    p[g] = madd2_i16(wv[2 * g], _mm256_load_si256(q + 2 * g),
+                                     wv[2 * g + 1], _mm256_load_si256(q + 2 * g + 1));
                 // one hadd tree for the four group sums (as rows_t): lane k = group k, exact int32
                 const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
                 const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
@@ -194,8 +206,13 @@ bool tqp_fast_on() {
 
 }  // namespace
 
+#if defined(STRATA_TQ_AVXVNNI)
+void tq_rows_avxvnni_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
+                         float* const* out, int r0, int r1) {
+#else
 void tq_rows_avx2_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                       float* const* out, int r0, int r1) {
+#endif
     if (tqp_fast_on()) {
         if (kb == 5) rows_tqp_fast_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
         else if (kb == 6) rows_tqp_fast_t<6>(w, row_bytes, n, a, nt, out, r0, r1);
@@ -207,8 +224,13 @@ void tq_rows_avx2_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const T
     else rows_tqp_t<7>(w, row_bytes, n, a, nt, out, r0, r1);
 }
 
+#if defined(STRATA_TQ_AVXVNNI)
+void tq_rows_avxvnni(int kb, const int16_t* table, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
+                     float* const* out, int r0, int r1) {
+#else
 void tq_rows_avx2(int kb, const int16_t* table, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                   float* const* out, int r0, int r1) {
+#endif
     if (kb == 8) rows_t<8>(table, w, row_bytes, n, a, nt, out, r0, r1);
     else if (kb == 6) rows_t<6>(table, w, row_bytes, n, a, nt, out, r0, r1);
     else if (kb == 5) rows_t<5>(table, w, row_bytes, n, a, nt, out, r0, r1);   // experimental TQK5X

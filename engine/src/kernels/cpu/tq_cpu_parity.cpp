@@ -124,7 +124,7 @@ int check_matrix(int type, int rows, int n, uint32_t seed, bool hadamard) {
     std::vector<float> ref, got;
     run(TqIsa::scalar, NT, ap, ref);
     // (1) every ISA this CPU has, every group size, == scalar bit for bit; (2) group-size independence
-    for (TqIsa isa : {TqIsa::scalar, TqIsa::avx2, TqIsa::avx512}) {
+    for (TqIsa isa : {TqIsa::scalar, TqIsa::avx2, TqIsa::avxvnni, TqIsa::avx512}) {
         if (!tq_isa_ok(isa)) { std::printf("    %-6s not on this CPU: skipped\n", tq_isa_name(isa)); continue; }
         bool ok = true;
         for (int nt = 1; nt <= NT; ++nt)
@@ -339,7 +339,7 @@ int bench(bool quick, const std::string& only) {
     struct Variant { std::string name; int type; ExpertFn fn; bool ok; };
     std::vector<Variant> vars;
     auto add_tq = [&](int type) {
-        for (TqIsa isa : {TqIsa::scalar, TqIsa::avx2, TqIsa::avx512}) {
+        for (TqIsa isa : {TqIsa::scalar, TqIsa::avx2, TqIsa::avxvnni, TqIsa::avx512}) {
             vars.push_back({std::string("strata ") + tq_isa_name(isa), type,
                             [type, isa](const BenchExpert& e, int nt) {
                                 thread_local std::vector<uint8_t> a, h;

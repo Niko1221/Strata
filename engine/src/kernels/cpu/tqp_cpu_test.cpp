@@ -183,7 +183,7 @@ void check_type(int type, bool reference) {
                     NT * c.rows, worst);
         if (bad) fail("scalar kernel differs from the definition", type);
     }
-    for (TqIsa isa : {TqIsa::avx2, TqIsa::avx512}) {
+    for (TqIsa isa : {TqIsa::avx2, TqIsa::avxvnni, TqIsa::avx512}) {
         if (!tq_isa_ok(isa)) { std::printf("type %d %-6s not on this CPU: skipped\n", type, tq_isa_name(isa)); continue; }
         bool ok = true;
         for (int nt = 1; nt <= NT; ++nt)
@@ -208,7 +208,7 @@ void check_type(int type, bool reference) {
         for (int t = 0; t < NT; ++t) { p0[t] = ff0.data() + (size_t) t * c.rows; p1[t] = ff1.data() + (size_t) t * c.rows; }
         tq_gu_rows(TqIsa::scalar, type, blob.data(), c.rb, up_off, c.n, c.ap, NT, p0, 0, c.rows);
         bool ok = true;
-        for (TqIsa isa : {TqIsa::avx2, TqIsa::avx512}) {
+        for (TqIsa isa : {TqIsa::avx2, TqIsa::avxvnni, TqIsa::avx512}) {
             if (!tq_isa_ok(isa)) continue;
             tq_gu_rows(isa, type, blob.data(), c.rb, up_off, c.n, c.ap, NT, p1, 0, c.rows);
             ok = ok && same_bits(ff0.data(), ff1.data(), ff0.size());
