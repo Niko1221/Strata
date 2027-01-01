@@ -452,7 +452,8 @@ private:
 };
 
 int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, int n_slots,
-                         GlimmerBackend backend, LanePool* lanes = nullptr) {
+                         strata::execution::Backend backend, LanePool* lanes = nullptr,
+                         const strata::execution::ExecutionSchedule* builder_plan = nullptr) {
     const auto& cfg = engine.config();
     const auto& ri = engine.runtime_info();
     if (lanes) n_slots = lanes->size();
@@ -465,7 +466,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, int n_sl
 #endif
                 "\n",
                 kStrataGlimmerVersion,
-                glimmer_backend_name(backend),
+                strata::execution::backend_name(backend),
                 gpus,
                 cfg.vocab_size,
                 n_slots,
@@ -541,6 +542,19 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, int n_sl
         if (batch_busy) {
             have_line = in->try_next(line, seq, eof_seen);
             if (!have_line) {
+                if (builder_plan && *builder_plan && !lanes) {
+                    const int active_now = engine.batch_active_count();
+                    strata::execution::RuntimeStepState step_state{};
+                    step_state.active_sequences = active_now;
+                    step_state.staged_writers = active_now;
+                    step_state.step_verify_rows = active_now;
+                    step_state.step_proposal_rows = 0;
+                    const auto guard = strata::execution::check_runtime_step(*builder_plan, step_state);
+                    if (!guard) {
+                        std::fprintf(stderr, "[glimmer] EngineBuilder step guard: %s\n", guard.reason);
+                        return 2;
+                    }
+                }
                 const bool stepped = window();
                 if (!stepped && engine.batch_active_count() == 0 && eof_seen) return 0;
                 if (!stepped) {
@@ -1707,6 +1721,19 @@ bool parse_kv_mode(const std::string& v, KvMode& out, bool swa_only) {
     return false;
 }
 
+std::optional<strata::memory::KvFormat> kv_mode_to_format(KvMode m) noexcept {
+    using strata::memory::KvFormat;
+    switch (m) {
+        case KvMode::Fp16:  return KvFormat::Fp16;
+        case KvMode::Q8_0:  return KvFormat::Q8_0;
+        case KvMode::Q5_0:  return KvFormat::Q5_0;
+        case KvMode::Q4_0:  return KvFormat::Q4_0;
+        case KvMode::Q4_1:  return KvFormat::Q4_1;
+        case KvMode::NvFp4: return KvFormat::NvFp4;
+        default:            return std::nullopt;
+    }
+}
+
 bool parse_tri_mode(const std::string& v, int& out) {
     if (v == "auto" || v == "AUTO") { out = -1; return true; }
     if (v == "0" || v == "off" || v == "false") { out = 0; return true; }
@@ -2191,6 +2218,25 @@ int main(int argc, char** argv) {
             opts.lanes = n_lanes;
         }
 #endif
+        strata::execution::ExecutionSchedule preload_exec{};
+        if (engine_builder) {
+            if (opts.max_context < 64 || opts.max_context > 1048576) {
+                std::cerr << "glimmer: EngineBuilder pre-load rejected max_context=" << opts.max_context
+                          << " (expected 64..1048576)\n";
+                return 2;
+            }
+            const auto req_kv = kv_mode_to_format(opts.kv_mode);
+            preload_exec = serve_schedule(
+                serve_backend(), opts.parallel_slots, opts.parallel_slots, opts.gpus,
+                /*paged=*/opts.gpus == 1,
+                /*vision_loaded=*/!opts.mmproj_path.empty(), /*require_vision=*/!opts.mmproj_path.empty(),
+                /*dflash_loaded=*/!opts.draft_gguf.empty(), /*require_dflash=*/!opts.draft_gguf.empty(),
+                opts.draft_offer_k, req_kv, req_kv);
+            if (!preload_exec) {
+                std::cerr << "glimmer: EngineBuilder pre-load rejected request: " << preload_exec.error << "\n";
+                return 2;
+            }
+        }
 #if !GLIMMER_CUDA_ENGINE
         if (!opts.control_vectors.empty()) {
             std::cerr << "strata-glimmer: control vectors require the CUDA backend\n";
@@ -2221,36 +2267,58 @@ int main(int argc, char** argv) {
         }
 
         if (serve_line_proto) {
-#if defined(STRATA_GLIMMER_METAL)
-            constexpr auto backend = GlimmerBackend::metal;
-#elif defined(STRATA_GLIMMER_SYCL)
-            constexpr auto backend = GlimmerBackend::sycl;
-#elif defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
-            constexpr auto backend = GlimmerBackend::hip;
-#else
-            constexpr auto backend = GlimmerBackend::cuda;
-#endif
+            constexpr auto backend = serve_backend();
             int slots = std::max(1, engine.batch_slots());
+            strata::execution::ExecutionSchedule planned_exec{};
             if (engine_builder) {
-                const auto plan = serve_schedule(backend, opts.parallel_slots, engine.batch_slots(), opts.gpus,
-                                                 engine.runtime_info().paged_batch_active,
-                                                 engine.has_mmproj(), !opts.mmproj_path.empty());
-                if (!plan) {
-                    std::cerr << "glimmer: EngineBuilder: " << plan.error << "\n";
+                const auto& ri = engine.runtime_info();
+                std::string kv_lower = ri.global_kv_name;
+                for (char& ch : kv_lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                const auto actual_kv = strata::memory::kv_format_from_alias(kv_lower);
+                const auto requested_kv = kv_mode_to_format(opts.kv_mode);
+                // Compare the original request with the resources that survived loading.
+                strata::execution::AllocationSnapshot alloc{};
+                alloc.allocated_sequences = engine.batch_slots();
+                alloc.allocated_decode_writers = engine.batch_slots();
+                alloc.allocated_verify_rows = std::min(
+                    kMaxSoloVerifyRows,
+                    std::max(engine.batch_slots(),
+                             ri.dflash_loaded ? (1 + kMaxDflashTokens) : engine.batch_slots()));
+                alloc.allocated_kv = actual_kv;
+                alloc.drafter_loaded = ri.dflash_loaded
+                    ? strata::execution::DrafterKind::dfly2
+                    : strata::execution::DrafterKind::none;
+                alloc.drafter_max_tokens = ri.dflash_loaded ? kMaxDflashTokens : 0;
+                alloc.vision_mode = engine.has_mmproj()
+                    ? strata::execution::VisionMode::exclusive
+                    : strata::execution::VisionMode::disabled;
+                if (const auto rec = strata::execution::reconcile_allocation(preload_exec, alloc); !rec) {
+                    std::cerr << "glimmer: EngineBuilder post-allocation check failed: " << rec.reason << "\n";
                     return 2;
                 }
-                slots = plan.sequences;
-                std::fprintf(stderr, "[glimmer] EngineBuilder: %d slots, %d decode rows\n", slots, plan.decode_rows);
+                planned_exec = serve_schedule(backend, opts.parallel_slots, engine.batch_slots(), opts.gpus,
+                                              ri.paged_batch_active, engine.has_mmproj(), !opts.mmproj_path.empty(),
+                                              ri.dflash_loaded, !opts.draft_gguf.empty(), opts.draft_offer_k,
+                                              actual_kv, requested_kv);
+                if (!planned_exec) {
+                    std::cerr << "glimmer: EngineBuilder: " << planned_exec.error << "\n";
+                    return 2;
+                }
+                slots = planned_exec.sequences;
+                std::fprintf(stderr, "[glimmer] EngineBuilder: %d slots, %d decode rows, %d verify rows\n",
+                             slots, planned_exec.decode_rows, planned_exec.verify_rows);
             }
 #if GLIMMER_CUDA_ENGINE
             if (n_lanes > 1) {
                 std::vector<GlimmerEngine*> all{&engine};
                 for (auto& e : more_lanes) all.push_back(e.get());
                 LanePool pool(all, engine.config());
-                return run_serve_line_proto(engine, opts.max_context, opts.gpus, n_lanes, backend, &pool);
+                return run_serve_line_proto(engine, opts.max_context, opts.gpus, n_lanes, backend, &pool,
+                                            engine_builder ? &planned_exec : nullptr);
             }
 #endif
-            return run_serve_line_proto(engine, opts.max_context, opts.gpus, slots, backend);
+            return run_serve_line_proto(engine, opts.max_context, opts.gpus, slots, backend, nullptr,
+                                        engine_builder ? &planned_exec : nullptr);
         }
 
         if (serve_stdio) {
