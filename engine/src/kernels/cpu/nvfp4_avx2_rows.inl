@@ -9,8 +9,14 @@ STRATA_NVFP4_FN static inline __m256i decode32(const uint8_t* qs, const __m256i 
     return _mm256_permute4x64_epi64(_mm256_shuffle_epi8(lut, nib), 0xD8);
 }
 
+#if NVFP4_TIER == 1
+using ActsT = ActsBias;
+#else
+using ActsT = Acts;
+#endif
+
 template <int R, int NT>
-STRATA_NVFP4_FN static inline void rows_dot(const uint8_t* const rows[R], const Acts& a, float res[R][NT]) {
+STRATA_NVFP4_FN static inline void rows_dot(const uint8_t* const rows[R], const ActsT& a, float res[R][NT]) {
     const __m256i m4 = _mm256_set1_epi8(0x0F);
 #if NVFP4_TIER == 1
     // Biased unsigned doubled E2M1 table (kvalues_fp4 + 12 in [0, 24]) for vpdpbusd.
@@ -83,7 +89,7 @@ STRATA_NVFP4_FN static inline void rows_dot(const uint8_t* const rows[R], const 
 }
 
 template <int NT>
-STRATA_NVFP4_FN static void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, float* const* ff,
+STRATA_NVFP4_FN static void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const ActsT& a, float* const* ff,
                                     int r0, int r1, float sg, float su) {
     for (int r = r0; r < r1; ++r) {
         const uint8_t* ptrs[2] = {blob + (size_t) r * gu_row, blob + up_off + (size_t) r * gu_row};
@@ -108,7 +114,7 @@ STRATA_NVFP4_FN static void gu_rows(const uint8_t* blob, size_t gu_row, size_t u
 }
 
 template <int NT>
-STRATA_NVFP4_FN static void dot_rows(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* out, int r0,
+STRATA_NVFP4_FN static void dot_rows(const uint8_t* w, size_t row_bytes, const ActsT& a, float* const* out, int r0,
                                      int r1, float scale) {
     int r = r0;
     constexpr int kFuseMaxNt = (NVFP4_TIER == 0) ? 1 : 2;
@@ -132,7 +138,7 @@ STRATA_NVFP4_FN static void dot_rows(const uint8_t* w, size_t row_bytes, const A
 }
 
 STRATA_NVFP4_NOINLINE STRATA_NVFP4_FN static void dispatch_gu(const uint8_t* blob, size_t gu_row, size_t up_off,
-                                                              const Acts& a, float* const* f, int r0, int r1,
+                                                              const ActsT& a, float* const* f, int r0, int r1,
                                                               float sg, float su) {
     switch (a.nt) {
         case 1: gu_rows<1>(blob, gu_row, up_off, a, f, r0, r1, sg, su); break;
@@ -146,7 +152,7 @@ STRATA_NVFP4_NOINLINE STRATA_NVFP4_FN static void dispatch_gu(const uint8_t* blo
     }
 }
 
-STRATA_NVFP4_NOINLINE STRATA_NVFP4_FN static void dispatch_dot(const uint8_t* w, size_t row_bytes, const Acts& a,
+STRATA_NVFP4_NOINLINE STRATA_NVFP4_FN static void dispatch_dot(const uint8_t* w, size_t row_bytes, const ActsT& a,
                                                                float* const* o, int r0, int r1, float scale) {
     switch (a.nt) {
         case 1: dot_rows<1>(w, row_bytes, a, o, r0, r1, scale); break;

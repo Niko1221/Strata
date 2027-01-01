@@ -30,23 +30,19 @@
 #endif
 #if defined(_MSC_VER)
 #define STRATA_NVFP4_NOINLINE __declspec(noinline)
-#define STRATA_AVXVNNI_FN
-#define STRATA_AVXVNNI_INT8_FN
 #elif defined(__GNUC__) || defined(__clang__)
 #define STRATA_NVFP4_NOINLINE __attribute__((noinline))
-#if STRATA_AVXVNNI
+#else
+#define STRATA_NVFP4_NOINLINE
+#endif
+#if STRATA_AVXVNNI && (defined(__GNUC__) || defined(__clang__))
 #define STRATA_AVXVNNI_FN __attribute__((target("avxvnni")))
 #else
 #define STRATA_AVXVNNI_FN
 #endif
-#if STRATA_AVXVNNI_INT8
+#if STRATA_AVXVNNI_INT8 && (defined(__GNUC__) || defined(__clang__))
 #define STRATA_AVXVNNI_INT8_FN __attribute__((target("avxvnniint8")))
 #else
-#define STRATA_AVXVNNI_INT8_FN
-#endif
-#else
-#define STRATA_NVFP4_NOINLINE
-#define STRATA_AVXVNNI_FN
 #define STRATA_AVXVNNI_INT8_FN
 #endif
 
@@ -98,25 +94,30 @@ inline float hsum8(const __m256 x) {   // ggml's hsum_float_8
 constexpr int kMaxBlocks = 64;   // rows of up to 4096 values (n_embd 2560)
 constexpr int kMaxW = 8;
 
-struct Acts {   // per token and block, the two Q8_0 blocks' scales (+ vpdpbusd bias when tier == 1); built once per call
+struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once per call, reused by every row
     int nt = 0, nb = 0;
     const block_q8_0* y[kMaxW] = {};
     float dy[kMaxW * kMaxBlocks * 2];
+    Acts(const void* const* act, int nt_, int nb_) : nt(nt_), nb(nb_) {
+        for (int t = 0; t < nt; ++t) {
+            y[t] = (const block_q8_0*) act[t];
+            for (int ib = 0; ib < 2 * nb; ++ib) dy[(size_t) t * 2 * nb + ib] = h2f(y[t][ib].d);
+        }
+    }
+};
+
+struct ActsBias : Acts {   // AVX-VNNI (vpdpbusd) tier adds per-token -12 * sum4(q) bias without bloating other tiers' stack
     alignas(32) int32_t bias[kMaxW * kMaxBlocks * 2 * 8];
-    Acts(const void* const* act, int nt_, int nb_, bool need_bias) : nt(nt_), nb(nb_) {
+    ActsBias(const void* const* act, int nt_, int nb_) : Acts(act, nt_, nb_) {
         const __m256i c12 = _mm256_set1_epi8(12);
         const __m256i ones = _mm256_set1_epi16(1);
         const __m256i zero = _mm256_setzero_si256();
         for (int t = 0; t < nt; ++t) {
-            y[t] = (const block_q8_0*) act[t];
             for (int ib = 0; ib < 2 * nb; ++ib) {
                 const size_t idx = (size_t) t * 2 * nb + ib;
-                dy[idx] = h2f(y[t][ib].d);
-                if (need_bias) {
-                    const __m256i q = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
-                    const __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(c12, q), ones);
-                    _mm256_store_si256((__m256i*) (bias + idx * 8), _mm256_sub_epi32(zero, s));
-                }
+                const __m256i q = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                const __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(c12, q), ones);
+                _mm256_store_si256((__m256i*) (bias + idx * 8), _mm256_sub_epi32(zero, s));
             }
         }
     }
@@ -180,14 +181,14 @@ void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                        float* const* ff, int r0, int r1, float s_gate, float s_up) {
     const int tier = nvfp4_tier();
     slices(nt, [&](int t0, int w) {
-        const Acts a(act + t0, w, n / QK_NVFP4, tier == 1);
         float* const* f = ff + t0;
 #if STRATA_AVXVNNI_INT8
-        if (tier == 2) { vnni_int8::dispatch_gu(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); return; }
+        if (tier == 2) { const Acts a(act + t0, w, n / QK_NVFP4); vnni_int8::dispatch_gu(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); return; }
 #endif
 #if STRATA_AVXVNNI
-        if (tier == 1) { dpbusd::dispatch_gu(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); return; }
+        if (tier == 1) { const ActsBias a(act + t0, w, n / QK_NVFP4); dpbusd::dispatch_gu(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); return; }
 #endif
+        const Acts a(act + t0, w, n / QK_NVFP4);
         plain::dispatch_gu(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up);
     });
 }
@@ -196,14 +197,14 @@ void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const
                     int r0, int r1, float scale) {
     const int tier = nvfp4_tier();
     slices(nt, [&](int t0, int k) {
-        const Acts a(act + t0, k, n / QK_NVFP4, tier == 1);
         float* const* o = out + t0;
 #if STRATA_AVXVNNI_INT8
-        if (tier == 2) { vnni_int8::dispatch_dot(w, row_bytes, a, o, r0, r1, scale); return; }
+        if (tier == 2) { const Acts a(act + t0, k, n / QK_NVFP4); vnni_int8::dispatch_dot(w, row_bytes, a, o, r0, r1, scale); return; }
 #endif
 #if STRATA_AVXVNNI
-        if (tier == 1) { dpbusd::dispatch_dot(w, row_bytes, a, o, r0, r1, scale); return; }
+        if (tier == 1) { const ActsBias a(act + t0, k, n / QK_NVFP4); dpbusd::dispatch_dot(w, row_bytes, a, o, r0, r1, scale); return; }
 #endif
+        const Acts a(act + t0, k, n / QK_NVFP4);
         plain::dispatch_dot(w, row_bytes, a, o, r0, r1, scale);
     });
 }
