@@ -3108,6 +3108,13 @@ struct Model::Impl {
     // ---- loading
     bool load(const Options& opt, std::string& err) {
         o = opt;
+        if (o.deterministic) {
+            o.expert_cache = false;
+            o.profile_readonly = true;
+            sync_decode = true;
+            ahead_mode = 0;
+            ahead_order = false;
+        }
         const double t0 = now_ms();
         if (!o.model.empty()) {
             if (!pk.load_direct(o, err)) return false;
@@ -3365,8 +3372,8 @@ struct Model::Impl {
                 ? (tp_rec.active ? (float) tp_rec.recent_slots
                                  : (devs.size() == 1 && gpu_expert_share() < 0.25 ? 8.0f : (float) tp_rec.recent_slots))
                 : 0.0f;
-        recent_n = std::max(0, (int) env_f("DS4_RECENT", def_recent));
-        recent_from_land = land_wants_recent && !tp_wants_recent && std::getenv("DS4_RECENT") == nullptr && recent_n > 0;
+        recent_n = o.deterministic ? 0 : std::max(0, (int) env_f("DS4_RECENT", def_recent));
+        recent_from_land = !o.deterministic && land_wants_recent && !tp_wants_recent && std::getenv("DS4_RECENT") == nullptr && recent_n > 0;
         if (chunk > 0) {
             chunk = std::min(kMaxChunk, std::max(dc != nullptr ? 16 : 256, chunk / 16 * 16));
             eg_cap = (size_t) chunk;
@@ -8373,7 +8380,7 @@ struct Model::Impl {
     // for), nor with fewer than 8 experts on the lane in any layer.
     static constexpr double kLaneGain = 0.05;
     void tune_lane() {
-        if (o.cpu_threads > 0 || std::getenv("STRATA_DS4_CPU_LANE") != nullptr || pools.empty()) return;
+        if (o.deterministic || o.cpu_threads > 0 || std::getenv("STRATA_DS4_CPU_LANE") != nullptr || pools.empty()) return;
         std::vector<LaneCfg> cfgs = lane_cfgs();
         cfgs.erase(std::remove_if(cfgs.begin(), cfgs.end(), [](const LaneCfg& c) { return !c.measured; }), cfgs.end());
         if (cfgs.size() < 2) return;   // (one way on this host: nothing to measure)
@@ -9991,7 +9998,8 @@ struct Model::Impl {
         if (ldx == 0) ldx = (size_t) g.dim;
         if (l.lay.fmt == gg::kFmtMXFP4) {
             StoreHold hold(this, l, ents);
-            static const bool split = std::getenv("DS4_MISS_SPLIT") == nullptr || std::atoi(std::getenv("DS4_MISS_SPLIT")) != 0;
+            static const bool split_env = std::getenv("DS4_MISS_SPLIT") == nullptr || std::atoi(std::getenv("DS4_MISS_SPLIT")) != 0;
+            const bool split = !o.deterministic && split_env;
             if (!split || ord != nullptr || !hold.m || ents.size() < 2) {
                 hold.wait_all();
                 return cpu_experts_mx(l, x, ents, ldx, ord);
