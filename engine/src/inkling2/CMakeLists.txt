@@ -116,6 +116,7 @@ add_library(strata_inkling_core STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2_loop.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_cpu_backend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avxvnni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512_gate.cpp
   ${_ink_engine_root}/src/platform/vram_guard.cpp
@@ -154,6 +155,15 @@ if(_ink_cpu_x86)
       set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp PROPERTIES
         COMPILE_OPTIONS "/arch:AVX2"
         COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX2=1")
+      if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avxvnni.cpp PROPERTIES
+          COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni"
+          COMPILE_DEFINITIONS "INK_BUILD_HOST_AVXVNNI=1")
+      else()
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avxvnni.cpp PROPERTIES
+          COMPILE_OPTIONS "/arch:AVX2"
+          COMPILE_DEFINITIONS "INK_BUILD_HOST_AVXVNNI=1")
+      endif()
       # AVX-512 host kernels: this one file only, called only after caps().avx512 (a CPU without it never runs an instruction of it)
       set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512.cpp PROPERTIES
         COMPILE_OPTIONS "/arch:AVX512"
@@ -171,6 +181,18 @@ if(_ink_cpu_x86)
       set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp PROPERTIES
         COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c"
         COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX2=1")
+      include(CheckCXXSourceCompiles)
+      set(CMAKE_REQUIRED_FLAGS "-mavx2 -mavxvnni")
+      check_cxx_source_compiles([=[
+#include <immintrin.h>
+int main() { __m256i z = _mm256_setzero_si256(); return _mm256_extract_epi32(_mm256_dpbusd_avx_epi32(z, z, z), 0); }
+]=] INK_HAVE_AVXVNNI)
+      unset(CMAKE_REQUIRED_FLAGS)
+      if(INK_HAVE_AVXVNNI)
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avxvnni.cpp PROPERTIES
+          COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-mavxvnni"
+          COMPILE_DEFINITIONS "INK_BUILD_HOST_AVXVNNI=1")
+      endif()
       # AVX-512 (F, BW, VL, DQ; no VNNI, so Skylake-X runs it too): this one file only, behind caps().avx512
       set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512.cpp PROPERTIES
         COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c"

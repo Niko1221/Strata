@@ -2,6 +2,7 @@
 // same order of float adds) and agree with a plain scalar reference. Random payloads, scales and activations; the formats 2 .. 6; T = 1, 3, 16 tokens.
 // No GPU. On a CPU without AVX2 (or a build without the AVX2 unit) the kernels are unavailable and the test passes by skipping.
 #include "ink_host_avx2.h"
+#include "ink_host_avxvnni.h"
 
 #include <cmath>
 #include <cstdio>
@@ -198,6 +199,44 @@ int main() {
         float out[1];
         CHECK(!host_avx2::dot_sk_row_multi(row.data(), 8, 262, 9, xp, 1, out));
         CHECK(!host_avx2::dot_sk_row_multi(row.data(), 1, 58, 9, xp, 1, out));
+        if (host_avxvnni::available()) {
+            CHECK(!host_avxvnni::dot_sk_row_multi(row.data(), 8, 262, 9, xp, 1, out));
+            CHECK(!host_avxvnni::dot_sk_row_multi(row.data(), 1, 58, 9, xp, 1, out));
+        }
+    }
+    // 256-bit AVX-VNNI parity: 0-ULP bit-exact against host_avx2 across S2..S6 multi-token, pair, and S8_K (-128/-128 edge)
+    if (host_avxvnni::available()) {
+        for (int fmt = 2; fmt <= 6; ++fmt) {
+            const int sb = sb_bytes(fmt);
+            std::vector<uint8_t> row((size_t)9 * sb);
+            fill_row(row, sb);
+            for (int T : {1, 3, 16}) {
+                std::vector<std::vector<Xq>> xs((size_t)T, std::vector<Xq>(36));
+                std::vector<const uint8_t*> xp((size_t)T);
+                for (int t = 0; t < T; ++t) { fill_x(xs[(size_t)t]); xp[(size_t)t] = reinterpret_cast<const uint8_t*>(xs[(size_t)t].data()); }
+                std::vector<float> a2((size_t)T), av((size_t)T), p0_2((size_t)T), p1_2((size_t)T), p0_v((size_t)T), p1_v((size_t)T);
+                CHECK(host_avx2::dot_sk_row_multi(row.data(), fmt, sb, 9, xp.data(), T, a2.data()));
+                CHECK(host_avxvnni::dot_sk_row_multi(row.data(), fmt, sb, 9, xp.data(), T, av.data()));
+                CHECK(std::memcmp(a2.data(), av.data(), (size_t)T * 4) == 0);
+                CHECK(host_avx2::dot_sk_pair_multi(row.data(), fmt, sb, xp.data(), T, p0_2.data(), p1_2.data()));
+                CHECK(host_avxvnni::dot_sk_pair_multi(row.data(), fmt, sb, xp.data(), T, p0_v.data(), p1_v.data()));
+                CHECK(std::memcmp(p0_2.data(), p0_v.data(), (size_t)T * 4) == 0);
+                CHECK(std::memcmp(p1_2.data(), p1_v.data(), (size_t)T * 4) == 0);
+            }
+        }
+        // S8_K extremal edge cases: -128 * -128, -128 * 127, all-zero
+        for (int mode = 0; mode < 3; ++mode) {
+            int8_t w64[64], q64[64];
+            for (int i = 0; i < 64; ++i) {
+                if (mode == 0) { w64[i] = -128; q64[i] = -128; }
+                else if (mode == 1) { w64[i] = -128; q64[i] = (i & 1) ? -128 : 127; }
+                else { w64[i] = 0; q64[i] = 0; }
+            }
+            const float v2 = host_avx2::dot_sk_sub64(reinterpret_cast<const uint8_t*>(w64), 8, 0, q64, 0.25f, 0.0f, 0.5f, nullptr);
+            const float vv = host_avxvnni::dot_sk_sub64(reinterpret_cast<const uint8_t*>(w64), 8, 0, q64, 0.25f, 0.0f, 0.5f, nullptr);
+            CHECK(std::memcmp(&v2, &vv, 4) == 0);
+        }
+        std::printf("ink_host_sk_test: avxvnni 0-ULP parity OK\n");
     }
     if (failed) { std::fprintf(stderr, "%d checks failed\n", failed); return 1; }
     std::printf("ink_host_sk_test OK\n");
