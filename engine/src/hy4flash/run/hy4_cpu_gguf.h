@@ -1220,12 +1220,16 @@ static inline void row_dot_iq4nl_avx2(const uint8_t* row, const GgufActRow* cons
 }
 
 template <int CODE, int M>
-static void rows_m_avx2(const uint8_t* W, int nrows, const GgufActRow* const* X, float* out, int pf) {
+static void rows_m_avx2(const uint8_t* W, int nrows, const GgufActRow* const* X, float* out, int pf, bool prefetch_nta) {
     const size_t rb = gguf_cpu_row_bytes(CODE, 1536);
     for (int r = 0; r < nrows; ++r) {
         if (pf && r + pf < nrows) {
             const char* pp = (const char*)(W + (size_t)(r + pf) * rb);
-            for (size_t o = 0; o < rb; o += 64) _mm_prefetch(pp + o, _MM_HINT_T0);
+            if (prefetch_nta) {
+                for (size_t o = 0; o < rb; o += 64) _mm_prefetch(pp + o, _MM_HINT_NTA);
+            } else {
+                for (size_t o = 0; o < rb; o += 64) _mm_prefetch(pp + o, _MM_HINT_T0);
+            }
         }
         float o[M];
         const uint8_t* rp = W + (size_t)r * rb;
@@ -1250,42 +1254,42 @@ static void rows_m_avx2(const uint8_t* W, int nrows, const GgufActRow* const* X,
 }
 
 template <int CODE>
-static void rows_fmt_avx2(const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, int pf) {
+static void rows_fmt_avx2(const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, int pf, bool prefetch_nta) {
     for (int g0 = 0; g0 < m; g0 += 8) {
         const int mg = std::min(8, m - g0);
         const GgufActRow* const* x = X + g0;
         float* o = out + (size_t)g0 * nrows;
         switch (mg) {
-            case 1: rows_m_avx2<CODE, 1>(W, nrows, x, o, pf); break;
-            case 2: rows_m_avx2<CODE, 2>(W, nrows, x, o, pf); break;
-            case 3: rows_m_avx2<CODE, 3>(W, nrows, x, o, pf); break;
-            case 4: rows_m_avx2<CODE, 4>(W, nrows, x, o, pf); break;
-            case 5: rows_m_avx2<CODE, 5>(W, nrows, x, o, pf); break;
-            case 6: rows_m_avx2<CODE, 6>(W, nrows, x, o, pf); break;
-            case 7: rows_m_avx2<CODE, 7>(W, nrows, x, o, pf); break;
-            default: rows_m_avx2<CODE, 8>(W, nrows, x, o, pf); break;
+            case 1: rows_m_avx2<CODE, 1>(W, nrows, x, o, pf, prefetch_nta); break;
+            case 2: rows_m_avx2<CODE, 2>(W, nrows, x, o, pf, prefetch_nta); break;
+            case 3: rows_m_avx2<CODE, 3>(W, nrows, x, o, pf, prefetch_nta); break;
+            case 4: rows_m_avx2<CODE, 4>(W, nrows, x, o, pf, prefetch_nta); break;
+            case 5: rows_m_avx2<CODE, 5>(W, nrows, x, o, pf, prefetch_nta); break;
+            case 6: rows_m_avx2<CODE, 6>(W, nrows, x, o, pf, prefetch_nta); break;
+            case 7: rows_m_avx2<CODE, 7>(W, nrows, x, o, pf, prefetch_nta); break;
+            default: rows_m_avx2<CODE, 8>(W, nrows, x, o, pf, prefetch_nta); break;
         }
     }
 }
 
-static inline void rows_gemm_avx2(int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, int pf) {
+static inline void rows_gemm_avx2(int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, int pf, bool prefetch_nta = false) {
     switch (code) {
-        case GCPU_Q1_0:    rows_fmt_avx2<GCPU_Q1_0>(W, nrows, X, m, out, pf); break;
-        case GCPU_Q2_K:    rows_fmt_avx2<GCPU_Q2_K>(W, nrows, X, m, out, pf); break;
-        case GCPU_Q3_K:    rows_fmt_avx2<GCPU_Q3_K>(W, nrows, X, m, out, pf); break;
-        case GCPU_Q4_K:    rows_fmt_avx2<GCPU_Q4_K>(W, nrows, X, m, out, pf); break;
-        case GCPU_Q5_K:    rows_fmt_avx2<GCPU_Q5_K>(W, nrows, X, m, out, pf); break;
-        case GCPU_Q6_K:    rows_fmt_avx2<GCPU_Q6_K>(W, nrows, X, m, out, pf); break;
-        case GCPU_IQ2_XXS: rows_fmt_avx2<GCPU_IQ2_XXS>(W, nrows, X, m, out, pf); break;
-        case GCPU_IQ2_XS:  rows_fmt_avx2<GCPU_IQ2_XS>(W, nrows, X, m, out, pf); break;
-        case GCPU_IQ2_S:   rows_fmt_avx2<GCPU_IQ2_S>(W, nrows, X, m, out, pf); break;
-        case GCPU_IQ3_XXS: rows_fmt_avx2<GCPU_IQ3_XXS>(W, nrows, X, m, out, pf); break;
-        case GCPU_IQ3_S:   rows_fmt_avx2<GCPU_IQ3_S>(W, nrows, X, m, out, pf); break;
-        case GCPU_IQ4_NL:  rows_fmt_avx2<GCPU_IQ4_NL>(W, nrows, X, m, out, pf); break;
-        case GCPU_IQ4_XS:  rows_fmt_avx2<GCPU_IQ4_XS>(W, nrows, X, m, out, pf); break;
-        case GCPU_Q8_0:    rows_fmt_avx2<GCPU_Q8_0>(W, nrows, X, m, out, pf); break;
-        case GCPU_BF16:    rows_fmt_avx2<GCPU_BF16>(W, nrows, X, m, out, pf); break;
-        case GCPU_F16:     rows_fmt_avx2<GCPU_F16>(W, nrows, X, m, out, pf); break;
+        case GCPU_Q1_0:    rows_fmt_avx2<GCPU_Q1_0>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_Q2_K:    rows_fmt_avx2<GCPU_Q2_K>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_Q3_K:    rows_fmt_avx2<GCPU_Q3_K>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_Q4_K:    rows_fmt_avx2<GCPU_Q4_K>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_Q5_K:    rows_fmt_avx2<GCPU_Q5_K>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_Q6_K:    rows_fmt_avx2<GCPU_Q6_K>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_IQ2_XXS: rows_fmt_avx2<GCPU_IQ2_XXS>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_IQ2_XS:  rows_fmt_avx2<GCPU_IQ2_XS>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_IQ2_S:   rows_fmt_avx2<GCPU_IQ2_S>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_IQ3_XXS: rows_fmt_avx2<GCPU_IQ3_XXS>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_IQ3_S:   rows_fmt_avx2<GCPU_IQ3_S>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_IQ4_NL:  rows_fmt_avx2<GCPU_IQ4_NL>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_IQ4_XS:  rows_fmt_avx2<GCPU_IQ4_XS>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_Q8_0:    rows_fmt_avx2<GCPU_Q8_0>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_BF16:    rows_fmt_avx2<GCPU_BF16>(W, nrows, X, m, out, pf, prefetch_nta); break;
+        case GCPU_F16:     rows_fmt_avx2<GCPU_F16>(W, nrows, X, m, out, pf, prefetch_nta); break;
         default: break;
     }
 }

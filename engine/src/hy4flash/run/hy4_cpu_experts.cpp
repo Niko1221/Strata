@@ -15,6 +15,7 @@
 
 #include "hy4_io.h"
 #include "strata/artifact/strata_layout.hpp"
+#include "strata/core/cpu_moe_pool.hpp"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ssd_stream_scheduler.hpp"
 #include "strata/io/direct_io_queue.hpp"
@@ -585,15 +586,22 @@ static inline void row_dot(const uint8_t* row, const ActRow* const* X, float* ou
     for (int t = 0; t < M; ++t) out[t] = hsum256(facc[t]);
 }
 
+static thread_local bool tl_prefetch_nta = false;
+
 // nrows rows x M tokens; out[i*nrows + r]
 template <int FMT, int M, bool HI>
 static void rows_m(const uint8_t* W, int nrows, const ActRow* const* X, float* out) {
     constexpr size_t RBYTES = 6 * (size_t)FmtInfo<FMT>::SB;
     const int pf = g_pf_rows;
+    const bool nta = tl_prefetch_nta;
     for (int r = 0; r < nrows; ++r) {
         if (pf && r + pf < nrows) {  // pull in the row `pf` rows ahead (crosses 4 KiB page boundaries, which the hardware prefetcher does not)
             const char* pp = (const char*)(W + (size_t)(r + pf) * RBYTES);
-            for (size_t o = 0; o < RBYTES; o += 64) _mm_prefetch(pp + o, _MM_HINT_T0);
+            if (nta) {
+                for (size_t o = 0; o < RBYTES; o += 64) _mm_prefetch(pp + o, _MM_HINT_NTA);
+            } else {
+                for (size_t o = 0; o < RBYTES; o += 64) _mm_prefetch(pp + o, _MM_HINT_T0);
+            }
         }
         float o[M];
         row_dot<FMT, M, HI>(W + r * RBYTES, X, o);
@@ -621,7 +629,9 @@ static void rows_fmt(const uint8_t* W, int nrows, const ActRow* const* X, int m,
 }
 
 // W: nrows rows of K=1536 in format `code` (0 = S1.25, 2..6, 8); X[m] activation rows; out[m][nrows]
-static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi = false) {
+static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi = false, bool prefetch_nta = false) {
+    const bool prev_nta = tl_prefetch_nta;
+    tl_prefetch_nta = prefetch_nta;
     if (hi) {
         switch (code) {
             case 0: rows_fmt<0, true>(W, nrows, X, m, out); break;
@@ -632,6 +642,7 @@ static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const
             case 8: rows_fmt<8, true>(W, nrows, X, m, out); break;
             default: rows_fmt<6, true>(W, nrows, X, m, out); break;
         }
+        tl_prefetch_nta = prev_nta;
         return;
     }
     switch (code) {
@@ -643,6 +654,7 @@ static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const
         case 8: rows_fmt<8, false>(W, nrows, X, m, out); break;
         default: rows_fmt<6, false>(W, nrows, X, m, out); break;
     }
+    tl_prefetch_nta = prev_nta;
 }
 HY4_POP_TARGET
 }  // namespace k2
@@ -805,14 +817,21 @@ static inline void row_dot(const uint8_t* row, const ActRow* const* X, float* ou
     for (int t = 0; t < M; ++t) out[t] = hsum256(facc[t]);
 }
 
+static thread_local bool tl_prefetch_nta = false;
+
 template <int FMT, int M, bool HI>
 static void rows_m(const uint8_t* W, int nrows, const ActRow* const* X, float* out) {
     constexpr size_t RBYTES = 6 * (size_t)FmtInfo<FMT>::SB;
     const int pf = g_pf_rows;
+    const bool nta = tl_prefetch_nta;
     for (int r = 0; r < nrows; ++r) {
         if (pf && r + pf < nrows) {
             const char* pp = (const char*)(W + (size_t)(r + pf) * RBYTES);
-            for (size_t o = 0; o < RBYTES; o += 64) _mm_prefetch(pp + o, _MM_HINT_T0);
+            if (nta) {
+                for (size_t o = 0; o < RBYTES; o += 64) _mm_prefetch(pp + o, _MM_HINT_NTA);
+            } else {
+                for (size_t o = 0; o < RBYTES; o += 64) _mm_prefetch(pp + o, _MM_HINT_T0);
+            }
         }
         float o[M];
         row_dot<FMT, M, HI>(W + r * RBYTES, X, o);
@@ -839,7 +858,9 @@ static void rows_fmt(const uint8_t* W, int nrows, const ActRow* const* X, int m,
     }
 }
 
-static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi = false) {
+static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi = false, bool prefetch_nta = false) {
+    const bool prev_nta = tl_prefetch_nta;
+    tl_prefetch_nta = prefetch_nta;
     if (hi) {
         switch (code) {
             case 0: rows_fmt<0, true>(W, nrows, X, m, out); break;
@@ -850,6 +871,7 @@ static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const
             case 8: rows_fmt<8, true>(W, nrows, X, m, out); break;
             default: rows_fmt<6, true>(W, nrows, X, m, out); break;
         }
+        tl_prefetch_nta = prev_nta;
         return;
     }
     switch (code) {
@@ -861,6 +883,7 @@ static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const
         case 8: rows_fmt<8, false>(W, nrows, X, m, out); break;
         default: rows_fmt<6, false>(W, nrows, X, m, out); break;
     }
+    tl_prefetch_nta = prev_nta;
 }
 HY4_POP_TARGET
 }  // namespace k2_vnni
@@ -1067,14 +1090,21 @@ static inline void row_dot(const uint8_t* row, const ActRow* const* X, float* ou
     for (int t = 0; t < M; ++t) out[t] = vaddvq_f32(facc[t]);
 }
 
+static thread_local bool tl_prefetch_nta = false;
+
 template <int FMT, int M, bool HI>
 static void rows_m(const uint8_t* W, int nrows, const ActRow* const* X, float* out) {
     constexpr size_t RBYTES = 6 * (size_t)FmtInfo<FMT>::SB;
     const int pf = g_pf_rows;
+    const bool nta = tl_prefetch_nta;
     for (int r = 0; r < nrows; ++r) {
-        if (pf) {
+        if (pf && r + pf < nrows) {
             const char* pp = (const char*)(W + (size_t)(r + pf) * RBYTES);
-            for (size_t o = 0; o < RBYTES; o += 64) __builtin_prefetch(pp + o, 0, 3);
+            if (nta) {
+                for (size_t o = 0; o < RBYTES; o += 64) __builtin_prefetch(pp + o, 0, 0);
+            } else {
+                for (size_t o = 0; o < RBYTES; o += 64) __builtin_prefetch(pp + o, 0, 3);
+            }
         }
         float o[M];
         row_dot<FMT, M, HI>(W + r * RBYTES, X, o);
@@ -1101,7 +1131,9 @@ static void rows_fmt(const uint8_t* W, int nrows, const ActRow* const* X, int m,
     }
 }
 
-static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi = false) {
+static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi = false, bool prefetch_nta = false) {
+    const bool prev_nta = tl_prefetch_nta;
+    tl_prefetch_nta = prefetch_nta;
     if (hi) {
         switch (code) {
             case 0: rows_fmt<0, true>(W, nrows, X, m, out); break;
@@ -1112,6 +1144,7 @@ static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const
             case 8: rows_fmt<8, true>(W, nrows, X, m, out); break;
             default: rows_fmt<6, true>(W, nrows, X, m, out); break;
         }
+        tl_prefetch_nta = prev_nta;
         return;
     }
     switch (code) {
@@ -1123,6 +1156,7 @@ static void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const
         case 8: rows_fmt<8, false>(W, nrows, X, m, out); break;
         default: rows_fmt<6, false>(W, nrows, X, m, out); break;
     }
+    tl_prefetch_nta = prev_nta;
 }
 HY4_POP_NEON
 }  // namespace kneon
@@ -1198,12 +1232,12 @@ static inline void kern_store_hi(int k, ActRow* a, int b, const BlockQ8_1_G64& b
     if (k == 2) hy4::k512::store_block_hi(a, b, blk, blk2);
     else k2::store_block_hi(a, b, blk, blk2);
 }
-static void kern_gemm(int k, int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi) {
-    if (k == 2) hy4::k512::rows_gemm(code, W, nrows, X, m, out, hi, g_pf_rows);
+static void kern_gemm(int k, int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi, bool prefetch_nta = false) {
+    if (k == 2) hy4::k512::rows_gemm(code, W, nrows, X, m, out, hi, g_pf_rows, prefetch_nta);
 #if HY4_AVX_VNNI
-    else if (k == 4) k2_vnni::rows_gemm(code, W, nrows, X, m, out, hi);
+    else if (k == 4) k2_vnni::rows_gemm(code, W, nrows, X, m, out, hi, prefetch_nta);
 #endif
-    else k2::rows_gemm(code, W, nrows, X, m, out, hi);
+    else k2::rows_gemm(code, W, nrows, X, m, out, hi, prefetch_nta);
 }
 #elif HY4_NEON_KERNELS
 struct KernCaps {
@@ -1223,8 +1257,8 @@ static KernCaps probe_kernel_caps() {
 }
 static inline void kern_store(int, ActRow* a, int b, const BlockQ8_1_G64& blk) { kneon::store_block(a, b, blk); }
 static inline void kern_store_hi(int, ActRow* a, int b, const BlockQ8_1_G64& blk, const BlockQ8_1_G64& blk2) { kneon::store_block_hi(a, b, blk, blk2); }
-static void kern_gemm(int, int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi) {
-    kneon::rows_gemm(code, W, nrows, X, m, out, hi);
+static void kern_gemm(int, int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi, bool prefetch_nta = false) {
+    kneon::rows_gemm(code, W, nrows, X, m, out, hi, prefetch_nta);
 }
 #endif
 
@@ -1267,9 +1301,9 @@ static void unpack_act_row_blocks(int kern, const ActRow* a, bool hi, BlockQ8_1_
     }
 }
 
-static void kern_gemm_dispatch(int kern, int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi) {
+static void kern_gemm_dispatch(int kern, int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi, bool prefetch_nta = false) {
     if (fast_code_ok((uint8_t)code)) {
-        kern_gemm(kern, code, W, nrows, X, m, out, hi);
+        kern_gemm(kern, code, W, nrows, X, m, out, hi, prefetch_nta);
         return;
     }
     // Per-call library fallback for non-fast formats (e.g. S1.5) so one matrix never disables fast kernels globally.
@@ -1550,6 +1584,8 @@ struct CpuExperts::Impl {
     std::unique_ptr<ColdStore> cs;
     std::vector<const uint8_t*> act_body;    // body pointer per active expert (arena, or cold slot)
     std::vector<int> act_slot;               // cold slot per active expert (-1 = resident)
+    std::vector<uint8_t> act_nta;            // 1 = stream cold expert with PREFETCHNTA (protect warm L3 tier)
+    strata::core::WarmL3Tracker l3_tracker;  // warm-L3 (~75% unified L3) vs cold DRAM/NVMe streaming split
     bool cold_job = false, wave_finished = false;
     int nA = 0;                              // active experts [0, nA) are resident / cache hits (wave 0); the rest are cold misses
     int cur_a0 = 0, cur_a1 = 0, nxt_a0 = 0, nxt_a1 = 0, next_miss = 0;
@@ -1631,7 +1667,15 @@ struct CpuExperts::Impl {
         arena_base = p;
         uint8_t* a = (uint8_t*)(((uintptr_t)p + HP - 1) & ~(uintptr_t)(HP - 1));
 #ifdef MADV_HUGEPAGE
-        madvise(a, bytes, MADV_HUGEPAGE);
+        const char* thp_env = std::getenv("HY4_CPUEXP_THP");
+        // Preserve upstream MADV_HUGEPAGE default (the arena is populated once at load);
+        // HY4_CPUEXP_THP=0 disables it and HY4_CPUEXP_THP=auto gates on fail-closed defrag=[defer]|[never].
+        bool want_thp = true;
+        if (thp_env) {
+            if (std::strcmp(thp_env, "auto") == 0) want_thp = strata::core::thp_defrag_safe();
+            else want_thp = (thp_env[0] != '0');
+        }
+        if (want_thp) madvise(a, bytes, MADV_HUGEPAGE);
 #endif
         arena = a;
         if (want_lock) locked = mlock(arena, bytes) == 0;  // best effort (RLIMIT_MEMLOCK)
@@ -1882,22 +1926,28 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
     std::fprintf(stderr, "[cpuexp] %llu experts resident, %.2f GB in %.1f s (%.2f GB/s), %zu reads, mlock=%s, isa=%s, kernel=%s, act=%s\n",
                  (unsigned long long)n_resident, arena_size / 1e9, t_load, arena_size / 1e9 / std::max(t_load, 1e-9), runs.size(),
                  locked ? "yes" : "no", strata::quant::sk::active_sk_isa(), kern_name(kern), hi ? "hi(2xQ8_1)" : "q8");
+    const uint64_t l3_bytes = strata::core::detect_l3_cache_bytes();
+    const char* wl3_env = std::getenv("STRATA_CPUEXP_WARM_L3");
+    const bool enable_warm_l3 = wl3_env ? (wl3_env[0] != '0') : (l3_bytes >= (64ull << 20));
+    const size_t avg_exp = n_resident > 0 ? (arena_size / (size_t)n_resident) : 0;
+    l3_tracker.configure(nlayers, E, enable_warm_l3 ? l3_bytes : 0, avg_exp);
     start_threads(n_threads);
     return true;
 }
 
-static inline void gguf_gemm_dispatch(int kern, int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out) {
+static inline void gguf_gemm_dispatch(int kern, int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, bool prefetch_nta = false) {
 #if HY4_KERNELS
     if (kern == 2) {
-        hy4::k512::rows_gemm_gguf(code, W, nrows, X, m, out, g_pf_rows);
+        hy4::k512::rows_gemm_gguf(code, W, nrows, X, m, out, g_pf_rows, prefetch_nta);
         return;
     }
     if (kern == 1 || kern == 4) {
-        hy4::gcpu::rows_gemm_avx2(code, W, nrows, X, m, out, g_pf_rows);
+        hy4::gcpu::rows_gemm_avx2(code, W, nrows, X, m, out, g_pf_rows, prefetch_nta);
         return;
     }
 #endif
     (void)kern;
+    (void)prefetch_nta;
     hy4::gcpu::rows_gemm_scalar(code, W, nrows, X, m, out);
 }
 
@@ -2088,6 +2138,11 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
     std::fprintf(stderr, "[cpuexp] GGUF: %llu experts resident, %.2f GB in %.1f s (%.2f GB/s), mlock=%s, kernel=%s (Q8_K)\n",
                  (unsigned long long)n_resident, arena_size / 1e9, t_load, arena_size / 1e9 / std::max(t_load, 1e-9),
                  locked ? "yes" : "no", kern_name(kern));
+    const uint64_t l3_bytes = strata::core::detect_l3_cache_bytes();
+    const char* wl3_env = std::getenv("STRATA_CPUEXP_WARM_L3");
+    const bool enable_warm_l3 = wl3_env ? (wl3_env[0] != '0') : (l3_bytes >= (64ull << 20));
+    const size_t avg_exp = n_resident > 0 ? (arena_size / (size_t)n_resident) : 0;
+    l3_tracker.configure(nlayers, E, enable_warm_l3 ? l3_bytes : 0, avg_exp);
     start_threads(n_threads);
     return true;
 }
@@ -2309,6 +2364,7 @@ void CpuExperts::Impl::start_threads(int n) {
     act_n.assign(E, 0);
     act_body.assign(E, nullptr);
     act_slot.assign(E, -1);
+    act_nta.assign(E, 0);
     threads.reserve(nth);
     for (int i = 0; i < nth; ++i) {
         threads.emplace_back([this, i]() { worker(i); });
@@ -2495,6 +2551,15 @@ void CpuExperts::Impl::plan(const Job& J, int t0, int Tc) {
             pair_tok[p] = t;
             posof[(size_t)t * TOPK + s] = p;
         }
+    if (g_pf_rows > 0 && l3_tracker.enabled()) {
+        for (int a = 0; a < nact; ++a) {
+            const int e = act_e[a];
+            const bool is_cold_nvme = (act_slot[a] >= 0) || (act_body[a] == nullptr);
+            act_nta[a] = l3_tracker.classify_nta(J.layer, e, is_cold_nvme, (uint32_t)act_n[a]) ? 1u : 0u;
+        }
+    } else {
+        for (int a = 0; a < nact; ++a) act_nta[a] = 0u;
+    }
     qctr.v.store(0);
     guctr.v.store(0);
     dnctr.v.store(0);
@@ -2523,8 +2588,9 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
             const int mg = std::min(MGF, m - g0);
             const GgufActRow* xp[MGF];
             for (int i = 0; i < mg; ++i) xp[i] = tokG.p + (size_t)pair_tok[p0 + g0 + i];
-            gguf_gemm_dispatch(kern, r.gu, wg, RB, xp, mg, S.tg.p);
-            gguf_gemm_dispatch(kern, up_code, wu, RB, xp, mg, S.tu.p);
+            const bool nta = act_nta[a] != 0;
+            gguf_gemm_dispatch(kern, r.gu, wg, RB, xp, mg, S.tg.p, nta);
+            gguf_gemm_dispatch(kern, up_code, wu, RB, xp, mg, S.tu.p, nta);
             for (int i = 0; i < mg; ++i) {
                 float h[RB];
                 const float* g = S.tg.p + i * RB;
@@ -2559,8 +2625,9 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
 #pragma loop(no_vector)
 #endif
             for (int i = 0; i < mg; ++i) xp[i] = tokA.p + (size_t)pair_tok[p0 + g0 + i];
-            kern_gemm_dispatch(kern, r.gu, wg, RB, xp, mg, S.tg.p, J.hi);
-            kern_gemm_dispatch(kern, r.gu, wu, RB, xp, mg, S.tu.p, J.hi);
+            const bool nta = act_nta[a] != 0;
+            kern_gemm_dispatch(kern, r.gu, wg, RB, xp, mg, S.tg.p, J.hi, nta);
+            kern_gemm_dispatch(kern, r.gu, wu, RB, xp, mg, S.tu.p, J.hi, nta);
         } else
 #endif
         {
@@ -2638,7 +2705,7 @@ void CpuExperts::Impl::dn_unit(int tid, const Job& J, int a, int c) {
             const GgufActRow* xp[MGF];
             const GgufActRow* base = h2G.p + (size_t)(p0 + g0);
             for (int i = 0; i < mg; ++i) xp[i] = base + i;
-            gguf_gemm_dispatch(kern, r.dn, wd, RB, xp, mg, S.tg.p);
+            gguf_gemm_dispatch(kern, r.dn, wd, RB, xp, mg, S.tg.p, act_nta[a] != 0);
             for (int i = 0; i < mg; ++i) std::memcpy(Y.p + (size_t)(p0 + g0 + i) * D + c * RB, S.tg.p + i * RB, RB * sizeof(float));
         }
         return;
@@ -2656,7 +2723,7 @@ void CpuExperts::Impl::dn_unit(int tid, const Job& J, int a, int c) {
 #pragma loop(no_vector)
 #endif
             for (int i = 0; i < mg; ++i) xp[i] = base + i;
-            kern_gemm_dispatch(kern, r.dn, wd, RB, xp, mg, S.tg.p, J.hi);
+            kern_gemm_dispatch(kern, r.dn, wd, RB, xp, mg, S.tg.p, J.hi, act_nta[a] != 0);
         } else
 #endif
         {

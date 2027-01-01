@@ -26,8 +26,8 @@ namespace k512 {
 
 void store_block(ActRow* a, int b, const strata::quant::sk::BlockQ8_1_G64& blk);
 void store_block_hi(ActRow* a, int b, const strata::quant::sk::BlockQ8_1_G64& blk, const strata::quant::sk::BlockQ8_1_G64& blk2);
-void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi, int pf_rows);
-void rows_gemm_gguf(int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, int pf_rows);
+void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi, int pf_rows, bool prefetch_nta = false);
+void rows_gemm_gguf(int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, int pf_rows, bool prefetch_nta = false);
 
 }  // namespace k512
 #endif

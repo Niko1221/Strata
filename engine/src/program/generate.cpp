@@ -21838,6 +21838,8 @@ int main(int argc, char** argv) {
         moe_in.hip_build          = true;
 #endif
         moe_in.fallback_pcie_frac = o.pcie_frac;
+        if (const char* vs = ::strata::program::RuntimeConfig::value("STRATA_CPU_VCACHE_SHARE"); vs && std::atoi(vs) != 0)
+            moe_in.l3_cache_bytes = strata::core::detect_l3_cache_bytes();
         moe_in.thr.share_ceiling  = pcie_share_max();
         const strata::core::CpuMoeActivationPlan moe_plan = strata::core::plan_cpu_moe_activation(moe_in);
         if (moe_plan.dormant) {
@@ -40202,6 +40204,8 @@ int main(int argc, char** argv) {
             cli_in.k_rule_on          = strata::pcie_k_rule_default(spill_discrete_gpu(), strata::qwen_defaults_026(),
                                                                     ::strata::program::RuntimeConfig::value("STRATA_PCIE_K_RULE"));
             cli_in.fallback_pcie_frac = o.pcie_frac;
+            if (const char* vs = ::strata::program::RuntimeConfig::value("STRATA_CPU_VCACHE_SHARE"); vs && std::atoi(vs) != 0)
+                cli_in.l3_cache_bytes = strata::core::detect_l3_cache_bytes();
             cli_in.thr.share_ceiling  = pcie_share_max();
             const auto cli_plan = strata::core::plan_cpu_moe_activation(cli_in);
             if (!cli_plan.dormant && !pcie_given) o.pcie_frac = cli_plan.initial_pcie_frac;

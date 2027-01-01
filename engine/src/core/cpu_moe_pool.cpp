@@ -27,13 +27,19 @@ double clamp01(double v) noexcept {
     return std::max(0.0, std::min(1.0, v));
 }
 
-double estimate_initial_share(double link_gbs, int cpu_workers, bool discrete, bool defaults_026,
-                              bool k_rule_on, const CpuMoePolicyThresholds& thr) noexcept {
+double estimate_initial_share(double link_gbs, int cpu_workers, uint64_t l3_cache_bytes,
+                              bool discrete, bool defaults_026, bool k_rule_on,
+                              const CpuMoePolicyThresholds& thr) noexcept {
     const double ceiling = (discrete && !defaults_026) ? thr.share_ceiling : strata::kPcieCeilingShipped;
     const double floor_v = thr.share_floor;
     if (!(link_gbs > 0.0)) return clamp01(std::min(ceiling, std::max(floor_v, 0.25)));
     // Conservative startup throughput model for CPU-miss workers (~4.0 GB/s of expert bytes per core, capped at 65 GB/s).
-    const double r_est = std::min(65.0, std::max(4.0, 4.0 * (double) std::max(1, cpu_workers)));
+    // On large 3D V-Cache CPUs (unified L3 >= 64 MiB, e.g. 9800X3D 96 MiB), warm misses hit L3 at ~5-7x DDR5
+    // bandwidth; raise the initial estimate before online self-calibration locks onto measured hardware rates.
+    const bool large_vcache = l3_cache_bytes >= (64ull << 20);
+    const double per_core = large_vcache ? 6.0 : 4.0;
+    const double rate_cap = large_vcache ? 110.0 : 65.0;
+    const double r_est = std::min(rate_cap, std::max(per_core, per_core * (double) std::max(1, cpu_workers)));
     const double share = strata::pcie_share_for(link_gbs, r_est, ceiling, k_rule_on);
     return std::min(ceiling, std::max(floor_v, share));
 }
@@ -175,7 +181,7 @@ CpuMoeActivationPlan plan_cpu_moe_activation(const CpuMoeActivationInput& in) no
     const int eff_workers = (p.worker_override > 0) ? p.worker_override : std::max(1, in.cpu_workers);
     if (in.link_gbs > 0.0) {
         p.initial_pcie_frac = estimate_initial_share(
-            in.link_gbs, eff_workers, in.discrete_gpu, in.defaults_026, in.k_rule_on, in.thr);
+            in.link_gbs, eff_workers, in.l3_cache_bytes, in.discrete_gpu, in.defaults_026, in.k_rule_on, in.thr);
     } else {
         p.initial_pcie_frac = clamp01(in.fallback_pcie_frac);
     }
