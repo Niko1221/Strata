@@ -120,7 +120,7 @@ Built-in sidecars: **DFlash-2 drafter** (1.53 GiB) and **Vision** (`mmproj-Q8_0`
 
 Fits 11–32 GiB graphics cards across NVIDIA, AMD, Intel Arc, and Apple Silicon, and starts on smaller cards with RAM overflow.
 
-[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) · [Model guide](docs/MUSE_GLIMMER.md)
 
 </details>
 
@@ -162,6 +162,15 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 
 ## Install
 
+> [!IMPORTANT]
+> **Official Download Sources Only:** Strata has **no standalone download website**. Download Strata only from:
+> - **GitHub Releases:** [github.com/Niko1221/Strata/releases](https://github.com/Niko1221/Strata/releases/latest)
+> - **Windows WinGet:** `winget install Niko1221.Strata`
+> - **Docker (GHCR):** `ghcr.io/niko1221/strata`
+> - **Model weights:** Official [huggingface.co/strata-engine](https://huggingface.co/strata-engine) and SHA-256-pinned repositories linked above (plus ModelScope mirrors verified by Strata's built-in checksums)
+>
+> Third-party lookalike websites using Strata's name (such as `strata-ai[.]net`) are **not affiliated with Strata** and have been reported distributing malware. Never run shell or PowerShell commands from untrusted websites or unknown tracker comments.
+
 <a id="option-a-the-strata-app"></a>
 
 ### Desktop app
@@ -177,7 +186,7 @@ downloads the engine for your graphics card. [Help with the installer](docs/INST
 winget install Niko1221.Strata
 ```
 
-<sub>Files: `Strata-0.2.48-windows-x64-setup.exe` · `Strata-0.2.48-linux-x86_64.AppImage` · `Strata-0.2.48-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.49-windows-x64-setup.exe` · `Strata-0.2.49-linux-x86_64.AppImage` · `Strata-0.2.49-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">

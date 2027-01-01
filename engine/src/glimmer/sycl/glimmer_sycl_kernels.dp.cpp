@@ -503,6 +503,7 @@ class KGqaSplitReduce;
 template <KvCacheFmt FMT> class KGqaFlashPrefill;
 class KDflashGqa4SplitS1;
 template <KvCacheFmt FMT> class KGqaPagedBatched;
+template <KvCacheFmt FMT> class KGqaPagedSplitS1;
 class KFillMaskRows;
 class KDflashConvQ81;
 class KDflashConvAddRmsNormQ81;
@@ -1439,9 +1440,11 @@ void launch_gqa_split_reduce_impl(sycl::queue& q,
                     if (ws != 0.0f) v = sycl::fma(part_o[(base + s) * head_dim + d], ws, v);
                 }
                 float y = v * s_inv[0];
-                if (fused_attn_gate != nullptr && fused_out_q8_1 != nullptr) {
+                if (fused_attn_gate != nullptr) {
                     const float g = fused_attn_gate[rh * head_dim + d];
                     y *= 1.0f / (1.0f + sycl::exp(-g));
+                }
+                if (fused_out_q8_1 != nullptr) {
                     q81_quant_sg32_write(it.get_sub_group(), y, d & 31,
                                          fused_out_q8_1 + rh * static_cast<size_t>(head_dim >> 5) + static_cast<size_t>(d >> 5));
                 } else {
@@ -2330,6 +2333,136 @@ void launch_dflash_attention_fp16(sycl::queue& q,
     launch_gqa_split_reduce_impl(q, part_o, part_m, part_l, out, T, n_head, head_dim, sp);
 }
 
+template <KvCacheFmt FMT>
+void launch_gqa_paged_split_impl(sycl::queue& q,
+                                 const float* q_buf, const void* cache_k, const void* cache_v,
+                                 const float* attn_gate, float* out,
+                                 float* part_o, float* part_m, float* part_l,
+                                 const int32_t* d_slot_ids, const int32_t* d_slot_pos,
+                                 const int32_t* d_page_tables, int max_pages_per_slot, int page_size,
+                                 int B, int n_head, int n_kv, int head_dim,
+                                 float scale, int num_splits,
+                                 Q81BlockRaw* fused_out_q8_1) {
+    constexpr int kWarps = 8;
+    constexpr int kWg = kWarps * 32;
+    constexpr int kTileP = 16;
+    const int sp = std::clamp(num_splits, 1, 16);
+    const size_t n_groups = static_cast<size_t>(n_kv) * static_cast<size_t>(B) * static_cast<size_t>(sp);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> s_k(kTileP * 128, h);
+        sycl::local_accessor<float, 1> s_v(kTileP * 128, h);
+#if GLIMMER_HAVE_GRF_PROP
+        constexpr int kPagedGrf = (FMT == KvCacheFmt::Q5_0 || FMT == KvCacheFmt::NvFp4) ? 256 : 128;
+        auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<kPagedGrf>};
+        h.parallel_for<KGqaPagedSplitS1<FMT>>(sycl::nd_range<1>(n_groups * kWg, kWg), props,
+#else
+        h.parallel_for<KGqaPagedSplitS1<FMT>>(sycl::nd_range<1>(n_groups * kWg, kWg),
+#endif
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                auto sg = it.get_sub_group();
+                const int gid = static_cast<int>(it.get_group(0));
+                const int s_idx = gid % sp;
+                const int tmp = gid / sp;
+                const int row = tmp % B;
+                const int kvh = tmp / B;
+                const int tid = static_cast<int>(it.get_local_id(0));
+                const int warp = tid >> 5;
+                const int lane = tid & 31;
+
+                const int slot_id = d_slot_ids[row];
+                const int q_pos = d_slot_pos[row];
+                const int h0 = kvh * 16 + warp * 2;
+                const int h1 = h0 + 1;
+                const size_t ml0 = (static_cast<size_t>(row) * static_cast<size_t>(n_head) + h0) * sp + s_idx;
+                const size_t ml1 = (static_cast<size_t>(row) * static_cast<size_t>(n_head) + h1) * sp + s_idx;
+
+                if (slot_id < 0 || q_pos < 0) {
+                    if (lane == 0) {
+                        part_m[ml0] = -INFINITY; part_l[ml0] = 0.0f;
+                        part_m[ml1] = -INFINITY; part_l[ml1] = 0.0f;
+                    }
+                    return;
+                }
+
+                const int n_pos = q_pos + 1;
+                const int chunk_sz = (n_pos + sp - 1) / sp;
+                const int sp_start = s_idx * chunk_sz;
+                const int sp_end = sycl::min(sp_start + chunk_sz, n_pos);
+                if (sp_start >= sp_end) {
+                    if (lane == 0) {
+                        part_m[ml0] = -INFINITY; part_l[ml0] = 0.0f;
+                        part_m[ml1] = -INFINITY; part_l[ml1] = 0.0f;
+                    }
+                    return;
+                }
+
+                const auto q0v = *reinterpret_cast<const sycl::float4*>(q_buf + (static_cast<size_t>(row) * n_head + h0) * 128 + 4 * lane) * scale;
+                const auto q1v = *reinterpret_cast<const sycl::float4*>(q_buf + (static_cast<size_t>(row) * n_head + h1) * 128 + 4 * lane) * scale;
+                sycl::float4 a0(0.0f), a1(0.0f);
+                float m0 = -INFINITY, l0 = 0.0f;
+                float m1 = -INFINITY, l1 = 0.0f;
+
+                float* sk = s_k.template get_multi_ptr<sycl::access::decorated::no>().get();
+                float* sv = s_v.template get_multi_ptr<sycl::access::decorated::no>().get();
+
+                for (int pb = sp_start; pb < sp_end; pb += kTileP) {
+                    const int tn = sycl::min(kTileP, sp_end - pb);
+#pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int tp = sub * kWarps + warp;
+                        if (tp < tn) {
+                            const int abs_k = pb + tp;
+                            const int pg_idx = abs_k / page_size;
+                            const int pg_off = abs_k % page_size;
+                            const int32_t phys_pg = d_page_tables[static_cast<size_t>(slot_id) * max_pages_per_slot + pg_idx];
+                            const size_t phys_tok = static_cast<size_t>(phys_pg) * static_cast<size_t>(page_size) + static_cast<size_t>(pg_off);
+                            sycl::float4 kf, vf;
+                            kv_load_vec4<FMT>(cache_k, cache_v, phys_tok, kvh, n_kv, head_dim, lane, kf, vf);
+                            *reinterpret_cast<sycl::float4*>(sk + tp * 128 + 4 * lane) = kf;
+                            *reinterpret_cast<sycl::float4*>(sv + tp * 128 + 4 * lane) = vf;
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+
+                    for (int tp = 0; tp < tn; ++tp) {
+                        const sycl::float4 kf = *reinterpret_cast<const sycl::float4*>(sk + tp * 128 + 4 * lane);
+                        const sycl::float4 vf = *reinterpret_cast<const sycl::float4*>(sv + tp * 128 + 4 * lane);
+                        constexpr float kLog2E = 1.4426950408889634f;
+
+                        const float d0 = sycl::fma(q0v.x(), kf.x(), sycl::fma(q0v.y(), kf.y(), sycl::fma(q0v.z(), kf.z(), q0v.w() * kf.w())));
+                        const float s0 = sg32_sum(sg, d0);
+                        if (s0 > m0) {
+                            const float c = (m0 > -INFINITY) ? sycl::native::exp2((m0 - s0) * kLog2E) : 0.0f;
+                            l0 = l0 * c + 1.0f; m0 = s0; a0 = a0 * c + vf;
+                        } else {
+                            const float e = sycl::native::exp2((s0 - m0) * kLog2E);
+                            l0 += e; a0 += vf * e;
+                        }
+
+                        const float d1 = sycl::fma(q1v.x(), kf.x(), sycl::fma(q1v.y(), kf.y(), sycl::fma(q1v.z(), kf.z(), q1v.w() * kf.w())));
+                        const float s1 = sg32_sum(sg, d1);
+                        if (s1 > m1) {
+                            const float c = (m1 > -INFINITY) ? sycl::native::exp2((m1 - s1) * kLog2E) : 0.0f;
+                            l1 = l1 * c + 1.0f; m1 = s1; a1 = a1 * c + vf;
+                        } else {
+                            const float e = sycl::native::exp2((s1 - m1) * kLog2E);
+                            l1 += e; a1 += vf * e;
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+
+                if (lane == 0) {
+                    part_m[ml0] = m0; part_l[ml0] = l0;
+                    part_m[ml1] = m1; part_l[ml1] = l1;
+                }
+                *reinterpret_cast<sycl::float4*>(part_o + ml0 * 128 + 4 * lane) = a0;
+                *reinterpret_cast<sycl::float4*>(part_o + ml1 * 128 + 4 * lane) = a1;
+            });
+    });
+    launch_gqa_split_reduce_impl(q, part_o, part_m, part_l, out, B, n_head, head_dim, sp, attn_gate, fused_out_q8_1);
+}
+
 void launch_gqa_paged_batched_decode(sycl::queue& q, KvCacheFmt fmt,
                                      const float* q_buf, const void* cache_k, const void* cache_v,
                                      const float* attn_gate, float* out,
@@ -2337,8 +2470,21 @@ void launch_gqa_paged_batched_decode(sycl::queue& q, KvCacheFmt fmt,
                                      const int32_t* d_page_tables, int max_pages_per_slot, int page_size,
                                      int B, int n_head, int n_kv, int head_dim,
                                      int sw_win, int swa_cap, float scale,
-                                     Q81BlockRaw* fused_out_q8_1) {
+                                     Q81BlockRaw* fused_out_q8_1,
+                                     float* part_o, float* part_m, float* part_l,
+                                     int num_splits) {
     if (B <= 0) return;
+    if (part_o != nullptr && part_m != nullptr && part_l != nullptr &&
+        sw_win == 0 && swa_cap == 0 && B <= 64 && num_splits > 1) {
+        switch (fmt) {
+            case KvCacheFmt::Q8_0:  launch_gqa_paged_split_impl<KvCacheFmt::Q8_0>(q, q_buf, cache_k, cache_v, attn_gate, out, part_o, part_m, part_l, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, scale, num_splits, fused_out_q8_1); return;
+            case KvCacheFmt::Q5_0:  launch_gqa_paged_split_impl<KvCacheFmt::Q5_0>(q, q_buf, cache_k, cache_v, attn_gate, out, part_o, part_m, part_l, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, scale, num_splits, fused_out_q8_1); return;
+            case KvCacheFmt::Q4_0:  launch_gqa_paged_split_impl<KvCacheFmt::Q4_0>(q, q_buf, cache_k, cache_v, attn_gate, out, part_o, part_m, part_l, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, scale, num_splits, fused_out_q8_1); return;
+            case KvCacheFmt::Q4_1:  launch_gqa_paged_split_impl<KvCacheFmt::Q4_1>(q, q_buf, cache_k, cache_v, attn_gate, out, part_o, part_m, part_l, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, scale, num_splits, fused_out_q8_1); return;
+            case KvCacheFmt::NvFp4: launch_gqa_paged_split_impl<KvCacheFmt::NvFp4>(q, q_buf, cache_k, cache_v, attn_gate, out, part_o, part_m, part_l, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, scale, num_splits, fused_out_q8_1); return;
+            default:                launch_gqa_paged_split_impl<KvCacheFmt::Fp16>(q, q_buf, cache_k, cache_v, attn_gate, out, part_o, part_m, part_l, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, scale, num_splits, fused_out_q8_1); return;
+        }
+    }
     switch (fmt) {
         case KvCacheFmt::Q8_0:  launch_gqa_paged_batched_impl<KvCacheFmt::Q8_0>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fused_out_q8_1); break;
         case KvCacheFmt::Q5_0:  launch_gqa_paged_batched_impl<KvCacheFmt::Q5_0>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fused_out_q8_1); break;

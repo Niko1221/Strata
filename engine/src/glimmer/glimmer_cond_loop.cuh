@@ -19,6 +19,7 @@
 //   100% intact, and the next round's Draft Propose cleanly overwrites `[old_df_pos + count, old_df_pos + count + 16)`.
 
 #include <cuda_runtime.h>
+#include "glimmer_tree.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -139,6 +140,9 @@ struct CondLoopCaptureBindings {
     int draft_kv_ring_cap = 0;
     int draft_sw_win = 0;
     int max_ctx = 0;
+    const int32_t* d_tree_parent = nullptr;        // [16] if non-null, runs device-side tree verify
+    TreeCompactIndices* d_tree_compact = nullptr;  // [1] compaction plan for emit_post_verify
+    int32_t* d_compact_pos0 = nullptr;             // [1] old_pos for KV compaction
 };
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
@@ -273,6 +277,133 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
         if (hit_stop) state->stopped = 1;
 
         // Flush emitted token writes to system memory before publishing updated count to host.
+        __threadfence_system();
+        dev_store_release_sys(&out_ctrl->count, static_cast<uint32_t>(next_prod));
+
+        const uint32_t cancelled = dev_load_acquire_sys(&out_ctrl->cancel);
+        const int32_t pos_limit = (state->kv_mapped_limit > 0 && state->kv_mapped_limit < state->max_ctx)
+                                      ? state->kv_mapped_limit
+                                      : state->max_ctx;
+        const int32_t min_rem = (state->min_remaining_round > 1) ? state->min_remaining_round : 1;
+        const bool rounds_ok = (state->max_rounds <= 0) || (state->rounds < state->max_rounds);
+        const bool keep_going =
+            (emitted > 0) &&
+            (state->stopped == 0) &&
+            (cancelled == 0u) &&
+            rounds_ok &&
+            (next_rem >= min_rem) &&
+            (next_prod < max_out) &&
+            (next_pos + kBlockSize <= pos_limit);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        cudaGraphSetConditional(repeat_handle, keep_going ? 1u : 0u);
+#else
+        (void)repeat_handle;
+        (void)keep_going;
+#endif
+    }
+}
+
+// Node 4 (tree variant): Warp-parallel greedy tree verification, compaction plan write,
+// token publication, state advance, and CUDA 13 While-loop repeat handle update.
+// Grid: (1), Block: (32).
+__global__ void __launch_bounds__(32) k_cond_tree_verify_and_publish(
+    CondLoopState* __restrict__ state,
+    const int32_t* __restrict__ d_df_ids,
+    const int32_t* __restrict__ d_tree_parent,
+    const int32_t* __restrict__ d_argmax_ids,
+    TreeCompactIndices* __restrict__ d_tree_compact,
+    int32_t* __restrict__ d_compact_pos0,
+    int32_t* __restrict__ d_tap_pos,
+    CondLoopControl* __restrict__ out_ctrl,
+    cudaGraphConditionalHandle repeat_handle) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int32_t my_tok = (lane < kBlockSize) ? d_df_ids[lane] : 0;
+    const int32_t my_par = (lane < kBlockSize) ? d_tree_parent[lane] : -2;
+    const int32_t my_arg = (lane < kBlockSize) ? d_argmax_ids[lane] : 0;
+
+    int8_t src_arr[kBlockSize];
+    int32_t ver_arr[kBlockSize];
+    if (lane == 0) {
+        src_arr[0] = 0;
+        ver_arr[0] = my_arg;
+    }
+
+    int cur = 0;
+    int32_t acc = 0;
+    for (int step = 0; step < kDraftOffer; ++step) {
+        const int32_t want = __shfl_sync(0xFFFFFFFFu, my_arg, cur);
+        const uint32_t m = __ballot_sync(
+            0xFFFFFFFFu,
+            (lane > cur) && (lane < kBlockSize) && (my_par == cur) && (my_tok == want));
+        if (m == 0u) break;
+        const int nxt = __ffs(static_cast<int>(m)) - 1;
+        ++acc;
+        const int32_t nxt_arg = __shfl_sync(0xFFFFFFFFu, my_arg, nxt);
+        if (lane == 0) {
+            src_arr[acc] = static_cast<int8_t>(nxt);
+            ver_arr[acc] = nxt_arg;
+        }
+        cur = nxt;
+    }
+
+    if (lane == 0) {
+        const int32_t old_pos = state->pos;
+        const int32_t old_df_pos = state->df_pos;
+        const int32_t rem = state->remaining;
+        const int32_t prod = state->produced;
+        const int32_t max_out = state->max_output_tokens;
+        const int32_t commit_n = acc + 1; // 1..16
+        const int32_t room = (max_out > prod) ? (max_out - prod) : 0;
+        int32_t limit = commit_n;
+        if (rem < limit) limit = rem;
+        if (room < limit) limit = room;
+        if (limit < 0) limit = 0;
+
+        int32_t* __restrict__ out_toks = state->out_tokens;
+        const int32_t eos_id = state->eos_id;
+        const int32_t eot_id = state->eot_id;
+
+        int32_t emitted = 0;
+        int32_t last_tok = state->anchor_id;
+        int32_t hit_stop = 0;
+        for (int32_t i = 0; i < limit; ++i) {
+            const int32_t tok = ver_arr[i];
+            out_toks[prod + i] = tok;
+            last_tok = tok;
+            ++emitted;
+            if ((eos_id >= 0 && tok == eos_id) || (eot_id >= 0 && tok == eot_id)) {
+                hit_stop = 1;
+                break;
+            }
+        }
+
+        // Write winning-path compaction plan for emit_post_verify before tap ingest.
+        *d_compact_pos0 = old_pos;
+        d_tree_compact->commit_n = emitted;
+        for (int32_t i = 0; i < emitted; ++i) {
+            d_tree_compact->src[i] = src_arr[i];
+        }
+
+        const int32_t offer_cap = (rem > kDraftOffer) ? kDraftOffer : ((rem > 0) ? rem : 0);
+        const int32_t retained_acc = (acc < emitted) ? acc : emitted;
+
+        // Point fixed T=16 Draft Tap Ingest at old_df_pos BEFORE advancing df_pos.
+        *d_tap_pos = old_df_pos;
+
+        const int32_t next_pos = old_pos + emitted;
+        const int32_t next_prod = prod + emitted;
+        const int32_t next_rem = rem - emitted;
+
+        state->pos = next_pos;
+        state->df_pos = old_df_pos + emitted;
+        state->anchor_id = last_tok;
+        state->produced = next_prod;
+        state->remaining = next_rem;
+        state->rounds += 1;
+        state->accepted_total += retained_acc;
+        state->offered_total += offer_cap;
+        if (hit_stop) state->stopped = 1;
+
         __threadfence_system();
         dev_store_release_sys(&out_ctrl->count, static_cast<uint32_t>(next_prod));
 
@@ -530,7 +661,8 @@ public:
                             const std::function<void()>& emit_verify,
                             const std::function<void()>& emit_tap_ingest,
                             std::string* err_out = nullptr,
-                            int32_t initial_output_capacity = kDefaultOutputCapacity) {
+                            int32_t initial_output_capacity = kDefaultOutputCapacity,
+                            const std::function<void()>& emit_post_verify = {}) {
         reset();
         auto fail = [&](const std::string& msg, cudaError_t err = cudaSuccess) -> bool {
             if (err_out) {
@@ -549,6 +681,10 @@ public:
             !b.d_pos || !b.d_df_kv_len || !b.d_anchor_id ||
             !b.d_df_ids || !b.d_tok_ids || !b.d_argmax_ids) {
             return fail("CondLoopRunner::build_from_capture: missing required bindings or callbacks");
+        }
+        if (b.d_tree_parent != nullptr &&
+            (b.d_tree_compact == nullptr || b.d_compact_pos0 == nullptr)) {
+            return fail("CondLoopRunner::build_from_capture: tree mode requires d_tree_compact and d_compact_pos0");
         }
         if (emit_tap_ingest &&
             !draft_ring_cap_valid(b.draft_kv_ring_cap, b.draft_sw_win, b.max_ctx)) {
@@ -632,8 +768,17 @@ public:
             detail::k_cond_verify_prep<<<1, 32, 0, cap_stream>>>(
                 d_state_, b.d_df_ids, b.d_tok_ids, b.d_pos);
             emit_verify();
-            detail::k_cond_verify_and_publish<<<1, 32, 0, cap_stream>>>(
-                d_state_, b.d_df_ids, b.d_argmax_ids, p_tap_pos, d_ctrl_, repeat_handle);
+            if (b.d_tree_parent != nullptr) {
+                detail::k_cond_tree_verify_and_publish<<<1, 32, 0, cap_stream>>>(
+                    d_state_, b.d_df_ids, b.d_tree_parent, b.d_argmax_ids,
+                    b.d_tree_compact, b.d_compact_pos0, p_tap_pos, d_ctrl_, repeat_handle);
+            } else {
+                detail::k_cond_verify_and_publish<<<1, 32, 0, cap_stream>>>(
+                    d_state_, b.d_df_ids, b.d_argmax_ids, p_tap_pos, d_ctrl_, repeat_handle);
+            }
+            if (emit_post_verify) {
+                emit_post_verify();
+            }
             if (emit_tap_ingest) {
                 emit_tap_ingest();
             }

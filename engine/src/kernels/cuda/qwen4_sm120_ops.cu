@@ -172,6 +172,18 @@ struct DevStateV3 {
                 return;
             }
             if (is_gb10(card)) return;
+            // #12833: laptop sm_120 cards (e.g. RTX 5060 Laptop, 26 SMs) have no measured Wave-3 table (kNoRows);
+            // skip Wave-3 by default on laptops so they use proven standard kernels unless explicitly forced.
+            if (card.is_laptop) {
+                const char* v = std::getenv("STRATA_SM120_QWEN4_OPS");
+                if (!(v != nullptr && v[0] == '1')) {
+                    std::fprintf(stderr,
+                                 "strata sm120_v3: laptop sm_120 (%s, %d SMs) has no measured Wave-3 table; "
+                                 "using standard kernels (#12833; STRATA_SM120_QWEN4_OPS=1 forces Wave-3)\n",
+                                 p.name, card.sm_count);
+                    return;
+                }
+            }
             // Pre-allocate static per-stream scratch pool ONCE before any CUDA graph capture and NEVER free/reallocate
             // (prevents dangling graph pointers and eliminates cs_/side_ concurrent unpack data races).
             const size_t total_blocks = static_cast<size_t>(kScratchSlots) * kScratchBlocks;

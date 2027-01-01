@@ -29,7 +29,7 @@ function currentRequest(offer: ModelOption, choices: Choices, directory?: string
     const args = native && version && (!pick || pick.alternative || pick.storage || pick.action === 'download' || pick.action === 'resume') &&
         version.id === offer.id && version.sourceFamily === offer.version.sourceFamily && version.model === offer.version.model &&
         downloadRequest(native, version);
-    if (!args || !native || native.error || native.jobs.some(j => j.state === 'running') || getState().connection !== 'live') throw new Error(tr(changed));
+    if (!args || !native || native.error || (!choices.discover && native.jobs.some(j => j.state === 'running')) || getState().connection !== 'live') throw new Error(tr(changed));
     return {
         args: { ...args, chatDownload: true, reviewDownload: true,
             vision: choices.images ? args.vision : 'no', ...(!choices.drafting && { drafting: 'off' }), ...(directory ? { data_dir: directory } : {}) },
@@ -86,15 +86,20 @@ export function DownloadReview({ offer, initialDirectory, onClose, onInstall, di
     function invalidate() { active.current?.abort(); active.current = null; }
     function close() { invalidate(); onClose(); }
 
-    async function check(intent: 'pick' | 'check' | 'confirm', options = choices) {
+    async function check(intent: 'pick' | 'check' | 'confirm', options = choices, nextDir?: string) {
         if (active.current) return;
+        const defaultDir = native?.downloadDirectory || native?.installed?.data_folder;
+        let target = nextDir !== undefined ? (nextDir === defaultDir ? undefined : nextDir) : directory;
+        if (nextDir !== undefined) {
+            setDirectory(target);
+            setReview(undefined);
+        }
         if (options !== choices) {
             setChoices(options);
             setReview(undefined);
         }
         const request = active.current = new AbortController();
         setPending(intent === 'pick' ? 'pick' : 'check');
-        let target = directory;
         try {
             if (intent === 'pick') {
                 // The system chooser only returns a path. No workspace access,
@@ -116,7 +121,7 @@ export function DownloadReview({ offer, initialDirectory, onClose, onInstall, di
                 if (next.folder !== review.folder) setError(tr(folderChanged));
                 else if (next.amount !== review.amount || next.required !== review.required) setError(tr(sizeChanged));
                 else if (next.key !== review.key) setError(tr('The download changed. Review it before continuing.'));
-                else onInstall({ ...next.args, loadAfter }, next.dataFolder, target);
+                else onInstall({ ...next.args, loadAfter, ...(next.amount ? { estimatedBytes: Math.round(next.amount * 1e9) } : {}) }, next.dataFolder, target);
             }
         } catch (e) {
             if (!request.signal.aborted) {
@@ -170,6 +175,16 @@ export function DownloadReview({ offer, initialDirectory, onClose, onInstall, di
                     <small>{tr('At least {0} free after setup', [gb(Math.floor((review.free - review.required) * 10) / 10)])}</small>}
             </div>
             <Btn size="sm" disabled={!!pending} onClick={() => void check('pick')}>{tr('Change folder')}</Btn>
+            {(native?.knownFolders?.length ?? 0) > 1 && <div className="chat-download-folder__presets" role="group" aria-label={tr('Known folders')}>
+                {(native?.knownFolders ?? []).map(entry => {
+                    const selected = (directory ?? (native?.downloadDirectory || native?.installed?.data_folder)) === entry.path;
+                    return <button key={entry.path} type="button" className="chat-download-folder__chip" aria-pressed={selected}
+                        disabled={!!pending} onClick={() => void check('check', choices, entry.path)}>
+                        <span title={entry.path}>{entry.path}</span>
+                        {entry.freeBytes !== null && <small>{tr('{0} free', [gb(entry.freeBytes / 1e9)])}</small>}
+                    </button>;
+                })}
+            </div>}
         </div>
         <div className="download-options">
             {offer.version.images && <label className="check-row">
@@ -192,6 +207,6 @@ export function DownloadReview({ offer, initialDirectory, onClose, onInstall, di
         {native && review && <SsdNote version={offer.version} native={native} ple={review.args.ple}/>}
         {pending ? <p role="status">{tr(pending === 'pick' ? 'Waiting for the folder…' : 'Checking the download…')}</p> :
             notice ? <ErrorNotice message={notice} next={review?.next}/> :
-            <p>{tr(loadAfter ? 'If another model is running, this model will stay ready to load.' : review?.amount ? 'After the download, choose Load to start chatting.' : 'Strata checks the files first.')}</p>}
+            <p>{tr(loadAfter ? 'If another model is running, this model will stay ready to load.' : (native?.instances.some(i => i.status === 'ready') ? 'Downloads in the background while your current model keeps running.' : review?.amount ? 'After the download, choose Load to start chatting.' : 'Strata checks the files first.'))}</p>}
     </Dialog>;
 }

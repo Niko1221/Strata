@@ -681,13 +681,39 @@ def is_gsqrco_build(build: str | None) -> bool:
 
 
 def is_gsqrco_path(path) -> bool:
-    """True when `path` names one of the GSQ-RCO GGUF builds that run on the unified `ncx` runtime."""
+    """True when `path` names a GSQ-RCO NemoChonk GGUF that runs on the unified `ncx` runtime
+    (official ISTA-DASLab builds or local GSQ-RCO fine-tunes such as DavidAU's Heretic/Uncensored GSQ-RCO, #12696)."""
     name = _base(path)
     if not name.endswith(".gguf") or name.startswith(("mtp-", "mmproj-")):
         return False
     if name in {f.lower() for f in GSQRCO_MODEL_FILES.values()}:
         return True
-    return name.startswith("nemochonk") and "gsq-rco" in name
+    return "nemochonk" in name and ("gsq-rco" in name or "gsq_rco" in name)
+
+
+def local_gsqrco_build(path, size_bytes: int | None = None) -> str | None:
+    """Layout-only sizing profile for a local NemoChonk GSQ-RCO GGUF (including DavidAU's Uncensored GSQ-RCO
+    variants like IQ2_M/IQ2_XS/IQ2_XXS/IQ3_XXS, #12696) without adding any catalog download rows."""
+    exact = build_of_file(path)
+    if exact in GSQRCO_BUILDS:
+        return exact
+    if not is_gsqrco_path(path):
+        return None
+    name = _base(path)
+    for token, target in (
+        ("iq3_s", "GSQ-RCO-IQ3_S"),
+        ("iq3_xxs", "GSQ-RCO-IQ3_XXS"),
+        ("iq2_m", "GSQ-RCO-IQ3_XXS"),       # DavidAU IQ2_M (~37.03 GB) matches GSQ-RCO-IQ3_XXS (37.01 GB)
+        ("iq2_s", "GSQ-RCO-IQ2_S"),
+        ("iq2_xs", "GSQ-RCO-IQ2_XS"),
+        ("iq2_xxs", "GSQ-RCO-IQ2_XXS"),
+    ):
+        if token in name:
+            return target
+    if size_bytes is not None and int(size_bytes) > 0:
+        sz = int(size_bytes)
+        return min(GSQRCO_BUILDS, key=lambda b: abs(GSQRCO_FILES[GSQRCO_MODEL_FILES[b]][0] - sz))
+    return GSQRCO_SMARTEST_BUILD
 
 
 def is_ncx_model_path(path) -> bool:

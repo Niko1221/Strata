@@ -83,11 +83,32 @@ export function localLoadOptions(saved?: InstalledModel) {
 
 // Leave the host's saved GPU roles, context, drafting, picture preference and
 // custom flags untouched. Explicit vision would opt into fetching a reader.
-export function savedLoad(entry: LibraryEntry, native: NativeState, multiple: boolean) {
-    if (entry.instance || libraryAction(entry, native) !== 'load') return null;
+export function savedLoad(entry: LibraryEntry, native: NativeState, multiple: boolean, opts?: { skipEngineCheck?: boolean }) {
+    if (entry.instance) return null;
+    if (libraryAction(entry, native) !== 'load') {
+        if (!opts?.skipEngineCheck || !entry.saved?.ready || entry.saved.retired || entry.saved.missing_files?.length) return null;
+        const cleared: LibraryEntry = entry.saved.readiness?.action === 'engine'
+            ? { ...entry, saved: { ...entry.saved, readiness: { ...entry.saved.readiness, action: 'load' } } }
+            : entry;
+        const nextAction = libraryAction(cleared, native);
+        if (nextAction !== 'load' && !(nextAction === 'unsupported' && libraryUnavailable(cleared, native) === 'Install a compatible engine to load this model.')) {
+            return null;
+        }
+    }
     return { kind: 'load', args: { model: entry.id, multiple, ...localLoadOptions(entry.saved),
         confirmedUnloads: reviewedInstances(native),
         ...(entry.saved?.resourceProfile ? { resourceProfile: entry.saved.resourceProfile } : {}),
         ...(entry.version?.imagesCapable && !entry.version.images ? { visionUnavailable: true } : {}),
     }};
+}
+
+/** Re-resolve a LibraryEntry against freshly refreshed NativeState so post-download callbacks never read a stale render closure. */
+export function refreshLibraryEntry(entry: LibraryEntry, native: NativeState, families: CatalogModel[]): LibraryEntry {
+    const { running, downloaded } = libraryEntries(native, families);
+    return downloaded.find(e => e.id === entry.id)
+        ?? running.find(e => e.id === entry.id)
+        ?? {
+            ...entry,
+            saved: native.installed?.models.find(m => m.model === entry.id) ?? entry.saved,
+        };
 }

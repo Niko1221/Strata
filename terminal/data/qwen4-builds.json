@@ -199,8 +199,8 @@
       "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
-      "shard1_bytes": 24719106144,
-      "shard1_sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
+      "shard1_bytes": 25096552544,
+      "shard1_sha256": "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce",
       "ple_kind": "IQ4_NL",
       "ple_bytes": 11520258240,
       "vram_min_gib": 25.4,
@@ -215,7 +215,7 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
     },
     {
@@ -241,7 +241,7 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
     },
     {
@@ -251,8 +251,8 @@
       "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
-      "shard1_bytes": 17214963808,
-      "shard1_sha256": "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30",
+      "shard1_bytes": 17301864544,
+      "shard1_sha256": "0a55bfdb706aef740d138c4d1c4c0ac19ca4d715eaf5c37523bb0a028edc20e4",
       "ple_kind": "IQ4_NL",
       "ple_bytes": 11520258240,
       "vram_min_gib": 18.5,
@@ -267,7 +267,7 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
     },
     {
@@ -293,7 +293,7 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf"
     },
     {
@@ -319,7 +319,7 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
     },
     {
@@ -329,8 +329,8 @@
       "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
-      "shard1_bytes": 40530169952,
-      "shard1_sha256": "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8",
+      "shard1_bytes": 41651081312,
+      "shard1_sha256": "2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de",
       "ple_kind": "Q8_0",
       "ple_bytes": 21760487616,
       "vram_min_gib": 38.8,
@@ -345,7 +345,7 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
     },
     {
@@ -371,7 +371,7 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
     },
     {
@@ -761,92 +761,14 @@
       "remote": "Qwen4-35B-A3B-Uncensored-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"
     },
     {
-      "build": "UD-IQ1_S",
-      "title": "UD-IQ1_S (Unsloth GGUF)",
-      "hint": "ultra-compact 1-bit Unsloth build",
-      "menu": false,
-      "maker": "Unsloth",
-      "shard1_name": "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
-      "shard1_bytes": 9752076384,
-      "shard1_sha256": "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee",
-      "ple_kind": "IQ4_NL",
-      "ple_bytes": 11520258240,
-      "vram_min_gib": 11.6,
-      "extra_gb": 11.0,
-      "mtp_in_file": false,
-      "top1": null,
-      "kl": null,
-      "backends": [
-        "cuda",
-        "hip",
-        "sycl",
-        "metal"
-      ],
-      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
-      "remote": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf"
-    },
-    {
-      "build": "UD-IQ1_M",
-      "title": "UD-IQ1_M (Unsloth GGUF)",
-      "hint": "compact 1-bit Unsloth build",
-      "menu": false,
-      "maker": "Unsloth",
-      "shard1_name": "Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf",
-      "shard1_bytes": 10825818208,
-      "shard1_sha256": "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe",
-      "ple_kind": "IQ4_NL",
-      "ple_bytes": 11520258240,
-      "vram_min_gib": 12.5,
-      "extra_gb": 12.0,
-      "mtp_in_file": false,
-      "top1": null,
-      "kl": null,
-      "backends": [
-        "cuda",
-        "hip",
-        "sycl",
-        "metal"
-      ],
-      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
-      "remote": "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf"
-    },
-    {
-      "build": "UD-IQ2_XXS",
-      "title": "UD-IQ2_XXS (Unsloth GGUF)",
-      "hint": "compact 2-bit Unsloth build",
-      "menu": false,
-      "maker": "Unsloth",
-      "shard1_name": "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
-      "shard1_bytes": 11876524128,
-      "shard1_sha256": "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b",
-      "ple_kind": "IQ4_NL",
-      "ple_bytes": 11520258240,
-      "vram_min_gib": 13.5,
-      "extra_gb": 13.5,
-      "mtp_in_file": false,
-      "top1": null,
-      "kl": null,
-      "backends": [
-        "cuda",
-        "hip",
-        "sycl",
-        "metal"
-      ],
-      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
-      "remote": "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"
-    },
-    {
       "build": "UD-IQ2_XS",
       "title": "UD-IQ2_XS (Unsloth GGUF)",
       "hint": "compact 2-bit Unsloth build",
       "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
-      "shard1_bytes": 12954108000,
-      "shard1_sha256": "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155",
+      "shard1_bytes": 12999819360,
+      "shard1_sha256": "b8c795d710b3c5c52a2546948237c2816d2b968ac1555ff6e357e85b265fbbad",
       "ple_kind": "IQ4_NL",
       "ple_bytes": 11520258240,
       "vram_min_gib": 14.6,
@@ -861,14 +783,14 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf"
     },
     {
       "build": "UD-IQ2_S",
       "title": "UD-IQ2_S (Unsloth GGUF)",
       "hint": "2-bit Unsloth build",
-      "menu": false,
+      "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
       "shard1_bytes": 14020075616,
@@ -887,14 +809,14 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf"
     },
     {
       "build": "UD-IQ2_M",
       "title": "UD-IQ2_M (Unsloth GGUF)",
       "hint": "2-bit Unsloth build",
-      "menu": false,
+      "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
       "shard1_bytes": 15092736096,
@@ -913,7 +835,7 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf"
     },
     {
@@ -924,7 +846,7 @@
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
       "shard1_bytes": 16161538144,
-      "shard1_sha256": "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406",
+      "shard1_sha256": "ba1ed0ef5fb65487e798b3cda07960e525329a6de4f99370507962f0cf124e70",
       "ple_kind": "IQ4_NL",
       "ple_bytes": 11520258240,
       "vram_min_gib": 17.5,
@@ -939,18 +861,18 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf"
     },
     {
       "build": "UD-IQ3_S",
       "title": "UD-IQ3_S (Unsloth GGUF)",
       "hint": "3-bit Unsloth build",
-      "menu": false,
+      "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
-      "shard1_bytes": 18288935008,
-      "shard1_sha256": "f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b",
+      "shard1_bytes": 18365120608,
+      "shard1_sha256": "2a4b83f05d1f335012f9dc1368c8ddfc7ab409d4a00361c6fe8931e075be80bf",
       "ple_kind": "IQ4_NL",
       "ple_bytes": 11520258240,
       "vram_min_gib": 19.5,
@@ -965,18 +887,18 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf"
     },
     {
       "build": "UD-Q3_K_XL",
       "title": "UD-Q3_K_XL (Unsloth GGUF)",
       "hint": "3-bit K-quant Unsloth build",
-      "menu": false,
+      "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
       "shard1_bytes": 19360743520,
-      "shard1_sha256": "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810",
+      "shard1_sha256": "00a6fed8ad4548162940ba7e112ab9150f416fd452da5b78394bfc043aa9b5be",
       "ple_kind": "IQ4_NL",
       "ple_bytes": 11520258240,
       "vram_min_gib": 20.5,
@@ -991,14 +913,14 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"
     },
     {
       "build": "UD-IQ4_NL",
       "title": "UD-IQ4_NL (Unsloth GGUF)",
       "hint": "4-bit IQ4_NL Unsloth build (#8340)",
-      "menu": false,
+      "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
       "shard1_bytes": 21581766752,
@@ -1017,14 +939,14 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf"
     },
     {
       "build": "UD-Q4_K_S",
       "title": "UD-Q4_K_S (Unsloth GGUF)",
       "hint": "4-bit K-quant Unsloth build",
-      "menu": false,
+      "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
       "shard1_bytes": 22655508576,
@@ -1043,14 +965,14 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
     },
     {
       "build": "UD-Q5_K_S",
       "title": "UD-Q5_K_S (Unsloth GGUF)",
       "hint": "5-bit K-quant Unsloth build",
-      "menu": false,
+      "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf",
       "shard1_bytes": 25898205792,
@@ -1069,14 +991,14 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf"
     },
     {
       "build": "UD-Q5_K_M",
       "title": "UD-Q5_K_M (Unsloth GGUF)",
       "hint": "5-bit K-quant Unsloth build",
-      "menu": false,
+      "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
       "shard1_bytes": 27017822816,
@@ -1095,18 +1017,18 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf"
     },
     {
       "build": "UD-Q6_K",
       "title": "UD-Q6_K (Unsloth GGUF)",
       "hint": "6-bit K-quant Unsloth build",
-      "menu": false,
+      "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf",
       "shard1_bytes": 29186981984,
-      "shard1_sha256": "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a",
+      "shard1_sha256": "803fa804febe849e9a649f688b158fd1aeaf2a47e4a2a73379987f08e8948745",
       "ple_kind": "Q8_0",
       "ple_bytes": 21760487616,
       "vram_min_gib": 29.1,
@@ -1121,14 +1043,14 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf"
     },
     {
       "build": "Q8_0",
       "title": "Q8_0 (Unsloth GGUF)",
       "hint": "8-bit Unsloth build",
-      "menu": false,
+      "menu": true,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
       "shard1_bytes": 38232743776,
@@ -1147,7 +1069,7 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
     }
   ]

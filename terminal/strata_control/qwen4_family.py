@@ -423,11 +423,16 @@ def offered_builds(backend=None, components=None, ram_gb=None, *, env: dict | No
 
 
 def default_build_for(backend=None, components=None) -> str:
-    """The build a list opens on and a setup without --model takes: Compact where the .strata tiers run, UD-Q4_K_XL where only the GGUF builds do; on Intel Arc UD-Q4_K_XL ALWAYS (the tiers there are an option:
-    recommend, never force)."""
+    """The build a list opens on and a setup without --model takes:
+    - Intel Arc (`sycl`): UD-Q4_K_XL (tiers follow as options).
+    - NVIDIA (`cuda`, B1 / GG-08): Unsloth Dynamic v3.5 GGUF fallback (`UD-IQ3_XXS`, with `qwen4_fit.recommend` picking memory-matched `UD-IQ3_XXS` / `UD-Q4_K_S` / `UD-Q5_K_XL` when VRAM/RAM is known; `.strata` tiers remain available in the menu).
+    - AMD (`hip`) & Apple Silicon (`metal`): Compact `.strata` tier (or UD-Q4_K_XL where only GGUF builds run)."""
     offered = offered_builds(backend, components)
-    if str(backend or "").lower() == "sycl":
+    be = str(backend or "cuda").lower()
+    if be == "sycl":
         return GGUF_BUILD if GGUF_BUILD in offered else offered[0]
+    if be == "cuda":
+        return "UD-IQ3_XXS" if "UD-IQ3_XXS" in offered else (GGUF_BUILD if GGUF_BUILD in offered else offered[0])
     return DEFAULT_BUILD if DEFAULT_BUILD in offered else offered[0]
 
 
@@ -1783,8 +1788,18 @@ BUILD_ABOUT = {
     "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
     "UD-IQ3_XXS": "Unsloth's UD-IQ3_XXS GGUF of the model (community-supported): the smallest, for 12 to 16 GB cards; prepared for the engine at install",
-    "UD-Q2_K_XL": "Unsloth's UD-Q2_K_XL GGUF of the model (community-supported): compact 2-bit K-quant with strong Golden-36 accuracy; prepared for the engine at install",
     "UD-IQ2_XS": "Unsloth's UD-IQ2_XS GGUF of the model (community-supported): compact 2-bit build for 12 to 16 GB cards; prepared for the engine at install",
+    "UD-IQ2_S": "Unsloth's UD-IQ2_S GGUF of the model (community-supported): 2-bit build; prepared for the engine at install",
+    "UD-IQ2_M": "Unsloth's UD-IQ2_M GGUF of the model (community-supported): 2-bit build; prepared for the engine at install",
+    "UD-Q2_K_XL": "Unsloth's UD-Q2_K_XL GGUF of the model (community-supported): compact 2-bit K-quant with strong Golden-36 accuracy; prepared for the engine at install",
+    "UD-IQ3_S": "Unsloth's UD-IQ3_S GGUF of the model (community-supported): 3-bit build; prepared for the engine at install",
+    "UD-Q3_K_XL": "Unsloth's UD-Q3_K_XL GGUF of the model (community-supported): 3-bit K-quant build; prepared for the engine at install",
+    "UD-IQ4_NL": "Unsloth's UD-IQ4_NL GGUF of the model (community-supported): 4-bit IQ4_NL build; prepared for the engine at install",
+    "UD-Q4_K_S": "Unsloth's UD-Q4_K_S GGUF of the model (community-supported): 4-bit K-quant build; prepared for the engine at install",
+    "UD-Q5_K_S": "Unsloth's UD-Q5_K_S GGUF of the model (community-supported): 5-bit K-quant build; prepared for the engine at install",
+    "UD-Q5_K_M": "Unsloth's UD-Q5_K_M GGUF of the model (community-supported): 5-bit K-quant build; prepared for the engine at install",
+    "UD-Q6_K": "Unsloth's UD-Q6_K GGUF of the model (community-supported): 6-bit K-quant build; prepared for the engine at install",
+    "Q8_0": "Unsloth's Q8_0 GGUF of the model (community-supported): 8-bit build; prepared for the engine at install",
     "UD-Q5_K_XL": "Unsloth's UD-Q5_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-Q6_K_XL": "Unsloth's UD-Q6_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-Q8_K_XL": "Unsloth's UD-Q8_K_XL GGUF of the model (community-supported); prepared for the engine at install",
@@ -1814,12 +1829,15 @@ BUILD_ABOUT = {
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S",
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M",
+               "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
+               "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q6_K", "Q8_0",
+               "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S",
                "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated",
                "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
                "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S",
                "AD-Uncensored-IQ2_XXS", "AD-Uncensored-IQ2_XS", "AD-Uncensored-IQ3_S", "AD-Uncensored-IQ4_XS", "AD-Uncensored-Q4_K_M", "AD-Uncensored-Q5_K_M", "AD-Uncensored-Q6_K", "AD-Uncensored-Q8_0",
-               "GSQ-RCO-Q4_K_S-abliterated")      # Unsloth's seven quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs, then SC117's two abliterated ones (ABL_BUILDS), UkisAI's four Swift builds (UKIS_BUILDS), ISTA-DASLab's four K-quant builds (KQ_BUILDS), AtomicChat's eight uncensored builds (ATOMIC_BUILDS), and Abiray's uncensored Q4_K_S (ABIRAY_BUILDS); the first is the default pick
+               "GSQ-RCO-Q4_K_S-abliterated")      # All 42 verified non-mixed Qwen4 GGUF builds synced with GGUF_QUANTS (#12678; UD-IQ1_S/UD-IQ1_M/UD-IQ2_XXS excluded per #11171 unequal gate/up quant types)
 #: 0.1.76 (lane ISTA + Intel SYCL): ISTA-DASLab's Dec-7 GSQ-RCO GGUFs, appended after the six: their own repo (revision 57c1c9fe6aeb68330d48cbe970f17e514896ba88, the files with Qwen's new draft layer), the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's
 #: ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the updated Dec-7 MTP draft layer is block blk.40 inside the file.  Offered on NVIDIA, AMD and Intel Arc (SYCL) with an engine >= ENGINE_FEATURE_MIN["gsq_rco"].
 ATOMIC_BUILDS = tuple(g for g in GGUF_BUILDS if g.startswith("AD-Uncensored-"))
@@ -2022,37 +2040,30 @@ GGUF_QUANTS = {
                                    "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "abliterated by Abiray from ISTA-DASLab GSQ-RCO Q4_K_S",
                                    "shard1": ("Qwen4-35B-A3B-Uncensored-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 21_058_601_312, "de83b22e482e4c86be8ced560180c8e177bca1e5a4c06b07ba148cc7d8d47c89"),
                                    "remote": "Qwen4-35B-A3B-Uncensored-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"},
-    # C1 (Wave 1) / #12233: 15 additional official Unsloth builds updated to Dynamic v3.5 GGUF_REVISION e1bd2361 (prior 252c8a4e pins accepted in GGUF_SHARD1_ALT).
-    "UD-IQ1_S": {"title": "UD-IQ1_S (Unsloth GGUF)", "hint": "ultra-compact 1-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 11.6, "extra_gb": 11.0, "ple": "IQ4_NL",
-                 "metal_split_args": ["--iq1s-as-iq1m"], "backends": ("cuda", "hip", "sycl", "metal"),
-                 "shard1": ("Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", 10_373_881_952, "defe6c22cfd4134054eb8fdd157834f01c69e6c8855b124a170f429f1496c053")},
-    "UD-IQ1_M": {"title": "UD-IQ1_M (Unsloth GGUF)", "hint": "compact 1-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 12.5, "extra_gb": 12.0, "ple": "IQ4_NL",
-                 "shard1": ("Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf", 11_463_876_704, "f531de246bfa3f7d1a5b4a3c8e5782a6637ca29b50d2cdef93287eb86ca8e83e")},
-    "UD-IQ2_XXS": {"title": "UD-IQ2_XXS (Unsloth GGUF)", "hint": "compact 2-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 13.5, "extra_gb": 13.5, "ple": "IQ4_NL",
-                   "shard1": ("Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", 12_396_617_824, "ec9685f94d5e0340e5a13c1064d6aaaf0b595fc7720ac4c2bc808fc5a5d5fa80")},
+    # C1 (Wave 1) / #12233 / #12678: 12 additional verified non-mixed official Unsloth Dynamic v3.5 builds (e1bd2361; UD-IQ1_S/UD-IQ1_M/UD-IQ2_XXS excluded per #11171 mixed gate/up layers).
     "UD-IQ2_XS": {"title": "UD-IQ2_XS (Unsloth GGUF)", "hint": "compact 2-bit Unsloth build", "menu": True, "top1": 0.9401, "kl": 0.0718, "vram_min_gib": 14.6, "extra_gb": 14.5, "ple": "IQ4_NL",
                   "shard1": ("Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf", 12_999_819_360, "b8c795d710b3c5c52a2546948237c2816d2b968ac1555ff6e357e85b265fbbad")},
-    "UD-IQ2_S": {"title": "UD-IQ2_S (Unsloth GGUF)", "hint": "2-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 15.6, "extra_gb": 15.5, "ple": "IQ4_NL",
+    "UD-IQ2_S": {"title": "UD-IQ2_S (Unsloth GGUF)", "hint": "2-bit Unsloth build", "menu": True, "top1": None, "kl": None, "vram_min_gib": 15.6, "extra_gb": 15.5, "ple": "IQ4_NL",
                  "shard1": ("Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf", 14_020_075_616, "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4")},
-    "UD-IQ2_M": {"title": "UD-IQ2_M (Unsloth GGUF)", "hint": "2-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 16.5, "extra_gb": 16.5, "ple": "IQ4_NL",
+    "UD-IQ2_M": {"title": "UD-IQ2_M (Unsloth GGUF)", "hint": "2-bit Unsloth build", "menu": True, "top1": None, "kl": None, "vram_min_gib": 16.5, "extra_gb": 16.5, "ple": "IQ4_NL",
                  "shard1": ("Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf", 15_092_736_096, "8d1e8959bfc6d8311ddb67caf71b3334fccff0d74550abccf89b92babd1327cd")},
     "UD-Q2_K_XL": {"title": "UD-Q2_K_XL (Unsloth GGUF)", "hint": "2-bit K-quant Unsloth build", "menu": True, "top1": 0.9604, "kl": 0.0382, "vram_min_gib": 17.5, "extra_gb": 17.5, "ple": "IQ4_NL",
                    "shard1": ("Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf", 16_161_538_144, "ba1ed0ef5fb65487e798b3cda07960e525329a6de4f99370507962f0cf124e70")},
-    "UD-IQ3_S": {"title": "UD-IQ3_S (Unsloth GGUF)", "hint": "3-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 19.5, "extra_gb": 19.5, "ple": "IQ4_NL",
+    "UD-IQ3_S": {"title": "UD-IQ3_S (Unsloth GGUF)", "hint": "3-bit Unsloth build", "menu": True, "top1": None, "kl": None, "vram_min_gib": 19.5, "extra_gb": 19.5, "ple": "IQ4_NL",
                  "shard1": ("Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf", 18_365_120_608, "2a4b83f05d1f335012f9dc1368c8ddfc7ab409d4a00361c6fe8931e075be80bf")},
-    "UD-Q3_K_XL": {"title": "UD-Q3_K_XL (Unsloth GGUF)", "hint": "3-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 20.5, "extra_gb": 21.0, "ple": "IQ4_NL",
+    "UD-Q3_K_XL": {"title": "UD-Q3_K_XL (Unsloth GGUF)", "hint": "3-bit K-quant Unsloth build", "menu": True, "top1": None, "kl": None, "vram_min_gib": 20.5, "extra_gb": 21.0, "ple": "IQ4_NL",
                    "shard1": ("Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf", 19_360_743_520, "00a6fed8ad4548162940ba7e112ab9150f416fd452da5b78394bfc043aa9b5be")},
-    "UD-IQ4_NL": {"title": "UD-IQ4_NL (Unsloth GGUF)", "hint": "4-bit IQ4_NL Unsloth build (#8340)", "menu": False, "top1": None, "kl": None, "vram_min_gib": 22.5, "extra_gb": 23.0, "ple": "IQ4_NL",
+    "UD-IQ4_NL": {"title": "UD-IQ4_NL (Unsloth GGUF)", "hint": "4-bit IQ4_NL Unsloth build (#8340)", "menu": True, "top1": None, "kl": None, "vram_min_gib": 22.5, "extra_gb": 23.0, "ple": "IQ4_NL",
                   "shard1": ("Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf", 21_581_766_752, "4bf992f33edca0846495fd2ca4cf2ebd1bebca039447bebeb0d990d816b6d119")},
-    "UD-Q4_K_S": {"title": "UD-Q4_K_S (Unsloth GGUF)", "hint": "4-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 23.5, "extra_gb": 24.0, "ple": "IQ4_NL",
+    "UD-Q4_K_S": {"title": "UD-Q4_K_S (Unsloth GGUF)", "hint": "4-bit K-quant Unsloth build", "menu": True, "top1": None, "kl": None, "vram_min_gib": 23.5, "extra_gb": 24.0, "ple": "IQ4_NL",
                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf", 22_655_508_576, "abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080")},
-    "UD-Q5_K_S": {"title": "UD-Q5_K_S (Unsloth GGUF)", "hint": "5-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 26.2, "extra_gb": 27.5, "ple": "Q5_1",
+    "UD-Q5_K_S": {"title": "UD-Q5_K_S (Unsloth GGUF)", "hint": "5-bit K-quant Unsloth build", "menu": True, "top1": None, "kl": None, "vram_min_gib": 26.2, "extra_gb": 27.5, "ple": "Q5_1",
                   "shard1": ("Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf", 25_898_205_792, "e65c5fe755ffb60147fd533a185d310a0a25d09237537dd8081a0d8595401f46")},
-    "UD-Q5_K_M": {"title": "UD-Q5_K_M (Unsloth GGUF)", "hint": "5-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 27.4, "extra_gb": 28.5, "ple": "Q5_1",
+    "UD-Q5_K_M": {"title": "UD-Q5_K_M (Unsloth GGUF)", "hint": "5-bit K-quant Unsloth build", "menu": True, "top1": None, "kl": None, "vram_min_gib": 27.4, "extra_gb": 28.5, "ple": "Q5_1",
                   "shard1": ("Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf", 27_017_822_816, "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d")},
-    "UD-Q6_K": {"title": "UD-Q6_K (Unsloth GGUF)", "hint": "6-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 29.1, "extra_gb": 31.0, "ple": "Q8_0",
+    "UD-Q6_K": {"title": "UD-Q6_K (Unsloth GGUF)", "hint": "6-bit K-quant Unsloth build", "menu": True, "top1": None, "kl": None, "vram_min_gib": 29.1, "extra_gb": 31.0, "ple": "Q8_0",
                 "shard1": ("Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", 29_186_981_984, "803fa804febe849e9a649f688b158fd1aeaf2a47e4a2a73379987f08e8948745")},
-    "Q8_0": {"title": "Q8_0 (Unsloth GGUF)", "hint": "8-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 37.5, "extra_gb": 40.5, "ple": "Q8_0",
+    "Q8_0": {"title": "Q8_0 (Unsloth GGUF)", "hint": "8-bit Unsloth build", "menu": True, "top1": None, "kl": None, "vram_min_gib": 37.5, "extra_gb": 40.5, "ple": "Q8_0",
              "shard1": ("Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", 38_232_743_776, "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04")},
 }
 #: the PLE tables an ISTA build also reads (row key "ple_extra"): name -> (bytes, sha256, the path in ISTA's repo).  The engine takes BF16 (engine/src/kernels/ngram.cpp kPleFormats); Strata never downloads it.
@@ -2223,15 +2234,6 @@ GGUF_SHARD1_ALT: dict[str, tuple[tuple[int, str], ...]] = {
     "UD-Q8_K_XL": (
         (40_530_169_952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"),
         (40_530_169_952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"),
-    ),
-    "UD-IQ1_S": (
-        (9_752_076_384, "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee"),
-    ),
-    "UD-IQ1_M": (
-        (10_825_818_208, "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe"),
-    ),
-    "UD-IQ2_XXS": (
-        (11_876_524_128, "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b"),
     ),
     "UD-IQ2_XS": (
         (12_954_108_000, "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"),

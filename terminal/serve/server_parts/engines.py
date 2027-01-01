@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
@@ -19,7 +20,7 @@ from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import gpu_roles
 
-from serve.server_parts.base import ENGINE_SILENCE_S
+from serve.server_parts.base import ENGINE_SILENCE_S, PP_FLOOR_TOK_S
 
 
 class Engine(Protocol):
@@ -799,6 +800,24 @@ def engine_silence_s(cfg: dict) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
         raise ValueError(f'"engine_silence_s" must be a number of seconds >= 0 (0 = no limit), not {v!r}')
     return float(v)
+
+
+def pp_floor_tok_s(cfg: dict) -> float:
+    """#12541: minimum prompt-read speed (tok/s) for the silence watchdog allowance (default PP_FLOOR_TOK_S = 50.0;
+    0 or empty uses the default). Reads config key "pp_floor_tok_s", falling back to $STRATA_PP_FLOOR_TOK_S."""
+    v = cfg.get("pp_floor_tok_s")
+    if v is None or v == "":
+        env = (os.environ.get("STRATA_PP_FLOOR_TOK_S") or "").strip()
+        if not env:
+            return PP_FLOOR_TOK_S
+        try:
+            v = float(env)
+        except ValueError:
+            raise ValueError(f'"STRATA_PP_FLOOR_TOK_S" must be a number >= 0 (0 = default {PP_FLOOR_TOK_S:g}), not {env!r}') from None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0:
+        raise ValueError(f'"pp_floor_tok_s" must be a number >= 0 (0 = default {PP_FLOOR_TOK_S:g}), not {v!r}')
+    f = float(v)
+    return PP_FLOOR_TOK_S if f == 0.0 else f
 
 
 def layer_split_value(cfg: dict) -> str:
