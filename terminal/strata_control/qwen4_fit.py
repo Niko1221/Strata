@@ -784,12 +784,16 @@ def recommend_build(
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd)
     if on_main:
         b = rec["build"]
-        spilled = 0.0 if unified else main_spilled_expert_gib(b, vram_gib, ctx, mtp=True, kv="int8")
-        m = mode_of(b, vram_gib, ram_gib, rec["ple"], unified=unified, ctx=ctx, mtp=True, kv="int8", backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd, on_main=True)
+        if b in BUILD_BYTES:
+            spilled = 0.0 if unified else main_spilled_expert_gib(b, vram_gib, ctx, mtp=True, kv="int8")
+            m = mode_of(b, vram_gib, ram_gib, rec["ple"], unified=unified, ctx=ctx, mtp=True, kv="int8", backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd, on_main=True)
+            return {**rec, "mode": m, "on_main": True, "spilled_gib": round(spilled, 2)}
+        need, _ram_need, m = gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=True, kv="int8", build=b)
+        spilled = 0.0 if unified else max(0.0, need - float(vram_gib or 0.0))
         return {**rec, "mode": m, "on_main": True, "spilled_gib": round(spilled, 2)}
     use_stopgap = spill_gguf_enabled(env) if spill_gguf is None else bool(spill_gguf)
     be = str(backend or "cuda").lower()
-    if use_stopgap and not unified and be in ("cuda", "hip") and vram_gib is not None and 0 < float(vram_gib) < 22.0:
+    if use_stopgap and rec["build"] in BUILD_BYTES and not unified and be in ("cuda", "hip") and vram_gib is not None and 0 < float(vram_gib) < 22.0:
         v = float(vram_gib)
         need = vram_need_gib(rec["build"], ctx, mtp=True, kv="int8")
         if v < need:
@@ -798,9 +802,38 @@ def recommend_build(
     return rec
 
 
+def nvidia_default_gguf(vram_gib: float | None, ram_gib: float | None = None, *, unified: bool = False) -> str:
+    """B1 / GG-08: Default NVIDIA Qwen4 build recommendation — memory-matched Unsloth Dynamic v3.5 GGUF.
+
+    - 32 GB+ VRAM (with >= 24 GB RAM for Q5_1 PLE) or >= 50 GiB unified pool -> UD-Q5_K_XL
+    - 24 GB VRAM (22..30 GiB) or >= 38 GiB unified pool -> UD-Q4_K_S
+    - <= 20 GB VRAM (or unknown VRAM) -> UD-IQ3_XXS
+    """
+    if unified:
+        pool = float(vram_gib or ram_gib or 0.0)
+        if pool >= 50.0:
+            return "UD-Q5_K_XL"
+        if pool >= 38.0:
+            return "UD-Q4_K_S"
+        return "UD-IQ3_XXS"
+    v = float(vram_gib or 0.0)
+    r = float(ram_gib or 0.0)
+    if v >= 30.0 and (r <= 0.0 or r >= 24.0):
+        return "UD-Q5_K_XL"
+    if v >= 22.0:
+        return "UD-Q4_K_S"
+    return "UD-IQ3_XXS"
+
+
 def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None,
               gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> dict:
-    """{"build", "ple"}: what this PC gets by default (the rule above).  `backend` "metal": the Mac's .strata tiers (metal_pool_gib)."""
+    """{"build", "ple"}: what this PC gets by default.
+
+    - `backend == "cuda"` (B1 / GG-08): memory-matched Unsloth Dynamic v3.5 GGUF (`UD-IQ3_XXS` / `UD-Q4_K_S` / `UD-Q5_K_XL`), keeping `.strata` tiers available in the menu.
+    - `backend == "hip"` / `"metal"` / `None`: `.strata` tier rule (`Compact` / `Balanced` / `Ultra`).
+    """
+    if str(backend or "").strip().lower() == "cuda":
+        return {"build": nvidia_default_gguf(vram_gib, ram_gib, unified=unified), "ple": "default"}
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
         metal = backend == "metal"
@@ -820,7 +853,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     strix_ssd = bool(ple_on_ssd or gpu_cap_gib is not None)
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
     b = build if build in BUILD_BYTES else (rec["build"] if rec["build"] in BUILD_BYTES else "Compact")
-    p = ple if ple in PLE_BYTES else (rec["ple"] if not build or b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal,
+    p = ple if ple in PLE_BYTES else (rec["ple"] if (not build or b == rec["build"]) and rec["ple"] in PLE_BYTES else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal,
                                                                                                 gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd))
     kv_stepped = False
     if kv_auto:                                           # nobody named a K/V format: the build's default, stepped down while the context does not fit (int8 -> k8v4 -> q4_0)
@@ -895,7 +928,7 @@ def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: 
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
     out = []
     for b in ORDER:
-        p = rec["ple"] if b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal,
+        p = rec["ple"] if (b == rec["build"] and rec["ple"] in PLE_BYTES) else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal,
                                                          gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
         kv = kv_step_down(b, ctx, vram_gib, ram_gib, unified=unified, ple=p, ready=qwen4_family.kv_choices(b, backend))[0] if kv_auto else None
         m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, kv=kv, metal=metal, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)

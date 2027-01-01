@@ -65,6 +65,11 @@
 #include <cmath>
 
 namespace strata::kernels {
+#ifdef STRATA_Q4_LITE
+bool esimd_iq_grouped(int ty, bool is_down, unsigned groups, void* stream, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                      const int32_t* n_groups, const int32_t* ent, const void* xq, int64_t n_embd, int64_t n_ff, int64_t gu_row, int64_t d_row,
+                      int64_t up_off, int64_t down_off, float* out0, float* out1);
+#endif
 bool b70_esimd_moe_dispatch(int ty, int ln, bool is_down, unsigned groups, void* stream,
                             const unsigned long long* grp_ptr, const int32_t* grp_start,
                             const int32_t* n_groups, const int32_t* ent_idx, const void* xq,
@@ -4894,10 +4899,31 @@ inline int lanes_env(const char* name) {
     return n == 4 || n == 8 || n == 16 || n == 32 ? n : kExpertLanes;
 }
 inline int gu_lanes() { static const int v = lanes_env("STRATA_GU_LANES"); return v; }
+#ifdef STRATA_Q4_LITE
+// The Xe2 GPU built into Lunar Lake (Arc 140V / 130V) with a 2048-wide model: 8 lanes per down row and the IqFast decodes
+// (below) take less time per token there; the cards keep their defaults.
+inline bool lunar_lake_experts() {
+    static const bool v = [] {
+        if (strata::core::kCompiledGeometry.n_embd == 2560) return false;
+        try {
+            const sycl::device d = dpct::get_in_order_queue().get_device();
+            return d.has(sycl::aspect::ext_oneapi_is_integrated_gpu) &&
+                   strata::intel_gpu_gen(d) == strata::IntelGpuGen::Battlemage && !strata::intel_gpu_xe3(d);
+        } catch (...) { return false; }
+    }();
+    return v;
+}
+#endif
 inline int down_lanes() {
     static const int v = [] {
         if (std::getenv("STRATA_DOWN_LANES")) return lanes_env("STRATA_DOWN_LANES");
+#ifdef STRATA_Q4_LITE
+        const int ln = strata::core::kCompiledGeometry.n_embd != 2560 && !lunar_lake_experts() ? 16 : kExpertLanes;
+        if (lunar_lake_experts()) std::fprintf(stderr, "strata q4-dispatch: sycl_down_lanes=8 (Lunar Lake Xe2)\n");
+        return ln;
+#else
         return strata::core::kCompiledGeometry.n_embd != 2560 ? 16 : kExpertLanes;
+#endif
     }();
     return v;
 }
@@ -6606,14 +6632,47 @@ __dpct_inline__ void native_down_kernel_fast(
     }
 }
 
+#ifdef STRATA_Q4_LITE
+// #12777: ESIMD / DPAS kernels for IQ2_XXS, IQ2_XS, IQ3_XXS and IQ2_S experts (b70_xmx_esimd.dp.cpp), bitwise equal
+// to the kernels here. Default-ON for Lunar Lake Xe2 (Arc 140V / 130V) 2048-wide models; STRATA_IQ_DECODE_FAST=0 rolls back.
+int g_iq_esimd_force = -1;   // native_grouped_parity --iq-esimd
+bool iq_esimd_on(const sycl::device& dev) {
+    static const int env = [] {
+        const char* e = std::getenv("STRATA_IQ_DECODE_FAST");
+        return (e != nullptr && e[0] == '0') ? 0 : -1;
+    }();
+    static const bool lunar = [&] {
+        return strata::core::kCompiledGeometry.n_embd != 2560 && dev.has(sycl::aspect::ext_oneapi_is_integrated_gpu) &&
+               strata::intel_gpu_gen(dev) == strata::IntelGpuGen::Battlemage && !strata::intel_gpu_xe3(dev);
+    }();
+    static const bool xmx = dev.has(sycl::aspect::ext_intel_matrix);
+    const int want = g_iq_esimd_force >= 0 ? g_iq_esimd_force : env;
+    const bool active = xmx && (want >= 0 ? want != 0 : lunar);
+    if (active) {
+        static const bool logged = [] {
+            std::fprintf(stderr, "strata q4-dispatch: sycl_iq_esimd=1 (Lunar Lake Xe2 XMX DPAS grouped experts)\n");
+            return true;
+        }();
+        (void) logged;
+    }
+    return active;
+}
+#endif
+
 // STRATA_IQ_DECODE_FAST=1 takes the IqFast kernels for the formats in STRATA_IQ_DECODE_FAST_FMTS (ggml type ids,
 // comma separated; default all of them: 16, 17, 18, 21, 22 gate/up and 20, 42 down).  Read once, at the first
 // expert call, as the other switches; the parity test overrides it with native_expert_set_iq_decode_fast.
 int g_iq_fast_force = -1;   // >= 0 overrides the environment
 bool iq_fast_on(int ty) {
     static const bool env = [] {
+#ifdef STRATA_Q4_LITE
+        const char* e = std::getenv("STRATA_IQ_DECODE_FAST");
+        const bool b = e != nullptr && e[0] != '\0' ? env_on("STRATA_IQ_DECODE_FAST") : lunar_lake_experts();
+        if (b) std::fprintf(stderr, "strata q4-dispatch: sycl_iq_decode_fast=1 (cheaper IQ decodes; STRATA_IQ_DECODE_FAST=0 turns off)\n");
+#else
         const bool b = env_on("STRATA_IQ_DECODE_FAST");
         if (b) std::fprintf(stderr, "strata: STRATA_IQ_DECODE_FAST=1 (cheaper IQ decodes in the grouped expert kernels)\n");
+#endif
         return b;
     }();
     static const uint64_t fmts = [] {   // bit t: type t
@@ -7431,6 +7490,12 @@ void launch_gu(dpct::dim3 grid, dpct::queue_ptr s,
                const int32_t *n_groups, const int32_t *ent_tok,
                const block_q8_1 *X, const NativeExpertLayout &L, float *gate,
                float *up, bool bounded = false) {
+#ifdef STRATA_Q4_LITE
+    if (!g_old_kernels && !g_split_multi && gu_lanes() == 8 && iq_esimd_on(s->get_device()) &&
+        esimd_iq_grouped(TG, false, grid.y, static_cast<void*>(s), grp_ptr, grp_start, n_groups, ent_tok, X, L.n_embd, L.n_ff, L.gu_row, L.d_row,
+                         L.up_off, L.down_off, gate, up))
+        return;   // #12777 ESIMD / DPAS grouped grid experts
+#endif
     if (!g_old_kernels && !g_split_multi && gu_lanes() == 8 &&
         launch_gu_fast<TG, 8>(grid.y, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up))
         return;   // STRATA_IQ_DECODE_FAST=1
@@ -7510,6 +7575,12 @@ void launch_down(dpct::dim3 grid, dpct::queue_ptr s,
                  const int32_t *n_groups, const int32_t *ent_dst,
                  const block_q8_1 *hq, const NativeExpertLayout &L,
                  float *out) {
+#ifdef STRATA_Q4_LITE
+    if (!g_old_kernels && !g_split_multi && L.tail_off == 0 && L.n_ff == 512 && iq_esimd_on(s->get_device()) &&
+        esimd_iq_grouped(TD, true, grid.y, static_cast<void*>(s), grp_ptr, grp_start, n_groups, ent_dst, hq, L.n_embd, L.n_ff, L.gu_row, L.d_row,
+                         L.up_off, L.down_off, out, nullptr))
+        return;   // #12777 ESIMD / DPAS: at 512 inputs (2 blocks) 8 and 16 lanes add in the same order
+#endif
     if (!g_old_kernels && !g_split_multi && down_lanes() == 8 &&
         launch_down_fast<TD, 8>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out))
         return;   // STRATA_IQ_DECODE_FAST=1
@@ -7544,6 +7615,9 @@ void native_expert_set_kqp_b70(int mode) { g_kqp_b70_force = mode; }
 void b70_set_xmx_moe_override(int mode) { b70_moe_xmx::g_xmx_moe_override = mode; }
 // native_grouped_parity --iq: the STRATA_IQ_DECODE_FAST kernels on (1) or off (0) whatever the environment says, -1 the environment's
 void native_expert_set_iq_decode_fast(int on) { g_iq_fast_force = on; }
+#ifdef STRATA_Q4_LITE
+void native_expert_set_iq_esimd(int on) { g_iq_esimd_force = on; }   // #12777 parity override
+#endif
 bool iq_old_kernels() { return g_old_kernels; }
 
 // APR (prism.hadamard): see iq_kernels.hpp.  A block that is not a power of two in [2, 1024] dividing the row width exits with a
@@ -10549,6 +10623,11 @@ bool xmx_gemm_iq(int ty, const void* gate, const void* up, int64_t K, int n_out,
 }  // namespace strata::kernels
 
 namespace strata::kernels {
+#ifdef STRATA_Q4_LITE
+bool esimd_iq_grouped(int ty, bool is_down, unsigned groups, void* stream, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                      const int32_t* n_groups, const int32_t* ent, const void* xq, int64_t n_embd, int64_t n_ff, int64_t gu_row, int64_t d_row,
+                      int64_t up_off, int64_t down_off, float* out0, float* out1);
+#endif
 bool b70_esimd_moe_dispatch(int ty, int ln, bool is_down, unsigned groups, void* stream,
                             const unsigned long long* grp_ptr, const int32_t* grp_start,
                             const int32_t* n_groups, const int32_t* ent_idx, const void* xq,

@@ -13,7 +13,7 @@ import { versionFit } from '../lib/model-versions';
 import type { ModelVariant } from '../lib/types';
 import { sizeGb } from '../lib/format';
 import { contextTokens } from '../lib/experience';
-import { type NativeInstance, type NativeState, useNative } from '../lib/native';
+import { isTp2Active, type NativeInstance, type NativeState, useNative } from '../lib/native';
 import { chatInstance, instanceReady, noModelNotice } from '../lib/no-model';
 import { chosenRemote, remoteReadiness } from '../lib/composer-model';
 
@@ -78,6 +78,7 @@ function useNativeChoice(close: () => void, native: NativeState | null, allLocal
                 <ModelLogo title={display.logoTitle} size={24}/>
                 <span className="model-picker-simple">
                     <strong>{display.title}</strong>
+                    {isTp2Active(i) && <span className="version-tag version-tag--tp">TP=2</span>}
                     {i.custom && <span className="version-tag version-tag--custom">{tr("Custom")}</span>}
                     {busyLabel ? <small>{busyLabel}</small> : display.subtitle ? <small>{display.subtitle}</small> : null}
                 </span>
@@ -161,7 +162,7 @@ function NativeChatModelPicker() {
             aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}>
             {isChipLoading ? <Icon name="refresh" size={15} className="model-picker-spin"/>
                 : currentDisplay ? <ModelLogo title={currentDisplay.logoTitle} size={21}/> : <Icon name="models" size={16}/>}
-            <span>{chipLabel}</span><Icon name="chevron" size={12}/>
+            <span>{chipLabel}</span>{isTp2Active(current) && <span className="version-tag version-tag--tp">TP=2</span>}<Icon name="chevron" size={12}/>
         </button>
         {open && <FloatingMenu anchor={ref.current} title={tr("Chat model")} width={316} onClose={() => setOpen(false)}>
             {blocked && !switching && !loadingSwitch && <p className="model-picker-empty" role="status">{tr('Finish or stop the current reply to switch.')}</p>}

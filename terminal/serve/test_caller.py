@@ -21,10 +21,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class CallerIdentificationTests(unittest.TestCase):
     def _call(self, headers, req, *, ip="127.0.0.1", port=0, server_port=8080,
-              path="/v1/chat/completions", proc=None, detail=False):
+              path="/v1/chat/completions", proc=None, detail=False, proc_lookup=None):
+        want_proc = bool(proc is not None) if proc_lookup is None else bool(proc_lookup)
         with mock.patch.object(caller, "_lookup_local_pid", return_value=(proc["pid"] if proc else None)), \
              mock.patch.object(caller, "_inspect_pid", return_value=proc):
-            return caller.identify_caller(headers, (ip, port), server_port, path, req, detail=detail)
+            return caller.identify_caller(headers, (ip, port), server_port, path, req, detail=detail, proc_lookup=want_proc)
 
     def test_dsh_web_and_headless_ua(self):
         c1 = self._call(
@@ -316,6 +317,55 @@ class CallerIdentificationTests(unittest.TestCase):
         self.assertEqual(c["cwd"], "my-repo")
         self.assertEqual(c["topic"], "status check")
 
+    def test_os_process_lookup_is_strictly_opt_in_by_default(self):
+        """G-33 / #12820: identify_caller() must NEVER inspect OS processes unless proc_lookup=True."""
+        with mock.patch.object(caller, "_lookup_local_pid") as spy_pid, \
+             mock.patch.object(caller, "_inspect_pid") as spy_inspect:
+            c = caller.identify_caller(
+                {"User-Agent": "openai-python/1.68.2"},
+                ("127.0.0.1", 55123),
+                8080,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}]},
+            )
+        spy_pid.assert_not_called()
+        spy_inspect.assert_not_called()
+        self.assertNotIn("pid", c)
+        self.assertEqual(c["client"], "openai-python")
+
+    def test_12820_linux_proc_net_tcp_parser_and_targeted_lookup_avoid_psutil(self):
+        """#12820: On Linux, _lookup_local_pid uses /proc/net/tcp{,6} + /proc/<pid>/fd, never psutil.net_connections()."""
+        import struct
+        import tempfile
+        ip4_hex = f"{struct.unpack('<I', socket.inet_aton('127.0.0.1'))[0]:08X}" if sys.byteorder == "little" else f"{struct.unpack('>I', socket.inet_aton('127.0.0.1'))[0]:08X}"
+        lines_v4 = [
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+            f"   0: {ip4_hex}:D431 {ip4_hex}:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 987654 1 0000",
+        ]
+        self.assertEqual(caller._parse_proc_net_tcp_inode(lines_v4, "127.0.0.1", 0xD431, 0x1F90, is_v6=False), "987654")
+        self.assertIsNone(caller._parse_proc_net_tcp_inode(lines_v4, "127.0.0.1", 12345, 0x1F90, is_v6=False))
+
+        ip6_b = socket.inet_pton(socket.AF_INET6, "::1")
+        words6 = struct.unpack("<4I" if sys.byteorder == "little" else ">4I", ip6_b)
+        ip6_hex = "".join(f"{w:08X}" for w in words6)
+        lines_v6 = [
+            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+            f"   0: {ip6_hex}:D432 {ip6_hex}:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 555777 1 0000",
+        ]
+        self.assertEqual(caller._parse_proc_net_tcp_inode(lines_v6, "::1", 0xD432, 0x1F90, is_v6=True), "555777")
+
+        with tempfile.TemporaryDirectory() as td:
+            pnet = Path(td) / "net"
+            pnet.mkdir()
+            (pnet / "tcp").write_text("\n".join(lines_v4) + "\n", encoding="ascii")
+            pfd = Path(td) / "4321" / "fd"
+            pfd.mkdir(parents=True)
+            (pfd / "7").write_text("", encoding="ascii")
+            with mock.patch.object(caller.os, "readlink", side_effect=lambda p: "socket:[987654]" if str(p).endswith(os.sep + "7") else "pipe:[1]"), \
+                 mock.patch.object(caller, "_LINUX_TCP_CACHE", {}), \
+                 mock.patch.object(caller, "_psutil", mock.Mock(net_connections=mock.Mock(side_effect=AssertionError("psutil.net_connections must not be called on Linux")))):
+                self.assertEqual(caller._linux_pid_for_loopback_port("127.0.0.1", 0xD431, 0x1F90, proc_root=td), 4321)
+
     def test_live_loopback_pid_lookup(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.bind(("127.0.0.1", 0))
@@ -404,27 +454,31 @@ class CallerMetricsEndToEndTests(unittest.TestCase):
         self.assertEqual(c_claude["client"], "Claude")
         self.assertEqual(c_claude["thread_source"], "metadata.user_id")
         self.assertEqual(c_claude["dialect"], "/v1/messages")
-        if not (sys.platform == "darwin" and "pid" not in c_claude):
-            self.assertEqual(c_claude["pid"], os.getpid())
+        self.assertNotIn("pid", c_claude)
         self.assertNotIn("hint", c_claude)
 
         self.assertEqual(c_dsh1["client"], "DSH")
         self.assertEqual(c_dsh1["thread"], c_dsh2["thread"])
-        if not (sys.platform == "darwin" and "pid" not in c_dsh1):
-            self.assertEqual(c_dsh1["pid"], os.getpid())
+        self.assertNotIn("pid", c_dsh1)
 
-        # Opt-in detail mode exposes topic hint & workspace dir
+        # Opt-in detail + proc_lookup mode exposes topic hint, workspace dir, and loopback PID
         self.svc.caller_detail = True
-        s4, _ = self._req("POST", "/v1/chat/completions", {
-            "model": "strata", "max_tokens": 16,
-            "messages": [{"role": "user", "content": "inspect 8080 caller"}],
-        }, headers=dsh_h)
-        self.assertEqual(s4, 200)
-        _, m2 = self._req("GET", "/metrics")
-        c_det = m2["requests"][0]["caller"]
-        self.assertEqual(c_det["hint"], "inspect 8080 caller")
-        self.assertIn("cwd", c_det)
-        self.assertNotIn("cmd", c_det)
+        self.svc.caller_proc = True
+        try:
+            s4, _ = self._req("POST", "/v1/chat/completions", {
+                "model": "strata", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "inspect 8080 caller"}],
+            }, headers=dsh_h)
+            self.assertEqual(s4, 200)
+            _, m2 = self._req("GET", "/metrics")
+            c_det = m2["requests"][0]["caller"]
+            self.assertEqual(c_det["hint"], "inspect 8080 caller")
+            self.assertIn("cwd", c_det)
+            self.assertNotIn("cmd", c_det)
+            if not (sys.platform == "darwin" and "pid" not in c_det):
+                self.assertEqual(c_det["pid"], os.getpid())
+        finally:
+            self.svc.caller_proc = False
 
     def test_metrics_queue_caps_at_50_and_reports_omitted(self):
         import time

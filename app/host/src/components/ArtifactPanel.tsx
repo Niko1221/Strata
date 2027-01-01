@@ -1,15 +1,21 @@
 import { tr } from '../lib/i18n';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Empty, ErrorNotice, Icon, IconBtn, Seg } from './ui';
 import { FileCollection, emptyView } from './FileCollection';
 import { FILES_ID, type ChatFile } from '../lib/file-index';
-import { CopyBtn } from './CopyBtn';
+import { CopyBtn, CopyMenuItem } from './CopyBtn';
 import { PreviewMarkdown } from './PreviewMarkdown';
 import { SyntaxCode } from './SyntaxCode';
 import { TablePreview } from './TablePreview';
 import { artifactFilename, safePreviewUrl, type PreviewArtifact } from '../lib/artifacts';
+import { clampMenuPoint, revealArtifactTarget, revealLabel, revealTargetOf } from '../lib/artifact-reveal';
+import { api } from '../lib/client';
 import { codeLanguageLabel } from '../lib/code-language';
+import { fileAction } from '../lib/deliverables';
+import { measureFrame } from '../lib/overlay-place';
 import { previewVersion } from '../lib/preview-merge';
+import { plainError, pushToast } from '../lib/store';
 
 const PdfPreview = lazy(() => import('./PdfPreview'));
 
@@ -86,6 +92,8 @@ export function ArtifactPanel({ items, selected, inline, files, sessionId, onPre
     const [revision, setRevision] = useState(0);
     const [imageSize, setImageSize] = useState('fit');
     const [wrap, setWrap] = useState(false);
+    const [ctxMenu, setCtxMenu] = useState<{ left: number; top: number; selection: string } | null>(null);
+    const ctxMenuRef = useRef<HTMLDivElement>(null);
     const url = current?.url ? safePreviewUrl(current.url) : null;
     const key = useMemo(() => JSON.stringify([current?.id, version, revision]), [current?.id, version, revision]);
     const readText = current && ['markdown', 'code', 'table'].includes(current.kind);
@@ -96,7 +104,30 @@ export function ArtifactPanel({ items, selected, inline, files, sessionId, onPre
         setMode('preview');
         setImageSize('fit');
         setWrap(false);
+        setCtxMenu(null);
     }, [current?.id]);
+
+    useEffect(() => {
+        if (!ctxMenu) return;
+        ctxMenuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus();
+        const close = () => setCtxMenu(null);
+        const onPointerDown = (e: PointerEvent) => {
+            if (!ctxMenuRef.current?.contains(e.target as Node)) close();
+        };
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+        };
+        document.addEventListener('pointerdown', onPointerDown, true);
+        window.addEventListener('keydown', onKeyDown, true);
+        window.addEventListener('resize', close);
+        window.addEventListener('scroll', close, true);
+        return () => {
+            document.removeEventListener('pointerdown', onPointerDown, true);
+            window.removeEventListener('keydown', onKeyDown, true);
+            window.removeEventListener('resize', close);
+            window.removeEventListener('scroll', close, true);
+        };
+    }, [ctxMenu]);
 
     useEffect(() => {
         if (!needsText || !url) {
@@ -148,6 +179,23 @@ export function ArtifactPanel({ items, selected, inline, files, sessionId, onPre
     const loading = needsText && url && !response;
     const error = needsText && response?.error;
     const source = files.find(f => f.id === selected);
+    const revealTarget = revealTargetOf(current, source, sessionId);
+    const revealActionLabel = revealLabel();
+    const runReveal = () => {
+        if (!revealTarget) return;
+        void revealArtifactTarget(revealTarget, {
+            openChatFolder: (sid, p) => fileAction.open(sid, p, 'folder'),
+            revealExample: p => api.post('/api/artifacts/open', { action: 'reveal', path: p }),
+        }).catch(e => {
+            pushToast('error', tr('Couldn’t open folder'), plainError(e));
+        });
+    };
+    const runOpenDefault = () => {
+        if (revealTarget?.kind !== 'chat-file') return;
+        void fileAction.open(revealTarget.sessionId, revealTarget.path, 'app').catch(e => {
+            pushToast('error', tr('Couldn’t open folder'), plainError(e));
+        });
+    };
     const filename = artifactFilename(current);
     const kindBadge = artifactBadgeLabel(current, filename);
     const metaDetail = loading ? tr('Loading…') : lineCount > 1 ? tr('{0} lines', [lineCount]) : filename;
@@ -183,12 +231,23 @@ export function ArtifactPanel({ items, selected, inline, files, sessionId, onPre
                 {tr(current.kind === 'website' && mode === 'preview' ? (
                     <IconBtn name="refresh" size={15} title={tr("Reload preview")} onClick={retry}/>
                 ) : null)}
+                {revealTarget ? (
+                    <IconBtn name="folder" size={15} title={tr(revealActionLabel)} onClick={runReveal}/>
+                ) : null}
                 {tr(url && !url.startsWith('blob:') ? (
                     <a className="st-btn st-btn--icon" href={url} target="_blank" rel="noreferrer" aria-label={tr("Open outside preview")} title={tr("Open outside preview")}><Icon name="link" size={15}/></a>
                 ) : null)}
             </div>
         </div>
-        <div key={current.id} id="artifact-content" role="tabpanel" aria-labelledby="current-preview-tab" className="artifact-content" tabIndex={0}>
+        <div key={current.id} id="artifact-content" role="tabpanel" aria-labelledby="current-preview-tab" className="artifact-content" tabIndex={0}
+            onContextMenu={e => {
+                if (e.shiftKey || (!revealTarget && !text)) return;
+                e.preventDefault();
+                const sel = window.getSelection()?.toString() ?? '';
+                const { scale, viewport } = measureFrame();
+                const pos = clampMenuPoint(e.clientX / scale, e.clientY / scale, { width: viewport.width / scale, height: viewport.height / scale });
+                setCtxMenu({ left: pos.left, top: pos.top, selection: sel });
+            }}>
             {tr(!url && current.content === undefined ? (
                 <div className="preview-state"><ErrorNotice message="This file cannot be opened."/></div>
             ) : current.kind === 'pdf' ? (
@@ -225,5 +284,27 @@ export function ArtifactPanel({ items, selected, inline, files, sessionId, onPre
                 <article className="document-markdown" dir="auto"><PreviewMarkdown text={text}/></article>
             ))}
         </div>
+        {ctxMenu && typeof document !== 'undefined' && createPortal(
+            <div ref={ctxMenuRef} className="menu" role="menu" aria-label={tr('Preview file actions')}
+                style={{ left: ctxMenu.left, top: ctxMenu.top, zIndex: 'var(--layer-popover)', width: 220 }}
+                onKeyDown={e => {
+                    const nodes = Array.from(ctxMenuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? []);
+                    const at = nodes.indexOf(document.activeElement as HTMLElement);
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        nodes[(at + (e.key === 'ArrowDown' ? 1 : -1) + nodes.length) % nodes.length]?.focus();
+                    }
+                }}>
+                {revealTarget && <button type="button" role="menuitem" className="menu__item" onClick={() => { setCtxMenu(null); runReveal(); }}>
+                    <Icon name="folder" size={15}/>{tr(revealActionLabel)}
+                </button>}
+                {revealTarget?.kind === 'chat-file' && <button type="button" role="menuitem" className="menu__item" onClick={() => { setCtxMenu(null); runOpenDefault(); }}>
+                    <Icon name="link" size={15}/>{tr('Open in default app')}
+                </button>}
+                {ctxMenu.selection ? <CopyMenuItem text={ctxMenu.selection} label={copyLabel} onClose={() => setCtxMenu(null)}>Copy selection</CopyMenuItem>
+                    : text ? <CopyMenuItem text={text} label={copyLabel} onClose={() => setCtxMenu(null)}>{copyTitle}</CopyMenuItem> : null}
+            </div>,
+            document.body,
+        )}
     </aside>;
 }
