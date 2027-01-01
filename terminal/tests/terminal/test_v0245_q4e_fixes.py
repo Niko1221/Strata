@@ -179,6 +179,21 @@ class TestLoopDetectorAndPenalty(unittest.TestCase):
         chain = " ".join(f"token{i}" for i in range(320))
         self.assertTrue(server_base.reasoning_word_chain(chain))
 
+    def test_distinct_identifiers_break_at_chinese_sentence_punctuation(self):
+        for count in (299, 300):
+            for separator in ("。", "！", "？", "；", "：", ".", "。\n"):
+                with self.subTest(count=count, separator=separator):
+                    text = separator.join(f"编号{i}" for i in range(count))
+                    self.assertFalse(server_base.reasoning_word_chain(text))
+                    self.assertEqual(server_base.reasoning_repeat_coverage(text), 0.0)
+
+    def test_chinese_sentence_boundary_keeps_loop_detection(self):
+        first = " ".join(f"编号{i}" for i in range(150))
+        second = " ".join(f"编号{i}" for i in range(150, 300))
+        self.assertFalse(server_base.reasoning_word_chain(first + "。" + second))
+        self.assertTrue(server_base.reasoning_word_chain("说明。" + first + " " + second))
+        self.assertEqual(server_base.reasoning_repeat_coverage("。".join(["编号1234"] * 400)), 1.0)
+
     def test_qwen4_does_not_raise_presence_penalty_on_loop_recovery(self):
         src = Path(server.__file__).read_text(encoding="utf-8")
         self.assertIn('want_pres = cur_pres if getattr(self, "family", None) == "qwen4" else max(1.5, cur_pres)', src)
