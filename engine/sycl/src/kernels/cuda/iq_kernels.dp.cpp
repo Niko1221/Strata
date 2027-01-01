@@ -6615,7 +6615,7 @@ int g_iq_esimd_force = -1;   // native_grouped_parity --iq-esimd
 bool iq_esimd_on(const sycl::device& dev) {
     static const int env = [] { const char* e = std::getenv("STRATA_IQ_ESIMD"); return e != nullptr && e[0] != '\0' ? (int) env_on("STRATA_IQ_ESIMD") : -1; }();
     static const bool lunar = [&] {
-        return strata::core::kCompiledGeometry.n_embd != 2560 && dev.has(sycl::aspect::ext_oneapi_is_integrated_gpu) &&
+        return strata::core::kCompiledGeometry.n_embd == 2048 && dev.has(sycl::aspect::ext_oneapi_is_integrated_gpu) &&
                strata::intel_gpu_gen(dev) == strata::IntelGpuGen::Battlemage && !strata::intel_gpu_xe3(dev);
     }();
     static const bool xmx = dev.has(sycl::aspect::ext_intel_matrix);
