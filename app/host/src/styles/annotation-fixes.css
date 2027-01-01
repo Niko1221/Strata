@@ -95,6 +95,7 @@ html[data-motion='reduced'] .tunnel-automatic .tunnel-stage__symbol .st-icon, ht
 .subagent-row__title strong { font-size: var(--st-fs-sm); }
 .subagent-row__status { font-size: 10px; }
 .subagent-row__metrics { font-size: var(--st-fs-xs); }
+.subagent-row__latest { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 @keyframes agent-feedback { 50% { opacity: .45; } }
 .composer { border-top-color: transparent; }
 .st-composer__bar, .chatsplit[data-preview='true'] .st-composer__bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
@@ -183,7 +184,10 @@ html[data-motion='reduced'] .model-picker-spin { animation: none; }
 .model-picker-manage { border-top: 1px solid var(--st-line); margin-top: 6px; padding-top: 12px; }
 .dictation-feedback { position: fixed; right: 24px; bottom: 110px; width: min(320px, calc(100dvw - 32px)); max-height: calc(100dvh - 48px); overflow: auto; z-index: var(--layer-popover); padding: 16px; border: 1px solid var(--st-line); border-radius: 18px; background: var(--st-surface); box-shadow: var(--st-sh-pop); animation: st-enter 200ms var(--st-ease-enter) both; }
 .composer-dictation-slot .dictation-feedback { position: relative; inset: auto; margin: 0 auto; width: min(360px, 100%); pointer-events: auto; }
+.dictation-feedback[data-floating='true'] { position: fixed; right: auto; bottom: auto; margin: 0; width: min(320px, calc(100dvw - 24px)); }
 .dictation-feedback__head { display: flex; align-items: center; gap: 8px; }
+.dictation-feedback__head[data-draggable='true'] { cursor: grab; user-select: none; touch-action: none; }
+.dictation-feedback[data-dragging='true'] .dictation-feedback__head { cursor: grabbing; }
 .dictation-feedback__head strong { flex: 1; font-size: var(--st-fs-sm); }
 .dictation-feedback__icon { display: flex; color: var(--st-ink-muted); }
 .dictation-feedback[data-active] .dictation-feedback__icon { color: var(--st-accent-text); }
@@ -327,8 +331,7 @@ html[data-motion='reduced'] .dictation-feedback, html[data-motion='reduced'] .di
 .settings-dialog .settingsindex { position: static; display: flex; flex-direction: column; align-items: stretch; align-self: start; gap: 6px; margin: 0; padding: 0; background: transparent; }
 .settings-dialog .settingsindex__item { display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 12px; text-align: left; border-radius: var(--st-r-item); }
 .settings-pane { min-height: 0; overflow: auto; scrollbar-gutter: stable; padding-right: 6px; }
-.enginechip__family { position: relative; width: 24px; height: 24px; display: grid; place-items: center; flex: none; color: var(--st-icon); }
-.enginechip .enginechip__family .enginechip__dot { position: absolute; right: -1px; bottom: -1px; width: 6px; height: 6px; box-shadow: 0 0 0 2px var(--st-surface); }
+.enginechip__family { width: 24px; height: 24px; display: grid; place-items: center; flex: none; color: var(--st-icon); }
 @media (max-width: 600px) {
   .dialog-layer:has(.settings-dialog) { padding: 16px; }
   .dialog-surface.settings-dialog { height: calc(100dvh - 32px); max-height: calc(100dvh - 32px); }

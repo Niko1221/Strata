@@ -12,6 +12,7 @@ import { nativeState } from './native';
 import { chatInstance } from './no-model';
 import { recentChats } from './recent-chats';
 import { openChatHistory } from './chat-history';
+import { FIND_EVENT } from './find-in-chat';
 
 export const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
 interface AppCommand {
@@ -50,6 +51,7 @@ export const APP_COMMANDS: AppCommand[] = [
   { id: 'new', label: 'New chat', hint: 'Start a new conversation; keep this one', group: 'Session', key: 'n', icon: 'new-chat', slash: ['new'], run: () => go('chat', resumeNewDraft('command') ? undefined : newSession().id) },
   { id: 'palette', label: 'Command palette', group: 'Session', key: 'k', icon: 'search', palette: false, run: () => setPalette(!getState().paletteOpen) },
   { id: 'history', label: 'Search chats', keywords: 'history conversations messages archived', group: 'Chat', key: 'h', shift: true, icon: 'search', run: () => openChatHistory() },
+  { id: 'find', label: 'Find in chat', hint: 'Search text inside the open conversation', keywords: 'find search ctrl+f text message', group: 'Chat', key: 'f', icon: 'search', available: () => !window.location.hash || window.location.hash === '#/' || window.location.hash.startsWith('#/chat'), unavailable: 'Open a chat first.', run: () => window.dispatchEvent(new Event(FIND_EVENT)) },
   { id: 'sidebar', label: 'Show or hide sidebar', group: 'Session', key: 'b', icon: 'panel', run: () => {
     const state = getState();
     if (state.focus) setFocus(false);

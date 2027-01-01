@@ -8,6 +8,15 @@ const listOf = (names: string[]) => {
   try { return new Intl.ListFormat(localeTag(), { style: 'long', type: 'conjunction' }).format(names); } catch { return names.join(', '); }
 };
 
+const details = (j: NativeJob) => j.details ? <details className="native-settings-diagnostic"><summary className="small">{tr("Details")}</summary><p className="small muted">{j.details}</p></details> : null;
+
+export function EngineUpdateFailureDialog({ job, onClose }: { job: NativeJob; onClose: () => void }) {
+  return <Dialog open compact className="settings-editor" title={tr("The engine was not updated")} onClose={onClose} actions={<Btn variant="primary" onClick={onClose}>{tr("Close")}</Btn>}>
+    <p>{tr(job.error ?? job.summary)}</p>
+    {details(job)}
+  </Dialog>;
+}
+
 /**
  * Update engine with a model loaded (Settings > About). Strata Control does the work (`strata update --stop-model --output jsonl`, through the host); this is the
  * conversation around it, in four plain steps:
@@ -85,7 +94,6 @@ export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: 
   }
 
   const percent = Number(job?.result?.install?.download?.percent);
-  const details = (j: NativeJob) => j.details ? <details className="native-settings-diagnostic"><summary className="small">{tr("Details")}</summary><p className="small muted">{j.details}</p></details> : null;
 
   // 3 and 4: the model was stopped for the update.
   if (showOffer && offer) {
@@ -113,20 +121,21 @@ export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: 
   // 2: the update is running.
   if (updating && job) {
     const step = job.step, label = listOf(job.models ?? loaded.map(i => i.label));
+    const jobPhase = typeof job.progress?.phase === 'string' ? job.progress.phase : '';
+    const postDownload = !!jobPhase && jobPhase !== 'download';
+    const showBarPct = !postDownload ? (step === 'getting-ready' && Number.isFinite(percent)) : Number.isFinite(percent);
     return <Dialog open compact className="settings-editor" title={tr("Updating the engine")} onClose={onClose}>
-      <p role="status" aria-live="polite">{step === 'stopping' ? tr("Stopping {0}. Answers in progress finish first.", [label])
+      <p role="status" aria-live="polite">{postDownload && job.summary ? tr(job.summary)
+        : step === 'stopping' ? tr("Stopping {0}. Answers in progress finish first.", [label])
         : step === 'stopped' ? tr("{0} is stopped. Updating the engine…", [label])
         : step === 'getting-ready' ? tr("Getting the new engine ready. {0} keeps working until it is ready.", [label])
         : tr(job.summary || 'Starting…')}</p>
-      <div className="engine-update-progress">{step === 'getting-ready' && Number.isFinite(percent) ? <Bar value={percent} label={tr("Downloading…")}/> : <Bar value={0} indeterminate label={tr("Updating the engine")}/>}</div>
+      <div className="engine-update-progress">{showBarPct ? <Bar value={percent} label={tr(postDownload ? (job.summary || 'Updating the engine') : 'Downloading…')}/> : <Bar value={0} indeterminate label={tr(job.summary || 'Updating the engine')}/>}</div>
     </Dialog>;
   }
   // The update ended without stopping anything (declined, refused, or failed before the model was touched).
   if (job?.state === 'error') {
-    return <Dialog open compact className="settings-editor" title={tr("The engine was not updated")} onClose={() => { setJobId(''); onClose(); }} actions={<Btn variant="primary" onClick={() => { setJobId(''); onClose(); }}>{tr("Close")}</Btn>}>
-      <p>{tr(job.error ?? job.summary)}</p>
-      {details(job)}
-    </Dialog>;
+    return <EngineUpdateFailureDialog job={job} onClose={() => { setJobId(''); onClose(); }}/>;
   }
   if (job?.state === 'done') {
     return <Dialog open compact className="settings-editor" title={tr("The engine is updated")} onClose={() => { setJobId(''); onClose(); }} actions={<Btn variant="primary" onClick={() => { setJobId(''); onClose(); }}>{tr("Close")}</Btn>}>

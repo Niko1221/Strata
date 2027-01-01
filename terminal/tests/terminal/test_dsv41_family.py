@@ -268,5 +268,56 @@ class EngramDsparkVisionAndFit(unittest.TestCase):
             self.assertEqual(p2["kept_shared"], [])
 
 
+class Dsv41KindBareVision(unittest.TestCase):
+    """A bare --vision (from Advanced extra --vision on, via as_argv_changes -> valueless True, then
+    persisted in user_args) must not reach strata-dsv41: --vision on|off would swallow the next
+    token (e.g. `--vision --vision-mode gpu` -> `unknown option gpu`)."""
+
+    def test_bare_vision_is_dropped_and_vision_mode_survives(self):
+        from serve import dsv41_kind
+
+        cfg = {
+            "args": ["--model", "x.gguf", "--mmproj", "/m.gguf", "--vision", "--vision-mode", "gpu", "--parallel", "4"],
+            "user_args": ["--mmproj", "/m.gguf", "--vision", "--vision-mode", "gpu"],
+            fam.VISION_CONFIG_KEY: "/m.gguf", fam.VISION_DEVICE_KEY: "gpu", "parallel": 4,
+        }
+        args = dsv41_kind.engine_args(cfg, announce=False)
+        self.assertNotIn("--vision", args)
+        self.assertEqual(args[args.index("--vision-mode") + 1], "gpu")
+        self.assertIn("--mmproj", args)
+        self.assertIn("--parallel", args)
+
+    def test_explicit_vision_off_pair_is_kept(self):
+        from serve import dsv41_kind
+
+        args = dsv41_kind.engine_args({"args": ["--model", "x.gguf", "--vision", "off"], fam.VISION_CONFIG_KEY: None}, announce=False)
+        self.assertEqual(args[args.index("--vision") + 1], "off")
+
+    def test_stale_bare_vision_in_user_args_does_not_replace_explicit_pair(self):
+        # A stale bare --vision persisted in user_args must not replace an explicit --vision off
+        # pair in args during user_args.merge (the pair was lost when filtering only after merge).
+        from serve import dsv41_kind
+
+        cfg = {
+            "args": ["--model", "x.gguf", "--vision", "off", "--parallel", "4"],
+            "user_args": ["--vision", "--vision-mode", "gpu"],
+            fam.VISION_CONFIG_KEY: "/mm.gguf", fam.VISION_DEVICE_KEY: "gpu",
+        }
+        args = dsv41_kind.engine_args(cfg, announce=False)
+        self.assertEqual(args[args.index("--vision") + 1], "off")
+        self.assertEqual(args[args.index("--vision-mode") + 1], "gpu")
+
+    def test_explicit_pair_in_user_args_survives_bare_args(self):
+        from serve import dsv41_kind
+
+        cfg = {
+            "args": ["--model", "x.gguf", "--vision", "--parallel", "4"],
+            "user_args": ["--vision", "on"],
+            fam.VISION_CONFIG_KEY: None,
+        }
+        args = dsv41_kind.engine_args(cfg, announce=False)
+        self.assertEqual(args[args.index("--vision") + 1], "on")
+
+
 if __name__ == "__main__":
     unittest.main()

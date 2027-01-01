@@ -267,6 +267,28 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
                 if bad_hip:
                     raise SystemExit("refusing to package Linux HIP engine with known-broken ROCm runtime (#12253/#12266/#12273/#12278):\n  "
                                      + "\n  ".join(bad_hip))
+        # #10934: RDNA2 (gfx103x / rx6000 / rdna2) Inkling HIP archives must bundle rocBLAS so
+        # +2.97x RDNA2 FP16-out prompt GEMMs activate automatically with zero user setup.
+        if shape == "inkling2" and backend == "hip" and (
+            variant in ("rx6000", "rdna2")
+            or any(str(a).lower().startswith("gfx103") for a in archs)
+        ):
+            rel_paths = [f["path"].lower() for f in files]
+            if target.startswith("linux"):
+                has_rocblas = any(Path(p).name.startswith("librocblas.so") for p in rel_paths)
+                if not has_rocblas:
+                    raise SystemExit(
+                        "refusing to package Linux RDNA2 Inkling HIP engine without librocblas.so.5 "
+                        "(required for #10934 RDNA2 prompt GEMMs; bundle verified ROCm 7.14.1 librocblas.so.5 + rocblas/library)"
+                    )
+            elif target.startswith("windows"):
+                has_dll = any(Path(p).name == "rocblas.dll" for p in rel_paths)
+                has_lib = any("rocblas/library/" in p for p in rel_paths)
+                if not (has_dll and has_lib):
+                    raise SystemExit(
+                        "refusing to package Windows RDNA2 Inkling HIP engine without rocblas.dll and rocblas/library "
+                        "(required for #10934 RDNA2 prompt GEMMs)"
+                    )
         if target.startswith("macos"):
             _refuse_too_new_for_mac(staging)
         component_id = shape_engine.component_id(shape) if shape else ec.COMPONENT_ID     # the engine of a model shape is its own component (strata_control/shape_engine.py)
@@ -299,14 +321,14 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
 
 
 def _default_search(target: str) -> list[Path]:
-    """Where a Windows build finds the redistributable DLLs its engine imports: the CUDA/HIP toolkits and PATH."""
+    """Where a Windows build finds the redistributable DLLs its engine imports: the CUDA/HIP/ROCm toolkits (incl. ROCm LLVM libomp140.x86_64.dll) and PATH."""
     if not target.startswith("windows"):
         return []
     found: list[Path] = []
-    for var in ("CUDA_PATH", "HIP_PATH"):
+    for var in ("CUDA_PATH", "HIP_PATH", "ROCM_PATH"):
         root = os.environ.get(var)
         if root:
-            found += [Path(root) / "bin" / "x64", Path(root) / "bin"]
+            found += [Path(root) / "bin" / "x64", Path(root) / "bin", Path(root) / "lib" / "llvm" / "bin"]
     found += [Path(x) for x in os.environ.get("PATH", "").split(os.pathsep) if x]
     return [d for d in found if d.is_dir()]
 

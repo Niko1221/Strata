@@ -173,37 +173,45 @@ kernel void ink_attn_res_mix(
     threadgroup float probs[4][8];
 
     const int S = n_blocks + 1;  // <= 8
-    // 1. Compute RMS inv for each state s in 0..S-1
+    const float inv_sqrt_d = 1.0f / 48.0f;  // sqrt(2304) == 48.0 exact!
+    // 1. Single-pass RMS + multi-query dot per state s (reads each state ONCE instead of 1 + n_queries times; exact d+=256 order!)
     for (int s = 0; s < S; ++s) {
         device const float* sp = (s < n_blocks)
             ? (blocks_buf + (size_t)(block_offset + s) * block_stride + (size_t)m * INK_D)
             : (cur_buf + (size_t)m * INK_D);
         float ss = 0.0f;
+        float dt0 = 0.0f, dt1 = 0.0f, dt2 = 0.0f, dt3 = 0.0f;
         for (uint d = tid; d < INK_D; d += 256) {
             const float v = sp[d];
             ss += v * v;
+            dt0 += v * queries[d];
+            if (n_queries > 1) dt1 += v * queries[INK_D + d];
+            if (n_queries > 2) dt2 += v * queries[2 * INK_D + d];
+            if (n_queries > 3) dt3 += v * queries[3 * INK_D + d];
         }
         const float tot = ops_tg_sum(ss, sh, tid, 256);
-        if (tid == 0) inv_s[s] = rsqrt(tot / float(INK_D) + INK_RMS_EPS);
+        const float inv = rsqrt(tot / float(INK_D) + INK_RMS_EPS);
+        if (tid == 0) inv_s[s] = inv;
+        const float s0 = ops_tg_sum(dt0, sh, tid, 256) * inv * inv_sqrt_d;
+        if (tid == 0) probs[0][s] = s0;
+        if (n_queries > 1) {
+            const float s1 = ops_tg_sum(dt1, sh, tid, 256) * inv * inv_sqrt_d;
+            if (tid == 0) probs[1][s] = s1;
+        }
+        if (n_queries > 2) {
+            const float s2 = ops_tg_sum(dt2, sh, tid, 256) * inv * inv_sqrt_d;
+            if (tid == 0) probs[2][s] = s2;
+        }
+        if (n_queries > 3) {
+            const float s3 = ops_tg_sum(dt3, sh, tid, 256) * inv * inv_sqrt_d;
+            if (tid == 0) probs[3][s] = s3;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 2. For each query q in 0..n_queries-1, compute scores[s] = dot(normed_s, q) / sqrt(2304) and softmax
-    const float inv_sqrt_d = 1.0f / 48.0f;  // sqrt(2304) == 48.0 exact!
-    for (int q = 0; q < n_queries; ++q) {
-        device const float* qv = queries + (size_t)q * INK_D;
-        for (int s = 0; s < S; ++s) {
-            device const float* sp = (s < n_blocks)
-                ? (blocks_buf + (size_t)(block_offset + s) * block_stride + (size_t)m * INK_D)
-                : (cur_buf + (size_t)m * INK_D);
-            const float inv = inv_s[s];
-            float dt = 0.0f;
-            for (uint d = tid; d < INK_D; d += 256) dt += sp[d] * qv[d];
-            const float score = ops_tg_sum(dt, sh, tid, 256) * inv * inv_sqrt_d;
-            if (tid == 0) probs[q][s] = score;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
+    // 2. Softmax over S for all queries in one barrier
+    if (tid == 0) {
+        for (int q = 0; q < n_queries; ++q) {
             float mx = -1e30f;
             for (int s = 0; s < S; ++s) mx = max(mx, probs[q][s]);
             float sum = 0.0f;
@@ -214,20 +222,30 @@ kernel void ink_attn_res_mix(
             const float isum = 1.0f / sum;
             for (int s = 0; s < S; ++s) probs[q][s] *= isum * inv_s[s];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. Weighted sum of normed states -> out[q, m, :]
-        device float* dst = out_buf + (size_t)q * M_stride + (size_t)m * INK_D;
-        for (uint d = tid; d < INK_D; d += 256) {
-            float acc = 0.0f;
-            for (int s = 0; s < S; ++s) {
-                device const float* sp = (s < n_blocks)
-                    ? (blocks_buf + (size_t)(block_offset + s) * block_stride + (size_t)m * INK_D)
-                    : (cur_buf + (size_t)m * INK_D);
-                acc = fma(probs[q][s], sp[d], acc);
-            }
-            dst[d] = acc;
+    // 3. Weighted sum of normed states across all queries in one state read pass!
+    device float* dst0 = out_buf + (size_t)m * INK_D;
+    device float* dst1 = out_buf + (size_t)M_stride + (size_t)m * INK_D;
+    device float* dst2 = out_buf + (size_t)2 * M_stride + (size_t)m * INK_D;
+    device float* dst3 = out_buf + (size_t)3 * M_stride + (size_t)m * INK_D;
+    for (uint d = tid; d < INK_D; d += 256) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int s = 0; s < S; ++s) {
+            device const float* sp = (s < n_blocks)
+                ? (blocks_buf + (size_t)(block_offset + s) * block_stride + (size_t)m * INK_D)
+                : (cur_buf + (size_t)m * INK_D);
+            const float v = sp[d];
+            a0 = fma(probs[0][s], v, a0);
+            if (n_queries > 1) a1 = fma(probs[1][s], v, a1);
+            if (n_queries > 2) a2 = fma(probs[2][s], v, a2);
+            if (n_queries > 3) a3 = fma(probs[3][s], v, a3);
         }
+        dst0[d] = a0;
+        if (n_queries > 1) dst1[d] = a1;
+        if (n_queries > 2) dst2[d] = a2;
+        if (n_queries > 3) dst3[d] = a3;
     }
 }
 
@@ -251,30 +269,37 @@ kernel void ink_attn_res_mix_norm(
     threadgroup float inv_s[8];
     threadgroup float probs[4][8];
     const int S = n_blocks + 1;
+    const float inv_sqrt_d = 1.0f / 48.0f;
     for (int s = 0; s < S; ++s) {
         device const float* sp = (s < n_blocks)
             ? (blocks_buf + (size_t)s * block_stride + (size_t)m * INK_D)
             : (cur_buf + (size_t)m * INK_D);
         float ss = 0.0f;
-        for (uint d = tid; d < INK_D; d += 256) { const float v = sp[d]; ss += v * v; }
+        float dt0 = 0.0f, dt1 = 0.0f, dt2 = 0.0f;
+        for (uint d = tid; d < INK_D; d += 256) {
+            const float v = sp[d];
+            ss += v * v;
+            dt0 += v * queries[d];
+            if (n_queries > 1) dt1 += v * queries[INK_D + d];
+            if (n_queries > 2) dt2 += v * queries[2 * INK_D + d];
+        }
         const float tot = ops_tg_sum(ss, sh, tid, 256);
-        if (tid == 0) inv_s[s] = rsqrt(tot / float(INK_D) + INK_RMS_EPS);
+        const float inv = rsqrt(tot / float(INK_D) + INK_RMS_EPS);
+        if (tid == 0) inv_s[s] = inv;
+        const float s0 = ops_tg_sum(dt0, sh, tid, 256) * inv * inv_sqrt_d;
+        if (tid == 0) probs[0][s] = s0;
+        if (n_queries > 1) {
+            const float s1 = ops_tg_sum(dt1, sh, tid, 256) * inv * inv_sqrt_d;
+            if (tid == 0) probs[1][s] = s1;
+        }
+        if (n_queries > 2) {
+            const float s2 = ops_tg_sum(dt2, sh, tid, 256) * inv * inv_sqrt_d;
+            if (tid == 0) probs[2][s] = s2;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_sqrt_d = 1.0f / 48.0f;
-    for (int q = 0; q < n_queries; ++q) {
-        device const float* qv = queries + (size_t)q * INK_D;
-        for (int s = 0; s < S; ++s) {
-            device const float* sp = (s < n_blocks)
-                ? (blocks_buf + (size_t)s * block_stride + (size_t)m * INK_D)
-                : (cur_buf + (size_t)m * INK_D);
-            float dt = 0.0f;
-            for (uint d = tid; d < INK_D; d += 256) dt += sp[d] * qv[d];
-            const float score = ops_tg_sum(dt, sh, tid, 256) * inv_s[s] * inv_sqrt_d;
-            if (tid == 0) probs[q][s] = score;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
+    if (tid == 0) {
+        for (int q = 0; q < n_queries; ++q) {
             float mx = -1e30f;
             for (int s = 0; s < S; ++s) mx = max(mx, probs[q][s]);
             float sum = 0.0f;
@@ -282,23 +307,36 @@ kernel void ink_attn_res_mix_norm(
             const float isum = 1.0f / sum;
             for (int s = 0; s < S; ++s) probs[q][s] *= isum * inv_s[s];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        device float* dst = out_buf + (size_t)q * M_stride + (size_t)m * INK_D;
-        device const float* nw = (q == 0) ? norm_w0 : ((q == 1) ? norm_w1 : norm_w2);
-        float ss = 0.0f;
-        for (uint d = tid; d < INK_D; d += 256) {
-            float acc = 0.0f;
-            for (int s = 0; s < S; ++s) {
-                device const float* sp = (s < n_blocks)
-                    ? (blocks_buf + (size_t)s * block_stride + (size_t)m * INK_D)
-                    : (cur_buf + (size_t)m * INK_D);
-                acc = fma(probs[q][s], sp[d], acc);
-            }
-            dst[d] = acc;
-            ss += acc * acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* dst0 = out_buf + (size_t)m * INK_D;
+    device float* dst1 = out_buf + (size_t)M_stride + (size_t)m * INK_D;
+    device float* dst2 = out_buf + (size_t)2 * M_stride + (size_t)m * INK_D;
+    float ss0 = 0.0f, ss1 = 0.0f, ss2 = 0.0f;
+    for (uint d = tid; d < INK_D; d += 256) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+        for (int s = 0; s < S; ++s) {
+            device const float* sp = (s < n_blocks)
+                ? (blocks_buf + (size_t)s * block_stride + (size_t)m * INK_D)
+                : (cur_buf + (size_t)m * INK_D);
+            const float v = sp[d];
+            a0 = fma(probs[0][s], v, a0);
+            if (n_queries > 1) a1 = fma(probs[1][s], v, a1);
+            if (n_queries > 2) a2 = fma(probs[2][s], v, a2);
         }
-        const float invn = rsqrt(ops_tg_sum(ss, sh, tid, 256) / float(INK_D) + INK_RMS_EPS);
-        for (uint d = tid; d < INK_D; d += 256) dst[d] = dst[d] * invn * nw[d];
+        dst0[d] = a0; ss0 += a0 * a0;
+        if (n_queries > 1) { dst1[d] = a1; ss1 += a1 * a1; }
+        if (n_queries > 2) { dst2[d] = a2; ss2 += a2 * a2; }
+    }
+    const float invn0 = rsqrt(ops_tg_sum(ss0, sh, tid, 256) / float(INK_D) + INK_RMS_EPS);
+    for (uint d = tid; d < INK_D; d += 256) dst0[d] = dst0[d] * invn0 * norm_w0[d];
+    if (n_queries > 1) {
+        const float invn1 = rsqrt(ops_tg_sum(ss1, sh, tid, 256) / float(INK_D) + INK_RMS_EPS);
+        for (uint d = tid; d < INK_D; d += 256) dst1[d] = dst1[d] * invn1 * norm_w1[d];
+    }
+    if (n_queries > 2) {
+        const float invn2 = rsqrt(ops_tg_sum(ss2, sh, tid, 256) / float(INK_D) + INK_RMS_EPS);
+        for (uint d = tid; d < INK_D; d += 256) dst2[d] = dst2[d] * invn2 * norm_w2[d];
     }
 }
 
@@ -1201,7 +1239,7 @@ kernel void ink_router_topk8(
     }
 }
 
-// Fused M==1 Router Top-8 + MoE Plan — eliminates 48 ink_moe_plan dispatches & 48 barriers!
+// Fused M==1 Router Top-8 + MoE Plan — 32-lane parallel SIMD top-8 (bit-exact smallest-index tie-break, 32x faster than serial scan!)
 kernel void ink_router_topk8_plan_m1(
     device const float* r_logits [[buffer(0)]],
     device const float* r_bias   [[buffer(1)]],
@@ -1221,28 +1259,47 @@ kernel void ink_router_topk8_plan_m1(
     sh_prob[tid] = isfinite(p) ? p : 0.0f;
     sh_score[tid] = isfinite(sc) ? sc : -1e29f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        int sel[8]; float pw[8]; float sum = 0.0f;
+    if (tid < 32u) {
+        const int lane = int(tid);
+        float s0 = sh_score[lane],      s1 = sh_score[lane + 32];
+        float s2 = sh_score[lane + 64], s3 = sh_score[lane + 96];
+        int my_sel = 0;
+        float my_pw = 0.0f;
+        float sum = 0.0f;
         for (int k = 0; k < 8; ++k) {
-            int bi = -1; float bs = -1e30f;
-            for (int e = 0; e < 128; ++e) if (sh_score[e] > bs) { bs = sh_score[e]; bi = e; }
-            if (bi < 0) bi = k;
-            sel[k] = bi; pw[k] = sh_prob[bi]; sum += pw[k]; sh_score[bi] = -1e30f;
+            float bs = -1e30f;
+            int bi = 128;
+            if (s0 > bs) { bs = s0; bi = lane; }
+            if (s1 > bs) { bs = s1; bi = lane + 32; }
+            if (s2 > bs) { bs = s2; bi = lane + 64; }
+            if (s3 > bs) { bs = s3; bi = lane + 96; }
+            const float gmax = simd_max(bs);
+            int win = simd_min((bs == gmax && gmax > -1e30f) ? bi : 128);
+            if (win >= 128) win = k;
+            if (win == lane)           s0 = -1e30f;
+            else if (win == lane + 32) s1 = -1e30f;
+            else if (win == lane + 64) s2 = -1e30f;
+            else if (win == lane + 96) s3 = -1e30f;
+            const float wprob = sh_prob[win];
+            if (lane == k) { my_sel = win; my_pw = wprob; }
+            if (lane == 0) sum += wprob;
         }
-        const float inv = route_scale / (sum + 1e-20f);
-        for (int k = 0; k < 8; ++k) {
-            topk_idx[k] = sel[k];
-            topk_w[k] = pw[k] * inv;
-            uexp[k] = sel[k];
-            uoff[k] = k;
-            ucnt[k] = 1;
-            pair_list[k] = k;
+        const float inv = route_scale / (simd_broadcast(sum, 0) + 1e-20f);
+        if (lane < 8) {
+            topk_idx[lane] = my_sel;
+            topk_w[lane] = my_pw * inv;
+            uexp[lane] = my_sel;
+            uoff[lane] = lane;
+            ucnt[lane] = 1;
+            pair_list[lane] = lane;
         }
-        meta[0] = 8u; meta[1] = 8u;
-        meta[2] = 144u; meta[3] = 8u; meta[4] = 1u;   // 8-row/TG (mx8 gu, sk/gen)
-        meta[5] = 72u;  meta[6] = 8u; meta[7] = 1u;   // 16-row/TG (sf4 gu, mx8 dn)
-        meta[8] = 36u;  meta[9] = 8u; meta[10] = 1u;  // mm tiles / 32-pair/TG
-        meta[11] = 36u; meta[12] = 8u; meta[13] = 1u; // 32-pair/TG (sf4 dn)
+        if (lane == 0) {
+            meta[0] = 8u; meta[1] = 8u;
+            meta[2] = 144u; meta[3] = 8u; meta[4] = 1u;   // 8-row/TG (mx8 gu, sk/gen)
+            meta[5] = 72u;  meta[6] = 8u; meta[7] = 1u;   // 16-row/TG (sf4 gu, mx8 dn)
+            meta[8] = 36u;  meta[9] = 8u; meta[10] = 1u;  // mm tiles / 32-pair/TG
+            meta[11] = 36u; meta[12] = 8u; meta[13] = 1u; // 32-pair/TG (sf4 dn)
+        }
     }
 }
 

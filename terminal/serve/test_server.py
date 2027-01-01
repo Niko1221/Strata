@@ -2356,6 +2356,8 @@ class SamplingKeys(unittest.TestCase):
         a, b = fresh(), fresh()
         self.assertGreater(int(a.split("=")[1]), 0, a)
         self.assertNotEqual(a, b)
+        with mock.patch("serve.server.time.time_ns", return_value=1_798_000_000_000_000_000):     # two requests in one clock tick (about 15 ms on Windows)
+            self.assertNotEqual(fresh(), fresh())
         for keep in ({}, {"seed": 0}, {"seed": -2}, {"seed": "-1"}):
             self.assertFalse([x for x in self.keys(temperature=0.7, **keep) if x.startswith("seed=")], keep)
 
@@ -2504,6 +2506,13 @@ class SharedPrefix(unittest.TestCase):
             req = {}
             svc.prepare(self.MSGS, None, {}, 16, req=req)
             self.assertNotIn("strata_prefix", req)
+        # INK-18 step 3: unset STRATA_INKLING_SHARED_PREFIX defaults ON when engine advertises shared_prefix=1
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_INKLING_SHARED_PREFIX", None)
+            req_default = {}
+            svc.prepare(self.MSGS, None, {}, 16, req=req_default)
+            self.assertIn("strata_prefix", req_default)
+            self.assertGreater(req_default["strata_prefix"]["tokens"], 0)
         with mock.patch.dict(os.environ, {"STRATA_INKLING_SHARED_PREFIX": "1"}):
             req = {}
             first, _, _ = svc.prepare(self.MSGS, None, {}, 16, req=req)
@@ -9522,3 +9531,36 @@ for line in sys.stdin:
         eng._pump()
         self.assertEqual(eng.info["pcie_frac"], "0.25", "the successor's snapshot belongs to the successor")
         self.assertIsNone(eng.lines.get(timeout=10), "only EOF reaches the request queue")
+
+
+class IdleWarmupCapTest(unittest.TestCase):
+    """#12869: idle warmup caps recorded prompts to <= 4096 tokens so reload after a huge turn never cold-prefills 300K."""
+
+    def test_idle_warmup_caps_long_prompt_and_skips_same_gen(self):
+        seen = []
+        tok = ByteTokenizer()
+
+        class _RecEng(MockEngine):
+            def __init__(self):
+                super().__init__(tok, "ok", max_context=524288)
+                self.gen = 1
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                seen.append(len(ids))
+                yield from super().generate(ids, max_new, sampling, cancel, embeddings=embeddings)
+
+        eng = _RecEng()
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.idle_warmup_enabled = True
+        svc.idle_warmup_s = 0.5
+        svc.last_request_at = 0.0
+        svc.record_warmup_prompt(list(range(20000)))
+        self.assertEqual(len(svc._last_warmup_prompt), Service.IDLE_WARMUP_MAX_PROMPT)
+        # Same engine generation -> already_warm (F2)
+        self.assertEqual(svc._run_idle_warmup_once(now=100.0), "already_warm")
+        self.assertEqual(seen, [])
+        # Fresh engine generation (reloaded) -> warms bounded 4096-token prefix only
+        eng.gen = 2
+        self.assertEqual(svc._run_idle_warmup_once(now=100.0), "warmed")
+        self.assertEqual(seen, [Service.IDLE_WARMUP_MAX_PROMPT])
+        self.assertEqual(svc._last_warmed_len, Service.IDLE_WARMUP_MAX_PROMPT)

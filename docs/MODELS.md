@@ -357,6 +357,8 @@ strata launch --family hy4-flash --model GSQ-RCO-IQ2_S
 - **Unsloth:** `NVFP4` (15.24 GiB), `UD-Q4_K_XL` (14.61 GiB), `UD-IQ4_XS` (14.60 GiB), `UD-Q5_K_XL` (20.28 GiB), `UD-Q6_K_XL` (24.44 GiB), `Q8_0` (27.58 GiB), `BF16` (51.90 GiB), plus extended `UD-*` catalog
 - **Meta:** `INT4-Q4_K` (14.61 GiB); **Kujirachan:** `CHiPS-Abliterated` GSQ-RCO & Unsloth variants
 
+See the full [Muse-Glimmer 1.5 guide](MUSE_GLIMMER.md) for all 41 built-in quantizations, KV formats, 12 GB+ DFlash-2 rules, Elastic GPU Vision, and `temperature=1.0` defaults.
+
 ```sh
 strata launch --family glimmer --model GSQ-RCO-IQ3_S
 ```
@@ -378,8 +380,8 @@ engine (`strata-inkling`). Strata offers five builds, in this order everywhere (
 [Strata native `.strata` v1.1 packs](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) (SQ-20, SQ-15, SQ-10), then one
 [GSQ-RCO](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) GGUF (IQ3_S), then one
 [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) GGUF (UD-Q4_K_XL). The biggest focus is SQ-20: its quality and its speed. The GGUFs are
-supported on the same engine. Every build reads pictures with the Vision shard (`Inkling-2-Mini-Vision-v2.strata`, 0.64 GB) and drafts with DFlash 2
-(below) on every device.
+supported on the same engine. Every build reads pictures with the Vision shard (`Inkling-2-Mini-Vision-v2.strata`, 0.64 GB) and supports DFlash 2
+drafting (below; on NVIDIA, AMD, Intel, and 64 GB+ M5 Max Macs).
 
 Pictures follow the same rule as Qwen3.8-Flash-Next ([Images (vision)](DETAILS.md#images-vision)): on a card under 24 GB the
 engine reads them on the CPU (a few seconds each) so the experts keep the card; from 24 GB it reads them on the card (about

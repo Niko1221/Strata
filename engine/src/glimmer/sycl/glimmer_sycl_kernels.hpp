@@ -112,7 +112,9 @@ void launch_gqa_paged_batched_decode(sycl::queue& q, KvCacheFmt fmt,
                                      const int32_t* d_page_tables, int max_pages_per_slot, int page_size,
                                      int B, int n_head, int n_kv, int head_dim,
                                      int sw_win, int swa_cap, float scale,
-                                     Q81BlockRaw* fused_out_q8_1 = nullptr);
+                                     Q81BlockRaw* fused_out_q8_1 = nullptr,
+                                     float* part_o = nullptr, float* part_m = nullptr, float* part_l = nullptr,
+                                     int num_splits = 1);
 
 // Fetch a live span of the two-head FP16 KV cache (128 elements per head).
 void launch_bmg_prefetch_kv(sycl::queue& q, const void* cache_k, const void* cache_v,
@@ -245,7 +247,7 @@ size_t w2_q8k_act2_bytes(int M, int K) noexcept;
 bool launch_w2_quantize_q8k(sycl::queue& q, const float* x_f32, void* act2_buf, size_t act2_cap_bytes,
                             int M, int K);
 bool launch_w2_kquant_prefill_soa16(sycl::queue& q, int qtype, const void* W_soa16, const void* act2_buf,
-                                    float* Y_f32, int M, int N, int K);
+                                    float* Y_f32, int M, int N, int K, float alpha = 1.0f);
 
 // Wave-2 1-pass ESIMD GRF128 fused norms & Q8_1 quantizers (0 B spill)
 bool launch_w2_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* y,
