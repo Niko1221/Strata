@@ -139,14 +139,35 @@ inline bool intel_battlemage_pci_present() {
     return v;
 }
 
-// Work around oneAPI 2026.1.1 Level Zero V2 + legacy oneMKL GEMM SIGSEGV (exit 139) on Battlemage when oneMKL is linked.
-// In zero-oneMKL builds (Windows default and STRATA_SYCL_NO_ONEMKL=ON) on a machine with a Battlemage GPU, opt into Level Zero V2 + immediate
-// command lists by default. Other Intel GPUs keep V1. Preserves any explicit user override of UR_LOADER_USE_LEVEL_ZERO_V2.
+inline int& env_gpu_index() {
+    static int idx = -1;
+    return idx;
+}
+
+inline std::string& env_gpu_reason() {
+    static std::string r;
+    return r;
+}
+
+// Work around oneAPI 2026.1.1 Level Zero V2 + legacy oneMKL GEMM SIGSEGV (exit 139) on Battlemage when oneMKL is linked,
+// AND prevent Windows dual-adapter Level Zero V1 crashes (#12564) when ZE_AFFINITY_MASK hides Driver 0's devices or
+// ONEAPI_DEVICE_SELECTOR uses malformed 3-part "level_zero:gpu:N" syntax.
 inline void ensure_l0_v1_default() {
-    if (!std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2")) {
+    static bool initialized = false;
+    if (initialized) return;
+    initialized = true;
+
+    const char* cur_ur = std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2");
+    const char* cur_sy = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
+    if (!cur_ur && cur_sy && cur_sy[0]) {
+        sy_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", cur_sy, 0);
+        cur_ur = std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2");
+    }
+    if (!cur_ur) {
 #ifndef INK_SYCL_USE_ONEMKL
         if (!bmg_defaults_disabled() && intel_battlemage_pci_present()) {
             sy_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "1", 0);
+            sy_setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "1", 0);
             if (!std::getenv("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS")) {
                 sy_setenv("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", "1", 0);
             }
@@ -154,6 +175,61 @@ inline void ensure_l0_v1_default() {
 #endif
         {
             sy_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "0", 0);
+            sy_setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "0", 0);
+        }
+    } else if (!cur_sy) {
+        sy_setenv("SYCL_UR_USE_LEVEL_ZERO_V2", cur_ur, 0);
+    }
+
+#ifdef _WIN32
+    // On Windows with 2+ Intel Level Zero driver packages (e.g. discrete Arc A770 + iGPU Arc),
+    // ZE_AFFINITY_MASK=1 (or 1.0) leaves Driver 0 with 0 devices and triggers an access violation
+    // (0xC0000005) inside ur_adapter_level_zero.dll during sycl::device::get_devices().
+    // Translate single-ordinal ZE_AFFINITY_MASK into internal device selection BEFORE Level Zero loads!
+    if (const char* zm = std::getenv("ZE_AFFINITY_MASK"); zm && zm[0]) {
+        std::string s(zm);
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        if (!s.empty() && s.find(',') == std::string::npos) {
+            size_t dot = s.find('.');
+            std::string head = (dot == std::string::npos) ? s : s.substr(0, dot);
+            bool all_dig = !head.empty();
+            for (char ch : head) if (ch < '0' || ch > '9') { all_dig = false; break; }
+            if (all_dig) {
+                const int ord = std::atoi(head.c_str());
+                env_gpu_index() = ord;
+                env_gpu_reason() = "translated ZE_AFFINITY_MASK=" + s + " before Level Zero init";
+                _putenv_s("ZE_AFFINITY_MASK", "");
+                std::fprintf(stderr, "[ink_sycl] %s -> GPU ordinal %d (avoids Windows dual-driver L0 mask crash)\n",
+                             env_gpu_reason().c_str(), ord);
+            }
+        }
+    }
+#endif
+
+    // Normalize malformed 3-part ONEAPI_DEVICE_SELECTOR like "level_zero:gpu:1" or "opencl:gpu:1" (#12564 R5)
+    // which otherwise throws sycl::exception -> std::terminate (0xC0000409) before main() can catch it.
+    if (const char* sel_raw = std::getenv("ONEAPI_DEVICE_SELECTOR"); sel_raw && sel_raw[0]) {
+        std::string sel(sel_raw);
+        if (sel.find(';') == std::string::npos && sel.find(',') == std::string::npos) {
+            const size_t c1 = sel.find(':');
+            const size_t c2 = (c1 != std::string::npos) ? sel.find(':', c1 + 1) : std::string::npos;
+            if (c1 != std::string::npos && c2 != std::string::npos && sel.find(':', c2 + 1) == std::string::npos) {
+                std::string p0 = to_lower_ascii(sel.substr(0, c1));
+                std::string p1 = to_lower_ascii(sel.substr(c1 + 1, c2 - c1 - 1));
+                std::string p2 = sel.substr(c2 + 1);
+                bool all_dig = !p2.empty();
+                for (char ch : p2) if (ch < '0' || ch > '9') { all_dig = false; break; }
+                if ((p0 == "level_zero" || p0 == "opencl") && p1 == "gpu" && all_dig) {
+                    const int ord = std::atoi(p2.c_str());
+                    if (env_gpu_index() < 0) env_gpu_index() = ord;
+                    env_gpu_reason() = "normalized ONEAPI_DEVICE_SELECTOR=" + sel;
+                    const std::string fixed = p0 + ":gpu";
+                    sy_setenv("ONEAPI_DEVICE_SELECTOR", fixed.c_str(), 1);
+                    std::fprintf(stderr, "[ink_sycl] %s -> '%s' + GPU ordinal %d\n",
+                                 env_gpu_reason().c_str(), fixed.c_str(), ord);
+                }
+            }
         }
     }
 }
@@ -167,18 +243,13 @@ inline void set_primary_gpu_index(int idx) {
     primary_gpu_index() = idx < 0 ? 0 : idx;
 }
 
-// Pin SYCL device selection via ONEAPI_DEVICE_SELECTOR before first Q()/dev_caps() touch when --gpu N > 0
-// is requested on a single-GPU run and the user did not already export ONEAPI_DEVICE_SELECTOR.
+// Select GPU ordinal before first Q()/dev_caps() touch, preserving translated ZE_AFFINITY_MASK / ONEAPI_DEVICE_SELECTOR
+// ordinal when --gpu is left at default 0, and avoiding multi-driver L0 crashes by selecting via explicit sycl::context(dev).
 inline void apply_gpu_index(int gpu_index, int gpus = 1) {
     ensure_l0_v1_default();
-    if (gpu_index > 0 && gpus < 2 && !std::getenv("ONEAPI_DEVICE_SELECTOR")) {
-        const char* be = std::getenv("INK_SYCL_BACKEND");
-        const std::string sel = ((be && std::string(be) == "opencl") ? "opencl:" : "level_zero:") + std::to_string(gpu_index);
-        sy_setenv("ONEAPI_DEVICE_SELECTOR", sel.c_str(), 1);
-        set_primary_gpu_index(0);
-    } else {
-        set_primary_gpu_index(gpu_index);
-    }
+    const int eff = (gpu_index > 0) ? gpu_index : (env_gpu_index() >= 0 ? env_gpu_index() : gpu_index);
+    (void)gpus;
+    set_primary_gpu_index(eff);
 }
 
 inline std::vector<sycl::device> enum_gpu_devices() {
@@ -187,29 +258,60 @@ inline std::vector<sycl::device> enum_gpu_devices() {
         const char* be = std::getenv("INK_SYCL_BACKEND");
         sy_setenv("ONEAPI_DEVICE_SELECTOR", (be && std::string(be) == "opencl") ? "opencl:gpu" : "level_zero:gpu", 1);
     }
-    std::vector<sycl::device> all = sycl::device::get_devices(sycl::info::device_type::gpu);
-    if (all.empty()) {
-        // INK_SYCL_ALLOW_CPU=1 (test only, off by default): with no GPU in the SYCL runtime, run the same kernels on the OpenCL CPU device
-        // (ONEAPI_DEVICE_SELECTOR=opencl:cpu), a functional check of a build on a PC whose GPU driver is not usable.
-        const char* ac = std::getenv("INK_SYCL_ALLOW_CPU");
-        if (ac && ac[0] == '1') return sycl::device::get_devices(sycl::info::device_type::cpu);
-        return all;
-    }
     const char* be = std::getenv("INK_SYCL_BACKEND");
     const bool want_ocl = (be && std::string(be) == "opencl");
-    const sycl::backend want_be = want_ocl ? sycl::backend::ext_oneapi_level_zero : sycl::backend::ext_oneapi_level_zero;
     const sycl::backend target_be = want_ocl ? sycl::backend::opencl : sycl::backend::ext_oneapi_level_zero;
-    (void)want_be;
-    std::vector<sycl::device> filtered;
-    for (const auto& d : all) {
-        if (d.get_backend() == target_be) filtered.push_back(d);
+
+    std::vector<sycl::device> target_devs;
+    std::vector<sycl::device> other_devs;
+    try {
+        // Enumerate per-platform with isolated exception guards so a broken secondary driver cannot abort startup (#12564)
+        for (const auto& plat : sycl::platform::get_platforms()) {
+            try {
+                const auto pbe = plat.get_backend();
+                auto pdevs = plat.get_devices(sycl::info::device_type::gpu);
+                for (const auto& d : pdevs) {
+                    if (pbe == target_be) target_devs.push_back(d);
+                    else other_devs.push_back(d);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[ink_sycl] skipping platform during GPU enumeration: %s\n", e.what());
+            } catch (...) {
+            }
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[ink_sycl] sycl::platform::get_platforms() failed: %s\n", e.what());
     }
-    if (!filtered.empty()) return filtered;
-    const sycl::backend b0 = all[0].get_backend();
-    for (const auto& d : all) {
-        if (d.get_backend() == b0) filtered.push_back(d);
+
+    std::vector<sycl::device> result = !target_devs.empty() ? std::move(target_devs) : std::move(other_devs);
+    if (result.empty()) {
+        // INK_SYCL_ALLOW_CPU=1 (test only, off by default): with no GPU in the SYCL runtime, run the same kernels on the OpenCL CPU device
+        const char* ac = std::getenv("INK_SYCL_ALLOW_CPU");
+        if (ac && ac[0] == '1') {
+            try { return sycl::device::get_devices(sycl::info::device_type::cpu); } catch (...) {}
+        }
+        return result;
     }
-    return filtered;
+    if (target_devs.empty() && !result.empty()) {
+        const sycl::backend b0 = result[0].get_backend();
+        std::vector<sycl::device> same_be;
+        for (const auto& d : result) if (d.get_backend() == b0) same_be.push_back(d);
+        result = std::move(same_be);
+    }
+
+    static bool logged_devs = false;
+    if (!logged_devs) {
+        logged_devs = true;
+        for (size_t i = 0; i < result.size(); ++i) {
+            try {
+                const auto nm = result[i].get_info<sycl::info::device::name>();
+                const auto pn = result[i].get_platform().get_info<sycl::info::platform::name>();
+                const double gb = (double)result[i].get_info<sycl::info::device::global_mem_size>() / 1073741824.0;
+                std::fprintf(stderr, "[ink_sycl] GPU[%zu]: %s (%s, %.1f GiB)\n", i, nm.c_str(), pn.c_str(), gb);
+            } catch (...) {}
+        }
+    }
+    return result;
 }
 
 // ---- Per-kernel profiler (INK_SY_KPROF=1; off by default, then the cost is one bool test per launch) ----------------------------------------
@@ -273,11 +375,27 @@ inline SyQueue& Q() {
         const bool prof = sy_kprof().on;
         sycl::property_list pl = prof ? sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}
                                       : sycl::property_list{sycl::property::queue::in_order()};
-        if (!devs.empty()) {
-            const int idx = std::min(std::max(primary_gpu_index(), 0), (int)devs.size() - 1);
-            return SyQueue{devs[idx], pl};
+        try {
+            if (!devs.empty()) {
+                const int req = primary_gpu_index();
+                const int idx = std::min(std::max(req, 0), (int)devs.size() - 1);
+                if (req >= (int)devs.size()) {
+                    std::fprintf(stderr, "[ink_sycl] requested GPU ordinal %d out of range (only %zu visible); clamping to %d\n",
+                                 req, devs.size(), idx);
+                }
+                const auto nm = devs[idx].get_info<sycl::info::device::name>();
+                const auto pn = devs[idx].get_platform().get_info<sycl::info::platform::name>();
+                std::fprintf(stderr, "[ink_sycl] selected GPU %d/%zu: %s (%s%s%s)\n",
+                             idx, devs.size(), nm.c_str(), pn.c_str(),
+                             env_gpu_reason().empty() ? "" : "; ", env_gpu_reason().c_str());
+                // Explicit single-device context prevents multi-driver platform context issues on Windows (#12564)
+                return SyQueue{sycl::context(devs[idx]), devs[idx], pl};
+            }
+            return SyQueue{sycl::gpu_selector_v, pl};
+        } catch (const std::exception& e) {
+            strata::core::exit_device_error("[ink_sycl] SYCL queue init failed", e.what());
+            return SyQueue{sycl::default_selector_v, pl};
         }
-        return SyQueue{sycl::gpu_selector_v, pl};
     }();
     return q;
 }
@@ -555,6 +673,15 @@ inline T* dalloc(size_t n) {
 }
 
 template <class T>
+inline T* dalloc_try(size_t n) {
+    size_t cnt = n ? n : 1;
+    T* p = nullptr;
+    try { p = sycl::malloc_device<T>(cnt, Q()); } catch (...) { p = nullptr; }
+    if (p) dev_bytes_allocated() += cnt * sizeof(T);
+    return p;
+}
+
+template <class T>
 inline T* halloc(size_t n) {
     size_t cnt = n ? n : 1;
     T* p = sycl::malloc_host<T>(cnt, Q());
@@ -567,17 +694,24 @@ inline T* halloc(size_t n) {
 }
 
 inline void dfree(void* p) { if (p) sycl::free(p, Q()); }
+inline void dfree_tracked(void* p, size_t bytes) {
+    if (!p) return;
+    sycl::free(p, Q());
+    auto& tot = dev_bytes_allocated();
+    tot = (tot > bytes) ? (tot - bytes) : 0;
+}
 inline void h2d(void* d, const void* h, size_t b) { if (b) Q().memcpy(d, h, b); }
 inline void h2d_sync(void* d, const void* h, size_t b) { if (b) Q().memcpy(d, h, b).wait(); }
 inline void d2h(void* h, const void* d, size_t b) { if (b) Q().memcpy(h, d, b); }
-// INK_SY_D2D_KERNEL=1 copies with a small kernel instead of queue.memcpy (same bytes, experiment for Level Zero copy-engine sync cost).
+// Compute-kernel small d2d copy (default-ON for aligned copies <= 4 MiB; INK_SY_D2D_KERNEL=0 opts out).
+// Eliminates ~40+ per-token BCS blitter memcpy engine switches & ~90% copy-engine stalls on Alchemist/Battlemage (#12567)!
 inline bool d2d_kernel_mode() {
-    static const bool v = [] { const char* e = std::getenv("INK_SY_D2D_KERNEL"); return e && e[0] == '1'; }();
+    static const bool v = [] { const char* e = std::getenv("INK_SY_D2D_KERNEL"); return !(e && e[0] == '0'); }();
     return v;
 }
 inline void d2d(void* dst, const void* src, size_t b) {
     if (!b) return;
-    if (d2d_kernel_mode() && (b & 3) == 0 && (reinterpret_cast<uintptr_t>(dst) & 3) == 0 &&
+    if (d2d_kernel_mode() && b <= (4ull << 20) && (b & 3) == 0 && (reinterpret_cast<uintptr_t>(dst) & 3) == 0 &&
         (reinterpret_cast<uintptr_t>(src) & 3) == 0) {
         uint32_t* d = static_cast<uint32_t*>(dst);
         const uint32_t* s = static_cast<const uint32_t*>(src);
@@ -1188,7 +1322,95 @@ struct InkSyclModel {
     std::vector<uint8_t*> trunk_slabs;
     // Expert VRAM slabs (<= 3.5 GiB each) + host-pinned USM slabs for cold experts on 8/12/16 GB GPUs
     std::vector<uint8_t*> vram_exp_slabs;
+    std::vector<size_t> vram_exp_slab_bytes;
+    std::vector<std::vector<std::pair<size_t, size_t>>> vram_exp_slab_gids;  // per slab: (gid, offset_in_slab)
     std::vector<uint8_t*> host_exp_slabs;
+
+    struct ShedExpertSlab {
+        size_t bytes = 0;
+        std::vector<uint8_t> backup;
+        std::vector<std::pair<size_t, size_t>> gids;
+    };
+
+    // Universal ALL-GPU Dynamic Elastic Vision (INK-12): shed tail (least-hot) VRAM expert slabs to host RAM
+    // to make room for on-demand GPU Vision encoding, then immediately restore them VRAM-resident once done!
+    size_t shed_vram_experts_for_vision(size_t need_bytes, std::vector<ShedExpertSlab>& out) {
+        size_t freed = 0;
+        wait();
+        while (freed < need_bytes && !vram_exp_slabs.empty() &&
+               vram_exp_slabs.size() == vram_exp_slab_bytes.size() &&
+               vram_exp_slabs.size() == vram_exp_slab_gids.size()) {
+            uint8_t* slab = vram_exp_slabs.back();
+            const size_t sb = vram_exp_slab_bytes.back();
+            auto gids = std::move(vram_exp_slab_gids.back());
+            vram_exp_slabs.pop_back();
+            vram_exp_slab_bytes.pop_back();
+            vram_exp_slab_gids.pop_back();
+            ShedExpertSlab sh;
+            sh.bytes = sb;
+            sh.backup.resize(sb);
+            sh.gids = std::move(gids);
+            d2h(sh.backup.data(), slab, sb);
+            wait();
+            dfree_tracked(slab, sb);
+            freed += sb;
+            for (const auto& go : sh.gids) {
+                if (go.first < h_ed.size()) {
+                    h_ed[go.first].body_ptr = nullptr;
+                    h_ed[go.first].in_vram = 0;
+                }
+            }
+            n_vram_experts -= (int)sh.gids.size();
+            n_host_experts += (int)sh.gids.size();
+            vram_expert_bytes = (vram_expert_bytes > sb) ? (vram_expert_bytes - sb) : 0;
+            out.push_back(std::move(sh));
+        }
+        return freed;
+    }
+
+    bool restore_vram_experts_after_vision(std::vector<ShedExpertSlab>& shed) {
+        if (shed.empty()) return true;
+        bool all_vram = true;
+        while (!shed.empty()) {
+            ShedExpertSlab sh = std::move(shed.back());
+            shed.pop_back();
+            uint8_t* slab = dalloc_try<uint8_t>(sh.bytes);
+            if (slab) {
+                h2d(slab, sh.backup.data(), sh.bytes);
+                wait();
+                for (const auto& go : sh.gids) {
+                    if (go.first < h_ed.size()) {
+                        h_ed[go.first].body_ptr = slab + go.second;
+                        h_ed[go.first].in_vram = 1;
+                    }
+                }
+                vram_exp_slabs.push_back(slab);
+                vram_exp_slab_bytes.push_back(sh.bytes);
+                vram_exp_slab_gids.push_back(std::move(sh.gids));
+                n_vram_experts += (int)vram_exp_slab_gids.back().size();
+                n_host_experts -= (int)vram_exp_slab_gids.back().size();
+                vram_expert_bytes += sh.bytes;
+            } else {
+                // Emergency fallback if VRAM fragmentation prevented re-alloc: place in host-pinned USM
+                all_vram = false;
+                uint8_t* hslab = halloc<uint8_t>(sh.bytes);
+                std::memcpy(hslab, sh.backup.data(), sh.bytes);
+                host_exp_slabs.push_back(hslab);
+                for (const auto& go : sh.gids) {
+                    if (go.first < h_ed.size()) {
+                        h_ed[go.first].body_ptr = hslab + go.second;
+                        h_ed[go.first].in_vram = 0;
+                        if (go.first < host_body_ptrs.size()) host_body_ptrs[go.first] = hslab + go.second;
+                    }
+                }
+            }
+        }
+        if (expert_dev && !h_ed.empty()) {
+            h2d(expert_dev, h_ed.data(), h_ed.size() * sizeof(InkSyExpertDev));
+            wait();
+        }
+        return all_vram;
+    }
 
     // Dual-GPU Expert Parallelism (--gpus 2 / --gpus 0,1 / --devices 0,1)
     bool ep2_active = false;
@@ -1456,7 +1678,10 @@ struct InkSyclModel {
         const size_t base_reserve = gpu_mem >= (24ull << 30) ? (2560ull << 20)
                                   : gpu_mem >= (11ull << 30) ? (1536ull << 20)
                                                              : (1024ull << 20);
-        const size_t pad_mib = acfg.active ? acfg.headroom_reserve_mib : 768ull;
+        // extra_reserve_bytes already includes exact KV + SC + DFlash2 + act + 128 MiB + hyb_xmx (ink_sy_fit.h);
+        // avoid double-counting an extra 768 MiB on tight 8-16 GB Intel Arc cards (INK-16).
+        const size_t pad_mib = acfg.active ? acfg.headroom_reserve_mib
+                                           : (gpu_mem >= (24ull << 30) ? 512ull : 384ull);
         size_t reserve = (extra_reserve_bytes > 0) ? (extra_reserve_bytes + (pad_mib << 20)) : base_reserve;
         const size_t used = dev_bytes_allocated();
         {
@@ -1601,6 +1826,8 @@ struct InkSyclModel {
                 if (mode == 1) {
                     slab = dalloc<uint8_t>(slab_sz);
                     vram_exp_slabs.push_back(slab);
+                    vram_exp_slab_bytes.push_back(slab_sz);
+                    vram_exp_slab_gids.emplace_back();
                 } else if (mode == 2) {
                     slab = sycl::malloc_device<uint8_t>(slab_sz ? slab_sz : 1, *q_peer);
                     if (!slab) { err = "peer GPU1 slab OOM"; return false; }
@@ -1648,6 +1875,7 @@ struct InkSyclModel {
                         const uint8_t* src_p = transcode_sf4[gid] ? sf4_batch[k].data() : raw_batch[k].data();
                         if (mode == 1) {
                             h2d(slab + off, src_p, e.body_bytes);
+                            vram_exp_slab_gids.back().push_back({gid, off});
                         } else if (mode == 2) {
                             q_peer->memcpy(slab + off, src_p, e.body_bytes);
                         } else {
@@ -1930,7 +2158,8 @@ struct InkSyclModel {
                         n_coda_q8_sf4, (double)coda_q8_saved_bytes / 1048576.0);
             }
             if (n_native_gguf > 0) {
-                fprintf(stderr, "[ink_sycl] native lossless GGUF_RAW SG16+XMX kernels active for %zu/%zu experts (zero S_K transcode)\n",
+                fprintf(stderr, "[ink_sycl] native lossless GGUF_RAW %s kernels active for %zu/%zu experts (zero S_K transcode)\n",
+                        dev_caps().has_xmx_sg16 ? "SG16+XMX" : "SG16 (Alchemist/Xe)",
                         n_native_gguf, adj_dir.size());
             }
         }
@@ -1992,7 +2221,10 @@ struct InkSyclModel {
         const size_t base_reserve = gpu_mem >= (24ull << 30) ? (2560ull << 20)
                                   : gpu_mem >= (11ull << 30) ? (1536ull << 20)
                                                              : (1024ull << 20);
-        const size_t pad_mib = acfg.active ? acfg.headroom_reserve_mib : 768ull;
+        // extra_reserve_bytes already includes exact KV + SC + DFlash2 + act + 128 MiB + hyb_xmx (ink_sy_fit.h);
+        // avoid double-counting an extra 768 MiB on tight 8-16 GB Intel Arc cards (INK-16).
+        const size_t pad_mib = acfg.active ? acfg.headroom_reserve_mib
+                                           : (gpu_mem >= (24ull << 30) ? 512ull : 384ull);
         size_t reserve = (extra_reserve_bytes > 0) ? (extra_reserve_bytes + (pad_mib << 20)) : base_reserve;
         const size_t used = dev_bytes_allocated();
         {
@@ -2042,7 +2274,13 @@ struct InkSyclModel {
                     ++i;
                 }
                 uint8_t* slab = to_device ? dalloc<uint8_t>(slab_sz) : halloc<uint8_t>(slab_sz);
-                if (to_device) vram_exp_slabs.push_back(slab); else host_exp_slabs.push_back(slab);
+                if (to_device) {
+                    vram_exp_slabs.push_back(slab);
+                    vram_exp_slab_bytes.push_back(slab_sz);
+                    vram_exp_slab_gids.emplace_back();
+                } else {
+                    host_exp_slabs.push_back(slab);
+                }
 
                 // Precompute aligned offsets inside slab
                 const size_t n_in_slab = i - start;
@@ -2109,6 +2347,7 @@ struct InkSyclModel {
                                 return false;
                             }
                             h2d(slab + slab_offs[b0 + j], bufs[j].data(), bufs[j].size());
+                            vram_exp_slab_gids.back().push_back({gid, slab_offs[b0 + j]});
                             expert_body_bytes[gid] = (uint32_t)bufs[j].size();
                             max_expert_bytes = std::max<size_t>(max_expert_bytes, bufs[j].size());
                             h_ed[gid] = InkSyExpertDev{slab + slab_offs[b0 + j], dn_offs[j], gu_codes[j], dn_codes[j], 1, 0};

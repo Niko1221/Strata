@@ -80,6 +80,7 @@ def plan(
     draft: bool | None = None,
     vision_mode: str | None = None,
     kv: str | None = None,
+    model_bytes: int | None = None,
 ) -> GlimmerPlan:
     """Compute a deterministic launch plan matching `glimmer_planner.hpp` defaults."""
     total_vram = max(0.0, float(vram_gb)) * max(1, int(gpus))
@@ -87,7 +88,8 @@ def plan(
     if not chosen_build:
         chosen_build = fam.DEFAULT_BUILD
 
-    # 12 GB planner gate: on ~12 GB cards, auto-draft ONLY on IQ2_XS GSQ-RCO (IQ3_S + draft spills 11 FFN layers to CPU).
+    # 12 GB planner gate: on ~12 GB cards, auto-draft ONLY on compact <=11.3 GiB models (e.g. GSQ-RCO-IQ2_XS, Ora 2.5bpw/3.1bpw, JA-EN IQ2_XS/IQ2_M).
+    compact_local = model_bytes is not None and 0 < int(model_bytes) <= int(11.3 * (1024 ** 3))
     if draft is not None:
         use_dflash = bool(draft)
     elif is_uma:
@@ -95,14 +97,14 @@ def plan(
     elif total_vram >= 15.0:
         use_dflash = True
     elif total_vram >= 11.5:
-        use_dflash = chosen_build in ("GSQ-RCO-IQ2_XS", "GSQ-RCO-CHiPS-IQ2_XS")
+        use_dflash = chosen_build in ("GSQ-RCO-IQ2_XS", "GSQ-RCO-CHiPS-IQ2_XS") or compact_local
     else:
         use_dflash = False
 
     if vision_mode in ("cpu", "gpu", "auto"):
         v_mode = vision_mode
     else:
-        v_mode = "gpu" if (is_uma or float(vram_gb) >= fam.VISION_GPU_MIN_GIB) else "cpu"
+        v_mode = fam.vision_device(vram_gb, unified=is_uma)
 
     if kv and kv != "auto":
         kv_global = kv
@@ -118,16 +120,17 @@ def plan(
     host_selector = "0" if (is_uma or float(vram_gb) > 16.5) else "1"
     use_suffix = True
 
+    vis_tag = "elastic GPU vision" if v_mode == "gpu" else "vision on CPU"
     if total_vram < 11.5 and not is_uma:
-        note = "hybrid CPU+GPU FFN + zero-VRAM suffix lookahead (vision on CPU)"
+        note = f"hybrid CPU+GPU FFN + zero-VRAM suffix lookahead ({vis_tag})"
     elif total_vram < 15.0 and not is_uma:
-        note = "12 GB tier: compact GSQ-RCO + host selector (vision on CPU)"
+        note = f"12 GB tier: compact GSQ-RCO + host selector ({vis_tag})"
     elif total_vram < 23.5 and not is_uma:
-        note = "16-20 GB tier: 100% GPU + DFlash-2 (vision on CPU)"
+        note = f"16-20 GB tier: 100% GPU + DFlash-2 ({vis_tag})"
     elif is_uma:
-        note = "unified memory pool: 100% GPU + DFlash-2 + lazy GPU vision"
+        note = f"unified memory pool: 100% GPU + DFlash-2 + {vis_tag}"
     else:
-        note = "24 GB+ tier: 100% GPU + DFlash-2 + lazy GPU vision"
+        note = f"24 GB+ tier: 100% GPU + DFlash-2 + {vis_tag}"
 
     return GlimmerPlan(
         build=chosen_build,
@@ -163,6 +166,7 @@ def launch_plan(
     data_dir: str | Path | None = None,
     vision: bool = True,
     slot_cache_mib: int | None = None,
+    model_bytes: int | None = None,
 ) -> list[str]:
     """Build the clean CLI argv for `strata-glimmer --serve` (zero user env vars). vision=False: no picture reader, even when its file is beside the model."""
     p = plan(
@@ -177,6 +181,7 @@ def launch_plan(
         draft=draft,
         vision_mode=vision_mode,
         kv=kv,
+        model_bytes=model_bytes,
     )
     args = [
         "--model", str(model_path),
@@ -242,7 +247,8 @@ def fit_row(
     model_gib = fam.FILE_BYTES.get(fname, 0) / (1024 ** 3)
     draft_gib = fam.DFLASH_GIB if p.use_dflash else 0.0
     vis_dev = p.vision_mode if p.vision_mode in ("cpu", "gpu") else fam.vision_device(vram_gb, unified=is_uma)
-    vis_vram = fam.VISION_GIB if (vision and vis_dev == "gpu") else 0.0
+    # Universal ALL-GPU Dynamic Elastic Vision: GPU vision borrows transiently during image encode (0.00 GiB idle VRAM).
+    vis_vram = 0.0
     vis_ram = fam.VISION_GIB if (vision and vis_dev == "cpu") else 0.0
     total_vram = max(0.0, float(vram_gb)) * max(1, int(gpus))
     usable_vram = max(0.0, (float(ram_gb) - 6.0) if is_uma else (total_vram - 0.94))

@@ -7,6 +7,7 @@ import { ServingGuide, ServingValue, type GuideChoice } from '../components/Serv
 import { Btn, Dialog, Empty, Icon, ErrorNotice } from '../components/ui';
 import { ListLoading } from '../components/ListTools';
 import { Screen } from '../components/layout';
+import { api } from '../lib/client';
 import { connectionTargets, servingModels } from '../lib/connect-urls';
 import { clockTime, relTime } from '../lib/format';
 import { tr } from '../lib/i18n';
@@ -15,7 +16,7 @@ import { nativeRouting, refreshNative, useNative } from '../lib/native';
 import { deviceLabel, instanceLabel } from '../lib/runtime-models';
 import { servingReach } from '../lib/serving-reach';
 import {
-  go, pauseServing, refreshServing, setCloudflare, setLocalSharing, setMcpTools, setServingAccess, useStore,
+  go, pauseServing, refreshServing, setCloudflare, setHotSwitchModels, setLocalSharing, setMcpTools, setServingAccess, useStore,
 } from '../lib/store';
 import type { RuntimeModel } from '../lib/types';
 
@@ -98,6 +99,12 @@ export function ServingScreen() {
     } finally {
       setBusy('');
     }
+  }
+
+  async function fetchApiKey(): Promise<string> {
+    const res = await api.post<{ apiKey?: string | null }>('/api/serving/key');
+    if (!res?.apiKey) throw new Error(tr('No API key is set.'));
+    return res.apiKey;
   }
 
   const retry = <Btn variant="primary" size="sm" icon="refresh" disabled={!!busy}
@@ -217,10 +224,16 @@ export function ServingScreen() {
           <div className="serving-keys">
             <span><Icon name="shield" size={16}/>{access.apiKeySet ? tr('API key required') : tr('No API key')}</span>
             {access.apiKeySet && access.apiKeyHint && <small className="muted">{tr(access.apiKeyHint)}</small>}
+            {access.apiKeySet && <CopyBtn text={fetchApiKey} label="API key" title="Copy API key" buttonLabel="Copy API key" showLabel size={14} disabled={pending}/>}
             <Btn size="sm" disabled={pending} onClick={createKey}>{access.apiKeySet ? tr('Change key') : tr('Set key')}</Btn>
             {access.apiKeySet && <Btn size="sm" variant="ghost" disabled={pending} onClick={() => open('remove')}>{tr('Remove key')}</Btn>}
           </div>
           <div>
+            <Btn size="sm" variant={serving.hotSwitchModels ? 'primary' : 'ghost'} aria-pressed={!!serving.hotSwitchModels} disabled={pending}
+              title={tr('Automatically unload the current model and load another installed local model when an API request names it.')}
+              onClick={() => void operation(() => setHotSwitchModels(!serving.hotSwitchModels), 'hotswitch')}>
+              {tr('Auto-switch models')} · {serving.hotSwitchModels ? tr('On') : tr('Off')}
+            </Btn>
             {loaded && <Btn size="sm" icon="tool" variant="ghost" disabled={pending} onClick={() => open('tools')}>
               {tr('Local tools')} · {toolsOn ? tr('On') : tr('Off')}{multipleModels && !!toolsOn && ' (' + toolsOn + '/' + available.length + ')'}
             </Btn>}
@@ -285,7 +298,10 @@ export function ServingScreen() {
         {!access.apiKeySet ? <>
           <p className="serving-note"><Icon name="warning" size={16}/>{tr('Without an API key, any device on this network can use your model.')}</p>
           <Btn data-initial-focus disabled={pending} onClick={createKey}>{tr('Create an API key (recommended)')}</Btn>
-        </> : <p className="small muted"><Icon name="shield" size={16}/> {tr('API key required')}</p>}
+        </> : <div className="serving-keys">
+          <p className="small muted"><Icon name="shield" size={16}/> {tr('API key required')}{access.apiKeyHint ? ` · ${tr(access.apiKeyHint)}` : ''}</p>
+          <CopyBtn text={fetchApiKey} label="API key" title="Copy API key" buttonLabel="Copy API key" showLabel size={14} disabled={pending}/>
+        </div>}
         {errors}
       </div>
     </Dialog>}
