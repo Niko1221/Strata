@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from strata_cli.launch import harness  # noqa: E402
-from strata_control import ling32_family, qwen4_family  # noqa: E402
+from strata_control import dsv41_family, ling32_family, qwen4_family  # noqa: E402
 
 URL = "http://127.0.0.1:8095"
 
@@ -35,6 +35,16 @@ class DisplayNames(unittest.TestCase):
         t = self.target("qwen4-35b-a3b-balanced")
         cfg = json.loads(harness.render(harness.find("opencode"), t)["files"][0]["text"])
         self.assertEqual(cfg["providers"]["strata"]["models"]["qwen4-35b-a3b-balanced"]["name"], "Qwen4-35B-A3B (Strata, local)")
+
+    def test_dsv41_is_named_deepseek_v41_flash(self):
+        expected = "DeepSeek-V4.1-Flash-1214 (Strata, local)"
+        for model in (f"{dsv41_family.TAG}gsq-rco-iq1_m", dsv41_family.MODEL_NAME, dsv41_family.FAMILY, dsv41_family.SHAPE):
+            self.assertEqual(harness._display_name(self.target(model)), expected, model)
+        t = self.target(f"{dsv41_family.TAG}gsq-rco-iq1_m")
+        oc = json.loads(harness.render(harness.find("opencode"), t)["files"][0]["text"])
+        self.assertEqual(oc["providers"]["strata"]["models"][t.model]["name"], expected)
+        pi = json.loads(harness.render(harness.find("pi"), t)["files"][0]["text"])
+        self.assertEqual(pi["providers"]["strata"]["models"][0]["name"], expected)
 
 
 if __name__ == "__main__":
