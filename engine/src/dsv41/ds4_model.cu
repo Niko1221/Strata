@@ -4821,6 +4821,10 @@ struct Model::Impl {
     bool gemm_f16_ex(Chunk& c, int n, int rows, int k, float alpha, const uint16_t* w16, int ldw,
                      const uint16_t* x16, int ldx, float beta, float* y, int ldy, std::string& err) {
         if (n <= 0 || rows <= 0 || k <= 0) return true;
+        // The warm-up (warm_flow) runs this before every chunk's FP16 scratch (w16/x16) is laid out. sm_70+ reaches
+        // cublasGemmEx below, which rejects a null operand with an error; Pascal takes the f16_to_f32 branch, whose kernel
+        // has no null guard and faults on the null pointer (Xid 31 / illegal access at load). Nothing to convert: skip.
+        if (x16 == nullptr || w16 == nullptr) return true;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         if (gg::iq::use_fp32_dense_gemm()) {
             cudaStream_t st = nullptr;
