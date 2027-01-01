@@ -137,7 +137,7 @@ int main() {
             const unsigned bytes_per_row = fmt == GlimmerKvFormat::Fp16 ? 2 * 128 * 2 : 8 * 34;
             for (int slots : {1, 2, 4, 5, 15, 16, 32, 64}) {
                 req.requested_parallel = slots;
-                for (int chunk : {64, 256, 1024, 4096}) {
+                for (int chunk : {64, 256, 1024, 4096, 8192}) {
                     const auto plan = plan_glimmer_buffers(req, chunk, GlimmerKvFormat::Q4_1, fmt, false);
                     const int writes = (slots >= 16) ? std::min(chunk, 64) : chunk;
                     assert(plan.parallel == slots && plan.ctx == 32768 && plan.prefill_chunk == chunk);
