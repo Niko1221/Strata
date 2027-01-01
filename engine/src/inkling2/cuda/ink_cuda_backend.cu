@@ -80,7 +80,7 @@ __global__ void __launch_bounds__(256) k_ink_sconv_slot_copy(
     const int v = blockIdx.x;
     const int strm = blockIdx.y;
     const int tid = threadIdx.x;
-    if (v >= kInkVisits || strm >= 4) return;
+    if (v >= kInkVisits || strm >= 4 || !sconv_pools[v]) return;
     constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
     constexpr int c_len[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
     const int ch_off = c_off[strm];
@@ -254,7 +254,13 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
         p.min_reserve_bytes += (size_t)256 << 20;
     }
     if (opts.vram_reserve_mib >= 0) {
-        p.min_reserve_bytes = std::max(p.min_reserve_bytes, (size_t)opts.vram_reserve_mib << 20);
+        const size_t want_res = (size_t)opts.vram_reserve_mib << 20;
+        if (want_res < p.min_reserve_bytes) {
+            std::fprintf(stderr, "[InkCUDA] warning: --vram-reserve-mib %d lowers planned reserve from %.0f MiB (KV %.0f MiB + workspace/drafter %.0f MiB); may reduce free headroom\n",
+                         opts.vram_reserve_mib, (double)p.min_reserve_bytes / 1048576.0,
+                         (double)p.min_kv_bytes / 1048576.0, (double)p.ws_pad / 1048576.0);
+        }
+        p.min_reserve_bytes = want_res;
     }
     return p;
 }
@@ -305,6 +311,9 @@ static int plan_prefill_chunk(const VramPlanIn& in, const VramPlan& p, bool all_
 
 class InkCudaBackend final : public InkBackend {
 public:
+    explicit InkCudaBackend(const BackendOpts* opts = nullptr) {
+        if (opts && opts->gpu_index >= 0) gpu_id_ = opts->gpu_index;
+    }
     ~InkCudaBackend() override { cleanup(); }
 
     const char* backend_name() const noexcept override {
@@ -330,6 +339,10 @@ public:
     int kv_capacity_tokens() const override { return (initialized_ && runner_) ? runner_->kv_alloc_ctx : 0; }
 
     bool dspark_ready() const override { return initialized_ && dspark_ && dspark_->ready; }
+    const char* drafter_name() const noexcept override {
+        if (!initialized_ || !dspark_ || !dspark_->ready) return "none";
+        return dspark_->df2 ? "dflash2" : "dspark";
+    }
 
     bool set_tail_skip(const std::string& spec, std::string& err) override {
         if (!initialized_) { err = "CUDA backend not initialized"; return false; }
@@ -377,76 +390,127 @@ public:
 
     size_t primary_device_bytes() const override { return primary_mem_bytes_; }
 
-    // Universal ALL-GPU Dynamic Elastic Vision (v0.2.47):
-    // 0 MiB idle VRAM at startup (zero upfront holdback from experts). On image requests, loads ViT on GPU
-    // (borrowing tail chunks from elastic_sec4/tier_vmm if needed), encodes, then IMMEDIATELY releases ViT VRAM
-    // and regrows experts back from Host RAM unless all experts are resident with >= 1 GiB spare VRAM (or UMA).
-    // If GPU OOMs even after borrowing, releases everything cleanly so ink_serve.h falls back to CPU Vision.
+    // Universal ALL-GPU Dynamic Elastic Vision (v0.2.49 / INK-12 / Gate #10):
+    // 0 MiB idle VRAM at startup (zero upfront holdback from experts). On image requests, sizes exact borrow
+    // from this picture's LM token count, borrows tail chunks from elastic_sec4/tier_vmm if needed (with one
+    // OOM retry borrow before clean release + 70%-capped CPU fallback), supports cancellation between ViT layers,
+    // then IMMEDIATELY releases ViT VRAM and regrows experts RAM -> GPU (0 MiB idle, 0% post-vision decode drop)
+    // unless 100% of experts already fit with >= ViT + 1 GiB free (or UMA).
     bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
+        return encode_image_cancellable(img, out_embeds, {}, err);
+    }
+
+    bool encode_image_cancellable(const ImageRec& img, std::vector<float>& out_embeds,
+                                  const std::function<bool()>& cancelled, std::string& err) override {
         if (!initialized_ || !vit_planned_ || vit_path_.empty()) return false;
+        if (cancelled && cancelled()) { err = "cancelled"; return false; }
         cudaSetDevice(gpu_id_);
         if (!vit_) vit_ = std::make_unique<strata::ink::InkVisionCuda>();
         int64_t borrowed_chunks = 0;
         const bool can_borrow = (runner_ != nullptr) && (model_.elastic_tier || model_.elastic_sec4.active());
-        if (!vit_->loaded() && can_borrow) {
+        const uint64_t gran = strata::core::vmm_granularity();
+        auto try_borrow = [&](size_t target_free_bytes) -> int64_t {
+            if (!can_borrow || gran == 0) return 0;
             size_t vf = 0, vt = 0;
-            if (strata::ink::ink_cuda_mem_info(&vf, &vt, gpu_id_) == cudaSuccess) {
-                const size_t need = vit_est_bytes_ > 0 ? vit_est_bytes_ : (768ull << 20);
-                if (vf < need + (64ull << 20)) {
-                    const uint64_t gran = strata::core::vmm_granularity();
-                    if (gran > 0) {
-                        const int64_t want = (int64_t)((need + (96ull << 20) - vf + gran - 1) / gran);
-                        borrowed_chunks = model_.shed_experts_to_os(want, runner_->st);
-                        if (borrowed_chunks > 0) {
-                            runner_->drop_all_graphs();
-                            std::fprintf(stderr, "[InkCUDA] elastic vision borrow: shed %.0f MiB of cold experts to OS\n",
-                                         (double)(borrowed_chunks * (int64_t)gran) / 1048576.0);
-                        }
-                    }
-                }
+            if (strata::ink::ink_cuda_mem_info(&vf, &vt, gpu_id_) != cudaSuccess) return 0;
+            if (vf >= target_free_bytes) return 0;
+            const int64_t want = (int64_t)((target_free_bytes - vf + gran - 1) / gran);
+            const int64_t got = model_.shed_experts_to_os(want, runner_->st);
+            if (got > 0) {
+                borrowed_chunks += got;
+                runner_->drop_all_graphs();
+                std::fprintf(stderr, "[InkCUDA] elastic vision borrow: shed %.0f MiB of cold experts to Host RAM (total borrowed %.0f MiB)\n",
+                             (double)(got * (int64_t)gran) / 1048576.0,
+                             (double)(borrowed_chunks * (int64_t)gran) / 1048576.0);
             }
-        }
+            return got;
+        };
         auto restore_borrowed = [&]() {
             if (borrowed_chunks > 0 && runner_) {
+                cudaSetDevice(gpu_id_);
                 const int64_t regrown = model_.regrow_experts(borrowed_chunks, /*allow_os=*/true, runner_->st);
                 if (regrown > 0) {
                     runner_->drop_all_graphs();
-                    const uint64_t gran = strata::core::vmm_granularity();
                     std::fprintf(stderr, "[InkCUDA] elastic vision restore: regrew %.0f MiB of experts Host RAM -> GPU\n",
                                  (double)(regrown * (int64_t)gran) / 1048576.0);
                 }
                 borrowed_chunks = 0;
             }
         };
-        if (!vit_->loaded()) {
-            const double t0 = strata::ink::now_s();
-            if (!vit_->load(vit_path_, gpu_id_, err)) {
-                vit_->release();
-                (void)cudaGetLastError();
-                restore_borrowed();
-                return false;
+        // RAII guard ensures borrowed experts are NEVER stranded on cancellation or unexpected failure.
+        bool keep_loaded = false;
+        struct BorrowGuard {
+            bool& keep;
+            std::unique_ptr<strata::ink::InkVisionCuda>& vit;
+            std::function<void()> restore;
+            ~BorrowGuard() {
+                if (!keep) {
+                    if (vit && vit->loaded()) { vit->release(); (void)cudaGetLastError(); }
+                    restore();
+                }
             }
-            std::fprintf(stderr, "[InkCUDA] picture reader put on the card: %.0f MiB of weights in %.2f s (%s)\n", (double)vit_->weight_bytes() / 1048576.0,
-                         strata::ink::now_s() - t0, vit_->precision() == strata::ink::VitPrec::TC2 ? "BF16 tensor cores, two-part activation" :
-                         (vit_->precision() == strata::ink::VitPrec::BF16 ? "BF16 tensor cores" : "FP32"));
-        }
-        const bool ok = vit_->encode(img, out_embeds, err);
-        vit_last_ = std::chrono::steady_clock::now();
-        size_t vf_post = 0, vt_post = 0;
-        const bool have_mem = (strata::ink::ink_cuda_mem_info(&vf_post, &vt_post, gpu_id_) == cudaSuccess);
-        const bool warm_keep = ok && borrowed_chunks == 0 &&
-                               (primary_integrated_ ||
-                                (model_.n_host_experts == 0 && have_mem && vf_post >= vit_->weight_bytes() + (1ull << 30)));
-        if (!ok || !warm_keep) {
-            const double mib = (double)vit_->weight_bytes() / 1048576.0;
+        } guard{keep_loaded, vit_, restore_borrowed};
+
+        const size_t act_est = strata::ink::InkVisionCuda::activation_bytes(
+            vit_cfg_, std::max(1, img.num_lm_tokens()), strata::ink::InkVisionCuda::default_precision(dev_cc_));
+        const size_t w_est = vit_weight_est_ > 0 ? vit_weight_est_ : (640ull << 20);
+        const size_t need_bytes = (vit_->loaded() ? 0ull : w_est) + act_est + (96ull << 20);
+
+        bool ok = false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (cancelled && cancelled()) { err = "cancelled"; return false; }
+            if (attempt == 0) {
+                (void)try_borrow(need_bytes);
+            } else {
+                // Retry once after OOM by borrowing an extra 256 MiB margin on top of actual need
+                size_t vf_r = 0, vt_r = 0;
+                if (strata::ink::ink_cuda_mem_info(&vf_r, &vt_r, gpu_id_) != cudaSuccess) break;
+                const size_t extra_need = std::max(need_bytes, vf_r) + (256ull << 20);
+                if (try_borrow(extra_need) <= 0) break;
+            }
+            if (!vit_->loaded()) {
+                const double t0 = strata::ink::now_s();
+                if (!vit_->load(vit_path_, gpu_id_, err)) {
+                    vit_->release();
+                    (void)cudaGetLastError();
+                    if (!can_borrow) return false;
+                    continue;
+                }
+                std::fprintf(stderr, "[InkCUDA] picture reader put on the card: %.0f MiB of weights in %.2f s (%s)\n", (double)vit_->weight_bytes() / 1048576.0,
+                             strata::ink::now_s() - t0, vit_->precision() == strata::ink::VitPrec::TC2 ? "BF16 tensor cores, two-part activation" :
+                             (vit_->precision() == strata::ink::VitPrec::BF16 ? "BF16 tensor cores" : "FP32"));
+            }
+            ok = vit_->encode(img, out_embeds, err, cancelled);
+            if (ok || err == "cancelled") break;
+            // Release partial ViT allocations before deciding whether to retry borrow
             vit_->release();
             (void)cudaGetLastError();
-            if (ok) {
-                std::fprintf(stderr, "[InkCUDA] elastic vision release: freed %.0f MiB immediately (0 MiB idle)\n", mib);
-            }
-            restore_borrowed();
+            if (!can_borrow) break;
         }
-        return ok;
+        if (!ok) return false;
+
+        vit_last_ = std::chrono::steady_clock::now();
+        vision_gpu_hits_.fetch_add(1, std::memory_order_relaxed);
+        const double enc_ms = vit_->last_encode_ms();
+        const double vit_mib = (double)vit_->weight_bytes() / 1048576.0;
+        const double borrowed_mib = (double)(borrowed_chunks * (int64_t)gran) / 1048576.0;
+        size_t vf_post = 0, vt_post = 0;
+        const bool have_mem = (strata::ink::ink_cuda_mem_info(&vf_post, &vt_post, gpu_id_) == cudaSuccess);
+        const bool warm_keep = (borrowed_chunks == 0) &&
+                               (primary_integrated_ ||
+                                (model_.n_host_experts == 0 && have_mem && vf_post >= vit_->weight_bytes() + (1ull << 30)));
+        if (warm_keep) {
+            keep_loaded = true;
+            std::fprintf(stderr, "[InkCUDA] elastic vision: %dx%d (%d LM tok) encoded on GPU in %.1f ms (borrowed=0 MiB, warm_keep=1, idle_vit=%.0f MiB)\n",
+                         img.orig_w, img.orig_h, img.num_lm_tokens(), enc_ms, vit_mib);
+        } else {
+            vit_->release();
+            (void)cudaGetLastError();
+            restore_borrowed();
+            std::fprintf(stderr, "[InkCUDA] elastic vision: %dx%d (%d LM tok) encoded on GPU in %.1f ms (borrowed=%.0f MiB, warm_keep=0, freed=%.0f MiB, idle_vit=0 MiB)\n",
+                         img.orig_w, img.orig_h, img.num_lm_tokens(), enc_ms, borrowed_mib, vit_mib);
+        }
+        return true;
     }
     int idle_release_in_ms() const override {
         if (!vit_ || !vit_->loaded() || !vit_elastic_) return -1;
@@ -573,6 +637,15 @@ public:
         if (ce != cudaSuccess) {
             err = std::string("cudaGetDeviceProperties failed: ") + cudaGetErrorString(ce);
             return false;
+        }
+        strata::ink::ink_vram_cap_bytes() = (opts.vram_gib > 0.0)
+            ? static_cast<size_t>(opts.vram_gib * 1073741824.0)
+            : 0u;
+        if (strata::ink::ink_vram_cap_bytes() > 0 && prop.totalGlobalMem > strata::ink::ink_vram_cap_bytes()) {
+            std::fprintf(stderr, "[InkCUDA] --vram-gib %.2f active: capping effective GPU VRAM from %.2f GiB to %.2f GiB\n",
+                         opts.vram_gib, (double)prop.totalGlobalMem / 1073741824.0,
+                         (double)strata::ink::ink_vram_cap_bytes() / 1073741824.0);
+            prop.totalGlobalMem = strata::ink::ink_vram_cap_bytes();
         }
         const int sm_cc = prop.major * 10 + prop.minor;
         dev_cc_ = sm_cc;
@@ -742,6 +815,8 @@ public:
         vit_planned_ = false;
         vit_elastic_ = false;
         vit_est_bytes_ = 0;
+        vit_weight_est_ = 0;
+        vit_cfg_ = ink2::VitCfg{};
         vit_path_.clear();
         vit_idle_s_ = ink2::vision_idle_seconds(opts.vision_idle_s);
         if (!opts.vision_path.empty()) {
@@ -753,9 +828,11 @@ public:
             } else if (vp.gpu) {
                 vit_planned_ = true;
                 vit_path_ = opts.vision_path;
+                vit_cfg_ = vinfo.c;
+                vit_weight_est_ = (size_t)vinfo.sec1_len;
                 const bool shares_ram = prop.integrated != 0;
                 vit_elastic_ = !shares_ram && opts.vision_idle_s != 0;
-                vit_est_bytes_ = (size_t)vinfo.sec1_len + strata::ink::InkVisionCuda::activation_bytes(
+                vit_est_bytes_ = vit_weight_est_ + strata::ink::InkVisionCuda::activation_bytes(
                                      vinfo.c, 1024, strata::ink::InkVisionCuda::default_precision(sm_cc)) + (64ull << 20);
                 std::fprintf(stderr, "[InkCUDA] picture reader: elastic GPU on demand (0 MiB idle reserve; weights+work ~%.0f MiB)\n",
                              (double)vit_est_bytes_ / 1048576.0);
@@ -763,6 +840,15 @@ public:
         }
 
         strata::ink::sm120_plan_slots_ref().store(max_slots_);
+        // INK-19 (#7030 / #7292): per-visit Stage-0 KV + workspace budget for auto layer-split!
+        strata::core::InkLayerSplitKvBudget ls_kv_budget;
+        const size_t vit_room = (min_reserve_bytes > plan.min_reserve_bytes) ? (min_reserve_bytes - plan.min_reserve_bytes) : 0ull;
+        const int full_glob = (kv_offload_mode == 1 || plan.c64_host_kv) ? 0 : std::max(256, opts.max_ctx);
+        ls_kv_budget.swa_kv_per_visit  = plan.c64_host_kv ? 0ull : (size_t)max_slots_ * plan.swa_r * plan.per_visit_pos;
+        ls_kv_budget.glob_kv_per_visit = (size_t)max_slots_ * (size_t)full_glob * plan.per_visit_pos;
+        ls_kv_budget.sconv_per_visit   = (size_t)max_slots_ * 3u * strata::ink::kInkSconvCh * 4u;
+        ls_kv_budget.ws_reserve_bytes  = strata::core::ink_runner_ws_reserve_bytes(max_slots_, build_screen)
+                                       + plan.dspark_pad + vit_room + (128ull << 20);
         strata::ink::sm120_plan_swa_host_bytes_ref().store(plan.swa_host_bytes);
         model_.compact_elastic_ctx = std::max(256, opts.max_ctx);   // the COMPACT elastic pool is limited to the contexts it is proven for (STRATA_INK_ELASTIC_COMPACT_MAX_CTX, default 262144)
         // Load .strata v1.1 / .gguf (Unsloth + ggml-org) / HF safetensors trunk + experts (Single-GPU, EP2, Layer-Split, or 4-tier GPU+RAM+SSD!)
@@ -775,7 +861,7 @@ public:
                 loaded_ok = model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, (float)opts.ep_split, build_screen, err,
                                                         min_reserve_bytes, gguf_detail::gguf_dequant_row_f32, gguf_detail::gguf_row_bytes,
                                                         opts.vram_experts_gb, opts.ram_experts_gb, opts.ssd_experts,
-                                                        all_gpus, opts.layer_split, opts.threads);
+                                                        all_gpus, opts.layer_split, opts.threads, ls_kv_budget);
             } catch (const strata::ink::InkAllocFailure& ex) {
                 cudaGetLastError();
                 err = std::string("not enough free GPU memory to load the model: ") + ex.what() + ". Close other programs that use the card, use fewer parallel requests "
@@ -864,7 +950,11 @@ public:
                 runner_->use_cuda_graph = false;
                 strata::ink::g_ink_moe_hook_ctx = runner_.get();
                 strata::ink::g_ink_moe_hook = [](int tag, void* ctx) {
-                    static_cast<strata::ink::InkCudaRunner*>(ctx)->prof_mark_end(8 + tag);
+                    auto* r = static_cast<strata::ink::InkCudaRunner*>(ctx);
+                    // #7608: events in prof_pool belong to primary_gpu; ignore hooks fired on peer GPUs (EP2 / layer split).
+                    int cur_dev = -1;
+                    if (r->cur_stage != 0 || (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev != r->m.primary_gpu)) return;
+                    r->prof_mark_end(8 + tag);
                 };
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_PROF=1: eager launches, per-phase timing (runner phases every 50 batched steps, host phases every 32)\n");
             }
@@ -908,19 +998,25 @@ public:
         }
         const double led_runner = free_mib();
 
-        if (opts.enable_dspark && model_.man.has_dspark && !model_.ls_active) {
+        // INK-19: restore DFlash 2 drafter on multi-GPU Layer-Split (runs on Stage 0; taps cross-stage copied in emit_48_visits, tree staged/committed per stage!).
+        if (opts.enable_dspark && model_.man.has_dspark) {
             strata::ink::df2_model_path() = mf.path;   // where DFlash 2 looks for its sidecar weights (STRATA_INK_DRAFTER=dflash2)
             dspark_ = std::make_unique<strata::ink::InkDSpark>(*runner_);
-            dspark_->adapt.on = strata::ink::sm120_cfg(gpu_id_).spec_adapt && !strata::ink::rtx5090::exact_mode_on();   // fast only; the exact form keeps the static window model
+            dspark_->adapt.on = !model_.ls_active && strata::ink::sm120_cfg(gpu_id_).spec_adapt && !strata::ink::rtx5090::exact_mode_on();
             try {
                 dspark_->init(eff_max_ctx_, 512);
+                if (model_.ls_active && dspark_->ready) {
+                    std::fprintf(stderr, "[InkCUDA] Layer-Split drafter active on GPU%d (%s, %d stages)\n",
+                                 gpu_id_, dspark_->df2 ? "DFlash 2" : "DSpark", model_.n_stages);
+                }
             } catch (const strata::ink::InkAllocFailure& ex) {
                 dspark_->free_all();
                 dspark_.reset();
                 cudaGetLastError();
-                std::fprintf(stderr, "[InkCUDA] DSpark drafter turned off: not enough free GPU memory for it (%s)\n", ex.what());
+                std::fprintf(stderr, "[InkCUDA] %s drafter turned off: not enough free GPU memory on GPU%d (%s)\n",
+                             model_.ls_active ? "Layer-Split" : "DSpark", gpu_id_, ex.what());
             }
-            if (dspark_ && dspark_->ready && max_slots_ >= 2 && strata::ink::rtx5090::dspark_opt_on()) {
+            if (dspark_ && dspark_->ready && !model_.ls_active && max_slots_ >= 2 && strata::ink::rtx5090::dspark_opt_on()) {
                 bspec_ = std::make_unique<strata::ink::rtx5090::Rtx5090BatchedSpec>();
                 try {
                     if (!bspec_->init(*runner_, max_slots_)) bspec_.reset();
@@ -931,6 +1027,9 @@ public:
                     std::fprintf(stderr, "[InkRTX5090] Mode-3 Batched Spec disabled (%s)\n", ex.what());
                 }
             }
+        }
+        if (model_.ls_active) {
+            std::fprintf(stderr, "[InkCUDA] Layer-Split note: multi-conversation parking (can_park) is disabled across split stages\n");
         }
         strata::ink::ink_alloc_throws() = false;
         if (dspark_ && dspark_->ready) runner_->tc_rule_block = true;   // the default rule of the tensor-core attention is for a run without the drafter (a drafter's 12-row verify lost 4 to 6 % with it)
@@ -984,6 +1083,23 @@ public:
         {   // the opt-in tail skip (environment): its tables are loaded now, never inside a CUDA graph capture
             const strata::ink::InkTailCfg& tc0 = strata::ink::ink_tail_cfg();
             if (tc0.on) strata::ink::ink_tail_sync_tables(tc0);
+        }
+        {   // Mandatory zero-env feature telemetry banner (proves C++ default-ON features active with 0 user env vars)
+            const bool pdl_on = strata::ink::pdl::wanted() && runner_->use_cuda_graph;
+            const bool fp8_trunk_on = runner_->fp8_eng.cache_ready;
+            const bool fp8_ctrl_on = runner_->fp8_eng.ctrl_router_ready;
+            const bool router_fp16_on = runner_->fp8_eng.cache_ready || runner_->fp8_eng.ctrl_router_ready || runner_->fp8_eng.router_only_ready;
+            const bool sk_gemv_on = !(std::getenv("STRATA_INK_SK_GEMV") && std::getenv("STRATA_INK_SK_GEMV")[0] == '0');
+            const bool samp_spec_on = supports_sampled_spec();
+            const bool elastic_exp_on = model_.elastic_tier || model_.elastic_sec4.active();
+            std::fprintf(stderr,
+                "[InkCUDA-Features] sm_%d%d pdl=%d fp8_trunk=%d fp8_ctrl_router=%d router_fp16=%d sk_gemv=%d sampled_spec=%d "
+                "prefill_reuse_kv=%d elastic_experts=%d elastic_vision=%d dflash2=%d gguf_async_layers=%llu\n",
+                prop.major, prop.minor,
+                (int)pdl_on, (int)fp8_trunk_on, (int)fp8_ctrl_on, (int)router_fp16_on, (int)sk_gemv_on, (int)samp_spec_on,
+                (int)runner_->reuse_prefill_kv, (int)elastic_exp_on, (int)vit_planned_,
+                (int)(dspark_ && dspark_->ready && dspark_->df2),
+                (unsigned long long)strata::ink::InkCudaModel::gguf_async_upload_layers().load(std::memory_order_relaxed));
         }
         return true;
     }
@@ -1400,10 +1516,31 @@ public:
         return restore_checkpoint(slot, seq_len, false);
     }
 
+    void sconv_snap_copy_all48(int slot, bool to_snap) {
+        if (!model_.ls_active) {
+            if (!d_sconv_snap_) return;
+            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, to_snap);
+            return;
+        }
+        if (runner_->cur_stage != 0) runner_->bind_stage(0);
+        for (int s = 0; s < model_.n_stages; ++s) {
+            INK_CK(cudaSetDevice(model_.stage_gpu[s]));
+            auto& se = runner_->ls_stages[s];
+            if (!se.d_sconv_snap) continue;
+            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, se.st>>>(
+                se.d_sconv_pool_arr, se.d_sconv_snap, slot, runner_->max_slots, to_snap);
+            if (s > 0) INK_CK(cudaEventRecord(se.ev_done, se.st));
+        }
+        INK_CK(cudaSetDevice(model_.stage_gpu[0]));
+        for (int s = 1; s < model_.n_stages; ++s) {
+            INK_CK(cudaStreamWaitEvent(runner_->ls_stages[0].st, runner_->ls_stages[s].ev_done, 0));
+        }
+    }
+
     void snapshot_slot(int slot) override {
-        if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
-        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-            runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, true);
+        if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return;
+        sconv_snap_copy_all48(slot, true);
         snap_active_[slot] = true;
         snap_M_[slot] = 0;
         if (slot == 0) tree_snap_ready_ = false;
@@ -1413,17 +1550,14 @@ public:
         if (slot == 0 && keep_len >= 0 && (size_t)keep_len < pld_hist_.size()) {
             pld_hist_.resize((size_t)keep_len);
         }
-        if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
+        if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return;
         if (snap_active_[slot]) {
             const int n_keep = std::max(0, std::min(snap_M_[slot], keep_len - snap_p0_[slot]));
-            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, false);
+            sconv_snap_copy_all48(slot, false);
             if (n_keep > 0) {
                 int32_t path[16];
                 for (int i = 0; i < n_keep; ++i) path[i] = i;
-                INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_keep * 4, cudaMemcpyHostToDevice, runner_->st));
-                strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                    runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_keep, slot, runner_->max_slots, runner_->tree_cap);
+                strata::ink::ink_commit_tree_all48(*runner_, path, n_keep, snap_p0_[slot], slot, false);
             }
             snap_active_[slot] = false;
             return;
@@ -1431,12 +1565,9 @@ public:
         if (slot == 0 && tree_snap_ready_) {
             // Exact multi-branch tree rewind on early EOS / stop_tok / anti-loop!
             const int n_keep = std::max(0, std::min(tree_snap_M_, keep_len - tree_snap_p0_));
-            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, false);
+            sconv_snap_copy_all48(0, false);
             if (n_keep > 0) {
-                INK_CK(cudaMemcpyAsync(runner_->d_acc_path, tree_snap_path_, (size_t)n_keep * 4, cudaMemcpyHostToDevice, runner_->st));
-                strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                    runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_keep, 0, runner_->max_slots, runner_->tree_cap);
+                strata::ink::ink_commit_tree_all48(*runner_, tree_snap_path_, n_keep, tree_snap_p0_, 0, false);
             }
             tree_snap_ready_ = false;
         }
@@ -1826,6 +1957,12 @@ public:
 
                 // If snapshot_slot(slot) is active for DSpark verify (M <= 16, no images):
                 // run forward_tree_verify (stages ShortConv + KV) & commit all M tokens so rollback_slot can replay exact n_keep!
+                // #11422 (INK-23): if snap_M_[slot] > 0, the snapshot was already consumed by a prior fully-accepted
+                // verify window (no rollback was needed) — clear it so subsequent plain single-slot steps stay on forward_seq.
+                if (snap_active_[slot] && snap_M_[slot] > 0) {
+                    snap_active_[slot] = false;
+                    snap_M_[slot] = 0;
+                }
                 if (snap_active_[slot] && !any_img && M <= 16 && total_m <= 16) {
                     strata::ink::InkTreeSpec tr{};
                     tr.M = M;
@@ -1838,13 +1975,7 @@ public:
                     runner_->forward_tree_verify(tr, p0, slot, want_taps);
                     int32_t path[16];
                     for (int k = 0; k < M; ++k) path[k] = k;
-                    INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)M * 4, cudaMemcpyHostToDevice, runner_->st));
-                    strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                        runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, M, slot, runner_->max_slots, runner_->tree_cap);
-                    strata::ink::k_ink_commit_kv_all48<<<dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
-                        runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, p0, M, slot, runner_->tree_cap);
-                    runner_->elastic_kv.commit_tier2_tree(
-                        runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, p0, M, slot, runner_->tree_cap, runner_->st);
+                    strata::ink::ink_commit_tree_all48(*runner_, path, M, p0, slot, true);
                     snap_p0_[slot] = p0;
                     snap_M_[slot] = M;
                 } else {
@@ -1905,7 +2036,10 @@ public:
         for (int s : slot_order) {
             const auto& idxs = by_slot[s];
             const bool is_img = (batch.img_embeds && idxs[0] < (int)batch.img_embed_idx.size() && batch.img_embed_idx[idxs[0]] >= 0);
-            if (idxs.size() == 1 && !is_img && !snap_active_[s]) {
+            // #11422 (INK-23): a verify window is always single-slot; any snapshot flag left set when multiple
+            // slots run together came from a fully accepted window and must not isolate this slot from forward_batched.
+            snap_active_[s] = false;
+            if (idxs.size() == 1 && !is_img) {
                 dec_orig.push_back(idxs[0]);
                 dec_toks.push_back(batch.token_ids[idxs[0]]);
                 dec_slots.push_back(s);
@@ -1971,7 +2105,7 @@ public:
         int max_draft,
         int32_t* out_draft_ids,
         std::string& /*err*/) override {
-        if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
+        if (!initialized_ || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
         if (anchor_pos <= 0 || anchor_pos + 8 >= eff_max_ctx_ || anchor_pos + 8 >= dspark_->max_ctx) return 0;
         if (!runner_->ensure_global_kv_cap(anchor_pos + 8) || !dspark_->ensure_ctx_cap(anchor_pos + 8)) return 0;
         int32_t ids7[8] = {};
@@ -2021,7 +2155,7 @@ public:
         int32_t* out_emitted,
         int* out_drafted,
         std::string& /*err*/) override {
-        if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
+        if (!initialized_ || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
         // the ONE drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a hybrid card (experts in host memory) a step from kDraftPlainCtxHybrid tokens of context on is a plain step.
         // Per step, so it follows every request; `--draft on` turns it off; with all experts in VRAM the window governor decides alone.
         if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
@@ -2155,8 +2289,7 @@ public:
             }
 
             // Snapshot ShortConv ONLY when tr.M >= 2 (mid-tree EOS rollback cannot occur at M == 1)
-            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
+            sconv_snap_copy_all48(0, true);
 
             runner_->forward_tree_verify(tr, anchor_pos, 0, true);
             if (sp_log) INK_CK(cudaStreamSynchronize(runner_->st));
@@ -2190,13 +2323,7 @@ public:
             }
 
             // Commit accepted path + direct DFlash 2 gather from runner_->d_taps via path[] (saves 4 k_ink_compact_taps launches!)
-            INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_emit * 4, cudaMemcpyHostToDevice, runner_->st));
-            strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_emit, 0, runner_->max_slots, runner_->tree_cap);
-            strata::ink::k_ink_commit_kv_all48<<<dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
-                runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
-            runner_->elastic_kv.commit_tier2_tree(
-                runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
+            strata::ink::ink_commit_tree_all48(*runner_, path, n_emit, anchor_pos, 0, true);
             int32_t ing_sl[strata::ink::kInkMaxTree] = {};
             int32_t ing_ps[strata::ink::kInkMaxTree] = {};
             for (int i = 0; i < n_emit; ++i) { ing_sl[i] = 0; ing_ps[i] = anchor_pos + i; }
@@ -2247,8 +2374,7 @@ public:
         }
 
         // 1. Snapshot slot-0 ShortConv pre-verify state (2.5 us) for exact mid-tree EOS rollback if needed!
-        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-            runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
+        sconv_snap_copy_all48(0, true);
 
         // 2. Build the verify tree. The card table picks the builder: the 5090-family one (Root-PLD-First spine, leaf graft, 2-block chain)
         //    when dspark_opt, otherwise the generic / 5060 Ti one. With every switch off the second branch is exactly the shipped code path.
@@ -2560,14 +2686,8 @@ public:
             for (int i = 0; i < n_emit; ++i) slot0_hist_.push_back(out_emitted[i]);
         }
 
-        // 5. Commit ONLY the accepted tree path across all 48 visits (2 launches) + compact & ingest DSpark taps!
-        INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_emit * 4, cudaMemcpyHostToDevice, runner_->st));
-        strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-            runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_emit, 0, runner_->max_slots, runner_->tree_cap);
-        strata::ink::k_ink_commit_kv_all48<<<dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
-            runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
-        runner_->elastic_kv.commit_tier2_tree(
-            runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
+        // 5. Commit ONLY the accepted tree path across all 48 visits (single-GPU or Layer-Split!) + compact & ingest DSpark taps!
+        strata::ink::ink_commit_tree_all48(*runner_, path, n_emit, anchor_pos, 0, true);
         for (int t = 0; t < 4; ++t) {
             strata::ink::k_ink_compact_taps<<<n_emit, 256, 0, runner_->st>>>(
                 runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, n_emit);
@@ -2604,6 +2724,223 @@ public:
             }
         }
 #endif
+        if (out_drafted) *out_drafted = tr.M - 1;
+        return n_emit;
+    }
+
+    // INK-26 part (a) (audited from #11631): Default-ON lossless on-GPU top-128 sampled speculative verification
+    // for the existing DFlash 2 / DSpark chain! Eliminates 6.4 MB full-logits D2H copy & CPU top-K scan per step.
+    // STRATA_INK_SAMPLED_SPEC=0 disables and falls back to the general full-logits loop.
+    static bool sampled_spec_enabled() noexcept {
+        static const bool en = [] {
+            const char* e = std::getenv("STRATA_INK_SAMPLED_SPEC");
+            return !(e && e[0] == '0');
+        }();
+        return en;
+    }
+    static std::atomic<uint64_t>& sampled_spec_hits() noexcept {
+        static std::atomic<uint64_t> n{0};
+        return n;
+    }
+
+    bool supports_sampled_spec() const noexcept override {
+        return initialized_ && sampled_spec_enabled() && dspark_ && dspark_->ready;
+    }
+
+    int dspark_spec_step_sampled(
+        int slot,
+        int32_t anchor_tok,
+        int anchor_pos,
+        int max_emit,
+        float temperature,
+        int top_k,
+        float top_p,
+        float min_p,
+        uint64_t rng_seed,
+        uint64_t rng_offset,
+        int32_t* out_emitted,
+        int* out_drafted,
+        std::string& /*err*/) override {
+        if (!initialized_ || !sampled_spec_enabled() || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
+        if (max_emit < 1 || !out_emitted || temperature <= 0.0f) return 0;
+        if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
+        if (dspark_->df2 && dspark_->df2_plain_ctx(anchor_pos)) return 0;
+        const int max_nodes = std::min(max_emit, std::min(8, runner_->tree_cap));
+        if (max_nodes < 2) return 0;
+        const int need_pos = anchor_pos + max_nodes + 1;
+        if (anchor_pos <= 0 || need_pos >= eff_max_ctx_ || need_pos >= dspark_->max_ctx) return 0;
+        if (!runner_->ensure_global_kv_cap(need_pos) || !dspark_->ensure_ctx_cap(need_pos)) return 0;
+        if (!topk_.ensure(max_nodes)) return 0;
+
+        // 1. Draft linear chain using existing DFlash 2 / DSpark chain predictor
+        strata::ink::InkTreeSpec tr{};
+        if (dspark_->df2) {
+            dspark_->draft_chain_tree_df2(anchor_tok, anchor_pos, max_nodes, tr, spec_cfg_.cost, spec_cfg_.plain);
+        } else {
+            int32_t ids[8] = {};
+            float conf[8] = {};
+            dspark_->draft_block8(anchor_tok, anchor_pos, ids, conf);
+            tr.M = max_nodes;
+            tr.tok[0] = anchor_tok;
+            tr.parent[0] = -1;
+            tr.depth[0] = 0;
+            for (int i = 0; i < max_nodes - 1; ++i) {
+                tr.tok[i + 1] = ids[i];
+                tr.parent[i + 1] = (int8_t)i;
+                tr.depth[i + 1] = (uint8_t)(i + 1);
+            }
+            tr.build();
+        }
+        const int V = model_.man.c.vocab_unpadded;
+        const int K_want = std::min(std::max(1, top_k > 0 ? top_k : strata::ink::kTopkCand), std::min(V, strata::ink::kTopkCand));
+
+        // Deterministic SplitMix64 uniform [0, 1) matching exact rejection sampling semantics
+        uint64_t rng_st = rng_seed ^ (rng_offset * 0x9e3779b97f4a7c15ULL);
+        auto next_u01 = [&]() -> double {
+            rng_st += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = rng_st;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z = z ^ (z >> 31);
+            return static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0);
+        };
+
+        auto sample_verify_row = [&](int row, int32_t draft_tok, bool has_draft, bool& accepted) -> int32_t {
+            accepted = false;
+            const uint64_t* keys = topk_.h_out + (size_t)row * strata::ink::kTopkCand;
+            int32_t idx[strata::ink::kTopkCand];
+            double p[strata::ink::kTopkCand];
+            for (int k = 0; k < K_want; ++k) idx[k] = strata::ink::ink_topk_key_index(keys[k]);
+            const double mx = static_cast<double>(strata::ink::ink_topk_key_value(keys[0]));
+            double sum = 0.0;
+            const double inv_t = 1.0 / static_cast<double>(temperature);
+            for (int k = 0; k < K_want; ++k) {
+                p[k] = std::exp((static_cast<double>(strata::ink::ink_topk_key_value(keys[k])) - mx) * inv_t);
+                sum += p[k];
+            }
+            if (!(sum > 0.0)) return idx[0];
+            for (int k = 0; k < K_want; ++k) p[k] /= sum;
+            int keep = K_want;
+            if (min_p > 0.0f) {
+                const double thr = static_cast<double>(min_p) * p[0];
+                keep = 1;
+                while (keep < K_want && p[keep] >= thr) ++keep;
+            }
+            if (top_p < 1.0f) {
+                double c = 0.0;
+                int k2 = 0;
+                while (k2 < keep) {
+                    c += p[k2++];
+                    if (c >= static_cast<double>(top_p)) break;
+                }
+                keep = std::max(1, k2);
+            }
+            double z = 0.0;
+            int draft_pos = -1;
+            for (int k = 0; k < keep; ++k) {
+                z += p[k];
+                if (has_draft && idx[k] == draft_tok) draft_pos = k;
+            }
+            if (!(z > 0.0)) return idx[0];
+            if (!has_draft) {
+                const double r = next_u01() * z;
+                double c = 0.0;
+                for (int k = 0; k < keep; ++k) {
+                    c += p[k];
+                    if (r <= c) return idx[k];
+                }
+                return idx[keep - 1];
+            }
+            const double p_draft = (draft_pos >= 0) ? (p[draft_pos] / z) : 0.0;
+            if (draft_pos >= 0 && (keep == 1 || next_u01() < p_draft)) {
+                accepted = true;
+                return draft_tok;
+            }
+            const double z_rem = z - (draft_pos >= 0 ? p[draft_pos] : 0.0);
+            if (!(z_rem > 0.0)) {
+                accepted = (draft_pos >= 0);
+                return (draft_pos >= 0) ? draft_tok : idx[0];
+            }
+            const double r = next_u01() * z_rem;
+            double c = 0.0;
+            int32_t last_valid = idx[0];
+            for (int k = 0; k < keep; ++k) {
+                if (k == draft_pos) continue;
+                last_valid = idx[k];
+                c += p[k];
+                if (r <= c) return idx[k];
+            }
+            return last_valid;
+        };
+
+        // 2. Plain M == 1 bypass when drafter chose a 1-token step
+        if (tr.M <= 1) {
+            sconv_snap_copy_all48(0, true);
+            runner_->forward_seq(&anchor_tok, anchor_pos, 1, 0, true);
+            runner_->head_logits_full(1);
+            if (topk_.run(runner_->d_logits, 1, V, runner_->st) != cudaSuccess) {
+                cudaGetLastError();
+                sconv_snap_copy_all48(0, false);
+                return 0;
+            }
+            INK_CK(cudaStreamSynchronize(runner_->st));
+            if (topk_.h_fin[0] == 0) {
+                sconv_snap_copy_all48(0, false);
+                return 0;
+            }
+            bool acc = false;
+            out_emitted[0] = sample_verify_row(0, -1, false, acc);
+            dspark_->ingest_taps(anchor_pos, 1);
+            sampled_spec_hits().fetch_add(1, std::memory_order_relaxed);
+            if (out_drafted) *out_drafted = 0;
+            return 1;
+        }
+
+        // 3. Tree verify + GPU Top-128 extraction (~8 KiB D2H instead of 6.4 MiB!)
+        runner_->forward_tree_verify(tr, anchor_pos, 0, true);
+        runner_->head_logits_full(tr.M);
+        if (topk_.run(runner_->d_logits, tr.M, V, runner_->st) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        for (int r = 0; r < tr.M; ++r) {
+            if (topk_.h_fin[r] == 0) return 0;  // fall back so caller reports nonfinite cleanly
+        }
+
+        // 4. Lossless Leviathan et al. rejection sampling along the verified chain
+        int32_t path[strata::ink::kInkMaxTree] = {};
+        int n_emit = 0;
+        for (int i = 0; i < tr.M && n_emit < max_emit; ++i) {
+            path[n_emit] = i;
+            const bool has_next = (i + 1 < tr.M) && (n_emit + 1 < max_emit);
+            bool accepted = false;
+            const int32_t tok = sample_verify_row(i, has_next ? tr.tok[i + 1] : -1, has_next, accepted);
+            out_emitted[n_emit++] = tok;
+            if (!has_next || !accepted) break;
+        }
+
+        // 5. Snapshot ShortConv (for early EOS/hold/repeat rollback), commit accepted path, ingest accepted taps!
+        sconv_snap_copy_all48(0, true);
+        strata::ink::ink_commit_tree_all48(*runner_, path, n_emit, anchor_pos, 0, true);
+        if (dspark_->df2) {
+            int32_t ing_sl[strata::ink::kInkMaxTree] = {};
+            int32_t ing_ps[strata::ink::kInkMaxTree] = {};
+            for (int i = 0; i < n_emit; ++i) { ing_sl[i] = 0; ing_ps[i] = anchor_pos + i; }
+            dspark_->df2->ingest(runner_->d_taps, path, ing_sl, ing_ps, n_emit);
+        } else {
+            for (int t = 0; t < 4; ++t) {
+                strata::ink::k_ink_compact_taps<<<n_emit, 256, 0, runner_->st>>>(
+                    runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, n_emit);
+            }
+            dspark_->ingest_taps_from(runner_->d_taps_compact, anchor_pos, n_emit);
+        }
+
+        tree_snap_ready_ = true;
+        tree_snap_p0_ = anchor_pos;
+        tree_snap_M_ = n_emit;
+        for (int i = 0; i < n_emit; ++i) tree_snap_path_[i] = path[i];
+        sampled_spec_hits().fetch_add(1, std::memory_order_relaxed);
         if (out_drafted) *out_drafted = tr.M - 1;
         return n_emit;
     }
@@ -2931,11 +3268,33 @@ public:
     }
 
     bool selfcheck(std::string& err) override {
+        // #6797: --selfcheck --gpu N without --native must select device N before querying or launching kernels.
+        int n_dev = 0;
+        cudaError_t ce = cudaGetDeviceCount(&n_dev);
+        if (ce != cudaSuccess || n_dev <= 0) {
+            err = std::string("cudaGetDeviceCount failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (gpu_id_ < 0 || gpu_id_ >= n_dev) {
+            err = "CUDA device index " + std::to_string(gpu_id_) + " out of range (0.." + std::to_string(n_dev - 1) + ")";
+            return false;
+        }
+        ce = cudaSetDevice(gpu_id_);
+        if (ce != cudaSuccess) {
+            err = std::string("cudaSetDevice(") + std::to_string(gpu_id_) + ") failed: " + cudaGetErrorString(ce);
+            return false;
+        }
         cudaDeviceProp prop{};
-        cudaError_t ce = cudaGetDeviceProperties(&prop, gpu_id_);
+        ce = cudaGetDeviceProperties(&prop, gpu_id_);
         if (ce != cudaSuccess) {
             err = std::string("CUDA device query failed: ") + cudaGetErrorString(ce);
             return false;
+        }
+        if (dev_info_.empty()) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "GPU%d: %.180s (sm_%d%d, %.1f GiB)",
+                          gpu_id_, prop.name, prop.major, prop.minor, (double)prop.totalGlobalMem / 1073741824.0);
+            dev_info_ = buf;
         }
         // Verify SITU + softcap + basic device execution
         float* d_tmp = strata::ink::dalloc<float>(64);
@@ -2964,6 +3323,32 @@ private:
     }
 
     void cleanup() {
+        if (initialized_) {
+            std::fprintf(stderr,
+                "[InkCUDA-Telemetry] sk_gemv_hits=%llu sampled_spec_hits=%llu fused_bin_m1_hits=%llu "
+                "gguf_gu_pair_m1_hits=%llu gguf_dn_pair_m1_hits=%llu gguf_skip_tc_hits=%llu "
+                "iq_tc_smem_hits=%llu q80_tiled_tc_hits=%llu kq_tc_hits=%llu turing_int8_tc_hits=%llu "
+                "volta_i8h_tc_hits=%llu pascal_dp4a_hits=%llu "
+                "pascal_pf_attn_f32_hits=%llu router_fp16_legacy_hits=%llu "
+                "gguf_async_upload_layers=%llu prefill_reuse_kv_hits=%llu vision_gpu_hits=%llu\n",
+                (unsigned long long)strata::ink::InkCudaRunner::sk_gemv_hits().load(std::memory_order_relaxed),
+                (unsigned long long)sampled_spec_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_fused_bin_m1_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_gguf_gu_pair_m1_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_gguf_dn_pair_m1_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_gguf_skip_tc_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_iq_tc_smem_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_q80_tiled_tc_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_kq_tc_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_turing_int8_tc_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_volta_i8h_tc_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_pascal_dp4a_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_pascal_pf_attn_f32_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::ink_diag_router_fp16_legacy_hits().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::InkCudaModel::gguf_async_upload_layers().load(std::memory_order_relaxed),
+                (unsigned long long)strata::ink::InkCudaRunner::prefill_reuse_kv_hits().load(std::memory_order_relaxed),
+                (unsigned long long)vision_gpu_hits_.load(std::memory_order_relaxed));
+        }
         if (bspec_)  { bspec_->free_all(); bspec_.reset(); }
         if (vit_) { vit_->release(); vit_.reset(); }
         if (dspark_) { dspark_->free_all(); dspark_.reset(); }
@@ -3069,8 +3454,11 @@ private:
     bool vit_planned_ = false;
     bool vit_elastic_ = false;
     size_t vit_est_bytes_ = 0;
+    size_t vit_weight_est_ = 0;
+    ink2::VitCfg vit_cfg_{};
     double vit_idle_s_ = 120.0;
     std::string vit_path_;
+    std::atomic<uint64_t> vision_gpu_hits_{0};
     std::unique_ptr<strata::ink::InkVisionCuda> vit_;
     std::chrono::steady_clock::time_point vit_last_ = std::chrono::steady_clock::now();
     std::unique_ptr<strata::ink::InkCudaRunner> runner_;
@@ -3105,8 +3493,8 @@ private:
     bool   c64_gov_disabled_ = false;
 };
 
-std::unique_ptr<InkBackend> make_cuda_backend() {
-    return std::make_unique<InkCudaBackend>();
+std::unique_ptr<InkBackend> make_cuda_backend(const BackendOpts* opts) {
+    return std::make_unique<InkCudaBackend>(opts);
 }
 
 bool ink_cuda_q8f_supported(int gpu_index) {

@@ -245,7 +245,7 @@ __global__ void __launch_bounds__(256) k_r9700_sconv_save_prelast(
     const uint16_t* __restrict__ h_slot,   // [3, C] (pre-chunk history!)
     uint16_t* __restrict__ dst_snap,       // [3, C] (for one visit)
     int B_minus_1, int C) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     for (int lag = 0; lag < 3; ++lag) {
@@ -269,7 +269,7 @@ __global__ void __launch_bounds__(256) k_r9700_bspec_sconv_snapshot_pair(
     uint16_t* __restrict__ snap_b,
     const int32_t* __restrict__ slots,     // [P]
     int P, int max_slots, int n_visits, int C) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int v = blockIdx.y;
     const int p = blockIdx.z;
@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(256) k_r9700_bspec_sconv_record(
     const float* __restrict__ in_ptr,      // [P * L, C] (slot-major contiguous!)
     uint16_t* __restrict__ rec_all,        // [P, n_visits, 4, C]
     int visit, int P, int n_visits, int L, int C) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int row = blockIdx.y;  // 0 .. P*L - 1
     if (c >= C || row >= P * L) return;
@@ -315,7 +315,7 @@ __global__ void __launch_bounds__(256) k_r9700_bspec_sconv_rollback_pair(
     const int32_t* __restrict__ slots,     // [P]
     const int32_t* __restrict__ keeps,     // [P] in [1..4]
     int P, int max_slots, int n_visits, int C) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int v = blockIdx.y;
     const int p = blockIdx.z;

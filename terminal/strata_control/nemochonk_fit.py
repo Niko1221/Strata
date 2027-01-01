@@ -829,6 +829,8 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     # flags a start on this PC would add now (the plan and `strata launch --plan` show them)
     memory_args = [x for pair in ((f["vram_gib"], f"{cap:g}") if cap and not vram_budget_gib else (), (f["vram_gib1"], f"{cap1:g}") if cap1 else (), (f["ram_gib"], f"{float(ram_arg):g}") if ram_arg is not None else ()) for x in pair]
     out = {**p, "args": args, "memory_args": memory_args, "mode": "peer_pool" if use_peer_pool else pn["mode"], "note": pn["note"], "ram_needed_gb": pn["ram_needed_gb"], "ram_ok": pn["ram_ok"], "dmtp5": use_dmtp5, "mtp": use_dmtp5, "promote": promote}
+    out["lead_gpu_index"] = int(lead_gpu["index"]) if isinstance(lead_gpu, dict) and lead_gpu.get("index") is not None else None
+    out["peer_gpu_index"] = int(peer_gpu["index"]) if isinstance(peer_gpu, dict) and peer_gpu.get("index") is not None else None
     out["dmtp5_planned"] = p["dmtp5"]                 # the plan wanted the drafter; `dmtp5` says whether the shard is there to write the flag for
     out["engine"] = "ncx"
     return out

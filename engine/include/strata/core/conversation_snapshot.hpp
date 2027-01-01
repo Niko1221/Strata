@@ -237,6 +237,35 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
 // only).  A layer split's later stages park this way; the draft ring is saved once, with the first stage's image.
 // An image is validated and restored with the same kind of call it was saved with (a K/V layer count mismatch is
 // rejected as invalid).
+#ifdef STRATA_Q4_LITE
+bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session, const ModelGeometry& g,
+                                 const QsaState* draft, size_t& bytes, std::string& error,
+                                 const ModelGeometry* draft_g = nullptr);
+bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,
+                                         const SessionState& session, const ModelGeometry& g, const QsaState* draft,
+                                         size_t& bytes, std::string& error,
+                                         const ModelGeometry* draft_g = nullptr);
+// `storage` (optional, STRATA_CKPT_POOL): dropped checkpoints whose vectors the image's running state and checkpoint
+// copies go into (their pages are in: no fresh pages to fault); the ones not used are left in it.
+// `moved` (optional): checkpoints the caller drops after this, moved into the image after the copies of the view's
+// (the image holds the same checkpoints as with all of them in the view; nothing is copied for these)
+bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view, const SessionState& session,
+                                const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr,
+                                std::vector<ConversationCheckpoint>* storage = nullptr,
+                                std::vector<ConversationCheckpoint>* moved = nullptr,
+                                const ModelGeometry* draft_g = nullptr);
+bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
+                                    const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                    const ModelGeometry* draft_g = nullptr);
+ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
+                                                   const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                                   const ModelGeometry* draft_g = nullptr);
+ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
+                                                          SessionState& session, const ModelGeometry& g,
+                                                          const QsaState* draft, std::string& error,
+                                                          const ModelGeometry* draft_g = nullptr);
+#else
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session, const ModelGeometry& g,
                                  const QsaState* draft, size_t& bytes, std::string& error);
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,
@@ -258,5 +287,6 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
                                                           SessionState& session, const ModelGeometry& g,
                                                           const QsaState* draft, std::string& error);
+#endif
 
 } // namespace strata::core

@@ -53,8 +53,8 @@ test('Plan and Time-skip run nothing that acts outside the sandbox; Manual asks 
     const no = await trial.before(name, { scope: 'global' });
     assert.equal(no.kind, 'deny', `Time-skip: ${name}`);
     assert.match(no.reason, /trial in a copy.*nobody was asked.*say so/s, 'the model reads why, and what to do instead');
-    // A saved rule steers every later chat: it needs a yes, so also Bypass does not write one.
-    assert.equal((await bypass.before(name)).kind, /memory_(?:remember|forget)$/.test(name) ? 'deny' : 'allow', `Bypass: ${name}`);
+    // Auto (bypass) allows workspace memory mutations (#12384, #12749); Plan and Unattended keep denying them.
+    assert.equal((await bypass.before(name)).kind, 'allow', `Bypass: ${name}`);
   }
   for (const name of RESOURCES) assert.equal((await manual.before(name)).kind, 'ask', `Manual: ${name}`);
   // What only looks, the files of the copy, commands and the app's own browser stay.

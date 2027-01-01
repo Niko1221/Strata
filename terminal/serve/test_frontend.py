@@ -850,9 +850,9 @@ class ReasoningMetadataSources(unittest.TestCase):
 
     def test_effort_to_level_maps_a_configured_effort_to_what_it_runs(self):
         # #7539: the /v1/models default reports the level a configured effort actually runs at, not the word
-        # written: hy4 runs "low" / "medium" at high and "xhigh" at max; Muse has no off switch; Ling-3.2-Air
-        # tells off from on only, so every "on" effort runs at high; the family-less Qwen form renames its
-        # template's xhigh to the published high.
+        # written: hy4 runs "low" / "medium" at high and "xhigh" at max; Muse's "none" sets enable_thinking
+        # False; Ling-3.2-Air tells off from on only, so every "on" effort runs at high; the family-less Qwen
+        # form renames its template's xhigh to the published high.
         self.addCleanup(frontend.use_family, None)
         frontend.use_family("hy4")
         self.assertEqual(frontend.effort_to_level("low"), "high")
@@ -862,7 +862,7 @@ class ReasoningMetadataSources(unittest.TestCase):
         self.assertEqual(frontend.effort_to_level("medium"), "high")
         self.assertEqual(frontend.effort_to_level("max"), "xhigh")
         frontend.use_family("muse")
-        self.assertEqual(frontend.effort_to_level("none"), "low")
+        self.assertEqual(frontend.effort_to_level("none"), "none")
         frontend.use_family("ling32")
         for word in ("low", "medium", "high", "max"):
             self.assertEqual(frontend.effort_to_level(word), "high", word)

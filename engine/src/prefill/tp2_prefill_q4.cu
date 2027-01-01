@@ -28,6 +28,10 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kernels.hpp"
+#if defined(STRATA_PREFILL_FUSED)
+#include "strata/prefill/moe_fused.hpp"
+#include "strata/prefill/moe_fused_iq.hpp"
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -398,8 +402,19 @@ struct Tp2PrefillQ4::Impl {
     uint16_t* x_e_bf = nullptr;   // [T, N]
     float* gu_g = nullptr;        // [T, FF_R]
     float* gu_u = nullptr;        // [T, FF_R]
+    float* gu_inter = nullptr;    // [T, 2 * FF_R] interleaved gate/up output for iq_dequant_gu_f16 path
+    uint16_t* dq_gu = nullptr;    // [2 * FF_R, N] FP16 dequantized gate+up weights (supports all quant types incl. Q2_K/IQ*)
+    uint16_t* dq_d = nullptr;     // [N, FF_R] FP16 dequantized down weights
     uint16_t* h_e_h = nullptr;    // [T, FF_R]
     uint16_t* h_e_bf = nullptr;   // [T, FF_R]
+#if defined(STRATA_PREFILL_FUSED)
+    uint8_t* fz_xa = nullptr;     // fused::act_bytes(T, N)
+    uint8_t* fz_ha = nullptr;     // fused::act_bytes(T * KU, FF_R)
+    uint8_t* fz_scratch = nullptr; // fused::group_bytes(T * KU, NE)
+    int32_t* fz_bounds_dev = nullptr; // [NE + 1]
+    int32_t* h_fz_bounds = nullptr;   // [NE + 1]
+    size_t fz_ha_bytes = 0;
+#endif
     int32_t* ent_tok_dev = nullptr; // [T*KU]
     int32_t* tok_off_dev = nullptr; // [T+1]
     int32_t* tok_row_dev = nullptr; // [T*KU]
@@ -576,8 +591,8 @@ bool Tp2PrefillQ4::init(int rank, int device, core::Tp2Comm* comm, const core::W
     s.n_head_kv = NKV;
     m.cap = strata::kernels::qsa_selection_width(ss.max_cells, s);
     m.max_blocks = ss.max_cells / s.idx_block + 2;
-    m.sel_batch = std::min<int64_t>(T, 64);
-    m.attn_batch = std::min<int64_t>(T, 32);
+    m.sel_batch = std::min<int64_t>(T, 256);
+    m.attn_batch = std::min<int64_t>(T, 128);
 
     // Largest dequant scratch needed by Gemm::native: attn_q (4096*2048) or attn_qkv (4096*2048) = 8M elems = 16 MiB
     const int64_t gemm_scratch = std::max<int64_t>({C * N, NH * 2 * HD * N, FF_R * N, N * FF_R});
@@ -682,8 +697,18 @@ bool Tp2PrefillQ4::init(int rank, int device, core::Tp2Comm* comm, const core::W
         m.alloc_dev(m.x_e_bf, (size_t) (T * N), err, "x_e_bf") &&
         m.alloc_dev(m.gu_g, (size_t) (T * FF_R), err, "gu_g") &&
         m.alloc_dev(m.gu_u, (size_t) (T * FF_R), err, "gu_u") &&
+        m.alloc_dev(m.gu_inter, (size_t) (T * 2 * FF_R), err, "gu_inter") &&
+        m.alloc_dev(m.dq_gu, (size_t) (2 * FF_R * N), err, "dq_gu") &&
+        m.alloc_dev(m.dq_d, (size_t) (N * FF_R), err, "dq_d") &&
         m.alloc_dev(m.h_e_h, (size_t) (T * FF_R), err, "h_e_h") &&
         m.alloc_dev(m.h_e_bf, (size_t) (T * FF_R), err, "h_e_bf") &&
+#if defined(STRATA_PREFILL_FUSED)
+        m.alloc_dev(m.fz_xa, fused::act_bytes(T, N), err, "fz_xa") &&
+        m.alloc_dev(m.fz_ha, (m.fz_ha_bytes = fused::act_bytes(T * KU, FF_R)), err, "fz_ha") &&
+        m.alloc_dev(m.fz_scratch, fused::group_bytes(T * KU, (int) NE), err, "fz_scratch") &&
+        m.alloc_dev(m.fz_bounds_dev, (size_t) (NE + 1), err, "fz_bounds_dev") &&
+        m.alloc_host(m.h_fz_bounds, (size_t) (NE + 1), err, "h_fz_bounds") &&
+#endif
         m.alloc_dev(m.ent_tok_dev, (size_t) (T * KU), err, "ent_tok_dev") &&
         m.alloc_dev(m.tok_off_dev, (size_t) (T + 1), err, "tok_off_dev") &&
         m.alloc_dev(m.tok_row_dev, (size_t) (T * KU), err, "tok_row_dev") &&
@@ -1248,75 +1273,173 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
         } else
 #endif
         {
-            // GGUF / Native quant routed experts (IQ1_*..IQ4_*, Q2_0..Q8_0, MXFP4, NVFP4, Hadamard)
+            // GGUF / Native quant routed experts (IQ1_*..IQ4_*, Q2_0..Q8_0, Q2_K, MXFP4, NVFP4, Hadamard)
             const auto& fmt = lay.fmt[(size_t) l];
-            const uint16_t* xin_h = m.mixed_h;
-            const uint16_t* xin_bf = m.mixed_bf;
-            if (fmt.had_gu) {
-                strata::kernels::hadamard_rows(m.mixed, m.xr_f32, T, N, fmt.had_block, m.had_sx[(size_t) l], m.cs);
-                to_f16(m.xr_f32, m.xr_h, T * N, m.cs);
-                to_bf16(m.xr_f32, m.xr_bf, T * N, m.cs);
-                xin_h = m.xr_h;
-                xin_bf = m.xr_bf;
-            }
-            int stg_cur = 0;
-            for (int64_t e = 0; e < NE; ++e) {
-                const auto& bk = buckets[(size_t) e];
-                if (bk.empty()) continue;
-                const int32_t ne = (int32_t) bk.size();
-                const int32_t slot = m.host_res ? m.host_res[l * NE + e] : -1;
-                const uint8_t* blob_dev = nullptr;
-                if (slot >= 0) {
-                    blob_dev = m.cache->device_slot(slot);
-                    ++stats_.experts_resident;
-                } else {
+            constexpr int kNvfp4Tp2 = (int) strata::quant::Type::NVFP4;
+#if defined(STRATA_PREFILL_FUSED)
+            const bool fz_ok = !fmt.had_gu && !fmt.had_d && !fmt.tail_off &&
+                               m.fz_xa != nullptr && m.fz_ha != nullptr && m.fz_scratch != nullptr &&
+                               m.fz_bounds_dev != nullptr && m.h_fz_bounds != nullptr &&
+                               fused::native_supported(fmt.gu_type, fmt.d_type);
+            if (fz_ok) {
+                const fused::NativeGeom fz_geom{fmt.gu_type, fmt.d_type, fmt.gu_row, fmt.d_row, fmt.up_off, fmt.down_off};
+                fused::quantize_act_native(m.mixed, T, N, m.fz_xa, m.cs);
+                std::vector<int64_t> res_e, miss_e;
+                res_e.reserve((size_t) NE);
+                for (int64_t e = 0; e < NE; ++e) {
+                    if (buckets[(size_t) e].empty()) continue;
+                    const int32_t slot = m.host_res ? m.host_res[l * NE + e] : -1;
+                    if (slot >= 0) res_e.push_back(e);
+                    else miss_e.push_back(e);
+                }
+                auto run_fused_wave = [&](const std::vector<const uint8_t*>& blobs,
+                                          const std::vector<int64_t>& exps) -> bool {
+                    const int ngx = (int) blobs.size();
+                    if (ngx <= 0) return true;
+                    int32_t wave_rows = 0;
+                    m.h_fz_bounds[0] = 0;
+                    for (int i = 0; i < ngx; ++i) {
+                        const auto& bk = buckets[(size_t) exps[(size_t) i]];
+                        for (const auto& pr : bk) {
+                            m.h_ent_tok[total_entries + wave_rows] = pr.first;
+                            row_tok.push_back(pr.first);
+                            row_w.push_back(m.h_w[pr.first * KU + pr.second]);
+                            ++wave_rows;
+                        }
+                        m.h_fz_bounds[i + 1] = wave_rows;
+                    }
+                    if (cudaMemcpyAsync(m.ent_tok_dev + total_entries, m.h_ent_tok + total_entries,
+                                        (size_t) wave_rows * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, m.cs) != cudaSuccess ||
+                        cudaMemcpyAsync(m.fz_bounds_dev, m.h_fz_bounds,
+                                        (size_t) (ngx + 1) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                        err = "tp2_prefill: fused wave metadata upload failed";
+                        return false;
+                    }
+                    fused::group_bounds(m.fz_bounds_dev, ngx, m.fz_scratch, m.cs);
+                    fused::Batch fb{};
+                    fb.e0 = 0;
+                    fb.e1 = ngx;
+                    for (int i = 0; i < ngx; ++i) fb.blob[i] = blobs[(size_t) i];
+                    fused::p1a_input(m.mixed_h, m.fz_ha_bytes);
+                    fused::experts_native(fb, fz_geom, ngx, wave_rows, m.fz_scratch, m.fz_xa,
+                                          m.ent_tok_dev + total_entries, m.fz_ha,
+                                          m.Dm + (size_t) total_entries * (size_t) N, m.cs, false, nullptr);
+                    fused::p1a_input(nullptr, 0);
+                    total_entries += wave_rows;
+                    return true;
+                };
+                // Resident experts: batched up to fused::kMaxBatch per launch (typically 1 launch/layer!).
+                for (size_t off_r = 0; off_r < res_e.size(); off_r += (size_t) fused::kMaxBatch) {
+                    if (off_r > 0 && cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                        err = "tp2_prefill: fused resident wave sync failed";
+                        return false;
+                    }
+                    const size_t cnt = std::min<size_t>((size_t) fused::kMaxBatch, res_e.size() - off_r);
+                    std::vector<const uint8_t*> blobs;
+                    std::vector<int64_t> exps;
+                    blobs.reserve(cnt);
+                    exps.reserve(cnt);
+                    for (size_t j = 0; j < cnt; ++j) {
+                        const int64_t e = res_e[off_r + j];
+                        blobs.push_back(m.cache->device_slot(m.host_res[l * NE + e]));
+                        exps.push_back(e);
+                        ++stats_.experts_resident;
+                    }
+                    if (!run_fused_wave(blobs, exps)) return false;
+                }
+                // Global miss experts: staged in waves of m.stg_slots.
+                for (size_t off_m = 0; off_m < miss_e.size(); off_m += (size_t) m.stg_slots) {
                     if (!m.src || m.stg_slots <= 0) {
                         err = "tp2_prefill: global miss GGUF expert with no ExpertSource";
                         return false;
                     }
-                    if (stg_cur >= m.stg_slots) {
-                        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
-                            err = "tp2_prefill: gguf miss sync failed";
+                    if ((!res_e.empty() || off_m > 0) && cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                        err = "tp2_prefill: fused miss wave sync failed";
+                        return false;
+                    }
+                    const size_t cnt = std::min<size_t>((size_t) m.stg_slots, miss_e.size() - off_m);
+                    std::vector<const uint8_t*> blobs;
+                    std::vector<int64_t> exps;
+                    blobs.reserve(cnt);
+                    exps.reserve(cnt);
+                    for (size_t j = 0; j < cnt; ++j) {
+                        const int64_t e = miss_e[off_m + j];
+                        uint64_t bsz = 0;
+                        const uint8_t* dptr = stage_miss_blob(e, (int) j, bsz);
+                        if (!dptr) { err = "tp2_prefill: failed staging miss GGUF expert"; return false; }
+                        blobs.push_back(dptr);
+                        exps.push_back(e);
+                    }
+                    if (!run_fused_wave(blobs, exps)) return false;
+                }
+            } else
+#endif
+            {
+                const uint16_t* xin_h = m.mixed_h;
+                if (fmt.had_gu) {
+                    strata::kernels::hadamard_rows(m.mixed, m.xr_f32, T, N, fmt.had_block, m.had_sx[(size_t) l], m.cs);
+                    to_f16(m.xr_f32, m.xr_h, T * N, m.cs);
+                    xin_h = m.xr_h;
+                }
+                int stg_cur = 0;
+                for (int64_t e = 0; e < NE; ++e) {
+                    const auto& bk = buckets[(size_t) e];
+                    if (bk.empty()) continue;
+                    const int32_t ne = (int32_t) bk.size();
+                    const int32_t slot = m.host_res ? m.host_res[l * NE + e] : -1;
+                    const uint8_t* blob_dev = nullptr;
+                    if (slot >= 0) {
+                        blob_dev = m.cache->device_slot(slot);
+                        ++stats_.experts_resident;
+                    } else {
+                        if (!m.src || m.stg_slots <= 0) {
+                            err = "tp2_prefill: global miss GGUF expert with no ExpertSource";
                             return false;
                         }
-                        stg_cur = 0;
+                        if (stg_cur >= m.stg_slots) {
+                            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                                err = "tp2_prefill: gguf miss sync failed";
+                                return false;
+                            }
+                            stg_cur = 0;
+                        }
+                        uint64_t bsz = 0;
+                        blob_dev = stage_miss_blob(e, stg_cur++, bsz);
+                        if (!blob_dev) { err = "tp2_prefill: failed staging miss GGUF expert"; return false; }
                     }
-                    uint64_t bsz = 0;
-                    blob_dev = stage_miss_blob(e, stg_cur++, bsz);
-                    if (!blob_dev) { err = "tp2_prefill: failed staging miss GGUF expert"; return false; }
+                    for (int32_t j = 0; j < ne; ++j) {
+                        m.h_ent_tok[total_entries + j] = bk[(size_t) j].first;
+                        row_tok.push_back(bk[(size_t) j].first);
+                        row_w.push_back(m.h_w[bk[(size_t) j].first * KU + bk[(size_t) j].second]);
+                    }
+                    if (cudaMemcpyAsync(m.ent_tok_dev + total_entries, m.h_ent_tok + total_entries,
+                                        (size_t) ne * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                        err = "tp2_prefill: gguf ent_tok upload failed";
+                        return false;
+                    }
+                    gather_rows16(xin_h, m.ent_tok_dev + total_entries, m.x_e_h, ne, N, m.cs);
+                    // #12824: dequantize routed experts via iq_dequant_gu_f16 / iq_dequant_f16 (covers Q2_K type 10
+                    // and all IQ*/K-quant/NVFP4 formats instead of Gemm::native -> dequant_f16 which aborts on type 10).
+                    const float* nvfp4_tail = (fmt.tail_off != 0)
+                        ? reinterpret_cast<const float*>(blob_dev + fmt.tail_off) : nullptr;
+                    strata::kernels::iq_dequant_gu_f16(
+                        fmt.gu_type, blob_dev, blob_dev + fmt.up_off, FF_R, N, m.dq_gu, m.cs,
+                        fmt.gu_type == kNvfp4Tp2 ? nvfp4_tail : nullptr);
+                    m.gemm.f16(m.x_e_h, m.dq_gu, m.gu_inter, ne, 2 * FF_R, N);
+                    swiglu_interleaved(m.gu_inter, m.h_e_h, ne, m.cs);
+                    if (fmt.had_d) {
+                        strata::kernels::hadamard_rows_f16(m.h_e_h, ne, FF_R, fmt.had_block, m.had_sh[(size_t) l], m.cs);
+                    }
+                    strata::kernels::iq_dequant_f16(
+                        fmt.d_type, blob_dev + fmt.down_off, N * FF_R, m.dq_d, m.cs,
+                        (fmt.d_type == kNvfp4Tp2 && nvfp4_tail != nullptr) ? (nvfp4_tail + 2) : nullptr);
+                    float* dm_out = m.Dm + (size_t) total_entries * (size_t) N;
+                    m.gemm.f16(m.h_e_h, m.dq_d, dm_out, ne, N, FF_R);
+                    total_entries += ne;
                 }
-                for (int32_t j = 0; j < ne; ++j) {
-                    m.h_ent_tok[total_entries + j] = bk[(size_t) j].first;
-                    row_tok.push_back(bk[(size_t) j].first);
-                    row_w.push_back(m.h_w[bk[(size_t) j].first * KU + bk[(size_t) j].second]);
-                }
-                if (cudaMemcpyAsync(m.ent_tok_dev + total_entries, m.h_ent_tok + total_entries,
-                                    (size_t) ne * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
-                    err = "tp2_prefill: gguf ent_tok upload failed";
-                    return false;
-                }
-                gather_rows16(xin_h, m.ent_tok_dev + total_entries, m.x_e_h, ne, N, m.cs);
-                gather_rows16(xin_bf, m.ent_tok_dev + total_entries, m.x_e_bf, ne, N, m.cs);
-                m.gemm.invalidate_x_cache();
-                m.gemm.native(m.x_e_h, fmt.gu_type, blob_dev, m.gu_g, ne, FF_R, N, 0, 0.0f, 0, m.x_e_bf);
-                m.gemm.native(m.x_e_h, fmt.gu_type, blob_dev + fmt.up_off, m.gu_u, ne, FF_R, N, 0, 0.0f, 0, m.x_e_bf);
-                const float* tail = fmt.tail_off ? reinterpret_cast<const float*>(blob_dev + fmt.tail_off) : nullptr;
-                tp2_swiglu_pair_kernel<<<(unsigned) ((ne * FF_R + 255) / 256), 256, 0, m.cs>>>(
-                    m.gu_g, m.gu_u, m.h_e_h, m.h_e_bf, (int64_t) ne * FF_R, tail);
-                if (fmt.had_d) {
-                    strata::kernels::hadamard_rows_f16(m.h_e_h, ne, FF_R, fmt.had_block, m.had_sh[(size_t) l], m.cs);
-                    tp2_f16_to_bf16_kernel<<<(unsigned) ((ne * FF_R + 255) / 256), 256, 0, m.cs>>>(
-                        m.h_e_h, m.h_e_bf, (int64_t) ne * FF_R);
-                }
-                m.gemm.invalidate_x_cache();
-                float* dm_out = m.Dm + (size_t) total_entries * (size_t) N;
-                m.gemm.native(m.h_e_h, fmt.d_type, blob_dev + fmt.down_off, dm_out, ne, N, FF_R, 0, 0.0f, 0, m.h_e_bf);
-                if (tail) {
-                    tp2_scale_rows_kernel<<<(unsigned) (((int64_t) ne * N + 255) / 256), 256, 0, m.cs>>>(
-                        dm_out, (int64_t) ne * N, tail);
-                }
-                total_entries += ne;
             }
         }
 
@@ -1383,7 +1506,6 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
 
     if (m.rank == 0) {
         if (tap_rows > 0 && on_taps && !on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
-        if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
     }
 
     stats_.tokens += T;
@@ -1418,6 +1540,12 @@ bool Tp2PrefillQ4::run(const int64_t* tokens, int64_t n, int64_t pos0,
         if (!ok1) {
             err = err1.empty() ? "tp2_prefill: rank 1 failed" : err1;
             return false;
+        }
+        // #12799: invoke on_chunk only after both ranks have synchronized this chunk so
+        // periodic conversation checkpoints capture consistent Rank 0 (ss) + Rank 1 (ss1) state.
+        if (on_chunk) {
+            ScopedCudaDev on0(p_->device);
+            if (!on_chunk(p_->R, T, p0, err)) return false;
         }
     }
     return true;

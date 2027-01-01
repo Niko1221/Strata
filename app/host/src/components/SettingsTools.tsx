@@ -34,6 +34,10 @@ export interface CustomTool {
   command?: string;
   address?: string;
   args?: string[];
+  /** Saved environment variable names for stdio MCP servers (values never leave the host; #8933). */
+  envNames?: string[];
+  /** Saved custom HTTP header names for URL MCP servers (values never leave the host; #8933). */
+  headerNames?: string[];
   /** Why the running assistant cannot reach this tool server. */
   fault?: string;
 }
@@ -51,6 +55,10 @@ export interface ToolsState {
   agentShell?: { value: 'auto' | 'git-bash' | 'cmd'; available: boolean };
   /** #5737: the folders the assistant may not touch, as the person entered them (the server cleans them). */
   blockedFolders?: string[];
+  /** #7541 (G-21): folders where the assistant may write/edit files without asking in Ask first mode. */
+  trustedFolders?: string[];
+  /** #7935, #8924, #11206 (G-19): opt-in per-chat MCP tool toggles + token cost panel under Performance sidebar. */
+  perChatMcpToggles?: boolean;
   custom: CustomTool[];
 }
 
@@ -77,6 +85,11 @@ const AGENT_SHELL_CHOICES: { value: 'auto' | 'git-bash' | 'cmd'; label: string }
   { value: 'cmd', label: 'Command Prompt (cmd.exe)' },
 ];
 
+interface KvDraftRow {
+  name: string;
+  value: string;
+  keep?: boolean;
+}
 interface Draft {
   id?: string;
   name: string;
@@ -86,8 +99,12 @@ interface Draft {
   command: string;
   address: string;
   args: string;
+  envRows: KvDraftRow[];
+  headerRows: KvDraftRow[];
 }
-const blank = (): Draft => ({ name: '', about: '', kind: 'instructions', instructions: '', command: '', address: '', args: '' });
+const blank = (): Draft => ({ name: '', about: '', kind: 'instructions', instructions: '', command: '', address: '', args: '', envRows: [], headerRows: [] });
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
 
 export function SettingsTools({ preview }: { preview?: ToolsState }) {
   const [state, setState] = useState<ToolsState | null>(preview ?? null);
@@ -125,9 +142,10 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
     return () => { cancelAnimationFrame(frame); observer?.disconnect(); };
   }, [error]);
   const [blockedDraft, setBlockedDraft] = useState('');
+  const [trustedDraft, setTrustedDraft] = useState('');
   const ime = useImeKeys();
-  useSettingsDraft(!!blockedDraft, busy && !draft, !!error);
-  const dirty = draft && Object.keys(draft).some(k => draft[k as keyof Draft] !== original.current?.[k as keyof Draft]);
+  useSettingsDraft(!!blockedDraft || !!trustedDraft, busy && !draft, !!error);
+  const dirty = draft && JSON.stringify(draft) !== JSON.stringify(original.current);
   const confirmDiscard = useSettingsDraft(!!dirty, busy && !!draft, !!formError);
   const cancel = () => confirmDiscard(() => { setDraft(null); original.current = null; });
   function start(next: Draft) {
@@ -206,12 +224,22 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
     const args = draft.args.split('\n').map(a => a.trim()).filter(Boolean);
     if (draft.kind === 'server' && (args.length > 50 || args.some(a => a.length > 1000)))
       return invalid('args', 'Use up to 50 extra settings, each at most 1,000 characters.');
+    const envRows = draft.envRows.map(r => ({ name: r.name.trim(), value: r.value, keep: r.keep === true })).filter(r => r.name || r.value);
+    const headerRows = draft.headerRows.map(r => ({ name: r.name.trim(), value: r.value, keep: r.keep === true })).filter(r => r.name || r.value);
+    if (draft.kind === 'server') {
+      for (const row of envRows) {
+        if (!ENV_NAME_RE.test(row.name)) return invalid('env', 'Environment variable names must start with a letter or underscore and contain only letters, numbers and underscores.');
+      }
+      for (const row of headerRows) {
+        if (!HEADER_NAME_RE.test(row.name)) return invalid('headers', 'HTTP header names can contain only letters, numbers and hyphens.');
+      }
+    }
     setBusy(true);
     setFormError('');
     setInvalidField('');
     try {
       const config = draft.kind === 'instructions' ? { instructions: draft.instructions } :
-        draft.kind === 'command' ? { command: draft.command.trim() } : { address: draft.address.trim(), args };
+        draft.kind === 'command' ? { command: draft.command.trim() } : { address: draft.address.trim(), args, env: envRows, headers: headerRows };
       const body = { name: draft.name.trim(), about: draft.about.trim(), kind: draft.kind, ...config };
       setState(draft.id ? await api.patch<ToolsState>(`/api/agent/tools/custom/${encodeURIComponent(draft.id)}`, body) : await api.post<ToolsState>('/api/agent/tools/custom', body));
       setDraft(null); setFormError(''); original.current = null;
@@ -230,13 +258,20 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
     </>}
   </div>;
   const currentProvider = SEARCH_CHOICES.find(p => p.value === state.search.provider);
-  // #5737: blocked folders. A full path only (a drive, a folder on one, a network share; from / elsewhere): the server checks it again.
+  // #5737: blocked folders, #7541: trusted folders. A full path only (a drive, a folder on one, a network share; from / elsewhere): the server checks it again.
   const blockedList = state.blockedFolders ?? [];
+  const trustedList = state.trustedFolders ?? [];
   const isWindowsPath = state.runAsAdmin?.available === true;
+  const pathValid = (text: string) => isWindowsPath ? /^([A-Za-z]:([\\/].*)?|\\\\[^\\]+\\[^\\]+.*)$/.test(text) : text.startsWith('/');
   const blockedText = blockedDraft.trim().replace(/^"(.*)"$/, '$1');
-  const blockedOk = isWindowsPath ? /^([A-Za-z]:([\\/].*)?|\\\\[^\\]+\\[^\\]+.*)$/.test(blockedText) : blockedText.startsWith('/');
+  const blockedOk = pathValid(blockedText);
   const addBlocked = async () => {
     if (blockedOk && await save({ blockedFolders: { add: blockedText } })) setBlockedDraft('');
+  };
+  const trustedText = trustedDraft.trim().replace(/^"(.*)"$/, '$1');
+  const trustedOk = pathValid(trustedText);
+  const addTrusted = async () => {
+    if (trustedOk && await save({ trustedFolders: { add: trustedText } })) setTrustedDraft('');
   };
   const saveError = (target: string) => error && saveTarget === target &&
     <div className="settings-save-error" ref={failure} tabIndex={-1}><ErrorNotice message={tr('The change could not be saved.')} detail={error} onDismiss={() => setError('')} /></div>;
@@ -297,7 +332,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
         </Field>
         {state.custom.map(t => <Field key={t.id} label={<span>{t.name}</span>} hint={<>{t.about} <span className="muted">· {tr(KIND_NAMES[t.kind])}</span>{t.fault && <><br/><span className="inline-error">{tr('The tool server did not answer. Check that it is running.')} ({t.fault})</span></>}</>}>
           <div className="row">
-            <Btn size="sm" disabled={busy} aria-label={tr('Edit {0}', [t.name])} onClick={() => start({ id: t.id, name: t.name, about: t.about, kind: t.kind, instructions: t.instructions ?? '', command: t.command ?? '', address: t.address ?? '', args: (t.args ?? []).join('\n') })}>{tr('Edit')}</Btn>
+            <Btn size="sm" disabled={busy} aria-label={tr('Edit {0}', [t.name])} onClick={() => start({ id: t.id, name: t.name, about: t.about, kind: t.kind, instructions: t.instructions ?? '', command: t.command ?? '', address: t.address ?? '', args: (t.args ?? []).join('\n'), envRows: (t.envNames ?? []).map(name => ({ name, value: '', keep: true })), headerRows: (t.headerNames ?? []).map(name => ({ name, value: '', keep: true })) })}>{tr('Edit')}</Btn>
             <Btn size="sm" disabled={busy} aria-label={tr('Remove {0}', [t.name])} onClick={() => { setFormError(''); setRemove(t); }}>{tr('Remove')}</Btn>
             <button className="st-toggle" role="switch" aria-checked={t.enabled} aria-label={t.name} aria-disabled={busy} onClick={() => void save({ custom: { [t.id]: !t.enabled } })} />
           </div>
@@ -327,6 +362,23 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
       </div>
       {saveError('runAsAdmin')}
     </section> : null}
+
+    <section className="settings-section">
+      <h3 className="h4">{tr('Trusted folders')}</h3>
+      <p className="small muted" style={{ marginBottom: 10 }}>{tr('The assistant may write and edit files in these folders without asking in Ask first mode. Shell commands still ask, and blocked folders always apply.')}</p>
+      <div className="st-card st-card--flush">
+        {trustedList.length ? trustedList.map(f => <Field key={f} label={<code className="blocked-folder">{f}</code>}>
+          <Btn size="sm" aria-disabled={busy} aria-label={tr('Remove {0}', [f])} onClick={() => void save({ trustedFolders: { remove: f } })}>{tr('Remove')}</Btn>
+        </Field>) : <p className="small muted" style={{ padding: '12px 16px' }}>{tr('No folders are trusted yet.')}</p>}
+      </div>
+      <div className="row" style={{ marginTop: 12 }}>
+        <input className="st-input" style={{ flex: 1 }} data-settings-target="trusted" aria-label={tr('Add trusted folder')} spellCheck={false} placeholder={isWindowsPath ? 'D:\\Projects' : '/home/you/projects'} value={trustedDraft} readOnly={busy} onChange={e => setTrustedDraft(e.target.value)} {...ime.events}
+          onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter' && trustedOk) void addTrusted(); }} />
+        <Btn size="sm" icon="plus" disabled={busy || !trustedOk} onClick={() => void addTrusted()}>{tr('Add folder')}</Btn>
+      </div>
+      {trustedText && !trustedOk && <p className="small muted" role="status">{tr('Enter a full folder path.')}</p>}
+      {saveError('trustedFolders')}
+    </section>
 
     <section className="settings-section">
       <h3 className="h4">{tr('Blocked folders')}</h3>
@@ -396,6 +448,37 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
             <textarea className="st-input" name="args" rows={3} value={draft.args} spellCheck={false} onChange={e => change({ args: e.target.value })}/>
             {fieldError('args')}
           </label>
+          <div className="input-field mcp-kv-group" data-field="env">
+            <div className="mcp-kv-head">
+              <span>{tr('Environment variables')} <span className="muted">{tr('(for program servers)')}</span></span>
+              <Btn size="sm" icon="plus" disabled={busy || draft.envRows.length >= 50} onClick={() => change({ envRows: [...draft.envRows, { name: '', value: '' }] })}>{tr('Add variable')}</Btn>
+            </div>
+            {draft.envRows.map((row, i) => <div key={i} className="mcp-kv-row">
+              <input className="st-input" name={i === 0 ? 'env' : undefined} dir="ltr" spellCheck={false} placeholder="API_KEY" aria-label={tr('Variable name')}
+                value={row.name} onChange={e => change({ envRows: draft.envRows.map((r, idx) => idx === i ? { ...r, name: e.target.value, keep: r.keep && e.target.value === row.name } : r) })}/>
+              <input className="st-input" type="password" dir="ltr" autoComplete="new-password" spellCheck={false}
+                placeholder={row.keep ? tr('Saved (leave blank to keep)') : tr('Value')} aria-label={tr('Variable value')}
+                value={row.value} onChange={e => change({ envRows: draft.envRows.map((r, idx) => idx === i ? { ...r, value: e.target.value, keep: e.target.value === '' ? r.keep : false } : r) })}/>
+              <Btn size="sm" variant="ghost" aria-label={tr('Remove variable')} onClick={() => change({ envRows: draft.envRows.filter((_, idx) => idx !== i) })}><Icon name="x" size={14}/></Btn>
+            </div>)}
+            {fieldError('env')}
+          </div>
+          <div className="input-field mcp-kv-group" data-field="headers">
+            <div className="mcp-kv-head">
+              <span>{tr('Custom HTTP headers')} <span className="muted">{tr('(for web address servers)')}</span></span>
+              <Btn size="sm" icon="plus" disabled={busy || draft.headerRows.length >= 50} onClick={() => change({ headerRows: [...draft.headerRows, { name: '', value: '' }] })}>{tr('Add header')}</Btn>
+            </div>
+            {draft.headerRows.map((row, i) => <div key={i} className="mcp-kv-row">
+              <input className="st-input" name={i === 0 ? 'headers' : undefined} dir="ltr" spellCheck={false} placeholder="Authorization" aria-label={tr('Header name')}
+                value={row.name} onChange={e => change({ headerRows: draft.headerRows.map((r, idx) => idx === i ? { ...r, name: e.target.value, keep: r.keep && e.target.value === row.name } : r) })}/>
+              <input className="st-input" type="password" dir="ltr" autoComplete="new-password" spellCheck={false}
+                placeholder={row.keep ? tr('Saved (leave blank to keep)') : tr('Value')} aria-label={tr('Header value')}
+                value={row.value} onChange={e => change({ headerRows: draft.headerRows.map((r, idx) => idx === i ? { ...r, value: e.target.value, keep: e.target.value === '' ? r.keep : false } : r) })}/>
+              <Btn size="sm" variant="ghost" aria-label={tr('Remove header')} onClick={() => change({ headerRows: draft.headerRows.filter((_, idx) => idx !== i) })}><Icon name="x" size={14}/></Btn>
+            </div>)}
+            {fieldError('headers')}
+            <small className="muted">{tr('Values are saved on the Strata host and passed only to this tool server.')}</small>
+          </div>
         </>}
         <p className="small muted">{tr('In Ask first, commands and servers need your permission.')}</p>
         {formError && !invalidField && <p className="small inline-error" role="alert">{tr(formError)}</p>}

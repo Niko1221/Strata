@@ -84,7 +84,7 @@ def parse_info(text: str) -> dict:
     return {}
 
 
-def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float = 30.0) -> dict | None:
+def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float = 120.0) -> dict | None:
     import subprocess
     model = next((args[i + 1] for i, a in enumerate(args) if a in ("--native", "--model") and i + 1 < len(args)), None)
     if not exe or not model or not Path(str(exe)).is_file():
@@ -113,10 +113,17 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
         done = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
                               timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
         info = parse_info(done.stdout) if done.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        print(f"[strata] Inkling-2-Mini: capability probe timed out after {int(timeout)}s; continuing with configured options", flush=True)
+        info = None
     except (OSError, subprocess.SubprocessError):
         info = None
-    _PROBES[key] = info or None
-    return _PROBES[key]
+    # A slow or transiently unavailable model file is not evidence that the engine
+    # lacks vision or drafting support. Keep successful capability probes only.
+    if info:
+        _PROBES[key] = info
+        return info
+    return None
 
 
 def drafter_args(cfg: dict, info: dict | None = None) -> list[str]:
@@ -165,11 +172,11 @@ def drafting_info(args: list, info: dict | None = None, log_text: str | None = N
     if said in ("dspark", "dflash2"):                                    # the engine says a drafter runs (its INFO line still spells that "dspark")
         return {"drafting": "dflash2", "drafting_note": text}
     if said == "off":
-        asked = mode in ("dspark", "dflash2", "on") or (info or {}).get("drafter") == "dspark"
+        asked = mode in ("dspark", "dflash2", "on") or (info or {}).get("drafter") in ("dspark", "dflash2")
         if left_out:                                                     # the engine said why itself (and how to force it): that sentence, as it wrote it
             return {"drafting": "off", "drafting_note": left_out}
         return {"drafting": "off", "drafting_note": _drafting_off_note(items, info) if asked else text}
-    if mode in ("dspark", "dflash2", "on") or (info or {}).get("drafter") == "dspark":
+    if mode in ("dspark", "dflash2", "on") or (info or {}).get("drafter") in ("dspark", "dflash2"):
         return {"drafting": "dflash2", "drafting_note": text}
     return {"drafting": "off", "drafting_note": left_out or text}
 
@@ -309,16 +316,43 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = _strip_flag(args, "--vram-experts-gb")
         if "--ram-experts-gb" not in mine_flags:
             args = _strip_flag(args, "--ram-experts-gb")
-    # strata-inkling reads --ram-experts-gb 0 as "no RAM tier, GPU + SSD only", but setup used to write 0.00 for a plan with every
-    # expert on the card: drop that 0 (unless the person set it, or the plan streams from the SSD) so experts that do not fit go to RAM
-    if "--ram-experts-gb" in args and "--ram-experts-gb" not in mine_flags and "--ssd-experts" not in args:
-        at = args.index("--ram-experts-gb")
+    # strata-inkling reads --ram-experts-gb 0 as "no RAM tier, GPU + SSD only", and treats --ssd-experts as "no RAM tier at all"
+    # on both CUDA and HIP (#8852, #12692). Repair setup-written configs that combined --ram-experts-gb > 0 with --ssd-experts
+    # (which forced all non-VRAM experts to stream from SSD even with plenty of RAM), drop setup-written --ram-experts-gb 0.00
+    # without --ssd-experts, and on single-GPU NVIDIA .strata 1-slot non-SSD plans omit setup-written expert limits so the engine
+    # fills VRAM itself and keeps the RTX 50 compact fast path (#6998, #6877, #10868, INK-02). Explicit user_args always win.
+    def _flag_num(items: list[str], flag: str) -> float | None:
+        if flag not in items:
+            return None
+        idx = items.index(flag)
+        if idx + 1 >= len(items):
+            return None
         try:
-            zero = at + 1 < len(args) and float(args[at + 1]) <= 0.0
+            return float(items[idx + 1])
         except ValueError:
-            zero = False
-        if zero:
+            return None
+
+    ram_cap = _flag_num(args, "--ram-experts-gb")
+    if "--ssd-experts" in args and "--ssd-experts" not in mine_flags and ram_cap is not None and ram_cap > 0.05 and "--ram-experts-gb" not in mine_flags:
+        args = _strip_flag(args, "--ssd-experts")
+    if ram_cap is not None and ram_cap <= 0.0 and "--ram-experts-gb" not in mine_flags and "--ssd-experts" not in args:
+        args = _strip_flag(args, "--ram-experts-gb")
+        ram_cap = None
+    eff_par = par if isinstance(par, int) and par >= 1 else 1
+    if "--parallel" in args:
+        p_num = _flag_num(args, "--parallel")
+        if p_num is not None and p_num >= 1:
+            eff_par = int(p_num)
+    model_path = str(model_of(args) or "").lower()
+    is_strata_pack = model_path.endswith(".strata")
+    pure_ssd = "--ssd-experts" in args and (ram_cap is None or ram_cap <= 0.05)
+    if is_cuda and n_gpus < 2 and is_strata_pack and eff_par <= 1 and not pure_ssd:
+        if "--vram-experts-gb" not in mine_flags:
+            args = _strip_flag(args, "--vram-experts-gb")
+        if "--ram-experts-gb" not in mine_flags:
             args = _strip_flag(args, "--ram-experts-gb")
+        if "--ssd-experts" not in mine_flags:
+            args = _strip_flag(args, "--ssd-experts")
     wants_images = "--vision" in args
     want_draft = wants_drafter(cfg)
     need_draft = "--draft" not in args and want_draft
@@ -336,12 +370,12 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         from strata_control import inkling_family, inkling_probe
         text = inkling_probe.note(cfg)
         _NOTE["text"] = text
-    if wants_images and (info or {}).get("images") != "1":
+    if wants_images and info is not None and info.get("images") != "1":
         at = args.index("--vision")
         del args[at:at + 2]
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
-    args = fit_vision_reader(args, cfg, info, announce)
+    args = fit_vision_reader(args, cfg, info, announce, exe=exe)
     args = slot_cache_args(args, cfg, exe, announce)
     args = conversation_cache_args(args, cfg, exe, announce)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
@@ -445,14 +479,21 @@ def detected_reader(cfg: dict) -> tuple[str | None, float]:
     return VR.inkling_reader(None, gib), gib
 
 
-def fit_vision_reader(args: list, cfg: dict, info: dict | None, announce: bool = True) -> list:
-    """`--vision-reader` for the engine that knows it (`--info` says vision_reader=1), dropped for one that does not (it refuses an option it does not know).
+def fit_vision_reader(args: list, cfg: dict, info: dict | None, announce: bool = True, *, exe: str | None = None) -> list:
+    """`--vision-reader` for the engine that knows it (`--info` says vision_reader=1, or the engine binary carries `--vision-reader`),
+    dropped for one that does not (an older engine refuses an option it does not know).
     A run config with `--vision` and no reader flag (written before the rule, or by the app's Pictures step) gets the reader this machine's rule gives, when the
     card can be read, so the server (picture size cap and silence allowance) and the engine agree; the person's own flag, in args or user_args, always stays."""
     from strata_control import vision_reader as VR
     if "--vision" not in args:
         return VR.set_reader_arg(args, None)
     knows = (info or {}).get("vision_reader") == "1"
+    if not knows and exe:
+        try:
+            with open(str(exe), "rb") as f:
+                knows = b"--vision-reader" in f.read()
+        except (OSError, TypeError):
+            knows = False
     have = VR.reader_arg(args)
     if have is not None and not knows:
         if announce:
@@ -486,8 +527,28 @@ def decode_path(text: str) -> str:
 # so serve scales a picture down before it writes the file the engine reads: where the reader is the CPU (backend cuda or cpu), to at most
 # DEFAULT_MAX_PIXELS, 0.8 MP: where the measured CPU reader takes about a minute (a 1024 x 768 picture is not touched, a 1920 x 1080 screenshot is scaled to about 1190 x 670).  `inkling_image_max_mp` in the run config (or STRATA_INKLING_IMAGE_MAX_MP) sets
 # another size in megapixels, 0 turns the cap off; a value above 0 applies on every backend.
-DEFAULT_MAX_PIXELS = 800_000
+DEFAULT_MAX_PIXELS = 800_000          # 0.8 MP for CPU and integrated-GPU readers (#7043, #7563)
+DEFAULT_GPU_MAX_PIXELS = 1_500_000    # 1.5 MP for discrete GPU readers (#7548: 6.9 MP scan took 42s on RTX 3090 vs 0.7s at 1.45 MP)
 GPU_PICTURE_BACKENDS = ("hip", "sycl", "metal")     # the old rule, kept for a config and an engine that say nothing about the reader (see picture_reader)
+_IGPU_ARCHS = ("gfx1103", "gfx1150")
+
+
+def integrated_picture_reader(cfg: dict | None, info: dict | None = None) -> bool:
+    """True when the GPU reader runs on an integrated chip (e.g. Radeon 780M / 880M / 890M) where large photos take minutes (#7563)."""
+    c = cfg or {}
+    if c.get("integrated") or c.get("igpu"):
+        return True
+    cards = c.get("gpu_cards")
+    if isinstance(cards, dict):
+        for card in cards.values():
+            if isinstance(card, dict) and (card.get("integrated") or card.get("igpu")):
+                return True
+            if isinstance(card, str) and any(tag in card.lower() for tag in ("780m", "880m", "890m")):
+                return True
+    arch = str((info or {}).get("arch_gpu") or c.get("gpu_arch") or "").strip().lower()
+    if any(a in arch for a in _IGPU_ARCHS):
+        return True
+    return False
 
 
 def picture_reader(cfg: dict | None, info: dict | None = None) -> str | None:
@@ -512,14 +573,16 @@ def cpu_picture_reader(cfg: dict | None, info: dict | None = None) -> bool:
 
 def image_cap_pixels(cfg: dict | None, environ=None, info: dict | None = None) -> int:
     """The most pixels a picture may have when it is handed to the engine: 0 = no cap.  ValueError for a setting that is not a number >= 0.
-    The default cap is for the CPU reader only (cpu_picture_reader: the reader the engine chose, `info` is its INFO line)."""
+    Defaults (#7043, #7548, #7563): 0.8 MP on the CPU reader or integrated chips, 1.5 MP on discrete GPUs; `inkling_image_max_mp: 0` turns it off."""
     environ = os.environ if environ is None else environ
     cfg = cfg or {}
     raw = cfg.get("inkling_image_max_mp")
     if raw is None or raw == "":
         raw = (environ.get("STRATA_INKLING_IMAGE_MAX_MP") or "").strip() or None
     if raw is None:
-        return DEFAULT_MAX_PIXELS if cpu_picture_reader(cfg, info) else 0
+        if cpu_picture_reader(cfg, info) or integrated_picture_reader(cfg, info):
+            return DEFAULT_MAX_PIXELS
+        return DEFAULT_GPU_MAX_PIXELS
     try:
         mp = float(raw)
         if isinstance(raw, bool) or mp != mp or mp < 0 or mp > 1e6:
@@ -529,7 +592,7 @@ def image_cap_pixels(cfg: dict | None, environ=None, info: dict | None = None) -
     return int(mp * 1_000_000)
 
 
-def cap_picture(data: bytes, max_pixels: int):
+def cap_picture(data: bytes, max_pixels: int, *, cpu: bool | None = None):
     """(the picture, or a smaller one with the same proportions when it has more than `max_pixels` pixels; a note saying so or None).
     Needs Pillow (the server already uses it for other formats); without it, or for a picture it cannot read, the picture is passed on as it is."""
     if not max_pixels or max_pixels < 1:
@@ -559,8 +622,9 @@ def cap_picture(data: bytes, max_pixels: int):
                 small.save(out, format="PNG")
     except Exception:  # noqa: BLE001 - a picture Pillow cannot read goes on as it is: the engine says what it thinks of it
         return data, None
+    why = "its picture reader runs on the CPU; " if cpu is True else ""
     note = (f"picture {w}x{h} ({w * h / 1e6:.1f} MP) scaled to {nw}x{nh} ({nw * nh / 1e6:.1f} MP) before the engine reads it "
-            f"(its picture reader runs on the CPU; inkling_image_max_mp in the run config sets the size, 0 turns this off)")
+            f"({why}inkling_image_max_mp in the run config sets the size, 0 turns this off)")
     return out.getvalue(), note
 
 
