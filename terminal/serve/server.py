@@ -1373,11 +1373,19 @@ def ladder_config_of(cfg: dict, engine, slot_save_path) -> LadderConfig:
     def _num(key, default, cast):
         # F6 (final review): a malformed strata.json value ("idle_save_s": "eight") must not surface as a
         # bare ValueError at startup - the conversion is wrapped and the refusal names the bad key and value.
+        # Retention fix (0248): the same wrap bounds the value.  Every session_ladder number is a timeout, a
+        # file count or a TTL: 0 is the documented off-switch, a negative one is nonsense downstream (the
+        # retention caps and child_ttl_s are consumed unclamped) - so it is refused the way a non-number is.
+        # Repo precedent: runconfig.py's "int>=0"/"num>=0" kinds; the ladder block does not route through
+        # runconfig, so the bound lives here.
         raw = block.get(key, default)
         try:
-            return cast(raw)
+            val = cast(raw)
         except (TypeError, ValueError):
             raise SystemExit(f'[strata] config "session_ladder" key "{key}" must be a number: {raw!r}')
+        if val < 0:
+            raise SystemExit(f'[strata] config "session_ladder" key "{key}" must be a number >= 0: {raw!r}')
+        return val
 
     return LadderConfig(enabled=True, slot_save_path=slot_save_path,
                         park_budget_mib=conversation_cache_mib(engine),

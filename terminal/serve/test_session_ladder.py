@@ -790,6 +790,29 @@ class LadderConfigFromJson(unittest.TestCase):
             self.assertIn(key, str(cm.exception))
             self.assertIn(bad, str(cm.exception))
 
+    def test_ladder_config_of_refuses_a_negative_number(self):
+        # Retention fix (0248): the same _num wrap carries a lower bound.  Every session_ladder number is a
+        # timeout, a file count or a TTL consumed unclamped downstream — a negative one used to pass: a
+        # negative retention cap silently disables retention, a negative TTL makes every file look expired,
+        # a negative quiet gate always fires.  The refusal names the key and the bound, same posture as the
+        # malformed-value wrap.  0 stays the documented off-switch and is explicitly accepted.  The keys are
+        # the ladder chain's own four; the unload chain's pre_save_idle_s carries the same bound through
+        # _num_or_none (gate glue) and its negative case belongs to the unload tests.
+        from serve.server import ladder_config_of
+        engine = _FakeEngine(["--conversation-cache-mib", "8192"])
+        for key, neg in (("idle_save_s", -1.0), ("retention_max_files", -1),
+                         ("retention_max_child_files", -8), ("child_ttl_s", -3600.0)):
+            with self.assertRaises(SystemExit) as cm:
+                ladder_config_of({"session_ladder": {key: neg}}, engine, "/d")
+            self.assertIn(key, str(cm.exception))            # names the bad key...
+            self.assertIn(">= 0", str(cm.exception))         # ...and the bound it broke
+        # 0 is accepted everywhere: the documented off-switch is not a refusal
+        cfg = ladder_config_of({"session_ladder": {"idle_save_s": 0, "retention_max_files": 0,
+                                                    "retention_max_child_files": 0, "child_ttl_s": 0}}, engine, "/d")
+        self.assertTrue(cfg.enabled)
+        self.assertEqual((cfg.idle_save_s, cfg.retention_max_files, cfg.retention_max_child_files,
+                          cfg.child_ttl_s), (0.0, 0, 0, 0.0))
+
 
 if __name__ == "__main__":
     unittest.main()
