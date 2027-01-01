@@ -782,6 +782,53 @@ class AdvancedStep(Base):
             self.assertIn("--prefil", t)
         self.run_app(case, ctx=ctx)
 
+    def test_qwen4_drafter_is_chosen_on_the_drafting_screen(self):
+        ctx = self.ctx_with_engine()
+        ctx.settings.family = S.QWEN4_FAMILY
+        ctx.settings.model = "Compact"
+        ctx.settings.drafting = "mtp"
+        ctx._help_exe = "/engine/strata"
+        ctx._help = self.HELP + "  --draft MODE        drafting engine option (default MTP)\n"
+
+        async def case(app, pilot, ctx):
+            app.goto("advanced")
+            await pilot.pause()
+            self.assertNotIn("--draft", [item.key for item in app.screen.menu().items])
+            await press(pilot, "a")
+            await typed(pilot, "draft=dflash2")
+            await press(pilot, "enter")
+            self.assertIn("Use the Drafting step", text_of(app))
+            self.assertNotIn("--draft", ctx.settings.extra)
+            self.assertEqual(ctx.settings.drafting, "mtp")
+
+            app.goto("drafting")
+            await pilot.pause()
+            await press(pilot, "down", "enter")
+            self.assertEqual(ctx.settings.drafting, "dflash2")
+            store.save(ctx.settings, "qwen4-drafter")
+            restored = store.load("qwen4-drafter")
+            self.assertEqual(restored.drafting, "dflash2")
+            self.assertNotIn("--draft", restored.extra)
+
+            # Existing presets can contain the ignored Advanced override alongside a valid choice.
+            restored.extra["--draft"] = "off"
+            store.save(restored, "qwen4-drafter")
+            restored = store.load("qwen4-drafter")
+            legacy = make_ctx(settings=restored)
+            self.assertNotIn("--draft", [row.name for row in legacy.advanced_rows()])
+            from strata_cli.launch import runner
+            from strata_control import drafting, tune_knobs
+            base = {**ctx.base_config(), "arch": "qwen4exp_q4_lite"}
+            base["args"] = [*base["args"], "--draft-model", "draft.pack", "--mtp-draft-vocab", "vocab.bin"]
+            launch = runner.derive_config(base, restored, bool_flags=tune_knobs.BOOL_FLAGS)
+            self.assertEqual(launch["drafting"], "dflash2")
+            self.assertNotIn("--draft", launch.get("user_args", []))
+            drafting.apply(launch, backend="cuda", archs=["sm_86"])
+            argv = launch["args"]
+            self.assertEqual(argv.count("--draft"), 1)
+            self.assertEqual(argv[argv.index("--draft") + 1], "dflash2")
+        self.run_app(case, ctx=ctx)
+
     def test_add_an_environment_setting(self):
         ctx = self.ctx_with_engine()
 

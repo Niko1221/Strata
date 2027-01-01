@@ -1915,6 +1915,9 @@ class AdvancedScreen(Base):
         self.paint()
 
     def set_value(self, key: str, value: str) -> None:
+        if self.ctx.guided_draft_flag(key):
+            self.say("Use the Drafting step to choose the Qwen4 drafter.", True)
+            return
         s = self.ctx.settings
         s.extra[key] = value
         if key not in s.set_keys:
