@@ -891,7 +891,7 @@ static std::string ncx_pct_decode(const std::string& s) {
 
 #include "ncx_batch.inc"
 
-static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
+static int run_serve_ncx(Engine& e, int tmax, bool slot_cache, int max_ckpts, NcxVision* vis,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
     struct Q {
@@ -933,8 +933,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         q.cv.notify_all();
     });
     const bool batching = e.batch_slots > 1;
-    const bool slot_cache = prefix_cache;
-    if (batching) prefix_cache = false;  // per-slot prefixes replace the single-stream checkpoints
     const bool conv_on = slot_cache && conv_cache_mib > 0;
     if (conv_on) {
         conv_cache_slots = std::max(1, conv_cache_slots);
@@ -964,6 +962,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::vector<NcxCkpt> cks;
     std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
     std::vector<NcxImgSig> live_imgs;  // complete images represented in live KV
+    const bool solo_cache = slot_cache && max_ckpts > 0;
     int live_prompt_len = 0;  // prompt length of the live conversation's most recent turn (#10551)
     uint64_t clock = 0;
     const size_t conv_cache_bytes = conv_on ? (size_t)conv_cache_mib * 1048576ull : 0ull;
@@ -1063,13 +1062,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                      parked_bytes / 1048576.0, conv_cache_mib, (unsigned long long)park_evictions);
     };
     auto park_live = [&](const NcxParkedConv* protect = nullptr, bool consume_cks = false) {
-        if (!prefix_cache || !conv_on || e.pos < conv_min_tokens || live.size() < (size_t)e.pos) return;
+        if (batching || !solo_cache || !conv_on || e.pos < conv_min_tokens || live.size() < (size_t)e.pos) return;
         std::vector<NcxImgSig> cur_imgs;
         if (!imgs_at_pos((size_t)e.pos, cur_imgs)) return;
         park_conv(0, live, e.pos, cur_imgs, cks, live_prompt_len, protect ? protect->id : 0, consume_cks);
     };
     auto add_ckpt = [&](bool mtp_has_prev = true) {
-        if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
+        if (e.pos < 16 || live.size() < (size_t)e.pos) return;
         std::vector<NcxImgSig> c_imgs;
         if (!imgs_at_pos((size_t)e.pos, c_imgs)) return;
         for (auto& c : cks) {
@@ -1093,6 +1092,23 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     };
 
     NcxBatch batch(e, row, q.cancel, q.yield_for);
+    // Exclusive vision GEN and BGEN slot zero share the same KV. A solo
+    // checkpoint is usable only while that KV is still resident.
+    auto release_solo = [&](bool restore_pool) {
+        if (cks.empty()) return false;
+        cks.clear();
+        live.clear();
+        live_imgs.clear();
+        live_prompt_len = 0;
+        e.trim_slot(0, 0, restore_pool);
+        return true;
+    };
+    auto trim_solo = [&]() {
+        int keep = 0;
+        for (const auto& c : cks) keep = std::max(keep, (int)c.toks.size());
+        e.trim_slot(0, keep);
+    };
+    if (batching && solo_cache && vis) batch.reclaim_solo = [&] { return release_solo(false); };
     if (batching && conv_on) {
         batch.conv_find = [&](const std::vector<int>& ids) -> NcxBatch::ConvMatch {
             NcxBatch::ConvMatch best_m;
@@ -1275,6 +1291,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
         if (bgen) {
             if (!image_paths.empty()) { std::printf("ERR images require exclusive GEN\n"); std::fflush(stdout); continue; }
+            if (slot == 0) release_solo(true);
             e.img_active = false;
             batch.admit(slot, gen_no, q.stop_for, ids, max_new, temp, top_p, min_p, top_k, rng,
                         strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0), slot_cache);
@@ -1289,6 +1306,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         NcxParkedConv* best_parked = nullptr;
         const NcxCkpt* best_parked_ckpt = nullptr;
         const bool has_img = !image_paths.empty();
+        const bool prefix_cache = solo_cache && (!batching || has_img);
         e.img_active = false;
         std::vector<uint64_t> req_img_h, req_img_b;
         if (has_img) {
@@ -1311,7 +1329,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 if (!ncx_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) continue;
                 if (!best || pc > best->toks.size()) best = &c;
             }
-            if (conv_on) {
+            if (conv_on && !batching) {
                 for (auto& pp : parked) {
                     for (auto& c : pp->ckpts) {
                         const size_t pc = c.toks.size();
@@ -1429,8 +1447,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             has_new_img_tokens = (total_new > 0);
             e.img_active = has_new_img_tokens;
         }
-        // Exclusive GEN owns slot zero only after all image checks succeed.
-        if (batching) {
+        // Exclusive GEN takes slot zero from BGEN only after all image checks
+        // succeed. If checkpoints survive, slot zero already belongs to GEN.
+        if (batching && cks.empty()) {
             batch.park_slot(0);
             batch.discard(0);
         }
@@ -1530,7 +1549,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // If the prompt ends with trailing [THINK] (34) / [/THINK] (35) tokens (e.g. reasoning_effort=none),
         // split right before them so we save a checkpoint at [/INST]: multi-turn follow-ups omit the empty
         // thinking block on historical turns and would otherwise miss the end-of-prompt checkpoint by 1-2 tokens.
-        int pre_tail = prefix_cache && !has_new_img_tokens
+        int pre_tail = prefix_cache
             ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
         if (prefix_cache && !has_new_img_tokens && req_pin >= 16 && req_pin > reused && req_pin < n)
             pre_tail = (int)req_pin;  // #12268: one extra cut per prompt: the client's comes first
@@ -1713,7 +1732,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (mtp_live && !e.pipe_next) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev, e.d_final_h);
             o += T;
             if (o == n) e.logits(T - 1, 1);
-            if (o < n && (o % ncx::SERVE_CHECKPOINT_ROWS == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(mtp_live && have_prev); live = std::move(save); }
+            if (prefix_cache && o < n && (o % ncx::SERVE_CHECKPOINT_ROWS == 0 || o == pre_tail)) {
+                std::vector<int> save(live);
+                live.resize((size_t)o);
+                add_ckpt(mtp_live && have_prev);
+                live = std::move(save);
+            }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
@@ -1732,16 +1756,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (e.pp_on) e.pp_end();
             live.resize((size_t)o);
             prune();
-            if (batching) e.trim_slot(0);
+            if (batching) trim_solo();
             else if (e.kv_elastic) e.trim_kv_for(std::max(e.pos, (int)live.size()));
             std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
             std::fflush(stdout);
             continue;
         }
-        add_ckpt(mtp_live && have_prev);  // end of prompt
+        if (prefix_cache) add_ckpt(mtp_live && have_prev);  // end of prompt
         if (max_new == 0) {
             if (e.pp_on) e.pp_end();
-            if (batching) e.trim_slot(0);
+            if (batching) trim_solo();
             std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
             std::fflush(stdout);
@@ -1907,8 +1931,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
         if (e.pp_on) e.pp_end();
-        if (batching) e.trim_slot(0);
-        add_ckpt(mtp_live && have_prev);  // end of generation (covers the prompt and every token fed back)
+        if (prefix_cache) add_ckpt(mtp_live && have_prev);  // end of generation (covers the prompt and every token fed back)
+        if (batching) trim_solo();
         if (e.pp_on) e.pp_end();
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)

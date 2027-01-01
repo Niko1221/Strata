@@ -27,6 +27,7 @@ struct NcxBatch {
     std::function<ConvMatch(const std::vector<int>&)> conv_find;
     std::function<void(int, const std::vector<int>&, const NcxCkpt&, int, uint64_t)> conv_park;
     std::function<int(int, uint64_t, int)> conv_restore;
+    std::function<bool()> reclaim_solo;
     NcxBatchSampler sampler;
     Slot slots[NCX_MAX_SLOTS];
     int running = 0;
@@ -37,6 +38,7 @@ struct NcxBatch {
     NcxBatch(Engine& eng, std::vector<float>& row, std::atomic<uint64_t>* stop, std::atomic<uint64_t>* pause)
         : e(eng), scratch(row), cancelled(stop), yield_for(pause) {
         if (e.batch_slots > 1) e.reclaim_idle = [this](int owner) {
+            if (owner != 0 && reclaim_solo && reclaim_solo()) return true;
             // step() can run inside another slot's prefill. Neither that
             // slot nor a yielded read has an active decoder yet.
             int victim = -1;
