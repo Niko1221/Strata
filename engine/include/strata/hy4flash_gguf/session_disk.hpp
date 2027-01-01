@@ -699,7 +699,8 @@ public:
     bool save_record(const RecordLike& rec, std::string* out_path = nullptr,
                      bool* rejected_for_floor = nullptr,
                      std::vector<std::filesystem::path>* evicted_out = nullptr,
-                     bool skip_dir_supersede_scan = false) const {
+                     bool skip_dir_supersede_scan = false,
+                     const std::vector<std::filesystem::path>* extra_protected = nullptr) const {
         if (rejected_for_floor) *rejected_for_floor = false;
         if (!enabled() || rec.ids.empty() || rec.ids.size() > session_disk_detail::kMaxTokens ||
             rec.image_spans.size() > session_disk_detail::kMaxImageSpans) {
@@ -721,7 +722,7 @@ public:
                 // Try evicting oldest parked files to reclaim disk headroom before refusing.
                 const uint64_t need_free = total_bytes + min_free_bytes_;
                 const uint64_t deficit = need_free > avail ? (need_free - avail) : 0;
-                const uint64_t reclaimed = reclaim_oldest_bytes(deficit, evicted_out);
+                const uint64_t reclaimed = reclaim_oldest_bytes(deficit, evicted_out, extra_protected);
                 uint64_t avail_after = avail + reclaimed;
                 uint64_t re_avail = 0;
                 if (query_free_space(re_avail)) avail_after = re_avail;
@@ -788,6 +789,7 @@ public:
                 if (dec) break;
                 std::error_code e2;
                 if (!entry.is_regular_file(e2) || entry.path() == final_path ||
+                    is_extra_protected(entry.path(), extra_protected) ||
                     entry.path().extension() != ".stpark") continue;
                 SessionDiskMeta old_meta{};
                 std::vector<int32_t> old_ids;
@@ -806,7 +808,7 @@ public:
             }
         }
 
-        prune_disk(evicted_out, &final_path);
+        prune_disk(evicted_out, &final_path, extra_protected);
         if (out_path) *out_path = final_path.string();
         return true;
     }
@@ -940,14 +942,11 @@ public:
         return true;
     }
 
-    /// Load and fully checksum-verify a parked STHY4PK1 (v1) or STHY4PK2 (v2) session file.
-    /// Uses Linux O_DIRECT aligned reads when available (falling back cleanly to buffered I/O).
-    static bool load_verified(const std::filesystem::path& path, uint64_t expected_model_key,
-                              uint64_t expected_geom_key, uint32_t expected_kv_format,
-                              SessionDiskRecord& rec_out) {
-        session_disk_detail::RawIo io;
-        uint64_t fsz = 0;
-        if (!io.open_read_regular(path, fsz)) return false;
+    /// Load and fully checksum-verify an already-opened parked STHY4PK1 (v1) or STHY4PK2 (v2) file handle.
+    /// Holding an open handle from selection time protects the read against concurrent unlink/prune.
+    static bool load_verified_open(session_disk_detail::RawIo& io, uint64_t fsz,
+                                   uint64_t expected_model_key, uint64_t expected_geom_key,
+                                   uint32_t expected_kv_format, SessionDiskRecord& rec_out) {
         if (fsz < sizeof(SessionDiskHeader)) return false;
         const std::size_t blk = fsz <= (64u << 10) ? (64u << 10) : session_disk_detail::kIoBlockBytes;
         session_disk_detail::AlignedReader rd(io, blk);
@@ -1048,6 +1047,17 @@ public:
         return false;
     }
 
+    /// Load and fully checksum-verify a parked STHY4PK1 (v1) or STHY4PK2 (v2) session file.
+    /// Uses Linux O_DIRECT aligned reads when available (falling back cleanly to buffered I/O).
+    static bool load_verified(const std::filesystem::path& path, uint64_t expected_model_key,
+                              uint64_t expected_geom_key, uint32_t expected_kv_format,
+                              SessionDiskRecord& rec_out) {
+        session_disk_detail::RawIo io;
+        uint64_t fsz = 0;
+        if (!io.open_read_regular(path, fsz)) return false;
+        return load_verified_open(io, fsz, expected_model_key, expected_geom_key, expected_kv_format, rec_out);
+    }
+
     /// Scan `dir_` for the best verified parked session matching `(model_key, geom_key, kv_format)`
     /// whose aligned, image-span-safe shared prefix with `prompt` exceeds `min_prefix`.
     bool find_best_and_load(uint64_t model_key, uint64_t geom_key, uint32_t kv_format,
@@ -1091,9 +1101,10 @@ public:
     }
 
     /// Prune oldest `.stpark` files until count <= `max_files_` and bytes <= `max_bytes_`.
-    /// Never removes `protect_path` if provided.
+    /// Never removes `protect_path` or any path in `extra_protected`.
     std::size_t prune_disk(std::vector<std::filesystem::path>* evicted_out = nullptr,
-                           const std::filesystem::path* protect_path = nullptr) const {
+                           const std::filesystem::path* protect_path = nullptr,
+                           const std::vector<std::filesystem::path>* extra_protected = nullptr) const {
         if (dir_.empty()) return 0;
         std::error_code ec;
         if (!std::filesystem::exists(dir_, ec)) return 0;
@@ -1112,7 +1123,8 @@ public:
             const uint64_t sz = entry.file_size(e2);
             const auto mt = entry.last_write_time(e2);
             if (e2) continue;
-            const bool prot = protect_path != nullptr && entry.path() == *protect_path;
+            const bool prot = (protect_path != nullptr && entry.path() == *protect_path) ||
+                              is_extra_protected(entry.path(), extra_protected);
             items.push_back({entry.path(), mt, sz, prot});
             total += sz;
         }
@@ -1137,12 +1149,22 @@ public:
     }
 
 private:
+    static bool is_extra_protected(const std::filesystem::path& p,
+                                   const std::vector<std::filesystem::path>* extra_protected) noexcept {
+        if (extra_protected == nullptr || extra_protected->empty()) return false;
+        for (const auto& ep : *extra_protected) {
+            if (ep == p) return true;
+        }
+        return false;
+    }
+
     bool query_free_space(uint64_t& out) const {
         if (free_space_fn_) return free_space_fn_(dir_, out);
         return session_disk_detail::default_disk_free_bytes(dir_, out);
     }
 
-    uint64_t reclaim_oldest_bytes(uint64_t need_bytes, std::vector<std::filesystem::path>* evicted_out) const {
+    uint64_t reclaim_oldest_bytes(uint64_t need_bytes, std::vector<std::filesystem::path>* evicted_out,
+                                  const std::vector<std::filesystem::path>* extra_protected = nullptr) const {
         if (dir_.empty() || need_bytes == 0) return 0;
         std::error_code ec;
         struct Item {
@@ -1154,7 +1176,8 @@ private:
         for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
             if (ec) break;
             std::error_code e2;
-            if (!entry.is_regular_file(e2) || entry.path().extension() != ".stpark") continue;
+            if (!entry.is_regular_file(e2) || entry.path().extension() != ".stpark" ||
+                is_extra_protected(entry.path(), extra_protected)) continue;
             const uint64_t sz = entry.file_size(e2);
             const auto mt = entry.last_write_time(e2);
             if (!e2) items.push_back({entry.path(), mt, sz});

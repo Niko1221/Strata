@@ -21,6 +21,7 @@
 #include "strata/hy4flash_gguf/session_disk.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -29,6 +30,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -162,6 +164,7 @@ public:
         int matched_tokens = 0;
         uint64_t ram_id = 0;
         std::filesystem::path ssd_path;
+        uint64_t ssd_file_bytes = 0;
         int32_t ring_min_pos = 0;
         int stored_tokens = 0;
     };
@@ -180,6 +183,7 @@ public:
         ram_.clear();
         inflight_ram_.clear();
         ssd_index_.clear();
+        pinned_ssd_paths_.clear();
         scanned_ = false;
         scanned_model_key_ = 0;
         scanned_geom_key_ = 0;
@@ -281,8 +285,9 @@ public:
                 }
             }
         };
-        scan_ram_list(inflight_ram_);
+        // 1. Scan stable Tier-2 Host RAM before transient in-flight spills so ties prefer resident RAM.
         scan_ram_list(ram_);
+        scan_ram_list(inflight_ram_);
 
         // 2. Scan Tier-3 NVMe SSD index (lazy-adopts cross-restart .stpark files on first query).
         if (ssd_.enabled()) {
@@ -299,6 +304,7 @@ public:
                     best.matched_tokens = safe;
                     best.ram_id = 0;
                     best.ssd_path = se.path;
+                    best.ssd_file_bytes = se.file_bytes;
                     best.ring_min_pos = se.ring_min_pos;
                     best.stored_tokens = static_cast<int>(se.ids.size());
                 }
@@ -333,9 +339,51 @@ public:
         return sp ? sp.get() : nullptr;
     }
 
-    /// Mark an SSD path MRU before an unlocked `SessionDiskStore::load_verified()` so concurrent
-    /// background eviction never deletes the file being restored.
-    void pin_ssd_path_mru(const std::filesystem::path& path) { touch_ssd_index_path(path); }
+    /// Reference-counted restore pin honored by LRU eviction, C2 same-chat supersession, disk pruning,
+    /// and free-space reclamation. Also refreshes index LRU tick and filesystem mtime.
+    void pin_ssd_restore(const std::filesystem::path& path) {
+        if (path.empty()) return;
+        touch_ssd_index_path(path);
+        SessionDiskStore::touch_file(path);
+        for (auto& p : pinned_ssd_paths_) {
+            if (p.first == path) {
+                ++p.second;
+                return;
+            }
+        }
+        pinned_ssd_paths_.emplace_back(path, 1);
+    }
+
+    void unpin_ssd_restore(const std::filesystem::path& path) noexcept {
+        for (auto it = pinned_ssd_paths_.begin(); it != pinned_ssd_paths_.end(); ++it) {
+            if (it->first == path) {
+                if (--it->second <= 0) pinned_ssd_paths_.erase(it);
+                return;
+            }
+        }
+    }
+
+    bool is_ssd_pinned(const std::filesystem::path& path) const noexcept {
+        for (const auto& p : pinned_ssd_paths_) {
+            if (p.first == path && p.second > 0) return true;
+        }
+        return false;
+    }
+
+    std::vector<std::filesystem::path> pinned_ssd_snapshot() const {
+        std::vector<std::filesystem::path> out;
+        out.reserve(pinned_ssd_paths_.size());
+        for (const auto& p : pinned_ssd_paths_) {
+            if (p.second > 0) out.push_back(p.first);
+        }
+        return out;
+    }
+
+    /// Backwards-compatible MRU touch helper (prefer `pin_ssd_restore`/`unpin_ssd_restore` around unlocked reads).
+    void pin_ssd_path_mru(const std::filesystem::path& path) {
+        touch_ssd_index_path(path);
+        SessionDiskStore::touch_file(path);
+    }
 
     /// Record a failed unlocked SSD restore by dropping the bad path from the index.
     void mark_ssd_restore_failed(const std::filesystem::path& path) {
@@ -344,29 +392,50 @@ public:
     }
 
     /// Finalize an already-loaded SSD record: promote via zero-copy `shared_ptr` into Tier-2 RAM.
-    bool complete_ssd_restore(const std::filesystem::path& path, SessionDiskRecord&& rec,
-                              std::shared_ptr<const SessionPayload>& out,
-                              const RamAdmitFn& ram_admit = nullptr, uint64_t protect_ram_id = 0,
-                              DeferredSpillList* deferred_evicts = nullptr) {
-        SessionDiskStore::touch_file(path);
-        touch_ssd_index_path(path);
-        ++stats_.ssd_restores;
+    bool complete_ssd_restore_shared(const std::filesystem::path& path, std::shared_ptr<const SessionPayload> shared,
+                                     const RamAdmitFn& ram_admit = nullptr, uint64_t protect_ram_id = 0,
+                                     DeferredSpillList* deferred_evicts = nullptr,
+                                     bool allow_sync_fallback = true,
+                                     std::size_t max_defer_jobs = (std::numeric_limits<std::size_t>::max)(),
+                                     bool* need_drain_out = nullptr,
+                                     bool count_restore = true) {
+        if (need_drain_out) *need_drain_out = false;
+        if (!shared) return false;
+        if (count_restore) {
+            SessionDiskStore::touch_file(path);
+            touch_ssd_index_path(path);
+            ++stats_.ssd_restores;
+        }
 
-        auto shared = std::make_shared<SessionPayload>(SessionPayload::from_disk_record(std::move(rec)));
         if (ram_enabled()) {
             const std::size_t need = shared->memory_bytes();
             if (!touch_if_parked_in_ram(shared->ids, shared->ids.size(), shared->image_spans, shared->ring_min_pos)) {
-                if (make_ram_room(need, protect_ram_id, deferred_evicts) && (!ram_admit || ram_admit(need))) {
-                    RamEntry entry{++next_ram_id_, shared, need};
+                const bool room = make_ram_room(need, protect_ram_id, deferred_evicts,
+                                                allow_sync_fallback, max_defer_jobs, need_drain_out);
+                if (need_drain_out && *need_drain_out) {
+                    sync_counters();
+                    return false;
+                }
+                if (room && (!ram_admit || ram_admit(need))) {
+                    RamEntry entry{++next_ram_id_, std::move(shared), need};
                     ram_.push_back(std::move(entry));
                     ram_used_ += need;
                     ++stats_.ssd_promote_to_ram;
                 }
             }
         }
-        out = std::move(shared);
         sync_counters();
         return true;
+    }
+
+    /// Finalize an already-loaded SSD record: promote via zero-copy `shared_ptr` into Tier-2 RAM.
+    bool complete_ssd_restore(const std::filesystem::path& path, SessionDiskRecord&& rec,
+                              std::shared_ptr<const SessionPayload>& out,
+                              const RamAdmitFn& ram_admit = nullptr, uint64_t protect_ram_id = 0,
+                              DeferredSpillList* deferred_evicts = nullptr) {
+        auto shared = std::make_shared<SessionPayload>(SessionPayload::from_disk_record(std::move(rec)));
+        out = shared;
+        return complete_ssd_restore_shared(path, std::move(shared), ram_admit, protect_ram_id, deferred_evicts);
     }
 
     /// Zero-copy checksum-verified restore from Tier-3 SSD with shared-ownership RAM promotion.
@@ -397,40 +466,55 @@ public:
         return true;
     }
 
-    /// Park a live GPU/UMA session into Tier-2 RAM, returning evicted victims / direct spills in
-    /// `deferred_evicts` / `deferred_direct` (and retaining clean in-flight DRAM copies) instead of
-    /// blocking the caller on synchronous NVMe I/O.
-    ParkOutcome park_defer_evicts(SessionPayload&& payload, uint64_t protect_ram_id,
-                                  const RamAdmitFn& ram_admit, DeferredSpillList& deferred_evicts,
-                                  std::pair<uint64_t, std::shared_ptr<const SessionPayload>>& deferred_direct) {
+    /// Shared-ownership variant of `park_defer_evicts` supporting bounded batch sizes and strict
+    /// async-writer serialization (`allow_sync_fallback = false` sets `*need_drain_out = true` instead
+    /// of executing a concurrent synchronous SSD save while `AsyncSessionSpillWriter` is running).
+    ParkOutcome park_shared_defer_evicts(std::shared_ptr<const SessionPayload> shared, uint64_t protect_ram_id,
+                                         const RamAdmitFn& ram_admit, DeferredSpillList& deferred_evicts,
+                                         std::pair<uint64_t, std::shared_ptr<const SessionPayload>>& deferred_direct,
+                                         bool allow_sync_fallback = true,
+                                         std::size_t max_defer_jobs = (std::numeric_limits<std::size_t>::max)(),
+                                         bool* need_drain_out = nullptr) {
+        if (need_drain_out) *need_drain_out = false;
         deferred_direct = {0, nullptr};
-        if (payload.ids.empty() || !enabled()) return ParkOutcome::Skipped;
-        const std::size_t need = payload.memory_bytes();
+        if (!shared || shared->ids.empty() || !enabled()) return ParkOutcome::Skipped;
+        const std::size_t need = shared->memory_bytes();
 
-        if (touch_if_parked_in_ram(payload.ids, payload.ids.size(), payload.image_spans,
-                                   payload.ring_min_pos, protect_ram_id)) {
+        if (touch_if_parked_in_ram(shared->ids, shared->ids.size(), shared->image_spans,
+                                   shared->ring_min_pos, protect_ram_id)) {
             return ParkOutcome::AlreadyParked;
         }
 
-        auto shared = std::make_shared<SessionPayload>(std::move(payload));
-        if (ram_enabled() && make_ram_room(need, protect_ram_id, &deferred_evicts) &&
-            (!ram_admit || ram_admit(need))) {
-            RamEntry entry{++next_ram_id_, std::move(shared), need};
-            ram_.push_back(std::move(entry));
-            ram_used_ += need;
-            ++stats_.ram_parks;
-            sync_counters();
-            return ParkOutcome::ParkedRam;
+        if (ram_enabled()) {
+            const bool room = make_ram_room(need, protect_ram_id, &deferred_evicts,
+                                            allow_sync_fallback, max_defer_jobs, need_drain_out);
+            if (need_drain_out && *need_drain_out) {
+                sync_counters();
+                return ParkOutcome::Skipped;
+            }
+            if (room && (!ram_admit || ram_admit(need))) {
+                RamEntry entry{++next_ram_id_, std::move(shared), need};
+                ram_.push_back(std::move(entry));
+                ram_used_ += need;
+                ++stats_.ram_parks;
+                sync_counters();
+                return ParkOutcome::ParkedRam;
+            }
         }
 
         if (ssd_.enabled()) {
-            if (can_defer_spill(need)) {
+            if (deferred_evicts.size() < max_defer_jobs && can_defer_spill(need)) {
                 const uint64_t inflight_id = ++next_ram_id_;
                 inflight_ram_.push_back(RamEntry{inflight_id, shared, need});
                 inflight_ram_bytes_ += need;
                 deferred_direct = {inflight_id, std::move(shared)};
                 sync_counters();
                 return ParkOutcome::SpilledDirectSsd;
+            }
+            if (!allow_sync_fallback) {
+                if (need_drain_out) *need_drain_out = true;
+                sync_counters();
+                return ParkOutcome::Skipped;
             }
             if (spill_payload_to_ssd(*shared)) {
                 ++stats_.ssd_direct_parks;
@@ -440,6 +524,25 @@ public:
         }
         sync_counters();
         return ParkOutcome::Skipped;
+    }
+
+    /// Park a live GPU/UMA session into Tier-2 RAM, returning evicted victims / direct spills in
+    /// `deferred_evicts` / `deferred_direct` (and retaining clean in-flight DRAM copies) instead of
+    /// blocking the caller on synchronous NVMe I/O.
+    ParkOutcome park_defer_evicts(SessionPayload&& payload, uint64_t protect_ram_id,
+                                  const RamAdmitFn& ram_admit, DeferredSpillList& deferred_evicts,
+                                  std::pair<uint64_t, std::shared_ptr<const SessionPayload>>& deferred_direct,
+                                  bool allow_sync_fallback = true,
+                                  std::size_t max_defer_jobs = (std::numeric_limits<std::size_t>::max)(),
+                                  bool* need_drain_out = nullptr) {
+        if (payload.ids.empty() || !enabled()) {
+            if (need_drain_out) *need_drain_out = false;
+            deferred_direct = {0, nullptr};
+            return ParkOutcome::Skipped;
+        }
+        return park_shared_defer_evicts(std::make_shared<SessionPayload>(std::move(payload)),
+                                        protect_ram_id, ram_admit, deferred_evicts, deferred_direct,
+                                        allow_sync_fallback, max_defer_jobs, need_drain_out);
     }
 
     /// Park a live GPU/UMA session into Tier-2 RAM with true LRU -> Tier-3 SSD spill-on-eviction cascade.
@@ -487,11 +590,20 @@ public:
         }
     }
 
+    /// Always allows at least 1 in-flight spill when idle so progress never stalls even when a single
+    /// payload exceeds half of `ram_budget_` (peak DRAM is therefore bounded by `ram_budget_ + 1 payload`).
     bool can_defer_spill(std::size_t extra_bytes) const noexcept {
         if (inflight_ram_.empty()) return true;
         if (ram_budget_ == 0 || extra_bytes > ram_budget_) return false;
         const std::size_t total = ram_used_ + inflight_ram_bytes_;
         return total <= ram_budget_ && extra_bytes <= ram_budget_ - total;
+    }
+
+    bool contains_ram_id(uint64_t ram_id) const noexcept {
+        if (ram_id == 0) return false;
+        for (const auto& e : ram_) if (e.id == ram_id) return true;
+        for (const auto& e : inflight_ram_) if (e.id == ram_id) return true;
+        return false;
     }
 
     std::size_t inflight_ram_count() const noexcept { return inflight_ram_.size(); }
@@ -535,7 +647,11 @@ private:
 
     /// Evict oldest non-protected Tier-2 RAM entries until `need` fits in `(ram_max_slots_, ram_budget_)`.
     /// Every evicted RAM victim spills cleanly to Tier-3 SSD instead of being dropped!
-    bool make_ram_room(std::size_t need, uint64_t protect_ram_id, DeferredSpillList* deferred_evicts = nullptr) {
+    bool make_ram_room(std::size_t need, uint64_t protect_ram_id, DeferredSpillList* deferred_evicts = nullptr,
+                       bool allow_sync_fallback = true,
+                       std::size_t max_defer_jobs = (std::numeric_limits<std::size_t>::max)(),
+                       bool* need_drain_out = nullptr) {
+        if (need_drain_out) *need_drain_out = false;
         if (!ram_enabled()) return false;
         std::size_t protected_bytes = 0;
         std::size_t protected_count = 0;
@@ -561,10 +677,14 @@ private:
             if (victim == ram_.end()) return false;
 
             if (ssd_.enabled()) {
-                if (deferred_evicts != nullptr && can_defer_spill(victim->bytes)) {
+                if (deferred_evicts != nullptr && deferred_evicts->size() < max_defer_jobs &&
+                    can_defer_spill(victim->bytes)) {
                     deferred_evicts->emplace_back(victim->id, victim->payload);
                     inflight_ram_.push_back(RamEntry{victim->id, victim->payload, victim->bytes});
                     inflight_ram_bytes_ += victim->bytes;
+                } else if (deferred_evicts != nullptr && !allow_sync_fallback) {
+                    if (need_drain_out) *need_drain_out = true;
+                    return false;
                 } else if (spill_payload_to_ssd(*victim->payload)) {
                     ++stats_.ram_evict_to_ssd;
                 } else {
@@ -580,8 +700,11 @@ private:
     }
 
 public:
-    /// Phase 1 (locked): scan SSD index and enforce LRU capacity before an unlocked `execute_ssd_write()`.
-    bool prepare_ssd_write(const SessionPayload& payload) {
+    /// Phase 1 (locked): scan SSD index, snapshot active restore pins, and enforce LRU capacity before
+    /// an unlocked `execute_ssd_write()`.
+    bool prepare_ssd_write(const SessionPayload& payload,
+                           std::vector<std::filesystem::path>* protected_out = nullptr) {
+        if (protected_out) protected_out->clear();
         if (!ssd_.enabled() || payload.ids.empty()) return false;
         ensure_ssd_scanned(payload.model_key, payload.geometry_key, payload.kv_format);
 
@@ -603,7 +726,7 @@ public:
                 (cur_bytes - target_existing + need_disk > ssd_.max_bytes()))) {
             auto oldest = ssd_index_.end();
             for (auto it = ssd_index_.begin(); it != ssd_index_.end(); ++it) {
-                if (it->path == target_path) continue;
+                if (it->path == target_path || is_ssd_pinned(it->path)) continue;
                 if (oldest == ssd_index_.end() || it->lru_tick < oldest->lru_tick) oldest = it;
             }
             if (oldest == ssd_index_.end()) break;
@@ -613,14 +736,16 @@ public:
             ssd_index_.erase(oldest);
             ++stats_.ssd_evictions;
         }
+        if (protected_out) *protected_out = pinned_ssd_snapshot();
         return true;
     }
 
     /// Phase 2 (UNLOCKED): write `SessionPayload` directly to SSD with zero copy and no directory scan.
     bool execute_ssd_write(const SessionPayload& payload, std::string& out_path_str,
-                           bool& floor_rejected, std::vector<std::filesystem::path>& fs_evicted) const {
+                           bool& floor_rejected, std::vector<std::filesystem::path>& fs_evicted,
+                           const std::vector<std::filesystem::path>* protected_paths = nullptr) const {
         return ssd_.save_record(payload, &out_path_str, &floor_rejected, &fs_evicted,
-                                /*skip_dir_supersede_scan=*/true);
+                                /*skip_dir_supersede_scan=*/true, protected_paths);
     }
 
     /// Phase 3 (locked): commit SSD index metadata, supersede older same-chat prefixes, and release
@@ -643,13 +768,20 @@ public:
         const std::filesystem::path final_path(out_path_str);
         std::error_code ec;
         const uint64_t fsz = std::filesystem::file_size(final_path, ec);
-        const uint64_t actual_bytes = ec ? SessionDiskStore::serialized_bytes(payload) : fsz;
+        if (ec) {
+            // Published file disappeared before commit: never insert a ghost entry into ssd_index_.
+            remove_ssd_index_path(final_path);
+            if (count_evict_to_ssd) ++stats_.ram_evict_dropped;
+            sync_counters();
+            return false;
+        }
+        const uint64_t actual_bytes = fsz;
 
         // C2: Replace superseded older SSD files from the SAME chat (strict prefix of payload.ids
-        // with matching image spans) so multi-turn agent loops keep 1 latest file per chat instead
-        // of accumulating tens of GB of older turn snapshots.
+        // with matching image spans) unless pinned by an active restore.
         for (auto it = ssd_index_.begin(); it != ssd_index_.end();) {
             if (it->path != final_path &&
+                !is_ssd_pinned(it->path) &&
                 it->model_key == payload.model_key &&
                 it->geometry_key == payload.geometry_key &&
                 it->kv_format == payload.kv_format &&
@@ -705,11 +837,12 @@ public:
 
 private:
     bool spill_payload_to_ssd(const SessionPayload& payload) {
-        if (!prepare_ssd_write(payload)) return false;
+        std::vector<std::filesystem::path> protected_paths;
+        if (!prepare_ssd_write(payload, &protected_paths)) return false;
         std::string out_path_str;
         bool floor_rejected = false;
         std::vector<std::filesystem::path> fs_evicted;
-        const bool ok = execute_ssd_write(payload, out_path_str, floor_rejected, fs_evicted);
+        const bool ok = execute_ssd_write(payload, out_path_str, floor_rejected, fs_evicted, &protected_paths);
         return commit_ssd_write(payload, ok, out_path_str, floor_rejected, fs_evicted);
     }
 
@@ -811,6 +944,7 @@ private:
 
     SessionDiskStore ssd_;
     std::vector<SsdIndexEntry> ssd_index_;
+    std::vector<std::pair<std::filesystem::path, int>> pinned_ssd_paths_;
     uint64_t ssd_tick_ = 0;
     bool scanned_ = false;
     uint64_t scanned_model_key_ = 0;
@@ -848,12 +982,15 @@ public:
             stop_ = false;
             flush_now_ = false;
             busy_ = false;
+            active_detached_ = false;
             urgent_.clear();
             pending_.reset();
             queued_urgent_bytes_ = 0;
+            queued_untracked_bytes_ = 0;
             pending_debounce_bytes_ = 0;
             active_write_bytes_ = 0;
             active_untracked_bytes_ = 0;
+            waiting_producers_ = 0;
         }
         thread_ = std::thread([this] { worker_loop(); });
     }
@@ -867,6 +1004,7 @@ public:
                 flush_now_ = true;
             }
             cv_.notify_all();
+            wait_cv_.notify_all();
             thread_.join();
         }
     }
@@ -879,7 +1017,8 @@ public:
     }
 
     /// Block the producer (without holding `tier_mu_`) while resident RAM + queued + active write payloads
-    /// would exceed the configured RAM budget or urgent queue cap. Always permits at least 1 write when idle.
+    /// would exceed the configured RAM budget or urgent queue cap. Always permits at least 1 write when idle
+    /// (so peak transient DRAM is bounded by `ram_budget_ + 1 payload`).
     void wait_for_write_budget(std::size_t incoming_bytes, std::size_t resident_ram_bytes = 0) {
         if (!thread_.joinable()) return;
         std::unique_lock<std::mutex> lk(bg_mu_);
@@ -894,11 +1033,63 @@ public:
             return live <= ram_budget_ - resident_ram_bytes &&
                    incoming_bytes <= (ram_budget_ - resident_ram_bytes) - live;
         };
-        if (!within_budget() && pending_.has_value() && !flush_now_) {
-            flush_now_ = true;
-            cv_.notify_all();
+        if (!within_budget()) {
+            if (pending_.has_value() && !flush_now_) {
+                flush_now_ = true;
+                cv_.notify_all();
+            }
+            ++waiting_producers_;
+            wait_cv_.notify_all();
+            cv_.wait(lk, within_budget);
+            --waiting_producers_;
         }
-        cv_.wait(lk, within_budget);
+    }
+
+    /// Wait until at least one producer is actively blocked inside `wait_for_write_budget()` (for deterministic tests).
+    void wait_until_producer_blocked() const {
+        std::unique_lock<std::mutex> lk(bg_mu_);
+        wait_cv_.wait(lk, [&] { return waiting_producers_ > 0 || stop_; });
+    }
+
+    /// Remaining urgent queue slots available before reaching `kMaxUrgentJobs` (safe to query outside `tier_mu_`).
+    std::size_t available_urgent_slots() const {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        return urgent_.size() < kMaxUrgentJobs ? (kMaxUrgentJobs - urgent_.size()) : 0;
+    }
+
+    /// Serialize an explicit synchronous direct SSD save through the single worker thread so no
+    /// foreground write can ever race an in-flight unlocked `execute_ssd_write()`.
+    bool write_sync_direct(std::shared_ptr<const SessionPayload> payload) {
+        if (!thread_.joinable() || !payload) return false;
+        auto done_flag = std::make_shared<std::atomic<int>>(0);
+        const std::size_t bytes = payload->memory_bytes();
+        {
+            std::lock_guard<std::mutex> lk(bg_mu_);
+            queued_urgent_bytes_ += bytes;
+            queued_untracked_bytes_ += bytes;
+            urgent_.push_back(Job{std::move(payload), 0, bytes, /*is_evict=*/false, done_flag});
+        }
+        cv_.notify_all();
+        std::unique_lock<std::mutex> lk(bg_mu_);
+        cv_.wait(lk, [&] { return done_flag->load(std::memory_order_acquire) != 0 || stop_; });
+        return done_flag->load(std::memory_order_acquire) == 1;
+    }
+
+    /// Detach all queued and active urgent jobs from `Session3TierManager::inflight_ram_` accounting
+    /// (called before `tier_.clear_ram()`) so `untracked_write_bytes()` keeps reporting their RAM until written.
+    void detach_inflight_ids() {
+        if (!thread_.joinable()) return;
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        for (auto& j : urgent_) {
+            if (j.inflight_id != 0) {
+                j.inflight_id = 0;
+                queued_untracked_bytes_ += j.bytes;
+            }
+        }
+        if (busy_ && !active_detached_ && active_untracked_bytes_ == 0 && active_write_bytes_ > 0) {
+            active_detached_ = true;
+            active_untracked_bytes_ = active_write_bytes_;
+        }
     }
 
     void enqueue_urgent(Session3TierManager::DeferredSpillList& evicts,
@@ -909,13 +1100,19 @@ public:
             for (auto& ev : evicts) {
                 if (!ev.second) continue;
                 const std::size_t bytes = ev.second->memory_bytes();
+                urgent_.push_back(Job{ev.second, ev.first, bytes, /*is_evict=*/true, nullptr});
                 queued_urgent_bytes_ += bytes;
-                urgent_.push_back(Job{std::move(ev.second), ev.first, bytes, /*is_evict=*/true});
+                if (ev.first == 0) queued_untracked_bytes_ += bytes;
+                ev.first = 0;
+                ev.second.reset();
             }
             if (direct_spill != nullptr && direct_spill->second) {
                 const std::size_t bytes = direct_spill->second->memory_bytes();
+                urgent_.push_back(Job{direct_spill->second, direct_spill->first, bytes, /*is_evict=*/false, nullptr});
                 queued_urgent_bytes_ += bytes;
-                urgent_.push_back(Job{std::move(direct_spill->second), direct_spill->first, bytes, /*is_evict=*/false});
+                if (direct_spill->first == 0) queued_untracked_bytes_ += bytes;
+                direct_spill->first = 0;
+                direct_spill->second.reset();
             }
         }
         cv_.notify_all();
@@ -927,7 +1124,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(bg_mu_);
             pending_debounce_bytes_ = bytes;
-            pending_ = Job{std::move(payload), 0, bytes, /*is_evict=*/false};
+            pending_ = Job{std::move(payload), 0, bytes, /*is_evict=*/false, nullptr};
             due_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(debounce_ms_);
             flush_now_ = (debounce_ms_ == 0);
         }
@@ -960,10 +1157,11 @@ public:
         return queued_urgent_bytes_ + pending_debounce_bytes_ + active_write_bytes_;
     }
 
-    /// Bytes held by debounced (`inflight_id == 0`) jobs not tracked in `Session3TierManager::inflight_ram_`.
+    /// Bytes held by jobs (`inflight_id == 0`, including debounced, sync-direct, and post-clear detached jobs)
+    /// not tracked in `Session3TierManager::inflight_ram_`.
     std::size_t untracked_write_bytes() const {
         std::lock_guard<std::mutex> lk(bg_mu_);
-        return pending_debounce_bytes_ + active_untracked_bytes_;
+        return pending_debounce_bytes_ + queued_untracked_bytes_ + active_untracked_bytes_;
     }
 
     std::size_t urgent_queue_size() const {
@@ -977,9 +1175,23 @@ private:
         uint64_t inflight_id = 0;
         std::size_t bytes = 0;
         bool is_evict = false;
+        std::shared_ptr<std::atomic<int>> done_flag;
     };
 
     void worker_loop() {
+        auto pop_urgent_locked = [&]() -> std::optional<Job> {
+            std::optional<Job> j = std::move(urgent_.front());
+            urgent_.pop_front();
+            queued_urgent_bytes_ = (queued_urgent_bytes_ >= j->bytes) ? (queued_urgent_bytes_ - j->bytes) : 0;
+            if (j->inflight_id == 0) {
+                queued_untracked_bytes_ = (queued_untracked_bytes_ >= j->bytes) ? (queued_untracked_bytes_ - j->bytes) : 0;
+            }
+            active_write_bytes_ = j->bytes;
+            active_untracked_bytes_ = (j->inflight_id == 0) ? j->bytes : 0;
+            active_detached_ = false;
+            busy_ = true;
+            return j;
+        };
         for (;;) {
             std::optional<Job> job;
             BeforeExecuteHook hook;
@@ -988,12 +1200,7 @@ private:
                 std::unique_lock<std::mutex> lk(bg_mu_);
                 cv_.wait(lk, [&] { return stop_ || !urgent_.empty() || pending_.has_value(); });
                 if (!urgent_.empty()) {
-                    job = std::move(urgent_.front());
-                    urgent_.pop_front();
-                    queued_urgent_bytes_ = (queued_urgent_bytes_ >= job->bytes) ? (queued_urgent_bytes_ - job->bytes) : 0;
-                    active_write_bytes_ = job->bytes;
-                    active_untracked_bytes_ = (job->inflight_id == 0) ? job->bytes : 0;
-                    busy_ = true;
+                    job = pop_urgent_locked();
                     hook = before_exec_hook_;
                     on_commit = on_commit_;
                 } else {
@@ -1004,12 +1211,7 @@ private:
                         cv_.wait_until(lk, due_);
                     }
                     if (!urgent_.empty()) {
-                        job = std::move(urgent_.front());
-                        urgent_.pop_front();
-                        queued_urgent_bytes_ = (queued_urgent_bytes_ >= job->bytes) ? (queued_urgent_bytes_ - job->bytes) : 0;
-                        active_write_bytes_ = job->bytes;
-                        active_untracked_bytes_ = (job->inflight_id == 0) ? job->bytes : 0;
-                        busy_ = true;
+                        job = pop_urgent_locked();
                         hook = before_exec_hook_;
                         on_commit = on_commit_;
                     } else if (pending_.has_value()) {
@@ -1019,6 +1221,7 @@ private:
                         flush_now_ = false;
                         active_write_bytes_ = job->bytes;
                         active_untracked_bytes_ = (job->inflight_id == 0) ? job->bytes : 0;
+                        active_detached_ = false;
                         busy_ = true;
                         hook = before_exec_hook_;
                         on_commit = on_commit_;
@@ -1029,30 +1232,47 @@ private:
                 }
             }
             if (job.has_value() && job->payload) {
+                bool committed = false;
                 try {
                     if (hook) hook(*job->payload, job->inflight_id);
                     bool prepared = false;
+                    std::vector<std::filesystem::path> protected_paths;
                     {
                         std::lock_guard<std::mutex> tlk(tier_mu_);
-                        prepared = tier_.prepare_ssd_write(*job->payload);
+                        prepared = tier_.prepare_ssd_write(*job->payload, &protected_paths);
                     }
                     std::string out_path;
                     bool floor_rej = false;
                     std::vector<std::filesystem::path> fs_evicted;
-                    const bool ok = prepared && tier_.execute_ssd_write(*job->payload, out_path, floor_rej, fs_evicted);
+                    const bool ok = prepared && tier_.execute_ssd_write(*job->payload, out_path, floor_rej,
+                                                                        fs_evicted, &protected_paths);
+                    uint64_t commit_inflight = job->inflight_id;
+                    if (commit_inflight != 0) {
+                        std::lock_guard<std::mutex> lk(bg_mu_);
+                        if (active_detached_) commit_inflight = 0;
+                    }
                     {
                         std::lock_guard<std::mutex> tlk(tier_mu_);
-                        if (tier_.commit_ssd_write(*job->payload, ok, out_path, floor_rej, fs_evicted,
-                                                   !job->is_evict, job->is_evict, job->inflight_id)) {
-                            if (on_commit) on_commit(job->is_evict, static_cast<int>(job->payload->ids.size()));
+                        committed = tier_.commit_ssd_write(*job->payload, ok, out_path, floor_rej, fs_evicted,
+                                                           !job->is_evict, job->is_evict, commit_inflight);
+                        if (committed && on_commit) {
+                            on_commit(job->is_evict, static_cast<int>(job->payload->ids.size()));
                         }
                     }
                 } catch (const std::exception& e) {
-                    if (job->inflight_id != 0) {
+                    uint64_t commit_inflight = job->inflight_id;
+                    if (commit_inflight != 0) {
+                        std::lock_guard<std::mutex> lk(bg_mu_);
+                        if (active_detached_) commit_inflight = 0;
+                    }
+                    if (commit_inflight != 0) {
                         std::lock_guard<std::mutex> tlk(tier_mu_);
-                        tier_.complete_inflight_evict(job->inflight_id);
+                        tier_.complete_inflight_evict(commit_inflight);
                     }
                     std::fprintf(stderr, "hy4-flash async session save failed: %s\n", e.what());
+                }
+                if (job->done_flag) {
+                    job->done_flag->store(committed ? 1 : -1, std::memory_order_release);
                 }
                 job.reset();
             }
@@ -1060,6 +1280,7 @@ private:
                 std::lock_guard<std::mutex> lk(bg_mu_);
                 active_write_bytes_ = 0;
                 active_untracked_bytes_ = 0;
+                active_detached_ = false;
                 busy_ = false;
             }
             cv_.notify_all();
@@ -1070,19 +1291,23 @@ private:
     Session3TierManager& tier_;
 
     mutable std::mutex bg_mu_;
-    std::condition_variable cv_;
+    mutable std::condition_variable cv_;
+    mutable std::condition_variable wait_cv_;
     std::deque<Job> urgent_;
     std::optional<Job> pending_;
     std::chrono::steady_clock::time_point due_{};
     std::size_t ram_budget_ = 0;
     std::size_t queued_urgent_bytes_ = 0;
+    std::size_t queued_untracked_bytes_ = 0;
     std::size_t pending_debounce_bytes_ = 0;
     std::size_t active_write_bytes_ = 0;
     std::size_t active_untracked_bytes_ = 0;
+    std::size_t waiting_producers_ = 0;
     int debounce_ms_ = 1500;
     bool flush_now_ = false;
     bool stop_ = false;
     bool busy_ = false;
+    bool active_detached_ = false;
     CommitCallback on_commit_;
     BeforeExecuteHook before_exec_hook_;
     std::thread thread_;

@@ -346,6 +346,7 @@ void ConversationCache::event_locked(const char* name, int tokens) const {
 
 void ConversationCache::clear() {
     cancel_pending_background_save();
+    bg_writer_.detach_inflight_ids();
     prompt_ckpt_.clear();
     system_ckpt_.clear();
     std::lock_guard<std::mutex> tlk(tier_mu_);
@@ -578,9 +579,45 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         return swa_can_reuse(*s.cache, rmin, stored_len, target_len);
     };
     Session3TierManager::Match match;
+    std::shared_ptr<const SessionPayload> ram_donor;
+    session_disk_detail::RawIo ssd_open_io;
+    uint64_t ssd_open_fsz = 0;
+    std::filesystem::path pinned_ssd_path;
+    struct SsdPinGuard {
+        std::mutex& mu;
+        Session3TierManager& mgr;
+        std::filesystem::path& path;
+        ~SsdPinGuard() {
+            if (!path.empty()) {
+                std::lock_guard<std::mutex> tlk(mu);
+                mgr.unpin_ssd_restore(path);
+                path.clear();
+            }
+        }
+    } ssd_pin_guard{tier_mu_, tier_, pinned_ssd_path};
     {
         std::lock_guard<std::mutex> tlk(tier_mu_);
-        match = tier_.find_best(mkey, gkey, kvfmt, prompt, prompt_spans, group, best, swa_check);
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            match = tier_.find_best(mkey, gkey, kvfmt, prompt, prompt_spans, group, best, swa_check);
+            if (match.tier == Session3TierManager::Tier::Ram) {
+                // Acquire shared ownership under tier_mu_ so an in-flight spill commit cannot drop the donor.
+                ram_donor = tier_.restore_ram_shared(match.ram_id);
+                break;
+            }
+            if (match.tier == Session3TierManager::Tier::Ssd) {
+                // Acquire BOTH a restore pin and an open file handle under tier_mu_ so concurrent eviction,
+                // C2 supersession, or disk-floor reclamation cannot delete the donor before we read it.
+                if (ssd_open_io.open_read_regular(match.ssd_path, ssd_open_fsz)) {
+                    tier_.pin_ssd_restore(match.ssd_path);
+                    pinned_ssd_path = match.ssd_path;
+                    break;
+                }
+                tier_.mark_ssd_restore_failed(match.ssd_path);
+                match = Session3TierManager::Match{};
+                continue;
+            }
+            break;
+        }
     }
     const bool have_donor = (match.tier != Session3TierManager::Tier::None);
     if (have_donor) {
@@ -641,40 +678,93 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
 
     // Step 1: Park live GPU conversation into Tier-2 RAM (throttling before capture if SSD writes lag budget).
     if (capture > 0) {
+        Session3TierManager::DeferredSpillList deferred_evicts;
+        std::pair<uint64_t, std::shared_ptr<const SessionPayload>> deferred_direct{0, nullptr};
+        auto cleanup_unqueued_inflight = [&]() {
+            if (deferred_evicts.empty() && deferred_direct.first == 0) return;
+            std::lock_guard<std::mutex> tlk(tier_mu_);
+            for (const auto& ev : deferred_evicts) {
+                if (ev.first != 0) tier_.complete_inflight_evict(ev.first);
+            }
+            if (deferred_direct.first != 0) tier_.complete_inflight_evict(deferred_direct.first);
+            deferred_evicts.clear();
+            deferred_direct = {0, nullptr};
+        };
         try {
             const size_t est_bytes = size_t(capture) * sizeof(int32_t) +
                                      size_t(capture / group) * group_bytes + ring_bytes;
-            size_t resident_now = 0;
-            {
+            auto resident_with_detached_donor = [&]() -> size_t {
                 std::lock_guard<std::mutex> tlk(tier_mu_);
-                resident_now = tier_.ram_resident_bytes();
-            }
-            bg_writer_.wait_for_write_budget(est_bytes, resident_now);
+                size_t r = tier_.ram_resident_bytes();
+                if (ram_donor && !tier_.contains_ram_id(match.ram_id)) r += ram_donor->memory_bytes();
+                return r;
+            };
+            bg_writer_.wait_for_write_budget(est_bytes, resident_with_detached_donor());
             SessionPayload captured;
             capture_device_payload(s, regions, ring_regions, live, live_images,
                                    capture, group, live_ring_min, live_rope_delta,
                                    group_bytes, ring_bytes, captured);
-            Session3TierManager::DeferredSpillList deferred_evicts;
-            std::pair<uint64_t, std::shared_ptr<const SessionPayload>> deferred_direct;
-            Session3TierManager::ParkOutcome outcome = Session3TierManager::ParkOutcome::Skipped;
-            {
-                std::lock_guard<std::mutex> tlk(tier_mu_);
-                if (bg_writer_.running()) {
-                    outcome = tier_.park_defer_evicts(std::move(captured), protect_ram_id, ram_admit,
-                                                      deferred_evicts, deferred_direct);
-                } else {
-                    outcome = tier_.park(std::move(captured), protect_ram_id, ram_admit);
+            if (bg_writer_.running()) {
+                auto shared_cap = std::make_shared<SessionPayload>(std::move(captured));
+                const size_t cap_bytes = shared_cap->memory_bytes();
+                Session3TierManager::ParkOutcome outcome = Session3TierManager::ParkOutcome::Skipped;
+                bool flushed_empty = false;
+                for (;;) {
+                    const size_t avail_slots = bg_writer_.available_urgent_slots();
+                    if (avail_slots == 0) {
+                        bg_writer_.wait_for_write_budget(cap_bytes, resident_with_detached_donor());
+                        continue;
+                    }
+                    bool need_drain = false;
+                    bool direct_queued = false;
+                    {
+                        std::lock_guard<std::mutex> tlk(tier_mu_);
+                        outcome = tier_.park_shared_defer_evicts(
+                            shared_cap, protect_ram_id, ram_admit, deferred_evicts, deferred_direct,
+                            /*allow_sync_fallback=*/false, avail_slots, &need_drain);
+                        direct_queued = (deferred_direct.second != nullptr);
+                        if (!need_drain) {
+                            if (outcome == Session3TierManager::ParkOutcome::ParkedRam) {
+                                event_locked("parked-ram", capture);
+                            } else if (outcome == Session3TierManager::ParkOutcome::SpilledDirectSsd) {
+                                event_locked(direct_queued ? "queued-ssd-direct" : "parked-ssd-direct", capture);
+                            } else if (outcome == Session3TierManager::ParkOutcome::Skipped) {
+                                event_locked("skipped", capture);
+                            }
+                        }
+                    }
+                    const bool had_batch = !deferred_evicts.empty() || deferred_direct.second != nullptr;
+                    bg_writer_.enqueue_urgent(deferred_evicts, &deferred_direct);
+                    deferred_evicts.clear();
+                    deferred_direct = {0, nullptr};
+                    if (!need_drain) break;
+                    // Release tier_mu_ and let the sole background writer drain before retrying eviction/spill.
+                    if (!had_batch) {
+                        if (flushed_empty) {
+                            std::lock_guard<std::mutex> tlk(tier_mu_);
+                            event_locked("skipped", capture);
+                            break;
+                        }
+                        bg_writer_.flush();
+                        flushed_empty = true;
+                    } else {
+                        flushed_empty = false;
+                        bg_writer_.wait_for_write_budget(cap_bytes, resident_with_detached_donor());
+                    }
                 }
+            } else {
+                std::lock_guard<std::mutex> tlk(tier_mu_);
+                const auto outcome = tier_.park(std::move(captured), protect_ram_id, ram_admit);
                 if (outcome == Session3TierManager::ParkOutcome::ParkedRam) {
                     event_locked("parked-ram", capture);
                 } else if (outcome == Session3TierManager::ParkOutcome::SpilledDirectSsd) {
-                    event_locked(deferred_direct.second ? "queued-ssd-direct" : "parked-ssd-direct", capture);
+                    event_locked("parked-ssd-direct", capture);
                 } else if (outcome == Session3TierManager::ParkOutcome::Skipped) {
                     event_locked("skipped", capture);
                 }
             }
-            bg_writer_.enqueue_urgent(deferred_evicts, &deferred_direct);
         } catch (const std::bad_alloc&) {
+            cleanup_unqueued_inflight();
             std::lock_guard<std::mutex> tlk(tier_mu_);
             event_locked("skipped", capture);
         }
@@ -682,38 +772,93 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
 
     // Step 2: Restore winning donor (zero-copy shared_ptr from Tier-2 RAM, or unlocked Tier-3 SSD load).
     if (match.tier == Session3TierManager::Tier::Ssd) {
-        {
-            std::lock_guard<std::mutex> tlk(tier_mu_);
-            tier_.pin_ssd_path_mru(match.ssd_path);
-        }
-        SessionDiskRecord rec;
-        const bool read_ok = SessionDiskStore::load_verified(match.ssd_path, mkey, gkey, kvfmt, rec);
-        if (read_ok && bg_writer_.running()) {
-            const size_t rec_bytes = rec.ids.size() * sizeof(int32_t) +
-                                     rec.image_spans.size() * sizeof(SessionImageSpan) +
-                                     rec.rows.size() + rec.rings.size() +
-                                     rec.heat.size() * sizeof(uint16_t) + rec.meta.size();
+        if (bg_writer_.running()) {
+            // Throttle BEFORE allocating the full SessionDiskRecord using verified file size.
             size_t resident_now = 0;
             {
                 std::lock_guard<std::mutex> tlk(tier_mu_);
                 resident_now = tier_.ram_resident_bytes();
             }
-            bg_writer_.wait_for_write_budget(rec_bytes, resident_now);
+            bg_writer_.wait_for_write_budget(static_cast<size_t>(ssd_open_fsz), resident_now);
+        }
+        SessionDiskRecord rec;
+        const bool read_ok = SessionDiskStore::load_verified_open(
+            ssd_open_io, ssd_open_fsz, mkey, gkey, kvfmt, rec);
+        ssd_open_io.close();
+        if (!pinned_ssd_path.empty()) {
+            std::lock_guard<std::mutex> tlk(tier_mu_);
+            tier_.unpin_ssd_restore(pinned_ssd_path);
+            pinned_ssd_path.clear();
         }
         std::shared_ptr<const SessionPayload> disk_donor;
-        Session3TierManager::DeferredSpillList deferred_evicts;
         bool loaded_ssd = false;
-        {
+        if (!read_ok) {
             std::lock_guard<std::mutex> tlk(tier_mu_);
-            if (read_ok) {
-                loaded_ssd = tier_.complete_ssd_restore(
-                    match.ssd_path, std::move(rec), disk_donor, ram_admit, protect_ram_id,
-                    bg_writer_.running() ? &deferred_evicts : nullptr);
-            } else {
-                tier_.mark_ssd_restore_failed(match.ssd_path);
+            tier_.mark_ssd_restore_failed(match.ssd_path);
+        } else {
+            Session3TierManager::DeferredSpillList deferred_evicts;
+            try {
+                disk_donor = std::make_shared<SessionPayload>(SessionPayload::from_disk_record(std::move(rec)));
+                if (bg_writer_.running()) {
+                    const size_t donor_bytes = disk_donor->memory_bytes();
+                    bool first_iter = true;
+                    bool flushed_empty = false;
+                    for (;;) {
+                        const size_t avail_slots = bg_writer_.available_urgent_slots();
+                        if (avail_slots == 0) {
+                            size_t resident_now = 0;
+                            {
+                                std::lock_guard<std::mutex> tlk(tier_mu_);
+                                resident_now = tier_.ram_resident_bytes();
+                            }
+                            bg_writer_.wait_for_write_budget(donor_bytes, resident_now);
+                            continue;
+                        }
+                        bool need_drain = false;
+                        {
+                            std::lock_guard<std::mutex> tlk(tier_mu_);
+                            loaded_ssd = tier_.complete_ssd_restore_shared(
+                                match.ssd_path, disk_donor, ram_admit, protect_ram_id, &deferred_evicts,
+                                /*allow_sync_fallback=*/false, avail_slots, &need_drain, first_iter);
+                        }
+                        first_iter = false;
+                        const bool had_batch = !deferred_evicts.empty();
+                        bg_writer_.enqueue_urgent(deferred_evicts, nullptr);
+                        deferred_evicts.clear();
+                        if (!need_drain) break;
+                        if (!had_batch) {
+                            if (flushed_empty) {
+                                loaded_ssd = true;  // payload is verified in disk_donor; skip RAM promotion
+                                break;
+                            }
+                            bg_writer_.flush();
+                            flushed_empty = true;
+                        } else {
+                            flushed_empty = false;
+                            size_t resident_now = 0;
+                            {
+                                std::lock_guard<std::mutex> tlk(tier_mu_);
+                                resident_now = tier_.ram_resident_bytes();
+                            }
+                            bg_writer_.wait_for_write_budget(donor_bytes, resident_now);
+                        }
+                    }
+                } else {
+                    std::lock_guard<std::mutex> tlk(tier_mu_);
+                    loaded_ssd = tier_.complete_ssd_restore_shared(
+                        match.ssd_path, disk_donor, ram_admit, protect_ram_id, nullptr);
+                }
+            } catch (const std::bad_alloc&) {
+                if (!deferred_evicts.empty()) {
+                    std::lock_guard<std::mutex> tlk(tier_mu_);
+                    for (const auto& ev : deferred_evicts) {
+                        if (ev.first != 0) tier_.complete_inflight_evict(ev.first);
+                    }
+                    deferred_evicts.clear();
+                }
+                loaded_ssd = (disk_donor != nullptr);
             }
         }
-        bg_writer_.enqueue_urgent(deferred_evicts, nullptr);
         if (loaded_ssd && disk_donor &&
             restore_device_payload(s, *disk_donor, regions, ring_regions, target_idx,
                                    best, group, group_bytes, ring_bytes)) {
@@ -731,11 +876,6 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             finalize_live_rings();
         }
     } else if (match.tier == Session3TierManager::Tier::Ram) {
-        std::shared_ptr<const SessionPayload> ram_donor;
-        {
-            std::lock_guard<std::mutex> tlk(tier_mu_);
-            ram_donor = tier_.restore_ram_shared(match.ram_id);
-        }
         if (ram_donor &&
             restore_device_payload(s, *ram_donor, regions, ring_regions, target_idx,
                                    best, group, group_bytes, ring_bytes)) {
@@ -801,6 +941,11 @@ bool ConversationCache::park_live_to_disk(const ServeState& s, float* hidden, co
     capture_device_payload(s, regions, ring_regions, live, live_images,
                            capture, group, live_ring_min, live_rope_delta,
                            group_bytes, ring_bytes, captured);
+    if (bg_writer_.running()) {
+        // Route explicit synchronous direct save through the sole background writer so it never races
+        // an in-flight unlocked execute_ssd_write().
+        return bg_writer_.write_sync_direct(std::make_shared<SessionPayload>(std::move(captured)));
+    }
     std::lock_guard<std::mutex> tlk(tier_mu_);
     if (tier_.park_ssd_direct(captured)) {
         event_locked("parked-ssd-direct", capture);

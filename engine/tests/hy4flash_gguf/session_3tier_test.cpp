@@ -947,22 +947,18 @@ void test_slow_ssd_barrier_throttles_urgent_queue_and_accounts_memory() {
         }
     });
 
-    // Wait until writer holds job 0 behind the barrier and producer has blocked before parking payload 2.
+    // Wait until writer holds job 0 behind the barrier and producer is deterministically blocked
+    // inside wait_for_write_budget() before parking payload 2 (no sleep/deadline races under TSan/CI).
     {
         std::unique_lock<std::mutex> lk(bar_mu);
         bar_cv.wait(lk, [&] { return first_arrived; });
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!producer_entered_third_wait.load(std::memory_order_acquire) &&
-           std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    // Give the producer a brief slice to verify it stays blocked at s==2 while the barrier is held.
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    writer.wait_until_producer_blocked();
 
     {
         std::lock_guard<std::mutex> lk(tier_mu);
-        check(parked_count.load(std::memory_order_acquire) == 2,
+        check(producer_entered_third_wait.load(std::memory_order_acquire) &&
+                  parked_count.load(std::memory_order_acquire) == 2,
               "Barrier32: producer throttled at 2 parked sessions while writer is blocked");
         check(mgr.inflight_ram_count() == 1 && mgr.inflight_ram_bytes() == payload_sz,
               "Barrier32: inflight_ram strictly bounded to 1 live write payload");
@@ -1035,6 +1031,236 @@ void test_slow_ssd_barrier_throttles_urgent_queue_and_accounts_memory() {
           "CapDirect32: draining 1 deferred job yields all 31 SSD records with accurate ram_used_bytes");
 }
 
+void test_donor_pins_serialization_clear_accounting_and_multivictim_cap() {
+    using namespace strata::hy4_flash;
+    const uint64_t mkey = session_hash_string("hy41-pins-serial");
+    const uint64_t gkey = session_hash_string("geom-pins-serial");
+    const uint32_t kvfmt = 2;
+
+    // 1. ssd_max_files=1: pinned restore + open RawIo handle survives concurrent worker write & write_sync_direct,
+    //    and commit_ssd_write refuses to insert a ghost entry when a file vanishes before commit.
+    {
+        DirGuard dg{make_temp_dir("pin_max1")};
+        Session3TierConfig cfg{};
+        cfg.ram_budget_bytes = 256u << 10;
+        cfg.ram_max_slots = 1;
+        cfg.ssd_dir = dg.path.string();
+        cfg.ssd_max_bytes = 64ull << 20;
+        cfg.ssd_max_files = 1;
+        cfg.ssd_min_free_bytes = 0;
+
+        std::mutex tier_mu;
+        Session3TierManager mgr(cfg);
+        AsyncSessionSpillWriter writer(tier_mu, mgr);
+        writer.start(cfg.ram_budget_bytes, /*debounce_ms=*/0);
+
+        SessionPayload pA = make_session(1, mkey, gkey, kvfmt, 32, 8192, 0);
+        SessionPayload pB = make_session(2, mkey, gkey, kvfmt, 32, 8192, 0);
+        check(writer.write_sync_direct(std::make_shared<SessionPayload>(pA)),
+              "PinMax1: write_sync_direct saves A via worker");
+
+        std::vector<int32_t> qA = pA.ids;
+        qA.push_back(999);
+        Session3TierManager::Match mA;
+        session_disk_detail::RawIo open_io;
+        uint64_t open_fsz = 0;
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            mA = mgr.find_best(mkey, gkey, kvfmt, qA, {}, 4, 0);
+            check(mA.tier == Session3TierManager::Tier::Ssd && mA.ssd_file_bytes > 0,
+                  "PinMax1: find_best selects A with nonzero ssd_file_bytes");
+            check(open_io.open_read_regular(mA.ssd_path, open_fsz), "PinMax1: open handle to A under lock");
+            mgr.pin_ssd_restore(mA.ssd_path);
+        }
+
+        // Write B while A is pinned under ssd_max_files=1 -> A must NOT be pruned while pinned!
+        check(writer.write_sync_direct(std::make_shared<SessionPayload>(pB)),
+              "PinMax1: concurrent write_sync_direct of B succeeds while A is pinned");
+        check(std::filesystem::exists(mA.ssd_path),
+              "PinMax1: pinned file A was not deleted by prepare/prune under ssd_max_files=1");
+
+        SessionDiskRecord recA;
+        check(SessionDiskStore::load_verified_open(open_io, open_fsz, mkey, gkey, kvfmt, recA) &&
+                  recA.rows == pA.rows,
+              "PinMax1: load_verified_open recovers A byte-for-byte");
+        open_io.close();
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            mgr.unpin_ssd_restore(mA.ssd_path);
+        }
+
+        // Ghost-entry guard: commit_ssd_write with a vanished file path must reject instead of inserting a ghost.
+        SessionPayload pGhost = make_session(3, mkey, gkey, kvfmt, 32, 8192, 0);
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            const std::size_t before_cnt = mgr.ssd_entry_count();
+            const bool committed = mgr.commit_ssd_write(
+                pGhost, true, (dg.path / "vanished_nonexistent.stpark").string(), false, {}, true, false, 0);
+            check(!committed && mgr.ssd_entry_count() == before_cnt,
+                  "PinMax1: commit_ssd_write refuses vanished file and inserts no ghost index entry");
+        }
+        writer.stop();
+    }
+
+    // 2. In-flight RAM donor acquired under tier_mu_ survives concurrent background commit + clear() preserves
+    //    untracked byte accounting while an urgent job is stalled behind the slow-SSD barrier.
+    {
+        DirGuard dg{make_temp_dir("donor_clear")};
+        Session3TierConfig cfg{};
+        cfg.ram_budget_bytes = 256u << 10;
+        cfg.ram_max_slots = 1;
+        cfg.ssd_dir = dg.path.string();
+        cfg.ssd_max_bytes = 64ull << 20;
+        cfg.ssd_max_files = 8;
+        cfg.ssd_min_free_bytes = 0;
+
+        std::mutex tier_mu;
+        Session3TierManager mgr(cfg);
+        AsyncSessionSpillWriter writer(tier_mu, mgr);
+
+        std::mutex bmu;
+        std::condition_variable bcv;
+        bool hold = true;
+        bool entered = false;
+        writer.set_before_execute_hook([&](const SessionPayload&, uint64_t) {
+            std::unique_lock<std::mutex> lk(bmu);
+            entered = true;
+            bcv.notify_all();
+            bcv.wait(lk, [&] { return !hold; });
+        });
+        writer.start(cfg.ram_budget_bytes, /*debounce_ms=*/0);
+
+        SessionPayload p0 = make_session(10, mkey, gkey, kvfmt, 32, 16384, 0);
+        SessionPayload p1 = make_session(11, mkey, gkey, kvfmt, 32, 16384, 0);
+        const std::size_t psz = p0.memory_bytes();
+
+        Session3TierManager::DeferredSpillList evs;
+        std::pair<uint64_t, std::shared_ptr<const SessionPayload>> dir;
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            check(mgr.park_defer_evicts(SessionPayload(p0), 0, nullptr, evs, dir) == Session3TierManager::ParkOutcome::ParkedRam,
+                  "DonorClear: park p0");
+            check(mgr.park_defer_evicts(SessionPayload(p1), 0, nullptr, evs, dir) == Session3TierManager::ParkOutcome::ParkedRam,
+                  "DonorClear: park p1 evicts p0 to inflight_ram");
+        }
+        writer.enqueue_urgent(evs, &dir);
+        {
+            std::unique_lock<std::mutex> lk(bmu);
+            bcv.wait(lk, [&] { return entered; });
+        }
+
+        // Acquire p0's shared_ptr under tier_mu_ while it is in inflight_ram_, then clear() while p0 is active!
+        std::vector<int32_t> q0 = p0.ids;
+        q0.push_back(999);
+        std::shared_ptr<const SessionPayload> donor0;
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            const auto m0 = mgr.find_best(mkey, gkey, kvfmt, q0, {}, 4, 0);
+            check(m0.tier == Session3TierManager::Tier::Ram, "DonorClear: find_best rescues in-flight p0");
+            donor0 = mgr.restore_ram_shared(m0.ram_id);
+        }
+        check(donor0 && donor0->rows == p0.rows, "DonorClear: acquired shared donor0 under lock");
+
+        // Simulate ConversationCache::clear() while p0 is still actively writing behind barrier.
+        writer.cancel_debounced();
+        writer.detach_inflight_ids();
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            mgr.clear_ram();
+            check(mgr.ram_used_bytes() == 0, "DonorClear: tier_.clear_ram resets tier bytes");
+        }
+        check(writer.untracked_write_bytes() == psz,
+              "DonorClear: untracked_write_bytes retains active urgent job charge after clear()");
+
+        {
+            std::lock_guard<std::mutex> lk(bmu);
+            hold = false;
+        }
+        bcv.notify_all();
+        writer.flush();
+        writer.stop();
+        check(writer.untracked_write_bytes() == 0 && donor0->rows == p0.rows,
+              "DonorClear: untracked_write_bytes drops to 0 after write finishes while donor0 stays intact");
+    }
+
+    // 3. Multi-victim park (10 small resident sessions evicted for 1 large session) strictly honors kMaxUrgentJobs=8.
+    {
+        DirGuard dg{make_temp_dir("multivictim")};
+        const std::size_t small_rows = 4096;
+        SessionPayload sample_small = make_session(100, mkey, gkey, kvfmt, 16, small_rows, 0);
+        const std::size_t small_sz = sample_small.memory_bytes();
+        // Make `big` ~9.5x `small_sz` so 10 small sessions fit in RAM budget, and parking `big` must evict all 10.
+        SessionPayload big = make_session(200, mkey, gkey, kvfmt, 16, small_rows + small_sz * 9, 0);
+        const std::size_t big_sz = big.memory_bytes();
+
+        Session3TierConfig cfg{};
+        cfg.ram_budget_bytes = small_sz * 10;
+        cfg.ram_max_slots = 12;
+        cfg.ssd_dir = dg.path.string();
+        cfg.ssd_max_bytes = 64ull << 20;
+        cfg.ssd_max_files = 32;
+        cfg.ssd_min_free_bytes = 0;
+
+        std::mutex tier_mu;
+        Session3TierManager mgr(cfg);
+        AsyncSessionSpillWriter writer(tier_mu, mgr);
+        writer.start(cfg.ram_budget_bytes, /*debounce_ms=*/0);
+
+        for (int i = 0; i < 10; ++i) {
+            Session3TierManager::DeferredSpillList evs;
+            std::pair<uint64_t, std::shared_ptr<const SessionPayload>> dir;
+            std::lock_guard<std::mutex> lk(tier_mu);
+            check(mgr.park_defer_evicts(make_session(100 + i, mkey, gkey, kvfmt, 16, small_rows, 0),
+                                        0, nullptr, evs, dir, false, AsyncSessionSpillWriter::kMaxUrgentJobs) ==
+                      Session3TierManager::ParkOutcome::ParkedRam &&
+                      evs.empty(),
+                  "MultiVictim: small session parked");
+        }
+        auto shared_big = std::make_shared<SessionPayload>(std::move(big));
+        std::size_t peak_q = 0;
+        bool flushed_empty = false;
+        Session3TierManager::ParkOutcome final_out = Session3TierManager::ParkOutcome::Skipped;
+        for (;;) {
+            const std::size_t avail = writer.available_urgent_slots();
+            if (avail == 0) {
+                std::size_t res = 0;
+                { std::lock_guard<std::mutex> lk(tier_mu); res = mgr.ram_resident_bytes(); }
+                writer.wait_for_write_budget(big_sz, res);
+                continue;
+            }
+            Session3TierManager::DeferredSpillList evs;
+            std::pair<uint64_t, std::shared_ptr<const SessionPayload>> dir;
+            bool need_drain = false;
+            {
+                std::lock_guard<std::mutex> lk(tier_mu);
+                final_out = mgr.park_shared_defer_evicts(shared_big, 0, nullptr, evs, dir, false, avail, &need_drain);
+            }
+            const bool had_batch = !evs.empty() || dir.second != nullptr;
+            writer.enqueue_urgent(evs, &dir);
+            peak_q = std::max(peak_q, writer.urgent_queue_size());
+            if (!need_drain) break;
+            if (!had_batch) {
+                if (flushed_empty) break;
+                writer.flush();
+                flushed_empty = true;
+            } else {
+                flushed_empty = false;
+                std::size_t res = 0;
+                { std::lock_guard<std::mutex> lk(tier_mu); res = mgr.ram_resident_bytes(); }
+                writer.wait_for_write_budget(big_sz, res);
+            }
+        }
+        writer.flush();
+        writer.stop();
+        check(final_out == Session3TierManager::ParkOutcome::ParkedRam,
+              "MultiVictim: large session parked cleanly in RAM after bounded draining");
+        check(peak_q <= AsyncSessionSpillWriter::kMaxUrgentJobs,
+              "MultiVictim: urgent queue never exceeded kMaxUrgentJobs (8)");
+        check(mgr.ssd_entry_count() == 10 && mgr.ram_entry_count() == 1,
+              "MultiVictim: all 10 evicted small victims serialized cleanly to SSD");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1050,6 +1276,7 @@ int main() {
     test_c2_same_chat_prefix_supersede();
     test_zero_copy_shared_and_deferred_evict_rescue();
     test_slow_ssd_barrier_throttles_urgent_queue_and_accounts_memory();
+    test_donor_pins_serialization_clear_accounting_and_multivictim_cap();
     std::printf("session_3tier_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
