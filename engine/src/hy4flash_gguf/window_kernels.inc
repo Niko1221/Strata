@@ -71,30 +71,75 @@ __global__ void window_publish_fast_k(WindowMailbox* m, const int32_t* ids, int3
         }
     }
 }
-/// Phase-0 plan wait: returns in 0 cycles whenever GPU already populated dev_index[0] (fast all-hit OR C10 partial-hit)!
-__global__ void window_plan_ph0_k(WindowMailbox* m, int32_t* indices) {
-    if ((m->fast_epoch == m->request || m->tier0_dev_epoch == m->request) && !m->error) return;
-    if (threadIdx.x == 0) while (m->plan_ready < m->request && !m->error) STRATA_HY4_NAP(128);
-    __syncthreads(); __threadfence_system();
-    for (int i = threadIdx.x; i < kWindowEntries; i += blockDim.x)
-        indices[i] = m->error ? -1 : ((volatile int32_t*) m->index)[i];
+__device__ __forceinline__ uint32_t ld_sys_u32_acq(const volatile uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
+#else
+    return *p;
+#endif
 }
-/// Miss-phase plan copy (runs AFTER GPU finishes ph=0 Tier-0 compute -> host plan already finished in parallel!).
-__global__ void window_plan_misses_k(WindowMailbox* m, int32_t* indices, int total_n) {
-    if (m->fast_epoch == m->request && !m->error) return;
-    if (threadIdx.x == 0) while (m->plan_ready < m->request && !m->error) STRATA_HY4_NAP(128);
-    __syncthreads(); __threadfence_system();
-    for (int i = kWindowEntries + threadIdx.x; i < total_n; i += blockDim.x)
-        indices[i] = m->error ? -1 : ((volatile int32_t*) m->index)[i];
+template <typename V> __device__ __forceinline__ V ld_cv_vec(const void* p) {
+#if defined(__CUDA_ARCH__)
+    return __ldcv(static_cast<const V*>(p));
+#else
+    return *static_cast<const volatile V*>(p);
+#endif
+}
+__device__ __forceinline__ void sys_fence_legacy() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 700
+    __threadfence_system();
+#endif
+}
+__global__ void window_plan_ph0_k(WindowMailbox* m, int32_t* indices, int n) {
+    static_assert(kWindowEntries % 4 == 0 && kWindowTopK % 4 == 0 && offsetof(WindowMailbox, index) % 16 == 0, "align");
+    int skip = 0, err = 0;
+    if (threadIdx.x == 0) {
+        const uint32_t req = m->request; err = (m->error != 0u);
+        if (!err && (m->fast_epoch == req || m->tier0_dev_epoch == req)) skip = 1;
+        else if (!err) {
+            while (ld_sys_u32_acq(&m->plan_ready) < req && !ld_sys_u32_acq(&m->error)) STRATA_HY4_NAP(128);
+            err = (ld_sys_u32_acq(&m->error) != 0u);
+        }
+    }
+    if (__shfl_sync(0xffffffffu, skip, 0)) return;
+    err = __shfl_sync(0xffffffffu, err, 0);
+    sys_fence_legacy();
+    const int4 neg1 = make_int4(-1, -1, -1, -1);
+    for (int i = threadIdx.x; i < (n >> 2); i += blockDim.x)
+        reinterpret_cast<int4*>(indices)[i] = err ? neg1 : ld_cv_vec<int4>(&m->index[0][i << 2]);
+}
+__global__ void window_plan_misses_k(WindowMailbox* m, int32_t* indices, int n, int batches) {
+    static_assert(kWindowEntries % 4 == 0 && offsetof(WindowMailbox, index) % 16 == 0, "align");
+    __shared__ int s_skip, s_err;
+    if (threadIdx.x == 0) {
+        const uint32_t req = m->request; int err = (m->error != 0u);
+        s_skip = (!err && m->fast_epoch == req);
+        if (!s_skip && !err) {
+            while (ld_sys_u32_acq(&m->plan_ready) < req && !ld_sys_u32_acq(&m->error)) STRATA_HY4_NAP(128);
+            err = (ld_sys_u32_acq(&m->error) != 0u);
+        }
+        s_err = err;
+    }
+    __syncthreads();
+    if (s_skip) return;
+    sys_fence_legacy();
+    const int n4 = n >> 2, total_v4 = batches * n4, err = s_err;
+    const int4 neg1 = make_int4(-1, -1, -1, -1);
+    for (int v = threadIdx.x; v < total_v4; v += blockDim.x) {
+        const int ph = 1 + v / n4, off4 = v % n4;
+        reinterpret_cast<int4*>(indices + ph * kWindowEntries + (off4 << 2))[0] =
+            err ? neg1 : ld_cv_vec<int4>(&m->index[ph][off4 << 2]);
+    }
 }
 __global__ void window_wait_k(WindowMailbox* m,int ph) {
-    if(m->fast_epoch==m->request&&!m->error)return;
     if(threadIdx.x==0) {
+        const uint32_t req=m->request;
+        if(m->fast_epoch==req&&!m->error)return;
         const long long t0=clock64();
-        while(m->ready[ph]<m->request&&!m->error)STRATA_HY4_NAP(128);
-        m->stall[0]+=(unsigned long long)(clock64()-t0);
+        while(ld_sys_u32_acq(&m->ready[ph])<req&&!ld_sys_u32_acq(&m->error))STRATA_HY4_NAP(128);
+        m->stall[0]=m->stall[0]+(unsigned long long)(clock64()-t0);
     }
-    __threadfence_system();
+    sys_fence_legacy();
 }
 __global__ void window_consumed_k(WindowMailbox* m,int ph) {
     if(m->fast_epoch==m->request&&!m->error)return;
@@ -103,31 +148,39 @@ __global__ void window_consumed_k(WindowMailbox* m,int ph) {
 __global__ void window_done_k(WindowMailbox* m) {
     __threadfence_system();if(threadIdx.x==0)m->done=m->request;
 }
-// These nodes are captured only in the CPU-enabled graph. Layer completion protects
-// both mapped buffers from reuse until this scatter and the normal weighted reduce finish.
 __global__ void window_cpu_input_k(WindowMailbox* m,const float* input,float* host,int size) {
-    for(int i=threadIdx.x;i<size;i+=blockDim.x)host[i]=input[i];
+    if((size&3)==0) {
+        const auto* s4=reinterpret_cast<const float4*>(input);
+        auto* d4=reinterpret_cast<float4*>(host);
+        for(int i=threadIdx.x;i<(size>>2);i+=blockDim.x)d4[i]=s4[i];
+    } else for(int i=threadIdx.x;i<size;i+=blockDim.x)host[i]=input[i];
     __threadfence_system();__syncthreads();
     if(threadIdx.x==0)m->cpu_input_ready=m->request;
 }
 __global__ void window_cpu_parts_k(WindowMailbox* m,const float* host,float* parts,int dim) {
     const int entry=blockIdx.x;
-    const bool mine=(m->cpu_mask[entry/kWindowTopK] & (1u<<(entry%kWindowTopK)))!=0;
-    // Entry 0 stays behind to time the wait even when it owns no row - but ONLY when some row is the
-    // CPU's. A layer the CPU sat out never publishes `cpu_ready` for this epoch, and the per-block early
-    // return is what used to keep this kernel from waiting on a flag that will never arrive.
-    bool any=mine;
-    if(!entry)for(int t=0,nt=gridDim.x/kWindowTopK;t<nt;++t)any|=m->cpu_mask[t]!=0;
-    if(!any)return;
+    __shared__ int s_mine,s_any,s_err;
     if(threadIdx.x==0) {
-        const long long t0=clock64();
-        while(m->cpu_ready<m->request&&!m->error)STRATA_HY4_NAP(128);
-        if(!entry)m->stall[1]+=(unsigned long long)(clock64()-t0);
+        const bool mine=(m->cpu_mask[entry/kWindowTopK] & (1u<<(entry%kWindowTopK)))!=0;
+        bool any=mine;
+        if(!entry)for(int t=0,nt=gridDim.x/kWindowTopK;t<nt;++t)any|=m->cpu_mask[t]!=0;
+        s_mine=mine;s_any=any;s_err=0;
+        if(any) {
+            const uint32_t req=m->request;
+            const long long t0=clock64();
+            while(ld_sys_u32_acq(&m->cpu_ready)<req&&!ld_sys_u32_acq(&m->error))STRATA_HY4_NAP(128);
+            if(!entry)m->stall[1]=m->stall[1]+(unsigned long long)(clock64()-t0);
+            s_err=(ld_sys_u32_acq(&m->error)!=0u);
+        }
     }
-    __syncthreads();__threadfence_system();
-    if(m->error||!mine)return;
-    for(int i=threadIdx.x;i<dim;i+=blockDim.x)
-        parts[entry*dim+i]=host[entry*dim+i];
+    __syncthreads();
+    if(!s_any||s_err||!s_mine)return;
+    sys_fence_legacy();
+    if((dim&3)==0) {
+        const float* src=host+(std::size_t)entry*dim;
+        auto* dst=reinterpret_cast<float4*>(parts+(std::size_t)entry*dim);
+        for(int i=threadIdx.x;i<(dim>>2);i+=blockDim.x)dst[i]=ld_cv_vec<float4>(src+(i<<2));
+    } else for(int i=threadIdx.x;i<dim;i+=blockDim.x)parts[entry*dim+i]=host[entry*dim+i];
 }
 __global__ void window_repeat_k(const float* x,float* y,int dim,int n) {
     for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<n*dim;i+=gridDim.x*blockDim.x)
@@ -155,16 +208,21 @@ __global__ void window_condition_k(const int* index,int n,cudaGraphConditionalHa
 }
 struct WindowConditional {
     cudaStream_t main=nullptr,body=nullptr;cudaGraphNode_t node=nullptr;
-    cudaStream_t begin(cudaStream_t stream,const int* index,int n) {
-        static const bool on=[] {
+    cudaStream_t begin(cudaStream_t stream,const int* index,int n,bool has_cycle1_empty_exit=false) {
+        static const int env_mode=[] {
             const char* l=std::getenv("STRATA_HY4_FLASH_DEVICE_LOOP");
-            if(l&&std::atoi(l)!=0)return false;
+            if(l&&std::atoi(l)!=0)return 0;
             const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY");
-            if(e&&e[0]!='\0')return std::atoi(e)!=0;
+            if(e&&e[0]!='\0')return std::atoi(e)!=0?1:0;
+            return -1;
+        }();
+        bool on=false;
+        if(env_mode>=0) on=(env_mode!=0);
+        else if(!has_cycle1_empty_exit) {
             int major=0;
             const int dev=strata::hy4_flash::own::engine_device();
-            return cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)==cudaSuccess&&major>=12;
-        }();
+            on=cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)==cudaSuccess&&major>=12;
+        }
         if(!on)return stream;
         auto checked=[](cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(std::string("window conditional: ")+cudaGetErrorString(e));};
         // Create the side stream during eager warmup, never lazily inside capture.
@@ -195,7 +253,7 @@ struct WindowConditional {
     ~WindowConditional(){if(body){cudaGraph_t g=nullptr;cudaStreamEndCapture(body,&g);}}
 };
 #else
-struct WindowConditional {cudaStream_t begin(cudaStream_t s,const int*,int){return s;}void finish(){}};
+struct WindowConditional {cudaStream_t begin(cudaStream_t s,const int*,int,bool=false){return s;}void finish(){}};
 #endif
 namespace window_t4_fallback {
 template <typename... Args> inline bool fused_gu_swiglu_enabled(Args...) noexcept { return false; }
@@ -236,20 +294,22 @@ static void window_experts_collect_group(WindowMailbox* mailbox, int32_t* dev_in
     const int batches = (n + stage_width - 1) / stage_width;
     auto s = static_cast<cudaStream_t>(stream);
     const auto xb = own::act_size(dim, 1), hb = own::act_size(ff, 1);
-    window_plan_ph0_k<<<1, 128, 0, s>>>(mailbox, dev_index);
+    window_plan_ph0_k<<<1, 32, 0, s>>>(mailbox, dev_index, n);
     static const bool pair = [] { const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_PAIR"); return !e || std::atoi(e) != 0; }();
     static const bool grouped = [] { const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_GROUPED"); return e && std::atoi(e) != 0; }();
     static const bool compact = [] { const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_COMPACT"); return e && std::atoi(e) != 0; }();
     static const bool compact_rows = [] { const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"); return e && std::atoi(e) != 0; }();
     static const int stripes = [] { const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_STRIPES"); return e ? std::max(0, std::min(32, std::atoi(e))) : 0; }();
     static const bool skip_idle_miss = [] { const char* e = std::getenv("STRATA_HY4_FLASH_SKIP_IDLE_MISS"); return !e || std::atoi(e) != 0; }();
+    const int n4_per_ph = n >> 2;
+    const int miss_thr = (batches * n4_per_ph <= 32) ? 32 : 128;
     for (int ph = 0; ph <= batches; ++ph) {
-        if (ph == 1) window_plan_misses_k<<<1, 128, 0, s>>>(mailbox, dev_index, (batches + 1) * kWindowEntries);
+        if (ph == 1) window_plan_misses_k<<<1, miss_thr, 0, s>>>(mailbox, dev_index, n, batches);
         const int32_t* index = dev_index + ph * kWindowEntries;
         WindowConditional conditional;
         const auto main = s;
         if (ph && !skip_idle_miss) window_wait_k<<<1, 32, 0, s>>>(mailbox, ph - 1);
-        if (ph) { s = conditional.begin(s, index, n); stream = s; }
+        if (ph) { s = conditional.begin(s, index, n, dedup_plan != nullptr); stream = s; }
         if (ph && skip_idle_miss) window_wait_k<<<1, 32, 0, s>>>(mailbox, ph - 1);
         if (dedup_plan != nullptr) {
             // Stage W2 verify_dedup_v2: single weight read across colliding verify tokens, ZERO window_repeat_k,

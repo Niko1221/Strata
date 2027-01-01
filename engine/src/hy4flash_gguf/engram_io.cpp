@@ -167,68 +167,145 @@ void build_coalesced_pages(const std::vector<RowDest>& misses, uint32_t row_byte
 
 #ifdef _WIN32
 bool read_runs_win_overlapped(HANDLE hFile, HANDLE hIocp, const std::vector<PageRun>& runs,
-                              std::vector<std::vector<uint8_t>>& bufs, std::string& err) {
-    bufs.resize(runs.size());
-    if (runs.empty()) return true;
+                              std::vector<uint8_t>& flat_buf, std::vector<std::size_t>& run_offs,
+                              bool skip_iocp_on_sync, std::string& err) {
+    run_offs.resize(runs.size());
+    if (runs.empty()) {
+        flat_buf.clear();
+        return true;
+    }
+    std::size_t total_bytes = 0;
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        run_offs[i] = total_bytes;
+        total_bytes += runs[i].byte_len;
+    }
+    flat_buf.resize(total_bytes);
 
     struct Slot {
         OVERLAPPED ov{};
         std::size_t run_idx = 0;
         bool active = false;
     };
+    static_assert(offsetof(Slot, ov) == 0, "Slot::ov must be at offset 0 for OVERLAPPED* cast");
     const std::size_t max_live = std::min<std::size_t>(runs.size(), kMaxOverlappedInflight);
     std::vector<Slot> slots(max_live);
     std::size_t next_submit = 0, inflight = 0;
+    bool failed = false;
 
-    auto submit_one = [&](std::size_t slot_id) -> bool {
-        if (next_submit >= runs.size()) return true;
-        const std::size_t ri = next_submit++;
-        bufs[ri].resize(runs[ri].byte_len);
-        Slot& s = slots[slot_id];
-        std::memset(&s.ov, 0, sizeof(s.ov));
-        s.ov.Offset = (DWORD) (runs[ri].page_off & 0xffffffffull);
-        s.ov.OffsetHigh = (DWORD) (runs[ri].page_off >> 32);
-        s.run_idx = ri;
-        s.active = true;
-        DWORD got = 0;
-        const BOOL ok = ReadFile(hFile, bufs[ri].data(), runs[ri].byte_len, &got, &s.ov);
-        if (!ok) {
-            const DWORD gle = GetLastError();
-            if (gle != ERROR_IO_PENDING) {
-                err = "EngramRows(Win overlapped): ReadFile failed (err=" + std::to_string(gle) + ")";
-                return false;
+    auto cancel_active = [&]() {
+        for (auto& sl : slots) {
+            if (sl.active) {
+                (void) CancelIoEx(hFile, &sl.ov);
             }
         }
-        ++inflight;
-        return true;
+    };
+    auto record_error = [&](std::string msg) {
+        if (!failed) {
+            failed = true;
+            err = std::move(msg);
+            cancel_active();
+        }
     };
 
-    for (std::size_t s = 0; s < max_live; ++s)
-        if (!submit_one(s)) return false;
-
-    while (inflight > 0) {
-        DWORD transferred = 0;
-        ULONG_PTR key = 0;
-        LPOVERLAPPED ov = nullptr;
-        if (!GetQueuedCompletionStatus(hIocp, &transferred, &key, &ov, INFINITE)) {
+    auto submit_one = [&](std::size_t slot_id) -> bool {
+        while (!failed && next_submit < runs.size()) {
+            const std::size_t ri = next_submit++;
+            uint8_t* dst = flat_buf.data() + run_offs[ri];
+            Slot& s = slots[slot_id];
+            std::memset(&s.ov, 0, sizeof(s.ov));
+            s.ov.Offset = (DWORD) (runs[ri].page_off & 0xffffffffull);
+            s.ov.OffsetHigh = (DWORD) (runs[ri].page_off >> 32);
+            s.run_idx = ri;
+            s.active = true;
+            DWORD got = 0;
+            const BOOL ok = ReadFile(hFile, dst, runs[ri].byte_len, &got, &s.ov);
+            if (ok) {
+                if (skip_iocp_on_sync) {
+                    if (got < runs[ri].byte_len)
+                        std::memset(dst + got, 0, runs[ri].byte_len - got);
+                    s.active = false;
+                    continue;
+                }
+                ++inflight;
+                return true;
+            }
             const DWORD gle = GetLastError();
-            if (ov == nullptr || gle != ERROR_HANDLE_EOF) {
-                err = "EngramRows(Win IOCP): completion failed (err=" + std::to_string(gle) + ")";
-                return false;
+            if (gle == ERROR_IO_PENDING) {
+                ++inflight;
+                return true;
+            }
+            s.active = false;
+            if (gle == ERROR_HANDLE_EOF) {
+                std::memset(dst, 0, runs[ri].byte_len);
+                continue;
+            }
+            record_error("EngramRows(Win overlapped): ReadFile failed (err=" + std::to_string(gle) + ")");
+            return false;
+        }
+        return !failed;
+    };
+
+    for (std::size_t s = 0; s < max_live && !failed; ++s) {
+        if (!submit_one(s)) break;
+    }
+
+    OVERLAPPED_ENTRY entries[64];
+    while (inflight > 0) {
+        ULONG removed = 0;
+        if (!GetQueuedCompletionStatusEx(hIocp, entries, 64, &removed, INFINITE, FALSE)) {
+            const DWORD gle = GetLastError();
+            record_error("EngramRows(Win IOCP): GetQueuedCompletionStatusEx failed (err=" + std::to_string(gle) + ")");
+            // hFile uses FILE_SKIP_SET_EVENT_ON_HANDLE with ov.hEvent == nullptr, so never pass bWait=TRUE.
+            for (auto& sl : slots) {
+                if (sl.active) {
+                    DWORD dummy = 0;
+                    while (!GetOverlappedResult(hFile, &sl.ov, &dummy, FALSE) &&
+                           GetLastError() == ERROR_IO_INCOMPLETE) {
+                        Sleep(1);
+                    }
+                    sl.active = false;
+                    if (inflight > 0) --inflight;
+                }
+            }
+            break;
+        }
+        for (ULONG k = 0; k < removed; ++k) {
+            if (entries[k].lpOverlapped == nullptr) continue;
+            const auto* slot_ptr = reinterpret_cast<const Slot*>(entries[k].lpOverlapped);
+            if (slot_ptr < slots.data() || slot_ptr >= slots.data() + slots.size()) continue;
+            const std::size_t sid = (std::size_t) (slot_ptr - slots.data());
+            const std::size_t ri = slots[sid].run_idx;
+            slots[sid].active = false;
+            if (inflight > 0) --inflight;
+            DWORD got = 0;
+            const BOOL entry_ok = GetOverlappedResult(hFile, entries[k].lpOverlapped, &got, FALSE);
+            if (!entry_ok) {
+                const DWORD io_err = GetLastError();
+                if (io_err == ERROR_HANDLE_EOF) {
+                    if (!failed) {
+                        const DWORD transferred = (got < runs[ri].byte_len) ? got : runs[ri].byte_len;
+                        if (transferred < runs[ri].byte_len) {
+                            std::memset(flat_buf.data() + run_offs[ri] + transferred, 0,
+                                        runs[ri].byte_len - transferred);
+                        }
+                    }
+                } else {
+                    record_error("EngramRows(Win IOCP): overlapped read failed (err=" + std::to_string(io_err) + ")");
+                }
+            } else if (!failed) {
+                const DWORD transferred = (got < runs[ri].byte_len) ? got : runs[ri].byte_len;
+                if (transferred < runs[ri].byte_len) {
+                    // Tail page at EOF is zero-padded safely.
+                    std::memset(flat_buf.data() + run_offs[ri] + transferred, 0,
+                                runs[ri].byte_len - transferred);
+                }
+            }
+            if (!failed && next_submit < runs.size()) {
+                (void) submit_one(sid);
             }
         }
-        --inflight;
-        const auto* slot_ptr = reinterpret_cast<const Slot*>(ov);
-        const std::size_t sid = (std::size_t) (slot_ptr - slots.data());
-        if (transferred < runs[slots[sid].run_idx].byte_len) {
-            // Tail page at EOF is zero-padded safely.
-            std::memset(bufs[slots[sid].run_idx].data() + transferred, 0,
-                        runs[slots[sid].run_idx].byte_len - transferred);
-        }
-        slots[sid].active = false;
-        if (next_submit < runs.size() && !submit_one(sid)) return false;
     }
-    return true;
+    return !failed;
 }
 #else
 // P3 / D3: Persistent multi-thread POSIX pread pool (16-32 concurrent NVMe reads instead of QD=1 loop!).
@@ -511,6 +588,9 @@ struct EngramRows::Impl {
 #ifdef _WIN32
     HANDLE hFile = INVALID_HANDLE_VALUE;
     HANDLE hIocp = nullptr;
+    bool skip_iocp_on_sync = false;
+    std::vector<uint8_t> io_scratch;
+    std::vector<std::size_t> run_offs;
 #else
     int fd = -1;
 #endif
@@ -520,6 +600,11 @@ struct EngramRows::Impl {
         uint64_t gen = 0;
         std::vector<int64_t> ids;
         uint8_t* out = nullptr;
+        std::function<void(const uint8_t*)> on_ready;
+        volatile uint32_t* ready_flag = nullptr;
+        volatile uint32_t* error_flag = nullptr;
+        uint32_t ready_epoch = 0;
+        bool in_worker = false;
         bool done = true;
         bool ok = true;
         std::string err;
@@ -530,6 +615,7 @@ struct EngramRows::Impl {
     std::array<Ticket, kMaxPrioritySlots> slots{};
     std::deque<int> queue;  // priority-ordered slot indices
     std::atomic<uint64_t> generation{1};
+    bool worker_busy = false;
     bool quit = false;
     std::thread worker;
 
@@ -609,9 +695,11 @@ struct EngramRows::Impl {
                 if (!bad.load(std::memory_order_acquire)) read_via_shared = true;
             }
         }
+        bool use_flat = false;
         if (!read_via_shared) {
 #ifdef _WIN32
-            if (!read_runs_win_overlapped(hFile, hIocp, runs, bufs, err)) return false;
+            if (!read_runs_win_overlapped(hFile, hIocp, runs, io_scratch, run_offs, skip_iocp_on_sync, err)) return false;
+            use_flat = true;
 #else
             if (!read_runs_posix_pread(fd, runs, bufs, err)) return false;
 #endif
@@ -638,7 +726,13 @@ struct EngramRows::Impl {
                 const uint64_t rel = cur_off - it->page_off;
                 const std::size_t avail = (std::size_t) it->byte_len - (std::size_t) rel;
                 const std::size_t take = std::min(avail, (std::size_t) row_bytes - copied);
-                std::memcpy(dst + copied, bufs[idx].data() + rel, take);
+#ifdef _WIN32
+                const uint8_t* run_ptr = use_flat ? (io_scratch.data() + run_offs[idx]) : bufs[idx].data();
+#else
+                (void) use_flat;
+                const uint8_t* run_ptr = bufs[idx].data();
+#endif
+                std::memcpy(dst + copied, run_ptr + rel, take);
                 copied += take;
                 cur_off += take;
             }
@@ -655,6 +749,10 @@ struct EngramRows::Impl {
             uint64_t gen = 0;
             std::vector<int64_t> ids;
             uint8_t* out = nullptr;
+            std::function<void(const uint8_t*)> on_ready;
+            volatile uint32_t* ready_flag = nullptr;
+            volatile uint32_t* error_flag = nullptr;
+            uint32_t ready_epoch = 0;
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv_work.wait(lk, [&] { return quit || !queue.empty(); });
@@ -667,17 +765,32 @@ struct EngramRows::Impl {
                 gen = tk.gen;
                 ids = tk.ids;
                 out = tk.out;
+                on_ready = std::move(tk.on_ready);
+                ready_flag = tk.ready_flag;
+                error_flag = tk.error_flag;
+                ready_epoch = tk.ready_epoch;
+                tk.in_worker = true;
+                worker_busy = true;
             }
             std::string e;
             const bool ok = execute_gather(ids.data(), ids.size(), out, gen, e);
+            const bool stale = (generation.load(std::memory_order_acquire) != gen);
+            if (!stale) {
+                if (ok && on_ready) on_ready(out);
+                std::atomic_thread_fence(std::memory_order_release);
+                if (ok && ready_flag != nullptr) *ready_flag = ready_epoch;
+                else if (!ok && error_flag != nullptr) *error_flag = 1u;
+            }
             {
                 std::lock_guard<std::mutex> lk(mu);
                 Ticket& tk = slots[(std::size_t) slot_idx];
+                tk.in_worker = false;
                 if (tk.gen == gen) {
                     tk.ok = ok;
                     tk.err = std::move(e);
                     tk.done = true;
                 }
+                worker_busy = false;
             }
             cv_done.notify_all();
         }
@@ -729,6 +842,9 @@ bool EngramRows::open(const std::string& path, uint64_t table_offset, uint64_t n
         err = "EngramRows: CreateIoCompletionPort failed";
         return false;
     }
+    const BOOL skip_ok = SetFileCompletionNotificationModes(
+        impl_->hFile, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE);
+    impl_->skip_iocp_on_sync = (skip_ok != 0);
 #else
     impl_->fd = ::open(path.c_str(), O_RDONLY);
     if (impl_->fd < 0) {
@@ -790,10 +906,18 @@ bool EngramRows::gather(const int64_t* ids, std::size_t n, uint8_t* out, std::st
         const ngram::PleReader::Ticket t = impl_->reader.issue(impl_->ids32.data(), n, out);
         return impl_->reader.collect(t, err);
     }
+    if (impl_->async_open) drain_worker();
     return impl_->execute_gather(ids, n, out, 0, err);
 }
 
 bool EngramRows::prefetch_layer(int slot, const int64_t* ids, std::size_t n, uint8_t* out, std::string& err) {
+    return prefetch_layer_signal(slot, ids, n, out, nullptr, nullptr, nullptr, 0u, err);
+}
+
+bool EngramRows::prefetch_layer_signal(int slot, const int64_t* ids, std::size_t n, uint8_t* out,
+                                       std::function<void(const uint8_t*)> on_ready,
+                                       volatile uint32_t* ready_flag, volatile uint32_t* error_flag,
+                                       uint32_t ready_epoch, std::string& err) {
     if (!is_open()) {
         err = "EngramRows::prefetch_layer: not open";
         return false;
@@ -802,7 +926,14 @@ bool EngramRows::prefetch_layer(int slot, const int64_t* ids, std::size_t n, uin
         err = "EngramRows::prefetch_layer: invalid slot " + std::to_string(slot);
         return false;
     }
-    if (impl_->use_ple) return gather(ids, n, out, err);
+    if (impl_->use_ple) {
+        const bool ok = gather(ids, n, out, err);
+        if (ok && on_ready) on_ready(out);
+        std::atomic_thread_fence(std::memory_order_release);
+        if (ok && ready_flag != nullptr) *ready_flag = ready_epoch;
+        else if (!ok && error_flag != nullptr) *error_flag = 1u;
+        return ok;
+    }
     const uint64_t gen = impl_->generation.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
@@ -811,6 +942,10 @@ bool EngramRows::prefetch_layer(int slot, const int64_t* ids, std::size_t n, uin
         tk.gen = gen;
         tk.ids.assign(ids, ids + n);
         tk.out = out;
+        tk.on_ready = std::move(on_ready);
+        tk.ready_flag = ready_flag;
+        tk.error_flag = error_flag;
+        tk.ready_epoch = ready_epoch;
         tk.done = false;
         tk.ok = true;
         tk.err.clear();
@@ -843,11 +978,22 @@ void EngramRows::cancel_all() {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->queue.clear();
         for (auto& tk : impl_->slots) {
-            tk.done = true;
-            tk.ok = true;
+            if (!tk.in_worker) {
+                tk.on_ready = nullptr;
+                tk.ready_flag = nullptr;
+                tk.error_flag = nullptr;
+                tk.done = true;
+                tk.ok = true;
+            }
         }
     }
     impl_->cv_done.notify_all();
+}
+
+void EngramRows::drain_worker() {
+    if (!impl_->async_open) return;
+    std::unique_lock<std::mutex> lk(impl_->mu);
+    impl_->cv_done.wait(lk, [&] { return (!impl_->worker_busy && impl_->queue.empty()) || impl_->quit; });
 }
 
 void EngramRows::attach_shared_queue(DirectIoQueue* q) {
