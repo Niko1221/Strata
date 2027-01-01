@@ -194,9 +194,9 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_direct_slot.hpp"
+#include "strata/program/side_hold_cap.hpp"
 #if defined(STRATA_Q4_LITE)
 #include "strata/program/warmup_thread.hpp"
-#include "strata/program/side_hold_cap.hpp"
 #include "strata/program/resident_arena_release.hpp"
 #endif
 #include "strata/core/reference_placement.hpp"
@@ -33994,23 +33994,36 @@ int main(int argc, char** argv) {
                                        (side_saved->aside || (max_new > 0 && n + max_new <= prefix - 32)));
             };
 #endif
+            strata::program::side_hold::EligibilityInput sh_elig{};
+            sh_elig.enabled = side_req_inplace_on;
+            sh_elig.single_stage = stages.empty();
 #ifdef STRATA_Q4_TP2
-            if (side_req_inplace_on && stages.empty() && !tp2_active && o.batch == 0 && o.prompt_cache > 0 &&
-#else
-            if (side_req_inplace_on && stages.empty() && o.batch == 0 && o.prompt_cache > 0 &&
+            sh_elig.tp2_active = tp2_active;
 #endif
-                req_imgs.empty() && live_imgs.empty() && live_ok && (int64_t) live.size() >= 4096 &&
-#ifdef STRATA_Q4_LITE
-                !from_live && resume == 0 && !swapped_parked && slot_source < 0 && !ss.shared_kv &&
-                max_new > 0 && want_cvec == cvec_cached
-#else
-                !from_live && resume == 0 && !incoming && !borrow && slot_source < 0 && !ss.shared_kv &&
-                n < 4096 && want_cvec == cvec_cached
-#endif
+            sh_elig.batch = o.batch;
+            sh_elig.prompt_cache = o.prompt_cache;
+            sh_elig.has_req_imgs = !req_imgs.empty();
+            sh_elig.has_live_imgs = !live_imgs.empty();
+            sh_elig.live_ok = live_ok;
+            sh_elig.live_tokens = (int64_t) live.size();
+            sh_elig.from_live = from_live;
+            sh_elig.resume = resume;
+            sh_elig.swapped_parked = swapped_parked;
+            sh_elig.has_incoming = incoming.has_value();
+            sh_elig.borrow = borrow;
+            sh_elig.slot_source = slot_source;
+            sh_elig.shared_kv = ss.shared_kv != nullptr;
+            sh_elig.prompt_tokens = n;
+            sh_elig.max_new = max_new;
+            sh_elig.want_cvec = want_cvec;
+            sh_elig.cvec_cached = cvec_cached;
 #ifdef STRATA_WITH_LOOP
-                && want_loop_key == loop_key_cached
+            sh_elig.loop_match = want_loop_key == loop_key_cached;
 #endif
-            ) {
+#ifdef STRATA_Q4_LITE
+            sh_elig.q4_lite = true;
+#endif
+            if (strata::program::side_hold::can_side_hold(sh_elig)) {
                 const auto sp_t0 = Clock::now();
 #ifdef STRATA_Q4_LITE
                 // #12460: dynamically size the in-place side-request prefix (> 4096 up to 16384 or --conversation-cache-side-prefix)
@@ -42471,6 +42484,7 @@ int main(int argc, char** argv) {
                         live_imgs = std::move(side_preserve.long_imgs);
                         checks = std::move(side_preserve.long_checks);
                         cvec_cached = side_preserve.long_cvec;
+                        if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(cvec_cached);
 #ifdef STRATA_WITH_LOOP
                         loop_key_cached = side_preserve.long_loop_key;
 #endif
