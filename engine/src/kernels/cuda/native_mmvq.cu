@@ -1888,7 +1888,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
 }
 
 #if !defined(__HIPCC__)
-// ---- STRATA_Q8_V70=1 (opt-in, sm_70, sm_75, and sm_86 in the q4_lite build): the dense Q8_0 GEMV of 2..4 columns with its block loop unrolled.
+// ---- STRATA_Q8_V70=1 (opt-in, sm_70, sm_75, and sm_86 / 66-SM sm_89 in the q4_lite build): the dense Q8_0 GEMV of 2..4 columns with its block loop unrolled.
 // The default multi-column kernel (native_mmvq_multi_kernel<SmallTraits<Q80Block, 8>, NCOLS, WARPS, 2>) walks a row's
 // blocks in a loop whose trip count is only known at run time, so a thread has one block of weights in flight at a time;
 // with the 34-byte blocks (16-bit loads) a V100 reads Flash-Next's 6144 -> 2560 projections (ssm_out, attn_output) at
@@ -1898,7 +1898,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
 // tree are the default's, so every output is bitwise the default kernel's (and so a single-column call's).
 // Taken for 2..4 columns, n_in a multiple of 1024 (2..8 x 1024) and an even n_out, not with STRATA_TSUM (another
 // reduction; STRATA_B6_MMVQ_ROWS has no Q8_0 kernel, b6_launch declines it first).  Device code for sm_70, sm_75, and
-// sm_86 (q4_lite) only (an empty kernel elsewhere, never launched).
+// sm_86 and sm_89 in Q4 builds. Ada only uses two shapes with no second matrix.
 // PAIR: blocks n_out / 2.. compute the same rows of w2 into y2, as native_mmvq_pair's kernel.
 template<typename F, int NCOLS, int NIT, bool PAIR = false>
 __launch_bounds__(WARPS * WARP, 4)
@@ -1907,11 +1907,12 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q8
     static_assert(F::BPI == 32 && F::T == 4, "the Q8_0 traits' thread layout");
     static_assert(NCOLS >= 2 && NCOLS <= 4 && NIT >= 2 && NIT <= 8, "q8_v70_launch's instantiations");
 #if defined(STRATA_Q4_OPT)
-#define STRATA_Q8_V70_86 1
+#define STRATA_Q8_V70_Q4 1
 #else
-#define STRATA_Q8_V70_86 0
+#define STRATA_Q8_V70_Q4 0
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 750 && !(STRATA_Q8_V70_86 && __CUDA_ARCH__ == 860)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 750 && \
+    !(STRATA_Q8_V70_Q4 && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890))
     (void) w_; (void) x; (void) y_; (void) n_in; (void) n_out; (void) w2; (void) y2;
 #else
     constexpr int ROWS = 2;
@@ -1963,11 +1964,11 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q8
 #endif
 }
 int g_q8v_force = -1;   // native_mmvq_set_q8_unroll (tests): 0 / 1 forces the unrolled Q8_0 kernel off / on (its shapes only)
-bool q8_v70_on() {
-    // STRATA_Q8_V70=1 (opt-in): Volta (sm_70), and sm_86 with the Qwen4 path (the measured configuration)
+bool q8_v70_on(bool ada_shape) {
+    // Ada uses the same opt-in, but only for the two projections measured with rotating weights.
     static const bool env = [] { const char* v = std::getenv("STRATA_Q8_V70"); return v != nullptr && std::atoi(v) != 0; }();
     if (g_q8v_force == 0 || (g_q8v_force < 0 && !env)) return false;
-    static std::atomic<int> cap[16];   // the cards whose device code has the kernel: 0 unknown, 1 none, 2 sm_70, 3 sm_86
+    static std::atomic<int> cap[16];   // 0 unknown, 1 none, 2 sm_70/75, 3 sm_86, 4 66-SM sm_89
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
     int c = cap[dev].load(std::memory_order_relaxed);
@@ -1976,7 +1977,12 @@ bool q8_v70_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        c = !ok ? 1 : (maj == 7 && (mnr == 0 || mnr == 5)) ? 2 : (STRATA_Q8_V70_86 && maj == 8 && mnr == 6) ? 3 : 1;
+        c = !ok ? 1 : (maj == 7 && (mnr == 0 || mnr == 5)) ? 2 : (STRATA_Q8_V70_Q4 && maj == 8 && mnr == 6) ? 3 : 1;
+        if (STRATA_Q8_V70_Q4 && ok && maj == 8 && mnr == 9) {
+            int sms = 0;
+            if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) cudaGetLastError();
+            else if (sms == 66) c = 4;
+        }
         if (c != 1) {
             cudaFuncAttributes fa{};
             if (cudaFuncGetAttributes(&fa, q8_v70_kernel<SmallTraits<Q80Block, 8>, 2, 2>) != cudaSuccess) {
@@ -1990,8 +1996,8 @@ bool q8_v70_on() {
         if (c == 2 && env) std::fprintf(stderr, "strata: STRATA_Q8_V70=1: the unrolled Q8_0 GEMV for 2-4 columns on CUDA%d "
                                                 "(bitwise the default kernel)\n", dev);
     }
-    if (c == 1) return false;
-    return g_q8v_force == 1 || c == 2 || strata::core::q4_opt_enabled();   // the tests; Volta; sm_86
+    if (c == 1 || (c == 4 && !ada_shape)) return false;
+    return g_q8v_force == 1 || c == 2 || strata::core::q4_opt_enabled();
 }
 template<typename F, int NCOLS>
 bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
@@ -2001,7 +2007,8 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
     } else {
         if (!g_multi_exact || s26_tsum_on() || n_in % 1024 != 0 || n_out % 2 != 0) return false;
         const int nit = n_in / 1024;
-        if (nit < 2 || nit > 8 || !q8_v70_on()) return false;
+        const bool ada_shape = (n_in == 2048 && n_out == 512) || (n_in == 4096 && n_out == 2048);
+        if (nit < 2 || nit > 8 || !q8_v70_on(ada_shape)) return false;
         const dim3 threads(WARP, WARPS), blocks(unsigned(n_out / 2));
         switch (nit) {
         case 2: q8_v70_kernel<F, NCOLS, 2><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); break;
@@ -2022,7 +2029,7 @@ bool q8_v70_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* 
                         cudaStream_t s) {
     using F = SmallTraits<Q80Block, 8>;
     // sm_86 only: Volta's STRATA_Q8_V70=1 opt-in keeps the pair call on q8_0_pair_launch, as before the pair form
-    if (s26_tsum_on() || n_out % 2 != 0 || n_in != 2048 || !q8_v70_on() || dev_class() != 2) return false;
+    if (s26_tsum_on() || n_out % 2 != 0 || n_in != 2048 || !q8_v70_on(false) || dev_class() != 2) return false;
     const dim3 threads(WARP, WARPS), blocks{unsigned(n_out)};   // n_out / 2 blocks a matrix
     q8_v70_kernel<F, NCOLS, 2, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
     return true;
@@ -7356,7 +7363,7 @@ void native_mmvq_il_pf(int pf) { g_il_pf = pf; }
 bool native_mmvq_set_q8_unroll(int on) {
 #if !defined(__HIPCC__)
     g_q8v_force = on;
-    return q8_v70_on() && !s26_tsum_on();
+    return q8_v70_on(true) && !s26_tsum_on();
 #else
     (void) on;
     return false;

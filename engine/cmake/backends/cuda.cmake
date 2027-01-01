@@ -346,7 +346,7 @@ macro(strata_cuda_prompt_tests)
       target_link_libraries(tree_verify_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
       add_test(NAME tree_verify_parity COMMAND tree_verify_parity)
       set_tests_properties(tree_verify_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-      # the unrolled Q8_0 GEMV (2-4 columns, sm_70 / sm_86): bitwise the default kernel, single and paired (77 elsewhere)
+      # Unrolled Q8_0 GEMV: bitwise single and paired results, plus dispatch on 66-SM Ada (77 if unsupported).
       add_executable(q8_unroll_parity tests/cuda/q8_unroll_parity.cu)
       target_link_libraries(q8_unroll_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
       add_test(NAME q8_unroll_parity COMMAND q8_unroll_parity)
