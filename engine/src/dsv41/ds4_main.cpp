@@ -3005,9 +3005,27 @@ int main(int argc, char** argv) {
     o.dspark = dspark_cli.dspark;
     o.dspark_auto = dspark_cli.dspark_auto;
     spec = dspark_cli.spec;
-    if (engine_builder && !serve_mode) {
-        std::fprintf(stderr, "--engine-builder needs --serve\n");
-        return 2;
+    strata::execution::ExecutionSchedule preload_exec{};
+    if (engine_builder) {
+        if (!serve_mode) {
+            std::fprintf(stderr, "--engine-builder needs --serve\n");
+            return 2;
+        }
+        if (o.max_context < 64) {
+            std::fprintf(stderr, "ds4: EngineBuilder pre-load rejected --max-context %lld (must be >= 64)\n",
+                         (long long) o.max_context);
+            return 2;
+        }
+        if (o.reserve_mib < 0) {
+            std::fprintf(stderr, "ds4: EngineBuilder pre-load rejected negative --reserve-mib %lld\n",
+                         (long long) o.reserve_mib);
+            return 2;
+        }
+        if (!o.vram_experts_auto && (!std::isfinite(o.vram_experts) || o.vram_experts < 0.0 || o.vram_experts > 1.0)) {
+            std::fprintf(stderr, "ds4: EngineBuilder pre-load rejected --vram-experts %.3f (expected 0..1)\n",
+                         o.vram_experts);
+            return 2;
+        }
     }
     if (pack_info_mode) {   // the pack's description only: no device, no weights, no lock
         if (o.pack.empty()) {
@@ -3029,6 +3047,15 @@ int main(int argc, char** argv) {
     o.vision_only = !enc_rgb.empty();
     o.vision_lazy = serve_mode && !vision_resident && !o.vision_only;   // (--vision-lazy is the same as the default; kept for configs that name it)
     strata::ds4::Model m;
+    if (engine_builder) {
+        // The verifier width is fixed by the compiled model, even before loading weights.
+        preload_exec = strata::ds4::sched::serve_schedule(
+            strata::ds4::sched::serve_backend(), o.seqs, strata::ds4::sched::max_conversations, m.verify_max());
+        if (!preload_exec) {
+            std::fprintf(stderr, "ds4: EngineBuilder pre-load rejected request: %s\n", preload_exec.error);
+            return 2;
+        }
+    }
     std::string err;
     if (!m.load(o, err)) {
         std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
@@ -3048,23 +3075,20 @@ int main(int argc, char** argv) {
         int conversations = m.seq_count();
         int decode_rows = std::max(1, verifier_rows);
         if (engine_builder) {
-#if defined(STRATA_METAL)
-            constexpr auto backend = strata::execution::Backend::metal;
-#elif defined(STRATA_USE_HIP)
-            constexpr auto backend = strata::execution::Backend::hip;
-#elif defined(DS4_BACKEND_SYCL)
-            constexpr auto backend = strata::execution::Backend::sycl;
-#else
-            constexpr auto backend = strata::execution::Backend::cuda;
-#endif
-            const auto plan = strata::ds4::sched::serve_schedule(backend, o.seqs, conversations, verifier_rows);
-            if (!plan) {
-                std::fprintf(stderr, "ds4: EngineBuilder rejected --parallel %d (loaded %d, verifier %d): %s\n",
-                             o.seqs, conversations, verifier_rows, plan.error);
+            // Loading can reduce the number of sequences under memory pressure.
+            strata::execution::AllocationSnapshot alloc{};
+            alloc.allocated_sequences = conversations;
+            alloc.allocated_decode_writers = std::min(conversations, verifier_rows);
+            alloc.allocated_verify_rows = verifier_rows;
+            alloc.allocated_kv = strata::memory::KvFormat::CompressedLatentFp4;
+            if (const auto rec = strata::execution::reconcile_allocation(preload_exec, alloc); !rec) {
+                std::fprintf(stderr,
+                             "ds4: EngineBuilder post-allocation check failed (requested %d, loaded %d, verifier %d): %s\n",
+                             o.seqs, conversations, verifier_rows, rec.reason);
                 return 2;
             }
-            conversations = plan.sequences;
-            decode_rows = plan.decode_rows;
+            conversations = preload_exec.sequences;
+            decode_rows = preload_exec.decode_rows;
             std::fprintf(stderr, "ds4: EngineBuilder: %d conversations, %d decode rows, %d verifier rows\n",
                          conversations, decode_rows, verifier_rows);
         }
