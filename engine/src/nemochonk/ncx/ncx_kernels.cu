@@ -952,6 +952,17 @@ void launch_decode_iq_to_q8_64(int code, const uint8_t* src, int rows, int cols,
     if (hipiq::launch_decode_iq_to_q8_64_hip(code, src, n_sb, wq, wsc, st)) return;
     k_decode_iq_to_q8_64<<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, wq, wsc);
 }
+bool launch_trunk_i8_blk64_r2_hip(int w_code, const uint8_t* w_raw, int8_t* bq_scratch, const __nv_bfloat16* x_bf16,
+                                  int M, int N, int K, void* y_out, bool out_bf16, int ld_y, int y_off,
+                                  bool a_ready, int8_t* aq, float* sa, float* sb, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return hipiq::try_launch_trunk_i8_blk64_r2(w_code, w_raw, bq_scratch, x_bf16, M, N, K, y_out, out_bf16, ld_y, y_off, a_ready, aq, sa, sb, st);
+#else
+    (void)w_code; (void)w_raw; (void)bq_scratch; (void)x_bf16; (void)M; (void)N; (void)K; (void)y_out;
+    (void)out_bf16; (void)ld_y; (void)y_off; (void)a_ready; (void)aq; (void)sa; (void)sb; (void)st;
+    return false;
+#endif
+}
 void set_iq_dedup(bool) {}
 void prealloc_verify_scratch() { (void)hipdedup::ensure_scratch(); }
 void set_gguf_iq_layer_codes(int c1, int c2, const uint8_t* const* colw2_ptrs) { hipiq::set_layer_codes(c1, c2, colw2_ptrs); }

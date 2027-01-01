@@ -2335,6 +2335,26 @@ struct Engine {
         const int m_step = hip_f16_m_step(M, w.K);
         const HipF16Plan pl = hip_f16_place(x, y_ptr, M, w.N, out_ld, w.K, y_eb, m_step);
         if (pl.nsl <= 0) return false;
+        // Opt-in RDNA2 blk64 sdot4 trunk GEMM (NCX_TRUNK_I8=1): reuses race-free pl.a16+pl.c16 and wscr.
+        static const int hip_trunk_i8_on = std::getenv("NCX_TRUNK_I8") ? std::atoi(std::getenv("NCX_TRUNK_I8")) : 0;
+        if (hip_trunk_i8_on != 0 && M >= 64 && m_step == M && (w.K & 255) == 0) {
+            const size_t k64 = (size_t)(w.K >> 6);
+            const size_t a16_bytes = (((size_t)M * (size_t)w.K * sizeof(__half)) + 255u) & ~(size_t)255u;
+            const size_t free_bytes = a16_bytes + (size_t)pl.nsl * (size_t)M * sizeof(__half);
+            const size_t aq_bytes = (((size_t)M * (size_t)w.K) + 63u) & ~(size_t)63u;
+            const size_t sa_bytes = (((size_t)M * k64 * sizeof(float)) + 63u) & ~(size_t)63u;
+            const size_t bq_bytes = (((size_t)w.N * (size_t)w.K) + 63u) & ~(size_t)63u;
+            const size_t sb_bytes = (size_t)w.N * k64 * sizeof(float);
+            if (aq_bytes + sa_bytes <= free_bytes && bq_bytes + sb_bytes <= wscratch_elems * sizeof(bf16)) {
+                int8_t* aq = reinterpret_cast<int8_t*>(pl.a16);
+                float* sa = reinterpret_cast<float*>(aq + aq_bytes);
+                int8_t* bq = reinterpret_cast<int8_t*>(wscr);
+                float* sb = reinterpret_cast<float*>(bq + bq_bytes);
+                void* y_out = yb ? static_cast<void*>(yb) : static_cast<void*>(yf);
+                if (ncx::launch_trunk_i8_blk64_r2_hip(w.code, w.raw, bq, x, M, w.N, w.K, y_out, yb != nullptr, out_ld, y_off, a16_ready, aq, sa, sb, st))
+                    return true;
+            }
+        }
         __half* w16 = reinterpret_cast<__half*>(wscr);
         ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
         cublasSetStream(cb, st);
@@ -2394,7 +2414,9 @@ struct Engine {
         if (!trunk_f16(p[0], d_normed, T, dst, nullptr, d_wscratch, GDP_FUSED, col[0], false)) return false;
         for (int i = 1; i < 4; ++i)
             if (!trunk_f16(p[i], d_normed, T, dst, nullptr, d_wscratch, GDP_FUSED, col[i], true)) return false;
-        bf16_linear(d_normed, p[4].bf, dst, T, DD, H, GDP_FUSED, DQ + DK + DV + DG, true);
+        static const bool hip_trunk_i8_on = std::getenv("NCX_TRUNK_I8") && std::atoi(std::getenv("NCX_TRUNK_I8")) != 0;
+        const bool used_i8 = hip_trunk_i8_on && T >= 64;
+        bf16_linear(d_normed, p[4].bf, dst, T, DD, H, GDP_FUSED, DQ + DK + DV + DG, !used_i8);
         bf16_linear(d_normed, p[5].bf, dst, T, DB, H, GDP_FUSED, DQ + DK + DV + DG + DD, true);
         return true;
 #else

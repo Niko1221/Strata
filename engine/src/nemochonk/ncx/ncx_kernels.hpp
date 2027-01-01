@@ -53,6 +53,9 @@ void launch_expert_combine_accum_f64(const ExpDesc* tab, const int32_t* ids, con
                                      double* z_acc, bool first_group, cudaStream_t st);
 bool launch_gemv_iq_argmax_hip(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
                                float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st);
+bool launch_trunk_i8_blk64_r2_hip(int w_code, const uint8_t* w_raw, int8_t* bq_scratch, const __nv_bfloat16* x_bf16,
+                                  int M, int N, int K, void* y_out, bool out_bf16, int ld_y, int y_off,
+                                  bool a_ready, int8_t* aq, float* sa, float* sb, cudaStream_t st);
 void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
 void launch_f64_to_bf16(const double* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
 void launch_relayout_s8(const uint8_t* raw, size_t nsb, int8_t* q, float* sc, cudaStream_t st);
