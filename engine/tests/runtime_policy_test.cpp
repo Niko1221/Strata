@@ -85,6 +85,89 @@ static void check_lease_epoch_transitions() {
     assert(ep_out > ep_in + 1);
 }
 
+static void check_planner_lease_isolation() {
+    using C = strata::program::RuntimeConfig;
+    namespace bwp = strata::program::batch_window_planner;
+    C mode1(nullptr, {{"STRATA_BATCH_WINDOW_PLANNER", "1"}, {"STRATA_BATCH_WINDOW_CAP", "16"}});
+    C mode2(nullptr, {{"STRATA_BATCH_WINDOW_PLANNER", "2"}, {"STRATA_BATCH_WINDOW_CAP", "24"}});
+    C mode0(nullptr, {{"STRATA_BATCH_WINDOW_PLANNER", "0"}, {"STRATA_BATCH_WINDOW_CAP", "24"}});
+    {
+        C::Lease lease(mode1);
+        assert(lease);
+        assert(bwp::planner_mode() == 1);
+        assert(bwp::planner_enabled());
+        assert(bwp::planner_strict_0ulp());
+        assert(bwp::configured_window_cap(32) == 16);
+    }
+    {
+        C::Lease lease(mode2);
+        assert(lease);
+        assert(bwp::planner_mode() == 2);
+        assert(bwp::planner_enabled());
+        assert(!bwp::planner_strict_0ulp());
+        assert(bwp::configured_window_cap(32) == 24);
+    }
+    {
+        C::Lease lease(mode0);
+        assert(lease);
+        assert(bwp::planner_mode() == 0);
+        assert(!bwp::planner_enabled());
+        assert(!bwp::planner_strict_0ulp());
+        assert(bwp::configured_window_cap(32) == 0);
+    }
+    // Explicit RuntimeConfig snapshot overloads and stateless resolvers (no build macro dependency).
+    assert(bwp::planner_mode(mode1) == 1);
+    assert(bwp::configured_window_cap(mode1, 32) == 16);
+    assert(bwp::planner_mode(mode2) == 2);
+    assert(bwp::configured_window_cap(mode2, 32) == 24);
+    assert(bwp::planner_mode(mode0, 2) == 0);
+    assert(bwp::resolve_planner_mode(nullptr, 2) == 2);
+    assert(bwp::resolve_planner_mode("", 2) == 2);
+    assert(bwp::resolve_planner_mode("0", 2) == 0);
+    assert(bwp::resolve_planner_mode("1", 2) == 1);
+    assert(bwp::resolve_planner_mode(nullptr, 99) == 0);
+    assert(bwp::resolve_window_cap("16", 32, 1) == 16);
+    assert(bwp::resolve_window_cap("16", 32, 0) == 0);
+
+    // 05-snapshot-defaults reconciliation: an empty setting uses the same compiled
+    // default as an absent setting across BOTH live lease and snapshot overloads.
+    C empty_cfg(nullptr, {{"STRATA_BATCH_WINDOW_PLANNER", ""}, {"STRATA_BATCH_WINDOW_CAP", "24"}});
+    {
+        C::Lease lease(empty_cfg);
+        assert(lease);
+#ifdef STRATA_Q4_LITE
+        assert(bwp::planner_mode() == 2 && bwp::configured_window_cap(32) == 24);
+#else
+        assert(bwp::planner_mode() == 0 && bwp::configured_window_cap(32) == 0);
+#endif
+        assert(bwp::planner_mode(empty_cfg) == bwp::planner_mode());
+        assert(bwp::configured_window_cap(empty_cfg, 32) == bwp::configured_window_cap(32));
+    }
+
+    // Model startup policy can set a lease-scoped default and preserve compiled geometry defaults.
+    C unset_cfg(nullptr);
+    {
+        C::Lease lease(unset_cfg);
+        assert(lease);
+        assert(bwp::planner_mode() == strata::program::kBuildPolicyDefaults.default_planner_mode);
+        assert(bwp::planner_mode(unset_cfg) == bwp::planner_mode());
+        assert(bwp::planner_mode(unset_cfg, 0) == 0);
+        assert(bwp::planner_mode(0) == 0);
+        assert(bwp::planner_mode(2) == 2);
+        const std::uint64_t ep_before = C::epoch();
+        C::set_default("STRATA_BATCH_WINDOW_PLANNER", "1");
+        assert(C::epoch() > ep_before);
+        assert(bwp::planner_mode() == 1);
+        assert(bwp::planner_strict_0ulp());
+        std::thread worker([&] {
+            assert(bwp::planner_mode() == 1);
+            assert(bwp::planner_enabled());
+        });
+        worker.join();
+    }
+
+}
+
 static void check_builder_matrix() {
     using namespace strata;
     using namespace strata::execution;
@@ -131,6 +214,7 @@ static void check_builder_matrix() {
 int main() {
     check_snapshots();
     check_lease_epoch_transitions();
+    check_planner_lease_isolation();
     check_builder_matrix();
     using namespace strata;
     using C=program::RuntimeConfig;

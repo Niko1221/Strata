@@ -6,11 +6,17 @@
 // Copyright (c) 2026 Strata contributors
 #pragma once
 
+#pragma push_macro("min")
+#undef min
+#pragma push_macro("max")
+#undef max
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 
+#include "strata/program/build_policy_defaults.hpp"
+#include "strata/program/runtime_config.hpp"
 #include "strata/scheduler/admission.hpp"
 namespace strata::program::batch_window_planner {
 
@@ -51,35 +57,77 @@ inline constexpr int parse_window_cap(const char* raw, int verify_max_t) noexcep
     return (clamped_hi < lo) ? lo : clamped_hi;
 }
 
-/// Cached process-wide value of STRATA_BATCH_WINDOW_PLANNER (single getenv site).
-inline int planner_mode() noexcept {
-    static const int mode = [] {
-        const char* raw = std::getenv("STRATA_BATCH_WINDOW_PLANNER");
-#ifdef STRATA_Q4_LITE
-        // E7: default-ON (mode 2: canonical epoch-aligned batch window planner + decoupled slots +
-        // T=17..32 fused QSA/Q8_0 verify while preserving solo dense_i8_tc / w64_tc speed).
-        // Explicit STRATA_BATCH_WINDOW_PLANNER=0 opts out; =1 enforces strict 0-ULP track.
-        if (raw == nullptr || raw[0] == '\0') return 2;
-#endif
-        return parse_planner_mode(raw);
-    }();
-    return mode;
+/// Stateless resolver for STRATA_BATCH_WINDOW_PLANNER with explicit caller default_mode
+/// (0..2; invalid defaults fail closed to 0). Explicit env values always override default_mode.
+inline constexpr int resolve_planner_mode(const char* raw, int default_mode = 0) noexcept {
+    if (raw == nullptr || raw[0] == '\0') {
+        return (default_mode >= 0 && default_mode <= 2) ? default_mode : 0;
+    }
+    return parse_planner_mode(raw);
 }
 
-inline bool planner_enabled() noexcept {
-    return planner_mode() > 0;
+/// Stateless resolver for STRATA_BATCH_WINDOW_CAP given an already-resolved planner mode.
+inline constexpr int resolve_window_cap(const char* raw, int verify_max_t, int mode) noexcept {
+    if (mode <= 0) return 0;
+    return parse_window_cap(raw, verify_max_t);
+}
+
+/// Reads STRATA_BATCH_WINDOW_PLANNER directly from a RuntimeConfig snapshot.
+inline int planner_mode(const RuntimeConfig& cfg,
+                        int default_mode = kBuildPolicyDefaults.default_planner_mode) noexcept {
+    return resolve_planner_mode(cfg.get("STRATA_BATCH_WINDOW_PLANNER"), default_mode);
+}
+
+/// Reads STRATA_BATCH_WINDOW_CAP directly from a RuntimeConfig snapshot.
+inline int configured_window_cap(const RuntimeConfig& cfg, int verify_max_t,
+                                 int default_mode = kBuildPolicyDefaults.default_planner_mode) noexcept {
+    return resolve_window_cap(cfg.get("STRATA_BATCH_WINDOW_CAP"), verify_max_t,
+                              planner_mode(cfg, default_mode));
+}
+
+/// Lease-aware lookup of STRATA_BATCH_WINDOW_PLANNER with a lock-free atomic epoch
+/// fast path (zero mutex or map lookup on per-layer GPU dispatch hot paths).
+inline int planner_mode(int default_mode = kBuildPolicyDefaults.default_planner_mode) noexcept {
+    const std::uint64_t ep = RuntimeConfig::epoch();
+    thread_local std::uint64_t cached_ep = 0;
+    thread_local int cached_default = -1;
+    thread_local int cached_mode = 0;
+    if (cached_ep == ep && cached_default == default_mode) {
+        return cached_mode;
+    }
+    cached_mode = resolve_planner_mode(RuntimeConfig::value("STRATA_BATCH_WINDOW_PLANNER"), default_mode);
+    cached_default = default_mode;
+    cached_ep = ep;
+    return cached_mode;
+}
+
+inline bool planner_enabled(int default_mode = kBuildPolicyDefaults.default_planner_mode) noexcept {
+    return planner_mode(default_mode) > 0;
 }
 
 /// Mode 1 prevents automatic reduced-precision w64 TC dispatch at T=24..32.
-inline bool planner_strict_0ulp() noexcept {
-    return planner_mode() == 1;
+inline bool planner_strict_0ulp(int default_mode = kBuildPolicyDefaults.default_planner_mode) noexcept {
+    return planner_mode(default_mode) == 1;
 }
 
-/// Cached process-wide value of STRATA_BATCH_WINDOW_CAP (single getenv site; 0 when planner OFF).
-inline int configured_window_cap(int verify_max_t) noexcept {
-    static const char* raw = std::getenv("STRATA_BATCH_WINDOW_CAP");
-    if (!planner_enabled()) return 0;
-    return parse_window_cap(raw, verify_max_t);
+/// Lease-aware lookup of STRATA_BATCH_WINDOW_CAP with lock-free atomic epoch caching (0 when planner OFF).
+inline int configured_window_cap(int verify_max_t,
+                                 int default_mode = kBuildPolicyDefaults.default_planner_mode) noexcept {
+    const int mode = planner_mode(default_mode);
+    if (mode <= 0) return 0;
+    const std::uint64_t ep = RuntimeConfig::epoch();
+    thread_local std::uint64_t cached_ep = 0;
+    thread_local int cached_max_t = -1;
+    thread_local int cached_mode = -1;
+    thread_local int cached_cap = 0;
+    if (cached_ep == ep && cached_max_t == verify_max_t && cached_mode == mode) {
+        return cached_cap;
+    }
+    cached_cap = resolve_window_cap(RuntimeConfig::value("STRATA_BATCH_WINDOW_CAP"), verify_max_t, mode);
+    cached_max_t = verify_max_t;
+    cached_mode = mode;
+    cached_ep = ep;
+    return cached_cap;
 }
 
 /// Effective per-window row ceiling in [min(8, verify_max_t), verify_max_t].
@@ -182,9 +230,9 @@ struct EpochWindowPlan {
 };
 
 /// Packs active slots into a verify window of at most `win_cap` rows:
-///   1. Full-fit (total_active_rows <= win_cap): always packs ALL active slots in canonical
+///   1. Full-fit (both writer and row budgets fit): always packs ALL active slots in canonical
 ///      ascending slot-ID order and resets next_cursor = 0 (1 unique CUDA graph per active set).
-///   2. Multi-window (total_active_rows > win_cap): packs strictly ascending active slots from
+///   2. Multi-window (either budget exceeded): packs strictly ascending active slots from
 ///      `cursor` WITHOUT wrapping past n_slots-1 within a window. When the tail of the epoch is
 ///      reached, next_cursor resets to 0. Eliminates cyclic-rotation graph thrashing (e.g. 2
 ///      graphs instead of 15 for 15 active MTP slots on win_cap=16) with 100% fairness and 0-ULP.
@@ -265,3 +313,6 @@ inline EpochWindowPlan plan_epoch_window(const bool* active, const int* slot_row
 }
 
 }  // namespace strata::program::batch_window_planner
+
+#pragma pop_macro("max")
+#pragma pop_macro("min")
