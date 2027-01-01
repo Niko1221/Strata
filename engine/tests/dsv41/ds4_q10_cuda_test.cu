@@ -4,6 +4,7 @@
 //   2. CUDA engram_dequant & engram_dequant_tok for all 3 formats: BF16 (fmt=4), Q8_0 (fmt=5), IQ4_NL (fmt=2)
 
 #include "ds4_gguf.cuh"
+#include "ds4_gguf_cpu.hpp"
 #include "ds4_iq.cuh"
 #include "ds4_kernels.cuh"
 #include "ds4_q10_cpu.hpp"
@@ -394,6 +395,122 @@ void test_cuda_q10() {
     cudaFree(d_xq); cudaFree(d_xd); cudaFree(d_hq); cudaFree(d_hd);
     cudaFree(d_grp_ptr); cudaFree(d_grp_start); cudaFree(d_grp_ent); cudaFree(d_n_groups);
 }
+
+#if !defined(STRATA_USE_HIP)
+// Compare mixed dispatch with a low-bit gate/up followed by a standalone MXFP4 down.
+// The down control must still use per-32 scales when DS4_IQ_Q8K=1.
+void test_mixed_down(int gate) {
+    namespace gg = strata::ds4::gguf;
+    namespace iq = strata::ds4::gguf::iq;
+    constexpr int D = 512, F = 256, T = 16, N = 19;
+    const size_t gu = F * iq::row_bytes(gate, D), bytes = 2 * gu + gg::mx_bytes(D, F);
+    std::mt19937 rng(1214 + gate);
+    uint8_t* blob;
+    unsigned long long* plan;
+    float *x, *w, *h, *part, *ref, *out;
+    uint16_t *h16, *ref16;
+    int *group, *idx;
+    CK(cudaMallocManaged(&blob, bytes));
+    CK(cudaMallocManaged(&plan, T * 8 * sizeof(*plan)));
+    CK(cudaMallocManaged(&w, T * 8 * sizeof(float)));
+    CK(cudaMallocManaged(&x, N * D * sizeof(float)));
+    CK(cudaMallocManaged(&h, T * 8 * F * sizeof(float)));
+    CK(cudaMallocManaged(&part, T * 8 * D * sizeof(float)));
+    CK(cudaMallocManaged(&ref, N * D * sizeof(float)));
+    CK(cudaMallocManaged(&out, N * D * sizeof(float)));
+    CK(cudaMallocManaged(&h16, N * F * sizeof(uint16_t)));
+    CK(cudaMallocManaged(&ref16, N * F * sizeof(uint16_t)));
+    CK(cudaMallocManaged(&group, (3 + T) * sizeof(int)));
+    CK(cudaMallocManaged(&idx, N * sizeof(int)));
+    for (size_t i = 0; i < bytes; ++i) blob[i] = uint8_t(rng());
+    const int block = iq::block_bytes(gate);
+    const uint16_t scale = strata::kernels::f16_from_f32(0.0009765625f);
+    for (size_t i = 0; i < 2 * gu; i += block)
+        std::memcpy(blob + i + (gate == iq::kQ3_K ? block - 2 : 0), &scale, 2);
+    for (size_t i = 2 * gu; i < bytes; i += gg::kMxBytes) blob[i] = uint8_t(119 + rng() % 4);
+    for (int i = 0; i < N * D; ++i) x[i] = float(int(rng() % 201) - 100) / 128;
+    for (int i = 0; i < N; ++i) idx[i] = N - 1 - i;
+    for (int i = 0; i < T * 8; ++i) {
+        plan[i] = i % 8 == 0 ? reinterpret_cast<unsigned long long>(blob) : 0;
+        w[i] = 1.0f;
+    }
+    group[0] = 1; group[1] = 0; group[2] = T;
+    for (int t = 0; t < T; ++t) group[3 + t] = 8 * t;
+    gg::x3::ExpertLayout mixed{};
+    mixed.fmt = gg::kFmtMXFP4;
+    mixed.trellis[1] = gu;
+    mixed.trellis[2] = 2 * gu;
+    mixed.K[0] = mixed.K[1] = gate;
+    mixed.K[2] = gg::kTypeMXFP4;
+    auto low = mixed, mx = mixed;
+    low.K[2] = gate;
+    mx.K[0] = mx.K[1] = gg::kTypeMXFP4;
+    const int errors = gg::launch_errors();
+    gg::x3::MoeArgs a{};
+    a.k = 1; a.n_embd = D; a.n_ff = F; a.plan_ptr = plan; a.plan_w = w;
+    CK(cudaMemset(h, 0, T * 8 * F * sizeof(float)));
+    for (int t = 0; t < T; ++t) {
+        a.lay = low;
+        gg::moe_gate_up(a, x + t * D, h + t * 8 * F, nullptr);
+        a.lay = mx;
+        gg::moe_down(a, h + t * 8 * F, nullptr, ref + t * D, nullptr);
+        a.lay = mixed;
+        gg::moe_gate_up(a, x + t * D, h + t * 8 * F, nullptr);
+        gg::moe_down(a, h + t * 8 * F, nullptr, out + t * D, nullptr);
+    }
+    CK(cudaDeviceSynchronize());
+    CHECK(!std::memcmp(ref, out, T * D * sizeof(float)), "mixed token: %s", iq::name(gate));
+    gg::x3::WinArgs win{};
+    win.k = 1; win.T = T; win.n_embd = D; win.n_ff = F; win.lay = mixed;
+    win.x = x; win.x_stride = D; win.out = out; win.out_stride = D; win.h = h; win.part = part;
+    win.plan_ptr = plan; win.plan_w = w; win.grp_ptr = plan;
+    win.n_groups = group; win.grp_start = group + 1; win.grp_ent = group + 3;
+    CK(cudaMemset(h, 0, T * 8 * F * sizeof(float)));
+    CK(cudaMemset(out, 0, T * D * sizeof(float)));
+    CHECK(gg::win_experts(win, nullptr), "mixed window: %s", iq::name(gate));
+    CK(cudaDeviceSynchronize());
+    CHECK(!std::memcmp(ref, out, T * D * sizeof(float)), "window vs tokens: %s", iq::name(gate));
+    // Same hidden activations on both devices; only the order of the float sums can differ.
+    std::vector<uint8_t> act(gg::mx_act_bytes(F));
+    std::vector<float> cpu(D);
+    double peak = 0, delta = 0;
+    for (int t = 0; t < T; ++t) {
+        gg::mx_quant(h + t * 8 * F, F, act.data());
+        const void* ap = act.data();
+        for (int row = 0; row < D; row += 64) {
+            float* yp = cpu.data() + row;
+            gg::mx_rows(blob + 2 * gu, gg::mx_row_bytes(F), F, row, row + 64, &ap, 1, &yp);
+        }
+        for (int i = 0; i < D; ++i) {
+            const double v = ref[t * D + i];
+            CHECK(std::isfinite(cpu[i]) && std::isfinite(v), "nonfinite down");
+            peak = std::fmax(peak, std::fabs(v));
+            delta = std::fmax(delta, std::fabs(v - cpu[i]));
+        }
+    }
+    CHECK(peak > 0 && delta <= peak * 1e-5, "CPU/CUDA MXFP4 down: %s", iq::name(gate));
+    std::printf("mixed %s/MXFP4 down max error / peak %.3f ppm\n", iq::name(gate), 1e6 * delta / peak);
+    gg::x3::SetArgs sa{};
+    sa.wbase = blob; sa.stride = bytes; sa.n_exp = 1; sa.bounds = group + 1; sa.n_embd = D; sa.n_ff = F;
+    for (int rows : {2, N}) {   // light rows, then the tiled prompt path
+        group[2] = sa.max_rows = rows;
+        sa.lay = low;
+        gg::set_gate_up(sa, x, D, idx, ref16, F, nullptr);
+        sa.lay = mx;
+        gg::set_down(sa, ref16, F, ref, D, nullptr);
+        sa.lay = mixed;
+        gg::set_gate_up(sa, x, D, idx, h16, F, nullptr);
+        gg::set_down(sa, h16, F, out, D, nullptr);
+        CK(cudaDeviceSynchronize());
+        CHECK(!std::memcmp(ref16, h16, rows * F * sizeof(uint16_t)), "mixed gate/up: %s", iq::name(gate));
+        CHECK(!std::memcmp(ref, out, rows * D * sizeof(float)), "mixed set down: %s", iq::name(gate));
+    }
+    CHECK(gg::launch_errors() == errors, "mixed launch errors: %s", iq::name(gate));
+    CK(cudaFree(blob)); CK(cudaFree(plan)); CK(cudaFree(w)); CK(cudaFree(x));
+    CK(cudaFree(h)); CK(cudaFree(part)); CK(cudaFree(ref)); CK(cudaFree(out));
+    CK(cudaFree(h16)); CK(cudaFree(ref16)); CK(cudaFree(group)); CK(cudaFree(idx));
+}
+#endif
 
 void test_cuda_engram_3formats() {
     using namespace strata::ds4;
@@ -937,6 +1054,10 @@ int main(int argc, char** argv) {
     }
     std::printf("Running strata-dsv41 GPU Q1_0 + Q5_K + WMMA + 3-format Engram tests...\n");
     test_cuda_q10();
+#if !defined(STRATA_USE_HIP)
+    namespace iq = strata::ds4::gguf::iq;
+    for (int gate : {iq::kIQ2_XS, iq::kIQ2_XXS, iq::kIQ2_S, iq::kIQ3_XXS, iq::kQ3_K}) test_mixed_down(gate);
+#endif
     test_cuda_engram_3formats();
     test_cuda_q5k_and_wmma();
     test_sparse_attn_partial_tile_finite();

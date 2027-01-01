@@ -2873,12 +2873,18 @@ struct Model::Impl {
             off += align256(bytes) + (store_gb() > 0 ? ExpertStore::kSlack : 0);   // (the store's aligned reads spill into the gaps)
         }
         l.lay.fmt = gg::kFmtMXFP4;
-        if (!gg::mx_experts(l.lay) && (gg::expert_type(l.lay, 0) != gg::expert_type(l.lay, 1) ||
-                                       gg::expert_type(l.lay, 0) == gg::kTypeMXFP4 ||
-                                       gg::expert_type(l.lay, 2) == gg::kTypeMXFP4)) {
+        const int gate = gg::expert_type(l.lay, 0);
+        bool down_ok = gg::mx_down(l.lay) == (gate == gg::kTypeMXFP4);
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+        // The five mixed layouts in Unsloth 1214 UD-IQ3_XXS. Dense-only types cannot run gate/up.
+        const bool mixed_gate = gate == gg::iq::kIQ2_XS || gate == gg::iq::kIQ2_XXS || gate == gg::iq::kIQ2_S ||
+                                gate == gg::iq::kIQ3_XXS || gate == gg::iq::kQ3_K;
+        down_ok = down_ok || (gg::mx_down(l.lay) && mixed_gate);
+#endif
+        if (gate != gg::expert_type(l.lay, 1) || !down_ok) {
             err = P + ": gate / up / down of types " + gg::type_name(l.lay.K[0]) + " / " +
                   gg::type_name(l.lay.K[1]) + " / " + gg::type_name(l.lay.K[2]) +
-                  " (gate and up must match; MXFP4 does not mix with the others)";
+                  " (gate and up must match; this combination must be supported by the backend)";
             return false;
         }
         l.blob = off;
@@ -2908,7 +2914,8 @@ struct Model::Impl {
         // that has no GPU kernel can only be computed there: refuse it.  Any other may never reach the lane (all its
         // experts in VRAM): a warning, and the lane stops the engine rather than answer zeros (cpu_experts_*)
         std::string why;
-        if (!lane_fmt_ok(l, why)) {
+        gg::IqCpu fm;
+        if (!lane_fmt_ok(l, fm, why)) {
             const std::string msg = P + ": the CPU lane cannot compute experts of types " + gg::type_name(l.lay.K[0]) + " / " +
                                     gg::type_name(l.lay.K[2]) + ": " + why;
             if (l.cpu_only) {
@@ -2925,11 +2932,12 @@ struct Model::Impl {
         return true;
     }
     // cpu_experts_iq / cpu_experts_mx take this layer's experts (the checks they make before computing); `why` if not
-    bool lane_fmt_ok(const Layer& l, std::string& why) const {
+    bool lane_fmt_ok(const Layer& l, gg::IqCpu& fm, std::string& why) const {
         const int E = g.dim, FF = g.ff;
         if (gg::mx_experts(l.lay)) return true;   // (cpu_experts_mx's own kernels)
-        gg::IqCpu fm;
         if (!gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), E, FF, fm, why)) return false;
+        // Mixed down uses mx_quant's per-32 float scales, including the padded tail.
+        if (gg::mx_down(l.lay)) fm.h_bytes = gg::mx_act_bytes(FF);
         const size_t row = (size_t) E * 4;
         if (fm.act_bytes > row || fm.h_bytes > row) {
             why = "activation rows too large";
@@ -9757,8 +9765,7 @@ struct Model::Impl {
         const int ne = (int) ents.size();
         gg::IqCpu fm;
         std::string ferr;
-        if (!gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), E, FF, fm, ferr) ||
-            fm.act_bytes > (size_t) E * 4 || fm.h_bytes > (size_t) E * 4) {
+        if (!lane_fmt_ok(l, fm, ferr)) {
             // (a layer that cannot be computed here and has no GPU kernel is refused at load: if one gets here anyway,
             // stop rather than answer zeros; Project Maya #620)
             std::fprintf(stderr, "ds4: layer %d's CPU-lane experts: %s (cannot compute them; aborting)\n", l.il,
@@ -9813,6 +9820,7 @@ struct Model::Impl {
         uint8_t* aq = (uint8_t*) c_xh.data();
         const bool gu_q10 = (fm.tg == gg::kTypeQ1_0);
         const bool dn_q10 = (fm.td == gg::kTypeQ1_0);
+        const bool dn_mx = (fm.td == gg::kTypeMXFP4);
         const size_t lut_stride = (gu_q10 || dn_q10)
             ? ((std::max(gg::q10_act_lut_bytes(E), gg::q10_act_lut_bytes(FF)) + 63u) & ~size_t{63u}) : 0u;
         uint8_t* lut_base = nullptr;
@@ -9870,22 +9878,19 @@ struct Model::Impl {
             int hq_slots[kSlots];
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) hq_slots[n_hq++] = en.slot0 + i;
+            auto quant_h = [&](int j) {
+                const int sl = hq_slots[j];
+                uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
+                const float* src = c_xhd.data() + (size_t) sl * FF;
+                if (dn_mx) gg::mx_quant(src, FF, hdst);
+                else gg::iq_cpu_quant(fm.d_act, src, FF, hdst);
+                if (dn_q10) gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
+            };
             if (n_hq >= 2 && !pools.empty()) {
                 // Run once on pool 0 only (avoids duplicate writes and cross-socket cache-line ping-pong when NH > 1).
-                auto fq0 = [&](int j) {
-                    const int sl = hq_slots[j];
-                    uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
-                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, hdst);
-                    if (dn_q10) gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
-                };
-                pools[0]->run(n_hq, fq0);
+                pools[0]->run(n_hq, quant_h);
             } else {
-                for (int j = 0; j < n_hq; ++j) {
-                    const int sl = hq_slots[j];
-                    uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
-                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, hdst);
-                    if (dn_q10) gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
-                }
+                for (int j = 0; j < n_hq; ++j) quant_h(j);
             }
         }
         double tq2 = now_ms(); if (cpulog) t_q2 += tq2 - tr1;
@@ -9899,9 +9904,12 @@ struct Model::Impl {
                     const int sl = en.slot0 + i;
                     hp[i] = dn_q10 ? (const void*) (lut_base + (size_t) (kWin + sl) * lut_stride)
                                    : (const void*) (aq + (size_t) (kWin + sl) * E * 4);
-                    yp[i] = c_yd.data() + (size_t) sl * E + (size_t) X * Eh;
+                    // mx_rows writes this job's first output at y[0]; the other dots index within the NUMA part.
+                    yp[i] = c_yd.data() + (size_t) sl * E + (dn_mx ? r0 : X * Eh);
                 }
-                if (dn_q10) {
+                if (dn_mx) {
+                    gg::mx_rows(mx_part_ptr(l, en.e, 2, X), fm.d_row, FF, r0 - X * Eh, r1 - X * Eh, hp, en.n, yp);
+                } else if (dn_q10) {
                     gg::q10_rows_lut(mx_part_ptr(l, en.e, 2, X), fm.d_row, FF, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
                 } else {
                     gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);

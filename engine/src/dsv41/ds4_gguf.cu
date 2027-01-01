@@ -1610,8 +1610,8 @@ bool iq_args(const x3::ExpertLayout& lay, int n_embd, int n_ff, float limit, iq:
     ia.limit = limit;
     ia.tg = expert_type(lay, 0);
     ia.td = expert_type(lay, 2);
-    if (ia.tg != expert_type(lay, 1) || !iq::supported(ia.tg) || !iq::supported(ia.td) || n_embd % iq::block_values(ia.tg) != 0 ||
-        n_ff % iq::block_values(ia.td) != 0) {
+    if (ia.tg != expert_type(lay, 1) || !iq::supported(ia.tg) || !type_on_device(ia.td) || n_embd % iq::block_values(ia.tg) != 0 ||
+        n_ff % type_block(ia.td) != 0) {
         std::fprintf(stderr, "ds4 gguf %s: expert types %s / %s / %s (n_embd %d, n_ff %d) not covered\n", who,
                      type_name(expert_type(lay, 0)), type_name(expert_type(lay, 1)), type_name(expert_type(lay, 2)),
                      n_embd, n_ff);
@@ -1992,7 +1992,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     m.part = sc->part;
     m.hq = sc->hq;
     m.hd = sc->hd;
-    if (!mx_experts(a.lay)) {   // low-bit experts: Blackwell Wave 2 or ds4_iq's down, then the same combine
+    if (!mx_down(a.lay)) {   // low-bit experts: Blackwell Wave 2 or ds4_iq's down, then the same combine
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down")) return;
         bool sm120_done = false;
@@ -2059,6 +2059,7 @@ bool win_experts_compute(const x3::WinArgs& a, cudaStream_t s, bool quant_x) {
     m.hd = sc->hd;
     const int groups = a.T * a.k;   // at most (the blocks past the real count return at once)
     const bool mx = mx_experts(a.lay);
+    const bool down_mx = mx_down(a.lay);
     iq::Args ia;
     if (!mx) {   // low-bit experts: ds4_iq's kernels on the same groups and scratch
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts")) return false;
@@ -2084,8 +2085,9 @@ bool win_experts_compute(const x3::WinArgs& a, cudaStream_t s, bool quant_x) {
     } else {
         iq::gate_up(ia, groups, a.T, s);
     }
-    (mx ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);   // (rows of picks not on the device: unused)
-    if (mx) {
+    // A mixed expert still needs per-32 MXFP4 scales here, even with DS4_IQ_Q8K on for gate/up.
+    (down_mx ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+    if (down_mx) {
 #if defined(STRATA_METAL)
         // mx_down_kernel on the Metal dispatch; the launch below is the fallback
         if (!::strata::dsv41::metal_host::mx_dn(a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
@@ -2225,7 +2227,7 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
 void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s) {
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
     if (!mx_geometry("set_down", 1, sa.n_embd, sa.n_ff)) return;
-    if (!mx_experts(sa.lay)) {   // low-bit experts: ds4_iq's sets
+    if (!mx_down(sa.lay)) {   // low-bit experts: ds4_iq's sets
         iq::Args ia;
         if (!iq_args(sa.lay, sa.n_embd, sa.n_ff, sa.limit, ia, "set_down")) return;
         iq::SetArgs q = iq_set(sa);
