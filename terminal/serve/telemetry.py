@@ -1774,7 +1774,9 @@ def monitor_reader(index=0, amd=False, hip_names=None, intel=False):
     (AppleSensors: private calls, so only here, never in the server's VRAM checks or the drafter's sizing).  Every other caller keeps
     gpu_reader, so their decisions are unchanged.  `hip_names`: the cards the HIP runtime itself enumerates, in its own order,
     when the server could ask the engine package (server.hip_device_names), so the ADL2 reader's number lines up with the
-    engine's (#7900XTX + RX 550).  `intel`: the SYCL backend's card (gpu_reader)."""
+    engine's (#7900XTX + RX 550).  `intel`: the SYCL backend's card (gpu_reader).
+    On Linux, when no backend is known and no other card answers, an AMD card's sysfs readings (#3157: a run config of the HIP
+    build need not name its backend)."""
     g = gpu_reader(index, amd, intel)
     if sys.platform == "darwin" and not amd and hasattr(g, "attach_sensors"):
         sensors = apple_sensors()                    # None unless STRATA_MACOS_SENSORS=1
@@ -1782,6 +1784,10 @@ def monitor_reader(index=0, amd=False, hip_names=None, intel=False):
             g.attach_sensors(sensors)
     if amd and os.name == "nt" and not g.ok():
         return _AmdWin(index, hip_names)
+    if not amd and not intel and sys.platform.startswith("linux") and not g.ok():
+        radeon = _Amd(index)
+        if radeon.ok():
+            return radeon
     return g
 
 
