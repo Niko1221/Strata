@@ -792,6 +792,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (spec_path) {
             // DFly2 lossless greedy + exact probabilistic rejection sampling: tokens are emitted as they are accepted.
             // On picture turns (pos.delta != 0), keep linear verify (tree=false) so vis->fix_k / vis->fix_q apply exact 3D mRoPE pos.delta!
+            const bool kv_host_now = r.kv_is_host || (r.kv_resident_on && !r.kv_using_res);
+            spec->begin_request(kv_host_now);
             const bool saved_tree = spec->cfg.tree;
             if (has_images) spec->cfg.tree = false;
             std::string fin, e2;

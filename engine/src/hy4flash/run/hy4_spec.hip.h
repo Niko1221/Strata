@@ -12,6 +12,7 @@
 #include <functional>
 
 #include "hy4_dfly2.hip.h"
+#include "hy4_spec_cost.h"
 
 namespace hy4 {
 
@@ -50,10 +51,9 @@ public:
     // cost model
     double tp = 0;      // plain step ms (EMA)
     double tv[9] = {};  // verify ms by m (EMA), 0 = not measured
-    long tv_step[9] = {};  // spec_iters at last tv[m] measurement (for cold-start stale refresh)
+    long tv_step[9] = {};  // total_steps (spec_iters + plain_iters) at last tv[m] measurement
     int tv_cnt[9] = {};
-    static constexpr double DM[8] = {16.0, 26.5, 35.6, 43.9, 51.4, 58.2, 64.8, 70.8};
-    static double dm_scale(int m) { return (5.1 + 0.127 * DM[std::max(1, std::min(m, 8)) - 1]) / 7.13; }
+    static double dm_scale(int m) { return spec_dm_scale(m); }
     // confidence calibration, buckets by conf
     static constexpr float EDGE[5] = {0.2f, 0.4f, 0.6f, 0.8f, 0.9f};
     static constexpr float MID[6] = {0.1f, 0.3f, 0.5f, 0.7f, 0.85f, 0.95f};
@@ -62,6 +62,8 @@ public:
     struct Iter { double ms; int tok; };
     std::deque<Iter> win;
     int plain_left = 0, P = 8;
+    int zero_k_streak = 0;
+    int last_kv_host = -1;
     bool probing = false;
     int32_t* h_arg = nullptr;
     int y[DFLY_BMAX + 1] = {};
@@ -111,24 +113,17 @@ public:
         const int b = bucket(c);
         return cy[b] / cn[b];
     }
-    double tver(int m) const {  // verify ms for m tokens (with stale cold-start refresh so early cold-vcache m=8 never locks out large windows)
-        // Find most recently measured m' != m to derive a fresh scale anchor if tv[m] is missing or stale
-        int ref_m = 0;
-        long best_st = -1;
-        for (int k = 2; k <= 8; ++k) {
-            if (tv[k] > 0 && tv_step[k] > best_st) { best_st = tv_step[k]; ref_m = k; }
+    long total_steps() const { return S.spec_iters + S.plain_iters; }
+    double tver(int m) const {
+        return spec_tver_estimate(m, tp, tv, tv_step, total_steps(), r.hyb);
+    }
+    // Preserve escalated backoff (P, plain_left) across same-tier --serve turns so persistently slow verify stays
+    // amortized, while clearing tv[] and backoff state if the request switched between host KV and resident VRAM KV.
+    void begin_request(bool kv_tier_is_host) {
+        if (spec_begin_request_state(kv_tier_is_host, last_kv_host, tv, tv_step, tv_cnt,
+                                     P, plain_left, zero_k_streak, probing)) {
+            win.clear();
         }
-        const double est = (ref_m > 0) ? (tv[ref_m] * dm_scale(m) / dm_scale(ref_m))
-                                       : ((tp > 0 ? tp : 30.0) * dm_scale(m));
-        if (tv[m] <= 0) return est;
-        const long age = S.spec_iters - tv_step[m];
-        const long stale_age = r.hyb ? 6 : 12;
-        if (age > stale_age && tv[m] > est * 1.15) {
-            // Smoothly decay stale cold measurement toward fresh estimate so choose_m re-probes m
-            const double w = std::min(0.85, (double)(age - stale_age) / (r.hyb ? 12.0 : 24.0));
-            return tv[m] * (1.0 - w) + est * w;
-        }
-        return tv[m];
     }
     int choose_k(int K) const {
         if (!cfg.adaptive) return K;
@@ -189,15 +184,7 @@ public:
             while (m < tr.M && node_conf[m] > cfg.cut) ++m;
             return m;
         }
-        const double tpl = tp > 0 ? tp : 46.0;
-        int best_m = 1;
-        double bt = 1.0 / tpl, E = 0.0;
-        for (int m = 2; m <= tr.M; ++m) {
-            E += (double)node_reach[m - 1];
-            const double thr = (1.0 + E) / tver(m);
-            if (thr > bt) { bt = thr; best_m = m; }
-        }
-        return best_m;
+        return spec_choose_m_cost(tr.M, node_reach, tp, tv, tv_step, total_steps(), r.hyb);
     }
 
     int sample_host_row0(const SampleOpts* samp, const std::vector<int32_t>& hist, std::mt19937_64* rng) {
@@ -243,7 +230,7 @@ public:
             ++S.backoffs;
             plain_left = P;
             S.P_final = P;
-            P = std::min(P * 2, r.hyb ? 64 : 256);
+            P = spec_backoff_next_p(P);
             win.clear();
             probing = false;
         } else if (n >= 8 && ratio < 0.9 * tp) {
@@ -350,6 +337,11 @@ public:
             S.t_draft += tdraft;
             S.drafted += (tr.M - 1);
             int T = choose_m(tr);
+            if (T == 1 && probing && win.empty() && tr.M >= 2 && cfg.adaptive && cfg.cut < 0 && node_reach[1] >= 0.25f) {
+                // First step of a post-backoff probe already paid draft_tree(); verify a compact window to refresh tv[]
+                // instead of discarding thousands of drafts unverified at K'=0.
+                T = std::min(tr.M, 4);
+            }
             if (T > tr.M) T = tr.M;
             tr.M = T;
             const int Kp = T - 1;
@@ -364,12 +356,22 @@ public:
                 fwd = a + 1;
                 ++S.hist[0];
                 note_iter((now_s() - ti0) * 1000.0, 1, true);
+                if (cfg.adaptive && cfg.cut < 0 && ++zero_k_streak >= 2 && plain_left == 0) {
+                    ++S.backoffs;
+                    plain_left = P;
+                    S.P_final = P;
+                    P = spec_backoff_next_p(P);
+                    win.clear();
+                    probing = false;
+                    zero_k_streak = 0;
+                }
                 S.t_spec_total += (now_s() - ti0) * 1000.0;
                 ++S.spec_iters;
                 if (!push_emit(nx)) break;
                 d.sam_ingest_host(&tok.back(), 1);
                 continue;
             }
+            zero_k_streak = 0;
             bool is_branched = false;
             for (int i = 1; i < T; ++i)
                 if (tr.parent[i] != i - 1) { is_branched = true; break; }
@@ -537,12 +539,9 @@ public:
                 cy[b] += accepted_primary ? 1.0 : 0.0;
                 if (cn[b] > 200) { cn[b] *= 0.5; cy[b] *= 0.5; }
             }
-            // #636: Never let a one-time HIP/CUDA Graph capture spike poison tv[T] or backoff win!
+            // #636: Never let a one-time HIP/CUDA Graph capture spike or cold first-sample I/O burst poison tv[T]!
             if (!was_cg_cap) {
-                const double alpha = (tv_cnt[T] < 4 || S.spec_iters < 16) ? 0.5 : 0.3;
-                tv[T] = tv[T] > 0 ? (1.0 - alpha) * tv[T] + alpha * tver_ms : tver_ms;
-                tv_step[T] = S.spec_iters;
-                ++tv_cnt[T];
+                spec_record_tver(T, tver_ms, tp, total_steps(), S.spec_iters, tv, tv_step, tv_cnt);
             }
             S.t_verify += tver_ms;
             S.verified_slots += Kp;
