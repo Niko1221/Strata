@@ -6962,6 +6962,12 @@ class Service:
             native_xml = (getattr(self, "family", None) in (None, "qwen4")
                           and toolformat.tool_format(getattr(getattr(self, "template", None), "source", None)) == "xml"
                           and vocab.exact_special(constrain.TOOL_CALL) is not None)
+            if fmt.get("type") == "bare" and not native_xml:
+                # Activating the previously inert bare path on another dialect can prohibit its
+                # real call marker altogether. Keep that route free until its envelope is covered.
+                constrain.note_once("bare tool grammar off for this tokenizer/template: native XML "
+                                    "with an exact special opener is required")
+                return sampling
             xml_names = bool(names) and native_xml
             c = constrain.Constraint(vocab, constrain.grammar(fmt, bool(tools), vocab, tool_names=names or None,
                                                              xml_names=xml_names),

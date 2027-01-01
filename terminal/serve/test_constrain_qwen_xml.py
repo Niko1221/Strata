@@ -197,6 +197,94 @@ class Portable(unittest.TestCase):
         self.assertEqual(c.failed, "tool call")
         self.assertEqual(self.rows(c)[0], "MF")
 
+    def test_bare_actual_route_and_capability_gate(self):
+        self.assertNotIn(C.KEY, self.arm(enabled=False))
+        self.assertNotIn(C.KEY, self.arm(force="<tool_call>"))
+        self.assertNotIn(C.KEY, self.arm(tools=[]))
+        self.svc.engine.supports_mask = False
+        self.assertNotIn(C.KEY, self.arm())
+        self.svc.engine.supports_mask = True
+        with patch.object(C, "available", return_value=False):
+            self.assertNotIn(C.KEY, self.arm())
+        self.assertIn(C.KEY, self.arm(enum=False))
+        self.assertIn(C.KEY, self.arm(enum=True))
+
+    def test_bare_enum_real_xml_and_mtp(self):
+        c = self.arm()[C.KEY]
+        counts = collections.Counter()
+        self.advance(c, OPENER + "read_file>", counts)
+        self.assertEqual(c.failed, "tool call")
+        self.assertIsNone(c.mask())
+        self.assertEqual(self.rows(c)[0], "MF")
+        self.assertGreater(counts["MKN"], 0, counts)
+        self.exercise_parser(CALL, ("read_file", {"path": "x.txt"}))
+
+    def test_wrong_name_is_denied_before_function_close(self):
+        c = self.arm()[C.KEY]
+        # Tokenize the whole candidate: the real vocabulary may fuse "=" with the first name
+        # bytes. The rejection may therefore occur at a different token than in a byte tokenizer.
+        rejected = []
+        for t in self.ids(OPENER + "unknown>"):
+            if not C.Constraint.allowed(c.mask(), t):
+                rejected.append(t)
+                break
+            c.feed(t)
+        self.assertEqual(len(rejected), 1)
+        self.assertIsNone(c.failed)
+        c = self.arm()[C.KEY]
+        self.advance(c, OPENER + "read_file_extra>")
+        self.assertEqual(c.failed, "tool call")
+
+    def test_longer_prefix_name_and_closing_delimiter(self):
+        c = self.arm()[C.KEY]
+        self.advance(c, OPENER + "read_file")
+        # A complete shorter name may close, and a longer declared name may continue.
+        self.assertTrue(C.Constraint.allowed(c.mask(), self.ids(">")[0]))
+        self.assertTrue(C.Constraint.allowed(c.mask(), self.ids("_extra")[0]))
+        self.assertIsNone(c.failed)
+        self.advance(c, "_extra>")
+        self.assertEqual(c.failed, "tool call")
+
+    def test_prose_stays_possible_and_bare_without_enum_releases(self):
+        c = self.arm()[C.KEY]
+        self.advance(c, "Ordinary answer; no file needed.")
+        self.assertIsNone(c.failed)
+        c = self.arm(enum=False)[C.KEY]
+        self.advance(c, "<tool_call>")
+        self.assertEqual(c.failed, "tool call")
+        self.assertIsNone(c.mask())
+
+
+    def test_bare_unsupported_dialects_keep_free_decoding(self):
+        # The grammar supports only native XML with the exact special opener. Other
+        # supported server dialects use their own envelope; a generic mask would forbid it.
+        cases = (("nemochonk", "[TOOL_CALLS][ARGS][MODEL_SETTINGS]"),
+                 ("hy4", "<tool_calls{}>"),
+                 ("deepseek41", "<|DSML|function_calls>"),
+                 ("inkling2", "<|content_invoke_tool_json|>"),
+                 ("muse", "<atem:function_calls>"),
+                 ("ling32", "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key>"),
+                 (None, '<tool_call> tools {"name":"x"}'),
+                 (None, "unknown template"))
+        for family, template in cases:
+            for enum in (True, False):
+                with self.subTest(family=family, enum=enum):
+                    self.assertNotIn(C.KEY, self.arm(enum=enum, family=family, template_source=template))
+        # The established explicit schema path is not disabled just because bare needs a gate.
+        self.assertIn(C.KEY, self.arm(FMT, family="nemochonk", template_source="[TOOL_CALLS][ARGS][MODEL_SETTINGS]"))
+
+    def test_bare_text_opener_and_alias_fallback(self):
+        t = ByteTokenizer()
+        stop = set(t.encode("<|im_end|>", parse_special=True))
+        v = C.Vocab(t, stop)
+        self.assertIsNone(v.exact_special(C.TOOL_CALL))
+        self.svc.tok, self.svc.stop_ids, self.svc._llg_vocab = t, stop, v
+        self.assertNotIn(C.KEY, self.arm())
+        self.assertNotIn(C.KEY, self.arm(enum=False))
+        self.svc.tok, self.svc.stop_ids, self.svc._llg_vocab = self.tok, self.stop, self.vocab
+        with patch.object(self.vocab, "single", return_value=next(iter(self.stop))):
+            self.assertNotIn(C.KEY, self.arm())
+
 
 
 @unittest.skipUnless(os.environ.get("STRATA_TEST_QWEN_TOKENIZER"),
