@@ -47,6 +47,22 @@ cache_paths = [
 ]
 
 [[validators]]
+id = "numerical-tools-cpu"
+track_id = "qwen4-nvfp4"
+claim = "Offline logit and reproducibility fixtures check floating-point distance and token agreement."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+# The interpreter and NumPy installation affect the exercised comparison paths.
+cache_policy = "never"
+description = "Run each numerical suite separately and require pytest, NumPy and collected tests"
+command = "sh -c 'set -eu; python3 -B -c \"import numpy\"; for suite in terminal/tools/test_logits_dump.py terminal/tools/test_reproducibility.py; do python3 -B -m pytest -q -p no:cacheprovider \"$suite\"; done'"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 0.8
+resource_lock = "cpu:local"
+
+[[validators]]
 id = "cleanroom-no-ggml-vendored"
 track_id = "qwen4-nvfp4"
 claim = "All repository sources pass cleanroom provenance checks and vendored manifests match."
@@ -72,6 +88,22 @@ cache_paths = [
   "engine/include/strata/execution/window_width_contract.hpp",
   "engine/include/strata/spec/speculative_controller.hpp",
 ]
+
+[[validators]]
+id = "decision-replay-tools-cpu"
+track_id = "qwen4-nvfp4"
+claim = "Recorded routing and serving decision comparisons pass the offline replay fixtures."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+# The interpreter and NumPy installation affect the exercised comparison paths.
+cache_policy = "never"
+description = "Run the decision table, Flash-Next and serving comparator suites separately"
+command = "sh -c 'set -eu; python3 -B -c \"import numpy\"; for suite in tools/test_decision_replay.py tools/test_flash_replay.py tools/test_serve_decisions.py; do python3 -B -m pytest -q -p no:cacheprovider \"$suite\"; done'"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 0.8
+resource_lock = "cpu:local"
 
 [[validators]]
 id = "qwen4-cpp17-header-portability"
@@ -105,6 +137,23 @@ cache_paths = [
   "engine/src/backends/metal/provider.hpp",
   "engine/src/backends/sycl/provider.hpp",
 ]
+
+[[validators]]
+id = "execution-contracts-flash-next-cpu"
+track_id = "qwen4-nvfp4"
+claim = "The flash_next CPU build passes runtime policy, EngineBuilder, provider, window, spill, Qwen3.6 context, Inkling device, provider matrix and NemoChonk plan checks."
+method = "contract"
+requires = ["cpu"]
+depends_on = ["qwen4-cpp17-header-portability"]
+run_policy = "automatic"
+# Provider headers, CMake configuration and compiler selection affect these results.
+cache_policy = "never"
+description = "Build the shared CPU tests with flash_next and require each named CTest to run"
+command = "sh -c 'set -eu; build=$(mktemp -d); cleanup() { rm -rf -- \"$build\"; }; trap cleanup EXIT; set -- runtime_policy_test engine_builder_test backend_provider_test hip_provider_test metal_provider_test sycl_provider_test b16_t32_planner_test kqp_switches_test q36_context_fit_test ink_caps_test predictive_contract_matrix_test ncx_plan_test; cmake -S engine -B \"$build\" -G \"Unix Makefiles\" -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_TESTS=ON -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF -DSTRATA_GEOMETRY=flash_next; cmake --build \"$build\" -j4 --target \"$@\"; for name in \"$@\"; do ctest --test-dir \"$build\" --output-on-failure --no-tests=error -R \"^$name$\"; done'"
+timeout_secs = 120
+watts = 45.0
+est_duration_s = 3.0
+resource_lock = "cpu:local"
 
 [[validators]]
 id = "qwen4-nvfp4-e2e-cpu"
@@ -167,64 +216,4 @@ cache_paths = [
   "engine/src/core/nv_defaults_test.cpp",
   "engine/src/core/engine_builder_test.cpp",
   "engine/src/core/model_family_registry_test.cpp",
-]
-
-[[validators]]
-id = "execution-contracts-flash-next-cpu"
-track_id = "qwen4-nvfp4"
-claim = "Shared execution contracts, multi-backend providers, NCX/Q36/Inkling/KQP planners, and non-Q4-lite snapshot defaults pass via flash_next Release CTest on CPU."
-method = "contract"
-requires = ["cpu"]
-depends_on = ["qwen4-cpp17-header-portability"]
-run_policy = "automatic"
-cache_policy = "content"
-description = "Build in TMPDIR under flash_next geometry and run 11 core contract/planner CPU CTest suites"
-command = "sh -c 'set -e; TMPB=$(mktemp -d); trap \"rm -rf $TMPB\" EXIT; cmake -S engine -B \"$TMPB\" -G \"Unix Makefiles\" -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_TESTS=ON -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_GEOMETRY=flash_next >/dev/null; EXTRA_T=\"\"; EXTRA_R=\"\"; if [ -f engine/tests/nemochonk/test_ncx_plan.cpp ]; then EXTRA_T=ncx_plan_test; EXTRA_R=\"|ncx_plan_test\"; fi; cmake --build \"$TMPB\" -j4 --target runtime_policy_test engine_builder_test predictive_contract_matrix_test backend_provider_test hip_provider_test metal_provider_test sycl_provider_test $EXTRA_T b16_t32_planner_test kqp_switches_test q36_context_fit_test >/dev/null; ctest --test-dir \"$TMPB\" --output-on-failure -R \"^(runtime_policy_test|engine_builder_test|predictive_contract_matrix_test|backend_provider_test|hip_provider_test|metal_provider_test|sycl_provider_test${EXTRA_R}|b16_t32_planner_test|kqp_switches_test|q36_context_fit_test)$\"'"
-timeout_secs = 120
-watts = 45.0
-est_duration_s = 3.0
-resource_lock = "cpu:local"
-cache_paths = [
-  "engine/CMakeLists.txt",
-  "engine/include/strata/execution/engine_builder.hpp",
-  "engine/include/strata/execution/execution_capabilities.hpp",
-  "engine/include/strata/execution/numerical_contract.hpp",
-  "engine/include/strata/memory/kv_format.hpp",
-  "engine/include/strata/memory/placement.hpp",
-  "engine/include/strata/program/batch_window_planner.hpp",
-  "engine/include/strata/program/runtime_config.hpp",
-  "engine/include/strata/program/serve_execution.hpp",
-  "engine/include/strata/core/kqp_switches.hpp",
-  "engine/include/strata/qwen35/context_fit.hpp",
-  "engine/src/nemochonk/ncx/ncx_batch_plan.hpp",
-  "engine/src/core/engine_builder_test.cpp",
-  "engine/tests/core/predictive_contract_matrix_test.cpp",
-  "engine/tests/runtime_policy_test.cpp",
-  "engine/tests/nemochonk/test_ncx_plan.cpp",
-  "engine/tests/kqp_switches_test.cpp",
-]
-
-[[validators]]
-id = "numerical-and-decision-tools-cpu"
-track_id = "qwen4-nvfp4"
-claim = "Logits numerical contract checks (LOGS/LGB1) and fail-closed decision-table replay comparators pass offline unit tests on CPU."
-method = "contract"
-requires = ["cpu"]
-run_policy = "automatic"
-cache_policy = "content"
-description = "Run offline unit tests for logits_dump.py, reproducibility contracts, decision_replay.py, and serve_decisions.py"
-command = "sh -c 'set -e; python3 -m unittest discover -s tools -p \"test_*decision*.py\"; python3 terminal/tools/test_logits_dump.py; if python3 -c \"import pytest\" 2>/dev/null; then python3 -m pytest -q terminal/tools/test_reproducibility.py; fi'"
-timeout_secs = 30
-watts = 45.0
-est_duration_s = 0.8
-resource_lock = "cpu:local"
-cache_paths = [
-  "terminal/tools/logits_dump.py",
-  "terminal/tools/test_logits_dump.py",
-  "terminal/tools/test_reproducibility.py",
-  "tools/bench/decision_replay.py",
-  "tools/bench/serve_decisions.py",
-  "tools/test_decision_replay.py",
-  "tools/test_serve_decisions.py",
-  "engine/tests/core/serve_decision_probe.cpp",
 ]
