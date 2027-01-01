@@ -210,6 +210,8 @@ struct CkptAsync {
     std::future<cudaError_t> pending;
     const void* dst = nullptr;   // the checkpoint bytes the copy in flight writes
     void* stage = nullptr;
+    uint64_t stage_tag = 0;   // protected by mu, valid only until the next staging write
+    size_t stage_bytes = 0;
     void* host = nullptr;   // pinned: the DMA lands here, then a plain memcpy (no driver staging beside the decode)
     cudaStream_t stream = nullptr;
     size_t cap = 0;
@@ -229,7 +231,12 @@ struct VramSlot { void* p = nullptr; size_t n = 0; uint64_t tag = 0, used = 0; i
 struct VramSlots { std::vector<VramSlot> s; uint64_t clock = 0, next_tag = 0; };
 VramSlots& vram_slots() { static VramSlots v; return v; }
 int vram_slots_n() {
-    static const int n = [] { const char* v = std::getenv("STRATA_CKPT_VRAM_SLOTS"); return v ? std::max(0, std::min(16, std::atoi(v))) : 0; }();
+    static const int n = [] {
+        const char* v = std::getenv("STRATA_CKPT_VRAM_SLOTS");
+        // -1 reuses the asynchronous copy's staging buffer without allocating another slot.
+        if (v && std::strcmp(v, "-1") == 0) return -1;
+        return v ? std::max(0, std::min(16, std::atoi(v))) : 0;
+    }();
     return n;
 }
 // a slot for `n` bytes on `dev`: a free one, a new one if VRAM allows, else the least recently used (nullptr: none)
@@ -347,7 +354,9 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
                      bool& staged) {
     staged = false;
     const auto j0 = std::chrono::steady_clock::now();
-    conversation_checkpoint_join(nullptr);   // (the staging buffer is reused)
+    const bool reuse_stage = ckpt_async_on() && vram_slots_n() == -1;
+    if (!conversation_checkpoint_join(nullptr) && reuse_stage)
+        return fail(error, "previous asynchronous checkpoint copy failed");
     if (std::getenv("STRATA_PARK_TRACE")) std::fprintf(stderr, "strata parktrace: save join %.2f ms\n",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j0).count());
 #if defined(STRATA_GPU_METAL)
@@ -359,6 +368,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     if (!prepare_deferred(&ss, nullptr, error)) return false;
     const size_t layers = owned_qsa(ss);
     static const bool atr = std::getenv("STRATA_PARK_TRACE") != nullptr;
+    if (reuse_stage) c.dev_tag = 0;   // a reused checkpoint may now be too small to stage
     c.shared_payload.reset();
     const bool ready = c.gdn.size() == z.gdn;   // (a pooled checkpoint's pages are in; a fresh vector faults them all)
     const auto r0 = std::chrono::steady_clock::now();
@@ -376,8 +386,10 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         // read ("invalid resource handle", then a crash).  Under the lock the copy in flight lands first, then the set
         // is resized, filled and handed to the new copy; the background copy itself takes no lock.
         std::lock_guard<std::mutex> lk(a.mu);
-        join_locked(a, nullptr);
+        if (!join_locked(a, nullptr) && reuse_stage)
+            return fail(error, "concurrent asynchronous checkpoint copy failed");
         ckpt_test_point(1);
+        a.stage_tag = 0;   // invalidate before resizing, changing devices or attempting the next copy
         int dev = 0;
         (void) cudaGetDevice(&dev);
         if (a.stage != nullptr && (a.cap < c.gdn.size() || a.dev != dev)) {
@@ -405,6 +417,9 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
                 VramSlots& v = vram_slots();
                 slot->tag = c.dev_tag = ++v.next_tag;
                 slot->used = ++v.clock;
+            } else if (reuse_stage) {
+                a.stage_bytes = c.gdn.size();
+                a.stage_tag = c.dev_tag = ++vram_slots().next_tag;
             }
             uint8_t* dst = c.gdn.data();
             const size_t n = c.gdn.size();
@@ -479,6 +494,11 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     }
     if (atr) std::fprintf(stderr, "strata parktrace: save small copies %.2f ms\n",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
+    // A failed save can be discarded as soon as this function returns.
+    if (!ok && staged && reuse_stage) {
+        conversation_checkpoint_join(c.gdn.data());
+        c.dev_tag = 0;
+    }
     return ok;
 }
 }  // namespace
@@ -499,6 +519,11 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     ss.ple_prev[1] = c.ids.size() >= 1 ? c.ids[c.ids.size() - 1] : -1;
     return true;
 #endif
+    // A temporary checkpoint can go out of scope even on a validation error. Wait for
+    // its host writer before returning, then recheck the device image under the save lock.
+    const bool reuse_stage = ckpt_async_on() && vram_slots_n() == -1;
+    if (reuse_stage && !conversation_checkpoint_join(ckpt_gdn(c).data()))
+        return fail(error, "asynchronous checkpoint copy failed");
     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
@@ -516,6 +541,14 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         std::lock_guard<std::mutex> lk(a.mu);
         int dev = 0;
         (void) cudaGetDevice(&dev);
+        if (a.stage_tag == c.dev_tag && a.dev == dev && a.stage_bytes == cgdn.size()) {
+            // copy() completes on the private stream before this lock is released.
+            if (!copy(ss.gdn_state, a.stage, cgdn.size(), error)) return false;
+            if (std::getenv("STRATA_PARK_TRACE"))
+                std::fprintf(stderr, "strata parktrace: restored %zu GDN bytes from the checkpoint stage\n", cgdn.size());
+            ckpt_test_point(4);
+            from_slot = true;
+        }
         for (VramSlot& x : vram_slots().s)
             if (x.tag == c.dev_tag && x.dev == dev && x.n == cgdn.size()) {
                 x.used = ++vram_slots().clock;
@@ -526,7 +559,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     }
     conversation_detail::ScopedHipCopyBatch hip_batch;
     if (!from_slot) {
-        conversation_checkpoint_join(cgdn.data());
+        if (!reuse_stage) conversation_checkpoint_join(cgdn.data());
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
         if (start_park_on()) {
             CkptAsync& a = ckpt_async();

@@ -30,10 +30,10 @@
 
 namespace strata::core {
 bool conversation_checkpoint_join(const void* only);
-/// Tests only (#6075): `hook(point)` runs at fixed points of an asynchronous checkpoint save (STRATA_CKPT_ASYNC), so a
-/// test can force two savers on two threads into one order: 1 = the save is about to take the staging buffer, 2 = a
-/// background copy is about to read it, 3 = the save has filled it and is about to start that copy.  nullptr (the
-/// default, and always outside tests): nothing runs.
+/// Tests only (#6075): `hook(point)` runs at fixed points of an asynchronous checkpoint save or restore.
+/// A test can force two savers on two threads into one order: 1 = the save is about to take the staging buffer,
+/// 2 = a background copy is about to read it, 3 = the save has filled it and is about to start that copy,
+/// 4 = restore copied from the staging buffer. Outside tests the hook is null.
 void conversation_checkpoint_test_hook(void (*hook)(int point));
 }
 namespace strata::core::conversation_detail {

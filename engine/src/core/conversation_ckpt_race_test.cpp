@@ -47,10 +47,12 @@ struct Gate {
 };
 Gate b_at_stage, a_copying, b_filled;
 std::atomic<int> copies{0};
+std::atomic<int> stage_restores{0};
 std::atomic<int> held_back{0};   // hook waits that timed out: a saver the lock kept out (the fixed order)
 thread_local int role = 0;       // 1 = saver A, 2 = saver B; 0 = the background copy threads
 
 void hook(int point) {
+    if (point == 4) ++stage_restores;
     if (point == 1 && role == 2) {          // B has passed its join and is about to take the buffer
         b_at_stage.open();
         if (!a_copying.wait()) ++held_back;  // ... until A's copy runs (never, while B holds the buffer)
@@ -110,6 +112,23 @@ void race(const ModelGeometry& g, const char* name, int dev_a, int64_t rows_a, i
     check(ok_b, n + ": saver B's save (" + err_b + ")");
     check(ca.gdn == A.want, n + ": A's checkpoint holds A's running state");
     check(cb.gdn == B.want, n + ": B's checkpoint holds B's running state");
+    const char* slots = std::getenv("STRATA_CKPT_VRAM_SLOTS");
+    if (slots && std::string(slots) == "-1") {
+        check(ca.dev_tag && cb.dev_tag && ca.dev_tag != cb.dev_tag, n + ": distinct staging generations");
+        stage_restores = 0;
+        auto restore = [&](Session& session, const ConversationCheckpoint& c) {
+            cuda_check(cudaSetDevice(session.dev), "restore device");
+            cuda_check(cudaMemset(session.ss.gdn_state, 0, session.bytes), "clear state");
+            std::string err;
+            check(conversation_checkpoint_restore(c, session.ss, g, err), n + ": restore checkpoint");
+            std::vector<uint8_t> got(session.bytes);
+            cuda_check(cudaMemcpy(got.data(), session.ss.gdn_state, session.bytes, cudaMemcpyDeviceToHost), "read state");
+            check(got == session.want, n + ": restored bytes");
+        };
+        restore(A, ca);
+        restore(B, cb);
+        check(stage_restores == 1, n + ": only the latest checkpoint can use the stage");
+    }
     for (int d : {dev_a, dev_b}) {
         cudaSetDevice(d);
         const cudaError_t e = cudaDeviceSynchronize();
