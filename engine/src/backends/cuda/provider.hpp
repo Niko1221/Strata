@@ -519,13 +519,27 @@ constexpr backends::OptimizationTier to_optimization_tier(Tier tier) noexcept {
 constexpr backends::BackendProfile to_backend_profile(const Profile& p,
                                                       std::string_view arch_name = {}) noexcept {
     const bool ready = p.device.backend == execution::Backend::cuda &&
-                       p.tuning != Tuning::unsupported;
-    const auto max_tier = (!ready || p.emulated)
-        ? backends::OptimizationTier::portable
-        : backends::OptimizationTier::device;
+                       p.tuning != Tuning::unsupported &&
+                       p.device.limits().processors > 0 &&
+                       p.device.limits().memory_bytes > 0;
+    const bool portable_only = !ready || p.emulated ||
+                               p.tuning == Tuning::maxwell ||
+                               p.tuning == Tuning::sm60 ||
+                               p.tuning == Tuning::sm61 ||
+                               p.tuning == Tuning::volta ||
+                               p.tuning == Tuning::volta_proxy;
+    const bool device_tuned = !portable_only &&
+                              (p.tuning == Tuning::sm120_large ||
+                               p.tuning == Tuning::sm120_small ||
+                               p.tuning == Tuning::sm121 ||
+                               p.tuning == Tuning::ada);
+    const auto max_tier = portable_only ? backends::OptimizationTier::portable
+                        : device_tuned  ? backends::OptimizationTier::device
+                                        : backends::OptimizationTier::family;
     const bool bw_mxf4 = ready && !p.emulated && (p.hardware_code == 120 || p.hardware_code == 121);
     const bool sm80_plus = ready && p.hardware_code >= 80 && p.policy_code >= 80;
-    const backends::Nvfp4Capabilities nvfp4{ready, sm80_plus, bw_mxf4, false, bw_mxf4};
+    const bool dp4a_ready = ready && p.dp4a;
+    const backends::Nvfp4Capabilities nvfp4{dp4a_ready, sm80_plus, bw_mxf4, false, bw_mxf4};
     return {
         p.device,
         arch_name,
@@ -543,13 +557,37 @@ constexpr backends::ProviderContract to_provider_contract(const Profile& p,
                                                           std::string_view arch_name = {}) noexcept {
     const auto bp = to_backend_profile(p, arch_name);
     const bool ready = p.device.backend == execution::Backend::cuda &&
-                       p.tuning != Tuning::unsupported;
-    return {
-        backends::BackendKind::cuda,
-        bp,
-        backends::make_operations(ready, ready, ready, ready, ready, ready,
-                                  bp.max_tier, execution::Quality::bitwise, ready),
-    };
+                       p.tuning != Tuning::unsupported &&
+                       p.device.limits().processors > 0 &&
+                       p.device.limits().memory_bytes > 0;
+    const bool hybrid_ok = ready && !p.device.unified_memory;
+    const bool sm12x_device = ready && !p.emulated &&
+                              (p.tuning == Tuning::sm120_large ||
+                               p.tuning == Tuning::sm120_small ||
+                               p.tuning == Tuning::sm121);
+    const auto fam_cap = bp.max_tier == backends::OptimizationTier::portable
+                             ? backends::OptimizationTier::portable
+                             : backends::OptimizationTier::family;
+    const auto proj_tier = (ready && p.turing_mma && !p.emulated)
+                               ? bp.max_tier
+                               : backends::OptimizationTier::portable;
+    const auto attn_tier = sm12x_device
+                               ? backends::OptimizationTier::device
+                               : (ready && p.turing_mma && !p.emulated ? fam_cap
+                                                                       : backends::OptimizationTier::portable);
+    const auto rec_tier = sm12x_device ? backends::OptimizationTier::device : fam_cap;
+    const auto head_tier = sm12x_device ? backends::OptimizationTier::device : fam_cap;
+    const auto norm_tier = sm12x_device ? backends::OptimizationTier::device : backends::OptimizationTier::portable;
+    const auto quality = ready ? execution::Quality::bitwise : execution::Quality::unchecked;
+    const std::array<backends::OperationSupport, backends::kOperationCount> ops{{
+        {backends::OperationKind::moe,        ready, bp.max_tier, quality, hybrid_ok},
+        {backends::OperationKind::projection, ready, proj_tier,   quality, hybrid_ok},
+        {backends::OperationKind::recurrence, ready, rec_tier,    quality, hybrid_ok},
+        {backends::OperationKind::attention,  ready, attn_tier,   quality, hybrid_ok},
+        {backends::OperationKind::lm_head,    ready, head_tier,   quality, hybrid_ok},
+        {backends::OperationKind::norms_rope, ready, norm_tier,   quality, hybrid_ok},
+    }};
+    return {backends::BackendKind::cuda, bp, ops};
 }
 } // namespace strata::cuda_provider
 
