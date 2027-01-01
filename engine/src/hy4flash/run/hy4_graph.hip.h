@@ -515,6 +515,9 @@ public:
     bool sc_ensure(int T_need) {
         if (T_need <= sc_cap) return true;
         sc_free();
+        size_t fr = 0, tot = 0;
+        gpu_mem_avail(fr, tot);
+        if (!superchunk_can_alloc(T_need, fr, tot, kHy4IsWin32)) return false;
         auto try_alloc = [&](void** p, size_t bytes) -> bool {
             if (hipMalloc(p, bytes) != hipSuccess) { (void)hipGetLastError(); *p = nullptr; return false; }
             return true;
@@ -5569,20 +5572,10 @@ public:
     int pick_superchunk_T(int T_rem) {
         if (!can_superchunk_lm(T_rem)) return std::min(Tc, T_rem);
         const int max_sc = getenv("HY4_SUPERCHUNK_MAX_T") ? std::max(Tc, atoi(getenv("HY4_SUPERCHUNK_MAX_T"))) : 8192;
-        int want = std::min(T_rem, max_sc);
-        if (want <= Tc) return want;
-        if (want <= sc_cap) return want;
+        if (std::min(T_rem, max_sc) <= sc_cap) return std::min(T_rem, max_sc);
         size_t fr = 0, tot = 0;
         gpu_mem_avail(fr, tot);
-        const size_t keep_margin = (tot <= ((size_t)14 << 30)) ? ((size_t)320 << 20) : ((size_t)512 << 20);
-        // State per token: sc_x(49152) + sc_cur_h(6144) + sc_z_h(3072) + sc_zout_d(12288) + post/idx/w(144) = 70,800 B/tok
-        constexpr size_t kBytesPerTok = 70800;
-        if (fr <= keep_margin + (size_t)(Tc + 1) * kBytesPerTok) return std::min(Tc, T_rem);
-        const int fit_tok = (int)((fr - keep_margin) / kBytesPerTok);
-        // Round down to a multiple of Tc (or T_rem if T_rem fits cleanly!) so micro-batches stay maximal
-        int chosen = (want <= fit_tok) ? want : ((fit_tok / Tc) * Tc);
-        if (chosen <= Tc) return std::min(Tc, T_rem);
-        return std::min(T_rem, chosen);
+        return pick_superchunk_tokens(T_rem, Tc, max_sc, sc_cap, fr, tot, kHy4IsWin32);
     }
     bool forward_superchunk_lm(const int32_t* tok_all, int p0, int T_super, int& last_T_out, std::string& err) {
         if (kv_resident_on) {

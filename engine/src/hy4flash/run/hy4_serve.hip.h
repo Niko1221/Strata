@@ -754,6 +754,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 break;
             }
         }
+        r.sc_free();
         if (failed) {
             proto("ERR forward: %s", err.c_str());
             return 1;

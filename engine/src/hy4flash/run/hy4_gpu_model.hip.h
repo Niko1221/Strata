@@ -493,24 +493,7 @@ inline void hy4_setenv(const char* k, const char* v, int) {
 }
 
 inline double wddm_vram_floor_gb(size_t total_bytes) {
-    const double tot_gib = (double)total_bytes / 1073741824.0;
-#ifdef _WIN32
-    // Hard Windows WDDM free-VRAM floor so desktop compositor, cuBLAS, CUDA Graph, and KV growth never page or OOM (#6528, #6693):
-    // >= 30 GiB cards keep >= 2.00 GiB free; 20-30 GiB keep >= 1.50 GiB; 12-16 GiB keep >= 1.00 GiB; 6-8 GiB keep >= 600 MiB; 4 GiB keep >= 450 MiB.
-    if (tot_gib >= 30.0) return 2.15;   // 2.00 GiB
-    if (tot_gib >= 20.0) return 1.61;   // 1.50 GiB
-    if (tot_gib >= 11.0) return 1.074;  // 1.00 GiB
-    if (tot_gib >= 5.5)  return 0.644;  // 600 MiB
-    return 0.483;                       // 450 MiB
-#else
-    // Reserve safe VRAM headroom for cuBLAS workspaces, CUDA Graph capture, and KV growth (#6693):
-    // >= 30 GiB cards (e.g. 48 GB RTX 4090) keep >= 2.00 GiB free; 20-30 GiB keep >= 1.00 GiB; 12-16 GiB keep >= 0.65 GB.
-    if (tot_gib >= 30.0) return 2.15;   // 2.00 GiB
-    if (tot_gib >= 20.0) return 1.074;  // 1.00 GiB
-    if (tot_gib >= 11.0) return 0.65;
-    if (tot_gib >= 5.5)  return 0.35;
-    return 0.25;
-#endif
+    return vram_floor_gb_for_platform(total_bytes, kHy4IsWin32);
 }
 
 // Auto-enable load-time BF16->Q8_0 dense trunk compression on discrete GPUs <= 32 GB (< 36 GiB, e.g. RX 6700 XT 12 GB, 16 GB, RX 7900 XT/XTX 20-24 GB, R9700 32 GB)
