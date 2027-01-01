@@ -330,6 +330,24 @@ for an authenticated server; keep that key out of published commands. Save the
 reported actual prompt lengths, misses, errors, and skipped cases as well as
 successes. A needle test measures recall on those inputs, not overall model quality.
 
+## Make a comparison searchable
+
+Add an optional `evidence.json` file beside the report in
+`docs/bench-results/<date>-<slug>/`. The results index reads the first
+Markdown heading and the evidence file. Include the flag or kernel name
+and the conditions under which another run would be useful.
+
+Use `format` value `strata-perf-evidence` and `schema_version` 1. Record both
+commit IDs and binary hashes, the model, the machine, settings and raw
+measurements. Check that both code paths ran and that the numerical
+comparison passed before drawing a speed conclusion. If a path never ran,
+record `path_not_reached`. If correctness failed, use `correctness_failed`.
+Reserve `no_measurable_gain` for a completed comparison.
+
+Validate a file with `python3 tools/bench_results_index.py --validate-evidence PATH`.
+The index checks file existence and hash formatting. Verify the contents of
+the files against their hashes separately.
+
 ## Submit a report
 
 1. Fork Strata and create a branch for your report.
