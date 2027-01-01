@@ -209,6 +209,7 @@ struct GlueArgs { uint32_t n, n_tok, n_embd, topk; };
 struct ArgArgs { uint32_t n_vocab, parts; };
 // the routed gate/up's i-quant grids from constant memory (QUANT_CTAB, function constant 23 of quant.metal): bitwise
 // the threadgroup copy's values, 3-7% faster on the M5 Max; STRATA_METAL_CTAB=0 turns it off
+bool g_apple7 = false;
 bool metal_ctab() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_METAL_CTAB");
@@ -1514,6 +1515,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         strata::gpu::set_oom_reclaimer(reclaim_cb, this);
     }
 #endif
+    g_apple7 = cx_->has_family_apple(7) && !cx_->has_family_apple(8);
     if (const auto it = f_.meta_str.find("qwen4exp.strata_experts"); it != f_.meta_str.end()) {
         sx_on_ = true;
         uint64_t dense_bytes = 0;
@@ -1928,6 +1930,11 @@ void Window::vhead_init() {
     const int ty = ot.type;
     if (ty != ref::Q6_K && ty != ref::Q8_0 && ty != ref::Q4_K && ty != ref::Q5_K) return;
     if (n_vocab_ < 32768 || (N % 256) != 0) return;
+    if (!force_on && g_apple7 && metal_f16() && (ty == ref::Q8_0 || ty == ref::Q6_K)) {
+        std::fprintf(stderr, "strata metal: skipping bit-plane LM head on Apple7 %s (FP16 MMA head is faster)\n",
+                     ty == ref::Q8_0 ? "Q8_0" : "Q6_K");
+        return;
+    }
 
     const double t0 = now_ms();
     const uint64_t nrow = (uint64_t) n_vocab_;
@@ -2452,8 +2459,10 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     const auto fq_up_it = (kqp_metal_on_ && mma_hc && !f16_enc_ && q8u) ? fq8_.find(tup.name) : fq8_.end();
     const bool use_grd_fq8 = fq_dn_it != fq8_.end();
     const bool use_gru_fq8 = fq_up_it != fq8_.end();
-    const bool use_grd_mma = false;
-    const bool use_gru_mma = false;
+    static const bool grd_mma_off = std::getenv("STRATA_METAL_GRD_MMA") && std::string(std::getenv("STRATA_METAL_GRD_MMA")) == "0";
+    static const bool gru_mma_off = std::getenv("STRATA_METAL_GRU_MMA") && std::string(std::getenv("STRATA_METAL_GRU_MMA")) == "0";
+    const bool use_grd_mma = g_apple7 && kqp_metal_on_ && mma_hc && !use_grd_fq8 && !grd_mma_off && q8 && ntok >= 2 && ntok <= 8;
+    const bool use_gru_mma = g_apple7 && kqp_metal_on_ && mma_hc && !use_gru_fq8 && !gru_mma_off && q8u && ntok >= 3 && ntok <= 8;
     const bool use_grd_sg = !use_grd_fq8 && !use_grd_mma && kqp_metal_on_ && ntok > 8 && q8 && !injf;
     const bool use_gru_sg = !use_gru_fq8 && !use_gru_mma && kqp_metal_on_ && ntok > 8 && q8u;
     if (use_grd_fq8) {
