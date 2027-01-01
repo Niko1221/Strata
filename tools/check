@@ -275,6 +275,10 @@ def step_cmake(ctx):
     if not ninja:
         r.reason = "ninja is not installed (the cpu-check preset uses the Ninja generator)"
         return r
+    ctest = shutil.which("ctest")
+    if not ctest:
+        r.reason = "ctest is not installed"
+        return r
     env = ctx.scratch.env()
     if WIN:
         env, why = msvc_env(env)
@@ -297,7 +301,7 @@ def step_cmake(ctx):
             r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
             return finish(r, rc if rc is not None else 1, rc is None, log)
     junit = ctx.scratch.path("ctest.xml")
-    rc, _ = run_cmd([shutil.which("ctest"), "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
+    rc, _ = run_cmd([ctest, "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
                      "--timeout", "120", "--no-tests=error", "--output-junit", junit], ROOT, env, max(30, t - (time.time() - t0)), log)
     r.seconds = time.time() - t0
     if rc is None:
