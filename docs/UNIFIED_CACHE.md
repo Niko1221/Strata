@@ -68,8 +68,7 @@ the KV payload exceeds the RAM budget. The older `--conversation-cache-dir` and
 `--conversation-cache-disk-mib` pair still selects the temporary pilot
 path when used alone.
 
-USCE snapshots use `format-22/fp-<fingerprint>`. The checksum changed, so
-sessions saved in format 21 need a fresh prefill. SnapshotStore can clean
+USCE snapshots in this baseline use `format-21/fp-<fingerprint>`. SnapshotStore can clean
 unused folders for other models. Model identity samples the size and first
 and last MiB of each input in role order. The configuration includes the
 engine version reported by `--version`. Changing that version prevents
@@ -145,12 +144,15 @@ for example `--conversation-cache-mib 4096`. The slot count and minimum
 token count apply to RAM parking. A checkpoint wins when it matches
 more tokens than the live checkpoint and its pictures match.
 
-NCX stores DSA KV rows followed by the GDP data for each checkpoint in
-one buffer. When NCX parks a session on SSD, that data can leave RAM.
-The index keeps token IDs, image signatures, previous hidden states and
-the MTP ring in RAM. On restore, NCX loads GDP data for checkpoints up to
-and including the selected one. For mapped files, NCX lets the OS reclaim
-each DSA layer after its GPU transfers finish.
+NCX stores DSA KV rows in the opaque payload. The descriptor keeps
+GDP recurrent checkpoints, token IDs, image signatures, previous hidden states
+and the MTP ring. The RAM/SSD policy stays in the shared cache.
+GDP payload streaming, mapped-page reclamation and the newer checksum format
+are intentionally separate follow-up optimizations, not part of this baseline.
+
+The v0.2.48 rebase retains the upstream native RAM parking path for concurrent
+slots and multi-device NCX. The shared adapter is enabled on single-stream,
+single-device NCX only until those new payloads are adapted.
 
 Before changing defaults, compare text and image outputs, partial checkpoint
 hits and MTP wraparound against the original RAM path on hardware.
