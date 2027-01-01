@@ -1413,7 +1413,11 @@ uint64_t trailer_genesis_chain(const SessionFileIdentity& id) {
     return session_hash64(buf, 16, 0);
 }
 
-constexpr uint32_t kVersion3 = 3;
+// The append log's format version (0248 renumbering): 1 is v1, 3 is upstream's staged split format
+// (kVersionStages) and 2 stays reserved for #2247's state codec — those upstream claims are untouched, so this
+// chain stamps 4.  The code keeps its historical "v3" names (SessionHeaderV3, header_bytes_v3, the group
+// readers); the renumber is the on-disk value only.
+constexpr uint32_t kVersion3 = 4;
 
 void header_bytes_v3(uint8_t (&h)[64], const SessionFileIdentity& id, const SessionHeaderV3& body) {
     std::memset(h, 0, 64);
@@ -2429,9 +2433,9 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     if (version == kVersion3) {
         uint64_t root32 = 0;
         std::memcpy(&root32, h + 32, 8);
-        if (root32 == session_hash64(h, 32, 0))  // a genuine v3 header never reaches the v2 parse
+        if (root32 == session_hash64(h, 32, 0))  // a genuine v4 header never reaches the v2 parse
             return read_v3(path, id, image, bytes, error, limits, st);
-        // version 3 in a v2-shaped header: falls through to the "unsupported version" refusal below
+        // this chain's version 4 riding a malformed header: falls through to the "unsupported version" refusal below
     }
     if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
     if (version != kVersion && version != kVersionStages) {

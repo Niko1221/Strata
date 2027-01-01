@@ -91,7 +91,7 @@ void trailer_bytes(const SessionTrailer& t, uint8_t (&bytes)[128]);
 // The chain start for generation 1: session_hash64 over the 16 bytes model-LE then config-LE.
 uint64_t trailer_genesis_chain(const SessionFileIdentity& id);
 
-// Session file v3 header (64 B, version 3): bytes 0..31 are immutable - magic, version,
+// Session file v3 header (64 B, version 4 — the 0248 renumber of this chain's append format): bytes 0..31 are immutable - magic, version,
 // header size, model, config - and the root hash at [32,40) covers ONLY that region
 // (session_hash64 of bytes 0..32, seed 0).  `payload` (committed_bytes of the newest
 // generation), `reserved0` (newest-trailer offset) and `reserved1` (next-group start =
