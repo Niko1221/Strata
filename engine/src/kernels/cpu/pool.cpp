@@ -1570,10 +1570,8 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
     } else {
         const void* hq[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
-        if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-        else
-            native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        native_pool_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1,
+                              narithmetic_, n_ + (host_works_ && !per_worker_ ? 1 : 0));
     }
 }
 
@@ -1765,10 +1763,8 @@ void ExpertPool::dep_task(int i) {
         q4s_down_rows(*nfmt, *hdr, body, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     } else
 #endif
-    if (narithmetic_ == NativeArithmetic::WindowInvariant)
-        native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-    else
-        native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+    native_pool_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1,
+                          narithmetic_, n_ + (host_works_ ? 1 : 0));
 }
 
 void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {

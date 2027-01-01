@@ -51765,7 +51765,7 @@
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 1017,
+     "line": 1002,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -51786,7 +51786,7 @@
    "last_date": "2026-12-21",
    "status": "opt-in",
    "owner": "",
-   "note": "On Q4 Lite, explicit 1 also selects single-token AVX2 down rows for 512-wide Q4_K. Unset preserves the automatic selection.",
+   "note": "On Q4 Lite, explicit 1 also selects single-token AVX2 down rows at width 512 for Q4_K, Q5_K with up to four participating pool threads, and Q6_K with up to two. Unset preserves automatic selection.",
    "retire_after": "",
    "retired_in": ""
   },

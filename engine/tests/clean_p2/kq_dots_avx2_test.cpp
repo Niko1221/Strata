@@ -78,6 +78,11 @@ int main(int argc, char** argv) {
     const int nts[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 13};
     const int nbs[] = {1, 2, 7, 12};
 #ifdef STRATA_Q4_LITE
+    for (int threads : {-1, 0, 1, 2, 3, 4, 5, 8}) {
+        if (!kq::zen3_single_down(12, threads) || kq::zen3_single_down(8, threads)) ++fail;
+        if (kq::zen3_single_down(13, threads) != (threads > 0 && threads <= 4)) ++fail;
+        if (kq::zen3_single_down(14, threads) != (threads > 0 && threads <= 2)) ++fail;
+    }
     std::mt19937_64 q5_rng(5613);
     // Q5_K's two expert projections against the single-token AVX2 dot.
     const auto* q5 = dot_kernel(Type::Q5_K, Arith::Avx2, Isa::Avx2);
@@ -102,7 +107,7 @@ int main(int argc, char** argv) {
             ap[t] = a;
             out[t] = got[t].data();
         }
-        const bool eligible = (nt >= 2 || (nt == 1 && n == 2048)) && nt <= 4 && rows >= 8;
+        const bool eligible = nt >= 1 && nt <= 4 && rows >= 8;
         const bool ran = kq::q5k_rows_zen3(w.data(), stride, up, n, ap.data(), nt, out.data(), 1, rows + 1);
         if (ran != eligible) ++fail;
         for (int t = 0; t < nt; ++t) {
@@ -168,7 +173,7 @@ int main(int argc, char** argv) {
             else if (k.w == Type::Q5_1) kq::q5_1_dot_nt((const block_q5_1*)w.data(), nb, ap.data(), nt, res.data());
             else kq::q8_0_dot_nt((const block_q8_0*)w.data(), nb, ap.data(), nt, res.data());
 #ifdef STRATA_Q4_LITE
-            if (nt == 1 && nb == 2 && k.w == Type::Q4_K) {
+            if (nt == 1 && nb == 2 && (k.w == Type::Q4_K || k.w == Type::Q6_K)) {
                 // One worker range with padded rows and guards at either end.
                 const size_t stride = w.size() + 4;
                 std::vector<uint8_t> rows(10 * stride);
@@ -178,7 +183,8 @@ int main(int argc, char** argv) {
                 }
                 float out[10] = {}, expected[10] = {};
                 float* ptr = out;
-                kq::q4k_rows_zen3(rows.data(), stride, n, ap.data(), nt, &ptr, 1, 9);
+                const auto run_rows = k.w == Type::Q4_K ? kq::q4k_rows_zen3 : kq::q6k_rows_zen3;
+                run_rows(rows.data(), stride, n, ap.data(), nt, &ptr, 1, 9);
                 for (int r = 1; r <= 8; ++r) single->fn(n, expected + r, rows.data() + r * stride, ap[0]);
                 if (std::memcmp(out, expected, sizeof(out))) ++bad;
             }

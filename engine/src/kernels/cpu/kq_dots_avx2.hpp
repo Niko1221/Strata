@@ -55,6 +55,12 @@ void q6k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const*
                    int r0, int r1);
 
 #ifdef STRATA_Q4_LITE
+// A row slice alone does not say how many workers are streaming weights.
+// Keep callers with an unknown pool width on the existing Q5_K/Q6_K paths.
+constexpr bool zen3_single_down(int type, int threads) {
+    return type == 12 || (threads > 0 && ((type == 13 && threads <= 4) || (type == 14 && threads <= 2)));
+}
+
 /// Q5_K gate/up (n=2048, nonzero up_off) or down (n=512, up_off=0). False leaves outputs untouched.
 bool q5k_rows_zen3(const uint8_t* blob, size_t stride, size_t up_off, int n, const void* const* act,
                    int nt, float* const* out, int r0, int r1);
