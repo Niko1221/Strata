@@ -74694,13 +74694,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3454,
+     "line": 3455,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 4052,
+     "line": 4063,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74732,7 +74732,7 @@
    "last_date": "2026-11-17",
    "status": "research",
    "owner": "prefill",
-   "note": "[reviewed] Tile tuning: nothing on sm_86, auto stays. [phaseA-tests/notes-144-pfiq.md:12]",
+   "note": "[reviewed] Tile tuning: nothing on sm_86, auto stays. [phaseA-tests/notes-144-pfiq.md:12] On 66-SM Ada, 32-mixed extends the Q4 Lite 32-row path to Q4_K / Q5_1 and Q5_K / Q8_0 for 8 to 28 routed rows per expert on average.",
    "retire_after": "",
    "retired_in": ""
   },
