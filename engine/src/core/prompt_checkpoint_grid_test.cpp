@@ -11,6 +11,8 @@
 #include <vector>
 
 using strata::core::next_periodic_checkpoint;
+using strata::core::shared_start_checkpoint;
+using strata::core::kSharedStartMin;
 
 namespace {
 int checks = 0, failures = 0;
@@ -97,6 +99,18 @@ int main() {
         check(ok, "random chunks round " + std::to_string(round) + ": every grid point served once");
         if (!ok) break;
     }
+
+    // the extra checkpoint where conversations part (shared_start_checkpoint): turn markers after tokens 5,990 and 9,000
+    const auto marker = [](int64_t i) { return i == 5989 || i == 8999; };
+    check(shared_start_checkpoint(6000, 4096, 20000, marker) == 5990, "back to just after the marker");
+    check(shared_start_checkpoint(5990, 4096, 20000, marker) == 5990, "a marker right at the common end");
+    check(shared_start_checkpoint(7000, 4096, 20000, marker) == 7000, "no marker near: the common end");
+    check(shared_start_checkpoint(5000, 4096, 20000, marker) == -1, "too little past the resume point");
+    check(shared_start_checkpoint(4096 + kSharedStartMin, 4096, 20000, marker) == 4096 + kSharedStartMin, "just enough");
+    check(shared_start_checkpoint(0, 0, 20000, marker) == -1, "nothing in common");
+    check(shared_start_checkpoint(7000, 0, 7000, marker) == -1, "the whole prompt is common: its end is saved anyway");
+    check(shared_start_checkpoint(9000, 0, 8000, marker) == -1, "common past the prompt: no cut at its end");
+    check(shared_start_checkpoint(300, 0, 20000, [](int64_t) { return true; }) == -1, "a short start is read again");
     std::printf("prompt_checkpoint_grid_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
