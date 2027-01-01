@@ -50,5 +50,10 @@
  "tl38": "Elle peut aussi ouvrir {0}, qui est fermé à l’assistant.",
  "tl39": "Cela inclut {0}, qui est fermé à l’assistant.",
  "tl40": "Laissé de côté, car fermé à l’assistant : {0}",
- "tl41": "Elle parcourt des liens ou un très grand nombre de dossiers. L’un d’eux peut être fermé à l’assistant."
+ "tl41": "Elle parcourt des liens ou un très grand nombre de dossiers. L’un d’eux peut être fermé à l’assistant.",
+ "tlsh01": "Shell de commandes",
+ "tlsh02": "Comment l’assistant exécute les commandes sous Windows. Automatique lance les outils de développement directement ou via cmd.exe et utilise PowerShell au besoin.",
+ "tlsh03": "Automatique (recommandé)",
+ "tlsh04": "Git Bash (si installé)",
+ "tlsh05": "Invite de commandes (cmd.exe)"
 }

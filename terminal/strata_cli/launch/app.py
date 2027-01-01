@@ -260,7 +260,7 @@ class Ctx:
     def warnings(self) -> list[str]:
         s = self.settings
         out = [n.line() for n in S.check_access(s)]
-        out += [n.line() for n in S.check_parallel(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor)]
+        out += [n.line() for n in S.check_parallel(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.usable_gpus)]
         out += [n.line() for n in S.check_nemochonk(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, unified=S._cards_unified(self.computer.gpus, self.computer.engine_vendor), vendor=self.computer.engine_vendor, cards=self.computer.gpus)]
         out += [n.line() for n in S.check_glimmer(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.gpus)]
         out += [n.line() for n in S.check_ling32(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.gpus)]
@@ -297,7 +297,37 @@ class Ctx:
             return None
 
     def engine_exe(self) -> str | None:
-        """The installed engine's program, from the report the Catalog keeps: the packages are walked once, not once per screen."""
+        """The installed engine's program for the selected model/family (#12490): check the model's saved run config
+        and family shape engine first (so Terminal-only Qwen4/NemoChonk installs without the main engine don't report
+        'engine is not installed yet' in Advanced), then fall back to the main engine report."""
+        try:
+            from strata_control import engine_component as ec, shape_engine as se
+            base = self.base_config()
+            if isinstance(base, dict) and base.get("exe"):
+                exe_raw = str(base["exe"])
+                if ec.is_reference(exe_raw):
+                    expanded = ec.expand(exe_raw, base, full=False)
+                    if expanded and Path(expanded).is_file():
+                        return str(expanded)
+                elif Path(exe_raw).is_file():
+                    return exe_raw
+            fam = str(getattr(self.settings, "family", None) or "").strip().lower()
+            shape_map = {
+                "qwen4-35b-a3b": "q4_lite",
+                "nemochonk": "nemochonk",
+                "hy4-flash": "hy4_flash",
+                "inkling-2-mini": "inkling2",
+                "ling-3.2-air": "ling32",
+                "glimmer": "glimmer",
+                "deepseek41": "dsv41",
+            }
+            shape = shape_map.get(fam)
+            if shape:
+                found = se.find(shape, full=False)
+                if found is not None and getattr(found, "exe", None) and Path(found.exe).is_file():
+                    return str(found.exe)
+        except Exception:                                    # noqa: BLE001
+            pass
         try:
             rep = self.catalog.engine_report() if hasattr(self.catalog, "engine_report") else None
             if rep is None:                                      # a stand-in catalog in a test: ask the Control directly

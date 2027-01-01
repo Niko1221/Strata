@@ -798,6 +798,23 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
     }
 }
 
+#if defined(STRATA_USE_HIP)
+__global__ void k_expert_combine_hip_3x(const float* __restrict__ y, const float* __restrict__ wts, int K10,
+                                        __nv_bfloat16* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int j = blockIdx.x * 256 + threadIdx.x;
+    if (j >= 768) return;
+    float acc = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        if (k >= K10) break;
+        const float w = wts[t * K10 + k];
+        if (w != 0.f) acc = fmaf(y[((size_t)t * K10 + k) * 768 + j], w, acc);
+    }
+    out[(size_t)t * 768 + j] = __float2bfloat16_rn(acc);
+}
+#endif
+
 __global__ void k_expert_combine_f64(const float* __restrict__ y, const float* __restrict__ wts, int K10,
                                      __nv_bfloat16* __restrict__ out) {
     const int t = blockIdx.x;
@@ -864,7 +881,7 @@ void (*g_probe)(const char*) = nullptr;
 int g_expert_i8 = 0;
 int g_trunk_dp = 0;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
-static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
+static thread_local int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
 #define NCX_GROUPED_MIN_T 32
 static int g_grouped_dp4a = 0;
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
@@ -876,6 +893,7 @@ void set_grouped_f16(bool) {}
 static bool launch_expert_pairs_grouped_h(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, cudaStream_t) { return false; }
 #else
 #include "ncx_oldtc_experts.cuh"  // sp-pp-old: FP16 wmma variant for sm_70 / sm_75
+#include "ncx_s60_decode.cuh"     // FP16 HFMA2 experts for sm_60 decode
 void set_grouped_f16(bool on) { g_grouped_h_on = on ? 1 : 0; }
 #endif
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
@@ -948,6 +966,13 @@ bool launch_colw2_hip(int code, const ExpDesc* tab, const uint8_t* const* colw2_
 void set_iq_dedup(bool on) { iqexp::g_iq_dedup_default = on ? 1 : 0; }
 void prealloc_verify_scratch() { (void)iqexp::ensure_vbuf(); }
 #endif
+bool reserve_expert_verify() {
+#if defined(STRATA_USE_HIP)
+    return true;
+#else
+    return iqexp::ensure_vbuf() != nullptr;
+#endif
+}
 
 // Dedicated cleanroom GSQ-RCO IQ* / Q4_K / Q8_0 FP32 fallback (used only when sc.aq == nullptr or NCX_IQ_FP32=1)
 __global__ void k_expert_iq_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
@@ -1071,6 +1096,9 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
         if (g_probe) g_probe("x_w2");
         return;
     }
+#if !defined(STRATA_USE_HIP)
+    if (launch_expert_pairs_f16(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
+#endif
     if (g_expert_mode != 2) {
         for (int p0 = 0; p0 < np; p0 += 65535) {
             const int chunk = std::min(65535, np - p0);
@@ -1115,7 +1143,7 @@ void launch_expert_combine(const float* y, const float* wts, int T, int K10, __n
     if (T > 8) k_expert_combine_f64<<<T, 256, 0, st>>>(y, wts, K10, z_out);
     else       k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
 #else
-    k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
+    k_expert_combine_hip_3x<<<dim3(3, T), 256, 0, st>>>(y, wts, K10, z_out);
 #endif
     if (g_probe) g_probe("x_combine");
 }
@@ -1126,6 +1154,15 @@ void launch_expert_combine_accum(const ExpDesc* tab, const int32_t* ids, const f
 void launch_expert_combine_accum_f64(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
                                      double* z_acc, bool first_group, cudaStream_t st) {
     k_expert_combine_accum_f64<<<T, 256, 0, st>>>(tab, ids, y, wts, K10, z_acc, first_group ? 1 : 0);
+}
+bool launch_gemv_iq_argmax_hip(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
+                               float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return hipiq::launch_gemv_iq_argmax_hip(code, raw, x, M, N, K, scratch_f32, out_id, out_val, st);
+#else
+    (void)code; (void)raw; (void)x; (void)M; (void)N; (void)K; (void)scratch_f32; (void)out_id; (void)out_val; (void)st;
+    return false;
+#endif
 }
 void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st) {
     const unsigned blocks = (unsigned)std::min<size_t>((n + 255) / 256, 65535);
@@ -1222,7 +1259,7 @@ __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict_
         sr[r] = sc + (size_t)row * (K >> 6);
     }
     #pragma unroll
-    for (int c = 0; c < K; c += 512) {
+    for (int c = 0; c < (K & ~511); c += 512) {
         const int base = c + lane * 16;
         uint4 qq[RW];
         float e[RW];
@@ -1254,6 +1291,40 @@ __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict_
             }
         }
     }
+    if constexpr ((KT & 256) != 0) {
+        if (lane < 16) {
+            const int base = (K & ~511) + lane * 16;
+            uint4 qq[RW];
+            float e[RW];
+            #pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                qq[r] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr[r] + base));
+                e[r] = sr[r][base >> 6];
+            }
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const float4* xp = reinterpret_cast<const float4*>(xh + (size_t)m * K + base);
+                    float4 xv[4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) xv[i] = xp[i];
+                    #pragma unroll
+                    for (int r = 0; r < RW; ++r) {
+                        const int8_t* qb = reinterpret_cast<const int8_t*>(&qq[r]);
+                        float s = 0.f;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            s = fmaf((float)qb[4 * i + 0], xv[i].x, s);
+                            s = fmaf((float)qb[4 * i + 1], xv[i].y, s);
+                            s = fmaf((float)qb[4 * i + 2], xv[i].z, s);
+                            s = fmaf((float)qb[4 * i + 3], xv[i].w, s);
+                        }
+                        acc[r][m] = fmaf(e[r], s, acc[r][m]);
+                    }
+                }
+            }
+        }
+    }
     #pragma unroll
     for (int r = 0; r < RW; ++r) {
         #pragma unroll
@@ -1278,7 +1349,9 @@ static void gemv_dispatch(const int8_t* q, const float* sc, const float* xh, int
     } while (0)
 #define NCX_GEMV_K(MTV)                                                                   \
     switch (K) {                                                                          \
+        case 768: NCX_GEMV_MT(MTV, 768); break;                                           \
         case 1536: NCX_GEMV_MT(MTV, 1536); break;                                         \
+        case 2048: NCX_GEMV_MT(MTV, 2048); break;                                         \
         case 3072: NCX_GEMV_MT(MTV, 3072); break;                                         \
         case 4096: NCX_GEMV_MT(MTV, 4096); break;                                         \
         case 6144: NCX_GEMV_MT(MTV, 6144); break;                                         \
@@ -1408,12 +1481,12 @@ void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks,
     if (n16 == 0) return;
     k_l2_prefetch<<<blocks, 256, 0, st>>>(reinterpret_cast<const uint4*>(p), n16, sink);
 }
-bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 || K == 6144; }
+bool gemv_fused_supported(int K) { return K == 1536 || K == 2048 || K == 3072 || K == 4096 || K == 6144; }
 #include "ncx_sm86_trunk.cuh"
 #if !defined(STRATA_USE_HIP)
 #include "ncx_oldtc.cuh"  // sp-pp-old: FP16 tensor-core prefill helpers for sm_70 / sm_75
 #else
-__global__ void k_bf16_to_h_hip(const __nv_bfloat16* __restrict__ x, __half* __restrict__ out, size_t n) {
+__global__ void k_bf16_to_h_hip(const __nv_bfloat16* x, __half* out, size_t n) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2half_rn(fminf(fmaxf(__bfloat162float(x[i]), -65504.f), 65504.f));
 }
@@ -1476,13 +1549,13 @@ void launch_gemv_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, cons
     else if (code == DC_MX) qsub::launch_dg_code<DC_MX, __nv_bfloat16>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
 }
 void launch_gemv_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
-                          const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st) {
+                          const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st, bool act, float cs) {
 #if defined(STRATA_USE_HIP)
-    if (code == DC_S4 && hipq::try_launch_lds_tb<DC_S4, false, float>(raw, nullptr, sd, su, x, M, N, K, fwht, 0.f, y, st)) return;
+    if (!act && code == DC_S4 && hipq::try_launch_lds_tb<DC_S4, false, float>(raw, nullptr, sd, su, x, M, N, K, fwht, 0.f, y, st)) return;
 #endif
-    if (code == DC_S4) qsub::launch_dg_code<DC_S4, float>(raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
-    else if (code == DC_S3) qsub::launch_dg_code<DC_S3, float>(raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
-    else if (code == DC_MX) qsub::launch_dg_code<DC_MX, float>(raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
+    if (code == DC_S4) qsub::launch_dg_code<DC_S4, float>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
+    else if (code == DC_S3) qsub::launch_dg_code<DC_S3, float>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
+    else if (code == DC_MX) qsub::launch_dg_code<DC_MX, float>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
 }
 template <bool ACT, typename OutT>
 static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
@@ -1490,6 +1563,7 @@ static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfl
     if (g_trunk_dp) { sm86q::launch_dm<ACT, OutT>(q, sc, x, 1, N, K, fwht, cs, y, st); return; }
     switch (K) {
         case 1536: ncpdl::launch(k_gemv_q8f<1536, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
+        case 2048: ncpdl::launch(k_gemv_q8f<2048, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
         case 3072: ncpdl::launch(k_gemv_q8f<3072, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
         case 4096: ncpdl::launch(k_gemv_q8f<4096, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
         case 6144: ncpdl::launch(k_gemv_q8f<6144, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
@@ -1501,8 +1575,9 @@ void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16*
     if (act) gemv_fused_dispatch<true, __nv_bfloat16>(q, sc, x, N, K, fwht, cs, y, st);
     else gemv_fused_dispatch<false, __nv_bfloat16>(q, sc, x, N, K, fwht, cs, y, st);
 }
-void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st) {
-    gemv_fused_dispatch<false, float>(q, sc, x, N, K, fwht, 0.f, y, st);
+void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st, bool act, float cs) {
+    if (act) gemv_fused_dispatch<true, float>(q, sc, x, N, K, fwht, cs, y, st);
+    else gemv_fused_dispatch<false, float>(q, sc, x, N, K, fwht, 0.f, y, st);
 }
 // sp-trunk: fused GEMV + residual write (x -> W x -> bf16 -> update of the wide streams); K = 1536 / 3072 / 4096 / 6144
 template <bool ACT>
@@ -1525,14 +1600,18 @@ void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16
 // sp-trunk: plane scratch of the dp4a trunk GEMV, one slot for `main_st` and one for `second_st` (the mixer branch); called once at load
 void dm_set_global(bool on) { sm86q::g_dm_global = on; }
 void dm_init_slots(cudaStream_t second_st) {
-    if (sm86q::dm_slots_ready()) return;
-    for (int i = 0; i < 2; ++i) {
-        sm86q::DmSlot& s = sm86q::g_dm_slot[i];
-        cudaMalloc(&s.xh, (size_t)8 * 12288);
-        cudaMalloc(&s.xl, (size_t)8 * 12288);
-        cudaMalloc(&s.xsc, (size_t)8 * 96 * sizeof(float));
+    const int dev = sm86q::dm_cur_dev();
+    if (second_st) sm86q::g_dm_stream1[dev] = second_st;
+    if (!sm86q::dm_slots_ready()) {
+        for (int i = 0; i < 2; ++i) {
+            sm86q::DmSlot& s = sm86q::g_dm_slot[dev][i];
+            if (!s.xh) {
+                cudaMalloc(&s.xh, (size_t)8 * 12288);
+                cudaMalloc(&s.xl, (size_t)8 * 12288);
+                cudaMalloc(&s.xsc, (size_t)8 * 96 * sizeof(float));
+            }
+        }
     }
-    sm86q::g_dm_stream1 = second_st;
 #if !defined(STRATA_USE_HIP)
     iqtrunk::ensure_slots(second_st);
 #endif
@@ -1541,7 +1620,7 @@ void dm_init_slots(cudaStream_t second_st) {
 #endif
     (void)0;
 }
-bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 1536 || K == 3072 || K == 4096 || K == 6144 || K == 12288); }
+bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 768 || K == 1536 || K == 2048 || K == 3072 || K == 4096 || K == 6144 || K == 12288); }
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
                          cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
@@ -1552,11 +1631,12 @@ void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* 
     if (act) sm86q::launch_dm<true, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st);
     else sm86q::launch_dm<false, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st);
 }
-void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st) {
+void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st, bool act, float cs) {
 #if defined(STRATA_USE_HIP)
-    if (hipq::try_launch_lds_tb<DC_S8, false, float>(q, sc, nullptr, nullptr, x, M, N, K, fwht, 0.f, y, st)) return;
+    if (!act && hipq::try_launch_lds_tb<DC_S8, false, float>(q, sc, nullptr, nullptr, x, M, N, K, fwht, 0.f, y, st)) return;
 #endif
-    sm86q::launch_dm<false, float>(q, sc, x, M, N, K, fwht, 0.f, y, st);
+    if (act) sm86q::launch_dm<true, float>(q, sc, x, M, N, K, fwht, cs, y, st);
+    else sm86q::launch_dm<false, float>(q, sc, x, M, N, K, fwht, 0.f, y, st);
 }
 
 // ncx gbench: trunk GEMV variants on the real shapes with rotating weight buffers (the memory-side cache must not serve the repeats)
@@ -1857,6 +1937,18 @@ __global__ void k_topk_det(const float* __restrict__ scores, int stride, int32_t
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
     k_topk_det<<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk);
 }
+}  // namespace ncx
+#include "ncx_hip_mqa_r2.cuh"  // RDNA2: one-wave dot2 prompt attention over a Q8_0 K/V cache (default ON on gfx103x, #12018)
+namespace ncx {
+bool launch_mqa_prefill_r2_q8(const __nv_bfloat16* q, const void* k_cache, const void* v_cache, const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                              int pos_start, int T, int n_heads, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return mqar2::launch_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, st);
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk; (void)out; (void)pos_start; (void)T; (void)n_heads; (void)st;
+    return false;
+#endif
+}
 
 #include "ncx_mtp_kernels.cuh"
 
@@ -1881,8 +1973,9 @@ void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __n
 }
 
 void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
-                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
-    gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st);
+                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st,
+                          int8_t* xq_out, float* xsc_out) {
+    gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st, xq_out, xsc_out);
 }
 
 void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st) {
@@ -2329,9 +2422,9 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
 bool launch_dsa_indexer_topk_filtered(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                       const __nv_bfloat16* idx_k_cache, float* score_scratch, size_t score_scratch_elems,
                                       int32_t* topk_out, int pos_start, int T, int idx_heads, int idx_dim, int topk,
-                                      cudaStream_t st) {
+                                      int sm_ver, cudaStream_t st) {
     return dsapp::launch_dsa_indexer_topk_filtered_impl(q_idx, w_idx, idx_k_cache, score_scratch, score_scratch_elems,
-                                                        topk_out, pos_start, T, idx_heads, idx_dim, topk, st);
+                                                        topk_out, pos_start, T, idx_heads, idx_dim, topk, sm_ver, st);
 }
 
 bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
@@ -2343,10 +2436,24 @@ void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, in
     dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st);
 }
 
-bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+bool launch_topk_det_fast_mb(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
+    return dsapp::launch_topk_det_fast_mb_impl(scores, stride, topk_out, pos_start, T, topk, st);
+}
+
+bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
-                                  int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
-    return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, st);
+                                  int pos_start, int T, int n_heads, int sm_ver, int kv_fmt, cudaStream_t st) {
+    return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, kv_fmt, st);
+}
+bool launch_mqa_prefill_whole_row_q8(const __nv_bfloat16* q, const uint8_t* k_cache, const uint8_t* v_cache,
+                                     const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                     int pos_start, int T, int n_heads, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return dsapp::launch_mqa_prefill_whole_row_q8_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, st);
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk; (void)out; (void)pos_start; (void)T; (void)n_heads; (void)st;
+    return false;
+#endif
 }
 
 __global__ void k_logit_hist_topk(const float* __restrict__ logits, int vocab, const float* __restrict__ d_max_val,
@@ -2562,17 +2669,27 @@ __global__ void k_gemv_iq(int code, const uint8_t* __restrict__ raw, const __nv_
     }
 }
 
+void hip_act_buf_ptrs(int8_t** xq, float** xsc) {
+#if defined(STRATA_USE_HIP)
+    hipiq::get_act_buf_ptrs(xq, xsc);
+#else
+    if (xq) *xq = nullptr;
+    if (xsc) *xsc = nullptr;
+#endif
+}
+
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
-                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
+                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st, bool x_prequant) {
 #if defined(STRATA_USE_HIP)
     static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
     if (hip_iq_on) {
-        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)
-                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)) return;
+        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)
+                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)) return;
     }
 #else
+    (void)x_prequant;
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
-    if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
+    if (!iq_fp32 && M >= 1 && M <= 16 && K <= 12288 && (K & 255) == 0) {
         iqtrunk::launch_gemv_iq_q8_impl<__nv_bfloat16>(code, raw, x, M, N, K, act, cs, y, st);
         return;
     }
@@ -2581,26 +2698,28 @@ void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, i
 }
 
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
-                        float* y, cudaStream_t st) {
+                        float* y, cudaStream_t st, bool act, float cs) {
 #if defined(STRATA_USE_HIP)
     static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
-    if (hip_iq_on && hipiq::launch_gemv_iq_hip<false, float>(code, raw, x, M, N, K, 0.0f, y, st)) return;
+    if (hip_iq_on && (act ? hipiq::launch_gemv_iq_hip<true, float>(code, raw, x, M, N, K, cs, y, st)
+                          : hipiq::launch_gemv_iq_hip<false, float>(code, raw, x, M, N, K, 0.0f, y, st))) return;
 #else
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
-    if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
-        iqtrunk::launch_gemv_iq_q8_impl<float>(code, raw, x, M, N, K, false, 0.0f, y, st);
+    if (!iq_fp32 && M >= 1 && M <= 16 && K <= 12288 && (K & 255) == 0) {
+        iqtrunk::launch_gemv_iq_q8_impl<float>(code, raw, x, M, N, K, act, cs, y, st);
         return;
     }
 #endif
-    k_gemv_iq<float><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, 0, 0.0f, y);
+    k_gemv_iq<float><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, act ? 1 : 0, cs, y);
 }
 
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
-                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
+                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st, bool x_prequant) {
 #if defined(STRATA_USE_HIP)
-    hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
+    hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st, x_prequant);
 #else
+    (void)x_prequant;
     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 #endif
 }
@@ -2610,10 +2729,11 @@ void hip_iq_init_act_buf() {
     hipiq::init_act_buf();
 }
 void hip_iq_dump_w2_zstat() {
-    if (!hipiq::g_act_buf.w2_zstat) return;
+    auto& ab = hipiq::cur_act_buf();
+    if (!ab.w2_zstat) return;
     uint64_t h[2] = {0, 0};
     cudaDeviceSynchronize();
-    cudaMemcpy(h, hipiq::g_act_buf.w2_zstat, sizeof(h), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h, ab.w2_zstat, sizeof(h), cudaMemcpyDeviceToHost);
     if (h[1] > 0) {
         std::fprintf(stderr, "[p24] W2 activation zero-fraction: %llu / %llu = %.2f%%\n",
                      (unsigned long long)h[0], (unsigned long long)h[1], 100.0 * (double)h[0] / (double)h[1]);
@@ -2667,6 +2787,16 @@ __global__ void k_kv_hot_init_prefix(int32_t* __restrict__ tok_to_slot, int32_t*
     }
 }
 
+// Rows [p0, p0 + n) are being rewritten (a decode window writes over the drafts the last one rejected): forget their VRAM copies.
+__global__ void k_kv_hot_forget(int32_t* __restrict__ tok_to_slot, int32_t* __restrict__ slot_tok, int p0, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t s = tok_to_slot[p0 + i];
+    if (s < 0) return;
+    slot_tok[s] = -1;
+    tok_to_slot[p0 + i] = -1;
+}
+
 __global__ void k_kv_hot_plan(const int32_t* __restrict__ topk_in,
                               int32_t* __restrict__ topk_out,
                               int n_indices,
@@ -2698,7 +2828,11 @@ __global__ void k_kv_hot_plan(const int32_t* __restrict__ topk_in,
         } else {
             const int32_t s = tok_to_slot[tok];
             if (s >= 0) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+                atomicExch(&slot_epoch[s], ep);
+#else
                 slot_epoch[s] = ep;
+#endif
                 topk_out[i] = s;
                 ++local_hits;
             } else {
@@ -2792,6 +2926,11 @@ void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int 
     k_kv_hot_init_prefix<<<(n_prefix + 255) / 256, 256, 0, st>>>(d_tok_to_slot, d_slot_tok, n_prefix);
 }
 
+void launch_kv_hot_forget(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int p0, int n, cudaStream_t st) {
+    if (n <= 0) return;
+    k_kv_hot_forget<<<(n + 255) / 256, 256, 0, st>>>(d_tok_to_slot, d_slot_tok, p0, n);
+}
+
 void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
                          const void* d_kc_host, const void* d_vc_host,
                          void* d_res_kc, void* d_res_vc, size_t kv_rb,
@@ -2805,5 +2944,48 @@ void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_in
                                      res_cells, sink_slots);
     k_kv_hot_copy<<<128, 128, 0, st>>>(d_kc_host, d_vc_host, d_res_kc, d_res_vc,
                                        d_miss_tok, d_miss_slot, d_meta, kv_rb);
+}
+
+__global__ void k_kv_hot_scatter_staged(const void* __restrict__ d_stg_k,
+                                        const void* __restrict__ d_stg_v,
+                                        void* __restrict__ d_res_kc,
+                                        void* __restrict__ d_res_vc,
+                                        const int32_t* __restrict__ miss_slot,
+                                        int n_rows, size_t kv_rb) {
+    const int row_u4 = (int)(kv_rb >> 4);
+    const int tid = threadIdx.x;
+    const uint8_t* ks = static_cast<const uint8_t*>(d_stg_k);
+    const uint8_t* vs = static_cast<const uint8_t*>(d_stg_v);
+    uint8_t* kr = static_cast<uint8_t*>(d_res_kc);
+    uint8_t* vr = static_cast<uint8_t*>(d_res_vc);
+    for (int idx = blockIdx.x; idx < n_rows; idx += gridDim.x) {
+        const size_t s_off = (size_t)idx * kv_rb;
+        const size_t r_off = (size_t)miss_slot[idx] * kv_rb;
+        if (tid < row_u4) {
+            reinterpret_cast<uint4*>(kr + r_off)[tid] = reinterpret_cast<const uint4*>(ks + s_off)[tid];
+        } else if (tid >= 64 && (tid - 64) < row_u4) {
+            const int j = tid - 64;
+            reinterpret_cast<uint4*>(vr + r_off)[j] = reinterpret_cast<const uint4*>(vs + s_off)[j];
+        }
+    }
+}
+
+void launch_kv_hot_plan_only(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
+                             int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
+                             int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
+                             int res_cells, int sink_slots, cudaStream_t st) {
+    if (n_indices <= 0) return;
+    k_kv_hot_plan<<<1, 256, 0, st>>>(d_topk_in, d_topk_out, n_indices,
+                                     d_tok_to_slot, d_slot_tok, d_slot_epoch,
+                                     d_miss_tok, d_miss_slot, d_meta,
+                                     res_cells, sink_slots);
+}
+
+void launch_kv_hot_scatter_staged(const void* d_stg_k, const void* d_stg_v,
+                                  void* d_res_kc, void* d_res_vc,
+                                  const int32_t* d_miss_slot, int n_rows, size_t kv_rb, cudaStream_t st) {
+    if (n_rows <= 0) return;
+    const int blocks = (n_rows < 128) ? n_rows : 128;
+    k_kv_hot_scatter_staged<<<blocks, 128, 0, st>>>(d_stg_k, d_stg_v, d_res_kc, d_res_vc, d_miss_slot, n_rows, kv_rb);
 }
 }  // namespace ncx

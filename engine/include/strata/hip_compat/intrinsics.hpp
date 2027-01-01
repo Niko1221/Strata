@@ -134,12 +134,23 @@ __device__ __forceinline__ T shfl_sync(uint32_t mask, T value, int source_lane, 
 
 __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
     require_full_wave_mask(mask);
+#if defined(STRATA_Q4_LITE) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+    // F25 (#12115): on Wave64 (gfx906 MI50/Radeon Pro VII), __ballot returns a 64-bit mask covering two
+    // 32-lane sub-warps. Extract the caller's 32-lane half instead of truncating to the low 32 bits.
+    const unsigned long long b = __ballot(predicate);
+    return static_cast<unsigned>(__lane_id() >= 32u ? (b >> 32) : b);
+#else
     return static_cast<unsigned>(__ballot(predicate));
+#endif
 }
 
 __device__ __forceinline__ int any_sync(uint32_t mask, int predicate) {
     require_full_wave_mask(mask);
+#if defined(STRATA_Q4_LITE) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+    return ballot_sync(mask, predicate) != 0u ? 1 : 0;
+#else
     return __any(predicate);
+#endif
 }
 
 // Exact wave32 emulation of CUDA's __match_any_sync(0xffffffffu, value).
@@ -149,6 +160,22 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
     require_full_wave_mask(mask);
     const unsigned u = static_cast<unsigned>(value);
     unsigned m = 0xffffffffu;
+#if defined(STRATA_Q4_LITE) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+    if (ballot_sync(mask, (value >= -256) & (value < 256)) == 0xffffffffu) {
+#pragma unroll
+        for (int b = 0; b < 9; ++b) {
+            const unsigned bit = (u >> b) & 1u;
+            const unsigned bal = ballot_sync(mask, static_cast<int>(bit));
+            m &= bit ? bal : ~bal;
+        }
+        return m;
+    }
+    for (int b = 0; b < 32; ++b) {
+        const unsigned bit = (u >> b) & 1u;
+        const unsigned bal = ballot_sync(mask, static_cast<int>(bit));
+        m &= bit ? bal : ~bal;
+    }
+#else
     if (__all((value >= -256) & (value < 256))) {
 #pragma unroll
         for (int b = 0; b < 9; ++b) {
@@ -163,6 +190,7 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
         const unsigned bal = static_cast<unsigned>(__ballot(static_cast<int>(bit)));
         m &= bit ? bal : ~bal;
     }
+#endif
     return m;
 }
 

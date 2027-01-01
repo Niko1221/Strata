@@ -143,7 +143,7 @@ export async function changeEngine(control, action, body, { modelsRunning = () =
  * and expires on host restart. Idle is checked again by Control under its update lock. */
 export function createEngineLibrary({ control, native, otherWork = () => false, pollMs = 3000, fetchReleases } = {}) {
   let queued = null, timer = null, checking = false, notice = '', offers = [];
-  let reservation = null, closed = false;
+  let reservation = null, closed = false, inFlight = null;
   const fail = (error, status = 409) => ({ status, body: { error } });
   const reply = body => ({ status: 200, body });
   const idle = state => !state.instances.some(i => i.status !== 'error') &&
@@ -157,7 +157,7 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
     if (v === 'apple' || v === 'metal') return 'metal';
     return '';
   }
-  async function inventory() {
+  async function loadInventory() {
     const [response, relMeta] = await Promise.all([listEngines(control), fetchReleaseMeta(fetchReleases)]);
     const list = response.body;
     if (!list.available) return response;
@@ -214,6 +214,12 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
       released_at: o.released_at || relMeta?.dateByVersion?.get(normalizeVersion(o.version)) || undefined,
     }));
     return reply({ ...list, busy: !idle(state) || running(list), queued, notice, offers: enrichedOffers });
+  }
+  function inventory() {
+    if (inFlight) return inFlight;
+    const p = loadInventory().finally(() => { if (inFlight === p) inFlight = null; });
+    inFlight = p;
+    return p;
   }
   async function check() {
     if (typeof control?.updateCheck !== 'function') return fail('Update Strata to check for engines.', 501);
@@ -297,15 +303,16 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
         if (group && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
         if (!offers.some(offer => offer.family === family && offer.identity === identity)) return fail('Check for engine updates again.');
         if (list.busy || !idle(native.state())) return fail('Unload models and wait for active work to finish first.');
-        return reply({ job: await native.operation('update-engine', { stageEngine: identity }) });
+        return reply({ job: await native.operation('update-engine', { stageEngine: identity, ...(family && family !== 'qwen' ? { family } : {}) }) });
       }
-      // Control without policy_version (e.g. schema_version: 1): still installs offered engines via `strata update --want-engine`.
+      // Control without policy_version (e.g. schema_version: 1): still installs offered engines via `strata update`.
       if (group && revision && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
       if (hasIdentity && offers.length > 0 && !offers.some(offer => offer.family === family && offer.identity === identity)) {
         return fail('Check for engine updates again.');
       }
       if (list.busy || !idle(native.state())) return fail('Unload models and wait for active work to finish first.');
-      return reply({ job: await native.operation('update-engine', { wantEngine: true, family: family || 'qwen', ...(hasIdentity ? { expectedIdentity: identity } : {}) }) });
+      const targetFamily = family || 'qwen';
+      return reply({ job: await native.operation('update-engine', { wantEngine: targetFamily === 'qwen', family: targetFamily, ...(hasIdentity ? { expectedIdentity: identity } : {}) }) });
     }
     if (!['use', 'remove', 'compare'].includes(action) || !/^[a-f0-9]{64}$/.test(identity)) return fail('Choose an engine from the list.', 400);
     const response = await inventory();

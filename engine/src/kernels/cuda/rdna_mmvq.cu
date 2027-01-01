@@ -66,7 +66,13 @@ __device__ __forceinline__ float wsum32(float v) {
 }
 
 __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {
+#if defined(STRATA_Q4_LITE)
+    // Q6_K (210 B) and IQ3_S (110 B) superblocks are only 2-byte aligned on odd blocks/rows.
+    typedef uint32_t u32_a2_t __attribute__((aligned(2), may_alias));
+    return *reinterpret_cast<const u32_a2_t*>(p);
+#else
     return *reinterpret_cast<const uint32_t*>(p);
+#endif
 }
 
 __device__ __forceinline__ int dot4_s8(int w, int a, int acc) {

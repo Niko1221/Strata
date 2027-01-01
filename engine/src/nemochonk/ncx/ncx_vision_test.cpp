@@ -55,6 +55,7 @@ static int cap_test() {
 static int threads_test() {
     using ncxv::cpu_vision_threads;
     if (cpu_vision_threads(0, nullptr, 16) != 16 || cpu_vision_threads(0, nullptr, 0) != 1) return 1;
+    if (cpu_vision_threads(0, nullptr, 16, true) != 11 || cpu_vision_threads(0, nullptr, 10, true) != 7 || cpu_vision_threads(0, nullptr, 1, true) != 1) return 1;
     if (cpu_vision_threads(0, "8", 16) != 8 || cpu_vision_threads(0, "8", 4) != 4) return 1;
     if (cpu_vision_threads(3, "1", 16) != 3 || cpu_vision_threads(3, "bad", 16) != 3) return 1;
     for (const char* value : {"", "-1", "0", "4x", "1.5", "999999999999999"})
@@ -91,6 +92,19 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--threads-test") return threads_test();
     if (argc > 1 && std::string(argv[1]) == "--cap-test") return cap_test();
     if (argc > 1 && std::string(argv[1]) == "--attention-test") return attention_test();
+    if (argc > 1 && std::string(argv[1]) == "--gpu-attention-test") {
+        int test_dev = 0;
+        for (int i = 2; i + 1 < argc; ++i)
+            if (std::string(argv[i]) == "--device") test_dev = std::atoi(argv[i + 1]);
+        double worst = 0;
+        std::string why;
+        if (!ncx_vision_attention_check(test_dev, &worst, &why)) {
+            std::printf("[gpu-attention-test] SKIP (dev=%d): %s\n", test_dev, why.c_str());
+            return 77;
+        }
+        std::printf("[gpu-attention-test] dev=%d largest difference %.2e (limit 5e-03)\n", test_dev, worst);
+        return worst < 5e-3 ? 0 : 1;
+    }
     std::string pack, image, inf32, dump, dump_in, mode = "auto";
     int th = 0, tw = 0, threads = 0, reps = 3, dev = 0;
     bool fp32 = true, tf32 = false;

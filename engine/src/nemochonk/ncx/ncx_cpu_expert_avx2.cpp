@@ -293,7 +293,8 @@ void rows_s3_m(const Tables& T, const uint8_t* base, size_t rowb, int s0, int ns
 }
 
 template <int M>
-void rows_mx_m(const Tables& T, const uint8_t* base, int rows, int K, int b0, int b1, int r0, int nrows, const float* const* xs, float* const* outs) {
+void rows_mx_m(const Tables& T, const uint8_t* base, int rows, int K, int b0, int b1, int r0, int nrows, const float* const* xs,
+               const uint8_t* nz, float* const* outs) {
     const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     const __m128i m0f = _mm_set1_epi8(0x0F);
     const size_t rb = (size_t)(K >> 1), sbn = (size_t)(K >> 5);
@@ -305,6 +306,7 @@ void rows_mx_m(const Tables& T, const uint8_t* base, int rows, int K, int b0, in
         __m256 acc[M];
         for (int m = 0; m < M; ++m) acc[m] = _mm256_setzero_ps();
         for (int b = b0; b < b1; ++b) {
+            if (nz && !nz[b]) continue;
             const __m128i raw = _mm_loadu_si128((const __m128i*)(wr + 16 * b));
             const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m0f));
             const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m0f));
@@ -331,11 +333,28 @@ void rows_m_dispatch(const Tables& T, int code, const uint8_t* base, int rows, i
                      float* const* outs) {
     if (code == DC_MX) {
         const int cb = 8 * (6144 / (256 * M) > 0 ? 6144 / (256 * M) : 1), nb = K >> 5;
+        uint8_t nz_buf[256];
+        const uint8_t* nz = nullptr;
+        if (nb <= 256) {
+            const __m256 z = _mm256_setzero_ps();
+            for (int b = 0; b < nb; ++b) {
+                int any = 0;
+                for (int m = 0; m < M && !any; ++m) {
+                    const float* xb = xs[m] + 32 * b;
+                    any = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(xb), z, _CMP_NEQ_OQ)) |
+                          _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(xb + 8), z, _CMP_NEQ_OQ)) |
+                          _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(xb + 16), z, _CMP_NEQ_OQ)) |
+                          _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(xb + 24), z, _CMP_NEQ_OQ));
+                }
+                nz_buf[b] = any ? 1u : 0u;
+            }
+            nz = nz_buf;
+        }
         for (int rr = 0; rr < nrows; rr += 16) {  // 16-row blocks stay in L1/L2 across the K-chunks
             float* o2[M];
             for (int m = 0; m < M; ++m) o2[m] = outs[m] + rr;
             const int nr = nrows - rr < 16 ? nrows - rr : 16;
-            for (int b0 = 0; b0 < nb; b0 += cb) rows_mx_m<M>(T, base, rows, K, b0, b0 + cb < nb ? b0 + cb : nb, r0 + rr, nr, xs, o2);
+            for (int b0 = 0; b0 < nb; b0 += cb) rows_mx_m<M>(T, base, rows, K, b0, b0 + cb < nb ? b0 + cb : nb, r0 + rr, nr, xs, nz, o2);
         }
         return;
     }

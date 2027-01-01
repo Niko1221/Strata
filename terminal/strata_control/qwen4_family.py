@@ -163,14 +163,12 @@ def route_ram_gib() -> float | None:
 #: still runs the tier on the main `strata`, with pictures OFF (vision_ready says no for it: no `--vision`, no reader, the existing "pictures are off" lines) until the engine is updated to a package that holds the reader.
 MAIN_ROUTE_PICTURES = {"cuda": True, "hip": True, "sycl": True}
 MAIN_ROUTE_PICTURES_NEEDS_FLAG = ("sycl",)
-#: the picture reader of the main route on these backends always runs on the CPU (Intel Arc stays on the CPU reader by default).
-#: NVIDIA (cuda) and AMD (hip) follow the standard 23 GB / UMA rule (vision_reader.default_mode): GPU on >= 23 GB discrete cards
-#: (e.g. RTX 3090/4090/5090/PRO 6000, R9700 32 GB) and UMA (Mac, Strix Halo, GB10), and CPU (0 VRAM) on < 23 GB discrete cards
-#: (e.g. RTX 5070 12 GB, RTX 5060 Ti 16 GB, RTX 3060 12 GB, RTX 4060 8 GB, RX 7900 XT, RX 6700 XT), with explicit
-#: `--vision gpu|cpu` / `--vision-mode gpu|cpu` always honored (#10504).
-MAIN_ROUTE_CPU_READER = ("sycl",)
-#: the AMD GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime); Intel's are left as they were
-GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision"}
+#: Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): all backends (CUDA, HIP, SYCL, Metal) default to GPU Vision
+#: on demand (0 MiB idle VRAM, immediate post-encode release), falling back to CPU automatically if the package only
+#: carries CPU `strata-vision` or if GPU OOMs. Explicit `--vision cpu` / `--vision-mode cpu` is always honored.
+MAIN_ROUTE_CPU_READER = ()
+#: the AMD/Intel GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime)
+GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision", "strata-vision-sycl": "strata-vision"}
 
 
 def cpu_reader_of(exe):
@@ -202,15 +200,15 @@ def main_route_reads_pictures(backend=None, components=None) -> bool:
 
 def main_reader_kind(backend=None, *, vram_gb: float | None = None, unified: bool = False) -> str:
     """"cpu" or "gpu": the reader the "vision" section of a main-route config starts (setup's VISION table has the picture budget of each).
-    Intel Arc stays on CPU; Apple Metal (unified) uses GPU; NVIDIA (cuda) and AMD (hip) follow vision_reader.default_mode:
-    GPU on >= 23 GB discrete cards and UMA (Mac/Strix/GB10), and CPU (0 VRAM) on discrete cards < 23 GB (#10504)."""
+    Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): CUDA, HIP, SYCL, and Metal all default to GPU via vision_reader.default_mode
+    (setup falls back cleanly to CPU `strata-vision` if a HIP/SYCL engine folder does not ship the GPU reader binary)."""
     be = str(backend or "cuda").strip().lower()
     if be in MAIN_ROUTE_CPU_READER:
         return "cpu"
     if be == "metal":
         return "gpu"
     from strata_control import vision_reader
-    make = "amd" if be == "hip" else "nvidia" if be == "cuda" else ""
+    make = "amd" if be == "hip" else "intel" if be == "sycl" else "nvidia" if be == "cuda" else ""
     return vision_reader.default_mode(vram_gb, make, unified=unified)
 
 
@@ -503,7 +501,7 @@ def tier_engine_ready(build=None, backend=None, components=None, *, env: dict | 
         from strata_control import shape_engine
         if not shape_engine.installed(SHAPE, components):
             return None
-        return engine_declares(ENGINE_CAPABILITY_FLAGS["strata_on_main"], components)
+        return engine_declares(ENGINE_CAPABILITY_FLAGS["strata_on_main"], components, backend=be)
     except Exception:                                        # noqa: BLE001 - not judged
         return None
 
@@ -721,7 +719,7 @@ def engine_declares_for(flag: str, components=None, backend=None, *, exe=None) -
         if exe is not None:
             return engine_declares(flag, components, exe=exe)
         if shape_engine.installed(SHAPE, components):
-            return engine_declares(flag, components)
+            return engine_declares(flag, components, backend=backend)
         return flag in planned_features(components, backend)
     except Exception:                                        # noqa: BLE001
         return False
@@ -775,19 +773,25 @@ def _active_installed(have, components=None):
     return have[-1]
 
 
-def engine_declares(flag: str, components=None, *, exe=None) -> bool:
+def engine_declares(flag: str, components=None, backend=None, *, exe=None) -> bool:
     """Does the active (resolved `exe`, pinned, or newest installed) q4_lite engine declare the capability word `flag` in its engine-component.json ("features": a list of words or a {word: 1} object)?
+    With `backend`: the newest engine of THAT backend --
+    a PC can hold engines for several graphics cards, and a decision about one card is the one of its own backend (a package that names no backend counts for every one).
     With NO q4_lite engine installed yet: what the engine this Control installs declares (PLANNED_ENGINE_FEATURES), so a fresh install judges pictures, the draft layer and the route like the installed one will;
     the install flow reads the real manifest as soon as the engine is in (setup.install_qwen4 installs it first).  False when the manifest has none.  Never raises."""
     try:
-        from strata_control import shape_engine
+        from strata_control import engine_component as ec, shape_engine
         have = shape_engine.installed(SHAPE, components)
         if exe is not None:
             raw = _manifest_for_exe(exe, have)
             if raw is not None:
                 return _features_declares(raw.get("features"), flag)
+        if backend:
+            family, _variant = ec.split_backend(backend)
+            mine = [item for item in have if getattr(item, "backend", None) == family]
+            have = mine or have                        # no engine of that backend (or one that names none): the newest installed, as before
         if not have:
-            return flag in planned_features(components)
+            return flag in planned_features(components, backend)
         chosen = _active_installed(have, components)
         features = (getattr(chosen, "raw", None) or {}).get("features")
         return _features_declares(features, flag)
@@ -1069,6 +1073,10 @@ def exact_default_env(backend=None, *, env: dict | None = None, archs=None, comp
         if not detected:
             return {}
         if all(a == STRIX_HALO_ARCH for a in detected):
+            # F4: Strix Halo GGUFs run in the engine's fast default mode (fast K-build prompt kernels, int8 Q4_K_S,
+            # fast router, +1.67 GiB memory); only `.strata` tiers request HALO_EXACT_ENV.
+            if is_gguf:
+                return {}
             return {} if any(k in have for k in HALO_EXACT_ENV) or not _strix_halo_cards_ok() else dict(HALO_EXACT_ENV)
         rdna_names = (*RDNA23_EXACT_ENV, *XTX_Q4_ENV)
         if all(a == RDNA3_EXACT_ARCH for a in detected):
@@ -1844,7 +1852,7 @@ GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
 GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face, never re-hosted
 GGUF_REVISION = "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda"   # 2026-12-29 Unsloth Dynamic v3.5 update (PLE shard 2 and mmproj byte-identical to 252c8a4e / 85a51187; earlier 252c8a4e and 85a51187 shard 1 files remain accepted locally via GGUF_SHARD1_ALT / GGUF_FILES_EARLIER); setup.py builds the file addresses from the repo, this revision and the path
-#: THE per-quant table (Unsloth rows at Dynamic v3.5 GGUF_REVISION e1bd2361, except UD-Q8_K_XL which pins revision 252c8a4e because v3.5 uses BF16 output.weight (#12236); earlier 252c8a4e and 2026-12-04 85a51187 shard 1 files remain accepted in GGUF_SHARD1_ALT / GGUF_FILES_EARLIER without re-downloading).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
+#: THE per-quant table (all Unsloth rows, including UD-Q8_K_XL, use Dynamic v3.5 GGUF_REVISION e1bd2361; earlier 2026-12-07 252c8a4e and 2026-12-04 85a51187 shard 1 files remain accepted in GGUF_SHARD1_ALT / GGUF_FILES_EARLIER without re-downloading).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
 #: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
 GGUF_QUANTS = {
@@ -1891,10 +1899,9 @@ GGUF_QUANTS = {
                    "shard1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640, "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3")},
     "UD-Q6_K_XL": {"title": "UD-Q6_K_XL (Unsloth GGUF)", "hint": "near-lossless, fits whole on 32-48 GB cards", "top1": 0.9783, "kl": 0.0122, "vram_min_gib": 30.4, "extra_gb": 32.5, "trunk_view": 29_535_837_312, "pack": 819_744_331, "ple": "Q8_0",
                    "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33")},
-    # Keep 252c8a4e as download revision for UD-Q8_K_XL: Dynamic v3.5 uses BF16 output.weight rejected by 0.1.97 CUDA (#12236); v3.5 local pin is accepted in GGUF_SHARD1_ALT.
+    # F22: Unsloth Dynamic v3.5 (e1bd2361) for UD-Q8_K_XL; prior v2 (252c8a4e, 40.53 GB) and 85a51187 remain accepted in GGUF_SHARD1_ALT with zero re-download.
     "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 38.8, "extra_gb": 44.5, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
-                   "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
-                   "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 41_651_081_312, "2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de")},
     "UD-Q4_K_M": {"title": "UD-Q4_K_M (Unsloth GGUF)", "hint": "a little smaller than UD-Q4_K_XL", "top1": None, "kl": None, "vram_min_gib": 24.3, "extra_gb": 26.0, "trunk_view": 23_070_448_768, "pack": 819_997_076,
                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23_664_328_800, "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433")},
     # ISTA-DASLab's GSQ-RCO files (lane ISTA, 0.1.76; PR #8499's R9700 numbers: engine VRAM with all 10,240 experts 13.2 / 15.2 GiB without the drafter, +0.7 GiB with it).  Row keys the six UD rows do not have:
@@ -2202,8 +2209,8 @@ GGUF_FILES_EARLIER = {
     "mtp-Qwen4-35B-A3B-Q8_0.gguf": ("397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89",),
 }
 #: #12233: alternate published Unsloth shard-1 pins (bytes, sha256) accepted for already-downloaded local files without re-downloading.
-#: Includes pre-v3.5 (2026-12-07 rev 252c8a4e and 2026-12-04 rev 85a51187) pins for builds updated in Dynamic v3.5 (e1bd2361),
-#: plus the v3.5 pin for UD-Q8_K_XL (which keeps 252c8a4e as its download revision until CUDA supports BF16 output.weight, #12236).
+#: Includes pre-v3.5 (2026-12-07 rev 252c8a4e and 2026-12-04 rev 85a51187) pins for all builds updated to Dynamic v3.5 (e1bd2361),
+#: including UD-Q8_K_XL (primary download at v3.5 e1bd2361; prior 252c8a4e / 85a51187 local files accepted without re-downloading).
 GGUF_SHARD1_ALT: dict[str, tuple[tuple[int, str], ...]] = {
     "UD-Q4_K_XL": (
         (24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"),
@@ -2214,7 +2221,8 @@ GGUF_SHARD1_ALT: dict[str, tuple[tuple[int, str], ...]] = {
         (17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"),
     ),
     "UD-Q8_K_XL": (
-        (41_651_081_312, "2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de"),
+        (40_530_169_952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"),
+        (40_530_169_952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"),
     ),
     "UD-IQ1_S": (
         (9_752_076_384, "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee"),
@@ -2565,7 +2573,10 @@ def _legacy_main_matches(gguf: Path, source_path) -> bool:
     named = _gguf_strata_experts_path(gguf)
     if named:
         try:
-            a = os.path.normcase(str(Path(named).expanduser().resolve()))
+            named_p = Path(named).expanduser()
+            if not named_p.is_absolute() and not named.startswith(("/", "\\")):
+                named_p = gguf.parent / named_p
+            a = os.path.normcase(str(named_p.resolve()))
             b = os.path.normcase(str(Path(source_path).expanduser().resolve()))
             if a != b:
                 return False
@@ -3523,19 +3534,23 @@ def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256, *, backe
 KV_RESIDENT_MIN_CTX = 65536
 
 
-def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "fp16", backend=None, parallel: int = 1) -> list[str]:
+def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "fp16", backend=None, parallel: int = 1,
+                     gpu_count: int = 1, per_card_vram_gb: float | None = None) -> list[str]:
     """Q4-ELASTIC + universal multi-slot KV spill: on a discrete card with at least 16 GB of RAM the older KV pages
     of a long context (C1 >= 64K) or high-concurrency multi-slot run stream to pinned RAM (`--kv-resident N`), so VRAM
     stays with the hot MoE expert cache across CUDA, HIP, and Intel SYCL.
-    S4-serve: on >= 2 chats and >= 24 GB VRAM, drop `--kv-resident` so the shared K/V pool stays on GPU.
-    Nothing when the card or the RAM is unknown, on a unified-memory PC, or for C1 below 64K."""
+    S4-serve: on >= 2 chats and >= 24 GB per-card VRAM, drop `--kv-resident` so the shared K/V pool stays on GPU.
+    #12406: checks per-card VRAM (not summed aggregate multi-GPU VRAM) so 2x16 GB 1M configs keep --kv-resident 32768."""
     p = max(1, int(parallel or 1))
     if not vram_gb or not ram_gb or not ctx or (p <= 1 and int(ctx) < KV_RESIDENT_MIN_CTX):
         return []
-    if p >= 2 and float(vram_gb) >= 24.0:
+    cards_n = max(1, int(gpu_count or 1))
+    card_vram = float(per_card_vram_gb) if per_card_vram_gb is not None else (float(vram_gb) / float(cards_n) if cards_n > 1 else float(vram_gb))
+    if p >= 2 and card_vram >= 24.0:
         return []
     from strata_control import gpu_fit
-    n = gpu_fit.unsloth_kv_resident_default(float(vram_gb), float(ram_gb), int(ctx), kv=kv, uma=bool(unified), parallel=p)
+    n = gpu_fit.unsloth_kv_resident_default(float(vram_gb), float(ram_gb), int(ctx), kv=kv, uma=bool(unified), parallel=p,
+                                            gpu_count=cards_n, per_card_vram_gb=card_vram)
     return ["--kv-resident", str(int(n))] if n else []
 
 
@@ -3761,17 +3776,28 @@ def link_or_use_ple(src_ple: str | os.PathLike, dst_ple: str | os.PathLike) -> P
         return src
 
 
-def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, preferred_name: str | None = None, verify_hash: bool = False) -> Path | None:
-    """C4 (#11305/#10943): locate any existing pinned PLE table (IQ4_NL, Q5_1, Q8_0, BF16) across model folders
-    by pinned size (and optional SHA-256) so 11.5-21.8 GB is never downloaded twice."""
+def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, preferred_name: str | None = None, want_size: int | None = None, verify_hash: bool = False) -> Path | None:
+    """C4/F12 (#11305/#10943): locate an existing pinned PLE table (IQ4_NL, Q5_1, Q8_0, BF16) across model folders
+    by exact pinned size (and optional SHA-256) so 11.5-21.8 GB is never downloaded twice — and NEVER hard-link a
+    wrong-size table (e.g., an 11.5 GB IQ4_NL table under a 21.8 GB Q8_0 filename)."""
     order = []
+    target_size = int(want_size) if want_size and int(want_size) > 0 else None
     if preferred_name:
         for v in (*GGUF_PLE_SHARDS.values(), *GGUF_PLE_EXTRA.values()):
             if v[0] == preferred_name:
                 order.append(v[:3])
+                if target_size is None and v[1]:
+                    target_size = int(v[1])
     if preferred_kind and preferred_kind in GGUF_PLE_SHARDS:
         if GGUF_PLE_SHARDS[preferred_kind][:3] not in order:
             order.append(GGUF_PLE_SHARDS[preferred_kind][:3])
+        if target_size is None and GGUF_PLE_SHARDS[preferred_kind][1]:
+            target_size = int(GGUF_PLE_SHARDS[preferred_kind][1])
+    elif preferred_kind and preferred_kind in GGUF_PLE_EXTRA:
+        if GGUF_PLE_EXTRA[preferred_kind][:3] not in order:
+            order.append(GGUF_PLE_EXTRA[preferred_kind][:3])
+        if target_size is None and GGUF_PLE_EXTRA[preferred_kind][1]:
+            target_size = int(GGUF_PLE_EXTRA[preferred_kind][1])
     for k, v in GGUF_PLE_SHARDS.items():
         if v[:3] not in order:
             order.append(v[:3])
@@ -3779,6 +3805,12 @@ def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, p
         if v[:3] not in order:
             order.append(v[:3])
     by_size = {int(sz): (name, sha) for name, sz, sha in order if sz}
+    if target_size is not None:
+        # F12: strictly require exact target byte size whenever kind, name, or size was requested.
+        if target_size in by_size:
+            by_size = {target_size: by_size[target_size]}
+        else:
+            by_size = {target_size: (preferred_name or "", "")}
     candidates: list[Path] = []
     for d in search_dirs or ():
         if not d:
@@ -3799,14 +3831,14 @@ def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, p
                 continue
     if not candidates:
         return None
-    # Prefer matching preferred_kind size first
-    pref_sz = int(GGUF_PLE_SHARDS[preferred_kind][1]) if preferred_kind in GGUF_PLE_SHARDS else None
-    candidates.sort(key=lambda p: (0 if (pref_sz and p.stat().st_size == pref_sz) else 1, p.name.lower()))
+    candidates.sort(key=lambda p: (0 if (preferred_name and p.name == preferred_name) else 1, p.name.lower()))
     if not verify_hash:
         return candidates[0]
     import hashlib as _hl
     for p in candidates:
         exp_sha = by_size[p.stat().st_size][1]
+        if not exp_sha:
+            continue
         h = _hl.sha256()
         with open(p, "rb") as f:
             while True:
@@ -3819,7 +3851,7 @@ def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, p
     return None
 
 
-def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False, backend=None, parallel: int = 1, direct_native: bool = False, dense_gguf=None) -> list[str]:
+def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False, backend=None, parallel: int = 1, direct_native: bool = False, dense_gguf=None, gpu_count: int = 1, per_card_vram_gb: float | None = None) -> list[str]:
     """The engine's arguments of the GGUF build: `--native <model>` (plus `--native-dense-gguf` when using a split trunk view
     or explicit W1 light dense file; C4 drops `--native-dense-gguf` when `direct_native=True` and `dense_gguf is None`),
     `--ple-gguf <shard 2>`, `--mtp <rt> --spec K`, and `--kv-resident N` (dropped on >=2 chats & >=24 GB per S4)."""
@@ -3841,7 +3873,7 @@ def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, 
     if ctx:
         out += ["--max-context", str(int(ctx))]
         if not gguf_kv_grow(backend):          # R9700-DEC: where the K/V grows on the card (--kv-grow), it is not streamed to RAM: the engine turns --kv-grow off beside --kv-resident N
-            out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"], backend=backend, parallel=parallel)
+            out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"], backend=backend, parallel=parallel, gpu_count=gpu_count, per_card_vram_gb=per_card_vram_gb)
     return out
 
 #: every file the family knows (any build, the PLE tables, the sidecar, the Vision shard, the Loop file)
