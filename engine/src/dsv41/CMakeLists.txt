@@ -120,8 +120,13 @@ if(NOT TARGET strata_quant)
     if(MSVC)
       set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avx2.cpp" "${_sq}/src/quant/x86/dot_avx2.cpp" "${_sq}/src/quant/x86/act_avx2.cpp"
         PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-      set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avxvnni.cpp"
-        PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avxvnni.cpp"
+          PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni;/clang:-ffp-contract=off")
+      else()
+        set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avxvnni.cpp"
+          PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      endif()
       set_source_files_properties("${_sq}/src/quant/x86/dot_avx.cpp" "${_sq}/src/quant/x86/act_avx.cpp"
         PROPERTIES COMPILE_OPTIONS "/arch:AVX")
       set_source_files_properties("${_sq}/src/quant/x86/sk_codecs_avx512.cpp" "${_sq}/src/quant/x86/dot_avx512.cpp" "${_sq}/src/quant/x86/act_avx512.cpp"
