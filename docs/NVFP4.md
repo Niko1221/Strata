@@ -88,7 +88,7 @@ range.
 
 | Mode | Kernel | Activations | One product against FP64 (`mmq_nvfp4_parity`) |
 | --- | --- | --- | --- |
-| `w4a8` (default) | llama.cpp MMQ, int8 tensor cores | q8_1, float block scales | 0.53% |
+| `w4a8` | llama.cpp MMQ, int8 tensor cores | q8_1, float block scales | 0.53% |
 | `w4a4` | llama.cpp MMQ, Blackwell FP4 MMA (sm_120a only) | NVFP4 | 8.6% |
 | `w4a4x2` | Blackwell FP4 MMA | NVFP4 | not in this table; first-token KL in [History](#history--older-measurements) |
 | `fp16` | dequantize + cuBLAS FP16 GEMM | FP16 | reference |
@@ -110,8 +110,14 @@ against a 120a build) falls back to `w4a8` with a note.
 | `w4a4` | 0.0080 | 0.0027 | 0.040 | 7/8 | 2,904 tok/s |
 | `fp16` | reference | | | | 1,905 tok/s |
 
-`w4a8` is the default. It is 4.5x closer to the reference than `w4a4`, at 86% of its speed, and it is the precision every
-generated token already runs at. `fp16` is the choice when the prompt must be read exactly.
+The default depends on the card. RTX 50 and RTX PRO Blackwell cards (sm_120) and DGX Spark (sm_121) use `w4a4`: it is
+one of the speed switches Strata turns on for them. Other cards use `w4a8`. The engine stays on `w4a8` when the GGUF
+given to `--native` holds NVFP4 experts without their `input_scale` tensors, and the log then says
+`STRATA_PREFILL_NVFP4=w4a4 requested, but model lacks <stem>.input_scale`.
+
+`w4a8` is 4.5x closer to the reference than `w4a4`, at 86% of its speed, and it is the precision every generated token
+already runs at. `STRATA_PREFILL_NVFP4=w4a8` picks it on any card. `fp16` is the choice when the prompt must be read
+exactly. To turn `w4a4` off, set `w4a8`, not `0`: `0` picks `fp16`, the slowest in the table above.
 
 `STRATA_DUMP_MOE_INPUT` with `mmq_nvfp4_parity --real` tests one product on a real prompt's rows: layer 20, its 12
 busiest experts, max|x|/rms 4 median and 9 at most.
@@ -173,7 +179,7 @@ the GPU takes about 1.1 GiB of VRAM.
 
 ## Other GPUs
 
-Only the optional `w4a4` needs Blackwell. The default `w4a8` is ggml's int8 MMQ (sm_75 and up), and decode uses the
+Only `w4a4` needs Blackwell. `w4a8`, the default on other cards, is ggml's int8 MMQ (sm_75 and up), and decode uses the
 engine's own q8_1 kernels, which decode UE4M3/E2M1 in software. The engine was built for sm_75/86/89 as PTX and run on an
 RTX 5090 with the host answering as that generation. On those builds `mmq_nvfp4_parity` and `nvfp4_expert_gpu_parity` gave
 results identical to sm_120.
@@ -287,7 +293,7 @@ the RTX 3060 took 2.26 ms at 4 tokens.
 | UD-IQ4_XS's experts | 1.20 ms | - |
 
 On a 64 GB PC the prompt waits for the experts read from the SSD, so the modes give the same prompt speed there. `w4a8`
-stays the default until a 96 GB or larger RTX 50 PC measures the others.
+was the default then. Since 0.2.19, RTX 50 cards default to `w4a4` ([Prompt path precision](#prompt-path-precision)).
 
 > **Measured on:** RTX 5070 and RTX 3060, images with an NVFP4 pack against IQ3_XXS's answers on the same picture (a
 > number in the picture read, two shapes with their colours and sides).
