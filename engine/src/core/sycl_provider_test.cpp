@@ -48,6 +48,8 @@ int main() {
     CHECK(b70_c.profile.max_tier == OptimizationTier::device);
     CHECK(b70_c.supported_count() == kOperationCount);
     CHECK(b70_c.supports(OperationKind::moe, OptimizationTier::device, Quality::bitwise, true));
+    CHECK(b70_c.supports(OperationKind::norms_rope, OptimizationTier::portable, Quality::bitwise, true));
+    CHECK(!b70_c.supports(OperationKind::norms_rope, OptimizationTier::device, Quality::bitwise, true));
     CHECK(b70_c.supports_nvfp4_routed_decode());
     CHECK(b70_c.profile.nvfp4.dense_decode);
     CHECK(!b70_c.supports_nvfp4_prefill_w4a8() && !b70_c.supports_nvfp4_prefill_w4a4());
@@ -71,12 +73,30 @@ int main() {
     CHECK(lnl_p.family == DeviceFamily::igpu_xe2);
     CHECK(lnl_p.igpu_conservative_chunks && lnl_p.max_prompt_chunk == 512);
     CHECK(lnl_p.cache_reserve_bytes == 4 * kGiB);
-    CHECK(to_provider_contract(lnl).profile.unified_memory());
+    const auto lnl_c = to_provider_contract(lnl);
+    CHECK(lnl_c.consistent() && lnl_c.profile.unified_memory());
+    CHECK(!lnl_c.supports(OperationKind::moe, OptimizationTier::portable, Quality::bitwise, false));
 
-    // Unsupported target advertises zero operations.
+    // Legacy Intel iGPU (Meteor Lake / Arrow Lake): portable tier only, no NVFP4.
+    const DeviceSnapshot mtl{"mtl-u", 8, 16, 16 * kGiB, true, 65536, 1024, false};
+    const auto mtl_c = to_provider_contract(mtl);
+    CHECK(mtl_c.consistent() && mtl_c.profile.max_tier == OptimizationTier::portable);
+    CHECK(!mtl_c.supports_nvfp4_routed_decode());
+    CHECK(!mtl_c.supports(OperationKind::moe, OptimizationTier::family, Quality::bitwise, true));
+
+    // Xe-HPC (PVC): family tier, no Battlemage/Alchemist NVFP4 decode.
+    const DeviceSnapshot pvc{"pvc", 64, 16, 64 * kGiB, false, 65536, 1024, true};
+    const auto pvc_c = to_provider_contract(pvc);
+    CHECK(pvc_c.consistent() && pvc_c.profile.max_tier == OptimizationTier::family);
+    CHECK(!pvc_c.supports_nvfp4_routed_decode());
+
+    // Unsupported target or zero-VRAM snapshot advertises zero operations.
     const DeviceSnapshot unk{"", 0, 16, 0, false, 0, 0, false};
     const auto unk_c = to_provider_contract(unk);
     CHECK(unk_c.consistent() && unk_c.supported_count() == 0);
+    DeviceSnapshot b70_nomem = b70;
+    b70_nomem.memory_bytes = 0;
+    CHECK(to_provider_contract(b70_nomem).supported_count() == 0);
 
     std::printf("sycl_provider_test: ok\n");
     return 0;

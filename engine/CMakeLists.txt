@@ -1527,6 +1527,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(window_width_graph_bank_test PRIVATE include src)
   target_compile_features(window_width_graph_bank_test PRIVATE cxx_std_17)
   add_test(NAME window_width_graph_bank_test COMMAND window_width_graph_bank_test)
+  add_executable(predictive_contract_matrix_test tests/core/predictive_contract_matrix_test.cpp)
+  target_include_directories(predictive_contract_matrix_test PRIVATE include src)
+  target_compile_features(predictive_contract_matrix_test PRIVATE cxx_std_17)
+  add_test(NAME predictive_contract_matrix_test COMMAND predictive_contract_matrix_test)
 endif()
 
 # ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----
