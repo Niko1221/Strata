@@ -7,7 +7,7 @@
  * profile, a prompt or a log.
  */
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { standardPreset, goalPreset } from './preset.mjs';
 import { validMcpName } from '../mcp-names.mjs';
@@ -477,7 +477,7 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
     // This replaces the Harness's own three presets as well: a chat is always in one of ours.
     { id: 'permission', config: { presets: Object.fromEntries(Object.values(MODE_PRESETS).map(({ key, sandbox, approval, name, description }) => [key, { sandbox, approval, name, description }])), defaultPreset: MODE_PRESETS[DEFAULT_MODE].key } },
     { id: 'subagent', config: { maxActiveSubagents: helperLimit } },
-    ...(gate ? [{ insert: [plugin('strata-gate', { web: { provider: SEARCH_NAMES[keyed ?? 'builtin'], skipAsk: tools.webWithoutAsking === true }, blocked: tools.blockedFolders ?? [], ...(tools.toolFile ? { settings: tools.toolFile } : {}), ...(skillsDir ? { skillCopies: skillsDir } : {}) })] }] : []),
+    ...(gate ? [{ insert: [plugin('strata-gate', { web: { provider: SEARCH_NAMES[keyed ?? 'builtin'], skipAsk: tools.webWithoutAsking === true }, blocked: tools.blockedFolders ?? [], ...(tools.trustedFolders?.length ? { trusted: tools.trustedFolders } : {}), ...(tools.toolFile ? { settings: tools.toolFile, chatGrants: join(dirname(tools.toolFile), 'chat-grants.json') } : {}), ...(skillsDir ? { skillCopies: skillsDir } : {}) })] }] : []),
     { insert: [plugin('strata-log')] },
     { insert: [plugin('strata-results', { limits: compactionLimits }), plugin('strata-hold', holdMs ? { shortMs: holdMs } : {}), plugin('strata-skills')] },
     { id: 'repeat-tool-reminder', config: { exclude: ['job_output'] } },
@@ -495,13 +495,13 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
       routes: routes.filter(r => r.kind === 'local').map(r => ({ route: r.route, window: r.contextWindow, slots: r.slots })),
       batch: !tools.off.has('files'), skills: !tools.off.has('skills'),
     } }] }] : []),
-    { insert: [plugin('strata-context', { ...(contextOptimizer?.enabled ? { contextOptimizer } : {}), ...(ownServers.length ? { ownServers } : {}), replies })] },
+    { insert: [plugin('strata-context', { ...(contextOptimizer?.enabled ? { contextOptimizer } : {}), ...(ownServers.length ? { ownServers } : {}), ...(tools.toolFile ? { chatMcpTogglesFile: join(dirname(tools.toolFile), 'chat-mcp-toggles.json') } : {}), replies })] },
     ...(workingMemory ? [{ insert: [plugin('strata-working-memory'), plugin('strata-edit-recovery')] }] : []),
     ...(!tools.off.has('questions') ? [{ insert: [plugin('strata-questions', { goalWaitMs: Number(process.env.STRATA_GOAL_QUESTION_MS) || 600_000 })] }] : []),
     ...(subagentRoutes.length ? [{ id: 'subagent-model-selection-settings', config: { enabled: true, allowedModels: routes.flatMap(r => [r.route, ...Object.values(r.shaped ?? {})].map(provider => ({ provider, model: r.modelId }))) } },
       { insert: [plugin('strata-models', { routes: subagentRoutes, ...(tools.paidHelpers === true ? { paidHelpers: true, settings: tools.toolFile } : {}) })] }] : []),
     ...(hostRows.length ? [{ insert: [plugin('strata-session-context')] }] : []),
-    ...(mcp.length || ownRows.length ? [{ insert: [...mcp, ...ownRows] }] : []),
+    ...(mcp.length || ownRows.length ? [{ insert: [...mcp, ...ownRows, plugin('strata-mcp-telemetry')] }] : []),
     // Three tools for the resources of tool servers. The app's own servers have none.
     ...(mcp.length ? [] : [{ id: 'mcp-resources', disabled: true }]),
     ...webRows,

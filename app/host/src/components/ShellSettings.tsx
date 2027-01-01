@@ -5,7 +5,7 @@ import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
 import { tr } from '../lib/i18n';
 import { askNotificationPermission, playDoneSound } from '../lib/attention';
-import { setApprovalNotify, setAutoChatTitle, setAutoUpdateCheck, setDoneSound, setHideFailedTools, setNumberQuotes, useStore } from '../lib/store';
+import { setApprovalNotify, setAutoChatTitle, setAutoUpdateCheck, setDoneSound, setHideFailedTools, setInlineQuotes, setNumberQuotes, useStore } from '../lib/store';
 import { Btn, Select } from './ui';
 
 export type WindowDrawing = 'auto' | 'gpu' | 'cpu';
@@ -101,6 +101,12 @@ function SaveSwitch({ label, on, save }: { label: string; on?: boolean; save: (n
 export function NumberQuotesSetting() {
     const on = useStore(s => s.numberQuotes);
     return <button className="st-toggle" role="switch" aria-checked={on} aria-label={tr("Number quotes")} onClick={() => setNumberQuotes(!on)}/>;
+}
+
+/** Settings > General > Inline quotes (#6334): off by default; on, Quote writes the passage and an arrow into the message box itself and the answer follows it. */
+export function InlineQuotesSetting() {
+    const on = useStore(s => s.inlineQuotes);
+    return <button className="st-toggle" role="switch" aria-checked={on} aria-label={tr("Inline quotes")} onClick={() => setInlineQuotes(!on)}/>;
 }
 
 /** Settings > General > Hide failed steps (#7184): a failed tool call is not drawn in the conversation. Starts at features.ts HIDE_FAILED_TOOLS_BY_DEFAULT. */

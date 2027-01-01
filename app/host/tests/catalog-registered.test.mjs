@@ -23,7 +23,7 @@ test('the texts have one source, the JSON files: no script carries an old list t
 
 test('each language has a complete catalog, loaded lazily in the same order', () => {
   const loader = readFileSync(new URL('i18n.ts', lib), 'utf8');
-  assert.equal(langs.length, 10);
+  assert.equal(langs.length, 13);
   for (const lang of langs) {
     for (const family of families) assert.ok(files.includes(family + '-' + lang + '.json'), family + '-' + lang);
     const file = 'catalog-' + lang;

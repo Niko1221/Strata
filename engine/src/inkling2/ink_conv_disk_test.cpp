@@ -4,6 +4,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#if defined(__APPLE__) || defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/vfs.h>
+#endif
+#endif
 
 namespace {
 int failed = 0;
@@ -165,6 +174,97 @@ int main() {
         CHECK(d2.load_best(ids, {}, out, n, note) && n == 200 && out == blob(45000, 3));
         CHECK(d.written_bytes() > 0);
     }
+    // #12666: large unaligned multi-MiB payload exercising O_DIRECT + <4 KiB tail + O_DIRECT read + decoupled 3-phase save
+    {
+        const fs::path r4 = root / "direct_large";
+        const size_t kBigLen = (5u << 20) + 137u;
+        const std::vector<uint8_t> big = blob(kBigLen, 0x2A);
+        ink2::ConvDisk d;
+        CHECK(d.open(r4.string(), 32u << 20, ID, err));
+        auto plan = d.prepare_save(seq(10, 320), {pic(5, 8, 0x77)}, big.size(), err);
+        CHECK(plan.ok);
+        CHECK(ink2::ConvDisk::write_planned_unlocked(plan, seq(10, 320), {pic(5, 8, 0x77)}, big.data(), big.size(), err));
+        d.commit_save(plan, seq(10, 320), {pic(5, 8, 0x77)});
+        CHECK(d.count() == 1);
+        auto ids = seq(10, 320); ids.push_back(9999);
+        CHECK(d.load_best(ids, {pic(5, 8, 0x77)}, out, n, note) && n == 320 && out == big);
+        const fs::path fp = only_file(r4);
+        damage(fp, static_cast<size_t>(fs::file_size(fp)) - 1);
+        CHECK(!d.load_best(ids, {pic(5, 8, 0x77)}, out, n, note) && d.count() == 0);
+    }
+#if defined(__APPLE__) || defined(__linux__)
+    // #11859: page-cache residency: save() and load_best() avoid keeping multi-MiB conversation files in OS page cache
+    {
+#if defined(__linux__)
+        using MincoreByte = unsigned char;
+#else
+        using MincoreByte = char;
+#endif
+        auto resident_pages = [](const fs::path& p, size_t& total_pages) -> size_t {
+            total_pages = 0;
+            const int fd = ::open(p.c_str(), O_RDONLY);
+            if (fd < 0) return 0;
+            struct stat st {};
+            if (::fstat(fd, &st) != 0 || st.st_size <= 0) { ::close(fd); return 0; }
+            const long ps = ::sysconf(_SC_PAGESIZE);
+            if (ps <= 0) { ::close(fd); return 0; }
+            const size_t sz = static_cast<size_t>(st.st_size);
+            const size_t pages = (sz + static_cast<size_t>(ps) - 1) / static_cast<size_t>(ps);
+            void* addr = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (addr == MAP_FAILED) { ::close(fd); return 0; }
+            std::vector<MincoreByte> vec(pages, 0);
+            size_t res = 0;
+            if (::mincore(addr, sz, vec.data()) == 0) {
+                total_pages = pages;
+                for (size_t i = 0; i < pages; ++i)
+                    if ((static_cast<unsigned char>(vec[i]) & 1u) != 0) ++res;
+            }
+            ::munmap(addr, sz);
+            ::close(fd);
+            return res;
+        };
+        const fs::path r5 = root / "cache";
+        std::error_code ec;
+        fs::create_directories(r5, ec);
+        constexpr size_t kBigBytes = 16u << 20;
+        const std::vector<uint8_t> big = blob(kBigBytes, 11);
+
+        const fs::path ctrl = r5 / "ctrl.bin";
+        FILE* cf = std::fopen(ctrl.string().c_str(), "wb");
+        CHECK(cf != nullptr);
+        if (cf) {
+            CHECK(std::fwrite(big.data(), 1, big.size(), cf) == big.size());
+            CHECK(std::fclose(cf) == 0);
+        }
+        size_t ctrl_pages = 0;
+        const size_t ctrl_res = resident_pages(ctrl, ctrl_pages);
+
+        ink2::ConvDisk d;
+        CHECK(d.open(r5.string(), 32u << 20, ID, err));
+        CHECK(d.save(seq(1, 128), {}, big.data(), big.size(), err));
+        const fs::path inc = only_file(r5);
+        CHECK(!inc.empty());
+        size_t save_pages = 0;
+        const size_t save_res = resident_pages(inc, save_pages);
+
+        CHECK(d.load_best(seq(1, 140), {}, out, n, note));
+        CHECK(n == 128 && out == big);
+        size_t load_pages = 0;
+        const size_t load_res = resident_pages(inc, load_pages);
+
+        std::printf("mincore pages: buffered=%zu/%zu conv_save=%zu/%zu conv_load=%zu/%zu\n",
+                    ctrl_res, ctrl_pages, save_res, save_pages, load_res, load_pages);
+        bool is_tmpfs = false;
+#if defined(__linux__)
+        struct statfs sfs {};
+        is_tmpfs = (::statfs(r5.c_str(), &sfs) == 0 && static_cast<unsigned long>(sfs.f_type) == 0x01021994ul);
+#endif
+        if (!is_tmpfs && ctrl_pages > 0 && save_pages > 0 && load_pages > 0 && ctrl_res * 2 > ctrl_pages) {
+            CHECK(save_res * 16 < save_pages);
+            CHECK(load_res * 16 < load_pages);
+        }
+    }
+#endif
     fs::remove_all(root);
     if (failed) { std::fprintf(stderr, "ink_conv_disk_test: %d failed\n", failed); return 1; }
     std::printf("ink_conv_disk_test: ok\n");

@@ -84,7 +84,8 @@ def qwen4_switch(released: bool):
 class Table(unittest.TestCase):
     def test_the_family_matches_the_data(self):
         fam = setup.QWEN4_FAMILIES["qwen4-35b-a3b"]
-        self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated", "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S", "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S", *qwen4_family.ATOMIC_BUILDS, *qwen4_family.ABIRAY_BUILDS])
+        self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", *qwen4_family.GGUF_BUILDS])
+        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 42)
         self.assertEqual((fam["arch"], fam["tag"], fam["name"], fam["title"]), (qwen4_family.ARCH, "qwen4-35b-a3b-", "qwen4-35b-a3b", "Qwen Qwen4-35B-A3B"))
         self.assertTrue(fam["qwen4"])
         for name, (size, sha) in qwen4_family.FILES.items():
@@ -113,6 +114,11 @@ class Table(unittest.TestCase):
         self.assertIn("--effort", r.stderr)
         self.assertIn("argument --effort: invalid choice", r.stderr)               # (the usage line names every flag; the error line is the one complaint)
         self.assertNotIn("argument --model", r.stderr)
+        # a level of another family (Muse-Glimmer's medium, DeepSeek's max) is refused too, as `strata launch` does (#11387), not replaced by the default
+        for which in (["--family", "qwen4-35b-a3b"], ["--model", "Balanced"]):
+            r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), *which, "--effort", "medium", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("--effort medium is not a Qwen4-35B-A3B level", r.stderr)
         r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--model", "UD-Q9", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 2)
         self.assertIn("argument --model: invalid choice", r.stderr)
@@ -797,9 +803,16 @@ class GgufBuild(unittest.TestCase):
         self.assertTrue(setup.qwen4_defer_drafter(ns(mtp=None, drafting="auto"), "auto", True))
 
     def test_the_family_lists_six_builds_and_the_rule_never_recommends_an_unsloth_quant(self):
-        self.assertEqual(list(setup.QWEN4_FAMILIES["qwen4-35b-a3b"]["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated", "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S", "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S", *qwen4_family.ATOMIC_BUILDS, *qwen4_family.ABIRAY_BUILDS])
+        self.assertEqual(list(setup.QWEN4_FAMILIES["qwen4-35b-a3b"]["models"]), ["Compact", "Balanced", "Ultra", *qwen4_family.GGUF_BUILDS])
         for vram, ram in ((8.0, 16), (16.0, 32), (24.0, 64), (32.0, 128), (96.0, 256)):
             self.assertNotIn(qwen4_fit.recommend(vram, ram)["build"], qwen4_family.GGUF_BUILDS)
+            self.assertNotIn(qwen4_fit.recommend(vram, ram, backend="hip")["build"], qwen4_family.GGUF_BUILDS)
+        # B1 / GG-08: NVIDIA recommends memory-matched Unsloth Dynamic v3.5 GGUF while keeping .strata tiers in the menu.
+        self.assertEqual(qwen4_fit.recommend(12.0, 32.0, backend="cuda")["build"], "UD-IQ3_XXS")
+        self.assertEqual(qwen4_fit.recommend(16.0, 64.0, backend="cuda")["build"], "UD-IQ3_XXS")
+        self.assertEqual(qwen4_fit.recommend(24.0, 64.0, backend="cuda")["build"], "UD-Q4_K_S")
+        self.assertEqual(qwen4_fit.recommend(32.0, 64.0, backend="cuda")["build"], "UD-Q5_K_XL")
+        self.assertEqual(qwen4_fit.recommend(None, 128.0, unified=True, backend="cuda")["build"], "UD-Q5_K_XL")
         self.assertEqual(qwen4_family.model_key("UD-Q4_K_XL"), "qwen4-35b-a3b-ud-q4_k_xl")
 
     def test_setup_keeps_the_gguf_picture_budget_unless_it_is_explicitly_changed(self):
@@ -901,7 +914,8 @@ class GgufBuild(unittest.TestCase):
                 shard2 = folder / qwen4_family.gguf_files(quant)["shard2"][0]                       # the PLE shard of this quant (IQ4_NL / Q5_1 / Q8_0: qwen4_family.GGUF_PLE_SHARDS)
                 mmproj = folder / qwen4_family.GGUF_FILES["mmproj"][0]
                 pack = root / "data" / "packs" / f"qwen4-35b-a3b-{low}"
-                self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(shard1, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE, vision=mmproj, ctx=65536, vram_gb=24.0, ram_gb=64, direct_native=True))
+                direct = shard2.name == shard1.name.replace("-00001-of-", "-00002-of-")             # a build that borrows another build's PLE shard is no complete split set: setup writes the trunk view
+                self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(shard1 if direct else trunk, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE, vision=mmproj, ctx=65536, vram_gb=24.0, ram_gb=64, direct_native=direct))
                 self.assertEqual(cfg["model_name"], f"qwen4-35b-a3b-{low}")
                 self.assertEqual(w["path"].name, f"strata-qwen4-35b-a3b-{low}.json")
                 self.assertEqual(cfg["tokenizer"], str(pack / "tokenizer"))
@@ -911,9 +925,11 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "int8")                            # int8 K/V like UD-Q4_K_XL
                 self.assertEqual(cfg["args"][cfg["args"].index("--spec") + 1], "2")
                 tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
-                self.assertEqual(tools, ["iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
-                self.assertEqual(ran[0][ran[0].index("--gguf") + 1], str(shard1))
-                self.assertIn("--direct-native", ran[0])
+                self.assertEqual(tools, ([] if direct else [qwen4_family.GGUF_SPLIT_TOOL.rsplit("/", 1)[-1]]) + ["iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
+                self.assertEqual(ran[0][ran[0].index("--gguf") + 1], str(shard1))                              # the first tool (the splitter, or the packer itself) reads shard 1
+                iq = ran[tools.index("iq_pack.py")]
+                self.assertEqual(iq[iq.index("--gguf") + 1], str(shard1 if direct else trunk))                  # the packer reads what the splitter wrote
+                self.assertEqual("--direct-native" in iq, direct)
                 self.assertEqual(len(downloaded), 3)                                                          # shard 1 of this quant, the shared shard 2, the picture reader
                 self.assertTrue(any(u.endswith(f"/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf") for u in downloaded), downloaded)
                 self.assertTrue(any(u.endswith("/" + qwen4_family.gguf_remote(quant)["shard2"]) for u in downloaded), downloaded)      # shard 2: one file, fetched once
@@ -929,8 +945,8 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(setup.qwen4_gguf_urls("shard1", quant)[-1], f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION}/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf")
 
     def test_the_quant_table_has_every_pin_filled(self):
-        self.assertEqual(qwen4_family.GGUF_BUILDS, ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated", "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S", "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S", *qwen4_family.ATOMIC_BUILDS, *qwen4_family.ABIRAY_BUILDS))
-        self.assertTrue(set(qwen4_family.GGUF_BUILDS) <= set(qwen4_family.GGUF_QUANTS))  # C1: 15 hidden Unsloth builds (menu=False) also live in GGUF_QUANTS
+        self.assertEqual(set(qwen4_family.GGUF_BUILDS), set(qwen4_family.GGUF_QUANTS))  # GG-06 (#12678/#11171): all 42 verified builds synced
+        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 42)
         self.assertEqual(qwen4_family.GGUF_BUILD, qwen4_family.GGUF_BUILDS[0])                      # the default pick keeps the old name
         self.assertEqual(qwen4_family.GGUF_FILES["shard1"], qwen4_family.GGUF_QUANTS["UD-Q4_K_XL"]["shard1"])
         self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"))
@@ -947,7 +963,8 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(qwen4_family.build_of_model_name("qwen4-35b-a3b-" + b.lower()), b)
             self.assertTrue(qwen4_family.is_gguf_build(b) and qwen4_family.is_qwen4_model_path(name))
             self.assertEqual(qwen4_family.gguf_files_of(True, build=b)[0], name)
-        self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), 30)
+        self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), len(qwen4_family.GGUF_QUANTS))
+        self.assertEqual(len(qwen4_family.GGUF_BUILDS), 42)
         self.assertEqual(qwen4_family.gguf_trunk_view("UD-Q4_K_XL"), qwen4_family.GGUF_TRUNK_VIEW)          # an earlier install is still found
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES[:len(qwen4_family.GGUF_BUILDS)], qwen4_family.GGUF_BUILDS)
         self.assertEqual(set(qwen4_fit.GGUF_QUANT_NAMES), set(qwen4_family.GGUF_QUANTS))
@@ -1018,7 +1035,7 @@ class GgufBuild(unittest.TestCase):
             self.assertGreater(sizes["UD-IQ4_XS"]["download_gb"], sizes["UD-IQ3_XXS"]["download_gb"])
             for b in qwen4_family.GGUF_BUILDS:
                 row = s.qwen4_fit_row(b, 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
-                self.assertFalse(row["recommended"], b)
+                self.assertEqual(row["recommended"], b == "UD-Q4_K_S", b)  # B1 / GG-08: 24 GB NVIDIA recommends UD-Q4_K_S
                 self.assertTrue(row["loop_available"] and row["mtp_available"], b)                           # Loop (2 steps) and the draft layer offered on CUDA, as for UD-Q4_K_XL
                 self.assertEqual(row["kv_default"], "int8", b)
                 self.assertEqual(row["contexts"][-2:], [524288, 1048576], b)                                 # 512K and 1M in the app's table
@@ -1138,9 +1155,10 @@ class GgufBuild(unittest.TestCase):
             size = s.own_size("qwen4-35b-a3b", "UD-Q4_K_XL")
             self.assertTrue(size["qwen4"])
             self.assertEqual(size["format"], "gguf")
-            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-30:], ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated", "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S", "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S", *qwen4_family.ATOMIC_BUILDS, *qwen4_family.ABIRAY_BUILDS])
+            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-len(qwen4_family.GGUF_BUILDS):], list(qwen4_family.GGUF_BUILDS))
             row = s.qwen4_fit_row("UD-Q4_K_XL", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
             self.assertFalse(row["recommended"])
+            self.assertEqual(row["recommended_build"], "UD-Q4_K_S")
             self.assertEqual(row["mode"], "hybrid")
         with tempfile.TemporaryDirectory() as d:
             files = M.expected_files(setup, "qwen4-35b-a3b", "UD-Q4_K_XL", Path(d), True)
@@ -1177,7 +1195,7 @@ class ConfigAndCatalog(unittest.TestCase):
             size = s.own_size("qwen4-35b-a3b", "Compact")
             self.assertEqual(size["download_gb"], round((15_262_613_504 + 11_520_226_288 + 893_190_144 + 375_226_368) / 1e9, 1))     # model (v3) + PLE-Q4 + Vision + MTP
             self.assertTrue(size["qwen4"])
-            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b"), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated", "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S", "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S", *qwen4_family.ATOMIC_BUILDS, *qwen4_family.ABIRAY_BUILDS])
+            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b"), ["Compact", "Balanced", "Ultra", *qwen4_family.GGUF_BUILDS])
         with qwen4_switch(False), mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
             fams = M.Strata(HERE.parent).own_families()
             self.assertNotIn("qwen4-35b-a3b", fams)
@@ -1185,12 +1203,18 @@ class ConfigAndCatalog(unittest.TestCase):
 
     def test_the_fit_row_follows_the_build_rule_and_the_engine_pick(self):
         s = M.Strata(HERE.parent)
+        # B1 / GG-08: NVIDIA defaults to memory-matched Unsloth Dynamic v3.5 GGUF (Compact/Ultra remain available in menu).
         row = s.qwen4_fit_row("Compact", 32.0, [{"vendor": "nvidia", "vram_gb": 16.0, "arch": "86", "usable": True}])
-        self.assertEqual((row["build"], row["recommended"], row["mode"], row["backend"]), ("Compact", True, "hybrid", "cuda"))        # the v3 file (14.2 GiB) and its context do not fit a 16 GB card: card + RAM
+        self.assertEqual((row["build"], row["recommended"], row["recommended_build"], row["mode"], row["backend"]), ("Compact", False, "UD-IQ3_XXS", "hybrid", "cuda"))
         self.assertEqual(row["engine"]["key"], "rtx30")
+        rec16 = s.qwen4_fit_row("UD-IQ3_XXS", 32.0, [{"vendor": "nvidia", "vram_gb": 16.0, "arch": "86", "usable": True}])
+        self.assertTrue(rec16["recommended"])
         big = s.qwen4_fit_row("Ultra", 128.0, [{"vendor": "nvidia", "vram_gb": 32.0, "arch": "120", "usable": True}])
-        self.assertTrue(big["recommended"])
+        self.assertFalse(big["recommended"])
+        self.assertEqual(big["recommended_build"], "UD-Q5_K_XL")
         self.assertEqual(big["engine"]["key"], "rtx50")
+        rec32 = s.qwen4_fit_row("UD-Q5_K_XL", 128.0, [{"vendor": "nvidia", "vram_gb": 32.0, "arch": "120", "usable": True}])
+        self.assertTrue(rec32["recommended"])
         small = s.qwen4_fit_row("Ultra", 16.0, [{"vendor": "nvidia", "vram_gb": 12.0, "arch": "75", "usable": True}])
         self.assertTrue(small["feasible"])                                                           # owner ruling: never blocked
         self.assertEqual(small["mode"], "drive")
