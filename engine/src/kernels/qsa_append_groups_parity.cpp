@@ -36,6 +36,47 @@ static bool compare(const Slot& a, const Slot& b, size_t qn, size_t sn, bool mir
         same(a.idx.tail,b.idx.tail,3*128*4) && same(a.idx.dead,b.idx.dead,128*4) &&
         same(a.idx.pooled,b.idx.pooled,5*128*4) && same(a.idx.block_pos,b.idx.block_pos,4);
 }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+// Compare the live rows of a speculative window with a fresh append of just
+// the accepted cells. The commit restores the tail snapshot before replay.
+static bool rewind_parity(k::QsaIndexerBuffers ref, k::QsaIndexerBuffers got, float* raw, float* gamma,
+                          int32_t* positions, const k::QsaShapes& s, cudaStream_t stream) {
+    constexpr int width = 128;
+    for (int i = 0; i < 16; ++i) positions[i] = i;
+    auto append = [&](k::QsaIndexerBuffers b, int first, int count) {
+        if (count) k::native_qsa_indexer_append_steps(raw + first * width, positions + first, 1, count, 0,
+                                                       gamma, 1e-6f, b, s, 16, k::RopeScaling{}, stream);
+    };
+    k::QsaIndexerLayers layers{};
+    layers.pooled[0] = got.pooled;
+    layers.dead[0] = got.dead;
+    layers.block_pos[0] = got.block_pos;
+    int cases = 0, failures = 0;
+    for (int first = 1; first <= 8; ++first) {
+        for (int proposed = 1; proposed <= 8; ++proposed) {
+            for (int kept = 0; kept <= proposed; ++kept) {
+                ck(cudaMemsetAsync(ref.block_pos, 0, sizeof(int32_t), stream));
+                ck(cudaMemsetAsync(got.block_pos, 0, sizeof(int32_t), stream));
+                append(ref, 0, first);
+                append(got, 0, first + proposed);
+                ck(cudaMemcpyAsync(got.tail, ref.tail, 3 * width * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                append(ref, first, kept);
+                append(got, first, kept);
+                const int64_t row = k::qsa_rewind_row(first, proposed, kept, s.idx_block);
+                if (row >= 0) k::native_qsa_restore_spare(layers, 1, row, stream);
+                ck(cudaStreamSynchronize(stream));
+                const int live_rows = (first + kept) / s.idx_block + 1;
+                if (!same(ref.pooled, got.pooled, live_rows * width * sizeof(float)) ||
+                    !same(ref.block_pos, got.block_pos, sizeof(int32_t))) ++failures;
+                ++cases;
+            }
+        }
+    }
+    std::printf("QSA rewind: %d mismatches in %d windows\n", failures, cases);
+    return failures == 0;
+}
+#endif
+
 int main() {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int width = int(s.n_head_kv * s.head_dim), ngroups = int(s.head_dim / k::KV_Q8_GROUP);
@@ -96,6 +137,9 @@ int main() {
                 std::fprintf(stderr, "mismatch scenario=%d round=%d slot=%d\n", scenario, round, i); return 1;
             }
         }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        if (scenario == 0 && !rewind_parity(ref[0]->idx, got[0]->idx, raw, gamma, step, s, stream)) return 1;
+#endif
     }
     std::puts("qsa_append_groups_parity OK");
 }

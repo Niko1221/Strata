@@ -58,6 +58,13 @@ class RunDefaults(unittest.TestCase):
         cfg, _ = self.derive(base={**BASE, "undeclared_tool_calls": "text"})
         self.assertEqual((cfg["undeclared_tool_calls"], cfg["idle_unload_s"]), ("text", 300))
 
+    def test_lazy_load_reaches_a_model_that_reads_pictures(self):
+        self.write({"lazy_load": True})
+        cfg, notes = self.derive(base={**BASE, "vision": {"mmproj": "mmproj.gguf"}})
+        self.assertEqual(notes, [])
+        self.assertIs(cfg["lazy_load"], True)
+        self.assertEqual(cfg[runner.USER_DEFAULTS_KEY], {"lazy_load": True})
+
     def test_this_launchs_set_comes_first(self):
         self.write({"idle_unload_s": 300})
         cfg, _ = self.derive(s=S.LaunchSettings(extra={"--idle-unload": "60"}))
