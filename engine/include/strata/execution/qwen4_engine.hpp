@@ -89,6 +89,9 @@ struct EngineSpec {
     int moe_hidden_dim = 0;
     int moe_intermediate_dim = 0;
     int moe_num_experts = 0;
+    std::optional<ExecutionCapabilities> capabilities;
+    backends::OptimizationTier required_tier = backends::OptimizationTier::portable;
+    backends::OperationMask required_ops = backends::kAllOperationMask;
 };
 
 enum class PrefillExpertKind : std::uint8_t {
@@ -385,7 +388,9 @@ inline CompiledEngine compile_engine(const EngineSpec& spec) {
     }
 
     EngineBuilder builder;
-    builder.with_contract(spec.contract)
+    if (spec.capabilities) builder.with_capabilities(*spec.capabilities);
+    builder.with_provider(provider, spec.required_tier, spec.required_ops)
+           .with_contract(spec.contract)
            .with_scheduler(sched)
            .with_free_bytes(spec.free_bytes, spec.reserve_bytes);
 
