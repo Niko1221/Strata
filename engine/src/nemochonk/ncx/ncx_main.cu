@@ -976,8 +976,8 @@ struct Engine {
         return false;
 #else
         const char* isa = cpool ? cpool->isa() : "";
-        return cpool && (!std::strcmp(isa, "avx2") || !std::strcmp(isa, "avxvnni") || !std::strcmp(isa, "avx512")) && !peer && !acfg.direct_pin && !pack.is_gguf &&
-               !(std::getenv("NCX_CPU_INT8") && std::atoi(std::getenv("NCX_CPU_INT8")) != 0) &&
+        return cpool && !cpool->int8() && (!std::strcmp(isa, "avx2") || !std::strcmp(isa, "avxvnni") || !std::strcmp(isa, "avx512")) &&
+               !peer && !acfg.direct_pin && !pack.is_gguf &&
                std::getenv("NCX_W2_COL") && std::atoi(std::getenv("NCX_W2_COL")) != 0;
 #endif
     }
@@ -5500,7 +5500,7 @@ void Engine::setup_experts() {
                                     return;
                                 }
                                 if (w2_col_on && !hot_seed[(size_t)g] && h_tab_meta[(size_t)g].c2 == ncx::C_MXFP4 &&
-                                    !(h_tab_meta[(size_t)g].flags & 2u) && x.bytes >= x.w2off + NCX_W2_MX_BYTES)
+                                    !(h_tab_meta[(size_t)g].flags & 2u) && !(x.w2off & 15u) && x.bytes >= x.w2off + NCX_W2_MX_BYTES)
                                     ncx::repack_mxfp4_w2_colmajor(dst + x.w2off);
                             }
                         }
@@ -5519,7 +5519,8 @@ void Engine::setup_experts() {
                         tier.pin_ptr[(size_t)j.g] = j.h;
                         tier.pin_dev[(size_t)j.g] = j.d;
                         if (w2_col_on && !hot_seed[(size_t)j.g] && h_tab_meta[(size_t)j.g].c2 == ncx::C_MXFP4 &&
-                            !(h_tab_meta[(size_t)j.g].flags & 2u) && pack.experts[(size_t)j.g].bytes >= pack.experts[(size_t)j.g].w2off + NCX_W2_MX_BYTES)
+                            !(h_tab_meta[(size_t)j.g].flags & 2u) && !(pack.experts[(size_t)j.g].w2off & 15u) &&
+                            pack.experts[(size_t)j.g].bytes >= pack.experts[(size_t)j.g].w2off + NCX_W2_MX_BYTES)
                             cpu_w2_col[(size_t)j.g] = 1;
                     }
                     tier.pin_bytes = total_pinned;
@@ -5607,7 +5608,7 @@ void Engine::setup_experts() {
                                             return;
                                         }
                                         if (w2_col_on && h_tab_meta[(size_t)g].c2 == ncx::C_MXFP4 &&
-                                            !(h_tab_meta[(size_t)g].flags & 2u) && x.bytes >= x.w2off + NCX_W2_MX_BYTES)
+                                            !(h_tab_meta[(size_t)g].flags & 2u) && !(x.w2off & 15u) && x.bytes >= x.w2off + NCX_W2_MX_BYTES)
                                             ncx::repack_mxfp4_w2_colmajor(dst + x.w2off);
                                     }
                                 }
@@ -5620,7 +5621,7 @@ void Engine::setup_experts() {
                                 for (int g : pageable) {
                                     const ncx::Expert& x = pack.experts[(size_t)g];
                                     if (h_tab_meta[(size_t)g].c2 == ncx::C_MXFP4 && !(h_tab_meta[(size_t)g].flags & 2u) &&
-                                        x.bytes >= x.w2off + NCX_W2_MX_BYTES)
+                                        !(x.w2off & 15u) && x.bytes >= x.w2off + NCX_W2_MX_BYTES)
                                         cpu_w2_col[(size_t)g] = 1;
                                 }
                             }
@@ -6442,6 +6443,7 @@ void Engine::vision_restore_vram() {
         fetch_experts_batch(r_gs.data(), r_slots.data(), (int)r_gs.size(), stc);
         CK(cudaEventRecord(ev_copy, stc));
         CK(cudaStreamWaitEvent(st, ev_copy, 0));
+        unrepack_batch_st(r_gs, r_slots);
         CK(cudaStreamSynchronize(stc));
     }
     tier.fetch_bytes = fb;
@@ -8266,8 +8268,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
             CK(cudaStreamWaitEvent(st, ev_promo[(size_t)l.moe_slot], 0));
             promo_pending[(size_t)l.moe_slot] = 0;
-            drain_promo_col(l.moe_slot);
         }
+        drain_promo_col(l.moe_slot);
         if (decode_like) tab_flush(l.moe_slot);
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
