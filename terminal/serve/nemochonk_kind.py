@@ -427,6 +427,17 @@ def person_vram_reserve_mib(cfg: dict, mine: list[str]) -> float | None:
     return n if n > 0 else None
 
 
+def args_vram_reserve_mib(args: list[str], cfg: dict) -> float:
+    """A `--vram-reserve-mib N` that stands in the run config's own "args" (a hand-edited config, no `user_args`), 0 for none or the number the app itself wrote."""
+    val = _flag_value(args, "--vram-reserve-mib")
+    if val is None or str(val) == str(cfg.get("ui_reserve_applied")):
+        return 0.0
+    try:
+        return max(0.0, float(val))
+    except ValueError:
+        return 0.0
+
+
 def person_ram_reserve_gib(cfg: dict, environ=None) -> float | None:
     """The person's own RAM reserve (STRATA_RAM_KEEP_GIB in the run config's env, then the environment), None when they set none."""
     own = (cfg.get("env") or {}).get(nemochonk_family.RAM_KEEP_ENV, (environ if environ is not None else os.environ).get(nemochonk_family.RAM_KEEP_ENV))
@@ -507,6 +518,8 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             nemochonk_family.vram_reserve_mib(profile, lead_gib, headless=headless, display_floor=display_floor)
             if (work_vram or display_floor) and lead_gib else None
         )
+        in_args = args_vram_reserve_mib(args, cfg) if reserve_mib is None else 0.0    # dropped below: it has to be in the cap
+        eff_reserve = max(eff_reserve or 0.0, in_args) or None
         lead = nemochonk_family.vram_cap_gib(lead_gib, eff_reserve, hold)
         if lead:
             # #10660: --vram-gib already reflects the VRAM reserve; strip --vram-reserve-mib so ncx does not subtract it twice.
@@ -518,6 +531,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                     nemochonk_family.vram_reserve_mib(profile, sec_gib, headless=headless, display_floor=display_floor)
                     if (work_vram or display_floor) and sec_gib else None
                 )
+                sec_reserve = max(sec_reserve or 0.0, in_args) or None
                 second = nemochonk_family.vram_cap_gib(sec_gib, sec_reserve)
                 if second:
                     args = [*args, "--vram-gib1", f"{second:g}"]

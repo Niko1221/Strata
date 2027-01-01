@@ -320,6 +320,20 @@ class DraftingDefaultNote(unittest.TestCase):
         mine, _ = self.args({"args": list(self.PACK_ARGS), **dm, "user_args": ["--vram-gib", "20"]}, self.RTX5090, 31.4)
         self.assertEqual(mine[mine.index("--vram-gib") + 1], "20")                         # a number the person wrote stays
 
+    def test_a_reserve_in_the_configs_args_is_in_the_cap(self):
+        base = {"args": [*self.PACK_ARGS, "--vram-reserve-mib", "1500"], "headless": True}
+        dm = {"nemochonk_dmtp5": "C:/m/D.strata"}
+        got, _ = self.args({**base, **dm}, self.RTX5090, 31.4)
+        self.assertEqual(got[got.index("--vram-gib") + 1], "29.59")                       # 31.4 - 0.35 (drafter) - 1500 MiB
+        self.assertNotIn("--vram-reserve-mib", got)                                        # counted once (#10660)
+        same, _ = self.args({**base, **dm, "user_args": ["--vram-reserve-mib", "1500"]}, self.RTX5090, 31.4)
+        self.assertEqual(same[same.index("--vram-gib") + 1], "29.59")
+        app, _ = self.args({**base, **dm, "ui_reserve_applied": 1500}, self.RTX5090, 31.4)
+        self.assertEqual(app[app.index("--vram-gib") + 1], "31.05")                       # the number the app itself wrote is not the person's
+        plain, _ = self.args(base, self.RTX5090, 31.4)
+        self.assertNotIn("--vram-gib", plain)                                              # no cap needed: the engine gets the reserve itself
+        self.assertEqual(plain[plain.index("--vram-reserve-mib") + 1], "1500")
+
     def test_an_old_opt_in_on_a_card_that_does_not_draft_is_not_loaded(self):
         from strata_control import nemochonk_family as F
         got, said = self.args({"args": list(self.PACK_ARGS), "nemochonk_dmtp5": "C:/m/D.strata"}, self.RTX2080, 11.0)
