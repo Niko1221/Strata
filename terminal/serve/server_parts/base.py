@@ -230,6 +230,234 @@ def reasoning_repeat_coverage(text):
     return len(covered) / (len(words) - start)
 
 
+_NGRAM_N = 5                # 5-token shingles spot CJK/Latin phrase loops and shuffled short-phrase loops
+_NGRAM_LONG_N = 20          # longer span fallback when the trailing window has no line structure
+_NGRAM_MIN_WINDOW = 512     # minimum trailing reasoning window for n-gram stagnation
+_NGRAM_PCT = 92             # short 5-gram repeat threshold (%) before checking longer-span progress
+_LONG_NGRAM_PCT = 60        # longer 20-gram repeat threshold (%) for single-line / CJK paragraph text
+_SPAN_REPEAT_PCT = 75       # repeated character share (%) over lines/blocks confirming multi-line stagnation
+_LINE_MIN_COUNT = 8         # minimum completed non-empty lines in the trailing window for row-progress check
+_BLOCK_MIN_COUNT = 4        # minimum multi-line paragraphs or indented records for block-progress check
+_LINE_MAX_CHARS = 512       # cap per-line buffer so an unsplit line cannot grow without bound
+_LONG_CHECK_STRIDE = 32     # amortize lazy longer-span confirmation while 5-grams stay saturated
+
+
+def _repeated_unit_share(prior: list[str], recent: list[str]) -> tuple[int, int]:
+    """(repeated_chars, total_chars) for `recent` text units against `prior` and earlier entries in `recent`."""
+    seen = set(prior)
+    rep = tot = 0
+    for unit in recent:
+        ch = len(unit)
+        tot += ch
+        if unit in seen:
+            rep += ch
+        else:
+            seen.add(unit)
+    return rep, tot
+
+
+def _split_paragraphs(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Group non-empty stripped lines separated by blank lines into (end_tok, paragraph) pairs."""
+    out: list[tuple[int, str]] = []
+    cur: list[str] = []
+    end_pos = 0
+    for pos, raw in lines:
+        s = raw.strip()
+        if not s:
+            if cur:
+                out.append((end_pos, "\n".join(cur)))
+                cur.clear()
+        else:
+            cur.append(s)
+            end_pos = pos
+    if cur:
+        out.append((end_pos, "\n".join(cur)))
+    return out
+
+
+def _split_indented_blocks(lines: list[tuple[int, str]], min_indent: int) -> list[tuple[int, str]]:
+    """Group indented records (e.g., pretty JSON objects or YAML items) into (end_tok, block) pairs."""
+    out: list[tuple[int, str]] = []
+    cur: list[str] = []
+    end_pos = 0
+    has_child = False
+    for pos, raw in lines:
+        if not raw.strip():
+            continue
+        ind = len(raw) - len(raw.lstrip())
+        s = raw.rstrip()
+        if ind <= min_indent:
+            if cur and has_child:
+                if s.lstrip()[:1] in "})]":
+                    cur.append(s)
+                    out.append((pos, "\n".join(cur)))
+                    cur, has_child = [], False
+                else:
+                    out.append((end_pos, "\n".join(cur)))
+                    cur, end_pos, has_child = [s], pos, False
+            elif cur:
+                out.append((end_pos, "\n".join(cur)))
+                cur, end_pos = [s], pos
+            else:
+                cur, end_pos = [s], pos
+        else:
+            cur.append(s)
+            end_pos = pos
+            has_child = True
+    if cur:
+        out.append((end_pos, "\n".join(cur)))
+    return out
+
+
+class ReasoningNgramWatch:
+    """O(1) token-level 5-gram watch with lazy longer-span progress confirmation.
+
+    Language-agnostic (catches CJK/Latin phrase loops and shuffled short-phrase loops that word-regex
+    detectors miss) while avoiding false positives on structured tables, JSON/YAML, and iterative code drafts.
+    """
+
+    def __init__(self, limit: int = 256):
+        self.limit = max(0, int(limit))
+        self._window = max(_NGRAM_MIN_WINDOW, self.limit * 3) if self.limit else 0
+        self._history = self._window * 4
+        self._threshold = (self._window * _NGRAM_PCT + 99) // 100
+        self._tok_n = 0
+        self._since_nl = 0
+        self._ids: collections.deque[int] = collections.deque(maxlen=self._history)
+        self._tail: collections.deque[int] = collections.deque(maxlen=_NGRAM_N)
+        self._hist: collections.deque[tuple[int, ...]] = collections.deque()
+        self._hist_cnt: dict[tuple[int, ...], int] = {}
+        self._rep_win: collections.deque[int] = collections.deque()
+        self._rep_hits = 0
+        self._line_buf = ""
+        self._lines: collections.deque[tuple[int, str]] = collections.deque(maxlen=self._history)
+        self._long_checked_at = -_LONG_CHECK_STRIDE
+        self._long_stagnant = False
+
+    def reset(self) -> None:
+        self._tok_n = 0
+        self._since_nl = 0
+        self._ids.clear()
+        self._tail.clear()
+        self._hist.clear()
+        self._hist_cnt.clear()
+        self._rep_win.clear()
+        self._rep_hits = 0
+        self._line_buf = ""
+        self._lines.clear()
+        self._long_checked_at = -_LONG_CHECK_STRIDE
+        self._long_stagnant = False
+
+    def token(self, t: int, reasoning: bool) -> None:
+        if not self.limit:
+            return
+        if not reasoning:
+            if self._tok_n or self._line_buf:
+                self.reset()
+            return
+        tid = int(t)
+        self._tok_n += 1
+        self._since_nl += 1
+        self._ids.append(tid)
+        self._tail.append(tid)
+        if len(self._tail) < _NGRAM_N:
+            return
+        g = tuple(self._tail)
+        seen = self._hist_cnt.get(g, 0)
+        rep = 1 if seen else 0
+        self._hist.append(g)
+        self._hist_cnt[g] = seen + 1
+        if len(self._hist) > self._history:
+            old = self._hist.popleft()
+            left = self._hist_cnt[old] - 1
+            if left:
+                self._hist_cnt[old] = left
+            else:
+                del self._hist_cnt[old]
+        self._rep_win.append(rep)
+        self._rep_hits += rep
+        if len(self._rep_win) > self._window:
+            self._rep_hits -= self._rep_win.popleft()
+
+    def feed_text(self, piece: str) -> None:
+        if not self.limit or not piece:
+            return
+        if "\n" not in piece:
+            if len(self._line_buf) < _LINE_MAX_CHARS:
+                self._line_buf += piece[:_LINE_MAX_CHARS - len(self._line_buf)]
+            return
+        self._since_nl = 0
+        parts = (self._line_buf + piece).split("\n")
+        self._line_buf = parts[-1][:_LINE_MAX_CHARS]
+        for raw in parts[:-1]:
+            self._lines.append((self._tok_n, raw[:_LINE_MAX_CHARS]))
+        while self._lines and self._tok_n - self._lines[0][0] > self._history:
+            self._lines.popleft()
+
+    def _no_long_span_progress(self) -> bool:
+        if self._tok_n - self._long_checked_at < _LONG_CHECK_STRIDE:
+            return self._long_stagnant
+        self._long_checked_at = self._tok_n
+        cutoff = self._tok_n - self._window
+        lines = list(self._lines)
+        recent_raw = [ln for pos, ln in lines if pos > cutoff]
+        recent_nonempty = [ln.strip() for ln in recent_raw if ln.strip()]
+
+        if len(recent_nonempty) >= _LINE_MIN_COUNT and self._since_nl < self._window // 2:
+            if any(not ln.strip() for ln in recent_raw):
+                paras = _split_paragraphs(lines)
+                r_paras = [b for pos, b in paras if pos > cutoff]
+                if len(r_paras) >= _BLOCK_MIN_COUNT:
+                    p_paras = [b for pos, b in paras if pos <= cutoff]
+                    rep, tot = _repeated_unit_share(p_paras, r_paras)
+                    if tot > 0 and rep * 100 < tot * _SPAN_REPEAT_PCT:
+                        self._long_stagnant = False
+                        return False
+            indents = {len(ln) - len(ln.lstrip()) for ln in recent_raw if ln.strip()}
+            if len(indents) >= 2:
+                min_ind = min(indents)
+                blocks = _split_indented_blocks(lines, min_ind)
+                r_blocks = [b for pos, b in blocks if pos > cutoff]
+                if len(r_blocks) >= _BLOCK_MIN_COUNT and any("\n" in b for b in r_blocks):
+                    p_blocks = [b for pos, b in blocks if pos <= cutoff]
+                    rep, tot = _repeated_unit_share(p_blocks, r_blocks)
+                    if tot > 0 and rep * 100 < tot * _SPAN_REPEAT_PCT:
+                        self._long_stagnant = False
+                        return False
+            prior_nonempty = [ln.strip() for pos, ln in lines if pos <= cutoff and ln.strip()]
+            rep, tot = _repeated_unit_share(prior_nonempty, recent_nonempty)
+            self._long_stagnant = tot > 0 and rep * 100 >= tot * _SPAN_REPEAT_PCT
+            return self._long_stagnant
+
+        arr = tuple(self._ids)
+        n2 = _NGRAM_LONG_N
+        if len(arr) < self._window + n2:
+            self._long_stagnant = False
+            return False
+        start_tail = len(arr) - self._window
+        seen = {arr[i:i + n2] for i in range(0, start_tail - n2 + 1)}
+        rep = 0
+        tot = self._window - n2 + 1
+        for i in range(start_tail, len(arr) - n2 + 1):
+            g = arr[i:i + n2]
+            if g in seen:
+                rep += 1
+            else:
+                seen.add(g)
+        self._long_stagnant = rep * 100 >= tot * _LONG_NGRAM_PCT
+        return self._long_stagnant
+
+    def repeat_ratio(self) -> float:
+        return (self._rep_hits / self._window) if self._window else 0.0
+
+    def loop_reason(self) -> str:
+        if not self.limit:
+            return ""
+        if len(self._rep_win) == self._window and self._rep_hits >= self._threshold and self._no_long_span_progress():
+            return f"5-gram({self._rep_hits}/{self._window})"
+        return ""
+
+
 def focused_recovery_prompt(tok, ids, generated):
     """The prompt's ids with the xhigh effort sentence of the first system message replaced by the low one, then
     every token generated so far.  A splice of token ids: the prompt is never decoded and encoded again, so a literal
