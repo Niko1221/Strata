@@ -94,7 +94,8 @@ class OfferedBuilds(unittest.TestCase):
             self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + tuple(g for g in UD if g not in F.METAL_NEW_ENGINE_QUANTS))   # a Mac without the 0.1.74.1 package: no UD-Q5/Q6/Q8_K_XL
         with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74.1"):
             self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + UD)
-        for backend in ("cuda", "hip", "metal"):
+        self.assertEqual(F.default_build_for("cuda"), "UD-IQ3_XXS")
+        for backend in ("hip", "metal"):
             self.assertEqual(F.default_build_for(backend), "Compact", backend)
 
     def test_the_tiers_run_on_strata_wherever_the_package_has_no_q4_lite(self):

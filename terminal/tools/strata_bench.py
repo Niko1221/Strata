@@ -70,17 +70,37 @@ BURST_MAX_TOKENS = 128
 
 
 # --------------------------------------------------------------------------------------------------------- redaction
+def all_usable_keys(value) -> list[str]:
+    """Every usable API key in `value` (single string, comma-separated list, list/tuple of keys, or `api_keys` dict),
+    dropping blanks and `"none"` (case-insensitive) so redaction covers every configured key (#ALL-03)."""
+    out: list[str] = []
+    if value is None:
+        return out
+    if isinstance(value, dict):
+        items = list(value.keys())
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        items = [value]
+    for item in items:
+        if item is None:
+            continue
+        for part in str(item).split(","):
+            text = part.strip()
+            if text and text.lower() != "none" and text not in out:
+                out.append(text)
+    return out
+
+
 def usable_key(value) -> str:
     """An API key as a client may send it: "" for nothing, blanks, or "none" in any case (the server's word for no key, #4483)."""
-    if isinstance(value, (list, tuple)):                # a config may list several keys: the first one is the client's
-        value = value[0] if value else None
-    text = "" if value is None else str(value).strip()
-    return "" if text.lower() == "none" else text
+    keys = all_usable_keys(value)
+    return keys[0] if keys else ""
 
 
-def redactor(extra: list[str] = (), key: str = ""):
-    """-> f(text) -> text with this machine's home folders, user and host names, the Strata folder, IP addresses and the
-    API key replaced.  Applied to everything that is written or printed from the server's or the machine's own text."""
+def redactor(extra: list[str] = (), key: str | list[str] | dict = ""):
+    """-> f(text) -> text with this machine's home folders, user and host names, the Strata folder, IP addresses and
+    every configured API key replaced.  Applied to everything that is written or printed from the server's or the machine's own text."""
     subs: list[tuple[re.Pattern, str, int]] = []
 
     def add(value, label, word=False, exact=False):
@@ -101,7 +121,8 @@ def redactor(extra: list[str] = (), key: str = ""):
     add(platform.node(), "<host>", True)
     for x in extra:
         add(x, "<private>", True)
-    add(usable_key(key), "<key>", word=True, exact=True)
+    for k in all_usable_keys(key):
+        add(k, "<key>", word=True, exact=True)
     subs.sort(key=lambda s: -s[2])      # by the text that is replaced: the word wrappers would make a short user name outrank the folder holding it
     path_user = re.compile(r"(?i)([A-Za-z]:)?([\\/])(Users|home)([\\/])(?!<)[^\\/\s\"':;,]+")
     ip4 = re.compile(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|169\.254)\.\d{1,3}\.\d{1,3}\b")
@@ -646,7 +667,31 @@ def engine_build(cfg: dict | None) -> dict | None:
 
 
 QUANT = re.compile(r"(?i)(?:^|[-_.])((?:UD-)?(?:IQ\d_[A-Z]+|Q\d_[A-Z0-9_]+|Q\d_K(?:_[A-Z]+)?|IQ\d_?[A-Z]*|BF16|F16|Q\d))(?=[-_.]|$)")
-SECRET_KEY = re.compile(r"(?i)key|token|secret|password|auth")
+SECRET_KEY = re.compile(r"(?i)key|token|secret|password|auth|credential|cookie|header")
+_SAFE_ENV_PREFIXES = ("STRATA_", "HIP_", "CUDA_", "ROCR_", "ONEAPI_", "SYCL_")
+
+
+def _sanitize_nested(v):
+    """Recursively strip secret keys, arbitrary nested env/headers, and full paths from nested config values (#ALL-03)."""
+    if isinstance(v, dict):
+        cleaned = {}
+        for k, val in v.items():
+            ks = str(k)
+            if SECRET_KEY.search(ks) or ks.lower() in ("log", "cwd"):
+                continue
+            if ks.lower() == "env" and isinstance(val, dict):
+                safe_env = {ek: base_if_path(str(ev)) for ek, ev in val.items()
+                            if str(ek).startswith(_SAFE_ENV_PREFIXES) and not SECRET_KEY.search(str(ek))}
+                if safe_env:
+                    cleaned[k] = safe_env
+                continue
+            cleaned[k] = _sanitize_nested(val)
+        return cleaned
+    if isinstance(v, list):
+        return [_sanitize_nested(x) for x in v]
+    if isinstance(v, str):
+        return base_if_path(v)
+    return v
 
 
 def base_if_path(v):
@@ -656,7 +701,7 @@ def base_if_path(v):
 
 
 def config_view(cfg: dict) -> dict:
-    """The settings worth reporting, with paths cut to file names and secrets dropped."""
+    """The settings worth reporting, with paths cut to file names and secrets dropped (including nested dicts/lists)."""
     out = {}
     for k, v in cfg.items():
         if SECRET_KEY.search(k) or k in ("log", "cwd", "env"):
@@ -668,10 +713,10 @@ def config_view(cfg: dict) -> dict:
         elif isinstance(v, (str, int, float, bool)) or v is None:
             out[k] = base_if_path(v)
         elif isinstance(v, (list, dict)):
-            out[k] = json.loads(json.dumps(v))
+            out[k] = _sanitize_nested(v)
     env = cfg.get("env")
     if isinstance(env, dict):
-        out["env"] = {k: base_if_path(str(v)) for k, v in env.items() if k.startswith(("STRATA_", "HIP_", "CUDA_", "ROCR_", "ONEAPI_", "SYCL_")) and not SECRET_KEY.search(k)}
+        out["env"] = {k: base_if_path(str(v)) for k, v in env.items() if k.startswith(_SAFE_ENV_PREFIXES) and not SECRET_KEY.search(k)}
     return out
 
 
@@ -1146,13 +1191,14 @@ def main(argv=None) -> int:
                   "or give --url of a running server.", file=sys.stderr)
             return 2
         cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-    key = usable_key(a.api_key) or usable_key((cfg or {}).get("api_key"))
+    key = usable_key(a.api_key) or usable_key((cfg or {}).get("api_key")) or usable_key((cfg or {}).get("api_keys"))
+    redact_keys = all_usable_keys(a.api_key) + all_usable_keys((cfg or {}).get("api_key")) + all_usable_keys((cfg or {}).get("api_keys"))
     if a.url:
         base = a.url.rstrip("/")
     else:
         port = a.port or int(cfg.get("port", 8080))
         base = server_base(cfg.get("host"), port)
-    red = redactor(key=key)
+    red = redactor(key=redact_keys)
     started = False
     try:
         if is_strata(base, key):

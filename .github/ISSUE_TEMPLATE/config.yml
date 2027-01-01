@@ -3,3 +3,6 @@ contact_links:
   - name: Troubleshooting and known issues
     url: https://github.com/Niko1221/Strata/blob/main/docs/TROUBLESHOOTING.md
     about: Symptom-to-fix table for crashes, out of memory, hangs, and port problems.
+  - name: Official download sources and security
+    url: https://github.com/Niko1221/Strata/blob/main/docs/SAFETY.md#official-download-sources
+    about: Download Strata only from github.com/Niko1221/Strata/releases or WinGet. Never run untrusted shell/PowerShell commands from comments.

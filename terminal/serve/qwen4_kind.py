@@ -440,7 +440,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
             gguf = qwen4_family.is_gguf_build(build)
-            if gguf or main_conv or "--spec" in args:                   # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec
+            if (gguf or main_conv or "--spec" in args) and not metal:   # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec (Mac .strata keeps its --spec 2)
                 args = _without(args, ("--spec", "--spec-long-ctx", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
             if main_conv and spec_k == 2:

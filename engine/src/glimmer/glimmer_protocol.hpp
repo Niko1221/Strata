@@ -194,8 +194,10 @@ struct WireSampleOptions {
     int penalty_last_n = 0;
     int pen_from = -1;
     bool ignore_eos = false;
+    int logprobs_k = -1;
+    std::vector<int32_t> allowed_token_ids;
 
-    constexpr bool penalties_active() const noexcept {
+    bool penalties_active() const noexcept {
         return penalty_last_n != 0 &&
                (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
     }
@@ -315,6 +317,18 @@ inline bool parse_gen_command(const std::string& line, GenCommand& r, std::strin
             r.images.push_back(std::move(decoded));
         } else if (k == "seed") {
             if (!parse_strict_u64(v, r.smp.seed)) { err = "invalid seed"; return false; }
+        } else if (k == "logprobs") {
+            int iv = 0;
+            if (!parse_strict_int(v, iv) || iv < 0 || iv > 20) {
+                err = "invalid logprobs (must be 0..20)";
+                return false;
+            }
+            r.smp.logprobs_k = iv;
+        } else if (k == "allowed") {
+            if (!parse_strict_csv_ids(v, r.smp.allowed_token_ids, err)) {
+                err = "invalid allowed token ids: " + err;
+                return false;
+            }
         }
     }
     if (!parse_strict_csv_ids(f.back(), r.ids, err)) {
@@ -512,10 +526,14 @@ inline bool plan_patch_segments(const std::vector<int32_t>& ids,
 
 inline int cli_option_arity(const std::string& a) noexcept {
     if (a == "--export-tokenizer") return 2;
+    if (a == "--control-vector-layer-range") return 2;
     if (a == "--info" || a == "--model" || a == "--native" || a == "--draft" ||
         a == "--mmproj" || a == "--mmproj-ram" || a == "--image-cache-mib" ||
         a == "--image-cache-dir" || a == "--image-cache-disk-mib" ||
         a == "--image-cache-disk-days" || a == "--vision-mode" || a == "--kv-spill-dir" ||
+        a == "--control-vector" || a == "--control-vector-scaled" ||
+        a == "--cvec-mode" || a == "--cvec-dir" ||
+        a == "--vram-gib" ||
         a == "--gpus" || a == "--gpu" || a == "--capacity" || a == "--ctx" ||
         a == "--max-context" || a == "--split-layer" || a == "--kv" || a == "--kv-swa" ||
         a == "--elastic" || a == "--kv-init" || a == "--parallel" || a == "--batch" ||
@@ -893,7 +911,54 @@ struct SwaCheckpointRange {
             0, static_cast<int64_t>(matched) + 1 - static_cast<int64_t>(target_sw_win));
         return earliest >= static_cast<int64_t>(oldest_pos);
     }
+    // Longest valid prefix <= raw_matched that this checkpoint can restore (clamps to anchor_pos
+    // so sibling turns sharing a few extra header tokens past anchor_pos still hit the anchor).
+    int best_match(int raw_matched, int target_sw_win) const noexcept {
+        if (!valid() || raw_matched <= 0) return 0;
+        const int clamped = std::min(raw_matched, anchor_pos);
+        return covers(clamped, target_sw_win) ? clamped : 0;
+    }
+    // Trim or invalidate when KV is overwritten starting at write_pos so dead-branch rows can never be restored.
+    bool trim_to(int write_pos, int target_sw_win) noexcept {
+        if (!valid()) return false;
+        if (write_pos >= anchor_pos) return true;
+        if (write_pos <= oldest_pos) {
+            anchor_pos = 0;
+            oldest_pos = 0;
+            return false;
+        }
+        anchor_pos = write_pos;
+        if (target_sw_win > 0 && !covers(anchor_pos, target_sw_win)) {
+            anchor_pos = 0;
+            oldest_pos = 0;
+            return false;
+        }
+        return true;
+    }
 };
+
+enum class SwaCheckpointSaveSlot { None, Slot0, Slot1 };
+
+// Promote slot1 -> slot0 when a turn branches from slot1 past slot0 (growing-depth sessions).
+inline bool should_promote_swa_checkpoint(const SwaCheckpointRange& slot0,
+                                          const SwaCheckpointRange& slot1,
+                                          int resume_pos,
+                                          int target_sw_win) noexcept {
+    return resume_pos > 0 &&
+           slot1.covers(resume_pos, target_sw_win) &&
+           !slot0.covers(resume_pos, target_sw_win);
+}
+
+inline SwaCheckpointSaveSlot pick_swa_checkpoint_save_slot(const SwaCheckpointRange& slot0,
+                                                           int pos,
+                                                           int target_sw_win) noexcept {
+    if (target_sw_win <= 0 || pos < target_sw_win) return SwaCheckpointSaveSlot::None;
+    if (!slot0.valid()) return SwaCheckpointSaveSlot::Slot0;
+    if (!slot0.covers(pos, target_sw_win) || pos != slot0.anchor_pos) {
+        return SwaCheckpointSaveSlot::Slot1;
+    }
+    return SwaCheckpointSaveSlot::None;
+}
 
 // Match longest cached prefix valid for the target SWA ring (DFlash draft ring never wipes target cache!).
 inline int match_target_prefix_ids(const std::vector<int32_t>& cached_prompt,
@@ -943,6 +1008,53 @@ inline const char* validate_explicit_continuation(int pos0, int64_t end64, int m
         }
     }
     return nullptr;
+}
+
+// Raw-logit log-softmax LP line so serve can renormalise allowed_token_ids itself (#11761).
+inline std::string format_lp_line(const float* logits, int vocab, int32_t token,
+                                  int k, const std::vector<int32_t>& allowed,
+                                  std::vector<int32_t>& ord) {
+    if (!logits || vocab <= 0 || token < 0 || token >= vocab) {
+        return "LP nan";
+    }
+    float mx = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < vocab; ++i) {
+        if (logits[i] > mx) mx = logits[i];
+    }
+    if (!std::isfinite(mx)) {
+        return "LP nan";
+    }
+    double se = 0.0;
+    for (int i = 0; i < vocab; ++i) {
+        se += std::exp(static_cast<double>(logits[i]) - static_cast<double>(mx));
+    }
+    const double lse = static_cast<double>(mx) + std::log(se);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "LP %.6f", static_cast<double>(logits[token]) - lse);
+    std::string out(buf);
+    if (!allowed.empty()) {
+        for (int32_t id : allowed) {
+            if (id == token || id < 0 || id >= vocab) continue;
+            std::snprintf(buf, sizeof(buf), " %d:%.6f", static_cast<int>(id),
+                          static_cast<double>(logits[id]) - lse);
+            out += buf;
+        }
+        return out;
+    }
+    const int kk = std::min(k, vocab);
+    if (kk > 0) {
+        ord.resize(static_cast<std::size_t>(vocab));
+        for (int i = 0; i < vocab; ++i) ord[static_cast<std::size_t>(i)] = static_cast<int32_t>(i);
+        std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(),
+                          [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+        for (int j = 0; j < kk; ++j) {
+            const int32_t id = ord[static_cast<std::size_t>(j)];
+            std::snprintf(buf, sizeof(buf), " %d:%.6f", static_cast<int>(id),
+                          static_cast<double>(logits[id]) - lse);
+            out += buf;
+        }
+    }
+    return out;
 }
 
 } // namespace strata::glimmer

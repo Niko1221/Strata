@@ -924,12 +924,21 @@ std::atomic<Verifier*> g_live[kLiveMax];
 void release_live_verifiers(std::FILE* f) {
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
+#ifdef STRATA_Q4_LITE
+            const bool was_active = v->in_flight();
+#endif
             const Clock::time_point t0 = Clock::now();
             const bool done = v->release_gpu_waits(5000);
-            if (f != nullptr)
+            if (f != nullptr) {
+#ifdef STRATA_Q4_LITE
+                if (!was_active && done) {
+                    std::fprintf(f, "strata: no verify window was in flight (#267; stall occurred outside Verifier, e.g. during prompt prefill)\n");
+                } else
+#endif
                 std::fprintf(f, "strata: released the verify window's GPU waits (#267): the GPU %s\n",
                              done ? ("finished in " + std::to_string((long long) ms_since(t0)) + " ms").c_str()
                                   : "did not finish within 5 s");
+            }
         }
     if (f != nullptr) std::fflush(f);
 }
@@ -2496,7 +2505,7 @@ bool Verifier::prepare_window(int T, bool indexed, bool tree, cuda_provider::Win
                                    !strata::core::kqp_parallel_active() && !strata::core::r9700_q4_active() &&
                                    strata::kernels::mmvq_wide_exact_parse(std::getenv("STRATA_MMVQ_WIDE_EXACT")) == 0;
 #if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    plan.groups = tp2_on() ? 1 : ((((split_ && T >= 2) || T > kernels::kVerifyMaxT || split_wide_lookup) && !indexed && !tree) ? 2 : 1);
+    plan.groups = (tp2_on() && T <= kernels::kFusedGrWideT) ? 1 : ((((split_ && T >= 2) || T > kernels::kVerifyMaxT || split_wide_lookup) && !indexed && !tree) ? 2 : 1);
 #else
     plan.groups = ((split_ && T >= 2) || T > kernels::kVerifyMaxT || split_wide_lookup) && !indexed && !tree ? 2 : 1;
 #endif
@@ -2568,7 +2577,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                    !strata::core::kqp_parallel_active() && !strata::core::r9700_q4_active() &&
                                    strata::kernels::mmvq_wide_exact_parse(std::getenv("STRATA_MMVQ_WIDE_EXACT")) == 0;
 #if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    const int G = tp2_on() ? 1 : ((((split_ && T >= 2) || T > kVerifyMaxT || split_wide_lookup) && !batch_rec_ && !tree_rec_) ? 2 : 1);
+    const int G = (tp2_on() && T <= kFusedGrWideT) ? 1 : ((((split_ && T >= 2) || T > kVerifyMaxT || split_wide_lookup) && !batch_rec_ && !tree_rec_) ? 2 : 1);
 #else
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT || split_wide_lookup) && !batch_rec_ && !tree_rec_ ? 2 : 1;
 #endif
@@ -3142,6 +3151,33 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld", (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr));
             FusedGrArgs fa[kFusedGrWideT];
+#if defined(STRATA_Q4_LITE)
+            bool all_q8 = (n > 0);
+            for (int t0 = tb; t0 < te; t0 += kFusedGrWideT) {
+                const int cn = std::min(kFusedGrWideT, te - t0);
+                for (int t = t0; t < t0 + cn; ++t) {
+                    FusedGrArgs& a = fa[t - t0];
+                    a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
+                    a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;
+                    a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
+                    a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
+                    a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
+                    a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
+                    a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
+                    a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
+                    a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
+                    if (qcnt_ != nullptr) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
+                        a.q8_cnt = qcnt_;
+                        if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
+                        else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
+                    }
+                }
+                if (strata::kernels::fused_gr_read_persist(fa, cn, cs)) { all_q8 = false; continue; }
+                if (!gr_read(fa, cn, xn_ + (size_t) t0 * HC * N, cs, (prof_on_ && grp == 0 && t0 == tb) ? prof_ : nullptr,
+                             (int) (l * kProfPer + (half == 0 ? 27 : 30)))) all_q8 = false;
+            }
+            return all_q8;
+#else
             for (int t = tb; t < te; ++t) {
                 FusedGrArgs& a = fa[t - tb];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
@@ -3162,6 +3198,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
             return gr_read(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+#endif
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
         // --draft-tap block-input: the tensor this layer's attention reads, after the hyper-connection mix and per-stream norm (gr_read
@@ -6028,7 +6065,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         hit_out, p_dst, p_counts + 1, w_ + tb * K, shared_ + tb * N, sg_ptr, bo_ + tb * N, N, K, n, cs);
                 } else {
                     strata::kernels::tp2_moe_combine_rank0_partial(
-                        parts_out, hit_out, p_dst, p_counts + 1, w_ + tb * K, shared_ + tb * N, sg_ptr, bo_ + tb * N, N, K, n, cs);
+                        parts_out, hit_out, p_dst, p_counts + 1, w_ + tb * K, shared_ + tb * N, sg_ptr, bo_ + tb * N,
+                        N, K, n, cs, ids_ + tb * K,
+                        tp2_combined_d_res_ != nullptr ? (tp2_combined_d_res_ + l * g.n_expert) : nullptr, g.n_expert);
                 }
             } catch (const std::exception& e) { err = "verify TP2 combine: " + std::string(e.what()); return false; }
         } else
@@ -7648,15 +7687,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
 #if defined(STRATA_Q4_LITE) && defined(STRATA_USE_HIP)
-        // #12358 / #12488: launching a 2-group non-all-resident verify graph synchronously on HIP can deadlock
-        // inside hipGraphLaunch while GPU layer 0/1 waits on host CPU doorbells (~122 s WDDM TDR hang).
-        // Auto-enable helper-thread launch for G_launch >= 2 when !ar_on() unless STRATA_VERIFY_ASYNC_LAUNCH=0
-        // was explicitly set — zero overhead on normal G=1 decode/MTP windows (#10752).
+        // #12358 / #12488 / #12885: launching a wide or 2-group non-all-resident verify graph synchronously on HIP
+        // can deadlock inside hipGraphLaunch while GPU layer 0/1 waits on host CPU doorbells (~122 s WDDM TDR hang).
+        // Auto-enable helper-thread launch whenever G_launch >= 2 OR T > kVerifyNarrowT (e.g. width-12 under
+        // STRATA_MMVQ_WIDE_EXACT=1 where G_launch == 1) and !ar_on(), unless STRATA_VERIFY_ASYNC_LAUNCH=0 was set.
         static const bool async_explicit_off = [] {
             const char* v = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
             return v != nullptr && v[0] == '0';
         }();
-        const bool use_threaded = threaded_launch || (G_launch >= 2 && !ar_on() && !async_explicit_off);
+        const bool use_threaded = threaded_launch || ((G_launch >= 2 || T > kVerifyNarrowT) && !ar_on() && !async_explicit_off);
 #else
         const bool use_threaded = threaded_launch;
 #endif
@@ -7893,7 +7932,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             !adapt_gate_wait((int32_t) l, err)) return false;
         cur_layer_ = want - 1;
         set_plan_slot(grp);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        // #12845: under TP=2 Rank 0, combined host_res marks GPU-1 experts as kind==0 (hits) so CPU workers skip them,
+        // while GPU 0's local copy_rows_from_mapped only skips GPU-0 hits; host MUST zero kind==0 rows in m_ymiss_.
+        sink_.host_zeroes_hits = dev_pcie_run || (tp2_rank_ == 0);
+#else
         sink_.host_zeroes_hits = dev_pcie_run;
+#endif
         sink_.want_flag = (k == 0 && do_ple && !dev_pcie_run && !layer_ar_ple) ? 0u : want;
         sink_.peer_signals_flag = false;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
@@ -10310,16 +10355,20 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     capture_oom_ = false;
     graphs_made_counter().fetch_add(1, std::memory_order_relaxed);
 #if defined(STRATA_Q4_LITE) && defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    // #8817: On Windows WDDM CUDA, instantiating a new verify graph when < 192 MiB VRAM remains can push WDDM
-    // into page-out / nvlddmkm Event 153 TDR. Proactively evict older LRU graphs to keep safe WDDM headroom.
+    // #8817 / #12833: On Windows WDDM CUDA, proactively evict older LRU *batch* graphs when < 192 MiB VRAM remains
+    // so batch layouts do not push WDDM into page-out / TDR. Never proactively evict core solo MTP graphs (keep_t <= 4)
+    // — on tight-VRAM cards (e.g. 8 GB with --vram-reserve-mib 0), evicting solo graphs on every T change causes
+    // continuous graph re-capture thrashing (-20..25% decode, GPU util dropping to 75-85%); only evict wide solo
+    // lookup graphs (keep_t > 4) below 96 MiB, and let the OOM-retry loop below handle real cudaErrorMemoryAllocation.
     {
         size_t fb_inst = 0, tb_inst = 0;
         constexpr size_t kWddmGraphFloor = 192ULL << 20;
+        constexpr size_t kWddmWideSoloFloor = 96ULL << 20;
         if (cudaMemGetInfo(&fb_inst, &tb_inst) == cudaSuccess && fb_inst < kWddmGraphFloor) {
             bool ev = true;
             while (ev && fb_inst < kWddmGraphFloor) {
                 if (!evict_batch_graph(key, ev, err, keep_single)) return false;
-                if (!ev && keep_t > 0) {
+                if (!ev && keep_t > 4 && fb_inst < kWddmWideSoloFloor) {
                     if (!evict_window_graph(keep_t, ev, err)) return false;
                 }
                 if (ev && cudaMemGetInfo(&fb_inst, &tb_inst) != cudaSuccess) {

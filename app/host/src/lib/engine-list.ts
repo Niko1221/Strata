@@ -45,7 +45,16 @@ export interface EngineGroup {
   family: EngineFamily; /** a model shape's engine: its shape (q4_lite) */ shape?: string; /** null for a shape: the page names it (engineGroupTitle) */ title: string | null; engines: InstalledEngine[]; recent_versions?: EngineOffer[]; }
 
 /** The plain name of a model shape's engine when the catalog has no title for it (mirrors strata_control/shape_engine.py PROGRAM_TITLES). */
-const SHAPE_NAMES: Record<string, string> = { q4_lite: 'Qwen4-35B-A3B' };
+const SHAPE_NAMES: Record<string, string> = {
+  q4_lite: 'Qwen4-35B-A3B',
+  nemochonk: 'NemoChonk-Nano-95B-A7B',
+  glimmer: 'Muse-Glimmer 1.5 30B',
+  inkling: 'Inkling-2-Mini',
+  inkling2: 'Inkling-2-Mini',
+  hy4: 'Tencent Hy4.1-Flash',
+  dsv41: 'DeepSeek-V4.1-Flash',
+  ling32: 'Ling-3.2-Air',
+};
 /** The model family of the feed that runs on a shape's engine (strata_control/shape_engine.py family_of). */
 const SHAPE_FAMILY_PREFIX = 'qwen4exp_';
 /**
@@ -67,6 +76,7 @@ export interface EngineOffer {
   bytes: number;
   identity: string;
   retry: boolean;
+  repair?: boolean;
   backend?: string;
   variant?: string;
   platform?: string;
