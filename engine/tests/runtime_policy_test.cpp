@@ -1,11 +1,137 @@
 #include "strata/program/runtime_config.hpp"
+#include "strata/execution/engine_builder.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #include "strata/spec/draft_adapter.hpp"
 #include <cassert>
 #include <random>
 #include <vector>
 #include <thread>
+static void check_snapshots() {
+    using C = strata::program::RuntimeConfig;
+    char gpu[] = "HIP_VISIBLE_DEVICES=2,1", empty[] = "STRATA_DRAFT_PROPOSERS=";
+    char* env[] = {gpu, empty, nullptr};
+    C first(env, {{"HIP_VISIBLE_DEVICES", "4"}, {"STRATA_QSA_ROWS", "1"},
+                  {"STRATA_DRAFT_PROPOSERS", "record"}, {"UNRELATED", "ignored"}});
+    C second(nullptr, {{"HIP_VISIBLE_DEVICES", "0"}, {"STRATA_QSA_ROWS", "0"}});
+    gpu[sizeof("HIP_VISIBLE_DEVICES=") - 1] = '3';
+    const char* visible = first.get("HIP_VISIBLE_DEVICES");
+    assert(visible && std::string_view(visible) == "2,1");
+    assert(!first.get("UNRELATED") && first.get("STRATA_DRAFT_PROPOSERS") && !*first.get("STRATA_DRAFT_PROPOSERS"));
+    const char* late = nullptr;
+    const strata::memory::Placement facts{false, false, true, false, false, 64, 1, 64};
+    {
+        C::Lease owner(first), denied(second);
+        assert(owner && !denied);
+        C::set_default("STRATA_QUEUE_START", "1");
+        late = C::value("STRATA_QUEUE_START");
+        assert(late && !first.get("STRATA_QUEUE_START"));
+
+        std::thread other([&] {
+            const auto policy = second.resolve(16, facts, {16}, 64);
+            assert(policy && !policy->selector.rows && !policy->memory.queue_start);
+            assert(C::value("STRATA_QUEUE_START") == late);
+        });
+        const auto policy = first.resolve(16, facts, {16}, 64);
+        assert(policy && policy->selector.rows && !policy->memory.queue_start);
+        other.join();
+    }
+    C::Lease next(second);
+    assert(next && !C::value("STRATA_QUEUE_START"));
+    assert(std::string_view(late) == "1");
+    const char* rebound = C::value("HIP_VISIBLE_DEVICES");
+    assert(rebound && std::string_view(rebound) == "0");
+}
+
+static void check_lease_epoch_transitions() {
+    using C = strata::program::RuntimeConfig;
+    const std::uint64_t ep0 = C::epoch();
+    assert(ep0 >= 1);
+    C cfg1(nullptr, {{"STRATA_BATCH_WINDOW_PLANNER", "1"}});
+    C cfg2(nullptr, {{"STRATA_BATCH_WINDOW_PLANNER", "2"}});
+    std::uint64_t ep_in = 0;
+    {
+        C::Lease lease(cfg1);
+        assert(lease);
+        ep_in = C::epoch();
+        assert(ep_in > ep0);
+
+        // Denied concurrent lease must not advance epoch.
+        C::Lease denied(cfg2);
+        assert(!denied);
+        assert(C::epoch() == ep_in);
+
+        // Setting an already-present key or untracked key must not advance epoch.
+        C::set_default("STRATA_BATCH_WINDOW_PLANNER", "0");
+        assert(C::epoch() == ep_in);
+        C::set_default("UNRELATED_KEY", "1");
+        assert(C::epoch() == ep_in);
+
+        // First new tracked default advances epoch; duplicate write does not.
+        C::set_default("STRATA_BATCH_WINDOW_CAP", "24");
+        const std::uint64_t ep_def = C::epoch();
+        assert(ep_def > ep_in);
+        C::set_default("STRATA_BATCH_WINDOW_CAP", "16");
+        assert(C::epoch() == ep_def);
+        assert(std::string_view(C::value("STRATA_BATCH_WINDOW_CAP")) == "24");
+
+        // Worker thread observes the updated epoch and lease default.
+        std::thread worker([&] {
+            assert(C::epoch() == ep_def);
+            assert(std::string_view(C::value("STRATA_BATCH_WINDOW_CAP")) == "24");
+        });
+        worker.join();
+    }
+    const std::uint64_t ep_out = C::epoch();
+    assert(ep_out > ep_in + 1);
+}
+
+static void check_builder_matrix() {
+    using namespace strata;
+    using namespace strata::execution;
+    const memory::Placement facts{false, false, true, false, false, 64, 1, 64};
+    // Cross policy parsing with independently varying slot, row and memory limits.
+    int cases = 0, accepted = 0;
+    for (const int depth : {-1, 0, 1, 16, 256}) {
+        const auto text = std::to_string(depth);
+        program::RuntimeConfig config(nullptr, {{"STRATA_PREFILL_ROUTED_STREAM_DEPTH", text}});
+        for (int rows = 0; rows < 10; ++rows) for (int slots = 1; slots <= 10; ++slots) {
+            for (int available = 0; available < 8; ++available) for (int reserve = 0; reserve < 5; ++reserve) {
+                ++cases;
+                const auto policy = config.resolve(16, facts, {16}, 64, 256);
+                assert(bool(policy) == (depth > 0));
+                if (!policy) continue;
+                ExecutionContract contract{};
+                contract.numerical = NumericalContract::stock(Backend::cpu, true);
+                contract.evidence_required = EvidenceKind::bitwise_parity;
+                contract.acceptance.max_slots = slots;
+                contract.acceptance.indexed_slots = true;
+                contract.acceptance.fixed_chunk = 256;
+                SchedulerConfig cfg{};
+                cfg.placement_facts = facts;
+                cfg.memory_policy = policy->memory;
+                cfg.prepared = policy->prepared;
+                cfg.prefill = policy->prefill;
+                cfg.admission = policy->admission;
+                cfg.backend_caps = {Backend::cpu, 8, 6, true, true, 16};
+                cfg.budget = {rows, uint64_t(available), uint64_t(reserve)};
+                const auto result = EngineBuilder{}.with_contract(contract).with_scheduler(cfg).build();
+                assert(result.ok() == (rows > 0 && slots <= 6 && reserve <= available));
+                if (result) {
+                    ++accepted;
+                    assert(result.plan.verification.rows == (std::min)(8, rows));
+                    assert(result.plan.runtime_policy.prefill.depth == depth);
+                }
+            }
+        }
+    }
+    assert(cases == 20000 && accepted == 3 * 9 * 6 * 30);
+    std::printf("RuntimeConfig and EngineBuilder: %d cases, %d accepted\n", cases, accepted);
+}
+
 int main() {
+    check_snapshots();
+    check_lease_epoch_transitions();
+    check_builder_matrix();
     using namespace strata;
     using C=program::RuntimeConfig;
     char dense[]="STRATA_DENSE_I8_TC=0", stream[]="STRATA_PREFILL_ROUTED_STREAM_DEPTH=16", queue[]="STRATA_QUEUE_START=1";
