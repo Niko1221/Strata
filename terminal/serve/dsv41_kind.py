@@ -87,8 +87,17 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     """Build the clean CLI argument list for `strata-dsv41` from a run config + user overrides."""
     from strata_control import user_args
 
-    args = [str(x) for x in (cfg.get("args") or [])]
-    mine = user_args.capture(cfg)
+    # A bare --vision (a single-token group, no following value) swallows the next token in
+    # strata-dsv41 (--vision on|off). It reaches here via Advanced extra --vision on, which
+    # as_argv_changes turns into a valueless True and which then persists in user_args. Drop bare
+    # --vision groups from BOTH sides before merging: a bare group in user_args would otherwise
+    # replace an explicit --vision on|off pair in args, and the pair would be lost with it.
+    # Vision is wired below from --mmproj/--vision-mode.
+    def _no_bare_vision(seq):
+        return user_args.flat([g for g in user_args.groups(seq) if not (len(g) == 1 and g[0] == "--vision")])
+
+    args = _no_bare_vision([str(x) for x in (cfg.get("args") or [])])
+    mine = _no_bare_vision(user_args.capture(cfg))
     if mine:
         args = user_args.merge(args, mine)
 
@@ -135,8 +144,6 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         vdev = cfg.get(fam.VISION_DEVICE_KEY)
         if vdev in ("cpu", "gpu") and "--mmproj" in args and "--vision-mode" not in args:
             args += ["--vision-mode", vdev]
-            if vdev == "gpu" and "--vision-resident" not in args:
-                args += ["--vision-resident"]
 
     # #11095 / #11110: strata-dsv41 rejects --prompt-cache-spread as an unknown option; strip it from saved configs too.
     args = [a for a in args if a != "--prompt-cache-spread"]
@@ -152,6 +159,15 @@ def refuse(engine, req: dict) -> None:
         raise ValueError(REFUSED["logprobs"])
     if req.get("logit_bias"):
         raise ValueError(REFUSED["logit_bias"])
+
+
+def literal_tags(tokenizer) -> list[str]:
+    """The texts of DeepSeek-V4.1's type-4 (user-defined) special tokens (`｜DSML｜`, `<dsml:`, `</dsml:`,
+    and on HF tokenizer.json loads `<｜User｜>`, `<｜Assistant｜>`, etc.): written inside a message they stay
+    plain text instead of injecting special token IDs."""
+    types = getattr(tokenizer, "token_types", None) or []
+    toks = getattr(tokenizer, "tokens", None) or []
+    return [toks[i] for i, ty in enumerate(types) if ty == 4 and i < len(toks)]
 
 
 def end_ids(tokenizer) -> set[int]:

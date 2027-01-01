@@ -1,7 +1,7 @@
 /**
  * The host's native "choose a folder" dialog, one per platform:
- *   macOS    osascript (choose folder)            -- unchanged
- *   Windows  PowerShell FolderBrowserDialog (STA, topmost owner so it never opens behind the app)
+ *   macOS    osascript (choose folder)
+ *   Windows  native Win32 IFileOpenDialog via the Tauri desktop shell bridge (zero PowerShell spawns, #12270)
  *   Linux    zenity, then kdialog, then the desktop portal (gdbus), all with the environment the AppImage was started from
  * Where no dialog works the caller gets { unavailable: true } and the app shows a plain message and a field for the path.
  */
@@ -9,36 +9,9 @@ import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { exec } from './util.mjs';
 import { externalEnvironment } from './external-env.mjs';
+import { win32BridgeRequest } from './win32-bridge.mjs';
 
 const MAC_SCRIPT = prompt => `POSIX path of (choose folder with prompt "${prompt.replace(/["\\]/g, '')}")`;
-
-export function windowsFolderScript(prompt) {
-  const text = prompt.replace(/'/g, "''");
-  return [
-    'Add-Type -AssemblyName System.Windows.Forms',
-    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-    '$owner = New-Object System.Windows.Forms.Form',
-    '$owner.TopMost = $true; $owner.ShowInTaskbar = $false; $owner.StartPosition = "CenterScreen"; $owner.Size = New-Object System.Drawing.Size(0, 0)',
-    '$owner.Show(); $owner.Activate()',
-    '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
-    `$dialog.Description = '${text}'`,
-    '$dialog.ShowNewFolderButton = $true',
-    // READY tells the host the window is about to open; a host that never sees it gives up and asks for the path in words (QA F06).
-    '[Console]::Out.WriteLine("READY"); [Console]::Out.Flush()',
-    // The dialog starts at the Desktop folder. Where that folder does not exist (it was deleted, a OneDrive move left a dead path, the profile was
-    // redirected) ShowDialog throws "Unable to retrieve the root folder" and no folder could be chosen at all: start at This PC instead, and when even
-    // that fails say NODIALOG so the app asks for the path.
-    '$answer = $null',
-    'try { $answer = $dialog.ShowDialog($owner) } catch { try { $dialog.RootFolder = [System.Environment+SpecialFolder]::MyComputer; $answer = $dialog.ShowDialog($owner) } catch { [Console]::Out.WriteLine("NODIALOG"); [Console]::Out.Flush() } }',
-    'if ($answer -eq "OK") { [Console]::Out.Write($dialog.SelectedPath) }',
-    '$owner.Close()',
-  ].join('; ');
-}
-
-/** powershell.exe takes the script as UTF-16LE base64, so no quoting survives to be mangled. */
-export function windowsFolderArgs(prompt) {
-  return ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', Buffer.from(windowsFolderScript(prompt), 'utf16le').toString('base64')];
-}
 
 /** Strip trailing separators, but leave a drive or filesystem root intact. */
 export function cleanChosenPath(value) {
@@ -49,37 +22,17 @@ export function cleanChosenPath(value) {
 
 const missing = error => error?.code === 'ENOENT';
 
-/** What the script printed, without its READY line. */
-const answerOf = stdout => String(stdout ?? '').split(/\r?\n/).filter(line => line.trim() && line.trim() !== 'READY').join('\n');
-
-/**
- * Runs the Windows dialog and watches it. Resolves { stdout } when it ends, { noDialog: true } when its window never got as far as
- * opening (no READY within `readyMs`: PowerShell blocked, stuck or without a desktop), and rejects with { code } as exec does.
- * The person's own time with the open dialog is not limited (a day at most).
- */
-export function watchedWindowsDialog(shell, args, { readyMs = 30_000, openMs = 24 * 3600_000, spawnProcess = spawn } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawnProcess(shell, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-    let stdout = '', ready = false, settled = false;
-    child.stdout?.setEncoding?.('utf8');                 // a multi-byte letter of a Cyrillic folder must not be cut between two chunks
-    const end = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); try { child.kill(); } catch { /* gone */ } fn(value); };
-    const timer = setTimeout(() => end(resolve, ready ? { stdout: '' } : { noDialog: true }), readyMs);
-    const later = () => { clearTimeout(timer); ready = true; setTimeout(() => end(resolve, { stdout: '' }), openMs).unref?.(); };
-    child.stdout?.on('data', chunk => { stdout += chunk; if (!ready && /^READY\s*$/m.test(stdout)) { clearTimeout(timer); later(); } });
-    child.on('error', error => end(reject, error));
-    child.on('close', code => { if (settled) return; settled = true; clearTimeout(timer);
-      // PowerShell ended before its window opened (security software ended it, #3831): the person types the path instead.
-      if (!ready) return resolve({ noDialog: true });
-      code === 0 ? resolve({ stdout }) : reject(Object.assign(new Error('exit ' + code), { code })); });
-  });
-}
-
 /**
  * Ask for a folder. Resolves { path } | { cancelled: true } | { unavailable: true, reason }.
- * `run` is injectable for tests: (command, args) => Promise<{ stdout }>.
+ * `run` (macOS/Linux) and `windowsDialog` (Windows) are injectable for tests.
  */
 export async function chooseFolder(prompt, options = {}) {
-  const { platform = process.platform, run = exec, portal = portalFolder, windowsDialog = options.run ? null : watchedWindowsDialog } = options;
+  const {
+    platform = process.platform,
+    run = exec,
+    portal = portalFolder,
+    windowsDialog = null,
+  } = options;
   if (platform === 'darwin') {
     try {
       const { stdout } = await run('osascript', ['-e', MAC_SCRIPT(prompt)]);
@@ -89,17 +42,17 @@ export async function chooseFolder(prompt, options = {}) {
     }
   }
   if (platform === 'win32') {
-    const shell = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
     try {
-      const done = windowsDialog ? await windowsDialog(shell, windowsFolderArgs(prompt)) : await run(shell, windowsFolderArgs(prompt));
-      if (done.noDialog) return { unavailable: true, failed: true, reason: 'The folder window did not open. Type the folder path instead.' };
-      if (/^NODIALOG\s*$/m.test(String(done.stdout ?? ''))) return { unavailable: true, failed: true, reason: 'The folder window could not open. Type the folder path instead.' };
-      const answer = answerOf(done.stdout).trim();
-      return answer ? { path: cleanChosenPath(answer) } : { cancelled: true };
+      const res = windowsDialog
+        ? await windowsDialog(prompt)
+        : await win32BridgeRequest('/shell/dialog/folder', { method: 'POST', body: { prompt: String(prompt ?? '') }, timeoutMs: 24 * 3600_000 });
+      if (!res) return { unavailable: true, reason: 'The folder window is available in the Strata desktop app. Type the folder path instead.' };
+      if (res.cancelled) return { cancelled: true };
+      if (res.ok === false) return { unavailable: true, failed: true, reason: 'The folder window could not open. Type the folder path instead.', ...(res.error ? { detail: String(res.error) } : {}) };
+      const picked = String(res.path ?? '').trim();
+      return picked ? { path: cleanChosenPath(picked) } : { cancelled: true };
     } catch (error) {
-      if (missing(error)) return { unavailable: true, reason: 'Windows PowerShell was not found.' };
-      // The window opened or tried to and ended with an error: the person is asked for the path instead of being left with an error and no way on.
-      return { unavailable: true, failed: true, reason: 'The folder window could not open. Type the folder path instead.', detail: `exit ${error?.code ?? '?'}` };
+      return { unavailable: true, failed: true, reason: 'The folder window could not open. Type the folder path instead.', detail: String(error?.message ?? error) };
     }
   }
   return chooseLinuxFolder(prompt, { run, portal });

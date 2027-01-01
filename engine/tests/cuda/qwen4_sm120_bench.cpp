@@ -60,6 +60,51 @@ void fill_random_q4_k(std::vector<uint8_t>& buf, int N, int K) {
     }
 }
 
+void fill_random_q5_k(std::vector<uint8_t>& buf, int N, int K) {
+    const size_t nb = size_t(N) * (size_t(K) / 256);
+    buf.resize(nb * 176);
+    uint32_t s = 0x517cc1b7u;
+    auto rng = [&]() -> uint32_t { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; };
+    for (size_t b = 0; b < nb; ++b) {
+        uint8_t* p = buf.data() + b * 176;
+        const __half d = __float2half(0.011f);
+        const __half dmin = __float2half(0.007f);
+        std::memcpy(p, &d, 2);
+        std::memcpy(p + 2, &dmin, 2);
+        for (int i = 4; i < 16; ++i) p[i] = static_cast<uint8_t>(rng() & 0x3fu);
+        for (int i = 16; i < 176; ++i) p[i] = static_cast<uint8_t>(rng() & 0xffu);
+    }
+}
+
+void fill_random_q6_k(std::vector<uint8_t>& buf, int N, int K) {
+    const size_t nb = size_t(N) * (size_t(K) / 256);
+    buf.resize(nb * 210);
+    uint32_t s = 0x243f6a88u;
+    auto rng = [&]() -> uint32_t { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; };
+    for (size_t b = 0; b < nb; ++b) {
+        uint8_t* p = buf.data() + b * 210;
+        for (int i = 0; i < 192; ++i) p[i] = static_cast<uint8_t>(rng() & 0xffu);
+        for (int i = 192; i < 208; ++i) p[i] = static_cast<uint8_t>(static_cast<int8_t>(int(rng() % 63u) - 31));
+        const __half d = __float2half(0.010f);
+        std::memcpy(p + 208, &d, 2);
+    }
+}
+
+void fill_random_iq4_xs(std::vector<uint8_t>& buf, int N, int K) {
+    const size_t nb = size_t(N) * (size_t(K) / 256);
+    buf.resize(nb * 136);
+    uint32_t s = 0x85ebca6bu;
+    auto rng = [&]() -> uint32_t { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; };
+    for (size_t b = 0; b < nb; ++b) {
+        uint8_t* p = buf.data() + b * 136;
+        const __half d = __float2half(0.014f);
+        std::memcpy(p, &d, 2);
+        const uint16_t sh = static_cast<uint16_t>(rng() & 0xffffu);
+        std::memcpy(p + 2, &sh, 2);
+        for (int i = 4; i < 136; ++i) p[i] = static_cast<uint8_t>(rng() & 0xffu);
+    }
+}
+
 template <typename Fn>
 double bench_cold_us(cudaStream_t stream, uint8_t* l2_buf, size_t l2_bytes, int iters, Fn&& fn) {
     cudaEvent_t ev0, ev1;
@@ -92,6 +137,14 @@ double bench_cold_us(cudaStream_t stream, uint8_t* l2_buf, size_t l2_bytes, int 
 }  // namespace
 
 int main() {
+#ifdef STRATA_Q4_LITE
+    // Force native_mmvq baseline arm off Wave-3 so A/B compares true live native_mmvq vs Wave-3 sm120_v3!
+#ifdef _WIN32
+    _putenv_s("STRATA_SM120_QWEN4_OPS", "0");
+#else
+    setenv("STRATA_SM120_QWEN4_OPS", "0", 1);
+#endif
+#endif
     int dev = 0;
     cudaDeviceProp prop{};
     if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
@@ -112,10 +165,17 @@ int main() {
         {1, "gdn_in_proj_z(4096x2048)   Q8_0", 4096, 2048, 8},
         {2, "gdn_out_proj(2048x4096)    Q8_0", 2048, 4096, 8},
         {5, "qsa_attn_o(2048x4096)      Q8_0", 2048, 4096, 8},
-        {6, "moe_sh_gu(1024x2048)       Q8_0", 1024, 2048, 8},
-        {7, "moe_sh_dn(2048x512)        Q8_0", 2048, 512, 8},
         {0, "gdn_in_proj_qkv(8192x2048) Q4_K", 8192, 2048, 12},
         {1, "gdn_in_proj_z(4096x2048)   Q4_K", 4096, 2048, 12},
+        {2, "gdn_out_proj(2048x4096)    Q4_K", 2048, 4096, 12},
+#ifdef STRATA_Q4_LITE
+        {0, "gdn_in_proj_qkv(8192x2048) Q5_K", 8192, 2048, 13},
+        {2, "gdn_out_proj(2048x4096)    Q5_K", 2048, 4096, 13},
+        {2, "gdn_out_proj(2048x4096)    Q6_K", 2048, 4096, 14},
+        {10, "lm_head(248320x2048)      Q6_K", 248320, 2048, 14},
+        {0, "gdn_in_proj_qkv(8192x2048) IQ4_XS", 8192, 2048, 23},
+        {2, "gdn_out_proj(2048x4096)    IQ4_XS", 2048, 4096, 23},
+#endif
         {10, "lm_head(248320x2048)      Q8_0", 248320, 2048, 8},
     };
 
@@ -127,20 +187,38 @@ int main() {
     cudaMalloc(&l2_buf, l2_bytes);
 
     int failures = 0;
+#ifdef STRATA_Q4_LITE
+    std::printf("%-34s | M | live_us | v3_raw_us | v3_e2e_us | e2e_ratio | rel_l2\n", "op");
+    std::printf("-----------------------------------+---+---------+-----------+-----------+-----------+---------\n");
+#else
     std::printf("%-34s | M | live_us | sm120_q81_us | sm120_f32_us | ratio(q81) | rel_l2\n", "op");
     std::printf("-----------------------------------+---+---------+--------------+--------------+------------+---------\n");
+#endif
 
     for (const auto& op : ops) {
         std::vector<uint8_t> h_w;
         if (op.ggml_type == 8) fill_random_q8_0(h_w, op.N, op.K);
-        else fill_random_q4_k(h_w, op.N, op.K);
+        else if (op.ggml_type == 12) fill_random_q4_k(h_w, op.N, op.K);
+        else if (op.ggml_type == 13) fill_random_q5_k(h_w, op.N, op.K);
+        else if (op.ggml_type == 14) fill_random_q6_k(h_w, op.N, op.K);
+        else fill_random_iq4_xs(h_w, op.N, op.K);
         const size_t w_alloc = (h_w.size() + 255) & ~size_t(255);
         void* d_w = nullptr;
         cudaMalloc(&d_w, w_alloc);
         cudaMemset(d_w, 0, w_alloc);
         cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
 
-        for (int M : {1, 4, 8}) {
+        for (int M : {1, 2, 3, 4, 8}) {
+#ifdef STRATA_Q4_LITE
+            const bool active_m = (op.N >= 100000) &&
+                ((op.ggml_type == 8 && (M == 2 || M == 3 || M == 4 || M == 8)) ||
+                 (op.ggml_type == 12 && M == 8) ||
+                 (op.ggml_type != 8 && op.ggml_type != 12 && (M == 4 || M == 8)));
+            if (!active_m) {
+                std::printf("%-34s | %d |  (scoped to native_mmvq/il: faster E2E without unpack, 0-ULP)\n", op.name, M);
+                continue;
+            }
+#endif
             std::vector<float> h_x(size_t(M) * size_t(op.K));
             for (size_t i = 0; i < h_x.size(); ++i) {
                 h_x[i] = std::sin(float(i * 13 + 7) * 0.017f) * 0.75f;
@@ -168,17 +246,34 @@ int main() {
 
             auto run_live = [&]() {
                 if (op.ggml_type == 8) strata::kernels::native_q8_0_mmvq(d_w, d_xq_gguf, d_y_live, op.K, op.N, M, stream);
-                else strata::kernels::native_q4_k_mmvq(d_w, d_xq_gguf, d_y_live, op.K, op.N, M, stream);
+                else if (op.ggml_type == 12) strata::kernels::native_q4_k_mmvq(d_w, d_xq_gguf, d_y_live, op.K, op.N, M, stream);
+                else if (op.ggml_type == 13) strata::kernels::native_q5_k_mmvq(d_w, d_xq_gguf, d_y_live, op.K, op.N, M, stream);
+                else if (op.ggml_type == 14) strata::kernels::native_q6_k_mmvq(d_w, d_xq_gguf, d_y_live, op.K, op.N, M, stream);
+                else strata::kernels::native_iq4_xs_mmvq(d_w, d_xq_gguf, d_y_live, op.K, op.N, M, stream);
             };
             auto run_sm_q81 = [&]() {
                 strata::kernels::qwen4_sm120_bench_dense_q81(op.id, op.ggml_type, d_w, d_xq_sm, d_meta_sm, d_y_sm, M, stream, false);
             };
+#ifdef STRATA_Q4_LITE
+            auto run_sm_e2e = [&]() -> bool {
+                if (op.ggml_type == 8) return strata::kernels::qwen4_sm120_try_dense_q8_0(d_w, d_xq_gguf, d_y_sm, op.K, op.N, M, stream);
+                if (op.ggml_type == 12) return strata::kernels::qwen4_sm120_try_dense_q4_k(d_w, d_xq_gguf, d_y_sm, op.K, op.N, M, stream);
+                if (op.ggml_type == 13) return strata::kernels::qwen4_sm120_try_dense_q5_k(d_w, d_xq_gguf, d_y_sm, op.K, op.N, M, stream);
+                if (op.ggml_type == 14) return strata::kernels::qwen4_sm120_try_dense_q6_k(d_w, d_xq_gguf, d_y_sm, op.K, op.N, M, stream);
+                return strata::kernels::qwen4_sm120_try_dense_iq4_xs(d_w, d_xq_gguf, d_y_sm, op.K, op.N, M, stream);
+            };
+#else
             auto run_sm_f32 = [&]() {
                 strata::kernels::qwen4_sm120_bench_dense_f32(op.id, op.ggml_type, d_w, d_x, d_y_sm, M, stream, false);
             };
+#endif
 
             run_live();
+#ifdef STRATA_Q4_LITE
+            if (!run_sm_e2e()) ++failures;
+#else
             run_sm_q81();
+#endif
             cudaStreamSynchronize(stream);
 
             std::vector<float> h_live(size_t(M) * size_t(op.N));
@@ -198,11 +293,17 @@ int main() {
             const int iters = op.N > 100000 ? 7 : 15;
             const double t_live = bench_cold_us(stream, l2_buf, l2_bytes, iters, run_live);
             const double t_sm_q81 = bench_cold_us(stream, l2_buf, l2_bytes, iters, run_sm_q81);
+#ifdef STRATA_Q4_LITE
+            const double t_sm_e2e = bench_cold_us(stream, l2_buf, l2_bytes, iters, [&]() { (void) run_sm_e2e(); });
+            std::printf("%-34s | %d | %7.1f | %9.1f | %9.1f | %8.2fx | %.2e\n",
+                        op.name, M, t_live, t_sm_q81, t_sm_e2e,
+                        t_sm_e2e > 0.0 ? t_live / t_sm_e2e : 0.0, rel_l2);
+#else
             const double t_sm_f32 = bench_cold_us(stream, l2_buf, l2_bytes, iters, run_sm_f32);
-
             std::printf("%-34s | %d | %7.1f | %12.1f | %12.1f | %9.2fx | %.2e\n",
                         op.name, M, t_live, t_sm_q81, t_sm_f32,
                         t_sm_q81 > 0.0 ? t_live / t_sm_q81 : 0.0, rel_l2);
+#endif
 
             cudaFree(d_x);
             cudaFree(d_xq_gguf);

@@ -138,10 +138,34 @@ class DialectTest(unittest.TestCase):
             for calls, text in self.each_way(todo + after):
                 self.assertEqual((calls, text.strip()), ([fixed, *more], ""), after)
 
+    def test_a_missing_inner_array_close_is_not_an_extra_brace(self):
+        raw = '{"phases":[{"items":[{"x":1}},{"items":[]}]}'
+        fixed = whole("todo", '{"phases":[{"items":[{"x":1}]},{"items":[]}]}')
+        for calls, text in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw):
+            self.assertEqual((calls, text), ([fixed], ""))
+
+    def test_one_extra_brace_between_objects_in_an_array_is_removed(self):
+        raw = '{"tasks":[{"note":"}},{ \\u263a"}} \n , {"subject":"b"}]}'
+        fixed = whole("todo", raw.replace('"}} \n', '"} \n'))
+        for calls, text in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw):
+            self.assertEqual((calls, text), ([fixed], ""))
+
+        d = D.NemochonkDialect(stream_args=True)
+        prefix, suffix = raw.split("} \n", 1)
+        self.assertEqual(d.feed_channels("[TOOL_CALLS]todo[ARGS]" + prefix),
+                         [("call_open", "todo"), ("call_args", prefix)])
+        self.assertEqual(d.feed_channels("} \n , "), [])
+        self.assertEqual(d.feed_channels(suffix.removeprefix(" , ")), [
+            ("call_args", " \n" + suffix), ("call_done", ("todo", prefix + " \n" + suffix)),
+        ])
+
     def test_a_broken_call_is_not_guessed_and_takes_nothing_with_it(self):
         for raw in ('{"list": ["a", "b"}, "op": "init"}',                    # a `}` for the `]`: must not run without "op"
                     '{"list": [[1, 2]}',                                     # [[1, 2]] or [[1], 2]
                     '{"list": ["a", {"b": 1',                                # never closed
+                    '{"list": [{"a": 1}}, {"b": 2}',                          # stray brace, but still incomplete
+                    '{"list": [{"a": 1}}, {"b": 2}}, {"c": 3}]}',             # more than one stray brace
+                    '{"list": [{"a": 1}}, {"b": }]}',                        # correction must parse as a whole
                     '{"list": ["a"}, "text": "[TOOL_CALLS]rm[ARGS]{}"]',     # a call in one of its strings is no call
                     '{"op": "init"]\nNow the 5" case. '):                    # the text after it is not part of it
             for got in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw + '[TOOL_CALLS]read[ARGS]{"path": "x"} done [1]'):
@@ -149,6 +173,59 @@ class DialectTest(unittest.TestCase):
         for reason in ("length", "cancel"):                                  # cut off here: `, "op": "init"}` may have been next
             for got in self.each_way('[TOOL_CALLS]todo[ARGS]{"list": ["a", "b"}', reason):
                 self.assertEqual(got, ([], '[TOOL_CALLS]todo[ARGS]{"list": ["a", "b"}'), reason)
+
+    def test_bare_quote_inside_string_argument_is_escaped_12779(self):
+        # #12779: real coding-agent repros where the model emits a bare unescaped `"` glued to `:`
+        # (`limit": 350` or `limit": "20"`) inside a nested TypeScript `code` string argument.
+        path_x = "x" * 122
+        raw_num = (
+            '{"code": "const source = await tools.read({ file_path: \'' + path_x
+            + '\', limit": 350 });\\ninspect(source);", "description": "Read include patch merge behavior"}'
+        )
+        want_num = raw_num.replace('limit": 350', 'limit\\": 350')
+        for calls, text in self.each_way("[TOOL_CALLS]run_code[ARGS]" + raw_num):
+            self.assertEqual((calls, text), ([whole("run_code", want_num)], ""))
+        self.assertEqual(json.loads(want_num)["description"], "Read include patch merge behavior")
+
+        # Turn 2 repro: bare quote before colon AND bare inner quoted string `"20"` right before ` });`
+        raw_str = (
+            '{"code": "const source = await tools.read({ file_path: \'' + path_x
+            + '\', limit": "20" });\\ninspect(source);", "description": "Read source"}'
+        )
+        want_str = raw_str.replace('limit": "20"', 'limit\\": \\"20\\"')
+        for calls, text in self.each_way("[TOOL_CALLS]run_code[ARGS]" + raw_str):
+            self.assertEqual((calls, text), ([whole("run_code", want_str)], ""))
+        self.assertIn('limit": "20"', json.loads(want_str)["code"])
+
+        # Already-escaped valid JSON inside string is untouched and still streams live
+        valid_esc = '{"code": "const opts = {\\"limit\\": 350};", "description": "Valid"}'
+        for calls, text in self.each_way("[TOOL_CALLS]run_code[ARGS]" + valid_esc):
+            self.assertEqual((calls, text), ([whole("run_code", valid_esc)], ""))
+
+        # Cut-off bare-quote call must NOT be repaired; unclosed bare-quote call must NOT swallow the next call
+        cut_raw = '{"code": "const s = await tools.read({ limit": 350'
+        for reason in ("length", "cancel"):
+            for got in self.each_way("[TOOL_CALLS]run_code[ARGS]" + cut_raw, reason):
+                self.assertEqual(got, ([], "[TOOL_CALLS]run_code[ARGS]" + cut_raw), reason)
+        broken_then_ok = '[TOOL_CALLS]run_code[ARGS]{"code": "foo": bar[TOOL_CALLS]read[ARGS]{"path": "x"}'
+        for got in self.each_way(broken_then_ok):
+            self.assertEqual(got, ([whole("read", '{"path": "x"}')], '[TOOL_CALLS]run_code[ARGS]{"code": "foo": bar'))
+
+        # End-to-end streaming NemochonkOutputParser check: streamed tool_args parse cleanly and 0 leaked content
+        for raw, expect_sub in ((raw_num, 'limit": 350'), (raw_str, 'limit": "20"')):
+            stream = "[TOOL_CALLS]run_code[ARGS]" + raw
+            for size in (1, 3, 7, len(stream)):
+                p = NemochonkOutputParser(thinking=True, stream_tools=True)
+                evs = []
+                for i in range(0, len(stream), size):
+                    evs.extend(p.feed(stream[i:i + size]))
+                evs.extend(p.finish("stop"))
+                calls = [e.call for e in evs if e.kind == "tool_call"]
+                self.assertEqual(len(calls), 1, (size, expect_sub))
+                self.assertEqual(calls[0].name, "run_code")
+                self.assertIn(expect_sub, calls[0].arguments["code"])
+                self.assertEqual(json.loads("".join(e.text for e in evs if e.kind == "tool_args")), calls[0].arguments)
+                self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "")
 
     def test_the_array_form_the_guide_documents_is_read_too(self):
         text = '[TOOL_CALLS][{"name": "a", "arguments": {"p": 1}}, {"name": "b", "arguments": "{\\"q\\": 2}"}]'

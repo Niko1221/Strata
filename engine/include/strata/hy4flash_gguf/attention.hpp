@@ -96,7 +96,9 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
                    /// `d_n_kv` is unused; the scratch must come from the `per_query` sizing.
                    const MlaPerQuery* per_query = nullptr,
                    /// Optional Blackwell planar Q8_0 mirror for Task 18c (`kv_fp16_q8_sm120.cuh`).
-                   const MlaSm120PlanarQ8* sm120_q8 = nullptr);
+                   const MlaSm120PlanarQ8* sm120_q8 = nullptr,
+                   /// W2-2: true when `sel` already holds compact local slot indices [0..n_kv) in a 3-zone VRAM slab.
+                   bool sel_is_slots = false);
 
 /// Apply the attention gate, output projection and post-attention normalization.
 std::size_t mla_output_scratch_bytes(int n_embd, int attn_width, int n_tok);

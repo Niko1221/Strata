@@ -24,12 +24,20 @@ public:
     NativeHead& operator=(const NativeHead&) = delete;
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1,
-              bool defer_packed = false);
+              bool defer_packed = false
+#ifdef STRATA_Q4_LITE
+              , bool force_split = false
+#endif
+              );
     /// A13 (Q4-46 / #11588): materialize deferred STRATA_Q6_PACKED output head copy (~398 MiB) only when all experts
     /// fit in VRAM (with reserve headroom). Best-effort: never fails startup if declined.
     void materialize_packed_decode(bool all_experts_resident, uint64_t reserve_bytes);
     /// Hint runtime max verify window rows before load() so bit-plane scratch avoids wide overhead on narrow runs.
     void set_max_rows(int rows) { max_rows_ = rows; }
+#ifdef STRATA_Q4_LITE
+    /// The VRAM `load` takes for the head's weights and their packed Q6_K copy, read from the index: nothing is allocated.
+    static bool vram_bytes_for(const std::vector<std::string>& shards, uint64_t& out, std::string& err);
+#endif
     void unload();
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.
@@ -60,6 +68,9 @@ public:
     bool gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_dev, uint8_t* dst, std::string& err) const;
     void run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                           void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const;
+#ifdef STRATA_Q4_LITE
+    void run_q8_split(const void* xq, float* logits_dev0, int T, void* stream0) const;
+#endif
     void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;
 #ifdef STRATA_RTX30_CUDA
     /// Lazily build exact bit-plane LM head after expert residency is known (only if >= min_free_bytes VRAM free).
@@ -94,6 +105,14 @@ private:
     float *max_val0_ = nullptr, *max_val1_ = nullptr, *peer_max_val_ = nullptr;
     int32_t *max_idx0_ = nullptr, *max_idx1_ = nullptr, *peer_max_idx_ = nullptr;
     uint32_t *nf1_ = nullptr, *peer_nf_ = nullptr;
+#ifdef STRATA_Q4_LITE
+    bool split_p2p_ = true;
+    uint8_t* h_split_xq_ = nullptr;
+    float* h_split_val_ = nullptr;
+    int32_t* h_split_idx_ = nullptr;
+    uint32_t* h_split_nf_ = nullptr;
+    float* h_split_logits_ = nullptr;
+#endif
 };
 
 /// Plan v0.3 P6: `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row
@@ -115,8 +134,20 @@ public:
     int type() const { return type_; }
     /// The table was placed in VRAM (STRATA_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.
     bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    const void* dev_table() const { return dev_; }   ///< the table as kernels read it (mapped host memory or VRAM)
+    size_t row_bytes() const { return row_; }
+#endif
+#ifdef STRATA_Q4_LITE
+    // SYCL, called once on a single device before any serving graph is captured.
+    bool map_for_prefill();
+    void* prefill_buffer() const { return prefill_buffer_; }
+#endif
 
 private:
+#ifdef STRATA_Q4_LITE
+    void* prefill_buffer_ = nullptr;
+#endif
     void* host_ = nullptr;
     const void* dev_ = nullptr;
     uint64_t bytes_ = 0;

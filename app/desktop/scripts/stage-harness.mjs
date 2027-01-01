@@ -29,6 +29,7 @@ import { patchStagedHarnessSearch } from './harness-search-partial.mjs';
 import { patchStagedHarnessUsage } from './harness-usage.mjs';
 import { patchStagedHarnessMcpSession } from './harness-mcp-session.mjs';
 import { patchStagedHarnessShell } from './harness-shell-command.mjs';
+import { patchStagedHarnessSessionLink } from './harness-session-link.mjs';
 import { patchStagedHarnessLineEnds } from './harness-line-ends.mjs';
 import { patchStagedHarnessWebFetch } from './harness-web-fetch.mjs';
 import { patchStagedHarnessWebPage } from './harness-web-page.mjs';
@@ -188,7 +189,7 @@ const removed = pruneStaged(out, { platform, unused: UNUSED_PACKAGES });
 // read (#5964), MCP reconnection (#6014), true ends and UTF-8 in PowerShell, line ends kept, the reading of web pages, the faster start and
 // explicit provider cache counts. One patch for each file, so the order does not change the bytes; it is the order of the pin.
 const patches = [patchStagedHarnessBudget(out), patchStagedHarnessSearch(out), patchStagedHarnessMcpSession(out),
-  patchStagedHarnessShell(out), patchStagedHarnessLineEnds(out), patchStagedHarnessWebFetch(out), patchStagedHarnessWebPage(out),
+  patchStagedHarnessShell(out), patchStagedHarnessSessionLink(out), patchStagedHarnessLineEnds(out), patchStagedHarnessWebFetch(out), patchStagedHarnessWebPage(out),
   ...patchStagedHarnessStart(out), ...patchStagedHarnessProtocols(out), ...patchStagedHarnessUsage(out, pin)];
 
 // --- licence: the MIT text and the third-party notices travel with the files ---------------------------------------------

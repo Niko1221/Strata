@@ -235,6 +235,22 @@ def rewrite_update_url(url: str, mirror_base: str) -> str | None:
     return cand if p.scheme in ("http", "https") and p.netloc else None
 
 
+_PINNED_OFFICIAL_RELEASE_RE = __import__("re").compile(
+    r"^https?://(?:www\.)?github\.com/niko1221/strata/releases/download/[^/]+/strata-feed[^/]*\.json$",
+    __import__("re").IGNORECASE,
+)
+
+
+def is_pinned_official_release_feed(url: str | None) -> bool:
+    """True when `url` points at a version-specific GitHub release feed of Niko1221/Strata
+    (`.../releases/download/<tag>/strata-feed*.json`). Remembered state MUST NEVER trap automatic
+    checks on an older release tag (#12388); explicit `--feed`, `STRATA_UPDATE_FEED`, custom
+    Settings feed URLs, and non-GitHub mirrors remain honored."""
+    if not isinstance(url, str):
+        return False
+    return bool(_PINNED_OFFICIAL_RELEASE_RE.match(url.strip()))
+
+
 def _is_remote_http(url: str) -> bool:
     try:
         p = urllib.parse.urlparse(url)
@@ -267,6 +283,12 @@ def update_feed_plan(official_feed: str, home: "str | os.PathLike[str] | None" =
             if rw and rw != target_url and rw not in out:
                 out.append(rw)
         return out
+
+    # #12388: Never let a remembered version-specific GitHub release URL (`.../releases/download/v.../strata-feed*.json`)
+    # trap automatic update checks on an old release forever. Explicit `--feed`, `STRATA_UPDATE_FEED`, saved
+    # `update_feed_url`, custom feeds, and mirrors are untouched.
+    if is_pinned_official_release_feed(remembered):
+        remembered = None
 
     # Explicit --feed or STRATA_UPDATE_FEED always sets primary.
     direct = (feed_override or "").strip() or env_feed
@@ -404,7 +426,8 @@ def rank(rates: dict, static_order: list, home: str | None = None, wins_by: floa
 # ---- sources of one repository that more than one host holds (Qwen4 .strata: data/qwen4-sources.json tags each shipped source with its "site") ----
 SITE_HF = "huggingface"
 SITE_MS = "modelscope"          # a site is "huggingface", or "modelscope.<tld>" (modelscope.ai, modelscope.cn, or "modelscope.custom" for MODELSCOPE_ENDPOINT)
-SITE_NAMES = {"huggingface": "Hugging Face", "modelscope.ai": "ModelScope (modelscope.ai)", "modelscope.cn": "ModelScope (modelscope.cn)", "modelscope.custom": "ModelScope (your MODELSCOPE_ENDPOINT)"}
+SITE_HF_MIRROR = "hf-mirror"
+SITE_NAMES = {"huggingface": "Hugging Face", "hf-mirror": "HF Mirror (hf-mirror.com)", "modelscope.ai": "ModelScope (modelscope.ai)", "modelscope.cn": "ModelScope (modelscope.cn)", "modelscope.custom": "ModelScope (your MODELSCOPE_ENDPOINT)"}
 
 
 def site_of(src: dict) -> str:
@@ -444,6 +467,7 @@ def probe_sites(sources: list, setting: str) -> list:
 def arrange(sources: list, setting: str, rates: dict | None = None) -> list:
     """The sources in the order they are tried: the untagged ones (set by hand) first, in their order; then the tagged hosts.
     huggingface: Hugging Face, then the ModelScope sites.  modelscope: the ModelScope sites (by measured pace, else as listed), then Hugging Face.
+    hf-mirror: Hugging Face entries rewritten to HF_MIRROR_DEFAULT first, followed by official Hugging Face and ModelScope fallbacks (#12187).
     auto: every tagged host by measured pace (`rank`; Hugging Face keeps first place unless another is AUTO_WINS_BY times faster); not measured: as listed
     (Hugging Face first). Multiple entries sharing one site (e.g. a pinned revision followed by a `main` fallback, #11894) stay grouped in their listed order."""
     rates = rates or {}
@@ -456,6 +480,17 @@ def arrange(sources: list, setting: str, rates: dict | None = None) -> list:
     listed = list(grouped)
     hf = [s for s in listed if not is_modelscope(s)]
     ms = [s for s in listed if is_modelscope(s)]
+    if setting == "hf-mirror":
+        out = list(custom)
+        for s in hf:
+            for src in grouped[s]:
+                base = str(src.get("base") or "")
+                if base.startswith(_HF_DEFAULT + "/"):
+                    out.append({**src, "site": SITE_HF_MIRROR, "base": HF_MIRROR_DEFAULT + base[len(_HF_DEFAULT):]})
+                out.append(src)
+        for s in ms:
+            out.extend(grouped[s])
+        return out
     if setting == "huggingface":
         order = hf + ms
     elif setting == "modelscope":
@@ -489,7 +524,10 @@ _MS_PICTURE_REPOS = frozenset({
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
     "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
     "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+    "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+    "meta-models/Muse-Glimmer-1.5-30B-GGUF",
     "strata-engine/Hy4.1-Flash-Strata",
     "strata-engine/Inkling-2-Mini-Strata",
     "strata-engine/Ling-3.2-Air-Strata",

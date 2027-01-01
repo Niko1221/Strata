@@ -287,7 +287,7 @@ inline bool transcode_gguf_raw_expert_into(
     size_t dn_row_b = gguf_detail::gguf_row_bytes(hdr.dn_type, static_cast<int64_t>(inter));
     if (dn_row_b == 0) dn_row_b = strata::quant::row_bytes(static_cast<int>(hdr.dn_type), static_cast<int64_t>(inter));
     if (gu_row_b == 0 || dn_row_b == 0) {
-        err = "GGUF_RAW unsupported ggml_type in expert (gu=" + std::to_string(hdr.gu_type) +
+        err = "GGUF_RAW unsupported tensor_type in expert (gu=" + std::to_string(hdr.gu_type) +
               ", dn=" + std::to_string(hdr.dn_type) + ")";
         return false;
     }

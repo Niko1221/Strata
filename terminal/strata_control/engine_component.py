@@ -272,8 +272,12 @@ def _cached_shape_offers(last: dict, base: Path) -> dict:
     for shape, row in shapes.items():
         if not isinstance(row, dict) or not shape_engine.valid(shape) or not row.get("version"):
             continue
-        have = shape_engine.newest_version(shape, base, backend=row.get("backend"))
-        if not have or have != row.get("installed") or _version_key(str(row["version"])) <= _version_key(have):
+        backend = row.get("backend")
+        any_have = shape_engine.newest_version(shape, base)
+        if not any_have:
+            continue
+        have = shape_engine.newest_version(shape, base, backend=backend) if backend else any_have
+        if have != row.get("installed") or (have is not None and _version_key(str(row["version"])) <= _version_key(have)):
             continue
         out[shape] = {"version": str(row["version"]), "title": str(row.get("title") or shape), "installed": have, "bytes": int(row.get("bytes") or 0)}
     return out
@@ -528,15 +532,18 @@ def _hash_settled(path: Path, digest: str) -> str | None:
 _HASHED_OK: set = set()
 
 
-def verify(component: EngineComponent, *, full: bool = False, structure_only: bool = False) -> None:
+def verify(component: EngineComponent, *, full: bool = False, structure_only: bool = False, on_progress=None) -> None:
     """Raise IntegrityProblem unless the files are what the manifest says. `full` hashes every file; without it only
     the entrypoint is hashed (sizes are always checked), once per file as it is on disk (see _HASHED_OK).
     `structure_only` hashes nothing (every file is there, a regular file inside the folder, of the manifest's size; the entrypoint can run):
-    the first look `resolve(full=True)` takes at the copies before it hashes the one it picks (#7622)."""
+    the first look `resolve(full=True)` takes at the copies before it hashes the one it picks (#7622).
+    Optional `on_progress(done_bytes, total_bytes, rel_path)` reports per-file verification progress (#12397)."""
     # extended-length paths: under a long user name an AMD engine's files pass 259 characters, which Windows (long paths off)
     # reports as "missing" for an ordinary path
     folder = longpath.long_path(component.root)
     root = folder.resolve()
+    total_bytes = sum(max(0, int(sz)) for _r, _d, sz in component.files) if on_progress is not None else 0
+    done_bytes = 0
     for rel, digest, size in component.files:
         target = folder / rel
         try:
@@ -552,6 +559,9 @@ def verify(component: EngineComponent, *, full: bool = False, structure_only: bo
         if (full or rel == component.entrypoint) and not structure_only:
             seen = (str(target), info.st_size, info.st_mtime_ns, digest)
             if not full and seen in _HASHED_OK:
+                done_bytes += max(0, int(size))
+                if on_progress is not None:
+                    on_progress(done_bytes, total_bytes or 1, rel)
                 continue                           # the quick check a listing makes: this very file was read and matched a moment ago (#6278)
             actual = _hash_settled(target, digest)
             if actual != digest:
@@ -560,6 +570,9 @@ def verify(component: EngineComponent, *, full: bool = False, structure_only: bo
             if len(_HASHED_OK) >= 64:
                 _HASHED_OK.clear()
             _HASHED_OK.add(seen)
+        done_bytes += max(0, int(size))
+        if on_progress is not None:
+            on_progress(done_bytes, total_bytes or 1, rel)
     if os.name != "nt" and not os.access(component.exe, os.X_OK):
         raise IntegrityProblem(f"{component.entrypoint} is not executable")
 
@@ -625,9 +638,41 @@ def save_backend(value, environ=None) -> Path | None:
     return path
 
 
+_BACKEND_CACHE: dict = {}            # (env override, saved choice, platform, os, cache path) -> (backend, how): the probes run
+                                     # tools that cost ~17 ms each when warm and up to 8 s each when cold, and a launch
+                                     # asks for the backend hundreds of times (once per model row). The cards do not
+                                     # change inside one command, so the answer is kept for the process.
+_BACKEND_DISK_TTL_S = 86400          # the cards do not change between commands; a cold driver costs up to 8 s per probe
+
+
+def _backend_disk_file(environ) -> Path:
+    return components_dir(environ) / ".backend-cache.json"
+
+
+def _backend_disk_read(key, environ):
+    try:
+        data = json.loads(_backend_disk_file(environ).read_text(encoding="utf-8"))
+        if tuple(data.get("key") or ()) == key and time.time() - float(data.get("ts") or 0) < _BACKEND_DISK_TTL_S:
+            backend, how = data["result"]
+            return (backend, how) if isinstance(backend, (str, type(None))) and isinstance(how, str) else None
+    except Exception:                                    # noqa: BLE001 - no cache, no answer: probe as before
+        pass
+    return None
+
+
+def _backend_disk_write(key, result, environ) -> None:
+    try:
+        path = _backend_disk_file(environ)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"key": list(key), "result": list(result), "ts": time.time()}), encoding="utf-8")
+    except Exception:                                    # noqa: BLE001 - the cache is an optimisation, never a failure
+        pass
+
+
 def detect_backend(environ=None) -> tuple[str | None, str]:
     """(backend, how) for this machine: the engine family its GPU needs. Bounded, read-only probes of tools that are
     already installed; ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
+    use_cache = (environ is None or any(k in environ for k in (ENV_DIR, "LOCALAPPDATA", "XDG_DATA_HOME", "HOME", "USERPROFILE")))
     environ = os.environ if environ is None else environ
     forced = split_backend(environ.get(ENV_BACKEND, ""))[0]      # "hip-rdna2" starts the hip family (the package choice reads the variant)
     if forced:
@@ -639,6 +684,21 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
         return chosen, "saved choice"
     if host_platform().startswith("macos"):
         return "metal", "platform"
+    if not use_cache:
+        return _detect_backend_probes()
+    disk_key = (environ.get(ENV_BACKEND, ""), chosen, host_platform(), os.name)
+    mem_key = (*disk_key, str(_backend_disk_file(environ)))
+    if mem_key in _BACKEND_CACHE:
+        return _BACKEND_CACHE[mem_key]
+    result = _backend_disk_read(disk_key, environ)
+    if result is None:                                   # only a real probe writes the disk entry: a hit must not
+        result = _detect_backend_probes()                # slide the timestamp forward and keep the answer (even a
+        _backend_disk_write(disk_key, result, environ)   # transient "no GPU tool answered") alive indefinitely
+    _BACKEND_CACHE[mem_key] = result
+    return result
+
+
+def _detect_backend_probes() -> tuple[str | None, str]:
     # Windows: the display adapters are the machine's own statement about which cards it has, so they decide first. A leftover
     # nvidia-smi from a card that was taken out, or a toolkit installed for another card, must never outvote them: that is how an
     # AMD PC was given a CUDA engine (#3688). A tool is only asked about a make that has an adapter here.
@@ -933,11 +993,9 @@ def _windows_adapters_cim_query() -> list[dict]:
     if not shell:
         return []
     if pwsh:
-        script = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-                  "Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID + '|' + $_.Name + '|' + $_.AdapterRAM }")
+        script = "Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID + '|' + $_.Name + '|' + $_.AdapterRAM }"
     else:
-        script = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-                  "$r = @(Get-WmiObject Win32_VideoController -ErrorAction SilentlyContinue); "
+        script = ("$r = @(Get-WmiObject Win32_VideoController -ErrorAction SilentlyContinue); "
                   "if (-not $r) { $r = @(Get-CimInstance Win32_VideoController) }; "
                   "$r | ForEach-Object { $_.PNPDeviceID + '|' + $_.Name + '|' + $_.AdapterRAM }")
     try:
@@ -965,15 +1023,18 @@ def windows_display_adapters() -> list[dict]:
     Win32_VideoController when the key lists nothing: {"vendor": "10de"|"1002"|"8086"|..., "device": int, "name",
     "vram_gb"}. Empty off Windows or when neither can be read."""
     found = _windows_display_adapters_registry()
-    if len({a.get("vendor") for a in found} & {"10de", "1002", "8086"}) > 1:
-        # The registry keeps the driver entry of a card that was taken out (an NVIDIA card swapped for a Radeon or Arc,
-        # #3892 / #8780): when more than one make is listed, only the adapters Windows reports as present now count.
-        # Ask native Win32 cfgmgr32 (~0.3 ms) first; fall back to the cached PowerShell query only if it returns nothing.
-        live = _windows_present_adapters_native() or _windows_adapters_cim()
-        present = {(a["vendor"], a["device"]) for a in live}
-        now = [a for a in found if (a["vendor"], a["device"]) in present]
-        if now:
-            return now
+    if found:
+        # The registry keeps the driver entry of a card that was taken out (#3892, #8780, #12563).
+        # Ask native Win32 cfgmgr32 (~0.3 ms, 0 subprocesses) whenever registry adapters exist; fall back to
+        # the cached CIM query only when multiple vendors are listed and native returns nothing.
+        live = _windows_present_adapters_native()
+        if not live and len({a.get("vendor") for a in found} & {"10de", "1002", "8086"}) > 1:
+            live = _windows_adapters_cim()
+        if live:
+            present = {(a["vendor"], a["device"]) for a in live}
+            now = [a for a in found if (a["vendor"], a["device"]) in present]
+            if now:
+                return now
     return found or _windows_adapters_cim()
 
 
@@ -1799,8 +1860,14 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
     """The engine path for `value`: unchanged when it is a path, resolved when it is a component reference. This is the
     start path, so every file's SHA-256 is checked (`full`): a changed file refuses the start instead of running.
     "component:<id>/<program>" resolves the component the same way (hashes, signature) and returns that program from the same folder."""
+    exe, _ = expand_with_backend(value, cfg, root=root, full=full)
+    return exe
+
+
+def expand_with_backend(value: str, cfg: dict | None = None, *, root: Path | None = None, full: bool = True) -> tuple[str, str | None]:
+    """The executable path and the selected component's backend, if a component was resolved."""
     if not is_reference(value):
-        return value
+        return value, None
     name, program = split_reference(value)
     backend = (cfg or {}).get("backend")
     if program and not PROGRAM_RE.fullmatch(program):
@@ -1822,10 +1889,10 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
             raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title"),
                                                   plain=plain) from None
         if not program:
-            return str(found.exe)
+            return str(found.exe), found.backend
         wanted = program_path(found.exe, program)
         if wanted.is_file():
-            return str(wanted)
+            return str(wanted), found.backend
         raise shape_engine.ShapeEngineMissing(shape, f"the installed engine {found.version} has no {program}", shape_engine.root(shape, root),
                                               title=(cfg or {}).get("shape_title"), plain=shape_engine.missing_program_words(shape, (cfg or {}).get("shape_title"), program))
     if program:
@@ -1833,10 +1900,11 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
             found = resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg))
             wanted = program_path(found.exe, program)
             if wanted.is_file():
-                return str(wanted)
+                return str(wanted), getattr(found, "backend", None)
             raise EngineMissing(f"the installed engine {found.version} has no {program}", root or components_dir())
         raise EngineMissing(f"the run config names a program {program!r} of the component {name or COMPONENT_ID!r}, which has only its own", root or components_dir())
-    return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg)).exe)
+    found = resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg))
+    return str(found.exe), found.backend
 
 
 def status(root: Path | None = None, *, backend: str | None = None, full: bool = False) -> dict:

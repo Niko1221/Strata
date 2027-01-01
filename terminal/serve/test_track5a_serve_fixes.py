@@ -49,7 +49,7 @@ class ExitCodeAndCrashReasonTests(unittest.TestCase):
             proc = ReapingProc()
             e = self._make_engine(proc, log_path=log)
             err = e._engine_died()
-            self.assertEqual(proc.waited, [0.25])
+            self.assertEqual(proc.waited, [1.0])
             self.assertEqual(e.exit_code(), 0xC000001D)
             self.assertNotIn("exit code None", str(err))
             self.assertIn("0xC000001D", str(err))

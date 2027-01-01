@@ -1,6 +1,9 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #define DPCT_PROFILING_ENABLED
 #include "../../qwen4_bmg.hpp"
+#ifdef STRATA_Q4_LITE
+#include "strata/kqp_b70.hpp"
+#endif
 #include <sycl/sycl.hpp>
 #if !defined(STRATA_NO_DG2_XMX) && !defined(STRATA_XMX_SG8_ONLY)   // the joint_matrix block scorer (block_scores_xmx)
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
@@ -2478,39 +2481,154 @@ catch (sycl::exception const &exc) {
 namespace q4s_select_detail {
 // Keep the first pair of the SIMD32 reduction in one lane. A work-group
 // reuses each pooled key across the active verification rows.
+#ifdef STRATA_Q4_LITE
+template<int Rows>
+#endif
 void qwen4_decode_scores16(strata::kprof::QP queue, const float* pooled, const float* dead,
+#ifdef STRATA_Q4_LITE
+                           const float* q_idx, const int32_t* steps, int count,
+#else
                            const float* q_idx, const int32_t* steps, int nq,
+#endif
                            int64_t max_blocks, float* out) {
+#ifdef STRATA_Q4_LITE
+    constexpr bool Direct = Rows != 0;
+    const int nq = Direct ? Rows : count;
+    constexpr int lanes = 16, blocks_per_group = 8;
+    const int groups = Direct ? int((max_blocks + blocks_per_group - 1) / blocks_per_group) : 512;
+#else
     constexpr int lanes = 16, blocks_per_group = 8, groups = 512;
+#endif
     constexpr int threads = blocks_per_group * lanes;
     queue.submit([&](sycl::handler& h) {
+#ifdef STRATA_Q4_LITE
+        sycl::local_accessor<sycl::float4> queries(Direct ? 1 : nq * IDX_HEADS * IDX_DIM / 4, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(groups) * threads, threads},
+#else
         sycl::local_accessor<sycl::float4> queries(nq * IDX_HEADS * IDX_DIM / 4, h);
         h.parallel_for(sycl::nd_range<1>{groups * threads, threads},
+#endif
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(lanes)]] {
+#ifdef STRATA_Q4_LITE
+            const int queries_count = Direct ? Rows : count;
+#endif
             const auto sg = it.get_sub_group();
             const int lane = sg.get_local_linear_id();
             const int first = int(it.get_group_linear_id()) * blocks_per_group;
+#ifdef STRATA_Q4_LITE
+            int top = 0, bottom = int(max_blocks);
+            for (int qi = 0; qi < queries_count; ++qi) {
+                const int end = steps[qi * kStepCount + kStepNBid];
+                top = sycl::max(top, end);
+                if constexpr (Direct) bottom = sycl::min(bottom, end);
+            }
+#else
             int top = 0;
             for (int qi = 0; qi < nq; ++qi)
                 top = sycl::max(top, steps[qi * kStepCount + kStepNBid]);
+#endif
             if (first > top) return;
             const auto* q4 = reinterpret_cast<const sycl::float4*>(q_idx);
+#ifdef STRATA_Q4_LITE
+            // With at most eight rows the queries fit in cache. Load them directly
+            // to avoid a local copy and a work-group barrier for each eight keys.
+            if constexpr (!Direct) {
+                for (int i = it.get_local_linear_id(); i < nq * IDX_HEADS * IDX_DIM / 4; i += threads)
+                    queries[i] = q4[i];
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            const auto query = [&](int i) {
+                if constexpr (Direct) return q4[i];
+                else return queries[i];
+            };
+#else
             for (int i = it.get_local_linear_id(); i < nq * IDX_HEADS * IDX_DIM / 4; i += threads)
                 queries[i] = q4[i];
             it.barrier(sycl::access::fence_space::local_space);
+#endif
             auto dot4 = [](const sycl::float4& k, const sycl::float4& q) {
                 return k.x() * q.x() + k.y() * q.y() + k.z() * q.z() + k.w() * q.w();
             };
+#ifdef STRATA_Q4_LITE
+            const int block = first + sg.get_group_linear_id();
+            if (Direct && block < bottom) {
+                // Each of the four index heads uses the original butterfly.
+                // After each of its first two steps the upper lanes carry
+                // another head, so the last two steps are shared.
+                static_assert(IDX_HEADS == 4 && lanes == 16);
+                const auto* keys = reinterpret_cast<const sycl::float4*>(pooled) + block * (IDX_DIM / 4);
+                const auto low = keys[lane], high = keys[lane + lanes];
+#pragma unroll
+                for (int qi = 0; qi < queries_count; ++qi) {
+                    float dots[IDX_HEADS];
+#pragma unroll
+                    for (int head = 0; head < IDX_HEADS; ++head) {
+                        const int q = (qi * IDX_HEADS + head) * (IDX_DIM / 4) + lane;
+                        dots[head] = dot4(low, q4[q]) + dot4(high, q4[q + lanes]);
+                    }
+#pragma unroll
+                    for (int span = 2; span; span /= 2) {
+                        const int bit = span * 4;
+                        const bool upper = lane & bit;
+#pragma unroll
+                        for (int j = 0; j < span; ++j) {
+                            const float x = dots[j], y = dots[j + span];
+                            const float other = sycl::permute_group_by_xor(sg, upper ? x : y, bit);
+                            dots[j] = (upper ? y : x) + other;
+                        }
+                    }
+#pragma unroll
+                    for (int offset = 2; offset; offset /= 2)
+                        dots[0] += sycl::permute_group_by_xor(sg, dots[0], offset);
+                    float score = 0.f;
+#pragma unroll
+                    for (int h = 0; h < IDX_HEADS; ++h) {
+                        const float v = sycl::group_broadcast(sg, dots[0], 4 * h);
+                        score += v > 0.f ? v : 0.f;
+                    }
+                    if (!lane) out[int64_t(qi) * max_blocks + block] = score;
+                }
+                return;
+            }
+            auto evaluate = [&](int qi, sycl::float4 low, sycl::float4 high) {
+                float score = 0.f;
+#pragma unroll
+                for (int head = 0; head < IDX_HEADS; ++head) {
+                    const int q = (qi * IDX_HEADS + head) * (IDX_DIM / 4) + lane;
+                    // Fold the first SIMD32 butterfly step into registers.
+                    float v = dot4(low, query(q)) + dot4(high, query(q + lanes));
+#pragma unroll
+                    for (int offset = lanes / 2; offset; offset /= 2)
+                        v += sycl::permute_group_by_xor(sg, v, offset);
+                    score += v > 0.f ? v : 0.f;
+                }
+                return score;
+            };
+            constexpr int stride = 512 * blocks_per_group;
+            for (int b = block; b <= top && b < max_blocks; b += stride) {
+#else
             for (int b = first + sg.get_group_linear_id(); b <= top && b < max_blocks;
                  b += groups * blocks_per_group) {
+#endif
                 const auto* keys = reinterpret_cast<const sycl::float4*>(pooled) + b * (IDX_DIM / 4);
                 const auto* tail = reinterpret_cast<const sycl::float4*>(dead);
                 const auto kl = b < top ? keys[lane] : sycl::float4{};
                 const auto kh = b < top ? keys[lane + lanes] : sycl::float4{};
+#ifdef STRATA_Q4_LITE
+#pragma unroll (Direct ? 8 : 1)
+                for (int qi = 0; qi < queries_count; ++qi) {
+#else
                 for (int qi = 0; qi < nq; ++qi) {
+#endif
                     const auto* step = steps + qi * kStepCount;
                     const int end = step[kStepNBid];
                     if (b > end) continue;
+#ifdef STRATA_Q4_LITE
+                    const float score = evaluate(qi, b == end ? tail[lane] : kl,
+                                                      b == end ? tail[lane + lanes] : kh);
+                    if (!lane) out[int64_t(qi) * max_blocks + b] =
+                        b == end && step[kStepNKv] % R != 0 ? score + 1e9f : score;
+#else
                     const auto low = b == end ? tail[lane] : kl;
                     const auto high = b == end ? tail[lane + lanes] : kh;
                     float score = 0.f;
@@ -2528,7 +2646,12 @@ void qwen4_decode_scores16(strata::kprof::QP queue, const float* pooled, const f
                         if (b == end && step[kStepNKv] % R != 0) score += 1e9f;
                         out[int64_t(qi) * max_blocks + b] = score;
                     }
+#endif
                 }
+#ifdef STRATA_Q4_LITE
+                // A direct launch already covers every column once.
+                if constexpr (Direct) break;
+#endif
             }
         });
     });
@@ -2591,19 +2714,232 @@ static void qwen4_prompt_scores(const float* pooled, const float* dead, const fl
             }
         });
 }
+#ifdef STRATA_Q4_LITE
+// One B70 work-group covers a query in 32 subgroups. Count live cells
+// rather than blocks. Scan the subgroup totals after one barrier. The final
+// stable scatter uses all 32 even when the histogram fits in eight.
+template<int Groups>
+__dpct_inline__ unsigned qwen4_prefix(sycl::nd_item<1> it, unsigned value, int* totals) {
+    const auto sg = it.get_sub_group();
+    const int lane = sg.get_local_linear_id(), id = sg.get_group_linear_id();
+    const unsigned local = sycl::exclusive_scan_over_group(sg, value, sycl::plus<unsigned>());
+    if (lane == 31 && id < Groups) totals[id] = sycl::bit_cast<int>(local + value);
+    it.barrier(sycl::access::fence_space::local_space);
+    const unsigned sum = lane < Groups ? sycl::bit_cast<unsigned>(totals[lane]) : 0u;
+    const auto offsets = sycl::exclusive_scan_over_group(sg, sum, sycl::plus<unsigned>());
+    return local + sycl::group_broadcast(sg, offsets, id);
+}
+
+// At most one selected block can be partial. Once the live bin has
+// at most 32 * R cells, it therefore contains at most 32 keys. Use the
+// 32 subgroups to compare those keys directly, one candidate per subgroup.
+// Only the score and the number of strictly greater cells matter here.
+// The final prefix scan below still resolves equal scores by input order.
+template<int Keys, class Weight>
+__dpct_inline__ void qwen4_cutoff(sycl::nd_item<1> it, int* bins, int& cursor, const uint32_t (&keys)[Keys],
+                                  int begin, Weight weight, int width, uint32_t& prefix, uint32_t& mask, int& above) {
+#pragma unroll
+    for (int j = 0; j < Keys; ++j) {
+        const int cells = weight(begin + j);
+        if (cells && (keys[j] & mask) == prefix) {
+            const int slot = sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                               sycl::access::address_space::local_space>(cursor).fetch_add(1);
+            bins[slot] = sycl::bit_cast<int>(keys[j]);
+            bins[32 + slot] = cells;
+        }
+    }
+    it.barrier(sycl::access::fence_space::local_space);
+    const auto sg = it.get_sub_group();
+    const int row = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
+    const int n = cursor, cells = lane < n ? bins[32 + lane] : 0;
+    // Unoccupied lanes can read their previous histogram bin. A zero
+    // weight excludes them from both counts and the tie winner.
+    const unsigned value = unsigned(bins[row]), other = unsigned(bins[lane]);
+    const unsigned pair = other > value ? unsigned(cells) : other == value ? unsigned(cells) << 16 : 0u;
+    const auto total = sycl::reduce_over_group(sg, pair, sycl::plus<unsigned>());
+    const int first = sycl::reduce_over_group(sg, cells && other == value ? lane : 32, sycl::minimum<int>());
+    const int start = above + int(total & 65535u);
+    if (!lane && row == first && start < width && start + int(total >> 16) >= width) {
+        bins[64] = sycl::bit_cast<int>(value);
+        bins[65] = start;
+    }
+    it.barrier(sycl::access::fence_space::local_space);
+    prefix = unsigned(bins[64]);
+    above = bins[65];
+    mask = ~0u;
+}
+
+
+template<int Keys, int Threads>
+__dpct_inline__ void select_live_blocks(sycl::nd_item<1> it, int* bins, const float* scores, int64_t stride,
+                                        int cells, int full, int width, int32_t* out) {
+    constexpr int threads = Threads, stripes = 8;
+    constexpr bool wide = threads == 1024 && Keys > 2;
+    constexpr int bits = wide ? 10 : 8, radix = 1 << bits, control = stripes * radix;
+    constexpr int counter = control + 3 + radix / 32;
+    const auto group = it.get_group();
+    const int query = it.get_group_linear_id(), t = it.get_local_linear_id();
+    const int per = threads == 1024 ? Keys : (full + 1 + threads - 1) / threads;
+    const int begin = t * per;
+    auto weight = [&](int b) { return b < full ? R : b == full ? cells - full * R : 0; };
+    uint32_t key[Keys];
+#pragma unroll
+    for (int j = 0; j < Keys; ++j)
+        key[j] = j < per && begin + j <= full ? order_key(scores[int64_t(query) * stride + begin + j]) : 0;
+    uint32_t prefix = 0, mask = 0;
+    int above = 0;
+    // Narrow the first histogram around one score. An interior winner resolves
+    // the high 15 or 17 bits. Restart at the top for a saturated cutoff.
+    constexpr int first_shift = threads == 1024 ? 25 - bits : 24;
+    const int center = int(order_key(scores[int64_t(query) * stride]) >> first_shift);
+    const int base = center - radix / 2;
+    bool first = threads == 1024;
+    for (int shift = first_shift; ; ) {
+#pragma unroll
+        for (int w = 0; w < control; w += threads) bins[w + t] = 0;
+        // The lowest saturated bin has no effect on the ranks above it.
+        // If no higher bin reaches the requested width, restart with all bits.
+        if (wide && first && !t) bins[control] = 0;
+        it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+        for (int j = 0; j < Keys; ++j) {
+            if (j < per && (key[j] & mask) == prefix) {
+                const int count = weight(begin + j);
+                if (count) {
+                    const int raw = int(key[j] >> shift);
+                    const unsigned digit = first ? unsigned(sycl::clamp(raw - base, 0, (radix - 1))) : unsigned(raw & (radix - 1));
+                    if (wide && first && !digit) continue;
+                    sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>(bins[(t / (threads / stripes)) * radix + digit]).fetch_add(count);
+                }
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        const int digit = (radix - 1) - t;
+        int count = 0;
+#pragma unroll
+        for (int w = 0; w < stripes; ++w)
+            if (t < radix) count += bins[w * radix + digit];
+        int before = above;
+        if constexpr (threads == 1024) before += qwen4_prefix<radix / 32>(it, count, bins + control + 3);
+        else before += sycl::exclusive_scan_over_group(group, count, sycl::plus<int>());
+        if (before < width && before + count >= width) {
+            bins[control] = digit;
+            bins[control + 1] = before;
+            // Only the final block can be partial. At most R cells
+            // means a single block. An exact fit admits the whole
+            // bin. Both can finish with the current digit mask.
+            const bool complete = count <= R || before + count == width;
+            if constexpr (threads == 1024) {
+                bins[control + 2] = complete ? 0 : count;
+                bins[counter] = 0;
+            } else {
+                bins[control + 2] = complete;
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        const int digit_selected = bins[control];
+        if (first && (digit_selected == 0 || digit_selected == (radix - 1))) {
+            // A saturated bin spans several high digits. Resolve it with a full-width pass.
+            first = false;
+            shift = 32 - bits;
+            continue;
+        }
+        prefix |= uint32_t(first ? digit_selected + base : digit_selected) << shift;
+        mask = ~0u << shift;
+        above = bins[control + 1];
+        if constexpr (threads == 1024) {
+            const int remaining = bins[control + 2];
+            if (shift == 0 || !remaining) break;
+            if (remaining <= 32 * R) {
+                qwen4_cutoff(it, bins, bins[counter], key, begin, weight, width, prefix, mask, above);
+                break;
+            }
+        } else {
+            if (shift == 0 || bins[control + 2]) break;
+        }
+        first = false;
+        shift = sycl::max(0, shift - bits);
+    }
+    int greater = 0, equal = 0;
+#pragma unroll
+    for (int j = 0; j < Keys; ++j) {
+        const int count = j < per ? weight(begin + j) : 0;
+        if ((key[j] & mask) > prefix) greater += count;
+        if ((key[j] & mask) == prefix) equal += count;
+    }
+    int ties, pos;
+    if constexpr (threads == 1024) {
+        // Both prefix counts fit in 16 bits. Scan the packed pair once
+        // and clamp the tie prefix to the available room at the cutoff.
+        static_assert(34 * 256 * R < 65536);
+        const unsigned pair = unsigned(greater) | (unsigned(equal) << 16);
+        const unsigned before = qwen4_prefix<32>(it, pair, bins);
+        const int earlier = int(before >> 16), need = width - above;
+        ties = sycl::clamp(need - earlier, 0, equal);
+        pos = int(before & 65535u) + sycl::min(earlier, need);
+    } else {
+        const int earlier = sycl::exclusive_scan_over_group(group, equal, sycl::plus<int>());
+        ties = sycl::clamp(width - above - earlier, 0, equal);
+        pos = sycl::exclusive_scan_over_group(group, greater + ties, sycl::plus<int>());
+    }
+#pragma unroll
+    for (int j = 0; j < Keys; ++j) {
+        // Keep the register tile statically indexed through the last
+        // key. A dynamic break can spill the key array on BMG.
+        const int b = begin + j, count = j < per ? weight(b) : 0;
+        int emit = 0;
+        if ((key[j] & mask) > prefix) emit = count;
+        else if ((key[j] & mask) == prefix) { emit = sycl::min(ties, count); ties -= emit; }
+        if (emit == R) {
+            const int i = b * R;
+            out[pos] = i;
+            out[pos + 1] = i + 1;
+            out[pos + 2] = i + 2;
+            out[pos + 3] = i + 3;
+            pos += R;
+        } else {
+            for (int c = 0; c < emit; ++c) out[pos++] = b * R + c;
+        }
+    }
+}
+
+template<int Keys, int Threads = 256>
+#else
 // Each 256-thread work-group selects one query. Count cells rather
 // than blocks and break ties in the original token order.
 template<int Keys>
+#endif
 void qwen4_topk(strata::kprof::QP q, const float* scores, const int32_t* steps, int queries,
                 int64_t stride, int64_t cap, int32_t* ids) {
+#ifdef STRATA_Q4_LITE
+    // There are only 1-8 queries in a resident B70 window. Use up to
+    // nine keys per lane at the largest supported capacity.
+    constexpr int threads = Threads, stripes = 8;
+    static_assert(threads == 256 || threads == 1024);
+    constexpr int subgroup = threads == 1024 ? 32 : 16;
+    constexpr int radix = threads == 1024 && Keys > 2 ? 1024 : 256;
+    constexpr int extra = threads == 1024 ? radix / 32 + 1 : 0;
+#else
     // Eight independent histogram stripes, each shared by two SIMD16 subgroups.
     constexpr int threads = 256, stripes = 8;
+#endif
     q.submit([&](sycl::handler& h) {
+#ifdef STRATA_Q4_LITE
+        sycl::local_accessor<int, 1> bins(stripes * radix + 3 + extra, h);
+#else
         sycl::local_accessor<int, 1> bins(stripes * 256 + 3, h);
+#endif
         h.parallel_for(sycl::nd_range<1>(size_t(queries) * threads, threads),
+#ifdef STRATA_Q4_LITE
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(subgroup)]] {
+#else
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+#endif
             const int query = it.get_group_linear_id(), t = it.get_local_linear_id();
+#ifndef STRATA_Q4_LITE
             const auto group = it.get_group();
+#endif
             const auto* st = steps + query * kStepCount;
             const int cells = st[kStepNKv], full = st[kStepNBid], width = st[kStepWidth];
             auto* out = ids + int64_t(query) * cap;
@@ -2611,6 +2947,15 @@ void qwen4_topk(strata::kprof::QP q, const float* scores, const int32_t* steps, 
                 for (int i = t; i < cells; i += threads) out[i] = i;
                 return;
             }
+#ifdef STRATA_Q4_LITE
+            // The captured graph uses the capacity stride even when there
+            // are few live blocks. Every lane sees the same query length.
+            auto* scratch = bins.template get_multi_ptr<sycl::access::decorated::no>().get();
+            if constexpr (threads == 1024) {
+                if (full < 2 * threads) {
+                    select_live_blocks<2, threads>(it, scratch, scores, stride, cells, full, width, out);
+                    return;
+#else
             const int per = (full + 1 + threads - 1) / threads, begin = t * per;
             auto weight = [&](int b) { return b < full ? R : b == full ? cells - full * R : 0; };
             uint32_t key[Keys];
@@ -2682,8 +3027,12 @@ void qwen4_topk(strata::kprof::QP q, const float* scores, const int32_t* steps, 
                     pos += R;
                 } else {
                     for (int c = 0; c < emit; ++c) out[pos++] = b * R + c;
+#endif
                 }
             }
+#ifdef STRATA_Q4_LITE
+            select_live_blocks<Keys, threads>(it, scratch, scores, stride, cells, full, width, out);
+#endif
         });
     });
 }
@@ -2713,8 +3062,30 @@ bool q4s_block_scores(const float* pooled, const float* dead, const float* query
     static const bool standard = !std::getenv("STRATA_SCORES_MULTI") && !std::getenv("STRATA_QSA_EARLY_EXIT") &&
                                  !std::getenv("STRATA_QSA_SCORES_TRANSPOSED");
     if (!standard || nq > MQ || stride <= 4096 || stride > 34 * 256) return false;
+#ifdef STRATA_Q4_LITE
+    auto queue = strata::kprof::kp(q, __FILE__, __func__, __LINE__);
+    auto run = [&]<int Rows>() {
+        q4s_select_detail::qwen4_decode_scores16<Rows>(queue, pooled, dead, query, steps, int(nq), stride, out);
+    };
+    if (nq <= 8 && ((qwen4_bmg::resident() && strata::kqp_b70::enabled(q->get_device())) || qwen4_bmg::partial_q4s())) {
+        switch (nq) {
+        case 1: run.template operator()<1>(); break;
+        case 2: run.template operator()<2>(); break;
+        case 3: run.template operator()<3>(); break;
+        case 4: run.template operator()<4>(); break;
+        case 5: run.template operator()<5>(); break;
+        case 6: run.template operator()<6>(); break;
+        case 7: run.template operator()<7>(); break;
+        case 8: run.template operator()<8>(); break;
+        default: return false;
+        }
+    } else {
+        run.template operator()<0>();
+    }
+#else
     q4s_select_detail::qwen4_decode_scores16(strata::kprof::kp(q, __FILE__, __func__, __LINE__), pooled, dead, query, steps,
                           int(nq), stride, out);
+#endif
     return true;
 }
 
@@ -2735,6 +3106,13 @@ bool q4s_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (bound <= 1024) q4s_select_detail::qwen4_topk<4>(q, scores, steps, int(nq), stride, cap, out);
     else if (bound <= 2048) q4s_select_detail::qwen4_topk<8>(q, scores, steps, int(nq), stride, cap, out);
     else if (bound <= 4096) q4s_select_detail::qwen4_topk<16>(q, scores, steps, int(nq), stride, cap, out);
+#ifdef STRATA_Q4_LITE
+    else if (!active_blocks && nq <= 8 &&
+             ((qwen4_bmg::resident() && strata::kqp_b70::enabled(strata::q_of(stream)->get_device())) ||
+              qwen4_bmg::partial_q4s()) &&
+             strata::q_of(stream)->get_device().get_info<sycl::info::device::max_work_group_size>() >= 1024)
+        q4s_select_detail::qwen4_topk<9, 1024>(q, scores, steps, int(nq), stride, cap, out);
+#endif
     else q4s_select_detail::qwen4_topk<34>(q, scores, steps, int(nq), stride, cap, out);
     return true;
 }

@@ -25,6 +25,7 @@ import { isProgressiveActivityUpdate } from './work-log';
 import { approvalNeeded, questionAsked, showNotice, windowInFront, workFinished } from './attention';
 import { applyGoalFrame, goalNotice, goalOf, loadGoal } from './goal';
 import { tidyAnswer } from './answer-text';
+import { downloadSessionMarkdown, sessionMarkdown } from './session-export';
 import { inWords, modelWords, readLines, sayLines, type AppLine } from './app-lines';
 import { appendText, mergeDeliverable, readDeliverable, readGroup, readSkills, upsertGroup } from './deliverables';
 import { applyPlanFrame, applyQueueFrame, loadPlan, loadQueue, planApprove, planDrafts, planNotStarted, planOf, queueMessage } from './plan';
@@ -47,7 +48,7 @@ import { observeRemote, resetRemoteHealth } from './remote-health';
 import { taskHandoverMessage, taskHandoverTitle, chatHandoverMessage, chatHandoverTitle } from './task-handover';
 import type { Task } from './tasks';
 import { stoppedLine } from './task-outcome';
-import { postWithFolderFallback } from './folder-pick';
+import { pickWorkspaceFolder } from './folder-pick';
 import { copyChatFolder, folderCopied, effectiveFolder } from './chat-folder';
 import { endPreviewDeferral } from './recovery';
 import { hydrateInitialUiResume, readUiResume, saveUiResumeSnapshot, syncDraftToResume } from './ui-resume';
@@ -200,6 +201,8 @@ export interface Prefs {
   approvalNotify: boolean;
   /** Two or more quoted passages are numbered and say who wrote them. */
   numberQuotes: boolean;
+  /** #6334: Quote writes the passage and an arrow into the message box itself, and the answer follows it; off keeps the card above the box. */
+  inlineQuotes: boolean;
   /** Saved from the first choice on: until then the default (features.ts) applies, also when it changes. */
   hideFailedTools?: boolean;
   /** Opt-in: once a day, at the start. */
@@ -256,6 +259,7 @@ const PREFS_DEFAULTS: Prefs = {
   doneSound: false,
   approvalNotify: false,
   numberQuotes: false,
+  inlineQuotes: false,
   autoUpdateCheck: false,
   lastAutoUpdateCheckAt: 0,
   autoChatTitle: false,
@@ -332,6 +336,7 @@ function loadPrefs(): Prefs {
         doneSound: parsed.doneSound === true,
         approvalNotify: parsed.approvalNotify === true,
         numberQuotes: parsed.numberQuotes === true,
+        inlineQuotes: parsed.inlineQuotes === true,
         hideFailedTools: typeof parsed.hideFailedTools === 'boolean' ? parsed.hideFailedTools : undefined,
         autoUpdateCheck: parsed.autoUpdateCheck === true,
         lastAutoUpdateCheckAt: Number.isFinite(Number(parsed.lastAutoUpdateCheckAt)) ? Number(parsed.lastAutoUpdateCheckAt) : 0,
@@ -596,7 +601,7 @@ function applyPrefs() {
   const root = document.documentElement;
   void setTranslationLanguage(state.language);
   root.lang = state.language === 'zh' ? 'zh-CN' : state.language;
-  root.dir = state.language === 'he' ? 'rtl' : 'ltr';
+  root.dir = ['he', 'ar'].includes(state.language) ? 'rtl' : 'ltr';
   const style = (name: string, value: string) => { if (value) root.style.setProperty(name, value); else root.style.removeProperty(name); };
   const mark = (name: string, value: string | false) => { if (value) root.dataset[name] = value; else delete root.dataset[name]; };
   style('--st-font', state.fontFamily && `${JSON.stringify(state.fontFamily)},system-ui,-apple-system,"Segoe UI",sans-serif`);
@@ -978,6 +983,7 @@ export function takeParked(sessionId: string, index = 0): WaitingInput | undefin
 export function setDoneSound(doneSound: boolean) { savePrefs({ doneSound }); }
 export function setApprovalNotify(approvalNotify: boolean) { savePrefs({ approvalNotify }); }
 export function setNumberQuotes(numberQuotes: boolean) { savePrefs({ numberQuotes }); }
+export function setInlineQuotes(inlineQuotes: boolean) { savePrefs({ inlineQuotes }); }
 export function setHideFailedTools(hideFailedTools: boolean) { savePrefs({ hideFailedTools }); }
 export function setAutoUpdateCheck(autoUpdateCheck: boolean) { savePrefs({ autoUpdateCheck }); }
 export function markAutoUpdateChecked(at = Date.now()) { savePrefs({ lastAutoUpdateCheckAt: at }); }
@@ -996,11 +1002,7 @@ export const CONTENT_FONT_RANGE = { min: CONTENT_FS_MIN, max: CONTENT_FS_MAX };
 
 /* -------------------------------------------------------------- workspaces */
 
-/** null: the person closed the folder chooser. */
-export async function pickWorkspace(): Promise<string | null> {
-  const res = await postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick') as { path?: string };
-  return res.path ?? null;
-}
+export const pickWorkspace = pickWorkspaceFolder;
 
 /** A window whose folder is gone goes on in the first one. */
 function applyWorkspaces(workspaces: Workspace[]) {
@@ -1518,6 +1520,10 @@ export async function setMcpTools(model: string, on: boolean) {
 
 export async function pauseServing(paused: boolean) {
   receiveServing(await api.patch<ServingState>('/api/serving', { pauseServing: paused }));
+}
+
+export async function setHotSwitchModels(on: boolean) {
+  receiveServing(await api.patch<ServingState>('/api/serving', { hotSwitchModels: on }));
 }
 
 export async function cancelRequest(id: string) {
@@ -2282,6 +2288,8 @@ export function ensureFullChat(id: string): Promise<Session | null> {
     if (!got || got.rev < sessionWriter.rev(id) || got.rev < (outstanding.get(id)?.rev ?? 0) || sessionWriter.deleting(id)) throw new Error('Chat unavailable');
     const full = inMode(fixSession(got.session));
     sessionWriter.adopt(full, got.rev, got.session);
+    recentBodies.delete(id);
+    recentBodies.add(id);
     set({ sessions: state.sessions.map(s => s.id === id ? full : s),
       historyFailures: state.historyFailures.filter(key => key !== id) });
     void askCardEnds(id);
@@ -2306,28 +2314,48 @@ function loadBeforeEdit(id: string, edit: () => void) {
   return true;
 }
 
+/** Approximate in-memory footprint of a loaded chat, including reasoning and tool payloads (ALL-07). */
+export function estimateSessionChars(s: Session): number {
+  let total = 0;
+  for (const m of s.messages) {
+    total += m.content?.length ?? 0;
+    if (m.reasoning) total += m.reasoning.length;
+    if (m.tools?.length) {
+      for (const tool of m.tools) {
+        total += (tool.result?.length ?? 0) + (tool.preview?.length ?? 0) + (tool.effect?.length ?? 0) + (tool.target?.length ?? 0) + (tool.ask?.detail?.length ?? 0);
+      }
+    }
+  }
+  return total;
+}
+
 function trimOpenedChats(active: string) {
-  if (!chatTransport.incremental?.()) return;
+  const incremental = !!chatTransport.incremental?.();
   recentBodies.delete(active);
   recentBodies.add(active);
   const rows = new Map(state.sessions.map(s => [s.id, s]));
+  const order = [...recentBodies].reverse();
+  const seen = new Set(order);
+  for (const s of state.sessions) if (!s.summary && !seen.has(s.id)) order.push(s.id);
   let left = 16_000_000, slots = 6, changed = false;
-  for (const id of [...recentBodies].reverse()) {
+  for (const id of order) {
     const s = rows.get(id);
     if (!s || s.summary) { recentBodies.delete(id); continue; }
     if (id === active || busyChat(id) || !sessionWriter.rev(id) || sessionWriter.dirty(s)
       || !sessionWriter.canEvict(id) || state.chatVersions.includes(id) || state.parked[id]?.length || s.messages.at(-1)?.interrupted) continue;
-    left -= s.messages.reduce((n, m) => n + m.content.length, 0);
-    if (left > 0 && slots-- > 0) continue;
+    left -= estimateSessionChars(s);
+    if (left > 0 && (!incremental || slots-- > 0)) continue;
     const { messages, ...meta } = s;
     const answer = [...messages].reverse().find(m => m.role === 'assistant' && !m.local);
+    const rev = sessionWriter.rev(id);
     const row: Session = { ...meta, messages: [], unloaded: true, summary: {
+      revision: rev,
       messageCount: messages.length, photoIds: messages.flatMap(m => m.photos?.map(p => p.id) ?? []),
       preview: answer?.content.slice(0, 180) ?? '', needsRecovery: false, latestFinishedAt: latestFinishedAt(messages),
       boardMessages: answer ? [{ id: answer.id, role: answer.role, content: answer.content.slice(0, 280),
         at: answer.at, error: answer.error, stopped: answer.stopped, goalEnd: answer.goalEnd, appLines: answer.appLines }] : [],
     } };
-    sessionWriter.adopt(row, sessionWriter.rev(id));
+    sessionWriter.adopt(row, rev);
     recentBodies.delete(id);
     rows.set(id, row);
     changed = true;
@@ -2911,15 +2939,11 @@ export function rewindTo(messageId: string, edit = true): string | null {
   return prompt;
 }
 
-export function exportConversation() {
-  const session = chatOf(state.activeSession);
+export function exportConversation(targetSession?: Session | null) {
+  const session = targetSession ?? chatOf(state.activeSession);
   if (!session) return;
-  const text = '# ' + session.title + '\n\n' + session.messages.map(m => '## ' + m.role + '\n\n' + (m.role === 'assistant' ? tidyAnswer(inWords(m).content) : m.content)).join('\n\n');
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
-  const a = document.createElement('a'); a.href = url; a.download = (session.title.replace(/[\\/:*?"<>|\x00-\x1f\s]+/g, ' ').trim().slice(0, 60) || tr('Chat')) + '.md';
-  document.body.append(a); a.click(); a.remove();
-  // Browsers begin to read it a moment later.
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const text = sessionMarkdown(session, m => (m.role === 'assistant' ? tidyAnswer(inWords(m).content) : m.content));
+  downloadSessionMarkdown(session, text);
 }
 
 /* ---------------------------------------------------------------- /loop
@@ -3597,6 +3621,8 @@ export async function sendMessage(text: string, options: {
           if (code === 'chat-checkpoint') {
             void flushSessions();
             pushToast('warn', tr('Could not save reply progress'), tr('Keep this window open until the reply is saved.'));
+          } else if (code === 'agent-unavailable') {
+            if (!noticed.has(code)) { noticed.add(code); pushToast('warn', 'Agent', plainFailureText(String(frame.message ?? '')).message); }
           } else if (!noticed.has(code)) { noticed.add(code); pushToast('info', 'Agent', plainFailureText(String(frame.message ?? '')).message); }
         } else if (type === 'agent-question') {
           addAgentAsk(sessionId, frame);
@@ -3890,7 +3916,7 @@ const noticed = new Set<string>();
 
 /** The host hands the answer to exactly this call; the card then follows what the Harness reports. It shows the choice at once and goes back if the host refuses. */
 const pendingAnswers = new Set<string>();
-async function answerAgentTool(sessionId: string, messageId: string, tool: ToolCall, approved: boolean, board = false, requestedAt?: number, expectedFolder?: string, forGoals = false) {
+async function answerAgentTool(sessionId: string, messageId: string, tool: ToolCall, approved: boolean, board = false, requestedAt?: number, expectedFolder?: string, forGoals = false, allowInChat = false) {
   const key = JSON.stringify([sessionId, messageId, tool.id, tool.approvalKey]);
   if (pendingAnswers.has(key)) return false;
   pendingAnswers.add(key);
@@ -3908,7 +3934,7 @@ async function answerAgentTool(sessionId: string, messageId: string, tool: ToolC
     const requestId = rowOf(sessionId, messageId)?.requestId;
     await api.post('/api/chat/approval', { sessionId, ...(requestId ? { requestId } : {}), toolId: tool.id,
       ...(tool.approvalKey ? { approvalKey: tool.approvalKey } : {}), ...(expectedFolder ? { expectedFolder } : {}),
-      decision: approved ? 'approve' : 'deny', ...(forGoals ? { forGoals } : {}), ...(requestedAt === undefined ? {} : { requestedAt }) });
+      decision: approved ? 'approve' : 'deny', ...(forGoals ? { forGoals } : {}), ...(allowInChat ? { allowInChat } : {}), ...(requestedAt === undefined ? {} : { requestedAt }) });
     if (board) transition('proposed', answered);
     return true;
   } catch (error) {
@@ -3922,7 +3948,7 @@ async function answerAgentTool(sessionId: string, messageId: string, tool: ToolC
 }
 
 /** In the example engine there is no tool behind a card: only the choice is recorded. */
-export function resolveTool(messageId: string, toolId: string, approved: boolean, sessionId = state.activeSession, shown?: ToolCall, expectedFolder?: string, forGoals = false) {
+export function resolveTool(messageId: string, toolId: string, approved: boolean, sessionId = state.activeSession, shown?: ToolCall, expectedFolder?: string, forGoals = false, allowInChat = false) {
   if (!sessionId || state.activeSession !== sessionId || state.openingChat) return;
   const session = chatOf(sessionId);
   if (!session || session.trashedAt || session.summary) return;
@@ -3931,10 +3957,15 @@ export function resolveTool(messageId: string, toolId: string, approved: boolean
     pushToast('info', tr('This request changed. Review the latest question.'));
     return;
   }
-  if (tool?.live) { if (tool.state === 'proposed') answerAgentTool(sessionId, messageId, tool, approved, false, undefined, expectedFolder, forGoals); return; }   // an ended card is not answered again
+  if (tool?.live) { if (tool.state === 'proposed') answerAgentTool(sessionId, messageId, tool, approved, false, undefined, expectedFolder, forGoals, allowInChat); return; }   // an ended card is not answered again
   patchMessages(sessionId, m => m.id !== messageId ? m : { ...m, tools: (m.tools ?? []).map(t => t.id !== toolId ? t : {
     ...t, state: approved ? 'done' : 'denied', durationMs: undefined, result: approved ? 'Approval recorded. Nothing was executed.' : 'Denied. Nothing ran.',
   }) });
+}
+
+/** G-39 (#12470): Cancel an active MCP 2.0 Task (`tasks/cancel`). */
+export async function cancelMcpTask(sessionId: string, toolId: string, taskId: string) {
+  await api.post('/api/chat/mcp-task/cancel', { sessionId, toolId, taskId });
 }
 
 /* ------------------------------------------------------------------- routes */

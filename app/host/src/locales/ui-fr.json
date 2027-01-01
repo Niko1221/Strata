@@ -112,5 +112,8 @@
  "uiRev2_36": "Connectez une URL de serveur OpenAI/Anthropic personnalisée ou locale.",
  "uiRev3_01": "Meilleur choix",
  "uiRev3_02": "Aucun paquet de moteur compatible n’a pu être téléchargé pour cet ordinateur.",
- "uiRev3_03": "Les moteurs peuvent être gérés dans l’application Strata installée."
+ "uiRev3_03": "Les moteurs peuvent être gérés dans l’application Strata installée.",
+ "uiRev3_04": "Démarrer réduit",
+ "uiRev3_05": "Lance Strata réduit dans la barre des tâches ou la zone de notification sans ouvrir la fenêtre.",
+ "uiRev3_06": "Détacher"
 }

@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { componentsDirectory } from './control-runtime.mjs';
 
 export const DEFAULT_PORT = 47831;
-export const LANGUAGES = ['en', 'zh', 'ja', 'de', 'fr', 'es', 'ru', 'pt', 'ko', 'he'];
+export const LANGUAGES = ['en', 'zh', 'ja', 'de', 'fr', 'es', 'it', 'sv', 'ru', 'pt', 'ko', 'he', 'ar'];
 export const WINDOW_DRAWING_MODES = ['auto', 'gpu', 'cpu'];
 export const DEFAULTS = Object.freeze({ port: 0, tray: false, language: 'en', windowDrawing: 'auto' });
 
@@ -34,6 +34,7 @@ export function cleanPrefs(raw) {
     windowDrawing: validWindowDrawing(value.windowDrawing) ? value.windowDrawing : 'auto',
     ...(value.windowDrawingFallback === true ? { windowDrawingFallback: true } : {}),
     ...(typeof value.autoStart === 'boolean' ? { autoStart: value.autoStart } : {}),
+    ...(typeof value.startMinimized === 'boolean' ? { startMinimized: value.startMinimized } : {}),
   };
 }
 
@@ -44,10 +45,12 @@ export function readShellPrefs(file = shellPrefsFile()) {
 /** Merge a change into the file. Throws a plain sentence for a port or windowDrawing value that cannot be used. */
 export function writeShellPrefs(patch, file = shellPrefsFile()) {
   let hasAutoStart = false;
+  let hasStartMinimized = false;
   let hasWindowDrawing = false;
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
     hasAutoStart = !!(parsed && typeof parsed === 'object' && 'autoStart' in parsed);
+    hasStartMinimized = !!(parsed && typeof parsed === 'object' && 'startMinimized' in parsed);
     hasWindowDrawing = !!(parsed && typeof parsed === 'object' && 'windowDrawing' in parsed);
   } catch { /* first write */ }
   const next = readShellPrefs(file);
@@ -70,7 +73,9 @@ export function writeShellPrefs(patch, file = shellPrefsFile()) {
     else delete next.windowDrawingFallback;
   }
   if (patch && 'autoStart' in patch) next.autoStart = patch.autoStart === true;
+  if (patch && 'startMinimized' in patch) next.startMinimized = patch.startMinimized === true;
   const keepAutoStart = next.autoStart || ('autoStart' in (patch ?? {})) || hasAutoStart;
+  const keepStartMinimized = next.startMinimized || ('startMinimized' in (patch ?? {})) || hasStartMinimized;
   const keepWindowDrawing = next.windowDrawing !== 'auto' || ('windowDrawing' in (patch ?? {})) || hasWindowDrawing;
   const disk = {
     port: next.port,
@@ -80,6 +85,7 @@ export function writeShellPrefs(patch, file = shellPrefsFile()) {
     ...(keepWindowDrawing ? { windowDrawing: next.windowDrawing } : {}),
     ...(next.windowDrawingFallback === true ? { windowDrawingFallback: true } : {}),
     ...(keepAutoStart ? { autoStart: next.autoStart === true } : {}),
+    ...(keepStartMinimized ? { startMinimized: next.startMinimized === true } : {}),
   };
   mkdirSync(dirname(file), { recursive: true });
   const temporary = `${file}.${process.pid}.tmp`;
@@ -128,7 +134,11 @@ export function createShellNotifier({ env = process.env, fetcher = fetch } = {})
       const response = await fetcher(`${base}/shell/autostart?enabled=${flag}`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000) });
       let reply = null;
       try { reply = await response.json(); } catch { /* no body */ }
-      return { updated: response.ok && reply?.updated === true, enabled: enabled === true };
+      return {
+        updated: response.ok && reply?.updated === true,
+        enabled: enabled === true,
+        ...(typeof reply?.error === 'string' && reply.error ? { error: reply.error } : {}),
+      };
     },
   };
 }
