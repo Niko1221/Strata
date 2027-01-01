@@ -941,6 +941,7 @@ struct Engine {
     }
     double vram_cap_gib = 0;        // 0 = whole GPU
     double ram_gib = -1;            // pinned host budget for cold experts, <0 = auto
+    double conv_cache_gib = 0;      // host RAM the serve conversation cache will fill after load; the pageable tier leaves it free
     float* d_xh = nullptr;          // [8, 12288] activation scratch for the int8 GEMV
     bf16* d_wscratch = nullptr;     // dequant scratch for M > 8
     size_t wscratch_elems = 0;
@@ -5538,6 +5539,7 @@ void Engine::setup_experts() {
     const uint64_t n4_local = peer ? (n4 > peer->shard_bytes(1) ? n4 - peer->shard_bytes(1) : 0) : n4;
     {
         double pageable_gib = 0.0;
+        ncx_trim_working_set(&pack);  // the pack pages read so far must not count as used RAM, also with an explicit size
         if (const char* v = std::getenv("NCX_PAGEABLE_RAM_GIB")) {
             pageable_gib = std::atof(v);
         } else if (tier.pin_bytes < n4_local && ram_gib != 0.0) {
@@ -5547,9 +5549,8 @@ void Engine::setup_experts() {
             const bool skip_uma = false;
 #endif
             if (!skip_uma) {
-                ncx_trim_working_set(&pack);
                 const double avail_now_gib = ncx_host_avail_bytes() / 1073741824.0;
-                const double pg_keep = std::getenv("NCX_RAM_KEEP_GIB") ? keep_gib : std::max(keep_gib, vision_loaded_cpu ? 6.0 : 4.0);
+                const double pg_keep = std::getenv("NCX_RAM_KEEP_GIB") ? keep_gib : std::max({keep_gib, vision_loaded_cpu ? 6.0 : 4.0, keep_gib + conv_cache_gib});
                 double pg_commit_avail = -1.0, pg_commit_total = -1.0;
                 const double pg_commit_usable = ncx_host_commit_usable_gib(vision_loaded_cpu, &pg_commit_avail, &pg_commit_total);
                 const char* tot_env = std::getenv("NCX_RAM_TOTAL_GIB");
@@ -11094,6 +11095,8 @@ static int ncx_main_impl(int argc, char** argv) {
     e.peer_share0 = peer_share0_arg;
     e.vram_cap1_gib = vram_cap1;
     e.ram_gib = ram_gib_arg;
+    // an automatic cache (-1) is sized after load from what is still free, so only an explicit size is reserved
+    if (cmd == "serve" && prefix_cache_arg != 0 && conv_cache_mib_arg > 0) e.conv_cache_gib = conv_cache_mib_arg / 1024.0;
     e.want_golden = (cmd == "golden");
     if (cmd == "image" && (vision_pack.empty() || image_path.empty() || ids_file.empty())) {
         std::fprintf(stderr, "image needs --vision, --image, --ids-file\n");
