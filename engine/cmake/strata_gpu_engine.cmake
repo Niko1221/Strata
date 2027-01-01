@@ -131,7 +131,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/hc_read.cu
       src/kernels/cuda/expert_wide.cu)
   endif()
-  if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_ENABLE_CUDA)
+  if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    # TP=2 is offered on real CUDA only.  The gfx906 compat build sets STRATA_ENABLE_CUDA, which would compile this
+    # PTX-assembly kernel for AMDGCN (invalid 'l' asm constraint, no __stwt/__ldcv); its callers (src/program/generate.cpp,
+    # include/strata/core/verify.hpp) already exclude TP=2 under STRATA_HIP_GFX906, so the file is dead code there.
     target_sources(strata_kernels PRIVATE src/kernels/cuda/tp2_comm.cu)
   endif()
   if(STRATA_ENABLE_HIP)
@@ -595,7 +598,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # v100/gdn-chunk: the chunked Volta GDN prompt recurrence.  The dispatch (src/prefill/kernels.cu) is
     # Volta-only (cc 7.0) and gated on STRATA_EXPERIMENTAL_SM60; the path itself stays opt-in (STRATA_GDN_CHUNK).
     target_sources(strata_prefill PRIVATE src/prefill/gdn_chunk.cu)
-    if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_HIP_GFX906)
+      # same gfx906 exclusion as src/kernels/cuda/tp2_comm.cu above: its callers are gated off there
       target_sources(strata_prefill PRIVATE src/prefill/tp2_prefill_q4.cu)
     endif()
   endif()
