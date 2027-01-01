@@ -93,6 +93,31 @@ int main() {
     CHECK(kv_lend_min_first(128, true, 1200, 1800) == 1800);   // grown elastic K/V: clamp at kvg_top
     CHECK(kv_lend_min_first(128, true, 32, 64) == 128);        // never relax below lend_keep floor
 
+    // Full remap after a split trim: the three empty slots are too small for the missing experts.
+    auto check_full = [](std::vector<int32_t> resident, std::vector<uint64_t> room,
+                          std::vector<uint64_t> bytes, size_t count) {
+        const auto plan = kv_full_refill(resident, room.size(), [&](int s) { return room.at(s); },
+                                        [&](int i) { return bytes.at(i); });
+        CHECK(plan.size() == count);
+        if (!count) return;
+        for (const auto& m : plan) {
+            CHECK(resident.at(m.expert) == m.src);
+            CHECK(std::find(resident.begin(), resident.end(), m.dst) == resident.end());
+            CHECK(bytes.at(m.expert) <= room.at(m.dst));
+            resident.at(m.expert) = m.dst;
+        }
+        std::sort(resident.begin(), resident.end());
+        for (size_t i = 0; i < resident.size(); ++i) CHECK(resident[i] == (int32_t) i);
+    };
+    check_full({3, 4, 5, -1, -1, -1}, {2, 2, 2, 3, 3, 3}, {2, 2, 2, 3, 3, 3}, 6);
+    check_full({1, 2, -1}, {2, 3, 4}, {2, 3, 4}, 3);  // two moves before one reload
+    check_full({1, -1}, {3, 3}, {3, 3}, 1);
+    check_full({0, 1}, {2, 3}, {2, 3}, 0);
+    check_full({0, -1}, {2}, {2, 3}, 0);  // smaller cache
+    check_full({1, -1}, {1, 3}, {2, 3}, 0);  // no feasible move
+    check_full({1, 1, -1}, {2, 2, 3}, {2, 2, 3}, 0);  // duplicate owner
+    check_full({2, -1}, {1, 3}, {1, 3}, 0);  // invalid source
+    check_full({1, -1}, {2, 3}, {0, 3}, 0);  // invalid blob
     if (failed) {
         std::fprintf(stderr, "kv_grow_rules_test: %d failed\n", failed);
         return 1;
