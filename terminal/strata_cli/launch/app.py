@@ -366,6 +366,9 @@ class Ctx:
     def invalidate_rows(self) -> None:
         self._adv = None
 
+    def guided_draft_flag(self, name: str) -> bool:
+        return self.settings.family == S.QWEN4_FAMILY and name == "--draft"
+
     def advanced_rows(self) -> list[P.Row]:
         if self._adv is not None:
             return self._adv
@@ -402,7 +405,8 @@ class Ctx:
         from strata_control import speed_switches
         gpus = list(getattr(self.computer, "gpus", None) or [])
         switches = P.switch_params(speed_switches.applicable(cfg, gpus, self.catalog.installed_backend()))
-        self._adv = P.build_rows(text, base_args, tuned_args, base_env, tuned_env, s.extra, switches)
+        rows = P.build_rows(text, base_args, tuned_args, base_env, tuned_env, s.extra, switches)
+        self._adv = [row for row in rows if not self.guided_draft_flag(row.name)]
         return self._adv
 
     def command_text(self) -> str:
