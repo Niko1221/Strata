@@ -69,6 +69,16 @@ def _parse_tool_body(header_name: str, body: str, kind: str, *, truncated: bool 
                     obj = json.loads(m.group(0))
                 except ValueError:
                     obj = None
+            if obj is None and not truncated and raw.startswith("{"):
+                # a complete call followed by stray text (the model closed one brace too many: `{"name":..,"args":{..}}}`): the
+                # greedy match above ends at the LAST brace and fails with it.  Keep the first complete object; what follows it
+                # may only be closers and blanks, so a call with real text after it is still not guessed at.
+                try:
+                    first, end = json.JSONDecoder().raw_decode(raw)
+                    if isinstance(first, dict) and not raw[end:].strip(" \t\r\n}]"):
+                        obj = first
+                except ValueError:
+                    obj = None
         if isinstance(obj, dict):
             name = str(obj.get("name") or fallback_name).strip()
             args = obj.get("args") if "args" in obj else obj.get("arguments")
@@ -200,8 +210,12 @@ class InklingDialect:
         if self.buf:
             pending, self.buf = self.buf, ""
             self._emit_typed(pending, out)
+        # #10106: close think_end/text_end on non-whitespace, leaving separator whitespace absorbed
+        if self.state in ("think_end", "text_end") and piece.strip():
+            self._close_channel_typed(out)
+            self.state = "idle"
         if is_special and piece in ALL_CHANNEL_TAGS:
-            if piece in self._tags_for():
+            if piece in self._tags_for() or self.state in ("think", "text"):
                 self._handle_tag_typed(piece, out)
             else:
                 self._emit_typed(piece, out)

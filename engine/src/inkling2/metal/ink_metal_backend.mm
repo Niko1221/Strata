@@ -159,6 +159,11 @@ public:
         return runner_.m5.active ? std::min(runner_.m5.prefill_chunk, runner_.max_batch) : 0;   // 0 = the --chunk value (default 512), as before the M5 Max work
     }
 
+    int min_prefill_tokens_per_slot() const noexcept override {
+        const int c = effective_chunk();
+        return c > 0 ? c : 512;
+    }
+
     bool supports_candidates() const noexcept override {
         return runner_.m5.active && runner_.m5.use_candidates;
     }
@@ -172,11 +177,11 @@ public:
     }
 
     int preferred_prefill_cap_with_decoders() const noexcept override {
-        return runner_.m5.active ? runner_.m5.prefill_cap_with_decoders : 0;
+        return runner_.m5.active ? runner_.m5.prefill_cap_with_decoders : 256;
     }
 
     bool supports_sampled_spec() const noexcept override {
-        return runner_.m5.active && runner_.use_dflash2;
+        return runner_.use_dflash2 && runner_.b_top128_id.handle != nullptr;
     }
 
     bool dspark_ready() const override { return runner_.use_dflash2 || runner_.use_dspark; }
@@ -249,19 +254,21 @@ public:
         }
         if (!runner_.init(cx_, mod_, par, std::max(256, opts.max_ctx), batch_cap,
                           enable_draft, opts.vision_path, "",
-                          opts.kv_dtype == KvDtype::FP8_E4M3, err)) {
+                          opts.kv_dtype == KvDtype::FP8_E4M3, err, opts.kv_dtype_auto, opts.dspark_path)) {
             return false;
         }
         {
-            const bool m5_fp8_by_itself = runner_.kv_is_fp8 && opts.kv_dtype != KvDtype::FP8_E4M3;      // the M5 Max set picked it, nobody asked
-            // The one K/V start-up line (strata/core/ink_kv_rule.hpp). Metal stores FP8 K/V in the M5 Max fast set by itself and on any GPU when `--kv fp8` is given (#6983: the
-            // K/V halves, decode costs 10-12% at 4K-16K on an M5 Max, INK-PR measurement); K8V8 / K8V4 are refused above. `--kv auto` is therefore FP8 in the M5 Max set and FP16 elsewhere.
+            const bool m5_fp8_by_itself = runner_.kv_is_fp8 && !runner_.auto_fp8_for_ctx && opts.kv_dtype != KvDtype::FP8_E4M3;
             strata::core::InkKvAutoIn ai;
-            ai.has_fp8 = m5_fp8_by_itself;
+            ai.has_fp8 = m5_fp8_by_itself || runner_.auto_fp8_for_ctx;
             ai.no_fp8_why = "Mac default";
             const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(ai);
             const strata::core::InkKvKind kk = runner_.kv_is_fp8 ? strata::core::InkKvKind::FP8 : strata::core::InkKvKind::FP16;
-            const std::string why = (opts.kv_dtype_auto && m5_fp8_by_itself) ? std::string("the opt-in M5 Max fast set stores FP8 K/V") : ao.why;
+            const std::string why = (opts.kv_dtype_auto && runner_.auto_fp8_for_ctx)
+                ? std::string("tight unified memory: FP8 K/V doubles context headroom")
+                : (opts.kv_dtype_auto && m5_fp8_by_itself)
+                    ? std::string("the opt-in M5 Max fast set stores FP8 K/V")
+                    : ao.why;
             std::string line = strata::core::ink_kv_choice_line("metal", kk, !opts.kv_dtype_auto, why);
             if (!opts.kv_dtype_auto && runner_.kv_is_fp8 && opts.kv_dtype == KvDtype::FP16)
                 line += " - --kv fp16 was given, but the M5 Max fast set stores FP8 K/V (STRATA_INK_M5MAX=0 turns the set off)";
@@ -270,6 +277,7 @@ public:
         snaps_.resize((size_t)par);
         frnn_snaps_.resize((size_t)par);
         ckpts_.assign((size_t)par, PromptCkpt{});
+        shared_ckpts_.assign((size_t)par, PromptCkpt{});
         slot_used_.assign((size_t)par, 0);
         slot_beam_depth_.assign((size_t)par, runner_.is_apple10 ? 5 : 4);
         slot_ema_gain_.assign((size_t)par, 1.15);
@@ -359,12 +367,19 @@ public:
         }
     }
 
-    bool save_prompt_checkpoint(int slot, int seq_len) override {
-        if (slot < 0 || slot >= (int)ckpts_.size() || seq_len <= 0 || seq_len > runner_.max_ctx) return false;
+    bool save_prompt_checkpoint(int slot, int seq_len) override { return save_ckpt_impl(slot, seq_len, false); }
+    bool restore_prompt_checkpoint(int slot, int seq_len) override { return restore_ckpt_impl(slot, seq_len, false); }
+    bool supports_shared_checkpoint() const override { return runner_.max_slots <= 8; }
+    bool save_shared_checkpoint(int slot, int seq_len) override { return save_ckpt_impl(slot, seq_len, true); }
+    bool restore_shared_checkpoint(int slot, int seq_len) override { return restore_ckpt_impl(slot, seq_len, true); }
+
+    bool save_ckpt_impl(int slot, int seq_len, bool shared) {
+        auto& ckpts = shared ? shared_ckpts_ : ckpts_;
+        if (slot < 0 || slot >= (int)ckpts.size() || seq_len <= 0 || seq_len > runner_.max_ctx) return false;
         const auto& c = mod_.man.c;
         const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
         const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
-        PromptCkpt& ck = ckpts_[slot];
+        PromptCkpt& ck = ckpts[slot];
         ck.valid = false;
         runner_.snapshot_slot(slot, ck.sconv);
         ck.swa_k.resize((size_t)c.n_visits);
@@ -402,9 +417,10 @@ public:
         return true;
     }
 
-    bool restore_prompt_checkpoint(int slot, int seq_len) override {
-        if (slot < 0 || slot >= (int)ckpts_.size()) return false;
-        PromptCkpt& ck = ckpts_[slot];
+    bool restore_ckpt_impl(int slot, int seq_len, bool shared) {
+        auto& ckpts = shared ? shared_ckpts_ : ckpts_;
+        if (slot < 0 || slot >= (int)ckpts.size()) return false;
+        PromptCkpt& ck = ckpts[slot];
         if (!ck.valid || ck.seq_len != seq_len) return false;
         const auto& c = mod_.man.c;
         const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
@@ -438,6 +454,79 @@ public:
 
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
         if (batch.n_tokens <= 0) return true;
+        // INK-14: Keep concurrent chats from mixing rows or falling off single-slot fast prefill kernels!
+        // When >= 2 distinct slots appear AND any slot has >= 2 tokens (mixed decode+prefill OR multi-slot prefill),
+        // split into (1) one pure-decode sub-batch (all 1-token slots) and (2) one contiguous single-slot sub-batch
+        // per multi-token prefill slot, scattering logits & taps back in exact original row order.
+        if (batch.n_tokens >= 2) {
+            std::vector<int> slot_order;
+            std::unordered_map<int, std::vector<int>> by_slot;
+            int max_per_slot = 0;
+            for (int i = 0; i < batch.n_tokens; ++i) {
+                const int s = batch.slot_ids[i];
+                auto& vec = by_slot[s];
+                if (vec.empty()) slot_order.push_back(s);
+                vec.push_back(i);
+                if ((int)vec.size() > max_per_slot) max_per_slot = (int)vec.size();
+            }
+            if (slot_order.size() >= 2 && max_per_slot >= 2) {
+                const int V = mod_.man.c.vocab_unpadded;
+                const size_t D = (size_t)mod_.man.c.hidden;
+                std::vector<int> orig_want_idx(batch.n_tokens, -1);
+                int cur_w = 0;
+                for (int i = 0; i < batch.n_tokens; ++i) if (batch.want_logits[i]) orig_want_idx[i] = cur_w++;
+                if (taps_out) {
+                    for (int t = 0; t < 4; ++t) taps_out->taps[t].assign((size_t)batch.n_tokens * D, 0.0f);
+                }
+                std::vector<std::vector<int>> groups;
+                std::vector<int> decode_idxs;
+                for (int s : slot_order) {
+                    const auto& idxs = by_slot[s];
+                    if (idxs.size() == 1) decode_idxs.push_back(idxs[0]);
+                }
+                if (!decode_idxs.empty()) groups.push_back(std::move(decode_idxs));
+                for (int s : slot_order) {
+                    auto& idxs = by_slot[s];
+                    if (idxs.size() >= 2) groups.push_back(std::move(idxs));
+                }
+                for (const auto& grp : groups) {
+                    StepBatch sub;
+                    sub.capture_taps = batch.capture_taps;
+                    sub.img_embeds = batch.img_embeds;
+                    std::vector<int> dst_want;
+                    for (int k : grp) {
+                        const bool wl = batch.want_logits[k] != 0;
+                        if (wl) dst_want.push_back(orig_want_idx[k]);
+                        sub.push(batch.slot_ids[k], batch.pos[k], batch.token_ids[k], wl, batch.img_embed_idx[k]);
+                    }
+                    std::vector<float> sub_lg;
+                    float* sub_lg_ptr = nullptr;
+                    if (logits_out && !dst_want.empty()) {
+                        sub_lg.resize(dst_want.size() * (size_t)V);
+                        sub_lg_ptr = sub_lg.data();
+                    }
+                    TapCapture sub_taps;
+                    if (!forward_batch(sub, sub_lg_ptr, taps_out ? &sub_taps : nullptr, err)) return false;
+                    if (logits_out && !dst_want.empty()) {
+                        for (size_t j = 0; j < dst_want.size(); ++j) {
+                            std::memcpy(logits_out + (size_t)dst_want[j] * V,
+                                        sub_lg.data() + j * (size_t)V,
+                                        (size_t)V * sizeof(float));
+                        }
+                    }
+                    if (taps_out) {
+                        for (int t = 0; t < 4; ++t) {
+                            for (size_t j = 0; j < grp.size(); ++j) {
+                                std::memcpy(taps_out->taps[t].data() + (size_t)grp[j] * D,
+                                            sub_taps.taps[t].data() + j * D,
+                                            D * sizeof(float));
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+        }
         // Auto-slice oversized batches or batches whose per-slot span would wrap the SWA KV ring
         // and overwrite live keys still needed by earlier queries in the same chunk.
         int slice_cap = runner_.max_batch;
@@ -465,6 +554,10 @@ public:
         }
         if (batch.n_tokens > slice_cap) {
             const int V = mod_.man.c.vocab_unpadded;
+            const size_t D = (size_t)mod_.man.c.hidden;
+            if (taps_out) {
+                for (int t = 0; t < 4; ++t) taps_out->taps[t].assign((size_t)batch.n_tokens * D, 0.0f);
+            }
             int out_row = 0;
             for (int off = 0; off < batch.n_tokens; ) {
                 // Split cleanly at slot boundaries when a multi-slot prefill batch exceeds slice_cap
@@ -492,7 +585,15 @@ public:
                     sub.push(batch.slot_ids[k], batch.pos[k], batch.token_ids[k], wl, batch.img_embed_idx[k]);
                 }
                 float* sub_lg = (logits_out && sub_want > 0) ? (logits_out + (size_t)out_row * V) : nullptr;
-                if (!forward_batch(sub, sub_lg, taps_out, err)) return false;
+                TapCapture sub_taps;
+                if (!forward_batch(sub, sub_lg, taps_out ? &sub_taps : nullptr, err)) return false;
+                if (taps_out) {
+                    for (int t = 0; t < 4; ++t) {
+                        std::memcpy(taps_out->taps[t].data() + (size_t)off * D,
+                                    sub_taps.taps[t].data(),
+                                    (size_t)take * D * sizeof(float));
+                    }
+                }
                 out_row += sub_want;
                 off += take;
             }
@@ -554,10 +655,80 @@ public:
     bool forward_batch_cand(const StepBatch& batch, CandRows& out, std::string& err) override {
         if (!supports_candidates()) return InkBackend::forward_batch_cand(batch, out, err);
         if (batch.n_tokens <= 0) { out.k = 128; out.rows = 0; out.idx.clear(); out.val.clear(); out.finite.clear(); return true; }
-        if (batch.n_tokens > runner_.max_batch) {
+        // INK-14: Split mixed decode+prefill or multi-slot prefill batches identically to forward_batch()
+        if (batch.n_tokens >= 2) {
+            std::vector<int> slot_order;
+            std::unordered_map<int, std::vector<int>> by_slot;
+            int max_per_slot = 0;
+            for (int i = 0; i < batch.n_tokens; ++i) {
+                const int s = batch.slot_ids[i];
+                auto& vec = by_slot[s];
+                if (vec.empty()) slot_order.push_back(s);
+                vec.push_back(i);
+                if ((int)vec.size() > max_per_slot) max_per_slot = (int)vec.size();
+            }
+            if (slot_order.size() >= 2 && max_per_slot >= 2) {
+                std::vector<int> orig_want_idx(batch.n_tokens, -1);
+                int n_tot_want = 0;
+                for (int i = 0; i < batch.n_tokens; ++i) if (batch.want_logits[i]) orig_want_idx[i] = n_tot_want++;
+                out.k = 128;
+                out.rows = n_tot_want;
+                out.idx.assign((size_t)n_tot_want * 128, 0);
+                out.val.assign((size_t)n_tot_want * 128, -1e38f);
+                out.finite.assign((size_t)n_tot_want, 1);
+                std::vector<std::vector<int>> groups;
+                std::vector<int> decode_idxs;
+                for (int s : slot_order) {
+                    const auto& idxs = by_slot[s];
+                    if (idxs.size() == 1) decode_idxs.push_back(idxs[0]);
+                }
+                if (!decode_idxs.empty()) groups.push_back(std::move(decode_idxs));
+                for (int s : slot_order) {
+                    auto& idxs = by_slot[s];
+                    if (idxs.size() >= 2) groups.push_back(std::move(idxs));
+                }
+                for (const auto& grp : groups) {
+                    StepBatch sub;
+                    sub.capture_taps = batch.capture_taps;
+                    sub.img_embeds = batch.img_embeds;
+                    std::vector<int> dst_want;
+                    for (int k : grp) {
+                        const bool wl = batch.want_logits[k] != 0;
+                        if (wl) dst_want.push_back(orig_want_idx[k]);
+                        sub.push(batch.slot_ids[k], batch.pos[k], batch.token_ids[k], wl, batch.img_embed_idx[k]);
+                    }
+                    CandRows sub_out;
+                    if (!forward_batch_cand(sub, sub_out, err)) return false;
+                    for (size_t j = 0; j < dst_want.size() && (int)j < sub_out.rows; ++j) {
+                        const size_t dst = (size_t)dst_want[j];
+                        std::memcpy(out.idx.data() + dst * 128, sub_out.idx.data() + j * 128, 128 * sizeof(int32_t));
+                        std::memcpy(out.val.data() + dst * 128, sub_out.val.data() + j * 128, 128 * sizeof(float));
+                        out.finite[dst] = sub_out.finite[j];
+                    }
+                }
+                return true;
+            }
+        }
+        int slice_cap = runner_.max_batch;
+        if (runner_.swa_span_cap > 0 && batch.n_tokens > runner_.swa_span_cap) {
+            std::unordered_map<int, std::pair<int, int>> slot_span;
+            for (int i = 0; i < batch.n_tokens; ++i) {
+                const int s = batch.slot_ids[i], p = batch.pos[i];
+                auto it = slot_span.find(s);
+                if (it == slot_span.end()) slot_span.emplace(s, std::make_pair(p, p));
+                else { it->second.first = std::min(it->second.first, p); it->second.second = std::max(it->second.second, p); }
+            }
+            for (const auto& kv : slot_span) {
+                if (kv.second.second >= runner_.swa_ring && (kv.second.second - kv.second.first + 1) > runner_.swa_span_cap) {
+                    slice_cap = std::min(slice_cap, runner_.swa_span_cap);
+                    break;
+                }
+            }
+        }
+        if (batch.n_tokens > slice_cap) {
             out.k = 128; out.rows = 0; out.idx.clear(); out.val.clear(); out.finite.clear();
-            for (int off = 0; off < batch.n_tokens; off += runner_.max_batch) {
-                const int take = std::min(runner_.max_batch, batch.n_tokens - off);
+            for (int off = 0; off < batch.n_tokens; off += slice_cap) {
+                const int take = std::min(slice_cap, batch.n_tokens - off);
                 StepBatch sub;
                 sub.capture_taps = batch.capture_taps;
                 sub.img_embeds = batch.img_embeds;
@@ -877,9 +1048,23 @@ public:
 
     bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
         if (img.file.empty()) return false;
-        if (!runner_.ensure_vision(err)) return false;
+        if (!runner_.ensure_vision(err)) {
+            runner_.vis.release(cx_);
+            return false;
+        }
         int ntok = 0;
-        return runner_.vis.encode_image_file(cx_, img.file, out_embeds, ntok, err);
+        const bool ok = runner_.vis.encode_image_file(cx_, img.file, out_embeds, ntok, err);
+        const uint64_t ws = cx_.recommended_working_set();
+        const uint64_t alloc = cx_.allocated();
+        const uint64_t free_ws = (ws > alloc) ? (ws - alloc) : 0;
+        const bool warm_keep = ok && (free_ws >= (uint64_t)runner_.vis.fsize + (1ull << 30));
+        if (!ok || !warm_keep) {
+            const double rel_mb = (double)runner_.vis.fsize / (1024.0 * 1024.0);
+            runner_.vis.release(cx_);
+            fprintf(stderr, "[ink_metal_vis] elastic release (reclaimed %.1f MiB, 0 MiB idle; free_ws=%.2f GiB)\n",
+                    rel_mb, (double)free_ws / 1073741824.0);
+        }
+        return ok;
     }
 
     bool selfcheck(std::string& err) override {
@@ -1012,6 +1197,101 @@ public:
         }
         cx_.free(g_x);
         cx_.free(g_y);
+        return ok && selfcheck_gguf_typed(err);
+    }
+
+    // 4. STRATA_INK_GGUF_TYPED: the per-type GGUF expert kernels give the generic kernels' output bit for bit (decode and
+    //    prompt kernels, all 8 types, split and interleaved gate/up, 7 and 20 tokens per expert).
+    bool selfcheck_gguf_typed(std::string& err) {
+        static const uint32_t kTypes[8] = {16u, 17u, 18u, 19u, 20u, 21u, 22u, 42u};
+        auto rb_of = [](uint32_t t, int K) -> size_t {
+            switch (t) {
+                case 16u: return (size_t)(K >> 8) * 66;  case 17u: return (size_t)(K >> 8) * 74;
+                case 18u: return (size_t)(K >> 8) * 98;  case 19u: return (size_t)(K >> 8) * 50;
+                case 20u: return (size_t)(K >> 5) * 18;  case 21u: return (size_t)(K >> 8) * 110;
+                case 22u: return (size_t)(K >> 8) * 82;  default:  return (size_t)(K >> 6) * 18;  // 42 Q2_0
+            }
+        };
+        constexpr size_t kCap = 8ull << 20;  // one expert's body, the largest (IQ4_NL) is 4.5 MB
+        constexpr int NT = 20, NP = 8 * NT;
+        mtl::Buffer sec4 = cx_.alloc(2 * kCap), ex = cx_.alloc(2 * sizeof(ink_metal::InkExpertDev));
+        mtl::Buffer x_in = cx_.alloc((size_t)NT * 2304 * sizeof(float)), topk = cx_.alloc((size_t)NP * sizeof(float));
+        mtl::Buffer h0 = cx_.alloc((size_t)NP * 1152 * sizeof(float)), h1 = cx_.alloc((size_t)NP * 1152 * sizeof(float));
+        mtl::Buffer y0 = cx_.alloc((size_t)NP * 2304 * sizeof(float)), y1 = cx_.alloc((size_t)NP * 2304 * sizeof(float));
+        mtl::Buffer pairs = cx_.alloc(27 * sizeof(int32_t)), uexp = cx_.alloc(2 * sizeof(int32_t));
+        mtl::Buffer uoff = cx_.alloc(2 * sizeof(int32_t)), ucnt = cx_.alloc(2 * sizeof(int32_t));
+        mtl::Buffer meta = cx_.alloc(32 * sizeof(uint32_t)), tiles = cx_.alloc(4 * sizeof(uint32_t));
+        uint64_t seed = 0x5eed6767ull;
+        for (int i = 0; i < NT * 2304; ++i) x_in.as<float>()[i] = (float)(m5_u01(seed) * 2.0 - 1.0);
+        for (int i = 0; i < NP; ++i) topk.as<float>()[i] = (float)m5_u01(seed);
+        // Expert 0: tokens 0..6 (pair 8t); expert 1: tokens 0..19 (pair 8t+1).
+        int32_t* pl = pairs.as<int32_t>();
+        for (int i = 0; i < 7; ++i) pl[i] = 8 * i;
+        for (int i = 0; i < NT; ++i) pl[7 + i] = 8 * i + 1;
+        uexp.as<int32_t>()[0] = 0; uexp.as<int32_t>()[1] = 1;
+        uoff.as<int32_t>()[0] = 0; uoff.as<int32_t>()[1] = 7;
+        ucnt.as<int32_t>()[0] = 7; ucnt.as<int32_t>()[1] = NT;
+        meta.as<uint32_t>()[0] = 2; meta.as<uint32_t>()[9] = 2;
+        uint32_t* tl = tiles.as<uint32_t>();
+        tl[0] = (0u << 16) | 7u; tl[1] = 0; tl[2] = (1u << 16) | (uint32_t)NT; tl[3] = 7;
+
+        auto run = [&](const mtl::Pipeline& p, bool gu, bool mm, mtl::Buffer& h, mtl::Buffer& y) {
+            mtl::Dispatch d;
+            d.p = &p; d.grid[0] = mm ? 36 : 144; d.grid[1] = 2; d.tg[0] = 256;
+            if (gu) {
+                std::memset(h.ptr, 0x7F, h.bytes);
+                d.args = {mtl::Arg::B(sec4), mtl::Arg::B(ex), mtl::Arg::B(x_in), mtl::Arg::B(mm ? tiles : uexp),
+                          mtl::Arg::B(uoff), mtl::Arg::B(ucnt), mtl::Arg::B(pairs), mtl::Arg::B(meta), mtl::Arg::B(h),
+                          mtl::Arg::B(sec4), mtl::Arg::B(sec4), mtl::Arg::B(sec4)};
+            } else {
+                std::memset(y.ptr, 0x7F, y.bytes);
+                d.args = {mtl::Arg::B(sec4), mtl::Arg::B(ex), mtl::Arg::B(topk), mtl::Arg::B(mm ? tiles : uexp),
+                          mtl::Arg::B(uoff), mtl::Arg::B(ucnt), mtl::Arg::B(pairs), mtl::Arg::B(meta), mtl::Arg::B(h),
+                          mtl::Arg::B(y), mtl::Arg::B(sec4), mtl::Arg::B(sec4), mtl::Arg::B(sec4)};
+            }
+            cx_.run({d});
+        };
+        const mtl::Pipeline g_gu = cx_.pipeline(runner_.lib_codecs, "ink_moe_gu_situ");
+        const mtl::Pipeline g_dn = cx_.pipeline(runner_.lib_codecs, "ink_moe_dn");
+        const mtl::Pipeline g_gum = cx_.pipeline(runner_.lib_codecs, "ink_moe_gu_mm_gen");
+        const mtl::Pipeline g_dnm = cx_.pipeline(runner_.lib_codecs, "ink_moe_dn_mm_gen");
+        bool ok = true;
+        for (int ti = 0; ti < 8 && ok; ++ti) {
+            const uint32_t t = kTypes[ti];
+            const uint32_t dn_off = (uint32_t)(32 + 2304 * rb_of(t, 2304));
+            uint8_t* raw = sec4.as<uint8_t>();
+            for (size_t i = 0; i < 2 * kCap; ++i) raw[i] = (uint8_t)(m5_splitmix64(seed) % 0x3Cu);  // finite half scales
+            for (int e = 0; e < 2; ++e) {
+                uint32_t* hd = reinterpret_cast<uint32_t*>(raw + e * kCap);
+                hd[0] = 0x47475546u; hd[1] = t; hd[2] = t; hd[3] = (uint32_t)e;  // expert 1: interleaved gate/up
+                float* sc = reinterpret_cast<float*>(hd + 4);
+                sc[0] = 0.7f; sc[1] = 1.3f; sc[2] = 0.9f;
+                ink_metal::InkExpertDev& d = ex.as<ink_metal::InkExpertDev>()[e];
+                d.body_off = e * kCap; d.dn_off = dn_off; d.gu_code = 20; d.dn_code = 20; d.chunk_idx = 0;
+            }
+            const mtl::Constants c = mtl::Constants().u(40, t);
+            const mtl::Pipeline t_gu = cx_.pipeline(runner_.lib_codecs, "ink_moe_gu_gguf", c);
+            const mtl::Pipeline t_dn = cx_.pipeline(runner_.lib_codecs, "ink_moe_dn_gguf", c);
+            const mtl::Pipeline t_gum = cx_.pipeline(runner_.lib_codecs, "ink_moe_gu_mm_gguf", c);
+            const mtl::Pipeline t_dnm = cx_.pipeline(runner_.lib_codecs, "ink_moe_dn_mm_gguf", c);
+            const struct { const mtl::Pipeline *g, *t; bool gu, mm; const char* what; } cases[4] = {
+                {&g_gu, &t_gu, true, false, "gate/up decode"}, {&g_dn, &t_dn, false, false, "down decode"},
+                {&g_gum, &t_gum, true, true, "gate/up prompt"}, {&g_dnm, &t_dnm, false, true, "down prompt"}};
+            run(g_gu, true, false, h0, y0);  // the down cases read h0
+            for (const auto& k : cases) {
+                if (k.gu) { run(*k.g, true, k.mm, h0, y0); run(*k.t, true, k.mm, h1, y1); }
+                else { run(*k.g, false, k.mm, h0, y0); run(*k.t, false, k.mm, h0, y1); }
+                const mtl::Buffer& a = k.gu ? h0 : y0;
+                const mtl::Buffer& b = k.gu ? h1 : y1;
+                if (a.as<uint32_t>()[0] == 0x7F7F7F7Fu || std::memcmp(a.ptr, b.ptr, a.bytes) != 0) {
+                    err = "metal selfcheck: per-type GGUF " + std::string(k.what) + " kernel differs from the generic one, type " +
+                          std::to_string(t);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        for (mtl::Buffer* b : {&sec4, &ex, &x_in, &topk, &h0, &h1, &y0, &y1, &pairs, &uexp, &uoff, &ucnt, &meta, &tiles}) cx_.free(*b);
         return ok;
     }
 
@@ -1181,8 +1461,10 @@ private:
     };
     void drop_ckpt(int slot) {
         if (slot >= 0 && slot < (int)ckpts_.size()) ckpts_[slot].valid = false;
+        if (slot >= 0 && slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].valid = false;
     }
     std::vector<PromptCkpt> ckpts_;
+    std::vector<PromptCkpt> shared_ckpts_;
     mtl::Context cx_;
     ink_metal::InkMetalModel mod_;
     ink_metal::InkMetalRunner runner_;

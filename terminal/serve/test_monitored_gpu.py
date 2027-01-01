@@ -83,5 +83,57 @@ class MonitoredGpu(unittest.TestCase):
             self.assertIsNone(server.monitor_backend({}, {"PATH": "/usr/bin"}))
 
 
+class TelemetryFollowsTheBackend(unittest.TestCase):
+    """#9823, the server's own wiring: which reader the Monitor's sampler is told to use.
+
+        An RTX 5060 Ti beside two Arc Pro B60, `strata launch --backend sycl --gpu 0,1`: the sampler was asked with
+        amd=False only, so gpu_reader went to NVML first and the tiles read the GeForce as GPU 0 and the SECOND Arc as
+        GPU 1. start_telemetry now passes the engine's backend, so the Arcs' own sysfs and Level Zero readings answer."""
+
+    def service(self, backend):
+        import types
+        svc = types.SimpleNamespace(telemetry=None, backend=backend, engine=None, gpu_index=0, gpu_indices=[0, 1])
+        svc._tok_s = svc._tok_s_mean = svc._prefill_tok_s_mean = lambda: 0.0
+        return svc
+
+    def sampled_cards(self, backend):
+        import serve.telemetry as tm
+        with mock.patch.object(tm, "Telemetry") as tel:
+            server.Service.start_telemetry(self.service(backend))
+            return tel.call_args.kwargs
+
+    def test_the_sycl_start_reads_the_intel_cards(self):
+        kw = self.sampled_cards("sycl")
+        self.assertEqual((kw["amd"], kw["intel"], kw["gpu_indices"]), (False, True, [0, 1]))
+
+    def test_the_other_backends_are_unchanged(self):
+        for backend, amd, intel in (("hip", True, False), ("cuda", False, False), (None, False, False), ("metal", False, False)):
+            self.assertEqual(self.sampled_cards(backend)["amd"], amd, backend)
+            self.assertEqual(self.sampled_cards(backend)["intel"], intel, backend)
+
+    def test_the_sycl_servers_own_reader_shim_takes_the_same_call(self):
+        """The SYCL port (engine/sycl/serve/server_intel.py) replaces telemetry.gpu_reader with its xe reader. It must answer to
+        the arguments the shared path calls with now, or the SYCL server's Monitor dies with a TypeError when Telemetry()
+        builds its readers - the same #9823 crash, this time inside the SYCL port that fixed it there (#2001)."""
+        import importlib.util
+        import inspect
+        path = Path(__file__).resolve().parents[2] / "engine" / "sycl" / "serve" / "server_intel.py"
+        spec = importlib.util.spec_from_file_location("strata_test_server_intel_reader", path)
+        self.assertIsNotNone(spec)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        orig, installed = telemetry.gpu_reader, None
+        try:
+            mod.install_xe_reader()
+            installed = telemetry.gpu_reader
+            self.assertEqual(set(inspect.signature(installed).parameters), {"index", "amd", "intel"},
+                             "the shim must take what serve/telemetry.py passes it")
+            with mock.patch.object(mod._XeGpu, "ok", return_value=True):      # no real driver needed
+                self.assertIsInstance(installed(0, False, True), telemetry._Intel, "the xe reader answers for the SYCL route")
+                self.assertIsInstance(telemetry.monitor_reader(0, False, None, True), telemetry._Intel, "what Telemetry() asks with")
+        finally:
+            telemetry.gpu_reader = orig
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -43,12 +43,25 @@ struct InkSyVision {
     int proj_hidden = 4096, out_hidden = 2304, pos_grid = 32;
     float ln_eps = 1e-5f;
     uint8_t* w_slab = nullptr;
+    size_t weight_bytes = 0;
     std::unordered_map<std::string, InkSyVisTensor> T;
     bool loaded = false;
 
-    ~InkSyVision() { dfree(w_slab); }
+    ~InkSyVision() { release(); }
+
+    void release() {
+        if (w_slab) {
+            try { wait(); } catch (...) {}
+            dfree_tracked(w_slab, weight_bytes);
+            w_slab = nullptr;
+        }
+        T.clear();
+        weight_bytes = 0;
+        loaded = false;
+    }
 
     bool load(const std::string& path, std::string& err) {
+        release();
         FILE* fp = std::fopen(path.c_str(), "rb");
         if (!fp) { err = "cannot open vision shard: " + path; return false; }
         uint8_t frame[4096];
@@ -91,9 +104,25 @@ struct InkSyVision {
         }
         std::fclose(fp);
 
-        w_slab = dalloc<uint8_t>(raw.size());
-        h2d(w_slab, raw.data(), raw.size());
-        wait();
+        w_slab = dalloc_try<uint8_t>(raw.size());
+        if (!w_slab) {
+            release();
+            err = "sycl vision device alloc failed (out of device memory)";
+            return false;
+        }
+        weight_bytes = raw.size();
+        try {
+            h2d(w_slab, raw.data(), raw.size());
+            wait();
+        } catch (const std::exception& e) {
+            release();
+            err = std::string("sycl vision device upload failed: ") + e.what();
+            return false;
+        } catch (...) {
+            release();
+            err = "sycl vision device upload failed";
+            return false;
+        }
         for (auto& kv : T) kv.second.dev_ptr = reinterpret_cast<const uint16_t*>(w_slab + kv.second.off);
         loaded = true;
         fprintf(stderr, "[ink_sycl_vis] loaded %s (%zu BF16 tensors, %.1f MB)\n",
@@ -116,20 +145,55 @@ struct InkSyVision {
         n_tokens = (gh / merge) * (gw / merge);
 
         const double t0 = now_s();
-        float* rgb_dev   = dalloc<float>((size_t)pad_h * pad_w * 3);
-        float* pix_dev   = dalloc<float>((size_t)Np * 1200);
-        float* pemb_dev  = dalloc<float>((size_t)Np * hidden);
-        float* x_dev     = dalloc<float>((size_t)S * hidden);
-        float* xn_dev    = dalloc<float>((size_t)S * hidden);
-        float* q_dev     = dalloc<float>((size_t)S * hidden);
-        float* k_dev     = dalloc<float>((size_t)S * hidden);
-        float* v_dev     = dalloc<float>((size_t)S * hidden);
-        float* ao_dev    = dalloc<float>((size_t)S * hidden);
-        float* proj_dev  = dalloc<float>((size_t)S * hidden);
-        float* mlp_h_dev = dalloc<float>((size_t)S * proj_hidden);
-        float* mrg_dev   = dalloc<float>((size_t)n_tokens * proj_hidden);
-        float* pin_dev   = dalloc<float>((size_t)n_tokens * proj_hidden);
-        float* out_dev   = dalloc<float>((size_t)n_tokens * out_hidden);
+        float* rgb_dev   = nullptr;
+        float* pix_dev   = nullptr;
+        float* pemb_dev  = nullptr;
+        float* x_dev     = nullptr;
+        float* xn_dev    = nullptr;
+        float* q_dev     = nullptr;
+        float* k_dev     = nullptr;
+        float* v_dev     = nullptr;
+        float* ao_dev    = nullptr;
+        float* proj_dev  = nullptr;
+        float* mlp_h_dev = nullptr;
+        float* mrg_dev   = nullptr;
+        float* pin_dev   = nullptr;
+        float* out_dev   = nullptr;
+        const size_t b_rgb   = (size_t)pad_h * pad_w * 3 * sizeof(float);
+        const size_t b_pix   = (size_t)Np * 1200 * sizeof(float);
+        const size_t b_pemb  = (size_t)Np * hidden * sizeof(float);
+        const size_t b_sh    = (size_t)S * hidden * sizeof(float);
+        const size_t b_mlph  = (size_t)S * proj_hidden * sizeof(float);
+        const size_t b_mrg   = (size_t)n_tokens * proj_hidden * sizeof(float);
+        const size_t b_out   = (size_t)n_tokens * out_hidden * sizeof(float);
+        auto free_all_act = [&]() {
+            dfree_tracked(rgb_dev, b_rgb); dfree_tracked(pix_dev, b_pix); dfree_tracked(pemb_dev, b_pemb);
+            dfree_tracked(x_dev, b_sh); dfree_tracked(xn_dev, b_sh);
+            dfree_tracked(q_dev, b_sh); dfree_tracked(k_dev, b_sh); dfree_tracked(v_dev, b_sh);
+            dfree_tracked(ao_dev, b_sh); dfree_tracked(proj_dev, b_sh);
+            dfree_tracked(mlp_h_dev, b_mlph); dfree_tracked(mrg_dev, b_mrg);
+            dfree_tracked(pin_dev, b_mrg); dfree_tracked(out_dev, b_out);
+        };
+        rgb_dev   = dalloc_try<float>((size_t)pad_h * pad_w * 3);
+        pix_dev   = dalloc_try<float>((size_t)Np * 1200);
+        pemb_dev  = dalloc_try<float>((size_t)Np * hidden);
+        x_dev     = dalloc_try<float>((size_t)S * hidden);
+        xn_dev    = dalloc_try<float>((size_t)S * hidden);
+        q_dev     = dalloc_try<float>((size_t)S * hidden);
+        k_dev     = dalloc_try<float>((size_t)S * hidden);
+        v_dev     = dalloc_try<float>((size_t)S * hidden);
+        ao_dev    = dalloc_try<float>((size_t)S * hidden);
+        proj_dev  = dalloc_try<float>((size_t)S * hidden);
+        mlp_h_dev = dalloc_try<float>((size_t)S * proj_hidden);
+        mrg_dev   = dalloc_try<float>((size_t)n_tokens * proj_hidden);
+        pin_dev   = dalloc_try<float>((size_t)n_tokens * proj_hidden);
+        out_dev   = dalloc_try<float>((size_t)n_tokens * out_hidden);
+        if (!rgb_dev || !pix_dev || !pemb_dev || !x_dev || !xn_dev || !q_dev || !k_dev ||
+            !v_dev || !ao_dev || !proj_dev || !mlp_h_dev || !mrg_dev || !pin_dev || !out_dev) {
+            free_all_act();
+            err = "sycl vision out of device memory for activations";
+            return false;
+        }
 
         h2d(rgb_dev, h_rgb, (size_t)pad_h * pad_w * 3 * sizeof(float));
 
@@ -334,9 +398,7 @@ struct InkSyVision {
         fprintf(stderr, "[ink_sycl_vis] encoded %dx%d -> %d tokens in %.1f ms (SYCL SG16)\n",
                 pad_w, pad_h, n_tokens, (now_s() - t0) * 1e3);
 
-        dfree(rgb_dev); dfree(pix_dev); dfree(pemb_dev); dfree(x_dev); dfree(xn_dev);
-        dfree(q_dev); dfree(k_dev); dfree(v_dev); dfree(ao_dev); dfree(proj_dev);
-        dfree(mlp_h_dev); dfree(mrg_dev); dfree(pin_dev); dfree(out_dev);
+        free_all_act();
         return true;
     }
 

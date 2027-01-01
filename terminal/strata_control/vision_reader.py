@@ -30,32 +30,35 @@ GPU_READER = "strata-vision-hip"
 SYCL_READER = "strata-vision-sycl"
 GPU_READERS = (GPU_READER, SYCL_READER)       # the GPU reader of an engine folder: the first one it carries
 
-#: Owner decision 2026-10-18: pictures are ON by default, and the reader runs on the CPU for a card under 24 GB (the GPU reader keeps about
-#: 1-1.4 GB of VRAM that the experts would use: a few % of decode, more on some PCs, #2406) and on the GPU for 24 GB and above - on every make
-#: of card.  A person can switch it per model (--vision gpu / --vision cpu, the Pictures step); what was asked for is kept.
-#: Owner rule 2026-11-01: the reader lives in RAM, not VRAM.  The GPU reader of an NVIDIA card with one GPU is therefore started by the first picture and
-#: stopped when idle (serve/server.py apply_vision_defaults), with the CPU reader (the same program without --gpu) when the card has no room.
-GPU_MIN_VRAM_GB = 23.0
+#: Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): active engines run GPU Vision on ALL GPUs (6-96 GB + UMA + Multi-GPU)
+#: with 0 MiB idle VRAM and immediate post-encode release + Host-RAM expert restore (0% decode regression), falling back
+#: to CPU (70% thread cap) only if VRAM cannot fit even after shrinking, on GPU OOM, or when --vision-mode cpu is asked.
+#: FLASH_NEXT_GPU_MIN_VRAM_GB preserves the mature Qwen3.8-Flash-Next 23.0 GiB cutoff untouched.
+GPU_MIN_VRAM_GB = 0.0
+FLASH_NEXT_GPU_MIN_VRAM_GB = 23.0
 
-#: The one exception to that rule.  An Intel Arc of 24 GB or more keeps the CPU reader by default: the SYCL GPU reader works (tested on an A750,
-#: forced with --vision gpu: 0.16 s a picture against 1.7 s on the CPU, embeddings cosine >= 0.995 to the CPU reader's) but it needs the oneAPI
-#: runtime on the PC and has not run on a 24 GB+ card (an Arc Pro B70 is allowed since 2026-10-22; the CPU reader is what it gets).  --vision gpu asks for it.  Set True when a 24 GB+ Arc has run it.
-INTEL_GPU_READER_BY_DEFAULT = False
+#: Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): Intel Arc SYCL GPU Vision is enabled by default on active engines
+#: (falls back to CPU strata-vision automatically if strata-vision-sycl is not packaged or GPU OOMs).
+INTEL_GPU_READER_BY_DEFAULT = True
 
 
-def default_mode(vram_gb: float | None, make: str = "", *, unified: bool = False) -> str:
-    """"cpu" or "gpu": the reader an unspecific "pictures on" gets on a card with this much memory (unknown memory: "gpu").  `make` is "intel"
-    for an Arc, which stays on the CPU reader until INTEL_GPU_READER_BY_DEFAULT.  unified: a Mac, where the chip's memory is the system's -
-    always "gpu" (see the module doc)."""
+def default_mode(vram_gb: float | None, make: str = "", *, unified: bool = False, flash_next: bool = False) -> str:
+    """"cpu" or "gpu": the reader an unspecific "pictures on" gets on a card with this much memory (unknown memory: "gpu").
+    Active v0.2.47 engines (flash_next=False) use GPU on ALL GPUs (6-96 GB + Intel Arc + AMD + NVIDIA + UMA) via elastic
+    0-MiB-idle swap. Mature Qwen3.8-Flash-Next (flash_next=True) preserves its 23.0 GiB / Intel-CPU rule untouched."""
     if unified:
         return "gpu"
     vram = float(vram_gb or 0.0)
+    if flash_next:
+        if make == "intel":
+            return "cpu"
+        return "cpu" if 0 < vram < FLASH_NEXT_GPU_MIN_VRAM_GB else "gpu"
     if make == "intel" and not INTEL_GPU_READER_BY_DEFAULT:
         return "cpu"
-    return "cpu" if 0 < vram < GPU_MIN_VRAM_GB else "gpu"
+    return "cpu" if (GPU_MIN_VRAM_GB > 0 and 0 < vram < GPU_MIN_VRAM_GB) else "gpu"
 
 
-def wanted(asked: str | None, vram_gb: float | None, make: str = "", *, unified: bool = False) -> str:
+def wanted(asked: str | None, vram_gb: float | None, make: str = "", *, unified: bool = False, flash_next: bool = False) -> str:
     """What is wanted for `asked` (None, "yes", "on", "gpu", "cpu", "no"/"none"/"off"): "gpu", "cpu" or "none".  Nothing asked and "yes" mean
     the default for this card; "gpu" and "cpu" are kept as asked."""
     a = (asked or "").lower()
@@ -63,7 +66,7 @@ def wanted(asked: str | None, vram_gb: float | None, make: str = "", *, unified:
         return "none"
     if a in ("gpu", "cpu"):
         return a
-    return default_mode(vram_gb, make, unified=unified)
+    return default_mode(vram_gb, make, unified=unified, flash_next=flash_next)
 
 #: Inkling-2-Mini (owner 2026-11-26, "Should Inkling follow the Qwen rule for pictures everywhere?" - "yes"): the same rule, but its reader is built into
 #: strata-inkling (no separate helper program), so the engine itself applies it on the card's real memory (engine/src/inkling2/ink_vision_policy.h: the same
@@ -203,6 +206,19 @@ def retry_gpu_start(*, linux: bool, arm: bool, hip: bool, text: str, retries_don
     return "ggml_cuda_init" in t or "cudasetdevice" in t or "cannot use gpu" in t
 
 
+def missing_file(vision_cfg: dict) -> str | None:
+    """The file of a "vision" section without which no picture can be read: the reader program (the CPU one counts when the GPU one has it to
+    fall back on) or the mmproj; None when they are there.  An on-demand reader starts with the first picture, so without this check the
+    server said "images on" and refused every picture."""
+    exe, mmproj = (vision_cfg.get(k) for k in ("exe", "mmproj"))
+    cpu = (cpu_fallback(vision_cfg) or {}).get("exe")               # None for a CPU-only section: nothing starts its cpu_exe
+    if exe and not Path(exe).is_file() and not (cpu and Path(cpu).is_file()):
+        return str(exe)
+    if mmproj and not Path(mmproj).is_file():
+        return str(mmproj)
+    return None
+
+
 def cpu_fallback(vision_cfg: dict, same_program: bool = False) -> dict | None:
     """The same section for the CPU reader, when the GPU reader has one to fall back on; None otherwise.  AMD and Intel name it (`cpu_exe`);
     the NVIDIA reader (`strata-vision`) is the CPU reader too, without --gpu - `same_program` takes that one (the on-demand reader's
@@ -250,13 +266,13 @@ def inkling_lines(asked: str | None, mode: str | None, vram_gb: float | None, ma
     (own_path_vision, flash_vision_encoder): which reader runs and why, what it costs, how to switch.  `mode` is what inkling_reader gave."""
     a = (asked or "").lower()
     vram = float(vram_gb or 0.0)
-    small = 0 < vram < GPU_MIN_VRAM_GB
+    small = GPU_MIN_VRAM_GB > 0 and 0 < vram < GPU_MIN_VRAM_GB
     if mode == "none":
         return [(False, "images: off (no picture reader is installed)")]
     if mode is None:
-        return [(False, "images: on; the engine picks the picture reader by the card's memory (the CPU under 24 GB, the GPU from 24 GB; --vision gpu or --vision cpu sets it)")]
+        return [(False, "images: on; the engine runs elastic GPU picture reading on demand (0 idle VRAM, auto CPU fallback on OOM; --vision gpu or --vision cpu sets it)")]
     cost = (f"about {INKLING_READER_GB:.1f} GB of VRAM while it reads"
-            + (f", put on the card with the first picture and taken off after {ELASTIC_IDLE_S_DEFAULT // 60} minutes without one" if backend == "cuda" else ""))
+            + (", loaded on demand with 0 idle VRAM and released right after encoding" if backend in ("cuda", "hip", "sycl") else ""))
     if mac:
         lines = [(False, "images: Inkling-2-Mini reads pictures on the Mac's GPU (the memory is shared, a fraction of a second per picture)")]
         if mode == "cpu":

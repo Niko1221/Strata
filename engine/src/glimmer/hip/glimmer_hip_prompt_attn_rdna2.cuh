@@ -52,9 +52,14 @@ __device__ __forceinline__ void wsync() {
 // lane ^ M in registers: DPP row_xmask inside 16 lanes, permlanex16 across (a shuffle would go through the LDS crossbar)
 template <int M> __device__ __forceinline__ float lane_x(float v) {
 #if GLIMMER_PA_RDNA2
+#if defined(_WIN32)
+    if constexpr (M == 16) return __shfl_xor(v, 16, 32);
+    else return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(__builtin_bit_cast(int, v), __builtin_bit_cast(int, v), 0x160 | M, 0xF, 0xF, false));
+#else
     const int i = __builtin_bit_cast(int, v);
     if constexpr (M == 16) return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(i, i, 0x76543210, 0xfedcba98, false, false));
     else return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(i, i, 0x160 | M, 0xF, 0xF, false));
+#endif
 #else
     return __shfl_xor_sync(0xffffffffu, v, M);
 #endif

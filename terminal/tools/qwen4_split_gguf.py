@@ -27,10 +27,11 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
     (token_embd.weight is checked to be exactly 2-D), and a trailing 1 adds no bytes, so the output is the
     same data with the shapes trimmed.
 
-    python tools/qwen4_split_gguf.py --gguf model-00001-of-00002.gguf --out model-trunk40.gguf
+    python tools/qwen4_split_gguf.py --gguf model-00001-of-00003.gguf --out model-trunk40.gguf
 
-The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
-`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.  It is written as
+When the input is a numbered first shard, the tool reads every sibling shard needed to complete the model.  The output is a normal
+single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted); `--ple-gguf` continues to point at the
+file holding the PLE table (shard 2 for the published split files, shard 1 for a single-file bundle).  It is written as
 `<out>.part` and renamed to `<out>` once whole, so a run stopped part way never leaves a short file under the name
 setup reuses.
 """
@@ -157,6 +158,38 @@ def trimmed(data: np.ndarray, dims, tensor_type) -> np.ndarray:
     return data.reshape(shape)
 
 
+def _split_paths(src: Path) -> list[Path]:
+    """The sibling paths of a numbered first shard, or just `src` for an ordinary file."""
+    m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", src.name)
+    if not m:
+        return [src]
+    total = int(m.group(2))
+    if total < 2:
+        return [src]
+    prefix = src.name[:m.start()]
+    return [src.with_name(f"{prefix}-{i:05d}-of-{total:05d}.gguf") for i in range(1, total + 1)]
+
+
+def _field(reader, key: str, default=None):
+    field = reader.fields.get(key)
+    return field.contents() if field is not None else default
+
+
+def _check_split(readers) -> str | None:
+    """Check the split keys before combining tensors from sibling files."""
+    if len(readers) < 2:
+        return None
+    count = len(readers)
+    total = _field(readers[0], "split.tensors.count")
+    for index, reader in enumerate(readers):
+        if (_field(reader, "split.count") != count or _field(reader, "split.no") != index
+                or (total is not None and _field(reader, "split.tensors.count") != total)):
+            return f"split shard {index + 1} does not declare split.count={count}, split.no={index} and a consistent tensor count"
+    if total is not None and sum(len(reader.tensors) for reader in readers) != total:
+        return f"the {count} shards do not contain split.tensors.count={total} tensors"
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
@@ -165,6 +198,10 @@ def main() -> int:
                     help="write IQ1_S routed-expert tensors as IQ1_M with the same values (for engine builds without IQ1_S expert kernels)")
     a = ap.parse_args()
     src = Path(a.gguf)
+    paths = _split_paths(src)
+    if len(paths) > 1 and paths[0] != src:
+        print("choose shard 1 of the model; its name finds the other shards")
+        return 1
     r = gguf.GGUFReader(str(src))
     meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
     arch = meta.get("general.architecture")
@@ -177,12 +214,63 @@ def main() -> int:
     trunk = block_count - n_mtp
     if n_mtp <= 0:
         print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
+
+    split_count = int(meta.get("split.count") or 0)
+    declared = meta.get("split.tensors.count")
+    first_names = {t.name for t in r.tensors}
+    first_layers = {int(m.group(1)) for name in first_names if (m := re.match(r"^blk\.(\d+)\.", name))}
+    first_missing = [i for i in range(trunk) if i not in first_layers] if trunk >= 4 else []
+    # Deduplicated 2-shard Qwen4 GGUF catalog builds hold all trunk+MTP+core tensors in shard 1 and
+    # ONLY the shared per_layer_token_embd.weight in shard 2 (stored under a canonical shard-2 name
+    # and skipped by this tool anyway). Only require sibling shards when trunk/core tensors are missing
+    # or shard 2+ holds more than that single skipped PLE tensor (#12639 follow-up).
+    ple_only_in_shard2 = (
+        split_count == 2
+        and not first_missing
+        and "per_layer_token_embd.weight" not in first_names
+        and declared is not None
+        and int(declared) == len(r.tensors) + 1
+        and (
+            trunk < 4
+            or (
+                {"token_embd.weight", "output.weight"} <= first_names
+                and bool({"output_norm.weight", "output_hc_norm.weight"} & first_names)
+            )
+        )
+    )
+    need_siblings = split_count > 1 and not ple_only_in_shard2 and bool(
+        first_missing or (declared is not None and int(declared) > len(r.tensors)))
+    readers = [r]
+    if need_siblings:
+        missing = [path for path in paths[1:] if not path.is_file()]
+        if len(paths) == 1 or missing:
+            print("this file has %d parts, join them first (missing %s)"
+                  % (split_count or len(paths), ", ".join(path.name for path in (missing or paths[1:])) or "siblings"))
+            return 1
+        try:
+            readers.extend(gguf.GGUFReader(str(path)) for path in paths[1:])
+        except (OSError, ValueError) as exc:
+            print("could not read model shards: %s" % exc)
+            return 1
+        tensors = [t for reader in readers for t in reader.tensors]
+        problem = _check_split(readers)
+        if problem:
+            print(problem)
+            return 1
+        seen = set()
+        for tensor in tensors:
+            if tensor.name in seen:
+                print("%s: duplicate tensor %s" % (src.name, tensor.name))
+                return 1
+            seen.add(tensor.name)
+    else:
+        tensors = r.tensors
+
     # #8110: refuse a partial multi-part split shard whose trunk layers were cut across multiple files
     if trunk >= 4:
-        seen_layers = {int(m.group(1)) for t in r.tensors if (m := re.match(r"^blk\.(\d+)\.", t.name))}
+        seen_layers = {int(m.group(1)) for t in tensors if (m := re.match(r"^blk\.(\d+)\.", t.name))}
         missing_layers = [i for i in range(trunk) if i not in seen_layers]
         if missing_layers:
-            split_count = int(meta.get("split.count") or 0)
             if split_count > 1:
                 print("this file has %d parts, join them first (missing trunk layers %s)"
                       % (split_count, ", ".join(str(x) for x in missing_layers[:6])))
@@ -213,7 +301,7 @@ def main() -> int:
             val = list(val)[:trunk]
         w.add_key_value(key, val, vtype, subtype)
 
-    for t in r.tensors:
+    for t in tensors:
         if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
             continue
         data = t.data

@@ -67,11 +67,13 @@ export function noteLine(code: string | null, cards: RoleCard[]): string {
  * Main / Helper / Off for every graphics card (the mockup GpuRoles-mockup.html). One click changes a role; "Back to recommended" restores the
  * recommendation. Every usable selection needs exactly one Main GPU.
  */
-export function GpuRoles({ cards, roles, custom, recommendedRoles, vendor, onChange, onBack, memoryGb, ramGb, vramGb, spillGb = 0, disabled = false, usedBy }: {
+export function GpuRoles({ cards, roles, custom, savedConflict = false, recommendedRoles, vendor, onChange, onBack, memoryGb, ramGb, vramGb, spillGb = 0, disabled = false, usedBy }: {
   cards: RoleCard[];
   roles: Roles;
   /** The person changed a role: "Your choice", and "Back to recommended" is offered. */
   custom: boolean;
+  /** The saved card list overrides different saved roles until a new choice is loaded. */
+  savedConflict?: boolean;
   /** The roles Strata recommends (the tags and "Back to recommended" use them); the pure recommendation when not given. */
   recommendedRoles?: Roles;
   vendor?: string | null;
@@ -111,9 +113,13 @@ export function GpuRoles({ cards, roles, custom, recommendedRoles, vendor, onCha
   return <div className="gpuroles" aria-labelledby={titleId} data-custom={custom}>
     <div className="gpuroles__head">
       <span className="native-choice__label" id={titleId}>{tr('Graphics cards')}</span>
-      {custom ? <button type="button" className="gpuroles__link" disabled={disabled} onClick={back}>{tr('Back to recommended')}</button> : null}
+      {custom || savedConflict ? <button type="button" className="gpuroles__link" disabled={disabled} onClick={back}>{tr('Back to recommended')}</button> : null}
     </div>
-    {lst.length > 0 && <div className="gpuroles__reco">
+    {savedConflict ? <div className="gpuroles__note gpuroles__note--warn" role="status">
+      <Icon name="warning" size={16}/>
+      <p><strong>{tr('Saved settings')} · <code>gpu ≠ gpu_roles</code></strong><br/>
+        {tr('Strata will use your {0}.', [cards.filter(c => lst.includes(c.index)).map(gpuLabel).join(', ')])}</p>
+    </div> : lst.length > 0 && <div className="gpuroles__reco" data-custom={custom}>
       <Icon name="bolt" size={18}/>
       <p><strong>{tr(custom ? 'Your choice.' : 'Recommended.')}</strong> {recommendationLine(cards, vendor, memoryGb, roles)}</p>
     </div>}

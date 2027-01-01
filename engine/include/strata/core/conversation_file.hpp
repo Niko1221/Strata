@@ -1,9 +1,9 @@
 // On-disk persistence of a conversation's state (SavedConversation): one file holding the running state, the
 // checkpoints the caller passes (the engine passes only the deepest one), every QSA layer's authoritative K/V and
-// the draft layer's K/V.  Pure host code: no CUDA.  Format v1 and the fail-closed read order are in
-// docs/DETAILS.md (Session files).
+// the draft layer's K/V.  Pure host code: no CUDA.  Formats v1 (no stage section) and v3 (a layer split) and the
+// fail-closed read order are in docs/DETAILS.md (Session files).
 //
-// Format v1 is little-endian, with fixed-width integers and IEEE-754 floats; a big-endian build is refused at
+// Both are little-endian, with fixed-width integers and IEEE-754 floats; a big-endian build is refused at
 // compile time.  The hashes detect accidental corruption; they do not authenticate a file: restore trusted files only.
 #pragma once
 
@@ -161,7 +161,19 @@ struct SessionWriteOptions {
     SessionPhase phase;
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
+#if defined(STRATA_Q4_LITE)
+    // tests: replaces the free-space query of the preflight (false: the query failed)
+    std::function<bool(const std::string& path, uint64_t& available)> free_space;
+#endif
 };
+
+#if defined(STRATA_Q4_LITE)
+// The preflight of `options.min_free_bytes` (0: no check, true): the disk holding `path` has `need` bytes plus the
+// reserve free.  False (with `error`, and the reason in `*kind`) when it has not or cannot be read.  `*available`: what was read.
+// `freed`: bytes the caller deletes before it writes, counted as free.
+bool session_space_ok(const std::string& path, uint64_t need, const SessionWriteOptions& options, std::string& error,
+                      SessionError* kind = nullptr, uint64_t* available = nullptr, uint64_t freed = 0);
+#endif
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
 // mode 0600 on POSIX), flushes it, renames it over `path` and, on POSIX, flushes the folder (Windows has no folder
@@ -186,6 +198,15 @@ struct SessionKvSource {
 };
 // `meta` carries everything but the K/V (meta.kv must be empty); `kv` supplies the layers in order.
 bool session_file_write(const std::string& path, const SavedConversation& meta, const std::vector<SessionKvSource>& kv,
+                        const SessionFileIdentity& id, size_t& bytes, std::string& error,
+                        const SessionWriteOptions& options = {}, SessionStatus* status = nullptr);
+
+// A multi-GPU (format-v3) save: `meta.stage_images` holds the later stages, and `kv_stages` supplies the K/V for
+// each stage in order - kv_stages[0] for stage 0, kv_stages[k+1] for meta.stage_images[k].  Its length must equal
+// meta.stage_images.size() + 1; a mismatch is refused rather than silently truncating a stage.  Each meta.kv and
+// meta.stage_images[k].kv must be empty (the K/V comes only from kv_stages).
+bool session_file_write(const std::string& path, const SavedConversation& meta,
+                        const std::vector<std::vector<SessionKvSource>>& kv_stages,
                         const SessionFileIdentity& id, size_t& bytes, std::string& error,
                         const SessionWriteOptions& options = {}, SessionStatus* status = nullptr);
 
@@ -216,10 +237,19 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
 // these limits BEFORE its array is allocated; the defaults accept whatever the payload can hold.  The engine sets all
 // of them from its runtime (conversation_session_read_limits), and then the file size is bounded too.
 struct SessionReadLimits {
+    // Per-stage bounds for a format-v3 file's later stages (stage_images).  Stage 0 is bounded by the top-level
+    // fields above; each later stage k (0-based into stage_limits) is bounded by its own block here.  A stage past
+    // the end of the list is bounded by the payload only.
+    struct SessionStageLimits {
+        std::pair<int64_t, int64_t> layer_range{};   // this stage's [lo, hi): a file with another range is refused
+        std::array<uint64_t, 5> max_state_bytes{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+        std::vector<std::array<uint64_t, 5>> max_kv_bytes;   // per K/V layer this stage owns (no draft for a later stage)
+    };
     uint64_t max_file_bytes = UINT64_MAX;
     uint64_t max_tokens = UINT64_MAX;       // token and image counts of the live state and of each checkpoint
     uint64_t max_checkpoints = UINT64_MAX;
     uint64_t max_kv_layers = UINT64_MAX;
+    uint64_t max_stages = UINT64_MAX;       // the number of later stages (stage_images) a v3 file may hold
     // the runtime's geometry and layer range: a file with others is refused before its state arrays are read
     std::optional<std::array<int64_t, 18>> geometry;
     std::optional<std::pair<int64_t, int64_t>> layer_range;
@@ -228,6 +258,9 @@ struct SessionReadLimits {
     // per K/V layer (the QSA layers, then the draft): the most bytes of each part (k, v, k_scale, v_scale, pooled).
     // A layer past the end of the list is bounded by the payload only.
     std::vector<std::array<uint64_t, 5>> max_kv_bytes;
+    // per later stage (0-based): its layer range, running-state bounds and per-K/V-layer bounds.  A stage past the
+    // end of the list is bounded by the payload only.
+    std::vector<SessionStageLimits> stage_limits;
     // the RAM PREFLIGHT: asked once the header and identity match and before any payload allocation, with what the
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;

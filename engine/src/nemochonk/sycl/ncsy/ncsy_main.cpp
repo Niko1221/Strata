@@ -1109,13 +1109,16 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--pool-gib") o.pool_gib = std::atof(nx().c_str());
         else if (a == "--prefix-cache") so.prefix_cache = std::atoi(nx().c_str()) != 0;
         else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
-        else if (a == "--dmtp5") { o.dmtp5 = nx(); o.spec = true; spec_set = true; }
+        else if (a == "--parallel") o.parallel = std::max(1, std::min(Engine::kMaxParallel, std::atoi(nx().c_str())));
+        else if (a == "--dmtp5") { o.dmtp5 = nx(); if (!spec_set) o.spec = true; spec_set = true; }
         else if (a == "--spec") { o.spec = std::atoi(nx().c_str()) != 0; spec_set = true; }
+        else if (a == "--vision") o.vision = nx();
+        else if (a == "--vision-mode") o.vision_gpu = (nx() == "gpu");
         else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--prof") o.prof = true;
         else {
-            // flags of the CUDA engine that this one has no use for (vision, drafter, second card, CPU experts ...): accepted and ignored, said on stderr
+            // flags of the CUDA engine that this one has no use for (drafter flags beyond --dmtp5/--spec, second card, CPU experts ...): accepted and ignored, said on stderr
             std::string val;
             if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) val = argv[++i];
             std::fprintf(stderr, "[ncsy] ignoring %s %s (not used by the SYCL engine)\n", a.c_str(), val.c_str());
@@ -1131,9 +1134,27 @@ static int strata_entry(int argc, char** argv) {
         if (!found.empty()) { o.dmtp5 = found; o.spec = true; std::fprintf(stderr, "[ncsy] auto-detected drafter %s (DMTP-5 ON by default; pass --spec 0 to disable)\n", found.c_str()); }
     }
     try {
+        auto gpus = Engine::enumerate_l0_gpus();
+        if (gpus.size() >= 2 && std::getenv("NCSY_SINGLE_GPU") == nullptr) {
+            const int split = std::getenv("NCSY_SPLIT") ? std::atoi(std::getenv("NCSY_SPLIT")) : 20;
+            Opts o0 = o; o0.dev_idx = 0; o0.layer_begin = 0; o0.layer_end = split; o0.spec = false; o0.dmtp5.clear();
+            o0.alloc_rb = (o.spec && !o.dmtp5.empty());
+            Opts o1 = o; o1.dev_idx = 1; o1.layer_begin = split; o1.layer_end = 40;
+            Engine E0(gpus[0], 0, 0, split);
+            Engine E1(gpus[1], 1, split, 40);
+            std::fprintf(stderr, "[ncsy] dual-GPU layer split: GPU0 %s [0..%d), GPU1 %s [%d..40)\n",
+                         gpus[0].get_info<sycl::info::device::name>().c_str(), split,
+                         gpus[1].get_info<sycl::info::device::name>().c_str(), split);
+            E0.load(o0);
+            E1.load(o1);
+            const int eff_slots = std::min(E0.num_slots, E1.num_slots);
+            if (eff_slots > 1) return run_serve_multi(E0, &E1, so, eff_slots);
+            return run_serve_dual(E0, E1, so);
+        }
         Engine E;
         std::fprintf(stderr, "[ncsy] device %s\n", E.q.get_device().get_info<sycl::info::device::name>().c_str());
         E.load(o);
+        if (E.num_slots > 1) return run_serve_multi(E, nullptr, so, E.num_slots);
         return run_serve(E, so);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ncsy error: %s\n", e.what());
@@ -1171,8 +1192,10 @@ int main(int argc, char** argv) {
         auto nx = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return argv[++i]; };
         if (a == "--pack") o.pack = nx();
         else if (a == "--idx") o.idx = nx();
-        else if (a == "--dmtp5") { o.dmtp5 = nx(); o.spec = true; spec_set = true; }
+        else if (a == "--dmtp5") { o.dmtp5 = nx(); if (!spec_set) o.spec = true; spec_set = true; }
         else if (a == "--spec") { o.spec = std::atoi(nx().c_str()) != 0; spec_set = true; }
+        else if (a == "--vision") o.vision = nx();
+        else if (a == "--vision-mode") o.vision_gpu = (nx() == "gpu");
         else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--prompts") prompts = nx();
@@ -1394,6 +1417,7 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             }
         }
+        if (std::getenv("NCSY_CACHE_VERIFY")) E.verify_cache();
         if (bench_prefill > 0) {
             std::vector<int32_t> ids(bench_prefill);
             for (int i = 0; i < bench_prefill; ++i) ids[i] = 1000 + (i * 7919) % 50000;

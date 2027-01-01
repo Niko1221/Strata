@@ -304,7 +304,16 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null, onBytes
     if (!/^(::1|127\.|::ffff:127\.)/.test(remote)) { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'This endpoint is for the assistant on this computer only.' })); return; }
     const resolved = targetOf(key);
     const base = typeof resolved === 'string' ? resolved : resolved?.baseUrl ?? null;
-    if (!base) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Unknown model route.' })); return; }
+    if (!base) {
+      if (/^strata-local(?:-|~|$)/.test(key)) {
+        res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '1' });
+        res.end(JSON.stringify({ error: 'Local model route unavailable.' }));
+      } else {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unknown model route.' }));
+      }
+      return;
+    }
     const hy4 = Boolean(typeof resolved === 'object' && resolved?.hy4);
     const hy41 = Boolean(typeof resolved === 'object' && resolved?.hy41);
     const hy41TwoLevel = Boolean(typeof resolved === 'object' && resolved?.hy41TwoLevel);
