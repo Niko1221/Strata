@@ -1586,6 +1586,7 @@ kernel void ds4_gemv_f16_rows(device const ushort* W [[buffer(0)]], device const
 // run and the ties kept are the lowest positions.
 static inline uint ds4_ord_key(float f) {
     const uint b = as_type<uint>(f);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return 0u;
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
