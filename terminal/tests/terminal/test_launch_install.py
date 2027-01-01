@@ -62,11 +62,15 @@ class Scripts(unittest.TestCase):
 class Feed(unittest.TestCase):
     def make_bundle(self, work: Path) -> Path:
         """A tiny terminal archive that is a working `strata` (the repo's own source with the system Python)."""
+        import package_terminal
         top = work / "bundle" / ("strata-terminal-9.9.9-" + PLAT)
         top.mkdir(parents=True)
         for name in ("strata.py", "strata_cli", "strata_control", "serve"):
             src = ROOT / name
             (shutil.copytree(src, top / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")) if src.is_dir() else shutil.copy2(src, top / name))
+        (top / "tools").mkdir()
+        for name in package_terminal.TOOLS_SUBSET:
+            shutil.copy2(ROOT / "tools" / name, top / "tools" / name)
         (top / "bin").mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / "bin" / "strata", top / "bin" / "strata")
         (top / "bin" / "strata").chmod(0o755)
