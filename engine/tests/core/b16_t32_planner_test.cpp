@@ -8,6 +8,8 @@
 
 #include "strata/kernels/q8_tc_exact_w32_contract.hpp"
 #include "strata/program/batch_window_planner.hpp"
+#include "strata/program/serve_execution.hpp"
+#include "strata/program/runtime_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1073,6 +1075,145 @@ void test_w32_ptx_0ulp_simulator() {
 }  // namespace
 
 int main() {
+    {
+        using strata::program::serve_execution;
+        using strata::execution::Kernel;
+        strata::execution::BuiltExecutionPlan plan{};
+        plan.verification = {Kernel::slot_rows, 16};
+        plan.backend = strata::execution::Backend::cuda;
+        using strata::program::serve_window_rows;
+        using strata::program::serve_kv;
+        using strata::execution::Backend;
+        strata::core::QsaState state{};
+        const auto fp16 = serve_kv(Backend::cuda, &state, false);
+        const auto metal = serve_kv(Backend::metal, nullptr, false);
+        expect(metal == "int8" && !serve_execution(plan, 1, 1, 8, false, "fp16", metal), "reject Metal fallback");
+        expect(!serve_execution(plan, 1, 1, 8, false, "q4_0", fp16), "Q4 is not FP16");
+        expect(!serve_execution(plan, 1, 1, 8, false, "k8v4", fp16), "hybrid is not FP16");
+        // A matching allocation cannot make an FP16 plan valid for a packed cache.
+        // Resolve the selected format just as generate.cpp does before allocation.
+        const auto check_packed = [&](std::string_view requested, bool fp8) {
+            const auto actual = serve_kv(Backend::cuda, &state, fp8);
+            expect(actual == requested, "packed allocation agrees with the request");
+            expect(!serve_execution(plan, 1, 1, 8, false, requested, actual),
+                   "packed allocation rejects a stale FP16 plan");
+            const auto format = strata::memory::kv_format(requested);
+            expect(bool(format), "known packed KV format");
+            if (!format) return;
+            const strata::memory::Placement facts{false, false, true, false, false, 64, 1, 64, *format};
+            const auto policy = strata::program::RuntimeConfig(nullptr).resolve(16, facts, {16}, 64);
+            expect(bool(policy), "packed KV policy resolves");
+            if (!policy) return;
+            auto packed = plan;
+            packed.runtime_policy = *policy;
+            expect(bool(serve_execution(packed, 1, 1, 8, false, requested, actual)),
+                   "allocated packed format matches its prepared plan");
+        };
+        state.kv_q4 = true;
+        check_packed("q4_0", false);
+        state.kv_q4 = false;
+        state.kv_hybrid = true;
+        check_packed("k8v4", false);
+        state.kv_hybrid = false;
+        state.kv_int8 = true;
+        check_packed("fp8", true);
+        expect(serve_kv(Backend::hip, &state, false) == "int8", "INT8 storage");
+        expect(serve_kv(Backend::cuda, &state, true) == "fp8", "FP8 reuses the INT8 layout");
+        expect(!serve_execution(plan, 1, 1, 8, false, "fp16", {}), "missing allocation");
+        const int cap = serve_window_rows(Backend::cuda, 16, 16, true, 8);
+        expect(serve_window_rows(Backend::metal, 8, 16, true, 16) == 8, "Metal kernel ceiling");
+        expect(serve_window_rows(Backend::hip, 16, 32, true, 32) == 32, "HIP planner replaces stock cap");
+        expect(serve_window_rows(Backend::cuda, 16, 16, false, 8) == 16, "disabled planner preserves stock width");
+        const auto waves = serve_execution(plan, 64, 64, cap, true, "fp16", "fp16");
+        expect(waves && waves.decode_rows == 8 && waves.split(), "64 live slots in 8-row groups");
+        expect(!serve_execution(plan, 64, 64, 8, false, "fp16", "fp16"), "no eligible split route");
+        expect(!serve_execution(plan, 4, 3, 16, true, "fp16", "fp16"), "memory fit lost a session");
+        expect(!serve_execution(plan, 4, 1, 16, false, "fp16", "fp16"), "batch fell back to serial");
+        expect(!serve_execution(plan, 65, 65, 8, true, "fp16", "fp16"), "compiled slot limit");
+        expect(serve_execution(plan, 32, 32, 32, true, "fp16", "fp16").decode_rows == 16, "verifier cap");
+        // Four conversations stay resident. Two can advance at a time, and
+        // their drafts may still use the rest of the verifier.
+        plan.verification = {Kernel::slot_rows, 8};
+        expect(!serve_execution(plan, 8, 8, 2, true, "fp16", "fp16", 4),
+               "reject a fixed pipeline group wider than the fitted decode budget");
+        expect(bool(serve_execution(plan, 8, 8, 2, true, "fp16", "fp16", 2)),
+               "four independently runnable two-writer pipeline groups fit");
+        const auto split = serve_execution(plan, 4, 4, 2, true, "fp16", "fp16");
+        expect(split && split.sequences == 4 && split.decode_rows == 2, "fit two of four writers");
+        bool live[] = {true, true, true, true};
+        for (int rows : {1, 3}) {
+            const int need[] = {rows, rows, rows, rows};
+            const auto next = [&](size_t cursor) {
+                return plan_epoch_window(live, need, 4, plan.verification.rows, cursor, plan.execution.decode_rows);
+            };
+            const auto first = next(0);
+            expect(first.count == 2 && first.slots[0] == 0 && first.slots[1] == 1 &&
+                   first.total_rows == 2 * rows && !first.full_fit && !first.epoch_done, "respect both budgets");
+            const auto second = next(first.next_cursor);
+            expect(second.count == 2 && second.slots[0] == 2 && second.slots[1] == 3 &&
+                   second.total_rows == 2 * rows && second.epoch_done, "finish all four once");
+            live[2] = false;
+            const auto after_cancel = next(first.next_cursor);
+            expect(after_cancel.count == 1 && after_cancel.slots[0] == 3 && after_cancel.epoch_done,
+                   "skip a cancellation at the cursor");
+            live[2] = true;
+        }
+        plan.verification = {Kernel::gen, 8};
+        expect(!serve_execution(plan, 2, 2, 8, false, "fp16", "fp16"), "no private rows");
+        expect(bool(serve_execution(plan, 1, 1, 8, false, "fp16", "fp16")), "solo");
+        plan.runtime_policy.memory.kv = strata::memory::KvFormat::Bf16;
+        expect(!serve_execution(plan, 1, 1, 8, false, "fp16", "fp16"), "prepared and allocated KV disagree");
+
+        // Q4-2: batch_df2 participates explicitly in split-window eligibility, and Checkpoint III
+        // forbids EngineBuilder batch_df2 OOM shrink below the approved decode row floor.
+        using strata::program::serve_can_split_windows;
+        using strata::program::serve_df2_shrink_allowed;
+        using strata::program::serve_batch_groups_allowed;
+        expect(serve_can_split_windows(false, true, 1, false, false),
+               "Q4-2: batch_df2 enables split-window eligibility independently of batch_mtp");
+        expect(!serve_can_split_windows(false, false, 1, false, false),
+               "Q4-2: no split route stays non-splitting");
+        expect(serve_can_split_windows(false, false, 2, false, false),
+               "Q4-2: multi-group pipeline enables split-window eligibility");
+        expect(serve_can_split_windows(false, false, 1, true, false),
+               "Q4-2: epoch planner enables split-window eligibility");
+        expect(serve_can_split_windows(false, false, 1, false, true),
+               "Q4-2: KQP/halo wave batching enables split-window eligibility");
+
+        // Under EngineBuilder, shrinking batch_df2_win_cap may trim opportunistic draft rows above
+        // the approved decode budget, but MUST reject shrinking below planned or min decode rows.
+        expect(serve_df2_shrink_allowed(true, 15, 1, 8),
+               "Q4-2: EngineBuilder allows trimming speculative draft rows above approved decode_rows");
+        expect(serve_df2_shrink_allowed(true, 8, 1, 8),
+               "Q4-2: EngineBuilder allows shrinking down to exact approved decode_rows");
+        expect(!serve_df2_shrink_allowed(true, 7, 1, 8),
+               "Q4-2: EngineBuilder rejects shrinking below approved decode_rows (Checkpoint III)");
+        expect(!serve_df2_shrink_allowed(true, 3, 4, 2),
+               "Q4-2: EngineBuilder rejects shrinking below mandatory min_decode_rows group width");
+        expect(!serve_df2_shrink_allowed(true, 0, 1, 1),
+               "Q4-2: EngineBuilder rejects shrinking to zero rows");
+        expect(serve_df2_shrink_allowed(false, 3, 4, 8),
+               "Q4-2: legacy path without EngineBuilder keeps OOM shrink allowed for >= 1 row");
+        expect(!serve_df2_shrink_allowed(false, 0, 1, 1),
+               "Q4-2: legacy path still rejects zero-row shrink");
+
+        // Q4-3: under EngineBuilder, explicit non-divisible or single-stage --batch-groups > 1
+        // must fail closed rather than silently collapsing to 1 group.
+        expect(serve_batch_groups_allowed(true, true, 2, 8, true),
+               "Q4-3: EngineBuilder accepts explicit divisible multi-stage --batch-groups");
+        expect(serve_batch_groups_allowed(true, true, 1, 7, false),
+               "Q4-3: EngineBuilder accepts explicit --batch-groups 1 on single stage");
+        expect(!serve_batch_groups_allowed(true, true, 3, 7, true),
+               "Q4-3: EngineBuilder rejects explicit non-divisible --batch-groups");
+        expect(!serve_batch_groups_allowed(true, true, 2, 8, false),
+               "Q4-3: EngineBuilder rejects explicit --batch-groups > 1 without layer split");
+        expect(!serve_batch_groups_allowed(true, true, 0, 8, true),
+               "Q4-3: EngineBuilder rejects explicit non-positive --batch-groups");
+        expect(serve_batch_groups_allowed(true, false, 3, 7, false),
+               "Q4-3: EngineBuilder keeps --batch-groups auto / unset eligible for auto resolution");
+        expect(serve_batch_groups_allowed(false, true, 3, 7, false),
+               "Q4-3: legacy path without EngineBuilder preserves warning + collapse to 1");
+    }
     test_env_and_caps();
     test_epoch_window_planner();
     test_w32_contract_and_smem();
