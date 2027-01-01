@@ -4781,6 +4781,8 @@ class Vision:
         # unload/restart must not close or replace the reader pipe under an active encode.
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        # Exact input digest and canonical cache key of the last converted picture. No image bytes.
+        self._last_conversion: tuple[bytes, str] | None = None
         # #12048: configurable vision image cache bound (vision.cache_images, default 64) applied to both batch _trim_cache and direct encode().
         try:
             _ci = int(cfg.get("cache_images") or 64)
@@ -5245,6 +5247,20 @@ class Vision:
         self.cache.pop(key, None)
         return False
 
+    def _picture_key(self, raw: bytes) -> tuple[str, bytes | None, bytes]:
+        """Return the normalized cache key, optional encoder input and original digest.
+
+        A repeated EXIF rotation or format conversion can skip Pillow on a cache
+        hit. The hint alone never proves that the embeddings file still exists.
+        """
+        digest = hashlib.sha256(raw).digest()
+        last = getattr(self, "_last_conversion", None)
+        if last is not None and last[0] == digest:
+            return last[1], None, digest
+        data = self.normalize(raw)
+        key = digest.hex()[:32] if data is raw else hashlib.sha256(data).hexdigest()[:32]
+        return key, data, digest
+
     def all_cached(self, sources: list, *, strict: bool = False) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run.
         `strict` checks every picture and reports an unreadable one instead of treating it as uncached, so an elastic reader is not started for it."""
@@ -5253,7 +5269,7 @@ class Vision:
                 # Leave the missing path visible to encode(). A running reader still has the deleted cwd.
                 if not self.dir.is_dir():
                     self.cache.clear()
-                hits = (self._cache_hit(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32])
+                hits = (self._cache_hit(self._picture_key(src if isinstance(src, bytes) else self.load(src))[0])
                         for src in sources)
                 return all(list(hits)) if strict else all(hits)
         except (ValueError, OSError):
@@ -5491,8 +5507,8 @@ class Vision:
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
-        data = self.normalize(source if isinstance(source, bytes) else self.load(source))
-        key = hashlib.sha256(data).hexdigest()[:32]
+        raw = source if isinstance(source, bytes) else self.load(source)
+        key, data, digest = self._picture_key(raw)
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
@@ -5500,6 +5516,8 @@ class Vision:
             if key in self.cache:
                 cached = self.cache[key]
                 if Path(cached[0]).is_file():
+                    if data is not raw:
+                        self._last_conversion = (digest, key)
                     self.cache[key] = self.cache.pop(key)                  # most recently used last
                     return cached
                 self.cache.pop(key, None)                                  # #9271: cached file was deleted; re-encode
@@ -5513,6 +5531,8 @@ class Vision:
                     self._last_evict_warn = now_m
                     print(f"[strata] images: re-encoding a previously evicted image (vision cache limit={self._cache_bound()}); "
                           'raise "vision": {"cache_images": 256} in your run config to avoid re-encoding in long sessions', flush=True)
+            if data is None:  # evicted entry or removed .sve file
+                data = self.normalize(raw)
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
             img.write_bytes(data)
             try:
@@ -5536,6 +5556,8 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             self.cache[key] = (out, int(line.split()[1]))
+            if data is not raw:
+                self._last_conversion = (digest, key)
             self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
