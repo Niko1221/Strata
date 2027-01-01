@@ -3089,7 +3089,10 @@ struct GlimmerEngine::Impl {
                         if (model.layers[static_cast<size_t>(l)].device != d) continue;
                         (cfg.sw_pattern[l] == 0 ? n_global : n_swa) += 1;
                     }
-                    const uint64_t work = glimmer_card_work_bytes(plan, n_global, n_swa, kMaxChunk, d == model.num_gpus - 1);
+                    // SWA as allocated below (non-paged: K and V rings of target_swa_alloc_cap rows each), not the planner's estimate.
+                    const uint64_t swa_layer = 2ull * static_cast<uint64_t>(target_swa_alloc_cap) *
+                                               kv_row_bytes_for_mode(swa_kv_mode, local_n_kv(), cfg.head_dim);
+                    const uint64_t work = glimmer_card_work_bytes(plan, n_global, n_swa, kMaxChunk, d == model.num_gpus - 1, swa_layer);
                     w.tile_deq_pool_bytes = glimmer_sm86_pool_bytes(model.num_gpus, free_amp,
                                                                     n_req * (work + target_pool) + plan.vram_safety_reserve_bytes,
                                                                     w.tile_deq_pool_bytes, target_pool);

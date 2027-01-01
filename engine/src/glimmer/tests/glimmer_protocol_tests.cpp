@@ -519,6 +519,18 @@ void test_sm86_pool_choice() {
     const uint64_t a = glimmer_card_work_bytes(pl, 4, 12, 1024, false), b = glimmer_card_work_bytes(pl, 3, 13, 1024, false);
     CHECK(a - b == 90 * M, "work: one global layer more, one SWA layer less = +90 MiB");
     CHECK(glimmer_card_work_bytes(pl, 4, 12, 1024, true) - a == 256 * M, "work: the last card adds the drafter buffers");
+    // Review case: 4 global + 14 SWA layers; the planner budgets 3 MiB per SWA layer (3,072 positions), the engine allocates
+    // 4 MiB (4,096 with rollback slack). At the boundary the planner estimate picks the large pool, the allocated size does not.
+    {
+        GlimmerPlacementPlan p2 = pl;
+        p2.swa_kv_bytes = static_cast<uint64_t>(kGlimmerSwaLayers) * 3 * M;
+        const uint64_t est = glimmer_card_work_bytes(p2, 4, 14, 1024, false);
+        const uint64_t alloc = glimmer_card_work_bytes(p2, 4, 14, 1024, false, 4 * M);
+        CHECK(alloc - est == 14 * M, "work: allocated SWA ring adds 14 MiB over the estimate");
+        const uint64_t reserve = 512 * M, free_b = est + large + reserve + 5 * M;
+        CHECK(glimmer_sm86_pool_bytes(3, free_b, est + large + reserve, 32 * M, large) == large, "pool: estimate alone would pick 256 MiB");
+        CHECK(glimmer_sm86_pool_bytes(3, free_b, alloc + large + reserve, 32 * M, large) == 64 * M, "pool: allocated SWA picks 64 MiB");
+    }
     std::printf("[PASS] test_sm86_pool_choice\n");
 }
 
