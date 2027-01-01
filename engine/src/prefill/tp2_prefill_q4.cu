@@ -589,7 +589,8 @@ bool Tp2PrefillQ4::init(int rank, int device, core::Tp2Comm* comm, const core::W
     auto s = strata::kernels::qsa_real_shapes();
     s.n_head = NH;
     s.n_head_kv = NKV;
-    m.cap = strata::kernels::qsa_selection_width(ss.max_cells, s);
+    // qsa_block_topk requires the full output stride even for a short session.
+    m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.max_cells / s.idx_block + 2;
     m.sel_batch = std::min<int64_t>(T, 256);
     m.attn_batch = std::min<int64_t>(T, 128);
