@@ -14687,13 +14687,30 @@ int main(int argc, char** argv) {
                 for (int64_t e = 0; e < g.n_expert; ++e)
                     all_pairs.emplace_back((int32_t) l, (int32_t) e);
         }
-        // Alternating even/odd partition gives BOTH GPUs equally hot 50% disjoint EP-2 shares
+        // Alternating even/odd partition gives BOTH GPUs equally hot 50% disjoint EP-2 shares.
+        // STRATA_TP2_PER_LAYER_SPLIT=1 alternates per layer so an expert-major profile with even
+        // n_layers (40-layer Qwen4) does not place every even layer on GPU0 and every odd layer
+        // on GPU1. The default path stays the even/odd split.
+        const char* pls_env = ::strata::program::RuntimeConfig::value("STRATA_TP2_PER_LAYER_SPLIT");
+        const bool per_layer_split = pls_env != nullptr && pls_env[0] != '\0' && pls_env[0] != '0';
         std::vector<std::pair<int32_t, int32_t>> p0;
         p0.reserve((all_pairs.size() + 1) / 2);
         tp2_profile1.reserve(all_pairs.size() / 2);
-        for (size_t i = 0; i < all_pairs.size(); ++i) {
-            if ((i & 1u) == 0u) p0.push_back(all_pairs[i]);
-            else tp2_profile1.push_back(all_pairs[i]);
+        if (per_layer_split && g.n_layers > 0) {
+            std::vector<uint32_t> layer_seen((size_t) g.n_layers, 0u);
+            for (const auto& pr : all_pairs) {
+                if (pr.first < 0 || pr.first >= g.n_layers) continue;
+                const uint32_t ord = layer_seen[(size_t) pr.first]++;
+                if ((ord & 1u) == 0u) p0.push_back(pr);
+                else tp2_profile1.push_back(pr);
+            }
+            std::fprintf(stderr, "[strata-tp2] STRATA_TP2_PER_LAYER_SPLIT=1: GPU0=%zu GPU1=%zu experts\n",
+                         p0.size(), tp2_profile1.size());
+        } else {
+            for (size_t i = 0; i < all_pairs.size(); ++i) {
+                if ((i & 1u) == 0u) p0.push_back(all_pairs[i]);
+                else tp2_profile1.push_back(all_pairs[i]);
+            }
         }
         profile = std::move(p0);
         if (auto_cache && post_cache_extra_b < (512ll << 20)) post_cache_extra_b = (512ll << 20);
