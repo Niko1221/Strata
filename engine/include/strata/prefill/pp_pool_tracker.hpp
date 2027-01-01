@@ -46,8 +46,23 @@ public:
         slot_stride_ = slot_stride;
         ring_count_ = std::clamp(ring_count, 0, kMaxTrackedSlots);
         configured_ = (borrow_cap > 0);
+        kv_plane_bytes_ = 0;
         reset_dirty();
     }
+
+    // Optional streamed INT8 K/V planes in the post-ring allocation. Other post-ring data, including scales
+    // and padding, remains fully dirty. The two disjoint ranges must be inside this exact borrowed layout.
+    void configure_kv_planes(uint64_t k, uint64_t v, uint64_t bytes) {
+        kv_plane_bytes_ = 0;
+        if (!configured_ || ws_dirty_.load(std::memory_order_acquire) || bytes == 0 ||
+            k < post_lo_ || v <= k || v >= post_hi_ || post_hi_ > borrow_cap_ ||
+            bytes > v - k || bytes > post_hi_ - v) return;
+        kv_k_ = k;
+        kv_v_ = v;
+        kv_plane_bytes_ = bytes;
+    }
+
+    bool tracks_kv_planes() const { return kv_plane_bytes_ != 0; }
 
     /// Clear dirty marks after all lent slots have been restored or before a fresh run on the same layout.
     void reset_dirty() {
@@ -55,6 +70,7 @@ public:
         ws_dirty_.store(false, std::memory_order_release);
         extra_lo_.store(UINT64_MAX, std::memory_order_release);
         extra_hi_.store(0, std::memory_order_release);
+        kv_used_.store(0, std::memory_order_release);
         stg_used_hi_.store(0, std::memory_order_release);
         for (int i = 0; i < ring_count_; ++i) stg_touched_[(size_t) i].store(0, std::memory_order_relaxed);
     }
@@ -65,7 +81,14 @@ public:
     }
 
     /// Record that the pre-ring and post-ring workspace buffers carved by `carve()` have been written.
-    void note_workspace_active() {
+    void note_workspace_active(uint64_t kv_prefix_bytes = UINT64_MAX) {
+        // Track the high-water mark across every run in the same loan. A caller without a proven upper
+        // bound (e.g. a multi-segment or layer-major run) irrevocably dirties both planes for this loan.
+        if (kv_plane_bytes_ != 0) {
+            const uint64_t hi = std::min(kv_plane_bytes_, kv_prefix_bytes);
+            uint64_t old = kv_used_.load(std::memory_order_relaxed);
+            while (hi > old && !kv_used_.compare_exchange_weak(old, hi, std::memory_order_release, std::memory_order_relaxed)) {}
+        }
         ws_dirty_.store(true, std::memory_order_release);
     }
 
@@ -105,7 +128,14 @@ public:
         if (!configured_ || all_dirty_.load(std::memory_order_acquire)) return true;
         if (ws_dirty_.load(std::memory_order_acquire)) {
             if (rel_lo < ws_hi_ && rel_hi > ws_lo_) return true;
-            if (post_hi_ > post_lo_ && rel_lo < post_hi_ && rel_hi > post_lo_) return true;
+            if (post_hi_ > post_lo_ && rel_lo < post_hi_ && rel_hi > post_lo_) {
+                if (kv_plane_bytes_ == 0) return true;
+                const uint64_t hi = kv_used_.load(std::memory_order_acquire);
+                // A slot spanning a plane boundary or partly overlapping a written page must still be refilled.
+                const bool clean_k = rel_lo >= kv_k_ + hi && rel_hi <= kv_k_ + kv_plane_bytes_;
+                const bool clean_v = rel_lo >= kv_v_ + hi && rel_hi <= kv_v_ + kv_plane_bytes_;
+                if (!clean_k && !clean_v) return true;
+            }
         }
         const uint64_t elo = extra_lo_.load(std::memory_order_acquire);
         const uint64_t ehi = extra_hi_.load(std::memory_order_acquire);
@@ -136,6 +166,8 @@ private:
     uint64_t post_lo_ = 0, post_hi_ = 0;
     uint64_t ring_off_ = 0, slot_stride_ = 0;
     int ring_count_ = 0;
+    uint64_t kv_k_ = 0, kv_v_ = 0, kv_plane_bytes_ = 0;
+    std::atomic<uint64_t> kv_used_{0};
     std::atomic<bool> all_dirty_{true};
     std::atomic<bool> ws_dirty_{false};
     std::atomic<uint64_t> extra_lo_{UINT64_MAX};

@@ -2259,6 +2259,22 @@ namespace {
 // streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
+// A staged INT8 layer writes a page-rounded prefix of each of two dense byte planes.
+bool track_kv_prefix(const core::SessionState& ss, const strata::kernels::QsaShapes& s) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_KV_PREFIX_REFILL");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (!on || stage_own() || !ss.qsa_states || ss.qsa_alloc <= 0 ||
+        s.page_size != 4 || s.n_head_kv != 2 || s.head_dim != 256) return false;
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+        const auto& st = ss.qsa_states[ss.qsa_ord0 + j];
+        if (st.kv_mode != 1 || !st.kv_int8 || st.kv_q4 || st.kv_hybrid || st.shared_kv ||
+            st.storage != memory::KvFormat::Int8) return false;
+    }
+    return true;
+}
+
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool& ok, int64_t kv_stage_cells = 0,
                 int64_t* out_stage_pages = nullptr) {
@@ -3920,6 +3936,14 @@ bool Prefill::carve(size_t T, void* alloc) {
     if (ok && m.borrowed && !m.borrow_spill && !partial && m.slab == nullptr && !o.spilled && o.base != nullptr) {
         const uint64_t slot_stride = residency::charge((uint64_t) MAXBLOB());
         m.pp_tracker.configure(o.cap, 0, ws_pre_hi, post_ring_lo, o.used, ring_borrow_off, slot_stride, ring_borrow_count);
+        if (m.kv_stage_pages > 0 && track_kv_prefix(ss, s) && m.stage.k_q && m.stage.v_q) {
+            const auto start = reinterpret_cast<uintptr_t>(o.base);
+            const auto k = reinterpret_cast<uintptr_t>(m.stage.k_q);
+            const auto v = reinterpret_cast<uintptr_t>(m.stage.v_q);
+            const uint64_t page_bytes = uint64_t(s.page_size) * s.n_head_kv * s.head_dim;
+            if (k >= start && v >= start && uint64_t(m.kv_stage_pages) <= o.cap / page_bytes)
+                m.pp_tracker.configure_kv_planes(k - start, v - start, uint64_t(m.kv_stage_pages) * page_bytes);
+        }
     } else if (m.borrowed) {
         // No tracked ranges: every lent slot is restored.  mark_all_dirty() is not enough here: lend() clears the marks
         // right after a relayout, and the ranges of the layout before this one would count again.
@@ -5592,7 +5616,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         err = "prefill: cannot run on a metadata-only session";
         return false;
     }
-    if (m.borrowed) m.pp_tracker.note_workspace_active();
+    // Account for the non-KV workspace even if the first chunk is cancelled.
+    const bool track_prefix = m.borrowed && m.pp_tracker.tracks_kv_planes();
+    if (m.borrowed) m.pp_tracker.note_workspace_active(0);
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
@@ -5925,6 +5951,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::fflush(stderr);
         }
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        if (track_prefix) {
+            // Prefetch writes [0,p0), append writes [p0,p0+T). Mark both planes
+            // before either operation, including the final partial page. A STOP
+            // can now leave the remainder of a long planned loan untouched.
+            uint64_t touched = UINT64_MAX;
+            if (p0 >= 0 && p0 <= ss.max_cells && T <= ss.max_cells - p0) {
+                const uint64_t pages = (uint64_t(p0 + T) + s.page_size - 1) / s.page_size;
+                const uint64_t page_bytes = uint64_t(s.page_size) * s.n_head_kv * s.head_dim;
+                if (pages <= uint64_t(m.kv_stage_pages)) touched = pages * page_bytes;
+            }
+            m.pp_tracker.note_workspace_active(touched);
+        }
         // A fused layout carved with a tail (relayout's `tail`, loan_rules.hpp) holds MMQ's rows for that many tokens of a
         // chunk below the stream floor: a longer one would overrun GU / H / Xq / Hq (an illegal access, or a hang).  The
         // lend sizes the tail from the segment, so this is the clean error for anything that drifts from it.
