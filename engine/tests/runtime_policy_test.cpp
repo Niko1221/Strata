@@ -166,6 +166,15 @@ static void check_planner_lease_isolation() {
         worker.join();
     }
 
+    // 04-typed-kv-test invariant: concrete packed KV formats resolve cleanly through
+    // RuntimeConfig::resolve() without collapsing to Fp16 or Int8.
+    for (const char* kv_name : {"q4_0", "k8v4", "fp8", "q8_0", "f16x2"}) {
+        const auto fmt = strata::memory::kv_format(kv_name);
+        assert(fmt.has_value());
+        const strata::memory::Placement pfacts{false, false, true, false, false, 64, 1, 64, *fmt};
+        const auto pol = C(nullptr).resolve(16, pfacts, {16}, 64);
+        assert(pol.has_value() && pol->kv_format() == *fmt);
+    }
 }
 
 static void check_builder_matrix() {
