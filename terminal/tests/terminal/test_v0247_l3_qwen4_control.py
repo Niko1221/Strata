@@ -176,6 +176,7 @@ class TestF4F7F8F15F28ControlServe(unittest.TestCase):
             "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
             "backend": "cuda",
             "args": ["--native", "m.gguf", "--prefill", "4096"],
+            "args_written": ["--native", "m.gguf", "--prefill", "4096"],
         }
         # Server passes --batch 2 -> MUST keep 4096!
         out_batch = qwen4_kind._with_a2_prefill_default(
@@ -325,11 +326,14 @@ class TestL3L4E1MirrorsAndReleaseGrid(unittest.TestCase):
     def test_l4_e1_conversation_spill_dir_and_persist_gated_by_engine(self):
         cfg = {"arch": q4.ARCH, "model_name": "qwen4-35b-a3b-compact", "backend": "cuda"}
         args = ["--pack", "/data/models/qwen4-35b-a3b/main/compact/pack", "--native", "/data/models/qwen4-35b-a3b/main/compact/Compact.gguf"]
-        # CUDA/HIP engine that supports flags -> gets --conversation-spill-dir AND --conversation-spill-persist
+        # CUDA/HIP engine that supports flags -> gets --conversation-spill-dir, NOT --conversation-spill-persist by default (#12619)
         out = qwen4_kind.conversation_spill_args(cfg, args, takes_flag=lambda f: True)
         self.assertIn("--conversation-spill-dir", out)
         self.assertTrue(out[out.index("--conversation-spill-dir") + 1].replace("\\", "/").endswith("/data/conversation-spill"))
-        self.assertIn("--conversation-spill-persist", out)
+        self.assertNotIn("--conversation-spill-persist", out)
+        # Opt-in persistence via config key still passes --conversation-spill-persist
+        out_opt = qwen4_kind.conversation_spill_args({**cfg, "conversation_spill_persist": True}, args, takes_flag=lambda f: True)
+        self.assertIn("--conversation-spill-persist", out_opt)
         # Metal/SYCL engine without flags -> gets NEITHER
         out_no = qwen4_kind.conversation_spill_args(cfg, args, takes_flag=lambda f: False)
         self.assertNotIn("--conversation-spill-dir", out_no)

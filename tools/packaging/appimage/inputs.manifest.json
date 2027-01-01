@@ -2,12 +2,12 @@
   "schema": 1,
   "note": "Pinned inputs of the Linux AppImage build (tools/packaging/appimage/build_appimage.sh). Everything is checked by sha256 before it is used. Change a pin only together with the product pin it belongs to (harness: app/desktop/harness-pin.json; node: app/desktop/scripts/fetch-node.sh).",
   "node": {
-    "version": "24.12.0",
-    "url": "https://nodejs.org/dist/v24.12.0/node-v24.12.0-linux-x64.tar.gz",
-    "archive_sha256": "6159227e0af7d7c3c6bb2fa900452b04a6cb8841a702a79acc613209d70b04d0",
-    "binary_sha256": "16143bdaa79716e871d3d9b2f50ce680bca293eba7f0c3fc1d004ed2258fc839",
-    "binary_bytes": 121140224,
-    "note": "archive_sha256 is the digest in app/desktop/scripts/fetch-node.sh (nodejs.org SHASUMS256). The build host fetches it itself: the full toolchain for npm comes from it, and bin/node is the private runtime the app bundles (binary_sha256 = the node of the 0.2.25 AppImage)."
+    "version": "24.24.0",
+    "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.gz",
+    "archive_sha256": "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937",
+    "binary_sha256": "33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f",
+    "binary_bytes": 126954960,
+    "note": "archive_sha256 is the digest in app/desktop/scripts/fetch-node.sh (nodejs.org SHASUMS256). The build host fetches it itself: the full toolchain for npm comes from it, and bin/node is the private runtime the app bundles."
   },
   "runtime": {
     "file": "runtime-x86_64",

@@ -329,10 +329,12 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::PASCAL:
             k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
+            k.trunk_dp = true;     // dp4a single-token trunk GEMV (sm_61 has native __dp4a; TITAN Xp decode +16%)
+            k.expert_i8 = 2;       // 16-bit-activation dp4a decode experts (combined with trunk_dp: +34% decode on TITAN Xp)
             k.pp_dp4a = true;
             k.grouped_dp4a = 2;
             k.bf16_f32 = true;
-            k.source = "Tesla P40 24 GB / GTX 1080 Ti (sm_61): Pascal 4x DP4A prefill stack (pp_dp4a + grouped_dp4a X16 + bf16_f32), W1R=2, int8 decode experts";
+            k.source = "Tesla P40 24 GB / GTX 1080 Ti / TITAN Xp (sm_61): Pascal DP4A prefill+decode stack (trunk_dp + expert_i8=2 + pp_dp4a + grouped_dp4a X16 + bf16_f32)";
             break;
         case ArchClass::PASCAL_SM60:
             // Tesla P100 (sm_60): GP100 has no hardware __dp4a instruction; keep all DP4A paths off and use FP32/FP16 FMA paths (#10716, #10523).
@@ -447,6 +449,7 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
             else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
             if (gib >= 15.5) k.shortcut_overlap = true;  // P10: +8.7% to +16.0% on 3090; keep OFF on <=12 GB / 8 GB
             break;
+        case ArchClass::PASCAL: if (a.sm < 61) { k.trunk_dp = false; k.expert_i8 = 0; } break;  // sm_60 (P100) has no hardware __dp4a
         case ArchClass::RDNA4:
             // #11641: RX 9060 XT (16 GB gfx1201) runs in POOL mode (<50% experts resident): tighten scratch_max to 64
             // (saves ~156 MiB / +78 hot slots) and keep cpu_off_on_fast_link=true (native gfx1201 A/B: 82.6 vs 48.7 tok/s
@@ -459,10 +462,14 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
                 if (!a.integrated && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
 #endif
             }
-            if (gib >= 22.0) k.spec_sampled = true;
+            // #11712: enable sampled speculative drafting on RDNA4 >= 11 GiB (16 GB RX 9070/9070 XT/9060 XT & 32 GB R9700);
+            // real-silicon A/B on 15.8 GiB RDNA4 proved spec_gate_sampled=0.0 (+13.1%..+15.1%, 100% bit-identical) beats 1.0 (+2.2%..+2.6%).
+            if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
             break;
         case ArchClass::RDNA3:
             if (gib <= 12.5) k.default_tmax = 1024;
+            // #11712: enable sampled speculative drafting on RDNA3 >= 11 GiB (RX 7700/7800/7900 XT/XTX & W7800; +18% to +32% T>0 decode).
+            if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
             if (!a.integrated && gib <= 16.5 && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
 #endif
@@ -470,7 +477,14 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
         case ArchClass::RDNA2:
             if (gib <= 8.5) k.default_tmax = 1024;
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-            if (!a.integrated && gib <= 16.5 && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
+            // #12671: Windows WDDM on discrete 16 GB RDNA2 (RX 6800/6800 XT/6900 XT/6950 XT, gfx1030)
+            // commits ~2.38 GiB post-pool WDDM/GART overhead across 256 MiB pinned arenas + H2D seeding;
+            // 0.85 GiB overflows DXGI budget and trips H2D seeding ULF at ncx_main.cu:5995.
+            // 8 GB cards remain capped in setup_experts() (#10739); 12 GB needs 1.50 GiB; 16 GB needs 2.75 GiB.
+            if (!a.integrated && gib <= 16.5) {
+                const double win_r2_res = (gib >= 14.5) ? 2.75 : (gib >= 11.0 ? 1.50 : 0.85);
+                if (k.reserve_gib < win_r2_res) k.reserve_gib = win_r2_res;
+            }
 #endif
             break;
         default: break;

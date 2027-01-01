@@ -324,6 +324,14 @@ int64_t qsa_kv_elastic_need(int64_t cells);
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
 /// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
+#ifdef STRATA_Q4_LITE
+/// Per-device elastic K/V helpers (TP=2 multi-GPU CUDA): query needed chunks for one device, map/zero/sync
+/// each pool on its owning device with per-device chunk borrowing, and unmap chunks returning each handle to
+/// its owning device.
+int64_t qsa_kv_elastic_need_device(int64_t cells, int device);
+bool qsa_kv_elastic_grow_device(int64_t cells, const std::function<VmmChunk(int device)>& take_for_device);
+int64_t qsa_kv_elastic_shrink_device(int64_t cells, const std::function<void(int device, VmmChunk)>& give_for_device);
+#endif
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();

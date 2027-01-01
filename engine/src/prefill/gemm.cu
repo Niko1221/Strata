@@ -1115,10 +1115,18 @@ bool gemm_dequant_side() {
 }
 
 Gemm::~Gemm() {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    for (W16Entry& e : w16_) if (e.d && e.owned) (void) cudaFree(e.d);
+#else
     for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
+#endif
     for (WCatEntry& e : wcat_) if (e.d) (void) cudaFree(e.d);
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    for (W8A8Entry& e : w8a8_) if (e.wi8 && e.owned) (void) cudaFree(e.wi8);
+#else
     for (W8A8Entry& e : w8a8_) if (e.wi8) (void) cudaFree(e.wi8);
+#endif
     if (w8a8_x_buf_) (void) cudaFree(w8a8_x_buf_);
 #endif
     for (void* e : side_ready_)
@@ -1241,6 +1249,42 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 #endif  // STRATA_RTX30_CUDA
 #endif
 }
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+void Gemm::share_weights(Gemm& other, bool slab) {
+    for (; adopted_w16_ < other.w16_.size(); ++adopted_w16_) {
+        W16Entry e = other.w16_[adopted_w16_];
+        if (!e.owned) continue;   // it came from here
+        e.owned = false;
+        w16_.push_back(e);
+    }
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    for (; adopted_w8a8_ < other.w8a8_.size(); ++adopted_w8a8_) {
+        W8A8Entry e = other.w8a8_[adopted_w8a8_];
+        if (!e.owned) continue;
+        e.owned = false;
+        w8a8_.push_back(e);
+    }
+#endif
+#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+    using MxState = strata::prefill::mxfp8::State;
+    if (!strata::prefill::mxfp8::enabled()) return;
+    if (other.mxfp8_state_ == nullptr) other.mxfp8_state_ = new MxState();
+    if (mxfp8_state_ == nullptr) mxfp8_state_ = new MxState();
+    auto* const mine = static_cast<MxState*>(mxfp8_state_);
+    auto* const theirs = static_cast<MxState*>(other.mxfp8_state_);
+    if (slab && mine->slab_from == nullptr) {
+        (void) theirs->init(other.workspace_, other.ws_bytes_, vram_reserve_bytes());   // its slab, as its first product would make it
+        mine->slab_from = theirs;
+        mine->slab_tried = true;   // none of its own
+        mine->logged = true;       // (the other one's line names the slab)
+    }
+    mine->adopt(*theirs);
+#else
+    (void) slab;
+#endif
+}
+#endif
 
 bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
     side_scratch_ = scratch2;
