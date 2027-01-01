@@ -6597,7 +6597,9 @@ size_t Engine::trim_kv_for(int keep_tokens) {
         kv_logged = after;
         std::fprintf(stderr, "[kv] elastic trim: pos %d (keep %zu) freed %.3f GiB (mapped %.3f -> %.3f GiB, returned %zu chunks)\n",
                      pos, safe_keep, freed / 1073741824.0, before / 1073741824.0, after / 1073741824.0, returned);
-        restore_hot_pool_after_kv();
+        // The chat still holds `after` bytes: pool and KV together must not pass the full pool, or they eat into the VRAM reserve (#12868).
+        const size_t full = pool_arena.reserved_bytes();
+        if (after < full) restore_hot_pool_after_kv(full - after);
         if (sm120_overlap_on) refresh_sm120_overlap_tables();
     }
     return freed;
