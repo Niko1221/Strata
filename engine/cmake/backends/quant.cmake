@@ -23,7 +23,7 @@ macro(strata_quant_layer)
   if(STRATA_CPU_X86)
     # the x86 tiers: ggml's own x86 code ported, each file compiled with its flavour's instruction-set flags so the #if __AVX2__ / __AVX__ branches
     # select what ggml-cpu selects for that flavour (the release builds are AVX2; STRATA_ISA_FLOOR=avx is the AVX-only one)
-    target_sources(strata_quant PRIVATE ${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp ${_sq}/src/quant/x86/dot_avx.cpp
+    target_sources(strata_quant PRIVATE ${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/dot_avxvnni.cpp ${_sq}/src/quant/x86/act_avx2.cpp ${_sq}/src/quant/x86/dot_avx.cpp
                                        ${_sq}/src/quant/x86/act_avx.cpp ${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp)
     target_compile_definitions(strata_quant PRIVATE STRATA_QUANT_X86_TIERS=1)
     # The S_K / SF4 / MX8 codecs (sk_codecs.cpp) as three tiers (base / avx2 / avx512) chosen at run time by sk_dispatch.cpp from caps() (src/quant/sk_tiers.hpp):
@@ -61,6 +61,11 @@ macro(strata_quant_layer)
       # differ from GCC's in the Q5_K and IQ1_S dots, see below.  Under clang-cl (MSVC frontend + Clang compiler), /arch:AVX512 enables Skylake-X only,
       # so pass /clang:-mavx512vnni explicitly so dot_avx512.cpp emits VPDPBUSD.
       set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+        set_source_files_properties(${_sq}/src/quant/x86/dot_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni")
+      else()
+        set_source_files_properties(${_sq}/src/quant/x86/dot_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      endif()
       if(STRATA_CPU_OPT_ZNVER3)
         if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
           set_property(SOURCE ${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp APPEND
@@ -89,6 +94,7 @@ macro(strata_quant_layer)
       # Q5_K and IQ1_S dots differ from GCC's by 1-512 ulp (the golden file's msvc lines).
       set(STRATA_QUANT_AVX2_EXTRA "" CACHE STRING "extra compile options for the AVX2 tier files (experiments), semicolon separated")
       set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast;${STRATA_QUANT_AVX2_EXTRA}")
+      set_source_files_properties(${_sq}/src/quant/x86/dot_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni;-ffp-contract=fast;${STRATA_QUANT_AVX2_EXTRA}")
       if(STRATA_CPU_OPT_ZNVER3)
         set_property(SOURCE ${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp APPEND
                      PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")

@@ -36,7 +36,17 @@
 #endif
 
 namespace strata::quant {
+#if defined(STRATA_QUANT_AVXVNNI_TU)
+#if defined(__AVXVNNI__) || defined(_MSC_VER)
+#define STRATA_QUANT_USE_VNNI 1
+#else
+#define STRATA_QUANT_USE_VNNI 0
+#endif
+namespace avxvnni {
+#else
+#define STRATA_QUANT_USE_VNNI 0
 namespace avx2 {
+#endif
 
 #include "x86_helpers.inc"
 #include "x86_dots.inc"
@@ -64,6 +74,27 @@ inline __m256i ld256(const uint8_t* p) { return _mm256_loadu_si256((const __m256
 
 // u8 x s8 products of 32 bytes -> int16 pair sums -> (times 16 x int16 scales) int32 lanes of 4 products
 inline __m256i madd_group(__m256i u8, __m256i s8, __m256i scale16) { return _mm256_madd_epi16(_mm256_maddubs_epi16(u8, s8), scale16); }
+inline __m256i madd_acc(__m256i acc, __m256i u8, __m256i s8, __m256i scale16) {
+#if STRATA_QUANT_USE_VNNI
+    return _mm256_dpwssd_avx_epi32(acc, _mm256_maddubs_epi16(u8, s8), scale16);
+#else
+    return _mm256_add_epi32(acc, madd_group(u8, s8, scale16));
+#endif
+}
+inline __m256i dpbusd_zero(__m256i u8, __m256i s8) {
+#if STRATA_QUANT_USE_VNNI
+    return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u8, s8);
+#else
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(u8, s8), _mm256_set1_epi16(1));
+#endif
+}
+inline __m256i dpwssd_acc(__m256i acc, __m256i a16, __m256i b16) {
+#if STRATA_QUANT_USE_VNNI
+    return _mm256_dpwssd_avx_epi32(acc, a16, b16);
+#else
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(a16, b16));
+#endif
+}
 
 // a block's float accumulation step: acc += D * float(lanes), fused
 inline __m256 acc_step(__m256 acc, float D, __m256i lanes) { return _mm256_fmadd_ps(_mm256_set1_ps(D), _mm256_cvtepi32_ps(lanes), acc); }
@@ -116,7 +147,7 @@ inline __m256i q8_0_lanes(const uint8_t* w, const uint8_t* y) {
     const __m256i x = ld256(w + 2);
     const __m256i ax = _mm256_sign_epi8(x, x);                   // |x| (128 for -128, read as unsigned)
     const __m256i sy = _mm256_sign_epi8(ld256(y + 2), x);        // y with the sign of x (a y of -128 under a negative x wraps)
-    return _mm256_madd_epi16(_mm256_maddubs_epi16(ax, sy), _mm256_set1_epi16(1));
+    return dpbusd_zero(ax, sy);
 }
 
 // ============================================================================================================================================
@@ -131,8 +162,8 @@ inline __m256i q4_K_lanes(const uint8_t* wq, const uint32_t sc[8], const uint8_t
         const __m256i q = ld256(wq + 32 * g);
         const __m256i lo = _mm256_and_si256(q, lowmask);
         const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), lowmask);
-        s0 = _mm256_add_epi32(s0, madd_group(lo, ld256(aq + 64 * g), bcast16p(sc + 2 * g)));
-        s1 = _mm256_add_epi32(s1, madd_group(hi, ld256(aq + 64 * g + 32), bcast16p(sc + 2 * g + 1)));
+        s0 = madd_acc(s0, lo, ld256(aq + 64 * g), bcast16p(sc + 2 * g));
+        s1 = madd_acc(s1, hi, ld256(aq + 64 * g + 32), bcast16p(sc + 2 * g + 1));
     }
     return _mm256_add_epi32(s0, s1);
 }
@@ -150,8 +181,8 @@ inline void q5_pair(const uint8_t* wq, __m256i qh, const uint32_t sc[8], const u
     const __m256i q = ld256(wq + 32 * G);
     const __m256i lo = _mm256_or_si256(_mm256_and_si256(q, lowmask), q5_bit<2 * G>(qh));
     const __m256i hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 4), lowmask), q5_bit<2 * G + 1>(qh));
-    s0 = _mm256_add_epi32(s0, madd_group(lo, ld256(aq + 64 * G), bcast16p(sc + 2 * G)));
-    s1 = _mm256_add_epi32(s1, madd_group(hi, ld256(aq + 64 * G + 32), bcast16p(sc + 2 * G + 1)));
+    s0 = madd_acc(s0, lo, ld256(aq + 64 * G), bcast16p(sc + 2 * G));
+    s1 = madd_acc(s1, hi, ld256(aq + 64 * G + 32), bcast16p(sc + 2 * G + 1));
 }
 
 inline __m256i q5_K_lanes(const uint8_t* qh_p, const uint8_t* wq, const uint32_t sc[8], const uint8_t* aq) {
@@ -193,10 +224,10 @@ inline __m256i q6_K_lanes(const uint8_t* xb, const uint8_t* yb) {
         std::memcpy(&pr[1], &sc16[8 * h + 2], 4);
         std::memcpy(&pr[2], &sc16[8 * h + 4], 4);
         std::memcpy(&pr[3], &sc16[8 * h + 6], 4);
-        s0 = _mm256_add_epi32(s0, madd_group(q0, ld256(aq), _mm256_shuffle_epi8(_mm256_set1_epi32(pr[0]), pick)));
-        s1 = _mm256_add_epi32(s1, madd_group(q1, ld256(aq + 32), _mm256_shuffle_epi8(_mm256_set1_epi32(pr[1]), pick)));
-        s0 = _mm256_add_epi32(s0, madd_group(q2, ld256(aq + 64), _mm256_shuffle_epi8(_mm256_set1_epi32(pr[2]), pick)));
-        s1 = _mm256_add_epi32(s1, madd_group(q3, ld256(aq + 96), _mm256_shuffle_epi8(_mm256_set1_epi32(pr[3]), pick)));
+        s0 = madd_acc(s0, q0, ld256(aq), _mm256_shuffle_epi8(_mm256_set1_epi32(pr[0]), pick));
+        s1 = madd_acc(s1, q1, ld256(aq + 32), _mm256_shuffle_epi8(_mm256_set1_epi32(pr[1]), pick));
+        s0 = madd_acc(s0, q2, ld256(aq + 64), _mm256_shuffle_epi8(_mm256_set1_epi32(pr[2]), pick));
+        s1 = madd_acc(s1, q3, ld256(aq + 96), _mm256_shuffle_epi8(_mm256_set1_epi32(pr[3]), pick));
     }
     // bias: -32 * sum over sub-block pairs of scale_t * bsums_t, lane t / 2
     const __m256i bias = _mm256_madd_epi16(ld256(yb + 260), sc16v);
@@ -495,8 +526,8 @@ inline __m256i iq3_s_lanes_gpr64(const uint8_t* xb, const uint8_t* aq, __m256i m
         const __m256i neg1 = iq3_s_sign_mask(signs + 8 * g + 4, mask1, mask2);
         const __m256i q8s_0 = _mm256_sub_epi8(_mm256_xor_si256(neg0, ld256(aq + 64 * g)), neg0);
         const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(neg1, ld256(aq + 64 * g + 32)), neg1);
-        s0 = _mm256_add_epi32(s0, madd_group(q2_0, q8s_0, _mm256_set1_epi16(k_iq3_scales[sc & 0xf])));
-        s1 = _mm256_add_epi32(s1, madd_group(q2_1, q8s_1, _mm256_set1_epi16(k_iq3_scales[sc >> 4])));
+        s0 = madd_acc(s0, q2_0, q8s_0, _mm256_set1_epi16(k_iq3_scales[sc & 0xf]));
+        s1 = madd_acc(s1, q2_1, q8s_1, _mm256_set1_epi16(k_iq3_scales[sc >> 4]));
     }
     return _mm256_add_epi32(s0, s1);
 }
@@ -527,8 +558,8 @@ inline __m256i iq3_s_lanes_gather(const uint8_t* xb, const uint8_t* aq,
             const __m256i neg1 = iq3_s_sign_mask(signs + 8 * g + 4, mask1, mask2);
             const __m256i q8s_0 = _mm256_sub_epi8(_mm256_xor_si256(neg0, ld256(aq + 64 * g)), neg0);
             const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(neg1, ld256(aq + 64 * g + 32)), neg1);
-            s0 = _mm256_add_epi32(s0, madd_group(q2_0, q8s_0, _mm256_set1_epi16(k_iq3_scales[sc & 0xf])));
-            s1 = _mm256_add_epi32(s1, madd_group(q2_1, q8s_1, _mm256_set1_epi16(k_iq3_scales[sc >> 4])));
+            s0 = madd_acc(s0, q2_0, q8s_0, _mm256_set1_epi16(k_iq3_scales[sc & 0xf]));
+            s1 = madd_acc(s1, q2_1, q8s_1, _mm256_set1_epi16(k_iq3_scales[sc >> 4]));
         }
     }
     return _mm256_add_epi32(s0, s1);
@@ -573,7 +604,7 @@ inline void iq3_s_row_mt_T(int nb, const uint8_t* STRATA_RESTRICT w, const uint8
                 for (int t = 0; t < T; ++t) {
                     const __m256i q8 = ld256(acts[t] + yoff + 4 + 64 * g);
                     const __m256i q8s = _mm256_sub_epi8(_mm256_xor_si256(neg0, q8), neg0);
-                    sum[t] = _mm256_add_epi32(sum[t], madd_group(q2_0, q8s, sc0));
+                    sum[t] = madd_acc(sum[t], q2_0, q8s, sc0);
                 }
 
                 __m256i q2_1;
@@ -590,7 +621,7 @@ inline void iq3_s_row_mt_T(int nb, const uint8_t* STRATA_RESTRICT w, const uint8
                 for (int t = 0; t < T; ++t) {
                     const __m256i q8 = ld256(acts[t] + yoff + 4 + 64 * g + 32);
                     const __m256i q8s = _mm256_sub_epi8(_mm256_xor_si256(neg1, q8), neg1);
-                    sum[t] = _mm256_add_epi32(sum[t], madd_group(q2_1, q8s, sc1));
+                    sum[t] = madd_acc(sum[t], q2_1, q8s, sc1);
                 }
             }
         }
@@ -709,18 +740,16 @@ void dot_q2_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_ba
             const __m256i sc_hi = MM256_SET_M128I(h_sc, h_sc);
 
             const __m256i qb0 = _mm256_loadu_si256((const __m256i*)(xb.qs));
-            __m256i p0 = _mm256_madd_epi16(_mm256_shuffle_epi8(sc_lo, sh0), _mm256_maddubs_epi16(_mm256_and_si256(qb0, m3), q8_0));
-            __m256i p1 = _mm256_madd_epi16(_mm256_shuffle_epi8(sc_lo, sh1), _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qb0, 2), m3), q8_1));
-            __m256i p2 = _mm256_madd_epi16(_mm256_shuffle_epi8(sc_lo, sh2), _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qb0, 4), m3), q8_2));
-            __m256i p3 = _mm256_madd_epi16(_mm256_shuffle_epi8(sc_lo, sh3), _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qb0, 6), m3), q8_3));
-            __m256i sumi = _mm256_add_epi32(_mm256_add_epi32(p0, p1), _mm256_add_epi32(p2, p3));
+            __m256i sumi = d2_::madd_group(_mm256_and_si256(qb0, m3), q8_0, _mm256_shuffle_epi8(sc_lo, sh0));
+            sumi = d2_::madd_acc(sumi, _mm256_and_si256(_mm256_srli_epi16(qb0, 2), m3), q8_1, _mm256_shuffle_epi8(sc_lo, sh1));
+            sumi = d2_::madd_acc(sumi, _mm256_and_si256(_mm256_srli_epi16(qb0, 4), m3), q8_2, _mm256_shuffle_epi8(sc_lo, sh2));
+            sumi = d2_::madd_acc(sumi, _mm256_and_si256(_mm256_srli_epi16(qb0, 6), m3), q8_3, _mm256_shuffle_epi8(sc_lo, sh3));
 
             const __m256i qb1 = _mm256_loadu_si256((const __m256i*)(xb.qs + 32));
-            __m256i p4 = _mm256_madd_epi16(_mm256_shuffle_epi8(sc_hi, sh0), _mm256_maddubs_epi16(_mm256_and_si256(qb1, m3), q8_4));
-            __m256i p5 = _mm256_madd_epi16(_mm256_shuffle_epi8(sc_hi, sh1), _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qb1, 2), m3), q8_5));
-            __m256i p6 = _mm256_madd_epi16(_mm256_shuffle_epi8(sc_hi, sh2), _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qb1, 4), m3), q8_6));
-            __m256i p7 = _mm256_madd_epi16(_mm256_shuffle_epi8(sc_hi, sh3), _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qb1, 6), m3), q8_7));
-            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(_mm256_add_epi32(p4, p5), _mm256_add_epi32(p6, p7)));
+            sumi = d2_::madd_acc(sumi, _mm256_and_si256(qb1, m3), q8_4, _mm256_shuffle_epi8(sc_hi, sh0));
+            sumi = d2_::madd_acc(sumi, _mm256_and_si256(_mm256_srli_epi16(qb1, 2), m3), q8_5, _mm256_shuffle_epi8(sc_hi, sh1));
+            sumi = d2_::madd_acc(sumi, _mm256_and_si256(_mm256_srli_epi16(qb1, 4), m3), q8_6, _mm256_shuffle_epi8(sc_hi, sh2));
+            sumi = d2_::madd_acc(sumi, _mm256_and_si256(_mm256_srli_epi16(qb1, 6), m3), q8_7, _mm256_shuffle_epi8(sc_hi, sh3));
 
             acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc[r]);
         }
@@ -856,8 +885,8 @@ void dot_q2_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
             __m256i q = _mm256_shuffle_epi8(_mm256_set_m128i(q128, q128), rep);
             q = _mm256_and_si256(_mm256_srlv_epi32(q, shift), m3);                       // 0..3, order (t, b) per lane
             const __m256i yv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*) yb->qs), yperm);
-            const __m256i qy = _mm256_madd_epi16(_mm256_maddubs_epi16(q, yv), ones16);    // sum(q * y)
-            const __m256i sy = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, yv), ones16); // sum(y)
+            const __m256i qy = d2_::dpbusd_zero(q, yv);    // sum(q * y)
+            const __m256i sy = d2_::dpbusd_zero(ones8, yv); // sum(y)
             const int sumi_block = hsum_i32_8(_mm256_sub_epi32(qy, sy));
             { float t = h2f(yb->d) * (float) sumi_block; STRATA_NOFUSE(t); sumi += t; }
         }
@@ -2153,14 +2182,25 @@ void dot_iq1_m_q8_K_mt_avx2(int n, const void* w_base, size_t row_bytes, const v
         }
     }
 }
+#if defined(STRATA_QUANT_AVXVNNI_TU)
+}  // namespace avxvnni
+#else
 }  // namespace avx2
+#endif
 
 namespace {
 
+#if defined(STRATA_QUANT_AVXVNNI_TU)
+#define ENTRY(W, A, N) {avxvnni::dot_##N, Type::W, Type::A, Arith::Avx2, Isa::AvxVnni, "avxvnni_" #N}
+#define ENTRY_OPT(W, A, N) {avxvnni::dot_##N##_opt, Type::W, Type::A, Arith::Avx2, Isa::AvxVnni, "avxvnni_" #N}
+#define ENTRY_X4(W, A, N) {avxvnni::dot_##N##_x4_avx2, Type::W, Type::A, Arith::Avx2, Isa::AvxVnni, "avxvnni_" #N "_x4"}
+#define ENTRY_MT(W, A, N) {avxvnni::dot_##N##_mt_avx2, Type::W, Type::A, Arith::Avx2, Isa::AvxVnni, "avxvnni_" #N "_mt"}
+#else
 #define ENTRY(W, A, N) {avx2::dot_##N, Type::W, Type::A, Arith::Avx2, Isa::Avx2, "avx2_" #N}
 #define ENTRY_OPT(W, A, N) {avx2::dot_##N##_opt, Type::W, Type::A, Arith::Avx2, Isa::Avx2, "avx2_" #N}
 #define ENTRY_X4(W, A, N) {avx2::dot_##N##_x4_avx2, Type::W, Type::A, Arith::Avx2, Isa::Avx2, "avx2_" #N "_x4"}
 #define ENTRY_MT(W, A, N) {avx2::dot_##N##_mt_avx2, Type::W, Type::A, Arith::Avx2, Isa::Avx2, "avx2_" #N "_mt"}
+#endif
 
 const DotKernel kTable[] = {
     ENTRY(Q4_0, Q8_0, q4_0_q8_0),
@@ -2189,7 +2229,9 @@ const DotKernel kTable[] = {
 
 const DotX4Kernel kX4Table[] = {
     ENTRY_X4(Q8_0, Q8_0, q8_0_q8_0),
+#if !defined(STRATA_QUANT_AVXVNNI_TU)
     ENTRY_X4(MXFP4, Q8_0, mxfp4_q8_0),
+#endif
     ENTRY_X4(Q2_K, Q8_K, q2_K_q8_K),
     ENTRY_X4(Q3_K, Q8_K, q3_K_q8_K),
     ENTRY_X4(Q4_K, Q8_K, q4_K_q8_K),
@@ -2219,8 +2261,14 @@ const DotMtKernel kMtTable[] = {
 
 }  // namespace
 
+#if defined(STRATA_QUANT_AVXVNNI_TU)
+DotTable avxvnni_dot_table() noexcept { return {kTable, (int)(sizeof kTable / sizeof kTable[0])}; }
+DotX4Table avxvnni_dot_x4_table() noexcept { return {kX4Table, (int)(sizeof kX4Table / sizeof kX4Table[0])}; }
+DotMtTable avxvnni_dot_mt_table() noexcept { return {kMtTable, (int)(sizeof kMtTable / sizeof kMtTable[0])}; }
+#else
 DotTable avx2_dot_table() noexcept { return {kTable, (int)(sizeof kTable / sizeof kTable[0])}; }
 DotX4Table avx2_dot_x4_table() noexcept { return {kX4Table, (int)(sizeof kX4Table / sizeof kX4Table[0])}; }
 DotMtTable avx2_dot_mt_table() noexcept { return {kMtTable, (int)(sizeof kMtTable / sizeof kMtTable[0])}; }
+#endif
 
 }  // namespace strata::quant
