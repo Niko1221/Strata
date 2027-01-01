@@ -31,6 +31,7 @@ bool cuda_ok(cudaError_t e, std::string& err, const char* what) {
 // h_meta_: [16..23] control, [24..39] block tokens. 16 positions don't fit at 8.
 static constexpr int df2_block_pos(int B) { return B == 16 ? 40 : 8; }
 
+
 }  // namespace
 
 LinearDrafter::~LinearDrafter() {
@@ -443,9 +444,12 @@ bool LinearDrafter::record_context(const float* taps, int n, cudaStream_t cs, st
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
 
-bool LinearDrafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
+bool LinearDrafter::record_block(cudaStream_t cs, std::string& err, bool rope, int head_rows) {
     try {
         const int B = block_rows_, ND = B - 1;
+        // Only the drafted rows the window picker can reach need the (vocab-wide) head,
+        // top-k and selector; the block layers themselves always run all B rows.
+        const int ND_run = (head_rows > 0 && head_rows < ND) ? head_rows : ND;
         if (rope) strata::kernels::df2_rope_table_inv(d_meta_ + df2_block_pos(B), B, rope_inv_d_, rt_blk_, cs);
         embed_target_rows(d_meta_ + 24, B, h_, cs);
         strata::kernels::df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
@@ -490,25 +494,25 @@ bool LinearDrafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
         // The target head and the selector both consume the final normalized
         // rows as BF16 values widened to FP32.  Keep the drafter core FP32, but
         // apply the same boundary rounding before either consumer.
-        launch_bf16_round_f32_inplace(fn_ + N_, (int64_t)ND * N_, cs);
-        strata::kernels::df2_quant_rows(fn_ + N_, N_, ND, xqp_, xdp_, cs);
-        run_head(fn_ + N_, ND, logits_, cs);
+        launch_bf16_round_f32_inplace(fn_ + N_, (int64_t)ND_run * N_, cs);
+        strata::kernels::df2_quant_rows(fn_ + N_, N_, ND_run, xqp_, xdp_, cs);
+        run_head(fn_ + N_, ND_run, logits_, cs);
         const auto& pred = find("candidate_selector.predecessor_codebook");
         const auto& succ = find("candidate_selector.successor_codebook");
         if (B == 16) {
-            tlwu::launch_topk32(logits_, (int)vocab_, topscratch_, topval_, toptok_, ND, cs);
-            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ND, cs, xqp_, xdp_);
+            tlwu::launch_topk32(logits_, (int)vocab_, topscratch_, topval_, toptok_, ND_run, cs);
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ND_run, cs, xqp_, xdp_);
             tlwu::launch_select32(hsel_, topval_, toptok_,
                                   reinterpret_cast<const uint16_t*>(blob_ + pred.off),
-                                  reinterpret_cast<const uint16_t*>(blob_ + succ.off), rank_, ND,
+                                  reinterpret_cast<const uint16_t*>(blob_ + succ.off), rank_, ND_run,
                                   d_meta_ + 16, out_tok_, out_prob_, reinterpret_cast<float*>(topscratch_),
                                   pred.dtype == "q4_0", cs);
         } else {
-            strata::kernels::df2_topk(logits_, (int)vocab_, nullptr, ND, topscratch_, topval_, toptok_, cs);
-            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ND, cs, xqp_, xdp_);
+            strata::kernels::df2_topk(logits_, (int)vocab_, nullptr, ND_run, topscratch_, topval_, toptok_, cs);
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ND_run, cs, xqp_, xdp_);
             strata::kernels::df2_select(hsel_, topval_, toptok_,
                                 reinterpret_cast<const uint16_t*>(blob_ + pred.off),
-                                reinterpret_cast<const uint16_t*>(blob_ + succ.off), rank_, ND,
+                                reinterpret_cast<const uint16_t*>(blob_ + succ.off), rank_, ND_run,
                                 d_meta_ + 16, out_tok_, out_prob_, cs, pred.dtype == "q4_0",
                                 reinterpret_cast<float*>(topscratch_));
         }
@@ -533,7 +537,7 @@ bool LinearDrafter::context(const float* taps, int n, int64_t pos0, std::string&
     return true;
 }
 
-bool LinearDrafter::draft_block_only(int64_t position, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+bool LinearDrafter::draft_block_only(int64_t position, int32_t anchor, int32_t* drafts, float* probs, std::string& err, int head_rows) {
     if (!bound_ || !drafts) { err = "ncx df2: not bound"; return false; }
     if (!cuda_ok(cudaStreamSynchronize(cs_), err, "ncx df2: pending work")) return false;
     const int B = block_rows_;
@@ -550,7 +554,7 @@ bool LinearDrafter::draft_block_only(int64_t position, int32_t anchor, int32_t* 
     for (int i = 1; i < B; ++i) h_meta_[24 + i] = mask_token_;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     copy_meta(cs_);
-    if (!record_block(cs_, err, true)) return false;
+    if (!record_block(cs_, err, true, head_rows)) return false;
     if (!cuda_ok(cudaStreamSynchronize(cs_), err, "ncx df2: draft sync")) return false;
     for (int i = 0; i < B - 1; ++i) {
         drafts[i] = h_out_[i];

@@ -639,11 +639,16 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         const double proj = max_k > 0 ? S.df2_best_k(max_k, budget, S.df2_draft_ms, proj_k) : 0.0;
         if (max_k > 0 && (proj >= plain_rate || ++S.df2_gate_probe >= S.cfg.mtp_probe_every)) {
             S.df2_gate_probe = 0;
+            // The deep probe is decided before the draft so the (vocab-wide) head, top-k and
+            // selector only cover the rows the window picker can reach; probe cycles run full.
+            const bool probe_due = S.df2_deep_probe >= 16;
+            if (probe_due) S.df2_deep_probe = 0;
+            const int head_rows = probe_due ? max_k : std::max(1, std::min(proj_k + 1, max_k));
             int32_t drafts[15] = {};
             float probs[15] = {};
             std::string err;
             const double td = now_s();
-            if (!e.df2->draft_block_only(e.pos, y_cur, drafts, probs, err)) {
+            if (!e.df2->draft_block_only(e.pos, y_cur, drafts, probs, err, head_rows)) {
                 std::fprintf(stderr, "ncx df2: draft failed: %s\n", err.c_str());
                 std::exit(2);
             }
@@ -662,15 +667,13 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             // of always paying for the full chain.  k = 0 (the anchor row alone) stands when
             // even the first draft's survival cannot cover a two-row window.
             int k_pick = 0;
-            double r_pick = 1.0 / S.cost(1);
-            int k_win = 0;
-            const double r_win = S.df2_best_k((int)chain.size(), budget, 0.0, k_win);
-            if (r_win > r_pick) { r_pick = r_win; k_pick = k_win; }
-            if (k_pick >= (int)chain.size()) {
-                S.df2_deep_probe = 0;  // the measured rate already picked the full chain
-            } else if (++S.df2_deep_probe >= 16) {
-                k_pick = (int)chain.size();  // periodic full-chain verify keeps the deep survival EMAs honest
-                S.df2_deep_probe = 0;
+            if (probe_due) {
+                k_pick = (int)chain.size();  // the periodic full-chain verify keeps the deep survival EMAs honest
+            } else {
+                double r_pick = 1.0 / S.cost(1);
+                int k_win = 0;
+                const double r_win = S.df2_best_k((int)chain.size(), budget, 0.0, k_win);
+                if (r_win > r_pick) k_pick = k_win;
             }
             chain.resize((size_t)k_pick);
             src = 3;
@@ -883,9 +886,10 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
         } else if (src == 3) {
             // DFlash2 uses the source counters above, not the MTP calibration bins; the
-            // per-depth survival EMAs feed the window choice and the draft gate.
+            // per-depth survival EMAs feed the window choice, the head-row budget and the draft gate.
             for (int k = 1; k <= K && k < 16; ++k)
                 S.df2_surv[k] = 0.97 * S.df2_surv[k] + (n_acc >= k ? 1.0 : 0.0);
+            ++S.df2_deep_probe;  // the probe clock: one tick per drafted cycle
         }
     }
     // the next position: history, cursors, SuffixDrafter + MTP dynamic context arena + catch-up

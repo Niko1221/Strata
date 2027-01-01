@@ -41,7 +41,7 @@ public:
     void reset();
     bool context(const float* taps_dev, int n, int64_t pos0, std::string& err);
     bool draft_block_only(int64_t position, int32_t anchor, int32_t* drafts, float* probs,
-                          std::string& err);
+                          std::string& err, int head_rows = -1);
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor,
                int32_t* drafts, float* probs, std::string& err);
 
@@ -89,7 +89,7 @@ private:
     void copy_meta(cudaStream_t cs);
     bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, int head_rows = -1);
     void embed_target_rows(const int32_t* tokens, int n, float* out, cudaStream_t cs);
     void run_head(const float* hidden, int n, float* logits, cudaStream_t cs);
 
