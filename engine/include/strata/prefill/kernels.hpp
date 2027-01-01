@@ -81,17 +81,17 @@ bool gr_upmix_r16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R1
                   float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 void gr_write_r16(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
 bool gr_write_norm_rs_r16(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
-                          float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx = 0);
+                          float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx = 0, bool f16img = false);
 bool gr_write_norm_rs_r16_inject(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                  const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
-                                 int64_t T, void* stream, int64_t ldx = 0);
+                                 int64_t T, void* stream, int64_t ldx = 0, bool f16img = false);
 bool gr_combine_f32_write_norm_rs_r16(uint16_t* R16, const float* Dm, const int32_t* slot, const float* w, const float* shared,
                                       const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
-                                      float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx = 0);
+                                      float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx = 0, bool f16img = false);
 bool gr_combine_f32_write_norm_rs_r16_inject(uint16_t* R16, const float* Dm, const int32_t* slot, const float* w,
                                              const float* shared, const float* sg, const float* inj, int64_t inj_ld,
                                              const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
-                                             uint16_t* xn16, float* inj_next_out, int64_t T, void* stream, int64_t ldx = 0);
+                                             uint16_t* xn16, float* inj_next_out, int64_t T, void* stream, int64_t ldx = 0, bool f16img = false);
 bool gr_combine_f16_write_norm_rs_r16(uint16_t* R16, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
                                       const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                       float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx = 0);
