@@ -9,7 +9,7 @@ function Probe() {
   return <>
     <div id="notice">{reading ? '' : issues.map(i => i.reason).join(' ')}</div>
     <div id="attached">{files.map(f => f.content).join(' ')}</div>
-    <ComposerControls session={{ id: 'test' } as any} draft="" onDraft={() => {}} onPreview={() => {}} ensureChat={() => 'test'}
+    <ComposerControls session={{ id: 'test', messages: [] } as any} draft="" onDraft={() => {}} onPreview={() => {}} ensureChat={() => 'test'}
       onError={() => {}} onSlash={() => {}} streaming={false} reading={reading}/>
   </>;
 }
