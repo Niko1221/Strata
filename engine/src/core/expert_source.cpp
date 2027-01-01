@@ -1863,6 +1863,7 @@ void FileExpertSource::close() {
     complement_pin_limit_ = 0;
     complement_lock_off_ = 0;
     complement_ready_ = false;
+    complement_file_frac_ = 0.0f;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
     if (!maps_.empty()) {
@@ -4505,6 +4506,9 @@ bool FileExpertSource::pin_cache_complement(
     uint64_t bytes = 0;
     if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_blob_bytes_, primary_gpu_pairs,
                                             additional_gpu_pairs, offsets, bytes, err)) return false;
+    int64_t complement_off_gpu = 0;
+    for (uint64_t o : offsets) if (o != kNoComplement) ++complement_off_gpu;
+    int64_t complement_in_ram = complement_off_gpu;
 #if defined(_WIN32)
     // #467: the GPU cache's pre-fill touched its experts through the mapping (~19 GiB on a 24 GB card), and Windows
     // counts those file pages in this process's working set, not as available: a 32 GB PC read 0.44 GiB here
@@ -4702,6 +4706,9 @@ bool FileExpertSource::pin_cache_complement(
                          (long long) budget_lent, (long long) budget_lendable, (double) (at - at0) / 1073741824.0,
                          (double) (budget_bytes - at0) / 1073741824.0);
         }
+        complement_in_ram = 0;
+        for (size_t i = 0; i < offsets.size(); ++i)
+            if (offsets[i] != kNoComplement && ranked[i] != kNoComplement) ++complement_in_ram;
         offsets.swap(ranked);
         bytes = at;
         lend_from_slot = -1;
@@ -5568,6 +5575,11 @@ bool FileExpertSource::pin_cache_complement(
     complement_lock_off_ = lock_off;
     complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
     complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
+    const int64_t complement_file_experts =
+        complement_off_gpu > complement_in_ram ? complement_off_gpu - complement_in_ram : 0;
+    complement_file_frac_ = (complement_file_experts > 0 && complement_off_gpu > 0)
+                                ? (float) complement_file_experts / (float) complement_off_gpu
+                                : 0.0f;
     complement_ready_ = true;
     std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s\n",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
@@ -5978,6 +5990,22 @@ int FileExpertSource::tier_of(int64_t layer, int64_t expert) const {
 #else
     return 2;
 #endif
+}
+
+float FileExpertSource::route_file_frac() const {
+    if (complement_ready_) return complement_file_frac_;
+    return !direct_.empty() ? 1.0f : 0.0f;
+}
+
+bool FileExpertSource::is_file_backed(int64_t layer, int64_t expert) const {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    if (complement_ready_) {
+        const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        if (resident_blob(index) != nullptr) return false;
+        if (!override_.empty() && index < override_.size() && override_[index] != nullptr) return false;
+        return true;
+    }
+    return !direct_.empty();
 }
 
 void FileExpertSource::commit_copies() {
@@ -6399,18 +6427,24 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // (not taken from #6023: the tail skip with a peer card - it changes the bits of a --peer-device run that sets
         // STRATA_ROUTE_TAIL_SKIP, and the owner's default for the skip is off; the peer-resident test below stays, it is right)
         if (tail_rank > 0 && d.peer == nullptr && d.remote_count == 0) {
-            int minr[kMaxWindowEntries];
-            for (int q = 0; q < nd; ++q) minr[q] = 99;
+            const float* route_w = d.plan->route_weights;
+            const float file_frac = (route_w != nullptr && d.src != nullptr) ? d.src->route_file_frac() : 0.0f;
+            uint8_t entry_tier[kMaxWindowEntries];
+            uint8_t entry_drop[kMaxWindowEntries];
             for (int64_t i = 0; i < n; ++i) {
-                int q = 0;
-                while (q < nd && distinct[q] != first_of[i]) ++q;
-                if (q < nd) minr[q] = std::min(minr[q], (int) (i % k));
+                const int32_t e = ids[i];
+                if (e < 0 || e >= d.n_expert ||
+                    d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) {
+                    entry_tier[i] = kTailTierGpu;
+                } else if (file_frac > 0.0f && d.src != nullptr && d.src->is_file_backed(d.layers, e)) {
+                    entry_tier[i] = kTailTierFile;
+                } else {
+                    entry_tier[i] = kTailTierRam;
+                }
             }
+            compute_route_tail_skip(ids, route_w, entry_tier, (int) n, (int) k, tail_rank, file_frac, entry_drop);
             for (int q = 0; q < nd; ++q) {
-                const int32_t e = ids[distinct[q]];
-                if (e < 0 || e >= d.n_expert || minr[q] < tail_rank) continue;
-                if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ||
-                    (d.peer != nullptr && d.peer->has(d.layers, e))) continue;   // resident
+                if (entry_drop[distinct[q]] == 0) continue;
                 skip_d[q] = true;
                 --nmiss;
                 ++d.tail_experts;

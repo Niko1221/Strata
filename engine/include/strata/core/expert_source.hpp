@@ -335,6 +335,10 @@ public:
     virtual bool wants_scores() const { return false; }
     /// Whether `warm` does anything (the predictor is not run otherwise).
     virtual bool warms() const { return false; }
+    /// Fraction of off-GPU experts homed on disk/SSD (0 when all off-GPU experts fit in RAM).
+    virtual float route_file_frac() const { return 0.0f; }
+    /// True when off-GPU expert `(layer, expert)` is served from disk rather than RAM (O(1), no syscalls).
+    virtual bool is_file_backed(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
 protected:
     /// What model_inputs() returns; set by a source's open().
     void record_inputs(const std::string& pack_experts, const std::string& gguf,
@@ -448,6 +452,7 @@ struct GpuPlanSink {
     bool host_zeroes_hits = false;   ///< per-window override: GPU uses copy_or_zero_from_mapped, so host must zero hit/PCIe rows in h_ymiss
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    const float* route_weights = nullptr;  ///< host-mapped routing weights for current group (when published), or nullptr
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -932,6 +937,8 @@ public:
     /// Where an expert outside the GPU is now: 0 the RAM copy, 1 the files with its pages in the page cache, 2 the files, cold
     /// (Linux: four sampled pages; elsewhere 2).
     int tier_of(int64_t layer, int64_t expert) const;
+    float route_file_frac() const override;
+    bool is_file_backed(int64_t layer, int64_t expert) const override;
     uint64_t blob_bytes(int64_t layer) const {
         return layer >= 0 && (size_t) layer < layer_blob_bytes_.size() ? layer_blob_bytes_[(size_t) layer] : 0;
     }
@@ -1384,6 +1391,7 @@ private:
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
     bool complement_ready_ = false;
+    float complement_file_frac_ = 0.0f;       ///< fraction of off-GPU experts spilled to disk when complement_ready_
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
