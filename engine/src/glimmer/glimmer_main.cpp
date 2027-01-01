@@ -403,6 +403,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 continue;
             }
             if (slots[static_cast<size_t>(bg.slot)].active) {
+                // A caller can send BSTOP as soon as it reads the busy reply.
+                in->over(seq);
+                over.in = nullptr;
                 std::printf("ERR BGEN: slot %d busy\n", bg.slot);
                 std::fflush(stdout);
                 continue;
