@@ -1727,10 +1727,12 @@ int gemv_bench_main() {
 __global__ void k_scatter_rows(const float* __restrict__ src, const int* __restrict__ pidx, int n, float* __restrict__ y) {
     const int r = blockIdx.x;
     if (r >= n) return;
-    for (int j = threadIdx.x; j < 768; j += blockDim.x) y[(size_t)pidx[r] * 768 + j] = src[(size_t)r * 768 + j];
+    const float4 v = reinterpret_cast<const float4*>(src + (size_t)r * 768)[threadIdx.x];
+    const int d = pidx[r];
+    reinterpret_cast<float4*>(y + (size_t)d * 768)[threadIdx.x] = v;
 }
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st) {
-    if (n > 0) k_scatter_rows<<<n, 256, 0, st>>>(src, pidx, n, y);
+    if (n > 0) k_scatter_rows<<<n, 192, 0, st>>>(src, pidx, n, y);
 }
 
 // kbench helper: plain 16-byte streaming read of the selected slabs (upper bound of what any expert kernel can reach at this size)

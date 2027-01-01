@@ -1309,7 +1309,8 @@ struct Engine {
     uint64_t promo_gen = 1;
     bool pool_fuse = std::getenv("NCX_POOL_FUSE") == nullptr || std::atoi(std::getenv("NCX_POOL_FUSE")) != 0;
     cudaStream_t stc = nullptr;
-    cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
+    cudaEvent_t ev_copy = nullptr, ev_ids = nullptr, ev_d2h = nullptr;
+    cudaStream_t st_d2h = nullptr;
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
     struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; bool redo = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
@@ -4988,6 +4989,8 @@ void Engine::setup_experts() {
     CK(cudaStreamCreateWithFlags(&stc, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&ev_copy, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_ids, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&ev_d2h, cudaEventDisableTiming));
+    CK(cudaStreamCreateWithFlags(&st_d2h, cudaStreamNonBlocking));
     for (int i = 0; i < 2; ++i) { CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming)); }
     {
         int thr = cpu_threads;
@@ -8305,10 +8308,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         const bool peer_early_sw = false;
 #endif
         pp.early = early_on && d_tab_all && decode_like && (!peer || peer_early_sw) && taps_dir.empty() && !sub_cb;
-        CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-        if (use_cpu || use_cpu_short) CK(cudaMemcpyAsync(h_lat_ptr(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        CK(cudaEventRecord(ev_d2h, st));
+        CK(cudaStreamWaitEvent(st_d2h, ev_d2h, 0));
+        CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st_d2h));
+        if (use_cpu || use_cpu_short) CK(cudaMemcpyAsync(h_lat_ptr(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st_d2h));
         ncx::launch_expert_prep(d_latent, T, xs, st);
-        CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
+        CK(cudaEventRecord(ev_ids, st_d2h));  // the host waits for the ids on this event, not for the whole stream
 #if defined(STRATA_USE_HIP)
         static const int hip_kick_env = std::getenv("NCX_HIP_KICK") ? std::atoi(std::getenv("NCX_HIP_KICK")) : -1;
         const bool hip_kick = (hip_kick_env >= 0) ? (hip_kick_env != 0) : (arch.cls == ncx::ArchClass::RDNA4);
