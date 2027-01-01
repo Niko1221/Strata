@@ -148,10 +148,13 @@ def build(metrics: dict | None) -> dict | None:
             speed, speed_note = (request_speed(last) if last else None), "last request"
     slots, total_slots = _num(engine.get("expert_slots")), _num(engine.get("experts"))
     cache_mib = _num(engine.get("expert_cache_mib"))
+    tp_active = bool(engine.get("tp_active")) if engine.get("tp_active") is not None else (
+        str(engine.get("tp") or "").strip().lower() in ("2", "true", "on")
+    )
     gen, genmax, width = _num(hw.get("gpu_pcie_gen")), _num(hw.get("gpu_pcie_gen_max")), _num(hw.get("gpu_pcie_width"))
     width_cap = _num(hw.get("gpu_pcie_width_max"))     # how wide this card could go: x8 under x16 means the slot or the board capped it
     model = {
-        "model": engine.get("model"), "max_context": max_ctx, "state": state, "state_raw": state_raw, "queued": int(queued),
+        "model": engine.get("model"), "max_context": max_ctx, "tp_active": tp_active, "state": state, "state_raw": state_raw, "queued": int(queued),
         "progress": (done, total), "phase_text": {"Idle": "Waiting for a request", "Reading": "Reading prompt", "Generating": "Generating a reply",
                                                  "Queued": "Requests are queued", "Error": "Model unavailable"}[state],
         "context": (used, max_ctx),
@@ -410,6 +413,8 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     for n in STATES:
         txt = f"[{n}]" if n == state else n
         st.append(txt + "  ", style=(state_color if n == state and state != "Idle" else "bold" if n == state else "dim"))
+    if model.get("tp_active"):
+        st.append("[TP=2]  ", style=f"bold {accent}")
     if done is not None and total:
         right_txt = f"{tokens(done)} / {tokens(total)} tokens {dot} {pct}%"
     elif model["queued"]:

@@ -8,6 +8,7 @@
 
 import { createInterface } from 'node:readline';
 import { VISUAL_BROWSER_TOOLS } from '../visual-browser-tools.mjs';
+import { formatProgressNotification, handleMcpHandshake } from './mcp-protocol.mjs';
 
 const API_BASE = process.env.STRATA_VISUAL_BROWSER_API || '';
 const TOKEN = process.env.STRATA_VISUAL_BROWSER_TOKEN || '';
@@ -89,16 +90,13 @@ if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || proc
     if (req.id === undefined || req.id === null) return;
 
     try {
-      if (req.method === 'initialize') {
-        write({
-          jsonrpc: '2.0',
-          id: req.id,
-          result: {
-            protocolVersion: '2024-11-05',
-            capabilities: { tools: {} },
-            serverInfo: { name: 'strata-visual-browser', version: '1.0.0' },
-          },
-        });
+      const handshake = handleMcpHandshake(req, { serverInfo: { name: 'strata-visual-browser', version: '2.0.0' }, capabilities: { tools: {} } });
+      if (handshake) {
+        write({ jsonrpc: '2.0', id: req.id, result: handshake.result });
+        return;
+      }
+      if (req.method === 'ping') {
+        write({ jsonrpc: '2.0', id: req.id, result: {} });
         return;
       }
       if (req.method === 'tools/list') {
@@ -122,7 +120,11 @@ if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || proc
         const stop = new AbortController();
         running.set(req.id, stop);
         try {
+          const pStart = formatProgressNotification(meta?.progressToken, 0, 1, `Running ${name}`);
+          if (pStart) write(pStart);
           const result = await callHostTool(name, args, { meta, signal: stop.signal });
+          const pDone = formatProgressNotification(meta?.progressToken, 1, 1, 'Completed');
+          if (pDone) write(pDone);
           write({ jsonrpc: '2.0', id: req.id, result });
         } catch (err) {
           write({

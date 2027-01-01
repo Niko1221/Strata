@@ -431,5 +431,68 @@ class NoApiKey(unittest.TestCase):
         self.assertIn("public internet", open_server_warning(8080, public=True))
 
 
+class BearerAndApiKeyAuth(unittest.TestCase):
+    """#12171: Authorization: Bearer parsing (multiple headers, whitespace, comma-joined) and x-api-key fallback."""
+
+    def test_bearer_or_api_keys_unit(self):
+        from email.message import Message
+        from serve.server import bearer_or_api_keys
+
+        self.assertEqual(bearer_or_api_keys(None), [])
+        self.assertEqual(bearer_or_api_keys({}), [])
+        self.assertEqual(bearer_or_api_keys({"Authorization": "Bearer sk-123"}), ["sk-123"])
+        self.assertEqual(bearer_or_api_keys({"Authorization": "  bearer\t  sk-123  "}), ["sk-123"])
+        self.assertEqual(bearer_or_api_keys({"Authorization": "Basic dXNlcjpwYXNz, Bearer sk-123"}), ["sk-123"])
+        self.assertEqual(bearer_or_api_keys({"Authorization": "Bearer ", "x-api-key": "  sk-456 "}), ["sk-456"])
+        # Multiple Authorization headers (RFC 7230 / http.client.HTTPMessage.get_all)
+        msg = Message()
+        msg["Authorization"] = "Basic dXNlcjpwYXNz"
+        msg["Authorization"] = "Bearer sk-second"
+        msg["x-api-key"] = "sk-fallback"
+        self.assertEqual(bearer_or_api_keys(msg), ["sk-second", "sk-fallback"])
+
+    def test_bearer_variants_and_fallback_over_http(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "</think>\n\nok", max_context=4096), tok,
+                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.api_key = "sk-strata-42chars-test-key"
+        svc.telemetry_key = "sk-telemetry-only"
+        httpd = serve(svc, port=0)
+        port = httpd.server_address[1]
+        try:
+            def call(path, header_lines):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    c.putrequest("GET", path)
+                    for k, v in header_lines:
+                        c.putheader(k, v)
+                    c.endheaders()
+                    r = c.getresponse()
+                    r.read()
+                    return r.status
+                finally:
+                    c.close()
+
+            for hdrs in (
+                [("Authorization", "Bearer sk-strata-42chars-test-key")],
+                [("Authorization", "  bearer   sk-strata-42chars-test-key  ")],
+                [("Authorization", "Basic dXNlcjpwYXNz"), ("Authorization", "Bearer sk-strata-42chars-test-key")],
+                [("Authorization", "Basic dXNlcjpwYXNz, Bearer sk-strata-42chars-test-key")],
+                [("Authorization", "Bearer wrong-key"), ("x-api-key", "sk-strata-42chars-test-key")],
+                [("Authorization", "Bearer "), ("x-api-key", "  sk-strata-42chars-test-key ")],
+                [("x-api-key", "sk-strata-42chars-test-key")],
+            ):
+                with self.subTest(hdrs=hdrs):
+                    self.assertEqual(call("/v1/models", hdrs), 200)
+            self.assertEqual(call("/v1/models", [("Authorization", "Bearer wrong-key")]), 401)
+            self.assertEqual(call("/v1/models", []), 401)
+            self.assertEqual(call("/v1/telemetry", [("Authorization", "  bearer   sk-telemetry-only ")]), 200)
+            self.assertEqual(call("/v1/telemetry", [("x-api-key", "sk-telemetry-only")]), 200)
+            self.assertEqual(call("/v1/telemetry", [("Authorization", "Bearer wrong-key")]), 401)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

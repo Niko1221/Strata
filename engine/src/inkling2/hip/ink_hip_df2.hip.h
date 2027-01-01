@@ -382,7 +382,7 @@ template <int MR = kGemvMR>
 __global__ void __launch_bounds__(64, 4) k_hdf2_gemv_q8_r9700(const int8_t* __restrict__ W, const float* __restrict__ wsc,
                                                               const int8_t* __restrict__ xq, const float* __restrict__ xs,
                                                               float* __restrict__ Y, int M, int N, int K, int n_chunks) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     extern __shared__ __align__(16) uint8_t g_smem[];
     const int nb = K >> 5;
     int8_t* sq = reinterpret_cast<int8_t*>(g_smem);
@@ -440,7 +440,7 @@ __global__ void __launch_bounds__(64, 4) k_hdf2_gemv_q8_r9700(const int8_t* __re
 __global__ void __launch_bounds__(64, 4) k_hdf2_gemv_sf4_r9700(const uint8_t* __restrict__ Wp, const uint8_t* __restrict__ Ws, float w_outer,
                                                                const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ Y,
                                                                int M, int N, int K, int n_chunks) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     extern __shared__ __align__(16) uint8_t g_smem[];
     const int nb = K >> 5;
     int8_t* sq = reinterpret_cast<int8_t*>(g_smem);
@@ -522,7 +522,7 @@ __global__ void __launch_bounds__(256) k_hdf2_gemv_sf4_gu_swiglu_r9700(
     const uint8_t* __restrict__ Wu_p, const uint8_t* __restrict__ Wu_s, float ou,
     const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ act_out,
     int M, int N, int K, int n_chunks) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     extern __shared__ __align__(16) uint8_t g_smem[];
     __shared__ float s_gu[32][kGemvMR];
     const int nb = K >> 5;
@@ -618,7 +618,7 @@ __global__ void __launch_bounds__(256, 2) k_hdf2_wmma_q8_r9700(
     const int8_t* __restrict__ W, const float* __restrict__ wsc,
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 64, BN = 128, BK = 64;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
@@ -702,7 +702,7 @@ __global__ void __launch_bounds__(256, 2) k_hdf2_wmma_sf4_r9700(
     const uint8_t* __restrict__ Wu_p, const uint8_t* __restrict__ Wu_s, float ou,
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 64, BN = 64, BK = 64, STR = 80;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
@@ -854,7 +854,7 @@ __global__ void __launch_bounds__(64, 8) k_hdf2_wmma_q8_m16_r9700(
     const int8_t* __restrict__ W, const float* __restrict__ wsc,
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 16, BN = 32, BK = 64;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
@@ -927,7 +927,7 @@ __global__ void __launch_bounds__(128, 8) k_hdf2_wmma_q8_m16_bn16_r9700(
     const int8_t* __restrict__ W, const float* __restrict__ wsc,
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 16, BN = 16, BK = 64;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
@@ -1012,7 +1012,7 @@ __global__ void __launch_bounds__(128, 8) k_hdf2_wmma_sf4_m16_bn16_r9700(
     const uint8_t* __restrict__ Wg_p, const uint8_t* __restrict__ Wg_s, float og,
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 16, BN = 16, BK = 64, STR = 80;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
@@ -1140,7 +1140,7 @@ __global__ void __launch_bounds__(128, 8) k_hdf2_wmma_sf4_m16_r9700(
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K,
     int8_t* __restrict__ aq_out = nullptr, float* __restrict__ as_out = nullptr) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 16, BN = 32, BK = 64, STR = 80;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
@@ -1984,6 +1984,7 @@ struct HipDf2Hooks {
     bool r9700_fast = false;          // Opt-in R9700 FAST mode only (strictly false everywhere else!)
     bool compact_rings = false;       // Opt-in R9700 C16..C64 compact 1088-token context rings
     std::function<void(const float* d_hd_rows, const int8_t* d_aq_rows, const float* d_as_rows, int n_rows, int32_t* d_cand_out, float* d_tail_out)> head_top16;
+    std::function<bool(size_t&, size_t&)> vram_info;  // #12156: true free VRAM (accounts for other apps on Linux amdgpu)
 };
 
 struct InkHipDFlash2 {
@@ -2393,7 +2394,8 @@ struct InkHipDFlash2 {
         if (s >= 1) {
             size_t vf = 0, vt = 0;
             const size_t min_free = h.compact_rings ? (640ull << 20) : (1024ull << 20);
-            room = hipMemGetInfo(&vf, &vt) == hipSuccess && vf > 2 * one + min_free;
+            const bool have_vf = h.vram_info ? h.vram_info(vf, vt) : (hipMemGetInfo(&vf, &vt) == hipSuccess);
+            room = have_vf && vf > 2 * one + min_free;
         }
         if (!room || hipMalloc((void**)&k, one) != hipSuccess || hipMalloc((void**)&v, one) != hipSuccess) {
             (void)hipGetLastError();

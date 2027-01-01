@@ -858,6 +858,22 @@ class LinuxHipRuntimeGate(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("--hip-probe", r.stdout)
 
+    def test_windows_hip_default_search_finds_rocm_llvm_libomp_and_notice(self):
+        from unittest import mock
+        import lib_notices
+        import package_engine
+        with tempfile.TemporaryDirectory() as td:
+            rocm = Path(td) / "rocm"
+            llvm_bin = rocm / "lib" / "llvm" / "bin"
+            rocm_bin = rocm / "bin"
+            llvm_bin.mkdir(parents=True)
+            rocm_bin.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"ROCM_PATH": str(rocm), "HIP_PATH": "", "CUDA_PATH": "", "PATH": ""}):
+                dirs = package_engine._default_search("windows-x86_64")
+            self.assertIn(rocm_bin, dirs)
+            self.assertIn(llvm_bin, dirs)
+            self.assertEqual(lib_notices.rule_for("libomp140.x86_64.dll"), ("llvm-openmp.txt",))
+
 
 if __name__ == "__main__":
     unittest.main()

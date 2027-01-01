@@ -48,6 +48,8 @@
   color: var(--st-ink);
 }
 .version-menu button:enabled:active, .version-menu .version-row.is-on { background: var(--st-fill-press); }
+.version-menu .version-row[data-status="loaded"] { background: color-mix(in srgb, var(--st-accent-tint) 55%, transparent); }
+.version-menu .version-row[data-status="loading"] { background: color-mix(in srgb, var(--st-info-tint) 55%, transparent); }
 .version-menu button:focus-visible { outline: 2px solid var(--st-focus); outline-offset: -2px; }
 .version-menu .st-icon { flex: none; }
 .version-menu mark { background: color-mix(in srgb, currentColor 12%, transparent); color: inherit; border-radius: 3px; }

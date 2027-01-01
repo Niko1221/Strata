@@ -1240,6 +1240,8 @@ void cpu_ffn_slice_worker(const CpuFfnSliceParams& p, int worker_id, int n_worke
         const int nsb_all  = n_ff_host / 256;
         const int sb_lo    = gu_r0 / 256;
         const int sb_hi    = gu_r1 / 256;
+        const float g_scale = (p.gate.qtype == kQTypeNVFP4) ? p.gate.nvfp4_scale : 1.0f;
+        const float u_scale = (p.up.qtype   == kQTypeNVFP4) ? p.up.nvfp4_scale   : 1.0f;
 
         for (int t0 = 0; t0 < p.T; t0 += kCpuFfnTileT) {
             const int nt = std::min(kCpuFfnTileT, p.T - t0);
@@ -1253,7 +1255,7 @@ void cpu_ffn_slice_worker(const CpuFfnSliceParams& p, int worker_id, int n_worke
                 const float* gr = tmp_g.data() + static_cast<size_t>(ti) * n_ff_host;
                 const float* ur = tmp_u.data() + static_cast<size_t>(ti) * n_ff_host;
                 for (int r = gu_r0; r < gu_r1; ++r) {
-                    mid_row[r] = silu_f32(gr[r]) * ur[r];
+                    mid_row[r] = silu_f32(gr[r] * g_scale) * (ur[r] * u_scale);
                 }
                 if (parallel_quant_a) {
                     if (need_d_q80) {
@@ -1336,6 +1338,7 @@ void cpu_ffn_slice_worker(const CpuFfnSliceParams& p, int worker_id, int n_worke
 
     const int d_r0 = static_cast<int>((static_cast<int64_t>(p.n_embd) * worker_id) / n_workers);
     const int d_r1 = static_cast<int>((static_cast<int64_t>(p.n_embd) * (worker_id + 1)) / n_workers);
+    const float d_scale = (p.down.qtype == kQTypeNVFP4) ? p.down.nvfp4_scale : 1.0f;
     if (d_r0 < d_r1) {
         if (!p.accumulate_y) {
             for (int t0 = 0; t0 < p.T; t0 += kCpuFfnTileT) {
@@ -1344,6 +1347,12 @@ void cpu_ffn_slice_worker(const CpuFfnSliceParams& p, int worker_id, int n_worke
                                       d_r0, d_r1, *a_act, t0, nt,
                                       p.y_cpu + static_cast<size_t>(t0) * p.n_embd,
                                       p.n_embd, p.simd_override);
+                if (d_scale != 1.0f) {
+                    for (int ti = 0; ti < nt; ++ti) {
+                        float* dst = p.y_cpu + static_cast<size_t>(t0 + ti) * p.n_embd;
+                        for (int r = d_r0; r < d_r1; ++r) dst[r] *= d_scale;
+                    }
+                }
             }
         } else {
             thread_local std::vector<float> tmp_y;
@@ -1357,7 +1366,7 @@ void cpu_ffn_slice_worker(const CpuFfnSliceParams& p, int worker_id, int n_worke
                 for (int ti = 0; ti < nt; ++ti) {
                     float* dst = p.y_cpu + static_cast<size_t>(t0 + ti) * p.n_embd;
                     const float* src = tmp_y.data() + static_cast<size_t>(ti) * p.n_embd;
-                    for (int r = d_r0; r < d_r1; ++r) dst[r] += src[r];
+                    for (int r = d_r0; r < d_r1; ++r) dst[r] += src[r] * d_scale;
                 }
             }
         }
