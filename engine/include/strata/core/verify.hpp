@@ -541,6 +541,9 @@ public:
             device_pcie_fill_batch_ = false;
         }
     }
+    /// Publish host-mapped router weights (`h_w_`) alongside `h_ids_` on every doorbell ring (used by progressive
+    /// SSD-aware `STRATA_ROUTE_TAIL_SKIP` when off-GPU experts spill to disk).  Before `init`.
+    void set_publish_weights(bool on) { publish_weights_ = on; }
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
     /// which never ask the host.  The pointer must outlive the verifier's windows.
     bool set_adapt_gate(AdaptGate* g) {
@@ -823,6 +826,7 @@ private:
     // pipelined windows (pl_launch ...)
     cudaStream_t ext_stream_ = nullptr;   ///< set_stream: the stage's shared stream (not destroyed here)
     bool always_publish_ = false;
+    bool publish_weights_ = false;
     bool adapt_gate_wait(int32_t layer, std::string& err);
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);

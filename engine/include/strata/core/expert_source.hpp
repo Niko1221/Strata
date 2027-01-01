@@ -335,6 +335,10 @@ public:
     virtual bool wants_scores() const { return false; }
     /// Whether `warm` does anything (the predictor is not run otherwise).
     virtual bool warms() const { return false; }
+    /// Fraction of off-GPU experts homed on disk/SSD (0 when all off-GPU experts fit in RAM).
+    virtual float route_file_frac() const { return 0.0f; }
+    /// True when off-GPU expert `(layer, expert)` is served from disk rather than RAM (O(1), no syscalls).
+    virtual bool is_file_backed(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
 protected:
     /// What model_inputs() returns; set by a source's open().
     void record_inputs(const std::string& pack_experts, const std::string& gguf,
@@ -376,6 +380,7 @@ public:
     void stats_score(int64_t layer, const int32_t* ids, int64_t n, const int32_t* host_res, int pcie_num = 0);
     int64_t predicted() const { return predicted_.load(std::memory_order_relaxed); }
     int64_t skipped() const { return skipped_.load(std::memory_order_relaxed); }
+    int64_t tail_pruned() const { return tail_pruned_.load(std::memory_order_relaxed); }
     double busy_ms() const { return (double) busy_us_.load(std::memory_order_relaxed) / 1000.0; }
 
 private:
@@ -397,7 +402,7 @@ private:
     ForesightSwap* fs_ = nullptr;    ///< (under mu_)
     std::vector<float> x_;           ///< pending activation buffer (overwritten by submit() without dropping!)
     std::vector<float> work_x_;      ///< worker's active copy while busy_ == true
-    std::atomic<int64_t> predicted_{0}, skipped_{0};
+    std::atomic<int64_t> predicted_{0}, skipped_{0}, tail_pruned_{0};
     std::atomic<uint64_t> busy_us_{0};
     // STRATA_LOOKAHEAD_STATS
     bool stats_on_ = false;
@@ -448,6 +453,7 @@ struct GpuPlanSink {
     bool host_zeroes_hits = false;   ///< per-window override: GPU uses copy_or_zero_from_mapped, so host must zero hit/PCIe rows in h_ymiss
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    const float* route_weights = nullptr;  ///< host-mapped routing weights for current group (when published), or nullptr
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -932,6 +938,8 @@ public:
     /// Where an expert outside the GPU is now: 0 the RAM copy, 1 the files with its pages in the page cache, 2 the files, cold
     /// (Linux: four sampled pages; elsewhere 2).
     int tier_of(int64_t layer, int64_t expert) const;
+    float route_file_frac() const override;
+    bool is_file_backed(int64_t layer, int64_t expert) const override;
     uint64_t blob_bytes(int64_t layer) const {
         return layer >= 0 && (size_t) layer < layer_blob_bytes_.size() ? layer_blob_bytes_[(size_t) layer] : 0;
     }
@@ -1324,7 +1332,11 @@ private:
     std::vector<std::thread> io_workers_;
     std::mutex io_mu_;
     std::condition_variable io_cv_;
-    std::deque<std::pair<int32_t, int32_t>> io_q_;   ///< (layer, expert) to read ahead
+    struct IoAheadItem { int32_t layer, expert; uint32_t gen; };
+    std::deque<std::pair<int32_t, int32_t>> io_demand_q_; ///< (layer, expert) demand reads (always preempt speculative)
+    std::deque<IoAheadItem> io_q_;                        ///< speculative lookahead (layer, expert, gen) to read ahead
+    uint32_t io_gen_ = 0;                                 ///< (under stage_mu_) window generation incremented on layer wrap
+    std::atomic<uint64_t> io_cursor_{0};                  ///< (io_gen_ << 32) | (uint32_t)cur_layer, updated in begin_layer
     bool io_quit_ = false;
     // ---- 149-prefetch: the scheduled read-ahead (STRATA_IO_PF_SCHED=1)
     struct IoJob { int32_t layer, expert; float conf; uint64_t deadline; uint64_t bytes; };
@@ -1360,7 +1372,6 @@ private:
     uint64_t cached_bytes(int64_t layer, int64_t expert, uint64_t& total, bool exact = true) const;
     void io_worker();
     void io_enqueue(int64_t layer, int64_t expert, bool ahead = false);   ///< ahead: a prediction (warm), not a layer's demand
-    static constexpr int32_t kIoAhead = 1 << 30;      ///< io_q_: the expert field's flag for a prediction
     void io_stop();
     const uint8_t* io_blob(int64_t layer, int64_t expert);
     const uint8_t* base_ = nullptr;
@@ -1384,6 +1395,7 @@ private:
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
     bool complement_ready_ = false;
+    float complement_file_frac_ = 0.0f;       ///< fraction of off-GPU experts spilled to disk when complement_ready_
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region

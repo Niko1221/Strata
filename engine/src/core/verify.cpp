@@ -2474,7 +2474,7 @@ void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
 #endif
 
 void Verifier::init_res_check() {
-    const int32_t* res = remote_opt_ || always_publish_ ? nullptr : hits_.d_res;
+    const int32_t* res = remote_opt_ || always_publish_ || publish_weights_ ? nullptr : hits_.d_res;
 #if defined(STRATA_USE_HIP)
     if (g_doorbell_store) res = nullptr;
 #endif
@@ -5475,7 +5475,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (dev_pcie) {
                 doorbell_publish_skip(xm, ids_ + tb * K, (int64_t) n * N, (int64_t) n * K,
                                       m_x_ + tb * N, m_ids_ + tb * K, m_seq_, skip_ + grp, ring, cs);
-            } else if (remote_opt_ || always_publish_)
+            } else if (remote_opt_ || always_publish_ || publish_weights_)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else {
@@ -7944,6 +7944,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
+        sink_.route_weights = publish_weights_ ? (h_w_ + (size_t) tb * ss.k) : nullptr;
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
@@ -10731,6 +10732,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         // The recorded graph consumes the helper mask and weighted sum just as
         // the solo graph does. Reset both and supply this layer's routing weights.
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
+        sink_.route_weights = publish_weights_ ? h_w_ : nullptr;
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
@@ -11256,6 +11258,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         set_plan_slot(0);
         sink_.host_zeroes_hits = dev_pcie_batch;
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
+        sink_.route_weights = publish_weights_ ? h_w_ : nullptr;
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
@@ -11762,6 +11765,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         sink_.peer_signals_flag = false;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
+        sink_.route_weights = publish_weights_ ? (h_w_ + (size_t) tb * ss.k) : nullptr;
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);

@@ -21173,6 +21173,10 @@ int main(int argc, char** argv) {
 #endif
                     vs.n_slots = gs.cache.slots();
                     gs.ver.set_remote_expert_opt(remote_opt.get());
+                    if (strata::core::tail_skip_rank() > 0 &&
+                        !strata::core::route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM")) &&
+                        drive.d.src != nullptr && drive.d.src->route_file_frac() > 0.0f)
+                        gs.ver.set_publish_weights(true);
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
                     // rows, the hand-off's size) and bounds its captured batch layouts like the first (below)
                     if (batch_mtp) gs.ver.set_batch_graph_limit(64);
@@ -21249,6 +21253,10 @@ int main(int argc, char** argv) {
                 gs.ver_b.bind_providers(cuda_providers);
 #endif
                 gs.ver_b.bind_compiled_engine(&compiled_engine);
+                if (strata::core::tail_skip_rank() > 0 &&
+                    !strata::core::route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM")) &&
+                    drive.d.src != nullptr && drive.d.src->route_file_frac() > 0.0f)
+                    gs.ver_b.set_publish_weights(true);
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
@@ -21275,6 +21283,10 @@ int main(int argc, char** argv) {
             ver_b.bind_providers(cuda_providers);
 #endif
             ver_b.bind_compiled_engine(&compiled_engine);
+            if (strata::core::tail_skip_rank() > 0 &&
+                !strata::core::route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM")) &&
+                drive.d.src != nullptr && drive.d.src->route_file_frac() > 0.0f)
+                ver_b.set_publish_weights(true);
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -21284,6 +21296,10 @@ int main(int argc, char** argv) {
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
         ver.set_remote_expert_opt(remote_opt.get());
+        if (strata::core::tail_skip_rank() > 0 &&
+            !strata::core::route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM")) &&
+            drive.d.src != nullptr && drive.d.src->route_file_frac() > 0.0f)
+            ver.set_publish_weights(true);
         // A physical hit can still be a CPU job for the reference cache.
         // Publish the activations even if every routed expert is resident.
         if (reference_slots) ver.set_always_publish(true);
@@ -24101,10 +24117,17 @@ int main(int argc, char** argv) {
         // lower is neither copied nor computed; STRATA_ROUTE_TAIL_SKIP=7 turns it on (KL 0.0126 against exact routing, decode x1.24 to x1.29 on UD-Q4_K_XL, RTX
         // 5090; docs/DETAILS.md), 1 to 9 pick a rank.  An unset value is rank 0 (strata/core/tail_skip_default.hpp), so this start-up sets nothing.
         // Nothing to say when every expert is in VRAM.
-        if (strata::core::tail_skip_rank() > 0 && !all_experts_resident)
-            std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP=%d is ON: a missed expert that every token of a verify window routes at rank %d or "
-                                 "lower is skipped (answers differ slightly); it is off when STRATA_ROUTE_TAIL_SKIP is not set or is 0\n",
-                         strata::core::tail_skip_rank(), strata::core::tail_skip_rank());
+        if (strata::core::tail_skip_rank() > 0 && !all_experts_resident) {
+            const float ff = drive.d.src != nullptr ? drive.d.src->route_file_frac() : 0.0f;
+            if (ff > 0.0f && !strata::core::route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM")))
+                std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP=%d is ON (progressive SSD-aware, %.0f%% off-GPU experts on disk): "
+                                     "shifts per-token L1/L2 tail budget from RAM misses to weaker SSD misses while keeping rank 0 (answers differ slightly)\n",
+                             strata::core::tail_skip_rank(), 100.0f * ff);
+            else
+                std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP=%d is ON: a missed expert that every token of a verify window routes at rank %d or "
+                                     "lower is skipped (answers differ slightly); it is off when STRATA_ROUTE_TAIL_SKIP is not set or is 0\n",
+                             strata::core::tail_skip_rank(), strata::core::tail_skip_rank());
+        }
         // Issue #4870 + Track 6A + #6509 (v0.2.20): coverage-based adaptive defaults.
         // - Mid-coverage (15%..65% of total layer-experts): faster 2 / 192 / 0.92 curve (+8% hit rate; decode +6..9% on an RTX A4000 (CUDA), but
         //   up to 8% slower on an RX 7900 XT, slower in 10 of 13 cells, #6791), so since 0.2.21 it is on for the CUDA build and off for the HIP build;
@@ -43855,6 +43878,10 @@ int main(int argc, char** argv) {
         ver.bind_providers(cuda_providers);
 #endif
         ver.bind_compiled_engine(&compiled_engine);
+        if (strata::core::tail_skip_rank() > 0 &&
+            !strata::core::route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM")) &&
+            drive.d.src != nullptr && drive.d.src->route_file_frac() > 0.0f)
+            ver.set_publish_weights(true);
 #ifdef STRATA_Q4_TP2
         std::unique_ptr<strata::core::Verifier> ver1_cli;
         if (tp2_active) {
