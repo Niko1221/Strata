@@ -4724,12 +4724,16 @@ struct Slot {
 /// window for every slot decoding, until BDONE).  BSTOP <slot> ends a slot at its next window; STOP the request on the
 /// control lines.
 struct Serve {
+    struct StdinState {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::string> lines;
+        bool eof = false;
+        std::atomic<bool> stop{false};
+    };
+
     Engine& E;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<std::string> lines;
-    bool eof = false;
-    std::atomic<bool> stop{false};
+    std::shared_ptr<StdinState> in = std::make_shared<StdinState>();
     std::vector<Slot> slots;
     int n_active = 0;
     std::vector<float> lg;
@@ -4743,14 +4747,14 @@ struct Serve {
 
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
     void poll_control() {
-        std::lock_guard<std::mutex> lk(mu);
-        for (auto it = lines.begin(); it != lines.end();) {
+        std::lock_guard<std::mutex> lk(in->mu);
+        for (auto it = in->lines.begin(); it != in->lines.end();) {
             if (it->rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(it->c_str() + 6);
                 if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-                it = lines.erase(it);
+                it = in->lines.erase(it);
             } else if (it->rfind("BYIELD", 0) == 0) {   // (a read here does not give way: the server then goes on)
-                it = lines.erase(it);
+                it = in->lines.erase(it);
             } else {
                 ++it;
             }
@@ -5089,7 +5093,7 @@ struct Serve {
             const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, ir);
             if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
         }
-        stop.store(false);
+        in->stop.store(false);
         // ---- the session: the held state continues when the request extends it (or resumes from a GDN checkpoint)
         const int s = adm ? slot : pick_session(ids, ir.imgs);
         Engine::Sess& ss = E.sess[(size_t) s];
@@ -5145,7 +5149,7 @@ struct Serve {
             } else {
                 poll_control();
             }
-            if (stop.load() && done < fresh) { cancelled = true; return false; }
+            if (in->stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         });
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
@@ -5191,7 +5195,7 @@ struct Serve {
             std::printf("T %d\n", nx);
             ++produced;
             hist.push_back(nx);
-            const char* fin = is_eos(nx) ? "stop" : stop.load() ? "cancel" : max_new <= 1 ? "length"
+            const char* fin = is_eos(nx) ? "stop" : in->stop.load() ? "cancel" : max_new <= 1 ? "length"
                               : E.pos + 1 > E.ctx ? "length" : nullptr;
             const bool cont = fin == nullptr;
             std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
@@ -5231,13 +5235,13 @@ struct Serve {
                 hist.push_back(t);
                 if (is_eos(t)) { finish = "stop"; return false; }
                 if (produced >= max_new) return false;
-                if (stop.load()) { finish = "cancel"; return false; }
+                if (in->stop.load()) { finish = "cancel"; return false; }
                 return true;
             };
             if (!emit(nx)) break;
             if (n_active > 0) window();
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
+                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &in->stop);
                 offered += E.mtp_d;
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
@@ -5284,29 +5288,37 @@ struct Serve {
         if (E.expert_info.experts > 0) std::fputs(strata::qwen35::expert_info_line(E.expert_info).c_str(), stdout);   // #5012
         std::printf("READY %d stop\n", E.ctx);
         std::fflush(stdout);
-        std::thread reader([&] {
+        std::shared_ptr<StdinState> st = in;
+        std::thread reader([st] {
             std::string l;
             while (std::getline(std::cin, l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { stop.store(true); continue; }
-                std::lock_guard<std::mutex> lk(mu);
-                lines.push_back(l);
-                cv.notify_one();
+                if (l == "STOP") { st->stop.store(true); continue; }
+                if (l == "QUIT") {
+                    std::lock_guard<std::mutex> lk(st->mu);
+                    st->lines.push_back(l);
+                    st->eof = true;
+                    st->cv.notify_one();
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(st->mu);
+                st->lines.push_back(l);
+                st->cv.notify_one();
             }
-            std::lock_guard<std::mutex> lk(mu);
-            eof = true;
-            cv.notify_one();
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->eof = true;
+            st->cv.notify_one();
         });
         reader.detach();
         for (;;) {
             std::string line;
             bool have = false;
             {
-                std::unique_lock<std::mutex> lk(mu);
-                if (n_active == 0) cv.wait(lk, [&] { return eof || !lines.empty(); });
-                if (!lines.empty()) {
-                    line = lines.front();
-                    lines.pop_front();
+                std::unique_lock<std::mutex> lk(in->mu);
+                if (n_active == 0) in->cv.wait(lk, [&] { return in->eof || !in->lines.empty(); });
+                if (!in->lines.empty()) {
+                    line = in->lines.front();
+                    in->lines.pop_front();
                     have = true;
                 } else if (n_active == 0) {
                     return 0;
@@ -5314,7 +5326,11 @@ struct Serve {
             }
             if (!have) { window(); continue; }
             if (line.empty()) continue;
-            if (line.rfind("BSTOP ", 0) == 0) {
+            if (line == "QUIT") {
+                for (Slot& sl : slots)
+                    if (sl.active) sl.stop = true;
+                if (n_active == 0) return 0;
+            } else if (line.rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(line.c_str() + 6);
                 if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
             } else if (line.rfind("BYIELD", 0) == 0) {
@@ -5322,7 +5338,7 @@ struct Serve {
             } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
                 request(line);
             } else {
-                std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
+                std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...> | STOP | QUIT\n");
                 std::fflush(stdout);
             }
             if (n_active > 0) window();
