@@ -869,11 +869,13 @@ bool register_gguf_tensors(const GgufHeader& g, int fi, const std::string& blk_p
             ck = it->second;
         }
 
-        // Convert GGUF dims (innermost first) to outermost-first row-major shape
+        // Convert GGUF dims (innermost first) to outermost-first row-major shape.
+        // GSQ-RCO writes some dense matrices as [K, N, 1, 1]. The extra 1s are not a batch.
         std::vector<int64_t> shape(rec.dims.size());
         for (size_t d = 0; d < rec.dims.size(); ++d) {
             shape[d] = static_cast<int64_t>(rec.dims[rec.dims.size() - 1 - d]);
         }
+        while (shape.size() > 2 && shape.front() == 1) shape.erase(shape.begin());
         const uint64_t base = g.data_start + rec.off;
 
         if (ends_with(ck, ".attn.wo_a.slice")) {
