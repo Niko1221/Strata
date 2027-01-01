@@ -205,7 +205,8 @@ struct NcxRawBuf {
         clear();
         if (n == 0) return;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-        if (n >= (4u << 20)) {
+        static const bool thp_ok = [] { const char* v = std::getenv("STRATA_NO_ARENA_THP"); return !v || v[0] == '0'; }();
+        if (thp_ok && n >= (4u << 20)) {
             void* p = nullptr;
             const size_t n_al = (n + 4095u) & ~size_t{4095u};
             if (posix_memalign(&p, 2u << 20, n_al) == 0 && p != nullptr) {
