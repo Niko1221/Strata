@@ -618,14 +618,16 @@ if(STRATA_BUILD_TESTS)
   enable_testing()
   add_test(NAME glimmer_protocol_tests COMMAND glimmer_protocol_tests)
 
-  add_executable(glimmer_planner_test
-    tests/glimmer_planner_test.cpp
-  )
-  target_include_directories(glimmer_planner_test PRIVATE ${_glimmer_includes})
-  set_target_properties(glimmer_planner_test PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-  )
-  add_test(NAME glimmer_planner_test COMMAND glimmer_planner_test)
+  if(NOT TARGET glimmer_planner_test)
+    add_executable(glimmer_planner_test
+      tests/glimmer_planner_test.cpp
+    )
+    target_include_directories(glimmer_planner_test PRIVATE ${_glimmer_includes})
+    set_target_properties(glimmer_planner_test PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    add_test(NAME glimmer_planner_test COMMAND glimmer_planner_test)
+  endif()
 endif()
 
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
