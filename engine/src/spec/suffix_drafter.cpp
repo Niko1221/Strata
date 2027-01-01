@@ -1966,6 +1966,10 @@ void SuffixDrafter::set_series_digit_tokens(const int32_t ids[10]) {
     series_counter_engine_->set_digit_tokens(ids);
 }
 
+void SuffixDrafter::observe_series_tail(int proposed, int accepted) {
+    if (series_counter_ && series_counter_engine_) series_counter_engine_->observe(proposed, accepted);
+}
+
 int SuffixDrafter::series_counter_cooldown() const {
     return (series_counter_ && series_counter_engine_) ? series_counter_engine_->cooldown() : 0;
 }
