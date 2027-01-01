@@ -14692,11 +14692,31 @@ int main(int argc, char** argv) {
         // n_layers (40-layer Qwen4) does not place every even layer on GPU0 and every odd layer
         // on GPU1. The default path stays the even/odd split.
         const char* pls_env = ::strata::program::RuntimeConfig::value("STRATA_TP2_PER_LAYER_SPLIT");
-        const bool per_layer_split = pls_env != nullptr && pls_env[0] != '\0' && pls_env[0] != '0';
+        const bool pls_asked = pls_env != nullptr && pls_env[0] != '\0' && pls_env[0] != '0';
+        bool expert_major = false;
+        if (all_pairs.size() >= 2) {
+            int layer_run = 0, expert_run = 0;
+            const size_t nscan = std::min(all_pairs.size(), (size_t) 4096);
+            for (size_t i = 1; i < nscan; ++i) {
+                if (all_pairs[i].second == all_pairs[i - 1].second && all_pairs[i].first != all_pairs[i - 1].first)
+                    ++layer_run;
+                if (all_pairs[i].first == all_pairs[i - 1].first && all_pairs[i].second != all_pairs[i - 1].second)
+                    ++expert_run;
+            }
+            expert_major = layer_run > expert_run;
+        }
+        const bool even_layers = g.n_layers > 0 && (g.n_layers % 2) == 0;
+        const bool per_layer_split = pls_asked && expert_major && even_layers;
+        if (pls_asked && !per_layer_split) {
+            std::fprintf(stderr, "[strata-tp2] STRATA_TP2_PER_LAYER_SPLIT=1 ignored: need an expert-major "
+                                 "profile and an even layer count (n_layers=%lld, expert_major=%d); "
+                                 "keeping the even/odd split\n",
+                         (long long) g.n_layers, expert_major ? 1 : 0);
+        }
         std::vector<std::pair<int32_t, int32_t>> p0;
         p0.reserve((all_pairs.size() + 1) / 2);
         tp2_profile1.reserve(all_pairs.size() / 2);
-        if (per_layer_split && g.n_layers > 0) {
+        if (per_layer_split) {
             std::vector<uint32_t> layer_seen((size_t) g.n_layers, 0u);
             for (const auto& pr : all_pairs) {
                 if (pr.first < 0 || pr.first >= g.n_layers) continue;
