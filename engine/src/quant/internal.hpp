@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <bit>
 
 #include "strata/quant/fp16.hpp"
 #include "strata/quant/types.hpp"
@@ -28,6 +29,24 @@
 namespace strata::quant {
 
 
+// constexpr helpers: the two tables below must be constant-initialized.  A static initializer for a
+// table in an AVX2 translation unit runs before main; in an older-CPU build (STRATA_ISA_FLOOR) it was
+// compiled with AVX2 and executed AVX2 instructions on a CPU without AVX2 (SIGILL).  Same arithmetic
+// as ue4m3_formula / e8m0_to_fp32_half, bit for bit.
+constexpr float ue4m3_formula_c(uint8_t x) noexcept {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const int exp = (x >> 3) & 0xF;
+    const int man = x & 0x7;
+    float raw = exp == 0 ? (float) man : (1.0f + (float) man / 8.0f);
+    const int e = exp == 0 ? -9 : exp - 7;
+    if (e < 0) { for (int i = 0; i < -e; ++i) raw *= 0.5f; } else { for (int i = 0; i < e; ++i) raw *= 2.0f; }
+    return raw * 0.5f;
+}
+constexpr float e8m0_to_fp32_half_c(uint8_t x) noexcept {
+    const uint32_t bits = x < 2 ? (0x00200000u << x) : (uint32_t) (x - 1) << 23;
+    return std::bit_cast<float>(bits);
+}
+
 /// ggml's ue4m3 (NVFP4 sub-block scales) decoder, halved as ggml does: a 256-entry table (the NVFP4 dots decode four scales a block, and the ldexp form made them
 /// five times slower than ggml's table lookup).  The values are those of the formula in ue4m3_formula.
 inline float ue4m3_formula(uint8_t x) {
@@ -39,11 +58,11 @@ inline float ue4m3_formula(uint8_t x) {
 }
 struct Ue4m3Table {
     float v[256];
-    Ue4m3Table() {
-        for (int i = 0; i < 256; ++i) v[i] = ue4m3_formula((uint8_t) i);
+    constexpr Ue4m3Table() : v{} {
+        for (int i = 0; i < 256; ++i) v[i] = ue4m3_formula_c((uint8_t) i);
     }
 };
-inline const Ue4m3Table g_ue4m3_table;   // built before main (ggml's ggml_table_f32_ue4m3 is a plain global table too); nothing decodes a scale during static initialization
+inline constexpr Ue4m3Table g_ue4m3_table;   // built before main (ggml's ggml_table_f32_ue4m3 is a plain global table too); nothing decodes a scale during static initialization
 inline float ue4m3_to_fp32(uint8_t x) { return g_ue4m3_table.v[x]; }
 /// ggml's e8m0 (MXFP4) decoder, halved as ggml does.
 inline float e8m0_to_fp32_half(uint8_t x) {
