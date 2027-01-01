@@ -15236,7 +15236,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     ok(f"tokenizer: {tokdir}")
 
     step(7, "writing the start script")
-    loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], "Loop") if loop_on else None
+    loop_path = qwen4_gguf_loop_file(a, folder, own, data, trunk) if loop_on else None
+    if loop_on and loop_path is None:
+        fail(
+            f"Loop was requested (--loop on), but {qwen4_family.LOOP_FILE} could not be found or fetched",
+            f"put {qwen4_family.LOOP_FILE} in {folder} or {data / 'models' / qwen4_family.FAMILY}, or run with --loop off",
+        )
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
     if mac_gguf:
         if mtp_mode == "off":
@@ -15476,6 +15481,18 @@ def qwen4_backend(a, hip) -> str:
     if getattr(a, "backend", None) == "sycl":
         return "sycl"
     return "metal" if sys.platform == "darwin" else "hip" if hip else "cuda"
+
+
+def qwen4_gguf_loop_file(a, folder: Path, own: bool, data: Path, model_path: Path | None) -> Path | None:
+    """Resolve the Qwen4 Loop adapter for a GGUF install without writing into a user-owned folder (#12952).
+    Reuses a copy beside the local GGUF when present; otherwise reuses/verifies or fetches into Strata's data folder."""
+    managed = data / "models" / qwen4_family.FAMILY
+    if own:
+        local = qwen4_family.find_file(qwen4_family.LOOP_FILE, model_path, [folder])
+        if local is not None:
+            return local
+        return qwen4_optional(a, qwen4_family.LOOP_FILE, managed, False, None, (), "Loop")
+    return qwen4_optional(a, qwen4_family.LOOP_FILE, folder, False, model_path, [managed], "Loop")
 
 
 def qwen4_optional(a, name: str, folder: Path, own: bool, model: Path | None, extra_dirs=(), what: str = "") -> Path | None:

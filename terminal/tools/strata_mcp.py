@@ -4182,7 +4182,14 @@ class Tools:
             loop = "off" if loop == "on" and not qwen4_family.loop_ready(model, backend) else loop       # Loop is coming for this build and backend: on counts as off (no download, no flag)
             qwen4_fit_loop_gb = qwen4_family.size_of(qwen4_family.LOOP_FILE) / 1e9
             if gguf_dir:
-                md = {**md, "download_gb": 0.0}
+                loop_dl = 0.0
+                if loop == "on":
+                    local_p = Path(os.path.expandvars(gguf_dir)).expanduser()
+                    local_dir = local_p.parent if local_p.is_file() else local_p
+                    q4_dirs = [local_dir, target / "models" / qwen4_family.FAMILY, target / "Models" / qwen4_family.FAMILY]
+                    if qwen4_family.find_file(qwen4_family.LOOP_FILE, None, q4_dirs) is None:
+                        loop_dl = round(qwen4_fit_loop_gb, 2)
+                md = {**md, "download_gb": loop_dl}
             else:
                 # the figure the label says: the files this PC's install fetches (the PLE table its RAM picks, the files the engine takes), minus what is in the models folder
                 md = {**md, "download_gb": s.qwen4_download_gb(model, hw.get("ram_gb"), s.engine_gpus(hw), md["download_gb"], vision=vision != "no", mtp_mode=mtp or "auto", loop=loop == "on", ple=ple,
