@@ -2,6 +2,16 @@
 // and stack-resident runaway repetition loop guard for strata-dsv41.
 #pragma once
 
+#pragma push_macro("DeviceCapabilities")
+#undef DeviceCapabilities
+#pragma push_macro("min")
+#undef min
+#pragma push_macro("max")
+#undef max
+
+#include "strata/execution/compiled_backend.hpp"
+#include "strata/execution/engine_builder.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -11,6 +21,47 @@
 #include <vector>
 
 namespace strata::ds4::sched {
+
+// The request-ID protocol can advance several groups in one scheduler tick.
+// The loaded model can hold fewer sequences than requested after a memory
+// limit or tight-VRAM adjustment. A strict request must fail before READY.
+inline constexpr int max_conversations = 8;
+
+inline constexpr execution::Backend serve_backend() noexcept {
+    const auto b = execution::compiled_backend();
+    return b == execution::Backend::cpu ? execution::Backend::cuda : b;
+}
+
+inline execution::ExecutionSchedule serve_schedule(execution::Backend backend, int requested,
+                                                    int loaded, int verify_rows) {
+    if (backend == execution::Backend::cpu) {
+        execution::ExecutionSchedule fail{};
+        fail.error = "DeepSeek-V4.1 requires a GPU backend";
+        return fail;
+    }
+    execution::ExecutionCapabilities caps{};
+    caps.backend = backend;
+    caps.max_sequences = (std::min)(loaded, max_conversations);
+    caps.max_decode_rows = verify_rows;
+    caps.max_verify_rows = verify_rows;
+    caps.split_windows = true;
+    // DeepSeek compressed KV is kKvFp4 (INFO kv=fp4; local window ring win is kKvFp8).
+    caps.kv = memory::KvFormat::CompressedLatentFp4;
+    // DeepSeek speculation is strictly opportunistic (falls back to plain decode or
+    // splits mixed batches rather than requiring spare verify rows at admission).
+    caps.draft_reservation = execution::SpeculationReservation::opportunistic_spare_rows;
+    caps.features.private_state = true;
+    caps.features.cancel = true;
+    caps.features.sampling = true;
+
+    execution::ExecutionRequest req{};
+    req.backend = backend;
+    req.sequences = requested;
+    req.kv = memory::KvFormat::CompressedLatentFp4;
+    req.required.cancel = requested > 1;
+    req.required.sampling = true;
+    return execution::EngineBuilder{}.with_capabilities(caps).build_schedule(req, verify_rows);
+}
 
 inline int env_int(const char* name, int dflt) {
     const char* v = std::getenv(name);
@@ -468,3 +519,7 @@ static_assert(sizeof(RunawayDetector) <= 2048,
               "RunawayDetector must stay stack-resident within 2 KiB per-slot budget");
 
 }   // namespace strata::ds4::sched
+
+#pragma pop_macro("max")
+#pragma pop_macro("min")
+#pragma pop_macro("DeviceCapabilities")
