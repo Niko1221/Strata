@@ -402,10 +402,12 @@ from serve import qwen4_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
+from serve import vision_disk_cache  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
 from strata_control.childenv import arena_env, limit_own_arenas, quiet_crash_env  # noqa: E402
+from strata_control import paths as state_paths  # noqa: E402
 from strata_control import reader_room  # noqa: E402
 
 tls.install()       # #3722: image URLs and tool servers over HTTPS are checked against the operating system's certificates
@@ -4789,6 +4791,11 @@ class Vision:
         self.cache_limit = max(64, _ci)
         self._evicted_keys: set[str] = set()
         self._last_evict_warn: float = 0.0
+        # opt-in (vision.cache_mib): encoded pictures also stay on disk, so a server that starts again reads them
+        self.disk = None
+        budget = vision_disk_cache.budget_bytes(cfg)
+        if budget:
+            self.disk = vision_disk_cache.DiskCache(state_paths.state_base() / "vision-cache", vision_disk_cache.fingerprint(args, env), budget)
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -5245,6 +5252,18 @@ class Vision:
         self.cache.pop(key, None)
         return False
 
+    def _from_disk(self, key: str) -> bool:
+        """vision.cache_mib: bring a picture that an earlier run encoded into this run's cache."""
+        disk = getattr(self, "disk", None)
+        if disk is None or not self.dir.is_dir():
+            return False
+        out = self.dir / f"{key}.sve"
+        tokens = disk.load(key, out)
+        if tokens is None:
+            return False
+        self.cache[key] = (out, tokens)
+        return True
+
     def all_cached(self, sources: list, *, strict: bool = False) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run.
         `strict` checks every picture and reports an unreadable one instead of treating it as uncached, so an elastic reader is not started for it."""
@@ -5253,8 +5272,8 @@ class Vision:
                 # Leave the missing path visible to encode(). A running reader still has the deleted cwd.
                 if not self.dir.is_dir():
                     self.cache.clear()
-                hits = (self._cache_hit(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32])
-                        for src in sources)
+                keys = (hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] for src in sources)
+                hits = (self._cache_hit(key) or self._from_disk(key) for key in keys)
                 return all(list(hits)) if strict else all(hits)
         except (ValueError, OSError):
             if strict:
@@ -5503,6 +5522,9 @@ class Vision:
                     self.cache[key] = self.cache.pop(key)                  # most recently used last
                     return cached
                 self.cache.pop(key, None)                                  # #9271: cached file was deleted; re-encode
+            if self._from_disk(key):
+                self._trim_direct({str(p) for p in keep} | {str(self.cache[key][0])})
+                return self.cache[key]
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
             evicted = getattr(self, "_evicted_keys", None)
@@ -5537,16 +5559,22 @@ class Vision:
                                                                      "the vision encoder stopped"))
             self.cache[key] = (out, int(line.split()[1]))
             self.warn_if_over_limit(self.cache[key][1])
-            if not self.cache_batches:
-                held = {str(p) for p in keep} | {str(out)}
-                limit = self._cache_bound()
-                for old in list(self.cache):                           # oldest first, but never one still in use
-                    if len(self.cache) <= limit:
-                        break
-                    if str(self.cache[old][0]) not in held:
-                        self.cache.pop(old)[0].unlink(missing_ok=True)
-                        self._note_evicted(old)
+            if getattr(self, "disk", None) is not None and not self.on_cpu:    # the fallback reader's records are not the configured one's
+                self.disk.store(key, *self.cache[key])
+            self._trim_direct({str(p) for p in keep} | {str(out)})
             return self.cache[key]
+
+    def _trim_direct(self, held: set[str]) -> None:
+        """encode() outside a batch: back to the limit, oldest first, but never a file still in use."""
+        if self.cache_batches:
+            return
+        limit = self._cache_bound()
+        for old in list(self.cache):
+            if len(self.cache) <= limit:
+                break
+            if str(self.cache[old][0]) not in held:
+                self.cache.pop(old)[0].unlink(missing_ok=True)
+                self._note_evicted(old)
 
     def warn_if_over_limit(self, tokens: int) -> None:
         """I7: one picture that became more than 4 times the limit is logged with the numbers, so the next report has them (the reader's own
