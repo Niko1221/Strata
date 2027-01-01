@@ -110,6 +110,53 @@ class PackWithoutTorch(unittest.TestCase):
         self.assertIn("candidate_selector.successor_codebook", names)
         self.assertEqual(len(data), size)
 
+    def test_mask_embedding_is_packed_verbatim_when_requested(self):
+        mask = self.arrays["norm.weight"].reshape(1, H)
+        mask_file = self.dir / "mask.safetensors"
+        write_safetensors(mask_file, {"mask_embedding": mask})
+        out = self.dir / "mask.pack"
+        new.pack(str(self.dir / "model.safetensors"), str(self.dir / "config.json"), str(out),
+                         say=lambda *_: None, mask_path=str(mask_file), source="test-source")
+        data = out.read_bytes()
+        index_len = struct.unpack("<I", data[8:12])[0]
+        base = 12 + index_len
+        index = data[12:base].decode().splitlines()
+        row = next(line.split() for line in index if line.startswith("t mask_embedding "))
+        self.assertEqual(row[2], "bf16")
+        self.assertEqual((int(row[3]), int(row[4])), (H, 1))
+        self.assertIn("cfg source test-source", index)
+        off, nbytes = int(row[5]), int(row[6])
+        self.assertEqual(data[base + off:base + off + nbytes], bf16(mask).tobytes())
+
+    def test_target_tap_contract_is_preserved_in_the_index(self):
+        cfg = dict(CFG)
+        cfg["dflash_config"] = dict(CFG["dflash_config"], num_target_layers=72,
+                                    target_hidden_reduction="next_layer_mix", capture_final_norm=True)
+        cfg_path = self.dir / "target-config.json"
+        cfg_path.write_text(json.dumps(cfg))
+        out = self.dir / "tap-metadata.pack"
+        new.pack(str(self.dir / "model.safetensors"), str(cfg_path), str(out), say=lambda *_: None)
+        index_len = struct.unpack("<I", out.read_bytes()[8:12])[0]
+        index = out.read_bytes()[12:12 + index_len].decode().splitlines()
+        self.assertIn("cfg target_layers 72", index)
+        self.assertIn("cfg reduction next_layer_mix", index)
+        self.assertIn("cfg capture_final_norm 1", index)
+
+    def test_tlwu_readout_arch_and_16x32_contract_is_preserved(self):
+        cfg = dict(CFG)
+        cfg["is_causal"] = True
+        cfg["dflash_config"] = dict(CFG["dflash_config"], block_size=16, selector_top_k=32,
+                                    tap_mode="readout", arch="A", num_target_layers=72)
+        cfg_path = self.dir / "tlwu-config.json"
+        cfg_path.write_text(json.dumps(cfg))
+        out = self.dir / "tlwu-metadata.pack"
+        new.pack(str(self.dir / "model.safetensors"), str(cfg_path), str(out), say=lambda *_: None)
+        index_len = struct.unpack("<I", out.read_bytes()[8:12])[0]
+        index = out.read_bytes()[12:12 + index_len].decode().splitlines()
+        for line in ("cfg block 16", "cfg top_k 32", "cfg reduction readout",
+                     "cfg capture_final_norm 1", "cfg arch A", "cfg causal 1", "cfg target_layers 72"):
+            self.assertIn(line, index)
+
     def test_a_matrix_is_ggml_q8_0_of_the_widened_values(self):
         out = self.dir / "q8.pack"
         self.pack(out)

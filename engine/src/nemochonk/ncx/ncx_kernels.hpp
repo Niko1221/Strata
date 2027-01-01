@@ -57,6 +57,8 @@ void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStre
 void launch_f64_to_bf16(const double* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
 void launch_relayout_s8(const uint8_t* raw, size_t nsb, int8_t* q, float* sc, cudaStream_t st);
 void launch_xprep(const __nv_bfloat16* x, int M, int K, bool fwht, float* xh, cudaStream_t st);
+// FP32 counterpart for DFlash2's FP32 final-norm rows; uses the identical FWHT128 arithmetic.
+void launch_xprep_f32(const float* x, int M, int K, bool fwht, float* xh, cudaStream_t st);
 void launch_xprep_act(const __nv_bfloat16* x, int M, int K, bool fwht, float cs, float* xh, cudaStream_t st);
 void launch_gemv_q8_bf16(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, float* y, cudaStream_t st);

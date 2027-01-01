@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pack the incoai DFlash2 drafter for Qwen3.8-Flash-Next (safetensors) into the engine's runtime file.
 
-    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector]
+    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector] [--mask mask_embedding.safetensors] [--source LABEL]
     python tools/dflash2_pack.py --convert-selector in.pack out.pack      (a finished Q4_0 pack: its bf16 selector codebooks become Q4_0, nothing else changes)
 
 Note (#10459): On Qwen4-35B-A3B, prefer `--q4_0` (BF16 selector codebooks, ~174 MiB larger) over `--q4_0 --q4_0-selector`
@@ -109,8 +109,12 @@ def quant_q4_0(w):
     return out.tobytes()
 
 
-def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
-    """Write the engine's runtime file for the drafter in `st_path` (+ its config.json). Returns the number of bytes written."""
+def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False, mask_path=None, source=None):
+    """Write the engine's runtime file for the drafter in `st_path` (+ its config.json). Returns the number of bytes written.
+
+    ``mask_path`` optionally names a separate mask_embedding.safetensors file.  The tensor is stored as BF16 in the DF2P pack so runtimes do not need
+    a second checkpoint file at serve time.  ``source`` overrides the informational source label in the pack index.
+    """
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
     dc = cfg["dflash_config"]
@@ -138,6 +142,13 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
     mat("fc.weight")
     vec("hidden_norm.weight")
     vec("norm.weight")
+    if mask_path is not None:
+        mask_file = SafeTensors(mask_path)
+        mask = raw_bf16(mask_file, "mask_embedding").reshape(-1)
+        if mask.size != cfg["hidden_size"]:
+            raise ValueError("mask_embedding has %d elements, expected %d" % (mask.size, cfg["hidden_size"]))
+        # Runtime packs use a flat vector even if a checkpoint stores [1, hidden].
+        add("mask_embedding", "bf16", mask.shape, np.ascontiguousarray(mask).tobytes())
     for l in range(L):
         p = "layers.%d." % l
         for n in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj",
@@ -156,18 +167,38 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         a = raw_bf16(f, "candidate_selector." + n)
         add("candidate_selector." + n, "bf16", a.shape, a.tobytes())
 
-    if cfg.get("hidden_size") == 2048 and dc.get("target_layer_ids") == [19, 23, 27, 31, 35]:
+    if source is not None:
+        src_label = source
+    elif cfg.get("hidden_size") == 2048 and dc.get("target_layer_ids") == [19, 23, 27, 31, 35]:
         src_label = "RadixArk/Qwen4-35B-A3B-Dflash2"
     else:
         src_label = "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744"
     meta = {
         "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
-        "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": cfg["rope_parameters"]["rope_theta"],
+        "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"],
+        "rope_theta": cfg.get("rope_parameters", {}).get("rope_theta", cfg.get("rope_theta", 10000.0)),
         "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": src_label,
     }
-    if cfg.get("is_causal"):   # block attention causal inside the drafted rows (RadixArk Qwen4-35B-A3B-Dflash2); absent: non-causal (Flash-Next)
+    # Preserve the target-side tap contract, not just the layer numbers.  NemoChonk uses logical mixer inputs
+    # (next_layer_mix) plus a final-norm row; other families may use completed layer outputs instead.
+    if "num_target_layers" in dc:
+        meta["target_layers"] = dc["num_target_layers"]
+    elif "num_target_layers" in cfg:
+        meta["target_layers"] = cfg["num_target_layers"]
+    if "target_hidden_reduction" in dc:
+        meta["reduction"] = dc["target_hidden_reduction"]
+    elif "tap_mode" in dc:
+        meta["reduction"] = dc["tap_mode"]
+    if "capture_final_norm" in dc:
+        meta["capture_final_norm"] = int(bool(dc["capture_final_norm"]))
+    elif dc.get("tap_mode") == "readout" and ("num_target_layers" in dc or "num_target_layers" in cfg):
+        # readout's final target id is the normalized final readout feeding the LM head.
+        meta["capture_final_norm"] = 1
+    if "arch" in dc:
+        meta["arch"] = dc["arch"]
+    if cfg.get("is_causal"):   # block causal inside the drafted rows (RadixArk Qwen4-35B-A3B-Dflash2); absent: non-causal (Flash-Next)
         meta["causal"] = 1
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
@@ -275,10 +306,30 @@ def main():
         convert_selector_q4(sys.argv[2], sys.argv[3])
         return
     flags = ("--q4_0", "--q4_0-selector")
-    args = [a for a in sys.argv[1:] if a not in flags]
+    args = []
+    mask_path = None
+    source = None
+    i = 1
+    while i < len(sys.argv):
+        a = sys.argv[i]
+        if a in flags:
+            i += 1
+            continue
+        if a in ("--mask", "--source"):
+            if i + 1 >= len(sys.argv):
+                sys.exit(__doc__)
+            if a == "--mask":
+                mask_path = sys.argv[i + 1]
+            else:
+                source = sys.argv[i + 1]
+            i += 2
+            continue
+        args.append(a)
+        i += 1
     if len(args) < 3:
         sys.exit(__doc__)
-    pack(*args[:3], q4="--q4_0" in sys.argv[1:] or "--q4_0-selector" in sys.argv[1:], q4_selector="--q4_0-selector" in sys.argv[1:])
+    pack(*args[:3], q4="--q4_0" in sys.argv[1:] or "--q4_0-selector" in sys.argv[1:],
+         q4_selector="--q4_0-selector" in sys.argv[1:], mask_path=mask_path, source=source)
 
 
 if __name__ == "__main__":
