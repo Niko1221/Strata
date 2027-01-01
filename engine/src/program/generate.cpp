@@ -26458,13 +26458,6 @@ int main(int argc, char** argv) {
             if (peer.valid()) { e = "VRAM: not with --peer-device"; return false; }
             for (const PfPart& p : pf_parts)
                 if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
-#if defined(STRATA_Q4_LITE)
-            if (banked_pf_borrow && (banked_pre_lend_bytes > 0 || !banked_lent.empty())) {
-                vram_evicted.insert(vram_evicted.end(), banked_lent.begin(), banked_lent.end());
-                banked_lent.clear();
-                banked_pre_lend_bytes = 0;
-            }
-#endif
             if (!ver.wait_commit(e) || (batch_direct_slot && !ver.commit_slot_prefixes_wait(e))) return false;
             adapt_quiesce();                         // the adaptive tier's swaps in flight land first (async too)
             if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -26491,6 +26484,13 @@ int main(int argc, char** argv) {
                     if (cards[i].dev == dev_sel) { sel.push_back((int) i); found = true; }
                 if (!found) { e = "VRAM: no such device"; return false; }
             }
+#if defined(STRATA_Q4_LITE)
+            if (banked_pf_borrow && (banked_pre_lend_bytes > 0 || !banked_lent.empty())) {
+                vram_evicted.insert(vram_evicted.end(), banked_lent.begin(), banked_lent.end());
+                banked_lent.clear();
+                banked_pre_lend_bytes = 0;
+            }
+#endif
             for (int ci : sel) {
                 VCard& cd = cards[(size_t) ci];
                 const strata::core::OnDevice on(cd.dev);
