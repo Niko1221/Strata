@@ -51,6 +51,9 @@ inline void spec_record_tver(int T, double tver_ms, double tp, long total_steps,
     if (tv_cnt[T] == 0 && tp > 0.0) {
         sample = std::min(sample, tp * spec_dm_scale(T) * 2.5);
     }
+    if (tv[T] > sample && total_steps - tv_step[T] > 12) {
+        tv[T] = sample;
+    }
     const double alpha = (tv_cnt[T] < 4 || spec_iters < 16) ? 0.5 : 0.3;
     tv[T] = tv[T] > 0.0 ? (1.0 - alpha) * tv[T] + alpha * sample : sample;
     tv_step[T] = total_steps;

@@ -111,6 +111,104 @@ double run_closed_loop_sim(double slow_mult, bool one_shot_spike_only) {
     return total_toks * 1000.0 / total_ms;
 }
 
+// Simulate `slow_phase_tokens` of `slow_mult` verify latency followed by normal 1.0x latency across 512-token requests;
+// returns how many post-slow-phase tokens elapse before the controller resumes steady multi-token speculative verify.
+double run_slow_then_normal_recovery_tokens(double slow_mult, double slow_phase_tokens = 2048.0) {
+    using namespace hy4;
+    constexpr double kTpReal = 29.5;
+    constexpr double kDraftMs = 7.0;
+    constexpr double kAccept = 0.88;
+
+    float reach[9] = {1.0f};
+    for (int i = 1; i <= 8; ++i) reach[i] = static_cast<float>(std::pow(kAccept, i));
+
+    double tp = 0.0;
+    double tv[9] = {};
+    long tv_step[9] = {};
+    int tv_cnt[9] = {};
+    long spec_iters = 0, plain_iters = 0;
+    int plain_left = 2, P = 8, zero_k_streak = 0, last_kv_host = -1;
+    bool probing = false;
+    struct Iter { double ms; double tok; };
+    std::deque<Iter> win;
+
+    auto note_iter = [&](double ms, double ntok) {
+        if (spec_iters < 4) return;
+        win.push_back({ms, ntok});
+        while (win.size() > 8) win.pop_front();
+        if (static_cast<int>(win.size()) < 4 || tp <= 0.0) return;
+        double sm = 0.0, st = 0.0;
+        for (const auto& w : win) { sm += w.ms; st += w.tok; }
+        const double thr = tp * (win.size() < 5 ? 1.25 : 1.0);
+        if (sm / st > thr) {
+            plain_left = P;
+            P = spec_backoff_next_p(P);
+            win.clear();
+            probing = false;
+        } else if (win.size() >= 8 && sm / st < 0.9 * tp) {
+            P = 8;
+        }
+    };
+
+    double global_toks = 0.0;
+    int steady_spec_streak = 0;
+    for (int req = 0; req < 20; ++req) {
+        if (spec_begin_request_state(false, last_kv_host, tv, tv_step, tv_cnt, P, plain_left, zero_k_streak, probing)) {
+            win.clear();
+        }
+        double made = 1.0;
+        global_toks += 1.0;
+        while (made < 512.0) {
+            const bool in_slow = (global_toks < slow_phase_tokens);
+            if (plain_left > 0) {
+                --plain_left;
+                if (plain_left == 0) { probing = true; win.clear(); }
+                tp = tp > 0.0 ? 0.8 * tp + 0.2 * kTpReal : kTpReal;
+                ++plain_iters;
+                made += 1.0;
+                global_toks += 1.0;
+                if (!in_slow) steady_spec_streak = 0;
+                continue;
+            }
+            int T = spec_choose_m_cost(8, reach, tp, tv, tv_step, spec_iters + plain_iters, true);
+            if (T == 1 && probing && win.empty() && reach[1] >= 0.25f) T = 4;
+            if (T <= 1) {
+                tp = tp > 0.0 ? 0.8 * tp + 0.2 * kTpReal : kTpReal;
+                note_iter(kDraftMs + kTpReal, 1.0);
+                if (++zero_k_streak >= 2 && plain_left == 0) {
+                    plain_left = P;
+                    P = spec_backoff_next_p(P);
+                    win.clear();
+                    probing = false;
+                    zero_k_streak = 0;
+                }
+                ++spec_iters;
+                made += 1.0;
+                global_toks += 1.0;
+                if (!in_slow) steady_spec_streak = 0;
+                continue;
+            }
+            zero_k_streak = 0;
+            const double mult = in_slow ? slow_mult : 1.0;
+            const double v_ms = kTpReal * spec_dm_scale(T) * mult;
+            spec_record_tver(T, v_ms, tp, spec_iters + plain_iters, spec_iters, tv, tv_step, tv_cnt);
+            ++spec_iters;
+            double acc = 0.0;
+            for (int k = 1; k < T; ++k) acc += reach[k];
+            const double emitted = std::min(512.0 - made, 1.0 + acc);
+            made += emitted;
+            global_toks += emitted;
+            note_iter(kDraftMs + v_ms, 1.0 + acc);
+            if (!in_slow && T >= 4) {
+                if (++steady_spec_streak >= 4) {
+                    return global_toks - slow_phase_tokens;
+                }
+            }
+        }
+    }
+    return 99999.0;
+}
+
 }  // namespace
 
 int main() {
@@ -188,6 +286,15 @@ int main() {
         CHECK(P == 128 && plain_left == 96 && tv[8] == 295.0);
         CHECK(spec_begin_request_state(true, last_kh, tv, tv_step, tv_cnt, P, plain_left, zstreak, probing));
         CHECK(P == 8 && plain_left == 2 && tv[8] == 0.0 && tv_cnt[8] == 0);
+    }
+
+    // 6. Recovery after a sustained 10x or 20x slow phase ends on the same KV tier completes in one backoff cycle
+    //    (stale slow tv[T] drops immediately once a newer faster probe sample arrives after > 12 total steps).
+    {
+        const double rec_10x = run_slow_then_normal_recovery_tokens(10.0, 2048.0);
+        const double rec_20x = run_slow_then_normal_recovery_tokens(20.0, 2048.0);
+        CHECK(rec_10x < 300.0);
+        CHECK(rec_20x < 300.0);
     }
 
     if (failed) return 1;
