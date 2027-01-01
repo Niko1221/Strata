@@ -373,6 +373,12 @@ __device__ __forceinline__ uint32_t s3_bytes(uint32_t lo, uint32_t hi) {  // S3_
 template <typename T>
 __device__ __forceinline__ T ldg(const void* p) { return *reinterpret_cast<const T*>(p); }
 
+// UE8M0 e=0 represents 2^-127 (the FP32 subnormal halfway to the smallest normal);
+// the pack maps 255 to zero, and MXFP4 integer lanes carry twice the value.
+__device__ __forceinline__ float mx_half_scale(uint32_t e) {
+    return e == 255u ? 0.f : 0.5f * __uint_as_float(e ? e << 23 : 0x00400000u);
+}
+
 // One row of a superblock for lane column t: the 8 chunks t + 4r decoded to int8 (w0 / w1 = k slots 0..3 / 4..7) and the row scale of each step.
 // The scale headers are read once per row with wide loads (sb_load1 reads them byte by byte per chunk) and UE8M0 is expanded with a shift instead of ldexpf.
 template <int C>
@@ -389,7 +395,7 @@ __device__ __forceinline__ void i8_row_once(const uint8_t* __restrict__ base, in
             w0[r] = (uint32_t)sm86q::mx4_i8(a[r]);
             w1[r] = (uint32_t)sm86q::mx4_i8(a[r] >> 16);
             const uint32_t e = ((r < 4 ? sc.x : sc.y) >> (8 * (r & 3))) & 255u;
-            f[r] = e == 255u ? 0.f : 0.5f * __uint_as_float(e << 23);  // the pack defines UE8M0 255 as 0
+            f[r] = mx_half_scale(e);
         }
     } else {
         const uint8_t* sb = base + ((size_t)row * (K >> 8) + (size_t)sbi) * (size_t)sb_bytes(C);
