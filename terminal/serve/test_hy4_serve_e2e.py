@@ -282,8 +282,12 @@ class Hy4Serve(unittest.TestCase):
         ids = [int(x) for x in sent[-1].split(",")]
         self.assertEqual(ids.count(self.pad_id), 2)                          # one placeholder per picture; the engine expands them
         from serve import hy4_kind
+        deadline = time.monotonic() + 10.0                                   # the handler deletes them just after the reply is sent
         for p in images:
-            self.assertFalse(Path(hy4_kind.decode_path(p)).exists(), "the picture files are removed when the request is over")
+            path = Path(hy4_kind.decode_path(p))
+            while path.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(path.exists(), "the picture files are removed when the request is over")
         # /health, /v1/models, /props, and /v1/status must all advertise in-process vision when images=1
         st_h, body_h = self.get("/health")
         self.assertEqual(st_h, 200, body_h)
