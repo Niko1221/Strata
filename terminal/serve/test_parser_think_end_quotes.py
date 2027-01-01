@@ -34,6 +34,12 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check("It is `x`" + END + "answer", "It is `x`", "answer")
         self.check("she said 'go.'" + END + "ok", "she said 'go.'", "ok")
 
+    def test_a_closing_quote_after_a_space_before_the_end(self):
+        # the quoted text ends in a space, so its closing quote follows a space: the line's quotes are paired, it closes
+        self.check('I will pick "m doing well, thanks. "' + END + '{"completion":"m doing well, thanks. "}',
+                   'I will pick "m doing well, thanks. "', '{"completion":"m doing well, thanks. "}')
+        self.check('say "a " or "b "' + END + "answer", 'say "a " or "b "', "answer")
+
     def test_an_answer_that_opens_with_the_quote_the_reasoning_closed(self):
         self.check('KEY = "_strata_keep_ckpt"' + END + '"_strata_keep_ckpt"', 'KEY = "_strata_keep_ckpt"', '"_strata_keep_ckpt"')
         self.check("It is `x`" + END + "`x`", "It is `x`", "`x`")

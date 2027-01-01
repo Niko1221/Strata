@@ -615,6 +615,9 @@ gdn_w12_scan_split_r9700_kernel(float* __restrict__ state, const _Float16* __res
         const float eg = se[GW_CK - 1];
 #pragma unroll
         for (int j = 0; j < S / 16; ++j) s[j] = gw_mma12(gw_ld8(skt + (16 * j + c) * SKT_LD + 8 * hi), db, s[j] * eg);
+#if defined(STRATA_Q4_LITE)
+        gw12_barrier<LB>();   // #12538: finish reading sk/sq/skt/stp/sv/sg/se/sde/sb before next chunk overwrites LDS
+#endif
     }
     gw12_barrier<LB>();
     {

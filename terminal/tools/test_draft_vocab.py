@@ -5,6 +5,9 @@ a given share of its occurrences.  No model, no GPU.
 """
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +16,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import draft_vocab as DV  # noqa: E402
+
+
+class BundledHelper(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "macOS app bundle")
+    def test_help_does_not_write_bytecode_inside_the_app(self):
+        with tempfile.TemporaryDirectory() as root:
+            tools = Path(root, "Strata.app", "Contents", "Resources", "control", "tools")
+            tools.mkdir(parents=True)
+            shutil.copy(DV.__file__, tools)
+            shutil.copy(DV.ST.__file__, tools)
+            env = os.environ.copy()
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+            env.pop("PYTHONPYCACHEPREFIX", None)
+            subprocess.run([sys.executable, str(tools / "draft_vocab.py"), "--help"], env=env,
+                           check=True, capture_output=True, timeout=30)
+            self.assertFalse((tools / "__pycache__").exists())
 
 
 class Coverage(unittest.TestCase):

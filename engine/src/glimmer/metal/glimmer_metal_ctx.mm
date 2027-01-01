@@ -57,15 +57,47 @@ std::string resolve_archive_path(const MetalDeviceCaps& caps) {
     return dir + "/pipelines_" + tag + ".metallib.bin";
 }
 
+#if defined(GLIMMER_METAL_EMBEDDED_SOURCE) && GLIMMER_METAL_EMBEDDED_SOURCE
+id<MTLLibrary> compile_embedded_msl_library(id<MTLDevice> dev, const char* src_utf8, size_t src_len,
+                                            const char* label) {
+    MTLCompileOptions* opts = [MTLCompileOptions new];
+    opts.languageVersion = MTLLanguageVersion3_1;
+    if (@available(macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeFast;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+    }
+    NSString* src = [[NSString alloc] initWithBytesNoCopy:const_cast<char*>(src_utf8)
+                                                   length:src_len
+                                                 encoding:NSUTF8StringEncoding
+                                             freeWhenDone:NO];
+    if (!src) {
+        throw std::runtime_error(std::string("MetalCtx: invalid UTF-8 in embedded MSL source: ") + label);
+    }
+    NSError* lerr = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&lerr];
+    if (!lib) {
+        std::string msg = lerr ? std::string(lerr.localizedDescription.UTF8String) : "unknown";
+        throw std::runtime_error(std::string("MetalCtx: failed to compile embedded MSL (") + label + "): " + msg);
+    }
+    return lib;
+}
+#endif
+
 } // namespace
 
 struct MetalCtx::Impl {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil;
+    id<MTLLibrary> lib_ops = nil;
     id<MTLBinaryArchive> archive = nil;
     std::string archive_path;
     bool archive_dirty = false;
+    bool archive_warm_logged = false;
     int archive_hits = 0;
     int archive_misses = 0;
 
@@ -116,7 +148,14 @@ MetalCtx::MetalCtx() : impl_(new Impl()) {
         caps_.has_bfloat16 = (caps_.apple_family >= 9);
         caps_.has_simdgroup_mm = (caps_.apple_family >= 7);
 
-        // Load embedded precompiled .metallib directly from memory
+        // Load embedded Metal shaders (offline .metallib when built with Xcode, or runtime MSL 3.1 fallback)
+#if defined(GLIMMER_METAL_EMBEDDED_SOURCE) && GLIMMER_METAL_EMBEDDED_SOURCE
+        impl_->lib = compile_embedded_msl_library(
+            impl_->dev, kGlimmerMetalQuantSrc, kGlimmerMetalQuantSrcLen, "glimmer_quant.metal");
+        impl_->lib_ops = compile_embedded_msl_library(
+            impl_->dev, kGlimmerMetalOpsSrc, kGlimmerMetalOpsSrcLen, "glimmer_ops.metal");
+        const char* shader_mode = "embedded-msl31";
+#else
         dispatch_data_t ddata = dispatch_data_create(
             kGlimmerMetallibBytes, kGlimmerMetallibSize, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         NSError* lerr = nil;
@@ -125,6 +164,8 @@ MetalCtx::MetalCtx() : impl_(new Impl()) {
             std::string msg = lerr ? std::string(lerr.localizedDescription.UTF8String) : "unknown";
             throw std::runtime_error("MetalCtx: failed to load embedded metallib: " + msg);
         }
+        const char* shader_mode = "metallib";
+#endif
 
         // Open or create persistent MTLBinaryArchive disk cache for instant warm startup
         impl_->archive_path = resolve_archive_path(caps_);
@@ -175,9 +216,9 @@ MetalCtx::MetalCtx() : impl_(new Impl()) {
         }
 
         std::fprintf(stderr,
-                     "[glimmer-metal] device=%s macOS=%s AppleFamily=%d Metal4=%d phys=%.1fGiB recWS=%.1fGiB\n",
+                     "[glimmer-metal] device=%s macOS=%s AppleFamily=%d Metal4=%d shaders=%s phys=%.1fGiB recWS=%.1fGiB\n",
                      caps_.gpu_name.c_str(), caps_.os_version.c_str(),
-                     caps_.apple_family, caps_.has_metal4 ? 1 : 0,
+                     caps_.apple_family, caps_.has_metal4 ? 1 : 0, shader_mode,
                      caps_.phys_mem_bytes / (1024.0 * 1024.0 * 1024.0),
                      caps_.rec_working_set_bytes / (1024.0 * 1024.0 * 1024.0));
     }
@@ -195,6 +236,7 @@ MetalCtx::~MetalCtx() {
             impl_->live_bufs.clear();
             impl_->pso_cache.clear();
             impl_->archive = nil;
+            impl_->lib_ops = nil;
             impl_->lib = nil;
             impl_->queue = nil;
             impl_->dev = nil;
@@ -245,21 +287,27 @@ void MetalCtx::free_buf(MetalBuf& buf) {
 }
 
 static id<MTLComputePipelineState> build_pso_internal(
-    id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLBinaryArchive> archive,
+    id<MTLDevice> dev, id<MTLLibrary> lib_quant, id<MTLLibrary> lib_ops, id<MTLBinaryArchive> archive,
     const std::string& fn_name, int n_fc, int fc0, int fc1, int fc2,
     bool& dirty, int& hits, int& misses) {
 
     NSString* ns_name = [NSString stringWithUTF8String:fn_name.c_str()];
     NSError* err = nil;
-    id<MTLFunction> fn = nil;
-    if (n_fc > 0) {
-        MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
-        if (n_fc >= 1) [fcv setConstantValue:&fc0 type:MTLDataTypeInt atIndex:0];
-        if (n_fc >= 2) [fcv setConstantValue:&fc1 type:MTLDataTypeInt atIndex:1];
-        if (n_fc >= 3) [fcv setConstantValue:&fc2 type:MTLDataTypeInt atIndex:2];
-        fn = [lib newFunctionWithName:ns_name constantValues:fcv error:&err];
-    } else {
-        fn = [lib newFunctionWithName:ns_name];
+    auto lookup_fn = [&](id<MTLLibrary> lib) -> id<MTLFunction> {
+        if (!lib) return nil;
+        if (n_fc > 0) {
+            MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+            if (n_fc >= 1) [fcv setConstantValue:&fc0 type:MTLDataTypeInt atIndex:0];
+            if (n_fc >= 2) [fcv setConstantValue:&fc1 type:MTLDataTypeInt atIndex:1];
+            if (n_fc >= 3) [fcv setConstantValue:&fc2 type:MTLDataTypeInt atIndex:2];
+            return [lib newFunctionWithName:ns_name constantValues:fcv error:&err];
+        }
+        return [lib newFunctionWithName:ns_name];
+    };
+    id<MTLFunction> fn = lookup_fn(lib_quant);
+    if (!fn && lib_ops) {
+        err = nil;
+        fn = lookup_fn(lib_ops);
     }
     if (!fn) {
         std::string msg = err ? std::string(err.localizedDescription.UTF8String) : "not found";
@@ -306,7 +354,7 @@ void* MetalCtx::get_pso(const std::string& fn_name) {
     auto it = impl_->pso_cache.find(fn_name);
     if (it != impl_->pso_cache.end()) return (__bridge void*)it->second;
     @autoreleasepool {
-        auto pso = build_pso_internal(impl_->dev, impl_->lib, impl_->archive, fn_name, 0, 0, 0, 0,
+        auto pso = build_pso_internal(impl_->dev, impl_->lib, impl_->lib_ops, impl_->archive, fn_name, 0, 0, 0, 0,
                                       impl_->archive_dirty, impl_->archive_hits, impl_->archive_misses);
         impl_->pso_cache[fn_name] = pso;
         return (__bridge void*)pso;
@@ -319,7 +367,7 @@ void* MetalCtx::get_pso_fc1(const std::string& fn_name, int fc0) {
     auto it = impl_->pso_cache.find(key);
     if (it != impl_->pso_cache.end()) return (__bridge void*)it->second;
     @autoreleasepool {
-        auto pso = build_pso_internal(impl_->dev, impl_->lib, impl_->archive, fn_name, 1, fc0, 0, 0,
+        auto pso = build_pso_internal(impl_->dev, impl_->lib, impl_->lib_ops, impl_->archive, fn_name, 1, fc0, 0, 0,
                                       impl_->archive_dirty, impl_->archive_hits, impl_->archive_misses);
         impl_->pso_cache[key] = pso;
         return (__bridge void*)pso;
@@ -332,7 +380,7 @@ void* MetalCtx::get_pso_fc2(const std::string& fn_name, int fc0, int fc1) {
     auto it = impl_->pso_cache.find(key);
     if (it != impl_->pso_cache.end()) return (__bridge void*)it->second;
     @autoreleasepool {
-        auto pso = build_pso_internal(impl_->dev, impl_->lib, impl_->archive, fn_name, 2, fc0, fc1, 0,
+        auto pso = build_pso_internal(impl_->dev, impl_->lib, impl_->lib_ops, impl_->archive, fn_name, 2, fc0, fc1, 0,
                                       impl_->archive_dirty, impl_->archive_hits, impl_->archive_misses);
         impl_->pso_cache[key] = pso;
         return (__bridge void*)pso;
@@ -345,7 +393,7 @@ void* MetalCtx::get_pso_fc3(const std::string& fn_name, int fc0, int fc1, int fc
     auto it = impl_->pso_cache.find(key);
     if (it != impl_->pso_cache.end()) return (__bridge void*)it->second;
     @autoreleasepool {
-        auto pso = build_pso_internal(impl_->dev, impl_->lib, impl_->archive, fn_name, 3, fc0, fc1, fc2,
+        auto pso = build_pso_internal(impl_->dev, impl_->lib, impl_->lib_ops, impl_->archive, fn_name, 3, fc0, fc1, fc2,
                                       impl_->archive_dirty, impl_->archive_hits, impl_->archive_misses);
         impl_->pso_cache[key] = pso;
         return (__bridge void*)pso;
@@ -354,7 +402,15 @@ void* MetalCtx::get_pso_fc3(const std::string& fn_name, int fc0, int fc1, int fc
 
 void MetalCtx::flush_binary_archive() {
     std::lock_guard<std::mutex> lk(impl_->pso_mu);
-    if (!impl_->archive || !impl_->archive_dirty || impl_->archive_path.empty()) return;
+    if (!impl_->archive || impl_->archive_path.empty()) return;
+    if (!impl_->archive_dirty) {
+        if (impl_->archive_hits > 0 && !impl_->archive_warm_logged) {
+            impl_->archive_warm_logged = true;
+            std::fprintf(stderr, "[glimmer-metal] loaded MTLBinaryArchive cache (hits=%d misses=%d)\n",
+                         impl_->archive_hits, impl_->archive_misses);
+        }
+        return;
+    }
     @autoreleasepool {
         std::string tmp_path = impl_->archive_path + ".tmp." + std::to_string(getpid());
         NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
@@ -362,6 +418,7 @@ void MetalCtx::flush_binary_archive() {
         if ([impl_->archive serializeToURL:tmp_url error:&err]) {
             ::rename(tmp_path.c_str(), impl_->archive_path.c_str());
             impl_->archive_dirty = false;
+            impl_->archive_warm_logged = true;
             std::fprintf(stderr, "[glimmer-metal] saved MTLBinaryArchive cache (hits=%d misses=%d)\n",
                          impl_->archive_hits, impl_->archive_misses);
         } else {

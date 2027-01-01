@@ -172,6 +172,28 @@ class Harness:
 
 
 class NemochonkServeE2E(unittest.TestCase):
+    def test_head_lora_request_lifetime(self):
+        body = {"messages": [{"role": "user", "content": "Hi"}], "temperature": 0}
+        for count in (None, 0, 2):
+            env = {"NEMOCHONK_MOCK_HEAD_LORAS": "" if count is None else str(count)}
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["OK" + EOS], env=env) as h:
+                url = h.base + "/v1/chat/completions"
+                if count:
+                    post_json(url, dict(body, lora=[{"id": 1, "scale": 0.5}]))
+                    self.assertIn("head_lora=0.0,0.5", h.gens()[0][0])
+                invalid = [{"id": count or 0, "scale": 1}]
+                for api, data in (("chat/completions", body), ("responses", {"input": "Hi"}),
+                                  ("messages", dict(body, max_tokens=16)), ("completions", {"prompt": "Hi"})):
+                    for stream in (False, True):
+                        with self.subTest(api=api, stream=stream, count=count):
+                            status, error = post_error(f"{h.base}/v1/{api}", dict(data, stream=stream, lora=invalid))
+                            self.assertEqual(status, 400)
+                            self.assertIn("lora", error["error"]["message"])
+                for extra in ({"lora": None}, {"lora": []}, {}):
+                    post_json(url, {**body, **extra})
+                    self.assertNotIn("head_lora=", " ".join(h.gens()[-1][0]))
+                self.assertEqual(len(h.gens()), 4 if count else 3)
+
     def test_a_chat_and_the_gen_keys_of_the_model_cards_sampling(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["Hello there!" + EOS]) as h:
             r = post_json(f"{h.base}/v1/chat/completions", {"model": "nemochonk-ultra", "messages": [{"role": "user", "content": "Say hi"}]})
@@ -214,6 +236,29 @@ class NemochonkServeE2E(unittest.TestCase):
             for _head, prompt, ids in h.gens():
                 self.assertEqual(prompt, "<s>[INST]go[/INST][THINK][/THINK]")
                 self.assertEqual(ids[-2:], [34, 35])
+
+    def test_think_first_opens_the_block_and_the_reply_starts_inside_it(self):
+        scripts = ["Plan: no tools.[/THINK]The answer is 4." + EOS, "Let me think.[/THINK]Done." + EOS,
+                   'I need the weather.[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}' + EOS, "Direct answer." + EOS, " 4." + EOS]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts, env={"STRATA_NEMOCHONK_THINK_FIRST": "1"}) as h:
+            ask = {"messages": [{"role": "user", "content": "go"}]}
+            msg = post_json(f"{h.base}/v1/chat/completions", ask)["choices"][0]["message"]
+            self.assertEqual((msg["reasoning_content"].strip(), msg["content"].strip()), ("Plan: no tools.", "The answer is 4."))
+            deltas = [e["choices"][0]["delta"] for e in post_sse(f"{h.base}/v1/chat/completions", ask) if e.get("choices")]
+            self.assertEqual("".join(d.get("reasoning_content") or "" for d in deltas).strip(), "Let me think.")
+            self.assertEqual("".join(d.get("content") or "" for d in deltas).strip(), "Done.")
+            msg = post_json(f"{h.base}/v1/chat/completions", {**ask, "tools": TOOLS})["choices"][0]["message"]
+            self.assertEqual(msg["reasoning_content"].strip(), "I need the weather.")
+            self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]), {"city": "Paris"})
+            for _head, prompt, _ids in h.gens():
+                self.assertTrue(prompt.endswith("[INST]go[/INST][THINK]"), prompt[-40:])
+            # Thinking off, and a reply that goes on from the assistant's own text, stay as they are.
+            msg = post_json(f"{h.base}/v1/chat/completions", {**ask, "reasoning_effort": "none"})["choices"][0]["message"]
+            self.assertEqual(msg["content"], "Direct answer.")
+            self.assertTrue(h.gens()[3][1].endswith("[INST]go[/INST][THINK][/THINK]"))
+            msg = post_json(f"{h.base}/v1/chat/completions", {"messages": [*ask["messages"], {"role": "assistant", "content": "The answer is"}]})["choices"][0]["message"]
+            self.assertEqual(msg["content"].strip(), "4.")
+            self.assertTrue(h.gens()[4][1].endswith("[INST]go[/INST]The answer is"))
 
     def test_stream_reasoning_deltas(self):
         script = "[THINK]Let me think.[/THINK]Done." + EOS
@@ -270,6 +315,34 @@ class NemochonkServeE2E(unittest.TestCase):
             streamed = "".join(e["choices"][0]["delta"].get("content") or "" for e in events if e.get("choices"))
             self.assertNotIn("<tool_call>", streamed)
             self.assertNotIn("[TOOL_CALLS]", streamed)
+
+    def test_an_extra_brace_in_array_tool_arguments_over_json_and_sse(self):
+        malformed = '[TOOL_CALLS]todo[ARGS]{"action":"create","tasks":[{"subject":"a"}},{"subject":"b"}]}'
+        expected = {"action": "create", "tasks": [{"subject": "a"}, {"subject": "b"}]}
+        body = {"messages": [{"role": "user", "content": "Create two tasks."}], "reasoning_effort": "high",
+                "tools": [{"type": "function", "function": {"name": "todo", "parameters": {"type": "object"}}}]}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(
+                Path(td), [malformed + EOS] * 2, env={"STRATA_TOOL_MARKUP_RETRY": "1"}) as h:
+            url = f"{h.base}/v1/chat/completions"
+            reply = post_json(url, body)
+            choice = reply["choices"][0]
+            self.assertEqual(choice["finish_reason"], "tool_calls")
+            self.assertFalse(choice["message"]["content"])
+            (call,) = choice["message"]["tool_calls"]
+            self.assertEqual(call["function"]["name"], "todo")
+            self.assertEqual(json.loads(call["function"]["arguments"]), expected)
+            self.assertNotIn("strata_unread_tool_markup", reply)
+
+            events = post_sse(url, body)
+            choices = [e["choices"][0] for e in events if e.get("choices")]
+            self.assertEqual([c["finish_reason"] for c in choices if c.get("finish_reason")], ["tool_calls"])
+            self.assertFalse(any(c["delta"].get("content") for c in choices))
+            self.assertFalse(any("strata_unread_tool_markup" in e for e in events))
+            deltas = [tc for c in choices for tc in c["delta"].get("tool_calls", [])]
+            self.assertEqual({tc["index"] for tc in deltas}, {0})
+            self.assertEqual([tc["function"]["name"] for tc in deltas if tc["function"].get("name")], ["todo"])
+            self.assertEqual(json.loads("".join(tc["function"].get("arguments") or "" for tc in deltas)), expected)
+            self.assertEqual(len(h.gens()), 2)
 
     def test_an_explicit_min_p_of_zero_reaches_the_engine(self):
         """PR #10138 fork #87 (b): the card's min_p 0.005 is the default only for a request that names none; a request's own min_p=0 (no truncation) is sent as min_p=0.0."""

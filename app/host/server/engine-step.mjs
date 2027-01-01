@@ -1,5 +1,5 @@
 /** First engine only. Model jobs never replace an installed engine, even when it follows recommendations. */
-import { plainUpdateError, PHASE_TEXT } from './update-messages.mjs';
+import { plainUpdateError, formatUpdatePhase, resolveUpdatePercent, PHASE_TEXT } from './update-messages.mjs';
 
 const GB = 1e9;
 const round = (value, digits = 2) => Math.round(value * 10 ** digits) / 10 ** digits;
@@ -37,13 +37,24 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
       const result = await control.update({
         engine: true, control: false, wantEngine: true, signal,
         onEvent: event => {
+          const pct = resolveUpdatePercent(event);
+          const extra = {
+            ...(typeof event.stage === 'string' && event.stage ? { stage: event.stage } : {}),
+            ...(typeof event.elapsed_s === 'number' && Number.isFinite(event.elapsed_s) ? { elapsed_s: Math.round(event.elapsed_s) } : {}),
+          };
           if (event.event === 'progress') {
-            set({ state: 'downloading', percent: event.percent ?? 0, done_gb: round((event.done ?? 0) / GB), total_gb: round((event.total ?? 0) / GB), message: `Downloading the engine for this PC: ${event.percent ?? 0}%` });
+            const phase = typeof event.phase === 'string' && event.phase ? event.phase : 'download';
+            if (phase === 'download') {
+              set({ state: 'downloading', phase: 'download', percent: pct ?? 0, done_gb: round((event.done ?? 0) / GB), total_gb: round((event.total ?? 0) / GB), ...extra, message: `Downloading the engine for this PC: ${pct ?? 0}%` });
+            } else {
+              const mapped = { verify: 'verifying', extract: 'verifying', unpack: 'verifying', install: 'switching', place: 'switching', move: 'switching', test: 'testing', 'test-start': 'testing', probe: 'testing', switch: 'switching' }[phase] ?? part.state;
+              set({ state: mapped, phase, ...(pct !== null ? { percent: pct } : {}), ...extra, message: formatUpdatePhase(phase, event) || part.message });
+            }
           } else if (event.event === 'phase') {
-            const state = { verify: 'verifying', test: 'testing', switch: 'switching' }[event.phase];
-            if (state) set({ state, message: PHASE_TEXT[event.phase] ?? part.message });
+            const state = { verify: 'verifying', extract: 'verifying', unpack: 'verifying', install: 'switching', place: 'switching', move: 'switching', test: 'testing', 'test-start': 'testing', probe: 'testing', switch: 'switching' }[event.phase];
+            if (state) set({ state, phase: event.phase, ...(pct !== null ? { percent: pct } : {}), ...extra, message: formatUpdatePhase(event.phase, event) || PHASE_TEXT[event.phase] || part.message });
           } else if (event.event === 'waiting') {
-            set({ message: 'Waiting for the model to stop before finishing the engine…' });
+            set({ phase: 'waiting', message: 'Waiting for the model to stop before finishing the engine…' });
           }
         },
       });

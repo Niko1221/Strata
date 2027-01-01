@@ -806,11 +806,11 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
     __shared__ int32_t s_best_tok;
     __shared__ int32_t s_best_row;
 
-    // Each lane holds up to 10 strided candidates from the warp's stripe (1040*4 / 512 = 8.125 -> <= 9 per lane)
-    float lv[10];
-    int32_t lr[10];
+    // Each lane holds up to 16 strided candidates from the warp's stripe (up to 2048 tiles = 65536 rows)
+    float lv[16];
+    int32_t lr[16];
     int nloc = 0;
-    for (int idx = tid; idx < total_cands && nloc < 10; idx += 512) {
+    for (int idx = tid; idx < total_cands && nloc < 16; idx += 512) {
         lv[nloc] = cand_val[idx];
         lr[nloc] = cand_row[idx];
         ++nloc;
@@ -1066,4 +1066,97 @@ void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
                                                d_tile_m, d_tile_z, d_cand_val, d_cand_row);
     k_mtp_proxy_rescore<<<1, 512, 0, st>>>(d_x_rot, lm, d_dvocab,
                                            d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
+}
+
+int mtp_proxy_rescore_test(int dev, int* out_tok, int* out_row, float* out_logit, float* out_prob, char* why, size_t why_cap) {
+    int nd = 0;
+    if (cudaGetDeviceCount(&nd) != cudaSuccess || nd <= dev || dev < 0) {
+        (void)cudaGetLastError();
+        if (why && why_cap) std::snprintf(why, why_cap, "no CUDA/HIP device %d (count=%d)", dev, nd);
+        return 77;
+    }
+    if (cudaSetDevice(dev) != cudaSuccess) {
+        const cudaError_t e = cudaGetLastError();
+        if (why && why_cap) std::snprintf(why, why_cap, "cudaSetDevice(%d): %s", dev, cudaGetErrorString(e));
+        return 77;
+    }
+    constexpr int H_DIM = 3072;
+    constexpr int N_TILES = 2048;          // max 65,536 proxy rows (16 strided candidates per lane)
+    constexpr int N_ROWS = N_TILES * 32;
+    constexpr int WIN_ROW = N_ROWS - 5;    // row 65,531 in tile 2047 (cand idx 8188 -> lane 508, slot 15)
+    std::vector<uint16_t> h_lm(2 * H_DIM), h_x(H_DIM);
+    for (int i = 0; i < H_DIM; ++i) {
+        const uint16_t pos = 0x3E00u;      // +0.125f in BF16
+        const uint16_t neg = 0xBE00u;      // -0.125f in BF16
+        h_x[(size_t)i] = (i & 1) ? neg : pos;
+        h_lm[(size_t)i] = (i & 1) ? pos : neg;            // tok 0: exact dot = -48.0f
+        h_lm[(size_t)H_DIM + (size_t)i] = h_x[(size_t)i]; // tok 1: exact dot = +48.0f
+    }
+    std::vector<int32_t> h_toks(N_ROWS, 0);
+    h_toks[WIN_ROW] = 1;
+
+    uint16_t *d_lm = nullptr, *d_x = nullptr;
+    int32_t *d_toks = nullptr, *d_dvocab = nullptr, *d_crow = nullptr;
+    uint4* d_codes = nullptr;
+    __half2* d_scales = nullptr;
+    float *d_xrot = nullptr, *d_tm = nullptr, *d_tz = nullptr, *d_cval = nullptr;
+    MtpActBlk32* d_act = nullptr;
+    MtpProxyResult* d_out = nullptr;
+    auto cleanup = [&]() {
+        if (d_lm) (void)cudaFree(d_lm);
+        if (d_x) (void)cudaFree(d_x);
+        if (d_toks) (void)cudaFree(d_toks);
+        if (d_dvocab) (void)cudaFree(d_dvocab);
+        if (d_codes) (void)cudaFree(d_codes);
+        if (d_scales) (void)cudaFree(d_scales);
+        if (d_xrot) (void)cudaFree(d_xrot);
+        if (d_act) (void)cudaFree(d_act);
+        if (d_tm) (void)cudaFree(d_tm);
+        if (d_tz) (void)cudaFree(d_tz);
+        if (d_cval) (void)cudaFree(d_cval);
+        if (d_crow) (void)cudaFree(d_crow);
+        if (d_out) (void)cudaFree(d_out);
+    };
+    if (cudaMalloc(&d_lm, h_lm.size() * sizeof(uint16_t)) != cudaSuccess ||
+        cudaMalloc(&d_x, h_x.size() * sizeof(uint16_t)) != cudaSuccess ||
+        cudaMalloc(&d_toks, (size_t)N_ROWS * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_dvocab, (size_t)N_ROWS * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_codes, (size_t)N_TILES * 48 * 32 * sizeof(uint4)) != cudaSuccess ||
+        cudaMalloc(&d_scales, (size_t)N_TILES * 48 * 32 * sizeof(__half2)) != cudaSuccess ||
+        cudaMalloc(&d_xrot, (size_t)H_DIM * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_act, 96 * sizeof(MtpActBlk32)) != cudaSuccess ||
+        cudaMalloc(&d_tm, (size_t)N_TILES * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_tz, (size_t)N_TILES * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_cval, (size_t)N_TILES * 4 * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_crow, (size_t)N_TILES * 4 * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_out, sizeof(MtpProxyResult)) != cudaSuccess) {
+        const cudaError_t e = cudaGetLastError();
+        cleanup();
+        if (why && why_cap) std::snprintf(why, why_cap, "cudaMalloc: %s", cudaGetErrorString(e));
+        return 77;
+    }
+    MtpProxyResult res{};
+    cudaError_t err = cudaMemcpy(d_lm, h_lm.data(), h_lm.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) err = cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) err = cudaMemcpy(d_toks, h_toks.data(), (size_t)N_ROWS * sizeof(int32_t), cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) {
+        MtpLmHeadView lm{};
+        lm.code = 0;
+        lm.bf = reinterpret_cast<const __nv_bfloat16*>(d_lm);
+        launch_mtp_proxy_pack_rows(lm, nullptr, d_toks, N_ROWS, d_dvocab, d_codes, d_scales, nullptr);
+        launch_mtp_proxy_head(reinterpret_cast<const __nv_bfloat16*>(d_x), false, lm, d_dvocab, d_codes, d_scales,
+                              N_TILES, d_xrot, d_act, d_tm, d_tz, d_cval, d_crow, d_out, nullptr);
+        err = cudaDeviceSynchronize();
+    }
+    if (err == cudaSuccess) err = cudaMemcpy(&res, d_out, sizeof(res), cudaMemcpyDeviceToHost);
+    cleanup();
+    if (err != cudaSuccess) {
+        if (why && why_cap) std::snprintf(why, why_cap, "kernel/copy failed: %s", cudaGetErrorString(err));
+        return 1;
+    }
+    if (out_tok) *out_tok = res.tok;
+    if (out_row) *out_row = res.row;
+    if (out_logit) *out_logit = res.logit;
+    if (out_prob) *out_prob = res.prob;
+    return (res.tok == 1 && res.row == WIN_ROW && std::fabs(res.logit - 48.0f) < 1e-3f && res.prob > 0.999f) ? 0 : 1;
 }

@@ -5,6 +5,7 @@ it on its own."""
 import contextlib
 import io
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -55,6 +56,7 @@ class Elastic(unittest.TestCase):
         self.addCleanup(self.drop_embeddings)
 
     def drop_embeddings(self):
+        self.svc._cancel_vision_settle()
         path = getattr(getattr(self.svc, "embeddings", None), "path", None)
         if path is not None:
             path.unlink(missing_ok=True)
@@ -401,7 +403,7 @@ class OnDemandByDefault(unittest.TestCase):
         import sys
         import serve.server as S
         with mock.patch("platform.machine", return_value="aarch64"), mock.patch.object(sys, "platform", "linux"), \
-                mock.patch.object(S, "VISION_ON_DEMAND_AMD_BY_DEFAULT", True):
+                mock.patch.object(S, "FLASH_NEXT_VISION_ON_DEMAND_AMD", True):
             self.assertTrue(S.vision_on_demand_by_default(self.cfg(vision={"exe": "/e/strata-vision-hip", "cpu_exe": "/e/strata-vision"}, backend="hip")))
 
     def test_the_plain_nvidia_config_is_on_demand(self):
@@ -434,14 +436,14 @@ class OnDemandByDefault(unittest.TestCase):
         import serve.server as S
         f = S.vision_on_demand_by_default
         amd = self.cfg(vision={"exe": "/e/strata-vision-hip", "cpu_exe": "/e/strata-vision"}, backend="hip")
-        self.assertFalse(f(amd))                                  # off by default on AMD (no slots gained: see the constant's note)
-        with mock.patch.object(S, "VISION_ON_DEMAND_AMD_BY_DEFAULT", True):
+        self.assertFalse(f(amd))                                  # Flash-Next stays untouched (FLASH_NEXT_VISION_ON_DEMAND_AMD=False)
+        with mock.patch.object(S, "FLASH_NEXT_VISION_ON_DEMAND_AMD", True):
             self.assertTrue(f(amd))
             got = S.apply_vision_defaults(amd)
             self.assertTrue(got["vision"]["elastic"])
-            self.assertNotIn("vram_elastic", got)                 # AMD: no shrinking cache, the room stays in the reserve
+            self.assertNotIn("vram_elastic", got)                 # Flash-Next AMD: untouched reserve path
             self.assertEqual(got["args"][-2:], ["--vram-reserve-mib", "2048"])
-        with mock.patch.object(__import__("serve.server").server, "VISION_ON_DEMAND_AMD_BY_DEFAULT", True):
+        with mock.patch.object(S, "FLASH_NEXT_VISION_ON_DEMAND_AMD", True):
             self.assertFalse(f(self.cfg(vision={"exe": "/e/strata-vision-hip", "cpu_exe": "/e/strata-vision"}, backend="hip", gpu=[0, 1])))
         self.assertFalse(f(self.cfg(vision={"exe": "/e/strata-vision-sycl", "cpu_exe": "/e/strata-vision"}, backend="sycl")))
 
@@ -463,6 +465,267 @@ class OnDemandByDefault(unittest.TestCase):
         c = self.cfg(vision={"elastic": True})                                        # already asked for: untouched
         from serve.server import apply_vision_defaults
         self.assertEqual(apply_vision_defaults(c)["args"], self.BASE["args"])   # already asked for: untouched
+
+
+class V0247AllGpuElastic(unittest.TestCase):
+    """Universal ALL-GPU Dynamic Elastic Vision (v0.2.47) for q4_lite & active engines (Flash-Next stays untouched)."""
+
+    Q4_BASE = {
+        "exe": "component:strata-q4-lite",
+        "arch": "qwen4exp_q4_lite",
+        "model_name": "qwen4-35b-a3b-compact",
+        "args": ["--max-context", "32768", "--vision", "--kv-grow", "--batch", "4"],
+        "gpu": [0, 1],
+        "vision": {"exe": "/e/strata-vision", "mmproj": "m.gguf", "model": "t.gguf", "gpu": True, "max_tokens": 1024},
+    }
+
+    def setUp(self):
+        p = mock.patch("platform.machine", return_value="x86_64")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_q4_lite_on_demand_across_cuda_hip_sycl_kv_grow_batch_multigpu(self):
+        import copy
+        import serve.server as S
+        self.assertTrue(S.VISION_ON_DEMAND_AMD_BY_DEFAULT)
+        # CUDA with --kv-grow, --batch 4, multi-GPU
+        c = copy.deepcopy(self.Q4_BASE)
+        self.assertTrue(S.vision_on_demand_by_default(c))
+        c = S.apply_vision_defaults(c)
+        self.assertIs(c["vision"]["elastic"], True)
+        self.assertIs(c["vision"]["_elastic_v0247"], True)
+        self.assertIs(c["vram_elastic"], True)
+        self.assertNotIn("--vram-reserve-mib", c["args"])
+        # HIP (AMD) with BankedSlabs -> vram_elastic=True, 0 MiB reserve
+        hip = copy.deepcopy(self.Q4_BASE)
+        hip["backend"] = "hip"
+        hip["vision"]["exe"] = "/e/strata-vision-hip"
+        hip["vision"]["cpu_exe"] = "/e/strata-vision"
+        self.assertTrue(S.vision_on_demand_by_default(hip))
+        hip = S.apply_vision_defaults(hip)
+        self.assertIs(hip["vision"]["elastic"], True)
+        self.assertIs(hip["vram_elastic"], True)
+        # SYCL (Intel Arc) -> vram_elastic=True, 0 MiB reserve
+        sycl = copy.deepcopy(self.Q4_BASE)
+        sycl["backend"] = "sycl"
+        sycl["vision"]["exe"] = "/e/strata-vision-sycl"
+        sycl["vision"]["cpu_exe"] = "/e/strata-vision"
+        self.assertTrue(S.vision_on_demand_by_default(sycl))
+        sycl = S.apply_vision_defaults(sycl)
+        self.assertIs(sycl["vision"]["elastic"], True)
+        self.assertIs(sycl["vram_elastic"], True)
+
+    def test_dynamic_elastic_ask_drops_2048_floor_on_v0247_while_flash_next_unchanged(self):
+        v_fn = Vision({"exe": "e", "mmproj": "m", "model": "t", "gpu": True, "elastic": True, "max_tokens": 1024}, lazy=True)
+        self.assertEqual(v_fn.elastic_mib, 2048)
+        v_q4 = Vision({"exe": "e", "mmproj": "m", "model": "t", "gpu": True, "elastic": True, "_elastic_v0247": True, "max_tokens": 1024}, lazy=True)
+        self.assertEqual(v_q4.elastic_mib, 1537)            # 870 + 283 + 384
+        v_q4_big = Vision({"exe": "e", "mmproj": "m", "model": "t", "gpu": True, "elastic": True, "_elastic_v0247": True, "max_tokens": 16384}, lazy=True)
+        self.assertEqual(v_q4_big.elastic_mib, 3674)
+
+    def test_unload_gpu_and_reload_gpu_protocol_no_respawn(self):
+        v = Vision({"exe": "strata-vision", "mmproj": "m", "model": "t", "gpu": True, "elastic": True, "_elastic_v0247": True}, lazy=True)
+        written = []
+        replies = iter(["OK UNLOADED\n", "OK RELOADED\n"])
+        v.proc = mock.Mock()
+        v.proc.poll.return_value = None
+        v.proc.stdin.write.side_effect = written.append
+        v._readline = lambda timeout, what: next(replies)
+        v.stopped = False
+        v.reader = "own"
+        self.assertTrue(v.unload_gpu())
+        self.assertTrue(v.gpu_unloaded)
+        self.assertEqual(written, ["UNLOAD\n"])
+        self.assertTrue(v.alive())                          # process stayed alive!
+        self.assertTrue(v.reload_gpu())
+        self.assertFalse(v.gpu_unloaded)
+        self.assertEqual(written, ["UNLOAD\n", "RELOAD\n"])
+
+    def test_immediate_post_encode_reclaim_and_warm_keep_gate(self):
+        d = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        engine = VramEngine(tok)
+        engine.loaded = True
+        dev_calls = []
+
+        def vram_with_dev(reserve_mib, timeout=120.0, device=None):
+            dev_calls.append((reserve_mib, device))
+            engine.calls.append(reserve_mib)
+            # Simulate partial-VRAM card (experts shrank below full)
+            return {"expert_cache_mib": 4000 if reserve_mib else 6000, "expert_cache_full_mib": 6000}
+
+        engine.vram = vram_with_dev
+        v = ElasticVision(d)
+        v.immediate_release = True
+        v.gpu_unloaded = False
+        v.unload_gpu = lambda: (setattr(v, "gpu_unloaded", True), True)[1]
+        v.reload_gpu = lambda: (setattr(v, "gpu_unloaded", False), True)[1]
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+        svc.gpus = [0, 1]                                   # multi-GPU single-device targeting -> device=0!
+        svc.free_vram_mib = lambda: 512                     # partial-VRAM -> MUST release immediately!
+        svc.prepare([{"role": "user", "content": [{"type": "text", "text": "hi"}, IMAGE]}], None, {})
+        self.assertTrue(v.gpu_unloaded)                     # released immediately after encode (0 MiB idle)!
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(dev_calls, [(2048, 0), (0, 0)])    # targeted GPU 0 only, then restored GPU 0 immediately!
+        # Next image uses fast reload_gpu (no respawn)
+        svc.prepare([{"role": "user", "content": [{"type": "text", "text": "hi2"}, IMAGE]}], None, {})
+        self.assertEqual(v.starts, 1)                       # never respawned!
+        self.assertTrue(v.gpu_unloaded)                     # released immediately again!
+
+        # Now test Auto Warm-Keep: 100% resident AND >= ViT + 1 GiB free
+        dev_calls.clear()
+        engine.vram = lambda r, timeout=120.0, device=None: (dev_calls.append((r, device)), {"expert_cache_mib": 6000, "expert_cache_full_mib": 6000})[1]
+        svc.free_vram_mib = lambda: v.elastic_mib + 2048    # >= ViT + 1 GiB free!
+        svc.prepare([{"role": "user", "content": [{"type": "text", "text": "hi3"}, IMAGE]}], None, {})
+        self.assertFalse(v.gpu_unloaded)                    # auto Warm-Keep kept ViT loaded!
+        self.assertTrue(svc.vision_held)
+
+    def test_engine_reserve_falls_back_to_cli_vram_reserve_mib(self):
+        d = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        engine = VramEngine(tok)
+        engine.loaded = True
+        engine.spawn = ("strata", ["--serve", "--vram-reserve-mib", "4096"], None, None, None, False, None)
+        v = ElasticVision(d)
+        v.elastic_mib = 1537
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+        svc.free_vram_mib = lambda: None
+        self.assertEqual(svc._engine_reserve(), 4096)
+        svc._vision_up()
+        self.assertEqual(engine.calls, [4096 + 1537])       # borrows on top of CLI reserve, not 0
+        svc.last_image_at = 0
+        self.assertEqual(svc._vision_idle_down(), "down")
+        self.assertEqual(engine.calls[-1], 4096)            # restores to CLI reserve, not 0
+        svc.vram(1024)                                      # explicit POST /v1/vram overrides CLI reserve
+        self.assertEqual(svc._engine_reserve(), 1024)
+        svc._cancel_vision_settle()
+
+
+class SharedCard(VramEngine):
+    """An engine on a card it shares with the image encoder: 7,500 MiB, a cache of up to 6,000.  `late` MiB of the free VRAM are not in
+    the figure it reads yet: Windows, right after the encoder has left the card."""
+    def __init__(self, tok):
+        super().__init__(tok)
+        self.loaded, self.cache, self.free, self.late = True, 6000, 1500, 0
+
+    def vram(self, reserve_mib, timeout=120.0, device=None):
+        self.calls.append(reserve_mib)
+        step = max(500 - self.cache, min(6000 - self.cache, self.free - self.late - reserve_mib))
+        self.cache, self.free = self.cache + step, self.free - step
+        return {"expert_cache_mib": self.cache, "expert_cache_full_mib": 6000, "vram_free_mib": self.free - self.late}
+
+
+class CacheComesBackWhole(unittest.TestCase):
+    """#12844: after a picture under Windows the cache is asked for again until the engine's figure is right."""
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.engine = SharedCard(tok)
+        self.engine.spawn = ("strata", ["--serve", "--vram-reserve-mib", "1280"], None, None, None, False, None)
+        self.vision = v = ElasticVision(tempfile.mkdtemp())
+        v.immediate_release, v.gpu_unloaded, self.late = True, False, 900
+
+        def encoder(mib):
+            self.engine.free += mib
+            v.gpu_unloaded, self.engine.late = mib > 0, self.late if mib > 0 else 0
+            return True
+        restart = v.restart
+        v.restart = lambda: (restart(), encoder(-1300))
+        v.unload_gpu, v.reload_gpu = lambda: encoder(1300), lambda: encoder(-1300)
+        self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+        self.svc.free_vram_mib = lambda: None               # (not this PC's card)
+        timer = mock.patch("serve.server.threading.Timer")
+        self.timer = timer.start()
+        self.addCleanup(timer.stop)
+        settle = mock.patch("serve.server.VRAM_SETTLE_S", (2.0, 3.0))
+        settle.start()
+        self.addCleanup(settle.stop)
+
+    def picture(self):
+        self.engine.calls.clear()
+        self.timer.reset_mock()
+        self.svc.prepare([{"role": "user", "content": [{"type": "text", "text": "hi"}, IMAGE]}], None, {})
+
+    def later(self, wait=2.0, late=0):
+        """`wait` seconds later: what was put off runs, and the figure is right (or still `late` MiB too low)."""
+        self.engine.late = late
+        (delay, settle, args), _ = self.timer.call_args
+        self.assertEqual(delay, wait)
+        self.engine.calls.clear()
+        self.timer.reset_mock()
+        settle(*args)
+
+    def test_a_short_cache_is_asked_for_again(self):
+        for _ in range(3):
+            self.picture()
+            self.assertEqual(self.engine.calls, [1280 + 2048, 1280])
+            self.assertLess(self.engine.cache, 6000)
+            self.later()
+            self.assertEqual(self.engine.calls, [1280])     # the same command: the reserve holds by the engine's own figure
+            self.assertEqual(self.engine.cache, 6000)
+            self.timer.assert_not_called()                  # whole: that was all
+        self.assertFalse(self.svc.vram_reserve_asked)       # nobody asked for a reserve
+
+    def test_and_again_while_the_figure_is_late_but_not_for_ever(self):
+        self.picture()
+        self.later(2.0, late=900)
+        self.assertLess(self.engine.cache, 6000)
+        self.later(3.0)
+        self.assertEqual(self.engine.cache, 6000)
+        self.picture()
+        self.later(2.0, late=900)
+        self.later(3.0, late=900)                           # another program has the VRAM: it keeps it
+        self.assertLess(self.engine.cache, 6000)
+        self.timer.assert_not_called()
+
+    def test_a_whole_cache_is_not(self):
+        self.late = 0
+        self.picture()
+        self.assertEqual(self.engine.cache, 6000)
+        self.timer.assert_not_called()
+
+    def test_other_systems_ask_once(self):
+        with mock.patch("serve.server.VRAM_SETTLE_S", ()):
+            self.picture()
+        self.assertLess(self.engine.cache, 6000)
+        self.timer.assert_not_called()
+
+    def test_a_reserve_asked_for_meanwhile_counts(self):
+        self.picture()
+        self.svc.vram(3000)                                 # a person makes room for a game
+        self.later()
+        self.assertEqual(self.engine.calls, [3000])
+        self.assertGreaterEqual(self.engine.free, 3000)
+
+    def test_not_while_an_encoder_is_up_or_without_an_engine(self):
+        for state in ({"vision_held": True}, {"loaded": lambda: False}):
+            self.picture()
+            with mock.patch.multiple(self.svc, **state):
+                self.later()
+            self.assertEqual(self.engine.calls, [])
+            self.timer.assert_not_called()
+
+    def test_it_waits_for_the_running_request(self):
+        self.picture()
+        self.engine.late = 0
+        (_, settle, args), _ = self.timer.call_args
+        self.engine.calls.clear()
+        with self.svc.fifo:                                 # a request that writes its answer
+            t = threading.Thread(target=settle, args=args, daemon=True)
+            t.start()
+            t.join(0.2)
+            self.assertEqual(self.engine.calls, [])
+        t.join(10)
+        self.assertEqual(self.engine.calls, [1280])
+
+    def test_the_idle_stop_asks_again_too(self):
+        self.vision.immediate_release = False               # the encoder stays up after the picture
+        self.vision.unload = lambda: (setattr(self.vision, "up", False), self.vision.unload_gpu())
+        self.picture()
+        self.svc.last_image_at = 0
+        self.assertEqual(self.svc._vision_idle_down(), "down")
+        self.assertLess(self.engine.cache, 6000)
+        self.later()
+        self.assertEqual(self.engine.cache, 6000)
 
 
 if __name__ == "__main__":

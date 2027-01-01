@@ -20,6 +20,31 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
+  Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
+  `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s
+  (TTFT 1.53 / 5.42 / 10.85 s), agent decode 105.9 tok/s with a 71.1 % conversation-cache hit. Speed only: no
+  correctness run, and no same-day 0.1.94 baseline, so it neither confirms nor refutes the prefill change in #12360.
+- [2026-12-29: AMD Radeon RX 6800 XT 16 GB (gfx1030), Ryzen 7 9700X, 60 GiB RAM, Linux (NixOS)](bench-results/2026-12-29-community-rx-6800xt-qwen4-35b-a3b-balanced/README.md):
+  source build of v0.2.45 (`233fe3b3d`, engine 0.1.97, HIP `q4_lite`), `Qwen4-35B-A3B` Balanced native pack at 131,072-token context through `tools/strata_bench.py --long` against the tuned daily server (`--prefill 8192`, `--kv k8v4`, in-place Q8 packing: 4,281 expert slots, 32,768 KV cells resident): 4K/16K/32K fresh prefill 1,594/1,700/1,708 tok/s, agent decode 80.9 tok/s, agent cache hit 69.5 %; two chat requests failed (a verify copy-stream error and a 301 s silence with engine restart), disclosed in the report.
+- [2026-12-28: NVIDIA RTX 3090 24 GB (sm_86), Ryzen 9 5950X, 96 GB RAM, Windows 11](bench-results/2026-12-28-community-rtx-3090-nemochonk-iq3s/README.md):
+  `NemoChonk-Nano-95B-A7B` GSQ-RCO IQ3_S at 1M context: stock `main` (`464a7bde8`) and a custom source build that combines antchonk and open pull requests
+  (not stock, not a release), three starts each.
+- [2026-12-27: AMD Radeon RX 7700 XT 12 GB (gfx1101), Ryzen 7 5800X, 64 GB RAM, Windows 10](bench-results/2026-12-27-community-rx7700xt-qwen4-compact/README.md):
+  Strata desktop with `strata-q4-lite` `0.1.94-windows-x86_64-hip`, `Qwen4-35B-A3B` Compact at 262,144-token context (`--kv int8 --kv-grow --spec 2 --vram-reserve-mib 1536`);
+  live serving logs: decode 60–74 tok/s (~68 average over 15 requests), cold prefill ~1,136 tok/s, MTP draft acceptance ~79%, expert-cache hit 84–91%, engine ~8.6 GB working set.
+  Same machine also lists a `Qwen3.8-Flash-Next` IQ3_XXS 128K preset (engine 0.1.55): decode 23.8 tok/s, 4K prompt 259.0 tok/s, ~45.8 GiB RSS.
+  Observational report from serving logs and one tuning run; not the standard `strata bench run` protocol.
+- [2026-12-27: 2x AMD Radeon RX 6900 XT 16 GB (gfx1030), Ryzen 5 5600X, 128 GB RAM, Linux](bench-results/2026-12-27-community-2x-rx-6900-xt-nemochonk-nano/README.md):
+  NemoChonk Nano 95B-A7B GSQ-RCO IQ3_S with DMTP-5, standard-v1 at 131,072-token context: stock `main` `464a7bde8` on one card 618 / 575 tok/s prompt at 4K / 16K
+  and 58.7 tok/s decode; an unmerged opt-in branch (`4721ee8c2`, not stock `main`, rerun 2026-12-30, part of its prompt path is lossy int8) 1,963 / 1,817 and 71.2 / 67.2 on one card, 2,727 / 3,288 and 96.7 / 92.0 on two.
+  Marked nonconforming by the runner (unhashed files, branch commit not detected); sanity checks 12/12 in every run.
+- [2026-12-24: NVIDIA TITAN RTX 24 GB (sm_75, PCIe 3.0 x16), Xeon E5-2680 v4, 70.6 GiB RAM, Linux](bench-results/2026-12-24-community-titan-rtx-nemochonk-nano-95b-a7b-ultra/README.md):
+  stock `v0.2.41` (`b931c3063`, engine `0.1.93`, CUDA 13.0.88 `sm_75-real` source build), `NemoChonk-Nano-95B-A7B-Ultra` at `262,144`-token context (`--ram-gib 42.2 --cpu-experts 14 --spec 0`, 38% experts in VRAM / 23.17 GiB GPU used, 10 GiB host-RAM conversation cache); `tools/strata_bench.py --long`: short chat decode 48.5 tok/s (0.64 s TTFT), fresh 4K / 16K / 32K prompt 682.6 / 686.4 / 645.8 tok/s, 5-turn agent session 55.5 tok/s decode and 70.4% cache hit.
+- [2026-12-22: AMD Radeon RX 9070 XT 16 GB (gfx1201), Ryzen 7 9700X, 31.6 GB RAM, Windows 11](bench-results/2026-12-22-community-rx9070xt-qwen4-compact-v3/README.md):
+  Control `0.1.90`, Qwen4-35B-A3B engine `0.1.89` (q4_lite shape), `Qwen4-35B-A3B` **Compact v3** `.strata` pack + PLE-Q4 + MTP, 131,072-token context, int8 KV, MTP drafting on; 14/14 clean at stock `--vram-reserve-mib 1536` with no environment overrides (the #8387 crash does not reproduce on this engine), prefill 2,878–3,126 tok/s from 12K to 117K and decode 103.8–153.6; with `--vram-reserve-mib 768` plus `STRATA_ATTN_LANECELL=0` — **not a default, it has to be set explicitly, and on gfx1201 the useful value is 0** — the same pack reaches 4,402 tok/s prefill and 14.5 s TTFT at 64K; coding decode 112.3 tok/s.
+- [2026-12-22: NVIDIA RTX 5060 Ti 16 GB (sm_120), Ryzen 7 7700X, ~32 GB RAM, Windows 11](bench-results/2026-12-22-community-moongate-nemochonk/README.md):
+  Mistral 5 **NemoChonk Nano 95B-A7B**, `.strata` **v3.1 Compact** pack on the **ncx** engine (terminal serve bridge), 131,072-token context, bf16 elastic KV, drafting off (ncx gates speculative decode at 40% experts-in-VRAM; this card reaches 20%), experts tiered VRAM → RAM → NVMe; 14/14 clean, prefill flat at 1,711–1,837 tok/s from 12K to 111K, decode 30.5–40.5 tok/s, TTFT 6.4 s at 12K rising to 64.0 s at 111K.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):

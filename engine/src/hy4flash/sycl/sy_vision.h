@@ -502,6 +502,7 @@ struct VisionEncoder {
     uint8_t* h_w = nullptr;  // Section 1 of the shard (or converted GGUF mmproj FP16/F32 tensors) in pinned host memory
     uint8_t* arena = nullptr;
     size_t arena_cap = 0, arena_pos = 0;
+    std::string loaded_path;
     bool loaded = false;
     bool is_gguf = false;
     bool use_cpu = false;
@@ -545,6 +546,7 @@ struct VisionEncoder {
 
     bool load(const std::string& path, std::string& err, VisionMode m = VisionMode::Auto) {
         if (loaded) return true;
+        loaded_path = path;
         mode = m;
         if (!vision_probe_any(path, vi, is_gguf, err)) return false;
         use_cpu = is_gguf && choose_cpu_mode(mode);
@@ -648,11 +650,11 @@ struct VisionEncoder {
             if (af.read_at(vi.sec1_off, h_w, vi.sec1_len) < vi.sec1_len) { err = "short read of the vision shard"; af.close(); return false; }
             af.close();
         }
-        arena_cap = 128ull << 20;  // 128 MiB device staging arena (handles F32 16384*1152 = 75.5 MiB pos table cleanly!)
-        arena = dalloc<uint8_t>(arena_cap);
+        arena_cap = 128ull << 20;  // 128 MiB transient device staging arena (allocated per encode, 0 MiB idle!)
+        arena = nullptr;
         loaded = true;
         t_load = vit::tnow() - t0;
-        fprintf(stderr, "[vision] mode=gpu (%s) in pinned host memory: %.2f GB in %.2f s (device arena %.0f MiB)\n",
+        fprintf(stderr, "[vision] mode=gpu (%s) in pinned host memory: %.2f GB in %.2f s (0 MiB idle VRAM; %.0f MiB transient arena per image)\n",
                 is_gguf ? "mmproj-gguf" : "strata", vi.sec1_len / 1e9, t_load, arena_cap / 1048576.0);
         return true;
     }
@@ -715,8 +717,14 @@ struct VisionEncoder {
             wait();
             for (void* q : {(void*)d_rgb, (void*)d_pix, (void*)d_x, (void*)d_pe, (void*)d_h, (void*)d_q, (void*)d_k, (void*)d_v, (void*)d_ff, (void*)d_A, (void*)d_mid})
                 if (q) dfree(q);
+            if (arena) {
+                dfree(arena);
+                arena = nullptr;
+                arena_pos = 0;
+            }
         };
         try {
+            if (!arena) arena = dalloc<uint8_t>(arena_cap);
             d_rgb = dalloc<uint8_t>((size_t)h * w * 3);
             d_pix = dalloc<half>((size_t)Np * 768);
             d_x = dalloc<float>(bN);
@@ -730,6 +738,20 @@ struct VisionEncoder {
             d_mid = dalloc<half>((size_t)M2p * D * 4);
         } catch (...) {
             free_ws();
+            if (mode == VisionMode::Auto && is_gguf && !loaded_path.empty()) {
+                fprintf(stderr, "[vision] GPU workspace OOM -> falling back to CPU vision (0 VRAM)\n");
+                std::string cerr;
+                if (cpu_enc.loaded || cpu_enc.load_gguf(loaded_path, cerr)) {
+                    std::vector<float> h_rows;
+                    if (cpu_enc.encode_host(rgb, h, w, h_rows, cancel, cerr)) {
+                        h2d(rows_out, h_rows.data(), h_rows.size() * sizeof(float));
+                        wait();
+                        return true;
+                    }
+                    err = cerr;
+                    return false;
+                }
+            }
             err = "out of device memory for the vision workspace";
             return false;
         }

@@ -34,10 +34,9 @@ test('a .strata pack is told --vision FILE --vision-mode cpu|gpu, a GGUF --mmpro
   assert.match(control, /nemochonk_vision:got\.mmproj,nemochonk_vision_device:device/, 'the keys follow');
 });
 
-test('a legacy --mmproj becomes --vision using the saved reader or the 24 GB rule with 1 GiB reporting slack', () => {
+test('a legacy --mmproj becomes --vision with the saved reader or automatic GPU placement', () => {
   const old = pack(['--mmproj', V]);
-  for (const [vram, want] of [[8, 'cpu'], [12, 'cpu'], [16, 'cpu'], [20, 'cpu'], [22.99, 'cpu'],
-    [23, 'gpu'], [24, 'gpu'], [32, 'gpu'], [40, 'gpu'], [48, 'gpu']]) {
+  for (const [vram, want] of [[0, 'cpu'], [8, 'gpu'], [12, 'gpu'], [16, 'gpu'], [24, 'gpu'], [48, 'gpu']]) {
     const s = nemochonkVisionSync(old, card(vram));
     assert.equal(value(s.args, '--vision'), V, `${vram}`);
     assert.equal(value(s.args, '--vision-mode'), want, `${vram}`);
@@ -57,7 +56,7 @@ test('a legacy --mmproj becomes --vision using the saved reader or the 24 GB rul
   assert.equal(nemochonkVisionSync(old, { vram_gb: 4, uma: true }).nemochonk_vision_device, 'gpu');
   // the key alone names the shard (no flag in the args): the keys are filled, the args are not made up
   const keyOnly = nemochonkVisionSync(pack([], { nemochonk_vision: V }), card(8));
-  assert.equal(keyOnly.nemochonk_vision_device, 'cpu');
+  assert.equal(keyOnly.nemochonk_vision_device, 'gpu');
   assert.deepEqual(keyOnly.args, pack().args);
   // a GGUF keeps the PR engine's --mmproj and gets no --vision-mode
   const g = nemochonkVisionSync(gguf(['--mmproj', '/m/mmproj-x.gguf']), card(8));
@@ -87,7 +86,7 @@ test('a load uses the planned picture reader, a chosen Main GPU, then an explici
     for (const [selection, expected] of [
       [{}, 'cpu'],
       [{ gpus: [1], gpusFromRecommendation: true }, 'cpu'],
-      [{ gpuRoles: { 0: 'main', 1: 'helper' } }, 'cpu'],
+      [{ gpuRoles: { 0: 'main', 1: 'helper' } }, 'gpu'],
       [{ gpuRoles: { 0: 'helper', 1: 'main' } }, 'gpu'],
       [{ gpus: [0], vision: 'gpu' }, 'gpu'],
       [{ gpus: [1], vision: 'cpu' }, 'cpu'],

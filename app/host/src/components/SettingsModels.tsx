@@ -7,6 +7,7 @@ import { useImeKeys } from '../lib/ime-keys';
 import { refreshModelProviders, removeModelConnection, saveModelConnection, useStore } from '../lib/store';
 import type { ApiModel, ModelProviders, ModelProviderPreset, ModelConnectionDraft, ModelProtocol, ModelReasoningFormat } from '../lib/types';
 import { Btn, Dialog, ErrorNotice, Field, Icon, IconBtn, Seg, Select } from './ui';
+import { AutoLoadModelSetting } from './ShellSettings';
 import '../styles/provider-picker.css';
 import '../styles/settings-connections.css';
 
@@ -74,6 +75,14 @@ function Connections({ embedded }: { embedded?: boolean }) {
 
     return <div ref={list} className="stack stack--lg settings-models settings-body">
         {intro}
+        {!embedded && <section className="settings-section">
+            <h3 className="h4">{tr('Local models')}</h3>
+            <div className="st-card st-card--flush">
+                <Field label={tr('Auto-load last used model')} hint={tr('Only when the model is ready on disk.')}>
+                    <AutoLoadModelSetting />
+                </Field>
+            </div>
+        </section>}
         <section className="settings-section">
             {!embedded && <h3 className="h4">{tr('API connections')}</h3>}
             <div className="st-card st-card--flush">

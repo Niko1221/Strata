@@ -130,13 +130,45 @@ test('checklists preserve every item and distinguish interrupted, declined and f
 });
 
 test('Copy and Quote never include hidden attachments, injected quote prefixes or prior activity', async () => {
-  const { visiblePrompt, visibleAnswer } = await loadTs('lib/chat-visible.ts');
+  const { visiblePrompt, visibleAnswer, partitionStageBlocks } = await loadTs('lib/chat-visible.ts');
   const attached = {content:'SECRET\nNotes?',promptOffset:7,attachments:[{end:6}]};
   assert.equal(visiblePrompt(attached),'Notes?');
   for(const promptOffset of [undefined, -1, 0, 0.1, 100]) assert.equal(visiblePrompt({...attached,promptOffset}),'');
   assert.equal(visiblePrompt({content:'> Intro\n\nQuestion'}, 'Question'),'Question');
   assert.equal(visibleAnswer({content:'Stored work\nAnswer',finalTextAt:12}),'Answer');
   assert.equal(visibleAnswer({content:'Stored work\nAnswer',blocks:[{kind:'group'},{kind:'text',text:'Answer'}]}),'Answer');
+
+  // #12726 / #12511 / #12507: final reply text stays outside the collapsed StageChecklist even when followed
+  // by a trailing tool group, background files-only sweep group, or app notice.
+  const g1 = { kind: 'group', id: 'g1', closed: true, line: 'Read 3 files', added: 0, removed: 0, files: [] };
+  const g2 = { kind: 'group', id: 'g2', closed: true, line: 'Changed data.json', added: 1, removed: 1, files: [{ path: 'data.json', kind: 'text', action: 'edited' }] };
+  const answer = { kind: 'text', text: 'Here is the final answer.' };
+  const nudge = { kind: 'text', text: 'Asking the assistant to finish…' };
+  const stoppedNotice = { kind: 'text', text: 'The assistant stopped without a final answer.' };
+  const appLines = [{ text: 'The assistant stopped without a final answer.', key: 'The assistant stopped without a final answer.' }];
+
+  // #12726 / #12511: tools -> answer -> trailing files/tool group
+  const pFiles = partitionStageBlocks({ streaming: false, blocks: [g1, answer, g2] }, true);
+  assert.deepEqual(pFiles.stage.map(x => x.index), [0, 2]);
+  assert.deepEqual(pFiles.answer.map(x => x.index), [1]);
+  assert.equal(visibleAnswer({ content: 'Full turn', blocks: [g1, answer, g2] }), 'Here is the final answer.');
+
+  // #12507: tools -> answer -> tool group -> stopped notice (both answer and notice render below the checklist)
+  const pNotice = partitionStageBlocks({ streaming: false, blocks: [g1, answer, g2, stoppedNotice], appLines }, true);
+  assert.deepEqual(pNotice.stage.map(x => x.index), [0, 2]);
+  assert.deepEqual(pNotice.answer.map(x => x.index), [1, 3]);
+  assert.equal(visibleAnswer({ content: 'Full turn', blocks: [g1, answer, g2, stoppedNotice], appLines }), 'Here is the final answer.');
+
+  // Nudge-only text block after answer is not mistaken for the final answer.
+  const pNudge = partitionStageBlocks({ streaming: false, blocks: [g1, answer, g2, nudge] }, true);
+  assert.deepEqual(pNudge.stage.map(x => x.index), [0, 2]);
+  assert.deepEqual(pNudge.answer.map(x => x.index), [1, 3]);
+  assert.equal(visibleAnswer({ content: 'Full turn', blocks: [g1, answer, g2, nudge] }), 'Here is the final answer.');
+
+  // While streaming, trailing group keeps everything inside stage to prevent flicker before completion.
+  const pStream = partitionStageBlocks({ streaming: true, blocks: [g1, answer, g2] }, true);
+  assert.deepEqual(pStream.stage.map(x => x.index), [0, 1, 2]);
+  assert.deepEqual(pStream.answer.map(x => x.index), []);
 });
 
 test('older/newer pages stay bounded, overlap for anchor restoration and can reach every row', async () => {
