@@ -69,6 +69,13 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+/// Return false before launch if this batch cannot combine the merge, gate and Q8_1 output.
+bool sm89_qsa_merge_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                          int64_t cap, const QsaShapes& s, float* scratch, const float* q_full,
+                          void* dst, int64_t n_q, void* stream);
+#endif
+
 /// Host-side descriptor capacity; individual device kernels use compact or smaller by-value descriptors.
 constexpr int kQsaAttnMaxSlots = 64;
 

@@ -4697,6 +4697,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 10, grp);
                 bool qsa_gated_q8_done = false;
                 bool qsa_fused_gq = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+                static const bool explicit_qil = std::getenv("STRATA_QIL") != nullptr;
+                static const int qsa_gate_q8_fuse = [] {
+                    const char* v = std::getenv("STRATA_QSA_GATE_Q8_FUSE");
+                    return v ? std::atoi(v) : 0;
+                }();
+#endif
                 if (stream_opt_ok) {
                     if (!sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
@@ -4965,6 +4972,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     qsa_fused_gq = true;
                 } else
 #endif
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+                // Only the plain native INT8 path consumes the gated Q8_1 image alone.
+                if (qsa_gate_q8_fuse == 2 && !split_attn && !explicit_qil && !st.kv_rot && !st.kv_hybrid &&
+                    native_qsa_enabled()
+#ifdef STRATA_WITH_LOOP
+                    && !has_qsa_l
+#endif
+                    && sm89_qsa_merge_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_step,
+                                            cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                            qfull_ + tb * NH * 2 * HD, xq_, n, cs)) {
+                    qsa_gated_q8_done = true;
+                    il_ready = false;
+                } else
+#endif
                 if (can_fuse_qsa_q8 && qsa_decode_attn_split_gated_q8(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                                       attn_step, cap_, s,
                                                                       attn_scratch_ + (size_t) tb * attn_scratch_floats_,
@@ -4989,11 +5010,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
                     // QIL can produce a second layout; LoRA consumers still need the FP32 buffer.
-                    static const bool explicit_qil = std::getenv("STRATA_QIL") != nullptr;
-                    static const bool qsa_gate_q8_fuse = [] {
-                        const char* v = std::getenv("STRATA_QSA_GATE_Q8_FUSE");
-                        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
-                    }();
                     if (!explicit_qil && native_qsa_enabled()
 #ifdef STRATA_WITH_LOOP
                         && !has_qsa_l
