@@ -152,6 +152,14 @@ class Dsv41SamplingKindAndVision(unittest.TestCase):
         self.assertEqual(model_card_sampling("deepseek41", True), {"temperature": 1.0, "top_p": 1.0})
         self.assertEqual(model_card_sampling("deepseek41", False), {"temperature": 1.0, "top_p": 1.0})
 
+    def test_a_small_picture_is_enlarged_to_the_reference_minimum(self):
+        # DeepSeek's image_processor.py: under vision_config.min_pixels (544 x 544) a picture is enlarged, aspect kept
+        self.assertEqual(ds_pictures.fit_size(64, 64), (546, 546))
+        self.assertEqual(ds_pictures.fit_size(200, 80), (840, 336))
+        # at or over the minimum: as before
+        for size in ((546, 546), (800, 600), (1920, 1080)):
+            self.assertEqual(ds_pictures.fit_size(*size), ds_pictures.fit_size(*size, min_pixels=0))
+
     def test_kind_auto_wires_engram_dspark_and_vision_mode(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -180,6 +188,7 @@ class Dsv41SamplingKindAndVision(unittest.TestCase):
             pics = ds_pictures.DsPictures.from_config({**cfg, "args": argv})
             self.assertIsNotNone(pics)
             self.assertEqual(pics.image_token, 129264)
+            self.assertEqual(pics.min_pixels, 544 * 544)
             # Dynamic image_token override takes precedence when resolved from tokenizer/engine
             pics_dyn = ds_pictures.DsPictures.from_config({**cfg, "args": argv}, image_token=129264)
             self.assertEqual(pics_dyn.image_token, 129264)
